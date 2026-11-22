@@ -26,6 +26,7 @@ import diagnostics.Diagnostics
 import diagnostics.Span
 import features
 import fmt
+import fmt.builtin
 import fmt.runner
 import ids
 import inputs
@@ -99,6 +100,27 @@ pub const Rule = struct {
     /// index in that plugin's `rules`.
     pub plugin: u32,
     pub index: u32,
+    /// A built-in rule's group (fmt.builtin; its spec is `builtin.RULES[index]`);
+    /// None for a plugin's rule.
+    pub group: ?builtin.Group,
+}
+
+/// The spec of built-in rule `r` (None for a plugin's rule).
+pub fn spec_of(r: &Rule) ?builtin.Spec {
+    if r.group.is_none() { return None }
+    match builtin.RULES.get(r.index as usize) {
+        Some(s) => Some(*s),
+        None => None,
+    }
+}
+
+// Whether rule `r` can fix what it finds: a built-in rule that `fixes`, a
+// plugin's `rewrite` or `fix`.
+fn can_fix(r: &Rule) bool {
+    match spec_of(r) {
+        Some(s) => s.fixes,
+        None => r.rewrite.len > 0 or (r.code & syntax.WIRE_FIX) != 0,
+    }
 }
 
 /// The rules of a run.  `only` (`--rule FILE`): the rules run alone, the
@@ -109,6 +131,8 @@ pub const Set = linear struct {
     operands: List(u32),
     texts: List(u8),
     pub mut only: bool,
+    /// `charmc fmt --fix`: the built-in rules' fixes are applied at any level.
+    pub mut fix_all: bool,
     /// The plugins with `where` or `fix` code: their paths (NUL after
     /// each), the words of their program's cache key, and the greeting it
     /// must give after the magic and the version (fmt.runner `Program`).
@@ -133,6 +157,7 @@ pub const Set = linear struct {
             operands: List(u32).init(alloc),
             texts: List(u8).init(alloc),
             only: false,
+            fix_all: false,
             code_paths: List(u8).init(alloc),
             code_parts: List(u8).init(alloc),
             code_greeting: List(u8).init(alloc),
@@ -152,6 +177,7 @@ pub const Set = linear struct {
             operands,
             texts,
             only: _,
+            fix_all: _,
             code_paths,
             code_parts,
             code_greeting,
@@ -261,7 +287,11 @@ pub const Set = linear struct {
         for r in self.rules {
             let args = r.args ?? u32.MAX
             let skip: u32 = if r.skip_tests { 1 } else { 0 }
-            let words = [r.m, r.level as u32, args, skip, r.code as u32, r.plugin, r.index]
+            let group = match r.group {
+                Some(g) => g as u32,
+                None => u32.MAX,
+            }
+            let words = [r.m, r.level as u32, args, skip, r.code as u32, r.plugin, r.index, group]
             add_words(out, &words)?
             for s in [r.name, r.message, r.help, r.rewrite] { add_str_word(out, s)? }
             add(out, ";")?
@@ -1211,6 +1241,7 @@ fn read_rule(
         code: 0,
         plugin: 0,
         index: index,
+        group: None,
     }
     var ok = true
     var fix_at: u32 = 0
@@ -1459,6 +1490,14 @@ fn read_rule(
             "keep one: `rewrite` for a template, `fix` for code",
         )?
         ok = false
+    }
+    if ok and
+        set.find(set.text(r.name)) is Some(j) and
+        set.rules.get(j) is Some(old) and
+        old.group.is_some() {
+        // A plugin's rule takes the place of the built-in rule of its name.
+        if set.rules.get_mut(j) is Some(slot) { *slot = r }
+        return Ok(true)
     }
     if ok and set.find(set.text(r.name)).is_some() {
         bad(
@@ -1852,14 +1891,19 @@ fn imports_syntax(imps: []u8) bool {
 // `  help: the rules: a, b, c` (of the loaded plugins) into `err`.
 fn rule_names_help(set: &Set, err: &mut List(u8)) Abort!void {
     if set.rules.len() == 0 { return Ok() }
-    add(err, "  help: the rules of the fmt plugins: ")?
     var k: usize = 0
+    var builtins = false
     for r in set.rules {
-        if k > 0 { add(err, ", ")? }
+        if r.group.is_some() {
+            builtins = true
+            continue
+        }
+        add(err, if k == 0 { "  help: the rules of the fmt plugins: " } else { ", " })?
         add(err, set.text(r.name))?
         k = k +% 1
     }
-    add(err, "\n")?
+    if k > 0 { add(err, "\n")? }
+    if builtins { add(err, "  help: `charmc fmt --list` lists the built-in rules too\n")? }
     Ok()
 }
 
@@ -1893,6 +1937,7 @@ pub fn dirname(p: []u8) []u8 {
 // and `forbid`.
 fn level_named(s: []u8) ?Level {
     if s == "allow" { return Some(Level.Allow) }
+    if s == "fix" { return Some(Level.Rewrite) }
     if s == "lint" or s == "warn" { return Some(Level.Lint) }
     if s == "forbid" or s == "deny" { return Some(Level.Forbid) }
     None
@@ -2187,6 +2232,8 @@ pub fn load_config_in(
 ) Abort!bool {
     let alloc = ds.alloc()
     let mt = project.find_manifest(env, ds, start_dir)? ?? return Ok(true)
+    // Every package has the built-in rules; `[fmt]` adjusts them.
+    load_builtins(set)?
     var mpath = copy(alloc, ds.get_text(mt))?
     defer mpath.deinit()
     let mp = mpath.as_slice()
@@ -2210,6 +2257,8 @@ pub fn load_config_in(
     defer plugins.deinit()
     var levels = List(u8).init(alloc)
     defer levels.deinit()
+    var groups = List(u8).init(alloc)
+    defer groups.deinit()
     var ok = true
     let dir = dirname(mp)
     let ft = doc.node(fmt_t)
@@ -2225,7 +2274,7 @@ pub fn load_config_in(
         let key = ds.get_text(en.key)
         let val = doc.node(en.val)
         let at = key_line(text, "fmt", key)
-        if key == "plugins" or key == "export" {
+        if key == "plugins" or key == "export" or key == "groups" {
             if not strings_only(&doc, val) {
                 toml_error(err, mp, at)?
                 add(err, "`fmt.")?
@@ -2236,11 +2285,12 @@ pub fn load_config_in(
                 continue
             }
             if key == "export" { continue }
+            let into = if key == "groups" { &mut groups } else { &mut plugins }
             var k = val.first
             while doc.entry(k) is Some(ke) {
                 k = ke.next
-                add(&mut plugins, ds.get_text(doc.node(ke.val).text))?
-                add(&mut plugins, "\n")?
+                add(into, ds.get_text(doc.node(ke.val).text))?
+                add(into, "\n")?
             }
         } else if key == "rules" {
             if val.kind != toml.Kind.Table {
@@ -2266,14 +2316,14 @@ pub fn load_config_in(
             add(err, "`fmt.")?
             add(err, key)?
             add(err, "` is not known\n")?
-            if features.closest(alloc, "plugins,rules,export", key)? is Some(near) {
+            if features.closest(alloc, "plugins,rules,export,groups", key)? is Some(near) {
                 add(err, "  help: did you mean `")?
                 add(err, near)?
                 add(err, "`?\n")?
             }
             add(
                 err,
-                "  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use) and the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\"`)\n",
+                "  help: `[fmt]` has `plugins = [\"tools/fmt/rules.charmi\", \"dep:NAME\"]`, `export = [..]` (the plugins dependents may use), `groups = [\"pedantic\", \"restriction\"]` (built-in groups to turn on) and the table `[fmt.rules]` (`NAME = \"allow\" | \"lint\" | \"forbid\" | \"fix\"`)\n",
             )?
             ok = false
         }
@@ -2297,59 +2347,239 @@ pub fn load_config_in(
     }
     let plugins_ok = ok
     start = 0
-    let ls = levels.as_slice()
-    while index_of(ls, start, "\n") is Some(nl) {
-        let line = ls.slice(start, nl) ?? ""
+    let gs = groups.as_slice()
+    let groups_line = key_line(text, "fmt", "groups")
+    while index_of(gs, start, "\n") is Some(nl) {
+        let name = gs.slice(start, nl) ?? ""
         start = nl +% 1
-        let eq = index_of(line, 0, "=") ?? continue
-        let name = line.slice(0, eq) ?? ""
-        let lv = line.slice(eq +% 1, line.len) ?? ""
-        var at = key_line(text, "fmt.rules", name)
-        if at == 0 { at = key_line(text, "fmt", "rules") }
-        let level = match level_named(lv) {
-            Some(l) => l,
+        match builtin.group_named(name) {
+            Some(g) => set_group(set, g, Level.Lint),
             None => {
-                toml_error(err, mp, at)?
-                add(err, "`fmt.rules.")?
+                toml_error(err, mp, entry_line(text, groups_line, name))?
+                add(err, "`fmt.groups` names `")?
                 add(err, name)?
-                add(err, "` is ")?
-                if lv.len == 0 {
-                    add(err, "not a string")?
-                } else {
-                    add(err, "\"")?
-                    add(err, lv)?
-                    add(err, "\"")?
-                }
+                add(err, "`, which is no group of built-in rules\n")?
+                group_help(alloc, name, err)?
+                ok = false
+            },
+        }
+    }
+    // Groups first, then single rules: the most specific setting wins.
+    let ls = levels.as_slice()
+    for rules_pass in [false, true] {
+        start = 0
+        while index_of(ls, start, "\n") is Some(nl) {
+            let line = ls.slice(start, nl) ?? ""
+            start = nl +% 1
+            let eq = index_of(line, 0, "=") ?? continue
+            let name = line.slice(0, eq) ?? ""
+            let lv = line.slice(eq +% 1, line.len) ?? ""
+            let group = builtin.group_named(name)
+            if group.is_some() == rules_pass { continue }
+            var at = key_line(text, "fmt.rules", name)
+            if at == 0 { at = key_line(text, "fmt", "rules") }
+            let level = match level_named(lv) {
+                Some(l) => l,
+                None => {
+                    toml_error(err, mp, at)?
+                    add(err, "`fmt.rules.")?
+                    add(err, name)?
+                    add(err, "` is ")?
+                    if lv.len == 0 {
+                        add(err, "not a string")?
+                    } else {
+                        add(err, "\"")?
+                        add(err, lv)?
+                        add(err, "\"")?
+                    }
+                    add(
+                        err,
+                        "\n  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") or \"fix\" (`charmc fmt` applies its fix)\n",
+                    )?
+                    ok = false
+                    continue
+                },
+            }
+            if group is Some(g) {
+                set_group(set, g, level)
+                continue
+            }
+            if level == Level.Rewrite and
+                set.find(name) is Some(j) and
+                set.rules.get(j) is Some(r) and
+                not can_fix(r) {
+                toml_error(err, mp, at)?
+                add(err, "`")?
+                add(err, name)?
                 add(
                     err,
-                    "\n  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n",
+                    "` has no fix for `\"fix\"` to apply\n  help: write \"lint\" or \"forbid\"; `charmc fmt --list` shows which rules fix what they find\n",
                 )?
                 ok = false
                 continue
-            },
-        }
-        let found = match set.find(name) {
-            Some(j) => match set.rules.get_mut(j) {
-                Some(r) => {
-                    r.level = level
-                    true
+            }
+            let found = match set.find(name) {
+                Some(j) => match set.rules.get_mut(j) {
+                    Some(r) => {
+                        r.level = level
+                        true
+                    },
+                    None => false,
                 },
                 None => false,
-            },
-            None => false,
+            }
+            // After a plugin failed to load, its rules are unknown: say nothing.
+            if not found and plugins_ok {
+                toml_error(err, mp, at)?
+                add(err, "`[fmt.rules]` names `")?
+                add(err, name)?
+                add(err, "`, which no built-in rule or fmt plugin defines\n")?
+                did_you_mean(set, name, err)?
+                rule_names_help(set, err)?
+                ok = false
+            }
         }
-        // After a plugin failed to load, its rules are unknown: say nothing.
-        if not found and plugins_ok {
-            toml_error(err, mp, at)?
-            add(err, "`[fmt.rules]` names `")?
+    }
+    Ok(ok)
+}
+
+/// The built-in rules (fmt.builtin) into `set`, at their groups' default levels.
+pub fn load_builtins(set: &mut Set) Abort!void {
+    var k: u32 = 0
+    for s in builtin.RULES {
+        let r = Rule {
+            name: set.keep(s.name)?,
+            m: 0,
+            level: if builtin.on_by_default(s.group) { Level.Lint } else { Level.Allow },
+            message: set.keep(s.message)?,
+            help: set.keep(s.help)?,
+            rewrite: NO_TEXT,
+            args: None,
+            skip_tests: false,
+            code: 0,
+            plugin: 0,
+            index: k,
+            group: Some(s.group),
+        }
+        set.rules.push(r)?
+        k = k +% 1
+    }
+    Ok()
+}
+
+/// `charmc fmt --rule builtin[:NAME,..]`: the built-in rules alone, those of
+/// the default groups on, or exactly the groups and rules NAME lists; false
+/// after a message in `err`.
+pub fn load_builtin_only(
+    alloc: mem.Allocator,
+    set: &mut Set,
+    arg: []u8,
+    err: &mut List(u8),
+) Abort!bool {
+    load_builtins(set)?
+    let list = arg.slice(BUILTIN_RULE_ARG.len, arg.len) ?? ""
+    if list.len == 0 { return Ok(true) }
+    if not mem.starts_with(list, ":") {
+        add(err, "error: `--rule ")?
+        add(err, arg)?
+        add(
+            err,
+            "` names no plugin file\n  help: `--rule builtin` runs the built-in rules that are on by default, `--rule builtin:pedantic,manual-try` exactly the groups and rules it lists\n",
+        )?
+        return Ok(false)
+    }
+    var j: usize = 0
+    while set.rules.get_mut(j) is Some(r) {
+        r.level = Level.Allow
+        j = j +% 1
+    }
+    var ok = true
+    var start: usize = 1
+    while start <= list.len {
+        let end = index_of(list, start, ",") ?? list.len
+        let name = list.slice(start, end) ?? ""
+        start = end +% 1
+        if builtin.group_named(name) is Some(g) {
+            set_group(set, g, Level.Lint)
+        } else if set.find(name) is Some(j) and set.rules.get_mut(j) is Some(r) {
+            r.level = Level.Lint
+        } else {
+            add(err, "error: `--rule ")?
+            add(err, arg)?
+            add(err, "`: `")?
             add(err, name)?
-            add(err, "`, which no fmt plugin defines\n")?
-            did_you_mean(set, name, err)?
-            rule_names_help(set, err)?
+            add(err, "` is no built-in rule or group\n")?
+            group_help(alloc, name, err)?
             ok = false
         }
     }
     Ok(ok)
+}
+
+/// The `--rule` argument that runs the built-in rules (`builtin:NAME,..`: the groups and rules listed).
+pub const BUILTIN_RULE_ARG: []u8 = "builtin"
+
+// Every built-in rule of group `g` at `level` ("fix" fixes those that can, the others lint).
+fn set_group(set: &mut Set, g: builtin.Group, level: Level) void {
+    var j: usize = 0
+    while set.rules.get_mut(j) is Some(r) {
+        j = j +% 1
+        if r.group is Some(rg) and rg == g {
+            r.level = if level == Level.Rewrite and not can_fix(r) { Level.Lint } else { level }
+        }
+    }
+}
+
+// `  help: did you mean ..` and the groups, for a misspelt group `name`.
+fn group_help(alloc: mem.Allocator, name: []u8, err: &mut List(u8)) Abort!void {
+    if features.closest(alloc, builtin.GROUP_NAMES, name)? is Some(near) {
+        add(err, "  help: did you mean `")?
+        add(err, near)?
+        add(err, "`?\n")?
+    }
+    add(err, "  help: the groups: ")?
+    add(err, builtin.GROUP_NAMES)?
+    add(err, " (the first three are on by default)\n")
+}
+
+/// `charmc fmt --list`: every rule of `set`, one per line: its name, level
+/// (after `[fmt]`), group (`plugin` for a plugin's), whether it fixes what it
+/// finds, and its message.
+pub fn list(set: &Set, out: &mut List(u8)) Abort!void {
+    add(out, "rule                     level   group        fix  message\n")?
+    for r in set.rules {
+        let name = set.text(r.name)
+        add(out, name)?
+        pad(out, name.len, 25)?
+        let level = match r.level {
+            Level.Allow => "allow",
+            Level.Lint => "lint",
+            Level.Forbid => "forbid",
+            Level.Rewrite => "fix",
+        }
+        add(out, level)?
+        pad(out, level.len, 8)?
+        let group = match r.group {
+            Some(g) => builtin.group_name(g),
+            None => "plugin",
+        }
+        add(out, group)?
+        pad(out, group.len, 13)?
+        add(out, if can_fix(&r) { "yes  " } else { "-    " })?
+        add(out, set.text(r.message))?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+fn pad(out: &mut List(u8), used: usize, width: usize) Abort!void {
+    var i = used
+    add(out, " ")?
+    while i +% 1 < width {
+        add(out, " ")?
+        i = i +% 1
+    }
+    Ok()
 }
 
 // -- what the file declares -----------------------------------------------------------
@@ -3108,7 +3338,7 @@ fn unknown_allows(set: &Set, t: &Tree, text: []u8, path: []u8, notes: &mut Notes
             position(out, t, path, at)?
             add(out, ": warning[fmt-allow]: `// fmt-allow:` names `")?
             add(out, n)?
-            add(out, "`, which no fmt plugin defines\n")?
+            add(out, "`, which no built-in rule or fmt plugin defines\n")?
             did_you_mean(set, n, out)?
             rule_names_help(set, out)?
             notes.close(at)?
@@ -3270,15 +3500,16 @@ fn report(
     t: &Tree,
     path: []u8,
     r: &Rule,
+    level: Level,
     start: u32,
-    replacement: ?[]u8,
+    replacement: Rewritten,
     note: []u8,
 ) Abort!void {
     let out = notes.open()
     position(out, t, path, start)?
     add(
         out,
-        match r.level {
+        match level {
             Level.Forbid => ": error[",
             Level.Rewrite => ": note[",
             _ => ": warning[",
@@ -3294,12 +3525,39 @@ fn report(
         add(out, set.text(r.help))?
         add(out, "\n")?
     }
-    if replacement is Some(s) {
-        add(out, "  rewrite: ")?
-        add(out, s)?
-        add(out, "\n")?
+    match replacement {
+        Rewritten.Applied(s) => {
+            add(out, "  rewrite: ")?
+            add(out, s)?
+            add(out, "\n")?
+        },
+        Rewritten.Offered(Some(s)) => {
+            // One line is shown; a longer fix is only announced.
+            if index_of(s, 0, "\n").is_none() and s.len > 0 {
+                add(out, "  fix: ")?
+                add(out, s)?
+                add(out, " (`charmc fmt --fix` applies it)\n")?
+            } else {
+                add(out, "  fix: `charmc fmt --fix` rewrites it, or the editor's quick fix\n")?
+            }
+        },
+        Rewritten.Offered(None) => {},
     }
     notes.close(start)
+}
+
+// What `report` adds after a finding: the rewrite applied, or the fix a
+// built-in rule offers (None: nothing).
+const Rewritten = enum { Applied([]u8), Offered(?[]u8) }
+
+// The level a finding is shown at: a built-in rule set to "fix" reports the
+// matches it cannot fix as a lint.
+fn shown_level(r: &Rule, f: &Hit) Level {
+    if r.level == Level.Rewrite and r.group.is_some() and not f.fixed {
+        Level.Lint
+    } else {
+        r.level
+    }
 }
 
 // Most files have no suppression comment: they skip the search for one.
@@ -3314,6 +3572,7 @@ fn find_in(
     set: &Set,
     text: []u8,
     found: &mut List(Hit),
+    fixes: &mut List(u8),
 ) Abort!void {
     let any_allow = has_allow(text)
     var i: u32 = 0
@@ -3326,6 +3585,7 @@ fn find_in(
             let rk = k
             k = k +% 1
             if r.level == Level.Allow or
+                r.group.is_some() or
                 not args_fit(&t.a, r, id) or
                 not matches(t, imps, facts, set, r.m, id)? {
                 continue
@@ -3346,7 +3606,62 @@ fn find_in(
             })?
         }
     }
+    find_builtin(t, imps, set, text, any_allow, found, fixes)?
     Ok(found.sort_by(before)?)
+}
+
+// The matches of the built-in rules `set` has on (fmt.builtin) into `found`,
+// their fixes appended to `fixes`.
+fn find_builtin(
+    t: &Tree,
+    imps: []u8,
+    set: &Set,
+    text: []u8,
+    any_allow: bool,
+    found: &mut List(Hit),
+    fixes: &mut List(u8),
+) Abort!void {
+    let cx = builtin.Cx {
+        a: &t.a,
+        text: text,
+        parents: t.parents.as_slice(),
+        comments: t.comments.as_slice(),
+        items: t.items(),
+        imps: imps,
+    }
+    var out = builtin.Out.init(fixes.alloc)
+    defer out.deinit()
+    var k: u32 = 0
+    for r in set.rules.iter() {
+        let rk = k
+        k = k +% 1
+        if r.level == Level.Allow { continue }
+        let spec = spec_of(r) ?? continue
+        out.clear()
+        builtin.find(&cx, spec.check, &mut out)?
+        for h in out.hits.iter() {
+            if any_allow and suppressed(t, text, set.text(r.name), h.at, h.node) { continue }
+            var hit = Hit {
+                rule: rk,
+                node: h.node,
+                start: h.start,
+                end: h.end,
+                at: h.at,
+                dropped: false,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+            }
+            if h.fixed {
+                hit.fixed = true
+                hit.fix_start = u32_of(fixes.len())?
+                add(fixes, out.fix_of(h))?
+                hit.fix_end = u32_of(fixes.len())?
+            }
+            found.push(hit)?
+        }
+    }
+    Ok()
 }
 
 /// The findings of `set`'s rules in file `path` (`text`) into `out`, for
@@ -3376,10 +3691,10 @@ pub fn findings(
     imports_of(&t, &mut imps)?
     var found = List(Hit).init(alloc)
     defer found.deinit()
-    find_in(&t, imps.as_slice(), facts, set, text, &mut found)?
-    // `where` and `fix` code (`start` ran its program).
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
+    find_in(&t, imps.as_slice(), facts, set, text, &mut found, &mut fixes)?
+    // `where` and `fix` code (`start` ran its program).
     if set.code_plugins > 0 {
         var notes = Notes.init(alloc)
         defer notes.deinit()
@@ -3405,7 +3720,7 @@ pub fn findings(
         let r = set.rules.get(f.rule as usize) ?? continue
         var x = Found {
             rule: f.rule,
-            level: r.level,
+            level: shown_level(r, f),
             start: f.start,
             end: f.end,
             at: f.at,
@@ -3418,8 +3733,11 @@ pub fn findings(
         if f.fixed {
             add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
         }
-        if r.level == Level.Rewrite and
-            (f.fixed or render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)?.is_none()) {
+        // A built-in rule's fix is offered at any level (the editor's quick fix).
+        if f.fixed or
+            (r.level == Level.Rewrite and
+                r.group.is_none() and
+                render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)?.is_none()) {
             x.rewritten = true
             x.replacement = Str {
                 start: u32.try_from(out.texts.len()) ?? return Err(Abort.Internal),
@@ -3819,11 +4137,11 @@ pub fn run(
     imports_of(&t, &mut imps)?
     var found = List(Hit).init(alloc)
     defer found.deinit()
-    find_in(&t, imps.as_slice(), None, set, text, &mut found)?
-    var notes = Notes.init(alloc)
-    defer notes.deinit()
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
+    find_in(&t, imps.as_slice(), None, set, text, &mut found, &mut fixes)?
+    var notes = Notes.init(alloc)
+    defer notes.deinit()
     if set.code_plugins > 0 {
         if ask_code(
             set,
@@ -3847,9 +4165,29 @@ pub fn run(
     for f in found {
         if f.dropped { continue }
         let r = set.rules.get(f.rule as usize) ?? continue
-        if r.level != Level.Rewrite {
+        let applies = if r.group.is_some() {
+            f.fixed and (r.level == Level.Rewrite or set.fix_all)
+        } else {
+            r.level == Level.Rewrite
+        }
+        if not applies {
             if r.level == Level.Forbid { res.failed = true }
-            report(&mut notes, set, &t, path, r, f.at, None, "")?
+            let fix = if f.fixed {
+                fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize)
+            } else {
+                None
+            }
+            report(
+                &mut notes,
+                set,
+                &t,
+                path,
+                r,
+                shown_level(r, &f),
+                f.at,
+                Rewritten.Offered(fix),
+                "",
+            )?
             continue
         }
         rep.clear()
@@ -3868,7 +4206,17 @@ pub fn run(
                     "`, and this call has fewer arguments)"
                 },
             )?
-            report(&mut notes, set, &t, path, r, f.at, None, note.as_slice())?
+            report(
+                &mut notes,
+                set,
+                &t,
+                path,
+                r,
+                r.level,
+                f.at,
+                Rewritten.Offered(None),
+                note.as_slice(),
+            )?
             res.failed = true
             continue
         }
@@ -3879,13 +4227,24 @@ pub fn run(
                 &t,
                 path,
                 r,
+                Level.Rewrite,
                 f.at,
-                None,
+                Rewritten.Offered(None),
                 " (not rewritten: inside another rewrite; run again)",
             )?
             continue
         }
-        report(&mut notes, set, &t, path, r, f.at, Some(rep.as_slice()), "")?
+        report(
+            &mut notes,
+            set,
+            &t,
+            path,
+            r,
+            Level.Rewrite,
+            f.at,
+            Rewritten.Applied(rep.as_slice()),
+            "",
+        )?
         add(out, text.slice(last as usize, f.start as usize) ?? "")?
         add(out, rep.as_slice())?
         last = f.end
@@ -3953,6 +4312,7 @@ test "a template fills in arguments and the receiver" {
         code: 0,
         plugin: 0,
         index: 0,
+        group: None,
     }
     set.rules.push(r)?
     var out = List(u8).init(alloc)
@@ -3992,6 +4352,7 @@ test "findings use sema's facts where they speak, the declared types elsewhere" 
         code: 0,
         plugin: 0,
         index: 0,
+        group: None,
     }
     set.rules.push(r)?
     // `make()`'s type is not written: only a fact says it; `x` is declared.

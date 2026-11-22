@@ -18,7 +18,7 @@ fn add_all(xs: []mut i32, k: i32) void {
         i += 4
     }
     while i < xs.len {
-        xs[i] = xs[i] +% k
+        xs[i] +%= k
         i += 1
     }
 }
@@ -32,7 +32,7 @@ pub fn main(env: Env) !void {
     let c = a *% b  // lane-wise; integer lanes use the wrapping operators
     out.println("lanes: {} {} {} {}", c[0], c[1], c[2], c[3])?
     out.println("sum of lanes: {}", c.reduce_add_wrapping())?
-    let big = (c > V4.splat(15))  // a comparison gives a mask
+    let big = c > V4.splat(15)  // a comparison gives a mask
     out.println("lanes above 15: {}, all: {}", big.count(), big.all())?
 
     var xs: [_]i32 = [1, 2, 3, 4, 5, 6, 7]

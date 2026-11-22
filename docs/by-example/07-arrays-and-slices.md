@@ -15,10 +15,8 @@ fn sum(xs: []u32) u32 {  // a slice: a view of some elements
 }
 
 fn zero(xs: []mut u32) void {  // a mutable slice
-    var i: usize = 0
-    while i < xs.len {
+    for i in 0..xs.len {
         xs[i] = 0  // `i < xs.len` proves the index is in bounds
-        i += 1
     }
 }
 
@@ -31,7 +29,7 @@ pub fn main(env: Env) !void {
     out.println("middle sum {}", sum(a[1..4]))?  // elements 1, 2, 3
     out.println("{} primes, sum {}", PRIMES.len, sum(&PRIMES))?
     out.println("a[9] exists: {}", a.get(9) is Some(_))?  // `get` never fails
-    for x in &mut a { *x = *x *% 10 }
+    for x in &mut a { *x *%= 10 }
     out.println("after *10: {}", sum(&a))?
     zero(&mut a)
     out.println("after zero: {}", sum(&a))?

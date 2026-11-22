@@ -1,0 +1,1797 @@
+// fmt.builtin: the lint rules that ship with charmc (decision builtin-lints;
+// docs/tooling.md "Built-in rules").
+//
+// * `RULES` lists them: a name, a group (clippy's: `correctness`, `style`
+//   and `complexity` are on in every package, `pedantic` and `restriction`
+//   are opt-in), a message and a help.  fmt.plugins loads them beside the
+//   package's plugins, so `[fmt.rules]`, `// fmt-allow:`, `charmc fmt`,
+//   `charmc check` and the language server treat them as plugin rules.
+// * `find` runs one rule over a parsed file: its matches as `Hit`s, each with
+//   the replacement of its range when the rule can fix it (a quick fix in the
+//   editor, applied by `charmc fmt --fix` or `[fmt.rules] NAME = "fix"`).
+//   Every rule fixes what it finds unless a fix needs a decision only a
+//   person can make (a name, a doc comment, a split); its help then says
+//   exactly what to do.
+// * The rules read the syntax tree only (no types), so they run in `charmc
+//   fmt` as they do in `charmc check`; each one matches only shapes whose
+//   rewrite keeps the meaning, and leaves the rest alone.
+
+import ast
+import ast.Ast
+import ast.Kind
+import ast.NodeId
+import ast.Op
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import ids
+import std.collections.List
+import std.mem
+
+/// A rule's group: what kind of finding it is, and whether it is on by
+/// default (`on_by_default`).
+pub const Group = enum { Correctness, Style, Complexity, Pedantic, Restriction }
+
+/// The groups by name, for `[fmt] groups` and `[fmt.rules] GROUP = ..`.
+pub const GROUP_NAMES: []u8 = "correctness,style,complexity,pedantic,restriction"
+
+pub fn group_name(g: Group) []u8 {
+    match g {
+        Group.Correctness => "correctness",
+        Group.Style => "style",
+        Group.Complexity => "complexity",
+        Group.Pedantic => "pedantic",
+        Group.Restriction => "restriction",
+    }
+}
+
+pub fn group_named(s: []u8) ?Group {
+    for g in [Group.Correctness, Group.Style, Group.Complexity, Group.Pedantic, Group.Restriction] {
+        if group_name(g) == s { return Some(g) }
+    }
+    None
+}
+
+/// Whether a group's rules are on without a `[fmt]` setting.
+pub fn on_by_default(g: Group) bool {
+    g == Group.Correctness or g == Group.Style or g == Group.Complexity
+}
+
+/// What a rule looks for (one function below each).
+pub const Check = enum {
+    SelfAssign,
+    CompoundAssign,
+    BoolCompare,
+    NeedlessReturn,
+    CollapsibleElseIf,
+    EmptyElse,
+    NeedlessParens,
+    ArrayLength,
+    LetAndReturn,
+    NeedlessBool,
+    UnwrapOr,
+    SingleArmMatch,
+    CheckedUnwrap,
+    ManualTry,
+    RangeLoop,
+    IfNotElse,
+    MissingDocs,
+    LongFunction,
+    ThrowawayName,
+    AllocatorFirst,
+    Unwrap,
+    HeapPage,
+    TodoOwner,
+    ProcessInLibrary,
+    UnsafeDeref,
+}
+
+/// One built-in rule.
+pub const Spec = struct {
+    pub name: []u8,
+    pub group: Group,
+    pub check: Check,
+    /// Its findings carry a fix (false: report-only, `help` says what to do).
+    pub fixes: bool,
+    pub message: []u8,
+    pub help: []u8,
+}
+
+/// The built-in rules, in `charmc fmt --list` order.
+pub const RULES = [
+    Spec {
+        name: "self-assign",
+        group: Group.Correctness,
+        check: Check.SelfAssign,
+        fixes: true,
+        message: "this assigns a place to itself, which does nothing",
+        help: "remove the assignment, or assign the value you meant",
+    },
+    Spec {
+        name: "compound-assign",
+        group: Group.Style,
+        check: Check.CompoundAssign,
+        fixes: true,
+        message: "`x = x OP y` is `x OP= y`",
+        help: "write the compound assignment (`x += y`, `x +%= y`, ..)",
+    },
+    Spec {
+        name: "bool-compare",
+        group: Group.Style,
+        check: Check.BoolCompare,
+        fixes: true,
+        message: "a comparison with `true` or `false`",
+        help: "use the condition itself, or `not` it",
+    },
+    Spec {
+        name: "needless-return",
+        group: Group.Style,
+        check: Check.NeedlessReturn,
+        fixes: true,
+        message: "`return` as a function's last statement",
+        help: "end the function with the value itself",
+    },
+    Spec {
+        name: "collapsible-else-if",
+        group: Group.Style,
+        check: Check.CollapsibleElseIf,
+        fixes: true,
+        message: "an `else` block holding only an `if`",
+        help: "write `else if ..`",
+    },
+    Spec {
+        name: "empty-else",
+        group: Group.Style,
+        check: Check.EmptyElse,
+        fixes: true,
+        message: "an empty `else` block",
+        help: "remove it",
+    },
+    Spec {
+        name: "needless-parens",
+        group: Group.Style,
+        check: Check.NeedlessParens,
+        fixes: true,
+        message: "parentheses around a whole condition or value",
+        help: "remove them: `if`, `while`, `match`, `return` and `=` need none",
+    },
+    Spec {
+        name: "explicit-array-length",
+        group: Group.Style,
+        check: Check.ArrayLength,
+        fixes: true,
+        message: "the array's length is written beside a literal that gives it",
+        help: "write `[_]T`: the literal counts its elements",
+    },
+    Spec {
+        name: "let-and-return",
+        group: Group.Style,
+        check: Check.LetAndReturn,
+        fixes: true,
+        message: "a `let` whose name is the block's value right after",
+        help: "end the block with the expression itself",
+    },
+    Spec {
+        name: "needless-bool",
+        group: Group.Complexity,
+        check: Check.NeedlessBool,
+        fixes: true,
+        message: "`if c { true } else { false }` is `c`",
+        help: "use the condition itself, or `not` it",
+    },
+    Spec {
+        name: "manual-unwrap-or",
+        group: Group.Complexity,
+        check: Check.UnwrapOr,
+        fixes: true,
+        message: "a `match` or `if` that `??` writes",
+        help: "write `x ?? default`",
+    },
+    Spec {
+        name: "single-arm-match",
+        group: Group.Complexity,
+        check: Check.SingleArmMatch,
+        fixes: true,
+        message: "a `match` with one arm that does something and one empty arm",
+        help: "write `if x is PATTERN { .. }`",
+    },
+    Spec {
+        name: "checked-unwrap",
+        group: Group.Complexity,
+        check: Check.CheckedUnwrap,
+        fixes: true,
+        message: "`unwrap` after checking `is_some` / `is_ok` / `is_err`",
+        help: "bind the value in the condition: `if x is Some(x) { .. }`",
+    },
+    Spec {
+        name: "manual-try",
+        group: Group.Complexity,
+        check: Check.ManualTry,
+        fixes: true,
+        message: "a `match` that returns the error and keeps the value: `?` writes it",
+        help: "write `e?`, or `e.map_err(F)?` to wrap the error",
+    },
+    Spec {
+        name: "manual-range-loop",
+        group: Group.Complexity,
+        check: Check.RangeLoop,
+        fixes: true,
+        message: "a `while` loop counting through a range",
+        help: "write `for i in START..END { .. }`; its bound is evaluated once and `i` cannot be skipped by `continue`",
+    },
+    Spec {
+        name: "if-not-else",
+        group: Group.Pedantic,
+        check: Check.IfNotElse,
+        fixes: true,
+        message: "a negated condition with an `else`",
+        help: "swap the branches and drop the `not` (`!=` becomes `==`)",
+    },
+    Spec {
+        name: "missing-docs",
+        group: Group.Pedantic,
+        check: Check.MissingDocs,
+        fixes: false,
+        message: "a `pub` function or constant without a `///` doc comment",
+        help: "add a `///` comment above it saying what it is for (hover and `charmi doc` show it)",
+    },
+    Spec {
+        name: "long-function",
+        group: Group.Pedantic,
+        check: Check.LongFunction,
+        fixes: false,
+        message: "a function body over 100 lines",
+        help: "move its steps into named helper functions",
+    },
+    Spec {
+        name: "throwaway-name",
+        group: Group.Pedantic,
+        check: Check.ThrowawayName,
+        fixes: false,
+        message: "a throwaway name (a letter or two and a number)",
+        help: "name what it holds (`rest`, `width`, `next_tok`); the language server's rename changes every use",
+    },
+    Spec {
+        name: "allocator-first",
+        group: Group.Pedantic,
+        check: Check.AllocatorFirst,
+        fixes: false,
+        message: "an `Allocator` parameter after other parameters",
+        help: "make the allocator the first parameter (after `self`), as std does, and update the calls",
+    },
+    Spec {
+        name: "unwrap",
+        group: Group.Restriction,
+        check: Check.Unwrap,
+        fixes: false,
+        message: "`unwrap` outside tests",
+        help: "handle the empty case: `?`, `x ?? default`, or `if x is Some(v) { .. }`",
+    },
+    Spec {
+        name: "heap-page",
+        group: Group.Restriction,
+        check: Check.HeapPage,
+        fixes: false,
+        message: "the page allocator outside `main` and tests",
+        help: "take a `mem.Allocator` parameter and let `main` pass `heap.page()`",
+    },
+    Spec {
+        name: "todo-owner",
+        group: Group.Restriction,
+        check: Check.TodoOwner,
+        fixes: false,
+        message: "a `TODO` or `FIXME` without an owner",
+        help: "name who or which lane will do it: `TODO(owner): ..`",
+    },
+    Spec {
+        name: "process-in-library",
+        group: Group.Restriction,
+        check: Check.ProcessInLibrary,
+        fixes: false,
+        message: "a module without `main` imports `std.process` or `std.net`",
+        help: "take the capability (a `Process`, a socket, an `Env`) as a parameter from `main`",
+    },
+    Spec {
+        name: "undocumented-unsafe-deref",
+        group: Group.Restriction,
+        check: Check.UnsafeDeref,
+        fixes: true,
+        message: "a safe `pub fn` dereferences a pointer in `unsafe { }` without a `// SAFETY:` comment",
+        help: "say above the block why the pointer is valid for as long as it is used (`// SAFETY: ..`), or make the function `unsafe fn` so its callers promise it (D-3496)",
+    },
+]
+
+/// The longest function body `long-function` accepts, in lines.
+pub const LONG_FUNCTION_LINES: u32 = 100
+
+/// What a rule sees of a file: its tree, text, nesting (`parents`, by node
+/// index; `NO_NODE` for none), `//` comments (not doc comments), items and
+/// imports (`local=full` lines, fmt.plugins `imports_of`).
+pub const Cx = struct {
+    pub a: &Ast,
+    pub text: []u8,
+    pub parents: []u32,
+    pub comments: []Span,
+    pub items: []NodeId,
+    pub imps: []u8,
+}
+
+/// No parent.
+pub const NO_NODE: u32 = u32.MAX
+
+/// One match: reported at `at`; `fixed`: `start..end` is replaced by
+/// `Out.fixes[fix_start..fix_end]`.
+pub const Hit = struct {
+    pub node: NodeId,
+    pub start: u32,
+    pub end: u32,
+    pub at: u32,
+    pub fixed: bool,
+    pub fix_start: u32,
+    pub fix_end: u32,
+}
+
+/// The matches of the rules run over one file, and the spans of the nodes
+/// the parser made from an `is` condition (`synthetic`).
+pub const Out = linear struct {
+    pub hits: List(Hit),
+    pub fixes: List(u8),
+    owners: List(Owner),
+    owners_known: bool,
+
+    pub fn init(alloc: mem.Allocator) Out {
+        Out {
+            hits: List(Hit).init(alloc),
+            fixes: List(u8).init(alloc),
+            owners: List(Owner).init(alloc),
+            owners_known: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Out { hits, fixes, owners, owners_known: _ } = self
+        hits.deinit()
+        fixes.deinit()
+        owners.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.hits.clear()
+        self.fixes.clear()
+    }
+
+    /// The replacement text of `h` ("" when not `fixed`).
+    pub fn fix_of(self: &Self, h: &Hit) []u8 {
+        self.fixes.as_slice().slice(h.fix_start as usize, h.fix_end as usize) ?? ""
+    }
+
+    // A match without a fix, `start..end` shown, reported at `start`.
+    fn flag(self: &mut Self, id: NodeId, start: u32, end: u32) Abort!void {
+        Ok(self.hits.push(Hit {
+                node: id,
+                start: start,
+                end: end,
+                at: start,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+            })?)
+    }
+
+    // A match whose fix replaces `start..end` with `rep`, reported at `at`.
+    fn fix(self: &mut Self, id: NodeId, start: u32, end: u32, at: u32, rep: []u8) Abort!void {
+        let from = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
+        self.fixes.extend_from_slice(rep)?
+        let to = u32.try_from(self.fixes.len()) ?? return Err(Abort.Internal)
+        Ok(self.hits.push(Hit {
+                node: id,
+                start: start,
+                end: end,
+                at: at,
+                fixed: true,
+                fix_start: from,
+                fix_end: to,
+            })?)
+    }
+}
+
+// A node with a `lowered` form, and the span that form shares.
+const Owner = struct { node: NodeId, span: Span }
+
+/// The matches of rule `check` in the file `cx` into `out.hits`.
+pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
+    if not out.owners_known { note_owners(cx, out)? }
+    if check == Check.TodoOwner { return todo_owner(cx, out) }
+    var i: u32 = 0
+    while i < cx.a.len() {
+        let id = node_at(i) ?? break
+        i = i +% 1
+        let n = cx.a.get(id) ?? continue
+        if n.span.end <= n.span.start or synthetic(cx, out, id) { continue }
+        let k = &n.kind
+        match check {
+            Check.SelfAssign => self_assign(cx, id, k, out)?,
+            Check.CompoundAssign => compound_assign(cx, id, k, out)?,
+            Check.BoolCompare => bool_compare(cx, id, k, out)?,
+            Check.NeedlessReturn => needless_return(cx, k, out)?,
+            Check.CollapsibleElseIf => collapsible_else_if(cx, id, k, out)?,
+            Check.EmptyElse => empty_else(cx, id, k, out)?,
+            Check.NeedlessParens => needless_parens(cx, k, out)?,
+            Check.ArrayLength => array_length(cx, k, out)?,
+            Check.LetAndReturn => let_and_return(cx, id, k, out)?,
+            Check.NeedlessBool => needless_bool(cx, id, k, out)?,
+            Check.UnwrapOr => unwrap_or(cx, id, k, out)?,
+            Check.SingleArmMatch => single_arm_match(cx, id, k, out)?,
+            Check.CheckedUnwrap => checked_unwrap(cx, id, k, out)?,
+            Check.ManualTry => manual_try(cx, id, k, out)?,
+            Check.RangeLoop => range_loop(cx, id, k, out)?,
+            Check.IfNotElse => if_not_else(cx, id, k, out)?,
+            Check.MissingDocs => missing_docs(cx, id, k, out)?,
+            Check.LongFunction => long_function(cx, id, k, out)?,
+            Check.ThrowawayName => throwaway_name(cx, id, k, out)?,
+            Check.AllocatorFirst => allocator_first(cx, k, out)?,
+            Check.Unwrap => unwrap(cx, id, k, out)?,
+            Check.HeapPage => heap_page(cx, id, k, out)?,
+            Check.TodoOwner => {},
+            Check.ProcessInLibrary => process_in_library(cx, id, k, out)?,
+            Check.UnsafeDeref => unsafe_deref(cx, id, k, out)?,
+        }
+    }
+    Ok()
+}
+
+// -- the tree ------------------------------------------------------------------
+
+fn node_at(i: u32) ?NodeId { Some(NodeId { i: ids.NodeId.try_from(i) ?? return None }) }
+
+fn kind(cx: &Cx, id: NodeId) ?Kind {
+    match cx.a.get(id) {
+        Some(n) => Some(n.kind),
+        None => None,
+    }
+}
+
+fn span(cx: &Cx, id: NodeId) Span {
+    cx.a.span(id) ?? Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
+}
+
+// The text of node `id` as written.
+fn src(cx: &Cx, id: NodeId) []u8 {
+    let sp = span(cx, id)
+    cx.text.slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+fn text_of(cx: &Cx, start: u32, end: u32) []u8 { cx.text.slice(start as usize, end as usize) ?? "" }
+
+fn parent(cx: &Cx, id: NodeId) ?NodeId {
+    let p = *(cx.parents.get(id.i as usize) ?? return None)
+    if p == NO_NODE { None } else { node_at(p) }
+}
+
+// Spans of the nodes whose `lowered` holds what the parser made of their `is` conditions.
+fn note_owners(cx: &Cx, out: &mut Out) Abort!void {
+    out.owners_known = true
+    var i: u32 = 0
+    while i < cx.a.len() {
+        let id = node_at(i) ?? break
+        i = i +% 1
+        let n = cx.a.get(id) ?? continue
+        let lowered = match n.kind {
+            Kind.If(x) => x.lowered,
+            Kind.While(x) => x.lowered,
+            Kind.Let(x) => x.lowered,
+            Kind.Is(x) => Some(x.lowered),
+            _ => None,
+        }
+        if lowered is Some(l) and cx.a.span(l) is Some(sp) {
+            out.owners.push(Owner { node: id, span: sp })?
+        }
+    }
+    Ok()
+}
+
+// A node the parser made from an `is` condition (not written as such): it
+// shares the span of what it was made from, or is a `match` it made.
+fn synthetic(cx: &Cx, out: &Out, id: NodeId) bool {
+    let n = cx.a.get(id) ?? return true
+    if n.kind is Kind.Match(m) and m.origin != 0 { return true }
+    for o in out.owners {
+        if o.span.start == n.span.start and o.span.end == n.span.end and not o.node.eq(id) {
+            return true
+        }
+    }
+    false
+}
+
+fn unparen(cx: &Cx, id: NodeId) NodeId {
+    var at = id
+    while kind(cx, at) is Some(Kind.Paren(p)) { at = p.inner }
+    at
+}
+
+fn name_of(cx: &Cx, id: NodeId) ?[]u8 {
+    match kind(cx, id) {
+        Some(Kind.Name(n)) => Some(cx.a.name(n.ident)),
+        _ => None,
+    }
+}
+
+fn is_name(cx: &Cx, id: NodeId, s: []u8) bool {
+    match name_of(cx, id) {
+        Some(n) => n == s,
+        None => false,
+    }
+}
+
+fn bool_lit(cx: &Cx, id: NodeId) ?bool {
+    match kind(cx, id) {
+        Some(Kind.BoolLit(b)) => Some(b.value),
+        _ => None,
+    }
+}
+
+// A place read and written without side effects: `x`, `a.b`, `a[i]` with a
+// name or literal index, `*p`.
+fn is_place(cx: &Cx, id: NodeId) bool {
+    var at = id
+    while true {
+        at = match kind(cx, at) {
+            Some(Kind.Name(_)) => return true,
+            Some(Kind.Field(f)) => f.base,
+            Some(Kind.Index(x)) => if simple_index(cx, x.index) { x.base } else { return false },
+            Some(Kind.Unary(u)) => if u.op == Op.Deref { u.operand } else { return false },
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn simple_index(cx: &Cx, id: NodeId) bool {
+    match kind(cx, id) {
+        Some(Kind.Name(_)) | Some(Kind.IntLit(_)) => true,
+        _ => false,
+    }
+}
+
+// A path of names: `x`, `a.b.c`.
+fn is_path(cx: &Cx, id: NodeId) bool {
+    var at = id
+    while kind(cx, at) is Some(Kind.Field(f)) { at = f.base }
+    kind(cx, at) is Some(Kind.Name(_))
+}
+
+// An expression that needs no parentheses as an operand.
+fn atomic(cx: &Cx, id: NodeId) bool {
+    match kind(cx, id) {
+        Some(Kind.Name(_)) |
+            Some(Kind.Field(_)) |
+            Some(Kind.Call(_)) |
+            Some(Kind.BuiltinCall(_)) |
+            Some(Kind.Index(_)) |
+            Some(Kind.SliceExpr(_)) |
+            Some(Kind.Try(_)) |
+            Some(Kind.Paren(_)) |
+            Some(Kind.IntLit(_)) |
+            Some(Kind.FloatLit(_)) |
+            Some(Kind.StrLit(_)) |
+            Some(Kind.CharLit(_)) |
+            Some(Kind.BoolLit(_)) |
+            Some(Kind.NullLit) |
+            Some(Kind.DotName(_)) |
+            Some(Kind.StructLit(_)) |
+            Some(Kind.ArrayLit(_)) |
+            Some(Kind.Tuple(_)) => true,
+        _ => false,
+    }
+}
+
+// `id` as an operand: parenthesized unless `atomic`.
+fn add_operand(cx: &Cx, id: NodeId, out: &mut List(u8)) Abort!void {
+    if atomic(cx, id) { return add(out, src(cx, id)) }
+    add(out, "(")?
+    add(out, src(cx, id))?
+    add(out, ")")
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn block(cx: &Cx, id: NodeId) ?ast.Block {
+    match kind(cx, id) {
+        Some(Kind.Block(b)) => if b.is_unsafe or b.is_comptime { None } else { Some(b) },
+        _ => None,
+    }
+}
+
+// The value of `{ v }` (no statements); `id` itself when it is not a block.
+fn value_of(cx: &Cx, id: NodeId) ?NodeId {
+    match kind(cx, id) {
+        Some(Kind.Block(_)) => {
+            let b = block(cx, id) ?? return None
+            if b.stmts.len != 0 or has_comment(cx, span(cx, id)) { return None }
+            b.tail
+        },
+        _ => Some(id),
+    }
+}
+
+// `{}` with no comment inside.
+fn is_empty_block(cx: &Cx, id: NodeId) bool {
+    let b = block(cx, id) ?? return false
+    b.stmts.len == 0 and b.tail.is_none() and not has_comment(cx, span(cx, id))
+}
+
+fn has_comment(cx: &Cx, sp: Span) bool {
+    for c in cx.comments {
+        if c.start >= sp.start and c.end <= sp.end { return true }
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) bool {
+    (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+fn is_digit(b: u8) bool { b >= b'0' and b <= b'9' }
+
+fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? &0u8) }
+
+// The next occurrence of `word` in `s` from `from` as a whole name (not after
+// a `.`, not inside a longer name).
+fn word_at(s: []u8, from: usize, word: []u8) ?usize {
+    var i = from
+    while i +% word.len <= s.len {
+        let at = i +% (mem.index_of_slice(u8, s.slice(i, s.len) ?? "", word) ?? return None)
+        i = at +% 1
+        if at > 0 and (is_ident_byte(byte_at(s, at -% 1)) or byte_at(s, at -% 1) == b'.') {
+            continue
+        }
+        if is_ident_byte(byte_at(s, at +% word.len)) { continue }
+        return Some(at)
+    }
+    None
+}
+
+fn mentions(s: []u8, word: []u8) bool { word_at(s, 0, word).is_some() }
+
+// `start..end` widened to its whole lines (the line break after them too)
+// when nothing else is on them but a trailing `//` comment (removed with
+// them); else as given.
+fn whole_lines(cx: &Cx, start: u32, end: u32) (u32, u32) {
+    var a = start as usize
+    while a > 0 and (byte_at(cx.text, a -% 1) == b' ' or byte_at(cx.text, a -% 1) == 9) {
+        a = a -% 1
+    }
+    if a > 0 and byte_at(cx.text, a -% 1) != 10 { return (start, end) }
+    var b = end as usize
+    while b < cx.text.len and (byte_at(cx.text, b) == b' ' or byte_at(cx.text, b) == 9) {
+        b = b +% 1
+    }
+    if byte_at(cx.text, b) == b'/' and byte_at(cx.text, b +% 1) == b'/' {
+        while b < cx.text.len and byte_at(cx.text, b) != 10 { b = b +% 1 }
+    }
+    if b < cx.text.len and byte_at(cx.text, b) != 10 { return (start, end) }
+    if b < cx.text.len { b = b +% 1 }
+    (u32.try_from(a) ?? start, u32.try_from(b) ?? end)
+}
+
+// The indentation of the line holding `at`.
+fn indent_of(cx: &Cx, at: u32) usize {
+    var a = at as usize
+    while a > 0 and byte_at(cx.text, a -% 1) != 10 { a = a -% 1 }
+    var n: usize = 0
+    while byte_at(cx.text, a +% n) == b' ' { n = n +% 1 }
+    n
+}
+
+// `s` with up to `by` spaces taken from the start of each line after its first.
+fn add_dedented(out: &mut List(u8), s: []u8, by: usize) Abort!void {
+    var i: usize = 0
+    while i < s.len {
+        let b = byte_at(s, i)
+        out.push(b)?
+        i = i +% 1
+        if b == 10 {
+            var k: usize = 0
+            while k < by and byte_at(s, i) == b' ' {
+                i = i +% 1
+                k = k +% 1
+            }
+        }
+    }
+    Ok()
+}
+
+fn in_test(cx: &Cx, at: u32) bool {
+    for it in cx.items {
+        let n = cx.a.get(it) ?? continue
+        if n.kind is Kind.TestDecl(_) and n.span.start <= at and at < n.span.end { return true }
+    }
+    false
+}
+
+// Whether `id` is inside a function named `name`.
+fn inside_fn(cx: &Cx, id: NodeId, name: []u8) bool {
+    var up = parent(cx, id)
+    while up is Some(p) {
+        if kind(cx, p) is Some(Kind.FnDecl(f)) and cx.a.name(f.name) == name { return true }
+        up = parent(cx, p)
+    }
+    false
+}
+
+// The statements of the block holding statement `id`, and its index there
+// (their number when `id` is the block's value).
+fn stmt_place(cx: &Cx, id: NodeId) ?([]NodeId, usize) {
+    let sp = span(cx, id)
+    var up = parent(cx, id)
+    while up is Some(p) {
+        if block(cx, p) is Some(b) {
+            let stmts = cx.a.list(b.stmts)
+            if b.tail is Some(t) and t.eq(id) { return Some((stmts, stmts.len)) }
+            var k: usize = 0
+            for s in stmts {
+                let ss = span(cx, s)
+                if ss.start <= sp.start and sp.end <= ss.end { return Some((stmts, k)) }
+                k = k +% 1
+            }
+            return None
+        }
+        up = parent(cx, p)
+    }
+    None
+}
+
+// -- the rules -----------------------------------------------------------------
+
+fn self_assign(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let s = match k {
+        Kind.Assign(s) => s,
+        _ => return Ok(),
+    }
+    if s.op != Op.Set or not is_place(cx, s.target) or src(cx, s.target) != src(cx, s.value) {
+        return Ok()
+    }
+    let sp = span(cx, id)
+    let (a, b) = whole_lines(cx, sp.start, sp.end)
+    out.fix(id, a, b, sp.start, "")
+}
+
+// The compound assignment of binary `op`.
+fn compound_of(op: Op) ?[]u8 {
+    match op {
+        Op.Add => Some("+="),
+        Op.Sub => Some("-="),
+        Op.Mul => Some("*="),
+        Op.BitAnd => Some("&="),
+        Op.BitOr => Some("|="),
+        Op.BitXor => Some("^="),
+        Op.AddWrap => Some("+%="),
+        Op.SubWrap => Some("-%="),
+        Op.MulWrap => Some("*%="),
+        _ => None,
+    }
+}
+
+fn compound_assign(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let s = match k {
+        Kind.Assign(s) => s,
+        _ => return Ok(),
+    }
+    if s.op != Op.Set or not is_place(cx, s.target) { return Ok() }
+    let b = match kind(cx, s.value) {
+        Some(Kind.Binary(b)) => b,
+        _ => return Ok(),
+    }
+    let op = compound_of(b.op) ?? return Ok()
+    if src(cx, b.lhs) != src(cx, s.target) { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, src(cx, s.target))?
+    add(&mut rep, " ")?
+    add(&mut rep, op)?
+    add(&mut rep, " ")?
+    add(&mut rep, src(cx, b.rhs))?
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// `c` when `truth`, else `not c`.
+fn add_truth(cx: &Cx, c: NodeId, truth: bool, out: &mut List(u8)) Abort!void {
+    if truth { return add(out, src(cx, c)) }
+    add(out, "not ")?
+    add_operand(cx, c, out)
+}
+
+fn bool_compare(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let b = match k {
+        Kind.Binary(b) => b,
+        _ => return Ok(),
+    }
+    if b.op != Op.Eq and b.op != Op.Ne { return Ok() }
+    let (lit, other) = match (bool_lit(cx, b.lhs), bool_lit(cx, b.rhs)) {
+        (Some(_), Some(_)) => return Ok(),
+        (Some(v), None) => (v, b.rhs),
+        (None, Some(v)) => (v, b.lhs),
+        (None, None) => return Ok(),
+    }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add_truth(cx, other, lit == (b.op == Op.Eq), &mut rep)?
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let f = match k {
+        Kind.FnDecl(f) => f,
+        _ => return Ok(),
+    }
+    let b = block(cx, f.body ?? return Ok()) ?? return Ok()
+    let last = match b.tail {
+        Some(t) => t,
+        None => {
+            let stmts = cx.a.list(b.stmts)
+            let s = *(stmts.get(stmts.len -% 1) ?? return Ok())
+            match kind(cx, s) {
+                Some(Kind.ExprStmt(e)) => e.expr,
+                _ => s,
+            }
+        },
+    }
+    let r = match kind(cx, last) {
+        Some(Kind.Return(r)) => r,
+        _ => return Ok(),
+    }
+    let sp = span(cx, last)
+    match r.value {
+        // A type (`return linear struct { .. }`) stays: at the start of a line it would read as a declaration.
+        Some(v) => if r.value_on_next_line or is_type_expr(cx, v) {
+            Ok()
+        } else {
+            out.fix(last, sp.start, sp.end, sp.start, src(cx, v))
+        },
+        None => {
+            let (a, e) = whole_lines(cx, sp.start, sp.end)
+            if a == sp.start { return Ok() }
+            out.fix(last, a, e, sp.start, "")
+        },
+    }
+}
+
+fn is_type_expr(cx: &Cx, id: NodeId) bool {
+    match kind(cx, id) {
+        Some(Kind.StructType(_)) |
+            Some(Kind.EnumType(_)) |
+            Some(Kind.UnionType(_)) |
+            Some(Kind.InterfaceType(_)) |
+            Some(Kind.DistinctType(_)) => true,
+        _ => false,
+    }
+}
+
+fn collapsible_else_if(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let x = match k {
+        Kind.If(x) => x,
+        _ => return Ok(),
+    }
+    if x.is_comptime { return Ok() }
+    let e = x.else_ ?? return Ok()
+    let inner = value_of(cx, e) ?? return Ok()
+    if inner.eq(e) { return Ok() }
+    match kind(cx, inner) {
+        Some(Kind.If(y)) => if y.is_comptime { return Ok() },
+        _ => return Ok(),
+    }
+    let sp = span(cx, e)
+    out.fix(id, sp.start, sp.end, sp.start, src(cx, inner))
+}
+
+fn empty_else(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let x = match k {
+        Kind.If(x) => x,
+        _ => return Ok(),
+    }
+    if x.is_comptime { return Ok() }
+    let e = x.else_ ?? return Ok()
+    if not is_empty_block(cx, e) { return Ok() }
+    let then_end = span(cx, x.then).end
+    let sp = span(cx, e)
+    // Not when a comment sits between the `then` block and `else`.
+    if has_comment(cx, Span {
+        file: sp.file,
+        start: then_end,
+        end: sp.start,
+        expansion: sp.expansion
+    }) {
+        return Ok()
+    }
+    out.fix(id, then_end, sp.end, sp.start, "")
+}
+
+// `(e)` around the whole of `id`: its replacement, `e`.
+fn unneeded_paren(cx: &Cx, id: NodeId, out: &mut Out) Abort!void {
+    let p = match kind(cx, id) {
+        Some(Kind.Paren(p)) => p,
+        _ => return Ok(),
+    }
+    if p.invisible { return Ok() }
+    let inner = src(cx, p.inner)
+    // A `{` inside could be read as the block of an `if` or `while` without them.
+    // On more than one line, the parentheses carry the expression across the line breaks.
+    if mem.index_of(u8, inner, b'{').is_some() or
+        mem.index_of(u8, inner, 10).is_some() or
+        has_comment(cx, span(cx, id)) {
+        return Ok()
+    }
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, inner)
+}
+
+fn needless_parens(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    match k {
+        Kind.If(x) => unneeded_paren(cx, x.cond, out),
+        Kind.While(x) => unneeded_paren(cx, x.cond, out),
+        Kind.Match(x) => unneeded_paren(cx, x.scrutinee, out),
+        Kind.Return(x) => match x.value {
+            Some(v) => unneeded_paren(cx, v, out),
+            None => Ok(),
+        },
+        Kind.Let(x) => unneeded_paren(cx, x.value, out),
+        Kind.Var(x) => unneeded_paren(cx, x.value, out),
+        Kind.Assign(x) => unneeded_paren(cx, x.value, out),
+        Kind.Block(b) => match b.tail {
+            Some(t) => unneeded_paren(cx, t, out),
+            None => Ok(),
+        },
+        _ => Ok(),
+    }
+}
+
+fn array_length(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let (ty, value) = match k {
+        Kind.Let(x) => (x.ty ?? return Ok(), x.value),
+        Kind.Var(x) => (x.ty ?? return Ok(), x.value),
+        _ => return Ok(),
+    }
+    let at = match kind(cx, ty) {
+        Some(Kind.ArrayType(at)) => at,
+        _ => return Ok(),
+    }
+    if not (kind(cx, at.length) is Some(Kind.IntLit(_))) { return Ok() }
+    let elems = match kind(cx, value) {
+        Some(Kind.ArrayLit(l)) => l.elems.len,
+        _ => return Ok(),
+    }
+    if (decimal_value(src(cx, at.length)) ?? return Ok()) != elems { return Ok() }
+    let sp = span(cx, at.length)
+    out.fix(at.length, sp.start, sp.end, sp.start, "_")
+}
+
+// The value of a decimal literal's digits (no suffix, no `_`).
+fn decimal_value(s: []u8) ?u32 {
+    if s.len == 0 or s.len > 9 { return None }
+    var v: u32 = 0
+    for b in s {
+        if not is_digit(b) { return None }
+        v = v *% 10 +% (b -% b'0') as u32
+    }
+    Some(v)
+}
+
+fn let_and_return(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let b = match k {
+        Kind.Block(b) => b,
+        _ => return Ok(),
+    }
+    if b.is_unsafe or b.is_comptime { return Ok() }
+    let tail = b.tail ?? return Ok()
+    let name = name_of(cx, tail) ?? return Ok()
+    let stmts = cx.a.list(b.stmts)
+    let last = *(stmts.get(stmts.len -% 1) ?? return Ok())
+    for s in stmts {
+        match kind(cx, s) {
+            Some(Kind.Defer(_)) | Some(Kind.ErrDefer(_)) => return Ok(),
+            _ => {},
+        }
+    }
+    let l = match kind(cx, last) {
+        Some(Kind.Let(l)) => l,
+        _ => return Ok(),
+    }
+    if l.ty.is_some() or l.else_.is_some() { return Ok() }
+    match kind(cx, l.pattern) {
+        Some(Kind.BindPat(p)) => if p.mutable or cx.a.name(p.name) != name { return Ok() },
+        _ => return Ok(),
+    }
+    let ls = span(cx, last)
+    let ts = span(cx, tail)
+    if has_comment(cx, Span {
+        file: ls.file,
+        start: ls.end,
+        end: ts.start,
+        expansion: ls.expansion
+    }) {
+        return Ok()
+    }
+    out.fix(id, ls.start, ts.end, ls.start, src(cx, l.value))
+}
+
+fn needless_bool(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let x = match k {
+        Kind.If(x) => x,
+        _ => return Ok(),
+    }
+    if x.is_comptime { return Ok() }
+    let then_v = bool_lit(cx, value_of(cx, x.then) ?? return Ok()) ?? return Ok()
+    let e = x.else_ ?? return Ok()
+    if block(cx, e).is_none() { return Ok() }
+    let else_v = bool_lit(cx, value_of(cx, e) ?? return Ok()) ?? return Ok()
+    if then_v == else_v { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add_truth(cx, x.cond, then_v, &mut rep)?
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// The path a pattern names (`Some` of `Some(v)`, `None`), and its payload pattern.
+fn variant_pat(cx: &Cx, pat: NodeId) ?([]u8, ?NodeId) {
+    match kind(cx, pat) {
+        Some(Kind.EnumPat(p)) => Some((src(cx, p.path), p.sub)),
+        // `None` alone parses as a binding; sema resolves it to the variant.
+        Some(Kind.BindPat(_)) | Some(Kind.Name(_)) => Some((src(cx, pat), None)),
+        _ => None,
+    }
+}
+
+// The name a pattern `Some(v)` (`variant`) binds.
+fn binds(cx: &Cx, pat: NodeId, variant: []u8) ?[]u8 {
+    let (path, sub) = variant_pat(cx, pat) ?? return None
+    if path != variant { return None }
+    match kind(cx, sub ?? return None) {
+        Some(Kind.BindPat(b)) => if b.mutable { None } else { Some(cx.a.name(b.name)) },
+        _ => None,
+    }
+}
+
+fn path_is(cx: &Cx, pat: NodeId, variant: []u8) bool {
+    match variant_pat(cx, pat) {
+        Some((path, _)) => path == variant,
+        None => false,
+    }
+}
+
+fn is_wild(cx: &Cx, pat: NodeId) bool { kind(cx, pat) is Some(Kind.WildPat) }
+
+// `variant` alone, or with a `_` payload (`None`, `Err(_)`).
+fn names_variant(cx: &Cx, pat: NodeId, variant: []u8) bool {
+    let (path, sub) = variant_pat(cx, pat) ?? return false
+    path == variant and (sub is None or is_wild(cx, sub ?? return false))
+}
+
+// The two arms of a user's `match`: (pattern, body) each.
+fn two_arms(cx: &Cx, m: &ast.Match) ?((NodeId, NodeId), (NodeId, NodeId)) {
+    if m.origin != 0 or m.arms.len != 2 { return None }
+    let arms = cx.a.list(m.arms)
+    let a = match kind(cx, *(arms.get(0) ?? return None)) {
+        Some(Kind.MatchArm(x)) => (x.pattern, x.body),
+        _ => return None,
+    }
+    let b = match kind(cx, *(arms.get(1) ?? return None)) {
+        Some(Kind.MatchArm(x)) => (x.pattern, x.body),
+        _ => return None,
+    }
+    Some((a, b))
+}
+
+// `x ?? d` for the default arm `d` (a body: `{ .. }` keeps its braces).
+fn add_default(cx: &Cx, scrut: NodeId, d: NodeId, out: &mut List(u8)) Abort!bool {
+    if is_empty_block(cx, d) { return Ok(false) }
+    add_operand(cx, scrut, out)?
+    add(out, " ?? ")?
+    let v = value_of(cx, d) ?? d
+    if kind(cx, v) is Some(Kind.Binary(_)) {
+        add(out, "(")?
+        add(out, src(cx, v))?
+        add(out, ")")?
+    } else {
+        add(out, src(cx, v))?
+    }
+    Ok(true)
+}
+
+fn unwrap_or(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    match k {
+        Kind.Match(m) => {
+            let ((pa, ba), (pb, bb)) = two_arms(cx, m) ?? return Ok()
+            let (some_body, none_pat, none_body) = if path_is(cx, pa, "Some") {
+                ((pa, ba), pb, bb)
+            } else {
+                ((pb, bb), pa, ba)
+            }
+            let v = binds(cx, some_body.0, "Some") ?? return Ok()
+            if not is_name(cx, value_of(cx, some_body.1) ?? return Ok(), v) { return Ok() }
+            if not (names_variant(cx, none_pat, "None") or is_wild(cx, none_pat)) { return Ok() }
+            if not add_default(cx, m.scrutinee, none_body, &mut rep)? { return Ok() }
+        },
+        Kind.If(x) => {
+            if x.is_comptime { return Ok() }
+            let t = match kind(cx, x.cond) {
+                Some(Kind.Is(t)) => t,
+                _ => return Ok(),
+            }
+            let v = binds(cx, t.pattern, "Some") ?? return Ok()
+            if not is_name(cx, value_of(cx, x.then) ?? return Ok(), v) { return Ok() }
+            let e = x.else_ ?? return Ok()
+            if block(cx, e).is_none() { return Ok() }
+            if not add_default(cx, t.scrutinee, e, &mut rep)? { return Ok() }
+        },
+        _ => return Ok(),
+    }
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// Whether `empty` (a pattern whose arm does nothing) covers what `taken` does not.
+fn complements(cx: &Cx, taken: NodeId, empty: NodeId) bool {
+    if is_wild(cx, empty) { return true }
+    let (path, _) = variant_pat(cx, taken) ?? return false
+    (path == "Some" and names_variant(cx, empty, "None")) or
+        (path == "Ok" and names_variant(cx, empty, "Err")) or
+        (path == "Err" and names_variant(cx, empty, "Ok"))
+}
+
+fn single_arm_match(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let m = match k {
+        Kind.Match(m) => m,
+        _ => return Ok(),
+    }
+    let ((pa, ba), (pb, bb)) = two_arms(cx, m) ?? return Ok()
+    let (pat, body) = if is_empty_block(cx, bb) and complements(cx, pa, pb) {
+        (pa, ba)
+    } else if is_empty_block(cx, ba) and complements(cx, pb, pa) and not is_wild(cx, pb) {
+        (pb, bb)
+    } else {
+        return Ok()
+    }
+    if is_wild(cx, pat) or is_empty_block(cx, body) { return Ok() }
+    // Only a statement: a `match` used as a value keeps its arms.
+    match kind(cx, parent(cx, id) ?? return Ok()) {
+        Some(Kind.ExprStmt(_)) | Some(Kind.Block(_)) => {},
+        _ => return Ok(),
+    }
+    let scrut = src(cx, m.scrutinee)
+    if mem.index_of(u8, scrut, b'{').is_some() { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, "if ")?
+    add_operand(cx, m.scrutinee, &mut rep)?
+    add(&mut rep, " is ")?
+    add(&mut rep, src(cx, pat))?
+    if block(cx, body).is_some() {
+        add(&mut rep, " ")?
+        let deeper = indent_of(cx, span(cx, body).start) -% indent_of(cx, span(cx, id).start)
+        add_dedented(&mut rep, src(cx, body), deeper)?
+    } else {
+        add(&mut rep, " { ")?
+        add(&mut rep, src(cx, body))?
+        add(&mut rep, " }")?
+    }
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// The method that takes the value out after check `check`, and the variant binding it.
+fn unwrap_after(check: []u8) ?([]u8, []u8) {
+    if check == "is_some" { return Some(("unwrap", "Some")) }
+    if check == "is_ok" { return Some(("unwrap", "Ok")) }
+    if check == "is_err" { return Some(("unwrap_err", "Err")) }
+    None
+}
+
+fn last_segment(p: []u8) []u8 {
+    var i = p.len
+    while i > 0 {
+        i = i -% 1
+        if byte_at(p, i) == b'.' { return p.slice(i +% 1, p.len) ?? p }
+    }
+    p
+}
+
+fn checked_unwrap(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let x = match k {
+        Kind.If(x) => x,
+        _ => return Ok(),
+    }
+    if x.is_comptime { return Ok() }
+    let c = match kind(cx, unparen(cx, x.cond)) {
+        Some(Kind.Call(c)) => c,
+        _ => return Ok(),
+    }
+    if c.args.len != 0 { return Ok() }
+    let f = match kind(cx, c.callee) {
+        Some(Kind.Field(f)) => f,
+        _ => return Ok(),
+    }
+    let (method, variant) = unwrap_after(cx.a.name(f.name)) ?? return Ok()
+    if not is_path(cx, f.base) { return Ok() }
+    let recv = src(cx, f.base)
+    let body = src(cx, x.then)
+    let bind = last_segment(recv)
+    // Every mention of the receiver in the block is `recv.method()`, and the bound name is new there.
+    var call = List(u8).init(out.fixes.alloc)
+    defer call.deinit()
+    add(&mut call, recv)?
+    add(&mut call, ".")?
+    add(&mut call, method)?
+    add(&mut call, "()")?
+    var rewritten = List(u8).init(out.fixes.alloc)
+    defer rewritten.deinit()
+    var from: usize = 0
+    var found = false
+    while word_at(body, from, recv) is Some(at) {
+        let rest = body.slice(at, body.len) ?? ""
+        if not mem.starts_with(u8, rest, call.as_slice()) { return Ok() }
+        add(&mut rewritten, body.slice(from, at) ?? "")?
+        add(&mut rewritten, bind)?
+        from = at +% call.len()
+        found = true
+    }
+    if not found { return Ok() }
+    add(&mut rewritten, body.slice(from, body.len) ?? "")?
+    if recv != bind and mentions(body, bind) { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, recv)?
+    add(&mut rep, " is ")?
+    add(&mut rep, variant)?
+    add(&mut rep, "(")?
+    add(&mut rep, bind)?
+    add(&mut rep, ") ")?
+    add(&mut rep, rewritten.as_slice())?
+    let cs = span(cx, x.cond)
+    out.fix(id, cs.start, span(cx, x.then).end, cs.start, rep.as_slice())
+}
+
+// The error a `return Err(..)` arm body returns: the argument of `Err`.
+fn returned_err(cx: &Cx, body: NodeId) ?NodeId {
+    let r = match kind(cx, value_of(cx, body) ?? return None) {
+        Some(Kind.Return(r)) => r,
+        _ => return None,
+    }
+    let c = match kind(cx, r.value ?? return None) {
+        Some(Kind.Call(c)) => c,
+        _ => return None,
+    }
+    if not is_name(cx, c.callee, "Err") or c.args.len != 1 { return None }
+    Some(*(cx.a.list(c.args).get(0) ?? return None))
+}
+
+fn manual_try(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let m = match k {
+        Kind.Match(m) => m,
+        _ => return Ok(),
+    }
+    let ((pa, ba), (pb, bb)) = two_arms(cx, m) ?? return Ok()
+    let ((ok_pat, ok_body), (err_pat, err_body)) = if path_is(cx, pa, "Ok") {
+        ((pa, ba), (pb, bb))
+    } else {
+        ((pb, bb), (pa, ba))
+    }
+    let v = binds(cx, ok_pat, "Ok") ?? return Ok()
+    if not is_name(cx, value_of(cx, ok_body) ?? return Ok(), v) { return Ok() }
+    let e = binds(cx, err_pat, "Err") ?? return Ok()
+    let arg = returned_err(cx, err_body) ?? return Ok()
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add_operand(cx, m.scrutinee, &mut rep)?
+    if is_name(cx, arg, e) {
+        add(&mut rep, "?")?
+    } else {
+        // `return Err(F(e))`: `.map_err(F)?`.
+        let c = match kind(cx, arg) {
+            Some(Kind.Call(c)) => c,
+            _ => return Ok(),
+        }
+        if c.args.len != 1 or not is_path(cx, c.callee) { return Ok() }
+        if not is_name(cx, *(cx.a.list(c.args).get(0) ?? return Ok()), e) { return Ok() }
+        add(&mut rep, ".map_err(")?
+        add(&mut rep, src(cx, c.callee))?
+        add(&mut rep, ")?")?
+    }
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+// Whether `stmt` is `i += 1`, `i +%= 1`, `i = i + 1` or `i = i +% 1`.
+fn is_step(cx: &Cx, stmt: NodeId, i: []u8) bool {
+    let s = match kind(cx, stmt) {
+        Some(Kind.Assign(s)) => s,
+        _ => return false,
+    }
+    if not is_name(cx, s.target, i) { return false }
+    if s.op == Op.AddSet or s.op == Op.AddWrapSet { return src(cx, s.value) == "1" }
+    if s.op != Op.Set { return false }
+    match kind(cx, s.value) {
+        Some(Kind.Binary(b)) => (b.op == Op.Add or b.op == Op.AddWrap) and
+            is_name(cx, b.lhs, i) and
+            src(cx, b.rhs) == "1",
+        _ => false,
+    }
+}
+
+// In loop body `body`: a `continue` of this loop, or another write of `i`.
+fn loop_body_blocks(alloc: mem.Allocator, cx: &Cx, body: Span, step: NodeId, i: []u8) bool {
+    var nested = List(Span).init(alloc)
+    defer nested.deinit()
+    var j: u32 = 0
+    while j < cx.a.len() {
+        let id = node_at(j) ?? break
+        j = j +% 1
+        let n = cx.a.get(id) ?? continue
+        if n.span.start < body.start or n.span.end > body.end or id.eq(step) { continue }
+        match n.kind {
+            Kind.While(_) | Kind.For(_) | Kind.Loop(_) | Kind.Closure(_) => {
+                if nested.push(n.span).is_err() { return true }
+            },
+            Kind.Assign(s) => if is_name(cx, s.target, i) { return true },
+            Kind.Unary(u) => if u.op == Op.RefMut and is_name(cx, u.operand, i) { return true },
+            _ => {},
+        }
+    }
+    j = 0
+    while j < cx.a.len() {
+        let id = node_at(j) ?? break
+        j = j +% 1
+        let n = cx.a.get(id) ?? continue
+        if not (n.kind is Kind.Continue) or n.span.start < body.start or n.span.end > body.end {
+            continue
+        }
+        var inner = false
+        for sp in nested {
+            if sp.start <= n.span.start and n.span.end <= sp.end { inner = true }
+        }
+        if not inner { return true }
+    }
+    false
+}
+
+// Whether the loop bound `bound` is the same on every round of `body`: a
+// literal, a name the body does not write, or `x.len` / `x.len()` of a path
+// the body only reads (`x.get(..)`, `x[..]`, `x.len`).
+fn stable_bound(cx: &Cx, bound: NodeId, body: []u8) bool {
+    var at = bound
+    while true {
+        at = match kind(cx, at) {
+            Some(Kind.Paren(p)) => p.inner,
+            Some(Kind.Cast(c)) => c.expr,
+            _ => break,
+        }
+    }
+    if kind(cx, at) is Some(Kind.IntLit(_)) { return true }
+    // `first + count`: each side stable (no deeper: `a + b + c` reads as `(a + b) + c`).
+    if kind(cx, at) is Some(Kind.Binary(b)) {
+        return stable_leaf(cx, b.lhs, body) and stable_leaf(cx, b.rhs, body)
+    }
+    stable_leaf(cx, at, body)
+}
+
+// A literal, a path the body does not write, or `x.len()` of such a path.
+fn stable_leaf(cx: &Cx, at: NodeId, body: []u8) bool {
+    if kind(cx, at) is Some(Kind.IntLit(_)) { return true }
+    let path = match kind(cx, at) {
+        Some(Kind.Call(c)) => match kind(cx, c.callee) {
+            Some(Kind.Field(f)) => if cx.a.name(f.name) == "len" and c.args.len == 0 {
+                f.base
+            } else {
+                return false
+            },
+            _ => return false,
+        },
+        _ => at,
+    }
+    if not is_path(cx, path) { return false }
+    let p = src(cx, path)
+    only_read(body, p.slice(0, mem.index_of(u8, p, b'.') ?? p.len) ?? p)
+}
+
+// Every mention of `x` in `body` reads it: followed by `.len`, `.get(`, `[`
+// or nothing that writes (`x.push(..)`, `x = ..`, `&mut x` do).
+fn only_read(body: []u8, x: []u8) bool {
+    var from: usize = 0
+    while word_at(body, from, x) is Some(at) {
+        from = at +% x.len
+        if mem.ends_with(u8, body.slice(0, at) ?? "", "&mut ") { return false }
+        // Past the fields read through it (`x.a.b`), up to a method call or what follows.
+        var end = from
+        while byte_at(body, end) == b'.' {
+            var k = end +% 1
+            while is_ident_byte(byte_at(body, k)) { k = k +% 1 }
+            if byte_at(body, k) == b'(' {
+                let method = body.slice(end +% 1, k) ?? ""
+                if not is_read_method(method) { return false }
+            }
+            end = k
+        }
+        if writes(trimmed(body.slice(end, body.len) ?? "")) { return false }
+    }
+    true
+}
+
+fn is_read_method(m: []u8) bool {
+    for r in ["len", "get", "iter", "as_slice", "slice", "is_empty", "contains"] {
+        if m == r { return true }
+    }
+    false
+}
+
+// Whether `rest` (after a place) starts an assignment to it: `=` (not `==`) or `+=`, `-%=`, ...
+fn writes(rest: []u8) bool {
+    if mem.starts_with(u8, rest, "==") { return false }
+    if mem.starts_with(u8, rest, "=") { return true }
+    var i: usize = 0
+    while i < 2 and mem.index_of(u8, "+-*/%&|^", byte_at(rest, i)).is_some() { i = i +% 1 }
+    i > 0 and byte_at(rest, i) == b'='
+}
+
+fn is_int_type(s: []u8) bool {
+    for t in ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"] {
+        if s == t { return true }
+    }
+    false
+}
+
+fn trimmed(s: []u8) []u8 {
+    var i: usize = 0
+    while byte_at(s, i) == b' ' { i = i +% 1 }
+    s.slice(i, s.len) ?? ""
+}
+
+fn range_loop(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let w = match k {
+        Kind.While(w) => w,
+        _ => return Ok(),
+    }
+    if w.lowered.is_some() { return Ok() }
+    let cmp = match kind(cx, unparen(cx, w.cond)) {
+        Some(Kind.Binary(b)) => if b.op == Op.Lt { b } else { return Ok() },
+        _ => return Ok(),
+    }
+    let i = name_of(cx, cmp.lhs) ?? return Ok()
+    let body = block(cx, w.body) ?? return Ok()
+    if body.tail.is_some() { return Ok() }
+    let stmts = cx.a.list(body.stmts)
+    let step = *(stmts.get(stmts.len -% 1) ?? return Ok())
+    if not is_step(cx, step, i) { return Ok() }
+    // The counter is declared right before the loop and not used after it.
+    let wid = match parent(cx, id) {
+        Some(p) => if kind(cx, p) is Some(Kind.ExprStmt(_)) { p } else { id },
+        None => id,
+    }
+    let (siblings, at) = stmt_place(cx, wid) ?? return Ok()
+    if at == 0 { return Ok() }
+    let decl = *(siblings.get(at -% 1) ?? return Ok())
+    let v = match kind(cx, decl) {
+        Some(Kind.Var(v)) => v,
+        _ => return Ok(),
+    }
+    if cx.a.name(v.name) != i { return Ok() }
+    let bsp = span(cx, w.body)
+    if loop_body_blocks(out.fixes.alloc, cx, bsp, step, i) { return Ok() }
+    let wsp = span(cx, id)
+    var after_end = wsp.end
+    for s in siblings.slice(at +% 1, siblings.len) ?? &[] { after_end = span(cx, s).end }
+    match parent(cx, wid) {
+        Some(p) => if block(cx, p) is Some(pb) and pb.tail is Some(t) {
+            after_end = span(cx, t).end
+        },
+        None => {},
+    }
+    if mentions(text_of(cx, wsp.end, after_end), i) { return Ok() }
+    let dsp = span(cx, decl)
+    let body_text = src(cx, w.body)
+    // `var i: u32 = 0` with a literal bound: the range's start carries the type (`0u32..3`).
+    var suffix: []u8 = ""
+    if v.ty is Some(t) and kind(cx, cmp.rhs) is Some(Kind.IntLit(_)) {
+        if not is_int_type(src(cx, t)) or decimal_value(src(cx, v.value)).is_none() { return Ok() }
+        suffix = src(cx, t)
+    }
+    let ssp = span(cx, step)
+    let (cut_a, cut_b) = whole_lines(cx, ssp.start, ssp.end)
+    // A bound the body may change, or a step it cannot cut out, keeps the `while`.
+    if not stable_bound(cx, cmp.rhs, body_text) or cut_a == ssp.start { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, "for ")?
+    add(&mut rep, i)?
+    add(&mut rep, " in ")?
+    add(&mut rep, src(cx, v.value))?
+    add(&mut rep, suffix)?
+    add(&mut rep, "..")?
+    add(&mut rep, src(cx, cmp.rhs))?
+    add(&mut rep, " ")?
+    add(&mut rep, text_of(cx, bsp.start, cut_a))?
+    add(&mut rep, text_of(cx, cut_b, bsp.end))?
+    out.fix(id, dsp.start, wsp.end, dsp.start, rep.as_slice())
+}
+
+fn if_not_else(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let x = match k {
+        Kind.If(x) => x,
+        _ => return Ok(),
+    }
+    if x.is_comptime { return Ok() }
+    let e = x.else_ ?? return Ok()
+    if block(cx, e).is_none() or block(cx, x.then).is_none() { return Ok() }
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, "if ")?
+    match kind(cx, unparen(cx, x.cond)) {
+        Some(Kind.Unary(u)) => {
+            if u.op != Op.Not { return Ok() }
+            add(&mut rep, src(cx, unparen(cx, u.operand)))?
+        },
+        Some(Kind.Binary(b)) => {
+            if b.op != Op.Ne { return Ok() }
+            add(&mut rep, src(cx, b.lhs))?
+            add(&mut rep, " == ")?
+            add(&mut rep, src(cx, b.rhs))?
+        },
+        _ => return Ok(),
+    }
+    let ts = span(cx, x.then)
+    let es = span(cx, e)
+    if has_comment(cx, Span {
+        file: ts.file,
+        start: ts.end,
+        end: es.start,
+        expansion: ts.expansion
+    }) {
+        return Ok()
+    }
+    add(&mut rep, " ")?
+    add(&mut rep, src(cx, e))?
+    add(&mut rep, " else ")?
+    add(&mut rep, src(cx, x.then))?
+    let sp = span(cx, id)
+    out.fix(id, sp.start, sp.end, sp.start, rep.as_slice())
+}
+
+fn missing_docs(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let (head, name, at) = match k {
+        Kind.FnDecl(f) => (f.head, cx.a.name(f.name), f.name_span),
+        Kind.ConstDecl(c) => (c.head, cx.a.name(c.name), c.name_span),
+        _ => return Ok(),
+    }
+    if not head.is_pub or head.doc.is_some() or name == "main" or in_test(cx, at.start) {
+        return Ok()
+    }
+    out.flag(id, at.start, at.end)
+}
+
+fn long_function(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let f = match k {
+        Kind.FnDecl(f) => f,
+        _ => return Ok(),
+    }
+    var lines: u32 = 0
+    for b in src(cx, f.body ?? return Ok()) {
+        if b == 10 { lines = lines +% 1 }
+    }
+    if lines <= LONG_FUNCTION_LINES { return Ok() }
+    out.flag(id, f.name_span.start, f.name_span.end)
+}
+
+// `s3`, `z5`, `h8_20`: one or two letters, digits, and `_digits` groups;
+// `x1`, `y2`, `z0` (coordinates) are fine.
+fn is_throwaway(name: []u8) bool {
+    var i: usize = 0
+    while i < name.len and byte_at(name, i) >= b'a' and byte_at(name, i) <= b'z' { i = i +% 1 }
+    if i == 0 or i > 2 or i == name.len { return false }
+    let first = byte_at(name, 0)
+    if i == 1 and (first == b'x' or first == b'y' or first == b'z') { return false }
+    if not is_digit(byte_at(name, i)) { return false }
+    while i < name.len {
+        let b = byte_at(name, i)
+        if not is_digit(b) and not (b == b'_' and is_digit(byte_at(name, i +% 1))) { return false }
+        i = i +% 1
+    }
+    true
+}
+
+fn throwaway_name(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let (name, at) = match k {
+        Kind.BindPat(b) => (cx.a.name(b.name), span(cx, id)),
+        Kind.Var(v) => (cx.a.name(v.name), v.name_span),
+        Kind.Param(p) => (cx.a.name(p.name), p.name_span),
+        _ => return Ok(),
+    }
+    if not is_throwaway(name) or in_test(cx, at.start) { return Ok() }
+    out.flag(id, at.start, at.end)
+}
+
+fn allocator_first(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
+    let f = match k {
+        Kind.FnDecl(f) => f,
+        _ => return Ok(),
+    }
+    var pos: usize = 0
+    var first: usize = 0
+    for p in cx.a.list(f.params) {
+        let pk = match kind(cx, p) {
+            Some(Kind.Param(pk)) => pk,
+            _ => return Ok(),
+        }
+        if pos == 0 and cx.a.name(pk.name) == "self" { first = 1 }
+        if last_segment(src(cx, pk.ty)) == "Allocator" {
+            if pos > first { return out.flag(p, pk.name_span.start, pk.name_span.end) }
+            return Ok()
+        }
+        pos = pos +% 1
+    }
+    Ok()
+}
+
+fn unwrap(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let c = match k {
+        Kind.Call(c) => c,
+        _ => return Ok(),
+    }
+    if c.args.len != 0 { return Ok() }
+    let f = match kind(cx, c.callee) {
+        Some(Kind.Field(f)) => f,
+        _ => return Ok(),
+    }
+    if cx.a.name(f.name) != "unwrap" or in_test(cx, f.name_span.start) { return Ok() }
+    out.flag(id, f.name_span.start, span(cx, id).end)
+}
+
+// The full path of call `c`'s callee, its first name replaced by the import
+// it names (`heap.page` after `import std.heap`), into `out`.
+fn callee_path(cx: &Cx, callee: NodeId, out: &mut List(u8)) Abort!bool {
+    if not is_path(cx, callee) { return Ok(false) }
+    let p = src(cx, callee)
+    let first = match mem.index_of(u8, p, b'.') {
+        Some(i) => p.slice(0, i) ?? p,
+        None => p,
+    }
+    var start: usize = 0
+    while mem.index_of(u8, cx.imps.slice(start, cx.imps.len) ?? "", 10) is Some(nl) {
+        let line = cx.imps.slice(start, start +% nl) ?? ""
+        start = start +% nl +% 1
+        let eq = mem.index_of(u8, line, b'=') ?? continue
+        if (line.slice(0, eq) ?? "") == first {
+            add(out, line.slice(eq +% 1, line.len) ?? "")?
+            add(out, p.slice(first.len, p.len) ?? "")?
+            return Ok(true)
+        }
+    }
+    add(out, p)?
+    Ok(true)
+}
+
+fn heap_page(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let c = match k {
+        Kind.Call(c) => c,
+        _ => return Ok(),
+    }
+    var path = List(u8).init(out.fixes.alloc)
+    defer path.deinit()
+    if not callee_path(cx, c.callee, &mut path)? or path.as_slice() != "std.heap.page" {
+        return Ok()
+    }
+    let sp = span(cx, id)
+    if in_test(cx, sp.start) or inside_fn(cx, id, "main") { return Ok() }
+    out.flag(id, sp.start, sp.end)
+}
+
+// The `TODO` / `FIXME` markers of the comments not followed by `(owner)`.
+fn todo_owner(cx: &Cx, out: &mut Out) Abort!void {
+    let anchor = *(cx.items.get(0) ?? return Ok())
+    for c in cx.comments {
+        let t = text_of(cx, c.start, c.end)
+        for marker in ["TODO", "FIXME"] {
+            let at = word_at(t, 0, marker) ?? continue
+            if byte_at(t, at +% marker.len) == b'(' { continue }
+            let start = c.start +% (u32.try_from(at) ?? 0)
+            let holder = item_at(cx, start) ?? anchor
+            out.flag(holder, start, start +% (u32.try_from(marker.len) ?? 0))?
+        }
+    }
+    Ok()
+}
+
+fn item_at(cx: &Cx, at: u32) ?NodeId {
+    for it in cx.items {
+        let sp = span(cx, it)
+        if sp.start <= at and at < sp.end { return Some(it) }
+    }
+    None
+}
+
+fn process_in_library(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let d = match k {
+        Kind.ImportDecl(d) => d,
+        _ => return Ok(),
+    }
+    var path = List(u8).init(out.fixes.alloc)
+    defer path.deinit()
+    var first = true
+    for s in cx.a.sym_list(d.path) {
+        if not first { add(&mut path, ".")? }
+        first = false
+        add(&mut path, cx.a.name(s))?
+    }
+    let p = path.as_slice()
+    let capability = p == "std.process" or
+        p == "std.net" or
+        mem.starts_with(u8, p, "std.process.") or
+        mem.starts_with(u8, p, "std.net.")
+    if not capability { return Ok() }
+    for it in cx.items {
+        if kind(cx, it) is Some(Kind.FnDecl(f)) and cx.a.name(f.name) == "main" { return Ok() }
+    }
+    let sp = span(cx, id)
+    out.flag(id, sp.start, sp.end)
+}
+
+// The start of the line holding `at`.
+fn line_start(cx: &Cx, at: u32) u32 {
+    var a = at
+    while a > 0 and byte_at(cx.text, (a -% 1) as usize) != 10 { a = a -% 1 }
+    a
+}
+
+// A `// SAFETY:` comment inside `sp` or ending on the line above it.
+fn has_safety_comment(cx: &Cx, sp: Span) bool {
+    let line = line_start(cx, sp.start)
+    let above = if line > 0 { line_start(cx, line -% 1) } else { 0 }
+    for c in cx.comments {
+        if c.end < above or c.start > sp.end { continue }
+        if mem.index_of_slice(u8, text_of(cx, c.start, c.end), "SAFETY:").is_some() { return true }
+    }
+    false
+}
+
+fn unsafe_deref(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let b = match k {
+        Kind.Block(b) => b,
+        _ => return Ok(),
+    }
+    if not b.is_unsafe { return Ok() }
+    // In a safe `pub fn`.
+    var up = parent(cx, id)
+    var safe_pub = false
+    while up is Some(p) {
+        if kind(cx, p) is Some(Kind.FnDecl(f)) {
+            safe_pub = f.head.is_pub and not f.is_unsafe
+            break
+        }
+        up = parent(cx, p)
+    }
+    let sp = span(cx, id)
+    if not safe_pub or has_safety_comment(cx, sp) { return Ok() }
+    var derefs = false
+    var j: u32 = 0
+    while j < cx.a.len() and not derefs {
+        let n = cx.a.get(node_at(j) ?? break) ?? break
+        j = j +% 1
+        if n.span.start >= sp.start and
+            n.span.end <= sp.end and
+            n.kind is Kind.Unary(u) and
+            u.op == Op.Deref {
+            derefs = true
+        }
+    }
+    if not derefs { return Ok() }
+    // The comment goes on a line of its own above the statement holding the block.
+    let line = line_start(cx, sp.start)
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, text_of(cx, line, line +% (u32.try_from(indent_of(cx, sp.start)) ?? 0)))?
+    add(&mut rep, "// SAFETY: TODO(owner): why the pointer is valid here\n")?
+    add(&mut rep, text_of(cx, line, sp.start))?
+    out.fix(id, line, sp.start, sp.start, rep.as_slice())
+}

@@ -15,7 +15,7 @@ fn tags_equal(a: []u8, b: []u8) bool {
     for i in 0..a.len {
         let x = a.get(i) ?? return false
         let y = b.get(i) ?? return false
-        diff = diff | (*x ^ *y)
+        diff |= *x ^ *y
     }
     diff == 0
 }

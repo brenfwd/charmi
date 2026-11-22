@@ -20,7 +20,7 @@ pub fn main(env: Env) !void {
     out.println("sum 0..5 = {}", total)?
     let squares = [0u32, 1, 4, 9, 16]
     var sq: u32 = 0
-    for i in 0..5 { sq = sq +% squares[i] }  // `i` indexes, so it is a `usize` (else an `i32`)
+    for i in 0..5 { sq +%= squares[i] }  // `i` indexes, so it is a `usize` (else an `i32`)
     out.println("sum of squares = {}", sq)?
 
     for (i, w) in ["a", "b", "c"].enumerate() { out.print("{}={} ", i, w)? }

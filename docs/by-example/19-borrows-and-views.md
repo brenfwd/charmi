@@ -29,7 +29,7 @@ const NAMES: [_][]u8 = ["zero", "one"]
 fn name(k: usize) &[]u8 { NAMES.get(k) ?? &"many" }
 
 fn bump_all(xs: &mut List(u32)) void {
-    for x in xs.iter_mut() { *x = *x +% 1 }
+    for x in xs.iter_mut() { *x +%= 1 }
 }
 
 pub fn main(env: Env) !void {

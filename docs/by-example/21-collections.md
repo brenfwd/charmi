@@ -50,7 +50,7 @@ pub fn main(env: Env) !void {
     let text: Str = "a b a c b a"
     for w in text.split(' ') {
         let c = counts.entry(w, 0)?  // insert 0 if missing, then a `&mut` to the value
-        *c = *c +% 1
+        *c +%= 1
     }
     let key: Str = "a"
     out.println("map: {} keys, a = {}", counts.len(), *(counts.get(&key) ?? &0))?
