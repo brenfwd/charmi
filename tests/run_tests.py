@@ -2441,9 +2441,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
                          "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "
                          f"(default {REMOTE_EVERY})")
-    ap.add_argument("--no-fork", action="store_true",
-                    help="start a compiler process per compile instead of forking it from a compile server "
-                         "(also CHARMI_NO_FORKSERVER=1)")
     return ap
 
 
