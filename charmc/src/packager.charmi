@@ -1,0 +1,692 @@
+// packager: the reproducible release tarball of `charmi package` (docs/proposals/app-packager.md): a ustar writer with fixed owners, modes and times, the static-binary check, the hook command, and the
+// `SHA256SUMS` text.  Pure functions over byte lists, so every rule has a test here; pkgcmd.package does the I/O.
+
+import diagnostics.Abort
+import std.collections.List
+import std.compress.gzip
+import std.crypto.hash
+import std.heap
+import std.mem
+import std.testing
+
+const BLOCK: usize = 512
+const GZIP_LEVEL: u8 = 9
+const MODE_PLAIN: u64 = 420  // 0644
+const MODE_EXEC: u64 = 493  // 0755
+const SLASH: u8 = 47
+
+// ustar header (POSIX.1-1988): field widths in order; `put_header` writes them in this order.
+const W_NAME: usize = 100
+const W_MODE: usize = 8
+const W_UID: usize = 8
+const W_GID: usize = 8
+const W_SIZE: usize = 12
+const W_MTIME: usize = 12
+const W_CHECKSUM: usize = 8
+const W_LINK: usize = 100
+const W_OWNER: usize = 32
+const W_DEVICE: usize = 8
+const W_PREFIX: usize = 155
+const W_PAD: usize = 12
+const OFF_CHECKSUM: usize = 148
+const OFF_TYPE: usize = 156
+const OFF_PREFIX: usize = 345
+const NO_ITEM: usize = 18446744073709551615
+
+fn byte_at(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+/// One staged file: where its path and bytes sit in the `Staging` arenas, and whether it is executable.
+pub const Item = struct {
+    pub path_at: usize,
+    pub path_len: usize,
+    pub data_at: usize,
+    pub data_len: usize,
+    pub exec: bool,
+}
+
+/// The files of one archive, in any order (`write_tar` sorts them); paths and bytes live in two arenas.
+pub const Staging = linear struct {
+    pub items: List(Item),
+    pub names: List(u8),
+    pub blobs: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Staging {
+        Staging {
+            items: List(Item).init(alloc),
+            names: List(u8).init(alloc),
+            blobs: List(u8).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Staging { items, names, blobs } = self
+        items.deinit()
+        names.deinit()
+        blobs.deinit()
+    }
+
+    /// Stages a copy of `data` at `path` (relative, `/`-separated).  False: the path cannot be written in a ustar
+    /// header (over 255 bytes, or no `/` splits it into a 155-byte prefix and a 100-byte name).
+    pub fn put(self: &mut Self, path: []u8, data: []u8, exec: bool) Abort!bool {
+        if not splits(path) { return Ok(false) }
+        let item = Item {
+            path_at: self.names.len(),
+            path_len: path.len,
+            data_at: self.blobs.len(),
+            data_len: data.len,
+            exec: exec,
+        }
+        self.names.extend_from_slice(path)?
+        self.blobs.extend_from_slice(data)?
+        self.items.push(item)?
+        Ok(true)
+    }
+
+    fn path_of(self: &Self, it: &Item) []u8 {
+        part(self.names.as_slice(), it.path_at, it.path_at +% it.path_len)
+    }
+
+    fn data_of(self: &Self, it: &Item) []u8 {
+        part(self.blobs.as_slice(), it.data_at, it.data_at +% it.data_len)
+    }
+}
+
+// Where a ustar header splits `path`: the index of the `/` that ends the prefix, 0 when the whole path is the name.
+// None: it cannot be written.  (A directory's path keeps its trailing `/` in the name.)
+fn split_at(path: []u8) ?usize {
+    if path.len <= W_NAME { return Some(0) }
+    for back in 2..path.len {
+        let i = path.len -% back
+        if byte_at(path, i) == SLASH and i > 0 and i <= W_PREFIX and path.len -% i -% 1 <= W_NAME {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn splits(path: []u8) bool { split_at(path).is_some() }
+
+// --- the ustar writer ---
+
+// `s` cut or zero-padded to `width` bytes.
+fn field(h: &mut List(u8), s: []u8, width: usize) Abort!void {
+    let n = if s.len < width { s.len } else { width }
+    h.extend_from_slice(part(s, 0, n))?
+    Ok(h.push_n(width -% n, 0)?)
+}
+
+// `value` as `width - 1` octal digits and a NUL.
+fn octal(h: &mut List(u8), value: u64, width: usize) Abort!void {
+    for j in 0..(width -% 1) {
+        let shift = (3 *% ((width -% 2) -% j)) & 63
+        h.push(48 +% ((value >> (shift as u64)) & 7).truncate(u8))?
+    }
+    Ok(h.push(0)?)
+}
+
+// Appends the 512-byte header of `path` (a directory when it ends in `/`).
+fn put_header(out: &mut List(u8), path: []u8, size: usize, mode: u64, mtime: u64) Abort!void {
+    let is_dir = byte_at(path, path.len -% 1) == SLASH
+    let cut = split_at(path) ?? 0
+    var h = List(u8).init(out.alloc)
+    defer h.deinit()
+    if cut > 0 {
+        field(&mut h, part(path, cut +% 1, path.len), W_NAME)?
+    } else {
+        field(&mut h, path, W_NAME)?
+    }
+    octal(&mut h, mode, W_MODE)?
+    octal(&mut h, 0, W_UID)?
+    octal(&mut h, 0, W_GID)?
+    octal(&mut h, size as u64, W_SIZE)?
+    octal(&mut h, mtime, W_MTIME)?
+    field(&mut h, "        ", W_CHECKSUM)?
+    h.push(if is_dir { 53 } else { 48 })?
+    field(&mut h, "", W_LINK)?
+    field(&mut h, "ustar\x0000", 8)?
+    field(&mut h, "root", W_OWNER)?
+    field(&mut h, "root", W_OWNER)?
+    field(&mut h, "", W_DEVICE)?
+    field(&mut h, "", W_DEVICE)?
+    field(&mut h, if cut > 0 { part(path, 0, cut) } else { "" }, W_PREFIX)?
+    field(&mut h, "", W_PAD)?
+    // the checksum is the byte sum with its own field as spaces
+    var sum: u64 = 0
+    for b in h.as_slice() { sum +%= b as u64 }
+    let all = h.as_slice()
+    out.extend_from_slice(part(all, 0, OFF_CHECKSUM))?
+    var digits = List(u8).init(out.alloc)
+    defer digits.deinit()
+    octal(&mut digits, sum, 7)?
+    // six digits and a NUL (what `octal` writes for width 7), then a space
+    out.extend_from_slice(digits.as_slice())?
+    out.push(32)?
+    Ok(out.extend_from_slice(part(all, OFF_TYPE, BLOCK))?)
+}
+
+fn bytes_less(a: []u8, b: []u8) bool {
+    for i in 0..a.len {
+        if i >= b.len { return false }
+        if byte_at(a, i) != byte_at(b, i) { return byte_at(a, i) < byte_at(b, i) }
+    }
+    a.len < b.len
+}
+
+// A tar entry: its path in the writer's arena, and the staged file (`NO_ITEM`: a directory).
+const Entry = struct { path_at: usize, path_len: usize, item: usize }
+
+// Whether `entries` already holds the directory `dir`.
+fn has_dir(entries: &List(Entry), arena: []u8, dir: []u8) bool {
+    for e in entries.iter() {
+        if e.item == NO_ITEM and mem.eql(part(arena, e.path_at, e.path_at +% e.path_len), dir) {
+            return true
+        }
+    }
+    false
+}
+
+// Adds to `entries` each parent directory (ending in `/`) of the path at `at..at + len` of `arena` that it does
+// not hold yet.
+fn add_parents(entries: &mut List(Entry), arena: &mut List(u8), at: usize, len: usize) Abort!void {
+    for i in 0..len {
+        if byte_at(arena.as_slice(), at +% i) != SLASH { continue }
+        var dir = List(u8).init(arena.alloc)
+        defer dir.deinit()
+        dir.extend_from_slice(part(arena.as_slice(), at, at +% i +% 1))?
+        if has_dir(entries, arena.as_slice(), dir.as_slice()) { continue }
+        let start = arena.len()
+        arena.extend_from_slice(dir.as_slice())?
+        entries.push(Entry { path_at: start, path_len: i +% 1, item: NO_ITEM })?
+    }
+    Ok()
+}
+
+/// Appends the ustar archive of `top` (the archive's one top directory) and `files` to `out`: every directory
+/// listed, entries sorted bytewise by path (a directory before its contents), `mtime` on every entry, uid/gid 0,
+/// owners `root`, mode 0755 for directories and executables and 0644 otherwise, two zero blocks at the end.
+pub fn write_tar(
+    alloc: mem.Allocator,
+    top: []u8,
+    files: &Staging,
+    mtime: u64,
+    out: &mut List(u8),
+) Abort!void {
+    var entries = List(Entry).init(alloc)
+    defer entries.deinit()
+    var arena = List(u8).init(alloc)
+    defer arena.deinit()
+    var idx: usize = 0
+    for it in files.items.iter() {
+        let start = arena.len()
+        arena.extend_from_slice(top)?
+        arena.push(SLASH)?
+        arena.extend_from_slice(files.path_of(it))?
+        let len = arena.len() -% start
+        entries.push(Entry { path_at: start, path_len: len, item: idx })?
+        add_parents(&mut entries, &mut arena, start, len)?
+        idx +%= 1
+    }
+    let paths = arena.as_slice()
+    entries.sort_by(fn |paths| (a, b) {
+        bytes_less(
+            part(paths, a.path_at, a.path_at +% a.path_len),
+            part(paths, b.path_at, b.path_at +% b.path_len),
+        )
+    })?
+    for e in entries.iter() {
+        let path = part(paths, e.path_at, e.path_at +% e.path_len)
+        match files.items.get(e.item) {
+            None => put_header(out, path, 0, MODE_EXEC, mtime)?,
+            Some(it) => {
+                let data = files.data_of(it)
+                put_header(
+                    out,
+                    path,
+                    data.len,
+                    if it.exec { MODE_EXEC } else { MODE_PLAIN },
+                    mtime,
+                )?
+                out.extend_from_slice(data)?
+                out.push_n((BLOCK -% data.len % BLOCK) % BLOCK, 0)?
+            },
+        }
+    }
+    Ok(out.push_n(2 * BLOCK, 0)?)
+}
+
+/// Appends the reproducible `.tar.gz` of `top` and `files`: `write_tar` then gzip (header mtime 0, no name,
+/// OS byte 255).
+pub fn write_tar_gz(
+    alloc: mem.Allocator,
+    top: []u8,
+    files: &Staging,
+    mtime: u64,
+    out: &mut List(u8),
+) Abort!void {
+    var tar = List(u8).init(alloc)
+    defer tar.deinit()
+    write_tar(alloc, top, files, mtime, &mut tar)?
+    match gzip.compress(alloc, tar.as_slice(), GZIP_LEVEL, out) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+// --- the static check ---
+
+fn le(b: []u8, at: usize, n: usize) u64 {
+    var v: u64 = 0
+    for k in 0..n { v = (v << 8) | (byte_at(b, at +% (n -% 1 -% k)) as u64) }
+    v
+}
+
+const ELF_MAGIC: []u8 = "\x7fELF"
+const PT_LOAD: u64 = 1
+const PT_DYNAMIC: u64 = 2
+const PT_INTERP: u64 = 3
+const DT_NEEDED: u64 = 1
+const DT_STRTAB: u64 = 5
+// ELF64 header and program header fields
+const EI_CLASS: usize = 4
+const EI_DATA: usize = 5
+const E_PHOFF: usize = 32
+const E_PHENTSIZE: usize = 54
+const E_PHNUM: usize = 56
+const P_OFFSET: usize = 8
+const P_VADDR: usize = 16
+const P_FILESZ: usize = 32
+const DYN_ENTRY: usize = 16
+const MACHO_MAGIC_64: u64 = 4277009103  // 0xfeedfacf, as the little-endian word
+const MACHO_HEADER: usize = 32
+const MACHO_NCMDS: usize = 16
+const LC_LOAD_DYLIB: u64 = 12
+const LC_LOAD_WEAK_DYLIB: u64 = 2147483672  // 0x80000018
+const LC_REEXPORT_DYLIB: u64 = 2147483679  // 0x8000001f
+const LC_LAZY_LOAD_DYLIB: u64 = 32
+const LC_LOAD_UPWARD_DYLIB: u64 = 2147483683  // 0x80000023
+const LIBSYSTEM: []u8 = "/usr/lib/libSystem.B.dylib"
+
+/// Whether `bin` is not a fully static executable; then `why` holds the reason, naming the interpreter or the
+/// library: an ELF with a `PT_INTERP` or a `DT_NEEDED`, a Mach-O that loads a dylib other than libSystem, or a
+/// file that is neither (a script runs only where its interpreter is).
+pub fn dynamic_reason(bin: []u8, why: &mut List(u8)) Abort!bool {
+    if mem.starts_with(bin, ELF_MAGIC) { return elf_reason(bin, why) }
+    if bin.len >= MACHO_HEADER and le(bin, 0, 4) == MACHO_MAGIC_64 { return macho_reason(bin, why) }
+    why.extend_from_slice("not a 64-bit ELF or Mach-O executable")?
+    Ok(true)
+}
+
+fn elf_reason(bin: []u8, why: &mut List(u8)) Abort!bool {
+    if byte_at(bin, EI_CLASS) != 2 or byte_at(bin, EI_DATA) != 1 {
+        why.extend_from_slice("not a 64-bit little-endian ELF")?
+        return Ok(true)
+    }
+    let phoff = le(bin, E_PHOFF, 8) as usize
+    let phsize = le(bin, E_PHENTSIZE, 2) as usize
+    let phnum = le(bin, E_PHNUM, 2) as usize
+    var dynamic_off: usize = 0
+    var dynamic_len: usize = 0
+    for i in 0..phnum {
+        let ph = phoff +% i *% phsize
+        let kind = le(bin, ph, 4)
+        if kind == PT_INTERP {
+            why.extend_from_slice("it asks for the dynamic loader ")?
+            put_cstr(why, bin, le(bin, ph +% P_OFFSET, 8) as usize)?
+            return Ok(true)
+        }
+        if kind == PT_DYNAMIC {
+            dynamic_off = le(bin, ph +% P_OFFSET, 8) as usize
+            dynamic_len = le(bin, ph +% P_FILESZ, 8) as usize
+        }
+    }
+    // a dynamic section (a static-PIE has one): refuse a DT_NEEDED only
+    var strtab: u64 = 0
+    var needed: ?usize = None
+    for k in 0..(dynamic_len / DYN_ENTRY) {
+        let at = dynamic_off +% k *% DYN_ENTRY
+        if le(bin, at, 8) == DT_STRTAB { strtab = le(bin, at +% 8, 8) }
+        if le(bin, at, 8) == DT_NEEDED and needed.is_none() {
+            needed = Some(le(bin, at +% 8, 8) as usize)
+        }
+    }
+    match needed {
+        None => Ok(false),
+        Some(name) => {
+            why.extend_from_slice("it needs the shared library ")?
+            put_cstr(why, bin, vaddr_to_offset(bin, phoff, phsize, phnum, strtab) +% name)?
+            Ok(true)
+        },
+    }
+}
+
+// The file offset of virtual address `vaddr`, through the PT_LOAD segment that holds it.
+fn vaddr_to_offset(bin: []u8, phoff: usize, phsize: usize, phnum: usize, vaddr: u64) usize {
+    for i in 0..phnum {
+        let ph = phoff +% i *% phsize
+        let va = le(bin, ph +% P_VADDR, 8)
+        if le(bin, ph, 4) == PT_LOAD and vaddr >= va and vaddr -% va < le(bin, ph +% P_FILESZ, 8) {
+            return (le(bin, ph +% P_OFFSET, 8) +% (vaddr -% va)) as usize
+        }
+    }
+    vaddr as usize
+}
+
+// The NUL-terminated string at `at` of `bin`.
+fn put_cstr(out: &mut List(u8), bin: []u8, at: usize) Abort!void {
+    var i = at
+    while i < bin.len {
+        let c = byte_at(bin, i)
+        if c == 0 { break }
+        out.push(c)?
+        i +%= 1
+    }
+    Ok()
+}
+
+fn is_library_command(cmd: u64) bool {
+    cmd == LC_LOAD_DYLIB or
+        cmd == LC_LOAD_WEAK_DYLIB or
+        cmd == LC_REEXPORT_DYLIB or
+        cmd == LC_LAZY_LOAD_DYLIB or
+        cmd == LC_LOAD_UPWARD_DYLIB
+}
+
+fn macho_reason(bin: []u8, why: &mut List(u8)) Abort!bool {
+    var at = MACHO_HEADER
+    for _ in 0..(le(bin, MACHO_NCMDS, 4) as usize) {
+        if at +% 8 > bin.len { break }
+        let size = le(bin, at +% 4, 4) as usize
+        if is_library_command(le(bin, at, 4)) {
+            var name = List(u8).init(why.alloc)
+            defer name.deinit()
+            put_cstr(&mut name, bin, at +% le(bin, at +% 8, 4) as usize)?
+            if not mem.eql(name.as_slice(), LIBSYSTEM) {
+                why.extend_from_slice("it loads the dynamic library ")?
+                why.extend_from_slice(name.as_slice())?
+                return Ok(true)
+            }
+        }
+        if size < 8 { break }
+        at +%= size
+    }
+    Ok(false)
+}
+
+/// Whether `name` is a shared library by its file name (`.so`, `.so.N`, `.dylib`): not allowed in `data`.
+pub fn is_shared_library_name(name: []u8) bool {
+    if mem.ends_with(name, ".so") or mem.ends_with(name, ".dylib") { return true }
+    for i in 0..name.len {
+        if mem.starts_with(part(name, i, name.len), ".so.") { return true }
+    }
+    false
+}
+
+// --- hooks and checksums ---
+
+/// `template` with each `{key}` of `keys` replaced by the matching `vals[i]`; other text, braces included, stays.
+pub fn expand(template: []u8, keys: [][]u8, vals: [][]u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < template.len {
+        var skip: usize = 0
+        for k in 0..keys.len {
+            let key = *(keys.get(k) ?? break)
+            let rest = part(template, i, template.len)
+            if byte_at(rest, 0) == 123 and
+                mem.eql(part(rest, 1, key.len +% 1), key) and
+                byte_at(rest, key.len +% 1) == 125 {
+                out.extend_from_slice(*(vals.get(k) ?? break))?
+                skip = key.len +% 2
+                break
+            }
+        }
+        if skip == 0 {
+            out.push(byte_at(template, i))?
+            skip = 1
+        }
+        i +%= skip
+    }
+    Ok()
+}
+
+/// One `sha256sum -c` line, `HEX  NAME\n`, for `data`.
+pub fn checksum_line(data: []u8, name: []u8, out: &mut List(u8)) Abort!void {
+    let d = hash.sha256(data)
+    out.extend_from_slice(&d.hex())?
+    out.extend_from_slice("  ")?
+    out.extend_from_slice(name)?
+    Ok(out.push(10)?)
+}
+
+// --- tests ---
+
+fn staged(alloc: mem.Allocator) Abort!Staging {
+    var s = Staging.init(alloc)
+    errdefer s.deinit()
+    let _ = s.put("share/man/man1/t.1", ".TH T 1\n", false)?
+    let _ = s.put("bin/t", "BIN", true)?
+    let _ = s.put("share/doc/t/LICENSE", "MIT", false)?
+    Ok(s)
+}
+
+fn octal_at(b: []u8, at: usize, digits: usize) u64 {
+    var v: u64 = 0
+    for i in 0..digits { v = v *% 8 +% (byte_at(b, at +% i) -% 48) as u64 }
+    v
+}
+
+test "the same input packages to the same bytes" (alloc: mem.Allocator) {
+    let s = staged(alloc)?
+    defer s.deinit()
+    var a = List(u8).init(alloc)
+    defer a.deinit()
+    var b = List(u8).init(alloc)
+    defer b.deinit()
+    write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut a)?
+    write_tar_gz(alloc, "t-1.0-x86_64-linux", &s, 7, &mut b)?
+    testing.expect(a.len() > 20 and mem.eql(a.as_slice(), b.as_slice()))?
+    // gzip header: magic, no flags, mtime 0, OS byte 255
+    let g = a.as_slice()
+    testing.expect(byte_at(g, 0) == 31 and byte_at(g, 1) == 139 and byte_at(g, 3) == 0)?
+    testing.expect(byte_at(g, 4) == 0 and byte_at(g, 7) == 0 and byte_at(g, 9) == 255)?
+}
+
+test "the layout: sorted, every directory, owners and modes" (alloc: mem.Allocator) {
+    let s = staged(alloc)?
+    defer s.deinit()
+    var tar = List(u8).init(alloc)
+    defer tar.deinit()
+    write_tar(alloc, "t-1.0-x86_64-linux", &s, 7, &mut tar)?
+    let t = tar.as_slice()
+    var names = List(u8).init(alloc)
+    defer names.deinit()
+    var at: usize = 0
+    var modes_ok = true
+    while at +% BLOCK <= t.len and byte_at(t, at) != 0 {
+        for n in 0..W_NAME {
+            if byte_at(t, at +% n) == 0 { break }
+            names.push(byte_at(t, at +% n))?
+        }
+        names.push(32)?
+        // uid, gid 0; owner root; mtime 7; directories 0755
+        let mode = octal_at(t, at +% 100, 7)
+        let dir = byte_at(t, at +% OFF_TYPE) == 53
+        if dir and mode != 493 { modes_ok = false }
+        if octal_at(t, at +% 108, 7) != 0 or octal_at(t, at +% 116, 7) != 0 { modes_ok = false }
+        if octal_at(t, at +% 136, 11) != 7 { modes_ok = false }
+        if not mem.eql(part(t, at +% 265, at +% 269), "root") { modes_ok = false }
+        let size = octal_at(t, at +% 124, 11) as usize
+        at +%= BLOCK +% (size +% BLOCK -% 1) / BLOCK *% BLOCK
+    }
+    testing.expect(modes_ok)?
+    testing.expect_eq(
+        []u8,
+        "t-1.0-x86_64-linux/ t-1.0-x86_64-linux/bin/ t-1.0-x86_64-linux/bin/t t-1.0-x86_64-linux/share/ t-1.0-x86_64-linux/share/doc/ t-1.0-x86_64-linux/share/doc/t/ t-1.0-x86_64-linux/share/doc/t/LICENSE t-1.0-x86_64-linux/share/man/ t-1.0-x86_64-linux/share/man/man1/ t-1.0-x86_64-linux/share/man/man1/t.1 ",
+        names.as_slice(),
+    )?
+    testing.expect(t.len == at +% 2 *% BLOCK)?
+}
+
+test "an executable is 0755, other files 0644" (alloc: mem.Allocator) {
+    let s = staged(alloc)?
+    defer s.deinit()
+    var tar = List(u8).init(alloc)
+    defer tar.deinit()
+    write_tar(alloc, "t", &s, 0, &mut tar)?
+    let t = tar.as_slice()
+    // entries: t/, t/bin/, t/bin/t (3 bytes: one data block), t/share/, t/share/doc/, t/share/doc/t/, LICENSE
+    testing.expect_eq([]u8, "t/bin/t", part(t, 2 * BLOCK, 2 * BLOCK +% 7))?
+    testing.expect(octal_at(t, 2 * BLOCK +% 100, 7) == 493)?
+    testing.expect_eq([]u8, "t/share/doc/t/LICENSE", part(t, 7 * BLOCK, 7 * BLOCK +% 21))?
+    testing.expect(octal_at(t, 7 * BLOCK +% 100, 7) == 420)?
+}
+
+test "a long path splits into prefix and name, an unsplittable one is refused" (
+    alloc: mem.Allocator,
+) {
+    var s = Staging.init(alloc)
+    defer s.deinit()
+    let long =
+        "d123456789/d123456789/d123456789/d123456789/d123456789/d123456789/d123456789/d123456789/d123456789/d123456789/f.txt"
+    testing.expect(s.put(long, "x", false)?)?
+    let flat =
+        "a-name-with-no-slash-at-all-that-is-far-too-long-for-the-100-byte-name-field-of-a-ustar-header-0123456789"
+    testing.expect(not s.put(flat, "x", false)?)?
+    var tar = List(u8).init(alloc)
+    defer tar.deinit()
+    write_tar(alloc, "t", &s, 0, &mut tar)?
+    // the file's header is the last: name `f.txt`, prefix `t/d123456789/...`
+    let t = tar.as_slice()
+    var at: usize = 0
+    var last: usize = 0
+    while at +% BLOCK <= t.len and byte_at(t, at) != 0 {
+        last = at
+        at +%= BLOCK +% (octal_at(t, at +% 124, 11) as usize +% BLOCK -% 1) / BLOCK *% BLOCK
+    }
+    testing.expect_eq([]u8, "f.txt", part(t, last, last +% 5))?
+    testing.expect(
+        mem.starts_with(part(t, last +% OFF_PREFIX, last +% OFF_PREFIX +% 16), "t/d123456789/d12"),
+    )?
+}
+
+fn put_le(out: &mut List(u8), v: u64, n: usize) void {
+    for i in 0..n {
+        let _ = out.push(((v >> (((8 *% i) & 63) as u64)) & 255).truncate(u8))
+    }
+}
+
+// A minimal ELF64 with one program header of `kind`; its file data is the loader path at 0x100.
+fn fake_elf(alloc: mem.Allocator, kind: u64) List(u8) {
+    var b = List(u8).init(alloc)
+    let _ = b.extend_from_slice("\x7fELF")
+    let _ = b.push(2)
+    let _ = b.push(1)
+    let _ = b.push_n(10, 0)
+    put_le(&mut b, 2, 2)  // e_type
+    put_le(&mut b, 62, 2)  // e_machine
+    put_le(&mut b, 1, 4)
+    put_le(&mut b, 0, 8)  // e_entry
+    put_le(&mut b, 64, 8)  // e_phoff
+    put_le(&mut b, 0, 8)  // e_shoff
+    put_le(&mut b, 0, 4)  // flags
+    put_le(&mut b, 64, 2)  // e_ehsize
+    put_le(&mut b, 56, 2)  // e_phentsize
+    put_le(&mut b, 1, 2)  // e_phnum
+    put_le(&mut b, 0, 6)
+    put_le(&mut b, kind, 4)  // the program header: p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, ...
+    put_le(&mut b, 4, 4)
+    put_le(&mut b, 256, 8)
+    put_le(&mut b, 0, 8)
+    put_le(&mut b, 0, 8)
+    put_le(&mut b, 32, 8)
+    put_le(&mut b, 32, 8)
+    put_le(&mut b, 1, 8)
+    let _ = b.push_n(256 -% b.len(), 0)
+    let _ = b.extend_from_slice("/lib64/ld-linux-x86-64.so.2\x00")
+    b
+}
+
+test "a dynamic ELF is refused, a static one passes" (alloc: mem.Allocator) {
+    var dynamic = fake_elf(alloc, PT_INTERP)
+    defer dynamic.deinit()
+    var why = List(u8).init(alloc)
+    defer why.deinit()
+    testing.expect(dynamic_reason(dynamic.as_slice(), &mut why)?)?
+    testing.expect_eq(
+        []u8,
+        "it asks for the dynamic loader /lib64/ld-linux-x86-64.so.2",
+        why.as_slice(),
+    )?
+    var plain = fake_elf(alloc, PT_LOAD)
+    defer plain.deinit()
+    var none = List(u8).init(alloc)
+    defer none.deinit()
+    testing.expect(not dynamic_reason(plain.as_slice(), &mut none)?)?
+    testing.expect(none.len() == 0)?
+    var script = List(u8).init(alloc)
+    defer script.deinit()
+    script.extend_from_slice("#!/bin/sh\n")?
+    var why2 = List(u8).init(alloc)
+    defer why2.deinit()
+    testing.expect(dynamic_reason(script.as_slice(), &mut why2)?)?
+}
+
+// A Mach-O header with one LC_LOAD_DYLIB of `lib`.
+fn fake_macho(alloc: mem.Allocator, lib: []u8) List(u8) {
+    var b = List(u8).init(alloc)
+    put_le(&mut b, MACHO_MAGIC_64, 4)
+    put_le(&mut b, 16777228, 4)  // arm64
+    put_le(&mut b, 0, 4)
+    put_le(&mut b, 2, 4)  // MH_EXECUTE
+    put_le(&mut b, 1, 4)  // ncmds
+    let size = (24 +% lib.len +% 1 +% 7) / 8 *% 8
+    put_le(&mut b, size as u64, 4)
+    put_le(&mut b, 0, 8)
+    put_le(&mut b, LC_LOAD_DYLIB, 4)
+    put_le(&mut b, size as u64, 4)
+    put_le(&mut b, 24, 4)  // the name's offset in the command
+    put_le(&mut b, 0, 12)
+    let _ = b.extend_from_slice(lib)
+    let _ = b.push_n(size -% 24 -% lib.len, 0)
+    b
+}
+
+test "a Mach-O may load libSystem only" (alloc: mem.Allocator) {
+    var ok = fake_macho(alloc, LIBSYSTEM)
+    defer ok.deinit()
+    var bad = fake_macho(alloc, "/opt/lib/libfoo.dylib")
+    defer bad.deinit()
+    var why = List(u8).init(alloc)
+    defer why.deinit()
+    testing.expect(not dynamic_reason(ok.as_slice(), &mut why)?)?
+    testing.expect(dynamic_reason(bad.as_slice(), &mut why)?)?
+    testing.expect_eq([]u8, "it loads the dynamic library /opt/lib/libfoo.dylib", why.as_slice())?
+}
+
+test "hook placeholders and shared-library names" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    let keys: [_][]u8 = ["binary", "target"]
+    let vals: [_][]u8 = ["bin/x", "aarch64-macos"]
+    expand("sign {binary} for {target} {other} {", &keys, &vals, &mut out)?
+    testing.expect_eq([]u8, "sign bin/x for aarch64-macos {other} {", out.as_slice())?
+    testing.expect(is_shared_library_name("libx.so") and is_shared_library_name("libx.so.1.2"))?
+    testing.expect(is_shared_library_name("libx.dylib") and not is_shared_library_name("solo.txt"))?
+}
+
+test "checksum line" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    checksum_line("abc", "a.tar.gz", &mut out)?
+    testing.expect_eq(
+        []u8,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.tar.gz\n",
+        out.as_slice(),
+    )?
+}
