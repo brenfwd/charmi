@@ -1,0 +1,108 @@
+// std.http: HTTP/1.1 servers and clients (docs/proposals/std-http.md; docs/std.md "HTTP (std.http)").
+//
+//     import std.http
+//
+//     fn hello(req: &http.Request, res: &mut http.Response) !void { res.text("hello\n") }
+//
+//     pub fn main(env: Env) !void {
+//         defer env.finish()
+//         http.serve(&env, "127.0.0.1:8080", (http.get("/", hello),))
+//     }
+//
+// Routes are a comptime tuple of `http.get(pattern, handler)` (and `post`, `put`, `patch`, `delete`, `any`):
+// a pattern is literal segments, `{name}` segments (`req.param("name")`) and a final `{*name}` for the rest of
+// the path.  A handler is `fn(req: &http.Request, res: &mut http.Response) E!void`, or with the server's state
+// first, `fn(state: &S, req, res)` (`http.serve_with`); its error picks the status (`HttpError`, or any error
+// type with `http_status()`; 500 otherwise).  The dispatcher is generated at compile time; a malformed pattern or
+// a handler of the wrong shape is a compile error naming the route.
+//
+// Concurrency: one fiber per connection (std.fiber), so a handler is plain blocking code and a handler that waits
+// (a long poll, a Server-Sent Events stream) parks only its own connection.  State shared by handlers is `&S`:
+// mutate it through `fiber.lock` / atomics.  `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live
+// requests finish; `Server` is the same machinery on a scheduler and stop inbox of your own.
+//
+// The client: `http.fetch(&env, "https://host/path", http.Fetch { method: "POST", headers: ..., body: ... })`
+// over TCP or TLS (system roots), parking on a fiber or blocking off one.
+
+pub import std.http.client
+pub import std.http.parse
+pub import std.http.server
+
+import std.env.Env
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.os.signal
+import std.os.signal.Signal
+
+pub const Request = server.Request
+pub const Response = server.Response
+pub const Sse = server.Sse
+pub const Server = server.Server
+pub const Options = server.Options
+pub const HttpError = server.HttpError
+pub const Limits = parse.Limits
+pub const Fetch = client.Fetch
+pub const Client = client.Client
+pub const ClientResponse = client.ClientResponse
+pub const FetchError = client.FetchError
+
+/// One request to `url` (`http://` or `https://`), the whole response read (`std.http.client`).
+pub fn fetch(env: &Env, url: []u8, req: Fetch) FetchError!ClientResponse { client.fetch(env, url, req) }
+
+/// A `GET` route (it answers `HEAD` too, without the body).
+pub fn get(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("GET", pattern, handler)
+}
+
+/// A `POST` route.
+pub fn post(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("POST", pattern, handler)
+}
+
+/// A `PUT` route.
+pub fn put(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("PUT", pattern, handler)
+}
+
+/// A `PATCH` route.
+pub fn patch(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("PATCH", pattern, handler)
+}
+
+/// A `DELETE` route.
+pub fn delete(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("DELETE", pattern, handler)
+}
+
+/// A route for every method.
+pub fn any(comptime H: type, comptime pattern: []u8, comptime handler: H) server.Route(H) {
+    server.route("*", pattern, handler)
+}
+
+/// Serves `routes` on `addr` until SIGINT or SIGTERM (handlers take no state).
+pub fn serve(comptime R: type, env: &Env, addr: []u8, comptime routes: R) !void {
+    let none = server.NoState {}
+    serve_with(env, addr, &none, routes)
+}
+
+/// Serves `routes` on `addr` with `state` handed to each handler that takes it, until SIGINT or SIGTERM.
+pub fn serve_with(comptime S: type, comptime R: type, env: &Env, addr: []u8, state: &S, comptime routes: R) !void {
+    var signals = Inbox(Signal).init(env.allocator(), signal.DEFAULT_CAP)?
+    defer signals.deinit()
+    let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
+    defer listening.stop()
+    var srv = Server.bind(env, addr, Options.default())?
+    defer srv.close()
+    let (tx, rx) = signals.split()
+    tx.close()
+    var stops = rx
+    defer stops.close()
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let h = sched.spawn_or_defer(server.ACCEPT_STACK, fn |&mut srv, &mut stops| () {
+        srv.run(state, routes, &mut stops)
+    })
+    h.join()
+    Ok()
+}
