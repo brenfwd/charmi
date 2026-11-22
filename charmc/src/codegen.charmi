@@ -6,6 +6,7 @@
 // `FunctionGen` and `StartupGen` follow (scratch/HANDOFF-8v.md).
 
 import cabi
+import checkthreads
 import cir
 import cir.Cir
 import cir.ExternFn
@@ -29,6 +30,7 @@ import codegen.forward.forwarded_temps
 import codegen.lifetimes
 import codegen.lifetimes.block_temps
 import codegen.lifetimes.marked_locals
+import codegen.parallel
 import codegen.rstart.cpu_detect
 import codegen.startup.Slot
 import codegen.startup.i64c
@@ -71,6 +73,7 @@ import std.collections.List
 import std.collections.Map
 import std.collections.Set
 import std.heap
+import std.mem
 import std.mem.Allocator
 import std.str.fmt_u64
 import support.fbits
@@ -348,6 +351,9 @@ pub const Options = struct {
     pub valgrind: bool,
     /// `env.seal()`'s allowlist (`seal.encode`), the body of `charmi_seal_syscalls` (decision sealed-binaries).
     pub seal_syscalls: Text,
+    /// The worker threads that make the function bodies (`codegen.parallel`); the IR does not
+    /// depend on them.
+    pub threads: checkthreads.Threads,
 }
 
 const StructLayout = struct {
@@ -396,6 +402,8 @@ pub const Gen = linear struct {
     pub mut c_entries: Map(cir.FnId, llvmir.Val),
     pub mut c_entry_order: List(cir.FnId),
     pub mut range_mds: Map(u32, llvmir.Val),
+    /// The type each `range_mds` node was made for (`codegen.parallel` makes it again).
+    pub mut range_types: Map(llvmir.Val, TypeId),
     // Static objects (D-140): images made before codegen from `Values`
     // (`static_images`), the globals by object in order of first use.
     pub mut imgs: Map(u32, StaticImg),
@@ -418,6 +426,8 @@ pub const Gen = linear struct {
     pub mut src: debuginfo.SrcMap,
     /// The Charmi `main` the start-up runs (its subprograms' line).
     pub mut startup_fn: ?cir.Function,
+    /// How the function bodies were made (`codegen.parallel`).
+    pub mut bodies: parallel.Counts,
 
     pub fn deinit(self: Self) void {
         let Gen {
@@ -443,6 +453,7 @@ pub const Gen = linear struct {
             c_entries,
             c_entry_order,
             range_mds,
+            range_types,
             imgs,
             img_bytes,
             img_relocs,
@@ -461,6 +472,7 @@ pub const Gen = linear struct {
             dbg,
             src,
             startup_fn: _,
+            bodies: _,
         } = self
         m.deinit()
         layouts.deinit()
@@ -479,6 +491,7 @@ pub const Gen = linear struct {
         c_entries.deinit()
         c_entry_order.deinit()
         range_mds.deinit()
+        range_types.deinit()
         imgs.deinit()
         img_bytes.deinit()
         img_relocs.deinit()
@@ -486,6 +499,57 @@ pub const Gen = linear struct {
         depth_globals.deinit()
         debuginfo.deinit(dbg)
         debuginfo.src_free(src)
+    }
+
+    /// A copy without debug info (a worker's, `codegen.parallel`), from the same allocator.
+    pub fn clone(self: &Self) Abort!Gen {
+        let alloc = self.m.alloc
+        var g = new_gen(alloc, self.prog, self.opts, "", "")?
+        errdefer g.deinit()
+        mem.replace(&mut g.m, self.m.clone()?).deinit()
+        mem.replace(&mut g.layouts, llvmir.copy_map(TypeId, StructLayout, &self.layouts, alloc)?).deinit()
+        mem.replace(&mut g.idx, self.idx.clone()?).deinit()
+        mem.replace(&mut g.struct_index, llvmir.copy_map(TypeId, u32, &self.struct_index, alloc)?).deinit()
+        mem.replace(&mut g.functions, llvmir.copy_map(cir.FnId, llvmir.Val, &self.functions, alloc)?).deinit()
+        mem.replace(&mut g.externs, llvmir.copy_map(cir.ExternId, llvmir.Val, &self.externs, alloc)?).deinit()
+        mem.replace(&mut g.externs_by_name, llvmir.copy_map(u32, llvmir.Val, &self.externs_by_name, alloc)?).deinit()
+        mem.replace(
+            &mut g.extern_decls_by_name,
+            llvmir.copy_map(u32, cir.ExternId, &self.extern_decls_by_name, alloc)?,
+        ).deinit()
+        mem.replace(&mut g.exports_by_symbol, llvmir.copy_map(u32, cir.FnId, &self.exports_by_symbol, alloc)?).deinit()
+        mem.replace(&mut g.strings, llvmir.copy_map(u32, llvmir.Val, &self.strings, alloc)?).deinit()
+        mem.replace(
+            &mut g.vtable_globals,
+            llvmir.copy_map(cir.VTableId, llvmir.Val, &self.vtable_globals, alloc)?,
+        ).deinit()
+        mem.replace(&mut g.c_sigs, llvmir.copy_map(u32, CSig, &self.c_sigs, alloc)?).deinit()
+        mem.replace(&mut g.attr_texts, self.attr_texts.clone()?).deinit()
+        mem.replace(&mut g.abis, self.abis.clone()?).deinit()
+        mem.replace(&mut g.c_entries, llvmir.copy_map(cir.FnId, llvmir.Val, &self.c_entries, alloc)?).deinit()
+        mem.replace(&mut g.c_entry_order, self.c_entry_order.clone()?).deinit()
+        mem.replace(&mut g.range_mds, llvmir.copy_map(u32, llvmir.Val, &self.range_mds, alloc)?).deinit()
+        mem.replace(&mut g.range_types, llvmir.copy_map(llvmir.Val, TypeId, &self.range_types, alloc)?).deinit()
+        mem.replace(&mut g.imgs, llvmir.copy_map(u32, StaticImg, &self.imgs, alloc)?).deinit()
+        mem.replace(&mut g.img_bytes, self.img_bytes.clone()?).deinit()
+        mem.replace(&mut g.img_relocs, self.img_relocs.clone()?).deinit()
+        mem.replace(&mut g.statics, llvmir.copy_map(u32, llvmir.Val, &self.statics, alloc)?).deinit()
+        mem.replace(&mut g.depth_globals, llvmir.copy_map(cir.FnId, llvmir.Val, &self.depth_globals, alloc)?).deinit()
+        g.not_ported = self.not_ported
+        g.seal_syscalls = self.seal_syscalls
+        g.nstrings = self.nstrings
+        g.limit_global = self.limit_global
+        g.stacksave_fn = self.stacksave_fn
+        g.memcpy_fn = self.memcpy_fn
+        g.memmove_fn = self.memmove_fn
+        g.foreign_limit_fn = self.foreign_limit_fn
+        g.errno_location_fn = self.errno_location_fn
+        g.has_recursive = self.has_recursive
+        g.ptr_type = self.ptr_type
+        g.empty_type = self.empty_type
+        g.has_dbg = false
+        g.startup_fn = self.startup_fn
+        Ok(g)
     }
 }
 
@@ -549,6 +613,7 @@ pub fn new_gen(
         c_entries: Map(cir.FnId, llvmir.Val).init(alloc),
         c_entry_order: List(cir.FnId).init(alloc),
         range_mds: Map(u32, llvmir.Val).init(alloc),
+        range_types: Map(llvmir.Val, TypeId).init(alloc),
         imgs: Map(u32, StaticImg).init(alloc),
         img_bytes: List(u8).init(alloc),
         img_relocs: List(ImgReloc).init(alloc),
@@ -569,6 +634,7 @@ pub fn new_gen(
         dbg: debuginfo.new_debug_info(alloc, opts.optimized),
         src: debuginfo.src_empty(alloc),
         startup_fn: None,
+        bodies: parallel.Counts { threaded: 0, redone: 0 },
     }
     Ok(g)
 }
@@ -1013,8 +1079,8 @@ pub fn llvm_intrinsic(
 
 /// `llvm.memcpy` / `llvm.memmove` on opaque pointers, i64 size.
 pub fn mem_intrinsic(g: &mut Gen, memcpy: bool) Abort!llvmir.Val {
-    if memcpy and g.memcpy_fn != llvmir.NONE { return Ok(g.memcpy_fn) }
-    if not memcpy and g.memmove_fn != llvmir.NONE { return Ok(g.memmove_fn) }
+    let known = if memcpy { g.memcpy_fn } else { g.memmove_fn }
+    if known != llvmir.NONE { return touched(g, known) }
     let v = g.m.void_ty()?
     let i64t = g.m.int(64)?
     let i1 = g.m.int(1)?
@@ -1401,7 +1467,8 @@ pub fn apply_c_attrs(g: &mut Gen, llfn: llvmir.Val, sig: &CSig) Abort!void {
 /// `@"charmi:c:<symbol>"`; `CEntryGen` writes its body.
 pub fn c_entry(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: cir.FnId) Abort!llvmir.Val {
     if g.c_entries.get(&fid) is Some(v) {
-        return Ok(*v)
+        let hit = *v
+        return touched(g, hit)
     }
     let f = func_of(c, fid)?
     var params = List(TypeId).init(ts.alloc)
@@ -1430,7 +1497,7 @@ pub fn c_entry(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: cir.FnId) Abort!
 
 /// `@"charmi:foreign_limit"()` (D-336).
 pub fn foreign_limit(g: &mut Gen) Abort!llvmir.Val {
-    if g.foreign_limit_fn != llvmir.NONE { return Ok(g.foreign_limit_fn) }
+    if g.foreign_limit_fn != llvmir.NONE { return touched(g, g.foreign_limit_fn) }
     let v = g.m.void_ty()?
     let none: [_]llvmir.Ty = []
     let fty = g.m.func(v, &none, false)?
@@ -1591,7 +1658,8 @@ pub fn thread_local_i64(g: &mut Gen, name: []u8) Abort!llvmir.Val {
 
 pub fn depth_global(g: &mut Gen, c: &Cir, fid: cir.FnId) Abort!llvmir.Val {
     if g.depth_globals.get(&fid) is Some(v) {
-        return Ok(*v)
+        let hit = *v
+        return touched(g, hit)
     }
     let f = func_of(c, fid)?
     var s = List(u8).init(g.m.alloc)
@@ -1604,8 +1672,15 @@ pub fn depth_global(g: &mut Gen, c: &Cir, fid: cir.FnId) Abort!llvmir.Val {
     Ok(gv)
 }
 
+/// `v`, a global or metadata node a cache of `g` gave, its use logged (`llvmir.Module.touch`).
+pub fn touched(g: &mut Gen, v: llvmir.Val) Abort!llvmir.Val {
+    g.m.touch(v)?
+    Ok(v)
+}
+
 pub fn stack_limit(g: &mut Gen) Abort!llvmir.Val {
-    if g.limit_global == llvmir.NONE { g.limit_global = thread_local_i64(g, "charmi:stack_limit")? }
+    if g.limit_global != llvmir.NONE { return touched(g, g.limit_global) }
+    g.limit_global = thread_local_i64(g, "charmi:stack_limit")?
     Ok(g.limit_global)
 }
 
@@ -1661,7 +1736,8 @@ pub fn c_function(g: &mut Gen, name: []u8, ret: llvmir.Ty, params: []llvmir.Ty) 
 }
 
 pub fn stacksave(g: &mut Gen) Abort!llvmir.Val {
-    if g.stacksave_fn == llvmir.NONE {
+    if g.stacksave_fn != llvmir.NONE { return touched(g, g.stacksave_fn) }
+    {
         let none: [_]llvmir.Ty = []
         let fty = g.m.func(g.ptr_type, &none, false)?
         let f = g.m.function(fty, "llvm.stacksave.p0")?
@@ -1688,7 +1764,8 @@ pub fn range_metadata(g: &mut Gen, ts: &types.Types, t: TypeId) Abort!llvmir.Val
     let key = g.m.intern(k.as_slice())?
     k.deinit()
     if g.range_mds.get(&key) is Some(v) {
-        return Ok(*v)
+        let hit = *v
+        return touched(g, hit)
     }
     let llty = g.m.int(bits)?
     let a = int_const_i128(g, llty, normalize_int(lo, bits))?
@@ -1696,6 +1773,7 @@ pub fn range_metadata(g: &mut Gen, ts: &types.Types, t: TypeId) Abort!llvmir.Val
     let ops: [_]llvmir.Val = [a, b]
     let md = g.m.add_metadata(&ops)?
     g.range_mds.insert(key, md)?
+    g.range_types.insert(md, t)?
     Ok(md)
 }
 
@@ -1713,7 +1791,8 @@ pub fn int_const_i128(g: &mut Gen, t: llvmir.Ty, v: i128) Abort!llvmir.Val {
 pub fn string_global(g: &mut Gen, data: []u8) Abort!llvmir.Val {
     let key = g.m.intern(data)?
     if g.strings.get(&key) is Some(v) {
-        return Ok(*v)
+        let hit = *v
+        return touched(g, hit)
     }
     var raw = List(u8).init(g.m.alloc)
     errdefer raw.deinit()
@@ -1861,10 +1940,7 @@ pub fn run(
         if f.c_abi and f.c_symbol.len > 0 { let _ = c_entry(g, c, ts, fid)? }
     }
     declare_vtables(g, c, ts)?
-    for fid in c.fn_list(g.prog.functions) {
-        let llfn = callee_fn(g, fid)?
-        function_gen(g, c, ts, fid, llfn)?
-    }
+    parallel.function_bodies(g, c, ts)?
     var k: usize = 0
     while k < g.c_entry_order.len() {
         let fid = *g.c_entry_order.get(k)?
@@ -2073,7 +2149,7 @@ pub fn new_fg(
     })
 }
 
-fn function_gen(
+pub fn function_gen(
     g: &mut Gen,
     c: &Cir,
     ts: &mut types.Types,
@@ -3873,6 +3949,7 @@ pub fn generate(
     out: &mut List(u8),
     spill: ?&mut llvmir.Spill,
     missing: &mut List(u8),
+    bodies: &mut parallel.Counts,
 ) Abort!void {
     let p = emitted_program(c, prog)?
     var g = new_gen(ts.alloc, p, opts, triple, data_layout)?
@@ -3896,6 +3973,7 @@ pub fn generate(
         Ok(_) => generate_in(&mut g, c, ts, out, spill),
         Err(e) => Err(e),
     }
+    *bodies = g.bodies
     if g.not_ported != llvmir.NONE {
         match missing.extend_from_slice(g.m.text(g.not_ported)) {
             Ok(_) => {},
