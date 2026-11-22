@@ -44,6 +44,7 @@ A rule (`std.syntax.Rule`) is:
 | `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
 | `args` | optional: match a call only with this many arguments (with `.Call`, `.Method`, `.MethodOn`, or an `.All` holding one) |
 | `skip_tests` | optional: match nothing inside `test` blocks |
+| `examples` | optional: `&[("before", "after")]`, whole programs; `charmc fmt --examples` lists them (`RULE`, `BEFORE`, `AFTER`, tab-separated, escaped) and the rule harness checks each (below) |
 
 The matchers (`on:`); a path is written in full, a type in full or by its last segment (`"Option"`, `"List"`):
 
@@ -243,6 +244,23 @@ EOF
 prints the findings (each rewrite as a `rewrite:` line) and the diff of the rewritten files; `--rewrite` writes
 the rewrites.  The rules are kept under `build/fmt-try/` (the first output line names the file, which mistakes in
 the rules point at), ready to move to `tools/fmt/`.
+
+### Testing a rule
+
+A rewrite rule (a plugin's or a built-in one) states its `examples` beside it: whole programs, `before` and
+`after`.  The harness (`tests/charmc/fix_harness.py`; `tests/charmc/test_fix_examples.py` runs it over the built-in
+rules and `tests/fix_harness/`) checks each example against four promises:
+
+| Promise | Fails when |
+|---|---|
+| the rewrite matches | one `charmc fmt --rule FILE --fix` of `before` is not `after` |
+| a second run is a no-op | the result of the first run changes again |
+| comments survive | a `//` comment of `before` is missing from the result |
+| the result type-checks | `charmc check` rejects `before` or `after` |
+
+Large cases are file pairs, `NAME.in.charmi` and `NAME.out.charmi`, in a rule's directory (`check_fixtures`);
+`expect_rewrite(test, rule_args, before, after)` runs one example from a test of one's own.  A rule file runs all
+its rules on an example, so keep one rule's examples free of the others' matches.
 
 Exit status: 0 nothing to report beyond lints; 1 a forbidden match, a rewrite pending under `--check`, or a
 rewrite that failed; 2 a usage error or a mistake in a plugin or in `[fmt]`.

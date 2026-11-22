@@ -127,7 +127,7 @@ fn g(x: ?i32) void {
                          f"{rules}:6:18: error: this field must be a string literal\n"
                          "  help: plugins are read as constant data: write the text itself (a `const` or `++` is not followed)\n"
                          f"{rules}:6:66: error: `Rule` has no field `colour`\n"
-                         "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests, where, fix\n")
+                         "  help: its fields: name, on, action, message, help, rewrite, args, skip_tests, where, fix, examples\n")
 
     def test_rewrite_template_needs_its_arguments(self) -> None:
         rules = self.write("r.charmi", 'import std.syntax.Rule\n\npub const rules = [\n'
@@ -289,19 +289,23 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no built-in rule or fmt plugin defines\n"
-                                   "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
+                                   "  help: the rules of the fmt plugins: unwrap, no-page-alloc, println-method\n"
+                                   "  help: `charmc fmt --list` lists the built-in rules too\n"
                                    "charmi.toml:9: error: `fmt.rules.unwrap` is \"loud\"\n"
-                                   "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n")
+                                   "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") "
+                                   "or \"fix\" (`charmc fmt` applies its fix)\n")
 
     def test_every_unknown_name_is_reported_with_the_known_ones(self) -> None:
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "loud"\nother = "lint"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        known = "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
+        known = ("  help: the rules of the fmt plugins: unwrap, no-page-alloc, println-method\n"
+                 "  help: `charmc fmt --list` lists the built-in rules too\n")
         self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
                          "  help: did you mean `unwrap`?\n" + known +
                          "charmi.toml:9: error: `fmt.rules.nope` is \"loud\"\n"
-                         "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\") or \"forbid\" (an error; or \"deny\")\n"
+                         "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") "
+                                   "or \"fix\" (`charmc fmt` applies its fix)\n"
                          "charmi.toml:10: error: `[fmt.rules]` names `other`, which no built-in rule or fmt plugin defines\n" + known)
 
     def test_a_misspelt_allow_is_a_warning(self) -> None:
@@ -540,7 +544,8 @@ class ReviewTwoTests(Tmp):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "src/main.charmi:5:31: warning[fmt-allow]: `// fmt-allow:` names `unwrapp`, "
                                    "which no built-in rule or fmt plugin defines\n  help: did you mean `unwrap`?\n"
-                                   "  help: the rules of the fmt plugins: unwrap\n")
+                                   "  help: the rules of the fmt plugins: unwrap\n"
+                         "  help: `charmc fmt --list` lists the built-in rules too\n")
 
     def test_messages_are_in_position_order(self) -> None:
         self.write("r.charmi", plugin(UNWRAP))
