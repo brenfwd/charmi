@@ -21,6 +21,8 @@ description: >-
 5. New decisions: `./x decision new <slug> "Title"` (a conflict-free note; the gate assigns the `D-NNNN`), with the
    decision's text written: no stub is left in `docs/decisions/unassigned/`.  Do not append to `docs/decisions.md`
    by hand.  Ticks and decision text are done BEFORE the report, not promised in it.
+   `./x preflight` also runs `./x ratchet`: decision citations, phase/slice wording, files over 1,500 lines, functions
+   over 150 and `CHARMI_*` names may only fall (baseline `tools/ratchet.json`; `./x ratchet --update` lowers it).
 6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The next integration train merges it with every
