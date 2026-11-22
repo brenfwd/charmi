@@ -993,5 +993,26 @@ class ExpectMessageTests(unittest.TestCase):
         self.assertIn("no such diagnostic", problems[1])
 
 
+class RequiredCharmcSkipTests(unittest.TestCase):
+    """The gate fails a skip in a unit module marked `REQUIRES_CHARMC = True`; local runs keep skipping."""
+
+    def test_only_marked_modules_with_skips_are_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("test_marked.py", "REQUIRES_CHARMC = True\n"), ("test_plain.py", "X = 1\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            results = [rt.ShardResult(m, True, "", 3, {"skipped": k}, 0.0)
+                       for m, k in (("test_marked", 1), ("test_plain", 2), ("test_other", 0))]
+            self.assertEqual(rt.required_charmc_skips(results, d), ["test_marked"])
+            results[0].counts = {}
+            self.assertEqual(rt.required_charmc_skips(results, d), [])
+
+    def test_the_known_silent_skippers_carry_the_marker(self):
+        unit = os.path.dirname(os.path.abspath(__file__))
+        for name in ("test_xcli_lsp", "test_static_charmc_crypto", "test_irhash"):
+            results = [rt.ShardResult(name, True, "", 1, {"skipped": 1}, 0.0)]
+            self.assertEqual(rt.required_charmc_skips(results, unit), [name])
+
+
 if __name__ == "__main__":
     unittest.main()

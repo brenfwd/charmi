@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse hook (Bash): refuse unchecked shell edits of the repository's files.
 
-`sed -i`, `perl -i` and `python3 - <<EOF ... open(p, "w")` edit files with no check that the text was found: a miss
+`sed -i`, `perl -i` and `python3 - <<EOF ... open(p, "w")` (or a python script file no repository tracks, e.g. `python3 /tmp/split.py`) edit files with no check that the text was found: a miss
 is silent.  Once `./x sub` and `./x py` exist in the worktree being edited, this hook rejects those forms for files
 of that worktree and names the checked equivalent.  It does nothing for:
 
@@ -36,6 +36,10 @@ IN_PLACE = {"sed": re.compile(r"(?:^|\s)(?:-[A-Za-z]*i[A-Za-z]*\b|--in-place)"),
 PYTHON_INLINE = re.compile(r"(?:^|[;&|(]|\s)(?:uv\s+run\s+)?python3?(?:\s+-[A-Za-z]+)*\s+-\s*<<-?\s*['\"]?(\w+)")
 PYTHON_DASH_C = re.compile(r"(?:^|[;&|(]|\s)(?:uv\s+run\s+)?python3?(?:\s+-[A-Za-z]+)*\s+-c\s+(\"(?:[^\"\\]|\\.)*\"|'[^']*')",
                            re.DOTALL)
+# `python3 FILE.py`, `uv run python FILE.py`, `uv run FILE.py`
+PYTHON_SCRIPT_FILE = re.compile(
+    r"(?:^|[;&|(]|\s)(?:uv\s+run\s+(?:--(?:group|with|project)[ =]\S+\s+|--?[\w-]+\s+)*(?:python3?\s+(?:-[A-Za-z]+\s+)*)?|python3?\s+(?:-[A-Za-z]+\s+)*)"
+    r"(?P<script>[^\s;&|<>'\"-][^\s;&|<>'\"]*\.py)\b")
 PY_WRITES = re.compile(r"open\([^)]*,\s*['\"][wa+]|\.write_text\(|\.write_bytes\(|\.write\(|shutil\.(?:copy|move)")
 PY_WRITE_CALL = re.compile(r"open\(\s*(?P<arg>[^,)]+),\s*['\"][wa+]|(?:Path\()?(?P<recv>['\"][^'\"\n]+['\"]|\w+)\)?"
                            r"\.write_(?:text|bytes)\(")
@@ -111,12 +115,42 @@ def sed_perl_targets(command: str, base: str) -> list[tuple[str, str]]:
     return found
 
 
+def untracked_script_bodies(command: str, base: str) -> list[tuple[str, str]]:
+    """(path, text) of each python script file the command runs that no repository tracks (a /tmp helper, a
+    scratch/ file): such a script can rewrite repository files as freely as an inline one."""
+    found = []
+    for m in PYTHON_SCRIPT_FILE.finditer(HEREDOC.sub("<<HEREDOC", command)):
+        path = resolve(m.group("script"), base)
+        if not path or not os.path.isfile(path):
+            continue
+        top = worktree_of(path)
+        if top and git(top, "ls-files", "--error-unmatch", "--", path)[0] == 0:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                found.append((path, f.read()))
+        except OSError:
+            continue
+    return found
+
+
+def command_file_words(command: str, base: str) -> list[str]:
+    """The existing files the command's words name (a script given the file to rewrite as an argument)."""
+    words = (resolve(w, base) for w in QUOTED_OR_WORD.findall(HEREDOC.sub("<<HEREDOC", command)))
+    return [w for w in words if w and os.path.isfile(w)]
+
+
 def python_targets(command: str, base: str) -> list[str]:
-    """Files named by string literals in an inline python script that writes files."""
+    """Files named by string literals in a python script that writes files: an inline one, or a script file no
+    repository tracks (which also writes the files its command line names)."""
     bodies = [m.group(3) for m in HEREDOC.finditer(command)
               if PYTHON_INLINE.search(command[max(0, m.start() - 80):m.start() + len(m.group(0).split("\n")[0])])]
     bodies += [m.group(1)[1:-1] for m in PYTHON_DASH_C.finditer(command)]
     found = []
+    for path, text in untracked_script_bodies(command, base):
+        if PY_WRITES.search(text):
+            found += [w for w in command_file_words(command, base) if w != path and w not in found]
+            bodies.append(text)
     for body in bodies:
         if not PY_WRITES.search(body):
             continue
@@ -183,7 +217,7 @@ def main() -> int:
     if payload.get("tool_name") != "Bash":
         return 0
     command = (payload.get("tool_input") or {}).get("command") or ""
-    if not re.search(r"\bsed\b|\bperl\b|\bpython3?\b", command):
+    if not re.search(r"\bsed\b|\bperl\b|\bpython3?\b|\.py\b", command):
         return 0
     kind, message = verdict(command, payload.get("cwd") or os.getcwd())
     if not kind:

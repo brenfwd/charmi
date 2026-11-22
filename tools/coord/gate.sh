@@ -171,6 +171,8 @@ esac
 # processes of 3.1 and 1.7 GB in two gates of 2026-11-15 (a check of charmc/src/main_wasm.charmi, an LSP test).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
+# a skip in a unit module marked REQUIRES_CHARMC = True ("no charmc built") fails the gate (tests/run_tests.py)
+export CHARMI_REQUIRE_CHARMC=1
 # ci.sh's work files go to disk, not /tmp: /tmp is a tmpfs with per-user quotas (and its files count against RAM),
 # and a full quota failed a train's builds with EDQUOT "cannot write main.o" (080eb0a0b, 2026-11-16).
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
