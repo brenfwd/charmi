@@ -7,11 +7,14 @@ lane) as branch `integ`, pushed to origin/integ; then, on origin/integ, stopping
 
 `add` first test-merges the tip (`git merge-tree`, no worktree) onto origin/<trunk> and next to each pending and
 running lane, and WARNS with the clashing files and lanes (log `CLASH`, entry `clashes`); it never refuses.
-`add --smoke` runs `./ci.sh --smoke --affected` (GATE_TESTS = --tests) in the lane worktree first (3 to 8 min,
-start it in the background); red means not queued.
+`add` runs `./ci.sh --smoke --affected` (GATE_TESTS = --tests) in the lane worktree first (3 to 8 min: run the
+`add` in the background); the lane is queued (ADDED) only when it passes.  `--no-smoke` skips it (docs-only lanes).
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next train
+
+A train takes at most MAX_TRAIN (8) lanes, oldest first; the rest wait for the next train.  A lane added with
+`--quiet` rides alone (a train of one), and is never part of a train of others.
 
 A merge conflict only in generated files (VS Code snapshots)
 takes either side, and the regen stage regenerates them; any other conflict merges nothing of that lane, logs
@@ -55,6 +58,7 @@ from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import merge_queue
 
 IDLE_SECONDS = 1800
+MAX_TRAIN = 8  # lanes in one train; the oldest first, the rest wait for the next train
 FETCH_DELAYS = (2, 10, 30)  # seconds slept before each retry of a failed git fetch/push (network, remote hiccups)
 QUEUE_LANE = "queue"  # the runner's worktree (charmi-queue) and gate log directory (./x why queue)
 INTEG = "integ"  # the train's branch on origin
@@ -71,8 +75,16 @@ GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 EVICT = True
 
 
+LIVE_QUEUE_DIR = "~/.local/share/charmi-coord/queue"
+
+
 def queue_dir() -> str:
-    return os.environ.get("CHARMI_QUEUE_DIR") or os.path.expanduser("~/.local/share/charmi-coord/queue")
+    """$CHARMI_QUEUE_DIR, else the live queue.  Under unittest the live one is refused: a test that forgot to
+    point CHARMI_QUEUE_DIR at a temporary directory once wrote a fake failure into the live log (2026-11-22)."""
+    path = os.environ.get("CHARMI_QUEUE_DIR")
+    if not path and "unittest" in sys.modules:
+        raise RuntimeError("a test must set CHARMI_QUEUE_DIR to a temporary directory; never the live queue")
+    return path or os.path.expanduser(LIVE_QUEUE_DIR)
 
 
 def state(kind: str) -> str:
@@ -154,6 +166,7 @@ class Entry:
             data = json.load(f)
         self.lane: str = data["lane"]
         self.cached_tests: str = data.get("tests", "")
+        self.quiet: bool = bool(data.get("quiet", False))  # `add --quiet`: rides alone
         self.evicted_at: str = data.get("evicted_at", "")  # the lane tip a red train evicted it at ("" if never)
         self.ref = f"origin/{self.lane}"
 
@@ -295,7 +308,7 @@ def cmd_add(args: argparse.Namespace) -> int:
             return 0
         write_entry(os.path.join(state("pending"), name),
                     {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip,
-                     "clashes": clashes, "smoke": bool(args.smoke)})
+                     "clashes": clashes, "smoke": bool(args.smoke), "quiet": bool(args.quiet)})
     log(f"ADDED {lane} tip={tip[:8]}" + (f' TESTS="{args.tests}"' if args.tests else ""))
     if not args.no_start:
         ensure_service()
@@ -503,7 +516,7 @@ class Steps:
     def regen(self) -> tuple[bool, str]:
         """VS Code snapshots and decision numbers of the merged tree, committed (seconds; no charmc)."""
         ok, out = self.sh("regen", "sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"),
-                          env={"L": self.log_dir})
+                          "--train", env={"L": self.log_dir})
         steps = re.findall(r"^regen: (.+ \d+ s)$", out, re.MULTILINE)
         if steps:
             log("REGEN " + ", ".join(steps))
@@ -937,6 +950,14 @@ def after_landing(main: str) -> None:
         git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK)
 
 
+def pick_train(waiting: list[Entry]) -> list[Entry]:
+    """The lanes of the next train from the pending ones (oldest first): a quiet lane alone when it is the oldest,
+    else the oldest MAX_TRAIN lanes that are not quiet."""
+    if waiting and waiting[0].quiet:
+        return waiting[:1]
+    return [e for e in waiting if not e.quiet][:MAX_TRAIN]
+
+
 def next_train(worktree: str, steps) -> list[Entry]:
     """The train to run: the one a stopped runner left (resumed on origin/integ), else every pending lane that is
     not on master yet, merged into a new one."""
@@ -949,7 +970,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
             if f.read().strip() == integ:
                 await_fix(worktree, steps)
         return train
-    train += [e for e in pending() if not held(worktree, e)]
+    train += pick_train([e for e in pending() if not held(worktree, e)])
     for e in list(train):
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
             train.remove(e)  # landed some other way since it was queued
@@ -1027,8 +1048,13 @@ def main(argv: list[str]) -> int:
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
-    a.add_argument("--smoke", action="store_true",
-                   help="first run ./ci.sh --smoke --affected here (3 to 8 min, in the background); red: not queued")
+    a.add_argument("--smoke", dest="smoke", action="store_true", default=True, help=argparse.SUPPRESS)  # the default
+    a.add_argument("--no-smoke", dest="smoke", action="store_false",
+                   help="skip the affected smoke (./ci.sh --smoke --affected, 3 to 8 min: run `add` in the "
+                        "background; red: not queued), which `add` runs by default; a no-op for docs-only lanes")
+    a.add_argument("--quiet", action="store_true",
+                   help=f"the lane rides alone in its own train; otherwise a train takes the {MAX_TRAIN} oldest "
+                        "pending lanes and the rest wait for the next one")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")

@@ -9,9 +9,11 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -147,7 +149,7 @@ class TrainTest(unittest.TestCase):
     def add(self, lane, tests=""):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = qr.main(["add", lane, "--no-start", *(["--tests", tests] if tests else [])])
+            code = qr.main(["add", lane, "--no-start", "--no-smoke", *(["--tests", tests] if tests else [])])
         return code, out.getvalue()
 
     def run_queue(self, once=False):
@@ -591,7 +593,7 @@ class TrainTest(unittest.TestCase):
         self.assertEqual((code, self.entry_data("b")["clashes"]), (0, {}))
         self.assertNotIn("WARNING", out)
 
-    def run_add_smoke(self, exit_code):
+    def run_add_smoke(self, exit_code, flags=()):
         """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code."""
         real_run = subprocess.run
 
@@ -603,7 +605,7 @@ class TrainTest(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(qr.subprocess, "run", run), contextlib.chdir(self.main), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            return qr.main(["add", "a", "--no-start", "--smoke", "--tests", "std.x"])
+            return qr.main(["add", "a", "--no-start", *flags, "--tests", "std.x"])
 
     def test_smoke_red_does_not_queue_and_green_does(self):
         self.commit("a", "a.txt", "a\n")
@@ -615,6 +617,15 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.lanes("pending"), ["a"])
         self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
         self.assertTrue(self.entry_data("a")["smoke"])
+
+    def test_no_smoke_skips_it_and_the_default_runs_it(self):
+        self.commit("a", "a.txt", "a\n")
+        git(self.main, "checkout", "-q", "a")
+        self.addCleanup(git, self.main, "checkout", "-q", "master")
+        self.smoke_cmd = None
+        self.assertEqual(self.run_add_smoke(1, ["--no-smoke"]), 0)  # a red smoke would have refused it
+        self.assertIsNone(self.smoke_cmd)
+        self.assertFalse(self.entry_data("a")["smoke"])
 
     def test_smoke_of_another_checkout_is_refused(self):
         self.commit("a", "a.txt", "a\n")  # this checkout's HEAD is master, not origin/a
@@ -632,7 +643,7 @@ class AddTestsCheckTest(unittest.TestCase):
         self.assertEqual(qr.bad_test_words("tests.unit.test_a -k"), ["-k (with no name)"])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True, "smoke": False})())
+            code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True, "smoke": False, "quiet": False})())
         self.assertEqual(code, 2)
         self.assertIn("not targets: ./x test", err.getvalue())
 
@@ -903,6 +914,13 @@ class DispatcherTest(unittest.TestCase):
 class ImportClosureRunsTest(unittest.TestCase):
     """spot_tests adds one `-k` run of the corpus tests whose import closure reaches a changed std module."""
 
+    def setUp(self):  # its failure NOTE went to the live queue log once (2026-11-22)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(tmp.name, "queue")})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_no_tool_in_the_worktree_adds_no_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(qr.import_closure_runs(tmp), [])
@@ -917,6 +935,85 @@ class ImportClosureRunsTest(unittest.TestCase):
             failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
             with mock.patch.object(qr.subprocess, "run", return_value=failed):
                 self.assertEqual(qr.import_closure_runs(tmp), [])
+
+
+class RegenInALaneTest(unittest.TestCase):
+    """tools/coord/regen.sh outside the train leaves decision notes unnumbered and commits nothing of the lane's."""
+
+    def run_regen(self, train):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(os.path.join(repo, "tools"))
+            shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
+            os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
+            for name, text in (("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"),
+                               ("docs/decisions/unassigned/note.md", "# Title\n\nbody\n"), ("a.txt", "a\n")):
+                with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            git(repo, "init", "-q", "-b", "lane")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "base")
+            with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("changed\n")
+            git(repo, "add", "a.txt")  # the lane's staged work
+            env = {**os.environ, **GIT_ENV, "L": tmp, "PATH": os.path.dirname(shutil.which("git")) + ":/usr/bin:/bin",
+                   "HOME": tmp}
+            done = subprocess.run(["sh", os.path.join(repo, "tools", "coord", "regen.sh"), *(["--train"] if train else [])], cwd=repo, env=env,
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            note = os.path.join(repo, "docs", "decisions", "unassigned", "note.md")
+            return (os.path.exists(note), git(repo, "show", "--name-only", "--format=%s", "HEAD").split("\n"),
+                    git(repo, "diff", "--cached", "--name-only"))
+
+    def test_a_lane_keeps_its_notes_and_staged_work(self):
+        note_kept, head, staged = self.run_regen(train=False)
+        self.assertEqual((note_kept, head[0], staged), (True, "base", "a.txt"))
+
+    def test_the_train_numbers_the_notes_and_commits_only_them(self):
+        note_kept, head, staged = self.run_regen(train=True)
+        self.assertFalse(note_kept)
+        self.assertIn("generated test data", head[0])
+        self.assertNotIn("a.txt", head)
+        self.assertEqual(staged, "a.txt")
+
+
+class QueueDirGuardTest(unittest.TestCase):
+    def test_the_live_queue_is_refused_under_unittest(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CHARMI_QUEUE_DIR", None)
+            with self.assertRaises(RuntimeError):
+                qr.log("NOTE must not be written")
+        with mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": "/some/temp"}):
+            self.assertEqual(qr.queue_dir(), "/some/temp")
+
+
+class PickTrainTest(unittest.TestCase):
+    """A train: the 8 oldest lanes; a quiet lane rides alone and never joins others."""
+
+    @staticmethod
+    def lanes(*names):
+        return [types.SimpleNamespace(lane=n.rstrip("!"), quiet=n.endswith("!")) for n in names]
+
+    def picked(self, *names):
+        return [e.lane for e in qr.pick_train(self.lanes(*names))]
+
+    def test_at_most_eight_oldest_lanes(self):
+        names = [f"l{i}" for i in range(11)]
+        self.assertEqual(self.picked(*names), names[:qr.MAX_TRAIN])
+        self.assertEqual(qr.MAX_TRAIN, 8)
+
+    def test_a_quiet_lane_rides_alone(self):
+        self.assertEqual(self.picked("q!", "a", "b"), ["q"])
+        self.assertEqual(self.picked("a", "q!", "b"), ["a", "b"])  # the quiet one gets its own, next train
+        self.assertEqual(self.picked("q!"), ["q"])
+        self.assertEqual(self.picked(), [])
+
+    def test_add_quiet_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": tmp}):
+            path = os.path.join(qr.state("pending"), "1-q.json")
+            qr.write_entry(path, {"lane": "q", "quiet": True})
+            self.assertTrue(qr.Entry(path).quiet)
 
 
 class WaitForWorkTest(unittest.TestCase):

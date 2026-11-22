@@ -20,7 +20,7 @@ def register(x):
 
 def enter_slice(command, args):
     """Re-exec `./x COMMAND ARGS` inside charmi.slice (8G) first; `./x run` without a command is a usage error first."""
-    if command.meta["needs_slice"] and not (command.name == "run" and args in ([], ["--"])):
+    if command.meta.get("needs_slice") and not (command.name == "run" and args in ([], ["--"])):
         from xcli import scope
 
         scope.enter(command.name, args)

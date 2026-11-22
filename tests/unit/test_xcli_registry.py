@@ -75,6 +75,13 @@ class RegistryTests(unittest.TestCase):
         self.assertLessEqual(len(lines), 8)
         self.assertEqual(lines[-1], 'XCLI_PROJECT=$ROOT exec python3 -I "$ROOT/tools/xcore/__main__.py" "$@"')
 
+    def test_the_core_project_command_works_through_the_shim(self):
+        done = x("project")  # it once failed: unknown subcommand (the core commands were all switched off)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("project charmi at", done.stdout)
+        for name in ("sub", "wait"):
+            self.assertIn("usage: ./x " + name, x(name).stderr + x(name).stdout)
+
     def test_run_without_a_command_is_a_usage_error(self):
         p = x("run")
         self.assertEqual((p.returncode, p.stdout), (2, ""))
@@ -84,7 +91,7 @@ class RegistryTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(xmain.main(["help"]), 0)
-        self.assertEqual(out.getvalue(), xmain.help_text())
+        self.assertTrue(out.getvalue().startswith(xmain.help_text()))  # then the core section (`project`)
 
 
 if __name__ == "__main__":

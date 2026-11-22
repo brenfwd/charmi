@@ -3,6 +3,8 @@
 # Regenerate generated test data (VS Code spec examples/snapshots, and any unassigned decision files in
 # docs/decisions/unassigned/*.md) and commit them unless --no-commit.  Needs no charmc: charmc's dump goldens are a
 # curated set, updated by hand in the lane that changes them (tests/charmc/golden.py --update).
+# Decision numbers are the train's alone (`--train`, passed by the queue runner): in a lane the notes stay in
+# docs/decisions/unassigned/ (two lanes once took the same number).  A commit holds only regen's own outputs.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 W=$(git rev-parse --show-toplevel) || exit 2
@@ -13,10 +15,12 @@ export PATH
 . "$S/trunk.sh"
 
 no_commit=""
+train=""
 for a in "$@"; do
     case "$a" in
         --no-commit) no_commit=1 ;;
-        *) echo "regen: usage: regen.sh [--no-commit]" >&2; exit 2 ;;
+        --train) train=1 ;;
+        *) echo "regen: usage: regen.sh [--no-commit] [--train]" >&2; exit 2 ;;
     esac
 done
 L=${L:-$HOME/.cache/charmi-tmp/regen}
@@ -24,7 +28,14 @@ mkdir -p "$L"
 
 charmi_scope
 
-if [ -d docs/decisions/unassigned ]; then
+outputs="editors/vscode/test/grammar/spec"
+if [ -n "$train" ]; then
+    outputs="docs/decisions.md docs/decisions/unassigned $outputs"
+else
+    echo "regen: decision notes in docs/decisions/unassigned/ are numbered by the train, not here" >&2
+fi
+
+if [ -n "$train" ] && [ -d docs/decisions/unassigned ]; then
     python3 -I "$S/decisions.py" --root "$W" assign >/dev/null || exit 1
 fi
 
@@ -48,14 +59,18 @@ if [ -n "$no_commit" ]; then
     exit 0
 fi
 
-for g in docs/decisions.md docs/decisions/unassigned editors/vscode/test/grammar/spec; do
+staged=""
+for g in $outputs; do
     [ -e "$g" ] || continue
     git add -A -- "$g" || echo "regen: warning: git add of $g failed" >&2
+    staged="$staged $g"
 done
-if git diff --cached --quiet; then
+# shellcheck disable=SC2086  # $staged: paths without spaces
+if [ -z "$staged" ] || git diff --cached --quiet -- $staged; then
     echo "regen: unchanged"
     exit 0
 fi
 base_short=$(git rev-parse --short $ORIGIN_TRUNK 2>/dev/null || git rev-parse --short HEAD)
-git commit -qm "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)"
+# shellcheck disable=SC2086
+git commit -qm "generated test data (VS Code spec examples, decision numbers) regenerated on $base_short (gate)" -- $staged
 echo "regen: committed $(git rev-parse --short HEAD)"
