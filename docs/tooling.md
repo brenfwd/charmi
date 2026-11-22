@@ -432,8 +432,14 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A move is checked after writing and
   undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
-- **Not yet**: a member of the type a generic function returns (`List(T).new_like`) by name, or its
-  references through an instance: the index does not link them, so verification refuses such a rename.
+- **Members of a constructed type** are found by the constructor's name (`std.collections.List.new_like`,
+  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.new_like()`, `mem.Box(T).new`).
+  A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
+  variant) is linked too; a type's `Self` and a file naming it only through its module (`sdb.Error`, beside its
+  own `DbError`) do not refuse the rename.
+- **Not yet**: a name spelled in a macro's `quote` template (`fmt`'s `format.Formatted(..).new(args)`): the
+  index does not link template tokens, so verification refuses the rename.  Edit the template by hand first,
+  then rename: the expansions' errors that edit makes are gone after the rename, so the check passes.
 - **Batch** (`--map FILE.tsv`): every line is a rename (`TARGET<TAB>NEW_NAME`, or tools/std-renames.tsv's
   `MODULE<TAB>OLD<TAB>NEW<TAB>KIND` with kinds `rename`, `variant`, `type`; other kinds are counted and skipped),
   planned and verified together.  A line that names no def, or a NEW that is not beside OLD (a move), refuses the
