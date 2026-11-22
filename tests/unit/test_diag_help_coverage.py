@@ -46,9 +46,6 @@ ALLOWED = {
 # from a table, a renderer), with where: the scan cannot follow the call.
 HELPED_ELSEWHERE: dict[str, str] = {
     "N013": "resolve.charmi: both sites end in `ds.set_help(id, help)` (more than 8 lines below the warning)",
-    "T041": "sema/vecops.charmi: the help is the `hp` argument of `casts.err`",
-    "T042": "sema/vecops.charmi: the help is the `hp` argument of `casts.err`",
-    "T043": "sema/vecops.charmi:vector_not_iterable: the help is the `hp` argument of `casts.err`",
     "T049": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
     "L002": "linearity.charmi: `x.help` (part_assign_help or the use-before-that-point text) is passed to `error`",
     "L003": "linearity.charmi: `x.help = Some(help)` before `error`",
@@ -82,7 +79,9 @@ def occurrences(path: str):
         if line.lstrip().startswith("//"):
             continue
         for m in CODE.finditer(line):
-            window = [line[m.end():]]
+            opener = [l for l in lines[max(0, i - 2) : i] if l.rstrip().endswith("_help(")]
+            named = ["help"] if re.search(r"_help\([^()]*$", line[: m.start()]) else []
+            window = opener + named + [line[m.end() :]]  # `fail_help(p, "S001", ..)` names the help before the code
             for j in range(i + 1, min(i + 1 + WINDOW, len(lines))):
                 if CODE.search(lines[j]):
                     break
