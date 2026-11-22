@@ -11,6 +11,8 @@ import subprocess
 import sys
 from collections.abc import Callable
 
+from xcore.cli import OneLineErrorParser, dispatch, exec_or_report, flag_list  # noqa: F401  (shared with the core)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # tools/xcli/common.py -> repo root
 
 TYPE_KINDS = "struct|enum|union|interface|distinct"
@@ -246,49 +248,6 @@ def revision_file(rev: str, repo_path: str, tmp: str) -> str:
 def git(*argv: str, cwd: str | None = None) -> str:
     return subprocess.run(["git", *argv], cwd=cwd or os.getcwd(), capture_output=True, text=True,
                           check=False).stdout.strip("\n")
-
-
-def exec_or_report(argv: list[str]) -> int:
-    """Replace this process with `argv` (found on PATH); a program that is missing or not executable is an exit status
-    (127, 126) with a message, as in sh, not a traceback.  Returns only on failure."""
-    try:
-        os.execvp(argv[0], argv)
-    except FileNotFoundError:
-        print(f"x: {argv[0]}: not found", file=sys.stderr)
-        return 127
-    except PermissionError:
-        print(f"x: {argv[0]}: permission denied", file=sys.stderr)
-        return 126
-
-
-def flag_list(parser: argparse.ArgumentParser) -> str:
-    """One line naming every flag of `parser` (hidden habit flags left out)."""
-    names = []
-    for action in parser._actions:
-        if action.option_strings and action.help != argparse.SUPPRESS and action.dest != "help":
-            names.append("/".join(action.option_strings) + (f" {action.metavar or action.dest.upper()}" if action.nargs != 0 else ""))
-    return ", ".join(names)
-
-
-class OneLineErrorParser(argparse.ArgumentParser):
-    """A bad flag is one line ending with the flags the command takes, not argparse's usage block."""
-    flag_list = ""
-
-    def error(self, message: str):
-        flags = f"; flags: {self.flag_list}" if self.flag_list else ""
-        self.exit(2, f"./x: {message}{flags}\n")
-
-
-def dispatch(cmd: str, argv: list[str], adders: dict[str, Callable], validate: Callable | None = None) -> int:
-    """Parse `argv` with only `cmd`'s parser (built by `adders[cmd](subparsers)`) and run its handler."""
-    p = OneLineErrorParser(prog="./x")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    adders[cmd](sub)
-    p.flag_list = flag_list(sub.choices[cmd])
-    args = p.parse_args([cmd, *argv])
-    if validate:
-        validate(p, args)
-    return args.run(args)
 
 
 def newest_mtime(folder: str) -> float:

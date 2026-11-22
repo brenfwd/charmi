@@ -36,8 +36,10 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # Developer tooling that no CI stage runs: only its own unit tests can see a change to it.
     (("tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py"), ("corpus",),
      "developer tooling (the merge queue, ./x lint): its unit tests"),
-    # The ./x package (x itself stays a machinery file below): only its unit tests read it, and they run in `corpus`.
-    (("tools/xcli/*",), ("corpus",), "tests/unit/test_xcli_*.py (the unit tests run in the corpus stage)"),
+    # The ./x packages (Charmi's commands, the pinned xcli core, the .xcli plugin; x itself stays a machinery file
+    # below): only their unit tests read them, and they run in `corpus`.
+    (("tools/xcli/*", "tools/xcore/*", ".xcli/*"), ("corpus",),
+     "tests/unit/test_xcli_*.py (the unit tests run in the corpus stage)"),
     # The test machinery: everything.
     (("ci.sh", "x", "Makefile", "tools/*", "scripts/*", "bootstrap/*", "pyproject.toml", "uv.lock",
       "tests/run_tests.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
@@ -112,7 +114,8 @@ def _irhash():
 
 # Developer tooling under tools/ that no CI stage runs and that has its own unit tests: the smoke gate (which
 # runs those tests) is enough.  The gate itself (ci.sh, gate.sh, affected.py, the build and CI scripts) stays full.
-DEV_TOOLING = ("tools/xcli/**", "tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py")
+DEV_TOOLING = ("tools/xcli/**", "tools/xcore/**", ".xcli/**", "tools/coord/queue_runner.py", "tools/coord/merge_queue.py",
+               "tools/lint.py")
 
 
 def needs_full(paths: list[str]) -> list[str]:

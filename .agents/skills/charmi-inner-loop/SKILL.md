@@ -44,9 +44,8 @@ EOF
 
 ## Editing
 
-- **One literal edit:** `./x sub FILE OLD NEW [OLD NEW ...]`.  Each OLD must occur exactly once (`-a`: every
-  occurrence); nothing is written unless every pair matched; a miss prints the closest line.  Several files:
-  `-f FILE` before its pairs.  Multi-line: `./x sub FILE <<'EOF'` with `<<<<<<<` old `=======` new `>>>>>>>` blocks.
+- **One literal edit:** `./x sub FILE OLD NEW [OLD NEW ...]` (the core `x sub`; user skill `x-core`: each OLD once,
+  `-a` all, all pairs or nothing, `-f FILE` per file, `<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin).
 - **Several edits, a rename, or edit-then-check:** one `./x py` script (stdlib Python plus checked helpers;
   `./x py --help` lists them).  Nothing is written unless the whole script succeeds; `--dry` shows the diff; `-c`
   checks the changed `.charmi` files afterwards.
@@ -85,8 +84,8 @@ Antigravity has no hooks; the rules are the same.
   `./x q check && ./x q dev && ./x q test tests.unit.test_x`.
 - **Long jobs** (over ~90 s) run as `./x q -t SECS ...` with the Bash tool's run_in_background; end the turn or do
   other work, then `./x q --last` when woken.  To be woken by something you did not start, `./x wait FILE -k REGEX`
-  (or `--pid PID`, `--master-ci [SHA]`), also in the background: it watches the file (inotify), prints the matching
-  line, and exits 124 with "NOT a result" when nothing matched in `-t` seconds.  Never an outer `timeout` shorter than `-t`.  Exit 124 = hung, not
+  (or `--pid PID`; Charmi's `--master-ci [SHA]`), also in the background (user skill `x-wait`; exit 124 is "NOT a
+  result").  Never an outer `timeout` shorter than `-t`.  Exit 124 = hung, not
   slow; exit 137 = over the memory cap (`~/.local/state/charmi-rss-guard.log`): report both as findings.
 - **No `-O2` HEAD build in the loop** (`tests/charmc/wasm_build.py`, `./ci.sh`, `./x gate`), and no
   `./ci.sh --quick` before queueing: both are the gate's job.

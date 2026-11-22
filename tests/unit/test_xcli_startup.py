@@ -34,7 +34,8 @@ class StartupTests(unittest.TestCase):
     def check(self, command: list[str], forbidden: tuple[str, ...]) -> None:
         loaded = modules_after(command)
         self.assertIn("xcli.common", loaded)
-        extra = {m for m in loaded if not m.startswith("xcli")} - baseline_modules() - {"__main__"}
+        ours = ("xcli", "xcore", "charmi_x")  # Charmi's command modules, the pinned core, the .xcli plugin
+        extra = {m for m in loaded if not m.startswith(ours)} - baseline_modules() - {"__main__"}
         self.assertEqual(extra, set(), "standard-library modules beyond the single script's imports")
         for name in forbidden:
             self.assertNotIn(name, loaded)

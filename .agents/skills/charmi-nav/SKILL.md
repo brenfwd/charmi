@@ -53,4 +53,6 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
   unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.
 - `docs/spec.md` (the language), `docs/internals.md` (the compiler), `docs/decisions.md` (every `D-NNNN`),
   `docs/checklists/` (one file per slice or wave), `docs/backlog.md`.
-- `tools/xcli/`: `./x` itself; `tools/coord/`: gate, landing and seed scripts behind it; `.claude/hooks/`.
+- `./x`: `tools/xcli/` (Charmi's commands), registered by `.xcli/plugins/charmi_x.py` with `tools/xcore/` (the
+  pinned generic `x` core, user skill `x-plugins`); `tools/coord/`: gate, landing and seed scripts behind it;
+  `.claude/hooks/`.
