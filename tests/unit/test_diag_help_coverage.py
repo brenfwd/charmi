@@ -37,12 +37,28 @@ CALL = re.compile(r"\b(error|err|warning|warn|fail|report|diag)\w*\(", re.IGNORE
 ALLOWED = {
     "I002": "internal compiler error: the user reports it, there is nothing to write instead",
     "W004": "a feature notice whose message is the whole story (`--explain` covers it)",
+    "D010": "a `charmi audit` violation line, not a diagnostic: the line names the `[audit] allow_unsafe` setting to edit",
+    "D011": "a `charmi audit` violation line, not a diagnostic: the line names the missing `// SAFETY:` comment to add",
 }
 
 
 # Codes whose help is attached away from the code literal (a helper that takes the code as a value and sets the help
 # from a table, a renderer), with where: the scan cannot follow the call.
-HELPED_ELSEWHERE: dict[str, str] = {}
+HELPED_ELSEWHERE: dict[str, str] = {
+    "N013": "resolve.charmi: both sites end in `ds.set_help(id, help)` (more than 8 lines below the warning)",
+    "T041": "sema/vecops.charmi: the help is the `hp` argument of `casts.err`",
+    "T042": "sema/vecops.charmi: the help is the `hp` argument of `casts.err`",
+    "T043": "sema/vecops.charmi:vector_not_iterable: the help is the `hp` argument of `casts.err`",
+    "T049": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
+    "L002": "linearity.charmi: `x.help` (part_assign_help or the use-before-that-point text) is passed to `error`",
+    "L003": "linearity.charmi: `x.help = Some(help)` before `error`",
+    "L004": "linearity.charmi: `x.help = Some(help)` before `error`",
+    "B001": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "B002": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "D030": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_error(FORBID_CODE, ..)`",
+    "W009": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_warning(LINT_CODE, ..)`",
+    "W011": "linearity.charmi:warn_dead_defers: `ds.set_help(id, ..)` ten lines below `open_warning`",
+}
 
 
 def codes() -> list[str]:
