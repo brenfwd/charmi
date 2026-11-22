@@ -69,7 +69,7 @@ pub fn main(env: Env) !void {
     let limit: u32 = 4
     let big = xs.find(fn |limit| (x: &u32) bool { *x > limit })  // the first element over 4
     out.println("sorted first {}, found {}", *(xs.first() ?? &0), *(big ?? &0))?
-    let over = count_if(xs.as_slice(), fn |limit| (x) { *x > limit })  // `x: &u32` from the bound
+    let over = count_if(&xs, fn |limit| (x) { *x > limit })  // `x: &u32` from the bound
     out.println("over the limit: {}", over)?
     let add5 = make_adder(5)
     out.println("add5: {}", add5(2))?

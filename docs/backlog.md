@@ -87,3 +87,9 @@ Platform and tooling
   examples): a codemod slice.
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T001).
+
+## Ergonomics review of m-coerce-slice (2026-11-22)
+
+- **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`
+  (as on `List`) and got N004 with no suggestion.  Small: slice built-in methods in `sema/methods` (`check_get`'s
+  family) plus an N004 help naming `xs.get(0)`; not this lane's coercion.
