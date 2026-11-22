@@ -74,10 +74,7 @@ class PackageTest(unittest.TestCase):
 
     def package(self, root: str, *args: str, umask: int = 0o022, extra_env: dict | None = None,
                 prebuilt: str | None = None) -> subprocess.CompletedProcess:
-        env = {"PATH": os.environ["PATH"], "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH, **(extra_env or {})}
-        for var in ("CHARMC", "CHARMI_HOME"):
-            if var in os.environ:
-                env[var] = os.environ[var]
+        env = {**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH, **(extra_env or {})}
         old = os.umask(umask)
         try:
             return subprocess.run([*_compiler.command(), "package", "--target", TARGET,
@@ -98,6 +95,22 @@ class PackageTest(unittest.TestCase):
         with open(os.path.join(a, "target/package/SHA256SUMS")) as fa, \
                 open(os.path.join(b, "target/package/SHA256SUMS")) as fb:
             self.assertEqual(fa.read(), fb.read())
+
+    def test_cross_target_reads_the_triple_artifacts_dir(self) -> None:
+        root = self.project("x")
+        shutil.rmtree(os.path.join(root, "target/release/artifacts"))
+        art = os.path.join(root, "target/release/x86_64-unknown-linux-gnu/artifacts")
+        os.makedirs(os.path.join(art, "share/man/man1"))
+        with open(os.path.join(art, "share/man/man1/greet.1"), "w") as f:
+            f.write(".TH GREET 1\n")
+        with open(os.path.join(art, ".manifest"), "w") as f:
+            f.write("share/man/man1/greet.1\n")
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with tarfile.open(self.archive(root)) as t:
+            names = t.getnames()
+        self.assertIn(TOP + "/share/man/man1/greet.1", names)
+        self.assertFalse([n for n in names if n.endswith(".manifest")], names)
 
     def test_layout(self) -> None:
         root = self.project("p")
