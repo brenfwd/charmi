@@ -289,7 +289,7 @@ class ManifestTests(Tmp):
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `nope`, which no built-in rule or fmt plugin defines\n"
-                                   "  help: the rules of the fmt plugins: unwrap, no-page-alloc, println-method\n"
+                                   "  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
                                    "  help: `charmc fmt --list` lists the built-in rules too\n"
                                    "charmi.toml:9: error: `fmt.rules.unwrap` is \"loud\"\n"
                                    "  help: write \"allow\" (off), \"lint\" (a warning; or \"warn\"), \"forbid\" (an error; or \"deny\") "
@@ -299,7 +299,7 @@ class ManifestTests(Tmp):
         pkg = self.package('[fmt]\nplugins = ["tools/fmt/rules.charmi"]\n\n[fmt.rules]\nunwrapp = "lint"\nnope = "loud"\nother = "lint"\n')
         r = run(["--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        known = ("  help: the rules of the fmt plugins: unwrap, no-page-alloc, println-method\n"
+        known = ("  help: the rules of the fmt plugins: no-page-alloc, unwrap, println-method\n"
                  "  help: `charmc fmt --list` lists the built-in rules too\n")
         self.assertEqual(r.stderr, "charmi.toml:8: error: `[fmt.rules]` names `unwrapp`, which no built-in rule or fmt plugin defines\n"
                          "  help: did you mean `unwrap`?\n" + known +
