@@ -86,6 +86,10 @@ pub const arg = struct {
     /// The value when neither the command line nor `env` gives one,
     /// written as on the command line (`default = "8080"`).
     pub default: ?[]u8,
+    /// The value when the option is given bare, with no value after it
+    /// (`--next`, last or before another option; argparse's `nargs="?"`):
+    /// `missing = "default"`.  `--next=NAME` and `--next NAME` give a value.
+    pub missing: ?[]u8,
     /// The value's name in the help (`<N>`); the field's name otherwise.
     pub value_name: ?[]u8,
     /// A positional argument, in field order, instead of an option.
@@ -115,6 +119,7 @@ const NO_ARG = arg {
     long: None,
     env: None,
     default: None,
+    missing: None,
     value_name: None,
     positional: false,
     flatten: false,
@@ -780,8 +785,10 @@ fn command_word(comptime T: type, comptime S: type, src: &S, at: usize) ?usize {
             // a value in the next word
             if byte(w, 1) == b'-' {
                 let hit = find_long(T, "", 0, 1, head(tail(w, 2), eq_at(tail(w, 2))))
-                if hit is Some(h) and h.takes_value and eq_at(w) == w.len { i = i +% 1 }
-            } else if short_takes_next(T, w) {
+                if hit is Some(h) and eq_at(w) == w.len and takes_next(h, word_at(S, src, i)) {
+                    i = i +% 1
+                }
+            } else if short_takes_next(T, w, word_at(S, src, i)) {
                 i = i +% 1
             }
             continue
@@ -795,10 +802,15 @@ fn command_word(comptime T: type, comptime S: type, src: &S, at: usize) ?usize {
 // Where `=` is in `w` (its length without one).
 // Whether the short options `w` (`-p`, `-vp`: a bundle) end with one that
 // takes its value from the next word.
-fn short_takes_next(comptime T: type, w: []u8) bool {
+// The word `i`, if there is one.
+fn word_at(comptime S: type, src: &S, i: usize) ?[]u8 {
+    if i < src.count() { Some(src.at(i)) } else { None }
+}
+
+fn short_takes_next(comptime T: type, w: []u8, next: ?[]u8) bool {
     for k in 1..w.len {
         let hit = find_short(T, 0, 1, byte(w, k)) ?? return false
-        if hit.takes_value { return k +% 1 == w.len }
+        if hit.takes_value { return k +% 1 == w.len and takes_next(hit, next) }
     }
     false
 }
@@ -1264,6 +1276,19 @@ const Hit = struct {
     negated: bool,
     /// The value is text: it may be empty.
     text: bool,
+    /// The value of the option given bare (`missing`).
+    bare: ?[]u8,
+}
+
+// Whether the option takes `next`, the word after it, as its value: always,
+// but a bare-able option leaves an option-looking word or the end alone.
+fn takes_next(hit: Hit, next: ?[]u8) bool {
+    if not hit.takes_value { return false }
+    if hit.bare.is_none() { return true }
+    match next {
+        Some(w) => w.len < 2 or byte(w, 0) != b'-',
+        None => false,
+    }
 }
 
 // What finding the option `f: F` (its `@cli.arg` is `a`) gives.
@@ -1272,7 +1297,8 @@ fn hit_of(comptime F: type, comptime a: arg, id: u64, negated: bool) Hit {
         id: id,
         takes_value: not no_value(F, a),
         negated: negated,
-        text: comptime { value_type(F) == []u8 }
+        text: comptime { value_type(F) == []u8 },
+        bare: comptime { a.missing }
     }
 }
 
@@ -1685,6 +1711,10 @@ const Cursor = struct {
         let v = match eq {
             Some(k) => tail(src.at(at), k),
             None => {
+                let next = if self.i < self.end { Some(src.at(self.i)) } else { None }
+                if hit.bare is Some(b) and not takes_next(hit, next) {
+                    return Ok(Item { option: Some(hit.id), text: b, at: at })
+                }
                 if self.i >= self.end {
                     return Err(Error {
                         kind: Kind.MissingValue,
@@ -2098,6 +2128,30 @@ fn check_fields(comptime T: type, comptime prefix: []u8) void {
                     text.fmt(
                         "`{}.{}`: `default = \"{}\"` is not a valid value: it {}",
                         (T, f.name, spec(T, f.name).default ?? "", expected(value_type(f.ty))),
+                    ),
+                )
+            }
+        }
+        comptime if spec(T, f.name).missing is Some(_) {
+            comptime if spec(T, f.name).positional or
+                spec(T, f.name).flatten or
+                spec(T, f.name).subcommand or
+                spec(T, f.name).count or
+                is_list(f.ty) or
+                is_switch(f.ty) {
+                comptime @compile_error_at(
+                    f,
+                    text.fmt(
+                        "`{}.{}`: `missing` is the value of an option given without one (`--name`): it needs a single-valued option, not a switch, count, list, positional or group",
+                        (T, f.name),
+                    ),
+                )
+            } else if not valid_default(value_type(f.ty), spec(T, f.name).missing ?? "") {
+                comptime @compile_error_at(
+                    f,
+                    text.fmt(
+                        "`{}.{}`: `missing = \"{}\"` is not a valid value: it {}",
+                        (T, f.name, spec(T, f.name).missing ?? "", expected(value_type(f.ty))),
                     ),
                 )
             }
@@ -3029,8 +3083,13 @@ fn write_option(
     var width: usize = 6 +% name.len
     comptime if not no_value(F, a) {
         let value = value_name(F, field, a)
-        w.print(" <{}>{}", value, list_mark(F))?
-        width = width +% 3 +% value.len +% list_mark(F).len
+        comptime if a.missing is Some(_) {
+            w.print(" [<{}>]", value)?
+            width = width +% 5 +% value.len
+        } else {
+            w.print(" <{}>{}", value, list_mark(F))?
+            width = width +% 3 +% value.len +% list_mark(F).len
+        }
     }
     write_doc(F, a, width, w)
 }
@@ -3792,4 +3851,36 @@ test "a config file may spell a dashed key with underscores (log_level for log-l
     )?
     defer d.deinit()
     testing.expect_eq(5, d.get().log_level)?
+}
+
+const Wait = struct {
+    @arg("Cursor name", short = 'n', missing = "default") pub next: ?[]u8,
+    @arg("Print") pub verbose: bool,
+    @arg("Files", positional) pub files: []u8,
+}
+
+test "an option with `missing` takes a bare form (argparse nargs=?)" {
+    let bare = Argv { words: &["prog", "f", "--next"], env: &[] }
+    let a = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &bare, heap.page()))?
+    defer a.deinit()
+    testing.expect(a.get().next == Some("default"))?
+    // before another option, the bare form is `missing`
+    let before = Argv { words: &["prog", "--next", "--verbose", "f"], env: &[] }
+    let b = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &before, heap.page()))?
+    defer b.deinit()
+    testing.expect(b.get().next == Some("default") and b.get().verbose)?
+    // a value in the next word or after `=` wins
+    let word = Argv { words: &["prog", "--next", "cur", "f"], env: &[] }
+    let c = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &word, heap.page()))?
+    defer c.deinit()
+    testing.expect(c.get().next == Some("cur") and c.get().files == "f")?
+    let eq = Argv { words: &["prog", "--next=x", "f"], env: &[] }
+    let d = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &eq, heap.page()))?
+    defer d.deinit()
+    testing.expect(d.get().next == Some("x"))?
+    // not given: `None`, not `missing`
+    let none = Argv { words: &["prog", "f"], env: &[] }
+    let e = testing.expect_ok(Parsed(Wait), Error, try_parse(Wait, &none, heap.page()))?
+    defer e.deinit()
+    testing.expect(e.get().next.is_none())?
 }
