@@ -13,6 +13,7 @@ import std.heap
 import std.io
 import std.io.ErrorKind
 import std.io.IoError
+import std.io.Op
 import std.mem
 import std.mem.Allocator
 import std.os
@@ -31,7 +32,7 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
     /// The metadata of `path` (following symlinks).
     pub fn stat(self: &Self, path: []u8) IoError!Metadata {
         var sb: [256]u8 = [0u8] ** 256
-        os.stat_into(0 - 1, path, &mut sb)?
+        os.ctx(void, os.stat_into(0 - 1, path, &mut sb), Op.Stat, path)?
         Ok(metadata_of(&sb))
     }
 
@@ -39,16 +40,24 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
     pub fn exists(self: &Self, path: []u8) bool { self.stat(path).is_ok() }
 
     /// Makes the directory `path` (mode 0o777 before the umask).
-    pub fn create_dir(self: &Self, path: []u8) IoError!void { os.path_call(2, path) }
+    pub fn create_dir(self: &Self, path: []u8) IoError!void {
+        os.ctx(void, os.path_call(2, path), Op.CreateDir, path)
+    }
 
     /// Removes the empty directory `path`.
-    pub fn remove_dir(self: &Self, path: []u8) IoError!void { os.path_call(0, path) }
+    pub fn remove_dir(self: &Self, path: []u8) IoError!void {
+        os.ctx(void, os.path_call(0, path), Op.RemoveDir, path)
+    }
 
     /// Removes the file `path`.
-    pub fn remove_file(self: &Self, path: []u8) IoError!void { os.path_call(1, path) }
+    pub fn remove_file(self: &Self, path: []u8) IoError!void {
+        os.ctx(void, os.path_call(1, path), Op.RemoveFile, path)
+    }
 
-    /// Renames `from` to `to` (replacing a file `to`).
-    pub fn rename(self: &Self, from: []u8, to: []u8) IoError!void { os.rename_path(from, to) }
+    /// Renames `from` to `to` (replacing a file `to`); an error names `from`.
+    pub fn rename(self: &Self, from: []u8, to: []u8) IoError!void {
+        os.ctx(void, os.rename_path(from, to), Op.Rename, from)
+    }
 
     /// Opens the directory `path` to list it (`Dir.open(fs, path)`): `var d = fs.read_dir(path)?`, then
     /// `d.next()` until `Ok(None)`, then `d.close()`.
@@ -60,7 +69,7 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
         var out = List(u8).init(alloc)
         errdefer out.deinit()
         errdefer f.close()
-        _ = f.read_to_end(&mut out)?
+        _ = read_fd_rest(f.fd, &mut out, Some(path))?
         f.close()?
         Ok(out)
     }
@@ -70,7 +79,7 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
     pub fn read_into(self: &Self, path: []u8, out: &mut List(u8)) !usize {
         var f = File.open(self, path)?
         errdefer f.close()
-        let n = f.read_to_end(out)?
+        let n = read_fd_rest(f.fd, out, Some(path))?
         f.close()?
         Ok(n)
     }
@@ -94,8 +103,8 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
     pub fn write_file(self: &Self, path: []u8, data: []u8) IoError!void {
         var f = File.create(self, path)?
         errdefer f.close()
-        f.write_all(data)?
-        f.close()
+        os.ctx(void, f.write_all(data), Op.Write, path)?
+        os.ctx(void, f.close(), Op.Write, path)
     }
 }
 
@@ -223,19 +232,20 @@ pub const File = @satisfies(
 
     /// Opens `path` for reading.
     pub fn open(fs: &Fs, path: []u8) IoError!File {
-        Ok(File { fd: os.open_path(path, sys.O_RDONLY, 0)? })
+        Ok(File { fd: os.ctx(i32, os.open_path(path, sys.O_RDONLY, 0), Op.Open, path)? })
     }
 
     /// Opens `path` for writing, creating it (mode 0o666 before the
     /// umask) or truncating it.
     pub fn create(fs: &Fs, path: []u8) IoError!File {
-        Ok(File { fd: os.open_path(path, sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC, 438)? })
+        let flags = sys.O_WRONLY | sys.O_CREAT | sys.O_TRUNC
+        Ok(File { fd: os.ctx(i32, os.open_path(path, flags, 438), Op.Create, path)? })
     }
 
     /// Opens `path` as `opts` say.
     pub fn open_with(fs: &Fs, path: []u8, opts: OpenOptions) IoError!File {
         let f = opts.flags()?
-        Ok(File { fd: os.open_path(path, f, opts.mode)? })
+        Ok(File { fd: os.ctx(i32, os.open_path(path, f, opts.mode), Op.Open, path)? })
     }
 
     pub fn read(self: &mut Self, buf: []mut u8) IoError!usize { os.read_fd(self.fd, buf) }
@@ -356,15 +366,7 @@ pub const File = @satisfies(
     /// Appends the rest of the file to `out` (through its stored
     /// allocator); returns the bytes read.
     pub fn read_to_end(self: &mut Self, out: &mut List(u8)) !usize {
-        var chunk: [4096]u8 = [0u8] ** 4096
-        var total: usize = 0
-        loop {
-            let n = os.read_fd(self.fd, &mut chunk)?
-            if n == 0 { return Ok(total) }
-            let data = chunk.slice(0, n) ?? return Err(IoError.Short)
-            out.extend_from_slice(data)?
-            total = total +% n
-        }
+        read_fd_rest(self.fd, out, None)
     }
 
     /// Closes the file (spec 7.5's `close(self) !void`); the descriptor is
@@ -387,6 +389,23 @@ fn flock_retry(fd: i32, op: i32) IoError!bool {
     }
 }
 
+/// Appends the rest of `fd` to `out`; a read error names `path` (`Op.Read`) when there is one.
+fn read_fd_rest(fd: i32, out: &mut List(u8), path: ?[]u8) !usize {
+    var chunk: [4096]u8 = [0u8] ** 4096
+    var total: usize = 0
+    loop {
+        let r = os.read_fd(fd, &mut chunk)
+        let n = match path {
+            Some(p) => os.ctx(usize, r, Op.Read, p)?,
+            None => r?,
+        }
+        if n == 0 { return Ok(total) }
+        let data = chunk.slice(0, n) ?? return Err(IoError.Short)
+        out.extend_from_slice(data)?
+        total = total +% n
+    }
+}
+
 /// An open directory: a linear handle listing its entries.
 pub const Dir = linear struct {
     handle: *mut u8,
@@ -394,7 +413,7 @@ pub const Dir = linear struct {
     /// Opens the directory `path`.
     pub fn open(fs: &Fs, path: []u8) IoError!Dir {
         var cbuf: [4096]u8 = [0u8] ** 4096
-        let p = os.with_cpath(path, &mut cbuf)?
+        let p = os.ctx(*u8, os.with_cpath(path, &mut cbuf), Op.ReadDir, path)?
         loop {
             // SAFETY: `p` is the NUL-terminated copy of `path` in `cbuf`.
             let d = unsafe { sys.opendir(p) }
@@ -403,7 +422,7 @@ pub const Dir = linear struct {
                 None => {
                     let e = sys.errno()
                     if e == sys.EINTR { continue }
-                    return Err(os.err(e))
+                    return Err(os.err(e).at(Op.ReadDir, path))
                 },
             }
         }
@@ -492,10 +511,25 @@ test "a missing file is NotFound" {
             let _ = f.close()
             false
         },
-        Err(e) => e.kind().is(ErrorKind.NotFound),
+        Err(e) => e.is(.NotFound) and e.target() is Some(_),
+    }
+    let shown = match Fs.stat(&fs, "/nonexistent/charmi-std-test") {
+        Ok(_) => false,
+        Err(e) => {
+            match str.fmt("{}", &e).to_string(heap.page()) {
+                Ok(text) => {
+                    let want =
+                        "stat \"/nonexistent/charmi-std-test\": no such file or directory (ENOENT)"
+                    let same = text.as_bytes() == want
+                    text.deinit()
+                    same
+                },
+                Err(_) => false,
+            }
+        },
     }
     retire_fs(fs)
-    testing.expect(missing)?
+    testing.expect(missing and shown)?
 }
 
 // Phase 5.1 (decisions D-290): the owners above release their handles

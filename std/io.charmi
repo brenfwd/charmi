@@ -3,24 +3,30 @@
 // I/O and the OS handles arrive with phase 5f.  Every default is
 // panic-free: lengths go through `.slice(a, b) ??`, and a reader or
 // writer that reports more bytes than it was given, or a writer that makes
-// no progress, gives `Err(IoError.Short)`.
+// no progress, gives `Err(IoError.Short)` (`WriteZero` for no progress).
 
 import std.collections.List
 import std.heap
 import std.mem
 import std.meta
 import std.os
+import std.str.Format
 import std.str.String
 import std.str.fmt
 import std.str.utf8
 import std.sys
 import std.testing
 
-/// What an I/O operation can fail with.  Free: `Os` carries the errno.
-pub const IoError = enum {
-    /// A reader or writer reported more bytes than it was given, or a
-    /// writer accepted nothing of a non-empty buffer.
+/// What an I/O operation can fail with.  Free (a copyable value, no allocation).  An error from an operation on a
+/// named file, address or program (`File.open`, `Fs.read_file`, `TcpStream.connect`, `Spawner.spawn`, ...) is
+/// `Op`: it carries the operation, the path or address and the errno, so `{}` (and `main`'s report) prints
+/// `open "config.toml": no such file or directory (ENOENT)` with no work at the call site, and `?` keeps it.
+/// Test what went wrong with `e.is(.NotFound)` (the portable `ErrorKind`, the same for `Os` and `Op`).
+pub const IoError = @satisfies(Format) enum {
+    /// A reader or writer reported more bytes than it was given (a broken `read` or `write`).
     Short,
+    /// A writer accepted no byte of a non-empty buffer (a full fixed-size buffer, a device out of room).
+    WriteZero,
     /// The stream ended before the buffer was full.
     EndOfStream,
     /// A non-blocking stream has nothing ready.
@@ -29,8 +35,11 @@ pub const IoError = enum {
     Interrupted,
     /// The other end is closed.
     BrokenPipe,
-    /// Any other operating-system error, by its errno.
+    /// Any other operating-system error, by its errno (from an operation on an open stream).
     Os(i32),
+    /// An operating-system error from an operation on a named path, address or program: which operation, on what,
+    /// and the errno (Go's `*PathError`).
+    Op(OpError),
 
     /// The portable kind of this error (phase 5f, D-256): errno numbers
     /// differ per OS, so match `e.kind()` against `ErrorKind.NotFound`
@@ -38,12 +47,162 @@ pub const IoError = enum {
     pub fn kind(self: IoError) ErrorKind {
         match self {
             IoError.Short => ErrorKind.Short,
+            IoError.WriteZero => ErrorKind.WriteZero,
             IoError.EndOfStream => ErrorKind.EndOfStream,
             IoError.WouldBlock => ErrorKind.WouldBlock,
             IoError.Interrupted => ErrorKind.Interrupted,
             IoError.BrokenPipe => ErrorKind.BrokenPipe,
             IoError.Os(e) => os.errno_kind(e),
+            IoError.Op(o) => os.errno_kind(o.errno),
         }
+    }
+
+    /// True if this error is of the kind `k`: `if e.is(.NotFound) { .. }` (Go's `errors.Is`).
+    pub fn is(self: IoError, k: ErrorKind) bool { self.kind() == k }
+
+    /// The OS error number, for `Os` and `Op`; None for the stream errors (`Short`, `EndOfStream`, ...).
+    pub fn errno(self: IoError) ?i32 {
+        match self {
+            IoError.Os(e) => Some(e),
+            IoError.Op(o) => Some(o.errno),
+            _ => None,
+        }
+    }
+
+    /// The path, address or program the failed operation named (borrowed from the error); None unless `Op`.
+    pub fn target(self: &Self) ?[]u8 {
+        match self {
+            IoError.Op(o) => Some(o.target()),
+            _ => None,
+        }
+    }
+
+    /// This error with `op` and `target` attached: an `Os(errno)` becomes `Op`; any other error is returned as it
+    /// is (it already has its context, or is not an OS error).  For a library that wraps its own named
+    /// operations: `os_call(..).map_err(fn (e) e.at(Op.Open, path))`.
+    pub fn at(self: IoError, op: Op, @noescape target: []u8) IoError {
+        match self {
+            IoError.Os(e) => IoError.Op(OpError.new(op, e, target)),
+            _ => self,
+        }
+    }
+
+    /// `Format`: `open "config.toml": no such file or directory (ENOENT)` for `Op`,
+    /// `no such file or directory (ENOENT)` for `Os`, a short phrase for the others.
+    pub fn format(self: &Self, w: dyn Writer) IoError!void {
+        match *self {
+            IoError.Short => w.write_all(
+                "a reader or writer reported more bytes than it was given",
+            ),
+            IoError.WriteZero => w.write_all("write accepted no bytes (the destination is full)"),
+            IoError.EndOfStream => w.write_all("unexpected end of stream"),
+            IoError.WouldBlock => w.write_all("operation would block (EAGAIN)"),
+            IoError.Interrupted => w.write_all("interrupted (EINTR)"),
+            IoError.BrokenPipe => w.write_all("broken pipe (EPIPE)"),
+            IoError.Os(e) => write_errno(w, e),
+            IoError.Op(o) => o.format(w),
+        }
+    }
+}
+
+/// Which named operation an `OpError` reports (what `{}` prints first).
+pub const Op = enum {
+    Open,
+    Create,
+    Stat,
+    CreateDir,
+    RemoveDir,
+    RemoveFile,
+    Rename,
+    ReadDir,
+    Read,
+    Write,
+    Connect,
+    Bind,
+    Spawn,
+
+    /// The verb `{}` prints: `open`, `create dir`, `connect`, ...
+    pub fn name(self: Op) []u8 {
+        match self {
+            Op.Open => "open",
+            Op.Create => "create",
+            Op.Stat => "stat",
+            Op.CreateDir => "create dir",
+            Op.RemoveDir => "remove dir",
+            Op.RemoveFile => "remove file",
+            Op.Rename => "rename",
+            Op.ReadDir => "read dir",
+            Op.Read => "read",
+            Op.Write => "write",
+            Op.Connect => "connect",
+            Op.Bind => "bind",
+            Op.Spawn => "spawn",
+        }
+    }
+
+    /// True for the operations whose target is a path or program name (printed quoted); an address is not.
+    fn quotes_target(self: Op) bool {
+        match self {
+            Op.Connect | Op.Bind => false,
+            _ => true,
+        }
+    }
+}
+
+/// The longest target (path, address, program) an `OpError` keeps; a longer one keeps its last bytes, after `...`.
+pub const OP_TARGET_MAX: usize = 96
+
+/// An OS error from a named operation (`IoError.Op`): the operation, the path, address or program it named (copied
+/// inline, so the error stays a plain value), and the errno.
+pub const OpError = @satisfies(Format) struct {
+    /// What was being done.
+    pub op: Op,
+    /// The OS error number (the target OS's; compare kinds with `IoError.is`, not numbers).
+    pub errno: i32,
+    len: usize,
+    cut: bool,
+    text: [OP_TARGET_MAX]u8,
+
+    /// `op` on `target` failed with `errno`; a target longer than `OP_TARGET_MAX` keeps its tail.
+    pub fn new(op: Op, errno: i32, @noescape target: []u8) OpError {
+        var e = OpError { op: op, errno: errno, len: 0, cut: false, text: [0u8] ** OP_TARGET_MAX }
+        var from: usize = 0
+        if target.len > OP_TARGET_MAX {
+            from = target.len - OP_TARGET_MAX
+            e.cut = true
+        }
+        let tail = target.slice(from, target.len) ?? return e
+        for i in 0..tail.len {
+            if i >= OP_TARGET_MAX { break }
+            e.text[i] = tail[i]
+            e.len = i + 1
+        }
+        e
+    }
+
+    /// The path, address or program (its last `OP_TARGET_MAX` bytes when it was longer; borrowed from the error).
+    pub fn target(self: &Self) []u8 { self.text.slice(0, self.len) ?? "" }
+
+    /// `Format`: `open "config.toml": no such file or directory (ENOENT)`, `connect 127.0.0.1:9: connection
+    /// refused (ECONNREFUSED)`.
+    pub fn format(self: &Self, w: dyn Writer) IoError!void {
+        w.write_all(self.op.name())?
+        w.write_all(" ")?
+        let quoted = self.op.quotes_target()
+        if quoted { w.write_all("\"")? }
+        if self.cut { w.write_all("...")? }
+        w.write_all(self.target())?
+        if quoted { w.write_all("\"")? }
+        w.write_all(": ")?
+        write_errno(w, self.errno)
+    }
+}
+
+/// `no such file or directory (ENOENT)`, or `OS error 123` for an errno std has no name for.
+fn write_errno(w: dyn Writer, e: i32) IoError!void {
+    match os.errno_text(e) {
+        Some((name, message)) => w.print("{} ({})", message, name),
+        None => w.print("OS error {}", e),
     }
 }
 
@@ -68,6 +227,8 @@ pub const ErrorKind = enum {
     WouldBlock,
     EndOfStream,
     Short,
+    /// A writer accepted no byte of a non-empty buffer.
+    WriteZero,
     Interrupted,
     /// Nothing listens at the address (phase 6c).
     ConnectionRefused,
@@ -133,13 +294,13 @@ pub const Writer = interface {
     fn flush(self: &mut Self) IoError!void
 
     /// Writes all of `buf`.  A writer that accepts nothing of a non-empty
-    /// rest, or reports more than it was given, is `Err(IoError.Short)`.
+    /// rest is `Err(IoError.WriteZero)`; one that reports more than it was given is `Err(IoError.Short)`.
     fn write_all(self: &mut Self, @noescape buf: []u8) IoError!void {
         var rest = buf
         while rest.len > 0 {
             let n = self.write(rest)?
             if n == 0 {
-                return Err(IoError.Short)
+                return Err(IoError.WriteZero)
             }
             rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
         }
@@ -314,7 +475,7 @@ pub const Stdout = @satisfies(Writer) struct {
     tok: &StdioToken,
 
     /// Writes at least one byte of a non-empty `buf` (zero progress is
-    /// `Err(IoError.Short)`).
+    /// `Err(IoError.WriteZero)`).
     pub fn write(self: &mut Self, buf: []u8) IoError!usize { os.write_fd(self.tok.fd, buf) }
 
     /// Nothing to do: the stream is unbuffered.
@@ -738,6 +899,31 @@ pub fn read_to_end(comptime R: Reader, r: &mut R, out: &mut List(u8)) !usize {
 
 // -- tests --------------------------------------------------------------------
 
+test "IoError {} names the operation, the target and the errno" {
+    let open = fmt("{}", &IoError.Os(sys.ENOENT).at(Op.Open, "config.toml")).to_string(heap.page())?
+    defer open.deinit()
+    testing.expect(open.as_bytes() == "open \"config.toml\": no such file or directory (ENOENT)")?
+    let conn = fmt("{}", &IoError.Os(sys.ECONNREFUSED).at(Op.Connect, "127.0.0.1:9")).to_string(
+        heap.page(),
+    )?
+    defer conn.deinit()
+    testing.expect(conn.as_bytes() == "connect 127.0.0.1:9: connection refused (ECONNREFUSED)")?
+    let raw = fmt("{} / {}", &IoError.Os(0 - 7), &IoError.WriteZero).to_string(heap.page())?
+    defer raw.deinit()
+    testing.expect(
+        raw.as_bytes() == "OS error -7 / write accepted no bytes (the destination is full)",
+    )?
+}
+
+test "OpError keeps the tail of a long path" {
+    let long: [200]u8 = [97u8] ** 200
+    let e = OpError.new(Op.Stat, sys.ENOENT, &long)
+    testing.expect(e.target().len == OP_TARGET_MAX)?
+    let text = fmt("{}", &e).to_string(heap.page())?
+    defer text.deinit()
+    testing.expect(text.as_bytes().len == 8 + 3 + OP_TARGET_MAX + 2 + 35)?
+}
+
 // Reads from `data`, at most `step` bytes per call; `extra` bytes more
 // than asked are reported once when `lie` (a broken reader).
 const Bytes = struct {
@@ -943,6 +1129,13 @@ test "BufReader: read, read_until, read_to_end and copy" {
 }
 
 test "IoError kinds" {
+    testing.expect(
+        IoError.Os(sys.ENOENT).is(.NotFound) and not IoError.Os(sys.ENOENT).is(.PermissionDenied),
+    )?
+    testing.expect(IoError.WriteZero.is(.WriteZero) and IoError.WriteZero.errno() is None)?
+    let op = IoError.Os(sys.EACCES).at(Op.Open, "secret.key")
+    testing.expect(op.is(.PermissionDenied) and op.errno() is Some(_) and op.target() is Some(_))?
+    testing.expect(IoError.EndOfStream.at(Op.Read, "x") is IoError.EndOfStream)?
     testing.expect(IoError.Os(2).kind().is(ErrorKind.NotFound))?
     testing.expect(IoError.BrokenPipe.kind().is(ErrorKind.BrokenPipe))?
     testing.expect(IoError.Short.kind().is(ErrorKind.Short))?
