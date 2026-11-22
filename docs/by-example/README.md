@@ -90,7 +90,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 49. [Audited functions](49-audited.md) (`@audited`, `charmi audit`)
 50. [Property tests and test order](50-fuzz-and-shuffle.md) (`fuzz`, `--shuffle`, `--seed`)
 56. [Valgrind client requests](56-valgrind.md) (`std.valgrind`, `--valgrind`, an arena memcheck understands)
-57. [Deterministic simulation](57-deterministic-simulation.md) (`--sim`, `--seed`, `std.sim`, a seeded fiber scheduler)
+59. [Deterministic simulation](59-deterministic-simulation.md) (`--sim`, `--seed`, `std.sim`, a seeded fiber scheduler)
 
 ## Packages and targets
 

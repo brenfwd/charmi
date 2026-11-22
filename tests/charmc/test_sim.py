@@ -139,6 +139,14 @@ class TestSim(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("sim seed", r.stdout)
 
+    def test_an_ambient_seed_does_not_simulate_a_plain_run(self) -> None:
+        # Only --sim sets the seed: one left in the shell must not reorder a plain run's fibers.
+        for seed in range(1, 9):
+            r = subprocess.run([*_compiler.command(), "test", "--exact", "--filter", CONSUMER], cwd=self.pkg,
+                               env=dict(self.env, CHARMI_SIM_SEED=hex(seed)), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_a_failing_seed_prints_the_command_that_replays_it(self) -> None:
         # After: some seed runs the consumer first; its output names the seed and the replay command.
         failing = None
@@ -157,7 +165,8 @@ class TestSim(unittest.TestCase):
         m = re.search(r"^  replay: (charmi test .*)$", r.stdout, re.M)
         self.assertIsNotNone(m, r.stdout)
         replay = shlex.split(m.group(1))
-        self.assertEqual(replay[2:6], ["--sim", "--seed", f"0x{seed:X}", "--exact"])
+        self.assertEqual(replay[2:], ["--sim", "--seed", f"0x{seed:X}", "--exact", "--filter", CONSUMER])
+        self.assertIn("--filter 'consumer sees the producer'\\''s value'", m.group(1))
         # The printed command fails the same way, every time.
         for _ in range(2):
             again = self.charmi_test(*replay[2:])

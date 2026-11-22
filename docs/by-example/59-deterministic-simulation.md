@@ -1,4 +1,4 @@
-# 57. Deterministic simulation
+# 59. Deterministic simulation
 
 `charmi test --sim` runs each test as a deterministic simulation: every `fiber.Scheduler` the test makes picks its
 next runnable fiber with a generator seeded from the run's seed, instead of first in, first out. A test with fibers
@@ -34,9 +34,9 @@ pub fn main() void {}  // only tests here
 ```
 
 ```console
-$ charmi test 57-deterministic-simulation.charmi --sim --seed 0x5EED
+$ charmi test 59-deterministic-simulation.charmi --sim --seed 0x5EED
 sim seed: 0x5EED (replay with --sim --seed 0x5EED)
-test 57-deterministic-simulation: "the consumer waits for the producer" ... ok
+test 59-deterministic-simulation: "the consumer waits for the producer" ... ok
 
 test result: ok. 1 passed; 0 failed; 0 filtered out
 ```
@@ -47,8 +47,8 @@ test result: ok. 1 passed; 0 failed; 0 filtered out
 
 ```text
 sim seed: 0x3 (replay with --sim --seed 0x3)
-test 57-deterministic-simulation: "the consumer waits for the producer" ... FAILED
-  replay: charmi test 57-deterministic-simulation.charmi --sim --seed 0x3 --exact --filter "the consumer waits for the producer"
+test 59-deterministic-simulation: "the consumer waits for the producer" ... FAILED
+  replay: charmi test 59-deterministic-simulation.charmi --sim --seed 0x3 --exact --filter "the consumer waits for the producer"
 ```
 
 - Without `--seed`, `--sim` draws a new seed on every run, so CI explores new interleavings and a failure in its
