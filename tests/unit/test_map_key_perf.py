@@ -47,6 +47,11 @@ MODES = {
 }
 
 
+# The best of RUNS CPU times per mode: one run slowed by a loaded host (cache contention under the gate) does not
+# decide the comparison.
+RUNS = 7
+
+
 class MapKeyPerf(unittest.TestCase):
 
     @performance
@@ -65,7 +70,7 @@ class MapKeyPerf(unittest.TestCase):
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stderr)
             best = None
-            for _ in range(3):
+            for _ in range(RUNS):
                 before = os.times()
                 r = subprocess.run([exe], capture_output=True, text=True, timeout=120)
                 after = os.times()
