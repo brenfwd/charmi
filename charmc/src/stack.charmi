@@ -843,33 +843,79 @@ pub fn describe_piece(
 /// The stack a C callback may add below an extern call (D-336): the
 /// deepest bound of the program's C entries plus the entry's wrapper
 /// frame; 0 without C entries.
-pub fn c_entry_extra(
+pub fn c_entry_extra(c: &Cir, g: &CallGraph, plain: &StackBounds) Abort!i128 {
+    var any = false
+    var best: i128 = 0
+    var i: u32 = 0
+    while i < count(g) {
+        let f = func_of(c, g, i)?
+        if f.c_abi and not f.thread_start {
+            any = true
+            if bound(plain, i).total > best { best = bound(plain, i).total }
+        }
+        i +%= 1
+    }
+    if not any { return Ok(0) }
+    Ok(best +% C_ENTRY_FRAME)
+}
+
+/// What every entry's check of one program shares, computed once by
+/// `stack_plan` (the driver checks `main`, each C entry and each thread
+/// entry against it): the frame table and the bounds.
+pub const StackPlan = linear struct {
+    pub table: List(i128),
+    /// The bounds without an allowance for C callbacks: a C entry's own.
+    pub plain: StackBounds,
+    /// The bounds with `c_entry_extra` below each extern call; None
+    /// without C entries (the allowance is 0: `plain` serves).
+    pub with_extra: ?StackBounds,
+}
+
+/// The frame table and the bounds of the program's call graph `g`, once
+/// for all its entries.
+pub fn stack_plan(
+    alloc: Allocator,
+    c: &Cir,
+    g: &CallGraph,
+    frames: &Frames,
+    ds: &mut Diagnostics,
+) Abort!StackPlan {
+    var table = List(i128).init(alloc)
+    errdefer table.deinit()
+    frame_table(alloc, c, g, frames, &mut table)?
+    var plain = bounds_with(alloc, c, g, table.as_slice(), 0, ds)?
+    errdefer sb_free(plain)
+    let extra = c_entry_extra(c, g, &plain)?
+    let with_extra: ?StackBounds = if extra == 0 {
+        None
+    } else {
+        Some(bounds_with(alloc, c, g, table.as_slice(), extra, ds)?)
+    }
+    Ok(StackPlan { table: table, plain: plain, with_extra: with_extra })
+}
+
+pub fn plan_free(p: StackPlan) void {
+    let StackPlan { table, plain, with_extra } = p
+    table.deinit()
+    sb_free(plain)
+    if with_extra is Some(sb) { sb_free(sb) }
+}
+
+/// `compute_bounds` over the frame `table` with `extern_extra` below each
+/// extern call.
+fn bounds_with(
     alloc: Allocator,
     c: &Cir,
     g: &CallGraph,
     table: []i128,
+    extern_extra: i128,
     ds: &mut Diagnostics,
-) Abort!i128 {
-    var entries = List(u32).init(alloc)
-    defer entries.deinit()
-    var i: u32 = 0
-    while i < count(g) {
-        let f = func_of(c, g, i)?
-        if f.c_abi and not f.thread_start { entries.push(i)? }
-        i +%= 1
-    }
-    if entries.len() == 0 {
-        return Ok(0)
-    }
+) Abort!StackBounds {
     var sb = new_stack_bounds(alloc)
-    defer sb_free(sb)
+    errdefer sb_free(sb)
     sb.frames.extend_from_slice(table)?
-    compute_bounds(alloc, c, g, &mut sb, 0, ds)?
-    var best: i128 = 0
-    for e in entries.as_slice() {
-        if bound(&sb, e).total > best { best = bound(&sb, e).total }
-    }
-    Ok(best +% C_ENTRY_FRAME)
+    compute_bounds(alloc, c, g, &mut sb, extern_extra, ds)?
+    Ok(sb)
 }
 
 /// std.thread's `Packet(F).run` (D-353).
@@ -973,7 +1019,7 @@ pub fn check_stack_bounds(
     c: &Cir,
     ts: &Types,
     g: &CallGraph,
-    frames: &Frames,
+    plan: &StackPlan,
     entry: u32,
     limit: i128,
     limit_how: []u8,
@@ -981,16 +1027,9 @@ pub fn check_stack_bounds(
     how: EntryKind,
     report: ?&mut List(u8),
 ) Abort!i128 {
-    var table = List(i128).init(alloc)
-    defer table.deinit()
-    frame_table(alloc, c, g, frames, &mut table)?
-    var extra: i128 = 0
-    if not how.c_entry { extra = c_entry_extra(alloc, c, g, table.as_slice(), ds)? }
-    var sb = new_stack_bounds(alloc)
-    defer sb_free(sb)
-    sb.frames.extend_from_slice(table.as_slice())?
-    compute_bounds(alloc, c, g, &mut sb, extra, ds)?
-    check_in(alloc, c, ts, g, &sb, table.as_slice(), entry, limit, limit_how, ds, how, report)
+    // A C entry's callbacks are its own callees: no allowance below its externs.
+    let sb = if how.c_entry { &plan.plain } else { &plan.with_extra ?? &plan.plain }
+    check_in(alloc, c, ts, g, sb, plan.table.as_slice(), entry, limit, limit_how, ds, how, report)
 }
 
 fn check_in(
