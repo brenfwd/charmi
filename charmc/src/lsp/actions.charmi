@@ -19,6 +19,7 @@ import diagnostics.Severity
 import diagnostics.Span
 import diagnostics.Text
 import driver
+import fix.typed
 import fmt
 import fmt.cli
 import fmt.diff
@@ -5425,7 +5426,7 @@ pub fn walk_workspace_or_dir(
 }
 
 const FIX_USAGE: []u8 =
-    "usage: charmi fix [FILE|DIR...] [--dry-run]\n  apply every machine-applicable fix (decisions D-1860) to each FILE, directory, package or workspace, re-checking after each;\n  --dry-run prints the unified diff instead of writing\n"
+    "usage: charmi fix [FILE|DIR...] [--rule FILE]... [--typed] [--dry-run]\n  apply the project's fmt plugin rewrites (`[fmt] plugins`), typed and verified: a rewrite that would not type-check\n  is skipped at that site and listed; then every machine-applicable fix (decisions D-1860) to each FILE, directory,\n  package or workspace, re-checking after each;\n  --rule FILE  only that plugin's rewrites (repeatable; `builtin:NAME` for a built-in rule)\n  --typed      stop when the program does not type-check (else its files are matched alone, as `charmc fmt` does)\n  --dry-run    print the unified diff instead of writing\n"
 
 /// `charmc fix [FILE|DIR...] [--dry-run]`: 0, or 2 for a usage error or an
 /// unreadable or unwritable file.
@@ -5437,9 +5438,24 @@ pub fn fix_main(
     stderr: &mut List(u8),
 ) Abort!u8 {
     var dry = false
-    var arg_paths: u32 = 0
+    var typed_only = false
+    var paths = List([]u8).init(ds.alloc())
+    defer paths.deinit()
+    // `--rule FILE`: those fmt plugins' rewrites alone (fix.typed), not the compiler's fixes.
+    var rules = List([]u8).init(ds.alloc())
+    defer rules.deinit()
+    var rule_next = false
     for a in argv {
-        if eq(a, "--dry-run") {
+        if rule_next {
+            rules.push(a)?
+            rule_next = false
+        } else if eq(a, "--rule") {
+            rule_next = true
+        } else if a.len > 7 and eq(a.slice(0, 7) ?? "", "--rule=") {
+            rules.push(a.slice(7, a.len) ?? "")?
+        } else if eq(a, "--typed") {
+            typed_only = true
+        } else if eq(a, "--dry-run") {
             dry = true
         } else if eq(a, "--help") or eq(a, "-h") {
             add(stdout, FIX_USAGE)?
@@ -5451,13 +5467,18 @@ pub fn fix_main(
             add(stderr, FIX_USAGE)?
             return Ok(2)
         } else {
-            arg_paths +%= 1
+            paths.push(a)?
         }
+    }
+    if rule_next {
+        add(stderr, "error: `--rule` needs a FILE, a fmt plugin\n")?
+        add(stderr, FIX_USAGE)?
+        return Ok(2)
     }
     let alloc = ds.alloc()
     var files = cli.Files.init(ds)
     defer files.deinit()
-    if arg_paths == 0 {
+    if paths.len() == 0 {
         var ws_ds = Diagnostics.init(alloc)
         defer ws_ds.deinit()
         var ws = workspace.Workspace.init(env.allocator())
@@ -5475,8 +5496,7 @@ pub fn fix_main(
             let _ = cli.package_files(env, ds, &mut files)?
         }
     } else {
-        for path in argv {
-            if path.len == 0 or byte(path, 0) == 45 { continue }
+        for path in paths.as_slice() {
             if driver.is_dir(env, path) {
                 walk_workspace_or_dir(env, ds, path, &mut files)?
             } else {
@@ -5484,7 +5504,22 @@ pub fn fix_main(
             }
         }
     }
-    var status: u8 = 0
+    // The fmt plugins' rewrites first, typed and verified (fix.typed); then the compiler's fixes.
+    var listed = List([]u8).init(alloc)
+    defer listed.deinit()
+    for i in 0..files.count() { listed.push(files.path(i))? }
+    var status = typed.run_rules(
+        env,
+        ds,
+        listed.as_slice(),
+        paths.len() > 0,
+        rules.as_slice(),
+        dry,
+        typed_only,
+        stdout,
+        stderr,
+    )?
+    if rules.len() > 0 { return Ok(status) }
     var k: usize = 0
     while k < files.count() {
         let path = files.path(k)
