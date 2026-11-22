@@ -236,5 +236,28 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.findings("fn new() P { P {} }\n"), [])
 
 
+class CompilerPickTests(unittest.TestCase):
+    def test_the_gates_latest_build_beats_a_newer_stale_chain_link(self) -> None:
+        import preflight
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as root:
+            old = os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc")
+            stale = os.path.join(home, ".cache", "charmi-chain", "wasm-head", "abc", "charmc")
+            for path, mtime in ((old, 1000), (stale, 2000)):
+                os.makedirs(os.path.dirname(path))
+                with open(path, "w") as fh:
+                    fh.write("#!/bin/sh\n")
+                os.chmod(path, 0o755)
+                os.utime(path, (mtime, mtime))
+            saved = {k: os.environ.pop(k, None) for k in ("CHARMC", "CHARMI_WASM_HEAD", "XDG_CACHE_HOME")}
+            saved["HOME"] = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                self.assertEqual(preflight.find_cached_compiler(root), (old, False))
+            finally:
+                for k, v in saved.items():
+                    if v is not None:
+                        os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -85,14 +85,18 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
         return dev_cc, True
 
     home = os.path.expanduser("~")
-    cached = _newest_executable([
-        os.path.join(root, "build", "bin", "charmc"),
-        os.path.join(root, "build", "wasm-bin", "*", "charmc"),
-        os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc"),
-        os.path.join(home, ".cache", "charmi-chain", "wasm-head", "*", "charmc"),
-        os.path.join(home, ".cache", "charmi-chain", "wasm-stage1", "*", "charmc"),
-    ])
-    return cached, False
+    # tiers, the first with a compiler wins: this tree's, the gate's latest master build, then any cached chain
+    # link (the newest of those can be a stale branch's, which cannot build the fmt plugin over this std)
+    for tier in (
+        [os.path.join(root, "build", "bin", "charmc"), os.path.join(root, "build", "wasm-bin", "*", "charmc")],
+        [os.path.join(home, ".cache", "charmi-ci", "charmc-O2", "latest", "charmc")],
+        [os.path.join(home, ".cache", "charmi-chain", "wasm-head", "*", "charmc"),
+         os.path.join(home, ".cache", "charmi-chain", "wasm-stage1", "*", "charmc")],
+    ):
+        cached = _newest_executable(tier)
+        if cached:
+            return cached, False
+    return "", False
 
 
 def find_stage1_compiler(root: str = ROOT) -> str:

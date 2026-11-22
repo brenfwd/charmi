@@ -565,7 +565,7 @@ def run_plugin(root: str, files: list[str], cc: str) -> tuple[list[Finding] | No
     for k, line in enumerate(lines):
         m = PLUGIN_LINE.match(line)
         if not m and line.startswith("error"):  # the plugin's code failed: nothing of this run is trusted or cached
-            return None, line
+            return None, "\n".join(lines[k:k + 12])  # the error and the build's own messages (the linker's)
         if not m or m.group("rule") not in RULES:
             continue
         fix = lines[k + 1].strip().removeprefix("help: ") if k + 1 < len(lines) and \
