@@ -33,7 +33,7 @@ pub fn main(env: Env) !void {
     let s = Shape.Rect(5, 5)
     if s is .Rect(w, h) and w == h { out.println("a square of side {}", w)? }  // `is` tests a pattern
     if s is .Rect(var w, _) {  // `var` binds a local you can change
-        w = w *% 2
+        w *%= 2
         out.println("twice as wide: {}", w)?
     }
     let op = Op.try_from(2) ?? Op.Add

@@ -110,11 +110,8 @@ name = "hello"
 import std.testing
 
 pub fn main(env: Env) !void {
-    errdefer env.finish()
-    var out = env.stdout()
-    out.print(greeting())?
-    env.finish()
-    Ok()
+    defer env.finish()
+    env.stdout().print(greeting())
 }
 
 fn greeting() []u8 { "Hello, world!\n" }
@@ -124,10 +121,10 @@ test "greeting" {
 }
 ```
 
-`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error, and `?` passes an
-error up. `Env` must be finished on every path: here `errdefer` finishes it if `print` fails and the last lines
-finish it on success. The shorter `defer env.finish()`, used below and in
-[Charmi by Example](by-example/01-hello-world.md), does both.
+`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error; the last
+expression is the result, so `main` returns what `print` returns (`IoError!void`, which fits `!void`); in the
+middle of a body, `?` passes an error up. `Env` must be finished on every path: `defer env.finish()` runs at every exit, error or not (see
+[Charmi by Example](by-example/01-hello-world.md)).
 
 Every file under `src/` is a module named by its path: `src/geo/point.charmi` is imported as
 `import geo.point`, and can start with `package geo` (its directory). Items are private to their module unless
@@ -385,8 +382,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    run_demo(env.allocator(), &mut out)?
-    Ok()
+    run_demo(env.allocator(), &mut out)
 }
 
 test "rust mapping demo" (alloc: Allocator) {

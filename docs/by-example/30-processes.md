@@ -18,7 +18,7 @@ pub fn main(env: Env) !void {
     var i: usize = 1
     while args.get(i) is Some(a) {
         out.println("  {}: {}", i, a)?
-        i = i +% 1
+        i +%= 1
     }
 
     let level = env.vars().get("BY_EXAMPLE_LEVEL") ?? "info"  // an environment variable, or a default
