@@ -56,6 +56,10 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 ## Rules for every agent
 
+- **Always be terse** in text that is not code: thinking, chat messages and reports, unless the user asks to
+  expand.  Code comments and documentation stay compact but easy to read, not terse.  Thinking is most of the token
+  cost: one short line per step, conclude fast, no run-on reasoning.
+
 - **Fully static, always.**  Every binary Charmi builds or ships (charmc included) links statically against
   LLVM-libc, on every target, as Go does; macOS links only libSystem.  No dynamic linking: no `-l` of a system
   shared library, no glibc, no `.so`.
@@ -71,9 +75,6 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   ISC, Apache-2.0, Zlib, BSL-1.0, 0BSD, Unlicense, CC0-1.0, public domain (SQLite's `blessing`).  No GPL, LGPL,
   AGPL, SSPL, MPL or other copyleft or non-commercial terms.  Check a new dep's license before vendoring it;
   `tools/third_party_licenses.py` holds the allowlist, enforced by `tests/unit/test_third_party_licenses.py`.
-
-- **Be very terse** in every reply and report, unless the user asks for an explanation.  Thinking must be terser
-  still (it is most of the token cost): one short line per step, conclude fast, no run-on reasoning.
 
 - **Never wait in the foreground.**  Start a long job with the Bash tool's run_in_background and end the turn (you
   are woken when it exits).  For something you did not start (a log line, a gate verdict, a process, master-ci):
