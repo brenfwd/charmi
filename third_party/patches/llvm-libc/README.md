@@ -49,7 +49,7 @@ discussion first.
 
 ## Working on the patches
 
-The series is the history of a git checkout of the pinned commit (docs/internals.md "Patching a vendored library"):
+The series is the history of a git checkout of the pinned commit (docs/internals/14-standard-library.md "Patching a vendored library"):
 
     ./x deps patch llvm-libc          # build/deps-patch/llvm-libc: the pinned tree, one commit per patch
     # edit, commit (or `git commit --fixup` + `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash upstream`), then

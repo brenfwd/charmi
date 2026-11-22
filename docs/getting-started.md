@@ -309,7 +309,7 @@ charmi audit --deny-unsafe --require-safety   # every `unsafe` must be allowed a
 [Audited functions](by-example/49-audited.md) adds `@audited("reason")`.
 
 `--json` on `build`, `check`, `run` and `test` prints one JSON object per line for tools. `charmi toolchain pin`
-records which compiler build a workspace expects ([spec.md](spec.md#76-packages) / `charmi toolchain --help`).
+records which compiler build a workspace expects ([spec.md](spec/07-unsafe-ffi-modules-standard-library.md#76-packages-directories-and-imports) / `charmi toolchain --help`).
 
 ## 10. Charmi for Rust developers
 
@@ -406,8 +406,8 @@ test "rust mapping demo" (alloc: Allocator) {
   networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
   `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
-- [docs/spec.md](spec.md): the language specification, the source of truth.
-- [docs/std.md](std.md): the standard library, module by module.
+- [docs/spec/index.md](spec/index.md): the language specification, the source of truth.
+- [docs/std/index.md](std/index.md): the standard library, module by module.
 - [examples/](../examples/README.md): longer programs (an HTTP static site, a fiber echo server, compression,
   crypto, a Minecraft server in `examples/minecraft`).  Cryptography, RSA and TLS are `std.crypto` (aws-lc, built in): `import std.crypto.sign.rsa`,
   `import std.crypto.tls`; nothing to install.

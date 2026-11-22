@@ -41,13 +41,13 @@ Contents: 1 decision records, 2 error codes, 3 bootstrap and seed, 4 cruft and m
 | docs/checklists | 1,952 | 185 |
 | tests/reject | 1,161 | 956 |
 | tests/run | 957 | 676 |
-| docs/internals.md | 700 | 1 |
+| docs/internals/index.md | 700 | 1 |
 | std | 563 | 84 |
 | tests/charmc | 327 | 32 |
 | tests/unit | 312 | 60 |
 | tests/lsp | 185 | 57 |
 | tools | 167 | 57 |
-| docs/spec.md | 147 | 1 |
+| docs/spec/index.md | 147 | 1 |
 | examples | 117 | 49 |
 | editors | 96 | 33 |
 
@@ -318,10 +318,10 @@ Cost: **M**.  Risk: low; the digests have no reviewer today.
 - `docs/`: 7.2 MB.  `docs/checklists/` is 173 files and 2.5 MB (110 named `phase*`, 23 `w*`).  Internal working papers
   sit beside user docs: `review-2026-11-10.md`, `ergonomics-charmc.md`, `ergonomics-minecraft.md`,
   `protobuf-findings.md`, `minecraft-writeup.md`, `backlog.md`, `future.md`.
-- `docs/internals.md`: 55 of 72 headings carry a phase or slice name; 300 "phase N" lines.  `docs/spec.md`: sections
+- `docs/internals/index.md`: 55 of 72 headings carry a phase or slice name; 300 "phase N" lines.  `docs/spec/index.md`: sections
   10 and 11 are "Checkpoint 1" and "Roadmap", 19 of 100 headings carry a phase name; it is one 277 KB file with
   153-character average lines, the second most conflicted and the most changed file (52 of the last 600 commits).
-  `docs/std.md` is 170 KB and changed in 49.
+  `docs/std/index.md` is 170 KB and changed in 49.
 
 Target: `docs/{spec/NN-chapter.md, std/<module>.md (generated from doc comments), internals/<stage>.md, design/,
 guide/}`; a roadmap file outside the spec; working papers and checklists in the archive; codemods deleted after wave 4

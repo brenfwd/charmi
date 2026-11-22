@@ -1,0 +1,65 @@
+## JSON (phase 6g)
+
+`std.json` (decisions D-376..D-381) is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
+encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once and keeps it
+in a read-only `pub alloc` field; every failure is a value.
+
+```
+import std.json
+
+let doc = json.parse(alloc, text)?   // ParseError!Document
+errdefer doc.deinit()
+let name = doc.root().get("name") ?? return Err(error.NoName)      // ?JsonRef, borrows doc
+let n = (doc.root().get("count") ?? return Err(error.NoCount)).as_u64() ?? 0
+doc.deinit()                                                       // after the last JsonRef
+```
+
+* **Reading.** `JsonRef`: `kind`, `as_bool`, `as_i64` / `as_u64` / `as_int(T)` (an integer literal only: `1.0` is
+  `None`; a number keeps its text, so `u64.MAX` and 128-bit integers survive), `as_f64`, `as_number_text`, `as_str`,
+  `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
+  `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
+  `items()`, `entries()`.  A `JsonRef` borrows its
+  `Document`: `doc.deinit()` while one is used later is `L008`.
+* **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
+  surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
+  `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and
+  `e.explain(&doc, w)` names where it is: `.members[1].age: a value is of the wrong JSON kind for the field's type
+  (found a string)` (`doc.write_path(id, w)` writes a node's path).  `ParseOptions { max_depth: 128, max_nodes: 1 << 24 }`.  The parser is a loop (nesting costs
+  heap, not stack): 10,000 nested brackets with a larger `max_depth` is fine.
+* **Writing.** `json.Writer.init(dyn io.Writer(&mut out), json.Pretty { indent: 2 })` onto stdout, a `File`, a hasher,
+  `StrBuf(N)` or `json.write.ListWriter`; `begin_object`, `key`, `end_object`, `begin_array`, `end_array`,
+  `null_value`, `bool_value`, `int(T, x)`, `float(x)`, `string(s)`, `raw_number(s)`, `finish()`.  Calling them in an
+  order that is not one JSON value is `WriteError.Misuse`, never a panic.  `json.write.stringify(&doc, &mut w)` writes
+  a parsed document.
+* **Derived.** `json.encode(&x, &mut w)` (structs as objects of their public fields, `?T`, enums, `List`, `Map(String,
+  V)`, strings, numbers; a `to_json` method overrides; pointers and recursive types are `C011`, naming the field
+  path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
+  kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
+  Types of unbounded depth are modelled with `Document` itself.
+* **Renaming and skipping fields** (D-1760).  The annotation `json.field` (`name: ?[]u8`, `skip: bool`) on a struct
+  field: `@json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool` writes and reads the key
+  `enforcesSecureChat` (the field's own name is then an unknown key); `@json.field(skip = true)` leaves the field out
+  of the JSON, and decoding gives it `None` (a `?T` field) or `false` (a `bool`); a skipped field of any other type is
+  `C011` at the `decode`, naming the field and the fix (only when the type is decoded).  The shortest rename is
+  positional (`@json.field("enforcesSecureChat")`: the first field is `name`), and the path follows the import
+  (`import std.json as js` gives `@js.field(..)`).  Encoding and decoding such a struct:
+
+  ```
+  import std.json
+  import std.json.write.ListWriter
+
+  pub const Status = struct {
+      @json.field("enforcesSecureChat") pub enforces_secure_chat: bool,
+      @json.field(skip = true) pub cached: ?u64,
+  }
+
+  var lw = ListWriter.init(alloc)
+  var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
+  json.encode(&s, &mut w)?            // {"enforcesSecureChat":false}
+  w.finish()?
+  let doc = json.parse(alloc, lw.bytes())?
+  let back = json.decode(Status, alloc, doc.root())   // a DecodeError!Status
+  doc.deinit()
+  lw.into_list().deinit()
+  ```
+

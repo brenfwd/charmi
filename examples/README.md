@@ -137,7 +137,7 @@ Printing goes through C `printf`/`puts` until `Env` and `std.io` arrive (phase 5
 ## Static executables
 
 `charmi build examples/01_hello.charmi --static -o hello` makes a static-PIE executable (position-independent, loaded at a random address; `--no-pie` for a fixed one) linked against LLVM-libc (no musl, never static glibc;
-x86-64 and AArch64 Linux; spec 8.3, docs/std.md "Static builds").  Build LLVM-libc once into the cache with `uv run python
+x86-64 and AArch64 Linux; spec 8.3, docs/std/24-static-builds.md "Static builds").  Build LLVM-libc once into the cache with `uv run python
 tools/llvm_libc_build.py` (about ten minutes, no sudo; `--llvm-libc DIR` or `[build] llvm-libc` name another install);
 `readelf -l hello` then has no `INTERP`.  `std.crypto` links aws-lc's `libcrypto.a`, built from source for that LLVM-libc by
 `uv run python tools/awslc_build.py` (needs `cmake` and `ninja`); without it the build is error D012 and names that command.  Programs that need

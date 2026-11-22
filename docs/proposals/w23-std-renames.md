@@ -58,7 +58,7 @@ base64, json (E1-E5, A2, A5); std-api-4 rpc, wire, db, log, metrics, cli, syntax
    Rust users expect `with_capacity`.  [rename]
 2. **`Allocator.create(T)` -> `alloc_one(T)`?** Frees `create` for "a new file" only.  Zig keeps `create`/`destroy`.
    [rename]
-3. **Socket, poller and scheduler `close` return `IoError!void`** (see "Open questions" below for the alternative).  This reverses item 2 of the std conventions decision (close vs deinit) (and docs/std.md
+3. **Socket, poller and scheduler `close` return `IoError!void`** (see "Open questions" below for the alternative).  This reverses item 2 of the std conventions decision (close vs deinit) (and docs/std/index.md
    "Conventions"), which made them `void` because nothing useful can be done with the error.  The sprint target
    says "always returns its error".  [return the error; channel ends stay `void`]
 4. **`wire.Ctx.at(version)` -> `Ctx.for_version(version)`?**  `at` reads well but is neither a position nor an error

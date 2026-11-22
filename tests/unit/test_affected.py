@@ -65,7 +65,7 @@ class MapTests(unittest.TestCase):
 
     def test_bootstrap_only_when_the_compiler_changed(self) -> None:
         # the train's gate (ci.sh --bootstrap --affected) skips the bootstrap for tooling, std, tests and docs
-        for p in ("tools/coord/gate.sh", "tools/lint.py", "std/fs.charmi", "tests/run/x.charmi", "docs/spec.md",
+        for p in ("tools/coord/gate.sh", "tools/lint.py", "std/fs.charmi", "tests/run/x.charmi", "docs/spec/03-type-system.md",
                   "tests/unit/test_x.py", "editors/vscode/package.json"):
             self.assertNotIn("bootstrap", self.stages(p), p)
         for p in ("charmc/src/sema/expr.charmi", "bootstrap/charmc.wasm.txt", "third_party/deps.toml"):
@@ -96,7 +96,7 @@ class MapTests(unittest.TestCase):
             ),
             [],
         )
-        self.assertEqual(self.stages("docs/spec.md"), ["corpus", "vscode", "performance"])
+        self.assertEqual(self.stages("docs/spec/03-type-system.md"), ["corpus", "vscode", "performance"])
         self.assertEqual(self.stages("docs/bootstrap.md"), ["corpus"])
         self.assertIn("minecraft", self.stages("docs/minecraft-protocol.md"))
 

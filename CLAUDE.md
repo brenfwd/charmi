@@ -1,6 +1,6 @@
 # Working in this repository
 
-Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec.md` is the
+Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec/` is the
 source of truth.  Many agents work in parallel, each in its own worktree, and land through one integration train.
 
 Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `inner-loop`,

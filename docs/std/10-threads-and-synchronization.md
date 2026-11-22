@@ -1,0 +1,119 @@
+## Threads and synchronization (phase 6d)
+
+`import std.thread` starts threads; decisions D-350..D-360 give the details.
+
+* `thread.spawn(alloc, stack_size, fn |x| () R { .. })` runs the closure on
+  a new thread with its own stack and gives `(SpawnError, F)!JoinHandle(R)`:
+  a failed spawn hands the closure back unrun, so it can run inline.  The
+  closure must be `Send` (C011): it owns what it captures, and it may hold
+  no loan -- no `&` / `&mut` borrow of the caller's stack, nor a container
+  made from `env.allocator()` or an `Arena` (one made from `heap.page()`
+  borrows nothing and may move in).  Its result holds no reference.  `stack_size` is a
+  constant, and the closure's deepest call must fit it (P007, as for
+  `main`).  `JoinHandle(R)` is linear: `h.join()` waits and gives the `R`.
+* `spawn_or_defer` (on `thread`, `Scope`, `fiber` and `Scheduler`, the same
+  arguments as `spawn`) never fails: it gives a linear `thread.Task(H, F)`
+  whose `join()` waits for the thread, or, when none could start, runs the
+  kept closure on the joining thread.  `let t = sc.spawn_or_defer(STACK,
+  fn |&cfg| () R { .. })` ... `let r = t.join()` replaces `match h { Ok(h)
+  => h.join(), Err((_, var f)) => f() }`.  `join()` is the whole API of a
+  `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
+  where the closure must not wait for `join()`: tasks that wait on each
+  other, or on a later spawn, would run one after the other, or block.
+* `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
+  closure)` starts a scoped thread whose closure may borrow from the
+  enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
+  `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
+  handle, then `s.close()`.
+* `thread.available_parallelism()` and `thread.yield_now()`.
+
+`Send` and `Sync` are not written on a type: the compiler computes them
+from its fields (raw pointers and `dyn` views are neither, a linear type is
+not `Sync`), and `T.send` / `T.sync` read them at compile time.  A type that
+must stay on one thread is marked `@not_send`.  std types document theirs:
+`String`, `List(T)` (if `T` is), `Box(T)`, the sockets and files are
+`Send`; `Env` and `mem.Allocator` are `Sync`, so threads can share
+`env.allocator()`; a `heap.FixedBuffer` is neither.
+
+`import std.sync` has the primitives:
+
+* `Atomic(T)` for integers up to 64 bits and `bool`: `load`, `store`,
+  `swap`, `compare_exchange` (`T!T`), `fetch_add` / `sub` / `and` / `or` /
+  `xor` / `max` / `min`, each with a constant `Ordering` (`.Relaxed`,
+  `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`); `sync.fence(order)`.
+* `Mutex(T)`: `lock()` gives a linear `MutexGuard(T)` (`get`, `get_mut`,
+  `unlock`); `try_lock()` an `?MutexGuard(T)`; `m.with(f)` runs the closure
+  `f` on `&mut T` under the lock and returns its result (`f` may capture;
+  D-1772).  For a longer critical section write `var g = m.lock()` then
+  `defer g.unlock()` (11c).  On a fiber, `fiber.with_lock(T, &m, f)` waits
+  as `fiber.lock` does, letting other fibers run:
+
+  ```charmi
+  let stats = Mutex(Stats).init(Stats { total: 0 })
+  defer stats.deinit()
+  let n: u64 = 5                             // `|n|` captures this local
+  let total = stats.with(fn |n| (s) {
+      s.total = s.total +% n
+      s.total
+  })
+  ```
+* `RwLock(T)`: `read()` / `write()` (and `try_` forms) give linear read and
+  write guards; waiting writers go before new readers.
+* `Channel(T)`: a bounded queue made with `Channel(T).init(alloc, cap)?`.
+  `sender()` gives copyable `Sender(T)`s (`send` blocks while full,
+  `try_send`, `send_timeout`; a refused value comes back with its error),
+  `receiver()` the one linear `Receiver(T)` (`recv`, `try_recv`,
+  `recv_timeout`, `close`); `let (tx, var rx) = ch.split()` takes both at
+  once (a second `split` gets a receiver closed from the start, never a
+  panic).  The usual start:
+
+  ```charmi
+  var ch = Channel(Job).init(alloc, 64)?
+  defer ch.deinit()
+  let (tx, var rx) = ch.split()
+  defer rx.close()
+  ```  `seal()` ends sending: the receiver gets the
+  values left, then `Closed`.  Senders and the receiver borrow the
+  channel, so in v1 the threads that share one run in a `thread.Scope` (or
+  the channel lives in a `Box` that outlives them).
+* `Shared(T)`: an immutable `T` shared by counted handles, on one thread
+  or many (Rust's `Arc`; D-1791).  `Shared(T).new(alloc, x)?` makes the
+  first handle (`try_new` hands `x` back on failure), `h.get()` gives `&T`,
+  `h.clone()` one more handle to the same value (no copy, cannot fail),
+  `h.count()` the number of handles.  Each handle is linear and released
+  by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
+  the block, or `h.into_inner()` gives it back (`None` while other handles
+  live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
+  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C011, D-3475):
+  a cycle through a `Mutex` would leak it; join the thread and share its result.
+  `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
+  `heap.page()` moves into `thread.spawn` closures: encode a message once,
+  `clone()` it per receiver, and each receiver releases its handle.
+  Threads of a `thread.Scope` and fibers can borrow `&x` instead; a
+  `Shared` is for detached threads and values that outlive their maker.
+  A failed spawn hands the closure (and the handle in it) back:
+  `Err((_, f)) => { let _ = f() }` runs the work inline, releasing it.
+
+  ```charmi
+  let msg = Shared(List(u8)).new(heap.page(), encoded)?
+  errdefer msg.deinit()
+  let mine = msg.clone()
+  match thread.spawn(heap.page(), 64 * 1024, fn |mine| () usize {
+      let n = mine.get().len()
+      mine.deinit()
+      n
+  }) {
+      Ok(j) => { let _ = j.join() },
+      Err((_, f)) => { let _ = f() },
+  }
+  msg.deinit()
+  ```
+
+The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
+parking lot of POSIX mutexes and condition variables (no raw system call,
+decisions D-458), on macOS its address waits;
+the process allocator behind `env.allocator()` is thread-safe (the
+platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
+per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and
+examples/38_sync_channel.charmi.
+

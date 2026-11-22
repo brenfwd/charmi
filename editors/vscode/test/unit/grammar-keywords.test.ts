@@ -16,9 +16,9 @@ function lexerKeywords(): string[] {
 }
 
 function specKeywords(): string[] {
-  const spec = fs.readFileSync(path.join(REPO, "docs", "spec.md"), "utf8");
+  const spec = fs.readFileSync(path.join(REPO, "docs", "spec", "02-lexical-structure-and-grammar.md"), "utf8");
   const m = /\*\*Keywords:\*\*\s*`([^`]+)`/.exec(spec);
-  if (m === null) throw new Error("keyword list not found in docs/spec.md");
+  if (m === null) throw new Error("keyword list not found in docs/spec/02-lexical-structure-and-grammar.md");
   return m[1].split(/\s+/).filter((k) => k !== "");
 }
 

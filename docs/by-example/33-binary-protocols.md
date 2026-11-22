@@ -96,7 +96,7 @@ text: hi
 - Errors name the field path and the byte offset.
 - `@packet(id)` on structs and an enum of them give `dispatch` by packet id. Also `@wire.field(.Varint)`,
   `.Bytes`, `.Rest`, `.List`, `.Sub`, `?T` with `@since(v)` or `@wire.present_if("flag")`, and custom codecs
-  (docs/std.md).
+  (docs/std/index.md).
 - A body picked and bounded by header fields elsewhere: `@wire.tagged_by("kind")` over an enum whose variants say
   `@wire.when(n)` (one `@wire.otherwise` keeps unknown types), `@wire.sized_by("len", plus = N)`, and
   `@wire.counted_by("n")` for a `Seq`; encode derives `kind`, `len` and `n`, so they cannot disagree with the body.

@@ -1,4 +1,4 @@
-"""Patches of a vendored dependency (third_party/deps.toml ``patches``; docs/internals.md "Patching a vendored
+"""Patches of a vendored dependency (third_party/deps.toml ``patches``; docs/internals/index.md "Patching a vendored
 library").  Stdlib only.
 
 An entry's ``patches`` names a directory of this repository, or a list of them, holding git-format patches
@@ -93,7 +93,7 @@ def apply(root: str, patches: list[str], upstream: str) -> None:
         r = subprocess.run([git(), "apply", "--check", "-p1", patch], cwd=root, capture_output=True, text=True)
         if r.returncode != 0:
             die(f"{name} does not apply to {upstream}:\n{r.stderr}refusing to build; rebase it with "
-                f"`./x deps patch NAME` (docs/internals.md \"Patching a vendored library\")")
+                f"`./x deps patch NAME` (docs/internals/14-standard-library.md \"Patching a vendored library\")")
         subprocess.run([git(), "apply", "-p1", patch], cwd=root, check=True)
         sys.stderr.write(f"deps: applied {name}\n")
 

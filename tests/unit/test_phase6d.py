@@ -42,7 +42,7 @@ def charmi0(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
 
 
 def spec_9_5_text() -> str:
-    with open(os.path.join(REPO, "docs", "spec.md"), encoding="utf-8") as f:
+    with open(os.path.join(REPO, "docs", "spec", "09-example-programs.md"), encoding="utf-8") as f:
         text = f.read()
     start = text.index("### 9.5 TCP echo server (threads)")
     block = text[start:]

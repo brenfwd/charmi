@@ -1,4 +1,4 @@
-"""Structure of charmc's token and AST dumps (`check --emit-tokens | --emit-ast`, docs/internals.md "charmc's dumps
+"""Structure of charmc's token and AST dumps (`check --emit-tokens | --emit-ast`, docs/internals/index.md "charmc's dumps
 and goldens") on a few small inputs: line shapes and tree nesting, not digests."""
 
 from __future__ import annotations

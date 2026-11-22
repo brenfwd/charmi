@@ -30,7 +30,7 @@ charmi_scope() {
 }
 
 # ci_paths BASE HEAD: the paths changed between BASE and HEAD that some CI stage can read, by tools/affected.py's
-# mapping (docs/spec.md is read by tests, docs/notes.md is not).  Run in the worktree.  When affected.py is missing
+# mapping (docs/spec/index.md is read by tests, docs/notes.md is not).  Run in the worktree.  When affected.py is missing
 # or too old to know --ci-paths, every changed path counts: never skip CI by mistake.
 ci_paths() {
     if [ -f tools/affected.py ] && _ci=$(python3 -I tools/affected.py --ci-paths --base "$1" --head "$2" 2>/dev/null); then

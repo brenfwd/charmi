@@ -1,7 +1,7 @@
 # App packager: `charmi package` (proposal, build tool)
 
 Status: proposal, revised with the user's answers (2026-11-22; section 11 "Decided").  Nothing here is implemented.  Slice id proposed: **12o**,
-after 12n in `docs/spec.md` the build tool chapter.
+after 12n in `docs/spec/index.md` the build tool chapter.
 
 The user's request: `charmi package` turns a package into a tarball that is a sysroot (`bin/`, `lib/` if any,
 `share/man/`, `etc/` configs), with man pages generated from the program and a declarative config.  The bar is the

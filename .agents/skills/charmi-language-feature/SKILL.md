@@ -38,7 +38,7 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
    --list`) get a `RULES` entry, a fixture in `tests/fmt_builtin/` and a row in docs/tooling.md "Built-in rules".
 4. **Compared with other languages.** The decision note says how Rust, Swift, Zig, F#/Ada (those relevant) spell it
    and why Charmi's spelling is at least as easy.
-5. **Taught.** A short idiomatic example in `docs/by-example/` and `docs/spec.md`; the formatter and the language
+5. **Taught.** A short idiomatic example in `docs/by-example/` and `docs/spec/`; the formatter and the language
    server (hover, completion) handle the new syntax in the same slice.
 6. **Reviewed for ergonomics.** A reviewer writes a small program with the feature from the docs alone and reports
    friction; each finding is fixed or recorded in `docs/backlog.md` with a reason.
@@ -51,7 +51,7 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 | Meaning | `resolve`, `sema/`, `hir`, `types`; lowering `lower`, `cir`; checkers `linearity`, `borrow`, `ranges` |
 | Errors | a new code needs its entry in the error-code tables (`./x doc internals "Error codes"`) and a `tests/reject/` case |
 | Editor | `charmc/src/lsp/` (hover, completion, actions), `tests/lsp/`, VS Code snapshots (`./x regen`) |
-| Docs | `docs/spec.md`, `docs/by-example/`, a decision (`./x decision new <slug> "Title"`) |
+| Docs | `docs/spec/`, `docs/by-example/`, a decision (`./x decision new <slug> "Title"`) |
 | Tests | `tests/run/` (works), `tests/reject/` (diagnostics), `tests/test/`, curated charmc dump goldens via `golden.py --update`, snapshots via `./x regen` |
 
 ## Using the feature inside charmc or std: two phases

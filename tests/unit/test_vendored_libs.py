@@ -1,4 +1,4 @@
-"""The vendored C libraries of third_party/deps.toml built by the generic tools/cdep_build.py (docs/internals.md
+"""The vendored C libraries of third_party/deps.toml built by the generic tools/cdep_build.py (docs/internals/index.md
 "Adding a static library: 3 steps"):
 
 * every `build = "c-sources"` entry is well formed: a license, sources, known targets;

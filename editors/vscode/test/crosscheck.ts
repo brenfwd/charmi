@@ -2,7 +2,7 @@
 //
 //   bun test/crosscheck.ts [FILE...]
 //
-// Default inputs: the code blocks of docs/spec.md (test/grammar/spec/, kept
+// Default inputs: the code blocks of docs/spec/*.md (test/grammar/spec/, kept
 // in sync by test/extract-spec-examples.ts), every .charmi file under the
 // repository's tests/ directory, and the grammar unit tests in test/grammar/.
 // Each file is lexed by charmc (`check --emit-tokens` (via test/lex_json.py, run with uv) and
@@ -222,11 +222,11 @@ function suffixMismatch(t: TmToken, seen: Set<number>, lex: LexResult): boolean 
 
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
-  // The committed spec examples must match docs/spec.md.
+  // The committed spec examples must match docs/spec/*.md.
   for (const b of extractSpecBlocks()) {
     const p = path.join(SPEC_OUT_DIR, b.file);
     if (!fs.existsSync(p) || fs.readFileSync(p, "utf8") !== renderSpecFile(b)) {
-      console.error(`${path.relative(ROOT, p)} is out of date with docs/spec.md: run \`bun run spec-examples\``);
+      console.error(`${path.relative(ROOT, p)} is out of date with docs/spec/*.md: run \`bun run spec-examples\``);
       return 1;
     }
   }

@@ -1,7 +1,7 @@
 # Charmi ergonomics study: the Minecraft server as a real project
 
 Date: 2026-11-07.  Corpus: `examples/minecraft/` (server `src/`, bots `bot/src/`; 25 modules, about 11,000
-non-blank, non-comment lines).  Comparison only: `std/`, `docs/spec.md`, `docs/decisions.md`,
+non-blank, non-comment lines).  Comparison only: `std/`, `docs/spec/index.md`, `docs/decisions.md`,
 `docs/minecraft-writeup.md`.  Read-only study; nothing compiled.
 
 This report deliberately builds on `docs/minecraft-writeup.md` (Phase 6.1's own write-up), which already covers the
