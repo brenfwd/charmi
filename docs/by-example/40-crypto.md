@@ -64,7 +64,7 @@ pub fn main(env: Env) !void {
 
     var flipped = List(u8).from_slice(env.allocator(), &sealed)?
     defer flipped.deinit()
-    if flipped.as_mut_slice().get_mut(0) is Some(first) { *first = *first ^ 1 }  // a flipped bit
+    if flipped.as_mut_slice().get_mut(0) is Some(first) { *first ^= 1 }  // a flipped bit
     match opener.open(&gcm, header, &mut flipped) {
         Ok(_) => out.println("tampering went unnoticed")?,
         Err(CryptoError.BadTag) => out.println("tampering detected")?,

@@ -33,12 +33,12 @@ fn Stack(comptime T: type, comptime N: usize) type {  // a generic type is a fun
         pub fn push(self: &mut Self, x: T) bool {
             if self.len == N { return false }
             self.items[self.len] = x
-            self.len = self.len + 1
+            self.len += 1
             true
         }
         pub fn pop(self: &mut Self) ?T {
             if self.len == 0 { return None }
-            self.len = self.len - 1
+            self.len -= 1
             Some(self.items[self.len])
         }
     }

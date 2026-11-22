@@ -40,7 +40,7 @@ fn verb(line: Str) []u8 {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    let lines: [4]Str = ["move 3,4", "say hi there", "move x", "quit"]
+    let lines: [_]Str = ["move 3,4", "say hi there", "move x", "quit"]
     for l in lines {
         out.println("{:?} -> distance {}, verb {}", l, distance(l), verb(l))?
         if parse(l) is Some(.Say(text)) { out.println("  says {:?}", text)? }

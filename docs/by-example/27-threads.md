@@ -14,7 +14,7 @@ const STACK: usize = 64 * 1024
 
 fn sum(xs: []u32) u64 {
     var s: u64 = 0
-    for x in xs { s = s +% (x as u64) }
+    for x in xs { s +%= x as u64 }
     s
 }
 
@@ -33,18 +33,16 @@ pub fn main(env: Env) !void {
     let log = Mutex(u32).init(0)  // how many threads finished
     var scope = thread.Scope.init(env.allocator())  // scoped threads may borrow from this stack frame
     var hs = List(thread.ScopedHandle(void)).init(env.allocator())
-    var q: usize = 0
-    while q < 4 {
+    for q in 0usize..4 {
         let part = data.slice(q * 25, q * 25 + 25) ?? break
         let job = fn |part, &total, &log| () {  // the result is the body's: `void`
             _ = total.fetch_add(sum(part), .Relaxed)
-            log.with(fn (n) { *n = *n +% 1 })  // runs under the lock
+            log.with(fn (n) { *n +%= 1 })  // runs under the lock
         }
         match scope.spawn(STACK, job) {
             Ok(h) => { _ = hs.try_push(h).or_else_back(fn (h) { h.join() }) },  // no room: join now
             Err((_, f)) => f(),  // could not start a thread: run the job here
         }
-        q += 1
     }
     join_all(hs)
     scope.close()

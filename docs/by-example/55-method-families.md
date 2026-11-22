@@ -38,7 +38,7 @@ fn field_from(comptime S: type, comptime name: []u8, comptime i: usize) type {
 
 /// A client of any service `S`: `fn [name in S]` gives it one method per field of `S`.
 fn Client(comptime S: type) type {
-    return struct {
+    struct {
         server: &mut Server,
         log: dyn io.Writer,
 
