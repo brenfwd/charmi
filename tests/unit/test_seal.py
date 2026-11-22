@@ -72,6 +72,19 @@ pub fn main(env: Env) !void {
 }
 """
 
+# A test build has no `main`: every `pub` function is a call graph root, std's `Env.seal` among them, yet nothing
+# seals, so a C function no table knows is no D032 (train 16: every charmc module's tests were refused).
+UNKNOWN_IN_TEST = """
+extern "c" {
+    fn getppid() i32
+}
+
+test "an unknown C function in a test build" {
+    // SAFETY: no arguments.
+    let _ = unsafe { getppid() }
+}
+"""
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "seccomp is Linux's")
 class SealTests(unittest.TestCase):
@@ -145,6 +158,15 @@ class SealTests(unittest.TestCase):
         self.assertIn("`env.seal()` cannot derive a system call policy: `getppid` is a C function with no system call "
                       "entry", out)
         self.assertIn("add the function and the Linux system calls it makes to charmc/src/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
+
+    def test_unknown_c_function_in_a_test_build_is_not_d032(self) -> None:
+        path = os.path.join(self.tmp, "t.charmi")
+        with open(path, "w") as fh:
+            fh.write(UNKNOWN_IN_TEST)
+        r = subprocess.run([*compiler.command(), "test", path], cwd=ROOT, capture_output=True, text=True,
+                           timeout=600)
+        self.assertNotIn("D032", r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

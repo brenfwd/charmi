@@ -649,7 +649,10 @@ class ProbeTests(unittest.TestCase):
                   "epoll_wait", "posix_spawnp", "memcpy", "fmod", "floor", "mmap", "getauxval", "signal", "cosh",
                   "pthread_cond_timedwait", "accept4", "eventfd", "clock_nanosleep", "pthread_attr_setstack"):
             self.assertIn(n, libc)
-        for n in ("statx", "syscall", "pthread_getattr_np", "pthread_attr_getstack", "pthread_attr_setstacksize",
+        # std.sys.seccomp's raw `seccomp(2)` (decision sealed-binaries; no libc wrapper); the start-up still makes
+        # none (test_startup_maps_its_stack: it maps the main stack itself)
+        self.assertIn("syscall", libc)
+        for n in ("statx", "pthread_getattr_np", "pthread_attr_getstack", "pthread_attr_setstacksize",
                   "posix_spawn_file_actions_addchdir_np", "posix_spawn_file_actions_addinherit_np"):
             self.assertNotIn(n, libc)  # D-458
         self.assertNotIn("thread_main", libc)  # std's own `extern "c" fn` definition

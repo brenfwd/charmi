@@ -1,4 +1,4 @@
-# 57. Sealed binaries
+# 58. Sealed binaries
 
 `env.seal()` installs a Linux seccomp allowlist that the compiler derives from the program's call graph: the system
 calls of every C function the program can reach, plus what the run time needs.  Anything else kills the process
@@ -32,16 +32,15 @@ pub fn main(env: Env) !void {
 }
 ```
 
-Output:
-
-```
+```console
+$ charmi run 58-sealed-binaries.charmi
 321
 ```
 
 `charmc build --seal-report` prints the policy, so it can be reviewed and checked in as a golden:
 
 ```
-$ charmc build --seal-report 57-sealed-binaries.charmi
+$ charmc build --seal-report 58-sealed-binaries.charmi
 seal: x86_64-linux, env.seal() is reached
   allowed (25): brk clock_getres clock_gettime exit exit_group futex getpid getrandom gettid madvise ... write
   denied, among others: accept4 bind clone clone3 connect execve execveat fork kill listen mkdirat open openat ...
