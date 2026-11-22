@@ -98,6 +98,6 @@ Antigravity has no hooks; the rules are the same.
 - Must run and print: `tests/run/<name>.charmi` with `// expect-output:`; must be rejected: `tests/reject/`; `test`
   blocks: `tests/test/`.  Run one: `./x q test -k NAME`.
 - Needs Python orchestration: `tests/unit/test_*.py`.
-- Goldens and VS Code snapshots changed on purpose: `./x q regen`, then review `git diff --stat`, not the diff.
+- VS Code snapshots or decision numbers changed on purpose: `./x q regen`; a curated charmc dump golden (about 40 cases, `tests/charmc/goldens/dumps/`): `./x run -- uv run python tests/charmc/golden.py --update`; then review `git diff --stat`, not the diff.
 
 When the unit is ready: `charmi-land`.

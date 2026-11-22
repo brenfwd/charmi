@@ -24,7 +24,6 @@ DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 
 AUTO_THEIRS_GLOBS = (
     "tests/charmc/goldens.txt",
-    "tests/charmc/goldens/dumps/",
     "editors/vscode/test/grammar/spec/",
 )
 APPEND_LOG_FILES = {"docs/decisions.md", "docs/backlog.md"}

@@ -275,22 +275,22 @@ class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             _git_init(repo)
             _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n")
-            _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 111\n")
+            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 111\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
 
-            # Branch lane edits llm.md, decisions.md, and goldens/dumps/a.txt
+            # Branch lane edits llm.md, decisions.md, and grammar/spec/a.txt
             subprocess.run(["git", "checkout", "-qb", "lane"], cwd=repo, check=True)
             _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-100 Lane\n")
-            _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 222\n")
+            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 222\n")
             _write(os.path.join(repo, "lane_only.txt"), "ok\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "lane work"], cwd=repo, check=True)
 
-            # Master deletes docs/llm.md, appends to decisions.md, updates goldens/dumps/a.txt
+            # Master deletes docs/llm.md, appends to decisions.md, updates grammar/spec/a.txt
             subprocess.run(["git", "checkout", "-q", "master"], cwd=repo, check=True)
             _write(os.path.join(repo, "docs", "decisions.md"), "# Decisions\n\nSetext\n=======\n\nBase.\n## D-99 Master\n")
-            _write(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), "cir a 333\n")
+            _write(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), "cir a 333\n")
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-qm", "master move"], cwd=repo, check=True)
 
@@ -306,7 +306,7 @@ class RebaseAutoQueueAndCleanWaveTests(unittest.TestCase):
             self.assertNotIn("<<<<<<<", dec)
             self.assertIn("## D-99 Master", dec)
             self.assertIn("## D-100 Lane", dec)
-            with open(os.path.join(repo, "tests", "charmc", "goldens", "dumps", "a.txt"), encoding="utf-8") as f:
+            with open(os.path.join(repo, "editors", "vscode", "test", "grammar", "spec", "a.txt"), encoding="utf-8") as f:
                 self.assertEqual(f.read(), "cir a 333\n")
 
     def test_queue_micro_batch_isolates_culprit_and_merges_clean_lanes(self) -> None:

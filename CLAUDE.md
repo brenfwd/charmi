@@ -82,7 +82,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   `./x wait FILE -k REGEX | --pid PID | --master-ci`, also in the background, or the Monitor tool; never a
   hand-written `until ...; do sleep N; done`.  End when the work is queued, done or
   blocked on someone else, not after every small step.
-- **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if goldens changed, `./x test <your
+- **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if VS Code snapshots or decisions changed, `./x test <your
   tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.
 - **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`: the next train merges
   every queued lane into `origin/integ`, runs preflight, regen, the lanes' tests and the full gate, and lands it on

@@ -44,7 +44,7 @@ for try in 1 2 3 4; do
         if printf '%s\n' "$other" | grep -q -E '^(charmc|std|tests|editors)/'; then
             prev=$(ls -t build/dev/charmc build/wasm-bin/*/charmc 2>/dev/null | head -1 || true)
             sh "$S/devbuild.sh" "$prev" > "$L/push-devbuild.log" 2>&1 || { echo "NOT PUSHING: dev build of rebased tree failed ($L/push-devbuild.log)"; exit 1; }
-            L=$L sh "$S/regen.sh" "$W/build/dev/charmc" || { echo "NOT PUSHING: regenerating goldens failed"; exit 1; }
+            L=$L sh "$S/regen.sh" || { echo "NOT PUSHING: regenerating test data failed"; exit 1; }
         fi
         [ -n "$other" ] && echo "push: optimistic landing: gated on ${base%${base#????????}}, rebased onto ${now%${now#????????}} (master-ci checks the merge)"
     fi

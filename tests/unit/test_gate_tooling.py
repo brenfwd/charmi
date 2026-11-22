@@ -348,14 +348,6 @@ class ScopeHelperTests(unittest.TestCase):
             self.assertNotIn("--slice=charmi.slice", text, rel)
             self.assertIn("charmi_scope", text, rel)
 
-    def test_regen_builds_the_vendored_entries_before_charmc(self) -> None:
-        # A libc recipe change left no llvm-static entry and the train's regen failed in stage 0 (2026-11-17).
-        with open(os.path.join(ROOT, "tools", "coord", "regen.sh"), encoding="utf-8") as f:
-            text = f.read()
-        vendored = text.find("tools/vendored.py --targets host")
-        self.assertNotEqual(vendored, -1)
-        self.assertLess(vendored, text.find("tests/charmc/wasm_build.py"))
-
 
 class ChecklistMergeTests(unittest.TestCase):
     def test_two_lanes_ticking_neighbouring_items_merge_cleanly(self):

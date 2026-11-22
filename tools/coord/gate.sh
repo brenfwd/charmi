@@ -65,10 +65,9 @@ if [ "$docs_only" != 1 ] && command -v flock >/dev/null 2>&1; then
 fi
 
 git fetch -q origin || exit 2
-rebased=0
 if [ "$(git merge-base HEAD origin/master)" != "$(git rev-parse origin/master)" ] \
         && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
-    sh "$S/rebase_auto.sh" && rebased=1
+    sh "$S/rebase_auto.sh" || true
 fi
 
 base=$(git rev-parse origin/master)
@@ -187,13 +186,9 @@ charmi_scope
 "$S/charmc-slot" $SCOPE timeout 2400 uv run python tests/charmc/wasm_build.py \
     > "$L/g-build.log" 2>&1 || { tail -8 "$L/g-build.log"; echo "VERIFY $tag=1 bootstrap=1 (charmc build failed)"; exit 1; }
 
-C=--spec-only
-[ "$rebased" = 1 ] && C=$(uv run python tests/compiler.py)
-if [ -n "$C" ]; then
-    L=$L sh "$S/regen.sh" "$C" || { echo "VERIFY $tag=1 bootstrap=1 (regenerating goldens after rebase failed)"; exit 1; }
-    head=$(git rev-parse HEAD)
-    patches=$(git format-patch -q --stdout "$base..$head" | git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
-fi
+L=$L sh "$S/regen.sh" || { echo "VERIFY $tag=1 bootstrap=1 (regenerating test data failed)"; exit 1; }
+head=$(git rev-parse HEAD)
+patches=$(git format-patch -q --stdout "$base..$head" | git patch-id --stable | awk '{print $1}' | sha256sum | cut -c1-16)
 
 if [ "$need_bs" = 1 ]; then
     # Running inside a second scope when systemd-run is available so main and bootstrap get independent 8G caps inside 24G charmi.slice.

@@ -2,7 +2,7 @@
 # rebase_auto.sh [--no-fetch] [TARGET_REF]  (cwd: a clean checkout/worktree):
 # Rebase onto TARGET_REF (default: origin/master; merge for integration branches with merges),
 # automatically resolving non-semantic conflicts:
-#   - generated files (tests/charmc/goldens.txt, tests/charmc/goldens/dumps/*, editors/vscode/test/grammar/spec/*)
+#   - generated files (tests/charmc/goldens.txt, editors/vscode/test/grammar/spec/*)
 #   - append-only logs (docs/decisions.md, docs/backlog.md) keeping both sides
 #   - tree-verified Wasm seed manifests (bootstrap/charmc.wasm.txt restamped via tools/wasm_seed.py --restamp)
 # Any real code conflict aborts cleanly (exit 1, listing the conflicting file).
@@ -33,7 +33,7 @@ resolve_conflict_file() {
     mode=$1 # "merge" (ours=HEAD, theirs=target) or "rebase" (ours=target, theirs=commit)
     f=$2
     case "$f" in
-        tests/charmc/goldens.txt|tests/charmc/goldens/dumps/*|editors/vscode/test/grammar/spec/*)
+        tests/charmc/goldens.txt|editors/vscode/test/grammar/spec/*)
             if git cat-file -e "$target_sha:$f" 2>/dev/null; then
                 if [ "$mode" = "merge" ]; then
                     git checkout -q --theirs -- "$f"
