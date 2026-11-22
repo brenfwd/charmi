@@ -14,10 +14,11 @@ import unittest.mock
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-from xcli import common, docs, nav, run as xrun  # noqa: E402
+from xcli import common, docs, run as xrun  # noqa: E402
+from xcore import docs as core_docs, nav, q, text  # noqa: E402
 from xcli.__main__ import main as xmain  # noqa: E402
 
-MODULES = (common, nav, docs, xrun)
+MODULES = (common, nav, core_docs, q, text, docs, xrun)
 
 
 class Ctx:

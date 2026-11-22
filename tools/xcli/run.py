@@ -1,188 +1,23 @@
-"""./x q | why | st | try: run commands with small output, gate verdicts, lane state, small programs."""
+"""./x why | st | try (and `q`, the core's: xcore.q): run commands with small output, gate verdicts, lane state, small programs."""
 
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
 
-from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
-
-
-FAILURE = re.compile(
-    r"\bFAIL(ED|URE)?\b|\bERROR\b|\berror(\[|:)|\bpanic|Traceback|\bKilled\b|\bRED\b|Segmentation|"
-    r"\bout of memory\b|AssertionError|\bmismatch\b|would reformat|rc=[1-9]|"
-    r"^x test: (?:no |not a |-k needs |\S+ is ambiguous)"  # `x test` refusing a target (TestModuleError) runs nothing
+from xcli.common import ROOT, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
+from xcore.q import (  # noqa: F401  (the log-report engine of `x q`, also behind `why`)
+    FAILURE_START, NESTED_HEADER, PASSING_LINE, Q_FAILURE_LINES, RUNNER_EXIT, clip, failure_block, failure_starts, print_failure_blocks, print_failures,
 )
-Q_SMALL = 40
-Q_FAILURE_LINES = 25
-Q_TAIL = 12
-Q_BLOCK = 25
+from xcore.text import unique_path
+
+
 WHY_BLOCKS = 2  # `./x why`: failure blocks printed per failed log
 WHY_BLOCK_LINES = 20
-# Where the first failure of a test or build log starts: a unittest `ERROR:`/`FAIL:` header, a charmc diagnostic,
-# or a Python traceback.
-FAILURE_START = re.compile(r"^(?:ERROR|FAIL): |^\s*error(?:\[\w+\])?: |^Traceback ")
-UNITTEST_HEADER = re.compile(r"^(?:ERROR|FAIL): ")
-NESTED_HEADER = re.compile(r"^\s*(?:ERROR|FAIL): \w+ \(")  # a test run nested in another (a ci.sh stage)
-BLOCK_END = re.compile(r"^={20,}$|^==== ci\.sh: ")  # a unittest separator or the next ci.sh stage
-# A runner's closing line (bun/npm: `error: script "test:crosscheck" exited with code 1`) says only that a script
-# failed: the failure is the output before it.  Passing lines (`✓ ...`) are left out of that context.
-RUNNER_EXIT = re.compile(r'^error: script "[^"]*" exited with code \d+')
-PASSING_LINE = re.compile(r"^\s*(?:✓|\$ )")
-
-
-def print_failures(lines: list[str], limit: int, where: str, first_line: int = 1, skip: range = range(0)) -> None:
-    """The distinct failure lines (numbers folded together), each with its line number (FIRST_LINE for lines[0]);
-    the indices in SKIP (a block already printed) are left out."""
-    seen: set[str] = set()
-    for n, line in enumerate(lines, first_line):
-        key = re.sub(r"\d+", "N", line)
-        if not FAILURE.search(line) or key in seen or n - first_line in skip:
-            continue
-        seen.add(key)
-        if len(seen) > limit:
-            print(f"(more failure lines: grep -nE 'FAIL|error' {where})")
-            return
-        print(f"{n}\t{shorten(line)}")
-
-
-def clip(line: str) -> str:
-    """A line cut to the text width, keeping its indentation."""
-    line = line.rstrip()
-    return line if len(line) <= TEXT_WIDTH else line[: TEXT_WIDTH - 3] + "..."
-
-
-def failure_block(lines: list[str], start: int, limit: int = Q_BLOCK) -> list[str]:
-    """`lines[start:]` up to `limit` lines, ending early at a unittest `=====` separator (the next failure)."""
-    block = [lines[start]]
-    for line in lines[start + 1 : start + limit]:
-        if BLOCK_END.match(line):
-            break
-        block.append(line)
-    return block
-
-
-def failure_starts(lines: list[str], count: int, nested: bool = False) -> list[int]:
-    """Indices of the first COUNT distinct failure headers (numbers folded together): `ERROR:`/`FAIL:` lines, else
-    `error[...]` lines and tracebacks (a real test failure beats a traceback a passing test printed)."""
-    unittest_header = NESTED_HEADER if nested else UNITTEST_HEADER
-    for header in (unittest_header, FAILURE_START):
-        starts: list[int] = []
-        seen: set[str] = set()
-        for i, line in enumerate(lines):
-            key = line if header is unittest_header else re.sub(r"\d+", "N", line)  # test names are unique
-            if header.search(line) and key not in seen:
-                seen.add(key)
-                starts.append(i)
-                if len(starts) == count:
-                    break
-        if starts:
-            return starts
-    return []
-
-
-def print_failure_blocks(lines: list[str], count: int, limit: int = Q_BLOCK, label: str = "failure",
-                         first_line: int = 1, nested: bool = False) -> None:
-    """The block (header through the assertion message) of each of the first COUNT distinct failures."""
-    for n in failure_starts(lines, count, nested):
-        print(f"-- {label} (line {n + first_line})")
-        print("\n".join(clip(row) for row in failure_block(lines, n, limit)))
-
-
-def print_first_failure(lines: list[str]) -> None:
-    """The block of the first failure: the traceback after the first `ERROR:`/`FAIL:`, or the first `error[...]`."""
-    print_failure_blocks(lines, 1, label="first failure")
-
-
-def print_log_report(lines: list[str], code: int, log: str) -> None:
-    """What `./x q` prints about a finished log: all of it when short, else failures, first failure and the tail."""
-    if len(lines) <= Q_SMALL:
-        print("\n".join(lines))
-        return
-    tail_from = len(lines) - Q_TAIL
-    if code != 0:
-        print_failures(lines[:tail_from], Q_FAILURE_LINES, log)
-        print_first_failure(lines)
-    print(f"-- last {Q_TAIL} lines")
-    print("\n".join(shorten(line) for line in lines[tail_from:]))
-
-
-def q_log_dir() -> str:
-    """Logs go to the repository root's build/q, whatever the working directory (`/build/` is ignored there)."""
-    return os.environ.get("CHARMI_Q_DIR") or os.path.join(ROOT, "build", "q")
-
-
-def cmd_q_last(args: argparse.Namespace) -> int:
-    """The newest log (or the block of its first line matching -k) without running anything again."""
-    logs = glob.glob(os.path.join(q_log_dir(), "*.log"))
-    if not logs:
-        print(f"no logs in {q_log_dir()}")
-        return 1
-    log = max(logs, key=os.path.getmtime)
-    lines = read_lines(log)
-    if lines and not lines[-1]:
-        lines.pop()
-    print(f"log={log} lines={len(lines)}")
-    if not args.k:
-        print_log_report(lines, 1, log)
-        return 0
-    try:
-        pat = k_pattern(args.k)
-    except re.error as e:
-        sys.exit(f"x q: bad -k pattern {args.k}: {e}")
-    for n, line in enumerate(lines):
-        if pat.search(line):
-            print(f"-- first match (line {n + 1})")
-            print("\n".join(clip(row) for row in failure_block(lines, n)))
-            return 0
-    print(f"no line matches {args.k}")
-    return 1
-
-
-def cmd_q(args: argparse.Namespace) -> int:
-    if args.last:
-        return cmd_q_last(args)
-    command = list(args.command)
-    if command and command[0] == "--":
-        command = command[1:]
-    if not command:
-        sys.exit("usage: ./x q [-t SECONDS] <x-subcommand...> | ./x q -- <command...> | ./x q --last [-k PATTERN]")
-    label = re.sub(r"[^A-Za-z0-9_.-]+", "-", " ".join(command[:3]))[:40].strip("-")
-    from xcli.__main__ import COMMANDS  # the build and coordination subcommands run as they are; the rest via `x run`
-
-    x_commands = {c.name for c in COMMANDS if c.module in ("build", "coord") and c.name != "run"}
-    argv = [os.path.join(ROOT, "x"), *command] if command[0] in x_commands else [os.path.join(ROOT, "x"), "run",
-                                                                                 "--", *command]
-    log_dir = q_log_dir()
-    os.makedirs(log_dir, exist_ok=True)
-    log = unique_path(log_dir, f"{time.strftime('%H%M%S', time.gmtime())}-{label}", ".log")
-    note = ""
-    with open(log, "wb") as out:
-        # Its own process group, so that a hung command's children are stopped with it.
-        proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
-        try:
-            code = proc.wait(timeout=args.t)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            code, note = 124, f" (stopped after {args.t}s: hung -- investigate, do not just raise the limit)"
-    lines = read_lines(log)
-    if lines and not lines[-1]:
-        lines.pop()
-    if code == 137:
-        note = " (killed for memory: see ~/.local/state/charmi-rss-guard.log)"
-    print(f"exit={code}{note} lines={len(lines)} log={log}")
-    print_log_report(lines, code, log)
-    return code
-
-
 GATE_VERDICT = re.compile(r"^(VERIFY |GATE |PUSHED |BASE |HEAD |bootstrap: |bootstrap_corpus: )")
 STAGE_ROW = re.compile(r"^  \S.*\s(PASS|FAIL|SKIP|WARN)\b")
 
@@ -391,19 +226,6 @@ TRY_OUTPUT = 60
 TRY_MODES = ("run", "check", "test", "build")
 
 
-def unique_path(folder: str, stem: str, suffix: str) -> str:
-    """`folder/stem.suffix`, or `stem-2`, `stem-3`, ... when that name is taken: two calls in the same second (an
-    agent and its reviewer in one worktree) must not write each other's probe or log (2026-11-15)."""
-    for n in range(1, 1000):
-        path = os.path.join(folder, (stem if n == 1 else f"{stem}-{n}") + suffix)
-        try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
-            return path
-        except FileExistsError:
-            continue
-    raise SystemExit(f"x: no free name for {stem}{suffix} in {folder}")
-
-
 def cmd_try(args: argparse.Namespace) -> int:
     """Compile and run (or check, or test) a small Charmi program from a file or stdin, capped and time-limited."""
     top = git("rev-parse", "--show-toplevel") or ROOT
@@ -481,15 +303,6 @@ def add_fmt_try(sub) -> None:
     ft.set_defaults(run=cmd_fmt_try)
 
 
-def add_q(sub) -> None:
-    q = sub.add_parser("q")
-    q.add_argument("-t", type=int, default=None, metavar="SECONDS", help="stop a hung command")
-    q.add_argument("--last", action="store_true", help="show the newest log (or its first line matching -k)")
-    q.add_argument("-k", metavar="PATTERN", help="with --last: the block starting at the first matching line")
-    q.add_argument("command", nargs=argparse.REMAINDER)
-    q.set_defaults(run=cmd_q)
-
-
 def add_why(sub) -> None:
     w = sub.add_parser("why")
     w.add_argument("lane", nargs="?", help="a lane name (~/.cache/charmi-tmp/LANE) or a log directory")
@@ -522,7 +335,7 @@ def validate(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             args.mode, args.file = "run", args.mode
 
 
-ADDERS = {"q": add_q, "why": add_why, "st": add_st, "try": add_try, "fmt-try": add_fmt_try}
+ADDERS = {"why": add_why, "st": add_st, "try": add_try, "fmt-try": add_fmt_try}
 
 
 def main(cmd: str, argv: list[str]) -> int:

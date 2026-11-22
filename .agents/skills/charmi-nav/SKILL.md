@@ -9,6 +9,11 @@ description: >-
 
 # Finding things in Charmi
 
+`outline at map grep find uses sym changed doc q` are the generic `x` core's commands (`tools/xcore`, user skill
+`x-core`), taught `.charmi` by the Charmi plugin and configured by `.xcli/config.toml` (`grep` searches charmc std
+tests tools examples docs; `map` defaults to charmc/src; `changed` compares with origin/master).  This skill is the
+Charmi-specific part: the language-server commands, decisions, checklists, and where things are.
+
 Each command prints a bounded answer and the line range to read next.  Everything a later turn does not need is
 paid for again on every turn, so ask for the exact thing.
 
@@ -35,7 +40,8 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 | What is left in a slice | `./x todo [CHECKLIST] [-k LANE]` | open items (no argument: every checklist's counts; `-k` matches items and headings) |
 | Where this lane stands | `./x st` | branch, commits, dirty files, compiler, last gate, master-ci |
 
-- `NAME` in `./x doc` is any `docs/**/NAME.md` or a path; with no file match it is searched as a heading.
+- `NAME` in `./x doc` is any `docs/**/NAME.md` or `.agents/**` file, or a path; with no file match it is searched as
+  a heading (decisions.md excluded: `./x d -k`).
 - `sig`, `hover`, `def` and `find` ask the language server (~1 s; methods, `Self`, inferred types and imports are
   resolved).  When the tree does not compile, or the compiler is older than the tree, they fall back to the
   declaration's text and say so.  Prefer `sig`/`find` to `sym` when you only need to call something.

@@ -34,7 +34,7 @@ class RegistryTests(unittest.TestCase):
         for c in xmain.COMMANDS:
             self.assertTrue(c.usage.startswith(c.name), c.name)
             self.assertTrue(c.help.strip() and c.group, c.name)
-            module = importlib.import_module("xcli." + c.module)
+            module = importlib.import_module(c.module if "." in c.module else "xcli." + c.module)
             self.assertTrue(callable(getattr(module, "main", None)), c.name)
             known = getattr(module, "ADDERS", None) or getattr(module, "HANDLERS", None) or coord.SCRIPTS
             if c.name != "run":

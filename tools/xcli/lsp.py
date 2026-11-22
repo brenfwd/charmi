@@ -18,8 +18,10 @@ import subprocess
 import sys
 import time
 
-from xcli.common import CHARMI_DECL, ROOT, Entry, dispatch, entries_of, git, per_name, pick_compiler, read_lines, resolve
-from xcli.nav import ALL_SOURCES, definition_hits, definition_pattern
+from xcli.charmi_lang import CHARMI_DECL
+from xcli.common import ROOT, Entry, dispatch, entries_of, git, per_name, pick_compiler, read_lines, resolve
+from xcore import text as xtext
+from xcore.nav import all_sources, definition_hits, definition_pattern
 
 REQUEST_SECONDS = 20
 DIAGNOSTICS_SECONDS = 90  # a check of a file that imports the compiler takes ~10 s idle and more than 20 s under load
@@ -337,7 +339,7 @@ def cmd_sig(args: argparse.Namespace, top: str) -> int:
         m = re.search(rf"\b{re.escape(args.name)}\b", text)
         hits.append((os.path.join(top, path), line, utf16_col(text, m.start()), text))
     if not hits:
-        print(f"no definition of `{args.name}` under {' '.join(args.paths) or ALL_SOURCES}")
+        print(f"no definition of `{args.name}` under {' '.join(args.paths) or all_sources()}")
         return 1
     charmi_hits = [h for h in hits if h[0].endswith(".charmi")]
     server, note = start(top, charmi_hits[0][0]) if charmi_hits else (None, "not a Charmi file")
@@ -441,6 +443,11 @@ def callee_definitions(top: str, names: list[str], near: str) -> dict[str, tuple
         if name in names and path.endswith(".charmi") and not fixture and (name not in found or path == near):
             found[name] = (path, line, text)
     return found
+
+
+def describe_definitions(name: str, paths: list[str]) -> int:
+    """`find`'s definition part: what `sig NAME` prints (the core calls it through the Charmi language)."""
+    return cmd_sig(argparse.Namespace(name=name, paths=paths, n=3), xtext.ROOT)
 
 
 def print_signatures(top: str, path: str, lines: list[str], entry: Entry) -> None:
