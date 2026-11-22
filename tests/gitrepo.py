@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-import tempfile
 
 HAVE_GIT = shutil.which("git") is not None
 
@@ -109,6 +108,3 @@ def make_bare_repo(root: str, name: str, files: dict[str, str], tag: str | None 
     repo.push()
     return repo
 
-
-def make_temp_root() -> str:
-    return tempfile.mkdtemp(prefix="charmi-git-")

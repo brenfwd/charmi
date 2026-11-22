@@ -22,7 +22,6 @@ matter: wasm object files are stable across LLVM releases.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import platform
 import shutil
@@ -30,6 +29,9 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common  # noqa: E402
 
 VERSION = "34.0"
 TAG = "wasi-sdk-34"
@@ -72,12 +74,7 @@ def installed(dest: str) -> bool:
         return False
 
 
-def sha256_of(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+sha256_of = _common.sha256_file
 
 
 def main() -> int:

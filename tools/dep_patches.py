@@ -12,6 +12,7 @@ the commit ``upstream``; ``./x deps patch NAME --save`` (``save_work``) writes t
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import re
@@ -19,6 +20,8 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _common
 import cache_entry
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,8 +37,7 @@ FIXED_IDENTITY = {"GIT_AUTHOR_NAME": "deps", "GIT_AUTHOR_EMAIL": "deps@localhost
                   "GIT_COMMITTER_DATE": "1970-01-01T00:00:00Z"}
 
 
-def die(text: str) -> None:
-    sys.exit("deps: " + text)
+die = functools.partial(_common.die, "deps")
 
 
 def dirs_of(pin: dict) -> list[str]:

@@ -29,19 +29,14 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import unittest
 
-from tests import compiler
 
 import llvmlite.binding as llvm
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from tests.procs import corpus_wide, each_result  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRAP_NAMES = ("llvm.trap", "llvm.debugtrap", "llvm.ubsantrap")
@@ -218,99 +213,12 @@ def audit_module(mod, text: str, where: str) -> list[str]:
 HINT_TAG = "!charmi.hint"
 
 
-def uses_unsafe_hints(directory: str, entry: str | None) -> bool:
-    """The program calls `std.hint.assume` / `std.hint.unreachable`, whose
-    promises LLVM may turn into `unreachable` anywhere: the optimized audit
-    skips it (spec 8.3; std and the corpus use neither)."""
-    paths: list[str] = []
-    if entry is not None:
-        paths.append(entry)
-    else:
-        for dirpath, _dirs, files in os.walk(directory):
-            for name in files:
-                if name.endswith(".charmi"):
-                    paths.append(os.path.join(dirpath, name))
-    for p in paths:
-        with open(p, encoding="utf-8") as f:
-            text = f.read()
-        if "hint.assume" in text or "hint.unreachable" in text:
-            return True
-    return False
-
-
 def audit_ir_text(text: str, where: str) -> list[str]:
     mod = llvm.parse_assembly(text)
     return audit_module(mod, str(mod), where)  # LLVM renumbers attribute groups
 
 
-def has_directive(path: str) -> bool:
-    with open(path, encoding="utf-8") as f:
-        return "// expect-" in f.read()
-
-
-def run_programs() -> list[tuple[str, str, str | None]]:
-    """(label, directory to build in, entry file or None for a package) of
-    every program the run tests and the examples build."""
-    out: list[tuple[str, str, str | None]] = []
-    run_dir = os.path.join(ROOT, "tests", "run")
-    for dirpath, dirnames, filenames in os.walk(run_dir):
-        dirnames.sort()
-        if "charmi.toml" in filenames:
-            out.append((os.path.relpath(dirpath, ROOT), dirpath, None))
-            dirnames[:] = []
-            continue
-        for name in sorted(filenames):
-            path = os.path.join(dirpath, name)
-            if name.endswith(".charmi") and has_directive(path):
-                out.append((os.path.relpath(path, ROOT), dirpath, path))
-    ex = os.path.join(ROOT, "examples")
-    for name in sorted(os.listdir(ex)):
-        if name.endswith(".charmi"):
-            out.append((os.path.join("examples", name), ex, os.path.join(ex, name)))
-    pk = os.path.join(ex, "packages")
-    for name in sorted(os.listdir(pk)):
-        d = os.path.join(pk, name)
-        if os.path.isfile(os.path.join(d, "charmi.toml")):
-            out.append((os.path.join("examples", "packages", name), d, None))
-    return out
-
-
 BINDGEN_DIRECTIVE = re.compile(r"^\s*//\s*c-bindgen\s*:(.*)$", re.MULTILINE)
-
-
-def bindgen_root(entry: str | None, tmp: str) -> tuple[list[str], str]:
-    """Phase 6b (D-341): the bindings of a file's `// c-bindgen:` lines,
-    generated below ``tmp`` as tests/run_tests.py does -- the search paths
-    to add, and bindgen's output if it failed."""
-    if entry is None:
-        return [], ""
-    with open(entry, encoding="utf-8") as f:
-        text = f.read()
-    found = BINDGEN_DIRECTIVE.findall(text)
-    if len(found) == 0:
-        return [], ""
-    base = os.path.dirname(entry)
-    for rest in found:
-        args = rest.split()
-        if not os.path.isabs(args[0]):
-            args[0] = os.path.join(base, args[0])
-        for k in range(len(args) - 1):
-            if args[k] == "-o":
-                args[k + 1] = os.path.join(tmp, args[k + 1])
-                os.makedirs(os.path.dirname(args[k + 1]), exist_ok=True)
-        p = subprocess.run([*compiler.command(), "bindgen"] + args, cwd=ROOT, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, text=True, timeout=120)
-        if p.returncode != 0:
-            return [], p.stdout
-    return [tmp], ""
-
-
-def needs_skipped_bindgen(entry: str | None) -> bool:
-    """A `// c-bindgen:` program under CHARMI_SKIP_BINDGEN=1 (D-341)."""
-    if entry is None or os.environ.get("CHARMI_SKIP_BINDGEN", "") != "1":
-        return False
-    with open(entry, encoding="utf-8") as f:
-        return BINDGEN_DIRECTIVE.search(f.read()) is not None
 
 
 class AuditArgs:
@@ -451,16 +359,6 @@ entry:
 """
             problems = audit_ir_text(ir, "t")
             self.assertTrue(any(f"`@{name}`" in p for p in problems), (name, problems))
-
-
-def corpus_audited() -> set[str]:
-    """The entry files of the run programs tests/run_tests.py
-    ``--trap-audit`` audits: its single-file run cases that
-    ``trap_audit_hook.corpus_audits``."""
-    from tests import run_tests as rt
-    from tests import trap_audit_hook
-    return {c.path for c in rt.discover(rt.TESTS_DIR)
-            if c.kind == "run" and not c.multi and trap_audit_hook.corpus_audits(c.path)}
 
 
 if __name__ == "__main__":

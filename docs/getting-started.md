@@ -110,11 +110,8 @@ name = "hello"
 import std.testing
 
 pub fn main(env: Env) !void {
-    errdefer env.finish()
-    var out = env.stdout()
-    out.print(greeting())?
-    env.finish()
-    Ok()
+    defer env.finish()
+    env.stdout().print(greeting())
 }
 
 fn greeting() []u8 { "Hello, world!\n" }
@@ -124,10 +121,10 @@ test "greeting" {
 }
 ```
 
-`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error, and `?` passes an
-error up. `Env` must be finished on every path: here `errdefer` finishes it if `print` fails and the last lines
-finish it on success. The shorter `defer env.finish()`, used below and in
-[Charmi by Example](by-example/01-hello-world.md), does both.
+`main` takes `env: Env`, the handle for all I/O. `!void` means it returns nothing or an error; the last
+expression is the result, so `main` returns what `print` returns (`IoError!void`, which fits `!void`); in the
+middle of a body, `?` passes an error up. `Env` must be finished on every path: `defer env.finish()` runs at every exit, error or not (see
+[Charmi by Example](by-example/01-hello-world.md)).
 
 Every file under `src/` is a module named by its path: `src/geo/point.charmi` is imported as
 `import geo.point`, and can start with `package geo` (its directory). Items are private to their module unless
@@ -330,6 +327,7 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`) |
 | `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
 | `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
+| `io::Error` + anyhow `.context(path)` / Go `*PathError` | `std.io.IoError`, context built in | `fs.File.open(fs, "app.toml")?` fails as `open "app.toml": no such file or directory (ENOENT)`, through `?` and `main`; test it with `e.is(.NotFound)` |
 | `#[must_use]` / `let _ =` | `W001` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `W001`, so `let _ =` is not needed |
 
 Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` on `[]u8`, `Str`, `String`),
@@ -384,8 +382,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    run_demo(env.allocator(), &mut out)?
-    Ok()
+    run_demo(env.allocator(), &mut out)
 }
 
 test "rust mapping demo" (alloc: Allocator) {

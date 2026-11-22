@@ -14,7 +14,7 @@ const Point = struct {
 
     pub fn new(x: i32, y: i32) Self { Self { x, y } }  // `Self` is the struct
     pub fn len_sq(self: &Self) i32 { self.x *% self.x +% self.y *% self.y }
-    pub fn shift(self: &mut Self, dx: i32) void { self.x = self.x +% dx }
+    pub fn shift(self: &mut Self, dx: i32) void { self.x +%= dx }
 }
 
 const Window = struct {

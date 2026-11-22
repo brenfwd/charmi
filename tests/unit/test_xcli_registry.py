@@ -8,11 +8,13 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from xcli import __main__ as xmain  # noqa: E402
 from xcli import coord  # noqa: E402
+from xcli import registry  # noqa: E402
 
 NEEDS_SLICE = {"check", "dev", "fmt", "test", "preflight", "regen", "run", "seed-step", "sig", "hover", "def", "py"}
 NOT_IN_SLICE = {"gate", "land", "queue"}  # they open two 8G scopes themselves
@@ -53,8 +55,14 @@ class RegistryTests(unittest.TestCase):
         self.assertIn("unknown subcommand 'frobnicate' (run './x help' for usage)", p.stderr)
 
     def test_aliases_find_their_command(self):
-        for alias, name in (("devbuild", "dev"), ("gatepush", "land"), ("decisions", "decision")):
-            self.assertEqual(xmain.lookup(alias).name, name)
+        command = registry.Command("demo", "demo", "demo", registry.COORD, "coord", aliases=("demo-alias",))
+        with mock.patch.object(registry, "COMMANDS", (command,)):
+            self.assertIs(xmain.lookup("demo-alias"), command)
+            self.assertIs(xmain.lookup("demo"), command)
+
+    def test_dropped_aliases_are_gone(self):
+        for alias in ("devbuild", "gatepush", "decisions"):
+            self.assertIsNone(xmain.lookup(alias))
 
     def test_the_slice_is_entered_by_the_compile_and_test_subcommands_only(self):
         entering = {c.name for c in xmain.COMMANDS if c.needs_slice}

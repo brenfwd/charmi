@@ -1,6 +1,7 @@
 #!/bin/sh
 # gatepush.sh [auto|smoke|full|co] [EXISTING_GATE_OUTPUT]
 # Portable gate-then-push workflow (`./x land`, D-1480, D-2480).
+set -eu
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH

@@ -30,12 +30,12 @@ pub fn main(env: Env) !void {
     let b = sched.spawn(STACK, fn |&env| () { worker(&env, "b", 2) })
     var total: u32 = 0
     match a {
-        Ok(h) => { total = total +% h.join() },  // `join` runs the scheduler until that fiber ends
-        Err((_, f)) => { total = total +% f() },  // could not start it: run it here
+        Ok(h) => { total +%= h.join() },  // `join` runs the scheduler until that fiber ends
+        Err((_, f)) => { total +%= f() },  // could not start it: run it here
     }
     match b {
-        Ok(h) => { total = total +% h.join() },
-        Err((_, f)) => { total = total +% f() },
+        Ok(h) => { total +%= h.join() },
+        Err((_, f)) => { total +%= f() },
     }
     sched.close()
     var out = env.stdout()

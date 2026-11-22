@@ -9,21 +9,18 @@ tools/awslc_build.py.  Nothing here builds anything on its own.
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
+import functools
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tarfile
-import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
+import _common  # noqa: E402
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The triple the objects of each architecture are compiled for (the `-llvm` environment of D-447).
@@ -57,8 +54,7 @@ def log(text: str) -> None:
     sys.stderr.write("cbuild: " + text + "\n")
 
 
-def die(text: str) -> None:
-    sys.exit("cbuild: " + text)
+die = functools.partial(_common.die, "cbuild")
 
 
 def parse_jobs(text: str) -> int:
@@ -159,10 +155,7 @@ def clang_resource_dir(clang: str) -> str:
 # -- the build -------------------------------------------------------------------
 
 def run(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
-    sys.stderr.write("+ " + " ".join(cmd) + "\n")
-    proc = subprocess.run(cmd, cwd=cwd, env=env)
-    if proc.returncode != 0:
-        die("`" + os.path.basename(cmd[0]) + "` failed (exit status " + str(proc.returncode) + "): " + " ".join(cmd))
+    _common.run("cbuild", cmd, cwd, env)
 
 
 def archive_audit(archive: str, libc_dir: str, arch: str, beside: str = "") -> tuple[list[str], list[str]]:
@@ -191,19 +184,6 @@ def archives_audit(lib_dir: str, libc_dir: str, arch: str) -> tuple[list[str], l
         needed |= set(needs)
         missing |= set(lacks)
     return sorted(needed), sorted(missing)
-
-
-def entrypoint_note(arch: str, name: str) -> str:
-    path = os.path.join(ROOT, "tests", "data", "llvm_libc_entrypoints", arch + ".txt")
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return "no entrypoint list"
-    for line in text.splitlines():
-        if line.startswith("libc.src.") and line.endswith("." + name):
-            return "LLVM-libc has an entrypoint (" + line + ") but this libc build lacks it"
-    return "LLVM-libc has no entrypoint for it"
 
 
 def deterministic_ar(ar: str, archive: str, members: list[str], platform: str = sys.platform

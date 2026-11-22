@@ -19,7 +19,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -47,15 +46,6 @@ pub fn main() void {
     match gpa.deinit() { Ok(_) => {}, Err(_) => {} }
 }
 """
-
-
-def code_part(line: str) -> str:
-    """The line without its `//` comment (std has no `//` inside strings
-    on lines that matter here)."""
-    k = line.find("//")
-    if k < 0:
-        return line
-    return line[:k]
 
 
 def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:

@@ -1,4 +1,5 @@
 # Shared shell helpers for tools/coord/*.sh and ./x (POSIX sh; source with `. "$S/lib.sh"`).
+# no -e: sourced; the sourcing script owns the shell options
 
 # charmi_scope [nested]: set SCOPE to the command prefix that runs a command inside charmi.slice (MemoryMax=8G, see
 # CLAUDE.md), or to "" when no wrapper is wanted or possible.  The prefix is empty off Linux, without systemd-run,

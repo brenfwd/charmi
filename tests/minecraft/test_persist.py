@@ -302,7 +302,8 @@ class FatalPathTest(unittest.TestCase):
                 c.close()
             p.close()
             self.assertEqual(rc, 1, out + err)
-            self.assertIn("error: accepting connections failed", err)
+            # `NetError.Accept(IoError)` prints its payload (std-error-context): the errno, not the doc.
+            self.assertIn("error: too many open files", err)
             chunks = read_region(os.path.join(s.world, "region", "r.0.0.mca"))
             self.assertEqual(block_at(chunks[(0, 0)][0], 5, -60, 5), "minecraft:stone")
 

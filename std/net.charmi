@@ -25,6 +25,7 @@ import std.heap
 import std.io
 import std.io.ErrorKind
 import std.io.IoError
+import std.io.Op
 import std.math
 import std.mem
 import std.mem.Allocator
@@ -774,11 +775,17 @@ fn sock_name(fd: i32, peer: bool) IoError!SocketAddr {
     Ok(a)
 }
 
+/// `e` naming `addr` (`IoError.at`): `connect 127.0.0.1:9: connection refused (ECONNREFUSED)`.
+fn addr_err(e: IoError, op: Op, addr: &SocketAddr) IoError {
+    var text = StrBuf(64).new()
+    let _ = text.print("{}", addr)  // an address always fits; a cut one still names it
+    e.at(op, text.as_str().as_bytes())
+}
 fn bind_fd(fd: i32, addr: &SocketAddr) IoError!void {
     let (st, len) = to_c(addr)
     // SAFETY: `st` holds `len` bytes of a socket address.
     let r = unsafe { sys.bind(fd, @bit_cast(*u8, &st as *SockaddrIn6), len) }
-    if r < 0 { return Err(os.last_err()) }
+    if r < 0 { return Err(addr_err(os.last_err(), Op.Bind, addr)) }
     Ok()
 }
 
@@ -792,10 +799,10 @@ fn connect_fd(fd: i32, addr: &SocketAddr, in_progress_ok: bool) IoError!void {
     if r == 0 { return Ok() }
     let e = sys.errno()
     if e == sys.EINPROGRESS and in_progress_ok { return Ok() }
-    if e != sys.EINTR { return Err(os.err(e)) }
+    if e != sys.EINTR { return Err(addr_err(os.err(e), Op.Connect, addr)) }
     wait_writable(fd)?
     let so = get_int_opt(fd, sys.SOL_SOCKET, sys.SO_ERROR)?
-    if so != 0 { return Err(os.err(so)) }
+    if so != 0 { return Err(addr_err(os.err(so), Op.Connect, addr)) }
     Ok()
 }
 
@@ -1157,7 +1164,7 @@ pub const UnixListener = @sync(true) linear struct {  // `&self` methods are thr
         if r < 0 {
             let e = os.last_err()
             close_raw(fd)
-            return Err(e)
+            return Err(e.at(Op.Bind, path))
         }
         // SAFETY: `listen` takes no pointers.
         let l = unsafe { sys.listen(fd, 128) }
@@ -1219,7 +1226,7 @@ pub const UnixStream = @satisfies(io.Reader, io.Writer, io.Stream, event.Source)
         if r < 0 {
             let e = os.last_err()
             close_raw(fd)
-            return Err(e)
+            return Err(e.at(Op.Connect, path))
         }
         Ok(UnixStream { fd: fd })
     }
@@ -1446,6 +1453,9 @@ fn addrinfo_type() type {
 
 const AddrInfo = addrinfo_type()
 
+/// The most nodes of a `getaddrinfo` result list `resolve` follows (a guard against a corrupt, cyclic list).
+const MAX_ADDRINFO_NODES: usize = 4096
+
 fn gai_error(code: i32) ResolveError {
     if code == sys.EAI_NONAME or code == sys.EAI_NODATA or code == sys.EAI_ADDRFAMILY {
         return ResolveError.NotFound
@@ -1500,7 +1510,7 @@ pub fn resolve(net: &Net, alloc: Allocator, host: []u8, port: u16) ResolveError!
     var out = List(SocketAddr).init(alloc)
     var at = res
     var guard: usize = 0
-    while at != 0 and guard < 4096 {
+    while at != 0 and guard < MAX_ADDRINFO_NODES {
         // SAFETY: `at` is a node of the list `getaddrinfo` returned, alive
         // until `free_ai`.
         let ai = unsafe { @bit_cast(*AddrInfo, at).read() }

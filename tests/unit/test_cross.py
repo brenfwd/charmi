@@ -50,7 +50,6 @@ reason.  Nothing here runs macOS code: that needs a Mac
 
 from __future__ import annotations
 
-import atexit
 import os
 import re
 import shutil
@@ -64,7 +63,7 @@ from concurrent.futures import ThreadPoolExecutor
 pass
 import targets
 from tests import compiler, jobserver
-from tests.procs import corpus_slice, corpus_wide, each_result, scaled, workers
+from tests.procs import corpus_slice, corpus_wide, scaled, workers
 from tests.run_tests import host_skip, parse_expectations
 from tests.stdgraph import reaches
 
@@ -644,34 +643,6 @@ def module_constants(path: str) -> list[tuple[str, int]]:
                 v = int(m.group(3))
                 out.append((m.group(1), -v if m.group(2) else v))
     return out
-
-
-def probe_lines(os_name: str, consts: list[tuple[str, int]]) -> list[str]:
-    lines: list[str] = []
-    for name, v in consts:
-        if name in NOT_C:
-            continue
-        expr = SPECIAL[os_name].get(name) or SPECIAL["any"].get(name)
-        if expr is None:
-            expr = "(long long)(" + C_NAME.get(name, name) + ") == {v}"
-        lines.append(f"_Static_assert({expr.format(v=v)}, \"{name} = {v}\");")
-    return lines
-
-
-def compile_probe(triple: str, lines: list[str], tmp: str, tag: str) -> subprocess.CompletedProcess:
-    os_name = OS_OF[triple]
-    src = os.path.join(tmp, f"{tag}-{triple}.c")
-    with open(src, "w", encoding="utf-8") as f:
-        for h in HEADERS[os_name][:1]:
-            if h.startswith("#"):
-                f.write(h + "\n")
-        for h in COMMON_HEADERS + [h for h in HEADERS[os_name] if not h.startswith("#")]:
-            f.write(f"#include {h}\n")
-        f.write("\n".join(lines) + "\n")
-    z = zig()
-    assert z is not None
-    return subprocess.run([z, "cc", "-target", ZIG_HEADERS[triple], "-c", src, "-o", os.path.join(tmp, tag + ".o")],
-                          capture_output=True, text=True, timeout=300)
 
 
 REPR_PROGRAM = r"""
