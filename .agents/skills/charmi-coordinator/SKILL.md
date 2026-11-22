@@ -158,8 +158,13 @@ checks, then the full gate, fix the errors with a fixer agent, then merge into m
   preflight`, regen (committed, pushed), spot checks (`./x test` with the union of the lanes' `--tests`), the full
   gate, fast-forward push to master, fast-forward of the main checkout.  If master moved meanwhile it is merged into
   integ and only the spot checks run again.  `./x queue add` installs/starts the user service `charmi-queue.service` (charmi.slice, Restart=on-failure, no idle exit); `./x queue status|restart` use systemctl --user (restart after the runner code changes; kill no stray runner by hand).  `./x queue edit LANE --tests "..."` fixes a queued lane's tests; the runner re-reads them live.
-- **Nothing is bounced.**  A conflict only in generated files takes a side and is regenerated.  Any other conflict
-  logs `CONFLICT <lane> <files>`; a red stage logs `RED <stage> at <sha> ... (./x why queue)`.  The runner then
+- **A red stage evicts first (user, 2026-11-22).**  The runner bisects the train's lanes by prefix (master plus the
+  first k merges, stages up to the red one) and logs `EVICTED <lane> <stage> <evidence>`: that lane goes back to
+  pending, held until its branch gets a new commit, and the other lanes land.  The lane's author (or a fixer when the
+  author is gone) fixes it, pushes and runs `./x queue add` again; an EVICTED needs no train fixer.  Watch for it
+  too.  A red that is no lane's (master red, a flake, a push or fetch failure) is not evicted: the paragraph below.
+- **Nothing else is bounced.**  A conflict only in generated files takes a side and is regenerated.  Any other conflict
+  logs `CONFLICT <lane> <files>`; a red stage no lane caused logs `RED <stage> at <sha> ... (./x why queue)`.  The runner then
   waits, with no deadline, for a new commit on `origin/integ` and starts again from preflight.  Lanes queued
   meanwhile wait for the next train.
 - **On RED or CONFLICT, spawn ONE fixer agent (Opus) at once** with the log line and `./x why queue` (the failing
@@ -168,7 +173,7 @@ checks, then the full gate, fix the errors with a fixer agent, then merge into m
   runs the failing stage's check, and pushes fast-forward only: `git push origin HEAD:integ`, never a force push.
   It may revert a lane's merge commit when a fix is out of reach, and says so in its report.  One push per fix: each
   new commit restarts the train.
-- **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT' --since <timestamp of the
+- **You watch one file:** `./x wait ~/.local/share/charmi-coord/queue/log -k 'LANDED|RED|CONFLICT|EVICTED' --since <timestamp of the
   last event handled>` in the background, re-armed after each event with that event's timestamp (the line starts
   with it, e.g. `2026-11-16T06:18:05Z`), so an event written while you were re-arming is never missed; `./x queue list` shows the runner, the train, the pending lanes and the
   last events.  Log each LANDED in `waves.txt` as before.
