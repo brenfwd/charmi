@@ -193,6 +193,27 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
 
+    def test_a_refused_master_push_is_red_not_an_endless_merge_loop(self):
+        hook = os.path.join(self.origin, "hooks", "pre-receive")
+        with open(hook, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\nwhile read old new ref; do [ "$ref" = refs/heads/master ] && { echo "no thanks" >&2; exit 1; }; done; exit 0\n')
+        os.chmod(hook, 0o755)
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertEqual(self.steps.calls.count("spot"), 1)  # no "master moved" merge-and-retest cycle
+        self.assertIn(" RED push at ", self.events())
+        self.assertNotIn("MASTER moved", self.events())
+        self.assertNotIn("a.txt", self.master_files())
+
+    def test_adding_a_pending_lane_again_makes_no_second_entry(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        code, out = self.add("a")
+        self.assertEqual((code, self.lanes("pending")), (0, ["a"]))
+        self.assertIn("already pending", out)
+
     def test_a_subcommand_word_is_not_a_lane_name(self):
         for word in qr.SUBCOMMANDS:
             code, out = self.add(word)
@@ -521,6 +542,11 @@ class SpotRunsTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": top}):
                 steps = qr.Steps(top)
                 ok, out = steps.spot([["test", "tests.unit.test_bad"], ["test", "tests.unit.test_ok", "-k", "y"]])
+                with open(os.path.join(top, ".cache", "charmi-tmp", qr.QUEUE_LANE, "train-spot-checks.out"),
+                          encoding="utf-8") as f:
+                    logged = f.read()  # every run's output, not only the last run's
+                self.assertIn("FAIL: bad", logged)
+                self.assertIn("test_ok -k y", logged)
                 self.assertTrue(steps.spot([["tests.unit.test_ok"]])[0])
             with open(seen, encoding="utf-8") as f:
                 self.assertEqual(f.read().splitlines(), ["test test tests.unit.test_bad",
@@ -570,6 +596,94 @@ class PublishTest(unittest.TestCase):
         self.wait_done()
         with open(self.done, encoding="utf-8") as f:
             self.assertEqual(f.read(), "yes\n")  # the copy found lib.sh beside it
+
+
+class RobustnessTest(unittest.TestCase):
+    """Atomic entry files, unreadable entries, refused master pushes, checked fetches, the probe, publish pids."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = os.path.realpath(tmp.name)
+        for env in ({"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue")}, {"HOME": self.top}):
+            patch = mock.patch.dict(os.environ, env)
+            patch.start()
+            self.addCleanup(patch.stop)
+        for name, value in (("FETCH_DELAYS", ()),):
+            patch = mock.patch.object(qr, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_write_entry_leaves_no_tmp_and_replaces_whole(self):
+        path = os.path.join(qr.state("pending"), "1-a.json")
+        qr.write_entry(path, {"lane": "a", "tests": "x"})
+        qr.update_entry(path, tests="y")
+        self.assertEqual(sorted(os.listdir(qr.state("pending"))), ["1-a.json"])
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"lane": "a", "tests": "y"})
+
+    def test_an_unreadable_entry_is_skipped_and_logged(self):
+        qr.write_entry(os.path.join(qr.state("pending"), "2-good.json"), {"lane": "good"})
+        with open(os.path.join(qr.state("pending"), "1-bad.json"), "w", encoding="utf-8") as f:
+            f.write('{"lane": "ba')
+        with open(os.path.join(qr.state("pending"), "3-nolane.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual([e.lane for e in qr.pending()], ["good"])
+        with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("pending/1-bad.json is unreadable", text)
+        self.assertIn("pending/3-nolane.json is unreadable", text)
+
+    def test_edit_of_an_entry_that_moved_finds_it_in_the_train(self):
+        path = os.path.join(qr.state("pending"), "1-a.json")
+        qr.write_entry(path, {"lane": "a", "tests": "x"})
+        entry = qr.Entry(path)
+        listed = [entry]
+        entry.move("train")  # the runner moved it after the edit listed it
+        with mock.patch.object(qr, "pending", return_value=listed):
+            code = qr.cmd_edit(type("Args", (), {"lane": "a", "tests": "std.z"})())
+        self.assertEqual((code, entry.tests), (0, "std.z"))
+        self.assertEqual(os.listdir(qr.state("pending")), [])  # no resurrected pending copy
+
+    def test_a_failing_fetch_is_retried_then_reported(self):
+        calls = []
+
+        def fake_git(cwd, *argv, check=False):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 1, "", "network down")
+        with mock.patch.object(qr, "git", fake_git), mock.patch.object(qr.time, "sleep") as sleep, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(qr.fetch_or_log("/w", delays=(1, 2)))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+
+    def test_the_unmatched_probe_has_no_silent_fallback_and_its_target_exists(self):
+        self.assertNotIn("hasattr", qr.UNMATCHED_PROBE)
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        try:
+            from xcli import build
+        finally:
+            sys.path.remove(os.path.join(ROOT, "tools"))
+        self.assertTrue(callable(build.unmatched_targets))
+
+    def test_a_publish_pid_of_another_process_is_not_a_running_publish(self):
+        self.assertFalse(qr.is_publish_process(os.getpid()))
+        child = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "publish_o2.sh"], stdout=subprocess.PIPE)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.stdout.close)
+        child.stdout.readline()  # it has exec-ed sh: /proc shows its command line, not the forking parent's
+        self.assertTrue(qr.is_publish_process(child.pid))
+
+    def test_no_fork_is_not_advertised(self):
+        spec = importlib.util.spec_from_file_location("run_tests", os.path.join(ROOT, "tests", "run_tests.py"))
+        rt = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        try:
+            spec.loader.exec_module(rt)
+        finally:
+            sys.path.remove(os.path.join(ROOT, "tests"))
+        self.assertNotIn("--no-fork", rt.build_arg_parser().format_help())
 
 
 if __name__ == "__main__":

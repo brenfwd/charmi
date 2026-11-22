@@ -45,6 +45,7 @@ sys.path.insert(0, COORD_DIR)
 import merge_queue
 
 IDLE_SECONDS = 1800
+FETCH_DELAYS = (2, 10, 30)  # seconds slept before each retry of a failed git fetch/push (network, remote hiccups)
 QUEUE_LANE = "queue"  # the runner's worktree (charmi-queue) and gate log directory (./x why queue)
 INTEG = "integ"  # the train's branch on origin
 PUSH_POLL = 30  # seconds between looks at origin/integ while a red train waits for its fixer
@@ -85,6 +86,51 @@ def rev(cwd: str, ref: str) -> str:
     return git(cwd, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").stdout.strip()
 
 
+def with_retries(cwd: str, what: str, *argv: str, delays: tuple = ()) -> subprocess.CompletedProcess:
+    """`git ARGV`, run again after each of `delays` seconds while it fails; the last result.  Each failure is logged."""
+    done = git(cwd, *argv)
+    for delay in delays:
+        if done.returncode == 0:
+            break
+        log(f"NOTE {what} failed ({last_lines(done.stderr, 2)}); retrying in {delay} s")
+        time.sleep(delay)
+        done = git(cwd, *argv)
+    if done.returncode != 0:
+        log(f"NOTE {what} failed: {last_lines(done.stderr, 2)}")
+    return done
+
+
+def fetch_or_log(cwd: str, *refs: str, delays: tuple = FETCH_DELAYS) -> bool:
+    """`git fetch origin REFS`, retried with backoff; False (logged) when it still fails, so that no caller works
+    from a stale origin/master as if it were current (a failed fetch once looked like a deleted branch)."""
+    return with_retries(cwd, "git fetch", "fetch", "-q", "origin", *refs, delays=delays).returncode == 0
+
+
+def write_entry(path: str, data: dict) -> None:
+    """Write an entry's JSON atomically (tmp file + rename): a reader never sees half of it."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+@contextlib.contextmanager
+def entry_lock():
+    """Serialises the read-modify-write of entry files (add, edit, move) between the CLI and the runner."""
+    os.makedirs(queue_dir(), exist_ok=True)
+    with open(os.path.join(queue_dir(), "entries.lock"), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def update_entry(path: str, **changes) -> None:
+    """Merge `changes` into the entry file under the lock; FileNotFoundError when it has moved or gone."""
+    with entry_lock():
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        data.update(changes)
+        write_entry(path, data)
+
+
 class Entry:
     """One queued lane: a branch (looked up on origin), the tests its author names for the spot checks, its file."""
 
@@ -109,23 +155,29 @@ class Entry:
 
     def move(self, kind: str, **extra) -> None:
         target = os.path.join(state(kind), os.path.basename(self.path))
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:  # its file went away while it was in the train; record it all the same
-            data = {"lane": self.lane, "tests": self.cached_tests}
-        data.update(extra, **({"finished": now()} if kind != "train" else {}))
-        with open(target, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)
-        if target != self.path:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(self.path)
+        with entry_lock():
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):  # gone or unreadable while in the train; record it all the same
+                data = {"lane": self.lane, "tests": self.cached_tests}
+            data.update(extra, **({"finished": now()} if kind != "train" else {}))
+            write_entry(target, data)
+            if target != self.path:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(self.path)
         self.path = target
 
 
 def entries(kind: str) -> list[Entry]:
-    names = sorted(n for n in os.listdir(state(kind)) if n.endswith(".json"))
-    return [Entry(os.path.join(state(kind), n)) for n in names]
+    """The kind's entries in order; an unreadable file is logged and skipped, never fatal to the runner."""
+    found = []
+    for name in sorted(n for n in os.listdir(state(kind)) if n.endswith(".json")):
+        try:
+            found.append(Entry(os.path.join(state(kind), name)))
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            log(f"NOTE {kind}/{name} is unreadable, skipped: {err!r}")
+    return found
 
 
 def pending() -> list[Entry]:
@@ -166,22 +218,24 @@ def cmd_add(args: argparse.Namespace) -> int:
               f"`-k NAME`), not a command; not targets: {' '.join(bad)}", file=sys.stderr)
         return 2
     top = ROOT
-    git(top, "fetch", "-q", "origin", lane)
+    fetched = git(top, "fetch", "-q", "origin", lane)  # one try: a branch that does not exist fails it too
     tip = rev(top, f"origin/{lane}")
     if not tip:
-        print(f"queue: origin/{lane} does not exist: push the branch first (git push -u origin {lane})", file=sys.stderr)
+        print(f"queue: origin/{lane} does not exist: push the branch first (git push -u origin {lane})"
+              + (f" [{last_lines(fetched.stderr, 2)}]" if fetched.returncode else ""), file=sys.stderr)
         return 2
-    if any(e.lane == lane for e in pending()):
-        print(f"queue: {lane} is already pending; the next train takes its tip")
-        return 0
     if git(top, "merge-base", "--is-ancestor", tip, "origin/master").returncode == 0:
         print(f"queue: {lane} ({tip[:8]}) is already on origin/master; nothing to do")
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
     name = f"{int(time.time() * 1000):015d}-{lane.replace('/', '_')}.json"
-    with open(os.path.join(state("pending"), name), "w", encoding="utf-8") as f:
-        json.dump({"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip}, f, indent=1)
+    with entry_lock():  # the duplicate check and the write are one step: two `add`s of a lane make one entry
+        if any(e.lane == lane for e in pending()):
+            print(f"queue: {lane} is already pending; the next train takes its tip")
+            return 0
+        write_entry(os.path.join(state("pending"), name),
+                    {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip})
     log(f"ADDED {lane} tip={tip[:8]}" + (f' TESTS="{args.tests}"' if args.tests else ""))
     if not args.no_start:
         ensure_service()
@@ -195,15 +249,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if bad:
         print(f"queue: --tests names what `./x test` takes, not a command; not targets: {' '.join(bad)}", file=sys.stderr)
         return 2
-    for e in pending() + in_train():
-        if e.lane == lane:
-            with open(e.path, encoding="utf-8") as f:
-                data = json.load(f)
-            data["tests"] = args.tests
-            with open(e.path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=1)
-            log(f"EDITED {lane} TESTS=\"{args.tests}\"")
-            return 0
+    for _ in range(3):  # an entry moved to the train between the listing and the update is found again
+        for e in pending() + in_train():
+            if e.lane == lane:
+                try:
+                    update_entry(e.path, tests=args.tests)
+                except FileNotFoundError:
+                    break
+                log(f"EDITED {lane} TESTS=\"{args.tests}\"")
+                return 0
+        else:
+            break
     print(f"queue: {args.lane} is neither pending nor in the train", file=sys.stderr)
     return 1
 
@@ -332,18 +388,24 @@ class Steps:
         os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
         os.environ.setdefault("CHARMI_IO_WEIGHT", GATE_IO_WEIGHT)
 
-    def sh(self, stage: str, *argv: str, env: dict | None = None, timeout: int = 7200) -> tuple[bool, str]:
-        """Run one stage; its output goes to log_dir/train-STAGE.out, with a `GATE FAILED` line when it is red."""
+    def sh(self, stage: str, *argv: str, env: dict | None = None, timeout: int = 7200,
+           write_log: bool = True) -> tuple[bool, str]:
+        """Run one stage; its output goes to log_dir/train-STAGE.out (unless the caller writes it), with a
+        `GATE FAILED` line when it is red."""
         try:
             done = subprocess.run(list(argv), cwd=self.worktree, capture_output=True, text=True, timeout=timeout,
                                   env={**os.environ, **(env or {})}, check=False)
             ok, out = done.returncode == 0, done.stdout + done.stderr
         except subprocess.TimeoutExpired:
             ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+        if write_log:
+            self.write_stage_log(stage, ok, out)
+        return ok, out
+
+    def write_stage_log(self, stage: str, ok: bool, out: str) -> None:
         os.makedirs(self.log_dir, exist_ok=True)
         with open(os.path.join(self.log_dir, f"train-{stage.replace(' ', '-')}.out"), "w", encoding="utf-8") as f:
             f.write(out + ("" if ok else f"\nGATE FAILED {stage}\n"))
-        return ok, out
 
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
@@ -369,11 +431,11 @@ class Steps:
         red (the others still run, so one look shows every failure)."""
         if not runs:
             return True, "no tests named"
-        results = [self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run, timeout=3600) for run in runs]
+        results = [self.sh("spot checks", os.path.join(self.worktree, "x"), "test", *run, timeout=3600, write_log=False)
+                   for run in runs]
         out = "\n".join(f"$ ./x test {' '.join(run)}\n{text}" for run, (_, text) in zip(runs, results))
         ok = all(passed for passed, _ in results)
-        with open(os.path.join(self.log_dir, "train-spot-checks.out"), "w", encoding="utf-8") as f:
-            f.write(out + ("" if ok else "\nGATE FAILED spot checks\n"))
+        self.write_stage_log("spot checks", ok, out)  # every run's output, once
         return ok, out
 
     def gate(self) -> tuple[bool, str]:
@@ -387,7 +449,7 @@ class Steps:
         has nothing to watch, so this daemon looks every PUSH_POLL seconds; agents use `./x wait` on the log.)"""
         while True:
             time.sleep(PUSH_POLL)
-            git(self.worktree, "fetch", "-q", "origin", INTEG)
+            fetch_or_log(self.worktree, INTEG, delays=())
             new = rev(self.worktree, f"origin/{INTEG}")
             if new and new != tip:
                 return new
@@ -403,7 +465,10 @@ class Steps:
         pid_file = os.path.join(queue_dir(), "publish.pid")
         with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             with open(pid_file, encoding="utf-8") as f:
-                os.kill(int(f.read().strip()), 0)
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+            if not is_publish_process(pid):  # the pid was reused by another process
+                raise ProcessLookupError(pid)
             log("NOTE publish_o2.sh still running from an earlier landing; not started again")
             return
         # A copy of tools/coord (the script sources lib.sh and runs charmc-slot beside it): the next train resets
@@ -418,6 +483,17 @@ class Steps:
                                     stderr=subprocess.STDOUT, start_new_session=True)
         with open(pid_file, "w", encoding="utf-8") as f:
             f.write(f"{proc.pid}\n")
+
+
+def is_publish_process(pid: int) -> bool:
+    """Whether `pid` runs publish_o2.sh (its command line says so); true where /proc cannot tell."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"publish_o2.sh" in f.read()
+    except FileNotFoundError:
+        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+    except OSError:
+        return True
 
 
 def ensure_worktree(main: str) -> str:
@@ -444,8 +520,7 @@ UNMATCHED_PROBE = """
 import sys
 sys.path.insert(0, "tools")
 from xcli import build
-if hasattr(build, "unmatched_targets"):
-    print("\\n".join(build.unmatched_targets(build.split_test_targets(sys.argv[1:]))))
+print("\\n".join(build.unmatched_targets(build.split_test_targets(sys.argv[1:]))))
 """
 
 
@@ -457,7 +532,10 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
         return []
     done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
                           text=True, check=False, timeout=120)
-    unmatched = set(done.stdout.split("\n")) - {""} if done.returncode == 0 else set()
+    if done.returncode != 0:  # not silent: a broken probe would otherwise let every typo turn the train red
+        log(f"NOTE {entry.lane}: the unmatched-targets probe failed, all --tests run: {last_lines(done.stderr)}")
+        return words
+    unmatched = set(done.stdout.split("\n")) - {""}
     if not unmatched:
         return words
     log(f"NOTE {entry.lane}: --tests target(s) matching no test, not run: {', '.join(sorted(unmatched))}")
@@ -501,7 +579,11 @@ def start_train(worktree: str, train: list[Entry], steps) -> None:
     log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
     steps.begin()
     _, _, skipped = merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in train])
-    push_integ(worktree, force=True)  # the runner owns integ; a new train starts it again from master
+    # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
+    # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
+    if with_retries(worktree, f"push of {INTEG}", "push", "-q", "-f", "origin", f"HEAD:refs/heads/{INTEG}",
+                    delays=FETCH_DELAYS).returncode != 0:
+        raise RuntimeError(f"cannot push the train to origin/{INTEG}")
     for ref, why in skipped:
         lane = ref.removeprefix("origin/")
         log(f"CONFLICT {lane} {', '.join(why)[:300]} (a fixer merges origin/{lane} into origin/{INTEG} and pushes)")
@@ -522,7 +604,7 @@ def await_fix(worktree: str, steps) -> None:
         f.write(tip + "\n")
     new = steps.wait_for_push(tip)
     os.remove(waiting_path())
-    git(worktree, "fetch", "-q", "origin")
+    fetch_or_log(worktree)
     git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
     log(f"PUSHED origin/{INTEG} {tip[:9]} -> {new[:9]}: the train starts again from preflight")
 
@@ -576,11 +658,19 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
     """Fast-forward master to the green train; ("", "") when it landed.  If master moved, origin/master is merged
     into integ (generated-file conflicts resolved and regenerated) and only the spot checks run again."""
     while True:
-        git(worktree, "fetch", "-q", "origin")
+        if not fetch_or_log(worktree):
+            return "fetch", "git fetch origin failed: cannot tell whether master or integ moved"
         if rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
             return "moved", f"origin/{INTEG} moved during the train"
-        if git(worktree, "push", "-q", "origin", "HEAD:master").returncode == 0:
+        pushed = git(worktree, "push", "-q", "origin", "HEAD:master")
+        if pushed.returncode == 0:
             return "", ""
+        if not fetch_or_log(worktree):
+            return "fetch", "git fetch origin failed after the push to master was refused"
+        if git(worktree, "merge-base", "--is-ancestor", "origin/master", "HEAD").returncode == 0:
+            # master is behind HEAD, so the push was a fast-forward and was refused for another reason: auth, a hook,
+            # a protection rule.  Merging master in would change nothing: a loop.
+            return "push", f"pushing to master was refused: {pushed.stderr.strip()[-500:]}"
         log(f"MASTER moved: merging origin/master into {INTEG}")
         base = rev(worktree, "HEAD")
         if git(worktree, "merge", "-q", "--no-ff", "--no-edit", "origin/master").returncode != 0:
@@ -646,8 +736,8 @@ def after_landing(main: str) -> None:
     if git(main, "status", "--porcelain", "--untracked-files=no").stdout.strip():
         log("NOTE the main checkout has uncommitted changes; not fast-forwarded")
         return
-    git(main, "fetch", "-q", "origin")
-    git(main, "merge", "-q", "--ff-only", "origin/master")
+    if fetch_or_log(main):
+        git(main, "merge", "-q", "--ff-only", "origin/master")
 
 
 def next_train(worktree: str, steps) -> list[Entry]:
@@ -696,7 +786,11 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
     log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
     idle_since = time.time()
     while True:
-        git(worktree, "fetch", "-q", "origin")
+        if not fetch_or_log(worktree):  # no train from a stale origin/master
+            if args.once:
+                break
+            (wait or wait_for_work)(60.0)
+            continue
         train = next_train(worktree, steps)
         if train:
             run_train(worktree, train, steps)
