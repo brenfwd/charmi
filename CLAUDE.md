@@ -115,3 +115,5 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 
 Waves, integration, model tiers, branch cleanup and the user's standing preferences for coordinators are in
 `charmi-coordinator` and `charmi-delegate`.
+
+**Reminder:** Always be terse in text that is not code: thinking, chat messages and reports, unless the user asks to expand. Code comments and documentation stay compact but easy to read, not terse.
