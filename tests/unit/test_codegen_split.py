@@ -182,22 +182,23 @@ BODY_FNS = 700
 
 def bodies_program(fns: int) -> dict[str, str]:
     lines = ['extern "c" { fn printf(fmt: *u8, ...) i32 }', "",
-             "const Big = struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64 }", ""]
+             "const Big = struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64 }",
+             "const Deep = enum { StackExhausted }", ""]
     for i in range(fns):
         lines.append("const TABLE%d: [3]u64 = [%d, %d, %d]" % (i, i, i + 1, i + 2))
         lines.append("@recursive(max_depth = 4)")
-        lines.append("fn body%d(x: u64, n: u32) u64 {" % i)
+        lines.append("fn body%d(x: u64, n: u32) Deep!u64 {" % i)
         lines.append('    let s = "text %d"' % (i % 50))
         lines.append("    var big = Big { a: x, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7, i: TABLE%d[(x %% 3) as usize] }" % i)
         lines.append("    let copy = big")
         lines.append("    big.a = copy.i +% (s.len as u64)")
-        lines.append("    if n == 0 { big.a } else { body%d(big.a, n -%% 1) }" % i)
+        lines.append("    if n == 0 { Ok(big.a) } else { body%d(big.a, n -%% 1) }" % i)
         lines.append("}")
         lines.append("")
     lines.append("pub fn main() i32 {")
     lines.append("    var t: u64 = 0")
     for i in range(fns):
-        lines.append("    t = t +%% body%d(t %% 7, 2)" % i)
+        lines.append("    t = t +%% (body%d(t %% 7, 2).ok() ?? 0)" % i)
     lines.append('    unsafe { printf("%llu\\n".ptr, t) }')
     lines.append("    0")
     lines.append("}")
