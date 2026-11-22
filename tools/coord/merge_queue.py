@@ -70,6 +70,31 @@ def _resolve_merge_conflicts(root: str, base_sha: str) -> tuple[bool, list[str]]
     return len(bad) == 0, bad
 
 
+def _is_auto_resolved(path: str) -> bool:
+    """A conflict the train settles itself (`_resolve_merge_conflicts`): generated files and the append-only logs."""
+    return _is_generated(path) or path in APPEND_LOG_FILES or path == "docs/llm.md"
+
+
+def conflicting_files(root: str, ours: str, theirs: str) -> list[str]:
+    """The files a merge of `theirs` into `ours` leaves conflicted for a human (`git merge-tree`: no worktree, no
+    index, nothing written but objects).  Empty when it merges, or when only auto-resolved files clash."""
+    done = _git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs, check=False)
+    if done.returncode != 1:  # 0 is clean; anything else is an unusable ref, which the probe treats as no finding
+        return []
+    return [p for p in done.stdout.splitlines()[1:] if p and not _is_auto_resolved(p)]
+
+
+def probe_conflicts(root: str, lane_ref: str, base_ref: str, others: dict[str, str]) -> dict[str, list[str]]:
+    """Test-merge `lane_ref` against `base_ref` and against each queued lane (`others`: name -> ref), each on its
+    own.  Returns `{clash: files}`, the key `base_ref` or a lane name; a clash with nothing is left out."""
+    found = {}
+    for name, ref in {base_ref: base_ref, **others}.items():
+        files = conflicting_files(root, ref, lane_ref)
+        if files:
+            found[name] = files
+    return found
+
+
 def merge_lanes(root: str, base_ref: str, lanes: list[str]) -> tuple[bool, list[str], list[tuple[str, list[str]]]]:
     """Reset worktree to ``base_ref`` and `--no-ff` merge each lane that merges without code conflicts.
     Returns `(ok, merged_lanes, skipped_with_reasons)`."""

@@ -465,6 +465,66 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
+    def entry_data(self, lane):
+        (name,) = [n for n in os.listdir(qr.state("pending")) if n.endswith(f"-{lane}.json")]
+        with open(os.path.join(qr.state("pending"), name), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_add_warns_of_a_conflict_with_master_and_with_a_queued_lane_and_still_queues(self):
+        self.commit("a", "shared.txt", "a\n")
+        self.commit("b", "shared.txt", "b\n")
+        self.commit("c", "base.txt", "c\n")  # conflicts with master once master moves on
+        self.commit("master", "base.txt", "master moved\n")
+        git(self.main, "push", "-q", "origin", "master")
+        self.assertEqual(self.add("a")[0], 0)
+        code, out = self.add("b")
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING b conflicts with queued lane a: shared.txt", out)
+        self.assertNotIn("conflicts with origin/master", out)
+        self.assertEqual(self.entry_data("b")["clashes"], {"a": ["shared.txt"]})
+        self.assertIn(" CLASH b with a: shared.txt", self.events())
+        code, out = self.add("c")
+        self.assertIn("WARNING c conflicts with origin/master: base.txt", out)
+        self.assertEqual(self.lanes("pending"), ["a", "b", "c"])
+
+    def test_add_says_nothing_of_clean_lanes_and_of_generated_files_the_train_resolves(self):
+        self.commit("a", GOLDENS, "a goldens\n")
+        self.commit("b", GOLDENS, "b goldens\n")
+        self.add("a")
+        code, out = self.add("b")
+        self.assertEqual((code, self.entry_data("b")["clashes"]), (0, {}))
+        self.assertNotIn("WARNING", out)
+
+    def run_add_smoke(self, exit_code):
+        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code."""
+        real_run = subprocess.run
+
+        def run(cmd, *rest, **kw):
+            if cmd[0] == "./x":
+                self.smoke_cmd = cmd
+                return mock.Mock(returncode=exit_code)
+            return real_run(cmd, *rest, **kw)
+        out = io.StringIO()
+        with mock.patch.object(qr.subprocess, "run", run), contextlib.chdir(self.main), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return qr.main(["add", "a", "--no-start", "--smoke", "--tests", "std.x"])
+
+    def test_smoke_red_does_not_queue_and_green_does(self):
+        self.commit("a", "a.txt", "a\n")
+        git(self.main, "checkout", "-q", "a")
+        self.addCleanup(git, self.main, "checkout", "-q", "master")
+        self.assertEqual(self.run_add_smoke(1), 1)
+        self.assertEqual(self.lanes("pending"), [])
+        self.assertEqual(self.run_add_smoke(0), 0)
+        self.assertEqual(self.lanes("pending"), ["a"])
+        self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
+        self.assertTrue(self.entry_data("a")["smoke"])
+
+    def test_smoke_of_another_checkout_is_refused(self):
+        self.commit("a", "a.txt", "a\n")  # this checkout's HEAD is master, not origin/a
+        self.assertEqual(self.run_add_smoke(0), 1)
+        self.assertEqual(self.lanes("pending"), [])
+
 
 class AddTestsCheckTest(unittest.TestCase):
     """`./x queue add --tests` takes test targets and `-k NAME`, not a command line."""
@@ -476,7 +536,7 @@ class AddTestsCheckTest(unittest.TestCase):
         self.assertEqual(qr.bad_test_words("tests.unit.test_a -k"), ["-k (with no name)"])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True})())
+            code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True, "smoke": False})())
         self.assertEqual(code, 2)
         self.assertIn("not targets: ./x test", err.getvalue())
 

@@ -5,6 +5,11 @@ A lane that is done is added with `./x queue add LANE --tests "..."`.  The runne
 and merges them naively onto origin/master (`--no-ff`, one merge commit per lane, so master-ci's bisect can name a
 lane) as branch `integ`, pushed to origin/integ; then, on origin/integ, stopping at the first red stage:
 
+`add` first test-merges the tip (`git merge-tree`, no worktree) onto origin/master and next to each pending and
+running lane, and WARNS with the clashing files and lanes (log `CLASH`, entry `clashes`); it never refuses.
+`add --smoke` runs `./ci.sh --smoke --affected` (GATE_TESTS = --tests) in the lane worktree first (3 to 8 min,
+start it in the background); red means not queued.
+
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next train
 
@@ -207,6 +212,47 @@ def bad_test_words(tests: str) -> list[str]:
     return bad
 
 
+def report_clashes(lane: str, tip: str) -> dict[str, list[str]]:
+    """Warn, and record in the queue log, where the lane's tip would not merge: onto origin/master and next to the
+    pending and running lanes (each on its own).  Never refuses: the train takes the lane all the same, and the
+    author, who knows the code, can resolve it first (merge origin/master, or the other lane's branch)."""
+    others = {e.lane: e.ref for e in pending() + in_train() if e.lane != lane and rev(ROOT, e.ref)}
+    try:
+        clashes = merge_queue.probe_conflicts(ROOT, tip, "origin/master", others)
+    except (OSError, subprocess.SubprocessError) as err:  # the probe is advice; it never stops an add
+        print(f"queue: conflict probe skipped: {err!r}", file=sys.stderr)
+        return {}
+    for clash, files in clashes.items():
+        what = "origin/master" if clash == "origin/master" else f"queued lane {clash}"
+        print(f"queue: WARNING {lane} conflicts with {what}: {', '.join(files)}", file=sys.stderr)
+        log(f"CLASH {lane} with {clash}: {' '.join(files)}")
+    if clashes:
+        print(f"queue: {lane} is queued anyway; resolve it now (git merge origin/master), push and `./x queue add` "
+              "again, or the train's fixer does.", file=sys.stderr)
+    return clashes
+
+
+def run_smoke(lane: str, tip: str, tests: str) -> bool:
+    """`./ci.sh --smoke --affected` in this worktree, on the lane's own time (3 to 8 min: start it in the
+    background), in the memory-capped slice with GATE_TESTS set to the lane's tests.  Red: the lane is not queued."""
+    if rev(".", "HEAD") != tip:
+        print(f"queue: --smoke runs this worktree's HEAD, which is not origin/{lane} ({tip[:8]}): push or check "
+              "out the lane first", file=sys.stderr)
+        return False
+    log_path = os.path.join(queue_dir(), f"smoke-{lane.replace('/', '_')}.log")
+    cmd = ["./x", "run", "--", "env", f"GATE_TESTS={tests}", "./ci.sh", "--smoke", "--affected"]
+    print(f"queue: smoke for {lane} (log {log_path})", flush=True)
+    os.makedirs(queue_dir(), exist_ok=True)
+    with open(log_path, "w", encoding="utf-8") as out:
+        code = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=False).returncode
+    log(f"SMOKE {lane} tip={tip[:8]} exit={code}")
+    if code:
+        with open(log_path, encoding="utf-8") as f:
+            print(f"queue: smoke RED (exit {code}), {lane} not queued.  Last lines:\n{last_lines(f.read())}",
+                  file=sys.stderr)
+    return code == 0
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     if args.lane in SUBCOMMANDS:
         print(f"queue: `{args.lane}` is a ./x queue subcommand, not a lane name", file=sys.stderr)
@@ -229,13 +275,17 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
+    clashes = report_clashes(lane, tip)
+    if args.smoke and not run_smoke(lane, tip, args.tests):
+        return 1
     name = f"{int(time.time() * 1000):015d}-{lane.replace('/', '_')}.json"
     with entry_lock():  # the duplicate check and the write are one step: two `add`s of a lane make one entry
         if any(e.lane == lane for e in pending()):
             print(f"queue: {lane} is already pending; the next train takes its tip")
             return 0
         write_entry(os.path.join(state("pending"), name),
-                    {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip})
+                    {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip,
+                     "clashes": clashes, "smoke": bool(args.smoke)})
     log(f"ADDED {lane} tip={tip[:8]}" + (f' TESTS="{args.tests}"' if args.tests else ""))
     if not args.no_start:
         ensure_service()
@@ -830,6 +880,8 @@ def main(argv: list[str]) -> int:
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
+    a.add_argument("--smoke", action="store_true",
+                   help="first run ./ci.sh --smoke --affected here (3 to 8 min, in the background); red: not queued")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
