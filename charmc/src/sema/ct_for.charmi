@@ -817,6 +817,9 @@ pub fn type_arg_site(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) Abor
 /// `assert_free`): a type (phase 4b, D-145); anything else is T001
 /// "expected a type".
 pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, pname: ?ast.Sym) Abort!ExprId {
+    if opaque_item_arg(ck, bc, a)? is Some(t) {
+        return type_value(ck, &mut bc.ct, t, span_of(&ck.ast, a))
+    }
     let h = matching.check_expr(ck, bc, a, Some(types.TYPE))?
     let ht = hty(ck, h)
     if core.is_err(ht) or ht == types.TYPE or is_opaque_h(ck, h) { return Ok(h) }
@@ -885,6 +888,87 @@ pub fn opaque_op(
         moves: mr,
         forget: forget
     }))
+}
+
+/// In a generic's pre-check (D-148), `t` is a type parameter's opaque type or an untyped value, also behind
+/// references: an operation on it the pre-check cannot type (`x.f`, `x[i]`, `*x`, `x as T`) is an `opaque_op`
+/// rather than an error, which would make the pre-check skip the function's linearity check.
+pub fn precheck_opaque(ck: &Checker, bc: &BodyChecker, t: TypeId) bool {
+    // `ck.v.prechecking`: also in the pre-check's signature (`opts: Options(Svc.Roles)`), checked outside its body.
+    if not bc.v.precheck and ck.v.prechecking == 0 { return false }
+    var u = t
+    while ck.ts.kind(u) is Ty.Ref(p) { u = p.to }
+    // A constrained parameter has exactly its interface's members (D-196): its misuse is a real error.
+    core.is_opaque(&ck.ts, u) and not item_of_closed(&ck.ts, u)
+}
+
+/// `t` is a constrained parameter or an item of one (`W.Item`, D-195): it has exactly its interface's members.
+/// An item of an unconstrained parameter (`Svc.Roles`, `SV.Binding.Def`) is as open as the parameter.
+fn item_of_closed(ts: &types.Types, t: TypeId) bool {
+    var u = t
+    while ts.param_of(u) is Some(p) {
+        if types.constraint_of(ts, u).is_some() { return true }
+        let Some(io) = p.item_of else { return false }
+        u = io.param
+    }
+    false
+}
+
+/// `Svc.Roles` as the argument of a `comptime R: type` in a generic's pre-check: the opaque item type of the
+/// opaque parameter `Svc` (as `type_eval.eval_field_named` makes it), not an opaque value, so `Opts(Svc.Roles)`
+/// is a type the pre-check can make (decision precheck-opaque-patterns).
+fn opaque_item_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) Abort!?TypeId {
+    if not bc.v.precheck and ck.v.prechecking == 0 { return Ok(None) }
+    // `SV.Binding.Def.Roles`: the item names, innermost last, down to the root `SV`.
+    var items = List(ast.Sym).init(ck.alloc)
+    defer items.deinit()
+    var root = a
+    while ck.ast.get(root) is Some(n) and n.kind is Kind.Field(f) {
+        items.push(f.name)?
+        root = f.base
+    }
+    if items.len() == 0 { return Ok(None) }
+    let first = ck.ds.len()
+    let base = type_path_opt(ck, bc, root)?
+    diagnostics.drop_precheck_errors(&mut ck.ds, first)
+    let Some(b) = base else { return Ok(None) }
+    if not (ck.ts.kind(b) is Ty.Param(_)) or not precheck_opaque(ck, bc, b) { return Ok(None) }
+    var t = b
+    var name = List(u8).init(ck.alloc)
+    defer name.deinit()
+    var k = items.len()
+    while k > 0 {
+        k = k -% 1
+        name.clear()
+        name.extend_from_slice(ck.ast.names.get(items[k]))?
+        t = tpath.item_param(ck, t, name.as_slice())?
+    }
+    Ok(Some(t))
+}
+
+/// The type of a name a pattern or a `for` binds in a part of the pre-check's opaque value of type `t`
+/// (`precheck_opaque`, decision precheck-opaque-patterns): a linear opaque item `T.{part}` of a linear type parameter `T`, so it must be
+/// consumed as `T` must; a free unknown inside a free or borrowed value.
+pub fn opaque_part(ck: &mut Checker, t: TypeId) Abort!TypeId {
+    if ck.ts.kind(t) is Ty.Param(_) and types.is_linear(&mut ck.ts, t)? {
+        return tpath.item_param(ck, t, "{part}")
+    }
+    Ok(types.ANY_FREE)
+}
+
+/// `opaque_op` reading (or consuming) the one operand `h`.
+pub fn opaque_of(ck: &mut Checker, span: Span, h: ExprId) Abort!ExprId {
+    let one: [_]ExprId = [h]
+    let none: [_]ExprId = []
+    opaque_op(ck, span, one[0..1], &none, None)
+}
+
+/// `opaque_op` consuming the one operand `h`, a place too: a conversion takes its operand by value (`x as i128`,
+/// `u128.try_from(x)`, `@bit_cast(*u8, p)`).
+pub fn opaque_conversion(ck: &mut Checker, span: Span, h: ExprId) Abort!ExprId {
+    let one: [_]ExprId = [h]
+    let none: [_]ExprId = []
+    opaque_op(ck, span, &none, one[0..1], None)
 }
 
 /// An argument of an opaque pre-check operation: checked with no expected
@@ -2020,6 +2104,9 @@ pub fn comptime_arg_value(
     let is_bytes = literal_bytes(ck, h, &mut tmp)?
     tmp.deinit()
     if is_bytes { return Ok(h) }
+    // A comptime parameter of the generic pre-check has no value yet (`prefetch_at(p, at, write, locality)`): the
+    // call is unknown, without a hidden error that would skip the function's linearity check; the instance checks it.
+    if bc.v.precheck { return expr.err_expr(&mut ck.hir, hspan(ck, h)) }
     var b = List(u8).init(ck.alloc)
     errdefer b.deinit()
     put(&mut b, "the ")?
