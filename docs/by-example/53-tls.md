@@ -49,8 +49,7 @@ pub fn main(env: Env) !void {
     defer server.close()
     server.write_all("HTTP/1.0 400 Bad Request\r\n\r\n")?
 
-    let cfg = tls.ClientConfig.default(env.allocator())?  // system roots, TLS 1.3, no way to skip checks
-    defer cfg.deinit()
+    defer let cfg = tls.ClientConfig.default(env.allocator())?  // system roots, TLS 1.3, no way to skip checks
     match cfg.connect(TcpStream, tcp, "localhost") {  // the stream is consumed
         Ok(conn) => conn.close(),
         Err(e) => out.println("{}", e)?,  // names the host and what to do about it

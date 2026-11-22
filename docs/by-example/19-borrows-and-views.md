@@ -40,8 +40,7 @@ pub fn main(env: Env) !void {
     for w in Words.of(text) { best = longest(best, w) }
     out.println("longest word: {}", best)?
 
-    var xs = List(u32).init(env.allocator())
-    defer xs.deinit()
+    defer var xs = List(u32).init(env.allocator())
     xs.push(1)?
     xs.push(2)?
     let first = xs.first()  // a shared borrow ...

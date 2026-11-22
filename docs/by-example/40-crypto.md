@@ -43,27 +43,22 @@ pub fn main(env: Env) !void {
     out.println("a die roll is below 6: {}", roll < 6)?
 
     // `Secret(32)` is key material: linear, wiped when released, and never printed.
-    var key = secret.Secret(32).random(rng)?
-    defer key.deinit()
-    let backup = key.duplicate()  // copying a key is explicit
-    defer backup.deinit()
+    defer var key = secret.Secret(32).random(rng)?
+    defer let backup = key.duplicate()  // copying a key is explicit
     out.println("copies are equal: {}", key.eq(&backup))?  // compared in constant time
 
     // AES-256-GCM seals a message and appends a tag; `open` checks the tag before it releases anything.
     // A sealer numbers the messages, so a nonce is never reused.
-    let gcm = aead.Key(aead.Algo.Aes256Gcm).from(&key)?
-    defer gcm.deinit()
+    defer let gcm = aead.Key(aead.Algo.Aes256Gcm).from(&key)?
     var sealer = gcm.sealer([0u8] ** 4)
     var opener = gcm.opener([0u8] ** 4)
     let header = "v1"  // authenticated, but not encrypted
     let message = "attack at dawn"
-    var sealed = List(u8).from_slice(env.allocator(), message)?
-    defer sealed.deinit()
+    defer var sealed = List(u8).from_slice(env.allocator(), message)?
     sealer.seal(&gcm, header, &mut sealed)?
     out.println("ciphertext differs: {}", not ct.eq(sealed.as_slice(), message))?
 
-    var flipped = List(u8).from_slice(env.allocator(), &sealed)?
-    defer flipped.deinit()
+    defer var flipped = List(u8).from_slice(env.allocator(), &sealed)?
     if flipped.as_mut_slice().get_mut(0) is Some(first) { *first = *first ^ 1 }  // a flipped bit
     match opener.open(&gcm, header, &mut flipped) {
         Ok(_) => out.println("tampering went unnoticed")?,
@@ -75,12 +70,9 @@ pub fn main(env: Env) !void {
     out.println("opened: {}", sealed.as_slice())?
 
     // RSA signs with the private key and verifies with the public one (aws-lc does the arithmetic).
-    let signer = rsa.RsaPrivateKey.generate(rsa.RsaBits.B2048)?  // or `PrivateKey.from_pem(text)`
-    defer signer.deinit()
-    let verifier = signer.public()  // or `PublicKey.from_spki_pem(text)` for a key you were given
-    defer verifier.deinit()
-    var sig = List(u8).init(env.allocator())
-    defer sig.deinit()
+    defer let signer = rsa.RsaPrivateKey.generate(rsa.RsaBits.B2048)?  // or `PrivateKey.from_pem(text)`
+    defer let verifier = signer.public()  // or `PublicKey.from_spki_pem(text)` for a key you were given
+    defer var sig = List(u8).init(env.allocator())
     signer.sign(rsa.RsaSig.PssSha256, "release 1.2", &mut sig)?
     verifier.verify(rsa.RsaSig.PssSha256, "release 1.2", &sig)?
     out.println("signature verifies")?
@@ -92,17 +84,14 @@ pub fn main(env: Env) !void {
 
     // Encrypt with the public key, decrypt with the private one. OAEP fits at most (key bytes - 66) bytes, so
     // encrypt a symmetric key, not a document.
-    var boxed = List(u8).init(env.allocator())
-    defer boxed.deinit()
+    defer var boxed = List(u8).init(env.allocator())
     pke.encrypt_oaep(&verifier, HashAlgo.Sha256, "sixteen byte key", "", &mut boxed)?
-    var opened = List(u8).init(env.allocator())
-    defer opened.deinit()
+    defer var opened = List(u8).init(env.allocator())
     pke.decrypt_oaep(&signer, HashAlgo.Sha256, &boxed, "", &mut opened)?
     out.println("decrypted: {}", opened.as_slice())?
 
     // A key you were given arrives as PEM text, here a `\\` multiline string.
-    let given = PublicKey.from_spki_pem(PUBLIC_PEM)?
-    defer given.deinit()
+    defer let given = PublicKey.from_spki_pem(PUBLIC_PEM)?
     out.println("given key bits: {}", given.bits())?
     Ok()
 }
@@ -129,7 +118,7 @@ given key bits: 1024
 - `open` checks the tag before it releases anything, and wipes the output on failure: `CryptoError.BadTag`
   means the message or header was changed.
 - Compare tags and tokens with `ct.eq`, never `==`: it takes the same time wherever the bytes differ.
-- Every cipher and key is linear: `deinit()` it, or write `defer x.deinit()`.
+- Every cipher and key is linear: `deinit()` it, or bind it with `defer let x = ..`.
 - RSA: sign with `RsaSig.PssSha256` (or `Pkcs1Sha256` where a format says RS256), verify with the same scheme, which
   returns `Err(CryptoError.BadSignature)` rather than a `bool` that is easy to ignore.  Encrypt with `pke.encrypt_oaep`;
   `pke.legacy_pkcs1_encrypt` is for legacy protocols only.  A key you were given comes from `PublicKey.from_spki_pem`

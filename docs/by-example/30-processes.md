@@ -32,8 +32,7 @@ pub fn main(env: Env) !void {
         .Signaled(sig) => out.println("the child was killed by signal {}", sig)?,
     }
     let script: [3][]u8 = ["/bin/sh", "-c", "echo captured; echo oops >&2"]
-    let got = env.spawner().output(env.allocator(), &process.Command.new(&script))?  // runs it, capturing both streams
-    defer got.deinit()
+    defer let got = env.spawner().output(env.allocator(), &process.Command.new(&script))?  // runs it, capturing both streams
     out.print("stdout: {}stderr: {}", got.stdout.as_slice(), got.stderr.as_slice())?
     out.println("success: {}", got.status.success())?
     let d = Duration.from_millis(1500)

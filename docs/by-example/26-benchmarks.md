@@ -18,8 +18,7 @@ fn sum(xs: []u64) u64 {
 test "sum" { testing.expect_eq(6, sum(&[1u64, 2, 3]))? }
 
 bench "sum 1000" (alloc: Allocator) {
-    var xs = List(u64).init(alloc)  // setup: runs once, not timed
-    defer xs.deinit()
+    defer var xs = List(u64).init(alloc)  // setup: runs once, not timed
     for i in 0u64..1000 { xs.push(i)? }
     measure { _ = bench.keep(sum(&xs)) }  // timed; `keep` stops the optimizer deleting the work
 }

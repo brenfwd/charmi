@@ -37,10 +37,8 @@ const Link = pipe.Stack(
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    var client = Link.init(env.allocator())
-    defer client.deinit()
-    var server = Link.init(env.allocator())
-    defer server.deinit()
+    defer var client = Link.init(env.allocator())
+    defer var server = Link.init(env.allocator())
 
     client.write(Login, &Login { name: "ada" })?  // encode, frame, append to the output
     client.write(Chat, &Chat { text: "hello" })?

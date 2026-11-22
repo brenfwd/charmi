@@ -52,8 +52,7 @@ pub fn main(env: Env) !void {
     let other = UserId.from(8)
     out.println("ids equal: {}, raw {}", id == other, other.raw())?
 
-    var names = Map(UserId, []u8).init(env.allocator())  // distinct types hash and compare
-    defer names.deinit()
+    defer var names = Map(UserId, []u8).init(env.allocator())  // distinct types hash and compare
     _ = names.insert(id, "ada")?
     if names.get(&id) is Some(name) { out.println("user {}: {}", id.raw(), *name)? }
 
