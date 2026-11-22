@@ -10,7 +10,7 @@ const PRIMES: [_]u32 = [2, 3, 5, 7, 11]  // `[_]`: the literal gives the length 
 
 fn sum(xs: []u32) u32 {  // a slice: a view of some elements
     var t: u32 = 0
-    for x in xs { t = t +% x }
+    for x in xs { t +%= x }
     t
 }
 
