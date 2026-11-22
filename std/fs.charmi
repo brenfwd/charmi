@@ -44,6 +44,45 @@ pub const Fs = @sync(true) pub(package) destructure linear struct {
         os.ctx(void, os.path_call(2, path), Op.CreateDir, path)
     }
 
+    /// Makes the directory `path` and every missing parent, like `mkdir -p`; an existing directory is
+    /// success.  A path that exists as a file is `AlreadyExists` naming it.  Each new directory is
+    /// 0o777 before the umask.
+    ///
+    ///     fs.create_dir_all("/var/lib/app/cache")?
+    pub fn create_dir_all(self: &Self, path: []u8) IoError!void {
+        var end = path.len
+        while end > 1 and path[end -% 1] == b'/' { end = end -% 1 }
+        var i: usize = 1
+        while i < end {
+            if path[i] == b'/' and path[i -% 1] != b'/' {
+                self.ensure_dir(path.slice(0, i) ?? "")?
+            }
+            i = i +% 1
+        }
+        self.ensure_dir(path.slice(0, end) ?? path)
+    }
+
+    // `create_dir`, except that a directory already there is success; anything else there is the
+    // `AlreadyExists` error.
+    fn ensure_dir(self: &Self, dir: []u8) IoError!void {
+        match self.create_dir(dir) {
+            Ok(_) => Ok(),
+            Err(e) => {
+                if e.is(.AlreadyExists) and self.stat(dir)?.kind().is(FileKind.Dir) { return Ok() }
+                Err(e)
+            },
+        }
+    }
+
+    /// Sets the permission bits of `path` (`chmod`; `mode` is `0o7777` at most, e.g. `0o600`),
+    /// following symlinks.  A target without permission bits (WASI, Windows) gives `Os(ENOSYS)`.
+    /// To make a file private from the start, create it with `OpenOptions.mode` instead.
+    ///
+    ///     fs.set_permissions("key.pem", 0o600)?
+    pub fn set_permissions(self: &Self, path: []u8, mode: u32) IoError!void {
+        os.ctx(void, os.chmod_path(path, mode), Op.SetPermissions, path)
+    }
+
     /// Removes the empty directory `path`.
     pub fn remove_dir(self: &Self, path: []u8) IoError!void {
         os.ctx(void, os.path_call(0, path), Op.RemoveDir, path)
@@ -167,7 +206,15 @@ fn metadata_of(sb: []u8) Metadata {
 }
 
 /// How `File.open_with` opens a file.  `new()` asks for nothing: set the
-/// fields wanted.  An impossible combination (no access, `truncate`,
+/// fields wanted.  `mode` is the permission bits of a file `create` / `create_new` makes (default
+/// 0o666 before the umask; 0o600 for a secret):
+///
+///     var o = OpenOptions.new()
+///     o.write = true
+///     o.create_new = true
+///     o.mode = 0o600
+///     var f = File.open_with(&fs, "token", o)?
+///  An impossible combination (no access, `truncate`,
 /// `create` or `create_new` without `write` / `append`) is an error of
 /// kind `InvalidInput` before any system call.
 pub const OpenOptions = struct {
@@ -615,4 +662,63 @@ test "exists" {
     let missing = fs.exists("/no/such/charmi/path")
     retire_fs(fs)
     testing.expect(root and not missing)?
+}
+
+// Scratch paths in the working directory, one per test (tests run in parallel); each test removes what it made.
+const SCRATCH_ALL = "charmi-fs-all-test"
+
+test "create_dir_all makes parents, accepts an existing directory and a trailing slash" {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let _ = fs.remove_dir("charmi-fs-all-test/a/b")
+    let _ = fs.remove_dir("charmi-fs-all-test/a")
+    let _ = fs.remove_dir(SCRATCH_ALL)
+    fs.create_dir_all("charmi-fs-all-test/a/b/")?
+    fs.create_dir_all("charmi-fs-all-test/a/b")?
+    let made = fs.stat("charmi-fs-all-test/a/b")?.kind().is(FileKind.Dir)
+    fs.remove_dir("charmi-fs-all-test/a/b")?
+    fs.remove_dir("charmi-fs-all-test/a")?
+    fs.remove_dir(SCRATCH_ALL)?
+    retire_fs(fs)
+    testing.expect(made)?
+}
+
+test "create_dir_all through a file is AlreadyExists" {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let _ = fs.remove_file("charmi-fs-all-file")
+    fs.write_file("charmi-fs-all-file", "x")?
+    let same = match fs.create_dir_all("charmi-fs-all-file") {
+        Ok(_) => false,
+        Err(e) => e.is(.AlreadyExists),
+    }
+    let below = fs.create_dir_all("charmi-fs-all-file/sub").is_err()
+    fs.remove_file("charmi-fs-all-file")?
+    retire_fs(fs)
+    testing.expect(same and below)?
+}
+
+test "set_permissions and OpenOptions.mode" {
+    let fs = make_fs()
+    errdefer retire_fs(fs)
+    let path = "charmi-fs-mode-test"
+    let _ = fs.remove_file(path)
+    var o = OpenOptions.new()
+    o.write = true
+    o.create_new = true
+    o.mode = 0o600
+    let f = File.open_with(&fs, path, o)?
+    f.close()?
+    let created = fs.stat(path)?.mode()
+    fs.set_permissions(path, 0o640)?
+    let changed = fs.stat(path)?.mode()
+    fs.remove_file(path)?
+    let missing = match fs.set_permissions(path, 0o600) {
+        Ok(_) => false,
+        Err(e) => e.is(.NotFound) and e.target() is Some(_),
+    }
+    retire_fs(fs)
+    testing.expect(created & 0o177 == 0)?
+    testing.expect(changed == 0o640)?
+    testing.expect(missing)?
 }

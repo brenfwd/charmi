@@ -162,20 +162,24 @@ fn write_fraction(
     unit: []u8,
 ) io.IoError!void {
     w.print("{}", whole)?
-    if frac > 0 {
-        var buf: [9]u8 = [b'0'] ** 9
-        var f = frac
-        var i = digits
-        while i > 0 {
-            i = i -% 1
-            buf[i as usize] = b'0' +% (f % 10).truncate(u8)
-            f = f / 10
-        }
-        var end = digits as usize
-        while end > 0 and buf[end -% 1] == b'0' { end = end -% 1 }
-        w.print(".{}", buf.slice(0, end) ?? "")?
-    }
+    write_fraction_digits(w, frac, digits)?
     w.print("{}", unit)
+}
+
+// `.` and the `digits`-digit fraction `frac` without its trailing zeros; nothing when it is 0.
+fn write_fraction_digits(w: dyn io.Writer, frac: u32, comptime digits: u32) io.IoError!void {
+    if frac == 0 { return Ok() }
+    var buf: [9]u8 = [b'0'] ** 9
+    var f = frac
+    var i = digits
+    while i > 0 {
+        i = i -% 1
+        buf[i as usize] = b'0' +% (f % 10).truncate(u8)
+        f = f / 10
+    }
+    var end = digits as usize
+    while end > 0 and buf[end -% 1] == b'0' { end = end -% 1 }
+    w.print(".{}", buf.slice(0, end) ?? "")
 }
 
 // The nanoseconds of a duration text (`1h30m`); None when it is not one.  A sum past `u128`
@@ -257,6 +261,11 @@ pub const SystemTime = struct {
     secs: i64,
     nanos: Nanos,
 
+    /// Whole seconds since 1970-01-01T00:00:00Z (negative before it); `subsec_nanos` is the rest.
+    pub fn unix_secs(self: &Self) i64 { self.secs }
+
+    pub fn subsec_nanos(self: &Self) u32 { self.nanos }
+
     /// The time since 1970-01-01T00:00:00Z; None before it.
     pub fn since_epoch(self: &Self) ?Duration {
         let s = u64.try_from(self.secs)?
@@ -281,6 +290,149 @@ pub const SystemTime = struct {
         }
         None
     }
+
+    /// Reads an RFC 3339 timestamp: `2026-11-22T10:30:00Z`, with an optional fraction (`.25`; digits past
+    /// nanoseconds are dropped) and `Z` or an offset (`+01:00`) for the zone; `T`, `t` or a space may
+    /// separate date and time.  None for anything else: a wrong shape, a date that does not exist (Feb 30),
+    /// a leap second, a year outside 0000-9999.  `{}` writes the UTC form back.
+    ///
+    ///     let at = SystemTime.parse_rfc3339("2026-11-22T10:30:00-08:00") ?? UNIX_EPOCH
+    pub fn parse_rfc3339(text: []u8) ?SystemTime {
+        if text.len < 20 { return None }
+        let year = digits_at(text, 0, 4)?
+        let month = digits_at(text, 5, 2)?
+        let day = digits_at(text, 8, 2)?
+        let hour = digits_at(text, 11, 2)?
+        let minute = digits_at(text, 14, 2)?
+        let second = digits_at(text, 17, 2)?
+        let seps_ok = text[4] == b'-' and text[7] == b'-' and text[13] == b':' and text[16] == b':'
+        let t = text[10]
+        if not seps_ok or not (t == b'T' or t == b't' or t == b' ') { return None }
+        if month < 1 or month > 12 or day < 1 or day > days_in_month(year, month) { return None }
+        if hour > 23 or minute > 59 or second > 59 { return None }
+        var i: usize = 19
+        var nanos: u32 = 0
+        if text[i] == b'.' {
+            i = i +% 1
+            let start = i
+            var scale: u32 = 100_000_000
+            while i < text.len and is_digit(text[i]) {
+                nanos = nanos +% (text[i] -% b'0') as u32 *% scale
+                scale = scale / 10
+                i = i +% 1
+            }
+            if i == start { return None }
+        }
+        let zone = text.slice(i, text.len) ?? return None
+        var offset: i64 = 0
+        if zone.len == 1 and (zone[0] == b'Z' or zone[0] == b'z') {
+            offset = 0
+        } else if zone.len == 6 and (zone[0] == b'+' or zone[0] == b'-') and zone[3] == b':' {
+            let oh = digits_at(zone, 1, 2)?
+            let om = digits_at(zone, 4, 2)?
+            if oh > 23 or om > 59 { return None }
+            offset = (oh *% 3600 +% om *% 60) as i64
+            if zone[0] == b'-' { offset = 0 - offset }
+        } else {
+            return None
+        }
+        // Every field is range checked above, so these wrapping operations do not wrap.
+        let clock = (hour *% 3600 +% minute *% 60 +% second) as i64
+        let local = days_from_civil(year, month, day) *% 86400 +% clock
+        SystemTime.from_parts(local -% offset, nanos)
+    }
+
+    /// `{}`: the time as RFC 3339 in UTC, `2026-11-22T10:30:00Z`, with the fraction that is there
+    /// (`...00.25Z`).  Only years 0000-9999 have this form: another time is `Os(EINVAL)`.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        if self.secs < MIN_RFC3339_SECS or self.secs > MAX_RFC3339_SECS {
+            return Err(io.IoError.Os(sys.EINVAL))
+        }
+        let since_year_0 = self.secs + 62167219200
+        let days = since_year_0 / 86400
+        let rest = (since_year_0 % 86400).truncate(u32)
+        let (year, month, day) = civil_from_days(days)
+        write_padded(w, year, 4)?
+        w.print("-")?
+        write_padded(w, month, 2)?
+        w.print("-")?
+        write_padded(w, day, 2)?
+        w.print("T")?
+        write_padded(w, rest / 3600, 2)?
+        w.print(":")?
+        write_padded(w, rest / 60 % 60, 2)?
+        w.print(":")?
+        write_padded(w, rest % 60, 2)?
+        write_fraction_digits(w, self.nanos, 9)?
+        w.print("Z")
+    }
+}
+
+// -- RFC 3339 calendar arithmetic (proleptic Gregorian, years 0000-9999) --
+
+const MIN_RFC3339_SECS: i64 = 0 - 62167219200
+const MAX_RFC3339_SECS: i64 = 253402300799
+
+// The `n`-digit decimal number at `at` in `t`; None if short or not all digits.
+fn digits_at(t: []u8, at: usize, n: usize) ?u32 {
+    let part = t.slice(at, at +% n)?
+    var v: u32 = 0
+    for c in part {
+        if not is_digit(c) { return None }
+        v = v *% 10 +% (c -% b'0') as u32
+    }
+    Some(v)
+}
+
+// `v` in at least `width` digits, zero padded.
+fn write_padded(w: dyn io.Writer, v: u32, width: u32) io.IoError!void {
+    var buf: [10]u8 = [b'0'] ** 10
+    var n = v
+    var i: usize = 10
+    while i > 0 and (n > 0 or 10 -% i < width as usize) {
+        i = i -% 1
+        buf[i] = b'0' +% (n % 10).truncate(u8)
+        n = n / 10
+    }
+    w.print("{}", buf.slice(i, 10) ?? "")
+}
+
+fn is_leap(year: u32) bool { year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) }
+
+fn days_in_month(year: u32, month: u32) u32 {
+    match month {
+        2 => if is_leap(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+// Days since 1970-01-01 of a valid date in years 0000-9999.
+fn days_from_civil(year: u32, month: u32, day: u32) i64 {
+    // The year starts in March, so the leap day ends it.
+    // `year` is at most 9999 and `month`, `day` are valid, so none of this wraps.
+    let y: i64 = (if month <= 2 { year +% 399 } else { year +% 400 }) as i64
+    let era = y / 400
+    let yoe = y % 400
+    let shifted = if month > 2 { month -% 3 } else { month +% 9 }
+    let doy = ((153 *% shifted +% 2) / 5 +% day -% 1) as i64
+    let doe = yoe *% 365 +% yoe / 4 -% yoe / 100 +% doy
+    era *% 146097 +% doe -% 719468 -% 146097
+}
+
+// (year, month, day) of the day `days` after 0000-01-01 (0 <= days <= 3652058).
+fn civil_from_days(days: i64) (u32, u32, u32) {
+    // Counted from 0000-03-01, and a whole era later so that it is not negative.
+    let z = days +% 146097 -% 60
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100)
+    let mp = (5 *% doy +% 2) / 153
+    let day = (doy -% (153 *% mp +% 2) / 5 +% 1).truncate(u32)
+    let month = (if mp < 10 { mp +% 3 } else { mp -% 9 }).truncate(u32)
+    let year = (yoe +% era *% 400 -% 400 +% (if month <= 2 { 1 } else { 0 })).truncate(u32)
+    (year, month, day)
 }
 
 /// 1970-01-01T00:00:00Z.
@@ -578,6 +730,63 @@ fn shows(alloc: Allocator, d: Duration, want: []u8) bool {
         },
         Err(_) => false,
     }
+}
+
+fn round_trips(alloc: Allocator, text: []u8, secs: i64, nanos: u32) bool {
+    let parsed = SystemTime.parse_rfc3339(text) ?? return false
+    let made = match fmt("{}", parsed).to_string(alloc) {
+        Ok(s) => s,
+        Err(_) => return false,
+    }
+    let same = made.as_bytes() == text
+    made.deinit()
+    same and parsed.secs == secs and parsed.nanos == nanos
+}
+
+test "SystemTime RFC 3339: format and parse" (alloc: Allocator) {
+    testing.expect(round_trips(alloc, "1970-01-01T00:00:00Z", 0, 0))?
+    testing.expect(round_trips(alloc, "2026-11-22T10:30:00Z", 1795343400, 0))?
+    testing.expect(round_trips(alloc, "2000-02-29T23:59:59.25Z", 951868799, 250000000))?
+    testing.expect(round_trips(alloc, "0000-01-01T00:00:00Z", 0 - 62167219200, 0))?
+    testing.expect(round_trips(alloc, "9999-12-31T23:59:59.000000001Z", 253402300799, 1))?
+    testing.expect(round_trips(alloc, "1969-12-31T23:59:59Z", 0 - 1, 0))?
+    // zones, separators and long fractions normalise to UTC
+    let west = SystemTime.parse_rfc3339("2026-11-22T02:30:00-08:00") ?? UNIX_EPOCH
+    testing.expect_eq(1795343400, west.secs)?
+    let east = SystemTime.parse_rfc3339("2026-11-22t11:30:00.1234567891+01:00") ?? UNIX_EPOCH
+    testing.expect(east.secs == 1795343400 and east.nanos == 123456789)?
+    testing.expect(
+        (SystemTime.parse_rfc3339("2026-11-22 10:30:00z") ?? UNIX_EPOCH).secs == 1795343400,
+    )?
+}
+
+test "SystemTime.parse_rfc3339 rejects what is not a timestamp" (alloc: Allocator) {
+    let bad: [12][]u8 = [
+        "",
+        "2026-11-22",
+        "2026-11-22T10:30:00",
+        "2026-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-11-22T24:00:00Z",
+        "2026-11-22T10:30:60Z",
+        "2026-11-22T10:30:00.Z",
+        "2026-11-22T10:30:00+0100",
+        "2026-11-22T10:30:00Zx",
+        "2026/11/22T10:30:00Z",
+        "2026-11-22T10:30:00+24:00",
+    ]
+    for t in bad {
+        testing.expect(SystemTime.parse_rfc3339(t).is_none())?
+    }
+    let far = SystemTime.from_parts(253402300800, 0) ?? UNIX_EPOCH
+    let shown = match fmt("{}", far).to_string(alloc) {
+        Ok(s) => {
+            s.deinit()
+            true
+        },
+        Err(_) => false,
+    }
+    testing.expect(not shown)?
 }
 
 test "Duration.parse reads unit sums and format writes them back" (alloc: Allocator) {
