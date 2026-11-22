@@ -201,7 +201,8 @@ class ReviewFindingsTest(unittest.TestCase):
 
     def test_no_generated_deinit_beside_a_fallible_release(self):
         self.assertEqual(self.titles_at("const F", 6), [])
-        self.assertEqual(self.titles_at("let f = F"), ["Add `defer f.close()`"])
+        # a fallible close is not deferred (T076: a defer must not drop an error): no "Add `defer f.close()`" either
+        self.assertEqual(self.titles_at("let f = F"), [])
 
     def test_deinit_only_and_after_the_comment(self):
         pos = offset_to_pos(REVIEW_PROGRAM, REVIEW_PROGRAM.index("let t = T"))

@@ -13,7 +13,8 @@ import os
 import random
 import unittest
 
-from tests.lsp.lsp_client import Doc, LspClient, Shared, charmc_check, find, offset_to_pos, uri_for
+from tests.lsp.lsp_client import (FMT_CODES, Doc, LspClient, Shared, charmc_check, compiler_diagnostics, find,
+                                  offset_to_pos, uri_for)
 
 PROGRAM = """\
 import std.meta
@@ -197,10 +198,11 @@ class MacroIndexTest(unittest.TestCase):
                     text = f.read()
                 real = os.path.realpath(path)
                 want = sorted((code, line) for (p, line, _col, sev, code, _m) in charmc_check(path)
-                              if os.path.realpath(os.path.join(ROOT, p)) == real and sev in ("error", "warning"))
+                              if os.path.realpath(os.path.join(ROOT, p)) == real and sev in ("error", "warning")
+                              and code not in FMT_CODES)
                 diags = self.c.open(file_uri(path), text)
                 self.c.notify("textDocument/didClose", {"textDocument": {"uri": file_uri(path)}})
-                got = sorted((d.get("code"), d["range"]["start"]["line"] + 1) for d in diags)
+                got = sorted((d.get("code"), d["range"]["start"]["line"] + 1) for d in compiler_diagnostics(diags))
                 self.assertEqual(got, want)
 
     def test_index_survives_mutated_macro_files(self):

@@ -281,8 +281,8 @@ class FmtPluginsLspTest(unittest.TestCase):
 
     def test_without_plugins_nothing(self) -> None:
         self.manifest("")
+        # no plugin findings; the built-in rules, on in every package, still run and cache theirs
         self.assertEqual(plugin_diags(self.open(self.server())), [])
-        self.assertEqual(self.entries(), [])
 
 
 if __name__ == "__main__":

@@ -17,8 +17,8 @@ import time
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import (Doc, LspClient, ResponseError, Shared, charmc_check, frame,
-                                  offset_to_pos, pos_to_offset, uri_for)
+from tests.lsp.lsp_client import (FMT_CODES, Doc, LspClient, ResponseError, Shared, charmc_check,
+                                  compiler_diagnostics, frame, offset_to_pos, pos_to_offset, uri_for)
 from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -238,7 +238,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
         # `path:line:col: ` message prefix naming its primary span.
         real = os.path.realpath(path)
         got = []
-        for x in d.diagnostics:
+        for x in compiler_diagnostics(d.diagnostics):
             m = re.match(r"(.+?):(\d+):(\d+): ", x.get("message", ""))
             if m and os.path.exists(m.group(1)):
                 got.append((os.path.realpath(m.group(1)), x.get("code"), int(m.group(2)), int(m.group(3))))
@@ -252,7 +252,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
         entry = is_entry_module(path)
         want = sorted((os.path.realpath(os.path.join(ROOT, p)), code, line, col)
                       for (p, line, col, sev, code, _msg) in charmc_check(path)
-                      if sev in ("error", "warning") and (entry or code != "T013"))
+                      if sev in ("error", "warning") and (entry or code != "T013") and code not in FMT_CODES)
         results.append((got, want))
     except Exception as exc:
         results.append(exc)

@@ -416,3 +416,15 @@ def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> lis
         if m:
             out.append((m.group(1), int(m.group(2)), int(m.group(3)), m.group(4), m.group(5), m.group(6)))
     return out
+
+
+# The server's fmt findings (plugin and built-in rules), and the codes `charmc check` gives the same findings.
+# The check lints only an error-free program of the package around its working directory, the server every package
+# file it opens, so a comparison of the compiler's own diagnostics leaves both out.
+FMT_SOURCE = "charmi-fmt"
+FMT_CODES = ("W009", "D030")
+
+
+def compiler_diagnostics(diags: list) -> list:
+    """The published diagnostics `diags` without the server's fmt findings."""
+    return [d for d in diags if d.get("source") != FMT_SOURCE]

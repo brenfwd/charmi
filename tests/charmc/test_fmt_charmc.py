@@ -174,8 +174,8 @@ class CliTests(Tmp):
         self.assertTrue(r.stderr.startswith("error: `-` (stdin) cannot be combined with other paths\n\nusage:"))
         for flag, msg in ((["--stdlib", "x"], "`--stdlib` is not a `fmt` option: the formatter never resolves imports"),
                           (["-I", "x"], "`-I` is not a `fmt` option: the formatter never resolves imports"),
-                          (["-O2"], "`-O2` is not a `fmt` option (only --check, --rule and --error-format)"),
-                          (["--emit-llvm"], "`--emit-llvm` is not a `fmt` option (only --check, --rule and --error-format)"),
+                          (["-O2"], "`-O2` is not a `fmt` option (only --check, --fix, --list, --rule and --error-format)"),
+                          (["--emit-llvm"], "`--emit-llvm` is not a `fmt` option (only --check, --fix, --list, --rule and --error-format)"),
                           (["--error-format=json"], "unknown --error-format `json` (expected human or short)")):
             r = run(flag + ["a.charmi"], self.dir)
             self.assertEqual(r.returncode, 2, flag)

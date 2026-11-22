@@ -304,7 +304,7 @@ COMPILER = common.pick_compiler(ROOT)[0]
 @unittest.skipUnless(COMPILER, "no compiler for the language server")
 class LanguageServerTests(PyTestCase):
     MAIN = 'import util\n\npub fn main(env: Env) !void {\n    defer env.finish()\n    let s = "é\U0001f600"; let ok = util.is_integer(4)\n}\n'
-    UTIL = "pub fn is_integer(n: i32) bool {\n    return n > 0\n}\n\npub fn twice(n: i32) bool {\n    return is_integer(n)\n}\n"
+    UTIL = "pub fn is_integer(n: i32) bool {\n    n > 0\n}\n\npub fn twice(n: i32) bool {\n    is_integer(n)\n}\n"
     LEAK = ("const Buf = linear struct {\n    n: u32,\n    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n}\n\n"
             "pub fn early(stop: bool) u32 {\n    let b = Buf { n: 1 }\n    if stop { return 0 }\n    b.deinit()\n    1\n}\n")
 
@@ -361,10 +361,10 @@ class LanguageServerTests(PyTestCase):
 
     def test_check_reports_an_injected_type_error(self):
         main, util = self.package()
-        code, text = self.run_py(f'sub("{util}", "return n > 0", "return n")', check=True)
+        code, text = self.run_py(f'sub("{util}", "n > 0", "n")', check=True)
         self.assertEqual(code, 1, text)
         self.assertIn("util.charmi:2 T001", text)
-        self.assertEqual(self.run_py(f'sub("{util}", "return n", "return n > 0")', check=True)[0], 0)
+        self.assertEqual(self.run_py(f'sub("{util}", "    n\\n", "    n > 0\\n")', check=True)[0], 0)
 
 
 if __name__ == "__main__":
