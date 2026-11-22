@@ -17,6 +17,7 @@ import borrow_fn.add_hold
 import borrow_fn.behind_holder
 import borrow_fn.block_of
 import borrow_fn.collect_loans
+import borrow_fn.contents_loan
 import borrow_fn.entry_holds
 import borrow_fn.held
 import borrow_fn.hholder
@@ -173,6 +174,7 @@ pub fn holds_in(k: &Fc, c: &Cir, b: cir.BlockId, out: &mut List(u64)) Abort!void
         }
     }
     join_holds(entry.as_slice(), live, out)?
+    keep_borrowed_holders(k, b, entry.as_slice(), live, out)?
     entry.deinit()
     out.sort_unstable()
     var w: usize = 0
@@ -199,6 +201,50 @@ fn join_holds(st: []u64, live: []u32, out: &mut List(u64)) Abort!void {
     for x in st {
         let l = hholder(x)
         if is_outside(l) or shas(live, l.raw()) { out.push(x)? }
+    }
+    Ok()
+}
+
+/// A dead local's holds are dropped at a join, but not while a pair `join_holds`
+/// kept holds a loan on its memory (`hr = if f { &h1 } else { &h2 }`, `h1`
+/// dead): what that memory holds is read through the loan (`loan_contents`).
+/// Adds those locals' pairs from `b`'s predecessors and `entry` to `out`
+/// (unsorted), transitively.
+fn keep_borrowed_holders(
+    k: &Fc,
+    b: cir.BlockId,
+    entry: []u64,
+    live: []u32,
+    out: &mut List(u64),
+) Abort!void {
+    var kept = List(u32).init(k.alloc)
+    defer kept.deinit()
+    var i: usize = 0
+    while i < out.len() {
+        let x = *(out.get(i) ?? break)
+        i = i +% 1
+        let l = loan(k, hloan(x))?
+        if l.external() { continue }
+        let local = l.place.local.raw()
+        if shas(live, local) or shas(kept.as_slice(), local) { continue }
+        sadd(&mut kept, local)?
+        let hd = holder(l.place.local)
+        for p in preds_of(k, b) {
+            if outs_of(k, p) is Some(st) { push_pairs_of(st, hd, out)? }
+        }
+        push_pairs_of(entry, hd, out)?
+    }
+    Ok()
+}
+
+/// Appends the pairs of `st` (sorted) whose holder is `hd` to `out`.
+fn push_pairs_of(st: []u64, hd: Holder, out: &mut List(u64)) Abort!void {
+    var i = lower64(st, hkey(hd, LoanId.from(0)))
+    while i < st.len {
+        let x = *(st.get(i) ?? break)
+        if hholder(x) != hd { break }
+        oom(out.push(x))?
+        i = i +% 1
     }
     Ok()
 }
@@ -455,6 +501,32 @@ fn untrack_operand(
 }
 
 fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: bool) Abort!void {
+    untrack_place_in(k, c, ts, h, p, any, Untrack.Read)
+}
+
+/// What of a place's parameters `untrack_place_in` untracks.
+const Untrack = enum {
+    /// The value read from the place: the whole borrow, or only the contents
+    /// for a read behind a pointer (D-1960).
+    Read,
+    /// The place's address (`&raw p`): the whole borrow.
+    Address,
+    /// Only what the referents hold: the value is handed to a callee whose
+    /// summary keeps none of the referent's own memory (`Summary.stored_own`).
+    Contents,
+}
+
+/// `untrack_place` of the value read from `p`, of `p`'s address, or of what
+/// its referents hold (`Untrack`).
+fn untrack_place_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    p: Place,
+    any: bool,
+    mode: Untrack,
+) Abort!void {
     if reads_foreign_handle(k, c, ts, p)? { return Ok() }
     let ty = ptype(k, c, ts, p)?
     if not any {
@@ -472,11 +544,24 @@ fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: b
         // nothing of the loan the pointer holds reaches the result.
         return Ok()
     }
+    // A value read out of memory behind a pointer (`(*self).ptr` handed to the
+    // allocator) cannot point into that memory (D-1960): what escapes is what
+    // the parameter's referent holds, its contents pseudo-loan, not its borrow.
+    // Only when the pointer read through points at parameters' memory alone:
+    // a borrow stored in this frame and read back out (`(*hp).r` of `hp = &h`,
+    // `h = HS { r: c }`) is the parameter's whole borrow.
+    let contents = match mode {
+        // `.1`: the place starts with a deref of its local (`(*hp).r`).
+        Untrack.Read => deref_shape(c, p).1 and points_behind_params(k, c, ts, h, p.local)?,
+        Untrack.Address => false,
+        Untrack.Contents => points_behind_params(k, c, ts, h, p.local)?,
+    }
     var hl = List(LoanId).init(k.alloc)
     defer hl.deinit()
     held(h, holder(p.local), &mut hl)?
-    for lid in hl.as_slice() {
-        if not is_ext(k, lid) { continue }
+    for whole in hl.as_slice() {
+        if not is_ext(k, whole) { continue }
+        let lid = if contents { contents_loan(k, whole)? } else { whole }
         let launder = any and k.launder_now
         if k.untrack_to_ret and not launder {
             sadd_loan(&mut k.untracked_ret, lid)?
@@ -486,6 +571,52 @@ fn untrack_place(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, p: Place, any: b
         }
     }
     Ok()
+}
+
+/// How many locals `points_behind_params` visits before it gives up.
+const POINTER_LOCALS_MAX: usize = 16
+
+/// The reference `local` points only at memory behind the parameters: each
+/// loan it holds is a parameter's pseudo-loan or a borrow through another such
+/// reference.  Then the parameters' pseudo-loans it holds name the memory it
+/// points to, and a value read through it holds only their contents
+/// (`contents_loan`).  A reference that also holds a borrow of this frame
+/// (`&h` of `h = HS { r: c }`), or a pointer that is not a reference (an
+/// owner's buffer, a raw pointer), may hold a parameter's borrow as a value
+/// stored behind it: false.
+fn points_behind_params(k: &Fc, c: &Cir, ts: &mut Types, h: []u64, local: cir.LocalId) Abort!bool {
+    var todo = List(cir.LocalId).init(k.alloc)
+    defer todo.deinit()
+    oom(todo.push(local))?
+    var next: usize = 0
+    while next < todo.len() {
+        if next >= POINTER_LOCALS_MAX { return Ok(false) }
+        let at = *(todo.get(next) ?? break)
+        next = next +% 1
+        let ty = ptype(k, c, ts, cir.local_place(at))?
+        if not ts.is_ref(ty) { return Ok(false) }
+        let hd = holder(at)
+        var i = lower64(h, hkey(hd, LoanId.from(0)))
+        while i < h.len {
+            let x = *(h.get(i) ?? break)
+            if hholder(x) != hd { break }
+            i = i +% 1
+            let lid = hloan(x)
+            if is_ext(k, lid) { continue }
+            let l = loan(k, lid)?
+            if not c.has_deref(l.place) { return Ok(false) }
+            push_local_once(&mut todo, l.place.local)?
+        }
+    }
+    // Also a reference that holds no loan (made up, `&*raw`): nothing to untrack.
+    Ok(true)
+}
+
+fn push_local_once(out: &mut List(cir.LocalId), local: cir.LocalId) Abort!void {
+    for x in out.as_slice() {
+        if x == local { return Ok() }
+    }
+    oom(out.push(local))
 }
 
 /// `p` reads, from memory behind a pointer, a handle on an opaque foreign
@@ -530,6 +661,8 @@ fn untrack_operands(
 
 /// `untrack_operands` for the arguments of `call` that its extern function
 /// does not promise `@noescape` (D-1722), nor `spared` (a mask of parameters).
+/// For a reference argument in `held_only` the callee keeps only what the
+/// referent holds (`Summary.stored_own` clear): its contents pseudo-loans.
 pub fn untrack_call_args(
     k: &mut Fc,
     c: &Cir,
@@ -538,13 +671,20 @@ pub fn untrack_call_args(
     call: &cir.Call,
     any: bool,
     spared: u64,
+    held_only: u64,
 ) Abort!void {
     let skip = extern_promise(c, call) | spared
     var i: usize = 0
     for op in c.op_list(call.args) {
         let bit = param_bit(i)
         i = i +% 1
-        if skip & bit == 0 { untrack_operand(k, c, ts, h, op, any)? }
+        if skip & bit != 0 { continue }
+        let p = op_place(op) ?? continue
+        // Only a reference has a referent whose contents it hands on (as `kept_arg_loans`).
+        let pty = ptype(k, c, ts, p)?
+        let referent = held_only & bit != 0 and ts.is_ref(pty)
+        let mode = if referent { Untrack.Contents } else { Untrack.Read }
+        untrack_place_in(k, c, ts, h, p, any, mode)?
     }
     Ok()
 }
@@ -812,7 +952,7 @@ pub fn escape_untracked(k: &mut Fc, c: &Cir, ts: &mut Types, h: []u64, rv: &Rval
             untrack_operand(k, c, ts, h, x.operand, not to_ref)
         },
         Rvalue.BitCast(x) => untrack_operand(k, c, ts, h, x.operand, true),
-        Rvalue.RawAddr(r) => untrack_place(k, c, ts, h, r.place, true),
+        Rvalue.RawAddr(r) => untrack_place_in(k, c, ts, h, r.place, true, Untrack.Address),
         Rvalue.MakeStruct(m) => untrack_operands(k, c, ts, h, c.op_list(m.fields), false),
         Rvalue.MakeAggregate(m) => untrack_operands(k, c, ts, h, c.op_list(m.fields), false),
         Rvalue.RepeatArray(r) => untrack_operand(k, c, ts, h, r.operand, false),
@@ -873,6 +1013,16 @@ fn mask_of(k: &Fc, c: &Cir, loans: []LoanId) Abort!u64 {
     Ok(m)
 }
 
+/// `mask_of` of the loans on a parameter's own memory: without the contents
+/// pseudo-loans (what its referent holds).
+fn own_mask_of(k: &Fc, c: &Cir, loans: []LoanId) Abort!u64 {
+    var m: u64 = 0
+    for lid in loans {
+        if not loan(k, lid)?.contents { m = m | mask_of(k, c, &[lid])? }
+    }
+    Ok(m)
+}
+
 /// Summary mode: the assignment `a` makes a reference to memory the checker
 /// cannot trace: a borrow through a pointer that holds no loan (`&*Buf.at(..)`),
 /// a slice, element or view made from such a pointer, or a cast, bit cast,
@@ -929,13 +1079,28 @@ pub fn note_call_laundering(
         let bit = param_bit(ai)
         ai = ai +% 1
         let p = op_place(a) ?? continue
-        let (returned, laundered) = match sum {
-            Some(sm) => ((sm.result & bit) != 0, (sm.laundered & bit) != 0),
-            None => (false, false),
+        let (returned, returned_own, laundered) = match sum {
+            Some(sm) => (
+                (sm.result & bit) != 0,
+                (sm.result_own & bit) != 0,
+                (sm.laundered & bit) != 0,
+            ),
+            None => (false, false, false),
         }
         if laundered or (returned and not dest_tracks) {
+            // Only what the referent holds reached the untraced value: its contents.
+            let pty = ptype(k, c, ts, p)?
+            let held_only = not laundered and not returned_own and ts.is_ref(pty)
             k.launder_now = true
-            untrack_place(k, c, ts, h, p, true)?
+            untrack_place_in(
+                k,
+                c,
+                ts,
+                h,
+                p,
+                true,
+                if held_only { Untrack.Contents } else { Untrack.Read },
+            )?
             k.launder_now = false
         }
     }
@@ -1082,9 +1247,10 @@ fn carries_any_loan(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!bool {
 }
 
 /// The summary of the function `k` checks: the dataflow of `run` without its
-/// reports; the outside holders' loans at any block's end are `escapes` and
-/// `behind` (`stored`), the returned
-/// values' loans `result` (D-1720).
+/// reports.  The outside holders' loans at any block's end are `escapes`
+/// (SINK_HOLDER) and `behind` (a `behind_holder`), together `stored`; those not
+/// only contents pseudo-loans are `stored_own`; the returned values' loans are
+/// `result` (D-1720).
 pub fn summarize_in(
     k: &mut Fc,
     c: &Cir,
@@ -1117,6 +1283,9 @@ pub fn summarize_in(
     may_hold(k, c, ts)?
     var escapes: u64 = 0
     var behind = NO_STORE_TARGETS
+    // The parameters whose own memory (not only what their referents hold)
+    // reaches SINK or a behind row (`Summary.stored_own`).
+    var outside_own: u64 = 0
     var result: u64 = 0
     var result_own: u64 = 0
     var fabricates = false
@@ -1131,6 +1300,7 @@ pub fn summarize_in(
         oi = oi +% 1
         let outs = outs_of(k, bid) ?? continue
         escapes = escapes | outside_params(k, c, outs, SINK_HOLDER, &mut hl, &mut forged_stored)?
+        outside_own = outside_own | own_mask_of(k, c, hl.as_slice())?
         for row in 0..STORE_TARGETS {
             let held_here = outside_params(
                 k,
@@ -1141,6 +1311,7 @@ pub fn summarize_in(
                 &mut forged_stored,
             )?
             behind[row] = behind[row] | held_here
+            outside_own = outside_own | own_mask_of(k, c, hl.as_slice())?
         }
         let bb = block_of(k, c, bid)?
         let v = match bb.term {
@@ -1163,23 +1334,32 @@ pub fn summarize_in(
     }
     h.deinit()
     hl.deinit()
-    let laundered = mask_of(k, c, k.laundered.as_slice())?
-    var untracked = mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
+    // A laundered contents pseudo-loan (an address read out of `*p` turned into
+    // an integer) is in `untracked_held` too: a caller untracks only the referent's contents.
+    let laundered = own_mask_of(k, c, k.laundered.as_slice())?
+    // Only what their referents hold, for the contents pseudo-loans (`untrack_place`).
+    let untracked_held = mask_of(k, c, k.untracked.as_slice())?
+    var untracked = own_mask_of(k, c, k.untracked.as_slice())? | untraced_params_mask(k, c, ts)?
     let untracked_ret = mask_of(k, c, k.untracked_ret.as_slice())?
     // A made-up reference stored outside may point into any parameter.
     if forged_stored { untracked = untracked | ref_params_mask(k, c, ts)? }
     // `@escapes` reserves the right to keep the argument (D-1721).
     let reserved = k.f.escapes
-    escapes = escapes | untracked | reserved
+    var stored_own = outside_own | untracked | reserved
+    for row in k.into { stored_own = stored_own | row }
+    escapes = escapes | untracked | untracked_held | reserved
     var stored = escapes
     for row in behind { stored = stored | row }
     for row in k.into { stored = stored | row }
     Ok(Summary {
         known: true,
-        result: result | result_own | untracked | untracked_ret | reserved,
+        result: result | result_own | untracked | untracked_held | untracked_ret | reserved,
+        // A contents pseudo-loan in the result (`untracked_held`) is not the
+        // referent's own memory (D-1960): `result` only.
         result_own: result_own | untracked | untracked_ret | reserved,
         stored: stored,
         escapes: escapes,
+        stored_own: stored_own,
         behind: behind,
         into: k.into,
         fabricates: fabricates,

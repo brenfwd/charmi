@@ -36,6 +36,7 @@ import borrow_fn.hloan
 import borrow_fn.hlocal
 import borrow_fn.holder
 import borrow_fn.is_ext
+import borrow_fn.kept_outside_only
 import borrow_fn.loan
 import borrow_fn.loan_at
 import borrow_fn.local_of
@@ -705,12 +706,12 @@ pub fn transfer_holds(
                 if not kept { continue }
                 let through_dyn = pi > 0 and call.callee is Callee.Slot(_)
                 if (sum.is_none() and not through_dyn) or k.summarizing {
-                    operand_loans(k, c, ts, h.as_slice(), a, &mut arg_loans)?
+                    kept_arg_loans(k, c, ts, h.as_slice(), a, keeps, pi, &mut arg_loans)?
                     continue
                 }
                 var one = List(LoanId).init(k.alloc)
                 errdefer one.deinit()
-                operand_loans(k, c, ts, h.as_slice(), a, &mut one)?
+                kept_arg_loans(k, c, ts, h.as_slice(), a, keeps, pi, &mut one)?
                 // Name the callee only when it keeps the argument without returning it
                 // (`as_slice` both returns and, untracked, keeps its receiver).
                 let returned = match sum {
@@ -723,7 +724,13 @@ pub fn transfer_holds(
             }
             if k.summarizing {
                 if hands_off(c, &call) { escape_loans(k, h, arg_loans.as_slice())? }
-                untrack_call_args(k, c, ts, h.as_slice(), &call, false, 0)?
+                // A callee that keeps none of an argument's own memory keeps at
+                // most what its referent holds (`Summary.stored_own`).
+                let held_only = match sum {
+                    Some(sm) => ~(sm.stored_own | sm.laundered),
+                    None => 0,
+                }
+                untrack_call_args(k, c, ts, h.as_slice(), &call, false, 0, held_only)?
                 note_call_laundering(k, c, ts, h.as_slice(), &call, sum)?
                 if call.dest is Some(d) {
                     let dty = ptype(k, c, ts, d)?
@@ -745,6 +752,7 @@ pub fn transfer_holds(
                                 &call,
                                 true,
                                 borrowed_only(keeps),
+                                0,
                             )?
                             k.untrack_to_ret = false
                         }
@@ -842,7 +850,7 @@ fn call_result_loans(
             whole: unfiltered or (is_slot and first),
             made_up: made_up,
             // Only what the referent holds comes back, not a borrow of the referent (D-1960).
-            contents_only: not into_referent and ts.kind(aty) is Ty.Ref(_),
+            contents_only: not into_referent and ts.is_ref(aty),
         }
         if first and owner_hands_back(k, c, ts, call, rty)? {
             var got = List(LoanId).init(k.alloc)
@@ -885,10 +893,7 @@ fn arg_result_loans(
     var ol = List(LoanId).init(k.alloc)
     defer ol.deinit()
     if how.contents_only {
-        var whole = List(LoanId).init(k.alloc)
-        defer whole.deinit()
-        operand_loans(k, c, ts, h, a, &mut whole)?
-        for lid in whole.as_slice() { loan_contents(k, c, h, lid, &mut ol)? }
+        referent_contents(k, c, ts, h, a, &mut ol)?
     } else {
         operand_loans(k, c, ts, h, a, &mut ol)?
     }
@@ -920,18 +925,69 @@ fn arg_result_loans(
     value_loans(k, c, ts, h, ol.as_slice(), res, &mut seen, out)
 }
 
-/// Drop from a reference's loans its borrows of the referent itself: the
-/// non-external loans no memory another of them borrows holds.
-/// What the memory loan `lid` borrows may hold (a result that points only at
-/// what an argument's referent holds, `ArgResult.contents_only`): a local's
-/// holds; for memory behind a pointer, what that pointer's referents hold (one
-/// level deep, then the pointer's loans whole); a parameter's contents
-/// pseudo-loan for its EXTERNAL one (`contents_loan`).
+/// What the referent of reference argument `a` holds: `loan_contents` of each
+/// of its loans.
+fn referent_contents(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: Operand,
+    out: &mut List(LoanId),
+) Abort!void {
+    var whole = List(LoanId).init(k.alloc)
+    defer whole.deinit()
+    operand_loans(k, c, ts, h, a, &mut whole)?
+    for lid in whole.as_slice() { loan_contents(k, c, h, lid, out)? }
+    Ok()
+}
+
+/// The loans argument `a` (parameter `pi`) hands a callee that keeps it:
+/// `operand_loans`, or only what its referent holds for a reference whose
+/// referent's own memory the callee does not keep (`Summary.stored_own`).
+fn kept_arg_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: []u64,
+    a: Operand,
+    sum: ?Summary,
+    pi: usize,
+    out: &mut List(LoanId),
+) Abort!void {
+    let (own, outside_only) = match sum {
+        Some(sm) => ((sm.stored_own & param_bit(pi)) != 0, kept_outside_only(&sm, pi)),
+        None => (true, false),
+    }
+    let aty = otype(k, c, ts, a)?
+    if not own and ts.is_ref(aty) { return referent_contents(k, c, ts, h, a, out) }
+    let read_behind = match op_place(a) {
+        Some(p) => c.has_deref(p),
+        None => false,
+    }
+    if k.summarizing and
+        outside_only and
+        read_behind and
+        reaches_raw(k, ts, aty)? and
+        not carries_loans(k, ts, aty)? {
+        // A raw pointer read out of a parameter's referent (`self.ptr` handed to
+        // the allocator) and kept where the checker does not follow it: as
+        // `untrack_place`, only what the referent holds escapes (D-1960).
+        var whole = List(LoanId).init(k.alloc)
+        defer whole.deinit()
+        operand_loans(k, c, ts, h, a, &mut whole)?
+        for lid in whole.as_slice() { sadd_loan(out, contents_loan(k, lid)?)? }
+        return Ok()
+    }
+    operand_loans(k, c, ts, h, a, out)
+}
+
 /// What the memory loan `lid` borrows may hold (a result that points only at
 /// what an argument's referent holds, `ArgResult.contents_only`): a local's
 /// holds; for memory behind a pointer, what that pointer's referents hold (one
 /// level deep: `held_by_borrowed`); a parameter's contents pseudo-loan for its
-/// EXTERNAL one (`contents_loan`).
+/// EXTERNAL one (`contents_loan`).  A dead local's holds stay while a loan on
+/// it is held (`escape.keep_borrowed_holders`).
 fn loan_contents(k: &mut Fc, c: &Cir, h: []u64, lid: LoanId, out: &mut List(LoanId)) Abort!void {
     let l = loan(k, lid)?
     if l.external() or not c.has_deref(l.place) { return held_by_borrowed(k, h, lid, out) }
@@ -1333,7 +1389,7 @@ fn placed_loans(
     }
     if sum is Some(sm) and placed != sm.stored {
         for (from, b) in args.enumerate() {
-            if placed & param_bit(from) != 0 { operand_loans(k, c, ts, h, b, out)? }
+            if placed & param_bit(from) != 0 { kept_arg_loans(k, c, ts, h, b, sum, from, out)? }
         }
         return Ok()
     }
@@ -1365,7 +1421,7 @@ fn store_summarized(
         bi = bi +% 1
         if sources & param_bit(from) == 0 { continue }
         s.hidden.clear()
-        operand_loans(k, c, ts, h.as_slice(), b, &mut s.hidden)?
+        kept_arg_loans(k, c, ts, h.as_slice(), b, Some(*sm), from, &mut s.hidden)?
         if not k.summarizing { note_kept_behind(k, call, from, here, s.hidden.as_slice())? }
         sunion_loan(&mut s.forced, s.hidden.as_slice())?
     }
