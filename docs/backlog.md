@@ -97,3 +97,16 @@ Platform and tooling
 - **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`
   (as on `List`) and got N004 with no suggestion.  Small: slice built-in methods in `sema/methods` (`check_get`'s
   family) plus an N004 help naming `xs.get(0)`; not this lane's coercion.
+## Compatibility locks after rung 1 (lane idea-compat, 2026-11-22; decision compat-locks)
+
+- **A compat error's label and notes.**  The caret label is `@compile_error_at`'s generic "the library rejects this
+  call", and the `comptime for` / instance notes repeat where std.wire derived the codec.  Needs an optional label
+  argument (or a quiet mode) on `@compile_error_at`: a compiler change, so a seed-phased slice.
+- **Point at the lock line too.**  A secondary span into `compat.lock` (an `@embed_file`'d file) would show the line
+  the "accept the break" edit changes; needs a span for a position inside embedded bytes.
+- **A missing `compat.lock` is a bare C004.**  The doc says to create an empty one first; a help from `@embed_file`
+  that knows it feeds `@compat.locked` needs the same compiler hook as rung 2's `[compat]` read.
+- **Orphan tables.**  A table no locked type uses (a type renamed without `name =`) is not reported; rung 2's
+  package-wide check sees every locked type, so it can.
+- **A typo in the lock** reads as a change in the code ("is `i32 Varint` here, but peers .. send `i32 varint`");
+  the wording is neutral, but validating lock shapes (known kinds, parameters) would name the lock line instead.

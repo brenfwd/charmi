@@ -40,6 +40,7 @@
 // error naming it (a decode that fails releases what it read, D-2775).
 
 import std.collections.List
+import std.compat
 import std.heap
 import std.io
 import std.mem
@@ -3641,6 +3642,173 @@ fn check_struct(comptime P: type, comptime path: []u8) void {
             }
         }
     }
+    // A `@compat.locked` message must stay compatible with its lock.
+    comptime compat.check_wire(P, compat_shape(P))
+}
+
+/// The shape std.compat locks (decision compat-locks): one `name = "desc"`
+/// line per field, in wire order; `desc` is the type as written, then the
+/// `@wire.field` kind and parameters and the field's other wire annotations
+/// (`since=`, `until=`, `present_if=`, `bits=`).
+pub fn compat_shape(comptime P: type) []u8 {
+    comptime {
+        var s: []u8 = ""
+        comptime for f in P.fields {
+            s = text.concat(s, text.fmt("{} = \"{}\"\n", (f.name, member_desc(P, f.name, f.ty, 0))))
+        }
+        s
+    }
+}
+
+/// How deep `compat_shape` spells out nested structs and enums (a recursive
+/// type is `check_struct`'s error before it gets here).
+const COMPAT_DEPTH: usize = 8
+
+// One field of struct `P` (or one payload of an enum): its type's shape, then
+// its wire annotations.
+fn member_desc(
+    comptime P: type,
+    comptime name: []u8,
+    comptime T: type,
+    comptime depth: usize,
+) []u8 {
+    comptime {
+        var d = text.concat(type_desc(T, depth), field_words(annotation.of_field(P, name, field)))
+        if annotation.of_field(P, name, since) is Some(x) {
+            d = text.concat(d, text.fmt(" since={}", x.version))
+        }
+        if annotation.of_field(P, name, until) is Some(x) {
+            d = text.concat(d, text.fmt(" until={}", x.version))
+        }
+        if annotation.of_field(P, name, present_if) is Some(x) {
+            d = text.concat(d, text.fmt(" present_if={}", x.field))
+        }
+        if annotation.of_field(P, name, bits) is Some(x) {
+            d = text.concat(d, text.fmt(" bits={}", x.width))
+        }
+        if annotation.of_field(P, name, tagged_by) is Some(x) {
+            d = text.concat(d, text.fmt(" tagged_by={}", x.field))
+        }
+        if annotation.of_field(P, name, sized_by) is Some(x) {
+            d = text.concat(d, text.fmt(" sized_by={}", x.field))
+            if x.plus is Some(n) { d = text.concat(d, text.fmt("+{}", n)) }
+        }
+        if annotation.of_field(P, name, counted_by) is Some(x) {
+            d = text.concat(d, text.fmt(" counted_by={}", x.field))
+        }
+        if annotation.of_field(P, name, when) is Some(x) {
+            d = text.concat(d, text.fmt(" when={}", x.value))
+        }
+        if annotation.of_field(P, name, otherwise).is_some() { d = text.concat(d, " otherwise") }
+        d
+    }
+}
+
+// A type's shape: its name, with the fields of a struct and the variants of an
+// enum spelled out, so a change inside a nested type changes the shape too.
+fn type_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime if depth >= COMPAT_DEPTH { return text.name(T) }
+    comptime if is_option(T) {
+        return comptime { text.concat("?", type_desc(option_inner(T), depth +% 1)) }
+    }
+    comptime if T.kind_of == TypeKind.Array or T.kind_of == TypeKind.Slice {
+        comptime if T.child.kind_of == TypeKind.Struct or T.child.kind_of == TypeKind.Enum {
+            return comptime { text.fmt("{} of {}", (text.name(T), type_desc(T.child, depth +% 1))) }
+        }
+        return text.name(T)
+    }
+    comptime if T.kind_of == TypeKind.Struct { return comptime { struct_desc(T, depth) } }
+    comptime if T.kind_of == TypeKind.Enum { return comptime { enum_desc(T, depth) } }
+    text.name(T)
+}
+
+// `Name { a: desc, b: desc }`.
+fn struct_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime {
+        var s = text.concat(short_name(T), " {")
+        var first = true
+        comptime for f in T.fields {
+            if not first { s = text.concat(s, ",") }
+            first = false
+            s = text.concat(
+                s,
+                text.concat(
+                    text.concat(" ", f.name),
+                    text.concat(": ", member_desc(T, f.name, f.ty, depth +% 1)),
+                ),
+            )
+        }
+        text.concat(s, " }")
+    }
+}
+
+// Whether some variant of enum `T` carries a payload.
+fn has_payloads(comptime T: type) bool {
+    comptime for v in T.variants {
+        comptime if v.has_payload { return true }
+    }
+    false
+}
+
+// `Name Kind { A=0, B=5 }` for a plain enum (its discriminants);
+// `Name { A(desc), B }` for one with payloads.
+fn enum_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime {
+        var s = text.concat(
+            text.concat(short_name(T), field_words(annotation.of_type(T, field))),
+            " {",
+        )
+        var first = true
+        comptime for v in T.variants {
+            if not first { s = text.concat(s, ",") }
+            first = false
+            comptime if has_payloads(T) {
+                // `payload` is `void` for a variant without one; its tag is `when=`.
+                s = text.concat(
+                    s,
+                    text.concat(
+                        text.fmt(" {}(", v.name),
+                        member_desc(T, v.name, v.payload, depth +% 1),
+                    ),
+                )
+                s = text.concat(s, ")")
+            } else {
+                // A plain enum is its discriminant on the wire.
+                s = text.concat(s, text.fmt(" {}={}", (v.name, @field(T, v.name) as i64)))
+            }
+        }
+        text.concat(s, " }")
+    }
+}
+
+// ` Kind max=N prefix=P unit=U max_bytes=N item=K` of a `@wire.field`, the
+// parameters it gives.
+fn field_words(comptime a: ?field) []u8 {
+    comptime {
+        match a {
+            Some(x) => {
+                var s = text.fmt(" {}", enum_word(text.fmt("{}", x.kind)))
+                if x.max is Some(m) { s = text.concat(s, text.fmt(" max={}", m)) }
+                if x.prefix is Some(p) {
+                    s = text.concat(s, text.fmt(" prefix={}", enum_word(text.fmt("{}", p))))
+                }
+                if x.unit is Some(u) {
+                    s = text.concat(s, text.fmt(" unit={}", enum_word(text.fmt("{}", u))))
+                }
+                if x.max_bytes is Some(m) { s = text.concat(s, text.fmt(" max_bytes={}", m)) }
+                if x.item is Some(k) {
+                    s = text.concat(s, text.fmt(" item={}", enum_word(text.fmt("{}", k))))
+                }
+                s
+            },
+            None => "",
+        }
+    }
+}
+
+// An enum value as its name, without `fmt`'s leading `.`.
+fn enum_word(comptime s: []u8) []u8 {
+    comptime { if s.len > 0 and s[0] == b'.' { s[1..s.len] } else { s } }
 }
 
 // `T` is a struct whose last field (or its last field's last field, ..) is
