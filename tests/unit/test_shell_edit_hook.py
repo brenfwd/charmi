@@ -107,6 +107,30 @@ class HookTest(unittest.TestCase):
                   "    open(p, 'w').write(s + 'x')\nEOF")
         self.assertEqual(self.decide(script)[0], "deny")
 
+    def test_an_untracked_python_script_file_that_writes_a_repository_file_is_refused(self):
+        script = os.path.join(self.top, "split.py")
+        self.write(script, "open('std/io.charmi', 'w').write('x')\n")
+        for command in (f"python3 {script}", f"uv run python {script}", f"uv run -q {script}",
+                        f"cd {self.repo} && python3 -I {script}", f"uv run --group dev python3 {script}"):
+            kind, message = self.decide(command)
+            self.assertEqual(kind, "deny", command)
+            self.assertIn("std/io.charmi", message)
+        # a repository file given on the command line is as good as a literal
+        self.write(script, "import sys\nopen(sys.argv[1], 'w').write('x')\n")
+        self.assertEqual(self.decide(f"python3 {script} std/io.charmi")[0], "deny")
+        self.assertEqual(self.decide(f"python3 {script} std/io.charmi # x-ok: no tool")[0], "marker")
+
+    def test_script_files_that_only_read_write_elsewhere_or_are_tracked_pass(self):
+        script = os.path.join(self.top, "read.py")
+        self.write(script, "print(open('std/io.charmi').read())\n")
+        self.assertEqual(self.decide(f"python3 {script}")[0], "")
+        self.write(script, f"open({self.outside!r}, 'w').write('x')\n")
+        self.assertEqual(self.decide(f"python3 {script}")[0], "")
+        tracked = os.path.join(self.repo, "tool.py")
+        self.write(tracked, "open('std/io.charmi', 'w').write('x')\n")
+        subprocess.run(["git", "-C", self.repo, "add", "tool.py"], check=True, capture_output=True)
+        self.assertEqual(self.decide("python3 tool.py")[0], "")
+
     def test_x_py_itself_is_not_inline_python(self):
         self.assertEqual(self.decide("./x py <<'EOF'\nsub('std/io.charmi', 'a', 'b')\nEOF")[0], "")
 

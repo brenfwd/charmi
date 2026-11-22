@@ -236,15 +236,8 @@ def entry_name(arch: str) -> str:
 
 
 def tool(name: str) -> str:
-    """cmake / ninja from the environment `uv run` made (the wheels), else the PATH."""
-    here = os.path.join(os.path.dirname(sys.executable), name)
-    if os.path.isfile(here):
-        return here
-    found = shutil.which(name)
-    if found is None:
-        sys.exit("llvm_libc_build: " + name + " not found; run it as `uv run python tools/llvm_libc_build.py` "
-                 "(cmake and ninja are the `libcbuild` dependency group)")
-    return found
+    """cmake / ninja: ``ob.venv_tool`` (the `libcbuild` group's wheels)."""
+    return ob.venv_tool(name)
 
 
 def sha256_of(path: str) -> str:

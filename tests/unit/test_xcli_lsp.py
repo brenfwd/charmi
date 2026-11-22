@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+REQUIRES_CHARMC = True  # tests/run_tests.py: a skip here fails the gate
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from xcli import lsp as lspq  # noqa: E402

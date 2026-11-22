@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unittest
 
+REQUIRES_CHARMC = True  # tests/run_tests.py: a skip here fails the gate
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
