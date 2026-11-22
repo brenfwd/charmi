@@ -1,7 +1,9 @@
 // ct.eval.allocator: split out of eval.charmi (pure move).
 
+import artifacts
 import ct.eval.Cx
 import ct.eval.FLOW_ABORT
+import ct.eval.NO_LABELS
 import ct.eval.NO_TEXTS
 import ct.eval.abort
 import ct.eval.cells_of
@@ -161,10 +163,9 @@ fn message_text(cx: &mut Cx, m: Value) Abort!Text {
         Value.Ref(_) => slice_of(cx, m),
         _ => return cx.ds.text("?"),
     }
-    var out = List(u8).init(cx.ds.alloc())
-    defer out.deinit()
+    defer var out = List(u8).init(cx.ds.alloc())
     let ok = slice_bytes(cx, s, &mut out)?
-    if ok { cx.ds.text(out.as_slice()) } else { cx.ds.text("?") }
+    if ok { cx.ds.text(&out) } else { cx.ds.text("?") }
 }
 
 pub fn ev_builtin(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin) Abort!Value {
@@ -174,12 +175,74 @@ pub fn ev_builtin(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin) Abort!Value {
     r
 }
 
+/// `std.build.emit(path, bytes)` in a `comptime` block (module `artifacts`): records the
+/// artifact for `charmi build --emit-artifacts`; a bad path or other bytes at a recorded path is D033.
+pub fn ev_build_emit(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    var path_span = x.span
+    for k in 0..c.args.len {
+        let a = run_expr(cx, c.args, k)?
+        if k == 0 { path_span = expr(cx, a)?.span }
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        args.push(v)?
+    }
+    let path = message_text(cx, arg(&args, 0))?
+    let bytes = message_text(cx, arg(&args, 1))?
+    defer var buf = List(u8).init(cx.ds.alloc())
+    buf.extend_from_slice(cx.ds.get_text(path))?
+    if artifacts.path_problem(buf.as_slice()) is Some(why) {
+        let r = artifacts.bad_path_report(cx.ds, path, why)?
+        return fail(
+            cx,
+            artifacts.CODE,
+            r.message,
+            Some(path_span),
+            r.label,
+            NO_TEXTS,
+            Some(r.help),
+            NO_LABELS,
+            true,
+        )
+    }
+    if artifacts.record(cx.ds, path, bytes, x.span)? is Some(clash) {
+        let first = clash.first
+        let again = first.same(&x.span)
+        let r = artifacts.conflict_report(cx.ds, path, clash, again)?
+        if again {
+            return fail(
+                cx,
+                artifacts.CODE,
+                r.message,
+                Some(x.span),
+                r.label,
+                NO_TEXTS,
+                Some(r.help),
+                NO_LABELS,
+                true,
+            )
+        }
+        let l = artifacts.first_label(cx.ds, first)?
+        return fail(
+            cx,
+            artifacts.CODE,
+            r.message,
+            Some(x.span),
+            r.label,
+            NO_TEXTS,
+            Some(r.help),
+            &[l],
+            true,
+        )
+    }
+    Ok(Value.Void)
+}
+
 /// `build.gen_write(name, data)` (phase 12h, D-2266): the generator's one output channel.  The pair goes to the
 /// compile's `Diagnostics.gen_outputs`; the process that runs the generator writes the files after the compile.
 /// A name is one file name (no `/`, not empty, not starting with `.`): D024.
 pub fn ev_gen_write(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
-    var args = List(Value).init(cx.ds.alloc())
-    defer args.deinit()
+    defer var args = List(Value).init(cx.ds.alloc())
     for k in 0..c.args.len {
         let a = run_expr(cx, c.args, k)?
         let v = eval(cx, a)?
@@ -383,7 +446,7 @@ fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(V
             }
             let h = cx.ds.mark()
             cx.ds.push("this generic copies or drops its `")?
-            cx.ds.push(cx.ev.scratch.as_slice())?
+            cx.ds.push(&cx.ev.scratch)?
             cx.ds.push(
                 "` values, so it accepts only free types; pass a free type, or consume the values explicitly (decisions D-149)",
             )?
@@ -566,7 +629,7 @@ pub fn ev_bit_cast(cx: &mut Cx, x: &HExpr, bc: hir.HBitCast) Abort!Value {
 
 fn bit_cast_in(cx: &mut Cx, v: Value, src: TypeId, dst: TypeId, data: &mut List(u8)) Abort!Value {
     memory.value_bytes(&mut cx.ev.vals, cx.ts, v, src, data)?
-    memory.bytes_value(&mut cx.ev.vals, cx.ts, data.as_slice(), 0, dst)
+    memory.bytes_value(&mut cx.ev.vals, cx.ts, &data, 0, dst)
 }
 
 /// Where `@compile_error_at(target, ..)` reports (D-1897): a `Span` value's
@@ -612,20 +675,17 @@ fn error_target(cx: &mut Cx, target: Value) ?Span {
 /// payload-less variant of that name, with the nearest one as help.
 fn enum_literal_value(cx: &mut Cx, t: TypeId, lit: Value, use_: Span) Abort!Value {
     let Value.Agg(a) = lit else { return Err(Abort.Internal) }
-    var name = List(u8).init(cx.ds.alloc())
-    defer name.deinit()
+    defer var name = List(u8).init(cx.ds.alloc())
     if not arg_bytes(cx, cx.ev.vals.elem(a, reflect.ENUM_LITERAL_NAME), &mut name)? {
         return Err(Abort.Internal)
     }
     let at = error_target(cx, cx.ev.vals.elem(a, reflect.ENUM_LITERAL_AT)) ?? use_
-    let found = types.variant_index_of(cx.ts, t, name.as_slice())
+    let found = types.variant_index_of(cx.ts, t, &name)
     if found is Some(k) and types.variant_payload(cx.ts, t, k).is_none() {
         return cx.ev.vals.enum_(t, k as i64, Value.Uninit)
     }
-    var names = List(u8).init(cx.ds.alloc())
-    defer names.deinit()
-    var listed = List(u8).init(cx.ds.alloc())
-    defer listed.deinit()
+    defer var names = List(u8).init(cx.ds.alloc())
+    defer var listed = List(u8).init(cx.ds.alloc())
     var k: u32 = 0
     while k < types.variant_count(cx.ts, t) {
         if types.variant_payload(cx.ts, t, k).is_none() {
@@ -643,20 +703,20 @@ fn enum_literal_value(cx: &mut Cx, t: TypeId, lit: Value, use_: Span) Abort!Valu
     let m = cx.ds.mark()
     if found.is_some() {
         cx.ds.push("variant `")?
-        cx.ds.push(name.as_slice())?
+        cx.ds.push(&name)?
         cx.ds.push("` of `")?
         push_type(cx, t)?
         cx.ds.push("` has a payload: an enum literal names a variant without one")?
     } else {
         cx.ds.push("no variant named `")?
-        cx.ds.push(name.as_slice())?
+        cx.ds.push(&name)?
         cx.ds.push("` in `")?
         push_type(cx, t)?
         cx.ds.push("`")?
     }
     let message = cx.ds.since(m)
     let h = cx.ds.mark()
-    if features.closest(cx.ds.alloc(), names.as_slice(), name.as_slice())? is Some(near) {
+    if features.closest(cx.ds.alloc(), &names, &name)? is Some(near) {
         cx.ds.push("did you mean `.")?
         cx.ds.push(near)?
         cx.ds.push("`? ")?
@@ -664,7 +724,7 @@ fn enum_literal_value(cx: &mut Cx, t: TypeId, lit: Value, use_: Span) Abort!Valu
     cx.ds.push("the variants of `")?
     push_type(cx, t)?
     cx.ds.push("` are ")?
-    cx.ds.push(listed.as_slice())?
+    cx.ds.push(&listed)?
     let help = cx.ds.since(h)
     let label = cx.ds.text("unknown variant")?
     fail(cx, "N004", message, Some(at), label, NO_TEXTS, Some(help), &[], false)
@@ -737,8 +797,7 @@ fn library_label(target: Value) []u8 {
 /// The declaration of field `name_v` of struct `owner` (the struct's when
 /// it has none by that name).
 fn field_target(cx: &mut Cx, owner: TypeId, name_v: Value) ?Span {
-    var name = List(u8).init(cx.ds.alloc())
-    defer name.deinit()
+    defer var name = List(u8).init(cx.ds.alloc())
     match arg_bytes(cx, name_v, &mut name) {
         Ok(true) => {},
         _ => return None,
@@ -753,8 +812,7 @@ fn field_target(cx: &mut Cx, owner: TypeId, name_v: Value) ?Span {
 /// The declaration of variant `name_v` of enum `owner` (the enum's when it
 /// has none by that name or the variant has no span).
 fn variant_target(cx: &mut Cx, owner: TypeId, name_v: Value) ?Span {
-    var name = List(u8).init(cx.ds.alloc())
-    defer name.deinit()
+    defer var name = List(u8).init(cx.ds.alloc())
     match arg_bytes(cx, name_v, &mut name) {
         Ok(true) => {},
         _ => return None,
