@@ -41,7 +41,7 @@ A rule (`std.syntax.Rule`) is:
 | `on` | the matcher (`std.syntax.Match`, below) |
 | `action` | `.Lint` (a warning), `.Forbid` (an error: `charmc fmt` exits 1, with or without `--check`), `.Rewrite` (the match is replaced) |
 | `message`, `help` | what the finding says, and how to fix it (`help` is optional) |
-| `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$$` a `$`; a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
+| `rewrite` | for `.Rewrite`: the replacement; `$0` the matched code, `$1`..`$9` the arguments, `$args` all of them, `$recv` the method's receiver (a field read's base for `.Field`), `$name` / `$..name` a hole of a `.Code` pattern or a `.Bind`, `$$` a `$`; `;` a line break at the match's indentation (a statement that is only an empty run is left out); a receiver or argument followed by `.` is parenthesized when it needs it (`f(a + b, 1)` with `$1.g($2)` gives `(a + b).g(1)`) |
 | `args` | optional: match a call only with this many arguments (with `.Call`, `.Method`, `.MethodOn`, or an `.All` holding one) |
 | `skip_tests` | optional: match nothing inside `test` blocks |
 | `examples` | optional: `&[("before", "after")]`, whole programs; `charmc fmt --examples` lists them (`RULE`, `BEFORE`, `AFTER`, tab-separated, escaped) and the rule harness checks each (below) |
@@ -63,7 +63,32 @@ The matchers (`on:`); a path is written in full, a type in full or by its last s
 | `.Fn("main")` | a function declaration with the name |
 | `.InTest` | anything inside a `test` block (to narrow another matcher) |
 | `.All(&[..])`, `.Any(&[..])` | code every one / one of the matchers matches |
-| `.Not(&m)`, `.Inside(&m)` | code `m` does not match; code inside something `m` matches (to narrow another matcher) |
+| `.Not(&m)`, `.Inside(&m)` | code `m` does not match; code inside something `m` matches (to narrow another matcher); `.HasAncestor(&m)` is `.Inside(&m)` |
+| `.Has(&m)`, `.HasParent(&m)` | code with something inside it that `m` matches; code whose parent `m` matches (to narrow) |
+| `.Code("$xs.size()")` | code written as a pattern with holes (below) |
+| `.Bind("name", &m)` | what `m` matches, bound to `$name` for `rewrite` |
+
+A `.Code` pattern is Charmi code on one line with holes.  `$x` is one expression, statement, pattern, type or
+name, and the same name twice must be the same code (`.Code("$a == $a")`); `$x: T` is one whose type is `T`
+(`($xs: List(_)).size()`: parentheses in a pattern only group, and a type's arguments are not compared in `fmt`);
+after `var`, `let`, `const` or `mut`, `: T` is the declaration's own type.  `$..xs` is a run of statements,
+arguments or elements, possibly empty (`log($level, $..rest)`), one per list, each name once.  `;` separates
+statements, which match consecutive statements of one block:
+
+```
+Rule {
+    name: "defer-let",
+    on: .Code("var $x = $init; $..between; defer $x.deinit()"),
+    action: .Rewrite,
+    message: "bind and schedule the release together",
+    rewrite: "defer let $x = $init; $..between",
+}
+```
+
+A statement sequence starts and ends with a statement and has at most one run, which matches as few statements as
+it can; it does not match when the run assigns or declares again a name another hole is bound to.  The code of a
+hole or a run is copied as written, comments too.  A `rewrite` naming a hole its matcher does not bind is an error
+that lists the holes it does bind.
 
 For example `on: .All(&[.MethodOn("Option", "unwrap"), .Not(&.InTest), .Inside(&.Fn("main"))])`.  `.Not`,
 `.Inside` and `.InTest` only narrow: a rule whose matcher has no matcher of the code (`on: .Not(&.InTest)`) would
@@ -198,6 +223,8 @@ skipped 1 of 412: would not type-check
 built-ins are `charmc fmt`'s) and skips the compiler's own fixes; `--dry-run` prints the diff.  A program that does
 not type-check is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it;
 `--typed` stops instead (exit 1).  Overlapping matches: the outer one is applied.  Decision `fx-typed`.
+`-e 'PATTERN => REPLACEMENT'` is a one-off rewrite without a rule file, a `.Code` pattern and its template (fmt
+plugins, above): `charmi fix -e '($xs: List(_)).size() => $xs.len()'`; typed holes use sema's types here.
 
 The engine is `charmc/src/fix/typed.charmi` (lanes building on it: patterns, renames, the fixed point):
 

@@ -216,8 +216,9 @@ class ReviewRegressionTests(Tmp):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_template_placeholders_are_checked_when_loading(self) -> None:
-        for tmpl, msg in (("g($10)", "names an argument past `$9`"), ("g($argsx)", "unknown `$` placeholder"),
-                          ("g($x)", "unknown `$` placeholder")):
+        for tmpl, msg in (("g($10)", "names an argument past `$9`"), ("g($)", "unknown `$` placeholder"),
+                          ("g($argsx)", "uses `$argsx`, and its matcher binds no hole of that name"),
+                          ("g($x)", "uses `$x`, and its matcher binds no hole of that name")):
             rule = 'Rule { name: "r", on: .Call("f"), action: .Rewrite, message: "m", rewrite: "%s" }' % tmpl
             r = self.check(plugin(rule), "fn h() void {}\n")
             self.assertEqual(r.returncode, 2, tmpl)
@@ -439,6 +440,66 @@ class MatcherTests(Tmp):
         self.assertIn("r.charmi:5:27: error: `.MethodOn` takes the receiver's type and the method's name", r.stderr)
         self.assertIn("r.charmi:6:32: error: `.All` and `.Any` need at least one matcher", r.stderr)
         self.assertIn("r.charmi:7:32: error: `.For` takes a loop shape", r.stderr)
+
+
+class CodePatternTests(Tmp):
+    """`.Code` patterns with holes, statement sequences, `.Has`, `.HasParent`, `.Bind` (decision fx-pattern)."""
+
+    def fmt(self, rule: str, src: str, write: bool = True) -> subprocess.CompletedProcess:
+        r = self.write("r.charmi", plugin(rule))
+        self.write("a.charmi", src)
+        return run(["--rule", r, *([] if write else ["--check"]), "a.charmi"], self.dir)
+
+    def rewrite(self, on: str, tmpl: str, src: str) -> str:
+        rule = 'Rule { name: "r", on: %s, action: .Rewrite, message: "m", rewrite: "%s" }' % (on, tmpl)
+        r = self.fmt(rule, src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return read(os.path.join(self.dir, "a.charmi"))
+
+    def test_a_hole_is_any_expression(self) -> None:
+        src = "fn f(xs: List(u8)) usize {\n    xs.size() + (a + b).size()\n}\n"
+        self.assertEqual(self.rewrite('.Code("$xs.size()")', "$xs.len()", src),
+                         "fn f(xs: List(u8)) usize {\n    xs.len() + (a + b).len()\n}\n")
+
+    def test_a_statement_sequence_moves_a_defer(self) -> None:
+        src = ("fn f(a: Alloc) void {\n    var b = Buf.init(a)\n    b.push(1)\n    // keep\n    b.push(2)\n"
+               "    defer b.deinit()\n    var c = Buf.init(a)\n    defer c.deinit()\n    c.push(3)\n}\n")
+        out = self.rewrite('.Code("var $x = $init; $..between; defer $x.deinit()")',
+                           "defer let $x = $init; $..between", src)
+        self.assertEqual(out, "fn f(a: Alloc) void {\n    defer let b = Buf.init(a)\n    b.push(1)\n    // keep\n"
+                              "    b.push(2)\n    defer let c = Buf.init(a)\n    c.push(3)\n}\n")
+        again = self.fmt('Rule { name: "r", on: .Code("var $x = $init; $..between; defer $x.deinit()"), '
+                         'action: .Lint, message: "m" }', out, write=False)
+        self.assertEqual((again.returncode, again.stderr), (0, ""))
+
+    def test_a_typed_hole(self) -> None:
+        src = "fn f(xs: List(u8), s: Str) usize {\n    xs.size() + s.size()\n}\n"
+        self.assertEqual(self.rewrite('.Code("($xs: List(_)).size()")', "$xs.len()", src),
+                         "fn f(xs: List(u8), s: Str) usize {\n    xs.len() + s.size()\n}\n")
+
+    def test_has_has_parent_and_bind(self) -> None:
+        src = ("fn f(x: ?i32) i32 {\n    x.unwrap()\n}\n\nfn g() void {\n    h(1)\n}\n\n"
+               "fn k(y: ?i32) void {\n    defer y.unwrap()\n}\n")
+        lint = lambda on: lint_positions(self, on, src)
+        self.assertEqual(lint('.All(&[.Fn("f"), .Has(&.Method("unwrap"))])'), "1:1 ")
+        self.assertEqual(lint('.All(&[.Method("unwrap"), .HasParent(&.Code("defer $e"))])'), "10:13 ")
+        self.assertEqual(self.rewrite('.Bind("call", &.Code("h($n)"))', "g2($call)", src).count("g2(h(1))"), 1)
+
+    def test_pattern_mistakes_are_reported_at_the_pattern(self) -> None:
+        cases = (('.Code("f($)")', "a `$` in a pattern is followed by a hole's name"),
+                 ('.Code("f(")', "this pattern is not Charmi code"),
+                 ('.Code("$..a; f()")', "a statement sequence starts and ends with a statement"),
+                 ('.Code("f($..a, $..a)")', "a run `$..` is named once"),
+                 ('.Bind("1x", &.Method("m"))', "`.Bind` takes a name"),
+                 ('.Has(.Method("m"))', "`.Has` takes a reference to a matcher"))
+        for on, msg in cases:
+            r = self.fmt('Rule { name: "r", on: %s, action: .Lint, message: "m" }' % on, "fn f() void {}\n")
+            self.assertEqual(r.returncode, 2, on)
+            self.assertIn(msg, r.stderr, on)
+        r = self.fmt('Rule { name: "r", on: .Code("$xs.size()"), action: .Rewrite, message: "m", rewrite: "$ys.len()" }',
+                     "fn f() void {}\n")
+        self.assertIn("this `rewrite` uses `$ys`, and its matcher binds no hole of that name\n  help: its holes: `$xs`",
+                      r.stderr)
 
 
 class LeftoverTests(Tmp):

@@ -49,13 +49,178 @@ const Eq = linear struct {
     stack: List(Pair),
     why: List(u8),
     keys: List(u8),
+    /// Pattern mode (`match_pattern`): `x` is the pattern, `y` the code.
+    pattern: bool,
+    /// Pattern mode: the holes bound so far.
+    binds: List(Bound),
+
+    fn init(alloc: mem.Allocator, pattern: bool) Eq {
+        Eq {
+            stack: List(Pair).init(alloc),
+            why: List(u8).init(alloc),
+            keys: List(u8).init(alloc),
+            pattern: pattern,
+            binds: List(Bound).init(alloc),
+        }
+    }
 
     fn deinit(self: Self) void {
-        let Eq { stack, why, keys } = self
+        let Eq { stack, why, keys, pattern: _, binds } = self
         stack.deinit()
         why.deinit()
         keys.deinit()
+        binds.deinit()
     }
+}
+
+// -- pattern mode (fmt.pattern, decision fx-pattern) ----------------------------------
+//
+// `match_pattern` walks a pattern tree (`x`) against code (`y`) parsed into the
+// same arena.  A name spelled `HOLE` + NAME is a hole: in place of a node it
+// matches any one node, in place of a name (`var $x`, `p.$f`) any name, and
+// binds it; a name bound twice must be bound to equivalent code.  A name spelled
+// `REST` + NAME, as an element of a list (statements, arguments, elements),
+// stands for a run of elements, possibly empty; one per list.  An expression
+// statement in the pattern matches a bare expression (a block's tail) and back;
+// parentheses in the pattern match code with or without them.
+
+/// The prefix of a hole's placeholder name (`$x` is `__hole_x`).
+pub const HOLE: []u8 = "__hole_"
+/// The prefix of a run's placeholder name (`$..xs` is `__rest_xs`).
+pub const REST: []u8 = "__rest_"
+/// What one hole of a pattern is bound to.
+pub const Bound = struct {
+    /// The hole's placeholder name.
+    pub hole: ast.Sym,
+    /// The node; a run's first element (None: an empty run, or a name).
+    pub node: ?NodeId,
+    /// A run's last element (`node` for one node).
+    pub last: ?NodeId,
+    /// A hole in place of a name: the code's name.
+    pub name: ?ast.Sym,
+}
+
+/// True if the pattern tree `pat` matches the code `code` (both in `a`).
+/// `binds` holds the bindings so far, which this match must agree with; on a
+/// match it gets this match's too, else it is left as it was.
+pub fn match_pattern(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    a: &Ast,
+    pat: NodeId,
+    code: NodeId,
+    binds: &mut List(Bound),
+) Abort!bool {
+    var q = Eq.init(ds.alloc(), true)
+    var r: Abort!bool = Ok(true)
+    if q.binds.extend_from_slice(binds.as_slice()).is_err() { r = Err(Abort.Internal) }
+    if r.is_ok() { r = walk(&mut q, ds, tk, a, pat, code) }
+    if r is Ok(true) {
+        binds.clear()
+        if binds.extend_from_slice(q.binds.as_slice()).is_err() { r = Err(Abort.Internal) }
+    }
+    q.deinit()
+    r
+}
+
+/// True if `id` is a hole's or a run's placeholder name (`prefix` says which).
+pub fn is_hole(a: &Ast, id: NodeId, prefix: []u8) ?ast.Sym {
+    var n = a.get(id) ?? return None
+    if n.kind is Kind.ExprStmt(e) { n = a.get(e.expr) ?? return None }
+    match n.kind {
+        Kind.Name(nm) => if mem.starts_with(a.name(nm.ident), prefix) {
+            Some(nm.ident)
+        } else {
+            None
+        },
+        _ => None,
+    }
+}
+
+// Binds a hole to the node `y`.  A hole bound before must be bound to the
+// same code: the two nodes are compared by the same walk (code has no holes).
+fn bind(q: &mut Eq, a: &Ast, hole: ast.Sym, y: NodeId) Abort!bool {
+    for old in q.binds.iter() {
+        if old.hole.i != hole.i { continue }
+        let same = match (old.name, old.node) {
+            (Some(s), _) => names(a, Some(y), s),
+            (None, Some(n)) => {
+                push(q, n.i, y.i)?
+                true
+            },
+            (None, None) => false,
+        }
+        return Ok(same or differ(q, "a hole bound twice to different code"))
+    }
+    oom(q.binds.push(Bound { hole: hole, node: Some(y), last: Some(y), name: None }))?
+    Ok(true)
+}
+
+// True if the node `id` is the bare name `s`.
+fn names(a: &Ast, id: ?NodeId, s: ast.Sym) bool {
+    let n = a.get(id ?? return false) ?? return false
+    match n.kind {
+        Kind.Name(nm) => nm.ident.i == s.i,
+        _ => false,
+    }
+}
+
+// Two names; in pattern mode a hole's name in `x` binds `y`.
+fn name_eq(q: &mut Eq, a: &Ast, x: ast.Sym, y: ast.Sym) Abort!bool {
+    if x.i == y.i { return Ok(true) }
+    if not q.pattern or not mem.starts_with(a.name(x), HOLE) { return Ok(false) }
+    for old in q.binds.iter() {
+        if old.hole.i != x.i { continue }
+        let same = match old.name {
+            Some(p) => p.i == y.i,
+            None => names(a, old.node, y),
+        }
+        return Ok(same)
+    }
+    oom(q.binds.push(Bound { hole: x, node: None, last: None, name: Some(y) }))?
+    Ok(true)
+}
+
+// Pattern mode: the pairs of two element lists, a run in `xs` taking up the
+// difference in length.
+fn seq(q: &mut Eq, a: &Ast, xs: []NodeId, ys: []NodeId, what: []u8) Abort!bool {
+    var run: ?usize = None
+    for (k, x) in xs.enumerate() {
+        if is_hole(a, x, REST).is_none() { continue }
+        if run.is_some() { return Ok(differ(q, "two runs `$..` in one list")) }
+        run = Some(k)
+    }
+    let fixed = if run.is_some() { xs.len -% 1 } else { xs.len }
+    if ys.len < fixed or (run.is_none() and ys.len != fixed) { return Ok(differ(q, what)) }
+    let gap = ys.len -% fixed
+    let r = run ?? xs.len
+    for (k, x) in xs.enumerate() {
+        if k == r {
+            let hole = is_hole(a, x, REST) ?? return Err(Abort.Internal)
+            let (first, last): (?NodeId, ?NodeId) = if gap == 0 {
+                (None, None)
+            } else {
+                (
+                    Some(*(ys.get(k) ?? return Err(Abort.Internal))),
+                    Some(*(ys.get(k +% gap -% 1) ?? return Err(Abort.Internal))),
+                )
+            }
+            // A run's name is used once (fmt.pattern refuses a second).
+            oom(q.binds.push(Bound { hole: hole, node: first, last: last, name: None }))?
+            continue
+        }
+        // Past the run, the code's index is shifted by the run's length less one.
+        let at = if k > r { k +% gap -% 1 } else { k }
+        push(q, x.i, (*(ys.get(at) ?? return Err(Abort.Internal))).i)?
+    }
+    Ok(true)
+}
+
+/// A block's statements and its tail, in order.
+pub fn block_items(a: &Ast, b: &ast.Block, out: &mut List(NodeId)) Abort!void {
+    oom(out.extend_from_slice(a.list(b.stmts)))?
+    if b.tail is Some(t) { oom(out.push(t))? }
+    Ok()
 }
 
 fn push_opt(q: &mut Eq, x: ?NodeId, y: ?NodeId) Abort!void {
@@ -77,6 +242,7 @@ fn differ(q: &mut Eq, what: []u8) bool {
 
 // Pushes the pairs of two child lists; false if their lengths differ.
 fn lists(q: &mut Eq, a: &Ast, x: Range, y: Range, what: []u8) Abort!bool {
+    if q.pattern { return seq(q, a, a.list(x), a.list(y), what) }
     if x.len != y.len { return Ok(differ(q, what)) }
     let xs = a.list(x)
     let ys = a.list(y)
@@ -430,11 +596,7 @@ pub fn equivalent(
     why: &mut List(u8),
 ) Abort!bool {
     let alloc = ds.alloc()
-    var q = Eq {
-        stack: List(Pair).init(alloc),
-        why: List(u8).init(alloc),
-        keys: List(u8).init(alloc)
-    }
+    var q = Eq.init(alloc, false)
     let r = walk(&mut q, ds, tk, a, x, y)
     if r is Ok(false) {
         let _ = why.extend_from_slice(q.why.as_slice())
@@ -476,23 +638,46 @@ fn node_eq(
 ) Abort!bool {
     let xn = *a.get(xi)?
     let yn = *a.get(yi)?
+    if q.pattern {
+        if is_hole(a, xi, HOLE) is Some(hole) {
+            return bind(q, a, hole, yi)
+        }
+        if @tag_of(&xn.kind) != @tag_of(&yn.kind) {
+            // Parentheses in a pattern only group: `($x: T).f()`.
+            if xn.kind is Kind.Paren(pa) {
+                push(q, pa.inner.i, yi.i)?
+                return Ok(true)
+            }
+            // A statement `f()` and a block's tail `f()`.
+            if xn.kind is Kind.ExprStmt(e) {
+                push(q, e.expr.i, yi.i)?
+                return Ok(true)
+            }
+            if yn.kind is Kind.ExprStmt(e) {
+                push(q, xi.i, e.expr.i)?
+                return Ok(true)
+            }
+        }
+    }
     if @tag_of(&xn.kind) != @tag_of(&yn.kind) { return Ok(differ(q, "the node kinds differ")) }
     match xn.kind {
         Kind.Attribute(x) => {
             let Kind.Attribute(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "Attribute.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "Attribute.name")) }
             if not lists(q, a, x.args, y.args, "Attribute.args")? { return Ok(false) }
             lists(q, a, x.kwargs, y.kwargs, "Attribute.kwargs")
         },
         Kind.KwArg(x) => {
             let Kind.KwArg(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "keyword argument name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "keyword argument name")) }
             push(q, x.value.i, y.value.i)?
             Ok(true)
         },
         Kind.Param(x) => {
             let Kind.Param(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i or x.is_comptime != y.is_comptime or x.rest != y.rest {
+            if not name_eq(q, a, x.name, y.name)? or
+                x.is_comptime != y.is_comptime or
+                x.rest != y.rest {
                 return Ok(differ(q, "Param"))
             }
             if not lists(q, a, x.attrs, y.attrs, "Param.attrs")? { return Ok(false) }
@@ -503,7 +688,7 @@ fn node_eq(
         Kind.FnDecl(x) => {
             let Kind.FnDecl(y) = yn.kind else { return Err(Abort.Internal) }
             if not head_eq(q, a, &x.head, &y.head)? { return Ok(false) }
-            if x.name.i != y.name.i or
+            if not name_eq(q, a, x.name, y.name)? or
                 x.is_unsafe != y.is_unsafe or
                 x.is_extern != y.is_extern or
                 x.is_variadic != y.is_variadic or
@@ -518,7 +703,7 @@ fn node_eq(
         Kind.ConstDecl(x) => {
             let Kind.ConstDecl(y) = yn.kind else { return Err(Abort.Internal) }
             if not head_eq(q, a, &x.head, &y.head)? { return Ok(false) }
-            if x.name.i != y.name.i { return Ok(differ(q, "ConstDecl.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "ConstDecl.name")) }
             push_opt(q, x.value, y.value)?
             push_opt(q, x.ty, y.ty)?
             Ok(true)
@@ -634,7 +819,7 @@ fn node_eq(
         Kind.NullLit => Ok(true),
         Kind.Name(x) => {
             let Kind.Name(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.ident.i != y.ident.i { return Ok(differ(q, "Name.ident")) }
+            if not name_eq(q, a, x.ident, y.ident)? { return Ok(differ(q, "Name.ident")) }
             Ok(true)
         },
         Kind.DotName(x) => {
@@ -644,7 +829,7 @@ fn node_eq(
         },
         Kind.Field(x) => {
             let Kind.Field(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "Field.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "Field.name")) }
             push(q, x.base.i, y.base.i)?
             Ok(true)
         },
@@ -681,7 +866,7 @@ fn node_eq(
         },
         Kind.BuiltinCall(x) => {
             let Kind.BuiltinCall(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "BuiltinCall.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "BuiltinCall.name")) }
             if not lists(q, a, x.kwargs, y.kwargs, "BuiltinCall.kwargs")? { return Ok(false) }
             lists(q, a, x.args, y.args, "BuiltinCall.args")
         },
@@ -720,7 +905,7 @@ fn node_eq(
         },
         Kind.FieldInit(x) => {
             let Kind.FieldInit(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "FieldInit.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "FieldInit.name")) }
             push(q, x.value.i, y.value.i)?
             Ok(true)
         },
@@ -742,6 +927,15 @@ fn node_eq(
             let Kind.Block(y) = yn.kind else { return Err(Abort.Internal) }
             if x.is_unsafe != y.is_unsafe or x.is_comptime != y.is_comptime {
                 return Ok(differ(q, "Block"))
+            }
+            if q.pattern {
+                var xs = List(NodeId).init(ds.alloc())
+                defer xs.deinit()
+                var ys = List(NodeId).init(ds.alloc())
+                defer ys.deinit()
+                block_items(a, &x, &mut xs)?
+                block_items(a, &y, &mut ys)?
+                return seq(q, a, xs.as_slice(), ys.as_slice(), "Block.stmts")
             }
             push_opt(q, x.tail, y.tail)?
             lists(q, a, x.stmts, y.stmts, "Block.stmts")
@@ -827,7 +1021,7 @@ fn node_eq(
         },
         Kind.Capture(x) => {
             let Kind.Capture(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i or x.mode != y.mode {
+            if not name_eq(q, a, x.name, y.name)? or x.mode != y.mode {
                 return Ok(differ(q, "Capture"))
             }
             Ok(true)
@@ -865,7 +1059,7 @@ fn node_eq(
         },
         Kind.FieldDecl(x) => {
             let Kind.FieldDecl(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i or
+            if not name_eq(q, a, x.name, y.name)? or
                 x.is_pub != y.is_pub or
                 x.pub_package != y.pub_package or
                 x.is_mut != y.is_mut {
@@ -890,7 +1084,7 @@ fn node_eq(
         },
         Kind.VariantDecl(x) => {
             let Kind.VariantDecl(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "VariantDecl.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "VariantDecl.name")) }
             if not lists(q, a, x.attrs, y.attrs, "VariantDecl.attrs")? { return Ok(false) }
             push_opt(q, x.payload, y.payload)?
             push_opt(q, x.discr, y.discr)?
@@ -1009,7 +1203,7 @@ fn node_eq(
         },
         Kind.Var(x) => {
             let Kind.Var(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "Var.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "Var.name")) }
             push(q, x.value.i, y.value.i)?
             push_opt(q, x.ty, y.ty)?
             Ok(true)
@@ -1044,7 +1238,7 @@ fn node_eq(
         Kind.WildPat => Ok(true),
         Kind.BindPat(x) => {
             let Kind.BindPat(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "BindPat.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "BindPat.name")) }
             if x.mutable != y.mutable { return Ok(differ(q, "BindPat.mutable")) }
             Ok(true)
         },
@@ -1061,7 +1255,7 @@ fn node_eq(
         },
         Kind.FieldPat(x) => {
             let Kind.FieldPat(y) = yn.kind else { return Err(Abort.Internal) }
-            if x.name.i != y.name.i { return Ok(differ(q, "FieldPat.name")) }
+            if not name_eq(q, a, x.name, y.name)? { return Ok(differ(q, "FieldPat.name")) }
             push(q, x.pattern.i, y.pattern.i)?
             Ok(true)
         },

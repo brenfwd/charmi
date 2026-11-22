@@ -97,6 +97,24 @@ class FixTypedTest(unittest.TestCase):
         with open(self.main_path(), encoding="utf-8") as f:
             return f.read()
 
+    def test_a_one_off_pattern_with_a_typed_hole(self) -> None:
+        # fx-pattern: `-e` is a `.Code` rule; `$x: Bag` is checked with sema's types.
+        self.write(TYPED_RULES, TYPED_MAIN)
+        r = run("fix", "-e", "($x: Bag).size() => $x.len()", cwd=self.pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("    let a = bag().len()\n", self.main_text())
+        self.assertIn("    let b = o.size()\n", self.main_text())
+        self.assertIn("fix: 1 rewrite (e: 1)", r.stderr)
+
+    def test_one_off_mistakes(self) -> None:
+        self.write(TYPED_RULES, TYPED_MAIN)
+        for expr, msg in (("$x.size()", "`-e` takes `PATTERN => REPLACEMENT`"),
+                          ("f($) => g()", "a `$` in a pattern is followed by a hole's name"),
+                          ("$x.size() => $y.len()", "the replacement uses `$y`")):
+            r = run("fix", "-e", expr, cwd=self.pkg)
+            self.assertEqual(r.returncode, 2, expr)
+            self.assertIn(msg, r.stderr, expr)
+
     def test_typed_match_rewrites_only_the_typed_receiver(self) -> None:
         self.write(TYPED_RULES, TYPED_MAIN)
         r = run("fix", cwd=self.pkg)
