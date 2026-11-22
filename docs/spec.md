@@ -1104,7 +1104,8 @@ extern "c" {
 | `std.net` | `TcpListener`, `TcpStream`, `UdpSocket` (all linear), DNS lookup, non-blocking mode |
 | `std.event` | readiness-based event loop (`epoll`, `kqueue`) |
 | `std.thread`, `std.sync` | as in 7.4 |
-| `std.fiber` | stackful fibers on `std.event` (7.4): `Scheduler` (one thread), `spawn` with stack size, linear `JoinHandle`, `yield_now`, `sleep`, blocking-style `Conn` / `Listener` over `std.net`, `Inbox(T)` (now `sync.Channel(T)`), `select` (a socket and an `Inbox` at once, D-2950) |
+| `std.fiber` | stackful fibers on `std.event` (7.4): `Scheduler` (one thread), `spawn` with stack size, linear `JoinHandle`, `yield_now`, `sleep`, blocking-style `Conn` / `Listener` over `std.net`, `Inbox(T)` (now `sync.Channel(T)`), `select` (a socket and an `Inbox` at once, D-2950); `Scheduler.init_seeded` runs the runnable fibers in an order drawn from a seed |
+| `std.sim` | deterministic simulation (decision deterministic-sim): under `charmi test --sim [--seed N]` each test's process gets the run's seed (`sim.seed()`), every `fiber.Scheduler` draws its run order from it, and a failed test prints the command that replays it; time is virtual with `time.manual_clock()` |
 | `std.time` | monotonic and wall clock, sleep |
 | `std.math` | checked/wrapping/saturating ops, `min`/`max`/`clamp` with range-preserving signatures, floats |
 | `std.hash` | SipHash, FxHash, CRC32 (no cryptographic hashes: SHA-2, SHA-1 and MD5 live only in `std.crypto`, aws-lc, statically linked) |
