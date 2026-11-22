@@ -476,34 +476,7 @@ fn method_call_on(
         variants.infer_unused_args(ck, bc, c.args)?  // checked, but never evaluated
         return Ok(recv)  // the receiver diverges (D-063)
     }
-    match constrained.find_binding(ck, &bc.v, ast.NodeId { i: e }) {
-        Some(b) => {
-            // An instance calls the member its definition check bound this
-            // call to, before any built-in method (phase 4g, D-199).
-            let cf = match ck.ast.get(ast.NodeId { i: c.callee }) {
-                Some(n) => match n.kind {
-                    ast.Kind.Field(f) => Some(f),
-                    _ => None,
-                },
-                None => None,
-            }
-            match cf {
-                Some(f) => match constrained.bound_method_call(
-                    ck,
-                    bc,
-                    ast.NodeId { i: e },
-                    f,
-                    recv,
-                    b,
-                )? {
-                    Some(h) => return Ok(h),
-                    None => {},
-                },
-                None => {},
-            }
-        },
-        None => {},
-    }
+    if bound_call(ck, bc, e, &c, recv)? is Some(h) { return Ok(h) }
     var cur = calls.auto_deref(ck, recv)?
     let cty = coerce.hty(ck, cur)
     match ck.ts.kind(cty) {
@@ -521,28 +494,7 @@ fn method_call_on(
         Ty.Vector(_) => return check_vector_method(ck, bc, e, cur, st),  // spec 3.6
         _ => {},
     }
-    if text_is(ck, c.name, "bit_cast") {
-        let own = match assoc_get(ck, st, c.name) {
-            Some(_) => is_nominal(ck, st),
-            None => false,
-        }
-        if not own { return check_bit_cast_method(ck, bc, e, cur, st, rty) }  // phase 5g, D-268
-    }
-    if ck.ts.kind(st) is Ty.RawPtr(_) {
-        return check_ptr_method(ck, bc, e, cur, st)
-    }
-    if types.is_meta(&ck.ts, st) {
-        // phase 4e (D-173, D-176)
-        return macro_body.check_meta_method(
-            ck,
-            bc,
-            ast.NodeId { i: e },
-            ast.NodeId { i: c.callee },
-            recv,
-            cur,
-            st,
-        )
-    }
+    if receiver_type_call(ck, bc, e, &c, recv, cur, st, rty)? is Some(h) { return Ok(h) }
     let intish = is_int_t(&mut ck.ts, st) or st == types.COMPTIME_INT
     if intish and (is_checked_method(ck, c.name) or text_is(ck, c.name, "truncate")) {
         return check_int_method(ck, bc, e, cur)
@@ -558,16 +510,8 @@ fn method_call_on(
     let nm_b = nbuf.slice(0, nlen)?
     say_text(ck, c.name)?
     let nm = take(ck)?
-    if builtin and is_query {
-        return variants.check_variant_query(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
-    }
-    if builtin and
-        (text_is(ck, c.name, "map") or
-            (text_is(ck, c.name, "map_err") and types.is_result(&ck.ts, st))) {
-        return variants.check_map(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)
-    }
-    if builtin and variants.convert_method(&mut ck.ts, nm_b, st) is Some(conv) {
-        return variants.check_convert(ck, bc, c.span, c.args, nm_b, conv, cur, st, expected)
+    if builtin_variant_call(ck, bc, &c, cur, st, nm_b, expected, builtin, is_query)? is Some(h) {
+        return Ok(h)
     }
     let is_closure = ck.ts.closure_of(st).is_some()
     if is_closure and text_is(ck, c.name, "call") {
@@ -582,113 +526,15 @@ fn method_call_on(
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
     }
     if is_slice and (text_is(ck, c.name, "get_mut") or text_is(ck, c.name, "slice_mut")) {
-        if not slice_mut {
-            say(ck, "no method named `")?
-            say_text(ck, c.name)?
-            say(ck, "` on type `")?
-            say_ty_plain(ck, rty)?
-            say(ck, "`")?
-            let m = take(ck)?
-            let l = label(ck, "method not found")?
-            say(ck, "`")?
-            say_text(ck, c.name)?
-            say(ck, "` needs a mutable slice `[]mut ")?
-            say_ty(ck, elem)?
-            say(ck, "`; a `[]T` is a shared borrow (phase 5b)")?
-            let hp = take(ck)?
-            report(ck, "N004", m, c.name_span, l, Some(hp))?
-            return give_up(ck, bc, c.args, c.span)
-        }
+        if not slice_mut { return get_mut_on_shared_slice(ck, bc, &c, rty, elem) }
         if hir.is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
-            say(ck, "cannot borrow `")?
-            paths.path_str(ck, cur)?
-            say(ck, "` mutably for `")?
-            say_text(ck, c.name)?
-            say(ck, "`")?
-            let m = take(ck)?
-            let hp = label(
-                ck,
-                "a `[]mut T` grants unique access only while it is reached uniquely (decisions D-014)",
-            )?
-            let csp = coerce.hspan(ck, cur)
-            report(ck, "T006", m, csp, reason, Some(hp))?
-            return give_up(ck, bc, c.args, c.span)
+            return get_mut_not_unique(ck, bc, &c, cur, reason)
         }
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
     }
-    if ck.ts.kind(st) is Ty.Tuple(el) and text_digits(&mut ck.ds, c.name) is Some(k64) {
-        let leading_zero = c.name.len > 1 and match ck.ds.pool.get(c.name).get(0) {
-            Some(ch) => *ch == 48,
-            None => false,
-        }
-        if k64 < el.len as u64 and not leading_zero {
-            let k = k64.truncate(u32)
-            let et = ck.ts.elem(el, k)
-            if calls.is_callable_type(ck, et)? {
-                // `t.0(x)`: a tuple element holding a function (D-090).
-                let fh = mk_field_k(&mut ck.hir, et, c.callee_span, cur, k, c.name)?
-                return calls.call_value(ck, bc, e, fh)
-            }
-        }
-    }
+    if tuple_field_call(ck, bc, e, &c, cur, st)? is Some(h) { return Ok(h) }
     if not is_nominal(ck, st) {
-        match default_method_call(ck, bc, e, recv, cur, st)? {
-            Some(h) => return Ok(h),  // `x.show()` on an `i32` (D-197)
-            None => {},
-        }
-        let prim = is_int_t(&mut ck.ts, st) or
-            st == types.COMPTIME_INT or
-            st == types.BOOL or
-            types.is_float(&ck.ts, st) or
-            st == types.COMPTIME_FLOAT
-        if prim {
-            say(ck, "methods on primitive type `")?
-            say_ty(ck, rty)?
-            say(ck, "` are not supported yet")?
-            let m = take(ck)?
-            let l = label(ck, "not supported yet")?
-            report(ck, "T015", m, c.name_span, l, None)?
-        } else {
-            if elem == types.U8 and str_literal_method(ck, c.base, c.name)?.is_some() {
-                // `"a".cmp("b")`: a literal is a `Str` where only `Str` has the method (patterns unit 2 review);
-                // nothing is reported or checked yet, and `check_method_call` checks the call again.
-                bc.v.retry_literal_as_str = true
-                return expr.err_expr(&mut ck.hir, c.span)
-            }
-            var help: ?Text = None
-            if text_is(ck, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
-                help = Some(label(ck, "`len` is a field: write `.len` without parentheses")?)
-            }
-            if text_is(ck, c.name, "enumerate") and (is_arr or is_slice) {
-                help = Some(
-                    label(
-                        ck,
-                        "`enumerate()` is only available as the iterable of a `for` loop: `for (i, x) in xs.enumerate() { ... }` (decisions D-080)",
-                    )?,
-                )
-            }
-            if help.is_none() and elem == types.U8 {
-                var hb: [32]u8 = [0u8] ** 32
-                let hl = copy_name(&mut ck.ds, c.name, &mut hb)
-                let hn = hb.slice(0, hl)?
-                help = strs.bytes_method_help(ck, hn)?
-            }
-            if help.is_none() and
-                is_str_literal(&ck.ast, c.base) and
-                strs.std_str_type(ck)? is Some(str_t) {
-                help = did_you_mean_method(ck, str_t, c.name, c.name_span)?  // `"abc".length()`: as for a `Str`
-            }
-            say(ck, "no method named `")?
-            say_text(ck, c.name)?
-            say(ck, "` on type `")?
-            say_ty_plain(ck, rty)?
-            say(ck, "`")?
-            let m = take(ck)?
-            let l = label(ck, "method not found")?
-            let help2 = calls.line_start_help(ck, c.callee, help)?  // `.V(..)` on a new line (D-002)
-            report(ck, "N004", m, c.name_span, l, help2)?
-        }
-        return give_up(ck, bc, c.args, c.span)
+        return non_nominal_method(ck, bc, e, &c, recv, cur, st, rty, elem, is_arr, is_slice)
     }
     let asym = assoc_get(ck, st, c.name)
     if asym.is_none() {
@@ -704,95 +550,10 @@ fn method_call_on(
     let sym = match fn_sym {
         Some(s) => s,
         None => {
-            let fidx = if ck.ts.struct_of(st).is_some() and not is_closure {
-                ck.ts.field_index(st, ck.ds.pool.get(nm))
-            } else {
-                None
+            if callable_field_call(ck, bc, e, &c, cur, st, is_closure, nm)? is Some(h) {
+                return Ok(h)
             }
-            if fidx is Some(k) {
-                let fty = ck.ts.field_ty(st, k)
-                if calls.is_callable_type(ck, fty)? {
-                    // `s.f(x)` with a field `f: fn(A) R` (D-090).
-                    if not field_visible(ck, st, k)? {
-                        visibility.report_private_field(ck, st, k, c.name_span)?
-                        return give_up(ck, bc, c.args, c.span)
-                    }
-                    let fh = mk_field_k(&mut ck.hir, fty, c.callee_span, cur, k, c.name)?
-                    return calls.call_value(ck, bc, e, fh)
-                }
-            }
-            if is_closure {
-                say(ck, "no method named `")?
-                say_text(ck, c.name)?
-                say(ck, "` on closure type `")?
-                say_ty_plain(ck, st)?
-                say(ck, "`")?
-                let m = take(ck)?
-                let l = label(ck, "method not found")?
-                let hp = label(
-                    ck,
-                    "a closure has one method, `call`; call it as `c(...)` or `c.call(...)` (decisions D-091)",
-                )?
-                report(ck, "N004", m, c.name_span, l, Some(hp))?
-            } else if ck.ts.struct_of(st).is_some() and
-                ck.ts.field_index(st, ck.ds.pool.get(nm)).is_some() {
-                say(ck, "field `")?
-                say_text(ck, c.name)?
-                say(ck, "` of `")?
-                say_ty(ck, st)?
-                say(ck, "` is not callable")?
-                let m = take(ck)?
-                let l = label(ck, "not a method")?
-                report(ck, "T003", m, c.name_span, l, None)?
-            } else if asym.is_some() {
-                say(ck, "`")?
-                say_ty(ck, st)?
-                say(ck, ".")?
-                say_text(ck, c.name)?
-                say(ck, "` is a constant, not a method")?
-                let m = take(ck)?
-                let l = label(ck, "not a method")?
-                report(ck, "T003", m, c.name_span, l, None)?
-            } else {
-                var help: ?Text = None
-                if types.is_option(&ck.ts, st) {
-                    help = Some(
-                        label(
-                            ck,
-                            "`?T` values have `is_some()`, `is_none()`, `map(f)`, `ok_or(e)`, `ok_or_else(f)`, `as_ref()`, `as_mut()` and `consume(f)`; use `match`, `??` or `?` to get the value",
-                        )?,
-                    )
-                } else if types.is_result(&ck.ts, st) {
-                    help = Some(
-                        label(
-                            ck,
-                            "`E!T` values have `is_ok()`, `is_err()`, `map(f)`, `map_err(f)`, `ok()` and `err()`, and on a hand-back `(E, T)!R` `or_dispose()` and `or_else_back(f)`; use `match` or `?` to get the value",
-                        )?,
-                    )
-                } else if types.is_text_view(&ck.ts, st) and text_is(ck, c.name, "bytes") {
-                    help = Some(
-                        label(
-                            ck,
-                            "`bytes()` was renamed `as_bytes()`, the name every string type shares (decisions D-1825)",
-                        )?,
-                    )
-                } else {
-                    help = default_method_help(ck, st, c.name, c.base_span, rty)?
-                }
-                if help.is_none() {
-                    help = visibility.shadowed_alias_help(ck, bc, ast.NodeId { i: c.base }, c.name)?
-                }
-                if help.is_none() { help = did_you_mean_method(ck, st, c.name, c.name_span)? }
-                say(ck, "no method named `")?
-                say_text(ck, c.name)?
-                say(ck, "` on type `")?
-                say_ty_plain(ck, st)?
-                say(ck, "`")?
-                let m = take(ck)?
-                let l = label(ck, "method not found")?
-                let help2 = calls.line_start_help(ck, c.callee, help)?  // `.V(..)` on a new line (D-002)
-                report(ck, "N004", m, c.name_span, l, help2)?
-            }
+            report_no_method(ck, bc, &c, st, rty, is_closure, asym.is_some(), nm)?
             return give_up(ck, bc, c.args, c.span)
         },
     }
@@ -800,15 +561,7 @@ fn method_call_on(
     let kind_t = match ensure_declared_self_kind(ck, sym, c.span)? {
         None => return give_up(ck, bc, c.args, c.span),
         Some(None) => {
-            let m = not_a_method_message(ck, sym)?
-            let l = label(ck, "not a method")?
-            say(ck, "call it as `")?
-            say_ty(ck, st)?
-            say(ck, ".")?
-            say_text(ck, c.name)?
-            say(ck, "(...)`; methods take `self: Self`, `self: &Self` or `self: &mut Self` first")?
-            let hp = take(ck)?
-            report(ck, "T017", m, c.name_span, l, Some(hp))?
+            report_not_a_method(ck, &c, st, sym)?
             return give_up(ck, bc, c.args, c.span)
         },
         Some(Some(k)) => k,
@@ -825,6 +578,404 @@ fn method_call_on(
     let receiver = adjust_receiver(ck, bc, mrecv, cur, st, kind, c.base_span, c.name)?
     let pre: [_]ExprId = [receiver]
     calls.finish_fn_call(ck, bc, e, sym, (pre[0..1]))
+}
+
+/// An instance calls the member its definition check bound this call to, before any built-in method (phase 4g, D-199).
+fn bound_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    recv: ExprId,
+) Abort!?ExprId {
+    let b = constrained.find_binding(ck, &bc.v, ast.NodeId { i: e }) ?? return Ok(None)
+    let cf = match ck.ast.get(ast.NodeId { i: c.callee }) {
+        Some(n) => match n.kind {
+            ast.Kind.Field(f) => Some(f),
+            _ => None,
+        },
+        None => None,
+    }
+    match cf {
+        Some(f) => return constrained.bound_method_call(ck, bc, ast.NodeId { i: e }, f, recv, b),
+        None => {},
+    }
+    Ok(None)
+}
+
+/// A method call on a view, vector, raw pointer or meta type, or `bit_cast`: its own checker, none for other receivers.
+fn receiver_type_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    rty: TypeId,
+) Abort!?ExprId {
+    match ck.ts.kind(st) {
+        Ty.Dyn(_) => return Ok(Some(views.check_view_call(ck, bc, e, cur, st)?)),  // phase 4h, D-201
+        Ty.LinearDyn(_) => return Ok(Some(views.check_ldyn_call(ck, bc, e, recv, cur, st)?)),  // phase 5c, D-238
+        Ty.Vector(_) => return Ok(Some(check_vector_method(ck, bc, e, cur, st)?)),  // spec 3.6
+        _ => {},
+    }
+    if text_is(ck, c.name, "bit_cast") {
+        let own = match assoc_get(ck, st, c.name) {
+            Some(_) => is_nominal(ck, st),
+            None => false,
+        }
+        if not own { return Ok(Some(check_bit_cast_method(ck, bc, e, cur, st, rty)?)) }  // phase 5g, D-268
+    }
+    if ck.ts.kind(st) is Ty.RawPtr(_) {
+        return Ok(Some(check_ptr_method(ck, bc, e, cur, st)?))
+    }
+    if types.is_meta(&ck.ts, st) {
+        // phase 4e (D-173, D-176)
+        return Ok(
+            Some(
+                macro_body.check_meta_method(
+                    ck,
+                    bc,
+                    ast.NodeId { i: e },
+                    ast.NodeId { i: c.callee },
+                    recv,
+                    cur,
+                    st,
+                )?,
+            ),
+        )
+    }
+    Ok(None)
+}
+
+/// `is_some` / `map` / `ok_or` and the other methods of the built-in `?T` and `E!T` types, none for another method.
+fn builtin_variant_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    cur: ExprId,
+    st: TypeId,
+    nm_b: []u8,
+    expected: ?TypeId,
+    builtin: bool,
+    is_query: bool,
+) Abort!?ExprId {
+    if builtin and is_query {
+        return Ok(
+            Some(variants.check_variant_query(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)?),
+        )
+    }
+    if builtin and
+        (text_is(ck, c.name, "map") or
+            (text_is(ck, c.name, "map_err") and types.is_result(&ck.ts, st))) {
+        return Ok(Some(variants.check_map(ck, bc, c.span, c.args, nm_b, c.name_span, cur, st)?))
+    }
+    if builtin and variants.convert_method(&mut ck.ts, nm_b, st) is Some(conv) {
+        return Ok(
+            Some(variants.check_convert(ck, bc, c.span, c.args, nm_b, conv, cur, st, expected)?),
+        )
+    }
+    Ok(None)
+}
+
+/// `get_mut` / `slice_mut` on a `[]T`, which is a shared borrow (phase 5b).
+fn get_mut_on_shared_slice(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    rty: TypeId,
+    elem: TypeId,
+) Abort!ExprId {
+    say(ck, "no method named `")?
+    say_text(ck, c.name)?
+    say(ck, "` on type `")?
+    say_ty_plain(ck, rty)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = label(ck, "method not found")?
+    say(ck, "`")?
+    say_text(ck, c.name)?
+    say(ck, "` needs a mutable slice `[]mut ")?
+    say_ty(ck, elem)?
+    say(ck, "`; a `[]T` is a shared borrow (phase 5b)")?
+    let hp = take(ck)?
+    report(ck, "N004", m, c.name_span, l, Some(hp))?
+    return give_up(ck, bc, c.args, c.span)
+}
+
+/// `get_mut` / `slice_mut` on a place that is not reached uniquely (decisions D-014).
+fn get_mut_not_unique(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    cur: ExprId,
+    reason: Text,
+) Abort!ExprId {
+    say(ck, "cannot borrow `")?
+    paths.path_str(ck, cur)?
+    say(ck, "` mutably for `")?
+    say_text(ck, c.name)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let hp = label(
+        ck,
+        "a `[]mut T` grants unique access only while it is reached uniquely (decisions D-014)",
+    )?
+    let csp = coerce.hspan(ck, cur)
+    report(ck, "T006", m, csp, reason, Some(hp))?
+    return give_up(ck, bc, c.args, c.span)
+}
+
+/// `t.0(x)`: a tuple element holding a function (D-090), none for another method on a tuple.
+fn tuple_field_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    if ck.ts.kind(st) is Ty.Tuple(el) and text_digits(&mut ck.ds, c.name) is Some(k64) {
+        let leading_zero = c.name.len > 1 and match ck.ds.pool.get(c.name).get(0) {
+            Some(ch) => *ch == 48,
+            None => false,
+        }
+        if k64 < el.len as u64 and not leading_zero {
+            let k = k64.truncate(u32)
+            let et = ck.ts.elem(el, k)
+            if calls.is_callable_type(ck, et)? {
+                // `t.0(x)`: a tuple element holding a function (D-090).
+                let fh = mk_field_k(&mut ck.hir, et, c.callee_span, cur, k, c.name)?
+                return Ok(Some(calls.call_value(ck, bc, e, fh)?))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A method call on a primitive type (T015).
+fn report_prim_method(ck: &mut Checker, c: &MCall, rty: TypeId) Abort!void {
+    say(ck, "methods on primitive type `")?
+    say_ty(ck, rty)?
+    say(ck, "` are not supported yet")?
+    let m = take(ck)?
+    let l = label(ck, "not supported yet")?
+    report(ck, "T015", m, c.name_span, l, None)?
+    Ok()
+}
+
+/// N004 for an unknown method on a non-nominal type, with the help for the common mistakes; a string literal is retried as a `Str`.
+fn report_no_builtin_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    rty: TypeId,
+    elem: TypeId,
+    is_arr: bool,
+    is_slice: bool,
+) Abort!?ExprId {
+    if elem == types.U8 and str_literal_method(ck, c.base, c.name)?.is_some() {
+        // `"a".cmp("b")`: a literal is a `Str` where only `Str` has the method (patterns unit 2 review);
+        // nothing is reported or checked yet, and `check_method_call` checks the call again.
+        bc.v.retry_literal_as_str = true
+        return Ok(Some(expr.err_expr(&mut ck.hir, c.span)?))
+    }
+    var help: ?Text = None
+    if text_is(ck, c.name, "len") and (is_arr or is_slice) and c.args.len == 0 {
+        help = Some(label(ck, "`len` is a field: write `.len` without parentheses")?)
+    }
+    if text_is(ck, c.name, "enumerate") and (is_arr or is_slice) {
+        help = Some(
+            label(
+                ck,
+                "`enumerate()` is only available as the iterable of a `for` loop: `for (i, x) in xs.enumerate() { ... }` (decisions D-080)",
+            )?,
+        )
+    }
+    if help.is_none() and elem == types.U8 {
+        var hb: [32]u8 = [0u8] ** 32
+        let hl = copy_name(&mut ck.ds, c.name, &mut hb)
+        let hn = hb.slice(0, hl)?
+        help = strs.bytes_method_help(ck, hn)?
+    }
+    if help.is_none() and
+        is_str_literal(&ck.ast, c.base) and
+        strs.std_str_type(ck)? is Some(str_t) {
+        help = did_you_mean_method(ck, str_t, c.name, c.name_span)?  // `"abc".length()`: as for a `Str`
+    }
+    say(ck, "no method named `")?
+    say_text(ck, c.name)?
+    say(ck, "` on type `")?
+    say_ty_plain(ck, rty)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = label(ck, "method not found")?
+    let help2 = calls.line_start_help(ck, c.callee, help)?      // `.V(..)` on a new line (D-002)
+    report(ck, "N004", m, c.name_span, l, help2)?
+    Ok(None)
+}
+
+/// A method call on a non-nominal receiver: an interface default (D-197) or a diagnostic.
+fn non_nominal_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    rty: TypeId,
+    elem: TypeId,
+    is_arr: bool,
+    is_slice: bool,
+) Abort!ExprId {
+    match default_method_call(ck, bc, e, recv, cur, st)? {
+        Some(h) => return Ok(h),  // `x.show()` on an `i32` (D-197)
+        None => {},
+    }
+    let prim = is_int_t(&mut ck.ts, st) or
+        st == types.COMPTIME_INT or
+        st == types.BOOL or
+        types.is_float(&ck.ts, st) or
+        st == types.COMPTIME_FLOAT
+    if prim {
+        report_prim_method(ck, c, rty)?
+    } else if report_no_builtin_method(ck, bc, c, rty, elem, is_arr, is_slice)? is Some(h) {
+        return Ok(h)
+    }
+    give_up(ck, bc, c.args, c.span)
+}
+
+/// `s.f(x)` with a field `f: fn(A) R` (D-090), none when the receiver has no such field.
+fn callable_field_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    cur: ExprId,
+    st: TypeId,
+    is_closure: bool,
+    nm: Text,
+) Abort!?ExprId {
+    let fidx = if ck.ts.struct_of(st).is_some() and not is_closure {
+        ck.ts.field_index(st, ck.ds.pool.get(nm))
+    } else {
+        None
+    }
+    if fidx is Some(k) {
+        let fty = ck.ts.field_ty(st, k)
+        if calls.is_callable_type(ck, fty)? {
+            // `s.f(x)` with a field `f: fn(A) R` (D-090).
+            if not field_visible(ck, st, k)? {
+                visibility.report_private_field(ck, st, k, c.name_span)?
+                return Ok(Some(give_up(ck, bc, c.args, c.span)?))
+            }
+            let fh = mk_field_k(&mut ck.hir, fty, c.callee_span, cur, k, c.name)?
+            return Ok(Some(calls.call_value(ck, bc, e, fh)?))
+        }
+    }
+    Ok(None)
+}
+
+/// The diagnostic for a method call that names no method of a nominal receiver.
+fn report_no_method(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    st: TypeId,
+    rty: TypeId,
+    is_closure: bool,
+    has_assoc: bool,
+    nm: Text,
+) Abort!void {
+    if is_closure {
+        say(ck, "no method named `")?
+        say_text(ck, c.name)?
+        say(ck, "` on closure type `")?
+        say_ty_plain(ck, st)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "method not found")?
+        let hp = label(
+            ck,
+            "a closure has one method, `call`; call it as `c(...)` or `c.call(...)` (decisions D-091)",
+        )?
+        report(ck, "N004", m, c.name_span, l, Some(hp))?
+    } else if ck.ts.struct_of(st).is_some() and
+        ck.ts.field_index(st, ck.ds.pool.get(nm)).is_some() {
+        say(ck, "field `")?
+        say_text(ck, c.name)?
+        say(ck, "` of `")?
+        say_ty(ck, st)?
+        say(ck, "` is not callable")?
+        let m = take(ck)?
+        let l = label(ck, "not a method")?
+        report(ck, "T003", m, c.name_span, l, None)?
+    } else if has_assoc {
+        say(ck, "`")?
+        say_ty(ck, st)?
+        say(ck, ".")?
+        say_text(ck, c.name)?
+        say(ck, "` is a constant, not a method")?
+        let m = take(ck)?
+        let l = label(ck, "not a method")?
+        report(ck, "T003", m, c.name_span, l, None)?
+    } else {
+        var help: ?Text = None
+        if types.is_option(&ck.ts, st) {
+            help = Some(
+                label(
+                    ck,
+                    "`?T` values have `is_some()`, `is_none()`, `map(f)`, `ok_or(e)`, `ok_or_else(f)`, `as_ref()`, `as_mut()` and `consume(f)`; use `match`, `??` or `?` to get the value",
+                )?,
+            )
+        } else if types.is_result(&ck.ts, st) {
+            help = Some(
+                label(
+                    ck,
+                    "`E!T` values have `is_ok()`, `is_err()`, `map(f)`, `map_err(f)`, `ok()` and `err()`, and on a hand-back `(E, T)!R` `or_dispose()` and `or_else_back(f)`; use `match` or `?` to get the value",
+                )?,
+            )
+        } else if types.is_text_view(&ck.ts, st) and text_is(ck, c.name, "bytes") {
+            help = Some(
+                label(
+                    ck,
+                    "`bytes()` was renamed `as_bytes()`, the name every string type shares (decisions D-1825)",
+                )?,
+            )
+        } else {
+            help = default_method_help(ck, st, c.name, c.base_span, rty)?
+        }
+        if help.is_none() {
+            help = visibility.shadowed_alias_help(ck, bc, ast.NodeId { i: c.base }, c.name)?
+        }
+        if help.is_none() { help = did_you_mean_method(ck, st, c.name, c.name_span)? }
+        say(ck, "no method named `")?
+        say_text(ck, c.name)?
+        say(ck, "` on type `")?
+        say_ty_plain(ck, st)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "method not found")?
+        let help2 = calls.line_start_help(ck, c.callee, help)?  // `.V(..)` on a new line (D-002)
+        report(ck, "N004", m, c.name_span, l, help2)?
+    }
+    Ok()
+}
+
+/// T017: the called function takes no `self`.
+fn report_not_a_method(ck: &mut Checker, c: &MCall, st: TypeId, sym: SymId) Abort!void {
+    let m = not_a_method_message(ck, sym)?
+    let l = label(ck, "not a method")?
+    say(ck, "call it as `")?
+    say_ty(ck, st)?
+    say(ck, ".")?
+    say_text(ck, c.name)?
+    say(ck, "(...)`; methods take `self: Self`, `self: &Self` or `self: &mut Self` first")?
+    let hp = take(ck)?
+    report(ck, "T017", m, c.name_span, l, Some(hp))?
+    Ok()
 }
 
 /// `p.add(n)` / `p.sub(n)`: pointer arithmetic by `n` elements, unsafe only
