@@ -373,6 +373,43 @@ class RefactorTest(unittest.TestCase):
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
 
+    def test_variants_named_with_a_leading_dot(self):
+        # `.Timeout` names a variant of the enum sema infers: the rename edits it, references list it.
+        text = textwrap.dedent("""\
+            pub const Wait = enum { Ready, Timeout }
+
+            fn code(w: Wait) u32 {
+                match w {
+                    .Ready => 0,
+                    .Timeout => 2,
+                }
+            }
+
+            pub fn late(r: Wait!u32) u32 {
+                match r {
+                    Ok(_) => code(.Timeout),
+                    Err(e) => code(e),
+                }
+            }
+            """)
+        self.write("src/wait.charmi", text)
+        c = LspClient()
+        c.initialize()
+        try:
+            uri = uri_of(os.path.join(self.tmp, "src/wait.charmi"))
+            c.open(uri, text)
+            refs = c.request("textDocument/references", {
+                "textDocument": {"uri": uri}, "position": offset_to_pos(text, text.index("Timeout")),
+                "context": {"includeDeclaration": True}})
+            self.assertEqual(len(refs), 3, refs)
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        r = self.run_charmc("rename", "src/wait.charmi:Wait.Timeout", "TimedOut")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        renamed = self.read("src/wait.charmi")
+        self.assertIn(".TimedOut => 2,", renamed)
+        self.assertIn("code(.TimedOut)", renamed)
+
 
 if __name__ == "__main__":
     unittest.main()
