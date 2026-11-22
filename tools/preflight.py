@@ -217,9 +217,11 @@ def run_preflight(
         if stage1 and not exact_wasm_cached:
             if not quiet:
                 print(f"preflight: checking D-1953 wasm-seed compatibility with {stage1} ...")
+            # From the root, not charmc/: the seed would build charmc/charmi.toml's [fmt] plugins with a std lookup
+            # that fails there; this check is about the seed's language, not the style rules.
             r = subprocess.run(
-                [stage1, "check", "src/main.charmi", "--stdlib", os.path.join(root, "std")],
-                cwd=os.path.join(root, "charmc"),
+                [stage1, "check", "charmc/src/main.charmi", "--stdlib", os.path.join(root, "std")],
+                cwd=root,
             )
             if r.returncode != 0:
                 print(
