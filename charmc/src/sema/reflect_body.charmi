@@ -11,6 +11,7 @@
 // (`Checker.target`, `BodyChecker.features`) 8h's: TEMP(8r) shims in
 // sema/pending.charmi until they land.
 
+import artifacts
 import ast
 import ast.Ast
 import ast.Kind
@@ -290,6 +291,14 @@ const TYPED_INTRINSICS: [_]TypedSpec = [
         is_unsafe: false,
         params: ["name", "data", "", ""],
         types: ["[]u8", "[]u8", "", ""],
+        n: 2,
+        ret: "void",
+    },
+    TypedSpec {
+        name: "build.emit",
+        is_unsafe: false,
+        params: ["path", "bytes", "", ""],
+        types: ["comptime []u8", "comptime []u8", "", ""],
         n: 2,
         ret: "void",
     },
@@ -1675,6 +1684,7 @@ fn typed_in(
             }
             return int_lit(ck, types.U8, sp, raw as u128)  // D-2155
         },
+        "build.emit" => return build_emit(ck, bc, c, sp, f),
         "build.feature" => {
             let a0 = arg_at(ck, c, 0)?
             let st = ck.ts.slice(types.U8, false)?
@@ -1873,6 +1883,98 @@ fn build_feature(ck: &mut Checker, sp: Span, argsp: Span, fname: []u8) Abort!Exp
     }
     expr.error(ck, features.CODE, m, Some(argsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
     err_expr(ck, sp)
+}
+
+// `std.build.emit(path, bytes)` at `sp` (module `artifacts`): in run-time code both
+// arguments are evaluated now and the artifact is recorded as the call is checked (once per instance of a
+// generic); in a `comptime` block the call stays an intrinsic the evaluator records, so a loop can emit one
+// artifact per round.  A generic pre-check or definition check records nothing: its types are placeholders.
+fn build_emit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    sp: Span,
+    f: resolve.FnSym,
+) Abort!ExprId {
+    if ck.v.prechecking > 0 or bc.v.precheck or ck.v.defn_checks > 0 {
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return ck.hir.add_expr(types.VOID, sp, HExprKind.VoidLit)
+    }
+    let st = ck.ts.slice(types.U8, false)?
+    let path_arg = arg_at(ck, c, 0)?
+    let bytes_arg = arg_at(ck, c, 1)?
+    if expr.in_comptime(&bc.ct) {
+        let p = coerce.arg_to(ck, bc, path_arg, st)?
+        let b = coerce.arg_to(ck, bc, bytes_arg, st)?
+        if core.is_err(hty(ck, p)) or core.is_err(hty(ck, b)) { return err_expr(ck, sp) }
+        return mk_intrinsic(&mut ck.hir, types.VOID, sp, f.intrinsic, &[p, b], None)
+    }
+    // Evaluated at compile time like `@compile_error`'s message: a call such as `man(Args)` is fine.
+    var buf = List(u8).init(ck.alloc)
+    defer buf.deinit()
+    if not builtins.comptime_bytes(ck, bc, path_arg, "evaluating this artifact path", &mut buf)? {
+        return err_expr(ck, sp)
+    }
+    let path = ck.ds.text(buf.as_slice())?
+    let why = artifacts.path_problem(buf.as_slice())
+    buf.clear()
+    if not builtins.comptime_bytes(
+        ck,
+        bc,
+        bytes_arg,
+        "evaluating these artifact contents",
+        &mut buf,
+    )? {
+        return err_expr(ck, sp)
+    }
+    let bytes = ck.ds.text(buf.as_slice())?
+    buf.deinit()
+    let psp = node_span(ck, path_arg)
+    if why is Some(w) {
+        let r = artifacts.bad_path_report(&mut ck.ds, path, w)?
+        expr.error(
+            ck,
+            artifacts.CODE,
+            r.message,
+            Some(psp),
+            r.label,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(r.help),
+        )?
+        return err_expr(ck, sp)
+    }
+    if artifacts.record(&mut ck.ds, path, bytes, sp)? is Some(clash) {
+        let first = clash.first
+        let again = first.same(&sp)
+        let r = artifacts.conflict_report(&mut ck.ds, path, clash, again)?
+        if again {
+            expr.error(
+                ck,
+                artifacts.CODE,
+                r.message,
+                Some(sp),
+                r.label,
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                Some(r.help),
+            )?
+        } else {
+            let l = artifacts.first_label(&mut ck.ds, first)?
+            expr.error(
+                ck,
+                artifacts.CODE,
+                r.message,
+                Some(sp),
+                r.label,
+                &[l],
+                &expr.NO_NOTES,
+                Some(r.help),
+            )?
+        }
+        return err_expr(ck, sp)
+    }
+    ck.hir.add_expr(types.VOID, sp, HExprKind.VoidLit)
 }
 
 // `std.build.option(T, "name")` at `sp` (D-2151): the value of the calling
