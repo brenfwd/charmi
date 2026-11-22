@@ -9,20 +9,14 @@ that the dataflow stays linear in the size of the program."""
 from __future__ import annotations
 
 import glob
-import hashlib
-import json
 import os
-import pickle
 import subprocess
-import sys
 import tempfile
-import threading
-import time
 import unittest
 
 from tests import compiler
 
-from tests.procs import corpus_wide, each_result, performance
+from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -30,11 +24,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(compiler.command() + args, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=600)
-
-
-def every_charmi_file() -> list[str]:
-    # files only: tests/reject/n009_module_is_dir has a directory named `data.charmi`
-    return sorted(p for p in glob.glob(os.path.join(ROOT, "**", "*.charmi"), recursive=True) if os.path.isfile(p))
 
 
 # ---------------------------------------------------------------------------
@@ -105,62 +94,6 @@ TICKET = """const Ticket = linear struct {
 """
 
 
-def shape_nested(n: int) -> str:
-    out = ["fn f(buf: []mut u32, w: &u32) u32 {\n    var s: u32 = *w\n"]
-    for k in range(n):
-        out.append("    " * (k + 1) + f"for i{k} in 0usize..2 {{\n")
-        out.append("    " * (k + 2) + "defer { s = s +% 0 }\n")
-        out.append("    " * (k + 2) + f"if i{k} == 1 {{ continue }}\n")
-    ind = "    " * (n + 1)
-    out.append(ind + "let t = Ticket { id: 1 }\n")
-    out.append(ind + "if i0 < buf.len { buf[i0] = buf[i0] +% 1 }\n")
-    out.append(ind + "if s > 100 {\n" + ind + "    s = s +% t.redeem()\n" + ind + "    break\n" + ind + "}\n")
-    out.append(ind + "s = s +% t.redeem()\n")
-    for k in range(n - 1, -1, -1):
-        out.append("    " * (k + 1) + "}\n")
-    out.append("    s\n}\n")
-    return "".join(out)
-
-
-def shape_arms(n: int) -> str:
-    out = ["fn f(x: u32, t: Ticket) u32 {\n    match x {\n"]
-    for k in range(n):
-        out.append(f"        {k} => t.redeem() +% {k},\n")
-    out.append("        _ => t.redeem(),\n    }\n}\n")
-    return "".join(out)
-
-
-def shape_straight(n: int) -> str:
-    out = ["fn f(buf: []mut u32) u32 {\n    var s: u32 = 0\n"]
-    for k in range(n // 2):
-        out.append(f"    let t{k} = Ticket {{ id: {k} }}\n    s = s +% t{k}.redeem()\n")
-    out.append("    if buf.len > 0 { buf[0] = s }\n    s\n}\n")
-    return "".join(out)
-
-
-def shape_unrolled(n: int) -> str:
-    return (f"fn f() u32 {{\n    var s: u32 = 0\n    comptime for i in 0u32..{n} {{\n"
-            "        let t = Ticket { id: i }\n"
-            "        if i > 3 { s = s +% t.redeem() } else { s = s +% 1 +% t.redeem() }\n    }\n    s\n}\n")
-
-
-def shape_loops(n: int) -> str:
-    out = ["fn f(t: Ticket) u32 {\n    var s: u32 = 0\n"]
-    for _k in range(n):
-        out.append("    for i in 0u32..3 {\n        defer { s = s +% 0 }\n        if i == 1 { continue }\n"
-                   "        if s > 1000 { break }\n        s = s +% i\n    }\n")
-    out.append("    s +% t.redeem()\n}\n")
-    return "".join(out)
-
-
-def shape_untaken(with_branch: bool) -> str:
-    branch = ""
-    if with_branch:
-        branch = ("    comptime if SLOW {\n        var i: u32 = 0\n        loop {\n            let t = Ticket { id: i }\n"
-                  "            i = i +% t.redeem()\n            if i > 9 { break }\n        }\n    }\n")
-    return "const SLOW = false\nfn f(t: Ticket) u32 {\n" + branch + "    t.redeem()\n}\n"
-
-
 CHECKERS = ("linearity", "borrow", "borrow_live", "ranges_live")
 
 
@@ -173,10 +106,6 @@ class ShapeTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-    def per_block(self, c: dict[str, int], checker: str) -> float:
-        return c[checker + "_visits"] / c[checker + "_blocks"]
-
-
 # ---------------------------------------------------------------------------
 # Item 5: the kind caches
 
@@ -185,31 +114,8 @@ class ShapeTests(unittest.TestCase):
 # Item 7: the std AST cache
 
 
-def lexer_field(x: object, name: str) -> object:
-    # Slotted dataclasses (Token) have no __dict__.
-    for slot in type(x).__slots__:  # type: ignore[attr-defined]
-        if slot == name:
-            return object.__getattribute__(x, slot)
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Items 1, 9: phase times and the checker budget
-
-
-def stage_cpu(path: str) -> tuple[float, dict]:
-    tmp = tempfile.mkdtemp(prefix="charmi-5i-pt-")
-    times = os.path.join(tmp, "t.jsonl")
-    env = dict(os.environ)
-    env["CHARMI_PHASE_TIMES"] = times
-    r = charmi0(["check", path], env)
-    assert r.returncode == 0, r.stderr
-    with open(times, encoding="utf-8") as f:
-        rec = json.loads(f.readline())
-    import shutil
-    shutil.rmtree(tmp, ignore_errors=True)
-    st = rec["stages"]
-    return st.get("stage_linearity", 0.0) + st.get("stage_borrow", 0.0) + st.get("stage_ranges", 0.0), rec
 
 
 # stage_linearity + stage_borrow + stage_ranges of `check

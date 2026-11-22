@@ -746,10 +746,6 @@ def describe_error(f: str, code: str, line: int | str, entry: str) -> str:
     return f"{code} at {format_location(line)}{in_file(f, entry)}"
 
 
-def pair_key(pair: tuple[str, int]) -> tuple[int, str]:
-    return (pair[1], pair[0])
-
-
 def triple_key(t: tuple[str, str, int | str]) -> tuple[str, int, str, str]:
     if isinstance(t[2], int):
         return (t[0], t[2], "", t[1])
@@ -834,13 +830,6 @@ def error_triples(diags: list[ShortDiag], root: str, cwd: str = ROOT,
             f = rel_file(d.path, root, cwd)
             out.add((f, d.code, normalize_location(f, d.line)))
     return out
-
-
-def format_pairs(pairs: set[tuple[str, int]] | list[tuple[str, int]]) -> str:
-    items = sorted(set(pairs), key=pair_key)
-    if len(items) == 0:
-        return "(none)"
-    return ", ".join(f"{code} at line {line}" for code, line in items)
 
 
 def format_errors(errors: set[tuple[str, str, int]], entry: str) -> str:
