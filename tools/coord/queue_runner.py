@@ -13,11 +13,14 @@ start it in the background); red means not queued.
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next train
 
-Nothing is bounced and nothing is bisected.  A merge conflict only in generated files (goldens, VS Code snapshots)
+A merge conflict only in generated files (goldens, VS Code snapshots)
 takes either side, and the regen stage regenerates them; any other conflict merges nothing of that lane, logs
 `CONFLICT <lane> <files>` and waits for a fixer to push the resolved merge to origin/integ.  A red stage logs
-`RED <stage> ... (./x why queue)` and waits, with no deadline, for a new commit on origin/integ; the train then
-starts again from preflight.  The runner cannot spawn agents: the coordinator spawns one fixer per RED or CONFLICT
+`RED <stage> ... (./x why queue)`, but first the runner bisects: it probes prefixes of the train (master plus the
+first k lanes, stages up to the red one, nothing published) and evicts the lane that makes the shortest red prefix red:
+`EVICTED <lane> <stage> <evidence>`, the lane back in pending/ (held until its branch moves), the rest merged again and
+landed.  A red it cannot pin on a lane (master itself red, a flake, a push or fetch stage) waits, with no deadline,
+for a new commit on origin/integ; the train then starts again from preflight.  The runner cannot spawn agents: the coordinator spawns one fixer per RED or CONFLICT (not for an EVICTED)
 (charmi-coordinator).  Lanes added meanwhile wait for the next train.  If master moved during the train, origin/master
 is merged into integ and only the spot checks run again before the push.
 
@@ -60,6 +63,10 @@ GATE_CPU_WEIGHT = "10000"
 GATE_IO_WEIGHT = "10000"
 GATED_KEEP = 40  # gated-tree records kept for master-ci
 GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
+
+
+# A red train bisects its lanes and evicts the culprit; False: every red waits for a fixer.
+EVICT = True
 
 
 def queue_dir() -> str:
@@ -145,6 +152,7 @@ class Entry:
             data = json.load(f)
         self.lane: str = data["lane"]
         self.cached_tests: str = data.get("tests", "")
+        self.evicted_at: str = data.get("evicted_at", "")  # the lane tip a red train evicted it at ("" if never)
         self.ref = f"origin/{self.lane}"
 
     @property
@@ -166,7 +174,7 @@ class Entry:
                     data = json.load(f)
             except (FileNotFoundError, json.JSONDecodeError):  # gone or unreadable while in the train; record it all the same
                 data = {"lane": self.lane, "tests": self.cached_tests}
-            data.update(extra, **({"finished": now()} if kind != "train" else {}))
+            data.update(extra, **({"finished": now()} if kind not in ("train", "pending") else {}))
             write_entry(target, data)
             if target != self.path:
                 with contextlib.suppress(FileNotFoundError):
@@ -621,13 +629,9 @@ def push_integ(worktree: str, force: bool = False) -> bool:
     return git(worktree, "push", "-q", *(["-f"] if force else []), "origin", f"HEAD:refs/heads/{INTEG}").returncode == 0
 
 
-def start_train(worktree: str, train: list[Entry], steps) -> None:
-    """Merge every lane of the train onto origin/master and publish the result as origin/integ.  A lane that
-    conflicts outside the generated files is not merged: CONFLICT is logged and the train waits for its fixer."""
-    for e in train:
-        e.move("train")
-    log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
-    steps.begin()
+def merge_train(worktree: str, train: list[Entry]) -> list[str]:
+    """Reset to origin/master, merge every lane of the train and publish the result as origin/integ; the lanes
+    that conflict outside the generated files, logged as CONFLICT."""
     _, _, skipped = merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in train])
     # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
     # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
@@ -638,7 +642,17 @@ def start_train(worktree: str, train: list[Entry], steps) -> None:
         lane = ref.removeprefix("origin/")
         log(f"CONFLICT {lane} {', '.join(why)[:300]} (a fixer merges origin/{lane} into origin/{INTEG} and pushes)")
     log(f"MERGED origin/{INTEG} at {short(worktree)}")
-    if skipped:
+    return [ref for ref, _ in skipped]
+
+
+def start_train(worktree: str, train: list[Entry], steps) -> None:
+    """Merge every lane of the train onto origin/master and publish the result as origin/integ.  A lane that
+    conflicts outside the generated files is not merged: CONFLICT is logged and the train waits for its fixer."""
+    for e in train:
+        e.move("train")
+    log(f"TRAIN {len(train)} lane(s): {' '.join(e.lane for e in train)}")
+    steps.begin()
+    if merge_train(worktree, train):
         await_fix(worktree, steps)
 
 
@@ -683,15 +697,20 @@ def record_gated(worktree: str, gate_output: str) -> None:
             os.remove(old)
 
 
-def run_stages(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
+def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True) -> tuple[str, str]:
     """preflight, regen, spot checks, full gate on HEAD (= origin/integ); ("", "") when all are green, else the
-    first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts)."""
+    first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
+    A probe of the eviction bisect stops after stage `upto` and publishes nothing."""
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
               ("full gate", steps.gate))
     for name, run in stages:
         ok, out = run()
         if not ok:
             return name, out
+        if not publish:
+            if name == upto:
+                break
+            continue
         # A green stage that committed is published, so that landing sees integ at the head it gated: regen commits
         # the generated files, and the full gate merges a moved origin/master into HEAD (gate.sh, rebase_auto.sh).
         # Unpublished, that merge made land() take integ for moved by a fixer and start the train again, forever
@@ -741,6 +760,64 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
         log(f"PASS spot checks at {short(worktree)} (on the new master)")
 
 
+# Stages whose red says nothing about one lane: bisecting them would blame the wrong one.
+UNPINNABLE_STAGES = ("push", "fetch", "moved", "conflict")
+
+
+def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[bool, str]:
+    """Is `stage` (or one before it) red on origin/master plus `lanes` merged, with nothing published?"""
+    git(worktree, "reset", "-q", "--hard", "origin/master")
+    merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in lanes])
+    red, out = run_stages(worktree, steps, lanes, upto=stage, publish=False)
+    return bool(red), out
+
+
+def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[Entry, str] | None:
+    """The lane that turns the train red: the shortest prefix of the train (in merge order) that is red ends in it,
+    found by binary search; its output is the evidence.  None when the failure is not one lane's: master itself red,
+    or the full train not red when probed again (a flake)."""
+    green, red = 0, len(train)  # prefix sizes known (or assumed, for the whole train) green and red
+    evidence = ""
+    while red - green > 1:
+        mid = (green + red) // 2
+        is_red, out = probe_red(worktree, steps, train[:mid], stage)
+        if is_red:
+            red, evidence = mid, out
+        else:
+            green = mid
+    if red == len(train):  # the whole train was only assumed red
+        is_red, out = probe_red(worktree, steps, train[:red], stage)
+        if not is_red:
+            return None
+        evidence = out
+    if green == 0 and probe_red(worktree, steps, [], stage)[0]:
+        return None
+    return train[red - 1], evidence
+
+
+def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
+    """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
+    rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
+    if stage in UNPINNABLE_STAGES:
+        return False
+    found = find_culprit(worktree, steps, train, stage)
+    if found is None:
+        git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
+        return False
+    culprit, evidence = found
+    log(f"EVICTED {culprit.lane} {stage} {last_lines(evidence)} (back to pending, held until origin/{culprit.lane} "
+        f"moves; its author or a fixer fixes it)")
+    culprit.move("pending", evicted_at=rev(worktree, culprit.ref), evicted_stage=stage)
+    train.remove(culprit)
+    merge_train(worktree, train)
+    return True
+
+
+def held(worktree: str, entry: Entry) -> bool:
+    """An evicted lane whose branch has not moved since: it would turn the next train red again."""
+    return bool(entry.evicted_at) and entry.evicted_at == rev(worktree, entry.ref)
+
+
 def unmerged(worktree: str, train: list[Entry]) -> list[str]:
     """The train's lanes whose branch is not in origin/integ: a fix that resolved some conflicts but not all, or that
     rebuilt integ without a lane.  Landing then would record those lanes as landed without their work."""
@@ -769,6 +846,10 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             continue
         if stage == "conflict":
             log(out)
+        elif EVICT and evict_culprit(worktree, steps, train, stage):
+            if not train:
+                return
+            continue
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {last_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
@@ -802,7 +883,7 @@ def next_train(worktree: str, steps) -> list[Entry]:
             if f.read().strip() == integ:
                 await_fix(worktree, steps)
         return train
-    train += pending()
+    train += [e for e in pending() if not held(worktree, e)]
     for e in list(train):
         if git(worktree, "merge-base", "--is-ancestor", e.ref, "origin/master").returncode == 0:
             train.remove(e)  # landed some other way since it was queued

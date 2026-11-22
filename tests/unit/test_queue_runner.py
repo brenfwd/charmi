@@ -115,6 +115,12 @@ class TrainTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.worktree = qr.ensure_worktree(self.main)
         self.steps = FakeSteps(self.worktree)
+        self.set_evict(False)  # the fixer path; the eviction tests turn it on
+
+    def set_evict(self, on):
+        patch = mock.patch.object(qr, "EVICT", on)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def commit(self, branch, name, text, branch_from="master"):
         if branch_from:
@@ -314,6 +320,65 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertIn("a.txt", self.master_files())
         self.assertNotIn("gate-bad", self.master_files())
+
+    def test_a_red_train_evicts_the_lane_that_turns_it_red_and_lands_the_rest(self):
+        self.set_evict(True)
+        for lane, name in (("a", "a.txt"), ("b", "gate-bad"), ("c", "c.txt")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("pending"), self.lanes("train")), (["a", "c"], ["b"], []))
+        self.assertRegex(self.events(), r" EVICTED b full gate VERIFY full=1 bootstrap=0 \| FAIL: test_x ")
+        self.assertNotIn("wait", self.steps.calls)
+        self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
+
+    def test_two_culprits_are_both_evicted_in_turn(self):
+        self.set_evict(True)
+        for lane, name in (("a", "lint-bad"), ("b", "b.txt"), ("c", "spot-bad")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["b"], ["a", "c"]))
+        self.assertEqual(self.events().count(" EVICTED "), 2)
+
+    def test_an_evicted_lane_is_held_until_its_branch_moves_then_lands(self):
+        self.set_evict(True)
+        self.commit("a", "gate-bad", "x")
+        self.commit("b", "b.txt", "x")
+        self.add("a")
+        self.add("b")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("pending"), ["a"])
+        self.steps.calls.clear()
+        self.run_queue(once=True)  # a's branch has not moved: no train
+        self.assertEqual(self.steps.calls, [])
+        git(self.main, "checkout", "-q", "-B", "a", "origin/a")
+        git(self.main, "rm", "-q", "gate-bad")
+        git(self.main, "commit", "-q", "-m", "a: fixed")
+        git(self.main, "push", "-q", "origin", "a")
+        git(self.main, "checkout", "-q", "master")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+
+    def test_a_single_red_lane_is_evicted_and_nothing_lands(self):
+        self.set_evict(True)
+        self.commit("a", "lint-bad", "x")
+        self.add("a")
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("pending"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
+        self.assertNotIn("lint-bad", self.master_files())
+
+    def test_a_red_that_is_not_one_lanes_goes_to_the_fixer(self):
+        self.set_evict(True)
+        self.commit("master", "gate-bad", "x", branch_from=None)  # master itself is red
+        git(self.main, "push", "-q", "origin", "master")
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        with self.assertRaises(StillWaiting):
+            self.run_queue(once=True)
+        self.assertNotIn(" EVICTED ", self.events())
+        self.assertIn("a fixer pushes the fix to origin/integ", self.events())
+        self.assertEqual(self.lanes("train"), ["a"])
 
     def test_a_red_train_waits_with_no_deadline_and_lands_nothing(self):
         self.commit("a", "lint-bad", "x")
