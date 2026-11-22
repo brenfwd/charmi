@@ -63,7 +63,8 @@ staged=""
 for g in $outputs; do
     [ -e "$g" ] || continue
     git add -A -- "$g" || echo "regen: warning: git add of $g failed" >&2
-    staged="$staged $g"
+    # git rejects a pathspec it knows nothing of (an empty, untracked docs/decisions/unassigned).
+    [ -n "$(git ls-files -- "$g"; git ls-tree --name-only HEAD -- "$g")" ] && staged="$staged $g"
 done
 # shellcheck disable=SC2086  # $staged: paths without spaces
 if [ -z "$staged" ] || git diff --cached --quiet -- $staged; then

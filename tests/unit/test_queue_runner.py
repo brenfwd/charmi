@@ -940,20 +940,25 @@ class ImportClosureRunsTest(unittest.TestCase):
 class RegenInALaneTest(unittest.TestCase):
     """tools/coord/regen.sh outside the train leaves decision notes unnumbered and commits nothing of the lane's."""
 
-    def run_regen(self, train):
+    def run_regen(self, train, notes=True):
         with tempfile.TemporaryDirectory() as tmp:
             repo = os.path.join(tmp, "repo")
             os.makedirs(os.path.join(repo, "tools"))
             shutil.copytree(COORD, os.path.join(repo, "tools", "coord"), ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(repo, "tools", "TRUNK"))
             os.makedirs(os.path.join(repo, "docs", "decisions", "unassigned"))
-            for name, text in (("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"),
-                               ("docs/decisions/unassigned/note.md", "# Title\n\nbody\n"), ("a.txt", "a\n")):
+            files = [("docs/decisions.md", "# Decisions\n\n## D-12\n\nold\n"), ("a.txt", "a\n")]
+            if notes:
+                files.append(("docs/decisions/unassigned/note.md", "# Title\n\nbody\n"))
+            for name, text in files:
                 with open(os.path.join(repo, name), "w", encoding="utf-8") as f:
                     f.write(text)
             git(repo, "init", "-q", "-b", "lane")
             git(repo, "add", "-A")
             git(repo, "commit", "-q", "-m", "base")
+            if not notes:  # the dir is empty and unknown to git; decisions.md has a change to commit
+                with open(os.path.join(repo, "docs", "decisions.md"), "a", encoding="utf-8") as f:
+                    f.write("edited\n")
             with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as f:
                 f.write("changed\n")
             git(repo, "add", "a.txt")  # the lane's staged work
@@ -976,6 +981,12 @@ class RegenInALaneTest(unittest.TestCase):
         self.assertIn("generated test data", head[0])
         self.assertNotIn("a.txt", head)
         self.assertEqual(staged, "a.txt")
+
+    def test_an_empty_notes_dir_is_no_pathspec_error(self):
+        for train in (False, True):
+            _, head, staged = self.run_regen(train=train, notes=False)
+            self.assertEqual(staged, "a.txt")
+            self.assertEqual(("generated test data" in head[0]), train)
 
 
 class QueueDirGuardTest(unittest.TestCase):
