@@ -1,0 +1,392 @@
+// std.compat: compatibility locks (decision compat-locks, lane idea-compat).
+//
+// A type marked `@compat.locked(@embed_file("compat.lock"))` is compared, at
+// compile time, with the shape recorded for it in the package's committed
+// `compat.lock`; a change that breaks peers or stored data built against the
+// lock is a compile error at the changed field, with the fix as `help`.
+//
+// Rung 1 covers std.wire messages: the check runs wherever std.wire derives
+// the type's codec (`wire.encode`, `wire.decode`, `wire.read`, ..).  The lock
+// is TOML, one table per locked type and one line per field, in wire order:
+//
+//     [wire.Handshake]
+//     version = "i32 Varint"
+//     host = "[]u8 Str max=255"
+//     port = "u16"
+//
+// What is compatible on the wire (std.wire encodes fields in order and
+// carries no names): renaming a field; appending a `@wire.since(v)` `?T`
+// field.  Everything else (removing, moving or retyping a field, changing its
+// `@wire.field` kind or parameters, appending a field every message must
+// carry) is a break, reported at the field with two ways out: keep the old
+// shape, or accept the break by editing the field's line in `compat.lock`.
+
+import std.meta.annotation
+import std.meta.text
+import std.testing
+
+/// `@compat.locked(@embed_file("compat.lock"))` on a std.wire message: its
+/// shape must stay compatible with the lock's `[wire.<Type>]` table.  `name`
+/// names that table when the type's own name is not the one to keep
+/// (`@compat.locked(@embed_file("compat.lock"), name = "mc-handshake")`).
+@annotation
+pub const locked = struct {
+    pub lock: []u8,
+    pub name: ?[]u8,
+}
+
+/// The lock file a help line names.
+const LOCK_FILE: []u8 = "compat.lock"
+
+/// The annotation on `T`, if it is locked.
+pub fn lock_of(comptime T: type) ?locked {
+    comptime { annotation.of_type(T, locked) }
+}
+
+/// Check the std.wire message `P` against its lock: `shape` is its current
+/// shape (`name = "desc"` lines in wire order, `std.wire.compat_shape`); the
+/// first incompatible field is a compile error at that field.  A type without
+/// `@compat.locked` is not checked.
+pub fn check_wire(comptime P: type, comptime shape: []u8) void {
+    comptime if lock_of(P).is_some() {
+        comptime check_against(
+            P,
+            table_key(P, (lock_of(P) ?? NOT_LOCKED).name),
+            (lock_of(P) ?? NOT_LOCKED).lock,
+            shape,
+        )
+    }
+}
+
+/// The lock's table that records `P`: `wire.<name>`, the type's name unless the
+/// annotation names it.
+fn table_key(comptime P: type, comptime name: ?[]u8) []u8 {
+    comptime { text.concat("wire.", name ?? short_name(P)) }
+}
+
+fn check_against(
+    comptime P: type,
+    comptime key: []u8,
+    comptime lock: []u8,
+    comptime shape: []u8,
+) void {
+    comptime if table(lock, key).is_some() {
+        comptime if removal(P, key, table(lock, key) ?? "", shape).is_some() {
+            comptime @compile_error_at(
+                P,
+                (removal(P, key, table(lock, key) ?? "", shape) ?? NO_ISSUE).msg,
+                (removal(P, key, table(lock, key) ?? "", shape) ?? NO_ISSUE).help,
+            )
+        }
+        comptime for f in P.fields {
+            comptime if field_issue(P, key, table(lock, key) ?? "", shape, f.name).is_some() {
+                comptime @compile_error_at(
+                    f,
+                    (field_issue(P, key, table(lock, key) ?? "", shape, f.name) ?? NO_ISSUE).msg,
+                    (field_issue(P, key, table(lock, key) ?? "", shape, f.name) ?? NO_ISSUE).help,
+                )
+            }
+        }
+    } else {
+        comptime @compile_error_at(
+            P,
+            text.fmt(
+                "`{}` is `@compat.locked` but {} has no `[{}]` table to compare it with",
+                (short_name(P), LOCK_FILE, key),
+            ),
+            text.fmt(
+                "record its current shape: add these lines to {}\n[{}]\n{}",
+                (LOCK_FILE, key, shape),
+            ),
+        )
+    }
+}
+
+/// An incompatibility: the error and its fix.
+const Issue = struct {
+    msg: []u8,
+    help: []u8,
+}
+
+const NO_ISSUE = Issue { msg: "", help: "" }
+const NOT_LOCKED = locked { lock: "", name: None }
+
+// A field of the lock past the type's last field was removed: it is reported
+// at the type (the field has no token any more).
+fn removal(comptime P: type, comptime key: []u8, comptime old: []u8, comptime shape: []u8) ?Issue {
+    comptime {
+        let k = count(shape)
+        if k >= count(old) { return None }
+        let name = entry_name(old, k)
+        let desc = entry_desc(old, k)
+        Some(Issue {
+            msg: text.fmt(
+                "`{}.{}` was removed: peers built against {} still send it after `{}`",
+                (short_name(P), name, LOCK_FILE, previous_name(old, k)),
+            ),
+            help: text.fmt(
+                "put back `pub {}: {}` as field {}, after `{}`; or accept the break: delete `{} = \"{}\"` from `[{}]` in {}",
+                (name, first_word(desc), k +% 1, previous_name(old, k), name, desc, key, LOCK_FILE),
+            ),
+        })
+    }
+}
+
+// The first incompatibility of field `name`, or None.
+fn field_issue(
+    comptime P: type,
+    comptime key: []u8,
+    comptime old: []u8,
+    comptime shape: []u8,
+    comptime name: []u8,
+) ?Issue {
+    comptime {
+        let at = index_of(shape, name) ?? 0
+        let desc = desc_of(shape, name) ?? ""
+        let accept = text.fmt(
+            "or accept the break: set `{} = \"{}\"` under `[{}]` in {}",
+            (name, desc, key, LOCK_FILE),
+        )
+        if at >= count(old) {
+            // Appended: compatible only when old peers' messages may lack it.
+            if has_word(desc, "since=") { return None }
+            return Some(Issue {
+                msg: text.fmt(
+                    "`{}.{}` is new and every message must carry it: peers built against {} do not send it, so decoding their messages fails",
+                    (short_name(P), name, LOCK_FILE),
+                ),
+                help: text.fmt(
+                    "make it absent below a new version: `@wire.since(N) pub {}: ?{}`; {}",
+                    (name, first_word(desc), accept),
+                ),
+            })
+        }
+        let here = entry_name(old, at)
+        if index_of(old, name) is Some(was) and was != at {
+            return Some(Issue {
+                msg: text.fmt(
+                    "`{}.{}` moved from field {} to field {}: std.wire encodes fields in order, so peers built against {} send `{}` here",
+                    (short_name(P), name, was +% 1, at +% 1, LOCK_FILE, here),
+                ),
+                help: text.fmt(
+                    "move `{}` back to field {}, after `{}`; or accept the break: reorder `[{}]` in {} to match",
+                    (name, was +% 1, previous_name(old, was), key, LOCK_FILE),
+                ),
+            })
+        }
+        if entry_desc(old, at) != desc {
+            let was_desc = entry_desc(old, at)
+            return Some(Issue {
+                msg: text.fmt(
+                    "`{}.{}` changed from `{}` to `{}`: peers built against {} send `{}` here",
+                    (short_name(P), name, was_desc, desc, LOCK_FILE, was_desc),
+                ),
+                help: text.fmt(
+                    "keep `{}` as `{}` and add the new form as a last field, `@wire.since(N) pub {}_v2: ?{}`; {}",
+                    (name, was_desc, name, first_word(desc), accept),
+                ),
+            })
+        }
+        // Same shape at the same place: compatible, even under another name.
+        None
+    }
+}
+
+// ---- The lock's text: TOML tables of `name = "desc"` lines ---------------
+
+/// The lines of table `[key]` of `lock`, or None when it has none.
+pub fn table(comptime lock: []u8, comptime key: []u8) ?[]u8 {
+    comptime {
+        let head = text.concat(text.concat("[", key), "]")
+        var i: usize = 0
+        var found: ?usize = None
+        while i < lock.len and found.is_none() {
+            let end = line_end(lock, i)
+            if trim(lock[i..end]) == head { found = Some(end) }
+            i = end +% 1
+        }
+        match found {
+            Some(start) => {
+                var j = start
+                var stop = lock.len
+                var done = false
+                while j < lock.len and not done {
+                    let end = line_end(lock, j)
+                    let t = trim(lock[j..end])
+                    if t.len > 0 and t[0] == b'[' {
+                        stop = j
+                        done = true
+                    }
+                    j = end +% 1
+                }
+                Some(lock[start..stop])
+            },
+            None => None,
+        }
+    }
+}
+
+/// The number of `name = "desc"` entries in a table's lines.
+pub fn count(comptime lines: []u8) usize {
+    comptime {
+        var n: usize = 0
+        var i: usize = 0
+        while i < lines.len {
+            let end = line_end(lines, i)
+            if is_entry(trim(lines[i..end])) { n = n +% 1 }
+            i = end +% 1
+        }
+        n
+    }
+}
+
+/// Entry `k` (from 0) as its whole trimmed line, "" past the end.
+fn entry_line(comptime lines: []u8, comptime k: usize) []u8 {
+    comptime {
+        var n: usize = 0
+        var i: usize = 0
+        var out: []u8 = ""
+        while i < lines.len {
+            let end = line_end(lines, i)
+            let t = trim(lines[i..end])
+            if is_entry(t) {
+                if n == k and out.len == 0 { out = t }
+                n = n +% 1
+            }
+            i = end +% 1
+        }
+        out
+    }
+}
+
+/// The name of entry `k`.
+pub fn entry_name(comptime lines: []u8, comptime k: usize) []u8 {
+    comptime {
+        let t = entry_line(lines, k)
+        trim(t[0..eq_at(t)])
+    }
+}
+
+/// The quoted description of entry `k`, without its quotes.
+pub fn entry_desc(comptime lines: []u8, comptime k: usize) []u8 {
+    comptime {
+        let t = entry_line(lines, k)
+        let v = trim(t[eq_at(t) +% 1..t.len])
+        if v.len >= 2 and v[0] == b'"' and v[v.len -% 1] == b'"' { v[1..v.len -% 1] } else { v }
+    }
+}
+
+/// The type of a description: its first word.
+fn first_word(comptime desc: []u8) []u8 {
+    comptime {
+        var i: usize = 0
+        while i < desc.len and desc[i] != b' ' { i = i +% 1 }
+        desc[0..i]
+    }
+}
+
+/// The name of the entry before `k`, or "the start" for the first.
+fn previous_name(comptime lines: []u8, comptime k: usize) []u8 {
+    comptime { if k == 0 { "the start" } else { entry_name(lines, k -% 1) } }
+}
+
+/// Where entry `name` is, from 0.
+pub fn index_of(comptime lines: []u8, comptime name: []u8) ?usize {
+    comptime {
+        var k: usize = 0
+        var out: ?usize = None
+        while k < count(lines) {
+            if out.is_none() and entry_name(lines, k) == name { out = Some(k) }
+            k = k +% 1
+        }
+        out
+    }
+}
+
+/// The description of entry `name`.
+pub fn desc_of(comptime lines: []u8, comptime name: []u8) ?[]u8 {
+    comptime {
+        match index_of(lines, name) {
+            Some(k) => Some(entry_desc(lines, k)),
+            None => None,
+        }
+    }
+}
+
+fn is_entry(comptime t: []u8) bool {
+    comptime { t.len > 0 and t[0] != b'#' and t[0] != b'[' and eq_at(t) < t.len }
+}
+
+fn eq_at(comptime t: []u8) usize {
+    comptime {
+        var i: usize = 0
+        while i < t.len and t[i] != b'=' { i = i +% 1 }
+        i
+    }
+}
+
+fn line_end(comptime s: []u8, comptime from: usize) usize {
+    comptime {
+        var i = from
+        while i < s.len and s[i] != b'\n' { i = i +% 1 }
+        i
+    }
+}
+
+fn trim(comptime s: []u8) []u8 {
+    comptime {
+        var a: usize = 0
+        var b = s.len
+        while a < b and is_space(s[a]) { a = a +% 1 }
+        while b > a and is_space(s[b -% 1]) { b = b -% 1 }
+        s[a..b]
+    }
+}
+
+fn is_space(c: u8) bool {
+    c == b' ' or c == b'\t' or c == b'\r'
+}
+
+/// Whether the space-separated `desc` has a word starting with `prefix`.
+fn has_word(comptime desc: []u8, comptime prefix: []u8) bool {
+    comptime {
+        var i: usize = 0
+        var out = false
+        while i +% prefix.len <= desc.len {
+            if (i == 0 or desc[i -% 1] == b' ') and desc[i..i +% prefix.len] == prefix {
+                out = true
+            }
+            i = i +% 1
+        }
+        out
+    }
+}
+
+/// `T`'s name without its module path or generic arguments.
+fn short_name(comptime T: type) []u8 {
+    comptime {
+        let n = text.name(T)
+        var start: usize = 0
+        var stop = n.len
+        var i: usize = 0
+        while i < n.len and stop == n.len {
+            if n[i] == b'(' { stop = i } else if n[i] == b'.' { start = i +% 1 }
+            i = i +% 1
+        }
+        n[start..stop]
+    }
+}
+
+const TEST_LOCK: []u8 =
+    "# comment\n[wire.A]\nx = \"u8\"\ny = \"[]u8 Str max=9\"\n\n[wire.B]\nz = \"i32\"\n"
+const TEST_A: []u8 = table(TEST_LOCK, "wire.A") ?? ""
+
+test "a lock's tables and entries" {
+    testing.expect(comptime count(TEST_A) == 2)?
+    testing.expect_eq([]u8, "y", comptime entry_name(TEST_A, 1))?
+    testing.expect_eq([]u8, "[]u8 Str max=9", comptime entry_desc(TEST_A, 1))?
+    testing.expect(comptime index_of(TEST_A, "z").is_none())?
+    testing.expect(comptime table(TEST_LOCK, "wire.C").is_none())?
+    testing.expect(comptime has_word("?u8 since=2", "since="))?
+    testing.expect(comptime not has_word("?u8", "since="))?
+}

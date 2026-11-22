@@ -206,6 +206,8 @@ false at the end with nothing appended: one `var line` before the loop,
   from structs: `Protocol`, `VarKind`, the `@wire.field(..)` annotation,
   `decode` / `read` / `encode`, `In` / `Out`, `Error` with the field path;
   see "Binary protocols" below.
+* `std.compat` (decision compat-locks): `@compat.locked(@embed_file("compat.lock"))` keeps a std.wire message
+  compatible with the shape its committed lock records; see "Compatibility locks" below.
 * `std.pipe` (phase 11y, D-1840..D-1845): stream pipelines: a declared stack
   of byte layers, one framer and frame layers, read and written in both
   directions, with layers switched on mid-stream; see "Stream pipelines"
@@ -1555,6 +1557,39 @@ three length forms are one custom codec, masking),
 `examples/minecraft`.  Their findings against std.wire are in docs/backlog.md "std.wire follow-ups".
 
 **Worked example:** `examples/dns` serves DNS over TCP on `pipe.Framed(DNS, Framing { prefix: .U16, .. })` (`src/dns/tcp.charmi`: queries cut across reads, several per read); `examples/websocket` and `examples/http` use the scanning framers `pipe.WebSocket` (a length inside the header) and `pipe.Http` (a header block, then a `Content-Length` or chunked body).
+
+## Compatibility locks: `std.compat` (decision compat-locks)
+
+A message other programs already speak is marked `@compat.locked`; its shape is compared at compile time with the
+table recorded for it in a committed `compat.lock` (TOML, one table per type, one line per field in wire order):
+
+```charmi
+@compat.locked(@embed_file("compat.lock"))
+pub const Handshake = struct {
+    @wire.field(.Varint) pub version: i32,
+    @wire.field(.Str, max = 255) pub host: []u8,
+    pub port: u16,
+}
+```
+
+```toml
+[wire.Handshake]
+version = "i32 Varint"
+host = "[]u8 Str max=255"
+port = "u16"
+```
+
+- **When it is checked.**  Wherever std.wire derives the type's codec (`encode`, `decode`, `read`, dispatch).
+- **Compatible:** renaming a field in place (std.wire carries no names); appending a `@wire.since(v)` `?T` field.
+- **A compile error at the field** (C011 with the fix as `help`): retyping a field or changing its `@wire.field`
+  kind or parameters, moving it, appending a field every message must carry; removing one is reported at the type.
+  Each `help` gives the compatible alternative and the lock line that accepts the break.
+- **The first lock.**  A locked type with no table is an error whose `help` is the table to paste.
+- **`name =`** names the table (`@compat.locked(@embed_file("compat.lock"), name = "mc-handshake")`) when the type's
+  own name should stay free to change.  `wire.compat_shape(T)` is the shape the lock records.
+
+Later rungs (decision compat-locks): rpc and db surfaces, `[compat]` in `charmi.toml` locking every wire type of a
+package, `charmc compat update`, semver from the public API, and locks of deployed revisions.
 
 ## Remote calls: `std.rpc` (D-3397, slices R1, P1, A1)
 
