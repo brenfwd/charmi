@@ -83,6 +83,7 @@ pub const Check = enum {
     HeapPage,
     TodoOwner,
     ProcessInLibrary,
+    UnsafeDeref,
 }
 
 /// One built-in rule.
@@ -290,6 +291,14 @@ pub const RULES = [
         message: "a module without `main` imports `std.process` or `std.net`",
         help: "take the capability (a `Process`, a socket, an `Env`) as a parameter from `main`",
     },
+    Spec {
+        name: "undocumented-unsafe-deref",
+        group: Group.Restriction,
+        check: Check.UnsafeDeref,
+        fixes: true,
+        message: "a safe `pub fn` dereferences a pointer in `unsafe { }` without a `// SAFETY:` comment",
+        help: "say above the block why the pointer is valid for as long as it is used (`// SAFETY: ..`), or make the function `unsafe fn` so its callers promise it (D-3496)",
+    },
 ]
 
 /// The longest function body `long-function` accepts, in lines.
@@ -425,6 +434,7 @@ pub fn find(cx: &Cx, check: Check, out: &mut Out) Abort!void {
             Check.HeapPage => heap_page(cx, id, k, out)?,
             Check.TodoOwner => {},
             Check.ProcessInLibrary => process_in_library(cx, id, k, out)?,
+            Check.UnsafeDeref => unsafe_deref(cx, id, k, out)?,
         }
     }
     Ok()
@@ -644,7 +654,8 @@ fn word_at(s: []u8, from: usize, word: []u8) ?usize {
 fn mentions(s: []u8, word: []u8) bool { word_at(s, 0, word).is_some() }
 
 // `start..end` widened to its whole lines (the line break after them too)
-// when nothing else is on them; else as given.
+// when nothing else is on them but a trailing `//` comment (removed with
+// them); else as given.
 fn whole_lines(cx: &Cx, start: u32, end: u32) (u32, u32) {
     var a = start as usize
     while a > 0 and (byte_at(cx.text, a -% 1) == b' ' or byte_at(cx.text, a -% 1) == 9) {
@@ -654,6 +665,9 @@ fn whole_lines(cx: &Cx, start: u32, end: u32) (u32, u32) {
     var b = end as usize
     while b < cx.text.len and (byte_at(cx.text, b) == b' ' or byte_at(cx.text, b) == 9) {
         b = b +% 1
+    }
+    if byte_at(cx.text, b) == b'/' and byte_at(cx.text, b +% 1) == b'/' {
+        while b < cx.text.len and byte_at(cx.text, b) != 10 { b = b +% 1 }
     }
     if b < cx.text.len and byte_at(cx.text, b) != 10 { return (start, end) }
     if b < cx.text.len { b = b +% 1 }
@@ -830,7 +844,8 @@ fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
     }
     let sp = span(cx, last)
     match r.value {
-        Some(v) => if r.value_on_next_line {
+        // A type (`return linear struct { .. }`) stays: at the start of a line it would read as a declaration.
+        Some(v) => if r.value_on_next_line or is_type_expr(cx, v) {
             Ok()
         } else {
             out.fix(last, sp.start, sp.end, sp.start, src(cx, v))
@@ -840,6 +855,17 @@ fn needless_return(cx: &Cx, k: &Kind, out: &mut Out) Abort!void {
             if a == sp.start { return Ok() }
             out.fix(last, a, e, sp.start, "")
         },
+    }
+}
+
+fn is_type_expr(cx: &Cx, id: NodeId) bool {
+    match kind(cx, id) {
+        Some(Kind.StructType(_)) |
+            Some(Kind.EnumType(_)) |
+            Some(Kind.UnionType(_)) |
+            Some(Kind.InterfaceType(_)) |
+            Some(Kind.DistinctType(_)) => true,
+        _ => false,
     }
 }
 
@@ -891,7 +917,12 @@ fn unneeded_paren(cx: &Cx, id: NodeId, out: &mut Out) Abort!void {
     if p.invisible { return Ok() }
     let inner = src(cx, p.inner)
     // A `{` inside could be read as the block of an `if` or `while` without them.
-    if mem.index_of(u8, inner, b'{').is_some() or has_comment(cx, span(cx, id)) { return Ok() }
+    // On more than one line, the parentheses carry the expression across the line breaks.
+    if mem.index_of(u8, inner, b'{').is_some() or
+        mem.index_of(u8, inner, 10).is_some() or
+        has_comment(cx, span(cx, id)) {
+        return Ok()
+    }
     let sp = span(cx, id)
     out.fix(id, sp.start, sp.end, sp.start, inner)
 }
@@ -1331,13 +1362,26 @@ fn loop_body_blocks(alloc: mem.Allocator, cx: &Cx, body: Span, step: NodeId, i: 
 // literal, a name the body does not write, or `x.len` / `x.len()` of a path
 // the body only reads (`x.get(..)`, `x[..]`, `x.len`).
 fn stable_bound(cx: &Cx, bound: NodeId, body: []u8) bool {
-    match kind(cx, bound) {
-        Some(Kind.IntLit(_)) => return true,
-        Some(Kind.Name(_)) => return only_read(body, src(cx, bound)),
-        _ => {},
+    var at = bound
+    while true {
+        at = match kind(cx, at) {
+            Some(Kind.Paren(p)) => p.inner,
+            Some(Kind.Cast(c)) => c.expr,
+            _ => break,
+        }
     }
-    let base = match kind(cx, bound) {
-        Some(Kind.Field(f)) => if cx.a.name(f.name) == "len" { f.base } else { return false },
+    if kind(cx, at) is Some(Kind.IntLit(_)) { return true }
+    // `first + count`: each side stable (no deeper: `a + b + c` reads as `(a + b) + c`).
+    if kind(cx, at) is Some(Kind.Binary(b)) {
+        return stable_leaf(cx, b.lhs, body) and stable_leaf(cx, b.rhs, body)
+    }
+    stable_leaf(cx, at, body)
+}
+
+// A literal, a path the body does not write, or `x.len()` of such a path.
+fn stable_leaf(cx: &Cx, at: NodeId, body: []u8) bool {
+    if kind(cx, at) is Some(Kind.IntLit(_)) { return true }
+    let path = match kind(cx, at) {
         Some(Kind.Call(c)) => match kind(cx, c.callee) {
             Some(Kind.Field(f)) => if cx.a.name(f.name) == "len" and c.args.len == 0 {
                 f.base
@@ -1346,9 +1390,11 @@ fn stable_bound(cx: &Cx, bound: NodeId, body: []u8) bool {
             },
             _ => return false,
         },
-        _ => return false,
+        _ => at,
     }
-    is_path(cx, base) and only_read(body, src(cx, base))
+    if not is_path(cx, path) { return false }
+    let p = src(cx, path)
+    only_read(body, p.slice(0, mem.index_of(u8, p, b'.') ?? p.len) ?? p)
 }
 
 // Every mention of `x` in `body` reads it: followed by `.len`, `.get(`, `[`
@@ -1357,22 +1403,44 @@ fn only_read(body: []u8, x: []u8) bool {
     var from: usize = 0
     while word_at(body, from, x) is Some(at) {
         from = at +% x.len
-        let rest = body.slice(from, body.len) ?? ""
-        let before = body.slice(0, at) ?? ""
-        if mem.ends_with(u8, before, "&mut ") { return false }
-        if mem.starts_with(u8, rest, ".") {
-            let reads = [".len", ".get(", ".iter(", ".as_slice(", ".slice("]
-            var ok = false
-            for r in reads {
-                if mem.starts_with(u8, rest, r) { ok = true }
+        if mem.ends_with(u8, body.slice(0, at) ?? "", "&mut ") { return false }
+        // Past the fields read through it (`x.a.b`), up to a method call or what follows.
+        var end = from
+        while byte_at(body, end) == b'.' {
+            var k = end +% 1
+            while is_ident_byte(byte_at(body, k)) { k = k +% 1 }
+            if byte_at(body, k) == b'(' {
+                let method = body.slice(end +% 1, k) ?? ""
+                if not is_read_method(method) { return false }
             }
-            if not ok { return false }
-        } else if mem.starts_with(u8, trimmed(rest), "=") and
-            not mem.starts_with(u8, trimmed(rest), "==") {
-            return false
+            end = k
         }
+        if writes(trimmed(body.slice(end, body.len) ?? "")) { return false }
     }
     true
+}
+
+fn is_read_method(m: []u8) bool {
+    for r in ["len", "get", "iter", "as_slice", "slice", "is_empty", "contains"] {
+        if m == r { return true }
+    }
+    false
+}
+
+// Whether `rest` (after a place) starts an assignment to it: `=` (not `==`) or `+=`, `-%=`, ...
+fn writes(rest: []u8) bool {
+    if mem.starts_with(u8, rest, "==") { return false }
+    if mem.starts_with(u8, rest, "=") { return true }
+    var i: usize = 0
+    while i < 2 and mem.index_of(u8, "+-*/%&|^", byte_at(rest, i)).is_some() { i = i +% 1 }
+    i > 0 and byte_at(rest, i) == b'='
+}
+
+fn is_int_type(s: []u8) bool {
+    for t in ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"] {
+        if s == t { return true }
+    }
+    false
 }
 
 fn trimmed(s: []u8) []u8 {
@@ -1424,20 +1492,23 @@ fn range_loop(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     if mentions(text_of(cx, wsp.end, after_end), i) { return Ok() }
     let dsp = span(cx, decl)
     let body_text = src(cx, w.body)
-    let typed_literals = v.ty.is_some() and
-        kind(cx, v.value) is Some(Kind.IntLit(_)) and
-        kind(cx, cmp.rhs) is Some(Kind.IntLit(_))
+    // `var i: u32 = 0` with a literal bound: the range's start carries the type (`0u32..3`).
+    var suffix: []u8 = ""
+    if v.ty is Some(t) and kind(cx, cmp.rhs) is Some(Kind.IntLit(_)) {
+        if not is_int_type(src(cx, t)) or decimal_value(src(cx, v.value)).is_none() { return Ok() }
+        suffix = src(cx, t)
+    }
     let ssp = span(cx, step)
     let (cut_a, cut_b) = whole_lines(cx, ssp.start, ssp.end)
-    if not stable_bound(cx, cmp.rhs, body_text) or typed_literals or cut_a == ssp.start {
-        return out.flag(id, dsp.start, wsp.end)
-    }
+    // A bound the body may change, or a step it cannot cut out, keeps the `while`.
+    if not stable_bound(cx, cmp.rhs, body_text) or cut_a == ssp.start { return Ok() }
     var rep = List(u8).init(out.fixes.alloc)
     defer rep.deinit()
     add(&mut rep, "for ")?
     add(&mut rep, i)?
     add(&mut rep, " in ")?
     add(&mut rep, src(cx, v.value))?
+    add(&mut rep, suffix)?
     add(&mut rep, "..")?
     add(&mut rep, src(cx, cmp.rhs))?
     add(&mut rep, " ")?
@@ -1664,4 +1735,60 @@ fn process_in_library(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
     }
     let sp = span(cx, id)
     out.flag(id, sp.start, sp.end)
+}
+
+// The start of the line holding `at`.
+fn line_start(cx: &Cx, at: u32) u32 {
+    var a = at
+    while a > 0 and byte_at(cx.text, (a -% 1) as usize) != 10 { a = a -% 1 }
+    a
+}
+
+// A `// SAFETY:` comment inside `sp` or ending on the line above it.
+fn has_safety_comment(cx: &Cx, sp: Span) bool {
+    let line = line_start(cx, sp.start)
+    let above = if line > 0 { line_start(cx, line -% 1) } else { 0 }
+    for c in cx.comments {
+        if c.end < above or c.start > sp.end { continue }
+        if mem.index_of_slice(u8, text_of(cx, c.start, c.end), "SAFETY:").is_some() { return true }
+    }
+    false
+}
+
+fn unsafe_deref(cx: &Cx, id: NodeId, k: &Kind, out: &mut Out) Abort!void {
+    let b = match k {
+        Kind.Block(b) => b,
+        _ => return Ok(),
+    }
+    if not b.is_unsafe { return Ok() }
+    // In a safe `pub fn`.
+    var up = parent(cx, id)
+    var safe_pub = false
+    while up is Some(p) {
+        if kind(cx, p) is Some(Kind.FnDecl(f)) {
+            safe_pub = f.head.is_pub and not f.is_unsafe
+            break
+        }
+        up = parent(cx, p)
+    }
+    let sp = span(cx, id)
+    if not safe_pub or has_safety_comment(cx, sp) { return Ok() }
+    var derefs = false
+    var j: u32 = 0
+    while j < cx.a.len() and not derefs {
+        let n = cx.a.get(node_at(j) ?? break) ?? break
+        j = j +% 1
+        if n.span.start >= sp.start and n.span.end <= sp.end and n.kind is Kind.Unary(u) and u.op == Op.Deref {
+            derefs = true
+        }
+    }
+    if not derefs { return Ok() }
+    // The comment goes on a line of its own above the statement holding the block.
+    let line = line_start(cx, sp.start)
+    var rep = List(u8).init(out.fixes.alloc)
+    defer rep.deinit()
+    add(&mut rep, text_of(cx, line, line +% (u32.try_from(indent_of(cx, sp.start)) ?? 0)))?
+    add(&mut rep, "// SAFETY: TODO(owner): why the pointer is valid here\n")?
+    add(&mut rep, text_of(cx, line, sp.start))?
+    out.fix(id, line, sp.start, sp.start, rep.as_slice())
 }

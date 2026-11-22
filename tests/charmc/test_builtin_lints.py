@@ -38,6 +38,7 @@ OPT_IN = {
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
+    "undocumented-unsafe-deref": "restriction",
 }
 
 FINDING = re.compile(r"^\S+:\d+:\d+: (?:warning|error|note)\[([a-z0-9-]+)\]")
@@ -49,7 +50,8 @@ def rule_of(fixture: str) -> str:
 
 
 def rule_arg(rule: str) -> str:
-    return "--rule=builtin" + (":" + OPT_IN[rule] if rule in OPT_IN else "")
+    """The default groups and the rule's own."""
+    return "--rule=builtin:correctness,style,complexity" + ("," + OPT_IN[rule] if rule in OPT_IN else "")
 
 
 def finding_rules(stderr: str) -> list[str]:
@@ -69,7 +71,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 24)
+        self.assertEqual(len(names), 25)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -160,7 +162,9 @@ class SettingsTests(Tmp):
         self.assertIn("charmi.toml:8: error: `long-function` has no fix for `\"fix\"` to apply\n", r.stderr)
         r = run(["--rule", "builtin:nope", "--check", "src"], pkg)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("`nope` is no group of built-in rules", r.stderr)
+        self.assertIn("`nope` is no built-in rule or group", r.stderr)
+        r = run(["--rule", "builtin:manual-try", "--check", "src"], pkg)
+        self.assertEqual(finding_rules(r.stderr), [])
 
     def test_list(self) -> None:
         r = run(["--list"], self.package('[fmt]\ngroups = ["restriction"]\n\n[fmt.rules]\nneedless-return = "allow"\n'))

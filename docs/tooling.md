@@ -276,7 +276,8 @@ A rule's own setting wins over its group's, whatever their order.  `"fix"` appli
 *Apply fmt rule `NAME`*, and `charmc fmt` prints a one-line fix under its finding (`  fix: x += 1`).
 `charmc fmt --list` lists every rule of the package (built-in and plugins) with its level, group, whether it
 fixes what it finds, and its message; `charmc fmt --rule builtin --check PATHS` runs the built-in rules alone
-over any files (`--rule builtin:pedantic,restriction` with those groups on), as `--rule FILE` runs a plugin.  A
+over any files (`--rule builtin:pedantic,manual-try` runs exactly the groups and rules listed), as `--rule
+FILE` runs a plugin.  A
 plugin rule with a built-in rule's name takes its place.
 
 | Rule | Group | Finds | Fix |
@@ -305,11 +306,12 @@ plugin rule with a built-in rule's name takes its place.
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
+| `undocumented-unsafe-deref` | restriction | a safe `pub fn` dereferencing in `unsafe { }` without a `// SAFETY:` comment (on the line above or inside; D-3496, spec 7.1) | a `// SAFETY: TODO(owner): ..` line to fill in |
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
-without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` fixes a loop only when its bound cannot change inside
-(a literal, a name the body does not write, `xs.len` of a list the body only reads) and reports the others
-without a fix (the bound is evaluated once in a `for`); `checked-unwrap` only when every mention of `x` in the
+without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
+a path the body does not write, `xs.len()` of a list the body only reads, the sum of two such), since a `for`
+evaluates its bound once; `checked-unwrap` only when every mention of `x` in the
 block is `x.unwrap()`; nothing whose rewrite would drop a comment.  The rules without a fix (`-`) need a
 decision only a person can make (a name, a doc comment, where to split, who owns the work, a new parameter);
 their help says what to do.
