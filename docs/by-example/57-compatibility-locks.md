@@ -58,9 +58,9 @@ ada (version 2, color 3)
 
 Widening `name` to `max = 255` is caught where it is written:
 
-    error[C011]: `Hello.name` changed from `[]u8 Str max=64` to `[]u8 Str max=255`: peers built against compat.lock send `[]u8 Str max=64` here
+    error[C011]: `Hello.name` is `[]u8 Str max=255` here, but peers built against compat.lock send `[]u8 Str max=64`
       --> src/main.charmi:13:30
-       = help: keep `name` as `[]u8 Str max=64` and add the new form as a last field, `@wire.since(N) pub name_v2: ?[]u8`; or accept the break: set `name = "[]u8 Str max=255"` under `[wire.Hello]` in compat.lock
+       = help: keep `name` as `[]u8 Str max=64` and add the new form as a last field, `@wire.since(2) pub name_v2: ?[]u8`; or accept the break: set `name = "[]u8 Str max=255"` under `[wire.Hello]` in compat.lock
 
-A locked type the lock does not know yet is an error whose `help` is the table to add, so the first lock is written
-by pasting it.
+To lock a new type, create an empty `compat.lock` beside the source: the first build's error has the table to paste
+as its `help`.
