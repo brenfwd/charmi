@@ -264,6 +264,19 @@ fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(V
         "compile_error" => {
             if args.len() == 0 { return Ok(abort(cx)) }
             let m = message_text(cx, arg(args, 0))?
+            if library_user_site(cx, x.span, b.at) is Some(at) {
+                if diagnostics.reported_error_text(cx.ds, "C011", m) { return Ok(abort(cx)) }
+                return fail_at_caller(
+                    cx,
+                    m,
+                    at,
+                    x.span,
+                    None,
+                    "@compile_error",
+                    "the library rejects this call",
+                    true,
+                )
+            }
             return fail1(cx, "C011", m, Some(x.span), "`@compile_error` evaluated here", None)
         },
         "compile_error_at" => {
@@ -272,22 +285,38 @@ fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(V
             // C011 at the span comptime code computed (D-188).
             let target = error_target(cx, arg(args, 0))
             let where_ = target ?? b.at ?? x.span
+            // A token of the caller (a `Span`), not a declaration (a type or a row, whose instance notes name the use).
+            let target_v = arg(args, 0)
+            let at_token = target_v is Value.Code(_)
             if library_error_at_user(cx, x.span, where_) {
                 // a library's error at the user's code shows no library frames (staticmap-infer)
-                let at_elem = target.is_some() and arg(args, 0) is Value.Ref(_)
-                let rejected = cx.ds.text(
-                    if at_elem {
-                        "the library rejects this element"
-                    } else {
-                        "the library rejects this call"
-                    },
-                )?
-                return fail(cx, "C011", m, Some(where_), rejected, NO_TEXTS, help, &[], false)
+                let label = if target.is_some() {
+                    library_label(target_v)
+                } else {
+                    library_label(Value.Void)
+                }
+                return fail_at_caller(
+                    cx,
+                    m,
+                    where_,
+                    x.span,
+                    help,
+                    "@compile_error_at",
+                    label,
+                    at_token or target.is_none(),
+                )
             }
-            // A token of the caller (a `Span`), not a declaration (a type or a row, whose instance notes name the use).
-            let at_token = arg(args, 0) is Value.Code(_)
             if at_token and where_.file != x.span.file {
-                return fail_at_caller(cx, m, where_, x.span, help)
+                return fail_at_caller(
+                    cx,
+                    m,
+                    where_,
+                    x.span,
+                    help,
+                    "@compile_error_at",
+                    "rejected here",
+                    true,
+                )
             }
             let label = cx.ds.text("reported here by `@compile_error_at`")?
             let l = cx.ds.text("`@compile_error_at` called here")?
@@ -641,12 +670,8 @@ fn enum_literal_value(cx: &mut Cx, t: TypeId, lit: Value, use_: Span) Abort!Valu
     fail(cx, "N004", message, Some(at), label, NO_TEXTS, Some(help), &[], false)
 }
 
-/// C011 that comptime code reports at code of another file -- a macro at the
-/// caller's token: the token, the message and its help, and one note naming
-/// the `@compile_error_at` call (`call`).  The comptime frames and the chain of
-/// instance notes are left out (`TAG_AT_CALLER`; lane macro-ergo).
 /// The name of the outermost function being evaluated: the macro whose
-/// expansion called `@compile_error_at`, when one did.
+/// expansion called the builtin, when one did.
 fn outer_fn_name(cx: &Cx) ?Text {
     for f in cx.ev.frames.as_slice() {
         if f.func is Some(id) and cx.h.fn_of(Some(id)) is Some(hf) { return Some(hf.name) }
@@ -654,34 +679,59 @@ fn outer_fn_name(cx: &Cx) ?Text {
     None
 }
 
-fn fail_at_caller(cx: &mut Cx, m: Text, at: Span, call: Span, help: ?Text) Abort!Value {
+/// C011 that comptime code (`builtin` at `call`) reports at code of another
+/// file -- a macro at the caller's token, a library at the user's call or
+/// field (backlog 6): the token with `label`, the message and its help, and
+/// one note naming the generator and its line.  The comptime frames are left
+/// out; so is the chain of instance notes when `at_token` (`TAG_AT_CALLER`;
+/// lane macro-ergo) -- a declaration keeps them, they name the use.
+fn fail_at_caller(
+    cx: &mut Cx,
+    m: Text,
+    at: Span,
+    call: Span,
+    help: ?Text,
+    builtin: []u8,
+    label: []u8,
+    at_token: bool,
+) Abort!Value {
     if cx.ev.flow == FLOW_ABORT { return Ok(Value.Void) }
-    var path = List(u8).init(cx.ds.alloc())
-    defer path.deinit()
-    path.extend_from_slice(cx.ds.file_path(call.file))?
-    let line = cx.ds.line(&call)
-    let mk = cx.ds.mark()
-    cx.ds.push("reported by `@compile_error_at` ")?
-    if outer_fn_name(cx) is Some(name) {
-        cx.ds.push("in `")?
-        cx.ds.push_text(name)?
-        cx.ds.push("`, ")?
+    let generator = if outer_fn_name(cx) is Some(name) {
+        Some(name)
+    } else {
+        cx.host.instance_name()
     }
-    cx.ds.push("at ")?
-    cx.ds.push(path.as_slice())?
-    cx.ds.push(":")?
-    cx.ds.push_u64(line as u64)?
-    let note = cx.ds.since(mk)
-    let label = cx.ds.text("rejected here")?
+    let note = diagnostics.generator_note(cx.ds, builtin, generator, call)?
+    let l = cx.ds.text(label)?
     cx.ev.flow = FLOW_ABORT
-    let id = cx.ds.error_full("C011", m, Some(at), label, &[], &[note], help)?
-    cx.ds.set_tag(id, diagnostics.TAG_AT_CALLER)
+    let id = cx.ds.error_full("C011", m, Some(at), l, &[], &[note], help)?
+    if at_token { cx.ds.set_tag(id, diagnostics.TAG_AT_CALLER) }
     Ok(Value.Void)
 }
 
-/// `@compile_error_at` in the standard library (`call`) reports at the user's code (`at`, a `@caller_span()`).
+/// Code in the standard library (`call`) reports at the user's code (`at`).
 fn library_error_at_user(cx: &Cx, call: Span, at: Span) bool {
     diagnostics.in_std_file(cx.ds, Some(call)) and not diagnostics.in_std_file(cx.ds, Some(at))
+}
+
+/// Where a plain `@compile_error` in the standard library (`call`) reports
+/// (backlog 6): the user's call sema found (`at`), else the user's code whose
+/// comptime evaluation reached it; None in user code, or with no user code.
+fn library_user_site(cx: &Cx, call: Span, at: ?Span) ?Span {
+    if at is Some(sp) and library_error_at_user(cx, call, sp) { return Some(sp) }
+    if library_error_at_user(cx, call, cx.ev.site) { return Some(cx.ev.site) }
+    None
+}
+
+/// The caret label of a library's error at the user's `target`: a call, an
+/// element, a field or variant row, or a type.
+fn library_label(target: Value) []u8 {
+    match target {
+        Value.Ref(_) => "the library rejects this element",
+        Value.Agg(_) => "rejected by the library",
+        Value.Type(_) => "the library rejects this type",
+        _ => "the library rejects this call",
+    }
 }
 
 /// The declaration of field `name_v` of struct `owner` (the struct's when

@@ -2317,6 +2317,43 @@ class StrFmtFeatureTest(unittest.TestCase):
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
 
+    def test_library_compile_error_at_the_users_token(self):
+        # A comptime generator's error is published at the user's token (the
+        # field std.wire rejects, the call std.pipe rejects), with the
+        # generator's line as related information (backlog 6).
+        src = """\
+import std.pipe
+import std.wire.*
+
+const P = Protocol { endian: .Big, varint: VarKind.LEB, bools: .Strict, prefix: .Varint, max_len: 64 }
+
+pub const Shape = enum { Dot, Line(u8) }
+pub const M = struct {
+    pub s: Shape,
+}
+
+pub fn main() void {
+    match decode(P, M, "\\x00") { Ok(_) => {}, Err(_) => {} }
+    let _ = pipe.Pass(pipe.Level.Framer)
+}
+"""
+        c = LspClient()
+        try:
+            c.initialize()
+            diags = c.open(uri_for("lib_error_at_user.charmi"), src)
+            self.assertEqual([d["code"] for d in diags], ["C011", "C011"])
+            field, call = sorted(diags, key=lambda d: d["range"]["start"]["line"])
+            self.assertEqual(field["range"]["start"]["line"], 7)
+            self.assertIn("an enum with payloads", field["message"])
+            self.assertEqual(call["range"]["start"], {"line": 12, "character": 12})
+            self.assertIn("`pipe.Pass(.Framer)` is not a layer", call["message"])
+            rel = call.get("relatedInformation", [])
+            gen = [r for r in rel if r["message"].startswith("reported by `@compile_error` in `std.pipe.Pass")]
+            self.assertEqual(len(gen), 1, rel)
+            self.assertTrue(gen[0]["location"]["uri"].endswith("std/pipe.charmi"), gen[0])
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+
 
 class BindgenFeatureTest(unittest.TestCase):
     """Phase 6b (decisions D-340): modules `charmc bindgen` generated --
