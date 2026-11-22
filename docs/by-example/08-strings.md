@@ -26,8 +26,7 @@ pub fn main(env: Env) !void {
     out.println("starts with 'na': {}", k.trim().starts_with("na"))?
     out.println("{} / {}", command("-h"), command("fly"))?
 
-    var s = String.from(env.allocator(), "abc")?  // `String`: owned and growable
-    defer s.deinit()
+    defer var s = String.from(env.allocator(), "abc")?  // `String`: owned and growable
     s.push_str("déf")?
     s.push_char('!')?
     out.println("{} has {} bytes", &s, s.len())?

@@ -12,8 +12,7 @@ import std.time.Duration
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
-    var ch = Channel(u32).init(env.allocator(), 8)?
-    defer ch.deinit()
+    defer var ch = Channel(u32).init(env.allocator(), 8)?
     let (tx, rx) = ch.split()
     var inbox = rx
     defer inbox.close()

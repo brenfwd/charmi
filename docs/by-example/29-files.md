@@ -25,8 +25,7 @@ pub fn main(env: Env) !void {
     f.println("gamma {}", 3)?  // a `File` is a writer like stdout
     f.close()?  // close by hand to see the error; this disarms the `defer`
 
-    var text = String.init(env.allocator())
-    defer text.deinit()
+    defer var text = String.init(env.allocator())
     let n = fs.read_to_string("notes.txt", &mut text)?
     out.println("read {} bytes, size {}", n, fs.stat("notes.txt")?.size())?
     for line in text.lines() { out.println("> {}", line)? }

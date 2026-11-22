@@ -30,8 +30,7 @@ pub fn main(env: Env) !void {
     let alloc = env.allocator()
 
     // One read brought the request and the first two binary frames (3 bytes `abc`, 2 bytes `de`).
-    var text = Handshake.init(alloc)
-    defer text.deinit()
+    defer var text = Handshake.init(alloc)
     text.feed("UPGRADE binary\r\n\x03abc\x02de")?
     let request = text.next()? ?? ""  // `??` gives "" when no whole line has arrived yet
     out.println("request: {}", request)?
@@ -40,8 +39,7 @@ pub fn main(env: Env) !void {
     text.write_frame("OK")?
 
     // `upgrade_to` hands the unread bytes and the unsent output to the new stack; the old one is left empty.
-    var bin = Binary.init(alloc)
-    defer bin.deinit()
+    defer var bin = Binary.init(alloc)
     text.upgrade_to(Binary, &mut bin)?
     out.println("old stack holds {} bytes to send", text.output().len)?
 

@@ -25,24 +25,18 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let gpa = env.allocator()  // the process allocator (checked under `--leak-check`)
 
-    let xs = squares(gpa, 5)?
-    defer xs.deinit()
+    defer let xs = squares(gpa, 5)?
     out.println("{} squares, last {}", xs.len(), *(xs.last() ?? &0))?
 
-    let arena = heap.Arena.init(heap.page())?  // many allocations, one free
-    defer arena.deinit()
-    let ys = squares(arena.allocator(), 1000)?
-    defer ys.deinit()
+    defer let arena = heap.Arena.init(heap.page())?  // many allocations, one free
+    defer let ys = squares(arena.allocator(), 1000)?
     out.println("arena list: {}", ys.len())?
 
-    let b = Box(Config).new(gpa, Config { port: 8080, workers: 4 })?  // one value on the heap
-    defer b.deinit()
+    defer let b = Box(Config).new(gpa, Config { port: 8080, workers: 4 })?  // one value on the heap
     out.println("boxed: port {}", b.get().port)?
 
-    let h = Shared(Config).new(gpa, Config { port: 9090, workers: 2 })?  // reference counted
-    defer h.deinit()
-    let h2 = h.clone()  // one more handle, no copy; the last `deinit` frees the value
-    defer h2.deinit()
+    defer let h = Shared(Config).new(gpa, Config { port: 9090, workers: 2 })?  // reference counted
+    defer let h2 = h.clone()  // one more handle, no copy; the last `deinit` frees the value
     out.println("shared: {} workers via two handles", h2.get().workers)?
     Ok()
 }
@@ -61,7 +55,7 @@ shared: 2 workers via two handles
 - `heap.page()` is an allocator that takes memory straight from the operating system. `heap.Arena` hands out memory from a backing allocator and frees it all at once.
 - `Box(T)` puts one value on the heap; `Shared(T)` shares an immutable value through counted handles (like Rust's
   `Arc`). Neither may hold references.
-- `defer x.deinit()` just after creating a value frees it on every path. When the value is returned (`Ok(xs)`)
+- `defer let x = ..` (or `let x = ..` then `defer x.deinit()`) frees the value on every path. When the value is returned (`Ok(xs)`)
   the `defer` is skipped.
 
 Previous: [Borrows and views](19-borrows-and-views.md) | [Index](README.md) | Next: [Collections](21-collections.md)

@@ -51,8 +51,7 @@ pub fn main(env: Env) !void {
     var out = env.stdout()
     let h = Handshake { version: 765, host: "localhost", port: 25565, secure: true }
 
-    var buf = Out.init(env.allocator())
-    defer buf.deinit()
+    defer var buf = Out.init(env.allocator())
     encode(MC, &h, &mut buf)?
     let bytes = buf.as_slice()
     out.print("{} bytes:", bytes.len)?
