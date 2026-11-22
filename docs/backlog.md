@@ -15,6 +15,14 @@ Autocompleted, Lean output) plus compile speed.
 - **`const` of a `&self`-writing type faults** (S-M, Opus; soundness): `const G: metrics.Gauge = ..; G.inc()` is SIGSEGV (write into read-only static).  Mark `Counter`/`Gauge` `INTERIOR_MUT` and keep named constants of interior-mutable types out of read-only data (the named-constant path is not `promote_const_ref`).  Repro: `tests/backlog/review_const_interior_mut.charmi`.
 - **Two-phase borrows** (M, Opus): reading a Copy field of a base passed `&mut` in the same call is B001 (`f(x.s, x.s.n)`, `x.s: &mut S`; 4 sites in codegen.charmi); a method receiver is accepted.
 - **Kept-argument destinations** (L, Opus; D-3478, D-1720, D-2853): a summary says an argument may be kept, not where, so the caller puts the borrow in every other argument's field that could point into it (a `&mut` context with a `[]T` field holds `ck`'s borrow, tests/reject/b001_ctx_slice_field_holds_borrow).  Record `Summary.into` rows for every store behind a parameter and keep the type rule only for true escapes (statics, untracked, extern); needs a soundness review.
+- **Pre-check errors that skip linearity** (M-L, Opus; soundness, D-148, lane precheck-coverage): any hidden error in a
+  pub generic's pre-check makes `diagnostics.precheck_errors` report `dropped`, and `generics.precheck_body` then skips
+  the CIR linearity check of the whole function.  After precheck-coverage, about 45 functions of std/ and
+  charmc/src still drop (94 before; count: a build that reports the hidden errors, as that lane did): T001 ~10
+  (`@tag_of` / `Some(..)` on an opaque `T`, `F.result` of a closure type), T015 16 (`Id.try_from`, `Svc.Roles`: associated items of a type parameter), T014
+  + T007 11 (`T.fields`, `T.variants[i]` of an opaque type), T012 5 (`id as usize`), C008 3 (`[T.size]u8`).  Each
+  needs an opaque value of the right shape instead of an error (as `T.kind_of` and the `f()` call on `&F` got), or
+  per-statement skipping.  Repro: `tests/backlog/precheck_hidden_errors_skip_linearity.charmi`.
 
 ## Prioritized list
 
