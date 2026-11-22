@@ -47,7 +47,7 @@ def slugify(text: str) -> str:
 
 
 def file_slug(heading: str) -> str:
-    """`3. Type system` -> `type-system`; `Lexer (phase 3)` -> `lexer`; the part before a `(` or `:`, at most
+    """`3. Type system` -> `type-system`; `Lexer (notes)` -> `lexer`; the part before a `(` or `:`, at most
     MAX_SLUG_WORDS words."""
     words = re.findall(r"[a-z0-9]+", re.sub(r"^\d+\.\s*", "", re.split(r"[(:]", heading)[0]).lower())
     return "-".join(words[:MAX_SLUG_WORDS]) or "chapter"
