@@ -169,5 +169,53 @@ class MapTests(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "vscode")
 
 
+class CorpusTestsTest(unittest.TestCase):
+    """`--corpus-tests`: corpus tests selected by the import closure of the changed std modules."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = self.dir.name
+        self.write("std/base.charmi", "pub fn f() {}\n")
+        self.write("std/mid.charmi", "pub import std.base\n")
+        self.write("std/other.charmi", "pub fn g() {}\n")
+        self.write("tests/run/direct.charmi", "import std.base.f\n")
+        self.write("tests/run/via_mid.charmi", "import std.mid\n")
+        self.write("tests/reject/unrelated.charmi", "import std.other as o\n")
+        self.write("tests/run/pkg/charmi.toml", "")
+        self.write("tests/run/pkg/main.charmi", "import std.mid\n")
+
+    def write(self, rel: str, text: str) -> None:
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def select(self, *paths: str, cap: int = 40) -> list[str]:
+        return affected.corpus_tests_affected(list(paths), root=self.root, cap=cap)
+
+    def test_closure_nearest_importers_first(self) -> None:
+        got = self.select("std/base.charmi")
+        self.assertEqual(got[0], "run/direct.charmi")
+        self.assertEqual(sorted(got[1:]), ["run/pkg/", "run/via_mid.charmi"])
+
+    def test_a_leaf_module_selects_only_its_importers(self) -> None:
+        self.assertEqual(sorted(self.select("std/mid.charmi")), ["run/pkg/", "run/via_mid.charmi"])
+        self.assertEqual(self.select("std/other.charmi"), ["reject/unrelated.charmi"])
+
+    def test_non_std_changes_select_nothing(self) -> None:
+        self.assertEqual(self.select("charmc/src/x.charmi", "docs/a.md"), [])
+
+    def test_cap_and_determinism(self) -> None:
+        full = self.select("std/base.charmi")
+        self.assertEqual(self.select("std/base.charmi", cap=2), full[:2])
+        self.assertEqual(self.select("std/base.charmi"), full)
+
+    def test_real_tree_is_capped(self) -> None:
+        got = affected.corpus_tests_affected(["std/str.charmi"], cap=7)
+        self.assertEqual(len(got), 7)
+
+
 if __name__ == "__main__":
     unittest.main()

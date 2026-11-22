@@ -715,6 +715,25 @@ class DispatcherTest(unittest.TestCase):
         self.assertIn("subcommand", err.getvalue())
 
 
+class ImportClosureRunsTest(unittest.TestCase):
+    """spot_tests adds one `-k` run of the corpus tests whose import closure reaches a changed std module."""
+
+    def test_no_tool_in_the_worktree_adds_no_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(qr.import_closure_runs(tmp), [])
+
+    def test_the_tools_names_become_one_k_run(self):
+        done = subprocess.CompletedProcess([], 0, stdout="run/a.charmi\nreject/pkg/\n", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "tools"))
+            open(os.path.join(tmp, "tools", "affected.py"), "w").close()
+            with mock.patch.object(qr.subprocess, "run", return_value=done):
+                self.assertEqual(qr.import_closure_runs(tmp), [["-k", "run/a.charmi", "-k", "reject/pkg/"]])
+            failed = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
+            with mock.patch.object(qr.subprocess, "run", return_value=failed):
+                self.assertEqual(qr.import_closure_runs(tmp), [])
+
+
 class WaitForWorkTest(unittest.TestCase):
     """wait_for_work must close its inotify watcher after every sleep (no fd leak in --forever)."""
 

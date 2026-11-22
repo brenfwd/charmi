@@ -9,6 +9,8 @@ against BASE (default: the merge-base of HEAD and origin/master), or `BASE..HEAD
 `--explain` prints, per path, the rule it matched and its stages.
 `--gate` prints `full` (with the paths that need it on stderr) or `smoke`.
 `--ci-paths` prints the paths (one per line) that some CI stage can read, i.e. not pure documentation.
+`--corpus-tests` prints the corpus tests (`run/x.charmi`, `reject/pkg/`, ...) whose import closure reaches a changed
+std module, nearest first, capped (`--cap N`): the train's spot checks run them besides the lanes' own tests.
 `--cache-mode` prints `full` when build-cache / driver files changed, else `smoke` (`--cache-smoke`).
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import os
 import re
 import subprocess
@@ -151,6 +154,98 @@ def affected(paths: list[str]) -> list[str]:
     return [s for s in ALL if s in got]
 
 
+# Corpus tests by import closure (w23 proposal 8): the std modules a change touches select the corpus tests that
+# import them, directly or through other std modules.  charmc/ is not selectable: no corpus test imports it.
+CORPUS_DIRS = ("run", "reject", "test")
+CORPUS_MANIFEST = "charmi.toml"  # a directory holding one is one package test
+DEFAULT_CAP = 40
+IMPORT_LINE = re.compile(r"^\s*(?:pub\s+)?import\s+([A-Za-z_][\w.]*)", re.MULTILINE)
+
+
+def std_module_files(root: str) -> dict[str, str]:
+    """`std.a.b` -> `std/a/b.charmi` for every std module file."""
+    modules = {}
+    for dirpath, _, filenames in os.walk(os.path.join(root, "std")):
+        for fn in filenames:
+            if fn.endswith(".charmi"):
+                rel = os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/")
+                modules["std." + rel[len("std/"):-len(".charmi")].replace("/", ".")] = rel
+    return modules
+
+
+def imported_std_modules(text: str, modules: dict[str, str]) -> set[str]:
+    """The std modules a source imports: each import path cut back to its longest prefix that is a module
+    (`std.fiber.Inbox` is the item Inbox of `std.fiber`)."""
+    found = set()
+    for path in IMPORT_LINE.findall(text):
+        parts = path.split(".")
+        for n in range(len(parts), 1, -1):
+            if ".".join(parts[:n]) in modules:
+                found.add(".".join(parts[:n]))
+                break
+    return found
+
+
+def read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def corpus_units(root: str) -> dict[str, list[str]]:
+    """Every corpus test (a `.charmi` file or a package directory) -> the files that make it up."""
+    units: dict[str, list[str]] = {}
+    tests_dir = os.path.join(root, "tests")
+    for kind in CORPUS_DIRS:
+        base = os.path.join(tests_dir, kind)
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel = os.path.relpath(dirpath, tests_dir).replace(os.sep, "/")
+            if dirpath != base and CORPUS_MANIFEST in filenames:
+                units[rel + "/"] = [os.path.join(d, f) for d, _, fs in os.walk(dirpath) for f in fs if f.endswith(".charmi")]
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                if fn.endswith(".charmi"):
+                    units[f"{rel}/{fn}"] = [os.path.join(dirpath, fn)]
+    return units
+
+
+def import_distances(changed: set[str], modules: dict[str, str], root: str) -> dict[str, int]:
+    """Every std module whose imports reach a changed one -> the length of the shortest import chain."""
+    importers: dict[str, set[str]] = {}
+    for name, file in modules.items():
+        for dep in imported_std_modules(read_text(os.path.join(root, file)), modules):
+            importers.setdefault(dep, set()).add(name)
+    distance = {m: 0 for m in changed}
+    frontier = sorted(changed)
+    while frontier:
+        following = []
+        for m in frontier:
+            for user in sorted(importers.get(m, ())):
+                if user not in distance:
+                    distance[user] = distance[m] + 1
+                    following.append(user)
+        frontier = following
+    return distance
+
+
+def corpus_tests_affected(paths: list[str], root: str = ROOT, cap: int = DEFAULT_CAP) -> list[str]:
+    """The corpus tests whose import closure reaches a changed std module: ordered by import distance (a direct
+    importer first), then by a hash of the name (a spread, not the alphabet's head), cut to ``cap``.  Deterministic."""
+    modules = std_module_files(root)
+    by_file = {file: name for name, file in modules.items()}
+    changed = {by_file[p] for p in paths if p in by_file}
+    if not changed:
+        return []
+    distance = import_distances(changed, modules, root)
+    ranked = []
+    for name, files in corpus_units(root).items():
+        used = set().union(*(imported_std_modules(read_text(f), modules) for f in files))
+        reach = [distance[m] for m in used if m in distance]
+        if reach:
+            ranked.append((min(reach), hashlib.sha1(name.encode()).hexdigest(), name))
+    return [name for _, _, name in sorted(ranked)[:cap]]
+
+
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
 
@@ -180,6 +275,9 @@ def main(argv: list[str]) -> int:
                     help="print the changed paths that affect at least one stage (none: the change is documentation only)")
     ap.add_argument("--cache-mode", action="store_true",
                     help="print `full` when cache/driver files changed, else `smoke`")
+    ap.add_argument("--corpus-tests", action="store_true",
+                    help="print the corpus tests whose import closure reaches a changed std module (one per line)")
+    ap.add_argument("--cap", type=int, default=DEFAULT_CAP, help="most tests --corpus-tests prints (default %(default)s)")
     ap.add_argument("--stage-of", metavar="LABEL", help="print the stage name of a ci.sh table label")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args(argv)
@@ -200,6 +298,9 @@ def main(argv: list[str]) -> int:
                 return 1
             print("full" if (a.gate or a.cache_mode) else " ".join(ALL))
             return 0
+    if a.corpus_tests:
+        print("\n".join(corpus_tests_affected(paths, cap=a.cap)))
+        return 0
     if a.ci_paths:
         for p in paths:
             if match(p)[0]:

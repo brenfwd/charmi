@@ -550,9 +550,27 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     return kept
 
 
+def import_closure_runs(worktree: str) -> list[list[str]]:
+    """One `./x test -k ...` run of the corpus tests whose import closure reaches a std module the train changed
+    (tools/affected.py --corpus-tests, capped, deterministic); none when the tool is absent or fails."""
+    script = os.path.join(worktree, "tools", "affected.py")
+    if not os.path.isfile(script):
+        return []
+    done = subprocess.run([sys.executable, "-I", script, "--corpus-tests", "--base", "origin/master"], cwd=worktree,
+                          capture_output=True, text=True, check=False, timeout=120)
+    if done.returncode != 0:
+        log(f"NOTE import-closure selection failed, skipped: {last_lines(done.stderr)}")
+        return []
+    names = done.stdout.split()
+    if names:
+        log(f"IMPORT CLOSURE {len(names)} corpus test(s) added to the spot checks")
+    return [[word for name in names for word in ("-k", name)]] if names else []
+
+
 def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
     """The `./x test` runs for the train's --tests: one run of every lane's plain targets together (their union, in
-    order), and one run per lane that names `-k` filters, of that lane's own targets and filters.  One run for all
+    order), one run per lane that names `-k` filters, of that lane's own targets and filters, and one run of the
+    corpus tests reached by the import closure of the changed std modules (import_closure_runs).  One run for all
     would apply every lane's filters to every lane's modules: a corpus `-k select` of one lane selected none of
     another's unittest modules, "no test matched" (cde23fc03, 2026-11-16)."""
     plain: list[str] = []
@@ -564,7 +582,7 @@ def spot_tests(worktree: str, train: list[Entry]) -> list[list[str]]:
                 filtered.append(words)
         else:
             plain += [w for w in words if w not in plain]
-    return ([plain] if plain else []) + filtered
+    return ([plain] if plain else []) + filtered + import_closure_runs(worktree)
 
 
 def push_integ(worktree: str, force: bool = False) -> bool:
