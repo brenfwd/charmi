@@ -502,10 +502,13 @@ fn untrack_place_in(
     // A value read out of memory behind a pointer (`(*self).ptr` handed to the
     // allocator) cannot point into that memory (D-1960): what escapes is what
     // the parameter's referent holds, its contents pseudo-loan, not its borrow.
+    // Only when the pointer read through points at parameters' memory alone:
+    // a borrow stored in this frame and read back out (`(*hp).r` of `hp = &h`,
+    // `h = HS { r: c }`) is the parameter's whole borrow.
     let contents = match mode {
-        Untrack.Read => deref_shape(c, p).0 > 0,
+        Untrack.Read => deref_shape(c, p).1 and points_behind_params(k, c, ts, h, p.local)?,
         Untrack.Address => false,
-        Untrack.Contents => true,
+        Untrack.Contents => points_behind_params(k, c, ts, h, p.local)?,
     }
     var hl = List(LoanId).init(k.alloc)
     defer hl.deinit()
@@ -522,6 +525,51 @@ fn untrack_place_in(
         }
     }
     Ok()
+}
+
+/// How many references `points_behind_params` follows back before it gives up.
+const POINTER_CHAIN_MAX: usize = 16
+
+/// The reference `local` points only at memory behind the parameters: each
+/// loan it holds is a parameter's pseudo-loan or a borrow through another such
+/// reference.  Then the parameters' pseudo-loans it holds name the memory it
+/// points to, and a value read through it holds only their contents
+/// (`contents_loan`).  A reference that also holds a borrow of this frame
+/// (`&h` of `h = HS { r: c }`), or a pointer that is not a reference (an
+/// owner's buffer, a raw pointer), may hold a parameter's borrow as a value
+/// stored behind it: false.
+fn points_behind_params(k: &Fc, c: &Cir, ts: &mut Types, h: []u64, local: cir.LocalId) Abort!bool {
+    var todo = List(cir.LocalId).init(k.alloc)
+    defer todo.deinit()
+    oom(todo.push(local))?
+    var next: usize = 0
+    while next < todo.len() {
+        if next >= POINTER_CHAIN_MAX { return Ok(false) }
+        let at = *(todo.get(next) ?? break)
+        next = next +% 1
+        let ty = ptype(k, c, ts, cir.local_place(at))?
+        if not ts.is_ref(ty) { return Ok(false) }
+        let hd = holder(at)
+        var i = lower64(h, hkey(hd, LoanId.from(0)))
+        while i < h.len {
+            let x = *(h.get(i) ?? break)
+            if hholder(x) != hd { break }
+            i = i +% 1
+            let lid = hloan(x)
+            if is_ext(k, lid) { continue }
+            let l = loan(k, lid)?
+            if not c.has_deref(l.place) { return Ok(false) }
+            push_local_once(&mut todo, l.place.local)?
+        }
+    }
+    Ok(true)
+}
+
+fn push_local_once(out: &mut List(cir.LocalId), local: cir.LocalId) Abort!void {
+    for x in out.as_slice() {
+        if x == local { return Ok() }
+    }
+    oom(out.push(local))
 }
 
 /// `p` reads, from memory behind a pointer, a handle on an opaque foreign
@@ -587,7 +635,7 @@ pub fn untrack_call_args(
         let p = op_place(op) ?? continue
         // Only a reference has a referent whose contents it hands on (as `kept_arg_loans`).
         let pty = ptype(k, c, ts, p)?
-        let referent = held_only & bit != 0 and ts.kind(pty) is Ty.Ref(_)
+        let referent = held_only & bit != 0 and ts.is_ref(pty)
         let mode = if referent { Untrack.Contents } else { Untrack.Read }
         untrack_place_in(k, c, ts, h, p, any, mode)?
     }
@@ -995,7 +1043,7 @@ pub fn note_call_laundering(
         if laundered or (returned and not dest_tracks) {
             // Only what the referent holds reached the untraced value: its contents.
             let pty = ptype(k, c, ts, p)?
-            let held_only = not laundered and not returned_own and ts.kind(pty) is Ty.Ref(_)
+            let held_only = not laundered and not returned_own and ts.is_ref(pty)
             k.launder_now = true
             untrack_place_in(
                 k,
@@ -1152,9 +1200,10 @@ fn carries_any_loan(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!bool {
 }
 
 /// The summary of the function `k` checks: the dataflow of `run` without its
-/// reports; the outside holders' loans at any block's end are `escapes` and
-/// `behind` (`stored`), the returned
-/// values' loans `result` (D-1720).
+/// reports.  The outside holders' loans at any block's end are `escapes`
+/// (SINK_HOLDER) and `behind` (a `behind_holder`), together `stored`; those not
+/// only contents pseudo-loans are `stored_own`; the returned values' loans are
+/// `result` (D-1720).
 pub fn summarize_in(
     k: &mut Fc,
     c: &Cir,
