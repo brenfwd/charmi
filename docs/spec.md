@@ -484,7 +484,7 @@ fn log_all(w: dyn Writer, lines: [][]u8) IoError!void {  // dynamic: an erased v
 
 var f = File.open(...)?
 greet(File, &mut f)?
-log_all(dyn Writer(&mut f), &lines)?                // borrows f while the view lives
+log_all(&mut f, &lines)?                           // the view `dyn Writer(&mut f)`, made implicitly; borrows f for the call
 ```
 
 **Members.**
@@ -514,7 +514,7 @@ const Console = @satisfies(Writer) struct {      // C005 here if a member were m
 - **What it can call.** A view made from `&x` can call only `&Self` methods; one made from `&mut x` can call `&Self` and `&mut Self` methods. Consuming (`self: Self`) methods cannot be called through `dyn` (`C007`).
 - **Borrowing.** It is a view (4.4): it borrows `x` for as long as it lives, and it may be returned only under the view rule.
 - **Upcasts.** `dyn Reader(s)` with `s: dyn Stream` produces a view of an embedded interface.
-- **No implicit conversions.** A `dyn` is never created implicitly.
+- **Implicit views.** A call argument of reference type (`&x`, `&mut x`, or a variable holding a `&T`) passed for a parameter declared `dyn I`, `dyn &I` or `?dyn I` is made into the view `dyn I(&x)` / `dyn I(&mut x)` (`Some(..)` of it for `?dyn I`; decision dyn-arg-views): `log_all(&mut f, &lines)`. `&mut x` fits both; `&x` fits only `dyn &I` (T001 otherwise, with the fix). `T` must satisfy `I` (`C005` at the argument). Nowhere else is a `dyn` created implicitly: a `let`, a `return`, a struct field, `Some(..)` or an array element writes `dyn I(&x)`, a reference to a view is upcast explicitly, and `&&x` is T001 with a help to pass `&x`. There is no overloading, so the rule never competes with another reading of the call: a `comptime T: I` parameter with `x: &T` still takes `&x` as `&T`.
 
 **`linear dyn I`.** `linear dyn I(b)` takes ownership of a `Box(T)` (Phase 5) and erases it. The result is linear: it must be consumed exactly once by calling one of `I`'s `self: Self` methods through it, so an interface used this way must declare at least one (`C007` otherwise). The table's entry for that method unboxes the value, and the compiler never drops it implicitly.
 

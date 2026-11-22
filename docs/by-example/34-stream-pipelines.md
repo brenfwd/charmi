@@ -45,7 +45,7 @@ pub fn main(env: Env) !void {
     client.write(Login, &Login { name: "ada" })?  // encode, frame, append to the output
     client.write(Chat, &Chat { text: "hello" })?
     out.println("client wrote {} bytes", client.output().len)?
-    client.drain_to(&mut server)?  // in a real program: `client.flush_to(dyn io.Writer(&mut socket))?`
+    client.drain_to(&mut server)?  // in a real program: `client.flush_to(&mut socket)?`
 
     loop {
         match server.read(In)? {  // `None`: no whole frame yet
@@ -70,7 +70,7 @@ error: codec: frame 2: `Chat.text`: length 41 bytes exceeds max 32 bytes (at byt
 
 - The layer order is checked at compile time; a misplaced layer is an error naming the field.
 - `link.write(T, &msg)` encodes into `link.output()`; `link.read(In)` returns the next whole message or `None`.
-- With a socket, use `link.read_frame(dyn io.Reader(&mut conn))` and `link.flush_to(dyn io.Writer(&mut conn))`.
+- With a socket, use `link.read_frame(&mut conn)` and `link.flush_to(&mut conn)`: the call makes the `dyn io.Reader` / `dyn io.Writer` view.
 - `pipe.Switch(L)` starts off and is turned on mid-stream with `link.enable(..)` (encryption, compression).
 
 Previous: [Binary protocols](33-binary-protocols.md) | [Index](README.md) | Next: [Networking](35-networking.md)
