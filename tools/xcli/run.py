@@ -16,7 +16,8 @@ from xcli.common import ROOT, TEXT_WIDTH, dispatch, git, k_pattern, newest_mtime
 
 FAILURE = re.compile(
     r"\bFAIL(ED|URE)?\b|\bERROR\b|\berror(\[|:)|\bpanic|Traceback|\bKilled\b|\bRED\b|Segmentation|"
-    r"\bout of memory\b|AssertionError|\bmismatch\b|would reformat|rc=[1-9]"
+    r"\bout of memory\b|AssertionError|\bmismatch\b|would reformat|rc=[1-9]|"
+    r"^x test: (?:no |not a |-k needs |\S+ is ambiguous)"  # `x test` refusing a target (TestModuleError) runs nothing
 )
 Q_SMALL = 40
 Q_FAILURE_LINES = 25

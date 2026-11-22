@@ -135,6 +135,12 @@ class TestRoutingTests(unittest.TestCase):
         groups = build.split_test_targets([NO_CORPUS, "-k", "abi_spilled", "-k", "-k"])
         self.assertEqual(build.unmatched_targets(groups), [f"-k {NO_CORPUS}", "-k -k"])
 
+    def test_an_unknown_std_module_is_unmatched_not_a_probe_crash(self):
+        # train 14: a lane's --tests named std.diagnostics (no such module); the probe raised, so every target ran
+        # and `x test` refused the whole spot-check command.
+        groups = build.split_test_targets(["std.diagnostics", "std.sync"])
+        self.assertEqual(build.unmatched_targets(groups), ["std.diagnostics"])
+
     def test_a_missing_or_ambiguous_bare_name_exits_2(self):
         with self.assertRaisesRegex(build.TestModuleError, "no module tests/.*/test_no_such_module_anywhere.py"):
             build.unittest_arguments(["test_no_such_module_anywhere"])

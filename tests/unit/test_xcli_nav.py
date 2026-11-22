@@ -329,6 +329,13 @@ class CtxTest(unittest.TestCase):
             ctx.print_failures([f"FAIL test_{i}" for i in range(50)] + ["error: other"], 5, "log")
         self.assertEqual(out.getvalue(), "1\tFAIL test_0\n51\terror: other\n")
 
+    def test_an_x_test_refusal_is_a_failure_line(self):
+        # train 14's spot checks failed on `x test: no std module ...` alone, and `./x why` showed nothing
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ctx.print_failures(["$ ./x test std.diagnostics", "x test: no std module std.diagnostics", "x test: unittest passed"], 5, "log")
+        self.assertEqual(out.getvalue(), "2\tx test: no std module std.diagnostics\n")
+
     def git(self, *argv):
         subprocess.run(["git", "-C", self.root, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True,
                        capture_output=True)
