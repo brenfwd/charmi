@@ -1,0 +1,554 @@
+// lsp.movedecl: `charmc move DECL DEST.charmi` (w23 sprint section 8 #4), a
+// declaration to another module, on `lsp.refactor`'s plan, apply and verify.
+// `main` is `charmc move`: a module file goes to `refactor.move_main`.
+
+import ast.Kind
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import fmt.cli
+import lsp.analysis
+import lsp.analysis.Analysis
+import lsp.features
+import lsp.index
+import lsp.index.follow
+import lsp.refactor
+import lsp.refactor.Args
+import lsp.refactor.Block
+import lsp.refactor.Ident
+import lsp.refactor.Plan
+import lsp.refactor.def_by_names
+import lsp.refactor.indent_dropped
+import lsp.refactor.same_path
+import lsp.refindex
+import lsp.refindex.RefOcc
+import lsp.refindex.real_of
+import std.collections.List
+import std.env.Env
+import std.mem
+
+const NONE: u32 = 0xffffffff
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
+
+/// `charmc move`: a declaration (FILE:NAME or MODULE.NAME) here, a module
+/// file in `refactor.move_main`.
+pub fn main(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    let alloc = ds.alloc()
+    var a = Args { dry: false, verify: true, pos: List(u32).init(alloc) }
+    defer a.deinit()
+    if refactor.parse_args(argv, refactor.MOVE_USAGE, &mut a, stdout, stderr)? is Some(st) {
+        return Ok(st)
+    }
+    let old = *(argv.get(*(a.pos.get(0) ?? return Ok(2)) as usize) ?? return Ok(2))
+    let new = *(argv.get(*(a.pos.get(1) ?? return Ok(2)) as usize) ?? return Ok(2))
+    if mem.ends_with(u8, old, ".charmi") {
+        return refactor.move_main(env, argv, ds, stdout, stderr)
+    }
+    move_decl(env, ds, argv, &a, old, new, stdout, stderr)
+}
+
+/// A declaration a move takes to another module: where it is (`from`, its
+/// text `from_start..from_end` there, docs and attributes included), the
+/// identity `refindex` knows it by, and the destination's module path.
+const DeclMove = linear struct {
+    id: Ident,
+    from_real: List(u8),
+    to_real: List(u8),
+    from_mod: List(u8),
+    to_mod: List(u8),
+    from_start: u32,
+    from_end: u32,
+    /// The text appended to the destination: the declaration, `pub` added when
+    /// it was private.
+    moved: List(u8),
+    /// Import lines the destination needs (the source's, and `import` of the
+    /// source's own items the declaration uses).
+    imports: List(u8),
+    /// Offsets in the source where `pub ` goes: its items the declaration uses.
+    make_pub: List(u32),
+    /// What the move did beyond moving, one line each.
+    notes: List(u8),
+
+    fn init(alloc: mem.Allocator) DeclMove {
+        DeclMove {
+            id: Ident.init(alloc),
+            from_real: List(u8).init(alloc),
+            to_real: List(u8).init(alloc),
+            from_mod: List(u8).init(alloc),
+            to_mod: List(u8).init(alloc),
+            from_start: 0,
+            from_end: 0,
+            moved: List(u8).init(alloc),
+            imports: List(u8).init(alloc),
+            make_pub: List(u32).init(alloc),
+            notes: List(u8).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let DeclMove {
+            id,
+            from_real,
+            to_real,
+            from_mod,
+            to_mod,
+            from_start: _,
+            from_end: _,
+            moved,
+            imports,
+            make_pub,
+            notes,
+        } = self
+        id.deinit()
+        from_real.deinit()
+        to_real.deinit()
+        from_mod.deinit()
+        to_mod.deinit()
+        moved.deinit()
+        imports.deinit()
+        make_pub.deinit()
+        notes.deinit()
+    }
+
+    fn name(self: &Self) []u8 { self.id.name.as_slice() }
+}
+
+/// The start of the line holding `off`.
+fn line_start(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k > 0 and byte(text, k -% 1) != b'\n' { k -%= 1 }
+    u32_of(k)
+}
+
+/// The start of the line after the one holding `off` (the text's end on the last line).
+fn next_line(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k < text.len and byte(text, k) != b'\n' { k +%= 1 }
+    u32_of(if k < text.len { k +% 1 } else { k })
+}
+
+/// Where import line `new` goes in `text`: before the first top-level import
+/// that sorts after it, else after the last one, else after the leading
+/// comment lines and `package` line.
+fn import_slot(text: []u8, new: []u8) u32 {
+    var at: u32 = 0
+    var past_header = false
+    var k: u32 = 0
+    while (k as usize) < text.len {
+        let e = next_line(text, k)
+        let line = text.slice(k as usize, e as usize) ?? ""
+        if mem.starts_with(u8, line, "import ") {
+            if mem.compare(u8, line, new) is mem.Order.Greater { return k }
+            at = e
+            past_header = true
+        } else if not past_header and
+            (mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "package ")) {
+            at = e
+        } else if line.len > 1 and not mem.starts_with(u8, line, "//") {
+            if past_header or at > 0 { break }
+        }
+        k = e
+    }
+    at
+}
+
+/// `text` has the import line `line` (its text, `\n` included).
+fn has_import_line(text: []u8, line: []u8) bool {
+    var k: u32 = 0
+    while (k as usize) < text.len {
+        let e = next_line(text, k)
+        if (text.slice(k as usize, e as usize) ?? "") == line { return true }
+        k = e
+    }
+    false
+}
+
+/// The module path of `an`'s own module into `out`.
+fn own_module_path(an: &Analysis, out: &mut List(u8)) Abort!bool {
+    let e = an.res.entry ?? return Ok(false)
+    let ms = an.res.scope.module(e) ?? return Ok(false)
+    out.clear()
+    add(out, an.ds.get_text(ms.module_path))?
+    Ok(true)
+}
+
+/// Fills `dm` from the analysis of the source file (`an`, text `text`) and of
+/// the destination (`to`): the declaration `d`'s text, what it needs there.
+/// False, the reason in `why`, if it cannot move.
+fn plan_decl(
+    an: &Analysis,
+    text: []u8,
+    d: u32,
+    to: &Analysis,
+    dm: &mut DeclMove,
+    why: &mut List(u8),
+) Abort!bool {
+    let ix = &an.ix
+    let x = *(ix.def(d) ?? return Ok(false))
+    let nm = ix.name(d)
+    if x.parent != NONE or
+        index.is_local_kind(x.kind) or
+        x.kind == index.K_IMPORT or
+        x.kind == index.K_TEST or
+        x.kind == index.K_EXTERN_BLOCK or
+        x.kind == index.K_MODULE {
+        add(why, "`")?
+        add(why, nm)?
+        add(
+            why,
+            "` is not a declaration of its module that can move (a member, import, test or extern block)",
+        )?
+        return Ok(false)
+    }
+    if def_by_names(to, nm) != NONE {
+        add(why, "the destination already declares `")?
+        add(why, nm)?
+        add(why, "`")?
+        return Ok(false)
+    }
+    // The declaration's lines, with the `///` and `@attribute` lines above it.
+    var s = line_start(text, x.start)
+    while s > 0 {
+        let prev = line_start(text, s -% 1)
+        let line = indent_dropped(text.slice(prev as usize, s as usize) ?? "")
+        if not (mem.starts_with(u8, line, "///") or mem.starts_with(u8, line, "@")) { break }
+        s = prev
+    }
+    var e = next_line(text, x.end)
+    // One blank line after it goes too, so no double blank line is left.
+    if s > 0 and byte(text, s as usize -% 1) == b'\n' and byte(text, e as usize) == b'\n' {
+        e +%= 1
+    }
+    dm.from_start = s
+    dm.from_end = e
+    let decl = text.slice(s as usize, e as usize) ?? ""
+    let head = x.start -% s
+    add(&mut dm.moved, decl.slice(0, head as usize) ?? "")?
+    if not x.is_pub {
+        add(&mut dm.moved, "pub ")?
+        add(&mut dm.notes, "made `")?
+        add(&mut dm.notes, nm)?
+        add(&mut dm.notes, "` pub: other modules use it now\n")?
+    }
+    add(&mut dm.moved, decl.slice(head as usize, decl.len) ?? "")?
+    while dm.moved.len() > 1 and mem.ends_with(u8, dm.moved.as_slice(), "\n\n") {
+        dm.moved.truncate(dm.moved.len() -% 1)
+    }
+    // What the declaration names from its old module: imports, other items.
+    var line = List(u8).init(why.alloc)
+    defer line.deinit()
+    for o in ix.occs.as_slice() {
+        if o.start < x.start or o.end > x.end or o.is_def { continue }
+        let used = text.slice(o.start as usize, o.end as usize) ?? continue
+        if o.start > 0 and byte(text, o.start as usize -% 1) == b'.' { continue }
+        let target = follow(ix, o.def)
+        if target == d { continue }
+        for m in index.module_scope(ix) {
+            let y = *(ix.def(m) ?? continue)
+            if ix.name(m) != used or follow(ix, m) != target { continue }
+            line.clear()
+            if y.kind == index.K_IMPORT {
+                add(
+                    &mut line,
+                    text.slice(
+                        line_start(text, y.start) as usize,
+                        next_line(text, y.start) as usize,
+                    )
+                        ?? "",
+                )?
+            } else if y.file == ix.file and not index.is_local_kind(y.kind) {
+                // The destination's own item of that name: the same text (a
+                // copied helper such as `add`) serves; another is a clash.
+                let td = def_by_names(to, used)
+                if td != NONE {
+                    let tx = *(to.ix.def(td) ?? continue)
+                    let theirs = to.ds.file_text(to.file).slice(tx.start as usize, tx.end as usize)
+                        ?? ""
+                    if theirs == (text.slice(y.start as usize, y.end as usize) ?? "") { continue }
+                    add(why, "the declaration uses `")?
+                    add(why, used)?
+                    add(why, "` of its module, and the destination declares another `")?
+                    add(why, used)?
+                    add(why, "`: rename one first")?
+                    return Ok(false)
+                }
+                add(&mut line, "import ")?
+                add(&mut line, dm.from_mod.as_slice())?
+                add(&mut line, ".")?
+                add(&mut line, used)?
+                add(&mut line, "\n")?
+                if not y.is_pub and not has_u32(dm.make_pub.as_slice(), y.start) {
+                    dm.make_pub.push(y.start)?
+                    add(&mut dm.notes, "made `")?
+                    add(&mut dm.notes, used)?
+                    add(&mut dm.notes, "` pub: the moved declaration uses it\n")?
+                }
+            }
+            let tt = to.ds.file_text(to.file)
+            if line.len() > 0 and
+                not has_import_line(tt, line.as_slice()) and
+                not has_import_line(dm.imports.as_slice(), line.as_slice()) {
+                add(&mut dm.imports, line.as_slice())?
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn has_u32(xs: []u32, x: u32) bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+/// The start of the qualifier chain (`a.b.`) right before `off` in `text`
+/// (`off` itself without one).
+fn qualifier_start(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k > 0 and byte(text, k -% 1) == b'.' {
+        var j = k -% 1
+        while j > 0 and index.is_ident(byte(text, j -% 1)) { j -%= 1 }
+        if j == k -% 1 { break }
+        k = j
+    }
+    u32_of(k)
+}
+
+/// The edits of a declaration move in one module file (`text`, analyzed as
+/// `path`) into `p`: the source loses the declaration, the destination gets
+/// it, and every other reference is reached through an import of the
+/// destination.
+fn decl_edits(
+    env: &Env,
+    p: &mut Plan,
+    dm: &DeclMove,
+    path: []u8,
+    text: []u8,
+    why: &mut List(u8),
+) Abort!void {
+    let alloc = why.alloc
+    var real = List(u8).init(alloc)
+    defer real.deinit()
+    real_of(path, &mut real)?
+    let is_from = real.as_slice() == dm.from_real.as_slice()
+    let is_to = real.as_slice() == dm.to_real.as_slice()
+    if not is_from and not is_to and not features.mentions_word(text, dm.name()) { return Ok() }
+    var an = Analysis.init(alloc)
+    defer an.deinit()
+    analysis.analyze_front(env, &mut an, path, text, None)?
+    var fr = refindex.build(alloc, &an, real.as_slice(), text)?
+    defer fr.deinit()
+    var rs = List(RefOcc).init(alloc)
+    defer rs.deinit()
+    // Declarations too: a plain import of it declares its name.
+    refindex.occurrences_of(
+        &fr,
+        dm.id.kpath.as_slice(),
+        dm.id.name_start,
+        dm.id.name_end,
+        true,
+        &mut rs,
+    )?
+    if not is_from and not is_to and rs.len() == 0 { return Ok() }
+    p.open_file(path, text, an.ds.error_count(), false)?
+    // The import spans of the file: a reference inside one is an import of the declaration.
+    let a = &an.res.ast
+    var imports = List(Block).init(alloc)
+    defer imports.deinit()
+    if an.res.module is Some(m) and a.get(m) is Some(mn) and mn.kind is Kind.Module(md) {
+        for item in a.list(md.items) {
+            let n = *(a.get(item) ?? continue)
+            if n.kind is Kind.ImportDecl(_) {
+                imports.push(Block { start: n.span.start, end: n.span.end })?
+            }
+        }
+    }
+    var from_segs: usize = 1
+    for c in dm.from_mod.as_slice() { if c == b'.' { from_segs +%= 1 } }
+    var needs_import = false
+    var imported = false
+    for r in rs.as_slice() {
+        if is_from and r.start >= dm.from_start and r.end <= dm.from_end { continue }
+        var in_import: ?Block = None
+        for b in imports.as_slice() {
+            if b.start <= r.start and r.end <= b.end { in_import = Some(b) }
+        }
+        match in_import {
+            Some(b) => {
+                if is_to {
+                    p.edit(line_start(text, b.start), next_line(text, b.end), "")?
+                } else {
+                    // `import from.mod.name` becomes `import to.mod.name`.
+                    let q = qualifier_start(text, r.start)
+                    let dot = r.start -% 1
+                    if q < dot and
+                        same_path(
+                            text.slice(q as usize, dot as usize) ?? "",
+                            dm.from_mod.as_slice(),
+                        ) {
+                        p.edit(q, dot, dm.to_mod.as_slice())?
+                        imported = true
+                    }
+                }
+            },
+            None => {
+                let q = qualifier_start(text, r.start)
+                if q < r.start { p.edit(q, r.start, "")? }
+                if not is_to { needs_import = true }
+            },
+        }
+    }
+    var line = List(u8).init(alloc)
+    defer line.deinit()
+    if needs_import and not imported {
+        add(&mut line, "import ")?
+        add(&mut line, dm.to_mod.as_slice())?
+        add(&mut line, ".")?
+        add(&mut line, dm.name())?
+        add(&mut line, "\n")?
+        if not has_import_line(text, line.as_slice()) {
+            let at = import_slot(text, line.as_slice())
+            p.edit(at, at, line.as_slice())?
+        }
+    }
+    if is_from {
+        p.edit(dm.from_start, dm.from_end, "")?
+        for at in dm.make_pub.as_slice() { p.edit(at, at, "pub ")? }
+    }
+    if is_to {
+        var k: u32 = 0
+        let lines = dm.imports.as_slice()
+        while (k as usize) < lines.len {
+            let e = next_line(lines, k)
+            let one = lines.slice(k as usize, e as usize) ?? ""
+            let at = import_slot(text, one)
+            p.edit(at, at, one)?
+            k = e
+        }
+        line.clear()
+        if text.len > 0 and byte(text, text.len -% 1) != b'\n' { add(&mut line, "\n")? }
+        add(&mut line, "\n")?
+        add(&mut line, dm.moved.as_slice())?
+        let end = u32_of(text.len)
+        p.edit(end, end, line.as_slice())?
+    }
+    Ok()
+}
+
+/// `charmc move DECL DEST`: the declaration `source` names (as `charmc
+/// rename`'s TARGET) to module file `dest`.
+fn move_decl(
+    env: &Env,
+    ds: &mut Diagnostics,
+    argv: [][]u8,
+    a: &Args,
+    source: []u8,
+    dest: []u8,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    let alloc = ds.alloc()
+    var why = List(u8).init(alloc)
+    defer why.deinit()
+    var dm = DeclMove.init(alloc)
+    defer dm.deinit()
+    var p = Plan.init(alloc)
+    defer p.deinit()
+    var ok = plan_decl_move(env, source, dest, &mut dm, &mut why)?
+    var mods = cli.Files.init(ds)
+    defer mods.deinit()
+    var docs = cli.Files.init(ds)
+    defer docs.deinit()
+    if ok {
+        cli.add_file(&mut mods, dm.from_real.as_slice())?
+        cli.add_file(&mut mods, dm.to_real.as_slice())?
+        refactor.collect(env, ds, argv, a, &mut mods, &mut docs)?
+        var text = List(u8).init(alloc)
+        defer text.deinit()
+        for i in 0..mods.count() {
+            text.clear()
+            if cli.read_file(env, mods.path(i), &mut text)? != 0 { continue }
+            decl_edits(env, &mut p, &dm, mods.path(i), text.as_slice(), &mut why)?
+        }
+    }
+    if not ok {
+        add(stderr, "error: ")?
+        add(stderr, why.as_slice())?
+        add(stderr, "\nnothing was changed\n")?
+        return Ok(1)
+    }
+    let st = refactor.apply(env, &p, a, None, stdout, stderr)?
+    if st == 0 {
+        var verb = List(u8).init(alloc)
+        defer verb.deinit()
+        add(&mut verb, "move `")?
+        add(&mut verb, dm.from_mod.as_slice())?
+        add(&mut verb, ".")?
+        add(&mut verb, dm.name())?
+        add(&mut verb, "` to `")?
+        add(&mut verb, dm.to_mod.as_slice())?
+        add(&mut verb, "`")?
+        refactor.summary(&p, verb.as_slice(), a, stderr)?
+        add(stderr, dm.notes.as_slice())?
+    }
+    Ok(st)
+}
+
+/// Resolves a declaration move's source and destination into `dm`.
+fn plan_decl_move(
+    env: &Env,
+    source: []u8,
+    dest: []u8,
+    dm: &mut DeclMove,
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    var file = List(u8).init(alloc)
+    defer file.deinit()
+    var off: u32 = 0
+    if not refactor.locate(env, source, &mut file, &mut off, why)? { return Ok(false) }
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    var to_text = List(u8).init(alloc)
+    defer to_text.deinit()
+    if cli.read_file(env, file.as_slice(), &mut text)? != 0 or
+        cli.read_file(env, dest, &mut to_text)? != 0 {
+        add(why, "cannot read `")?
+        add(why, dest)?
+        add(why, "` (the destination is an existing module file)")?
+        return Ok(false)
+    }
+    var an = Analysis.init(alloc)
+    defer an.deinit()
+    analysis.analyze_front(env, &mut an, file.as_slice(), text.as_slice(), None)?
+    var to = Analysis.init(alloc)
+    defer to.deinit()
+    analysis.analyze_front(env, &mut to, dest, to_text.as_slice(), None)?
+    let oi = index.occurrence_at(&an.ix, off)
+    let d = follow(&an.ix, (*(an.ix.occs.get(oi as usize) ?? {
+            add(why, "no declaration there")?
+            return Ok(false)
+        })).def)
+    let x = *(an.ix.def(d) ?? return Ok(false))
+    real_of(file.as_slice(), &mut dm.from_real)?
+    real_of(dest, &mut dm.to_real)?
+    if dm.from_real.as_slice() == dm.to_real.as_slice() {
+        add(why, "the declaration is in that module already")?
+        return Ok(false)
+    }
+    if not own_module_path(&an, &mut dm.from_mod)? or not own_module_path(&to, &mut dm.to_mod)? {
+        add(why, "the source or the destination is not a module file")?
+        return Ok(false)
+    }
+    dm.id.of_def(&an, d)?
+    plan_decl(&an, text.as_slice(), d, &to, dm, why)
+}
