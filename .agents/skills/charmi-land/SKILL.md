@@ -65,6 +65,7 @@ what makes it large.  "Needs a design decision" is not a reason: decide, record 
 
 ## When to stop early
 
-Hand off (STATE.md + report) rather than push on when: 2 hours of wall time have passed; you have made roughly 150
-tool calls; or the harness says the conversation was summarized. A fresh agent with a 40-line STATE.md is cheaper
+Hand off (STATE.md + report) rather than push on when: 2 hours of wall time have passed; the context budget is reached
+(~700k Sonnet, ~600k Opus; first finish any build/test already started, and queue only if verified, never untested
+work); or the harness says the conversation was summarized. A fresh agent with a 40-line STATE.md is cheaper
 than a long one: every turn re-reads the whole conversation.
