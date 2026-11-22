@@ -70,10 +70,11 @@ pub const IoError = @satisfies(Format) enum {
         }
     }
 
-    /// The path, address or program the failed operation named (borrowed from the error); None unless `Op`.
-    pub fn target(self: &Self) ?[]u8 {
+    /// A copy of the path, address or program the failed operation named (`{}` prints it, `.bytes()` gives it); None
+    /// unless `Op`, or once its text is lost (`OpError.target`).
+    pub fn target(self: &Self) ?OpTarget {
         match self {
-            IoError.Op(o) => Some(o.target()),
+            IoError.Op(o) => o.target(),
             _ => None,
         }
     }
@@ -151,52 +152,220 @@ pub const Op = enum {
 }
 
 /// The longest target (path, address, program) an `OpError` keeps; a longer one keeps its last bytes, after `...`.
-pub const OP_TARGET_MAX: usize = 96
+pub const OP_TARGET_MAX: usize = 240
 
-/// An OS error from a named operation (`IoError.Op`): the operation, the path, address or program it named (copied
-/// inline, so the error stays a plain value), and the errno.
+/// An OS error from a named operation (`IoError.Op`): the operation, the errno, and a handle to the path, address or
+/// program it named.  12 bytes, so an `IoError` is 16 (decision ioerror-target-ring): the target's text is kept outside the error, in a
+/// process-wide ring of the last `TARGET_SLOTS` targets, and stays a plain value.  An error kept while that many later
+/// operations fail prints `<target lost>` in its place.
 pub const OpError = @satisfies(Format) struct {
     /// What was being done.
     pub op: Op,
     /// The OS error number (the target OS's; compare kinds with `IoError.is`, not numbers).
     pub errno: i32,
-    len: usize,
-    cut: bool,
-    text: [OP_TARGET_MAX]u8,
+    // The ring slot's handle (`store_target`); 0 for none.
+    handle: u32,
 
     /// `op` on `target` failed with `errno`; a target longer than `OP_TARGET_MAX` keeps its tail.
     pub fn new(op: Op, errno: i32, @noescape target: []u8) OpError {
-        var e = OpError { op: op, errno: errno, len: 0, cut: false, text: [0u8] ** OP_TARGET_MAX }
-        var from: usize = 0
-        if target.len > OP_TARGET_MAX {
-            from = target.len - OP_TARGET_MAX
-            e.cut = true
-        }
-        let tail = target.slice(from, target.len) ?? return e
-        for i in 0..tail.len {
-            if i >= OP_TARGET_MAX { break }
-            e.text[i] = tail[i]
-            e.len = i + 1
-        }
-        e
+        OpError { op: op, errno: errno, handle: store_target(target) }
     }
 
-    /// The path, address or program (its last `OP_TARGET_MAX` bytes when it was longer; borrowed from the error).
-    pub fn target(self: &Self) []u8 { self.text.slice(0, self.len) ?? "" }
+    /// A copy of the path, address or program (its last `OP_TARGET_MAX` bytes when it was longer); None once
+    /// `TARGET_SLOTS` later operation errors have reused its slot.
+    pub fn target(self: &Self) ?OpTarget { load_target(self.handle) }
 
     /// `Format`: `open "config.toml": no such file or directory (ENOENT)`, `connect 127.0.0.1:9: connection
     /// refused (ECONNREFUSED)`.
     pub fn format(self: &Self, w: dyn Writer) IoError!void {
         w.write_all(self.op.name())?
         w.write_all(" ")?
-        let quoted = self.op.quotes_target()
-        if quoted { w.write_all("\"")? }
-        if self.cut { w.write_all("...")? }
-        w.write_all(self.target())?
-        if quoted { w.write_all("\"")? }
+        match self.target() {
+            Some(t) => if self.op.quotes_target() { w.print("\"{}\"", &t)? } else { t.format(w)? },
+            None => w.write_all("<target lost>")?,
+        }
         w.write_all(": ")?
         write_errno(w, self.errno)
     }
+}
+
+/// A copy of an `OpError`'s target (`IoError.target()`): `bytes()` are the path, address or program (its last
+/// `OP_TARGET_MAX` bytes when `cut`), and `{}` prints them, after `...` when cut.
+pub const OpTarget = @satisfies(Format) struct {
+    /// The target was longer than `OP_TARGET_MAX`: only its tail is kept.
+    pub cut: bool,
+    len: usize,
+    text: [OP_TARGET_MAX]u8,
+
+    /// The kept bytes (borrowed from the copy).
+    pub fn bytes(self: &Self) []u8 { self.text.slice(0, self.len) ?? "" }
+
+    /// `Format`: the bytes, after `...` when cut.
+    pub fn format(self: &Self, w: dyn Writer) IoError!void {
+        if self.cut { w.write_all("...")? }
+        w.write_all(self.bytes())
+    }
+}
+
+// -- the target ring (decision ioerror-target-ring) ----------------------------------------------------------------------------------------
+// An `OpError` keeps a 32-bit handle, not its target: target number `n` (counted at TARGET_COUNT_AT) is copied to
+// slot `n % TARGET_SLOTS` of a ring mapped on the first operation error (never unmapped; its address is the word
+// at TARGET_RING_AT), and its handle is `n + 1` (0: no target).  Each slot is a seqlock without
+// a lock: its stamp is `2 * handle` once the text is in place and odd while a writer copies, so a reader that sees
+// another stamp before or after its copy knows the slot was reused.  A writer that finds its slot mid-copy (the ring
+// wrapped during the copy) keeps no text.  Text and stamps are only touched atomically, so a racing copy is never a
+// data race.  Bytes 976..992 of `heap.process_state()` are this module's.
+const TARGET_SLOTS: usize = 256
+const TARGET_WORDS: usize = OP_TARGET_MAX / 8
+const TARGET_RING_AT: usize = 976
+const TARGET_COUNT_AT: usize = 984
+// The ring word while one thread maps the ring.
+const RING_MAPPING: u64 = 1
+// In a slot's `len` word: the target was longer than `OP_TARGET_MAX`.
+const TARGET_CUT: u64 = 1 << 32
+
+const TargetSlot = struct {
+    stamp: u64,
+    // The byte count, plus `TARGET_CUT` for a cut target.
+    len: u64,
+    // The bytes, eight to a word, the first in the low byte.
+    words: [TARGET_WORDS]u64,
+}
+
+const TargetRing = struct {
+    slots: [TARGET_SLOTS]TargetSlot,
+}
+
+@intrinsic("heap.process_state")
+fn process_state() *mut u8
+
+// The process-state word at `at` (TARGET_RING_AT or TARGET_COUNT_AT).
+fn ring_word(at: usize) *mut u64 {
+    // SAFETY: `at` is one of this module's 8-aligned words inside the 16 KiB `heap.process_state()` global.
+    unsafe { @bit_cast(*mut u64, process_state().add(at)) }
+}
+
+// The ring's address, mapping it on first use; None when no pages could be mapped (the error then keeps no target).
+// Mapped pages, not `heap.process()`: the ring lives as long as the process, and is not a leak.
+fn target_ring() ?usize {
+    comptime if TargetRing.size % 16384 != 0 { @compile_error("the target ring is whole pages") }
+    let word = ring_word(TARGET_RING_AT)
+    loop {
+        // SAFETY: the ring word is only accessed atomically.
+        let ring = unsafe { sys.atomic_load(u64, word, sys.ACQUIRE) }
+        if ring > RING_MAPPING { return Some(ring.truncate(usize)) }
+        // SAFETY: as above.
+        if ring == 0 and
+            unsafe { sys.atomic_cmpxchg(u64, word, 0, RING_MAPPING, sys.ACQUIRE, sys.RELAXED) } ==
+                0 {
+            // This thread maps the ring (zeroed: every stamp is 0, empty); another waits for the word to change.
+            let addr = match sys.map_pages(TargetRing.size) {
+                // SAFETY: only the address is taken.
+                Some(p) => unsafe { @bit_cast(usize, p) } as u64,
+                None => 0,
+            }
+            // SAFETY: as above; the release publishes the zeroed pages.
+            unsafe { sys.atomic_store(u64, word, addr, sys.RELEASE) }
+            if addr == 0 { return None }
+            return Some(addr.truncate(usize))
+        }
+    }
+}
+
+// The slot of handle `handle` (not 0) in `ring`.
+fn target_slot(ring: usize, handle: u32) *mut TargetSlot {
+    let i = ((handle -% 1) as usize) % TARGET_SLOTS
+    // SAFETY: `ring` is the live ring and `i < TARGET_SLOTS`.
+    unsafe { &mut (*@bit_cast(*mut TargetRing, ring)).slots[i] as *mut TargetSlot }
+}
+
+// Copies `target` (its tail when longer than OP_TARGET_MAX) into the next ring slot; its handle, or 0 when it kept
+// no text (out of memory, or the slot was mid-copy by another writer).
+fn store_target(@noescape target: []u8) u32 {
+    let ring = target_ring() ?? return 0
+    var from: usize = 0
+    var len = target.len as u64
+    if target.len > OP_TARGET_MAX {
+        from = target.len - OP_TARGET_MAX
+        len = (OP_TARGET_MAX as u64) + TARGET_CUT
+    }
+    let tail = target.slice(from, target.len) ?? return 0
+    // SAFETY: the count word is only accessed atomically.
+    let n = unsafe { sys.atomic_add(u64, ring_word(TARGET_COUNT_AT), 1, sys.RELAXED) }
+    let handle = (n +% 1).truncate(u32)
+    if handle == 0 { return 0 }
+    let slot = target_slot(ring, handle)
+    let done = (handle as u64) *% 2
+    // SAFETY: `slot` is a live slot whose stamp, length and words are only accessed atomically.
+    unsafe {
+        let stamp = &mut (*slot).stamp as *mut u64
+        let was = sys.atomic_load(u64, stamp, sys.RELAXED)
+        if was % 2 == 1 { return 0 }
+        if sys.atomic_cmpxchg(u64, stamp, was, done +% 1, sys.ACQUIRE, sys.RELAXED) != was {
+            return 0
+        }
+        // The odd stamp is visible before any byte of the new text.
+        sys.atomic_fence(sys.RELEASE)
+        sys.atomic_store(u64, &mut (*slot).len as *mut u64, len, sys.RELAXED)
+        var k: usize = 0
+        while k < TARGET_WORDS {
+            sys.atomic_store(
+                u64,
+                &mut (*slot).words[k] as *mut u64,
+                pack_word(tail, k *% 8),
+                sys.RELAXED,
+            )
+            k += 1
+        }
+        sys.atomic_store(u64, stamp, done, sys.RELEASE)
+    }
+    handle
+}
+
+// The eight bytes of `s` from `at` as one word, the first in the low byte; zero past the end.
+fn pack_word(s: []u8, at: usize) u64 {
+    var w: u64 = 0
+    var j: usize = 8
+    while j > 0 {
+        j -= 1
+        w = w << 8
+        let i = at +% j
+        if i < s.len { w = w | (s[i] as u64) }
+    }
+    w
+}
+
+// A copy of the target behind `handle`; None for 0, or once its slot was reused.
+fn load_target(handle: u32) ?OpTarget {
+    if handle == 0 { return None }
+    let ring = target_ring() ?? return None
+    let slot = target_slot(ring, handle)
+    let done = (handle as u64) *% 2
+    var words: [TARGET_WORDS]u64 = [0u64] ** TARGET_WORDS
+    var len: u64 = 0
+    // SAFETY: as in `store_target`.
+    unsafe {
+        let stamp = &mut (*slot).stamp as *mut u64
+        if sys.atomic_load(u64, stamp, sys.ACQUIRE) != done { return None }
+        len = sys.atomic_load(u64, &mut (*slot).len as *mut u64, sys.RELAXED)
+        var k: usize = 0
+        while k < TARGET_WORDS {
+            words[k] = sys.atomic_load(u64, &mut (*slot).words[k] as *mut u64, sys.RELAXED)
+            k += 1
+        }
+        // The copy is ordered before the second look at the stamp.
+        sys.atomic_fence(sys.ACQUIRE)
+        if sys.atomic_load(u64, stamp, sys.RELAXED) != done { return None }
+    }
+    var t = OpTarget { cut: len >= TARGET_CUT, len: 0, text: [0u8] ** OP_TARGET_MAX }
+    let n = (len % TARGET_CUT).truncate(usize)
+    var i: usize = 0
+    while i < n and i < OP_TARGET_MAX {
+        t.text[i] = (words[i / 8] >> ((i % 8) * 8)).truncate(u8)
+        i += 1
+    }
+    t.len = i
+    Some(t)
 }
 
 /// `no such file or directory (ENOENT)`, or `OS error 123` for an errno std has no name for.
@@ -919,10 +1088,17 @@ test "IoError {} names the operation, the target and the errno" {
     )?
 }
 
+// `e` keeps exactly `want` (its tail when `cut`).
+fn keeps(e: &OpError, want: []u8, cut: bool) bool {
+    if e.target() is Some(t) and t.cut == cut { return t.bytes() == want }
+    false
+}
+
 test "OpError keeps the tail of a long path" {
-    let long: [200]u8 = [97u8] ** 200
+    var long: [300]u8 = [97u8] ** 300
+    long[299] = 122
     let e = OpError.new(Op.Stat, sys.ENOENT, &long)
-    testing.expect(e.target().len == OP_TARGET_MAX)?
+    testing.expect(keeps(&e, long.slice(300 - OP_TARGET_MAX, 300) ?? "", true))?
     let text = fmt("{}", &e).to_string(heap.page())?
     defer text.deinit()
     let head: Str = "stat \"..."
@@ -930,6 +1106,28 @@ test "OpError keeps the tail of a long path" {
     let got = text.as_str()
     testing.expect(got.len() == head.len() + OP_TARGET_MAX + tail.len())?
     testing.expect(got.starts_with(head) and got.ends_with(tail))?
+}
+
+test "IoError is 16 bytes: an OpError keeps its target in the ring" {
+    testing.expect(IoError.size <= 16 and OpError.size <= 12)?
+    let e = IoError.Os(sys.ENOENT).at(Op.Open, "/no/such/file")
+    let text = fmt("{}", &e).to_string(heap.page())?
+    defer text.deinit()
+    testing.expect(text.as_bytes() == "open \"/no/such/file\": no such file or directory (ENOENT)")?
+    let short = OpError.new(Op.Connect, sys.ECONNREFUSED, "127.0.0.1:9")
+    testing.expect(keeps(&short, "127.0.0.1:9", false))?
+}
+
+test "an OpError kept across TARGET_SLOTS later errors prints <target lost>, never another target" {
+    let old = OpError.new(Op.Open, sys.ENOENT, "first")
+    for i in 0..TARGET_SLOTS {
+        let later = OpError.new(Op.Stat, sys.ENOENT, "later")
+        testing.expect(keeps(&later, "later", false))?
+    }
+    testing.expect(old.target() is None)?
+    let text = fmt("{}", &old).to_string(heap.page())?
+    defer text.deinit()
+    testing.expect(text.as_bytes() == "open <target lost>: no such file or directory (ENOENT)")?
 }
 
 // Reads from `data`, at most `step` bytes per call; `extra` bytes more

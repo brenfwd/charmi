@@ -1,0 +1,81 @@
+// An `OpError` keeps its target in std.io's process-wide ring (decision ioerror-target-ring), so `IoError` is 16
+// bytes.  Four threads each make 2,000 operation errors at once, 1,000 more than the ring's 256 slots, and read each
+// target back: every one is the thread's own target or lost (the slot was reused), never another thread's bytes.
+// run-timeout: 60
+// expect-output:
+// IoError: 16 bytes
+// open "/no/such/file": no such file or directory (ENOENT)
+// 4 threads x 2000 errors: 0 wrong targets
+import std.collections.List
+import std.heap
+import std.io
+import std.io.IoError
+import std.io.Op
+import std.io.OpError
+import std.thread
+
+const THREADS: u32 = 4
+const ERRORS: u32 = 2000
+const ENOENT: i32 = 2
+
+// Thread `k`'s target: `10 + 20 * k` bytes of the letter `a + k`.
+fn target_of(k: u32, buf: &mut [80]u8) []u8 {
+    let n: usize = (10 +% 20 *% (k % 4)) as usize
+    let b: u8 = 97 + (k % 26).truncate(u8)
+    for i in 0..80 { buf[i] = b }
+    buf.slice(0, n) ?? ""
+}
+
+// Makes ERRORS operation errors on thread `k`'s target; the count whose target read back is not that target.
+fn churn(k: u32) u32 {
+    var buf: [80]u8 = [0u8] ** 80
+    let want = target_of(k, &mut buf)
+    var wrong: u32 = 0
+    for _ in 0..ERRORS {
+        let e = IoError.Os(ENOENT).at(Op.Open, want)
+        if e.target() is Some(t) and t.bytes() != want { wrong +%= 1 }
+    }
+    wrong
+}
+
+fn join_all(hs: List(thread.JoinHandle(u32))) u32 {
+    var wrong: u32 = 0
+    let e = for h in hs.drain() { wrong +%= h.join() }
+    e.free_empty()
+    wrong
+}
+
+// `join_all` on an early return.
+fn join_quietly(hs: List(thread.JoinHandle(u32))) void {
+    let _ = join_all(hs)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let out = env.stdout()
+    out.println("IoError: {} bytes", IoError.size)?
+    let e = IoError.Os(ENOENT).at(Op.Open, "/no/such/file")
+    out.println("{}", &e)?
+    var hs = List(thread.JoinHandle(u32)).init(heap.page())
+    errdefer join_quietly(hs)
+    var k: u32 = 0
+    while k < THREADS {
+        let h = match thread.spawn(heap.page(), 64 * 1024, fn |k| () u32 { churn(k) }) {
+            Ok(h) => h,
+            Err((err, f)) => {
+                let _ = f()
+                return Err(err)
+            },
+        }
+        match hs.try_push(h) {
+            Ok(_) => {},
+            Err((err, back)) => {
+                let _ = back.join()
+                return Err(err)
+            },
+        }
+        k += 1
+    }
+    out.println("{} threads x {} errors: {} wrong targets", THREADS, ERRORS, join_all(hs))?
+    Ok()
+}
