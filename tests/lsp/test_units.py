@@ -17,8 +17,8 @@ import time
 import unittest
 import urllib.parse
 
-from tests.lsp.lsp_client import (FMT_CODES, Doc, LspClient, ResponseError, Shared, charmc_check,
-                                  compiler_diagnostics, frame, offset_to_pos, pos_to_offset, uri_for)
+from tests.lsp.lsp_client import (Doc, check_code, LspClient, ResponseError, Shared, charmc_check,
+                                  frame, offset_to_pos, pos_to_offset, uri_for)
 from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -238,21 +238,23 @@ def corpus_file_results(path: str) -> tuple[object, object]:
         # `path:line:col: ` message prefix naming its primary span.
         real = os.path.realpath(path)
         got = []
-        for x in compiler_diagnostics(d.diagnostics):
+        for x in d.diagnostics:
             m = re.match(r"(.+?):(\d+):(\d+): ", x.get("message", ""))
             if m and os.path.exists(m.group(1)):
-                got.append((os.path.realpath(m.group(1)), x.get("code"), int(m.group(2)), int(m.group(3))))
+                got.append((os.path.realpath(m.group(1)), check_code(x), int(m.group(2)), int(m.group(3))))
             else:
-                got.append((real, x.get("code"), x["range"]["start"]["line"] + 1,
+                got.append((real, check_code(x), x["range"]["start"]["line"] + 1,
                             x["range"]["start"]["character"] + 1))
         got.sort()
         # `charmc check FILE` makes FILE the entry; the server checks `main`
         # only in the package's entry module (D-1472), so T013 is not expected
         # of a package's other modules.
         entry = is_entry_module(path)
+        # A fmt finding of another module is published when that module is open: only this file's are compared.
         want = sorted((os.path.realpath(os.path.join(ROOT, p)), code, line, col)
                       for (p, line, col, sev, code, _msg) in charmc_check(path)
-                      if sev in ("error", "warning") and (entry or code != "T013") and code not in FMT_CODES)
+                      if sev in ("error", "warning") and (entry or code != "T013")
+                      and (code not in ("W009", "D030") or os.path.realpath(os.path.join(ROOT, p)) == real))
         results.append((got, want))
     except Exception as exc:
         results.append(exc)
