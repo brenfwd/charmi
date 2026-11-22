@@ -168,6 +168,19 @@ class SealTests(unittest.TestCase):
         self.assertNotIn("D032", r.stdout + r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_sealing_program_tests_link_in_both_profiles(self) -> None:
+        # A dev test build keeps std.sys.seccomp's call to `charmi_seal_syscalls`, so charmc defines it in test
+        # builds too (fix-seal-dev-link: a charmc older than the seal codegen failed the dev build with D012 while
+        # --release optimized the call away).
+        path = os.path.join(self.tmp, "t.charmi")
+        with open(path, "w") as fh:
+            fh.write(WORKS + '\ntest "a sealing program\'s tests" {\n    let _ = 1\n}\n')
+        for flags in ([], ["--release"]):
+            r = subprocess.run([*compiler.command(), "test", path, *flags], cwd=ROOT, capture_output=True, text=True,
+                               timeout=600)
+            self.assertEqual(r.returncode, 0, f"{flags}: {r.stdout}{r.stderr}")
+            self.assertIn("1 passed", r.stdout, flags)
+
 
 if __name__ == "__main__":
     unittest.main()
