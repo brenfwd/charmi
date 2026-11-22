@@ -43,7 +43,7 @@ pub fn main(env: Env) !void {
     out.println("total of squares: {}", total(&[sq, Square { side: 1 }]))?
     show(&mut out, &sq)?  // the view `dyn Shape(&sq)`, made for the `dyn &Shape` parameter
     show(&mut out, &r)?
-    let shapes: [2]dyn &Shape = [dyn Shape(&sq), dyn Shape(&r)]  // mixed types in one array
+    let shapes: [_]dyn &Shape = [dyn Shape(&sq), dyn Shape(&r)]  // mixed types in one array
     var sum: u32 = 0
     for s in shapes { sum +%= s.area() }
     out.println("sum {}, default method {}", sum, Shape.describe(&sq))?
