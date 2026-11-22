@@ -1,0 +1,503 @@
+// lsp.fixcmd: `charmi fix` (docs/proposals/w23-sprint.md section 8).
+//
+// The files of the arguments (or of the package or workspace) get, in order:
+// * the rewrite rules (`--rule FILE`, else the project's `[fmt] plugins`), to a fixed point
+//   (fix.typed's `fix_point`): matched with sema's facts, each pass verified by analyzing the
+//   program again, the sites that add an error rolled back alone and listed, files without the
+//   rules' words skipped.  `--verify=parse` fixes each file alone instead, its passes only parsed,
+//   files in parallel (fmt.fixpoint);
+// * then, without `--rule`, the compiler's machine-applicable fixes (D-1860, `actions.fix_text`).
+// `--diff` shows the edits, `--check` shows them and exits 1 when something is pending, and a
+// run that writes refuses a git working tree with uncommitted changes in its paths unless
+// `--allow-dirty`.  One summary at the end; `--stats` adds the engine's counted work.
+
+import backend
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import fix.typed
+import fmt.cli
+import fmt.diff
+import fmt.fixpoint
+import fmt.fixpoint.FileFix
+import fmt.fixpoint.Input
+import fmt.plugins
+import lsp.actions
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import workspace
+
+const USAGE: []u8 =
+    "usage: charmi fix [FILE|DIR...] [--rule FILE]... [--typed] [--diff | --check] [--allow-dirty] [--verify=check|parse] [--stats]\n  apply the project's fmt plugin rewrites (`[fmt] plugins`) to a fixed point, typed and verified: a rewrite that\n  would not type-check is skipped at that site and listed; then every machine-applicable compiler fix\n  (decisions D-1860), to each FILE, directory, package or workspace;\n  --rule FILE      only that plugin's rewrites (repeatable; `builtin:NAME` for a built-in rule), no compiler fixes\n  --typed          stop when the program does not type-check (else its files are matched alone, as `charmc fmt` does)\n  --diff           (or --dry-run) print the unified diff instead of writing\n  --check          as --diff, and exit 1 when something is pending\n  --allow-dirty    write into a git tree with uncommitted changes\n  --verify=parse   fix each file alone, only parsing the results (in parallel)\n  --stats          print the counted work\n"
+
+const Opts = linear struct {
+    diff: bool,
+    check: bool,
+    allow_dirty: bool,
+    stats: bool,
+    /// `--verify=parse`: each file alone, parsed (fmt.fixpoint), not the typed fixed point.
+    parse_only: bool,
+    /// `--typed`: a program that does not type-check is not rewritten.
+    typed_only: bool,
+    /// `--rule` values and paths, as argv indices (a `--rule=FILE` argument's value is from byte 7).
+    rules: List(u32),
+    paths: List(u32),
+
+    fn deinit(self: Self) void {
+        let Opts {
+            diff: _,
+            check: _,
+            allow_dirty: _,
+            stats: _,
+            parse_only: _,
+            typed_only: _,
+            rules,
+            paths,
+        } = self
+        rules.deinit()
+        paths.deinit()
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn add_dec(out: &mut List(u8), n: u32) Abort!void { fixpoint.add_dec(out, n) }
+
+// The outcome of `parse`: fine, help asked, or a usage error (its message written).
+const Parsed = enum { Fine, Help, Usage }
+
+// The command line into `o`; a usage error's message into `msg`.
+fn parse(argv: [][]u8, o: &mut Opts, msg: &mut List(u8)) Abort!Parsed {
+    var rule_next = false
+    for (k, a) in argv.enumerate() {
+        let at = u32.try_from(k) ?? return Err(Abort.Internal)
+        if rule_next {
+            o.rules.push(at)?
+            rule_next = false
+        } else if a == "--rule" {
+            rule_next = true
+        } else if mem.starts_with(u8, a, "--rule=") {
+            o.rules.push(at)?
+        } else if a == "--dry-run" or a == "--diff" {
+            o.diff = true
+        } else if a == "--check" {
+            o.check = true
+        } else if a == "--allow-dirty" {
+            o.allow_dirty = true
+        } else if a == "--stats" {
+            o.stats = true
+        } else if a == "--verify=parse" {
+            o.parse_only = true
+        } else if a == "--verify=check" {
+            o.parse_only = false
+        } else if a == "--typed" {
+            o.typed_only = true
+        } else if a == "--help" or a == "-h" {
+            return Ok(Parsed.Help)
+        } else if a.len > 0 and a[0] == b'-' {
+            add(msg, "unknown option `")?
+            add(msg, a)?
+            add(msg, "`")?
+            return Ok(Parsed.Usage)
+        } else {
+            o.paths.push(at)?
+        }
+    }
+    if rule_next {
+        add(msg, "`--rule` needs a FILE, a fmt plugin")?
+        return Ok(Parsed.Usage)
+    }
+    Ok(Parsed.Fine)
+}
+
+// The files to fix into `files`; false (after the usage in `stderr`) outside a package without
+// paths.
+fn gather(
+    env: &Env,
+    ds: &mut Diagnostics,
+    paths: [][]u8,
+    files: &mut cli.Files,
+    stderr: &mut List(u8),
+) Abort!bool {
+    if paths.len > 0 {
+        for path in paths {
+            if driver.is_dir(env, path) {
+                actions.walk_workspace_or_dir(env, ds, path, files)?
+            } else {
+                cli.add_file(files, path)?
+            }
+        }
+        return Ok(true)
+    }
+    var ws_ds = Diagnostics.init(ds.alloc())
+    defer ws_ds.deinit()
+    var ws = workspace.Workspace.init(env.allocator())
+    defer ws.deinit()
+    if not workspace.load(env, &mut ws_ds, ".", &mut ws)? {
+        add(stderr, USAGE)?
+        return Ok(false)
+    }
+    if ws.is_workspace and ws.here.is_none() {
+        for m in ws.members.as_slice() {
+            actions.walk_package_dir(env, ds, ws_ds.get_text(m.dir), files)?
+        }
+    } else {
+        let _ = cli.package_files(env, ds, files)?
+    }
+    Ok(true)
+}
+
+// Whether git reports uncommitted changes to tracked files under `paths` (`.` when none), with
+// its lines into `out`.  Not a git tree, or no git: false.
+fn dirty(env: &Env, paths: [][]u8, out: &mut List(u8)) Abort!bool {
+    let alloc = env.allocator()
+    var argv = List([]u8).init(alloc)
+    defer argv.deinit()
+    for w in ["git", "status", "--porcelain", "--untracked-files=no", "--"] { argv.push(w)? }
+    if paths.len == 0 { argv.push(".")? }
+    for p in paths { argv.push(p)? }
+    var c = Command.new(argv.as_slice())
+    c.stdin = Stdio.Null
+    let Ok(got) = env.spawner().output(alloc, &c) else { return Ok(false) }
+    let found = got.status is ExitStatus.Exited(0) and got.stdout.len() > 0
+    let copied = if found { add(out, got.stdout.as_slice()) } else { Ok() }
+    got.deinit()
+    copied?
+    Ok(found)
+}
+
+/// `charmi fix [FILE|DIR...] [--rule FILE]... [--diff | --check] [--allow-dirty]
+/// [--verify=check|parse] [--stats]`: 0; 1 with `--check` when something is pending or for a
+/// rule that forbids what it found; 2 for a usage error, an unreadable or unwritable file or a
+/// dirty tree.
+pub fn main(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    workers: ?backend.Workers,
+) Abort!u8 {
+    let alloc = ds.alloc()
+    var o = Opts {
+        diff: false,
+        check: false,
+        allow_dirty: false,
+        stats: false,
+        parse_only: false,
+        typed_only: false,
+        rules: List(u32).init(alloc),
+        paths: List(u32).init(alloc),
+    }
+    defer o.deinit()
+    var msg = List(u8).init(alloc)
+    defer msg.deinit()
+    match parse(argv, &mut o, &mut msg)? {
+        Parsed.Help => {
+            add(stdout, USAGE)?
+            return Ok(0)
+        },
+        Parsed.Usage => {
+            add(stderr, "error: ")?
+            add(stderr, msg.as_slice())?
+            add(stderr, "\n")?
+            add(stderr, USAGE)?
+            return Ok(2)
+        },
+        Parsed.Fine => {},
+    }
+    var files = cli.Files.init(ds)
+    defer files.deinit()
+    // The paths and rule files as written.
+    var paths = List([]u8).init(alloc)
+    defer paths.deinit()
+    for k in o.paths { paths.push(*(argv.get(k as usize) ?? continue))? }
+    var rule_files = List([]u8).init(alloc)
+    defer rule_files.deinit()
+    for k in o.rules {
+        let a = *(argv.get(k as usize) ?? continue)
+        rule_files.push(
+            if mem.starts_with(u8, a, "--rule=") { a.slice(7, a.len) ?? "" } else { a },
+        )?
+    }
+    if not gather(env, ds, paths.as_slice(), &mut files, stderr)? { return Ok(2) }
+    let writes = not o.diff and not o.check
+    if writes and not o.allow_dirty {
+        var lines = List(u8).init(alloc)
+        defer lines.deinit()
+        if dirty(env, paths.as_slice(), &mut lines)? {
+            add(
+                stderr,
+                "error: `charmi fix` rewrites files, and these have uncommitted changes:\n",
+            )?
+            add(stderr, lines.as_slice())?
+            add(
+                stderr,
+                "  help: commit or stash them first, look with `--diff`, or pass `--allow-dirty`\n",
+            )?
+            return Ok(2)
+        }
+    }
+    var ps = plugins.Set.init(alloc)
+    defer ps.deinit()
+    let rules_only = rule_files.len() > 0
+    if not cli.load_rules(env, ds, rule_files.as_slice(), &mut ps, stderr)? { return Ok(2) }
+    if not plugins.start(env, &mut ps, stderr)? { return Ok(2) }
+    var status: u8 = 0
+    // The files' texts, end to end, and the inputs over them.
+    var texts = List(u8).init(alloc)
+    defer texts.deinit()
+    var ends = List(usize).init(alloc)
+    defer ends.deinit()
+    var readable = List(bool).init(alloc)
+    defer readable.deinit()
+    var k: usize = 0
+    while k < files.count() {
+        let path = files.path(k)
+        k +%= 1
+        var one = List(u8).init(alloc)
+        defer one.deinit()
+        let ok = cli.read_file(env, path, &mut one)? == 0
+        if not ok {
+            add(stderr, "error: cannot read `")?
+            add(stderr, path)?
+            add(stderr, "`\n")?
+            status = 2
+        }
+        add(&mut texts, one.as_slice())?
+        ends.push(texts.len())?
+        readable.push(ok)?
+    }
+    var inputs = List(Input).init(alloc)
+    defer inputs.deinit()
+    var start: usize = 0
+    k = 0
+    while k < files.count() {
+        let end = *(ends.get(k) ?? break)
+        if *(readable.get(k) ?? &false) {
+            inputs.push(Input {
+                path: files.path(k),
+                text: texts.as_slice().slice(start, end) ?? ""
+            })?
+        }
+        start = end
+        k +%= 1
+    }
+    var outs = List(FileFix).init(alloc)
+    defer fixpoint.free_all(outs)
+    var st = fixpoint.Stats {}
+    var per_rule = List(u32).init(alloc)
+    defer per_rule.deinit()
+    for _ in ps.rules { per_rule.push(0)? }
+    var plan = typed.Plan.init(alloc)
+    defer plan.deinit()
+    if o.parse_only {
+        if plugins.rewrites_any(&ps) {
+            fixpoint.run_files(alloc, &mut ps, inputs.as_slice(), workers, &mut outs, &mut st)?
+        }
+    } else if typed.rewrites(&ps) {
+        let given = paths.len() > 0
+        if not typed.fix_inputs(
+            env,
+            ds,
+            &mut ps,
+            inputs.as_slice(),
+            given,
+            o.typed_only,
+            &mut plan,
+            stderr,
+        )? {
+            add(
+                stderr,
+                "error: the program does not type-check, and `--typed` asks for sema's types: nothing rewritten\n  help: `charmi check` lists the errors\n",
+            )?
+            return Ok(1)
+        }
+        st.add(&plan.stats)
+        for (r, n) in plan.applied.enumerate() {
+            if per_rule.get_mut(r) is Some(c) { *c +%= n }
+        }
+        outputs_of(&plan, inputs.as_slice(), &mut outs)?
+    }
+    var pending: u32 = 0
+    var changed_files: u32 = 0
+    var compiled = List(u8).init(alloc)
+    defer compiled.deinit()
+    var err = List(u8).init(alloc)
+    defer err.deinit()
+    for (i, inp) in inputs.enumerate() {
+        let path = inp.path
+        var cur = inp.text
+        if outs.get(i) is Some(f) {
+            add(stderr, f.notes.as_slice())?
+            if f.failed { status = if status == 0 { 1 } else { status } }
+            for (r, n) in f.per_rule.enumerate() {
+                if per_rule.get_mut(r) is Some(c) { *c +%= n }
+            }
+            cur = f.text.as_slice()
+        }
+        if not rules_only {
+            let n = actions.fix_text(env, alloc, path, cur, &mut compiled)?
+            cur = compiled.as_slice()
+            add(stderr, if writes { "applied " } else { "would apply " })?
+            add_dec(stderr, n)?
+            add(stderr, if n == 1 { " fix to " } else { " fixes to " })?
+            add(stderr, path)?
+            add(stderr, "\n")?
+            if n >= actions.MAX_FIXES {
+                add(stderr, "warning: stopped at the limit of ")?
+                add_dec(stderr, actions.MAX_FIXES)?
+                add(stderr, " fixes per file; fixes may remain: run `charmi fix` again on ")?
+                add(stderr, path)?
+                add(stderr, "\n")?
+            }
+        }
+        if cur == inp.text { continue }
+        changed_files +%= 1
+        if not writes {
+            pending +%= 1
+            diff.unified(alloc, inp.text, cur, path, path, stdout)?
+            continue
+        }
+        if not write(env, path, cur, &mut err, stderr)? { status = 2 }
+    }
+    // The files the rules reached that are not among the inputs (a package's others).
+    var f: usize = 0
+    while f < plan.file_count() {
+        let path = plan.path(f)
+        let old = plan.original(f)
+        f +%= 1
+        if paired(alloc, inputs.as_slice(), path)? or not plan.render(f -% 1, &mut compiled)? {
+            continue
+        }
+        changed_files +%= 1
+        if not writes {
+            pending +%= 1
+            diff.unified(alloc, old, compiled.as_slice(), path, path, stdout)?
+        } else if not write(env, path, compiled.as_slice(), &mut err, stderr)? {
+            status = 2
+        }
+    }
+    typed.notes(&plan, &ps, stderr)?
+    ps.skipped_note(stderr)?
+    if st.rewrites > 0 or st.rolled_back > 0 {
+        summary(&ps, per_rule.as_slice(), changed_files, &st, writes, stderr)?
+    }
+    if o.stats { stats_line(&st, stderr)? }
+    if o.check and pending > 0 and status == 0 { status = 1 }
+    Ok(status)
+}
+
+// Writes `text` to `path`; false after the error in `stderr`.
+fn write(env: &Env, path: []u8, text: []u8, err: &mut List(u8), stderr: &mut List(u8)) Abort!bool {
+    err.clear()
+    if cli.write_atomic(env, path, text, err)? { return Ok(true) }
+    add(stderr, "error: ")?
+    add(stderr, err.as_slice())?
+    add(stderr, "\n")?
+    Ok(false)
+}
+
+// `plan`'s texts for `inputs` into `outs`, in the same order (an input it has not got: unchanged).
+fn outputs_of(plan: &typed.Plan, inputs: []Input, outs: &mut List(FileFix)) Abort!void {
+    var real = List(u8).init(outs.alloc)
+    defer real.deinit()
+    var text = List(u8).init(outs.alloc)
+    defer text.deinit()
+    for inp in inputs {
+        var f = FileFix.init(outs.alloc)
+        errdefer f.deinit()
+        typed.real_of(inp.path, &mut real)?
+        let _ = match plan.file_at_real(real.as_slice())? {
+            Some(k) => plan.render(k, &mut text)?,
+            None => false,
+        }
+        f.set_text(if text.len() > 0 { text.as_slice() } else { inp.text }, inp.text)?
+        text.clear()
+        if outs.try_push(f) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+// Whether `path` (a file of the plan) is one of `inputs` (real paths compared).
+fn paired(alloc: mem.Allocator, inputs: []Input, path: []u8) Abort!bool {
+    var a = List(u8).init(alloc)
+    defer a.deinit()
+    var b = List(u8).init(alloc)
+    defer b.deinit()
+    typed.real_of(path, &mut a)?
+    for inp in inputs {
+        typed.real_of(inp.path, &mut b)?
+        if a.as_slice() == b.as_slice() { return Ok(true) }
+    }
+    Ok(false)
+}
+
+// `charmi fix: 12 rewrites in 3 of 40 files (size-to-len 10, unwrap-or 2); skipped 1 site`.
+fn summary(
+    ps: &plugins.Set,
+    per_rule: []u32,
+    changed: u32,
+    st: &fixpoint.Stats,
+    writes: bool,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "charmi fix: ")?
+    add_dec(out, st.rewrites)?
+    add(out, if st.rewrites == 1 { " rewrite" } else { " rewrites" })?
+    add(out, if writes { " in " } else { " pending in " })?
+    add_dec(out, changed)?
+    add(out, " of ")?
+    add_dec(out, st.files)?
+    add(out, " files")?
+    var first = true
+    for (r, n) in per_rule.enumerate() {
+        if n == 0 { continue }
+        add(out, if first { " (" } else { ", " })?
+        first = false
+        let rule = ps.rules.get(r) ?? continue
+        add(out, ps.text(rule.name))?
+        add(out, " ")?
+        add_dec(out, n)?
+    }
+    if not first { add(out, ")")? }
+    if st.rolled_back > 0 {
+        add(out, "; skipped ")?
+        add_dec(out, st.rolled_back)?
+        add(
+            out,
+            if st.rolled_back == 1 { " site (listed above)" } else { " sites (listed above)" },
+        )?
+    }
+    add(out, "\n")
+}
+
+// The counted work, one line (`--stats`; the budget test reads it).
+fn stats_line(st: &fixpoint.Stats, out: &mut List(u8)) Abort!void {
+    let fields: [_]([]u8, u32) = [
+        ("files", st.files),
+        ("prefiltered", st.prefiltered),
+        ("parses", st.parses),
+        ("passes", st.passes),
+        ("analyses", st.analyses),
+        ("rewrites", st.rewrites),
+        ("rolled_back", st.rolled_back),
+        ("cycles", st.cycles),
+        ("parallel", st.parallel),
+    ]
+    add(out, "fix-stats:")?
+    for (name, n) in fields {
+        add(out, " ")?
+        add(out, name)?
+        add(out, "=")?
+        add_dec(out, n)?
+    }
+    add(out, "\n")
+}

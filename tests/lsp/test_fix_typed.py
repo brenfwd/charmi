@@ -103,7 +103,7 @@ class FixTypedTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("    let a = bag().len()\n", self.main_text())
         self.assertIn("    let b = o.size()\n", self.main_text())
-        self.assertIn("fix: 1 rewrite (bag-len: 1)", r.stderr)
+        self.assertRegex(r.stderr, r"charmi fix: 1 rewrite in 1 of \d+ files \(bag-len 1\)")
         self.assertNotIn("does not type-check", r.stderr)
         # Applied once: nothing is left to rewrite.
         again = run("fix", cwd=self.pkg)
@@ -117,9 +117,11 @@ class FixTypedTest(unittest.TestCase):
         text = self.main_text()
         self.assertIn("    let a: i32 = old(1)\n", text)
         self.assertIn("    let b = new(2)\n", text)
-        self.assertIn("fix: 1 rewrite (old-new: 1)", r.stderr)
-        self.assertIn("skipped 1 of 2: would not type-check", r.stderr)
-        self.assertRegex(r.stderr, r"main\.charmi:6:18: `old-new`: \S*main\.charmi:6:\d+: T\d+ ")
+        self.assertRegex(r.stderr, r"charmi fix: 1 rewrite in 1 of \d+ files \(old-new 1\); skipped 1 site")
+        self.assertRegex(
+            r.stderr,
+            r"main\.charmi:6:18: skipped `old-new`: the result would not type-check; rolled back: \S*main\.charmi:6:\d+: T\d+ ",
+        )
         check = run("check", cwd=self.pkg)
         self.assertEqual(check.returncode, 0, check.stderr)
 
@@ -139,6 +141,13 @@ class FixTypedTest(unittest.TestCase):
         r = run("fix", "--rule", "other.charmi", cwd=self.pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("    let b = new(2)\n", self.main_text())
+
+    def test_a_file_named_on_the_command_line(self) -> None:
+        # Regression: a named file was compared with a newline-terminated real path and never matched.
+        self.write(TYPED_RULES, TYPED_MAIN)
+        r = run("fix", os.path.join("src", "main.charmi"), cwd=self.pkg)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("    let a = bag().len()\n", self.main_text())
 
     def test_a_program_that_does_not_check(self) -> None:
         broken = ROLLBACK_MAIN.replace("    let _ = b\n", "    let _ = b\n    let c: bool = 1\n")

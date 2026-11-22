@@ -181,34 +181,45 @@ fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi fix` (below).  Ever
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
 slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
 
-### In `charmi fix`: typed rewrites, verified
+### In `charmi fix`: typed rewrites, verified, to a fixed point
 
 `charmi fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmc
 check` matches its lints, then checks the result.  A rewrite that would not type-check is undone **at that site
-only** (the sites are bisected) and listed:
+only** (the sites of every file are bisected together, one analysis per program and step) and listed:
 
 ```
-fix: 411 rewrites (list-len: 411)
-skipped 1 of 412: would not type-check
-  src/main.charmi:6:18: `list-len`: src/main.charmi:6:18: T001 mismatched types: expected `i32`, found `u32`
+src/main.charmi:6:18: skipped `list-len`: the result would not type-check; rolled back: src/main.charmi:6:18: T001 mismatched types: expected `i32`, found `u32`
+charmi fix: 411 rewrites in 12 of 40 files (list-len 411); skipped 1 site (listed above)
 ```
 
-`--rule FILE` runs that plugin alone (`builtin:NAME` a built-in rule; without it only plugins' rules run, the
-built-ins are `charmc fmt`'s) and skips the compiler's own fixes; `--dry-run` prints the diff.  A program that does
-not type-check is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it;
-`--typed` stops instead (exit 1).  Overlapping matches: the outer one is applied.  Decision `fx-typed`.
+The passes repeat until one applies nothing (at most 8): overlapping matches keep the outer one, and the next pass
+rewrites the inner one.  A file that comes back to an earlier text is a cycle: the rules that undo each other are
+named and the run stops.  A rewrite that would drop a comment inside its match is refused.
 
-The engine is `charmc/src/fix/typed.charmi` (lanes building on it: patterns, renames, the fixed point):
+| Option | Effect |
+|---|---|
+| `--rule FILE` | that plugin alone (`builtin:NAME` a built-in rule; without it only plugins' rules run, the built-ins are `charmc fmt`'s); the compiler's own fixes are skipped |
+| `--typed` | a program that does not type-check stops the run (exit 1); else it is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it |
+| `--diff` (`--dry-run`), `--check` | print the unified diff instead of writing; `--check` exits 1 when something is pending |
+| `--allow-dirty` | write into a git tree whose paths have uncommitted changes (refused otherwise) |
+| `--verify=parse` | each file alone, its passes only parsed, files in parallel on the native workers (fmt.fixpoint) |
+| `--stats` | the counted work: `fix-stats: files= prefiltered= parses= passes= analyses= rewrites= rolled_back= cycles= parallel=` |
+
+Files named on the command line without any of the rules' required words are neither analyzed nor parsed (the
+prefilter).  Decision `fx-typed`.
+
+The engine is `charmc/src/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
 
 | API | What it does |
 |---|---|
 | `Plan.init(alloc)`, `add_root(path)`, `add_roots(env, ds, files, &mut plan)` | the roots to analyze: the entry module of each package around `files` |
-| `collect(env, &mut set, only, &mut plan, problems)` | one analysis per root; every `.Rewrite` finding of `set` (`fmt.plugins.Set`) with sema's facts is a `Site` (file, rule, `start..end`, line, col, replacement); `only`: those files alone; `plan.typed` false when a root has errors |
+| `collect(env, &mut set, only, &mut plan, problems)` | the next pass: one analysis per root (the passes before as overlays); every `.Rewrite` finding of `set` (`fmt.plugins.Set`) with sema's facts is a `Site` (file, rule, `start..end`, line, col, replacement); `only`: those files alone; `plan.typed` false when a root has errors |
 | `verify(env, &mut plan)` | analyzes again with the sites applied; rolls back each site that adds an error (`kept` false, `plan.why(&site)` the message) |
-| `plan.render(file, &mut out)` | a file's text with its kept sites applied; `plan.path(file)`, `plan.original(file)` |
-| `report(&plan, &set, &mut out)` | the summary above |
-| `run_rules(env, ds, files, given, rules, dry, typed_only, stdout, stderr)` | the command's rule pass, all of the above |
-| `plan.analyses` | analyses run (counted work for a budget test) |
+| `fix_point(env, &mut set, only, typed_only, &mut plan, problems)` | `collect` and `verify` to a fixed point; `plan.applied` the rewrites per rule |
+| `fix_inputs(env, ds, &mut set, files, given, typed_only, &mut plan, problems)` | the command's typed pass: prefilter, roots, `fix_point` |
+| `plan.render(file, &mut out)` | a file's text with every pass applied; `plan.path(file)`, `plan.original(file)` |
+| `notes(&plan, &set, &mut out)` | the rolled-back sites, refused finds, a cycle or the pass limit |
+| `plan.stats` | the counted work (`fmt.fixpoint.Stats`, for the budget test) |
 
 ### Plugins from dependencies
 
