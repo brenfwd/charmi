@@ -9,7 +9,10 @@
 // command line and the environment say (`build_key`).  A hit replays the
 // log first -- any changed answer is a miss -- then adds the diagnostics,
 // writes `--emit-llvm` / `--emit-obj` from the cached object and links,
-// exactly as the compile did after its last cached stage.
+// exactly as the compile did after its last cached stage.  The entry also
+// holds the artifacts `std.build.emit` recorded (module `artifacts`), always,
+// so a hit with `--emit-artifacts` writes them without compiling and the flag
+// is not part of the key.
 //
 // Never stored: a compile that reported I001, D001, D002 or D003, whose log
 // is tainted (it ran git) or unstable (a question answered two ways), that
@@ -18,6 +21,7 @@
 // the CIR), and anything under `--dump-*`, `--emit-llvm-raw` or
 // `--stop-after` (`use_cache` is off then).
 
+import artifacts
 import build_options
 import buildcache
 import buildcache.Rd
@@ -46,6 +50,12 @@ import targets
 /// that could not be read or written, an LLVM failure, the recursion limit
 /// or a generator failure whose child did not log all inputs (`D024`).
 const UNCACHEABLE: [_][]u8 = ["I001", "D001", "D002", "D003", "D024"]
+
+// A list in an entry: how many items, and the offset of the first.
+const Saved = struct {
+    count: u32,
+    at: usize,
+}
 
 // The kind word stored with each test of a `build` entry.
 const TEST_KIND_TEST: u32 = 0
@@ -753,6 +763,13 @@ fn store_in(
         buildcache.w_u32(&mut payload, test_kind_word(t))?
     }
     tests.deinit()
+    let arts = if ok { ds.artifacts.len() -% ds.artifacts_from } else { 0 }
+    buildcache.w_u32(&mut payload, u32.try_from(arts) ?? 0)?
+    for k in 0..arts {
+        let art = *(ds.artifacts.get(ds.artifacts_from +% k) ?? return Err(Abort.Internal))
+        buildcache.w_bytes(&mut payload, ds.get_text(art.path))?
+        buildcache.w_bytes(&mut payload, ds.get_text(art.bytes))?
+    }
     var spelled = List(u8).init(ds.alloc())
     defer spelled.deinit()
     if ds.len() > start { spelled_key(key, path, &mut spelled)? }
@@ -1006,6 +1023,14 @@ fn replay_in(
         let _ = rd.r_u32(d)
         k +%= 1
     }
+    let narts = rd.r_u32(d)
+    let arts_at = rd.at
+    k = 0
+    while k < narts and not rd.bad {
+        let _ = rd.bytes(d)
+        let _ = rd.bytes(d)
+        k +%= 1
+    }
     if not rd.done(d) {
         put(why, "the entry is damaged or of another format")?
         return Ok(None)
@@ -1056,6 +1081,7 @@ fn replay_in(
         deps_at,
         ntests,
         tests_at,
+        Saved { count: narts, at: arts_at },
     )?
     if got.is_none() {
         put(
@@ -1167,6 +1193,7 @@ fn replay_hit(
     deps_at: usize,
     ntests: u32,
     tests_at: usize,
+    arts: Saved,
 ) Abort!?bool {
     var k: u32 = 0
     let alloc = ds.alloc()
@@ -1229,6 +1256,15 @@ fn replay_hit(
         }
         x.deinit()
         fine = driver.write_depfile_of(env, path, deps.as_slice(), opts, ds)?
+    }
+    if fine and opts.emit_artifacts {
+        var ar = Rd { at: arts.at, bad: false }
+        k = 0
+        while k < arts.count {
+            artifacts.replay(ds, buildcache.at(d, ar.bytes(d)), buildcache.at(d, ar.bytes(d)))?
+            k +%= 1
+        }
+        fine = driver.write_artifacts(env, opts, ds)?
     }
     Ok(Some(fine))
 }

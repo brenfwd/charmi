@@ -1,0 +1,343 @@
+// artifacts: files a build computes at compile time from the program's own types (`std.build.emit`; the app
+// packager's slice 12o-1, docs/proposals/app-packager.md "How `charmi package` gets the page without running the
+// program").
+//
+// A call `build.emit("share/man/man1/app.1", page)` records (path, bytes) in the compile's `Diagnostics` when it is
+// checked (run-time position, or a `comptime` block's evaluation); nothing runs the program, so a cross build
+// gets its artifacts too.  `charmi build --emit-artifacts` writes them below the artifacts directory
+// (`target/<profile>/[<triple>/]artifacts/` beside the executable, or `--emit-artifacts=DIR`), with a manifest
+// `.manifest` listing them so the next build removes the ones it no longer emits.  The build cache stores them
+// with the compile (buildstore), so a hit writes them without compiling.
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Artifact
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import embed
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.testing
+
+/// A bad artifact path, or two different artifacts at one path.
+pub const CODE: []u8 = "D033"
+
+/// The manifest file of an artifacts directory: one artifact path per line, the ones the last build wrote.
+pub const MANIFEST: []u8 = ".manifest"
+
+/// The artifacts directory beside an executable: `target/dev/app` writes to `target/dev/artifacts/`.
+pub const DIR_NAME: []u8 = "artifacts"
+
+/// The longest artifact path, in bytes.
+const MAX_PATH: usize = 200
+
+/// Why `p` is not an artifact path, or `None` when it is one: a relative path of `/`-separated names of
+/// letters, digits, `_`, `-`, `.`, `+` and `@`, none empty or starting with `.` (so no `..`, no hidden file, and
+/// never the manifest).
+pub fn path_problem(p: []u8) ?[]u8 {
+    if p.len == 0 { return Some("it is empty") }
+    if p.len > MAX_PATH { return Some("it is longer than 200 bytes") }
+    if p[0] == b'/' { return Some("it is absolute") }
+    var seg_start: usize = 0
+    for i in 0..p.len + 1 {
+        // The end of `p` ends its last name as a `/` would.
+        let b: u8 = match p.get(i) {
+            Some(c) => *c,
+            None => b'/',
+        }
+        if b == b'/' {
+            if i == seg_start { return Some("it has an empty name (`//` or a trailing `/`)") }
+            let name = p.slice(seg_start, i) ?? ""
+            if name == "." or name == ".." {
+                return Some(
+                    "it has a `.` or `..` name (an artifact stays inside the artifacts directory)",
+                )
+            }
+            if mem.starts_with(name, ".") {
+                return Some("a name starts with `.` (hidden files are not artifacts)")
+            }
+            seg_start = i + 1
+        } else if not name_byte(b) {
+            return Some(
+                "it holds a byte other than letters, digits, `/`, `_`, `-`, `.`, `+` and `@`",
+            )
+        }
+    }
+    None
+}
+
+fn name_byte(b: u8) bool {
+    (b >= b'a' and b <= b'z') or
+        (b >= b'A' and b <= b'Z') or
+        (b >= b'0' and b <= b'9') or
+        b == b'_' or
+        b == b'-' or
+        b == b'.' or
+        b == b'+' or
+        b == b'@'
+}
+
+/// An artifact `record` refused: the earlier one it clashes with (`other`, emitted at `first`).  The same path
+/// with other bytes, or one path a directory of the other (`a/b` and `a/b/c` cannot both be files).
+pub const Clash = struct {
+    pub first: Span,
+    pub other: Text,
+}
+
+/// Records the artifact `path` with `bytes`, emitted at `at`, for this compile (from `ds.artifacts_from` on).
+/// The same bytes at a path already recorded are one artifact (a generic instantiated twice emits twice); other
+/// bytes, or a path that is a directory of another artifact or below one, are a clash, which the caller reports
+/// (`conflict_report`).
+pub fn record(ds: &mut Diagnostics, path: Text, bytes: Text, at: Span) Abort!?Clash {
+    var i = ds.artifacts_from
+    while i < ds.artifacts.len() {
+        let a = *(ds.artifacts.get(i) ?? return Err(Abort.Internal))
+        let old = ds.get_text(a.path)
+        let new = ds.get_text(path)
+        if old == new {
+            if ds.get_text(a.bytes) == ds.get_text(bytes) { return Ok(None) }
+            return Ok(Some(Clash { first: a.at ?? at, other: a.path }))
+        }
+        if is_dir_of(old, new) or is_dir_of(new, old) {
+            return Ok(Some(Clash { first: a.at ?? at, other: a.path }))
+        }
+        i += 1
+    }
+    ds.artifacts.push(Artifact { path: path, bytes: bytes, at: Some(at) })?
+    Ok(None)
+}
+
+// Whether `dir` names a directory above the path `p` (`a/b` of `a/b/c`).
+fn is_dir_of(dir: []u8, p: []u8) bool {
+    if not mem.starts_with(p, dir) { return false }
+    match p.get(dir.len) {
+        Some(c) => *c == b'/',
+        None => false,
+    }
+}
+
+/// A replayed artifact (a build cache hit's): recorded without a span or checks; the compile checked it.
+pub fn replay(ds: &mut Diagnostics, path: []u8, bytes: []u8) Abort!void {
+    let p = ds.text(path)?
+    let b = ds.text(bytes)?
+    ds.artifacts.push(Artifact { path: p, bytes: b, at: None })?
+    Ok()
+}
+
+/// The parts of a D033 diagnostic; the caller reports it (sema at the call, the comptime evaluator as an
+/// evaluation failure).
+pub const Report = struct {
+    pub message: Text,
+    pub label: Text,
+    pub help: Text,
+}
+
+/// D033 for an artifact path `path_problem` refused for `why`.
+pub fn bad_path_report(ds: &mut Diagnostics, path: Text, why: []u8) Abort!Report {
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(path)?
+    ds.push("` is not an artifact path: ")?
+    ds.push(why)?
+    let message = ds.since(m)
+    let label = ds.text("not a relative artifact path")?
+    let help = ds.text(
+        "write a relative path of `/`-separated names, e.g. `build.emit(\"share/man/man1/app.1\", page)`; `charmi build --emit-artifacts` writes it below `target/<profile>/artifacts/`",
+    )?
+    Ok(Report { message: message, label: label, help: help })
+}
+
+/// D033 for an artifact at `path` that clashes with an earlier one (`clash`).  `again`: the same call emitted the
+/// first (an earlier round of a `comptime` loop, or another instance of a generic), so there is no other call to
+/// label.
+pub fn conflict_report(ds: &mut Diagnostics, path: Text, clash: Clash, again: bool) Abort!Report {
+    var p = List(u8).init(ds.alloc())
+    defer p.deinit()
+    p.extend_from_slice(ds.get_text(path))?
+    let nested = ds.get_text(clash.other) != p.as_slice()
+    let m = ds.mark()
+    if nested {
+        let other_is_dir = is_dir_of(p.as_slice(), ds.get_text(clash.other))
+        ds.push("`")?
+        ds.push_text(if other_is_dir { path } else { clash.other })?
+        ds.push("` is an artifact and a directory of the artifact `")?
+        ds.push_text(if other_is_dir { clash.other } else { path })?
+        ds.push("`")?
+    } else {
+        ds.push("two different artifacts at `")?
+        ds.push_text(path)?
+        ds.push("`")?
+    }
+    let message = ds.since(m)
+    let label = ds.text(
+        if nested {
+            "a file and a directory at one path"
+        } else if again {
+            "emits other bytes at a path this call emitted before"
+        } else {
+            "emits other bytes at the same path"
+        },
+    )?
+    let help = ds.text(
+        if nested {
+            "rename one of them: an artifact's path cannot also be a directory of another artifact"
+        } else {
+            "give each artifact its own path (e.g. name it after the program or the type), or emit the same bytes at both places"
+        },
+    )?
+    Ok(Report { message: message, label: label, help: help })
+}
+
+/// The secondary label at the first emit of a conflicting path.
+pub fn first_label(ds: &mut Diagnostics, first: Span) Abort!Label {
+    Ok(Label { span: first, message: ds.text("first emitted here")? })
+}
+
+/// The artifacts directory of an executable `output` (`target/dev/app` -> `target/dev/artifacts`) into `out`.
+pub fn dir_beside(output: []u8, out: &mut List(u8)) Abort!void {
+    var k = output.len
+    while k > 0 and output[k - 1] != b'/' { k -= 1 }
+    out.extend_from_slice(output.slice(0, k) ?? "")?
+    out.extend_from_slice(DIR_NAME)?
+    Ok()
+}
+
+/// Writes this compile's artifacts (`ds.artifacts` from `ds.artifacts_from` on) below `dir`, creating
+/// directories as needed, then the manifest; removes what the previous manifest listed and this build did not
+/// emit.  `false` after reporting D002 when a file cannot be written.
+pub fn write_all(env: &Env, ds: &mut Diagnostics, dir: []u8) Abort!bool {
+    let alloc = ds.alloc()
+    var full = List(u8).init(alloc)
+    defer full.deinit()
+    var manifest = List(u8).init(alloc)
+    defer manifest.deinit()
+    var failed = List(u8).init(alloc)
+    defer failed.deinit()
+    var i = ds.artifacts_from
+    while i < ds.artifacts.len() and failed.len() == 0 {
+        let a = *(ds.artifacts.get(i) ?? return Err(Abort.Internal))
+        manifest.extend_from_slice(ds.get_text(a.path))?
+        manifest.push(b'\n')?
+        join(&mut full, dir, ds.get_text(a.path))?
+        make_parents(env, full.as_slice())
+        if embed.write_atomic(env, full.as_slice(), ds.get_text(a.bytes)).is_err() {
+            failed.extend_from_slice(full.as_slice())?
+        }
+        i += 1
+    }
+    if failed.len() == 0 {
+        join(&mut full, dir, MANIFEST)?
+        make_parents(env, full.as_slice())
+        remove_stale(env, dir, full.as_slice(), manifest.as_slice())?
+        if embed.write_atomic(env, full.as_slice(), manifest.as_slice()).is_err() {
+            failed.extend_from_slice(full.as_slice())?
+        }
+    }
+    if failed.len() == 0 { return Ok(true) }
+    let m = ds.mark()
+    ds.push("cannot write the build artifact `")?
+    ds.push(failed.as_slice())?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let help = ds.text(
+        "make the artifacts directory writable, or choose another with `--emit-artifacts=DIR`",
+    )?
+    let _ = ds.error_full("D002", msg, None, diagnostics.EMPTY, &[], &[], Some(help))?
+    Ok(false)
+}
+
+// Removes each file the old manifest at `manifest_path` lists that the new one (`now`, one path per line) does not.
+// Only names `path_problem` accepts are removed, so a hand-edited manifest cannot reach outside `dir`.
+fn remove_stale(env: &Env, dir: []u8, manifest_path: []u8, now: []u8) Abort!void {
+    let alloc = env.allocator()
+    var old = match env.fs().read_file(alloc, manifest_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(),
+    }
+    defer old.deinit()
+    var p = List(u8).init(alloc)
+    defer p.deinit()
+    let text = old.as_slice()
+    var start: usize = 0
+    for i in 0..text.len {
+        if text[i] == b'\n' {
+            let line = text.slice(start, i) ?? ""
+            if path_problem(line).is_none() and not has_line(now, line) {
+                join(&mut p, dir, line)?
+                let _ = env.fs().remove_file(p.as_slice())
+            }
+            start = i + 1
+        }
+    }
+    Ok()
+}
+
+// Whether `lines` (each ended by `\n`) has the line `l`.
+fn has_line(lines: []u8, l: []u8) bool {
+    var start: usize = 0
+    for i in 0..lines.len {
+        if lines[i] == b'\n' {
+            if (lines.slice(start, i) ?? "") == l { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+// `dir/name` into `out` (cleared first).
+fn join(out: &mut List(u8), dir: []u8, name: []u8) Abort!void {
+    out.clear()
+    out.extend_from_slice(dir)?
+    if dir.len > 0 and not mem.ends_with(dir, "/") { out.push(b'/')? }
+    out.extend_from_slice(name)?
+    Ok()
+}
+
+// Every directory above the file `p`.
+fn make_parents(env: &Env, p: []u8) void {
+    var i: usize = 1
+    while i < p.len {
+        if p[i] == b'/' { let _ = env.fs().create_dir(p.slice(0, i) ?? p) }
+        i += 1
+    }
+}
+
+test "artifact paths" {
+    testing.expect(path_problem("share/man/man1/app.1").is_none())?
+    testing.expect(path_problem("share/zsh/site-functions/_app").is_none())?
+    testing.expect(path_problem("etc/app/app.toml").is_none())?
+    testing.expect(path_problem("").is_some())?
+    testing.expect(path_problem("/etc/passwd").is_some())?
+    testing.expect(path_problem("../x").is_some())?
+    testing.expect(path_problem("a/./b").is_some())?
+    testing.expect(path_problem("a//b").is_some())?
+    testing.expect(path_problem("a/").is_some())?
+    testing.expect(path_problem(".manifest").is_some())?
+    testing.expect(path_problem("a b").is_some())?
+    testing.expect(path_problem("a\\b").is_some())?
+}
+
+test "the artifacts directory sits beside the executable" {
+    var out = List(u8).init(heap.page())
+    defer out.deinit()
+    dir_beside("target/dev/app", &mut out)?
+    testing.expect(out.as_slice() == "target/dev/artifacts")?
+    out.clear()
+    dir_beside("app", &mut out)?
+    testing.expect(out.as_slice() == "artifacts")?
+}
+
+test "a path below another artifact" {
+    testing.expect(is_dir_of("a/b", "a/b/c"))?
+    testing.expect(not is_dir_of("a/b", "a/bc"))?
+    testing.expect(not is_dir_of("a/b", "a/b"))?
+}
+
+test "manifest lines" {
+    testing.expect(has_line("a\nb/c\n", "b/c"))?
+    testing.expect(not has_line("a\nb/c\n", "b"))?
+}
