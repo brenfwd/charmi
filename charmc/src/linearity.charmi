@@ -17,6 +17,7 @@
 
 import checkcache
 import checkkey
+import checkthreads
 import cir
 import cir.BasicBlock
 import cir.Cir
@@ -40,6 +41,7 @@ import diagnostics.oom
 import ids.TypeId
 import lexer
 import std.collections.List
+import std.heap
 import std.mem
 import std.mem.Allocator
 import std.testing
@@ -4458,12 +4460,24 @@ fn check_with(
     ds: &mut Diagnostics,
     ran: &mut List(u32),
 ) Abort!void {
+    analyse(k, c, ts, ds, ran)?
+    finish_errdefers(c, k.fid, k.errdefer_runs.as_slice())
+}
+
+/// The check of `k.fid` without the errdefer rewrite, which writes `c`: its
+/// diagnostics, and the ids of the markers that run appended to `ran`, sorted.
+fn analyse(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ran: &mut List(u32),
+) Abort!void {
     setup(k, c, ts)?
     let errors_before = ds.error_count()
     run(k, c, ts, ds)?
     // an L-error here (a use after a hand-written release, say) already names the fix
     if ds.error_count() == errors_before { warn_dead_defers(k, ds)? }
-    finish_errdefers(c, k.fid, k.errdefer_runs.as_slice())?
     for e in k.errdefer_runs.as_slice() {
         if e.runs { ran.push(e.id)? }
     }
@@ -4522,10 +4536,7 @@ fn check_or_replay(
 ) Abort!void {
     let p = checkcache.probe(cache, c, ts, ds, fid, checkkey.Checker.Linearity, "", key, entry)?
     if checkcache.replay(cache, &p) and checkcache.get_u32s(entry.as_slice(), ran)? {
-        var runs = List(ErrRun).init(ds.alloc())
-        let r = replay_errdefers(c, fid, ran.as_slice(), &mut runs)
-        runs.deinit()
-        r?
+        replay_ran(c, fid, ran.as_slice())?
         return checkcache.keep_hit(cache, key.as_slice(), entry.as_slice())
     }
     ran.clear()
@@ -4560,16 +4571,18 @@ fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function)
     cir.note_instance_errors_of(c, ds, first, f)
 }
 
-/// The pre-check functions first (D-148), then every function.
+/// The pre-check functions first, then every function: on `th`'s
+/// worker threads (decision stack-plan-and-threaded-checkers), with the
+/// diagnostics and the CIR of a serial check.
 pub fn check_program(
     c: &mut Cir,
     ts: &mut Types,
     ds: &mut Diagnostics,
     prog: &cir.Program,
     cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
 ) Abort!void {
-    var i: u32 = 0
-    while i < prog.prechecks.len {
+    for i in 0..prog.prechecks.len {
         let fid = *c.fn_list(prog.prechecks).get(i as usize)?
         let first = ds.len()
         ds.suspend_limit()
@@ -4581,22 +4594,300 @@ pub fn check_program(
         let rl = ds.resume_limit()
         r?
         rl?
-        i +%= 1
     }
-    i = 0
-    while i < prog.functions.len {
+    var pr = ProgramRun {
+        probes: checkcache.Probes.init(ds.alloc()),
+        lanes: List(Lane).init(ds.alloc()),
+        slots: List(checkthreads.Slot).init(ds.alloc()),
+    }
+    let r = check_functions(c, ts, ds, prog, cache, th, &mut pr)
+    pr.deinit()
+    r
+}
+
+/// The generated test runner (`charmi:test_main`) moves each test's result
+/// into a runner call and has no `errdefer`: nothing to check or finish.
+/// Its blocks and its tracked nodes both grow with the test count, so its
+/// dense state table is quadratic (whole std, 491 tests: 4.3 GB of this
+/// stage's peak).
+fn skipped(prog: &cir.Program, fid: cir.FnId) bool {
+    if prog.test_main is Some(tm) { tm == fid } else { false }
+}
+
+/// The functions' check in three passes, as ranges_fn's: every function's
+/// probe; the functions no record replays analysed on worker threads (on a
+/// copy of the sink, `Diagnostics.reading_copy`; `Types` frozen); then, in
+/// program order, each one's record replayed, its worker's clean outcome
+/// applied (the errdefer rewrite, which writes the CIR) or, for one whose
+/// worker saw a diagnostic or an abort, a serial check with the real sink.
+fn check_functions(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    probe_all(c, ts, ds, prog, cache, pr)?
+    check_on_threads(c, ts, ds, prog, cache, th, pr)?
+    var ran = List(u32).init(ds.alloc())
+    defer ran.deinit()
+    for i in 0..prog.functions.len {
         let fid = *c.fn_list(prog.functions).get(i as usize)?
-        i +%= 1
-        // The generated test runner (`charmi:test_main`) moves each test's
-        // result into a runner call and has no `errdefer`: nothing to check
-        // or finish.  Its blocks and its tracked nodes both grow with the
-        // test count, so its dense state table is quadratic (whole std, 491
-        // tests: 4.3 GB of this stage's peak).
-        if prog.test_main is Some(tm) and tm == fid { continue }
+        if skipped(prog, fid) { continue }
         let first = ds.len()
-        check_cached(c, ts, ds, fid, cache)?
+        ran.clear()
+        finish_one(c, ts, ds, fid, cache, pr, i, &mut ran)?
         let f = *c.func(fid)?
         if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
     }
     Ok()
+}
+
+/// The state of `check_functions`'s passes.
+const ProgramRun = linear struct {
+    /// Each function's `check` probe, by position in `prog.functions` (a
+    /// skipped one's is not keyed).
+    probes: checkcache.Probes,
+    /// The workers' lanes (`check_on_threads`).
+    lanes: List(Lane),
+    /// Each function's lane and position in it (`NO_SLOT`: checked serially).
+    slots: List(checkthreads.Slot),
+
+    fn deinit(self: Self) void {
+        let ProgramRun { probes, lanes, slots } = self
+        probes.deinit()
+        let e = for l in lanes.drain() { l.deinit() }
+        e.free_empty()
+        slots.deinit()
+    }
+}
+
+/// One worker's functions and what it found (`run_lane`).
+const Lane = linear struct {
+    /// The program, read-only while the workers run: a `Cir`, a frozen
+    /// `Types` and the sink whose sources the worker copies
+    /// (`checkthreads.addr_of`).
+    c: usize,
+    ts: usize,
+    ds: usize,
+    fids: List(cir.FnId),
+    /// One per function of `fids` analysed (fewer if the worker stopped early).
+    outcomes: List(Outcome),
+    /// The errdefer markers that run, of the clean outcomes.
+    ran: List(u32),
+
+    fn deinit(self: Self) void {
+        let Lane { c: _, ts: _, ds: _, fids, outcomes, ran } = self
+        fids.deinit()
+        outcomes.deinit()
+        ran.deinit()
+    }
+}
+
+/// What a worker found for one function.
+const Outcome = struct {
+    /// Analysed without a diagnostic and without an abort: the markers that
+    /// run are `Lane.ran[from..to]`.  Otherwise it is checked again serially.
+    clean: bool,
+    from: u32,
+    to: u32,
+}
+
+/// Every function's `check` probe, in program order, before any is checked.
+fn probe_all(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    pr: &mut ProgramRun,
+) Abort!void {
+    var key = List(u8).init(ds.alloc())
+    defer key.deinit()
+    var entry = List(u8).init(ds.alloc())
+    defer entry.deinit()
+    let none = checkcache.Probe.none(ds)
+    for fid in c.fn_list(prog.functions) {
+        key.clear()
+        entry.clear()
+        let p = if skipped(prog, fid) {
+            none
+        } else {
+            checkcache.probe(
+                cache,
+                c,
+                ts,
+                ds,
+                fid,
+                checkkey.Checker.Linearity,
+                "",
+                &mut key,
+                &mut entry,
+            )?
+        }
+        pr.probes.push(p, key.as_slice(), entry.as_slice())?
+        pr.slots.push(checkthreads.NO_SLOT)?
+    }
+    Ok()
+}
+
+/// The functions no record replays, analysed on `th`'s workers, function
+/// `k` of them on lane `k % lanes`.
+fn check_on_threads(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &Diagnostics,
+    prog: &cir.Program,
+    cache: &checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    let Some(run_all) = th.run_all else { return Ok() }
+    let n = checkthreads.lane_count(th, pr.probes.misses(cache))
+    if n < 2 { return Ok() }
+    pr.lanes.reserve(n)?
+    while pr.lanes.len() < n {
+        // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+        let alloc = heap.page()
+        let lane = Lane {
+            c: checkthreads.addr_of(Cir, c),
+            ts: checkthreads.addr_of(Types, ts),
+            ds: checkthreads.addr_of(Diagnostics, ds),
+            fids: List(cir.FnId).init(alloc),
+            outcomes: List(Outcome).init(alloc),
+            ran: List(u32).init(alloc),
+        }
+        if pr.lanes.try_push(lane) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    var k: usize = 0
+    var i: usize = 0
+    for fid in c.fn_list(prog.functions) {
+        let slot = pr.slots.get_mut(i)?
+        let replayed = pr.probes.replays(cache, i)
+        i +%= 1
+        if replayed or skipped(prog, fid) { continue }
+        *slot = checkthreads.slot_of(k, n)
+        pr.lanes.get_mut(slot.lane as usize)?.fids.push(fid)?
+        k +%= 1
+    }
+    var boxes = List(usize).init(ds.alloc())
+    defer boxes.deinit()
+    for l in pr.lanes.iter() { boxes.push(checkthreads.addr_of(Lane, l))? }
+    checkthreads.run_frozen(run_all, run_lane, &mut boxes, ts)
+    Ok()
+}
+
+/// A worker: analyses its lane's functions with a copy of the sink's sources
+/// (a diagnostic goes nowhere: the function is checked again serially).
+fn run_lane(addr: usize) usize {
+    // SAFETY: `check_on_threads` passes each lane to one worker and keeps it
+    // alive until every worker is done.
+    let lane = unsafe { checkthreads.mut_at(Lane, addr) }
+    // SAFETY: the program and the sink are not written while the workers run
+    // (`Cir` and `Diagnostics` are only read; `Types` is frozen, so its `&mut`
+    // methods fail instead of writing).
+    let c = unsafe { checkthreads.ref_at(Cir, lane.c) }
+    let ts = unsafe { checkthreads.mut_at(Types, lane.ts) }
+    let base = unsafe { checkthreads.ref_at(Diagnostics, lane.ds) }
+    // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+    let Ok(gpa) = heap.Gpa.init(heap.page()) else { return addr }
+    if base.reading_copy(gpa.allocator()) is Ok(d) {
+        var scratch = d
+        analyse_lane(c, ts, &mut scratch, lane)
+        scratch.deinit()
+    }
+    // A leak only wastes the worker's memory, which this returns anyway.
+    let _ = gpa.deinit()
+    addr
+}
+
+fn analyse_lane(c: &Cir, ts: &mut Types, scratch: &mut Diagnostics, lane: &mut Lane) void {
+    var ran = List(u32).init(scratch.alloc())
+    for fid in lane.fids.iter() {
+        ran.clear()
+        let before = scratch.len()
+        var k = Checker.init(scratch.alloc(), *fid)
+        let analysed = analyse(&mut k, c, ts, scratch, &mut ran).is_ok()
+        k.deinit()
+        let from = lane.ran.len().truncate(u32)
+        let clean = analysed and
+            scratch.len() == before and
+            lane.ran.extend_from_slice(ran.as_slice()).is_ok()
+        if lane.outcomes
+            .push(Outcome { clean: clean, from: from, to: lane.ran.len().truncate(u32) })
+            .is_err() {
+            break
+        }
+    }
+    ran.deinit()
+}
+
+/// Function `fid` (position `i`) in program order: its record replayed, its
+/// worker's clean outcome applied, or else checked here; then its record kept.
+fn finish_one(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+    pr: &ProgramRun,
+    i: u32,
+    ran: &mut List(u32),
+) Abort!void {
+    let (probed, key, entry) = pr.probes.get(i as usize)?
+    if checkcache.replay(cache, &probed) and checkcache.get_u32s(entry, ran)? {
+        replay_ran(c, fid, ran.as_slice())?
+        return checkcache.keep_hit(cache, key, entry)
+    }
+    ran.clear()
+    // As if probed now: `keep` stores the record only if this check reports nothing.
+    let p = checkcache.restamp(&probed, ds)
+    if clean_outcome(pr, i) is Some((lane, o)) {
+        ran.extend_from_slice(lane.ran.as_slice().slice(o.from as usize, o.to as usize)?)?
+        replay_ran(c, fid, ran.as_slice())?
+    } else {
+        if on_worker(pr, i) { ds.count(diagnostics.CHECK_REDONE) }
+        check_function(c, ts, ds, fid, ran)?
+    }
+    var payload = List(u8).init(ds.alloc())
+    defer payload.deinit()
+    checkcache.put_u32s(&mut payload, ran.as_slice())?
+    checkcache.keep(
+        cache,
+        c,
+        ds,
+        fid,
+        checkkey.Checker.Linearity,
+        &p,
+        key,
+        entry,
+        payload.as_slice(),
+    )
+}
+
+/// The errdefer rewrite of `fid` with the markers `ran` lists as running.
+fn replay_ran(c: &mut Cir, fid: cir.FnId, ran: []u32) Abort!void {
+    var runs = List(ErrRun).init(c.insts.alloc)
+    let r = replay_errdefers(c, fid, ran, &mut runs)
+    runs.deinit()
+    r
+}
+
+/// Whether a worker checked function `i`.
+fn on_worker(pr: &ProgramRun, i: u32) bool {
+    if pr.slots.get(i as usize) is Some(s) { s.on_worker() } else { false }
+}
+
+/// The worker's outcome for function `i` when it was clean.
+fn clean_outcome(pr: &ProgramRun, i: u32) ?(&Lane, Outcome) {
+    let s = *pr.slots.get(i as usize)?
+    if not s.on_worker() { return None }
+    let lane = pr.lanes.get(s.lane as usize)?
+    let o = *lane.outcomes.get(s.at as usize)?
+    if o.clean { Some((lane, o)) } else { None }
 }
