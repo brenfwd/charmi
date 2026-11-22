@@ -152,7 +152,7 @@ class WaitTest(unittest.TestCase):
 
     def test_a_timeout_says_it_is_not_a_result(self):
         self.append("f6bcd24b GREEN\n")
-        with mock.patch.object(wait, "wait_for", lambda *a, **k: []):
+        with mock.patch.object(wait.core, "wait_for", lambda *a, **k: []):  # the core's command loop
             code, out = self.run_cmd(self.log, "-k", "^64d46d1b")
         self.assertEqual(code, 124)
         self.assertIn("nothing matched", out)

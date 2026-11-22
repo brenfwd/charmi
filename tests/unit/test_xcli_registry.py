@@ -73,7 +73,7 @@ class RegistryTests(unittest.TestCase):
         with open(os.path.join(ROOT, "x"), encoding="utf-8") as f:
             lines = [ln for ln in f.read().splitlines() if ln.strip() and not ln.startswith("#")]
         self.assertLessEqual(len(lines), 8)
-        self.assertEqual(lines[-1], 'exec python3 -I "$ROOT/tools/xcli/__main__.py" "$@"')
+        self.assertEqual(lines[-1], 'XCLI_PROJECT=$ROOT exec python3 -I "$ROOT/tools/xcore/__main__.py" "$@"')
 
     def test_run_without_a_command_is_a_usage_error(self):
         p = x("run")
