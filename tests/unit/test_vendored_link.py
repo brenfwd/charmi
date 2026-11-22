@@ -46,17 +46,13 @@ def c_lib_entries(libc: str, arch: str) -> list[str]:
 
 
 def libc_with_awslc(arch: str) -> tuple[str | None, str | None]:
-    """A real LLVM-libc cache entry for `arch` and an aws-lc entry built against it, or Nones."""
+    """The LLVM-libc cache entry charmc links for `arch` (the pinned one) and an aws-lc entry built against it, or
+    Nones: charmc never picks another libc for the aws-lc beside it."""
     libc = real_libc(arch)
     if libc is None:
         return None, None
     root = os.path.dirname(libc)
-    recipes: dict[str, str] = {}
-    for name in sorted(os.listdir(root)):
-        d = os.path.join(root, name)
-        if f"-{arch}-" in name and os.path.isfile(os.path.join(d, "lib", "libc.a")) and \
-                os.path.isfile(os.path.join(d, "COMPLETE")):
-            recipes[name[-12:]] = d
+    recipes = {os.path.basename(libc)[-12:]: libc}
     for name in sorted(os.listdir(root)):
         d = os.path.join(root, name)
         if not name.startswith("awslc-") or f"-{arch}-" not in name or not os.path.isfile(os.path.join(d, "COMPLETE")):

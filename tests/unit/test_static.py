@@ -917,24 +917,11 @@ class PatchSeriesTests(unittest.TestCase):
 
 
 def real_libc(arch: str) -> str | None:
-    """The newest complete LLVM-libc cache entry for `arch` (`$CHARMI_LLVM_LIBC` first), or None."""
-    env = os.environ.get("CHARMI_LLVM_LIBC", "").strip()
-    if env != "":
-        return env
-    root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
-        os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
-    found = []
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return None
-    for name in names:
-        marker = os.path.join(root, name, "COMPLETE")
-        # the vendored entries (openssl-, awslc-, sqlite-) share the cache: only an LLVM-libc has libc.a
-        is_libc = os.path.isfile(os.path.join(root, name, "lib", "libc.a"))
-        if is_libc and ("-" + arch + "-") in name and os.path.isfile(marker):
-            found.append((os.path.getmtime(marker), os.path.join(root, name)))
-    return max(found)[1] if found else None
+    """The LLVM-libc entry charmc links for `arch` (tools/staticlink.py `find_libc`: `$CHARMI_LLVM_LIBC`, else the
+    cache entry of the [llvm] pin and recipe), or None."""
+    import staticlink
+    libc, _ = staticlink.find_libc(arch, None)
+    return libc or None
 
 
 REAL_PROGRAMS = (

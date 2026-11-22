@@ -419,7 +419,8 @@ class IrTests(unittest.TestCase):
         linux_only = (b"__errno_location", b"pipe2", b"accept4", b"epoll_", b"eventfd", b"getrandom",
                       b"clock_nanosleep", b"getauxval")
         mac_only = (b"__error\x00", b"kqueue", b"kevent", b"getentropy", b"__ulock", b"sysctlbyname")
-        never = (b"statx", b"syscall", b"pthread_getattr_np", b"pthread_get_stackaddr_np", b"addinherit_np")
+        # `syscall\0`: the symbol, not the end of charmc's `charmi_seal_syscalls`.
+        never = (b"statx", b"syscall\x00", b"pthread_getattr_np", b"pthread_get_stackaddr_np", b"addinherit_np")
         for t in TRIPLES:
             data = self.obj[t]
             others = mac_only if OS_OF[t] == "linux" else linux_only
