@@ -28,7 +28,7 @@ in `GATE_TESTS="tests.unit.test_x NAME ..."`).  `gate.sh full` (`./ci.sh --affec
 --affected`) is required for ci.sh, tools/, scripts/, bootstrap/ (seed links), the test harness and charmc's target,
 link and backend files.  `tools/affected.py` maps the changed paths to the stages that can see them (`--explain`
 says why; a path it does not know runs everything) and the others print `SKIP (not affected)`; the cross and static
-stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier runs on every new origin/master
+stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier runs on every new origin/<trunk>
 (`charmi-master-ci.timer`, `tools/master_ci.sh`): `~/.cache/charmi-tmp/master-ci/latest` reads `<sha> GREEN|RED
 <stages> [culprit <sha>]`, a green run moves the tag `green`, a red one bisects to `master-ci/culprit`, which is
 fixed or reverted at once.  Wasm seed refreshes and checkpoint tags only from green commits.  When a
@@ -46,7 +46,7 @@ there puts uv, zig, bun, `flock`, `timeout` and the pinned LLVM (`CHARMI_LLVM_CO
 Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
 `./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few
 minutes instead of ~22.  The script refuses (exit 2, listing the files) when anything else changed (std, the corpus,
-tools, tests/unit): those commits run the full `./ci.sh`.  master gets a full run after charmc pushes, so interactions are still caught.
+tools, tests/unit): those commits run the full `./ci.sh`.  trunk gets a full run after charmc pushes, so interactions are still caught.
 
 Inner loop: `./ci.sh --quick` (corpus at -O0, unit tests without the corpus-wide and
 performance tests, std at -O0; about a minute) or targeted tests

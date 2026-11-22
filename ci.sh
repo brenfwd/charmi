@@ -118,6 +118,7 @@
 # cross-check, type check, bundle, client tests) when Bun is installed.
 # CHARMI_CI_SKIP_TOOLING=1 runs the compiler tests only.
 cd "$(dirname "$0")" || exit 2
+ORIGIN_TRUNK=origin/$(cat tools/TRUNK)  # the trunk (tools/TRUNK)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 
@@ -162,7 +163,7 @@ done
 # `--affected [BASE]` (decisions D-1479): the pre-push gate's tier.  The stages
 # a change can affect run; the others print `SKIP (not affected)` in the table.
 # tools/affected.py maps the changed paths (against BASE, default the
-# merge-base with origin/master; committed, uncommitted and untracked) to
+# merge-base with origin/<trunk>; committed, uncommitted and untracked) to
 # stages, conservatively: a path it does not know, and any change to ci.sh,
 # tools/, scripts/ or the test harness, runs everything.  The cross and static
 # stages narrow further by the IR-hash oracle (tools/irhash.py): with the keys
@@ -174,7 +175,7 @@ done
 # route's HEAD charmc) and skips stage 3 and the stage-2 corpus, which that equality
 # and a deterministic charmc imply; it skips everything for a change that
 # cannot reach charmc's build.  The post-push master run
-# (tools/master_ci.sh) runs every tier in full on each new origin/master: what
+# (tools/master_ci.sh) runs every tier in full on each new origin/<trunk>: what
 # a skipped stage would have caught is found there, after landing.
 # `--sample[=SEED]` (the train's gate; tools/coord/gate.sh): the corpus stage builds each case with one of the
 # variant flag sets (every 8th case with all five) and --cache-smoke picks its cases by SEED, so the stage costs
@@ -198,8 +199,8 @@ elif [ -n "$affected" ]; then
         exit 2
     fi
     if [ -z "$affected_base" ]; then
-        affected_base=$(git merge-base HEAD origin/master 2>/dev/null) || {
-            echo "ci.sh --affected: no origin/master to diff against" >&2; exit 2; }
+        affected_base=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null) || {
+            echo "ci.sh --affected: no $ORIGIN_TRUNK to diff against" >&2; exit 2; }
     fi
     affected_stages=$(python3 -I tools/affected.py --base "$affected_base" --explain 2> "${TMPDIR:-/tmp}/charmi-affected.$$") || \
         affected_stages=$(python3 -I tools/affected.py corpus/unknown)
@@ -313,7 +314,7 @@ fi
 # the working tree changes anything else: those changes need the full tier.
 # master still gets a full run after each charmc push (the coordinator's).
 if [ -n "$charmc_only" ]; then
-    base=$(git merge-base HEAD origin/master 2>/dev/null) || { echo "ci.sh --charmc-only: no origin/master to diff against" >&2; exit 2; }
+    base=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null) || { echo "ci.sh --charmc-only: no $ORIGIN_TRUNK to diff against" >&2; exit 2; }
     outside=$( { git diff --name-only "$base"; git diff --name-only HEAD; git ls-files --others --exclude-standard; } \
         | sort -u | grep -v -E '^(charmc/|tests/charmc/|docs/)' )
     if [ -n "$outside" ]; then

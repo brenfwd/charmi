@@ -7,6 +7,7 @@ import datetime
 import fcntl
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -35,7 +36,9 @@ class ByGateTest(unittest.TestCase):
         self.git(self.home, "clone", "-q", self.origin, self.repo)
         with open(os.path.join(self.repo, "a.txt"), "w", encoding="utf-8") as f:
             f.write("a\n")
-        self.git(self.repo, "add", "a.txt")
+        os.makedirs(os.path.join(self.repo, "tools"))
+        shutil.copy(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(self.repo, "tools", "TRUNK"))  # master-ci reads it
+        self.git(self.repo, "add", "a.txt", "tools/TRUNK")
         self.git(self.repo, "commit", "-q", "-m", "a")
         self.git(self.repo, "push", "-q", "origin", "master")
         self.sha = self.git(self.repo, "rev-parse", "HEAD")

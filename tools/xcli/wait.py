@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 
+from trunk import ORIGIN_TRUNK
 from xcli.common import ROOT, dispatch
 from xcore import wait as core
 from xcore.wait import FileCondition, PidCondition, Watcher, wait_for  # noqa: F401  (the tests use them from here)
@@ -23,10 +24,10 @@ MASTER_CI = os.path.expanduser("~/.cache/charmi-tmp/master-ci/latest")
 def master_ci_sha(text: str | None) -> str:
     if text:
         return text
-    done = subprocess.run(["git", "-C", ROOT, "rev-parse", "origin/master"], capture_output=True, text=True, check=False)
+    done = subprocess.run(["git", "-C", ROOT, "rev-parse", ORIGIN_TRUNK], capture_output=True, text=True, check=False)
     sha = done.stdout.strip()
     if not sha:
-        sys.exit("x wait: cannot read origin/master; pass the commit: ./x wait --master-ci SHA")
+        sys.exit(f"x wait: cannot read {ORIGIN_TRUNK}; pass the commit: ./x wait --master-ci SHA")
     return sha
 
 
@@ -40,7 +41,7 @@ class MasterCi(core.Extension):
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--master-ci", nargs="?", const="", metavar="SHA",
-                            help="wait for master-ci's verdict on SHA (default: origin/master); exit 0 GREEN, 1 RED")
+                            help=f"wait for master-ci's verdict on SHA (default: {ORIGIN_TRUNK}); exit 0 GREEN, 1 RED")
 
     def conditions(self, args: argparse.Namespace) -> list:
         if args.master_ci is None:

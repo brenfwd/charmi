@@ -45,7 +45,7 @@ Written for an agent with no other context; 40 lines at most.
 
 ```
 # <lane> -- <UTC time>
-Branch <branch> @ <sha>, base origin/master <sha>. Gate: <queued|running|green|failed: one line>.
+Branch <branch> @ <sha>, base origin/<trunk> <sha>. Gate: <queued|running|green|failed: one line>.
 GATE_TESTS="tests.unit.test_x tests.unit.test_y"
 
 ## Done

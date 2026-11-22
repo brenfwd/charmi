@@ -1,9 +1,9 @@
 #!/bin/sh
-# tools/master_ci.sh -- the full tier on each new origin/master (decisions D-1479, D-1480).
+# tools/master_ci.sh -- the full tier on each new origin/<trunk> (decisions D-1479, D-1480).
 #
 # Lanes land on a smoke gate (`gate.sh smoke`) or, for the test machinery and charmc's target, link and backend
 # files, a full one (`gate.sh full`: `./ci.sh --affected` beside `./ci.sh --bootstrap --affected`).  This script is
-# the other half: on each new origin/master (several pushes since the last run coalesce into one run of the newest)
+# the other half: on each new origin/<trunk> (several pushes since the last run coalesce into one run of the newest)
 # it runs every stage of `./ci.sh` and `./ci.sh --bootstrap` in a worktree of its own, like a full gate (two capped
 # scopes side by side, CHARMI_CI_JOBS=8), and publishes the IR keys of that commit with its cross and static
 # results (~/.cache/charmi-ci/irhash/<sha>.json), which later --affected runs compare against.
@@ -57,6 +57,7 @@
 # CHARMI_MASTER_WORKTREE (default /home/user/source/charmi-masterci), CHARMI_IRHASH_DIR, CHARMI_BISECT_STEPS.
 # no -e: a=$? and b=$? keep the stages' statuses; a failed stage is a verdict, not an abort
 R=${CHARMI_MASTER_REPO:-/home/user/source/charmi}
+ORIGIN_TRUNK=origin/$(cat "$R/tools/TRUNK")  # the trunk (tools/TRUNK)
 W=${CHARMI_MASTER_WORKTREE:-/home/user/source/charmi-masterci}
 T=$HOME/.cache/charmi-tmp
 O=$T/master-ci
@@ -68,7 +69,7 @@ flock -n 8 || { echo "master-ci: a run is in progress ($(cat "$O/running" 2>/dev
 
 newest() {
     git -C "$R" fetch -q origin || return 1
-    git -C "$R" rev-parse origin/master
+    git -C "$R" rev-parse $ORIGIN_TRUNK
 }
 QUEUE=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
 # full_due: no full run has finished this UTC day.

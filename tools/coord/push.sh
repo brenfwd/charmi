@@ -1,11 +1,12 @@
 #!/bin/sh
-# push.sh GATE_OUTPUT  (LANE=NAME or cwd inside worktree): push gated HEAD to origin/master.
-# Uses optimistic rebase + regen when origin/master moved unless both refreshed the wasm seed.
+# push.sh GATE_OUTPUT  (LANE=NAME or cwd inside worktree): push gated HEAD to origin/<trunk>.
+# Uses optimistic rebase + regen when origin/<trunk> moved unless both refreshed the wasm seed.
 set -eu
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
+. "$S/trunk.sh"
 
 out=${1:?gate output}
 if [ -n "${LANE:-}" ] && [ -d "${CHARMI_SOURCE_ROOT:-/home/user/source}/charmi-$LANE" ]; then
@@ -32,8 +33,8 @@ fi
 
 for try in 1 2 3 4; do
     git fetch -q origin || exit 1
-    now=$(git rev-parse origin/master)
-    mb=$(git merge-base HEAD origin/master)
+    now=$(git rev-parse $ORIGIN_TRUNK)
+    mb=$(git merge-base HEAD $ORIGIN_TRUNK)
     if [ "$mb" != "$now" ]; then
         if git diff --name-only "$mb" "$now" | grep -qx bootstrap/charmc.wasm.txt && git diff --name-only "$mb" HEAD | grep -qx bootstrap/charmc.wasm.txt; then
             echo "NOT PUSHING: both master and this branch refreshed bootstrap/charmc.wasm.txt: ./x rebase, ./x seed-step, re-gate"; exit 1
@@ -48,8 +49,8 @@ for try in 1 2 3 4; do
         fi
         [ -n "$other" ] && echo "push: optimistic landing: gated on ${base%${base#????????}}, rebased onto ${now%${now#????????}} (master-ci checks the merge)"
     fi
-    if git push -q origin HEAD:master 2>/dev/null; then
-        git fetch -q origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" && echo "PUSHED $(git rev-parse --short HEAD)"
+    if git push -q origin HEAD:$TRUNK 2>/dev/null; then
+        git fetch -q origin && test "$(git rev-parse HEAD)" = "$(git rev-parse $ORIGIN_TRUNK)" && echo "PUSHED $(git rev-parse --short HEAD)"
         exit $?
     fi
     echo "push: master moved again; retrying ($try)"

@@ -6,6 +6,8 @@ does not load the language-server client.  Handler modules export `main(cmd, arg
 
 from __future__ import annotations
 
+from trunk import ORIGIN_TRUNK
+
 INNER = "Inner loop (auto-capped in charmi.slice on Linux):"
 COORD = "Bootstrap, landing & coordination:"
 NAV = "Small-output navigation for agents (.agents/skills/charmi-nav):"
@@ -55,10 +57,10 @@ COMMANDS = (
     Command("seed-step", "seed-step [-m MSG]", "Refresh bootstrap/charmc.wasm.{gz,txt} + warm stage 1 on Phase A", COORD,
             "coord",
             needs_slice=True),
-    Command("rebase", "rebase [target_ref]", "Rebase onto origin/master auto-resolving goldens/logs/manifests", COORD,
+    Command("rebase", "rebase [target_ref]", f"Rebase onto {ORIGIN_TRUNK} auto-resolving goldens/logs/manifests", COORD,
             "coord"),
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
-    Command("land", "land [auto|smoke|full]", "Gate and push to origin/master with optimistic rebase retry", COORD,
+    Command("land", "land [auto|smoke|full]", f"Gate and push to {ORIGIN_TRUNK} with optimistic rebase retry", COORD,
             "coord"),
     Command("queue", "queue add LANE [--tests T] | list | run | rm | edit LANE --tests T | restart | status",
             "The integration train: a done lane is added; the next train merges every pending lane into\n"
@@ -113,7 +115,7 @@ COMMANDS = (
             "Per name in one call: definition range + signature/doc (declaration text without a compiler) + uses "
             "grouped by declaration (max 20)", NAV, "xcore.nav"),
     Command("changed", "changed [BASE] [paths] [--diff [-k PAT]]",
-            "Files changed since BASE (default: merge-base with origin/master): +/- and declarations; --diff: the diff grouped by declaration (instead of git diff | head)", NAV, "xcore.nav"),
+            f"Files changed since BASE (default: merge-base with {ORIGIN_TRUNK}): +/- and declarations; --diff: the diff grouped by declaration (instead of git diff | head)", NAV, "xcore.nav"),
     Command("sub", "sub [-a] FILE OLD NEW [...]",
             "Checked literal replace: each OLD must occur once (-a: all); all pairs match or nothing is written;\n"
             "`<<<<<<<`/`=======`/`>>>>>>>` blocks on stdin; `-f FILE` repeats for several files", NAV, "edit"),

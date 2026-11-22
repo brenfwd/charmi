@@ -11,7 +11,7 @@ description: >-
 
 `outline at map grep find uses sym changed doc q` are the generic `x` core's commands (`tools/xcore`, user skill
 `x-core`), taught `.charmi` by the Charmi plugin and configured by `.xcli/config.toml` (`grep` searches charmc std
-tests tools examples docs; `map` defaults to charmc/src; `changed` compares with origin/master).  This skill is the
+tests tools examples docs; `map` defaults to charmc/src; `changed` compares with origin/<trunk>).  This skill is the
 Charmi-specific part: the language-server commands, decisions, checklists, and where things are.
 
 Each command prints a bounded answer and the line range to read next.  Everything a later turn does not need is

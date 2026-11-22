@@ -20,6 +20,8 @@ import subprocess
 import sys
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
+from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 
 AUTO_THEIRS_GLOBS = (
@@ -202,11 +204,11 @@ def main(argv: list[str]) -> int:
         return 2
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", default="", help="worktree root (must be clean)")
-    ap.add_argument("--target", default="origin/master", help="target base ref (default: origin/master)")
+    ap.add_argument("--target", default=ORIGIN_TRUNK, help=f"target base ref (default: {ORIGIN_TRUNK})")
     ap.add_argument("--max-batch", type=int, default=4, help="maximum lanes per micro-batch (default: 4)")
     ap.add_argument("--gate-cmd", default="", help="custom gate command (used by unit tests)")
     ap.add_argument("--dry-run", action="store_true", help="check mergeability and batch plan without gating/merging")
-    ap.add_argument("--push", action="store_true", help="push green batch to origin HEAD:master")
+    ap.add_argument("--push", action="store_true", help=f"push green batch to origin HEAD:{TRUNK}")
     ap.add_argument("lanes", nargs="+", help="candidate lane branches/refs to merge")
     args = ap.parse_args(argv)
 
@@ -251,11 +253,11 @@ def main(argv: list[str]) -> int:
             if culprits:
                 print(f"queue: isolated culprit(s) dropped from batch: {' '.join(culprits)}")
             if args.push:
-                pr = _git(root, "push", "origin", "HEAD:master", check=False)
+                pr = _git(root, "push", "origin", f"HEAD:{TRUNK}", check=False)
                 if pr.returncode != 0:
                     print(f"queue: push failed: {pr.stderr.strip()}", file=sys.stderr)
                     return 1
-                print(f"queue: PUSHED {head_short} -> origin/master")
+                print(f"queue: PUSHED {head_short} -> {ORIGIN_TRUNK}")
             return 0
         if len(remaining) == 1:
             culprits.append(remaining[0])

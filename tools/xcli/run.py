@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 
+from trunk import ORIGIN_TRUNK
 from xcli.common import ROOT, dispatch, git, k_pattern, newest_mtime, pick_compiler, read_lines, shorten
 from xcore.q import (  # noqa: F401  (the log-report engine of `x q`, also behind `why`)
     FAILURE_START, NESTED_HEADER, PASSING_LINE, Q_FAILURE_LINES, RUNNER_EXIT, clip, failure_block, failure_starts, print_failure_blocks, print_failures,
@@ -184,13 +185,13 @@ def cmd_st(args: argparse.Namespace) -> int:
     top = git("rev-parse", "--show-toplevel") or ROOT
     lane = re.sub(r"^charmi-", "", os.path.basename(top))
     print(f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}  {top}")
-    counts = git("rev-list", "--left-right", "--count", "origin/master...HEAD", cwd=top).split()
-    ahead_behind = f"{counts[1]} ahead, {counts[0]} behind origin/master (as last fetched)" if len(counts) == 2 else ""
+    counts = git("rev-list", "--left-right", "--count", f"{ORIGIN_TRUNK}...HEAD", cwd=top).split()
+    ahead_behind = f"{counts[1]} ahead, {counts[0]} behind {ORIGIN_TRUNK} (as last fetched)" if len(counts) == 2 else ""
     print(f"branch {git('rev-parse', '--abbrev-ref', 'HEAD', cwd=top)} @ {git('rev-parse', '--short', 'HEAD', cwd=top)}"
           f": {ahead_behind}")
     upstream = git("rev-list", "--count", "@{u}..HEAD", cwd=top)
     print(f"unpushed commits: {upstream if upstream else 'no upstream branch (git push -u origin HEAD)'}")
-    for row in git("log", "--oneline", "-n", str(args.n), "origin/master..HEAD", cwd=top).splitlines():
+    for row in git("log", "--oneline", "-n", str(args.n), f"{ORIGIN_TRUNK}..HEAD", cwd=top).splitlines():
         print(f"  {shorten(row)}")
     dirty = [r for r in git("status", "--porcelain", cwd=top).splitlines() if r]
     print(f"uncommitted: {len(dirty)} files" + ("" if dirty else " (clean)"))

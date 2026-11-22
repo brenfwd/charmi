@@ -10,6 +10,7 @@ S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
 . "$S/lib.sh"
+. "$S/trunk.sh"
 
 no_preflight=${CHARMI_NO_PREFLIGHT:-}
 pos1=""
@@ -37,9 +38,9 @@ cd "$W" || exit 2
 
 # a failed fetch only warns here (a docs-only change needs no fresh master); line "git fetch -q origin || exit 2" below
 # refuses every gate on one
-git fetch -q origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; origin/master may be stale" >&2
+git fetch -q origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; $ORIGIN_TRUNK may be stale" >&2
 docs_only=0
-mb=$(git merge-base HEAD origin/master 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
+mb=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
 if [ -n "$mb" ] && [ -n "$(git diff --name-only "$mb" HEAD)" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
     docs_only=1
 fi
@@ -66,14 +67,14 @@ fi
 
 git fetch -q origin || exit 2
 rebased=0
-if [ "$(git merge-base HEAD origin/master)" != "$(git rev-parse origin/master)" ] \
+if [ "$(git merge-base HEAD $ORIGIN_TRUNK)" != "$(git rev-parse $ORIGIN_TRUNK)" ] \
         && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
     sh "$S/rebase_auto.sh" && rebased=1
 fi
 
-base=$(git rev-parse origin/master)
-if [ "$(git merge-base HEAD origin/master)" != "$base" ]; then
-    echo "GATE REFUSED: HEAD is not rebased on origin/master ($base); run ./x rebase first"
+base=$(git rev-parse $ORIGIN_TRUNK)
+if [ "$(git merge-base HEAD $ORIGIN_TRUNK)" != "$base" ]; then
+    echo "GATE REFUSED: HEAD is not rebased on $ORIGIN_TRUNK ($base); run ./x rebase first"
     exit 3
 fi
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
