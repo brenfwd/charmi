@@ -7,9 +7,10 @@
 // next request (keep-alive, pipelining) until the client closes, an error, `Connection: close`, the idle timeout or
 // a shutdown.  A rejected request is answered with its status and `Connection: close`, and the connection closes.
 //
-// Shutdown: `Server.run` returns when its stop inbox receives a value (or closes): it stops accepting, then waits
-// for every connection fiber; a connection that is between requests notices within `SHUTDOWN_TICK` and closes,
-// one in the middle of a request finishes it first (with `Connection: close`).
+// Shutdown: `Server.run` returns when its stop inbox receives a value (or closes): it stops accepting, seals its
+// stop channel and waits for every connection fiber (and the background task, `run_with_task`).  Each connection
+// waiting for its next request selects on its socket and a `Consumer` view of that channel, so the seal wakes it at
+// once and it closes; one in the middle of a request finishes it first (with `Connection: close`).
 
 import std.collections.List
 import std.embed
@@ -37,15 +38,14 @@ import std.meta
 import std.meta.text
 import std.net
 import std.os.signal.Signal
-import std.sync.Atomic
-import std.sync.Ordering
+import std.sync.Channel
+import std.sync.Consumer
+import std.sync.RecvError
 import std.testing
 import std.time.Duration
 
 /// The stack of each connection's fiber: the handler runs on it.
 pub const CONN_STACK: usize = 262144
-/// How often a connection waiting for its next request looks for a shutdown.
-pub const SHUTDOWN_TICK_MS: u64 = 200
 
 // Bytes asked of the socket per read.
 const READ_CHUNK: usize = 4096
@@ -139,6 +139,7 @@ pub fn reason(code: u16) []u8 {
         409 => "Conflict",
         410 => "Gone",
         411 => "Length Required",
+        417 => "Expectation Failed",
         413 => "Content Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
@@ -538,16 +539,7 @@ fn line_break(s: []u8) ?usize {
 const EINVAL: i32 = 22
 const ENOMEM: i32 = 12
 
-fn valid_field(name: []u8, value: []u8) bool {
-    if name.len == 0 { return false }
-    for c in name {
-        if c <= 0x20 or c >= 0x7f or c == b':' { return false }
-    }
-    for c in value {
-        if c == b'\r' or c == b'\n' or c == 0 { return false }
-    }
-    true
-}
+fn valid_field(name: []u8, value: []u8) bool { parse.valid_field(name, value) }
 
 fn reserved_field(name: []u8) bool {
     parse.eq_ignore_case(name, "content-length") or
@@ -857,7 +849,29 @@ pub const Server = linear struct {
         comptime routes: R,
         stops: &mut InboxReceiver(Signal),
     ) void {
-        let stopping = Atomic(bool).init(false)
+        self.run_with_task(state, routes, stops, NoTask(S).run)
+    }
+
+    /// As `run`, with `task(state, stop)` on a fiber of its own beside the connections: a notifier, a cache
+    /// refresher, a periodic job.  `stop.sleep(d)` is false (at once) when the server stops; `run` waits for the
+    /// task to return before it does.
+    pub fn run_with_task(
+        self: &mut Self,
+        comptime S: type,
+        state: &S,
+        comptime R: type,
+        comptime routes: R,
+        stops: &mut InboxReceiver(Signal),
+        comptime F: type,
+        task: F,
+    ) void {
+        // Never sent on: sealing it is the broadcast that wakes every waiting connection and the task.
+        var stop_all = Channel(u8).unbounded(self.alloc)
+        let stop = stop_all.consumer()
+        let background = fiber.spawn(CONN_STACK, fn |task, state, stop| () {
+            var t = task
+            t(state, Stop { c: stop })
+        })
         var conns = List(JoinHandle(void)).init(self.alloc)
         let opts = self.options
         let alloc = self.alloc
@@ -869,8 +883,8 @@ pub const Server = linear struct {
                         Err(_) => continue,
                     }
                     reap(&mut conns)
-                    let serve = fn |state, accepted, &stopping, &opts, alloc| () {
-                        serve_conn(S, state, R, routes, accepted, &stopping, &opts, alloc)
+                    let serve = fn |state, accepted, stop, &opts, alloc| () {
+                        serve_conn(S, state, R, routes, accepted, &stop, &opts, alloc)
                     }
                     // (bound first: matching on the call directly trips the generic linear pre-check; lane charmc-comptime-fn-diags)
                     let spawned = fiber.spawn(CONN_STACK, serve)
@@ -884,10 +898,18 @@ pub const Server = linear struct {
                 _ => break,
             }
         }
-        stopping.store(true, Ordering.Release)
+        stop_all.seal()
+        match background {
+            Ok(h) => h.join(),
+            Err((_, f)) => {
+                // no fiber to spare: the task runs here, and sees the stop at once
+                var g = f
+                g()
+            },
+        }
         let rest = for h in conns.drain() { h.join() }
         rest.free_empty()
-        let _ = stopping.into_inner()
+        stop_all.deinit()
     }
 
     pub fn close(self: Self) void {
@@ -895,6 +917,30 @@ pub const Server = linear struct {
         listener.close()
     }
 }
+
+/// What a background task (`Server.run_with_task`, `http.serve_with_task`) sees of the server's shutdown.
+pub const Stop = struct {
+    c: Consumer(u8),
+
+    /// Waits `d`; false (at once, not after `d`) when the server is stopping: `while stop.sleep(d) { .. }`.
+    pub fn sleep(self: &Self, d: Duration) bool { self.c.recv_timeout(d) is Err(RecvError.Timeout) }
+
+    /// Whether the server is stopping.
+    pub fn stopping(self: &Self) bool { stopped(&self.c) }
+
+    /// Waits until the server stops.
+    pub fn wait(self: &Self) void { let _ = self.c.recv() }
+}
+
+/// The task of a server without one (`NoTask(S).run`).
+pub fn NoTask(comptime S: type) type {
+    return struct {
+        pub fn run(state: &S, stop: Stop) void {}
+    }
+}
+
+// Whether the server's stop channel is sealed.
+fn stopped(stop: &Consumer(u8)) bool { stop.try_recv() is Err(RecvError.Closed) }
 
 // Joins the connections that have ended.
 fn reap(conns: &mut List(JoinHandle(void))) void {
@@ -929,7 +975,7 @@ fn serve_conn(
     comptime R: type,
     comptime routes: R,
     c: Conn,
-    stopping: &Atomic(bool),
+    stop: &Consumer(u8),
     opts: &Options,
     alloc: Allocator,
 ) void {
@@ -941,7 +987,7 @@ fn serve_conn(
     var decoded = List(u8).init(alloc)
     defer decoded.deinit()
     loop {
-        if buf.len() == 0 and not wait_request(&mut conn, stopping, opts) { return }
+        if buf.len() == 0 and not wait_request(&mut conn, stop, opts) { return }
         let got = read_request(&mut conn, &mut buf, &mut decoded, &opts.limits)
         let (head_len, used) = match got {
             Got.Request(h, u) => (h, u),
@@ -961,7 +1007,7 @@ fn serve_conn(
             &decoded,
             head_len,
             used,
-            stopping,
+            stop,
             &opts.limits,
             alloc,
         )
@@ -981,7 +1027,7 @@ fn exchange(
     decoded: &List(u8),
     head_len: usize,
     used: usize,
-    stopping: &Atomic(bool),
+    stop: &Consumer(u8),
     lim: &Limits,
     alloc: Allocator,
 ) bool {
@@ -1002,7 +1048,7 @@ fn exchange(
         Some(q) => target.slice(q +% 1, target.len) ?? "",
         None => "",
     }
-    let keep_alive = head.keep_alive and not stopping.load(Ordering.Acquire)
+    let keep_alive = head.keep_alive and not stopped(stop)
     let head_only = head.method == "HEAD"
     var req = Request {
         head: head,
@@ -1033,21 +1079,11 @@ fn exchange(
 }
 
 // Waits for the first byte of the next request: false when the connection should close instead (the idle
-// timeout, a shutdown, an error, the client closed).
-fn wait_request(conn: &mut Conn, stopping: &Atomic(bool), opts: &Options) bool {
-    let tick = Duration.from_millis(SHUTDOWN_TICK_MS)
-    let ticks = opts.idle_timeout.as_millis() / SHUTDOWN_TICK_MS
-    var waited: u64 = 0
-    loop {
-        if stopping.load(Ordering.Acquire) { return false }
-        match fiber.wait_readable_timeout(Conn, conn, tick) {
-            Ok(_) => return true,
-            Err(IoError.WouldBlock) => {
-                waited +%= 1
-                if waited > ticks { return false }
-            },
-            Err(_) => return false,
-        }
+// timeout, a shutdown, an error, the client closed).  The shutdown wakes it at once (the stop channel is sealed).
+fn wait_request(conn: &mut Conn, stop: &Consumer(u8), opts: &Options) bool {
+    match fiber.select_consumer(Conn, conn, u8, stop, Some(opts.idle_timeout)) {
+        Ok(.Readable) => true,
+        _ => false,  // `Closed`: a shutdown; `WouldBlock`: the idle timeout
     }
 }
 
@@ -1055,16 +1091,26 @@ fn wait_request(conn: &mut Conn, stopping: &Atomic(bool), opts: &Options) bool {
 fn read_request(conn: &mut Conn, buf: &mut List(u8), decoded: &mut List(u8), lim: &Limits) Got {
     // the head
     var fresh = true  // `buf` changed since the last parse: parse at once (pipelined bytes may hold a whole head)
+    // The longest head under the limits: past it with no end in sight the parse is forced, and rejects.
+    let head_max = lim.request_line +% lim.header_bytes +% 4
     let (head_len, kind, expect) = loop {
         if fresh {
             match parse.parse_head(buf.as_slice(), lim) {
-                Parsed.Done(h) => break (h.len, h.body, expects_continue(&h)),
+                Parsed.Done(h) => {
+                    let Some(expect) = expectation(&h) else {
+                        return Got.Reject(STATUS_EXPECTATION_FAILED)
+                    }
+                    break (h.len, h.body, expect)
+                },
                 Parsed.Reject(code) => return Got.Reject(code),
-                Parsed.Incomplete => {},
+                Parsed.Incomplete => {
+                    if buf.len() > head_max { return Got.Reject(parse.STATUS_HEADERS_TOO_LARGE) }
+                },
             }
         }
         match read_more(conn, buf) {
-            Some(new_bytes) => { fresh = new_bytes },
+            // a read with no line end cannot finish a head: parse again only once one comes, or past the limit
+            Some(new_bytes) => { fresh = new_bytes or buf.len() > head_max },
             None => return Got.Gone,
         }
     }
@@ -1101,9 +1147,15 @@ fn read_request(conn: &mut Conn, buf: &mut List(u8), decoded: &mut List(u8), lim
     }
 }
 
-fn expects_continue(h: &Head) bool {
-    if h.header("expect") is Some(v) { parse.eq_ignore_case(v, "100-continue") } else { false }
+// Whether the client waits for `100 Continue` before its body; None: an expectation the server cannot meet (417).
+// An HTTP/1.0 client's `Expect` is ignored (RFC 9110 10.1.1).
+fn expectation(h: &Head) ?bool {
+    if h.minor == 0 { return Some(false) }
+    let Some(v) = h.header("expect") else { return Some(false) }
+    if parse.eq_ignore_case(v, "100-continue") { Some(true) } else { None }
 }
+
+const STATUS_EXPECTATION_FAILED: u16 = 417
 
 fn send_continue(conn: &mut Conn) bool { conn.write_all("HTTP/1.1 100 Continue\r\n\r\n").is_ok() }
 

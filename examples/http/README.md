@@ -12,7 +12,7 @@ cd examples/http && charmc test         # every limit at max and max + 1, malfor
 
 | piece | file | what |
 | --- | --- | --- |
-| `parse_head`, `parse_chunked` | `src/http/parse.charmi` | incremental, allocation-free parsing: `Incomplete` / `Done` / `Reject(status)`; strings are views of the buffer; the headers are a fixed array |
+| `parse_head`, `ChunkScan` | `std.http.parse` | incremental, allocation-free parsing: `Incomplete` / `Done` / `Reject(status)`; strings are views of the buffer; the headers are a fixed array |
 | limits | `Limits` | request line 414, header count and header bytes 431, body 413 (from the header alone for `Content-Length`; per chunk for chunked), 400 for malformed text; a line that outgrows its limit is rejected before its end arrives |
 | `Session` | `src/http/session.charmi` | one connection as bytes in (`feed`), requests answered (`process`), bytes out (`output`): the same code runs in-memory and over a socket, like std.pipe's `Stack` |
 | keep-alive, pipelining | `Session.process` | HTTP/1.1 stays open, `Connection: close` and HTTP/1.0 close; many requests in one read are answered in order |

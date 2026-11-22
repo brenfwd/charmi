@@ -72,6 +72,11 @@ pub const FetchError = enum {
 }
 
 /// A whole response.
+// No limit on the body when a stored head is parsed again.
+const BODY_UNCHECKED: usize = 18446744073709551615
+// The most interim (1xx) responses before the final one: a server sending them forever is cut off.
+const MAX_INTERIM: usize = 8
+
 pub const ClientResponse = linear struct {
     /// The status (`200`).
     pub status: u16,
@@ -80,7 +85,8 @@ pub const ClientResponse = linear struct {
 
     /// The value of the first header field called `name` (any case).
     pub fn header(self: &Self, name: []u8) ?[]u8 {
-        let lim = Limits.standard()
+        var lim = Limits.standard()
+        lim.body = BODY_UNCHECKED  // the head was checked against `Fetch.body_limit` already
         match parse.parse_response_head(self.head.as_slice(), &lim, false) {
             Parsed.Done(h) => h.header(name),
             _ => None,
@@ -96,6 +102,13 @@ pub const ClientResponse = linear struct {
     /// The body decoded as JSON into a `T` (strings and lists from `alloc`).
     pub fn json(self: &Self, comptime T: type, alloc: Allocator) !T {
         json.decode_text(T, alloc, self.data.as_slice())
+    }
+
+    /// The body itself, without a copy (the head is freed).
+    pub fn into_body(self: Self) List(u8) {
+        let ClientResponse { status, head, data } = self
+        head.deinit()
+        data
     }
 
     pub fn deinit(self: Self) void {
@@ -232,19 +245,10 @@ fn parse_port(text: []u8) ?u16 {
 // ---- the exchange --------------------------------------------------------------------------------------------
 
 fn valid_request(req: &Fetch) bool {
-    if req.method.len == 0 { return false }
-    for c in req.method {
-        if c <= 0x20 or c >= 0x7f { return false }
-    }
+    if not parse.all_tchar(req.method) { return false }
     for h in req.headers {
         let (name, value) = h
-        if name.len == 0 { return false }
-        for c in name {
-            if c <= 0x20 or c >= 0x7f or c == b':' { return false }
-        }
-        for c in value {
-            if c == b'\r' or c == b'\n' or c == 0 { return false }
-        }
+        if not parse.valid_field(name, value) { return false }
     }
     true
 }
@@ -305,6 +309,7 @@ fn round_trip(
 fn render_request(out: &mut List(u8), u: &Url, req: &Fetch) mem.AllocError!void {
     out.extend_from_slice(req.method)?
     out.push(b' ')?
+    if u.target.len > 0 and *(u.target.get(0) ?? return Ok()) == b'?' { out.push(b'/')? }  // `http://h?q`
     out.extend_from_slice(u.target)?
     out.extend_from_slice(" HTTP/1.1\r\nHost: ")?
     out.extend_from_slice(u.authority)?
@@ -363,11 +368,14 @@ fn read_response(
     let head_request = req.method == "HEAD"
     var buf = List(u8).init(alloc)
     defer buf.deinit()
-    // the head, skipping interim (1xx) responses
+    // the head, skipping interim (1xx) responses, at most MAX_INTERIM of them
+    var interim: usize = 0
     let (status, head_len, kind) = loop {
         match parse.parse_response_head(buf.as_slice(), &lim, head_request) {
             Parsed.Done(h) => {
                 if h.status >= 200 { break (h.status, h.len, h.body) }
+                interim +%= 1
+                if interim > MAX_INTERIM { return Err(FetchError.BadResponse) }
                 let n = h.len
                 parse.drop_front(&mut buf, n)
                 continue

@@ -734,6 +734,7 @@ unsafe fn wake_io_fiber(st: *mut State, f_addr: usize) void {
         } else if (*wf).wait == WAIT_SELECT {
             (*wf).woke_io = true
             waiters_remove(st, wf)
+            timer_remove(st, wf)
             enqueue(st, wf)
         }
     }
@@ -1103,6 +1104,7 @@ unsafe fn drive(st: *mut State, until: usize) void {
                             timer_remove(st, wf)
                             enqueue(st, wf)
                         } else if (*wf).wait == WAIT_SELECT {
+                            timer_remove(st, wf)
                             enqueue(st, wf)
                         }
                     }
@@ -1857,15 +1859,52 @@ pub fn Selected(comptime T: type) type {
 /// there is nothing to park on: it looks at both once and returns
 /// `Err(WouldBlock)` when neither is ready.  No timeout: a deadline is a
 /// message from a fiber that `sleep`s (tests/run/fiber_select.charmi shows
-/// a whole program).  The `select` statement (slices 3-4 of the channels
-/// design) replaces it.
+/// a whole program), or `select_timeout`.  The `select` statement (slices
+/// 3-4 of the channels design) replaces it.
 pub fn select(
     comptime S: Source,
     src: &S,
     comptime T: type,
     rx: &mut sync.Receiver(T),
 ) IoError!Selected(T) {
-    let Some(ch) = rx.source() else { return Ok(Selected(T).Closed) }
+    select_on(S, src, T, rx.source(), None)
+}
+
+/// As `select`, waiting at most `t`: `Err(WouldBlock)` when neither the
+/// inbox nor `src` is ready by then.
+pub fn select_timeout(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut sync.Receiver(T),
+    t: Duration,
+) IoError!Selected(T) {
+    select_on(S, src, T, rx.source(), Some(t))
+}
+
+/// As `select_timeout` (no timeout when `t` is None), on a `Consumer` view:
+/// any number of fibers can wait on one channel this way, and sealing it
+/// wakes every one of them with `Closed`, a broadcast stop (std.http's
+/// shutdown).  A value goes to one of them.
+pub fn select_consumer(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    c: &sync.Consumer(T),
+    t: ?Duration,
+) IoError!Selected(T) {
+    select_on(S, src, T, c.source(), t)
+}
+
+// `select` on the channel `chan` (None: a closed view), until the timeout `t`.
+fn select_on(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    chan: ?&sync.Channel(T),
+    t: ?Duration,
+) IoError!Selected(T) {
+    let Some(ch) = chan else { return Ok(Selected(T).Closed) }
     var w = sync.Waiter.here()
     if take_selected(T, ch, &mut w) is Some(got) {
         return Ok(got)
@@ -1884,11 +1923,11 @@ pub fn select(
             ch.delist(&mut w)
             return Err(e)
         }
-        let got = park_selected(T, ch, &mut w, st, f)
+        let got = park_selected(T, ch, &mut w, st, f, deadline_of(t))
         // The descriptor was registered here, so this cannot fail while it
         // is open; a value already taken is not dropped for its error.
         let _ = io_unregister(st, fd.fd, Interest.READABLE, f)
-        Ok(got)
+        got.ok_or(IoError.WouldBlock)
     }
 }
 
@@ -1903,31 +1942,46 @@ fn take_selected(comptime T: type, ch: &sync.Channel(T), w: &mut sync.Waiter) ?S
 }
 
 // Parks the fiber `f` until its channel has a value (looked at again after
-// each wake-up) or its registered descriptor is readable.
+// each wake-up), its registered descriptor is readable, or the deadline
+// passes (None then).
 // SAFETY: `f` is the running fiber of `st`, registered on its poller with
-// `f` as the token; `w` is listed on `ch`
+// `f` as the token; its timer slot was reserved at its spawn; `w` is listed
+// on `ch`
 unsafe fn park_selected(
     comptime T: type,
     ch: &sync.Channel(T),
     w: &mut sync.Waiter,
     st: *mut State,
     f: *mut Fiber,
-) Selected(T) {
+    deadline: ?u64,
+) ?Selected(T) {
     // SAFETY: the caller's guarantee.
     unsafe {
         loop {
             (*f).woke_io = false
+            (*f).timed_out = false
             (*f).wait = WAIT_SELECT
             waiters_add(st, f)
+            if deadline is Some(at) {
+                (*f).deadline = at
+                timer_add(st, f)
+            }
             park(st, f)
             waiters_remove(st, f)
+            timer_remove(st, f)
             ch.delist(w)
             if (*f).woke_io {
                 (*f).woke_io = false
-                return Selected(T).Readable
+                return Some(Selected(T).Readable)
             }
             if take_selected(T, ch, w) is Some(got) {
-                return got
+                return Some(got)
+            }
+            if (*f).timed_out {
+                // `take_selected` listed `w` again: nothing waits on it now.
+                ch.delist(w)
+                (*f).timed_out = false
+                return None
             }
         }
     }

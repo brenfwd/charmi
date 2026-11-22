@@ -1,0 +1,124 @@
+// `fiber.select_timeout` and `fiber.select_consumer`: a select with a deadline returns `WouldBlock` when
+// neither its socket nor its inbox is ready by then (on a manual clock, which jumps to the deadline once every
+// fiber waits: no wall clock), and sealing one channel wakes every fiber selecting on a `Consumer` view of it
+// (std.http's broadcast shutdown).  A value sent before the deadline still wins.
+// expect-output:
+// timeout: WouldBlock after 50 ms
+// value: 7 before the deadline
+// sealed: 2 woken, Closed
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.fiber.Selected
+import std.io
+import std.io.IoError
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Consumer
+import std.time
+import std.time.Duration
+
+// A listener nobody connects to: a source that never becomes readable.
+fn quiet(env: &Env) !Listener { Listener.bind(env.net(), "127.0.0.1:0") }
+
+// What a select came to (a fiber's result holds no reference, so the outcome, not its name).
+const Outcome = enum { Message, Readable, Closed, WouldBlock, Failed, Mixed }
+
+fn outcome(r: IoError!Selected(u32)) Outcome {
+    match r {
+        Ok(.Message(_)) => .Message,
+        Ok(.Readable) => .Readable,
+        Ok(.Closed) => .Closed,
+        Err(IoError.WouldBlock) => .WouldBlock,
+        Err(_) => .Failed,
+    }
+}
+
+fn name(o: Outcome) []u8 {
+    match o {
+        .Message => "Message",
+        .Readable => "Readable",
+        .Closed => "Closed",
+        .WouldBlock => "WouldBlock",
+        .Failed => "error",
+        .Mixed => "mixed",
+    }
+}
+
+// Waits on `c` (and a quiet listener) until the channel is sealed; counts the wake-up in `woken`.
+fn wait_sealed(env: &Env, c: Consumer(u32), woken: &Atomic(u32)) Outcome {
+    var l = match quiet(env) {
+        Ok(l) => l,
+        Err(_) => return .Failed,
+    }
+    let got = outcome(fiber.select_consumer(Listener, &l, u32, &c, None))
+    l.close()
+    let _ = woken.fetch_add(1, .Relaxed)
+    got
+}
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let s = Scheduler.init(env.allocator(), &clock)?
+    defer s.close()
+    var l = quiet(env)?
+    defer l.close()
+
+    // nothing arrives: the deadline
+    var ib = Inbox(u32).init(env.allocator(), 4)?
+    defer ib.deinit()
+    var rx = ib.receiver() ?? return Err(error.NoReceiver)
+    defer rx.close()
+    let start = clock.now()
+    let h = s.spawn_or_defer(65536, fn |&mut l, &mut rx| () Outcome {
+        outcome(fiber.select_timeout(Listener, &l, u32, &mut rx, Duration.from_millis(50)))
+    })
+    let timed_out = h.join()
+    let waited = clock.now().saturating_since(start).as_millis()
+    w.print("timeout: {} after {} ms\n", name(timed_out), waited)?
+
+    // a value before the deadline
+    let tx = ib.sender()
+    let got = s.spawn_or_defer(65536, fn |&mut l, &mut rx| () u32 {
+        match fiber.select_timeout(Listener, &l, u32, &mut rx, Duration.from_secs(60)) {
+            Ok(.Message(v)) => v,
+            _ => 0,
+        }
+    })
+    let sender = s.spawn_or_defer(65536, fn |tx| () void { let _ = tx.try_send(7) })
+    sender.join()
+    w.print("value: {} before the deadline\n", got.join())?
+
+    // a broadcast: two fibers on one channel, woken by one seal
+    var stop = Channel(u32).unbounded(env.allocator())
+    defer stop.deinit()
+    let woken = Atomic(u32).init(0)
+    defer woken.deinit()
+    let c1 = stop.consumer()
+    let c2 = stop.consumer()
+    let a = s.spawn_or_defer(65536, fn |env, c1, &woken| () Outcome {
+        wait_sealed(env, c1, &woken)
+    })
+    let b = s.spawn_or_defer(65536, fn |env, c2, &woken| () Outcome {
+        wait_sealed(env, c2, &woken)
+    })
+    let sealer = s.spawn_or_defer(65536, fn |&stop| () void {
+        fiber.yield_now()  // the waiters park first
+        stop.seal()
+    })
+    sealer.join()
+    let first = a.join()
+    let second = b.join()
+    let both = if first == second { first } else { Outcome.Mixed }
+    w.print("sealed: {} woken, {}\n", woken.load(.Relaxed), name(both))?
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, &mut out)
+    env.finish()
+    r
+}
