@@ -86,6 +86,8 @@ RULES = {r.name: r for r in (
 )}
 
 FN = re.compile(r"^(?P<indent> *)(?P<pub>pub )?(?:(?:mut|unsafe|extern|inline|comptime) )*fn (?P<name>[A-Za-z_]\w*)")
+# The bare `struct {` (`@send(..) linear struct {`, `enum {`) ending a generic type's body, needless-return's form
+GENERIC_BODY = re.compile(r"^ *(?:@\w+\([^)]*\) )*(?:linear |extern |packed )*(?:struct|enum|union)\b")
 TYPE_START = re.compile(r"^(?P<indent> *)(?P<pub>pub )?const (?P<name>[A-Z]\w*)\s*(?::[^=]*)?=")
 TYPE_KIND = re.compile(r"\b(?P<kind>struct|enum|union)\s*(?:\([^)]*\))?\s*$")  # `enum(u8)`, `union(enum)`
 
@@ -608,7 +610,8 @@ def enclosing_type(lines: list[str], i: int) -> str:
             return t.name
         if (m := FN.match(lines[start])) and re.search(r"\)\s*type\s*\{", lines[start]):  # a generic type
             return m.group("name")
-        if not lines[start].strip().startswith("return "):  # `return struct {` of a generic type: go on up
+        # `return struct {` of a generic type, or the bare `struct {` ending its body: go on up
+        if not lines[start].strip().startswith("return ") and not GENERIC_BODY.match(lines[start]):
             return ""
         indent = this
         j = start - 1

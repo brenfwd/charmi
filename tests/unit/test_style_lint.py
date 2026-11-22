@@ -81,6 +81,12 @@ class CheckedHereTests(unittest.TestCase):
                "        pub fn len(self: &Self) usize { self.n }\n    }\n}\n")
         self.assertIn(("a1-len-is-empty", "Box"), rules_of(STD, src))
 
+    def test_a_generic_type_without_return_owns_its_methods(self) -> None:
+        # needless-return's form: the body ends in the bare type expression
+        src = ("pub fn Box(comptime T: type) type {\n    @send(true) linear struct {\n        n: usize,\n\n"
+               "        pub fn len(self: &Self) usize { self.n }\n    }\n}\n")
+        self.assertIn(("a1-len-is-empty", "Box"), rules_of(STD, src))
+
     def test_test_code_may_use_sample_names_and_literal_indices(self) -> None:
         src = 'test "t" {\n    let a1 = [1, 2, 3]\n    a1[2]\n}\n'
         self.assertEqual(rules_of(STD, src), [])

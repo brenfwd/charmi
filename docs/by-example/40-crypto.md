@@ -59,7 +59,7 @@ pub fn main(env: Env) !void {
     out.println("ciphertext differs: {}", not ct.eq(sealed.as_slice(), message))?
 
     defer var flipped = List(u8).from_slice(env.allocator(), &sealed)?
-    if flipped.as_mut_slice().get_mut(0) is Some(first) { *first = *first ^ 1 }  // a flipped bit
+    if flipped.as_mut_slice().get_mut(0) is Some(first) { *first ^= 1 }  // a flipped bit
     match opener.open(&gcm, header, &mut flipped) {
         Ok(_) => out.println("tampering went unnoticed")?,
         Err(CryptoError.BadTag) => out.println("tampering detected")?,

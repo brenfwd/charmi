@@ -10,7 +10,7 @@
 //
 // The connection is a `fiber.Conn`, so a fetch made on a fiber (a server's handler) parks that fiber only, and one
 // made off the fibers blocks.  `https` runs TLS 1.2 or 1.3 through std.crypto.tls (aws-lc): system roots, SNI and
-// the host name checked; `Client.with_tls` takes another configuration (private roots, a client certificate).  The
+// the host name checked; `Client.init_tls` takes another configuration (private roots, a client certificate).  The
 // request goes out with `Host`, `Content-Length` and `Connection: close` (no pooling, no redirects in this slice);
 // the response is read whole, under `Fetch.limits`.
 
@@ -56,7 +56,7 @@ pub const Fetch = struct {
 /// Why a fetch failed.
 pub const FetchError = enum {
     /// Not `http://host[:port]/path` or `https://...`, or a header with a CR, LF or a bad name.
-    BadRequest,
+    InvalidRequest,
     /// The host name did not resolve.
     Resolve,
     /// Connecting, sending or receiving failed (a timeout is `Io(WouldBlock)`).
@@ -66,7 +66,7 @@ pub const FetchError = enum {
     /// The TLS configuration could not be built.
     Crypto(CryptoError),
     /// The server's response broke HTTP/1.1, or it closed before the response was whole.
-    BadResponse,
+    InvalidResponse,
     /// The response was over `Fetch.body_limit` or its head over the limits.
     TooLarge,
 }
@@ -129,7 +129,7 @@ pub const Client = linear struct {
     }
 
     /// A client with this TLS configuration (other roots, a client certificate, ALPN).
-    pub fn with_tls(env: &Env, cfg: ClientConfig) Client { Client { env: env, tls: cfg } }
+    pub fn init_tls(env: &Env, cfg: ClientConfig) Client { Client { env: env, tls: cfg } }
 
     /// Sends one request to `url` and reads the whole response.
     pub fn fetch(self: &Self, url: []u8, req: Fetch) FetchError!ClientResponse {
@@ -155,8 +155,8 @@ fn default_tls(alloc: Allocator) FetchError!ClientConfig {
 }
 
 fn fetch_on(env: &Env, tls: &ClientConfig, url: []u8, req: Fetch) FetchError!ClientResponse {
-    let u = parse_url(url) ?? return Err(FetchError.BadRequest)
-    if not valid_request(&req) { return Err(FetchError.BadRequest) }
+    let u = parse_url(url) ?? return Err(FetchError.InvalidRequest)
+    if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
     var conn = connect(env, &u, req.timeout)?
     conn.set_timeout(Some(req.timeout))
@@ -375,7 +375,7 @@ fn read_response(
             Parsed.Done(h) => {
                 if h.status >= 200 { break (h.status, h.len, h.body) }
                 interim +%= 1
-                if interim > MAX_INTERIM { return Err(FetchError.BadResponse) }
+                if interim > MAX_INTERIM { return Err(FetchError.InvalidResponse) }
                 let n = h.len
                 parse.drop_front(&mut buf, n)
                 continue
@@ -385,14 +385,14 @@ fn read_response(
                     if code == parse.STATUS_BODY_TOO_LARGE {
                         FetchError.TooLarge
                     } else {
-                        FetchError.BadResponse
+                        FetchError.InvalidResponse
                     },
                 )
             },
             Parsed.Incomplete => {},
         }
         if buf.len() > lim.request_line +% lim.header_bytes +% 4 { return Err(FetchError.TooLarge) }
-        if not read_into(T, t, &mut buf)? { return Err(FetchError.BadResponse) }
+        if not read_into(T, t, &mut buf)? { return Err(FetchError.InvalidResponse) }
     }
     var head = List(u8).init(alloc)
     var data = List(u8).init(alloc)
@@ -424,7 +424,7 @@ fn read_body(
         BodyKind.None => Ok(),
         BodyKind.Length(n) => {
             while buf.len() < head_len +% n {
-                if not read_into(T, t, buf)? { return Err(FetchError.BadResponse) }
+                if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
             }
             push_all(data, buf.as_slice().slice(head_len, head_len +% n) ?? "")
         },
@@ -435,7 +435,7 @@ fn read_body(
             push_all(data, buf.as_slice().slice(head_len, buf.len()) ?? "")
         },
         BodyKind.Chunked => {
-            var scan = ChunkScan.new()
+            var scan = ChunkScan.init()
             loop {
                 let body = buf.as_slice().slice(head_len, buf.len()) ?? ""
                 match scan.scan(body, lim) {
@@ -449,13 +449,13 @@ fn read_body(
                             if code == parse.STATUS_BODY_TOO_LARGE {
                                 FetchError.TooLarge
                             } else {
-                                FetchError.BadResponse
+                                FetchError.InvalidResponse
                             },
                         )
                     },
                     Chunked.Incomplete => {},
                 }
-                if not read_into(T, t, buf)? { return Err(FetchError.BadResponse) }
+                if not read_into(T, t, buf)? { return Err(FetchError.InvalidResponse) }
             }
         },
     }
