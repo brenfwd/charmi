@@ -381,8 +381,14 @@ def probe_words(head: bool) -> list[str]:
 
 def charmc_words(words: list[str], mode: str) -> list[str]:
     """charmc's flags for the linker arguments `words`: on Linux a `static` link is charmc's own `--static` link over
-    LLVM-libc (the entry's archives need LLVM-libc, not the host libc)."""
-    flags = ["--static"] if mode == "static" and sys.platform.startswith("linux") else []
+    LLVM-libc (the entry's archives need LLVM-libc, not the host libc), named with `--llvm-libc`: the pinned entry
+    the static LLVM was built against, which the linking charmc (an older one, with its own choice) may not pick."""
+    flags: list[str] = []
+    if mode == "static" and sys.platform.startswith("linux"):
+        flags = ["--static"]
+        libc_dir, _ = tools_import("staticlink").find_libc(host_arch(), None)
+        if libc_dir != "":
+            flags += ["--llvm-libc", libc_dir]
     return flags + ["--link-arg=" + w for w in words]
 
 

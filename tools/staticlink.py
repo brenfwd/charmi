@@ -9,9 +9,10 @@ directory ("LLVM-libc install") holds::
     lib/libclang_rt.builtins-<arch>.a   include/   VERSION   COMPLETE
 
 and is made by ``tools/llvm_libc_build.py`` into the cache entry
-``<cache>/<llvm-version>-<arch>-<recipe-hash>/``.  ``find_libc`` takes the
-complete entry of the architecture the most vendored dependencies were built
-against (the newest on a tie) when no directory is named.
+``<cache>/<llvm-version>-<arch>-<recipe-hash>/``.  When no directory is named,
+``find_libc`` takes the entry of the pinned LLVM (third_party/deps.toml's ``[llvm]``) and the
+current recipe (``pinned_libc_name``), never merely the newest one: the cache is shared by
+checkouts pinning other LLVM commits.
 
 An aws-lc entry holds ``lib/libcrypto.a`` and ``include/openssl/`` and is made by
 ``tools/awslc_build.py`` into ``<cache>/awslc-<version>-<arch>-<recipe-hash>/``;
@@ -32,6 +33,8 @@ import re
 import itertools
 import shlex
 import struct
+import sys
+import functools
 from typing import NamedTuple
 
 # The files a libc directory must hold (relative paths).
@@ -133,7 +136,8 @@ def cache_entries(arch: str) -> list[str]:
 def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
     """The LLVM-libc directory for ``arch`` and "", or "" and why none:
     ``explicit`` (``--llvm-libc``, ``[build] llvm-libc``), else
-    ``$CHARMI_LLVM_LIBC``, else the cache entry ``most_vendored`` picks."""
+    ``$CHARMI_LLVM_LIBC``, else the pinned cache entry (``pinned_libc_name``); when this host cannot
+    compute the recipe (no zig), the entry ``most_vendored`` picks among those of the pinned LLVM commit."""
     if explicit is not None and explicit != "":
         why = check_dir(explicit, arch)
         if why != "":
@@ -145,10 +149,52 @@ def find_libc(arch: str, explicit: str | None) -> tuple[str, str]:
         if why != "":
             return "", "`$" + LIBC_ENV + "`: " + why
         return env, ""
-    got = cache_entries(arch)
+    pinned = pinned_libc_name(arch)
+    if pinned != "":
+        d = os.path.join(cache_root(), pinned)
+        if os.path.isfile(os.path.join(d, "COMPLETE")) and check_dir(d, arch) == "":
+            return d, ""
+        return "", missing_libc(pinned, arch)
+    label = pinned_llvm_label()
+    got = [d for d in cache_entries(arch) if label == "" or os.path.basename(d).startswith(label + "-" + arch + "-")]
     if len(got) > 0:
         return most_vendored(arch, got), ""
-    return "", "no complete entry for `" + arch + "` in `" + cache_root() + "`"
+    return "", "no complete entry of LLVM `" + (label or "?") + "` for `" + arch + "` in `" + cache_root() + "`"
+
+
+def missing_libc(name: str, arch: str) -> str:
+    """Why there is no LLVM-libc: the pinned entry ``name`` is not built, and the command that builds it."""
+    return (f"the LLVM-libc entry `{name}` of the pinned LLVM (third_party/deps.toml [llvm]) is not built in "
+            f"`{cache_root()}`: run `./x run -- uv run --group libcbuild python tools/deps.py build llvm-libc --arch {arch}` (about 10 minutes)")
+
+
+def pinned_llvm_label() -> str:
+    """``<version>-<commit[:12]>`` of third_party/deps.toml's ``[llvm]`` pin (the LLVM-libc entries' name prefix,
+    tools/llvm_libc_build.py's ``LLVM_LABEL``); "" outside a checkout."""
+    try:
+        import tomllib
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party",
+                               "deps.toml"), "rb") as f:
+            pin = tomllib.load(f)["llvm"]
+        return str(pin["version"]) + "-" + str(pin["commit"])[:12]
+    except (OSError, KeyError, ImportError, ValueError):
+        return ""
+
+
+@functools.lru_cache(maxsize=None)
+def pinned_libc_name(arch: str) -> str:
+    """The name of the LLVM-libc cache entry this checkout's pin and recipe give for ``arch``
+    (tools/llvm_libc_build.py's ``entry_name``), or "" when this host cannot compute the recipe: no zig (whose
+    kernel headers the recipe names), or no tools/ beside this module.  Imported on demand, so this module still
+    imports only the standard library."""
+    tools = os.path.dirname(os.path.abspath(__file__))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    try:
+        import llvm_libc_build
+        return str(llvm_libc_build.entry_name(arch))
+    except (ImportError, OSError, SystemExit, ValueError, KeyError):
+        return ""
 
 
 def most_vendored(arch: str, libcs: list[str]) -> str:
