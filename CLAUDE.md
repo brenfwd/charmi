@@ -46,9 +46,10 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **One lookup call per task.**  Name what you need first, then one call:
   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
   smallest-tier search agent that returns `file:line` conclusions.
-- **Small and short.**  Stay under ~200k tokens of context.  One landable unit, 2 hours, about 100 turns.  Past ~150
-  tool calls, or once the conversation has been summarized: commit, push, write `scratch/STATE.md`, report, end.  A
-  gate failure goes to a fresh agent with the failure and STATE.md.
+- **Small and short.**  Context budget: ~700k tokens (Sonnet), ~600k (Opus), ~300k (Fable; never used unless the
+  user explicitly allows it for a task).  One landable unit, 2 hours, about 100 turns.  At the budget, or once the
+  conversation has been summarized: finish any build/test already started, then queue (only if verified) or write
+  `scratch/STATE.md` and hand off, report, end; never queue untested work.  A gate failure goes to a fresh agent with the failure and STATE.md.
 - **Reports**: 25 lines at most, per-checklist-item status with evidence; name log files, do not paste them.
 - **Hooks (Claude Code)** refuse shell edits of repository files (`sed -i`, inline python) and foreground waits,
   and give one line of advice after three lookups in a row.  `# x-ok: <reason>` / `# wait-ok: <reason>` in the
