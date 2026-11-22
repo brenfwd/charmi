@@ -1,0 +1,631 @@
+// seal: the syscall policy of `env.seal()` and `charmc build --seal-report`
+// (decision sealed-binaries).  A Charmi program is fully static and reaches
+// the operating system only through `extern "c"` functions, so the call
+// graph's reachable C functions (`callgraph`, P006) bound the system calls
+// it can make.  Each C function std declares maps to the Linux system calls
+// LLVM-libc's implementation of it makes (`LIBC`); `BASELINE` is what the
+// run time makes without a call in the program (the allocator's pages,
+// futexes, signal returns, exit, a panic's write).  The allowed set is
+// handed to code generation as `charmi_seal_syscalls` (`encode`), which
+// std.sys.seccomp turns into a seccomp-BPF allowlist.
+//
+// First rung: the whole program's reachable set (not only what is reachable
+// after the `seal()` call), syscall numbers only (no Landlock paths, no
+// argument filters).  A reachable C function with no entry here makes a
+// sealing program a D032 error rather than a policy that kills it later.
+
+import callgraph
+import callgraph.CallGraph
+import cir
+import cir.Cir
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str
+import std.testing
+import targets
+
+/// The C function std's `env.seal()` calls for the policy; code generation
+/// defines it (`codegen.seal_policy_fn`).
+pub const POLICY_FN: []u8 = "charmi_seal_syscalls"
+
+/// The most system calls one filter holds: a BPF conditional jump reaches at
+/// most 255 instructions ahead, and every allow test jumps to the end.
+pub const MAX_ALLOWED: usize = 250
+
+/// One Linux system call: its number on x86-64 and on aarch64 (-1: the
+/// architecture has none, e.g. `open` on aarch64).
+const Sys = struct {
+    name: []u8,
+    x86_64: i32,
+    aarch64: i32,
+}
+
+/// The system calls the tables below name, alphabetically (the report's
+/// order).
+const SYSCALLS: [_]Sys = [
+    Sys { name: "accept", x86_64: 43, aarch64: 202 },
+    Sys { name: "accept4", x86_64: 288, aarch64: 242 },
+    Sys { name: "access", x86_64: 21, aarch64: -1 },
+    Sys { name: "bind", x86_64: 49, aarch64: 200 },
+    Sys { name: "brk", x86_64: 12, aarch64: 214 },
+    Sys { name: "clock_getres", x86_64: 229, aarch64: 114 },
+    Sys { name: "clock_gettime", x86_64: 228, aarch64: 113 },
+    Sys { name: "clock_nanosleep", x86_64: 230, aarch64: 115 },
+    Sys { name: "clone", x86_64: 56, aarch64: 220 },
+    Sys { name: "clone3", x86_64: 435, aarch64: 435 },
+    Sys { name: "close", x86_64: 3, aarch64: 57 },
+    Sys { name: "connect", x86_64: 42, aarch64: 203 },
+    Sys { name: "dup", x86_64: 32, aarch64: 23 },
+    Sys { name: "dup2", x86_64: 33, aarch64: -1 },
+    Sys { name: "dup3", x86_64: 292, aarch64: 24 },
+    Sys { name: "epoll_create1", x86_64: 291, aarch64: 20 },
+    Sys { name: "epoll_ctl", x86_64: 233, aarch64: 21 },
+    Sys { name: "epoll_pwait", x86_64: 281, aarch64: 22 },
+    Sys { name: "epoll_pwait2", x86_64: 441, aarch64: 441 },
+    Sys { name: "epoll_wait", x86_64: 232, aarch64: -1 },
+    Sys { name: "eventfd", x86_64: 284, aarch64: -1 },
+    Sys { name: "eventfd2", x86_64: 290, aarch64: 19 },
+    Sys { name: "execve", x86_64: 59, aarch64: 221 },
+    Sys { name: "execveat", x86_64: 322, aarch64: 281 },
+    Sys { name: "exit", x86_64: 60, aarch64: 93 },
+    Sys { name: "exit_group", x86_64: 231, aarch64: 94 },
+    Sys { name: "faccessat", x86_64: 269, aarch64: 48 },
+    Sys { name: "fcntl", x86_64: 72, aarch64: 25 },
+    Sys { name: "fdatasync", x86_64: 75, aarch64: 83 },
+    Sys { name: "flock", x86_64: 73, aarch64: 32 },
+    Sys { name: "fork", x86_64: 57, aarch64: -1 },
+    Sys { name: "fstat", x86_64: 5, aarch64: 80 },
+    Sys { name: "fsync", x86_64: 74, aarch64: 82 },
+    Sys { name: "ftruncate", x86_64: 77, aarch64: 46 },
+    Sys { name: "futex", x86_64: 202, aarch64: 98 },
+    Sys { name: "getcwd", x86_64: 79, aarch64: 17 },
+    Sys { name: "getdents64", x86_64: 217, aarch64: 61 },
+    Sys { name: "geteuid", x86_64: 107, aarch64: 175 },
+    Sys { name: "getpeername", x86_64: 52, aarch64: 205 },
+    Sys { name: "getpid", x86_64: 39, aarch64: 172 },
+    Sys { name: "getrandom", x86_64: 318, aarch64: 278 },
+    Sys { name: "getrlimit", x86_64: 97, aarch64: 163 },
+    Sys { name: "getsockname", x86_64: 51, aarch64: 204 },
+    Sys { name: "getsockopt", x86_64: 55, aarch64: 209 },
+    Sys { name: "gettid", x86_64: 186, aarch64: 178 },
+    Sys { name: "getuid", x86_64: 102, aarch64: 174 },
+    Sys { name: "ioctl", x86_64: 16, aarch64: 29 },
+    Sys { name: "kill", x86_64: 62, aarch64: 129 },
+    Sys { name: "link", x86_64: 86, aarch64: -1 },
+    Sys { name: "linkat", x86_64: 265, aarch64: 37 },
+    Sys { name: "listen", x86_64: 50, aarch64: 201 },
+    Sys { name: "lseek", x86_64: 8, aarch64: 62 },
+    Sys { name: "lstat", x86_64: 6, aarch64: -1 },
+    Sys { name: "madvise", x86_64: 28, aarch64: 233 },
+    Sys { name: "mkdir", x86_64: 83, aarch64: -1 },
+    Sys { name: "mkdirat", x86_64: 258, aarch64: 34 },
+    Sys { name: "mmap", x86_64: 9, aarch64: 222 },
+    Sys { name: "mprotect", x86_64: 10, aarch64: 226 },
+    Sys { name: "mremap", x86_64: 25, aarch64: 216 },
+    Sys { name: "munmap", x86_64: 11, aarch64: 215 },
+    Sys { name: "nanosleep", x86_64: 35, aarch64: 101 },
+    Sys { name: "newfstatat", x86_64: 262, aarch64: 79 },
+    Sys { name: "open", x86_64: 2, aarch64: -1 },
+    Sys { name: "openat", x86_64: 257, aarch64: 56 },
+    Sys { name: "pipe", x86_64: 22, aarch64: -1 },
+    Sys { name: "pipe2", x86_64: 293, aarch64: 59 },
+    Sys { name: "poll", x86_64: 7, aarch64: -1 },
+    Sys { name: "ppoll", x86_64: 271, aarch64: 73 },
+    Sys { name: "prctl", x86_64: 157, aarch64: 167 },
+    Sys { name: "pread64", x86_64: 17, aarch64: 67 },
+    Sys { name: "prlimit64", x86_64: 302, aarch64: 261 },
+    Sys { name: "pwrite64", x86_64: 18, aarch64: 68 },
+    Sys { name: "read", x86_64: 0, aarch64: 63 },
+    Sys { name: "readlink", x86_64: 89, aarch64: -1 },
+    Sys { name: "readlinkat", x86_64: 267, aarch64: 78 },
+    Sys { name: "readv", x86_64: 19, aarch64: 65 },
+    Sys { name: "recvfrom", x86_64: 45, aarch64: 207 },
+    Sys { name: "recvmsg", x86_64: 47, aarch64: 212 },
+    Sys { name: "rename", x86_64: 82, aarch64: -1 },
+    Sys { name: "renameat", x86_64: 264, aarch64: 38 },
+    Sys { name: "renameat2", x86_64: 316, aarch64: 276 },
+    Sys { name: "restart_syscall", x86_64: 219, aarch64: 128 },
+    Sys { name: "rmdir", x86_64: 84, aarch64: -1 },
+    Sys { name: "rseq", x86_64: 334, aarch64: 293 },
+    Sys { name: "rt_sigaction", x86_64: 13, aarch64: 134 },
+    Sys { name: "rt_sigprocmask", x86_64: 14, aarch64: 135 },
+    Sys { name: "rt_sigreturn", x86_64: 15, aarch64: 139 },
+    Sys { name: "sched_getaffinity", x86_64: 204, aarch64: 123 },
+    Sys { name: "sched_yield", x86_64: 24, aarch64: 124 },
+    Sys { name: "seccomp", x86_64: 317, aarch64: 277 },
+    Sys { name: "sendmmsg", x86_64: 307, aarch64: 269 },
+    Sys { name: "sendmsg", x86_64: 46, aarch64: 211 },
+    Sys { name: "sendto", x86_64: 44, aarch64: 206 },
+    Sys { name: "set_robust_list", x86_64: 273, aarch64: 99 },
+    Sys { name: "set_tid_address", x86_64: 218, aarch64: 96 },
+    Sys { name: "setpgid", x86_64: 109, aarch64: 154 },
+    Sys { name: "setsockopt", x86_64: 54, aarch64: 208 },
+    Sys { name: "shutdown", x86_64: 48, aarch64: 210 },
+    Sys { name: "sigaltstack", x86_64: 131, aarch64: 132 },
+    Sys { name: "socket", x86_64: 41, aarch64: 198 },
+    Sys { name: "stat", x86_64: 4, aarch64: -1 },
+    Sys { name: "statx", x86_64: 332, aarch64: 291 },
+    Sys { name: "tgkill", x86_64: 234, aarch64: 131 },
+    Sys { name: "tkill", x86_64: 200, aarch64: 130 },
+    Sys { name: "uname", x86_64: 63, aarch64: 160 },
+    Sys { name: "unlink", x86_64: 87, aarch64: -1 },
+    Sys { name: "unlinkat", x86_64: 263, aarch64: 35 },
+    Sys { name: "vfork", x86_64: 58, aarch64: -1 },
+    Sys { name: "wait4", x86_64: 61, aarch64: 260 },
+    Sys { name: "waitid", x86_64: 247, aarch64: 95 },
+    Sys { name: "write", x86_64: 1, aarch64: 64 },
+    Sys { name: "writev", x86_64: 20, aarch64: 66 },
+]
+
+/// What every program may make after the seal without a call of its own:
+/// exit, the signal machinery (a stack overflow's handler returns through
+/// `rt_sigreturn`, `abort` masks and raises), the allocator's pages, futex
+/// waits, the clock (when the vDSO falls back), a panic's write to fd 2, and
+/// `getrandom` (LLVM-libc's allocator seeds itself with GRND_NONBLOCK on first
+/// use, whichever thread that is; it grants nothing).
+const BASELINE: []u8 =
+    "exit exit_group restart_syscall rt_sigreturn rt_sigprocmask rt_sigaction sigaltstack tgkill tkill getpid gettid write mmap munmap mremap mprotect madvise brk futex clock_gettime clock_getres sched_yield getrandom"
+
+/// A C function and the system calls LLVM-libc's implementation makes
+/// (space-separated; both the legacy and the `*at` form where the libc may
+/// pick either).  An empty `sys`: no system call (pure, or a callback the
+/// program itself defines).
+const Uses = struct {
+    c: []u8,
+    sys: []u8,
+}
+
+const FILE_INFO: []u8 = "stat fstat lstat newfstatat statx"
+const SPAWN: []u8 =
+    "clone clone3 vfork fork execve execveat wait4 waitid rt_sigprocmask rt_sigaction dup dup2 dup3 open openat close fcntl setpgid pipe2 read write exit exit_group getpid"
+const THREAD: []u8 =
+    "clone clone3 mmap mprotect munmap rt_sigprocmask set_robust_list set_tid_address rseq futex sigaltstack"
+const RESOLVE: []u8 =
+    "socket connect sendto sendmmsg sendmsg recvfrom recvmsg poll ppoll open openat read close fstat newfstatat statx bind getsockname uname"
+
+const LIBC: [_]Uses = [
+    // std.sys: files
+    Uses { c: "read", sys: "read" },
+    Uses { c: "write", sys: "write" },
+    Uses { c: "open", sys: "open openat" },
+    Uses { c: "close", sys: "close" },
+    Uses { c: "lseek", sys: "lseek" },
+    Uses { c: "pread", sys: "pread64" },
+    Uses { c: "pwrite", sys: "pwrite64" },
+    Uses { c: "ftruncate", sys: "ftruncate" },
+    Uses { c: "flock", sys: "flock" },
+    Uses { c: "fsync", sys: "fsync" },
+    Uses { c: "stat", sys: FILE_INFO },
+    Uses { c: "fstat", sys: FILE_INFO },
+    Uses { c: "mkdir", sys: "mkdir mkdirat" },
+    Uses { c: "rmdir", sys: "rmdir unlinkat" },
+    Uses { c: "unlink", sys: "unlink unlinkat" },
+    Uses { c: "rename", sys: "rename renameat renameat2" },
+    Uses { c: "link", sys: "link linkat" },
+    Uses { c: "opendir", sys: "open openat fstat newfstatat statx close fcntl" },
+    Uses { c: "readdir", sys: "getdents64" },
+    Uses { c: "closedir", sys: "close" },
+    Uses { c: "fcntl", sys: "fcntl" },
+    Uses { c: "pipe2", sys: "pipe2" },
+    Uses { c: "fopen", sys: "open openat fcntl" },
+    Uses { c: "fread", sys: "read" },
+    Uses { c: "fwrite", sys: "write writev" },
+    Uses { c: "fclose", sys: "close" },
+    // memory
+    Uses { c: "mmap", sys: "mmap" },
+    Uses { c: "munmap", sys: "munmap" },
+    Uses { c: "mprotect", sys: "mprotect" },
+    Uses { c: "getpagesize", sys: "" },
+    Uses { c: "malloc", sys: "mmap munmap mremap madvise brk futex" },
+    Uses { c: "posix_memalign", sys: "mmap munmap mremap madvise brk futex" },
+    Uses { c: "realloc", sys: "mmap munmap mremap madvise brk futex" },
+    Uses { c: "free", sys: "munmap madvise futex" },
+    // processes
+    Uses { c: "posix_spawnp", sys: SPAWN },
+    Uses { c: "posix_spawn_file_actions_init", sys: "" },
+    Uses { c: "posix_spawn_file_actions_destroy", sys: "" },
+    Uses { c: "posix_spawn_file_actions_adddup2", sys: "" },
+    Uses { c: "posix_spawn_file_actions_addopen", sys: "" },
+    Uses { c: "posix_spawnattr_init", sys: "" },
+    Uses { c: "posix_spawnattr_destroy", sys: "" },
+    Uses { c: "posix_spawnattr_setflags", sys: "" },
+    Uses { c: "posix_spawnattr_setpgroup", sys: "" },
+    Uses { c: "posix_spawnattr_setsigdefault", sys: "" },
+    Uses { c: "fork", sys: "fork clone clone3 set_robust_list rseq" },
+    Uses { c: "pthread_atfork", sys: "" },
+    Uses { c: "waitpid", sys: "wait4 waitid" },
+    Uses { c: "kill", sys: "kill" },
+    Uses { c: "getpid", sys: "getpid" },
+    Uses { c: "getuid", sys: "getuid" },
+    Uses { c: "_exit", sys: "exit_group exit" },
+    Uses { c: "abort", sys: "rt_sigprocmask rt_sigaction tgkill tkill getpid gettid exit_group" },
+    Uses { c: "getenv", sys: "" },
+    Uses {
+        c: "sysconf",
+        sys: "sched_getaffinity open openat read close getrlimit prlimit64 uname"
+    },
+    Uses { c: "prctl", sys: "prctl" },
+    // signals
+    Uses { c: "signal", sys: "rt_sigaction rt_sigprocmask" },
+    Uses { c: "sigemptyset", sys: "" },
+    Uses { c: "sigaddset", sys: "" },
+    // time
+    Uses { c: "clock_gettime", sys: "clock_gettime" },
+    Uses { c: "clock_nanosleep", sys: "clock_nanosleep nanosleep" },
+    // the network
+    Uses { c: "socket", sys: "socket" },
+    Uses { c: "bind", sys: "bind" },
+    Uses { c: "listen", sys: "listen" },
+    Uses { c: "connect", sys: "connect" },
+    Uses { c: "accept4", sys: "accept4 accept" },
+    Uses { c: "shutdown", sys: "shutdown" },
+    Uses { c: "send", sys: "sendto sendmsg" },
+    Uses { c: "recv", sys: "recvfrom recvmsg" },
+    Uses { c: "sendto", sys: "sendto sendmsg" },
+    Uses { c: "recvfrom", sys: "recvfrom recvmsg" },
+    Uses { c: "setsockopt", sys: "setsockopt" },
+    Uses { c: "getsockopt", sys: "getsockopt" },
+    Uses { c: "getsockname", sys: "getsockname" },
+    Uses { c: "getpeername", sys: "getpeername" },
+    Uses { c: "getaddrinfo", sys: RESOLVE },
+    Uses { c: "freeaddrinfo", sys: "" },
+    Uses { c: "poll", sys: "poll ppoll" },
+    Uses { c: "epoll_create1", sys: "epoll_create1" },
+    Uses { c: "epoll_ctl", sys: "epoll_ctl" },
+    Uses { c: "epoll_wait", sys: "epoll_wait epoll_pwait epoll_pwait2" },
+    Uses { c: "eventfd", sys: "eventfd eventfd2" },
+    Uses { c: "getrandom", sys: "getrandom" },
+    // threads
+    Uses { c: "pthread_create", sys: THREAD },
+    Uses { c: "pthread_join", sys: "futex munmap" },
+    Uses { c: "pthread_attr_init", sys: "" },
+    Uses { c: "pthread_attr_destroy", sys: "" },
+    Uses { c: "pthread_attr_setstack", sys: "" },
+    Uses { c: "pthread_mutex_init", sys: "" },
+    Uses { c: "pthread_mutex_lock", sys: "futex" },
+    Uses { c: "pthread_mutex_unlock", sys: "futex" },
+    Uses { c: "pthread_condattr_init", sys: "" },
+    Uses { c: "pthread_condattr_setclock", sys: "" },
+    Uses { c: "pthread_condattr_destroy", sys: "" },
+    Uses { c: "pthread_cond_init", sys: "" },
+    Uses { c: "pthread_cond_wait", sys: "futex" },
+    Uses { c: "pthread_cond_timedwait", sys: "futex clock_gettime" },
+    Uses { c: "pthread_cond_broadcast", sys: "futex" },
+    Uses { c: "sched_yield", sys: "sched_yield" },
+    // strings and the policy itself
+    Uses { c: "strlen", sys: "" },
+    Uses { c: POLICY_FN, sys: "" },
+    // std.sys.seccomp's own raw call: `seccomp` (a second seal narrows).
+    Uses { c: "syscall", sys: "seccomp" },
+]
+
+/// A vendored C library: every function whose name starts with `prefix`
+/// makes at most `sys`.
+const Library = struct {
+    prefix: []u8,
+    sys: []u8,
+}
+
+const SQLITE: []u8 =
+    "open openat close read write pread64 pwrite64 lseek fstat stat lstat newfstatat statx fcntl ftruncate fsync fdatasync unlink unlinkat access faccessat getcwd readlink readlinkat mkdir mkdirat rmdir geteuid getpid uname"
+const AWSLC: []u8 = "getrandom open openat read write close fstat newfstatat statx lseek"
+const MATH: []u8 = ""
+
+const LIBRARIES: [_]Library = [
+    Library { prefix: "sqlite3_", sys: SQLITE },
+    Library { prefix: "blake2", sys: MATH },
+    Library { prefix: "EVP_", sys: AWSLC },
+    Library { prefix: "SSL_", sys: AWSLC },
+    Library { prefix: "RAND_", sys: AWSLC },
+    Library { prefix: "CRYPTO_", sys: AWSLC },
+    Library { prefix: "OPENSSL_", sys: AWSLC },
+    Library { prefix: "ERR_", sys: AWSLC },
+    Library { prefix: "BIO_", sys: AWSLC },
+    Library { prefix: "BN_", sys: AWSLC },
+    Library { prefix: "EC_", sys: AWSLC },
+    Library { prefix: "ECDSA_", sys: AWSLC },
+    Library { prefix: "ED25519", sys: AWSLC },
+    Library { prefix: "X25519", sys: AWSLC },
+    Library { prefix: "X509", sys: AWSLC },
+    Library { prefix: "PEM_", sys: AWSLC },
+    Library { prefix: "HMAC", sys: AWSLC },
+    Library { prefix: "HKDF", sys: AWSLC },
+    Library { prefix: "SHA", sys: AWSLC },
+    Library { prefix: "AES_", sys: AWSLC },
+    Library { prefix: "RSA_", sys: AWSLC },
+    Library { prefix: "CBS_", sys: AWSLC },
+    Library { prefix: "CBB_", sys: AWSLC },
+    Library { prefix: "TLS", sys: AWSLC },
+    Library { prefix: "DTLS", sys: AWSLC },
+    Library { prefix: "d2i_", sys: AWSLC },
+    Library { prefix: "i2d_", sys: AWSLC },
+]
+
+/// The libm functions std.math.libm declares: no system call.
+const LIBM: []u8 =
+    "exp expf exp2 exp2f expm1 expm1f log logf log1p log1pf log2 log2f log10 log10f cbrt cbrtf sin sinf cos cosf tan tanf asin asinf acos acosf atan atanf sinh sinhf cosh coshf tanh tanhf pow powf hypot hypotf atan2 atan2f"
+
+/// The system calls one C function makes, or None when no table knows it.
+fn uses_of(name: []u8) ?[]u8 {
+    for u in LIBC {
+        if u.c == name { return Some(u.sys) }
+    }
+    for l in LIBRARIES {
+        if mem.starts_with(u8, name, l.prefix) { return Some(l.sys) }
+    }
+    if has_word(LIBM, name) { return Some("") }
+    None
+}
+
+fn has_word(words: []u8, w: []u8) bool {
+    for x in str.split(words, 32) {
+        if x == w { return true }
+    }
+    false
+}
+
+fn number_of(s: &Sys, arch: u8) i32 {
+    if arch == targets.AARCH64 { s.aarch64 } else { s.x86_64 }
+}
+
+/// Marks each named system call of `words` in `allowed` (one slot per
+/// `SYSCALLS` entry).  A name no entry has is a table bug: Internal.
+fn allow(allowed: &mut List(bool), words: []u8) Abort!void {
+    for w in str.split(words, 32) {
+        if w.len == 0 { continue }
+        var found = false
+        var i: usize = 0
+        while i < SYSCALLS.len {
+            if SYSCALLS[i].name == w {
+                *allowed.get_mut(i)? = true
+                found = true
+            }
+            i = i + 1
+        }
+        if not found { return Err(Abort.Internal) }
+    }
+    Ok()
+}
+
+/// The derived policy: which `SYSCALLS` entries are allowed, whether the
+/// program calls `env.seal()` (and where), and the reachable C functions no
+/// table knows.
+pub const Policy = linear struct {
+    pub allowed: List(bool),
+    pub sealed_at: ?Span,
+    pub sealed: bool,
+    pub unknown: List([]u8),
+    pub unknown_at: List(?Span),
+    pub c_pointer: bool,
+
+    pub fn deinit(self: Self) void {
+        let Policy { allowed, sealed_at: _, sealed: _, unknown, unknown_at, c_pointer: _ } = self
+        allowed.deinit()
+        unknown.deinit()
+        unknown_at.deinit()
+    }
+}
+
+fn is_export(c: &Cir, prog: &cir.Program, name: []u8) Abort!bool {
+    for fid in c.fn_list(prog.functions) {
+        let f = c.func(fid)?
+        if f.is_export and c.eq(f.symbol, name) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// The policy of the reachable part of `g` (built by the callgraph stage).
+pub fn derive(c: &Cir, prog: &cir.Program, g: &CallGraph, alloc: Allocator) Abort!Policy {
+    var p = Policy {
+        allowed: List(bool).init(alloc),
+        sealed_at: None,
+        sealed: false,
+        unknown: List([]u8).init(alloc),
+        unknown_at: List(?Span).init(alloc),
+        c_pointer: false,
+    }
+    errdefer p.deinit()
+    for _ in 0..SYSCALLS.len { p.allowed.push(false)? }
+    allow(&mut p.allowed, BASELINE)?
+    var i: u32 = 0
+    while i < g.len() {
+        let caller = c.func(*g.functions.get(i as usize)?) ?? return Err(Abort.Internal)
+        let edges = g.edges_of(i)
+        i = i +% 1
+        if not caller.reachable { continue }
+        for e in edges {
+            match e.callee {
+                callgraph.Callee.Extern(x) => {
+                    let ext = c.extern_fn(x) ?? return Err(Abort.Internal)
+                    let name = c.bytes(ext.name)
+                    if name == POLICY_FN {
+                        p.sealed = true
+                        if p.sealed_at.is_none() { p.sealed_at = e.first.span }
+                    }
+                    if uses_of(name) is Some(sys) {
+                        allow(&mut p.allowed, sys)?
+                    } else if not is_export(c, prog, name)? and not has(&p.unknown, name) {
+                        p.unknown.push(name)?
+                        p.unknown_at.push(ext.span)?
+                    }
+                },
+                callgraph.Callee.Special(k) => {
+                    if k == callgraph.C_POINTER { p.c_pointer = true }
+                },
+                callgraph.Callee.Fn(_) => {},
+            }
+        }
+    }
+    Ok(p)
+}
+
+fn has(xs: &List([]u8), x: []u8) bool {
+    for y in xs.iter() {
+        if *y == x { return true }
+    }
+    false
+}
+
+/// The allowed numbers for `arch`, ascending, as the bytes code generation
+/// emits for `charmi_seal_syscalls`: a little-endian u16 count, then each
+/// number as a little-endian u16.
+pub fn encode(p: &Policy, arch: u8, alloc: Allocator, out: &mut List(u8)) Abort!void {
+    // Mark each allowed number, then emit them in ascending order.
+    var on = List(bool).init(alloc)
+    defer on.deinit()
+    for _ in 0..MAX_NUMBER { on.push(false)? }
+    var count: u16 = 0
+    var i: usize = 0
+    while i < SYSCALLS.len {
+        let n = number_of(&SYSCALLS[i], arch)
+        if *p.allowed.get(i)? and n >= 0 {
+            let slot = on.get_mut(n as usize)?
+            if not *slot { count = count +% 1 }
+            *slot = true
+        }
+        i = i + 1
+    }
+    put_u16(out, count)?
+    var k: usize = 0
+    while k < MAX_NUMBER {
+        if *on.get(k)? { put_u16(out, k.truncate(u16))? }
+        k = k + 1
+    }
+    Ok()
+}
+
+/// One past the largest system call number in `SYSCALLS` (on either
+/// architecture).
+const MAX_NUMBER: usize = 512
+
+fn put_u16(out: &mut List(u8), n: u16) Abort!void {
+    out.push((n & 255).truncate(u8))?
+    out.push((n >> 8).truncate(u8))?
+    Ok()
+}
+
+/// The system calls a program that reaches none of them is safest without:
+/// the report names those the seal denies.
+const NOTABLE: []u8 =
+    "execve execveat fork vfork clone clone3 socket connect bind listen accept4 openat open unlinkat renameat2 mkdirat kill"
+
+/// `--seal-report`: what `env.seal()` allows on `arch` (`os` not Linux: the
+/// seal is not enforced).
+pub fn report(p: &Policy, arch: u8, os: u8, alloc: Allocator, out: &mut List(u8)) Abort!void {
+    put(out, "seal: ")?
+    if os != targets.LINUX {
+        put(out, "not enforced on this target (env.seal() does nothing; seccomp is Linux's)\n")?
+        return Ok()
+    }
+    put(out, if arch == targets.AARCH64 { "aarch64-linux, " } else { "x86_64-linux, " })?
+    put(
+        out,
+        if p.sealed {
+            "env.seal() is reached\n"
+        } else {
+            "env.seal() is not called (the report shows what it would allow)\n"
+        },
+    )?
+    var n: u64 = 0
+    var allowed = List(u8).init(alloc)
+    defer allowed.deinit()
+    var denied = List(u8).init(alloc)
+    defer denied.deinit()
+    var i: usize = 0
+    while i < SYSCALLS.len {
+        let s = &SYSCALLS[i]
+        let on = *p.allowed.get(i)?
+        i = i + 1
+        if number_of(s, arch) < 0 { continue }
+        if on {
+            n = n +% 1
+            put(&mut allowed, " ")?
+            put(&mut allowed, s.name)?
+        } else if has_word(NOTABLE, s.name) {
+            put(&mut denied, " ")?
+            put(&mut denied, s.name)?
+        }
+    }
+    put(out, "  allowed (")?
+    put_num(out, n)?
+    put(out, "):")?
+    put(out, allowed.as_slice())?
+    put(out, "\n  denied, among others:")?
+    put(out, if denied.len() == 0 { " (none of note)" } else { denied.as_slice() })?
+    put(out, "\n  paths: not restricted (Landlock rules are a later rung)\n")?
+    if p.c_pointer {
+        put(
+            out,
+            "  note: a call through a C function pointer is reachable; its system calls are not counted\n",
+        )?
+    }
+    for u in p.unknown.iter() {
+        put(out, "  unknown C function (no system call table entry): ")?
+        put(out, *u)?
+        put(out, "\n")?
+    }
+    Ok()
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    out.extend_from_slice(s)?
+    Ok()
+}
+
+fn put_num(out: &mut List(u8), n: u64) Abort!void {
+    // At most `SYSCALLS.len`: three digits.
+    if n >= 100 { out.push(48 + (n / 100 % 10).truncate(u8))? }
+    if n >= 10 { out.push(48 + (n / 10 % 10).truncate(u8))? }
+    out.push(48 + (n % 10).truncate(u8))?
+    Ok()
+}
+
+/// D032 for each C function a sealing program reaches that no table knows:
+/// the seal cannot be derived, and a guessed one would kill the program on
+/// its first such call.
+pub fn check(p: &Policy, ds: &mut Diagnostics) Abort!void {
+    if not p.sealed { return Ok() }
+    var i: usize = 0
+    while i < p.unknown.len() {
+        let name = *p.unknown.get(i)?
+        let at = *p.unknown_at.get(i)?
+        i = i + 1
+        let m = ds.mark()
+        ds.push("`env.seal()` cannot derive a system call policy: `")?
+        ds.push(name)?
+        ds.push("` is a C function with no system call entry")?
+        let msg = ds.since(m)
+        let l = ds.text("reachable from `main`, which calls `env.seal()`")?
+        let id = ds.error("D032", msg, at, l)?
+        let h = ds.text(
+            "add the function and the Linux system calls it makes to charmc/src/seal.charmi (`LIBC` or `LIBRARIES`), or do not call `env.seal()`",
+        )?
+        ds.set_help(id, h)
+    }
+    Ok()
+}
+
+test "every table names known system calls" {
+    var a = List(bool).init(heap.page())
+    defer a.deinit()
+    for _ in 0..SYSCALLS.len { a.push(false)? }
+    allow(&mut a, BASELINE)?
+    for u in LIBC { allow(&mut a, u.sys)? }
+    for l in LIBRARIES { allow(&mut a, l.sys)? }
+    allow(&mut a, NOTABLE)?
+}
+
+test "the table is alphabetical" {
+    var i: usize = 1
+    while i < SYSCALLS.len {
+        testing.expect(mem.compare(u8, SYSCALLS[i - 1].name, SYSCALLS[i].name) == mem.Order.Less)?
+        i = i + 1
+    }
+}

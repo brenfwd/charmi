@@ -66,6 +66,7 @@ import diagnostics.Diagnostics
 import diagnostics.Text
 import ids.TypeId
 import llvmir
+import seal
 import std.collections.List
 import std.collections.Map
 import std.collections.Set
@@ -347,6 +348,8 @@ pub const Options = struct {
     pub lifetime_markers: bool,
     /// `--valgrind` (decision sanitizers): `std.valgrind.request` issues Valgrind's client request (else it is 0).
     pub valgrind: bool,
+    /// `env.seal()`'s allowlist (`seal.encode`), the body of `charmi_seal_syscalls` (decision sealed-binaries).
+    pub seal_syscalls: Text,
 }
 
 const StructLayout = struct {
@@ -376,6 +379,8 @@ pub const Gen = linear struct {
     /// The qualname of the charmi0 function that would run next when a
     /// path is not ported yet (I002), set before returning `Internal`.
     pub mut not_ported: u32,
+    /// `Options.seal_syscalls`, interned (`seal_policy_fn`).
+    pub mut seal_syscalls: u32,
     pub mut layouts: Map(TypeId, StructLayout),
     pub mut idx: List(u32),
     pub mut struct_index: Map(TypeId, u32),
@@ -422,6 +427,7 @@ pub const Gen = linear struct {
             prog: _,
             opts: _,
             not_ported: _,
+            seal_syscalls: _,
             layouts,
             idx,
             struct_index,
@@ -527,6 +533,7 @@ pub fn new_gen(
         prog: prog,
         opts: opts,
         not_ported: llvmir.NONE,
+        seal_syscalls: llvmir.NONE,
         layouts: Map(TypeId, StructLayout).init(alloc),
         idx: List(u32).init(alloc),
         struct_index: Map(TypeId, u32).init(alloc),
@@ -1104,6 +1111,13 @@ pub fn declare_extern(
         g.externs.insert(eid, s)?
         return Ok(s)
     }
+    if c.bytes(ext.name) == seal.POLICY_FN {
+        let f = seal_policy_fn(g, sig.fnty)?
+        g.externs.insert(eid, f)?
+        g.externs_by_name.insert(nm, f)?
+        g.extern_decls_by_name.insert(nm, eid)?
+        return Ok(f)
+    }
     let llfn = g.m.function(sig.fnty, c.bytes(ext.name))?
     g.m.add_fn_attr(llfn, "nounwind")?
     if is_never(ext.ret) { g.m.add_fn_attr(llfn, "noreturn")? }
@@ -1112,6 +1126,33 @@ pub fn declare_extern(
     g.externs_by_name.insert(nm, llfn)?
     g.extern_decls_by_name.insert(nm, eid)?
     Ok(llfn)
+}
+
+/// `charmi_seal_syscalls() *u8`, which std.sys.seccomp calls for `env.seal()`'s allowlist: an internal
+/// function returning the address of `seal.encode`'s bytes (a u16 count, then each system call number;
+/// a count of 0 when the driver derived none, which std refuses).
+fn seal_policy_fn(g: &mut Gen, fnty: llvmir.Ty) Abort!llvmir.Val {
+    var data = List(u8).init(g.m.alloc)
+    errdefer data.deinit()
+    data.extend_from_slice(g.m.text(g.seal_syscalls))?
+    if data.len() == 0 { data.extend_from_slice("\x00\x00")? }
+    let i8t = g.m.int(8)?
+    let arr = g.m.array(i8t, data.len() as u64)?
+    let gv = g.m.global_var(arr, "charmi:seal_syscalls")?
+    g.m.set_linkage(gv, "private")?
+    g.m.set_constant(gv, true)?
+    g.m.set_align(gv, 2)?
+    let init = g.m.const_bytes(arr, data.as_slice())?
+    data.deinit()
+    g.m.set_initializer(gv, init)?
+    let f = g.m.function(fnty, seal.POLICY_FN)?
+    g.m.set_linkage(f, "internal")?
+    g.m.add_fn_attr(f, "nounwind")?
+    let blk = g.m.append_block(f, "entry")?
+    var b = llvmir.builder()
+    g.m.position_at_end(&mut b, blk)?
+    let _ = g.m.ret(&mut b, gv)?
+    Ok(f)
 }
 
 // --- the C ABI (phase 6a, D-334) --------------------------------------
@@ -3848,6 +3889,13 @@ pub fn generate(
     if g.has_dbg and debuginfo.src_fill(&mut g.src, ds) is Err(e) {
         g.deinit()
         return Err(e)
+    }
+    g.seal_syscalls = match g.m.intern(ds.get_text(opts.seal_syscalls)) {
+        Ok(n) => n,
+        Err(e) => {
+            g.deinit()
+            return Err(e)
+        },
     }
     let r0 = static_images(&mut g, c, ts, vs)
     let r = match r0 {
