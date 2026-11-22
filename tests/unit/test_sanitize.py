@@ -5,10 +5,12 @@
 * AddressSanitizerTests: a `--sanitize=address` executable links compiler-rt's ASan runtime built against LLVM-libc
   (tools/asan_rt_build.py) and is still static (tools/check_static.py); a clean program runs clean, and a heap
   overflow and a use-after-free stop it with ASan's report.
-* ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=charmi` (D014); a
-  `--valgrind` executable is still static (tools/check_static.py), wraps the C allocator (`__wrap_malloc`) and runs
-  the same outside Valgrind (the client requests are no-ops); under memcheck, when `valgrind` is installed, a
-  use-after-free and a heap overflow are reported and a clean program has no error.  `std.valgrind`'s requests
+* ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=scudo` (D014: Scudo
+  reserves more address space than Valgrind gives a program); a `--valgrind` executable is still static
+  (tools/check_static.py), gives C code std's allocator (std.heap.cmalloc, whose Gpa issues the client requests)
+  and runs the same outside Valgrind (the requests are no-ops); under memcheck, when `valgrind` is installed, a
+  use-after-free and a heap overflow are reported, a clean program has no error and a leaked Gpa block is
+  definitely lost.  `std.valgrind`'s requests
   are Valgrind's instruction sequence only under `--valgrind` (x86_64 and aarch64) and the constant 0 otherwise;
   they answer 0 outside Valgrind and reach Valgrind under it.
 """
@@ -301,15 +303,22 @@ class AddressSanitizerTests(unittest.TestCase):
 
 
 # Leaks one block of the process Gpa (`--leak-check`) and leaves through `process.exit`, which skips std's own check.
+# The block is leaked in a function of its own: a pointer in a frame still live at the exit (`main`'s) would make it
+# "still reachable" to memcheck, not lost.
 GPA_LEAK = """import std.mem
 import std.mem.Box
 import std.process
 
-pub fn main(env: Env) !void {
-    errdefer env.finish()
+fn leak_one(env: &Env) !void {
     let b = Box(u64).new(env.allocator(), 42)?
     // SAFETY: the leak is the point of the test
     unsafe { mem.leak(Box(u64), b) }
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    leak_one(&env)?
     env.finish()
     process.exit(0)
 }
@@ -348,23 +357,26 @@ class ValgrindTests(unittest.TestCase):
         exe = os.path.join(self.d, "v")
         return exe, charmi0(["build", src, "--valgrind", "-o", exe] + (extra or []))
 
-    def test_unsupported_target_and_charmi_malloc_are_d014(self):
+    def test_unsupported_target_and_scudo_are_d014(self):
         _, r = self.build(CLEAN, ["--target", "wasm32-wasi"])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[D014]: `--valgrind` needs a Linux x86_64 or aarch64 target", r.stderr)
-        _, r = self.build(CLEAN, ["--c-malloc=charmi"])
+        _, r = self.build(CLEAN, ["--c-malloc=scudo"])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("`--valgrind` wraps C's own allocator, which `--c-malloc=charmi` replaces", r.stderr)
+        self.assertIn("error[D014]: `--valgrind` cannot run Scudo (`--c-malloc=scudo`)", r.stderr)
 
     @linux_x86
-    def test_static_wrapped_and_unchanged_outside_valgrind(self):
-        exe, r = self.build(CLEAN)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(check_static.problems(exe), [])
-        nm = subprocess.run(["nm", exe], capture_output=True, text=True)
-        self.assertIn("__wrap_malloc", nm.stdout)
-        out = run_with_timeout([exe], 60)
-        self.assertEqual((out.returncode, out.stdout), (0, "sum 332833500\n"))
+    def test_static_std_malloc_and_unchanged_outside_valgrind(self):
+        for flags in ([], ["--c-malloc=charmi"]):
+            with self.subTest(flags=flags):
+                exe, r = self.build(CLEAN, flags)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(check_static.problems(exe), [])
+                nm = subprocess.run(["nm", exe], capture_output=True, text=True)
+                self.assertIn("std.heap.cmalloc", nm.stdout)
+                self.assertNotIn("scudo", nm.stdout)
+                out = run_with_timeout([exe], 60)
+                self.assertEqual((out.returncode, out.stdout), (0, "sum 332833500\n"))
 
     def emitted_ir(self, flags: list[str]) -> str:
         src = write(os.path.join(self.d, "r.charmi"), REQUESTS)

@@ -837,7 +837,7 @@ pub const Options = struct {
     pub c_malloc: project.CMalloc,
     /// `--sanitize=address` (decision sanitizers): AddressSanitizer instruments the code; linking needs its runtime.
     pub sanitize_address: bool,
-    /// `--valgrind` (decision sanitizers): the link wraps the C allocator with Valgrind client requests (codegen.valgrind).
+    /// `--valgrind` (decision sanitizers): `std.valgrind.request` issues client requests; a static build's C malloc is std's.
     pub valgrind: bool,
     /// `--package-cache DIR` (D-424).
     pub package_cache: ?[]u8,
@@ -2462,9 +2462,6 @@ fn link_with(
             ok = vendored_dirs(env, ds, libs.as_slice(), staticlink.HOST_TARGET, "", &mut args)?
         }
     }
-    var vg_dir = List(u8).init(ds.alloc())
-    defer vg_dir.deinit()
-    if ok and opts.valgrind { ok = add_valgrind_wrappers(env, opts, &mut args, &mut vg_dir, ds)? }
     let largs = args.as_slice()
     let tg = opts.target ?? ""
     if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
@@ -2486,7 +2483,6 @@ fn link_with(
             ds,
         )?
     }
-    if vg_dir.len() > 0 { remove_valgrind_wrappers(env, vg_dir.as_slice()) }
     Ok(ok)
 }
 
@@ -2549,57 +2545,6 @@ fn add_asan_runtime(
         }
     }
     Ok(true)
-}
-
-const VALGRIND_OBJECT: []u8 = "/valgrind.o"
-
-/// `--valgrind` (decision sanitizers): codegen.valgrind's object, in a temporary directory (`dir`), and `-Wl,--wrap=NAME` for
-/// each C allocator function it wraps, added to the link's `args`.
-fn add_valgrind_wrappers(
-    env: &Env,
-    opts: &Options,
-    args: &mut List(u8),
-    dir: &mut List(u8),
-    ds: &mut Diagnostics,
-) Abort!bool {
-    if not temp_dir_or_d002(env, "charmc-valgrind-", "the Valgrind wrappers", dir, ds)? {
-        return Ok(false)
-    }
-    var path = List(u8).init(ds.alloc())
-    defer path.deinit()
-    put(&mut path, dir.as_slice())?
-    put(&mut path, VALGRIND_OBJECT)?
-    var ir = List(u8).init(ds.alloc())
-    defer ir.deinit()
-    valgrind.valgrind_ir(opts.target ?? targets.host_triple_guess(), &mut ir)?
-    if not write_ir_object(
-        env,
-        ir.as_slice(),
-        opts.target ?? targets.host_triple_guess(),
-        path.as_slice(),
-        ds,
-    )? {
-        return Ok(false)
-    }
-    word(args, path.as_slice())?
-    var w = List(u8).init(ds.alloc())
-    defer w.deinit()
-    for name in valgrind.WRAPPED {
-        w.clear()
-        put(&mut w, "-Wl,--wrap=")?
-        put(&mut w, name)?
-        word(args, w.as_slice())?
-    }
-    Ok(true)
-}
-
-fn remove_valgrind_wrappers(env: &Env, dir: []u8) void {
-    var path = List(u8).init(env.allocator())
-    defer path.deinit()
-    if put(&mut path, dir) is Ok(_) and put(&mut path, VALGRIND_OBJECT) is Ok(_) {
-        _ = env.fs().remove_file(path.as_slice())
-    }
-    _ = env.fs().remove_dir(dir)
 }
 
 // The checks of a static link before it runs (driver.do_stage's link arm).
@@ -2908,8 +2853,8 @@ fn d014_with_help(ds: &mut Diagnostics, msg: []u8, help: []u8) Abort!void {
     Ok()
 }
 
-/// `--valgrind` (decision sanitizers) wraps C's own allocator, for a target Valgrind runs on; false after D014 otherwise.
-fn valgrind_settles(opts: &Options, charmi_malloc: bool, ds: &mut Diagnostics) Abort!bool {
+/// `--valgrind` (decision sanitizers): a target Valgrind runs on and, statically, not Scudo (`scudo`); false after D014.
+fn valgrind_settles(opts: &Options, scudo: bool, ds: &mut Diagnostics) Abort!bool {
     if not valgrind.supported(opts.target ?? targets.host_triple_guess()) {
         d014_with_help(
             ds,
@@ -2918,11 +2863,11 @@ fn valgrind_settles(opts: &Options, charmi_malloc: bool, ds: &mut Diagnostics) A
         )?
         return Ok(false)
     }
-    if charmi_malloc {
+    if scudo {
         d014_with_help(
             ds,
-            "`--valgrind` wraps C's own allocator, which `--c-malloc=charmi` replaces",
-            "drop `--c-malloc=charmi` (or `[build] c-malloc = \"charmi\"`) for the Valgrind build",
+            "`--valgrind` cannot run Scudo (`--c-malloc=scudo`): it reserves more address space than Valgrind gives a program",
+            "drop `--c-malloc=scudo` (or `[build] c-malloc = \"scudo\"`) for the Valgrind build: `--valgrind` gives C code std's allocator, which tells memcheck about every block",
         )?
         return Ok(false)
     }
@@ -2937,7 +2882,17 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
     if unset_malloc or unset_leak { facts = manifest_for(env, path, ds)? }
     st.c_malloc = opts.c_malloc
     if unset_malloc { st.c_malloc = facts.c_malloc }
-    match st.c_malloc { project.CMalloc.Unset => { st.c_malloc = project.CMalloc.Scudo }, _ => {} }
+    let valgrind_static = opts.valgrind and (st.static ?? false)
+    match st.c_malloc {
+        project.CMalloc.Unset => {
+            st.c_malloc = if valgrind_static {
+                project.CMalloc.Charmi
+            } else {
+                project.CMalloc.Scudo
+            }
+        },
+        _ => {},
+    }
     let charmi = match st.c_malloc { project.CMalloc.Charmi => true, _ => false }
     if charmi and not (st.static ?? false) {
         let msg = ds.text(
@@ -2952,7 +2907,9 @@ pub fn settle_static(env: &Env, path: []u8, opts: &Options, ds: &mut Diagnostics
         ds.set_help(id, h)
         return Ok(None)
     }
-    if opts.valgrind and not valgrind_settles(opts, charmi, ds)? { return Ok(None) }
+    if opts.valgrind and not valgrind_settles(opts, valgrind_static and not charmi, ds)? {
+        return Ok(None)
+    }
     var leak = opts.leak_check
     if unset_leak { leak = facts.leak_check }
     let all = match leak { project.LeakCheck.All => true, _ => false }

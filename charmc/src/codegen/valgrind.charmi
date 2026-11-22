@@ -1,16 +1,12 @@
-// codegen.valgrind: the heap annotations of `--valgrind` (decision sanitizers).
+// codegen.valgrind: `std.valgrind.request` under `--valgrind` (decision sanitizers, valgrind-requests).
 //
 // Valgrind's memcheck finds a program's heap by replacing `malloc` and `free` in the C library it preloads into; a
-// static executable (every one Charmi builds) has no such library, so memcheck would see the C allocator's pages as
-// one defined block.  With `--valgrind` the link wraps the C allocator (`-Wl,--wrap=NAME` for each of `WRAPPED`) with
-// the functions of this object, which tell memcheck about every block through Valgrind's client requests: the
-// instruction sequence of <valgrind/valgrind.h>, a no-op on the bare machine, so no Valgrind header or library is
-// needed and the program runs unchanged outside Valgrind.  Each block gets a redzone of `max(16, alignment)` bytes on
-// both sides (no access: an overflow is an invalid read or write); its size and redzone are the last 16 bytes of the
-// leading redzone, so `free`, `realloc` and `malloc_usable_size` find them.  std's process allocator, aws-lc and every
-// other C library reach the C allocator through these names, so all of their blocks are tracked.
+// static executable (every one Charmi builds) has no such library.  With `--valgrind` a static build gives C code
+// std's allocator (`--c-malloc=charmi`: Scudo reserves more address space than Valgrind gives a program), and std's
+// Gpa tells memcheck about every block through Valgrind's client requests (std.heap's `vg_live` / `vg_dead`): the
+// instruction sequence of <valgrind/valgrind.h> this module emits, a no-op on the bare machine, so no Valgrind header
+// or library is needed and the program runs unchanged outside Valgrind.
 
-import bindgen.strs.contains
 import cir
 import cir.Cir
 import codegen.Fg
@@ -24,28 +20,11 @@ import codegen.ops_of
 import codegen.store
 import diagnostics.Abort
 import llvmir
-import std.collections.List
-import std.heap
 import std.testing
 import targets
 import types
 
-/// The C allocator's functions the link wraps.  Only `__real_malloc`, `__real_posix_memalign` and `__real_free` are
-/// called (every other one is built over them), so a C library without e.g. `pvalloc` still links.
-pub const WRAPPED: [_][]u8 = [
-    "malloc",
-    "calloc",
-    "realloc",
-    "free",
-    "posix_memalign",
-    "aligned_alloc",
-    "memalign",
-    "valloc",
-    "pvalloc",
-    "malloc_usable_size",
-]
-
-/// The architectures whose client-request sequence this object has (Linux only: Valgrind runs nowhere else Charmi
+/// The architectures whose client-request sequence this module has (Linux only: Valgrind runs nowhere else Charmi
 /// targets).
 pub fn supported(triple: []u8) bool {
     let t = targets.parse_triple(triple)
@@ -72,243 +51,6 @@ pub fn request_asm(arch: u8) ?([]u8, []u8) {
     if arch == targets.X86_64 { return Some((ASM_X86_64, CONSTRAINT_X86_64)) }
     if arch == targets.AARCH64 { return Some((ASM_AARCH64, CONSTRAINT_AARCH64)) }
     None
-}
-
-// The requests (valgrind.h's VG_USERREQ__MALLOCLIKE_BLOCK and FREELIKE_BLOCK; memcheck.h's MAKE_MEM_NOACCESS,
-// _UNDEFINED and _DEFINED, the tool base 'M' 'C' plus 0, 1, 2), in decimal as the IR spells them.
-// MALLOCLIKE 0x1301, FREELIKE 0x1302, NOACCESS 0x4d430000, UNDEFINED 0x4d430001, DEFINED 0x4d430002.
-
-const HEAD: [_][]u8 = [
-    "declare ptr @__real_malloc(i64)",
-    "declare i32 @__real_posix_memalign(ptr, i64, i64)",
-    "declare void @__real_free(ptr)",
-    "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)",
-    "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)",
-    "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)",
-    "",
-    "define internal void @\"charmi:vg\"(i64 %req, i64 %a1, i64 %a2, i64 %a3, i64 %a4) nounwind {",
-    "entry:",
-    "  %args = alloca [6 x i64], align 8",
-    "  store i64 %req, ptr %args",
-    "  %p1 = getelementptr inbounds i64, ptr %args, i64 1",
-    "  store i64 %a1, ptr %p1",
-    "  %p2 = getelementptr inbounds i64, ptr %args, i64 2",
-    "  store i64 %a2, ptr %p2",
-    "  %p3 = getelementptr inbounds i64, ptr %args, i64 3",
-    "  store i64 %a3, ptr %p3",
-    "  %p4 = getelementptr inbounds i64, ptr %args, i64 4",
-    "  store i64 %a4, ptr %p4",
-    "  %p5 = getelementptr inbounds i64, ptr %args, i64 5",
-    "  store i64 0, ptr %p5",
-]
-
-const BODY: [_][]u8 = [
-    "  ret void",
-    "}",
-    "",
-    // One word of a block's header (`off` -16: the size, -8: the redzone), readable for the load only.
-    "define internal i64 @\"charmi:vg_word\"(ptr %q, i64 %off) nounwind {",
-    "entry:",
-    "  %p = getelementptr inbounds i8, ptr %q, i64 %off",
-    "  %pi = ptrtoint ptr %p to i64",
-    "  call void @\"charmi:vg\"(i64 1296236546, i64 %pi, i64 8, i64 0, i64 0)",
-    "  %v = load i64, ptr %p",
-    "  call void @\"charmi:vg\"(i64 1296236544, i64 %pi, i64 8, i64 0, i64 0)",
-    "  ret i64 %v",
-    "}",
-    "",
-    // A block of `n` bytes aligned to `align` (a power of two), its redzones no access; null when out of memory.
-    "define internal ptr @\"charmi:vg_alloc\"(i64 %align, i64 %n, i64 %zeroed) nounwind {",
-    "entry:",
-    "  %slot = alloca ptr, align 8",
-    "  %small = icmp ule i64 %align, 16",
-    "  %rz = select i1 %small, i64 16, i64 %align",
-    "  %rz2 = shl i64 %rz, 1",
-    "  %total = add i64 %n, %rz2",
-    "  %wrapped = icmp ult i64 %total, %n",
-    "  br i1 %wrapped, label %fail, label %pick",
-    "pick:",
-    "  br i1 %small, label %plain, label %aligned",
-    "plain:",
-    "  %r1 = call ptr @__real_malloc(i64 %total)",
-    "  br label %got",
-    "aligned:",
-    "  %e = call i32 @__real_posix_memalign(ptr %slot, i64 %align, i64 %total)",
-    "  %ok = icmp eq i32 %e, 0",
-    "  %r2a = load ptr, ptr %slot",
-    "  %r2 = select i1 %ok, ptr %r2a, ptr null",
-    "  br label %got",
-    "got:",
-    "  %raw = phi ptr [ %r1, %plain ], [ %r2, %aligned ]",
-    "  %none = icmp eq ptr %raw, null",
-    "  br i1 %none, label %fail, label %mark",
-    "mark:",
-    "  %rawi = ptrtoint ptr %raw to i64",
-    "  call void @\"charmi:vg\"(i64 1296236545, i64 %rawi, i64 %total, i64 0, i64 0)",
-    "  %q = getelementptr inbounds i8, ptr %raw, i64 %rz",
-    "  %hsize = getelementptr inbounds i8, ptr %q, i64 -16",
-    "  store i64 %n, ptr %hsize",
-    "  %hrz = getelementptr inbounds i8, ptr %q, i64 -8",
-    "  store i64 %rz, ptr %hrz",
-    "  %qi = ptrtoint ptr %q to i64",
-    "  %tail = add i64 %qi, %n",
-    "  call void @\"charmi:vg\"(i64 1296236544, i64 %rawi, i64 %rz, i64 0, i64 0)",
-    "  call void @\"charmi:vg\"(i64 1296236544, i64 %tail, i64 %rz, i64 0, i64 0)",
-    "  call void @\"charmi:vg\"(i64 4865, i64 %qi, i64 %n, i64 %rz, i64 %zeroed)",
-    "  ret ptr %q",
-    "fail:",
-    "  ret ptr null",
-    "}",
-    "",
-    "define internal i1 @\"charmi:vg_pow2\"(i64 %a) nounwind {",
-    "entry:",
-    "  %m = sub i64 %a, 1",
-    "  %and = and i64 %a, %m",
-    "  %z = icmp eq i64 %and, 0",
-    "  %nz = icmp ne i64 %a, 0",
-    "  %ok = and i1 %z, %nz",
-    "  ret i1 %ok",
-    "}",
-    "",
-    "define ptr @__wrap_malloc(i64 %n) nounwind {",
-    "entry:",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 16, i64 %n, i64 0)",
-    "  ret ptr %q",
-    "}",
-    "",
-    "define ptr @__wrap_calloc(i64 %count, i64 %size) nounwind {",
-    "entry:",
-    "  %m = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %count, i64 %size)",
-    "  %n = extractvalue { i64, i1 } %m, 0",
-    "  %over = extractvalue { i64, i1 } %m, 1",
-    "  br i1 %over, label %fail, label %go",
-    "go:",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 16, i64 %n, i64 1)",
-    "  %none = icmp eq ptr %q, null",
-    "  br i1 %none, label %fail, label %zero",
-    "zero:",
-    "  call void @llvm.memset.p0.i64(ptr %q, i8 0, i64 %n, i1 false)",
-    "  ret ptr %q",
-    "fail:",
-    "  ret ptr null",
-    "}",
-    "",
-    "define void @__wrap_free(ptr %q) nounwind {",
-    "entry:",
-    "  %null = icmp eq ptr %q, null",
-    "  br i1 %null, label %done, label %go",
-    "go:",
-    "  %rz = call i64 @\"charmi:vg_word\"(ptr %q, i64 -8)",
-    "  %qi = ptrtoint ptr %q to i64",
-    "  call void @\"charmi:vg\"(i64 4866, i64 %qi, i64 %rz, i64 0, i64 0)",
-    "  %neg = sub i64 0, %rz",
-    "  %raw = getelementptr inbounds i8, ptr %q, i64 %neg",
-    "  call void @__real_free(ptr %raw)",
-    "  br label %done",
-    "done:",
-    "  ret void",
-    "}",
-    "",
-    "define i64 @__wrap_malloc_usable_size(ptr %q) nounwind {",
-    "entry:",
-    "  %null = icmp eq ptr %q, null",
-    "  br i1 %null, label %zero, label %go",
-    "go:",
-    "  %n = call i64 @\"charmi:vg_word\"(ptr %q, i64 -16)",
-    "  ret i64 %n",
-    "zero:",
-    "  ret i64 0",
-    "}",
-    "",
-    // A new block, the old one's bytes copied and the old one freed (no block grows in place, so memcheck sees
-    // every stale pointer).
-    "define ptr @__wrap_realloc(ptr %q, i64 %n) nounwind {",
-    "entry:",
-    "  %null = icmp eq ptr %q, null",
-    "  br i1 %null, label %fresh, label %move",
-    "fresh:",
-    "  %f = call ptr @\"charmi:vg_alloc\"(i64 16, i64 %n, i64 0)",
-    "  ret ptr %f",
-    "move:",
-    "  %p = call ptr @\"charmi:vg_alloc\"(i64 16, i64 %n, i64 0)",
-    "  %none = icmp eq ptr %p, null",
-    "  br i1 %none, label %fail, label %copy",
-    "copy:",
-    "  %old = call i64 @\"charmi:vg_word\"(ptr %q, i64 -16)",
-    "  %less = icmp ult i64 %old, %n",
-    "  %k = select i1 %less, i64 %old, i64 %n",
-    "  call void @llvm.memcpy.p0.p0.i64(ptr %p, ptr %q, i64 %k, i1 false)",
-    "  call void @__wrap_free(ptr %q)",
-    "  ret ptr %p",
-    "fail:",
-    "  ret ptr null",
-    "}",
-    "",
-    "define i32 @__wrap_posix_memalign(ptr %out, i64 %align, i64 %n) nounwind {",
-    "entry:",
-    "  %pow2 = call i1 @\"charmi:vg_pow2\"(i64 %align)",
-    "  %words = icmp uge i64 %align, 8",
-    "  %ok = and i1 %pow2, %words",
-    "  br i1 %ok, label %go, label %einval",
-    "go:",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 %align, i64 %n, i64 0)",
-    "  %none = icmp eq ptr %q, null",
-    "  br i1 %none, label %enomem, label %done",
-    "done:",
-    "  store ptr %q, ptr %out",
-    "  ret i32 0",
-    "einval:",
-    "  ret i32 22",
-    "enomem:",
-    "  ret i32 12",
-    "}",
-    "",
-    "define ptr @__wrap_aligned_alloc(i64 %align, i64 %n) nounwind {",
-    "entry:",
-    "  %pow2 = call i1 @\"charmi:vg_pow2\"(i64 %align)",
-    "  br i1 %pow2, label %go, label %fail",
-    "go:",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 %align, i64 %n, i64 0)",
-    "  ret ptr %q",
-    "fail:",
-    "  ret ptr null",
-    "}",
-    "",
-    "define ptr @__wrap_memalign(i64 %align, i64 %n) nounwind {",
-    "entry:",
-    "  %q = call ptr @__wrap_aligned_alloc(i64 %align, i64 %n)",
-    "  ret ptr %q",
-    "}",
-    "",
-    "define ptr @__wrap_valloc(i64 %n) nounwind {",
-    "entry:",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 4096, i64 %n, i64 0)",
-    "  ret ptr %q",
-    "}",
-    "",
-    "define ptr @__wrap_pvalloc(i64 %n) nounwind {",
-    "entry:",
-    "  %up = add i64 %n, 4095",
-    "  %pages = and i64 %up, -4096",
-    "  %q = call ptr @\"charmi:vg_alloc\"(i64 4096, i64 %pages, i64 0)",
-    "  ret ptr %q",
-    "}",
-]
-
-/// The module of the wrappers for `triple` (one `supported`).
-pub fn valgrind_ir(triple: []u8, out: &mut List(u8)) Abort!void {
-    out.extend_from_slice("target triple = \"")?
-    targets.llvm_triple(triple, out)?
-    out.extend_from_slice("\"\n\n")?
-    lines(out, &HEAD)?
-    let (asm, constraint) = request_asm(targets.parse_triple(triple).arch)
-        ?? return Err(Abort.Internal)
-    out.extend_from_slice("  %r = call i64 asm sideeffect \"")?
-    out.extend_from_slice(asm)?
-    out.extend_from_slice("\", \"")?
-    out.extend_from_slice(constraint)?
-    out.extend_from_slice("\"(ptr %args, i64 0)\n")?
-    lines(out, &BODY)
 }
 
 /// `std.valgrind.request` (decision sanitizers): with `--valgrind`, the client-request sequence over the six words
@@ -347,23 +89,11 @@ pub fn client_request(
     call_asm(g, &mut fg.b, fty, f, &args)
 }
 
-fn lines(out: &mut List(u8), ls: [][]u8) Abort!void {
-    for l in ls {
-        out.extend_from_slice(l)?
-        out.push(10)?
-    }
-    Ok()
-}
-
-test "valgrind_ir: one request sequence per architecture" {
-    var out = List(u8).init(heap.page())
-    defer out.deinit()
-    valgrind_ir("x86_64-unknown-linux-gnu", &mut out)?
-    testing.expect(contains(out.as_slice(), "xchgq %rbx, %rbx"))?
-    testing.expect(contains(out.as_slice(), "define ptr @__wrap_malloc("))?
-    out.clear()
-    valgrind_ir("aarch64-unknown-linux-gnu", &mut out)?
-    testing.expect(contains(out.as_slice(), "orr x10, x10, x10"))?
-    testing.expect(supported("aarch64-unknown-linux-gnu"))?
+test "request_asm: one request sequence per supported architecture" {
+    testing.expect(request_asm(targets.X86_64).is_some())?
+    testing.expect(request_asm(targets.AARCH64).is_some())?
+    testing.expect(
+        supported("aarch64-unknown-linux-gnu") and supported("x86_64-unknown-linux-gnu"),
+    )?
     testing.expect(not supported("wasm32-wasi"))?
 }
