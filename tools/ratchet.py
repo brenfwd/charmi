@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 BASELINE = "tools/ratchet.json"
 CITATION_AREAS = ("charmc/src", "std", "tests", "docs", "tools", "editors", "examples")
-CITATION_EXEMPT = ("docs/decisions.md", "docs/decisions/")
+CITATION_EXEMPT = ("docs/decisions.md", "docs/decisions/", "tests/unit/data/xcli_nav/")  # the last: copies of repo text
 SELF_FILES = (BASELINE, "tools/ratchet.py", "tests/unit/test_ratchet.py")  # name the patterns, so they are not counted
 DECISION = re.compile(r"D-[0-9]{3,4}\b")
 HISTORY_WORDING = {
