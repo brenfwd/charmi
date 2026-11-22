@@ -11,7 +11,8 @@ description: >-
 ## Checklist (one pass, in order)
 
 1. `./x fmt <paths you touched>`
-2. `./x q regen` only if dump goldens, VS Code spec snapshots or decisions changed.
+2. `./x q regen` only if VS Code spec snapshots or decisions changed.  A change to what charmc dumps for a curated
+   case: `./x run -- uv run python tests/charmc/golden.py --update` and commit the readable diff.
 3. `./x q test <the tests you added or touched>` -- these names become `GATE_TESTS` -- and, for a compiler or std
    change, the corpus it can affect (`./x q test -k run/ -k reject/`).  **The last such run must come after your
    last code commit.**  If it did not, the report's first line says so in bold.

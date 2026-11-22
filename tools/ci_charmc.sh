@@ -8,7 +8,7 @@
 #                                       build stage's exit status in RCFILE
 #
 # The `charmc` stage: charmc's test blocks (`charmc test charmc`), the corpus
-# (run_tests.py), the dump goldens (tests/charmc/golden.py), the examples
+# (run_tests.py), the readable dump goldens (tests/charmc/golden.py), the examples
 # (examples/check.py), the tools' goldens (tests/charmc/tooling.py) and the
 # build cache (tests/charmc/test_buildcache.py).  Each step prints its seconds;
 # the stage fails if any step fails.
@@ -58,7 +58,7 @@ check)
     # The corpus and the examples: in the full tier the parallel `corpus` and `examples` stages already ran them
     # with this charmc (CHARMI_CHARMC_FULL_TIER=1), so only the charmc-only tier runs them here.
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python tests/run_tests.py
-    # the token / AST / module / CIR dumps of the corpus against tests/charmc/goldens/dumps/ (D-1476)
+    # the readable token / AST / module / CIR dumps of about 40 chosen cases against tests/charmc/goldens/dumps/
     step uv run python tests/charmc/golden.py
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
     # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)

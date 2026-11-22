@@ -1,12 +1,13 @@
-"""charmc's own dump goldens (M4, D-1475/D-1476, D-2483): the token, AST, module-graph and lowered-CIR dumps of every
-corpus case (tests/run, tests/reject, tests/test, package tests) and of every std module, as one digest per `MODE CASE`,
-one small file per case under tests/charmc/goldens/dumps/.
+"""charmc's readable dump goldens (M4, D-1475/D-1476, D-2483; cut to a curated set in w23): the token, AST,
+module-graph and lowered-CIR dumps (for a rejected program, its diagnostics) of about 40 chosen corpus cases, as plain
+text under tests/charmc/goldens/dumps/MODE/CASE.txt.  A change in what charmc emits for them shows as a readable diff
+in review.  The lane that changes the output runs `--update` and commits the diff; the train does not regenerate them.
+That every other corpus case still compiles and runs is the corpus' job (tests/run_tests.py).
 
-For non-`std/` corpus cases, `modules` and `cir` dumps exclude `<std>` internal modules/functions/vtables/unused libc
-externs (`filter_user_dump`), since `std/*.charmi` has its own dedicated golden files; this keeps `std` internal edits
-from dirtying 450–730 unrelated user corpus golden files (D-2483).
+For non-`std/` cases, `modules` and `cir` dumps exclude `<std>` internal modules/functions/vtables/unused libc
+externs (`filter_user_dump`), so `std` edits do not dirty user goldens (D-2483).
 
-    uv run python tests/charmc/golden.py                # check (exit 1 on a difference or a missing / extra case)
+    uv run python tests/charmc/golden.py                # check (exit 1 on a difference or a missing golden)
     uv run python tests/charmc/golden.py --update       # rewrite goldens/dumps/ from charmc's current output
     uv run python tests/charmc/golden.py -k NAME        # only cases whose name contains NAME
     uv run python tests/charmc/golden.py --show NAME MODE [--raw]
@@ -19,7 +20,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import difflib
-import hashlib
 import os
 import re
 import subprocess
@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 import run_tests  # noqa: E402
 from tests import compiler, jobserver  # noqa: E402
 
-GOLDENS = os.path.join(HERE, "goldens", "dumps")  # one CASE.txt per case
+GOLDENS = os.path.join(HERE, "goldens", "dumps")  # MODE/CASE.txt
 MODES = {
     "tokens": ["check", "--emit-tokens"],
     "ast": ["check", "--emit-ast"],
@@ -42,15 +42,29 @@ MODES = {
 }
 TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)
 
-LINUX_HOST_ONLY = {"cir std/heap/cexport.charmi", "cir reject/n002_export_reserved.charmi"}
+
+# The curated goldens, (mode, case): small cases spread over the language, the module graph and the diagnostics.
+# A rejected case's golden is its `cir` run (status and stderr); packages are directories.
+GOLDEN_CASES = [
+    *[("cir", f"run/{n}.charmi") for n in (
+        "main_void", "comptime_self_ref", "defer_block_argument", "errdefer_nullable_ptr", "fn_type_param_names",
+        "underscore_discard", "match_arm_ctor_type", "error_set_type_args", "try_from_keeps_facts", "array_len_const",
+        "fib_iter", "while_is_bind", "pattern_var_bindings", "dyn_constants", "list_indices",
+        "map_str_insert", "generics_linear", "interfaces_comptime", "slices_strings", "structs")],
+    *[("ast", f"run/{n}.charmi") for n in ("structs", "match_arm_ctor_type", "closure_result_unbound",
+                                           "pattern_var_bindings")],
+    *[("tokens", f"run/{n}.charmi") for n in ("main_void", "defer_block_argument")],
+    *[("modules", f"run/{n}/") for n in ("modules_basic", "modules_cycle", "pkg_visibility", "modules_interfaces",
+                                        "dep_path")],
+    *[("cir", f"reject/{n}.charmi") for n in (
+        "s001_linear_dyn_args", "t060_extern_scalar", "t001_generic_args", "b005_iface_default_escapes",
+        "t018_match_bare_constructors", "pipe_no_switch", "l009_linear_capture_nonlinear",
+        "t001_closure_bound_mismatch")],
+]
 EXTERN_SYM_RE = re.compile(r'extern\s+"[^"]*"\s+fn\s+@([A-Za-z0-9_$.:]+)\s*\(')
 IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 SYMBOL_END_RE = re.compile(r"\((?:%|\))")  # where a cir fn's parameter list starts
 CONST_DECL_RE = re.compile(r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]*)?=", re.M)
-
-
-def linux_host() -> bool:
-    return sys.platform.startswith("linux")
 
 
 class Case:
@@ -183,54 +197,54 @@ def dump_one(c: Case, mode: str, raw: bool = False, cc: list[str] | None = None)
         return "timeout"
 
 
-def digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+def golden_file(mode: str, case: str) -> str:
+    return os.path.join(GOLDENS, mode, case.rstrip("/") + ".txt")
 
 
-def golden_file(case: str) -> str:
-    return os.path.join(GOLDENS, case + ".txt")
-
-
-def read_goldens() -> dict[str, str]:
-    out: dict[str, str] = {}
-    if not os.path.isdir(GOLDENS):
-        return out
-    for d, _, files in os.walk(GOLDENS):
-        for fn in files:
-            if not fn.endswith(".txt"):
-                continue
-            path = os.path.join(d, fn)
-            case = os.path.relpath(path, GOLDENS)[: -len(".txt")]
-            with open(path, encoding="utf-8") as fh:
-                for line in fh:
-                    if line.strip():
-                        mode, _, h = line.rstrip("\n").partition(" ")
-                        out[f"{mode} {case}"] = h
-    return out
-
-
-def write_goldens(digests: dict[str, str]) -> None:
-    by_case: dict[str, list[str]] = {}
-    for key, h in sorted(digests.items()):
-        mode, _, case = key.partition(" ")
-        by_case.setdefault(case, []).append(f"{mode} {h}")
-    keep = set()
-    for case, lines in by_case.items():
-        path = golden_file(case)
-        keep.add(path)
-        text = "\n".join(lines) + "\n"
-        if os.path.exists(path) and open(path, encoding="utf-8").read() == text:
+def check_or_update(selected: list[tuple[str, str]], by_name: dict[str, Case], update: bool, jobs: int) -> int:
+    """Compare (or rewrite) the readable golden of every selected (mode, case); 1 when any differs."""
+    missing = [case for _, case in selected if case not in by_name]
+    if missing:
+        print(f"FAIL golden case(s) not in the corpus: {', '.join(missing)}")
+        return 1
+    with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+        got = list(ex.map(lambda mc: dump(by_name[mc[1]], mc[0]), selected))
+    bad = 0
+    for (mode, case), text in zip(selected, got):
+        path = golden_file(mode, case)
+        if update:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
             continue
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-    if os.path.isdir(GOLDENS):
-        for d, _, files in os.walk(GOLDENS, topdown=False):
-            for fn in files:
-                if fn.endswith(".txt") and os.path.join(d, fn) not in keep:
-                    os.remove(os.path.join(d, fn))
-            if d != GOLDENS and not os.listdir(d):
-                os.rmdir(d)
+        want = open(path, encoding="utf-8").read() if os.path.exists(path) else None
+        if want == text:
+            continue
+        bad += 1
+        print(f"FAIL {mode} {case}: " + ("no golden" if want is None else "differs") +
+              f" (show: `golden.py --show {case} {mode}`; update: `golden.py --update`)")
+        if want is not None:
+            diff = list(difflib.unified_diff(want.splitlines(keepends=True), text.splitlines(keepends=True),
+                                             fromfile="golden", tofile="current", n=2))
+            sys.stdout.writelines("  " + dl for dl in diff[:30])
+            if len(diff) > 30:
+                print(f"  ... ({len(diff) - 30} more diff lines)")
+    if update:
+        _remove_stale_goldens(selected)
+        print(f"golden: {len(selected)} goldens written")
+        return 0
+    print(f"golden: {len(selected) - bad} of {len(selected)} match; {bad} differ")
+    return 1 if bad else 0
+
+
+def _remove_stale_goldens(selected: list[tuple[str, str]]) -> None:
+    keep = {golden_file(mode, case) for mode, case in selected}
+    for d, _, files in os.walk(GOLDENS, topdown=False):
+        for fn in files:
+            if fn.endswith(".txt") and os.path.join(d, fn) not in keep:
+                os.remove(os.path.join(d, fn))
+        if d != GOLDENS and not os.listdir(d):
+            os.rmdir(d)
 
 
 def main(argv: list[str]) -> int:
@@ -245,16 +259,15 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--against", default="", metavar="CHARMC",
                     help="baseline charmc binary for --diff (default: master's cached wasm-head or charmc-O2)")
     a = ap.parse_args(argv)
-    cs = cases()
+    by_name = {c.name: c for c in cases()}
     if a.show:
-        for c in cs:
-            if c.name == a.show[0]:
-                print(dump(c, a.show[1], raw=a.raw))
-                return 0
-        print("no such case", file=sys.stderr)
-        return 2
+        if a.show[0] not in by_name:
+            print("no such case", file=sys.stderr)
+            return 2
+        print(dump(by_name[a.show[0]], a.show[1], raw=a.raw))
+        return 0
     if a.diff:
-        target = next((c for c in cs if c.name == a.diff[0]), None)
+        target = by_name.get(a.diff[0])
         if target is None:
             print("no such case", file=sys.stderr)
             return 2
@@ -266,47 +279,8 @@ def main(argv: list[str]) -> int:
         after = dump(target, a.diff[1], raw=a.raw).splitlines(keepends=True)
         sys.stdout.writelines(difflib.unified_diff(before, after, fromfile=f"baseline ({other})", tofile="current"))
         return 0
-    sel = [c for c in cs if not a.k or any(k in c.name for k in a.k)]
-    jobs = [(c, m) for c in sel for m in MODES]
-    with concurrent.futures.ThreadPoolExecutor(a.j) as ex:
-        got = list(ex.map(lambda cm: digest(dump(*cm)), jobs))
-    now = {f"{m} {c.name}": h for (c, m), h in zip(jobs, got)}
-    old = read_goldens()
-    if a.update:
-        if a.k:
-            old.update(now)
-            now = old
-        write_goldens(now)
-        print(f"golden: {len(now)} digests written")
-        return 0
-    bad = [k for k, v in now.items() if k in old and old[k] != v and not (k in LINUX_HOST_ONLY and not linux_host())]
-    new = [k for k in now if k not in old]
-    gone = [] if a.k else [k for k in old if k not in now]
-    baseline = os.path.expanduser("~/.cache/charmi-ci/charmc-O2/latest/charmc")
-    by_name = {c.name: c for c in cs}
-    shown_diffs = 0
-    for k in bad:
-        mode_k, case_k = k.split(" ", 1)
-        print(f"FAIL {k}: expected {old[k]}, got {now[k]} "
-              f"(show: `golden.py --show {case_k} {mode_k}`; update: `./x regen`)")
-        if shown_diffs < 3 and os.path.isfile(baseline) and os.path.abspath(baseline) != os.path.abspath(compiler.charmc_binary()):
-            c_obj = by_name.get(case_k)
-            if c_obj is not None:
-                b_lines = dump_one(c_obj, mode_k, cc=[baseline]).splitlines(keepends=True)
-                a_lines = dump_one(c_obj, mode_k).splitlines(keepends=True)
-                diff = list(difflib.unified_diff(b_lines, a_lines, fromfile="master", tofile="current", n=2))
-                if diff:
-                    shown_diffs += 1
-                    for dl in diff[:30]:
-                        sys.stdout.write("  " + dl)
-                    if len(diff) > 30:
-                        print(f"  ... ({len(diff) - 30} more diff lines)")
-    for k in new:
-        print(f"FAIL {k}: no golden (run `./x regen` or `uv run python tests/charmc/golden.py --update`)")
-    for k in gone:
-        print(f"FAIL {k}: golden for a case that is gone")
-    print(f"golden: {len(now) - len(bad) - len(new)} of {len(now)} match; {len(bad)} changed, {len(new)} new, {len(gone)} gone")
-    return 1 if bad or new or gone else 0
+    selected = [(m, c) for m, c in GOLDEN_CASES if not a.k or any(k in c for k in a.k)]
+    return check_or_update(selected, by_name, a.update, a.j)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 | Errors | a new code needs its entry in the error-code tables (`./x doc internals "Error codes"`) and a `tests/reject/` case |
 | Editor | `charmc/src/lsp/` (hover, completion, actions), `tests/lsp/`, VS Code snapshots (`./x regen`) |
 | Docs | `docs/spec.md`, `docs/by-example/`, a decision (`./x decision new <slug> "Title"`) |
-| Tests | `tests/run/` (works), `tests/reject/` (diagnostics), `tests/test/`, goldens via `./x regen` |
+| Tests | `tests/run/` (works), `tests/reject/` (diagnostics), `tests/test/`, curated charmc dump goldens via `golden.py --update`, snapshots via `./x regen` |
 
 ## Using the feature inside charmc or std: two phases
 

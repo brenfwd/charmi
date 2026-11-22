@@ -13,7 +13,7 @@ start it in the background); red means not queued.
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next train
 
-A merge conflict only in generated files (goldens, VS Code snapshots)
+A merge conflict only in generated files (VS Code snapshots)
 takes either side, and the regen stage regenerates them; any other conflict merges nothing of that lane, logs
 `CONFLICT <lane> <files>` and waits for a fixer to push the resolved merge to origin/integ.  A red stage logs
 `RED <stage> ... (./x why queue)`, but first the runner bisects: it probes prefixes of the train (master plus the
@@ -501,7 +501,7 @@ class Steps:
         return self.sh("preflight", os.path.join(self.worktree, "x"), "preflight", timeout=900)
 
     def regen(self) -> tuple[bool, str]:
-        """Goldens, VS Code snapshots and decision numbers of the merged tree, committed."""
+        """VS Code snapshots and decision numbers of the merged tree, committed (seconds; no charmc)."""
         ok, out = self.sh("regen", "sh", os.path.join(self.worktree, "tools", "coord", "regen.sh"),
                           env={"L": self.log_dir})
         steps = re.findall(r"^regen: (.+ \d+ s)$", out, re.MULTILINE)

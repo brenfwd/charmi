@@ -37,7 +37,7 @@ branch from `origin/integ` and is pushed fast-forward to `origin/integ` (`charmi
 | `GATE REFUSED: ... not rebased` | origin/<trunk> moved | `./x rebase` |
 | `GATE REFUSED: ... needs the full gate` | paths outside the smoke tier (`tools/affected.py --explain`) | `./x gate full` |
 | `fmt --check FAIL` only | unformatted file | `./x fmt`, commit |
-| `charmc` stage FAIL on goldens | dump goldens changed | `./x q regen`, review `git diff --stat`, commit |
+| `charmc` stage FAIL on goldens | a curated dump golden differs | `golden.py` prints the diff; if intended `./x run -- uv run python tests/charmc/golden.py --update`, commit |
 | stage 1 cannot compile `charmc/` or `std/` | they use a feature newer than the wasm seed | skill `charmi-seed` (phase A / phase B) |
 | `bootstrap` FAIL (stage 2 != stage 3) | nondeterminism or a miscompile in charmc | a deep bug: `tools/bootstrap_diff.py`, strongest model |
 | `performance (serial) FAIL` | a CPU-time budget | re-run alone: `./x q -- uv run python tests/run_tests.py --perf`; never widen a budget because it failed under load |

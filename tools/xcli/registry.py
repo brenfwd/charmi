@@ -49,7 +49,7 @@ COMMANDS = (
             "coord"),
     Command("lint", "lint [-q]", "Seconds: the fast lint tests behind cross-lane breaks (codes, check keys, corpus, flags); exit 1 on any", INNER,
             "coord"),
-    Command("regen", "regen [--spec-only]", "Regenerate dump goldens, VS Code spec snapshots, and decisions", INNER,
+    Command("regen", "regen [--no-commit]", "Regenerate VS Code spec snapshots and decision numbers (no charmc needed)", INNER,
             "coord",
             needs_slice=True),
     Command("run", "run [--] <cmd...>", "Run any command inside PATH + idempotent charmi.slice 8G scope", INNER, "coord",

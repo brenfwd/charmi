@@ -683,7 +683,7 @@ if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
 fi
 # The charmc stages, at t=0 in every tier.  HEAD's charmc is built
 # above, so charmc-build only finds it in the cache; the charmc stage (charmc's
-# test blocks, one compile of about 2.8 GB, then the dump goldens with job
+# test blocks, one compile of about 2.8 GB, then the curated dump goldens with job
 # tokens) runs beside the other stages: measured 2026-11-11, the full tier
 # with it stays inside one MemoryMax=8G scope at CHARMI_CI_JOBS=8 (D-1479;
 # D-1362 had run it after the parallel stages when charmc-build was a 6.2 GB
