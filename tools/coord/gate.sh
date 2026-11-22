@@ -151,9 +151,12 @@ grep -q -e '--affected' ci.sh && grep -q -e '--stage2-only' scripts/bootstrap.sh
 [ -n "$aff" ] && need_bs=1
 npf=""
 grep -q -e '--no-preflight' ci.sh && npf=" --no-preflight"
+# The train's full gate samples variants and cache cases, seeded by the tree hash (master-ci runs them all).
+smp=""
+grep -q -e '--sample' ci.sh && smp=" --sample"
 
 case $mode in
-    full) main="./ci.sh$aff$npf"; tag=full; tmo=6000 ;;
+    full) main="./ci.sh$aff$npf$smp"; tag=full; tmo=6000 ;;
     smoke)
         grep -q -e '--smoke' ci.sh || { echo "GATE REFUSED: this ci.sh has no --smoke tier; rebase or run ./x gate full"; exit 3; }
         main="./ci.sh --smoke --affected$npf"; tag=smoke; tmo=2400 ;;

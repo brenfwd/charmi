@@ -35,6 +35,17 @@ ALL = CI_STAGES + BOOTSTRAP_STAGES
 EVERY_CI = CI_STAGES
 UNKNOWN = ALL
 
+# The bootstrap runs (`./ci.sh --bootstrap --affected`, the train's gate) only for a change to these or to charmc/:
+# the compiler changed.  A std/ change does not run it (every other stage builds std's tests, and the gate builds
+# HEAD's charmc from the wasm seed anyway); tools/master_ci.sh runs the bootstrap on every master.
+BOOTSTRAP_INPUTS = (
+    "ci.sh", "scripts/*", "bootstrap/*", "third_party/*", "tests/charmc/wasm_build.py", "tools/wasm_seed.py",
+    "tools/wasi_sdk.py", "tools/vendored.py", "tools/cache_entry.py", "tools/cbuild.py", "tools/cdep_build.py",
+    "tools/deps.py", "tools/dep_patches.py", "tools/cheaders.py", "tools/embed_vendored.py", "tools/staticlink.py",
+    "tools/targets.py", "tools/toolchain_index.py", "tools/llvm_*.py", "tools/*_build.py", "tools/bootstrap_diff.py",
+    "tools/_common.py",
+)
+
 RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # Developer tooling that no CI stage runs: only its own unit tests can see a change to it.
     (("tools/coord/queue_runner.py", "tools/coord/merge_queue.py", "tools/lint.py"), ("corpus",),
@@ -43,11 +54,13 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # below): only their unit tests read them, and they run in `corpus`.
     (("tools/xcli/*", "tools/xcore/*", ".xcli/*"), ("corpus",),
      "tests/unit/test_xcli_*.py (the unit tests run in the corpus stage)"),
-    # The test machinery: everything.
-    (("ci.sh", "x", "Makefile", "tools/*", "scripts/*", "bootstrap/*", "pyproject.toml", "uv.lock",
-      "tests/run_tests.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
-      "tests/charmc/wasm_build.py", "tests/gitrepo.py"),
-     ALL, "the test machinery or the toolchain"),
+    # What builds charmc, and so the bootstrap: the seed, the LLVM pin and vendored libraries (third_party/),
+    # the bootstrap scripts, the wasm route and the tools that build the static libraries.
+    (BOOTSTRAP_INPUTS, ALL, "the seed, the LLVM pin or what builds charmc: everything, the bootstrap too"),
+    # The rest of the test machinery: every stage but the bootstrap (it reads none of it).
+    (("x", "Makefile", "tools/*", "scripts/*", "pyproject.toml", "uv.lock", "tests/run_tests.py", "tests/jobserver.py",
+      "tests/procs.py", "tests/compiler.py", "tests/gitrepo.py"),
+     CI_STAGES, "the test machinery (no bootstrap: it does not build charmc)"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
     (("docs/bootstrap.md",), ("corpus",), "tests/unit/test_bootstrap.py reads its fenced commands"),
     (("docs/spec.md",), ("corpus", "vscode", "performance"),
@@ -67,7 +80,8 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("charmc/tests/*", "charmc/testdata/*", "charmc/CONVENTIONS.md"), ("charmc", "fmt"), "charmc's test data"),
     # The compiler and the standard library: every stage (cross and static then narrow themselves by the
     # IR-hash oracle, tools/irhash.py).
-    (("charmc/*", "std/*"), EVERY_CI + ("bootstrap",), "the compiler or the standard library"),
+    (("charmc/*",), EVERY_CI + ("bootstrap",), "the compiler"),
+    (("std/*",), EVERY_CI, "the standard library (not the bootstrap: charmc/ and the seed decide it)"),
     # The charmc stage's own scripts and goldens (tools/ci_charmc.sh; build.py is above).
     (("tests/charmc/bootstrap_corpus.py", "tests/known_failures.txt"), ("bootstrap_full",), "the stage-2 corpus"),
     (("tests/charmc/*",), ("charmc",), "the charmc stage's goldens and tools tests"),

@@ -126,7 +126,7 @@ export PATH
 # position; every other argument passes through, in order, to tests/run_tests.py
 # (or, under --bootstrap, to scripts/bootstrap.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
-no_preflight=""; cache_smoke=""
+no_preflight=""; cache_smoke=""; sample_seed=""
 remote=${CHARMI_CI_REMOTE:-}
 n=$#
 while [ "$n" -gt 0 ]; do
@@ -140,6 +140,8 @@ while [ "$n" -gt 0 ]; do
         --bootstrap) bootstrap=1 ;;
         --no-preflight) no_preflight=1 ;;
         --cache-smoke) cache_smoke=1 ;;
+        --sample) sample_seed=$(git rev-parse 'HEAD^{tree}') ;;
+        --sample=*) sample_seed=${a#--sample=} ;;
         --affected=*) affected=1; affected_base=${a#--affected=} ;;
         --smoke) smoke=1; quick=1 ;;
         --only=*) only=$(echo "${a#--only=}" | tr ',' ' ') ;;
@@ -174,6 +176,11 @@ done
 # cannot reach charmc's build.  The post-push master run
 # (tools/master_ci.sh) runs every tier in full on each new origin/master: what
 # a skipped stage would have caught is found there, after landing.
+# `--sample[=SEED]` (the train's gate; tools/coord/gate.sh): the corpus stage builds each case with one of the
+# variant flag sets (every 8th case with all five) and --cache-smoke picks its cases by SEED, so the stage costs
+# about a third as much; SEED defaults to HEAD's tree hash, so a RED reproduces with the same tree or
+# `--sample=SEED` (printed below).  Unsampled runs (tools/master_ci.sh, a plain ./ci.sh) cover every case and
+# variant: what the sample skipped is found there, after landing.
 # `--smoke` (D-1480): the quick tier plus fmt --check, charmc's dump and tools
 # goldens, the VS Code tests and the lane's own tests (GATE_TESTS="tests.unit.test_x
 # NAME std.x ...": `./x test` targets, split per runner); with
@@ -200,6 +207,11 @@ elif [ -n "$affected" ]; then
         "${affected_stages:-no stage}"
     sed -n '1,40p' "${TMPDIR:-/tmp}/charmi-affected.$$"
     rm -f "${TMPDIR:-/tmp}/charmi-affected.$$"
+fi
+sample_args=""
+if [ -n "$sample_seed" ]; then
+    sample_args="--sample-seed=$sample_seed"
+    echo "ci.sh: SAMPLED (variants and cache cases chosen by seed $sample_seed; reproduce: ./ci.sh --sample=$sample_seed)"
 fi
 # The vendored static libraries (LLVM-libc, aws-lc, SQLite, libc++, zlib/zstd) are built once, before any stage: after
 # a cache-key change a fresh host would otherwise fail most stages with D012.  Idempotent and locked
@@ -719,7 +731,7 @@ else
     maybe_start corpus "corpus + variants + unit" env CHARMI_PERF=skip CHARMI_CROSS=skip CHARMI_STATIC=skip \
         CHARMI_FRONT_DIGESTS=corpus \
         CHARMI_TRAP_AUDIT=corpus uv run --group bindgen python tests/run_tests.py --unit \
-        --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit -j "$jobs" "$@"
+        --also-variants="-O2;-Os;-g;-O2 -g;-Os -g" --check-front-unchanged --trap-audit $sample_args -j "$jobs" "$@"
     # Phase 7c (decisions D-440, D-2485), back with charmc's build cache (phase 12a): every run, reject and test case
     # judged twice, the second build from the build cache (spec 8.7), at -O0 (plus one run case with -g).  Under
     # --affected, when no cache/driver/harness file changed, --cache-smoke exercises ~32 representative cases + remote
@@ -731,7 +743,7 @@ else
             [ "$(python3 -I tools/affected.py --cache-mode --base "$affected_base" 2>/dev/null)" = "smoke" ]; then
         cache_flag=--cache-smoke
     fi
-    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py "$cache_flag" -j "$jobs"
+    maybe_start cache_twice "build cache (--cache-twice)" uv run python tests/run_tests.py "$cache_flag" $sample_args -j "$jobs"
     # (The cross stage started first, above.)
     # The standard library's own `test` blocks (phase 5a, decisions D-217).
     # Phase 7d (decisions D-453): static executables against LLVM-libc; skips,

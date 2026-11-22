@@ -1057,6 +1057,8 @@ class Options:
         # with, from the same front end as its default build, reported as a
         # second list of results (what a ``--variants`` run of them prints).
         self.also_variants: list[list[str]] = []
+        # ``--sample-seed``: when set, a case builds with some of ``also_variants`` only (``sample_variants``).
+        self.sample_seed = ""
         # ``--no-shared-front-end``: a compile per flag set, as before.
         self.share_front_end = True
         # ``--check-front-unchanged``: each shared front end is digested
@@ -1355,6 +1357,9 @@ def same_tmp(text: str) -> str:
 
 
 def run_case_once(case: TestCase, opts: Options) -> tuple[Result, Result | None]:
+    if opts.sample_seed != "" and len(opts.also_variants) > 0:
+        opts = copy.copy(opts)
+        opts.also_variants = sample_variants(case.name, opts.also_variants, opts.sample_seed)
     also = (case.kind == "run" or case.kind == "test") and len(opts.also_variants) > 0
     if case.path == "":
         r = Result(case, TEST_BUG, f"cannot read the {MANIFEST_NAME} of this package test")
@@ -2456,6 +2461,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cache-smoke", action="store_true",
                     help="fast pre-merge subset of --cache-twice (~32 representative run/reject/test/package cases, "
                          "including -g and file:// remote cache legs; D-2485)")
+    ap.add_argument("--sample-seed", default="", metavar="SEED",
+                    help="sample the gate's work, deterministically from SEED (./ci.sh --sample: HEAD's tree hash): "
+                         "each case is built with one of the --also-variants flag sets, every "
+                         f"{FULL_VARIANTS_EVERY}th case with all of them, and --cache-smoke picks its cases by SEED; "
+                         "the same SEED reproduces the same run (master-ci runs unsampled)")
     ap.add_argument("--cache-twice-remote", type=int, default=REMOTE_EVERY, metavar="N",
                     help="with --cache-twice: every Nth case (by a stable hash of its name) is also built by a writer "
                          "and a reader of a file:// remote with empty local caches (phase 12l); 0: none, 1: all "
@@ -2463,8 +2473,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def select_cache_smoke(cases: list[TestCase]) -> list[TestCase]:
-    """Deterministic ~32-case representative sample across single/multi run, reject, and test cases (D-2485)."""
+FULL_VARIANTS_EVERY = 8  # --sample-seed: one case in this many is built with every variant flag set
+
+
+def sample_hash(seed: str, *parts: str) -> int:
+    return zlib.crc32("\0".join(((seed,) if seed != "" else ()) + parts).encode("utf-8"))
+
+
+def sample_variants(case_name: str, flag_sets: list[list[str]], seed: str) -> list[list[str]]:
+    """The flag sets ``case_name`` is built with under ``--sample-seed``: every FULL_VARIANTS_EVERYth case (by
+    a hash of the seed and its name) gets all of ``flag_sets``, the others one, so each set is still exercised
+    on about a fifth of the corpus and the sets a case gets change with the seed."""
+    if sample_hash(seed, case_name, "all") % FULL_VARIANTS_EVERY == 0:
+        return flag_sets
+    return [flag_sets[sample_hash(seed, case_name) % len(flag_sets)]]
+
+
+def select_cache_smoke(cases: list[TestCase], seed: str = "") -> list[TestCase]:
+    """Deterministic ~32-case representative sample across single/multi run, reject, and test cases (D-2485);
+    a non-empty ``seed`` (--sample-seed) rotates which cases of each kind are picked."""
     quotas = {
         ("run", False): 12,
         ("run", True): 4,
@@ -2476,7 +2503,7 @@ def select_cache_smoke(cases: list[TestCase]) -> list[TestCase]:
     picked: set[str] = set()
     for key, limit in quotas.items():
         bucket = [c for c in cases if (c.kind, c.multi) == key]
-        bucket.sort(key=lambda c: (zlib.crc32(c.name.encode("utf-8")), c.name))
+        bucket.sort(key=lambda c: (sample_hash(seed, c.name), c.name))
         for c in bucket[:limit]:
             picked.add(c.name)
     return [c for c in cases if c.name in picked]
@@ -2523,6 +2550,7 @@ def main(argv: list[str]) -> int:
         opts.variants = parse_flag_sets(args.variants)
     if args.also_variants.strip() != "":
         opts.also_variants = parse_flag_sets(args.also_variants)
+    opts.sample_seed = args.sample_seed
     opts.share_front_end = not args.no_shared_front_end
     # The unit tests these replace are skipped (CHARMI_FRONT_DIGESTS=corpus,
     # CHARMI_TRAP_AUDIT=corpus) only when the corpus does their whole job:
@@ -2550,7 +2578,7 @@ def main(argv: list[str]) -> int:
 
     cases = select(discover(TESTS_DIR), args.filters)
     if args.cache_smoke and not args.cache_twice and len(args.filters) == 0:
-        cases = select_cache_smoke(cases)
+        cases = select_cache_smoke(cases, args.sample_seed)
     if args.cache_twice or args.cache_smoke:
         opts.cache_twice = True
         default_remote = 8 if (args.cache_smoke and not args.cache_twice and args.cache_twice_remote == REMOTE_EVERY) else args.cache_twice_remote
