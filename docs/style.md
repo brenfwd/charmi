@@ -363,3 +363,68 @@ cannot decide well from the code alone and that are read only from the
 source (so formatting is idempotent): blank lines between statements,
 whether a one-statement block or a struct literal starts with a line break,
 and where own-line comments are.
+
+## Naming in the standard library
+
+`charmc fmt` fixes the layout; these rules fix the names, so that an API can
+be guessed before it is looked up.  They bind `std/` and are the default for
+packages.  The rules are numbered (C1, A2, ...): `tools/std-renames.tsv` and
+the `std-names` lint (`docs/proposals/w23-std-renames.md`) cite them.
+
+**Constructors**
+
+| Rule | Spelling | Example |
+|---|---|---|
+| C1 | `init(...)` is the primary constructor; there is no `new` | `List(u8).init(a)`, `Ipv4Addr.init(127, 0, 0, 1)` |
+| C2 | variants are `init_<what>`, conversions `from` / `from_<source>`, other named constructors a plain noun or adjective, never `new_*` | `init_capacity(a, n)`, `init_like(&other)`, `String.from_utf8(a, b)`, `Roots.system()`, `Rng.seeded(s)` |
+| C3 | `open` acquires an existing named resource; `create` makes a new file; `connect` / `bind` / `listen` for sockets | `fs.open(path)`, `fs.create(path)`, `sqlite.Conn.open(a, target)` |
+
+**Release**
+
+| Rule | Spelling | Example |
+|---|---|---|
+| D1 | `deinit(self) void` frees memory and cannot fail (`mem.Deinit`); `mem.dispose(T, x)` is the generic form | `list.deinit()` |
+| D2 | `close(self) E!void` ends an OS resource (a descriptor, a handle, a connection) or a stream whose last write can fail, and returns that error (`io.Closer`) | `file.close()?`, `sock.close()?` |
+
+A channel end's `close` is the one `void` close: it ends no OS resource.
+`seal` / `open` are AEAD verbs, `release` a SQL savepoint verb; neither is a
+destructor.
+
+**Accessors and verbs**
+
+| Rule | Spelling | Example |
+|---|---|---|
+| A1 | every sized type has `len()` and `is_empty()` | `chain.len()`, `chain.is_empty()` |
+| A2 | `count(x)` counts occurrences of `x`; a tally is `<noun>_count()` | `s.count("ab")`, `hist.sample_count()` |
+| A3 | `get(k)` looks up by key or index and answers `?T` / `?&T`; `get()` with no argument lends a wrapper's value; `at(i)` is a position on a type whose `get` takes a key, or the place attached to an error | `map.get(&k)`, `boxed.get()`, `json.at(2)`, `e.at(Op.Open, path)` |
+| A4 | `push` adds at an end, `insert` by key or index, `append(&mut other)` moves another collection in, `extend_from_slice` copies; `add` is arithmetic only | `xs.push(x)?`, `set.insert(x)?`, `counter.add(1)` |
+| A5 | `as_slice()` / `as_bytes()` / `as_str()` lend a view; `to_*` returns a copy; `into_*` consumes; `iter()` walks elements, `entries()` key/value pairs | `out.as_slice()`, `nonce.to_bytes()`, `s.into_list()` |
+| A6 | a deep copy is `clone()` | `cert.clone()?` |
+
+**Parameters**
+
+| Rule | Spelling |
+|---|---|
+| P1 | order: `self`, then `comptime` type parameters, then capabilities (`&Fs`, `&Net`, `&Env`), then the allocator, then the rest: `resolve(net, a, host, port)`, `try_parse(T, a, argv)` |
+
+**Errors**
+
+| Rule | Spelling | Instead of |
+|---|---|---|
+| E1 | `Invalid<What>` for input that breaks a rule; bare `Invalid` when the type says what | `Bad*`, `Malformed`, `Not<What>`, `WrongKind` |
+| E2 | `EndOfInput` when input ends too early | `EndOfStream`, `UnexpectedEnd`, `Truncated`, `StreamEnd` |
+| E3 | `Too<Adjective>` for a limit (`TooLarge`, `TooLong`, `TooDeep`, `TooMany<What>`) | `LimitExceeded`, `NestingTooDeep` |
+| E4 | `<What>Mismatch` for a value that differs from the expected one | `WrongKind` |
+| E5 | a variant wrapping another error is named for its source: `Io(IoError)`, `Crypto(CryptoError)` | `TransportError`, `AppError` |
+| E6 | `OutOfMemory` for every allocation failure (`@from(AllocError)`) | `Alloc` |
+| E7 | `NotFound`, `AlreadyExists`, `PermissionDenied`, `TimedOut`, `Closed`, `WouldBlock`: `io.ErrorKind`'s words | `Timeout` |
+| E8 | an error type is `<Domain>Error` (`IoError`, `WireError`): it is imported and used unqualified | `Error` |
+
+**Modules**: one type family per file under 1,500 lines (`std/collections/list.charmi`, re-exported by
+`std.collections`); test data lives under `tests/`, not `std/`; one module per job (no second `ct`).
+
+**Compared with Rust, Zig and Go.**  Zig spells constructors `init` / `initCapacity` and destructors `deinit`
+with the allocator first, as here; Rust uses `new` / `with_capacity` and `Drop`, Go `NewX` and `Close() error`.
+Charmi has linear types instead of `Drop`, so release is an explicit call and its name says what it does:
+`deinit` cannot fail, `close` can (Go's rule).  Rust's `len` / `is_empty`, `get -> Option`, `as_` / `to_` /
+`into_` and `clone` are kept unchanged.  Rust's `io::ErrorKind` and gRPC's status names are the error words.
