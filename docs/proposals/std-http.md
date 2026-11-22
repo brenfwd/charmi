@@ -1,6 +1,6 @@
 # std.http: an HTTP/1.1 server and client
 
-Status: slice 1 (lane std-http, wave 23).  Checklist: `docs/checklists/w23-std-http.md`.
+Status: slice 1 (lanes std-http and std-http-2, wave 23).  Checklist: `docs/checklists/w23-std-http.md`.
 
 ## Why
 
@@ -16,8 +16,8 @@ each program.
 |---|---|
 | Concurrency | `std.fiber`: one fiber per connection on a `Scheduler`; blocking-style code, parks on I/O |
 | Sockets | `fiber.Listener` / `fiber.Conn` (non-blocking `std.net`), `fiber.connect` (works on and off fibers) |
-| Shutdown | `std.os.signal.listen` into an `Inbox(Signal)`, `fiber.select` on listener + inbox (example 46's shape) |
-| Request parsing | `examples/http/src/http/parse.charmi` (D-1851 limits and statuses), moved to `std/http/parse.charmi` |
+| Shutdown | `std.os.signal.listen` into an `Inbox(Signal)`, `fiber.select` on listener + inbox (example 46's shape); a sealed `sync.Channel` as the broadcast to connections and the background task (`fiber.select_consumer`, with the idle timeout as its deadline) |
+| Request parsing | `examples/http/src/http/parse.charmi` (D-1851 limits and statuses), moved to `std/http/parse.charmi`; `examples/http` now imports it |
 | JSON | `json.encode` (reflection) for responses, `json.decode_text` for request bodies |
 | Static files | `@embed_dir` / `std.embed.Entry` (sha256 computed by the compiler = ETag) |
 | TLS client | `std.crypto.tls.ClientConfig` (aws-lc; system roots, SNI, host check) over a `fiber.Conn` |
@@ -49,9 +49,15 @@ import std.http
 
 const SITE = @embed_dir("site")
 
-fn hello(req: &http.Request, res: &mut http.Response) !void { res.text("hello\n") }
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("hello\n")
+    Ok()
+}
 
-fn site(req: &http.Request, res: &mut http.Response) !void { res.file(req, SITE.entry(req.param("path") ?? "")) }
+fn site(req: &http.Request, res: &mut http.Response) !void {
+    res.file(req, SITE.entry(req.param("path") ?? ""))  // 404, 304 on a matching If-None-Match, or the bytes
+    Ok()
+}
 
 pub fn main(env: Env) !void {
     defer env.finish()
@@ -59,7 +65,20 @@ pub fn main(env: Env) !void {
 }
 ```
 
-`serve` runs until SIGINT or SIGTERM, then stops accepting and lets live requests finish.
+`serve` runs until SIGINT or SIGTERM, then stops accepting and lets live requests finish; a kept-alive connection
+waiting for its next request is woken by the stop at once and closes (no polling tick).
+
+Work beside the server (a notifier, a cache refresh) is a task, not a copy of `serve_with`:
+
+```charmi
+fn notifier(app: &App, stop: http.Stop) void {
+    while stop.sleep(Duration.from_secs(5)) {        // false at once on SIGINT / SIGTERM
+        app.push_new()
+    }
+}
+
+http.serve_with_task(&env, addr, &app, routes, notifier)
+```
 
 A JSON API with state (handlers with three parameters get `&S` first; mutation goes through `Cell`/`fiber.lock`
 since every connection's fiber holds the same `&S`):
@@ -71,6 +90,7 @@ fn add(app: &App, req: &http.Request, res: &mut http.Response) !void {
     let user = req.bearer()?                       // 401 without `Authorization: Bearer ...`
     let todo = req.json(NewTodo)?                  // 400 on a bad body
     res.status(201).json(&app.insert(user, todo)?)
+    Ok()
 }
 
 http.serve_with(&env, addr, &app, (
@@ -120,8 +140,18 @@ Every limit of D-1851 holds (`Limits`: request line 8 KiB, 64 fields, 16 KiB hea
 Content-Lengths, a repeated Transfer-Encoding, any coding but `chunked`, Transfer-Encoding in HTTP/1.0, a bare LF
 or CR, whitespace before a colon, an obsolete line fold, a missing or repeated Host: 400 (501 for an unknown
 coding) and the connection closes.  The chunked body is scanned incrementally (state kept between reads, so a
-1-byte drip costs linear time).  Each read wait has a timeout (`Options.read_timeout`, 30 s), so a slow-loris
-client holds one fiber at most that long between bytes; a whole head must arrive within `Options.head_timeout`.
+1-byte drip costs linear time); a head that never ends a line is rejected once it is past the limits (414 or 431),
+not buffered without bound.  A target holding `#` is 400; an `Expect` other than `100-continue` is 417, and an
+HTTP/1.0 client's `Expect` is ignored.  Each read wait has a timeout (`Options.read_timeout`, 30 s), so a slow-loris
+client holds one fiber at most that long between bytes (a deadline for a whole head is a later slice, below).
+Field names and methods the program sends (`res.header`, `Fetch.headers`, `Fetch.method`) must be tokens and values
+free of CR, LF and NUL (`parse.valid_field`), so neither side can split a message.  The client follows at most 8
+interim (1xx) responses.
+
+Reviewed adversarially (checklist item 13): the parser held against smuggling (CL+TE, duplicate or differing
+Content-Length, TE not exactly `chunked`, obs-fold, bare CR/LF, space before a colon), length and chunk-size
+overflow, and out-of-bounds slicing; the findings fixed are those of the paragraph above, the others are recorded in
+the limits below.
 
 ## Comparison
 
@@ -140,9 +170,11 @@ plain blocking code (fibers), with none of axum's async colouring; unlike Go the
 
 1. `http.serve(&env, addr, routes)`: hobby; Ctrl-C stops it.
 2. `http.serve_with(&env, addr, &state, routes)`: state, JSON, auth.
-3. `http.Server.bind(&env, addr, options)` + `srv.run(&state, routes)` on your own `Scheduler`: tests, several
-   servers in one program, a stop message instead of a signal, `Options` (limits, timeouts).
-4. Later slices: TLS server (`Options.tls`), one scheduler per core over `SO_REUSEPORT`, middleware tuples
+3. `http.serve_with_task(&env, addr, &state, routes, task)`: a background job beside the server, stopped with it.
+4. `http.Server.bind(&env, addr, options)` + `srv.run(&state, routes, &mut stops)` (or `run_with_task`) on your own
+   `Scheduler`: tests, several servers in one program, a stop message instead of a signal, `Options` (limits,
+   timeouts).
+5. Later slices: TLS server (`Options.tls`), one scheduler per core over `SO_REUSEPORT`, middleware tuples
    (logging, metrics through std.metrics, CORS), HTTP/2 behind the same `Request`/`Response`, connection pooling
    and redirects in `http.Client`.
 
@@ -151,4 +183,11 @@ plain blocking code (fibers), with none of axum's async colouring; unlike Go the
 - No server TLS (put it behind a proxy, or slice 2).  The client speaks TLS 1.2+ with system roots.
 - One scheduler thread per `Server`.
 - A streaming handler learns of shutdown only when its next write fails or its own inbox closes.
-- The client sends `Connection: close` (no pooling) and does not follow redirects.
+- The client sends `Connection: close` (no pooling) and does not follow redirects.  `ClientResponse.into_body()`
+  hands the body over without a copy.
+- No deadline for a whole head or body (only `read_timeout` between bytes) and no cap on concurrent connections;
+  when no fiber can be spawned the accept loop serves that connection itself.  Both are for the slice with
+  per-core schedulers.
+- Paths and parameters are raw: no percent-decoding, no `..` or `//` normalisation (`res.file` only looks the
+  name up in an embedded tree, so it cannot leave it).  A handler that maps `{*rest}` to a file system must check it.
+- Trailer fields of a chunked body are bounded by `header_bytes` and dropped unvalidated.
