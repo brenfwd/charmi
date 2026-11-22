@@ -25,6 +25,7 @@ import hir.HLocal
 import hir.Hir
 import ids
 import ids.TypeId
+import std.collections.List
 import sema.aggregates
 import sema.body.BodyScopes
 import sema.builtins
@@ -507,6 +508,106 @@ pub fn check_expr(
         Some(n) => n.kind,
         None => return Err(Abort.Internal),
     }
+    let first = HirMark { exprs: ck.hir.exprs.len(), locals: ck.hir.locals.len() }
+    let h = check_kind(ck, bc, e, kind, span, expected)?
+    if bc.v.precheck { keep_error_operands(ck, first, h)? }
+    Ok(h)
+}
+
+/// In a generic's pre-check, an expression with an operand whose type the pre-check cannot know becomes an error
+/// expression and drops its other operands, already checked: a linear value one of them consumes would read as never
+/// consumed (a false L001 or L003).  The error expression keeps them instead, as an opaque value does: the
+/// expressions made while checking it that no other one holds are read (a place) or moved (a value).  Not the
+/// body of a function checked meanwhile (a closure, an instance), nor an expression elsewhere in the source (a
+/// constant's value), nor one that uses no local (a callee, a type): only this function's code that touches its
+/// locals, within the error expression's span, and no local declared in the error expression (its binding is gone)
+/// nor an expression of the error type (which lowering cannot give a value) other than one kept this way.
+fn keep_error_operands(ck: &mut Checker, mark: HirMark, e: ExprId) Abort!void {
+    let first = mark.exprs
+    let x = ck.hir.expr(e) ?? return Err(Abort.Internal)
+    if x.ty != ERR or not (&x.kind is HExprKind.VoidLit) { return Ok({}) }
+    let last = e as usize
+    if last <= first { return Ok({}) }
+    // held[k]: expression `first + k` is an operand of another one made since `first`.
+    var held = List(bool).init(ck.alloc)
+    defer held.deinit()
+    var kids = List(ExprId).init(ck.alloc)
+    defer kids.deinit()
+    for at in first..last {
+        held.push(false)?
+        hir.expr_children(&ck.hir, expr_at(at)?, &mut kids)?
+    }
+    for f in ck.hir.fns.as_slice() {
+        if f.body is Some(b) { kids.push(b)? }
+    }
+    for k in kids.as_slice() {
+        let at = k as usize
+        if at >= first and at < last {
+            if held.get_mut(at - first) is Some(slot) { *slot = true }
+        }
+    }
+    let outer = x.span
+    var reads = List(ExprId).init(ck.alloc)
+    defer reads.deinit()
+    var moves = List(ExprId).init(ck.alloc)
+    defer moves.deinit()
+    for at in first..last {
+        if held.get(at - first) is Some(h) and *h { continue }
+        let id = expr_at(at)?
+        let inner = (ck.hir.expr(id) ?? return Err(Abort.Internal)).span
+        if inner.file != outer.file or inner.start < outer.start or inner.end > outer.end {
+            continue
+        }
+        if not adoptable(ck, id, mark.locals, &mut kids)? { continue }
+        if hir.is_place(&ck.hir, &ck.ts, id) { reads.push(id)? } else { moves.push(id)? }
+    }
+    if reads.len() == 0 and moves.len() == 0 { return Ok({}) }
+    let rr = ck.hir.expr_run(reads.as_slice())?
+    let mr = ck.hir.expr_run(moves.as_slice())?
+    let m = ck.hir.expr_mut(e) ?? return Err(Abort.Internal)
+    m.kind = HExprKind.Opaque(hir.HOpaque { reads: rr, moves: mr, forget: None })
+    Ok({})
+}
+
+/// Where the HIR arenas ended when an expression's check began.
+const HirMark = struct {
+    exprs: usize,
+    locals: usize,
+}
+
+/// `e` uses a local, only locals made before `locals_end`, and has the error type only on the error expressions
+/// `keep_error_operands` made opaque; `work` is scratch.
+fn adoptable(ck: &Checker, e: ExprId, locals_end: usize, work: &mut List(ExprId)) Abort!bool {
+    work.clear()
+    work.push(e)?
+    var any = false
+    while work.pop() is Some(cur) {
+        let x = ck.hir.expr(cur) ?? return Err(Abort.Internal)
+        if x.ty == ERR and not (&x.kind is HExprKind.Opaque(_)) { return Ok(false) }
+        if &x.kind is HExprKind.LocalRef(r) {
+            if r.local as usize >= locals_end { return Ok(false) }
+            any = true
+        }
+        hir.expr_children(&ck.hir, cur, work)?
+    }
+    Ok(any)
+}
+
+fn expr_at(at: usize) Abort!ExprId {
+    match ExprId.try_from(at) {
+        Some(id) => Ok(id),
+        None => Err(Abort.Internal),
+    }
+}
+
+fn check_kind(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    kind: Kind,
+    span: Span,
+    expected: ?TypeId,
+) Abort!ExprId {
     match kind {
         Kind.IntLit(l) => literals.check_int_lit(ck, l, span, false),
         Kind.FloatLit(l) => literals.check_float_lit(ck, l, span, false),
