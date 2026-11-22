@@ -74,7 +74,7 @@ Contents: 1 decision records, 2 error codes, 3 bootstrap and seed, 4 cruft and m
 - **No registry, no numbers, no tooling**: `./x d`, `./x decision`, `tools/coord/decisions.py`, the regen step, the
   `merge=union` attribute and number reservation are deleted.  A change's rationale goes in its commit message and, if
   it changes a rule, in the design document.
-- `docs/decisions.md` and `docs/checklists/` leave the tree and `main`'s history (question 3); they stay on the
+- `docs/decisions.md` and `docs/checklists/` leave the tree and `main`'s history (question 2); they stay on the
   frozen `master`.
 - A preflight lint refuses `D-[0-9]{3,4}` anywhere in the tree.
 
@@ -149,7 +149,7 @@ not conflict with it.
 ### Migration
 
 1. One Opus lane writes the mapping table `old -> new, name, block` (195 rows) and the registry record; reviewed by
-   the user (question 4) before anything moves.
+   the user (question 3) before anything moves.
 2. One codemod lane, landed **alone in a quiet train** (it touches about 3,500 files): rewrite `codes.charmi`, every
    quoted code in charmc/src, the 7,690 markers, tests/unit, docs, editors; `git mv` the 2,082 test files and their
    goldens; regenerate.  The codemod is driven by the table and is re-runnable, so it can be re-applied on a moved
@@ -192,7 +192,7 @@ Cost: **L**.  Depends on: nothing; must come **before** every per-directory code
 - **One command**: `./x bootstrap` (and `make`), which fetches the seed, runs stage 0 and 1, builds HEAD, and with
   `--verify` builds stages 2 and 3 and compares them.  The five scripts become one Python module behind it;
   `bootstrap/wasm.c` and the POSIX-shell entry point for packagers stay.
-- **The seed stays a pinned release asset** (question 5).  In plain git it would add 4.3 MB per refresh, which at this
+- **The seed stays a pinned release asset** (question 4).  In plain git it would add 4.3 MB per refresh, which at this
   week's rate is about 50 MB a week; git LFS on a public repository spends a bandwidth quota on every clone.  A
   tagged release additionally ships a source tarball with its seed inside, so a packager needs no network.
 - **Phase A / phase B disappears as a planning step.**  Every train that lands builds a candidate seed from its green
@@ -216,7 +216,7 @@ seeds and auto-pin (Sonnet, 1 lane, in `tools/coord/queue_runner.py`).  5. Tags 
 (section 9).
 
 Risk: medium for step 3 (a wrong archive is caught by the manifest's tree hash and by `--check`, which rebuilds the
-seed bit for bit).  Cost: **M**.  Depends on: section 9 (the rewrite needs step 3) and question 5.
+seed bit for bit).  Cost: **M**.  Depends on: section 9 (the rewrite needs step 3) and question 4.
 
 ## 4. Other cruft and maintainability
 
@@ -425,7 +425,7 @@ So a lane that takes 2 hours to write waits about 1.5 more to land, and half of 
 | 11 | Bootstrap stage in the gate only when `charmc/` or `std/` changed (it is the largest single RED source, 20) and stage 3 only on master-ci | 5 to 10 min off gates of tooling and docs trains | S | Sonnet |
 
 #1 and #2 pay on every build by every agent and human, so they go first.  #4 to #6 attack the 51% of trains that are
-not clean, which is where most landing time goes.  Risk: #5 and #7 change what the gate promises (question 6); #1 and
+not clean, which is where most landing time goes.  Risk: #5 and #7 change what the gate promises (question 5); #1 and
 #2 must keep the output byte-identical (the stage 2 == stage 3 check proves it).
 
 ## 7. What a public release would be embarrassed by
@@ -675,7 +675,7 @@ sha of the group).
 - Removed from all history: `bootstrap/charmc.wasm.gz` (72.3 MB); `scratch/`; `**/__pycache__/`; `*~`, `*.orig`,
   `*.rej`; `examples/orm/orm/vendor/sqlite/sqlite3.c`; any blob over 1 MB whose path is not at the tip (an allowlist
   names the exceptions, such as the bigint test data).
-- If question 3 is yes: `docs/decisions.md`, `docs/decisions/`, `docs/checklists/` (about 33 MB).
+- If question 2 is yes: `docs/decisions.md`, `docs/decisions/`, `docs/checklists/` (about 33 MB).
 - `charmi0/` is **kept** by default: it is the project's origin, 0.3 MB at its largest file, and removing it would
   empty the first weeks of history.  It is one line in `strip-paths.txt` if the user prefers otherwise.
 - Renamed, not removed: every file the layout move relocates is rewritten to its new path in all history
@@ -700,7 +700,7 @@ The result is linear, about 1,400 commits (1,695 minus 303 folded), one per land
 
 **Dates and identity.**  A commit kept one to one keeps its author date, committer date and author exactly.  A
 squashed commit takes the author date of the lane's **last** commit and the committer date of its merge, so dates
-never run backwards.  `Co-Authored-By` trailers: question 2.
+never run backwards.  `Co-Authored-By` trailers: question 1.
 
 ### Verification (the script fails unless all hold)
 
@@ -740,7 +740,8 @@ On the day, with the user present:
 1. Freeze: the queue is empty, `charmi-queue.service` and `charmi-master-ci.timer` are stopped, no lane is open.
 2. Final run of `rewrite.py` from master's tip; all seven checks pass; `commit-map.txt` and `refs-archive.txt` are saved
    in the archive.
-3. Push `main`.  Set it as the default branch on GitHub.  Protect `master` against pushes (frozen, **not deleted**).
+3. Push `main` to `brenfwd/charmi`.  Set it as the default branch there.  Protect `master` against pushes
+   (frozen, **not deleted**).
 4. Set `TRUNK = "main"`: the train merges onto and pushes `origin/main` (`origin/integ` is recreated from it),
    master-ci runs on `main` and moves `green`, `publish_o2` and the wip-snapshot timer follow, `release.yml` builds
    from `main`.  The systemd units are restarted; the stale `charmi-master-ci.service.bak*` files are removed.
@@ -751,14 +752,31 @@ On the day, with the user present:
 
 Rollback at any step before 6: set `TRUNK` and the default branch back; nothing on master was touched.
 
-**What "frozen master" means for a public repository**: every old object (the seeds, the paths with the home
-directory, the decisions) stays fetchable from a repository for as long as `master` is a branch of it.  So the
-rewrite alone does not make the present repository publishable; question 1 decides where the frozen `master` lives.
+### Going public (decided by the user, 2026-11-22)
+
+Publication is a **new repository that holds only `main`, created and pushed by the user himself**.  The present
+repository stays as it is, with the frozen `master`, so no old object (seeds, host paths, decisions) is ever in the
+public one.  The agents' part ends at "`main` is ready":
+
+- `main` exists in `brenfwd/charmi`, the seven checks pass, the proving train is green;
+- `tools/history/verify-public.sh`, which the user runs on a fresh clone before pushing it anywhere.  It needs no
+  network and no credentials, and checks: the clone has exactly one branch and no tags; checks 3, 4 and 7 above over
+  every object; no remote, URL, mail address or host name of the private setup in any file or message; the tree
+  equals the recorded tip tree; `./x bootstrap --verify` passes with the seed supplied from a local file
+  (`$CHARMI_SEED_GZ`).  It prints one PASS or the list of findings.
+- a short `docs/publishing.md` checklist for the user: create the repository, push `main`, upload the seed asset
+  named in `third_party/deps.toml`, then update the seed URL (the one line that names the repository).
+
+Limits on every agent in this sprint: no repository is created; `gh` is used only on `brenfwd/charmi`; nothing that
+could bill beyond the user's plan.  Consequences in this plan: no git LFS (section 3); the pull-request workflows of
+`pub-ci` are written but run only when the repository is not `brenfwd/charmi` (a condition on each job) or by manual
+dispatch, so they spend no Actions minutes on the private repository; seed releases stay ordinary release assets,
+pruned to 90 days, with nothing uploaded anywhere else.
 
 Risk: a history rewrite invalidates every open branch and every sha written in a document or cache; the freeze, the
 map file and the rollback bound it.  Squashing by first parent loses the internal commits of a lane; they remain on
 `master`.  Cost: **M** (3 lanes: the script and rules, `trunk-const`, the cut-over).  Depends on: `pub-scrub`,
-`boot-3`, the layout move's rename list, questions 1 to 3.
+`boot-3`, the layout move's rename list, questions 1 and 2.
 
 ## 10. Sprint plan
 
@@ -797,7 +815,7 @@ decision citations, phase words, oversized files and functions may only fall.
 | sp-checkers | Per-function checkers on worker threads (#2) | Opus |
 | sp-goldens | Delete digest goldens, keep about 40 readable ones, drop their regen step (#3) | Sonnet |
 | sp-probe | Conflict probe at `queue add`; affected smoke before queueing (#4, #6) | Sonnet |
-| sp-evict | Red-train bisect and lane eviction (#5), if question 6 is yes | Sonnet |
+| sp-evict | Red-train bisect and lane eviction (#5), if question 5 is yes | Sonnet |
 | sp-gate | Variant and cache sampling in the gate; bootstrap stage only when the compiler changed (#7, #11) | Sonnet |
 | sp-affected | Corpus selection by import closure in spot checks (#8) | Sonnet |
 | fx-typed | `charmi fix`: typed matching and rewriting, verify with per-site rollback (section 8) | Opus |
@@ -853,15 +871,15 @@ decision citations, phase words, oversized files and functions may only fall.
 | mod-small | Array inference, inferable arguments, `say` merging, error lifting, `heap.page()` | Sonnet |
 | mod-seed | Seed S2; delete `tools/codemods/`; `charmi upgrade --toolchain` over `examples/` and `tests/` as the proof of the user story | Sonnet |
 
-### Wave 5: the public cut and the cut-over to `main`
+### Wave 5: ready for publication, and the cut-over to `main`
 
 | Lane | Scope | Tier |
 |---|---|---|
 | pub-docs | README, CONTRIBUTING, SECURITY, CHANGELOG, roadmap; working papers and checklists to the archive | Sonnet |
-| pub-ci | GitHub Actions: preflight and an affected tier on pull requests, the full tier nightly | Sonnet |
+| pub-ci | GitHub Actions workflows for the public repository (preflight and an affected tier on pull requests), inert in `brenfwd/charmi` | Sonnet |
 | pub-scrub | Host paths, names, stray files; history secret scan; the Minecraft data check | Sonnet |
 | pub-review | An adversarial read of the whole tree as a first-time visitor; every finding becomes a lane | Opus |
-| pub-cut | Decision registry and tooling deleted; then the cut-over of section 9: final rewrite, checks, push `main`, default branch, `TRUNK`, seed S3, tags and old refs deleted, `master` frozen, one proving train | Sonnet, the user present |
+| pub-cut | Decision registry and tooling deleted; then the cut-over of section 9: final rewrite, checks, push `main`, default branch, `TRUNK`, seed S3, tags and old refs deleted, `master` frozen, one proving train; ends at "`main` ready" plus `verify-public.sh` and `docs/publishing.md` for the user | Sonnet, the user present |
 
 Size: about 82 lanes (12 added for sections 8 and 9, about 6 saved in waves 2 and 4).  With 8 to 10 lanes in flight
 and the wave 1 gains, an optimistic 4 days; the risk case is 7 to 8 days, driven by wave 2's quiet trains, by fixer
@@ -869,31 +887,27 @@ rounds in wave 3, and by the refactoring tool being late (each use of it has a n
 
 ## 11. Questions for the user
 
-1. **Where the frozen `master` lives once the project is public.**  `master` is kept and never deleted, but while it
-   is a branch of the published repository its old objects (72 MB of seeds, host paths, decisions) are public too.
-   **Recommended**: the present repository stays private as the archive, holding `master` and the map files; a new
-   public repository receives only `main`.  The alternative, one repository with both branches, publishes the old
-   history as it is.
-2. **Shape of the rewritten history.**  One commit per landed lane (about 1,400, linear), with `Co-Authored-By`
+1. **Shape of the rewritten history.**  One commit per landed lane (about 1,400, linear), with `Co-Authored-By`
    trailers removed and `charmi0/` kept?  **Recommended: yes** to all three.  Alternatives: one commit per train
    (about 120, coarser dates) or no squash (3,689 commits, only stripped).
-3. **Decision archive.**  Remove `docs/decisions.md` and `docs/checklists/` from the tree and from `main`'s
+2. **Decision archive.**  Remove `docs/decisions.md` and `docs/checklists/` from the tree and from `main`'s
    history once `docs/design/` is written and reviewed (they stay on `master`)?  **Recommended: yes**; it is 33 MB of
    history and the largest source of internal vocabulary.
-4. **Code format.**  Letter + 4 digits with documented blocks and a stable name per code (`T0201`,
+3. **Code format.**  Letter + 4 digits with documented blocks and a stable name per code (`T0201`,
    `type-mismatch`), no `W` letter, `D` split into `F`, `K`, `X`?  **Recommended: yes**; the alternative is a single
    `E####` space in thousands blocks, which loses the mnemonic letter that 2,082 test file names use.
-5. **Seed storage.**  Keep the seed as a sha256-pinned release asset, built by every landed train, named by its
+4. **Seed storage.**  Keep the seed as a sha256-pinned release asset, built by every landed train, named by its
    source tree hash, with a seed inside each tagged release's source tarball?  **Recommended: yes.**  Plain git
    costs 4.3 MB per refresh; LFS costs clone bandwidth quota.
-6. **Train policy.**  May a red train move the failing lane to the next train (with its fixer) instead of holding
+5. **Train policy.**  May a red train move the failing lane to the next train (with its fixer) instead of holding
    every lane, may the gate sample variants while master-ci runs them all, and must a lane run the affected smoke
    before queueing?  **Recommended: yes to all three.**  The first changes the 2026-11-15 rule "nothing is bounced".
 
-Decided here without a question, to be changed if the user prefers otherwise: the refactoring command is
+Already decided by the user: publication is a new repository with only `main`, which the user creates and pushes
+(section 9).  Decided here without a question, to be changed if the user prefers otherwise: the refactoring command is
 `charmi fix`; `./x`, `AGENTS.md` and the generalized skills stay in the public tree while the host-specific parts
 (queue runner units, coordinator skill, health and snapshot tools) move to the archive repository; the corpus
 runner's port to Charmi waits until after the sprint.
 
-Planning proceeds on the recommendations.  Wave 2 does not start without the answer to 4, sp-evict without 6, and
-the cut-over without 1 to 3.
+Planning proceeds on the recommendations.  Wave 2 does not start without the answer to 3, sp-evict without 5, and
+the cut-over without 1 and 2.
