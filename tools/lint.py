@@ -13,6 +13,9 @@ import subprocess
 import sys
 from typing import NamedTuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ratchet  # noqa: E402  (the counts that may only fall)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([\w.]+)\)")
 SKIPPED_COUNT = re.compile(r"skipped=(\d+)")
@@ -71,13 +74,14 @@ def run_lint(root: str = ROOT, checks: tuple[LintCheck, ...] = LINT_CHECKS, quie
     """Run every check; print one FAIL line per failing check on stderr; 0 when all pass, else 1."""
     results = [run_check(c, root) for c in checks]
     failed = [r for r in results if not r.ok]
+    ratchet_failed = checks is LINT_CHECKS and ratchet.run(root, quiet=True) != 0  # prints its own messages
     for r in failed:
         print(failure_line(r), file=sys.stderr)
-    if not quiet and not failed:
+    if not quiet and not failed and not ratchet_failed:
         skipped = sum(r.skipped for r in results)
         note = f", {skipped} test(s) skipped" if skipped else ""
         print(f"lint: ok ({len(results)} checks{note})")
-    return 1 if failed else 0
+    return 1 if failed or ratchet_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
