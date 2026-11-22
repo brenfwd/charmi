@@ -176,6 +176,20 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("pub fn square(n: i32) i32", self.read("src/shapes.charmi"))
         self.assertIn("{ util.double(n) }", self.read("README.md"))
 
+    def test_a_reference_the_index_misses_is_caught_by_the_check(self):
+        # The index does not link `Bag(i32).size()` to the generic's member, and `use_bag` plans no edit: its
+        # analysis is verified all the same, and the rename is refused.
+        with open(os.path.join(self.tmp, "src/bag.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn Bag(comptime T: type) type {\n    struct {\n        pub fn size() i32 { 1 }\n    }\n}\n")
+        with open(os.path.join(self.tmp, "src/use_bag.charmi"), "w", encoding="utf-8") as f:
+            f.write("import bag\n\npub fn n() i32 { bag.Bag(i32).size() }\n")
+        before = self.snapshot()
+        r = self.run_charmc("rename", "src/bag.charmi:3:16", "len")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the rename adds an error: ", r.stderr)
+        self.assertIn("use_bag.charmi", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_map_with_a_bad_line_changes_nothing(self):
         with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
             f.write("util.helper\tdouble\nutil.nothing\tx\nutil\tPoint.x\tShape.x\trename\n")

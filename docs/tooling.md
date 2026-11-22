@@ -380,6 +380,8 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A move is checked after writing and
   undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
+- **Not yet**: a member of the type a generic function returns (`List(T).new_like`) by name, or its
+  references through an instance: the index does not link them, so verification refuses such a rename.
 - **Batch** (`--map FILE.tsv`): every line is a rename (`TARGET<TAB>NEW_NAME`, or tools/std-renames.tsv's
   `MODULE<TAB>OLD<TAB>NEW<TAB>KIND` with kinds `rename`, `variant`, `type`; other kinds are counted and skipped),
   planned and verified together.  A line that names no def, or a NEW that is not beside OLD (a move), refuses the
