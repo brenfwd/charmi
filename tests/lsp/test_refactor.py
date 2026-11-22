@@ -190,6 +190,67 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("use_bag.charmi", r.stderr)
         self.assertEqual(self.snapshot(), before)
 
+    def write(self, rel: str, text: str) -> None:
+        with open(os.path.join(self.tmp, rel), "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent(text))
+
+    def test_members_of_a_constructed_type_are_renamed_by_name(self):
+        # `Bag.make` names a member of the type `Bag(T)` makes; its references go through instances.
+        self.write("src/bag.charmi", """\
+            import std.mem.Allocator
+            import std.collections.List
+
+            pub fn Bag(comptime T: type) type {
+                return struct {
+                    items: List(T),
+
+                    pub fn make(alloc: Allocator) Self { Self { items: List(T).init(alloc) } }
+
+                    pub fn make_like(self: &Self) Self { Self.make(self.items.alloc) }
+
+                    pub fn size(self: &Self) usize { self.items.len() }
+
+                    pub fn deinit(self: Self) void {
+                        let Self { items } = self
+                        items.deinit()
+                    }
+                }
+            }
+            """)
+        self.write("src/bagged.charmi", """\
+            import std.mem.Allocator
+            import bag.Bag
+
+            fn fill(b: &Bag(u8)) usize { b.size() }
+
+            pub fn run(alloc: Allocator) usize {
+                let b = Bag(u8).make(alloc)
+                let c = b.make_like()
+                let n = fill(&b) +% c.size()
+                b.deinit()
+                c.deinit()
+                n
+            }
+            """)
+        self.write("renames.tsv", "bag\tBag.make\tBag.init\trename\nbag\tBag.size\tBag.count\trename\n")
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("{ Self.init(self.items.alloc) }", self.read("src/bag.charmi"))
+        bagged = self.read("src/bagged.charmi")
+        self.assertIn("{ b.count() }", bagged)
+        self.assertIn("let b = Bag(u8).init(alloc)", bagged)
+        self.assertIn("fill(&b) +% c.count()", bagged)
+
+    def test_a_type_renamed_past_its_self_and_a_qualified_importer(self):
+        # `Self` stays; a file that names `util.Point` only through its module may have its own `Spot`.
+        self.write("src/util.charmi", textwrap.dedent(FILES["src/util.charmi"]).replace(
+            "    pub y: i32,\n", "    pub y: i32,\n\n    pub fn origin() Self { Self { x: 0, y: 0 } }\n"))
+        self.write("src/alias.charmi", "import util\n\npub const Spot = util.Point\n")
+        r = self.run_charmc("rename", "util.Point", "Spot")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pub fn origin() Self { Self { x: 0, y: 0 } }", self.read("src/util.charmi"))
+        self.assertIn("pub const Spot = util.Spot", self.read("src/alias.charmi"))
+
     def test_a_map_with_a_bad_line_changes_nothing(self):
         with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
             f.write("util.helper\tdouble\nutil.nothing\tx\nutil\tPoint.x\tShape.x\trename\n")
