@@ -1,0 +1,196 @@
+"""`charmc rename` and `charmc move` (w23 sprint section 8 #4, charmc/src/lsp/refactor.charmi): renames and moves
+across the files of a package over the language server's reference index, Markdown ```charmi blocks included,
+checked again after writing and undone when a module got worse; and the editor's rename, which now edits the
+package's other files with the same occurrences."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+from tests import compiler
+from tests.lsp.lsp_client import LspClient, offset_to_pos
+from tests.lsp.test_packages import uri_of
+
+FILES = {
+    "charmi.toml": '[package]\nname = "refdemo"\n',
+    "src/main.charmi": """\
+        import util
+        import util.Point
+        import shapes.*
+
+        fn helper() i32 { 7 }
+
+        pub fn main() i32 {
+            let x = 1
+            let p = Point { x, y: 2 }
+            util.helper(p.x) +% helper() +% area(p.y)
+        }
+        """,
+    "src/util.charmi": """\
+        /// Doubles a number.
+        pub fn helper(n: i32) i32 { n *% 2 }
+
+        pub const Point = struct {
+            pub x: i32,
+            pub y: i32,
+        }
+        """,
+    "src/shapes.charmi": """\
+        pub fn area(n: i32) i32 { n *% n }
+        """,
+    "README.md": """\
+        # refdemo
+
+        ```charmi
+        import util
+
+        pub fn twice(n: i32) i32 { util.helper(n) }
+        ```
+
+        `helper` in prose is left alone.
+        """,
+}
+
+
+class RefactorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="charmc-refactor-")
+        for rel, text in FILES.items():
+            path = os.path.join(self.tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(textwrap.dedent(text))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_charmc(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([compiler.charmc_binary(), *args], cwd=self.tmp, capture_output=True, text=True,
+                              timeout=600)
+
+    def read(self, rel: str) -> str:
+        with open(os.path.join(self.tmp, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def snapshot(self) -> dict[str, str]:
+        out = {}
+        for d, _, names in os.walk(self.tmp):
+            for n in names:
+                p = os.path.join(d, n)
+                with open(p, encoding="utf-8") as f:
+                    out[os.path.relpath(p, self.tmp)] = f.read()
+        return out
+
+    def test_rename_by_qualified_name_edits_importers_and_docs_only(self):
+        r = self.run_charmc("rename", "util.helper", "double")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rename `helper` to `double`: 3 edits in 3 files", r.stderr)
+        self.assertIn("pub fn double(n: i32) i32", self.read("src/util.charmi"))
+        main = self.read("src/main.charmi")
+        self.assertIn("util.double(p.x) +% helper()", main)  # main's own `helper` is another symbol
+        self.assertIn("fn helper() i32 { 7 }", main)
+        readme = self.read("README.md")
+        self.assertIn("{ util.double(n) }", readme)
+        self.assertIn("`helper` in prose", readme)
+
+    def test_rename_a_field_keeps_the_shorthand(self):
+        r = self.run_charmc("rename", "src/util.charmi:Point.x", "px")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main = self.read("src/main.charmi")
+        self.assertIn("Point { px: x, y: 2 }", main)
+        self.assertIn("util.helper(p.px)", main)
+        self.assertIn("pub px: i32,", self.read("src/util.charmi"))
+
+    def test_rename_at_a_position_dry_run_writes_nothing(self):
+        before = self.snapshot()
+        r = self.run_charmc("rename", "--dry-run", "src/shapes.charmi:1:8", "square")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+pub fn square(n: i32) i32", r.stdout)
+        self.assertIn("+    util.helper(p.x) +% helper() +% square(p.y)", r.stdout)
+        self.assertIn("would rename `area` to `square`", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_refusals_change_nothing(self):
+        before = self.snapshot()
+        for args, why in ((("util.helper", "fn"), "is a keyword"),
+                          (("src/util.charmi:Point.x", "y"), "already has"),
+                          (("util.nothing", "x"), "no module or declaration")):
+            r = self.run_charmc("rename", *args)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn(why, r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_name_taken_in_an_importer_is_refused(self):
+        # `main` declares its own `cube`: `shapes.area` renamed to it would call main's there.
+        with open(os.path.join(self.tmp, "src/main.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn cube(n: i32) i32 { n }\n")
+        before = self.snapshot()
+        r = self.run_charmc("rename", "shapes.area", "cube")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the function `cube` (line 13) already exists", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_rename_that_breaks_an_importer_is_undone(self):
+        # Two star imports would both offer `triple` in `other`: only a check sees it.
+        for rel, text in (("src/extra.charmi", "pub fn triple(n: i32) i32 { n *% 3 }\n"),
+                          ("src/other.charmi", "import extra.*\nimport shapes.*\n\npub fn f() i32 { area(2) }\n")):
+            with open(os.path.join(self.tmp, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        before = self.snapshot()
+        r = self.run_charmc("rename", "shapes.area", "triple")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no longer checks", r.stderr)
+        self.assertIn("every file is restored", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_move_into_a_directory_rewrites_imports(self):
+        r = self.run_charmc("move", "src/shapes.charmi", "src/geo/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "src/shapes.charmi")))
+        self.assertIn("pub fn area", self.read("src/geo/shapes.charmi"))
+        self.assertIn("import geo.shapes.*\n", self.read("src/main.charmi"))
+
+    def test_move_with_a_new_stem_renames_the_uses(self):
+        r = self.run_charmc("move", "src/util.charmi", "src/tools.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main = self.read("src/main.charmi")
+        self.assertIn("import tools\nimport tools.Point\n", main)
+        self.assertIn("tools.helper(p.x)", main)
+        self.assertIn("import tools\n\npub fn twice(n: i32) i32 { tools.helper(n) }", self.read("README.md"))
+
+    def test_move_refusals(self):
+        before = self.snapshot()
+        r = self.run_charmc("move", "src/util.charmi", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists", r.stderr)
+        r = self.run_charmc("move", "src/util.charmi", "src/my-util.charmi")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a module path", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_editor_rename_edits_the_package(self):
+        c = LspClient()
+        c.initialize()
+        try:
+            uri = uri_of(os.path.join(self.tmp, "src/util.charmi"))
+            text = self.read("src/util.charmi")
+            c.open(uri, text)
+            res = c.request("textDocument/rename", {
+                "textDocument": {"uri": uri}, "position": offset_to_pos(text, text.index("helper")),
+                "newName": "double"})
+            changes = res["changes"]
+            main_uri = uri_of(os.path.join(self.tmp, "src/main.charmi"))
+            self.assertIn(main_uri, changes)
+            self.assertEqual([e["newText"] for e in changes[main_uri]], ["double"])
+            self.assertEqual([e["newText"] for e in changes[uri]], ["double"])
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

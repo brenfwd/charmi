@@ -329,6 +329,34 @@ decision (a name, a doc comment, a split, an owner); its `help` then says exactl
 matches only the shapes whose fix keeps the meaning, and runs twice to the same result (its fix is not matched
 again).
 
+## Renames and moves
+
+`charmi rename` and `charmi move` are the language server's rename and reference index behind a command, over every
+module file and Markdown ```` ```charmi ```` block under the given paths (default: the workspace or package here):
+
+```
+charmi rename std.fs.Fs.write_file put_file      # MODULE.NAME[.MEMBER]: through an import
+charmi rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declaration of FILE's module
+charmi rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
+charmi move src/lexer.charmi src/front/lexer.charmi
+```
+
+- **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
+  same-named other symbol is left alone; a shorthand field `P { x }` becomes `P { px: x }`.  A Markdown block is
+  analyzed as a module beside its file; a block that mentions the name but does not analyze is listed, not edited.
+- **Refused, nothing written**: the editor's checks (a keyword, a built-in type name, an extern function, a name in
+  a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
+- **Verified.**  After writing, every edited module is analyzed again; one with more errors than before restores
+  every file (and a move puts the file back), exit 1.  `--no-verify` skips this, `--dry-run` prints the diff.
+- **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
+  front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
+  A relative import of the module is refused.  Not yet: moving a declaration to another module, `charmi.toml` paths,
+  a file's `package` line.
+- In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
+  past the bound it refuses and names `charmi rename`).
+- Cost: one analysis per file that spells the name, plus one per edited module to verify.  Run it from the tree's
+  root with that tree's std (`CHARMI_STDLIB`), or the def's own std file is not the one the others import.
+
 ## Fuzzing the front end
 
 `tools/fuzz/front.py` is a mutation fuzzer for charmc's lexer, parser, checker, formatter and language server.  It
