@@ -55,21 +55,34 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.stages("tests/data/x.bin"), list(affected.ALL))
 
     def test_machinery_runs_everything(self) -> None:
-        for p in ("ci.sh", "tools/affected.py", "tools/ci_static.sh", "tests/run_tests.py", "tests/jobserver.py",
-                  "scripts/bootstrap.sh", "bootstrap/wasm.c", "uv.lock", "tests/charmc/wasm_build.py", "bootstrap/charmc.wasm.txt"):
+        for p in ("ci.sh", "scripts/bootstrap.sh", "bootstrap/wasm.c", "tests/charmc/wasm_build.py",
+                  "bootstrap/charmc.wasm.txt", "third_party/deps.toml", "tools/llvm_static_build.py",
+                  "tools/vendored.py", "tools/wasm_seed.py"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
+        for p in ("tools/affected.py", "tools/ci_static.sh", "tools/master_ci.sh", "tests/run_tests.py",
+                  "tests/jobserver.py", "uv.lock", "x"):
+            self.assertEqual(self.stages(p), list(affected.CI_STAGES), p)
+
+    def test_bootstrap_only_when_the_compiler_changed(self) -> None:
+        # the train's gate (ci.sh --bootstrap --affected) skips the bootstrap for tooling, std, tests and docs
+        for p in ("tools/coord/gate.sh", "tools/lint.py", "std/fs.charmi", "tests/run/x.charmi", "docs/spec.md",
+                  "tests/unit/test_x.py", "editors/vscode/package.json"):
+            self.assertNotIn("bootstrap", self.stages(p), p)
+        for p in ("charmc/src/sema/expr.charmi", "bootstrap/charmc.wasm.txt", "third_party/deps.toml"):
+            self.assertIn("bootstrap", self.stages(p), p)
 
     def test_xcli_package_runs_the_unit_stage_only(self) -> None:
         for p in ("tools/xcli/__main__.py", "tools/xcli/nav.py", "tools/xcli/build.py"):
             self.assertEqual(self.stages(p), ["corpus"], p)
-        self.assertEqual(self.stages("x"), list(affected.ALL))
-        self.assertEqual(self.stages("tools/coord/gate.sh"), list(affected.ALL))
+        self.assertEqual(self.stages("x"), list(affected.CI_STAGES))
+        self.assertEqual(self.stages("tools/coord/gate.sh"), list(affected.CI_STAGES))
         self.assertEqual(self.stages(".agents/skills/charmi-nav/SKILL.md"), [])
 
     def test_compiler_and_std_run_everything(self) -> None:
-        for p in ("charmc/src/sema/expr.charmi", "charmc/src/driver.charmi", "charmc/charmi.toml",
-                  "std/collections.charmi", "std/llvm/ir.charmi"):
+        for p in ("charmc/src/sema/expr.charmi", "charmc/src/driver.charmi", "charmc/charmi.toml"):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES) + ["bootstrap"], p)
+        for p in ("std/collections.charmi", "std/llvm/ir.charmi"):
+            self.assertEqual(self.stages(p), list(affected.CI_STAGES), p)
 
     def test_docs(self) -> None:
         self.assertEqual(
@@ -161,6 +174,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.loop("--affected", "not-a-commit-xyz"), "a=1 base= rest=not-a-commit-xyz")
         self.assertEqual(self.loop("-k", "x"), "a= base= rest=-k x")
         self.assertEqual(self.loop("--smoke", "--affected"), "a=1 base= rest=")
+        self.assertEqual(self.loop("--sample=abc", "-k", "x"), "a= base= rest=-k x")
 
     def test_cli_paths(self) -> None:
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "docs/x.md", "editors/a"],
