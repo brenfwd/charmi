@@ -1,0 +1,533 @@
+// fmt.fixpoint: `charmi fix --verify=parse`, each file alone (docs/proposals/w23-sprint.md
+// section 8, #2, #6, #9), and the counted work of every `charmi fix` run.
+//
+// * `fix_file` applies the rewrites of a rule set to one file until nothing changes: each pass
+//   collects the rules' edits (`plugins.collect_edits`: outermost first, never overlapping, none
+//   that drops a comment), applies them, and parses the file again; at most `MAX_PASSES` passes.
+//   Two rules that undo each other bring back an earlier text: the cycle is reported by name.
+// * Every pass is verified: the result must parse.  When it does not, the pass's edits are
+//   bisected and only the sites that break the file are rolled back and listed, the others applied.
+// * `wanted` is the textual prefilter: a file without any of the rules' required words
+//   (`plugins.required_words`) is not parsed at all.
+// * `run_files` fixes many files, in parallel on the native compiler's worker threads when the
+//   rules have no `where` / `fix` code.
+// * `Stats` counts the work (files, parses, passes, analyses): the budget test asserts on it, not
+//   on time.
+//
+// The default, type-checked run is fix.typed's `fix_point`: the same passes over the whole
+// program, matched with sema's facts and verified by one analysis per root.
+
+import backend
+import diagnostics.Abort
+import fmt.cli
+import fmt.plugins
+import fmt.plugins.Edit
+import fmt.plugins.Edits
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.testing
+
+/// A file is rewritten at most this many times in one run (section 8 #6).
+pub const MAX_PASSES: u32 = 8
+
+/// The work a run did, counted (`charmi fix --stats`; the budget test reads it).
+pub const Stats = struct {
+    /// Files considered.
+    pub files: u32 = 0,
+    /// Files the prefilter skipped: none of the rules' required words in their text.
+    pub prefiltered: u32 = 0,
+    /// Syntax trees built (a match pass or a verification).
+    pub parses: u32 = 0,
+    /// Passes that applied something: per file with `--verify=parse`, per program typed.
+    pub passes: u32 = 0,
+    /// Analyses of the program (fix.typed: matching with sema's facts, and verifying).
+    pub analyses: u32 = 0,
+    /// Rewrites applied.
+    pub rewrites: u32 = 0,
+    /// Sites rolled back: the file would not parse or not check with them.
+    pub rolled_back: u32 = 0,
+    /// Files where rules undid each other.
+    pub cycles: u32 = 0,
+    /// Files fixed on a worker thread.
+    pub parallel: u32 = 0,
+
+    pub fn add(self: &mut Self, o: &Stats) void {
+        self.files +%= o.files
+        self.prefiltered +%= o.prefiltered
+        self.parses +%= o.parses
+        self.passes +%= o.passes
+        self.analyses +%= o.analyses
+        self.rewrites +%= o.rewrites
+        self.rolled_back +%= o.rolled_back
+        self.cycles +%= o.cycles
+        self.parallel +%= o.parallel
+    }
+}
+
+/// The outcome for one file.
+pub const FileFix = linear struct {
+    /// The fixed text (the input when nothing applied).
+    pub text: List(u8),
+    /// Rewrites applied, by rule index.
+    pub per_rule: List(u32),
+    /// The last pass's findings, the sites rolled back, a cycle or pass-limit note.
+    pub notes: List(u8),
+    pub stats: Stats,
+    pub changed: bool,
+    /// A finding that fails the run (a `Forbid` rule, a rewrite that cannot render).
+    pub failed: bool,
+
+    pub fn init(alloc: mem.Allocator) FileFix {
+        FileFix {
+            text: List(u8).init(alloc),
+            per_rule: List(u32).init(alloc),
+            notes: List(u8).init(alloc),
+            stats: Stats {},
+            changed: false,
+            failed: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let FileFix { text, per_rule, notes, stats: _, changed: _, failed: _ } = self
+        text.deinit()
+        per_rule.deinit()
+        notes.deinit()
+    }
+
+    /// The outcome `text` for a file that read `original`.
+    pub fn set_text(self: &mut Self, text: []u8, original: []u8) Abort!void {
+        self.text.clear()
+        add(&mut self.text, text)?
+        self.changed = text != original
+        Ok()
+    }
+}
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// `n` in decimal onto `out`.
+pub fn add_dec(out: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    add(out, cli.dec(&mut buf, n))
+}
+
+/// Whether `text` holds one of `words` (each followed by a NUL); `words` empty: every file.
+pub fn wanted(text: []u8, words: []u8) bool {
+    if words.len == 0 { return true }
+    var start: usize = 0
+    while start < words.len {
+        var end = start
+        while end < words.len and words[end] != 0 { end +%= 1 }
+        let w = words.slice(start, end) ?? ""
+        if w.len > 0 and mem.index_of_slice(u8, text, w).is_some() { return true }
+        start = end +% 1
+    }
+    false
+}
+
+// The 1-based line and column of byte `at` of `text`.
+fn line_col(text: []u8, at: u32) (u32, u32) {
+    var line: u32 = 1
+    var col: u32 = 1
+    for (i, b) in text.enumerate() {
+        if i >= at as usize { break }
+        if b == b'\n' {
+            line +%= 1
+            col = 1
+        } else {
+            col +%= 1
+        }
+    }
+    (line, col)
+}
+
+fn note_at(out: &mut List(u8), path: []u8, text: []u8, at: u32, rule: []u8, what: []u8) Abort!void {
+    let (line, col) = line_col(text, at)
+    add(out, path)?
+    add(out, ":")?
+    add_dec(out, line)?
+    add(out, ":")?
+    add_dec(out, col)?
+    add(out, ": skipped `")?
+    add(out, rule)?
+    add(out, "`: ")?
+    add(out, what)?
+    add(out, "\n")
+}
+
+fn rule_name(set: &plugins.Set, i: u32) []u8 {
+    let r = set.rules.get(i as usize) ?? return "?"
+    set.text(r.name)
+}
+
+// `cur` with `kept` and then `more` applied, into `out`.
+fn apply_two(
+    cur: []u8,
+    kept: []Edit,
+    more: []Edit,
+    texts: []u8,
+    trial: &mut List(Edit),
+    out: &mut List(u8),
+) Abort!void {
+    trial.clear()
+    trial.extend_from_slice(kept)?
+    trial.extend_from_slice(more)?
+    out.clear()
+    plugins.apply_edits(cur, trial.as_slice(), texts, out)
+}
+
+// Whether `text` is an acceptable result: it parses.
+fn acceptable(alloc: mem.Allocator, path: []u8, text: []u8, st: &mut Stats) Abort!bool {
+    st.parses +%= 1
+    plugins.parses(alloc, path, text)
+}
+
+// Keeps the sites of `edits` that leave the file acceptable (section 8 #2): all at once when they
+// do, else each half on its own (with what the first half kept); a single site that breaks the
+// file is rolled back into `rolled`.
+@recursive(max_depth = 40)
+fn settle(
+    alloc: mem.Allocator,
+    path: []u8,
+    cur: []u8,
+    edits: []Edit,
+    texts: []u8,
+    kept: &mut List(Edit),
+    rolled: &mut List(Edit),
+    st: &mut Stats,
+) Abort!void {
+    if edits.len == 0 { return Ok() }
+    var trial = List(Edit).init(alloc)
+    defer trial.deinit()
+    var cand = List(u8).init(alloc)
+    defer cand.deinit()
+    apply_two(cur, kept.as_slice(), edits, texts, &mut trial, &mut cand)?
+    if acceptable(alloc, path, cand.as_slice(), st)? {
+        kept.extend_from_slice(edits)?
+        return Ok()
+    }
+    if edits.len == 1 {
+        rolled.extend_from_slice(edits)?
+        return Ok()
+    }
+    let half = edits.len / 2
+    settle(alloc, path, cur, edits.slice(0, half) ?? &[], texts, kept, rolled, st)?
+    settle(alloc, path, cur, edits.slice(half, edits.len) ?? &[], texts, kept, rolled, st)
+}
+
+/// `text` (the file `path`) with `set`'s rewrites applied to a fixed point, each pass's result
+/// parsing (section 8 #2, #6), into `out`.
+pub fn fix_file(
+    alloc: mem.Allocator,
+    set: &mut plugins.Set,
+    path: []u8,
+    text: []u8,
+    out: &mut FileFix,
+) Abort!void {
+    out.text.clear()
+    add(&mut out.text, text)?
+    out.per_rule.clear()
+    for _ in set.rules { out.per_rule.push(0)? }
+    var edits = Edits.init(alloc)
+    defer edits.deinit()
+    var kept = List(Edit).init(alloc)
+    defer kept.deinit()
+    var rolled = List(Edit).init(alloc)
+    defer rolled.deinit()
+    var next = List(u8).init(alloc)
+    defer next.deinit()
+    // The texts before each pass, end to end, and where each ends: a repeat is a cycle.
+    var seen = List(u8).init(alloc)
+    defer seen.deinit()
+    var seen_ends = List(u32).init(alloc)
+    defer seen_ends.deinit()
+    var pass: u32 = 0
+    loop {
+        // The notes and rolled-back sites are the last pass's: a site rolled back is found and
+        // rolled back again by each later pass.
+        out.notes.clear()
+        out.stats.rolled_back = 0
+        out.stats.parses +%= 1
+        let oc = plugins.collect_edits(
+            alloc,
+            set,
+            path,
+            out.text.as_slice(),
+            &mut edits,
+            &mut out.notes,
+        )?
+        out.failed = oc.failed
+        if edits.list.len() == 0 { break }
+        if pass == MAX_PASSES {
+            add(&mut out.notes, path)?
+            add(&mut out.notes, ": note: still changing after ")?
+            add_dec(&mut out.notes, MAX_PASSES)?
+            add(
+                &mut out.notes,
+                " passes; run `charmi fix` again or look for rules that feed each other\n",
+            )?
+            break
+        }
+        pass +%= 1
+        out.stats.passes +%= 1
+        let cur = out.text.as_slice()
+        kept.clear()
+        rolled.clear()
+        settle(
+            alloc,
+            path,
+            cur,
+            edits.list.as_slice(),
+            edits.texts.as_slice(),
+            &mut kept,
+            &mut rolled,
+            &mut out.stats,
+        )?
+        for e in rolled {
+            note_at(
+                &mut out.notes,
+                path,
+                cur,
+                e.at,
+                rule_name(set, e.rule),
+                "the result would not parse; rolled back",
+            )?
+        }
+        out.stats.rolled_back = u32.try_from(rolled.len()) ?? 0
+        if kept.len() == 0 { break }
+        next.clear()
+        plugins.apply_edits(cur, kept.as_slice(), edits.texts.as_slice(), &mut next)?
+        for e in kept {
+            if out.per_rule.get_mut(e.rule as usize) is Some(n) { *n +%= 1 }
+        }
+        out.stats.rewrites +%= u32.try_from(kept.len()) ?? 0
+        add(&mut seen, cur)?
+        seen_ends.push(u32.try_from(seen.len()) ?? 0)?
+        out.changed = true
+        let cycled = has_text(seen.as_slice(), seen_ends.as_slice(), next.as_slice())
+        out.text.clear()
+        add(&mut out.text, next.as_slice())?
+        if cycled {
+            out.stats.cycles +%= 1
+            add(&mut out.notes, path)?
+            add(&mut out.notes, ": warning: rules undo each other (")?
+            var first = true
+            for e in kept {
+                let name = rule_name(set, e.rule)
+                if mem.index_of_slice(u8, out.notes.as_slice(), name).is_some() and not first {
+                    continue
+                }
+                if not first { add(&mut out.notes, ", ")? }
+                add(&mut out.notes, "`")?
+                add(&mut out.notes, name)?
+                add(&mut out.notes, "`")?
+                first = false
+            }
+            add(&mut out.notes, "): the file came back to an earlier text; stopped there\n")?
+            break
+        }
+    }
+    out.changed = out.text.as_slice() != text
+    Ok()
+}
+
+// Whether `t` is one of the texts in `seen` (ending at `ends`).
+fn has_text(seen: []u8, ends: []u32, t: []u8) bool {
+    var start: u32 = 0
+    for e in ends {
+        if (seen.slice(start as usize, e as usize) ?? "") == t { return true }
+        start = e
+    }
+    false
+}
+
+/// One file of a run: its path and text (read by the caller).
+pub const Input = struct {
+    pub path: []u8,
+    pub text: []u8,
+}
+
+// A worker's share of `run_files`: the inputs [first, end) of the list at `inputs`, under the
+// rule set at `set` (read only: rules without code), and their outcomes.
+const Job = linear struct {
+    set: usize,
+    inputs: usize,
+    count: usize,
+    first: usize,
+    end: usize,
+    done: List(FileFix),
+    aborted: bool,
+}
+
+/// Fixes every file of `inputs` into `outs` (in the same order).  Files the prefilter rejects get
+/// an unchanged outcome without being parsed.  With `workers` and rules without code the files
+/// are fixed on threads.
+pub fn run_files(
+    alloc: mem.Allocator,
+    set: &mut plugins.Set,
+    inputs: []Input,
+    workers: ?backend.Workers,
+    outs: &mut List(FileFix),
+    st: &mut Stats,
+) Abort!void {
+    var words = List(u8).init(alloc)
+    defer words.deinit()
+    plugins.required_words(set, &mut words)?
+    st.files +%= u32.try_from(inputs.len) ?? 0
+    let threads = match workers {
+        Some(w) => if plugins.has_code(set) { 1 } else { (w.cpus)() },
+        None => 1,
+    }
+    if threads > 1 and inputs.len > 1 {
+        run_parallel(set, inputs, workers ?? return Err(Abort.Internal), threads, outs)?
+    } else {
+        for inp in inputs {
+            var f = FileFix.init(alloc)
+            errdefer f.deinit()
+            if wanted(inp.text, words.as_slice()) {
+                fix_file(alloc, set, inp.path, inp.text, &mut f)?
+            } else {
+                st.prefiltered +%= 1
+                add(&mut f.text, inp.text)?
+            }
+            if outs.try_push(f) is Err((_, back)) {
+                back.deinit()
+                return Err(Abort.Internal)
+            }
+        }
+    }
+    var i: usize = 0
+    while outs.get_mut(i) is Some(f) {
+        st.add(&f.stats)
+        f.stats = Stats {}
+        i +%= 1
+    }
+    Ok()
+}
+
+fn run_parallel(
+    set: &mut plugins.Set,
+    inputs: []Input,
+    w: backend.Workers,
+    threads: usize,
+    outs: &mut List(FileFix),
+) Abort!void {
+    let n = if threads > inputs.len { inputs.len } else { threads }
+    // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job (as backend's)
+    var boxes = List(usize).init(heap.page())
+    defer boxes.deinit()
+    // SAFETY: the set and the inputs outlive `run_all`, which joins every worker before it
+    // returns; workers only read them (rules without code mutate nothing while matching).
+    let set_addr = unsafe { @bit_cast(usize, set as *mut plugins.Set) }
+    let inputs_addr = unsafe { @bit_cast(usize, inputs.ptr) }
+    for k in 0..n {
+        let job = Job {
+            set: set_addr,
+            inputs: inputs_addr,
+            count: inputs.len,
+            first: inputs.len *% k / n,
+            end: inputs.len *% (k +% 1) / n,
+            done: List(FileFix).init(heap.page()),
+            aborted: false,
+        }
+        match backend.box_addr(Job, job) {
+            Ok(addr) => boxes.push(addr)?,
+            Err(back) => {
+                drop_job(back)
+                drop_boxes(&boxes)
+                return Err(Abort.Internal)
+            },
+        }
+    }
+    (w.run_all)(run_boxed, &mut boxes)
+    var aborted = false
+    for addr in boxes.as_slice() {
+        // SAFETY: each box holds a `Job` that `run_boxed` returned, taken once here.
+        let job = unsafe { backend.unbox_addr(Job, addr) }
+        let Job { set: _, inputs: _, count: _, first: _, end: _, done, aborted: a } = job
+        if a { aborted = true }
+        let e = for f in done.drain() {
+            if outs.try_push(f) is Err((_, back)) {
+                back.deinit()
+                aborted = true
+            }
+        }
+        e.free_empty()
+    }
+    if aborted { return Err(Abort.Internal) }
+    Ok()
+}
+
+fn drop_job(j: Job) void {
+    let Job { set: _, inputs: _, count: _, first: _, end: _, done, aborted: _ } = j
+    free_all(done)
+}
+
+/// Frees `list` and its outcomes.
+pub fn free_all(list: List(FileFix)) void {
+    let e = for f in list.drain() { f.deinit() }
+    e.free_empty()
+}
+
+fn drop_boxes(boxes: &List(usize)) void {
+    for addr in boxes.as_slice() {
+        // SAFETY: each address came from `box_addr(Job, ..)` and is dropped once.
+        drop_job(unsafe { backend.unbox_addr(Job, addr) })
+    }
+}
+
+// A worker: fixes its share of the inputs.
+fn run_boxed(addr: usize) usize {
+    // SAFETY: `run_parallel` boxed the job, and `RunAll` runs each box once.
+    var job = unsafe { backend.unbox_addr(Job, addr) }
+    // SAFETY: see `run_parallel`: both outlive the workers and are only read.
+    let set = unsafe { &mut *@bit_cast(*mut plugins.Set, job.set) }
+    let inputs = unsafe { mem.from_raw_parts(Input, @bit_cast(*Input, job.inputs), job.count) }
+    if work(set, inputs, &mut job).is_err() { job.aborted = true }
+    match backend.box_addr(Job, job) {
+        Ok(back) => back,
+        Err(j) => {
+            drop_job(j)
+            0
+        },
+    }
+}
+
+fn work(set: &mut plugins.Set, inputs: []Input, job: &mut Job) Abort!void {
+    var words = List(u8).init(heap.page())
+    defer words.deinit()
+    plugins.required_words(set, &mut words)?
+    var i = job.first
+    while i < job.end {
+        let inp = inputs.get(i) ?? break
+        i +%= 1
+        var f = FileFix.init(heap.page())
+        errdefer f.deinit()
+        if wanted(inp.text, words.as_slice()) {
+            fix_file(heap.page(), set, inp.path, inp.text, &mut f)?
+            f.stats.parallel +%= 1
+        } else {
+            f.stats.prefiltered +%= 1
+            add(&mut f.text, inp.text)?
+        }
+        if job.done.try_push(f) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+test "fixpoint: the prefilter wants a file with one of the words" {
+    testing.expect(wanted("let n = xs.size()", "size\x00"))?
+    testing.expect(not wanted("let n = xs.len()", "size\x00count\x00"))?
+    testing.expect(wanted("anything", ""))?
+}
+
+test "fixpoint: line_col counts lines and columns from 1" {
+    let (l, c) = line_col("ab\ncd", 4)
+    testing.expect(l == 2 and c == 2)?
+}
