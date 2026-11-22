@@ -1,6 +1,6 @@
 """Optimized code generation in partitions on several threads (D-2920, D-3340):
 the module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions
-(by default at -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
+(by default at -O0, with or without -g, and -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
 threads (``CHARMI_CODEGEN_THREADS``), and must behave as the one-module build."""
 
 from __future__ import annotations
@@ -87,10 +87,10 @@ EXPECT = "0\n144 84 120 hello split\n"
 @unittest.skipUnless(platform.system() == "Linux", "the split is for the Linux host (D-2920)")
 class SplitTests(unittest.TestCase):
 
-    def build(self, lab: Lab, split: str, threads: str) -> tuple[Run, str]:
-        """An -O2 build without the cache (every build runs LLVM); the run and the executable's hash."""
+    def build(self, lab: Lab, split: str, threads: str, flags: tuple[str, ...] = ("-O2",)) -> tuple[Run, str]:
+        """A build without the cache (every build runs LLVM); the run and the executable's hash."""
         env = {"CHARMI_CODEGEN_SPLIT": split, "CHARMI_CODEGEN_THREADS": threads}
-        r = lab.build(["-O2"], cache=False, env=env)
+        r = lab.build(list(flags), cache=False, env=env)
         self.assertEqual(r.rc, 0, r.err)
         with open(lab.path("out/exe"), "rb") as f:
             return r, hashlib.sha256(f.read()).hexdigest()
@@ -126,19 +126,35 @@ class SplitTests(unittest.TestCase):
             self.assertEqual(r.program, EXPECT)
             self.assertEqual(h, h0, split)
 
-    def test_a_large_module_splits_by_default_at_o2_only(self) -> None:
+    def test_a_large_module_splits_by_default_at_o0_and_o2_only(self) -> None:
         lab = Lab(self, large_program(LARGE_FNS))
-        default, h = self.build(lab, "", "2")
-        self.assertGreaterEqual(default.count("codegen_parts"), 2)
-        self.assertEqual(default.program, large_expect(LARGE_FNS))
-        auto, ha = self.build(lab, "auto", "3")
-        self.assertEqual(ha, h)
-        whole, _ = self.build(lab, "0", "2")
-        self.assertEqual(whole.count("codegen_parts"), 0)
-        self.assertEqual(whole.program, default.program)
+        for level in ("-O0", "-O2"):
+            default, h = self.build(lab, "", "2", (level,))
+            self.assertGreaterEqual(default.count("codegen_parts"), 2, level)
+            self.assertEqual(default.program, large_expect(LARGE_FNS))
+            auto, ha = self.build(lab, "auto", "3", (level,))
+            self.assertEqual(ha, h, level)
+            whole, _ = self.build(lab, "0", "2", (level,))
+            self.assertEqual(whole.count("codegen_parts"), 0)
+            self.assertEqual(whole.program, default.program)
         r = lab.build(["-O3"], cache=False, env={"CHARMI_CODEGEN_THREADS": "2"})
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(r.count("codegen_parts"), 0)
+
+    def test_o0_split_does_not_depend_on_the_threads_with_or_without_debug_info(self) -> None:
+        # -O0 splits by default, -g too: the executable is the same bytes whether one
+        # thread or four emit the partitions, and runs as the one-module build.
+        lab = Lab(self, FILES)
+        for flags in (("-O0",), ("-O0", "-g")):
+            whole, _ = self.build(lab, "0", "4", flags)
+            self.assertEqual(whole.count("codegen_parts"), 0, flags)
+            one, h1 = self.build(lab, "4", "1", flags)
+            four, h4 = self.build(lab, "4", "4", flags)
+            self.assertEqual(one.count("codegen_parts"), 4, flags)
+            self.assertEqual(four.count("codegen_parts"), 4, flags)
+            self.assertEqual(h1, h4, flags)
+            self.assertEqual(one.program, whole.program)
+            self.assertEqual(one.program, EXPECT)
 
 
 # Enough exported straight-line functions for `auto` to plan two partitions or more (one per
