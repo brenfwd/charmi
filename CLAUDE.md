@@ -47,7 +47,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   `./x find a b; ./x at f:120 g:88; ./x grep -e x -e y dir --at`.  An exploration of 8+ lookups goes to a
   smallest-tier search agent that returns `file:line` conclusions.
 - **Small and short.**  Context budget: ~700k tokens (Sonnet), ~600k (Opus), ~300k (Fable; never used unless the
-  user explicitly allows it for a task).  One landable unit, 2 hours, about 100 turns.  At the budget, or once the
+  user explicitly allows it for a task).  One landable unit: 2 hours and about 100 turns, or for an XL lane (cross-cutting feature, compiler threading, `charmi fix` work, big codemod) 4 hours and about 200.  At the budget, or once the
   conversation has been summarized: finish any build/test already started, then queue (only if verified) or write
   `scratch/STATE.md` and hand off, report, end; never queue untested work.  A gate failure goes to a fresh agent with the failure and STATE.md.
 - **Reports**: 25 lines at most, per-checklist-item status with evidence; name log files, do not paste them.

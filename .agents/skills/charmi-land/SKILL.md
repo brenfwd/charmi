@@ -3,7 +3,7 @@ name: charmi-land
 description: >-
   Finish and hand off a Charmi lane: cheap pre-gate checks (`./x preflight`, `./x regen`, targeted tests), commit and
   push, rebase, queue the gate, write scratch/STATE.md, and the final report format. Use when a unit of work is ready
-  to land, when your 2-hour time box or context is running out, or when asked for a status/hand-off.
+  to land, when your time box (2 h; 4 h for an XL lane) or context is running out, or when asked for a status/hand-off.
 ---
 
 # Landing a lane
@@ -69,7 +69,7 @@ what makes it large.  "Needs a design decision" is not a reason: decide, record 
 
 ## When to stop early
 
-Hand off (STATE.md + report) rather than push on when: 2 hours of wall time have passed; the context budget is reached
+Hand off (STATE.md + report) rather than push on when: the time box (2 h; 4 h for an XL lane) has passed; the context budget is reached
 (~700k Sonnet, ~600k Opus; first finish any build/test already started, and queue only if verified, never untested
 work); or the harness says the conversation was summarized. A fresh agent with a 40-line STATE.md is cheaper
 than a long one: every turn re-reads the whole conversation.

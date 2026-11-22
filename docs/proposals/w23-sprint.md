@@ -782,7 +782,7 @@ map file and the rollback bound it.  Squashing by first parent loses the interna
 
 Rules for the sprint: feature work is frozen from wave 0 to the public cut.  Every codemod is a re-runnable script.
 "Quiet train" means the queue is closed, the lane lands alone, and open lanes rebase after it.  Each lane is one agent
-of at most 2 hours.  Two ratchet lints go in first (wave 0), so parallel lanes cannot regress each other: counts of
+of at most 2 hours (4 for an XL lane).  Two ratchet lints go in first (wave 0), so parallel lanes cannot regress each other: counts of
 decision citations, phase words, oversized files and functions may only fall.
 
 **What must be sequential**
