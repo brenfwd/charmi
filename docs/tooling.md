@@ -178,9 +178,38 @@ warning[W009]: is_some on an option
 ```
 
 a `.Lint` is warning W009, a `.Forbid` error D030 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
-fmt`.  `.Rewrite` rules are left to `charmc fmt`.  Every file of the package is checked (not the standard library
+fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi fix` (below).  Every file of the package is checked (not the standard library
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
 slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
+
+### In `charmi fix`: typed rewrites, verified
+
+`charmi fix [FILE|DIR...]` applies the package's `.Rewrite` rules with the type checker's answers, as `charmc
+check` matches its lints, then checks the result.  A rewrite that would not type-check is undone **at that site
+only** (the sites are bisected) and listed:
+
+```
+fix: 411 rewrites (list-len: 411)
+skipped 1 of 412: would not type-check
+  src/main.charmi:6:18: `list-len`: src/main.charmi:6:18: T001 mismatched types: expected `i32`, found `u32`
+```
+
+`--rule FILE` runs that plugin alone (`builtin:NAME` a built-in rule; without it only plugins' rules run, the
+built-ins are `charmc fmt`'s) and skips the compiler's own fixes; `--dry-run` prints the diff.  A program that does
+not type-check is matched file by file, as `charmc fmt` does, with a note, and a rewrite may add no error to it;
+`--typed` stops instead (exit 1).  Overlapping matches: the outer one is applied.  Decision `fx-typed`.
+
+The engine is `charmc/src/fix/typed.charmi` (lanes building on it: patterns, renames, the fixed point):
+
+| API | What it does |
+|---|---|
+| `Plan.init(alloc)`, `add_root(path)`, `add_roots(env, ds, files, &mut plan)` | the roots to analyze: the entry module of each package around `files` |
+| `collect(env, &mut set, only, &mut plan, problems)` | one analysis per root; every `.Rewrite` finding of `set` (`fmt.plugins.Set`) with sema's facts is a `Site` (file, rule, `start..end`, line, col, replacement); `only`: those files alone; `plan.typed` false when a root has errors |
+| `verify(env, &mut plan)` | analyzes again with the sites applied; rolls back each site that adds an error (`kept` false, `plan.why(&site)` the message) |
+| `plan.render(file, &mut out)` | a file's text with its kept sites applied; `plan.path(file)`, `plan.original(file)` |
+| `report(&plan, &set, &mut out)` | the summary above |
+| `run_rules(env, ds, files, given, rules, dry, typed_only, stdout, stderr)` | the command's rule pass, all of the above |
+| `plan.analyses` | analyses run (counted work for a budget test) |
 
 ### Plugins from dependencies
 
