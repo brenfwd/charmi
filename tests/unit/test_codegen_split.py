@@ -1,7 +1,8 @@
 """Optimized code generation in partitions on several threads (D-2920, D-3340):
 the module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions
 (by default at -O0, with or without -g, and -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
-threads (``CHARMI_CODEGEN_THREADS``), and must behave as the one-module build."""
+threads (``--threads``), and must behave as the one-module build.  The function bodies are made
+on worker threads too (decision sp-codegen-2): the IR text must not depend on the threads either."""
 
 from __future__ import annotations
 
@@ -89,8 +90,8 @@ class SplitTests(unittest.TestCase):
 
     def build(self, lab: Lab, split: str, threads: str, flags: tuple[str, ...] = ("-O2",)) -> tuple[Run, str]:
         """A build without the cache (every build runs LLVM); the run and the executable's hash."""
-        env = {"CHARMI_CODEGEN_SPLIT": split, "CHARMI_CODEGEN_THREADS": threads}
-        r = lab.build(list(flags), cache=False, env=env)
+        env = {"CHARMI_CODEGEN_SPLIT": split}
+        r = lab.build(list(flags) + ["--threads", threads], cache=False, env=env)
         self.assertEqual(r.rc, 0, r.err)
         with open(lab.path("out/exe"), "rb") as f:
             return r, hashlib.sha256(f.read()).hexdigest()
@@ -137,7 +138,7 @@ class SplitTests(unittest.TestCase):
             whole, _ = self.build(lab, "0", "2", (level,))
             self.assertEqual(whole.count("codegen_parts"), 0)
             self.assertEqual(whole.program, default.program)
-        r = lab.build(["-O3"], cache=False, env={"CHARMI_CODEGEN_THREADS": "2"})
+        r = lab.build(["-O3", "--threads", "2"], cache=False)
         self.assertEqual(r.rc, 0, r.err)
         self.assertEqual(r.count("codegen_parts"), 0)
 
@@ -155,6 +156,65 @@ class SplitTests(unittest.TestCase):
             self.assertEqual(h1, h4, flags)
             self.assertEqual(one.program, whole.program)
             self.assertEqual(one.program, EXPECT)
+
+
+    def test_function_bodies_do_not_depend_on_the_threads(self) -> None:
+        # Enough functions for worker threads to make the bodies (codegen.parallel.MIN_FUNCTIONS),
+        # each using strings, statics, a large copy and a recursion counter that the main thread
+        # makes again in its order: the IR is the same bytes with 1 thread (serial) and 4.
+        lab = Lab(self, bodies_program(BODY_FNS))
+        texts = {}
+        for threads in ("1", "4"):
+            r = lab.build(["-O0", "--threads", threads], cache=False, env={"CHARMI_CODEGEN_SPLIT": "0"})
+            self.assertEqual(r.rc, 0, r.err)
+            self.assertEqual(r.program, bodies_expect(BODY_FNS))
+            texts[threads] = r.ll
+            if threads == "1":
+                self.assertEqual(r.count("bodies_threaded") + r.count("bodies_redone"), 0)
+            else:
+                self.assertGreater(r.count("bodies_threaded"), BODY_FNS)
+        self.assertEqual(texts["1"], texts["4"])
+
+
+# Functions of every kind of global a body makes on the way (codegen.parallel.make_like).
+BODY_FNS = 700
+
+
+def bodies_program(fns: int) -> dict[str, str]:
+    lines = ['extern "c" { fn printf(fmt: *u8, ...) i32 }', "",
+             "const Big = struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64 }",
+             "const Deep = enum { StackExhausted }", ""]
+    for i in range(fns):
+        lines.append("const TABLE%d: [3]u64 = [%d, %d, %d]" % (i, i, i + 1, i + 2))
+        lines.append("@recursive(max_depth = 4)")
+        lines.append("fn body%d(x: u64, n: u32) Deep!u64 {" % i)
+        lines.append('    let s = "text %d"' % (i % 50))
+        lines.append("    var big = Big { a: x, b: 1, c: 2, d: 3, e: 4, f: 5, g: 6, h: 7, i: TABLE%d[(x %% 3) as usize] }" % i)
+        lines.append("    let copy = big")
+        lines.append("    big.a = copy.i +% (s.len as u64)")
+        lines.append("    if n == 0 { Ok(big.a) } else { body%d(big.a, n -%% 1) }" % i)
+        lines.append("}")
+        lines.append("")
+    lines.append("pub fn main() i32 {")
+    lines.append("    var t: u64 = 0")
+    for i in range(fns):
+        lines.append("    t = t +%% (body%d(t %% 7, 2).ok() ?? 0)" % i)
+    lines.append('    unsafe { printf("%llu\\n".ptr, t) }')
+    lines.append("    0")
+    lines.append("}")
+    return {"pkg/charmi.toml": '[package]\nname = "bodies"\nversion = "0.1.0"\n',
+            "pkg/src/main.charmi": "\n".join(lines) + "\n"}
+
+
+def bodies_expect(fns: int) -> str:
+    t = 0
+    for i in range(fns):
+        x = t % 7
+        for _ in range(3):
+            table = [i, i + 1, i + 2]
+            x = table[x % 3] + len("text %d" % (i % 50))
+        t = (t + x) & 0xFFFFFFFFFFFFFFFF
+    return "0\n%d\n" % t
 
 
 # Enough exported straight-line functions for `auto` to plan two partitions or more (one per

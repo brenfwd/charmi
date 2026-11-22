@@ -193,7 +193,15 @@ const GlobalRec = struct {
     raw_tail: u32,
     ret_attrs: ArgAttrs,
     cconv: u32,
+    // `set_blob`: the global's whole text, `Module.blobs[blob_at ..][.. blob_len]`; NONE: none.
+    blob_at: u32,
+    blob_len: u32,
 }
+
+/// What starts and ends a placeholder: a worker's reference to a global or metadata node it made
+/// (`begin_worker`), the value's id in decimal between two of these.  No other text has the byte:
+/// names and strings escape it.
+pub const PLACEHOLDER: u8 = 1
 
 const FN_ATTRS: [_][]u8 = [
     "alwaysinline",
@@ -296,6 +304,16 @@ pub const Module = linear struct {
     mds: List(Val),             // unnamed metadata, creation order
     md_cache: Map(u32, Val),    // operand-key Name -> node
     named_md: List(Cell),       // (name Name, head cell) of named metadata
+    blobs: List(u8),            // the globals' texts given whole (`set_blob`)
+    // Worker mode (`begin_worker`, decision sp-codegen-2): the values and globals of the copy it
+    // started from (NONE: not a worker), the function being made, whether it touched a global
+    // other than its own one (it is then made again on the main thread), and the globals and
+    // metadata nodes made after the copy that it used, in order of first use (`touch`).
+    w_vals: u32,
+    w_globals: u32,
+    w_owner: u32,
+    w_failed: bool,
+    touched: List(Val),
     triple: u32,
     layout: u32,
     module_name: u32,
@@ -327,6 +345,12 @@ pub const Module = linear struct {
             mds: List(Val).init(alloc),
             md_cache: Map(u32, Val).init(alloc),
             named_md: List(Cell).init(alloc),
+            blobs: List(u8).init(alloc),
+            w_vals: NONE,
+            w_globals: NONE,
+            w_owner: NONE,
+            w_failed: false,
+            touched: List(Val).init(alloc),
             triple: 0,
             layout: 0,
             module_name: 0,
@@ -360,6 +384,12 @@ pub const Module = linear struct {
             mds,
             md_cache,
             named_md,
+            blobs,
+            w_vals: _,
+            w_globals: _,
+            w_owner: _,
+            w_failed: _,
+            touched,
             triple: _,
             layout: _,
             module_name: _,
@@ -382,6 +412,8 @@ pub const Module = linear struct {
         mds.deinit()
         md_cache.deinit()
         named_md.deinit()
+        blobs.deinit()
+        touched.deinit()
     }
 
     /// `module.triple = t`.
@@ -753,6 +785,12 @@ pub const Module = linear struct {
         if self.ident_by_name.get(&n) is Some(t) {
             return Ok(*t)
         }
+        // A worker's new identified type would be ordered among the main module's by its first
+        // user: the function is made again on the main thread.
+        if self.w_vals != NONE {
+            self.w_failed = true
+            return Err(Abort.Internal)
+        }
         errdefer var s = List(u8).init(self.alloc)
         s.extend_from_slice("%\"")?
         escape_name(&mut s, name)?
@@ -1087,7 +1125,9 @@ pub const Module = linear struct {
         body.extend_from_slice(" }")?
         let key = self.fin(k)?
         if self.md_cache.get(&key) is Some(v) {
-            return Ok(*v)
+            let hit = *v
+            self.touch(hit)?
+            return Ok(hit)
         }
         let n = self.mds.len()
         errdefer var ns = List(u8).init(self.alloc)
@@ -1097,13 +1137,19 @@ pub const Module = linear struct {
         errdefer var rs = List(u8).init(self.alloc)
         rs.push(33)?
         rs.extend_from_slice(self.text(nm2))?
-        let reff = self.fin(rs)?
+        let reff = if self.w_vals == NONE {
+            self.fin(rs)?
+        } else {
+            rs.deinit()
+            self.placeholder()?
+        }
         let b = self.fin(body)?
         let mt = self.metadata()?
         let v = self.new_val(V_MD, mt, reff, nm2, false, b)
         let v2 = v?
         self.mds.push(v2)?
         self.md_cache.insert(key, v2)?
+        self.touch(v2)?
         Ok(v2)
     }
 
@@ -1151,7 +1197,7 @@ pub const Module = linear struct {
     fn new_global(self: &mut Self, name: []u8, value_ty: Ty, is_fn: bool) Abort!u32 {
         let n0 = self.name(name)?
         let n = self.register(0, n0, false)?
-        let reff = self.quoted(64, n)?
+        let reff = if self.w_vals == NONE { self.quoted(64, n)? } else { self.placeholder()? }
         let g = self.globals.len().truncate(u32)
         let p = self.ptr_to(value_ty)?
         let v = self.new_val(if is_fn { V_FUNC } else { V_GLOBAL }, p, reff, n, false, g)?
@@ -1178,8 +1224,11 @@ pub const Module = linear struct {
             raw_tail: NONE,
             ret_attrs: NO_ATTRS,
             cconv: self.empty,
+            blob_at: NONE,
+            blob_len: 0,
         })?
         self.global_by_name.insert(n, g)?
+        self.touch(v)?
         Ok(g)
     }
 
@@ -1211,7 +1260,11 @@ pub const Module = linear struct {
     pub fn get_global(self: &mut Self, name: []u8) Abort!?Val {
         let n = self.name(name)?
         match self.global_by_name.get(&n) {
-            Some(g) => Ok(Some(self.g_rec(*g)?.val)),
+            Some(g) => {
+                let v = self.g_rec(*g)?.val
+                self.touch(v)?
+                Ok(Some(v))
+            },
             None => Ok(None),
         }
     }
@@ -1240,13 +1293,15 @@ pub const Module = linear struct {
 
     /// Whether `f` has blocks (`not f.is_declaration`).
     pub fn has_blocks(self: &Self, f: Val) Abort!bool {
-        Ok(self.g_rec(self.gidx(f)?)?.first_block != NONE)
+        let g = self.g_rec(self.gidx(f)?)?
+        Ok(g.first_block != NONE or g.blob_at != NONE)
     }
 
     /// `g.linkage = s`.
     pub fn set_linkage(self: &mut Self, g: Val, s: []u8) Abort!void {
         let n = self.name(s)?
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.linkage = n
         Ok()
     }
@@ -1258,6 +1313,7 @@ pub const Module = linear struct {
     pub fn set_storage_class(self: &mut Self, g: Val, s: []u8) Abort!void {
         let n = self.name(s)?
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.storage = n
         Ok()
     }
@@ -1266,6 +1322,7 @@ pub const Module = linear struct {
     pub fn set_section(self: &mut Self, g: Val, s: []u8) Abort!void {
         let n = self.name(s)?
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.section = n
         Ok()
     }
@@ -1273,6 +1330,7 @@ pub const Module = linear struct {
     /// `g.unnamed_addr = b`.
     pub fn set_unnamed_addr(self: &mut Self, g: Val, b: bool) Abort!void {
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.unnamed = b
         Ok()
     }
@@ -1280,6 +1338,7 @@ pub const Module = linear struct {
     /// `g.global_constant = b`.
     pub fn set_constant(self: &mut Self, g: Val, b: bool) Abort!void {
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.constant = b
         Ok()
     }
@@ -1287,6 +1346,7 @@ pub const Module = linear struct {
     /// `g.align = n`.
     pub fn set_align(self: &mut Self, g: Val, n: u32) Abort!void {
         let gi = self.gidx(g)?
+        self.guard(gi)
         let gm = self.g_mut(gi)?
         gm.has_align = true
         gm.align = n
@@ -1296,6 +1356,7 @@ pub const Module = linear struct {
     /// `g.initializer = c`.
     pub fn set_initializer(self: &mut Self, g: Val, c: Val) Abort!void {
         let gi = self.gidx(g)?
+        self.guard(gi)
         self.g_mut(gi)?.init = c
         Ok()
     }
@@ -1303,6 +1364,7 @@ pub const Module = linear struct {
     /// `g.set_metadata(slot, md)` on a global or function.
     pub fn set_global_metadata(self: &mut Self, g: Val, slot: []u8, md: Val) Abort!void {
         let gi = self.gidx(g)?
+        self.guard(gi)
         let k = self.name(slot)?
         let r = self.g_rec(gi)?
         let (h, t) = self.set_md(r.md_head, r.md_tail, k, md)?
@@ -1331,6 +1393,7 @@ pub const Module = linear struct {
     pub fn add_fn_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
         let bit = index_of(&FN_ATTRS, attr)?
         let gi = self.gidx(f)?
+        self.guard(gi)
         let gm = self.g_mut(gi)?
         gm.attrs |= 1u64.shl_wrapping(bit.truncate(u32))
         Ok()
@@ -1341,6 +1404,7 @@ pub const Module = linear struct {
     pub fn add_fn_raw_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
         let n = self.name(attr)?
         let gi = self.gidx(f)?
+        self.guard(gi)
         let r = self.g_rec(gi)?
         let (h, t) = self.append(r.raw_head, r.raw_tail, n, 0)?
         let gm = self.g_mut(gi)?
@@ -1353,6 +1417,7 @@ pub const Module = linear struct {
     pub fn add_ret_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
         let bit = index_of(&ARG_ATTRS, attr)?
         let gi = self.gidx(f)?
+        self.guard(gi)
         let gm = self.g_mut(gi)?
         gm.ret_attrs.mask |= 1u32.shl_wrapping(bit.truncate(u32))
         Ok()
@@ -1367,6 +1432,7 @@ pub const Module = linear struct {
         let r = self.val_rec(a)?
         if r.kind != V_ARG { return Err(Abort.Internal) }
         let gi = r.aux
+        self.guard(gi)
         let k = a -% self.g_rec(gi)?.first_arg
         // Stored as (arg index | 0x8000_0000 for raw, Name) cells on the
         // function's raw list would mix with function attributes; use the
@@ -1385,6 +1451,7 @@ pub const Module = linear struct {
         let r = self.val_rec(a)?
         if r.kind != V_ARG { return Err(Abort.Internal) }
         let gi = r.aux
+        self.guard(gi)
         let k = a -% self.g_rec(gi)?.first_arg
         self.arg_attr_cell(gi, k, n, true)
     }
@@ -1458,6 +1525,7 @@ pub const Module = linear struct {
             V_BLOCK => self.b_rec(r.aux)?.func +% 1,
             _ => return Err(Abort.Internal),
         }
+        self.guard(scope -% 1)
         let n0 = self.name(n)?
         let nm = self.register(scope, n0, true)?
         let reff = self.quoted(37, nm)?
@@ -1472,6 +1540,7 @@ pub const Module = linear struct {
     /// `f.append_basic_block(name)`.
     pub fn append_block(self: &mut Self, f: Val, name: []u8) Abort!Val {
         let gi = self.gidx(f)?
+        self.guard(gi)
         let n0 = self.name(name)?
         let n = self.register(gi +% 1, n0, true)?
         let reff = self.quoted(37, n)?
@@ -2367,6 +2436,193 @@ pub const Module = linear struct {
         Ok(v)
     }
 
+    // ---- workers (decision sp-codegen-2) ----
+
+    /// A copy of the module, from the same allocator: a worker's starting point (`begin_worker`).
+    pub fn clone(self: &Self) Abort!Module {
+        var m = Module.init(self.alloc, "")?
+        errdefer m.deinit()
+        mem.replace(&mut m.names, self.names.clone()?).deinit()
+        mem.replace(&mut m.tys, self.tys.clone()?).deinit()
+        mem.replace(&mut m.tyl, self.tyl.clone()?).deinit()
+        mem.replace(&mut m.ty_by_text, copy_map(u32, u32, self.alloc, &self.ty_by_text)?).deinit()
+        mem.replace(&mut m.idents, self.idents.clone()?).deinit()
+        mem
+            .replace(&mut m.ident_by_name, copy_map(u32, u32, self.alloc, &self.ident_by_name)?)
+            .deinit()
+        mem.replace(&mut m.vals, self.vals.clone()?).deinit()
+        mem.replace(&mut m.insts, self.insts.clone()?).deinit()
+        mem.replace(&mut m.blocks, self.blocks.clone()?).deinit()
+        mem.replace(&mut m.cells, self.cells.clone()?).deinit()
+        mem.replace(&mut m.globals, self.globals.clone()?).deinit()
+        mem
+            .replace(&mut m.global_by_name, copy_map(u32, u32, self.alloc, &self.global_by_name)?)
+            .deinit()
+        mem.replace(&mut m.used, copy_map((u32, u32), bool, self.alloc, &self.used)?).deinit()
+        mem.replace(&mut m.bases, copy_map(u64, u32, self.alloc, &self.bases)?).deinit()
+        mem.replace(&mut m.mds, self.mds.clone()?).deinit()
+        mem.replace(&mut m.md_cache, copy_map(u32, Val, self.alloc, &self.md_cache)?).deinit()
+        mem.replace(&mut m.named_md, self.named_md.clone()?).deinit()
+        mem.replace(&mut m.blobs, self.blobs.clone()?).deinit()
+        m.triple = self.triple
+        m.layout = self.layout
+        m.module_name = self.module_name
+        m.empty = self.empty
+        Ok(m)
+    }
+
+    /// Worker mode: each global and metadata node made from now on is referred to by a
+    /// placeholder (`PLACEHOLDER`), and its uses are logged (`touch`), so that the main thread can
+    /// make its own and rewrite the references (`rewrite`).
+    pub fn begin_worker(self: &mut Self) void {
+        self.w_vals = self.vals.len().truncate(u32)
+        self.w_globals = self.globals.len().truncate(u32)
+    }
+
+    /// The worker makes `f`'s body now: changing another global of the copy fails it (`failed`).
+    pub fn begin_owner(self: &mut Self, f: Val) Abort!void {
+        self.w_owner = self.gidx(f)?
+        self.w_failed = false
+        Ok()
+    }
+
+    /// Whether the function begun last (`begin_owner`) changed a global of the copy but its own,
+    /// or made an identified type.
+    pub fn failed(self: &Self) bool { self.w_failed }
+
+    /// The globals and metadata nodes made by the worker, in order of use (`touch`), repeats
+    /// included.
+    pub fn touches(self: &Self) []Val { self.touched.as_slice() }
+
+    /// Logs a use of `v` when it is a global or metadata node the worker made.
+    pub fn touch(self: &mut Self, v: Val) Abort!void {
+        if self.w_vals == NONE or v < self.w_vals { return Ok() }
+        let k = self.val_kind(v)
+        if k == V_GLOBAL or k == V_FUNC or k == V_MD { self.touched.push(v)? }
+        Ok()
+    }
+
+    /// Whether `v` is a value of the copy the worker started from.
+    pub fn is_shared(self: &Self, v: Val) bool { self.w_vals == NONE or v < self.w_vals }
+
+    // A change of global `gi` while the worker makes another function's body.
+    fn guard(self: &mut Self, gi: u32) void {
+        if self.w_vals != NONE and gi < self.w_globals and gi != self.w_owner {
+            self.w_failed = true
+        }
+    }
+
+    // A placeholder for the value about to be made.
+    fn placeholder(self: &mut Self) Abort!u32 {
+        var s = List(u8).init(self.alloc)
+        errdefer s.deinit()
+        s.push(PLACEHOLDER)?
+        push_u64(&mut s, self.vals.len() as u64)?
+        s.push(PLACEHOLDER)?
+        self.fin(s)
+    }
+
+    /// The text of global `v` as `write` gives it (placeholders included).
+    pub fn render(self: &Self, v: Val, out: &mut List(u8)) Abort!void {
+        self.write_global(out, self.g_rec(self.gidx(v)?)?)
+    }
+
+    /// `text` is the whole text of global `v` (`render`), written in place of its records.
+    pub fn set_blob(self: &mut Self, v: Val, text: []u8) Abort!void {
+        let gi = self.gidx(v)?
+        let at = self.blobs.len()
+        if at +% text.len >= (NONE as usize) { return Err(Abort.OutOfMemory) }
+        self.blobs.extend_from_slice(text)?
+        let gm = self.g_mut(gi)?
+        gm.blob_at = at.truncate(u32)
+        gm.blob_len = text.len.truncate(u32)
+        Ok()
+    }
+
+    /// Type `t` of worker module `w`, made in this module.  An identified type must exist here.
+    @recursive(max_depth = 64)
+    pub fn import_ty(self: &mut Self, w: &Module, t: Ty) Abort!Ty {
+        let r = w.ty_rec(t)?
+        if self.names.find(w.text(r.text)) is Some(n) and self.ty_by_text.get(&n.id) is Some(mine) {
+            return Ok(*mine)
+        }
+        let elems = w.tyl.as_slice().slice(r.first as usize, (r.first +% r.len) as usize)
+            ?? return Err(Abort.Internal)
+        match r.kind {
+            T_INT => self.int(r.a),
+            T_FLOAT => self.float(),
+            T_DOUBLE => self.double(),
+            T_PTR => self.ptr(),
+            T_VOID => self.void_ty(),
+            T_LABEL => self.label(),
+            T_META => self.metadata(),
+            T_ARRAY => {
+                let e = self.import_ty(w, r.a)?
+                self.array(e, r.n)
+            },
+            T_VECTOR => {
+                let e = self.import_ty(w, r.a)?
+                self.vector(e, r.n)
+            },
+            T_STRUCT => {
+                var mine = List(Ty).init(self.alloc)
+                defer mine.deinit()
+                for e in elems { mine.push(self.import_ty(w, e)?)? }
+                self.struct_ty(mine.as_slice(), r.packed)
+            },
+            T_FUNC => {
+                let ret = self.import_ty(w, r.a)?
+                var mine = List(Ty).init(self.alloc)
+                defer mine.deinit()
+                for e in elems { mine.push(self.import_ty(w, e)?)? }
+                self.func(ret, mine.as_slice(), r.var_arg)
+            },
+            _ => Err(Abort.Internal),
+        }
+    }
+
+    /// Global `wv` of worker module `w` declared in this module under its name, and true; the
+    /// global of that name and false when there is one.  A new one's text is the caller's
+    /// (`set_blob`).
+    pub fn import_global(self: &mut Self, w: &Module, wv: Val) Abort!(Val, bool) {
+        let r = w.val_rec(wv)?
+        let name = w.text(r.name)
+        if self.get_global(name)? is Some(v) { return Ok((v, false)) }
+        let g = w.g_rec(r.aux)?
+        let ty = self.import_ty(w, g.value_ty)?
+        let v = if g.is_fn { self.function(ty, name)? } else { self.global_var(ty, name)? }
+        Ok((v, true))
+    }
+
+    /// The number of values (the next value's id).
+    pub fn val_count(self: &Self) u32 { self.vals.len().truncate(u32) }
+
+    /// Whether metadata node `v` has no operands (`add_metadata(&[])`).
+    pub fn is_empty_md(self: &Self, v: Val) bool {
+        match self.vals.get(v as usize) {
+            Some(r) => r.kind == V_MD and self.text(r.aux) == "!{  }",
+            None => false,
+        }
+    }
+
+    /// `text` with each placeholder replaced by the reference of the value `map` gives for it;
+    /// false when `map` has none.
+    pub fn rewrite(self: &Self, text: []u8, map: &Map(Val, Val), out: &mut List(u8)) Abort!bool {
+        var rest = text
+        while mem.index_of(u8, rest, PLACEHOLDER) is Some(open) {
+            out.extend_from_slice(rest.slice(0, open) ?? "")?
+            let after = rest.slice(open +% 1, rest.len) ?? ""
+            let close = mem.index_of(u8, after, PLACEHOLDER) ?? return Ok(false)
+            var id: u32 = 0
+            for c in after.slice(0, close) ?? "" { id = id *% 10 +% ((c -% 48) as u32) }
+            let mine = *(map.get(&id) ?? return Ok(false))
+            self.put_ref(out, mine)?
+            rest = after.slice(close +% 1, after.len) ?? ""
+        }
+        out.extend_from_slice(rest)?
+        Ok(true)
+    }
+
     // ---- printing ----
 
     fn put_md_list(self: &Self, s: &mut List(u8), head: u32, leading: bool) Abort!void {
@@ -2431,6 +2687,12 @@ pub const Module = linear struct {
     }
 
     fn write_global(self: &Self, s: &mut List(u8), g: GlobalRec) Abort!void {
+        if g.blob_at != NONE {
+            let at = g.blob_at as usize
+            let text = self.blobs.as_slice().slice(at, at +% (g.blob_len as usize))
+                ?? return Err(Abort.Internal)
+            return Ok(s.extend_from_slice(text)?)
+        }
         if g.is_fn { return self.write_function(s, g) }
         // `str(gv)`: "@x = " + descr, rstripped (descr ends "\n").
         self.put_ref(s, g.val)?
@@ -2878,4 +3140,19 @@ fn build_basic(m: &mut Module, out: &mut List(u8)) Abort!void {
     let _ = m.not_(&mut b, v, "")?
     let _ = m.unreachable(&mut b)?
     m.write(out)
+}
+
+/// A copy of map `m` from `alloc`.
+pub fn copy_map(comptime K: type, comptime V: type, alloc: Allocator, m: &Map(K, V)) Abort!Map(
+    K,
+    V,
+) {
+    var out = Map(K, V).init(alloc)
+    for (k, v) in m.iter() {
+        if out.insert(*k, *v) is Err(_) {
+            out.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    Ok(out)
 }
