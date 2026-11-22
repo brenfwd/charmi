@@ -431,8 +431,13 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   every file (and a move puts the file back), exit 1.  `--no-verify` skips this, `--dry-run` prints the diff.
 - **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
   front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
-  A relative import of the module is refused.  Not yet: moving a declaration to another module, `charmi.toml` paths,
-  a file's `package` line.
+  A relative import of the module is refused.
+- **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi move src/util.charmi:next src/shapes.charmi`) cuts
+  the declaration with its `///` and `@attribute` lines, appends it to DEST (`pub` added when it was private), and
+  gives DEST the source's imports it uses and an `import` of each source item it uses (made `pub`, reported).  Each
+  reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` loses its
+  qualifier and the file gets `import dest.next`.  Markdown blocks are not edited by a declaration move.
+- Not yet: `charmi.toml` paths, a file's `package` line, `workspace/willRenameFiles`.
 - In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
   past the bound it refuses and names `charmi rename`).
 - Cost: one analysis per file that spells the name, plus one per edited module to verify.  Run it from the tree's

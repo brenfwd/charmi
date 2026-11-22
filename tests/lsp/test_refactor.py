@@ -173,6 +173,61 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("is not a module path", r.stderr)
         self.assertEqual(self.snapshot(), before)
 
+    def test_a_move_that_breaks_an_importer_is_undone(self):
+        with open(os.path.join(self.tmp, "src/main.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn tools() i32 { 3 }\n")
+        before = self.snapshot()
+        r = self.run_charmc("move", "src/util.charmi", "src/tools.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("every file is restored", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_move_a_declaration_to_another_module(self):
+        r = self.run_charmc("move", "util.Point", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Point", self.read("src/util.charmi"))
+        self.assertIn("\npub const Point = struct {\n    pub x: i32,", self.read("src/shapes.charmi"))
+        self.assertEqual(self.read("src/main.charmi").count("import shapes.Point\n"), 1)
+
+    def test_move_a_declaration_brings_what_it_uses(self):
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn base() i32 { 1 }\n\n/// Base plus one.\nfn next() i32 { base() +% 1 }\n\npub fn use_next() i32 { next() }\n")
+        r = self.run_charmc("move", "src/util.charmi:next", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("made `next` pub", r.stderr)
+        self.assertIn("made `base` pub", r.stderr)
+        util = self.read("src/util.charmi")
+        self.assertIn("import shapes.next\n", util)
+        self.assertIn("pub fn base() i32 { 1 }", util)
+        self.assertNotIn("Base plus one", util)
+        shapes = self.read("src/shapes.charmi")
+        self.assertTrue(shapes.startswith("import util.base\n"), shapes)
+        self.assertIn("/// Base plus one.\npub fn next() i32 { base() +% 1 }\n", shapes)
+
+    def test_move_a_declaration_reuses_an_identical_helper_and_refuses_another(self):
+        helper = "fn one() i32 { 1 }\n"
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\n" + helper + "\npub fn two() i32 { one() +% one() }\n")
+        with open(os.path.join(self.tmp, "src/shapes.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn one() i32 { 2 }\n")
+        before = self.snapshot()
+        r = self.run_charmc("move", "src/util.charmi:two", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the destination declares another `one`", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+        with open(os.path.join(self.tmp, "src/shapes.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn area(n: i32) i32 { n *% n }\n\n" + helper)
+        r = self.run_charmc("move", "src/util.charmi:two", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("import", self.read("src/shapes.charmi"))
+
+    def test_moving_a_declaration_that_would_clash_is_undone(self):
+        # `main` calls `util.helper` and declares its own `helper`: importing the moved one clashes.
+        before = self.snapshot()
+        r = self.run_charmc("move", "util.helper", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_editor_rename_edits_the_package(self):
         c = LspClient()
         c.initialize()
