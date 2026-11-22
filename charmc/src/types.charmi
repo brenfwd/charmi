@@ -155,6 +155,8 @@ pub const NominalFlag = enum {
     Owner,
     SealedFields,
     Interior,
+    ScopeBound,
+    Counted,
     KindComplete,
     FromRefused,
 }
@@ -620,6 +622,13 @@ pub const StructInfo = linear struct {
     pub owner: bool,
     pub sealed_fields: bool,
     pub interior: bool,
+    /// A std type whose value must not be leaked: a scoped thread's handle
+    /// (`SCOPE_BOUND`, D-353).
+    pub scope_bound: bool,
+    /// A std counted handle whose value interior mutability can put in a
+    /// cycle (`COUNTED`: `Shared`, `Tx`, `Rx`); it cannot hold a
+    /// `scope_bound` type.
+    pub counted: bool,
     pub kind_complete: bool,
     pub kind_cache: KindCache,
     pub not_send: bool,
@@ -654,6 +663,8 @@ pub const StructInfo = linear struct {
             owner: _,
             sealed_fields: _,
             interior: _,
+            scope_bound: _,
+            counted: _,
             kind_complete: _,
             kind_cache: _,
             not_send: _,
@@ -1425,6 +1436,8 @@ pub const Types = linear struct {
             owner: false,
             sealed_fields: false,
             interior: false,
+            scope_bound: false,
+            counted: false,
             kind_complete: false,
             kind_cache: NO_KIND,
             not_send: false,
@@ -2372,6 +2385,8 @@ pub const Types = linear struct {
                 NominalFlag.Owner => { s.owner = v },
                 NominalFlag.SealedFields => { s.sealed_fields = v },
                 NominalFlag.Interior => { s.interior = v },
+                NominalFlag.ScopeBound => { s.scope_bound = v },
+                NominalFlag.Counted => { s.counted = v },
                 NominalFlag.KindComplete => { s.kind_complete = v },
                 NominalFlag.FromRefused => {},
             }
@@ -4472,6 +4487,83 @@ fn walk_hit(ts: &Types, t: TypeId, key: KindKey, taint: &mut Taint) ?bool {
     let (complete, hit) = nominal_hit(ts, t, key)
     if not complete { taint.any = true }
     hit
+}
+
+/// The scoped thread's handle (`SCOPE_BOUND`, D-353) a value of `t` can
+/// hold, if any: through fields, payloads, tuple and array elements and the
+/// pointee of a std owner's raw pointers (a `Shared` in `t` is walked into,
+/// so a recursive type is found through its own counted handle).
+/// `holder` becomes the innermost user type on the way (`Node` for
+/// `Shared(Mutex(?Node))`).  A `linear dyn` hides its value: no scope-bound
+/// value can be erased into one (D-3475).
+pub fn scope_bound_part(ts: &Types, t: TypeId, holder: &mut ?TypeId) Abort!?TypeId {
+    var seen = Set(TypeId).init(ts.alloc)
+    let r = scope_bound_in(ts, t, &mut seen, holder, 0)
+    seen.deinit()
+    r
+}
+
+@recursive(max_depth = WALK_DEPTH)
+fn scope_bound_in(
+    ts: &Types,
+    t: TypeId,
+    seen: &mut Set(TypeId),
+    holder: &mut ?TypeId,
+    depth: u32,
+) Abort!?TypeId {
+    if depth >= WALK_DEPTH { return Ok(None) }
+    let next = depth +% 1
+    match k(ts, t) {
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(None)
+            if st.scope_bound { return Ok(Some(t)) }
+            if not mark(seen, t)? { return Ok(None) }
+            for f in st.fields.as_slice() {
+                var part = f.ty
+                if k(ts, f.ty) is Ty.RawPtr(p) {
+                    if not st.owner { continue }
+                    part = p.pointee
+                }
+                if scope_bound_in(ts, part, seen, holder, next)? is Some(h) {
+                    note_holder(ts, t, holder)
+                    return Ok(Some(h))
+                }
+            }
+            Ok(None)
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(None)
+            if not mark(seen, t)? { return Ok(None) }
+            for v in e.variants.as_slice() {
+                let p = v.payload ?? continue
+                if scope_bound_in(ts, p, seen, holder, next)? is Some(h) {
+                    note_holder(ts, t, holder)
+                    return Ok(Some(h))
+                }
+            }
+            Ok(None)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if scope_bound_in(ts, x, seen, holder, next)? is Some(h) { return Ok(Some(h)) }
+            }
+            Ok(None)
+        },
+        Ty.Array(a) => if a.length == 0 {
+            Ok(None)
+        } else {
+            scope_bound_in(ts, a.elem, seen, holder, next)
+        },
+        // references, slices and `dyn` views borrow and own nothing; an erased
+        // `linear dyn` is refused where it is made (`send.erases_scope_bound`)
+        _ => Ok(None),
+    }
+}
+
+// `scope_bound_in`'s `holder`: the first user type met on the way back up
+// (not an optional around the handle).
+fn note_holder(ts: &Types, t: TypeId, holder: &mut ?TypeId) void {
+    if holder.is_none() and not ts.is_std(t) and not is_option(ts, t) { *holder = Some(t) }
 }
 
 @recursive(max_depth = WALK_DEPTH)
