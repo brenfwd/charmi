@@ -52,6 +52,7 @@ test "consumer sees the producer's value" {
     match producer { Ok(h) => h.join(), Err((_, f)) => f() }
     match consumer { Ok(h) => h.join(), Err((_, f)) => f() }
     s.close()
+    let _ = value.into_inner()
     testing.expect_eq(u64, 42, seen.into_inner())?
 }
 
@@ -118,15 +119,15 @@ class TestSim(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test(self, *args: str) -> subprocess.CompletedProcess:
+    def charmi_test(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([*_compiler.command(), "test", *args], cwd=self.pkg, env=self.env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
 
     def consumer(self, *args: str) -> subprocess.CompletedProcess:
-        return self.test("--exact", "--filter", CONSUMER, *args)
+        return self.charmi_test("--exact", "--filter", CONSUMER, *args)
 
     def trace(self, seed: int) -> str:
-        r = self.test("--sim", "--seed", hex(seed), "--exact", "--filter", "trace")
+        r = self.charmi_test("--sim", "--seed", hex(seed), "--exact", "--filter", "trace")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         m = re.search(r"actual:? *`?(\d+)", r.stdout) or re.search(r"\b([123]{9})\b", r.stdout)
         self.assertIsNotNone(m, r.stdout)
@@ -159,7 +160,7 @@ class TestSim(unittest.TestCase):
         self.assertEqual(replay[2:6], ["--sim", "--seed", f"0x{seed:X}", "--exact"])
         # The printed command fails the same way, every time.
         for _ in range(2):
-            again = self.test(*replay[2:])
+            again = self.charmi_test(*replay[2:])
             self.assertEqual(again.returncode, 1, again.stdout)
             self.assertEqual(again.stdout, r.stdout)
 
