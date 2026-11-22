@@ -54,7 +54,7 @@ Minimal ceremony
 
 Generated boilerplate / Inescapable safety
 19. **`build(P, ..)` partial linear cleanup** (M, Opus; D-1760): `build` reads fields into hidden locals with an `errdefer` disposing each when a later field fails (L001 today, tests/reject/l001_build_linear_partial.charmi); then lift std.wire's `linear_message` check; unlocks `gen_decode` linear fields.
-20. **`@annotation` marker** (M, Opus; D-3016, lane `annotation-types`): `f.annotation(A)` accepts any struct, a typo reads `None` silently; error for unmarked types after phase B marks std's annotation types.  Branching on an annotation (`a.name ?? v.name`) wants a binding `comptime if .. is Some(a)` or an option chain.
+20. **`@annotation` marker** (M, Opus; D-3016, lane `annotation-types`): `f.annotation(A)` accepts any struct, a typo reads `None` silently (unmarked types are T062 since D-3016; a misspelt annotation name or argument now gets a "did you mean" help, and a quick fix for an unknown argument or annotation type: lane mg-annotation-typos).  Branching on an annotation (`a.name ?? v.name`) wants a binding `comptime if .. is Some(a)` or an option chain.
 21. **Closure `Sync` for user `linear struct`s** (M, Opus; D-350): `Shared(MyStruct)` cannot cross threads; a user-declarable "immutable through `&`" marker or derived `Sync` for linear structs of `Sync` parts (sockets are linear structs whose `&self` methods do I/O: needs a design).
 22. **Recursive comptime builder with lazily evaluated arguments** (L, Opus; lane `comptime-lazy-instances`).
 23. **Split std.crypto as an optional package** (M, Opus; slice `crypto-pkg`): examples/minecraft's aws-lc comes from std.crypto, not a dependency.
