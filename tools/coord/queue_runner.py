@@ -391,6 +391,7 @@ class Steps:
 
     def __init__(self, worktree: str):
         self.worktree = worktree
+        self.probes = 0
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{QUEUE_LANE}")
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
         os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
@@ -417,9 +418,31 @@ class Steps:
 
     def begin(self) -> None:
         """A new train: the previous train's stage and gate logs go, so that `./x why queue` shows only this one's."""
+        self.probes = 0
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
             with contextlib.suppress(OSError):
                 os.remove(path)
+        for path in glob.glob(os.path.join(self.log_dir, "red-*")) + glob.glob(os.path.join(self.log_dir, "probe-*")):
+            shutil.rmtree(path, ignore_errors=True)
+
+    def keep_red_logs(self, sha: str) -> None:
+        """The logs of the red stage move to log_dir/red-SHA before the eviction bisect probes (`./x why queue`
+        lists them first)."""
+        keep = os.path.join(self.log_dir, f"red-{sha}")
+        os.makedirs(keep, exist_ok=True)
+        for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
+            shutil.move(path, os.path.join(keep, os.path.basename(path)))
+
+    @contextlib.contextmanager
+    def probe_logs(self):
+        """The logs of one probe of the eviction bisect go to log_dir/probe-N, numbered through the train."""
+        self.probes += 1
+        main = self.log_dir
+        self.log_dir = os.path.join(main, f"probe-{self.probes}")
+        try:
+            yield
+        finally:
+            self.log_dir = main
 
     def preflight(self) -> tuple[bool, str]:
         """Seconds: fmt --check, tracked scratch files, the seed check, the lint tests."""
@@ -718,31 +741,52 @@ def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[boo
     """Is `stage` (or one before it) red on origin/master plus `lanes` merged, with nothing published?"""
     git(worktree, "reset", "-q", "--hard", "origin/master")
     merge_queue.merge_lanes(worktree, "origin/master", [e.ref for e in lanes])
-    red, out = run_stages(worktree, steps, lanes, upto=stage, publish=False)
+    with steps.probe_logs():
+        red, out = run_stages(worktree, steps, lanes, upto=stage, publish=False)
     return bool(red), out
 
 
-def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[Entry, str] | None:
-    """The lane that turns the train red: the shortest prefix of the train (in merge order) that is red ends in it,
-    found by binary search; its output is the evidence.  None when the failure is not one lane's: master itself red,
-    or the full train not red when probed again (a flake)."""
-    green, red = 0, len(train)  # prefix sizes known (or assumed, for the whole train) green and red
-    evidence = ""
+def first_red_prefix(worktree: str, steps, train: list[Entry], stage: str, probe) -> tuple[int, str] | None:
+    """The size of the shortest prefix of `train` that is red (binary search) and its output; None when even the
+    whole train is not red.  `probe(lanes)` is the test; red is assumed of nothing."""
+    green, red = 0, len(train)
+    evidence = None
     while red - green > 1:
         mid = (green + red) // 2
-        is_red, out = probe_red(worktree, steps, train[:mid], stage)
+        is_red, out = probe(train[:mid])
         if is_red:
             red, evidence = mid, out
         else:
             green = mid
-    if red == len(train):  # the whole train was only assumed red
-        is_red, out = probe_red(worktree, steps, train[:red], stage)
+    if evidence is None:  # the whole train was never probed (one lane, or every middle prefix green)
+        is_red, evidence = probe(train[:red])
         if not is_red:
             return None
-        evidence = out
-    if green == 0 and probe_red(worktree, steps, [], stage)[0]:
+    return red, evidence
+
+
+def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[Entry, Entry | None, str] | None:
+    """The lane that turns the train red: the last lane of the shortest red prefix (in merge order).  Its partner:
+    when it is green alone, the earlier lane it is red with (a failure of the pair only).  The evidence is the
+    output of the red probe.  None when the failure is not a lane's: master itself red, or no red when probed
+    again (a flake)."""
+    def probe(lanes):
+        return probe_red(worktree, steps, lanes, stage)
+
+    if probe([])[0]:
         return None
-    return train[red - 1], evidence
+    found = first_red_prefix(worktree, steps, train, stage, probe)
+    if found is None:
+        return None
+    size, evidence = found
+    culprit = train[size - 1]
+    if size == 1 or probe([culprit])[0]:
+        return culprit, None, evidence
+    # Red only with earlier lanes: the shortest earlier prefix that, with the culprit, is red ends in the partner.
+    early = train[:size - 1]
+    with_culprit = first_red_prefix(worktree, steps, early, stage, lambda lanes: probe(lanes + [culprit]))
+    partner = early[with_culprit[0] - 1] if with_culprit else None
+    return culprit, partner, evidence
 
 
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
@@ -750,12 +794,14 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
     if stage in UNPINNABLE_STAGES:
         return False
+    steps.keep_red_logs(short(worktree))
     found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
         return False
-    culprit, evidence = found
-    log(f"EVICTED {culprit.lane} {stage} {last_lines(evidence)} (back to pending, held until origin/{culprit.lane} "
+    culprit, partner, evidence = found
+    pair = f"(red only together with {partner.lane}) " if partner else ""
+    log(f"EVICTED {culprit.lane} {stage} {pair}{last_lines(evidence)} (back to pending, held until origin/{culprit.lane} "
         f"moves; its author or a fixer fixes it)")
     culprit.move("pending", evicted_at=rev(worktree, culprit.ref), evicted_stage=stage)
     train.remove(culprit)

@@ -311,8 +311,12 @@ def cmd_why(args: argparse.Namespace) -> int:
         os.environ.get("CHARMI_GATE_LOG_DIR") or os.path.expanduser("~/.cache/charmi-tmp"), lane)
     if not os.path.isdir(log_dir):
         sys.exit(f"x why: no gate logs in {log_dir} (pass a lane name or a log directory)")
-    names = sorted((n for n in os.listdir(log_dir) if n.endswith((".out", ".log"))),
-                   key=lambda n: os.path.getmtime(os.path.join(log_dir, n)))
+    # The train runner keeps the logs of a red stage in red-SHA/ and those of each eviction probe in probe-N/: oldest
+    # first, the original failure comes before the evidence of each eviction.
+    found = [n for n in os.listdir(log_dir) if n.endswith((".out", ".log"))]
+    for sub in (d for d in os.listdir(log_dir) if d.startswith(("red-", "probe-")) and os.path.isdir(os.path.join(log_dir, d))):
+        found += [os.path.join(sub, n) for n in os.listdir(os.path.join(log_dir, sub)) if n.endswith((".out", ".log"))]
+    names = sorted(found, key=lambda n: os.path.getmtime(os.path.join(log_dir, n)))
     print(f"== {log_dir} ({len(names)} logs, oldest first; only logs with a failure are shown)")
     last_verdict = ""
     for name in names:

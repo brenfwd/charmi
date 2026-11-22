@@ -47,6 +47,7 @@ class FakeSteps:
         self.worktree = worktree
         self.calls = []
         self.fixes = []
+        self.kept, self.probe_count = [], 0
         self.spot_tests = None
 
     def has(self, name):
@@ -76,7 +77,16 @@ class FakeSteps:
 
     def gate(self):
         self.calls.append("gate")
-        return not self.has("gate-bad"), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
+        together = self.has("pair-a") and self.has("pair-b")  # red only when both lanes are in
+        return not (self.has("gate-bad") or together), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
+
+    def keep_red_logs(self, sha):
+        self.kept.append(sha)
+
+    @contextlib.contextmanager
+    def probe_logs(self):
+        self.probe_count += 1
+        yield
 
     def wait_for_push(self, tip):
         self.calls.append("wait")
@@ -332,6 +342,17 @@ class TrainTest(unittest.TestCase):
         self.assertNotIn("wait", self.steps.calls)
         self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
 
+    def test_two_lanes_that_fail_only_together_are_named_as_a_pair(self):
+        self.set_evict(True)
+        for lane, name in (("a", "pair-a"), ("m", "m.txt"), ("b", "pair-b")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), r" EVICTED b full gate \(red only together with a\) ")
+        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["a", "m"], ["b"]))
+        self.assertEqual(self.steps.kept, [self.steps.kept[0]])  # the red stage's logs were kept once, before probing
+        self.assertGreater(self.steps.probe_count, 0)
+
     def test_two_culprits_are_both_evicted_in_turn(self):
         self.set_evict(True)
         for lane, name in (("a", "lint-bad"), ("b", "b.txt"), ("c", "spot-bad")):
@@ -544,6 +565,35 @@ class AddTestsCheckTest(unittest.TestCase):
             code = qr.cmd_add(type("Args", (), {"lane": "l", "tests": "./x test std.json", "no_start": True})())
         self.assertEqual(code, 2)
         self.assertIn("not targets: ./x test", err.getvalue())
+
+
+class EvictionLogsTest(unittest.TestCase):
+    """The red stage's logs survive the bisect; `./x why` lists them before the probes' evidence."""
+
+    def test_probes_keep_the_red_logs_and_why_shows_the_original_failure_first(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(os.environ, {"CHARMI_CPU_WEIGHT": "1", "CHARMI_IO_WEIGHT": "1"}):
+            steps = qr.Steps(tmp.name)
+        steps.log_dir = os.path.join(tmp.name, "logs")
+        steps.begin()
+        steps.write_stage_log("full gate", False, "original failure line")
+        steps.keep_red_logs("abc1234")
+        with steps.probe_logs():
+            steps.write_stage_log("full gate", False, "probe one failure")
+        with steps.probe_logs():
+            steps.write_stage_log("full gate", True, "probe two fine")
+        self.assertEqual(sorted(os.listdir(steps.log_dir)), ["probe-1", "probe-2", "red-abc1234"])
+        self.assertEqual(os.listdir(os.path.join(steps.log_dir, "red-abc1234")), ["train-full-gate.out"])
+        for age, rel in enumerate(("red-abc1234", "probe-1", "probe-2")):  # fix the order why sorts by
+            path = os.path.join(steps.log_dir, rel, "train-full-gate.out")
+            os.utime(path, (1000 + age, 1000 + age))
+        why = subprocess.run([os.path.join(ROOT, "x"), "why", steps.log_dir], capture_output=True, text=True,
+                             check=False).stdout
+        self.assertLess(why.index("red-abc1234/train-full-gate.out"), why.index("probe-1/train-full-gate.out"))
+        self.assertNotIn("probe-2/train-full-gate.out", why)  # green: not shown
+        steps.begin()
+        self.assertEqual(os.listdir(steps.log_dir), [])
 
 
 class EditAndServiceTest(unittest.TestCase):
