@@ -733,6 +733,271 @@ pub fn eval_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abo
     Ok(t)
 }
 
+/// `&T`, `&mut T` and `*T`: the type behind a reference or raw pointer operator.
+/// An operator that is neither is no type.
+fn eval_pointer_op_type(
+    ck: &mut Checker,
+    u: ast.Unary,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let raw = match u.op {
+        Op.Deref => true,
+        Op.Ref => false,
+        Op.RefMut => false,
+        _ => {
+            let msg = txt(ck, "expected a type, found an expression")?
+            return err_plain(ck, "N005", msg, Some(span), "not a type")
+        },
+    }
+    let inner = eval_type(ck, u.operand, owner, scope)?
+    if core.is_err(inner) { return Ok(core.ERR) }
+    let t = if raw {
+        ck.ts.raw_ptr(inner, false, false)?
+    } else {
+        ck.ts.ref_to(
+            inner,
+            match u.op {
+                Op.RefMut => true,
+                _ => false,
+            },
+        )?
+    }
+    bounded_type(ck, t, span)
+}
+
+/// `*T` written as a pointer type.
+fn eval_ptr_type(
+    ck: &mut Checker,
+    p: ast.PtrType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let inner = eval_type(ck, p.pointee, owner, scope)?
+    if core.is_err(inner) { return Ok(core.ERR) }
+    let t = ck.ts.raw_ptr(inner, p.mut_, false)?
+    bounded_type(ck, t, span)
+}
+
+/// `[N]T`.
+fn eval_array_type(
+    ck: &mut Checker,
+    at: ast.ArrayType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let len = eval_array_length(ck, at.length, owner, scope)?
+    let elem = eval_type(ck, at.elem, owner, scope)?
+    let n2 = len ?? return Ok(core.ERR)
+    if core.is_err(elem) { return Ok(core.ERR) }
+    let t = ck.ts.array(elem, n2)?
+    bounded_type(ck, t, span)
+}
+
+/// `[]T`.
+fn eval_slice_type(
+    ck: &mut Checker,
+    st: ast.SliceType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let elem = eval_type(ck, st.elem, owner, scope)?
+    if core.is_err(elem) { return Ok(core.ERR) }
+    let t = ck.ts.slice(elem, st.mut_)?
+    bounded_type(ck, t, span)
+}
+
+/// `?T`.
+fn eval_optional_type(
+    ck: &mut Checker,
+    o: ast.OptionalType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let inner = eval_type(ck, o.inner, owner, scope)?
+    if core.is_err(inner) { return Ok(core.ERR) }
+    if inner == types.NEVER {
+        let msg = txt(ck, "`?never` is not supported")?
+        return err_plain(ck, "T015", msg, Some(span), "no value of type `never` exists")
+    }
+    if types.type_parts(&ck.ts, inner, types.MAX_TYPE_PARTS)? >= types.MAX_TYPE_PARTS {
+        let mk = ck.ds.mark()
+        ck.ds.push("?")?
+        state.push_type(ck, inner)?
+        let shown = ck.ds.since(mk)
+        type_too_large_text(ck, shown, span)?
+        return Ok(core.ERR)
+    }
+    layout_checks.option_of(ck, inner)
+}
+
+/// `E!T`; the inferred `!T` is only a declared function's or a closure's result.
+fn eval_error_union_type(
+    ck: &mut Checker,
+    eu: ast.ErrorUnionType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let errx = match eu.error {
+        Some(x) => x,
+        None => {
+            let _ = eval_type(ck, eu.ok, owner, scope)?
+            let msg = txt(
+                ck,
+                "an inferred error set `!T` is only allowed as the result type of a declared function or a closure",
+            )?
+            let help = txt(
+                ck,
+                "name the error type: `MyError!T` (an error enum), or `f.Error!T` for the error set inferred for a function `f` declared with `!T` (decisions D-124, D-1832)",
+            )?
+            return err_help(
+                ck,
+                "T015",
+                msg,
+                Some(span),
+                "no function body to infer the error set from",
+                help,
+            )
+        },
+    }
+    let ok = eval_type(ck, eu.ok, owner, scope)?
+    let er = eval_type(ck, errx, owner, scope)?
+    if core.is_err(ok) or core.is_err(er) { return Ok(core.ERR) }
+    if ok == types.NEVER or er == types.NEVER {
+        let msg = txt(ck, "`never` cannot be the success or error type of an error union")?
+        return err_plain(ck, "T015", msg, Some(span), "no value of type `never` exists")
+    }
+    let pair = ck.ts.tuple(&[ok, er])?
+    if types.type_parts(&ck.ts, pair, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+        let mk = ck.ds.mark()
+        state.push_type(ck, er)?
+        ck.ds.push("!")?
+        state.push_type(ck, ok)?
+        let shown = ck.ds.since(mk)
+        type_too_large_text(ck, shown, span)?
+        return Ok(core.ERR)
+    }
+    layout_checks.result_of(ck, ok, er)
+}
+
+/// `dyn I`, `dyn &I`, linear `dyn`.
+fn eval_dyn_view_type(
+    ck: &mut Checker,
+    dt: ast.DynType,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let it = dyn_ifaces.dyn_iface(ck, dt.iface, dt.linear_, span, owner, scope)?
+        ?? return Ok(core.ERR)
+    if dt.linear_ {
+        let alloc = linear_dyn.ldyn_alloc(ck, span)? ?? return Ok(core.ERR)
+        return ck.ts.linear_dyn(it, Some(alloc))      // D-235
+    }
+    ck.ts.dyn_type(it, not dt.shared)      // D-200
+}
+
+/// `(A, B, ..)`.
+fn eval_tuple_type(
+    ck: &mut Checker,
+    tp: ast.Tuple,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    var elems = List(TypeId).init(ck.alloc)
+    let r = tuple_elems(ck, tp.elems, owner, scope, &mut elems)
+    let out = match r {
+        Ok(true) => match ck.ts.tuple(elems.as_slice()) {
+            Ok(t) => bounded_type(ck, t, span),
+            Err(x) => Err(x),
+        },
+        Ok(false) => Ok(core.ERR),
+        Err(x) => Err(x),
+    }
+    elems.deinit()
+    out
+}
+
+/// `@This()`, `@type_of(..)`, `@compile_error(..)`; any other builtin is no type.
+fn eval_builtin_type(
+    ck: &mut Checker,
+    e: NodeId,
+    b: ast.BuiltinCall,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    match ck.ast.name(b.name) {
+        "This" => {
+            return soft_types.this_type(ck, e, owner)
+        },
+        "type_of" => return type_of_type(ck, e),
+        "compile_error" => {
+            return eval_type_value(ck, e, owner, scope)
+        },
+        _ => {},
+    }
+    var known = false
+    for k in KNOWN_BUILTINS { if k == ck.ast.name(b.name) { known = true } }
+    if not known {
+        let mk = ck.ds.mark()
+        ck.ds.push("cannot find the builtin `@")?
+        state.push_sym(ck, b.name)?
+        ck.ds.push("`")?
+        let msg = ck.ds.since(mk)
+        let mh = ck.ds.mark()
+        ck.ds.push("the builtins are ")?
+        var first = true
+        for k in KNOWN_BUILTINS {
+            if not first { ck.ds.push(", ")? }
+            first = false
+            ck.ds.push("`@")?
+            ck.ds.push(k)?
+            ck.ds.push("`")?
+        }
+        ck.ds.push(" (decisions D-157)")?
+        let help = ck.ds.since(mh)
+        return err_help(ck, "N001", msg, Some(span), "unknown builtin", help)
+    }
+    let mk = ck.ds.mark()
+    ck.ds.push("expected a type, found `@")?
+    state.push_sym(ck, b.name)?
+    ck.ds.push("(...)`")?
+    let msg = ck.ds.since(mk)
+    err_plain(ck, "N005", msg, Some(span), "not a type")
+}
+
+/// A call in type position: a range, vector or `Ast` constructor, a type macro, or a type constructor.
+fn eval_call_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
+    if is_range_ctor(ck, e, owner, scope)? {
+        return eval_range_type(ck, e, owner, scope)
+    }
+    if is_vector_ctor(ck, e, owner, scope)? {
+        return eval_ctor_call(ck, e, owner, scope)
+    }
+    if soft_types.is_ast_ctor(ck, e, owner, scope)? {
+        return eval_ctor_call(ck, e, owner, scope)      // `Ast(K)` (D-170)
+    }
+    match type_code_callee(ck, e, owner, scope)? {
+        Some(csym) => return macro_callee.expand_type(ck, e, csym, owner, scope),  // a macro (D-182)
+        None => {},
+    }
+    eval_ctor_call(ck, e, owner, scope)
+}
+
+/// `expected a type, found an expression` (N005).
+fn not_a_type(ck: &mut Checker, span: Span) Abort!TypeId {
+    let msg = txt(ck, "expected a type, found an expression")?
+    err_plain(ck, "N005", msg, Some(span), "not a type")
+}
+
 /// `eval_type` without the check of the whole result: an interface is
 /// returned (a constraint, an embedding, `satisfies`).
 @recursive(max_depth = 2048)
@@ -743,37 +1008,8 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
     match &n.kind {
         Kind.Name(x) => lookup_type_name(ck, x.ident, span, owner, scope, x.hygiene),
         Kind.Field(f) => eval_field_type(ck, e, *f, span, owner, scope),
-        Kind.Unary(u) => {
-            let raw = match u.op {
-                Op.Deref => true,
-                Op.Ref => false,
-                Op.RefMut => false,
-                _ => {
-                    let msg = txt(ck, "expected a type, found an expression")?
-                    return err_plain(ck, "N005", msg, Some(span), "not a type")
-                },
-            }
-            let inner = eval_type(ck, u.operand, owner, scope)?
-            if core.is_err(inner) { return Ok(core.ERR) }
-            let t = if raw {
-                ck.ts.raw_ptr(inner, false, false)?
-            } else {
-                ck.ts.ref_to(
-                    inner,
-                    match u.op {
-                        Op.RefMut => true,
-                        _ => false,
-                    },
-                )?
-            }
-            bounded_type(ck, t, span)
-        },
-        Kind.PtrType(p) => {
-            let inner = eval_type(ck, p.pointee, owner, scope)?
-            if core.is_err(inner) { return Ok(core.ERR) }
-            let t = ck.ts.raw_ptr(inner, p.mut_, false)?
-            bounded_type(ck, t, span)
-        },
+        Kind.Unary(u) => eval_pointer_op_type(ck, *u, span, owner, scope),
+        Kind.PtrType(p) => eval_ptr_type(ck, *p, span, owner, scope),
         Kind.StructType(_) => anon(
             ck,
             span,
@@ -798,92 +1034,15 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
             "anonymous interfaces are not supported; bind the interface to a `const`",
             "`const Writer = interface { ... }` (spec 3.5, decisions D-191)",
         ),
-        Kind.ArrayType(at) => {
-            let len = eval_array_length(ck, at.length, owner, scope)?
-            let elem = eval_type(ck, at.elem, owner, scope)?
-            let n2 = len ?? return Ok(core.ERR)
-            if core.is_err(elem) { return Ok(core.ERR) }
-            let t = ck.ts.array(elem, n2)?
-            bounded_type(ck, t, span)
-        },
-        Kind.SliceType(st) => {
-            let elem = eval_type(ck, st.elem, owner, scope)?
-            if core.is_err(elem) { return Ok(core.ERR) }
-            let t = ck.ts.slice(elem, st.mut_)?
-            bounded_type(ck, t, span)
-        },
-        Kind.OptionalType(o) => {
-            let inner = eval_type(ck, o.inner, owner, scope)?
-            if core.is_err(inner) { return Ok(core.ERR) }
-            if inner == types.NEVER {
-                let msg = txt(ck, "`?never` is not supported")?
-                return err_plain(ck, "T015", msg, Some(span), "no value of type `never` exists")
-            }
-            if types.type_parts(&ck.ts, inner, types.MAX_TYPE_PARTS)? >= types.MAX_TYPE_PARTS {
-                let mk = ck.ds.mark()
-                ck.ds.push("?")?
-                state.push_type(ck, inner)?
-                let shown = ck.ds.since(mk)
-                type_too_large_text(ck, shown, span)?
-                return Ok(core.ERR)
-            }
-            layout_checks.option_of(ck, inner)
-        },
-        Kind.ErrorUnionType(eu) => {
-            let errx = match eu.error {
-                Some(x) => x,
-                None => {
-                    let _ = eval_type(ck, eu.ok, owner, scope)?
-                    let msg = txt(
-                        ck,
-                        "an inferred error set `!T` is only allowed as the result type of a declared function or a closure",
-                    )?
-                    let help = txt(
-                        ck,
-                        "name the error type: `MyError!T` (an error enum), or `f.Error!T` for the error set inferred for a function `f` declared with `!T` (decisions D-124, D-1832)",
-                    )?
-                    return err_help(
-                        ck,
-                        "T015",
-                        msg,
-                        Some(span),
-                        "no function body to infer the error set from",
-                        help,
-                    )
-                },
-            }
-            let ok = eval_type(ck, eu.ok, owner, scope)?
-            let er = eval_type(ck, errx, owner, scope)?
-            if core.is_err(ok) or core.is_err(er) { return Ok(core.ERR) }
-            if ok == types.NEVER or er == types.NEVER {
-                let msg = txt(ck, "`never` cannot be the success or error type of an error union")?
-                return err_plain(ck, "T015", msg, Some(span), "no value of type `never` exists")
-            }
-            let pair = ck.ts.tuple(&[ok, er])?
-            if types.type_parts(&ck.ts, pair, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
-                let mk = ck.ds.mark()
-                state.push_type(ck, er)?
-                ck.ds.push("!")?
-                state.push_type(ck, ok)?
-                let shown = ck.ds.since(mk)
-                type_too_large_text(ck, shown, span)?
-                return Ok(core.ERR)
-            }
-            layout_checks.result_of(ck, ok, er)
-        },
+        Kind.ArrayType(at) => eval_array_type(ck, *at, span, owner, scope),
+        Kind.SliceType(st) => eval_slice_type(ck, *st, span, owner, scope),
+        Kind.OptionalType(o) => eval_optional_type(ck, *o, span, owner, scope),
+        Kind.ErrorUnionType(eu) => eval_error_union_type(ck, *eu, span, owner, scope),
         Kind.FnTypeExpr(_) => {
             let t = eval_fn_type(ck, e, owner, scope)?
             bounded_type(ck, t, span)
         },
-        Kind.DynType(dt) => {
-            let it = dyn_ifaces.dyn_iface(ck, dt.iface, dt.linear_, span, owner, scope)?
-                ?? return Ok(core.ERR)
-            if dt.linear_ {
-                let alloc = linear_dyn.ldyn_alloc(ck, span)? ?? return Ok(core.ERR)
-                return ck.ts.linear_dyn(it, Some(alloc))  // D-235
-            }
-            ck.ts.dyn_type(it, not dt.shared)  // D-200
-        },
+        Kind.DynType(dt) => eval_dyn_view_type(ck, *dt, span, owner, scope),
         Kind.DynConvert(_) => {
             let msg = txt(ck, "expected a type, found a `dyn` conversion")?
             let help = txt(
@@ -892,81 +1051,13 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
             )?
             err_help(ck, "N005", msg, Some(span), "a value, not a type", help)
         },
-        Kind.Tuple(tp) => {
-            var elems = List(TypeId).init(ck.alloc)
-            let r = tuple_elems(ck, tp.elems, owner, scope, &mut elems)
-            let out = match r {
-                Ok(true) => match ck.ts.tuple(elems.as_slice()) {
-                    Ok(t) => bounded_type(ck, t, span),
-                    Err(x) => Err(x),
-                },
-                Ok(false) => Ok(core.ERR),
-                Err(x) => Err(x),
-            }
-            elems.deinit()
-            out
-        },
+        Kind.Tuple(tp) => eval_tuple_type(ck, *tp, span, owner, scope),
         Kind.If(i) => {
             if i.is_comptime { return eval_type_value(ck, e, owner, scope) }
-            let msg = txt(ck, "expected a type, found an expression")?
-            err_plain(ck, "N005", msg, Some(span), "not a type")
+            not_a_type(ck, span)
         },
-        Kind.BuiltinCall(b) => {
-            match ck.ast.name(b.name) {
-                "This" => {
-                    return soft_types.this_type(ck, e, owner)
-                },
-                "type_of" => return type_of_type(ck, e),
-                "compile_error" => {
-                    return eval_type_value(ck, e, owner, scope)
-                },
-                _ => {},
-            }
-            var known = false
-            for k in KNOWN_BUILTINS { if k == ck.ast.name(b.name) { known = true } }
-            if not known {
-                let mk = ck.ds.mark()
-                ck.ds.push("cannot find the builtin `@")?
-                state.push_sym(ck, b.name)?
-                ck.ds.push("`")?
-                let msg = ck.ds.since(mk)
-                let mh = ck.ds.mark()
-                ck.ds.push("the builtins are ")?
-                var first = true
-                for k in KNOWN_BUILTINS {
-                    if not first { ck.ds.push(", ")? }
-                    first = false
-                    ck.ds.push("`@")?
-                    ck.ds.push(k)?
-                    ck.ds.push("`")?
-                }
-                ck.ds.push(" (decisions D-157)")?
-                let help = ck.ds.since(mh)
-                return err_help(ck, "N001", msg, Some(span), "unknown builtin", help)
-            }
-            let mk = ck.ds.mark()
-            ck.ds.push("expected a type, found `@")?
-            state.push_sym(ck, b.name)?
-            ck.ds.push("(...)`")?
-            let msg = ck.ds.since(mk)
-            err_plain(ck, "N005", msg, Some(span), "not a type")
-        },
-        Kind.Call(_) => {
-            if is_range_ctor(ck, e, owner, scope)? {
-                return eval_range_type(ck, e, owner, scope)
-            }
-            if is_vector_ctor(ck, e, owner, scope)? {
-                return eval_ctor_call(ck, e, owner, scope)
-            }
-            if soft_types.is_ast_ctor(ck, e, owner, scope)? {
-                return eval_ctor_call(ck, e, owner, scope)  // `Ast(K)` (D-170)
-            }
-            match type_code_callee(ck, e, owner, scope)? {
-                Some(csym) => return macro_callee.expand_type(ck, e, csym, owner, scope),  // a macro (D-182)
-                None => {},
-            }
-            eval_ctor_call(ck, e, owner, scope)
-        },
+        Kind.BuiltinCall(b) => eval_builtin_type(ck, e, *b, span, owner, scope),
+        Kind.Call(_) => eval_call_type(ck, e, owner, scope),
         Kind.UnitType(u) => {
             // `f64 in m/s` (decision si-unit-symbols).
             let base = eval_type(ck, u.base, owner, scope)?
@@ -975,20 +1066,15 @@ pub fn eval_type_inner(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Sco
         },
         Kind.Binary(b) => {
             if is_unit_op(b.op) { return eval_unit_type(ck, *b, span, owner, scope) }
-            let msg = txt(ck, "expected a type, found an expression")?
-            err_plain(ck, "N005", msg, Some(span), "not a type")
+            not_a_type(ck, span)
         },
         Kind.Index(_) => {
             if value_rooted(ck, e, scope)? {
                 return eval_type_value(ck, e, owner, scope)
             }
-            let msg = txt(ck, "expected a type, found an expression")?
-            err_plain(ck, "N005", msg, Some(span), "not a type")
+            not_a_type(ck, span)
         },
-        _ => {
-            let msg = txt(ck, "expected a type, found an expression")?
-            err_plain(ck, "N005", msg, Some(span), "not a type")
-        },
+        _ => not_a_type(ck, span),
     }
 }
 
