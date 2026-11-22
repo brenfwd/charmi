@@ -154,8 +154,14 @@ The user's words: merge everything naively into one branch without tests or gate
 checks, then the full gate, fix the errors with a fixer agent, then merge into trunk and push.
 
 - **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
-  it yourself if it did not).  Tooling, docs, hook and seed branches go the same way.
-- **One runner runs trains** in its own worktree (`charmi-queue`): it takes EVERY pending lane, merges them
+  it yourself if it did not).  Tooling, docs, hook and seed branches go the same way.  `add` first runs the affected
+  smoke (`./ci.sh --smoke --affected`, 3 to 8 min: run the `add` in the background) and logs ADDED only when it passes;
+  `--no-smoke` skips it (docs-only lanes).
+- **A train takes at most 8 lanes** (oldest first, `MAX_TRAIN`); the rest wait for the next train.  A lane added
+  with `--quiet` rides alone, in a train of one.
+- **Decision numbers are the train's:** lanes leave notes in `docs/decisions/unassigned/`; `./x regen` numbers them
+  only under the runner (`regen.sh --train`).
+- **One runner runs trains** in its own worktree (`charmi-queue`): it takes the pending lanes (up to 8), merges them
   (`--no-ff`, one merge commit per lane) onto origin/<trunk> as `origin/integ`, then on `origin/integ`: `./x
   preflight`, regen (committed, pushed), spot checks (`./x test` with the union of the lanes' `--tests`), the full
   gate, fast-forward push to trunk, fast-forward of the main checkout.  If trunk moved meanwhile it is merged into
