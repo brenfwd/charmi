@@ -19,8 +19,7 @@ cd examples/websocket && charmc test    # the RFC example key, every length form
 | fragmentation, control frames between fragments, close handshake, UTF-8 | `Conn` | ping answered with pong, close answered with close, 1000-1011 / 3000-4999 status codes validated |
 | the run | `src/ws/server.charmi`, `src/main.charmi` | std.net on 127.0.0.1, one thread; every blocking call has its data already queued, so nothing waits for a time |
 
-This package depends on the HTTP demo (`http = { path = "../http" }`, imported as `http.http.parse`): the handshake is an
-HTTP request, parsed by the same bounded parser.
+The handshake is an HTTP request, parsed by std.http.parse, the bounded parser behind std.http and the HTTP demo.
 
 ## What it leaves out
 
