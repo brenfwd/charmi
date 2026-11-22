@@ -78,7 +78,11 @@ v = 5
 - When an error leaves `main`, the program prints it and exits with status 1: the variant's name (for example
   `error: BadDigit`), or, when the error enum has a `{}` method
   `pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void`, what it writes (`error: invalid value 209,
-  expected 210`), so a payload reaches the user without a `match` in `main` (decisions D-3270).
+  expected 210`), so a payload reaches the user without a `match` in `main` (decisions D-3270).  In an inferred set
+  (`!void`), a variant whose payload has `{}` prints the payload: a missing file in `main` reports
+  `error: open "config.toml": no such file or directory (ENOENT)`, since std's file, socket and process errors carry
+  the operation and the path (`e.is(.NotFound)` tests the kind).  The same holds for `{}` of your own error enum
+  without `format`: `@from Io(io.IoError)` needs no `///` doc and prints the I/O error itself.
 - `v.checked_mul(10)` returns `None` on overflow, which `?? return Err(.TooBig)` turns into an error.
 
 Previous: [Options](10-options.md) | [Index](README.md) | Next: [Error sets and lifting](12-error-sets-and-lifting.md)

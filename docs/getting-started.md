@@ -330,6 +330,7 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `Vec<T>`, `HashMap<K, V>`, `Arc<T>` | `List(T)`, `Map(K, V)`, `Shared(T)` | Constructed with an explicit `Allocator` (`List(T).init(alloc)` or `xs.new_like()`) |
 | `#[derive(..)]` / traits | `std.meta` + interfaces (`dyn I`, `@satisfies(I)`) | Comptime reflection and inferred escape analysis; no lifetime annotations |
 | `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
+| `io::Error` + anyhow `.context(path)` / Go `*PathError` | `std.io.IoError`, context built in | `fs.File.open(fs, "app.toml")?` fails as `open "app.toml": no such file or directory (ENOENT)`, through `?` and `main`; test it with `e.is(.NotFound)` |
 | `#[must_use]` / `let _ =` | `W001` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `W001`, so `let _ =` is not needed |
 
 Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` on `[]u8`, `Str`, `String`),
