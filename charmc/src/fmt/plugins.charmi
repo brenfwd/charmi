@@ -27,6 +27,9 @@ import diagnostics.Span
 import features
 import fmt
 import fmt.builtin
+import fmt.equiv
+import fmt.equiv.Bound
+import fmt.pattern
 import fmt.runner
 import ids
 import inputs
@@ -61,7 +64,18 @@ pub const On = enum {
     Any,
     Not,
     Inside,
+    /// A pattern with holes (fmt.pattern); `what` is its text.
+    Code,
+    /// Code with a node inside that the operand matches.
+    Has,
+    /// Code whose parent the operand matches.
+    HasParent,
+    /// Code the operand matches, bound to the name `what`.
+    Bind,
 }
+
+/// A typed hole of a `.Code` matcher, `$name: T`.
+pub const TypedHole = struct { pub m: u32, pub hole: Str, pub ty: Str }
 
 /// One matcher; a combinator's operands are `count` entries of
 /// `Set.operands` from `first`, each an index of `Set.matchers`.
@@ -130,6 +144,8 @@ pub const Set = linear struct {
     pub matchers: List(Matcher),
     operands: List(u32),
     texts: List(u8),
+    /// The typed holes of the `.Code` matchers.
+    typed: List(TypedHole),
     pub mut only: bool,
     /// `charmc fmt --fix`: the built-in rules' fixes are applied at any level.
     pub mut fix_all: bool,
@@ -156,6 +172,7 @@ pub const Set = linear struct {
             matchers: List(Matcher).init(alloc),
             operands: List(u32).init(alloc),
             texts: List(u8).init(alloc),
+            typed: List(TypedHole).init(alloc),
             only: false,
             fix_all: false,
             code_paths: List(u8).init(alloc),
@@ -176,6 +193,7 @@ pub const Set = linear struct {
             matchers,
             operands,
             texts,
+            typed,
             only: _,
             fix_all: _,
             code_paths,
@@ -192,6 +210,7 @@ pub const Set = linear struct {
         matchers.deinit()
         operands.deinit()
         texts.deinit()
+        typed.deinit()
         code_paths.deinit()
         code_parts.deinit()
         code_greeting.deinit()
@@ -305,6 +324,12 @@ pub const Set = linear struct {
         }
         add(out, "|")?
         add_words(out, self.operands.as_slice())?
+        add(out, "|")?
+        for h in self.typed {
+            add_words(out, &[h.m])?
+            add_str_word(out, h.hole)?
+            add_str_word(out, h.ty)?
+        }
         add(out, "|")?
         add(out, self.texts.as_slice())?
         add(out, "|")?
@@ -514,6 +539,10 @@ const NEWLINE: u8 = 10
 const CR: u8 = 13
 const SPACE: u8 = 32
 const DOLLAR: u8 = 36
+const QUOTE: u8 = 34
+const TICK: u8 = 39
+const SEMI: u8 = 59
+const BACKSLASH: u8 = 92
 const COMMA: u8 = 44
 const DOT: u8 = 46
 const DASH: u8 = 45
@@ -583,9 +612,18 @@ const Tree = linear struct {
     binds: List(Bind),
     /// The file's `const` declarations, for `Self`.
     decls: List(Decl),
+    /// The number of the file's nodes: `a` holds the `.Code` matchers'
+    /// patterns after them (`add_patterns`).
+    limit: u32,
+    /// The patterns of the `.Code` matchers and the names of the `.Bind`
+    /// matchers, and the patterns' elements (`Pat.first`..).
+    pats: List(Pat),
+    roots: List(NodeId),
 
     fn deinit(self: Self) void {
-        let Tree { ds, a, tk, module: _, lines, comments, parents, binds, decls } = self
+        let Tree { ds, a, tk, module: _, lines, comments, parents, binds, decls, limit: _, pats, roots } = self
+        pats.deinit()
+        roots.deinit()
         ds.deinit()
         a.deinit()
         tk.deinit()
@@ -657,6 +695,7 @@ fn parse(alloc: mem.Allocator, path: []u8, text: []u8) Abort!Tree {
     if module.is_some() and index(&a, &mut parents, &mut binds, &mut decls).is_err() {
         lr = Err(Abort.Internal)
     }
+    let limit = u32.try_from(a.len()) ?? 0
     let t = Tree {
         ds: ds,
         a: a,
@@ -667,12 +706,57 @@ fn parse(alloc: mem.Allocator, path: []u8, text: []u8) Abort!Tree {
         parents: parents,
         binds: binds,
         decls: decls,
+        limit: limit,
+        pats: List(Pat).init(alloc),
+        roots: List(NodeId).init(alloc),
     }
     if r.is_err() or lr.is_err() {
         t.deinit()
         return Err(Abort.Internal)
     }
     Ok(t)
+}
+
+/// A `.Code` matcher's pattern in a tree (`Tree.roots[first..first + count]`),
+/// or a `.Bind` matcher's name (`sym`, spelled as a hole's).
+const Pat = struct { m: u32, first: u32, count: u32, sym: ?ast.Sym }
+
+// Parses the patterns of the `.Code` matchers of `set` into the tree after its
+// own nodes, and interns the `.Bind` matchers' names.
+fn add_patterns(t: &mut Tree, set: &Set) Abort!void {
+    var k: u32 = 0
+    for m in set.matchers {
+        let mi = k
+        k +%= 1
+        if m.on == On.Bind {
+            var full = List(u8).init(t.lines.alloc)
+            defer full.deinit()
+            add(&mut full, equiv.HOLE)?
+            add(&mut full, set.text(m.what))?
+            let sym = t.a.intern(full.as_slice())?
+            t.pats.push(Pat { m: mi, first: 0, count: 0, sym: Some(sym) })?
+            continue
+        }
+        if m.on != On.Code { continue }
+        var src = List(u8).init(t.lines.alloc)
+        defer src.deinit()
+        var typed = List(pattern.Typed).init(t.lines.alloc)
+        defer typed.deinit()
+        if pattern.source_of(set.text(m.what), &mut src, &mut typed)?.is_some() { continue }
+        let first = u32_of(t.roots.len())?
+        // `read_on` parsed it once already: a failure here leaves the matcher matching nothing.
+        if not pattern.parse_into(&mut t.ds, &mut t.a, &mut t.tk, src.as_slice(), &mut t.roots)? { continue }
+        t.pats.push(Pat { m: mi, first: first, count: u32_of(t.roots.len())? -% first, sym: None })?
+    }
+    Ok()
+}
+
+// The pattern or name of matcher `mi` in `t`.
+fn pat_of(t: &Tree, mi: u32) ?Pat {
+    for p in t.pats {
+        if p.m == mi { return Some(p) }
+    }
+    None
 }
 
 // -- the index of a tree ----------------------------------------------------------------
@@ -938,10 +1022,10 @@ fn is_loop_shape(s: []u8) bool {
 
 /// The matchers of `std.syntax.Match`, for "did you mean".
 const MATCHERS: []u8 =
-    "Call, Method, MethodOn, Literal, Import, StructLit, Field, MatchOn, For, Attr, Fn, InTest, All, Any, Not, Inside"
+    "Call, Method, MethodOn, Literal, Import, StructLit, Field, MatchOn, For, Attr, Fn, InTest, All, Any, Not, Inside, Code, Has, HasParent, HasAncestor, Bind"
 
 const MATCHER_HELP: []u8 =
-    "write e.g. `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.MethodOn(\"Option\", \"unwrap\")`, `.StructLit(\"Point\")`, `.For(.Index)`, `.InTest`, `.All(&[..])`, `.Not(&..)` (docs/tooling.md \"fmt plugins\")"
+    "write e.g. `.Code(\"$xs.size()\")`, `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.MethodOn(\"Option\", \"unwrap\")`, `.StructLit(\"Point\")`, `.For(.Index)`, `.InTest`, `.All(&[..])`, `.Not(&..)` (docs/tooling.md \"fmt plugins\")"
 
 // The matcher named `tag` that takes one string.
 fn string_matcher(tag: []u8) ?On {
@@ -954,6 +1038,62 @@ fn string_matcher(tag: []u8) ?On {
     if tag == "Attr" { return Some(On.Attr) }
     if tag == "Fn" { return Some(On.Fn) }
     None
+}
+
+// Whether `tag` names a matcher that takes arguments.
+fn takes_args(tag: []u8) bool {
+    if string_matcher(tag).is_some() { return true }
+    for x in ["MethodOn", "Literal", "For", "All", "Any", "Not", "Inside", "Code", "Has", "HasParent", "HasAncestor", "Bind"] {
+        if tag == x { return true }
+    }
+    false
+}
+
+// The matcher that takes a reference to one matcher, by its name.
+fn wrapper(tag: []u8) ?On {
+    if tag == "Not" { return Some(On.Not) }
+    if tag == "Inside" or tag == "HasAncestor" { return Some(On.Inside) }
+    if tag == "Has" { return Some(On.Has) }
+    if tag == "HasParent" { return Some(On.HasParent) }
+    None
+}
+
+// What is wrong with the `.Code` pattern `pat`, if anything.
+fn code_problem(alloc: mem.Allocator, pat: []u8) Abort!?[]u8 {
+    var src = List(u8).init(alloc)
+    defer src.deinit()
+    var typed = List(pattern.Typed).init(alloc)
+    defer typed.deinit()
+    if pattern.source_of(pat, &mut src, &mut typed)? is Some(problem) { return Ok(Some(problem)) }
+    var ds = Diagnostics.init(alloc)
+    defer ds.deinit()
+    var a = Ast.init(alloc)
+    defer a.deinit()
+    var tk = TokenArena.init(alloc)
+    defer tk.deinit()
+    var roots = List(NodeId).init(alloc)
+    defer roots.deinit()
+    if not pattern.parse_into(&mut ds, &mut a, &mut tk, src.as_slice(), &mut roots)? {
+        return Ok(Some("this pattern is not Charmi code (an expression, statements or a declaration, with holes)"))
+    }
+    Ok(pattern.shape_problem(&a, roots.as_slice()))
+}
+
+// Keeps the typed holes of the `.Code` matcher `mi`.
+fn add_typed(set: &mut Set, mi: u32, pat: []u8) Abort!void {
+    var src = List(u8).init(set.texts.alloc)
+    defer src.deinit()
+    var typed = List(pattern.Typed).init(set.texts.alloc)
+    defer typed.deinit()
+    let _ = pattern.source_of(pat, &mut src, &mut typed)?
+    for h in typed {
+        let name = pat.slice(h.name_start as usize, (h.name_start +% h.name_len) as usize) ?? ""
+        let ty = pat.slice(h.ty_start as usize, (h.ty_start +% h.ty_len) as usize) ?? ""
+        let hole = set.keep(name)?
+        let kept = set.keep(ty)?
+        set.typed.push(TypedHole { m: mi, hole: hole, ty: kept })?
+    }
+    Ok()
 }
 
 // `&x` is `x`: combinators take their operands by reference.
@@ -1042,14 +1182,7 @@ fn read_on(
         Kind.DotName(_) | Kind.Field(_) => {
             let tag = tag_of(a, v) ?? ""
             if tag == "InTest" { return Ok(Some(set.add_matcher(blank, &[])?)) }
-            if string_matcher(tag).is_some() or
-                tag == "MethodOn" or
-                tag == "Literal" or
-                tag == "For" or
-                tag == "All" or
-                tag == "Any" or
-                tag == "Not" or
-                tag == "Inside" {
+            if takes_args(tag) {
                 bad(err, t, path, n.span.start, "this matcher takes an argument", MATCHER_HELP)?
             } else {
                 unknown_matcher(alloc, t, path, n.span.start, tag, err)?
@@ -1064,17 +1197,9 @@ fn read_on(
     let tag = tag_of(a, c.callee) ?? ""
     let args = a.list(c.args)
     let arg = *(args.get(0) ?? &v)
-    let want: usize = if tag == "MethodOn" { 2 } else if tag == "InTest" { 0 } else { 1 }
+    let want: usize = if tag == "MethodOn" or tag == "Bind" { 2 } else if tag == "InTest" { 0 } else { 1 }
     if args.len != want {
-        if string_matcher(tag).is_none() and
-            tag != "MethodOn" and
-            tag != "Literal" and
-            tag != "For" and
-            tag != "All" and
-            tag != "Any" and
-            tag != "Not" and
-            tag != "Inside" and
-            tag != "InTest" {
+        if not takes_args(tag) and tag != "InTest" {
             unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
         } else {
             bad(
@@ -1082,7 +1207,9 @@ fn read_on(
                 t,
                 path,
                 n.span.start,
-                if want == 2 {
+                if tag == "Bind" {
+                    "`.Bind` takes a name and a reference to a matcher, `.Bind(\"call\", &.Method(\"unwrap\"))`"
+                } else if want == 2 {
                     "`.MethodOn` takes the receiver's type and the method's name, `.MethodOn(\"Option\", \"unwrap\")`"
                 } else if want == 0 {
                     "`.InTest` takes no argument"
@@ -1099,6 +1226,41 @@ fn read_on(
         m.on = on
         m.what = read_name(t, path, arg, set, err)? ?? return Ok(None)
         return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "Code" {
+        let what = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        let pat = set.text(what)
+        if code_problem(alloc, pat)? is Some(problem) {
+            bad(err, t, path, start_of(t, arg), problem, pattern.HELP)?
+            return Ok(None)
+        }
+        m.on = On.Code
+        m.what = what
+        let mi = set.add_matcher(m, &[])?
+        var copy = List(u8).init(alloc)
+        defer copy.deinit()
+        add(&mut copy, set.text(what))?
+        add_typed(set, mi, copy.as_slice())?
+        return Ok(Some(mi))
+    }
+    if tag == "Bind" {
+        let name = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        let inner = *(args.get(1) ?? &v)
+        if not is_hole_name(set.text(name)) or deref(a, inner).i == inner.i {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                "`.Bind` takes a name (letters, digits, `_`) and a reference to a matcher",
+                "e.g. `.Bind(\"call\", &.Method(\"unwrap\"))`, then `$call` in `rewrite`",
+            )?
+            return Ok(None)
+        }
+        let k = read_on(alloc, t, path, deref(a, inner), set, err)? ?? return Ok(None)
+        m.on = On.Bind
+        m.what = name
+        return Ok(Some(set.add_matcher(m, &[k])?))
     }
     if tag == "MethodOn" {
         m.on = On.MethodOn
@@ -1179,24 +1341,27 @@ fn read_on(
         m.on = if tag == "All" { On.All } else { On.Any }
         return Ok(Some(set.add_matcher(m, ops.as_slice())?))
     }
-    if tag == "Not" or tag == "Inside" {
+    if wrapper(tag) is Some(on) {
         if deref(a, arg).i == arg.i {
+            var msg = List(u8).init(alloc)
+            defer msg.deinit()
+            add(&mut msg, "`.")?
+            add(&mut msg, tag)?
+            add(&mut msg, "` takes a reference to a matcher, `.")?
+            add(&mut msg, tag)?
+            add(&mut msg, "(&..)`")?
             bad(
                 err,
                 t,
                 path,
                 start_of(t, arg),
-                if tag == "Not" {
-                    "`.Not` takes a reference to a matcher, `.Not(&..)`"
-                } else {
-                    "`.Inside` takes a reference to a matcher, `.Inside(&..)`"
-                },
-                "e.g. `.Not(&.InTest)`, `.Inside(&.Fn(\"main\"))`",
+                msg.as_slice(),
+                "e.g. `.Not(&.InTest)`, `.Inside(&.Fn(\"main\"))`, `.Has(&.Method(\"unwrap\"))`",
             )?
             return Ok(None)
         }
         let k = read_on(alloc, t, path, deref(a, arg), set, err)? ?? return Ok(None)
-        m.on = if tag == "Not" { On.Not } else { On.Inside }
+        m.on = on
         return Ok(Some(set.add_matcher(m, &[k])?))
     }
     unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
@@ -1487,6 +1652,34 @@ fn read_rule(
         )?
         ok = false
     }
+    if ok and r.rewrite.len > 0 {
+        var names = List(u8).init(alloc)
+        defer names.deinit()
+        if unbound_hole(set, &r, &mut names)? is Some(name) {
+            var msg = List(u8).init(alloc)
+            defer msg.deinit()
+            add(&mut msg, "this `rewrite` uses `$")?
+            add(&mut msg, name)?
+            add(&mut msg, "`, and its matcher binds no hole of that name")?
+            var help = List(u8).init(alloc)
+            defer help.deinit()
+            if names.len() == 0 {
+                add(&mut help, "holes come from `.Code(\"$x.size()\")` and `.Bind(\"x\", &..)`")?
+            } else {
+                add(&mut help, "its holes:")?
+                var start: usize = 0
+                for (k, b) in names.as_slice().enumerate() {
+                    if b != NEWLINE { continue }
+                    add(&mut help, " `$")?
+                    add(&mut help, names.as_slice().slice(start, k) ?? "")?
+                    add(&mut help, "`")?
+                    start = k +% 1
+                }
+            }
+            bad(err, t, path, n.span.start, msg.as_slice(), help.as_slice())?
+            ok = false
+        }
+    }
     if ok and
         set.find(set.text(r.name)) is Some(j) and
         set.rules.get(j) is Some(old) and
@@ -1526,9 +1719,92 @@ fn name_problem(s: []u8) ?([]u8, []u8) {
 // Why the `rewrite` template `s` cannot be filled in: a message and its help,
 // or None.  `$1`..`$9` are single digits; `$args` and `$recv` end at a byte
 // that cannot continue a name.
+// A hole's name: letters, digits and `_`, not first a digit.
+fn is_hole_name(s: []u8) bool {
+    if s.len == 0 or is_digit(s[0]) { return false }
+    for b in s {
+        if not is_ident_byte(b) { return false }
+    }
+    true
+}
+
+// The hole `$name` or `$..name` at `s[i]` (a `$`): its name and its end.
+fn hole_at(s: []u8, i: usize) ?([]u8, usize) {
+    let rest = s.slice(i, s.len) ?? return None
+    let start = if mem.starts_with(rest, "$..") { i +% 3 } else { i +% 1 }
+    var end = start
+    while end < s.len and is_ident_byte(s[end]) { end +%= 1 }
+    let name = s.slice(start, end) ?? return None
+    if not is_hole_name(name) { return None }
+    Some((name, end))
+}
+
+// The names of the holes matcher `mi` binds, each followed by `\n`.
+@recursive(max_depth = 64)
+fn hole_names(set: &Set, mi: u32, out: &mut List(u8)) Abort!void {
+    let m = set.matchers.get(mi as usize) ?? return Ok()
+    let what = set.text(m.what)
+    if m.on == On.Bind {
+        add(out, what)?
+        add(out, "\n")?
+    }
+    if m.on == On.Code {
+        var i: usize = 0
+        while i < what.len {
+            if what[i] == DOLLAR and hole_at(what, i) is Some((name, end)) {
+                add(out, name)?
+                add(out, "\n")?
+                i = end
+            } else {
+                i +%= 1
+            }
+        }
+    }
+    var k: u32 = 0
+    while k < m.count {
+        hole_names(set, set.operand(m, k), out)?
+        k +%= 1
+    }
+    Ok()
+}
+
+// The first hole of rule `r`'s `rewrite` that its matcher does not bind.
+fn unbound_hole(set: &Set, r: &Rule, names: &mut List(u8)) Abort!?[]u8 {
+    hole_names(set, r.m, names)?
+    let tmpl = set.text(r.rewrite)
+    var i: usize = 0
+    while i < tmpl.len {
+        if tmpl[i] != DOLLAR {
+            i +%= 1
+            continue
+        }
+        if *(tmpl.get(i +% 1) ?? &0u8) == DOLLAR {
+            i +%= 2
+            continue
+        }
+        let (name, end) = hole_at(tmpl, i) ?? {
+            i +%= 1
+            continue
+        }
+        i = end
+        if name == "args" or name == "recv" { continue }
+        var line = List(u8).init(names.alloc)
+        defer line.deinit()
+        add(&mut line, "\n")?
+        add(&mut line, name)?
+        add(&mut line, "\n")?
+        var all = List(u8).init(names.alloc)
+        defer all.deinit()
+        add(&mut all, "\n")?
+        add(&mut all, names.as_slice())?
+        if index_of(all.as_slice(), 0, line.as_slice()).is_none() { return Ok(Some(name)) }
+    }
+    Ok(None)
+}
+
 fn template_problem(s: []u8) ?([]u8, []u8) {
     let help =
-        "`$0` the match, `$1`..`$9` the arguments, `$args` all of them, `$recv` the receiver, `$$` a `$`"
+        "`$0` the match, `$1`..`$9` the arguments, `$args` all of them, `$recv` the receiver, `$name` a hole of `.Code` or `.Bind`, `$$` a `$`"
     var i: usize = 0
     while i < s.len {
         if s[i] != DOLLAR {
@@ -1545,12 +1821,10 @@ fn template_problem(s: []u8) ?([]u8, []u8) {
                 return Some(("a `rewrite` names an argument past `$9`", help))
             }
             len = 2
-        } else if mem.starts_with(rest, "$args") or mem.starts_with(rest, "$recv") {
-            len = 5
+        } else if hole_at(s, i) is Some((_, end)) {
+            // `$name`, `$..name`: a hole, checked against the matcher by `unbound_hole`.
+            len = end -% i
         } else {
-            return Some(("a `rewrite` has an unknown `$` placeholder", help))
-        }
-        if len == 5 and is_ident_byte(*(s.get(i +% len) ?? &0u8)) {
             return Some(("a `rewrite` has an unknown `$` placeholder", help))
         }
         i +%= len
@@ -2614,7 +2888,7 @@ fn field_type(t: &Tree, field: []u8, at: u32) ?NodeId {
     var best: ?NodeId = None
     var best_len: u32 = u32.MAX
     var i: u32 = 0
-    while i < a.len() {
+    while i < t.limit {
         let id = node_at(i) ?? break
         i +%= 1
         let n = a.get(id) ?? continue
@@ -3010,9 +3284,85 @@ fn loop_is(a: &Ast, f: &ast.For, shape: []u8) bool {
     }
 }
 
-// Whether matcher `mi` of `set` matches node `id`.
+/// What a match binds: the holes of `.Code` and `.Bind` matchers, and the last
+/// statement of a statement sequence (None: the match is the node itself).
+const Got = linear struct {
+    binds: List(Bound),
+    last: ?NodeId,
+
+    fn init(alloc: mem.Allocator) Got { Got { binds: List(Bound).init(alloc), last: None } }
+
+    fn deinit(self: Self) void {
+        let Got { binds, last: _ } = self
+        binds.deinit()
+    }
+}
+
+// Whether `id` is inside `up` (by the parents index).
+fn descends(t: &Tree, id: NodeId, up: NodeId) bool {
+    var at = parent(t, id)
+    while at is Some(j) {
+        if j.i == up.i { return true }
+        at = parent(t, j)
+    }
+    false
+}
+
+// A type's name without its arguments: `List(_)` is `List` (fmt compares
+// types by name; `charmi fix`'s typed mode compares them whole).
+fn type_name(ty: []u8) []u8 {
+    match index_of(ty, 0, "(") {
+        Some(k) => ty.slice(0, k) ?? ty,
+        None => ty,
+    }
+}
+
+// The `.Code` matcher `mi` at node `id`, its typed holes checked.
+fn match_code(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    mi: u32,
+    id: NodeId,
+    got: &mut Got,
+) Abort!bool {
+    let p = pat_of(t, mi) ?? return Ok(false)
+    let roots = t.roots.as_slice().slice(p.first as usize, (p.first +% p.count) as usize) ?? return Ok(false)
+    let keep = got.binds.len()
+    let last = pattern.match_at(&t.ds, &t.tk, &t.a, t.limit, roots, parent(t, id), id, &mut got.binds)? ??
+        return Ok(false)
+    for h in set.typed {
+        if h.m != mi { continue }
+        let mine = got.binds.as_slice().slice(keep, got.binds.len()) ?? &[]
+        let node = match pattern.find_bound(&t.a, mine, set.text(h.hole)) {
+            Some(b) => b.node,
+            None => None,
+        }
+        let fits = match node {
+            Some(x) => has_type(t, imps, facts, x, type_name(set.text(h.ty)))?,
+            None => false,
+        }
+        if not fits {
+            got.binds.truncate(keep)
+            return Ok(false)
+        }
+    }
+    if last.i != id.i { got.last = Some(last) }
+    Ok(true)
+}
+
+// Whether matcher `mi` of `set` matches node `id`; what it binds goes to `got`.
 @recursive(max_depth = 64)
-fn matches(t: &Tree, imps: []u8, facts: ?&Facts, set: &Set, mi: u32, id: NodeId) Abort!bool {
+fn matches(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    mi: u32,
+    id: NodeId,
+    got: &mut Got,
+) Abort!bool {
     let m = set.matchers.get(mi as usize) ?? return Err(Abort.Internal)
     let what = set.text(m.what)
     let a = &t.a
@@ -3021,31 +3371,65 @@ fn matches(t: &Tree, imps: []u8, facts: ?&Facts, set: &Set, mi: u32, id: NodeId)
         On.All => {
             var k: u32 = 0
             while k < m.count {
-                if not matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(false) }
+                if not matches(t, imps, facts, set, set.operand(m, k), id, got)? { return Ok(false) }
                 k +%= 1
             }
             return Ok(true)
         },
         On.Any => {
+            let keep = got.binds.len()
             var k: u32 = 0
             while k < m.count {
-                if matches(t, imps, facts, set, set.operand(m, k), id)? { return Ok(true) }
+                if matches(t, imps, facts, set, set.operand(m, k), id, got)? { return Ok(true) }
+                got.binds.truncate(keep)
                 k +%= 1
             }
             return Ok(false)
         },
-        On.Not => return Ok(not matches(t, imps, facts, set, set.operand(m, 0), id)?),
-        On.Inside => {
+        On.Not => {
+            // What a `.Not` matched binds nothing.
+            let keep = got.binds.len()
+            let yes = matches(t, imps, facts, set, set.operand(m, 0), id, got)?
+            got.binds.truncate(keep)
+            return Ok(not yes)
+        },
+        On.Inside | On.HasParent => {
             let inner = set.operand(m, 0)
             var up = parent(t, id)
             while up is Some(j) {
                 up = parent(t, j)
                 let o = a.get(j) ?? continue
                 if o.span.start == n.span.start and o.span.end == n.span.end { continue }
-                if matches(t, imps, facts, set, inner, j)? { return Ok(true) }
+                let keep = got.binds.len()
+                if matches(t, imps, facts, set, inner, j, got)? { return Ok(true) }
+                got.binds.truncate(keep)
+                // `.HasParent`: the nearest node around it only.
+                if m.on == On.HasParent { return Ok(false) }
             }
             return Ok(false)
         },
+        On.Has => {
+            let inner = set.operand(m, 0)
+            var i: u32 = 0
+            while i < t.limit {
+                let j = node_at(i) ?? break
+                i +%= 1
+                let o = a.get(j) ?? continue
+                if j.i == id.i or o.span.start < n.span.start or o.span.end > n.span.end { continue }
+                if not descends(t, j, id) { continue }
+                let keep = got.binds.len()
+                if matches(t, imps, facts, set, inner, j, got)? { return Ok(true) }
+                got.binds.truncate(keep)
+            }
+            return Ok(false)
+        },
+        On.Bind => {
+            if not matches(t, imps, facts, set, set.operand(m, 0), id, got)? { return Ok(false) }
+            let sym = (pat_of(t, mi) ?? return Err(Abort.Internal)).sym ?? return Err(Abort.Internal)
+            got.binds.push(Bound { hole: sym, node: Some(id), last: Some(id), name: None })?
+            return Ok(true)
+        },
+        On.Code => return match_code(t, imps, facts, set, mi, id, got),
         On.InTest => return Ok(in_test(t, n.span.start)),
         _ => {},
     }
@@ -3152,6 +3536,9 @@ const Hit = struct {
     fixed: bool,
     fix_start: u32,
     fix_end: u32,
+    /// What its matcher bound: `binds[binds_start..binds_start + binds_len]` of `find_in`.
+    binds_start: u32,
+    binds_len: u32,
 }
 
 // Position order, the outermost first, then rule order.
@@ -3182,12 +3569,12 @@ const Trait = enum {
 fn has_trait(set: &Set, mi: u32, tr: Trait) Abort!bool {
     let m = set.matchers.get(mi as usize) ?? return Ok(false)
     let all = match m.on {
-        On.All => false,
+        On.All | On.Bind => false,
         On.Any => true,
         On.Method | On.MethodOn => return Ok(true),
         On.Field => return Ok(tr != Trait.CallsOnly),
         On.Call => return Ok(tr != Trait.AtName),
-        On.Not | On.Inside | On.InTest => return Ok(false),
+        On.Not | On.Inside | On.InTest | On.Has | On.HasParent => return Ok(false),
         _ => return Ok(tr == Trait.Anchored),
     }
     var k: u32 = 0
@@ -3365,7 +3752,71 @@ fn is_primary(a: &Ast, id: NodeId) bool {
 // Template `tmpl` filled in for node `id` into `out`: None, or the placeholder
 // (`$3`, `$recv`) this code has nothing for.  A receiver or argument followed
 // by `.` in the template is parenthesized unless primary (`(a + b).f()`).
-fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort!?[]u8 {
+// Writes the replacement of hit `f` from template `tmpl`; returns the first
+// placeholder it has no code for.  `;` outside a string or character literal
+// separates statements: each goes on its own line at the match's indentation,
+// and one that is blank (an empty run) is left out.
+fn render(a: &Ast, text: []u8, tmpl: []u8, f: &Hit, binds: []Bound, out: &mut List(u8)) Abort!?[]u8 {
+    let mine = binds.slice(f.binds_start as usize, (f.binds_start +% f.binds_len) as usize) ?? &[]
+    var parts = List(u8).init(out.alloc)
+    defer parts.deinit()
+    var seg: usize = 0
+    var i: usize = 0
+    var written = false
+    while i <= tmpl.len {
+        let b = *(tmpl.get(i) ?? &SEMI)
+        if b == QUOTE or b == TICK {
+            i = literal_end(tmpl, i)
+            continue
+        }
+        if b != SEMI {
+            i +%= 1
+            continue
+        }
+        parts.clear()
+        let piece = tmpl.slice(seg, i) ?? ""
+        if render_one(a, text, piece, f.node, mine, &mut parts)? is Some(missing) { return Ok(Some(missing)) }
+        let line = trim_start(parts.as_slice())
+        if not blank(line) or (seg == 0 and i >= tmpl.len) {
+            if written { new_line(text, f.start, out)? }
+            add(out, line)?
+            written = true
+        }
+        i +%= 1
+        seg = i
+    }
+    Ok(None)
+}
+
+// The end of the string or character literal that starts at `s[i]`.
+fn literal_end(s: []u8, i: usize) usize {
+    let q = *(s.get(i) ?? &0u8)
+    var j = i +% 1
+    while j < s.len {
+        let b = s[j]
+        j +%= if b == BACKSLASH { 2 } else { 1 }
+        if b == q { break }
+    }
+    if j > s.len { s.len } else { j }
+}
+
+fn trim_start(s: []u8) []u8 {
+    var i: usize = 0
+    while i < s.len and (s[i] == SPACE or s[i] == TAB) { i +%= 1 }
+    s.slice(i, s.len) ?? ""
+}
+
+// A line break and the indentation of the line holding `at`.
+fn new_line(text: []u8, at: u32, out: &mut List(u8)) Abort!void {
+    var start = at as usize
+    while start > 0 and *(text.get(start -% 1) ?? &0u8) != NEWLINE { start -%= 1 }
+    var end = start
+    while end < text.len and (text[end] == SPACE or text[end] == TAB) { end +%= 1 }
+    add(out, "\n")?
+    add(out, text.slice(start, end) ?? "")
+}
+
+fn render_one(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, binds: []Bound, out: &mut List(u8)) Abort!?[]u8 {
     var args: []NodeId = &[]
     var recv: ?NodeId = None
     if a.get(id) is Some(n) {
@@ -3404,19 +3855,36 @@ fn render(a: &Ast, text: []u8, tmpl: []u8, id: NodeId, out: &mut List(u8)) Abort
             i +%= 5
             continue
         }
-        // `$recv`, `$0`..`$9` (`template_problem` refused anything else).
-        let (node, len): (NodeId, usize) = if mem.starts_with(rest, "$recv") {
-            (recv ?? return Ok(Some("$recv")), 5)
+        // `$recv`, `$0`..`$9`, a hole (`template_problem` refused anything else).
+        let (first, last, len): (NodeId, NodeId, usize) = if hole_at(tmpl, i) is Some((name, end)) and
+            name != "recv" {
+            let b = pattern.find_bound(a, binds, name) ?? return Ok(Some(rest.slice(0, end -% i) ?? rest))
+            if b.name is Some(nm) {
+                add(out, a.name(nm))?
+                i = end
+                continue
+            }
+            // An empty run writes nothing.
+            let Some(f) = b.node else {
+                i = end
+                continue
+            }
+            (f, b.last ?? f, end -% i)
+        } else if mem.starts_with(rest, "$recv") {
+            let r = recv ?? return Ok(Some("$recv"))
+            (r, r, 5)
         } else if is_digit(next) {
             let k = (next -% 48) as usize
             let nd = if k == 0 { id } else { *(args.get(k -% 1) ?? return Ok(rest.slice(0, 2))) }
-            (nd, 2)
+            (nd, nd, 2)
         } else {
             return Err(Abort.Internal)
         }
-        let wrap = *(tmpl.get(i +% len) ?? &0u8) == DOT and not is_primary(a, node)
+        let wrap = first.i == last.i and *(tmpl.get(i +% len) ?? &0u8) == DOT and not is_primary(a, first)
         if wrap { add(out, "(")? }
-        add(out, text_at(text, a.span(node) ?? return Err(Abort.Internal)))?
+        let from = a.span(first) ?? return Err(Abort.Internal)
+        let to = a.span(last) ?? return Err(Abort.Internal)
+        add(out, text.slice(from.start as usize, to.end as usize) ?? "")?
         if wrap { add(out, ")")? }
         i +%= len
     }
@@ -3563,10 +4031,13 @@ fn find_in(
     text: []u8,
     found: &mut List(Hit),
     fixes: &mut List(u8),
+    binds: &mut List(Bound),
 ) Abort!void {
     let any_allow = has_allow(text)
+    var got = Got.init(t.lines.alloc)
+    defer got.deinit()
     var i: u32 = 0
-    while i < t.a.len() {
+    while i < t.limit {
         let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
         i +%= 1
         let sp = t.a.span(id) ?? continue
@@ -3574,25 +4045,32 @@ fn find_in(
         for r in set.rules.iter() {
             let rk = k
             k +%= 1
-            if r.level == Level.Allow or
-                r.group.is_some() or
-                not args_fit(&t.a, r, id) or
-                not matches(t, imps, facts, set, r.m, id)? {
-                continue
+            if r.level == Level.Allow or r.group.is_some() or not args_fit(&t.a, r, id) { continue }
+            got.binds.clear()
+            got.last = None
+            if not matches(t, imps, facts, set, r.m, id, &mut got)? { continue }
+            // A statement sequence ends at its last statement.
+            let end = match got.last {
+                Some(l) => (t.a.span(l) ?? sp).end,
+                None => sp.end,
             }
             if r.skip_tests and in_test(t, sp.start) { continue }
             let at = report_at(&t.a, set, r, id, sp.start)?
             if any_allow and suppressed(t, text, set.text(r.name), at, id) { continue }
+            let binds_start = u32_of(binds.len())?
+            binds.extend_from_slice(got.binds.as_slice())?
             found.push(Hit {
                 rule: rk,
                 node: id,
                 start: sp.start,
-                end: sp.end,
+                end: end,
                 at: at,
                 dropped: false,
                 fixed: false,
                 fix_start: 0,
                 fix_end: 0,
+                binds_start: binds_start,
+                binds_len: u32_of(got.binds.len())?,
             })?
         }
     }
@@ -3641,6 +4119,8 @@ fn find_builtin(
                 fixed: false,
                 fix_start: 0,
                 fix_end: 0,
+                binds_start: 0,
+                binds_len: 0,
             }
             if h.fixed {
                 hit.fixed = true
@@ -3676,6 +4156,7 @@ pub fn findings(
     defer t.deinit()
     if t.module.is_none() { return Ok(false) }
     if set.rules.len() == 0 { return Ok(true) }
+    add_patterns(&mut t, set)?
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
@@ -3683,7 +4164,9 @@ pub fn findings(
     defer found.deinit()
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
-    find_in(&t, imps.as_slice(), facts, set, text, &mut found, &mut fixes)?
+    var binds = List(Bound).init(alloc)
+    defer binds.deinit()
+    find_in(&t, imps.as_slice(), facts, set, text, &mut found, &mut fixes, &mut binds)?
     // `where` and `fix` code (`start` ran its program).
     if set.code_plugins > 0 {
         var notes = Notes.init(alloc)
@@ -3727,7 +4210,7 @@ pub fn findings(
         if f.fixed or
             (r.level == Level.Rewrite and
                 r.group.is_none() and
-                render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)?.is_none()) {
+                render(&t.a, text, set.text(r.rewrite), f, binds.as_slice(), &mut rep)?.is_none()) {
             x.rewritten = true
             x.replacement = Str {
                 start: u32.try_from(out.texts.len()) ?? return Err(Abort.Internal),
@@ -4122,6 +4605,7 @@ pub fn run(
     var t = parse(alloc, path, text)?
     defer t.deinit()
     if t.module.is_none() { return Ok(res) }
+    add_patterns(&mut t, set)?
     var imps = List(u8).init(alloc)
     defer imps.deinit()
     imports_of(&t, &mut imps)?
@@ -4129,7 +4613,9 @@ pub fn run(
     defer found.deinit()
     var fixes = List(u8).init(alloc)
     defer fixes.deinit()
-    find_in(&t, imps.as_slice(), None, set, text, &mut found, &mut fixes)?
+    var binds = List(Bound).init(alloc)
+    defer binds.deinit()
+    find_in(&t, imps.as_slice(), None, set, text, &mut found, &mut fixes, &mut binds)?
     var notes = Notes.init(alloc)
     defer notes.deinit()
     if set.code_plugins > 0 {
@@ -4183,7 +4669,7 @@ pub fn run(
         rep.clear()
         if f.fixed {
             add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
-        } else if render(&t.a, text, set.text(r.rewrite), f.node, &mut rep)? is Some(missing) {
+        } else if render(&t.a, text, set.text(r.rewrite), &f, binds.as_slice(), &mut rep)? is Some(missing) {
             var note = List(u8).init(alloc)
             defer note.deinit()
             add(&mut note, " (not rewritten: its `rewrite` uses `")?
