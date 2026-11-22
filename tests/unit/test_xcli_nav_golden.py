@@ -53,7 +53,9 @@ CASE_ARGS = [
 
 def copy_tools(source: str, fixture: str, with_core: bool) -> None:
     os.makedirs(os.path.join(fixture, "tools"), exist_ok=True)
-    for name in ("x", os.path.join("tools", "xcli")) + ((os.path.join("tools", "xcore"), ".xcli") if with_core else ()):
+    # tools/trunk.py and tools/TRUNK: the trunk branch name tools/xcli imports (trunk-const).
+    trunk = (os.path.join("tools", "trunk.py"), os.path.join("tools", "TRUNK"))
+    for name in ("x", os.path.join("tools", "xcli")) + trunk + ((os.path.join("tools", "xcore"), ".xcli") if with_core else ()):
         src, dst = os.path.join(source, name), os.path.join(fixture, name)
         if os.path.isdir(src):
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
@@ -70,7 +72,7 @@ def build_fixture(fixture: str, source: str, with_core: bool) -> None:
     copy_tools(source, fixture, with_core)
     sh(fixture, "git", "init", "-q")
     with open(os.path.join(fixture, ".git", "info", "exclude"), "w", encoding="utf-8") as f:
-        f.write("/x\n/.xcli/\n/tools/xcli/\n/tools/xcore/\n")  # the implementation under test is not fixture content
+        f.write("/x\n/.xcli/\n/tools/xcli/\n/tools/xcore/\n/tools/trunk.py\n/tools/TRUNK\n")  # the implementation under test is not fixture content
     sh(fixture, "git", "add", "-A")
     sh(fixture, "git", "commit", "-q", "-m", "fixture")
     with open(os.path.join(fixture, "charmc/src/demo.charmi"), "a", encoding="utf-8") as f:
