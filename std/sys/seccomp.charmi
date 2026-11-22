@@ -1,0 +1,205 @@
+// std.sys.seccomp: `env.seal()` on Linux (decision sealed-binaries).  charmc
+// derives the system calls the program can reach from its call graph and
+// defines `charmi_seal_syscalls` to return them (a little-endian u16 count,
+// then each number, ascending); this module turns that list into a seccomp-BPF
+// allowlist and installs it on every thread of the process (TSYNC) after
+// `no_new_privs`.  Every other system call kills the process (`seal`) or is
+// logged and allowed (`seal_audit`).  macOS and WASI: nothing is installed.
+// Sealing never fails silently: when there is no policy or the kernel refuses
+// it, the process exits (status 70) rather than run unsealed.
+//
+// The filter is hand-built from the list, not libseccomp: an architecture
+// check, the number load, one `jeq` per allowed number that jumps to the
+// final ALLOW, and the default action.  Every item is `pub(package)`.
+
+import std.sys
+import std.target
+import std.testing
+
+extern "c" {
+    /// Defined by charmc for every program that calls it (codegen.seal_policy_fn).
+    @stack_hint(64)
+    fn charmi_seal_syscalls() *u8
+    @stack_hint(2048)
+    fn write(fd: i32, @noescape buf: *u8, n: usize) isize
+    @stack_hint(2048)
+    fn prctl(option: i32, a2: u64, a3: u64, a4: u64, a5: u64) i32
+    @stack_hint(2048)
+    fn syscall(n: i64, ...) i64
+}
+
+/// `SECCOMP_RET_KILL_PROCESS`: the default action of `env.seal()`.
+pub(package) const KILL: u32 = 0x80000000
+/// `SECCOMP_RET_LOG`: the default action of `env.seal_audit()`.
+pub(package) const LOG: u32 = 0x7ffc0000
+const ALLOW: u32 = 0x7fff0000
+
+/// The most numbers one filter allows: each `jeq` reaches the final ALLOW
+/// with an 8-bit jump (charmc's `seal.MAX_ALLOWED`).
+pub(package) const MAX_ALLOWED: usize = 250
+/// The instructions around the `jeq`s: load arch, check it, kill, load
+/// number, the x32 guard, the three of the `prctl` test, the default return
+/// and ALLOW.
+const FIXED_INSNS: usize = 10
+/// The `prctl` test after the `jeq`s: is it `prctl`, load its first
+/// argument, is that `PR_SET_NO_NEW_PRIVS`.
+const PRCTL_INSNS: usize = 3
+pub(package) const MAX_INSNS: usize = MAX_ALLOWED + FIXED_INSNS
+
+// Classic BPF opcodes (linux/bpf_common.h).
+const LD_W_ABS: u16 = 0x20
+const JEQ_K: u16 = 0x15
+const JGE_K: u16 = 0x35
+const RET_K: u16 = 0x06
+// `struct seccomp_data`: the number at offset 0, the audit arch at 4, the
+// first argument's low half at 16 (little-endian).
+const NR_OFFSET: u32 = 0
+const ARCH_OFFSET: u32 = 4
+const ARG0_OFFSET: u32 = 16
+const AUDIT_ARCH_X86_64: u32 = 0xc000003e
+const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7
+/// x86-64's x32 ABI sets this bit in the number; a filter keyed on x86-64
+/// numbers must refuse it.
+const X32_SYSCALL_BIT: u32 = 0x40000000
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const SECCOMP_SET_MODE_FILTER: i64 = 1
+const SECCOMP_FILTER_FLAG_TSYNC: i64 = 1
+
+/// One `struct sock_filter` as the u64 it is in memory (little-endian on
+/// both architectures): code, jt, jf, k.
+fn insn(code: u16, jt: u8, jf: u8, k: u32) u64 {
+    (code as u64) | ((jt as u64) << 16) | ((jf as u64) << 24) | ((k as u64) << 32)
+}
+
+/// The filter for `nums` on an architecture whose audit value is `arch`
+/// (`x32_guard`: x86-64) into `out`; the instruction count.  At most
+/// `MAX_ALLOWED` numbers (the caller checks).  `prctl` (number `prctl_nr`) is
+/// allowed only as `PR_SET_NO_NEW_PRIVS`, which a second seal makes: no
+/// `PR_SET_DUMPABLE` or `PR_SET_PTRACER` after the seal.
+pub(package) fn build(
+    nums: []u16,
+    arch: u32,
+    x32_guard: bool,
+    prctl_nr: u32,
+    default: u32,
+    out: &mut [MAX_INSNS]u64,
+) usize {
+    out[0] = insn(LD_W_ABS, 0, 0, ARCH_OFFSET)
+    out[1] = insn(JEQ_K, 1, 0, arch)
+    out[2] = insn(RET_K, 0, 0, KILL)
+    out[3] = insn(LD_W_ABS, 0, 0, NR_OFFSET)
+    let rest = nums.len.min(MAX_ALLOWED)
+    // The x32 guard: a number at or above the bit jumps past every `jeq` and
+    // the `prctl` test to the default.
+    out[4] = insn(JGE_K, (rest + PRCTL_INSNS).truncate(u8), 0, X32_SYSCALL_BIT)
+    // Without the guard the first `jeq` takes its slot.
+    let base: usize = if x32_guard { 5 } else { 4 }
+    var i: usize = 0
+    while i < rest and i < nums.len {
+        // To ALLOW: past the remaining `jeq`s, the `prctl` test and the
+        // default return.
+        let ahead = (rest - i + PRCTL_INSNS).truncate(u8)
+        out[(base + i).min(MAX_INSNS - 1)] = insn(JEQ_K, ahead, 0, nums[i] as u32)
+        i += 1
+    }
+    let test = (base + rest).min(MAX_INSNS - 5)
+    out[test] = insn(JEQ_K, 0, 2, prctl_nr)  // not prctl: to the default
+    out[test + 1] = insn(LD_W_ABS, 0, 0, ARG0_OFFSET)
+    out[test + 2] = insn(JEQ_K, 1, 0, PR_SET_NO_NEW_PRIVS as u32)
+    let end = test + PRCTL_INSNS
+    out[end] = insn(RET_K, 0, 0, default)
+    out[end + 1] = insn(RET_K, 0, 0, ALLOW)
+    end + 2
+}
+
+/// Installs the derived filter on every thread; `default` is KILL or LOG.
+/// Panics when charmc derived no policy or the kernel refuses the filter: a
+/// program that asked to be sealed never runs unsealed.
+pub(package) fn seal(default: u32) void {
+    match target.os {
+        .Linux => seal_linux(default),
+        _ => {},
+    }
+}
+
+fn seal_linux(default: u32) void {
+    var nums: [MAX_ALLOWED]u16 = [0u16] ** MAX_ALLOWED
+    // SAFETY: charmc's definition returns 2 + 2 * count readable bytes.
+    let count = unsafe {
+        let p = charmi_seal_syscalls()
+        let c = read_u16(p, 0) as usize
+        if c > 0 and c <= MAX_ALLOWED {
+            var i: usize = 0
+            while i < c {
+                nums[i] = read_u16(p, 2 + 2 * i)
+                i += 1
+            }
+        }
+        c
+    }
+    if count == 0 or count > MAX_ALLOWED {
+        refuse(
+            "env.seal(): this binary has no system call policy (build it with a charmc that derives one)\n",
+        )
+    }
+    let x86 = target.arch == .X86_64
+    let arch = if x86 { AUDIT_ARCH_X86_64 } else { AUDIT_ARCH_AARCH64 }
+    var filter: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
+    let prctl_nr: u32 = if x86 { 157 } else { 167 }
+    let len = build(nums[0..count], arch, x86, prctl_nr, default, &mut filter)
+    // `struct sock_fprog`: the length (u16, padded), then the address.
+    // SAFETY: an address as an integer.
+    let prog: [2]u64 = [len as u64, unsafe { @bit_cast(usize, &filter as *[MAX_INSNS]u64) } as u64]
+    let sys_seccomp: i64 = if x86 { 317 } else { 277 }
+    // SAFETY: `prog` and `filter` outlive the calls; the kernel copies the filter.
+    let ok = unsafe {
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 and
+            syscall(
+                sys_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
+                @bit_cast(i64, &prog as *[2]u64),
+            ) ==
+                0
+    }
+    if not ok { refuse("env.seal(): the kernel refused the seccomp filter\n") }
+}
+
+/// A program that asked to be sealed never runs unsealed: the reason on
+/// stderr, then exit status 70 (EX_SOFTWARE).
+fn refuse(why: []u8) never {
+    // SAFETY: `why` is readable for its length.
+    let _ = unsafe { write(2, why.ptr, why.len) }
+    sys.exit_now(70)
+}
+
+unsafe fn read_u16(p: *u8, at: usize) u16 {
+    (p.add(at).read() as u16) | ((p.add(at +% 1).read() as u16) << 8)
+}
+
+test "a filter checks the architecture, then allows each number" {
+    var out: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
+    let nums: [3]u16 = [0, 1, 60]
+    let n = build(nums[0..3], AUDIT_ARCH_X86_64, true, 157, KILL, &mut out)
+    testing.expect(n == 3 + FIXED_INSNS)?
+    testing.expect(out[1] == insn(JEQ_K, 1, 0, AUDIT_ARCH_X86_64))?
+    testing.expect(out[4] == insn(JGE_K, 6, 0, X32_SYSCALL_BIT))?  // to 11, the default
+    testing.expect(out[5] == insn(JEQ_K, 6, 0, 0))?  // to 12, ALLOW
+    testing.expect(out[7] == insn(JEQ_K, 4, 0, 60))?
+    testing.expect(out[8] == insn(JEQ_K, 0, 2, 157))?
+    testing.expect(out[9] == insn(LD_W_ABS, 0, 0, ARG0_OFFSET))?
+    testing.expect(out[10] == insn(JEQ_K, 1, 0, 38))?
+    testing.expect(out[11] == insn(RET_K, 0, 0, KILL))?
+    testing.expect(out[12] == insn(RET_K, 0, 0, ALLOW))?
+}
+
+test "aarch64 has no x32 guard" {
+    var out: [MAX_INSNS]u64 = [0u64] ** MAX_INSNS
+    let nums: [1]u16 = [63]
+    let n = build(nums[0..1], AUDIT_ARCH_AARCH64, false, 167, LOG, &mut out)
+    testing.expect(n == 1 + FIXED_INSNS - 1)?
+    testing.expect(out[4] == insn(JEQ_K, 4, 0, 63))?  // to 9, ALLOW
+    testing.expect(out[5] == insn(JEQ_K, 0, 2, 167))?
+    testing.expect(out[8] == insn(RET_K, 0, 0, LOG))?
+    testing.expect(out[9] == insn(RET_K, 0, 0, ALLOW))?
+}

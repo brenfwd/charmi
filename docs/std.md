@@ -29,6 +29,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
 | `env.c_alloc_stats()` | the same for the allocator `--c-malloc=charmi` gives C code (`malloc` from LLVM-libc and the C libraries of a static build); all zero in any other build |
 | `env.caps()` | a `Caps` struct holding every capability, for one helper argument |
+| `env.seal()` / `env.seal_audit()` | seals the process (Linux seccomp): from here on only the system calls the compiler found reachable; see **Sealing** below |
 | `env.println(..)` / `print` / `eprintln` / `eprint` | a best-effort status line: formats as `out.println` does, `void`, a failed write dropped (no `let _ =`) |
 | `env.finish()` | consumes the `Env`; no I/O |
 
@@ -62,6 +63,38 @@ call writes (D-2904).  `charmc test`'s per-test leak check uses the same
 counts.  `Allocator.realloc` moves a block of the platform allocator with
 C's `realloc` (the allocator's `remap_bytes`, D-2903), so a growing `List`
 needs no copy of its own.
+
+**Sealing** (decision sealed-binaries).  `env.seal()` installs a seccomp
+allowlist on every thread: the system calls of the C functions the program's
+call graph reaches (std's `read`, `accept4`, `epoll_wait`, ...), plus what
+the run time needs (exit, the allocator's pages, futexes, signal return).
+Any other system call kills the process with SIGSYS, so a compromised parser
+cannot `execve`, `connect` or open files the program never opens.  Seal after
+the start-up work that needs more (binding a port, opening files) when that
+is all the program does with it; rung 1 allows the whole program's reachable
+set, so code before the seal still counts: calling it first or last gives
+the same allowlist, and a file the program opens anywhere can still be
+opened after the seal (the report warns about such calls).
+`env.seal_audit()` logs instead of killing (`dmesg` / `journalctl -k`, or
+auditd, as type SECCOMP), for trying a seal first.  The policy is
+fixed at build time; `charmc build --seal-report` prints it:
+
+```
+$ charmc build --seal-report server.charmi
+seal: x86_64-linux, env.seal() is reached
+  allowed (31): accept4 brk clock_gettime close epoll_ctl ... write
+  denied, among others: clone connect execve fork kill open openat socket ...
+  paths: not restricted (Landlock rules are a later rung)
+```
+
+Check the report in as a golden to see a change that newly reaches `execve`
+in review.  A sealing program that reaches a C function charmc has no system
+call entry for (a hand-written `extern "c"`) is D032: add the function to
+`charmc/src/seal.charmi`.  The seal never fails silently: when the kernel
+refuses the filter the program prints why and exits 70.  A child spawned
+after the seal inherits it (the kernel keeps a seccomp filter across
+`exec`): spawn helpers before sealing, or expect them to be confined too.  macOS and WASI:
+`env.seal()` does nothing and the report says so.
 
 ## Owning values and `?`: `errdefer`
 

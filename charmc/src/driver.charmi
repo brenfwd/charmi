@@ -54,6 +54,7 @@ import ranges_fn
 import remotecache
 import resolve
 import resolve.Resolve
+import seal
 import sema.run
 import shards
 import stack
@@ -863,6 +864,8 @@ pub const Options = struct {
     /// `--explain-cache` (D-2802): say on stderr whether the `build` entry
     /// was used, and why not.
     pub explain_cache: bool,
+    /// `--seal-report`: print what `env.seal()` allows (decision sealed-binaries).
+    pub seal_report: bool,
     /// The remote build cache's settings (phase 12l, D-2091): none unless
     /// the command line set them (cli.flags_to_options).
     pub remote: remotecache.Settings,
@@ -938,6 +941,7 @@ pub fn default_options() Options {
         front_only: false,
         use_cache: false,
         explain_cache: false,
+        seal_report: false,
         remote: remotecache.none(),
         all_summaries: false,
         llvm_libc_text: None,
@@ -4010,7 +4014,50 @@ pub fn codegen_options(opts: &Options, ti: targets.TargetInfo, main_stack: u64) 
         debug_prefix_maps: diagnostics.EMPTY,
         lifetime_markers: false,
         valgrind: opts.valgrind,
+        seal_syscalls: diagnostics.EMPTY,
     }
+}
+
+/// `env.seal()`'s system call allowlist for code generation (`codegen.Options.seal_syscalls`), after
+/// `--seal-report`'s report; None when the program seals but the policy cannot be derived (D032).
+fn seal_policy(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    p: &cir.Program,
+    ti: targets.TargetInfo,
+    ds: &mut Diagnostics,
+) Abort!?Text {
+    let alloc = ds.alloc()
+    let pol = seal.derive(&res.cir, p, &res.callgraph, alloc)?
+    var bytes = List(u8).init(alloc)
+    defer bytes.deinit()
+    let r = seal_policy_in(env, opts, &pol, ti, alloc, ds, &mut bytes)
+    pol.deinit()
+    if not r? { return Ok(None) }
+    Ok(Some(ds.text(bytes.as_slice())?))
+}
+
+fn seal_policy_in(
+    env: &Env,
+    opts: &Options,
+    pol: &seal.Policy,
+    ti: targets.TargetInfo,
+    alloc: mem.Allocator,
+    ds: &mut Diagnostics,
+    bytes: &mut List(u8),
+) Abort!bool {
+    if opts.seal_report {
+        seal.report(pol, ti.arch, ti.os, alloc, bytes)?
+        var o = env.stdout()
+        let _ = o.write_all(bytes.as_slice())
+        bytes.clear()
+    }
+    let before = ds.error_count()
+    seal.check(pol, ti.arch, ds)?
+    if ds.error_count() != before { return Ok(false) }
+    seal.encode(pol, ti.arch, alloc, bytes)?
+    Ok(true)
 }
 
 // `generate` into res.ir (`--emit-llvm-raw`, `--stop-after=irbuild`), then
@@ -4047,6 +4094,7 @@ fn stage_codegen(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnosti
         ds.push("\x00")?
     }
     cg.debug_prefix_maps = ds.since(pmk)
+    cg.seal_syscalls = (seal_policy(env, opts, res, &p, ti, ds)? ?? return Ok(false))
     // Phase A of the lifetime markers: asked for until the wasm seed's codegen makes them, so that the wasm route's
     // HEAD charmc stays byte-identical to stage 2 (ci.sh --bootstrap).
     cg.lifetime_markers = level > 0 and (env.vars().get("CHARMI_LIFETIME_MARKERS") ?? "") == "1"
