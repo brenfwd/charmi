@@ -1,0 +1,1032 @@
+// lsp.rename: `charmc rename` (docs/tooling.md "Renames and moves"): one rename, or a `--map` file's many,
+// planned from one analysis per package and checked in memory before anything is written (lsp.refactor's
+// `Plan`, `verify` and `apply`).
+//
+// A `Batch` holds the renames.  `plan_modules` finds the module files that spell a name (`words_of`: one hash
+// lookup per word), analyzes each package once from its entry module (`analysis.index_module` indexes every
+// module whose `test` blocks that analysis checked), the pending standard library files from one document that
+// imports them, and each file left alone; `hits_of` takes each file's occurrences of each def from the
+// reference index.  Those analyses are the plan's roots, which `refactor.verify` repeats with the new texts.
+
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import driver
+import fix.typed
+import fmt.cli
+import fmt.plugins
+import ids.ModId
+import lsp.analysis
+import lsp.analysis.Analysis
+import lsp.features
+import lsp.index
+import lsp.index.follow
+import lsp.jsonrpc
+import lsp.refactor
+import lsp.refactor.Args
+import lsp.refactor.Block
+import lsp.refactor.Hit
+import lsp.refactor.Ident
+import lsp.refactor.Piece
+import lsp.refactor.Plan
+import lsp.refactor.RENAME_USAGE
+import lsp.refactor.analysis_in
+import lsp.refactor.charmi_blocks
+import lsp.refactor.def_by_names
+import lsp.refactor.def_place
+import lsp.refactor.ident_at
+import lsp.refactor.ident_in
+import lsp.refactor.last_segment
+import lsp.refactor.line_at
+import lsp.refactor.locate
+import lsp.refactor.offset_of
+import lsp.refactor.parse_u32
+import lsp.refactor.read_or_say
+import lsp.refindex
+import lsp.refindex.RefOcc
+import lsp.refindex.real_of
+import project
+import std.collections.List
+import std.env.Env
+import std.hash.fxhash.fxhash
+import std.mem
+
+const NONE: u32 = 0xffffffff
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
+
+/// One rename of a `Batch`: its def (an `Ident`'s fields) and its new name.
+const Rename = struct {
+    kpath: Piece,
+    name: Piece,
+    new_name: Piece,
+    name_start: u32,
+    name_end: u32,
+    /// `fxhash` of the name (`words_of`).
+    hash: u64,
+}
+
+/// The renames one `charmc rename` makes: its TARGET's, or each of a `--map` file's.  They are planned and
+/// verified together: one analysis per package for all of them.
+pub const Batch = linear struct {
+    buf: List(u8),
+    items: List(Rename),
+    /// The names' hashes, sorted: whether a file spells some name is a lookup per word of the file.
+    hashes: List(u64),
+
+    pub fn init(alloc: mem.Allocator) Batch {
+        Batch {
+            buf: List(u8).init(alloc),
+            items: List(Rename).init(alloc),
+            hashes: List(u64).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Batch { buf, items, hashes } = self
+        buf.deinit()
+        items.deinit()
+        hashes.deinit()
+    }
+
+    fn keep(self: &mut Self, s: []u8) Abort!Piece {
+        let start = u32_of(self.buf.len())
+        add(&mut self.buf, s)?
+        Ok(Piece { start, end: u32_of(self.buf.len()) })
+    }
+
+    fn text(self: &Self, p: Piece) []u8 {
+        self.buf.as_slice().slice(p.start as usize, p.end as usize) ?? ""
+    }
+
+    /// Adds the rename of `id` to `new_name`; false when `id` is renamed already.
+    pub fn put(self: &mut Self, id: &Ident, new_name: []u8) Abort!bool {
+        for r in self.items.as_slice() {
+            if r.name_start == id.name_start and
+                r.name_end == id.name_end and
+                self.text(r.kpath) == id.kpath.as_slice() {
+                return Ok(false)
+            }
+        }
+        let h = fxhash(id.name.as_slice())
+        let r = Rename {
+            kpath: self.keep(id.kpath.as_slice())?,
+            name: self.keep(id.name.as_slice())?,
+            new_name: self.keep(new_name)?,
+            name_start: id.name_start,
+            name_end: id.name_end,
+            hash: h,
+        }
+        self.items.push(r)?
+        self.hashes.push(h)?
+        self.hashes.sort_by(u64_less)?
+        Ok(true)
+    }
+
+    fn len(self: &Self) usize { self.items.len() }
+
+    /// Whether a file whose words are `words` (`words_of`) spells the name of some rename.
+    fn spelled(self: &Self, words: []u64) bool {
+        for w in words { if has_word(self.hashes.as_slice(), w) { return true } }
+        false
+    }
+}
+
+fn u64_less(a: &u64, b: &u64) bool { *a < *b }
+
+/// The hashes of the identifier-like words of `text`, sorted, into `out`.
+fn words_of(text: []u8, out: &mut List(u64)) Abort!void {
+    out.clear()
+    var i: usize = 0
+    while i < text.len {
+        if not index.is_ident_start(byte(text, i)) {
+            i +%= 1
+            continue
+        }
+        let s = i
+        while i < text.len and index.is_ident(byte(text, i)) { i +%= 1 }
+        out.push(fxhash(text.slice(s, i) ?? ""))?
+    }
+    out.sort_by(u64_less)?
+    Ok()
+}
+
+/// Whether sorted `xs` has `h`.
+fn has_word(xs: []u64, h: u64) bool {
+    var lo: usize = 0
+    var hi = xs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let x = *(xs.get(mid) ?? return false)
+        if x == h { return true }
+        if x < h { lo = mid +% 1 } else { hi = mid }
+    }
+    false
+}
+
+/// The occurrences of `b`'s renames in `text` (file `path`, which `an`'s index is of) into `hits`, shifted by
+/// `base`.  False, the reason in `why`, where a rename cannot follow (a macro's raw tokens, a generated name) or
+/// its new name would clash (`features.rename_conflict`).
+fn hits_of(
+    an: &Analysis,
+    b: &Batch,
+    path: []u8,
+    text: []u8,
+    base: u32,
+    hits: &mut List(Hit),
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    var words = List(u64).init(alloc)
+    defer words.deinit()
+    words_of(text, &mut words)?
+    if not b.spelled(words.as_slice()) { return Ok(true) }
+    var real = List(u8).init(alloc)
+    defer real.deinit()
+    real_of(path, &mut real)?
+    var fr = refindex.build(alloc, an, real.as_slice(), text)?
+    defer fr.deinit()
+    var rs = List(RefOcc).init(alloc)
+    defer rs.deinit()
+    var k: u32 = 0
+    for r in b.items.as_slice() {
+        let at = k
+        k +%= 1
+        if not has_word(words.as_slice(), r.hash) { continue }
+        rs.clear()
+        if not rename_hits(an, b, &r, at, &fr, path, text, base, &mut rs, hits, why)? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// `hits_of` for rename `r` (the `at`th of `b`), from `fr`, the reference index of `text`.
+fn rename_hits(
+    an: &Analysis,
+    b: &Batch,
+    r: &Rename,
+    at: u32,
+    fr: &refindex.FileRefs,
+    path: []u8,
+    text: []u8,
+    base: u32,
+    rs: &mut List(RefOcc),
+    hits: &mut List(Hit),
+    why: &mut List(u8),
+) Abort!bool {
+    let nm = b.text(r.name)
+    let new_name = b.text(r.new_name)
+    for t in an.ix.tools.as_slice() {
+        if t.kind == index.TL_RAW_TOKENS and
+            index.find_word(text, nm, t.start, t.end, false) != NONE {
+            say_at(why, path, text, t.start)?
+            add(why, "`")?
+            add(why, nm)?
+            add(
+                why,
+                "` occurs in the raw `{ ... }` argument of a macro, which no rename can follow",
+            )?
+            return Ok(false)
+        }
+    }
+    refindex.occurrences_of(fr, b.text(r.kpath), r.name_start, r.name_end, true, rs)?
+    for o in rs.as_slice() {
+        if (text.slice(o.start as usize, o.end as usize) ?? "") != nm {
+            say_at(why, path, text, o.start)?
+            add(why, "a reference to `")?
+            add(why, nm)?
+            add(why, "` there is spelled differently (a generated name): rename it by hand first")?
+            return Ok(false)
+        }
+        hits.push(Hit {
+            start: o.start +% base,
+            end: o.end +% base,
+            shared: o.shared,
+            field: o.field,
+            rename: at,
+        })?
+    }
+    // What the editor checks in the def's file, here too: the new name must
+    // not be taken, or hide the renamed def where this file uses it.
+    let first = *(rs.get(0) ?? return Ok(true))
+    let oi = index.occurrence_at(&an.ix, first.start)
+    let d = follow(&an.ix, (*(an.ix.occs.get(oi as usize) ?? return Ok(true))).def)
+    var c = why.new_like()
+    defer c.deinit()
+    if features.rename_conflict(&an.ix, text, d, new_name, &mut c)? {
+        add(why, path)?
+        add(why, ": cannot rename `")?
+        add(why, nm)?
+        add(why, "` to `")?
+        add(why, new_name)?
+        add(why, "`: ")?
+        add(why, c.as_slice())?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// `PATH:LINE: ` of offset `off` of `text` into `why`.
+fn say_at(why: &mut List(u8), path: []u8, text: []u8, off: u32) Abort!void {
+    add(why, path)?
+    add(why, ":")?
+    jsonrpc.put_u64(why, line_at(text, off) as u64)?
+    add(why, ": ")
+}
+
+/// `hits_of` in `text` analyzed alone as file `path` (a Markdown block); the analysis's error count into
+/// `errors`.
+fn hits_in(
+    env: &Env,
+    std: []u8,
+    b: &Batch,
+    path: []u8,
+    text: []u8,
+    base: u32,
+    hits: &mut List(Hit),
+    errors: &mut u32,
+    why: &mut List(u8),
+) Abort!bool {
+    var an = analysis_in(why.alloc, std)?
+    defer an.deinit()
+    analysis.analyze_front(env, &mut an, path, text, None)?
+    *errors = an.ds.error_count()
+    hits_of(&an, b, path, text, base, hits, why)
+}
+
+/// The module files a rename may edit (those that spell a name), by real path, and whether an analysis has
+/// planned each yet.
+const Pending = linear struct {
+    buf: List(u8),
+    paths: List(Piece),
+    reals: List(Piece),
+    done: List(bool),
+
+    fn init(alloc: mem.Allocator) Pending {
+        Pending {
+            buf: List(u8).init(alloc),
+            paths: List(Piece).init(alloc),
+            reals: List(Piece).init(alloc),
+            done: List(bool).init(alloc),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Pending { buf, paths, reals, done } = self
+        buf.deinit()
+        paths.deinit()
+        reals.deinit()
+        done.deinit()
+    }
+
+    fn keep(self: &mut Self, s: []u8) Abort!Piece {
+        let start = u32_of(self.buf.len())
+        add(&mut self.buf, s)?
+        Ok(Piece { start, end: u32_of(self.buf.len()) })
+    }
+
+    fn text(self: &Self, p: Piece) []u8 {
+        self.buf.as_slice().slice(p.start as usize, p.end as usize) ?? ""
+    }
+
+    fn len(self: &Self) usize { self.paths.len() }
+
+    fn path(self: &Self, k: usize) []u8 { self.text(*(self.paths.get(k) ?? return "")) }
+
+    fn is_done(self: &Self, k: usize) bool { *(self.done.get(k) ?? &true) }
+
+    /// The file whose real path is `real`.
+    fn find(self: &Self, real: []u8) ?usize {
+        var k: usize = 0
+        for r in self.reals.as_slice() {
+            if self.text(r) == real { return Some(k) }
+            k +%= 1
+        }
+        None
+    }
+
+    fn add_file(self: &mut Self, path: []u8, real: []u8) Abort!void {
+        if self.find(real).is_some() { return Ok() }
+        let p = self.keep(path)?
+        let r = self.keep(real)?
+        self.paths.push(p)?
+        self.reals.push(r)?
+        self.done.push(false)?
+        Ok()
+    }
+
+    /// Marks the file whose real path is `real` planned: true when it was pending.
+    fn take(self: &mut Self, real: []u8) bool {
+        let k = self.find(real) ?? return false
+        let d = self.done.get_mut(k) ?? return false
+        if *d { return false }
+        *d = true
+        true
+    }
+}
+
+/// Adds to `p` the renames of `b` in module files `mods`: one analysis per package, from its entry module (each
+/// module whose `test` blocks it checks is indexed from it), one for the standard library's files, and one per
+/// file no such analysis reached.
+fn plan_modules(
+    env: &Env,
+    ds: &mut Diagnostics,
+    std: []u8,
+    p: &mut Plan,
+    b: &Batch,
+    mods: &cli.Files,
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    var pend = Pending.init(alloc)
+    defer pend.deinit()
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    var words = List(u64).init(alloc)
+    defer words.deinit()
+    var real = List(u8).init(alloc)
+    defer real.deinit()
+    var std_imports = List(u8).init(alloc)
+    defer std_imports.deinit()
+    for i in 0..mods.count() {
+        let path = mods.path(i)
+        text.clear()
+        if cli.read_file(env, path, &mut text)? != 0 { continue }
+        words_of(text.as_slice(), &mut words)?
+        if not b.spelled(words.as_slice()) { continue }
+        real_of(path, &mut real)?
+        pend.add_file(path, real.as_slice())?
+    }
+    var roots = typed.Plan.init(alloc)
+    defer roots.deinit()
+    {
+        var paths = List([]u8).init(alloc)
+        defer paths.deinit()
+        for k in 0..pend.len() { paths.push(pend.path(k))? }
+        typed.add_roots(env, ds, paths.as_slice(), &mut roots)?
+    }
+    var root = List(u8).init(alloc)
+    defer root.deinit()
+    for k in 0..roots.root_count() {
+        root.clear()
+        add(&mut root, roots.root(k))?
+        // A file in no package is its own root: only its own tests are checked.
+        let in_package = project.find_manifest(env, ds, plugins.dirname(root.as_slice()))?.is_some()
+        let scope = if in_package { driver.TestScope.Package } else { driver.TestScope.File }
+        if not plan_root(env, std, p, b, &mut pend, root.as_slice(), "", scope, why)? {
+            return Ok(false)
+        }
+    }
+    // The library's files left, from one document that imports each.
+    var std_dir = List(u8).init(alloc)
+    defer std_dir.deinit()
+    if std.len > 0 { add(&mut std_dir, std)? } else { driver.default_stdlib(env, &mut std_dir)? }
+    var std_real = List(u8).init(alloc)
+    defer std_real.deinit()
+    real_of(std_dir.as_slice(), &mut std_real)?
+    var mp = List(u8).init(alloc)
+    defer mp.deinit()
+    for k in 0..pend.len() {
+        if pend.is_done(k) { continue }
+        real_of(pend.path(k), &mut real)?
+        if std_module_path(std_real.as_slice(), real.as_slice(), &mut mp)? {
+            add(&mut std_imports, "import ")?
+            add(&mut std_imports, mp.as_slice())?
+            add(&mut std_imports, "\n")?
+        }
+    }
+    if std_imports.len() > 0 {
+        real_of(".", &mut root)?
+        add(&mut root, "/__charmc_rename_std__.charmi")?
+        if not plan_root(
+            env,
+            std,
+            p,
+            b,
+            &mut pend,
+            root.as_slice(),
+            std_imports.as_slice(),
+            driver.TestScope.Std,
+            why,
+        )? {
+            return Ok(false)
+        }
+    }
+    for k in 0..pend.len() {
+        if pend.is_done(k) { continue }
+        root.clear()
+        add(&mut root, pend.path(k))?
+        if not plan_root(
+            env,
+            std,
+            p,
+            b,
+            &mut pend,
+            root.as_slice(),
+            "",
+            driver.TestScope.File,
+            why,
+        )? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// The module path of file `real` (a real path) under library `std_real` (`std.a.b` for `STD/a/b.charmi`) into
+/// `out`; false when it is not one.
+fn std_module_path(std_real: []u8, real: []u8, out: &mut List(u8)) Abort!bool {
+    out.clear()
+    if not mem.starts_with(u8, real, std_real) or
+        byte(real, std_real.len) != b'/' or
+        not mem.ends_with(u8, real, ".charmi") {
+        return Ok(false)
+    }
+    let rel = real.slice(std_real.len +% 1, real.len -% 7) ?? return Ok(false)
+    add(out, "std.")?
+    var seg_start = true
+    for c in rel {
+        if c == b'/' {
+            seg_start = true
+            out.push(b'.')?
+            continue
+        }
+        if not (index.is_ident(c) and (not seg_start or index.is_ident_start(c))) {
+            return Ok(false)
+        }
+        seg_start = false
+        out.push(c)?
+    }
+    Ok(true)
+}
+
+/// Analyzes document `root` (its text `doc`, else the file), checking the `test` blocks of the modules `scope`
+/// names, and adds to `p` the renames of `b` in each pending module it loaded whose tests it checked.
+fn plan_root(
+    env: &Env,
+    std: []u8,
+    p: &mut Plan,
+    b: &Batch,
+    pend: &mut Pending,
+    root: []u8,
+    doc: []u8,
+    scope: driver.TestScope,
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    // Absolute: the analysis names each module it loads from it, and `verify`'s overlays go by those names.
+    var abs = List(u8).init(alloc)
+    defer abs.deinit()
+    if doc.len > 0 { add(&mut abs, root)? } else { real_of(root, &mut abs)? }
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if doc.len > 0 {
+        add(&mut text, doc)?
+    } else if cli.read_file(env, abs.as_slice(), &mut text)? != 0 {
+        let _ = pend.take(abs.as_slice())
+        return Ok(true)
+    }
+    var an = analysis_in(alloc, std)?
+    defer an.deinit()
+    an.test_scope = scope
+    analysis.analyze_front(env, &mut an, abs.as_slice(), text.as_slice(), None)?
+    p.analyses +%= 1
+    var first = List(u8).init(alloc)
+    defer first.deinit()
+    let errors = typed.errors_of(&an, &mut first)?
+    p.add_root(abs.as_slice(), doc, scope, errors)?
+    // The modules whose tests it checked (sema saw all of their code), that are pending.
+    var checked = List(ModId).init(alloc)
+    defer checked.deinit()
+    driver.test_roots(&an.res, scope, &mut checked)?
+    var mine = List(ModId).init(alloc)
+    defer mine.deinit()
+    var real = List(u8).init(alloc)
+    defer real.deinit()
+    for mid in checked.as_slice() {
+        let ms = an.res.scope.module(mid) ?? continue
+        real_of(an.ds.get_text(ms.path), &mut real)?
+        if pend.take(real.as_slice()) { mine.push(mid)? }
+    }
+    var hits = List(Hit).init(alloc)
+    defer hits.deinit()
+    for mid in mine.as_slice() {
+        if not analysis.index_module(&mut an, mid)? { continue }
+        let path = an.ds.file_path(an.file)
+        let ftext = an.ds.file_text(an.file)
+        hits.clear()
+        if not hits_of(&an, b, path, ftext, 0, &mut hits, why)? { return Ok(false) }
+        if hits.len() == 0 { continue }
+        p.open_file(path, ftext, 0, false)?
+        add_hits(p, b, hits.as_slice())?
+    }
+    Ok(true)
+}
+
+fn add_hits(p: &mut Plan, b: &Batch, hits: []Hit) Abort!void {
+    var nt = List(u8).init(b.buf.alloc)
+    defer nt.deinit()
+    for h in hits {
+        let r = *(b.items.get(h.rename as usize) ?? return Err(Abort.Internal))
+        nt.clear()
+        features.renamed_text(b.text(r.name), b.text(r.new_name), h.shared, h.field, &mut nt)?
+        p.edit(h.start, h.end, nt.as_slice())?
+    }
+    Ok()
+}
+
+/// Adds to `p` the renames of `b` in Markdown file `path`'s ```charmi
+/// blocks, each analyzed as a module file beside it; a block that mentions
+/// a name but does not analyze is listed in `p.unchecked`, not edited.
+fn plan_doc(
+    env: &Env,
+    std: []u8,
+    p: &mut Plan,
+    b: &Batch,
+    path: []u8,
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    var md = List(u8).init(alloc)
+    defer md.deinit()
+    if cli.read_file(env, path, &mut md)? != 0 { return Ok(true) }
+    var words = List(u64).init(alloc)
+    defer words.deinit()
+    words_of(md.as_slice(), &mut words)?
+    if not b.spelled(words.as_slice()) { return Ok(true) }
+    var blocks = List(Block).init(alloc)
+    defer blocks.deinit()
+    charmi_blocks(md.as_slice(), &mut blocks)?
+    var vpath = List(u8).init(alloc)
+    defer vpath.deinit()
+    add(&mut vpath, path)?
+    add(&mut vpath, ".block.charmi")?
+    var hits = List(Hit).init(alloc)
+    defer hits.deinit()
+    for blk in blocks.as_slice() {
+        let code = md.as_slice().slice(blk.start as usize, blk.end as usize) ?? continue
+        words_of(code, &mut words)?
+        if not b.spelled(words.as_slice()) { continue }
+        var errors: u32 = 0
+        let n = hits.len()
+        if not hits_in(
+            env,
+            std,
+            b,
+            vpath.as_slice(),
+            code,
+            blk.start,
+            &mut hits,
+            &mut errors,
+            why,
+        )? {
+            return Ok(false)
+        }
+        if errors > 0 and hits.len() == n {
+            p.note_unchecked(path, line_at(md.as_slice(), blk.start))?
+        }
+    }
+    if hits.len() == 0 { return Ok(true) }
+    p.open_file(path, md.as_slice(), 0, true)?
+    add_hits(p, b, hits.as_slice())?
+    Ok(true)
+}
+
+/// `charmc rename`: see RENAME_USAGE.
+pub fn main(
+    env: &Env,
+    argv: [][]u8,
+    ds: &mut Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!u8 {
+    let alloc = ds.alloc()
+    var a = Args.init(alloc)
+    defer a.deinit()
+    if refactor.parse_args(env, argv, RENAME_USAGE, &mut a, stdout, stderr)? is Some(st) {
+        return Ok(st)
+    }
+    var why = List(u8).init(alloc)
+    defer why.deinit()
+    var b = Batch.init(alloc)
+    defer b.deinit()
+    var mods = cli.Files.init(ds)
+    defer mods.deinit()
+    var docs = cli.Files.init(ds)
+    defer docs.deinit()
+    var verb = List(u8).init(alloc)
+    defer verb.deinit()
+    let resolved = if a.map != NONE {
+        let map = *(argv.get(a.map as usize) ?? return Ok(2))
+        batch_of_map(env, &a, map, &mut b, &mut mods, &mut why, stderr)?
+    } else {
+        let target = *(argv.get(*(a.pos.get(0) ?? return Ok(2)) as usize) ?? return Ok(2))
+        let new_name = *(argv.get(*(a.pos.get(1) ?? return Ok(2)) as usize) ?? return Ok(2))
+        rename_one(env, &a, target, new_name, &mut b, &mut mods, &mut why)?
+    }
+    if not resolved {
+        add(stderr, "error: ")?
+        add(stderr, why.as_slice())?
+        add(stderr, "\n")?
+        return Ok(1)
+    }
+    refactor.collect(env, ds, argv, &a, &mut mods, &mut docs)?
+    var p = Plan.init(alloc)
+    defer p.deinit()
+    var ok = plan_modules(env, ds, a.std.as_slice(), &mut p, &b, &mods, &mut why)?
+    for i in 0..docs.count() {
+        if not ok { break }
+        ok = plan_doc(env, a.std.as_slice(), &mut p, &b, docs.path(i), &mut why)?
+    }
+    if not ok {
+        add(stderr, "error: ")?
+        add(stderr, why.as_slice())?
+        add(stderr, "\nnothing was changed\n")?
+        return Ok(1)
+    }
+    let st = refactor.apply(env, &mut p, &a, None, stdout, stderr)?
+    if st == 0 {
+        if b.len() == 1 and b.items.get(0) is Some(r) {
+            add(&mut verb, "rename `")?
+            add(&mut verb, b.text(r.name))?
+            add(&mut verb, "` to `")?
+            add(&mut verb, b.text(r.new_name))?
+            add(&mut verb, "`")?
+        } else {
+            add(&mut verb, "rename ")?
+            jsonrpc.put_u64(&mut verb, b.len() as u64)?
+            add(&mut verb, " names")?
+        }
+        refactor.summary(&p, verb.as_slice(), &a, stderr)?
+    }
+    Ok(st)
+}
+
+/// The rename of `target` to `new_name` into `b`, its def's file into `mods` (it may be outside the roots);
+/// false, the reason in `why`, if it names no def that can be renamed so.
+fn rename_one(
+    env: &Env,
+    a: &Args,
+    target: []u8,
+    new_name: []u8,
+    b: &mut Batch,
+    mods: &mut cli.Files,
+    why: &mut List(u8),
+) Abort!bool {
+    var file = List(u8).init(why.alloc)
+    defer file.deinit()
+    var off: u32 = 0
+    var id = Ident.init(why.alloc)
+    defer id.deinit()
+    let std = a.std.as_slice()
+    if not locate(env, std, target, &mut file, &mut off, why)? or
+        not ident_at(env, std, file.as_slice(), off, new_name, &mut id, why)? {
+        return Ok(false)
+    }
+    cli.add_file(mods, file.as_slice())?
+    let _ = b.put(&id, new_name)?
+    Ok(true)
+}
+
+/// What a `--map` line asks.
+const MapRow = enum {
+    Rename,
+    /// Not a rename: a std-renames.tsv kind other than `rename`, `variant` and `type`, or the same name.
+    Skip,
+    /// A new name in another place (`why` says): a move, not a rename.
+    Bad,
+}
+
+/// The fields of tab-separated `row` into `out`.
+fn fields(row: []u8, out: &mut List(Piece)) Abort!void {
+    out.clear()
+    var s: usize = 0
+    var i: usize = 0
+    while i <= row.len {
+        if i == row.len or byte(row, i) == b'\t' {
+            out.push(Piece { start: u32_of(s), end: u32_of(i) })?
+            s = i +% 1
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn field(row: []u8, fs: []Piece, k: usize) []u8 {
+    let f = *(fs.get(k) ?? return "")
+    row.slice(f.start as usize, f.end as usize) ?? ""
+}
+
+/// Everything before the last `.` of `s` ("" without one).
+fn parent_of(s: []u8) []u8 {
+    let k = mem.last_index_of(u8, s, b'.') ?? return ""
+    s.slice(0, k) ?? ""
+}
+
+/// A `--map` line's target and new name into `target` and `new_name`: `TARGET<TAB>NEW_NAME`, or a line of
+/// tools/std-renames.tsv, `MODULE<TAB>OLD<TAB>NEW[<TAB>KIND...]` (OLD and NEW as `Type.member`).
+fn map_row(
+    row: []u8,
+    target: &mut List(u8),
+    new_name: &mut List(u8),
+    why: &mut List(u8),
+) Abort!MapRow {
+    var fs = List(Piece).init(why.alloc)
+    defer fs.deinit()
+    fields(row, &mut fs)?
+    target.clear()
+    new_name.clear()
+    if fs.len() == 2 {
+        add(target, field(row, fs.as_slice(), 0))?
+        add(new_name, last_segment(field(row, fs.as_slice(), 1)))?
+        return Ok(
+            if last_segment(target.as_slice()) == new_name.as_slice() {
+                MapRow.Skip
+            } else {
+                MapRow.Rename
+            },
+        )
+    }
+    let kind = if fs.len() > 3 { field(row, fs.as_slice(), 3) } else { "rename" }
+    if kind != "rename" and kind != "variant" and kind != "type" { return Ok(MapRow.Skip) }
+    let old = field(row, fs.as_slice(), 1)
+    let new = field(row, fs.as_slice(), 2)
+    if old == new { return Ok(MapRow.Skip) }
+    if parent_of(old) != parent_of(new) {
+        add(why, "`")?
+        add(why, new)?
+        add(why, "` is not beside `")?
+        add(why, old)?
+        add(why, "`: that is a move (`charmc move`), not a rename")?
+        return Ok(MapRow.Bad)
+    }
+    add(target, field(row, fs.as_slice(), 0))?
+    add(target, ".")?
+    add(target, old)?
+    add(new_name, last_segment(new))?
+    Ok(MapRow.Rename)
+}
+
+/// The analysis of the file a `--map` file's last target was in: consecutive targets are mostly of one file.
+const DefFile = linear struct {
+    path: List(u8),
+    text: List(u8),
+    an: Analysis,
+
+    fn deinit(self: Self) void {
+        let DefFile { path, text, an } = self
+        path.deinit()
+        text.deinit()
+        an.deinit()
+    }
+
+    /// Analyzes file `path` unless it is the one analyzed; false, the reason in `why`, if it cannot be read.
+    fn load(self: &mut Self, env: &Env, std: []u8, path: []u8, why: &mut List(u8)) Abort!bool {
+        if self.path.len() > 0 and self.path.as_slice() == path { return Ok(true) }
+        self.path.clear()
+        var text = List(u8).init(why.alloc)
+        defer text.deinit()
+        if not read_or_say(env, path, &mut text, why)? { return Ok(false) }
+        mem.replace(&mut self.an, analysis_in(why.alloc, std)?).deinit()
+        analysis.analyze_front(env, &mut self.an, path, text.as_slice(), None)?
+        self.text.clear()
+        add(&mut self.text, text.as_slice())?
+        add(&mut self.path, path)?
+        Ok(true)
+    }
+}
+
+/// The file of `std.a.b.C.d` under library `std_dir` (the longest prefix that is a module file) into `file`,
+/// and the rest (`C.d`) into `names`; false when no prefix is one.
+fn std_file_of(
+    env: &Env,
+    std_dir: []u8,
+    target: []u8,
+    file: &mut List(u8),
+    names: &mut List(u8),
+) Abort!bool {
+    if not mem.starts_with(u8, target, "std.") { return Ok(false) }
+    let rel = target.slice(4, target.len) ?? return Ok(false)
+    var k = rel.len
+    while k > 0 {
+        k -%= 1
+        if byte(rel, k) != b'.' { continue }
+        file.clear()
+        add(file, std_dir)?
+        add(file, "/")?
+        for c in rel.slice(0, k) ?? "" { file.push(if c == b'.' { b'/' } else { c })? }
+        add(file, ".charmi")?
+        if driver.is_file(env, file.as_slice()) {
+            names.clear()
+            add(names, rel.slice(k +% 1, rel.len) ?? "")?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// The def `target` names (as RENAME_USAGE) as an `Ident` checked renameable to `new_name`, its file into
+/// `mods`; false, the reason in `why`, if none.  A `std.` target is found under the tree's library directly,
+/// and the def's file analysis is `cache`'s when it is the last one's.
+fn resolve_target(
+    env: &Env,
+    a: &Args,
+    std_dir: []u8,
+    cache: &mut DefFile,
+    target: []u8,
+    new_name: []u8,
+    id: &mut Ident,
+    mods: &mut cli.Files,
+    why: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    let std = a.std.as_slice()
+    var file = List(u8).init(alloc)
+    defer file.deinit()
+    var names = List(u8).init(alloc)
+    defer names.deinit()
+    var off = NONE
+    if mem.index_of_slice(u8, target, ".charmi:") is Some(k) {
+        add(&mut file, target.slice(0, k +% 7) ?? "")?
+        let rest = target.slice(k +% 8, target.len) ?? ""
+        let colon = mem.index_of(u8, rest, b':') ?? rest.len
+        if parse_u32(rest.slice(0, colon) ?? "") is Some(line) {
+            if not cache.load(env, std, file.as_slice(), why)? { return Ok(false) }
+            let col = parse_u32(rest.slice(colon +% 1, rest.len) ?? "") ?? 1
+            off = offset_of(cache.text.as_slice(), line, col)
+        } else {
+            add(&mut names, rest)?
+        }
+    } else if not std_file_of(env, std_dir, target, &mut file, &mut names)? {
+        if not locate(env, std, target, &mut file, &mut off, why)? { return Ok(false) }
+    }
+    if not cache.load(env, std, file.as_slice(), why)? { return Ok(false) }
+    if off == NONE {
+        let d = def_by_names(&cache.an, names.as_slice())
+        var at = List(u8).init(alloc)
+        defer at.deinit()
+        if d == NONE or not def_place(&cache.an, d, &mut at, &mut off)? {
+            add(why, "`")?
+            add(why, file.as_slice())?
+            add(why, "` declares no `")?
+            add(why, names.as_slice())?
+            add(why, "`")?
+            return Ok(false)
+        }
+        // A re-exported def: its own file.
+        if at.as_slice() != file.as_slice() {
+            file.clear()
+            add(&mut file, at.as_slice())?
+            if not cache.load(env, std, file.as_slice(), why)? { return Ok(false) }
+        }
+    }
+    if not ident_in(&cache.an, cache.text.as_slice(), off, new_name, id, why)? { return Ok(false) }
+    cli.add_file(mods, file.as_slice())?
+    Ok(true)
+}
+
+/// The renames `--map` file `map` lists into `b`, their defs' files into `mods` (see RENAME_USAGE).  Lines that
+/// are not renames are counted in a note.  False, each line that names no def to rename in `why` (`MAP:LINE:
+/// reason`), if one does not: a batch is all or nothing.
+fn batch_of_map(
+    env: &Env,
+    a: &Args,
+    map: []u8,
+    b: &mut Batch,
+    mods: &mut cli.Files,
+    why: &mut List(u8),
+    stderr: &mut List(u8),
+) Abort!bool {
+    let alloc = why.alloc
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if not read_or_say(env, map, &mut text, why)? { return Ok(false) }
+    var std_dir = List(u8).init(alloc)
+    defer std_dir.deinit()
+    if a.std.len() > 0 {
+        add(&mut std_dir, a.std.as_slice())?
+    } else {
+        driver.default_stdlib(env, &mut std_dir)?
+    }
+    var cache = DefFile {
+        path: List(u8).init(alloc),
+        text: List(u8).init(alloc),
+        an: Analysis.init(alloc)
+    }
+    defer cache.deinit()
+    var target = List(u8).init(alloc)
+    defer target.deinit()
+    var new_name = List(u8).init(alloc)
+    defer new_name.deinit()
+    var one = List(u8).init(alloc)
+    defer one.deinit()
+    var line_no: u32 = 0
+    var skipped: u32 = 0
+    var bad = false
+    var rest = text.as_slice()
+    while rest.len > 0 {
+        let nl = mem.index_of(u8, rest, b'\n') ?? rest.len
+        var row = rest.slice(0, nl) ?? ""
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+        line_no +%= 1
+        if mem.ends_with(u8, row, "\r") { row = row.slice(0, row.len -% 1) ?? "" }
+        if row.len == 0 or byte(row, 0) == b'#' { continue }
+        one.clear()
+        var ok = match map_row(row, &mut target, &mut new_name, &mut one)? {
+            MapRow.Skip => {
+                skipped +%= 1
+                continue
+            },
+            MapRow.Bad => false,
+            MapRow.Rename => true,
+        }
+        var id = Ident.init(alloc)
+        defer id.deinit()
+        if ok {
+            ok = resolve_target(
+                env,
+                a,
+                std_dir.as_slice(),
+                &mut cache,
+                target.as_slice(),
+                new_name.as_slice(),
+                &mut id,
+                mods,
+                &mut one,
+            )?
+        }
+        if ok and not b.put(&id, new_name.as_slice())? {
+            add(&mut one, "`")?
+            add(&mut one, target.as_slice())?
+            add(&mut one, "` is renamed by an earlier line")?
+            ok = false
+        }
+        if not ok {
+            if bad { add(why, "\n")? }
+            bad = true
+            add(why, map)?
+            add(why, ":")?
+            jsonrpc.put_u64(why, line_no as u64)?
+            add(why, ": ")?
+            add(why, one.as_slice())?
+        }
+    }
+    if skipped > 0 {
+        add(stderr, "note: ")?
+        jsonrpc.put_u64(stderr, skipped as u64)?
+        add(stderr, " lines of `")?
+        add(stderr, map)?
+        add(stderr, "` are not renames (another kind, or the same name): skipped\n")?
+    }
+    if not bad and b.len() == 0 {
+        add(why, "`")?
+        add(why, map)?
+        add(why, "` lists no rename")?
+        return Ok(false)
+    }
+    Ok(not bad)
+}

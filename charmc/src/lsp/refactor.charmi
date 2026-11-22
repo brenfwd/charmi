@@ -14,6 +14,7 @@ import ast.Kind
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import driver
+import fix.typed
 import fmt.cli
 import fmt.diff
 import lsp.actions
@@ -25,7 +26,6 @@ import lsp.index.Index
 import lsp.index.follow
 import lsp.jsonrpc
 import lsp.refindex
-import lsp.refindex.RefOcc
 import lsp.refindex.real_of
 import std.collections.List
 import std.env.Env
@@ -40,7 +40,7 @@ fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
 fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
 
 pub const RENAME_USAGE: []u8 =
-    "usage: charmc rename [--dry-run] [--no-verify] TARGET NEW_NAME [PATH...]\n\nRenames a symbol and every reference to it in the module files and the\nMarkdown ```charmi blocks under PATH (default: the workspace or package\nhere), then checks each edited module again and restores every file if\nthe rename made one worse.\n\nTARGET is one of:\n  FILE:LINE:COL           the symbol at that position (1-based)\n  FILE:NAME[.MEMBER...]   a declaration of FILE's module, or its member\n  MODULE.NAME[.MEMBER...] the same through an import (std.fs.Fs.rename)\n\n  --dry-run    print the diff, write nothing\n  --no-verify  do not check the edited modules again\n"
+    "usage: charmc rename [--dry-run] [--no-verify] TARGET NEW_NAME [PATH...]\n       charmc rename [--dry-run] [--no-verify] --map FILE.tsv [PATH...]\n\nRenames a symbol and every reference to it in the module files and the\nMarkdown ```charmi blocks under PATH (default: the workspace or package\nhere).  The edited modules are checked first, in memory: nothing is\nwritten if the rename would add an error.\n\nTARGET is one of:\n  FILE:LINE:COL           the symbol at that position (1-based)\n  FILE:NAME[.MEMBER...]   a declaration of FILE's module, or its member\n  MODULE.NAME[.MEMBER...] the same through an import (std.fs.Fs.rename)\n\n  --map FILE.tsv  many renames at once, one per line: TARGET<TAB>NEW_NAME,\n                  or MODULE<TAB>OLD<TAB>NEW<TAB>KIND (tools/std-renames.tsv;\n                  kinds rename, variant and type)\n  --dry-run       print the diff, write nothing\n  --no-verify     do not check the edited modules\n"
 
 pub const MOVE_USAGE: []u8 =
     "usage: charmc move [--dry-run] [--no-verify] OLD.charmi NEW.charmi [PATH...]\n       charmc move [--dry-run] [--no-verify] DECL DEST.charmi [PATH...]\n\nDECL (FILE:NAME or MODULE.NAME, as `charmc rename` takes) moves the declaration to module file DEST: its\nimports and the source items it uses come along (made `pub` when needed), and its references\nimport it from DEST.\n\nMoves a module file and rewrites every import of it (and of its items)\nin the module files and Markdown ```charmi blocks under PATH (default: the\nworkspace or package here); a module whose last path segment changes has\nits uses renamed too.  Then checks each edited module again and undoes\nthe move if it made one worse.\n\n  --dry-run    print the diff, write nothing\n  --no-verify  do not check the edited modules again\n"
@@ -69,6 +69,17 @@ const PlanFile = struct {
     write: bool,
 }
 
+/// An analysis a rename was planned from, which `verify` repeats with the plan applied: its document (`text`
+/// empty: the file at `path`), whose modules' `test` blocks it checks, and its errors before.
+const Root = struct {
+    path_start: u32,
+    path_end: u32,
+    text_start: u32,
+    text_end: u32,
+    scope: driver.TestScope,
+    errors_before: u32,
+}
+
 /// What a refactoring will write.
 pub const Plan = linear struct {
     buf: List(u8),
@@ -77,6 +88,11 @@ pub const Plan = linear struct {
     /// Mentions the plan does not edit and no check can vouch for (Markdown
     /// blocks that do not analyze), one `PATH:LINE` per line.
     unchecked: List(u8),
+    /// A rename's: checked in memory before anything is written (`verify`).  None: each module file is
+    /// checked after writing (a move).
+    roots: List(Root),
+    /// The analyses run for the module files, planning and verifying (counted work: the tests' budget).
+    pub mut analyses: u32,
 
     pub fn init(alloc: mem.Allocator) Plan {
         Plan {
@@ -84,15 +100,38 @@ pub const Plan = linear struct {
             files: List(PlanFile).init(alloc),
             edits: List(Edit).init(alloc),
             unchecked: List(u8).init(alloc),
+            roots: List(Root).init(alloc),
+            analyses: 0,
         }
     }
 
     pub fn deinit(self: Self) void {
-        let Plan { buf, files, edits, unchecked } = self
+        let Plan { buf, files, edits, unchecked, roots, analyses: _ } = self
         buf.deinit()
         files.deinit()
         edits.deinit()
         unchecked.deinit()
+        roots.deinit()
+    }
+
+    pub fn add_root(
+        self: &mut Self,
+        path: []u8,
+        text: []u8,
+        scope: driver.TestScope,
+        errors: u32,
+    ) Abort!void {
+        let (ps, pe) = self.keep(path)?
+        let (ts, te) = self.keep(text)?
+        self.roots.push(Root {
+            path_start: ps,
+            path_end: pe,
+            text_start: ts,
+            text_end: te,
+            scope,
+            errors_before: errors,
+        })?
+        Ok()
     }
 
     fn span(self: &Self, s: u32, e: u32) []u8 {
@@ -135,6 +174,14 @@ pub const Plan = linear struct {
         Ok()
     }
 
+    /// Lists line `line` of Markdown file `path`: a block that mentions a name but does not analyze.
+    pub fn note_unchecked(self: &mut Self, path: []u8, line: u32) Abort!void {
+        add(&mut self.unchecked, path)?
+        add(&mut self.unchecked, ":")?
+        jsonrpc.put_u64(&mut self.unchecked, line as u64)?
+        add(&mut self.unchecked, "\n")
+    }
+
     /// An edit of the file opened last.
     pub fn edit(self: &mut Self, start: u32, end: u32, text: []u8) Abort!void {
         let (ts, te) = self.keep(text)?
@@ -150,7 +197,8 @@ pub const Plan = linear struct {
     fn new_text(self: &Self, f: &PlanFile, out: &mut List(u8)) Abort!void {
         out.clear()
         let old = self.old(f)
-        defer var es = List(Edit).init(out.alloc)
+        var es = List(Edit).init(out.alloc)
+        defer es.deinit()
         es.extend_from_slice(
             self.edits.as_slice().slice(f.edits_start as usize, f.edits_end as usize) ?? &[],
         )?
@@ -209,15 +257,50 @@ pub const Args = linear struct {
     pub dry: bool,
     pub verify: bool,
     pub pos: List(u32),
+    /// `--map FILE`'s index in `argv` (`charmc rename`; NONE: none).
+    pub map: u32,
+    /// The standard library of the tree the paths are in (`driver.tree_stdlib`; empty: charmc's own).
+    pub std: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Args {
+        Args {
+            dry: false,
+            verify: true,
+            pos: List(u32).init(alloc),
+            map: NONE,
+            std: List(u8).init(alloc)
+        }
+    }
 
     pub fn deinit(self: Self) void {
-        let Args { dry: _, verify: _, pos } = self
+        let Args { dry: _, verify: _, pos, map: _, std } = self
         pos.deinit()
+        std.deinit()
+    }
+
+    /// The first of `pos` that is a root (PATH): `--map` takes the place of TARGET and NEW_NAME.
+    pub fn first_root(self: &Self) usize { if self.map != NONE { 0 } else { 2 } }
+
+    /// An analysis that loads this tree's standard library.
+    pub fn analysis(self: &Self) Abort!Analysis { analysis_in(self.pos.alloc, self.std.as_slice()) }
+}
+
+/// An analysis that loads standard library `std` (empty: charmc's own).
+pub fn analysis_in(alloc: mem.Allocator, std: []u8) Abort!Analysis {
+    var an = Analysis.init(alloc)
+    match an.stdlib.extend_from_slice(std) {
+        Ok(_) => Ok(an),
+        Err(_) => {
+            an.deinit()
+            Err(Abort.OutOfMemory)
+        },
     }
 }
 
-/// Parses `argv` into `a`; an exit status if the command is done (help, a bad option).
+/// Parses `argv` into `a` and finds the tree's standard library; an exit status if the command is done (help, a
+/// bad option).
 pub fn parse_args(
+    env: &Env,
     argv: [][]u8,
     usage: []u8,
     a: &mut Args,
@@ -225,11 +308,17 @@ pub fn parse_args(
     stderr: &mut List(u8),
 ) Abort!?u8 {
     var k: u32 = 0
+    var map_next = false
     for x in argv {
         let at = k
         k +%= 1
-        if x == "--dry-run" {
+        if map_next {
+            a.map = at
+            map_next = false
+        } else if x == "--dry-run" {
             a.dry = true
+        } else if x == "--map" and usage == RENAME_USAGE {
+            map_next = true
         } else if x == "--no-verify" {
             a.verify = false
         } else if x == "--help" or x == "-h" {
@@ -245,10 +334,15 @@ pub fn parse_args(
             a.pos.push(at)?
         }
     }
-    if a.pos.len() < 2 {
+    if map_next or a.pos.len() < a.first_root() {
         add(stderr, usage)?
         return Ok(Some(2))
     }
+    // The tree's library, found from its first root (else the working directory): the def a rename resolves
+    // through it is the file the tree's modules import.
+    var start: []u8 = "."
+    if a.pos.get(a.first_root()) is Some(i) and argv.get(*i as usize) is Some(r) { start = *r }
+    let _ = driver.tree_stdlib(env, start, &mut a.std)
     Ok(None)
 }
 
@@ -262,7 +356,7 @@ pub fn collect(
     mods: &mut cli.Files,
     docs: &mut cli.Files,
 ) Abort!void {
-    let roots = a.pos.as_slice().slice(2, a.pos.len()) ?? &[]
+    let roots = a.pos.as_slice().slice(a.first_root(), a.pos.len()) ?? &[]
     if roots.len == 0 {
         actions.walk_workspace_or_dir(env, ds, ".", mods)?
         return cli.walk_dir_ext(env, ds, ".", ".md", docs)
@@ -282,7 +376,7 @@ pub fn collect(
 }
 
 /// 1-based `line` and `col` as an offset of `text` (NONE: past its end).
-fn offset_of(text: []u8, line: u32, col: u32) u32 {
+pub fn offset_of(text: []u8, line: u32, col: u32) u32 {
     var l: u32 = 1
     var i: usize = 0
     while l < line {
@@ -294,7 +388,7 @@ fn offset_of(text: []u8, line: u32, col: u32) u32 {
     if o > text.len { NONE } else { u32_of(o) }
 }
 
-fn parse_u32(s: []u8) ?u32 {
+pub fn parse_u32(s: []u8) ?u32 {
     if s.len == 0 or s.len > 9 { return None }
     var n: u32 = 0
     for c in s {
@@ -327,7 +421,7 @@ pub fn def_by_names(an: &Analysis, names: []u8) u32 {
 }
 
 /// `x`'s file and name start into `file` and `off`.
-fn def_place(an: &Analysis, d: u32, file: &mut List(u8), off: &mut u32) Abort!bool {
+pub fn def_place(an: &Analysis, d: u32, file: &mut List(u8), off: &mut u32) Abort!bool {
     let x = *(an.ix.def(d) ?? return Ok(false))
     file.clear()
     add(file, an.ds.file_path(x.file))?
@@ -339,6 +433,7 @@ fn def_place(an: &Analysis, d: u32, file: &mut List(u8), off: &mut u32) Abort!bo
 /// its name.  False, the reason in `why`, if it names none.
 pub fn locate(
     env: &Env,
+    std: []u8,
     target: []u8,
     file: &mut List(u8),
     off: &mut u32,
@@ -348,7 +443,8 @@ pub fn locate(
     if mem.index_of_slice(u8, target, ".charmi:") is Some(k) {
         let path = target.slice(0, k +% 7) ?? ""
         let rest = target.slice(k +% 8, target.len) ?? ""
-        defer var text = List(u8).init(alloc)
+        var text = List(u8).init(alloc)
+        defer text.deinit()
         if cli.read_file(env, path, &mut text)? != 0 {
             add(why, "cannot read `")?
             add(why, path)?
@@ -363,7 +459,8 @@ pub fn locate(
             *off = offset_of(text.as_slice(), line, col)
             return Ok(*off != NONE)
         }
-        defer var an = Analysis.init(alloc)
+        var an = analysis_in(alloc, std)?
+        defer an.deinit()
         analysis.analyze_front(env, &mut an, path, text.as_slice(), None)?
         let d = def_by_names(&an, rest)
         if d != NONE and def_place(&an, d, file, off)? { return Ok(true) }
@@ -375,18 +472,21 @@ pub fn locate(
         return Ok(false)
     }
     // A qualified name: the longest prefix an import resolves, then members.
-    defer var probe_path = List(u8).init(alloc)
+    var probe_path = List(u8).init(alloc)
+    defer probe_path.deinit()
     real_of(".", &mut probe_path)?
     add(&mut probe_path, "/__charmc_rename_probe__.charmi")?
     var k = target.len
     while k > 0 {
         let head = target.slice(0, k) ?? ""
         let tail = target.slice(k, target.len) ?? ""
-        defer var probe = List(u8).init(alloc)
+        var probe = List(u8).init(alloc)
+        defer probe.deinit()
         add(&mut probe, "import ")?
         add(&mut probe, head)?
         add(&mut probe, "\n")?
-        defer var an = Analysis.init(alloc)
+        var an = analysis_in(alloc, std)?
+        defer an.deinit()
         analysis.analyze_front(env, &mut an, probe_path.as_slice(), probe.as_slice(), None)?
         let at = u32_of(probe.len() -% 2)
         let oi = index.occurrence_at(&an.ix, at)
@@ -414,8 +514,9 @@ pub fn locate(
 
 /// The def at `off` of `file` as an `Ident`, checked renameable to
 /// `new_name` (the editor's checks); false, the reason in `why`, if not.
-fn ident_at(
+pub fn ident_at(
     env: &Env,
+    std: []u8,
     file: []u8,
     off: u32,
     new_name: []u8,
@@ -423,16 +524,35 @@ fn ident_at(
     why: &mut List(u8),
 ) Abort!bool {
     let alloc = why.alloc
-    defer var text = List(u8).init(alloc)
-    if cli.read_file(env, file, &mut text)? != 0 {
-        add(why, "cannot read `")?
-        add(why, file)?
-        add(why, "`")?
-        return Ok(false)
-    }
-    defer var an = Analysis.init(alloc)
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    if not read_or_say(env, file, &mut text, why)? { return Ok(false) }
+    var an = analysis_in(alloc, std)?
+    defer an.deinit()
     analysis.analyze_front(env, &mut an, file, text.as_slice(), None)?
-    let oi = features.renameable(&an, text.as_slice(), off, why)?
+    ident_in(&an, text.as_slice(), off, new_name, id, why)
+}
+
+/// File `path` into `text`; false, the reason in `why`, if it cannot be read.
+pub fn read_or_say(env: &Env, path: []u8, text: &mut List(u8), why: &mut List(u8)) Abort!bool {
+    text.clear()
+    if cli.read_file(env, path, text)? == 0 { return Ok(true) }
+    add(why, "cannot read `")?
+    add(why, path)?
+    add(why, "`")?
+    Ok(false)
+}
+
+/// `ident_at` in `an`, an analysis of `text`.
+pub fn ident_in(
+    an: &Analysis,
+    text: []u8,
+    off: u32,
+    new_name: []u8,
+    id: &mut Ident,
+    why: &mut List(u8),
+) Abort!bool {
+    let oi = features.renameable(an, text, off, why)?
     if oi == NONE {
         if why.len() == 0 { add(why, "there is no renameable symbol there")? }
         return Ok(false)
@@ -453,8 +573,9 @@ fn ident_at(
         add(why, refusal)?
         return Ok(false)
     }
-    defer var c = why.new_like()
-    if features.rename_conflict(ix, text.as_slice(), d, new_name, &mut c)? {
+    var c = why.new_like()
+    defer c.deinit()
+    if features.rename_conflict(ix, text, d, new_name, &mut c)? {
         add(why, "cannot rename `")?
         add(why, ix.name(d))?
         add(why, "` to `")?
@@ -463,96 +584,27 @@ fn ident_at(
         add(why, c.as_slice())?
         return Ok(false)
     }
-    id.of_def(&an, d)?
+    id.of_def(an, d)?
     Ok(true)
 }
 
 /// A file's renamed occurrences: span and replacement, in order.
-const Hit = struct {
-    start: u32,
-    end: u32,
-    shared: bool,
-    field: bool,
+pub const Hit = struct {
+    pub start: u32,
+    pub end: u32,
+    pub shared: bool,
+    pub field: bool,
+    /// The rename of the `Batch` it is of (a move's: 0).
+    pub rename: u32,
 }
 
-/// The occurrences of `id` in `text` (analyzed as file `path`) into `hits`,
-/// shifted by `base`; the analysis's error count.  False, the reason in
-/// `why`, if `new_name` would clash there (`features.rename_conflict`).  False, the reason in
-/// `why`, if the file names it where no rename can follow (a macro's raw
-/// tokens, a generated name).
-fn hits_in(
-    env: &Env,
-    id: &Ident,
-    path: []u8,
-    text: []u8,
-    base: u32,
-    new_name: []u8,
-    hits: &mut List(Hit),
-    errors: &mut u32,
-    why: &mut List(u8),
-) Abort!bool {
-    let alloc = why.alloc
-    defer var an = Analysis.init(alloc)
-    analysis.analyze_front(env, &mut an, path, text, None)?
-    *errors = an.ds.error_count()
-    let nm = id.name.as_slice()
-    for r in an.ix.tools.as_slice() {
-        if r.kind == index.TL_RAW_TOKENS and
-            index.find_word(text, nm, r.start, r.end, false) != NONE {
-            add(why, path)?
-            add(why, ":")?
-            jsonrpc.put_u64(why, line_at(text, r.start) as u64)?
-            add(why, ": `")?
-            add(why, nm)?
-            add(
-                why,
-                "` occurs in the raw `{ ... }` argument of a macro, which no rename can follow",
-            )?
-            return Ok(false)
-        }
-    }
-    defer var real = List(u8).init(alloc)
-    real_of(path, &mut real)?
-    defer var fr = refindex.build(alloc, &an, real.as_slice(), text)?
-    defer var rs = List(RefOcc).init(alloc)
-    refindex.occurrences_of(&fr, id.kpath.as_slice(), id.name_start, id.name_end, true, &mut rs)?
-    for r in rs.as_slice() {
-        if (text.slice(r.start as usize, r.end as usize) ?? "") != nm {
-            add(why, path)?
-            add(why, ":")?
-            jsonrpc.put_u64(why, line_at(text, r.start) as u64)?
-            add(why, ": a reference to `")?
-            add(why, nm)?
-            add(why, "` there is spelled differently (a generated name): rename it by hand first")?
-            return Ok(false)
-        }
-        hits.push(Hit {
-            start: r.start +% base,
-            end: r.end +% base,
-            shared: r.shared,
-            field: r.field
-        })?
-    }
-    // What the editor checks in the def's file, here too: the new name must
-    // not be taken, or hide the renamed def where this file uses it.
-    let first = *(rs.get(0) ?? return Ok(true))
-    let oi = index.occurrence_at(&an.ix, first.start)
-    let d = follow(&an.ix, (*(an.ix.occs.get(oi as usize) ?? return Ok(true))).def)
-    defer var c = why.new_like()
-    if features.rename_conflict(&an.ix, text, d, new_name, &mut c)? {
-        add(why, path)?
-        add(why, ": cannot rename `")?
-        add(why, nm)?
-        add(why, "` to `")?
-        add(why, new_name)?
-        add(why, "`: ")?
-        add(why, c.as_slice())?
-        return Ok(false)
-    }
-    Ok(true)
+/// A span of a buffer.
+pub const Piece = struct {
+    pub start: u32,
+    pub end: u32,
 }
 
-fn line_at(text: []u8, off: u32) u32 {
+pub fn line_at(text: []u8, off: u32) u32 {
     var n: u32 = 1
     for c in text.slice(0, off as usize) ?? text { if c == b'\n' { n +%= 1 } }
     n
@@ -571,7 +623,7 @@ pub const Block = struct {
 }
 
 /// The ```charmi blocks of `md` into `out`.
-fn charmi_blocks(md: []u8, out: &mut List(Block)) Abort!void {
+pub fn charmi_blocks(md: []u8, out: &mut List(Block)) Abort!void {
     var i: usize = 0
     var open = NONE
     while i < md.len {
@@ -591,116 +643,95 @@ fn charmi_blocks(md: []u8, out: &mut List(Block)) Abort!void {
     Ok()
 }
 
-/// Adds to `p` the rename of `id` to `new_name` in module file `path`.
-fn plan_module(
-    env: &Env,
-    p: &mut Plan,
-    id: &Ident,
-    path: []u8,
-    new_name: []u8,
-    why: &mut List(u8),
-) Abort!bool {
-    defer var text = List(u8).init(why.alloc)
-    if cli.read_file(env, path, &mut text)? != 0 { return Ok(true) }
-    defer var real = List(u8).init(why.alloc)
-    real_of(path, &mut real)?
-    let own = real.as_slice() == id.kpath.as_slice()
-    if not own and not features.mentions_word(text.as_slice(), id.name.as_slice()) {
-        return Ok(true)
+/// Checks `p` in memory, nothing written: each of its roots is analyzed again with every module file's new text
+/// (fx-typed's check, all at once: half a rename does not build).  False, the first new error of the root that
+/// has more errors than before in `err`.
+fn verify(env: &Env, std: []u8, p: &mut Plan, err: &mut List(u8)) Abort!bool {
+    let alloc = err.alloc
+    var news = List(u8).init(alloc)
+    defer news.deinit()
+    var spans = List(Piece).init(alloc)
+    defer spans.deinit()
+    var nt = List(u8).init(alloc)
+    defer nt.deinit()
+    for f in p.files.as_slice() {
+        p.new_text(&f, &mut nt)?
+        let start = u32_of(news.len())
+        add(&mut news, nt.as_slice())?
+        spans.push(Piece { start, end: u32_of(news.len()) })?
     }
-    defer var hits = List(Hit).init(why.alloc)
-    var errors: u32 = 0
-    if not hits_in(env, id, path, text.as_slice(), 0, new_name, &mut hits, &mut errors, why)? {
-        return Ok(false)
-    }
-    if hits.len() == 0 { return Ok(true) }
-    p.open_file(path, text.as_slice(), errors, false)?
-    add_hits(p, id, hits.as_slice(), new_name)?
-    Ok(true)
-}
-
-fn add_hits(p: &mut Plan, id: &Ident, hits: []Hit, new_name: []u8) Abort!void {
-    defer var nt = List(u8).init(p.buf.alloc)
-    for h in hits {
-        nt.clear()
-        features.renamed_text(id.name.as_slice(), new_name, h.shared, h.field, &mut nt)?
-        p.edit(h.start, h.end, nt.as_slice())?
-    }
-    Ok()
-}
-
-/// Adds to `p` the rename of `id` in Markdown file `path`'s ```charmi
-/// blocks, each analyzed as a module file beside it; a block that mentions
-/// the name but does not analyze is listed in `p.unchecked`, not edited.
-fn plan_doc(
-    env: &Env,
-    p: &mut Plan,
-    id: &Ident,
-    path: []u8,
-    new_name: []u8,
-    why: &mut List(u8),
-) Abort!bool {
-    let alloc = why.alloc
-    defer var md = List(u8).init(alloc)
-    if cli.read_file(env, path, &mut md)? != 0 { return Ok(true) }
-    let nm = id.name.as_slice()
-    if not features.mentions_word(md.as_slice(), nm) { return Ok(true) }
-    defer var blocks = List(Block).init(alloc)
-    charmi_blocks(md.as_slice(), &mut blocks)?
-    defer var vpath = List(u8).init(alloc)
-    add(&mut vpath, path)?
-    add(&mut vpath, ".block.charmi")?
-    defer var hits = List(Hit).init(alloc)
-    for b in blocks.as_slice() {
-        let code = md.as_slice().slice(b.start as usize, b.end as usize) ?? continue
-        if not features.mentions_word(code, nm) { continue }
-        var errors: u32 = 0
-        let n = hits.len()
-        if not hits_in(
-            env,
-            id,
-            vpath.as_slice(),
-            code,
-            b.start,
-            new_name,
-            &mut hits,
-            &mut errors,
-            why,
-        )? {
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    var first = List(u8).init(alloc)
+    defer first.deinit()
+    var k: usize = 0
+    while k < p.roots.len() {
+        let r = *(p.roots.get(k) ?? break)
+        k +%= 1
+        // Every root, edited or not: a reference the index missed breaks one that planned no edit.
+        var an = analysis_in(alloc, std)?
+        defer an.deinit()
+        an.test_scope = r.scope
+        var root = List(u8).init(alloc)
+        defer root.deinit()
+        add(&mut root, p.span(r.path_start, r.path_end))?
+        let path = root.as_slice()
+        text.clear()
+        add(&mut text, p.span(r.text_start, r.text_end))?
+        var i: usize = 0
+        for f in p.files.as_slice() {
+            let s = *(spans.get(i) ?? break)
+            i +%= 1
+            if f.doc { continue }
+            let new = news.as_slice().slice(s.start as usize, s.end as usize) ?? ""
+            if text.len() == 0 and p.path(&f) == path { add(&mut text, new)? }
+            analysis.add_overlay(&mut an, p.path(&f), new)?
+        }
+        if text.len() == 0 and cli.read_file(env, path, &mut text)? != 0 { continue }
+        analysis.analyze_front(env, &mut an, path, text.as_slice(), None)?
+        p.analyses +%= 1
+        first.clear()
+        if typed.errors_of(&an, &mut first)? > r.errors_before {
+            add(err, "the rename adds an error: ")?
+            add(err, first.as_slice())?
             return Ok(false)
         }
-        if errors > 0 and hits.len() == n {
-            add(&mut p.unchecked, path)?
-            add(&mut p.unchecked, ":")?
-            jsonrpc.put_u64(&mut p.unchecked, line_at(md.as_slice(), b.start) as u64)?
-            add(&mut p.unchecked, "\n")?
-        }
     }
-    if hits.len() == 0 { return Ok(true) }
-    p.open_file(path, md.as_slice(), 0, true)?
-    add_hits(p, id, hits.as_slice(), new_name)?
     Ok(true)
 }
 
-/// Writes `p` (or prints its diff when `a.dry`), checks the edited module
-/// files again when `a.verify`, and restores every file if one got worse.
-/// A move (`moved`: from, to) is undone first.  The exit status.
+/// Writes `p` (or prints its diff when `a.dry`).  A rename's plan (`p.roots`) is verified in memory first when
+/// `a.verify`; a move's module files are checked again after writing, and every file is restored if one got
+/// worse (the move, `moved`: from, to, is undone first).  The exit status.
 pub fn apply(
     env: &Env,
-    p: &Plan,
+    p: &mut Plan,
     a: &Args,
     moved: ?([]u8, []u8),
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
     let alloc = stdout.alloc
-    defer var nt = List(u8).init(alloc)
-    defer var err = List(u8).init(alloc)
+    var nt = List(u8).init(alloc)
+    defer nt.deinit()
+    var err = List(u8).init(alloc)
+    defer err.deinit()
+    let in_memory = p.roots.len() > 0
+    if in_memory and a.verify and not verify(env, a.std.as_slice(), p, &mut err)? {
+        add(stderr, "error: ")?
+        add(stderr, err.as_slice())?
+        add(stderr, "\nnothing was changed\n")?
+        return Ok(1)
+    }
     if a.dry {
+        var cwd = List(u8).init(alloc)
+        defer cwd.deinit()
+        real_of(".", &mut cwd)?
         for f in p.files.as_slice() {
             if not f.write { continue }
             p.new_text(&f, &mut nt)?
-            diff.unified(alloc, p.old(&f), nt.as_slice(), p.path(&f), p.path(&f), stdout)?
+            let shown = shown_path(cwd.as_slice(), p.path(&f))
+            diff.unified(alloc, p.old(&f), nt.as_slice(), shown, shown, stdout)?
         }
         return Ok(0)
     }
@@ -715,11 +746,12 @@ pub fn apply(
         }
         written +%= 1
     }
-    if not failed and a.verify {
+    if not failed and a.verify and not in_memory {
         for f in p.files.as_slice() {
             if f.doc { continue }
             p.new_text(&f, &mut nt)?
-            defer var an = Analysis.init(alloc)
+            var an = a.analysis()?
+            defer an.deinit()
             analysis.analyze_front(env, &mut an, p.path(&f), nt.as_slice(), None)?
             if an.ds.error_count() > f.errors_before {
                 add(&mut err, "`")?
@@ -738,13 +770,24 @@ pub fn apply(
     for f in p.files.as_slice() {
         if k >= written { break }
         k +%= 1
-        defer var ignored = List(u8).init(alloc)
+        var ignored = List(u8).init(alloc)
+        defer ignored.deinit()
         let _ = cli.write_atomic(env, p.path(&f), p.old(&f), &mut ignored)?
     }
     add(stderr, "error: ")?
     add(stderr, err.as_slice())?
     add(stderr, "\nnothing was changed (every file is restored)\n")?
     Ok(1)
+}
+
+/// `path` relative to the working directory `cwd` (a real path) when it is under it: a rename names the module
+/// files by their real paths.
+fn shown_path(cwd: []u8, path: []u8) []u8 {
+    if mem.starts_with(u8, path, cwd) and byte(path, cwd.len) == b'/' {
+        path.slice(cwd.len +% 1, path.len) ?? path
+    } else {
+        path
+    }
 }
 
 pub fn summary(p: &Plan, verb: []u8, a: &Args, stderr: &mut List(u8)) Abort!void {
@@ -755,7 +798,14 @@ pub fn summary(p: &Plan, verb: []u8, a: &Args, stderr: &mut List(u8)) Abort!void
     add(stderr, " edits in ")?
     jsonrpc.put_u64(stderr, p.files.len() as u64)?
     add(stderr, " files")?
-    if not a.dry and a.verify { add(stderr, ", the edited modules check as before")? }
+    if p.roots.len() > 0 {
+        add(stderr, " (")?
+        jsonrpc.put_u64(stderr, p.analyses as u64)?
+        add(stderr, " analyses)")?
+    }
+    if a.verify and (not a.dry or p.roots.len() > 0) {
+        add(stderr, ", the edited modules check as before")?
+    }
     add(stderr, "\n")?
     if p.unchecked.len() > 0 {
         add(
@@ -765,70 +815,6 @@ pub fn summary(p: &Plan, verb: []u8, a: &Args, stderr: &mut List(u8)) Abort!void
         add(stderr, p.unchecked.as_slice())?
     }
     Ok()
-}
-
-/// `charmc rename`: see RENAME_USAGE.
-pub fn rename_main(
-    env: &Env,
-    argv: [][]u8,
-    ds: &mut Diagnostics,
-    stdout: &mut List(u8),
-    stderr: &mut List(u8),
-) Abort!u8 {
-    let alloc = ds.alloc()
-    defer var a = Args { dry: false, verify: true, pos: List(u32).init(alloc) }
-    if parse_args(argv, RENAME_USAGE, &mut a, stdout, stderr)? is Some(st) { return Ok(st) }
-    let target = *(argv.get(*(a.pos.get(0) ?? return Ok(2)) as usize) ?? return Ok(2))
-    let new_name = *(argv.get(*(a.pos.get(1) ?? return Ok(2)) as usize) ?? return Ok(2))
-    defer var why = List(u8).init(alloc)
-    defer var file = List(u8).init(alloc)
-    var off: u32 = 0
-    defer var id = Ident.init(alloc)
-    if not locate(env, target, &mut file, &mut off, &mut why)? or
-        not ident_at(env, file.as_slice(), off, new_name, &mut id, &mut why)? {
-        add(stderr, "error: ")?
-        add(stderr, why.as_slice())?
-        add(stderr, "\n")?
-        return Ok(1)
-    }
-    defer var mods = cli.Files.init(ds)
-    defer var docs = cli.Files.init(ds)
-    // The def's own file first: it may be outside the roots.
-    cli.add_file(&mut mods, file.as_slice())?
-    collect(env, ds, argv, &a, &mut mods, &mut docs)?
-    defer var p = Plan.init(alloc)
-    var ok = true
-    for i in 0..mods.count() {
-        if not plan_module(env, &mut p, &id, mods.path(i), new_name, &mut why)? {
-            ok = false
-            break
-        }
-    }
-    if ok {
-        for i in 0..docs.count() {
-            if not plan_doc(env, &mut p, &id, docs.path(i), new_name, &mut why)? {
-                ok = false
-                break
-            }
-        }
-    }
-    if not ok {
-        add(stderr, "error: ")?
-        add(stderr, why.as_slice())?
-        add(stderr, "\nnothing was changed\n")?
-        return Ok(1)
-    }
-    let st = apply(env, &p, &a, None, stdout, stderr)?
-    if st == 0 {
-        defer var verb = List(u8).init(alloc)
-        add(&mut verb, "rename `")?
-        add(&mut verb, id.name.as_slice())?
-        add(&mut verb, "` to `")?
-        add(&mut verb, new_name)?
-        add(&mut verb, "`")?
-        summary(&p, verb.as_slice(), &a, stderr)?
-    }
-    Ok(st)
 }
 
 /// The module a move is of: its file's real path, its module path before and
@@ -850,7 +836,7 @@ const Move = linear struct {
     fn new_stem(self: &Self) []u8 { last_segment(self.new_mod.as_slice()) }
 }
 
-fn last_segment(mp: []u8) []u8 {
+pub fn last_segment(mp: []u8) []u8 {
     var k = mp.len
     while k > 0 and byte(mp, k -% 1) != b'.' { k -%= 1 }
     mp.slice(k, mp.len) ?? mp
@@ -858,7 +844,8 @@ fn last_segment(mp: []u8) []u8 {
 
 /// `an` loaded the moved module under its old module path.
 fn loads_moved(an: &Analysis, mv: &Move) Abort!bool {
-    defer var real = List(u8).init(mv.old_real.alloc)
+    var real = List(u8).init(mv.old_real.alloc)
+    defer real.deinit()
     for ms in an.res.scope.mods.as_slice() {
         if an.ds.get_text(ms.module_path) != mv.old_mod.as_slice() { continue }
         real_of(an.ds.get_text(ms.path), &mut real)?
@@ -874,6 +861,7 @@ fn loads_moved(an: &Analysis, mv: &Move) Abort!bool {
 /// `errors`; false, the reason in `why`, at a relative import of it.
 fn move_edits(
     env: &Env,
+    std: []u8,
     mv: &Move,
     path: []u8,
     text: []u8,
@@ -882,7 +870,8 @@ fn move_edits(
     errors: &mut u32,
     why: &mut List(u8),
 ) Abort!bool {
-    defer var an = Analysis.init(why.alloc)
+    var an = analysis_in(why.alloc, std)?
+    defer an.deinit()
     analysis.analyze_front(env, &mut an, path, text, None)?
     *errors = an.ds.error_count()
     if not loads_moved(&an, mv)? { return Ok(true) }
@@ -914,7 +903,8 @@ fn move_edits(
             start: first.start +% base,
             end: last.end +% base,
             shared: false,
-            field: true
+            field: true,
+            rename: 0,
         })?
         if stem_changes and spans.len == old_segs and d.alias.is_none() and not d.star {
             // The import binds the old last segment: rename its uses.
@@ -933,7 +923,8 @@ fn move_edits(
                     start: o.start +% base,
                     end: o.end +% base,
                     shared: false,
-                    field: false
+                    field: false,
+                    rename: 0,
                 })?
             }
         }
@@ -964,11 +955,13 @@ fn add_move_hits(p: &mut Plan, mv: &Move, hits: []Hit) Abort!void {
 /// The module path `new` will have, from the moved module's root (its
 /// directory as given, `root`): its directories and stem, joined by `.`.
 fn module_path_at(root: []u8, new: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!bool {
-    defer var r = List(u8).init(out.alloc)
+    var r = List(u8).init(out.alloc)
+    defer r.deinit()
     real_of(root, &mut r)?
     // The new file does not exist yet: its directory's real path.
     let slash = mem.last_index_of(u8, new, b'/')
-    defer var nreal = List(u8).init(out.alloc)
+    var nreal = List(u8).init(out.alloc)
+    defer nreal.deinit()
     match slash {
         Some(k) => {
             real_of(new.slice(0, k) ?? ".", &mut nreal)?
@@ -1024,18 +1017,21 @@ pub fn move_main(
     stderr: &mut List(u8),
 ) Abort!u8 {
     let alloc = ds.alloc()
-    defer var a = Args { dry: false, verify: true, pos: List(u32).init(alloc) }
-    if parse_args(argv, MOVE_USAGE, &mut a, stdout, stderr)? is Some(st) { return Ok(st) }
+    var a = Args.init(alloc)
+    defer a.deinit()
+    if parse_args(env, argv, MOVE_USAGE, &mut a, stdout, stderr)? is Some(st) { return Ok(st) }
     let old = *(argv.get(*(a.pos.get(0) ?? return Ok(2)) as usize) ?? return Ok(2))
     let new = *(argv.get(*(a.pos.get(1) ?? return Ok(2)) as usize) ?? return Ok(2))
-    defer var why = List(u8).init(alloc)
+    var why = List(u8).init(alloc)
+    defer why.deinit()
     var mv = Move {
         old_real: List(u8).init(alloc),
         old_mod: List(u8).init(alloc),
         new_mod: List(u8).init(alloc)
     }
     defer mv.deinit()
-    defer var text = List(u8).init(alloc)
+    var text = List(u8).init(alloc)
+    defer text.deinit()
     var errors_before: u32 = 0
     var ok = false
     if env.fs().exists(new) {
@@ -1047,7 +1043,8 @@ pub fn move_main(
         add(&mut why, old)?
         add(&mut why, "`")?
     } else {
-        defer var an = Analysis.init(alloc)
+        var an = a.analysis()?
+        defer an.deinit()
         analysis.analyze_front(env, &mut an, old, text.as_slice(), None)?
         errors_before = an.ds.error_count()
         real_of(old, &mut mv.old_real)?
@@ -1060,12 +1057,15 @@ pub fn move_main(
             add(&mut why, "` is not a module file")?
         }
     }
-    defer var p = Plan.init(alloc)
-    defer var mods = cli.Files.init(ds)
-    defer var docs = cli.Files.init(ds)
+    var p = Plan.init(alloc)
+    defer p.deinit()
+    var mods = cli.Files.init(ds)
+    defer mods.deinit()
+    var docs = cli.Files.init(ds)
+    defer docs.deinit()
     if ok {
         collect(env, ds, argv, &a, &mut mods, &mut docs)?
-        ok = plan_move(env, &mut p, &mv, &mods, &docs, &mut why)?
+        ok = plan_move(env, a.std.as_slice(), &mut p, &mv, &mods, &docs, &mut why)?
     }
     if not ok {
         add(stderr, "error: ")?
@@ -1089,9 +1089,10 @@ pub fn move_main(
             return Ok(1)
         }
     }
-    let st = apply(env, &p, &a, Some((old, new)), stdout, stderr)?
+    let st = apply(env, &mut p, &a, Some((old, new)), stdout, stderr)?
     if st == 0 {
-        defer var verb = List(u8).init(alloc)
+        var verb = List(u8).init(alloc)
+        defer verb.deinit()
         add(&mut verb, "move `")?
         add(&mut verb, mv.old_mod.as_slice())?
         add(&mut verb, "` to `")?
@@ -1105,6 +1106,7 @@ pub fn move_main(
 /// Adds to `p` the import edits of moving `mv`, in `mods` and in the ```charmi blocks of `docs`.
 fn plan_move(
     env: &Env,
+    std: []u8,
     p: &mut Plan,
     mv: &Move,
     mods: &cli.Files,
@@ -1112,9 +1114,12 @@ fn plan_move(
     why: &mut List(u8),
 ) Abort!bool {
     let alloc = why.alloc
-    defer var text = List(u8).init(alloc)
-    defer var real = List(u8).init(alloc)
-    defer var hits = List(Hit).init(alloc)
+    var text = List(u8).init(alloc)
+    defer text.deinit()
+    var real = List(u8).init(alloc)
+    defer real.deinit()
+    var hits = List(Hit).init(alloc)
+    defer hits.deinit()
     for i in 0..mods.count() {
         let path = mods.path(i)
         text.clear()
@@ -1124,15 +1129,17 @@ fn plan_move(
         if not features.mentions_word(text.as_slice(), mv.old_stem()) { continue }
         hits.clear()
         var errors: u32 = 0
-        if not move_edits(env, mv, path, text.as_slice(), 0, &mut hits, &mut errors, why)? {
+        if not move_edits(env, std, mv, path, text.as_slice(), 0, &mut hits, &mut errors, why)? {
             return Ok(false)
         }
         if hits.len() == 0 { continue }
         p.open_file(path, text.as_slice(), errors, false)?
         add_move_hits(p, mv, hits.as_slice())?
     }
-    defer var blocks = List(Block).init(alloc)
-    defer var vpath = List(u8).init(alloc)
+    var blocks = List(Block).init(alloc)
+    defer blocks.deinit()
+    var vpath = List(u8).init(alloc)
+    defer vpath.deinit()
     for i in 0..docs.count() {
         let path = docs.path(i)
         text.clear()
@@ -1150,6 +1157,7 @@ fn plan_move(
             var errors: u32 = 0
             if not move_edits(
                 env,
+                std,
                 mv,
                 vpath.as_slice(),
                 code,

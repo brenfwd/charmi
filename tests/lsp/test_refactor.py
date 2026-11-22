@@ -144,9 +144,75 @@ class RefactorTest(unittest.TestCase):
         before = self.snapshot()
         r = self.run_charmc("rename", "shapes.area", "triple")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("no longer checks", r.stderr)
-        self.assertIn("every file is restored", r.stderr)
+        # Checked in memory before anything is written: the error the rename would add, in `other`.
+        self.assertIn("the rename adds an error: ", r.stderr)
+        self.assertIn("other.charmi", r.stderr)
+        self.assertIn("nothing was changed", r.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def test_one_analysis_per_package(self):
+        # main, util and shapes all spell `helper` or `area`: the package's entry module is analyzed once to plan
+        # and once to verify (counted work, not time); the README block is analyzed alone.
+        r = self.run_charmc("rename", "util.helper", "double")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("3 edits in 3 files (2 analyses)", r.stderr)
+
+    def test_a_map_renames_many_names_at_once(self):
+        with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
+            f.write("# target\tnew\n"
+                    "util.helper\tdouble\n"
+                    "src/shapes.charmi:area\tsquare\n"
+                    # tools/std-renames.tsv's form: MODULE, OLD, NEW, KIND; `keep` is not a rename.
+                    "util\tPoint.y\tPoint.why\trename\tnote\n"
+                    "util\tPoint.x\tPoint.x\tkeep\tnote\n")
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rename 3 names: ", r.stderr)
+        self.assertIn("(2 analyses)", r.stderr)
+        self.assertIn("1 lines of `renames.tsv` are not renames", r.stderr)
+        main = self.read("src/main.charmi")
+        self.assertIn("Point { x, why: 2 }", main)
+        self.assertIn("util.double(p.x) +% helper() +% square(p.why)", main)
+        self.assertIn("pub fn square(n: i32) i32", self.read("src/shapes.charmi"))
+        self.assertIn("{ util.double(n) }", self.read("README.md"))
+
+    def test_a_reference_the_index_misses_is_caught_by_the_check(self):
+        # The index does not link `Bag(i32).size()` to the generic's member, and `use_bag` plans no edit: its
+        # analysis is verified all the same, and the rename is refused.
+        with open(os.path.join(self.tmp, "src/bag.charmi"), "w", encoding="utf-8") as f:
+            f.write("pub fn Bag(comptime T: type) type {\n    struct {\n        pub fn size() i32 { 1 }\n    }\n}\n")
+        with open(os.path.join(self.tmp, "src/use_bag.charmi"), "w", encoding="utf-8") as f:
+            f.write("import bag\n\npub fn n() i32 { bag.Bag(i32).size() }\n")
+        before = self.snapshot()
+        r = self.run_charmc("rename", "src/bag.charmi:3:16", "len")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the rename adds an error: ", r.stderr)
+        self.assertIn("use_bag.charmi", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_map_with_a_bad_line_changes_nothing(self):
+        with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
+            f.write("util.helper\tdouble\nutil.nothing\tx\nutil\tPoint.x\tShape.x\trename\n")
+        before = self.snapshot()
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("renames.tsv:2: ", r.stderr)
+        self.assertIn("renames.tsv:3: `Shape.x` is not beside `Point.x`", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_trees_own_std_is_renamed(self):
+        # A tree with its own standard library: the def is the tree's std file, not charmc's, with no
+        # CHARMI_STDLIB set.
+        shutil.copytree(os.path.join(compiler.ROOT, "std"), os.path.join(self.tmp, "std"))
+        with open(os.path.join(self.tmp, "src/letters.charmi"), "w", encoding="utf-8") as f:
+            f.write("import std.ascii\n\npub fn first(b: u8) bool { ascii.is_alpha(b) }\n")
+        env = {k: v for k, v in os.environ.items() if k != "CHARMI_STDLIB"}
+        r = subprocess.run([compiler.charmc_binary(), "rename", "--dry-run", "std.ascii.is_alpha", "is_letter",
+                            "src", "std/ascii.charmi"], cwd=self.tmp, env=env, capture_output=True, text=True,
+                           timeout=600)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("+++ std/ascii.charmi", r.stdout)  # under the tree, not charmc's own std
+        self.assertIn("+pub fn first(b: u8) bool { ascii.is_letter(b) }", r.stdout)
 
     def test_move_into_a_directory_rewrites_imports(self):
         r = self.run_charmc("move", "src/shapes.charmi", "src/geo/shapes.charmi")

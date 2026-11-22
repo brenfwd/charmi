@@ -419,6 +419,7 @@ module file and Markdown ```` ```charmi ```` block under the given paths (defaul
 charmi rename std.fs.Fs.write_file put_file      # MODULE.NAME[.MEMBER]: through an import
 charmi rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declaration of FILE's module
 charmi rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
+charmi rename --map tools/std-renames.tsv        # many at once: TARGET<TAB>NEW, or MODULE<TAB>OLD<TAB>NEW<TAB>KIND
 charmi move src/lexer.charmi src/front/lexer.charmi
 ```
 
@@ -427,8 +428,16 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   analyzed as a module beside its file; a block that mentions the name but does not analyze is listed, not edited.
 - **Refused, nothing written**: the editor's checks (a keyword, a built-in type name, an extern function, a name in
   a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
-- **Verified.**  After writing, every edited module is analyzed again; one with more errors than before restores
-  every file (and a move puts the file back), exit 1.  `--no-verify` skips this, `--dry-run` prints the diff.
+- **Verified before writing** (a rename): each analysis the plan came from is repeated in memory with the new
+  texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
+  refuses the rename and names the first new error, exit 1, nothing written.  A move is checked after writing and
+  undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
+- **Not yet**: a member of the type a generic function returns (`List(T).new_like`) by name, or its
+  references through an instance: the index does not link them, so verification refuses such a rename.
+- **Batch** (`--map FILE.tsv`): every line is a rename (`TARGET<TAB>NEW_NAME`, or tools/std-renames.tsv's
+  `MODULE<TAB>OLD<TAB>NEW<TAB>KIND` with kinds `rename`, `variant`, `type`; other kinds are counted and skipped),
+  planned and verified together.  A line that names no def, or a NEW that is not beside OLD (a move), refuses the
+  whole batch with every such `MAP:LINE`.
 - **`move`** rewrites each import of the module and of its items (`import lexer.Token` becomes `import
   front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
   A relative import of the module is refused.
@@ -440,8 +449,13 @@ charmi move src/lexer.charmi src/front/lexer.charmi
 - Not yet: `charmi.toml` paths, a file's `package` line, `workspace/willRenameFiles`.
 - In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
   past the bound it refuses and names `charmi rename`).
-- Cost: one analysis per file that spells the name, plus one per edited module to verify.  Run it from the tree's
-  root with that tree's std (`CHARMI_STDLIB`), or the def's own std file is not the one the others import.
+- Cost: one analysis per package that has a file spelling a name, from its entry module (every module whose `test`
+  blocks it checks is indexed from it), one for the standard library's files (a document importing each), one per
+  file no such analysis reached (a test file in no package), and as many again to verify; the summary counts
+  them.  `std.fs.Fs.write_file` over `std charmc/src tests examples docs`: see docs/checklists/w23-fx-rename.md.
+- **The tree's std**: the library is the `std` above the first PATH (else the working directory), as charmc
+  finds its own above the working directory; `CHARMI_STDLIB` still wins.  So a rename in a worktree edits that
+  worktree's `std`, whichever charmc runs it.
 
 ## Fuzzing the front end
 

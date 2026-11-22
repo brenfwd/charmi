@@ -24,6 +24,7 @@ import diagnostics.Diagnostics
 import diagnostics.Label
 import diagnostics.Text
 import driver
+import ids.ModId
 import inputs
 import lsp.documents
 import lsp.documents.LineIndex
@@ -69,6 +70,11 @@ pub const Analysis = linear struct {
     pub use_target: bool,
     /// Building the index failed with `Abort.Internal` (`analyze` returns it).
     pub index_failed: bool,
+    /// The standard library to load (`--stdlib`); empty: charmc's own (`driver.default_stdlib`).
+    pub mut stdlib: List(u8),
+    /// The modules whose `test` blocks are checked: the document's (`File`), or every module of its package
+    /// or of the standard library (`charmc rename` indexes them all from one analysis, lsp.refactor).
+    pub mut test_scope: driver.TestScope,
 
     pub fn init(alloc: mem.Allocator) Analysis {
         Analysis {
@@ -85,6 +91,8 @@ pub const Analysis = linear struct {
             settled: None,
             use_target: false,
             index_failed: false,
+            stdlib: List(u8).init(alloc),
+            test_scope: driver.TestScope.File,
         }
     }
 
@@ -103,7 +111,10 @@ pub const Analysis = linear struct {
             settled: _,
             use_target: _,
             index_failed: _,
+            stdlib,
+            test_scope: _,
         } = self
+        stdlib.deinit()
         ix.deinit()
         res.deinit()
         ds.deinit()
@@ -347,8 +358,14 @@ pub fn step(env: &Env, an: &mut Analysis, path: []u8, target: ?[]u8) Abort!void 
 }
 
 // `check`'s options for the document (`settle_static`'s settings once the project step has them).
-fn check_options(use_target: bool, settled: ?driver.Settled, target: ?[]u8) driver.Options {
+fn check_options(
+    use_target: bool,
+    settled: ?driver.Settled,
+    test_scope: driver.TestScope,
+    target: ?[]u8,
+) driver.Options {
     var o = driver.default_options()
+    o.test_scope = test_scope
     o.check_only = true
     o.tests = true
     o.all_summaries = true  // hover shows every function's summary (D-1720)
@@ -367,12 +384,18 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
     match s {
         Step.Project => {
             an.use_target = usable_target(an, target)?
+            // The search path is made here: the other steps do not read `stdlib`.
+            var std_dir = an.stdlib.clone()?
+            defer std_dir.deinit()
+            let stdlib = if std_dir.len() > 0 { Some(std_dir.as_slice()) } else { None }
             if not documents.is_unsaved_path(path) {
-                let o = check_options(an.use_target, an.settled, target)
+                var o = check_options(an.use_target, an.settled, an.test_scope, target)
+                o.stdlib = stdlib
                 an.settled = driver.settle_static(env, path, &o, &mut an.ds)?
                 if an.settled.is_none() { return stopped_front(an) }
             }
-            let o = check_options(an.use_target, an.settled, target)
+            var o = check_options(an.use_target, an.settled, an.test_scope, target)
+            o.stdlib = stdlib
             if not run_stage(env, an, "project", path, &o)? {
                 if not cached_package_d009(env, an)? { return stopped_front(an) }
                 an.skip_d009 = true
@@ -380,7 +403,7 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
             an.next = Step.Parse
         },
         Step.Parse => {
-            let o = check_options(an.use_target, an.settled, target)
+            let o = check_options(an.use_target, an.settled, an.test_scope, target)
             if not run_stage(env, an, "parse", path, &o)? {
                 // charmi0's scratch runs (D-1461): resolve and sema still give the
                 // index names and types; their diagnostics are not published.
@@ -391,7 +414,7 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
             an.next = Step.Resolve
         },
         Step.Resolve => {
-            let o = check_options(an.use_target, an.settled, target)
+            let o = check_options(an.use_target, an.settled, an.test_scope, target)
             if an.scratch {
                 if not run_scratch(env, an, "resolve", path, &o)? { return stopped_front(an) }
             } else if not run_stage(env, an, "resolve", path, &o)? {
@@ -402,7 +425,7 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
             an.next = Step.Sema
         },
         Step.Sema => {
-            let o = check_options(an.use_target, an.settled, target)
+            let o = check_options(an.use_target, an.settled, an.test_scope, target)
             stop_front(an)
             if an.scratch {
                 let _ = run_scratch(env, an, "sema", path, &o)?
@@ -426,7 +449,7 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
             build_index(an)?
         },
         Step.Lower => {
-            let o = check_options(an.use_target, an.settled, target)
+            let o = check_options(an.use_target, an.settled, an.test_scope, target)
             an.next = if run_stage(env, an, "lower", path, &o)? {
                 Step.Linearity
             } else {
@@ -438,7 +461,7 @@ fn run_step(env: &Env, an: &mut Analysis, s: Step, path: []u8, target: ?[]u8) Ab
         Step.Ranges => checker(env, an, "ranges", Step.Callgraph, path, target)?,
         Step.Callgraph => checker(env, an, "callgraph", Step.Done, path, target)?,
         Step.RangesAfterErrors => {
-            let o = check_options(an.use_target, an.settled, target)
+            let o = check_options(an.use_target, an.settled, an.test_scope, target)
             an.next = Step.Done
             driver.range_checks_after_errors(env, path, &o, &mut an.res, &mut an.ds)?
         },
@@ -456,7 +479,7 @@ fn checker(
     path: []u8,
     target: ?[]u8,
 ) Abort!void {
-    let o = check_options(an.use_target, an.settled, target)
+    let o = check_options(an.use_target, an.settled, an.test_scope, target)
     an.next = then
     let _ = run_stage(env, an, name, path, &o)?
     Ok()
@@ -496,6 +519,21 @@ fn build_index(an: &mut Analysis) Abort!void {
     mem.replace(&mut an.ix, ix).deinit()
     if r is Err(Abort.Internal) { an.index_failed = true }
     Ok()
+}
+
+/// Rebuilds `an`'s symbol index for module `mid` of its program instead of the document's: `charmc rename`
+/// indexes every module of a package from one analysis of its entry module (lsp.refactor).  `an` answers for
+/// that module from then on; false when `mid` has no module file.
+pub fn index_module(an: &mut Analysis, mid: ModId) Abort!bool {
+    let node = (an.res.scope.module(mid) ?? return Ok(false)).module
+    let file = (an.res.ast.span(node) ?? return Ok(false)).file
+    an.file = file
+    an.res.focus(file, node, mid)
+    // `build_index` builds on the index it finds: a fresh one.
+    mem.replace(&mut an.ix, Index.init(an.ds.alloc())).deinit()
+    build_index(an)?
+    if an.index_failed { return Err(Abort.Internal) }
+    Ok(true)
 }
 
 /// Analyzes `text` as the contents of `path` into `an` (made by
