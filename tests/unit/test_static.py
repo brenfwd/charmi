@@ -1053,8 +1053,9 @@ class RealLibcTests(unittest.TestCase):
 
 
 class FindLibcTests(unittest.TestCase):
-    """`staticlink.find_libc` picks the cache entry charmc's `most_vendored` picks: the LLVM-libc
-    the most vendored dependencies were built against, the newest on a tie."""
+    """Without the pinned recipe (no zig), `staticlink.find_libc` picks the cache entry charmc's `most_vendored`
+    picks among the pinned LLVM's: the LLVM-libc the most vendored dependencies were built against, the newest on
+    a tie."""
 
     OLD, NEW = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
 
@@ -1069,6 +1070,10 @@ class FindLibcTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(staticlink.LIBC_ENV, None)
+        for name, value in (("pinned_libc_name", lambda arch: ""), ("pinned_llvm_label", lambda: "24.0.0")):
+            patch = mock.patch.object(staticlink, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.mtime = 1_000_000
 
     def entry(self, name: str, files: tuple[str, ...], version: str) -> str:
@@ -1122,6 +1127,47 @@ class FindLibcTests(unittest.TestCase):
         self.entry("sqlite-1.0-x86_64-cccccccccccc", (), "built against LLVM-libc " + self.OLD)
         new = self.libc(self.NEW)
         self.assertEqual(self.staticlink.find_libc("x86_64", None), (new, ""))
+
+    def test_another_llvm_commit_is_never_picked_however_new(self):
+        sl = self.staticlink
+        old = self.libc(self.OLD)
+        self.entry("25.0.0-x86_64-" + self.NEW, sl.REQUIRED_FILES + ("lib/" + sl.builtins_name("x86_64"),),
+                   "recipe " + self.NEW)
+        self.vendored("awslc-", sl.AWSLC_REQUIRED, self.NEW)
+        self.assertEqual(sl.find_libc("x86_64", None), (old, ""))
+
+    def test_the_pinned_recipe_wins_over_the_most_vendored_entry(self):
+        from unittest import mock
+        pinned = self.libc(self.OLD)
+        self.libc(self.NEW)
+        self.vendored("awslc-", self.staticlink.AWSLC_REQUIRED, self.NEW)
+        with mock.patch.object(self.staticlink, "pinned_libc_name", lambda arch: os.path.basename(pinned)):
+            self.assertEqual(self.staticlink.find_libc("x86_64", None), (pinned, ""))
+
+    def test_a_missing_pinned_entry_names_it_and_its_build_command(self):
+        from unittest import mock
+        self.libc(self.NEW)
+        with mock.patch.object(self.staticlink, "pinned_libc_name", lambda arch: "24.0.0-x86_64-" + self.OLD):
+            got, why = self.staticlink.find_libc("x86_64", None)
+        self.assertEqual(got, "")
+        self.assertIn("`24.0.0-x86_64-" + self.OLD + "`", why)
+        self.assertIn("tools/deps.py build llvm-libc --arch x86_64", why)
+
+
+class PinnedLlvmTests(unittest.TestCase):
+    """The pinned LLVM as the tools and charmc see it."""
+
+    def test_the_label_is_the_libc_builders(self):
+        import staticlink
+        import llvm_libc_build
+        self.assertEqual(staticlink.pinned_llvm_label(), llvm_libc_build.LLVM_LABEL)
+
+    def test_charmcs_copy_of_the_label_follows_deps_toml(self):
+        """charmc/llvm_label.txt (charmc's `staticlink.LLVM_LABEL`; a package cannot embed third_party/) is
+        rewritten by tools/llvm_libc_bump.py."""
+        import staticlink
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "charmc", "llvm_label.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), staticlink.pinned_llvm_label() + "\n")
 
 
 if __name__ == "__main__":

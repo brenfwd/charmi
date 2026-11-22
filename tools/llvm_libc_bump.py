@@ -103,6 +103,10 @@ def export(work: str, base: str) -> None:
     text = deps.set_entry(text, "llvm", {"commit": base, "date": date, "version": version_of(work)})
     with open(deps.MANIFEST, "w", encoding="utf-8") as f:
         f.write(text)
+    # charmc's copy (a package cannot embed third_party/): its LLVM-libc entries are this label's.
+    with open(os.path.join(os.path.dirname(deps.MANIFEST), "..", "charmc", "llvm_label.txt"), "w",
+              encoding="utf-8") as f:
+        f.write(version_of(work) + "-" + base[:12] + "\n")
     for arch in ("x86_64", "aarch64"):
         rel = "libc/config/linux/" + arch + "/entrypoints.txt"
         upstream = git(work, "show", base + ":" + rel).stdout

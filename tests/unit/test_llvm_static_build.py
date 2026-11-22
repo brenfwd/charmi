@@ -97,9 +97,14 @@ class RecipeTests(unittest.TestCase):
 
     def test_a_static_link_is_charmcs_static_link(self) -> None:
         # the entry's archives need LLVM-libc: a host-libc link of them fails on __llvm_libc_errno
-        words = llvm_config.charmc_words(["-L/e/lib", "-lLLVMCore"], "static")
+        # and names the pinned LLVM-libc, which an older linking charmc might not pick itself
+        from unittest import mock
+        staticlink = llvm_config.tools_import("staticlink")
+        with mock.patch.object(staticlink, "find_libc", lambda arch, explicit: ("/c/libc", "")):
+            words = llvm_config.charmc_words(["-L/e/lib", "-lLLVMCore"], "static")
         tail = ["--link-arg=-L/e/lib", "--link-arg=-lLLVMCore"]
-        self.assertEqual(words, (["--static"] if sys.platform.startswith("linux") else []) + tail)
+        head = ["--static", "--llvm-libc", "/c/libc"] if sys.platform.startswith("linux") else []
+        self.assertEqual(words, head + tail)
         self.assertEqual(llvm_config.charmc_words(["-lLLVMCore"], "cc"), ["--link-arg=-lLLVMCore"])
 
     def test_probes_use_the_libcxx_make_vendored_built(self) -> None:

@@ -127,6 +127,8 @@ vendored_dirs=""
 if [ -n "$static_libc" ]; then
     libc_dir=$(python3 -I tools/llvm_config.py --libc-dir) || die "no LLVM-libc for stage 0 (make vendored)"
     stage0_libc="--dir $libc_dir --env CHARMI_LLVM_LIBC=$libc_dir"
+    # Stages 1 and HEAD link with the same pinned LLVM-libc: a cached stage 1 picks one with its own (older) rule.
+    export CHARMI_LLVM_LIBC="$libc_dir"
 fi
 # macOS: the vendored `host` entries (libSystem), as tools/vendored.py builds them.
 if [ -n "$static_libc" ] || { [ "$(uname -s)" = Darwin ] && command -v python3 > /dev/null 2>&1; }; then

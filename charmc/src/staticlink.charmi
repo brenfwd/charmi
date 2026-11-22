@@ -554,7 +554,7 @@ fn cached_entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) Alloc
 
 /// The LLVM-libc directory for `arch` into `out`, or why none: `explicit`
 /// (`--llvm-libc`, `[build] llvm-libc`), else `$CHARMI_LLVM_LIBC`, else the
-/// cache entry `most_vendored` picks.
+/// cache entry `most_vendored` picks among those of the pinned LLVM (`pinned_entries`).
 pub fn find_libc(
     env: &Env,
     arch: []u8,
@@ -584,18 +584,62 @@ pub fn find_libc(
     }
     var got = out.new_like()
     defer got.deinit()
-    cache_entries(env, arch, &mut got)?
+    pinned_entries(env, arch, &mut got)?
+    if got.len() == 0 and extract_embedded(env, arch, "")? { pinned_entries(env, arch, &mut got)? }
     if got.len() > 0 {
         most_vendored(env, arch, got.as_slice(), out)?
         return Ok(true)
     }
     got.deinit()
-    why.extend_from_slice("no complete entry for `")?
+    why.extend_from_slice("no complete LLVM-libc entry of the pinned LLVM `")?
+    why.extend_from_slice(pinned_llvm_label())?
+    why.extend_from_slice("` (third_party/deps.toml [llvm]) for `")?
     why.extend_from_slice(arch)?
     why.extend_from_slice("` in `")?
     cache_root(env, why)?
+    why.extend_from_slice(
+        "`: run `./x run -- uv run --group libcbuild python tools/deps.py build llvm-libc --arch ",
+    )?
+    why.extend_from_slice(arch)?
     why.extend_from_slice("`")?
     Ok(false)
+}
+
+/// `<version>-<commit[:12]>` of third_party/deps.toml's `[llvm]` pin, the name prefix of its LLVM-libc entries
+/// (tools/llvm_libc_build.py's `LLVM_LABEL`), and a line end.  tools/llvm_libc_bump.py rewrites the file (a
+/// package cannot embed third_party/); tests/unit/test_static.py checks it follows deps.toml.
+const LLVM_LABEL_FILE: []u8 = @embed_file("../llvm_label.txt")
+
+/// The pinned LLVM's label (`LLVM_LABEL_FILE` without its line end).
+pub fn pinned_llvm_label() []u8 {
+    cheaders.strip(LLVM_LABEL_FILE)
+}
+
+/// The complete LLVM-libc cache entries for `arch` of the LLVM this charmc pins, newest first, into `out`
+/// (words): the cache is shared by checkouts pinning other LLVM commits, and another commit's libc does not
+/// link with this one's libraries, however new it is.
+fn pinned_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    var all = out.new_like()
+    defer all.deinit()
+    cache_entries(env, arch, &mut all)?
+    keep_of_llvm(all.as_slice(), pinned_llvm_label(), arch, out)
+}
+
+/// The entry paths of `paths` (words) whose names start `<label>-<arch>-` into `out`; all of them when `label`
+/// is empty.
+fn keep_of_llvm(paths: []u8, label: []u8, arch: []u8, out: &mut List(u8)) AllocError!void {
+    var prefix = out.new_like()
+    defer prefix.deinit()
+    prefix.extend_from_slice(label)?
+    prefix.extend_from_slice("-")?
+    prefix.extend_from_slice(arch)?
+    prefix.extend_from_slice("-")?
+    for p in cheaders.words(paths) {
+        if label.len == 0 or mem.starts_with(cheaders.basename(p), prefix.as_slice()) {
+            add_word(out, p)?
+        }
+    }
+    Ok()
 }
 
 /// Of the LLVM-libc entries `libcs` (words, newest first), the one the most `VENDORED`
@@ -1998,6 +2042,32 @@ fn pie_in(
         }
     }
     Ok()
+}
+
+test "the pinned LLVM label is one line: a version, a dash and 12 commit digits" {
+    let label = pinned_llvm_label()
+    let dash = mem.last_index_of(label, b'-') ?? 0
+    testing.expect(dash > 0 and label.len == dash +% 13 and mem.index_of(label, b'\n').is_none())?
+}
+
+test "only the pinned LLVM's libc entries are candidates, however new another LLVM's is" (
+    alloc: mem.Allocator,
+) {
+    var paths = List(u8).init(alloc)
+    defer paths.deinit()
+    add_word(&mut paths, "/c/24.0.0git-bb5506696493-x86_64-37c24e349344")?
+    add_word(&mut paths, "/c/24.0.0git-c42928e0fdd9-x86_64-1673c40e37c6")?
+    add_word(&mut paths, "/c/24.0.0git-c42928e0fdd9-x86_64_v2-000000000000")?
+    var kept = List(u8).init(alloc)
+    defer kept.deinit()
+    keep_of_llvm(paths.as_slice(), "24.0.0git-c42928e0fdd9", "x86_64", &mut kept)?
+    testing.expect(cheaders.word_count(kept.as_slice()) == 1)?
+    testing.expect(
+        cheaders.word_at(kept.as_slice(), 0) == "/c/24.0.0git-c42928e0fdd9-x86_64-1673c40e37c6",
+    )?
+    kept.clear()
+    keep_of_llvm(paths.as_slice(), "", "x86_64", &mut kept)?
+    testing.expect(cheaders.word_count(kept.as_slice()) == 3)?
 }
 
 test "link flags drop libc's libraries and refuse dl" {
