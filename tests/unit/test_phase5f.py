@@ -73,6 +73,7 @@ fn kind_name(k: ErrorKind) []u8 {
         ErrorKind.WouldBlock => "WouldBlock",
         ErrorKind.EndOfStream => "EndOfStream",
         ErrorKind.Short => "Short",
+        ErrorKind.WriteZero => "WriteZero",
         ErrorKind.Interrupted => "Interrupted",
         ErrorKind.ConnectionRefused => "ConnectionRefused",
         ErrorKind.ConnectionReset => "ConnectionReset",
