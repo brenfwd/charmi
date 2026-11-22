@@ -19,6 +19,7 @@ import driver
 import fmt.plugins
 import hir
 import ids.TypeId
+import sema.run
 import std.collections.List
 import std.mem
 import types.Ty
@@ -51,18 +52,65 @@ pub fn collect(
     var name = List(u8).init(ds.alloc())
     defer name.deinit()
     for e in p.hir.exprs.as_slice() {
-        let sp = e.span
-        if sp.file != file or sp.end <= sp.start { continue }
-        name.clear()
-        if type_name(&p.ts, e.ty, &mut name)? { out.add_type(sp.start, sp.end, name.as_slice())? }
-        if &e.kind is hir.HExprKind.Call(c) and
-            c.func is hir.Callee.Fn(fid) and
-            p.hir.func(fid) is Some(f) {
-            name.clear()
-            if fn_name(ds, f, &mut name)? { out.add_callee(sp.start, sp.end, name.as_slice())? }
-        }
+        if e.span.file == file { add_facts(p, ds, &e, &mut name, out)? }
     }
     out.seal()
+}
+
+// No slot: a file `collect_files` was not asked about.
+const NO_SLOT: u32 = 0xffffffff
+
+/// `collect` of every file of `files` in one pass over the HIR: `out` gets one `Facts` per file, in the order of
+/// `files`, sealed.  (A pass per file walks every expression of the program once for each file.)
+pub fn collect_files(
+    res: &driver.Result,
+    ds: &Diagnostics,
+    files: []u32,
+    out: &mut List(plugins.Facts),
+) Abort!void {
+    let alloc = ds.alloc()
+    var slots = List(u32).init(alloc)
+    defer slots.deinit()
+    var k: u32 = 0
+    for f in files {
+        while slots.len() <= f as usize { slots.push(NO_SLOT)? }
+        if slots.get_mut(f as usize) is Some(s) { *s = k }
+        if out.try_push(plugins.Facts.init(alloc)) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+        k = k +% 1
+    }
+    if &res.sema is Some(p) {
+        var name = List(u8).init(alloc)
+        defer name.deinit()
+        for e in p.hir.exprs.as_slice() {
+            let slot = *(slots.get(e.span.file as usize) ?? &NO_SLOT)
+            if slot == NO_SLOT { continue }
+            if out.get_mut(slot as usize) is Some(facts) { add_facts(p, ds, &e, &mut name, facts)? }
+        }
+    }
+    var i: usize = 0
+    while out.get_mut(i) is Some(facts) {
+        facts.seal()?
+        i = i +% 1
+    }
+    Ok()
+}
+
+// The type of expression `e` and, for a call, its callee, into `out`.
+fn add_facts(p: &sema.run.Program, ds: &Diagnostics, e: &hir.HExpr, name: &mut List(u8), out: &mut plugins.Facts) Abort!void {
+    let sp = e.span
+    if sp.end <= sp.start { return Ok() }
+    name.clear()
+    if type_name(&p.ts, e.ty, name)? { out.add_type(sp.start, sp.end, name.as_slice())? }
+    if &e.kind is hir.HExprKind.Call(c) and
+        c.func is hir.Callee.Fn(fid) and
+        p.hir.func(fid) is Some(f) {
+        name.clear()
+        if fn_name(ds, f, name)? { out.add_callee(sp.start, sp.end, name.as_slice())? }
+    }
+    Ok()
 }
 
 // sema's names are written in full already (`util.Thing`, `util.Thing.go`),
@@ -139,34 +187,50 @@ pub fn check_package(
     let file = driver.read_source(env, path, &mut ads)? ?? return Ok(true)
     res.set_file(file)
     let _ = driver.compile_file_stages(env, path, &opts, &mut res, &mut ads)?
-    var fs = plugins.Findings.init(alloc)
-    defer fs.deinit()
+    var files = List(u32).init(alloc)
+    defer files.deinit()
     for (_, ms) in res.scope.mods {
         if ms.under_std or ms.in_dep { continue }
         let sp = res.ast.span(ms.module) ?? continue
-        var facts = plugins.Facts.init(alloc)
-        defer facts.deinit()
-        collect(&res, &ads, sp.file, &mut facts)?
+        files.push(sp.file)?
+    }
+    var all_facts = List(plugins.Facts).init(alloc)
+    let found = match collect_files(&res, &ads, files.as_slice(), &mut all_facts) {
+        Ok(_) => lint_files(&mut set, &ads, files.as_slice(), all_facts.as_slice(), ds),
+        Err(e) => Err(e),
+    }
+    let empty = for f in all_facts.drain() { f.deinit() }
+    empty.free_empty()
+    found?
+    Ok(true)
+}
+
+// The plugins' findings in each file of `files` (source ids of `ads`, with sema's `facts` in the same order) as
+// diagnostics of `ds`.
+fn lint_files(
+    set: &mut plugins.Set,
+    ads: &Diagnostics,
+    files: []u32,
+    facts: []plugins.Facts,
+    ds: &mut Diagnostics,
+) Abort!void {
+    let alloc = ds.alloc()
+    var fs = plugins.Findings.init(alloc)
+    defer fs.deinit()
+    var k: usize = 0
+    for file in files {
+        let known = facts.get(k) ?? break
+        k = k +% 1
         fs.clear()
-        let fpath = ads.file_path(sp.file)
-        let text = ads.file_text(sp.file)
+        let fpath = ads.file_path(file)
+        let text = ads.file_text(file)
         // The failures of the rules' code are `charmc fmt`'s to report: the check only lints.
         var failures = List(u8).init(alloc)
         defer failures.deinit()
-        if not plugins.findings(
-            alloc,
-            &mut set,
-            fpath,
-            text,
-            Some(&facts),
-            &mut fs,
-            &mut failures,
-        )? {
-            continue
-        }
-        if fs.items.len() > 0 { report(ds, &set, fpath, text, &fs)? }
+        if not plugins.findings(alloc, set, fpath, text, Some(known), &mut fs, &mut failures)? { continue }
+        if fs.items.len() > 0 { report(ds, set, fpath, text, &fs)? }
     }
-    Ok(true)
+    Ok()
 }
 
 // Whether some rule of `set` is a `.Lint` or a `.Forbid` (rewrites are `charmc fmt`'s).

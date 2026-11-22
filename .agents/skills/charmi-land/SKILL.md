@@ -22,7 +22,9 @@ description: >-
    decision's text written: no stub is left in `docs/decisions/unassigned/`.  Do not append to `docs/decisions.md`
    by hand.  Ticks and decision text are done BEFORE the report, not promised in it.
    `./x preflight` also runs `./x ratchet`: decision citations, phase/slice wording, files over 1,500 lines, functions
-   over 150 and `CHARMI_*` names may only fall (baseline `tools/ratchet.json`; `./x ratchet --update` lowers it).
+   over 150 and `CHARMI_*` names may only fall (baseline `tools/ratchet.json`; `./x ratchet --update` lowers it).  It runs `./x style-lint` too: a new
+   naming or readability offender in std or charmc/src fails with its rule and fix (`--fix-script -k RULE | ./x py -c`
+   fixes most); a fixed row of `tools/style-lint-baseline.tsv` is deleted with `./x style-lint --update`.
 6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The next integration train merges it with every

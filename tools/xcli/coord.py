@@ -31,6 +31,7 @@ SCRIPTS = {
     "queue": Script([*PY, os.path.join(COORD, "merge_queue.py"), "--root", ROOT], chdir_root=True),
     "preflight": Script([*PY, os.path.join(ROOT, "tools", "preflight.py")], chdir_root=True),
     "ratchet": Script([*PY, os.path.join(ROOT, "tools", "ratchet.py")], chdir_root=True),
+    "style-lint": Script([*PY, os.path.join(ROOT, "tools", "style_lint.py")], chdir_root=True),
     "lint": Script([*PY, os.path.join(ROOT, "tools", "lint.py")], chdir_root=True),
     "regen": Script([SH, os.path.join(COORD, "regen.sh")], chdir_root=True),
     "seed-step": Script([*PY, os.path.join(COORD, "seed_step.py"), "--root", ROOT], chdir_root=True),

@@ -43,6 +43,8 @@ COMMANDS = (
             needs_slice=True),
     Command("ratchet", "ratchet [--update [--force]]", "1s: counts that may only fall (decision cites, phase wording, long files/fns, CHARMI_* vars); `lint` and `preflight` run it", INNER,
             "coord"),
+    Command("style-lint", "style-lint [--update] [--fix-script [-k RULE]]", "1s: std/charmc naming and readability rules (fmt plugin tools/lint-plugin + tools/style_lint.py), temporary baseline only shrinks; `lint` and `preflight` run it", INNER,
+            "coord"),
     Command("lint", "lint [-q]", "Seconds: the fast lint tests behind cross-lane breaks (codes, check keys, corpus, flags); exit 1 on any", INNER,
             "coord"),
     Command("regen", "regen [--spec-only]", "Regenerate dump goldens, VS Code spec snapshots, and decisions", INNER,

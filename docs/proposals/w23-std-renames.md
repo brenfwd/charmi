@@ -58,7 +58,7 @@ base64, json (E1-E5, A2, A5); std-api-4 rpc, wire, db, log, metrics, cli, syntax
    Rust users expect `with_capacity`.  [rename]
 2. **`Allocator.create(T)` -> `alloc_one(T)`?** Frees `create` for "a new file" only.  Zig keeps `create`/`destroy`.
    [rename]
-3. **Socket, poller and scheduler `close` return `IoError!void`** (see "Open questions" below for the alternative).  This reverses D-3352 item 2 (and docs/std.md
+3. **Socket, poller and scheduler `close` return `IoError!void`** (see "Open questions" below for the alternative).  This reverses item 2 of the std conventions decision (close vs deinit) (and docs/std.md
    "Conventions"), which made them `void` because nothing useful can be done with the error.  The sprint target
    says "always returns its error".  [return the error; channel ends stay `void`]
 4. **`wire.Ctx.at(version)` -> `Ctx.for_version(version)`?**  `at` reads well but is neither a position nor an error
@@ -78,7 +78,7 @@ base64, json (E1-E5, A2, A5); std-api-4 rpc, wire, db, log, metrics, cli, syntax
 **Q3 in full: does `close` on a socket, poller or scheduler return `IoError!void`?**  A user decision; the rows in
 `std-renames.tsv` keep the current proposal (return the error) until it is made.  1,163 `.close()` call sites.
 
-| | Option A: `close` returns `IoError!void` (the rows) | Option B: `close` stays `void` (D-3352 item 2) |
+| | Option A: `close` returns `IoError!void` (the rows) | Option B: `close` stays `void` (the std conventions decision, item 2) |
 |---|---|---|
 | For | one rule (D2) for every release that can fail; matches Go's `Close() error` and the sprint target | the reviewer's argument: Zig (`close` is `void`) and Rust (`Drop` ignores it) drop close errors, because nothing useful can be done with one: the descriptor is gone either way, retrying `close(2)` is wrong (EINTR/EIO leave it closed on Linux) |
 | Where the real error is | `close()?` | `shutdown()?` for a socket (the peer sees it), `flush()?` / `sync()?` for a writer: the calls that can report data loss; `close` is then only the release |
@@ -92,7 +92,7 @@ listeners; D2 keeps `E!void` for file-like streams and finalizers.  Not applied:
 
 ## 4. The lint: an implementable spec
 
-Style for `std/` and `charmc/src/` is enforced by lint rules, not only described.  Two vehicles:
+Style for `std/` and `charmc/src/` is enforced by lint rules, not only described.  Implemented by lane style-lint (`./x style-lint`; decision style-lint records where it differs from this design: the rules the plugin matchers cannot say are checked by tools/style_lint.py, the baseline is tools/style-lint-baseline.tsv and the allowlist tools/style-lint-allow.tsv).  Two vehicles:
 
 * **Plugin rule** (preferred; dogfoods the tool): a `std.syntax.Rule` (std/syntax.charmi:132) in a project fmt
   plugin, run by `charmc fmt --check` and so by `./x preflight`.  Fits what is decided from one file's syntax tree:
@@ -103,10 +103,10 @@ Style for `std/` and `charmc/src/` is enforced by lint rules, not only described
   rpc 3936, cli 3795, pipe 3564, collections 4170, testing 2733, sync 2666, fiber 2254, heap 2251, net 1758, str/format
   1570) need no baseline file: splitting one lowers the count and `--update` records it.
 
-Ratchet for plugin rules: a rule's offenders today are `tools/std-names-baseline.tsv` (`rule, file, item`, generated
+Ratchet for plugin rules: a rule's offenders today are `tools/style-lint-baseline.tsv` (`rule, file, item`, generated
 from `tools/std-renames.tsv` minus its `keep` rows).  A new offender fails; a baseline row that no longer offends
 fails too (the baseline only shrinks; the lane that fixes an item deletes its row; when the last lane lands the
-file is deleted).  Permanent exceptions are `tools/std-names-allow.tsv` (`rule, item, reason`), seeded from the
+file is deleted).  Permanent exceptions are `tools/style-lint-allow.tsv` (`rule, file glob, item glob, reason`), seeded from the
 `keep` rows and: `heap/cexport.charmi:48 free` (the C `free` export), sqlite `Savepoint.release`
 (sqlite.charmi:894, a SQL verb), `mem.Allocator.destroy` (the allocator's own verb), `tls.types.release` (refcount
 pair with `retain`), and the test helper `tls.charmi:674 close` (excluded, not public API).  Tests:
@@ -136,7 +136,7 @@ Public items of `std/**/*.charmi`, excluding raw bindings (`awslc`, `awslc/ssl`,
 | N1 | plugin | no throwaway names: a binding or parameter matching `^[a-z]{1,2}[0-9]+$` (`s3`, `z5`) | baseline | yes (the main one: charmc/src) |
 | N2 | plugin | no magic indices: an integer literal used as an index or field slot (`x[3]`, `.slot(7)`) outside a `const`; name it | baseline | yes |
 | H1 | plugin | a repeated two-line pattern is not checkable; flag two functions in a file whose bodies are identical after renaming locals (copy-paste variants) | baseline | yes |
-| X1 | ratchet | decision citations (`D-1234`) and history wording (`phase 3`, `slice K`, `charmi0`) in source comments | `tools/ratchet.json` (existing counters) | yes (area `charmc/src`) |
+| X1 | ratchet | decision citations (a `D-` number) and history wording (phase and slice numbers, the Python bootstrap's name) in source comments | `tools/ratchet.json` (existing counters) | yes (area `charmc/src`) |
 
 Not mechanical, left to review: A3 (`get` vs `at` meaning), A5 (view vs copy), C2's choice of a noun, whether a
 type is "sized", whether an extracted helper is readable.  A separate lane implements the table; the plugin rules
