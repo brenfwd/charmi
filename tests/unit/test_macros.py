@@ -1,5 +1,5 @@
-"""Unit tests for phase 4f: raw brace arguments, splicing and hygiene (spec
-6.4; decisions D-180..D-189): the conversion of a raw group to `Tokens` /
+"""Unit tests for: raw brace arguments, splicing and hygiene (spec
+6.4): the conversion of a raw group to `Tokens` /
 `Ast(K)` (``macros.raw_trees``), M0001's spans, the hygiene contexts of an
 expansion (``stamp``, ``resolve.hkey``, ``std.meta.ident`` / ``gensym``),
 the spans of expanded code (``diagnostics.Span.expansion``), the `unsafe`

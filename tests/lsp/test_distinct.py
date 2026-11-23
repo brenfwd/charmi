@@ -1,5 +1,5 @@
-"""The language server and `distinct` types (phase 11k, D-1700, D-1701): hover
-on the constant names the operator set (and, phase 11l, the niche; units-2, the scale, D-3110) and a derived unit's factors (D-3022),
+"""The language server and `distinct` types: hover
+on the constant names the operator set (and,, the niche; units-2, the scale) and a derived unit's factors,
 completion offers `distinct` and the options after `distinct(.`, and the program checks clean."""
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("let n: NodeId", self.hover("n == 3"))
 
     def test_hover_on_a_derived_unit(self):
-        # Units of measure (D-3021, D-3022): the alias's hover shows the product
+        # Units of measure: the alias's hover shows the product
         # as its factors; a value of the alias type prints the alias by name.
         self.assertIn("const Speed: type = Meters/Seconds", self.hover("Speed = Meters"))
         self.assertIn("let v: Speed", self.hover("v = speed"))
@@ -80,7 +80,7 @@ class DistinctTest(unittest.TestCase):
         self.assertIn("`?EdgeId` has the size of `EdgeId` (niche)", h)
 
     def test_hover_on_a_scaled_unit(self):
-        # D-3110: the declaration with its scale, and `.to(U)` named.
+        # the declaration with its scale, and `.to(U)` named.
         h = self.hover("Millis = distinct")
         self.assertIn("const Millis = distinct(.additive, .scale = Seconds / 1000) i64", h)
         self.assertIn("a scaled unit: `x.to(U)` converts it", h)

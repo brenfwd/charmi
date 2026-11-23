@@ -1,4 +1,4 @@
-"""Workspaces (phase 12e, D-2034..D-2037) from the outside: a root charmi.toml
+"""Workspaces from the outside: a root charmi.toml
 with ``[workspace] members``, one ``charmi.lock`` and one ``target/`` at the
 root, ``-p`` / ``--workspace`` / ``--exclude``, ``charmi new`` adding a member,
 ``tree`` and ``clean`` across the members, profiles from the root, and the
@@ -134,7 +134,7 @@ class LayoutTests(WorkspaceTest):
         self.assertIn("Testing util", r.stdout)
 
     def test_test_jobs(self) -> None:
-        # D-2073: `--jobs N` runs the members' tests in parallel children; the output is the sequential
+        # `--jobs N` runs the members' tests in parallel children; the output is the sequential
         # run's, in member order, whichever finished first.
         self.make_workspace()
         seq = self.charmi("test")
@@ -157,7 +157,7 @@ class LayoutTests(WorkspaceTest):
         self.assertIn("invalid --jobs `0` (expected a whole number above 0, or `auto`)", r.stderr)
 
     def test_test_jobs_report_every_member_after_a_compile_error(self) -> None:
-        # D-2181: `test` reports every member.  A member that does not compile in the first batch used to keep
+        # `test` reports every member.  A member that does not compile in the first batch used to keep
         # the later batches from starting, and the summary then failed with an internal error.
         self.make_workspace()
         r = self.charmi("new", "--lib", "crates/zed", "--vcs", "none")
@@ -245,7 +245,7 @@ class LayoutTests(WorkspaceTest):
 
 class OutsidePathDependencyTests(WorkspaceTest):
     def test_a_path_dependency_outside_the_workspace_is_allowed_with_a_note(self) -> None:
-        # D-2038: it builds as part of its requester; the note says it is not a member.
+        # It builds as part of its requester; the note says it is not a member.
         self.make_workspace()
         outside = os.path.join(os.path.dirname(self.work), os.path.basename(self.work) + "-outside")
         self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
@@ -321,7 +321,7 @@ class MemberDirectoryTests(WorkspaceTest):
 
 @unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")
 class SymlinkedMemberTests(WorkspaceTest):
-    """WK6 (e), D-2750: the real path of a directory decides where it is.  A member that is a symlink to a package
+    """WK6 (e),: the real path of a directory decides where it is.  A member that is a symlink to a package
     outside the workspace is a member of it from the root; from inside (where the working directory is the real
     path) the package is on its own, with its own `target/`."""
 

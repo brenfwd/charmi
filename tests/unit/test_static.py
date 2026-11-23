@@ -1,5 +1,5 @@
-"""Phase 7d: static executables linked against LLVM-libc (decisions D-447 to
-D-453; spec 8.3; docs/checklists/phase7d-static-llvm-libc.md).
+"""Static executables linked against LLVM-libc (decisions D-447 to
+; spec 8.3; docs/checklists/phase7d-static-llvm-libc.md).
 
 Everything here but `RealLibcTests` runs without a built LLVM-libc: a FAKE
 libc directory (`make_fake_libc`: an `ar` archive of empty functions made with
@@ -24,9 +24,9 @@ reason without it (in CI mode, `CHARMI_CI=1`, a missing cache fails).
 * ProbeTests: tools/llvm_libc_probe.py (the symbol list from std, hand-made
   archive, `--entrypoints`), and the constants it shares with codegen.
 * StartupTests: the static start-up is the dynamic one (it maps the main
-  thread's stack itself with POSIX calls, D-458), and `errno`, the
+  thread's stack itself with POSIX calls), and `errno`, the
   `addchdir` file action and `struct stat` are what the libc's headers say
-  (D-457, D-458).
+
 * RealLibcTests: with the cache, hello, threads, fibers, sockets, spawn,
   files, epoll, deep recursion run statically on x86-64 and (qemu) AArch64
   with the dynamic build's output, and are really static executables.
@@ -116,14 +116,14 @@ def make_fake_libc(path: str, arch: str = "x86_64", extra: tuple[str, ...] = (),
     with open(os.path.join(path, "VERSION"), "w", encoding="utf-8") as f:
         f.write("fake\n")
     # LLVM-libc's errno macro, <spawn.h>'s file actions and the layouts,
-    # which the compiler reads (D-457, D-458)
+    # which the compiler reads
     for rel, text in FAKE_HEADERS.items():
         write(os.path.join(path, "include", rel), text)
     return path
 
 
 FAKE_HEADERS = {
-    # the C malloc probe (phase 7h, D-519): `free` only, so `free_sized` is not used
+    # the C malloc probe: `free` only, so `free_sized` is not used
     "stdlib.h": "#include <stddef.h>\nvoid *malloc(size_t);\nvoid free(void *);\n",
     "errno.h": "int *__llvm_libc_errno(void);\n#define errno (*__llvm_libc_errno())\n",
     "spawn.h": ("typedef struct { void *a; } posix_spawn_file_actions_t;\nint posix_spawn(void);\n"
@@ -145,7 +145,7 @@ while [ $# -gt 0 ]; do
 done
 # the output is a copy of `$FAKE_CC_COPY`, else of the hand-made static-PIE
 # image `make_fake_cc` writes beside the script (the static-PIE check of
-# phase 7f reads it, D-504)
+# phase 7f reads it)
 [ -n "$out" ] && cp "${FAKE_CC_COPY:-$(dirname "$0")/fake-cc-image}" "$out"
 exit ${FAKE_CC_STATUS:-0}
 """
@@ -313,8 +313,8 @@ class InterfaceTests(unittest.TestCase):
         self.assertIn("libc-here", r.stderr)
 
     def test_a_long_import_chain_to_openssl_checks_clean(self):
-        # nesting 1..N: std.crypto.aead (aws-lc) is available in static builds (phase 7e,
-        # D-459), however deep the importing chain is; the failure, if any, is the link's
+        # nesting 1..N: std.crypto.aead (aws-lc) is available in static builds
+        # , however deep the importing chain is; the failure, if any, is the link's
         pkg = os.path.join(self.d, "chain")
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "chain"\n\n[build]\nstatic = true\n')
         n = 60
@@ -375,7 +375,7 @@ class LinkTests(unittest.TestCase):
         lib = os.path.join(libc, "lib")
         out = os.path.join(self.d, "out-x86_64")
         self.assertEqual(args[0], "--target=x86_64-unknown-linux-llvm")
-        # a static-PIE by default (phase 7f, D-503; test_static_pie.py has the `--no-pie` command)
+        # a static-PIE by default (test_static_pie.py has the `--no-pie` command)
         self.assertEqual(args[1:5], ["-static-pie", "-nostdlib", "-nostartfiles", "-Wl,-e,__charmi_rstart"])
         self.assertNotIn("-no-pie", args)  # `-static` alone gives ET_EXEC; clang warns about -no-pie (D-455)
         self.assertEqual(args[args.index("-o") + 1], out)
@@ -383,7 +383,7 @@ class LinkTests(unittest.TestCase):
         self.assertEqual([os.path.basename(a) for a in crt], ["rstart.o", "crt1.o", "crti.o", "main.o", "crtn.o"])
         self.assertEqual(args[-1], os.path.join(lib, "crtn.o"))
         self.assertEqual(args[-2], os.path.join(lib, "libclang_rt.builtins-x86_64.a"))
-        # by path, not `-lc -lm`, which `zig cc` takes as its own libc (D-455)
+        # by path, not `-lc -lm`, which `zig cc` takes as its own libc
         self.assertEqual(args[-4:-2], [os.path.join(lib, "libc.a"), os.path.join(lib, "libm.a")])
         self.assertNotIn("-lc", args)
         self.assertIn("-L" + lib, args)
@@ -625,7 +625,7 @@ def patched_entrypoints(arch: str) -> set[str]:
                     added.add(body.split(".")[-1])
                 elif line.startswith("-"):
                     removed.add(body.split(".")[-1])
-    # a name a patch moves (out of the experimental list, D-500) is both
+    # a name a patch moves (out of the experimental list) is both
     # removed and added: the removals go first
     return (have - removed) | added
 
@@ -661,7 +661,7 @@ class ProbeTests(unittest.TestCase):
         self.assertIn("kqueue", self.lists["macos"])
         self.assertNotIn("kqueue", libc)
         self.assertNotIn("__errno_location", libc)  # errno comes from the headers (D-457)
-        # std.llvm's LLVM-C API is LLVM's, not the C library's (D-473): listed apart
+        # std.llvm's LLVM-C API is LLVM's, not the C library's: listed apart
         for n in ("LLVMContextCreate", "LLVMInitializeX86Target", "LLVMParseCommandLineOptions"):
             self.assertNotIn(n, libc)
             self.assertIn(n, self.lists["llvm"])
@@ -744,7 +744,7 @@ class StartupTests(unittest.TestCase):
             return f.read()
 
     def test_startup_maps_its_stack(self):
-        # D-458: the start-up maps the main thread's stack (a PROT_NONE
+        # The start-up maps the main thread's stack (a PROT_NONE
         # guard below it) and gives it to the thread; nothing asks the C
         # library for a thread's stack
         libc = make_fake_libc(os.path.join(self.d, "libc"))
@@ -759,18 +759,18 @@ class StartupTests(unittest.TestCase):
             self.assertNotIn("pthread_attr_setstacksize", main)
             for name in ("pthread_getattr_np", "pthread_attr_getstack", "charmi:syscall"):
                 self.assertNotIn(name, text)
-            # std.sys.macos's pthread stack calls (D-1963) are declared on every target, like its other externs,
+            # std.sys.macos's pthread stack calls are declared on every target, like its other externs,
             # but a Linux build never calls them
             for name in ("pthread_self", "pthread_get_stackaddr_np", "pthread_attr_setstacksize"):
                 self.assertNotRegex(text, r"call [^\n]*@" + name + r"\(")
-        # the static start-up first makes RELRO read-only (phase 7f, D-505): no loader does it
+        # the static start-up first makes RELRO read-only: no loader does it
         calls = re.findall(r"call \S+ (@[\w\".:]+)\(", static.split("define i32 @main(")[1].split("\n}\n")[0])
         self.assertEqual(calls[0], '@"charmi:protect_relro"')
         self.assertEqual(calls.count('@"charmi:protect_relro"'), 1)
 
 
     def test_errno_is_what_the_headers_say(self):
-        # D-457: the static build calls LLVM-libc's function, the glibc
+        # The static build calls LLVM-libc's function, the glibc
         # build glibc's, and neither name is in std
         libc = make_fake_libc(os.path.join(self.d, "libc"))
         self.src = ENV_IO  # a program that reads errno
@@ -796,7 +796,7 @@ class StartupTests(unittest.TestCase):
 
 @unittest.skipIf(clang() is None, "no clang to make a fake libc")
 class ReviewFixTests(unittest.TestCase):
-    """Regressions of the 7d review (decisions D-455)."""
+    """Regressions of the 7d review."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="charmi-static-fix-")
@@ -875,7 +875,7 @@ def llvm_libc_build():
 
 
 class PatchSeriesTests(unittest.TestCase):
-    """third_party/patches/llvm-libc (decisions D-456): the series of deps.toml [llvm-libc] is numbered, git-format
+    """third_party/patches/llvm-libc: the series of deps.toml [llvm-libc] is numbered, git-format
     and LLVM-libc only, and is in the recipe hash (the generic rules: tests/unit/test_dep_patches.py)."""
 
     def test_series_is_numbered_and_git_format(self):
@@ -937,7 +937,7 @@ REAL_PROGRAMS = (
 )
 
 
-# The `--no-pie` subset (phase 7f, D-503): 7d's non-PIE static executable.
+# The `--no-pie` subset: 7d's non-PIE static executable.
 NO_PIE_PROGRAMS = ("examples/01_hello.charmi", "examples/44_fibers.charmi", "tests/run/deep_stack_pkg")
 
 

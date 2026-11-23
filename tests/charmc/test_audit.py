@@ -1,4 +1,4 @@
-"""Tests for `charmi audit` on [build] c_sources and generate (phase 12h)."""
+"""Tests for `charmi audit` on [build] c_sources and generate."""
 
 from __future__ import annotations
 

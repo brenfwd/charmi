@@ -1,4 +1,4 @@
-"""The language server and phase 5.1c (decisions D-292..D-294): a failed
+"""The language server and: a failed
 `@satisfies` is published at the attribute's argument; a type's hover lists
 the interfaces it declares ("satisfies (declared): `Writer`"); the
 attribute's arguments are walked like any code (definition, references,

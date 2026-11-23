@@ -1,4 +1,4 @@
-// The web extension host entry (vscode.dev / github.dev; package.json "browser", D-2463): no process can be
+// The web extension host entry (vscode.dev / github.dev; package.json "browser"): no process can be
 // spawned, so the same dist/server/charmc.wasm runs through @vscode/wasm-wasi (the *WebAssembly Execution Engine*
 // extension, ms-vscode.wasm-wasi-core) and talks LSP over its stdio pipes (@vscode/wasm-wasi-lsp).  The file system
 // is mounted as D-2111 planned: the workspace folder(s) at /workspace (or /workspaces/<name>) and the bundled std at

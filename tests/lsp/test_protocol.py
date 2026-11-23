@@ -30,7 +30,7 @@ class ProtocolTest(unittest.TestCase):
     def test_initialize_advertises_implemented_capabilities(self):
         result = self.c.initialize()
         caps = result["capabilities"]
-        # `charmc lsp` (decisions D-1450).
+        # `charmc lsp`.
         self.assertEqual(result["serverInfo"]["name"], "charmc-lsp")
         self.assertEqual(result["serverInfo"]["version"], "0.1.0")
         self.assertEqual(caps["positionEncoding"], "utf-16")
@@ -46,13 +46,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("struct", legend["tokenTypes"])
         self.assertIn("linear", legend["tokenModifiers"])
         self.assertTrue(caps["semanticTokensProvider"]["full"])
-        # Formatting (phase 5.2, decisions D-313), but no on-type formatting.
+        # Formatting, but no on-type formatting.
         self.assertTrue(caps["documentFormattingProvider"])
         self.assertTrue(caps["documentRangeFormattingProvider"])
         # Nothing that is not implemented is advertised.
-        # Signature help (phase 6a), triggered by `(` and `,`.
+        # Signature help, triggered by `(` and `,`.
         self.assertEqual(caps["signatureHelpProvider"]["triggerCharacters"], ["(", ","])
-        # Code actions (phase 11aa, decisions D-1860): quick fixes and generators.
+        # Code actions: quick fixes and generators.
         self.assertEqual(caps["codeActionProvider"]["codeActionKinds"], ["quickfix", "refactor.rewrite"])
         for key in ("documentOnTypeFormattingProvider",
                     "workspaceSymbolProvider", "inlayHintProvider"):
@@ -222,7 +222,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_charmc_only_file_is_analysed_like_any_other(self):
         # A `// expect-compiler: charmc` file: the server is charmc, so the
-        # charmi0 server's information diagnostic is gone (D-1450).
+        # charmi0 server's information diagnostic is gone.
         self.c.initialize()
         uri = uri_for("only.charmi")
         diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")

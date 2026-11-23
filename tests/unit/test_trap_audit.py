@@ -1,10 +1,10 @@
-"""The trap audit (spec 5, 8.3; Phase 3 item 8; decisions D-125).
+"""The trap audit (spec 5, 8.3).
 
 Safe Charmi code cannot panic or trap, so the LLVM IR charmi0 emits must not
 either: no call to (or declaration of) ``llvm.trap``, ``llvm.debugtrap`` or
 ``llvm.ubsantrap``, and every ``unreachable`` instruction is either directly
 after a call to a never-returning function (a ``noreturn`` callee or call
-site: what codegen emits after a call returning ``never``, D-029) or in a
+site: what codegen emits after a call returning ``never``) or in a
 block no branch reaches (provably dead).  Anything else would let LLVM turn
 a reachable path into undefined behaviour.
 
@@ -13,7 +13,7 @@ files with an ``// expect-`` directive, and package directories) and every
 example (``examples/*.charmi``, ``examples/packages/*``), then audits the
 IR codegen produced and the module after LLVM's ``-O0`` and ``-O2``
 pipelines (codegen's IR does not depend on the level; only ``-Os`` and
-``-g`` change it).  Phase 5a (decisions D-217) adds the test executables:
+``-g`` change it).  Phase 5a adds the test executables:
 every ``tests/test`` program that compiles (single files and packages) and
 the ``charmc test std`` program, built in test mode (the generated runner
 ``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
@@ -89,7 +89,7 @@ def value_bound(text: str, defs: dict[str, str], seen: set[str]) -> int | None:
     """The largest value an unsigned switch condition can have, when its
     definition (``text``) shows one: ``and X, M`` and ``llvm.umin(X, M)``
     give M; a ``phi`` gives the largest bound of its incoming values (each
-    a constant or a value with a bound; phase 6f, D-374)."""
+    a constant or a value with a bound)."""
     m = MASKED.search(text)
     if m is not None:
         return int(m.group(1))
@@ -122,8 +122,8 @@ def covered_switch_default(blocks, b) -> bool:
     """True when block ``b`` is only ``unreachable`` and every branch to it
     is the default of a ``switch`` on ``and X, M`` whose cases are exactly
     0..M: LLVM's covered switch (SimplifyCFG's ``default.unreachable``),
-    provably dead, since the masked value has no other value (phase 6e,
-    decisions D-366).  Phase 6f (D-374): also a condition bounded by
+    provably dead, since the masked value has no other value
+    .: also a condition bounded by
     ``llvm.umin(X, M)``, or a ``phi`` of such values (an enum tag LLVM
     clamped to its last variant)."""
     if len(list(b.instructions)) != 1:
@@ -209,7 +209,7 @@ def audit_module(mod, text: str, where: str) -> list[str]:
 
 
 # The metadata codegen tags `std.hint.unreachable()`'s `unreachable` with
-# (phase 5.3, decisions D-326).
+#
 HINT_TAG = "!charmi.hint"
 
 

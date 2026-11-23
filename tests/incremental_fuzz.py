@@ -1,5 +1,5 @@
-"""A seeded differential fuzzer for the build cache (phase 7c, decisions
-D-440; tests/unit/test_incremental.py's ``FuzzTests``, tests/perf/incremental_fuzz.py).
+"""A seeded differential fuzzer for the build cache (tests/unit/test_incremental.py's ``FuzzTests``, tests/perf/incremental_fuzz.py)
+.
 
 A small package of six modules -- a generic, a macro, an ``@embed_file``, a
 comptime constant, a linear type and a ``test`` block -- is edited at random
@@ -239,7 +239,7 @@ def main(argv: list[str]) -> int:
     while i < len(argv):
         if argv[i] == "--only":
             # The warm compiles' CHARMI_CACHE_ONLY: `ast,check,obj` runs the front end every time, with the
-            # CIR checkers' results from `check` (D-446).
+            # CIR checkers' results from `check`.
             only = argv[i + 1]
             i += 1
         elif argv[i] == "--seeds":

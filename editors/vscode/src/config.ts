@@ -6,12 +6,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// The server is `charmi lsp` (decisions D-1458, D-2023): `charmi` (else `charmc`, the
-// same program, D-2018) on PATH, else in ~/.local/bin, else the newest build in the
+// The server is `charmi lsp`: `charmi` (else `charmc`, the
+// same program) on PATH, else in ~/.local/bin, else the newest build in the
 // charmi checkout around the workspace (`build/bin/charmi`, `build/dev/charmc`,
 // `build/charmc/<hash>/charmc`, `build/chain/head/<hash>/charmc`).
 export const DEFAULT_COMMAND = "charmi";
-/** The program's two names (D-2018): either one finds the other. */
+/** The program's two names: either one finds the other. */
 const SAME_PROGRAM: readonly string[] = ["charmi", "charmc"];
 export const DEFAULT_ARGS: readonly string[] = ["lsp"];
 export const DEFAULT_CWD = "${workspaceFolder}";
@@ -213,7 +213,7 @@ export function buildServerLaunch(settings: ServerSettings, ctx: VariableContext
   return { command, args, cwd: sub(rawCwd), env };
 }
 
-// -- the bundled wasm server (decisions D-2110, D-2111) ------------------------
+// -- the bundled wasm server ------------------------
 
 /**
  * `charmi.server.bundled`: when the bundled charmc.wasm serves instead of a
@@ -278,7 +278,7 @@ export function findBundledServer(extDir: string, node: string = process.execPat
   return { wasm, stdlib, host, node, nodeArgs: wasiNodeArgs(), version };
 }
 
-/** The bundled server as a launch: `node wasm-host.js charmc.wasm std ARGS` (D-2111). */
+/** The bundled server as a launch: `node wasm-host.js charmc.wasm std ARGS`. */
 export function bundledLaunch(bundled: BundledServer, settings: ServerSettings, ctx: VariableContext): ServerLaunch {
   const native = buildServerLaunch({ ...settings, command: bundled.node }, ctx);
   // With no workspace folder (a lone file) `${workspaceFolder}` stays unresolved;
@@ -299,7 +299,7 @@ export function isExplicitCommand(settings: ServerSettings): boolean {
 }
 
 /**
- * The language server to start (D-2110): an explicit `charmi.server.command`
+ * The language server to start: an explicit `charmi.server.command`
  * as written (never replaced: a broken explicit setting is reported); else the
  * default `charmi` from PATH / ~/.local/bin, else the newest build of the
  * charmi checkout around the workspace; else, with `charmi.server.bundled`
@@ -324,7 +324,7 @@ export function resolveServer(
   return { launch, source: "path" };
 }
 
-/** The status item's note for a bundled server (D-2110). */
+/** The status item's note for a bundled server. */
 export function bundledNote(bundled: BundledServer): string {
   return `using bundled charmi ${bundled.version} (WebAssembly, check only: the Run test and audit lenses need a native charmi); install charmi for full speed and matching diagnostics`;
 }
@@ -363,12 +363,12 @@ export function describeLaunch(launch: ServerLaunch): string {
   return `${[launch.command, ...launch.args].map(q).join(" ")}  (cwd: ${launch.cwd})`;
 }
 
-// -- running tests (phase 5a, decisions D-218) --------------------------------
+// -- running tests --------------------------------
 
 /** The default `charmi.test.command`: `charmc test`. */
 export const DEFAULT_TEST_COMMAND = "charmc test";
 
-/** The "Run bench" code lens's command (phase 12i, D-2069): `buildTestCommand` with this base. */
+/** The "Run bench" code lens's command: `buildTestCommand` with this base. */
 export const DEFAULT_BENCH_COMMAND = "charmc bench";
 
 /** A word for a POSIX shell: quoted unless it is plainly safe. */
@@ -394,7 +394,7 @@ export const DEFAULT_AUDIT_COMMAND = "charmc audit";
 
 /**
  * The command line the "N unsafe (M macro-made)" code lens types into a
- * terminal (phase 7b, decisions D-437): `charmi.audit.command` (default
+ * terminal: `charmi.audit.command` (default
  * `DEFAULT_AUDIT_COMMAND`, with its `${...}` variables expanded) followed by
  * the file.
  */
@@ -405,7 +405,7 @@ export function buildAuditCommand(setting: string | undefined, file: string, ctx
 
 /** The code lens commands that run a native charmi in a terminal (test, bench, audit). */
 export const NATIVE_LENS_COMMANDS: readonly string[] = ["charmi.runTest", "charmi.runTests", "charmi.runBench", "charmi.audit"];
-/** The command a relabelled lens runs under the bundled server: it explains, it does not run anything (D-2462). */
+/** The command a relabelled lens runs under the bundled server: it explains, it does not run anything. */
 export const NEEDS_NATIVE_COMMAND = "charmi.needsNativeCharmi";
 export const NEEDS_NATIVE_SUFFIX = " (needs a native charmi)";
 
@@ -415,7 +415,7 @@ interface LensLike {
 
 /**
  * The language server's `initializationOptions`: the target (`charmi.target`, when set) and `fmtPlugins: false` when
- * `charmi.fmtPlugins.enable` is off (the server then publishes no `charmi-fmt` diagnostics, D-3350); undefined when both
+ * `charmi.fmtPlugins.enable` is off (the server then publishes no `charmi-fmt` diagnostics); undefined when both
  * are the server's defaults.
  */
 export function initializationOptions(target: string, fmtPlugins: boolean): Record<string, unknown> | undefined {
@@ -428,7 +428,7 @@ export function initializationOptions(target: string, fmtPlugins: boolean): Reco
 /**
  * Under the bundled server (WebAssembly, check only) the Run test / Run bench / audit lenses cannot run: there is no
  * native charmc to type into a terminal.  They stay visible, say "(needs a native charmi)", and their command explains
- * instead of failing in a terminal (D-2462).  Other lenses pass through unchanged.
+ * instead of failing in a terminal.  Other lenses pass through unchanged.
  */
 export function labelBundledLenses<T extends LensLike>(lenses: readonly T[]): T[] {
   return lenses.map((l) => {

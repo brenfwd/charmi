@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ergonomics counts (phase 11a, D-1601): the `grep -E` rows of
+"""Ergonomics counts: the `grep -E` rows of
 docs/ergonomics-charmc.md appendix B and docs/ergonomics-minecraft.md's
 appendix, one named row each, over charmc/src, std and examples/minecraft
 (src and bot/src).  A row counts the lines of the `.charmi` files below a

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Moves the llvm-project commit LLVM-libc is built from (decisions D-500).
+"""Moves the llvm-project commit LLVM-libc is built from.
 
     uv run python tools/llvm_libc_bump.py [--commit SHA|main] [--work DIR] [--export]
 
@@ -23,8 +23,8 @@ checks a built LLVM-libc (``LIBC_DIR/lib/libc.a``) after a bump: the C
 functions Scudo's wrappers define must be exactly the malloc family
 std.heap.cexport exports (``C_MALLOC_FAMILY`` in tools/staticlink.py and
 charmc/src/build/driver.charmi).  A wrapper Scudo gained would be linked beside
-Charmi's allocator under ``--c-malloc=charmi`` (D-511); one it lost is an
-export nothing replaces (decisions D-2906).
+Charmi's allocator under ``--c-malloc=charmi``; one it lost is an
+export nothing replaces.
 
 When a patch does not apply, it stops in the work tree: resolve it there
 (``git am --continue``; a patch the new commit makes unnecessary is ``git am

@@ -1,4 +1,4 @@
-"""Phase 11y (decisions D-1846): `T.fields` read from another package lists
+"""`T.fields` read from another package lists
 only `pub` fields.  When that hides every field of a user's struct and the
 instance doing it then reports an error, each error gets a note saying why the
 list was empty.  An empty list alone is legal (std.collections and std.json

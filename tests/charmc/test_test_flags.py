@@ -1,4 +1,4 @@
-"""`charmi test --list` and `--fail-fast` (phase 12i unit 1, D-2072), from the outside.
+"""`charmi test --list` and `--fail-fast` (phase 12i unit 1), from the outside.
 
     uv run python -m unittest tests.charmc.test_test_flags   (CHARMC=path overrides the binary)
 """
@@ -80,7 +80,7 @@ class TestFlags(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, 'main: "a passes"\nmain: "c passes"\n\n2 tests\n'))
 
     def test_filter_by_listed_label(self) -> None:
-        # D-2072: a line `--list` prints can be pasted into `--filter ... --exact`.
+        # a line `--list` prints can be pasted into `--filter ... --exact`.
         r = self.test("--list", "--filter", 'main: "c passes"', "--exact")
         self.assertEqual((r.returncode, r.stdout), (0, 'main: "c passes"\n\n1 test\n'))
 
@@ -96,7 +96,7 @@ class TestFlags(unittest.TestCase):
         self.assertIn("test result: FAILED. 2 passed; 2 failed; 0 filtered out\n", r.stdout)
 
     def test_shuffle_with_a_fixed_seed(self) -> None:
-        # D-2073: the order depends on the seed (and the test count) only; the seed is printed.
+        # the order depends on the seed (and the test count) only; the seed is printed.
         r = self.test("--list", "--seed", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "shuffle seed: 1 (repeat the order with --seed 1)\n")

@@ -1,12 +1,12 @@
-"""The language server and user annotations (phase 11q, D-1760): the program
+"""The language server and user annotations: the program
 checks clean, the name of `@json` is a reference to its struct type (hover
 shows it, go-to-definition reaches it), names in an annotation's arguments are
 indexed, and the formatter keeps a field's annotations on its line.  Unit 2:
 completion inside `@A(` offers `A`'s fields, and after `.` the variants of the
-field's enum type.  Dotted names (`@json.field(..)`, D-1760): each part is a
+field's enum type.  Dotted names (`@json.field(..)`): each part is a
 reference (the module, then its struct type), and completion works inside
-`@json.field(` and after `@json.`.  Annotations on enum variants (D-3311): hover
-and completion as on a field.  Annotation types (D-3016): hover on
+`@json.field(` and after `@json.`.  Annotations on enum variants: hover
+and completion as on a field.  Annotation types: hover on
 `@annotation` explains the marker, and completion after `@` offers the
 module's marked structs (not its other types)."""
 

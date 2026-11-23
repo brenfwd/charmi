@@ -1,4 +1,4 @@
-"""Before/after pairs through `charmc fix` (phase 11aa item 7, D-2279): a linear struct holding a
+"""Before/after pairs through `charmc fix`: a linear struct holding a
 `Map` of linear values gets its `deinit` generated (drained) and its `defer` added in one fix, a
 value live at an early `?` return, at a `break` and in a loop body gets `defer`; the fixed file
 then passes `charmc check`."""

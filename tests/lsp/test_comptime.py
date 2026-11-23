@@ -1,4 +1,4 @@
-"""The language server and comptime (phase 4a, decisions D-135..D-143), end
+"""The language server and comptime, end
 to end: hovers show the evaluated value of every kind of constant and the
 instance a call of a function with comptime parameters resolves to,
 completion after `@` offers the builtins, comptime errors carry their frame
@@ -201,7 +201,7 @@ def dag_program(levels: int) -> str:
 
 class SharedDataTest(unittest.TestCase):
     def test_a_dag_constant_is_checked_and_hovered_quickly(self):
-        # Shared referents are walked once (decisions D-144): diagnostics are
+        # Shared referents are walked once: diagnostics are
         # published and the hover answered, with a bounded text.
         text = dag_program(40)
         c = LspClient()

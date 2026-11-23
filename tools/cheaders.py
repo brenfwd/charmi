@@ -1,4 +1,4 @@
-"""What the target's C headers say (decisions D-457, D-458; spec 8.3): the
+"""What the target's C headers say (spec 8.3): the
 function behind ``errno``, which ``posix_spawn_file_actions_addchdir`` the C
 library declares, and the layout of ``struct stat``.
 
@@ -26,7 +26,7 @@ Which headers (``preprocessor_commands``):
   compiler is configured with; when it has no headers for the target (a
   cross build: AArch64 glibc or macOS on a Linux host) ``zig cc -target``
   with zig's bundled C library headers (glibc, musl, macOS), the fallback of
-  D-457.
+  .
 
 Two more facts come from the same headers and the same commands:
 
@@ -91,7 +91,7 @@ __attribute__((used)) const unsigned long long charmi_c_layout[] = {
     sizeof(pthread_mutex_t), sizeof(pthread_cond_t),
 };
 """
-# The malloc probe (phase 7h, decisions D-519): <stdlib.h>'s declarations
+# The malloc probe: <stdlib.h>'s declarations
 # (`free_sized`, C23) and `_Alignof(max_align_t)`, compiled like the layout
 # probe.
 MALLOC_NAME = "charmi_c_malloc"
@@ -106,7 +106,7 @@ MALLOC_PROBE = """#define _GNU_SOURCE 1
 __attribute__((used)) const unsigned long long charmi_c_malloc[] = { _Alignof(max_align_t), CHARMI_FREE_SIZED_LIB };
 """
 FREE_SIZED = "free_sized"  # C23; glibc 2.43
-CACHE_VERSION = "5"  # 3: glibc targets take the _np name only (D-517); 4: the malloc fact (D-519);
+CACHE_VERSION = "5"  # 3: glibc targets take the _np name only; 4: the malloc fact;
 # 5: free_sized only from glibc 2.43 (zig declares it for older glibc targets)
 TIMEOUT = 60  # seconds for one preprocessor run
 
@@ -243,7 +243,7 @@ def malloc_of(text: str, asm: str) -> tuple[dict[str, object], str]:
 def foreign_headers(text: str, triple: str) -> str:
     """Why the preprocessed ``text`` cannot be the headers of ``triple``'s C
     library ("" when it can): a Linux target whose headers come from a
-    macOS SDK, or a macOS target whose headers are glibc's (decisions D-517)."""
+    macOS SDK, or a macOS target whose headers are glibc's."""
     _, osname, _ = parse_target(triple)
     files = headers_read(text)
     if osname == "linux":
@@ -258,7 +258,7 @@ def spawn_chdir_of_text(text: str, triple: str = "") -> tuple[str, str]:
     the standard name first, then the ``_np`` one; else ("", why).  For a
     glibc target the ``_np`` name only: glibc has never defined the
     POSIX.1-2024 one, so headers declaring only that are not glibc's
-    (decisions D-517)."""
+    """
     names = declared_functions(text)
     if "posix_spawn" not in names:
         return "", "the target's <spawn.h> does not declare `posix_spawn`"
@@ -309,7 +309,7 @@ def layout_of_asm(text: str, name: str = LAYOUT_NAME,
 
 
 # What std assumes of the layout (std/sys.charmi's `stat_raw` buffer, its
-# parking lot's bucket halves; decisions D-458).
+# parking lot's bucket halves).
 STAT_BUF_SIZE = 256
 PARK_HALF = 64
 
@@ -587,7 +587,7 @@ def c_layout(triple: str, cc: list[str], libc_dir: str = "", cache_dir: str = ""
 
 def malloc_facts(triple: str, cc: list[str], libc_dir: str = "", cache_dir: str = "") -> tuple[dict[str, object], str]:
     """The target's C allocator facts (``malloc_of``) and "", or {} and why
-    (phase 7h, decisions D-519)."""
+    """
     value, why = answer("malloc", triple, cc, libc_dir, cache_dir)
     if isinstance(value, dict) and value.get("free") in ("free", FREE_SIZED) and isinstance(
             value.get("max_align"), int):

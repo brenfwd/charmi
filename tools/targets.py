@@ -1,5 +1,5 @@
 """The build target: architecture, OS, CPU and CPU features (spec 3.6,
-8.3; phase 5.3, decisions D-324).
+8.3).
 
 The driver resolves one ``TargetInfo`` from ``--target``, ``--cpu`` and
 ``--target-features`` before resolve / sema run (``resolve_target``) and
@@ -62,7 +62,7 @@ _ARM_BASE: tuple[str, ...] = ("neon", "fp-armv8")
 
 # The features the architecture's C calling convention needs (floats and
 # vectors are passed in their registers): `--target-features -sse2` is a
-# usage error, not an LLVM failure (decisions D-329).
+# usage error, not an LLVM failure.
 ABI_BASELINE: dict[str, tuple[str, ...]] = {"x86_64": _X86_BASE, "aarch64": _ARM_BASE, "wasm32": ()}
 
 # CPU name -> its features (LLVM's CPU names; `generic` is the baseline).
@@ -94,7 +94,7 @@ class TargetInfo:
     ``+`` ones, their implications, minus the ``-`` ones); ``llvm_cpu`` /
     ``llvm_features``: what the target machine gets ("" for the generic
     CPU; ``+a,-b``); ``static``: a static executable linked against
-    LLVM-libc (``--static``, phase 7d, decisions D-447; the triple's
+    LLVM-libc (``--static``,; the triple's
     environment is ``llvm``, ``std.target.is_static()``)."""
 
     def __init__(self, triple: str, arch: str, os: str, cpu: str, features: set[str], llvm_cpu: str,
@@ -112,10 +112,10 @@ class TargetInfo:
         return name in self.features
 
 
-# The supported targets (phase 6h, decisions D-383): (arch, OS) pairs and
+# The supported targets: (arch, OS) pairs and
 # the triple each is usually spelled with.  Windows and x86-64 macOS are not
 # supported in v1.  Static executables link LLVM-libc, the only static libc
-# (phase 7d, decisions D-447): the `-llvm` environment names them; `-musl`
+# the `-llvm` environment names them; `-musl`
 # is not a target (F0204: "use `--static`").
 SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"),
                                           ("wasm32", "wasi"))
@@ -125,7 +125,7 @@ SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unkno
 # `gnu` (dynamic glibc) and, on Linux only, `llvm` (static, LLVM-libc).
 STATIC_ENV = "llvm"
 
-# The minimum macOS version of every darwin build (D-383): LLVM's triple
+# The minimum macOS version of every darwin build: LLVM's triple
 # `arm64-apple-macosx11.0.0`, the linker's `-mmacosx-version-min=11.0`.
 MACOS_MIN = "11.0"
 MACOS_MIN_MAJOR = 11
@@ -172,7 +172,7 @@ def os_name_of(part: str) -> str:
 
 def parse_triple(text: str) -> Triple:
     """Splits ``arch-vendor-os[-env]`` (also ``arch-os[-env]``); never
-    raises: unknown parts are "" (D-383)."""
+    raises: unknown parts are ""."""
     parts = text.strip().split("-")
     arch = ""
     if len(parts) > 0:
@@ -210,7 +210,7 @@ def os_of_triple(triple: str) -> str:
 
 def target_supported(triple: str) -> bool:
     """True when ``triple`` is one of the supported (arch, OS) pairs, which
-    std's OS layer (std.sys) supports (D-383; replaces D-222's Linux-only
+    std's OS layer (std.sys) supports (replaces D-222's Linux-only
     rule)."""
     t = parse_triple(triple)
     if t.env != "" and t.env != "gnu" and not (t.env == STATIC_ENV and t.os == "linux"):
@@ -250,8 +250,8 @@ def make_static(t: "TargetInfo") -> "TargetInfo | None":
 def llvm_triple(triple: str) -> str:
     """The triple LLVM gets: a macOS one becomes
     ``arm64-apple-macosx11.0.0`` (``x86_64-apple-macosx11.0.0``), whatever
-    version it named, so a build depends only on its flags (spec 8.6,
-    D-383); every other triple is passed as written."""
+    version it named, so a build depends only on its flags (spec 8.6)
+    ; every other triple is passed as written."""
     t = parse_triple(triple)
     if t.os == "macos" and t.arch != "":
         a = "arm64" if t.arch == "aarch64" else t.arch
@@ -263,7 +263,7 @@ def llvm_triple(triple: str) -> str:
 
 def host_triple_guess() -> str:
     """The host triple without loading LLVM (the language server and
-    ``check`` on Linux, D-285)."""
+    ``check`` on Linux)."""
     m = platform.machine().lower()
     arch = "x86_64"
     if m == "aarch64" or m == "arm64":

@@ -1,4 +1,4 @@
-"""`charmc fix FILE... [--dry-run]` (phase 11aa, decisions D-1860 (5)): applies every
+"""`charmc fix FILE... [--dry-run]`: applies every
 machine-applicable fix of the language server's code actions (a quick fix that is the
 only one of its diagnostic and passes the check of D-1862), one at a time, re-checking
 after each.  --dry-run prints the unified diff and leaves the file alone; a fix with a
@@ -182,7 +182,7 @@ class FixCommandTest(unittest.TestCase):
         self.assertEqual(len(amb["fixes"]), 2)
         self.assertTrue(all(fx["safety"] == "MaybeIncorrect" for fx in amb["fixes"]))
 
-    # fix19c C3, C4 (D-2551): one definition of machine-applicable; `fix` is idempotent and keeps the
+    # fix19c C3, C4: one definition of machine-applicable; `fix` is idempotent and keeps the
     # file's bytes (CRLF, tabs, BOM); the JSON fixes marked MachineApplicable are the ones `fix` applies.
 
     def write_bytes(self, data: bytes) -> None:

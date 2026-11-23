@@ -1,4 +1,4 @@
-"""Phase 11aa item 3 (lane 11aa-b): "Generate `deinit` for every linear type in this file", one
+""""Generate `deinit` for every linear type in this file", one
 action writing the release of each linear struct or enum of the document that has none; not offered
 when the single-type action (which recurses into the types a struct holds) already writes them all."""
 

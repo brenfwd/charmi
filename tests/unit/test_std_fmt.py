@@ -1,8 +1,8 @@
-"""Phase 5e: std.str's comptime-checked `fmt` (decisions D-248, D-252, D-253).
+"""Std.str's comptime-checked `fmt`.
 
 * The expansion text of `fmt("{} {}", a, b,)` (each argument evaluated
   once into a hygienic tuple `(a, b,)`), and of a call with no arguments
-  (`{}`); decisions D-293.
+  (`{}`);.
 * Every misuse is C0005 at the caller's `fmt(...)` call -- line and column
   of the call, a `fmt:` message naming the placeholder, its column and the
   argument type -- with a label at std.str's expansion.
@@ -78,7 +78,7 @@ class BoundTests(unittest.TestCase):
 
     @performance
     def test_many_calls_in_one_function(self) -> None:
-        # The checklist's bound (decisions D-253): 1,000 calls, each with its
+        # The checklist's bound: 1,000 calls, each with its
         # own format string, in one function, checked by `charmc check`
         # (a fresh process), against the same program without them; child
         # CPU time, best of three pairs, so a loaded host does not fail it.
@@ -117,7 +117,7 @@ class BoundTests(unittest.TestCase):
         # 7 s on the reference machine (about 4.5 s at idle; the headroom is
         # for ./ci.sh's parallel shards), where `base` is BASE_SECONDS when
         # it is idle; a slower or loaded host (a bigger `base`) gets the
-        # same bound relative to its speed (D-253).
+        # same bound relative to its speed.
         budget = 7.0 * max(1.0, base / BASE_SECONDS)
         self.assertLess(took, budget, "1,000 fmt calls took %.1f s to check (budget %.1f s, the program "
                         "without them %.1f s)" % (took, budget, base))

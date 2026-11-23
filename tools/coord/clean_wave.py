@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post-wave branch, WIP-ref, and worktree cleanup (`./x clean-wave`, CLAUDE.md, D-2487).
+"""Post-wave branch, WIP-ref, and worktree cleanup (`./x clean-wave`, CLAUDE.md).
 
 Implements the mandatory safety checks from `CLAUDE.md` automatically:
 1. Only selects branches whose tip is an ancestor of `--target` (default `origin/<trunk>`),

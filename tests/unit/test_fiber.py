@@ -1,4 +1,4 @@
-"""Phase 6i: std.fiber (decisions D-391..D-400).
+"""Std.fiber.
 
 * SwitchTests: each target's switch saves every callee-saved register of
   its ABI (and never x18 on AArch64) -- checked on the assembly listing
@@ -222,7 +222,7 @@ pub fn main(env: Env) !void {
 
 
     def test_closure_parameters_named_for_fibers(self):
-        # Phase 6i review #7: the C0005 for a fiber closure with parameters
+        # the C0005 for a fiber closure with parameters
         # speaks of fibers, not threads.
         prog = """\
 import std.fiber.Scheduler

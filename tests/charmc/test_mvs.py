@@ -1,4 +1,4 @@
-"""Minimal version selection over git tags (phase 12g, D-2050..D-2054) from the outside: `charmi fetch`,
+"""Minimal version selection over git tags from the outside: `charmi fetch`,
 `update`, `check` and `run` on packages whose dependencies are string-form requirements
 (`http = "file:///.../http.git@v1.0"`), the remotes being local bare repositories in a temporary directory (no
 network), a private package cache, every call under a timeout.
@@ -719,7 +719,7 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class HostPolicyTests(MvsCase):
-    """D-2172: a manifest read from a tag cannot send charmi to this machine or a private network by itself."""
+    """A manifest read from a tag cannot send charmi to this machine or a private network by itself."""
 
     def chain(self) -> str:
         self.package("lib", {"v1.0.0": {}})
@@ -848,7 +848,7 @@ class RedactionTests(MvsCase):
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class FetchSizeTests(MvsCase):
-    """D-2260: a fetch has a size limit (`CHARMI_FETCH_MAX`, MiB, default 500).  The test repository holds about 2 MiB of
+    """A fetch has a size limit (`CHARMI_FETCH_MAX`, MiB, default 500).  The test repository holds about 2 MiB of
     incompressible text; the limit of 1 MiB refuses it, the default and a raised limit take it."""
 
     def big_package(self) -> str:
@@ -879,7 +879,7 @@ class FetchSizeTests(MvsCase):
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class GitTimeoutTests(MvsCase):
-    """D-2170: a git call that never ends is killed after `CHARMI_GIT_TIMEOUT` seconds (a hang-stopper: the test's
+    """A git call that never ends is killed after `CHARMI_GIT_TIMEOUT` seconds (a hang-stopper: the test's
     fake git never returns on its own, so the only way the call ends is the limit)."""
 
     def fake_git(self, body: str) -> str:
@@ -973,7 +973,7 @@ class GitTimeoutTests(MvsCase):
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class WorkspaceSeedTests(MvsCase):
-    """D-2173: the workspace's members ask for their requirements too, so the shared lock does not depend on which
+    """The workspace's members ask for their requirements too, so the shared lock does not depend on which
     member is fetched."""
 
     def write_member(self, root: str, name: str, reqs: dict[str, str]) -> None:
@@ -1211,7 +1211,7 @@ class Phase12gFeatureTests(MvsCase):
         self.assertIn("no dependency path from root to `missingpkg`", r2.stdout)
 
     def test_tree_why_caps_the_paths_of_layered_diamonds(self) -> None:
-        # fix19c C9 (D-2556): 12 layers of diamonds have 2^12 paths to `leaf`; 20 are printed, and a
+        # fix19c C9: 12 layers of diamonds have 2^12 paths to `leaf`; 20 are printed, and a
         # package with no path is searched once.
         layers = 12
         root = os.path.join(self.work, "diamonds")

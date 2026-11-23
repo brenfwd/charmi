@@ -2,8 +2,8 @@
 //
 // The server speaks LSP over stdio. It is launched from the `charmi.server.*`
 // settings (see src/config.ts); by default `charmc lsp` (charmc on PATH, else
-// ~/.local/bin, else the newest build in the charmi checkout, D-1458), else the
-// bundled charmc.wasm under VS Code's own Node (dist/server, D-2110, D-2111).
+// ~/.local/bin, else the newest build in the charmi checkout), else the
+// bundled charmc.wasm under VS Code's own Node (dist/server).
 // `charmi.trace.server` is read by vscode-languageclient itself (the client id is "charmi").
 //
 // Lifecycle: start/stop/restart jobs run one after another (`enqueue`), but a
@@ -321,14 +321,14 @@ async function startClient(): Promise<void> {
     },
   };
   if (runningBundled !== undefined) {
-    // The Run test / audit lenses need a native charmi (D-2462).
+    // The Run test / audit lenses need a native charmi.
     clientOptions.middleware = {
       provideCodeLenses: async (doc, token, next) => {
         const lenses = await next(doc, token);
         return lenses == null ? lenses : labelBundledLenses(lenses);
       },
     };
-    // Windows: charmc under WASI sees drives as /c, /d (wasmHost.ts preopens); map file:///c%3A/... both ways (D-2461).
+    // Windows: charmc under WASI sees drives as /c, /d (wasmHost.ts preopens); map file:///c%3A/... both ways.
     if (process.platform === "win32") {
       clientOptions.uriConverters = {
         code2Protocol: (uri) => winUriToWasi(uri.toString()),
@@ -375,7 +375,7 @@ async function startClient(): Promise<void> {
     });
 }
 
-/** Once per installation: say that the bundled server is in use and why a native charmi is better (D-2110). */
+/** Once per installation: say that the bundled server is in use and why a native charmi is better. */
 async function showBundledNotice(bundled: BundledServer, mode: BundledMode): Promise<void> {
   if (globalState === undefined || globalState.get<boolean>(BUNDLED_NOTICE_KEY, false)) return;
   await globalState.update(BUNDLED_NOTICE_KEY, true);
@@ -415,12 +415,12 @@ async function stopClient(): Promise<void> {
   terminate(s.process, KILL_GRACE_MS);
 }
 
-// The terminal the test code lenses run `charmc test` in (phase 5a,
-// decisions D-218): reused while it is open.
+// The terminal the test code lenses run `charmc test` in
+// reused while it is open.
 let testTerminal: vscode.Terminal | undefined;
 
 /** `charmi.runTest` (file, name) / `charmi.runTests` (file): run `charmc test` in a terminal;
- * `charmi.runBench` (file, name): `charmc bench` (D-2069). */
+ * `charmi.runBench` (file, name): `charmc bench`. */
 function runTests(file: unknown, name?: unknown, bench = false): void {
   let path = typeof file === "string" ? file : undefined;
   if (path === undefined) {
@@ -443,7 +443,7 @@ function runTests(file: unknown, name?: unknown, bench = false): void {
   log(`running tests: ${cmd}`);
 }
 
-// The terminal of the "N unsafe" lens (phase 7b, decisions D-437).
+// The terminal of the "N unsafe" lens.
 let auditTerminal: vscode.Terminal | undefined;
 
 /** `charmi.audit` (file): run `charmc audit FILE` in a terminal. */

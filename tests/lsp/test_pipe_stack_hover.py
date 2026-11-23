@@ -1,4 +1,4 @@
-"""The language server and std.pipe (D-2280): hover on a constant bound to a `pipe.Stack(..)` lists the stack's layers
+"""The language server and std.pipe: hover on a constant bound to a `pipe.Stack(..)` lists the stack's layers
 by level, lowest first."""
 
 from __future__ import annotations

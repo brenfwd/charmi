@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Builds LLVM-libc (full-build mode) for `charmc build --static` (phase 7d,
-decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
+"""Builds LLVM-libc (full-build mode) for `charmc build --static` (docs/checklists/phase7d-static-llvm-libc.md item 1)
+.
 
     uv run python tools/llvm_libc_build.py [--arch x86_64|aarch64|all]
                                            [--jobs N] [--cache DIR] [--keep-build]
@@ -8,12 +8,12 @@ decisions D-448; docs/checklists/phase7d-static-llvm-libc.md item 1).
 
 The compiler never runs this, nor does any test without the cache: only
 `./ci.sh`'s `static` stage and a developer do.  It needs the network once (git
-fetches the pinned llvm-project main commit ``LLVM_COMMIT``, D-500), the system clang,
+fetches the pinned llvm-project main commit ``LLVM_COMMIT``), the system clang,
 zig (its lld links the start-up objects, and its bundled Linux UAPI headers
 are the kernel headers of both architectures), and cmake, ninja and PyYAML
 from the PyPI wheels pinned in pyproject.toml's `libcbuild` group (so run it
 with `uv run`; no apt, no sudo).  Two `runtimes` builds from the one source
-tree (D-455):
+tree:
 
     cmake -G Ninja -S llvm-project/runtimes -B BUILD/libc
         -DLLVM_ENABLE_RUNTIMES="libc;compiler-rt" -DLLVM_LIBC_FULL_BUILD=ON
@@ -25,7 +25,7 @@ tree (D-455):
 with no host C library header in either, from the pristine tree with the patch
 series of third_party/deps.toml ``[llvm-libc]`` ``patches`` (third_party/patches/llvm-libc/*.patch) applied
 (tools/dep_patches.py: ``git apply``, in name order, a copy at ``<cache>/src/x-patched-<hash>/``; the patches
-are in the recipe hash; D-456), and installs the result into the cache entry ``<cache>/<llvm-label>-<arch>-<recipe-hash>/``
+are in the recipe hash), and installs the result into the cache entry ``<cache>/<llvm-label>-<arch>-<recipe-hash>/``
 (the label is ``<LLVM version>-<commit prefix>``, e.g. ``24.0.0git-c42928e0fdd9``)::
 
     lib/libc.a  lib/libm.a  lib/crt1.o crti.o crtn.o
@@ -36,12 +36,12 @@ The cache is ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmc/
 llvm-libc``, else ``~/.cache/charmc/llvm-libc``.  ``--jobs`` defaults to
 ``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
 scope.  Build time, peak memory and the coverage of each architecture are
-recorded in docs/decisions.md (D-455: about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
+recorded in docs/decisions.md (about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
 97 s at -j6 on a busy host, plus 150 s to extract and patch once); ``tools/llvm_libc_probe.py --archive ENTRY``
 prints the coverage.  ``--source DIR`` builds a developer's patched tree incrementally into
 ``<cache>/<label>-<arch>-dev`` (third_party/patches/llvm-libc/README.md; ``./x deps patch llvm-libc`` opens the
 patched tree).  It is the hook of the ``[llvm-libc]`` entry: ``./x deps build llvm-libc --arch A`` runs it.  ``tools/llvm_libc_bump.py``
-moves the pinned commit (D-500).
+moves the pinned commit.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ import deps  # noqa: E402  (third_party/deps.toml)
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
 # The pinned llvm-project commit: LLVM-libc is built from LLVM's main branch
-# (tip of tree, pinned for reproducibility; D-500), not from a release.  The
+# (tip of tree, pinned for reproducibility), not from a release.  The
 # source is fetched with git by this commit id (a blobless, sparse, depth-1
 # fetch of the directories below), and the checkout is verified against it.
 # `tools/llvm_libc_bump.py` moves the pin.
@@ -82,8 +82,8 @@ SRC_DIRS = ("libc", "compiler-rt", "runtimes", "cmake", "third-party", "llvm/cma
             "llvm/lib/Testing")
 SRC_FILES = ("llvm/CMakeLists.txt", "LICENSE.TXT")
 
-# The deps.toml entry this script builds; its `patches` fill LLVM-libc's gaps (D-456;
-# third_party/patches/llvm-libc/README.md), applied in name order to the fetched tree.
+# The deps.toml entry this script builds; its `patches` fill LLVM-libc's gaps (third_party/patches/llvm-libc/README.md)
+# , applied in name order to the fetched tree.
 ENTRY = "llvm-libc"
 
 TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
@@ -91,8 +91,8 @@ TRIPLE = {"x86_64": "x86_64-linux-gnu", "aarch64": "aarch64-linux-gnu"}
 # The Linux kernel UAPI headers (`linux/`, `asm-generic/`, `asm/`) the libc
 # build includes after its own (`LIBC_KERNEL_HEADERS`).  The host's
 # linux-libc-dev only has the host architecture's `asm/`, so both
-# architectures take them from zig's bundled copy (zig is already a CI tool,
-# D-386): `<zig lib>/libc/include/any-linux-any` with `<arch dir>/asm` copied over it.  They
+# architectures take them from zig's bundled copy (zig is already a CI tool)
+# `<zig lib>/libc/include/any-linux-any` with `<arch dir>/asm` copied over it.  They
 # are also copied into the entry's `include/`, because LLVM-libc's own
 # headers (`sys/syscall.h`) include `<asm/unistd.h>` (measured 2026-11-03).
 ZIG_ASM_DIR = {"x86_64": "x86-linux-any", "aarch64": "aarch64-linux-any"}
@@ -193,7 +193,7 @@ def entry_patches(entry: str) -> list[str]:
 
 def patch_files() -> list[str]:
     """LLVM-libc's patch series (third_party/patches/llvm-libc/NNNN-*.patch), in the order they are applied
-    (D-456)."""
+    """
     return entry_patches(ENTRY)
 
 

@@ -118,7 +118,7 @@ def performance_ids(suite: unittest.TestSuite) -> list[str]:
 
 # A test over the whole corpus (every program, or every file).
 def charmc_only(path: str) -> bool:
-    """A `// expect-compiler: charmc` case (D-1366): the corpus-wide unit tests skip it, as ci.sh's fmt --check
+    """A `// expect-compiler: charmc` case: the corpus-wide unit tests skip it, as ci.sh's fmt --check
     does (tests/reject/i0102_nesting_limit.charmi nests past the seed's recursion limit)."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         return "\n// expect-compiler: charmc" in "\n" + fh.read()
@@ -130,7 +130,7 @@ performance = full_tier("performance")
 
 
 def scaled(seconds: float) -> float:
-    """A wall-clock hang timeout times CHARMI_TIMEOUT_SCALE (at least 1; D-1478): the timeouts catch hangs, not
+    """A wall-clock hang timeout times CHARMI_TIMEOUT_SCALE (at least 1): the timeouts catch hangs, not
     slowness, and two gates beside agents' builds make honest work several times slower."""
     try:
         k = float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")

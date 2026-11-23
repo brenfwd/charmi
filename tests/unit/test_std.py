@@ -1,9 +1,9 @@
-"""Rules for every file of the standard library (phase 5b, decisions D-222)
+"""Rules for every file of the standard library
 and checks of std.mem / std.heap that need the compiler as a whole:
 
 * each `unsafe { }` block and `unsafe fn` has a `// SAFETY:` comment in the
   three lines before it, or in the comment block directly above it (spec
-  7.1; checked by `charmc audit std`, phase 7b, decisions D-436);
+  7.1; checked by `charmc audit std`);
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
   `extern` declarations (and Phase 5f's std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
@@ -56,7 +56,7 @@ def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.Co
 class StdRulesTests(unittest.TestCase):
     def test_safety_comments(self):
         # Spec 7.1: std code with `unsafe` carries a `// SAFETY:` comment.  The
-        # check is `charmc audit std` (phase 7b, decisions D-436), which
+        # check is `charmc audit std`, which
         # requires SAFETY for the standard library by default: the line, the
         # three lines before it, or the comment block above; also the `unsafe`
         # a macro's `quote` writes.
@@ -67,7 +67,7 @@ class StdRulesTests(unittest.TestCase):
         self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
         self.assertEqual(r.returncode, 0)
         self.assertGreater(len(doc["sites"]), 600)
-        # 11y-u5 phase B (D-2190, D-1890): `@audited` marks in std.crypto are listed by `charmc audit std`.
+        # 11y-u5 phase B: `@audited` marks in std.crypto are listed by `charmc audit std`.
         audited = {(f["module"], f["name"]) for f in doc["ffi"] if f["kind"] == "audited"}
         want_audited = {
             ("std.crypto.ct", "eq"),
@@ -80,7 +80,7 @@ class StdRulesTests(unittest.TestCase):
 
 
     def test_sys_binds_exit_group_not_libc_exit(self):
-        # Phase 5f (D-256): std.sys declares `_exit` and never libc `exit`.
+        # std.sys declares `_exit` and never libc `exit`.
         with open(os.path.join(REPO, "std", "sys.charmi"), encoding="utf-8") as f:
             text = f.read()
         self.assertRegex(text, r"\bfn _exit\(status: i32\) never")
@@ -98,7 +98,7 @@ class StdCompileTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_f0204_for_darwin(self):
-        # Phase 6h (D-383): aarch64 macOS is supported; x86-64 macOS and
+        # aarch64 macOS is supported; x86-64 macOS and
         # Windows stay F0204 (driver-level, no span).
         obj = os.path.join(self.tmp.name, "x.o")
         r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])

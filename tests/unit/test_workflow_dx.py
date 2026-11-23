@@ -1,5 +1,5 @@
 """Unit tests for the holistic workflow & DX tooling (`./x`, `tools/preflight.py`, `tools/doctor.py`,
-`tests/charmc/golden.py` `<std>` filtering, `tools/wasm_seed.py --restamp`, and `tools/coord/*`; D-2480..D-2487).
+`tests/charmc/golden.py` `<std>` filtering, `tools/wasm_seed.py --restamp`, and `tools/coord/*`).
 
 No compiler builds and no wall-clock timing assertions.
 """
@@ -114,7 +114,7 @@ class PreflightTests(unittest.TestCase):
                 os.environ["CHARMC"] = fake_cc
                 os.environ["CHARMI_WASM_STAGE1_CACHE"] = os.path.join(cache_d, "s1")
                 os.environ["CHARMI_WASM_HEAD"] = os.path.join(cache_d, "empty-head")
-                # the seed-keyed stage 1 (D-3276) of this fake tree is the cached fake compiler
+                # the seed-keyed stage 1 of this fake tree is the cached fake compiler
                 stage1 = mock.patch.object(preflight, "find_stage1_compiler", return_value=os.path.join(s1_dir, "charmc"))
                 stage1.start()
                 self.addCleanup(stage1.stop)

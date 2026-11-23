@@ -1,5 +1,5 @@
-"""Unit tests for phase 4d: ``@embed_file`` (spec 6.1, 7.6; decisions
-D-162..D-166; docs/checklists/phase4d-embed-file.md).
+"""Unit tests for: ``@embed_file`` (spec 6.1, 7.6;
+; docs/checklists/phase4d-embed-file.md).
 
 Every program is written to a fresh temporary directory, so the file
 system cases (symbolic links, a FIFO, an unreadable file, a file over the
@@ -122,7 +122,7 @@ class FileSystemTests(EmbedCase):
 
 
 # ---------------------------------------------------------------------------
-# The package boundary (phase 4i, decisions D-206)
+# The package boundary
 
 
 class PackageBoundaryTests(EmbedCase):
@@ -171,7 +171,7 @@ class DepfileTests(EmbedCase):
                          ["app.d", "charmi.toml", "out", "src", "std"])  # no temporary file left
 
     def test_files_beside_src_are_listed_once(self):
-        # Phase 4i (decisions D-206): `data/table.txt` beside `src/` and
+        # `data/table.txt` beside `src/` and
         # `charmi.toml` embedded as data are build inputs, the manifest once.
         self.write("charmi.toml", "[package]\nname = \"app\"\n")
         self.write("data/table.txt", "a,b\n")
@@ -216,7 +216,7 @@ class DepfileTests(EmbedCase):
 
     @unittest.skipIf(sys.platform == "darwin", "APFS refuses file names that are not UTF-8")
     def test_non_utf8_path(self):
-        # Review 4d #2 (D-169): a path that is not UTF-8 is written as its
+        # Review 4d #2: a path that is not UTF-8 is written as its
         # bytes; no internal error, no temporary file left.
         d = os.path.join(os.fsencode(self.dir), b"bad\xffdir")
         os.makedirs(d)
@@ -234,7 +234,7 @@ class DepfileTests(EmbedCase):
         self.assertEqual(os.listdir(self.path("deps")), ["m.d"])
 
     def test_tab_colon_and_newline_paths(self):
-        # Review 4d #12 (D-169): a tab and a colon are escaped; a newline has
+        # Review 4d #12: a tab and a colon are escaped; a newline has
         # no Make spelling, so the depfile is refused (F0201), never wrong.
         self.write("a:b.txt", "1")
         self.write("tab\tx.txt", "22")
@@ -269,7 +269,7 @@ class DepfileTests(EmbedCase):
 
 
 # ---------------------------------------------------------------------------
-# Messages (review 4d, D-169)
+# Messages (review 4d)
 
 
 # ---------------------------------------------------------------------------

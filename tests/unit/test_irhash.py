@@ -1,4 +1,4 @@
-"""tools/irhash.py: the IR-hash oracle's decisions (decisions D-1479); no compiles."""
+"""tools/irhash.py: the IR-hash oracle's decisions; no compiles."""
 
 from __future__ import annotations
 

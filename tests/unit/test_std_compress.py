@@ -1,5 +1,5 @@
-"""Phase 6e: std.compress against Python's ``zlib`` and ``gzip`` (decisions
-D-361..D-366).
+"""Std.compress against Python's ``zlib`` and ``gzip``
+.
 
 One harness program (``HARNESS``, built once per module at ``-O2`` with
 ``--leak-check``) reads a file of records ``tag:u8 len:u32le bytes`` (tag 0
@@ -432,7 +432,7 @@ class Source(unittest.TestCase):
 
     def test_umbrella_module_tests_by_path(self) -> None:
         # std/compress.charmi's `test ".." (alloc: Allocator)` checked by path:
-        # std.mem and std.heap are found by file (D-366)
+        # std.mem and std.heap are found by file
         r = subprocess.run([*compiler.command(), "test", os.path.join("std", "compress.charmi")], cwd=ROOT,
                            capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

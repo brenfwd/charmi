@@ -1,4 +1,4 @@
-"""Item-5 refactor (phase 11aa, D-1866): `mem.eql(u8, a, b)` becomes `a == b` (11h), `not mem.eql(..)`
+"""Item-5 refactor: `mem.eql(u8, a, b)` becomes `a == b` (11h), `not mem.eql(..)`
 becomes `a != b`; only where the operands and the surroundings need no parentheses."""
 
 from __future__ import annotations

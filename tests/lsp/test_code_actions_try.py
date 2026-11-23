@@ -1,4 +1,4 @@
-"""Item-5 refactor (phase 11aa, D-2278): `match r { Ok(v) => v, Err(e) => return Err(.V(e)) }` becomes `r?`
+"""Item-5 refactor: `match r { Ok(v) => v, Err(e) => return Err(.V(e)) }` becomes `r?`
 where `V` is a `@from` variant (11f); not for an unmarked variant (`?` would not lift it)."""
 
 from __future__ import annotations

@@ -1,16 +1,16 @@
-"""Phase 6h: the supported targets, checked on this host (decisions
-D-383..D-388).
+"""The supported targets, checked on this host
+.
 
 The supported targets are x86-64 and aarch64 Linux and aarch64 macOS
 (`targets.SUPPORTED`).  Everything here runs on one x86-64 Linux machine:
 LLVM (llvmlite) emits every target, `zig cc -target ...` links them (and
 ships the glibc and macOS SDK headers the probes compile against), and
-an aarch64 Linux executable built with `--static` (LLVM-libc, phase 7d,
-decisions D-453; there is no musl target and no aarch64 glibc sysroot here)
+an aarch64 Linux executable built with `--static` (LLVM-libc,
+; there is no musl target and no aarch64 glibc sysroot here)
 runs under qemu-user (binfmt_misc or `qemu-aarch64`) once `tools/llvm_libc_build.py`
 has filled the cache.  A test whose tool is missing is skipped with a printed
 reason.  Nothing here runs macOS code: that needs a Mac
-(`tools/target_smoke.sh`, D-386).
+(`tools/target_smoke.sh`).
 
 * TripleTests: the triple parser (3- and 4-part triples, unknown vendors,
   garbage) never raises; the LLVM triple of a darwin target is
@@ -272,15 +272,15 @@ class TripleTests(unittest.TestCase):
                 self.assertNotIn("-->", r.stderr)  # driver-level: no span
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
-            # An unknown name: one F0203 at the driver level (fix19c C5, D-2552).
+            # An unknown name: one F0203 at the driver level (fix19c C5).
             r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
-            self.assertEqual(r.returncode, 2, r.stderr)  # a usage error (D-324)
+            self.assertEqual(r.returncode, 2, r.stderr)  # a usage error
             self.assertIn("error[F0203]: unknown target triple `garbage`", r.stderr)
             self.assertNotIn("-->", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
     def test_unknown_target_names_the_nearest_spelling(self):
-        # fix19c C5 (phase12j item 12, D-2552): the help names the nearest known target and lists them all.
+        # fix19c C5 (phase12j item 12): the help names the nearest known target and lists them all.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -396,11 +396,11 @@ class IrTests(unittest.TestCase):
                 self.assertTrue({"fstat", "nanosleep", "fcntl", "mmap", "pthread_attr_setstack"} <= calls, calls)
                 flags = (1 | 512 | 1024, 16777216)  # O_WRONLY | O_CREAT | O_TRUNC, O_CLOEXEC
             else:
-                self.assertIn("__llvm_libc_errno", calls)  # static: LLVM-libc's errno (D-457)
+                self.assertIn("__llvm_libc_errno", calls)  # static: LLVM-libc's errno
                 for name in ("__error", "__errno_location", "statx", "nanosleep", "syscall", "pthread_getattr_np",
                              "pthread_get_stackaddr_np"):
                     self.assertNotIn(name, calls, t)
-                # POSIX stat / fstat and the start-up's own stack (D-458)
+                # POSIX stat / fstat and the start-up's own stack
                 self.assertTrue({"fstat", "clock_nanosleep", "fsync", "mmap", "pthread_attr_setstack"} <= calls, calls)
                 flags = (1 | 64 | 512, 524288)
             opens = re.findall(r"call i32 \(ptr, i32, \.\.\.\) @open\(ptr [^,]+, i32 (\d+|%[\w.]+)", text)
@@ -431,7 +431,7 @@ class IrTests(unittest.TestCase):
 
     def test_large_hfa_slot(self):
         # An AArch64 HFA of four f64 (32 bytes) crosses in d0..d3 through a
-        # 32-byte scratch slot (a 16-byte one lost f2 / f3; D-386).
+        # 32-byte scratch slot (a 16-byte one lost f2 / f3).
         prog = ("const E4 = @repr(c) struct { a: f64, b: f64, c: f64, d: f64 }\n"
                 "extern \"c\" { fn echo(x: E4) E4 }\n"
                 "pub fn main() void {\n"
@@ -457,7 +457,7 @@ class IrTests(unittest.TestCase):
                 self.assertEqual(text.count("alloca [32 x i8]"), 2)
 
     def test_macos_spawn_inherits_and_accept_blocks(self):
-        # D-458: no target spawns with POSIX_SPAWN_CLOEXEC_DEFAULT or names
+        # no target spawns with POSIX_SPAWN_CLOEXEC_DEFAULT or names
         # `posix_spawn_file_actions_addinherit_np` (every descriptor std
         # makes is close-on-exec; macOS makes its two-call ones and spawns
         # under the descriptor lock); BSD `accept` copies the listener's
@@ -479,7 +479,7 @@ class IrTests(unittest.TestCase):
                     self.assertNotIn(b"addinherit_np", data, t)
                     if name == "process_inherit_stdio":
                         # the spawn's flags are POSIX_SPAWN_SETSIGDEF (4), plus POSIX_SPAWN_SETPGROUP (2) only
-                        # for a `Command.new_group` child (D-2176): a constant 4, or 4 or 6 chosen at run time
+                        # for a `Command.new_group` child: a constant 4, or 4 or 6 chosen at run time
                         self.assertRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?(4|%[\w.]+)\)")
                         self.assertNotRegex(text, r"@posix_spawnattr_setflags\(ptr [^,]+, i16 (signext |zeroext )?(?!4\b|6\b)\d+\)")
                         m = re.search(r'^define [^\n]*std\.sys\.spawnp_locked"\(.*?^}', text, re.M | re.S)
@@ -620,8 +620,8 @@ SPECIAL = {
     },
 }
 # Not C facts: std's own limits (`STAT_BUF_SIZE`: the buffer `struct stat`
-# must fit, which the compiler checks, D-458) and orderings; <sys/ulock.h> is private (not
-# in the SDK), so its three values are taken from it as published (D-384).
+# must fit, which the compiler checks) and orderings; <sys/ulock.h> is private (not
+# in the SDK), so its three values are taken from it as published.
 NOT_C = {"PATH_MAX", "STAT_BUF_SIZE", "RELAXED", "ACQUIRE", "RELEASE", "SEQ_CST", "UL_COMPARE_AND_WAIT", "ULF_WAKE_ALL",
          "ULF_NO_ERRNO"}
 HEADERS = {
@@ -703,7 +703,7 @@ class ProbeTests(unittest.TestCase):
 
     # SO_RCVTIMEO_OLD / _NEW and SO_SNDTIMEO_OLD / _NEW of <asm-generic/socket.h>:
     # glibc's 64-bit headers name the old numbers, LLVM-libc's the new ones;
-    # the kernel treats them alike where `time_t` is 64 bits (D-500).
+    # the kernel treats them alike where `time_t` is 64 bits.
     TIME64_ALIAS = {"SO_RCVTIMEO": 66, "SO_SNDTIMEO": 67}
 
 
@@ -742,7 +742,7 @@ class ProbeTests(unittest.TestCase):
     TIME64_ALIAS = {"SO_RCVTIMEO": 66, "SO_SNDTIMEO": 67}
 
     def test_sys_constants_match_llvm_libc_headers(self):
-        # Phase 7d (decisions D-453): the same constants and layouts, against the
+        # the same constants and layouts, against the
         # headers of an LLVM-libc install (`<install>/include`, compiled with
         # `clang --target=ARCH-unknown-linux-llvm -nostdinc -isystem`).  A macro
         # LLVM-libc does not define is skipped (`#ifdef`), a layout std relies on
@@ -768,7 +768,7 @@ class ProbeTests(unittest.TestCase):
                 expr = SPECIAL["linux"].get(name) or SPECIAL["any"].get(name)
                 cname = C_NAME.get(name, name)
                 if name in self.TIME64_ALIAS:
-                    # LLVM-libc (main, D-500) names the kernel's 64-bit-time
+                    # LLVM-libc (main) names the kernel's 64-bit-time
                     # option; on these 64-bit targets it is the same option as
                     # std's (both take a 64-bit `struct timeval`)
                     alt = self.TIME64_ALIAS[name]
@@ -789,7 +789,7 @@ class ProbeTests(unittest.TestCase):
             # those are the kernel's ABI, checked against the kernel headers
             # of the install (<linux/in.h>, <linux/in6.h>, <linux/stat.h>) in
             # a file of their own, as the two sets of headers do not mix.
-            # `struct addrinfo` is the patched LLVM-libc's (<netdb.h>, D-456).
+            # `struct addrinfo` is the patched LLVM-libc's (<netdb.h>).
             kernel_lines = [ln for ln in lines if "sockaddr_in" in ln or "statx" in ln]
             libc_lines = [ln for ln in lines if ln not in kernel_lines]
             self.assertTrue(any("addrinfo" in ln for ln in libc_lines))
@@ -944,8 +944,8 @@ class InteractionTests(unittest.TestCase):
 # -- the run-test corpus, cross-linked (and run under qemu) -------------------------
 
 # Programs that are about one architecture on purpose.
-# (architecture, OS) of each cross triple, as `// run-hosts:` names them (D-518): a program
-# whose annotation excludes the triple is not built for it (simd_abi: `x86_64`, D-329).
+# (architecture, OS) of each cross triple, as `// run-hosts:` names them: a program
+# whose annotation excludes the triple is not built for it (simd_abi: `x86_64`).
 TRIPLE_HOSTS = {
     "aarch64-unknown-linux-llvm": ("aarch64", "linux"),
     "aarch64-apple-darwin": ("aarch64", "macos"),
@@ -983,7 +983,7 @@ def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
     process of its own, so memory is returned after each program), forked
     from this worker's compile server when ``os.fork`` exists: (exit status,
     stdout + stderr)."""
-    # charmc is the compiler (D-1374): one process per program
+    # charmc is the compiler: one process per program
     env = dict(os.environ)
     env["CC"] = cc
     try:
@@ -1021,7 +1021,7 @@ def cross_one_timed(
         inc: list[str] = []
         if triple.endswith("-llvm"):
             # a static build's C sources see LLVM-libc's headers (the `-none`
-            # target of zig cc has none of its own; D-455)
+            # target of zig cc has none of its own)
             import staticlink
             libc = staticlink.find_libc(triple.split("-")[0], None)[0]
             inc = ["-isystem", os.path.join(libc, "include")]
@@ -1094,7 +1094,7 @@ class CorpusTests(unittest.TestCase):
 
 
 def oracle_filter(items: list[tuple[str, str, str, bool]]) -> list[tuple[str, str, str, bool]]:
-    """``items`` without those the IR-hash oracle (tools/irhash.py, D-1479) skips: with
+    """``items`` without those the IR-hash oracle (tools/irhash.py) skips: with
     ``CHARMI_IRHASH_MASTER`` (a master run's published keys and results) and ``CHARMI_IRHASH_KEYS`` (this
     tree's keys, which ./ci.sh --affected computes beside the stages), the items master passed whose program
     has the same key here."""
@@ -1125,7 +1125,7 @@ def cross_results(items: list[tuple[str, str, str, bool]]):
 
     def one(item: tuple[str, str, str, bool]) -> tuple[str, str]:
         # ./ci.sh's job server (tests/jobserver.py), at the same priority as the test shards: the cross
-        # stage was the full tier's tail when it took only the tokens nobody waited for (D-1479)
+        # stage was the full tier's tail when it took only the tokens nobody waited for
         with jobserver.token():
             return cross_one(item)
 

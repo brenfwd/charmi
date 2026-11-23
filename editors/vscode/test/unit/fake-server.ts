@@ -4,7 +4,7 @@
 // (or, with $FAKE_LSP_CRASH_ON_OPEN set, exits with status 1 instead);
 // advertises document formatting, logs `client-formatting yes|no` (whether
 // the client advertised it) and answers `textDocument/formatting` with one
-// edit replacing line 0 by `formatted\n` (phase 5.2). With
+// edit replacing line 0 by `formatted\n`. With
 // $FAKE_LSP_HANG set it never answers anything (a server stuck in startup),
 // and logs `pid <n>` when it starts.
 import * as fs from "node:fs";

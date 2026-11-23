@@ -1,9 +1,9 @@
 #!/bin/sh
-# ci.sh's charmc stages (phase 8b, decisions D-487):
+# ci.sh's charmc stages:
 #
 #   tools/ci_charmc.sh build            the `charmc-build` stage: HEAD's charmc
-#                                       from the wasm route (D-1951,
-#                                       tests/charmc/wasm_build.py)
+#                                       from the wasm route (
+# tests/charmc/wasm_build.py)
 #   tools/ci_charmc.sh check RCFILE     the `charmc` stage: waits for the
 #                                       build stage's exit status in RCFILE
 #
@@ -14,7 +14,7 @@
 # the stage fails if any step fails.
 set -eu
 cd "$(dirname "$0")/.." || exit 2
-# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
+# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
 
 case "${1:-}" in
@@ -48,10 +48,10 @@ check)
         echo "== charmc: $(($(date +%s) - t0)) s"
     }
     charmc=$(uv run python tests/compiler.py)
-    # charmc's own test blocks, -O0, with the LLVM link words charmc-build uses (std.llvm, phase 8w)
+    # charmc's own test blocks, -O0, with the LLVM link words charmc-build uses (std.llvm)
     # (with 2 of ./ci.sh's job tokens while it runs: one compile of about 2.8 GB, the memory of two or three jobs,
-    # beside the other stages, D-1479; tests/jobserver.py does nothing without the job server)
-    # (the 900 s hang timeout scaled by CHARMI_TIMEOUT_SCALE, D-1478: beside the other stages on a busy host it
+    # beside the other stages,; tests/jobserver.py does nothing without the job server)
+    # (the 900 s hang timeout scaled by CHARMI_TIMEOUT_SCALE,: beside the other stages on a busy host it
     # took 883 s, measured 2026-11-11)
     step python3 -I tests/jobserver.py 2 timeout "$(scaled 900)" "$charmc" test \
         --leak-check charmc $(uv run python tools/llvm_config.py --link static)
@@ -61,14 +61,14 @@ check)
     # the readable token / AST / module / CIR dumps of about 40 chosen cases against tests/charmc/goldens/dumps/
     step uv run python tests/charmc/golden.py
     [ -n "${CHARMI_CHARMC_FULL_TIER:-}" ] || step uv run python examples/check.py
-    # charmc's tools (audit, fmt, bindgen, ...) against their goldens (D-1400, D-1418)
+    # charmc's tools (audit, fmt, bindgen, ...) against their goldens
     step uv run python tests/charmc/tooling.py
-    # the build cache's command-line contract (spec 8.7, phase 12a): hits, misses, replayed errors, --no-cache,
+    # the build cache's command-line contract (spec 8.7): hits, misses, replayed errors, --no-cache,
     # corrupt entries, eviction, `charmc cache` (a charmc that stores no entry fails here instead of skipping)
     step env CHARMI_BUILDCACHE_REQUIRED=1 uv run python -m unittest tests.charmc.test_buildcache
-    # the `charmi` command (phase 12c): new / init, help, --version, target/, edition, in temporary directories
+    # the `charmi` command: new / init, help, --version, target/, edition, in temporary directories
     step uv run python -m unittest tests.charmc.test_charmi_cmd
-    # `charmi doc` and doc examples (phase 12k): the site, escaping, links, search, `charmi test` running examples
+    # `charmi doc` and doc examples: the site, escaping, links, search, `charmi test` running examples
     step uv run python -m unittest tests.charmc.test_charmi_doc
     exit $status
     ;;

@@ -1,5 +1,5 @@
 #!/bin/sh
-# The soak test (spec 11 Phase 6.1 item 8; decisions D-422), run by hand:
+# The soak test (spec 11.1 item 8), run by hand:
 # the server and 50 bots for an hour, both built at -O2 with --leak-check.
 #
 #   examples/minecraft/scripts/soak.sh            # 50 bots, 3600 s

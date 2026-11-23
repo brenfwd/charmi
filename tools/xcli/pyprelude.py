@@ -1,4 +1,4 @@
-"""The prelude of `./x py` (D-3180): the functions a script runs with, over one transaction.
+"""The prelude of `./x py`: the functions a script runs with, over one transaction.
 
 A script's writes are staged in memory (`Session.staged`); reads, search and language-server helpers see the staged
 text; `py.py` writes the files only when the script ends without an exception.  Every edit helper raises `EditError`

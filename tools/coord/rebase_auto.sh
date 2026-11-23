@@ -136,7 +136,7 @@ else
 fi
 
 # Restamp bootstrap/charmc.wasm.txt if this branch refreshed the wasm seed on an in-branch Phase A commit whose
-# rebased SHA moved while its `tree` hash stayed identical (D-2486).
+# rebased SHA moved while its `tree` hash stayed identical.
 if git diff --name-only "$target_sha" HEAD | grep -qx bootstrap/charmc.wasm.txt && [ -f tools/wasm_seed.py ]; then
     mc=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
     if [ -n "$mc" ] && ! git merge-base --is-ancestor "$mc" HEAD 2>/dev/null; then

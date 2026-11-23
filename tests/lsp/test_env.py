@@ -1,4 +1,4 @@
-"""The language server and phase 5f's `Env` (decisions D-255, D-262), end
+"""The language server and phase 5f's `Env`, end
 to end over JSON-RPC: `pub fn main(env: Env) !void` and the test forms
 `test "x" (env: Env)` / `test "y" (alloc: Allocator)` report no error; hover
 on `Env` shows std.env's linear `Env` with its doc comment; definition jumps
@@ -143,7 +143,7 @@ class StdModuleHoverTest(unittest.TestCase):
             self.assertEqual(c.open(uri, text), [])
             line, ch = find(text, "io.stdout_of(&self.stdout_tok)", 0, 3)
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))
-            # std/env.charmi is module std.env, its imports std.* (D-1961)
+            # std/env.charmi is module std.env, its imports std.*
             self.assertIn("fn stdout_of(t: &std.io.StdioToken) std.io.Stdout", h)
             line, ch = find(text, "pub fn stdout(self", 0, 8)
             h = hover_text(c.request("textDocument/hover", c.pos(uri, line, ch)))

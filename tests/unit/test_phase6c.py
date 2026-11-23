@@ -1,4 +1,4 @@
-"""Phase 6c: std.net and std.event (decisions D-343..D-348).
+"""Std.net and std.event.
 
 * StressTests: tests/run/net_stress.charmi (1,000 serial loopback
   connections, a `Poller` with 200 registered connections, no descriptor
@@ -10,7 +10,7 @@
   private backend functions and the socket flags behind std.sys's per-OS
   functions (the D-348 seam).
 * A `main(env: Env)` program that never imports std.net or std.event does
-  not load them (std.env imports only std.netcap, D-349): checked with a
+  not load them (std.env imports only std.netcap): checked with a
   copy of std whose net and event modules do not parse.
 """
 
@@ -85,7 +85,7 @@ class CompileTests(unittest.TestCase):
         self.assertEqual(r.stderr.count("error["), 1)
 
     def test_f0204_for_unsupported_targets(self):
-        # Phase 6h (D-383): aarch64 macOS builds std.net (kqueue); x86-64
+        # Aarch64 macOS builds std.net (kqueue); x86-64
         # macOS and Windows stay F0204.
         src = self.write("netprog.charmi", "import std.net\npub fn main(env: Env) void { env.finish() }\n")
         obj = os.path.join(self.tmp.name, "x.o")
@@ -111,7 +111,7 @@ class CompileTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
 
     def test_os_facts_behind_the_seam(self):
-        # D-348: 6h swaps the backend without touching a `pub` signature.
+        # 6h swaps the backend without touching a `pub` signature.
         def functions_using(path: str, pattern: str) -> set[str]:
             names: set[str] = set()
             current = ""

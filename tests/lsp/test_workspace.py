@@ -1,4 +1,4 @@
-"""The language server across the members of a workspace (phase 12e item 12, D-2034): a document of a member
+"""The language server across the members of a workspace: a document of a member
 finds its package through the workspace root, hover and go-to-definition follow a path dependency on another
 member into that member's source, and a document of the library member is checked in its own package.
 

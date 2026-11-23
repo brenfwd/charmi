@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The IR-hash oracle of `./ci.sh --affected` (decisions D-1479, D-2484): which cross and static work can be skipped
+"""The IR-hash oracle of `./ci.sh --affected`: which cross and static work can be skipped
 because the compiler emits the same program and depends on the same transitive std/user sources as master did when
 master's post-push run passed it.
 
@@ -10,7 +10,7 @@ master's post-push run passed it.
     tools/irhash.py static-verdict --master FILE --keys FILE
                                                         exit 0 (and why) when the static stage can be skipped
 
-A program's KEY (v2, D-2484) is the sha256 of:
+A program's KEY (v2) is the sha256 of:
   1. The global SALT (TARGET_SENSITIVE compiler files, test harness/tools, toolchain — NOT all of `std/**`!),
   2. Its own source text and any `// c-source:` files,
   3. Every transitive `.charmi` / embedded / C dependency reported by `charmc build --emit-deps=` (including the
@@ -48,7 +48,7 @@ TARGET_SENSITIVE = (
     "charmc/src/backend/codegen.charmi", "charmc/src/backend/llvmir.charmi", "charmc/src/sema/ct/**", "charmc/src/sema/declare_fns.charmi",
     "charmc/src/sema/signatures.charmi", "charmc/src/sema/intrinsics.charmi", "charmc/src/sema/reflect_body.charmi",
 )
-# Cross global salt excludes `std/**` (per-target `--emit-deps` closure hashes `std` per program instead, D-2484).
+# Cross global salt excludes `std/**` (per-target `--emit-deps` closure hashes `std` per program instead).
 SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh")
 # Static stage runs `charmc test std --static`, so `std/**` stays in `STATIC_SALT_GLOBS`.
 STATIC_SALT_GLOBS = SALT_GLOBS + (

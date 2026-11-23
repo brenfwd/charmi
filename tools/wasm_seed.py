@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds the wasm seed, bootstrap/charmc.wasm.gz (a build output, not in git), and its manifest
-bootstrap/charmc.wasm.txt (docs/bootstrap.md "The wasm seed"; decisions D-1949).  The seed the bootstrap
+bootstrap/charmc.wasm.txt (docs/bootstrap.md "The wasm seed").  The seed the bootstrap
 uses is a release asset, the `seed` entry of third_party/deps.toml (``fetched_seed()``; `./x seed-step`
 uploads a new one and bumps the entry).
 
@@ -32,7 +32,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = os.path.join(ROOT, "bootstrap", "charmc.wasm.gz")
 MANIFEST = os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")
-# 448 MiB of stack: the measured P0202 bound is 298 MiB (D-3294; tests/unit/test_wasm.py's STACK_BUDGET
+# 448 MiB of stack: the measured P0202 bound is 298 MiB (tests/unit/test_wasm.py's STACK_BUDGET
 # is 310M) plus 138 MiB of headroom.  The rest of the 4 GiB address space (the runner's max-memory-size)
 # is heap: compiling charmc takes about 2.4 GiB, so 3.5 GiB is enough.
 FLAGS = ["build", "src/main_wasm.charmi", "--target", "wasm32-wasi", "-O2", "--main-stack", "448M",
@@ -114,7 +114,7 @@ def manifest_commit() -> str:
 
 def restamp(commit_ref: str = "HEAD", root: str = ROOT, manifest_path: str = "") -> int:
     """Re-stamp `commit <sha>` (and `tree <hash>` if missing) in bootstrap/charmc.wasm.txt after a rebase when
-    the charmc/ + std/ source tree matches the seed's tree hash (D-2486)."""
+    the charmc/ + std/ source tree matches the seed's tree hash."""
     r_dirty = subprocess.run(["git", "status", "--porcelain", "--", "charmc", "std"], cwd=root,
                              capture_output=True, text=True, check=True)
     if r_dirty.stdout.strip() != "":

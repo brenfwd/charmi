@@ -1,4 +1,4 @@
-"""Compile speed guards (decisions D-1870, D-1871): ``charmc check`` of a
+"""Compile speed guards: ``charmc check`` of a
 generated program must not grow quadratically with the number of comptime
 names, nor with the number of instances of one generic function.
 
@@ -31,7 +31,7 @@ from tests.procs import performance  # noqa: E402
 N_FNS = 1000
 BUDGET = 5.0
 
-# Instances of one generic function with three comptime parameters (D-1871):
+# Instances of one generic function with three comptime parameters:
 # before it every instance scanned every instance's comptime binds
 # (`sema.templates.comptime_binds` and five more readers of `inst_binds`)
 # and `lower.check_link_names` compared every pair of link names, so 8,000

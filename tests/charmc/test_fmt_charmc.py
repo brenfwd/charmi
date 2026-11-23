@@ -1,5 +1,5 @@
-"""``charmc fmt`` against plain goldens (the tooling port of charmi0/fmt;
-decisions D-1410..D-1429).  No charmi0 is run:
+"""``charmc fmt`` against plain goldens (the tooling port of charmi0/fmt)
+No charmi0 is run:
 
 * tests/fmt/<name>.in formats to <name>.charmi (a fixed point);
 * tests/charmc/goldens/fmt/cases.jsonl: every input test_fmt.py,

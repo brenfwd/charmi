@@ -1,4 +1,4 @@
-"""Phase 6d: std.thread, std.sync, `Send` / `Sync` (decisions D-350..D-358).
+"""Std.thread, std.sync, `Send` / `Sync`.
 
 * SendSyncTests: ``types.is_send`` / ``is_sync`` on structural types, the
   reference rules, a recursive struct (a type in progress counts as
@@ -105,7 +105,7 @@ class CodegenTests(unittest.TestCase):
 
 
 class FixerTests(unittest.TestCase):
-    """The 6d review findings settled by the fixer (D-357, D-359, D-360)."""
+    """The 6d review findings settled by the fixer."""
 
     def check(self, src: str) -> subprocess.CompletedProcess:
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,7 +145,7 @@ class FixerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_closure_type_inferred_from_any_argument(self):
-        # D-1833 widened D-351: `F` follows from any argument of type `F`, not only a closure literal.
+        # D-1833 widened: `F` follows from any argument of type `F`, not only a closure literal.
         r = self.check(
             "fn apply(comptime F: type, x: u32, f: F) u32 { f(x) }\n"
             "pub fn main() i32 {\n"
@@ -156,7 +156,7 @@ class FixerTests(unittest.TestCase):
 
     def test_recursive_send_is_greatest_fixpoint(self):
         # Mutually recursive std overrides resolve to the greatest fixpoint
-        # once no type is being defined (D-359).
+        # once no type is being defined.
         r = self.check(
             "import std.meta\nimport std.collections.List\n"
             "const A = struct { b: List(B), n: u32 }\n"

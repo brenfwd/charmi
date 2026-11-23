@@ -1,8 +1,8 @@
-"""The language server inside a package (phase 2.1, spec 7.6), end to end:
+"""The language server inside a package (spec 7.6), end to end:
 definition, hover and references across the modules of a package,
 completion of module paths and item names after ``import``, diagnostics
 of modules that are not the entry module, and open documents seen by the
-documents that import them (overlay).  Phase 6e: std.compress's docs on
+documents that import them (overlay).: std.compress's docs on
 hover, completion of its five modules after ``import std.compress.`` and
 no diagnostics for its files (``CompressFeatureTest``)."""
 
@@ -69,7 +69,7 @@ FILES = {
     "src/lib.charmi": """\
         fn main(x: i32) i32 { x }
         """,
-    # Not imported by main: completion parses it (phase 2.1 review, D-109).
+    # Not imported by main: completion parses it.
     "src/bank/vault.charmi": """\
         package bank
 
@@ -77,7 +77,7 @@ FILES = {
         pub(package) fn audit() i32 { 1 }
         fn hidden() i32 { 2 }
         """,
-    # A keyword directory is no package (D-109): never offered.
+    # A keyword directory is no package: never offered.
     "src/match/z.charmi": """\
         pub fn z() i32 { 0 }
         """,
@@ -271,7 +271,7 @@ EMBED_FILES = {
 
         pub fn k() usize { m.K }
         """,
-    # Phase 4i (decisions D-206): `data/` beside `src/` and the manifest,
+    # `data/` beside `src/` and the manifest,
     # inside the package directory.
     "data/table.txt": "a,1\nb,2\n",
     "src/beside.charmi": """\
@@ -328,7 +328,7 @@ class EmbedPackageTest(unittest.TestCase):
         self.assertEqual(mine, theirs)
 
     def test_data_beside_src(self):
-        # Phase 4i (decisions D-206): a file beside `src/` is embedded, its
+        # A file beside `src/` is embedded, its
         # watcher's base is its own directory, hover and definition reach it,
         # and a change on disk re-checks the document.
         uri = self.uri("src/beside.charmi")
@@ -386,7 +386,7 @@ class EmbedPackageTest(unittest.TestCase):
 
 
 class EmbedGlobTest(unittest.TestCase):
-    """Review 4d #11 (D-169): LSP glob patterns have no escape, so an
+    """Review 4d #11: LSP glob patterns have no escape, so an
     embedded file whose name holds a glob metacharacter is watched through
     a wider pattern (`*` in its directory, or `DIR/**` without
     `relativePatternSupport`), and a change of it still re-checks the
@@ -558,7 +558,7 @@ version = "1.0.0"
     "ws/deps/util/src/helper.charmi": """\
         pub fn twice(x: i32) i32 { x *% 2 }
         """,
-    # A dev-dependency imported by a file of tests/ (D-429).
+    # A dev-dependency imported by a file of tests/.
     "devapp/charmi.toml": '''[package]
 name = "devapp"
 version = "0.1.0"
@@ -682,7 +682,7 @@ class DependencyPackageTest(unittest.TestCase):
 
     def test_a_dependency_document_reports_recursion_in_its_pub_functions(self):
         # The open document is analyzed as a library: its `pub` functions
-        # are run-time roots even in a dependency (D-429).
+        # are run-time roots even in a dependency.
         uri = self.uri("devapp/checks/src/eq.charmi")
         text = self.texts["devapp/checks/src/eq.charmi"]
         self.assertEqual(self.c.open(uri, text), [])
@@ -727,7 +727,7 @@ class DependencyPackageTest(unittest.TestCase):
                       {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
         self.assertEqual(self.c.diagnostics_for(main), [])
         with open(os.path.join(self.tmp, "ws/deps/util/charmi.toml"), "w", encoding="utf-8") as f:
-            # (a missing version is 0.0.0 since D-2020; a package that depends on itself is K0101)
+            # (a missing version is 0.0.0 since; a package that depends on itself is K0101)
             f.write('[package]\nname = "util"\nversion = "1.0.0"\n\n[dependencies]\nutil = { path = "." }\n')
         self.c.notify("workspace/didChangeWatchedFiles",
                       {"changes": [{"uri": self.uri("ws/deps/util/charmi.toml"), "type": 2}]})
@@ -764,7 +764,7 @@ STATIC_CRYPTO_FILES = {
 }
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (decisions D-447)")
+@unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
 class StaticCryptoTest(unittest.TestCase):
     """Phase 7e (decisions D-459): `std.crypto.aead` and the package `crypto`'s `rsa` are available in
     static builds, so a package with `[build] static = true` that imports them
@@ -793,7 +793,7 @@ class StaticCryptoTest(unittest.TestCase):
 
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class LockedGitDepNavigationTest(unittest.TestCase):
-    """Phase 12g item 16: go-to-definition, hover, and import completion across
+    """Go-to-definition, hover, and import completion across
     locked git dependencies (package cache and `vendor/`), including reverse-DNS
     package id imports."""
 

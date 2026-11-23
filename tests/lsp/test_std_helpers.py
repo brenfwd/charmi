@@ -1,6 +1,6 @@
-"""The language server and phase 11r's option / result conversions (D-1771): after `o.` on a `?T` value completion
+"""The language server and phase 11r's option / result conversions: after `o.` on a `?T` value completion
 lists `ok_or`, `ok_or_else` and `consume` (not `ok`), after `r.` on an `E!T` value `ok`, `err`, `map_err` and the
-hand-back helpers (D-1776); a `let` bound to `o.ok_or(..)` completes too; hover on `ok_or` / `or_dispose` shows its
+hand-back helpers; a `let` bound to `o.ok_or(..)` completes too; hover on `ok_or` / `or_dispose` shows its
 signature."""
 
 from __future__ import annotations
@@ -82,13 +82,13 @@ class StdHelpersFeatureTest(unittest.TestCase):
         self.assertIn("must be free", h)
 
     def test_let_of_desugared_call(self):
-        # `let r = o.ok_or(..)`: the index takes `r`'s type from sema's local, so `r.` completes (D-1776).
+        # `let r = o.ok_or(..)`: the index takes `r`'s type from sema's local, so `r.` completes.
         labels = self.complete("    let v = r\n", "    let v = r\n    let q = r.\n", "let q = r.", 30)
         for m in ("is_ok", "map_err", "ok"):
             self.assertIn(m, labels)
 
     def test_let_of_desugared_call_from_the_front(self):
-        # SH4 with staged analysis (D-2970): asked right after the edit, the completion is answered from the front
+        # SH4 with staged analysis: asked right after the edit, the completion is answered from the front
         # (sema and the index, before lowering) and `r` still has its type.
         text = PROGRAM.replace("    let v = r\n", "    let v = r\n    let q = r.\n")
         self.c.change(self.uri, 50, [{"text": text}])

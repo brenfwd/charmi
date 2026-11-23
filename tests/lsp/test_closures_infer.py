@@ -1,8 +1,8 @@
-"""The language server and phase 11x's inference (decisions D-1831, D-1833): hover on a closure parameter written
+"""The language server and phase 11x's inference: hover on a closure parameter written
 without a type shows the type the expected `fn` type gives it; signature help at a call that leaves out a comptime
 type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`; the
-same for a closure bound `comptime F: fn(u32) bool` (D-2690), whose closure's parameters hover with the bound's types;
-a function returning `impl fn(u32) u32` (D-3030) hovers with that result; a bound `fn(u32) _` (D-3031) gives the
+same for a closure bound `comptime F: fn(u32) bool`, whose closure's parameters hover with the bound's types;
+a function returning `impl fn(u32) u32` hovers with that result; a bound `fn(u32) _` gives the
 closure's parameter its type and the call the closure's result; a `|var c|` capture hovers with its type."""
 
 from __future__ import annotations
@@ -138,7 +138,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertEqual(self.active_label(sh), "f: F")
 
     def test_closure_bound_result(self):
-        # D-3031: `_` leaves the result to the closure; its parameter still has the bound's type
+        # `_` leaves the result to the closure; its parameter still has the bound's type
         self.assertIn("h: u32", self.hover("fn (h)", len("fn (")))
         self.assertIn("half: u64", self.hover("let half", len("let ")))
         # the call hovers as its instance: the result is the closure's
@@ -149,7 +149,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertIn("{ Zero }!u32", self.hover("apply_any(5", 1))
 
     def test_impl_fn_result(self):
-        # D-3030: the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
+        # the signature shows `impl fn(..)` as written; the returned closure's parameter has its type
         self.assertIn("impl fn(u32) u32", self.hover("make_adder(2)", 1))
         self.assertIn("k: u32", self.hover("fn |n| (k)", len("fn |n| (")))
         # `!impl fn(..) R`: the `impl` is part of the written result
@@ -191,7 +191,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
         self.assertEqual(self.active_label(sh), "comptime T: type")
 
     def test_signature_help_with_a_call_or_field_as_the_first_argument(self):
-        # a call of a function and a field access are values (D-2738); a type written out is not
+        # a call of a function and a field access are values; a type written out is not
         for needle in ("show(pt.x)", "show(read(pt))"):
             sh = self.signature(needle, len("show("))
             self.assertIn("comptime T: type", sh["signatures"][0]["label"])

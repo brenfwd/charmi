@@ -1,4 +1,4 @@
-"""./x py: a Python script with checked edit, search and language-server helpers, run as one transaction (D-3180).
+"""./x py: a Python script with checked edit, search and language-server helpers, run as one transaction.
 
 Files are written only when the script ends without an exception; then one line per file `path +A -B`.  An exception
 prints one line (script line and message), exits 1 and writes nothing.  The helpers are in xcli.pyprelude."""

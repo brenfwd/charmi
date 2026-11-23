@@ -1,12 +1,12 @@
 #!/bin/sh
 # Regenerates std/llvm/c.charmi, std.llvm's raw LLVM-C bindings, with
-# `charmc bindgen` (phase 8a, decisions D-471) from std/llvm/llvm_c.h and
+# `charmc bindgen` from std/llvm/llvm_c.h and
 # the headers of the pinned LLVM (third_party/deps.toml [llvm]: 24 main).
 #
 #   tools/gen_std_llvm.sh [OUT.charmi]     (default std/llvm/c.charmi)
 #
 # Bound: the declarations of the llvm-c headers llvm_c.h includes, except
-# BitReader.h, which is included for heavy.charmi's lazy parse (D-2920) and not bound (plus
+# BitReader.h, which is included for heavy.charmi's lazy parse and not bound (plus
 # Types.h, which they share) and the X86 and AArch64 initializers that
 # Target.h declares through llvm/Config/*.def.  Blocked: every other
 # target's initializers, the deprecated functions (marked

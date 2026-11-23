@@ -70,7 +70,7 @@ DECISIONS = """\
 ## D-001 First
 one
 
-## D-010..D-012 A range
+##..D-012 A range
 ten to twelve
 
 ## Later notes
@@ -903,7 +903,7 @@ class CtxTest(unittest.TestCase):
     def test_decision_range_prints_a_shared_heading_once_and_skips_unassigned_ids(self):
         code, out = self.run_ctx("d", "D-010..D-012")
         self.assertEqual(code, 0)
-        self.assertEqual(out.count("## D-010..D-012 A range"), 1)
+        self.assertEqual(out.count("##..D-012 A range"), 1)
         self.assertIn("ten to twelve", out)
         code, out = self.run_ctx("d", "1..21")
         self.assertEqual(code, 0)

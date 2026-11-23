@@ -1,4 +1,4 @@
-"""Features and std.build (phase 12f, D-2042..D-2046) from the outside: ``[features]``
+"""Features and std.build from the outside: ``[features]``
 in charmi.toml, ``--features`` / ``--no-default-features`` / ``--all-features``,
 ``std.build.feature`` read at comptime, a dependency's features (``features = [..]``,
 ``default-features = false``, ``optional = true`` with ``dep:``), the build cache

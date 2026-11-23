@@ -106,11 +106,11 @@ class SemaMessageTests(MessageTestCase):
         self.assertIn("declare `x` with `var`", d.help)
 
     def test_p0101_compound_assignment(self):
-        # Reported by the range analysis (D-114) at the operator, with sema's help.
+        # Reported by the range analysis at the operator, with sema's help.
         d = self.only("fn f(a: u32, b: u32) u32 {\n    var v: u32 = b\n    v += a\n    v\n}\n", "P0101")
         self.assertIn("`+=`", d.message)
         self.assertEqual((d.span.line, d.span.col), (3, 7))
-        self.assertIn("`v +%= a`", d.help)  # the wrapping compound assignment (D-2651)
+        self.assertIn("`v +%= a`", d.help)  # the wrapping compound assignment
         self.assertIn("saturating_add", d.help)
         self.assertTrue(any("[0, 4294967295]" in n for n in d.notes), d.notes)
 
@@ -175,7 +175,7 @@ class ComptimeMessageTests(MessageTestCase):
 
     def test_the_site_call_is_not_a_hidden_frame(self):
         # f(9, 1) is the evaluation site, then 9 recursive calls and `bottom`:
-        # 10 call labels plus the site's own label, nothing hidden (D-144); the
+        # 10 call labels plus the site's own label, nothing hidden; the
         # recursion's repeated frames are drawn once per call site.
         src = ("fn bottom(a: u32, b: u32) u32 { a + b }\n"
                "fn f(n: u32, a: u32) u32 {\n    if n == 0 { bottom(a, 4294967295) } else { f2(n - 1, a) }\n}\n"
@@ -238,7 +238,7 @@ class ComptimeMessageTests(MessageTestCase):
         self.assertTrue(notes[0].endswith("t.charmi:6:13"), notes)
 
     def test_long_struct_argument_is_abbreviated_in_the_instance_note(self):
-        # D-2623 (backlog EM1): a comptime struct argument too long to read is
+        # A comptime struct argument too long to read is
         # `Table { .. }`, not the start of its bytes.
         src = ("const Table = struct { blob: []u8, n: u32 }\n"
                "const T = Table { blob: \"0123456789abcdefghijklmnopqrstuvwxyz0123456789\", n: 3 }\n"
@@ -250,7 +250,7 @@ class ComptimeMessageTests(MessageTestCase):
 
 
 class UserSpanTests(MessageTestCase):
-    """Errors in library code that the user's code caused are reported at the user's code (D-2621, D-2622)."""
+    """Errors in library code that the user's code caused are reported at the user's code."""
 
     def test_shared_of_a_reference_keeps_its_argument_borrowed(self):
         # backlog ST2 was B0102 inside std/sync.charmi for `Shared(&T).new` (a view from two parameters);
@@ -334,7 +334,7 @@ class CheckerMessageTests(MessageTestCase):
         self.assertIn("outlives this function", d.notes[0])
 
     def test_b0102_reference_to_temporary(self):
-        # Decisions D-097: a returned reference to a temporary is B0102 (was B0101).
+        # Decisions: a returned reference to a temporary is B0102 (was B0101).
         d = self.only("fn five() i32 { 5 }\nfn f() &i32 {\n    &five()\n}\n", "B0102")
         self.assertIn("not derived from a parameter", d.message)
         self.assertIn("a temporary", d.label)
@@ -357,7 +357,7 @@ class CheckerMessageTests(MessageTestCase):
                          [(3, "borrows `x`, dropped at the end of the function")])
 
     def test_places_through_references_use_auto_deref(self):
-        # Decisions D-097 / D-053: `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
+        # Decisions D-097 /: `r.x`, not `(*r).x`; a raw pointer keeps `(*p).x`.
         src = ("const S = struct { x: i32, y: i32 }\n"
                "fn f(r: &mut S) i32 {\n    let r2 = &mut *r\n    r.x = 5\n    r2.y = 1\n    r.y\n}\n")
         d = self.only(src, "B0001")
@@ -367,7 +367,7 @@ class CheckerMessageTests(MessageTestCase):
         self.assertIn("`r[0]`", d2.message)
 
     def test_places_auto_deref_through_several_references(self):
-        # Decisions D-099: `rr.a[1]` for `rr: &mut &mut S`, as written.
+        # Decisions: `rr.a[1]` for `rr: &mut &mut S`, as written.
         src = ("const S = struct { x: i32, a: [2]i32 }\n"
                "fn two(rr: &mut &mut S) i32 {\n"
                "    let p = &mut rr.a[1]\n"
@@ -379,7 +379,7 @@ class CheckerMessageTests(MessageTestCase):
         self.assertIn("`rr.a[1]`", d.message)
 
     def test_one_conflict_per_place_and_position(self):
-        # Decisions D-099: `match o.t` by value reads the tag and moves the
+        # Decisions: `match o.t` by value reads the tag and moves the
         # payload; it is one error, not B0001 and B0002.
         src = ("const OptCur = struct { t: ?&mut i32 }\n"
                "fn opt_get(c: &mut OptCur) ?&mut i32 {\n"
@@ -401,7 +401,7 @@ class CheckerMessageTests(MessageTestCase):
 
 
 class GenericMessageTests(MessageTestCase):
-    """Phase 4b (decisions D-148..D-150): the instance notes, their chain
+    """The instance notes, their chain
     and count, L0006's label and help, T0304's span and label."""
 
     def test_instance_note_names_types(self):
@@ -484,7 +484,7 @@ class GenericMessageTests(MessageTestCase):
 
 
 class GenericMessageFixTests(MessageTestCase):
-    """Phase 4b review fixes (decisions D-150, D-153): notes of
+    """Review fixes: notes of
     constructor evaluations, closures and members, the chain's trailer for
     CIR errors, bounded names, help texts that name writable types, C003s
     first, type names after the call."""
@@ -780,8 +780,8 @@ if __name__ == "__main__":
 
 
 class InterfaceMessageTests(MessageTestCase):
-    """T0301 / T0302 wording, notes and labels (phase 4g, decisions D-192,
-    D-193, D-196, D-197)."""
+    """T0301 / T0302 wording, notes and labels
+    ."""
 
     WRITER = """
 const IoError = enum { Short }
@@ -862,7 +862,7 @@ pub fn main() i32 {
 
     def test_default_method_help_for_a_reference_receiver(self):
         # The receiver is already a `&mut File`: no second borrow, and no
-        # `...` for a default without arguments (decisions D-199).
+        # `...` for a default without arguments.
         d = self.only("""
 const Wr = interface {
     fn write(self: &mut Self, b: u8) u32
@@ -877,7 +877,7 @@ pub fn main() i32 { 0 }
     def test_t0302_wording_for_uses_that_are_no_member(self):
         # A member used as a value is labelled as such; a value of a
         # constrained type used as another type, and an opaque `S.Item`
-        # (decisions D-199).
+        #
         d = self.only("""
 const Show = interface { fn id(self: &Self) u32 }
 fn f(comptime S: Show) u32 { let g = S.id

@@ -1,5 +1,5 @@
-"""Unit tests for phase 2.1: Java-style packages and imports (spec 7.6;
-decisions D-100..D-108).
+"""Unit tests for: Java-style packages and imports (spec 7.6)
+.
 
 Programs are written to a temporary directory and compiled with
 ``parser.parse`` + ``resolve.resolve`` + ``sema.check`` (like
@@ -59,19 +59,19 @@ class PackageTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Module paths, the package line, the import forms (D-100, D-102, D-103)
+# Module paths, the package line, the import forms
 
 
 # ---------------------------------------------------------------------------
-# Conflicts (D-105)
+# Conflicts
 
 
 # ---------------------------------------------------------------------------
-# pub(package) (D-104)
+# pub(package)
 
 
 # ---------------------------------------------------------------------------
-# Shadowing (N0205) and warnings (D-106)
+# Shadowing (N0205) and warnings
 
 
 # ---------------------------------------------------------------------------
@@ -79,7 +79,7 @@ class PackageTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Command line: no FILE, `main =`, FILE inside a package, -I (D-100, D-107)
+# Command line: no FILE, `main =`, FILE inside a package, -I
 
 
 def charmi0(args: list[str], cwd: str) -> subprocess.CompletedProcess:
@@ -104,7 +104,7 @@ class CliTests(PackageTestCase):
         self.assertIn("note: `extra` in", proc.stderr)
         proc = charmi0(["build"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # named after the package, in target/dev (12c, D-2019)
+        # named after the package, in target/dev
         self.assertTrue(os.path.isfile(os.path.join(self.root, "target", "dev", "demo")))
         proc = charmi0(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -124,9 +124,9 @@ class CliTests(PackageTestCase):
                       "`src/nope.charmi` does not exist\n", proc.stderr)
 
     def test_missing_entry_messages(self):
-        # Review of phase 2.1: the message says which files do not exist, it
+        # Review of: the message says which files do not exist, it
         # is located in charmi.toml even when `main` is defaulted, and the
-        # help repeats no setting the user already made (D-107, D-109).
+        # help repeats no setting the user already made.
         write_tree(self.root, {"charmi.toml": '[package]\nname = "x"\n', "src/other.charmi": ""})
         proc = charmi0(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
@@ -194,7 +194,7 @@ class CliTests(PackageTestCase):
 
 
 class ReviewRegressionTests(PackageTestCase):
-    """Phase 2.1 review findings (D-109), mostly through the command line."""
+    """Review findings, mostly through the command line."""
 
 
     def test_entry_file_in_a_later_root_is_shadowed_for_imports(self):
@@ -237,10 +237,10 @@ class ReviewRegressionTests(PackageTestCase):
 
 
     def test_package_name_must_be_a_file_name(self):
-        # `[package] name` is the default executable (D-107): `..`, `.`, a
+        # `[package] name` is the default executable: `..`, `.`, a
         # path or a name the linker would read as an option is K0001 at the
         # key; an output path that is a directory is a clean F0201, and an
-        # explicit `-o -x` is a file, not a linker option (D-109).
+        # explicit `-o -x` is a file, not a linker option.
         write_tree(self.root, {"src/main.charmi": "pub fn main() i32 { 0 }\n"})
         for name in ["..", ".", "-lm", "a/b", ""]:
             write_tree(self.root, {"charmi.toml": f'[package]\nname = "{name}"\n'})
@@ -248,7 +248,7 @@ class ReviewRegressionTests(PackageTestCase):
             self.assertEqual(proc.returncode, 1, name)
             self.assertEqual(proc.stderr, "charmi.toml:2:1: error[K0001]: `package.name` in `charmi.toml` must be "
                                           f"usable as the executable's file name, found `{name}`\n")
-        # the executable goes to target/dev/<name> (12c, D-2019): a directory there is F0201
+        # the executable goes to target/dev/<name>: a directory there is F0201
         write_tree(self.root, {"charmi.toml": '[package]\nname = "out"\n'})
         os.makedirs(os.path.join(self.root, "target", "dev", "out"))
         proc = charmi0(["build", "--error-format=short"], self.root)
@@ -261,7 +261,7 @@ class ReviewRegressionTests(PackageTestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.root, "-x")))
 
     def test_search_roots_must_exist(self):
-        # `-I=vendor` is no silent root named `=vendor` (D-109).
+        # `-I=vendor` is no silent root named `=vendor`.
         write_tree(self.root, {"src/main.charmi": "pub fn main() i32 { 0 }\n", "charmi.toml": "",
                                "vendor/v.charmi": ""})
         for argv, msg in [(["check", "-I=vendor"], "`-I` / `--path` directory `=vendor` does not exist (write "

@@ -1,4 +1,4 @@
-"""Protocol method skeletons (phase 11aa item 4): C0005 quick fixes and declaration-header
+"""Protocol method skeletons: C0005 quick fixes and declaration-header
 generators for `format` (`Format`), `eq` (`HasEq`), `hash`+`eql` (`Hashable`), and `wire_decode` /
 `wire_encode` (`std.wire`), each with placeholder bodies (`placeholders: true`, never applied by
 `charmc fix`)."""

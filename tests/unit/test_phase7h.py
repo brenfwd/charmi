@@ -1,6 +1,6 @@
-"""Phase 7h: the platform's malloc as the default process allocator, std's
-Gpa as the correctness allocator behind `--leak-check` (decisions
-D-519..D-523; docs/checklists/phase7h-platform-malloc.md).
+"""The platform's malloc as the default process allocator, std's
+Gpa as the correctness allocator behind `--leak-check` (docs/checklists/phase7h-platform-malloc.md)
+.
 
 * MallocFactTests: charmi0/cheaders.py's "malloc" fact (`free_sized` when
   <stdlib.h> declares it, `_Alignof(max_align_t)`) from probe text, and the

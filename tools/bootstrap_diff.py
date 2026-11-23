@@ -1,4 +1,4 @@
-"""Where two bootstrap stages differ (phase 8z item 4; docs/bootstrap.md).
+"""Where two bootstrap stages differ (docs/bootstrap.md).
 
     python3 -I tools/bootstrap_diff.py STAGE_A STAGE_B
 

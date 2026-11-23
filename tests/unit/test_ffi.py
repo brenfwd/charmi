@@ -1,4 +1,4 @@
-"""Phase 6a: FFI outside the run corpus (spec 7.2; decisions D-330..D-338).
+"""FFI outside the run corpus (spec 7.2).
 
 * ``EmitObjTests``: ``charmc build --emit-obj PATH`` of a library without
   `main` writes an object without the start-up that a C program links and
@@ -138,7 +138,7 @@ class EmitObjTests(unittest.TestCase):
         self.assertIn("--emit-obj", r.stderr)
 
     def test_emit_obj_with_bare_emit_llvm_writes_the_ll(self):
-        # Phase 6a review: `--emit-obj o.o --emit-llvm` writes FILE.ll too.
+        # `--emit-obj o.o --emit-llvm` writes FILE.ll too.
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
         r = charmi0(["build", "prog.charmi", "--emit-obj", "o.o", "--emit-llvm"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -235,7 +235,7 @@ class LinkTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_build_id_link_arg_on_every_host(self):
-        # charmc's own charmi.toml passes `-Wl,--build-id=none` (D-1363); ld64 has no build-id note and refuses
+        # charmc's own charmi.toml passes `-Wl,--build-id=none`; ld64 has no build-id note and refuses
         # the flag, so a macOS link leaves it out.  The program links and runs on every host.
         tmp = tempfile.mkdtemp()
         try:

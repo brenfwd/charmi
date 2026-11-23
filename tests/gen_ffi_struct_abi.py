@@ -1,5 +1,5 @@
 """Generates tests/run/ffi_struct_abi.charmi and its C helper
-ffi_struct_abi.c (phase 6a, decisions D-334): every shape of SHAPES returned
+ffi_struct_abi.c: every shape of SHAPES returned
 from C and passed to and returned from a Charmi callback, with the expected
 output computed here.  Run ``python3 tests/gen_ffi_struct_abi.py tests/run``
 after changing SHAPES."""

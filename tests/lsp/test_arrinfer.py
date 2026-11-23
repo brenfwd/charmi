@@ -1,4 +1,4 @@
-"""The language server on lane arrinfer's syntax (D-2650..D-2652): `[_]T`
+"""The language server on lane arrinfer's syntax: `[_]T`
 hovers as the inferred `[N]T`, `+%=` checks clean, and a method named after a
 built-in type (`fn i64`) hovers and completes after a `.`."""
 

@@ -2,7 +2,7 @@
 subprocess and speaks real ``Content-Length``-framed JSON-RPC to it.
 
 The server command is ``CHARMI_LSP_SERVER`` (split like a shell word list),
-else HEAD's charmc (tests/compiler.py; decisions D-1455)."""
+else HEAD's charmc (tests/compiler.py)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # a std-heavy analysis (5f's test_env imports std.env, io, fs, process) took
 # over 20 s at load ~70.  Only a hang reaches it; a test that expects no
 # message passes its own short timeout.  CHARMI_TIMEOUT_SCALE multiplies it as
-# it does run_tests.py's and examples/check.py's (D-1478): a gate at load 40
+# it does run_tests.py's and examples/check.py's: a gate at load 40
 # timed out on test_minecraft's whole-server diagnostics, which pass alone.
 DEFAULT_TIMEOUT = 120.0 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
 
@@ -291,7 +291,7 @@ def pos_to_offset(text: str, pos: dict) -> int:
 class Doc:
     """An open document of a server, queried at character offsets (the
     protocol-level replacement of the tests that called charmi0.lsp's
-    features directly, decisions D-1455)."""
+    features directly)."""
 
     def __init__(self, client: LspClient, name: str, text: str, uri: str | None = None):
         self.client = client

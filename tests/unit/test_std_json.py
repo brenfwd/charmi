@@ -1,4 +1,4 @@
-"""Phase 6g: std.json against Python's ``json`` (decisions D-376..D-381).
+"""Std.json against Python's ``json``.
 
 One harness program (``HARNESS``, built once per module at ``-O2`` with
 ``--leak-check``) does, by its first argument:
@@ -698,7 +698,7 @@ class Source(unittest.TestCase):
         for f in ("std/json.charmi", "std/json/write.charmi"):
             with open(os.path.join(ROOT, f)) as fh:
                 # std/json.charmi has exactly one: the `json.decode` expansion calling
-                # the `unsafe fn derive.run` (D-382).
+                # the `unsafe fn derive.run`.
                 code = re.sub(r"//.*", "", fh.read()).replace("unsafe { derive.run(", "(")
                 self.assertNotRegex(code, r"\bunsafe\b", f)
 

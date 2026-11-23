@@ -1,4 +1,4 @@
-"""The language server and macros (phase 4f, decisions D-180..D-189): the
+"""The language server and macros: the
 diagnostics of expansions are those of `charmc check` with the expansion
 labels as related information; hover, definition and references work on
 the caller's tokens inside `Ast(K)` and block arguments, while the tokens a

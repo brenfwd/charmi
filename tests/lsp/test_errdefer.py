@@ -1,4 +1,4 @@
-"""The language server and phase 5.1's `errdefer` (decisions D-290), end to
+"""The language server and.1's `errdefer`, end to
 end over JSON-RPC: a program with errdefers reports no error; hover on the
 `errdefer` keyword says when it runs and names the linear values its call
 names (or that it names none); hover and definition work on names inside

@@ -1,4 +1,4 @@
-"""tools/affected.py: the path -> stage map of `./ci.sh --affected` (decisions D-1479)."""
+"""tools/affected.py: the path -> stage map of `./ci.sh --affected`."""
 
 from __future__ import annotations
 
@@ -147,7 +147,7 @@ class MapTests(unittest.TestCase):
                             "charmc/src/backend/staticlink.charmi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "full")
         self.assertIn("charmc/src/backend/staticlink.charmi", r.stderr)
-        # --cache-mode selects smoke unless build-cache / driver / harness files changed (D-2485)
+        # --cache-mode selects smoke unless build-cache / driver / harness files changed
         r_smoke = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
                                   "charmc/src/sema/expr.charmi", "std/fs.charmi"],
                                  capture_output=True, text=True, timeout=60)

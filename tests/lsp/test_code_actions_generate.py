@@ -1,8 +1,8 @@
-"""The language server's item-4 quick fixes (phase 11aa, decision D-1864): T0404 (a struct
+"""The language server's item-4 quick fixes: T0404 (a struct
 literal without some fields) offers "Add the missing `a: 0`, `b: None`" (each field's zero
 value: the user replaces it); T0202 (a `match` that misses a pattern) offers "Add the arm
 `P => {}`" for the pattern the diagnostic names.  Like every action they are checked by
-re-analysing the edited document (D-1862): no new error, and fewer errors."""
+re-analysing the edited document: no new error, and fewer errors."""
 
 from __future__ import annotations
 
@@ -246,7 +246,7 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(acts, [])
 
     def test_member_used_unqualified_gets_self(self):
-        # A struct's member named without `Self.` (D-023): N0001's help and the quick fix write `Self.make`
+        # A struct's member named without `Self.`: N0001's help and the quick fix write `Self.make`
         # (lane macro-ergo).
         text = ("const Q = struct {\n    fn make() i32 { 7 }\n    pub fn run() i32 { make() }\n}\n\n"
                 "pub fn main() i32 { Q.run() }\n")

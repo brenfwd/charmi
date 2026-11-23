@@ -1,5 +1,5 @@
-"""Phase 5.2 item 10: `textDocument/formatting` and `rangeFormatting`
-(decisions D-313).
+"""`textDocument/formatting` and `rangeFormatting`
+
 
 The capability is advertised; applying the edits gives exactly the CLI's
 (`charmc fmt -`) output for every examples/ file; the edits are minimal (an
@@ -7,7 +7,7 @@ edit far from a one-line change does not touch it); CRLF documents, astral
 characters, range formatting grown to whole items (an import run keeps every
 import exactly once), syntax errors (``null``), a `didChange` then
 formatting, cancellation, formatting runs no analysis, and ignored
-`FormattingOptions`.  Everything goes through the server (decisions D-1455)."""
+`FormattingOptions`.  Everything goes through the server."""
 
 from __future__ import annotations
 

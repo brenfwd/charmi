@@ -1,5 +1,5 @@
 """The language server and the reflection members `T.niche` / `T.private_fields` and a distinct type's typed
-`MIN` / `MAX` (lane reflect, decisions D-2840..D-2842): hover shows each member's type and value, and `niche`
+`MIN` / `MAX`: hover shows each member's type and value, and `niche`
 completes on an integer type."""
 
 from __future__ import annotations

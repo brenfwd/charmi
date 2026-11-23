@@ -1,4 +1,4 @@
-"""Phase 11s (D-2200): a `Map((u32, u32), V)` is not slower than the packed `Map(u64, V)` it replaces
+"""A `Map((u32, u32), V)` is not slower than the packed `Map(u64, V)` it replaces
 (CPU time of the compiled program at -O2, best of three, so a loaded host does not fail it)."""
 
 from __future__ import annotations

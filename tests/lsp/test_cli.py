@@ -1,4 +1,4 @@
-"""The language server and std.cli (phase 11u, D-1807): hover on a field shows its `///` doc text and, for a field
+"""The language server and std.cli: hover on a field shows its `///` doc text and, for a field
 with `@cli.arg(..)`, its command-line spelling (`-p`, `--port`, the env name; `<root>` for a positional); a field without
 `@cli.arg` shows no spelling; a list shows `<ops>...` or "repeatable", a `count` field "counted".  Completion inside `@cli.arg(` offers `arg`'s fields (11q-2's annotation completion)."""
 
@@ -67,7 +67,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("command line (`std.cli`): `--dry-run`", self.hover("dry: bool"))
 
     def test_bare_flag(self):
-        # a bare name among the arguments is a `bool` field set to true (D-3074)
+        # a bare name among the arguments is a `bool` field set to true
         self.assertIn("command line (`std.cli`): `<out-file>`", self.hover("out_file: []u8"))
 
     def test_lists_and_counts(self):

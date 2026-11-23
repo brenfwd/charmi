@@ -1,4 +1,4 @@
-"""The compiler the test drivers run (decisions D-1374, D-1951): `$CHARMC` when ci.sh exported it, else HEAD's charmc
+"""The compiler the test drivers run: `$CHARMC` when ci.sh exported it, else HEAD's charmc
 as the wasm route builds it (`uv run python tests/charmc/wasm_build.py`: the checked-in wasm seed's stage 1, then
 HEAD; cached host-wide by the hash of charmc/, std/, the level and the seed's manifest).  The wasm seed is the only
 seed (docs/bootstrap.md)."""
@@ -80,7 +80,7 @@ def skip_without_charmc(case) -> None:
 
 def pin_tool_caches() -> None:
     """Name the caller's build-tool caches in the environment before a test points `XDG_CACHE_HOME` elsewhere: the
-    LLVM-libc of static builds (`CHARMI_LLVM_LIBC_CACHE`, phase 7d) and the WASI SDK (`CHARMI_WASI_SDK`, D-1943) are
+    LLVM-libc of static builds (`CHARMI_LLVM_LIBC_CACHE`) and the WASI SDK (`CHARMI_WASI_SDK`) are
     build tools, not compile caches, so they stay `$XDG_CACHE_HOME/charmc/...` of the caller, as ci.sh does."""
     xdg = os.environ.get("XDG_CACHE_HOME", "") or os.path.join(os.path.expanduser("~"), ".cache")
     for var, sub in (("CHARMI_LLVM_LIBC_CACHE", "llvm-libc"), ("CHARMI_WASI_SDK", "wasi-sdk")):

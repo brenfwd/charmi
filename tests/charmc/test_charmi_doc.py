@@ -150,7 +150,7 @@ class DocTest(unittest.TestCase):
         self.assertIn("<p>The column.</p>", g)
         self.assertIn('<h3 class="member" id="Point.new">', g)
         self.assertIn('<pre class="sig"><code>pub fn sum(self: &amp;Self) i32</code></pre>', g)
-        # `@doc("..")` is a doc like `///` (D-2610): shown as the doc, not in the signature
+        # `@doc("..")` is a doc like `///`: shown as the doc, not in the signature
         self.assertIn("<p>Twice <code>n</code>, from an attribute.</p>", g)
         self.assertIn('<pre class="sig"><code>pub fn twice(n: i32) i32</code></pre>', g)
         # `@doc` after another attribute is not in the signature either, wherever it is written

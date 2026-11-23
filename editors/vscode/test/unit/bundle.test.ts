@@ -8,7 +8,7 @@
 //  * in child processes: a server that exits during startup (startup-crash.ts)
 //    and one that never answers initialize (hung-start.ts);
 //  * against the real `charmc lsp` with the default settings (charmc found in
-//    the checkout's builds, D-1458), if one is built and
+//    the checkout's builds), if one is built and
 //    CHARMI_VSCODE_SKIP_REAL_SERVER is unset.
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -52,7 +52,7 @@ const methods = () => (fs.existsSync(serverLog) ? fs.readFileSync(serverLog, "ut
 const count = (m: string) => methods().filter((x) => x === m).length;
 
 let ext: { activate(ctx: unknown): Promise<void>; deactivate(): Promise<void> };
-// The extension's directory: dist/server is filled in by the bundled-server test (D-2110).
+// The extension's directory: dist/server is filled in by the bundled-server test.
 const extDir = path.join(tmp, "ext");
 const globalState = new Map<string, unknown>();
 const context = {
@@ -262,7 +262,7 @@ describe("bundled client with a fake server", () => {
       expect(state.status!.detail).toContain("install charmi for full speed and matching diagnostics");
       await waitFor("the one-time notice", () => (state.infos ?? []).length > 0);
       expect(state.infos!.length).toBe(1);
-      // Run test / Run bench / audit lenses are labelled "(needs a native charmi)" (D-2462)
+      // Run test / Run bench / audit lenses are labelled "(needs a native charmi)"
       await waitFor("bundled codeLens provider", () => (state.codeLensProviders ?? []).length > lensProviders);
       const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
       const bundledLenses = await lensProvider.provideCodeLenses(

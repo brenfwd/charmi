@@ -1,11 +1,11 @@
-"""charmc's readable dump goldens (M4, D-1475/D-1476, D-2483; cut to a curated set in w23): the token, AST,
+"""charmc's readable dump goldens (M4, D-1475/D-1476,; cut to a curated set in w23): the token, AST,
 module-graph and lowered-CIR dumps (for a rejected program, its diagnostics) of about 40 chosen corpus cases, as plain
 text under tests/charmc/goldens/dumps/MODE/CASE.txt.  A change in what charmc emits for them shows as a readable diff
 in review.  The lane that changes the output runs `--update` and commits the diff; the train does not regenerate them.
 That every other corpus case still compiles and runs is the corpus' job (tests/run_tests.py).
 
 For non-`std/` cases, `modules` and `cir` dumps exclude `<std>` internal modules/functions/vtables/unused libc
-externs (`filter_user_dump`), so `std` edits do not dirty user goldens (D-2483).
+externs (`filter_user_dump`), so `std` edits do not dirty user goldens.
 
     uv run python tests/charmc/golden.py                # check (exit 1 on a difference or a missing golden)
     uv run python tests/charmc/golden.py --update       # rewrite goldens/dumps/ from charmc's current output
@@ -142,7 +142,7 @@ def _strip_cir_comment_prefix(block: str) -> str:
 
 def filter_user_dump(c: Case, mode: str, stdout: str, user_idents: set[str] | None = None,
                      user_types: set[str] | None = None) -> str:
-    """Exclude `<std>` internal modules/items from `modules` and `cir` dumps for non-`std/` corpus cases (D-2483)."""
+    """Exclude `<std>` internal modules/items from `modules` and `cir` dumps for non-`std/` corpus cases."""
     if c.is_std() or not stdout:
         return stdout
     if mode == "modules":

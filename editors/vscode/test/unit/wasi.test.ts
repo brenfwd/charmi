@@ -1,5 +1,5 @@
-// Unit tests for bundled lens labelling (D-2462), Windows WASI drive preopens and
-// URI/path mapping (D-2461), and browser workspace mount URI conversion (D-2463).
+// Unit tests for bundled lens labelling, Windows WASI drive preopens and
+// URI/path mapping, and browser workspace mount URI conversion.
 import { describe, expect, test } from "bun:test";
 import { labelBundledLenses, NEEDS_NATIVE_COMMAND, NEEDS_NATIVE_SUFFIX } from "../../src/config";
 import {

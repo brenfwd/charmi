@@ -1,5 +1,5 @@
-"""The language server's code actions are cheap to ask for again (decision D-1863): each
-action's check (D-1862, one analysis of the edited document) is remembered by the edited
+"""The language server's code actions are cheap to ask for again: each
+action's check (one analysis of the edited document) is remembered by the edited
 text and the other open documents, so the editor's repeated requests at one document
 version (VS Code asks on every cursor move) analyse nothing; a check analyses without
 building the index; and `context.only` skips the actions of other kinds before any

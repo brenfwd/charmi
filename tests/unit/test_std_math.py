@@ -1,5 +1,5 @@
-"""Phase 5g: std.math against Python's exact integers and floats (decisions
-D-267..D-272).
+"""Std.math against Python's exact integers and floats
+.
 
 * The integer helpers (powers, roots, logs, gcd / lcm, abs, the division
   flavours, midpoint, powers of two, rotations, bit counts, byte swaps and

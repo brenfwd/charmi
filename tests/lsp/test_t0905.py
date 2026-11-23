@@ -1,4 +1,4 @@
-"""The language server and phase 5.1b's warning T0905 (decisions D-291): a
+"""The language server and.1b's warning T0905: a
 bare `xs.push(1)` (an `AllocError!void` thrown away) is published with
 warning severity (2) at the call; `_ = xs.push(1)` publishes nothing."""
 

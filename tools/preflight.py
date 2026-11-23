@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""10-second fail-fast preflight check for `./x preflight`, `ci.sh`, and `tools/coord/gate.sh` (decisions D-2480).
+"""10-second fail-fast preflight check for `./x preflight`, `ci.sh`, and `tools/coord/gate.sh`.
 
 Catches the three high-frequency invariant slips BEFORE spending 3–10 minutes on `-O2` compiler builds and 12-way CI:
   1. Tracked files under `scratch/` (`git add -f scratch/...` leaks).
   2. Formatting violations (`charmc fmt --check`) using an already-cached `charmc` binary (~6 s).
-  3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`, D-1953) whenever `charmc/`
+  3. Frozen Wasm seed compatibility (`$STAGE1 check charmc/src/main.charmi --stdlib std`) whenever `charmc/`
      or `std/` changed without refreshing `bootstrap/charmc.wasm.gz` and the current tree does not yet have a cached
      `wasm-head` build (~35 s instead of failing mid-gate).
 
@@ -104,7 +104,7 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
 def find_stage1_compiler(root: str = ROOT) -> str:
     """The stage-1 charmc of THIS tree's seed (bootstrap/charmc.wasm.txt), or "" when it is not cached yet.
 
-    The cache is keyed by the seed's sha256 and the host (D-3276); `wasm_bootstrap.sh --print-stage1` computes the
+    The cache is keyed by the seed's sha256 and the host; `wasm_bootstrap.sh --print-stage1` computes the
     key, so the compiler is the one the gate's `--stop-after head` build starts from.  Never "the newest cached
     one": that is a newer seed's compiler after a refresh, and accepts what this seed rejects."""
     script = os.path.join(root, "bootstrap", "wasm_bootstrap.sh")

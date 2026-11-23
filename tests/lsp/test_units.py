@@ -4,7 +4,7 @@ diagnostics as ``charmc check``), the index (through hover, definition,
 references and semantic tokens) and the hovers of operators and generics.
 
 These used to call charmi0.lsp in-process; they now drive ``charmc lsp``
-over real JSON-RPC (decisions D-1455)."""
+over real JSON-RPC."""
 
 from __future__ import annotations
 
@@ -247,7 +247,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
                             x["range"]["start"]["character"] + 1))
         got.sort()
         # `charmc check FILE` makes FILE the entry; the server checks `main`
-        # only in the package's entry module (D-1472), so T0501 is not expected
+        # only in the package's entry module, so T0501 is not expected
         # of a package's other modules.
         entry = is_entry_module(path)
         # A fmt finding of another module is published when that module is open: only this file's are compared.
@@ -269,7 +269,7 @@ def corpus_file_results(path: str) -> tuple[object, object]:
             for loc in d.definition(s):
                 if loc[0] == d.uri and len(loc) == 3:
                     name = text[loc[1]:loc[2]]
-                    # `_`: a topic goes to its pipeline's left side (D-133); a name a macro call declares goes to
+                    # `_`: a topic goes to its pipeline's left side; a name a macro call declares goes to
                     # the call (`make_error()`, tests/run/from_macro_quote.charmi)
                     if t != name and t not in ("Self", "extern", "test", "_") and not re.fullmatch(r"\w+\(\)", name):
                         fails.append(f"`{t}` at {offset_to_pos(text, s)} goes to `{name}`")
@@ -358,7 +358,7 @@ class PipelineTest(ServerTest):
         self.assertTrue(all(x["code"] == "N0001" for x in d.diagnostics))
 
     def test_range_analysis_is_the_third_cir_checker(self):
-        # Phase 3a (decisions D-113, D-114): P0101 comes from the range
+        # P0101 comes from the range
         # analysis on CIR, next to a linearity error, and only for what it
         # cannot prove (`b + 1` after `b < 10` is fine).
         text = ("const T = linear struct { id: u32 }\n"
@@ -369,14 +369,14 @@ class PipelineTest(ServerTest):
                 "}\n"
                 "pub fn main() i32 { 0 }\n")
         d = self.doc(text)
-        # One L0001 per value (diag-linear, D-2710); its primary span is the earliest exit where `t` is live
+        # One L0001 per value (diag-linear); its primary span is the earliest exit where `t` is live
         # (diag-misc): the early `return` on line 4, not the tail on line 6.
         self.assertEqual(sorted(d.codes()), [("L0001", 4), ("P0101", 5)])
         # (the order of the stages run, `a.stages_run`, has no protocol
         # equivalent: the fault injection below shows `ranges` runs.)
 
     def test_constant_oob_move_publishes_p0001_only(self):
-        # Phase 3b (decisions D-119): a linear element moved out at a
+        # A linear element moved out at a
         # constant index past the end is P0001 alone; the HIR is not
         # lowerable, so the CIR checkers do not run (like the driver).
         # (`"lower" not in a.stages_run` has no protocol equivalent.)
@@ -386,7 +386,7 @@ class PipelineTest(ServerTest):
         self.assertEqual(self.doc(text).codes(), [("P0001", 2)])
 
     def test_recursion_is_the_fourth_cir_checker(self):
-        # Phase 3d (decisions D-127): P0201 comes from the call graph after
+        # P0201 comes from the call graph after
         # the other CIR checkers, as in `charmc check`; recursion through
         # an `@recursive` function is accepted, and P0202 (after codegen) is
         # never published.
@@ -446,7 +446,7 @@ class FaultInjectionTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# `??` (phase 2.2, decisions D-111)
+# `??`
 
 
 COALESCE = """\
@@ -535,7 +535,7 @@ class CoalesceWithoutHirTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# Error sets (phase 3c, decisions D-124)
+# Error sets
 
 
 ERROR_SETS = """\
@@ -571,7 +571,7 @@ class ErrorSetHoverTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# `|>` and the topic `_` (phase 2.3, decisions D-133)
+# `|>` and the topic `_`
 
 
 PIPELINE = """\
@@ -688,7 +688,7 @@ class PipeOperatorTest(ServerTest):
     def test_constant_topics(self):
         # Sema folds a constant left operand to a literal topic, which leaves
         # no HIR block: its type and value come from `HProgram.literal_topics`
-        # (decisions D-134).
+        #
         text = ("const C: u32 = 4\n"
                 "pub fn main() i32 {\n"
                 "    let a = C |> _ *% 2\n"
@@ -738,7 +738,7 @@ class PipeWithoutHirTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# Generics (phase 4b)
+# Generics
 
 
 GENERICS = """\
@@ -927,7 +927,7 @@ class ConstructedMemberTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# Macros' code values (phase 4e)
+# Macros' code values
 
 
 QUOTE = """\
@@ -986,7 +986,7 @@ class QuoteIndexTest(ServerTest):
     def test_field_uses_in_comptime_templates_are_references(self):
         # `rep` / `loop_` are templates over a `[]Field` (not code, so no
         # macro functions) whose instances are comptime-only: their bodies
-        # are indexed too (decisions D-179), so `$fs.name` in a repetition
+        # are indexed too, so `$fs.name` in a repetition
         # and `f.name` in a `for` over the slice are uses of the field.
         src = (
             "const Field = struct { name: Tokens, ty: Tokens }\n"
@@ -1059,7 +1059,7 @@ class QuoteIndexTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# Interfaces and views (phases 4g, 4h, 5c)
+# Interfaces and views
 
 
 INTERFACES = """\

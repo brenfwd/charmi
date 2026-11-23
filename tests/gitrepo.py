@@ -1,4 +1,4 @@
-"""Offline git repositories for the package-manager tests (phase 7a; reused
+"""Offline git repositories for the package-manager tests (reused
 by 7b).
 
 ``make_bare_repo`` builds a bare repository from a list of commits in a

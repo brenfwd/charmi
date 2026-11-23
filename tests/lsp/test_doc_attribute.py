@@ -1,4 +1,4 @@
-"""The language server and `@doc` (D-2610): `///` lines are sugar for `@doc("..")`, so hover shows the
+"""The language server and `@doc`: `///` lines are sugar for `@doc("..")`, so hover shows the
 doc of either form (joined in source order), of a variant, of a field and of a declaration a macro
 emitted with `@doc`; the program checks clean; completion after `@` offers `doc`."""
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # publish_o2.sh: ensure an -O2 charmc of origin/<trunk> is built via wasm_build.py and published at
-# ~/.cache/charmi-ci/charmc-O2/<sha>/charmc, with `latest -> <sha>` (D-2482).
+# ~/.cache/charmi-ci/charmc-O2/<sha>/charmc, with `latest -> <sha>`.
 # Reuses the -O2 binary already produced by tests/charmc/wasm_build.py instead of compiling -O2 twice!
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

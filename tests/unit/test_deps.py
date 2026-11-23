@@ -1,5 +1,5 @@
-"""Unit tests for phase 7a: packages with path and git dependencies,
-``charmi.lock`` and the package cache (spec 7.3, 7.6; decisions D-424..;
+"""Unit tests for: packages with path and git dependencies,
+``charmi.lock`` and the package cache (spec 7.3, 7.6;;
 charmi0/deps.py).
 
 Manifest, lock and resolution errors (K0001, K0101, K0201) are unit tests like
@@ -134,7 +134,7 @@ class GitCase(TmpCase):
 class GitFetchTests(GitCase):
 
     def test_concurrent_fetches_of_one_commit(self):
-        # 12 runs take turns at the mirror's `git init` and fetch (`<mirror>.lock`, D-1962); without the lock
+        # 12 runs take turns at the mirror's `git init` and fetch (`<mirror>.lock`); without the lock
         # about one round in eight had a `git init` fail ("could not lock config file")
         repo = self.make_repo()
         dirs = []

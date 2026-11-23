@@ -1,6 +1,6 @@
 """Load: the server and 10 Charmi bots (examples/minecraft/bot) for 20 s,
-both built by _build.py at -O2 with --leak-check (slice 6.1c, decisions
-D-421, D-422).
+both built by _build.py at -O2 with --leak-check (slice 6.1c)
+.
 
 Asserts: both exit 0 with no leak line; the server's connection counters
 are equal; at most one "too slow" kick and no other kick before `stop`; no
@@ -8,7 +8,7 @@ fiber or file descriptor left once the bots have left (the console's
 `status` line and /proc/PID/fd, lsof on macOS); at least 0.6 x the expected ticks ran
 (./ci.sh runs many jobs at once, so timing is skewed); the RSS at the end
 below twice the peak RSS while the bots ran.  It waits for the bots process to exit, not for a
-count of status round trips (D-3240); a wait that ends without the bots reports their output, their
+count of status round trips; a wait that ends without the bots reports their output, their
 threads and the server's.
 """
 
@@ -120,7 +120,7 @@ class LoadTest(unittest.TestCase):
             bots = subprocess.Popen([_build.bot_binary(), "--port", str(s.port), "--bots", str(BOTS), "--seconds",
                                      str(SECONDS)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             # The test synchronizes on the bots process's exit, never on a count of status round trips:
-            # those measure the server's speed, not the bots' (D-3240: under ./ci.sh's load a new bots
+            # those measure the server's speed, not the bots' (under ./ci.sh's load a new bots
             # process sat in the kernel, threads in mmap, while the warm server answered 1000 of them).
             # Meanwhile a sampler records the peak RSS (the baseline of the end check) and the most connections
             # open at once (reported, not asserted: a stalled bot may join after the first have left).
@@ -192,7 +192,7 @@ class LoadTest(unittest.TestCase):
 
 
 class StalledReportTest(unittest.TestCase):
-    """The report of a failed wait (D-3240) names the bots process's state and carries its output."""
+    """The report of a failed wait names the bots process's state and carries its output."""
 
     def child(self, code):
         # stdin stays open: a child reading it runs until it is killed

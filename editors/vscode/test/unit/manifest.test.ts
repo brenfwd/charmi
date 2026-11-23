@@ -35,14 +35,14 @@ describe("package.json", () => {
       "charmi.trace.server",
     ]);
     const cmds = pkg.contributes.commands.map((c: any) => c.command).sort();
-    // The test code lenses' commands (phase 5a, decisions D-218) and the audit lens's (phase 7b, D-437).
+    // The test code lenses' commands and the audit lens's.
     expect(cmds).toEqual(["charmi.audit", "charmi.restartServer", "charmi.runBench", "charmi.runTest", "charmi.runTests",
       "charmi.showServerOutput"]);
     expect(pkg.contributes.configuration.properties["charmi.test.command"].default).toBe(
       "charmc test",
     );
     expect(pkg.activationEvents).toContain("onLanguage:charmi");
-    // Phase 5.2 (decisions D-314): the server formats; VS Code's own "Format
+    // The server formats; VS Code's own "Format
     // Document" / "Format Selection" and format-on-save use it with no setup.
     expect(pkg.contributes.configurationDefaults).toEqual({
       "[charmi]": {

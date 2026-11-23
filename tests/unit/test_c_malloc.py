@@ -1,5 +1,5 @@
-"""Phase 7g: `--c-malloc=scudo|charmi`, Charmi's allocator for the C code of a
-static build (decisions D-507..D-513; spec 8.3; docs/checklists/phase7g-c-allocator.md).
+"""`--c-malloc=scudo|charmi`, Charmi's allocator for the C code of a
+static build (spec 8.3; docs/checklists/phase7g-c-allocator.md).
 
 Without a built LLVM-libc:
 
@@ -40,14 +40,14 @@ from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, llvm
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 CM = os.path.join(REPO, "tests", "c_malloc")
 slow = unittest.skipIf(QUICK, "quick tier: the full ./ci.sh runs these")
-# a `--static` build for the host: static executables are Linux-only (decisions D-447)
+# a `--static` build for the host: static executables are Linux-only
 linux_host = unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (D-447)")
 
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
 
 
 class FamilyListTests(unittest.TestCase):
-    """The malloc family is spelled in three places (decisions D-2906): the
+    """The malloc family is spelled in three places: the
     exports of std.heap.cexport, tools/staticlink.py and charmc's driver; and
     a built LLVM-libc's Scudo wrappers must be the same set
     (tools/llvm_libc_bump.py --check-malloc)."""
@@ -178,7 +178,7 @@ class LinkTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.d = self.tmp.name
         fake = make_fake_cc(self.d)
-        # the header probe (`-S`, D-457) needs a real compiler: std.sys's parking lot reads `pthread_*_t` sizes
+        # the header probe (`-S`) needs a real compiler: std.sys's parking lot reads `pthread_*_t` sizes
         self.cc = write(os.path.join(self.d, "wrap", "clang"), "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -S|-E) exec clang "
                         "\"$@\";; esac; done\nexec " + fake + " \"$@\"\n")
         os.chmod(self.cc, 0o755)

@@ -1,4 +1,4 @@
-"""The language server and `List` indexing (phase 11n, decisions D-1730..D-1732): `xs[i]` is checked as
+"""The language server and `List` indexing: `xs[i]` is checked as
 `xs.as_slice()[i]`, so hover on `xs` must still show the list (not the method the compiler calls), the
 element's hover shows its type, an index proven by `i < xs.len()` has no diagnostic, and the loop variables of
 `for (i, x) in xs.enumerate()` hover as `usize` and the element."""

@@ -1,7 +1,7 @@
-"""The language server's item-5 refactors (phase 11aa, decision D-1866): a user-written
+"""The language server's item-5 refactors: a user-written
 two-arm `match` whose second arm is an empty block becomes `if .. is` (11d).  Offered at the
 `match` head only, never over a comment (the rewrite would drop it), and like every action
-only when the edited document still checks (D-1862)."""
+only when the edited document still checks."""
 
 from __future__ import annotations
 

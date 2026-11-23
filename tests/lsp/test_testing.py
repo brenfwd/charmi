@@ -1,5 +1,5 @@
-"""The language server and `test` blocks (phase 5a, decisions D-211,
-D-214, D-218), end to end over JSON-RPC: diagnostics inside test bodies
+"""The language server and `test` blocks
+, end to end over JSON-RPC: diagnostics inside test bodies
 (as `charmc check` reports them), hover on a test (its name, error set and
 docs), definition into std/testing.charmi, completion after `testing.`
 (the API with its docs) and after `u32.` / `T.` (phase 5a's reflection

@@ -12,9 +12,9 @@ Usage (from the repo root):  uv run python examples/check.py
   its entry module, src/main.charmi), at the same optimization levels, and
   must print the `// expect-output:` block of src/main.charmi; a package with
   an `audit.expected.txt` must also print exactly that for `charmc audit
-  --deny-unsafe --require-safety` run in its directory (phase 7b), and a
+  --deny-unsafe --require-safety` run in its directory, and a
   package with a `test.expected.txt` must print exactly that for `charmc
-  test` run in its directory (phase 7c).
+  test` run in its directory.
 * examples/protobuf (its README.md) is two packages: `demo` is checked like
   examples/packages/*, and `charmc test` must pass in `runtime` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
@@ -30,7 +30,7 @@ Usage (from the repo root):  uv run python examples/check.py
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
   nothing on stderr and print its first and last expected lines; and
-  `charmc test` in its directory must pass (decisions D-409, D-421).
+  `charmc test` in its directory must pass.
 * An example with `test` blocks (phase 5a, decisions D-216) is also run
   with `charmc test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
@@ -102,7 +102,7 @@ def host_os():
 def expected_output_here(text):
     """The `// expect-output-<os>:` block for this host's OS when the example
     has one (its output differs per target, like 42_targets), else
-    `// expect-output:` (decisions D-518)."""
+    `// expect-output:`."""
     own = expected_output(text, "// expect-output-" + host_os() + ":")
     if own is not None:
         return own
@@ -201,12 +201,12 @@ def check_tests(path, text):
 
 def expected_errors(text):
     """The `// expect-error:` lines as (file, code, location) the way tests/run_tests.py reads them: file
-    "" for the example itself, `<std>/F` with a std function anchor (D-1482); and the header's problems."""
+    "" for the example itself, `<std>/F` with a std function anchor; and the header's problems."""
     exp = run_tests.parse_expectations(text)
     return {("", code, line) for code, line in exp.errors} | set(exp.other_errors), exp.problems
 
 
-# The cross targets (phase 6h) linked by `zig cc` against stub libraries: the LLVM triple each
+# The cross targets linked by `zig cc` against stub libraries: the LLVM triple each
 # `--emit-llvm` names and zig's target.  Only macOS: a Linux cross build is static (LLVM-libc and
 # the vendored entries of its architecture, below), never a glibc link.
 CROSS = [
@@ -276,7 +276,7 @@ def check_cross(target_args, cwd):
     return None
 
 
-# The examples also built `--static` (LLVM-libc, phase 7d) when the cache
+# The examples also built `--static` (LLVM-libc) when the cache
 # tools/llvm_libc_build.py fills exists.
 STATIC_EXAMPLES = ("01_hello.charmi", "44_fibers.charmi")
 
@@ -416,7 +416,7 @@ def check_package_tests(pkg_dir):
 
 def check_audit(pkg_dir):
     """`audit --deny-unsafe --require-safety` in the package must
-    exit 0 and print the package's `audit.expected.txt` (phase 7b)."""
+    exit 0 and print the package's `audit.expected.txt`."""
     path = os.path.join(pkg_dir, "audit.expected.txt")
     if not os.path.isfile(path):
         return None
@@ -435,7 +435,7 @@ def check_audit(pkg_dir):
 # prefix, expected last line).
 APPLICATIONS = [
     ("minecraft", ["--port", "0"], "listening on 0.0.0.0:", "connections: opened 0, disconnected 0"),
-    # the bots (phase 6.1c, decisions D-421): no bot, so no server is needed
+    # the bots: no bot, so no server is needed
     ("minecraft/bot", ["--bots", "0"], "bots: 0 ran",
      "bots: 0 ran, 0 failed; moves 0, chats sent 0 seen 0, blocks placed 0 broken 0, keep-alives 0"),
 ]
@@ -512,7 +512,7 @@ def check_rejected(path):
         return "malformed header:\n" + "\n".join(problems)
     args = ["check", path, "--error-format=short"]
     # `// check-target: TRIPLE`: the rejection is that target's (a branch
-    # only it takes), checked for it on every host (decisions D-518).
+    # only it takes), checked for it on every host.
     m = CHECK_TARGET.search(text)
     if m is not None:
         args += ["--target", m.group(1)]
@@ -563,7 +563,7 @@ def main(argv=()):
         which = argv[1]
         argv = argv[2:]
     if which == "charmc":
-        # charmc is the compiler (D-1374): HEAD's charmc from the wasm route (D-1951).
+        # charmc is the compiler: HEAD's charmc from the wasm route.
         import compiler as charmc_compiler
         binary = os.environ.get("CHARMC") or charmc_compiler.charmc_binary()
         if not os.path.isfile(binary):

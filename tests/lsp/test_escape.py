@@ -1,10 +1,10 @@
-"""The language server and phase 11m's inferred escape summaries (decisions
-D-1720), end to end over JSON-RPC: hover on a function (its declaration or a
+"""The language server and phase 11m's inferred escape summaries
+, end to end over JSON-RPC: hover on a function (its declaration or a
 call) names, for each parameter that can hold a reference, whether a call
 borrows it for the call only or the function may keep or return it; a
 function whose parameters hold no reference and a generic get no such line.
 A parameter stored behind another inside a handle names that parameter
-(D-2853).  Boundary annotations (D-1721): a parameter declared `@noescape` / `@escapes`
+Boundary annotations: a parameter declared `@noescape` / `@escapes`
 says so in the hover, hover on the attribute explains it, and completion after
 `@` before a parameter offers both."""
 
@@ -93,10 +93,10 @@ class EscapeHoverTest(unittest.TestCase):
         self.assertIn("`b` is borrowed for the call only", text)
 
     def test_no_reference_parameters_no_line(self):
-        self.assertNotIn("inferred (D-1720)", self.hover("fn count", 3))
+        self.assertNotIn("inferred", self.hover("fn count", 3))
 
     def test_generic_no_line(self):
-        self.assertNotIn("inferred (D-1720)", self.hover("fn size", 3))
+        self.assertNotIn("inferred", self.hover("fn size", 3))
 
     def test_hover_on_parameter_read_only(self):
         text = self.hover("chars: []u8) void {\n        if chars", 1)
@@ -249,7 +249,7 @@ class EscapeBehindTest(unittest.TestCase):
     def test_stored_behind_names_the_target(self):
         line, ch = find(BEHIND_PROGRAM, "fn spawn_into", 0, 3)
         text = hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
-        # `x` reaches the fiber through a raw anchor, so it also counts as returned (untracked, D-1720).
+        # `x` reaches the fiber through a raw anchor, so it also counts as returned (untracked).
         self.assertIn("`x` may be returned and kept (stored behind `q`)", text)
         self.assertIn("`q` may be returned and kept;", text)
 

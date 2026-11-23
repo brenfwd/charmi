@@ -1,7 +1,7 @@
 // End to end: the bundled server (dist/server/charmc.wasm, built by `bun run
 // bundle-server`) under dist/wasm-host.js answers diagnostics and hover on a
 // small file, launched exactly as the extension launches it (resolveServer's
-// bundled launch; decisions D-2110, D-2111).  Skipped when dist/server is not
+// bundled launch).  Skipped when dist/server is not
 // built or no Node is found (findNode): the host needs Node's WASI, which VS
 // Code's own Node provides.
 import { describe, expect, test } from "bun:test";
@@ -103,7 +103,7 @@ describe.skipIf(bundled === undefined)("the bundled wasm server", () => {
       c.send("textDocument/hover", { textDocument: { uri }, position: { line: 3, character: 13 } }, 2);
       const hover = await c.wait((m) => m.id === 2);
       expect(JSON.stringify(hover.result.contents)).toContain("fn add(a: i32, b: i32) i32");
-      // Every bundle (the checked-in seed included, which postdates 1e8378e2) normalizes Windows drive URIs under WASI (D-2461):
+      // Every bundle (the checked-in seed included, which postdates 1e8378e2) normalizes Windows drive URIs under WASI:
       // uri_to_path maps file:///C%3A/... and file:///c:/... to /c/..., which relatedInformation emits via path_to_uri.
       const winSrc = "const L = linear struct { v: i32 }\npub fn f() i32 {\n    let a = L { v: 1 }\n    let b = a\n    let c = a\n    b.v + c.v\n}\n";
       for (const winUri of ["file:///C%3A/proj/win.charmi", "file:///d:/proj/win2.charmi"]) {

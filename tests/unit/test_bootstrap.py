@@ -1,4 +1,4 @@
-"""scripts/bootstrap.sh (phase 8z item 1, decisions D-1361) against a fake
+"""scripts/bootstrap.sh against a fake
 3-line "compiler": argument handling, `--stage1`, the report, a stage-2 /
 stage-3 mismatch (exit 1) and a killed stage reported as a crash.  No charmc
 is built; CHARMI_BOOTSTRAP_SCOPE= runs the stages without a systemd scope and
@@ -17,7 +17,7 @@ SCRIPT = os.path.join(ROOT, "scripts", "bootstrap.sh")
 
 # Writes its arguments to the `-o` file (so every stage's output is the same)
 # and the IR file; mode "differ" makes the output depend on the compiler's
-# own path, mode "irdiffer" only the IR (D-1872), mode "kill" makes it die by
+# own path, mode "irdiffer" only the IR, mode "kill" makes it die by
 # SIGKILL.
 FAKE = """#!/bin/sh
 case "@MODE@" in kill) kill -9 $$ ;; esac
@@ -71,7 +71,7 @@ class BootstrapScriptTests(unittest.TestCase):
         self.assertIn("stage 2 and stage 3 differ", self.report(out))
 
     def test_ir_mismatch(self) -> None:
-        # identical binaries, different unoptimized IR: at -O2 LLVM could hide such a difference (D-1872)
+        # identical binaries, different unoptimized IR: at -O2 LLVM could hide such a difference
         p, out = self.run_script("irdiffer")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("stage 2 and stage 3 differ", self.report(out))
@@ -210,7 +210,7 @@ class CiOptionLoopTests(unittest.TestCase):
 
 
 class BootstrapDocTests(unittest.TestCase):
-    """docs/bootstrap.md's fenced commands (phase 8za item 9): every
+    """docs/bootstrap.md's fenced commands: every
     scripts/bootstrap.sh option they use exists, and the last bootstrap run,
     if there is one, passed.  Nothing is rebuilt."""
 
@@ -250,7 +250,7 @@ class BootstrapDocTests(unittest.TestCase):
 
 
 class WasmRouteTests(unittest.TestCase):
-    """The tests' charmc from the wasm route (D-1951): tests/compiler.py's choice and keys, and
+    """The tests' charmc from the wasm route: tests/compiler.py's choice and keys, and
     bootstrap/wasm_bootstrap.sh's `--stop-after` (nothing is built)."""
 
     WASM = os.path.join(ROOT, "bootstrap", "wasm_bootstrap.sh")
@@ -305,7 +305,7 @@ class WasmRouteTests(unittest.TestCase):
             return f.read()
 
     def test_the_head_build_splits_as_head_does(self) -> None:
-        # The seed's commit splits -O2 code generation only when asked; this tree by default (D-3340).
+        # The seed's commit splits -O2 code generation only when asked; this tree by default.
         # Unasked, the wasm route's HEAD charmc differed from stage 2 (ci.sh --bootstrap, integ train 2).
         self.assertIn("CHARMI_CODEGEN_SPLIT=auto\n", self.head_env("O2"))
         self.assertNotIn("CHARMI_CODEGEN_SPLIT", self.head_env("O0"))

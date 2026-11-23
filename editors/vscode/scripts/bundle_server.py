@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the extension's bundled language server, dist/server/ (decisions D-1960, D-1961):
+"""Builds the extension's bundled language server, dist/server/:
 
     uv run python editors/vscode/scripts/bundle_server.py              # charmc.wasm from this tree
     uv run python editors/vscode/scripts/bundle_server.py --from-seed  # unpack the wasm seed (deps cache) instead

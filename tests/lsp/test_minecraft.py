@@ -1,5 +1,5 @@
-"""The language server over examples/minecraft (slice 6.1a, decisions
-D-409; the bots' package from 6.1c, D-421): opening each of the
+"""The language server over examples/minecraft (slice 6.1a,
+; the bots' package from 6.1c): opening each of the
 packages' modules publishes no diagnostics --
 the application's code is clean in the editor as on the command line (its
 macros, comptime codec and `test` blocks included) -- and hover on the
