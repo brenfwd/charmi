@@ -1,5 +1,5 @@
 """Usage: fixpriv.py FILE... -- loop: `./x check` the files; for each type named in a privacy error
-(N007/N008) open its members with open_members.py (--mut) in the file of its module.  Prints what is left."""
+(N0101/N0102) open its members with open_members.py (--mut) in the file of its module.  Prints what is left."""
 import os, re, subprocess, sys
 files = sys.argv[1:]
 D = os.path.dirname(os.path.abspath(__file__))

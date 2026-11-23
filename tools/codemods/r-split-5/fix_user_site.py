@@ -1,4 +1,4 @@
-"""Usage: fix_user_site.py LOG... -- read N007 / N008 privacy errors a user program got from a split std type
+"""Usage: fix_user_site.py LOG... -- read N0101 / N0102 privacy errors a user program got from a split std type
 (`std.pipe.framers.Switch(Xor).put` is private; `cannot construct std.sync.channels.Consumer(u64)`: fields
 `ch`, `live` are private) and make those members `pub(package)` in the module that defines the type: generic std code
 of a sibling module is only checked when a program instantiates it.  Prints what it opened."""
@@ -6,13 +6,13 @@ import re, sys, os
 todo = {}
 for log in sys.argv[1:]:
     for line in open(log).read().split("\n"):
-        m = re.search(r"error\[N007\]: `(std(?:\.\w+)+?)(?:\([^`]*\))?\.(\w+)` is private to the module", line)
+        m = re.search(r"error\[N0101\]: `(std(?:\.\w+)+?)(?:\([^`]*\))?\.(\w+)` is private to the module", line)
         if m:
             todo.setdefault(m.group(1), set()).add(m.group(2)); continue
-        m = re.search(r"error\[N008\]: cannot construct `(std(?:\.\w+)+?)(?:\([^`]*\))?` outside its module: fields? (.*) (?:is|are) private", line)
+        m = re.search(r"error\[N0102\]: cannot construct `(std(?:\.\w+)+?)(?:\([^`]*\))?` outside its module: fields? (.*) (?:is|are) private", line)
         if m:
             todo.setdefault(m.group(1), set()).update(re.findall(r"`(\w+)`", m.group(2))); continue
-        m = re.search(r"error\[N008\]: field `(\w+)` of `(std(?:\.\w+)+?)(?:\([^`]*\))?` is private", line)
+        m = re.search(r"error\[N0102\]: field `(\w+)` of `(std(?:\.\w+)+?)(?:\([^`]*\))?` is private", line)
         if m:
             todo.setdefault(m.group(2), set()).add(m.group(1))
 for path_type, members in sorted(todo.items()):

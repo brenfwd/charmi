@@ -291,6 +291,7 @@ pub(package) fn state_at(st: *mut GpaState) usize {
     unsafe { addr_of(@bit_cast(*mut u8, st)) }
 }
 
+// SAFETY: `a` is an aligned word every thread accesses atomically.
 pub(package) unsafe fn word(a: usize) *mut usize {
     // SAFETY: the caller's guarantee.
     unsafe { @bit_cast(*mut usize, ptr_at(a)) }
@@ -327,11 +328,13 @@ pub(package) fn thread_stripe() usize {
     }
 }
 
+// SAFETY: `k` is a lock word of a live Gpa state.
 pub(package) unsafe fn lock_class(k: usize) void {
     // SAFETY: the caller's guarantee: `k` holds the record's lock word.
     unsafe { sys.lock_word(@bit_cast(*mut u32, ptr_at(k))) }
 }
 
+// SAFETY: as `lock_class`, the lock held by the caller.
 pub(package) unsafe fn unlock_class(k: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe { sys.unlock_word(@bit_cast(*mut u32, ptr_at(k))) }
@@ -365,6 +368,8 @@ fn slack_at(cr: Credit, i: usize) usize {
     cr.first +% (i & (PEAK_STRIPES -% 1)) *% cr.step
 }
 
+// Spends `n` bytes of the stripe `i`'s slack.
+// SAFETY: `cr` names words every thread accesses atomically.
 unsafe fn charge(cr: Credit, i: usize, n: usize) void {
     let own = slack_at(cr, i)
     // SAFETY: the caller's guarantee.
@@ -398,6 +403,8 @@ unsafe fn charge(cr: Credit, i: usize, n: usize) void {
     }
 }
 
+// Spends `n` bytes of the slack of the heap `k`; false when that left a debt.
+// SAFETY: `k` is a heap of a live Gpa state, locked by the caller.
 pub(package) unsafe fn spend(k: usize, n: usize) bool {
     // SAFETY: the caller's guarantee; `live_and_peak` reads the word atomically.
     unsafe {
@@ -407,11 +414,18 @@ pub(package) unsafe fn spend(k: usize, n: usize) bool {
     }
 }
 
+// Gives `n` bytes back as the slack of the heap `k`.
+// SAFETY: as `spend`.
 pub(package) unsafe fn give(k: usize, n: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe { sys.atomic_store(usize, word(k +% H_SLACK), load(k +% H_SLACK) +% n, sys.RELAXED) }
 }
 
+// Clears the debt `spend` left in the heap `k`: under the peak's lock, takes
+// the other heaps' slack (each under its own lock) until the debt is
+// covered, and raises the peak by what is still missing.  The peak's lock
+// comes before any heap's (`gpa_lock_all` takes it first).
+// SAFETY: `k` is a heap of the live Gpa state `st`, not locked by the caller.
 pub(package) unsafe fn settle(st: *mut GpaState, k: usize) void {
     let s = state_at(st)
     // SAFETY: the caller's guarantee; every slack word is changed under its
@@ -451,11 +465,15 @@ pub(package) unsafe fn settle(st: *mut GpaState, k: usize) void {
     }
 }
 
+// Gives `n` bytes back as the stripe `i`'s slack.
+// SAFETY: as `charge`.
 unsafe fn refund(cr: Credit, i: usize, n: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe { let _ = sys.atomic_add(usize, word(slack_at(cr, i)), n, sys.RELAXED) }
 }
 
+// The live bytes and the peak: exact when no call runs at the same time.
+// SAFETY: as `charge`.
 pub(package) unsafe fn live_and_peak(cr: Credit) (usize, usize) {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -483,16 +501,22 @@ pub(package) fn gpa_credit(st: *mut GpaState) Credit {
     Credit { first: s +% H_SLACK, step: STRIPE_REC, peak: s +% G_PEAK, lock: s +% G_PEAK_LOCK }
 }
 
+// Adds 1 to the shared counter at `off` (G_BAD, G_MAPS, G_UNMAPS).
+// SAFETY: `st` is a live Gpa state and `off` one of its atomic counters.
 unsafe fn count(st: *mut GpaState, off: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe { let _ = sys.atomic_add(usize, word(state_at(st) +% off), 1, sys.RELAXED) }
 }
 
+// SAFETY: `st` is a live Gpa state.
 unsafe fn bad_free(st: *mut GpaState) void {
     // SAFETY: the caller's guarantee.
     unsafe { count(st, G_BAD) }
 }
 
+// A cached mapping of at least `total` bytes (at most twice that), taken
+// out of the cache, or 0.  Only blocks aligned to at most HDR are cached.
+// SAFETY: `st` is a live Gpa state; the cache's lock is held.
 unsafe fn cache_take(st: *mut GpaState, total: usize) (usize, usize) {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -511,6 +535,9 @@ unsafe fn cache_take(st: *mut GpaState, total: usize) (usize, usize) {
     }
 }
 
+// Keeps the mapping `base` of `total` bytes for reuse; false when the
+// cache is full or the mapping too large (the caller unmaps it).
+// SAFETY: as `cache_take`.
 unsafe fn cache_put(st: *mut GpaState, base: usize, total: usize) bool {
     if total > CACHE_MAX { return false }
     // SAFETY: the caller's guarantee.
@@ -529,6 +556,11 @@ unsafe fn cache_put(st: *mut GpaState, base: usize, total: usize) bool {
     }
 }
 
+// Pushes `b` on the doubly linked list whose head is the word `head`; `b`'s
+// links are at `b + at` (next) and `b + at + 8` (prev): a heap's slabs
+// (SLABS_LINK), its slabs of a class with room (ROOM_LINK), its large blocks
+// (LIVE_LINK).
+// SAFETY: `head` is a list of a locked heap, `b` a slab or large header not on it.
 pub(package) unsafe fn list_push(head: usize, b: usize, at: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -540,6 +572,8 @@ pub(package) unsafe fn list_push(head: usize, b: usize, at: usize) void {
     }
 }
 
+// Takes `b` off the list `head` (as `list_push`).
+// SAFETY: `head` is a list of a locked heap and `b` is on it.
 unsafe fn list_unlink(head: usize, b: usize, at: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -550,6 +584,10 @@ unsafe fn list_unlink(head: usize, b: usize, at: usize) void {
     }
 }
 
+// Puts a fresh slab of class `c` on the heap `k`'s slabs and on its list
+// `rl` of the class's slabs with room; false when the backing has no
+// memory.  Apart from `gpa_alloc` to keep its frame small (it is a layer).
+// SAFETY: `k` is a locked heap of the live Gpa state `st`, `rl` its list of class `c`.
 unsafe fn refill(st: *mut GpaState, backing: Allocator, k: usize, rl: usize, c: usize) bool {
     let size = slab_size(c)
     let Ok(slab) = backing.bytes(size, HDR) else { return false }
@@ -568,6 +606,8 @@ unsafe fn refill(st: *mut GpaState, backing: Allocator, k: usize, rl: usize, c: 
     true
 }
 
+// True when the slab `s` of class `c` has no free slot and no room to carve one.
+// SAFETY: `s` is a slab of a locked heap.
 unsafe fn slab_full(s: usize, c: usize) bool {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -582,6 +622,11 @@ fn slot_of(s: usize, c: usize, t: usize) usize {
     s +% SLAB_HDR +% (t -% s -% SLAB_HDR) / step *% step
 }
 
+// A slot of the slab `s` (the head of the heap `k`'s list `rl` of class
+// `c`): its first free slot, else a fresh one carved from its tail.  A full
+// slab leaves the list; an empty one taken is the heap's kept slab, no longer
+// empty (one empty slab per class is kept to stop alloc/free churn).
+// SAFETY: `k` is a locked heap, `s` on its list `rl` (so it has room).
 unsafe fn take_slot(k: usize, rl: usize, c: usize, s: usize) usize {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -600,6 +645,9 @@ unsafe fn take_slot(k: usize, rl: usize, c: usize, s: usize) usize {
     }
 }
 
+// The tag of a fresh block of class `c` aligned to `align` and its offset
+// in its slab; (0, 0) when the backing has no memory.
+// SAFETY: `k` is a locked heap of the live Gpa state `st`.
 pub(package) unsafe fn small_block(
     st: *mut GpaState,
     backing: Allocator,
@@ -618,6 +666,10 @@ pub(package) unsafe fn small_block(
     }
 }
 
+// Gives the empty slab `s` back to the backing: it leaves the heap `k`'s
+// list `rl` of slabs with room and its slabs.
+// SAFETY: `k` is a locked heap of the live Gpa state `st`; `s` is its slab
+// on the list `rl`, every slot of it free.
 unsafe fn release_slab(st: *mut GpaState, backing: Allocator, k: usize, rl: usize, s: usize) void {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -628,6 +680,9 @@ unsafe fn release_slab(st: *mut GpaState, backing: Allocator, k: usize, rl: usiz
     }
 }
 
+// The header of a fresh large block (from the cache or the backing), its
+// base and total recorded; 0 when there is no memory.
+// SAFETY: `st` is a live Gpa state whose heap the caller has locked.
 pub(package) unsafe fn large_block(
     st: *mut GpaState,
     backing: Allocator,
@@ -657,6 +712,10 @@ pub(package) unsafe fn large_block(
     }
 }
 
+// The tag of what looks like a live block at `p` (read before any lock),
+// or 0.
+// SAFETY: `p` came from a Gpa (a double free is detected by the tag's
+// magic, best effort).
 pub(package) unsafe fn tag_of(p: *mut u8) usize {
     let a = addr_of(p)
     // SAFETY: the caller's guarantee (see above).
@@ -668,6 +727,8 @@ pub(package) unsafe fn tag_of(p: *mut u8) usize {
     a -% TAG
 }
 
+// The tag of the live block `p`, or 0, counted in `bad_frees`.
+// SAFETY: as `tag_of`; `st` is a live Gpa state.
 pub(package) unsafe fn live_tag(st: *mut GpaState, p: *mut u8) usize {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -677,6 +738,10 @@ pub(package) unsafe fn live_tag(st: *mut GpaState, p: *mut u8) usize {
     }
 }
 
+// The heap record of the live block whose tag is `t`, locked; 0 (and
+// unlocked, counted in `bad_frees`) when another thread freed the block
+// since its tag was read.
+// SAFETY: `t` is the tag of a block of the live Gpa state `st`.
 pub(package) unsafe fn lock_owner(st: *mut GpaState, t: usize) usize {
     // SAFETY: the caller's guarantee.
     unsafe {
@@ -691,6 +756,12 @@ pub(package) unsafe fn lock_owner(st: *mut GpaState, t: usize) usize {
     }
 }
 
+// Puts the slot of the freed tag `t` of class `c` on its slab's free slots
+// (and the slab on its heap's list of slabs with room, if it was full); when
+// that empties the slab, it is kept (the heap's first empty one of the
+// class) or given back.  Apart from `gpa_free` to keep its frame small.
+// SAFETY: `k` is the locked heap of the live Gpa state `st` that `t`
+// belongs to; `t` is the tag of a live block of class `c`.
 pub(package) unsafe fn free_small(
     st: *mut GpaState,
     backing: Allocator,
@@ -722,6 +793,9 @@ pub(package) unsafe fn free_small(
     }
 }
 
+// Takes the large block `hdr` off its heap's list and gives its mapping to
+// the cache or back to the backing.
+// SAFETY: `k` is the locked heap of the live Gpa state `st` whose list holds `hdr`.
 pub(package) unsafe fn free_large(
     st: *mut GpaState,
     backing: Allocator,
@@ -750,6 +824,8 @@ pub(package) unsafe fn free_large(
     }
 }
 
+// `gpa_resize` without the Valgrind requests.
+// SAFETY: as `live_tag`.
 pub(package) unsafe fn resize_block(
     st: *mut GpaState,
     backing: Allocator,
@@ -915,6 +991,9 @@ pub(package) fn process_state() *mut u8
 // Whether the build checks leaks (`--leak-check`): a compile-time constant.
 pub(package) fn leak_checked() bool
 
+// The C library's `free_sized(p, size)` when the target's <stdlib.h>
+// declares it, else `free(p)`.
+// SAFETY: `p` is a live block of `malloc(size)`
 @intrinsic("heap.c_free")
 unsafe fn c_free(p: *mut u8, size: usize) void
 
@@ -968,6 +1047,7 @@ fn platform_credit() Credit {
     }
 }
 
+// SAFETY: `a` is a counter word of the global.
 unsafe fn bump_word(a: usize, n: usize) void {
     // SAFETY: the caller's guarantee; every access is atomic.
     unsafe { let _ = sys.atomic_add(usize, word(a), n, sys.RELAXED) }
@@ -1000,6 +1080,7 @@ fn platform_alloc(size: usize, align: usize) AllocError!*mut u8 {
     }
 }
 
+// SAFETY: `p` is a live block of `platform_alloc(size, align)`.
 unsafe fn platform_free(p: *mut u8, size: usize, align: usize) void {
     let s = stripe()
     // SAFETY: the caller's guarantee; a block of `posix_memalign` takes
@@ -1018,6 +1099,9 @@ fn platform_resize(old_size: usize, new_size: usize) bool {
     new_size == old_size and new_size > 0
 }
 
+// C's `realloc` for a block of `malloc` (one of `posix_memalign` cannot
+// keep its alignment through `realloc`: None, the caller copies).
+// SAFETY: `p` is a live block of `platform_alloc(old_size, align)`.
 unsafe fn platform_remap(p: *mut u8, old_size: usize, new_size: usize, align: usize) ?*mut u8 {
     if align > c_max_align() or bad_request(new_size, align) { return None }
     // SAFETY: the caller's guarantee: a block of `malloc`.
@@ -1111,6 +1195,8 @@ const ProcessAllocator = @satisfies(mem.RawAllocator) struct {
 
 pub(package) const PROCESS = ProcessAllocator { unused: 0 }
 
+// A large block (class LARGE) has an HDR-byte header ending in its tag: its
+// mapping's base and size, its links in its heap's list of large blocks.
 pub(package) const HDR: usize = 64
 
 pub const GpaState = struct {
