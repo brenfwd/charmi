@@ -66,9 +66,9 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
      CI_STAGES, "the test machinery (no bootstrap: it does not build charmc)"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
     (("docs/bootstrap.md",), ("corpus",), "tests/unit/test_bootstrap.py reads its fenced commands"),
-    (("docs/spec.md",), ("corpus", "vscode", "performance"),
+    (("docs/spec/*",), ("corpus", "vscode", "performance"),
      "tests/unit/test_phase6d.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
-    (("docs/internals.md",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
+    (("docs/internals/*",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
     (("docs/minecraft-protocol.md",), ("minecraft", "static"), "tests/minecraft/test_data.py (static runs it too)"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
      "documentation"),

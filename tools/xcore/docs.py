@@ -123,28 +123,84 @@ def print_heading_search(query: str) -> int:
     return 0
 
 
+def find_doc_dir(name: str) -> str | None:
+    """A directory of Markdown files that is one document split into chapters (docs/spec/: `index.md` and one file
+    per chapter), named as a path or a docs name; None when there is none."""
+    for cand in (name, os.path.join(T.ROOT, name), os.path.join(T.ROOT, T.doc_dir(), name)):
+        if os.path.isfile(os.path.join(cand, "index.md")):
+            return cand
+    return None
+
+
+def dir_files(directory: str) -> list[str]:
+    """The Markdown files of a split document: the index first, then the chapters in name order."""
+    names = sorted(f for f in os.listdir(directory) if f.endswith(".md") and f != "index.md")
+    return [os.path.join(directory, f) for f in ["index.md", *names]]
+
+
+def section_hits(sections: list[Entry], query: str) -> list[Entry]:
+    """The headings containing `query` (lower case); the exact ones (or starting with it and a space) when there are any."""
+    hits = [e for e in sections if query in e.name.lower()]
+    exact = [e for e in hits if e.name.lower() == query or e.name.lower().startswith(query + " ")]
+    return exact or hits
+
+
+def cmd_doc_dir(args: argparse.Namespace, directory: str) -> int:
+    """`x doc NAME` over a split document: no heading lists every file's headings; a heading is looked up in all
+    the files (one match: its section; several: where each is)."""
+    files = dir_files(directory)
+    if not args.query:
+        ok = [doc_in_file(path, args, quiet=bool(args.k)) == 0 for path in files]
+        if args.k and not any(ok):
+            print(f"no heading in {os.path.relpath(directory, T.ROOT)}/ matches /{args.k}/", file=sys.stderr)
+        return 0 if any(ok) or not args.k else 1
+    query = " ".join(args.query).lower()
+    found = [(path, section_hits(md_entries(read_lines(path)), query)) for path in files]
+    found = [(path, hits) for path, hits in found if hits]
+    exact = [(path, hits) for path, hits in found if any(e.name.lower() == query for e in hits)]
+    found = exact or found
+    if not found:
+        print(f"no heading in {os.path.relpath(directory, T.ROOT)}/ contains `{query}` ({xcore.PROG} doc {args.file} lists the headings)")
+        return 1
+    if len(found) == 1:
+        return doc_in_file(found[0][0], args)
+    print(f"{sum(len(h) for _, h in found)} headings match in {len(found)} files; pass a longer query or a file:")
+    for path, hits in found:
+        rel = os.path.relpath(path, T.ROOT)
+        print("\n".join(f"{rel}:{e.start}-{e.end}\t{shorten(e.text)}" for e in hits[:10]))
+    return 0
+
+
 def cmd_doc(args: argparse.Namespace) -> int:
     path = find_doc(args.file)
     if path is None:
+        directory = find_doc_dir(args.file)
+        if directory:
+            return cmd_doc_dir(args, directory)
         return print_heading_search(" ".join([args.file, *args.query]))
+    return doc_in_file(path, args)
+
+
+def doc_in_file(path: str, args: argparse.Namespace, quiet: bool = False) -> int:
+    """The headings of one file, or its section matching the query; `quiet`: nothing when no heading matches."""
     lines = read_lines(path)
     sections = md_entries(lines)
     rel = os.path.relpath(path, T.ROOT)
     overview = args.items or args.lead is not None
     if not args.query:
+        keep = matcher(args.k)
+        shown = [e for e in sections if (keep(e.name) if args.k else e.depth <= args.depth)]
+        if quiet and not shown:
+            return 1
         print(f"== {rel} ({len(lines)} lines)")
         if overview:
             return print_overview(lines, sections, 1, len(lines), args)
-        keep = matcher(args.k)
-        shown = [e for e in sections if (keep(e.name) if args.k else e.depth <= args.depth)]
         print_entries(shown)
         if not shown:
             print(f"no heading in {rel} matches /{args.k}/", file=sys.stderr)
         return 0 if shown else 1
     query = " ".join(args.query).lower()
-    hits = [e for e in sections if query in e.name.lower()]
-    exact = [e for e in hits if e.name.lower() == query or e.name.lower().startswith(query + " ")]
-    hits = exact or hits
+    hits = section_hits(sections, query)
     if not hits:
         print(f"no heading in {rel} contains `{query}` ({xcore.PROG} doc {args.file} lists the headings)")
         return 1

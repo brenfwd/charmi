@@ -166,7 +166,7 @@ charmc/src/lsp/   (one .charmi module of each name; `charmc lsp` starts the serv
   output goes to a private duplicate of fd 1, and fd 1 / `sys.stdout` are
   redirected to stderr, so a stray `print` in the compiler cannot corrupt the
   stream.
-* **Analysis** (`analysis.py`) calls the stage APIs of `docs/internals.md`
+* **Analysis** (`analysis.py`) calls the stage APIs of `docs/internals/index.md`
   (`parser.parse`, `resolve.resolve`, `sema.check`, `lower.lower_program`,
   `linearity.check_program`, `borrow.check_program`, `ranges.check_program`,
   `callgraph.check_program` -- P006, phase 3d; its run-time roots and

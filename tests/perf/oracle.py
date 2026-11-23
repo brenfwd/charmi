@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The equivalence oracle of a compiler performance change (decisions D-1870, docs/internals.md "Phase times").
+"""The equivalence oracle of a compiler performance change (decisions D-1870, docs/internals/12-driver-and-cli.md "Phase times").
 
     uv run python tests/perf/oracle.py record CHARMC OUT.json [-j N]
     uv run python tests/perf/oracle.py compare A.json B.json

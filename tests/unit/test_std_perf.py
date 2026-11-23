@@ -20,8 +20,8 @@ Phase 6e (std.compress, decisions D-361..D-366; ``Compress``, marked
 ``@performance`` so ./ci.sh runs it in its serial stage): at ``-O2``, inflate
 of 16 MiB of zlib-level-6 word text >= 80 MB/s of output, deflate of it at
 level 1 >= 30 MB/s and at level 6 >= 10 MB/s of input (measured 2026-11-02:
-about 205, 118 and 29 MB/s); the level-6 size of the corpus (docs/spec.md,
-docs/internals.md, std/collections.charmi, std/str/format.charmi) within 5%
+about 205, 118 and 29 MB/s); the level-6 size of the corpus (docs/spec/*.md,
+docs/internals/*.md, std/collections.charmi, std/str/format.charmi) within 5%
 of Python's ``zlib.compress(level=6)`` (measured: 171,618 vs 171,344 bytes, +0.2%); ``import
 std.compress`` adds under 2 s of CPU to ``check`` of hello; the inflater's
 match-copy loop calls nothing.
@@ -241,12 +241,22 @@ pub fn main() i32 {
 }
 """
 
-CORPUS_FILES = ["docs/spec.md", "docs/internals.md", "std/collections.charmi", "std/str/format.charmi"]
+CORPUS_FILES = ["docs/spec", "docs/internals", "std/collections.charmi", "std/str/format.charmi"]
+
+
+def read_corpus_file(rel: str) -> bytes:
+    """A file, or a directory of Markdown chapters (docs/spec/: the split spec) read in name order."""
+    path = os.path.join(ROOT, rel)
+    names = sorted(os.listdir(path)) if os.path.isdir(path) else [None]
+    out = b""
+    for name in names:
+        with open(os.path.join(path, name) if name else path, "rb") as fh:
+            out += fh.read()
+    return out
 
 
 def word_text(n: int) -> bytes:
-    with open(os.path.join(ROOT, "docs", "spec.md"), "rb") as fh:
-        words = fh.read().split()
+    words = read_corpus_file("docs/spec").split()
     rng = random.Random(6005)
     out = bytearray()
     while len(out) < n:
@@ -263,8 +273,7 @@ class Compress(Tmp):
             fh.write(zlib.compress(text, 6))
         corpus = b""
         for f in CORPUS_FILES:
-            with open(os.path.join(ROOT, f), "rb") as fh:
-                corpus += fh.read()
+            corpus += read_corpus_file(f)
         with open(os.path.join(self.tmp, "corpus.txt"), "wb") as fh:
             fh.write(corpus)
         exe = self.build(COMPRESS)

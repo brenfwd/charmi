@@ -19,8 +19,8 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
 - `examples/` — numbered teaching programs, plus larger ones: `minecraft/` (a server: the main real-code testbed for
   ergonomics), `protobuf/` (goal: all translation inside a macro, fully DRY), network demos.
 - `editors/vscode/` — extension; the LSP also runs as WASI wasm (`bundle_server.py`, web build).
-- `docs/` — `spec.md` (§11 = phase/slice tracker), `decisions.md` (D-NNNN log, ~24k lines), `backlog.md`, `std.md`,
-  `internals.md`, `idioms.md`, `bootstrap.md`, `lsp.md`, `checklists/` (~150 slice checklists), ergonomics write-ups.
+- `docs/` — `spec/` (chapter 11 = phase/slice tracker), `decisions.md` (D-NNNN log, ~24k lines), `backlog.md`, `std/`,
+  `internals/`, `idioms.md`, `bootstrap.md`, `lsp.md`, `checklists/` (~150 slice checklists), ergonomics write-ups.
 - `tools/` — `affected.py` (path → CI stages, `--gate`), `irhash.py` (IR-hash oracle for cross/static),
   `wasm_seed.py`, `master_ci.sh`, `ci_remote*.sh`, `llvm_config.py`, and `coord/` (`./x` helpers: `gate.sh`,
   `gatepush.sh`, `merge_queue.py`, `clean_wave.py`, `seed_step.py`, `rebase_auto.sh`, `regen.sh`, `decisions.py`,

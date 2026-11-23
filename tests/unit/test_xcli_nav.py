@@ -936,6 +936,27 @@ class CtxTest(unittest.TestCase):
         self.assertIn("[4.6 Defer 3-8] text marker here", out)
         self.assertIn("[4.6.1 Inner 6-8] marker deeper", out)
 
+    def test_doc_over_a_split_document_searches_all_its_files(self):
+        os.makedirs(os.path.join(self.root, "docs", "spec"))
+        self.write("docs/spec/index.md", "# Spec\n\nintro\n")
+        self.write("docs/spec/01-types.md", "## 1. Types\n\nints\n\n### Defer\nin types\n")
+        self.write("docs/spec/02-flow.md", "## 2. Flow\n\nloops\n\n### Defer later\nin flow\n")
+        _, out = self.run_ctx("doc", "spec")
+        self.assertIn("== docs/spec/index.md", out)
+        self.assertIn("== docs/spec/02-flow.md (7 lines)", out)
+        _, out = self.run_ctx("doc", "spec", "Flow")
+        self.assertIn("== docs/spec/02-flow.md:1-7", out)
+        _, out = self.run_ctx("doc", "spec", "defer")  # an exact heading wins over a longer one
+        self.assertIn("== docs/spec/01-types.md:5-7", out)
+        _, out = self.run_ctx("doc", "spec", "def")
+        self.assertIn("2 headings match in 2 files", out)
+        self.assertIn("docs/spec/01-types.md:5-7\t### Defer", out)
+        _, out = self.run_ctx("doc", "spec", "defer later")
+        self.assertIn("in flow", out)
+        _, out = self.run_ctx("doc", "spec", "-k", "Types")
+        self.assertIn("docs/spec/01-types.md", out)
+        self.assertNotIn("02-flow.md", out)
+
     def test_uses_name_the_declaration_with_its_range(self):
         self.git("init", "-q")
         self.commit_all("init")

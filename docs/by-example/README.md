@@ -107,10 +107,10 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 
 - [Getting started](../getting-started.md): install, packages, dependencies, profiles, and a Rust-to-Charmi mapping.
 - [docs/idioms.md](../idioms.md): rules for idiomatic Charmi, each with a before and after.
-- [docs/std.md](../std.md): the standard library in detail, including what these pages leave out (RSA,
+- [docs/std/index.md](../std/index.md): the standard library in detail, including what these pages leave out (RSA,
   ChaCha20-Poly1305, streaming compression, `std.arch` and run-time CPU dispatch, `std.pipe` layers).
 - Creating a package, dependencies and profiles are in [Getting started](../getting-started.md).
-- [docs/spec.md](../spec.md): the specification.
+- [docs/spec/index.md](../spec/index.md): the specification.
 - [examples/](../../examples/README.md): longer programs.
 
 ## For contributors: adding a page

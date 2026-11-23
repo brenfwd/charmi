@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test runner for charmc (spec 8.4, 10; docs/internals.md "Tests").
+"""Test runner for charmc (spec 8.4, 10; docs/internals/20-tests.md "Tests").
 
 Test kinds:
 

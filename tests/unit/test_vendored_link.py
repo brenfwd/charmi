@@ -1,4 +1,4 @@
-"""std's vendored dependencies link with no flags (docs/internals.md "Vendored dependencies").
+"""std's vendored dependencies link with no flags (docs/internals/14-standard-library.md "Vendored dependencies").
 
 tests/vendored/main.charmi imports std.db.sqlite (SQLite) and std.awslc / std.crypto (aws-lc).  charmc finds
 their static archives in the LLVM-libc cache itself: a `--static` build for x86_64 and for aarch64 runs (aarch64

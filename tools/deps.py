@@ -10,7 +10,7 @@
 
 ``add`` downloads URL once, hashes it, caches it as NAME's tree and appends ``[NAME]`` (a ``build = "c-sources"``
 entry, ``version`` from the url unless given) to third_party/deps.toml; ``bind`` writes NAME's raw std bindings
-(tools/cdep_build.py; docs/internals.md "Adding a static library: 3 steps").
+(tools/cdep_build.py; docs/internals/14-standard-library.md "Adding a static library: 3 steps").
 
 ``fetch`` downloads each archive (once), checks its sha256 (a mismatch or an unreachable host
 is fatal: it fails closed and unpacks nothing), unpacks it into
@@ -27,7 +27,7 @@ the remaining arguments) and its ``pristine_source()`` gives the unpatched tree.
 
 ``patches`` (any entry; tools/dep_patches.py) lists patch directories applied in order to the fetched tree before
 the build; ``patch NAME`` opens a git checkout of the patched tree (build/deps-patch/NAME) to edit, one commit per
-patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals.md "Patching a vendored
+patch, and ``patch NAME --save`` writes the commits back as the patch files (docs/internals/index.md "Patching a vendored
 library").
 Stdlib only; ``./x deps`` runs it.
 """

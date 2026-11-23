@@ -3,7 +3,7 @@ name: charmi-nav
 description: >-
   Find code, docs, decisions and checklist items in the Charmi repository with small output (`./x find`, `at`,
   `sym`, `sig`, `uses`, `grep`, `outline`, `map`, `doc`, `d`, `todo`, `st`, `changed`). Use BEFORE reading or
-  searching anything under charmc/, std/, tests/ or docs/; never read docs/spec.md, docs/internals.md or
+  searching anything under charmc/, std/, tests/ or docs/; never read docs/spec/, docs/internals/ or
   docs/decisions.md (2 MB) whole.
 ---
 
@@ -57,7 +57,7 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 - `std/`: the standard library.  `examples/minecraft`: the largest real program.
 - `tests/run`, `tests/reject`, `tests/test`: the corpus (runs, is rejected, test blocks); `tests/unit`: Python
   unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.
-- `docs/spec.md` (the language), `docs/internals.md` (the compiler), `docs/decisions.md` (every `D-NNNN`),
+- `docs/spec/` (the language), `docs/internals/` (the compiler), `docs/std/` (std; each a directory: `index.md` and a file per chapter, `./x doc spec "heading"` searches them all), `docs/decisions.md` (every `D-NNNN`),
   `docs/checklists/` (one file per slice or wave), `docs/backlog.md`.
 - `./x`: `tools/xcli/` (Charmi's commands), registered by `.xcli/plugins/charmi_x.py` with `tools/xcore/` (the
   pinned generic `x` core, user skill `x-plugins`); `tools/coord/`: gate, landing and seed scripts behind it;

@@ -1,6 +1,6 @@
 # Charmi for Visual Studio Code
 
-Language support for Charmi (`docs/spec.md`), the linear-typed systems
+Language support for Charmi (`docs/spec/index.md`), the linear-typed systems
 language of this repository:
 
 * **Syntax highlighting** (TextMate grammar `syntaxes/charmi.tmLanguage.json`)
@@ -294,7 +294,7 @@ bun test/tokenize.ts FILE.charmi    # print each token with its TextMate scopes
   (`macros.charmi`), packages and imports, interfaces (`interfaces.charmi`),
   `dyn` views (`dyn.charmi`), `linear dyn` types (`linear-dyn.charmi`),
   invalid tokens).
-* `test/grammar/spec/` holds every Charmi code block of `docs/spec.md`
+* `test/grammar/spec/` holds every Charmi code block of `docs/spec/index.md`
   (extracted by `bun run spec-examples`; the EBNF, CIR sketch and directory
   tree blocks are not Charmi and are skipped) with a snapshot of its scopes.
   After changing the grammar, review the diff and accept it with

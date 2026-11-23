@@ -209,7 +209,7 @@ steps (an `integ<N>` branch, a merge agent, `integ<N>-gate.sh`) are superseded b
    `charmi-wip-snapshot.timer` pushes `wip/<lane>` refs.
 5. **Integrate** (the shepherd, or in Claude Code the coordinator through a worker): `integ<N>` from origin/<trunk>; `git merge --no-ff` each lane (one merge commit per lane,
    so master-ci's bisect can name the lane); fix conflicts there; `./x regen` (`tools/coord/regen.sh`) for VS Code
-   snapshots and decision numbers; tick the finished slices in the phase checklists and in `docs/spec.md` §11. Run the gate
+   snapshots and decision numbers; tick the finished slices in the phase checklists and in `docs/spec/11-roadmap-after-checkpoint-1.md`. Run the gate
    (`tools/coord/gate.sh` + `tools/coord/gatepush.sh`, or `./x land full`; now: the integration train). It prints
    `VERIFY full=0 bootstrap=0 <s>` and then `PUSHED <sha>`. An integration branch catches up by merging trunk, never by
    rebasing.

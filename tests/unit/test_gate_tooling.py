@@ -67,7 +67,7 @@ class DocsOnlyTests(unittest.TestCase):
         return out.getvalue().split()
 
     def test_docs_that_tests_read_are_not_docs_only(self) -> None:
-        read = ["docs/spec.md", "docs/bootstrap.md", "docs/internals.md", "docs/minecraft-protocol.md"]
+        read = ["docs/spec/03-type-system.md", "docs/bootstrap.md", "docs/internals/03-lexer.md", "docs/minecraft-protocol.md"]
         self.assertEqual(self.ci_paths(*read), read)
 
     def test_pure_documentation_is_docs_only(self) -> None:
@@ -80,10 +80,10 @@ class DocsOnlyTests(unittest.TestCase):
                             ignore=shutil.ignore_patterns("__pycache__", "coord"))
             base = commit_file(repo, "docs/notes.md", "a\n")
             only_notes = commit_file(repo, "docs/other.md", "b\n")
-            with_spec = commit_file(repo, "docs/spec.md", "c\n")
+            with_spec = commit_file(repo, "docs/spec/03-type-system.md", "c\n")
             run = lambda a, b: sh(f'. "{LIB_SH}"; ci_paths {a} {b}', cwd=repo).stdout.split()  # noqa: E731
             self.assertEqual(run(base, only_notes), [])
-            self.assertEqual(run(base, with_spec), ["docs/spec.md"])
+            self.assertEqual(run(base, with_spec), ["docs/spec/03-type-system.md"])
             shutil.rmtree(os.path.join(repo, "tools"))
             # No affected.py: every changed path counts, so CI is never skipped by mistake.
             self.assertEqual(run(base, only_notes), ["docs/other.md"])

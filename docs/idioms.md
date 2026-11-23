@@ -1,7 +1,7 @@
 # Effective Charmi: idioms
 
 Date: 2026-11-08.  The definition of idiomatic Charmi: numbered, checkable rules that reviews and rewrites cite
-("idioms E2").  `docs/spec.md` defines the language and `docs/getting-started.md` the tour (with a Rust mapping); `docs/style.md`
+("idioms E2").  `docs/spec/index.md` defines the language and `docs/getting-started.md` the tour (with a Rust mapping); `docs/style.md`
 covers layout (the formatter's job) and is not repeated here.  This guide covers what to write: which construct,
 which data shape, which std API.
 
@@ -766,7 +766,7 @@ Keep ids comparison-only (a niche type has no arithmetic, T059); when an id must
 `if n < 36 { out[n] = .. }` guards that are always true.
 
 *Write:* a `Range(T, lo, hi)` parameter, field or result type (`xs.Index` for an array), so the proof travels with
-the value (spec.md §2.3 `Range`; `Stack.len: Range(usize, 0, 17)`).
+the value (spec/index.md §2.3 `Range`; `Stack.len: Range(usize, 0, 17)`).
 
 *Why:* range analysis is intraprocedural; a `Range` is how a fact crosses a call or lives in a struct.
 
@@ -839,7 +839,7 @@ such failure.
 *Look for:* `while work.len() > 0 { let cur = work.pop() ?? break ..` (sema/stmts.charmi:100), `while true`.
 
 *Write:* `loop { let cur = work.pop() ?? break  .. }`.  Any type with `next(&mut self) ?T` works in `for x in it`.
-A linear container of linear elements is emptied with `for t in xs.drain() {..}` and `free_empty()` (std.md `List.drain`).
+A linear container of linear elements is emptied with `for t in xs.drain() {..}` and `free_empty()` (std/index.md `List.drain`).
 
 ### I4. Use the bulk operation std already has
 
@@ -1213,7 +1213,7 @@ llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
 
 *Write:* an enum per choice (`Case.Upper`) or a struct of named options with a constructor for the common case.
 A program's own options are such a struct too: `std.cli` reads it from the command line (`cli.parse(Config,
-&env)`, docs/std.md "Command lines", D-1800) instead of an `if a == "--x"` chain.
+&env)`, docs/std/22-command-lines.md "Command lines", D-1800) instead of an `if a == "--x"` chain.
 
 ### A7. Fields of linear types: `pub mut` for shared state, methods for invariants
 

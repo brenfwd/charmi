@@ -180,7 +180,7 @@ charmi fmt            # format
 ```
 
 Next steps: [Getting started](docs/getting-started.md) · [By example](docs/by-example/README.md) ·
-[Spec](docs/spec.md) · [Standard library](docs/std.md) · [Idioms](docs/idioms.md)
+[Spec](docs/spec/index.md) · [Standard library](docs/std/index.md) · [Idioms](docs/idioms.md)
 
 ---
 

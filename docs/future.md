@@ -206,7 +206,7 @@ top of the compiler's own parse and type information) should produce a static HT
   released), which errors a function returns (the inferred error set, spec 5), whether it allocates (takes an
   `Allocator`), whether it is `unsafe`, and the `@comptime` parameters.
 - **Reproducible and offline.** The output is a pure function of the sources and `charmi.lock` (deterministic, no
-  network, no timestamps), so a docs build can be checked in CI and diffed; the std reference (docs/std.md) can
+  network, no timestamps), so a docs build can be checked in CI and diffed; the std reference (docs/std/index.md) can
   then be generated from the source instead of written by hand.
 
 Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds

@@ -45,7 +45,7 @@ cd examples/minecraft && charmi build -O2 --static -o minecraft-server
 makes one self-contained executable (6.2 MB; the dynamic build is 0.37 MB and needs the
 host's libc and libcrypto): copy that single file to a server with no libraries installed.
 The online mode's RSA key exchange and AES-128-CFB8 run on aws-lc (`std.crypto`) built for
-LLVM-libc (spec 8.3, docs/std.md "Static builds"); it needs the LLVM-libc and aws-lc
+LLVM-libc (spec 8.3, docs/std/24-static-builds.md "Static builds"); it needs the LLVM-libc and aws-lc
 caches (`uv run python tools/llvm_libc_build.py && uv run python tools/awslc_build.py`).
 `CHARMI_MC_STATIC=1 uv run python -m unittest discover -s tests/minecraft` runs the tests
 below against the static server and bots.

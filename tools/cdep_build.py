@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Builds a vendored C library of third_party/deps.toml (``build = "c-sources"``) into a static archive, for every
-target, with no per-library script (docs/internals.md "Adding a static library: 3 steps").
+target, with no per-library script (docs/internals/14-standard-library.md "Adding a static library: 3 steps").
 
     uv run python tools/cdep_build.py NAME [--arch x86_64|aarch64|wasm32|all | --host] [--libc DIR] [--cache DIR]
     uv run python tools/cdep_build.py bind NAME [OUT.charmi]
