@@ -200,13 +200,6 @@ source with `git archive`), so commit the seed on top of it, with no change unde
 manifest, that the seed builds and runs a small program and checks its own commit's charmc, and, while `charmc/` and
 `std/` are the seed's commit's, that `--check` reproduces it; `sh bootstrap/wasm_bootstrap.sh` is the full check.
 
-## History: the Python seed and the audit chain
-
-Until 2026-11-16 a second, Python-rooted path also built HEAD's charmc: the deleted Python compiler `charmi0` (the
-annotated tag `charmi0-seed-1`) built its tree's charmc, and each tag of `bootstrap/chain.txt` (`charmc-seed-2` ..
-`charmc-seed-N`) built the next, up to the wasm seed's commit; master-ci compared the result with the wasm route's
-once a day.  That audit chain is retired (D-3353): the wasm seed is the only seed.  The tags are kept in git as
-history (never delete or move them), but nothing builds or checks them any more.
 ## Packagers
 
 The identity check holds only with the pinned static LLVM (22.1.0) and the controls above.  A distribution build

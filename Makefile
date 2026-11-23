@@ -1,6 +1,6 @@
 # Charmi: one-command setup.  `make help` lists the targets.
 #
-#   make            build the compiler (wasm route; cached)
+#   make            build the compiler (from the wasm seed; cached)
 #   make doctor     check required & optional tools, lld/wasmtime, memory slice, disk
 #   make vscode     build the VS Code extension (.vsix; needs bun + wasi-sdk)
 #   make install    build the vendored libraries (LLVM-libc, aws-lc, SQLite, libc++) and link `charmi`/`charmc` into $(PREFIX)/bin
@@ -10,7 +10,6 @@
 export PATH := $(HOME)/.local/bin:$(HOME)/.bun/bin:$(HOME)/.cargo/bin:$(PATH)
 
 PREFIX     ?= $(HOME)/.local
-ROUTE      ?= wasm            # wasm (fast, cached) or chain (the audit path)
 VSCODE_DIR := editors/vscode
 VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
@@ -20,11 +19,7 @@ LINKED     := charmi charmc
 # time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmc links its clang and lld archives,
 # which no packaged LLVM ships), then llvm-config-22, llvm-config 22.x, ~/.local/opt/llvm-22, Homebrew's llvm@22.
 
-ifeq ($(strip $(ROUTE)),chain)
-  BUILD_SCRIPT := tests/charmc/build.py
-else
-  BUILD_SCRIPT := tests/charmc/wasm_build.py
-endif
+BUILD_SCRIPT := tests/charmc/wasm_build.py
 
 .PHONY: all help doctor deps vendored vendored-all compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
 
