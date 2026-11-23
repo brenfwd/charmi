@@ -85,7 +85,7 @@ class FormatTests(unittest.TestCase):
 
     def test_explained_list_is_the_files(self) -> None:
         with open(os.path.join(ROOT, "charmc", "src", "codes.charmi"), encoding="utf-8") as f:
-            listed = f.read().partition("pub const EXPLAINED")[2].partition("\n]")[0]
+            listed = f.read().partition("pub const EXPLAINED: [_][]u8 = [")[2].partition("]")[0]
         self.assertEqual(sorted(re.findall(r'"([A-Z]\d{4})"', listed)), sorted(explanations()),
                          "codes.EXPLAINED (the footer's list) names exactly the files of charmc/explain")
 
