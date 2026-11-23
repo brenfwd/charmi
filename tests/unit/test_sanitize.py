@@ -25,7 +25,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import charmi0
+from tests.unit.test_cross import charmc
 from tests.unit.test_static import run_with_timeout, write
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -174,20 +174,20 @@ class SanitizeFlagTests(unittest.TestCase):
 
     def test_address_instruments_the_object(self):
         obj = os.path.join(self.d, "p.o")
-        r = charmi0(["build", self.src, "--sanitize=address", "--emit-obj", obj])
+        r = charmc(["build", self.src, "--sanitize=address", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", obj], capture_output=True, text=True)
         self.assertIn("__asan_report_", nm.stdout)
 
     def test_address_on_an_unsupported_target_is_f0104(self):
         exe = os.path.join(self.d, "p")
-        r = charmi0(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
+        r = charmc(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("error[F0104]: `--sanitize=address` cannot link for this target", r.stderr)
         self.assertFalse(os.path.exists(exe))
 
     def test_other_sanitizers_are_usage_errors(self):
-        r = charmi0(["build", self.src, "--sanitize=thread"])
+        r = charmc(["build", self.src, "--sanitize=thread"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("invalid `--sanitize` value `thread` (expected `address`", r.stderr)
 
@@ -215,7 +215,7 @@ class AddressSanitizerTests(unittest.TestCase):
     def build(self, text: str, extra: list[str] | None = None) -> str:
         src = write(os.path.join(self.d, "a.charmi"), text)
         exe = os.path.join(self.d, "a")
-        r = charmi0(["build", src, "--sanitize=address", "-o", exe] + (extra or []))
+        r = charmc(["build", src, "--sanitize=address", "-o", exe] + (extra or []))
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -240,7 +240,7 @@ class AddressSanitizerTests(unittest.TestCase):
             self.skipTest("qemu-aarch64 is not installed")
         src = write(os.path.join(self.d, "a.charmi"), OVERFLOW)
         exe = os.path.join(self.d, "a64")
-        r = charmi0(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
+        r = charmc(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
         if "error[F0202]" in r.stderr:
             self.skipTest("no aarch64 ASan runtime entry: `./x deps build asan-rt --arch aarch64`")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -355,7 +355,7 @@ class ValgrindTests(unittest.TestCase):
     def build(self, text: str, extra: list[str] | None = None) -> tuple[str, subprocess.CompletedProcess]:
         src = write(os.path.join(self.d, "v.charmi"), text)
         exe = os.path.join(self.d, "v")
-        return exe, charmi0(["build", src, "--valgrind", "-o", exe] + (extra or []))
+        return exe, charmc(["build", src, "--valgrind", "-o", exe] + (extra or []))
 
     def test_unsupported_target_and_scudo_are_f0104(self):
         _, r = self.build(CLEAN, ["--target", "wasm32-wasi"])
@@ -381,7 +381,7 @@ class ValgrindTests(unittest.TestCase):
     def emitted_ir(self, flags: list[str]) -> str:
         src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
         ll = os.path.join(self.d, "r.ll")
-        r = charmi0(["build", src, "-o", os.path.join(self.d, "r"), f"--emit-llvm={ll}"] + flags)
+        r = charmc(["build", src, "-o", os.path.join(self.d, "r"), f"--emit-llvm={ll}"] + flags)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(ll, encoding="utf-8") as f:
             return f.read()
@@ -400,7 +400,7 @@ class ValgrindTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 src = write(os.path.join(self.d, "r.charmi"), REQUESTS)
                 exe = os.path.join(self.d, "r")
-                r = charmi0(["build", src, "-o", exe] + flags)
+                r = charmc(["build", src, "-o", exe] + flags)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 out = run_with_timeout([exe], 60)
                 self.assertEqual((out.returncode, out.stdout), (0, "layers 0\n"), out.stderr)

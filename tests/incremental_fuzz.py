@@ -97,7 +97,7 @@ FLAG_SETS = [[], [], ["-O2"], ["-g"], ["--main-stack", "1M"], ["--cpu", "x86-64-
 
 class Fuzz:
     def __init__(self, root: str, seed: int, runner) -> None:
-        """``runner(args, env_extra, cache) -> (rc, stdout, stderr)`` runs ``charmi0`` in ``root/pkg``."""
+        """``runner(args, env_extra, cache) -> (rc, stdout, stderr)`` runs ``charmc`` in ``root/pkg``."""
         self.root = root
         self.rng = random.Random(seed)
         self.st = dict(DEFAULTS)

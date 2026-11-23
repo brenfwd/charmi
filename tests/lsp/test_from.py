@@ -1,4 +1,4 @@
-"""The language server and phase 11f's `@from`: a program whose error enum lifts two error types
+"""The language server and `@from`: a program whose error enum lifts two error types
 reports no error; hover on a `?` whose error is lifted names the source and the variant ("lifts `IoError` into
 `ConnError.Io`"); hover on a `?` over an option whose `None` lifts says "`None` becomes
 `ConnError.Closed`"; hover on a `?` over a free hand-back `(IoError, u32)` says it drops the handed-back value

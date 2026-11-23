@@ -1,6 +1,6 @@
 """charmc's tools against their goldens (the tooling port)
 ``charmc audit`` on tests/audit/* (the goldens
-tests/unit/test_audit.py checks charmi0 against); ``charmc fmt``
+tests/unit/test_audit.py checks the Python compiler against); ``charmc fmt``
 through tests/charmc/test_fmt_charmc.py; ``charmc bindgen`` on tests/bindgen/*.h and
 tests/charmc/goldens/bindgen/*.h, then tests/charmc/test_bindgen_charmc.py
 Each tool that
@@ -62,7 +62,7 @@ def resolve_compiler(text: str) -> list[str]:
     return words
 
 SUITES = ["audit", "fmt", "bindgen"]
-SCALE = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # hang guards, scaled (D-1478)
+SCALE = max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # hang guards, scaled
 TIMEOUT = 600.0 * SCALE
 
 
@@ -115,7 +115,7 @@ def fmt_suite(cmd: list[str]) -> list[str]:
 
 def bindgen_suite(cmd: list[str]) -> list[str]:
     """Every tests/bindgen/NAME.h binds to NAME.x86_64.charmi and
-    NAME.aarch64.charmi (charmi0's goldens), tests/charmc/goldens/bindgen
+    NAME.aarch64.charmi (the Python compiler's goldens), tests/charmc/goldens/bindgen
     likewise for the targets it has goldens for; then the unit tests of
     tests/charmc/test_bindgen_charmc.py with this compiler."""
     fails: list[str] = []

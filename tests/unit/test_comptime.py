@@ -1,4 +1,4 @@
-"""The comptime interpreter (charmi0/comptime.py)
+"""The comptime interpreter (the Python comptime module)
 one test per HIR node class it evaluates, the guard that
 every `hir` class is evaluated or rejected with a diagnostic, the comptime
 allocator, memoization counts, determinism, performance bounds and a seeded
@@ -49,7 +49,7 @@ pub fn main() i32 {
 def build(test: unittest.TestCase, text: str, extra_env: dict | None = None,
           args: list[str] | None = None) -> tuple[str, str]:
     """Compile ``text`` with --emit-llvm in a child process; (IR, binary path)."""
-    tmp = tempfile.mkdtemp(prefix="charmi0-ct-")
+    tmp = tempfile.mkdtemp(prefix="charmc-ct-")
     test.addCleanup(shutil.rmtree, tmp, True)
     src = os.path.join(tmp, "t.charmi")
     with open(src, "w", encoding="utf-8") as f:
@@ -74,7 +74,7 @@ class StaticDataTests(unittest.TestCase):
         defs = [line for line in ir.splitlines() if line.startswith("@.static.") or line.startswith("@\".static.")]
         self.assertEqual(len(defs), 1, defs)
         # Private and constant, but with an address of its own (no
-        # `unnamed_addr`, so LLVM never merges it with equal data: D-144).
+        # `unnamed_addr`, so LLVM never merges it with equal data).
         self.assertIn("private constant", defs[0])
         self.assertNotIn("unnamed_addr", defs[0])
         out = subprocess.run([exe], capture_output=True, text=True).stdout

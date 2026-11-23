@@ -56,7 +56,7 @@ function defaultFiles(): string[] {
   const files: string[] = [];
   walk(SPEC_OUT_DIR, files);
   walk(path.join(REPO, "tests"), files);
-  walk(path.join(REPO, "std"), files); // phase 5b: the standard library too
+  walk(path.join(REPO, "std"), files); // the standard library too
   for (const f of fs.readdirSync(path.join(ROOT, "test", "grammar"))) {
     if (f.endsWith(".charmi")) files.push(path.join(ROOT, "test", "grammar", f));
   }
@@ -123,8 +123,8 @@ function acceptable(k: LexToken, t: TmToken): boolean {
         "storage.modifier.inline.",
         "storage.modifier.destructure.",
         "keyword.operator.is.",
-        "keyword.control.measure.", // `measure { .. }` in a bench block (D-2069)
-        "storage.type.distinct.", // `distinct` is a contextual keyword (D-1700)
+        "keyword.control.measure.", // `measure { .. }` in a bench block
+        "storage.type.distinct.", // `distinct` is a contextual keyword
       );
     case "int":
       return lastIs(t, "constant.numeric.integer.", "entity.name.type.numeric.");

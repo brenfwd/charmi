@@ -58,7 +58,7 @@ TOML_OPT = '[package]\nname = "app"\n\n[options]\nmax_players = 20\nmotd = "hi"\
 
 
 class OptionNameTest(unittest.TestCase):
-    """The same for ``build.option(T, "..")`` (D-2151): the second argument names an option."""
+    """The same for ``build.option(T, "..")``: the second argument names an option."""
 
     def test_completion_and_hover(self):
         tmp = tempfile.mkdtemp(prefix="charmi-lsp-opt-")

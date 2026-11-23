@@ -82,7 +82,7 @@ class PackageTestCase(unittest.TestCase):
 # Command line: no FILE, `main =`, FILE inside a package, -I
 
 
-def charmi0(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
     return subprocess.run(compiler.command() + args, cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -99,14 +99,14 @@ class CliTests(PackageTestCase):
             "src/tool.charmi": "pub fn code() i32 { 3 }\n",
         })
         sub = os.path.join(self.root, "src")
-        proc = charmi0(["run"], sub)  # found by walking up from the working directory
+        proc = charmc(["run"], sub)  # found by walking up from the working directory
         self.assertEqual((proc.returncode, proc.stdout), (3, "hi\n"), proc.stderr)
         self.assertIn("note: `extra` in", proc.stderr)
-        proc = charmi0(["build"], self.root)
+        proc = charmc(["build"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         # named after the package, in target/dev
         self.assertTrue(os.path.isfile(os.path.join(self.root, "target", "dev", "demo")))
-        proc = charmi0(["check", "--error-format=short"], self.root)
+        proc = charmc(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_main_override_and_missing_entry(self):
@@ -115,10 +115,10 @@ class CliTests(PackageTestCase):
             "src/app/cli.charmi": "package app\npub fn main() i32 { 4 }\n",
             "src/main.charmi": "pub fn main() i32 { true }\n",
         })
-        proc = charmi0(["run"], self.root)
+        proc = charmc(["run"], self.root)
         self.assertEqual(proc.returncode, 4, proc.stderr)
         write_tree(self.root, {"charmi.toml": '[package]\nmain = "nope"\n'})
-        proc = charmi0(["check", "--error-format=short"], self.root)
+        proc = charmc(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("charmi.toml:2:1: error[N0201]: cannot find the entry module `nope` of `charmi.toml`: "
                       "`src/nope.charmi` does not exist\n", proc.stderr)
@@ -128,16 +128,16 @@ class CliTests(PackageTestCase):
         # is located in charmi.toml even when `main` is defaulted, and the
         # help repeats no setting the user already made.
         write_tree(self.root, {"charmi.toml": '[package]\nname = "x"\n', "src/other.charmi": ""})
-        proc = charmi0(["check", "--error-format=short"], self.root)
+        proc = charmc(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stderr, "charmi.toml:1:1: error[N0201]: cannot find the entry module `main` of "
                                       "`charmi.toml`: `src/main.charmi` does not exist\n")
-        proc = charmi0(["check"], self.root)
+        proc = charmc(["check"], self.root)
         self.assertIn("help: create `src/main.charmi`, or name another entry module with `main = \"app.cli\"`",
                       proc.stderr)
         write_tree(self.root, {"charmi.toml": '[package]\nmain = "app"\n[source]\nroots = ["src", "gen"]\n',
                                "src/app/cli.charmi": ""})
-        proc = charmi0(["check"], self.root)
+        proc = charmc(["check"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[N0201]: cannot find the entry module `app` of `charmi.toml`: neither "
                       "`src/app.charmi` nor `gen/app.charmi` exists (`src/app` is a directory: a package, not a "
@@ -146,23 +146,23 @@ class CliTests(PackageTestCase):
                       proc.stderr)
 
     def test_without_file_outside_a_package(self):
-        proc = charmi0(["check"], self.root)
+        proc = charmc(["check"], self.root)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("needs a FILE, or must run inside a package", proc.stderr)
 
     def test_top_level_main_key_gets_a_hint(self):
         write_tree(self.root, {"charmi.toml": 'main = "app"\n', "src/main.charmi": "pub fn main() i32 { 0 }\n"})
-        proc = charmi0(["check", "--error-format=short"], self.root)
+        proc = charmc(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("charmi.toml:1:1: note: `main` in", proc.stderr)
         self.assertIn("`[package]` table", proc.stderr)
 
     def test_invalid_manifest_stops(self):
         write_tree(self.root, {"charmi.toml": "[package\n", "src/main.charmi": "pub fn main() i32 { 0 }\n"})
-        proc = charmi0(["check", "--error-format=short"], self.root)
+        proc = charmc(["check", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("charmi.toml:1:1: error[K0001]", proc.stderr)
-        proc = charmi0(["check", "src/main.charmi", "--error-format=short"], self.root)
+        proc = charmc(["check", "src/main.charmi", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[K0001]", proc.stderr)
 
@@ -172,7 +172,7 @@ class CliTests(PackageTestCase):
             "lib/app/cmd.charmi": "import util.text\npub fn main() i32 { text.n() }\n",
             "lib/util/text.charmi": "pub fn n() i32 { 5 }\n",
         })
-        proc = charmi0(["run", os.path.join("lib", "app", "cmd.charmi")], self.root)
+        proc = charmc(["run", os.path.join("lib", "app", "cmd.charmi")], self.root)
         self.assertEqual(proc.returncode, 5, proc.stderr)
 
     def test_include_roots_come_after_the_package(self):
@@ -185,7 +185,7 @@ class CliTests(PackageTestCase):
             "inc/b.charmi": "pub fn n() i32 { 8 }\n",
             "inc/c.charmi": "pub fn n() i32 { 3 }\n",
         })
-        proc = charmi0(["run", "-I", "inc", "--error-format=short"], self.root)
+        proc = charmc(["run", "-I", "inc", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 123, proc.stderr)
         warnings = sorted(line for line in proc.stderr.split("\n") if "warning[N0205]" in line)
         self.assertEqual(len(warnings), 2, proc.stderr)
@@ -209,11 +209,11 @@ class ReviewRegressionTests(PackageTestCase):
                                     "pub fn main() i32 { b.who_a() *% 10 +% again.who() *% 100 +% who() }\n",
             "vendor/util/b.charmi": "package util\nimport util.a\npub fn who_a() i32 { a.who() }\n",
         })
-        proc = charmi0(["run", "--error-format=short", os.path.join("vendor", "util", "a.charmi")], self.root)
+        proc = charmc(["run", "--error-format=short", os.path.join("vendor", "util", "a.charmi")], self.root)
         self.assertEqual(proc.returncode, 112, proc.stderr)
         self.assertEqual(proc.stderr, "vendor/util/a.charmi:3:1: warning[N0205]: module `util.a` in the entry file "
                                       "`vendor/util/a.charmi` is shadowed by `src/util/a.charmi`\n")
-        proc = charmi0(["run", os.path.join("vendor", "util", "a.charmi")], self.root)
+        proc = charmc(["run", os.path.join("vendor", "util", "a.charmi")], self.root)
         self.assertIn("the entry module `vendor/util/a.charmi` is compiled but cannot be imported by its path",
                       proc.stderr)
         self.assertNotIn("is not compiled", proc.stderr)
@@ -228,9 +228,9 @@ class ReviewRegressionTests(PackageTestCase):
             "src/net/my-test.charmi": "package net\nimport net.a\npub fn main() i32 { a.secret() }\n",
             "src/net/odd-wrong.charmi": "package other\npub fn main() i32 { 0 }\n",
         })
-        proc = charmi0(["run", os.path.join("src", "net", "my-test.charmi")], self.root)
+        proc = charmc(["run", os.path.join("src", "net", "my-test.charmi")], self.root)
         self.assertEqual((proc.returncode, proc.stderr), (6, ""))
-        proc = charmi0(["check", "--error-format=short", os.path.join("src", "net", "odd-wrong.charmi")], self.root)
+        proc = charmc(["check", "--error-format=short", os.path.join("src", "net", "odd-wrong.charmi")], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stderr, "src/net/odd-wrong.charmi:1:1: error[N0202]: `package other` does not match "
                                       "the directory of `src/net/odd-wrong.charmi`: it is in package `net`\n")
@@ -244,19 +244,19 @@ class ReviewRegressionTests(PackageTestCase):
         write_tree(self.root, {"src/main.charmi": "pub fn main() i32 { 0 }\n"})
         for name in ["..", ".", "-lm", "a/b", ""]:
             write_tree(self.root, {"charmi.toml": f'[package]\nname = "{name}"\n'})
-            proc = charmi0(["build", "--error-format=short"], self.root)
+            proc = charmc(["build", "--error-format=short"], self.root)
             self.assertEqual(proc.returncode, 1, name)
             self.assertEqual(proc.stderr, "charmi.toml:2:1: error[K0001]: `package.name` in `charmi.toml` must be "
                                           f"usable as the executable's file name, found `{name}`\n")
         # the executable goes to target/dev/<name>: a directory there is F0201
         write_tree(self.root, {"charmi.toml": '[package]\nname = "out"\n'})
         os.makedirs(os.path.join(self.root, "target", "dev", "out"))
-        proc = charmi0(["build", "--error-format=short"], self.root)
+        proc = charmc(["build", "--error-format=short"], self.root)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("error[F0201]: cannot write the executable `", proc.stderr)
         self.assertIn("out`: it is a directory", proc.stderr)
         self.assertNotIn("linking failed", proc.stderr)
-        proc = charmi0(["build", "-o", "-x"], self.root)
+        proc = charmc(["build", "-o", "-x"], self.root)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.root, "-x")))
 
@@ -268,10 +268,10 @@ class ReviewRegressionTests(PackageTestCase):
                                                     "`-I vendor`, `-Ivendor` or `--path=vendor`)"),
                           (["check", "--path", "nope"], "`-I` / `--path` directory `nope` does not exist"),
                           (["check", "--stdlib", "nope"], "`--stdlib` directory `nope` does not exist")]:
-            proc = charmi0(argv, self.root)
+            proc = charmc(argv, self.root)
             self.assertEqual(proc.returncode, 2, argv)
             self.assertTrue(proc.stderr.startswith("error: " + msg + "\n"), proc.stderr)
-        proc = charmi0(["check", "-Ivendor", "--path=vendor"], self.root)
+        proc = charmc(["check", "-Ivendor", "--path=vendor"], self.root)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
 
 

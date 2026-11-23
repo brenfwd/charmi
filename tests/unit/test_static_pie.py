@@ -20,7 +20,7 @@ import tempfile
 import unittest
 
 
-from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive, can_run_aarch64, charmi0, clang,
+from tests.unit.test_static import (CI_MODE, HELLO, QUICK, USES_STD, ar_archive, can_run_aarch64, charmc, clang,
                                     fake_elf, make_fake_cc, make_fake_libc, real_libc, run_with_timeout, slow,
                                     write)
 
@@ -44,7 +44,7 @@ class RelocationReaderTests(unittest.TestCase):
 
 def setUpModule() -> None:
     if not sys.platform.startswith("linux"):
-        raise unittest.SkipTest("static executables are Linux-only (decisions D-447)")
+        raise unittest.SkipTest("static executables are Linux-only")
 
 
 class StubTests(unittest.TestCase):
@@ -76,7 +76,7 @@ class PieLinkTests(unittest.TestCase):
         e.update(env or {})
         args = ["build"] + ([src or self.src] if cwd is None else []) + ["--static", "--llvm-libc", self.libc,
                                                                          "-o", os.path.join(self.d, "out")]
-        return charmi0(args + extra, env_extra=e, cwd=cwd)
+        return charmc(args + extra, env_extra=e, cwd=cwd)
 
     def command(self) -> list[str]:
         with open(self.log, encoding="utf-8") as f:
@@ -96,7 +96,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertEqual(args[-4:-2], [os.path.join(lib, "libc.a"), os.path.join(lib, "libm.a")])
         self.assertNotIn("-pthread", args)
         self.assertNotIn("-Wl,-z,now", args)
-        self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR (D-3315)
+        self.assertIn("-Wl,-z,pack-relative-relocs", args)  # RELR
         self.assertIn("-Wl,--gc-sections", args)  # output size (decision output-size)
         self.assertIn("-Wl,--strip-debug", args)  # no `-g`: the vendored archives' debug information goes
 
@@ -125,7 +125,7 @@ class PieLinkTests(unittest.TestCase):
         with open(self.image, "wb") as f:
             f.write(fake_elf("aarch64", rela_types=(1027,)))
         libc = make_fake_libc(os.path.join(self.d, "libc-a64"), "aarch64")
-        r = charmi0(["build", self.src, "--target", "aarch64-unknown-linux-llvm", "--llvm-libc", libc,
+        r = charmc(["build", self.src, "--target", "aarch64-unknown-linux-llvm", "--llvm-libc", libc,
                      "-o", os.path.join(self.d, "out")],
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
                                "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"})
@@ -214,7 +214,7 @@ class PieLinkTests(unittest.TestCase):
         self.assertIn("must be `true` or `false`", r.stderr)
 
     def test_no_pie_with_macos_is_a_usage_error(self):
-        r = charmi0(["build", self.src, "--target", "aarch64-apple-macos", "--no-pie"])
+        r = charmc(["build", self.src, "--target", "aarch64-apple-macos", "--no-pie"])
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("macOS executables are always position-independent", r.stderr)
 
@@ -268,7 +268,7 @@ class RealPieTests(unittest.TestCase):
                 pie = os.path.join(tmp, "pie")
                 fixed = os.path.join(tmp, "fixed")
                 for out, flags in ((pie, []), (fixed, ["--no-pie"])):
-                    r = charmi0(["build", prog, "--target", TRIPLES[arch], "-o", out] + flags, env_extra=env)
+                    r = charmc(["build", prog, "--target", TRIPLES[arch], "-o", out] + flags, env_extra=env)
                     self.assertEqual(r.returncode, 0, r.stderr)
                 a, b = self.aslr_line(pie, pre), self.aslr_line(pie, pre)
                 c, d = self.aslr_line(fixed, pre), self.aslr_line(fixed, pre)
@@ -321,7 +321,7 @@ class RealPieTests(unittest.TestCase):
             subprocess.run([str(cc), "--target=x86_64-linux-gnu", "-O1", "-fPIC", "-ffreestanding", "-c", src, "-o", obj],
                            check=True, timeout=120)
             exe = os.path.join(tmp, "p")
-            r = charmi0(["build", prog, "--static", "--link-arg", obj, "-o", exe])
+            r = charmc(["build", prog, "--static", "--link-arg", obj, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             p = run_with_timeout([exe, "addr"], 60)
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -334,7 +334,7 @@ class RealPieTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="charmi-pie-relro-") as tmp:
             for flags in ([], ["--no-pie"]):
                 exe = os.path.join(tmp, "p" + "".join(flags))
-                r = charmi0(["build", prog, "--static", "-o", exe] + flags)
+                r = charmc(["build", prog, "--static", "-o", exe] + flags)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 hdr = run_with_timeout(["readelf", "-lW", exe]).stdout
                 m = re.search(r"GNU_RELRO\s+0x[0-9a-f]+ 0x([0-9a-f]+) 0x[0-9a-f]+ 0x[0-9a-f]+ 0x([0-9a-f]+)", hdr)
@@ -365,7 +365,7 @@ class RealPieTests(unittest.TestCase):
                 self.libc_or_skip(arch)
                 pre, env = self.runner(arch)
                 exe = os.path.join(tmp, "p")
-                r = charmi0(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
+                r = charmc(["build", prog, "--target", TRIPLES[arch], "-o", exe], env_extra=env)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 dyn = run_with_timeout(["readelf", "-dW", exe]).stdout
                 self.assertRegex(dyn, r"\(RELR\)")
@@ -386,7 +386,7 @@ class RealPieTests(unittest.TestCase):
             ifunc = os.path.join(tmp, "ifunc.o")
             subprocess.run([cc, "--target=x86_64-unknown-linux-llvm", "-O1", "-fPIE", "-c", c, "-o", ifunc],
                            check=True, timeout=120)
-            r = charmi0(["build", src, "--static", "--link-arg", ifunc, "-o", os.path.join(tmp, "x")])
+            r = charmc(["build", src, "--static", "--link-arg", ifunc, "-o", os.path.join(tmp, "x")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[F0202]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`",
                           r.stderr)
@@ -396,12 +396,12 @@ class RealPieTests(unittest.TestCase):
             nopic = os.path.join(tmp, "nopic.o")
             subprocess.run([cc, "--target=x86_64-unknown-linux-llvm", "-O1", "-fno-pic", "-c", c2, "-o", nopic],
                            check=True, timeout=120)
-            r = charmi0(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
+            r = charmc(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertIn("error[F0201]: linking failed", r.stderr)
             self.assertIn("recompile with -fPI", r.stderr)  # lld 24 (in process) says -fPIC, the host lld -fPIE
             self.assertIn("this input is not position-independent", r.stderr)
-            r = charmi0(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])
+            r = charmc(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])
             self.assertEqual(r.returncode, 0, r.stderr)
             p = run_with_timeout([os.path.join(tmp, "z")], 60)
             self.assertEqual(p.returncode, 1)

@@ -58,7 +58,7 @@ class UnclosedBraceTest(unittest.TestCase):
         hover = doc.hover(doc.at("second()", 0, 1))
         self.assertIsNotNone(hover)
         self.assertIn("fn second() i32", hover[0])
-        # A later syntax error is still found (before D-3150 `third` sat inside
+        # A later syntax error is still found (before the parser recovered, `third` sat inside
         # `first`'s body, and its line was skipped after the S0101 for `pub`).
         self.assertEqual(doc.codes(), [("S0002", 2), ("S0001", 9)])
 

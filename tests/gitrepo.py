@@ -2,7 +2,7 @@
 by 7b).
 
 ``make_bare_repo`` builds a bare repository from a list of commits in a
-temporary directory, with the clean git environment ``charmi0`` itself uses
+temporary directory, with the clean git environment ``charmc`` itself uses
 (no system or user configuration, no prompts), and returns its ``file://``
 URL.  Everything is skipped when ``git`` is not installed (``HAVE_GIT``).
 """

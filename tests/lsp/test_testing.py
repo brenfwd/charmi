@@ -2,7 +2,7 @@
 , end to end over JSON-RPC: diagnostics inside test bodies
 (as `charmc check` reports them), hover on a test (its name, error set and
 docs), definition into std/testing.charmi, completion after `testing.`
-(the API with its docs) and after `u32.` / `T.` (phase 5a's reflection
+(the API with its docs) and after `u32.` / `T.` (reflection
 members), and the "Run test" / "Run all tests" code lenses."""
 
 from __future__ import annotations

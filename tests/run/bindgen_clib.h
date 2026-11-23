@@ -1,5 +1,5 @@
 /* A small C library that tests/run/bindgen_clib.charmi binds at test time
-   with `charmc bindgen` (phase 6b, decisions D-340): structs by value, an
+   with `charmc bindgen` : structs by value, an
    opaque handle, a callback, an enum, macros, an anonymous union and
    struct, a variadic function and an inline one (skipped). */
 #include <stddef.h>

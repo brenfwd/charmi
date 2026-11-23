@@ -1,4 +1,4 @@
-"""`charmi doc` and doc examples (phase 12k unit 1, D-2082 / D-2083) from the outside.
+"""`charmi doc` and doc examples (from the outside.
 
 * the package's and std's site in target/doc: pages, members, signatures as
   written, Markdown, cross-links, source line anchors, the search index;
@@ -306,7 +306,7 @@ pub const LISTY: i32 = 1
         self.assertIn("doc: tilded", r.stdout)
 
     def test_syntax_error_skips_the_module(self) -> None:
-        """A module that does not parse is warned about and left out; the others are documented (D-2082)."""
+        """A module that does not parse is warned about and left out; the others are documented."""
         with open(os.path.join(self.pkg, "src", "broken.charmi"), "w") as f:
             f.write("/// Broken.\npub fn oops( {\n")
         r = self.charmi("doc")

@@ -1,6 +1,6 @@
 """`charmc fix FILE... [--dry-run]`: applies every
 machine-applicable fix of the language server's code actions (a quick fix that is the
-only one of its diagnostic and passes the check of D-1862), one at a time, re-checking
+only one of its diagnostic and passes the check of the fix rules), one at a time, re-checking
 after each.  --dry-run prints the unified diff and leaves the file alone; a fix with a
 choice (two release methods, none named `deinit`) is not applied."""
 

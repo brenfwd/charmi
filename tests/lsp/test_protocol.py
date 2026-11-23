@@ -222,7 +222,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_charmc_only_file_is_analysed_like_any_other(self):
         # A `// expect-compiler: charmc` file: the server is charmc, so the
-        # charmi0 server's information diagnostic is gone.
+        # The Python server's information diagnostic is gone.
         self.c.initialize()
         uri = uri_for("only.charmi")
         diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")

@@ -8,7 +8,7 @@
   fd-3 verdict records, statuses;
 * the CLI: discovery, `--filter` / `--exact`, capture, ordering, usage
   errors, determinism of the emitted IR;
-* the reflection members of phase 5a (``reflect.child_type``,
+* the reflection members of the test runner (``reflect.child_type``,
   ``int_member``, ``applies``).
 """
 
@@ -357,7 +357,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("define i32 @main(i32", texts[0])
 
     def test_debug_info_names_tests(self):
-        """With -g a test's DISubprogram is named `test "name"` (D-215)."""
+        """With -g a test's DISubprogram is named `test "name"`."""
         path = self.write("dbg.charmi", PROTOCOL)
         ll = os.path.join(self.tmp, "dbg.ll")
         proc = run_cli(["test", path, "-g", f"--emit-llvm={ll}"])
@@ -368,7 +368,7 @@ class CliTests(unittest.TestCase):
         self.assertIn('DISubprogram(name: "charmi:test_main"', text)
 
     def test_fuzz_env_values(self):
-        """A bad CHARMI_FUZZ_SEED / CHARMI_FUZZ_CASES fails the fuzz block and names the variable (D-2074)."""
+        """A bad CHARMI_FUZZ_SEED / CHARMI_FUZZ_CASES fails the fuzz block and names the variable."""
         path = self.write("fuzz_env.charmi", """\
             import std.testing
 
