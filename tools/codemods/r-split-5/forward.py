@@ -24,29 +24,39 @@ lines = open(sub_path).read().split("\n")
 parent_lines = open(parent).read().split("\n")
 chunks = []
 for name in names:
-    i = next(k for k, l in enumerate(lines) if re.match(rf"pub (?:comptime )?(fn|const) {re.escape(name)}\b", l))
+    i = next((k for k, l in enumerate(lines) if re.match(rf"pub(?:\(package\))? (?:comptime )?(?:unsafe )?(?:fn|const) {re.escape(name)}\b", l)), None)
+    if i is None:
+        print("not forwarded (not a fn/const):", name)
+        continue
+    first = lines[i]
+    head = re.match(r"pub(\(package\))? (unsafe )?", first)
+    vis = "pub(package) " if head.group(1) else "pub "
+    unsafe = bool(head.group(2))
     j = i
     while j > 0 and (lines[j - 1].startswith("///") or lines[j - 1].startswith("@")):
         j -= 1
     docs = [l for l in lines[j:i] if l.startswith("///")]
-    first = lines[i]
-    if first.startswith("pub fn"):
-        sig = first
-        k = i
+    if re.match(r"pub(?:\(package\))? (?:unsafe )?fn ", first):
+        sig, k = first, i
         while not sig.rstrip().endswith("{"):
             k += 1
             sig += " " + lines[k].strip()
-        m = re.match(r"pub fn (\w+)\((.*)\)\s*(.*?)\s*\{$", sig)
+        m = re.match(r"pub(?:\(package\))? (?:unsafe )?fn (\w+)\((.*)\)\s*(.*?)\s*\{$", sig)
         params = split_params(m.group(2).rstrip(",").strip())
-        args = [re.sub(r"^comptime\s+", "", p).split(":")[0].strip() for p in params]
-        ret = m.group(3)
-        chunks.append("\n".join(docs + [f"pub fn {name}({', '.join(params)}) {ret} {{ {alias}.{name}({', '.join(args)}) }}"]))
+        args = [re.sub(r"^comptime\s+", "", q).split(":")[0].strip() for q in params]
+        call = f"{alias}.{name}({', '.join(args)})"
+        sig_out = f"fn {name}({', '.join(params)}) {m.group(3)}"
+        if unsafe:
+            chunks.append("\n".join(docs + ["// SAFETY: forwards the caller's guarantee.", f"{vis}unsafe {sig_out} {{ unsafe {{ {call} }} }}"]))
+        else:
+            chunks.append("\n".join(docs + [f"{vis}{sig_out} {{ {call} }}"]))
     else:
-        m = re.match(r"pub const (\w+)(: [^=]+)? =", first)
-        ty = m.group(2) or ""
-        chunks.append("\n".join(docs + [f"pub const {name}{ty} = {alias}.{name}"]))
-    lines[i] = "pub(package) " + first[4:]
+        m = re.match(r"pub(?:\(package\))? const (\w+)(: [^=]+)? =", first)
+        chunks.append("\n".join(docs + [f"{vis}const {name}{m.group(2) or ''} = {alias}.{name}"]))
+    if not first.startswith("pub(package)"):
+        lines[i] = "pub(package) " + first[4:]
 open(sub_path, "w").write("\n".join(lines))
+parent_lines = [l for l in parent_lines if l not in {f"import {modname}.{n}" for n in names}]
 last_import = max(k for k, l in enumerate(parent_lines) if re.match(r"(pub )?import ", l))
 imp = f"import {modname}"
 if imp not in parent_lines:

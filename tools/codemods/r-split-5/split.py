@@ -27,11 +27,12 @@ for d in dests:
     if not os.path.exists(d):
         os.makedirs(os.path.dirname(d), exist_ok=True)
         open(d, "w").write("// " + d[:-8].replace("/", ".") + "\n")
-r = run(["./x", "run", "--", CHARMC, "move", "--no-verify", "--batch", batch, "std"])
-print(r.stdout.strip().splitlines()[-1:] or r.stderr[-400:])
-if r.returncode:
-    print(r.stdout[-600:], r.stderr[-600:]); sys.exit(1)
-run(["python3", f"{D}/reattach.py", batch])
+if "--resume" not in sys.argv:
+    r = run(["./x", "run", "--", CHARMC, "move", "--no-verify", "--batch", batch, "std"])
+    print(r.stdout.strip().splitlines()[-1:] or r.stderr[-400:])
+    if r.returncode:
+        print(r.stdout[-600:], r.stderr[-600:]); sys.exit(1)
+    run(["python3", f"{D}/reattach.py", batch])
 
 def vis_of(path):
     pub, pkg = set(), set()
@@ -49,6 +50,8 @@ def fix_visibility(path):
     out = []
     for l in open(path).read().split("\n"):
         l = l.replace("pub pub(package) ", "pub(package) ")
+        if l.startswith("pub @"):
+            l = l[4:]  # the move put `pub` on an attribute line
         m = re.match(rf"pub (?={DECL} (\w+))", l)
         if m and m.group(1) not in allpub:
             l = ("pub(package) " if m.group(1) in allpkg else "") + l[4:]
@@ -78,7 +81,12 @@ for _ in range(12):
     if not fixed:
         break
 print("remaining:"); print("\n".join(sorted({l for l in r.stdout.splitlines() if " is private" not in l or True})[:30]))
-fw = [(src, dest, n) for src, ns in moved.items() for n, dest in ns.items() if n in orig[src][0]]
+touched = run(["git", "diff", "--name-only", "--", "std"]).stdout.split()
+other = [f for f in touched if f not in [parent] + dests]
+if other:
+    run(["git", "checkout", "--"] + other)
+    print("reverted users (the parent's forwarders keep their names working):", other)
+fw = [(src, dest, n) for src, ns in moved.items() for n, dest in ns.items() if n in orig[src][0] or n in orig[src][1]]
 if "--no-forward" not in sys.argv and fw:
     for dest in sorted({d for _, d, _ in fw}):
         names = [n for _, d, n in fw if d == dest]
