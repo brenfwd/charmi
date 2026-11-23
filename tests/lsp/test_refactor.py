@@ -198,6 +198,7 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def write(self, rel: str, text: str) -> None:
+        os.makedirs(os.path.dirname(os.path.join(self.tmp, rel)), exist_ok=True)
         with open(os.path.join(self.tmp, rel), "w", encoding="utf-8") as f:
             f.write(textwrap.dedent(text))
 
@@ -449,6 +450,48 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("import util.AK_A\n", self.read("src/shapes.charmi"))
         self.assertIn("pub(package) const AK_A: u32 = 1", self.read("src/util.charmi"))
+
+    def append_util(self, text: str) -> None:
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write(text)
+
+    def test_a_constant_used_only_as_a_for_range_bound_is_imported(self):
+        self.append_util("\nconst LIMIT: u32 = 3\n\npub fn total() u32 {\n    var t: u32 = 0\n"
+                         "    for i in 0..LIMIT {\n        t +%= i\n    }\n    t\n}\n")
+        r = self.run_charmc("move", "util.total", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("import util.LIMIT\n", self.read("src/shapes.charmi"))
+        self.assertIn("pub(package) const LIMIT: u32 = 3", self.read("src/util.charmi"))
+
+    def test_an_embed_file_path_is_rewritten_for_the_destination(self):
+        self.write("src/data.txt", "hello")
+        os.makedirs(os.path.join(self.tmp, "src/sub"))
+        self.append_util('\npub fn text() []u8 { @embed_file("data.txt") }\n')
+        r = self.run_charmc("move", "util.text", "src/sub/dest.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('@embed_file("../data.txt")', self.read("src/sub/dest.charmi"))
+
+    def test_a_destination_name_a_use_site_shadows_is_refused_with_a_suggestion(self):
+        # `main` declares `helper` (so the moved one is used qualified) and a local `fresh`: `fresh.helper(..)`
+        # would be that local.
+        self.write("src/main.charmi", "import util\n\nfn helper() i32 { 7 }\n\npub fn main() i32 {\n"
+                                      "    let fresh = 1\n    util.helper(fresh) +% helper()\n}\n")
+        before = self.snapshot()
+        r = self.run_charmc("move", "util.helper", "src/fresh.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("`fresh`", r.stderr)
+        self.assertIn("choose another module name", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_moved_text_spelling_a_full_module_path_gets_its_import(self):
+        # Verified (no --no-verify): `core.f` is written as `lib.core.f` in text that moves to a file without
+        # `import lib.core`.
+        self.write("src/lib/core.charmi", "pub fn f(n: i32) i32 { n }\n")
+        self.write("src/lib/a.charmi", "import lib.core\n\npub fn g(n: i32) i32 { lib.core.f(n) }\n")
+        self.write("src/lib/b.charmi", "// b\n")
+        r = self.run_charmc("move", "lib.a.g", "src/lib/b.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("import lib.core\n", self.read("src/lib/b.charmi"))
 
     def test_a_move_to_a_missing_module_creates_it(self):
         before = self.snapshot()

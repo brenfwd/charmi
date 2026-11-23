@@ -85,10 +85,10 @@ RULES = {r.name: r for r in (
          "extract the shared part, or make one call the other"),
 )}
 
-FN = re.compile(r"^(?P<indent> *)(?P<pub>pub )?(?:(?:mut|unsafe|extern|inline|comptime) )*fn (?P<name>[A-Za-z_]\w*)")
+FN = re.compile(r"^(?P<indent> *)(?:(?P<pub>pub )|pub\(package\) )?(?:(?:mut|unsafe|extern|inline|comptime) )*fn (?P<name>[A-Za-z_]\w*)")
 # The bare `struct {` (`@send(..) linear struct {`, `enum {`) ending a generic type's body, needless-return's form
 GENERIC_BODY = re.compile(r"^ *(?:@\w+\([^)]*\) )*(?:linear |extern |packed )*(?:struct|enum|union)\b")
-TYPE_START = re.compile(r"^(?P<indent> *)(?P<pub>pub )?const (?P<name>[A-Z]\w*)\s*(?::[^=]*)?=")
+TYPE_START = re.compile(r"^(?P<indent> *)(?:(?P<pub>pub )|pub\(package\) )?const (?P<name>[A-Z]\w*)\s*(?::[^=]*)?=")
 TYPE_KIND = re.compile(r"\b(?P<kind>struct|enum|union)\s*(?:\([^)]*\))?\s*$")  # `enum(u8)`, `union(enum)`
 
 
@@ -452,10 +452,15 @@ def skeleton(src: Source, f: Fn) -> str | None:
     return SKELETON.sub("", "\n".join(without_strings(line.strip()) for line in src.lines[f.line + 1:f.end] if line.strip()))
 
 
+def is_intrinsic_decl(src: Source, f: Fn) -> bool:
+    """An `@intrinsic("..")` fn has no body: its parameter lines are not one to compare."""
+    return f.line > 0 and src.lines[f.line - 1].lstrip().startswith("@intrinsic(")
+
+
 def check_copies(src: Source, out: list[Finding]) -> None:
     by_skeleton: dict[str, list[Fn]] = collections.defaultdict(list)
     for f in src.fns:
-        if not f.in_test and (s := skeleton(src, f)) is not None:
+        if not f.in_test and not is_intrinsic_decl(src, f) and (s := skeleton(src, f)) is not None:
             by_skeleton[s].append(f)
     candidates = sorted((f for fs in by_skeleton.values() if len(fs) > 1 for f in fs), key=lambda f: f.line)
     seen: dict[str, Fn] = {}
