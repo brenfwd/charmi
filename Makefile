@@ -10,7 +10,6 @@
 export PATH := $(HOME)/.local/bin:$(HOME)/.bun/bin:$(HOME)/.cargo/bin:$(PATH)
 
 PREFIX     ?= $(HOME)/.local
-ROUTE      ?= wasm            # wasm (fast, cached) or chain (the audit path)
 VSCODE_DIR := editors/vscode
 VSIX       := $(VSCODE_DIR)/charmi-0.1.0.vsix
 BIN        := $(CURDIR)/build/bin
@@ -19,12 +18,6 @@ LINKED     := charmi charmc
 # LLVM 22: CHARMI_LLVM_CONFIG when set, else tools/llvm_config.py's pick when a build step runs (not here, at parse
 # time: `make vendored` may build tools/llvm_static_build.py's entry first, and charmc links its clang and lld archives,
 # which no packaged LLVM ships), then llvm-config-22, llvm-config 22.x, ~/.local/opt/llvm-22, Homebrew's llvm@22.
-
-ifeq ($(strip $(ROUTE)),chain)
-  BUILD_SCRIPT := tests/charmc/build.py
-else
-  BUILD_SCRIPT := tests/charmc/wasm_build.py
-endif
 
 .PHONY: all help doctor deps vendored vendored-all compiler wasi-sdk vscode install install-compiler link-compiler install-vscode uninstall hello check test clean
 
@@ -43,8 +36,7 @@ deps: ## Check prerequisites and sync Python deps
 	uv sync
 
 compiler: deps ## Bootstrap charmc from the checked-in seed (cached; ~4 min cold with wasmtime, ~2 min warm)
-	./x run -- uv run python $(BUILD_SCRIPT)
-	@$(BIN)/charmi --version
+	./x bootstrap
 
 # The vendored C libraries charmc links (third_party/deps.toml; tools/vendored.py): LLVM-libc for static Linux
 # builds, aws-lc for std.awslc, SQLite for std.sqlite3, libc++/libc++abi/libunwind for C++ (a static charmc).  Cached under ~/.cache/charmi/deps and ~/.cache/charmc;

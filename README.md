@@ -116,7 +116,7 @@ and `./x help` lists the developer workflow commands.
 
 ```sh
 make compiler
-# same as: uv sync && uv run python tests/charmc/wasm_build.py
+# same as: uv sync && ./x bootstrap   (./x bootstrap --verify: stages 2 and 3 and their comparison)
 ```
 
 The build starts from a WebAssembly build of an earlier charmc (the seed). It is not in git: each seed is a

@@ -180,8 +180,8 @@ say "C facts: $facts"
 commit=$(sed -n 's/^commit \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
 seed_tree=$(sed -n 's/^tree \([0-9a-f]*\).*/\1/p' bootstrap/charmc.wasm.txt)
 cur_tree=""
-if command -v python3 > /dev/null 2>&1 && [ -f scripts/chain_hash.py ]; then
-    cur_tree=$(python3 -I scripts/chain_hash.py --tree 2> /dev/null || true)
+if command -v python3 > /dev/null 2>&1 && [ -f tools/chain_hash.py ]; then
+    cur_tree=$(python3 -I tools/chain_hash.py --tree 2> /dev/null || true)
 fi
 src=$ROOT
 tree_matched_cache=""
@@ -338,7 +338,7 @@ for n in $stages; do
     [ "$n" = head ] && dir=$out/head && split=$head_split
     t0=$(now)
     # shellcheck disable=SC2086
-    # Without charmc's build cache (CHARMI_NO_CACHE=1, as scripts/bootstrap.sh): every stage compiles.  `--stop-after
+    # Without charmc's build cache (CHARMI_NO_CACHE=1, as bootstrap/verify.sh): every stage compiles.  `--stop-after
     # head` (the tests' charmc) uses it.
     # SDKROOT (macOS, set above): an upstream clang finds no SDK without it.
     (cd "$ROOT/charmc" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" ${SDKROOT:+SDKROOT=$SDKROOT} LC_ALL=C TZ=UTC $nocache $split \

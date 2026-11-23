@@ -1,6 +1,6 @@
-"""The cache key of HEAD's charmc built from the wasm seed (decisions D-1951, D-2481).
+"""The cache key of HEAD's charmc built from the wasm seed.
 
-    python3 -I scripts/chain_hash.py [LEVEL|--tree]
+    python3 -I tools/chain_hash.py [LEVEL|--tree]
 
 Prints 16 hex digits: sha256 over every source file of charmc/ and std/
 (path and contents, uncommitted changes included), the level (default
@@ -22,7 +22,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXTS = (".charmi", ".toml", ".txt", ".json")
 # The level of the HEAD charmc built by default, which the tests, the tools and the bootstrap's
-# comparison use (D-1872: -O2 runs the corpus, the language server and the self-check several times faster).
+# comparison use (-O2 runs the corpus, the language server and the self-check several times faster).
 HEAD_LEVEL = "O2"
 
 
@@ -86,7 +86,7 @@ def _tree_hash(level: str, root: str, *recipes: str) -> str:
 
 
 def wasm_head_hash(level: str = HEAD_LEVEL, root: str = ROOT) -> str:
-    """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py, D-1951): the sources and level as
+    """The key of HEAD's charmc on the wasm route (tests/charmc/wasm_build.py): the sources and level as
     above, the seed's manifest, bootstrap/wasm_bootstrap.sh (how the head is built) and tools/llvm_config.py (so
     linker flag updates get a fresh key)."""
     return _tree_hash(

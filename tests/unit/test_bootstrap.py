@@ -1,4 +1,4 @@
-"""scripts/bootstrap.sh (phase 8z item 1, decisions D-1361) against a fake
+"""bootstrap/verify.sh (phase 8z item 1, decisions D-1361) against a fake
 3-line "compiler": argument handling, `--stage1`, the report, a stage-2 /
 stage-3 mismatch (exit 1) and a killed stage reported as a crash.  No charmc
 is built; CHARMI_BOOTSTRAP_SCOPE= runs the stages without a systemd scope and
@@ -13,7 +13,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-SCRIPT = os.path.join(ROOT, "scripts", "bootstrap.sh")
+SCRIPT = os.path.join(ROOT, "bootstrap", "verify.sh")
 
 # Writes its arguments to the `-o` file (so every stage's output is the same)
 # and the IR file; mode "differ" makes the output depend on the compiler's
@@ -211,7 +211,7 @@ class CiOptionLoopTests(unittest.TestCase):
 
 class BootstrapDocTests(unittest.TestCase):
     """docs/bootstrap.md's fenced commands (phase 8za item 9): every
-    scripts/bootstrap.sh option they use exists, and the last bootstrap run,
+    bootstrap/verify.sh option they use exists, and the last bootstrap run,
     if there is one, passed.  Nothing is rebuilt."""
 
     def doc(self) -> str:
@@ -228,7 +228,9 @@ class BootstrapDocTests(unittest.TestCase):
         for block in blocks:
             for line in block.split("\n"):
                 words = line.split()
-                if len(words) == 0 or words[0] != "scripts/bootstrap.sh":
+                if words[:3] == ["./x", "bootstrap", "--verify"]:
+                    words = words[2:]
+                elif words[:1] != ["bootstrap/verify.sh"]:
                     continue
                 seen += 1
                 for w in words[1:]:
@@ -281,7 +283,7 @@ class WasmRouteTests(unittest.TestCase):
 
     def test_the_wasm_key_names_the_seed_and_the_level(self) -> None:
         import sys
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
         import chain_hash
         self.assertNotEqual(chain_hash.wasm_head_hash(), chain_hash.source_tree_hash())
         self.assertNotEqual(chain_hash.wasm_head_hash("O0"), chain_hash.wasm_head_hash("O2"))
@@ -312,7 +314,7 @@ class WasmRouteTests(unittest.TestCase):
 
     def test_the_wasm_key_covers_the_head_build(self) -> None:
         import sys
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
         import chain_hash
         with tempfile.TemporaryDirectory() as d:
             for rel in ("bootstrap/charmc.wasm.txt", "bootstrap/wasm_bootstrap.sh", "tools/llvm_config.py"):

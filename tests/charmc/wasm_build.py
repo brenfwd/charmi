@@ -5,7 +5,7 @@
 
 bootstrap/wasm_bootstrap.sh --stop-after head: the checked-in seed's stage 1 (cached host-wide by the seed, the
 host's C facts and LLVM: about 10 minutes cold under bootstrap/wasm.c, nothing warm), which builds this tree's charmc
-at -O2.  The result is kept in tests/compiler.wasm_head_dir()/<scripts/chain_hash.py wasm_head_hash>/charmc, shared
+at -O2.  The result is kept in tests/compiler.wasm_head_dir()/<tools/chain_hash.py wasm_head_hash>/charmc, shared
 by every checkout on the host (`$CHARMI_WASM_HEAD` moves it), so a tree another checkout already built costs nothing.
 tests/compiler.py runs a hard link of it inside the checkout (build/wasm-bin), so that charmc finds the checkout's std;
 `$CHARMC` overrides it.
@@ -35,7 +35,7 @@ KEEP = 16
 
 
 def scope() -> list[str]:
-    """Each build's memory-capped scope (CLAUDE.md), as scripts/bootstrap.sh's: $CHARMI_BOOTSTRAP_SCOPE
+    """Each build's memory-capped scope (CLAUDE.md), as bootstrap/verify.sh's: $CHARMI_BOOTSTRAP_SCOPE
     (empty: none), else xcli.scope.scope_prefix() (honors CHARMI_X_NO_SLICE=1, idempotent inside charmi.slice,
     and probes systemd-run --user so headless/CI hosts without a user bus fall back cleanly)."""
     s = os.environ.get("CHARMI_BOOTSTRAP_SCOPE")

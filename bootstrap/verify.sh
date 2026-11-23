@@ -1,5 +1,5 @@
 #!/bin/sh
-# scripts/bootstrap.sh -- the self-hosting bootstrap (spec 8.6 steps 3-5;
+# bootstrap/verify.sh -- the self-hosting bootstrap (spec 8.6 steps 3-5;
 # phase 8z, docs/checklists/phase8z-bootstrap.md):
 #
 #   stage 1: HEAD's charmc (the wasm route)   -> charmc1 (tests/charmc/wasm_build.py, D-1951)
@@ -8,7 +8,7 @@
 #
 # and exits 0 only when stage 2 and stage 3 are byte-identical (the binaries and their unoptimized IR).
 #
-# Usage: scripts/bootstrap.sh [--level O0|O2|Os] [-g] [--keep] [--out DIR] [--stage1 PATH] [--stage2-only]
+# Usage: bootstrap/verify.sh [--level O0|O2|Os] [-g] [--keep] [--out DIR] [--stage1 PATH] [--stage2-only]
 #   --level   the level of stages 2 and 3 (default O2, the release build);
 #             stage 1 is 8b's cached build (normally -O0), whose level does
 #             not matter: a deterministic charmc's output cannot depend on it.

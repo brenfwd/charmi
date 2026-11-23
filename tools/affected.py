@@ -42,7 +42,7 @@ UNKNOWN = ALL
 # the compiler changed.  A std/ change does not run it (every other stage builds std's tests, and the gate builds
 # HEAD's charmc from the wasm seed anyway); tools/master_ci.sh runs the bootstrap on every master.
 BOOTSTRAP_INPUTS = (
-    "ci.sh", "scripts/*", "bootstrap/*", "third_party/*", "tests/charmc/wasm_build.py", "tools/wasm_seed.py",
+    "ci.sh", "bootstrap/*", "third_party/*", "tests/charmc/wasm_build.py", "tools/wasm_seed.py",
     "tools/wasi_sdk.py", "tools/vendored.py", "tools/cache_entry.py", "tools/cbuild.py", "tools/cdep_build.py",
     "tools/deps.py", "tools/dep_patches.py", "tools/cheaders.py", "tools/embed_vendored.py", "tools/staticlink.py",
     "tools/targets.py", "tools/toolchain_index.py", "tools/llvm_*.py", "tools/*_build.py", "tools/bootstrap_diff.py",
@@ -61,7 +61,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # the bootstrap scripts, the wasm route and the tools that build the static libraries.
     (BOOTSTRAP_INPUTS, ALL, "the seed, the LLVM pin or what builds charmc: everything, the bootstrap too"),
     # The rest of the test machinery: every stage but the bootstrap (it reads none of it).
-    (("x", "Makefile", "tools/*", "scripts/*", "pyproject.toml", "uv.lock", "tests/run_tests.py", "tests/jobserver.py",
+    (("x", "Makefile", "tools/*", "pyproject.toml", "uv.lock", "tests/run_tests.py", "tests/jobserver.py",
       "tests/procs.py", "tests/compiler.py", "tests/gitrepo.py"),
      CI_STAGES, "the test machinery (no bootstrap: it does not build charmc)"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
@@ -111,7 +111,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
 
 # D-1480, D-2484: unified gate requirement (replaces unversioned gate_needed.sh).
 FULL_ONLY = (
-    "ci.sh", "x", "Makefile", "tools/**", "scripts/**", "bootstrap/**", "pyproject.toml", "uv.lock",
+    "ci.sh", "x", "Makefile", "tools/**", "bootstrap/**", "pyproject.toml", "uv.lock",
     "tests/run_tests.py", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
     "tests/charmc/wasm_build.py",
 )
@@ -119,7 +119,7 @@ FULL_ONLY = (
 # Pre-merge gates run `--cache-smoke` (~32 representative cases + debug + remote leg) unless one of these
 # build-cache / driver / harness paths changed; `tools/master_ci.sh` always runs full `--cache-twice` (D-2485).
 CACHE_FULL_ONLY = (
-    "ci.sh", "x", "tools/**", "scripts/**", "bootstrap/**", "tests/run_tests.py",
+    "ci.sh", "x", "tools/**", "bootstrap/**", "tests/run_tests.py",
     "tests/charmc/test_buildcache.py", "tests/charmc/test_remote_cache.py",
     "charmc/src/build/buildcache.charmi", "charmc/src/build/buildstore.charmi", "charmc/src/build/remotecache.charmi",
     "charmc/src/build/driver.charmi", "charmc/src/cli.charmi", "charmc/src/main.charmi",

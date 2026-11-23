@@ -2,7 +2,7 @@
 
     python3 -I tools/bootstrap_diff.py STAGE_A STAGE_B
 
-Each STAGE is a directory scripts/bootstrap.sh wrote (charmc, charmc.ll).
+Each STAGE is a directory bootstrap/verify.sh wrote (charmc, charmc.ll).
 Compared in order: the pre-optimization IR (the first differing function,
 with 20 lines of context), then the executables (size, the first differing
 offset, the section holding it per `readelf -S -W` when readelf exists, the

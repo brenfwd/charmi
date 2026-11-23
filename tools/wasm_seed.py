@@ -57,7 +57,7 @@ def compiler(override: str = "") -> str:
 
 
 def source_tree_hash() -> str:
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
     import chain_hash  # noqa: E402
     return chain_hash.source_tree_hash(ROOT)
 
@@ -125,7 +125,7 @@ def restamp(commit_ref: str = "HEAD", root: str = ROOT, manifest_path: str = "")
         print(f"wasm_seed --restamp: invalid ref {commit_ref}", file=sys.stderr)
         return 1
     new_commit = r.stdout.strip()
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
     import chain_hash  # noqa: E402
     cur_tree = chain_hash.source_tree_hash_at_ref(root, new_commit)
 
