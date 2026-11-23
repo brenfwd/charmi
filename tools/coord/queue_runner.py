@@ -286,6 +286,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     if args.lane in SUBCOMMANDS:
         print(f"queue: `{args.lane}` is a ./x queue subcommand, not a lane name", file=sys.stderr)
         return 2
+    merge_drivers.install()  # every lane that queues gets the drivers its next merge needs
     lane = args.lane.removeprefix("origin/")
     bad = bad_test_words(args.tests or "")
     if bad:
