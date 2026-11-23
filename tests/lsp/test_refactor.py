@@ -430,6 +430,26 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("import shapes\n", main)
         self.assertNotIn("import shapes.helper", main)
 
+    def test_a_wrapper_and_its_callee_moved_apart_stay_qualified(self):
+        # `wrap.helper` calls `util.helper`; moved to other modules, the call stays qualified (a bare `helper` in a
+        # fn named `helper` would call itself).
+        self.write("src/wrap.charmi", "import util\n\npub fn helper(n: i32) i32 { util.helper(n) }\n")
+        self.write("moves.tsv", "util.helper\tsrc/shapes.charmi\nsrc/wrap.charmi:helper\tsrc/fresh.charmi\n")
+        r = self.run_charmc("move", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fresh = self.read("src/fresh.charmi")
+        self.assertIn("pub fn helper(n: i32) i32 { shapes.helper(n) }", fresh)
+        self.assertIn("import shapes\n", fresh)
+
+    def test_constants_in_match_patterns_are_imported(self):
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nconst AK_A: u32 = 1\n\npub fn kind(x: u32) u32 {\n    match x {\n        AK_A => 1,\n"
+                    "        _ => 2,\n    }\n}\n")
+        r = self.run_charmc("move", "util.kind", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("import util.AK_A\n", self.read("src/shapes.charmi"))
+        self.assertIn("pub(package) const AK_A: u32 = 1", self.read("src/util.charmi"))
+
     def test_a_move_to_a_missing_module_creates_it(self):
         before = self.snapshot()
         r = self.run_charmc("move", "--dry-run", "util.Point", "src/fresh.charmi")

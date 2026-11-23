@@ -793,11 +793,11 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
     defer var imports = List(u8).init(alloc)
     defer var line = List(u8).init(alloc)
     defer var real = List(u8).init(alloc)
-    for o in ix.occs.as_slice() {
-        if o.start < x.start or o.end > x.end or o.is_def { continue }
-        let used = text.slice(o.start as usize, o.end as usize) ?? continue
-        if o.start > 0 and byte(text, o.start as usize -% 1) == b'.' { continue }
-        let target = follow(ix, o.def)
+    defer var uses = List(Use).init(alloc)
+    uses_in(an, x.start, x.end, &mut uses)?
+    for u in uses.as_slice() {
+        let used = text.slice(u.start as usize, u.end as usize) ?? continue
+        let target = u.target
         if target == d { continue }
         // A declaration that moves too is imported from where it goes (nothing to import when that is here).
         var moved = NONE
@@ -868,6 +868,64 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
     let piece = pl.b.keep(imports.as_slice())?
     if pl.b.moves.get_mut(j as usize) is Some(mp) { mp.imports = piece }
     Ok(true)
+}
+
+/// The qualifier of a use of move `j`'s declaration at its destination, for one written `written` (`util`,
+/// `a.util`): the destination module's last segment, or its whole path for a longer one.
+fn dest_qualifier(b: &Batch, j: u32, written: []u8) []u8 {
+    let to = b.text(b.move_at(j).to_mod)
+    if mem.index_of(u8, written, b'.').is_none() { last_segment(to) } else { to }
+}
+
+/// A name a moved declaration uses: where, and the def it names.
+const Use = struct {
+    start: u32,
+    end: u32,
+    target: u32,
+}
+
+/// The names the declaration spanning `start..end` of `an`'s document uses (not after a `.`): its references, and
+/// the module's constants and imports it spells where the index has no reference (a constant as a `match`
+/// pattern), which would not resolve at the destination otherwise.
+fn uses_in(an: &Analysis, start: u32, end: u32, out: &mut List(Use)) Abort!void {
+    let ix = &an.ix
+    let text = an.ds.file_text(an.file)
+    for o in ix.occs.as_slice() {
+        if o.start < start or o.end > end or o.is_def { continue }
+        if o.start > 0 and byte(text, o.start as usize -% 1) == b'.' { continue }
+        out.push(Use { start: o.start, end: o.end, target: follow(ix, o.def) })?
+    }
+    var k = start as usize
+    while k < (end as usize) {
+        if not index.is_ident(byte(text, k)) {
+            k +%= 1
+            continue
+        }
+        let ws = k
+        while k < (end as usize) and index.is_ident(byte(text, k)) { k +%= 1 }
+        if (ws > 0 and byte(text, ws -% 1) == b'.') or not unresolved_pattern(ix, u32_of(ws)) {
+            continue
+        }
+        let word = text.slice(ws, k) ?? continue
+        for mm in index.module_scope(ix) {
+            let y = *(ix.def(mm) ?? continue)
+            if ix.name(mm) != word or not (y.kind == index.K_CONST or y.kind == index.K_IMPORT) {
+                continue
+            }
+            out.push(Use { start: u32_of(ws), end: u32_of(k), target: follow(ix, mm) })?
+            break
+        }
+    }
+    Ok()
+}
+
+/// The name at `off` has no reference in `ix`, or the index took it for a local (a `match` arm's constant is
+/// resolved by sema, not by the index: it looks like a new binding).
+fn unresolved_pattern(ix: &index.Index, off: u32) bool {
+    let oi = index.occurrence_at(ix, off)
+    if oi == NONE { return true }
+    let o = *(ix.occs.get(oi as usize) ?? return true)
+    match ix.def(follow(ix, o.def)) { Some(x) => index.is_local_kind(x.kind), None => true }
 }
 
 /// A move already makes the item at `at` of move `j`'s source `pub` (moves from one file share its items).
@@ -963,17 +1021,14 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                         } else if q < r.start {
                             // A qualified use stays qualified, by the destination module: a bare name could clash.
                             let dot = r.start -% 1
-                            let one_segment = mem
-                                .index_of(u8, text.slice(q as usize, dot as usize) ?? "", b'.')
-                                .is_none()
                             s_.clear()
                             add(
                                 &mut s_,
-                                if one_segment {
-                                    last_segment(b.text(m.to_mod))
-                                } else {
-                                    b.text(m.to_mod)
-                                },
+                                dest_qualifier(
+                                    b,
+                                    j -% 1,
+                                    text.slice(q as usize, dot as usize) ?? "",
+                                ),
                             )?
                             b.file_edit(k, q, dot, s_.as_slice())?
                             if needs_module.get_mut((j -% 1) as usize) is Some(x) { *x = true }
@@ -981,20 +1036,42 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                             *x = true
                         }
                     } else {
-                        // Inside a declaration that moves too: its moved text loses the qualifier, and imports
-                        // this one where it goes unless both go to the same module.
+                        // Inside a declaration that moves too.  When both go to one module the qualifier goes;
+                        // else a qualified use stays qualified by this one's destination (a bare name could be
+                        // the holder's own: a wrapper of that name would call itself), and the holder imports it.
                         let h = b.move_at(holder)
+                        let parts = b.text(h.to_real) != b.text(m.to_real)
                         if q < r.start {
-                            let (s, e) = (q -% h.from_start, r.start -% h.from_start)
+                            let dot = r.start -% 1
+                            s_.clear()
+                            if parts {
+                                add(
+                                    &mut s_,
+                                    dest_qualifier(
+                                        b,
+                                        j -% 1,
+                                        text.slice(q as usize, dot as usize) ?? "",
+                                    ),
+                                )?
+                            }
+                            let cut_end = if parts { dot } else { r.start }
+                            let piece = b.keep(s_.as_slice())?
                             b.decl_edits.push(Keyed {
                                 key: holder,
-                                start: s,
-                                end: e,
-                                text: EMPTY_PIECE
+                                start: q -% h.from_start,
+                                end: cut_end -% h.from_start,
+                                text: piece
                             })?
                         }
-                        if b.text(h.to_real) != b.text(m.to_real) {
-                            import_line(&mut line, b.text(m.to_mod), b.text(m.name))?
+                        if parts {
+                            line.clear()
+                            if q < r.start {
+                                add(&mut line, "import ")?
+                                add(&mut line, b.text(m.to_mod))?
+                                add(&mut line, "\n")?
+                            } else {
+                                import_line(&mut line, b.text(m.to_mod), b.text(m.name))?
+                            }
                             b.extra_import(holder, line.as_slice())?
                         }
                     }
