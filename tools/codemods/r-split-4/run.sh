@@ -11,6 +11,10 @@ for tsv in $KIT/*.tsv; do
 done
 python3 $KIT/fixup.py
 python3 $KIT/visibility.py
+# style-lint reads tracked files only: the new modules are added (intent-to-add) before it runs.
+git add -N $(git ls-files --others --exclude-standard -- "charmc/*.charmi")
+./x fmt $(git diff --name-only HEAD -- "*.charmi")
+python3 $KIT/lint_fixes.py
+./x fmt $(git diff --name-only HEAD -- "*.charmi")
 python3 $KIT/baseline.py
 ./x style-lint --update
-./x fmt $(git diff --name-only HEAD -- "*.charmi"; git ls-files --others --exclude-standard -- "*.charmi")
