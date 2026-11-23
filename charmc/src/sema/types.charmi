@@ -963,6 +963,13 @@ pub const ParamInfo = struct {
     pub item_of: ?ItemOf,
 }
 
+/// A nominal type a parent module re-exports: `std.sync.owned.Tx` (`defining`, its qualified name) is
+/// `std.sync.Tx` (`public`) to the programs that import it (`sema.public_names`).
+const PublicName = struct {
+    defining: Text,
+    public: Text,
+}
+
 /// The compile's types (charmc/CONVENTIONS.md: one arena, `u32` ids).
 pub const Types = linear struct {
     pub alloc: Allocator,
@@ -1018,6 +1025,8 @@ pub const Types = linear struct {
     /// The qualified names of the distinct types and the unit aliases: a
     /// short name printed by `write_type_in` must name only one of them.
     nominal_names: List(Text),
+    /// The re-exported nominal types, printed by their public names (`put_public`).
+    public_names: List(PublicName),
     /// Read-only (`freeze`): shared by the checkers' worker threads, so a
     /// query that would add a type or a memo fails (`Abort.Internal`) and
     /// its caller redoes the work serially (D-XXXX, stack-plan-and-threaded-checkers).
@@ -1057,6 +1066,7 @@ pub const Types = linear struct {
             unit_aliases: List(UnitAlias).init(alloc),
             prefixed_units: List(PrefixedUnit).init(alloc),
             nominal_names: List(Text).init(alloc),
+            public_names: List(PublicName).init(alloc),
             frozen: false,
         }
     }
@@ -1104,6 +1114,7 @@ pub const Types = linear struct {
             unit_aliases: List(UnitAlias).init(alloc),
             prefixed_units: List(PrefixedUnit).init(alloc),
             nominal_names: List(Text).init(alloc),
+            public_names: List(PublicName).init(alloc),
             frozen: false,
         }
         errdefer ts.deinit()
@@ -1143,6 +1154,7 @@ pub const Types = linear struct {
             unit_aliases,
             prefixed_units,
             nominal_names,
+            public_names,
             frozen: _,
         } = self
         names.deinit()
@@ -1173,6 +1185,7 @@ pub const Types = linear struct {
         unit_aliases.deinit()
         prefixed_units.deinit()
         nominal_names.deinit()
+        public_names.deinit()
     }
 
     fn add_singletons(self: &mut Self) Abort!void {
@@ -1785,6 +1798,14 @@ pub const Types = linear struct {
         let n = self.name(name)?
         oom(self.unit_aliases.push(UnitAlias { unit: t, name: n, kind: AliasKind.Named }))?
         oom(self.nominal_names.push(n))
+    }
+
+    /// The nominal type (or type constructor) named `defining` is re-exported as `public`: the
+    /// printer writes `public` (`sema.public_names`).
+    pub fn add_public_name(self: &mut Self, defining: []u8, public: []u8) Abort!void {
+        let d = self.name(defining)?
+        let p = self.name(public)?
+        oom(self.public_names.push(PublicName { defining: d, public: p }))
     }
 
     /// `f64 in m/s` written in module M (`name` is `M.f64 in m/s`): diagnostics
@@ -3857,8 +3878,8 @@ fn write_one(
             put(out, "}")?
         },
         Ty.Param(_) => put(out, ts.nominal_name(t))?,
-        Ty.Interface(_) => put(out, ts.nominal_name(t))?,
-        Ty.Struct(_) => put(out, ts.nominal_name(t))?,
+        Ty.Interface(_) => put_public(ts, ts.nominal_name(t), out)?,
+        Ty.Struct(_) => put_public(ts, ts.nominal_name(t), out)?,
         Ty.Enum(_) => write_enum(ts, t, out, st)?,
     }
     Ok()
@@ -3931,8 +3952,60 @@ fn write_enum(ts: &Types, t: TypeId, out: &mut List(u8), st: &mut List(Piece)) A
         Builtin.NoBuiltin => {},
     }
     if ts.error_set_of(t) is Some(es) and es.resolved { return error_set_text(ts, t, out) }
-    put(out, ts.text(e.name))
+    put_public(ts, ts.text(e.name), out)
 }
+
+/// `name` (a diagnostic's function or instance name: `std.pipe.layers.Pass(level = Framer)`) with every
+/// re-exported type in it under its public name (`put_public`).
+pub fn public_text(
+    ts: &Types,
+    ds: &mut diagnostics.Diagnostics,
+    name: ?diagnostics.Text,
+) Abort!?diagnostics.Text {
+    let n = name ?? return Ok(None)
+    if ts.public_names.len() == 0 { return Ok(Some(n)) }
+    defer var out = List(u8).init(ts.alloc)
+    put_public(ts, ds.get_text(n), &mut out)?
+    Ok(Some(ds.text(out.as_slice())?))
+}
+
+/// Appends the nominal name `name` with every re-exported type in it under its public name
+/// (`Types.public_names`): `std.sync.Tx(Job)`, not `std.sync.owned.Tx(Job)`.  An instance's name
+/// holds its arguments' names, so each name in it is looked up.
+fn put_public(ts: &Types, name: []u8, out: &mut List(u8)) Abort!void {
+    if ts.public_names.len() == 0 { return put(out, name) }
+    var i: usize = 0
+    var copied: usize = 0
+    while i < name.len {
+        match public_at(ts, name, i) {
+            Some(p) => {
+                put(out, name.slice(copied, i) ?? "")?
+                put(out, ts.text(p.public))?
+                i +%= ts.text(p.defining).len
+                copied = i
+            },
+            None => { i +%= 1 },
+        }
+    }
+    put(out, name.slice(copied, name.len) ?? "")
+}
+
+/// The re-exported type whose qualified name starts at `name[i]` (a whole name: no name byte
+/// or `.` on either side).
+fn public_at(ts: &Types, name: []u8, i: usize) ?PublicName {
+    if i > 0 and name.get(i -% 1) is Some(c) and is_name_byte(*c) { return None }
+    let rest = name.slice(i, name.len) ?? return None
+    for p in ts.public_names.as_slice() {
+        let d = ts.text(p.defining)
+        if mem.starts_with(u8, rest, d) and not (rest.len > d.len and is_name_byte(rest[d.len])) {
+            return Some(p)
+        }
+    }
+    None
+}
+
+// A byte of a qualified name: `_`, a letter, a digit or `.`.
+fn is_name_byte(c: u8) bool { ascii.is_alnum(c) or c == 95 or c == 46 }
 
 // `?T`; a payload that is itself an error union is parenthesized.
 fn push_option(ts: &Types, payload: TypeId, out: &mut List(u8), st: &mut List(Piece)) Abort!void {
