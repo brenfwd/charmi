@@ -356,6 +356,63 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("import", self.read("src/shapes.charmi"))
 
+    def test_a_declaration_move_analyzes_its_package_once(self):
+        # Counted work, not time: the package is analyzed once to plan (and once more to verify a real move).  A
+        # file outside the package that mentions `Point` but not `util` is not analyzed.
+        os.makedirs(os.path.join(self.tmp, "other"))
+        self.write("other/far.charmi", "pub const Point = 1\n")
+        r = self.run_charmc("move", "--dry-run", "util.Point", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("would move `util.Point` to `shapes`: ", r.stderr)
+        self.assertIn("(1 analyses)", r.stderr)
+        self.assertIn("+import shapes.Point", r.stdout)
+        r = self.run_charmc("move", "src/util.charmi:Point", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(2 analyses), the edited modules check as before", r.stderr)
+        self.assertEqual(self.read("other/far.charmi"), "pub const Point = 1\n")
+
+    def test_a_batch_of_moves_is_one_analysis(self):
+        # `next` uses `base`, and both move: the moved `next` needs no import of `base`, and `use_next`, left
+        # behind, imports `next` from its new module.
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn base() i32 { 1 }\n\n/// Base plus one.\nfn next() i32 { base() +% 1 }\n\n"
+                    "pub fn use_next() i32 { next() }\n")
+        self.write("moves.tsv", "# DECL\tDEST\nsrc/util.charmi:base\tsrc/shapes.charmi\n"
+                   "src/util.charmi:next\tsrc/shapes.charmi\nutil.Point  src/shapes.charmi\n")
+        r = self.run_charmc("move", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("move 3 declarations: ", r.stderr)
+        self.assertIn("(2 analyses), the edited modules check as before", r.stderr)
+        util = self.read("src/util.charmi")
+        self.assertIn("import shapes.next\n", util)
+        self.assertNotIn("base", util)
+        self.assertNotIn("Point", util)
+        shapes = self.read("src/shapes.charmi")
+        self.assertNotIn("import", shapes)
+        self.assertIn("\npub fn base() i32 { 1 }\n\n/// Base plus one.\npub fn next() i32 { base() +% 1 }\n", shapes)
+        self.assertIn("\npub const Point = struct {", shapes)
+        self.assertEqual(self.read("src/main.charmi").count("import shapes.Point\n"), 1)
+
+    def test_a_move_to_a_new_module(self):
+        # A module no file imports yet is analyzed alone, once: package and new module, then both verified.
+        self.write("src/fresh.charmi", "// Points.\n")
+        r = self.run_charmc("move", "util.Point", "src/fresh.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("(4 analyses)", r.stderr)
+        self.assertEqual(self.read("src/fresh.charmi"),
+                         "// Points.\n\npub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n")
+        self.assertIn("import fresh.Point\n", self.read("src/main.charmi"))
+
+    def test_a_batch_with_a_bad_line_changes_nothing(self):
+        self.write("moves.tsv", "util.Point\tsrc/shapes.charmi\nutil.nothing\tsrc/shapes.charmi\nutil.Point\n")
+        before = self.snapshot()
+        r = self.run_charmc("move", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("moves.tsv:2: ", r.stderr)
+        self.assertIn("moves.tsv:3: expected DECL and DEST.charmi", r.stderr)
+        self.assertIn("nothing was changed", r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     def test_moving_a_declaration_that_would_clash_is_undone(self):
         # `main` calls `util.helper` and declares its own `helper`: importing the moved one clashes.
         before = self.snapshot()
