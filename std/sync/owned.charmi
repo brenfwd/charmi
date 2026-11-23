@@ -1,0 +1,480 @@
+import std.collections.seq.Deque
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+// std.sync.owne
+import std.sync.Atomic
+import std.sync.Channel
+import std.sync.Consumer
+import std.sync.RecvError
+import std.sync.SelectArm
+import std.sync.SendError
+import std.sync.Waiter
+import std.sync.fence
+import std.sync.wait.NEVER
+import std.sync.wait.NOW
+import std.sync.wait.WaitList
+import std.sync.wait.after
+import std.sync.wait.deadline_at
+import std.sys
+import std.time.Duration
+import std.time.Instant
+
+// The block an owned pair's handles share: the live handles, the live
+// senders, then the channel.
+fn OwnedCell(comptime T: type) type {
+    linear struct {
+        handles: Atomic(usize),
+        senders: Atomic(usize),
+        ch: Channel(T),
+    }
+}
+
+/// A channel of room for `cap` values as an owned pair, the usual start:
+///
+///     let (tx, rx) = sync.channel(Job, alloc, 64)?
+///     defer rx.deinit()
+///     defer tx.deinit()          // the last sender seals: `for j in &mut rx` ends
+///
+/// `Tx` and `Rx` are linear handles to one shared block (one allocation, as
+/// `Shared`), so a forgotten handle is a compile error (L001) rather than a
+/// receive loop that never ends.  `tx.clone()` makes one more sender;
+/// dropping the last one (`tx.deinit()`) seals the channel.  The block is
+/// freed by the last handle, sender or receiver.
+pub(package) fn channel(comptime T: type, alloc: Allocator, cap: usize) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).init(alloc, cap)?)
+}
+
+/// `channel` with no buffer: each send waits until the receiver takes it.
+pub(package) fn rendezvous(comptime T: type, alloc: Allocator) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).rendezvous(alloc)?)
+}
+
+/// `channel` with no bound: a send never waits (it hands its value back with
+/// `OutOfMemory` when the queue cannot grow).
+pub(package) fn unbounded(comptime T: type, alloc: Allocator) AllocError!(Tx(T), Rx(T)) {
+    owned(T, alloc, Channel(T).unbounded(alloc))
+}
+
+// Boxes `ch` as an owned pair; on failure `ch`'s storage is freed (it holds
+// no value yet).
+fn owned(comptime T: type, alloc: Allocator, ch: Channel(T)) AllocError!(Tx(T), Rx(T)) {
+    match alloc.create(OwnedCell(T)) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh block for one cell.
+            unsafe {
+                p.write(OwnedCell(T) {
+                    handles: Atomic(usize).init(2),
+                    senders: Atomic(usize).init(1),
+                    ch: ch,
+                })
+            }
+            Ok((Tx(T) { cell: p, alloc: alloc }, Rx(T) { cell: p, alloc: alloc }))
+        },
+        Err(e) => {
+            free_empty(T, ch.into_queue())
+            Err(e)
+        },
+    }
+}
+
+// Frees `q`'s storage; `q` holds no value (an owned channel's receiver took
+// them out before it let go).
+fn free_empty(comptime T: type, q: Deque(T)) void {
+    const S = Deque(T).Step
+    match q.drain().next() {
+        S.Done(e) => e.free_empty(),
+        S.Item(x, rest) => {
+            // Never reached (the callers' invariant); a linear value must not
+            // be dropped, so it and the rest are leaked instead.
+            // SAFETY: leaking is always memory-safe.
+            unsafe {
+                mem.leak(T, x)
+                mem.leak(Deque(T).Drain, rest)
+            }
+        },
+    }
+}
+
+// Drops one handle of an owned pair; the last one frees the block.
+fn release_owned(comptime T: type, cell: *mut OwnedCell(T), alloc: Allocator) void {
+    // SAFETY: the block lives until the last handle's decrement; the last
+    // handle reads it once and frees it.
+    unsafe {
+        if (*cell).handles.fetch_sub(1, .Release) != 1 { return }
+        fence(.Acquire)
+        let ch = (&mut (*cell).ch as *mut Channel(T)).read()
+        alloc.destroy(OwnedCell(T), cell)
+        free_empty(T, ch.into_queue())
+    }
+}
+
+/// The sending handle of an owned channel (`sync.channel`): linear, so each
+/// one is given up (`deinit`), and the last one to go seals the channel.
+/// `clone()` makes another for another producer.
+pub(package) fn Tx(comptime T: type) type {
+    @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OwnedCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+        // For the borrow checker the handle holds the channel inline (D-233),
+        // as a `Shared` handle does: `clone()` and the values received borrow
+        // nothing of the handle.
+        const OWNS_POINTEE: bool = true
+        // Counted handles and a `Mutex` can form a cycle, so no `T` here may
+        // hold a scoped thread's handle (C011, D-3475).
+        const COUNTED: bool = true
+
+        fn ch(self: &Self) &Channel(T) {
+            // SAFETY: the block lives while any handle does.
+            unsafe { &(*self.cell).ch }
+        }
+
+        /// Sends `x`, waiting while the channel is full; `x` comes back with
+        /// `Closed` once the receiver let go.
+        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch().send_by(x, NEVER) }
+
+        /// A `select`'s arm on this sender (the compiler writes the call).
+        pub fn select_arm(self: &Self) SelectArm(T) { SelectArm(T).of(Some(self.ch())) }
+
+        /// Sends `x` if there is room now (`Full` otherwise).
+        pub fn try_send(self: &Self, x: T) (SendError, T)!void { self.ch().send_by(x, NOW) }
+
+        /// Sends `x`, waiting at most `d` for room (`Timeout` then).
+        pub fn send_timeout(self: &Self, x: T, d: Duration) (SendError, T)!void {
+            self.ch().send_by(x, after(d))
+        }
+
+        /// Sends `x`, waiting for room until `at` (`Timeout` then).
+        pub fn send_until(self: &Self, x: T, at: Instant) (SendError, T)!void {
+            self.ch().send_by(x, deadline_at(at))
+        }
+
+        /// One more sender (for another producer); the channel stays open
+        /// until every sender is given up.
+        pub fn clone(self: &Self) Self {
+            // SAFETY: the block lives while `self` does.
+            unsafe {
+                let _ = (*self.cell).handles.fetch_add(1, .Relaxed)
+                let _ = (*self.cell).senders.fetch_add(1, .Relaxed)
+            }
+            Self { cell: self.cell, alloc: self.alloc }
+        }
+
+        /// Seals the channel now, whatever other senders remain.
+        pub fn seal(self: &Self) void { self.ch().seal() }
+
+        /// Gives this sender up; the last one seals the channel (the
+        /// receiver gets the values left, then the end).
+        pub fn deinit(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until `release_owned`.
+            unsafe {
+                if (*cell).senders.fetch_sub(1, .AcqRel) == 1 { (*cell).ch.seal() }
+            }
+            release_owned(T, cell, alloc)
+        }
+    }
+}
+
+/// The receiving handle of an owned channel (`sync.channel`): linear, one per
+/// channel.  `for v in &mut rx { .. }` takes values until every `Tx` is gone
+/// and the channel is empty; `rx.consumer()` shares the receiving among a
+/// pool of workers.
+pub(package) fn Rx(comptime T: type) type {
+    @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OwnedCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+        // For the borrow checker the handle holds the channel inline (D-233),
+        // as a `Shared` handle does: `clone()` and the values received borrow
+        // nothing of the handle.
+        const OWNS_POINTEE: bool = true
+        // Counted handles and a `Mutex` can form a cycle, so no `T` here may
+        // hold a scoped thread's handle (C011, D-3475).
+        const COUNTED: bool = true
+
+        fn ch(self: &Self) &Channel(T) {
+            // SAFETY: the block lives while any handle does.
+            unsafe { &(*self.cell).ch }
+        }
+
+        /// The next value, waiting for one; `Closed` once every sender is
+        /// gone (or the channel sealed) and it is empty.
+        pub fn recv(self: &mut Self) RecvError!T { self.ch().recv_by(NEVER) }
+
+        /// A `select`'s arm on this receiver (the compiler writes the call).
+        pub fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(Some(self.ch())) }
+
+        /// The next value if one is waiting (`Empty` otherwise).
+        pub fn try_recv(self: &mut Self) RecvError!T { self.ch().recv_by(NOW) }
+
+        /// The next value, waiting at most `d` (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
+            self.ch().recv_by(after(d))
+        }
+
+        /// The next value, waiting until `at` (`Timeout` then).
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
+            self.ch().recv_by(deadline_at(at))
+        }
+
+        /// The next value for `for v in &mut rx`; `None` at the end.
+        pub fn next(self: &mut Self) ?T { self.recv().ok() }
+
+        /// A consumer view for a worker pool (free, copyable, borrowing this
+        /// receiver): each value goes to one worker.
+        pub fn consumer(self: &Self) Consumer(T) { Consumer(T) { ch: self.ch(), live: true } }
+
+        /// The number of values waiting now.
+        pub fn len(self: &Self) usize { self.ch().len() }
+
+        /// Gives the receiver up: later sends hand their value back with
+        /// `Closed`, and the values left are destroyed (`drain()` hands them
+        /// out instead).
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("Rx(T).deinit() would discard linear values; drain() the receiver")
+            }
+            let left = self.release()
+            left.deinit()
+        }
+
+        /// Gives the receiver up and hands out the values left.
+        pub fn drain(self: Self) Deque(T).Drain {
+            let left = self.release()
+            left.drain()
+        }
+
+        fn release(self: Self) Deque(T) {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until `release_owned`.
+            let left = unsafe { (*cell).ch.close_and_take() }
+            release_owned(T, cell, alloc)
+            left
+        }
+    }
+}
+
+// Where a oneshot is.
+const SHOT_WAITING: u8 = 0
+
+const SHOT_SENT: u8 = 1
+
+const SHOT_CANCELLED: u8 = 2
+
+const SHOT_TAKEN: u8 = 3
+
+const SHOT_CLOSED: u8 = 4
+
+// The block a oneshot's two handles share; every field under `lock`.
+fn OneshotCell(comptime T: type) type {
+    linear struct {
+        lock: u32,
+        state: u8,
+        handles: u8,
+        value: ?T,
+        waiters: WaitList,
+    }
+}
+
+/// One reply, exactly once (`sync.oneshot`): `let (reply, answer) =
+/// sync.oneshot(Price, alloc)?`.  The sender is linear and `send(self, x)`
+/// consumes it, so a request whose reply is forgotten is a compile error
+/// (L001), not a caller waiting forever; `cancel()` is the explicit "no
+/// reply" (the receiver gets `Closed`).  The receiver's `recv(self)` waits
+/// and gives the reply, also consuming the handle:
+///
+///     let (reply, answer) = sync.oneshot(u64, alloc)?
+///     jobs.send(Ask { key: k, reply: reply })?
+///     let price = answer.recv()?
+pub(package) fn oneshot(comptime T: type, alloc: Allocator) AllocError!(
+    OneshotSender(T),
+    OneshotReceiver(T),
+) {
+    let p = alloc.create(OneshotCell(T))?
+    // SAFETY: `p` is a fresh block for one cell.
+    unsafe {
+        p.write(OneshotCell(T) {
+            lock: 0,
+            state: SHOT_WAITING,
+            handles: 2,
+            value: None,
+            waiters: WaitList.empty(),
+        })
+    }
+    Ok((OneshotSender(T) { cell: p, alloc: alloc }, OneshotReceiver(T) { cell: p, alloc: alloc }))
+}
+
+// The lock word of a oneshot's block.
+fn shot_word(comptime T: type, c: *mut OneshotCell(T)) *mut u32 {
+    // SAFETY: the block lives while a handle does; the word is used atomically.
+    unsafe { &mut (*c).lock as *mut u32 }
+}
+
+unsafe fn shot_release(comptime T: type, c: *mut OneshotCell(T), alloc: Allocator) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        (*c).handles = (*c).handles -% 1
+        let last = (*c).handles == 0
+        sys.unlock_word(shot_word(T, c))
+        if not last { return }
+        // The slot is empty: the value was taken, handed back or disposed.
+        alloc.destroy(OneshotCell(T), c)
+    }
+}
+
+/// The sending end of a oneshot: linear, consumed by `send` or `cancel`.
+pub(package) fn OneshotSender(comptime T: type) type {
+    @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OneshotCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+        // The handle holds the slot inline for the borrow checker (D-233).
+        const OWNS_POINTEE: bool = true
+        // A receiver sent through its own oneshot is a cycle, so no `T` here
+        // may hold a scoped thread's handle (C011, decisions D-3475).
+        const COUNTED: bool = true
+
+        /// Sends the one value; it comes back with `Closed` if the receiver
+        /// is gone.
+        pub fn send(self: Self, x: T) (SendError, T)!void {
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until this handle's release.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                if (*cell).state == SHOT_CLOSED {
+                    shot_release(T, cell, alloc)
+                    return Err((SendError.Closed, x))
+                }
+                (&mut (*cell).value as *mut ?T).write(Some(x))
+                (*cell).state = SHOT_SENT
+                (*cell).waiters.wake_all()
+                shot_release(T, cell, alloc)
+            }
+            Ok()
+        }
+
+        /// No reply: the receiver gets `Closed`.
+        pub fn cancel(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: as in `send`.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                if (*cell).state == SHOT_WAITING { (*cell).state = SHOT_CANCELLED }
+                (*cell).waiters.wake_all()
+                shot_release(T, cell, alloc)
+            }
+        }
+    }
+}
+
+/// The receiving end of a oneshot: linear; `recv(self)` waits for the value
+/// and gives the handle up.
+pub(package) fn OneshotReceiver(comptime T: type) type {
+    @send(T.send) @sync(T.send) linear struct {
+        cell: *mut OneshotCell(T),
+        pub alloc: Allocator,
+
+        const Self = @This()
+        // The handle holds the slot inline for the borrow checker (D-233).
+        const OWNS_POINTEE: bool = true
+        // A receiver sent through its own oneshot is a cycle, so no `T` here
+        // may hold a scoped thread's handle (C011, decisions D-3475).
+        const COUNTED: bool = true
+
+        /// Waits for the value; `Closed` if the sender cancelled (or it was
+        /// taken already).  Gives the receiver up.
+        pub fn recv(self: Self) RecvError!T {
+            var me = self
+            let r = me.take_by(NEVER)
+            me.close_empty()
+            r
+        }
+
+        /// The value if it has come (`Empty` otherwise).
+        pub fn try_recv(self: &mut Self) RecvError!T { self.take_by(NOW) }
+
+        /// Waits at most `d` for the value (`Timeout` then).
+        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T { self.take_by(after(d)) }
+
+        /// Waits until `at` for the value (`Timeout` then).
+        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
+            self.take_by(deadline_at(at))
+        }
+
+        /// Gives the receiver up; a value sent and not received is destroyed.
+        @release
+        pub fn close(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error("OneshotReceiver(T).close() would discard a linear value; recv() it")
+            }
+            let Self { cell, alloc } = self
+            // SAFETY: the block lives until this handle's release.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                let left = (&mut (*cell).value as *mut ?T).read()
+                (&mut (*cell).value as *mut ?T).write(None)
+                (*cell).state = SHOT_CLOSED
+                shot_release(T, cell, alloc)
+                if left is Some(x) { mem.dispose(x) }
+            }
+        }
+
+        // Gives the receiver up once its value was taken (or none will come).
+        fn close_empty(self: Self) void {
+            let Self { cell, alloc } = self
+            // SAFETY: as in `close`; the slot is empty, so nothing is lost.
+            unsafe {
+                sys.lock_word(shot_word(T, cell))
+                (*cell).state = SHOT_CLOSED
+                shot_release(T, cell, alloc)
+            }
+        }
+
+        fn take_by(self: &mut Self, deadline: u64) RecvError!T {
+            let c = self.cell
+            var w = Waiter.here()
+            let p = &mut w as *mut Waiter
+            // SAFETY: the block lives while this handle does; every field is
+            // read and written under its lock, and `w` is unlisted under it
+            // before this returns.
+            unsafe {
+                sys.lock_word(shot_word(T, c))
+                loop {
+                    let s = (*c).state
+                    if s == SHOT_SENT {
+                        let v = (&mut (*c).value as *mut ?T).read()
+                        (&mut (*c).value as *mut ?T).write(None)
+                        (*c).state = SHOT_TAKEN
+                        sys.unlock_word(shot_word(T, c))
+                        match v {
+                            Some(x) => return Ok(x),
+                            None => return Err(RecvError.Closed),
+                        }
+                    }
+                    if s != SHOT_WAITING {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Closed)
+                    }
+                    if deadline == NOW {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Empty)
+                    }
+                    if deadline != NEVER and w.now() >= deadline {
+                        sys.unlock_word(shot_word(T, c))
+                        return Err(RecvError.Timeout)
+                    }
+                    (*c).waiters.push(p)
+                    sys.unlock_word(shot_word(T, c))
+                    w.block(deadline)
+                    sys.lock_word(shot_word(T, c))
+                    (*c).waiters.remove(p)
+                }
+            }
+        }
+    }
+}

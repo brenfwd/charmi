@@ -41,11 +41,16 @@ for name in names:
         while not sig.rstrip().endswith("{"):
             k += 1
             sig += " " + lines[k].strip()
-        m = re.match(r"pub(?:\(package\))? (?:unsafe )?fn (\w+)\((.*)\)\s*(.*?)\s*\{$", sig)
-        params = split_params(m.group(2).rstrip(",").strip())
+        m = re.match(r"pub(?:\(package\))? (?:unsafe )?fn (\w+)\(", sig)
+        depth, close = 1, m.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(sig[close], 0)
+            close += 1
+        ret_text = sig[close:].strip()[:-1].strip()  # drop the trailing `{`
+        params = split_params(sig[m.end():close - 1].rstrip().rstrip(",").strip())
         args = [re.sub(r"^comptime\s+", "", q).split(":")[0].strip() for q in params]
         call = f"{alias}.{name}({', '.join(args)})"
-        sig_out = f"fn {name}({', '.join(params)}) {m.group(3)}"
+        sig_out = f"fn {name}({', '.join(params)}) {ret_text}"
         if unsafe:
             chunks.append("\n".join(docs + ["// SAFETY: forwards the caller's guarantee.", f"{vis}unsafe {sig_out} {{ unsafe {{ {call} }} }}"]))
         else:
