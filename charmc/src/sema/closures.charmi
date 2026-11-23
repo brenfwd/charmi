@@ -46,27 +46,57 @@ import sema.macro_check
 import sema.macros
 import sema.matching
 import sema.methods
+import sema.methods_recv.adjust_receiver
 import sema.pat_support
 import sema.pattern
 import sema.state
 import sema.state.Checker
-import sema.state.error_at
-import sema.state.say
-import sema.state.say_text
-import sema.state.say_ty
-import sema.state.say_u64
-import sema.state.take
+import sema.state_env.CapRec
+import sema.state_env.EnvEntry
+import sema.state_env.UncapRec
+import sema.state_env.define_special
+import sema.state_env.env_define
+import sema.state_env.env_new
+import sema.state_env.hkey_sym
+import sema.state_env.scope_chain
+import sema.state_report.error_at
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ts_text
+import sema.state_say.say_ty
+import sema.state_say.say_u64
+import sema.state_say.span_id
+import sema.state_say.span_of
+import sema.state_say.sym_text
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
 import sema.stmts
+import sema.stmts_let.report_unused_result
 import sema.trycoalesce
+import sema.trycoalesce_pipe.report_topic_capture
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.contains_mut_ref
+import sema.types_kind.is_linear
+import sema.types_names.put_bound
+import sema.types_preds.is_error_set
+import sema.types_preds.is_result
+import sema.types_variants.make_result
+import sema.types_variants.retarget_result_ok
 import sema.untaken
+import sema.untaken_comptime
+import sema.untaken_hooks.block_end_span
 import sema.variants
-import sema.variants.Args
 import sema.variants.LocalId
 import sema.variants.PatId
 import sema.variants.StmtId
+import sema.variants_util.Args
+import sema.variants_util.arg
+import sema.variants_util.err_type
+import sema.variants_util.mk_local_ref
 import sema.visibility
 import std.collections.List
 import std.mem
@@ -233,7 +263,7 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
     match ce.local {
         Some(l) => {
             let lt = local_ty(ck, l)
-            base = sema.variants.mk_local_ref(ck, lt, sp, l)?
+            base = mk_local_ref(ck, lt, sp, l)?
         },
         None => {
             let sl = ce.self_local?
@@ -242,7 +272,7 @@ pub fn capture_expr(ck: &mut Checker, entry: u32, sp: Span) Abort!ExprId {
                 Ty.Ref(r) => r.to,
                 _ => return Err(Abort.Internal),
             }
-            let lr = sema.variants.mk_local_ref(ck, slt, sp, sl)?
+            let lr = mk_local_ref(ck, slt, sp, sl)?
             let recv = coerce.mk_deref(&mut ck.hir, pointee, sp, lr)?
             base = mk_field(&mut ck.hir, ce.ty, sp, recv, ce.index, ce.name)?
         },
@@ -304,7 +334,7 @@ fn report_param_not_inferred(
             error_at(ck, "T0003", m, params_span, l, &[], &[], Some(hp))
         },
         None => {
-            let name = state.sym_text(ck, p.name)?
+            let name = sym_text(ck, p.name)?
             say(ck, "cannot infer the type of `")?
             say_text(ck, name)?
             say(ck, "`: this closure has no expected `fn` type")?
@@ -390,7 +420,7 @@ pub fn report_uncaptured(ck: &mut Checker, entry: u32, sp: Span) Abort!void {
 /// capture binds to an error constant instead.
 pub fn closure_scope(ck: &mut Checker, scopes: &mut BodyScopes) Abort!ScopeId {
     errdefer var chain = List(ScopeId).init(ck.alloc)
-    var up = state.scope_chain(ck, scopes.current)
+    var up = scope_chain(ck, scopes.current)
     while up.next(ck) is Some(sc) {
         chain.push(sc)?
     }
@@ -407,7 +437,7 @@ pub fn closure_scope(ck: &mut Checker, scopes: &mut BodyScopes) Abort!ScopeId {
         let lo = ck.hir.local(l) ?? continue
         found.push(ScopeName {
             depth: d,
-            name: Some(state.hkey_sym(ck, NameId.from(key.truncate(u32)))),
+            name: Some(hkey_sym(ck, NameId.from(key.truncate(u32)))),
             hygiene: 0,
             is_const: false,
             entry: 0,
@@ -455,7 +485,7 @@ pub fn closure_scope(ck: &mut Checker, scopes: &mut BodyScopes) Abort!ScopeId {
         })?
     }
     chain.deinit()
-    let root = state.env_new(ck, None)?
+    let root = env_new(ck, None)?
     // Each name once: the innermost (smallest depth) wins, as charmi0's
     // outermost-first `define`s do.
     var k: usize = 0
@@ -471,7 +501,7 @@ pub fn closure_scope(ck: &mut Checker, scopes: &mut BodyScopes) Abort!ScopeId {
         if shadowed { continue }
         if f.is_const {
             let en = *(ck.scopes.env_entries.get(f.entry as usize) ?? continue)
-            state.env_define(ck, state.EnvEntry {
+            env_define(ck, EnvEntry {
                 scope: root,
                 name: en.name,
                 hygiene: en.hygiene,
@@ -482,8 +512,8 @@ pub fn closure_scope(ck: &mut Checker, scopes: &mut BodyScopes) Abort!ScopeId {
         } else {
             let fname = f.name ?? continue
             let idx = u32.try_from(ck.scopes.uncap_recs.len())?
-            ck.scopes.uncap_recs.push(state.UncapRec { name: f.text, decl_span: f.span })?
-            state.define_special(ck, root, fname, f.hygiene, false, idx)?
+            ck.scopes.uncap_recs.push(UncapRec { name: f.text, decl_span: f.span })?
+            define_special(ck, root, fname, f.hygiene, false, idx)?
         }
     }
     Ok(root)
@@ -526,7 +556,7 @@ pub fn check_capture(
     name_span: Span,
 ) Abort!ExprId {
     if text_is_underscore(&mut ck.ds, cap.name) {
-        trycoalesce.report_topic_capture(ck, &mut bc.closure, name_span)?
+        report_topic_capture(ck, &mut bc.closure, name_span)?
         return expr.err_expr(&mut ck.hir, cap.span)
     }
     let entry = scope_entry(ck, &mut bc.scopes, cap.name, cap.hygiene)
@@ -702,7 +732,7 @@ pub fn check_block(
         if ct_stopped(&mut bc.v) {
             break  // a `@compile_error` was evaluated: the rest is not checked (D-157)
         }
-        let s = sema.variants.arg(ck, bp.stmts, i)
+        let s = arg(ck, bp.stmts, i)
         if block_stmt(ck, bc, s, &mut stmts)? { div = true }
         if bc.v.fn_body == Some(blk) and certain_return(ck, &stmts) {
             bc.v.ct_stopped = true  // the rest of the function body is never evaluated
@@ -725,7 +755,7 @@ pub fn check_block(
                 let inner = block_parts(&mut ck.ast, tblk)
                 for k in 0..inner.stmts.len {
                     if ct_stopped(&mut bc.v) { break }
-                    let s2 = sema.variants.arg(ck, inner.stmts, k)
+                    let s2 = arg(ck, inner.stmts, k)
                     if block_stmt(ck, bc, s2, &mut stmts)? { div = true }
                 }
                 tail_node = inner.tail
@@ -747,7 +777,7 @@ pub fn check_block(
         ty = ty2
     } else if tail_failed {
         tail = Some(expr.err_expr(&mut ck.hir, bp.end_span)?)
-        ty = expected ?? sema.variants.err_type(ck)
+        ty = expected ?? err_type(ck)
     } else if tail_node.is_some() {
         let tn = tail_node?
         if void_expected {
@@ -768,7 +798,7 @@ pub fn check_block(
                 tail = Some(h)
                 ty = types.VOID
             } else {
-                sema.stmts.report_unused_result(ck, bc, h)?
+                report_unused_result(ck, bc, h)?
                 let tsp = coerce.node_span(ck, tn)
                 let s = mk_expr_stmt(ck, tsp, h)?
                 stmts.push(s)?
@@ -996,7 +1026,7 @@ fn finish_closure(
     var cb = BodyChecker.init(ck.alloc, None, Some(cfn), bc.v.owner, nparams)
     cb.closure.err_set = own_set
     cb.closure.bound_infer = infer_ret and exp_fn.is_some()
-    if own_set.is_some() and want is Some(f) and types.is_result(&ck.ts, f.ret) {
+    if own_set.is_some() and want is Some(f) and is_result(&ck.ts, f.ret) {
         cb.closure.expected_error = result_arg(&mut ck.ts, f.ret, 1)
     }
     let errors_before = ck.ds.error_count()
@@ -1025,7 +1055,7 @@ fn finish_closure(
     let kept = pat_support.merge_closure_aliases(bc, &cb)
     cb.deinit()  // before `kept?`: the closure's checker is linear
     if try_infer and closure_try.is_try_result_hole(ck, ret) {
-        types.retarget_result_ok(&mut ck.ts, ret, types.VOID)?
+        retarget_result_ok(&mut ck.ts, ret, types.VOID)?
     }
     kept?
     pnodes.deinit()
@@ -1121,7 +1151,7 @@ fn closure_params(
             let _ = sema.layout_checks.check_type_size(ck, t1, Some(tsp))?
             t1
         }
-        let pname = state.sym_text(ck, p.name)?
+        let pname = sym_text(ck, p.name)?
         var first: ?Span = None
         for x in pnames.as_slice() {
             let (nm, hy, sp0) = x
@@ -1157,7 +1187,7 @@ fn closure_params(
 fn infer_try_result(ck: &mut Checker, tname: Text, esp: Span) Abort!(TypeId, TypeId) {
     let hole = state.result_hole(ck)?
     let err_set = error_sets.new_closure_set(ck, tname, esp)?
-    let own_result = types.make_result(&mut ck.ts, hole, err_set)?
+    let own_result = make_result(&mut ck.ts, hole, err_set)?
     ck.syms.enums.push(own_result)?
     Ok((own_result, err_set))
 }
@@ -1207,7 +1237,7 @@ fn capture_struct(
         let fname = *cap_keys.get(fi)?
         errdefer var fb = List(u8).init(ck.alloc)
         fb.extend_from_slice(ck.ds.get_text(fname))?
-        let fsid = state.span_id(ck, *fspans.get(fi)?)?
+        let fsid = span_id(ck, *fspans.get(fi)?)?
         ck.ts.add_field(st, &fb, ty, Some(fsid), false, false, false)?
         fb.deinit()
     }
@@ -1229,9 +1259,9 @@ fn capture_self_kind(
     }
     if tys.len == 0 and failed.len == 0 {
         kind = types.SelfKind.NoSelf
-    } else if types.is_linear(&mut ck.ts, st)? {
+    } else if is_linear(&mut ck.ts, st)? {
         kind = types.SelfKind.Value
-    } else if changes_capture or types.contains_mut_ref(&mut ck.ts, st)? {
+    } else if changes_capture or contains_mut_ref(&mut ck.ts, st)? {
         kind = types.SelfKind.Mut
     }
     Ok(kind)
@@ -1300,7 +1330,7 @@ fn add_param_locals(
     plocals: &mut List(hir.LocalId),
 ) Abort!void {
     for (pi, p) in pnodes.enumerate() {
-        let nm = state.sym_text(ck, p.name)?
+        let nm = sym_text(ck, p.name)?
         let id = i64.try_from(params.len()) ?? 0
         let pl = ck.hir.add_local(hir.HLocal {
             name: nm,
@@ -1672,7 +1702,7 @@ pub fn closure_symbol(ck: &mut Checker, vars: &mut BodyVars) Abort!(Text, ?hir.H
         None => sb.extend_from_slice("charmi.comptime")?,  // a closure in a constant (phase 4a)
     }
     sb.extend_from_slice(".{closure#")?
-    types.put_bound(&mut sb, types.Bound { neg: false, mag: ck.v.closure_count as u128 })?
+    put_bound(&mut sb, types.Bound { neg: false, mag: ck.v.closure_count as u128 })?
     sb.extend_from_slice("}")?
     let symbol = ck.ds.text(&sb)?
     sb.deinit()
@@ -1781,7 +1811,7 @@ pub fn set_fit(ts: &mut Types, st: TypeId, target: TypeId) ?SetFit {
     }
     let set = error_sets.closure_result_set(ts, ret) ?? return None
     let ok = result_arg(ts, ret, 0) ?? return None
-    if not types.is_result(ts, want.ret) { return None }
+    if not is_result(ts, want.ret) { return None }
     if (result_arg(ts, want.ret, 0) ?? return None) != ok { return None }
     let expected = result_arg(ts, want.ret, 1) ?? return None
     if ts.enum_of(expected).is_none() { return None }
@@ -1821,7 +1851,7 @@ pub fn closure_set_fits(ck: &mut Checker, s: TypeId, e: TypeId, sp: Span) Abort!
         Some(es) => if es.owner.is_some() or not es.resolved { return Ok(false) },
         None => return Ok(false),
     }
-    if ck.ts.enum_of(e).is_none() or types.is_error_set(&ck.ts, e) { return Ok(false) }
+    if ck.ts.enum_of(e).is_none() or is_error_set(&ck.ts, e) { return Ok(false) }
     defer var missing = List(types.EnumVariant).init(ck.alloc)
     missing_variants(ck, s, e, sp, &mut missing)?
     Ok(missing.len() == 0)
@@ -1868,7 +1898,7 @@ fn widening_thunk(ck: &mut Checker, fit: SetFit, target: TypeId, sp: Span) Abort
     errdefer var sb = List(u8).init(ck.alloc)
     oom(sb.extend_from_slice(ck.ds.get_text(call_fn.symbol)))?
     oom(sb.extend_from_slice(THUNK_SYMBOL_SUFFIX))?
-    types.put_bound(&mut sb, types.Bound {
+    put_bound(&mut sb, types.Bound {
         neg: false,
         mag: error_sets.closure_thunk_count(ck) as u128
     })?
@@ -1977,7 +2007,7 @@ fn note_two_lifts(
         }
     }
     say(ck, "`")?
-    state.say_ts_text(ck, v.name)?
+    say_ts_text(ck, v.name)?
     say(ck, "` is in `")?
     say_ty(ck, *srcs.get(0)?)?
     say(ck, "` and in `")?
@@ -2010,7 +2040,7 @@ fn report_set_not_fitting(
     let m0 = take(ck)?
     for v in missing {
         let s = variant_source(&mut ck.ts, set, v.name) ?? continue
-        let at = state.span_of(ck, s.span) ?? continue
+        let at = span_of(ck, s.span) ?? continue
         var dup = false
         for x in sec.as_slice() {
             if x.span.start == at.start and x.span.file == at.file { dup = true }
@@ -2043,7 +2073,7 @@ fn report_set_not_fitting(
             say(ck, "`")?
             say_ty(ck, e)?
             say(ck, ".")?
-            state.say_ts_text(ck, w.name)?
+            say_ts_text(ck, w.name)?
             say(ck, "` is ")?
             say_variant(ck, w.name, w.payload)?
             say(ck, ", not ")?
@@ -2063,7 +2093,7 @@ fn report_set_not_fitting(
             ck,
             "`: convert these errors in the closure into the variant you mean (`.map_err(..)`, or a `match`) (decisions D-1832)",
         )?
-    } else if types.is_error_set(&ck.ts, e) {
+    } else if is_error_set(&ck.ts, e) {
         say(
             ck,
             "`, which is inferred from its function's body: convert the errors in the closure (`map_err`, or a `match`), or give that function an error enum (decisions D-1832)",
@@ -2106,11 +2136,11 @@ fn variant_source(ts: &mut Types, set: TypeId, name: Text) ?types.ErrorSource {
 /// `IoError.Closed(u8)`: a missing variant, qualified by the enum it came from when there is one (D-2737).
 fn say_variant_from(ck: &mut Checker, from: ?TypeId, name: Text, payload: ?TypeId) Abort!void {
     say(ck, "`")?
-    if from is Some(t) and ck.ts.enum_of(t).is_some() and not types.is_error_set(&ck.ts, t) {
+    if from is Some(t) and ck.ts.enum_of(t).is_some() and not is_error_set(&ck.ts, t) {
         say_ty(ck, t)?
         say(ck, ".")?
     }
-    state.say_ts_text(ck, name)?
+    say_ts_text(ck, name)?
     if payload is Some(p) {
         say(ck, "(")?
         say_ty(ck, p)?
@@ -2188,7 +2218,7 @@ fn closure_body(
             via_self = None
         }
         let idx = u32.try_from(ck.scopes.cap_recs.len())?
-        ck.scopes.cap_recs.push(state.CapRec {
+        ck.scopes.cap_recs.push(CapRec {
             name: fname,
             mode: fmode.truncate(u8),
             index: u32.try_from(k) ?? 0,
@@ -2197,15 +2227,15 @@ fn closure_body(
             local: local,
             decl_span: fsp,
         })?
-        state.define_special(ck, root, fcap.sym, fcap.hygiene, true, idx)?
+        define_special(ck, root, fcap.sym, fcap.hygiene, true, idx)?
     }
     for name in failed {
-        let cv = state.ConstValue {
+        let cv = ConstValue {
             kind: state.CV_ERROR,
             ty: sema.core.ERR,
-            value: state.CtVal.None
+            value: CtVal.None
         }
-        state.env_define(ck, state.EnvEntry {
+        env_define(ck, EnvEntry {
             scope: root,
             name: name,
             hygiene: 0,
@@ -2241,7 +2271,7 @@ fn closure_body(
         let let_ = ck.hir.add_stmt(esp, hir.HStmtKind.Let(hir.HLet { pattern: pat, init: sref }))?
         let bty = match ck.hir.expr(body) { Some(x) => x.ty, None => ret }
         let bsp = sema.expr.node_span(ck, cl.body)
-        let end = untaken.block_end_span(&mut ck.ast, cl.body)
+        let end = block_end_span(&mut ck.ast, cl.body)
         body = trycoalesce.mk_block(&mut ck.hir, bty, bsp, Some(let_), Some(body), end)?
     }
     binds.deinit()
@@ -2315,7 +2345,7 @@ pub fn capture_at(ck: &mut Checker, caps: Args, i: u32) Abort!Capture {
         ast.CaptureMode.Mut => 2,
         ast.CaptureMode.Var => CAP_VAR,
     }
-    let name = sema.state.sym_text(ck, c.name)?
+    let name = sym_text(ck, c.name)?
     Ok(Capture { name: name, hygiene: c.hygiene, mode: mode, span: sp, sym: c.name })
 }
 
@@ -2400,7 +2430,7 @@ pub fn hkey(ck: &mut Checker, name: Text, hygiene: u32) Abort!Text {
     defer var out = List(u8).init(ck.alloc)
     let r = resolve.hkey(ck.ds.get_text(name), hygiene, &mut out)
     r?
-    state.txt(ck, &out)
+    txt(ck, &out)
 }
 
 /// TEMP(8g): `hir.HStructLit(st, span, st, values)`.
@@ -2543,7 +2573,7 @@ pub fn check_comptime_block(
     expected: ?TypeId,
     alt_opt: ?TypeId,
 ) Abort!ExprId {
-    untaken.check_comptime_block(ck, bc, ast.NodeId { i: blk }, expected, alt_opt)
+    untaken_comptime.check_comptime_block(ck, bc, ast.NodeId { i: blk }, expected, alt_opt)
 }
 
 /// TEMP(8h): push / pop a child `R.LocalScope`, `unsafe_depth`,
@@ -2797,7 +2827,7 @@ pub fn adjust_receiver_call(
 ) Abort!ExprId {
     let k: []u8 = if kind == 2 { "mut" } else if kind == 3 { "value" } else { "ref" }
     let nm = ck.ds.text("call")?
-    sema.methods.adjust_receiver(ck, bc, recv, cur, st, k, sp, nm)
+    adjust_receiver(ck, bc, recv, cur, st, k, sp, nm)
 }
 
 /// TEMP(8j calls): `self.check_args(e, self.callee_name(e), params, False,

@@ -1,0 +1,376 @@
+import diagnostics.Abort
+import sema.types.Builtin
+import sema.types.Ty
+import sema.types.Types
+import sema.types.WALK_DEPTH
+import sema.types.k
+import sema.types_preds.is_closed_param
+import std.collections.List
+// types_walk: part of the former types split (see docs/checklists/w23-r-split-2.md).
+import std.collections.Set
+import support.ids.TypeId
+
+pub fn mark(seen: &mut Set(TypeId), id: TypeId) Abort!bool {
+    if seen.contains(&id) { return Ok(false) }
+    match seen.insert(id) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+pub fn mark_u32(seen: &mut Set(u32), id: u32) Abort!bool {
+    if seen.contains(&id) { return Ok(false) }
+    match seen.insert(id) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+/// A value of `t` holds a view (itself, a field, element or payload).
+pub fn contains_dyn(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(TypeId).init(ts.alloc)
+    let r = contains_dyn_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+@recursive(max_depth = WALK_DEPTH)
+pub fn contains_dyn_in(ts: &Types, t: TypeId, seen: &mut Set(TypeId)) Abort!bool {
+    match k(ts, t) {
+        Ty.Dyn(_) => return Ok(true),
+        Ty.LinearDyn(_) => return Ok(true),
+        Ty.Struct(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let st = ts.struct_of(t) ?? return Ok(false)
+            for f in st.fields.as_slice() {
+                if contains_dyn_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+        },
+        Ty.Enum(_) => {
+            if not mark(seen, t)? { return Ok(false) }
+            let e = ts.enum_of(t) ?? return Ok(false)
+            for v in e.variants.as_slice() {
+                if v.payload is Some(p) and contains_dyn_in(ts, p, seen)? { return Ok(true) }
+            }
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if contains_dyn_in(ts, x, seen)? { return Ok(true) }
+            }
+        },
+        Ty.Array(a) => return contains_dyn_in(ts, a.elem, seen),
+        _ => {},
+    }
+    Ok(false)
+}
+
+pub fn push_parts(
+    ts: &Types,
+    cur: TypeId,
+    stack: &mut List(TypeId),
+    builtin_args: bool,
+) Abort!void {
+    match k(ts, cur) {
+        Ty.Ref(p) => stack.push(p.to)?,
+        Ty.RawPtr(p) => stack.push(p.pointee)?,
+        Ty.Slice(p) => stack.push(p.to)?,
+        Ty.Array(a) => stack.push(a.elem)?,
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) { stack.push(x)? }
+        },
+        Ty.Fn(f) => {
+            for x in ts.elems(f.params) { stack.push(x)? }
+            stack.push(f.ret)?
+        },
+        Ty.Enum(_) => if builtin_args {
+            if ts.enum_of(cur) is Some(e) {
+                match e.builtin {
+                    Builtin.NoBuiltin => {},
+                    _ => {
+                        for x in ts.elems(e.args) { stack.push(x)? }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+/// `t` mentions a closed type parameter (`W`, `&W`, `[]W.Item`, `?W`).
+pub fn contains_closed_param(ts: &Types, t: TypeId) Abort!bool {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = closed_walk(ts, t, &mut stack)
+    stack.deinit()
+    r
+}
+
+pub fn closed_walk(ts: &Types, t: TypeId, stack: &mut List(TypeId)) Abort!bool {
+    stack.push(t)?
+    var seen: u32 = 0
+    while stack.len() > 0 and seen < 256 {
+        let cur = stack.pop() ?? break
+        seen +%= 1
+        if is_closed_param(ts, cur) { return Ok(true) }
+        push_parts(ts, cur, stack, true)?
+    }
+    Ok(false)
+}
+
+/// `t` mentions an unconstrained type parameter or its untyped value.
+pub fn contains_open_param(ts: &Types, t: TypeId) Abort!bool {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = open_walk(ts, t, &mut stack)
+    stack.deinit()
+    r
+}
+
+pub fn open_walk(ts: &Types, t: TypeId, stack: &mut List(TypeId)) Abort!bool {
+    stack.push(t)?
+    var seen: u32 = 0
+    while stack.len() > 0 and seen < 256 {
+        let cur = stack.pop() ?? break
+        seen +%= 1
+        match k(ts, cur) {
+            Ty.AnyFree => return Ok(true),
+            Ty.Param(_) => {
+                if not is_closed_param(ts, cur) { return Ok(true) }
+                continue
+            },
+            Ty.Struct(_) => {
+                if ts.struct_of(cur) is Some(s) and s.precheck_only { return Ok(true) }
+            },
+            Ty.Enum(_) => {
+                if ts.enum_of(cur) is Some(e) and e.precheck_only { return Ok(true) }
+            },
+            _ => {},
+        }
+        push_parts(ts, cur, stack, true)?
+    }
+    Ok(false)
+}
+
+/// The parts of `t` as a tree (D-153); the walk stops at `limit + 1`.
+pub fn type_parts(ts: &Types, t: TypeId, limit: u32) Abort!u32 {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = parts_walk(ts, t, limit, &mut stack)
+    stack.deinit()
+    r
+}
+
+pub fn parts_walk(ts: &Types, t: TypeId, limit: u32, stack: &mut List(TypeId)) Abort!u32 {
+    var count: u32 = 0
+    stack.push(t)?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        count +%= 1
+        if count > limit { return Ok(count) }
+        match k(ts, cur) {
+            Ty.Tuple(e) => {
+                for x in ts.elems(e) { stack.push(x)? }
+            },
+            Ty.Array(a) => stack.push(a.elem)?,
+            Ty.Slice(p) => stack.push(p.to)?,
+            Ty.Ref(p) => stack.push(p.to)?,
+            Ty.RawPtr(p) => stack.push(p.pointee)?,
+            Ty.Fn(f) => {
+                for x in ts.elems(f.params) { stack.push(x)? }
+                stack.push(f.ret)?
+            },
+            Ty.Enum(_) => match ts.enum_of(cur) {
+                Some(e) => match e.builtin {
+                    Builtin.NoBuiltin => {},
+                    _ => {
+                        for x in ts.elems(e.args) { stack.push(x)? }
+                    },
+                },
+                None => {},
+            },
+            _ => {},
+        }
+    }
+    Ok(count)
+}
+
+/// `t` mentions a `ParamType` (or the pre-check's untyped value, D-148).
+pub fn contains_param(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(TypeId).init(ts.alloc)
+    let r = contains_param_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+/// A value of `t` reaches a std struct whose methods store through a shared
+/// reference (`INTERIOR_MUT`, D-400): in place, in a field, element or
+/// payload, or behind a reference or slice (a constant's pointees are static
+/// data too).  Such a value cannot be read-only static data (decision
+/// const-interior-mut).
+pub fn holds_interior(ts: &Types, t: TypeId) Abort!bool {
+    var seen = Set(TypeId).init(ts.alloc)
+    let r = interior_in(ts, t, &mut seen)
+    seen.deinit()
+    r
+}
+
+@recursive(max_depth = WALK_DEPTH)
+pub fn interior_in(ts: &Types, t: TypeId, seen: &mut Set(TypeId)) Abort!bool {
+    match k(ts, t) {
+        Ty.Ref(p) => interior_in(ts, p.to, seen),
+        Ty.Slice(p) => interior_in(ts, p.to, seen),
+        Ty.Array(a) => interior_in(ts, a.elem, seen),
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if interior_in(ts, x, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            if st.interior { return Ok(true) }
+            if not mark(seen, t)? { return Ok(false) }
+            for f in st.fields.as_slice() {
+                if interior_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(false)
+            if not mark(seen, t)? { return Ok(false) }
+            for v in e.variants.as_slice() {
+                if v.payload is Some(p) and interior_in(ts, p, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+pub fn iface_precheck(ts: &Types, i: TypeId) bool {
+    match ts.iface_of(i) {
+        Some(it) => it.precheck_only,
+        None => false,
+    }
+}
+
+@recursive(max_depth = WALK_DEPTH)
+pub fn contains_param_in(ts: &Types, t: TypeId, seen: &mut Set(TypeId)) Abort!bool {
+    match k(ts, t) {
+        Ty.Param(_) => Ok(true),
+        Ty.AnyFree => Ok(true),
+        Ty.Ref(p) => contains_param_in(ts, p.to, seen),
+        Ty.RawPtr(p) => contains_param_in(ts, p.pointee, seen),
+        Ty.Slice(p) => contains_param_in(ts, p.to, seen),
+        Ty.Array(a) => contains_param_in(ts, a.elem, seen),
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Fn(f) => {
+            for x in ts.elems(f.params) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            contains_param_in(ts, f.ret, seen)
+        },
+        Ty.Dyn(p) => Ok(iface_precheck(ts, p.to)),
+        Ty.LinearDyn(l) => Ok(iface_precheck(ts, l.iface)),
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(false)
+            if st.precheck_only { return Ok(true) }
+            if not mark(seen, t)? { return Ok(false) }
+            for f in st.fields.as_slice() {
+                if contains_param_in(ts, f.ty, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t) ?? return Ok(false)
+            if e.precheck_only { return Ok(true) }
+            if not mark(seen, t)? { return Ok(false) }
+            for x in ts.elems(e.args) {
+                if contains_param_in(ts, x, seen)? { return Ok(true) }
+            }
+            for v in e.variants.as_slice() {
+                if v.payload is Some(p) and contains_param_in(ts, p, seen)? { return Ok(true) }
+            }
+            Ok(false)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// Appends to `out` every inferred error set a value of `t` may hold or
+/// mention, each once (D-124).  A work stack in the recursive walk's
+/// order (children pushed in reverse).
+pub fn collect_error_sets(
+    ts: &Types,
+    t: TypeId,
+    out: &mut List(TypeId),
+    seen: &mut Set(TypeId),
+) Abort!void {
+    var stack = List(TypeId).init(ts.alloc)
+    let r = collect_walk(ts, t, out, seen, &mut stack)
+    stack.deinit()
+    r
+}
+
+pub fn push_rev(stack: &mut List(TypeId), xs: []TypeId) Abort!void {
+    var i = xs.len
+    while i > 0 {
+        i -%= 1
+        if xs.get(i) is Some(x) {
+            stack.push(*x)?
+        }
+    }
+    Ok()
+}
+
+pub fn collect_walk(
+    ts: &Types,
+    t: TypeId,
+    out: &mut List(TypeId),
+    seen: &mut Set(TypeId),
+    stack: &mut List(TypeId),
+) Abort!void {
+    stack.push(t)?
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        match k(ts, cur) {
+            Ty.Enum(_) => {
+                if not mark(seen, cur)? { continue }
+                let e = ts.enum_of(cur) ?? continue
+                if e.error_set.is_some() {
+                    out.push(cur)?
+                    continue
+                }
+                push_rev(stack, ts.elems(e.args))?
+            },
+            Ty.Ref(p) => stack.push(p.to)?,
+            Ty.RawPtr(p) => stack.push(p.pointee)?,
+            Ty.Slice(p) => stack.push(p.to)?,
+            Ty.Array(a) => stack.push(a.elem)?,
+            Ty.Tuple(e) => push_rev(stack, ts.elems(e))?,
+            Ty.Fn(f) => {
+                stack.push(f.ret)?
+                push_rev(stack, ts.elems(f.params))?
+            },
+            Ty.Struct(_) => {
+                let c = ts.closure_of(cur) ?? continue
+                if not mark(seen, cur)? { continue }
+                stack.push(c.ret)?
+                push_rev(stack, ts.elems(c.params))?
+                let st = ts.struct_of(cur) ?? continue
+                var i = st.fields.len()
+                while i > 0 {
+                    i -%= 1
+                    if st.fields.get(i) is Some(f) {
+                        stack.push(f.ty)?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}

@@ -1,0 +1,293 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast.Sym
+import frontend.resolve
+import sema.ct.keys
+import sema.fnbody
+import sema.hir.FnId
+import sema.state
+// templates_notes: part of the former templates split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state.OwnerEntry
+import sema.state.SpanText
+import sema.state_report.error_full
+import sema.templates.HIDDEN_NOTE_TAIL
+import sema.templates.MAX_INSTANCE_DEPTH
+import sema.templates.fn_sym
+import sema.templates.owner_index
+import sema.templates.put
+import sema.templates.put_place
+import sema.templates.put_text
+import sema.templates.put_u
+import sema.templates.text_of
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_names.write_type
+import std.collections.List
+import support.ids
+import support.ids.NONE
+import support.ids.SymId
+import support.ids.TypeId
+
+/// "" for the first key spelling `text`, else `#k`: the k-th other key that
+/// spells it, in creation order (D-147); appended to `out`.  `types`
+/// picks `type_owners` (else `link_owners`).
+pub fn spelling_suffix(
+    ck: &mut Checker,
+    types_: bool,
+    text: Sym,
+    key: Sym,
+    out: &mut List(u8),
+) Abort!void {
+    let (k, found) = owner_index(
+        if types_ { ck.syms.type_owners.as_slice() } else { ck.syms.link_owners.as_slice() },
+        text,
+        key,
+    )
+    if not found {
+        let e = OwnerEntry { name: text, key: key }
+        if types_ {
+            ck.syms.type_owners.push(e)?
+        } else {
+            ck.syms.link_owners.push(e)?
+        }
+    }
+    if k == 0 { return Ok() }
+    put(out, "#")?
+    put_u(out, k)
+}
+
+/// C0002: the chain of instantiations and type-constructor calls (D-142,
+/// D-147) would exceed `MAX_INSTANCE_DEPTH`.
+pub fn depth_error(ck: &mut Checker, display: Text, call_span: Span) Abort!void {
+    defer var notes = List(Text).init(ck.alloc)
+    errdefer var b = List(u8).init(ck.alloc)
+    var k: usize = 0
+    let n = ck.insts.instantiating.len()
+    while k < n {
+        if k == 3 and n > 6 {
+            b.clear()
+            put(&mut b, "... ")?
+            put_u(&mut b, (n - 6) as u64)?
+            put(&mut b, " more instantiations")?
+            notes.push(text_of(ck, &b)?)?
+            k = n - 3
+            continue
+        }
+        let st = *(ck.insts.instantiating.get(k) ?? break)
+        b.clear()
+        put(&mut b, "`")?
+        put_text(&ck.ds, &mut b, st.text)?
+        put(&mut b, "` instantiated at ")?
+        put_place(&ck.ds, &mut b, st.span)?
+        notes.push(text_of(ck, &b)?)?
+        k +%= 1
+    }
+    b.clear()
+    put(&mut b, "instantiating `")?
+    put_text(&ck.ds, &mut b, display)?
+    put(&mut b, "` exceeds the limit of ")?
+    put_u(&mut b, MAX_INSTANCE_DEPTH as u64)?
+    put(&mut b, " nested instantiations")?
+    let msg = text_of(ck, &b)?
+    b.deinit()
+    let label = ck.ds.text("one instantiation too many")?
+    let help = ck.ds.text(
+        "checking an instance (or evaluating a type constructor) created another one, and so on; make the recursion end at a comptime argument the chain reaches (decisions D-142, D-147)",
+    )?
+    let r = error_full(ck, "C0002", msg, Some(call_span), label, &[], notes.as_slice(), Some(help))
+    r
+}
+
+/// D-1846: the errors reported since `first` (one instance's checking) get a
+/// note for each `T.fields` read in that instance that hid every field of a
+/// user's struct ("`Secret.fields` was empty here: ..."); the records are
+/// used up either way.
+pub fn note_hidden_fields(ck: &mut Checker, first: u32) Abort!void {
+    var keep = ck.reports.hidden_fields.len()
+    while keep > 0 {
+        let h = *(ck.reports.hidden_fields.get(keep -% 1) ?? break)
+        if h.at < first { break }
+        keep -%= 1
+    }
+    defer var notes = List(Text).init(ck.alloc)
+    defer var seen = List(TypeId).init(ck.alloc)
+    var i = keep
+    while i < ck.reports.hidden_fields.len() {
+        let h = *(ck.reports.hidden_fields.get(i) ?? break)
+        i +%= 1
+        var dup = false
+        for t in seen.as_slice() {
+            if t == h.ty { dup = true }
+        }
+        if dup { continue }
+        seen.push(h.ty)?
+        notes.push(hidden_fields_note(ck, h)?)?
+    }
+    ck.reports.hidden_fields.truncate(keep)
+    if notes.len() == 0 { return Ok() }
+    var k = first
+    while k < ck.ds.len() {
+        let id = ck.ds.item(k)
+        k +%= 1
+        if not diagnostics.is_error(&ck.ds, id) or has_hidden_note(ck, id)? { continue }
+        for n in notes.as_slice() { ck.ds.add_note(id, n)? }
+    }
+    Ok()
+}
+
+pub fn has_hidden_note(ck: &mut Checker, id: u32) Abort!bool {
+    defer var ns = List(Text).init(ck.alloc)
+    ck.ds.notes_of(id, &mut ns)?
+    for n in ns.as_slice() {
+        if ends_with(ck.ds.get_text(n), HIDDEN_NOTE_TAIL) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+pub fn ends_with(s: []u8, tail: []u8) bool {
+    if tail.len > s.len { return false }
+    (s.slice(s.len - tail.len, s.len) ?? "") == tail
+}
+
+pub fn hidden_fields_note(ck: &mut Checker, h: state.HiddenFields) Abort!Text {
+    defer var b = List(u8).init(ck.alloc)
+    put(&mut b, "`")?
+    defer var tn = List(u8).init(ck.alloc)
+    write_type(&ck.ts, h.ty, &mut tn)?
+    put(&mut b, &tn)?
+    put(&mut b, ".fields` at ")?
+    put_place(&ck.ds, &mut b, h.span)?
+    put(&mut b, " was empty: ")?
+    if h.total == 1 {
+        put(&mut b, "the one field of `")?
+        put(&mut b, &tn)?
+        put(&mut b, "` is private")?
+    } else {
+        put(&mut b, "all ")?
+        put_u(&mut b, h.total)?
+        put(&mut b, " fields of `")?
+        put(&mut b, &tn)?
+        put(&mut b, "` are private")?
+    }
+    put(&mut b, " to its module, and reflection from another package lists only `pub` fields ")?
+    put(&mut b, HIDDEN_NOTE_TAIL)?
+    text_of(ck, &b)
+}
+
+pub fn instance_note(ck: &mut Checker, text: Text, at: ?Span) Abort!Text {
+    defer var b = List(u8).init(ck.alloc)
+    put(&mut b, "in the instance `")?
+    put_text(&ck.ds, &mut b, text)?
+    put(&mut b, "`")?
+    if at is Some(sp) and sp.file != NONE {
+        put(&mut b, ", first instantiated at ")?
+        put_place(&ck.ds, &mut b, sp)?
+    }
+    let t = text_of(ck, &b)?
+    Ok(t)
+}
+
+/// The notes of an error found later (by the CIR checkers) in the instance
+/// being checked now: it and the instances whose checking made it,
+/// innermost first, at most `MAX_INSTANCE_NOTES` (+1, D-150).
+pub fn instance_chain_notes(ck: &mut Checker, out: &mut List(Text)) Abort!void {
+    var i = ck.insts.instantiating.len()
+    while i > 0 and out.len() <= (diagnostics.MAX_INSTANCE_NOTES as usize) {
+        i -%= 1
+        let st = *(ck.insts.instantiating.get(i) ?? break)
+        let note = instance_note(ck, st.text, Some(st.span))?
+        out.push(note)?
+    }
+    Ok()
+}
+
+/// Errors reported while `inst`'s signature or body was checked get a note
+/// naming the instance and its first call site (D-142, D-150).
+pub fn note_instance(ck: &mut Checker, inst: SymId, first: u32) Abort!void {
+    note_hidden_fields(ck, first)?
+    let fs = state.fn_sema(ck, inst)
+    let note = instance_note(ck, fs.instance_text, Some(fs.first_call))?
+    let notes = [note]
+    if made_by_library(ck, inst, fs.first_call) {
+        return diagnostics.note_library_instance_errors(&mut ck.ds, first, &notes)
+    }
+    diagnostics.note_instance_errors(&mut ck.ds, first, &notes)
+}
+
+/// Instance `inst` is of a standard-library function and the library made
+/// it (`first_call` is in a library file).
+pub fn made_by_library(ck: &mut Checker, inst: SymId, first_call: Span) bool {
+    if not diagnostics.in_std_file(&ck.ds, Some(first_call)) { return false }
+    let f = fn_sym(ck, inst) ?? return false
+    let hf = ck.hir.fn_of(f.hfn) ?? return false
+    diagnostics.in_std_file(&ck.ds, Some(hf.span))
+}
+
+pub fn set_instance_notes(ck: &mut Checker, f: FnId) Abort!void {
+    errdefer var notes = List(Text).init(ck.alloc)
+    instance_chain_notes(ck, &mut notes)?
+    let run = ck.hir.text_run(&notes)?
+    notes.deinit()
+    let site = innermost_user_call(ck)
+    if ck.hir.func_mut(f) is Some(fx) {
+        fx.instance_notes = run
+        fx.user_site = site
+    }
+    Ok()
+}
+
+/// A comptime argument of type `ty` as an instance's name shows it, from its
+/// display text `text` (D-2623): a struct or tuple too long to read is
+/// `Dir { .. }` / `(..)` (an embedded table is not dumped into every note);
+/// anything else longer than `keys.MAX_ARG_TEXT` characters is clipped.
+pub fn clip_arg(ts: &Types, ty: TypeId, text: []u8, out: &mut List(u8)) Abort!void {
+    if text.len > keys.MAX_ARG_TEXT {
+        match ts.kind(ty) {
+            Ty.Struct(_) => {
+                write_type(ts, ty, out)?
+                return put(out, " { .. }")
+            },
+            Ty.Tuple(_) => return put(out, "(..)"),
+            _ => {},
+        }
+    }
+    keys.clip_text(out, text, keys.MAX_ARG_TEXT)
+}
+
+/// The innermost call outside the standard library in the chain of
+/// instances being checked: the user's code that reached the library code
+/// being checked (D-1807, D-2622); None when every call is in it.
+pub fn innermost_user_call(ck: &Checker) ?Span {
+    var i = ck.insts.instantiating.len()
+    while i > 0 {
+        i -%= 1
+        let st = *(ck.insts.instantiating.get(i) ?? break)
+        if st.span.file != ids.NONE and not diagnostics.in_std_file(&ck.ds, Some(st.span)) {
+            return Some(st.span)
+        }
+    }
+    None
+}
+
+/// The first real use of an instance the generic pre-check made
+/// (`body_deferred`, D-161): its body is checked now, with this call's notes.
+pub fn check_deferred_instance(ck: &mut Checker, inst: SymId, call_span: Span) Abort!void {
+    var fs = state.fn_sema(ck, inst)
+    fs.body_deferred = false
+    state.set_fn_sema(ck, inst, fs)?
+    let f = fn_sym(ck, inst) ?? return Ok()
+    if f.body_state != resolve.BODY_UNCHECKED or f.hfn is None { return Ok() }
+    fs.first_call = call_span
+    state.set_fn_sema(ck, inst, fs)?
+    let first = ck.ds.len()
+    ck.insts.instantiating.push(SpanText { span: call_span, text: fs.instance_text })?
+    set_instance_notes(ck, f.hfn?)?
+    let r = fnbody.check_fn_body(ck, inst, None, None)
+    let _ = ck.insts.instantiating.pop()
+    r?
+    note_instance(ck, inst, first)
+}

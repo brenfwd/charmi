@@ -1,0 +1,399 @@
+import build.features
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyScopes
+import sema.coerce
+import sema.coerce.ExprId
+import sema.core
+import sema.enum_literal
+import sema.expr
+import sema.macro_util
+import sema.state
+// variants_dot: part of the former variants split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.add_name_source
+import sema.state_say.say
+import sema.state_say.say_nominal
+import sema.state_say.say_text
+import sema.state_say.say_ts_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.types
+import sema.types_preds.is_enum_like
+import sema.types_preds.is_error_set
+import sema.types_preds.is_result
+import sema.types_variants.variant_count
+import sema.types_variants.variant_index_of
+import sema.types_variants.variant_name
+import sema.types_variants.variant_payload
+import sema.types_variants.variant_payload_mk
+import sema.variants.PatId
+import sema.variants.ctor_result_enum
+import sema.variants.ctor_value
+import sema.variants.error_set_info
+import sema.variants.expected_fn
+import sema.variants.infer_args
+import sema.variants.is_builtin_option
+import sema.variants.label
+import sema.variants.make_variant
+import sema.variants.report
+import sema.variants.targ
+import sema.variants_util.Args
+import sema.variants_util.bind_error_names_of
+import sema.variants_util.check_variant_pat_dot
+import sema.variants_util.check_variant_visible
+import sema.variants_util.enum_pat_parts
+import sema.variants_util.err_type
+import sema.variants_util.field_parts
+import sema.variants_util.is_name
+import sema.variants_util.is_own
+import sema.variants_util.is_set_arg1
+import sema.variants_util.is_some_eq
+import sema.variants_util.mk_error_name
+import sema.variants_util.mk_pat_wild
+import sema.variants_util.name_unbound
+import std.collections.List
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// `error.Name` (spec 5.5, 6.4; D-124): `error` names no local or item here.
+pub fn is_error_name(ck: &mut Checker, scopes: &mut BodyScopes, base: NodeId) Abort!bool {
+    let inner = coerce.unparen(ck, base)
+    if not is_name(&mut ck.ast, inner, "error") { return Ok(false) }
+    name_unbound(ck, scopes, "error")
+}
+
+/// `error.Name` (D-124): a payload-less member of an inferred error set.
+pub fn check_error_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    expected: ?TypeId,
+) Abort!ExprId {
+    let (name, sp, name_span) = field_parts(ck, e)
+    let x = expected ?? types.VOID
+    if expected.is_some() and core.is_err(x) { return expr.err_expr(&mut ck.hir, sp) }
+    if error_set_info(&mut ck.ts, x) is Some((has_error, fn_name)) and
+        expected.is_some() and
+        ck.ts.enum_of(x).is_some() {
+        if is_own(ck, bc, x) {
+            add_name_source(ck, x, name, sp)?
+            return mk_error_name_t(ck, x, sp, name)
+        }
+        if coerce.set_unknown(ck, expected, sp)? { return expr.err_expr(&mut ck.hir, sp) }
+        say_text(ck, name)?
+        let nm = take(ck)?
+        let ki = variant_index_of(&ck.ts, x, ck.ds.pool.get(nm))
+        let k = ki ?? {
+            if not has_error {
+                say(ck, "no variant named `")?
+                say_text(ck, name)?
+                say(ck, "` in `")?
+                say_ty(ck, x)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = label(ck, "unknown variant")?
+                say(
+                    ck,
+                    "`error.Name` adds a variant only to the error set of the `!T` function it is written in; `",
+                )?
+                say_nominal(ck, x)?
+                say(ck, "` is inferred from `")?
+                say_ts_text(ck, fn_name)?
+                say(ck, "` (decisions D-124)")?
+                let hp = take(ck)?
+                report(ck, "N0004", m, name_span, l, Some(hp))?
+            }
+            return expr.err_expr(&mut ck.hir, sp)
+        }
+        if variant_payload_mk(&mut ck.ts, x, k)? is Some(p) {
+            say(ck, "`")?
+            say_nominal(ck, x)?
+            say(ck, ".")?
+            say_text(ck, name)?
+            say(ck, "` takes a payload of type `")?
+            say_ty(ck, p)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "payload missing")?
+            say(ck, "write `")?
+            say_nominal(ck, x)?
+            say(ck, ".")?
+            say_text(ck, name)?
+            say(ck, "(...)`")?
+            let hp = take(ck)?
+            report(ck, "T0101", m, sp, l, Some(hp))?
+            return expr.err_expr(&mut ck.hir, sp)
+        }
+        return coerce.mk_make_enum(ck, x, sp, k, None)
+    }
+    if expected.is_some() and macro_util.is_error_enum(&ck.ts, Some(x)) {
+        say(ck, "mismatched types: expected `")?
+        say_ty(ck, x)?
+        say(ck, "`, found the error name `error.")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `")?
+        say_ty(ck, x)?
+        say(ck, "`")?
+        let l = take(ck)?
+        say(
+            ck,
+            "`error.Name` is a member of an inferred error set (a function returning `!T`); for `",
+        )?
+        say_ty(ck, x)?
+        say(ck, "` write `")?
+        say_nominal(ck, x)?
+        say(ck, ".")?
+        say_text(ck, name)?
+        say(ck, "` or `.")?
+        say_text(ck, name)?
+        say(ck, "` (decisions D-124)")?
+        let hp = take(ck)?
+        report(ck, "T0001", m, sp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    if expected.is_some() and is_result(&ck.ts, x) and is_set_arg1(ck, x) {
+        say(ck, "mismatched types: expected `")?
+        say_ty(ck, x)?
+        say(ck, "`, found the error name `error.")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `")?
+        say_ty(ck, x)?
+        say(ck, "`")?
+        let l = take(ck)?
+        say(ck, "an error is returned as `Err(error.")?
+        say_text(ck, name)?
+        say(ck, ")`")?
+        let hp = take(ck)?
+        report(ck, "T0001", m, sp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    say(ck, "cannot infer the error set of `error.")?
+    say_text(ck, name)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = label(ck, "error set unknown")?
+    say(
+        ck,
+        "`error.Name` is a member of the error set inferred for a function returning `!T`: write `return Err(error.",
+    )?
+    say_text(ck, name)?
+    say(ck, ")` in such a function (decisions D-124)")?
+    let hp = take(ck)?
+    report(ck, "T0002", m, sp, l, Some(hp))?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+pub fn mk_error_name_t(ck: &mut Checker, t: TypeId, sp: Span, name: Text) Abort!ExprId {
+    say_text(ck, name)?
+    let nm = take(ck)?
+    mk_error_name(&mut ck.hir, t, sp, nm)
+}
+
+/// The pattern `error.Name`: variant `Name` of the inferred error set being
+/// matched (D-124).
+pub fn check_error_name_pat(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    p: NodeId,
+    ty: TypeId,
+    mode: []u8,
+) Abort!PatId {
+    let (name, psp) = enum_pat_parts(ck, p)
+    if core.is_err(ty) {
+        bind_error_names_of(ck, bc, p)?
+        let et = err_type(ck)
+        return mk_pat_wild(ck, psp, et)
+    }
+    if not is_error_set(&ck.ts, ty) {
+        say(ck, "mismatched types: expected `")?
+        say_ty(ck, ty)?
+        say(ck, "`, found the error-set pattern `error.")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `")?
+        say_ty(ck, ty)?
+        say(ck, "`")?
+        let l = take(ck)?
+        say(ck, "`error.Name` patterns match the variants of an inferred error set; write `.")?
+        say_text(ck, name)?
+        say(ck, "` for a variant of an enum (decisions D-124)")?
+        let hp = take(ck)?
+        report(ck, "T0001", m, psp, l, Some(hp))?
+        bind_error_names_of(ck, bc, p)?
+        let et = err_type(ck)
+        return mk_pat_wild(ck, psp, et)
+    }
+    check_variant_pat_dot(ck, bc, p, ty, mode)
+}
+
+/// `.Red` / `.Circle(r)`: a variant of the expected enum type (or of the
+/// payload of an expected `?E`); `.Name` where this function's own error
+/// set is expected is `error.Name` (D-124).
+pub fn check_dot_variant(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    args: ?Args,
+    sp: Span,
+    name_span: Span,
+    expected: ?TypeId,
+) Abort!ExprId {
+    if coerce.own_error_set(ck, bc) is Some(own) and
+        is_some_eq(expected, own) and
+        is_error_set(&ck.ts, own) {
+        if args.is_none() {
+            add_name_source(ck, own, name, sp)?
+            return mk_error_name_t(ck, own, sp, name)
+        }
+        if closure_expected_variant(ck, &mut bc.closure, name) is Some(e) {
+            // `.V(..)` in a `!T` closure used as a `fn(..) E!T`: `E.V(..)`, widened into the set (D-1832)
+            let h = dot_variant_of(ck, bc, name, args, sp, name_span, Some(e))?
+            return coerce.widen_error(ck, bc, h, own)
+        }
+        infer_args(ck, bc, args)?
+        say(ck, "`.")?
+        say_text(ck, name)?
+        say(ck, "(...)` cannot name a variant of `")?
+        say_nominal(ck, own)?
+        say(ck, "`: its variants are still being inferred")?
+        let m = take(ck)?
+        let l = label(ck, "variant unknown")?
+        say(ck, "build the variant of its error enum, `Err(MyError.")?
+        say_text(ck, name)?
+        say(ck, "(..))`; a payload-less `.")?
+        say_text(ck, name)?
+        say(ck, "` or `error.")?
+        say_text(ck, name)?
+        say(ck, "` adds a new name (decisions D-124)")?
+        let hp = take(ck)?
+        report(ck, "T0002", m, sp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    dot_variant_of(ck, bc, name, args, sp, name_span, expected)
+}
+
+/// The expected error type of the `!T` closure being checked (its expected `fn(..) E!T`) when it has a variant
+/// `name` (D-1832).
+pub fn closure_expected_variant(ck: &mut Checker, closure: &mut BodyClosure, name: Text) ?TypeId {
+    let e = closure.expected_error ?? return None
+    if not is_enum_like(&ck.ts, e) { return None }
+    if variant_index_of(&ck.ts, e, ck.ds.pool.get(name)).is_none() { return None }
+    Some(e)
+}
+
+/// `.V` / `.V(..)` against `expected` (an enum, or `?E`).
+/// "did you mean `.Typo1`?" for the variant of enum `t` nearest to `want`, if one is close.
+pub fn did_you_mean_variant(ck: &mut Checker, t: TypeId, name: Text) Abort!?Text {
+    defer var names = List(u8).init(ck.alloc)
+    var k: u32 = 0
+    while k < variant_count(&ck.ts, t) {
+        if k > 0 and names.push(b',') is Err(_) { return Err(Abort.Internal) }
+        if names.extend_from_slice(variant_name(&ck.ts, t, k)) is Err(_) {
+            return Err(Abort.Internal)
+        }
+        k +%= 1
+    }
+    let near = features.closest(ck.alloc, &names, ck.ds.pool.get(name))?
+    let c = near ?? return Ok(None)
+    say(ck, "did you mean `.")?
+    say(ck, c)?
+    say(ck, "`?")?
+    Ok(Some(take(ck)?))
+}
+
+pub fn dot_variant_of(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    args: ?Args,
+    sp: Span,
+    name_span: Span,
+    expected: ?TypeId,
+) Abort!ExprId {
+    var unknown = coerce.set_unknown(ck, expected, sp)?
+    if not unknown and expected is Some(x) and is_builtin_option(&mut ck.ts, x) {
+        let inner = targ(ck, x, 0)
+        unknown = coerce.set_unknown(ck, Some(inner), sp)?
+    }
+    if unknown {
+        infer_args(ck, bc, args)?  // T0903 (once per set and body): nothing more (D-124)
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    say_text(ck, name)?
+    let nm = take(ck)?
+    let literal_expected = match expected {
+        Some(x) => {
+            let inner = if is_builtin_option(&mut ck.ts, x) { targ(ck, x, 0) } else { x }
+            enum_literal.is_enum_literal(ck, inner)
+        },
+        None => false,
+    }
+    if args.is_none() and literal_expected {
+        return enum_literal.make(ck, nm, sp, name_span)  // an annotation's `.Writer` (annotation-enum-literal)
+    }
+    var target: ?TypeId = None
+    if expected is Some(x) {
+        if is_enum_like(&ck.ts, x) and variant_index_of(&ck.ts, x, ck.ds.pool.get(nm)).is_some() {
+            target = Some(x)
+        } else if is_builtin_option(&mut ck.ts, x) {
+            let inner = targ(ck, x, 0)
+            if is_enum_like(&ck.ts, inner) and
+                variant_index_of(&ck.ts, inner, ck.ds.pool.get(nm)).is_some() {
+                target = Some(inner)
+            }
+        }
+    }
+    if target.is_none() and args.is_none() and expected_fn(&mut ck.ts, expected) is Some((_, r0)) {
+        let r = ctor_result_enum(ck, r0)  // `.V` for a `fn(P) ?E` too (D-2771)
+        if is_enum_like(&ck.ts, r) and variant_index_of(&ck.ts, r, ck.ds.pool.get(nm)) is Some(k) {
+            if variant_payload(&ck.ts, r, k) is Some(p) {
+                check_variant_visible(ck, r, nm, name_span)?
+                return ctor_value(ck, &mut bc.v, r, k, p, expected, sp)  // `.Proto` as `fn(ProtoError) CE` (D-1651)
+            }
+        }
+    }
+    let t = target ?? {
+        infer_args(ck, bc, args)?
+        if expected is Some(x) {
+            if core.is_err(x) { return expr.err_expr(&mut ck.hir, sp) }
+            if error_set_info(&mut ck.ts, x) is Some((has_error, _)) and has_error {
+                return expr.err_expr(&mut ck.hir, sp)      // the set may miss it (no cascade)
+            }
+            if is_enum_like(&ck.ts, x) {
+                say(ck, "no variant named `")?
+                say_text(ck, name)?
+                say(ck, "` in `")?
+                say_ty(ck, x)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = label(ck, "unknown variant")?
+                let help = did_you_mean_variant(ck, x, nm)?
+                report(ck, "N0004", m, name_span, l, help)?
+                return expr.err_expr(&mut ck.hir, sp)
+            }
+        }
+        say(ck, "cannot infer the enum type of `.")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "type unknown")?
+        say(ck, "write `Type.")?
+        say_text(ck, name)?
+        say(ck, "`, or use it where an enum value is expected (decisions D-067)")?
+        let hp = take(ck)?
+        report(ck, "T0002", m, sp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    let k = variant_index_of(&ck.ts, t, ck.ds.pool.get(nm))?
+    check_variant_visible(ck, t, nm, name_span)?
+    make_variant(ck, bc, t, k, args, sp, name_span)
+}

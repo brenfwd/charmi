@@ -17,8 +17,20 @@ import sema.state.FfiMemo
 import sema.state.PendingSend
 import sema.state.Problem
 import sema.state.SendOverride
+import sema.state_say.push_type
+import sema.state_say.push_types_text
+import sema.state_say.sym_text
 import sema.types
 import sema.types.Ty
+import sema.types_kind.is_linear
+import sema.types_layout.size_of
+import sema.types_preds.is_c_fn
+import sema.types_preds.is_c_fn_option
+import sema.types_preds.is_dyn
+import sema.types_preds.is_linear_dyn
+import sema.types_preds.same_c_abi_type
+import sema.types_variants.is_repr_c_enum
+import sema.types_variants.tag_type_of
 import std.collections.List
 import std.mem.Allocator
 import support.ids.TypeId
@@ -30,7 +42,7 @@ const NO_NOTES: [0]Text = []
 
 fn push(ds: &mut Diagnostics, s: []u8) Abort!void { ds.push(s) }
 
-fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { state.push_type(ck, t) }
+fn push_ty(ck: &mut Checker, t: TypeId) Abort!void { push_type(ck, t) }
 
 /// "type `T` is not FFI-safe"
 fn not_safe(ck: &mut Checker, t: TypeId) Abort!Text {
@@ -81,7 +93,7 @@ pub fn check_c_input(ck: &mut Checker, ty: TypeId, span: ?Span) Abort!bool {
     let msg = ck.ds.since(mk)
     let hm = ck.ds.mark()
     push(&mut ck.ds, "declare the C value with the tag type `")?
-    push_ty(ck, types.tag_type_of(&ck.ts, e))?
+    push_ty(ck, tag_type_of(&ck.ts, e))?
     push(&mut ck.ds, "` and convert it in the body: `")?
     push_ty(ck, e)?
     push(&mut ck.ds, ".try_from(n)` is `None` for a value no variant has (decisions D-3093)")?
@@ -101,7 +113,7 @@ fn c_enum_in(ck: &Checker, ty: TypeId) Abort!?TypeId {
     while todo.pop() is Some(t) {
         seen +%= 1
         if seen > 4096 { return Ok(None) }
-        if types.is_repr_c_enum(&ck.ts, t) { return Ok(Some(t)) }
+        if is_repr_c_enum(&ck.ts, t) { return Ok(Some(t)) }
         match ck.ts.kind(t) {
             Ty.Array(a) => todo.push(a.elem)?,
             Ty.Struct(_) => if ck.ts.struct_of(t) is Some(s) {
@@ -140,9 +152,9 @@ pub fn ffi_problem(
         Ty.Float(_) => return Ok(None),
         _ => {},
     }
-    if types.is_c_fn(&ck.ts, ty) { return Ok(None) }
+    if is_c_fn(&ck.ts, ty) { return Ok(None) }
     // `?extern "c" fn`: null is `None` (D-333)
-    if types.is_c_fn_option(&ck.ts, ty) { return Ok(None) }
+    if is_c_fn_option(&ck.ts, ty) { return Ok(None) }
     match ck.ts.kind(ty) {
         Ty.Vector(_) => {
             let mk = ck.ds.mark()
@@ -177,7 +189,7 @@ pub fn ffi_problem(
             return Ok(Some(Problem { f0102: false, msg: msg, help: help }))
         },
         Ty.Struct(_) => return struct_problem(ck, ty, visiting),
-        Ty.Enum(_) => if types.is_repr_c_enum(&ck.ts, ty) { return Ok(None) },
+        Ty.Enum(_) => if is_repr_c_enum(&ck.ts, ty) { return Ok(None) },
         _ => {},
     }
     var help: []u8 =
@@ -200,7 +212,7 @@ pub fn ffi_problem(
             }
         },
         _ => {
-            if types.is_dyn(&ck.ts, ty) or types.is_linear_dyn(&ck.ts, ty) {
+            if is_dyn(&ck.ts, ty) or is_linear_dyn(&ck.ts, ty) {
                 help =
                     "a `dyn` view is a Charmi value (a reference and a table): pass a raw pointer and a C callback instead (decisions D-330)"
             }
@@ -270,11 +282,11 @@ pub fn struct_ffi_problem(
         let msg = ck.ds.since(mk)
         let m2 = ck.ds.mark()
         push(&mut ck.ds, "declare it `@repr(c)` to give it C layout (`const ")?
-        state.push_types_text(ck, sname)?
+        push_types_text(ck, sname)?
         push(&mut ck.ds, " = @repr(c) struct { .. }`; spec 7.2, decisions D-330)")?
         return Ok(Some(Problem { f0102: false, msg: msg, help: ck.ds.since(m2) }))
     }
-    if types.is_linear(&mut ck.ts, ty)? {
+    if is_linear(&mut ck.ts, ty)? {
         let mk = ck.ds.mark()
         push(&mut ck.ds, what)?
         push(&mut ck.ds, " `")?
@@ -286,7 +298,7 @@ pub fn struct_ffi_problem(
         )?
         return Ok(Some(Problem { f0102: false, msg: msg, help: help }))
     }
-    if ck.v.layout_ready and complete and types.size_of(&mut ck.ts, ty)? <= 0 {
+    if ck.v.layout_ready and complete and size_of(&mut ck.ts, ty)? <= 0 {
         let mk = ck.ds.mark()
         push(&mut ck.ds, what)?
         push(&mut ck.ds, " `")?
@@ -309,7 +321,7 @@ pub fn struct_ffi_problem(
         push(&mut ck.ds, " `")?
         push_ty(ck, ty)?
         push(&mut ck.ds, "` is not FFI-safe: its field `")?
-        state.push_types_text(ck, f.name)?
+        push_types_text(ck, f.name)?
         push(&mut ck.ds, "` has the type `")?
         push_ty(ck, f.ty)?
         push(&mut ck.ds, "`")?
@@ -436,7 +448,7 @@ fn extern_finish(
     }
     let run = ck.hir.typed_run(TypeId, params)?
     let noescape = escape_attrs.extern_promise(ck, d, params)?  // trusted `@noescape` (D-1722)
-    let name = state.sym_text(ck, d.name)?
+    let name = sym_text(ck, d.name)?
     let abi = ck.ds.text("c")?
     ck.hir.add_extern(hir.HExtern {
         name: name,
@@ -749,11 +761,11 @@ fn malloc_in(ck: &mut Checker, name: Text, hfn: hir.FnId, ptys: []TypeId) Abort!
         if hir_util.extern_signature_error(&ck.hir, &ext) { continue }
         var same = (ext.params.len as usize) == ptys.len and
             not ext.variadic and
-            types.same_c_abi_type(&ck.ts, ext.ret, hret)
+            same_c_abi_type(&ck.ts, ext.ret, hret)
         var k: usize = 0
         while same and k < ptys.len {
             let ep = ck.hir.typed_at(TypeId, ext.params, k)?
-            same = types.same_c_abi_type(&ck.ts, ep, ptys[k])
+            same = same_c_abi_type(&ck.ts, ep, ptys[k])
             k += 1
         }
         if same { continue }

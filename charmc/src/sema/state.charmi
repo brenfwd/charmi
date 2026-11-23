@@ -70,15 +70,28 @@ import sema.intrinsics
 import sema.layout_checks
 import sema.macro_check.Macros
 import sema.macros
+import sema.macros_raw.ctx_text
 import sema.patterns
 import sema.reflect
 import sema.scopes.Scopes
+import sema.state_say.span_of
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.state_values.lend_parts
 import sema.std_index.StdIndex
 import sema.sym_state.Symbols
 import sema.templates
+import sema.templates_memo.memo_entry
+import sema.templates_memo.memo_finish
+import sema.templates_memo.memo_start
+import sema.templates_nominal
+import sema.templates_nominal.make_nominal
 import sema.tests.Tests
 import sema.types
 import sema.types.Types
+import sema.types_names.write_type
+import sema.types_preds.is_unresolved_error_set
+import sema.types_variants.variant_index_of
 import sema.untaken.Untaken
 import std.collections.Arena
 import std.collections.List
@@ -441,22 +454,6 @@ pub const DEFAULT_TARGET: targets.TargetInfo = targets.TargetInfo {
     static: false,
 }
 
-/// A comptime result's value: `literal_value`'s and `CtResult`'s.
-pub const CtVal = enum {
-    None,
-    V(Value),
-    /// A type (`CT.VType`).
-    Type(TypeId),
-}
-
-/// A constant's value (`R.ConstValue`): what `result_const` makes.
-pub const ConstValue = struct {
-    /// "error", "type", "bool", "int", "float" or "value".
-    pub kind: u8,
-    pub ty: TypeId,
-    pub value: CtVal,
-}
-
 pub const CV_ERROR: u8 = 0
 pub const CV_TYPE: u8 = 1
 pub const CV_BOOL: u8 = 2
@@ -467,177 +464,6 @@ pub const CV_VALUE: u8 = 5
 pub const CV_OPAQUE: u8 = 6
 /// charmi0's "runtime" (a run-time local seen by a constructed type, D-146).
 pub const CV_RUNTIME: u8 = 7
-
-/// One memoized comptime call (charmi0's `CT.MemoEntry`; 8o's linear
-/// `sema.ct.memory.MemoEntry` flattened: `arg_spans` are the `memo_arg_spans`
-/// rows of this entry).
-pub const MemoRec = struct {
-    /// The constructor instance the call evaluates.
-    pub sym: SymId,
-    pub state: u8,
-    pub value: Value,
-    pub partial: ?TypeId,
-    pub display: Text,
-    pub span: ?Span,
-    pub made: u32,
-    pub started: bool,
-    pub precheck_only: bool,
-    pub saved_precheck: i64,
-    pub note: Text,
-    pub first_diag: u32,
-    pub has_result: bool,
-    pub has_anon: bool,
-}
-
-/// One `MemoEntry.arg_spans` entry of memo entry `entry`.
-pub const MemoArgSpan = struct {
-    pub entry: u32,
-    pub name: Text,
-    pub span: Span,
-}
-
-/// One comptime binding of an instance (`FnSymbol.comptime_binds`): the
-/// parameter's name, its value and where the call wrote it (`arg_spans`;
-/// `NO_SPAN`: none).
-pub const InstBind = struct {
-    pub sym: SymId,
-    pub name: Text,
-    pub cv: ConstValue,
-    pub span: Span,
-    /// The interface a `type` bind is constrained by.
-    pub constraint: ?TypeId,
-}
-
-/// Runs the freezer over `v` (charmi0's `CT.Freezer(diags, site, label).run(v,
-/// ty)`): the frozen value, None when it failed (reported).
-pub fn freeze_value(ck: &mut Checker, v: Value, ty: TypeId, site: Span, label: Text) Abort!?Value {
-    ck.ct.freeze_memo.clear()
-    var fz = freeze.Freezer {
-        vs: &mut ck.ct.values,
-        ts: &mut ck.ts,
-        ds: &mut ck.ds,
-        og: &mut ck.ct.origins,
-        site: site,
-        site_label: label,
-        failed: false,
-        memo: &mut ck.ct.freeze_memo,
-    }
-    let out = freeze.run(&mut fz, v, ty)?
-    if fz.failed { return Ok(None) }
-    Ok(Some(out))
-}
-
-/// `CT.canonical_text(v, ty, self.type_keys)`, appended to `out`.
-pub fn canonical_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
-    sema.ct.canon.canonical_text(
-        &mut ck.ct.values,
-        &ck.hir,
-        &mut ck.ds,
-        &mut ck.ts,
-        out,
-        v,
-        ty,
-        &mut ck.ct.tkeys,
-        &ck.tk,
-        &ck.ast,
-        &mut ck.ct.code,
-    )
-}
-
-/// `comptime_param_problem(ty, set())` (sema/ct_misc.charmi).
-pub fn comptime_param_problem(ck: &mut Checker, ty: TypeId) Abort!u8 {
-    var visiting = Set(TypeId).init(ck.alloc)
-    let r = sema.ct_misc.comptime_param_problem(&mut ck.ts, ty, &mut visiting)
-    visiting.deinit()
-    r
-}
-
-/// `T.TupleType(elems)`.
-pub fn mk_tuple(ts: &mut Types, elems: []TypeId) Abort!TypeId { ts.tuple(elems) }
-
-/// `T.SliceType(elem, mut_)`.
-pub fn mk_slice(ts: &mut Types, elem: TypeId, mut_: bool) Abort!TypeId { ts.slice(elem, mut_) }
-
-/// `T.RawPtrType(pointee, mut_, nullable)`.
-pub fn mk_raw_ptr(ts: &mut Types, pointee: TypeId, mut_: bool, nullable: bool) Abort!TypeId {
-    ts.raw_ptr(pointee, mut_, nullable)
-}
-
-/// `CT.slice_bytes(v)` over `vals`, appended to `out` (false: not bytes).
-pub fn slice_bytes(ck: &mut Checker, v: VSlice, out: &mut List(u8)) Abort!bool {
-    sema.ct.canon.slice_bytes(&mut ck.ct.values, v, out)
-}
-
-/// The elements a `comptime for` walks of the array, `&[N]T` or slice value
-/// `v` (`v.elems`, the bytes of a data object, or `peek_quiet`'s
-/// aggregate), appended to `out`; false when `v` is none of those.
-pub fn iter_elems(ck: &mut Checker, v: Value, out: &mut List(Value)) Abort!bool {
-    let (agg, start, len) = match v {
-        Value.Agg(a) => (a, 0i64, -1i64),
-        Value.Ref(r) => {
-            let o = ck.ct.values.obj(r.obj)
-            if o.has_data and r.path.len == 0 {
-                var i: i64 = 0
-                while i < (o.data_len as i64) {
-                    let b = ck.ct.values.data_byte(&o, i) ?? 0
-                    out.push(Value.Int(Int.of(b as i64)))?
-                    i +%= 1
-                }
-                return Ok(true)
-            }
-            match sema.ct.canon.peek_quiet(&mut ck.ct.values, r.obj, r.path)? {
-                Value.Agg(a) => (a, 0i64, -1i64),
-                _ => return Ok(false),
-            }
-        },
-        Value.Slice(sl) => {
-            let o = ck.ct.values.obj_at(sl.obj)
-            if o.has_data {
-                for i in sl.start..sl.start +% sl.length {
-                    let b = ck.ct.values.data_byte(&o, i) ?? 0
-                    out.push(Value.Int(Int.of(b as i64)))?
-                }
-                return Ok(true)
-            }
-            match sema.ct.canon.peek_at(&mut ck.ct.values, sl.obj, sl.path)? {
-                Value.Agg(a) => (a, sl.start, sl.length),
-                _ => return Ok(false),
-            }
-        },
-        _ => return Ok(false),
-    }
-    let n = if len < 0 { ck.ct.values.agg_of(agg).len as i64 } else { len }
-    for j in 0..n {
-        out.push(ck.ct.values.elem(agg, start +% j))?
-    }
-    Ok(true)
-}
-
-/// The big integer `v` (`Ints.from_i128`).
-pub fn int_from_i128(ck: &mut Checker, v: i128) Abort!Int {
-    match ck.ints().from_i128(v) {
-        Ok(i) => Ok(i),
-        Err(_) => Err(Abort.Internal),
-    }
-}
-
-/// A diagnostics-pool text copied to the types pool.
-pub fn ds_to_ttext(ck: &mut Checker, t: Text) Abort!Text { ck.ts.name(ck.ds.get_text(t)) }
-
-/// `str(v)` of the big integer `v`, appended to `out`.
-pub fn write_int(ck: &mut Checker, v: Int, out: &mut List(u8)) Abort!void {
-    oom(ck.ints().write_dec(out, v))
-}
-
-/// `CT.display_text(v, ty)`, appended to `out`.
-pub fn display_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
-    sema.ct.canon.display_text(&mut ck.ct.values, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty, 8)
-}
-
-/// `CT.link_arg_text(v, ty)`, appended to `out`.
-pub fn link_arg_text(ck: &mut Checker, v: Value, ty: TypeId, out: &mut List(u8)) Abort!void {
-    sema.ct.canon.link_arg_text(&mut ck.ct.values, &ck.hir, &ck.ds, &mut ck.ts, out, v, ty)
-}
 
 /// sema's attributes of a `resolve.FnSymbol` (charmi0 keeps them on the
 /// symbol; charmc keeps them here, `Checker.fn_sema`, by symbol).  Lists
@@ -1179,12 +1005,12 @@ pub const Checker = linear struct {
         name: Text,
         span: ?Span,
     ) Abort!i64 {
-        if types.is_unresolved_error_set(&self.ts, ty) and
+        if is_unresolved_error_set(&self.ts, ty) and
             not sema.error_sets.ensure_error_set(self, ty, span, false)? {
             return Ok(-1)  // T0903 reported
         }
         let nm = self.ds.get_text(name)
-        if types.variant_index_of(&self.ts, ty, nm) is Some(k) {
+        if variant_index_of(&self.ts, ty, nm) is Some(k) {
             return Ok(k as i64)
         }
         let m = self.ds.mark()
@@ -1192,7 +1018,7 @@ pub const Checker = linear struct {
         self.ds.push_text(name)?
         self.ds.push("` of `")?
         self.reports.buf.clear()
-        types.write_type(&self.ts, ty, &mut self.reports.buf)?
+        write_type(&self.ts, ty, &mut self.reports.buf)?
         self.ds.push(&self.reports.buf)?
         self.reports.buf.clear()
         self.ds.push("` is not known at compile time")?
@@ -1216,12 +1042,12 @@ pub const Checker = linear struct {
 
     /// `Checker.memo_entry` (sema/templates.charmi).
     pub fn host_memo_entry(self: &mut Self, f: FnId, args: []Value, span: Span) Abort!MemoHit {
-        sema.templates.memo_entry(self, f, args, span)
+        memo_entry(self, f, args, span)
     }
 
     /// `Checker.memo_start` (sema/templates.charmi).
     pub fn host_memo_start(self: &mut Self, entry: u32) Abort!void {
-        sema.templates.memo_start(self, entry)
+        memo_start(self, entry)
     }
 
     /// `Checker.option_of` for the evaluator (sema.layout_checks).
@@ -1280,14 +1106,14 @@ pub const Checker = linear struct {
         binds: []LocalValue,
         memo: u32,
     ) Abort!?TypeId {
-        var lv = List(sema.templates.LocalValue).init(self.alloc)
+        var lv = List(templates_nominal.LocalValue).init(self.alloc)
         var r: Abort!void = Ok()
         for b in binds {
-            r = oom(lv.push(sema.templates.LocalValue { local: b.local, v: b.value }))
+            r = oom(lv.push(templates_nominal.LocalValue { local: b.local, v: b.value }))
             if r.is_err() { break }
         }
         let out = match r {
-            Ok(_) => sema.templates.make_nominal(self, e, &lv, memo),
+            Ok(_) => make_nominal(self, e, &lv, memo),
             Err(e2) => Err(e2),
         }
         lv.deinit()
@@ -1296,7 +1122,7 @@ pub const Checker = linear struct {
 
     /// `Checker.memo_finish` (sema/templates.charmi).
     pub fn host_memo_finish(self: &mut Self, entry: u32, v: ?Value, ret: TypeId) Abort!bool {
-        sema.templates.memo_finish(self, entry, v, ret)
+        memo_finish(self, entry, v, ret)
     }
 
     /// `std.meta.ident`'s context: that of the call being expanded (D-185).
@@ -1347,7 +1173,7 @@ pub const Checker = linear struct {
             }
         }
         var b = List(u8).init(self.ds.alloc())
-        let r = macros.ctx_text(id, &mut b)
+        let r = ctx_text(id, &mut b)
         let t = match r { Ok(_) => self.ds.text(&b), Err(e) => Err(e) }
         b.deinit()
         t
@@ -1608,7 +1434,7 @@ pub const Checker = linear struct {
     pub fn set_embed_manifest_dir(self: &mut Self, d: ?Text) void { self.embed_manifest_dir = d }
 }
 
-fn code4(code: []u8) [5]u8 {
+pub fn code4(code: []u8) [5]u8 {
     var out: [_]u8 = [0, 0, 0, 0, 0]
     var i: usize = 0
     while i < 5 and i < code.len {
@@ -1618,178 +1444,9 @@ fn code4(code: []u8) [5]u8 {
     out
 }
 
-/// Appends `s` to the message being built.
-pub fn say(ck: &mut Checker, s: []u8) Abort!void { Ok(ck.reports.buf.extend_from_slice(s)?) }
-
-/// Appends the source text of `sp` to the message (integ glue).
-pub fn say_source(ck: &mut Checker, sp: Span) Abort!void {
-    let text = ck.ds.file_text(sp.file)
-    let s = text.slice(sp.start as usize, sp.end as usize) ?? ""
-    ck.reports.buf.extend_from_slice(s)
-}
-
-fn std_root_dir(ck: &Checker) []u8 {
-    for r in ck.emb.embed_roots.as_slice() {
-        if r.kind is project.RootKind.Std {
-            let rp = ck.ds.get_text(r.real)
-            return if rp.len > 0 { rp } else { ck.ds.get_text(r.dir) }
-        }
-    }
-    ""
-}
-
-/// N0001's help for a standard-library item used without its import:
-/// "`String` is defined in the standard library: add `import std.str.String` (spec 7.6)"
-/// or, when a type is used in value position, "`Allocator` is a type defined in the standard library: ...".
-pub fn std_import_help_text(ck: &mut Checker, name: Text, value_pos: bool) Abort!?Text {
-    defer var buf = List(u8).init(ck.alloc)
-    buf.extend_from_slice(ck.ds.get_text(name))?
-    std_import_help(ck, &buf, value_pos)
-}
-
-pub fn std_import_help(ck: &mut Checker, name: []u8, value_pos: bool) Abort!?Text {
-    // Copy `name` before `build` can grow `ck.ds.pool`.
-    defer var name_buf = List(u8).init(ck.alloc)
-    name_buf.extend_from_slice(name)?
-    let key = name_buf.as_slice()
-    if not ck.std_index.built {
-        defer var root = List(u8).init(ck.alloc)
-        let sr = std_root_dir(ck)
-        root.extend_from_slice(sr)?
-        ck.std_index.build(&mut ck.ds, &root)?
-    }
-    let decl = ck.std_index.lookup(key) ?? return Ok(None)
-    if decl.ambiguous { return Ok(None) }
-    say(ck, "`")?
-    say(ck, key)?
-    if value_pos and decl.is_type {
-        say(ck, "` is a type defined in the standard library: add `import ")?
-    } else {
-        say(ck, "` is defined in the standard library: add `import ")?
-    }
-    say_text(ck, decl.module)?
-    say(ck, ".")?
-    say(ck, key)?
-    say(ck, "` (spec 7.6)")?
-    Ok(Some(take(ck)?))
-}
-
-/// Appends charmi0's `short_type_name(t)` to the message (integ glue).
-pub fn say_short_ty(ck: &mut Checker, t: TypeId) Abort!void {
-    intrinsics.short_type_name(&ck.ts, t, &mut ck.reports.buf)
-}
-
-/// The message text built since `mark` (a `buf` length); the buffer is
-/// cut back to `mark` (integ glue for nested message marks).
-pub fn take_from(ck: &mut Checker, mark: u32) Abort!Text {
-    let n = ck.reports.buf.len()
-    let t = ck.ds.text(ck.reports.buf.as_slice().slice(mark as usize, n) ?? "")?
-    ck.reports.buf.truncate(mark as usize)
-    Ok(t)
-}
-
-/// Appends the type `t` as charmi0's `str(t)`.
-pub fn say_ty(ck: &mut Checker, t: TypeId) Abort!void {
-    if sema.core.sentinel_text(t) is Some(x) {
-        return say(ck, x)
-    }
-    let view = match ck.res.module(ck.v.module) {  // `module_text`, field by field
-        Some(ms) => ck.ds.get_text(ms.display_name),
-        None => "",
-    }
-    types.write_type_in(&ck.ts, t, view, &mut ck.reports.buf)
-}
-
-/// `say_ty` for a message the user reads: the `#k` that tells apart two
-/// types spelling alike (D-147) is an internal counter, so it is dropped.
-pub fn say_ty_plain(ck: &mut Checker, t: TypeId) Abort!void {
-    let start = ck.reports.buf.len()
-    say_ty(ck, t)?
-    defer var tmp = List(u8).init(ck.alloc)
-    let end = ck.reports.buf.len()
-    var i = start
-    while i < end {
-        let b = *ck.reports.buf.get(i)?
-        i += 1
-        if b == 35 {  // `#`: then the digits of the counter
-            while i < end and *ck.reports.buf.get(i)? >= 48 and *ck.reports.buf.get(i)? <= 57 {
-                i += 1
-            }
-        } else {
-            tmp.push(b)?
-        }
-    }
-    ck.reports.buf.truncate(start)
-    for b in tmp.as_slice() { ck.reports.buf.push(b)? }
-    Ok()
-}
-
-/// The qualified name of the module `m` ("" for the root): the `view` in
-/// which `types.write_type_in` names units (D-3111).
-pub fn module_text(ck: &Checker, m: ModId) []u8 {
-    match ck.res.module(m) {
-        Some(ms) => ck.ds.get_text(ms.display_name),
-        None => "",
-    }
-}
-
 /// The wider integer types a literal that does not fit may move to, smallest first.
-const WIDER_UNSIGNED: [4]TypeId = [types.U16, types.U32, types.U64, types.U128]
-const WIDER_SIGNED: [4]TypeId = [types.I16, types.I32, types.I64, types.I128]
-
-/// The help for a literal `value` that does not fit in the integer type `target` (T0401): the smallest wider
-/// type of the same signedness that holds it, or a signed one for a negative value (a signed target only gets
-/// signed candidates: `i64` -> `i128`, never `u64`); None when none holds it.
-pub fn wider_int_help(ck: &mut Checker, target: TypeId, value: types.Bound) Abort!?Text {
-    let target_signed = types.int_min(&ck.ts, target).neg
-    let candidates = if target_signed or value.neg { &WIDER_SIGNED } else { &WIDER_UNSIGNED }
-    for t in candidates {
-        if t != target and types.int_contains(&ck.ts, t, value) {
-            if value.neg and not target_signed {
-                say(ck, "a negative value needs a signed type, such as `")?
-            } else {
-                say(ck, "use a wider type, such as `")?
-            }
-            say_ty(ck, t)?
-            say(ck, "`")?
-            return Ok(Some(take(ck)?))
-        }
-    }
-    Ok(None)
-}
-
-/// Appends the value range of the integer type `t`, as `0..=255`.
-pub fn say_range_text(ck: &mut Checker, t: TypeId) Abort!void {
-    let lo = types.int_min(&ck.ts, t)
-    let hi = types.int_max(&ck.ts, t)
-    types.put_bound(&mut ck.reports.buf, lo)?
-    say(ck, "..=")?
-    types.put_bound(&mut ck.reports.buf, hi)
-}
-
-/// Appends a text of the types pool to the diagnostics pool (8s).
-pub fn push_types_text(ck: &mut Checker, t: Text) Abort!void { ck.ds.push(ck.ts.text(t)) }
-
-/// Appends the type `t` (charmi0's `str(t)`) to the diagnostics pool (8s).
-pub fn push_type(ck: &mut Checker, t: TypeId) Abort!void {
-    if sema.core.sentinel_text(t) is Some(x) {
-        return ck.ds.push(x)
-    }
-    ck.reports.buf.clear()
-    types.write_type(&ck.ts, t, &mut ck.reports.buf)?
-    ck.ds.push(&ck.reports.buf)?
-    ck.reports.buf.clear()
-    Ok()
-}
-
-/// The AST name `sym` as a diagnostics text (8s).
-pub fn sym_text(ck: &mut Checker, sym: ast.Sym) Abort!Text { ck.ds.text(ck.ast.names.get(sym)) }
-
-/// The AST name `sym` as a text of the types pool (8s).
-pub fn sym_tname(ck: &mut Checker, sym: ast.Sym) Abort!Text { ck.ts.name(ck.ast.names.get(sym)) }
-
-/// A text of the types pool copied to the diagnostics pool (8s).
-pub fn ttext_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ts.text(t)) }
+pub const WIDER_UNSIGNED: [4]TypeId = [types.U16, types.U32, types.U64, types.U128]
+pub const WIDER_SIGNED: [4]TypeId = [types.I16, types.I32, types.I64, types.I128]
 
 /// TEMP(8s): the sema fields of function `sym`.
 /// The fields both records have (`is_template`, `template`, `precheck`,
@@ -1893,334 +1550,12 @@ pub fn squeezed_source(ck: &mut Checker, file: u32, start: u32, end: u32) Abort!
 
 fn is_space(c: u8) bool { c == 32 or c == 9 or c == 13 or c == 11 or c == 12 }
 
-/// Appends the decimal `n`.
-pub fn say_u64(ck: &mut Checker, n: u64) Abort!void {
-    var tmp: [_]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    var i: usize = 20
-    var x = n
-    while true {
-        if i == 0 { break }
-        i -= 1
-        tmp[i] = 48 +% (x % 10).truncate(u8)
-        x = x / 10
-        if x == 0 { break }
-    }
-    for j in i..20 {
-        ck.reports.buf.push(tmp[j])?
-    }
-    Ok()
-}
-
-/// TEMP(8h): the `SpanId` of `sp` in the span table.
-pub fn span_id(ck: &mut Checker, sp: Span) Abort!SpanId { Ok(ck.span_table.push(sp)?) }
-
-/// TEMP(8h): the span of a `SpanId` (None: unknown).
-pub fn span_of(ck: &Checker, id: ?SpanId) ?Span {
-    let i = id ?? return None
-    match ck.span_table.get(i) {
-        Some(s) => Some(*s),
-        None => None,
-    }
-}
-
-/// `resolve.package_label(m)`.
-pub fn package_label(ck: &mut Checker, m: ModId) Abort!Text {
-    resolve.package_label(&ck.res, &mut ck.ds, m)
-}
-
-/// `types.send_sync_problem` into the message buffer: true when `t` has
-/// a problem (its text is then `take`n by the caller).
-pub fn send_sync_problem_buf(
-    ck: &mut Checker,
-    t: TypeId,
-    sync: bool,
-    taint: &mut types.Taint,
-) Abort!bool {
-    let q = if sync { types.Query.Sync } else { types.Query.Send }
-    types.send_sync_problem(&mut ck.ts, t, q, &mut ck.reports.buf, taint, false)
-}
-
-/// Appends `path:line:col` of `sp`.
-pub fn say_place(ck: &mut Checker, sp: Span) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ds.file_path(sp.file))?
-    let line = ck.ds.line(&sp)
-    let col = ck.ds.col(&sp)
-    ck.reports.buf.push(58)?
-    say_u64(ck, line as u64)?
-    ck.reports.buf.push(58)?
-    say_u64(ck, col as u64)
-}
-
-/// Appends the types-pool text `t`.
-pub fn say_ts_text(ck: &mut Checker, t: Text) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ts.text(t))
-}
-
-/// Empties the message buffer.
-pub fn clear_buf(ck: &mut Checker) void { ck.reports.buf.clear() }
-
-/// Appends the AST name `sym`.
-pub fn say_sym(ck: &mut Checker, sym: ast.Sym) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ast.names.get(sym))
-}
-
-/// Appends the AST text `t` (an identifier's or literal's bytes).
-pub fn say_ast_bytes(ck: &mut Checker, t: Text) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ast.bytes(t))
-}
-
-/// Appends the diagnostics-pool text `t`.
-pub fn say_text(ck: &mut Checker, t: Text) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ds.get_text(t))
-}
-
-/// Appends `resolve.symbol_origin(s)`.
-pub fn say_origin(ck: &mut Checker, s: SymId) Abort!void {
-    resolve.symbol_origin(&ck.res, &ck.ds, s, &mut ck.reports.buf)
-}
-
-/// Appends `resolve.star_source(m, s)`.
-pub fn say_star_source(ck: &mut Checker, m: ModId, s: SymId) Abort!void {
-    resolve.star_source(&ck.res, &ck.ast, &ck.ds, m, s, &mut ck.reports.buf)
-}
-
-/// Appends the big integer `v` in decimal.
-pub fn say_int(ck: &mut Checker, v: Int) Abort!void {
-    oom(ck.ct.values.ints.write_dec(&mut ck.reports.buf, v))
-}
-
-/// The integer literal in the message buffer (`bigint.parse_literal`);
-/// the buffer is emptied.
-pub fn parse_buf_int(ck: &mut Checker) Abort!?Int {
-    let Ok(r) = ck.ct.values.ints.parse_literal(&ck.reports.buf) else {
-        return Err(Abort.Internal)
-    }
-    ck.reports.buf.clear()
-    Ok(r)
-}
-
-/// The message built so far as a diagnostics text; the buffer is emptied.
-pub fn take(ck: &mut Checker) Abort!Text {
-    let t = ck.ds.text(&ck.reports.buf)?
-    ck.reports.buf.clear()
-    Ok(t)
-}
-
-/// A text of the diagnostics pool for `s`.
-pub fn txt(ck: &mut Checker, s: []u8) Abort!Text { ck.ds.text(s) }
-
-/// charmi0's `error(code, msg, span, label=, help=, secondary=, notes=)`.
-pub fn error_full(
-    ck: &mut Checker,
-    code: []u8,
-    message: Text,
-    sp: ?Span,
-    label: Text,
-    secondary: []Label,
-    notes: []Text,
-    help: ?Text,
-) Abort!void {
-    _ = error_id(ck, code, message, sp, label, secondary, notes, help)?
-    Ok()
-}
-
-/// `error_full`; the new diagnostic's id.
-pub fn error_id(
-    ck: &mut Checker,
-    code: []u8,
-    message: Text,
-    sp: ?Span,
-    label: Text,
-    secondary: []Label,
-    notes: []Text,
-    help: ?Text,
-) Abort!u32 {
-    var h = help
-    if sp is Some(at) and hidden_member_help(ck, at)? is Some(t) { h = Some(t) }  // the cause, D-3260
-    ck.ds.error_full(code, message, sp, label, secondary, notes, h)
-}
-
-/// `error_at` with a help, giving the diagnostic the `tag` (`diagnostics.TAG_*`) a later pass looks for.
-pub fn error_tagged(
-    ck: &mut Checker,
-    code: []u8,
-    message: Text,
-    sp: Span,
-    label: Text,
-    help: Text,
-    tag: u8,
-) Abort!void {
-    let id = error_id(ck, code, message, Some(sp), label, &[], &[], Some(help))?
-    ck.ds.set_tag(id, tag)
-    Ok()
-}
-
-/// An operator error is reported at the operator, not at its operands: when operand `a` or `b` was the hiding use
-/// (`reflect_check.note_hidden_member`), an error at `op` gets its help (`T.size * 2`, D-3260).
-pub fn hidden_member_operands(ck: &mut Checker, a: Span, b: Span, op: Span) void {
-    if ck.v.hidden_member.is_some() and
-        (ck.v.hidden_member_at.same(&a) or ck.v.hidden_member_at.same(&b)) {
-        ck.v.hidden_member_op = Some(op)
-    }
-}
-
 /// The reflection members `std.meta` also reads with a function no associated item hides (D-1752, D-3260), and
 /// the module that declares each.
-const META_READERS: [_][]u8 = ["name", "send", "sync", "size", "align"]
-const META_READER_MODULES: [_][]u8 = ["text", "meta", "meta", "meta", "meta"]
-
-/// The help of an error at `sp` whose value is an associated item hiding a reflection member
-/// (`reflect_check.note_hidden_member`), as `Link.send` is the method `send` and not the `bool` member (D-3260):
-/// what was hidden and how to read it.
-fn hidden_member_help(ck: &mut Checker, sp: Span) Abort!?Text {
-    let k = ck.v.hidden_member ?? return Ok(None)
-    let at_op = if ck.v.hidden_member_op is Some(op) { op.same(&sp) } else { false }
-    if not ck.v.hidden_member_at.same(&sp) and not at_op { return Ok(None) }
-    ck.v.hidden_member = None
-    let use_sp = ck.v.hidden_member_at
-    let m = *(reflect.MEMBERS.get(k) ?? return Ok(None))
-    let mty = *(reflect.MEMBER_TYPES.get(k) ?? return Ok(None))
-    say(ck, "`")?
-    say_source(ck, use_sp)?
-    say(
-        ck,
-        if ck.v.hidden_member_is_fn {
-            "` is the method `"
-        } else {
-            "` is the associated constant `"
-        },
-    )?
-    say(ck, m)?
-    say(ck, "` of `")?
-    say_ty(ck, ck.v.hidden_member_ty)?
-    say(ck, "`, which hides the reflection member `")?
-    say(ck, m)?
-    say(ck, "` (`")?
-    say(ck, mty)?
-    say(ck, "`): ")?
-    var r: usize = 0
-    while r < META_READERS.len and META_READERS[r] != m { r +%= 1 }
-    if META_READER_MODULES.get(r) is Some(module) {
-        let base = Span {
-            file: use_sp.file,
-            start: use_sp.start,
-            end: ck.v.hidden_member_base_end,
-            expansion: use_sp.expansion,
-        }
-        say(ck, "read it with `")?
-        say(ck, *module)?
-        say(ck, ".")?
-        say(ck, m)?
-        say(ck, "(")?
-        say_source(ck, base)?
-        say(ck, ")` (`import std.meta")?
-        if *module == "text" { say(ck, ".text")? }
-        say(ck, "`), or rename the ")?
-    } else {
-        say(ck, "rename the ")?
-    }
-    say(ck, if ck.v.hidden_member_is_fn { "method" } else { "constant" })?
-    say(ck, " (decisions D-154, D-3260)")?
-    Ok(Some(take(ck)?))
-}
-
-/// `error_full` at a span that is always there (most checks have one).
-pub fn error_at(
-    ck: &mut Checker,
-    code: []u8,
-    message: Text,
-    sp: Span,
-    label: Text,
-    secondary: []Label,
-    notes: []Text,
-    help: ?Text,
-) Abort!void {
-    error_full(ck, code, message, Some(sp), label, secondary, notes, help)
-}
-
-/// Drops the message buffer's bytes from `n` on.
-pub fn buf_truncate(ck: &mut Checker, n: usize) void { ck.reports.buf.truncate(n) }
-
-/// Empties the message buffer.
-pub fn buf_clear(ck: &mut Checker) void { ck.reports.buf.clear() }
-
-/// The message buffer's bytes [0, mid) equal [mid, len).
-pub fn buf_halves_equal(ck: &mut Checker, mid: usize) bool {
-    let s = ck.reports.buf.as_slice()
-    if s.len < mid or s.len - mid != mid { return false }
-    let a = s.slice(0, mid) ?? return false
-    let b = s.slice(mid, s.len) ?? return false
-    a == b
-}
-
-/// An error without secondary labels or notes (the full form is
-/// `ck.ds.error_full`).
-pub fn error(ds: &mut Diagnostics, code: []u8, message: Text, sp: ?Span, label: Text) Abort!void {
-    _ = ds.error(code, message, sp, label)?
-    Ok()
-}
-
-/// `report_once` with secondary labels and a help (charmi0's keywords).
-pub fn report_once_full(
-    ck: &mut Checker,
-    code: []u8,
-    message: Text,
-    sp: Span,
-    label: Text,
-    secondary: []Label,
-    help: ?Text,
-) Abort!bool {
-    if not once_key(ck, code, sp)? { return Ok(false) }
-    error_full(ck, code, message, Some(sp), label, secondary, &[], help)?
-    Ok(true)
-}
+pub const META_READERS: [_][]u8 = ["name", "send", "sync", "size", "align"]
+pub const META_READER_MODULES: [_][]u8 = ["text", "meta", "meta", "meta", "meta"]
 
 // True the first time (code, place, prechecking) is seen.
-pub fn once_key(ck: &mut Checker, code: []u8, sp: Span) Abort!bool {
-    let key = OnceKey {
-        code: code4(code),
-        file: sp.file,
-        start: sp.start,
-        end: sp.end,
-        prechecking: ck.v.prechecking > 0,
-    }
-    for k in ck.reports.once.as_slice() {
-        if mem.eql(&k.code, &key.code) and
-            k.file == key.file and
-            k.start == key.start and
-            k.end == key.end and
-            k.prechecking == key.prechecking {
-            return Ok(false)
-        }
-    }
-    ck.reports.once.push(key)?
-    Ok(true)
-}
-
-/// `error` once per (code, place, prechecking): lookups repeated on one
-/// expression report once.
-pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label: Text) Abort!bool {
-    let key = OnceKey {
-        code: code4(code),
-        file: sp.file,
-        start: sp.start,
-        end: sp.end,
-        prechecking: ck.v.prechecking > 0,
-    }
-    for k in ck.reports.once.as_slice() {
-        if mem.eql(&k.code, &key.code) and
-            k.file == key.file and
-            k.start == key.start and
-            k.end == key.end and
-            k.prechecking == key.prechecking {
-            return Ok(false)
-        }
-    }
-    ck.reports.once.push(key)?
-    error(&mut ck.ds, code, message, Some(sp), label)?
-    Ok(true)
-}
-
 /// How deep the checker's recursions over a body's tree (`check_expr`, `check_if`, `check_alt`,
 /// `check_match_in`, `coerce`, `quote_repeat_in`) may nest together, which is their
 /// `@recursive(max_depth)` (D-3294).  Parsed code nests at most `parser.MAX_NESTING` = 256 levels,
@@ -2228,118 +1563,8 @@ pub fn report_once(ck: &mut Checker, code: []u8, message: Text, sp: Span, label:
 /// is what bounds them.  Past it the code is I0102 (`enter_nesting`).
 pub const NESTING_LIMIT: u32 = 1024
 
-/// Enters one activation of a tree recursion at `at` (`NESTING_LIMIT`; I0102 past it, which stops the
-/// check); the caller defers `leave_nesting`.
-pub fn enter_nesting(ck: &mut Checker, at: Span) Abort!void {
-    if ck.v.nesting >= NESTING_LIMIT {
-        let msg = txt(
-            ck,
-            "this code nests too deeply for charmc: more than 1024 levels of the checker",
-        )?
-        let label = txt(ck, "implementation limit")?
-        let help = txt(
-            ck,
-            "macro expansions that nest inside each other add up; build the code flatter (a loop, a helper function, a `match`) (decisions D-3294)",
-        )?
-        error_full(ck, "I0102", msg, Some(at), label, &[], &[], Some(help))?
-        return Err(Abort.CompileError)
-    }
-    ck.v.nesting +%= 1
-    Ok()
-}
-
-pub fn leave_nesting(ck: &mut Checker) void { ck.v.nesting -%= 1 }
-
-/// Makes `ms` the current module (`ids.NONE` keeps it); returns the
-/// previous one for `leave`.
-pub fn enter(ck: &mut Checker, ms: ?ModId) ModId {
-    let prev = ck.v.scope
-    if ms is Some(m) {
-        ck.v.scope = m
-        ck.v.module = m
-    }
-    prev
-}
-
-/// `borrow_free_comptime(h)` over the checker's arenas (D-253).
-pub fn borrow_free_comptime(ck: &mut Checker, h: hir.ExprId) Abort!bool {
-    comptime_check.borrow_free_comptime(&mut ck.ts, &ck.hir, h)
-}
-
-/// `borrow_free_fn(hfn)` over the checker's arenas (D-253).
-pub fn borrow_free_fn(ck: &mut Checker, f: &hir.HFunction) Abort!bool {
-    comptime_check.borrow_free_fn(&mut ck.ts, &ck.hir, f)
-}
-
-/// `Checker.leave`.
-pub fn leave(ck: &mut Checker, prev: ModId) void {
-    ck.v.scope = prev
-    ck.v.module = prev
-}
-
-/// Appends `T.variant_name(t, k)` (8j).
-pub fn say_variant_name(ck: &mut Checker, t: TypeId, k: u32) Abort!void {
-    ck.reports.buf.extend_from_slice(types.variant_name(&ck.ts, t, k))
-}
-
-/// Appends a nominal type's `name` (8j).
-pub fn say_nominal(ck: &mut Checker, t: TypeId) Abort!void {
-    ck.reports.buf.extend_from_slice(ck.ts.nominal_name(t))
-}
-
-/// `info.add_source("name", None, name, span)` of the inferred error set
-/// `t`: `error.Name` at `sp`.
-pub fn add_name_source(ck: &mut Checker, t: TypeId, name: Text, sp: Span) Abort!void {
-    let sid = span_id(ck, sp)?
-    ck.ts.add_source(t, types.SourceKind.Name, None, ck.ds.get_text(name), Some(sid))
-}
-
 // TEMP(8k): 8k's pattern matrices over the checker's arenas (the type and
 // HIR arenas are fields of the linear `Checker`, borrowed together here).
-
-pub fn k8_unreachable_alternatives(
-    ck: &mut Checker,
-    alts: []?hir.PatId,
-    ty: TypeId,
-    out: &mut List(u32),
-) Abort!void {
-    patterns.unreachable_alternatives(&mut ck.ts, &ck.hir, alts, ty, out, ck.alloc)
-}
-
-pub fn k8_missing_pattern(
-    ck: &mut Checker,
-    alts: []?hir.PatId,
-    ty: TypeId,
-    out: &mut List(u8),
-) Abort!bool {
-    patterns.missing_pattern(&mut ck.ts, &ck.hir, alts, ty, out, ck.alloc)
-}
-
-/// TEMP(8k): the identifier `s` as a diagnostics text.
-pub fn k8_sym_text(ck: &mut Checker, s: ast.Sym) Abort!Text { ck.ds.text(ck.ast.name(s)) }
-
-/// TEMP(8k): appends `variant_display(et, k)` (8j's): `Type.Name` for a
-/// user enum, the bare name for a built-in one.
-pub fn k8_say_variant_display(ck: &mut Checker, et: TypeId, k: u32) Abort!void {
-    let user = match ck.ts.enum_of(et) {
-        Some(e) => match e.builtin {
-            types.Builtin.NoBuiltin => true,
-            _ => false,
-        },
-        None => false,
-    }
-    if user {
-        ck.reports.buf.extend_from_slice(ck.ts.nominal_name(et))?
-        ck.reports.buf.extend_from_slice(".")?
-    }
-    ck.reports.buf.extend_from_slice(types.variant_name(&ck.ts, et, k))
-}
-/// Appends a text of the AST's pool (a string literal's bytes) to the
-/// diagnostics pool (8i).
-pub fn push_ast_text(ck: &mut Checker, t: Text) Abort!void { ck.ds.push(ck.ast.bytes(t)) }
-
-/// A text of the AST's pool copied to the diagnostics pool (8i).
-pub fn ast_text_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ast.bytes(t)) }
 
 fn reflect_dynamic_in(
     ck: &mut Checker,
@@ -2377,382 +1602,8 @@ fn reflect_dynamic_in(
 // definition checks (charmi0's `R.LocalScope` holding constants), until 8g's
 // scopes hold constants: parents, and every binding in creation order.
 
-/// One binding of an 8q scope (`runtime`: a run-time local of comptime code,
-/// charmi0's `ConstValue("runtime", ty)` with `decl_span`).
-pub const EnvEntry = struct {
-    pub scope: ScopeId,
-    pub name: Text,
-    pub hygiene: i64,
-    pub cv: ConstValue,
-    pub runtime: bool,
-    pub span: Span,
-}
-
-/// A new 8q scope under `parent` (None: a root); its id.
-pub fn env_new(ck: &mut Checker, parent: ?ScopeId) Abort!ScopeId {
-    ck.scopes.env_parents.push(parent)
-}
-
-/// Binds an entry in an 8q scope.
-pub fn env_define(ck: &mut Checker, e: EnvEntry) Abort!void {
-    env_push(ck, e)
-}
-
-/// The `env_index` key of an entry: FNV-1a over `name`, `scope` and
-/// `hygiene` (collisions only cost a step of `env_find`'s walk).
-fn env_key(scope: ScopeId, hygiene: i64, name: []u8) u64 {
-    var h: u64 = 14695981039346656037
-    for b in name {
-        h = (h ^ (b as u64)) *% 1099511628211
-    }
-    h = (h ^ (scope as u64)) *% 1099511628211
-    (h ^ hygiene.truncate(u64)) *% 1099511628211
-}
-
-/// Appends `e` to `env_entries` and indexes it (the only way entries are
-/// added, D-1870).
-fn env_push(ck: &mut Checker, e: EnvEntry) Abort!void {
-    let i = u32.try_from(ck.scopes.env_entries.len())?
-    let k = env_key(e.scope, e.hygiene, ck.ds.get_text(e.name))
-    let prev = match ck.scopes.env_index.get(&k) {
-        Some(p) => *p,
-        None => ids.NONE,
-    }
-    ck.scopes.env_entries.push(e)?
-    ck.scopes.env_prev.push(prev)?
-    match ck.scopes.env_index.insert(k, i) {
-        Ok(_) => Ok(),
-        Err(_) => Err(Abort.OutOfMemory),
-    }
-}
-
-/// The last `env_entries` index binding `name` in `scope` with hygiene
-/// `hygiene` (what a scan from the end comparing scope, hygiene and name
-/// text finds first), through `env_index`.
-pub fn env_find(ck: &Checker, scope: ScopeId, hygiene: i64, name: []u8) ?usize {
-    var i = *(ck.scopes.env_index.get(&env_key(scope, hygiene, name)) ?? return None)
-    while i != ids.NONE {
-        let e = ck.scopes.env_entries.get(i as usize) ?? return None
-        if e.scope == scope and e.hygiene == hygiene and ck.ds.get_text(e.name) == name {
-            return Some(i as usize)
-        }
-        i = *(ck.scopes.env_prev.get(i as usize) ?? return None)
-    }
-    None
-}
-
-/// Appends `b` to `inst_binds` and links it into `bind_ends` / `bind_next`
-/// (the only way binds are added, D-1871).
-pub fn inst_bind_push(ck: &mut Checker, b: InstBind) Abort!void {
-    let i = u32.try_from(ck.insts.inst_binds.len())?
-    let ends = match ck.insts.bind_ends.get(&b.sym) {
-        Some(e) => *e,
-        None => ((i as u64) << 32) | (ids.NONE as u64),
-    }
-    let last = ends.truncate(u32)
-    if last != ids.NONE {
-        let nx = ck.insts.bind_next.get_mut(last as usize)?
-        *nx = i
-    }
-    ck.insts.inst_binds.push(b)?
-    ck.insts.bind_next.push(ids.NONE)?
-    match ck.insts.bind_ends.insert(b.sym, ((ends >> 32) << 32) | (i as u64)) {
-        Ok(_) => Ok(),
-        Err(_) => Err(Abort.OutOfMemory),
-    }
-}
-
-/// The first `inst_binds` row of instance `sym` (`ids.NONE`: none); the
-/// rest follow through `inst_bind_next`, in push order.
-pub fn inst_bind_first(ck: &Checker, sym: SymId) u32 {
-    match ck.insts.bind_ends.get(&sym) {
-        Some(e) => (*e >> 32).truncate(u32),
-        None => ids.NONE,
-    }
-}
-
-/// The `inst_binds` row after row `i` of the same instance (`ids.NONE`: none).
-pub fn inst_bind_next(ck: &Checker, i: u32) u32 {
-    *(ck.insts.bind_next.get(i as usize) ?? return ids.NONE)
-}
-
-/// Appends `e` to `struct_assoc_order` and links it into `assoc_ends` /
-/// `assoc_next` (the only way entries are added, D-1871).
-pub fn assoc_push(ck: &mut Checker, e: AssocEntry) Abort!void {
-    let i = u32.try_from(ck.syms.struct_assoc_order.len())?
-    let ends = match ck.syms.assoc_ends.get(&e.owner) {
-        Some(x) => *x,
-        None => ((i as u64) << 32) | (ids.NONE as u64),
-    }
-    let last = ends.truncate(u32)
-    if last != ids.NONE {
-        let nx = ck.syms.assoc_next.get_mut(last as usize)?
-        *nx = i
-    }
-    ck.syms.struct_assoc_order().push(e)?
-    ck.syms.assoc_next.push(ids.NONE)?
-    match ck.syms.assoc_ends.insert(e.owner, ((ends >> 32) << 32) | (i as u64)) {
-        Ok(_) => Ok(),
-        Err(_) => Err(Abort.OutOfMemory),
-    }
-}
-
-/// The first `struct_assoc_order` entry of `owner` (`ids.NONE`: none); the
-/// rest follow through `assoc_next`, in declaration order.
-pub fn assoc_first(ck: &Checker, owner: TypeId) u32 {
-    match ck.syms.assoc_ends.get(&owner) {
-        Some(e) => (*e >> 32).truncate(u32),
-        None => ids.NONE,
-    }
-}
-
-/// The `struct_assoc_order` entry after entry `i` of the same owner
-/// (`ids.NONE`: none).
-pub fn assoc_next(ck: &Checker, i: u32) u32 {
-    *(ck.syms.assoc_next.get(i as usize) ?? return ids.NONE)
-}
-
 /// The `scope_locals` name id of a hygienic name: `HKEY_BIT | index`.
 pub const HKEY_BIT: u32 = 2147483648
-
-/// The `scope_locals` name id of `sym` in hygiene context 0 (its interned index).
-pub fn plain_key(sym: Sym) NameId { NameId.from(sym.i) }
-
-/// The `scope_locals` key of name id `name` in scope `sc`.
-pub fn scope_key(sc: ScopeId, name: NameId) u64 { ((sc as u64) << 32) | (name.raw() as u64) }
-
-/// The local that scope `sc` binds `name` to (`None` when `name` names no
-/// hygienic local at all: `hkey_find`'s answer).
-pub fn scope_local(ck: &Checker, sc: ScopeId, name: ?NameId) ?hir.LocalId {
-    ck.scopes.scope_locals.get(&scope_key(sc, name?))
-}
-
-/// `resolve.hkey(name, hyg)` as a `scope_locals` name id (made on first use).
-pub fn hkey(ck: &mut Checker, sym: Sym, hyg: u32) Abort!NameId {
-    if hyg == 0 { return Ok(plain_key(sym)) }
-    let k = ((sym.i as u64) << 32) | (hyg as u64)
-    if ck.scopes.hkey_index.get(&k) is Some(i) {
-        return Ok(NameId.from(HKEY_BIT | i))
-    }
-    let i = u32.try_from(ck.scopes.hkey_syms.len())?
-    ck.scopes.hkey_syms.push(k)?
-    match ck.scopes.hkey_index.insert(k, i) {
-        Ok(_) => Ok(NameId.from(HKEY_BIT | i)),
-        Err(_) => Err(Abort.OutOfMemory),
-    }
-}
-
-/// `hkey` for a lookup: None when no local of that hygienic name exists.
-pub fn hkey_find(ck: &Checker, sym: Sym, hyg: u32) ?NameId {
-    if hyg == 0 { return Some(plain_key(sym)) }
-    let k = ((sym.i as u64) << 32) | (hyg as u64)
-    match ck.scopes.hkey_index.get(&k) {
-        Some(i) => Some(NameId.from(HKEY_BIT | i)),
-        None => None,
-    }
-}
-
-/// The name (`Sym`) of a `scope_locals` name id.
-pub fn hkey_sym(ck: &Checker, h: NameId) Sym {
-    let raw = h.raw()
-    if raw & HKEY_BIT == 0 { return Sym { i: raw } }
-    match ck.scopes.hkey_syms.get((raw & (HKEY_BIT -% 1)) as usize) {
-        Some(k) => Sym { i: (*k >> 32).truncate(u32) },
-        None => Sym { i: raw },
-    }
-}
-
-/// `env_define` of a comptime parameter (`cv.is_param = True`).
-pub fn env_define_param(ck: &mut Checker, e: EnvEntry) Abort!void {
-    let i = ck.scopes.env_entries.len() as u64
-    env_push(ck, e)?
-    match ck.scopes.env_params.insert(i) {
-        Ok(_) => Ok(),
-        Err(_) => Err(Abort.OutOfMemory),
-    }
-}
-
-/// One comptime parameter of template `sym`: a `type` (constrained by
-/// `constraint`, `ids.NONE`: none) or a value.
-pub const CParamRec = struct {
-    pub sym: SymId,
-    pub name: Text,
-    pub is_type: bool,
-    pub constraint: ?TypeId,
-}
-
-/// A closure capture as the closure body sees it (D-091).  `mode`: 0
-/// "move", 1 "ref", 2 "mut"; `index`: the closure struct's field; `ty`:
-/// the field type; `self_local`: the receiver (`ids.NONE`: None); `local`:
-/// the local a linear closure's prologue binds it to (`ids.NONE`: None);
-/// `decl_span.file == ids.NONE`: no declaration span.
-pub const CapRec = struct {
-    pub name: Text,
-    pub mode: u8,
-    pub index: u32,
-    pub ty: TypeId,
-    pub self_local: ?hir.LocalId,
-    pub local: ?hir.LocalId,
-    pub decl_span: Span,
-}
-
-/// An enclosing local a closure body names without capturing it.
-pub const UncapRec = struct {
-    pub name: Text,
-    pub decl_span: Span,
-}
-
-/// A scope entry that is a `CaptureEntry` (`capture`) or an `Uncaptured`:
-/// (scope, AST name id, hygiene) -> its record.
-pub const ScopeSpecial = struct {
-    pub scope: ScopeId,
-    pub name: Sym,
-    pub hygiene: u32,
-    pub capture: bool,
-    pub idx: u32,
-}
-
-/// Defines a capture / uncaptured entry in `scope`.
-pub fn define_special(
-    ck: &mut Checker,
-    scope: ScopeId,
-    name: Sym,
-    hygiene: u32,
-    capture: bool,
-    idx: u32,
-) Abort!void {
-    Ok(ck.scopes.scope_specials.push(ScopeSpecial {
-            scope: scope,
-            name: name,
-            hygiene: hygiene,
-            capture: capture,
-            idx: idx
-        })?)
-}
-
-/// The capture / uncaptured entry `name` of `scope` itself, if any.
-pub fn scope_special(ck: &Checker, scope: ScopeId, name: Sym, hygiene: u32) ?ScopeSpecial {
-    var i = ck.scopes.scope_specials.len()
-    while i > 0 {
-        i -%= 1
-        let s = *(ck.scopes.scope_specials.get(i) ?? break)
-        if s.scope == scope and s.name.eq(name) and s.hygiene == hygiene { return Some(s) }
-    }
-    None
-}
-
-/// `cv.constraint` of a `type` binding (charmi0's `R.ConstValue`).
-pub const EnvConstraint = struct {
-    pub scope: ScopeId,
-    pub name: Text,
-    pub constraint: TypeId,
-}
-
-/// Records that binding `name` of scope `scope` is constrained by `c`.
-pub fn env_constrain(ck: &mut Checker, scope: ScopeId, name: Text, c: ?TypeId) Abort!void {
-    let ct = c ?? return Ok()
-    ck.scopes.env_constraints.push(EnvConstraint { scope: scope, name: name, constraint: ct })
-}
-
-/// The constraint of binding `name` of scope `scope` (None: unconstrained).
-pub fn env_constraint_of(ck: &Checker, scope: ScopeId, name: Text) ?TypeId {
-    for c in ck.scopes.env_constraints.as_slice() {
-        if c.scope == scope and ck.ds.get_text(c.name) == ck.ds.get_text(name) {
-            return Some(c.constraint)
-        }
-    }
-    None
-}
-
-/// The parent of 8q scope `s` (None: a root, or not an 8q scope).
-pub fn env_parent(ck: &Checker, s: ScopeId) ?ScopeId {
-    match ck.scopes.env_parents.get(s) {
-        Some(p) => *p,
-        None => None,
-    }
-}
-
-/// The scopes from one scope up to its root, innermost first (`ScopeChain.next`).  Bounded by the
-/// arena's size, so a parent cycle cannot loop.
-pub const ScopeChain = struct {
-    cur: ?ScopeId,
-    left: usize,
-
-    pub fn next(self: &mut Self, ck: &Checker) ?ScopeId {
-        let sc = self.cur ?? return None
-        if self.left == 0 { return None }
-        self.left -%= 1
-        self.cur = env_parent(ck, sc)
-        Some(sc)
-    }
-}
-
-/// The chain from `from` (None: empty) to its root: `var chain = scope_chain(ck, s)`, then
-/// `while chain.next(ck) is Some(sc) { ... }`.
-pub fn scope_chain(ck: &Checker, from: ?ScopeId) ScopeChain {
-    ScopeChain { cur: from, left: ck.scopes.env_parents.len() +% 1 }
-}
-
-/// `comptime.to_hir(v, ty, span, consts_static)` over the checker's values.
-pub fn ct_to_hir(
-    ck: &mut Checker,
-    v: Value,
-    ty: TypeId,
-    span: Span,
-    consts_static: bool,
-) Abort!ExprId {
-    var hx = sema.ct.freeze.Hx {
-        vs: &mut ck.ct.values,
-        ts: &mut ck.ts,
-        ds: &mut ck.ds,
-        og: &ck.ct.origins,
-        h: &mut ck.hir
-    }
-    sema.ct.freeze.to_hir(&mut hx, v, ty, span, consts_static)
-}
-
-/// `CT.type_key(t, self.type_keys)` appended to `out` (8q).
-pub fn type_key_into(ck: &mut Checker, out: &mut List(u8), t: TypeId) Abort!void {
-    sema.ct.type_keys.type_key(out, &ck.ts, t, &mut ck.ct.tkeys)
-}
-
-/// Swaps the evaluation's arenas with the checker's (`Host` calls and
-/// `sema.fnbody.run_comptime`; D-1260): twice restores both.
-pub fn lend_parts(
-    ck: &mut Checker,
-    h: &mut Hir,
-    ts: &mut Types,
-    ds: &mut Diagnostics,
-    code: &mut macros.Code,
-    tk: &mut lexer.TokenArena,
-    ar: &mut Ast,
-    vals: &mut Values,
-) void {
-    mem.swap(&mut ck.hir, h)
-    mem.swap(&mut ck.ts, ts)
-    mem.swap(&mut ck.ds, ds)
-    mem.swap(&mut ck.ct.code, code)
-    mem.swap(&mut ck.tk, tk)
-    mem.swap(&mut ck.ast, ar)
-    mem.swap(&mut ck.ct.values, vals)
-}
-
-/// `CT.VSlice(CT.static_object([n]elem, VAgg(values)), (), 0, n)` in the
-/// checker's comptime values.
-pub fn static_slice(ck: &mut Checker, elem: TypeId, values: []Value) Abort!Value {
-    sema.ct.memory.static_slice(&mut ck.ds, &mut ck.ct.values, &mut ck.ts, elem, values)
-}
-
-/// `CT.static_object(ty, v)` in the checker's comptime values.
-pub fn static_object(ck: &mut Checker, ty: TypeId, v: Value) Abort!ObjId {
-    sema.ct.memory.static_object(&mut ck.ds, &mut ck.ct.values, ty, v)
-}
-
-/// `CT.const_object(ty, v)` in the checker's comptime values: a constant's
-/// one static object (D-3095).
-pub fn const_object(ck: &mut Checker, ty: TypeId, v: Value) Abort!ObjId {
-    sema.ct.memory.const_object(&mut ck.ds, &mut ck.ct.values, ty, v)
-}
 
 // ---- merged from sema.stub (8zb) ----
 
@@ -2762,12 +1613,3 @@ pub fn const_object(ck: &mut Checker, ty: TypeId, v: Value) Abort!ObjId {
 // `not_ported(ck, "sema.Checker.declare_fn")` names the charmi0 function
 // that would run next; it reports I0002 once per compile and returns
 // `Abort.CompileError`: nothing in sema recovers after it.
-
-/// I0002 for `qualname` (once), then `Err(Abort.CompileError)`.
-pub fn not_ported(ck: &mut Checker, qualname: []u8) Abort!void {
-    if not ck.v.stubbed {
-        ck.v.stubbed = true
-        driver.not_ported(&mut ck.ds, qualname)?
-    }
-    Err(Abort.CompileError)
-}

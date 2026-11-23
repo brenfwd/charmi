@@ -1,0 +1,393 @@
+import diagnostics.Abort
+import sema.types.AST_FIRST
+import sema.types.AST_KIND_NAMES
+import sema.types.BOOL
+import sema.types.Bound
+import sema.types.Builtin
+import sema.types.ClosureInfo
+import sema.types.INT_BITS
+import sema.types.INT_NAMES
+import sema.types.PRIMITIVE_NAMES
+import sema.types.SOME_VARIANT
+import sema.types.TEXT_VIEW_BYTES
+import sema.types.TOKENS
+import sema.types.Ty
+// types_preds: part of the former types split (see docs/checklists/w23-r-split-2.md).
+import sema.types.Types
+import sema.types.U8
+import sema.types.k
+import sema.types_names.put
+import sema.types_names.put_u64
+import sema.types_names.write_type
+import sema.types_variants.variant_payload
+import std.collections.List
+import support.ids.TypeId
+
+/// types.Type.is_integer
+pub fn is_integer(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Int(_)
+}
+
+pub fn is_comptime_only(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.ComptimeInt => true,
+        Ty.ComptimeFloat => true,
+        Ty.TypeT => true,
+        Ty.Meta(_) => true,
+        Ty.Ast(_) => true,
+        _ => false,
+    }
+}
+
+/// The bits and signedness of integer type `t` (None: not an integer).
+pub fn int_info(ts: &Types, t: TypeId) ?(u32, bool) {
+    match k(ts, t) {
+        Ty.Int(i) => {
+            if i >= 12 { return None }
+            Some((INT_BITS[i as usize], i < 5 or i == 10))
+        },
+        _ => None,
+    }
+}
+
+/// The integer type of an integer or `Range` type.
+pub fn int_base(ts: &Types, t: TypeId) ?TypeId {
+    match k(ts, t) {
+        Ty.Int(_) => Some(t),
+        Ty.Range(r) => Some(r.base),
+        _ => None,
+    }
+}
+
+/// The smallest value of integer type `t` (`IntType.min`).
+pub fn int_min(ts: &Types, t: TypeId) Bound {
+    match int_info(ts, t) {
+        Some((bits, true)) => Bound { neg: true, mag: (1 as u128).shl_wrapping(bits -% 1) },
+        _ => Bound { neg: false, mag: 0 },
+    }
+}
+
+/// The largest value of integer type `t` (`IntType.max`).
+pub fn int_max(ts: &Types, t: TypeId) Bound {
+    match int_info(ts, t) {
+        Some((bits, signed)) => {
+            let w = if signed { bits -% 1 } else { bits }
+            let all: u128 = 340282366920938463463374607431768211455
+            let mag = if w >= 128 { all } else { (1 as u128).shl_wrapping(w) -% 1 }
+            Bound { neg: false, mag: mag }
+        },
+        None => Bound { neg: false, mag: 0 },
+    }
+}
+
+/// `a == b` for bounds (-0 is 0).
+pub fn bound_eq(a: Bound, b: Bound) bool {
+    if a.mag == 0 and b.mag == 0 { return true }
+    a.neg == b.neg and a.mag == b.mag
+}
+
+/// `a <= b` for bounds.
+pub fn bound_le(a: Bound, b: Bound) bool {
+    if bound_eq(a, b) { return true }
+    if a.neg and not b.neg { return true }
+    if not a.neg and b.neg { return false }
+    if a.neg { a.mag > b.mag } else { a.mag < b.mag }
+}
+
+/// `value` is a value of integer type `t`.
+pub fn int_contains(ts: &Types, t: TypeId, value: Bound) bool {
+    bound_le(int_min(ts, t), value) and bound_le(value, int_max(ts, t))
+}
+
+/// `value` lies in `Range` type `t` (`lo <= value < hi`).
+pub fn range_contains(ts: &Types, t: TypeId, value: Bound) bool {
+    match k(ts, t) {
+        Ty.Range(r) => bound_le(r.lo, value) and bound_le(value, r.last),
+        _ => false,
+    }
+}
+
+/// Every value of the base type (`Range(u8, 0, 256)`).
+pub fn range_is_full(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Range(r) => bound_eq(r.lo, int_min(ts, r.base)) and
+            bound_eq(r.last, int_max(ts, r.base)),
+        _ => false,
+    }
+}
+
+/// The inclusive interval of an integer or `Range` type.
+pub fn int_bounds(ts: &Types, t: TypeId) ?(Bound, Bound) {
+    match k(ts, t) {
+        Ty.Int(_) => Some((int_min(ts, t), int_max(ts, t))),
+        Ty.Range(r) => Some((r.lo, r.last)),
+        _ => None,
+    }
+}
+
+/// `t` is a `bool`.
+pub fn is_bool(ts: &Types, t: TypeId) bool { t == BOOL }
+
+pub fn is_float(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Float(_)
+}
+
+/// True for `f32` and a `distinct` type over it (by kind, D-1702).
+pub fn is_f32(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Float(32)
+}
+
+/// Two extern declarations' types at one position agree (F0105, D-375).
+pub fn same_c_abi_type(ts: &Types, a: TypeId, b: TypeId) bool {
+    if a == b { return true }
+    (k(ts, a), k(ts, b)) is (Ty.RawPtr(_), Ty.RawPtr(_))
+}
+
+pub fn is_vector(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Vector(_)
+}
+
+pub fn is_mask(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Vector(v) => v.elem == BOOL,
+        _ => false,
+    }
+}
+
+/// The width of one lane in bits (1 for a mask).
+pub fn lane_bits(ts: &Types, t: TypeId) u32 {
+    let e = match k(ts, t) {
+        Ty.Vector(v) => v.elem,
+        _ => return 1,
+    }
+    match k(ts, e) {
+        Ty.Int(_) => match int_info(ts, e) {
+            Some((b, _)) => b,
+            None => 1,
+        },
+        Ty.Float(b) => b,
+        _ => 1,
+    }
+}
+
+/// Why `Vector(lanes, elem)` is not a vector type (T1001), appended to
+/// `out`; nothing when it is one.
+pub fn vector_shape_error(ts: &Types, lanes: u64, elem: TypeId, out: &mut List(u8)) Abort!void {
+    if ts.is_secret(elem) {
+        put(out, "`")?
+        write_type(ts, elem, out)?
+        return put(
+            out,
+            "` is secret: vector lanes of a secret type are not supported yet (their comparisons and reductions are not checked; decision tls-ct-check)",
+        )
+    }
+    match k(ts, elem) {
+        Ty.Range(r) => {
+            put(out, "a `Range` lane type is not allowed: use its base type `")?
+            write_type(ts, r.base, out)?
+            return put(out, "`")
+        },
+        Ty.Int(_) => {
+            let bits = match int_info(ts, elem) {
+                Some((b, _)) => b,
+                None => 0,
+            }
+            if bits > 64 {
+                put(out, "`")?
+                write_type(ts, elem, out)?
+                return put(out, "` lanes are not allowed: integer lanes have 8 to 64 bits")
+            }
+        },
+        Ty.Float(_) => {},
+        Ty.Bool => {},
+        _ => {
+            put(out, "`")?
+            write_type(ts, elem, out)?
+            return put(
+                out,
+                "` is not a lane type: lanes are integers of 8 to 64 bits, `f32`, `f64` or `bool`",
+            )
+        },
+    }
+    if lanes < 2 or lanes > 64 or (lanes & (lanes -% 1)) != 0 {
+        put_u64(out, lanes)?
+        return put(out, " lanes are not allowed: the lane count is a power of two from 2 to 64")
+    }
+    var bits: u64 = 1
+    match k(ts, elem) {
+        Ty.Int(_) => match int_info(ts, elem) {
+            Some((b, _)) => { bits = b as u64 },
+            None => {},
+        },
+        Ty.Float(b) => { bits = b as u64 },
+        _ => {},
+    }
+    if lanes *% bits > 512 {
+        put(out, "`Vector(")?
+        put_u64(out, lanes)?
+        put(out, ", ")?
+        write_type(ts, elem, out)?
+        put(out, ")` has ")?
+        put_u64(out, lanes *% bits)?
+        return put(out, " bits: a vector holds at most 512 bits")
+    }
+    Ok()
+}
+
+/// `extern "c" fn(..)`: a C function pointer (D-333).
+pub fn is_c_fn(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Fn(f) => f.c_abi,
+        _ => false,
+    }
+}
+
+/// `?extern "c" fn(..)`: null is `None` (D-333).
+pub fn is_c_fn_option(ts: &Types, t: TypeId) bool {
+    match ts.enum_of(t) {
+        Some(e) => e.niche and match variant_payload(ts, t, SOME_VARIANT) {
+            Some(p) => is_c_fn(ts, p),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+pub fn is_interface(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Interface(_)
+}
+
+pub fn is_linear_dyn(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.LinearDyn(_)
+}
+
+pub fn is_dyn(ts: &Types, t: TypeId) bool {
+    k(ts, t) is Ty.Dyn(_)
+}
+
+/// The interface a constrained type parameter satisfies (D-195).
+pub fn constraint_of(ts: &Types, t: TypeId) ?TypeId {
+    let p = ts.param_of(t) ?? return None
+    let c = p.constraint ?? return None
+    if is_interface(ts, c) { Some(c) } else { None }
+}
+
+/// A type parameter whose members are known exactly (D-196, D-199): a constrained parameter or an item of one
+/// (`W.Item`, an interface's item type).  An item of an unconstrained parameter (`D.Conn` of a `comptime D: type`, made only in a
+/// generic's pre-check) is as open as the parameter.
+pub fn is_closed_param(ts: &Types, t: TypeId) bool {
+    var u = t
+    while ts.param_of(u) is Some(p) {
+        if constraint_of(ts, u).is_some() { return true }
+        let Some(io) = p.item_of else { return false }
+        u = io.param
+    }
+    false
+}
+
+/// The closure record of a closure literal's struct type.
+pub fn closure_info(ts: &Types, t: TypeId) ?&ClosureInfo { ts.closure_of(t) }
+
+/// `Tokens`, `Token`, `Group`, `Span` or an `Ast(K)`.
+pub fn is_meta(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Meta(_) => true,
+        Ty.Ast(_) => true,
+        _ => false,
+    }
+}
+
+/// `Tokens` or an `Ast(K)`: what a macro returns.
+pub fn is_code_type(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Ast(_) => true,
+        _ => t == TOKENS,
+    }
+}
+
+/// The one `Ast(K)` of the `AstKind` variant `kind` (None: no such kind).
+pub fn ast_type(kind: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &AST_KIND_NAMES {
+        if n == kind { return TypeId.try_from(AST_FIRST.raw() +% i) }
+        i +%= 1
+    }
+    None
+}
+
+/// The primitive type named `name` (charmi0's `PRIMITIVES[name]`).
+pub fn primitive(name: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &PRIMITIVE_NAMES {
+        if n == name { return TypeId.try_from(i) }
+        i +%= 1
+    }
+    None
+}
+
+/// The integer type named `name` (charmi0's `INT_TYPES[name]`).
+pub fn int_type(name: []u8) ?TypeId {
+    var i: u32 = 0
+    for n in &INT_NAMES {
+        if n == name { return TypeId.try_from(i) }
+        i +%= 1
+    }
+    None
+}
+
+/// An inferred error set `f.Error` (resolved or not).
+pub fn is_error_set(ts: &Types, t: TypeId) bool { ts.error_set_of(t).is_some() }
+
+pub fn is_unresolved_error_set(ts: &Types, t: TypeId) bool {
+    match ts.error_set_of(t) {
+        Some(es) => not es.resolved,
+        None => false,
+    }
+}
+
+pub fn builtin_of(ts: &Types, t: TypeId) Builtin {
+    match ts.enum_of(t) {
+        Some(e) => e.builtin,
+        None => Builtin.NoBuiltin,
+    }
+}
+
+pub fn is_builtin_option(ts: &Types, t: TypeId) bool {
+    builtin_of(ts, t) is Builtin.Option
+}
+
+/// std's `Str` (`std.str.Str`, one field `b: []u8`): `==` compares it by its bytes inside a tuple, array
+/// or option too (D-1822; sema.strs recognises it at the top level, with its module).
+pub fn is_text_view(ts: &Types, t: TypeId) bool {
+    let st = ts.struct_of(t) ?? return false
+    if st.module.is_none() or ts.text(st.name) != "std.str.Str" or st.fields.len() != 1 {
+        return false
+    }
+    let f = st.fields.get(TEXT_VIEW_BYTES as usize) ?? return false
+    match ts.kind(f.ty) {
+        Ty.Slice(s) => s.to == U8 and not s.mut_,
+        _ => false,
+    }
+}
+
+/// `?T`: a built-in Option, or the nullable raw pointer `?*T`.
+pub fn is_option(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => is_builtin_option(ts, t),
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}
+
+pub fn is_result(ts: &Types, t: TypeId) bool {
+    builtin_of(ts, t) is Builtin.Result
+}
+
+/// Types with variants: enums and `?*T` (= `Option(*T)`).
+pub fn is_enum_like(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => true,
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}

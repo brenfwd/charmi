@@ -42,9 +42,12 @@ import sema.hir.Hir
 import sema.iface_build
 import sema.interfaces
 import sema.macros
+import sema.macros_parse.ast_kids
 import sema.matching
 import sema.member_sigs
 import sema.methods
+import sema.methods_recv.mutability_help
+import sema.methods_recv.unique_reason
 import sema.paths
 import sema.send
 import sema.signatures
@@ -54,9 +57,16 @@ import sema.state.Checker
 import sema.state.Reason
 import sema.state.ViewInfo
 import sema.state.ViewMember
-import sema.state.say
-import sema.state.say_ty
-import sema.state.take
+import sema.state_report.error_full
+import sema.state_report.report_once_full
+import sema.state_say.say
+import sema.state_say.say_ts_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.CtVal
+import sema.state_values.const_object
+import sema.state_values.ct_to_hir
 import sema.stmts
 import sema.templates
 import sema.tests
@@ -64,7 +74,14 @@ import sema.trycoalesce
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.contains_ref
+import sema.types_kind.exposes_ref_memory
+import sema.types_names.write_type
+import sema.types_preds.constraint_of
+import sema.types_preds.is_closed_param
+import sema.types_walk.contains_param
 import sema.variants
+import sema.variants_util.Args
 import sema.views
 import std.collections.List
 import std.heap
@@ -241,7 +258,7 @@ fn closed_part_in(ts: &types.Types, t: TypeId, stack: &mut List(TypeId)) Abort!?
     while stack.len() > 0 and seen < 256 {
         let cur = stack.pop() ?? break
         seen += 1
-        if types.is_closed_param(ts, cur) { return Ok(Some(cur)) }
+        if is_closed_param(ts, cur) { return Ok(Some(cur)) }
         match ts.kind(cur) {
             Ty.Ref(p) => stack.push(p.to)?,
             Ty.RawPtr(p) => stack.push(p.pointee)?,
@@ -294,7 +311,7 @@ fn find_self_in(ar: &mut Ast, e: ast.NodeId, stack: &mut List(ast.NodeId)) Abort
             },
             _ => {},
         }
-        macros.ast_kids(ar, cur, stack)?
+        ast_kids(ar, cur, stack)?
     }
     Ok(None)
 }
@@ -442,25 +459,25 @@ fn sig_reason(ts: &mut Types, sg: &member_sigs.MemberSig, is_fn: bool) Abort!Rea
         match sk(sg.self_kind) {
             types.SelfKind.Value => {
                 for p in sg.params.iter() {
-                    if types.contains_param(ts, *p)? { return Ok(Reason.ConsumingSelf) }
+                    if contains_param(ts, *p)? { return Ok(Reason.ConsumingSelf) }
                 }
-                if types.contains_param(ts, sg.ret)? { return Ok(Reason.ConsumingSelf) }
+                if contains_param(ts, sg.ret)? { return Ok(Reason.ConsumingSelf) }
                 return Ok(Reason.Consuming)
             },
             types.SelfKind.NoSelf => return Ok(Reason.Error),  // no receiver: T0301 at the interface
             _ => {},
         }
         for p in sg.params.iter() {
-            if types.contains_param(ts, *p)? { return Ok(Reason.SelfType) }
+            if contains_param(ts, *p)? { return Ok(Reason.SelfType) }
         }
-        if types.contains_param(ts, sg.ret)? { return Ok(Reason.SelfType) }
+        if contains_param(ts, sg.ret)? { return Ok(Reason.SelfType) }
         return Ok(Reason.Slot)
     }
     let Ok(cto) = core.contains_comptime_only(ts, sg.ty) else {
         return Err(Abort.StackExhausted)
     }
     if cto { return Ok(Reason.Comptime) }
-    if types.contains_param(ts, sg.ty)? { return Ok(Reason.SelfType) }
+    if contains_param(ts, sg.ty)? { return Ok(Reason.SelfType) }
     Ok(Reason.Slot)
 }
 
@@ -525,7 +542,7 @@ fn slot_refs(
         if i >= n { break }
         let p = ts.elem(ps, i)
         i += 1
-        if not (types.contains_ref(ts, p)? or types.exposes_ref_memory(ts, p)?) {
+        if not (contains_ref(ts, p)? or exposes_ref_memory(ts, p)?) {
             continue
         }
         // A `@noescape` argument is kept by no implementation (B0103, D-1721),
@@ -538,7 +555,7 @@ fn slot_refs(
             out.push(p)?
         }
     }
-    Ok(types.contains_ref(ts, vm.ret)? or types.exposes_ref_memory(ts, vm.ret)?)
+    Ok(contains_ref(ts, vm.ret)? or exposes_ref_memory(ts, vm.ret)?)
 }
 
 /// Every consuming member of `info`, in slot order.
@@ -612,7 +629,7 @@ fn no_consumer(ck: &mut Checker, it: TypeId, span: Span, bad: []u8) Abort!void {
     }
     let msg = take(ck)?
     let label = ck.ds.text("no consuming member")?
-    _ = state.report_once_full(ck, "T0303", msg, span, label, &[], Some(help))?
+    _ = report_once_full(ck, "T0303", msg, span, label, &[], Some(help))?
     Ok()
 }
 
@@ -643,7 +660,7 @@ pub fn ldyn_alloc(ck: &mut Checker, span: Span) Abort!?TypeId {
             if is_const {
                 let cv = consts.eval_const(ck, s, span)?
                 if cv.kind == state.CV_TYPE and
-                    cv.value is state.CtVal.Type(t) and
+                    cv.value is CtVal.Type(t) and
                     ck.ts.struct_of(t).is_some() {
                     ck.v.ldyn_alloc_type = t
                     return Ok(Some(t))
@@ -657,7 +674,7 @@ pub fn ldyn_alloc(ck: &mut Checker, span: Span) Abort!?TypeId {
     let help = ck.ds.text(
         "a `linear dyn I` holds a `std.mem.Box(T)`: `import std.mem` (the standard library `std` must have `mem.charmi` with `Box` and `Allocator`) (decisions D-236)",
     )?
-    _ = state.report_once_full(ck, "N0201", msg, span, label, &[], Some(help))?
+    _ = report_once_full(ck, "N0201", msg, span, label, &[], Some(help))?
     Ok(None)
 }
 
@@ -775,7 +792,7 @@ fn hides_ref_in(
             },
             Ty.Array(a) => stack.push(a.elem)?,
             _ => {
-                if types.contains_ref(&mut ck.ts, cur)? { return Ok(true) }
+                if contains_ref(&mut ck.ts, cur)? { return Ok(true) }
             },
         }
     }
@@ -980,7 +997,7 @@ fn entry_in(
         )?
         let label = ck.ds.text("std.mem is incomplete")?
         let help = ck.ds.text("the standard library's mem.charmi is damaged (decisions D-236)")?
-        _ = state.report_once_full(ck, "N0201", msg, span, label, &[], Some(help))?
+        _ = report_once_full(ck, "N0201", msg, span, label, &[], Some(help))?
         return Ok(None)
     }
     for s in [fr_sym, ub_sym] {
@@ -1175,7 +1192,7 @@ pub fn check_dyn_convert(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) 
         let help = ck.ds.text(
             "views and calls through them are run-time only in v1; call the concrete value's methods in compile-time code (decisions D-201)",
         )?
-        state.error_full(ck, "C0003", msg, Some(n.span), label, &[], &[], Some(help))?
+        error_full(ck, "C0003", msg, Some(n.span), label, &[], &[], Some(help))?
         return expr.err_expr(&mut ck.hir, n.span)
     }
     let h = matching.check_expr(ck, bc, dc.arg, None)?
@@ -1250,7 +1267,7 @@ fn owned_ldyn_error(ck: &mut Checker, it: TypeId, src: TypeId, sp: Span, text: [
     say(ck, ")` makes a view of the value it owns (decisions D-238)")?
     let help = take(ck)?
     let label = ck.ds.text("an owned `linear dyn`, not a reference")?
-    state.error_full(ck, "T0001", msg, Some(sp), label, &[], &[], Some(help))
+    error_full(ck, "T0001", msg, Some(sp), label, &[], &[], Some(help))
 }
 
 /// `linear dyn I(b)` (spec 3.5; D-235, D-236): moves the by-value
@@ -1274,7 +1291,7 @@ pub fn check_linear_convert(
         let help = ck.ds.text(
             "compile-time values are never linear (spec 6.1): convert the box in run-time code (decisions D-236)",
         )?
-        state.error_full(ck, "C0001", msg, Some(n.span), label, &[], &[], Some(help))?
+        error_full(ck, "C0001", msg, Some(n.span), label, &[], &[], Some(help))?
         return expr.err_expr(&mut ck.hir, n.span)
     }
     let alloc = ldyn_alloc(ck, n.span)?
@@ -1337,7 +1354,7 @@ fn linear_convert_in(
             say(ck, "(..)` takes a `std.mem.Box(T)` by value (spec 3.5, decisions D-240)")?
             let help = take(ck)?
             let label = ck.ds.text("already erased")?
-            state.error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
+            error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
             return expr.err_expr(&mut ck.hir, span)
         }
         say(ck, "a `")?
@@ -1355,7 +1372,7 @@ fn linear_convert_in(
         say(ck, ")` (decisions D-238)")?
         let help = take(ck)?
         let label = ck.ds.text("a linear upcast")?
-        state.error_full(ck, "I0002", msg, Some(arg_span), label, &[], &[], Some(help))?
+        error_full(ck, "I0002", msg, Some(arg_span), label, &[], &[], Some(help))?
         return expr.err_expr(&mut ck.hir, span)
     }
     let elem = box_elem(ck, src) ?? {
@@ -1393,7 +1410,7 @@ fn linear_convert_in(
         say(ck, "`")?
         let msg = take(ck)?
         let label = ck.ds.text("expected a `Box(T)`")?
-        state.error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
+        error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
         return expr.err_expr(&mut ck.hir, span)
     }
     if hides_ref(ck, elem)? {
@@ -1411,13 +1428,13 @@ fn linear_convert_in(
         say_ty(ck, it)?
         say(ck, "(&mut x)`, which keeps them visible (decisions D-236)")?
         let help = take(ck)?
-        state.error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
+        error_full(ck, "T0001", msg, Some(arg_span), label, &[], &[], Some(help))?
         return expr.err_expr(&mut ck.hir, span)
     }
     let opaque = core.is_opaque(&ck.ts, elem)
     let unconstrained = opaque and
-        types.constraint_of(&ck.ts, elem).is_none() and
-        not types.is_closed_param(&ck.ts, elem)
+        constraint_of(&ck.ts, elem).is_none() and
+        not is_closed_param(&ck.ts, elem)
     if not unconstrained {
         var what = List(u8).init(ck.alloc)
         let wr = what_boxed(ck, elem, &mut what)
@@ -1434,7 +1451,7 @@ fn linear_convert_in(
         Ty.Struct(_) => true,
         _ => false,
     }
-    if not types.contains_param(&ck.ts, elem)? and not opaque and is_struct {
+    if not contains_param(&ck.ts, elem)? and not opaque and is_struct {
         table = ldyn_table(ck, src, elem, it, span)?
         if table is Some(tb) and not table_features_ok(ck, bc, tb, it, elem, span)? {
             return expr.err_expr(&mut ck.hir, span)
@@ -1453,7 +1470,7 @@ fn linear_convert_in(
 fn what_boxed(ck: &mut Checker, elem: TypeId, out: &mut List(u8)) Abort!void {
     diagnostics.add(out, "the boxed type (`")?
     var t = List(u8).init(ck.alloc)
-    let r = types.write_type(&ck.ts, elem, &mut t)
+    let r = write_type(&ck.ts, elem, &mut t)
     let r2 = match r {
         Ok(_) => diagnostics.add(out, t.as_slice()),
         Err(x) => Err(x),
@@ -1536,7 +1553,7 @@ fn view_convert_in(
         say(ck, "` or an interface it embeds (spec 3.5 \"Upcasts\", decisions D-238)")?
         let help = take(ck)?
         let notes: [_]Text = [note]
-        state.error_full(ck, "T0301", msg, Some(span), label, &[], &notes, Some(help))?
+        error_full(ck, "T0301", msg, Some(span), label, &[], &notes, Some(help))?
         return expr.err_expr(&mut ck.hir, span)
     }
     var cur = liface
@@ -1550,14 +1567,14 @@ fn view_convert_in(
     _ = view_layout(ck, cur)?
     var r = h
     if hir.is_place(&ck.hir, &ck.ts, h) and smut {
-        if methods.unique_reason(ck, h)? is Some(reason) {
+        if unique_reason(ck, h)? is Some(reason) {
             say(ck, "cannot reborrow `")?
             paths.path_str(ck, h)?
             say(ck, "` for this view")?
             let msg = take(ck)?
-            let help = methods.mutability_help(ck, bc, h)?
+            let help = mutability_help(ck, bc, h)?
             let hspan = stmts.hspan(ck, h)
-            state.error_full(ck, "T0602", msg, Some(hspan), reason, &[], &[], Some(help))?
+            error_full(ck, "T0602", msg, Some(hspan), reason, &[], &[], Some(help))?
         }
     } else {
         r = rc.use_value(ck, bc, h)?
@@ -1603,7 +1620,7 @@ pub fn eval_const(ck: &mut Checker, sym: SymId, span: Span) Abort!u32 {
 pub fn infer_unused_args(ck: &mut Checker, bc: &mut BodyChecker, call: ast.NodeId) Abort!void {
     match ck.ast.get(call) {
         Some(x) => match x.kind {
-            ast.Kind.Call(c) => variants.infer_unused_args(ck, bc, variants.Args {
+            ast.Kind.Call(c) => variants.infer_unused_args(ck, bc, Args {
                 start: c.args.start,
                 len: c.args.len
             }),
@@ -1654,22 +1671,22 @@ pub fn table_const_value(
     span: Span,
 ) Abort!?ExprId {
     let cv = consts.const_value_of(ck, value)
-    let state.CtVal.V(v) = cv.value else { return Ok(None) }
+    let CtVal.V(v) = cv.value else { return Ok(None) }
     if cv.kind == state.CV_INT {
         match ck.ts.kind(ty) {
-            Ty.Range(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
-            Ty.Int(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            Ty.Range(_) => return Ok(Some(ct_to_hir(ck, v, ty, span, false)?)),
+            Ty.Int(_) => return Ok(Some(ct_to_hir(ck, v, ty, span, false)?)),
             _ => return Ok(None),
         }
     }
     if cv.kind == state.CV_FLOAT {
         match ck.ts.kind(ty) {
-            Ty.Float(_) => return Ok(Some(state.ct_to_hir(ck, v, ty, span, false)?)),
+            Ty.Float(_) => return Ok(Some(ct_to_hir(ck, v, ty, span, false)?)),
             _ => return Ok(None),
         }
     }
     if cv.kind == state.CV_BOOL {
-        return Ok(Some(state.ct_to_hir(ck, v, types.BOOL, span, false)?))
+        return Ok(Some(ct_to_hir(ck, v, types.BOOL, span, false)?))
     }
     if cv.kind != state.CV_VALUE { return Ok(None) }
     if sema.ct.freeze.fn_in_static(&ck.ct.values, v)? {
@@ -1677,27 +1694,27 @@ pub fn table_const_value(
             Some(m) => (m.name, m.iface),
             None => return Err(Abort.Internal),
         }
-        state.say(ck, "the constant `")?
-        state.say_ty(ck, miface)?
-        state.say(ck, ".")?
-        state.say_ts_text(ck, mname)?
-        state.say(ck, "` of `")?
-        state.say_ty(ck, t)?
-        state.say(
+        say(ck, "the constant `")?
+        say_ty(ck, miface)?
+        say(ck, ".")?
+        say_ts_text(ck, mname)?
+        say(ck, "` of `")?
+        say_ty(ck, t)?
+        say(
             ck,
             "` points to data that holds a function value, which a function table cannot hold yet",
         )?
-        let msg = state.take(ck)?
-        let lab = state.txt(ck, "function values in static data")?
-        let help = state.txt(
+        let msg = take(ck)?
+        let lab = txt(ck, "function values in static data")?
+        let help = txt(
             ck,
             "store the function value elsewhere, or put a plain value (a number or a name) in the constant",
         )?
-        let _ = state.report_once_full(ck, "I0002", msg, span, lab, &[], Some(help))?
+        let _ = report_once_full(ck, "I0002", msg, span, lab, &[], Some(help))?
         return Ok(None)
     }
     if static_ {
-        let obj = state.const_object(ck, ty, v)?
+        let obj = const_object(ck, ty, v)?
         let rt = ck.ts.ref_to(ty, false)?
         let st = ck.hir.add_expr(rt, span, hir.HExprKind.Static(hir.HStatic {
             obj: sema.ct.freeze.mo(obj),
@@ -1708,7 +1725,7 @@ pub fn table_const_value(
                 }))?))
     }
     if not templates.foreign_value_ok(ck, v, ty, span)? { return Ok(None) }
-    Ok(Some(state.ct_to_hir(ck, v, ty, span, true)?))
+    Ok(Some(ct_to_hir(ck, v, ty, span, true)?))
 }
 
 // TEMP(8t): 8s's `BodyChecker.table_features_ok(table, what, span)`.
@@ -1723,9 +1740,9 @@ pub fn table_features_ok(
     // "making a `linear dyn {it}` of `{elem}`" (sema/ct_for.charmi's).
     defer var w = List(u8).init(ck.alloc)
     w.extend_from_slice("making a `linear dyn ")?
-    types.write_type(&ck.ts, it, &mut w)?
+    write_type(&ck.ts, it, &mut w)?
     w.extend_from_slice("` of `")?
-    types.write_type(&ck.ts, elem, &mut w)?
+    write_type(&ck.ts, elem, &mut w)?
     w.extend_from_slice("`")?
     sema.ct_for.table_features_ok(ck, bc, table, w.as_slice(), span)
 }

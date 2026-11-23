@@ -33,21 +33,41 @@ import sema.macro_util.ReflectStatus
 import sema.macro_util.Reflected
 import sema.macro_util.StaticVal
 import sema.macros
+import sema.macros_parse.ast_kids
 import sema.reflect as rf
 import sema.reflect.View
 import sema.send
 import sema.soft_types
 import sema.state
 import sema.state.Checker
-import sema.state.CtVal
-import sema.state.say
-import sema.state.take
-import sema.state.txt
+import sema.state_report.enter
+import sema.state_report.error_at
+import sema.state_report.error_full
+import sema.state_report.leave
+import sema.state_report.report_once_full
+import sema.state_say.module_text
+import sema.state_say.say
+import sema.state_say.say_int
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.CtVal
 import sema.type_eval
+import sema.type_eval_lookup.Entry
+import sema.type_eval_lookup.scope_entry
 import sema.type_path as tpath
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.is_copyable
+import sema.types_kind.is_linear
+import sema.types_kind.is_view
+import sema.types_layout.layout_of
+import sema.types_names.write_type
+import sema.types_names.write_type_in
+import sema.types_names.write_unit_name
+import sema.types_preds.constraint_of
+import sema.types_walk.contains_param
 import sema.visibility
 import std.collections.List
 import std.collections.Set
@@ -118,7 +138,7 @@ pub fn hides_reflection(ck: &Checker, t: TypeId, name: []u8) bool {
     if ck.v.send_cond_depth > 0 and (name == "send" or name == "sync") { return false }
     if macro_check.assoc_lookup(&ck.ts, t, name).is_some() { return true }
     if ck.ts.enum_of(t).is_some() and ck.ts.variant_index(t, name).is_some() { return true }
-    match types.constraint_of(&ck.ts, t) {
+    match constraint_of(&ck.ts, t) {
         Some(c) => ck.ts.member(c, name).is_some(),
         None => false,
     }
@@ -211,14 +231,14 @@ fn report_n0004(
     say(ck, "the reflection member `")?
     say(ck, member)?
     say(ck, "` does not apply to `")?
-    state.say_ty(ck, t)?
+    say_ty(ck, t)?
     say(ck, "`")?
     let msg = take(ck)?
     let label = txt(ck, "not a member of this type")?
     say(ck, help_head)?
     say(ck, help_tail)?
     let help = take(ck)?
-    _ = state.report_once_full(ck, "N0004", msg, span, label, &[], Some(help))?
+    _ = report_once_full(ck, "N0004", msg, span, label, &[], Some(help))?
     Ok()
 }
 
@@ -374,13 +394,13 @@ fn reflect_in(
     if ck.ts.iface_of(t).is_some() and member != "name" and member != "kind_of" {
         return interface_member(ck, m)
     }
-    let has_param = types.contains_param(&ck.ts, t)?
-    if member == "copyable" and types.is_linear(&mut ck.ts, t)? {
+    let has_param = contains_param(&ck.ts, t)?
+    if member == "copyable" and is_linear(&mut ck.ts, t)? {
         // D-241 (l): a linear type is never copyable.
         return reflected(ck, ok_r(Value.Bool(false), types.BOOL), t, member, name_span, quiet)
     }
     if member == "copyable" and not has_param {
-        let c = types.is_copyable(&mut ck.ts, t)?
+        let c = is_copyable(&mut ck.ts, t)?
         return reflected(ck, ok_r(Value.Bool(c), types.BOOL), t, member, name_span, quiet)
     }
     if member == "send" or member == "sync" { return send_sync_member(ck, m, has_param) }
@@ -454,19 +474,19 @@ fn interface_member(ck: &mut Checker, m: Member) Abort!Reflected {
         say(ck, "the reflection member `")?
         say(ck, member)?
         say(ck, "` does not apply to the interface `")?
-        state.say_ty(ck, t)?
+        say_ty(ck, t)?
         say(ck, "`")?
         let msg = take(ck)?
         let label = txt(ck, "not a member of an interface")?
         say(ck, "an interface is no type of values: `")?
-        state.say_ty(ck, t)?
+        say_ty(ck, t)?
         say(ck, ".name` and `")?
-        state.say_ty(ck, t)?
+        say_ty(ck, t)?
         say(ck, ".kind_of` apply, and `T.satisfies(")?
-        state.say_ty(ck, t)?
+        say_ty(ck, t)?
         say(ck, ")` asks whether a type `T` has its members (spec 3.2, 3.5)")?
         let help = take(ck)?
-        _ = state.report_once_full(ck, "N0004", msg, name_span, label, &[], Some(help))?
+        _ = report_once_full(ck, "N0004", msg, name_span, label, &[], Some(help))?
     }
     Ok(error_r())
 }
@@ -542,8 +562,8 @@ fn linear_view_member(ck: &mut Checker, m: Member) Abort!Reflected {
     let name_span = m.name_span
     let quiet = m.quiet
     // The kind is computed, never guessed (spec 3; D-161).
-    var answer = types.is_linear(&mut ck.ts, t)?
-    if member == "view" { answer = types.is_view(&ck.ts, t)? }
+    var answer = is_linear(&mut ck.ts, t)?
+    if member == "view" { answer = is_view(&ck.ts, t)? }
     if not answer and not (member == "view" and not is_user_nominal(&ck.ts, t)) {
         var defining = Set(TypeId).init(ck.alloc)
         let dr = defining_set(ck, &mut defining)
@@ -570,13 +590,13 @@ fn name_unit_member(ck: &mut Checker, m: Member) Abort!Reflected {
     // an alias's name), "" for a type that is not one (D-3111 amended).
     var tb = List(u8).init(ck.alloc)
     // A unit is named as in the program's own module (D-3111).
-    let view = state.module_text(ck, ck.v.entry)
+    let view = module_text(ck, ck.v.entry)
     let wr = if member == "name" and ck.ts.is_unit(t) {
-        types.write_type_in(&ck.ts, t, view, &mut tb)
+        write_type_in(&ck.ts, t, view, &mut tb)
     } else if member == "name" {
-        types.write_type(&ck.ts, t, &mut tb)
+        write_type(&ck.ts, t, &mut tb)
     } else if ck.ts.is_unit(t) {
-        types.write_unit_name(&ck.ts, t, view, &mut tb)
+        write_unit_name(&ck.ts, t, view, &mut tb)
     } else {
         Ok()
     }
@@ -713,7 +733,7 @@ fn check_layout_problem(ck: &mut Checker, m: Member, is_fields: bool) Abort!(u8,
     if problem != 0 and not is_fields {
         if not quiet {
             say(ck, "`")?
-            state.say_ty(ck, t)?
+            say_ty(ck, t)?
             say(
                 ck,
                 "` holds a part that exists only at compile time, so it has no size or alignment (decisions D-154)",
@@ -739,7 +759,7 @@ fn check_layout_limits(ck: &mut Checker, m: Member, is_fields: bool, problem: u8
     let t = m.t
     let span = m.span
     let quiet = m.quiet
-    let lay = types.layout_of(&mut ck.ts, t)?
+    let lay = layout_of(&mut ck.ts, t)?
     if lay.size > types.MAX_OBJECT_SIZE {
         // T0504 at the reflection, never a wrapped constant (D-161).
         if not quiet { report_too_large(ck, t, lay.size, span)? }
@@ -757,7 +777,7 @@ fn size_align_member(ck: &mut Checker, m: Member) Abort!Reflected {
     let t = m.t
     let name_span = m.name_span
     let quiet = m.quiet
-    let lay = types.layout_of(&mut ck.ts, t)?
+    let lay = layout_of(&mut ck.ts, t)?
     let n = if member == "align" { lay.align } else { lay.size }
     if n < 0 { return Ok(error_r()) }
     let v = int_value(ck, n)?
@@ -945,7 +965,7 @@ fn reflected_text(ck: &mut Checker, v: Value, member: []u8, out: &mut List(u8)) 
             out.extend_from_slice(num.fmt_u64(&mut nb, u64.try_from(s.length) ?? 0))?
             out.extend_from_slice(if s.length == 1 { " entry" } else { " entries" })
         },
-        Value.Type(ty) => types.write_type(&ck.ts, ty, out),  // `T.child` (phase 5a)
+        Value.Type(ty) => write_type(&ck.ts, ty, out),  // `T.child` (phase 5a)
         _ => Ok(),
     }
 }
@@ -967,18 +987,18 @@ pub fn report_defining(
     src.deinit()
     r2?
     say(ck, "` depends on itself: `")?
-    state.say_ty(ck, part)?
+    say_ty(ck, part)?
     say(ck, "` is still being defined")?
     let msg = take(ck)?
     let label = txt(ck, "used while its type is being defined")?
     say(ck, "the size, alignment, fields, variants and kind (`linear`, `view`) of `")?
-    state.say_ty(ck, part)?
+    say_ty(ck, part)?
     say(
         ck,
         "` are known once its definition is complete; a field cannot depend on them (decisions D-154, D-161)",
     )?
     let help = take(ck)?
-    _ = state.report_once_full(ck, "T0002", msg, span, label, &[], Some(help))?
+    _ = report_once_full(ck, "T0002", msg, span, label, &[], Some(help))?
     Ok()
 }
 
@@ -988,10 +1008,10 @@ pub fn report_too_large(ck: &mut Checker, t: TypeId, size: i128, span: Span) Abo
     if ck.reports.too_large.contains(&t) { return Ok() }
     if ck.too_large_reported().insert(t) is Err(_) { return Err(Abort.OutOfMemory) }
     say(ck, "type `")?
-    state.say_ty(ck, t)?
+    say_ty(ck, t)?
     say(ck, "` is too large: ")?
     let n = match ck.ints().from_i128(size) { Ok(x) => x, Err(_) => return Err(Abort.Internal) }
-    state.say_int(ck, n)?
+    say_int(ck, n)?
     say(ck, " bytes")?
     let msg = take(ck)?
     let label = txt(ck, "larger than 2305843009213693951 bytes (2^61 - 1)")?
@@ -999,7 +1019,7 @@ pub fn report_too_large(ck: &mut Checker, t: TypeId, size: i128, span: Span) Abo
         ck,
         "no value may be larger than `isize.MAX` bytes, so its size and field offsets are no `usize` constants (decisions D-066, D-161)",
     )?
-    state.error_full(ck, "T0504", msg, Some(span), label, &[], &[], Some(help))
+    error_full(ck, "T0504", msg, Some(span), label, &[], &[], Some(help))
 }
 
 /// The associated fns of `t` callable with method syntax (spec 3.1),
@@ -1080,10 +1100,10 @@ fn method_names_in(
                     _ => {},
                 }
             }
-            let prev = state.enter(ck, s.module)
+            let prev = enter(ck, s.module)
             // TEMP(8r): `type_path(pt, t, sym.env)`: the env is 8q's.
             let found = tpath.type_path(ck, pt, Some(t), None)
-            state.leave(ck, prev)
+            leave(ck, prev)
             add = match found? { Some(x) => x == t, None => false }
         }
         if add {
@@ -1135,11 +1155,11 @@ fn names_local(
     while true {
         let cur = stack.pop() ?? break
         if (ck.ast.get(cur) ?? continue).kind is Kind.Name(n) and
-            type_eval.scope_entry(ck, scope, n.ident, n.hygiene)? is type_eval.Entry.Value(_) {
+            scope_entry(ck, scope, n.ident, n.hygiene)? is Entry.Value(_) {
             return Ok(true)
         }
         kids.clear()
-        macros.ast_kids(&ck.ast, cur, kids)?
+        ast_kids(&ck.ast, cur, kids)?
         for k in kids.as_slice() { stack.push(k)? }
     }
     Ok(false)
@@ -1158,8 +1178,8 @@ pub fn static_root(ck: &mut Checker, e: NodeId, scope: ?type_eval.Scope) Abort!?
     let Kind.Name(n) = (ck.ast.get(e) ?? return Ok(None)).kind else { return Ok(None) }
     let espan = ck.ast.span(e)?
     if scope is Some(_) {
-        match type_eval.scope_entry(ck, scope, n.ident, n.hygiene)? {
-            type_eval.Entry.None => {},
+        match scope_entry(ck, scope, n.ident, n.hygiene)? {
+            Entry.None => {},
             // TEMP(8j): a local `ConstValue` holding a comptime-only value
             // (8j's Entry carries no value yet).
             _ => return Ok(None),
@@ -1263,12 +1283,12 @@ fn static_field_in(
                 say(ck, "no field `")?
                 say(ck, name)?
                 say(ck, "` on type `")?
-                state.say_ty(ck, ty)?
+                say_ty(ck, ty)?
                 say(ck, "`")?
                 let msg = take(ck)?
                 let label = txt(ck, "unknown field")?
                 let help = txt(ck, "check the field name against the struct's fields")?
-                state.error_at(ck, "N0003", msg, f.name_span, label, &[], &[], Some(help))?
+                error_at(ck, "N0003", msg, f.name_span, label, &[], &[], Some(help))?
                 return Ok(Some(StaticVal { value: Value.Uninit, ty: core.ERR, failed: true }))
             }
             if not visibility.field_visible(ck, ty, idx) {
@@ -1322,7 +1342,7 @@ fn static_field_in(
 fn secret_no_format(ck: &mut Checker, t: TypeId) Abort!StaticVal {
     defer var tb = List(u8).init(ck.alloc)
     oom(tb.extend_from_slice("`"))?
-    types.write_type(&ck.ts, t, &mut tb)?
+    write_type(&ck.ts, t, &mut tb)?
     oom(
         tb.extend_from_slice(
             "` is secret and cannot be formatted: printing reads its digits (help: print `x.declassify(\"why it may be public\")`; decision tls-ct-check)",

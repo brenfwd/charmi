@@ -57,19 +57,43 @@ import sema.satisfies_attr
 import sema.send
 import sema.state
 import sema.state.Checker
-import sema.state.not_ported
-import sema.state.say
-import sema.state.say_text
-import sema.state.say_ty
-import sema.state.take
-import sema.state.txt
+import sema.state_env.EnvEntry
+import sema.state_env.env_constrain
+import sema.state_env.env_define_param
+import sema.state_env.hkey_find
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.state_env.scope_chain
+import sema.state_env.scope_local
+import sema.state_report.borrow_free_fn
+import sema.state_report.enter
+import sema.state_report.error_full
+import sema.state_report.leave
+import sema.state_say.package_label
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.state_values.const_object
+import sema.state_values.lend_parts
+import sema.state_values.not_ported
 import sema.templates
 import sema.trycoalesce
+import sema.trycoalesce_pipe.topic_index
 import sema.type_eval
+import sema.type_eval_fn.inferred_length_error
+import sema.type_eval_fn.underscore_length
 import sema.type_path as tpath
 import sema.types
 import sema.types.Ty
+import sema.types_preds.constraint_of
+import sema.types_walk.contains_closed_param
+import sema.types_walk.contains_open_param
 import sema.untaken
+import sema.untaken_hooks.node_kind
 import sema.visibility
 import std.collections.List
 import std.mem
@@ -187,9 +211,9 @@ pub fn declare_extern(ck: &mut Checker, sym: SymId) Abort!void {
         SymKind.ExternFn(e) => e.abi,
         _ => return Err(Abort.Internal),
     }
-    let prev = state.enter(ck, s.module)
+    let prev = enter(ck, s.module)
     let r = ffi.declare_extern_in_module(ck, sym)
-    state.leave(ck, prev)
+    leave(ck, prev)
     if r? is Some(h) {
         let x = ck.res.sym_mut(sym)?
         x.kind = SymKind.ExternFn(resolve.ExternFnSym { abi: abi_of, hext: h as u32 })
@@ -292,7 +316,7 @@ fn check_unchecked_body(
     // Errors of a body checked for a constant before the signatures (phase 2) are not a body's (FF3).
     let outermost = ck.v.body_depth == 0 and ck.v.sigs_declared
     let m = sym_module(ck, sym)
-    let prev = state.enter(ck, m)
+    let prev = enter(ck, m)
     let saved_inits = ck.v.const_inits
     ck.v.const_inits = 0  // a body may name inferred error sets
     // fn_target_features(sym); hfn.target_features = fn_extra_features(sym) (phase 5.3, D-325)
@@ -316,7 +340,7 @@ fn check_unchecked_body(
     ck.v.body_depth -%= 1
     bc.deinit()
     ck.v.const_inits = saved_inits
-    state.leave(ck, prev)
+    leave(ck, prev)
     let _ = ck.esets.checking_fns.pop()
     let _ = ck.esets.checking_serials.pop()
     let _ = ck.esets.checking_needs.pop()
@@ -330,7 +354,7 @@ fn check_unchecked_body(
         not hf.unavailable_linear {
         // Never lowered, so its linearity and borrows are checked here
         // (D-144), unless they cannot fail (D-253).
-        if not state.borrow_free_fn(ck, &hf)? {
+        if not borrow_free_fn(ck, &hf)? {
             let _ = comptime_check.check_comptime_code(ck, hfn, false)?
         }
     }
@@ -418,8 +442,7 @@ fn check_fn_body_with(
             var on = false
             if is_precheck(ck, sym) {
                 for b in binds.as_slice() {
-                    if b.kind == generics.BIND_TYPE and
-                        types.constraint_of(&ck.ts, b.ty).is_some() {
+                    if b.kind == generics.BIND_TYPE and constraint_of(&ck.ts, b.ty).is_some() {
                         on = true
                     }
                 }
@@ -560,16 +583,16 @@ pub fn check_body(
 /// (D-142), keyed with their parameters' hygiene (a macro-made generic's `T`,
 /// D-172): for its body and its parameters' defaults (D-3061).
 pub fn define_comptime_binds(ck: &mut Checker, scopes: &mut BodyScopes, sym: SymId) Abort!void {
-    var bi = state.inst_bind_first(ck, sym)
+    var bi = inst_bind_first(ck, sym)
     var bk: u32 = 0
     while bi != ids.NONE {
         let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
-        bi = state.inst_bind_next(ck, bi)
+        bi = inst_bind_next(ck, bi)
         let hyg = comptime_param_hygiene(ck, sym, bk, ck.ds.get_text(ib.name))
         bk +%= 1
         if ck.ds.get_text(ib.name) == "_" { continue }
-        state.env_constrain(ck, expr.current_scope(scopes)?, ib.name, ib.constraint)?
-        state.env_define_param(ck, state.EnvEntry {
+        env_constrain(ck, expr.current_scope(scopes)?, ib.name, ib.constraint)?
+        env_define_param(ck, EnvEntry {
             scope: expr.current_scope(scopes)?,
             name: ib.name,
             hygiene: hyg as i64,
@@ -838,13 +861,13 @@ pub fn eval_decl_type(
 ) Abort!TypeId {
     let ty_node = helpers.unparen(&ck.ast, ty)
     let hole = inferred_length_hole(ck, &mut bc.closure, ty_node) ?? return eval_type(ck, bc, ty)
-    let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, ty_node) else {
+    let Some(Kind.ArrayType(at)) = node_kind(ck, ty_node) else {
         return eval_type(ck, bc, ty)
     }
     let value_node = helpers.unparen(&ck.ast, value)
-    let Some(Kind.ArrayLit(lit)) = untaken.node_kind(ck, value_node) else {
+    let Some(Kind.ArrayLit(lit)) = node_kind(ck, value_node) else {
         let hole_span = type_eval.node_span(&ck.ast, hole)
-        type_eval.inferred_length_error(
+        inferred_length_error(
             ck,
             hole_span,
             "cannot infer the array length: the initializer is not an array literal",
@@ -867,7 +890,7 @@ pub fn eval_decl_type(
         None => {
             if inferred_length_hole(ck, &mut bc.closure, at.elem) is Some(inner) {
                 let inner_span = type_eval.node_span(&ck.ast, inner)
-                type_eval.inferred_length_error(
+                inferred_length_error(
                     ck,
                     inner_span,
                     "cannot infer the inner array length: the array literal is empty",
@@ -891,7 +914,7 @@ fn inferred_length_hole(ck: &mut Checker, closure: &mut BodyClosure, ty: ast.Nod
     var cur = ty
     loop {
         let node = helpers.unparen(&ck.ast, cur)
-        let Some(Kind.ArrayType(at)) = untaken.node_kind(ck, node) else { return None }
+        let Some(Kind.ArrayType(at)) = node_kind(ck, node) else { return None }
         if is_inferred_length(&mut ck.ast, closure, at.length) { return Some(at.length) }
         cur = at.elem
     }
@@ -900,8 +923,8 @@ fn inferred_length_hole(ck: &mut Checker, closure: &mut BodyClosure, ty: ast.Nod
 /// An array length `_` that is not an enclosing pipeline's value (`4 |>
 /// [_]u8` keeps meaning `[4]u8`, D-133).
 fn is_inferred_length(ar: &mut Ast, closure: &mut BodyClosure, length: ast.NodeId) bool {
-    let hyg = type_eval.underscore_length(ar, length) ?? return false
-    trycoalesce.topic_index(closure, hyg) < 0
+    let hyg = underscore_length(ar, length) ?? return false
+    topic_index(closure, hyg) < 0
 }
 
 /// The `@type_of(x)` operands in the type expression `e`, typed by this
@@ -1024,7 +1047,7 @@ pub fn defining_module_help(ck: &mut Checker, st: TypeId, what: []u8) Abort!Text
         None => (false, None),
     }
     if pkg and om is Some(m) {
-        let label = state.package_label(ck, m)?
+        let label = package_label(ck, m)?
         say(ck, "only code in package `")?
         say_text(ck, label)?
         say(ck, "` may ")?
@@ -1071,9 +1094,9 @@ pub fn closed_mismatch(
         None => return Ok(false),
     }
     if ck.v.prechecking == 0 { return Ok(false) }
-    let src_closed = types.contains_closed_param(&ck.ts, src)?
-    if not (src_closed or types.contains_closed_param(&ck.ts, target)?) { return Ok(false) }
-    if types.contains_open_param(&ck.ts, src)? or types.contains_open_param(&ck.ts, target)? {
+    let src_closed = contains_closed_param(&ck.ts, src)?
+    if not (src_closed or contains_closed_param(&ck.ts, target)?) { return Ok(false) }
+    if contains_open_param(&ck.ts, src)? or contains_open_param(&ck.ts, target)? {
         return Ok(false)
     }
     let p = if src_closed {
@@ -1082,60 +1105,60 @@ pub fn closed_mismatch(
         linear_dyn.closed_part(&ck.ts, target)?
     }
     let it = match p {
-        Some(pp) => types.constraint_of(&ck.ts, pp),
+        Some(pp) => constraint_of(&ck.ts, pp),
         None => None,
     }
-    state.say(ck, "mismatched types: expected `")?
-    state.say_ty(ck, target)?
-    state.say(ck, "`, found ")?
+    say(ck, "mismatched types: expected `")?
+    say_ty(ck, target)?
+    say(ck, "`, found ")?
     if core.is_comptime_float(src) {
-        state.say(ck, "a float constant")?
+        say(ck, "a float constant")?
     } else if core.is_null(src) {
-        state.say(ck, "`null`")?
+        say(ck, "`null`")?
     } else if not core.is_comptime_int(src) {
-        state.say(ck, "a value of type `")?
-        state.say_ty(ck, src)?
-        state.say(ck, "`")?
+        say(ck, "a value of type `")?
+        say_ty(ck, src)?
+        say(ck, "`")?
     } else {
-        state.say(ck, "an integer constant")?
+        say(ck, "an integer constant")?
     }
-    let msg = state.take(ck)?
+    let msg = take(ck)?
     match it {
         None => {
             let help = match p {
                 Some(pp) => Some(constrained.item_help(ck, pp)?),
                 None => None,
             }
-            state.say(ck, "expected `")?
-            state.say_ty(ck, target)?
-            state.say(ck, "`; `")?
+            say(ck, "expected `")?
+            say_ty(ck, target)?
+            say(ck, "`; `")?
             if p is Some(pp) {
-                state.say_ty(ck, pp)?
+                say_ty(ck, pp)?
             }
-            state.say(ck, "` has no members")?
-            let label = state.take(ck)?
+            say(ck, "` has no members")?
+            let label = take(ck)?
             constrained.report_t0302(ck, msg, hspan, None, help, Some(label))?
         },
         Some(i) => {
             let pp = p?
-            state.say(ck, "`")?
-            state.say_ty(ck, pp)?
-            state.say(ck, "` is a type parameter constrained by `")?
-            state.say_ty(ck, i)?
-            state.say(ck, "`: it is the same as no other type and its values have exactly `")?
-            state.say_ty(ck, i)?
-            state.say(ck, "`'s members, so a use that needs another type is no member of `")?
-            state.say_ty(ck, i)?
-            state.say(ck, "`; use `comptime ")?
-            state.say_ty(ck, pp)?
-            state.say(ck, ": type` for duck typing (spec 3.5, 6.2, decisions D-199)")?
-            let help = state.take(ck)?
-            state.say(ck, "expected `")?
-            state.say_ty(ck, target)?
-            state.say(ck, "`, which is not a member of `")?
-            state.say_ty(ck, i)?
-            state.say(ck, "`")?
-            let label = state.take(ck)?
+            say(ck, "`")?
+            say_ty(ck, pp)?
+            say(ck, "` is a type parameter constrained by `")?
+            say_ty(ck, i)?
+            say(ck, "`: it is the same as no other type and its values have exactly `")?
+            say_ty(ck, i)?
+            say(ck, "`'s members, so a use that needs another type is no member of `")?
+            say_ty(ck, i)?
+            say(ck, "`; use `comptime ")?
+            say_ty(ck, pp)?
+            say(ck, ": type` for duck typing (spec 3.5, 6.2, decisions D-199)")?
+            let help = take(ck)?
+            say(ck, "expected `")?
+            say_ty(ck, target)?
+            say(ck, "`, which is not a member of `")?
+            say_ty(ck, i)?
+            say(ck, "`")?
+            let label = take(ck)?
             constrained.report_t0302(ck, msg, hspan, Some(i), Some(help), Some(label))?
         },
     }
@@ -1147,14 +1170,14 @@ pub fn closed_mismatch(
 
 /// The memoized value of a call of a function returning `type` whose
 /// arguments are all literals (D-146); None if not memoized yet.
-pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?state.CtVal {
+pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?CtVal {
     let e = *(ck.hir.expr(h) ?? return Ok(None))
     let HExprKind.Call(call) = e.kind else { return Ok(None) }
     let hir.Callee.Fn(f) = call.func else { return Ok(None) }
     if not ck.memoized(f) { return Ok(None) }
     for i in 0..(call.args.len as usize) {
         let a = *(ck.hir.exprs_of(call.args).get(i) ?? return Ok(None))
-        if helpers.literal_value(ck, a)? is state.CtVal.None {
+        if helpers.literal_value(ck, a)? is CtVal.None {
             return Ok(None)
         }
     }
@@ -1166,7 +1189,7 @@ pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?state.CtVal {
 /// after an error (reported).  The checker's arenas are moved into the
 /// evaluation for its duration (`sema.ct.eval.Lent`, D-1260), its comptime
 /// values (`cvals`) becoming the evaluator's.
-pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!?state.CtVal {
+pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!?CtVal {
     let qs = ck.v.quota_state
     var quota = sema.ct.eval.DEFAULT_QUOTA
     // A generator's compile (phase 12h, D-2267): its manifest's `limit_steps` bounds the sum of all its
@@ -1233,7 +1256,7 @@ pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!
         drain_satisfies(ck)?
     }
     match v {
-        Some(x) => Ok(Some(state.CtVal.V(x))),
+        Some(x) => Ok(Some(CtVal.V(x))),
         None => Ok(None),
     }
 }
@@ -1314,7 +1337,7 @@ unsafe fn init_evaluator_at(
 /// Swaps the parts with the checker's (once to lend them, once to take
 /// them back).
 fn lend_run_parts(ck: &mut Checker, p: &mut RunParts) void {
-    state.lend_parts(
+    lend_parts(
         ck,
         &mut p.hir,
         &mut p.ts,
@@ -1413,16 +1436,7 @@ fn eval_item_in(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId, span: 
             "its value would be lost; use a `const` to keep a computed value (decisions D-137)",
         )?
         let bsp = type_eval.node_span(&ck.ast, body)
-        state.error_full(
-            ck,
-            "T0001",
-            msg,
-            Some(bsp),
-            label,
-            NO_LABELS[..],
-            NO_NOTES[..],
-            Some(help),
-        )?
+        error_full(ck, "T0001", msg, Some(bsp), label, NO_LABELS[..], NO_NOTES[..], Some(help))?
         return Ok()
     }
     let label = txt(ck, "evaluated at compile time here")?
@@ -1433,11 +1447,11 @@ fn eval_item_in(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId, span: 
 /// The HIR of a use of a constant of kind "value" (D-140): an aggregate is
 /// a place in its read-only static data, anything else -- or an aggregate
 /// holding a function value -- rebuilt as literals.
-pub fn const_value_hir(ck: &mut Checker, cv: state.ConstValue, span: Span) Abort!ExprId {
+pub fn const_value_hir(ck: &mut Checker, cv: ConstValue, span: Span) Abort!ExprId {
     let v = match cv.value {
-        state.CtVal.V(v) => v,
-        state.CtVal.Type(t) => sema.ct.value.Value.Type(t),
-        state.CtVal.None => {
+        CtVal.V(v) => v,
+        CtVal.Type(t) => sema.ct.value.Value.Type(t),
+        CtVal.None => {
             if ck.v.defn_checks > 0 {
                 // A code parameter of a template's definition check: not
                 // known, so the code using it is checked but not evaluated
@@ -1450,7 +1464,7 @@ pub fn const_value_hir(ck: &mut Checker, cv: state.ConstValue, span: Span) Abort
     }
     if sema.ct.memory.is_aggregate(&ck.ts, cv.ty) and
         not sema.ct.freeze.has_fn_value(&ck.ct.values, v)? {
-        let obj = state.const_object(ck, cv.ty, v)?
+        let obj = const_object(ck, cv.ty, v)?
         let rt = ck.ts.ref_to(cv.ty, false)?
         let st = ck.hir.add_expr(rt, span, HExprKind.Static(hir.HStatic {
             obj: sema.ct.freeze.mo(obj),
@@ -1588,10 +1602,10 @@ pub fn local_of(ck: &Checker, scopes: &BodyScopes, name: Text, hyg: u32) ?hir.Lo
 /// `local_of` of the bytes `name`.
 pub fn local_named(ck: &Checker, scopes: &BodyScopes, name: []u8, hyg: u32) ?hir.LocalId {
     let sym = ck.ast.names.find(name) ?? return None
-    let hk = state.hkey_find(ck, sym, hyg)
-    var chain = state.scope_chain(ck, scopes.current)
+    let hk = hkey_find(ck, sym, hyg)
+    var chain = scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
-        if state.scope_local(ck, sc, hk) is Some(l) {
+        if scope_local(ck, sc, hk) is Some(l) {
             return Some(l)
         }
     }

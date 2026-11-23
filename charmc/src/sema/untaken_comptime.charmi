@@ -1,0 +1,638 @@
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import sema.body.BodyChecker
+import sema.control
+import sema.control.HKind
+import sema.ct_for
+import sema.expr
+import sema.fnbody
+import sema.hir.ExprId as HId
+import sema.state
+// untaken_comptime: part of the former untaken split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_source
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.stmts
+import sema.trycoalesce
+import sema.trycoalesce_coalesce.alt_some
+import sema.trycoalesce_coalesce.alt_some_block
+import sema.types
+import sema.untaken.CondValue
+import sema.untaken.Narrow
+import sema.untaken.checked_branch
+import sema.untaken.checker_resolve_untaken
+import sema.untaken_hooks.bare_comptime_scalar
+import sema.untaken_hooks.block_end_span
+import sema.untaken_hooks.bool_t
+import sema.untaken_hooks.calls_precheck_instance
+import sema.untaken_hooks.check_block
+import sema.untaken_hooks.diag_items_len
+import sema.untaken_hooks.err_expr
+import sema.untaken_hooks.error_count
+import sema.untaken_hooks.expr_to
+import sema.untaken_hooks.finish_comptime
+import sema.untaken_hooks.get_prechecking
+import sema.untaken_hooks.hkind_of
+import sema.untaken_hooks.is_never
+import sema.untaken_hooks.is_type_type
+import sema.untaken_hooks.narrowed_extend
+import sema.untaken_hooks.narrowed_len
+import sema.untaken_hooks.narrowed_truncate
+import sema.untaken_hooks.narrowings
+import sema.untaken_hooks.node_kind
+import sema.untaken_hooks.range_at
+import sema.untaken_hooks.span_of
+import sema.untaken_hooks.unparen
+import sema.untaken_nodes.kw_span
+import sema.untaken_nodes.runtime_value_hir
+import support.ids.TypeId
+
+/// `comptime if c { .. } else { .. }`: only the branch taken is checked,
+/// and it is the result; an untaken branch is only name-resolved (D-155,
+/// D-159, D-208).
+pub fn check_comptime_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    i: ast.If,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let e_span = span_of(ck, e)
+    let cond = comptime_cond(ck, bc, i.cond)?
+    match cond {
+        CondValue.Error => return err_expr(ck, e_span),
+        CondValue.Unknown => {
+            // A condition the pre-check cannot know checks both branches;
+            // in the branch where `P.satisfies(J)` holds, `P` has `J`'s
+            // members too (phase 4g, decisions D-199).
+            let nar = narrowings(ck, bc, i.cond)?
+            return check_unknown_if(ck, bc, e, i, expected, alt_opt, nar)
+        },
+        _ => {},
+    }
+    var branch: ?ast.NodeId = Some(i.then)
+    var untaken: ?ast.NodeId = i.else_
+    if cond is CondValue.False {
+        branch = i.else_
+        untaken = Some(i.then)
+    }
+    if untaken is Some(u) {
+        // Not type-checked, but name-resolved (phase 4i, D-208); in a
+        // type position (D-161) its value is a type.
+        let as_type = match expected {
+            Some(x) => is_type_type(x),
+            None => false,
+        }
+        resolve_untaken(ck, bc, u, None, as_type)?
+    }
+    let b = branch ?? {
+        let end = block_end_span(&mut ck.ast, i.then)
+        let h8_135 = control.void_t()
+        return trycoalesce.mk_block(&mut ck.hir, h8_135, e_span, None, None, end)
+    }
+    checked_branch(ck, b)?
+    if node_kind(ck, b) is Some(Kind.If(bi)) {
+        return control.check_if(ck, bc, b, bi, expected, alt_opt, None)  // `else if` of a comptime chain (D-040)
+    }
+    check_block(ck, bc, b, expected, alt_opt, None)
+}
+
+pub fn resolve_untaken(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    node: ast.NodeId,
+    pattern: ?ast.NodeId,
+    as_type: bool,
+) Abort!void {
+    checker_resolve_untaken(ck, bc, node, pattern, as_type)
+}
+
+/// The value of a `comptime if` condition: true, false, unknown (the
+/// pre-check cannot know it) or error.
+pub fn comptime_cond(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) Abort!CondValue {
+    comptime_cond_of(ck, bc, cond, "`comptime if` condition")
+}
+
+/// `comptime_cond` for the condition of `what` (a `comptime if` condition, a `comptime match` arm).
+@recursive(max_depth = 512)
+pub fn comptime_cond_of(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cond: ast.NodeId,
+    what: []u8,
+) Abort!CondValue {
+    if negated_short_circuit(ck, cond) is Some(inner) {
+        // `not (a and b)`: the negation of the short-circuited `a and b`.
+        return match comptime_cond_of(ck, bc, inner, what)? {
+            CondValue.True => Ok(CondValue.False),
+            CondValue.False => Ok(CondValue.True),
+            other => Ok(other),
+        }
+    }
+    if short_circuit(ck, cond) is Some(b) {
+        // `a and b` / `a or b`: `b` is checked only when `a` does not decide the
+        // condition, as at run time, so `T.kind_of == .Struct and T.fields.len > 0`
+        // is false for a `u8` instead of N0004 on `fields` (D-3017).
+        let decides = if b.op is ast.Op.And { CondValue.False } else { CondValue.True }
+        let lhs = comptime_cond_of(ck, bc, b.lhs, what)?
+        if lhs is CondValue.Error { return Ok(CondValue.Error) }
+        if same_cond(lhs, decides) {
+            resolve_untaken(ck, bc, b.rhs, None, false)?
+            return Ok(decides)
+        }
+        if not (lhs is CondValue.Unknown) { return comptime_cond_of(ck, bc, b.rhs, what) }
+    }
+    let saved = ct_for.enter_ct_region(ck, bc)?
+    ct_for.select_region(bc, saved, what)?
+    let first = diag_items_len(&mut ck.ds)
+    let errors_before = error_count(&mut ck.ds)
+    let h8_136 = bool_t()
+    let h = expr_to(ck, bc, cond, h8_136)?
+    ct_for.leave_ct_region(bc, saved)?
+    if bc.v.precheck and error_count(&mut ck.ds) == errors_before and ct_for.has_opaque(ck, h) {
+        return Ok(CondValue.Unknown)
+    }
+    if bc.v.precheck and
+        error_count(&mut ck.ds) == errors_before and
+        calls_precheck_instance(ck, h) {
+        // `comptime if mem.disposable(T)`: a call of a generic with the
+        // pre-check's opaque `T` cannot run (D-159, D-279).
+        return Ok(CondValue.Unknown)
+    }
+    let h8_5 = span_of(ck, cond)
+    let res = finish_comptime(
+        ck,
+        h,
+        first,
+        errors_before,
+        h8_5,
+        "evaluating this `comptime if` condition",
+    )?
+    if not res.ok { return Ok(CondValue.Error) }
+    if res.is_true { return Ok(CondValue.True) }
+    Ok(CondValue.False)
+}
+
+/// A type match `comptime match S { A | B => x, _ => y }` (D-3011): the arms are tried in order, each as the
+/// `comptime if` condition `S == A or S == B` (so a type equals exactly as `==` folds it); the first that holds, or
+/// `_`, is checked and the others are only name-resolved.  When the pre-check of a generic cannot know a condition,
+/// the match is checked as the `comptime if` chain it means.  No arm and no `_`: C0103.
+/// The operand of a `not` condition whose operand is an `and` / `or`.
+pub fn negated_short_circuit(ck: &mut Checker, cond: ast.NodeId) ?ast.NodeId {
+    let Some(Kind.Unary(u)) = node_kind(ck, unparen(ck, cond)) else { return None }
+    if not (u.op is ast.Op.Not) or short_circuit(ck, u.operand) is None { return None }
+    Some(u.operand)
+}
+
+/// The `and` / `or` a condition is, under any parentheses.
+pub fn short_circuit(ck: &mut Checker, cond: ast.NodeId) ?ast.Binary {
+    let Some(Kind.Binary(b)) = node_kind(ck, unparen(ck, cond)) else { return None }
+    if b.op is ast.Op.And or b.op is ast.Op.Or { Some(b) } else { None }
+}
+
+pub fn same_cond(a: CondValue, b: CondValue) bool {
+    match (a, b) {
+        (CondValue.True, CondValue.True) => true,
+        (CondValue.False, CondValue.False) => true,
+        _ => false,
+    }
+}
+
+pub fn check_comptime_match(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    m: ast.Match,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let e_span = span_of(ck, e)
+    repeated_arm_types(ck, m)?
+    var taken: ?ast.MatchArm = None
+    var i: u32 = 0
+    while i < m.arms.len and taken is None {
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(&mut ck.ast, m.arms, i)) else {
+            return Err(Abort.Internal)
+        }
+        i += 1
+        if node_kind(ck, a.pattern) is Some(Kind.WildPat) {
+            taken = Some(a)
+            break
+        }
+        let cond = type_arm_cond(ck, m.scrutinee, a.pattern)?
+        match comptime_cond_of(ck, bc, cond, "`comptime match` arm")? {
+            CondValue.Error => return err_expr(ck, e_span),
+            CondValue.Unknown => {
+                let chain = type_match_chain(ck, m)?
+                let Some(Kind.If(ci)) = node_kind(ck, chain) else { return Err(Abort.Internal) }
+                return control.check_if(ck, bc, chain, ci, expected, alt_opt, None)
+            },
+            CondValue.True => { taken = Some(a) },
+            CondValue.False => {},
+        }
+    }
+    var k: u32 = 0
+    while k < m.arms.len {
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(&mut ck.ast, m.arms, k)) else {
+            return Err(Abort.Internal)
+        }
+        k += 1
+        let is_taken = match taken {
+            Some(t) => t.body.i == a.body.i,
+            None => false,
+        }
+        if is_taken { continue }
+        if k > i { resolve_type_arm(ck, bc, a.pattern)? }  // not evaluated: its types are only name-resolved
+        resolve_untaken(ck, bc, a.body, None, false)?
+    }
+    let Some(arm) = taken else {
+        no_type_arm(ck, bc, m)?
+        return err_expr(ck, e_span)
+    }
+    checked_branch(ck, arm.body)?
+    if node_kind(ck, arm.body) is Some(Kind.Block(_)) {
+        return check_block(ck, bc, arm.body, expected, alt_opt, None)
+    }
+    expr.check_expr(ck, bc, arm.body, expected)
+}
+
+/// `S == A or S == B ..` for a type arm's pattern (a `LitPat` or an `OrPat` of them), at the pattern's span.
+/// T0203 for a type in a `comptime match` arm spelled as a type of an earlier arm (`u8 => .., u8 => ..`): it never
+/// matches, as a repeated pattern of a plain `match` never does.  Compared as written, so it does not depend on the
+/// instance (D-3017).
+pub fn repeated_arm_types(ck: &mut Checker, m: ast.Match) Abort!void {
+    for i in 0..m.arms.len {
+        let pattern = arm_pattern(ck, m, i)?
+        var j: u32 = 0
+        while j < arm_type_count(ck, pattern) {
+            let sp = span_of(ck, arm_type_at(ck, pattern, j) ?? return Err(Abort.Internal))
+            if first_spelled_as(ck, m, i, j, sp)? is Some(first) {
+                report_repeated_arm_type(ck, sp, first)?
+            }
+            j += 1
+        }
+    }
+    Ok()
+}
+
+/// The pattern of arm `i` of `m`.
+pub fn arm_pattern(ck: &mut Checker, m: ast.Match, i: u32) Abort!ast.NodeId {
+    let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(&mut ck.ast, m.arms, i)) else {
+        return Err(Abort.Internal)
+    }
+    Ok(a.pattern)
+}
+
+/// The span of the first arm type of `m` before type `j` of arm `i` that is spelled as `sp`.
+pub fn first_spelled_as(ck: &mut Checker, m: ast.Match, i: u32, j: u32, sp: Span) Abort!?Span {
+    var ai: u32 = 0
+    while ai <= i {
+        let pattern = arm_pattern(ck, m, ai)?
+        var aj: u32 = 0
+        while aj < arm_type_count(ck, pattern) and (ai < i or aj < j) {
+            let other = span_of(ck, arm_type_at(ck, pattern, aj) ?? return Err(Abort.Internal))
+            if spelled(&ck.ds, other) == spelled(&ck.ds, sp) { return Ok(Some(other)) }
+            aj += 1
+        }
+        ai +%= 1
+    }
+    Ok(None)
+}
+
+pub fn spelled(ds: &Diagnostics, sp: Span) []u8 {
+    ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+pub fn report_repeated_arm_type(ck: &mut Checker, sp: Span, first: Span) Abort!void {
+    say(ck, "unreachable `comptime match` arm type: `")?
+    say_source(ck, sp)?
+    say(ck, "` is already matched by an earlier arm")?
+    let msg = take(ck)?
+    let label = txt(ck, "never matches")?
+    say(ck, "`")?
+    say_source(ck, first)?
+    say(ck, "` first matched here")?
+    let sec = Label { span: first, message: take(ck)? }
+    let help = txt(
+        ck,
+        "remove it: the first arm that matches a type is the one that runs (decisions D-068)",
+    )?
+    error_full(ck, "T0203", msg, Some(sp), label, &[sec], &expr.NO_NOTES, Some(help))?
+    Ok()
+}
+
+pub fn type_arm_cond(
+    ck: &mut Checker,
+    scrutinee: ast.NodeId,
+    pattern: ast.NodeId,
+) Abort!ast.NodeId {
+    let sp = span_of(ck, pattern)
+    var cond: ?ast.NodeId = None
+    var j: u32 = 0
+    while j < arm_type_count(ck, pattern) {
+        let ty = arm_type_at(ck, pattern, j) ?? return Err(Abort.Internal)
+        j += 1
+        let one = binary(&mut ck.ast, sp, ast.Op.Eq, scrutinee, ty)?
+        cond = Some(
+            match cond {
+                Some(c) => binary(&mut ck.ast, sp, ast.Op.Or, c, one)?,
+                None => one,
+            },
+        )
+    }
+    Ok(cond ?? return Err(Abort.Internal))
+}
+
+pub fn binary(
+    ar: &mut Ast,
+    sp: Span,
+    op: ast.Op,
+    lhs: ast.NodeId,
+    rhs: ast.NodeId,
+) Abort!ast.NodeId {
+    ar.add(sp, Kind.Binary(ast.Binary {
+        op: op,
+        lhs: lhs,
+        rhs: rhs,
+        op_span: None,
+        hygiene: 0
+    }))
+}
+
+/// How many types a type arm's pattern names: an `OrPat`'s alternatives, one `LitPat`, none for `_`.
+pub fn arm_type_count(ck: &mut Checker, pattern: ast.NodeId) u32 {
+    match node_kind(ck, pattern) {
+        Some(Kind.OrPat(o)) => o.alts.len,
+        Some(Kind.LitPat(_)) => 1,
+        _ => 0,
+    }
+}
+
+/// The `j`th type expression of a type arm's pattern.
+pub fn arm_type_at(ck: &mut Checker, pattern: ast.NodeId, j: u32) ?ast.NodeId {
+    let alt = match node_kind(ck, pattern) {
+        Some(Kind.OrPat(o)) => range_at(&mut ck.ast, o.alts, j),
+        _ => pattern,
+    }
+    match node_kind(ck, alt) {
+        Some(Kind.LitPat(l)) => Some(l.value),
+        _ => None,
+    }
+}
+
+/// Name-resolves the types of an arm that was not evaluated.
+pub fn resolve_type_arm(ck: &mut Checker, bc: &mut BodyChecker, pattern: ast.NodeId) Abort!void {
+    var j: u32 = 0
+    while j < arm_type_count(ck, pattern) {
+        if arm_type_at(ck, pattern, j) is Some(ty) { resolve_untaken(ck, bc, ty, None, true)? }
+        j += 1
+    }
+    Ok()
+}
+
+/// The `comptime if` chain a type match means, for a pre-check that cannot know its conditions: an arm without
+/// `_` after it ends in `loop {}` (never), as a match over the instance's type is checked again with that type.
+pub fn type_match_chain(ck: &mut Checker, m: ast.Match) Abort!ast.NodeId {
+    var tail: ?ast.NodeId = None
+    var i = m.arms.len
+    while i > 0 {
+        i -= 1
+        let Some(Kind.MatchArm(a)) = node_kind(ck, range_at(&mut ck.ast, m.arms, i)) else {
+            return Err(Abort.Internal)
+        }
+        let body = as_block(ck, a.body)?
+        if node_kind(ck, a.pattern) is Some(Kind.WildPat) {
+            tail = Some(body)
+            continue
+        }
+        let sp = span_of(ck, a.pattern)
+        let otherwise = tail ?? {
+            let empty = block_of(&mut ck.ast, sp, None)?
+            let never = ck.ast.add(sp, Kind.Loop(ast.Loop {
+                body: empty,
+                origin: ast.LOOP_PLAIN
+            }))?
+            block_of(&mut ck.ast, sp, Some(never))?
+        }
+        let cond = type_arm_cond(ck, m.scrutinee, a.pattern)?
+        tail = Some(ck.ast.add(sp, Kind.If(ast.If {
+                cond: cond,
+                then: body,
+                else_: Some(otherwise),
+                is_comptime: true,
+                lowered: None,
+            }))?)
+    }
+    Ok(tail ?? return Err(Abort.Internal))
+}
+
+/// `body` itself when it is a block, else a block whose tail it is.
+pub fn as_block(ck: &mut Checker, body: ast.NodeId) Abort!ast.NodeId {
+    if node_kind(ck, body) is Some(Kind.Block(_)) { return Ok(body) }
+    let sp = span_of(ck, body)
+    block_of(&mut ck.ast, sp, Some(body))
+}
+
+pub fn block_of(ar: &mut Ast, sp: Span, tail: ?ast.NodeId) Abort!ast.NodeId {
+    ar.add(sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: tail,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// C0103: no arm of a type match matches the scrutinee's type, and there is no `_`.
+pub fn no_type_arm(ck: &mut Checker, bc: &mut BodyChecker, m: ast.Match) Abort!void {
+    let t = fnbody.eval_type(ck, bc, m.scrutinee)?
+    say(ck, "no arm of this `comptime match` matches `")?
+    say_ty(ck, t)?
+    say(ck, "`")?
+    let msg = take(ck)?
+    let label = txt(ck, "this type")?
+    say(ck, "add an arm `")?
+    say_ty(ck, t)?
+    say(
+        ck,
+        " => ..`, or `_ => ..` for every other type (`_ => @compile_error(..)` to refuse it with a message)",
+    )?
+    let help = take(ck)?
+    let sp = span_of(ck, m.scrutinee)
+    error_full(ck, "C0103", msg, Some(sp), label, &expr.NO_LABELS, &expr.NO_NOTES, Some(help))
+}
+
+/// The generic pre-check of a `comptime if` whose condition it cannot
+/// know: both branches are checked, an `HIf` on an opaque condition
+/// (D-159); `narrow`: the run of narrowings for the then-branch (D-199).
+pub fn check_unknown_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    i: ast.If,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    narrow: ?Narrow,
+) Abort!HId {
+    if get_prechecking(ck) > 0 {
+        // The names of both branches are real errors, not pre-check ones to
+        // drop (phase 4i, D-208).
+        resolve_untaken(ck, bc, i.then, None, false)?
+        if i.else_ is Some(x) {
+            resolve_untaken(ck, bc, x, None, false)?
+        }
+    }
+    checked_branch(ck, i.then)?  // both are checked, for linearity
+    if i.else_ is Some(x) {
+        checked_branch(ck, x)?
+    }
+    bc.v.ct_unknown +%= 1
+    let n_before = narrowed_len(&mut bc.pats)
+    if narrow is Some(nw) {
+        narrowed_extend(ck, &mut bc.pats, nw)?
+    }
+    var then: HId = 0
+    match i.else_ {
+        None => {
+            let vt = control.void_t()
+            then = check_block(ck, bc, i.then, Some(vt), None, None)?
+        },
+        Some(_) => { then = check_block(ck, bc, i.then, expected, alt_opt, None)? },
+    }
+    narrowed_truncate(&mut bc.pats, n_before)
+    var els: ?HId = None
+    if i.else_ is Some(x) {
+        els = Some(control.check_else(ck, bc, x, expected, alt_opt, None)?)
+    }
+    bc.v.ct_unknown -%= 1
+    var ty = control.void_t()
+    if els is Some(el0) {
+        var el = el0
+        let tt = trycoalesce.hty_of(ck, then)
+        let et = trycoalesce.hty_of(ck, el)
+        let any_opt = match alt_opt {
+            Some(ao) => tt == ao or et == ao,
+            None => false,
+        }
+        if is_never(tt) and is_never(et) {
+            ty = control.never_t()
+        } else if any_opt {
+            let ao = alt_opt?
+            then = alt_some_block(ck, bc, then, ao)?  // a `?T` tail of a `??` alternative (D-111)
+            el = alt_some(ck, bc, el, ao)?
+            ty = ao
+        } else if expected.is_some() {
+            ty = expected ?? ty
+        } else if is_never(tt) {
+            ty = et
+        } else if is_never(et) or tt == et {
+            ty = tt
+        } else {
+            ty = trycoalesce.any_free_t()
+        }
+        if not (hkind_of(ck, el) as u32 == HKind.Block as u32) and
+            not (hkind_of(ck, el) as u32 == HKind.If as u32) {
+            let esp = stmts.hspan(ck, el)
+            let h8_137 = trycoalesce.hty_of(ck, el)
+            el = trycoalesce.mk_block(&mut ck.hir, h8_137, esp, None, Some(el), esp)?
+        }
+        els = Some(el)
+    }
+    let csp = span_of(ck, i.cond)
+    let h8_138 = bool_t()
+    let c = trycoalesce.mk_opaque(ck, h8_138, csp, None)?
+    let e_span = span_of(ck, e)
+    control.mk_if(&mut ck.hir, ty, e_span, c, then, els, kw_span(e_span, 8))
+}
+
+pub fn check_comptime_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId) Abort!HId {
+    ct_for.check_comptime_for(ck, bc, e)
+}
+
+/// `comptime { ... }` in run-time code (spec 6.1, D-040, D-137, D-144):
+/// checked as a comptime region, evaluated once and replaced by its value.
+pub fn check_comptime_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let saved = ct_for.enter_ct_region(ck, bc)?
+    let returnable = control.has_hfn(&mut bc.v)
+    bc.ct.return_ok = returnable
+    let first = diag_items_len(&mut ck.ds)
+    let errors_before = error_count(&mut ck.ds)
+    let h = check_block(ck, bc, b, expected, alt_opt, None)?
+    ct_for.leave_ct_region(bc, saved)?
+    if bc.v.precheck and trycoalesce.hty_of(ck, h) == types.NEVER {
+        // A pre-check's `comptime @compile_error_at(..)` (`builtins.precheck_compile_error`) diverges, as
+        // `@compile_error` does, also in a branch of a condition the pre-check cannot know: not evaluated.
+        return Ok(h)
+    }
+    let errors_checked = error_count(&mut ck.ds)
+    let b_span = span_of(ck, b)
+    let end = block_end_span(&mut ck.ast, b)
+    if returnable { ck.v.ct_return_ty = Some(trycoalesce.hfn_ret(ck, bc)) }
+    ck.v.ct_returned = state.CT_NOT_RETURNED
+    let res = finish_comptime(
+        ck,
+        h,
+        first,
+        errors_before,
+        b_span,
+        "evaluating this `comptime` block",
+    )?
+    ck.v.ct_return_ty = None
+    let returned = ck.v.ct_returned
+    ck.v.ct_returned = state.CT_NOT_RETURNED
+    let h8_140 = control.err_type(ck)
+    if not res.ok {
+        // `comptime @compile_error_at(..)` (a `never` block) reported its
+        // error when evaluated: like `@compile_error`, the rest of the
+        // instance is not checked, so it adds no errors that follow from it
+        // (D-157, D-1753, D-3271).  Not in a pre-check, whose errors may be
+        // artefacts (D-148).
+        let diverged = trycoalesce.hty_of(ck, h) == types.NEVER
+        if diverged and not bc.v.precheck and error_count(&mut ck.ds) > errors_checked {
+            bc.v.ct_stopped = true
+        }
+        return trycoalesce.mk_block(&mut ck.hir, h8_140, b_span, None, None, end)
+    }
+    if returned != state.CT_NOT_RETURNED {
+        // A `return` ended the evaluation: the block is `return <value>`.
+        let v = runtime_value_hir(ck, res, b_span, "the value this `comptime` block returns")?
+        fnbody.mark_result(ck, bc, v)?
+        let ret = control.mk_return(
+            &mut ck.hir,
+            b_span,
+            Some(v),
+            returned == state.CT_RETURNED_ERROR,
+        )?
+        // Typed as the block, so `let k = comptime { .. }` still infers `k`.
+        return trycoalesce.mk_block(
+            &mut ck.hir,
+            trycoalesce.hty_of(ck, h),
+            b_span,
+            None,
+            Some(ret),
+            end,
+        )
+    }
+    let value_hir = runtime_value_hir(ck, res, b_span, "the value of this `comptime` block")?
+    let vt = trycoalesce.hty_of(ck, value_hir)
+    if bare_comptime_scalar(&mut ck.ts, vt) { return Ok(value_hir) }
+    trycoalesce.mk_block(&mut ck.hir, vt, b_span, None, Some(value_hir), end)
+}

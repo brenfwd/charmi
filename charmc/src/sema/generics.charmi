@@ -22,6 +22,38 @@ import diagnostics.Abort
 import diagnostics.Span
 import diagnostics.Text
 import sema.hir.FnId
+import sema.state_say.say
+import sema.state_say.sym_text
+import sema.state_say.sym_tname
+import sema.state_say.ttext_to_ds
+import sema.state_say.say_ts_text
+import sema.state_say.say_sym
+import sema.state_say.say_text
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_report.error_full
+import sema.state_report.enter
+import sema.state_report.leave
+import sema.state_env.EnvEntry
+import sema.state_env.env_new
+import sema.state_env.inst_bind_push
+import sema.state_env.assoc_first
+import sema.state_env.assoc_next
+import sema.state_env.env_define_param
+import sema.state_env.CParamRec
+import sema.state_values.CtVal
+import sema.state_values.ConstValue
+import sema.state_values.InstBind
+import sema.state_values.type_key_into
+import sema.type_eval_lookup.comptime_param_type
+import sema.type_eval_lookup
+import sema.type_eval_lookup.Entry
+import sema.type_eval_lookup.scope_entry
+import sema.type_eval_lookup.lookup_name
+import sema.types_preds.constraint_of
+import sema.types_names.put_bound
+import sema.types_names.write_type
+import sema.types_walk.contains_param
 import support.ids
 import support.ids.NodeId
 import support.ids.SymId
@@ -118,7 +150,7 @@ pub fn precheck_only_fn(ck: &mut Checker, sym: SymId) Abort!bool {
     defer var binds = List(Bind).init(ck.alloc)
     fnbody.comptime_binds(ck, sym, &mut binds)?
     for b in binds.as_slice() {
-        if b.kind == BIND_TYPE and types.contains_param(&ck.ts, b.ty)? {
+        if b.kind == BIND_TYPE and contains_param(&ck.ts, b.ty)? {
             return Ok(true)
         }
         if b.kind == BIND_OPAQUE {
@@ -157,9 +189,9 @@ pub fn assert_free_shadowed(ck: &mut Checker, sym: SymId) Abort!bool {
         }
     }
     let smod = sym_module(ck, sym)
-    let prev = state.enter(ck, smod)
+    let prev = enter(ck, smod)
     let found = lookup_defined(ck, "assert_free")
-    state.leave(ck, prev)
+    leave(ck, prev)
     found
 }
 
@@ -188,23 +220,23 @@ pub fn precheck_binds(
     // `R.LocalScope(sym.env)`: a later parameter's type sees the earlier
     // ones (`comptime S: Sink(T)`, a late constraint, D-199).
     let senv = state.fn_sema(ck, sym).env
-    let scope = state.env_new(ck, senv)?
+    let scope = env_new(ck, senv)?
     var i: u32 = 0
     while i < d.params.len {
         let p = param_node(ck, d, i) ?? break
         i +%= 1
         if not p.is_comptime { continue }
         let smod = sym_module(ck, sym)
-        let prev = state.enter(ck, smod)
+        let prev = enter(ck, smod)
         let first = ck.ds.len()
         interfaces.begin_precheck(ck)
         // a closure bound's result may be `_` (D-3031)
         let is_bound = ct_for.closure_bound(ck, ck.ast.list(d.params), (i -% 1) as usize).is_some()
         ck.v.result_hole_ok = is_bound
-        let r = type_eval.comptime_param_type(ck, p.ty, o, Some(scope))
+        let r = comptime_param_type(ck, p.ty, o, Some(scope))
         ck.v.result_hole_ok = false
         interfaces.end_precheck(ck)
-        state.leave(ck, prev)
+        leave(ck, prev)
         let ptr = r?
         let (pty, cons) = (ptr.ty, ptr.constraint)
         // `comptime F: fn(&mut T) _` bounds the type parameter `F` (`f: F`), as a call binds it
@@ -213,7 +245,7 @@ pub fn precheck_binds(
         // What the opaque parameters make fail is the instances' to report
         // (D-161).
         diagnostics.drop_precheck_errors(&mut ck.ds, first)
-        let name = state.sym_tname(ck, p.name)?
+        let name = sym_tname(ck, p.name)?
         if pty == types.TYPE {
             // A constrained parameter has its interface's members (D-195).
             let is_linear = not has_text(ck, exempt, ck.ast.names.get(p.name))
@@ -225,17 +257,17 @@ pub fn precheck_binds(
                 lin.push(name)?
             }
             binds.push(Bind { name: name, kind: BIND_TYPE, ty: pt })?
-            define_bind(ck, scope, p, state.ConstValue {
+            define_bind(ck, scope, p, ConstValue {
                 kind: state.CV_TYPE,
                 ty: types.TYPE,
-                value: state.CtVal.Type(pt)
+                value: CtVal.Type(pt)
             })?
         } else {
             binds.push(Bind { name: name, kind: BIND_OPAQUE, ty: pty })?
-            define_bind(ck, scope, p, state.ConstValue {
+            define_bind(ck, scope, p, ConstValue {
                 kind: state.CV_OPAQUE,
                 ty: pty,
-                value: state.CtVal.None
+                value: CtVal.None
             })?
         }
     }
@@ -252,7 +284,7 @@ pub fn check_comptime_defaults(ck: &mut Checker, sym: SymId) Abort!void {
     defer var params = List(Text).init(ck.alloc)
     var j: u32 = 0
     while j < d.params.len {
-        if param_node(ck, d, j) is Some(q) { params.push(state.sym_tname(ck, q.name)?)? }
+        if param_node(ck, d, j) is Some(q) { params.push(sym_tname(ck, q.name)?)? }
         j +%= 1
     }
     var i: u32 = 0
@@ -275,30 +307,30 @@ fn check_comptime_default(
     let Some(dn) = consts.param_default_node(ck, sym, i) else { return Ok() }
     let node = ast.NodeId { i: dn }
     if mentions_name(ck, node, params) or mentions_name(ck, ty, params) { return Ok() }
-    let prev = state.enter(ck, sym_module(ck, sym))
+    let prev = enter(ck, sym_module(ck, sym))
     let env = state.fn_sema(ck, sym).env
-    let pr = type_eval.comptime_param_type(ck, ty, sym_owner(&ck.res, sym), env)
+    let pr = comptime_param_type(ck, ty, sym_owner(&ck.res, sym), env)
     let r = match pr {
         Ok(pt) => default_against(ck, sym, i, node, pt.ty, env),
         Err(e) => Err(e),
     }
-    state.leave(ck, prev)
+    leave(ck, prev)
     r
 }
 
 /// T0001 at the default of the `type` parameter `i` of `sym` that is a value.
 fn not_a_type_default(ck: &mut Checker, sym: SymId, i: u32, node: ast.NodeId) Abort!void {
     let pname = consts.param_decl(ck, sym, i)?.name
-    state.say(ck, "the default of the comptime parameter `")?
-    state.say_sym(ck, pname)?
-    state.say(ck, "` must be a type, but this is a value")?
-    let msg = state.take(ck)?
-    let label = state.txt(ck, "a value, not a type")?
-    state.say(ck, "write a type after `=` (`comptime ")?
-    state.say_sym(ck, pname)?
-    state.say(ck, ": type = u32`), or declare the parameter with the value's type")?
-    let help = state.take(ck)?
-    state.error_full(
+    say(ck, "the default of the comptime parameter `")?
+    say_sym(ck, pname)?
+    say(ck, "` must be a type, but this is a value")?
+    let msg = take(ck)?
+    let label = txt(ck, "a value, not a type")?
+    say(ck, "write a type after `=` (`comptime ")?
+    say_sym(ck, pname)?
+    say(ck, ": type = u32`), or declare the parameter with the value's type")?
+    let help = take(ck)?
+    error_full(
         ck,
         "T0001",
         msg,
@@ -338,10 +370,10 @@ fn default_against(
 }
 
 /// `scope.define(p.name, cv)` for `precheck_binds` (`_` defines nothing).
-fn define_bind(ck: &mut Checker, scope: ScopeId, p: ast.Param, cv: state.ConstValue) Abort!void {
-    let name = state.sym_text(ck, p.name)?
+fn define_bind(ck: &mut Checker, scope: ScopeId, p: ast.Param, cv: ConstValue) Abort!void {
+    let name = sym_text(ck, p.name)?
     if ck.ds.get_text(name) == "_" { return Ok() }
-    state.env_define_param(ck, state.EnvEntry {
+    env_define_param(ck, EnvEntry {
         scope: scope,
         name: name,
         hygiene: p.hygiene as i64,
@@ -520,8 +552,8 @@ fn exempt_key(ck: &mut Checker, exempt: []Text) Abort!Text {
     ck.reports.buf.clear()
     for k in 0..names.len() {
         let t = *(names.get(k) ?? break)
-        if k > 0 { state.say(ck, ",")? }
-        state.say_ts_text(ck, t)?
+        if k > 0 { say(ck, ",")? }
+        say_ts_text(ck, t)?
     }
     names.deinit()
     state.take_tname(ck)
@@ -735,11 +767,11 @@ pub fn precheck_constructor(ck: &mut Checker, sym: SymId, constrained: bool) Abo
         },
         _ => {
             defer var assoc = List(SymId).init(ck.alloc)
-            var ai = state.assoc_first(ck, fty)
+            var ai = assoc_first(ck, fty)
             while ai != ids.NONE {
                 let a = *(ck.syms.struct_assoc_order.get(ai as usize) ?? break)
                 assoc.push(a.sym)?
-                ai = state.assoc_next(ck, ai)
+                ai = assoc_next(ck, ai)
             }
             for asym in assoc.as_slice() {
                 let s = *(ck.res.syms.get(asym) ?? continue)
@@ -772,11 +804,11 @@ pub fn precheck_constructor(ck: &mut Checker, sym: SymId, constrained: bool) Abo
                     }
                     let oty = other.ty ?? continue
                     var found: ?SymId = None
-                    var ai2 = state.assoc_first(ck, oty)
+                    var ai2 = assoc_first(ck, oty)
                     while ai2 != ids.NONE {
                         let a2 = *(ck.syms.struct_assoc_order.get(ai2 as usize) ?? break)
                         if same_sym_name(ck, a2.sym, asym) { found = Some(a2.sym) }
-                        ai2 = state.assoc_next(ck, ai2)
+                        ai2 = assoc_next(ck, ai2)
                     }
                     tgt = found ?? continue
                     pick = other
@@ -863,9 +895,9 @@ pub fn probe_constraints(ck: &mut Checker, sym: SymId) Abort!void {
                 state.set_fsema(ck, sym, g)?
             }
             let smod = sym_module(ck, sym)
-            let prev = state.enter(ck, smod)
+            let prev = enter(ck, smod)
             let cons = declared_constraint(ck, p.ty, sym, &earlier, pi -% 1)
-            state.leave(ck, prev)
+            leave(ck, prev)
             if cons? is Some(c) {
                 if ps.get_mut(idx) is Some(cp) {
                     cp.is_type = true
@@ -876,7 +908,7 @@ pub fn probe_constraints(ck: &mut Checker, sym: SymId) Abort!void {
                 state.set_fsema(ck, sym, g)?
             }
         }
-        let name = state.sym_tname(ck, p.name)?
+        let name = sym_tname(ck, p.name)?
         earlier.push(name)?
     }
     set_comptime_params(ck, sym, &ps)?
@@ -927,7 +959,7 @@ fn definition_check_real(ck: &mut Checker, sym: SymId) Abort!void {
     var any_constrained = false
     var full = true
     for b in binds.as_slice() {
-        if b.kind == BIND_TYPE and types.constraint_of(&ck.ts, b.ty).is_some() {
+        if b.kind == BIND_TYPE and constraint_of(&ck.ts, b.ty).is_some() {
             any_constrained = true
             note_free_items(ck, b.ty, b.name, &exempt)?
         } else {
@@ -1034,7 +1066,7 @@ pub fn declare_template(ck: &mut Checker, sym: SymId) Abort!void {
             Some(Kind.Name(n)) => ck.ast.names.get(n.ident) == "type",
             _ => false,
         }
-        let name = state.sym_tname(ck, p.name)?
+        let name = sym_tname(ck, p.name)?
         // A value parameter may be constrained by an interface: found by
         // `probe_constraints` once signatures are declared (4g).
         ps.push(CParam { name: name, is_type: is_type, constraint: None })?
@@ -1078,8 +1110,8 @@ pub fn env_defines(ck: &mut Checker, sym: SymId, name: []u8) Abort!bool {
     let env = state.fn_sema(ck, sym).env
     if env is None { return Ok(false) }
     let nm = ck.ast.intern(name)?
-    match type_eval.scope_entry(ck, env, nm, 0)? {
-        type_eval.Entry.None => Ok(false),
+    match scope_entry(ck, env, nm, 0)? {
+        Entry.None => Ok(false),
         _ => Ok(true),
     }
 }
@@ -1087,7 +1119,7 @@ pub fn env_defines(ck: &mut Checker, sym: SymId, name: []u8) Abort!bool {
 // TEMP(8s): `self.lookup_name(name, None) is not None` in the current
 // module (8h).
 pub fn lookup_defined(ck: &mut Checker, name: []u8) Abort!bool {
-    Ok(type_eval.lookup_name(ck, name, None, 0)?.is_some())
+    Ok(lookup_name(ck, name, None, 0)?.is_some())
 }
 
 // TEMP(8s): `leading_assert_free(d)`: the names a leading `comptime
@@ -1124,7 +1156,7 @@ pub fn precheck_errors(
         None => return Err(Abort.Internal),
     }
     defer var names = List(Text).init(ck.alloc)
-    for t in lin { names.push(state.ttext_to_ds(ck, t)?)? }
+    for t in lin { names.push(ttext_to_ds(ck, t)?)? }
     diagnostics.precheck_errors(&mut ck.ds, first, qual, Some(span), &names, full)
 }
 
@@ -1167,15 +1199,15 @@ pub fn new_precheck_sym(ck: &mut Checker, sym: SymId, binds: []Bind) Abort!SymId
     state.set_fn_sema(ck, inst, fs)?
     let no_span = Span { file: ids.NONE, start: 0, end: 0, expansion: ids.NONE }
     for bd in binds {
-        let nm = state.ttext_to_ds(ck, bd.name)?
+        let nm = ttext_to_ds(ck, bd.name)?
         let cv = if bd.kind == BIND_TYPE {
-            state.ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: state.CtVal.Type(bd.ty) }
+            ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(bd.ty) }
         } else if bd.kind == BIND_OPAQUE {
-            state.ConstValue { kind: state.CV_OPAQUE, ty: bd.ty, value: state.CtVal.None }
+            ConstValue { kind: state.CV_OPAQUE, ty: bd.ty, value: CtVal.None }
         } else {
-            state.ConstValue { kind: state.CV_ERROR, ty: bd.ty, value: state.CtVal.None }
+            ConstValue { kind: state.CV_ERROR, ty: bd.ty, value: CtVal.None }
         }
-        state.inst_bind_push(ck, state.InstBind {
+        inst_bind_push(ck, InstBind {
             sym: inst,
             name: nm,
             cv: cv,
@@ -1207,7 +1239,7 @@ pub fn hfn_is_precheck(h: &Hir, f: FnId) bool {
 pub fn hfn_mark_precheck(ck: &mut Checker, f: FnId, lin: []Text) Abort!void {
     errdefer var names = List(Text).init(ck.alloc)
     for t in lin {
-        let d = state.ttext_to_ds(ck, t)?
+        let d = ttext_to_ds(ck, t)?
         names.push(d)?
     }
     let run = ck.hir.text_run(&names)?
@@ -1243,7 +1275,7 @@ pub fn set_comptime_params(ck: &mut Checker, sym: SymId, ps: []CParam) Abort!voi
     let start = ck.insts.cparams.len()
     if start >= 0xffff_ffff or ps.len >= 0xffff_ffff { return Err(Abort.Internal) }
     for p in ps {
-        ck.insts.cparams.push(state.CParamRec {
+        ck.insts.cparams.push(CParamRec {
             sym: sym,
             name: p.name,
             is_type: p.is_type,
@@ -1286,7 +1318,7 @@ pub fn declared_constraint(
     if ck.insts.param_types_evaluating().insert(key) is Err(_) {
         return Err(Abort.Internal)
     }
-    let r = type_eval.declared_constraint(ck, ty, owner, env)
+    let r = type_eval_lookup.declared_constraint(ck, ty, owner, env)
     let _ = ck.insts.param_types_evaluating().remove(&key)
     r
 }
@@ -1346,13 +1378,13 @@ pub fn precheck_instance_type(ck: &mut Checker, sym: SymId, binds: []Bind) Abort
         shown.extend_from_slice(&nm)?
         if b.kind == BIND_TYPE {
             canon.extend_from_slice("type:")?
-            state.type_key_into(ck, &mut canon, b.ty)?
+            type_key_into(ck, &mut canon, b.ty)?
             shown.extend_from_slice(" = ")?
-            types.write_type(&ck.ts, b.ty, &mut shown)?
-            let cv = state.ConstValue {
+            write_type(&ck.ts, b.ty, &mut shown)?
+            let cv = ConstValue {
                 kind: state.CV_TYPE,
                 ty: types.TYPE,
-                value: state.CtVal.Type(b.ty)
+                value: CtVal.Type(b.ty)
             }
             tb.push(sema.templates.Binding {
                 name: name,
@@ -1364,7 +1396,7 @@ pub fn precheck_instance_type(ck: &mut Checker, sym: SymId, binds: []Bind) Abort
             canon.extend_from_slice("opaque:")?
             canon.extend_from_slice(&nm)?
             shown.extend_from_slice(" = ?")?
-            let cv = state.ConstValue { kind: state.CV_OPAQUE, ty: b.ty, value: state.CtVal.None }
+            let cv = ConstValue { kind: state.CV_OPAQUE, ty: b.ty, value: CtVal.None }
             tb.push(sema.templates.Binding {
                 name: name,
                 cv: cv,
@@ -1374,12 +1406,12 @@ pub fn precheck_instance_type(ck: &mut Checker, sym: SymId, binds: []Bind) Abort
         }
     }
     nm.deinit()
-    state.say_text(ck, qual)?
-    state.say(ck, "(")?
-    state.say(ck, &shown)?
-    state.say(ck, ")")?
+    say_text(ck, qual)?
+    say(ck, "(")?
+    say(ck, &shown)?
+    say(ck, ")")?
     shown.deinit()
-    let display = state.take(ck)?
+    let display = take(ck)?
     let r = templates.instantiate(
         ck,
         sym,
@@ -1405,15 +1437,15 @@ pub fn precheck_instance_type(ck: &mut Checker, sym: SymId, binds: []Bind) Abort
         args: hir.NO_EXPRS
     }))?
     let errors_before = ck.ds.error_count()
-    state.say(ck, "making the type of `")?
-    state.say_text(ck, qual)?
-    state.say(ck, "` for the linear pre-check")?
-    let label = state.take(ck)?
+    say(ck, "making the type of `")?
+    say_text(ck, qual)?
+    say(ck, "` for the linear pre-check")?
+    let label = take(ck)?
     let first = ck.ds.len()
     let res = helpers.finish_comptime(ck, call, first, errors_before, span, label)?
     if not res.ok { return Ok(None) }
     match res.value {
-        state.CtVal.Type(t) => Ok(Some(t)),
+        CtVal.Type(t) => Ok(Some(t)),
         _ => Ok(None),
     }
 }
@@ -1552,11 +1584,11 @@ pub fn default_key_into(
     key: &mut List(u8),
 ) Abort!void {
     key.extend_from_slice("default:")?
-    types.put_bound(key, types.Bound { neg: false, mag: d as u128 })?
+    put_bound(key, types.Bound { neg: false, mag: d as u128 })?
     key.extend_from_slice(":")?
-    types.put_bound(key, types.Bound { neg: false, mag: di as u128 })?
+    put_bound(key, types.Bound { neg: false, mag: di as u128 })?
     key.extend_from_slice(":")?
-    state.type_key_into(ck, key, t)
+    type_key_into(ck, key, t)
 }
 
 /// Interface member `m`'s name in the diagnostics pool.

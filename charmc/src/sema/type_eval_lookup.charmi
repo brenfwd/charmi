@@ -1,0 +1,515 @@
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.Sym
+import sema.body.BodyChecker
+import sema.calls
+import sema.consts
+import sema.core
+import sema.ct.value.Value
+import sema.fnbody
+import sema.helpers
+import sema.macro_callee
+import sema.soft_types
+import sema.state
+// type_eval_lookup: part of the former type split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_env.EnvEntry
+import sema.state_env.env_find
+import sema.state_env.hkey_find
+import sema.state_env.scope_chain
+import sema.state_env.scope_local
+import sema.state_report.report_once_full
+import sema.state_say.push_type
+import sema.state_say.span_of
+import sema.state_say.std_import_help
+import sema.state_values.CtVal
+import sema.type_eval.Scope
+import sema.type_eval.err_help
+import sema.type_eval.err_plain
+import sema.type_eval.eval_type_inner
+import sema.type_eval.kind_name
+import sema.type_eval.node_span
+import sema.type_eval.symbol_type
+import sema.type_eval.txt
+import sema.type_eval.unparen
+import sema.type_path as tpath
+import sema.types
+import sema.types_preds.is_interface
+import sema.types_preds.primitive
+import sema.visibility
+import std.collections.List
+import support.ids.SymId
+import support.ids.TypeId
+
+pub fn lookup_type_name(
+    ck: &mut Checker,
+    sym_name: ast.Sym,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+    hyg: u32,
+) Abort!TypeId {
+    var name = List(u8).init(ck.alloc)
+    let r = match oom(name.extend_from_slice(ck.ast.name(sym_name))) {
+        Ok(_) => lookup_type_named(ck, &name, sym_name, span, owner, scope, hyg),
+        Err(x) => Err(x),
+    }
+    name.deinit()
+    r
+}
+
+pub fn lookup_type_named(
+    ck: &mut Checker,
+    name: []u8,
+    sym_name: ast.Sym,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+    hyg: u32,
+) Abort!TypeId {
+    match scope_entry(ck, scope, sym_name, hyg)? {
+        Entry.None => {},
+        Entry.Value(_) => {
+            let mk = ck.ds.mark()
+            ck.ds.push("expected a type, found local variable `")?
+            ck.ds.push(name)?
+            ck.ds.push("`")?
+            let msg = ck.ds.since(mk)
+            return err_plain(
+                ck,
+                "N0005",
+                msg,
+                Some(span),
+                "not a type",
+                "name a type instead; a variable holds a value",
+            )
+        },
+        Entry.TypeConst(t) => return Ok(t),
+        Entry.ErrorConst => return Ok(core.ERR),
+        Entry.OtherConst(_) => {
+            let mk = ck.ds.mark()
+            ck.ds.push("expected a type, found constant `")?
+            ck.ds.push(name)?
+            ck.ds.push("`")?
+            let msg = ck.ds.since(mk)
+            return err_plain(
+                ck,
+                "N0005",
+                msg,
+                Some(span),
+                "not a type",
+                "name a type instead; write the constant's value as a type with `const T = i32`",
+            )
+        },
+    }
+    if name == "Self" and calls.self_owner(ck, owner, hyg)? is Some(so) {
+        return Ok(so)
+    }
+    if lookup_name(ck, name, Some(span), hyg)? is Some(sym) {
+        match kind_name(&ck.res, sym) {
+            3 => return Ok(core.ERR),
+            1 => {
+                if const_type_value(ck, sym, Some(span))? is Some(t) {
+                    return Ok(t)
+                }
+                let mk = ck.ds.mark()
+                ck.ds.push("expected a type, found constant `")?
+                ck.ds.push(name)?
+                ck.ds.push("`")?
+                let msg = ck.ds.since(mk)
+                return err_plain(
+                    ck,
+                    "N0005",
+                    msg,
+                    Some(span),
+                    "not a type",
+                    "name a type instead; write the constant's value as a type with `const T = i32`",
+                )
+            },
+            4 => return fn_not_type(ck, name, span),
+            5 => return fn_not_type(ck, name, span),
+            2 => {
+                let t = txt(ck, name)?
+                return symbol_type(ck, sym, span, t)
+            },
+            _ => {},
+        }
+    }
+    if primitive(name) is Some(t) {
+        return Ok(t)
+    }
+    if name == "Self" {
+        let msg = txt(ck, "`Self` is only available inside a struct or enum body")?
+        return err_plain(
+            ck,
+            "N0001",
+            msg,
+            Some(span),
+            "not inside a struct or enum",
+            "write a concrete type name; `Self` only names the enclosing type inside its `struct` or `enum`",
+        )
+    }
+    if soft_types.soft_builtin_type(ck, name, Some(span))? is Some(t) {
+        return Ok(t)
+    }
+    let mk = ck.ds.mark()
+    ck.ds.push("cannot find type `")?
+    ck.ds.push(name)?
+    ck.ds.push("` in this scope")?
+    let msg = ck.ds.since(mk)
+    if std_import_help(ck, name, false)? is Some(help) {
+        return err_help(ck, "N0001", msg, Some(span), "not found", help)
+    }
+    if calls.member_path_help(ck, owner, hyg, txt(ck, name)?)? is Some(help) {
+        return err_help(ck, "N0001", msg, Some(span), "not found", help)
+    }
+    err_plain(
+        ck,
+        "N0001",
+        msg,
+        Some(span),
+        "not found",
+        "check the spelling, or import it with `import std.NAME`",
+    )
+}
+
+pub fn fn_not_type(ck: &mut Checker, name: []u8, span: Span) Abort!TypeId {
+    let mk = ck.ds.mark()
+    ck.ds.push("expected a type, found function `")?
+    ck.ds.push(name)?
+    ck.ds.push("`")?
+    let msg = ck.ds.since(mk)
+    err_plain(
+        ck,
+        "N0005",
+        msg,
+        Some(span),
+        "not a type",
+        "name a type instead; a function is a value, not a type",
+    )
+}
+
+/// N0005: an interface in a position that needs the type of a value (D-192).
+pub fn report_interface_as_type(ck: &mut Checker, it: TypeId, span: Span) Abort!void {
+    let mk = ck.ds.mark()
+    ck.ds.push("`")?
+    push_type(ck, it)?
+    ck.ds.push("` is an interface, not a type")?
+    let msg = ck.ds.since(mk)
+    let label = txt(ck, "an interface is no value type")?
+    let mh = ck.ds.mark()
+    ck.ds.push("take a type that satisfies it: `comptime W: ")?
+    push_type(ck, it)?
+    ck.ds.push(
+        "` and a `W` (or `&mut W`) parameter, or a view of one through its function table: `dyn ",
+    )?
+    push_type(ck, it)?
+    ck.ds.push("` (made from `&mut x`) or `dyn &")?
+    push_type(ck, it)?
+    ck.ds.push("` (made from `&x`) (spec 3.5)")?
+    let help = ck.ds.since(mh)
+    let _ = report_once_full(ck, "N0005", msg, span, label, &[], Some(help))?
+    Ok()
+}
+
+/// Like `eval_type`, except that an interface is accepted (D-195).
+pub fn eval_constraint_type(
+    ck: &mut Checker,
+    e: NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    let t = eval_type_inner(ck, e, owner, scope)?
+    let esp = node_span(&ck.ast, e)
+    if not core.is_err(t) and is_interface(&ck.ts, t) and unbuilt_interface(ck, t, esp)? {
+        return Ok(core.ERR)
+    }
+    Ok(t)
+}
+
+/// T0002 (once per place) when `it`'s member table is still being built
+/// (D-199, D-205).
+pub fn unbuilt_interface(ck: &mut Checker, it: TypeId, span: Span) Abort!bool {
+    let built = match ck.ts.iface_of(it) {
+        Some(i) => i.built,
+        None => true,
+    }
+    if built { return Ok(false) }
+    let mk = ck.ds.mark()
+    ck.ds.push("the interface `")?
+    push_type(ck, it)?
+    ck.ds.push("` is used while it is being defined")?
+    let msg = ck.ds.since(mk)
+    let label = txt(ck, "its member table is still being built")?
+    let mk2 = ck.ds.mark()
+    ck.ds.push("a member signature of `")?
+    push_type(ck, it)?
+    ck.ds.push("` may name its view (`dyn &")?
+    push_type(ck, it)?
+    ck.ds.push("`), but cannot constrain a type by it or ask what satisfies it")?
+    let help = ck.ds.since(mk2)
+    errdefer var secondary = List(Label).init(ck.alloc)
+    defined_here(ck, it, &mut secondary)?
+    let r = report_once_full(ck, "T0002", msg, span, label, &secondary, Some(help))
+    secondary.deinit()
+    let _ = r?
+    Ok(true)
+}
+
+pub fn defined_here(ck: &mut Checker, it: TypeId, out: &mut List(Label)) Abort!void {
+    let sp = match ck.ts.iface_of(it) {
+        Some(i) => span_of(ck, i.span),
+        None => None,
+    }
+    match sp {
+        Some(s) => {
+            let m = txt(ck, "defined here")?
+            out.push(Label { span: s, message: m })
+        },
+        None => Ok(),
+    }
+}
+
+/// `comptime_param_type`'s answer: the parameter's type and constraint.
+pub const ParamType = struct {
+    pub ty: TypeId,
+    pub constraint: ?TypeId,
+}
+
+/// `comptime W: Writer` is a type parameter (`type`) constrained by
+/// `Writer` (D-195).
+pub fn comptime_param_type(
+    ck: &mut Checker,
+    e: NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!ParamType {
+    let t = eval_constraint_type(ck, e, owner, scope)?
+    if not core.is_err(t) and is_interface(&ck.ts, t) {
+        return Ok(ParamType { ty: types.TYPE, constraint: Some(t) })
+    }
+    Ok(ParamType { ty: t, constraint: None })
+}
+
+/// The interface a comptime parameter's annotation names when it is known
+/// at the declaration.
+pub fn declared_constraint(ck: &mut Checker, e: NodeId, owner: ?TypeId, env: ?Scope) Abort!?TypeId {
+    let u = unparen(&ck.ast, e)
+    let n = *(ck.ast.get(u) ?? return Ok(None))
+    match &n.kind {
+        Kind.Name(x) => { if ck.ast.name(x.ident) == "type" { return Ok(None) } },
+        Kind.Field(_) => {},
+        Kind.Call(_) => {},
+        _ => return Ok(None),
+    }
+    // TEMP(8s): mentions_name(u, earlier) and param_types_evaluating
+    let t = tpath.type_path(ck, u, owner, env)? ?? return Ok(None)
+    if core.is_err(t) or not is_interface(&ck.ts, t) { return Ok(None) }
+    if ck.ts.iface_of(t) is Some(i) and i.built { return Ok(Some(t)) }
+    Ok(None)
+}
+
+/// `code_callee(e, owner, scope)` from a type position.  TEMP(8j): a
+/// fresh body checker stands for the scope's locals (they are not
+/// reachable from a type evaluation yet).
+pub fn type_code_callee(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!?SymId {
+    var bc = BodyChecker.init(ck.alloc, None, None, owner, 0)
+    let r = macro_callee.code_callee(ck, &mut bc, e, owner, None)
+    let kept = fnbody.lend_stand_in_alias_uses(ck, &bc)
+    bc.deinit()  // before `kept?`: the stand-in is linear
+    kept?
+    let _ = scope
+    r
+}
+
+/// sema.Checker.eval_const's type result for a `const` symbol
+/// (`cv.kind == "type"` -> Some(type), "error" -> Some(ERR)).
+pub fn const_type_value(ck: &mut Checker, sym: SymId, span: ?Span) Abort!?TypeId {
+    let sp = span ?? match ck.res.sym(sym) {
+        Some(s) => s.name_span,
+        None => return Err(Abort.Internal),
+    }
+    let cv = consts.eval_const(ck, sym, sp)?
+    if cv.kind == state.CV_ERROR { return Ok(Some(core.ERR)) }
+    if cv.kind == state.CV_TYPE and cv.value is CtVal.Type(t) {
+        return Ok(Some(t))
+    }
+    Ok(None)
+}
+
+/// TEMP(8j): `scope_entry(scope, name, hygiene)`'s answer.
+pub const Entry = enum {
+    None,
+    /// A run-time local or parameter (`is_value_entry`).
+    Value(TypeId),
+    /// A comptime `ConstValue` holding a type.
+    TypeConst(TypeId),
+    /// A `ConstValue` of kind "error".
+    ErrorConst,
+    /// Another comptime `ConstValue` (kind: value / runtime / opaque).
+    OtherConst(bool),
+}
+
+/// TEMP(8j/8h): sema.scope_entry.  A body's local scopes live in its
+/// BodyChecker (TEMP(8h) arena), out of reach of Checker-level code, so
+/// no local is seen here (names resolve as if unshadowed) until the
+/// scopes move into one `resolve.LocalScopes` the Checker owns.
+pub fn scope_entry(ck: &mut Checker, scope: ?Scope, name: Sym, hygiene: u32) Abort!Entry {
+    // One scope arena (the Checker's `env_parents`): a scope binds HIR
+    // locals (`scope_locals`, keyed by `hkey(name, hygiene)`) and 8q's
+    // comptime entries (`env_entries`).
+    let hk = hkey_find(ck, name, hygiene)
+    var chain = scope_chain(ck, scope)
+    while chain.next(ck) is Some(sc) {
+        if scope_local(ck, sc, hk) is Some(l) {
+            let ty = match ck.hir.local(l) {
+                Some(x) => x.ty,
+                None => core.ERR,
+            }
+            return Ok(Entry.Value(ty))
+        }
+        if env_find(ck, sc, hygiene as i64, ck.ast.name(name)) is Some(i) {
+            if ck.scopes.env_entries.get(i) is Some(e) { return Ok(env_entry_of(*e)) }
+        }
+    }
+    Ok(Entry.None)
+}
+
+/// sema.Checker.lookup_name (8h's visibility.lookup_name; None: not found).
+pub fn lookup_name(ck: &mut Checker, name: []u8, span: ?Span, hygiene: u32) Abort!?SymId {
+    let s = visibility.lookup_name(ck, name, span, hygiene)? ?? return Ok(None)
+    if span is Some(sp) { visibility.check_off_symbol(ck, s, sp)? }
+    Ok(Some(s))
+}
+
+/// `lookup_name` of an AST name.
+pub fn lookup_sym(ck: &mut Checker, name: Sym, span: ?Span, hygiene: u32) Abort!?SymId {
+    let s = visibility.lookup_sym(ck, name, span, hygiene)? ?? return Ok(None)
+    if span is Some(sp) { visibility.check_off_symbol(ck, s, sp)? }
+    Ok(Some(s))
+}
+
+/// The first name of the path `e` (`a` in `a.b.c`) is a value of `scope`.
+pub fn first_name_is_local(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!bool {
+    if scope.is_none() { return Ok(false) }
+    var cur = unparen(&ck.ast, e)
+    loop {
+        let n = *(ck.ast.get(cur) ?? return Ok(false))
+        match n.kind {
+            Kind.Field(f) => { cur = unparen(&ck.ast, f.base) },
+            Kind.Name(x) => return Ok(
+                scope_entry(ck, scope, x.ident, x.hygiene)? is Entry.Value(_),
+            ),
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// sema.Checker.import_of (8h's visibility.import_of): None when the path's
+/// first name is a local of `scope`, which shadows an import of that name
+/// (`fn f(math: &S) { math.send(1).ok() }` with `import std.math`).
+pub fn import_of(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!?SymId {
+    if first_name_is_local(ck, e, scope)? { return Ok(None) }
+    var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
+    let r = visibility.import_of(ck, &mut bc, e, None)
+    let kept = fnbody.lend_stand_in_alias_uses(ck, &bc)
+    bc.deinit()  // before `kept?`: the stand-in is linear
+    kept?
+    r
+}
+
+/// sema.Checker.module_member (8h's visibility.module_member).
+pub fn module_member(ck: &mut Checker, isym: SymId, name: []u8, span: Span) Abort!?SymId {
+    visibility.module_member(ck, isym, name, span)
+}
+
+/// `module_member` of an AST name.
+pub fn module_member_sym(ck: &mut Checker, isym: SymId, name: Sym, span: Span) Abort!?SymId {
+    defer var key = List(u8).init(ck.alloc)
+    if key.extend_from_slice(ck.ast.name(name)) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    module_member(ck, isym, &key, span)
+}
+
+/// sema.Checker.comptime_eval for a `type` result (None: failed).
+pub fn comptime_eval_type(
+    ck: &mut Checker,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+    what: []u8,
+) Abort!?TypeId {
+    let site = node_span(&ck.ast, e)
+    let label = ck.ds.text(what)?
+    let r = helpers.comptime_eval(
+        ck,
+        e,
+        Some(types.TYPE),
+        owner,
+        scope,
+        site,
+        label,
+        None,
+        scope.is_some(),
+    )?
+    if not r.ok { return Ok(None) }
+    match r.value {
+        CtVal.Type(t) => Ok(Some(t)),
+        _ => Ok(None),
+    }
+}
+
+/// sema.Checker.comptime_eval for an integer (None: failed).
+pub fn comptime_eval_int(
+    ck: &mut Checker,
+    e: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?Scope,
+    what: []u8,
+    hint: ?TypeId,
+) Abort!?IntResult {
+    let site = node_span(&ck.ast, e)
+    let label = ck.ds.text(what)?
+    let r = helpers.comptime_eval(ck, e, None, owner, scope, site, label, hint, scope.is_some())?
+    if not r.ok { return Ok(None) }
+    let is_int = core.is_int(&ck.ts, r.ty) or core.is_comptime_int(r.ty)
+    match r.value {
+        CtVal.V(Value.Int(i)) => {
+            let v = ck.ct.values.ints.to_i128(i) ?? return Ok(None)
+            let neg = v < 0
+            let mag: u128 = if neg {
+                (u128.try_from(0 - (v + 1)) ?? 0) +% 1
+            } else {
+                u128.try_from(v) ?? 0
+            }
+            Ok(Some(IntResult { neg: neg, mag: mag, ty: r.ty, is_int: is_int }))
+        },
+        _ => Ok(Some(IntResult { neg: false, mag: 0, ty: r.ty, is_int: false })),
+    }
+}
+
+pub fn env_entry_of(e: EnvEntry) Entry {
+    if e.runtime or e.cv.kind == state.CV_RUNTIME { return Entry.Value(e.cv.ty) }
+    if e.cv.kind == state.CV_TYPE {
+        return match e.cv.value {
+            CtVal.Type(t) => Entry.TypeConst(t),
+            _ => Entry.ErrorConst,
+        }
+    }
+    if e.cv.kind == state.CV_ERROR { return Entry.ErrorConst }
+    Entry.OtherConst(e.cv.kind == state.CV_VALUE)
+}
+
+/// A comptime integer result: its value (sign, magnitude) and type.
+pub const IntResult = struct {
+    pub neg: bool,
+    pub mag: u128,
+    pub ty: TypeId,
+    pub is_int: bool,
+}

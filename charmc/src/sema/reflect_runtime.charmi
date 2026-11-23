@@ -1,0 +1,531 @@
+import build.project
+import build.targets as tg
+import diagnostics.Abort
+import frontend.ast
+import frontend.resolve
+import sema.body.BodyChecker
+import sema.calls
+import sema.coerce
+import sema.core
+import sema.distinct
+import sema.expr
+import sema.fnbody
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExprKind
+import sema.intrinsics
+import sema.reflect_body.MATH_INT_INTRINSICS
+import sema.reflect_body.arg_at
+import sema.reflect_body.args_of
+import sema.reflect_body.bool_lit
+import sema.reflect_body.call_of
+import sema.reflect_body.comptime_arg_value
+import sema.reflect_body.comptime_u8
+import sema.reflect_body.err_expr
+import sema.reflect_body.fn_sym
+import sema.reflect_body.hspan
+import sema.reflect_body.hty
+import sema.reflect_body.in_names
+import sema.reflect_body.int_lit
+import sema.reflect_body.int_lit_at_least
+import sema.reflect_body.is_math_float
+import sema.reflect_body.lit_bytes
+import sema.reflect_body.mk_intrinsic
+import sema.reflect_body.node_span
+import sema.reflect_body.report
+import sema.reflect_body.require_unsafe_call
+import sema.reflect_body.runtime_spec
+import sema.reflect_body.t0001_int
+import sema.reflect_body.t0101
+import sema.reflect_body.tail_args
+import sema.reflect_body.take_arg
+import sema.reflect_body.typed_spec
+import sema.reflect_build.build_emit
+import sema.reflect_build.build_feature
+import sema.reflect_build.build_option
+import sema.reflect_build.build_package
+import sema.reflect_build.has_feature
+import sema.reflect_build.str_result
+import sema.reflect_build.target_info
+import sema.reflect_build.unknown_feature
+import sema.reflect_check
+import sema.state
+// reflect_runtime: part of the former reflect split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.types
+import sema.types_preds.is_integer
+import sema.variants
+import std.collections.List
+import std.mem
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// A call of a run-time std intrinsic (phase 5b): the arguments are
+/// checked against the operation's signature (`RUNTIME_INTRINSICS`),
+/// `unsafe` ones need an `unsafe` context (F0001), and the call is an
+/// `hir.HIntrinsicCall`.  At compile time it has no value (C0003 from the
+/// interpreter).
+pub fn check_runtime_intrinsic(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!ExprId {
+    let f = fn_sym(ck, sym)?
+    var nb = List(u8).init(ck.alloc)
+    var args = List(ExprId).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(f.intrinsic)) {
+        Ok(_) => runtime_in(ck, bc, e, f, pre, &nb, &mut args),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    args.deinit()
+    nb.deinit()
+    r
+}
+
+pub fn runtime_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    f: resolve.FnSym,
+    pre: []ExprId,
+    name: []u8,
+    args: &mut List(ExprId),
+) Abort!ExprId {
+    let (c, sp) = call_of(&ck.ast, e)?
+    let spec = runtime_spec(name)?
+    let q = f.qual_name
+    let want = spec.n
+    let nargs = c.args.len
+    let cargs = args_of(c)
+    if pre.len != 0 or nargs != want {
+        t0101(ck, q, want, (pre.len.truncate(u32) as u64) +% (nargs as u64), nargs, sp)?
+        variants.infer_unused_args(ck, bc, cargs)?
+        return err_expr(ck, sp)
+    }
+    if spec.is_unsafe { require_unsafe_call(ck, &mut bc.v, q, sp)? }
+    var targ: ?TypeId = None
+    var k: u32 = 0
+    if want > 0 and spec.params[0] == "T" {
+        let a0 = arg_at(ck, c, 0)?
+        let t = fnbody.eval_type(ck, bc, (ast.NodeId { i: a0 }))?
+        if core.is_err(t) {
+            variants.infer_unused_args(ck, bc, tail_args(cargs))?
+            return err_expr(ck, sp)
+        }
+        targ = Some(t)
+        k = 1
+    }
+    if name == "build.option" { return build_option(ck, bc, c, sp, targ?) }
+    var ok = true
+    var ret: TypeId = types.VOID
+    match name {
+        "mem.leak" => {
+            let tt = targ?
+            take_arg(ck, bc, c, 1, tt, &mut ok, args)?
+        },
+        "mem.uninit" => { ret = targ? },
+        "mem.copy" => {
+            let tt = targ?
+            let tys: [_]TypeId = [
+                ck.ts.raw_ptr(tt, true, false)?,
+                ck.ts.raw_ptr(tt, false, false)?,
+                types.USIZE,
+            ]
+            while k < 4 {
+                let ty = *tys.get((k -% 1) as usize)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+        },
+        "mem.set" => {
+            let tys2: [_]TypeId = [ck.ts.raw_ptr(types.U8, true, false)?, types.U8, types.USIZE]
+            while k < 3 {
+                let ty = *tys2.get(k as usize)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+        },
+        "mem.from_raw_parts" | "mem.from_raw_parts_mut" => {
+            let tt = targ?
+            let mut_ = name == "mem.from_raw_parts_mut"
+            let tys3: [_]TypeId = [ck.ts.raw_ptr(tt, mut_, false)?, types.USIZE]
+            while k < 3 {
+                let ty = *tys3.get((k -% 1) as usize)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+            ret = ck.ts.slice(tt, mut_)?
+        },
+        "heap.process_state" | "heap.c_state" | "bench.state" => {
+            ret = ck.ts.raw_ptr(types.U8, true, false)?
+        },
+        "fiber.tls_slot" | "heap.tls_stripe" => { ret = ck.ts.raw_ptr(types.USIZE, true, false)? },
+        "sys.errno_location" => { ret = ck.ts.raw_ptr(types.I32, true, false)? },
+        "sys.c_layout" => { ret = ck.ts.raw_ptr(types.USIZE, false, false)? },
+        "thread.set_stack_low" => take_arg(ck, bc, c, 0, types.USIZE, &mut ok, args)?,
+        "valgrind.request" => {
+            while k < want {
+                take_arg(ck, bc, c, k, types.USIZE, &mut ok, args)?
+                k += 1
+            }
+            ret = types.USIZE
+        },
+        "heap.c_free" => {
+            let tys5: [_]TypeId = [ck.ts.raw_ptr(types.U8, true, false)?, types.USIZE]
+            while k < 2 {
+                let ty = *tys5.get(k as usize)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+            ret = types.VOID
+        },
+        "bench.keep_addr" => {
+            let ty = ck.ts.raw_ptr(types.U8, true, false)?
+            take_arg(ck, bc, c, 0, ty, &mut ok, args)?
+            ret = types.VOID
+        },
+        "heap.c_max_align" => { ret = types.USIZE },
+        "sys.spawn_addchdir" => {
+            let tys4: [_]TypeId = [
+                ck.ts.raw_ptr(types.U8, true, false)?,
+                ck.ts.raw_ptr(types.U8, false, false)?,
+            ]
+            while k < 2 {
+                let ty = *tys4.get(k as usize)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+            ret = types.I32
+        },
+        "fiber.switch" => {
+            while k < 2 {
+                let ty = ck.ts.raw_ptr(types.U8, true, false)?
+                take_arg(ck, bc, c, k, ty, &mut ok, args)?
+                k += 1
+            }
+        },
+        "crypto.secure_zero" => {
+            let ty = ck.ts.slice(types.U8, true)?
+            take_arg(ck, bc, c, 0, ty, &mut ok, args)?
+        },
+        _ => if in_names(&MATH_INT_INTRINSICS, name) {
+            let tt = targ?
+            if not is_integer(&ck.ts, tt) {
+                let a0 = arg_at(ck, c, 0)?
+                let argsp = node_span(ck, a0)
+                t0001_int(ck, q, tt, argsp)?
+                variants.infer_unused_args(ck, bc, tail_args(cargs))?
+                return err_expr(ck, sp)
+            }
+            let counts = not (name == "math.byte_swap" or
+                name == "math.reverse_bits" or
+                name == "math.value_barrier")
+            if counts and distinct.refuse_secret(ck, tt, distinct.SecretUse.BitCount, sp)? {
+                variants.infer_unused_args(ck, bc, tail_args(cargs))?
+                return err_expr(ck, sp)
+            }
+            take_arg(ck, bc, c, 1, tt, &mut ok, args)?
+            ret = types.U32
+            if name == "math.byte_swap" or
+                name == "math.reverse_bits" or
+                name == "math.value_barrier" {
+                ret = tt
+            }
+        } else if mem.starts_with(name, "atomic.") {
+            // Phase 6d (D-354): `p: *mut T`, values of `T`, comptime orders.
+            if targ is Some(tt) and not intrinsics.atomic_type_ok(&ck.ts, tt) {
+                say(ck, "`")?
+                say_text(ck, q)?
+                say(ck, "` takes an integer of up to 64 bits, `bool` or a raw pointer, found `")?
+                say_ty(ck, tt)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "no atomic operation for this type")?
+                let a0 = arg_at(ck, c, 0)?
+                let argsp = node_span(ck, a0)
+                let help = txt(
+                    ck,
+                    "use an integer of 64 bits or fewer, a `bool` or a raw pointer, e.g. `u32`",
+                )?
+                report(ck, "T0001", m, argsp, l, Some(help))?
+                variants.infer_unused_args(ck, bc, tail_args(cargs))?
+                return err_expr(ck, sp)
+            }
+            while k < nargs {
+                let pname = *spec.params.get(k as usize)?
+                let a = arg_at(ck, c, k)?
+                var h: ExprId = 0
+                match pname {
+                    "order" | "fail" => {
+                        say(ck, "evaluating the `")?
+                        say(ck, pname)?
+                        say(ck, "` of `")?
+                        say_text(ck, q)?
+                        say(ck, "`")?
+                        let what = take(ck)?
+                        h = comptime_u8(ck, bc, a, what)?
+                        if not core.is_err(hty(ck, h)) and
+                            int_lit_at_least(ck, h, intrinsics.ATOMIC_ORDERS.len as u128) {
+                            say(ck, "`")?
+                            say(ck, pname)?
+                            say(ck, "` is an ordering from 0 to 4")?
+                            let m = take(ck)?
+                            let l = txt(ck, "no such ordering")?
+                            let argsp = hspan(ck, h)
+                            let help = txt(ck, "pass an ordering from 0 to 4")?
+                            report(ck, "T0001", m, argsp, l, Some(help))?
+                            ok = false
+                        }
+                    },
+                    "p" => {
+                        let tt = targ?
+                        let pt = ck.ts.raw_ptr(tt, true, false)?
+                        h = coerce.expr_to(ck, bc, a, pt)?
+                    },
+                    _ => {
+                        let tt = targ?
+                        h = coerce.expr_to(ck, bc, a, tt)?
+                    },
+                }
+                if core.is_err(hty(ck, h)) { ok = false }
+                args.push(h)?
+                k += 1
+            }
+            if targ is Some(tt) {
+                if name != "atomic.store" { ret = tt }
+                let int_op = name is "atomic.add" | "atomic.sub" | "atomic.max" | "atomic.min"
+                if int_op and not is_integer(&ck.ts, tt) {
+                    let a0 = arg_at(ck, c, 0)?
+                    let argsp = node_span(ck, a0)
+                    t0001_int(ck, q, tt, argsp)?
+                    ok = false
+                }
+            }
+        } else if is_math_float(name) {
+            let hf = f.hfn?
+            ret = match ck.hir.func(hf) {
+                Some(fh) => fh.ret,
+                None => return Err(Abort.Internal),
+            }
+            while k < nargs {
+                let (pt, _) = calls.hfn_param(&mut ck.hir, hf, k)
+                take_arg(ck, bc, c, k, pt, &mut ok, args)?
+                k += 1
+            }
+        },
+    }
+    if not ok { return err_expr(ck, sp) }
+    mk_intrinsic(&mut ck.hir, ret, sp, f.intrinsic, &args, targ)
+}
+
+/// A call of std.target / std.arch / std.hint's intrinsics (phase 5.3,
+/// `TYPED_INTRINSICS`): the target facts fold to constants;
+/// `arch.cpu_has` is a constant for a feature of another architecture
+/// (and for one the build has) and a run-time test otherwise; an
+/// architecture intrinsic needs its features (T1006).
+pub fn check_typed_intrinsic(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!ExprId {
+    let f = fn_sym(ck, sym)?
+    var nb = List(u8).init(ck.alloc)
+    var args = List(ExprId).init(ck.alloc)
+    var fb = List(u8).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(f.intrinsic)) {
+        Ok(_) => typed_in(ck, bc, e, sym, f, pre, &nb, &mut args, &mut fb),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    fb.deinit()
+    args.deinit()
+    nb.deinit()
+    r
+}
+
+pub fn typed_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    f: resolve.FnSym,
+    pre: []ExprId,
+    name: []u8,
+    args: &mut List(ExprId),
+    fb: &mut List(u8),
+) Abort!ExprId {
+    let (c, sp) = call_of(&ck.ast, e)?
+    let q = f.qual_name
+    let hf = f.hfn?
+    let (want, hret) = match ck.hir.func(hf) {
+        Some(fh) => (fh.params.len, fh.ret),
+        None => return Err(Abort.Internal),
+    }
+    let nargs = c.args.len
+    if pre.len != 0 or nargs != want {
+        t0101(ck, q, want, (pre.len.truncate(u32) as u64) +% (nargs as u64), nargs, sp)?
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    let spec = typed_spec(name)?
+    if spec.is_unsafe { require_unsafe_call(ck, &mut bc.v, q, sp)? }
+    // `tgt = self.c.target` is read where a branch needs it (TEMP(8r)).
+    reflect_check.builtins(ck)?
+    match name {
+        "target.arch" => {
+            let tgt = target_info(ck)?
+            let k = tg.arch_variant(tgt.arch)
+            if k < 0 {
+                say(ck, "std.target does not support the target `")?
+                say_text(ck, tgt.triple)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "no `TargetArch` for it")?
+                let hp = txt(ck, "the architectures are x86_64, aarch64 and wasm32 (spec 3.6)")?
+                report(ck, "F0204", m, sp, l, Some(hp))?
+                return err_expr(ck, sp)
+            }
+            let ta = ck.ct.rb.target_arch
+            return ck.hir.add_expr(ta, sp, HExprKind.MakeEnum(hir.HMakeEnum {
+                variant: k as i64,
+                payload: None
+            }))
+        },
+        "target.os" => {
+            let tgt = target_info(ck)?
+            if (tgt.os as usize) >= tg.OSES.len {
+                say(ck, "std.target does not support the target `")?
+                say_text(ck, tgt.triple)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "no `TargetOs` for it")?
+                let hp = txt(
+                    ck,
+                    "the operating systems are linux, macos, windows and wasi (decisions D-383, D-1940)",
+                )?
+                report(ck, "F0204", m, sp, l, Some(hp))?
+                return err_expr(ck, sp)
+            }
+            let to = ck.ct.rb.target_os
+            return ck.hir.add_expr(to, sp, HExprKind.MakeEnum(hir.HMakeEnum {
+                variant: tgt.os as i64,
+                payload: None
+            }))
+        },
+        "target.is_static" => {
+            let tgt = target_info(ck)?
+            return bool_lit(&mut ck.hir, sp, tgt.static)  // phase 7d, D-447
+        },
+        "heap.leak_checked" => {
+            let lc = ck.v.leak_check != 0
+            return bool_lit(&mut ck.hir, sp, lc)  // phase 7h, D-519
+        },
+        "target.cpu" => {
+            let tgt = target_info(ck)?
+            return str_result(ck, bc, sp, tgt.cpu)
+        },
+        "build.package_name" | "build.package_version" => {
+            let pk = build_package(ck, sp)
+            return str_result(
+                ck,
+                bc,
+                sp,
+                if name == "build.package_name" { pk.name } else { pk.version },
+            )
+        },
+        "build.profile" => {
+            let raw: u64 = if ck.v.opt_level == 0 {
+                0
+            } else if ck.v.opt_level == project.OPT_SIZE {
+                2
+            } else {
+                1
+            }
+            return int_lit(ck, types.U8, sp, raw as u128)  // D-2155
+        },
+        "build.emit" => return build_emit(ck, bc, c, sp, f),
+        "build.feature" => {
+            let a0 = arg_at(ck, c, 0)?
+            let st = ck.ts.slice(types.U8, false)?
+            let what = txt(ck, "feature name")?
+            let h = comptime_arg_value(ck, bc, a0, st, what)?
+            if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+            if not lit_bytes(ck, h, fb)? { return Err(Abort.Internal) }
+            let argsp = hspan(ck, h)
+            return build_feature(ck, sp, argsp, &fb)
+        },
+        "target.has_feature" | "arch.cpu_has" => {
+            let a0 = arg_at(ck, c, 0)?
+            let st = ck.ts.slice(types.U8, false)?
+            let what = txt(ck, "feature name")?
+            let h = comptime_arg_value(ck, bc, a0, st, what)?
+            if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+            if not lit_bytes(ck, h, fb)? { return Err(Abort.Internal) }
+            let fname = fb.as_slice()
+            if not tg.known_anywhere(fname) {
+                let tgt = target_info(ck)?
+                let argsp = hspan(ck, h)
+                unknown_feature(ck, tgt.arch, fname, argsp)?
+                return err_expr(ck, sp)
+            }
+            if name == "target.has_feature" {
+                let tgt = target_info(ck)?
+                return bool_lit(&mut ck.hir, sp, tg.has(tgt, fname))
+            }
+            if expr.in_comptime(&bc.ct) {
+                // Run-time only: the interpreter reports C0003 (spec 3.6).
+                let z = int_lit(ck, types.U32, sp, 0)?
+                return mk_intrinsic(&mut ck.hir, types.BOOL, sp, f.intrinsic, &[z], None)
+            }
+            let tgt = target_info(ck)?
+            if not tg.arch_knows(tgt.arch, fname) {
+                let out = bool_lit(&mut ck.hir, sp, false)?
+                bc.foreign_false.push(out)?  // `if` emits only its `else` (D-325)
+                return Ok(out)
+            }
+            if has_feature(ck, &mut bc.v, fname)? {
+                return bool_lit(&mut ck.hir, sp, true)  // the whole build (or function) assumes it
+            }
+            let idx = tg.feature_index(tgt.arch, fname)?
+            let il = int_lit(ck, types.U32, sp, idx as u128)?
+            return mk_intrinsic(&mut ck.hir, types.BOOL, sp, f.intrinsic, &[il], None)
+        },
+        _ => {},
+    }
+    if intrinsics.is_arch_intrinsic(name) and
+        not calls.callee_features_ok(ck, bc, sym, sp, true, false)? {
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return err_expr(ck, sp)
+    }
+    var ok = true
+    for k in 0..want {
+        let (pt, pname) = calls.hfn_param(&mut ck.hir, hf, k)
+        let text = *spec.types.get(k as usize)?
+        let a = arg_at(ck, c, k)?
+        var h2: ExprId = 0
+        if mem.starts_with(text, "comptime ") {
+            say(ck, "argument `")?
+            say_text(ck, pname)?
+            say(ck, "` of `")?
+            say_text(ck, q)?
+            say(ck, "`")?
+            let what = take(ck)?
+            h2 = comptime_arg_value(ck, bc, a, pt, what)?
+        } else {
+            h2 = coerce.arg_to(ck, bc, a, pt)?
+        }
+        if core.is_err(hty(ck, h2)) { ok = false }
+        args.push(h2)?
+    }
+    if not ok { return err_expr(ck, sp) }
+    mk_intrinsic(&mut ck.hir, hret, sp, f.intrinsic, &args, None)
+}

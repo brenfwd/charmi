@@ -1,0 +1,514 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import diagnostics.Span
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.NodeId
+import frontend.ast.Range
+import frontend.lexer
+import frontend.lexer.TokenArena
+// macros_remap: part of the former macros split (see docs/checklists/w23-r-split-2.md).
+import sema.macros.Code
+import sema.macros.Expansions
+import sema.macros.NO_SPAN
+import sema.macros.Remapper
+import sema.macros_flat.flat_at
+import sema.macros_flat.frag_slots
+import sema.macros_flat.slot_tok
+import sema.macros_flat.trees_between
+import sema.macros_parse.ast_kids
+import sema.macros_raw.ctx_id
+import sema.macros_raw.inside
+import sema.macros_raw.strip_link
+import std.collections.List
+import std.collections.Set
+
+pub fn remapper(c: &Code, xs: &Expansions, frag: u32, exp: u32, by_id: bool) Abort!Remapper {
+    let call = xs.get(exp)?.call
+    let alloc = c.toks.alloc
+    var r = Remapper {
+        frag: frag,
+        exp: exp,
+        by_id: by_id,
+        call: call,
+        made: List(bool).init(alloc),
+        count: List(u32).init(alloc),
+        next_made: List(u32).init(alloc),
+        seen: Set(u32).init(alloc),
+    }
+    match remapper_tables(c, &mut r) {
+        Ok(_) => Ok(r),
+        Err(e) => {
+            r.deinit()
+            Err(e)
+        },
+    }
+}
+
+pub fn remapper_tables(c: &Code, r: &mut Remapper) Abort!void {
+    let f = *c.frags.get(r.frag as usize)?
+    let n = f.flat_len
+    r.count.push(0)?
+    var cnt: u32 = 0
+    var i: u32 = 0
+    while i < n {
+        let x = flat_at(c, &f, i)?
+        let m = not inside(x.real, r.call)
+        r.made.push(m)?
+        if m { cnt +%= 1 }
+        r.count.push(cnt)?
+        i +%= 1
+    }
+    i = 0
+    while i <= n {
+        r.next_made.push(n)?
+        i +%= 1
+    }
+    var j = n
+    while j > 0 {
+        let k = j -% 1
+        let m = *(r.made.get(k as usize) ?? &false)
+        let v = if m { k } else { *(r.next_made.get(j as usize) ?? &n) }
+        if r.next_made.get_mut(k as usize) is Some(p) { *p = v }
+        j = k
+    }
+    Ok()
+}
+
+pub fn remap_slots(c: &Code, r: &Remapper, sp: Span) (u32, u32) {
+    let n = match c.frags.get(r.frag as usize) { Some(f) => f.flat_len, None => 0 }
+    var lo = sp.start / 2
+    var hi = (sp.end +% 1) / 2
+    if n > 0 and lo >= n { lo = n -% 1 }
+    if hi <= lo { hi = lo +% 1 }
+    if hi > n { hi = n }
+    (lo, hi)
+}
+
+pub fn remap_span(
+    ds: &mut Diagnostics,
+    c: &Code,
+    xs: &Expansions,
+    r: &Remapper,
+    sp: Span,
+) Abort!Span {
+    let f = *c.frags.get(r.frag as usize)?
+    if sp.file != f.src or f.flat_len == 0 { return Ok(sp) }
+    let (lo, hi) = remap_slots(c, r, sp)
+    let clo = *(r.count.get(lo as usize) ?? &0u32)
+    let chi = *(r.count.get(hi as usize) ?? &0u32)
+    if chi -% clo == 0 {
+        let a = flat_at(c, &f, lo)?.real
+        let b = flat_at(c, &f, hi -% 1)?.real
+        if a.file == b.file and b.end >= a.start {
+            return Ok(diagnostics.span(a.file, a.start, b.end))
+        }
+        return Ok(a)
+    }
+    var j = *(r.next_made.get(lo as usize) ?? &lo)
+    if j >= hi { j = lo }
+    let origin = strip_link(flat_at(c, &f, j)?.real)
+    let e = remap_exp_at(ds, c, xs, r, j)
+    let macro = xs.get(e)?.macro
+    let link = ds.add_link(diagnostics.expansion_link(macro, origin))?
+    Ok(Span { file: r.call.file, start: r.call.start, end: r.call.end, expansion: link })
+}
+
+pub fn remap_opt(
+    ds: &mut Diagnostics,
+    c: &Code,
+    xs: &Expansions,
+    r: &Remapper,
+    sp: ?Span,
+) Abort!?Span {
+    match sp {
+        Some(s) => Ok(Some(remap_span(ds, c, xs, r, s)?)),
+        None => Ok(None),
+    }
+}
+
+/// The expansion (index) whose `quote` made the token of slot `i`.
+pub fn remap_exp_at(ds: &Diagnostics, c: &Code, xs: &Expansions, r: &Remapper, i: u32) u32 {
+    if not r.by_id { return r.exp }
+    let f = c.frags.get(r.frag as usize) ?? return r.exp
+    let x = flat_at(c, f, i) ?? return r.exp
+    if x.role != 0 or x.tree.group { return r.exp }
+    let m = c.tok(x.tree.id) ?? return r.exp
+    let k = ctx_id(ds.get_text(m.ctx))
+    if k == 0 or (k as usize) > xs.all.len() { return r.exp }
+    let e = xs.get(k -% 1) ?? return r.exp
+    if e.gensym and e.parent != NONE { return e.parent }
+    if e.gensym { return r.exp }
+    k -% 1
+}
+
+pub fn remap_keyword_at(c: &Code, r: &Remapper, i: u32) ?Span {
+    let f = c.frags.get(r.frag as usize)?
+    Some(strip_link(flat_at(c, f, i)?.real))
+}
+
+pub fn remap_made_at(c: &Code, r: &Remapper, sp: Span) bool {
+    let f = c.frags.get(r.frag as usize) ?? return false
+    if sp.file != f.src or f.flat_len == 0 { return false }
+    let (lo, _) = remap_slots(c, r, sp)
+    *(r.made.get(lo as usize) ?? &false)
+}
+
+pub fn remap_hyg_at(ds: &Diagnostics, c: &Code, r: &Remapper, offset: u32) u32 {
+    let f = c.frags.get(r.frag as usize) ?? return 0
+    let m = slot_tok(c, f, offset) ?? return 0
+    ctx_id(ds.get_text((c.tok(m) ?? return 0).ctx))
+}
+
+/// A copy of lexer token `t` with its span remapped; its id.
+pub fn remap_token(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &Code,
+    xs: &Expansions,
+    r: &Remapper,
+    t: u32,
+) Abort!u32 {
+    var tok = *tk.get(t)?
+    tok.span = remap_span(ds, c, xs, r, tok.span)?
+    tok.has_deferred = false
+    tok.deferred = lexer.ErrList { start: 0, len: 0 }
+    tok.open_tok = NONE
+    tok.close_tok = NONE
+    tk.add(tok)
+}
+
+pub fn remap_tokid(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    c: &Code,
+    xs: &Expansions,
+    r: &Remapper,
+    t: ?ast.TokId,
+) Abort!?ast.TokId {
+    match t {
+        Some(x) => Ok(Some(ast.TokId { i: remap_token(ds, tk, c, xs, r, x.i)? })),
+        None => Ok(None),
+    }
+}
+
+/// Remaps the spans of kept diagnostics `errs` (consecutive ids).
+/// The diagnostics a silent parse of the expansion kept for a raw group
+/// (`errs`, a range of `Ast.kept`, D-180) point into the expansion: map them
+/// to the source (D-1473; they are not `Diagnostics` ids).
+pub fn remap_errors(
+    ds: &mut Diagnostics,
+    ar: &mut Ast,
+    c: &Code,
+    xs: &Expansions,
+    r: &Remapper,
+    errs: Range,
+) Abort!void {
+    var i: u32 = 0
+    while i < errs.len {
+        let at = (errs.start +% i) as usize
+        i +%= 1
+        let k = *ar.kept.get(at)?
+        var k2 = k
+        k2.span = remap_span(ds, c, xs, r, k.span)?
+        if k.sec_span is Some(ss) { k2.sec_span = Some(remap_span(ds, c, xs, r, ss)?) }
+        ar.set_kept(at, k2)?
+    }
+    Ok()
+}
+
+/// A raw group in the expansion: the original trees between its braces.
+pub fn remap_raw(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    ar: &mut Ast,
+    c: &mut Code,
+    xs: &Expansions,
+    r: &Remapper,
+    n: NodeId,
+    g0: ast.RawGroup,
+    stack: &mut List(NodeId),
+) Abort!void {
+    var g = g0
+    let sp = ar.span(n)?
+    let f = *c.frags.get(r.frag as usize)?
+    if sp.file == f.src and f.flat_len > 0 {
+        let (lo, hi) = remap_slots(c, r, sp)
+        var inner_hi = hi -% 1
+        if g.close_tok.is_none() { inner_hi = hi }
+        if inner_hi < lo +% 1 { inner_hi = lo +% 1 }
+        g.trees = trees_between(c, &f, lo +% 1, inner_hi)? +% 1
+    }
+    if g.block is Some(b) { stack.push(b)? }
+    remap_errors(ds, ar, c, xs, r, g.errors)?
+    remap_errors(ds, ar, c, xs, r, g.struct_errors)?
+    g.open_tok = remap_tokid(ds, tk, c, xs, r, g.open_tok)?
+    g.close_tok = remap_tokid(ds, tk, c, xs, r, g.close_tok)?
+    let nsp = remap_span(ds, c, xs, r, sp)?
+    let node = ar.get_mut(n)?
+    node.kind = ast.Kind.RawGroup(g)
+    node.span = nsp
+    Ok()
+}
+
+/// Remaps `n` and everything under it, once (explicit stack; a node's own
+/// changes read only its pre-remap spans, so pre-order is charmi0's result).
+pub fn remap_node(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    ar: &mut Ast,
+    c: &mut Code,
+    xs: &Expansions,
+    r: &mut Remapper,
+    root: NodeId,
+) Abort!void {
+    var stack = List(NodeId).init(ds.alloc())
+    var kids = List(NodeId).init(ds.alloc())
+    let res = remap_walk(ds, tk, ar, c, xs, r, root, &mut stack, &mut kids)
+    stack.deinit()
+    kids.deinit()
+    res
+}
+
+pub fn remap_walk(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    ar: &mut Ast,
+    c: &mut Code,
+    xs: &Expansions,
+    r: &mut Remapper,
+    root: NodeId,
+    stack: &mut List(NodeId),
+    kids: &mut List(NodeId),
+) Abort!void {
+    stack.push(root)?
+    while true {
+        let n = stack.pop() ?? break
+        if r.seen.contains(&n.i.raw()) { continue }
+        if r.seen.insert(n.i.raw()) is Err(_) { return Err(Abort.OutOfMemory) }
+        let node = *ar.get(n)?
+        if node.kind is ast.Kind.RawGroup(g) {
+            remap_raw(ds, tk, ar, c, xs, r, n, g, stack)?
+            continue
+        }
+        let kind = remap_kind(ds, tk, ar, c, xs, r, node)?
+        let sp = remap_span(ds, c, xs, r, node.span)?
+        if ar.get_mut(n) is Some(m) {
+            m.kind = kind
+            m.span = sp
+        }
+        kids.clear()
+        ast_kids(ar, n, kids)?
+        // Pushed in reverse so they are visited in charmi0's order.
+        var k = kids.len()
+        while k > 0 {
+            k -%= 1
+            stack.push(*kids.get(k)?)?
+        }
+    }
+    Ok()
+}
+
+/// `node`'s payload with its own spans, hygiene and links remapped.
+pub fn remap_kind(
+    ds: &mut Diagnostics,
+    tk: &mut TokenArena,
+    ar: &mut Ast,
+    c: &mut Code,
+    xs: &Expansions,
+    r: &Remapper,
+    node: ast.Node,
+) Abort!ast.Kind {
+    let sp = node.span
+    match node.kind {
+        ast.Kind.Name(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.start)
+            Ok(ast.Kind.Name(x))
+        },
+        ast.Kind.BindPat(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.start)
+            Ok(ast.Kind.BindPat(x))
+        },
+        ast.Kind.Var(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, x.name_span.start)
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.Var(x))
+        },
+        ast.Kind.Param(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, x.name_span.start)
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.Param(x))
+        },
+        ast.Kind.Capture(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.end -% 1)
+            Ok(ast.Kind.Capture(x))
+        },
+        ast.Kind.Call(x0) => {
+            var x = x0
+            let e = xs.get(r.exp)?
+            x.expansion = e.id
+            let f = *c.frags.get(r.frag as usize)?
+            if sp.file == f.src {
+                var slots = List(Range).init(ds.alloc())
+                var res: Abort!void = Ok()
+                for a in ar.list(x.args) {
+                    let asp = ar.span(a) ?? NO_SPAN
+                    let (lo, hi) = frag_slots(&f, asp)
+                    if res.is_ok() { res = oom(slots.push(Range { start: lo, len: hi })) }
+                }
+                // A method call's receiver last, for a method macro's `self` (D-3060).
+                if ar.get(x.callee) is Some(cn) {
+                    if cn.kind is ast.Kind.Field(fl) {
+                        let (lo, hi) = frag_slots(&f, ar.span(fl.base) ?? NO_SPAN)
+                        if res.is_ok() { res = oom(slots.push(Range { start: lo, len: hi })) }
+                    }
+                }
+                let rr = match res { Ok(_) => ar.add_ranges(&slots), Err(e2) => Err(e2) }
+                slots.deinit()
+                x.arg_slots = Some(rr?)
+                x.code_frag = r.frag +% 1
+            }
+            Ok(ast.Kind.Call(x))
+        },
+        ast.Kind.StructLit(x0) => {
+            var x = x0
+            x.expansion = xs.get(r.exp)?.id
+            Ok(ast.Kind.StructLit(x))
+        },
+        ast.Kind.StructType(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.start)
+            Ok(ast.Kind.StructType(x))
+        },
+        ast.Kind.EnumType(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.start)
+            Ok(ast.Kind.EnumType(x))
+        },
+        ast.Kind.InterfaceType(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, sp.start)
+            Ok(ast.Kind.InterfaceType(x))
+        },
+        ast.Kind.Block(x0) => {
+            var x = x0
+            if x.is_unsafe and remap_made_at(c, r, sp) {
+                let (lo, _) = remap_slots(c, r, sp)
+                x.macro_origin = remap_exp_at(ds, c, xs, r, lo) +% 1
+                x.macro_keyword = remap_keyword_at(c, r, lo)
+            }
+            x.end_span = remap_span(ds, c, xs, r, x.end_span)?
+            Ok(ast.Kind.Block(x))
+        },
+        ast.Kind.FnDecl(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, x.name_span.start)
+            if x.unsafe_span is Some(us) {
+                if remap_made_at(c, r, us) {
+                    let (lo, _) = remap_slots(c, r, us)
+                    x.macro_origin = remap_exp_at(ds, c, xs, r, lo) +% 1
+                    x.macro_keyword = remap_keyword_at(c, r, lo)
+                }
+                x.unsafe_span = Some(remap_span(ds, c, xs, r, us)?)
+            }
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.FnDecl(x))
+        },
+        ast.Kind.ConstDecl(x0) => {
+            var x = x0
+            x.hygiene = remap_hyg_at(ds, c, r, x.name_span.start)
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.ConstDecl(x))
+        },
+        ast.Kind.FieldDecl(x0) => {
+            var x = x0
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.FieldDecl(x))
+        },
+        ast.Kind.VariantDecl(x0) => {
+            var x = x0
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.VariantDecl(x))
+        },
+        ast.Kind.Field(x0) => {
+            var x = x0
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.Field(x))
+        },
+        ast.Kind.FieldInit(x0) => {
+            var x = x0
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.FieldInit(x))
+        },
+        ast.Kind.FieldPat(x0) => {
+            var x = x0
+            x.name_span = remap_span(ds, c, xs, r, x.name_span)?
+            Ok(ast.Kind.FieldPat(x))
+        },
+        ast.Kind.Binary(x0) => {
+            var x = x0
+            if x.op_span is Some(os) {
+                x.hygiene = remap_hyg_at(ds, c, r, os.start)
+            }
+            x.op_span = remap_opt(ds, c, xs, r, x.op_span)?
+            Ok(ast.Kind.Binary(x))
+        },
+        ast.Kind.Assign(x0) => {
+            var x = x0
+            x.op_span = remap_opt(ds, c, xs, r, x.op_span)?
+            Ok(ast.Kind.Assign(x))
+        },
+        ast.Kind.ImportDecl(x0) => {
+            var x = x0
+            var segs = List(Span).init(ds.alloc())
+            var res: Abort!void = Ok()
+            let n = x.seg_spans.len
+            var i: u32 = 0
+            while i < n and res.is_ok() {
+                let s0 = *(ar.span_list(x.seg_spans).get(i as usize) ?? &NO_SPAN)
+                match remap_span(ds, c, xs, r, s0) {
+                    Ok(s1) => { res = oom(segs.push(s1)) },
+                    Err(e) => { res = Err(e) },
+                }
+                i +%= 1
+            }
+            let rr = match res { Ok(_) => ar.add_spans(&segs), Err(e) => Err(e) }
+            segs.deinit()
+            x.seg_spans = rr?
+            x.alias_span = remap_opt(ds, c, xs, r, x.alias_span)?
+            Ok(ast.Kind.ImportDecl(x))
+        },
+        ast.Kind.Quote(x0) => {
+            var x = x0
+            x.open_span = remap_span(ds, c, xs, r, x.open_span)?
+            x.close_span = remap_span(ds, c, xs, r, x.close_span)?
+            Ok(ast.Kind.Quote(x))
+        },
+        ast.Kind.QuoteTok(x0) => {
+            var x = x0
+            x.tok = ast.TokId { i: remap_token(ds, tk, c, xs, r, x.tok.i)? }
+            Ok(ast.Kind.QuoteTok(x))
+        },
+        ast.Kind.QuoteGroup(x0) => {
+            var x = x0
+            x.open_tok = ast.TokId { i: remap_token(ds, tk, c, xs, r, x.open_tok.i)? }
+            x.close_tok = ast.TokId { i: remap_token(ds, tk, c, xs, r, x.close_tok.i)? }
+            Ok(ast.Kind.QuoteGroup(x))
+        },
+        ast.Kind.QuoteRepeat(x0) => {
+            var x = x0
+            x.open_span = remap_span(ds, c, xs, r, x.open_span)?
+            x.close_span = remap_span(ds, c, xs, r, x.close_span)?
+            Ok(ast.Kind.QuoteRepeat(x))
+        },
+        other => Ok(other),
+    }
+}

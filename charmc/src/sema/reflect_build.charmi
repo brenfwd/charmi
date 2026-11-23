@@ -1,0 +1,410 @@
+import build.artifacts
+import build.build_options
+import build.features
+import build.project
+import build.targets
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.resolve
+import sema.body.BodyChecker
+import sema.body.BodyVars
+import sema.builtins
+import sema.coerce
+import sema.core
+import sema.declare_fns
+import sema.embed_check
+import sema.expr
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExprKind
+import sema.reflect_body.arg_at
+import sema.reflect_body.args_of
+import sema.reflect_body.bool_lit
+import sema.reflect_body.comptime_arg_value
+import sema.reflect_body.err_expr
+import sema.reflect_body.hspan
+import sema.reflect_body.hty
+import sema.reflect_body.lit_bytes
+import sema.reflect_body.mk_intrinsic
+import sema.reflect_body.node_span
+import sema.state
+// reflect_build: part of the former reflect split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.types
+import sema.types_preds.bound_le
+import sema.types_preds.int_max
+import sema.types_preds.int_min
+import sema.types_preds.is_integer
+import sema.variants
+import std.collections.List
+import support.ids
+import support.ids.TypeId
+
+pub fn str_result(ck: &mut Checker, bc: &mut BodyChecker, sp: Span, t: Text) Abort!ExprId {
+    let n = u64.try_from(ck.ds.get_text(t).len) ?? 0
+    let lt = core.str_lit_type(&mut ck.ts, n)?
+    let lit = ck.hir.add_expr(lt, sp, HExprKind.StrLit(hir.HStrLit {
+        value: t,
+        origin: EMPTY,
+        shared: hir.NO_TEXTS
+    }))?
+    let st = ck.ts.slice(types.U8, false)?
+    coerce.coerce(ck, bc, lit, Some(st))
+}
+
+pub fn build_package(ck: &Checker, sp: Span) state.EmbedPkg {
+    let none = state.EmbedPkg {
+        dir: EMPTY,
+        real: EMPTY,
+        name: EMPTY,
+        version: EMPTY,
+        features: EMPTY,
+        declared: EMPTY,
+        has_manifest: false,
+        off: false,
+        off_feature: EMPTY,
+        options: EMPTY
+    }
+    let m = embed_check.module_of_file(ck, sp.file)
+    let ms = ck.res.mods.get(m) ?? return none
+    if ms.root == ids.NONE { return none }
+    let r = ck.emb.embed_roots.get(ms.root as usize) ?? return none
+    let p = r.pkg ?? return none
+    match ck.emb.embed_pkgs.get(p as usize) {
+        Some(pk) => *pk,
+        None => none,
+    }
+}
+
+pub fn build_feature(ck: &mut Checker, sp: Span, argsp: Span, fname: []u8) Abort!ExprId {
+    let pk = build_package(ck, sp)
+    defer var on = List(u8).init(ck.alloc)
+    on.extend_from_slice(ck.ds.get_text(pk.features))?
+    if features.has_item(&on, fname) { return bool_lit(&mut ck.hir, sp, true) }
+    defer var declared = List(u8).init(ck.alloc)
+    declared.extend_from_slice(ck.ds.get_text(pk.declared))?
+    if features.has_item(&declared, fname) or fname == features.DEFAULT {
+        return bool_lit(&mut ck.hir, sp, false)
+    }
+    if pk.has_manifest {
+        say(ck, "package `")?
+        say_text(ck, pk.name)?
+        say(ck, "` has no feature `")?
+    } else {
+        say(ck, "there is no feature `")?
+    }
+    say(ck, fname)?
+    say(
+        ck,
+        if pk.has_manifest { "`" } else { "`: this file is not in a package (no charmi.toml)" },
+    )?
+    let m = take(ck)?
+    let l = txt(ck, "not in `[features]`")?
+    let hp = if pk.has_manifest {
+        features.help_for(&mut ck.ds, pk.declared, fname)?
+    } else {
+        txt(
+            ck,
+            "features are declared under `[features]` in a package's charmi.toml; `charmi new NAME` makes a package",
+        )?
+    }
+    expr.error(ck, features.CODE, m, Some(argsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
+    err_expr(ck, sp)
+}
+
+pub fn build_emit(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    sp: Span,
+    f: resolve.FnSym,
+) Abort!ExprId {
+    if ck.v.prechecking > 0 or bc.v.precheck or ck.v.defn_checks > 0 {
+        variants.infer_unused_args(ck, bc, args_of(c))?
+        return ck.hir.add_expr(types.VOID, sp, HExprKind.VoidLit)
+    }
+    let st = ck.ts.slice(types.U8, false)?
+    let path_arg = arg_at(ck, c, 0)?
+    let bytes_arg = arg_at(ck, c, 1)?
+    if expr.in_comptime(&bc.ct) {
+        let p = coerce.arg_to(ck, bc, path_arg, st)?
+        let b = coerce.arg_to(ck, bc, bytes_arg, st)?
+        if core.is_err(hty(ck, p)) or core.is_err(hty(ck, b)) { return err_expr(ck, sp) }
+        return mk_intrinsic(&mut ck.hir, types.VOID, sp, f.intrinsic, &[p, b], None)
+    }
+    // Evaluated at compile time like `@compile_error`'s message: a call such as `man(Args)` is fine.
+    defer var buf = List(u8).init(ck.alloc)
+    if not builtins.comptime_bytes(ck, bc, path_arg, "evaluating this artifact path", &mut buf)? {
+        return err_expr(ck, sp)
+    }
+    let path = ck.ds.text(buf.as_slice())?
+    let why = artifacts.path_problem(buf.as_slice())
+    buf.clear()
+    if not builtins.comptime_bytes(
+        ck,
+        bc,
+        bytes_arg,
+        "evaluating these artifact contents",
+        &mut buf,
+    )? {
+        return err_expr(ck, sp)
+    }
+    let bytes = ck.ds.text(buf.as_slice())?
+    buf.deinit()
+    let psp = node_span(ck, path_arg)
+    if why is Some(w) {
+        let r = artifacts.bad_path_report(&mut ck.ds, path, w)?
+        expr.error(
+            ck,
+            artifacts.CODE,
+            r.message,
+            Some(psp),
+            r.label,
+            &expr.NO_LABELS,
+            &expr.NO_NOTES,
+            Some(r.help),
+        )?
+        return err_expr(ck, sp)
+    }
+    if artifacts.record(&mut ck.ds, path, bytes, sp)? is Some(clash) {
+        let first = clash.first
+        let again = first.same(&sp)
+        let r = artifacts.conflict_report(&mut ck.ds, path, clash, again)?
+        if again {
+            expr.error(
+                ck,
+                artifacts.CODE,
+                r.message,
+                Some(sp),
+                r.label,
+                &expr.NO_LABELS,
+                &expr.NO_NOTES,
+                Some(r.help),
+            )?
+        } else {
+            let l = artifacts.first_label(&mut ck.ds, first)?
+            expr.error(
+                ck,
+                artifacts.CODE,
+                r.message,
+                Some(sp),
+                r.label,
+                &[l],
+                &expr.NO_NOTES,
+                Some(r.help),
+            )?
+        }
+        return err_expr(ck, sp)
+    }
+    ck.hir.add_expr(types.VOID, sp, HExprKind.VoidLit)
+}
+
+pub fn build_option(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: ast.Call,
+    sp: Span,
+    tt: TypeId,
+) Abort!ExprId {
+    defer var fb = List(u8).init(ck.alloc)
+    let a0 = arg_at(ck, c, 0)?
+    let a1 = arg_at(ck, c, 1)?
+    let st = ck.ts.slice(types.U8, false)?
+    let what = txt(ck, "option name")?
+    let h = comptime_arg_value(ck, bc, a1, st, what)?
+    if core.is_err(hty(ck, h)) { return err_expr(ck, sp) }
+    if not lit_bytes(ck, h, &mut fb)? { return Err(Abort.Internal) }
+    let namesp = hspan(ck, h)
+    let tsp = node_span(ck, a0)
+    let pk = build_package(ck, sp)
+    defer var enc = List(u8).init(ck.alloc)
+    enc.extend_from_slice(ck.ds.get_text(pk.options))?
+    let oname = fb.as_slice()
+    let found = build_options.find(&enc, oname) ?? {
+        let example: []u8 = if tt == types.BOOL {
+            "false"
+        } else if tt == st {
+            "\"\""
+        } else {
+            "0"
+        }
+        return option_undeclared(ck, sp, namesp, pk, &enc, oname, example)
+    }
+    let (kind, value) = found
+    let ok_type = match kind {
+        project.OptionKind.Bool => tt == types.BOOL,
+        project.OptionKind.Int => is_integer(&ck.ts, tt),
+        project.OptionKind.Str => tt == st,
+    }
+    if not ok_type { return option_wrong_type(ck, sp, tsp, oname, kind, tt) }
+    match kind {
+        project.OptionKind.Bool => return bool_lit(&mut ck.hir, sp, value == "true"),
+        project.OptionKind.Str => {
+            let t = txt(ck, value)?
+            return str_result(ck, bc, sp, t)
+        },
+        project.OptionKind.Int => {
+            let v = build_options.parse_int(value)?
+            let b = types.Bound {
+                neg: v < 0,
+                mag: if v < 0 { (0 -% v).truncate(u128) } else { v.truncate(u128) }
+            }
+            if not bound_le(int_min(&ck.ts, tt), b) or not bound_le(b, int_max(&ck.ts, tt)) {
+                say(ck, "option `")?
+                say(ck, oname)?
+                say(ck, "` is ")?
+                say(ck, value)?
+                say(ck, ", which does not fit `")?
+                say_ty(ck, tt)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = txt(ck, "too large for this type")?
+                let hp = txt(
+                    ck,
+                    "read it as a wider integer type, or change its default under `[options]` (or `--option`)",
+                )?
+                expr.error(
+                    ck,
+                    build_options.CODE,
+                    m,
+                    Some(tsp),
+                    l,
+                    &expr.NO_LABELS,
+                    &expr.NO_NOTES,
+                    Some(hp),
+                )?
+                return err_expr(ck, sp)
+            }
+            return ck.hir.add_expr(tt, sp, HExprKind.IntLit(hir.HIntLit {
+                value: hir.IntVal { neg: b.neg, mag: b.mag },
+                is_char: false
+            }))
+        },
+    }
+}
+
+pub fn option_undeclared(
+    ck: &mut Checker,
+    sp: Span,
+    namesp: Span,
+    pk: state.EmbedPkg,
+    enc: []u8,
+    oname: []u8,
+    example: []u8,
+) Abort!ExprId {
+    if pk.has_manifest {
+        say(ck, "option `")?
+        say(ck, oname)?
+        say(ck, "` is not declared in charmi.toml")?
+    } else {
+        say(ck, "there is no option `")?
+        say(ck, oname)?
+        say(ck, "`: this file is not in a package (no charmi.toml)")?
+    }
+    let m = take(ck)?
+    let l = txt(ck, "not in `[options]`")?
+    defer var names = List(u8).init(ck.alloc)
+    build_options.names_of(enc, &mut names)?
+    let hp = if pk.has_manifest {
+        if names.len() == 0 {
+            say(ck, "add it under [options], e.g. `[options]` then `")?
+            say(ck, oname)?
+            say(ck, " = ")?
+            say(ck, example)?
+            say(ck, "`")?
+            take(ck)?
+        } else {
+            build_options.help_for(&mut ck.ds, &names, oname)?
+        }
+    } else {
+        txt(
+            ck,
+            "options are declared under `[options]` in a package's charmi.toml; `charmi new NAME` makes a package",
+        )?
+    }
+    expr.error(
+        ck,
+        build_options.CODE,
+        m,
+        Some(namesp),
+        l,
+        &expr.NO_LABELS,
+        &expr.NO_NOTES,
+        Some(hp),
+    )?
+    err_expr(ck, sp)
+}
+
+pub fn option_wrong_type(
+    ck: &mut Checker,
+    sp: Span,
+    tsp: Span,
+    oname: []u8,
+    kind: project.OptionKind,
+    tt: TypeId,
+) Abort!ExprId {
+    say(ck, "option `")?
+    say(ck, oname)?
+    say(ck, "` is ")?
+    say(ck, build_options.kind_noun(kind))?
+    say(ck, " in charmi.toml, but it is read as `")?
+    say_ty(ck, tt)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = txt(ck, "not the option's type")?
+    say(
+        ck,
+        match kind {
+            project.OptionKind.Bool => "read it as `bool`",
+            project.OptionKind.Int => "read it as an integer type such as `u32`",
+            project.OptionKind.Str => "read it as `[]u8`",
+        },
+    )?
+    say(ck, ", or change its default under [options]")?
+    let hp = take(ck)?
+    expr.error(ck, build_options.CODE, m, Some(tsp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))?
+    err_expr(ck, sp)
+}
+
+pub fn target_info(ck: &mut Checker) Abort!targets.TargetInfo {
+    Ok(ck.v.target)
+}
+
+pub fn has_feature(ck: &mut Checker, vars: &mut BodyVars, name: []u8) Abort!bool {
+    let k = targets.feature_index(ck.v.target.arch, name) ?? return Ok(false)
+    let bit = (1 as u64).shl_wrapping(k)
+    if (ck.v.target.features & bit) != 0 { return Ok(true) }
+    let bsym = vars.sym ?? return Ok(false)
+    let extra = declare_fns.fn_extra_mask(ck, bsym)?
+    Ok((extra & bit) != 0)
+}
+
+pub fn unknown_feature(ck: &mut Checker, arch: u8, name: []u8, sp: Span) Abort!void {
+    say(ck, "unknown target feature `")?
+    say(ck, name)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = txt(ck, "no supported architecture has it")?
+    say(ck, "the ")?
+    say(ck, targets.arch_text(arch))?
+    say(ck, " features are ")?
+    var first = true
+    for f in targets.features_of(arch) {
+        if not first { say(ck, ", ")? }
+        first = false
+        say(ck, "`")?
+        say(ck, f)?
+        say(ck, "`")?
+    }
+    say(ck, " (LLVM's names; spec 3.6)")?
+    let hp = take(ck)?
+    expr.error(ck, "T1007", m, Some(sp), l, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))
+}

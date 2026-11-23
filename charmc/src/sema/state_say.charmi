@@ -1,0 +1,379 @@
+import build.project
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast
+import frontend.resolve
+import sema.core
+import sema.hir
+import sema.intrinsics
+import sema.patterns
+// state_say: part of the former state split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state.WIDER_SIGNED
+import sema.state.WIDER_UNSIGNED
+import sema.types
+import sema.types_kind.Taint
+import sema.types_names.put_bound
+import sema.types_names.write_type
+import sema.types_names.write_type_in
+import sema.types_preds.int_contains
+import sema.types_preds.int_max
+import sema.types_preds.int_min
+import sema.types_sendsync.Query
+import sema.types_sendsync.send_sync_problem
+import sema.types_variants.variant_name
+import std.collections.List
+import support.bigint.Int
+import support.ids.ModId
+import support.ids.SpanId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// Appends `s` to the message being built.
+pub fn say(ck: &mut Checker, s: []u8) Abort!void { Ok(ck.reports.buf.extend_from_slice(s)?) }
+
+/// Appends the source text of `sp` to the message (integ glue).
+pub fn say_source(ck: &mut Checker, sp: Span) Abort!void {
+    let text = ck.ds.file_text(sp.file)
+    let s = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    ck.reports.buf.extend_from_slice(s)
+}
+
+pub fn std_root_dir(ck: &Checker) []u8 {
+    for r in ck.emb.embed_roots.as_slice() {
+        if r.kind is project.RootKind.Std {
+            let rp = ck.ds.get_text(r.real)
+            return if rp.len > 0 { rp } else { ck.ds.get_text(r.dir) }
+        }
+    }
+    ""
+}
+
+/// N0001's help for a standard-library item used without its import:
+/// "`String` is defined in the standard library: add `import std.str.String` (spec 7.6)"
+/// or, when a type is used in value position, "`Allocator` is a type defined in the standard library: ...".
+pub fn std_import_help_text(ck: &mut Checker, name: Text, value_pos: bool) Abort!?Text {
+    defer var buf = List(u8).init(ck.alloc)
+    buf.extend_from_slice(ck.ds.get_text(name))?
+    std_import_help(ck, &buf, value_pos)
+}
+
+pub fn std_import_help(ck: &mut Checker, name: []u8, value_pos: bool) Abort!?Text {
+    // Copy `name` before `build` can grow `ck.ds.pool`.
+    defer var name_buf = List(u8).init(ck.alloc)
+    name_buf.extend_from_slice(name)?
+    let key = name_buf.as_slice()
+    if not ck.std_index.built {
+        defer var root = List(u8).init(ck.alloc)
+        let sr = std_root_dir(ck)
+        root.extend_from_slice(sr)?
+        ck.std_index.build(&mut ck.ds, &root)?
+    }
+    let decl = ck.std_index.lookup(key) ?? return Ok(None)
+    if decl.ambiguous { return Ok(None) }
+    say(ck, "`")?
+    say(ck, key)?
+    if value_pos and decl.is_type {
+        say(ck, "` is a type defined in the standard library: add `import ")?
+    } else {
+        say(ck, "` is defined in the standard library: add `import ")?
+    }
+    say_text(ck, decl.module)?
+    say(ck, ".")?
+    say(ck, key)?
+    say(ck, "` (spec 7.6)")?
+    Ok(Some(take(ck)?))
+}
+
+/// Appends charmi0's `short_type_name(t)` to the message (integ glue).
+pub fn say_short_ty(ck: &mut Checker, t: TypeId) Abort!void {
+    intrinsics.short_type_name(&ck.ts, t, &mut ck.reports.buf)
+}
+
+/// The message text built since `mark` (a `buf` length); the buffer is
+/// cut back to `mark` (integ glue for nested message marks).
+pub fn take_from(ck: &mut Checker, mark: u32) Abort!Text {
+    let n = ck.reports.buf.len()
+    let t = ck.ds.text(ck.reports.buf.as_slice().slice(mark as usize, n) ?? "")?
+    ck.reports.buf.truncate(mark as usize)
+    Ok(t)
+}
+
+/// Appends the type `t` as charmi0's `str(t)`.
+pub fn say_ty(ck: &mut Checker, t: TypeId) Abort!void {
+    if sema.core.sentinel_text(t) is Some(x) {
+        return say(ck, x)
+    }
+    let view = match ck.res.module(ck.v.module) {  // `module_text`, field by field
+        Some(ms) => ck.ds.get_text(ms.display_name),
+        None => "",
+    }
+    write_type_in(&ck.ts, t, view, &mut ck.reports.buf)
+}
+
+/// `say_ty` for a message the user reads: the `#k` that tells apart two
+/// types spelling alike (D-147) is an internal counter, so it is dropped.
+pub fn say_ty_plain(ck: &mut Checker, t: TypeId) Abort!void {
+    let start = ck.reports.buf.len()
+    say_ty(ck, t)?
+    defer var tmp = List(u8).init(ck.alloc)
+    let end = ck.reports.buf.len()
+    var i = start
+    while i < end {
+        let b = *ck.reports.buf.get(i)?
+        i += 1
+        if b == 35 {  // `#`: then the digits of the counter
+            while i < end and *ck.reports.buf.get(i)? >= 48 and *ck.reports.buf.get(i)? <= 57 {
+                i += 1
+            }
+        } else {
+            tmp.push(b)?
+        }
+    }
+    ck.reports.buf.truncate(start)
+    for b in tmp.as_slice() { ck.reports.buf.push(b)? }
+    Ok()
+}
+
+/// The qualified name of the module `m` ("" for the root): the `view` in
+/// which `types.write_type_in` names units (D-3111).
+pub fn module_text(ck: &Checker, m: ModId) []u8 {
+    match ck.res.module(m) {
+        Some(ms) => ck.ds.get_text(ms.display_name),
+        None => "",
+    }
+}
+
+/// The help for a literal `value` that does not fit in the integer type `target` (T0401): the smallest wider
+/// type of the same signedness that holds it, or a signed one for a negative value (a signed target only gets
+/// signed candidates: `i64` -> `i128`, never `u64`); None when none holds it.
+pub fn wider_int_help(ck: &mut Checker, target: TypeId, value: types.Bound) Abort!?Text {
+    let target_signed = int_min(&ck.ts, target).neg
+    let candidates = if target_signed or value.neg { &WIDER_SIGNED } else { &WIDER_UNSIGNED }
+    for t in candidates {
+        if t != target and int_contains(&ck.ts, t, value) {
+            if value.neg and not target_signed {
+                say(ck, "a negative value needs a signed type, such as `")?
+            } else {
+                say(ck, "use a wider type, such as `")?
+            }
+            say_ty(ck, t)?
+            say(ck, "`")?
+            return Ok(Some(take(ck)?))
+        }
+    }
+    Ok(None)
+}
+
+/// Appends the value range of the integer type `t`, as `0..=255`.
+pub fn say_range_text(ck: &mut Checker, t: TypeId) Abort!void {
+    let lo = int_min(&ck.ts, t)
+    let hi = int_max(&ck.ts, t)
+    put_bound(&mut ck.reports.buf, lo)?
+    say(ck, "..=")?
+    put_bound(&mut ck.reports.buf, hi)
+}
+
+/// Appends a text of the types pool to the diagnostics pool (8s).
+pub fn push_types_text(ck: &mut Checker, t: Text) Abort!void { ck.ds.push(ck.ts.text(t)) }
+
+/// Appends the type `t` (charmi0's `str(t)`) to the diagnostics pool (8s).
+pub fn push_type(ck: &mut Checker, t: TypeId) Abort!void {
+    if sema.core.sentinel_text(t) is Some(x) {
+        return ck.ds.push(x)
+    }
+    ck.reports.buf.clear()
+    write_type(&ck.ts, t, &mut ck.reports.buf)?
+    ck.ds.push(&ck.reports.buf)?
+    ck.reports.buf.clear()
+    Ok()
+}
+
+/// The AST name `sym` as a diagnostics text (8s).
+pub fn sym_text(ck: &mut Checker, sym: ast.Sym) Abort!Text { ck.ds.text(ck.ast.names.get(sym)) }
+
+/// The AST name `sym` as a text of the types pool (8s).
+pub fn sym_tname(ck: &mut Checker, sym: ast.Sym) Abort!Text { ck.ts.name(ck.ast.names.get(sym)) }
+
+/// A text of the types pool copied to the diagnostics pool (8s).
+pub fn ttext_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ts.text(t)) }
+
+/// Appends the decimal `n`.
+pub fn say_u64(ck: &mut Checker, n: u64) Abort!void {
+    var tmp: [_]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i: usize = 20
+    var x = n
+    while true {
+        if i == 0 { break }
+        i -= 1
+        tmp[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    for j in i..20 {
+        ck.reports.buf.push(tmp[j])?
+    }
+    Ok()
+}
+
+/// TEMP(8h): the `SpanId` of `sp` in the span table.
+pub fn span_id(ck: &mut Checker, sp: Span) Abort!SpanId { Ok(ck.span_table.push(sp)?) }
+
+/// TEMP(8h): the span of a `SpanId` (None: unknown).
+pub fn span_of(ck: &Checker, id: ?SpanId) ?Span {
+    let i = id ?? return None
+    match ck.span_table.get(i) {
+        Some(s) => Some(*s),
+        None => None,
+    }
+}
+
+/// `resolve.package_label(m)`.
+pub fn package_label(ck: &mut Checker, m: ModId) Abort!Text {
+    resolve.package_label(&ck.res, &mut ck.ds, m)
+}
+
+/// `types.send_sync_problem` into the message buffer: true when `t` has
+/// a problem (its text is then `take`n by the caller).
+pub fn send_sync_problem_buf(
+    ck: &mut Checker,
+    t: TypeId,
+    sync: bool,
+    taint: &mut Taint,
+) Abort!bool {
+    let q = if sync { Query.Sync } else { Query.Send }
+    send_sync_problem(&mut ck.ts, t, q, &mut ck.reports.buf, taint, false)
+}
+
+/// Appends `path:line:col` of `sp`.
+pub fn say_place(ck: &mut Checker, sp: Span) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ds.file_path(sp.file))?
+    let line = ck.ds.line(&sp)
+    let col = ck.ds.col(&sp)
+    ck.reports.buf.push(58)?
+    say_u64(ck, line as u64)?
+    ck.reports.buf.push(58)?
+    say_u64(ck, col as u64)
+}
+
+/// Appends the types-pool text `t`.
+pub fn say_ts_text(ck: &mut Checker, t: Text) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ts.text(t))
+}
+
+/// Empties the message buffer.
+pub fn clear_buf(ck: &mut Checker) void { ck.reports.buf.clear() }
+
+/// Appends the AST name `sym`.
+pub fn say_sym(ck: &mut Checker, sym: ast.Sym) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ast.names.get(sym))
+}
+
+/// Appends the AST text `t` (an identifier's or literal's bytes).
+pub fn say_ast_bytes(ck: &mut Checker, t: Text) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ast.bytes(t))
+}
+
+/// Appends the diagnostics-pool text `t`.
+pub fn say_text(ck: &mut Checker, t: Text) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ds.get_text(t))
+}
+
+/// Appends `resolve.symbol_origin(s)`.
+pub fn say_origin(ck: &mut Checker, s: SymId) Abort!void {
+    resolve.symbol_origin(&ck.res, &ck.ds, s, &mut ck.reports.buf)
+}
+
+/// Appends `resolve.star_source(m, s)`.
+pub fn say_star_source(ck: &mut Checker, m: ModId, s: SymId) Abort!void {
+    resolve.star_source(&ck.res, &ck.ast, &ck.ds, m, s, &mut ck.reports.buf)
+}
+
+/// Appends the big integer `v` in decimal.
+pub fn say_int(ck: &mut Checker, v: Int) Abort!void {
+    oom(ck.ct.values.ints.write_dec(&mut ck.reports.buf, v))
+}
+
+/// The integer literal in the message buffer (`bigint.parse_literal`);
+/// the buffer is emptied.
+pub fn parse_buf_int(ck: &mut Checker) Abort!?Int {
+    let Ok(r) = ck.ct.values.ints.parse_literal(&ck.reports.buf) else {
+        return Err(Abort.Internal)
+    }
+    ck.reports.buf.clear()
+    Ok(r)
+}
+
+/// The message built so far as a diagnostics text; the buffer is emptied.
+pub fn take(ck: &mut Checker) Abort!Text {
+    let t = ck.ds.text(&ck.reports.buf)?
+    ck.reports.buf.clear()
+    Ok(t)
+}
+
+/// A text of the diagnostics pool for `s`.
+pub fn txt(ck: &mut Checker, s: []u8) Abort!Text { ck.ds.text(s) }
+
+/// Appends `T.variant_name(t, k)` (8j).
+pub fn say_variant_name(ck: &mut Checker, t: TypeId, k: u32) Abort!void {
+    ck.reports.buf.extend_from_slice(variant_name(&ck.ts, t, k))
+}
+
+/// Appends a nominal type's `name` (8j).
+pub fn say_nominal(ck: &mut Checker, t: TypeId) Abort!void {
+    ck.reports.buf.extend_from_slice(ck.ts.nominal_name(t))
+}
+
+/// `info.add_source("name", None, name, span)` of the inferred error set
+/// `t`: `error.Name` at `sp`.
+pub fn add_name_source(ck: &mut Checker, t: TypeId, name: Text, sp: Span) Abort!void {
+    let sid = span_id(ck, sp)?
+    ck.ts.add_source(t, types.SourceKind.Name, None, ck.ds.get_text(name), Some(sid))
+}
+
+pub fn k8_unreachable_alternatives(
+    ck: &mut Checker,
+    alts: []?hir.PatId,
+    ty: TypeId,
+    out: &mut List(u32),
+) Abort!void {
+    patterns.unreachable_alternatives(&mut ck.ts, &ck.hir, alts, ty, out, ck.alloc)
+}
+
+pub fn k8_missing_pattern(
+    ck: &mut Checker,
+    alts: []?hir.PatId,
+    ty: TypeId,
+    out: &mut List(u8),
+) Abort!bool {
+    patterns.missing_pattern(&mut ck.ts, &ck.hir, alts, ty, out, ck.alloc)
+}
+
+/// TEMP(8k): the identifier `s` as a diagnostics text.
+pub fn k8_sym_text(ck: &mut Checker, s: ast.Sym) Abort!Text { ck.ds.text(ck.ast.name(s)) }
+
+/// TEMP(8k): appends `variant_display(et, k)` (8j's): `Type.Name` for a
+/// user enum, the bare name for a built-in one.
+pub fn k8_say_variant_display(ck: &mut Checker, et: TypeId, k: u32) Abort!void {
+    let user = match ck.ts.enum_of(et) {
+        Some(e) => match e.builtin {
+            types.Builtin.NoBuiltin => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if user {
+        ck.reports.buf.extend_from_slice(ck.ts.nominal_name(et))?
+        ck.reports.buf.extend_from_slice(".")?
+    }
+    ck.reports.buf.extend_from_slice(variant_name(&ck.ts, et, k))
+}
+
+/// Appends a text of the AST's pool (a string literal's bytes) to the
+/// diagnostics pool (8i).
+pub fn push_ast_text(ck: &mut Checker, t: Text) Abort!void { ck.ds.push(ck.ast.bytes(t)) }
+
+/// A text of the AST's pool copied to the diagnostics pool (8i).
+pub fn ast_text_to_ds(ck: &mut Checker, t: Text) Abort!Text { ck.ds.text(ck.ast.bytes(t)) }
