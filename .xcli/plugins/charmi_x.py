@@ -16,6 +16,18 @@ def register(x):
     x.language(CHARMI)
     x.configure_q(q_runner, {KILLED: SLICE_NOTE}, FAILURE_PATTERNS)
     x.before_run(enter_slice)
+    x.before_run(install_merge_drivers)
+
+
+def install_merge_drivers(command, args):
+    """Register the git merge drivers of the shared files (tools/coord/merge_drivers.py) once per clone."""
+    import os
+    import sys
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "coord"))
+    import merge_drivers
+
+    merge_drivers.install()
 
 
 def enter_slice(command, args):

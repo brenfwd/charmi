@@ -22,6 +22,8 @@ import sys
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+sys.path.insert(0, COORD_DIR)
+import merge_drivers  # noqa: E402
 DEFAULT_ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 
 AUTO_THEIRS_GLOBS = (
@@ -29,6 +31,9 @@ AUTO_THEIRS_GLOBS = (
     "editors/vscode/test/grammar/spec/",
 )
 APPEND_LOG_FILES = {"docs/decisions.md", "docs/backlog.md"}
+# Files whose clash is merged by tools/coord/merge_drivers.py (the git driver does it when installed; this covers a
+# clone without it).
+DRIVEN_FILES = {path: kind for kind, (path, _what) in merge_drivers.FILES.items()}
 
 
 def _git(root: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -56,6 +61,8 @@ def _resolve_merge_conflicts(root: str, base_sha: str) -> tuple[bool, list[str]]
             else:
                 _git(root, "rm", "-q", "-f", "--", path)
             continue
+        if path in DRIVEN_FILES and _merge_with_driver(root, path, DRIVEN_FILES[path]):
+            continue
         if path in APPEND_LOG_FILES:
             full = os.path.join(root, path)
             if os.path.isfile(full):
@@ -71,9 +78,31 @@ def _resolve_merge_conflicts(root: str, base_sha: str) -> tuple[bool, list[str]]
     return len(bad) == 0, bad
 
 
+def _stage(root: str, n: int, path: str) -> str | None:
+    """The text of `path` at index stage N of a conflicted merge (1 base, 2 ours, 3 theirs); None when absent."""
+    got = _git(root, "show", f":{n}:{path}", check=False)
+    return got.stdout if got.returncode == 0 else None
+
+
+def _merge_with_driver(root: str, path: str, kind: str) -> bool:
+    """Settle a conflicted ratchet/baseline file with the merge driver's rules; False when a side deleted it."""
+    base, ours, theirs = (_stage(root, n, path) for n in (1, 2, 3))
+    if ours is None or theirs is None:
+        return False
+    try:
+        merged = merge_drivers.merge_text(kind, base or "", ours, theirs)
+    except ValueError:
+        return False
+    with open(os.path.join(root, path), "w", encoding="utf-8") as f:
+        f.write(merged)
+    _git(root, "add", "--", path)
+    return True
+
+
 def _is_auto_resolved(path: str) -> bool:
-    """A conflict the train settles itself (`_resolve_merge_conflicts`): generated files and the append-only logs."""
-    return _is_generated(path) or path in APPEND_LOG_FILES or path == "docs/llm.md"
+    """A conflict the train settles itself (`_resolve_merge_conflicts`): generated files, the append-only logs and
+    the ratchet and style baseline (merge_drivers)."""
+    return _is_generated(path) or path in APPEND_LOG_FILES or path == "docs/llm.md" or path in DRIVEN_FILES
 
 
 def conflicting_files(root: str, ours: str, theirs: str) -> list[str]:

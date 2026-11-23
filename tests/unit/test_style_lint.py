@@ -136,11 +136,27 @@ class BaselineTests(unittest.TestCase):
         self.assertFalse(sl.allowed(self.F("d2-close-error", "std/net.charmi", 1, "Receiver.close"), allow))
 
 
+REAL_BASELINE = os.path.join(ROOT, sl.BASELINE)
+
+
+def read_real_baseline() -> bytes | None:
+    try:
+        with open(REAL_BASELINE, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 class TreeTests(unittest.TestCase):
-    """The whole flow over a small repository: --init, a fix, --update, the baseline deleted when empty."""
+    """The whole flow over a small repository: --init, a fix, --update, the baseline deleted when empty.  It runs in
+    a temp copy; the checkout's own tools/style-lint-baseline.tsv is never read or written."""
 
     def setUp(self) -> None:
+        self.assertNotEqual(os.path.realpath(tempfile.gettempdir()), os.path.realpath(ROOT))
+        before = read_real_baseline()
+        self.addCleanup(lambda: self.assertEqual(read_real_baseline(), before, "the test touched the real baseline"))
         self.root = tempfile.mkdtemp(prefix="style-lint-")
+        self.assertFalse(os.path.realpath(self.root).startswith(os.path.realpath(ROOT) + os.sep))
         self.addCleanup(shutil.rmtree, self.root, True)
         os.makedirs(os.path.join(self.root, "std"))
         os.makedirs(os.path.join(self.root, "tools"))
@@ -154,6 +170,13 @@ class TreeTests(unittest.TestCase):
 
     def run_lint(self, **kw) -> int:
         return sl.run(self.root, quiet=True, cc="", **kw)
+
+    def test_the_real_baseline_is_unchanged_by_every_flow(self) -> None:
+        before = read_real_baseline()
+        self.run_lint(init=True)
+        self.write("std/a.charmi", "pub const E = enum { TimedOut, OutOfMemory }\n")
+        self.run_lint(update=True)
+        self.assertEqual(read_real_baseline(), before)
 
     def test_a_plugin_that_cannot_run_with_a_compiler_present_fails(self) -> None:
         # E.g. a fresh worktree whose compiler cannot build the plugin: never a silent skip.

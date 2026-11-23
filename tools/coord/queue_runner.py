@@ -55,6 +55,7 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+import merge_drivers
 import merge_queue
 import seed_step
 import session_trailer
@@ -634,6 +635,7 @@ def is_process_of(pid: int, script: str) -> bool:
 
 def ensure_worktree(main: str) -> str:
     """The runner's own worktree (charmi-queue); the train is pushed from it as origin/integ."""
+    merge_drivers.install(main)
     source_root = os.environ.get("CHARMI_SOURCE_ROOT") or os.path.dirname(main)
     path = os.path.join(source_root, f"charmi-{QUEUE_LANE}")
     if not os.path.isdir(path):
