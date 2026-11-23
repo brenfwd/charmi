@@ -3,7 +3,7 @@
    the wrong symbol, or crashing bindgen. */
 
 /* A struct reached through its own typedef, and a callback typedef naming
-   its struct: each typedef is written after the struct (no T018). */
+   its struct: each typedef is written after the struct (no T0002). */
 typedef struct node node_t;
 struct node { node_t *next; int v; };
 struct ctx;

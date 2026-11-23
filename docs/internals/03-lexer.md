@@ -13,8 +13,8 @@ are kept too, the tokens unchanged.
   hex-bytes-literal) is a `"str"` token whose value is the decoded bytes; its
   text (which may span lines) starts with `x"`.  A group with a non-hex
   character (`bad_hex_digit`) or an odd digit count (`odd_hex_group`) is
-  S011 with a help; with no closing `"` (or a later line holding other
-  than hex digits and whitespace) it is S002 and ends at its first line.  The formatter prints a multi-line one with `Trivia.hex_string`.
+  S0007 with a help; with no closing `"` (or a later line holding other
+  than hex digits and whitespace) it is S0003 and ends at its first line.  The formatter prints a multi-line one with `Trivia.hex_string`.
 * Raw brace groups (phase 4f, decisions D-180, D-190): `lexer.GroupMarker`
   decides from the tokens so far whether a plain `{` is in a candidate
   argument position -- the first token after a call's `(` or after a `,`
@@ -27,9 +27,9 @@ are kept too, the tokens unchanged.
   iteratively (escaped `\{` `\}` never count).  Inside, a mid-line `\\`
   is one escaped `punct`, a `\\` starting its line still a raw string;
   any other `\`, a stray `@`, `#`, a backquote or a non-ASCII character a
-  one-character `punct` with `invalid` set; S003 / S004 / S006 are kept on
-  the token (`deferred`, `lexer.LexError`) for the parser, S002 is
-  reported.  An unterminated group is M002 at its `{`.  A group with a
+  one-character `punct` with `invalid` set; S0004 / S0005 / S0006 are kept on
+  the token (`deferred`, `lexer.LexError`) for the parser, S0003 is
+  reported.  An unterminated group is M0002 at its `{`.  A group with a
   mid-line `\\` directly inside has `relex` set: read as code (a block, a
   struct-literal body) the parser takes `lexer.relex_group(src, g)`, its
   text lexed again as ordinary Charmi (errors kept on the tokens; None

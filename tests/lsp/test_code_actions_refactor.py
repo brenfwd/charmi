@@ -69,8 +69,8 @@ class RefactorTest(unittest.TestCase):
             "textDocument": {"uri": self.uri}, "range": {"start": pos, "end": pos},
             "context": {"diagnostics": []}})
 
-    def test_program_has_only_the_t022(self):
-        self.assertEqual([d.get("code") for d in self.diags if d.get("severity") == 1], ["T022"])
+    def test_program_has_only_the_t0202(self):
+        self.assertEqual([d.get("code") for d in self.diags if d.get("severity") == 1], ["T0202"])
 
     def test_not_offered_on_a_non_exhaustive_match(self):
         acts = self.actions_at("match c {\n        Color.Red => { let _ = 1 }", 2)

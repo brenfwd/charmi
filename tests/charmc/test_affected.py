@@ -394,7 +394,7 @@ class QueryTests(AffectedTest):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(
             r.stderr,
-            "error[D008]: dependency cycle: util -> other -> util\n"
+            "error[K0101]: dependency cycle: util -> other -> util\n"
             f" --> {real}/crates/other/charmi.toml:5:1\n"
             "  |\n"
             '5 | util = { path = "../util" }\n'
@@ -428,7 +428,7 @@ class QueryTests(AffectedTest):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(
             r.stderr,
-            "error[D008]: workspace member `crates/other` does not exist\n"
+            "error[K0101]: workspace member `crates/other` does not exist\n"
             "  = help: make it a package (`charmi new crates/other`), or remove it from `[workspace] members` "
             "in `charmi.toml`\n\n"
             "error: aborting due to 1 previous error\n",

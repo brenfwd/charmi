@@ -3,7 +3,7 @@
 * The `.proto` files in `examples/protobuf/demo/proto/` are the single source of truth:
   each module in `examples/protobuf/demo/src/pb/` invokes `proto.schema(@embed_file(...))`
   (or `proto.schema_with`) with zero duplicate `struct`, `enum` or `fn` definitions.
-* `proto.schema_named`'s compile-time errors: each bad `.proto` produces `C011` with its
+* `proto.schema_named`'s compile-time errors: each bad `.proto` produces `C0005` with its
   exact `file:line:col: error: ...` message.
 * Interop with Google's protobuf runtime (the `protobuf-interop` dependency group:
   `protobuf`, and `grpcio-tools`, which bundles protoc and compiles the same .proto
@@ -117,7 +117,7 @@ BAD = [
      "x.proto:4:1: error: expected `;`, found `}`"),
     ('edition = "2023";\n',
      "x.proto:1:1: error: editions are not supported; use `syntax = \"proto3\";`"),
-    # a pool limit names the limit (it used to be a blank C011)
+    # a pool limit names the limit (it used to be a blank C0005)
     ('syntax = "proto3";\n' + "".join(f"message M{i} {{}}\n" for i in range(33)),
      "schema too large: more than 32 messages"),
     ('syntax = "proto3";\nmessage M {\n' + "".join(f"  int32 f{i} = {i + 1};\n" for i in range(129)) + "}\n",
@@ -143,7 +143,7 @@ class GeneratorErrorTests(unittest.TestCase):
                 proc = subprocess.run(compiler.command() + ["check", "src/main.charmi"], cwd=d,
                                       capture_output=True, text=True, timeout=RUN_TIMEOUT)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                self.assertIn("error[C011]: " + want, proc.stderr)
+                self.assertIn("error[C0005]: " + want, proc.stderr)
 
 
 def python_protobuf():

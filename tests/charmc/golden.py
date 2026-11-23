@@ -57,9 +57,9 @@ GOLDEN_CASES = [
     *[("modules", f"run/{n}/") for n in ("modules_basic", "modules_cycle", "pkg_visibility", "modules_interfaces",
                                         "dep_path")],
     *[("cir", f"reject/{n}.charmi") for n in (
-        "s001_linear_dyn_args", "t060_extern_scalar", "t001_generic_args", "b005_iface_default_escapes",
-        "t018_match_bare_constructors", "pipe_no_switch", "l009_linear_capture_nonlinear",
-        "t001_closure_bound_mismatch")],
+        "s0001_linear_dyn_args", "t0706_extern_scalar", "t0001_generic_args", "b0103_iface_default_escapes",
+        "t0002_match_bare_constructors", "pipe_no_switch", "l0105_linear_capture_nonlinear",
+        "t0001_closure_bound_mismatch")],
 ]
 EXTERN_SYM_RE = re.compile(r'extern\s+"[^"]*"\s+fn\s+@([A-Za-z0-9_$.:]+)\s*\(')
 IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")

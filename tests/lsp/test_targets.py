@@ -3,7 +3,7 @@ to end over JSON-RPC: without `initializationOptions.target` the server
 checks for the host (hover on `target.os` shows `Linux` on this Linux
 host); with `target: "aarch64-apple-darwin"` the same document hovers as
 `Macos` / `Aarch64` / `macos_min = 11`, and a leak on the macOS-only path is
-L001 there and nowhere else; completion after `target.` lists what 6h added
+L0001 there and nowhere else; completion after `target.` lists what 6h added
 to std.target (`is_linux`, `is_macos`, `is_windows`, `macos_min`); a bad
 triple is ignored (the host's); opening std/sys/macos.charmi and
 std/sys/linux.charmi publishes nothing."""
@@ -74,7 +74,7 @@ class TargetFeatureTest(unittest.TestCase):
             c.initialize({"target": "aarch64-apple-darwin"})
             uri = uri_for("targets_mac.charmi")
             diags = c.open(uri, PROGRAM)
-            self.assertEqual(codes(diags), ["L001"])  # the macOS path leaks `f`
+            self.assertEqual(codes(diags), ["L0001"])  # the macOS path leaks `f`
             self.assertIn("pub const os: TargetOs = Macos", self.hover(c, uri, "target.os", 8))
             self.assertIn("pub const arch: TargetArch = Aarch64", self.hover(c, uri, "target.arch", 8))
             self.assertIn("pub const macos_min: u32 = 11", self.hover(c, uri, "target.macos_min", 8))

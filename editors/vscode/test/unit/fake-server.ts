@@ -57,7 +57,7 @@ function handle(msg: { id?: number | string; method?: string; params?: any }): v
             {
               range: { start: { line: 0, character: 3 }, end: { line: 0, character: 7 } },
               severity: 1,
-              code: "T001",
+              code: "T0001",
               source: "charmi",
               message: "fake diagnostic",
             },

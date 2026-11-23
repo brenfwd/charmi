@@ -1,5 +1,5 @@
 """Sealed binaries, rung 1 (decision sealed-binaries): `env.seal()` installs a seccomp allowlist derived from the call
-graph, `charmc build --seal-report` prints it, and D032 refuses a sealing program that reaches a C function no table
+graph, `charmc build --seal-report` prints it, and F0205 refuses a sealing program that reaches a C function no table
 knows.  Linux only (elsewhere the seal is a no-op)."""
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ pub fn main(env: Env) !void {
 """
 
 # A test build has no `main`: every `pub` function is a call graph root, std's `Env.seal` among them, yet nothing
-# seals, so a C function no table knows is no D032 (train 16: every charmc module's tests were refused).
+# seals, so a C function no table knows is no F0205 (train 16: every charmc module's tests were refused).
 UNKNOWN_IN_TEST = """
 extern "c" {
     fn getppid() i32
@@ -150,27 +150,27 @@ class SealTests(unittest.TestCase):
         self.assertEqual(b.returncode, 0, b.stdout + b.stderr)
         self.assertIn("env.seal() is not called", b.stdout.splitlines()[0])
 
-    def test_unknown_c_function_is_d032(self) -> None:
+    def test_unknown_c_function_is_f0205(self) -> None:
         b = self.build(UNKNOWN)
         self.assertNotEqual(b.returncode, 0)
         out = b.stdout + b.stderr
-        self.assertIn("D032", out)
+        self.assertIn("F0205", out)
         self.assertIn("`env.seal()` cannot derive a system call policy: `getppid` is a C function with no system call "
                       "entry", out)
         self.assertIn("add the function and the Linux system calls it makes to charmc/src/checkers/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
 
-    def test_unknown_c_function_in_a_test_build_is_not_d032(self) -> None:
+    def test_unknown_c_function_in_a_test_build_is_not_f0205(self) -> None:
         path = os.path.join(self.tmp, "t.charmi")
         with open(path, "w") as fh:
             fh.write(UNKNOWN_IN_TEST)
         r = subprocess.run([*compiler.command(), "test", path], cwd=ROOT, capture_output=True, text=True,
                            timeout=600)
-        self.assertNotIn("D032", r.stdout + r.stderr)
+        self.assertNotIn("F0205", r.stdout + r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_sealing_program_tests_link_in_both_profiles(self) -> None:
         # A dev test build keeps std.sys.seccomp's call to `charmi_seal_syscalls`, so charmc defines it in test
-        # builds too (fix-seal-dev-link: a charmc older than the seal codegen failed the dev build with D012 while
+        # builds too (fix-seal-dev-link: a charmc older than the seal codegen failed the dev build with F0202 while
         # --release optimized the call away).
         path = os.path.join(self.tmp, "t.charmi")
         with open(path, "w") as fh:

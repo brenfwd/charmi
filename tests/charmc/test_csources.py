@@ -1,7 +1,7 @@
 """C sources of ``[build]`` (phase 12h, D-2058..): ``c_sources``,
 ``c_include`` and ``c_flags`` from the outside, the object cache (one entry per C
 file, keyed by the file, its headers and the flags) and the errors (exact text); ``system_libs``
-was removed (Charmi links statically) and is a D004 error.  A package without these keys builds as before (test_charmi_cmd covers it).
+was removed (Charmi links statically) and is a K0001 error.  A package without these keys builds as before (test_charmi_cmd covers it).
 
     uv run python -m unittest tests.charmc.test_csources   (CHARMC=path overrides the binary)
 """
@@ -218,7 +218,7 @@ class ErrorTests(CSourcesTest):
         pkg = self.app(TOML.replace("src/*.c", "src/*.cc"))
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D019]: `src/*.cc` matches no file", r.stderr)
+        self.assertIn("error[K0004]: `src/*.cc` matches no file", r.stderr)
         self.assertIn("help: check the path (relative to charmi.toml)", r.stderr)
 
     def test_path_outside_the_package(self) -> None:
@@ -232,7 +232,7 @@ class ErrorTests(CSourcesTest):
         pkg = self.app(TOML.replace('"-DBASE=40"', '"-lfoo"'))
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("error[K0001]", r.stderr)
         self.assertIn("`-lfoo` in `[build] c_flags` is not an accepted C flag", r.stderr)
         self.assertIn("libraries go in `link_args", r.stderr)
         pkg = self.app(TOML.replace('"-DBASE=40"', '"-I/usr/include"'))
@@ -255,7 +255,7 @@ class ErrorTests(CSourcesTest):
         ):
             r = self.charmi("build", cwd=self.app(toml))
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("error[D004]: `[build] system_libs` was removed: Charmi links statically", r.stderr)
+            self.assertIn("error[K0001]: `[build] system_libs` was removed: Charmi links statically", r.stderr)
             self.assertIn(
                 'help: vendor the library (third_party/deps.toml, as std.sqlite3 is) or link its static archive with `link_args = ["path/libNAME.a"]`',
                 r.stderr,
@@ -266,7 +266,7 @@ class ErrorTests(CSourcesTest):
         self.write("app/src/add.c", "int add_c(int a, int b) { return a + ; }\n")
         r = self.charmi("build", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D019]: cannot compile C source `src/add.c` of package `app` (exit status 1)", r.stderr)
+        self.assertIn("error[K0004]: cannot compile C source `src/add.c` of package `app` (exit status 1)", r.stderr)
         self.assertIn("add.c:1", r.stderr)  # the C compiler's own line
 
     def test_c_sources_refused_for_wasi(self) -> None:
@@ -274,7 +274,7 @@ class ErrorTests(CSourcesTest):
         r = self.charmi("build", "--target", "wasm32-wasi", cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(
-            "error[D019]: `[build] c_sources` is not supported for wasm32-wasi links yet",
+            "error[K0004]: `[build] c_sources` is not supported for wasm32-wasi links yet",
             r.stderr,
         )
         self.assertIn("= help: link dynamically or statically for the host or a native `--target`", r.stderr)
@@ -351,7 +351,7 @@ ERRNO_MAIN = """pub fn main(env: Env) !void {
 
 
 class LinkPolicyTests(CSourcesTest):
-    """A dependency's ``[build] link_args`` (T19, D-3001) and D013's help (T34, D-3005)."""
+    """A dependency's ``[build] link_args`` (T19, D-3001) and F0103's help (T34, D-3005)."""
 
     def dependency(self, link_args: str) -> str:
         self.write("app/charmi.toml", '[package]\nname = "app"\n\n[dependencies]\nlib = { path = "../dep" }\n')
@@ -365,7 +365,7 @@ class LinkPolicyTests(CSourcesTest):
             pkg = self.dependency(f'["{flag}"]')
             r = self.charmi("build", cwd=pkg)
             self.assertNotEqual(r.returncode, 0, flag)
-            self.assertIn("error[D004]: dependency `lib` passes the linker `" + flag + "`", r.stderr)
+            self.assertIn("error[K0001]: dependency `lib` passes the linker `" + flag + "`", r.stderr)
             self.assertIn("help: a dependency may pass `-lNAME`", r.stderr)
         self.assertFalse(os.path.exists("/tmp/dep-wrote-this.map"))
 
@@ -378,7 +378,7 @@ class LinkPolicyTests(CSourcesTest):
         self.assertEqual(self.run_ok(pkg), "42\n")
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "root.map")))
 
-    def test_unresolved_c_headers_are_d013_with_help(self) -> None:
+    def test_unresolved_c_headers_are_f0103_with_help(self) -> None:
         """No `zig` on PATH and a C compiler that cannot compile: the cross target's `errno` is unknown."""
         bare = os.path.join(self.tmp, "bare")
         os.makedirs(bare)
@@ -395,10 +395,10 @@ class LinkPolicyTests(CSourcesTest):
         os.chmod(self.cc, 0o755)
         r = self.charmi("build", "--target", "aarch64-apple-darwin", cwd=os.path.join(self.work, "e"))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D013]: the C headers of target `aarch64-apple-darwin` cannot be found", r.stderr)
+        self.assertIn("error[F0103]: the C headers of target `aarch64-apple-darwin` cannot be found", r.stderr)
         self.assertIn("help: install `zig`", r.stderr)
-        self.assertEqual(r.stderr.count("D013"), 1)
-        self.assertNotIn("D002", r.stderr)
+        self.assertEqual(r.stderr.count("F0103"), 1)
+        self.assertNotIn("F0201", r.stderr)
 
 
 if __name__ == "__main__":

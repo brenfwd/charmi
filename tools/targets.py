@@ -116,7 +116,7 @@ class TargetInfo:
 # the triple each is usually spelled with.  Windows and x86-64 macOS are not
 # supported in v1.  Static executables link LLVM-libc, the only static libc
 # (phase 7d, decisions D-447): the `-llvm` environment names them; `-musl`
-# is not a target (D005: "use `--static`").
+# is not a target (F0204: "use `--static`").
 SUPPORTED: tuple[tuple[str, str], ...] = (("x86_64", "linux"), ("aarch64", "linux"), ("aarch64", "macos"),
                                           ("wasm32", "wasi"))
 SUPPORTED_TRIPLES: tuple[str, ...] = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
@@ -195,7 +195,7 @@ def parse_triple(text: str) -> Triple:
         k += 1
     if os_name == "" and vendor == "apple" and len(parts) == 2:
         # `arch-apple` alone means macOS; an explicit OS component it does
-        # not know (`ios`, `tvos`, `watchos`) is an unknown OS, so D005.
+        # not know (`ios`, `tvos`, `watchos`) is an unknown OS, so F0204.
         os_name = "macos"
     return Triple(text, arch, vendor, os_name, env)
 
@@ -370,7 +370,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
     arch = arch_of_triple(t)
     os_name = os_of_triple(t)
     if arch == "":
-        # Not a supported architecture: codegen reports it (D002) when it
+        # Not a supported architecture: codegen reports it (F0201) when it
         # creates the target machine; no CPU or feature applies.
         if cpu or feature_text:
             raise TargetError(f"charmc supports the architectures x86_64 and aarch64, not the target `{t}`")

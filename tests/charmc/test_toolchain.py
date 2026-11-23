@@ -1,5 +1,5 @@
 """Toolchain pinning (phase 12n, D-2098) from the outside: ``toolchain = "HEX"`` in ``[workspace]`` or
-``[package]``, the warning (an error with ``--locked-toolchain`` / ``CHARMI_LOCKED_TOOLCHAIN=1``), D004 for a
+``[package]``, the warning (an error with ``--locked-toolchain`` / ``CHARMI_LOCKED_TOOLCHAIN=1``), K0001 for a
 malformed value, ``charmi toolchain show`` and ``pin``.
 
     uv run python -m unittest tests.charmc.test_toolchain   (CHARMC=path overrides the binary)
@@ -128,14 +128,14 @@ class ToolchainTests(CharmiTest):
         d = self.package("1.2")
         r = self.charmi("toolchain", "show", cwd=d)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("error[D004]: `package.toolchain`", r.stderr)
+        self.assertIn("error[K0001]: `package.toolchain`", r.stderr)
 
     def test_locked_match_passes(self) -> None:
         d = self.package(self.me)
         r = self.charmi("check", "--locked-toolchain", cwd=d)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 
-    def test_malformed_values_are_d004(self) -> None:
+    def test_malformed_values_are_k0001(self) -> None:
         cases = [
             (self.me[:7], "too short: at least 8 hex digits"),
             (self.me.upper(), "not lowercase hex digits"),
@@ -148,7 +148,7 @@ class ToolchainTests(CharmiTest):
             d = self.package(pin)
             r = self.charmi("check", cwd=d)
             self.assertEqual(r.returncode, 1, pin)
-            self.assertIn("error[D004]: `package.toolchain` in `charmi.toml` must name a compiler build, found `", r.stderr)
+            self.assertIn("error[K0001]: `package.toolchain` in `charmi.toml` must name a compiler build, found `", r.stderr)
             self.assertIn(label, r.stderr)
             self.assertIn("= help: write 8 to 64 lowercase hex digits of the build hash that `charmi toolchain show` prints "
                           "after `compiler`, e.g. `toolchain = \"3f9a1c07b2e4\"`, or run `charmi toolchain pin` to "

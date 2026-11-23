@@ -2,14 +2,14 @@
 (spec 5.5, 7.1, 8.1 steps 6 and 8, 8.3; decisions D-127..D-131).
 
 Covers ``callgraph.build`` (direct, extern and indirect edges, address-taken
-functions, closures, calls in ``unsafe`` blocks), ``sccs``, P006 (rejected
+functions, closures, calls in ``unsafe`` blocks), ``sccs``, P0201 (rejected
 and accepted cycles, one error per group, the closing call, the notes),
 sema of ``@recursive(max_depth = N)`` and ``@stack_hint(N)`` (the set gets
-``StackExhausted``, T032 / T001 / T015), the lowered prologue, codegen
+``StackExhausted``, T0707 / T0001 / I0002), the lowered prologue, codegen
 (thread-local counts, the restore at every ``ret``, ``main`` setting the
 stack limit, ``"warn-stack-size"``), the frame sizes LLVM reports and the
 cross-check of that method against ``llc -stack-size-section`` and the
-emitted assembly, the bounds (``compute_bounds`` on given frames, P007 and
+emitted assembly, the bounds (``compute_bounds`` on given frames, P0202 and
 its notes), the stack-pointer test at run time, ``--main-stack`` /
 ``[package] main-stack``.
 """
@@ -40,7 +40,7 @@ def write_program(directory: str, name: str, text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# P006
+# P0201
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@ class CodegenTests(unittest.TestCase):
     def test_llvm_fatal_errors_are_reported(self):
         # bpfel has no thread-local storage: LLVM aborts while emitting the
         # object.  The emission runs in a child process, so the compiler
-        # survives and reports D002 with LLVM's message (decisions D-130).
+        # survives and reports F0201 with LLVM's message (decisions D-130).
         with tempfile.TemporaryDirectory() as tmp:
             path = write_program(tmp, "r.charmi", RECURSIVE)
             r = subprocess.run([*compiler.command(), "build", path, "--target", "bpfel",
@@ -112,7 +112,7 @@ class CodegenTests(unittest.TestCase):
         if "unknown target triple" in r.stderr:
             self.skipTest("llvmlite without the BPF target")
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D002]: LLVM failure: LLVM stopped with signal 6 while emitting the object: "
+        self.assertIn("error[F0201]: LLVM failure: LLVM stopped with signal 6 while emitting the object: "
                       "LLVM ERROR: Cannot select", r.stderr)
 
 

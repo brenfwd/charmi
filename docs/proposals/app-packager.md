@@ -56,7 +56,7 @@ user = "dynamic"                           # dynamic (DynamicUser=yes) | NAME | 
 state = true                               # StateDirectory=NAME, passed as --data-dir default
 ```
 
-An unknown key is a note (as in `[build]`); a bad value is `D004` at the value's token in `charmi.toml`, as
+An unknown key is a note (as in `[build]`); a bad value is `K0001` at the value's token in `charmi.toml`, as
 today.
 
 ### Before / after: a small CLI
@@ -204,8 +204,8 @@ One top directory `NAME-VERSION-TRIPLE/` (extracting anywhere is safe), below it
 
 **`lib/` never holds code.**  Every binary is fully static against LLVM-libc (macOS: libSystem only), so there is no
 `.so` / `.dylib` to ship.  `charmi package` checks this: an executable with a dynamic section (`PT_INTERP`,
-`DT_NEEDED`, or on macOS a load command other than libSystem) is error `P001` naming the library; `[package.dist]
-data` that contains an ELF shared object or Mach-O dylib is `P002`.  These are a check, not a convention.
+`DT_NEEDED`, or on macOS a load command other than libSystem) is error `P0101` naming the library; `[package.dist]
+data` that contains an ELF shared object or Mach-O dylib is `P0102`.  These are a check, not a convention.
 
 **Relocatable.**  The program finds its config without knowing the prefix: `cli.parse` of an `@cli.app` struct looks at `--config`, then
 `$NAME_CONFIG`, then `$XDG_CONFIG_HOME/NAME/NAME.toml`, then `<exe>/../etc/NAME/NAME.toml`, then `/etc/NAME/NAME.toml`
@@ -491,7 +491,7 @@ overview = "docs/overview.md"      # tailscale(7); default: the root module's do
 - **Discovery.**  With no `[[bin]]`, a package is one program named after it (today's behaviour).  Files under
   `src/bin/*.charmi` with a `main` are programs named by their stems, as Cargo does; `[[bin]]` names or overrides them.
   `charmi build`, `run`, `test` take `--bin NAME` (one) or `--bins` (all); `run` with several and no `--bin` is error
-  `D030`, listing them.
+  `X0101`, listing them.
 - **Man pages.**  Each program gets its own `NAME(1)` from its own CLI struct (`build.program_name()` in 12o-1's
   `emit`).  The package gets one shared page, `PACKAGE(7)`, from `overview` (Markdown) or the root module's doc
   comment: what the parts are and how they fit.  Every page's SEE ALSO lists its siblings and the overview, and
@@ -547,7 +547,7 @@ of several L slices and comes first.
 The rule's meaning on Windows: **no C runtime DLL and no third-party DLL**.  The binary imports only system DLLs
 that are the operating system's ABI, as libSystem is on macOS: `kernel32.dll`, `ntdll.dll`, `advapi32.dll`
 (services, registry), `ws2_32.dll` (sockets), `bcrypt.dll` (aws-lc's random numbers), `crypt32.dll` (the system trust
-store, if TLS asks for it).  Never `ucrtbase.dll`, `msvcrt.dll`, `vcruntime*.dll` or `api-ms-win-crt-*`.  `P001`
+store, if TLS asks for it).  Never `ucrtbase.dll`, `msvcrt.dll`, `vcruntime*.dll` or `api-ms-win-crt-*`.  `P0101`
 checks the import table against that list.
 
 - **libc.**  LLVM-libc, built for Windows from its own sources, for what it provides (strings, math, conversions,
@@ -675,7 +675,7 @@ where it adds user-facing API.
 |---|---|---|---|
 | 12o-1 comptime artifacts | M | `std.build.emit`, `charmi build --emit-artifacts`, cache keying, `P010`.  std uses it, so two phases (`charmi-seed`): charmc support, seed refresh, then std calls it. | - |
 | 12o-2 one help model + man | M | `cli.Doc`, terminal/roff/Markdown renderers, doc-comment sections, `exits`, `charmi man`, help/man agreement test, `P011..P013` | 12o-1 |
-| 12o-3 the tarball | M | `std.archive.tar` writer (reproducible), `charmi package` (host + `--target`), layout, `P001`/`P002` static checks, licenses/THIRD_PARTY, `SHA256SUMS`, `--dry-run`, `--json` | 12o-2 |
+| 12o-3 the tarball | M | `std.archive.tar` writer (reproducible), `charmi package` (host + `--target`), layout, `P0101`/`P0102` static checks, licenses/THIRD_PARTY, `SHA256SUMS`, `--dry-run`, `--json` | 12o-2 |
 | 12o-4 completions | S | bash/zsh/fish from `cli.Doc` | 12o-2 |
 | 12o-5 signing | S | minisign-format Ed25519 via std.crypto, `keygen`, `verify`, `sign =` hook | 12o-3 |
 | 12o-6a TOML with spans | M | std.toml grows to TOML 1.0 (arrays, tables, arrays of tables, escapes) with a span per value; charmc's reader untouched | - |
@@ -684,12 +684,12 @@ where it adds user-facing API.
 | 12o-8 deb + Homebrew | M | native .deb, formula `.rb` | 12o-3 |
 | 12o-9 rpm | M | native rpm v4 | 12o-8 |
 | 12o-10 OCI | M | image layout, multi-arch index | 12o-3 |
-| 12o-11 several programs | M | `[[bin]]`, `src/bin/` discovery, `--bin`/`--bins` in build/run/test, `program_name()`, `PACKAGE(7)`, SEE ALSO links, per-bin `service`, `P014`, `D030` | 12o-2, 12o-3 |
+| 12o-11 several programs | M | `[[bin]]`, `src/bin/` discovery, `--bin`/`--bins` in build/run/test, `program_name()`, `PACKAGE(7)`, SEE ALSO links, per-bin `service`, `P014`, `X0101` | 12o-2, 12o-3 |
 | 12o-12 hook seam | S | the stage pipeline, `post-link` / `post-archive` hooks per target, `pass-env`, `P020`, reproducible zip for macOS, `SHA256SUMS.unsigned`, `verify --reproduce` | 12o-3 |
 | 12o-13 CI: GitHub | M | `--ci github` / `--check`, `--plan --json`, plan/build/reproduce/release jobs, minisign secret + keyless attestation, tap push, pinned actions | 12o-5, 12o-12 |
 | 12o-14 CI: Forgejo, GitLab | S each | templates over the same plan | 12o-13 |
 | W (prerequisite) Windows target | L x several | its own phase: std.sys/std.os on Win32, LLVM-libc for Windows + shims, lld-link with generated import libs, threads, fs, sockets, processes, unwinding | - |
-| 12o-15 Windows archive | M | `.exe`, resources (version, manifest, icon), zip layout, HTML manual, PowerShell completions, import-table `P001`, Windows config paths | W, 12o-12 |
+| 12o-15 Windows archive | M | `.exe`, resources (version, manifest, icon), zip layout, HTML manual, PowerShell completions, import-table `P0101`, Windows config paths | W, 12o-12 |
 | 12o-16 Windows services | M | SCM in `std.service`, virtual account, recovery | W, 12o-7 |
 | 12o-17 scoop + winget | S | manifests from the same metadata | 12o-15 |
 | 12o-18 MSI | L | native MSI writer, PATH, `ServiceInstall`, upgrades | 12o-16 |

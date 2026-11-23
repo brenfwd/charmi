@@ -6,7 +6,7 @@ private ``XDG_CACHE_HOME``.
   the same exit status, stdout, stderr and output files (``-o``,
   ``--emit-llvm``, ``--emit-obj``, ``--emit-deps``) as the first and as a
   ``--no-cache`` compile;
-* a miss after editing a module, adding a module in an earlier root (N013),
+* a miss after editing a module, adding a module in an earlier root (N0205),
   creating a missing ``@embed_file`` target, editing, adding or removing a
   file of an ``@embed_dir`` tree, editing ``charmi.toml``, changing ``-O`` /
   ``-g`` and changing ``$CC``;
@@ -353,10 +353,10 @@ class HitTests(CacheCase):
         self.assertEqual((r.status, r.stdout.decode()), (0, EXPECTED), r.show())
 
     def test_warning_replayed(self) -> None:
-        # A compile with a warning (N013) replays it on a hit.
+        # A compile with a warning (N0205) replays it on a hit.
         write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n")
         r = self.check_hit_twice(["run", "src/main.charmi"])
-        self.assertIn(b"warning[N013]", r.stderr)
+        self.assertIn(b"warning[N0205]", r.stderr)
 
 
 class MissTests(CacheCase):
@@ -365,17 +365,17 @@ class MissTests(CacheCase):
         self.assertEqual(self.run_prog(), "util 42 helper 1 embed 3\n")
 
     def test_module_added_in_earlier_root(self) -> None:
-        # src/ comes before extra/: a new src/helper.charmi shadows extra's (N013).
+        # src/ comes before extra/: a new src/helper.charmi shadows extra's (N0205).
         _, r2 = self.miss_after(
             lambda: write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n"))
-        self.assertIn(b"warning[N013]", r2.stderr)
+        self.assertIn(b"warning[N0205]", r2.stderr)
         self.assertEqual(self.run_prog(), "util 41 helper 2 embed 3\n")
 
     def test_embed_target_created(self) -> None:
         os.remove(os.path.join(self.pkg, "data.txt"))
         r1, r2 = self.miss_after(lambda: write(os.path.join(self.pkg, "data.txt"), "hello"))
         self.assertNotEqual(r1.status, 0, r1.show())
-        self.assertIn(b"C004", r1.stderr)
+        self.assertIn(b"C0201", r1.stderr)
         self.assertEqual(r2.status, 0, r2.show())
         self.assertEqual(self.run_prog(), "util 41 helper 1 embed 5\n")
 
@@ -501,20 +501,20 @@ class FailureReplayTests(CacheCase):
         r = self.check_hit_twice(["build", "src/main.charmi", "-o", os.path.join(self.out, "prog")],
                                  (os.path.join(self.out, "prog"),))
         self.assertEqual(r.status, 1, r.show())
-        self.assertIn(b"error[T012]", r.stderr)
+        self.assertIn(b"error[T0402]", r.stderr)
         self.assertIsNone(r.files["prog"])
 
     def test_error_replayed_short(self) -> None:
         write(os.path.join(self.pkg, "src", "main.charmi"), BROKEN)
         r = self.check_hit_twice(["check", "src/main.charmi", "--error-format=short"])
         self.assertEqual(r.status, 1, r.show())
-        self.assertIn(b"T012", r.stderr)
+        self.assertIn(b"T0402", r.stderr)
 
     def test_missing_embed_replayed(self) -> None:
         os.remove(os.path.join(self.pkg, "data.txt"))
         r = self.check_hit_twice(["run", "src/main.charmi"])
         self.assertNotEqual(r.status, 0, r.show())
-        self.assertIn(b"C004", r.stderr)
+        self.assertIn(b"C0201", r.stderr)
 
 
 class SpellingTests(CacheCase):
@@ -555,7 +555,7 @@ class SpellingTests(CacheCase):
                            b"--> src/main.charmi:", b"--> main.charmi:")
         r = self.run_charmc(["check", "main.charmi"], cwd=self.src())
         self.assertEqual(r.status, 1, r.show())
-        self.assertIn(b"error[T012]", r.stderr)
+        self.assertIn(b"error[T0402]", r.stderr)
 
     def test_error_by_absolute_path(self) -> None:
         # The absolute spelling and the relative one do not share messages.
@@ -567,7 +567,7 @@ class SpellingTests(CacheCase):
     def test_warning_spelled_for_each_directory(self) -> None:
         write(os.path.join(self.pkg, "src", "helper.charmi"), "pub fn value() i32 { 2 }\n")
         r = self.run_charmc(["check", "src/main.charmi", "--no-cache"])
-        self.assertIn(b"warning[N013]", r.stderr, r.show())
+        self.assertIn(b"warning[N0205]", r.stderr, r.show())
         self.check_spelled(["check", "src/main.charmi"], ["check", "main.charmi"],
                            b"--> src/main.charmi", b"--> main.charmi")
 

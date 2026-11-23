@@ -49,7 +49,7 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   member, and a raw decoder stops at the stream's end (D-367).
   Read a `ZlibReader` with `io.read_to_end(zlib.ZlibReader, &mut r, &mut
   out)` rather than through a `dyn io.Reader`, which the recursion check
-  refuses (P006).
+  refuses (P0201).
 * `adler32.adler32(data)` (and the streaming `Adler32`) is zlib's
   checksum; gzip's CRC-32 is `std.hash.crc32`.  Both run at compile time
   too.

@@ -13,7 +13,7 @@ Test kinds:
   Offending lines carry a trailing ``// <- CODE`` marker; markers and
   ``expect-error`` lines must agree or the test is reported as a TEST BUG
   (decisions D-032).  A reject test expecting an error only the back end
-  reports (``BACKEND_CODES``: P007, the stack bound checked after LLVM
+  reports (``BACKEND_CODES``: P0202, the stack bound checked after LLVM
   codegen) is compiled with ``charmc build`` to a temporary executable
   instead (decisions D-131).
 * Package tests (decisions D-088, D-108): a directory below ``tests/run``
@@ -30,7 +30,7 @@ Test kinds:
   compiler gets ``--stdlib std``.  A ``charmc.flags`` file there holds extra compiler
   words (``--features tls``, ``--option max_players=3``; D-2156).
 * ``// expect-warning: CODE at line N [in FILE]`` (run and reject tests)
-  expects a warning (N013); the set of reported warnings must equal the
+  expects a warning (N0205); the set of reported warnings must equal the
   expected set too, and warning lines carry ``// <- CODE`` markers like
   errors (decisions D-106).
 * ``// expect-error: CODE at fn NAME in <std>/FILE`` (D-1482): an error in the
@@ -164,7 +164,7 @@ KNOWN_FAILURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known
 
 # Error codes reported only after code generation (`charmc check` stops
 # before it): a reject test expecting one is built instead (D-131).
-BACKEND_CODES = ("P007",)
+BACKEND_CODES = ("P0202",)
 
 
 # ---------------------------------------------------------------------------
@@ -179,10 +179,10 @@ EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// expect-message: CODE at line N [in FILE]: TEXT` (phase 11a, D-1601).
 EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
-# `// <- L001` or `// <- L001, L003`, optionally followed by free text.
+# `// <- L0001` or `// <- L0001, L0002`, optionally followed by free text.
 MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
 CODE_RE = re.compile(r"[A-Z][0-9]{3}")
-# `# <- D004` in charmi.toml (a package test's manifest).
+# `# <- K0001` in charmi.toml (a package test's manifest).
 TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "run-timeout",
@@ -741,7 +741,7 @@ def in_file(f: str, entry: str) -> str:
 
 
 def describe_error(f: str, code: str, line: int | str, entry: str) -> str:
-    """``L001 at line 3`` (in the entry file), ``L007 at line 5 in util.charmi`` or ``C011 at fn Box.new in
+    """``L0001 at line 3`` (in the entry file), ``L0103 at line 5 in util.charmi`` or ``C0005 at fn Box.new in
     <std>/mem.charmi``."""
     return f"{code} at {format_location(line)}{in_file(f, entry)}"
 
@@ -833,7 +833,7 @@ def error_triples(diags: list[ShortDiag], root: str, cwd: str = ROOT,
 
 
 def format_errors(errors: set[tuple[str, str, int]], entry: str) -> str:
-    """``L001 at line 3, L007 at line 5 in util.charmi`` (entry file first)."""
+    """``L0001 at line 3, L0103 at line 5 in util.charmi`` (entry file first)."""
     first: list[tuple[str, str, int]] = []
     rest: list[tuple[str, str, int]] = []
     for t in errors:
@@ -873,13 +873,13 @@ def clip(text: str, max_lines: int = MAX_DETAIL_LINES) -> str:
 
 
 def looks_like_crash(stderr: str) -> bool:
-    """An uncaught Python exception (not an I001 diagnostic, which carries its
+    """An uncaught Python exception (not an I0001 diagnostic, which carries its
     traceback in a note on purpose)."""
-    return "Traceback (most recent call last)" in stderr and "[I001]" not in stderr
+    return "Traceback (most recent call last)" in stderr and "[I0001]" not in stderr
 
 
 def is_internal_error(stderr: str) -> bool:
-    return "[I001]" in stderr
+    return "[I0001]" in stderr
 
 
 # ---------------------------------------------------------------------------
@@ -902,7 +902,7 @@ class TestCase:
         self.files: list[str] = [self.entry]
         if root is not None:
             self.files = [self.entry] + module_files(root, self.entry)
-        # Display name and -k filter target, e.g. "reject/l001_early_return.charmi"
+        # Display name and -k filter target, e.g. "reject/l0001_early_return.charmi"
         # or "run/pkg_imports/" (a package test).
         self.name = os.path.relpath(path, tests_dir).replace(os.sep, "/")
         if root is not None:
@@ -1710,7 +1710,7 @@ def judge_test_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) 
     if comp.start_error != "":
         return Result(case, FAIL, comp.start_error)
     if looks_like_crash(comp.stderr) or is_internal_error(comp.stderr):
-        return Result(case, FAIL, f"compiler crashed or reported I001 ({comp.describe()})\n$ {cmd}\n"
+        return Result(case, FAIL, f"compiler crashed or reported I0001 ({comp.describe()})\n$ {cmd}\n"
                       + clip(comp.stderr + comp.stdout))
     reported = parse_short_diagnostics(comp.stderr)
     warned = error_triples(reported, case.root, case.cwd, "warning")
@@ -1744,7 +1744,7 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
         if looks_like_crash(comp.stderr):
             what = "compiler crashed"
         elif is_internal_error(comp.stderr):
-            what = "internal compiler error (I001)"
+            what = "internal compiler error (I0001)"
         elif comp.returncode == 0:
             what = "compiler reported success but wrote no executable"
         detail = f"{what} ({comp.describe()})\n$ {cmd}"
@@ -1955,7 +1955,7 @@ def compare_sets(what: str, expected: set[tuple[str, str, int]], actual: set[tup
 # long and starts early -- add it with its time.
 UNIT_WEIGHTS: dict[str, float] = {
     "test_lower.SourceTests.test_corpus_lowers_with_invariants": 381, "test_harness": 329,
-    "test_fmt_roundtrip": 317, "test_phase5_1b.SweepTests.test_examples_have_no_w001": 220,
+    "test_fmt_roundtrip": 317, "test_phase5_1b.SweepTests.test_examples_have_no_t0905": 220,
     "test_trap_audit.TrapAuditTests.test_every_program": 153, "test_phase5i.WorklistTests": 125,
     "test_trap_audit.TrapAuditTests.test_every_test_executable": 122, "test_forkserver.EnvMainRunTests": 66,
     "test_incremental.InvalidationTests": 40, "test_incremental.InteractionTests": 40,
@@ -1964,7 +1964,7 @@ UNIT_WEIGHTS: dict[str, float] = {
     "test_cross.StdTests": 62, "test_satisfies.StdAdoptionTests": 58, "test_std_perf": 52,
     "test_cross.IrTests": 50, "test_phase5i.AstCacheTests": 46, "test_testing": 39,
     "test_cross.InteractionTests": 39, "test_std_crypto.Differential": 38, "test_phase5f": 35,
-    "test_phase5_1b.SweepTests.test_std_and_its_tests_have_no_w001": 26, "test_forkserver.ForkServerTests": 26,
+    "test_phase5_1b.SweepTests.test_std_and_its_tests_have_no_t0905": 26, "test_forkserver.ForkServerTests": 26,
     "test_std_compress": 25, "test_phase5c": 24, "test_std_str": 23, "test_simd.CrossTests": 22,
     "test_phase5i.RangeCheckReplayTests": 21, "test_embed": 17, "test_std_json": 17, "test_fiber.SwitchTests": 17,
     "test_simd.IrTests": 16, "test_phase6d": 15, "test_sema": 14, "test_std_fmt.DeterminismTests": 12,

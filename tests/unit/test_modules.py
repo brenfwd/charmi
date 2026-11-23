@@ -1,5 +1,5 @@
 """Unit tests for phase 2d: multiple files, ``import``, ``pub`` visibility and
-L007 across modules (spec 7.3; decisions D-084..D-087).
+L0103 across modules (spec 7.3; decisions D-084..D-087).
 
 Programs are written to a temporary directory and compiled from their entry
 file with ``parser.parse`` + ``resolve.resolve`` + ``sema.check`` (the
@@ -138,7 +138,7 @@ class CliTests(ModuleTestCase):
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         # The error is reported in the imported file, with its path.
-        self.assertIn(os.path.join(self.root, "app", "util.charmi") + ":2:16: error[T001]", proc.stderr)
+        self.assertIn(os.path.join(self.root, "app", "util.charmi") + ":2:16: error[T0001]", proc.stderr)
         # A `--stdlib` that is not a directory is a usage error (D-109).
         argv[argv.index("--stdlib") + 1] = os.path.join(self.root, "nowhere")
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -148,7 +148,7 @@ class CliTests(ModuleTestCase):
 
     def test_check_import_of_a_directory(self):
         # The corpus cannot hold a directory named `*.charmi` (the LSP corpus
-        # tests open every `*.charmi` path), so the D-089 N009 case is here.
+        # tests open every `*.charmi` path), so the D-089 N0201 case is here.
         write_tree(self.root, {
             "main.charmi": "// a module path that is a directory\nimport isdir\npub fn main() i32 { 0 }\n",
             "isdir.charmi/keep.txt": "",
@@ -158,7 +158,7 @@ class CliTests(ModuleTestCase):
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         lines = [line for line in proc.stderr.split("\n") if "error[" in line]
-        self.assertEqual(lines, [f"{entry}:2:1: error[N009]: cannot find module `isdir`: "
+        self.assertEqual(lines, [f"{entry}:2:1: error[N0201]: cannot find module `isdir`: "
                                  f"`{os.path.join(self.root, 'isdir.charmi')}` is not a regular file"])
 
 

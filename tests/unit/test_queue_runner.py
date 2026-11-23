@@ -60,7 +60,7 @@ class FakeSteps:
 
     def preflight(self):
         self.calls.append("preflight")
-        return not self.has("lint-bad"), "lint: duplicate code W006"
+        return not self.has("lint-bad"), "lint: duplicate code X0201"
 
     def regen(self):
         self.calls.append("regen")

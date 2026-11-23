@@ -5,11 +5,11 @@
 * `thread.spawn(alloc, stack_size, fn |x| () R { .. })` runs the closure on
   a new thread with its own stack and gives `(SpawnError, F)!JoinHandle(R)`:
   a failed spawn hands the closure back unrun, so it can run inline.  The
-  closure must be `Send` (C011): it owns what it captures, and it may hold
+  closure must be `Send` (C0005): it owns what it captures, and it may hold
   no loan -- no `&` / `&mut` borrow of the caller's stack, nor a container
   made from `env.allocator()` or an `Arena` (one made from `heap.page()`
   borrows nothing and may move in).  Its result holds no reference.  `stack_size` is a
-  constant, and the closure's deepest call must fit it (P007, as for
+  constant, and the closure's deepest call must fit it (P0202, as for
   `main`).  `JoinHandle(R)` is linear: `h.join()` waits and gives the `R`.
 * `spawn_or_defer` (on `thread`, `Scope`, `fiber` and `Scheduler`, the same
   arguments as `spawn`) never fails: it gives a linear `thread.Task(H, F)`
@@ -84,7 +84,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
   the block, or `h.into_inner()` gives it back (`None` while other handles
   live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
-  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C011, D-3475):
+  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C0005, D-3475):
   a cycle through a `Mutex` would leak it; join the thread and share its result.
   `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
   `heap.page()` moves into `thread.spawn` closures: encode a message once,

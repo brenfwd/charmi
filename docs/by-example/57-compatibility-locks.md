@@ -58,7 +58,7 @@ ada (version 2, color 3)
 
 Widening `name` to `max = 255` is caught where it is written:
 
-    error[C011]: `Hello.name` is `[]u8 Str max=255` here, but peers built against compat.lock send `[]u8 Str max=64`
+    error[C0005]: `Hello.name` is `[]u8 Str max=255` here, but peers built against compat.lock send `[]u8 Str max=64`
       --> src/main.charmi:13:30
        = help: keep `name` as `[]u8 Str max=64` and add the new form as a last field, `@wire.since(2) pub name_v2: ?[]u8`; or accept the break: set `name = "[]u8 Str max=255"` under `[wire.Hello]` in compat.lock
 

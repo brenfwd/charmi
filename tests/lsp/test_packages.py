@@ -65,7 +65,7 @@ FILES = {
 
         pub fn twice() i32 { util.helper(3) }
         """,
-    # A module with a `main` that is not the program's: no T013.
+    # A module with a `main` that is not the program's: no T0501.
     "src/lib.charmi": """\
         fn main(x: i32) i32 { x }
         """,
@@ -212,7 +212,7 @@ class PackageFeatureTest(unittest.TestCase):
             self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
             return sorted(it["label"] for it in r["items"])
 
-        # Outside package `bank` its `pub(package)` fn is not offered (N007
+        # Outside package `bank` its `pub(package)` fn is not offered (N0101
         # if chosen); inside the package it is; private items never are.
         self.assertEqual(labels("src/scratch2.charmi", "import bank.vault.\n", 0, 18), ["*", "Box"])
         self.assertEqual(labels("src/bank/scratch3.charmi", "package bank\nimport bank.vault.\n", 1, 18),
@@ -221,7 +221,7 @@ class PackageFeatureTest(unittest.TestCase):
 
     def test_non_entry_module_and_open_dependencies(self):
         lib = self.uri("src/lib.charmi")
-        self.assertEqual(self.c.open(lib, self.texts["src/lib.charmi"]), [])  # not the entry: no T013
+        self.assertEqual(self.c.open(lib, self.texts["src/lib.charmi"]), [])  # not the entry: no T0501
         # An unsaved edit of util is what main sees, and editing util
         # re-checks main.
         util = self.uri("src/util.charmi")
@@ -231,7 +231,7 @@ class PackageFeatureTest(unittest.TestCase):
         self.c.notify("textDocument/didChange", {"textDocument": {"uri": util, "version": 2},
                                                  "contentChanges": [{"text": broken}]})
         diags = self.c.diagnostics_for(self.main)
-        self.assertEqual([d["code"] for d in diags], ["N007"], diags)
+        self.assertEqual([d["code"] for d in diags], ["N0101"], diags)
         self.c.notify("textDocument/didChange", {"textDocument": {"uri": util, "version": 3},
                                                  "contentChanges": [{"text": self.texts["src/util.charmi"]}]})
         self.assertEqual(self.c.diagnostics_for(self.main), [])
@@ -241,7 +241,7 @@ class PackageFeatureTest(unittest.TestCase):
     def test_package_line_is_checked(self):
         uri = self.uri("src/net/http/wrong.charmi")
         diags = self.c.open(uri, "package net\n\npub fn f() i32 { 0 }\n")
-        self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("N010", 0)])
+        self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("N0202", 0)])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
 
 
@@ -287,7 +287,7 @@ EMBED_FILES = {
 
 
 class EmbedPackageTest(unittest.TestCase):
-    """Phase 4d (decisions D-167; phase 4i, D-206): C004 at a path leaving the package (also
+    """Phase 4d (decisions D-167; phase 4i, D-206): C0201 at a path leaving the package (also
     in a module that is not the entry), embedded files watched through
     `client/registerCapability`, and a change on disk re-checking exactly
     the documents that embed the file -- read from disk, never from an
@@ -316,9 +316,9 @@ class EmbedPackageTest(unittest.TestCase):
     def uri(self, rel: str) -> str:
         return uri_of(os.path.join(self.tmp, rel))
 
-    def test_c004_in_a_library_module(self):
+    def test_c0201_in_a_library_module(self):
         diags = self.c.open(self.uri("src/lib/m.charmi"), self.texts["src/lib/m.charmi"])
-        self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C004", 3)], diags)
+        self.assertEqual([(d["code"], d["range"]["start"]["line"]) for d in diags], [("C0201", 3)], diags)
         self.assertIn("leaves the package", diags[0]["message"])
         # The same (code, span) as `charmc check` of the package's entry.
         cd = charmc_check(os.path.join(self.tmp, "src/main.charmi"), cwd=self.tmp)
@@ -349,13 +349,13 @@ class EmbedPackageTest(unittest.TestCase):
             f.write("a,1\n")
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": self.uri("data/table.txt"),
                                                                        "type": 2}]})
-        self.assertEqual([d["code"] for d in self.c.diagnostics_for(uri)], ["C011"])
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(uri)], ["C0005"])
 
     def test_watched_change_rechecks_exactly_the_embedding_documents(self):
         main = self.uri("src/main.charmi")
         other = self.uri("src/other.charmi")
-        # main's analysis loads lib/m.charmi, whose C004 it reports too.
-        self.assertEqual([d["code"] for d in self.c.open(main, self.texts["src/main.charmi"])], ["C004"])
+        # main's analysis loads lib/m.charmi, whose C0201 it reports too.
+        self.assertEqual([d["code"] for d in self.c.open(main, self.texts["src/main.charmi"])], ["C0201"])
         reg = self.c.wait_notification("client/registerCapability")
         self.assertEqual(reg["registrations"][0]["method"], "workspace/didChangeWatchedFiles")
         watchers = reg["registrations"][0]["registerOptions"]["watchers"]
@@ -367,14 +367,14 @@ class EmbedPackageTest(unittest.TestCase):
         self.c.notify("textDocument/didOpen", {"textDocument": {"uri": data_uri, "languageId": "plaintext",
                                                                 "version": 1, "text": "abcdef"}})
         self.c.change(main, 2, [{"text": self.texts["src/main.charmi"] + "\n"}])
-        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main, 2)], ["C004"])
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main, 2)], ["C0201"])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": data_uri}})
         self.c.sync()
         with open(os.path.join(self.tmp, "src/data/t.txt"), "w") as f:
             f.write("abcd")
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
         diags = self.c.diagnostics_for(main)
-        self.assertEqual(sorted(d["code"] for d in diags), ["C004", "C011"], diags)
+        self.assertEqual(sorted(d["code"] for d in diags), ["C0201", "C0005"], diags)
         self.c.sync()
         others = [n for n in self.c.notifications if n.get("method") == "textDocument/publishDiagnostics"
                   and n["params"]["uri"] == other]
@@ -382,7 +382,7 @@ class EmbedPackageTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "src/data/t.txt"), "w") as f:
             f.write("xyz")
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
-        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main)], ["C004"])
+        self.assertEqual([d["code"] for d in self.c.diagnostics_for(main)], ["C0201"])
 
 
 class EmbedGlobTest(unittest.TestCase):
@@ -616,9 +616,9 @@ util = { path = "../ws/deps/util" }
 class DependencyPackageTest(unittest.TestCase):
     """Phase 7a (decisions D-424): dependencies in the language server.
     Documents are analyzed with the package's dependencies, offline and
-    read-only; D008 / D009 are published on the document; a document of a
+    read-only; K0101 / K0201 are published on the document; a document of a
     path dependency is analyzed in the enclosing package's graph, in the
-    dependency's view; a package of the cache is analyzed alone with D009
+    dependency's view; a package of the cache is analyzed alone with K0201
     suppressed; the manifests, the lock and the dependencies' modules are
     watched, and a change re-checks the open documents."""
 
@@ -674,7 +674,7 @@ class DependencyPackageTest(unittest.TestCase):
         # A dependency module that imports a module of the root package is an error.
         self.c.change(uri, 2, [{"text": "import main\n" + text}])
         diags = self.c.diagnostics_for(uri, 2)
-        self.assertEqual([d["code"] for d in diags], ["N009"])
+        self.assertEqual([d["code"] for d in diags], ["N0201"])
 
     def test_a_tests_document_sees_the_dev_dependencies(self):
         uri = self.uri("devapp/tests/t1.charmi")
@@ -688,18 +688,18 @@ class DependencyPackageTest(unittest.TestCase):
         self.assertEqual(self.c.open(uri, text), [])
         self.c.change(uri, 2, [{"text": text + "pub fn spin(x: i32) i32 { spin(x) }\n"}])
         diags = self.c.diagnostics_for(uri, 2)
-        self.assertEqual([d["code"] for d in diags], ["P006"], diags)
+        self.assertEqual([d["code"] for d in diags], ["P0201"], diags)
 
-    def test_d008_and_d009_are_published_on_the_document(self):
+    def test_k0101_and_k0201_are_published_on_the_document(self):
         uri = self.uri("clash/src/main.charmi")
         diags = self.c.open(uri, self.texts["clash/src/main.charmi"])
-        self.assertEqual([d["code"] for d in diags], ["D008"], diags)
+        self.assertEqual([d["code"] for d in diags], ["K0101"], diags)
         self.assertIn("util", diags[0]["message"])
         uri = self.uri("unlocked/src/main.charmi")
         diags = self.c.open(uri, self.texts["unlocked/src/main.charmi"])
-        self.assertEqual([d["code"] for d in diags], ["D009"], diags)
+        self.assertEqual([d["code"] for d in diags], ["K0201"], diags)
 
-    def test_a_cached_package_is_analyzed_alone_without_d009(self):
+    def test_a_cached_package_is_analyzed_alone_without_k0201(self):
         uri = self.uri("cached/gl-0123456789ab/src/g.charmi")
         diags = self.c.open(uri, self.texts["cached/gl-0123456789ab/src/g.charmi"])
         self.assertEqual(diags, [])
@@ -719,7 +719,7 @@ class DependencyPackageTest(unittest.TestCase):
         self.c.notify("workspace/didChangeWatchedFiles",
                       {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
         diags = self.c.diagnostics_for(main)
-        self.assertEqual([d["code"] for d in diags], ["N001"], diags)
+        self.assertEqual([d["code"] for d in diags], ["N0001"], diags)
         # A change of the dependency manifest too.
         with open(os.path.join(self.tmp, "ws/deps/util/src/math.charmi"), "w", encoding="utf-8") as f:
             f.write(self.texts["ws/deps/util/src/math.charmi"])
@@ -727,12 +727,12 @@ class DependencyPackageTest(unittest.TestCase):
                       {"changes": [{"uri": self.uri("ws/deps/util/src/math.charmi"), "type": 2}]})
         self.assertEqual(self.c.diagnostics_for(main), [])
         with open(os.path.join(self.tmp, "ws/deps/util/charmi.toml"), "w", encoding="utf-8") as f:
-            # (a missing version is 0.0.0 since D-2020; a package that depends on itself is D008)
+            # (a missing version is 0.0.0 since D-2020; a package that depends on itself is K0101)
             f.write('[package]\nname = "util"\nversion = "1.0.0"\n\n[dependencies]\nutil = { path = "." }\n')
         self.c.notify("workspace/didChangeWatchedFiles",
                       {"changes": [{"uri": self.uri("ws/deps/util/charmi.toml"), "type": 2}]})
         diags = self.c.diagnostics_for(main)
-        self.assertEqual([d["code"] for d in diags], ["D008"], diags)
+        self.assertEqual([d["code"] for d in diags], ["K0101"], diags)
 
 
 if __name__ == "__main__":
@@ -769,7 +769,7 @@ class StaticCryptoTest(unittest.TestCase):
     """Phase 7e (decisions D-459): `std.crypto.aead` and the package `crypto`'s `rsa` are available in
     static builds, so a package with `[build] static = true` that imports them
     -- in the entry module, as an item import, in another module -- shows no
-    diagnostic (phase 7d reported D012 at each import)."""
+    diagnostic (phase 7d reported F0202 at each import)."""
 
     def test_no_diagnostic_for_crypto_imports_in_a_static_package(self):
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-static-crypto-"))

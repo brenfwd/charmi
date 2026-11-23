@@ -602,7 +602,7 @@ pub fn main() i32 {
 
 class StackBound(unittest.TestCase):
     def test_std_str_fits_a_64k_main_stack(self) -> None:
-        # P007 (spec 5.5): a program calling the std.str functions -- the
+        # P0202 (spec 5.5): a program calling the std.str functions -- the
         # float formatting and parsing with their exact decimals, fmt's
         # writers, String growth over a FixedBuffer -- is proven to fit a
         # 64 KiB main stack.

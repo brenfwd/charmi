@@ -11,13 +11,13 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   anything (`&x`, `&mut x`, a `dyn` view), needs no `Send`, and the handle
   keeps those borrows alive until `join`; its result holds no reference.
   `stack_size` is a constant from 32 KiB to 1 GiB, and the closure's
-  deepest call must fit it less a 16 KiB reserve (P007).  `h.join()`
+  deepest call must fit it less a 16 KiB reserve (P0202).  `h.join()`
   gives the `R`: on a fiber it parks, off the fibers it runs the scheduler
   until that fiber ends.  `s.run()` runs every fiber to the end;
   `s.live()` (or `fiber.live()` on the thread itself, 0 without a
   scheduler) counts the fibers started and not finished;
   `s.close()` runs the rest and frees the scheduler (every handle must be
-  joined first: L008).  `fiber.spawn(stack_size, f)` starts one from a
+  joined first: L0104).  `fiber.spawn(stack_size, f)` starts one from a
   fiber, on its scheduler.
 * A fiber switches only where it parks: `fiber.yield_now()`,
   `fiber.sleep(d)` (on the scheduler's clock), `h.join()`, an I/O wait, an
@@ -36,10 +36,10 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   clock to read).
 * Handles may be kept in a `List`, `Deque` or `Inbox`; the container then
   keeps everything the fibers borrow borrowed (returning it from the
-  function that owns a borrowed local is B004).  A handle taken out of a
+  function that owns a borrowed local is B0102).  A handle taken out of a
   container keeps the container borrowed until it is joined.  A fiber may
   not store a borrow of its closure's own by-value captures outside it
-  (B003): they live on its stack.
+  (B0101): they live on its stack.
 * `fiber.Inbox(T).init(alloc, cap)?` is a queue other threads send to:
   `inbox.sender()` gives copyable senders (`send`, `try_send`, `seal`)
   that borrow the inbox: to keep one in a table that outlives the

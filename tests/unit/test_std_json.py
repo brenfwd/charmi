@@ -31,7 +31,7 @@ Tests:
 * Limits and sizes (depth 127 / 128 / 129, 10,000 nested ``[`` with
   ``max_depth = 20,000``, a 1 MiB string, 100,000 elements), and the same
   program builds with ``--main-stack 64K``: the parser's stack use does not
-  grow with the nesting (P007).
+  grow with the nesting (P0202).
 * The committed corpus tests/run/json_suite is current and Python agrees
   with its ``y_`` / ``n_`` verdicts; performance (parse and write at
   least 50 MB/s at ``-O2``); source rules (no ``extern``, every ``pub``
@@ -588,7 +588,7 @@ class Limits(unittest.TestCase):
 
     def test_nesting_needs_no_stack(self) -> None:
         """The iterative parser's frame bound does not depend on the nesting:
-        the harness builds with a 64 KiB main stack (P007 would reject it
+        the harness builds with a 64 KiB main stack (P0202 would reject it
         otherwise)."""
         exe = Harness.build(("--main-stack", "64K"))
         self.assertTrue(os.path.exists(exe))

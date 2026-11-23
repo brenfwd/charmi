@@ -332,7 +332,7 @@ compile-time safety proofs instead of panics or lifetime parameters.
 | `f(&mut w)` for `w: &mut dyn Write` | `f(&mut w)` for `w: dyn io.Writer` | A call makes the view `dyn io.Writer(&mut w)`; elsewhere write it out |
 | `panic!` / bounds panic | No panics; compile-time proofs | Bounds and overflow proved via `for i in 0..xs.len`, `if i < xs.len`, `Range`, `xs.get(i)`, `+%` |
 | `io::Error` + anyhow `.context(path)` / Go `*PathError` | `std.io.IoError`, context built in | `fs.File.open(fs, "app.toml")?` fails as `open "app.toml": no such file or directory (ENOENT)`, through `?` and `main`; test it with `e.is(.NotFound)` |
-| `#[must_use]` / `let _ =` | `W001` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `W001`, so `let _ =` is not needed |
+| `#[must_use]` / `let _ =` | `T0905` on linear, `!T`, and `?T` results | Plain integer returns (e.g. `atomic.fetch_add`) are not `T0905`, so `let _ =` is not needed |
 
 Std already provides `std.str.trim` / `Str.trim()`, `std.mem.eql` (prefer `==` on `[]u8`, `Str`, `String`),
 `std.math.to_be_bytes`, byte literals (`b'x'`, `u8`) and Unicode scalar literals (`'x'`, `u32`).
@@ -379,7 +379,7 @@ fn run_demo(alloc: Allocator, out: &mut io.Stdout) ParseError!void {
 
     var hits = Atomic(u32).init(0)
     defer hits.deinit()
-    hits.fetch_add(1, .Relaxed) // plain u32 result: no W001, no `let _ =`
+    hits.fetch_add(1, .Relaxed) // plain u32 result: no T0905, no `let _ =`
     Ok()
 }
 

@@ -6,7 +6,7 @@ copy's `places`: every obligation node `LIVE` (or no place) -- the copy
 runs; none -- it is disarmed (`FnState.skipping` = its id, part of the
 lattice: the instructions and terminators up to its `ErrDeferEnd` are
 skipped; a join of differing `skipping` values drops it, transiently);
-a mix or a partly moved place -- L012 at `exit_span`, the named locals put
+a mix or a partly moved place -- L0202 at `exit_span`, the named locals put
 in conflict, the copy skipped.  The reporting pass records each copy's
 decision (`errdefer_runs`); `finish_errdefers` then deletes the disarmed
 copies (begin block `Goto(after)`, region blocks emptied to
@@ -15,17 +15,17 @@ graph and codegen therefore see plain code; they treat the markers as
 no-ops anyway, and `cir.fmt_inst` prints them (`errdefer_begin #k (..)`,
 `errdefer_end #k`) for `--dump-cir`, which prints the program after the
 checkers.  A `Discard` with `errdefer` set (an errdefer call's result) is
-never L006 here: sema reported a linear one.  A diagnostic reported in a
+never L0004 here: sema reported a linear one.  A diagnostic reported in a
 copy's blocks (`copy_exit`: block id -> `exit_span`) gets a secondary
 label "the `errdefer` runs at this error exit".  `cir.Local.held` marks
 the named holder `lower.hold_in_scope` moves a user local into while a
 call or literal it is an operand of is still built (`take(a, step()?)`);
-L001 at an error exit for such a holder explains that an `errdefer`
+L0001 at an error exit for such a holder explains that an `errdefer`
 naming the local does not cover it.
 
 Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
 a mutable view is affine (`contains_mut_ref`), so a moved one used again
-is L002; `MakeView` / `Upcast` use their operand, `ViewConst` reads its
+is L0101; `MakeView` / `Upcast` use their operand, `ViewConst` reads its
 place; a view call's view is its first argument.  borrow.py: `MakeView`
 and `Upcast` hold their operand's loans, `ViewConst` none; the reborrow
 `Ref(*w)` is an ordinary loan on the place `*w` (type
@@ -49,47 +49,47 @@ path element like `ProjField`, D-057): `Uninit`, `Live`, `Moved`,
 `Partial(moved paths)`.
 Opaque nodes (arrays of more than `MAX_TRACKED_ARRAY_LEN` non-copyable
 elements, nesting deeper than `linearity.MAX_NODE_DEPTH`) have no child
-nodes: assigning a strict part needs the node `Live` (L002) and changes no
-status (L005 for a linear part); moving a strict part of one holding
-linear values is D003 (D-064).
+nodes: assigning a strict part needs the node `Live` (L0101) and changes no
+status (L0003 for a linear part); moving a strict part of one holding
+linear values is I0102 (D-064).
 `Destructure` reports the live linear parts it would drop grouped by the
 `_` that left them (`wild_spans`), else at its own span; with
 `drain_item` (a drain `for`'s hidden `Item(x, rest)`, from
 `HPatTuple.drain_item`) a `_` loop variable is reported as the drained
 element (D-246).
-Join of differing states: L004 at loop headers (back edge disagrees with
-entry), L003 elsewhere (at `merge_span`); after reporting, the joined state is
+Join of differing states: L0102 at loop headers (back edge disagrees with
+entry), L0002 elsewhere (at `merge_span`); after reporting, the joined state is
 an error-suppressing `Conflict`. `Moved` and `Uninit` join silently. A Move of
-a non-Live place: L002. Assign to a Live linear place: L005 (an Assign
+a non-Live place: L0101. Assign to a Live linear place: L0003 (an Assign
 directly after `StorageLive` is initialization). StorageDead of a (partly)
-Live linear local: L001. `Discard`/`Destructure` of linear Live parts: L006.
-Affine locals (`&mut T`) get L002 on use-after-move but no L001/L003/L004/L005.
+Live linear local: L0001. `Discard`/`Destructure` of linear Live parts: L0004.
+Affine locals (`&mut T`) get L0101 on use-after-move but no L0001/L0002/L0102/L0003.
 Enums are leaf nodes (D-070): a payload place `e.<k>` is part of `e`'s node
 (reads need it live; moving a non-copyable payload out consumes `e`);
 `Destructure(e, variant=k)` consumes an enum whose variant `k` has a
-copyable or no payload, anything else is a contract violation (I001);
+copyable or no payload, anything else is a contract violation (I0001);
 `Discriminant(e)` is a read.
 `TakeElem(a, i)` (a by-value `for` loop, D-080) needs the holder `a` live
-and changes no state; `IterEnd(a)` marks it consumed with no L006.
+and changes no state; `IterEnd(a)` marks it consumed with no L0004.
 A `Call` reads its `callee` operand (an indirect call, D-090); the first
 argument of a call to a `callable_once` function (a linear closure's call)
-that is no longer live is L009 instead of L002 (D-092).  `place_name`
+that is no longer live is L0105 instead of L0101 (D-092).  `place_name`
 renders `(*self).x` / `*(*self).x` in a closure's call function as the
 capture `x` (`closure_capture`).  The nodes inside a closure value (its
 hidden captures) are shown as the closure (`Node.display` / `shown_ty` of
-the closure, `Node.in_closure`): L001 / L003 / L004 / L006 name `c`, never
-`c.t`, and their help says to call it (D-096).  L001
+the closure, `Node.in_closure`): L0001 / L0002 / L0102 / L0004 name `c`, never
+`c.t`, and their help says to call it (D-096).  L0001
 for a holder with a `Local.note` reports that note instead of the
-still-holding list (which elements remain is only known at run time); L001
+still-holding list (which elements remain is only known at run time); L0001
 for a pipeline's topic (`Local.topic`) at its `|>` says that the right-hand
 side must consume `_` (D-133), and to pipe a borrow `&t |> ...` when the
-left operand was the place `t`; an L002 whose "consumed here" is a topic's
+left operand was the place `t`; an L0101 whose "consumed here" is a topic's
 left operand (`_FnChecker.topic_spans`) says the value was moved into the
 pipeline (D-134).
 
 Phase 4b (D-148, D-150, D-153): `check_program` first checks
 `cir.Program.prechecks` in pre-check mode (`Diagnostics.precheck_depth`):
-every L-code is one C003 (`precheck_errors`), everything else is dropped;
+every L-code is one L0006 (`precheck_errors`), everything else is dropped;
 then the functions, adding an instance's `instance_notes` to the errors
 found in it (`note_instance_errors`, also in ranges.py).
 `cir.Forget(place)` (pre-check functions only) puts the local into the
@@ -98,17 +98,17 @@ error-suppressing conflict state; the borrow checker ignores it.  Phase 4c
 block with `iterations` (an unrolled `comptime for`) is reported once per
 (code, span, message) of the function, with one note per label, "in the
 `comptime for` iteration `f = x`" (`diagnostics.iteration_notes`, the
-checker's `cur_block` and `unrolled_seen`; an L002 there is never L004).  In an
+checker's `cur_block` and `unrolled_seen`; an L0101 there is never L0102).  In an
 `Assign` marked `raw` (`p.read()` / `p.write(x)`), a place whose last
 dereference is of a raw pointer (`linearity.in_raw_memory`) is memory the
-pointer owns: moving a linear value out of it is no L011 and assigning one
-into it no L005 (D-150, D-153); `*p` and `*p = x` keep both.
+pointer owns: moving a linear value out of it is no L0106 and assigning one
+into it no L0003 (D-150, D-153); `*p` and `*p = x` keep both.
 
 Both checkers also run, from sema, on comptime code lowered by
 `lower.lower_for_checks` (`check_function(fn, diags)` per function, D-144);
 such a function is never codegen'd.  For a top-level evaluation
-(`Function.frozen_result`) the borrow checker reports no B004 (its result
-is frozen, so it may borrow the frame) and no B003 at the `StorageDead` of
+(`Function.frozen_result`) the borrow checker reports no B0102 (its result
+is frozen, so it may borrow the frame) and no B0101 at the `StorageDead` of
 a `Function.frozen_locals` local (the outermost block's locals live until
 the result is frozen).
 
@@ -119,12 +119,12 @@ union of its reference arguments' loans; assignment kills); a backward
 liveness analysis gives live locals; a loan is live at a point if a live local
 may hold it. Access checks at each instruction against live loans on
 overlapping places of the same base local:
-* read/copy of the place, or shared `Ref`, while a **mut** loan is live: B001
-* `Ref(mut)` while a **mut** loan is live: B001; while a **shared** loan is live: B002
-* assignment while a mut loan is live: B001; while a shared loan is live: B002
-* move of a **linear** place while any loan is live: L008; of a non-linear
-  (affine) place: B002
-* StorageDead of a local with a live loan: B003
+* read/copy of the place, or shared `Ref`, while a **mut** loan is live: B0001
+* `Ref(mut)` while a **mut** loan is live: B0001; while a **shared** loan is live: B0002
+* assignment while a mut loan is live: B0001; while a shared loan is live: B0002
+* move of a **linear** place while any loan is live: L0104; of a non-linear
+  (affine) place: B0002
+* StorageDead of a local with a live loan: B0101
 Accesses *through* a reference (places with `ProjDeref` based on the
 reference local) are not accesses of the borrowed local.
 `MakeSlice` holds the loans of its pointer operand (a slice borrows like
@@ -153,7 +153,7 @@ definition is `&mut x` of a place not behind a deref, a borrow through one
 deref of another such local, or a copy of one, and which is never mutably
 borrowed itself: a closure receiver, `let r = &mut add`, its reborrows,
 `map`'s `$map_fn`); a loan on
-a temporary still held by the outside memory at a `Return` is B003
+a temporary still held by the outside memory at a `Return` is B0101
 there.  A call's result holds only the argument loans its type allows
 (`call_result_loans`, D-097, D-099): arguments a reference in the result
 could be derived from (compatible pointee types, or the argument reaches a
@@ -181,21 +181,21 @@ pointee of its own, so a drained element keeps nothing), and a std struct declar
 components but itself in `has_component` -- which is why `Allocator.depth` can
 be a `u8` -- and a raw pointer to one owns no memory a stored reference could
 point into (`reaches_open_raw`, D-400); one declaring `INTERIOR_MUT` is
-writable behind a shared reference (`interior_mut`, D-400).  A B001 / B003 / B004 inside a std function instance gets the
+writable behind a shared reference (`interior_mut`, D-400).  A B0001 / B0101 / B0102 inside a std function instance gets the
 `note_stored_reference` note naming a user type and field that keep a
 reference (its walk keeps a visited set keyed by type uid).
 The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
 `reaches_raw_ptr`) never empty their `visiting` set, so they are linear on
 type DAGs, and the filter's queries are memoized per function.  At a
-`Return` whose value holds references (`check_returned_borrows`, B004):
+`Return` whose value holds references (`check_returned_borrows`, B0102):
 every loan it holds must be EXTERNAL or a reborrow (a place behind a
 deref, judged by the loans it inherits); for a result type containing a
 view type the EXTERNAL loans of all `return`s together must be one
-parameter's (B004 at the first `return` in source order that adds a
+parameter's (B0102 at the first `return` in source order that adds a
 second one).  `collect_returned` gathers, before the check pass, the frame
 loans any return may hold, so their local's StorageDead does not report
-them again as B003, and that first `return` (D-099).  One conflict
-(B001 / B002 / L008) is reported per place and source position.  An indirect
+them again as B0101, and that first `return` (D-099).  One conflict
+(B0001 / B0002 / L0104) is reported per place and source position.  An indirect
 call's `callee` is a read.  A two-phase receiver loan
 (decisions D-048) conflicts only with moves until the call that consumes its
 temporary, where it is checked like a fresh `&mut`.
@@ -213,7 +213,7 @@ Places are named by `linearity.place_name`; `*tmp` of a temporary with a
 `Local.referent` renders as the referent, and a field or element through
 references is written with auto-deref (`r.x`, not `(*r).x`, D-097;
 `rr.a[1]` through two, D-099).  A closure's receiver parameter is named
-by its captures in B004 (`param_text`).
+by its captures in B0102 (`param_text`).
 
 **ranges.py** (spec 5.2, 8.1 step 6; decisions D-113, D-114, D-118, phase 3a):
 an intraprocedural interval analysis per function and the no-panic
@@ -254,8 +254,8 @@ anchor once 32 entries are dirty.  A loop is narrowed only when a widening
 jumped one of its header's bounds (or an inner loop's narrowing fed it).
 The work is the number of blocks times about (loop nesting depth + 2),
 each visit costing what it changes (`PerformanceTests`).  Each `cir.OpSite` operation is
-checked there: P001 when the exact result's interval leaves the type, P002
-when the divisor's contains 0, P003 for signed MIN / -1, P004 when the
+checked there: P0101 when the exact result's interval leaves the type, P0102
+when the divisor's contains 0, P0103 for signed MIN / -1, P0104 when the
 amount is outside `[0, bits)`, each at `OpSite.span` with a note giving the
 intervals and a help (`OpSite.help` for a compound assignment), once per
 (code, span) (a `defer` body is lowered at each exit).  A proven integer
@@ -276,10 +276,10 @@ other side's (`join_same`), `a - b` meets its interval with one
 member of the place's copy class if one stays (`rehome_rels`); locals that
 never took part in one skip the bookkeeping (`rel_holders`).  Obligations:
 an `IndexRef` with a site needs `0 <= index` and `index + 1 <= len`, a
-`MakeSlice` with a site `0 <= start <= end <= len` (P005; its `len` operand
+`MakeSlice` with a site `0 <= start <= end <= len` (P0001; its `len` operand
 was computed by a wrapping `end -% start`, so no fact of that subtraction
 can prove `start <= end`), a `Cast` with a
-site into a `Range` the operand inside its bounds (P008); `proves_le` tries
+site into a `Range` the operand inside its bounds (P0002); `proves_le` tries
 the intervals, a difference between copies of both sides (`class_of`,
 `rel_between`), then one difference through a third place bounded by its
 interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
@@ -315,13 +315,13 @@ constant `callee`) is a direct edge, an indirect one an edge to every
 function or a reachable table: an operand of an instruction or
 terminator; taken at the `Const`'s span, else the instruction's) whose
 `fn` type equals the callee's, a call through a view an edge to its slot
-in every reachable table of the interface.  So P006 and P007 see what
+in every reachable table of the interface.  So P0201 and P0202 see what
 runs at run time: a function only comptime code calls (`const F =
-fib(10)`) is outside the graph (the interpreter's 1,000-frame depth, C002,
+fib(10)`) is outside the graph (the interpreter's 1,000-frame depth, C0002,
 bounds it), and indirect calls have fewer candidates.  linearity.py,
 borrow.py and ranges.py still check every lowered function.
 `sccs(n, succ)` is Tarjan's algorithm, iterative, components in reverse
-topological order.  `check_recursion` (P006) runs it on the graph without
+topological order.  `check_recursion` (P0201) runs it on the graph without
 breakers (`is_breaker`: an `unsafe fn` or an `@recursive` function) and
 without calls in `unsafe` blocks; per cyclic component (in order of its
 first function), `find_cycle` gives the shortest cycle through the first
@@ -340,28 +340,28 @@ functions, each counted once); each `@recursive` function heads
 a function's bound is its own `deep` (0 for an `@recursive` one) + the sum
 of the pieces + the larger of the rejected frames and the deepest call
 leaving the component.  `check_stack_bounds` adds `LEAF_RESERVE` and
-reports P007 with the path the `Bound`s record (`exit`, `recursion`),
+reports P0202 with the path the `Bound`s record (`exit`, `recursion`),
 showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
-count of those left out, the last `PATH_TAIL_STEPS`); P006 caps its cycle
+count of those left out, the last `PATH_TAIL_STEPS`); P0201 caps its cycle
 the same way.
 
 ### FFI in the checkers (phase 6a, D-331..D-336)
 
 * borrow: a place through a union member conflicts with the whole union (`union_alias`); `packed_field_on` finds
-  a packed field on a projection chain and `check_packed_ref` reports T051 where a `Ref` / raw address of it is
+  a packed field on a projection chain and `check_packed_ref` reports T0603 where a `Ref` / raw address of it is
   made.
 * ranges: no facts are kept for a key through a union (`through_union`); a union `MakeStruct` records nothing.
 * callgraph: a call through a C fn pointer is an edge to the synthetic `C_POINTER` extern (stack as an extern
   without `@stack_hint`); C-ABI functions are roots; `c_entry_extra` adds the deepest C entry's bound (plus
   `C_ENTRY_FRAME`) to every extern call outside the C entries, and the driver's stack stage checks each reachable
-  `c_abi` function against `FOREIGN_STACK` (P007).
+  `c_abi` function against `FOREIGN_STACK` (P0202).
 
 ### Vectors in the checkers (phase 5.3, D-319, D-326)
 
 linearity, borrow and callgraph treat `cir.VectorOp` as `cir.Intrinsic`
 (operands are reads).  ranges.py gives vector values no interval and checks
-two obligations in `check_vector_op`: P005 for a lane index (`BoundsSite`)
-and P004 for a scalar shift amount (`OpSite`).  linearity's terminator check
+two obligations in `check_vector_op`: P0001 for a lane index (`BoundsSite`)
+and P0104 for a scalar shift amount (`OpSite`).  linearity's terminator check
 accepts an `Unreachable` with `hint` (the `unsafe` `hint.unreachable`).
 
 ### Phase 5f in the borrow checker (D-264)
@@ -432,8 +432,8 @@ block's out-state (`linearity`, borrow's may-hold) or live-in set (both
 (backward) are queued -- in the current round if the visit has not
 reached them yet, else in the next.  So the queue makes exactly the visits
 of the old round-robin sweep that can change a state, in the sweep's order:
-the states, and the join errors linearity reports while iterating (L003 /
-L004, `always=True`), are the sweep's by construction.  The guard is
+the states, and the join errors linearity reports while iterating (L0002 /
+L0102, `always=True`), are the sweep's by construction.  The guard is
 `MAX_ROUNDS * blocks` visits.  `CHARMI_DATAFLOW_CHECK=1` also runs the old
 sweeps (`_FnChecker.sweep` on a checker with scratch diagnostics,
 `borrow.may_hold_sweep` / `liveness_sweep`, `ranges.liveness_sweep`) and

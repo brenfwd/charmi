@@ -1,11 +1,11 @@
 """`--sanitize=address` and `--valgrind`: heap checking for Charmi's static executables (decision sanitizers).
 
 * SanitizeFlagTests: `--sanitize=address` instruments the code (the `--emit-obj` object calls AddressSanitizer's
-  checks); a target the static runtime is not built for is D014; another sanitizer is a usage error.
+  checks); a target the static runtime is not built for is F0104; another sanitizer is a usage error.
 * AddressSanitizerTests: a `--sanitize=address` executable links compiler-rt's ASan runtime built against LLVM-libc
   (tools/asan_rt_build.py) and is still static (tools/check_static.py); a clean program runs clean, and a heap
   overflow and a use-after-free stop it with ASan's report.
-* ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=scudo` (D014: Scudo
+* ValgrindTests: `--valgrind` refuses a target Valgrind does not run on and `--c-malloc=scudo` (F0104: Scudo
   reserves more address space than Valgrind gives a program); a `--valgrind` executable is still static
   (tools/check_static.py), gives C code std's allocator (std.heap.cmalloc, whose Gpa issues the client requests)
   and runs the same outside Valgrind (the requests are no-ops); under memcheck, when `valgrind` is installed, a
@@ -179,11 +179,11 @@ class SanitizeFlagTests(unittest.TestCase):
         nm = subprocess.run(["nm", obj], capture_output=True, text=True)
         self.assertIn("__asan_report_", nm.stdout)
 
-    def test_address_on_an_unsupported_target_is_d014(self):
+    def test_address_on_an_unsupported_target_is_f0104(self):
         exe = os.path.join(self.d, "p")
         r = charmi0(["build", self.src, "--sanitize=address", "--target", "wasm32-wasi", "-o", exe])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D014]: `--sanitize=address` cannot link for this target", r.stderr)
+        self.assertIn("error[F0104]: `--sanitize=address` cannot link for this target", r.stderr)
         self.assertFalse(os.path.exists(exe))
 
     def test_other_sanitizers_are_usage_errors(self):
@@ -241,7 +241,7 @@ class AddressSanitizerTests(unittest.TestCase):
         src = write(os.path.join(self.d, "a.charmi"), OVERFLOW)
         exe = os.path.join(self.d, "a64")
         r = charmi0(["build", src, "--sanitize=address", "--target", "aarch64-unknown-linux-llvm", "-o", exe])
-        if "error[D012]" in r.stderr:
+        if "error[F0202]" in r.stderr:
             self.skipTest("no aarch64 ASan runtime entry: `./x deps build asan-rt --arch aarch64`")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(check_static.problems(exe), [])
@@ -357,13 +357,13 @@ class ValgrindTests(unittest.TestCase):
         exe = os.path.join(self.d, "v")
         return exe, charmi0(["build", src, "--valgrind", "-o", exe] + (extra or []))
 
-    def test_unsupported_target_and_scudo_are_d014(self):
+    def test_unsupported_target_and_scudo_are_f0104(self):
         _, r = self.build(CLEAN, ["--target", "wasm32-wasi"])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D014]: `--valgrind` needs a Linux x86_64 or aarch64 target", r.stderr)
+        self.assertIn("error[F0104]: `--valgrind` needs a Linux x86_64 or aarch64 target", r.stderr)
         _, r = self.build(CLEAN, ["--c-malloc=scudo"])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D014]: `--valgrind` cannot run Scudo (`--c-malloc=scudo`)", r.stderr)
+        self.assertIn("error[F0104]: `--valgrind` cannot run Scudo (`--c-malloc=scudo`)", r.stderr)
 
     @linux_x86
     def test_static_std_malloc_and_unchanged_outside_valgrind(self):

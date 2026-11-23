@@ -4,7 +4,7 @@ It takes real Charmi sources (tests/run, docs/by-example, examples), mutates and
 deletion and duplication, statements spliced between files, swapped literals and operators, deep nesting, unicode
 in strings and identifiers, truncation -- and runs the compiler on each input against four oracles:
 
-  check  `charmc check FILE` exits 0 or 1: no internal error (I001/I002, exit 2), no signal, no hang;
+  check  `charmc check FILE` exits 0 or 1: no internal error (I0001/I0002, exit 2), no signal, no hang;
   idem   on an input `charmc fmt -` accepts, fmt(fmt(x)) == fmt(x);
   same   fmt's output still checks, with the same diagnostic codes as the input;
   lsp    `charmc lsp --stdio` answers didOpen with diagnostics and textDocument/documentSymbol without dying.

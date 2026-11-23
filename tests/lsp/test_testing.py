@@ -74,10 +74,10 @@ class TestingFeatureTest(unittest.TestCase):
         self.assertEqual(self.init["capabilities"]["codeLensProvider"], {"resolveProvider": False})
 
     def test_diagnostics_in_test_bodies(self):
-        # `?` with the live ticket is L001, as `charmc check` reports it.
+        # `?` with the live ticket is L0001, as `charmc check` reports it.
         got = [(d["code"], d["range"]["start"]["line"]) for d in self.diags]
         line, _ = find(PROGRAM, "testing.expect(t.id == 1)?")
-        self.assertEqual(got, [("L001", line)])
+        self.assertEqual(got, [("L0001", line)])
 
     def test_hover_on_a_test(self):
         line, ch = find(PROGRAM, '"digits"')

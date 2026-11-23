@@ -23,17 +23,17 @@ CORPUS = [
     "tests/run/mut_slice_bounds.charmi",
     "tests/run/simd_mem.charmi",
     "tests/run/errdefer_exits.charmi",
-    "tests/reject/l012_errdefer_mix.charmi",
-    "tests/reject/l006_wild_part_spans.charmi",
+    "tests/reject/l0202_errdefer_mix.charmi",
+    "tests/reject/l0004_wild_part_spans.charmi",
     "tests/reject/b_closure_borrows.charmi",
     "tests/reject/b_collections_borrows.charmi",
-    "tests/reject/b001_kept_arg_destinations.charmi",
+    "tests/reject/b0001_kept_arg_destinations.charmi",
 ]
 
 
 def many_functions(n: int, failing_every: int) -> str:
     """`n` functions with an index each; every `failing_every`th (none for 0) is not proven in range
-    (P005)."""
+    (P0001)."""
     out = []
     for k in range(n):
         if failing_every and k % failing_every == 0:
@@ -46,7 +46,7 @@ def many_functions(n: int, failing_every: int) -> str:
 
 
 def many_linear(n: int, leaking_every: int) -> str:
-    """`n` functions with a linear `Ticket` each; every `leaking_every`th leaks it (L001)."""
+    """`n` functions with a linear `Ticket` each; every `leaking_every`th leaks it (L0001)."""
     out = ["const Ticket = linear struct { id: u32 }\n"]
     for k in range(n):
         if k % leaking_every == 0:
@@ -88,7 +88,7 @@ class CheckThreadsTests(unittest.TestCase):
                 with open(path, "w") as f:
                     f.write(src)
                 r = self.same(["check", path, "--no-cache", "--error-format=short"])
-                self.assertIn("P005", r.stdout + r.stderr)
+                self.assertIn("P0001", r.stdout + r.stderr)
             # Over the limit: the serial run stops at the 50th error, and so does the threaded one.
             self.assertEqual((r.stdout + r.stderr).count(": error"), 50, r.stdout + r.stderr)
 
@@ -99,7 +99,7 @@ class CheckThreadsTests(unittest.TestCase):
                 with open(path, "w") as f:
                     f.write(src)
                 r = self.same(["check", path, "--no-cache", "--error-format=short"])
-                self.assertIn("L001", r.stdout + r.stderr)
+                self.assertIn("L0001", r.stdout + r.stderr)
             self.assertEqual((r.stdout + r.stderr).count(": error"), 50, r.stdout + r.stderr)
 
     def test_corpus_diagnostics_and_code_do_not_depend_on_the_threads(self) -> None:

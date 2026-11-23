@@ -46,9 +46,9 @@ root        0    0      0          0        0      0        0        1          
 
 - The compiler does not verify the promise; the annotation makes it visible and reviewable. `charmi audit` takes the file (or a package directory), and the listing above is abbreviated.
 - The reason is one non-empty string literal. `@audited` goes on a function with a body, once.
-- `charmi audit --deny-audited` fails (error `D021`, exit status 1) for an `@audited` function in a package outside
+- `charmi audit --deny-audited` fails (error `F0004`, exit status 1) for an `@audited` function in a package outside
   `[audit] allow_unsafe` in `charmi.toml` (the default is `["std"]`). The error shows the reason:
-  ``49-audited.charmi:5:4: error[D021]: `@audited` fn `tags_equal` in module `49-audited` is outside `[audit] allow_unsafe` (reason: constant time: the loop never exits early)``.
+  ``49-audited.charmi:5:4: error[F0004]: `@audited` fn `tags_equal` in module `49-audited` is outside `[audit] allow_unsafe` (reason: constant time: the loop never exits early)``.
 - Use it for the few functions whose correctness is a security property, and run `charmi audit --deny-unsafe
   --deny-audited --require-safety` in CI next to [page 37](37-unsafe.md)'s checks.
 - `charmi audit --format=json` gives the same list for scripts.

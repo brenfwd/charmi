@@ -86,7 +86,7 @@ NOTE = "was empty: the one field of"
 class HiddenFieldsTests(unittest.TestCase):
     def test_private_pipe_stack_error_gets_the_note(self) -> None:
         out = check(PIPE)
-        self.assertIn("error[C011]", out)
+        self.assertIn("error[C0005]", out)
         self.assertIn("has no layers std.pipe can see: declare them as `pub` fields", out)
         self.assertIn(".fields` at ", out)
         self.assertIn(NOTE, out)

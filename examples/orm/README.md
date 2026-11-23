@@ -30,7 +30,7 @@ for r in rows.as_slice() { out.println("{} is {}", &r.name, r.age)? }   // r.age
 A wrong query does not compile, and the error points at the SQL token:
 
 ```
-error[C011]: no column `nme` in the tables of FROM
+error[C0005]: no column `nme` in the tables of FROM
   --> src/main.charmi:22:36
    |
 22 |     let rows = db.query { SELECT nme FROM users }?
@@ -48,7 +48,7 @@ an ambiguous column in a join, a column neither grouped nor aggregated, and a
   SQLite itself is vendored (`vendor/sqlite`, version and checksums in its
   `VERSION`) and compiled with the program by `[build] c_sources`: a program
   has no run-time dependency on libsqlite3 and builds with `--static` and
-  `--target aarch64-linux` (not `wasm32-wasi`: C sources are D019 there).
+  `--target aarch64-linux` (not `wasm32-wasi`: C sources are K0004 there).
 * `demo/`: a blog schema with joins, aggregates, a transaction and a
   constraint error; `examples/check.py` runs it.
 * `tests/unit/test_orm_example.py`: the compile errors, at their columns.

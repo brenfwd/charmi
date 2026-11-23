@@ -86,7 +86,7 @@ class AliasTests(unittest.TestCase):
         r = _run(["run", self.src, "--target", "aarch64-linux"])
         self.assertEqual(r.returncode, EXIT_CODE, r.stderr)
 
-    def test_run_without_qemu_is_d002_with_help(self):
+    def test_run_without_qemu_is_f0201_with_help(self):
         bindir = os.path.join(self.tmp, "bin")
         os.mkdir(bindir)
         for d in ("/usr/bin", "/bin"):
@@ -115,22 +115,22 @@ class DiagnosticTests(unittest.TestCase):
         with open(self.src, "w", encoding="utf-8") as f:
             f.write(SOURCE)
 
-    def test_unknown_triple_is_d028_with_nearest_and_aliases(self):
+    def test_unknown_triple_is_f0203_with_nearest_and_aliases(self):
         r = _run(["build", self.src, "--target", "aarch64-linx", "-o", os.path.join(self.tmp, "x")])
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("D028", r.stderr)
+        self.assertIn("F0203", r.stderr)
         self.assertIn("unknown target triple `aarch64-linx`", r.stderr)
         self.assertIn("did you mean `aarch64-linux`?", r.stderr)
         self.assertIn("known aliases: aarch64-linux, x86_64-linux, aarch64-macos, wasm32-wasi", r.stderr)
 
-    def test_dynamic_linux_is_d005(self):
+    def test_dynamic_linux_is_f0204(self):
         # Linux executables are always static (LLVM-libc): no `--no-static`, no glibc (`-gnu`) target
         for extra, help_text in ((["--target", "aarch64-linux", "--no-static"], "Linux builds are always static"),
                                  (["--target", "aarch64-unknown-linux-gnu"], "drop `-gnu`")):
             with self.subTest(extra=extra):
                 r = _run(["check", self.src] + extra)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D005]", r.stderr)
+                self.assertIn("error[F0204]", r.stderr)
                 self.assertIn("asks for a dynamic Linux executable", r.stderr)
                 self.assertIn(help_text, r.stderr)
 
@@ -197,18 +197,18 @@ class TargetCommandTests(unittest.TestCase):
         self.assertEqual(ra.returncode, 0, ra.stderr)
         self.assertIn("needs no separate target download", ra.stdout)
 
-    def test_target_add_bogus_or_unsupported_is_d028(self):
+    def test_target_add_bogus_or_unsupported_is_f0203(self):
         r = _run(["target", "add", "bogus"])
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("D028", r.stderr)
+        self.assertIn("F0203", r.stderr)
         self.assertIn("unknown target triple `bogus`", r.stderr)
 
         ru = _run(["target", "add", "x86_64-pc-windows-msvc"])
         self.assertEqual(ru.returncode, 2, ru.stderr)
-        self.assertIn("D028", ru.stderr)
+        self.assertIn("F0203", ru.stderr)
         self.assertIn("is not supported", ru.stderr)
 
-    def test_no_auto_target_missing_runtimes_emit_d028(self):
+    def test_no_auto_target_missing_runtimes_emit_f0203(self):
         env = _clean_cache_env(os.path.join(self.tmp, "empty-cache"))
         env["CHARMI_NO_AUTO_TARGET"] = "1"
         r1 = subprocess.run(
@@ -217,7 +217,7 @@ class TargetCommandTests(unittest.TestCase):
             capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env,
         )
         self.assertEqual(r1.returncode, 1, r1.stderr)
-        self.assertIn("D028", r1.stderr)
+        self.assertIn("F0203", r1.stderr)
         self.assertIn("charmi target add", r1.stderr)
 
         r2 = subprocess.run(
@@ -226,7 +226,7 @@ class TargetCommandTests(unittest.TestCase):
             capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env,
         )
         self.assertEqual(r2.returncode, 1, r2.stderr)
-        self.assertIn("D028", r2.stderr)
+        self.assertIn("F0203", r2.stderr)
         self.assertIn("charmi target add wasm32-wasi", r2.stderr)
 
     def test_target_add_never_runs_tools_from_the_current_directory(self):
@@ -248,7 +248,7 @@ class TargetCommandTests(unittest.TestCase):
             r = subprocess.run([charmc, "target", "add", triple], cwd=repo, env=env, capture_output=True,
                                text=True, timeout=TIMEOUT, check=False)
             self.assertNotEqual(r.returncode, 0, r.stderr)
-            self.assertIn("D028", r.stderr)
+            self.assertIn("F0203", r.stderr)
             self.assertIn(f"cannot locate `tools/{tool}`", r.stderr)
             self.assertIn("the current directory is not searched", r.stderr)
         self.assertFalse(os.path.exists(canary))
@@ -259,13 +259,13 @@ class TargetCommandTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(canary), r.stderr)
 
-    def test_fuzz_unrunnable_host_target_is_d028(self):
+    def test_fuzz_unrunnable_host_target_is_f0203(self):
         fsrc = os.path.join(self.tmp, "f.charmi")
         with open(fsrc, "w", encoding="utf-8") as f:
             f.write('fuzz "ok" (x: u8) {\n    _ = x\n}\n')
         r = _run(["fuzz", fsrc, "--target", "aarch64-apple-darwin"])
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("D028", r.stderr)
+        self.assertIn("F0203", r.stderr)
         self.assertIn("cannot run `aarch64-apple-darwin` fuzz targets on this host", r.stderr)
 
 
@@ -278,7 +278,7 @@ class TargetManifestTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         os.mkdir(os.path.join(self.tmp, "src"))
 
-    def test_invalid_key_in_targets_table_is_d004(self):
+    def test_invalid_key_in_targets_table_is_k0001(self):
         with open(os.path.join(self.tmp, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write(
                 '[package]\nname = "tpkg"\nversion = "0.1.0"\n\n'
@@ -291,7 +291,7 @@ class TargetManifestTests(unittest.TestCase):
             cwd=self.tmp, capture_output=True, text=True, timeout=TIMEOUT, check=False,
         )
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("D004", r.stderr)
+        self.assertIn("K0001", r.stderr)
         self.assertIn("not a supported target override key", r.stderr)
 
     @unittest.skipUnless(_x86_linux() and _has_aarch64_libc() and shutil.which("qemu-aarch64"), "needs x86 Linux + qemu-aarch64 + aarch64 libc")

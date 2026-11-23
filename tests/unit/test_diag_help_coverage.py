@@ -4,7 +4,7 @@ code in charmc/src/codes.charmi has, at some call site, a `help` or a `note`
 codes (an ICE, a bookkeeping marker) are allowlisted with a reason.
 
 The scan is textual, without the compiler: an occurrence of a code literal
-(`"T001"`) is helped when the call it starts, or the lines after it up to the
+(`"T0001"`) is helped when the call it starts, or the lines after it up to the
 next code literal, attach a help or a note.  A user-facing error site with no
 help can be listed with
 
@@ -35,22 +35,22 @@ CALL = re.compile(r"\b(error|err|warning|warn|fail|report|diag)\w*\(", re.IGNORE
 
 # Codes whose diagnostics need no help line, with the reason.
 ALLOWED = {
-    "I002": "internal compiler error: the user reports it, there is nothing to write instead",
-    "W004": "a feature notice whose message is the whole story (`--explain` covers it)",
-    "D010": "a `charmi audit` violation line, not a diagnostic: the line names the `[audit] allow_unsafe` setting to edit",
-    "D011": "a `charmi audit` violation line, not a diagnostic: the line names the missing `// SAFETY:` comment to add",
+    "I0002": "internal compiler error: the user reports it, there is nothing to write instead",
+    "K0107": "a feature notice whose message is the whole story (`--explain` covers it)",
+    "F0002": "a `charmi audit` violation line, not a diagnostic: the line names the `[audit] allow_unsafe` setting to edit",
+    "F0003": "a `charmi audit` violation line, not a diagnostic: the line names the missing `// SAFETY:` comment to add",
 }
 
 
 # Codes whose help is attached away from the code literal (a helper that takes the code as a value and sets the help
 # from a table, a renderer), with where: the scan cannot follow the call.
 HELPED_ELSEWHERE: dict[str, str] = {
-    "T049": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
-    "B001": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
-    "B002": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
-    "D030": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_error(FORBID_CODE, ..)`",
-    "W009": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_warning(LINT_CODE, ..)`",
-    "W011": "linearity.charmi:warn_dead_defers: `ds.set_help(id, ..)` ten lines below `open_warning`",
+    "F0102": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
+    "B0001": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "B0002": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "X0101": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_error(FORBID_CODE, ..)`",
+    "X0102": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_warning(LINT_CODE, ..)`",
+    "L0204": "linearity.charmi:warn_dead_defers: `ds.set_help(id, ..)` ten lines below `open_warning`",
 }
 
 
@@ -103,10 +103,10 @@ def global_help_fns() -> set[str]:
 
 
 HELP_FNS = global_help_fns()
-# `x.help = Some(..)` a few lines above `error(.., "L002", .., x)`: the help rides in the extras the helper takes.
+# `x.help = Some(..)` a few lines above `error(.., "L0101", .., x)`: the help rides in the extras the helper takes.
 SET_ABOVE = re.compile(r"\.help = ")
 LOOKBACK = 14
-# `let id = ds.error("N007", ..)` then `ds.add_note(id, ..)` / `ds.set_help(id, ..)` further down.
+# `let id = ds.error("N0101", ..)` then `ds.add_note(id, ..)` / `ds.set_help(id, ..)` further down.
 BY_ID = re.compile(r"let (\w+) = \w+\.(?:error|warning)\(")
 BY_ID_REACH = 30
 
@@ -145,14 +145,14 @@ def occurrences(path: str):
         for m in CODE.finditer(line):
             opener = [l for l in lines[max(0, i - 2) : i] if l.rstrip().endswith("_help(")]
             named = ["help"] if re.search(r"_help\([^()]*$", line[: m.start()]) else []
-            window = opener + named + [line[m.end() :]]  # `fail_help(p, "S001", ..)` names the help before the code
+            window = opener + named + [line[m.end() :]]  # `fail_help(p, "S0001", ..)` names the help before the code
             for j in range(i + 1, min(i + 1 + WINDOW, len(lines))):
                 if CODE.search(lines[j]):
                     break
                 window.append(lines[j])
             before = "\n".join(lines[max(0, i - 2):i] + [line[: m.start()]])
             callee = open_callee("\n".join(lines[max(0, i - 3):i] + [line[: m.start()]]))
-            by_param = callee in local_help or (callee in HELP_FNS and callee not in local_helpless)  # `err_plain(ck, "N005", msg, sp, label, help)`
+            by_param = callee in local_help or (callee in HELP_FNS and callee not in local_helpless)  # `err_plain(ck, "N0005", msg, sp, label, help)`
             above = bool(SET_ABOVE.search("\n".join(lines[max(0, i - LOOKBACK):i])))
             helped = by_param or above or bool(HELP.search("\n".join(window))) or by_id_helped(lines, i)
             yield m.group(1), i + 1, helped, bool(CALL.search(before))
@@ -183,9 +183,9 @@ class DiagnosticHelpCoverage(unittest.TestCase):
 
     def test_scan_sees_helps(self) -> None:
         # The scan itself: a help attached after the call counts, a bare error does not.
-        self.assertTrue(HELP.search('ds.error_help("T001", m, Some(sp), "here", "write `x`")'))
+        self.assertTrue(HELP.search('ds.error_help("T0001", m, Some(sp), "here", "write `x`")'))
         self.assertTrue(HELP.search("ds.set_help(id, h)"))
-        self.assertFalse(HELP.search('ds.error("T001", m, Some(sp), diagnostics.EMPTY)?'))
+        self.assertFalse(HELP.search('ds.error("T0001", m, Some(sp), diagnostics.EMPTY)?'))
 
 
 def main(paths: list[str]) -> int:

@@ -689,7 +689,7 @@ class CtxTest(unittest.TestCase):
 
     def test_why_k_finds_compiler_diagnostic_blocks_next_to_unittest_failures(self):
         os.makedirs(os.path.join(self.root, "lane"))
-        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nerror[T008]: missing field `zork`\n  --> a.charmi:1\nFAIL: test_x (m.C)\nboom\nci.sh stage  result  seconds\n  only  FAIL  3\n")
+        self.write("lane/g.log", "==== ci.sh: only (3 s, exit 1) ====\nerror[T0404]: missing field `zork`\n  --> a.charmi:1\nFAIL: test_x (m.C)\nboom\nci.sh stage  result  seconds\n  only  FAIL  3\n")
         out = self.run_ctx("why", os.path.join(self.root, "lane"), "-k", "zork")[1]
         self.assertIn("-- match (line 2)", out)
         self.assertEqual(out.count("-- match"), 1)
@@ -973,7 +973,7 @@ class CtxTest(unittest.TestCase):
 
     def test_grep_falls_back_to_basic_regex_then_to_a_fixed_string(self):
         self.write("src/fb.charmi", "struct HIndex {\nfn f() { ConstDecl(1) }\nlet k = Kind.Let(1)\n"
-                                    "pub fn eval_type(a) {\nx(\"T001\")\ninterface {\nlet q = (z\nlet w = [z\n")
+                                    "pub fn eval_type(a) {\nx(\"T0001\")\ninterface {\nlet q = (z\nlet w = [z\n")
         self.git("init", "-q")
         self.commit_all("init")
         for pattern, hit_line in (("HIndex {", "1"), ("ConstDecl(", "2"), ("Kind.Let\\b\\|Kind.Let(", "3"),

@@ -133,12 +133,12 @@ class SatisfiesFeatureTest(unittest.TestCase):
 
 
 class SatisfiesDiagnosticsTest(unittest.TestCase):
-    def test_c005_at_the_attribute(self):
+    def test_t0301_at_the_attribute(self):
         c = LspClient()
         try:
             c.initialize()
             diags = c.open(uri_for("satisfies_bad.charmi"), BAD)
-            self.assertEqual([d["code"] for d in diags], ["C005"], diags)
+            self.assertEqual([d["code"] for d in diags], ["T0301"], diags)
             d = diags[0]
             line, ch = find(BAD, "Writer) struct")
             self.assertEqual(d["range"]["start"], {"line": line, "character": ch})

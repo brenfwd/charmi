@@ -25,7 +25,7 @@
   `FRAME_SIZE_RE`) into its `frames` argument and writes anything else LLVM
   printed back to standard error; a child that LLVM ended (a fatal error
   aborts, an error diagnostic exits) is a `CodegenError` with what it
-  printed (D002).  `init_llvm` turns off x86's call-frame optimization
+  printed (F0201).  `init_llvm` turns off x86's call-frame optimization
   (`-no-x86-call-frame-opt`), whose `push`ed arguments would lie outside
   the reported frames.
 * `@recursive` functions (phase 3d, D-129): `EnterRecursion` loads the
@@ -56,7 +56,7 @@
   usage line on standard error and status `TEST_USAGE`, 2), stores it in
   the context's fourth slot, and the thread calls the internal, `noinline`
   `@"charmi:test_main"(i32 index)` instead of the Charmi `main` (which is
-  then an ordinary internal function nothing calls).  P007's entry is
+  then an ordinary internal function nothing calls).  P0202's entry is
   `charmi:test_main` (`driver.program_entry`).
 * Integer `add`/`sub`/`mul` and negation get `nsw` (signed) / `nuw`
   (unsigned) exactly when the range analysis proved them
@@ -146,7 +146,7 @@
 * Layout (`types.layout_of`: size and alignment in one pass) is cached on
   each struct (`StructType.layout_info`: field order, size, alignment) and
   enum (`EnumType.layout_cache`) the first time it is asked for, which sema
-  does only once every type is complete (`layout_ready`, after T019), so
+  does only once every type is complete (`layout_ready`, after T0502), so
   layouts cost linear time even for `?`^80 `T` or struct chains whose
   fields share a type at every level.  The kind queries (`is_linear`,
   `contains_ref`, `contains_mut_ref`) visit each nominal type once per
@@ -167,13 +167,13 @@
   name>` in another one, e.g. `@"charmi.util:util.Point.new"`, D-085).
   Externs are declared with their C name, once per name across modules
   (sema guarantees identical signatures up to raw pointers' pointees, which
-  are all one `ptr`, T026, D-375; a mismatch here is a
+  are all one `ptr`, F0105, D-375; a mismatch here is a
   `CodegenInternalError`, D-030/D-089).
 * Variadic extern calls: integer arguments narrower than 32 bits are
   sign/zero-extended to `i32`, `f32` to `double` (C default promotions).
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
   (default host; only little-endian targets with 64-bit pointers, else
-  D002, decisions D-052, D-144), `emit_llvm_path`, `debug` (`-g`),
+  F0201, decisions D-052, D-144), `emit_llvm_path`, `debug` (`-g`),
   `main_stack` (bytes, D-129, D-131), `target` (phase 5.3, D-324: the
   build's `targets.TargetInfo`; `create_target_machine` passes its
   `llvm_cpu` / `llvm_features`; None is the generic CPU).

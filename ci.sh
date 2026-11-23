@@ -75,7 +75,7 @@
 # and the Minecraft server and bots built `--static` (CHARMI_MC_STATIC=1).
 # CHARMI_STATIC_BUILD=1 / CHARMI_CI=1 build the aws-lc entries too (a missing
 # tool is then a failing stage).  The test_static.py and
-# test_static_pie.py unit tests that need no libc (command lists, D012, readers,
+# test_static_pie.py unit tests that need no libc (command lists, F0202, readers,
 # the static-PIE entry's object; a fake libc) run in the unit stage; every static
 # executable is a static-PIE unless `--no-pie` (phase 7f, D-503).
 #
@@ -215,7 +215,7 @@ if [ -n "$sample_seed" ]; then
     echo "ci.sh: SAMPLED (variants and cache cases chosen by seed $sample_seed; reproduce: ./ci.sh --sample=$sample_seed)"
 fi
 # The vendored static libraries (LLVM-libc, aws-lc, SQLite, libc++, zlib/zstd) are built once, before any stage: after
-# a cache-key change a fresh host would otherwise fail most stages with D012.  Idempotent and locked
+# a cache-key change a fresh host would otherwise fail most stages with F0202.  Idempotent and locked
 # (tools/vendored.py, tools/cache_entry.py); the same command as `make vendored`.
 echo "ci.sh: vendored libraries (host + wasm32)"
 for vtargets in host wasm32-wasi; do
@@ -672,7 +672,7 @@ static_stage() {
 # every run program built for wasm32-wasi and run under a WASI runtime
 # (tests/unit/test_wasm.py, D-1947; skipped without the WASI SDK).  Then, in
 # the same process (one at a time, so its 3 GB never adds to the corpus's),
-# SeedStackTests: P007's bound of the wasm seed's entry against STACK_BUDGET,
+# SeedStackTests: P0202's bound of the wasm seed's entry against STACK_BUDGET,
 # which regrew unseen while no stage ran it (D-3230).
 if [ -z "$quick" ] && [ -z "$charmc_only" ]; then
     maybe_start cross "cross (aarch64 Linux + macOS, wasm32-wasi)" env CHARMI_TEST_PROCS="${CHARMI_CROSS_PROCS:-$half}" \

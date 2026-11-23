@@ -3,8 +3,8 @@
 * StressTests: tests/run/net_stress.charmi (1,000 serial loopback
   connections, a `Poller` with 200 registered connections, no descriptor
   leak) runs in under 5 s.
-* CompileTests: `Events(0)` is its `@compile_error` (C011) with a note at
-  the user's instantiation; D005 stops an x86-64 macOS or Windows
+* CompileTests: `Events(0)` is its `@compile_error` (C0005) with a note at
+  the user's instantiation; F0204 stops an x86-64 macOS or Windows
   `--target` with std.net in the module graph (6h added the kqueue backend
   for aarch64 macOS); the epoll and kqueue calls stay behind std.event's
   private backend functions and the socket flags behind std.sys's per-OS
@@ -75,18 +75,18 @@ class CompileTests(unittest.TestCase):
             f.write(text)
         return path
 
-    def test_events_zero_is_c011(self):
+    def test_events_zero_is_c0005(self):
         src = self.write("ev0.charmi", "import std.event\n"
                          "pub fn main() void {\n    let e = event.Events(0).new()\n    let _ = e.len()\n}\n")
         r = charmi0(["check", src])
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[C011]: Events needs room for at least one event", r.stderr)
+        self.assertIn("error[C0005]: Events needs room for at least one event", r.stderr)
         self.assertIn("ev0.charmi:3:", r.stderr)
         self.assertEqual(r.stderr.count("error["), 1)
 
-    def test_d005_for_unsupported_targets(self):
+    def test_f0204_for_unsupported_targets(self):
         # Phase 6h (D-383): aarch64 macOS builds std.net (kqueue); x86-64
-        # macOS and Windows stay D005.
+        # macOS and Windows stay F0204.
         src = self.write("netprog.charmi", "import std.net\npub fn main(env: Env) void { env.finish() }\n")
         obj = os.path.join(self.tmp.name, "x.o")
         r = charmi0(["build", src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
@@ -94,7 +94,7 @@ class CompileTests(unittest.TestCase):
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
             r = charmi0(["build", src, "--target", triple, "--emit-obj", obj])
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("error[D005]", r.stderr)
+            self.assertIn("error[F0204]", r.stderr)
 
     def test_env_program_does_not_load_net(self):
         lib = os.path.join(self.tmp.name, "std")

@@ -184,12 +184,12 @@ class PieLinkTests(unittest.TestCase):
         self.assertNotIn("-pthread", args)
 
     @slow
-    def test_a_link_that_is_not_a_static_pie_is_d012(self):
+    def test_a_link_that_is_not_a_static_pie_is_f0202(self):
         with open(self.image, "wb") as f:
             f.write(fake_elf(rela_types=(8, 37)))
         r = self.build([])
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D012]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`", r.stderr)
+        self.assertIn("error[F0202]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`", r.stderr)
         self.assertIn("build with `--no-pie`", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.d, "out")))
         # `--no-pie` does not check it
@@ -210,7 +210,7 @@ class PieLinkTests(unittest.TestCase):
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "p"\n\n[build]\npie = "no"\n')
         r = self.build([], cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D004]: `build.pie`", r.stderr)
+        self.assertIn("error[K0001]: `build.pie`", r.stderr)
         self.assertIn("must be `true` or `false`", r.stderr)
 
     def test_no_pie_with_macos_is_a_usage_error(self):
@@ -388,7 +388,7 @@ class RealPieTests(unittest.TestCase):
                            check=True, timeout=120)
             r = charmi0(["build", src, "--static", "--link-arg", ifunc, "-o", os.path.join(tmp, "x")])
             self.assertEqual(r.returncode, 1, r.stderr)
-            self.assertIn("error[D012]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`",
+            self.assertIn("error[F0202]: the static-pie executable needs the relocation `R_X86_64_IRELATIVE`",
                           r.stderr)
             self.assertIn(ifunc, r.stderr)
             self.assertIn("build with `--no-pie`", r.stderr)
@@ -398,7 +398,7 @@ class RealPieTests(unittest.TestCase):
                            check=True, timeout=120)
             r = charmi0(["build", src, "--static", "--link-arg", nopic, "-o", os.path.join(tmp, "y")])
             self.assertEqual(r.returncode, 1, r.stderr)
-            self.assertIn("error[D002]: linking failed", r.stderr)
+            self.assertIn("error[F0201]: linking failed", r.stderr)
             self.assertIn("recompile with -fPI", r.stderr)  # lld 24 (in process) says -fPIC, the host lld -fPIE
             self.assertIn("this input is not position-independent", r.stderr)
             r = charmi0(["build", src, "--static", "--no-pie", "--link-arg", nopic, "-o", os.path.join(tmp, "z")])

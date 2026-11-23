@@ -1,4 +1,4 @@
-"""C005 interface stubs (phase 11aa item 4, decision D-2275): a type that declares
+"""T0301 interface stubs (phase 11aa item 4, decision D-2275): a type that declares
 `@satisfies(I)` but lacks members gets "Add the missing members of `I`": each missing
 method with the signature as the interface declares it and a placeholder body (the zero of
 its return type, `loop {}` where it has none), each missing constant with a zero.  The
@@ -76,7 +76,7 @@ class InterfaceStubTest(unittest.TestCase):
 
     def test_before(self):
         codes = [(d.get("code"), d["range"]["start"]["line"]) for d in self.diags if d.get("severity") == 1]
-        self.assertEqual([c for c, _ in codes], ["C005", "C005"])
+        self.assertEqual([c for c, _ in codes], ["T0301", "T0301"])
 
     def test_stub_every_missing_member(self):
         acts = self.actions_at("@satisfies(Writer) struct", 12)
@@ -88,7 +88,7 @@ class InterfaceStubTest(unittest.TestCase):
         self.assertIn("const Broken = @satisfies(Writer) struct {\n" + AFTER_MEMBERS, text)
         diags = self.c.open(uri_for("code_actions_interface_after.charmi"), text)
         errors = [d.get("code") for d in diags if d.get("severity") == 1]
-        self.assertEqual(errors, ["C005"])  # `Partial` stays: it needs `point`
+        self.assertEqual(errors, ["T0301"])  # `Partial` stays: it needs `point`
 
     def test_partial_type_gets_only_what_is_missing(self):
         acts = self.actions_at("@satisfies(Writer) struct {\n    const MAX: u32 = 4", 12)

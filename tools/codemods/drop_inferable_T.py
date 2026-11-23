@@ -6,7 +6,7 @@ Which functions: every top-level `pub fn f(comptime T: type, ...)` in std/ whose
 where `alias` is an `import std.MOD [as alias]` of that file and the first argument is spelled like a type.
 
 Safety rules (a call is kept as written when):
-- a string literal or `&array` is passed for a by-value `T` (`expect_eq(T, \"ab\", s)`: `&[2]u8` vs `[]u8`, T065);
+- a string literal or `&array` is passed for a by-value `T` (`expect_eq(T, \"ab\", s)`: `&[2]u8` vs `[]u8`, T0004);
 - every argument that feeds `T` is a literal (a number, `-1`, `[..]`/`&[..]`, `.Variant`, `null`): inference cannot decide;
 - the call has fewer arguments than the function has parameters;
 - the file does not type-check afterwards.  With `--check` each converted file is run through `./x check`; the calls on
@@ -115,7 +115,7 @@ def looks_like_type(text: str) -> bool:
 def is_literal(text: str) -> bool:
     """An argument the checker cannot take a type from: a number, array literal, `.Variant`, `null`, `Some(..)`/`None`,
     or an expression on a constant of a primitive type (`u128.MAX - 1`: `cannot infer T from a literal`), or a
-    SCREAMING_CASE constant, which may be an untyped literal (`clib.CLIB_TRI` from bindgen is `comptime_int`: T065)."""
+    SCREAMING_CASE constant, which may be an untyped literal (`clib.CLIB_TRI` from bindgen is `comptime_int`: T0004)."""
     t = text.strip()
     if re.fullmatch(rf"(?:{'|'.join(sorted(PRIMS))})\.\w+\b.*", t) or re.match(r"(Some|Ok|Err)\(|None\b", t):
         return True
@@ -160,7 +160,7 @@ def find_edits(src: str, table, rel: str = "", excluded=frozenset()) -> list[dic
         if all(is_literal(src[a:b]) for (a, b), f in zip(spans, feeds) if f):
             continue
         if any(src[a:b].strip().startswith(('"', '&')) for (a, b), v in zip(spans, by_value) if v):
-            continue  # a string literal or `&array` for a by-value `T` is `&[N]u8`, the other argument's `[]u8` disagrees (T065)
+            continue  # a string literal or `&array` for a by-value `T` is `&[N]u8`, the other argument's `[]u8` disagrees (T0004)
         a2 = spans[1][0]
         a2 += len(src[a2 : spans[1][1]]) - len(src[a2 : spans[1][1]].lstrip())
         edits.append({"cut": (spans[0][0] + len(first) - len(first.lstrip()), a2), "call": (m.start(), close),

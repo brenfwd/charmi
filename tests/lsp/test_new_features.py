@@ -1,7 +1,7 @@
 """Editor coverage of the late-2026-11 language features: `for try x in it` (hover on `try` and on the loop
 variable, the `try` token, completion after `for try`), the hex byte literal `x"de ad"` (hover shows its type and
-length), a closure with an inferred error-union result handed to a `spawn`-shaped call, the warnings W010 (dead
-release) and W011 (dead defer) with their quick fixes, and the help text of S011, W009 and D030 in the message.
+length), a closure with an inferred error-union result handed to a `spawn`-shaped call, the warnings L0203 (dead
+release) and L0204 (dead defer) with their quick fixes, and the help text of S0007, X0102 and X0101 in the message.
 
     uv run python -m unittest tests.lsp.test_new_features
 """
@@ -57,7 +57,7 @@ const MAGIC = x"de ad be ef"
 pub fn main() void {}
 """
 
-# The one warning-free tree the W010/W011 tests edit.
+# The one warning-free tree the L0203/L0204 tests edit.
 LINEAR = """\
 const Buf = linear struct {
     n: u32,
@@ -161,33 +161,33 @@ class DeadReleaseTest(Shared, unittest.TestCase):
         self.assertEqual(len(acts), 1, [a["title"] for a in self.actions(d)])
         return apply_edits(LINEAR, acts[0]["edit"]["changes"][self.doc.uri])
 
-    def test_w010_is_a_warning_with_help(self):
-        d = self.diag("W010")
+    def test_l0203_is_a_warning_with_help(self):
+        d = self.diag("L0203")
         self.assertEqual(d["severity"], 2)
         self.assertIn("delete this call", d["message"])
 
-    def test_w011_is_a_warning_with_help(self):
-        d = self.diag("W011")
+    def test_l0204_is_a_warning_with_help(self):
+        d = self.diag("L0204")
         self.assertEqual(d["severity"], 2)
         self.assertIn("delete the `defer`", d["message"])
 
     def test_delete_this_release(self):
-        text = self.fixed(self.diag("W010"), "Delete this release")
+        text = self.fixed(self.diag("L0203"), "Delete this release")
         self.assertIn("    defer b.deinit()\n    1\n}", text)
         self.assertEqual(text.count("b.deinit()"), 2)
 
     def test_remove_the_defer(self):
-        text = self.fixed(self.diag("W011"), "Remove the defer")
+        text = self.fixed(self.diag("L0204"), "Remove the defer")
         self.assertIn("fn dead_defer() Buf {\n    let b = make()\n    b\n}", text)
 
     def test_the_fixed_text_is_clean(self):
-        text = self.fixed(self.diag("W010"), "Delete this release")
+        text = self.fixed(self.diag("L0203"), "Delete this release")
         text = text.replace("    defer b.deinit()\n    b\n", "    b\n")
         doc = Doc(self.client, "new_features_dead2.charmi", text)
         self.assertEqual([d["code"] for d in doc.diagnostics], [])
 
 
-# T076: a `defer` that would drop a call's `E!T`, in the call form and inside a block.
+# L0206: a `defer` that would drop a call's `E!T`, in the call form and inside a block.
 DROPS = """\
 const CloseError = enum { Io }
 
@@ -218,7 +218,7 @@ class DeferDropsErrorTest(Shared, unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.client = cls.start()
-        cls.doc = Doc(cls.client, "new_features_t076.charmi", DROPS)
+        cls.doc = Doc(cls.client, "new_features_l0206.charmi", DROPS)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -235,30 +235,30 @@ class DeferDropsErrorTest(Shared, unittest.TestCase):
         self.assertEqual(len(acts), 1)
         return apply_edits(DROPS, acts[0]["edit"]["changes"][self.doc.uri])
 
-    def t076(self) -> list:
-        return [d for d in self.doc.diagnostics if d.get("code") == "T076"]
+    def l0206(self) -> list:
+        return [d for d in self.doc.diagnostics if d.get("code") == "L0206"]
 
     def test_errdefer_offered_only_when_the_success_path_has_the_question_mark(self):
-        call, block, handled = self.t076()
+        call, block, handled = self.l0206()
         errdefer = "Use `errdefer` (the success path already runs `?`)"
         self.assertNotIn(errdefer, self.titles(call))
         self.assertNotIn(errdefer, self.titles(block))
         self.assertIn("    errdefer close(3)\n    close(3)?\n", self.fixed(handled, errdefer))
 
-    def test_t076_is_an_error_at_each_call_with_help(self):
-        found = self.t076()
+    def test_l0206_is_an_error_at_each_call_with_help(self):
+        found = self.l0206()
         self.assertEqual(len(found), 3, self.doc.diagnostics)
         self.assertEqual({d["severity"] for d in found}, {1})
         self.assertIn("errdefer close(1)", found[0]["message"])
 
     def test_drop_on_purpose_fixes_are_clean(self):
-        call, block, handled = self.t076()
+        call, block, handled = self.l0206()
         self.assertIn("defer _ = close(1)", self.fixed(call))
         self.assertIn("defer { _ = close(2) }", self.fixed(block))
         self.assertIn("defer _ = close(3)", self.fixed(handled))
         text = DROPS.replace("defer close(1)", "defer _ = close(1)").replace("{ close(2) }", "{ _ = close(2) }")
         text = text.replace("defer close(3)", "errdefer close(3)")
-        doc = Doc(self.client, "new_features_t076_fixed.charmi", text)
+        doc = Doc(self.client, "new_features_l0206_fixed.charmi", text)
         self.assertEqual([d["code"] for d in doc.diagnostics], [])
 
 
@@ -271,9 +271,9 @@ class HelpTextTest(Shared, unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.client.shutdown_and_exit()
 
-    def test_s011_help_in_the_message(self):
-        doc = Doc(self.client, "new_features_s011.charmi", 'const X = x"zz"\npub fn main() void {}\n')
-        d = [d for d in doc.diagnostics if d.get("code") == "S011"]
+    def test_s0007_help_in_the_message(self):
+        doc = Doc(self.client, "new_features_s0007.charmi", 'const X = x"zz"\npub fn main() void {}\n')
+        d = [d for d in doc.diagnostics if d.get("code") == "S0007"]
         self.assertEqual(len(d), 1, doc.diagnostics)
         self.assertIn("help:", d[0]["message"])
 

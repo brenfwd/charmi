@@ -122,7 +122,7 @@ class ClosureInferenceLspTest(unittest.TestCase):
 
     def test_only_the_unfinished_call_is_reported(self):
         # `mem.swap()` is the call being typed (signature help before its first argument)
-        self.assertEqual([d["code"] for d in self.diags], ["T002"])
+        self.assertEqual([d["code"] for d in self.diags], ["T0101"])
 
     def test_hover_on_untyped_closure_parameter(self):
         self.assertIn("n: u32", self.hover("fn (n, lim)", len("fn (")))

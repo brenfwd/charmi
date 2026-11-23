@@ -1,5 +1,5 @@
 """The language server and std.meta.text (phase 11p, decisions D-1751, D-1752): a constant built by `text.fmt` hovers
-with its evaluated string, a call of `text.concat` hovers with the intrinsic's signature, and a bad `text.fmt` is a C012
+with its evaluated string, a call of `text.concat` hovers with the intrinsic's signature, and a bad `text.fmt` is a C0101
 diagnostic at the call."""
 
 from __future__ import annotations
@@ -48,8 +48,8 @@ class MetaTextTest(unittest.TestCase):
         line, ch = find(PROGRAM, needle, 0, delta)
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
-    def test_the_bad_fmt_is_c012(self):
-        self.assertEqual([d["code"] for d in self.diags], ["C012"])
+    def test_the_bad_fmt_is_c0101(self):
+        self.assertEqual([d["code"] for d in self.diags], ["C0101"])
         self.assertIn("the format has 2 placeholders `{}` but 1 value was given", self.diags[0]["message"])
         self.assertEqual(self.diags[0]["range"]["start"]["line"], 8)
 

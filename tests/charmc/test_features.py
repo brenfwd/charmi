@@ -83,14 +83,14 @@ class SelectionTests(FeatureTest):
         pkg = self.app()
         r = self.charmi("check", "--features", "tsl", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D015]: package `app` has no feature `tsl`\n", r.stderr)
+        self.assertIn("error[K0002]: package `app` has no feature `tsl`\n", r.stderr)
         self.assertIn("= help: did you mean `tls`?  features are: fast, tls\n", r.stderr)
 
     def test_unknown_feature_in_code(self) -> None:
         pkg = self.app(main=APP_MAIN.replace('build.feature("tls")', 'build.feature("tsl")'))
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr, "error[D015]: package `app` has no feature `tsl`\n"
+        self.assertEqual(r.stderr, "error[K0002]: package `app` has no feature `tsl`\n"
                                    " --> src/main.charmi:6:31\n"
                                    "  |\n"
                                    '6 |     comptime if build.feature("tsl") { out.print("tls\\n")? }\n'
@@ -122,22 +122,22 @@ class ManifestTests(FeatureTest):
 
     def test_unknown_feature_in_a_list(self) -> None:
         err = self.check_err(APP_TOML + 'all = ["tls", "fsat"]\n')
-        self.assertIn("error[D015]: feature `all` turns on `fsat`, which `charmi.toml` does not declare\n", err)
+        self.assertIn("error[K0002]: feature `all` turns on `fsat`, which `charmi.toml` does not declare\n", err)
         self.assertIn("= help: did you mean `fast`?  features are: fast, tls, all\n", err)
 
     def test_cycle(self) -> None:
         err = self.check_err(APP_TOML + 'a = ["b"]\nb = ["a"]\n')
-        self.assertIn("error[D015]: feature `a` turns itself on through `b`\n", err)
+        self.assertIn("error[K0002]: feature `a` turns itself on through `b`\n", err)
         self.assertEqual(err.count("turns itself on"), 1)
 
     def test_dep_of_a_dependency_that_is_not_optional(self) -> None:
         self.write("util/charmi.toml", '[package]\nname = "util"\n')
         self.write("util/src/util.charmi", "pub fn one() u32 { 1 }\n")
         err = self.check_err(APP_TOML + 'net = ["dep:util"]\n\n[dependencies]\nutil = { path = "../util" }\n')
-        self.assertIn("error[D015]: feature `net` names `dep:util`, but `util` is not an optional dependency\n", err)
+        self.assertIn("error[K0002]: feature `net` names `dep:util`, but `util` is not an optional dependency\n", err)
         self.assertIn("= help: write `optional = true` in its entry", err)
         err = self.check_err(APP_TOML + 'net = ["dep:http"]\n')
-        self.assertIn("error[D015]: feature `net` names `dep:http`, but `charmi.toml` has no dependency `http`\n",
+        self.assertIn("error[K0002]: feature `net` names `dep:http`, but `charmi.toml` has no dependency `http`\n",
                       err)
 
     def test_optional_dependency_never_built(self) -> None:
@@ -146,17 +146,17 @@ class ManifestTests(FeatureTest):
         pkg = self.app(APP_TOML + '\n[dependencies]\nutil = { path = "../util", optional = true }\n')
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning[W004]: the optional dependency `util` is never built: no feature turns it on\n",
+        self.assertIn("warning[K0107]: the optional dependency `util` is never built: no feature turns it on\n",
                       r.stderr)
         self.assertIn('= help: add a feature under `[features]`, e.g. `util = ["dep:util"]`', r.stderr)
 
     def test_bad_values(self) -> None:
         err = self.check_err(APP_TOML + 'x = "tls"\n')
-        self.assertIn("error[D004]: `features.x` in `charmi.toml` must be a list of features and `dep:NAME` entries",
+        self.assertIn("error[K0001]: `features.x` in `charmi.toml` must be a list of features and `dep:NAME` entries",
                       err)
         self.write("util/charmi.toml", '[package]\nname = "util"\n')
         err = self.check_err(APP_TOML + '\n[dependencies]\nutil = { path = "../util", optional = "yes" }\n')
-        self.assertIn("error[D004]: `dependencies.util.optional` in `charmi.toml` must be `true` or `false`", err)
+        self.assertIn("error[K0001]: `dependencies.util.optional` in `charmi.toml` must be `true` or `false`", err)
 
 
 class DependencyTests(FeatureTest):
@@ -178,7 +178,7 @@ class DependencyTests(FeatureTest):
         main = self.main_using_util().replace('build.feature("tls")', 'build.feature("loud")')
         pkg = self.app(toml, main)
         r = self.charmi("check", cwd=pkg)
-        self.assertIn("error[D015]: package `app` has no feature `loud`\n", r.stderr)
+        self.assertIn("error[K0002]: package `app` has no feature `loud`\n", r.stderr)
 
     def test_default_features_of_a_dependency(self) -> None:
         self.util('["loud"]')
@@ -204,7 +204,7 @@ class DependencyTests(FeatureTest):
                        self.main_using_util())
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+        self.assertIn("error[K0002]: package `util` has no feature `lowd`\n", r.stderr)
         self.assertIn("= help: did you mean `loud`?  features are: loud\n", r.stderr)
 
     def test_requests_checked_when_off(self) -> None:
@@ -215,14 +215,14 @@ class DependencyTests(FeatureTest):
         pkg = self.app(toml)
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+        self.assertIn("error[K0002]: package `util` has no feature `lowd`\n", r.stderr)
 
     def test_bare_dependency_name_in_a_feature(self) -> None:
         self.util()
         pkg = self.app(APP_TOML.replace('tls = []', 'tls = ["util"]') +
                        '\n[dependencies]\nutil = { path = "../util", optional = true }\n')
         r = self.charmi("check", cwd=pkg)
-        self.assertIn("error[D015]: feature `tls` turns on `util`, which `charmi.toml` does not declare\n", r.stderr)
+        self.assertIn("error[K0002]: feature `tls` turns on `util`, which `charmi.toml` does not declare\n", r.stderr)
         self.assertIn('= help: `util` is a dependency: write `"dep:util"` to turn it on (it needs `optional = true`)\n',
                       r.stderr)
 
@@ -244,13 +244,13 @@ class DependencyTests(FeatureTest):
         return self.app(toml, main.replace("import std.build\n", "import std.build\nimport util\n"))
 
     def test_off_dependency_use_is_an_error(self) -> None:
-        """An import of an optional dependency that is off resolves; a use outside an untaken `comptime if` is D015."""
+        """An import of an optional dependency that is off resolves; a use outside an untaken `comptime if` is K0002."""
         main = APP_MAIN.replace('comptime if build.feature("tls") { out.print("tls\\n")? }',
                                 'out.print(util.word())?')
         pkg = self.optional_app(main)
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D015]: `util` is an optional dependency that is off in this build\n", r.stderr)
+        self.assertIn("error[K0002]: `util` is an optional dependency that is off in this build\n", r.stderr)
         self.assertIn("needs feature `tls`", r.stderr)
         self.assertIn('= help: build with `--features tls`, or keep this use under `comptime if build.feature("tls") { .. }`',
                       r.stderr)
@@ -273,7 +273,7 @@ class DependencyTests(FeatureTest):
         pkg = self.app(toml, main)
         r = self.charmi("check", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D015]: `util` is an optional dependency that is off in this build\n", r.stderr)
+        self.assertIn("error[K0002]: `util` is an optional dependency that is off in this build\n", r.stderr)
         r = self.charmi("check", "--features", "tls", cwd=pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -292,7 +292,7 @@ class DependencyTests(FeatureTest):
         self.assertEqual(self.run_ok(pkg), "fast\napp\n")
         r = self.charmi("check", "--features", "tls", cwd=pkg)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[T001]", r.stderr)
+        self.assertIn("error[T0001]", r.stderr)
 
     def test_package_feature_on_the_command_line(self) -> None:
         """`--features util/loud` builds the optional dependency `util` with `loud` (Cargo's `dep/feat`)."""
@@ -302,10 +302,10 @@ class DependencyTests(FeatureTest):
         self.assertEqual(self.run_ok(pkg, "--features", "util/loud"), "LOUDfast\napp\n")
         r = self.charmi("check", "--features", "nope/loud", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D015]: `--features nope/loud`: there is no package `nope` in this build\n", r.stderr)
+        self.assertIn("error[K0002]: `--features nope/loud`: there is no package `nope` in this build\n", r.stderr)
         self.assertIn("= help: the packages of this build are: app, util\n", r.stderr)
         r = self.charmi("check", "--features", "util/lowd", cwd=pkg)
-        self.assertIn("error[D015]: package `util` has no feature `lowd`\n", r.stderr)
+        self.assertIn("error[K0002]: package `util` has no feature `lowd`\n", r.stderr)
 
     def test_verbose_prints_the_selected_sets(self) -> None:
         self.util()

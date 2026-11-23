@@ -9,7 +9,7 @@
 * Spec95Tests: `charmc check` passes on spec 9.5's text verbatim except the
   one line D-257 keeps for Phase 10 (`buf.slice(0, n) ?? break`).
 * CodegenTests: the atomics lower to LLVM `load atomic`, `store atomic`,
-  `atomicrmw`, `cmpxchg` and `fence`; P007 names a thread's closure.
+  `atomicrmw`, `cmpxchg` and `fence`; P0202 names a thread's closure.
 * SeamTests: the futex system call appears only in std.sys's `futex_wait` /
   `futex_wake` (the D-356 seam for 6h).
 * RobustTests: tests/run/thread_robust.charmi (64 threads x 10,000
@@ -126,9 +126,9 @@ class FixerTests(unittest.TestCase):
             "}\n")
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[C011]", out)
+        self.assertIn("error[C0005]", out)
         self.assertIn("would outlive the lock", out)
-        self.assertNotIn("error[L008]", out)
+        self.assertNotIn("error[L0104]", out)
 
     def test_mutex_with_owned_result_ok(self):
         r = self.check(

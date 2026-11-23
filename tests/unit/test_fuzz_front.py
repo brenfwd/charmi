@@ -55,8 +55,8 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(front.ddmin(items, lambda xs: "7" in xs and "31" in xs), ["7", "31"])
 
     def test_signature_ignores_numbers_and_names(self):
-        a = front.Finding("check", "internal", "error[I001]: bad span 12..40 for `foo` in /tmp/a/b.charmi")
-        b = front.Finding("check", "internal", "error[I001]: bad span 3..9 for `bar` in /x/y.charmi")
+        a = front.Finding("check", "internal", "error[I0001]: bad span 12..40 for `foo` in /tmp/a/b.charmi")
+        b = front.Finding("check", "internal", "error[I0001]: bad span 3..9 for `bar` in /x/y.charmi")
         self.assertEqual(a.signature, b.signature)
 
 

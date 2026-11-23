@@ -1,4 +1,4 @@
-"""Protocol method skeletons (phase 11aa item 4): C011 quick fixes and declaration-header
+"""Protocol method skeletons (phase 11aa item 4): C0005 quick fixes and declaration-header
 generators for `format` (`Format`), `eq` (`HasEq`), `hash`+`eql` (`Hashable`), and `wire_decode` /
 `wire_encode` (`std.wire`), each with placeholder bodies (`placeholders: true`, never applied by
 `charmc fix`)."""
@@ -60,7 +60,7 @@ class SkeletonsTest(unittest.TestCase):
         diags = self.c.open(uri_for(f"code_actions_skeletons_after_{self.n}.charmi"), text)
         return [d.get("code") for d in diags if d.get("severity") == 1]
 
-    def test_c011_format_skeleton_with_import(self):
+    def test_c0005_format_skeleton_with_import(self):
         src = (
             "import std.str\n\n"
             "const Box = struct { x: u32 }\n\n"
@@ -80,7 +80,7 @@ class SkeletonsTest(unittest.TestCase):
         self.assertIn("pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void { w.write_all(\"\") }", after)
         self.assertEqual(self.compile_check(after), [])
 
-    def test_c011_eq_and_hash_skeletons(self):
+    def test_c0005_eq_and_hash_skeletons(self):
         src = (
             "import std.collections.Map\n"
             "import std.heap\n"
@@ -111,7 +111,7 @@ class SkeletonsTest(unittest.TestCase):
         self.assertIn("pub fn eql(self: &Self, other: &Self) bool { false }", after_all)
         self.assertEqual(self.compile_check(after_all), [])
 
-    def test_c011_wire_skeleton_on_payload_enum(self):
+    def test_c0005_wire_skeleton_on_payload_enum(self):
         src = (
             "import std.wire\n\n"
             "const Msg = enum {\n    Ping,\n    Data(u32),\n}\n\n"

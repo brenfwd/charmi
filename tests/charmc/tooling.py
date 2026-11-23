@@ -92,7 +92,7 @@ def audit_suite(cmd: list[str]) -> list[str]:
             what = f"audit {name} {golden}"
             if got.status != want_exit:
                 fails.append(f"{what}: exit {got.status}, want {want_exit}\n{got.stderr}")
-            elif "I001" in got.stderr:
+            elif "I0001" in got.stderr:
                 fails.append(f"{what}: {got.stderr}")
             elif text != read_text(os.path.join(d, golden)):
                 fails.append(f"{what}: output differs from the golden")

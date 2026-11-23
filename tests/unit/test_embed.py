@@ -118,7 +118,7 @@ class FileSystemTests(EmbedCase):
         proc = subprocess.run([*compiler.command(), "check", "--error-format=short", "src/missing.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("src/c/n.charmi:1:27: error[C004]: cannot embed `src/d/y.txt`: no such file", proc.stderr)
+        self.assertIn("src/c/n.charmi:1:27: error[C0201]: cannot embed `src/d/y.txt`: no such file", proc.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -190,8 +190,8 @@ class DepfileTests(EmbedCase):
     def test_check_target_is_the_entry_file(self):
         self.package()
         proc = self.run_cli(["check", "--stdlib=std", "--emit-deps=deps/check.d", "src/main.charmi"])
-        self.assertNotEqual(proc.returncode, 0)  # deps/ does not exist: D002
-        self.assertIn("D002", proc.stderr)
+        self.assertNotEqual(proc.returncode, 0)  # deps/ does not exist: F0201
+        self.assertIn("F0201", proc.stderr)
         os.makedirs(self.path("deps"))
         proc = self.run_cli(["check", "--stdlib=std", "--emit-deps=deps/check.d", "src/main.charmi"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -235,7 +235,7 @@ class DepfileTests(EmbedCase):
 
     def test_tab_colon_and_newline_paths(self):
         # Review 4d #12 (D-169): a tab and a colon are escaped; a newline has
-        # no Make spelling, so the depfile is refused (D002), never wrong.
+        # no Make spelling, so the depfile is refused (F0201), never wrong.
         self.write("a:b.txt", "1")
         self.write("tab\tx.txt", "22")
         self.write("main.charmi", """\
@@ -254,7 +254,7 @@ class DepfileTests(EmbedCase):
             """)
         proc = self.run_cli(["check", "--emit-deps=nl.d", "nl.charmi"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[D002]: cannot write the dependency file `nl.d`: the path `new\\nline.txt` contains a "
+        self.assertIn("error[F0201]: cannot write the dependency file `nl.d`: the path `new\\nline.txt` contains a "
                       "newline, which a Make rule cannot express", proc.stderr)
         self.assertFalse(os.path.exists(self.path("nl.d")))
         self.assertNotIn(".nl.d.tmp", " ".join(os.listdir(self.dir)))

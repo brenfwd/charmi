@@ -483,12 +483,12 @@ class DiagnosticsTest(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
-    def test_l001_with_range_and_related_information(self):
+    def test_l0001_with_range_and_related_information(self):
         uri = uri_for("leak.charmi")
         diags = self.c.open(uri, LEAK)
         self.assertEqual(len(diags), 1, diags)
         d = diags[0]
-        self.assertEqual(d["code"], "L001")
+        self.assertEqual(d["code"], "L0001")
         self.assertEqual(d["severity"], 1)
         self.assertEqual(d["source"], "charmc")
         self.assertIn("`t`", d["message"])
@@ -500,28 +500,28 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("created here", rel[0]["message"])
 
     def test_generic_precheck_and_instance_notes(self):
-        # Phase 4b (decisions D-148..D-150): C003, C010 and the instance
+        # Phase 4b (decisions D-148..D-150): L0006, T0304 and the instance
         # notes are published as `charmc check` reports them.
         text = "pub fn keep(comptime T: type, a: T, b: T) T { a }\npub fn main() i32 { 0 }\n"
         diags = self.c.open(uri_for("generic.charmi"), text)
-        self.assertEqual([d["code"] for d in diags], ["C003"], diags)
-        self.assertIn("`keep` fails the linear pre-check (L001)", diags[0]["message"])
+        self.assertEqual([d["code"] for d in diags], ["L0006"], diags)
+        self.assertIn("`keep` fails the linear pre-check (L0001)", diags[0]["message"])
         self.assertIn("pre-checked with `T` linear", [r["message"] for r in diags[0]["relatedInformation"]])
         text = (LEAK.replace("pub fn main() i32 {",
                              "fn dup(comptime T: type, x: T) (T, T) {\n    comptime assert_free(T)\n    (x, x)\n}\n"
                              "pub fn main() i32 {\n    let d = dup(Ticket, Ticket.new(1))"))
         diags = self.c.open(uri_for("generic2.charmi"), text)
-        self.assertEqual([d["code"] for d in diags], ["C010"], diags)
+        self.assertEqual([d["code"] for d in diags], ["T0304"], diags)
         self.assertIn("in the instance `dup(T = Ticket)`", diags[0]["message"])
         self.assertIn("required free by this `assert_free`", [r["message"] for r in diags[0]["relatedInformation"]])
 
     def test_syntax_and_name_errors(self):
         uri = uri_for("errors.charmi")
         diags = self.c.open(uri, "pub fn main() i32 {\n    let = 5\n    0\n}\n")
-        self.assertEqual([d["code"] for d in diags], ["S001"])
+        self.assertEqual([d["code"] for d in diags], ["S0001"])
         self.assertEqual(diags[0]["range"]["start"]["line"], 1)
-        diags = self.c.open(uri_for("n001.charmi"), "pub fn main() i32 {\n    nope +% 1\n}\n")
-        self.assertEqual([d["code"] for d in diags], ["N001"])
+        diags = self.c.open(uri_for("n0001.charmi"), "pub fn main() i32 {\n    nope +% 1\n}\n")
+        self.assertEqual([d["code"] for d in diags], ["N0001"])
         self.assertEqual(diags[0]["range"], {"start": {"line": 1, "character": 4},
                                              "end": {"line": 1, "character": 8}})
 
@@ -532,7 +532,7 @@ class DiagnosticsTest(unittest.TestCase):
                 "    0\n"
                 "}\n")
         diags = self.c.open(uri, text)
-        self.assertEqual([d["code"] for d in diags], ["N001"])
+        self.assertEqual([d["code"] for d in diags], ["N0001"])
         # `nope` starts after the emoji (2 UTF-16 code units, 1 code point).
         line, ch = find(text, "nope")
         self.assertEqual(ch, 25)
@@ -564,7 +564,7 @@ class DiagnosticsTest(unittest.TestCase):
                 c2.change(uri, v, [{"text": f"pub fn main() i32 {{ nope{v} }}\n"}])
             # the first publish already holds the last text (nope4): the earlier versions were coalesced
             diags = c2.diagnostics_for(uri)
-            self.assertEqual([d["code"] for d in diags], ["N001"])
+            self.assertEqual([d["code"] for d in diags], ["N0001"])
             self.assertIn("nope4", diags[0]["message"])
             c2.sync()
             stale = [n for n in c2.notifications if n.get("method") == "textDocument/publishDiagnostics"]
@@ -583,7 +583,7 @@ class DiagnosticsTest(unittest.TestCase):
             # With the 30 s debounce the publish below can only come from the save.
             c2.notify("textDocument/didSave", {"textDocument": {"uri": uri}})
             diags = c2.diagnostics_for(uri, 2, timeout=10)
-            self.assertEqual([d["code"] for d in diags], ["N001"])
+            self.assertEqual([d["code"] for d in diags], ["N0001"])
             # didSave with `text` (includeText clients) replaces the content.
             c2.notify("textDocument/didSave", {"textDocument": {"uri": uri},
                                                "text": "pub fn main() i32 { 1 }\n"})
@@ -592,7 +592,7 @@ class DiagnosticsTest(unittest.TestCase):
             c2.change(uri, 3, [{"text": "pub fn main() i32 { gone }\n"}])
             h = c2.request("textDocument/hover", c2.pos(uri, 0, 21))
             self.assertIsNone(h)
-            self.assertEqual([d["code"] for d in c2.diagnostics_for(uri, 3, timeout=10)], ["N001"])
+            self.assertEqual([d["code"] for d in c2.diagnostics_for(uri, 3, timeout=10)], ["N0001"])
             self.assertEqual(c2.shutdown_and_exit(), 0)
         finally:
             c2.close()
@@ -739,7 +739,7 @@ class TypingSimulationTest(unittest.TestCase):
 
 
 class CompilerFailureTest(unittest.TestCase):
-    """A failure inside a compiler stage is an I001 diagnostic; the
+    """A failure inside a compiler stage is an I0001 diagnostic; the
     server survives and the AST index still answers."""
 
     def test_injected_sema_crash(self):
@@ -748,12 +748,12 @@ class CompilerFailureTest(unittest.TestCase):
             c.initialize()
             uri = uri_for("crash.charmi")
             diags = c.open(uri, PROGRAM)
-            self.assertEqual([d["code"] for d in diags], ["I001"])
+            self.assertEqual([d["code"] for d in diags], ["I0001"])
             self.assertIn("internal compiler error in stage `sema`", diags[0]["message"])
             self.assertIn("fault injected", diags[0]["message"])
             log = c.wait_notification("window/logMessage",
                                       lambda p: p["type"] == 1 and "compiler failure" in p["message"])
-            # charmc has no Python traceback: the log carries the I001 text (D-1470).
+            # charmc has no Python traceback: the log carries the I0001 text (D-1470).
             self.assertIn("internal compiler error in stage `sema`", log["message"])
             self.assertIn("fault injected", log["message"])
             line, ch = find(PROGRAM, "add(p.x")
@@ -777,7 +777,7 @@ class CompilerFailureTest(unittest.TestCase):
             c.initialize()
             uri = uri_for("crash2.charmi")
             diags = c.open(uri, PROGRAM)
-            self.assertEqual([d["code"] for d in diags], ["I001"])
+            self.assertEqual([d["code"] for d in diags], ["I0001"])
             self.assertEqual(c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}), [])
             self.assertIsNone(c.request("textDocument/hover", c.pos(uri, 1, 7)))
             self.assertEqual(c.shutdown_and_exit(), 0)
@@ -836,7 +836,7 @@ class ReflectionFeatureTest(unittest.TestCase):
     """Phase 4c (decisions D-154..D-160) over JSON-RPC: hovers on reflection
     members, `@This()` and `@compile_error`, the types of an unrolled `comptime
     for` body, completion of reflection members and the new builtins, their
-    semantic tokens, C011's instance notes as related information, and an
+    semantic tokens, C0005's instance notes as related information, and an
     untaken `comptime if` branch (definition works, nothing crashes)."""
 
     @classmethod
@@ -855,13 +855,13 @@ class ReflectionFeatureTest(unittest.TestCase):
         line, ch = find(REFLECT, needle, 0, delta)
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
-    def test_c011_with_instance_note_as_related_information(self):
-        # The untaken branch's unknown name is N001 (phase 4i, D-208).
-        self.assertEqual(sorted(d["code"] for d in self.diags), ["C011", "N001"])
-        n001 = [d for d in self.diags if d["code"] == "N001"][0]
+    def test_c0005_with_instance_note_as_related_information(self):
+        # The untaken branch's unknown name is N0001 (phase 4i, D-208).
+        self.assertEqual(sorted(d["code"] for d in self.diags), ["C0005", "N0001"])
+        n0001 = [d for d in self.diags if d["code"] == "N0001"][0]
         mline, mch = find(REFLECT, "missing_name")
-        self.assertEqual(n001["range"]["start"], {"line": mline, "character": mch})
-        d = [d for d in self.diags if d["code"] == "C011"][0]
+        self.assertEqual(n0001["range"]["start"], {"line": mline, "character": mch})
+        d = [d for d in self.diags if d["code"] == "C0005"][0]
         self.assertTrue(d["message"].startswith("too big"))
         line, ch = find(REFLECT, "guard(u32)")
         starts = [r["location"]["range"]["start"] for r in d["relatedInformation"]]
@@ -884,7 +884,7 @@ class ReflectionFeatureTest(unittest.TestCase):
         self.assertIn("TypeKind.Struct", h)
         h = self.hover("@compile_error(\"too", 3)
         self.assertIn("@compile_error(\"too big\")", h)
-        self.assertIn("evaluated here: error C011", h)
+        self.assertIn("evaluated here: error C0005", h)
         h = self.hover("@compile_error(\"no", 3)
         self.assertIn("not evaluated here", h)
 
@@ -908,7 +908,7 @@ class ReflectionFeatureTest(unittest.TestCase):
         # Phase 4i (decisions D-208): sema resolves the names of an untaken
         # branch (`HProgram.untaken_uses`), so definition, references,
         # highlight and rename include them; hover says it is not
-        # type-checked; an unknown name has no hover (and is N001).
+        # type-checked; an unknown name has no hover (and is N0001).
         line, ch = find(REFLECT, "helper\n")
         d = self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
         dl, dch = find(REFLECT, "helper: u32")
@@ -1046,7 +1046,7 @@ pub fn main() i32 {
 
 
 class EmbedFeatureTest(unittest.TestCase):
-    """Phase 4d (decisions D-167) over JSON-RPC: C004 at the literal, the
+    """Phase 4d (decisions D-167) over JSON-RPC: C0201 at the literal, the
     hover on `@embed_file(..)` (its type `&[N]u8` and the file), go to
     definition on the path literal (the embedded file), completion after
     `@`."""
@@ -1075,9 +1075,9 @@ class EmbedFeatureTest(unittest.TestCase):
         line, ch = find(EMBED, needle, 0, delta)
         return self.c.pos(self.uri, line, ch)
 
-    def test_c004_at_the_literal(self):
+    def test_c0201_at_the_literal(self):
         self.assertEqual([(d["code"], d["range"]["start"]) for d in self.diags],
-                         [("C004", {"line": 5, "character": 30})])
+                         [("C0201", {"line": 5, "character": 30})])
         self.assertIn("cannot embed `", self.diags[0]["message"])
 
     def test_hover_shows_the_type_and_the_file(self):
@@ -1203,7 +1203,7 @@ pub fn main() i32 { 0 }
 
 
 class QuoteFeatureTest(unittest.TestCase):
-    """Phase 4e (decisions D-172) over JSON-RPC: M004 found when the quote is
+    """Phase 4e (decisions D-172) over JSON-RPC: M0004 found when the quote is
     checked and when it is evaluated are published with ranges inside the
     quote; a splice name is a reference of its binding."""
 
@@ -1219,11 +1219,11 @@ class QuoteFeatureTest(unittest.TestCase):
         code = cls.c.shutdown_and_exit()
         assert code == 0, code
 
-    def test_m004_ranges_are_inside_the_quote(self):
+    def test_m0004_ranges_are_inside_the_quote(self):
         got = sorted([(d["range"]["start"]["line"], d["code"], d["range"]["start"], d["range"]["end"])
                       for d in self.diags])
-        self.assertEqual(got, [(2, "M004", {"line": 2, "character": 17}, {"line": 2, "character": 19}),
-                               (6, "M004", {"line": 6, "character": 12}, {"line": 6, "character": 14})])
+        self.assertEqual(got, [(2, "M0004", {"line": 2, "character": 17}, {"line": 2, "character": 19}),
+                               (6, "M0004", {"line": 6, "character": 12}, {"line": 6, "character": 14})])
         msgs = " ".join(d["message"] for d in self.diags)
         self.assertIn("cannot splice `$n`", msgs)
         self.assertIn("different lengths", msgs)
@@ -1343,7 +1343,7 @@ fn pick(m: Msg) i32 {
 # interface, a constrained parameter and a member called in a constrained
 # body; definition from `w.write`, `W.BUFFERED`, `Writer.write_all` and an
 # embedded `Reader`; completion after `w.` / `W.` / `Writer.`; document
-# symbols (`SymbolKind.Interface`); the `interface` semantic token; C005's
+# symbols (`SymbolKind.Interface`); the `interface` semantic token; T0301's
 # notes and labels.
 
 
@@ -1520,13 +1520,13 @@ class InterfaceFeatureTest(unittest.TestCase):
 
 
 class InterfaceDiagnosticsTest(unittest.TestCase):
-    def test_c005_notes_and_related_information(self):
+    def test_t0301_notes_and_related_information(self):
         c = LspClient()
         try:
             c.initialize()
             uri = uri_for("bad.charmi")
             diags = c.open(uri, IFACE_BAD)
-            self.assertEqual([d["code"] for d in diags], ["C005"])
+            self.assertEqual([d["code"] for d in diags], ["T0301"])
             d = diags[0]
             self.assertIn("`Console` does not satisfy the interface `Writer`", d["message"])
             self.assertIn("missing method `fn flush(self: &mut Self) void`", d["message"])
@@ -1597,7 +1597,7 @@ pub fn main() i32 {
 class DynViewFeatureTest(unittest.TestCase):
     """Phase 4h (decisions D-204): hover on a conversion and on a call
     through a view, definition of a member called through one, completion
-    of what a view can use, `dyn` as a keyword, a published C007."""
+    of what a view can use, `dyn` as a keyword, a published T0303."""
 
     @classmethod
     def setUpClass(cls):
@@ -1663,13 +1663,13 @@ class DynViewFeatureTest(unittest.TestCase):
 
 
 class DynViewDiagnosticsTest(unittest.TestCase):
-    def test_c007_is_published(self):
+    def test_t0303_is_published(self):
         c = LspClient()
         try:
             c.initialize()
             uri = uri_for("bad_view.charmi")
             diags = c.open(uri, DYN_BAD)
-            self.assertEqual([d["code"] for d in diags], ["C007"])
+            self.assertEqual([d["code"] for d in diags], ["T0303"])
             d = diags[0]
             self.assertIn("`grow` takes `self: &mut Self`, so it cannot be called through `dyn &Shape`", d["message"])
             self.assertEqual(d["range"]["start"]["line"], find(DYN_BAD, "grow()")[0])
@@ -2178,7 +2178,7 @@ pub fn main() void {}
 class LinearDynFeatureTest(unittest.TestCase):
     """Phase 5c (decisions D-235..D-239): hover on a conversion and on a
     consuming call, completion of a `linear dyn`'s members, std.io's docs
-    and definitions, a published C007 and L001."""
+    and definitions, a published T0303 and L0001."""
 
     @classmethod
     def setUpClass(cls):
@@ -2229,23 +2229,23 @@ class LinearDynFeatureTest(unittest.TestCase):
 
 
 class LinearDynDiagnosticsTest(unittest.TestCase):
-    def test_c007_and_l001_are_published(self):
+    def test_t0303_and_l0001_are_published(self):
         c = LspClient()
         try:
             c.initialize()
             uri = uri_for("bad_ldyn.charmi")
             diags = c.open(uri, LINEAR_DYN_BAD)
-            self.assertEqual([d["code"] for d in diags], ["C007"])
+            self.assertEqual([d["code"] for d in diags], ["T0303"])
             self.assertIn("could never be consumed", diags[0]["message"])
             uri2 = uri_for("bad_ldyn2.charmi")
             diags2 = c.open(uri2, LINEAR_DYN_BAD.replace("fn f(x: linear dyn Show) void {}\n", ""))
-            self.assertEqual([d["code"] for d in diags2], ["L001"])
+            self.assertEqual([d["code"] for d in diags2], ["L0001"])
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
 
 
 # Phase 5e (decisions D-249, D-252, D-293): hover on `@type_of(e)` and a
-# `fmt(..)` call (variadic since phase 5.1c); fmt's C011 is published at the call with the
+# `fmt(..)` call (variadic since phase 5.1c); fmt's C0005 is published at the call with the
 # expansion label as related information.
 STR_PROGRAM = """\
 import std.str.fmt
@@ -2308,7 +2308,7 @@ class StrFmtFeatureTest(unittest.TestCase):
         try:
             c.initialize()
             diags = c.open(uri_for("strfmt_bad.charmi"), STR_BAD)
-            self.assertEqual([d["code"] for d in diags], ["C011"])
+            self.assertEqual([d["code"] for d in diags], ["C0005"])
             d = diags[0]
             self.assertEqual(d["range"]["start"], {"line": 3, "character": 12})
             self.assertIn("fmt: placeholder 1 (column 1) with an argument of type `f64`", d["message"])
@@ -2341,7 +2341,7 @@ pub fn main() void {
         try:
             c.initialize()
             diags = c.open(uri_for("lib_error_at_user.charmi"), src)
-            self.assertEqual([d["code"] for d in diags], ["C011", "C011"])
+            self.assertEqual([d["code"] for d in diags], ["C0005", "C0005"])
             field, call = sorted(diags, key=lambda d: d["range"]["start"]["line"])
             self.assertEqual(field["range"]["start"]["line"], 7)
             self.assertIn("an enum with payloads", field["message"])
@@ -2772,7 +2772,7 @@ pub fn main() i32 { 0 }
 
 class JsonFeatureTest(unittest.TestCase):
     """Phase 6g (decisions D-376..D-381): hover on `json.encode` and
-    `JsonRef.get` shows their `///` docs, the C011 of a type with a pointer
+    `JsonRef.get` shows their `///` docs, the C0005 of a type with a pointer
     field names the field path in its related information, completion after
     `import std.json.` and `json.`, and opening each std/json file publishes
     nothing."""
@@ -2804,8 +2804,8 @@ class JsonFeatureTest(unittest.TestCase):
             self.c.change(self.uri, version + 1, [{"text": JSON_PROGRAM}])
             self.c.diagnostics_for(self.uri, version + 1)
 
-    def test_c011_names_the_field_path(self):
-        self.assertEqual([d["code"] for d in self.diags], ["C011"])
+    def test_c0005_names_the_field_path(self):
+        self.assertEqual([d["code"] for d in self.diags], ["C0005"])
         d = self.diags[0]
         self.assertIn("Job.next", d["message"])
         msgs = [r["message"] for r in d["relatedInformation"]]

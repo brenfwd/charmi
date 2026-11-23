@@ -26,15 +26,15 @@ item (docs/backlog.md "Language ergonomics") each maps to.
 
 | Rank | Item (backlog) | charmc evidence | Fresh code still hits it? | Cost |
 |---|---|---|---|---|
-| 1 | **`defer` for linear values** (#1, unchanged: highest) | 3,539 bare release lines, 1,667 `errdefer`; 265 functions release the same value on 2+ exits (16 on 5+); CONVENTIONS.md prescribes splitting functions to dodge early-return releases | yes (probe p3: `defer { xs.deinit() }` is L010) | low-medium |
+| 1 | **`defer` for linear values** (#1, unchanged: highest) | 3,539 bare release lines, 1,667 `errdefer`; 265 functions release the same value on 2+ exits (16 on 5+); CONVENTIONS.md prescribes splitting functions to dodge early-return releases | yes (probe p3: `defer { xs.deinit() }` is L0201) | low-medium |
 | 2 | **Pattern tests: `let PAT = e else`, `if`/`while` with a pattern** (#3, up from 3) | 1,518 `None => {}`, 641 `_ => {}`, 320 `Ok(_) => {}`; 897 `_ => return` / `None => return` arms (let-else shapes); 778 `=> match` nestings | yes | low |
 | 3 | **Error lifting on `?`** (#2) | 2,713 `oom(..)` calls; 43 hand-written adapter fns (`oom`, `oomv`, `oomz`, `oom2`, `al(T, ..)` ...) because `Abort` cannot absorb `AllocError` | yes (one shared adapter + `.map_err(oom)?` is today's best; idioms.md) | low |
 | 4 | **NEW `?` on an Option in an `E!T` function** (#9): lifts `None` into a variant marked `@from(None)` | 1,773 `?? return Err(Abort.Internal)` (also `LOWER_ERROR`, `PErr.Internal`) on lookups that cannot fail | partly (an `Abort!&T` accessor per arena moves the fallback into one place; plain `List.get` and `try_from` sites remain) | low |
-| 5 | **Equality: `==` on payload-free enums, `?T`, slices** (#4) **+ NEW string-literal patterns** (#11) | 1,036 `mem.eql(u8, ..)`, 720 of them against a literal; 45 if-chains of 4+ literal compares (299 lines); 251 integer tag constants standing in for enums; `kind_is(a, b) { (a as u8) == (b as u8) }` helpers | yes (probe p2: all four are T007 / T015 "not supported yet") | low-medium |
-| 6 | **NEW write access to `pub` fields of a linear struct from other modules** (#13; the porting-friction item on D-086) | 125 accessor methods `fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }`; about 2,300 calls (`ck.ds()` 1,170, `ck.hir()` 428, `ck.ts()` 253); the accessors borrow *all* of `self`, which defeats disjoint field borrows | yes (probe m1: T005 / T006) | low |
+| 5 | **Equality: `==` on payload-free enums, `?T`, slices** (#4) **+ NEW string-literal patterns** (#11) | 1,036 `mem.eql(u8, ..)`, 720 of them against a literal; 45 if-chains of 4+ literal compares (299 lines); 251 integer tag constants standing in for enums; `kind_is(a, b) { (a as u8) == (b as u8) }` helpers | yes (probe p2: all four are T0006 / I0002 "not supported yet") | low-medium |
+| 6 | **NEW write access to `pub` fields of a linear struct from other modules** (#13; the porting-friction item on D-086) | 125 accessor methods `fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }`; about 2,300 calls (`ck.ds()` 1,170, `ck.hir()` 428, `ck.ts()` 253); the accessors borrow *all* of `self`, which defeats disjoint field borrows | yes (probe m1: T0601 / T0602) | low |
 | 7 | **NEW typed ids and arenas** (#12, on top of the `distinct` types slice) | 590 `.get(id as usize)` + 143 `.get_mut(id as usize)`; 278 `u32.try_from(xs.len())` to mint an id; 1,439 `NONE` sentinels (567 `== NONE` tests) where `?Id` would do; D-660 "Charmi has no newtype" | yes | medium (rides on `distinct`) |
 | 8 | **NEW `e is PAT` boolean test** (#10) | 334 `match e { P => true, _ => false }` plus small `is_x` helper fns | yes | low (shares #3's pattern machinery) |
-| 9 | **`@noescape` parameters** (#6a, up) | CONVENTIONS.md forbids any slice or reference in a struct a `&mut` method receives, so text is `Text { start, len }` ids into a pool (1,873 uses) and argv is `Arg { i, from, to }` | yes (probe p4b: B002 / L008 on a temporary passed to `lx.bump(tmp.as_slice())`) | medium |
+| 9 | **`@noescape` parameters** (#6a, up) | CONVENTIONS.md forbids any slice or reference in a struct a `&mut` method receives, so text is `Text { start, len }` ids into a pool (1,873 uses) and argv is `Arg { i, from, to }` | yes (probe p4b: B0002 / L0104 on a temporary passed to `lx.bump(tmp.as_slice())`) | medium |
 | 10 | **`Ok()` for `E!void`** (#8a, up) | 2,015 `Ok({})` | yes | trivial |
 
 Next in line: composite map keys (std #9; 87 `(a << 32) | b` packed keys), `&[]` inferred from the parameter (#14;
@@ -58,12 +58,12 @@ context reference (p5: `fmt("expected `{}`", ts.show(exp)).append_to(&mut s)`); 
 `.enumerate()`; `for i in 0..s.len { s[i] }` on a slice (p13); `i += 1` under a `< len()` loop condition (p9);
 comptime reflection over `E.variants` with `@tag_of` (p11); `std.mem.compare`, `std.str.fmt_u64`, `std.str.fmt_int`.
 
-Does not exist (probes): `defer` naming a linear value (L010, p3; `defer x.deinit()` is S001); `==` on enums, `?T`,
-`[]u8` vs a literal (T007, p2); string-literal patterns (T015 "not supported yet", p2); `?` on `?T` in an `E!T`
-function (T001, p6); writes to a linear struct's `pub` fields from another module (T005 / T006, m1); `&[]` typed from
-the parameter (T018, p3); a tuple or struct as a `Map` key (C011, p7); `List` indexing (`xs[i]` is T007) and a
-`< xs.len()` fact reaching `xs.as_slice()[i]` (P005, p12); a variant constructor as a function value
-(`.map_err(CE.Proto)` is T002, p14); explicit discriminants `enum(u8) { A = 1 }` (S001, p14).
+Does not exist (probes): `defer` naming a linear value (L0201, p3; `defer x.deinit()` is S0001); `==` on enums, `?T`,
+`[]u8` vs a literal (T0006, p2); string-literal patterns (I0002 "not supported yet", p2); `?` on `?T` in an `E!T`
+function (T0001, p6); writes to a linear struct's `pub` fields from another module (T0601 / T0602, m1); `&[]` typed from
+the parameter (T0002, p3); a tuple or struct as a `Map` key (C0005, p7); `List` indexing (`xs[i]` is T0006) and a
+`< xs.len()` fact reaching `xs.as_slice()[i]` (P0001, p12); a variant constructor as a function value
+(`.map_err(CE.Proto)` is T0101, p14); explicit discriminants `enum(u8) { A = 1 }` (S0001, p14).
 
 Discoverability findings (std has it, charmc re-implemented it): `std.mem.compare` vs `less_bytes` (project.charmi:1610,
 resolve.charmi); `std.str.fmt_u64` / `fmt_int` vs about 30 hand-written decimal formatters (`put_u32`,
@@ -84,7 +84,7 @@ sema/aggregates.charmi:153 `check_array_lit` 8).  CONVENTIONS.md turns the worka
 returns early splits into an outer function that owns the value and an inner one that uses it."*
 
 Fresh code still hits it: the idiomatic form today is exactly what charmc does (errdefer + a release per non-error
-exit), and `defer { xs.deinit() }` is L010 (probe p3).
+exit), and `defer { xs.deinit() }` is L0201 (probe p3).
 
 ```
 // before: sema/generics.charmi:604-660 (excerpt) -- one scratch list, released on 5 exits
@@ -282,7 +282,7 @@ charmc adds a case the Minecraft study did not have: a **catch-all variant**.  `
 `Internal @from(AllocError, None)`.
 
 Proposal #9: `?` applied to a `?T` inside a function returning `E!U` is accepted when `E` has exactly one variant
-marked `@from(None)`; `None` becomes that variant.  Without the marker it stays T001 (D-071), so a plain error enum
+marked `@from(None)`; `None` becomes that variant.  Without the marker it stays T0001 (D-071), so a plain error enum
 does not silently gain a "missing" case.  `xs.get(i)?`, `u32.try_from(n)?` and `c.func(fid)?` then read like their
 success path.  How others spell it: Rust `.ok_or(E::Internal)?` (or anyhow's `.context(..)?`), Swift `guard let x =
 o else { throw .internal }`, Zig `o orelse return error.Internal` (today's Charmi spelling, minus 6 characters), F#
@@ -331,7 +331,7 @@ The TOML key chain, CLI flags, keyword and attribute names are not: real program
 Counts: 1,036 `mem.eql(u8, ..)` (std 54), 720 against a literal; 45 chains of 4+ literal comparisons (299 lines;
 parser.charmi:104 has 23, ct/eval.charmi:5687 17, reflect.charmi:1408 15, macros.charmi:3695 14); 251 integer tag
 constants (`const X: u32 = 3`), which is what code writes when an enum cannot be compared; 10 `(a as uN) == (b as uN)`
-casts.  Probe p2: `o == Op.Add`, `x == Some(3)` and `s == "fn"` are all T007, and `match s { "fn" => .. }` is T015
+casts.  Probe p2: `o == Op.Add`, `x == Some(3)` and `s == "fn"` are all T0006, and `match s { "fn" => .. }` is I0002
 "string literal patterns are not supported yet".
 
 Proposal #4 unchanged (payload-free enums, `?T` where `T` has `==`, slices of `==` element types with `mem.eql`
@@ -342,8 +342,8 @@ Cost: low-medium (pattern typing, lowering, the reflected-`match` in macros).  P
 
 ### 3.5 Field writes and accessors on linear structs (NEW #13; D-086)
 
-A linear struct's fields are read-only outside its module even when `pub` (D-086; probe m1: `s.count = 3` is T005,
-`s.names.push(1)` is T006).  Every shared state struct in charmc is linear (it owns `List`s), so every module that
+A linear struct's fields are read-only outside its module even when `pub` (D-086; probe m1: `s.count = 3` is T0601,
+`s.names.push(1)` is T0602).  Every shared state struct in charmc is linear (it owns `List`s), so every module that
 mutates state goes through accessors:
 
 ```
@@ -361,13 +361,13 @@ mutates state goes through accessors:
 ```
 
 The cost is not only 125 one-line functions and ~2,300 `ck.ds()` / `ck.hir()` / `ck.ts()` calls: an accessor borrows
-**all** of `self`, so `ck.ds().add(ck.ts.name())` is B001 where `ck.ds.add(ck.ts.name())` (two disjoint fields)
+**all** of `self`, so `ck.ds().add(ck.ts.name())` is B0001 where `ck.ds.add(ck.ts.name())` (two disjoint fields)
 compiles (probe p15).  The accessors thus manufacture the "partial self borrow" problem of #7.
 
 Proposal #13: let the defining module grant write access per field: `pub mut ds: Diagnostics` (Swift spells the
 opposite default `public private(set)`; Rust's `pub` fields are writable; Zig has no field privacy).  Keep D-086's
 default (read-only) so a type's invariants stay protected unless the author opts in; the linear invariant itself is
-not at stake (moving a linear field out of a struct still needs the module, L011).  Cost: low (visibility check).
+not at stake (moving a linear field out of a struct still needs the module, L0106).  Cost: low (visibility check).
 Priority: high for any multi-module program with shared state.
 
 ### 3.6 Typed ids and arenas (NEW #12; builds on the `distinct` slice)
@@ -401,7 +401,7 @@ Priority: medium-high (raise the `distinct` slice's priority; record ids as its 
 CONVENTIONS.md: *"A struct that a `&mut` method receives holds no slice or reference (the borrow checker would tie
 every argument to it): the command line is `Arg { i, from, to }` ids into argv, a diagnostic's code is `[4]u8`."*
 Probe p4b shows the reason in eight lines: a `Lexer { src: []u8, pos: usize }` with `fn bump(self: &mut Self, name:
-[]u8)` makes `lx.bump(tmp.as_slice())` borrow `tmp` for as long as `lx` lives (B002 on the next `tmp.push`, L008 on
+[]u8)` makes `lx.bump(tmp.as_slice())` borrow `tmp` for as long as `lx` lives (B0002 on the next `tmp.push`, L0104 on
 `tmp.deinit()`), although `bump` only reads `name.len`.  So charmc interns every string (`Text { start, len }`, 1,873
 uses, plus `ds.get_text(..)` to read one back) even where a slice of the source would do.
 
@@ -415,7 +415,7 @@ the data model of any program with a lexer/parser/state struct.  Rust needs life
 
 ### 3.9 Empty slice arguments (NEW #14; was the first porting-friction item)
 
-`&[]` is not typed from the parameter it is passed to (T018, probe p3), so charmc declares empty arrays and helpers:
+`&[]` is not typed from the parameter it is passed to (T0002, probe p3), so charmc declares empty arrays and helpers:
 
 ```
 // sema/methods.charmi:58-64 (44 copies of this pair across charmc; 159 `const X: [0]T = []`, 48 `[0..0]`)
@@ -434,7 +434,7 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
 
 ### 3.10 Library items found in charmc
 
-* **std #9 composite map keys.**  `Map((u32, u32), V)` is C011 "declare `fn hash(self: &Self) u64` and `fn eql`"
+* **std #9 composite map keys.**  `Map((u32, u32), V)` is C0005 "declare `fn hash(self: &Self) u64` and `fn eql`"
   (probe p7), advice that cannot be followed for a tuple, and the error points into std/collections.charmi.  charmc
   packs keys by hand 87 times (`(holder << 32) | place_ty`, borrow.charmi:905-919 `TypeMemos`, 77 `Map(u64, ..)`).
   std's `key_kind` already derives hashing for ints, bools, byte slices and arrays by reflection; extend it to tuples,
@@ -463,19 +463,19 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
 
 ### 3.11 Lower-ranked friction confirmed in charmc
 
-* **#6(b) flow facts through `List.len()`**: probe p12, `if i < xs.len() { return xs.as_slice()[i] }` is P005, and its
+* **#6(b) flow facts through `List.len()`**: probe p12, `if i < xs.len() { return xs.as_slice()[i] }` is P0001, and its
   note prints internal bounds (`the index lies in [0, 18446744073709551614]`, `the slice` as a name; diagnostic item).
-  402 `?? &0` / `?? 0` remain in charmc, e.g. `*(b.get(lo) ?? &0)` in scanners.  Also `xs[i]` on a `List` is T007
+  402 `?? &0` / `?? 0` remain in charmc, e.g. `*(b.get(lo) ?? &0)` in scanners.  Also `xs[i]` on a `List` is T0006
   (needs `.as_slice()`).  Rank unchanged (high in the Minecraft study; in charmc mostly hidden behind port-style
   loops).
 * **#7 partial self borrows**: 1,096 `let x = *(arena.get(id) ?? ..)` copy-outs and 126 extract-to-tuple matches,
   many there to end a borrow before a `&mut ck` call.  Copying plain records is cheap and clear, and #13 removes the
   worst source (whole-`self` accessors), so #7 stays medium.
-* **#15 small batch (NEW)**: (a) a variant constructor as a function value, `r.map_err(CE.Proto)?` (T002 today, probe
-  p14; Rust and Swift allow it, F# too); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (S001, p14), so wire
+* **#15 small batch (NEW)**: (a) a variant constructor as a function value, `r.map_err(CE.Proto)?` (T0101 today, probe
+  p14; Rust and Swift allow it, F# too); (b) explicit discriminants `enum(u8) { A = 1, B = 2 }` (S0001, p14), so wire
   and table codes become enums instead of the 251 integer constants (Rust, Zig, Swift all have it);
-  (c) `if c { "" } else { "s" }` without an expected type is T001 (`&[0]u8` vs `&[1]u8`; p5): branches of string
-  literals should unify to `[]u8`; (d) `List.init(alloc)` vs `String.new(alloc)` (N004 when guessed wrong): one
+  (c) `if c { "" } else { "s" }` without an expected type is T0001 (`&[0]u8` vs `&[1]u8`; p5): branches of string
+  literals should unify to `[]u8`; (d) `List.init(alloc)` vs `String.new(alloc)` (N0004 when guessed wrong): one
   constructor name across std containers.
 * **#5 comptime toolkit**: charmc is not derive-heavy (532 `comptime`), so no new evidence; rank unchanged.
 * **#8b, #8c**: no charmc evidence (12 closures in 200k lines).
@@ -488,7 +488,7 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
 * **`?? return` / `?? continue` / `?? break`** (2,799 / 610 uses): concise, explicit, Zig-like; #9 only shortens the one
   case where the alternative is always the same internal error.
 * **`errdefer` with disarm**: still the basis of #1.
-* **Explicit OOM**: charmc reports out of memory as I001 instead of crashing; #2/#9 keep that, only cheaper to write.
+* **Explicit OOM**: charmc reports out of memory as I0001 instead of crashing; #2/#9 keep that, only cheaper to write.
 * **No implicit drop, no panics**: no proposal here relaxes either.
 
 ## 5. Open questions (in addition to the Minecraft study's section 6)
@@ -564,20 +564,20 @@ in 3.1 splits the files at `fn` lines and counts `NAME.deinit()` per name).
 
 | Probe | Shows |
 |---|---|
-| p2 | `==` on an enum, on `?u32`, on `[]u8` vs a literal: T007; string-literal pattern: T015 |
-| p3 | `defer x.deinit()`: S001; `defer { xs.deinit() }`: L010; `takes(&[])`: T018 |
-| p4b | a struct holding `[]u8` + `fn bump(self: &mut Self, name: []u8)`: B002 / L008 on the argument's owner |
-| p5 | `fmt(".. {} ..", ts.show(exp), n, plural(n)).append_to(&mut s)` with a context-carrying `Format` type compiles; an unannotated `if n == 1 { "" } else { "s" }` is T001 |
-| p6 | `xs.get(i)?` in an `Abort!u32` function: T001 (D-071) |
-| p7 | `Map((u32, u32), bool)`: C011 with "declare fn hash" advice |
+| p2 | `==` on an enum, on `?u32`, on `[]u8` vs a literal: T0006; string-literal pattern: I0002 |
+| p3 | `defer x.deinit()`: S0001; `defer { xs.deinit() }`: L0201; `takes(&[])`: T0002 |
+| p4b | a struct holding `[]u8` + `fn bump(self: &mut Self, name: []u8)`: B0002 / L0104 on the argument's owner |
+| p5 | `fmt(".. {} ..", ts.show(exp), n, plural(n)).append_to(&mut s)` with a context-carrying `Format` type compiles; an unannotated `if n == 1 { "" } else { "s" }` is T0001 |
+| p6 | `xs.get(i)?` in an `Abort!u32` function: T0001 (D-071) |
+| p7 | `Map((u32, u32), bool)`: C0005 with "declare fn hash" advice |
 | p8 | a parser view struct with a `&mut List` field: compiles and runs |
-| p9 | `while i < xs.len() { .. i += 1 }`: accepted (no P001) |
+| p9 | `while i < xs.len() { .. i += 1 }`: accepted (no P0101) |
 | p11 | `tag_name(E, &e)` via `comptime for v in E.variants` + `@tag_of`: runs (exit 3) |
-| p12 | `if i < xs.len() { xs.as_slice()[i] }`: P005 |
+| p12 | `if i < xs.len() { xs.as_slice()[i] }`: P0001 |
 | p13 | `let w: []u8 = if ..` with string literals, and `for i in 0..s.len { s[i] }`: run (exit 4) |
-| p14 | `r.map_err(CE.Proto)`: T002; `enum(u8) { A = 1 }`: S001 |
-| p15 | `ck.ds().add(ck.ts.name())` through a `&mut self` accessor: B001; `ck.ds.add(ck.ts.name())`: compiles |
-| m1 | a linear struct's `pub` field written from another module: T005 / T006 (D-086) |
+| p14 | `r.map_err(CE.Proto)`: T0101; `enum(u8) { A = 1 }`: S0001 |
+| p15 | `ck.ds().add(ck.ts.name())` through a `&mut self` accessor: B0001; `ck.ds.add(ck.ts.name())`: compiles |
+| m1 | a linear struct's `pub` field written from another module: T0601 / T0602 (D-086) |
 
 ---
 
@@ -650,8 +650,8 @@ Between `11a` and `11v`, Phases 11 (`11b`..`11ab`) and 12 (`12a`..`12n`, LSP, bu
 2. **Allocator-less helper functions (`heap.page()`):** `11t` migrated ~870 sites where an allocator was in reach, leaving `731` `heap.page()` calls in functions without an allocator parameter (`docs/backlog.md` `#8e` / `D-1793`).
 3. **Integer constants in new code (`tag-const` `251 -> 797`, `+% 1` `1,967 -> 3,483`):** Phase 12 codegen/wire/ELF/Mach-O modules added protocol and binary encoding constants (genuine byte/opcode values rather than shadow tag enums) and wrapping counters (`N1`; no `+%=`).
 4. **Remaining language & std ergonomics (re-ranked in `docs/backlog.md`, corroborated by the 405-line `tests/run/ergo_log_query.charmi` review, `D-1815`):**
-   - Capturing closures in `sort_by` / `sort_by_key` (generic `comptime F: type` lacks an expected `fn` shape for `T064`, `D-1782`) and `closure-typed-params` (`11x` reviews).
-   - `Str` / `[]u8` ordering (`<` / `.cmp()`; `sa.name < sb.name` currently prints `T007: == does not compare structs`) and `map.get(&"lit")` requiring `let k: Str = "lit"` before `&k` (`&"lit"` hits `T001`).
+   - Capturing closures in `sort_by` / `sort_by_key` (generic `comptime F: type` lacks an expected `fn` shape for `T0003`, `D-1782`) and `closure-typed-params` (`11x` reviews).
+   - `Str` / `[]u8` ordering (`<` / `.cmp()`; `sa.name < sb.name` currently prints `T0006: == does not compare structs`) and `map.get(&"lit")` requiring `let k: Str = "lit"` before `&k` (`&"lit"` hits `T0001`).
    - `for x in list` direct iteration (currently requires `.as_slice()` / `.iter()`), `min(a.len, b.len)` loop-bound flow facts, `let .. else |other|` variant narrowing (`11e` reviews), per-field binding modes in `match &mut` (`11j` reviews), and `+%=` wrapping assignment.
-   - Manual `deinit(self: Self)` `L011` on `self.field.deinit()` (requires destructuring `self`, mitigated by `11aa`'s generated `deinit` / `std.meta.release_fields`).
+   - Manual `deinit(self: Self)` `L0106` on `self.field.deinit()` (requires destructuring `self`, mitigated by `11aa`'s generated `deinit` / `std.meta.release_fields`).
    - Remaining unmigrated sites in `charmc`, `std`, and `examples/minecraft`: `214` `internal`, `105` `oom(`, `132` `name-arm`, `15` `unlock` in `minecraft` (`with_lock`), and `2` `String.new` in `std`.

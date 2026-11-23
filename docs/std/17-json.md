@@ -19,7 +19,7 @@ doc.deinit()                                                       // after the 
   `len`, `at(i)`, `get(key)` (first match; duplicates are kept), `path(p)` (dot-separated keys and `[N]` indices:
   `root.path("a.b[0].c")`; `None` on a miss or a malformed path; keys are raw bytes, no escape for `.` or `[`),
   `items()`, `entries()`.  A `JsonRef` borrows its
-  `Document`: `doc.deinit()` while one is used later is `L008`.
+  `Document`: `doc.deinit()` while one is used later is `L0104`.
 * **Strict.** No comments, trailing commas, `NaN`, leading `+` or zeros, single quotes; valid UTF-8 only; lone
   surrogate escapes and a BOM are errors.  `ParseError` variants carry the byte offset (`offset()`,
   `line_col(text)`); `{}` prints `unexpected byte at byte 13`.  A `DecodeError` prints with `{}` too, and
@@ -32,7 +32,7 @@ doc.deinit()                                                       // after the 
   order that is not one JSON value is `WriteError.Misuse`, never a panic.  `json.write.stringify(&doc, &mut w)` writes
   a parsed document.
 * **Derived.** `json.encode(&x, &mut w)` (structs as objects of their public fields, `?T`, enums, `List`, `Map(String,
-  V)`, strings, numbers; a `to_json` method overrides; pointers and recursive types are `C011`, naming the field
+  V)`, strings, numbers; a `to_json` method overrides; pointers and recursive types are `C0005`, naming the field
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
@@ -40,7 +40,7 @@ doc.deinit()                                                       // after the 
   field: `@json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool` writes and reads the key
   `enforcesSecureChat` (the field's own name is then an unknown key); `@json.field(skip = true)` leaves the field out
   of the JSON, and decoding gives it `None` (a `?T` field) or `false` (a `bool`); a skipped field of any other type is
-  `C011` at the `decode`, naming the field and the fix (only when the type is decoded).  The shortest rename is
+  `C0005` at the `decode`, naming the field and the fix (only when the type is decoded).  The shortest rename is
   positional (`@json.field("enforcesSecureChat")`: the first field is `name`), and the path follows the import
   (`import std.json as js` gives `@js.field(..)`).  Encoding and decoding such a struct:
 

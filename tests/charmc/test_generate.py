@@ -199,7 +199,7 @@ class SandboxTests(GenerateTest):
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("../../data/other.txt")\n' + LET))
         self.write("app/data/other.txt", "secret")
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: generator read `", err)
+        self.assertIn("error[K0203]: generator `tables` failed: generator read `", err)
         self.assertIn("data/other.txt`, which is not in its inputs", err)
         self.assertIn("--> src/tools/tables.charmi:", err)
         self.assertNotIn("/work/app/", err)
@@ -208,7 +208,7 @@ class SandboxTests(GenerateTest):
     def test_a_read_outside_the_package(self) -> None:
         pkg = self.app(generator=GENERATOR.replace(LET, '        let other = @embed_file("/etc/passwd")\n' + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: the `@embed_file` path `/etc/passwd` is absolute", err)
+        self.assertIn("error[K0203]: generator `tables` failed: the `@embed_file` path `/etc/passwd` is absolute", err)
         self.assertIn("--> src/tools/tables.charmi:", err)
 
     def test_embed_dir_outside_the_inputs(self) -> None:
@@ -224,13 +224,13 @@ class SandboxTests(GenerateTest):
         self.write("app/secret/key.txt", "secret")
         pkg = self.app(generator=gen_src)
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: generator embedded the directory `secret`, but it may read only the files of its inputs", err)
+        self.assertIn("error[K0203]: generator `tables` failed: generator embedded the directory `secret`, but it may read only the files of its inputs", err)
 
     def test_the_step_limit(self) -> None:
         toml = TOML + "limit_steps = 2000000\n"
         pkg = self.app(toml, GENERATOR.replace(LET, "        var i: u64 = 0\n        while true { i = i +% 1 }\n" + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: compile-time evaluation exceeded its quota of ", err)
+        self.assertIn("error[K0203]: generator `tables` failed: compile-time evaluation exceeded its quota of ", err)
         self.assertIn("backward branches and calls", err)
 
     def test_step_limit_is_shared_and_set_eval_quota_blocked(self) -> None:
@@ -255,7 +255,7 @@ class SandboxTests(GenerateTest):
         )
         pkg = self.app(toml, gen_src)
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed:", err)
+        self.assertIn("error[K0203]: generator `tables` failed:", err)
         self.assertIn("exceeded its quota", err)
 
     def test_the_environment_is_empty(self) -> None:
@@ -270,7 +270,7 @@ class ErrorTests(GenerateTest):
     def test_a_generator_error(self) -> None:
         pkg = self.app(generator=GENERATOR.replace(LET, '        gen.fail("the table is empty")\n' + LET))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: the table is empty", err)
+        self.assertIn("error[K0203]: generator `tables` failed: the table is empty", err)
         self.assertIn("= help: fix the generator or its inputs", err)
 
     def test_read_typo_lists_declared_inputs(self) -> None:
@@ -282,7 +282,7 @@ class ErrorTests(GenerateTest):
     def test_no_output(self) -> None:
         pkg = self.app(generator="import std.build.gen\n\npub fn generate(comptime input: gen.GenInput) void {\n    comptime { }\n}\n")
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` wrote no output", err)
+        self.assertIn("error[K0203]: generator `tables` wrote no output", err)
         self.assertIn('= help: call `gen.write("tables.charmi", text)` in its `comptime { }` block (std.build.gen)', err)
 
     def test_an_output_name_is_a_file_name(self) -> None:
@@ -291,7 +291,7 @@ class ErrorTests(GenerateTest):
         self.assertIn("`../tables.charmi` is not a valid output name: an output is one file name, not a path", err)
 
     def test_an_output_that_cannot_be_written_is_reported_once(self) -> None:
-        # fix19c C7 (D-2554): a write failure is a D024 with the reason (it was a silent failure), once
+        # fix19c C7 (D-2554): a write failure is a K0203 with the reason (it was a silent failure), once
         # (a cache restore that fails is a miss, not a second report).
         pkg = self.app()
         self.run_ok(pkg)
@@ -299,7 +299,7 @@ class ErrorTests(GenerateTest):
         os.remove(out)
         os.makedirs(os.path.join(out, "blocker"))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` cannot write its output `", err)
+        self.assertIn("error[K0203]: generator `tables` cannot write its output `", err)
         self.assertEqual(err.count("error["), 1, err)
 
     def test_scratch_of_a_dead_compile_is_removed(self) -> None:
@@ -320,24 +320,24 @@ class ErrorTests(GenerateTest):
     def test_an_input_pattern_that_matches_nothing(self) -> None:
         pkg = self.app(TOML.replace("data/*.csv", "data/*.tsv"))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: `data/*.tsv` matches no file", err)
+        self.assertIn("error[K0203]: `data/*.tsv` matches no file", err)
         self.assertIn("= help: check the path (relative to charmi.toml)", err)
 
     def test_an_input_outside_the_package(self) -> None:
         pkg = self.app(TOML.replace("data/*.csv", "../x.csv"))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: `../x.csv` in `[[build.generate]] inputs` is outside the package", err)
+        self.assertIn("error[K0203]: `../x.csv` in `[[build.generate]] inputs` is outside the package", err)
 
     def test_the_module_is_missing(self) -> None:
         pkg = self.app(TOML.replace("tools.tables", "tools.nothing"))
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: generator `tables` failed: cannot find module `tools.nothing`", err)
+        self.assertIn("error[K0203]: generator `tables` failed: cannot find module `tools.nothing`", err)
         self.assertIn("--> target/gen/tables/", err)
 
     def test_an_unknown_key(self) -> None:
         pkg = self.app(TOML + "input = []\n")
         err = self.check_fails(pkg)
-        self.assertIn("error[D004]: `build.generate.input` in `charmi.toml` is not a key of a generator", err)
+        self.assertIn("error[K0001]: `build.generate.input` in `charmi.toml` is not a key of a generator", err)
         self.assertIn("= help: did you mean `inputs`?  A generator takes `name`, `module`, `inputs` and `limit_steps`", err)
 
     def test_a_missing_key_and_a_bad_name(self) -> None:
@@ -348,10 +348,10 @@ class ErrorTests(GenerateTest):
         self.assertIn("`build.generate.name` in `charmi.toml` is not accepted", err)
         self.assertIn("a generator's name is its directory below `target/gen/`", err)
         pkg_mod = self.app(TOML.replace('"tools.tables"', '"tools..tables"'))
-        self.assertIn("error[D004]: `build.generate.module`", self.check_fails(pkg_mod))
+        self.assertIn("error[K0001]: `build.generate.module`", self.check_fails(pkg_mod))
         pkg_dup = self.app(TOML + '\n[[build.generate]]\nname = "tables"\nmodule = "tools.tables"\ninputs = ["data/*.csv"]\n')
         err_dup = self.check_fails(pkg_dup)
-        self.assertIn("error[D004]: `build.generate`", err_dup)
+        self.assertIn("error[K0001]: `build.generate`", err_dup)
         self.assertIn("repeats generator `tables`", err_dup)
 
 
@@ -531,7 +531,7 @@ class ReviewRegressionTests(GenerateTest):
         self.assertEqual(self.run_ok(pkg), "alpha:42\n")
         self.assertIsNone(self.counters().get("gen_runs"))
 
-        # Dependency generator attempting to declare an input outside dep fails with D024.
+        # Dependency generator attempting to declare an input outside dep fails with K0203.
         self.write("app/secret.txt", "nope")
         self.write(
             "dep/charmi.toml",
@@ -542,7 +542,7 @@ class ReviewRegressionTests(GenerateTest):
             'inputs = ["../app/secret.txt"]\n',
         )
         err = self.check_fails(pkg)
-        self.assertIn("error[D024]: `../app/secret.txt`", err)
+        self.assertIn("error[K0203]: `../app/secret.txt`", err)
 
 
 if __name__ == "__main__":

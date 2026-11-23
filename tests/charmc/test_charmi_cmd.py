@@ -369,7 +369,7 @@ class EditionTests(CharmiTest):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         r = self.charmi("check", "--error-format=short", cwd=self.package("2030"))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("error[K0001]", r.stderr)
         self.assertIn("`package.edition` in `", r.stderr)
         self.assertIn("names no edition this charmi knows: `2030`", r.stderr)
         r = self.charmi("check", cwd=self.package("2030"))
@@ -704,13 +704,13 @@ class ProfileTests(CharmiTest):
         self.assertTrue(r.stderr.startswith("error: `a b` is not a profile name (letters, digits, `-` and `_`)\n"),
                         r.stderr)
 
-    def test_d014_names_the_setting_the_user_wrote(self) -> None:
+    def test_f0104_names_the_setting_the_user_wrote(self) -> None:
         pkg = self.package('\n[profile.dev]\nleak-check = "all"\n')
         r = self.charmi("build", cwd=pkg)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D014]: `leak-check = \"all\"` of `[profile.dev]` needs `--c-malloc=charmi`", r.stderr)
+        self.assertIn("error[F0104]: `leak-check = \"all\"` of `[profile.dev]` needs `--c-malloc=charmi`", r.stderr)
         r = self.charmi("build", "--leak-check=all", cwd=pkg)
-        self.assertIn("error[D014]: `--leak-check=all` needs `--c-malloc=charmi`", r.stderr)
+        self.assertIn("error[F0104]: `--leak-check=all` needs `--c-malloc=charmi`", r.stderr)
 
     def test_check_release_sets_the_profile(self) -> None:
         pkg = self.package(main='import std.build\n'
@@ -760,9 +760,9 @@ class ProfileTests(CharmiTest):
                     f.write('[package]\nname = "hello"\n\n' + toml)
                 r = self.charmi("build", cwd=pkg)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D004]: " + message, r.stderr)
+                self.assertIn("error[K0001]: " + message, r.stderr)
                 self.assertIn(help_text, r.stderr)
-                self.assertEqual(r.stderr.count("error[D004]"), 1, r.stderr)  # a cycle is reported once
+                self.assertEqual(r.stderr.count("error[K0001]"), 1, r.stderr)  # a cycle is reported once
         with open(os.path.join(pkg, "charmi.toml"), "w", encoding="utf-8") as f:
             f.write('[package]\nname = "hello"\n\n[profile.release]\nopt_level = 3\n')
         r = self.charmi("build", "--release", cwd=pkg)  # an unknown key is a note, as in [build]

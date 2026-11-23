@@ -1,7 +1,7 @@
 """The packet codec's compile-time errors (examples/minecraft's
 mc.proto.codec on std.wire, decisions D-403, D-1767): a packet field with no
 wire form, a packet type that reaches itself, a dispatch enum carrying a
-struct that is no packet, and two packets with one id are each a C011 naming
+struct that is no packet, and two packets with one id are each a C0005 naming
 the struct and the field (no cascade, no internal names), checked by
 compiling small programs against the package's source root (`-I`)."""
 
@@ -59,7 +59,7 @@ pub fn main() i32 {
 """)
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
-        self.assertIn("C011", errors[0])
+        self.assertIn("C0005", errors[0])
         self.assertIn("`Bad.p` is a `*u8`, which has no wire form", text)
         self.assertNotIn("$", errors[0])
 
@@ -80,8 +80,8 @@ pub fn main() i32 {
 """)
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
-        # One C011 at the field (lane std-wire), not the instantiation limit.
-        self.assertIn("C011", errors[0])
+        # One C0005 at the field (lane std-wire), not the instantiation limit.
+        self.assertIn("C0005", errors[0])
         self.assertIn("`Node.kids` holds a `Node` again", text)
         self.assertNotIn("nested instantiations", text)
 
@@ -128,7 +128,7 @@ pub fn main() i32 {
 """)
         self.assertNotEqual(rc, 0)
         self.assertEqual(len(errors), 1, text)
-        self.assertIn("C011", errors[0])
+        self.assertIn("C0005", errors[0])
         # One type in two variants names the variants (lane std-wire), not the type twice.
         self.assertIn("`Wrong.Ping` and `Wrong.Ping2` both carry a", text)
 

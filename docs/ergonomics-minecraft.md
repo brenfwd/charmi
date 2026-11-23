@@ -5,7 +5,7 @@ non-blank, non-comment lines).  Comparison only: `std/`, `docs/spec/index.md`, `
 `docs/minecraft-writeup.md`.  Read-only study; nothing compiled.
 
 This report deliberately builds on `docs/minecraft-writeup.md` (Phase 6.1's own write-up), which already covers the
-*semantic* pain points (B004 constructors, `@noescape`, `wait_any`, signals, JSON renames, `@concat`).  Those are
+*semantic* pain points (B0102 constructors, `@noescape`, `wait_any`, signals, JSON renames, `@concat`).  Those are
 referenced, not repeated.  This study focuses on the *line-by-line texture* of the code: what a Rust / Zig / Go /
 Swift developer would type, read and resent every day.
 
@@ -39,13 +39,13 @@ all four.
 ## 2. What already exists (checked against spec.md / llm.md before proposing)
 
 Exists and used: `?` / `try`, `??` with diverging alternatives, `errdefer` (call form, named values disarmed when
-consumed, L012 when mixed), `map_err` / `map` / `is_some`, comptime `for`/`if`, `quote` macros with variadics,
+consumed, L0202 when mixed), `map_err` / `map` / `is_some`, comptime `for`/`if`, `quote` macros with variadics,
 `@field`, `T.fields`, `T.variants`, `Range(T, a, b)`, `.Variant` shorthand (D-067/D-075), `b'a'` byte literals,
 `[x] ** N` repeat, `std.mem.eql`, `std.str.trim`, `std.math.to_be_bytes`, `for i in a..b`, closures with explicit
 capture lists.
 
 Does *not* exist (llm.md:31 lists them as absent): `if let`, `while let`, labels / labeled `break`, `undefined`,
-`anytype`, `..=`; no `==` on enums/structs/slices (llm.md:103, D-078); `defer` may not mention linear values (L010,
+`anytype`, `..=`; no `==` on enums/structs/slices (llm.md:103, D-078); `defer` may not mention linear values (L0201,
 spec 4.6); no implicit error conversion with a named error enum (`?` accepts only `E`, llm.md:281); no struct
 construction by reflection (codec.charmi:9-13); no comptime string concatenation without `unsafe` (write-up
 proposal 6).
@@ -70,7 +70,7 @@ Each subsection: the pattern, citations, numbers, then the proposal (before/afte
 
 ### 3.1 Release ceremony for linear values
 
-**Pattern.**  Every linear local is released explicitly on every path.  `defer` is forbidden for linear values (L010),
+**Pattern.**  Every linear local is released explicitly on every path.  `defer` is forbidden for linear values (L0201),
 so the only tool is `errdefer` (error exits) plus a hand-written release on the success path, and manual repetition
 on early `return`s that are not errors.
 
@@ -101,7 +101,7 @@ on early `return`s that are not errors.
 **Proposal 1: `defer <call>` accepts linear values, with `errdefer`'s rule.**  Allow the call form `defer x.deinit()`
 (one call, like `errdefer`).  It names the linear values its call moves.  At *every* scope exit (normal end, `return`,
 `break`, `continue`, `?`), if all named values are live it runs; if all were consumed it is disarmed; a mix is
-L012.  This is exactly the machinery decisions.md:9993-10020 already implements for `errdefer`, minus the
+L0202.  This is exactly the machinery decisions.md:9993-10020 already implements for `errdefer`, minus the
 "error exits only" filter.
 
 ```
@@ -144,14 +144,14 @@ L012.  This is exactly the machinery decisions.md:9993-10020 already implements 
 ```
 
 Guarantees: unchanged.  Linearity stays explicit: the consumer is named at the point of creation, every value still
-has exactly one consumer on each path, and the checker still reports L012 when ownership is ambiguous.  No implicit
+has exactly one consumer on each path, and the checker still reports L0202 when ownership is ambiguous.  No implicit
 drop (unlike Rust's `Drop`), so the "the compiler never drops implicitly" principle holds; the user wrote the call.
 Interaction with returns: a value returned or moved (`Ok(c)`, `xs.try_push(c)`) is consumed before the defer runs,
-so the defer disarms, exactly as `errdefer` already does for `f.close()?`.  Stack bound / P007: same as errdefer.
+so the defer disarms, exactly as `errdefer` already does for `f.close()?`.  Stack bound / P0202: same as errdefer.
 
 Cost: low-medium.  Lowering already copies errdefers per exit and pools temporaries (decisions.md:9983-9992); the
-change is to emit the copy at non-error exits too and lift L010 for the call form only (the block form `defer { }`
-can keep L010).  Priority: **highest**: affects nearly every function that owns a resource, in std as well.
+change is to emit the copy at non-error exits too and lift L0201 for the call form only (the block form `defer { }`
+can keep L0201).  Priority: **highest**: affects nearly every function that owns a resource, in std as well.
 
 Open design point: should the plain `defer` call form run before or interleaved with errdefers?  Zig's order
 (reverse declaration) is already used; keep it.
@@ -212,7 +212,7 @@ lifts when two variants could match.
 
 Guarantees: none weakened.  Errors are still values, still visible in the signature; no information is dropped
 (the source error is the payload).  Hand-back errors `(E, T)!R` must *not* lift silently (the linear `T` would be
-lost); they keep needing a match or `errdefer` disarm, which the checker already enforces (L006).  Cost: low (one
+lost); they keep needing a match or `errdefer` disarm, which the checker already enforces (L0004).  Cost: low (one
 rule in `?` typing, one in `return Err` coercion; the inferred-set widening already does the analogous thing for
 `!T`).  Priority: **very high**.
 
@@ -266,7 +266,7 @@ Rust's `if let`, Swift's `if case`, or `if e is PAT`.)  Both desugar to `match` 
 Linearity: the subtle case is a **linear scrutinee whose non-matching variants carry linear payloads**.  `let-else`
 would silently drop them.  Rule: the `else` block is allowed only if every non-matching variant is free (a
 `?Profile` whose `None` carries nothing is fine; `LoginIn` is fine), otherwise the user binds it:
-`let Ok(x) = r else |other| { other.deinit(); return .. }` or uses `match`.  This is a checker rule (L001 at the
+`let Ok(x) = r else |other| { other.deinit(); return .. }` or uses `match`.  This is a checker rule (L0001 at the
 `else` otherwise), not a weakening.  `if PAT = e` without `else` on a linear scrutinee has the same rule.  Cost: low
 (parser plus HIR desugar).  Priority: **very high**; it is also the single most "foreign-feeling" omission for
 Rust/Swift users (llm.md lists `if let` among things LLMs get wrong).
@@ -352,7 +352,7 @@ cannot prove untaken.  Typical shapes:
 * `let slot: Range(u8,0,9) = match u8.try_from(s) { Some(v) => if v <= 8 { v } else { 0 }, None => 0 }` inside an
   `if s >= 0 and s <= 8` (tick.charmi:747-752): the check is written three times.
 * `while i < xs.len() { let p = xs.get(i) ?? return None ...; i = i +% 1 }` (19 `while i < ..len` loops, e.g.
-  tick.charmi:352-360 `find`) instead of `for`, plus 265 `+%`/`-%` (wrapping chosen to dodge P001 on counters that
+  tick.charmi:352-360 `find`) instead of `for`, plus 265 `+%`/`-%` (wrapping chosen to dodge P0101 on counters that
   cannot overflow).
 
 **Proposal 6: stronger flow facts.**
@@ -405,7 +405,7 @@ but there is a library/structural workaround.
 
 Proposals (mostly library, section 4): `r.or_dispose()` on `(E, T)!R` when `T` is disposable (consumes the
 hand-back with its `deinit`), `r.or_else_back(|back| back.join())`; allow calling a linear closure value directly
-(`f()` consumes `f`), a checker fix.  Consider making fetch_add's result not W001-relevant (it is a plain integer,
+(`f()` consumes `f`), a checker fix.  Consider making fetch_add's result not T0905-relevant (it is a plain integer,
 not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide line).
 
 ### 3.9 Small sugar
@@ -416,7 +416,7 @@ not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide lin
   (server.charmi:132): verify that `[SAMPLE_MAX]T` works and say so in llm.md; if it does not, that is a bug-level
   gap.
 * Long repeated parameter lists: `(c: &mut Connection, ctx: Ctx, id: u64, seat: &mut Seat, w: &Wait, buf: &mut
-  List(u8))` on 7 functions of server.charmi (636-1000).  A struct would do, but the B004/D-415 rules about
+  List(u8))` on 7 functions of server.charmi (636-1000).  A struct would do, but the B0102/D-415 rules about
   `&mut List` inside structs (write-up) push people to loose parameters.  Write-up proposal 1 (`@noescape`) is the
   real fix.
 * Option-based CLI parsing (main.charmi:85-150, 11-way `if mem_eq(a, "--x")` chain plus a separate `takes_value`
@@ -430,7 +430,7 @@ not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide lin
 
 1. **Linear-aware Option/Result helpers**: `opt.as_ref()` / `as_mut()` (server.charmi:328 `key_ref`), `opt.consume(|x|
    x.deinit())` / `mem.dispose_opt` (server.charmi:335 `drop_key`), `opt.ok_or(e)` (lazy; write-up lists `opt ??
-   Err(e)` as T001 met in practice), `r.or_dispose()` / `r.or_else_back(f)` for hand-backs, a generic
+   Err(e)` as T0001 met in practice), `r.or_dispose()` / `r.or_else_back(f)` for hand-backs, a generic
    `mem.dispose(T, x)` that covers `?T` (codec.charmi:285 `drop`).
 2. **Scoped locking**: `mutex.with(|g| ...)` / `fiber.with_lock(m, |x| ...)`, returning the closure's value; removes
    the 17 manual `unlock`s and the risk of holding across a park.  (With proposal 1, `defer g.unlock()` also works.)
@@ -458,7 +458,7 @@ not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide lin
   encode is a `comptime for` over fields; dispatch is a generated `match`.  This beats hand-written serde in Go and
   matches Rust's serde for the common case, with no proc-macro crate.  Keep; just make the generator's own code
   cheaper (3.5).
-* **`errdefer` with named-value disarm and L012.**  The best idea in the error-handling design; it is the basis for
+* **`errdefer` with named-value disarm and L0202.**  The best idea in the error-handling design; it is the basis for
   proposal 1, not something to replace.
 * **`??` with diverging alternatives** (`?? return Err(..)`, `?? break`, `?? usage(env, "..")`): concise and honest;
   main.charmi's option parsing reads well because of it.
@@ -469,7 +469,7 @@ not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide lin
 * **`Range` types** for proof-carrying indices (`block_index`, `palette_bits`) are elegant where used; the problem
   is only that ordinary loops do not produce them (3.6).
 * **Hand-back `try_` APIs**: honest; keep the semantics, add helpers (section 4).
-* **W001 for unused `E!T`**: right default.
+* **T0905 for unused `E!T`**: right default.
 * **No implicit `Drop`**: keep; proposal 1 gives the ergonomics without giving up "every consumption is written".
 
 ---
@@ -478,8 +478,8 @@ not `E!T`: so the `let _ =` there is self-imposed style; worth a style-guide lin
 
 1. `if let`/`let-else` were left out deliberately (llm.md:31).  Was the reason linearity of non-matching variants?
    Is the "else must bind or all others free" rule (3.3) acceptable?
-2. For proposal 1: is there a reason L010 must cover the *call* form once named-value disarm exists?  The
-   decisions log (decisions.md:10020) keeps L010 "unchanged" without stating a reason.
+2. For proposal 1: is there a reason L0201 must cover the *call* form once named-value disarm exists?  The
+   decisions log (decisions.md:10020) keeps L0201 "unchanged" without stating a reason.
 3. Error lifting (3.2): implicit (unique wrapping variant) or opt-in (`@from` on the variant)?  And should `AllocError
    -> OutOfMemory` be a blanket rule given spec 5.4 already mandates the variant?
 4. D-078 (no `==` on enums): what does it protect?  Payload-free enums seem safe; enums with payloads could stay

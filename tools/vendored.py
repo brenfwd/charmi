@@ -19,7 +19,7 @@ host can build.  A target is one of charmc's supported (arch, OS) pairs (tools/t
 ``all`` is every target this host can build: Linux builds both Linux targets (LLVM-libc cross-builds) and wasm32; a
 Mac builds its own target and wasm32.  Every builder is cached and idempotent, so a built target costs a few
 ``clang --version`` calls.  ``--check`` builds nothing: it lists each entry as present or missing and exits 1 when
-one is missing (``./x doctor`` reports the same list).  charmc itself never builds these: a missing one is its D012
+one is missing (``./x doctor`` reports the same list).  charmc itself never builds these: a missing one is its F0202
 with this command.
 """
 

@@ -28,7 +28,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.finish()` | consumes the `Env`; no I/O |
 
 Each view borrows `env`, so `env.finish()` while one is still used is
-L008 -- also a container that stores `env.allocator()`.  `main` returning
+L0104 -- also a container that stores `env.allocator()`.  `main` returning
 `Err(e)` prints `error: ` and the error (as `{}` shows it, or the variant's `///` doc, else its name) on standard error and exits 1;
 `std.process.exit(code)` ends the process at once with another status.
 `charmc build --leak-check` (or `[build] leak_check = true` in
@@ -83,7 +83,7 @@ seal: x86_64-linux, env.seal() is reached
 
 Check the report in as a golden to see a change that newly reaches `execve`
 in review.  A sealing program that reaches a C function charmc has no system
-call entry for (a hand-written `extern "c"`) is D032: add the function to
+call entry for (a hand-written `extern "c"`) is F0205: add the function to
 `charmc/src/checkers/seal.charmi`.  The seal never fails silently: when the kernel
 refuses the filter the program prints why and exits 70.  A child spawned
 after the seal inherits it (the kernel keeps a seccomp filter across

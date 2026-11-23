@@ -30,7 +30,7 @@ the tests call it.  It never runs resolve, sema or the CIR.
    tokens, as the parser reads them; no `eof`) and the comments.
    `tok(text)` emits the pending trailing comment, the own-line comments
    before the next token (each `NL` + text, then a hardline), checks the
-   token's text (a mismatch is `FmtError`, so I001) and returns its `TEXT`
+   token's text (a mismatch is `FmtError`, so I0001) and returns its `TEXT`
    doc (`src` = its offset); the comment after it on its line becomes
    pending, and the printer places it at the next separator (`trailing()`,
    called after openers, operators, commas and at statement ends) as a
@@ -73,7 +73,7 @@ the tests call it.  It never runs resolve, sema or the CIR.
    `Span`, `Span | None`, `list[Span]` -- plus `IGNORED_FIELDS`; tokens by
    `(kind, text, nl_before)`, a `StructLit.raw` by its `(kind, text)`
    sequence (D-318); import runs as multisets; an iterative walk)
-   and hold the same comments.  Otherwise I001 and the input is returned.
+   and hold the same comments.  Otherwise I0001 and the input is returned.
    The cycle collector is off while a file is formatted (D-312).
 
 The CLI (`fmt/cli.py`, D-309, D-310) parses its own arguments, walks

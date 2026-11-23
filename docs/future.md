@@ -33,7 +33,7 @@ source (packages are source, 7a; 7c caches the work), which several guarantees r
   (or sidecar file) carries what a whole-program build would otherwise read from source:
   - the public interface: types, functions, interfaces, linearity, `Send`/`Sync`, `@satisfies`;
   - generic, comptime and macro bodies as serialized syntax trees, so users can instantiate them;
-  - per-function summaries: P007 stack bound, P006 may-recurse, trap and panic obligations, borrow and linear effects
+  - per-function summaries: P0202 stack bound, P0201 may-recurse, trap and panic obligations, borrow and linear effects
     on arguments;
   - audit data: `unsafe` sites with their `// SAFETY:` text, externs, `@link` libraries;
   - identity: compiler hash, target and features, a hash of the source it was built from.
@@ -73,7 +73,7 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
   7g's export machinery (std/heap/cexport.charmi), so one allocator serves Charmi and C;
 - `--leak-check` wraps whatever allocator is chosen (counting layer) instead of replacing it, so a user allocator
   still gets leak reports;
-- checked like the built-ins: thread-safety required (`Sync`), stack bound (P007) of its methods within what a C
+- checked like the built-ins: thread-safety required (`Sync`), stack bound (P0202) of its methods within what a C
   caller leaves (D-336), no allocation from inside itself;
 - follows CLAUDE.md's ergonomics gate (before/after: swapping in an arena-per-request or a bump allocator for a
   short-lived tool should be one line).
@@ -91,7 +91,7 @@ Pieces:
   host toolchain compiles;
 - a seed runner: our own small wasm2c in C committed to the repo (only `cc` needed) or a wasm runtime (wasmtime;
   a third-party binary);
-- stack bounds (P007) and frame-size-dependent sizes without LLVM in the seed: a trusted mode with fixed
+- stack bounds (P0202) and frame-size-dependent sizes without LLVM in the seed: a trusted mode with fixed
   conservative stacks (the native stage-2/3 rebuild produces the real compiler and the identity check), or two
   passes through the host's `llc`;
 - a seed update process: a committed, compressed `charmc.wasm`, refreshed only when the language changes in ways
@@ -105,7 +105,7 @@ paths), versions are semver git tags, minimal version selection picks one versio
 commit and content hash, `charmi vendor` copies everything into the tree, private repositories use git's own
 authentication, and there is no registry and no server (docs/checklists/phase12-build-tool.md, slices 12c and 12g).
 What the 2026-11-07 entry asked for and v0 delivers: everyday commands (`add`, `remove`, `update`, `tree`, `vendor`,
-`new` / `init`), version resolution across the graph (MVS over tags instead of first-source-wins and `D008`),
+`new` / `init`), version resolution across the graph (MVS over tags instead of first-source-wins and `K0101`),
 workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 
 - **A registry.**  Hosting (an index of small files keyed by package id, immutable archives addressed by content

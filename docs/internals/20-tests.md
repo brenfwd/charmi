@@ -32,9 +32,9 @@
   errors (set equality on (file, code, line); the file is the test itself
   unless `in FILE` is given, see multi-file tests below):
   ```
-  // expect-error: L001 at line 12
+  // expect-error: L0001 at line 12
   ```
-  Offending lines should also carry a trailing marker comment `// <- L001` so
+  Offending lines should also carry a trailing marker comment `// <- L0001` so
   humans can see them; the harness cross-checks that every marker line is in
   the expected set (and vice versa) and flags mismatches as test bugs.
 * Package tests (decisions D-088, D-108): a directory below `tests/run`
@@ -49,17 +49,17 @@
   which is a TEST BUG; D-089).  Directives go in the entry module's file;
   an error in another file of the test is expected with
   ```
-  // expect-error: L007 at line 5 in src/util.charmi
+  // expect-error: L0103 at line 5 in src/util.charmi
   ```
   (`FILE` relative to the test directory), and the offending line in that
-  file carries the `// <- L007` marker.  Matching is on (file, code, line)
+  file carries the `// <- L0103` marker.  Matching is on (file, code, line)
   with the diagnostic's file taken relative to the test directory.  A
   `std` subdirectory of the test directory is passed as `--stdlib std`.
   Examples: `tests/run/modules_basic/` (charmi.toml, src/main.charmi,
   src/util.charmi, src/geo.charmi, src/lib/shapes.charmi, src/clib.charmi),
   `tests/run/pkg_imports/` (every import form), `tests/run/pkg_entry_main/`
   (`main = "app.cli"`, two roots), `tests/run/pkg_search_path/` (`[source]
-  path`, N013), `tests/run/pkg_overlap_roots/` (overlapping roots, D-109).
+  path`, N0205), `tests/run/pkg_overlap_roots/` (overlapping roots, D-109).
 * Files that tests embed with `@embed_file` (phase 4d, D-168) sit next to
   them -- `tests/run/embed_data/`, `tests/reject/embed_data/`, a package
   test's `src/data/` -- inside the test's source root; only `.charmi`
@@ -68,8 +68,8 @@
   `tests/unit/test_embed.py` in temporary directories.
 * `// expect-error: CODE at fn NAME in <std>/FILE` (phase 4e, D-178; also in
   single-file tests) expects an error in a file of the repository's
-  standard library, e.g. `std.meta.assert(false)`'s C011 at the
-  `@compile_error` of std/meta.charmi: `C011 at fn assert in
+  standard library, e.g. `std.meta.assert(false)`'s C0005 at the
+  `@compile_error` of std/meta.charmi: `C0005 at fn assert in
   <std>/meta.charmi`; std files carry no markers.  The anchor (D-1482) is
   the function whose body reports it, not its line, so an edit above it in
   std moves no test: the harness maps a reported std line to the chain of
@@ -84,9 +84,9 @@
   branch that adds pinned std lines, `uv run python
   tests/anchor_std_expectations.py --base MERGE_BASE` rewrites them (with
   the std they were written against) and `--check` lists them.
-* `// expect-warning: N013 at line 4 [in FILE]` (run and reject tests,
+* `// expect-warning: N0205 at line 4 [in FILE]` (run and reject tests,
   D-106): the reported warnings must equal the expected set (run tests are
-  built with `--error-format=short`); warning lines carry `// <- N013`
+  built with `--error-format=short`); warning lines carry `// <- N0205`
   markers like errors.
 * `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests,
   D-1601; `CODE at fn NAME in <std>/FILE: TEXT` for std, D-1482): the wording.  After the case passes, one more `charmc check` (or
@@ -94,7 +94,7 @@
   substring of the diagnostic with that code at that line (message, label,
   note or help).  Several per case; each needs a matching expect-error or
   expect-warning.  Later slices test their error texts this way
-  (tests/reject/t022_non_exhaustive.charmi, w001_beside_errors.charmi).
+  (tests/reject/t0202_non_exhaustive.charmi, t0905_beside_errors.charmi).
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
   `tests/unit/test_trap_audit.py` is the trap audit (D-125): it compiles
   every `tests/run` program and example in-process and fails on any
@@ -104,7 +104,7 @@
 
 `run_tests.py` uses `charmc check --error-format=short` for reject
 tests -- `build` to a temporary executable for one expecting a code of
-`BACKEND_CODES` (P007, reported after codegen; D-131) -- and `build` +
+`BACKEND_CODES` (P0202, reported after codegen; D-131) -- and `build` +
 executing the binary for run tests, runs tests in
 parallel, prints a summary, and exits non-zero on any failure. Options:
 `-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests,
@@ -204,7 +204,7 @@ Phase 5a (D-217):
   markers are matched against the diagnostics (a compile error means exit
   1 and an empty report).  `--variants` builds them at each set of flags.
   Examples: `tests/test/mixed.charmi` (every failure description),
-  `tests/test/pkg_tests/` (a package with a `tests/` root and N013),
+  `tests/test/pkg_tests/` (a package with a `tests/` root and N0205),
   `tests/test/early_exit.charmi` (`exit` and a signal).
 * The std test policy: every module under `std/` has `test` blocks
   covering its `pub` functions, error paths included
@@ -218,9 +218,9 @@ Phase 7b (D-430..D-438): `tests/unit/test_audit.py` -- the goldens of
 `CHARMI_AUDIT_REGEN=1 uv run python -m unittest tests.unit.test_audit`
 rewrites them), the site / macro / generic / target / test / embed / cache /
 dependency (path and offline git, `tests/gitrepo.py`) interactions, the
-`[audit]` D004 cases, D010 / D011 (run_tests.py drives build / check / test
+`[audit]` K0001 cases, F0002 / F0003 (run_tests.py drives build / check / test
 and has no audit cases), two hash seeds, a corpus-wide test (every
-`tests/run` program audits without I001 and its checked sites contain the HIR
+`tests/run` program audits without I0001 and its checked sites contain the HIR
 sites, equal to them without comptime-only and pre-check sites), and the
 performance tests (`audit std` within 1.2 x the front end of `charmc test
 std`; 100 and 1,000 sites, memory-capped); `tests/unit/test_std.py` checks
@@ -228,15 +228,15 @@ std's SAFETY comments with `audit std`; `examples/packages/audit_demo` has
 `audit.expected.txt` (examples/check.py); tests/lsp/test_features.py
 `UnsafeAuditFeatureTest` covers the lens and the hover.
 
-Phase 7a (D-424..D-428): `tests/unit/test_deps.py` holds the D004 / D008 / D009
+Phase 7a (D-424..D-428): `tests/unit/test_deps.py` holds the K0001 / K0101 / K0201
 cases (manifest, lock, resolution, views, collisions, interactions, scaling)
 and the git tests, which build bare repositories offline with
 `tests/gitrepo.py` (`make_bare_repo`, `Repo`, `rmtree_force`: `file://` URLs,
 the clean git environment, a private cache; skipped without `git`; 7b reuses
 it); package tests below `tests/run` / `tests/reject` / `tests/test` may hold
 path dependencies in a subdirectory with their own `charmi.toml`
-(`tests/run/dep_path`, `dep_linear`, `tests/test/dep_tests`, the `n007` /
-`n008` / `n009` / `l001` `dep_*` reject packages); tests/lsp/test_packages.py's
+(`tests/run/dep_path`, `dep_linear`, `tests/test/dep_tests`, the `n0101` /
+`n0102` / `n0201` / `l0001` `dep_*` reject packages); tests/lsp/test_packages.py's
 `DependencyPackageTest` covers the language server.
 
 ### charmc's dumps and goldens (phase 8b, D-482..D-490; M4, D-1475/D-1476)

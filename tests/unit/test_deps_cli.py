@@ -1,6 +1,6 @@
-"""Path-dependency errors (D008) through the compiler's command line: `check` in the package, the
+"""Path-dependency errors (K0101) through the compiler's command line: `check` in the package, the
 diagnostics parsed from `--error-format=short`.  (The tests of charmi0's Python graph API are gone with it; the
-manifest-content errors are tests/reject/d004_*.)"""
+manifest-content errors are tests/reject/k0001_*.)"""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ class PathGraphTests(TmpCase):
                     **lib("b", deps_text='c = { path = "../c2" }\n'),
                     **lib("c"), **lib("c", dir="c2")})
         g, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         text = diags.items[0].message + " ".join(diags.items[0].notes)
         self.assertIn("two different sources", text)
         self.assertIn("app -> a -> c", text)
@@ -155,7 +155,7 @@ class PathGraphTests(TmpCase):
     def test_a_self_dependency_is_reported_in_its_manifest(self):
         self.write({**app('dep = { path = "../dep" }\n'), **lib("dep", deps_text='dep = { path = ".." }\n')})
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"], diags.render("short"))
         self.assertIn("depends on itself", diags.items[0].message)
         span = diags.items[0].span
         assert span is not None
@@ -172,41 +172,41 @@ class PathGraphTests(TmpCase):
     def test_a_dependency_cannot_have_the_roots_name(self):
         self.write({**app('app = { path = "../dep" }\n'), **lib("app", dir="dep")})
         g, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("root package's name", diags.items[0].message)
 
-    def test_one_name_in_dependencies_and_dev_dependencies_is_d008(self):
+    def test_one_name_in_dependencies_and_dev_dependencies_is_k0101(self):
         for second in ("../u", "../u2"):
             self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", 'u = { path = "../u" }\n',
                                                     f'[dev-dependencies]\nu = {{ path = "{second}" }}\n'),
                         "app/src/main.charmi": MAIN, **lib("u"), **lib("u", dir="u2")})
             g, diags = self.resolve_deps()
-            self.assertEqual(codes(diags), [("D008", 9)], second)
+            self.assertEqual(codes(diags), [("K0101", 9)], second)
             self.assertIn("both `[dependencies]` and `[dev-dependencies]`", diags.items[0].message)
 
     def test_cycle(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='b = { path = "../b" }\n'),
                     **lib("b", deps_text='a = { path = "../a" }\n')})
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
         self.assertIn("a -> b -> a", diags.items[0].message)
 
     def test_the_root_cannot_be_a_dependency(self):
         self.write({**app('a = { path = "../a" }\n'), **lib("a", deps_text='app = { path = "../app" }\n')})
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
         self.assertIn("root package itself", diags.items[0].message)
 
     def test_name_and_version_must_match(self):
         self.write({**app('u = { path = "../other" }\n'), **lib("other")})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("is the package `other`", diags.items[0].message)
 
     def test_missing_name_or_unversioned(self):
         self.write({**app('u = { path = "../u" }\n'), "u/charmi.toml": pkg_toml(None), "u/src/u.charmi": ""})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("`[package] name`", diags.items[0].message)
         # no version: 0.0.0 (what `charmi new --lib` makes, D-2020)
         self.write({"u/charmi.toml": pkg_toml("u", None)})
@@ -214,7 +214,7 @@ class PathGraphTests(TmpCase):
         self.assertEqual(codes(diags), [])
         self.write({"u/charmi.toml": pkg_toml("u", "one")})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("not a version number", diags.items[0].message)
 
     def test_version_requirement(self):
@@ -223,25 +223,25 @@ class PathGraphTests(TmpCase):
         self.assertEqual(diags.items, [])
         self.write(lib("u", "2.0.0"))
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("is version 2.0.0, but", diags.items[0].message)
         # A transitive requirement is checked against the package the root overrides it with.
         self.write({**app('a = { path = "../a" }\nc = { path = "../c" }\n'),
                     **lib("a", deps_text='c = { path = "../c", version = "3" }\n'), **lib("c", "1.0.0")})
         _, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"])
 
     def test_not_a_package_directory(self):
         self.write({**app('u = { path = "../u" }\n'), "u/src/u.charmi": ""})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("no `charmi.toml`", diags.items[0].message)
 
     def test_a_dependency_root_outside_its_directory(self):
         self.write({**app('u = { path = "../u" }\n'),
                     "u/charmi.toml": pkg_toml("u", extra='[source]\nroots = ["../elsewhere"]\n')})
         _, diags = self.resolve_deps()
-        self.assertEqual(codes(diags), [("D008", 6)])
+        self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("outside the package", diags.items[0].message)
 
     @unittest.expectedFailure  # test shim gap, not charmc: charmc prints the three `note:` lines, but resolve_deps parses only error/warning lines and has no package graph (`g.packages`)
@@ -280,7 +280,7 @@ class GitCase(TmpCase):
 
 
 class GitFetchTests(GitCase):
-    def test_unreachable_rev_and_missing_refs_are_d009(self):
+    def test_unreachable_rev_and_missing_refs_are_k0201(self):
         repo = self.make_repo()
         repo.branch("tmp")
         lost = repo.commit({"x": "x\n"}, "lost")
@@ -290,14 +290,14 @@ class GitFetchTests(GitCase):
         for ref in (f'rev = "{lost[:10]}"', 'tag = "nope"', 'branch = "nope"'):
             self.app_with(repo, ref)
             g, diags = self.resolve_deps(mode="fetch")
-            self.assertEqual([c for c, _ in codes(diags)], ["D009"], ref + diags.render("short"))
+            self.assertEqual([c for c, _ in codes(diags)], ["K0201"], ref + diags.render("short"))
             self.assertFalse(os.path.exists(os.path.join(self.root, "app", "charmi.lock")))
 
-    def test_a_bad_url_is_d009(self):
+    def test_a_bad_url_is_k0201(self):
         self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'gl = {{ git = "file://{self.root}/nothing.git", tag = "v1" }}\n'),
                     "app/src/main.charmi": MAIN})
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("cannot fetch the git dependency", diags.items[0].message)
 
     def test_an_edited_lock_hash_is_a_hash_mismatch_for_builds(self):
@@ -309,7 +309,7 @@ class GitFetchTests(GitCase):
         with open(lock, "w", encoding="utf-8") as f:
             f.write(text)
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("different content hash", diags.items[0].message)
         self.assertIn("charmi update gl", diags.items[0].help)
 
@@ -330,7 +330,7 @@ class GitFetchTests(GitCase):
             repo.push()
             self.app_with(repo, key=name)
             g, diags = self.resolve_deps(mode="fetch")
-            self.assertEqual([c for c, _ in codes(diags)], ["D009"], path)
+            self.assertEqual([c for c, _ in codes(diags)], ["K0201"], path)
             self.assertIn(why, diags.items[0].message)
             self.assertIn("safe names", diags.items[0].help)
             self.assertEqual([n for n in os.listdir(os.path.join(self.cache, "git", "src"))], [])
@@ -340,7 +340,7 @@ class GitFetchTests(GitCase):
                                       "v1", symlinks={"src/link": "a.charmi"})
         self.app_with(repo, key="sl")
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"], diags.render("short"))
         self.assertIn("symbolic link", diags.items[0].message)
         # A gitlink (mode 160000) entry.
         sub = gitrepo.make_bare_repo(self.repos, "gk", {"charmi.toml": pkg_toml("gk"), "src/a.charmi": ""}, "v1")
@@ -350,7 +350,7 @@ class GitFetchTests(GitCase):
         sub.push()
         self.app_with(sub, key="gk")
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"], diags.render("short"))
         self.assertIn("submodule", diags.items[0].message)
 
     def test_git_ignores_user_configuration(self):
@@ -371,7 +371,7 @@ class GitFetchTests(GitCase):
             else:
                 os.environ["GIT_CONFIG_GLOBAL"] = saved
 
-    def test_conflicting_urls_and_commits_are_d008(self):
+    def test_conflicting_urls_and_commits_are_k0101(self):
         r1 = self.make_repo("gl")
         r2 = self.make_repo("gl2", files={"charmi.toml": pkg_toml("gl")})
         self.write({"app/charmi.toml": pkg_toml("app", "0.1.0", f'mid = {{ path = "../mid" }}\nother = {{ path = "../other" }}\n'),
@@ -379,24 +379,24 @@ class GitFetchTests(GitCase):
                     **lib("mid", deps_text=f'gl = {{ git = "{r1.url}", tag = "v1" }}\n'),
                     **lib("other", deps_text=f'gl = {{ git = "{r2.url}", tag = "v1" }}\n')})
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"], diags.render("short"))
         # The same repository at two refs that name different commits.
         r1.branch("dev")
         r1.commit({"x": "x\n"}, "two")
         r1.push()
         self.write(lib("other", deps_text=f'gl = {{ git = "{r1.url}", branch = "dev" }}\n'))
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D008"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["K0101"], diags.render("short"))
         # ... and at two refs naming the same commit it is a diamond.
         self.write(lib("other", deps_text=f'gl = {{ git = "{r1.url}", rev = "{gitrepo.git(r1.work, "rev-parse", "v1")}" }}\n'))
         g, diags = self.resolve_deps(mode="fetch")
         self.assertEqual(diags.items, [], diags.render("short"))
 
-    def test_stale_and_missing_locks_are_d009_for_builds(self):
+    def test_stale_and_missing_locks_are_k0201_for_builds(self):
         repo = self.make_repo()
         self.app_with(repo)
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("charmi fetch", diags.items[0].help)
         self.assertEqual(diags.items[0].span.line, 6)
         self.resolve_deps(mode="fetch")
@@ -405,26 +405,26 @@ class GitFetchTests(GitCase):
         # A different requested ref, URL or a new name: stale.
         self.app_with(repo, 'tag = "v2"')
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("stale", diags.items[0].message)
         self.app_with(repo, key="other")
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         # Not cached.
         self.app_with(repo)
         gitrepo.rmtree_force(os.path.join(self.cache, "git", "src"))
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         self.assertIn("not in the package cache", diags.items[0].message)
 
-    def test_a_malformed_lock_is_d009(self):
+    def test_a_malformed_lock_is_k0201(self):
         repo = self.make_repo()
         self.app_with(repo)
         self.write({"app/charmi.lock": "version = [\n"})
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
         g, diags = self.resolve_deps(mode="fetch")
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
 
     def test_a_malformed_lock_is_reported_once(self):
         r1 = self.make_repo("one")
@@ -433,14 +433,14 @@ class GitFetchTests(GitCase):
                                                 f'two = {{ git = "{r2.url}", tag = "v1" }}\n'),
                     "app/src/main.charmi": MAIN, "app/charmi.lock": "version = [\n"})
         g, diags = self.resolve_deps()
-        self.assertEqual([c for c, _ in codes(diags)], ["D009"])
+        self.assertEqual([c for c, _ in codes(diags)], ["K0201"])
 
     def test_errors_in_a_git_dependency_name_the_package(self):
         repo = self.make_repo(files={"src/g.charmi": "pub fn triple(x: i32) i32 { x * 3 }\n"})
         self.app_with(repo)
         self.resolve_deps(mode="fetch")
         res, diags = self.compile()
-        self.assertEqual([c for c, _ in codes(diags)], ["P001"], diags.render("short"))
+        self.assertEqual([c for c, _ in codes(diags)], ["P0101"], diags.render("short"))
         self.assertIn("git " + repo.url, " ".join(diags.items[0].notes))
 
 

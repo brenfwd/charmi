@@ -2,7 +2,7 @@
 ``charmi.lock`` and the package cache (spec 7.3, 7.6; decisions D-424..;
 charmi0/deps.py).
 
-Manifest, lock and resolution errors (D004, D008, D009) are unit tests like
+Manifest, lock and resolution errors (K0001, K0101, K0201) are unit tests like
 tests/unit/test_packages.py's, not corpus cases.  Git is exercised offline:
 ``tests/gitrepo.py`` builds bare repositories in a temporary directory
 (``file://`` URLs, the clean git environment, a private package cache).
@@ -72,11 +72,11 @@ MAIN = "pub fn main() i32 { 0 }\n"
 
 
 # ---------------------------------------------------------------------------
-# charmi.toml: [dependencies] (D004)
+# charmi.toml: [dependencies] (K0001)
 
 
 # ---------------------------------------------------------------------------
-# Path dependencies: views, graph, errors (D008)
+# Path dependencies: views, graph, errors (K0101)
 
 
 def app(deps_text: str, name: str = "app") -> dict[str, str]:
@@ -178,7 +178,7 @@ class CommandTests(GitCase):
         self.app_with(repo)
         r = self.run_cli("build", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D009]", r.stderr)
+        self.assertIn("error[K0201]", r.stderr)
         r = self.run_cli("fetch", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("locked 1 package", r.stdout)
@@ -195,7 +195,7 @@ class CommandTests(GitCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_cli("update", "nope", "--package-cache", self.cache)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("D008", r.stderr)
+        self.assertIn("K0101", r.stderr)
         r = self.run_cli("fetch", "--verify", "--bogus")
         self.assertEqual(r.returncode, 2)
         r = self.run_cli("fetch", "--verify", "--package-cache", self.cache)

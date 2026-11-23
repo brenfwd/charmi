@@ -1,0 +1,148 @@
+// A value a std owner hands back keeps what it needs (decisions D-2850, the
+// neighbours of tests/run/borrow_owner_hands_back): it drops only the loan on
+// the owner itself, and holds every loan stored in the owner.
+// * A handle popped from a deque still borrows what its fiber borrows: writing
+//   that local while the handle lives is B0001.
+// * A reference into the deque (`front`) keeps the deque borrowed: pushing
+//   while it is used is B0002.
+// * A list cloned from a list over a local arena keeps the arena borrowed:
+//   releasing the arena while the clone lives is L0104.
+// * A payload cloned out of a `Shared` keeps the arena its list allocates from.
+// * A list cloned from under a `MutexGuard` keeps the arena the mutex's list
+//   allocates from borrowed (what the mutex holds, not the mutex itself: the
+//   clone cannot point into it, decision kept-arg-contents-escape): releasing
+//   the arena while the clone lives is L0104.
+// * A user function returning a handle of a fiber that borrows its deque
+//   argument is no std owner's method: its result keeps the deque borrowed.
+// expect-error: B0001 at line 46
+// expect-error: B0002 at line 62
+// expect-error: L0104 at line 78
+// expect-error: L0104 at line 96
+// expect-error: L0104 at line 110
+// expect-error: L0104 at line 132
+import std.collections.Deque
+import std.collections.List
+import std.fiber
+import std.fiber.JoinHandle
+import std.fiber.Scheduler
+import std.heap
+import std.sync.Mutex
+import std.sync.Shared
+
+fn popped_handle_borrows(env: &Env) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var q = Deque(JoinHandle(u32)).init(heap.page())
+    var x: u32 = 1
+    match s.spawn(65536, fn |&mut x| () u32 {
+        fiber.yield_now()
+        x = x +% 1
+        x
+    }) {
+        Ok(h) => match q.try_push_back(h) { Ok(_) => {}, Err((_, h2)) => { let _ = h2.join() } },
+        Err((_, f)) => { let _ = f },
+    }
+    match q.pop_front() {
+        Some(h) => {
+            x = 50  // <- B0001
+            let _ = h.join()
+        },
+        None => {},
+    }
+    let e = for h in q.drain() { let _ = h.join() }
+    e.free_empty()
+    s.close()
+    Ok({})
+}
+
+fn front_borrows() void {
+    var q = Deque(u32).init(heap.page())
+    let _ = q.push_back(1)
+    match q.front() {
+        Some(r) => {
+            let _ = q.push_back(2)  // <- B0002
+            let _ = *r
+        },
+        None => {},
+    }
+    q.deinit()
+}
+
+fn clone_keeps_arena() !usize {
+    var a = heap.Arena.init(heap.page())?
+    var xs = List(u8).init(a.allocator())
+    let _ = xs.push(7)
+    let cloned = xs.clone()
+    xs.deinit()
+    match cloned {
+        Ok(ys) => {
+            a.deinit()  // <- L0104
+            let n = ys.len()
+            ys.deinit()
+            Ok(n)
+        },
+        Err(e) => {
+            a.deinit()
+            Err(e)
+        },
+    }
+}
+
+fn shared_clone_keeps_arena() !usize {
+    var a = heap.Arena.init(heap.page())?
+    errdefer a.deinit()
+    let sh = Shared(List(u8)).new(heap.page(), List(u8).init(a.allocator()))?
+    let c = sh.clone()
+    sh.deinit()
+    a.deinit()  // <- L0104
+    let n = c.get().len()
+    c.deinit()
+    Ok(n)
+}
+
+fn guard_clone_keeps_arena() !usize {
+    var a = heap.Arena.init(heap.page())?
+    errdefer a.deinit()
+    let m = Mutex(List(u8)).init(List(u8).init(a.allocator()))
+    var g = m.lock()
+    let cloned = g.get().clone()
+    g.unlock()
+    m.into_inner().deinit()
+    a.deinit()  // <- L0104
+    var c = cloned?
+    let _ = c.push(1)
+    let n = c.len()
+    c.deinit()
+    Ok(n)
+}
+
+fn watch(s: &Scheduler, q: &Deque(u32)) ?JoinHandle(usize) {
+    match s.spawn(65536, fn |q| () usize { q.len() }) {
+        Ok(h) => Some(h),
+        Err((_, f)) => {
+            let _ = f
+            None
+        },
+    }
+}
+
+fn user_handle_borrows(env: &Env) !void {
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    var q = Deque(u32).init(heap.page())
+    let h = watch(&s, &q)
+    q.deinit()  // <- L0104
+    if h is Some(j) { let _ = j.join() }
+    s.close()
+    Ok({})
+}
+
+pub fn main(env: Env) !void {
+    errdefer env.finish()
+    popped_handle_borrows(&env)?
+    front_borrows()
+    let _ = clone_keeps_arena()?
+    let _ = shared_clone_keeps_arena()?
+    let _ = guard_clone_keeps_arena()?
+    user_handle_borrows(&env)?
+    env.finish()
+    Ok({})
+}

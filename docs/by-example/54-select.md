@@ -48,18 +48,18 @@ sealed: job 7 is still ours
 ```
 
 - `let v = rx.recv() => ..` runs when a value arrives; `rx.closed() => ..` when the channel is sealed and empty.
-  A `select` without the `closed()` arm of a channel it uses is an error (T071): Go's closed channel would be
+  A `select` without the `closed()` arm of a channel it uses is an error (T0807): Go's closed channel would be
   chosen again and again, here the end of the stream is written down.
-- `tx.send(v) => ..` runs when `v` was delivered; `v` must be a variable (T072).  In every other arm `v` was not
+- `tx.send(v) => ..` runs when `v` was delivered; `v` must be a variable (T0808).  In every other arm `v` was not
   sent and is still yours: a linear value must be sent again, returned or disposed there, or the compiler reports
-  it (L001).  `tx.closed()` runs when the receiver is gone, with `v` in hand.
+  it (L0001).  `tx.closed()` runs when the receiver is gone, with `v` in hand.
 - `after(d)` (a `Duration`) or `at(t)` (an `Instant`) fires when nothing else was ready in time; `else => ..`
-  runs at once when nothing is ready.  A `select` has at most one of each, and not both (T073).
+  runs at once when nothing is ready.  A `select` has at most one of each, and not both (T0809).
 - `break`, `continue`, `return` and `?` in an arm leave the loop or function around the `select`.
 - Among ready arms the choice is unspecified (random once the channels' waiters land, so no arm starves);
   `select biased { .. }` takes the first ready arm in written order, for priorities such as "shutdown before
   work".  `select` is an expression: `let x = select { .. }`.
-- A `closed()` arm inside a loop with an empty body would be chosen again at once on every round (W014).
+- A `closed()` arm inside a loop with an empty body would be chosen again at once on every round (T0810).
 - A channel is written as a variable or field (`rx`, `self.inbox`): it is read again on every round, and arms on
   the same text are one channel.  `after` and `at` read the real monotonic clock in this release (a manual
   test clock does not drive them yet).

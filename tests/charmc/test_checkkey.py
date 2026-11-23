@@ -27,7 +27,7 @@ key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and rea
 * `CHARMI_CHECK_VERIFY=1` checks every hit again and agrees; a corrupt pack is a miss;
 * a function whose check reported anything is not stored: its report comes back on every compile;
 * an accessor's body edited (range analysis reads it, D-1730) misses its callers' ranges checks: a
-  cached proof of `b.as_slice()[i]` under `i < b.len()` is P005 once `len` returns another field or
+  cached proof of `b.as_slice()[i]` under `i < b.len()` is P0001 once `len` returns another field or
   is no accessor (D-3250).
 
     CHARMC=build/dev/charmc uv run python -m unittest tests.charmc.test_checkkey
@@ -451,7 +451,7 @@ class CacheTests(unittest.TestCase):
             lab.write({"buf.charmi": ACC_BUF.replace("self.items.len }", body + " }")})
             edited = lab.check()
             self.assertEqual(edited.rc, 1, body + edited.err)
-            self.assertIn("P005", edited.err, body)
+            self.assertIn("P0001", edited.err, body)
             self.assertIn("main.charmi:4:", edited.err, body)
 
     def test_verify_agrees_with_every_hit(self) -> None:
@@ -459,7 +459,7 @@ class CacheTests(unittest.TestCase):
         lab.check()
         v = lab.check(extra={"CHARMI_CHECK_VERIFY": "1"})
         self.assertEqual(v.rc, 0, v.err)
-        self.assertNotIn("I001", v.err)
+        self.assertNotIn("I0001", v.err)
         self.assertEqual(v.hits, 0)
 
     def test_a_corrupt_pack_is_a_miss(self) -> None:
@@ -473,7 +473,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual((again.rc, again.hits, again.misses), (0, 0, first.misses))
 
     def test_a_reported_check_is_not_stored(self) -> None:
-        # `value` leaks a linear value: L001 on every compile, the other functions replayed.
+        # `value` leaks a linear value: L0001 on every compile, the other functions replayed.
         res = RES.replace("pub const R = struct", "pub const R = linear struct").replace(
             "pub fn value(r: &R) i32 { r.v }",
             "pub fn value(r: &R) i32 { r.v }\n\npub fn drop(r: R) void { let R { v: _ } = r }\n\n"
@@ -484,7 +484,7 @@ class CacheTests(unittest.TestCase):
         lab = CacheLab(self, {"main.charmi": prog, "util.charmi": UTIL, "res.charmi": res})
         first = lab.check()
         self.assertEqual(first.rc, 1)
-        self.assertIn("L001", first.err)
+        self.assertIn("L0001", first.err)
         second = lab.check()
         self.assertEqual((second.rc, second.err), (first.rc, first.err))
         self.assertGreater(second.hits, 0)
