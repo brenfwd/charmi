@@ -29,7 +29,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import run_tests  # noqa: E402
 
-PINNED_RE = re.compile(r"^(\s*//\s*expect-(?:error|warning|message)\s*:\s*[A-Z][0-9]{3}\s+)at\s+line\s+([0-9]+)"
+PINNED_RE = re.compile(r"^(\s*//\s*expect-(?:error|warning|message)\s*:\s*[A-Z][0-9]{4}\s+)at\s+line\s+([0-9]+)"
                        r"(\s+in\s+(<std>/[^\s:]+))")
 
 

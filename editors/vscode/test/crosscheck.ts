@@ -237,7 +237,7 @@ async function main(): Promise<number> {
   let failures = 0;
   for (const f of files) {
     const lex = lexed[f];
-    const lexErrors = lex.errors.filter((e) => /^S00[2-6]$|^S0007$/.test(e.code));
+    const lexErrors = lex.errors.filter((e) => /^S000[2-7]$/.test(e.code));
     if (lexErrors.length > 0) {
       skipped++;
       continue;

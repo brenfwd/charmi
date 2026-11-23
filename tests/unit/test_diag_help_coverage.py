@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SRC = os.path.join(ROOT, "charmc", "src")
 CODES = os.path.join(SRC, "codes.charmi")
 
-CODE = re.compile(r'"([A-Z]\d{3})"')
+CODE = re.compile(r'"([A-Z]\d{4})"')
 # A help or a note attached in the call or the statements after it.
 HELP = re.compile(
     r"set_help|add_note|error_help|err_help|_help\b|\bhelps?\b|Some\(h\w*\??\)|,\s*hp\)|\bnotes?\b|\bhint",
@@ -35,7 +35,6 @@ CALL = re.compile(r"\b(error|err|warning|warn|fail|report|diag)\w*\(", re.IGNORE
 
 # Codes whose diagnostics need no help line, with the reason.
 ALLOWED = {
-    "I0002": "internal compiler error: the user reports it, there is nothing to write instead",
     "K0107": "a feature notice whose message is the whole story (`--explain` covers it)",
     "F0002": "a `charmi audit` violation line, not a diagnostic: the line names the `[audit] allow_unsafe` setting to edit",
     "F0003": "a `charmi audit` violation line, not a diagnostic: the line names the missing `// SAFETY:` comment to add",
@@ -56,14 +55,14 @@ HELPED_ELSEWHERE: dict[str, str] = {
 
 def codes() -> list[str]:
     with open(CODES, encoding="utf-8") as f:
-        head = f.read().partition("pub const WARNING_CODES")[0]
-    return re.findall(r'^\s*\("([A-Z]\d{3})",', head, re.MULTILINE)
+        head = f.read().partition("pub const CODE_NAMES")[0]
+    return re.findall(r'^\s*\("([A-Z]\d{4})",', head, re.MULTILINE)
 
 
 def sources() -> list[str]:
     out = []
     for d, _, files in os.walk(SRC):
-        out += [os.path.join(d, f) for f in files if f.endswith(".charmi") and f != "codes.charmi"]
+        out += [os.path.join(d, f) for f in files if f.endswith(".charmi") and f not in ("codes.charmi", "legacy_codes.charmi")]
     return sorted(out)
 
 
@@ -158,6 +157,14 @@ def occurrences(path: str):
             yield m.group(1), i + 1, helped, bool(CALL.search(before))
 
 
+def pending_split_codes() -> set[str]:
+    """Codes the w23 mapping adds by `split` that no emitter reports yet: a later lane carves them out of their old
+    code (tools/codes/mapping.tsv), and they are checked like any code once a call site names them."""
+    with open(os.path.join(ROOT, "tools", "codes", "mapping.tsv"), encoding="utf-8") as f:
+        split = {line.split("\t")[1] for line in f if line.rstrip("\n").split("\t")[5:6] == ["split"]}
+    return split - {code for p in sources() for code, _, _, _ in occurrences(p)}
+
+
 def helped_codes() -> set[str]:
     return {code for p in sources() for code, _, helped, _ in occurrences(p) if helped}
 
@@ -165,7 +172,10 @@ def helped_codes() -> set[str]:
 class DiagnosticHelpCoverage(unittest.TestCase):
     def test_every_code_has_a_help_or_note(self) -> None:
         helped = helped_codes()
-        missing = [c for c in codes() if c not in helped and c not in ALLOWED and c not in HELPED_ELSEWHERE]
+        pending = pending_split_codes()
+        missing = [
+            c for c in codes() if c not in helped and c not in ALLOWED and c not in HELPED_ELSEWHERE and c not in pending
+        ]
         self.assertEqual(
             missing,
             [],

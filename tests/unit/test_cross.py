@@ -337,7 +337,7 @@ class TripleTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertNotIn("I0001", r.stderr)
-                self.assertRegex(r.stderr, r"error\[D0(02|05|28)\]")
+                self.assertRegex(r.stderr, r"error\[F0(201|203|204)\]")
 
     def test_test_target_flags(self):
         foreign = "x86_64-linux" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host

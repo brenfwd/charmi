@@ -175,15 +175,15 @@ BACKEND_CODES = ("P0202",)
 DIRECTIVE_RE = re.compile(r"^\s*//\s*((?:expect|run|c)-[a-z]+)\s*:(.*)$")
 # `at line N`, or for a std file (D-1482) `at fn NAME`: group 2 is the line, group 3 the NAME.
 LOCATION = r"at\s+(?:line\s+([0-9]+)|fn\s+([A-Za-z_][\w.]*))"
-EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s+(\S+))?\s*$")
+EXPECT_ERROR_RE = re.compile(r"^\s*([A-Z][0-9]{4})\s+" + LOCATION + r"(?:\s+in\s+(\S+))?\s*$")
 EXPECT_EXIT_RE = re.compile(r"^\s*(-?[0-9]+)\s*$")
 # `// expect-message: CODE at line N [in FILE]: TEXT` (phase 11a, D-1601).
-EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{3})\s+" + LOCATION + r"(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
+EXPECT_MESSAGE_RE = re.compile(r"^\s*([A-Z][0-9]{4})\s+" + LOCATION + r"(?:\s+in\s+([^\s:]+))?\s*:\s?(.*?)\s*$")
 # `// <- L0001` or `// <- L0001, L0002`, optionally followed by free text.
-MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)?")
-CODE_RE = re.compile(r"[A-Z][0-9]{3}")
+MARKER_RE = re.compile(r"//\s*<-\s*([A-Z][0-9]{4}(?:\s*,\s*[A-Z][0-9]{4})*)?")
+CODE_RE = re.compile(r"[A-Z][0-9]{4}")
 # `# <- K0001` in charmi.toml (a package test's manifest).
-TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{3}(?:\s*,\s*[A-Z][0-9]{3})*)")
+TOML_MARKER_RE = re.compile(r"#\s*<-\s*([A-Z][0-9]{4}(?:\s*,\s*[A-Z][0-9]{4})*)")
 KNOWN_DIRECTIVES = ("output", "exit", "error", "warning", "stderr", "run-args", "run-stdin", "run-env", "run-hosts",
                     "run-timeout",
                     "c-source", "c-bindgen", "compiler")
@@ -757,7 +757,7 @@ def triple_key(t: tuple[str, str, int | str]) -> tuple[str, int, str, str]:
 
 # `path:line:col: severity[CODE]: message` (diagnostics.render_short)
 SHORT_DIAG_RE = re.compile(
-    r"^(.+?):([0-9]+):([0-9]+): (error|warning|note)\[([A-Z][0-9]{3})\]: (.*)$"
+    r"^(.+?):([0-9]+):([0-9]+): (error|warning|note)\[([A-Z][0-9]{4})\]: (.*)$"
 )
 
 
@@ -1790,7 +1790,7 @@ def judge_run_variant(case: TestCase, spec: CaseSpec, opts: Options, b: Build) -
 
 
 # `error[CODE]: message` and `  --> path:line:col` of the human format (phase 11a).
-HUMAN_HEAD_RE = re.compile(r"^(error|warning)\[([A-Z][0-9]{3})\]: ")
+HUMAN_HEAD_RE = re.compile(r"^(error|warning)\[([A-Z][0-9]{4})\]: ")
 HUMAN_AT_RE = re.compile(r"^\s*--> (.+?):([0-9]+):([0-9]+)\s*$")
 
 
@@ -1808,7 +1808,7 @@ def parse_human_diagnostics(text: str) -> list[HumanDiag]:
     `error[CODE]:` line to the next one; its primary span is its first `-->`."""
     out: list[HumanDiag] = []
     lines: list[str] = []
-    for raw in text.split("\n") + ["error[X000]: end"]:
+    for raw in text.split("\n") + ["error[X0000]: end"]:
         line = raw.rstrip("\r")
         m = HUMAN_HEAD_RE.match(line)
         if m is not None:

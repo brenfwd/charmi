@@ -177,7 +177,7 @@ class ParseDirectiveTests(unittest.TestCase):
             "// expect-error: L0001 line 3\n",
             "// expect-error: l0001 at line 3\n",
             "// expect-error: L0001 at line\n",
-            "// expect-error: L0011 at line 3\n",
+            "// expect-error: L00011 at line 3\n",
         ):
             exp = rt.parse_expectations(bad)
             self.assertEqual(exp.errors, [], bad)

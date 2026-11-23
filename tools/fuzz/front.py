@@ -4,7 +4,7 @@ It takes real Charmi sources (tests/run, docs/by-example, examples), mutates and
 deletion and duplication, statements spliced between files, swapped literals and operators, deep nesting, unicode
 in strings and identifiers, truncation -- and runs the compiler on each input against four oracles:
 
-  check  `charmc check FILE` exits 0 or 1: no internal error (I0001/I0002, exit 2), no signal, no hang;
+  check  `charmc check FILE` exits 0 or 1: no internal error (I0001, exit 2), no signal, no hang;
   idem   on an input `charmc fmt -` accepts, fmt(fmt(x)) == fmt(x);
   same   fmt's output still checks, with the same diagnostic codes as the input;
   lsp    `charmc lsp --stdio` answers didOpen with diagnostics and textDocument/documentSymbol without dying.
@@ -231,7 +231,7 @@ class Run:
 
     @property
     def codes(self) -> list[str]:
-        return sorted(set(re.findall(r"(?:error|warning)\[([A-Z]\d{3,4})\]", self.out + self.err)))
+        return sorted(set(re.findall(r"(?:error|warning)\[([A-Z]\d{4})\]", self.out + self.err)))
 
 
 def run(argv: list[str], stdin: str | None = None, cwd: str | None = None, timeout: float = CHILD_TIMEOUT) -> Run:
@@ -247,7 +247,7 @@ def failure_line(r: Run) -> str:
     """The line of `r`'s standard error (`check` prints diagnostics on standard output) that says what went
     wrong."""
     text = r.err + ("\n" + r.out if r.status != 0 else "")
-    for pat in (r"I00\d.*", r"(?i)panic.*", r"(?i)internal.*", r"(?i)unreachable.*", r"(?i)assert.*",
+    for pat in (r"I0001.*", r"(?i)panic.*", r"(?i)internal.*", r"(?i)unreachable.*", r"(?i)assert.*",
                 r"(?i)error.*"):
         m = re.search(pat, text)
         if m:
@@ -261,7 +261,7 @@ def crash_kind(r: Run) -> str | None:
         return "timeout"
     if r.status < 0:
         return f"signal {-r.status}"
-    if r.status == EXIT_INTERNAL or re.search(r"\b(?:error|warning)\[I00[12]\]", r.err):
+    if r.status == EXIT_INTERNAL or re.search(r"\b(?:error|warning)\[I0001\]", r.err):
         return "internal"
     if r.status not in (0, 1):
         return f"exit {r.status}"
@@ -393,7 +393,7 @@ class Lsp:
             res = (f"exit {c.proc.poll()}", "")
         with c.lock:
             tail = [ln for ln in c.stderr_lines[-40:] if ln.strip()]
-        line = next((ln for ln in tail if re.search(r"(?i)panic|I00\d|internal|unreachable|assert", ln)),
+        line = next((ln for ln in tail if re.search(r"(?i)panic|I0001|internal|unreachable|assert", ln)),
                     tail[-1] if tail else "")
         self.close()
         return (res[0], res[1] + " " + line.strip())

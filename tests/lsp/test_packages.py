@@ -374,7 +374,7 @@ class EmbedPackageTest(unittest.TestCase):
             f.write("abcd")
         self.c.notify("workspace/didChangeWatchedFiles", {"changes": [{"uri": data_uri, "type": 2}]})
         diags = self.c.diagnostics_for(main)
-        self.assertEqual(sorted(d["code"] for d in diags), ["C0201", "C0005"], diags)
+        self.assertEqual(sorted(d["code"] for d in diags), ["C0005", "C0201"], diags)
         self.c.sync()
         others = [n for n in self.c.notifications if n.get("method") == "textDocument/publishDiagnostics"
                   and n["params"]["uri"] == other]

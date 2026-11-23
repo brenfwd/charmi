@@ -283,7 +283,7 @@ class StatusAndJsonTests(CharmiTest):
         d = events[0]
         self.assertEqual((d["type"], d["level"], d["file"]), ("diagnostic", "error", "src/main.charmi"))
         self.assertNotIn("[", d["level"])  # the code is its own field
-        self.assertRegex(d["code"], r"^[A-Z]\d{3}$")
+        self.assertRegex(d["code"], r"^[A-Z]\d{4}$")
         self.assertIsInstance(d["line"], int)
         self.assertIsInstance(d["column"], int)
         self.assertIsInstance(d["labels"], list)

@@ -145,7 +145,7 @@ class GenerateTest(unittest.TestCase):
         return sorted(d.get("code") for d in self.diags if d.get("severity") == 1)
 
     def test_before(self):
-        self.assertEqual(self.codes(), ["T0404"] * 6 + ["T0202"] * 4)
+        self.assertEqual(self.codes(), ["T0202"] * 4 + ["T0404"] * 6)
 
     def test_missing_fields_one_line(self):
         acts = self.actions_at("Point { x: 0 }", 3)
@@ -154,7 +154,7 @@ class GenerateTest(unittest.TestCase):
         self.assertFalse(acts[0].get("isPreferred"))  # placeholders: never applied silently
         text, errors = self.after(acts[0])
         self.assertIn("    Point { x: 0, y: 0, label: None, on: false }\n", text)
-        self.assertEqual(sorted(errors), ["T0404"] * 5 + ["T0202"] * 4)
+        self.assertEqual(sorted(errors), ["T0202"] * 4 + ["T0404"] * 5)
 
     def test_missing_fields_multi_line(self):
         acts = self.actions_at("        y: 2\n    }", 4)
