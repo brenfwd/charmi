@@ -732,6 +732,18 @@ class SemaTests(Tmp):
         self.assertNotIn("opt-unwrap", r.stderr)
         self.assertNotIn("no-go", r.stderr)
 
+    def test_too_many_errors_are_printed_with_plugins_on(self) -> None:
+        # The plugins' own analysis of a program with MAX_ERRORS errors stops early (`TooManyErrors`): charmc check
+        # used to end in I0001 with no diagnostic printed (w23 r-split-3).
+        pkg = self.package()
+        self.write("pkg/src/main.charmi",
+                   "pub fn main() void {\n" + "".join(f'    let x{i}: u8 = "s"\n' for i in range(60)) + "}\n")
+        r = check(["src/main.charmi"], pkg)
+        self.assertNotIn("I0001", r.stderr)
+        self.assertEqual(r.stderr.count("error[T0001]"), 50, r.stderr[-2000:])
+        self.assertIn("error: aborting due to 50 previous errors", r.stderr)
+        self.assertNotEqual(r.returncode, 0)
+
     def test_without_plugins_check_is_unchanged(self) -> None:
         pkg = self.package()
         self.write("pkg/charmi.toml", '[package]\nname = "p"\n')
