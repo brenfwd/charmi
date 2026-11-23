@@ -1,6 +1,6 @@
-## Threads and synchronization (phase 6d)
+## Threads and synchronization
 
-`import std.thread` starts threads; decisions D-350..D-360 give the details.
+`import std.thread` starts threads.
 
 * `thread.spawn(alloc, stack_size, fn |x| () R { .. })` runs the closure on
   a new thread with its own stack and gives `(SpawnError, F)!JoinHandle(R)`:
@@ -43,8 +43,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   `.Acquire`, `.Release`, `.AcqRel`, `.SeqCst`); `sync.fence(order)`.
 * `Mutex(T)`: `lock()` gives a linear `MutexGuard(T)` (`get`, `get_mut`,
   `unlock`); `try_lock()` an `?MutexGuard(T)`; `m.with(f)` runs the closure
-  `f` on `&mut T` under the lock and returns its result (`f` may capture;
-  D-1772).  For a longer critical section write `var g = m.lock()` then
+  `f` on `&mut T` under the lock and returns its result (`f` may capture).  For a longer critical section write `var g = m.lock()` then
   `defer g.unlock()` (11c).  On a fiber, `fiber.with_lock(T, &m, f)` waits
   as `fiber.lock` does, letting other fibers run:
 
@@ -77,14 +76,14 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   channel, so in v1 the threads that share one run in a `thread.Scope` (or
   the channel lives in a `Box` that outlives them).
 * `Shared(T)`: an immutable `T` shared by counted handles, on one thread
-  or many (Rust's `Arc`; D-1791).  `Shared(T).new(alloc, x)?` makes the
+  or many (Rust's `Arc`).  `Shared(T).new(alloc, x)?` makes the
   first handle (`try_new` hands `x` back on failure), `h.get()` gives `&T`,
   `h.clone()` one more handle to the same value (no copy, cannot fail),
   `h.count()` the number of handles.  Each handle is linear and released
   by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
   the block, or `h.into_inner()` gives it back (`None` while other handles
   live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
-  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C0005, D-3475):
+  No `Shared`, `Tx` or `Rx` may hold a `thread.ScopedHandle` (C0005):
   a cycle through a `Mutex` would leak it; join the thread and share its result.
   `Send` and `Sync` iff `T` is both, so a `Shared(List(u8))` made from
   `heap.page()` moves into `thread.spawn` closures: encode a message once,
@@ -110,8 +109,7 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   ```
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
-parking lot of POSIX mutexes and condition variables (no raw system call,
-decisions D-458), on macOS its address waits;
+parking lot of POSIX mutexes and condition variables (no raw system call), on macOS its address waits;
 the process allocator behind `env.allocator()` is thread-safe (the
 platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
 per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and

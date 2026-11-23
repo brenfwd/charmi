@@ -15,11 +15,11 @@ pub fn main(env: Env) !void {
 ```
 
 `io.println(out, "format", args..)` / `io.print` format like `fmt` (checked at compile time) and write to a writer
-reference (Phase 11w, D-1824); `Stdout.println(x)` writes bytes or a formattable value (`fmt(..)`, a `Str`) and a
-newline, and `fmt(..).write_to(w)` takes a writer reference or a `dyn io.Writer` (D-1829).  Strings: a literal is a
-`Str` where one is expected, and `&"lit"` a `&Str` (`m.get(&"key")`, D-2748); `==`, `<` and the other orderings (D-2747) and string patterns compare a `Str` and a `String` by their bytes, `==` also inside
-tuples, arrays and options (D-1822, D-1823, D-1829); `Str` and `String` share one method name per operation (D-1825).  `x.len` on a struct with no visible `len` field and a `len(self)` method is `x.len()`, so `xs.len` is the length of
-slices, arrays and std's containers alike (D-1828).
+reference; `Stdout.println(x)` writes bytes or a formattable value (`fmt(..)`, a `Str`) and a
+newline, and `fmt(..).write_to(w)` takes a writer reference or a `dyn io.Writer`.  Strings: a literal is a
+`Str` where one is expected, and `&"lit"` a `&Str` (`m.get(&"key")`); `==`, `<` and the other orderings and string patterns compare a `Str` and a `String` by their bytes, `==` also inside
+tuples, arrays and options; `Str` and `String` share one method name per operation.  `x.len` on a struct with no visible `len` field and a `len(self)` method is `x.len()`, so `xs.len` is the length of
+slices, arrays and std's containers alike.
 
 Checkpoint 1 uses a reduced form with no std: `extern "c" { fn puts(s: *u8) i32 }` and `pub fn main() i32`.
 
@@ -94,7 +94,7 @@ comptime { std.meta.assert(P.linear) }
 
 ### 9.5 TCP echo server (threads)
 
-`main` owns the `Env` and `serve` the listener and the handles. Each value gets a `defer` right after it is made, which releases it at every exit of its function (`?`, `return Err(..)`, the end; 4.6, 4.7). A `JoinHandle` is not disposable, so it is stored with `try_push`, whose failure hands it back, and released by draining (decisions D-241).
+`main` owns the `Env` and `serve` the listener and the handles. Each value gets a `defer` right after it is made, which releases it at every exit of its function (`?`, `return Err(..)`, the end; 4.6, 4.7). A `JoinHandle` is not disposable, so it is stored with `try_push`, whose failure hands it back, and released by draining.
 
 ```
 import std.net

@@ -1,4 +1,4 @@
-## Formatter (phase 5.2, `charmi0/fmt/`; D-296..D-317, docs/style.md)
+## Formatter (`charmi0/fmt/`, docs/style.md)
 
 ```
 charmi0/fmt/
@@ -16,8 +16,8 @@ the tests call it.  It never runs resolve, sema or the CIR.
 
 1. **Ignore directive and normalization.**  `has_ignore_directive` scans the
    text (line 1, a line of the leading comment block after a blank line, or
-   the last non-empty line, D-308): status `SKIPPED`.  `normalize` drops a
-   BOM and turns `\r\n` into `\n`; a remaining lone `\r` is `LONE_CR` (D-307).
+   the last non-empty line): status `SKIPPED`.  `normalize` drops a
+   BOM and turns `\r\n` into `\n`; a remaining lone `\r` is `LONE_CR`.
    Every offset below is in the normalized text.
 2. **Trivia lexing and parsing.**  `lexer.lex(src, diags, TriviaSink())`
    then `parser.Parser(...).parse_module()`; any error diagnostic is
@@ -37,7 +37,7 @@ the tests call it.  It never runs resolve, sema or the CIR.
    `SUFFIX`.  `leading(allow_blank)` emits own-line comments at a statement /
    item / member boundary (with kept blank lines), `leading(.., dangling=True)`
    those before a closer at the inner indentation.  `synth` texts, `tok_if_break`
-   and `skip` are the only divergences (D-296).  `verbatim(start, end)` emits
+   and `skip` are the only divergences.  `verbatim(start, end)` emits
    a raw group or `quote` body as one `TEXT` (`verbatim`, its inner token and
    comment offsets in `inner`), `raw_string()` a `\\` string re-indented
    line by line with a `FORCE_NL` after it.  Sorted imports are emitted out
@@ -68,15 +68,15 @@ the tests call it.  It never runs resolve, sema or the CIR.
    whose concatenation lexes differently (`would_merge`, cached).  The printer
    also fills `offset_map` (each `TEXT` / `SUFFIX` with a `src`, and every
    inner offset of a verbatim region).
-6. **The safety net** (D-297): the output is lexed and parsed again; it
+6. **The safety net**: the output is lexed and parsed again; it
    must parse, be `equiv.equivalent` (fields ignored by annotated type --
    `Span`, `Span | None`, `list[Span]` -- plus `IGNORED_FIELDS`; tokens by
    `(kind, text, nl_before)`, a `StructLit.raw` by its `(kind, text)`
-   sequence (D-318); import runs as multisets; an iterative walk)
+   sequence; import runs as multisets; an iterative walk)
    and hold the same comments.  Otherwise I0001 and the input is returned.
-   The cycle collector is off while a file is formatted (D-312).
+   The cycle collector is off while a file is formatted.
 
-The CLI (`fmt/cli.py`, D-309, D-310) parses its own arguments, walks
+The CLI (`fmt/cli.py`) parses its own arguments, walks
 directories (sorted, no dot-directories, `node_modules` or symlinked
 directories, deduplicated by real path) or the package of the working
 directory (`project.find_manifest`: `[source] roots` and `tests/`), and
@@ -84,7 +84,7 @@ writes a changed file atomically (`write_atomic`: real path, `os.access`,
 `mkstemp` in the target's directory, write, `fsync`, `copymode`,
 `replace_file` -- a separate function so a test can fail it).
 
-The relocation script (`tests/fmt_relocate.py`, D-316) formats the
+The relocation script (`tests/fmt_relocate.py`) formats the
 repository's trees and keeps the test expectations true: it runs each
 test that names lines with run_tests.py's own command on the unformatted
 tree, maps every diagnostic's start through its file's `offset_map` (the

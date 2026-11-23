@@ -1,6 +1,6 @@
-## Cryptography (phase 6f)
+## Cryptography
 
-`std.crypto` (decisions D-368..D-374) has secure random numbers,
+`std.crypto` has secure random numbers,
 constant-time helpers, `Secret(N)` key material, AES-256-GCM and
 ChaCha20-Poly1305 for new protocols, and AES-128-CFB8 and RSA PKCS#1 v1.5
 for old protocols that require them (std.pipe's layers over them:
@@ -127,7 +127,7 @@ g.deinit()
   padding decrypts to a random-looking message rather than an error, so a
   wrong key is noticed by the protocol later.  No OAEP, signatures or PEM
   in v1.
-* **`Secret(N)`** (`std.crypto.secret`, D-1890) holds key material:
+* **`Secret(N)`** (`std.crypto.secret`) holds key material:
   linear (no implicit copy; `duplicate()` is the explicit one), wiped by
   `deinit` (`ct.zero`), compared only in constant time (`eq`, `eq_bytes`),
   and never printed: `fmt("{}", &key)` or `{:?}` is a compile error

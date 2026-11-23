@@ -15,9 +15,9 @@ language of this repository:
   one token; its topic `_` is `variable.language.wildcard`), primitive and
   PascalCase types, function declarations, parameters and calls, closures with
   capture lists, `linear struct`/`enum`/`union`, `interface`
-  (`storage.type.interface`, phase 4g), `dyn` views (`storage.modifier.dyn`,
-  phase 4h: `dyn Writer`, `dyn &Shape` with the `&` as the borrow operator,
-  `dyn Writer(&mut f)`, `linear dyn I` -- phase 5c: also in every type
+  (`storage.type.interface`), `dyn` views (`storage.modifier.dyn`,
+  `dyn Writer`, `dyn &Shape` with the `&` as the borrow operator,
+  `dyn Writer(&mut f)`, `linear dyn I`, also in every type
   position, `t: linear dyn Task`, `[2]linear dyn Task`, `?linear dyn Task`,
   a result type), `comptime`, `unsafe`,
   `quote` splices (spec §6.4: `$x` and path splices `$f.name` / `$p.0`
@@ -30,8 +30,7 @@ language of this repository:
   net.http.client as hc`, `.*` on-demand imports) and `pub(package)` (also
   `pub(package) destructure`). Tokens the compiler's lexer rejects (bad
   escapes, digits outside the base, stray characters) are marked invalid.
-* **Raw brace groups** (spec §6.4, phase 4f, decisions D-180, D-189,
-  D-190): a `{ ... }` macro argument the compiler's lexer reads as a raw
+* **Raw brace groups** (spec §6.4): a `{ ... }` macro argument the compiler's lexer reads as a raw
   token tree is a `meta.group.raw.charmi` region -- after `(` or `,`, and on
   the same line after a call's `)` (`ensure({ x }, { y })`, `html() {
   <div>@#</div> }`, `List(u8) { len: 0 }`).  A `{` after a name is
@@ -68,18 +67,18 @@ language of this repository:
   their bindings (renaming `cond` renames `$cond`), the literal tokens are
   not; `Tokens`, `Ast(K)` and the other built-in types of macros hover with
   their fields and methods, `.` after a code value completes its API, and
-  `Ast(.` / `.parse(.` complete the `AstKind`s.  `test` blocks (phase 5a)
+  `Ast(.` / `.parse(.` complete the `AstKind`s.  `test` blocks
   are checked like `charmc check` checks them; hover on a test shows its
   error set and docs, `testing.` completes std.testing's API, `u32.` / `T.`
   complete `MIN`, `MAX`, `BITS`, `signed` and `child`, and each test gets a
   **Run test** code lens (the first one also **Run all tests**), which runs
   `charmc test FILE --filter NAME --exact` in a *Charmi Tests* terminal.
-* **Unsafe code lens** (phase 7b): a file with `unsafe` blocks, `unsafe fn`s
+* **Unsafe code lens**: a file with `unsafe` blocks, `unsafe fn`s
   or macros whose expansion makes `unsafe` gets an *N unsafe (M macro-made)*
   lens on its first line (the sites `charmc audit` lists), which runs
   `charmc audit FILE` in a *Charmi Audit* terminal; hover on such a macro
   call names the macro and its definition.
-* **Formatting** (phase 5.2): *Format Document*, *Format Selection* and
+* **Formatting**: *Format Document*, *Format Selection* and
   format on save (on by default) through the language server, in
   `charmc fmt`'s style -- see *Formatting* below.
 * **Editing support**: comment toggling, bracket matching and auto-closing,
@@ -107,7 +106,7 @@ code --install-extension ~/.cache/charmi-tmp/master-ci/charmi-latest.vsix
 `.vsix` yourself needs this repository (Bun, uv, and the charmc this
 checkout builds).
 
-The server is chosen in this order (decisions D-1458, D-2110):
+The server is chosen in this order:
 
 1. `charmi.server.command`, when you set it to anything but `charmi`: used as written, never replaced;
 2. `charmi` (or `charmc`) on `PATH`, then in `~/.local/bin`;
@@ -159,7 +158,7 @@ once.
 
 The bundled server is check only (no LLVM in WebAssembly): diagnostics, hover,
 go to definition, completion, symbols, rename and formatting all work, but it is
-about 1.2-1.5x slower than a native `-O2` charmi (decisions D-2110), its
+about 1.2-1.45x slower than a native `-O2` charmi, its
 diagnostics are those of the charmc the `.vsix` was built from (not of the
 compiler you build with), and the *Run test* / *Run bench* / audit lenses are
 labelled `(needs a native charmi)` because running tests and audits needs a
@@ -221,7 +220,7 @@ Examples:
 ## Formatting
 
 The language server formats Charmi in the one canonical style of
-`charmc fmt` (docs/style.md; phase 5.2): VS Code's own **Format Document**
+`charmc fmt` (docs/style.md): VS Code's own **Format Document**
 and **Format Selection** (which formats the whole top-level items the
 selection touches) use it, and the extension turns **format on save** on
 for Charmi files by default, together with 4-space indentation:
@@ -251,13 +250,13 @@ errors is not formatted (its diagnostics already show why), and a file with
 * **Charmi: Run Test** (`charmi.runTest`, arguments: the file and the test's
   name) and **Charmi: Run All Tests in File** (`charmi.runTests`, the file;
   without arguments the active file) — what the code lenses on `test`
-  blocks run, through `charmi.test.command` (phase 5a).
+  blocks run, through `charmi.test.command`.
 * **Charmi: Run Benchmark** (`charmi.runBench`, arguments: the file and the
   benchmark's name) — what the "Run bench" code lens on a `bench` block runs:
-  `charmc bench FILE --filter NAME --exact` (phase 12i, D-2069).
+  `charmc bench FILE --filter NAME --exact`.
 * **Charmi: Audit unsafe and FFI in File** (`charmi.audit`, the file; without
   an argument the active file) — what the unsafe code lens runs, through
-  `charmi.audit.command` (phase 7b).
+  `charmi.audit.command`.
 
 If the server cannot be started (no charmi checkout for the default settings,
 uv not found, missing working directory, unresolved `${workspaceFolder}`), a

@@ -1,4 +1,4 @@
-## Macros (phase 4f: raw arguments, splicing, hygiene; decisions D-180..D-189)
+## Macros (raw arguments, splicing, hygiene)
 
 * **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
   `ast.RawGroup` checked against a `comptime Tokens` parameter is an
@@ -12,7 +12,7 @@
   remaining parameter takes code (`Checker.struct_macro_call`).  The
   parser makes the paren-less call `name({ .. })` only of a
   struct-literal-shaped group of ordinary tokens that is no struct literal
-  (`Parser.parse_parenless`, `flat_raw_group`; D-190).  Every reading sets
+  (`Parser.parse_parenless`, `flat_raw_group`).  Every reading sets
   `RawGroup.read`; at the end of sema, `Checker.check_unread_groups`
   checks the groups of code no phase checked (untaken `comptime if`
   branches, uninstantiated generics, unused comptime fns): the callee is
@@ -21,7 +21,7 @@
   that depends on a comptime parameter is left alone.  It walks only the
   items with a group sema did not read: the parser lists, per item, the
   groups its parse made (`ast.Module.item_groups`, None for a fragment:
-  walk every item; phase 7c, it was a tenth of a rebuild).  When the file has
+  walk every item, it was a tenth of a rebuild).  When the file has
   syntax errors (sema does not run), `parser.parse` reports the
   struct-literal errors of a paren-less `P { .. }` of a `const` the file
   declares (`Parser.report_struct_fallbacks`).  A token of a group keeps
@@ -56,7 +56,7 @@
   being evaluated (`ident_ctx`, `gensym_ctx`: the interpreter's host
   interface for `std.meta.ident` / `gensym`).  M0003 beyond depth 128
   (`report_depth`).
-* **Spans** (D-184): a node of an expansion spans its tokens when the
+* **Spans**: a node of an expansion spans its tokens when the
   caller wrote all of them (inside `Expansion.call`), else the call, with
   a `diagnostics.ExpansionLink(macro, origin)` naming the macro whose
   `quote` made the origin token (`Remapper.exp_at`, by the token's
@@ -65,7 +65,7 @@
   from a node's (`kw_span`, a `?`, a capture name) keeps the link whole.
   `@embed_file` resolves a macro-made literal against the link's origin
   file.
-* **Hygiene** (D-185, D-190): `resolve.hkey(name, hyg)` keys every local
+* **Hygiene**: `resolve.hkey(name, hyg)` keys every local
   entry -- bindings, comptime parameters, local constants, closure
   captures and parameters (`sema.scope_entry`; `resolve.hkey_name` shows
   `tmp#3` as `tmp`); every name lookup of sema passes the name's
@@ -81,11 +81,11 @@
   pipeline's topic `_` is hygienic: `_` refers to the nearest `|>` of its
   context (`ast.Binary.hygiene`, `TopicCtx.hygiene`,
   `BodyChecker.topic_of`).
-* **Audit** (D-188): `hir.MacroOrigin` on `HBlock` / `HFunction` -- the
+* **Audit**: `hir.MacroOrigin` on `HBlock` / `HFunction` -- the
   macro whose `quote` wrote the `unsafe` keyword (by the token's context,
   so one an outer macro passed through an inner one is the outer's) --,
   `HFunction.unsafe_blocks`, and `hir.unsafe_sites(prog)` -- the input of
-  Phase 7's `charmi audit`.
-* **Tools** (D-189): `HProgram.expansions` (call, callee, signature,
+  `charmi audit`.
+* **Tools**: `HProgram.expansions` (call, callee, signature,
   text) and `raw_token_args` for the language server.
 

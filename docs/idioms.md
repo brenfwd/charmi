@@ -72,7 +72,7 @@ compiler's stages; a library should not copy that shape.
 
 *Look for:* `match r { Ok(_) => {}, Err(_) => return Err(X) }`, `Err(e) => return Err(ConnError.Io(e))`, and
 per-module adapter functions whose only job is to wrap one error into another (`fn oom(r: AllocError!void)
-Abort!void`, `fn proto(e: ProtoError) ConnError { .Proto(e) }`; before phase 11f charmc had 27 `fn oom*` adapters
+Abort!void`, `fn proto(e: ProtoError) ConnError { .Proto(e) }`; before `@from` charmc had 27 `fn oom*` adapters
 and 3,124 `oom(..)` calls).
 
 *Write:* mark the wrapping variant `@from` (rule E1); then `?` and `Err(e)` lift the lower error, and the adapter
@@ -133,7 +133,7 @@ and it keeps the happy path in one column.
 return Err(Abort.Internal))`: id lookups that cannot fail unless the compiler has a bug, each with its own
 fallback; arena accessors returning `E!&T` that exist only to hold that fallback.
 
-*Write:* mark the error enum's internal-error variant `@from(None)` once, and write `?` on the `?T` lookup (D-1660):
+*Write:* mark the error enum's internal-error variant `@from(None)` once, and write `?` on the `?T` lookup:
 
 ```charmi
 // before: charmc/src/checkers/borrow_fn.charmi:4172
@@ -171,7 +171,7 @@ sites read as the data access they are.
 ### E5. `defer x.deinit()` right after acquiring; `errdefer` only when success must not release
 
 *Look for:* the same `x.deinit()` written before several `return`s or `continue`s (265 charmc functions released a
-value on two or more exits before phase 11c); cleanup cascades where each early return repeats the previous one's
+value on two or more exits before `errdefer`); cleanup cascades where each early return repeats the previous one's
 releases plus one; an `errdefer x.deinit()` paired with a tail `x.deinit()`; a function split into an owner and a
 worker only so that the worker can return early.
 
@@ -269,7 +269,7 @@ let k = *(nkids.last() ?? &0)
 ```
 
 For an owned `?T` it is just `opt ?? 0`; with `?&T`, borrow the default (`?? &0`) or match.  When absence is an
-error, `opt.ok_or(.NotFound)?` turns the option into the function's `E!T` (11r, D-1771); `r.ok() ?? d` drops a free
+error, `opt.ok_or(.NotFound)?` turns the option into the function's `E!T` (11r); `r.ok() ?? d` drops a free
 error.
 
 *Why:* one line, and `??` evaluates its right side only when needed (so the default may be a call or a
@@ -293,7 +293,7 @@ let r = m ?? return add(out, "null")
 `?? return <expr>` may return any expression of the function's result type, including another call's
 `E!T` (`?? return self.times.push(s).map_err(oom)`).
 
-For any other pattern (a variant, a `Result`, a tuple of options) use `let PAT = e else { <leave> }` (D-1640):
+For any other pattern (a variant, a `Result`, a tuple of options) use `let PAT = e else { <leave> }`:
 `?? return` stays the spelling for a plain option, `let .. else` replaces the `match` whose other arm leaves.
 
 ```charmi
@@ -363,7 +363,7 @@ match (a, b) {
 `if c.kind == C_INT {..} if c.kind == C_PTR or ..` chains over integer tags (D1).
 
 *Write:* `match` on the real enum where the decision is made; if the same test is needed in many places, give the
-enum a predicate method once.  For a payload-free enum a one-off test is `a == b` (D-1670): `if o == Op.Add {..}`,
+enum a predicate method once.  For a payload-free enum a one-off test is `a == b`: `if o == Op.Add {..}`,
 `k == .Int`; an enum with payloads is tested with `is` (below).
 
 ```charmi
@@ -389,7 +389,7 @@ Comparing two payload-free enum values is `a == b`, never `(a as u32) == (b as u
 (untaken.hkind_of(ck, bc, h) as u32) == (k as u32)   untaken.hkind_of(ck, bc, h) == k
 ```
 
-A yes/no test is an `is` test (D-1630), not a `match` that returns `true` / `false`:
+A yes/no test is an `is` test, not a `match` that returns `true` / `false`:
 
 ```charmi
 // before: charmc/src/sema/methods.charmi (is_int_t, one of ~330 such matches)
@@ -415,7 +415,7 @@ match &mut self.dec {
 }
 ```
 
-Since D-1630 the empty-armed `match` is an `if` with an `is` test; a chain flattens the nesting (O3):
+The empty-armed `match` is an `if` with an `is` test; a chain flattens the nesting (O3):
 
 ```charmi
 // before
@@ -446,7 +446,7 @@ a free struct holding a raw handle (`fd: i32`) that must be closed.
 handle, a lock guard, an unanswered request (`linear struct { id: u32 }`, spec 4.5).  Plain data (ids, spans,
 numbers, views) stays free.  A linear type that std containers may destroy declares `pub const DISPOSABLE = true`
 with `deinit(self: Self) void` (spec 4.8).  The canonical `deinit` is the one the language server generates
-(D-1861: "Generate `deinit`"): one `let T { a, b: _, c } = self` (free and `&` fields bound to `_`), then the linear
+("Generate `deinit`"): one `let T { a, b: _, c } = self` (free and `&` fields bound to `_`), then the linear
 fields released in reverse declaration order, so a field added later fails to compile until it is released.
 
 *Why:* linearity is a promise to the reader that the value must be handed on or released; on plain data it is
@@ -539,7 +539,7 @@ fn add_time(self: &mut Self, name: u32, secs: f64) Abort!void {
 }
 ```
 
-*Sub-struct pattern (D-1740: disjoint-field receivers `self: &mut Self.{a, b}` were measured and rejected):* when a
+*Sub-struct pattern (disjoint-field receivers `self: &mut Self.{a, b}` were measured and rejected):* when a
 method must hold a borrow of one field (`for p in self.players.as_slice()`) while calling a `&mut self` helper that
 touches others, move the fields the helper uses into their own struct and call it through that field.  A method call
 on `self.outbox` borrows only `outbox`:
@@ -571,9 +571,8 @@ reference or slice) are for short-lived helpers: a formatter (`TyName`, S1), an 
 (`Reader.of(buf.as_slice())`), `Str`.
 
 *Why:* ids survive pushes to their arena and cost four bytes; a view cannot be returned unless it borrows from
-one parameter (B0102).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body
-(D-1720), so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
-`@noescape` promises do the same (`io.Writer.write`, `io.Reader.read`, D-1721, D-1722).  Use a view when the data
+one parameter (B0102).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body, so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
+`@noescape` promises do the same (`io.Writer.write`, `io.Reader.read`).  Use a view when the data
 lives no longer than the struct; ids when it outlives the call that made it.
 
 ### L6. Allocate with the allocator you were given; never `heap.page()` for scratch
@@ -583,9 +582,9 @@ csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
 
 *Write:* take the allocator from what you already have: a parameter, the context (`ck.alloc`), or the container you
 are extending (std containers keep it in a read-only `pub alloc` field; `xs.new_like()` is an empty container of
-`xs`'s type on it, D-1790).  `main` gets it from `env.allocator()` (the platform's malloc, or the checking Gpa under
+`xs`'s type on it).  `main` gets it from `env.allocator()` (the platform's malloc, or the checking Gpa under
 `--leak-check`).  Use an `Arena` only for a batch of allocations freed together (a per-request or per-function
-scratch arena that is `reset`), never as the allocator of a whole long run (D-1360: charmc's one arena per compile
+scratch arena that is `reset`), never as the allocator of a whole long run (charmc's one arena per compile
 kept every regrown list and scratch buffer until exit, 6.1 GB peak; the process allocator gives 1.27 GB).
 
 ```charmi
@@ -610,7 +609,7 @@ fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
 impossible to run under a test's allocator.
 
 *Not added:* `List(u8).init_in(self)` (any value with a `pub alloc` field) saved 3-4 characters on the common
-`init(ck.alloc)` and nothing on `init(alloc)` or `init(heap.page())`, so it was dropped (D-1790).
+`init(ck.alloc)` and nothing on `init(alloc)` or `init(heap.page())`, so it was dropped.
 
 ---
 
@@ -672,8 +671,7 @@ const CType = enum {
 *Why:* each kind carries exactly its data (no `count` on an `Int`), a new kind is a compile error at every `match`
 that forgot it (T0202), and the codes no longer need comments.
 
-A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`,
-D-1680), not a table of names searched with `mem.eql`.
+A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`), not a table of names searched with `mem.eql`.
 
 *Wire codes:* see D2 for kinds that are also wire numbers.
 
@@ -682,7 +680,7 @@ D-1680), not a table of names searched with `mem.eql`.
 *Look for:* `u8` / `u32` constants used as a protocol's or file format's codes, compared all over the code
 (`W_VARINT: u32 = 1` .. `W_SLOT`, examples/minecraft/src/mc/proto/types.charmi:43-54; NBT `TAG_*`).
 
-*Write:* an enum with explicit discriminants (`enum(u8)` sets the tag type, D-1671); `op as u8` is the wire byte and
+*Write:* an enum with explicit discriminants (`enum(u8)` sets the tag type); `op as u8` is the wire byte and
 `Op.try_from(b)` (an `?Op`) is the inverse; the rest of the program sees only the enum.
 
 ```charmi
@@ -718,7 +716,7 @@ field.
 comment saying "(`cir.NONE`: none)" (borrow.charmi:65 `origin: u32`).
 
 *Write:* give the id type a niche (D5) and store `origin: ?LoanId`.  The niche makes `?LoanId` exactly as big as
-the sentinel was (D-1711), so even a large, packed table has no reason to keep one.  The compiler then forces every
+the sentinel was, so even a large, packed table has no reason to keep one.  The compiler then forces every
 reader to handle the absent case.
 
 ```charmi
@@ -740,7 +738,7 @@ fallback); a forgotten `None` arm is a compile error.
 
 *Look for:* references or slices stored in long-lived records (L5); one id type used for two arenas.
 
-*Write:* one distinct id type per arena with a niche, and the arena as `Arena(T, Id)` (D-1710, D-1713): `push`
+*Write:* one distinct id type per arena with a niche, and the arena as `Arena(T, Id)`: `push`
 mints the id, `get(id)` needs no `as usize`, and passing a `TypeId` where a `FnId` is expected is a type error.
 
 ```charmi
@@ -758,7 +756,7 @@ let id = self.functions.push(f)?          // the accessor is gone: `c.functions.
 
 Keep ids comparison-only (a niche type has no arithmetic, T1103); when an id must be computed, compute on
 `id.raw()` and come back with `FnId.try_from(x)`.  charmc migrated its compiler ids to
-`distinct(.niche = u32.MAX) u32` in `charmc/src/support/ids.charmi` (11l, D-1714).
+`distinct(.niche = u32.MAX) u32` in `charmc/src/support/ids.charmi` (11l).
 
 ### D6. Carry bounds in `Range` types instead of re-checking
 
@@ -806,7 +804,7 @@ when the index is needed, `for i in 0..xs.len()` when only the index is needed, 
 mis-incremented.
 
 When the index itself is the point (two lists in step, a neighbour), index the list: `while i < xs.len() { ..
-xs[i] .. }` is proven (D-1730, D-1731), with no `.get(i) ?? ..`.  `Deque.len()`, `Str.len()` / `Str.as_bytes()`,
+xs[i] .. }` is proven, with no `.get(i) ?? ..`.  `Deque.len()`, `Str.len()` / `Str.as_bytes()`,
 and `String.len()` / `String.as_bytes()` carry the same length facts.
 
 ### I2. `for i in a..b` for counted loops
@@ -889,7 +887,7 @@ while i < xs.len() {
 
 After: `xs.sort_unstable_by_ctx(ds, fn (d, a, b) { mem.compare(u8, d.get_text(*a), d.get_text(*b)) == .Less })`.
 
-A closure passed to `sort_by` or `sort_by_key` may capture (`xs.sort_by(fn |by| (a, b) { a.size > by })?`, D-3031); when the
+A closure passed to `sort_by` or `sort_by_key` may capture (`xs.sort_by(fn |by| (a, b) { a.size > by })?`); when the
 comparison reads a table of other state, `sort_by_ctx` with a context type and an infallible accessor (`scores.of(i)`)
 keeps the closure one comparison.
 
@@ -922,7 +920,7 @@ struct; C0005 says so otherwise): order the fields widest first, or use a tuple.
 sema/coerce.charmi:240-256 is fourteen calls for one message); `push_u64`/`put_int`/`write_num` helpers (29 in
 charmc) that format numbers by hand.
 
-*Write:* `out.println("..", a, b)?` to print a line (D-1824; `io.println(&mut w, ..)` for any writer), `fmt("..", a, b).append_to(&mut s)?` into a `String`, `.append_to_bytes(&mut out)?` into a `List(u8)`, or
+*Write:* `out.println("..", a, b)?` to print a line (`io.println(&mut w, ..)` for any writer), `fmt("..", a, b).append_to(&mut s)?` into a `String`, `.append_to_bytes(&mut out)?` into a `List(u8)`, or
 `.write_to(w)?` into a `dyn io.Writer`.  A width known only at run time is `{:>w$}` with a `usize` named `w` in
 scope (`fmt("{:<col$}|{}", key, val)`), so columns need no padding loop.  A type
 that appears in messages gets a small view with a `format` method, returned by a method of the owner:
@@ -983,14 +981,14 @@ early proves `name[0]` and `name[1]`: no `get(..) ?? return false` is needed.
 charmc/src/checkers/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
 
 *Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of` on slices, and `==` for equality
-(`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on
-`Str` and `String` (one name each, D-1825): `trim`, `split_once("=")`, `starts_with("x")`, `strip_prefix`, `find`,
+(`s == "fn"`; not `mem.eql(u8, s, "fn")`); on
+`Str` and `String` (one name each): `trim`, `split_once("=")`, `starts_with("x")`, `strip_prefix`, `find`,
 `lines`, `chars`, `parse_int(10)`, `as_bytes()`; literals are `Str` arguments; `str.parse_int` / `parse_uint` on bytes;
 `std.ascii.is_digit/is_alpha/is_space` on bytes.
 
 *Why:* fewer lines to review, and the edge cases (empty input, all-whitespace) are tested once, in std.
 
-A keyword or command table is a `match` on the bytes (D-1680), not an if-chain:
+A keyword or command table is a `match` on the bytes, not an if-chain:
 
 ```
 // before                                            // after
@@ -1003,7 +1001,7 @@ if mem.eql(u8, s, "match") { return .Match }             "let" => .Let,
 ```
 
 and a single test of several spellings is `if arg is "-h" | "--help" { .. }`.  Both work on a `Str` too
-(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`, D-1822, D-1823); `==` works on a `String` too, a `match` on
+(`match cmd { "GET" => .., _ => .. }`, `cmd == "SET"`); `==` works on a `String` too, a `match` on
 one goes through `s.as_str()`.
 
 ### S4. Own text as `String`, borrow it as `[]u8` or `Str`
@@ -1013,7 +1011,7 @@ function that only reads it.
 
 *Write:* `String` (linear, UTF-8) for text you build, `Str` (free view, UTF-8) or `[]u8` to pass it on, `List(u8)`
 for binary data.  Functions that only read take `[]u8` / `Str`; a `Str` parameter takes a literal directly
-(`lookup("key")`, D-1821), so `Str.lit("key")` is only for a comptime value that is not a literal.
+(`lookup("key")`), so `Str.lit("key")` is only for a comptime value that is not a literal.
 
 ---
 
@@ -1110,7 +1108,7 @@ does the work; `std.str.fmt` (std/str.charmi:48) expands to a tuple, one `compti
 
 *Write:* `@compile_error_at(tok.span, "identifiers only")` pointing at the offending argument, with a message that
 names what was written and what is expected (CLAUDE.md, "Diagnostics are part of the feature").  Build the message
-with `std.meta.text.fmt`, which shows types by name (D-1751):
+with `std.meta.text.fmt`, which shows types by name:
 
 ```charmi
 // before (examples/minecraft mc.proto.codec, with a private `cat` writing comptime memory in `unsafe`)
@@ -1162,7 +1160,7 @@ scope (N0001), so the import list is the module's dependency list: keep it accur
 
 ### A1. Owners take their allocator at `init` and keep it
 
-*Write* (std convention, std/collections.charmi:1-20, D-241): a type that allocates takes an `Allocator` in
+*Write* (std convention, std/collections.charmi:1-20): a type that allocates takes an `Allocator` in
 `init(alloc)` / `with_capacity(alloc, n)` and stores it in a read-only `pub alloc` field; no other method takes
 one.  A free function that allocates takes `alloc: Allocator` as a parameter.  Nothing reaches for a global (there
 is none) or for `heap.page()` (L6).
@@ -1213,16 +1211,15 @@ llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
 
 *Write:* an enum per choice (`Case.Upper`) or a struct of named options with a constructor for the common case.
 A program's own options are such a struct too: `std.cli` reads it from the command line (`cli.parse(Config,
-&env)`, docs/std/22-command-lines.md "Command lines", D-1800) instead of an `if a == "--x"` chain.
+&env)`, docs/std/22-command-lines.md "Command lines") instead of an `if a == "--x"` chain.
 
 ### A7. Fields of linear types: `pub mut` for shared state, methods for invariants
 
 *Look for:* one-line accessors `pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }`; a write through an
 accessor next to a read through the field (`bc.v().dead_foreign = bc.v.dead_foreign +% 1`).
 
-*Write:* fields of a linear struct are read-only outside the module (D-086).  When other modules may change a field
-freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `pub mut` and let them use the field
-(D-1690); keep a method when a change must keep an invariant (`list.push`, `ds.report(..)` rather than
+*Write:* fields of a linear struct are read-only outside the module.  When other modules may change a field
+freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `pub mut` and let them use the field; keep a method when a change must keep an invariant (`list.push`, `ds.report(..)` rather than
 `ds.errors.push(..)`), and keep the field plain `pub` (or private) then.
 
 ```charmi
@@ -1250,7 +1247,7 @@ decides which parser reads the buffer, and the same cipher or compression flag c
 pub codec: pipe.Codec(P) })`, or `pipe.Lines` / `pipe.Delimited` / `pipe.Datagrams` for text and datagram
 protocols), read with `next()` / `read(E)`, write with `write_frame` / `write(P, &p)`.  When a message changes the
 protocol, enable the layer (`enable_key`) or, for a new framer, build the next stack and `old.upgrade_to(New, &mut new)?`:
-the unread bytes and the unsent output move over in order (D-2192).
+the unread bytes and the unsent output move over in order.
 
 *Why:* the stack owns the buffers, the bounds and the order of layers (checked at compile time), and the switch is
 one call at a frame boundary, instead of every parser re-deriving where the stream stands.
@@ -1282,7 +1279,7 @@ after `if x >= 0`, widen signed `x` with `x as usize` (or `x as u64`) instead of
 *Look for:* `xs.get(i) ?? return 0` or `*(xs.get(i) ?? &0)` where the line above proved `i < xs.len` or
 `i < xs.len()` (S2's before; the fallback is dead code that a reader must still check), `s.slice(k +% 1, s.len) ?? ""`
 after `mem.index_of`, or `usize.try_from(x) ?? ..` after `x >= 0`.  On a `List`, write `xs[i]`
-under the test: the length fact holds until something may change the list (D-1730).
+under the test: the length fact holds until something may change the list.
 
 ---
 
@@ -1337,7 +1334,7 @@ explicit work stack (charmc/CONVENTIONS.md).  A large `max_depth` multiplies the
 
 ### P5. Free as you go in long runs
 
-See L6 (D-1360): a run that allocates and frees per unit of work uses the process allocator; arenas are for work
+See L6: a run that allocates and frees per unit of work uses the process allocator; arenas are for work
 whose allocations all die together.
 
 ---
@@ -1410,7 +1407,7 @@ only for loop indexes and the parameters of tiny closures.
 | I4 | std bulk operations; deterministic order | |
 | I5 | `sort_by_key`, `sort_by_ctx` | |
 | I6 | tuple / struct / enum keys | |
-| S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C0005` span (D-1827); `out.println` method |
+| S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C0005` span; `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
 | S3 | std text functions | |
 | S4 | `String` owns, `[]u8`/`Str` borrow | |

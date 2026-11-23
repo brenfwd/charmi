@@ -1,4 +1,4 @@
-## Strings and printing (phase 11w, D-1820..D-1825)
+## Strings and printing
 
 `[]u8` is bytes, `Str` a free view of valid UTF-8, `String` the linear owner.  A string literal (or `@embed_file`)
 is a `Str` where one is expected, checked at compile time (T0403); run-time bytes go through `Str.from_utf8(b)?`.
@@ -21,7 +21,7 @@ binds the `Str` view; inside another value, a `String` is compared with `==`).
 Printing: `env.stdout().println("{} = {}", k, v)?` and `print(..)` format like `fmt` (checked at
 compile time) and write to any writer reference (`&mut out`, `&mut strbuf`).  `env.stdout().println(x)?` (also
 `Stderr`) writes bytes (`"done"`), a number or `bool` (`n`), or a formattable value (`fmt("n = {}", n)`, a `Str`) and a newline;
-`fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer` (D-1824, D-1829).
+`fmt(..).write_to(&mut out)?` takes a writer reference or a `dyn io.Writer`.
 
 A program's own status lines, where a failed write leaves nothing to do, use `env.println("listening on {}", a)`
 (also `print`, and `eprintln` / `eprint` for standard error): the same formatting, but `void`, so no `let _ =`.

@@ -22,7 +22,7 @@ Loading Charmi code at run time from a shared object built by Charmi (user 2026-
   loading one is `unsafe`, and `charmc audit` lists plugin loads.
 - Considered and not chosen: third-party loaders that bridge to the system `ld.so` from a static binary (for example
   detour, Cosmopolitan's `cosmo_dlopen`), FreeBSD's `rtld-elf` or bionic's linker (each is tied to its own libc), static
-  glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected, D-448).
+  glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected).
 
 ## Library metadata for prebuilt libraries (`.charmi.meta`)
 
@@ -39,18 +39,18 @@ source (packages are source, 7a; 7c caches the work), which several guarantees r
   - identity: compiler hash, target and features, a hash of the source it was built from.
 - **Exact compiler version only at first** (like Rust's rlib metadata); a stable format is a separate, later decision.
 - **Summaries are trusted, not verified,** so prebuilt dependencies appear in `charmc audit` as unverified surface.
-- Best written after Phase 8: charmc is where these structures are serialized.
+- Best written after the bootstrap: charmc is where these structures are serialized.
 
 ## Live reload for `@embed_dir` (user 2026-11-07: future work)
 
 rust-embed-style development mode: in a debug build, `@embed_dir`'s `Dir` reads the files from disk at run time
 so assets (CSS, HTML) can be edited without rebuilding.  Needs a filesystem capability (`env.fs()`), so the
 `Dir` API would gain a capability-taking variant, and debug and release would behave differently (a missing file
-is a compile error in release, a run-time `None` in live mode).  Revisit after phase 9a ships.
+is a compile error in release, a run-time `None` in live mode).  Revisit once live reload ships.
 
 ## A mimalloc-style correctness allocator (user 2026-11-07: future, after the bootstrap; no full port)
 
-Evolve std's correctness allocator (the Gpa behind `--leak-check` and `--c-malloc=charmi`, D-228, 7h's D-519..D-523)
+Evolve std's correctness allocator (the Gpa behind `--leak-check` and `--c-malloc=charmi`)
 toward mimalloc's design rather than porting mimalloc: free lists sharded per page, a separate free list for blocks
 freed by other threads (returned to the owning heap later), pages per size class inside larger segments, empty pages
 returned to the OS (`madvise`), a cache of large mappings, and branch hints / inlining control on the fast path.
@@ -74,7 +74,7 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
 - `--leak-check` wraps whatever allocator is chosen (counting layer) instead of replacing it, so a user allocator
   still gets leak reports;
 - checked like the built-ins: thread-safety required (`Sync`), stack bound (P0202) of its methods within what a C
-  caller leaves (D-336), no allocation from inside itself;
+  caller leaves, no allocation from inside itself;
 - follows CLAUDE.md's ergonomics gate (before/after: swapping in an arena-per-request or a bump allocator for a
   short-lived tool should be one line).
 
@@ -82,7 +82,7 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
 
 Zig's approach (`zig1.wasm` + its own wasm2c): keep a wasm build of the previous working compiler in the repository
 and bootstrap from it, so building Charmi from source needs a C compiler (or a wasm runtime) and LLVM, not Python
-or an earlier Charmi binary.  Replaces the Python seed charmi0 (tag `charmi0-seed-1`) as the root of the bootstrap (done: D-1951, and since D-3353 the only seed).
+or an earlier Charmi binary.  Replaces the Python seed charmi0 (tag `charmi0-seed-1`) as the root of the bootstrap (done; it is the only seed).
 Pieces:
 - a `wasm32-wasi` target for std and the compiler (spec §11's unticked "WebAssembly target"); LLVM 22.1.0 and
   llvmlite both have the WebAssembly backend (checked 2026-11-07).  Under WASI the seed has files, args and env but
@@ -100,10 +100,10 @@ Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility"
 
 ## Registry, publishing and signing (user 2026-11-07, 2026-11-11: future work)
 
-**Status (user decision 2026-11-11, D-2004).**  Phase 12's v0 is Go-style: dependencies are git repositories (or
+**Status (user decision 2026-11-11).**  The build tool's v0 is Go-style: dependencies are git repositories (or
 paths), versions are semver git tags, minimal version selection picks one version per package, `charmi.lock` pins
 commit and content hash, `charmi vendor` copies everything into the tree, private repositories use git's own
-authentication, and there is no registry and no server (docs/checklists/phase12-build-tool.md, slices 12c and 12g).
+authentication, and there is no registry and no server (docs/checklists/phase12-build-tool.md items 12c and 12g).
 What the 2026-11-07 entry asked for and v0 delivers: everyday commands (`add`, `remove`, `update`, `tree`, `vendor`,
 `new` / `init`), version resolution across the graph (MVS over tags instead of first-source-wins and `K0101`),
 workspaces and features (12e, 12f).  This entry keeps what comes after v0:
@@ -114,15 +114,15 @@ workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 - **`charmi publish` / `install`.**  Publishing from a clean checkout after `charmi test`; the compiler's public-API
   diff refusing a breaking change under a minor version bump; `install` / `uninstall` of a package's binaries.
 - **Identity beyond the repository URL.**  In v0 a package's identity is its repository URL, mapped mechanically to
-  the reverse-DNS convention (`github.com/foo/bar` is `com.github.foo.bar`, D-2004); a registry adds `[package] id`
+  the reverse-DNS convention (`github.com/foo/bar` is `com.github.foo.bar`); a registry adds `[package] id`
   ownership: namespace verification for a domain (`charmi namespace verify com.foo`, a DNS TXT record) and
-  `io.github.<user>.*` through the GitHub account (D-2002, D-2003).
+  `io.github.<user>.*` through the GitHub account.
 - **A checksum database or module proxy** (Go's sum.golang.org / proxy.golang.org): v0 trusts on first use
   knowingly (a warning when a tag's content differs from a hash seen before); a transparency-backed checksum
   database makes the first use trustworthy too.
 - **Side-by-side major versions** (Go's `/vN` module paths): v0 allows one major version of a package per build and
   names who wants which when two are asked for.
-- **Installing a toolchain.**  The toolchain pin (12n, D-2098) only notices a different compiler.  Fetching the pinned
+- **Installing a toolchain.**  The toolchain pin (12n) only notices a different compiler.  Fetching the pinned
   one (a release tag's binary, checked against the pin's hash; Go's `toolchain` download, rustup, bazelisk) belongs
   with releases and the registry-free fetch of a tag; semver or edition labels join the same `toolchain` key then.
 - **Supply-chain checks.**  `audit` flagging dependencies that use `unsafe`, `extern` or `@link` (it already lists the
@@ -130,13 +130,13 @@ workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 - **Prebuilt packages**, through `.charmi.meta` (above).
 
 Constraints to keep: builds stay offline and reproducible from `charmi.lock` and the cache; a dependency still cannot
-see the root's modules or its other dependencies; ad hoc projects need no id, key or account (D-2003).  Compare Cargo
+see the root's modules or its other dependencies; ad hoc projects need no id, key or account.  Compare Cargo
 (crates.io), Go modules (the proxy and the checksum database), Zig's `build.zig.zon` (URL + hash, no registry),
 SwiftPM, Maven Central (namespace verification).
 
 ### Package and binary signing without a CA (user 2026-11-11: future work)
 
-Packages are identified by reverse-DNS ids (`com.foo.example`, Phase 12).  Signing should prove "whoever controlled
+Packages are identified by reverse-DNS ids (`com.foo.example`).  Signing should prove "whoever controlled
 foo.com at the time of publishing signed this", with no certificate authority, and keep proving it after the domain
 lapses or changes hands.  Sketch (Sigstore-like transparency, with DNS instead of a CA as the identity root):
 
@@ -177,7 +177,7 @@ project; the cost appears only when publishing, and even then the default path t
 - **Quality still holds where it matters:** the registry accepts only signed, logged releases (keyless counts), and
   `charmi audit` lists any unsigned git dependencies so a team can decide to forbid them in CI.
 
-Prerequisites: the Phase 12 registry and publish slices (reverse-DNS ids, content-addressed archives, the index).
+Prerequisites: the registry and publish items of the build tool (reverse-DNS ids, content-addressed archives, the index).
 Compare Sigstore (cosign, Rekor, Fulcio: OIDC identity, short-lived certs), Go's checksum database (sum.golang.org:
 transparency without publisher signatures), TUF (role keys, freshness), and Maven Central (PGP plus namespace
 verification by DNS TXT).  The first decision: whether the log is run by the registry (simple) or is an independent
@@ -185,8 +185,8 @@ service with witnesses from day one (stronger, more to operate).
 
 ## An HTML documentation generator (user 2026-11-10: future work)
 
-Planned as Phase 12 slice 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.  Unit 1
-landed the site and doc examples as tests (docs/checklists/phase12k-doc.md, D-2082, D-2083); what follows is the
+Planned as build-tool item 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.  Unit 1
+landed the site and doc examples as tests (docs/checklists/phase12k-doc.md); what follows is the
 whole plan, its remaining parts are units 2 and 3 there.
 
 `///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
@@ -210,18 +210,18 @@ top of the compiler's own parse and type information) should produce a static HT
   then be generated from the source instead of written by hand.
 
 Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
-field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
+field and item annotations decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
 `zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
 
 ## Remote execution and a build daemon (user 2026-11-11: future work)
 
-Phase 12 gives monorepos a remote *cache* (slice 12l: content-addressed entries any machine with the same inputs can
-use, D-2005).  After it: **remote execution** in the style of Bazel's Remote Execution API (REAPI): a compile's
+The build tool gives monorepos a remote *cache* (item 12l: content-addressed entries any machine with the same inputs can
+use).  After it: **remote execution** in the style of Bazel's Remote Execution API (REAPI): a compile's
 inputs (its input log, 12a) are already an exact action description, so a worker pool could run compiles near the
 cache; and a **shared build daemon** that keeps the parsed and checked std (12b) and the workspace's module graph in
 memory across commands and editors (the language server is a first user).  Both stay opt-in and invisible to a
 single-package project.
-12l's remote entries (`<URL>/<ns>/<key>`, D-2090) are the cache such a worker pool would read and write; a REAPI
+12l's remote entries (`<URL>/<ns>/<key>`) are the cache such a worker pool would read and write; a REAPI
 gRPC cache is deferred with it.
 
 
@@ -229,12 +229,12 @@ gRPC cache is deferred with it.
 
 Incremental semantic analysis at the granularity of one declaration, so that an edit to one function body re-checks
 that function (and only the declarations whose answers it changes), not the module.  It is what "< 300 ms after a
-one-function edit" (phase 12b's original acceptance) needs: 12b measured that a whole-program `check` of
+one-function edit" (12b's original acceptance) needs: 12b measured that a whole-program `check` of
 examples/minecraft takes 3.8 s with a release charmc (2.05 s after a one-function edit with the stage caches), sema
 alone ~45% of it, and judged per-declaration sema a redesign of about 30-40 agent-hours, so 12b's acceptance became
-stage-level instead (D-2010: after a one-function edit the checker stages take at most 10% of their cold time).
+stage-level instead (after a one-function edit the checker stages take at most 10% of their cold time).
 
-Shape, from D-2010's design review and how others do it:
+Shape, from the design review and how others do it:
 - **Queries with recorded dependencies** (rustc's query system with red/green marking, Zig's per-`Decl` incremental
   analysis): each declaration's signature, body check and facts are a cached answer keyed by the inputs it read; an
   edit invalidates the answers whose inputs changed and recomputes on demand.  Go gets most of the benefit at package

@@ -1,4 +1,4 @@
-## Vectors and SIMD (phase 5.3)
+## Vectors and SIMD
 
 `Vector(N, T)` is built in (no import): `const V = Vector(8, u16)`,
 `V.splat(x)`, `V.from_array([..])`, `v[i]`, lane-wise operators, comparisons

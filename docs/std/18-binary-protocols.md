@@ -1,6 +1,6 @@
-## Binary protocols: `std.wire` (phase 11q)
+## Binary protocols: `std.wire`
 
-`std.wire` (decisions D-1761, D-1762, D-1766) derives the wire form of a message from its struct: the field types,
+`std.wire` derives the wire form of a message from its struct: the field types,
 one `Protocol` value that states every default, and `@wire.field(..)` annotations where a field differs.  Decoding never
 panics and never allocates: strings and byte strings are views of the input, every length is checked against its
 limit and the remaining input before anything is sliced, and every failure is an `Error` value naming the field
@@ -36,7 +36,7 @@ Test inputs are byte arrays or strings: `&[0x02u8, 0xc3, 0xa9]` (the `u8` on the
 `"\x03abc"`; a truncated input is `bytes.slice(0, n) ?? ""` (indexing a range is not bounds-checked away).
 
 `import std.wire.*` brings `Protocol`, `decode` and the rest into scope; `import std.wire` binds the module, so the
-annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`, `@wire.until`; D-1760, D-1766).
+annotations are written through it (`@wire.field`, `@wire.packet`, `@wire.since`, `@wire.until`).
 
 **The protocol** (no field has a default; each is stated):
 
@@ -93,7 +93,7 @@ before the last field (also a struct ending in `.Rest`) and a linear field are c
 (one C0005 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
 "std.wire follow-ups").
 
-**Bit fields** (D-2780).  `@wire.bits(n)` on consecutive integer, `bool` (`n` = 1) or plain-enum fields packs them
+**Bit fields**.  `@wire.bits(n)` on consecutive integer, `bool` (`n` = 1) or plain-enum fields packs them
 into a run of whole bytes, from the most significant bit of the run's first byte (network bit order: DNS, WebSocket,
 IP, MQTT).  Decode reads each field's bits unsigned (a signed field is sign-extended; an enum value no variant has is
 `BadEnum`); encode writes them and rejects a value that does not fit with `OutOfRange` ("`Flags.opcode`: value 16
@@ -162,7 +162,7 @@ that is missing, later, not an integer, a bit field, or (for `sized_by`, patched
 tag; an `@wire.otherwise` that is not `[]u8`.  A `counted_by` count is still capped by the `Seq`'s `max` (`TooLong`).
 tests/run/wire_tagged.charmi decodes captured Postgres and DNS EDNS(0) bytes and re-encodes them byte-exact.
 
-**Varints** (D-1762).  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
+**Varints**.  `VarKind { enc, overlong }`: `enc` is `.Leb` (the value's two's-complement bit pattern in
 7-bit groups, least significant first: unsigned LEB128, and Minecraft's VarInt / VarLong, where a negative number
 takes the maximum length), `.Sleb` (signed LEB128) or `.Zigzag` (protobuf `sint32` / `sint64`).  A field of `N` bits
 takes at most `ceil(N / 7)` bytes (5 for `i32`, 10 for `i64`); one more is `VarIntTooLong`, a cut-off one
@@ -227,7 +227,7 @@ reader can go on.  `Out` has the mirror methods (`fixed`, `varint`, `boolean`, `
 everything written since a mark in front of it.  `read(proto, P, data, &mut r)` decodes one message and leaves the
 rest of the input.
 
-**Custom codecs** (D-1763).  A struct or enum that defines its own wire form has two methods, found by reflection
+**Custom codecs**.  A struct or enum that defines its own wire form has two methods, found by reflection
 (no interface to implement; a type may have only one, e.g. a decode-only inbound type):
 
 ```
@@ -263,7 +263,7 @@ instead (the same as `wire_decode` / `wire_encode` without the `cx` parameter; i
 tests/run/wire_custom.charmi has Position, Identifier (a validated charset), Slot (the id only when the count is
 positive), BitSet (a view of its words), a chat component that is a string before version 765 and NBT bytes after.
 
-**Packets, dispatch and versions** (D-1764).  `@wire.packet(id)` on a message struct gives its id; a *dispatch enum* is an
+**Packets, dispatch and versions**.  `@wire.packet(id)` on a message struct gives its id; a *dispatch enum* is an
 ordinary enum whose every variant carries one packet struct.  `dispatch(proto, E, data, cx)` reads the id (a varint
 of the protocol's kind), decodes the packet with that id from the rest of `data` (all of it: left-over bytes are
 `TrailingBytes`) and returns `E`'s variant; `encode_packet(proto, P, &p, &mut out, cx)` writes the id and the fields,
@@ -272,7 +272,7 @@ both.  `dispatch` decodes every packet of its enum, so an enum holding an encode
 field) is for `encode_packet` alone: keep the outbound and inbound enums apart, as protocols do anyway.
 
 An id the enum has no packet for is `UnknownId`.  A protocol that knows and ignores some packets lists them on the
-enum with `@wire.skip([0x01, 0x04])` (an array literal is the list, D-3310).  `dispatch_skipping(proto, E, data, cx)
+enum with `@wire.skip([0x01, 0x04])` (an array literal is the list).  `dispatch_skipping(proto, E, data, cx)
 Error!?E` gives `None` for those ids (their fields unread); `wire.skipped(E)` is the list and `wire.is_skipped(E, id)`
 asks one.  In the example, `MC` is the `Protocol` defined at the top of this section, `payload` is the packet's `[]u8`
 (a slice of the received bytes), and `Ctx.at(conn.version)` picks the version (`Ctx.LATEST` when the protocol has none):
@@ -309,7 +309,7 @@ match dispatch_skipping(MC, ServerIn, payload, Ctx.at(conn.version))? {
 makes its id unknown outside the range.  An id that changes between versions is not expressible yet (one id per
 packet; a version table is slice 11y's translation layer).
 
-**State a codec keeps while encoding** (D-3301): `Ctx` carries the version only; the state of a codec that points back at
+**State a codec keeps while encoding**: `Ctx` carries the version only; the state of a codec that points back at
 what it already wrote lives in the `Out`.  `out.remember(key, at)` notes that the bytes `key` were written at offset
 `at`, `out.recall(key)` gives the earliest such offset or `None`; `clear` and `truncate` drop what they cut off.  DNS
 name compression (RFC 1035 4.1.4) is then the custom `Name.wire_encode`: it recalls the lower-cased label suffixes of
@@ -348,7 +348,7 @@ remaining length, protobuf's embedded messages).  A field present only when an e
 nonzero is `@wire.present_if` (above), and `"header.qos"` reaches into an earlier struct field (MQTT's `qos` in the
 fixed header, the packet id in the body).
 
-**Worked examples** (phase 11z; each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
+**Worked examples** (each has a README and runs a loopback session in `./ci.sh`'s examples stage): `examples/dns`
 (UDP and TCP, bit-field flags, name compression pointers, bounded decode of hostile names), `examples/http` (a bounded
 head parser and chunked-body decoder over messages cut by `pipe.Http`, keep-alive), `examples/websocket` (`pipe.Http`
 cuts the Upgrade request, `upgrade_to` hands the stream to a `pipe.WebSocket` stack, the frame header's bit fields and

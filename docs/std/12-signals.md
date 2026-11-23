@@ -1,4 +1,4 @@
-## Signals: `std.os.signal` (decisions D-2640..D-2644)
+## Signals: `std.os.signal`
 
 By default Ctrl-C (SIGINT), `kill PID` (SIGTERM) and a closed terminal
 (SIGHUP) end the process at once: no `defer` runs, nothing is saved.  A

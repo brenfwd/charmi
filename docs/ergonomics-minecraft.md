@@ -40,12 +40,12 @@ all four.
 
 Exists and used: `?` / `try`, `??` with diverging alternatives, `errdefer` (call form, named values disarmed when
 consumed, L0202 when mixed), `map_err` / `map` / `is_some`, comptime `for`/`if`, `quote` macros with variadics,
-`@field`, `T.fields`, `T.variants`, `Range(T, a, b)`, `.Variant` shorthand (D-067/D-075), `b'a'` byte literals,
+`@field`, `T.fields`, `T.variants`, `Range(T, a, b)`, `.Variant` shorthand, `b'a'` byte literals,
 `[x] ** N` repeat, `std.mem.eql`, `std.str.trim`, `std.math.to_be_bytes`, `for i in a..b`, closures with explicit
 capture lists.
 
 Does *not* exist (llm.md:31 lists them as absent): `if let`, `while let`, labels / labeled `break`, `undefined`,
-`anytype`, `..=`; no `==` on enums/structs/slices (llm.md:103, D-078); `defer` may not mention linear values (L0201,
+`anytype`, `..=`; no `==` on enums/structs/slices (llm.md:103); `defer` may not mention linear values (L0201,
 spec 4.6); no implicit error conversion with a named error enum (`?` accepts only `E`, llm.md:281); no struct
 construction by reflection (codec.charmi:9-13); no comptime string concatenation without `unsafe` (write-up
 proposal 6).

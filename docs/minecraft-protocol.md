@@ -212,7 +212,7 @@ the rest of the table.
 
 ## The world files (slice 6.1c)
 
-Not the protocol, but version-specific in the same way (decisions D-420): `--world DIR` holds
+Not the protocol, but version-specific in the same way: `--world DIR` holds
 `DIR/region/r.<cx >> 5>.<cz >> 5>.mca`, vanilla's Anvil format.
 
 * An 8 KiB header: 1,024 big-endian locations (3-byte offset in 4 KiB sectors, 1-byte sector count; 0 for an

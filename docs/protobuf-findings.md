@@ -2,7 +2,7 @@
 
 Date: 2026-11-11.  Source: the protobuf MVP in examples/protobuf (README.md there): a runtime package
 (`protobuf.wire`, 1,414 lines with tests), the generator `protoc-gen-charmi` (3,411 lines: parser, checker,
-emitter, CLI; since replaced by the comptime `proto.schema` macro, D-2470, and deleted), a demo (808 lines) and 2,348 generated lines from five .proto files, interop-tested against Google's
+emitter, CLI; since replaced by the comptime `proto.schema` macro, and deleted), a demo (808 lines) and 2,348 generated lines from five .proto files, interop-tested against Google's
 Python runtime (tests/unit/test_protobuf_example.py).  Written with HEAD's charmc (chain hash 838d66765d82180f).
 This file lists every language and std friction met while writing it, with the workaround in the code and, where a
 planned slice would remove it, the before/after; it feeds slices 11q (field annotations, `std.wire`), 11y (stream
@@ -35,7 +35,7 @@ those std signatures in its migration.  At call sites the loans are already filt
 ### F2. Every field of a message needs a generated setter (→ 11j `pub mut`)
 
 Messages are linear (they own strings and lists), and fields of a linear struct are read-only outside its module
-(D-086, T0602 "read-only outside its module").  So the generator writes `set_x` / `clear_x` / `x_mut()` for every
+(T0602 "read-only outside its module").  So the generator writes `set_x` / `clear_x` / `x_mut()` for every
 field: 356 of the 2,348 generated lines, and the user's code reads like a Java bean:
 
 ```charmi

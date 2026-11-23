@@ -1,4 +1,4 @@
-## C sources and system libraries (phase 12h unit 1, D-2058..D-2065)
+## C sources and system libraries
 
 `project.read_c_key` reads `[build] c_sources | c_include | c_flags` into `Manifest` (`system_libs` was removed for static linking: `project.removed_system_libs` reports K0001) (`c_flag_ok` is the
 checked flag list).  `csources.manifest_words` appends marker words (first byte 1) to a package's link arguments

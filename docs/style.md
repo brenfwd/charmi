@@ -1,8 +1,8 @@
 # Charmi style
 
 This is the one canonical layout of Charmi source, the layout `charmc fmt`
-writes (spec 11 Phase 5.2; the rules and their reasons are recorded in
-`docs/decisions.md`, D-296..D-318). There are no options and no
+writes (the rules and their reasons are recorded in
+`docs/decisions.md`). There are no options and no
 configuration files: every Charmi file in the one style is easier to read,
 review and diff than a dozen house styles, and nobody has to agree on
 settings. The formatter is syntax only (lexer and parser): it never changes
@@ -213,10 +213,10 @@ fn f() void {
 ## Operators, pipelines and method chains
 
 A long binary expression breaks *after* each operator, continuing at +4:
-spec 2's newline rule (D-002) makes `-`, `*`, `**` and `&` at the start of a
+spec 2's newline rule makes `-`, `*`, `**` and `&` at the start of a
 line begin a new statement, so a break before them would change the program.
 `|>` and `??` are the exception: they break *before* the operator (a leading
-`|>` / `??` continues the expression, D-133 / D-111), every stage on its own
+`|>` / `??` continues the expression), every stage on its own
 line once the chain breaks. A chain that fits stays on one line.
 
 ```charmi before

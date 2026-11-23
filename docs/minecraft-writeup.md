@@ -1,4 +1,4 @@
-# The Minecraft server: a write-up (spec 11, Phase 6.1)
+# The Minecraft server: a write-up (spec 11)
 
 Phase 6.1 wrote an application in Charmi to see whether linear types, the no-panic rules and errors as values are
 pleasant at application scale before self-hosting freezes the design.  The application is a Minecraft Java Edition
@@ -64,7 +64,7 @@ client and tests (`tests/minecraft/*.py`, 2,895 lines with `test_persist.py` and
   the bots.
 * **Disconnect paths.**  Every server connection ends in exactly one `Connection.disconnect` (two call sites: the
   end of the handler, which every state returns to with a `Reason` or a `ConnError`, and the handler's first act
-  for a connection whose fiber could not be spawned; D-401).  Each bot ends both of its connections through
+  for a connection whose fiber could not be spawned).  Each bot ends both of its connections through
   `BotConn.disconnect` on the normal path and through `errdefer c.disconnect()` on every error exit (4 sites).
   Counted at run time: `connections: opened N, disconnected N` is equal in every test, the load test and the soak.
 * **Linear types: 16 declared** -- `Connection`, `ServerKey`, `Profile`, `Prop`, `Document`, the NBT `Parser`, `Out`,
@@ -78,7 +78,7 @@ client and tests (`tests/minecraft/*.py`, 2,895 lines with `test_persist.py` and
   bit fields.  Clientbound, in the bots (which reuse the server's packet structs only to *encode*): Status Pong, Set
   Compression, Keep Alive, Synchronize Player Position, the frame and compression headers (`Inbound.next`) -- 5.
   The world files are decoded by hand too (`mc.world.anvil`: the region header, the chunk NBT through mc.nbt's
-  node list), as is mc.nbt itself (an explicit stack, D-406).
+  node list), as is mc.nbt itself (an explicit stack).
 * **`??`, `.get(` and `checked_`: 236 sites** outside the `test` blocks.  The appendix lists every one with its
   kind; the kinds and their reasons:
 
@@ -89,7 +89,7 @@ client and tests (`tests/minecraft/*.py`, 2,895 lines with `test_persist.py` and
 | index | 32 | an index the loop condition keeps in range, but `get` / `slice` return `?T` (the range analysis does not see a bound through a `List` or a slice length): a never-taken fallback (`?? &0`, `?? ""`, `?? return`) |
 | return | 25 | the missing value ends a `void` function early (`?? return`) -- mostly a player index that a kick removed |
 | usage | 19 | a bad command-line value: a usage error (exit 2) |
-| convert | 10 | a numeric conversion that cannot fail for the values that reach it (`i16.try_from(delta)` after a check that the delta is below 8 blocks; the range facts do not survive `try_from` / `truncate`, D-402): a never-taken fallback |
+| convert | 10 | a numeric conversion that cannot fail for the values that reach it (`i16.try_from(delta)` after a check that the delta is below 8 blocks; the range facts do not survive `try_from` / `truncate`): a never-taken fallback |
 | time | 9 | an `Instant` / `Duration` overflow (centuries away): the fallback is "now" |
 | loop | 8 | `?? break` / `?? continue` |
 | none | 8 | `?? return None` in a `?T` function |
@@ -107,19 +107,19 @@ were logged as they happened (19 in about 3,000 new lines, and one more the full
 
 | Slice | Code | Cause | Fix |
 | --- | --- | --- | --- |
-| 6.1a | B0101 | a local `Gpa` lent beside the `InboxSender` into main's inbox: a `String` made from it could be sent into the inbox, which outlives it (D-401) | allocate from the process allocator |
-| 6.1a | B0102 | `fn decode(payload, alloc) P`: a value that views one parameter and holds strings of the other (D-402) | the allocator travels inside the one `Reader` parameter |
-| 6.1a | I0002 | a method named `send` hides the reflection member `T.send` (D-404) | `send_packet` |
-| 6.1a | L0001 | spec 9.6's `cipher: _` destructure drops a linear cipher (D-404; the spec now frees it) | destructure every field |
-| 6.1a | B0102 | `fn parse_reply(alloc, text) Profile`: an owner built from a borrowed document keeps its loans (D-407) | `profile_of(&doc, &mut p)` fills a caller's value |
-| 6.1a | B0001 | a slice field in the NBT parser tied its loans to the lists on every call (D-406) | the input travels as an argument |
-| 6.1a | P0202 | `Deflater.init` built a 340 KiB state on the stack (D-408) | std's `Box.new_zeroed` |
-| 6.1a | L0006 | `comptime W: Sink` pre-checks the generic with opaque linear field types (D-403) | `W` is a plain `type` |
-| 6.1b | L0104 | the queued payloads moved out from under a `MutexGuard` kept the guard borrowed (D-415, before D-419) | a byte-by-byte copy, then `extend_from_slice` after D-419 |
-| 6.1b | B0102 | the queues' `Mutex` in `Wait`: the session check's `Profile` "may borrow from `alloc` and `w`" (D-415) | a `KickTable` holding no allocation |
-| 6.1b | B0001 | the `Mutex` in `Connection`: every `&mut List` argument of a method could be stored there (D-415) | kept out of `Connection` |
-| 6.1b | B0102 | `fn copy(alloc, text) List(u8)`: the allocator object "enclosed" the text (D-419) | a compiler fix (allocator objects enclose nothing) |
-| 6.1b | L0001 | a tuple `(ConnId, List(u8))` is not disposable, so its `List` cannot `deinit` (D-415) | a linear struct `Out` with a `deinit` |
+| 6.1a | B0101 | a local `Gpa` lent beside the `InboxSender` into main's inbox: a `String` made from it could be sent into the inbox, which outlives it | allocate from the process allocator |
+| 6.1a | B0102 | `fn decode(payload, alloc) P`: a value that views one parameter and holds strings of the other | the allocator travels inside the one `Reader` parameter |
+| 6.1a | I0002 | a method named `send` hides the reflection member `T.send` | `send_packet` |
+| 6.1a | L0001 | spec 9.6's `cipher: _` destructure drops a linear cipher (the spec now frees it) | destructure every field |
+| 6.1a | B0102 | `fn parse_reply(alloc, text) Profile`: an owner built from a borrowed document keeps its loans | `profile_of(&doc, &mut p)` fills a caller's value |
+| 6.1a | B0001 | a slice field in the NBT parser tied its loans to the lists on every call | the input travels as an argument |
+| 6.1a | P0202 | `Deflater.init` built a 340 KiB state on the stack | std's `Box.new_zeroed` |
+| 6.1a | L0006 | `comptime W: Sink` pre-checks the generic with opaque linear field types | `W` is a plain `type` |
+| 6.1b | L0104 | the queued payloads moved out from under a `MutexGuard` kept the guard borrowed (before D-419) | a byte-by-byte copy, then `extend_from_slice` after D-419 |
+| 6.1b | B0102 | the queues' `Mutex` in `Wait`: the session check's `Profile` "may borrow from `alloc` and `w`" | a `KickTable` holding no allocation |
+| 6.1b | B0001 | the `Mutex` in `Connection`: every `&mut List` argument of a method could be stored there | kept out of `Connection` |
+| 6.1b | B0102 | `fn copy(alloc, text) List(u8)`: the allocator object "enclosed" the text | a compiler fix (allocator objects enclose nothing) |
+| 6.1b | L0001 | a tuple `(ConnId, List(u8))` is not disposable, so its `List` cannot `deinit` | a linear struct `Out` with a `deinit` |
 | 6.1c | N0203 | `import std.io` and a helper `fn io(..)` in the same module | renamed the helper |
 | 6.1c | T0006 | `for b in &ARRAY` yields the elements by value; `Some(*b)` | `Some(b)` |
 | 6.1c | T0001 | `opt ?? Err(e)` in an `E!T` function (`??` wants the payload type) | a `match` |
@@ -178,9 +178,9 @@ disconnected, both exit 0, no leak line).
 * *Buffers on error paths* (6.1c): `save_region` holds four buffers and returns from five places; each buffer has
   its `errdefer` right after it is made.  A test that parsed a document and then failed a `?` without one, and a test
   helper returning early with three lists, were L0001 at once.
-* *Views crossing threads* (6.1b, D-418): a chat message decoded as a view of the fiber's payload buffer put into a
+* *Views crossing threads* (6.1b): a chat message decoded as a view of the fiber's payload buffer put into a
   `ToTick` message is B0101 where the buffer dies (examples/rejected/mc_view_escape.charmi); the server copies it.
-* *A local allocator lent to a thread* (6.1a, D-401) and *stores into memory a scoped thread borrows* (6.1a review,
+* *A local allocator lent to a thread* (6.1a) and *stores into memory a scoped thread borrows* (6.1a review,
   D-410, a soundness hole in 6d found by this application) -- both found by writing the server.
 
 **No panics on malformed input.**  The fuzzer's 2,000 cases (6.1a/b) and 6.1c's corrupt regions are handled as
@@ -200,7 +200,7 @@ pub fn slot_payload(region: []u8, slot: usize) ChunkError!?(usize, usize) {
 ```
 
 **Range types.**  `block_index(x, y, z: Range(u32, 0, 16)) Range(usize, 0, 4096)` indexes a section's 4,096 cells
-with no test (D-414); `palette_bits(n) Range(u32, 4, 13)` makes `64 / bits` and the shifts provable in the Anvil
+with no test; `palette_bits(n) Range(u32, 4, 13)` makes `64 / bits` and the shifts provable in the Anvil
 packer.
 
 ## Where they hurt
@@ -222,27 +222,27 @@ packer.
   type.  Chunks are encoded per player (25 per join), which is most of the measured 1.2 - 2 MB RSS per joining
   player while the queue drains (backlog).
 * **Threads and `Send` / `Sync`.**  `Connection` is `Send` but not `Sync` and never leaves its fiber; `RsaPrivateKey`
-  is `Send` but not `Sync` (D-405; the checklist expected neither), so the online key lives on the net thread and is
+  is `Send` but not `Sync` (the checklist expected neither), so the online key lives on the net thread and is
   lent to its fibers.  `io.Stdin` holds a `&` of a linear token and is neither, so the console thread borrows the
-  `Env` and calls `env.stdin()` itself (D-401).  Each was a short detour, and each kept a real rule.
+  `Env` and calls `env.stdin()` itself.  Each was a short detour, and each kept a real rule.
 * **Views copied before crossing threads.**  Decoded strings are views of a fiber's payload buffer; whatever goes to
-  the tick thread is copied into an owned `List(u8)` first (D-402, D-413).  Correct and cheap here, but every packet
+  the tick thread is copied into an owned `List(u8)` first.  Correct and cheap here, but every packet
   type crossing threads needs its owned twin (`PlayIn` beside `PlayRead`).
-* **No TLS.**  Online mode runs `curl` from `PATH` (D-407); the session check is a child process read through a pipe
-  that is an `event.Source` (D-410).  It works, and the linear `Child` made it impossible to forget a `wait`.
-* **No signal handling** (fixed since: proposal 3 became `std.os.signal`, D-2640..D-2643; Ctrl-C, SIGTERM and
+* **No TLS.**  Online mode runs `curl` from `PATH`; the session check is a child process read through a pipe
+  that is an `event.Source`.  It works, and the linear `Child` made it impossible to forget a `wait`.
+* **No signal handling** (fixed since: proposal 3 became `std.os.signal`; Ctrl-C, SIGTERM and
   SIGHUP now stop the server as `stop` does, saving the world).  Ctrl-C killed the process: no `stop`, no save of
   what changed since the last autosave.
 * **camelCase JSON names.**  std.json encodes a struct by its field names, so the status struct has a field named
-  `enforcesSecureChat` (D-409; backlog; proposal 4).
-* **Reflection names shadowed.**  A method `send` hides `T.send` (I0002, D-404): the connection's method is
+  `enforcesSecureChat` (backlog; proposal 4).
+* **Reflection names shadowed.**  A method `send` hides `T.send` (I0002): the connection's method is
   `send_packet`, `InboxSender(T).send` has the same clash (backlog; proposal 5).
 * **Spec 9.6's `cipher: _`** (6.1a): the spec's own example dropped a linear cipher with `_`; it is fixed in the spec
   (the fragment now frees it), and L0001 caught it at once in the server.
 * **`unsafe` for compile-time strings.**  Joining two strings at compile time takes `@comptime_alloc` and a raw
   pointer write; that is 2 of the application's 3 `unsafe` (backlog; proposal 6).
 * **Compile time.**  mc.version parses data/registries.json at compile time (about 2.5 s of every build, check and
-  language-server open of a module importing it, D-411): the bots pay it too.  A generated `const` table would cost
+  language-server open of a module importing it): the bots pay it too.  A generated `const` table would cost
   nothing (backlog).
 
 ## Fibers against the bots' threads
@@ -260,23 +260,23 @@ per bot in a `thread.Scope`, blocking sockets with a 10 ms read timeout.  Same p
   mc.net.server; an estimate of the state machine is half again as much and much harder to check by reading.  This
   is where fibers clearly won.
 * **Stacks and P0202.**  P0202 sizes every stack at compile time.  Connection fibers need 89,632 bytes at -O0 and
-  83,872 at -O2 (D-415), the acceptor 91,840 and 84,792, the net thread 115,880 and 91,968, the tick thread 67,352
+  83,872 at -O2, the acceptor 91,840 and 84,792, the net thread 115,880 and 91,968, the tick thread 67,352
   and 41,080 (-O0 and -O2, measured again with the Anvil code); a bot thread 30,144 and 23,840 once its 16 KiB read
   buffer moved to the allocator (inline, the -O0 frames copied it to 192,848 bytes).  So fibers get 128 KiB, bots
   128 KiB, the tick thread 1 MiB (it builds 8 KiB sections on its stack).  The fibers' and the net thread's bounds
   are dominated by the default 64 KiB stack hint of an `extern` without `@stack_hint` (`posix_spawnp`, under the
-  curl pipe of `has_joined`): with a measured hint a connection fiber would fit 64 KiB (backlog, D-401).
+  curl pipe of `has_joined`): with a measured hint a connection fiber would fit 64 KiB (backlog).
 * **RSS and descriptors per connection** (measured with 1, 10, 25 bots at view distance 2): the server's RSS goes
   from 4.9 MB idle to 6.9 MB with one player, 20.6 MB with 10, 35.8 MB with 25 (1.2 - 2 MB per player, mostly the
   25 chunk payloads queued at the join; it falls back to 6.5 MB once they leave); one descriptor per connection,
   none per fiber.  The bots' process: 4.9 MB with one bot, 5.5 MB with 10, 6.5 MB with 25 (144 - 550 kB per
   thread); one descriptor per connection, one thread per bot.  50 players in the hour-long soak: 81.8 - 83.0 MB, flat.
 * **Spawn hand-backs.**  `fiber.spawn` hands the closure back unrun when it cannot start the fiber; the acceptor then
-  runs it on its own fiber, which disconnects at once ("Server full", D-401).  `Scope.spawn` does the same for the
+  runs it on its own fiber, which disconnects at once ("Server full").  `Scope.spawn` does the same for the
   bots, which then run on the main thread.  Both are tested; both mean the linear connection is never stranded.
 * **The `Mutex` queue and the 50 ms drain.**  A fiber cannot wait on its socket and on an inbox at once (6i), so a
   connection fiber in play reads with a 50 ms timeout and then drains its output queue (a `Slab(OutQueue)` behind a
-  `Mutex` the router fills, D-415): the tick thread's packets wait up to 50 ms, and an idle connection wakes 20
+  `Mutex` the router fills): the tick thread's packets wait up to 50 ms, and an idle connection wakes 20
   times a second.  The bots' threads poll the same way at 10 ms.  This is 6i's biggest gap (backlog; proposal 2).
 * **The curl pipe.**  The session check is a child process; its stdout is an `event.Source` since D-410, so the
   fiber reads it as it arrives and checks the stop flag between 50 ms waits.  Fine.

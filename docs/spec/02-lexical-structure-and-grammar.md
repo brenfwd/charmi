@@ -4,8 +4,8 @@ Source files are UTF-8 with extension `.charmi`. One file is one module. The gra
 
 ### Tokens
 
-- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module, D-2083; `charmi doc` renders them, D-2082). No block comments.
-- **`@doc("text")`** (decisions D-2610): `///` lines are sugar for this attribute. It documents the declaration after it (an item, a field, an enum variant or an interface member) exactly as a `///` comment does; a declaration's doc is all its `///` runs and `@doc` arguments joined with a newline in source order, and hover, `charmi doc`, doc tests and `f.doc` read that one text. The argument is one string literal (`S0001` otherwise; a `@doc` with no declaration after it is `S0001`, one before a type expression `T0701`). A macro emits docs with it, splicing a computed text as a literal: `let d = meta.lit(text)` then `quote { @doc($d) pub const $n = struct { .. } }`. The formatter keeps whichever form was written.
+- **Comments:** `//` to end of line; `///` doc comments attach to the next item (Markdown; a ```` ``` ```` or ```` ```charmi ```` block in one is an example that `charmi test` runs as a test of the module; `charmi doc` renders them). No block comments.
+- **`@doc("text")`**: `///` lines are sugar for this attribute. It documents the declaration after it (an item, a field, an enum variant or an interface member) exactly as a `///` comment does; a declaration's doc is all its `///` runs and `@doc` arguments joined with a newline in source order, and hover, `charmi doc`, doc tests and `f.doc` read that one text. The argument is one string literal (`S0001` otherwise; a `@doc` with no declaration after it is `S0001`, one before a type expression `T0701`). A macro emits docs with it, splicing a computed text as a literal: `let d = meta.lit(text)` then `quote { @doc($d) pub const $n = struct { .. } }`. The formatter keeps whichever form was written.
 
   ```
   /// The address book.
@@ -161,7 +161,7 @@ let Opened.Ok(c) = open(path) else |other| { other.close()  return }
 - **Linear payloads** (L0005, as for `is`): when the pattern binds, a linear enum scrutinee is consumed, and a variant
   the pattern does not name that carries a linear payload would be dropped by the `else`.  Name it: `else |other| { ..
   }` binds the value that did not match in the block, where it must be consumed like any binding (L0001); or use
-  `match`.  `other` has the scrutinee's type, narrowed (D-2745): it is never a value the pattern matched, so a `match
+  `match`.  `other` has the scrutinee's type, narrowed: it is never a value the pattern matched, so a `match
   other` lists only the other variants (an arm for a matched one is T0203), and `let .V(x) = other` needs no `else` when
   `.V` is the one variant left (not when `other` is a `&mut`, which a write can change): `let .Ok(c) = open(p) else |other| { let .Err(e) = other  return Err(e.reason()) }`.
 - For options, `opt ?? return ..` stays the shorter spelling; `let .. else` is for any other pattern.
@@ -171,7 +171,7 @@ let Opened.Ok(c) = open(path) else |other| { other.close()  return }
 ### String patterns
 
 A string literal is a pattern for a scrutinee of type `[]u8`, `[]mut u8`, `[N]u8` or `&[N]u8`, at any depth and with
-`|` alternatives (decisions D-1680, D-1681):
+`|` alternatives:
 
 ```
 fn command(arg: []u8) Cmd {
@@ -190,7 +190,7 @@ if flag is "-v" | "--verbose" { verbose = true }
 - Strings cannot all be listed, so a `match` on a byte sequence needs a final `_` arm (T0202, "add `_ => ..`"); a
   literal that an earlier arm already matches is T0203.
 - A `std.str.Str` and a `String` (or a reference to one) match by their bytes too, as the scrutinee and inside
-  another value (D-1823, D-3288): `match cmd { "GET" => .. }`, `match &opt { Some("x") => .., Some(s) => .., None =>
+  another value: `match cmd { "GET" => .. }`, `match &opt { Some("x") => .., Some(s) => .., None =>
   .. }` with `opt: ?String`, `pair is ("a", 1)` with `pair: (String, u32)`, `Cmd { name: "go", .. }`.  Inside another
   value a literal tests `s.as_bytes()` (a *view pattern*: it borrows the `String` only while the test runs), so the
   value is not moved and a later arm may still bind it, also `&mut`.  `==` on a tuple or option holding a `String`
@@ -201,10 +201,10 @@ if flag is "-v" | "--verbose" { verbose = true }
 ### Binding modes and `var` bindings
 
 Matching through a reference binds references: `match r { S { a, b } => .. }` with `r: &mut S` binds `a: &mut A`,
-`b: &mut B` (`&` through a `&S`, D-069).  A field this module may not change (a plain `pub` field of another module's
-linear struct, D-086) is bound `&` even then, so an arm can read it while it changes the `pub mut` ones; writing
-through that binding is `T0601`, whose help offers `pub mut` (D-2740).  An irrefutable `let` takes a struct apart
-through a reference the same way (D-2741), and the struct stays borrowed while a binding is used:
+`b: &mut B` (`&` through a `&S`).  A field this module may not change (a plain `pub` field of another module's
+linear struct) is bound `&` even then, so an arm can read it while it changes the `pub mut` ones; writing
+through that binding is `T0601`, whose help offers `pub mut`.  An irrefutable `let` takes a struct apart
+through a reference the same way, and the struct stays borrowed while a binding is used:
 
 ```
 fn serve(s: &mut Server) void {
@@ -213,7 +213,7 @@ fn serve(s: &mut Server) void {
 }
 ```
 
-`var name` in a pattern binds a mutable local, as `var` declares one; a plain name binds like `let` (D-2743):
+`var name` in a pattern binds a mutable local, as `var` declares one; a plain name binds like `let`:
 `let (n, var acc) = pair`, `Some(var x) => ..`, `Point { var x, y }`, `Err((_, var f)) => f()` (a closure that
 changes its captures).  It binds a value, so `var` in a pattern matched through a reference is `T0201`.
 

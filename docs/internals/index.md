@@ -1,11 +1,11 @@
 # Compiler internals: stage contracts (charmi0 and charmc)
 
-> charmi0 (`charmi0/*.py`, `charmi0.X` below) was deleted from HEAD (D-1477); it is at the tag `charmi0-seed-1`.  Sections that
+> charmi0 (`charmi0/*.py`, `charmi0.X` below) was deleted from HEAD; it is at the tag `charmi0-seed-1`.  Sections that
 > describe its modules are the contracts charmc ports; the file and function names in them are the Python ones.
 
 This document is the contract between the stages of the bootstrap compiler.
 `charmc` (`charmc/src`) ports the same stages and keeps their contracts; where it
-differs, its section says so.  `charmi0` was deleted from HEAD (D-1477; the tag
+differs, its section says so.  `charmi0` was deleted from HEAD (the tag
 `charmi0-seed-1` keeps it, see "Seed tag" below and docs/bootstrap.md): new stages
 and contracts land in `charmc` only.
 The language itself is defined by the spec (`docs/spec/index.md`); deviations and

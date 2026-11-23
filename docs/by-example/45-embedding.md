@@ -74,6 +74,6 @@ missing: true
 - A missing file in `@embed_file` is a compile error that names the closest path. At run time, `get` of a
   path that is not there, or that leaves the directory (`..`, a leading `/`), is `None`.
 - `@embed_dir` takes `include`, `exclude` and `hidden` options; dot-files are left out by default
-  ([`std.md`](../std/07-embedded-directories.md#embedded-directories-stdembed-phase-9a)).
+  ([`std.md`](../std/07-embedded-directories.md#embedded-directories-stdembed)).
 
 Previous: [Packages and modules](44-packages.md) | [Index](README.md) | Next: [WebAssembly](46-webassembly.md)

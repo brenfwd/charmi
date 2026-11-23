@@ -1,10 +1,10 @@
-## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
+## Bootstrap (user guide: docs/bootstrap.md)
 
-* Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`, `build/wasm-bin/<hash>/charmc`, -O2 since D-1872). Stage 2
+* Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`, `build/wasm-bin/<hash>/charmc`, -O2). Stage 2
   is charmc built by stage 1, stage 3 charmc built by stage 2, both by `bootstrap/verify.sh` into
   `build/bootstrap/stage{2,3}` (`--out DIR` elsewhere), each with its pre-opt `charmc.ll` written by the same run
   (`--emit-llvm=`). The script exits 0 only when `cmp` finds stage 2 and stage 3 identical, both the executables
-  and the pre-opt IR (D-1872: at -O2 LLVM could hide a difference in charmc's own output).
+  and the pre-opt IR (at -O2 LLVM could hide a difference in charmc's own output).
 * Levels. `--level O0|O2|Os` (default O2) applies to stages 2 and 3; stage 1's level does not matter, since a
   deterministic charmc's output cannot depend on the level it was built at (the -O0 pair is built by an -O2
   stage 1). `-g` adds debug info.
@@ -17,7 +17,7 @@
 * Diagnosis. `tools/bootstrap_diff.py STAGE_A STAGE_B` prints the first differing pre-opt IR function with
   context, the first differing executable offset and its section, a build-id note, and `/tmp/` or checkout-path
   strings.
-* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal; D-1872), then tests/run, tests/reject and tests/test under the stage-2 charmc
-  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt` (D-1374), which only
+* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal), then tests/run, tests/reject and tests/test under the stage-2 charmc
+  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt`, which only
   shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O0 and -O0 -g pairs.
 

@@ -15,7 +15,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.stdin()` / `stdout()` / `stderr()` | `io.Stdin` / `io.Stdout` / `io.Stderr`, unbuffered views (`print`, `write_all`, `read`) |
 | `env.fs()` | `&fs.Fs`: open files (`File.open(env.fs(), path)`), directories, `stat`, `read_to_string`, ... |
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
-| `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom; phase 6f) |
+| `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)`, `status(alloc, &cmd)`, `output(alloc, &cmd)` |
 | `env.signals()` | `&signal.Signals`: `signal.listen(env.signals(), &inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
@@ -35,7 +35,7 @@ L0104 -- also a container that stores `env.allocator()`.  `main` returning
 charmi.toml) makes the program fail at exit when allocations are still
 live.
 
-**Which allocator** (phase 7h, decisions D-519..D-523).  By default
+**Which allocator**.  By default
 `env.allocator()` is the platform's C allocator -- Scudo in a static build,
 glibc's or macOS's `malloc` in a dynamic one -- the fast choice for
 programs.  `--leak-check` swaps in std's *correctness allocator* (the same
@@ -53,9 +53,9 @@ error: 1 allocations (40 bytes) still live at exit
 `live_bytes` are exact whenever no other thread is allocating;
 `peak_bytes` is exact with any number of threads -- the largest live total
 the calls reached, kept by per-thread credit rather than a counter every
-call writes (D-2904).  `charmc test`'s per-test leak check uses the same
+call writes.  `charmc test`'s per-test leak check uses the same
 counts.  `Allocator.realloc` moves a block of the platform allocator with
-C's `realloc` (the allocator's `remap_bytes`, D-2903), so a growing `List`
+C's `realloc` (the allocator's `remap_bytes`), so a growing `List`
 needs no copy of its own.
 
 **Sealing** (decision sealed-binaries).  `env.seal()` installs a seccomp
