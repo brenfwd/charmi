@@ -581,7 +581,7 @@ lives no longer than the struct; ids when it outlives the call that made it.
 csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
 
 *Write:* take the allocator from what you already have: a parameter, the context (`ck.alloc`), or the container you
-are extending (std containers keep it in a read-only `pub alloc` field; `xs.new_like()` is an empty container of
+are extending (std containers keep it in a read-only `pub alloc` field; `xs.init_like()` is an empty container of
 `xs`'s type on it).  `main` gets it from `env.allocator()` (the platform's malloc, or the checking Gpa under
 `--leak-check`).  Use an `Arena` only for a batch of allocations freed together (a per-request or per-function
 scratch arena that is `reset`), never as the allocator of a whole long run (charmc's one arena per compile
@@ -591,13 +591,13 @@ kept every regrown list and scratch buffer until exit, 6.1 GB peak; the process 
 // before: charmc/src/lsp/index.charmi:3348 (out: &mut List(u8))
 var name = List(u8).init(out.alloc)
 // after
-var name = out.new_like()
+var name = out.init_like()
 ```
 
 ```charmi
 /// Copies of `xs` ending in `x`, in a list over the same allocator.
 fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
-    var out = xs.new_like()
+    var out = xs.init_like()
     errdefer out.deinit()
     out.extend_from_slice(xs.as_slice())?
     out.push(x)?
@@ -705,7 +705,7 @@ bits)`: one per ported `__init__` (185 `// port: X.__init__` markers in charmc).
 
 *Write:* `Proto { kind, elem, ret, base }` at the call site (field shorthand when the local has the field's name).
 Keep a named constructor only when it computes something or enforces an invariant (`Str.from_utf8`,
-`List.with_capacity`), or to give a common value a name (`Point.origin()`).
+`List.init_capacity`), or to give a common value a name (`Point.origin()`).
 
 *Why:* `proto(a, b, c, d)` with four `TypeId`s can be called with two swapped, silently; the literal names every
 field.
@@ -1161,7 +1161,7 @@ scope (N0001), so the import list is the module's dependency list: keep it accur
 ### A1. Owners take their allocator at `init` and keep it
 
 *Write* (std convention, std/collections.charmi:1-20): a type that allocates takes an `Allocator` in
-`init(alloc)` / `with_capacity(alloc, n)` and stores it in a read-only `pub alloc` field; no other method takes
+`init(alloc)` / `init_capacity(alloc, n)` and stores it in a read-only `pub alloc` field; no other method takes
 one.  A free function that allocates takes `alloc: Allocator` as a parameter.  Nothing reaches for a global (there
 is none) or for `heap.page()` (L6).
 
@@ -1177,7 +1177,7 @@ is none) or for `heap.page()` (L6).
 
 | Meaning | Name |
 |---|---|
-| make an empty owner / release it | `init(alloc)` / `deinit(self: Self)`; `with_capacity(alloc, n)` (`String.init` too; `new()` only for values without an allocator) |
+| make an empty owner / release it | `init(alloc)` / `deinit(self: Self)`; `init_capacity(alloc, n)` (`String.init` too; `new()` only for values without an allocator) |
 | make from a value, may fail | `from(alloc, x)`, `from_utf8(b)`, `T.try_from(x)` |
 | take ownership, hand it back on failure | `try_push`, `try_insert`, `Box.try_new` (`(E, T)!R`) |
 | look up | `get(k) ?&V`, `get_mut(k) ?&mut V`, `first()`, `last()`, `find(pred) ?&T`, `position(pred) ?usize` |
@@ -1313,7 +1313,7 @@ test after the behaviour, not the function.
 
 ### P1. Reserve when the size is known
 
-*Write:* `List(T).with_capacity(alloc, n)?` or `xs.reserve(n)?` before a loop that pushes `n` items;
+*Write:* `List(T).init_capacity(alloc, n)?` or `xs.reserve(n)?` before a loop that pushes `n` items;
 `fmt(..).to_string(alloc)` measures once and allocates once.
 
 ### P2. Reuse scratch buffers
@@ -1392,7 +1392,7 @@ only for loop indexes and the parameters of tiny closures.
 | L3 | a pass borrows caller data in a view; no `mem.replace` dance | |
 | L4 | borrow fields, find-then-mutate, sub-struct | |
 | L5 | long-lived data holds ids; views are short-lived | |
-| L6 | the allocator you were given (`xs.new_like()`); no `heap.page()` scratch; arenas for batches | #8e |
+| L6 | the allocator you were given (`xs.init_like()`); no `heap.page()` scratch; arenas for batches | #8e |
 | D1 | closed set of kinds = enum with payloads | |
 | D2 | wire codes: an enum with explicit discriminants, `as u8` and `try_from` | |
 | D3 | struct literals, not positional constructors | |

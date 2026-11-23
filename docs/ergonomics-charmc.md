@@ -458,7 +458,7 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
   (`var path = List(u8).init(heap.page())`, deps.charmi:4073, cheaders.charmi:1288 ...): whole OS pages for a few
   bytes, outside the leak checker's view.  395 of the 759 are in functions that receive a context or an allocator
   parameter (`ck`, `ds`, `alloc`, `self`, ...).  It is the visible cost of "no global allocator" (kept): where reaching the allocator takes more
-  than a word, people reach for a global one.  #8e's `List(u8).init_in(ctx)` / `xs.new_like()` sugar gets a real
+  than a word, people reach for a global one.  #8e's `List(u8).init_in(ctx)` / `xs.init_like()` sugar gets a real
   motivating count; separately, the cleanup should replace them (appendix A).
 
 ### 3.11 Lower-ranked friction confirmed in charmc
