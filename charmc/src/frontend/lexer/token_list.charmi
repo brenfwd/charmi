@@ -1,0 +1,243 @@
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.NONE
+import diagnostics.Span
+import diagnostics.Text
+import frontend.lexer.KEYWORDS
+import frontend.lexer.Kind
+// token_list: token kinds, Token, TokenArena and the byte classes the lexer and parser share.
+import frontend.lexer.PUNCTS
+import frontend.lexer.Value
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+
+/// The `sym` of a punctuation or keyword spelling (0 if none).
+pub fn punct_sym(p: []u8) u8 {
+    var k: u8 = 0
+    for q in &PUNCTS {
+        k +%= 1
+        if q == p { return k }
+    }
+    0
+}
+
+/// The `sym` of keyword `w` (0 if it is no keyword).
+pub fn kw_sym(w: []u8) u8 {
+    if w.len == 0 { return 0 }
+    var k: u8 = 0
+    for q in &KEYWORDS {
+        k +%= 1
+        if q == w { return k }
+    }
+    0
+}
+
+/// charmi0's spelling of kind `k`.
+pub fn kind_name(k: Kind) []u8 {
+    match k {
+        Kind.Ident => "ident",
+        Kind.Kw => "kw",
+        Kind.Int => "int",
+        Kind.Float => "float",
+        Kind.Str => "str",
+        Kind.Char => "char",
+        Kind.Punct => "punct",
+        Kind.Builtin => "builtin",
+        Kind.Group => "group",
+        Kind.Eof => "eof",
+    }
+}
+
+/// `count` ids of `TokenArena.lists` from `start`: a token list.
+pub const TokList = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty token list.
+pub const NO_TOKENS: TokList = TokList { start: 0, len: 0 }
+
+/// A lexical error (S0004 / S0005 / S0006) of a token inside a raw group, kept
+/// on the token and reported when the group is parsed as code (D-180).
+pub const LexError = struct {
+    pub code: [5]u8,
+    pub message: Text,
+    pub span: Span,
+    pub label: Text,
+    /// The help line, `EMPTY` for none.
+    pub help: Text,
+}
+
+/// `count` errors of `TokenArena.errors` from `start`.
+pub const ErrList = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// One token (charmi0's `Token`; the module comment of lexer.py lists the
+/// fields).  `sym`: index plus one of a `kw` in KEYWORDS or a `punct` in
+/// PUNCTS (0 otherwise).  `suffix`: empty for None.  `has_deferred` /
+/// `deferred`: charmi0's `deferred is not None` and its list.  `open_tok` /
+/// `close_tok`: token ids, NONE for None.
+pub const Token = struct {
+    pub kind: Kind,
+    pub sym: u8,
+    pub text: Text,
+    pub span: Span,
+    pub value: Value,
+    pub nl_before: bool,
+    pub has_doc: bool,
+    pub doc: Text,
+    pub suffix: Text,
+    pub is_byte: bool,
+    pub is_raw: bool,
+    pub escaped: bool,
+    pub invisible: bool,
+    pub invalid: bool,
+    pub has_deferred: bool,
+    pub deferred: ErrList,
+    pub open_tok: u32,
+    pub close_tok: u32,
+    pub relex: bool,
+}
+
+/// A token of `kind` with `text` at `sp`, every other field empty.
+pub fn token(kind: Kind, sym: u8, text: Text, sp: Span, value: Value, nl_before: bool) Token {
+    Token {
+        kind: kind,
+        sym: sym,
+        text: text,
+        span: sp,
+        value: value,
+        nl_before: nl_before,
+        has_doc: false,
+        doc: EMPTY,
+        suffix: EMPTY,
+        is_byte: false,
+        is_raw: false,
+        escaped: false,
+        invisible: false,
+        invalid: false,
+        has_deferred: false,
+        deferred: ErrList { start: 0, len: 0 },
+        open_tok: NONE,
+        close_tok: NONE,
+        relex: false,
+    }
+}
+
+/// The token arena of a compile: tokens, token lists, kept lexical errors.
+pub const TokenArena = linear struct {
+    toks: List(Token),
+    pub lists: List(u32),
+    errors: List(LexError),
+
+    pub fn init(alloc: Allocator) TokenArena {
+        TokenArena {
+            toks: List(Token).init(alloc),
+            lists: List(u32).init(alloc),
+            errors: List(LexError).init(alloc)
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let TokenArena { toks, lists, errors } = self
+        toks.deinit()
+        lists.deinit()
+        errors.deinit()
+    }
+
+    /// The allocator behind the arena: scratch lists of a pass over its tokens come from there.
+    pub fn allocator(self: &Self) Allocator { self.toks.alloc }
+
+    /// Adds `t`; its id.
+    pub fn add(self: &mut Self, t: Token) Abort!u32 {
+        let id = u32.try_from(self.toks.len())?
+        match self.toks.push(t) {
+            Ok(_) => Ok(id),
+            Err(_) => Err(Abort.OutOfMemory),
+        }
+    }
+
+    /// Token `id`.
+    pub fn get(self: &Self, id: u32) ?&Token { self.toks.get(id as usize) }
+
+    /// Token `id`, to change.
+    pub fn get_mut(self: &mut Self, id: u32) ?&mut Token { self.toks.get_mut(id as usize) }
+
+    /// The ids of list `l`.
+    pub fn list(self: &Self, l: TokList) []u32 {
+        let a = l.start as usize
+        self.lists.as_slice().slice(a, a +% (l.len as usize))
+            ?? self.lists.as_slice().slice(0, 0)
+            ?? self.lists.as_slice()
+    }
+
+    /// A new list of the ids `ids`.
+    pub fn new_list(self: &mut Self, ids: []u32) Abort!TokList {
+        let start = u32.try_from(self.lists.len())?
+        let len = u32.try_from(ids.len)?
+        match self.lists.extend_from_slice(ids) {
+            Ok(_) => Ok(TokList { start: start, len: len }),
+            Err(_) => Err(Abort.OutOfMemory),
+        }
+    }
+
+    /// The kept errors `e`.
+    pub fn errs(self: &Self, e: ErrList) []LexError {
+        let a = e.start as usize
+        self.errors.as_slice().slice(a, a +% (e.len as usize))
+            ?? self.errors.as_slice().slice(0, 0)
+            ?? self.errors.as_slice()
+    }
+
+    /// A new error list of `errs`.
+    pub fn new_errs(self: &mut Self, errs: []LexError) Abort!ErrList {
+        let start = u32.try_from(self.errors.len())?
+        let len = u32.try_from(errs.len)?
+        match self.errors.extend_from_slice(errs) {
+            Ok(_) => Ok(ErrList { start: start, len: len }),
+            Err(_) => Err(Abort.OutOfMemory),
+        }
+    }
+}
+
+/// True if kinds `a` and `b` are the same.
+pub fn kis(a: Kind, b: Kind) bool { a == b }
+
+pub fn is_ident_start(c: u8) bool { (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 }
+
+pub fn is_digit(c: u8) bool { c >= 48 and c <= 57 }
+
+pub fn is_ident_char(c: u8) bool { is_ident_start(c) or is_digit(c) }
+
+pub fn is_hex_digit(c: u8) bool { is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) }
+
+/// Whitespace between the bytes of a hex byte string: space, tab, CR, LF.
+pub fn is_hex_space(c: u8) bool { c == 32 or c == 9 or c == 13 or c == 10 }
+
+pub fn is_base_digit(c: u8, base: u32) bool {
+    if base == 2 { return c == 48 or c == 49 }
+    if base == 8 { return c >= 48 and c <= 55 }
+    if base == 16 { return is_hex_digit(c) }
+    is_digit(c)
+}
+
+pub fn base_name(base: u32) []u8 {
+    if base == 2 { return "binary" }
+    if base == 8 { return "octal" }
+    if base == 16 { return "hexadecimal" }
+    "decimal"
+}
+
+// The PUNCT1 characters.
+pub const PUNCT1: []u8 = "+-*/%=<>&|^~!?(){}[],:;.$"
+
+/// True if `c` can begin some token (or is whitespace / a comment start).
+pub fn is_token_start(c: u8) bool {
+    if is_ident_start(c) or is_digit(c) { return true }
+    if c == 34 or c == 39 or c == 64 or c == 92 { return true }
+    if c == 32 or c == 9 or c == 13 or c == 10 or c == 47 { return true }
+    mem.index_of(PUNCT1, c).is_some()
+}

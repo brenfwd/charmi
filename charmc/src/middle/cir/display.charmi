@@ -1,0 +1,779 @@
+import diagnostics.Abort
+import middle.cir.BlockId
+import middle.cir.Callee
+import middle.cir.Cir
+import middle.cir.ConstId
+import middle.cir.ConstValue
+import middle.cir.Function
+import middle.cir.Inst
+import middle.cir.Local
+import middle.cir.LocalId
+import middle.cir.LocalKind
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Program
+import middle.cir.Proj
+import middle.cir.Range
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import middle.cir.VTable
+import middle.cir.VTableId
+import middle.cir.VectorExtra
+import middle.cir.VectorSite
+import middle.cir.ViewKind
+import middle.cir.ViewSlot
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_names.write_type
+import sema.types_variants.variant_name
+// display: the text of a CIR function, vtable or program (`--dump-cir`).
+import std.collections.List
+import std.str.fmt_u64
+import support.ids.TypeId
+import support.pyfloat
+import support.pyrepr
+
+pub fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+pub fn put_u64(out: &mut List(u8), x: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    put(out, fmt_u64(&mut buf, x))
+}
+
+pub fn put_u128(out: &mut List(u8), x: u128) Abort!void {
+    var digits: [40]u8 = [0u8] ** 40
+    var n: usize = 0
+    var v = x
+    while true {
+        let d = (v % 10).truncate(u8)
+        if n < 40 { digits[n] = 48 +% d }
+        n += 1
+        v = v / 10
+        if v == 0 or n >= 40 { break }
+    }
+    while n > 0 {
+        n -= 1
+        if n < 40 { out.push(digits[n])? }
+    }
+    Ok()
+}
+
+pub fn put_ty(c: &Cir, ts: &mut Types, out: &mut List(u8), t: TypeId) Abort!void {
+    write_type(ts, t, out)
+}
+
+/// `%name.id` for a named param / user local, else `%_id`.
+pub fn display_local(c: &Cir, loc: &Local, out: &mut List(u8)) Abort!void {
+    if loc.name is Some(n) {
+        let named = n.len > 0 and match loc.kind {
+            LocalKind.Temp => false,
+            _ => true,
+        }
+        if named {
+            put(out, "%")?
+            put(out, c.bytes(n))?
+            put(out, ".")?
+            return put_u64(out, loc.id as u64)
+        }
+    }
+    put(out, "%_")?
+    put_u64(out, loc.id as u64)
+}
+
+pub fn display_id(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    id: LocalId,
+    out: &mut List(u8),
+) Abort!void {
+    let loc = c.local(f, id)?
+    display_local(c, loc, out)
+}
+
+pub fn fmt_place(c: &Cir, ts: &mut Types, f: &Function, p: Place, out: &mut List(u8)) Abort!void {
+    defer var s = List(u8).init(ts.alloc)
+    display_id(c, ts, f, p.local, &mut s)?
+    for x in c.proj_list(p) {
+        match x {
+            Proj.Deref => {
+                errdefer var t = List(u8).init(ts.alloc)
+                put(&mut t, "(*")?
+                put(&mut t, &s)?
+                put(&mut t, ")")?
+                s.deinit()
+                s = t
+            },
+            Proj.Index(ix) => {
+                put(&mut s, "[")?
+                put_u64(&mut s, ix.index as u64)?
+                put(&mut s, "]")?
+            },
+            Proj.Variant(v) => {
+                put(&mut s, ".<")?
+                if v.name.len > 0 {
+                    put(&mut s, c.bytes(v.name))?
+                } else {
+                    put_u64(&mut s, v.index as u64)?
+                }
+                put(&mut s, ">")?
+            },
+            Proj.Field(fl) => {
+                put(&mut s, ".")?
+                if fl.name.len > 0 {
+                    put(&mut s, c.bytes(fl.name))?
+                } else {
+                    put_u64(&mut s, fl.index as u64)?
+                }
+            },
+        }
+    }
+    put(out, &s)?
+    Ok()
+}
+
+pub fn fmt_operand(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    op: Operand,
+    out: &mut List(u8),
+) Abort!void {
+    match op {
+        Operand.Copy(p) => {
+            put(out, "copy ")?
+            fmt_place(c, ts, f, p, out)
+        },
+        Operand.Move(p) => {
+            put(out, "move ")?
+            fmt_place(c, ts, f, p, out)
+        },
+        Operand.Const(k) => fmt_const(c, ts, k, out),
+    }
+}
+
+pub fn fmt_operands(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    r: Range,
+    out: &mut List(u8),
+) Abort!void {
+    for i in 0..r.len {
+        if i > 0 { put(out, ", ")? }
+        let op = *c.ops.get((r.start +% i) as usize)?
+        fmt_operand(c, ts, f, op, out)?
+    }
+    Ok()
+}
+
+pub fn put_int(out: &mut List(u8), b: types.Bound) Abort!void {
+    if b.neg and b.mag != 0 { put(out, "-")? }
+    put_u128(out, b.mag)
+}
+
+pub fn put_value(c: &Cir, ts: &mut Types, v: ConstValue, out: &mut List(u8)) Abort!void {
+    match v {
+        ConstValue.Int(b) => put_int(out, b),
+        ConstValue.Float(bits) => Ok(pyfloat.repr(out, bits.bit_cast(f64))?),
+        ConstValue.Bool(b) => put(out, if b { "True" } else { "False" }),
+        _ => put(out, "?"),
+    }
+}
+
+pub fn fmt_const(c: &Cir, ts: &mut Types, k: ConstId, out: &mut List(u8)) Abort!void {
+    let kc = *c.konst(k)?
+    match kc.value {
+        ConstValue.Fn(g) => {
+            let gf = c.func(g)?
+            put(out, "const @")?
+            put(out, c.bytes(gf.symbol))?
+        },
+        // charmi0 prints an extern's address as `const static` (fmt_const's
+        // fallback).
+        ConstValue.Extern(_) => put(out, "const static")?,
+        ConstValue.Bytes(t) => {
+            put(out, "const ")?
+            pyrepr.bytes_repr(out, c.bytes(t))?
+        },
+        ConstValue.Nothing => {
+            match ts.kind(kc.ty) {
+                Ty.RawPtr(_) => put(out, "const null")?,
+                _ => return put(out, "const {}"),
+            }
+        },
+        ConstValue.Int(_) => {
+            put(out, "const ")?
+            put_value(c, ts, kc.value, out)?
+        },
+        ConstValue.Float(_) => {
+            put(out, "const ")?
+            put_value(c, ts, kc.value, out)?
+        },
+        ConstValue.Vector(r) => {
+            put(out, "const <")?
+            var i: u32 = 0
+            while i < r.len {
+                if i > 0 { put(out, ", ")? }
+                let lane = *c.const_at(r, i)?
+                put_value(c, ts, lane.value, out)?
+                i += 1
+            }
+            put(out, ">")?
+        },
+        ConstValue.Static(_) => put(out, "const static")?,
+        ConstValue.Bool(b) => {
+            put(out, "const ")?
+            put(out, if b { "True" } else { "False" })?
+        },
+    }
+    put(out, ": ")?
+    put_ty(c, ts, out, kc.ty)
+}
+
+pub fn put_table(c: &Cir, ts: &mut Types, t: ?VTableId, out: &mut List(u8)) Abort!void {
+    match t {
+        Some(id) => {
+            let vt = c.vtable(id)?
+            put(out, "@")?
+            put(out, c.bytes(vt.name))
+        },
+        None => put(out, "<no table>"),
+    }
+}
+
+pub fn fmt_rvalue(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    rv: &Rvalue,
+    out: &mut List(u8),
+) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => fmt_operand(c, ts, f, u.operand, out)?,
+        Rvalue.Ref(r) => {
+            put(out, if r.mut_ { "borrow_mut " } else { "borrow " })?
+            fmt_place(c, ts, f, r.place, out)?
+            if r.two_phase { put(out, " (two-phase)")? }
+        },
+        Rvalue.BinOp(b) => {
+            put(out, c.bytes(b.op))?
+            put(out, " ")?
+            fmt_operand(c, ts, f, b.lhs, out)?
+            put(out, ", ")?
+            fmt_operand(c, ts, f, b.rhs, out)?
+        },
+        Rvalue.UnOp(u) => {
+            put(out, c.bytes(u.op))?
+            put(out, " ")?
+            fmt_operand(c, ts, f, u.operand, out)?
+        },
+        Rvalue.Cast(x) => {
+            put(out, "cast ")?
+            fmt_operand(c, ts, f, x.operand, out)?
+            put(out, " : ")?
+            put_ty(c, ts, out, x.from_ty)?
+            put(out, " -> ")?
+            put_ty(c, ts, out, x.to_ty)?
+            if x.site.is_some() { put(out, " (checked)")? }
+        },
+        Rvalue.MakeStruct(m) => {
+            put(out, "make_struct ")?
+            match ts.struct_of(m.struct_) {
+                Some(st) => put(out, ts.text(st.name))?,
+                None => put_ty(c, ts, out, m.struct_)?,
+            }
+            put(out, " (")?
+            fmt_operands(c, ts, f, m.fields, out)?
+            put(out, ")")?
+        },
+        Rvalue.RawAddr(r) => {
+            put(out, "raw_addr ")?
+            fmt_place(c, ts, f, r.place, out)?
+            put(out, " : ")?
+            put_ty(c, ts, out, r.ty)?
+        },
+        Rvalue.BitCast(x) => {
+            put(out, "bit_cast ")?
+            fmt_operand(c, ts, f, x.operand, out)?
+            put(out, " : ")?
+            put_ty(c, ts, out, x.from_ty)?
+            put(out, " -> ")?
+            put_ty(c, ts, out, x.to_ty)?
+        },
+        Rvalue.MakeAggregate(m) => {
+            let tuple = match ts.kind(m.ty) {
+                Ty.Tuple(_) => true,
+                _ => false,
+            }
+            put(out, if tuple { "make_tuple " } else { "make_array " })?
+            put_ty(c, ts, out, m.ty)?
+            put(out, " (")?
+            fmt_operands(c, ts, f, m.fields, out)?
+            put(out, ")")?
+        },
+        Rvalue.RepeatArray(r) => {
+            put(out, "repeat_array ")?
+            fmt_operand(c, ts, f, r.operand, out)?
+            put(out, " ** ")?
+            put_u64(out, r.count)?
+            put(out, " : ")?
+            put_ty(c, ts, out, r.ty)?
+        },
+        Rvalue.MakeSlice(m) => {
+            put(out, "make_slice ")?
+            fmt_operand(c, ts, f, m.ptr, out)?
+            put(out, " + ")?
+            fmt_operand(c, ts, f, m.start, out)?
+            put(out, ", len ")?
+            fmt_operand(c, ts, f, m.len, out)?
+            if m.end is Some(e) {
+                put(out, " (end ")?
+                fmt_operand(c, ts, f, e, out)?
+                put(out, ", checked)")?
+            }
+            put(out, " : ")?
+            put_ty(c, ts, out, m.ty)?
+        },
+        Rvalue.MakeEnum(m) => {
+            put(out, "make_enum ")?
+            put_ty(c, ts, out, m.ty)?
+            put(out, ".")?
+            put(out, variant_name(ts, m.ty, m.variant))?
+            if m.payload is Some(p) {
+                put(out, "(")?
+                fmt_operand(c, ts, f, p, out)?
+                put(out, ")")?
+            }
+        },
+        Rvalue.Discriminant(d) => {
+            put(out, "discriminant ")?
+            fmt_place(c, ts, f, d.place, out)?
+        },
+        Rvalue.IndexRef(x) => {
+            put(out, "index_ref ")?
+            fmt_operand(c, ts, f, x.ptr, out)?
+            put(out, "[")?
+            fmt_operand(c, ts, f, x.index, out)?
+            put(out, "]")?
+            if x.site.is_some() { put(out, " (checked)")? }
+            put(out, " : ")?
+            put_ty(c, ts, out, x.ty)?
+        },
+        Rvalue.OverflowOp(o) => {
+            put(out, c.bytes(o.op))?
+            put(out, "_overflow ")?
+            fmt_operand(c, ts, f, o.lhs, out)?
+            put(out, ", ")?
+            fmt_operand(c, ts, f, o.rhs, out)?
+            put(out, " : ")?
+            put_ty(c, ts, out, o.ty)?
+        },
+        Rvalue.TakeElem(t) => {
+            put(out, "take_elem ")?
+            fmt_place(c, ts, f, t.place, out)?
+            put(out, "[")?
+            fmt_operand(c, ts, f, t.index, out)?
+            put(out, "]")?
+        },
+        Rvalue.EnterRecursion(e) => {
+            put(out, "enter_recursion (max_depth ")?
+            put_u64(out, e.max_depth)?
+            put(out, ")")?
+        },
+        Rvalue.MakeView(m) => {
+            match m.kind {
+                ViewKind.LinearDyn => {
+                    put(out, "make_linear_dyn ")?
+                    fmt_operand(c, ts, f, m.ref_, out)?
+                    put(out, ", ")?
+                    put_table(c, ts, m.table, out)?
+                },
+                ViewKind.LinearDynView => {
+                    put(out, "linear_dyn_view ")?
+                    fmt_operand(c, ts, f, m.ref_, out)?
+                },
+                ViewKind.View => {
+                    put(out, "make_view ")?
+                    fmt_operand(c, ts, f, m.ref_, out)?
+                    put(out, ", ")?
+                    put_table(c, ts, m.table, out)?
+                },
+            }
+            put(out, " : ")?
+            put_ty(c, ts, out, m.ty)?
+        },
+        Rvalue.ViewConst(v) => {
+            put(out, "view_const ")?
+            fmt_place(c, ts, f, v.place, out)?
+            put(out, ".<")?
+            put(out, c.bytes(v.name))?
+            put(out, " #")?
+            put_u64(out, v.index as u64)?
+            put(out, "> : ")?
+            put_ty(c, ts, out, v.ty)?
+        },
+        Rvalue.Intrinsic(x) => {
+            put(out, "intrinsic ")?
+            put(out, c.bytes(x.name))?
+            if x.type_arg is Some(t) {
+                put(out, "<")?
+                put_ty(c, ts, out, t)?
+                put(out, ">")?
+            }
+            put(out, "(")?
+            fmt_operands(c, ts, f, x.args, out)?
+            put(out, ") : ")?
+            put_ty(c, ts, out, x.ty)?
+        },
+        Rvalue.VectorOp(v) => {
+            put(out, "vector ")?
+            put(out, c.bytes(v.op))?
+            put(out, "(")?
+            fmt_operands(c, ts, f, v.args, out)?
+            put(out, ")")?
+            match v.extra {
+                VectorExtra.Lanes(r) => {
+                    put(out, " [")?
+                    var i: usize = 0
+                    let ks = c.u32_list(r)
+                    while i < ks.len {
+                        if i > 0 { put(out, ", ")? }
+                        put_u64(out, (*ks.get(i)?) as u64)?
+                        i += 1
+                    }
+                    put(out, "]")?
+                },
+                VectorExtra.Ty(t) => {
+                    put(out, " <")?
+                    put_ty(c, ts, out, t)?
+                    put(out, ">")?
+                },
+                VectorExtra.Nothing => {},
+            }
+            match v.site {
+                VectorSite.Nothing => {},
+                _ => put(out, " (checked)")?,
+            }
+            put(out, " : ")?
+            put_ty(c, ts, out, v.ty)?
+        },
+        Rvalue.Upcast(u) => {
+            put(out, "upcast ")?
+            fmt_operand(c, ts, f, u.operand, out)?
+            put(out, " via [")?
+            var i: usize = 0
+            let ks = c.u32_list(u.path)
+            while i < ks.len {
+                if i > 0 { put(out, ", ")? }
+                put_u64(out, (*ks.get(i)?) as u64)?
+                i += 1
+            }
+            put(out, "] : ")?
+            put_ty(c, ts, out, u.ty)?
+        },
+    }
+    Ok()
+}
+
+pub fn put_slot(c: &Cir, ts: &mut Types, s: &ViewSlot, out: &mut List(u8)) Abort!void {
+    put(out, " <")?
+    put_ty(c, ts, out, s.iface)?
+    put(out, ".")?
+    put(out, c.bytes(s.name))?
+    put(out, " #")?
+    put_u64(out, s.slot as u64)?
+    put(out, ">")
+}
+
+pub fn fmt_inst(c: &Cir, ts: &mut Types, f: &Function, inst: &Inst, out: &mut List(u8)) Abort!void {
+    match *inst {
+        Inst.Assign(a) => {
+            let ty = c.place_type(ts, f, a.dest)?
+            fmt_place(c, ts, f, a.dest, out)?
+            put(out, " = ")?
+            fmt_rvalue(c, ts, f, &a.value, out)?
+            put(out, "    : ")?
+            put_ty(c, ts, out, ty)?
+            if a.proven { put(out, "  (proven)")? }
+        },
+        Inst.Call(cl) => {
+            if cl.dest is Some(d) {
+                fmt_place(c, ts, f, d, out)?
+                put(out, " = ")?
+            }
+            put(out, "call ")?
+            match cl.callee {
+                Callee.Fn(g) => {
+                    put(out, "@")?
+                    put(out, c.bytes(c.func(g)?.symbol))?
+                },
+                Callee.Extern(e) => {
+                    put(out, "@")?
+                    put(out, c.bytes(c.extern_fn(e)?.name))?
+                },
+                Callee.Indirect(op) => {
+                    put(out, "indirect ")?
+                    fmt_operand(c, ts, f, op, out)?
+                },
+                Callee.Slot(s) => {
+                    put(out, if s.consumes { "consume" } else { "view" })?
+                    put_slot(c, ts, &s, out)?
+                },
+            }
+            put(out, "(")?
+            fmt_operands(c, ts, f, cl.args, out)?
+            put(out, ")")?
+            if cl.in_unsafe { put(out, "  (unsafe block)")? }
+        },
+        Inst.StorageLive(s) => {
+            put(out, "storage_live ")?
+            display_id(c, ts, f, s.local, out)?
+        },
+        Inst.StorageDead(s) => {
+            put(out, "storage_dead ")?
+            display_id(c, ts, f, s.local, out)?
+        },
+        Inst.Discard(d) => {
+            put(out, "discard ")?
+            fmt_operand(c, ts, f, d.operand, out)?
+        },
+        Inst.Destructure(d) => {
+            put(out, "destructure ")?
+            fmt_place(c, ts, f, d.place, out)?
+            if d.variant >= 0 {
+                let ty = c.place_type(ts, f, d.place)?
+                let v = u32.try_from(d.variant) ?? 0
+                put(out, " (as ")?
+                put(out, variant_name(ts, ty, v))?
+                put(out, ")")?
+            }
+        },
+        Inst.IterEnd(x) => {
+            put(out, "iter_end ")?
+            fmt_place(c, ts, f, x.place, out)?
+        },
+        Inst.Forget(x) => {
+            put(out, "forget ")?
+            fmt_place(c, ts, f, x.place, out)?
+        },
+        Inst.ErrDeferBegin(e) => {
+            put(out, "errdefer_begin #")?
+            put_u64(out, e.id as u64)?
+            put(out, " (")?
+            var i: usize = 0
+            let ps = c.place_list(e.places)
+            while i < ps.len {
+                if i > 0 { put(out, ", ")? }
+                fmt_place(c, ts, f, *ps.get(i)?, out)?
+                i += 1
+            }
+            put(out, ")")?
+        },
+        Inst.ErrDeferEnd(e) => {
+            put(out, "errdefer_end #")?
+            put_u64(out, e.id as u64)?
+        },
+    }
+    Ok()
+}
+
+pub fn fmt_term(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    t: &?Terminator,
+    out: &mut List(u8),
+) Abort!void {
+    match *t {
+        None => put(out, "<no terminator>"),
+        Some(Terminator.Goto(g)) => {
+            put(out, "goto bb")?
+            put_u64(out, g.target as u64)
+        },
+        Some(Terminator.Branch(b)) => {
+            put(out, "br ")?
+            fmt_operand(c, ts, f, b.cond, out)?
+            put(out, ", bb")?
+            put_u64(out, b.then as u64)?
+            put(out, ", bb")?
+            put_u64(out, b.else_ as u64)
+        },
+        Some(Terminator.Return(r)) => match r.value {
+            None => put(out, "return"),
+            Some(v) => {
+                put(out, "return ")?
+                fmt_operand(c, ts, f, v, out)
+            },
+        },
+        Some(Terminator.Unreachable(_)) => put(out, "unreachable"),
+    }
+}
+
+pub fn format_function(c: &Cir, ts: &mut Types, f: &Function, out: &mut List(u8)) Abort!void {
+    if f.max_depth > 0 {
+        put(out, "@recursive(max_depth = ")?
+        put_u64(out, f.max_depth)?
+        put(out, ") ")?
+    }
+    put(out, "fn @")?
+    put(out, c.bytes(f.symbol))?
+    put(out, "(")?
+    var i: usize = 0
+    let ps = c.params(f)
+    while i < ps.len {
+        if i > 0 { put(out, ", ")? }
+        let id = LocalId.try_from(*ps.get(i)?) ?? return Err(Abort.Internal)
+        display_id(c, ts, f, id, out)?
+        put(out, ": ")?
+        put_ty(c, ts, out, c.local(f, id)?.ty)?
+        i += 1
+    }
+    put(out, ") -> ")?
+    put_ty(c, ts, out, f.ret)?
+    put(out, " {")?
+    var k: u32 = 0
+    while k < f.locals.len {
+        let loc = *(c.local(f, LocalId.try_from(k) ?? return Err(Abort.Internal))
+            ?? return Err(Abort.Internal))
+        let kind: []u8 = match loc.kind {
+            LocalKind.Param => "",
+            LocalKind.User => "user",
+            LocalKind.Temp => "temp",
+        }
+        if kind.len > 0 {
+            put(out, "\n    local ")?
+            if loc.mutable { put(out, "mut ")? }
+            display_local(c, &loc, out)?
+            put(out, ": ")?
+            put_ty(c, ts, out, loc.ty)?
+            put(out, "    // ")?
+            put(out, kind)?
+        }
+        k += 1
+    }
+    errdefer var order = List(BlockId).init(ts.alloc)
+    c.reachable_blocks(f, &mut order)?
+    for bid in order.as_slice() {
+        let b = *c.block(f, bid)?
+        put(out, "\nbb")?
+        put_u64(out, bid as u64)?
+        put(out, ":")?
+        if b.loop_span.is_some() or b.merge_span.is_some() {
+            put(out, "    // ")?
+            if b.loop_span.is_some() {
+                put(out, "loop_header")?
+                if b.merge_span.is_some() { put(out, " ")? }
+            }
+            if b.merge_span.is_some() { put(out, "merge")? }
+        }
+        for inst in c.inst_list(&b) {
+            put(out, "\n    ")?
+            fmt_inst(c, ts, f, &inst, out)?
+        }
+        put(out, "\n    ")?
+        fmt_term(c, ts, f, &b.term, out)?
+    }
+    order.deinit()
+    put(out, "\n}")
+}
+
+pub fn format_vtable(c: &Cir, ts: &mut Types, t: &VTable, out: &mut List(u8)) Abort!void {
+    put(out, "vtable @")?
+    put(out, c.bytes(t.name))?
+    put(out, " = ")?
+    put_ty(c, ts, out, t.concrete)?
+    put(out, " as ")?
+    put_ty(c, ts, out, t.iface)?
+    put(out, " {")?
+    let ms = c.fn_list(t.methods)
+    let mn = c.name_list(t.method_names)
+    var i: usize = 0
+    while i < ms.len {
+        put(out, "\n    fn #")?
+        put_u64(out, i as u64)?
+        put(out, " ")?
+        put(out, c.bytes(*mn.get(i)?))?
+        put(out, " = @")?
+        put(out, c.bytes((c.func(*ms.get(i)?) ?? return Err(Abort.Internal)).symbol))?
+        i += 1
+    }
+    let cn = c.name_list(t.const_names)
+    for k in 0..t.consts.len {
+        put(out, "\n    const #")?
+        put_u64(out, k as u64)?
+        put(out, " ")?
+        put(out, c.bytes(*cn.get(k as usize)?))?
+        put(out, " = ")?
+        fmt_const(c, ts, ConstId.try_from(t.consts.start +% k)?, out)?
+    }
+    let es = c.vt_list(t.embeds)
+    i = 0
+    while i < es.len {
+        let e = c.vtable(*es.get(i)?)?
+        put(out, "\n    embed #")?
+        put_u64(out, i as u64)?
+        put(out, " ")?
+        put_ty(c, ts, out, e.iface)?
+        put(out, " = @")?
+        put(out, c.bytes(e.name))?
+        i += 1
+    }
+    let cs = c.fn_list(t.consumers)
+    let csn = c.name_list(t.consumer_names)
+    i = 0
+    while i < cs.len {
+        put(out, "\n    consume #")?
+        put_u64(out, i as u64)?
+        put(out, " ")?
+        put(out, c.bytes(*csn.get(i)?))?
+        put(out, " = @")?
+        put(out, c.bytes((c.func(*cs.get(i)?) ?? return Err(Abort.Internal)).symbol))?
+        i += 1
+    }
+    put(out, "\n}")
+}
+
+pub fn format_program(c: &Cir, ts: &mut Types, prog: &Program, out: &mut List(u8)) Abort!void {
+    var first = true
+    let es = c.ext_list(prog.externs)
+    for eid in es {
+        if not first { put(out, "\n\n")? }
+        first = false
+        let e = *c.extern_fn(eid)?
+        if e.stack_hint >= 0 {
+            put(out, "@stack_hint(")?
+            put_u64(out, u64.try_from(e.stack_hint) ?? 0)?
+            put(out, ") ")?
+        }
+        put(out, "extern \"")?
+        put(out, c.bytes(e.abi))?
+        put(out, "\" fn @")?
+        put(out, c.bytes(e.name))?
+        put(out, "(")?
+        let ps = c.ty_list(e.params)
+        for i in 0..ps.len {
+            if i > 0 { put(out, ", ")? }
+            put_ty(c, ts, out, *ps.get(i)?)?
+        }
+        if e.variadic { put(out, if ps.len > 0 { ", ..." } else { "..." })? }
+        put(out, ") -> ")?
+        put_ty(c, ts, out, e.ret)?
+    }
+    for vid in c.vt_list(prog.vtables) {
+        if not first { put(out, "\n\n")? }
+        first = false
+        let vt = *c.vtable(vid)?
+        if not vt.reachable { put(out, "; not reachable at run time\n")? }
+        format_vtable(c, ts, &vt, out)?
+    }
+    for fid in c.fn_list(prog.functions) {
+        if not first { put(out, "\n\n")? }
+        first = false
+        let f = *c.func(fid)?
+        if not f.reachable { put(out, "; not reachable at run time\n")? }
+        format_function(c, ts, &f, out)?
+    }
+    put(out, "\n")
+}

@@ -1,0 +1,494 @@
+import checkers.dataflow
+import checkers.linearity.MAX_PATH
+import diagnostics
+// paths: place paths, place names, CFG order and disposability.
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.BasicBlock
+import middle.cir.Cir
+import middle.cir.Function
+import middle.cir.Inst
+import middle.cir.Place
+import middle.cir.Proj
+import middle.cir.Terminator
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.mem.Allocator
+import support.ids.TypeId
+
+/// A field / element index path (charmi0's `tuple[int, ...]`).
+pub const Path = struct {
+    pub xs: [160]u32,
+    pub len: u32,
+}
+
+pub fn empty_path() Path { Path { xs: [0u32] ** 160, len: 0 } }
+
+pub fn path_slice(p: &Path) []u32 { p.xs.slice(0, p.len as usize) ?? &[] }
+
+pub fn path_push(p: &mut Path, x: u32) Abort!void {
+    if p.len >= MAX_PATH { return Err(Abort.Internal) }
+    let i = p.len as usize
+    if i < 160 { p.xs[i] = x }
+    p.len +%= 1
+    Ok()
+}
+
+/// Path `a` is a prefix of (or equal to) path `b`.
+pub fn is_prefix(a: []u32, b: []u32) bool {
+    if a.len > b.len { return false }
+    for i in 0..a.len {
+        let x = a.get(i) ?? return false
+        let y = b.get(i) ?? return false
+        if *x != *y { return false }
+    }
+    true
+}
+
+pub fn path_eq(a: []u32, b: []u32) bool { a.len == b.len and is_prefix(a, b) }
+
+/// The field / element-index path of `place` up to its first deref or
+/// enum payload projection, and whether the place goes through a deref.
+pub fn place_path(c: &Cir, place: Place, out: &mut Path) Abort!bool {
+    out.len = 0
+    let ps = c.proj_list(place)
+    for i in 0..ps.len {
+        let p = *ps.get(i)?
+        match p {
+            Proj.Deref => return Ok(true),
+            Proj.Variant(_) => {
+                for j in i +% 1..ps.len {
+                    if *ps.get(j)? is Proj.Deref {
+                        return Ok(true)
+                    }
+                }
+                return Ok(false)
+            },
+            Proj.Field(f) => path_push(out, f.index)?,
+            Proj.Index(x) => path_push(out, x.index)?,
+        }
+    }
+    Ok(false)
+}
+
+/// The last dereference on `place`'s path is of a raw pointer (D-150).
+pub fn in_raw_memory(c: &Cir, ts: &mut Types, f: &Function, place: Place) Abort!bool {
+    let loc = c.local(f, place.local)?
+    var ty = loc.ty
+    var raw = false
+    for p in c.proj_list(place) {
+        if p is Proj.Deref {
+            raw = match ts.kind(ty) {
+                Ty.RawPtr(_) => true,
+                _ => false,
+            }
+        }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(raw)
+}
+
+/// `place` reaches into an enum payload before any deref.
+pub fn in_payload(c: &Cir, place: Place) bool {
+    for p in c.proj_list(place) {
+        match p {
+            Proj.Deref => return false,
+            Proj.Variant(_) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// (capture field index, captured by borrow) if `place` starts with
+/// `(*self).<capture>` where `self` is a closure call's receiver.
+pub fn closure_capture(c: &Cir, ts: &Types, f: &Function, place: Place) ?(TypeId, u32, bool) {
+    let params = c.params(f)
+    let p0id = *(params.get(0) ?? return None)
+    if place.local.raw() != p0id or place.proj.len < 2 { return None }
+    let loc = c.local(f, place.local) ?? return None
+    let st = match ts.kind(loc.ty) {
+        Ty.Ref(r) => r.to,
+        _ => return None,
+    }
+    let ci = ts.closure_of(st) ?? return None
+    let ps = c.proj_list(place)
+    match *(ps.get(0) ?? return None) {
+        Proj.Deref => {},
+        _ => return None,
+    }
+    let idx = match *(ps.get(1) ?? return None) {
+        Proj.Field(fl) => fl.index,
+        _ => return None,
+    }
+    if idx >= ts.field_count(st) { return None }
+    let modes = ts.closure_modes(ci)
+    let borrow = match modes.get(idx as usize) {
+        Some(m) => match *m {
+            types.CaptureMode.Move => false,
+            _ => true,
+        },
+        None => false,
+    }
+    Some((st, idx, borrow))
+}
+
+/// The projections of `place` from `k` on are more derefs of references
+/// followed by a field or element.
+pub fn auto_derefs(c: &Cir, ts: &mut Types, ty0: TypeId, place: Place, k0: usize) Abort!bool {
+    let ps = c.proj_list(place)
+    var ty = ty0
+    var k = k0
+    while k < ps.len {
+        let p = *ps.get(k)?
+        match p {
+            Proj.Deref => {},
+            _ => break,
+        }
+        match ts.kind(ty) {
+            Ty.Ref(_) => {},
+            _ => return Ok(false),
+        }
+        ty = cir.projected_type(ts, ty, p)?
+        k +%= 1
+    }
+    match ps.get(k) {
+        Some(p) => match *p {
+            Proj.Field(_) => Ok(true),
+            Proj.Index(_) => Ok(true),
+            _ => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+pub fn starts_with_star(s: []u8) bool {
+    match s.get(0) {
+        Some(b) => *b == b'*',
+        None => false,
+    }
+}
+
+/// The source-like rendering of a place (`t`, `s.a`, `*r`, `(*r).f`) as a
+/// text of `ds`'s pool.
+pub fn place_name(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    f: &Function,
+    place: Place,
+) Abort!Text {
+    var s = List(u8).init(ds.alloc())
+    let r = place_name_in(c, ts, f, place, &mut s)
+    let out = match r {
+        Ok(_) => ds.text(&s),
+        Err(e) => Err(e),
+    }
+    s.deinit()
+    out
+}
+
+pub fn put(s: &mut List(u8), b: []u8) Abort!void { Ok(s.extend_from_slice(b)?) }
+
+pub fn put_u32(s: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    var i: usize = 10
+    var x = n
+    while true {
+        i -%= 1
+        if i < 10 { buf[i] = b'0' +% (x % 10).truncate(u8) }
+        x = x / 10
+        if x == 0 or i == 0 { break }
+    }
+    put(s, buf.slice(i, 10) ?? &[])
+}
+
+pub fn place_name_in(
+    c: &Cir,
+    ts: &mut Types,
+    f: &Function,
+    place: Place,
+    s: &mut List(u8),
+) Abort!void {
+    let loc = *c.local(f, place.local)?
+    let named = match loc.kind {
+        cir.LocalKind.Temp => false,
+        _ => loc.name.is_some(),
+    }
+    match loc.name {
+        Some(n) => if named { put(s, c.bytes(n))? } else { put(s, "temporary")? },
+        None => put(s, "temporary")?,
+    }
+    var simple = true
+    var start: usize = 0
+    let ps = c.proj_list(place)
+    let first_deref = match ps.get(0) {
+        Some(p) => match *p {
+            Proj.Deref => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if loc.referent is Some(rt) and first_deref {
+        s.clear()
+        put(s, c.bytes(rt))?
+        simple = not starts_with_star(c.bytes(rt))
+        start = 1
+    }
+    if closure_capture(c, ts, f, place) is Some((st, idx, borrow)) {
+        s.clear()
+        let nm = match ts.struct_of(st) {
+            Some(si) => match si.fields.get(idx as usize) {
+                Some(fl) => fl.name,
+                None => diagnostics.EMPTY,
+            },
+            None => diagnostics.EMPTY,
+        }
+        put(s, ts.text(nm))?
+        start = 2
+        if borrow and ps.len > 2 and ps.get(2) is Some(p) and *p is Proj.Deref {
+            start = 3
+        }
+    }
+    var ty = loc.ty
+    for j in 0..start {
+        let p = *ps.get(j)?
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    var k = start
+    while k < ps.len {
+        let p = *ps.get(k)?
+        k +%= 1
+        let pty = ty
+        ty = cir.projected_type(ts, ty, p)?
+        match p {
+            Proj.Deref => {
+                let is_ref = match ts.kind(pty) {
+                    Ty.Ref(_) => true,
+                    _ => false,
+                }
+                if is_ref and auto_derefs(c, ts, ty, place, k)? { continue }
+                let mut_slice = s.as_slice()
+                var tmp = s.new_like()
+                let r = tmp.extend_from_slice(mut_slice)
+                s.clear()
+                let r2 = s.push(42)
+                let r3 = s.extend_from_slice(&tmp)
+                tmp.deinit()
+                r?
+                r2?
+                r3?
+                simple = false
+            },
+            _ => {
+                if not simple {
+                    var tmp = s.new_like()
+                    let r = tmp.extend_from_slice(&s)
+                    s.clear()
+                    let r2 = s.push(40)
+                    let r3 = s.extend_from_slice(&tmp)
+                    let r4 = s.push(41)
+                    tmp.deinit()
+                    r?
+                    r2?
+                    r3?
+                    r4?
+                    simple = true
+                }
+                match p {
+                    Proj.Index(x) => {
+                        put(s, "[")?
+                        put_u32(s, x.index)?
+                        put(s, "]")?
+                    },
+                    Proj.Field(fl) => {
+                        put(s, ".")?
+                        if fl.name.len > 0 {
+                            put(s, c.bytes(fl.name))?
+                        } else {
+                            put_u32(s, fl.index)?
+                        }
+                    },
+                    Proj.Variant(v) => {
+                        put(s, ".")?
+                        if v.name.len > 0 { put(s, c.bytes(v.name))? } else { put_u32(s, v.index)? }
+                    },
+                    Proj.Deref => {},
+                }
+            },
+        }
+    }
+    Ok()
+}
+
+/// The span an instruction carries.
+pub fn inst_span(i: &Inst) ?Span {
+    match *i {
+        Inst.Assign(a) => a.span,
+        Inst.Call(x) => x.span,
+        Inst.StorageLive(x) => x.span,
+        Inst.StorageDead(x) => x.span,
+        Inst.Discard(x) => x.span,
+        Inst.Destructure(x) => x.span,
+        Inst.IterEnd(x) => x.span,
+        Inst.Forget(x) => x.span,
+        Inst.ErrDeferBegin(x) => x.span,
+        Inst.ErrDeferEnd(x) => x.span,
+    }
+}
+
+/// The span a terminator carries.
+pub fn term_span(t: &Terminator) ?Span {
+    match *t {
+        Terminator.Goto(g) => g.span,
+        Terminator.Branch(b) => b.span,
+        Terminator.Return(r) => r.span,
+        Terminator.Unreachable(u) => u.span,
+    }
+}
+
+pub fn fallback_span(c: &Cir, f: &Function, block: ?&BasicBlock) ?Span {
+    if block is Some(b) {
+        for i in c.inst_list(b) {
+            if inst_span(&i) is Some(s) {
+                return Some(s)
+            }
+        }
+        if b.term is Some(t) and term_span(&t) is Some(s) {
+            return Some(s)
+        }
+    }
+    match f.end_span {
+        Some(s) => Some(s),
+        None => f.span,
+    }
+}
+
+/// Reachable blocks are terminated, and `Unreachable` only follows a call
+/// to a never-returning function (I0001 otherwise: a contract violation).
+pub fn check_terminators(c: &Cir, ts: &mut Types, f: &Function, order: []cir.BlockId) Abort!void {
+    for bid in order {
+        let b = c.block(f, bid)?
+        let t = b.term?
+        if t is Terminator.Unreachable(u) {
+            var ok = u.compile_error or u.hint
+            let insts = c.inst_list(b)
+            if insts.len > 0 and
+                insts.get(insts.len -% 1) is Some(last) and
+                *last is Inst.Call(call) and
+                cir.call_ret(c, ts, f, &call)? == types.NEVER {
+                ok = true
+            }
+            if not ok { return Err(Abort.Internal) }
+        }
+    }
+    Ok()
+}
+
+/// `reverse_postorder(fn)` over 8m's CIR: the reachable block ids.
+pub fn block_order(
+    c: &Cir,
+    f: &Function,
+    alloc: Allocator,
+    out: &mut List(cir.BlockId),
+) Abort!void {
+    defer var starts = List(u32).init(alloc)
+    defer var succs = List(u32).init(alloc)
+    defer var order = List(u32).init(alloc)  // `dataflow` numbers nodes with plain `u32`s
+    block_order_in(c, f, alloc, &mut starts, &mut succs, &mut order)?
+    out.clear()
+    for b in order.as_slice() {
+        out.push(cir.BlockId.try_from(b)?)?
+    }
+    Ok()
+}
+
+pub fn block_order_in(
+    c: &Cir,
+    f: &Function,
+    alloc: Allocator,
+    starts: &mut List(u32),
+    succs: &mut List(u32),
+    out: &mut List(u32),
+) Abort!void {
+    for b in cir.block_ids(f) {
+        starts.push(u32.try_from(succs.len())?)?
+        let bb = c.block(f, b)?
+        let (n, x, y) = cir.successors(&bb.term)
+        if n >= 1 { succs.push(x as u32)? }
+        if n >= 2 { succs.push(y as u32)? }
+    }
+    starts.push(u32.try_from(succs.len())?)?
+    if f.blocks.len == 0 { return Ok() }
+    let cfg = dataflow.Cfg { entry: 0, starts: starts.as_slice(), succs: succs.as_slice() }
+    dataflow.reverse_postorder(alloc, &cfg, out)
+}
+
+/// A linear type that releases itself with `deinit(self)` (D-252).
+pub fn disposable(ts: &Types, t: TypeId) bool {
+    var has_d = false
+    var has_i = false
+    match ts.struct_of(t) {
+        Some(s) => {
+            for a in s.assoc.as_slice() {
+                if ts.text(a.name) == "DISPOSABLE" { has_d = true }
+                if ts.text(a.name) == "deinit" { has_i = true }
+            }
+        },
+        None => match ts.enum_of(t) {
+            Some(e) => {
+                for a in e.assoc.as_slice() {
+                    if ts.text(a.name) == "DISPOSABLE" { has_d = true }
+                    if ts.text(a.name) == "deinit" { has_i = true }
+                }
+            },
+            None => {},
+        },
+    }
+    has_d and has_i
+}
+
+/// Whether release method `name` of `t` returns an `E!T` (`close(self: Self) E!void`): a
+/// `defer` of it would drop that error (L0206), so the help says `errdefer` plus the call with `?` on the success path.
+pub fn release_returns_result(ts: &Types, t: TypeId, name: Text) bool {
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => (ts.enum_of(t) ?? return false).assoc.as_slice(),
+    }
+    for a in assoc {
+        if ts.text(a.name) == ts.text(name) { return a.release is types.SelfRelease.ReturnsResult }
+    }
+    false
+}
+
+/// The method that releases a value of type `t` (the L0001 help, D-2711): the `@release` method, else `deinit` for
+/// a disposable type, else the first `fn name(self: Self)` method returning `void`, else the first returning a value.
+pub fn release_method(ts: &Types, t: TypeId) ?Text {
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => (ts.enum_of(t) ?? return None).assoc.as_slice(),
+    }
+    if types.marked_release(assoc) is Some(m) { return Some(m) }
+    let want_deinit = disposable(ts, t)
+    var by_value: ?Text = None
+    for a in assoc {
+        if want_deinit {
+            if ts.text(a.name) == "deinit" { return Some(a.name) }
+            continue
+        }
+        match a.release {
+            types.SelfRelease.ReturnsVoid | types.SelfRelease.Marked => return Some(a.name),
+            types.SelfRelease.ReturnsValue |
+                types.SelfRelease.ReturnsResult => if by_value.is_none() {
+                by_value = Some(a.name)
+            },
+            types.SelfRelease.No => {},
+        }
+    }
+    by_value
+}

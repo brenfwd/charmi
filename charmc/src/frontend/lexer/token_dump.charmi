@@ -1,0 +1,269 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import diagnostics.oom
+import diagnostics.render
+import frontend.lexer.Kind
+import frontend.lexer.Value
+import frontend.lexer.token_list.NO_TOKENS
+import frontend.lexer.token_list.TokList
+import frontend.lexer.token_list.Token
+// token_dump: token dumps: format_tokens, dump_value, float_repr (the `--dump-tokens` text).
+import frontend.lexer.token_list.TokenArena
+import frontend.lexer.token_list.kind_name
+import frontend.lexer.token_list.kis
+import std.collections.List
+import std.str.F64_BUF
+import std.str.num.fmt_f64_sci
+import std.str.utf8
+
+/// The inner tokens of a `group` token (empty for any other).
+pub fn tok_list(tk: &TokenArena, t: &Token) TokList {
+    match t.value {
+        Value.Group(l) => l,
+        _ => NO_TOKENS,
+    }
+}
+
+// A level of `format_tokens`'s stack: a list, the next index, its group.
+pub const FmtFrame = struct {
+    list: TokList,
+    k: u32,
+    owner: u32,
+}
+
+/// One line per token into `out`, a group's inner tokens indented under it
+/// and followed by its closing brace (iterative).
+pub fn format_tokens(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    toks: TokList,
+    out: &mut List(u8),
+) Abort!void {
+    defer var stack = List(FmtFrame).init(ds.alloc())
+    oom(stack.push(FmtFrame { list: toks, k: 0, owner: NONE }))?
+    loop {
+        let f = stack.pop() ?? break
+        let depth = stack.len()
+        if f.k >= f.list.len {
+            if tk.get(f.owner) is Some(o) and tk.get(o.close_tok) is Some(c) {
+                indent(depth, out)?
+                format_token(ds, tk, c, out)?
+                render.add(out, " end-group\n")?
+            }
+            continue
+        }
+        let id = *tk.lists.get((f.list.start +% f.k) as usize)?
+        let t = tk.get(id)?
+        oom(stack.push(FmtFrame { list: f.list, k: f.k +% 1, owner: f.owner }))?
+        indent(depth, out)?
+        format_token(ds, tk, t, out)?
+        render.add(out, "\n")?
+        if kis(t.kind, Kind.Group) {
+            oom(stack.push(FmtFrame { list: tok_list(tk, t), k: 0, owner: id }))?
+        }
+    }
+    Ok()
+}
+
+pub fn indent(depth: usize, out: &mut List(u8)) Abort!void {
+    for k in 0..depth {
+        render.add(out, "  ")?
+    }
+    Ok()
+}
+
+/// `text` (UTF-8) as a JSON string (`json.dumps(text, ensure_ascii=False)`).
+pub fn dump_str(text: []u8, out: &mut List(u8)) Abort!void {
+    render.add(out, "\"")?
+    let hex: []u8 = "0123456789abcdef"
+    for c in text {
+        if c == 34 {
+            render.add(out, "\\\"")?
+        } else if c == 92 {
+            render.add(out, "\\\\")?
+        } else if c == 10 {
+            render.add(out, "\\n")?
+        } else if c == 13 {
+            render.add(out, "\\r")?
+        } else if c == 9 {
+            render.add(out, "\\t")?
+        } else if c == 8 {
+            render.add(out, "\\b")?
+        } else if c == 12 {
+            render.add(out, "\\f")?
+        } else if c < 32 {
+            render.add(out, "\\u00")?
+            render.add(out, hex.slice((c >> 4) as usize, ((c >> 4) as usize) +% 1) ?? "0")?
+            render.add(out, hex.slice((c & 15) as usize, ((c & 15) as usize) +% 1) ?? "0")?
+        } else {
+            let one: [_]u8 = [c]
+            render.add(out, &one)?
+        }
+    }
+    render.add(out, "\"")
+}
+
+/// A byte string: `dump_str` of it if it is valid UTF-8, else `b"..."`.
+pub fn dump_bytes(data: []u8, out: &mut List(u8)) Abort!void {
+    if utf8.validate(data).is_ok() { return dump_str(data, out) }
+    render.add(out, "b\"")?
+    let hex: []u8 = "0123456789abcdef"
+    for b in data {
+        if b == 34 {
+            render.add(out, "\\\"")?
+        } else if b == 92 {
+            render.add(out, "\\\\")?
+        } else if b == 10 {
+            render.add(out, "\\n")?
+        } else if b == 13 {
+            render.add(out, "\\r")?
+        } else if b == 9 {
+            render.add(out, "\\t")?
+        } else if b >= 32 and b < 127 {
+            let one: [_]u8 = [b]
+            render.add(out, &one)?
+        } else {
+            render.add(out, "\\x")?
+            render.add(out, hex.slice((b >> 4) as usize, ((b >> 4) as usize) +% 1) ?? "0")?
+            render.add(out, hex.slice((b & 15) as usize, ((b & 15) as usize) +% 1) ?? "0")?
+        }
+    }
+    render.add(out, "\"")
+}
+
+/// A token's value: ints in decimal, floats as Python's `float.__repr__`,
+/// byte strings `dump_bytes`, names `dump_str`.
+pub fn dump_value(ds: &Diagnostics, v: &Value, out: &mut List(u8)) Abort!void {
+    match *v {
+        Value.Int(t) => render.add(out, ds.get_text(t)),
+        Value.Float(f) => float_repr(f, out),
+        Value.Bytes(t) => dump_bytes(ds.get_text(t), out),
+        Value.Char(c) => render.add_u64(out, c as u64),
+        Value.Name(t) => dump_str(ds.get_text(t), out),
+        _ => render.add(out, "?"),
+    }
+}
+
+// TEMP(8c): 8c's Python float repr; this one reformats std's shortest
+// scientific digits by `float.__repr__`'s rule (positional for a decimal
+// exponent in [-4, 16), else `d.ddde+XX`).
+/// Python's `repr` of `x`.
+pub fn float_repr(x: f64, out: &mut List(u8)) Abort!void {
+    var buf: [F64_BUF]u8 = [0u8] ** F64_BUF
+    let s = fmt_f64_sci(&mut buf, x)
+    match s {
+        "NaN" | "-NaN" => return render.add(out, "nan"),
+        "inf" | "-inf" => return render.add(out, s),
+        _ => {},
+    }
+    var digs: [32]u8 = [0u8] ** 32
+    var nd: usize = 0
+    var neg = false
+    var exp: i64 = 0
+    var eneg = false
+    var in_exp = false
+    for c in s {
+        if in_exp {
+            if c == 45 {
+                eneg = true
+            } else if c >= 48 and c <= 57 {
+                exp = exp *% 10 +% ((c - 48) as i64)
+            }
+        } else if c == 45 {
+            neg = true
+        } else if c == 101 or c == 69 {
+            in_exp = true
+        } else if c >= 48 and c <= 57 and nd < 32 {
+            digs[nd] = c
+            nd += 1
+        }
+    }
+    if eneg { exp = 0 -% exp }
+    while nd > 1 and *(digs.get(nd -% 1) ?? &0u8) == 48 { nd -= 1 }
+    let d = digs.slice(0, nd) ?? "0"
+    if neg { render.add(out, "-")? }
+    if exp >= -4 and exp < 16 {
+        if exp < 0 {
+            render.add(out, "0.")?
+            var z: i64 = -1
+            while z > exp {
+                render.add(out, "0")?
+                z -= 1
+            }
+            return render.add(out, d)
+        }
+        let ip = (usize.try_from(exp) ?? 0) +% 1
+        if d.len <= ip {
+            render.add(out, d)?
+            for z in d.len..ip {
+                render.add(out, "0")?
+            }
+            return render.add(out, ".0")
+        }
+        render.add(out, d.slice(0, ip) ?? "")?
+        render.add(out, ".")?
+        return render.add(out, d.slice(ip, d.len) ?? "")
+    }
+    render.add(out, d.slice(0, 1) ?? "")?
+    if d.len > 1 {
+        render.add(out, ".")?
+        render.add(out, d.slice(1, d.len) ?? "")?
+    }
+    render.add(out, if exp < 0 { "e-" } else { "e+" })?
+    let ae: u64 = u64.try_from(if exp < 0 { 0 -% exp } else { exp }) ?? 0
+    if ae < 10 { render.add(out, "0")? }
+    render.add_u64(out, ae)
+}
+
+/// One token's line (without the newline): `L:C KIND "text"` and its fields
+/// in charmi0's order.
+pub fn format_token(ds: &Diagnostics, tk: &TokenArena, t: &Token, out: &mut List(u8)) Abort!void {
+    let (line, col) = ds.line_col(t.span.file, t.span.start)
+    render.add_u64(out, line as u64)?
+    render.add(out, ":")?
+    render.add_u64(out, col as u64)?
+    if kis(t.kind, Kind.Group) {
+        render.add(out, " group ")?
+        render.add_u64(out, tok_list(tk, t).len as u64)?
+        render.add(out, " tokens")?
+        if t.close_tok == NONE { render.add(out, " unterminated")? }
+        if t.nl_before { render.add(out, " nl")? }
+        return Ok()
+    }
+    render.add(out, " ")?
+    render.add(out, kind_name(t.kind))?
+    render.add(out, " ")?
+    dump_str(ds.get_text(t.text), out)?
+    match t.value {
+        Value.None => {},
+        Value.Name(_) => {},
+        _ => {
+            if not kis(t.kind, Kind.Builtin) {
+                render.add(out, " value=")?
+                dump_value(ds, &t.value, out)?
+            }
+        },
+    }
+    if t.suffix.len > 0 {
+        render.add(out, " suffix=")?
+        render.add(out, ds.get_text(t.suffix))?
+    }
+    if t.is_byte { render.add(out, " byte")? }
+    if t.is_raw { render.add(out, " raw")? }
+    if t.escaped { render.add(out, " escaped")? }
+    if t.invalid { render.add(out, " invalid")? }
+    if t.has_deferred {
+        for le in tk.errs(t.deferred) {
+            render.add(out, " deferred=")?
+            render.add(out, &le.code)?
+        }
+    }
+    if t.nl_before { render.add(out, " nl")? }
+    if t.has_doc {
+        render.add(out, " doc=")?
+        dump_str(ds.get_text(t.doc), out)?
+    }
+    Ok()
+}

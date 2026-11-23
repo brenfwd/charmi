@@ -1,0 +1,170 @@
+import build.driver.Result
+import build.driver.path_ops.normpath
+import build.generate
+import build.project
+import build.project.search
+import build.project.search.SearchPath
+import diagnostics
+import diagnostics.Abort
+// report: out-of-memory, too-deep and internal-error reports; dependency diagnostics.
+import diagnostics.Diagnostics
+import sema.run
+import std.collections.List
+import std.mem
+import std.process
+
+/// I0102 for a stage that ran out of stack or of nesting (`Abort.StackExhausted`).
+pub fn report_too_deep(ds: &mut Diagnostics, stage: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("the program nests too deeply for charmc (stage `")?
+    ds.push(stage)?
+    ds.push("`)")?
+    let msg = ds.since(m)
+    let id = match ds.error("I0102", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    let h = ds.text(
+        "split the deepest expression into `let` bindings or helper functions, or generate less nested code",
+    )?
+    ds.set_help(id, h)
+    let n = ds.text(
+        "charmc checks 256 levels of nested source code, and code a macro expansion nests to 1024 levels of its checker (decisions D-3294); if this program is not that deeply nested, this is a bug in charmc",
+    )?
+    ds.add_note(id, n)?
+    Ok()
+}
+
+/// I0101 for a stage that failed an allocation (`Abort.OutOfMemory`): not a bug in charmc.
+pub fn report_out_of_memory(ds: &mut Diagnostics, stage: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("out of memory in stage `")?
+    ds.push(stage)?
+    ds.push("`")?
+    let msg = ds.since(m)
+    let id = match ds.error("I0101", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    let h = ds.text(
+        "the compiler needs more memory: free memory (or space in a RAM-backed /tmp) or raise the limit on the process, then run it again",
+    )?
+    ds.set_help(id, h)
+    Ok()
+}
+
+/// I0001 for a failure of charmc inside stage `stage`.
+pub fn report_internal_error(ds: &mut Diagnostics, stage: []u8, path: []u8, what: []u8) Abort!void {
+    let m = ds.mark()
+    ds.push("internal compiler error in stage `")?
+    ds.push(stage)?
+    ds.push("` while compiling `")?
+    ds.push(path)?
+    ds.push("`: ")?
+    ds.push(what)?
+    let msg = ds.since(m)
+    let id = match ds.error("I0001", msg, None, diagnostics.EMPTY) {
+        Ok(i) => i,
+        Err(Abort.TooManyErrors) => return Ok(),
+        Err(e) => return Err(e),
+    }
+    let h = ds.text("this is a bug in charmc; please report it with the input file")?
+    ds.set_help(id, h)
+    Ok()
+}
+
+/// Diagnostics at a file of a dependency package (D-424): an error gets a
+/// note naming the package, a warning is dropped.  Looks only at the
+/// diagnostics reported since the last call.
+pub fn mark_dependency_diagnostics(res: &mut Result, ds: &mut Diagnostics) Abort!void {
+    let start = res.marked
+    res.marked = ds.len()
+    let sp = &res.search ?? return Ok()
+    if sp.deps.len() == 0 or start >= ds.len() { return Ok() }
+    errdefer var kept = List(u32).init(ds.alloc())
+    var i: u32 = 0
+    while i < ds.len() {
+        let id = ds.item(i)
+        i +%= 1
+        if i <= start {
+            kept.push(id)?
+            continue
+        }
+        let d = *(ds.get(id) ?? continue)
+        var pkg: ?u32 = None
+        if d.has_span {
+            defer var fp = List(u8).init(ds.alloc())
+            fp.extend_from_slice(ds.file_path(d.span.file))?
+            pkg = package_of_file(sp, ds, &fp)?
+        }
+        match pkg {
+            None => kept.push(id)?,
+            Some(pi) => match d.severity {
+                diagnostics.Severity.Warning => {},
+                diagnostics.Severity.Error => {
+                    let p = sp.pkg_info(pi)?
+                    errdefer var lab = List(u8).init(ds.alloc())
+                    search.package_label(&mut ds.pool, p, &mut lab)?
+                    errdefer var src = List(u8).init(ds.alloc())
+                    dependency_source(ds, p, &mut src)?
+                    let m = ds.mark()
+                    ds.push("in the dependency package `")?
+                    ds.push(&lab)?
+                    ds.push("` (")?
+                    ds.push(&src)?
+                    ds.push(")")?
+                    let note = ds.since(m)
+                    lab.deinit()
+                    src.deinit()
+                    ds.add_note(id, note)?
+                    kept.push(id)?
+                },
+                _ => kept.push(id)?,
+            },
+        }
+    }
+    ds.replace_items(&kept)?
+    kept.deinit()
+    res.marked = ds.len()
+    Ok()
+}
+
+// TEMP(8x): project.SearchPath.package_of_file (8f): the dependency whose
+// directory holds the file `path` (as printed; the innermost one).
+pub fn package_of_file(sp: &SearchPath, ds: &Diagnostics, path: []u8) Abort!?u32 {
+    defer var norm = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    if not normpath(path, &mut norm) { return Err(Abort.Internal) }
+    var best: ?u32 = None
+    var best_len: usize = 0
+    for k in sp.deps.as_slice() {
+        let p = sp.pkg_info(k) ?? continue
+        let dir = ds.get_text(p.dir)
+        if not normpath(if dir.len == 0 { "." } else { dir }, &mut d) { return Err(Abort.Internal) }
+        d.push(47)?
+        if mem.starts_with(norm.as_slice(), d.as_slice()) {
+            if best.is_none() or best_len < d.len() {
+                best = Some(k)
+                best_len = d.len()
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// `git URL at COMMIT12` or `path DIR`.
+pub fn dependency_source(ds: &Diagnostics, p: &search.PackageInfo, out: &mut List(u8)) Abort!void {
+    let url = ds.get_text(p.url)
+    if url.len > 0 {
+        out.extend_from_slice("git ")?
+        out.extend_from_slice(url)?
+        out.extend_from_slice(" at ")?
+        let c = ds.get_text(p.commit)
+        out.extend_from_slice(c.slice(0, if c.len < 12 { c.len } else { 12 }) ?? c)?
+        return Ok()
+    }
+    out.extend_from_slice("path ")?
+    out.extend_from_slice(ds.get_text(p.dir))
+}

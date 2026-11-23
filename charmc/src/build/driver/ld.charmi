@@ -1,0 +1,700 @@
+import backend.codegen.rstart.self_relocation_ir
+import backend.lld
+import backend.llvm as backend
+import backend.staticlink
+import backend.staticlink.dirs
+import backend.staticlink.elf
+import build.cheaders
+import build.driver.codegen.write_object
+import build.driver.link.command_note
+import build.driver.link.contains
+import build.driver.link.is_ws
+import build.driver.link.linker_words_for
+import build.driver.link.macos_lld_link
+import build.driver.link.put
+import build.driver.link.split_words
+import build.driver.link.word
+import build.driver.link.word2
+import build.driver.options.Options
+import build.driver.path_ops.at
+import build.driver.settle.LLVM_FAILURE_HELP
+import build.driver.settle.f0201
+import build.driver.static_checks.ERRNO_UNRESOLVED
+import build.driver.static_checks.LLVM_LINK_HINT
+import build.driver.static_checks.SPAWN_CHDIR_UNRESOLVED
+import build.driver.static_checks.refused_static_libs
+import build.inputs
+import build.targets
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import frontend.resolve
+import sema.run
+// ld: running the linker: LTO, static link, diagnostics of a failed link.
+import std.collections.List
+import std.heap
+import std.llvm.target
+import std.mem
+import std.process
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+
+pub fn link_in(
+    env: &Env,
+    object: []u8,
+    bitcode: []u8,
+    obj_path: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    link_args: []u8,
+    libc_dir: []u8,
+    pie: bool,
+    tmpdir: []u8,
+    stub: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not write_object(env, object, obj_path, ds)? { return Ok(false) }
+    defer var cc = List(u8).init(ds.alloc())
+    linker_words_for(env, triple, &mut cc)?
+    if libc_dir.len > 0 {
+        let r = static_link(
+            env,
+            cc.as_slice(),
+            obj_path,
+            bitcode,
+            output,
+            libs,
+            triple,
+            ds,
+            link_args,
+            libc_dir,
+            pie,
+            tmpdir,
+            stub,
+        )
+        return r
+    }
+    defer var words = List(u8).init(ds.alloc())
+    put(&mut words, &cc)?
+    let tg = triple ?? ""
+    if tg.len > 0 and contains(basename(cheaders.word_at(&cc, 0)), "clang") {
+        word2(&mut words, "--target=", tg)?
+    }
+    // The dynamic link is macOS's (libSystem only): every Linux build is static (settle_target).
+    let full_t = if tg.len > 0 { tg } else { targets.host_triple_guess() }
+    let os = targets.os_of_triple(full_t)
+    let zig = cheaders.is_zig_cc(&cc)
+    let host_is_macos = targets.os_of_triple(targets.host_triple_guess()) == targets.MACOS
+    let has_sdk = strip(env.vars().get("SDKROOT") ?? "").len > 0
+    if os == targets.MACOS and in_process_lld(env) and not zig and (host_is_macos or has_sdk) {
+        cc.deinit()
+        return macos_lld_link(
+            env,
+            full_t,
+            obj_path,
+            bitcode,
+            output,
+            libs,
+            link_args,
+            tmpdir,
+            triple,
+            ds,
+        )
+    }
+    if tg.len > 0 and os == targets.MACOS {
+        // Every darwin build targets macOS 11 (D-383).
+        word2(&mut words, "-mmacosx-version-min=", targets.MACOS_MIN)?
+    }
+    cc.deinit()
+    word(&mut words, obj_path)?
+    word(&mut words, "-o")?
+    word(&mut words, output)?
+    word(&mut words, "-pthread")?  // the start-up runs `main` on a thread (D-132)
+    if os != targets.MACOS {
+        word(&mut words, "-Wl,-z,now")?  // every symbol is bound at load (D-393)
+        word(&mut words, staticlink.GC_SECTIONS_CC)?
+        if not pie { word(&mut words, "-no-pie")? }  // the toolchain's default is PIE (D-503)
+        put(&mut words, link_args)?
+    } else {
+        // ld64 drops what nothing reaches (Mach-O objects are split per symbol: `.subsections_via_symbols`)
+        word(&mut words, "-Wl,-dead_strip")?
+        // ld64 refuses `-Wl,--build-id=...` (charmc's own charmi.toml, D-1363); Mach-O has no build-id note
+        // and its LC_UUID is already a hash of the output.
+        for w in cheaders.words(link_args) {
+            if not mem.starts_with(w, "-Wl,--build-id") { word(&mut words, w)? }
+        }
+        if not zig {
+            // ld64's debug map names the object (`-g`): relative to the temporary directory and with no
+            // modification time (`-reproducible`), so the same program links to the same bytes
+            // (scripts/bootstrap.sh -g); macos_dsym then finds the object.
+            // (the path as the object was named: ld64 does not resolve symbolic links in it)
+            put(&mut words, "-Wl,-oso_prefix,")?
+            put(&mut words, tmpdir)?
+            word(&mut words, "/")?
+            word(&mut words, "-Wl,-reproducible")?
+        }
+    }
+    if os == targets.MACOS {
+        // Ahead of `-lm` (which on macOS is a symlink to libSystem.tbd) and implicit `-lSystem`.
+        defer var overlay = List(u8).init(ds.alloc())
+        if dirs.find_macos_libc_overlay(env, &mut overlay)? {
+            word(&mut words, &overlay)?
+        }
+    }
+    for word in cheaders.words(libs) {
+        word2(&mut words, "-l", word)?
+    }
+    defer var text = List(u8).init(ds.alloc())
+    let st = run_capture(env, &words, &mut text, ds)?
+    let code = st ?? return Ok(false)
+    if code == 0 {
+        return Ok(true)
+    }
+    let _ = link_failed(env, ds, code, &words, &text, triple)?
+    Ok(false)
+}
+
+/// The in-process lld's words (NUL words) for `--release`'s full LTO: the vendored archives' fat LTO objects
+/// give their bitcode.
+pub const LTO_LINK_ARGS: []u8 = "--fat-lto-objects\x00"
+
+/// `--release`'s full LTO (lld over the program's bitcode and the vendored libraries' fat LTO objects): a static
+/// Linux build that links in process and keeps no object of its own (`--emit-obj`).
+pub fn lto_wanted(env: &Env, opts: &Options, triple: []u8) bool {
+    let t = if triple.len > 0 { triple } else { targets.host_triple_guess() }
+    let os = targets.os_of_triple(t)
+    opts.lto and
+        opts.emit_obj_path.is_none() and
+        in_process_lld(env) and
+        ((os == targets.LINUX and (opts.static ?? false)) or os == targets.MACOS)
+}
+
+/// True when a static link runs charmc's own lld in process (lld.charmi): always in a native charmc, unless
+/// `CHARMI_LINKER=cc` asks for the C compiler driver's link (`$CC`, `zig cc` for a cross target).
+pub fn in_process_lld(env: &Env) bool {
+    lld.available() and strip(env.vars().get("CHARMI_LINKER") ?? "") != "cc"
+}
+
+// Runs `cmd` (NUL words), its stdout and stderr into `out`: the exit status
+// (128+N.. as Python's negative status: -N becomes 256-N), or None after
+// F0201 `cannot run linker`.
+pub fn run_capture(
+    env: &Env,
+    cmd_words: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!?i64 {
+    run_tool(env, cmd_words, "linker", out, ds)
+}
+
+/// `run_capture` for a tool that is not the linker (`what` names it in the
+/// F0201 `cannot run WHAT `CMD``: the C compiler of a `[build] c_sources`,
+/// `pkg-config`; phase 12h).
+pub fn run_tool(
+    env: &Env,
+    cmd_words: []u8,
+    what: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!?i64 {
+    run_tool_split(env, cmd_words, what, out, None, ds)
+}
+
+/// `run_tool` with stdout into `out` and, when `errs` is given, stderr into
+/// it (else into `out` after stdout).
+pub fn run_tool_split(
+    env: &Env,
+    cmd_words: []u8,
+    what: []u8,
+    out: &mut List(u8),
+    errs: ?&mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!?i64 {
+    errdefer var cmd = List([]u8).init(ds.alloc())
+    split_words(cmd_words, &mut cmd)?
+    let cc0 = *cmd.get(0)?
+    var c = Command.new(&cmd)
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    var child = match env.spawner().spawn(ds.alloc(), &c) {
+        Ok(ch) => ch,
+        Err(_) => {
+            // TEMP(8x): the spawn error's text (Python's `[Errno N] ...: 'cc'`).
+            let m = ds.mark()
+            ds.push("cannot run ")?
+            ds.push(what)?
+            ds.push(" `")?
+            ds.push(cc0)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            cmd.deinit()
+            let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
+            let h = ds.text(
+                "install it and put it on PATH, or name another one (for the C compiler, set `CC`)",
+            )?
+            ds.set_help(id, h)
+            command_note(ds, id, cmd_words)?
+            return Ok(None)
+        },
+    }
+    // TEMP(8x): stdout then stderr (charmi0 merges them into one pipe).
+    if child.take_stdout() is Some(o) {
+        var so = o
+        drain(&mut so, out)
+        _ = so.close()
+    }
+    if child.take_stderr() is Some(e) {
+        var se = e
+        match errs {
+            Some(e) => drain_err(&mut se, e),
+            None => drain_err(&mut se, out),
+        }
+        _ = se.close()
+    }
+    let status = child.wait()
+    cmd.deinit()
+    match status {
+        Ok(ExitStatus.Exited(c)) => Ok(Some(c as i64)),
+        Ok(ExitStatus.Signaled(s)) => Ok(Some(0 - (s as i64))),
+        Err(_) => Ok(Some(1)),
+    }
+}
+
+// F0201 `linking failed (exit status N)` with the command, the linker's
+// output and the cross-link hint as notes; the diagnostic's id.
+pub fn link_failed(
+    env: &Env,
+    ds: &mut Diagnostics,
+    code: i64,
+    cmd: []u8,
+    text: []u8,
+    triple: ?[]u8,
+) Abort!u32 {
+    // A link that cannot find the placeholder of a C fact (`uses_c_facts`) is
+    // F0103, not F0201: the program reached the unresolved `errno` or
+    // `addchdir` function, so the target's headers were never found (T34).
+    let facts = contains(text, ERRNO_UNRESOLVED) or contains(text, SPAWN_CHDIR_UNRESOLVED)
+    let m = ds.mark()
+    if facts {
+        if triple is Some(t) {
+            ds.push("the C headers of target `")?
+            ds.push(t)?
+            ds.push("`")?
+        } else {
+            ds.push("the C headers of the host")?
+        }
+        ds.push(
+            " cannot be found, and this program needs them (`errno`, `posix_spawn`'s `addchdir`)",
+        )?
+    } else {
+        ds.push("linking failed (exit status ")?
+        if code < 0 { ds.push("-")? }
+        ds.push_u64(u64.try_from(if code < 0 { 0 -% code } else { code }) ?? 0)?
+        ds.push(")")?
+    }
+    let msg = ds.since(m)
+    let id = ds.error(if facts { "F0103" } else { "F0201" }, msg, None, diagnostics.EMPTY)?
+    if facts {
+        let h = ds.text(
+            "install `zig` (its `zig cc` ships the target's headers), or point `$CC` at a clang with that target's sysroot (`CC=\"clang --sysroot=DIR\"`), or, for a Linux target, build with `--static` (LLVM-libc)",
+        )?
+        ds.set_help(id, h)
+    }
+    command_note(ds, id, cmd)?
+    // `.strip()` leaves text: the note shows it `.rstrip()`ped.
+    var e = text.len
+    while e > 0 and is_ws(at(text, e - 1)) { e -= 1 }
+    var s: usize = 0
+    while s < e and is_ws(at(text, s)) { s += 1 }
+    if s < e {
+        let m2 = ds.mark()
+        ds.push("linker output:\n")?
+        ds.push(text.slice(0, e) ?? "")?
+        let n = ds.since(m2)
+        ds.add_note(id, n)?
+    }
+    errdefer var hint = List(u8).init(ds.alloc())
+    cross_link_hint(strip(env.vars().get("CC") ?? "").len > 0, triple, &mut hint)?
+    if hint.len() > 0 {
+        let h = ds.text(&hint)?
+        ds.add_note(id, h)?
+    }
+    hint.deinit()
+    if undefined_llvm(text) {
+        // A std.llvm program linked without LLVM's libraries (D-473).
+        let h = ds.text(LLVM_LINK_HINT)?
+        ds.add_note(id, h)?
+    }
+    Ok(id)
+}
+
+/// How a linker reports an undefined `LLVM*` symbol (GNU ld, lld, ld64).
+pub const UNDEFINED_LLVM: [_][]u8 = [
+    "undefined reference to `LLVM",
+    "undefined symbol: LLVM",
+    "\"_LLVM",
+]
+
+/// The linker's output names an undefined `LLVM*` symbol.
+pub fn undefined_llvm(text: []u8) bool {
+    for n in &UNDEFINED_LLVM {
+        if contains(text, n) { return true }
+    }
+    false
+}
+
+// `str.strip()` on ASCII whitespace.
+pub fn strip(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and is_ws(at(s, a)) { a += 1 }
+    while b > a and is_ws(at(s, b - 1)) { b -= 1 }
+    s.slice(a, b) ?? ""
+}
+
+/// The static link of `link` (D-448): a static-PIE with the
+/// self-relocation entry written next to the object, checked after the
+/// link (D-501, D-504), or with `pie` false a non-PIE `ET_EXEC`.
+pub fn static_link(
+    env: &Env,
+    cc: []u8,
+    obj_path: []u8,
+    bitcode: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    ds: &mut Diagnostics,
+    link_args: []u8,
+    libc_dir: []u8,
+    pie: bool,
+    tmpdir: []u8,
+    stub: &mut List(u8),
+) Abort!bool {
+    defer var t = List(u8).init(ds.alloc())
+    match triple {
+        Some(x) => if x.len > 0 {
+            put(&mut t, x)?
+        } else {
+            let _ = targets.static_triple(targets.host_triple_guess(), &mut t)?
+        },
+        None => { let _ = targets.static_triple(targets.host_triple_guess(), &mut t)? },
+    }
+    let arch = arch_text(targets.arch_of_triple(&t))
+    let in_process = in_process_lld(env)
+    if not in_process and not staticlink.is_clang(cc) {
+        errdefer var j = List(u8).init(ds.alloc())
+        cheaders.shlex_join(&mut j, cc)?
+        let m = ds.mark()
+        ds.push("static builds need clang, but the C compiler is `")?
+        ds.push(&j)?
+        ds.push("`")?
+        let msg = ds.since(m)
+        j.deinit()
+        t.deinit()
+        let id = ds.error("F0202", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "a static link passes clang's `-static -nostdlib -nostartfiles` and the crt files of LLVM-libc; set `CC` to clang (or `zig cc -target ...`) or unset it",
+        )?
+        ds.add_note(id, n)?
+        return Ok(false)
+    }
+    if not refused_static_libs(libs, ds)? {
+        return Ok(false)
+    }
+    if pie {
+        put(stub, tmpdir)?
+        put(stub, "/rstart.o")?
+        if not write_rstart(env, &t, &stub, ds)? {
+            return Ok(false)
+        }
+    }
+    defer var cmd = List(u8).init(ds.alloc())
+    defer var text = List(u8).init(ds.alloc())
+    var code: i64 = 0
+    if in_process {
+        // `--release`'s full LTO: the program's bitcode instead of its object, and the vendored archives' bitcode
+        // (fat LTO objects) instead of their machine code.
+        defer var bc_path = List(u8).init(ds.alloc())
+        if bitcode.len > 0 {
+            put(&mut bc_path, obj_path)?
+            put(&mut bc_path, ".bc")?
+            if not write_object(env, bitcode, &bc_path, ds)? { return Ok(false) }
+        }
+        staticlink.lld_link_command(
+            libc_dir,
+            arch,
+            if bitcode.len > 0 { bc_path.as_slice() } else { obj_path },
+            output,
+            link_args,
+            libs,
+            stub.as_slice(),
+            if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+            &mut cmd,
+        )?
+        code = lld.link(ds.alloc(), lld.ELF, &cmd, &mut text)?
+        if bitcode.len > 0 { _ = env.fs().remove_file(&bc_path) }
+    } else {
+        staticlink.static_link_command(
+            cc,
+            libc_dir,
+            t.as_slice(),
+            arch,
+            obj_path,
+            output,
+            link_args,
+            libs,
+            stub.as_slice(),
+            &mut cmd,
+        )?
+        code = run_capture(env, &cmd, &mut text, ds)? ?? return Ok(false)
+    }
+    if code != 0 {
+        let tt: ?[]u8 = Some(t.as_slice())
+        let id = link_failed(env, ds, code, &cmd, &text, tt)?
+        let out = text.as_slice()
+        var help: ?[]u8 = None
+        if pie and
+            (contains(out, "-fPIE") or contains(out, "-fPIC") or contains(out, "PIE object")) {
+            help = Some(
+                "this input is not position-independent; rebuild it with `-fPIE` or build with `--no-pie`",
+            )
+        }
+        let dup = duplicate_malloc(out)
+        var dup_help = false
+        if dup.len > 0 {
+            defer var defined = staticlink.Syms.init(env.allocator())
+            defer var undefined = staticlink.Syms.init(env.allocator())
+            elf.file_symbols(env, obj_path, &mut defined, &mut undefined)?
+            defined.finish()?  // `contains` searches the sorted set
+            dup_help = defined.contains(dup)
+        }
+        if dup_help {
+            let m = ds.mark()
+            ds.push("`--c-malloc=charmi` already defines the malloc family (`")?
+            ds.push(dup)?
+            ds.push("`); drop the C definition or use `--c-malloc=scudo`")?
+            let h = ds.since(m)
+            ds.set_help(id, h)
+        } else if help is Some(h) {
+            let ht = ds.text(h)?
+            ds.set_help(id, ht)
+        }
+        return Ok(false)
+    }
+    text.deinit()
+    if pie {
+        defer var why = List(u8).init(ds.alloc())
+        elf.check_static_pie(env, output, arch, &mut why)?
+        if why.len() > 0 {
+            _ = env.fs().remove_file(output)
+            let w = why.as_slice()
+            let m = ds.mark()
+            if mem.starts_with(w, "needs ") {
+                ds.push("the static-pie executable ")?
+            } else {
+                ds.push("the static-pie link did not give a static-pie executable: ")?
+            }
+            ds.push(w)?
+            let msg = ds.since(m)
+            why.deinit()
+            let id = ds.error("F0202", msg, None, diagnostics.EMPTY)?
+            command_note(ds, id, &cmd)?
+            let n = ds.text("the self-relocation entry applies only `RELATIVE` relocations")?
+            ds.add_note(id, n)?
+            errdefer var inputs_ = List(u8).init(ds.alloc())
+            for a in cheaders.words(link_args) {
+                if mem.starts_with(a, "-") { continue }
+                if inputs_.len() > 0 { put(&mut inputs_, ", ")? }
+                put(&mut inputs_, a)?
+            }
+            if inputs_.len() > 0 {
+                let m2 = ds.mark()
+                ds.push("the link's own inputs besides the program: ")?
+                ds.push(&inputs_)?
+                let n2 = ds.since(m2)
+                ds.add_note(id, n2)?
+            }
+            inputs_.deinit()
+            let h = ds.text("build with `--no-pie`")?
+            ds.set_help(id, h)
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+// The self-relocation entry's object for `triple` written to `path`.
+pub fn write_rstart(env: &Env, triple: []u8, path: []u8, ds: &mut Diagnostics) Abort!bool {
+    defer var ir = List(u8).init(ds.alloc())
+    self_relocation_ir(triple, &mut ir)?
+    write_ir_object(env, &ir, triple, path, ds)
+}
+
+// The object of the hand-written module `ir` (no passes, `backend.self_relocation_object`) written to `path`.
+pub fn write_ir_object(
+    env: &Env,
+    ir: []u8,
+    triple: []u8,
+    path: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    var out = backend.emit_out(ds.alloc())
+    let r = backend.self_relocation_object(ds.alloc(), ir, triple, &mut out)
+    let ok = match r {
+        Ok(b) => b,
+        Err(e) => {
+            backend.emit_out_free(out)
+            return Err(e)
+        },
+    }
+    if not ok {
+        let r2 = f0201(ds, "LLVM failure: ", &out.err_text, LLVM_FAILURE_HELP)
+        backend.emit_out_free(out)
+        return r2
+    }
+    let w = write_object(env, &out.object, path, ds)
+    backend.emit_out_free(out)
+    w
+}
+
+/// The architecture's name (`x86_64`, `aarch64`; empty for none).
+pub fn arch_text(arch: u8) []u8 {
+    if arch == targets.X86_64 { return "x86_64" }
+    if arch == targets.AARCH64 { return "aarch64" }
+    ""
+}
+
+pub const C_MALLOC_FAMILY: [_][]u8 = [
+    "malloc",
+    "free",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "aligned_alloc",
+    "posix_memalign",
+    "memalign",
+    "valloc",
+    "pvalloc",
+    "malloc_usable_size",
+    "free_sized",
+    "free_aligned_sized",
+    "mallopt",
+    "mallinfo",
+    "mallinfo2",
+    "malloc_info",
+    "malloc_iterate",
+    "malloc_disable",
+    "malloc_enable",
+    "malloc_disable_memory_tagging",
+    "malloc_set_track_allocation_stacks",
+    "malloc_set_zero_contents",
+    "malloc_set_pattern_fill_contents",
+    "malloc_set_add_large_allocation_slack",
+]
+
+/// The malloc-family function a link reports defined twice (empty when
+/// none, D-511): GNU ld's "multiple definition of `malloc'", ld.lld's
+/// "duplicate symbol: malloc".
+pub fn duplicate_malloc(linker_output: []u8) []u8 {
+    var i: usize = 0
+    while i < linker_output.len {
+        var j = i
+        while j < linker_output.len and at(linker_output, j) != 10 { j += 1 }
+        let line = linker_output.slice(i, j) ?? ""
+        var e = line.len
+        while e > 0 and is_ws(at(line, e - 1)) { e -= 1 }
+        let rline = line.slice(0, e) ?? line
+        for name in &C_MALLOC_FAMILY {
+            if multiple_definition(line, name) { return name }
+            if mem.ends_with(rline, name) {
+                let head = rline.slice(0, rline.len -% name.len) ?? ""
+                if mem.ends_with(head, "duplicate symbol: ") { return name }
+            }
+        }
+        i = j + 1
+    }
+    ""
+}
+
+// "multiple definition of `NAME'" or "multiple definition of 'NAME'" in `line`.
+pub fn multiple_definition(line: []u8, name: []u8) bool {
+    // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
+    var p = List(u8).init(heap.page())
+    var found = false
+    for q in &MD_QUOTES {
+        p.clear()
+        if p.extend_from_slice("multiple definition of ").is_err() { break }
+        if p.extend_from_slice(q).is_err() { break }
+        if p.extend_from_slice(name).is_err() { break }
+        if p.extend_from_slice("'").is_err() { break }
+        if contains(line, &p) { found = true }
+    }
+    p.deinit()
+    found
+}
+
+pub const MD_QUOTES: [_][]u8 = ["`", "'"]
+
+/// The note of a failed cross link with the default linker: how to set
+/// `$CC` for the target (D-386); nothing for a native build or a set `$CC`.
+/// The `zig cc` command that links `tg` when it is not the host's platform ("" for the host or a target zig
+/// cannot link).
+pub fn cross_zig_cc(tg: []u8) []u8 {
+    if tg.len == 0 { return "" }
+    let t = targets.parse_triple(tg)
+    let host = targets.parse_triple(targets.host_triple_guess())
+    if t.arch == host.arch and t.os == host.os { return "" }
+    // a Linux target is always static (LLVM-libc, no glibc)
+    if t.os == targets.MACOS and t.arch == targets.AARCH64 {
+        return "zig cc -target aarch64-macos"
+    } else if t.os == targets.LINUX and t.arch == targets.AARCH64 {
+        return "zig cc -target aarch64-linux-none"
+    } else if t.os == targets.LINUX and t.arch == targets.X86_64 {
+        return "zig cc -target x86_64-linux-none"
+    }
+    ""
+}
+
+pub fn cross_link_hint(cc_set: bool, triple: ?[]u8, out: &mut List(u8)) Abort!void {
+    let tg = triple ?? return Ok()
+    if tg.len == 0 or cc_set { return Ok() }
+    let t = targets.parse_triple(tg)
+    let host = targets.parse_triple(targets.host_triple_guess())
+    if t.arch == host.arch and t.os == host.os { return Ok() }
+    let zig = cross_zig_cc(tg)
+    if zig.len == 0 { return Ok() }
+    put(out, "a cross build links with the C compiler in `$CC`; for `")?
+    put(out, tg)?
+    put(out, "` set, for example, `CC=\"")?
+    put(out, zig)?
+    put(out, "\"`")
+}
+
+pub fn drain(r: &mut process.ChildStdout, out: &mut List(u8)) {
+    var buf: [4096]u8 = [0u8] ** 4096
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+pub fn drain_err(r: &mut process.ChildStderr, out: &mut List(u8)) {
+    var buf: [4096]u8 = [0u8] ** 4096
+    loop {
+        let n = match r.read(&mut buf) { Ok(n) => n, Err(_) => return }
+        if n == 0 { return }
+        let s: []u8 = &buf
+        if out.extend_from_slice(s.slice(0, n) ?? "").is_err() { return }
+    }
+}
+
+/// `os.path.basename`.
+pub fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and at(p, k - 1) != 47 { k -= 1 }
+    p.slice(k, p.len) ?? p
+}

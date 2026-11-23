@@ -1,0 +1,255 @@
+import diagnostics.Abort
+import diagnostics.Pool
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Place
+import middle.lower.LOWER_ERROR
+import middle.lower.copy_text
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.hir_walk
+import sema.types
+import sema.types.Ty
+// purity: expression purity and may-exit analysis.
+import sema.types.Types
+import sema.types_preds.is_integer
+import std.collections.List
+import support.ids.TypeId
+
+pub const VECTOR_CHECKED_OPS: [_][]u8 = [
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "try_from",
+    "get",
+    "load",
+    "store",
+]
+
+/// void and never produce no runtime value.
+pub fn no_value(ts: &Types, ty: TypeId) bool { ty == types.VOID or ty == types.NEVER }
+
+/// Evaluating `e` cannot change any place's value.
+pub fn is_pure(h: &Hir, hp: &Pool, e: hir.ExprId) bool {
+    var work = List(hir.ExprId).init(h.alloc)
+    let ok = is_pure_walk(h, hp, e, &mut work)
+    work.deinit()
+    ok
+}
+
+/// `is_pure` with an explicit work stack (charmi0 recurses; the answer is
+/// the conjunction over the subexpressions, so the order does not matter).
+pub fn is_pure_walk(h: &Hir, hp: &Pool, root: hir.ExprId, work: &mut List(hir.ExprId)) bool {
+    if work.push(root) is Err(_) {
+        return false
+    }
+    while true {
+        let id = work.pop() ?? break
+        let e = h.expr(id) ?? return false
+        var push_one: ?hir.ExprId = None
+        var push_run: ?hir.ExprRun = None
+        var second: ?hir.ExprId = None
+        match &e.kind {
+            HExprKind.IntLit(_) => {},
+            HExprKind.BoolLit(_) => {},
+            HExprKind.StrLit(_) => {},
+            HExprKind.VoidLit => {},
+            HExprKind.FloatLit(_) => {},
+            HExprKind.NullLit => {},
+            HExprKind.FnRef(_) => {},
+            HExprKind.Static(_) => {},
+            HExprKind.ExternRef(_) => {},
+            HExprKind.LocalRef(_) => {},
+            HExprKind.ErrorName(_) => {},
+            HExprKind.Field(x) => { push_one = x.base },
+            HExprKind.Index(x) => {
+                push_one = x.base
+                second = x.index
+            },
+            HExprKind.BitCast(x) => { push_one = x.expr },
+            HExprKind.ArrayRepeat(x) => { push_one = x.base },
+            HExprKind.TupleLit(x) => { push_run = Some(x.elems) },
+            HExprKind.ArrayLit(x) => { push_run = Some(x.elems) },
+            HExprKind.Deref(x) => { push_one = x.base },
+            HExprKind.Unary(x) => { push_one = x.operand },
+            HExprKind.Cast(x) => { push_one = x.expr },
+            HExprKind.Coerce(x) => {
+                if hp.get(x.kind) == "never" { return false }
+                push_one = x.expr
+            },
+            HExprKind.Binary(x) => {
+                push_one = x.lhs
+                second = x.rhs
+            },
+            HExprKind.StructLit(x) => { push_run = Some(x.fields) },
+            HExprKind.MakeEnum(x) => match x.payload {
+                Some(p) => { push_one = p },
+                None => {},
+            },
+            _ => return false,
+        }
+        if push_one is Some(x) {
+            if work.push(x) is Err(_) { return false }
+        }
+        if second is Some(x) {
+            if work.push(x) is Err(_) { return false }
+        }
+        if push_run is Some(r) {
+            for x in h.exprs_of(r) {
+                if work.push(x) is Err(_) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn all_pure(h: &Hir, hp: &Pool, exprs: []hir.ExprId) bool {
+    for e in exprs {
+        if not is_pure(h, hp, e) { return false }
+    }
+    true
+}
+
+/// A constant index below an array's length: a `ProjIndex` place (D-119).
+pub fn static_index(h: &Hir, ts: &Types, x: &hir.HIndex) bool {
+    let base = h.expr(x.base) ?? return false
+    let is_array = match ts.kind(base.ty) {
+        Ty.Array(_) => true,
+        _ => false,
+    }
+    let ix = h.expr(x.index) ?? return false
+    let lit = match ix.kind {
+        HExprKind.IntLit(_) => true,
+        _ => false,
+    }
+    is_array and lit and not x.reported
+}
+
+/// The place `e` goes through an element reached by an `IndexRef`.
+pub fn has_dyn_index(h: &Hir, ts: &Types, e: hir.ExprId) bool {
+    var cur = e
+    while true {
+        let x = h.expr(cur) ?? return false
+        match &x.kind {
+            HExprKind.Index(ix) => {
+                if not static_index(h, ts, ix) { return true }
+                cur = ix.base
+            },
+            HExprKind.Field(f) => { cur = f.base },
+            HExprKind.Deref(d) => { cur = d.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn expr_children(h: &Hir, e: hir.ExprId, out: &mut List(hir.ExprId)) Abort!void {
+    hir_walk.expr_children(h, e, out)
+}
+
+/// `e` contains a `return` / `break` / `continue` (an explicit work stack).
+pub fn may_exit(h: &Hir, e: hir.ExprId) Abort!bool {
+    defer var work = List(hir.ExprId).init(h.alloc)
+    defer var kids = List(hir.ExprId).init(h.alloc)
+    work.push(e)?
+    var found = false
+    while true {
+        let id = work.pop() ?? break
+        let x = h.expr(id)?
+        match x.kind {
+            HExprKind.Return(_) => { found = true },
+            HExprKind.Break(_) => { found = true },
+            HExprKind.Continue(_) => { found = true },
+            _ => {},
+        }
+        if found { break }
+        kids.clear()
+        expr_children(h, id, &mut kids)?
+        work.extend_from_slice(&kids)?
+    }
+    Ok(found)
+}
+
+pub fn any_may_exit(h: &Hir, exprs: []hir.ExprId) Abort!bool {
+    for e in exprs {
+        if may_exit(h, e)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// The locals `p` binds, in pattern order.
+pub fn pattern_locals(h: &Hir, p: ?hir.PatId, out: &mut List(hir.LocalId)) Abort!void {
+    let root = p ?? return Ok()
+    defer var work = List(hir.PatId).init(h.alloc)
+    work.push(root)?
+    while true {
+        let id = work.pop() ?? break
+        let x = h.pats.get(id)?
+        match &x.kind {
+            hir.HPatKind.Bind(b) => out.push(b.local)?,
+            hir.HPatKind.Variant(v) => match v.sub {
+                Some(s) => work.push(s)?,
+                None => {},
+            },
+            hir.HPatKind.Tuple(t) => push_rev(&mut work, h, t.elems)?,
+            hir.HPatKind.Struct(s) => push_rev(&mut work, h, s.fields)?,
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+pub fn push_rev(work: &mut List(hir.PatId), h: &Hir, r: hir.IdRun) Abort!void {
+    var i = r.len as usize
+    while i > 0 {
+        i -= 1
+        work.push(h.typed_at(hir.PatId, r, i)?)?
+    }
+    Ok()
+}
+
+pub fn has_variant_proj(c: &Cir, p: Place) bool {
+    for pr in c.proj_list(p) {
+        if pr is cir.Proj.Variant(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// The source spelling of an op with a no-panic obligation (D-114).
+pub fn obligation_op(op: []u8) ?[]u8 {
+    match op {
+        "add" => return Some("+"),
+        "sub" => return Some("-"),
+        "mul" => return Some("*"),
+        "div" => return Some("/"),
+        "rem" => return Some("%"),
+        "shl" => return Some("<<"),
+        "shr" => return Some(">>"),
+        _ => {},
+    }
+    None
+}
+
+/// The obligation site of an integer arithmetic `HBinary` (None for every
+/// other op).
+pub fn op_site(h: &Hir, hp: &Pool, ts: &Types, c: &mut Cir, e: hir.ExprId) Abort!?cir.OpSite {
+    let x = *h.expr(e)?
+    let HExprKind.Binary(b) = x.kind else { return Ok(None) }
+    let sym = obligation_op(hp.get(b.op)) ?? return Ok(None)
+    let lhs = h.expr(b.lhs)?
+    if not is_integer(ts, lhs.ty) { return Ok(None) }
+    let span = b.op_span ?? x.span
+    let text = if b.compound.len > 0 { copy_text(c, hp, b.compound)? } else { c.add_text(sym)? }
+    Ok(Some(cir.OpSite { span: span, text: text, help: copy_text(c, hp, b.help)? }))
+}
+
+pub fn int_type(ts: &Types, t: TypeId) Abort!TypeId {
+    if is_integer(ts, t) { Ok(t) } else { Err(LOWER_ERROR) }
+}

@@ -1,0 +1,1011 @@
+import build.inputs
+import build.project.CMalloc
+import build.project.Flag
+import build.project.GEN_DEFAULT_STEPS
+import build.project.Generator
+import build.project.LeakCheck
+import build.project.MAX_STACK_SIZE
+import build.project.Manifest
+import build.project.TargetSpec
+import build.project.is_edition
+import build.project.is_file_name
+import build.project.is_module_path
+import build.project.manifest_read.Ctx
+import build.project.manifest_read.byte
+import build.project.manifest_read.err
+import build.project.manifest_read.key_span
+import build.project.manifest_read.read_toolchain
+import build.project.parse_size
+import build.project.put
+import build.project.search.SearchPath
+import build.project.sections.c_key_index
+import build.project.sections.gen_name_ok
+import build.project.sections.join_text
+import build.project.sections.leak_check_of
+import build.project.sections.module_path_ok
+import build.project.sections.read_c_key
+import build.project.sections.removed_system_libs
+import build.targets
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import std.collections.List
+import std.mem
+import support.toml.Doc
+// tables: the package, source, target, build and generator tables.
+import support.toml.Kind
+
+pub const NONE_ID: u32 = 4294967295
+
+pub fn kind_is(a: Kind, b: Kind) bool { a == b }
+
+// `a` + text `b` + `c` as a new text.
+pub fn msg3(ds: &mut Diagnostics, a: []u8, b: Text, c: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push(a)?
+    ds.push_text(b)?
+    ds.push(c)?
+    Ok(ds.since(m))
+}
+
+// Text `t` + text `u` + `rest`.
+pub fn append(ds: &mut Diagnostics, t: Text, u: Text, rest: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push_text(t)?
+    ds.push_text(u)?
+    ds.push(rest)?
+    Ok(ds.since(m))
+}
+
+// `os.path.dirname` of a pool text, as a pool text.
+pub fn dirname_text(ds: &mut Diagnostics, p: Text) Abort!Text {
+    let s = ds.get_text(p)
+    var k = s.len
+    while k > 0 and byte(s, k -% 1) != '/' { k -%= 1 }
+    var e = k
+    // Strip trailing slashes unless the head is all slashes.
+    var all = true
+    for c in s.slice(0, k) ?? "" {
+        if c != b'/' { all = false }
+    }
+    if not all {
+        while e > 0 and byte(s, e -% 1) == '/' { e -%= 1 }
+    }
+    Ok(ds.pool.sub(p, 0, e.truncate(u32)))
+}
+
+/// "`TABLE.KEY` in `PATH`" + `rest`.
+pub fn key_msg(ds: &mut Diagnostics, cx: Ctx, table: []u8, key: Text, rest: []u8) Abort!Text {
+    var tmp = List(u8).init(ds.alloc())
+    let ok = tmp.extend_from_slice("`").is_ok() and
+        tmp.extend_from_slice(table).is_ok() and
+        tmp.extend_from_slice(".").is_ok() and
+        tmp.extend_from_slice(ds.get_text(key)).is_ok() and
+        tmp.extend_from_slice("` in `").is_ok() and
+        tmp.extend_from_slice(ds.get_text(cx.path)).is_ok() and
+        tmp.extend_from_slice(rest).is_ok()
+    let r = if ok { ds.text(&tmp) } else { Err(Abort.Internal) }
+    tmp.deinit()
+    r
+}
+
+pub fn ignored(ds: &mut Diagnostics, cx: Ctx, table: []u8, key: Text) Abort!void {
+    let t = key_msg(ds, cx, table, key, "` is ignored")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    ds.note(t, s, None)?
+    Ok()
+}
+
+pub fn str_of(doc: &Doc, n: u32) ?Text {
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Str) { Some(x.text) } else { None }
+}
+
+pub fn bool_of(doc: &Doc, n: u32) ?bool {
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Bool) { Some(x.b) } else { None }
+}
+
+pub fn check_string(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!?Text {
+    if str_of(doc, n) is Some(t) {
+        return Ok(Some(t))
+    }
+    let t = key_msg(ds, cx, table, key, "` must be a string")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    err(ds, t, s, "not a string", "put the value in quotes, e.g. `name = \"app\"`")?
+    Ok(None)
+}
+
+// Appends the strings to `out`; false after the K0001.
+pub fn check_string_list(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+    out: &mut List(Text),
+) Abort!bool {
+    check_list_of(ds, doc, cx, table, key, n, "[\"src\"]`", out)
+}
+
+// `check_string_list` whose help is "write e.g. `KEY = " + `example`.
+pub fn check_list_of(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+    example: []u8,
+    out: &mut List(Text),
+) Abort!bool {
+    let x = doc.node(n)
+    var ok = kind_is(x.kind, Kind.Array)
+    if ok {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            match str_of(doc, en.val) {
+                Some(t) => if t.len == 0 { ok = false },
+                None => { ok = false },
+            }
+            e = en.next
+        }
+    }
+    if ok {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            if out.push(str_of(doc, en.val) ?? diagnostics.EMPTY) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            e = en.next
+        }
+        return Ok(true)
+    }
+    let t = key_msg(ds, cx, table, key, "` must be a list of directory names")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    let h0 = msg3(ds, "write e.g. `", key, " = ")?
+    let ex = ds.text(example)?
+    let h = append(ds, h0, ex, "")?
+    let l = ds.text("not a list of strings")?
+    let no_labels: [_]diagnostics.Label = []
+    let no_notes: [_]Text = []
+    ds.error_full("K0001", t, s, l, &no_labels, &no_notes, Some(h))?
+    Ok(false)
+}
+
+pub fn manifest_mut(sp: &mut SearchPath, idx: u32) ?&mut Manifest {
+    sp.manifests.get_mut(idx as usize)
+}
+
+pub fn read_package_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        if k == "name" {
+            var name = check_string(ds, doc, cx, "package", key, en.val)?
+            if name is Some(n) and not is_file_name(ds.get_text(n)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be usable as the executable's file name, found `",
+                )?
+                let m2 = append(ds, m1, n, "`")?
+                let s = key_span(ds, cx.file, "package", "name")
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "not a file name",
+                    "write a name such as `hello` or `my-tool`: not empty, `.` or `..`, without `/` or `\\`, not starting with `-`",
+                )?
+                name = None
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.name = name
+            }
+        } else if k == "id" {
+            let v = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            let s = key_span(ds, cx.file, "package", "id")
+            if not is_module_path(ds.get_text(v)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a reverse-DNS module path such as `com.github.foo.http`, found `",
+                )?
+                let m2 = append(ds, m1, v, "`")?
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "not a package id",
+                    "write a dotted module path like `com.example.pkg`",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.id = Some(v)
+                m.id_span = s
+            }
+        } else if k == "edition" {
+            // The language edition (phase 12c, D-2019): optional, `2026` the
+            // only one; nothing depends on it yet.
+            let v = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            if not is_edition(ds.get_text(v)) {
+                let m1 = key_msg(ds, cx, "package", key, "` names no edition this charmi knows: `")?
+                let m2 = append(ds, m1, v, "`")?
+                let s = key_span(ds, cx.file, "package", "edition")
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "unknown edition",
+                    "write `edition = \"2026\"`, or leave the key out (it defaults to 2026)",
+                )?
+            }
+        } else if k == "license" {
+            // An SPDX expression, e.g. `Apache-2.0 WITH LLVM-exception`: metadata for tools and registries.
+            let _ = check_string(ds, doc, cx, "package", key, en.val)?
+        } else if k == "toolchain" {
+            read_toolchain(ds, sp, idx, doc, cx, "package", key, en.val)?
+        } else if k == "version" {
+            let v = check_string(ds, doc, cx, "package", key, en.val)?
+            if manifest_mut(sp, idx) is Some(m) {
+                m.version = v
+            }
+        } else if k == "main" {
+            let s = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            let span = key_span(ds, cx.file, "package", "main")
+            if not is_module_path(ds.get_text(s)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a module path such as `app.cli`, found `",
+                )?
+                let m2 = append(ds, m1, s, "`")?
+                err(
+                    ds,
+                    m2,
+                    span,
+                    "not a module path",
+                    "use dot-separated lowercase names, e.g. `main = \"app.cli\"`",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.main = s
+                m.main_span = span
+            }
+        } else if k == "main-stack" {
+            let x = doc.node(en.val)
+            var size: u64 = 0
+            if kind_is(x.kind, Kind.Str) {
+                size = parse_size(ds.get_text(x.text)) ?? 0
+            } else if kind_is(x.kind, Kind.Int) {
+                if x.big {
+                    size = MAX_STACK_SIZE +% 1
+                } else if x.int > 0 {
+                    size = u64.try_from(x.int) ?? (MAX_STACK_SIZE +% 1)
+                }
+            }
+            if size == 0 or size > MAX_STACK_SIZE {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a stack size such as `\"8M\"`, `\"512K\"` or `65536`",
+                )?
+                let s = key_span(ds, cx.file, "package", "main-stack")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "not a stack size",
+                    "a positive number of bytes, optionally with the suffix K, M or G (KiB, MiB, GiB); at most 1 TiB",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.main_stack = Some(size)
+            }
+        } else {
+            ignored(ds, cx, "package", key)?
+        }
+    }
+    Ok()
+}
+
+pub fn read_source_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        if k == "roots" or k == "path" {
+            let roots = k == "roots"
+            var out = List(Text).init(ds.alloc())
+            let ok = check_string_list(ds, doc, cx, "source", key, en.val, &mut out)
+            if ok is Ok(true) {
+                if roots and out.len() == 0 {
+                    let m1 = key_msg(ds, cx, "source", key, "` must name at least one directory")
+                    if m1 is Ok(mt) {
+                        let s = key_span(ds, cx.file, "source", "roots")
+                        let _ = err(
+                            ds,
+                            mt,
+                            s,
+                            "empty",
+                            "list at least one directory, e.g. `roots = [\"src\"]`",
+                        )
+                    }
+                } else if manifest_mut(sp, idx) is Some(m) {
+                    if roots { m.roots.clear() } else { m.path_entries.clear() }
+                    for x in out.as_slice() {
+                        let _ = if roots {
+                            m.roots.push(x)
+                        } else {
+                            m.path_entries.push(x)
+                        }
+                    }
+                }
+            }
+            out.deinit()
+            ok?
+        } else {
+            ignored(ds, cx, "source", key)?
+        }
+    }
+    Ok()
+}
+
+/// Returns the matching `[targets."TRIPLE"]` entry in `m`, matching either raw
+/// names or expanded target aliases (`aarch64-linux` == `aarch64-unknown-linux-llvm`).
+pub fn target_spec(ds: &Diagnostics, m: &Manifest, triple: []u8) ?&TargetSpec {
+    let want = targets.expand_alias(triple)
+    for ts in m.targets.as_slice() {
+        let raw = ds.get_text(ts.name)
+        if raw == triple or targets.expand_alias(raw) == want {
+            return Some(ts)
+        }
+    }
+    None
+}
+
+pub fn read_target_list(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    tn: []u8,
+    key: Text,
+    val_node: u32,
+    check_c_flags: bool,
+    check_no_ctrl: bool,
+    out: &mut List(Text),
+) Abort!void {
+    let kt = ds.get_text(key)
+    let x = doc.node(val_node)
+    var ok = kind_is(x.kind, Kind.Array)
+    var bad_ctl = false
+    var empty_item = false
+    let before = out.len()
+    if ok {
+        var a = x.first
+        while a != NONE_ID {
+            let ae = doc.entry(a) ?? break
+            match str_of(doc, ae.val) {
+                Some(s) => {
+                    let st = ds.get_text(s)
+                    if st.len == 0 { empty_item = true }
+                    if check_no_ctrl {
+                        for b in st {
+                            if b < b' ' { bad_ctl = true }
+                        }
+                    }
+                    out.push(s)?
+                },
+                None => { ok = false },
+            }
+            a = ae.next
+        }
+    }
+    let at = key_span(ds, cx.file, tn, kt)
+    if not ok {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` must be a list of strings")?
+        err(
+            ds,
+            m1,
+            at,
+            "not a list of strings",
+            "write a list of quoted strings, e.g. `flags = [\"-O2\", \"-g\"]`",
+        )?
+        return Ok()
+    }
+    if empty_item or bad_ctl {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` holds an empty string or a control character")?
+        err(
+            ds,
+            m1,
+            at,
+            "invalid entry",
+            "remove the empty string or control character from the list",
+        )?
+        return Ok()
+    }
+    if check_c_flags {
+        let items = out.as_slice()
+        for i in before..items.len {
+            let t = items[i]
+            if not c_flag_ok(ds.get_text(t)) {
+                out.truncate(before)
+                let mm = ds.mark()
+                ds.push("`")?
+                ds.push_text(t)?
+                ds.push("` in `[")?
+                ds.push(tn)?
+                ds.push("] c_flags` is not an accepted C flag")?
+                let m1 = ds.since(mm)
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "a flag that is not accepted",
+                    "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and `-fPIC` / `-fno-PIC`",
+                )?
+                return Ok()
+            }
+        }
+    }
+    Ok()
+}
+
+pub fn read_targets_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name = en.key
+        defer var table = List(u8).init(ds.alloc())
+        table.extend_from_slice("targets.")?
+        table.extend_from_slice(ds.get_text(name))?
+        let tn = table.as_slice()
+        if not kind_is(doc.node(en.val).kind, Kind.Table) {
+            let m1 = msg3(ds, "`targets.", name, "` must be a table (`[targets.\"")?
+            let m2 = append(ds, m1, name, "\"]`)")?
+            let at = key_span(ds, cx.file, "targets", ds.get_text(name))
+            err(
+                ds,
+                m2,
+                at,
+                "not a table",
+                "write a table header with its keys below, e.g. `[targets.\"x86_64-linux\"]`",
+            )?
+            continue
+        }
+        var spec = TargetSpec {
+            name: name,
+            c_flags: List(Text).init(ds.alloc()),
+            link_args: List(Text).init(ds.alloc()),
+            static: Flag.Unset,
+            runner: None,
+        }
+        errdefer spec.deinit()
+        var ok_spec = true
+        var k = doc.node(en.val).first
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let key = ke.key
+            defer var kbuf = List(u8).init(ds.alloc())
+            kbuf.extend_from_slice(ds.get_text(key))?
+            let kt = kbuf.as_slice()
+            let at = key_span(ds, cx.file, tn, kt)
+            if kt == "c_flags" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, true, false, &mut spec.c_flags)?
+            } else if kt == "system_libs" {
+                removed_system_libs(ds, at)?
+                ok_spec = false
+            } else if kt == "link_args" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, false, true, &mut spec.link_args)?
+            } else if kt == "static" {
+                match bool_of(doc, ke.val) {
+                    Some(b) => { spec.static = if b { Flag.Yes } else { Flag.No } },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be `true` or `false`")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "not a boolean",
+                            "write `static = true` or `static = false`",
+                        )?
+                    },
+                }
+            } else if kt == "runner" {
+                match str_of(doc, ke.val) {
+                    Some(s) => if ds.get_text(s).len == 0 {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a non-empty string")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "empty runner command",
+                            "write e.g. `runner = \"qemu-aarch64\"`",
+                        )?
+                    } else {
+                        spec.runner = Some(s)
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a string")?
+                        err(ds, m1, at, "not a string", "write e.g. `runner = \"qemu-aarch64\"`")?
+                    },
+                }
+            } else {
+                let m1 = key_msg(ds, cx, tn, key, "` is not a supported target override key")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "unknown target key",
+                    "supported `[targets.\"TRIPLE\"]` keys: `c_flags`, `link_args`, `static`, `runner`",
+                )?
+                ok_spec = false
+            }
+        }
+        if ok_spec and manifest_mut(sp, idx) is Some(m) {
+            if m.targets.try_push(spec) is Err((_, leftover)) {
+                leftover.deinit()
+                return Err(Abort.Internal)
+            }
+        } else {
+            spec.deinit()
+        }
+    }
+    Ok()
+}
+
+pub fn read_build_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        let x = doc.node(en.val)
+        if k == "link_args" {
+            var ok = kind_is(x.kind, Kind.Array)
+            var empty = false
+            if ok {
+                var a = x.first
+                while a != NONE_ID {
+                    let ae = doc.entry(a) ?? break
+                    match str_of(doc, ae.val) {
+                        Some(s) => {
+                            if s.len == 0 { empty = true }
+                            for b in ds.get_text(s) {
+                                if b < b' ' { empty = true }
+                            }
+                        },
+                        None => { ok = false },
+                    }
+                    a = ae.next
+                }
+            }
+            if ok and empty {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "build",
+                    key,
+                    "` holds an empty argument or one with a control character",
+                )?
+                let s = key_span(ds, cx.file, "build", "link_args")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "an empty or control-character argument",
+                    "each entry is one linker flag, e.g. `link_args = [\"-L/opt/zlib/lib\"]`; remove the `\"\"`",
+                )?
+                continue
+            }
+            if not ok {
+                let m1 = key_msg(ds, cx, "build", key, "` must be a list of strings")?
+                let s = key_span(ds, cx.file, "build", "link_args")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "not a list of strings",
+                    "write e.g. `link_args = [\"-L/opt/zlib/lib\"]`",
+                )?
+                continue
+            }
+            var a = x.first
+            while a != NONE_ID {
+                let ae = doc.entry(a) ?? break
+                if manifest_mut(sp, idx) is Some(m) {
+                    let _ = m.link_args.push(str_of(doc, ae.val) ?? diagnostics.EMPTY)
+                }
+                a = ae.next
+            }
+        } else if k == "system_libs" {
+            removed_system_libs(ds, key_span(ds, cx.file, "build", "system_libs"))?
+        } else if c_key_index(k) is Some(ci) {
+            read_c_key(ds, sp, idx, doc, cx, key, ci, en.val)?
+        } else if k == "generate" {
+            read_generators(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "leak_check" {
+            let lc = leak_check_of(ds, doc, cx, "build", key, en.val)?
+            match lc {
+                LeakCheck.Unset => {},
+                _ => match manifest_mut(sp, idx) {
+                    Some(m) => { m.leak_check = lc },
+                    None => {},
+                },
+            }
+        } else if k == "c-malloc" {
+            let cm = match str_of(doc, en.val) {
+                Some(s) => match ds.get_text(s) {
+                    "scudo" => CMalloc.Scudo,
+                    "charmi" => CMalloc.Charmi,
+                    _ => CMalloc.Unset,
+                },
+                None => CMalloc.Unset,
+            }
+            match cm {
+                CMalloc.Unset => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be `\"scudo\"` or `\"charmi\"`")?
+                    let s = key_span(ds, cx.file, "build", "c-malloc")
+                    err(
+                        ds,
+                        m1,
+                        s,
+                        "not \"scudo\" or \"charmi\"",
+                        "write `c-malloc = \"scudo\"` or `c-malloc = \"charmi\"`",
+                    )?
+                },
+                _ => match manifest_mut(sp, idx) {
+                    Some(m) => { m.c_malloc = cm },
+                    None => {},
+                },
+            }
+        } else if k == "static" or k == "pie" {
+            let st = k == "static"
+            match bool_of(doc, en.val) {
+                Some(b) => match manifest_mut(sp, idx) {
+                    Some(m) => {
+                        let f = if b { Flag.Yes } else { Flag.No }
+                        if st { m.static = f } else { m.pie = f }
+                    },
+                    None => {},
+                },
+                None => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be `true` or `false`")?
+                    let s = key_span(ds, cx.file, "build", if st { "static" } else { "pie" })
+                    let h: []u8 = if st {
+                        "write `static = true` for a static executable linked against LLVM-libc"
+                    } else {
+                        "write `pie = false` for a non-PIE executable at a fixed address"
+                    }
+                    err(ds, m1, s, "not a boolean", h)?
+                },
+            }
+        } else if k == "llvm-libc" {
+            let v = match str_of(doc, en.val) {
+                Some(s) => if s.len > 0 { Some(s) } else { None },
+                None => None,
+            }
+            match v {
+                Some(s) => {
+                    let dir = match sp.manifests.get(idx as usize) {
+                        Some(m) => m.dir,
+                        None => diagnostics.EMPTY,
+                    }
+                    let full = if mem.starts_with(ds.get_text(s), "/") {
+                        s
+                    } else {
+                        join_text(ds, dir, s)?
+                    }
+                    if manifest_mut(sp, idx) is Some(m) { m.llvm_libc = Some(full) }
+                },
+                None => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be a directory name")?
+                    let s = key_span(ds, cx.file, "build", "llvm-libc")
+                    let h: []u8 =
+                        "write e.g. `llvm-libc = \"../llvm-libc\"` (relative to charmi.toml)"
+                    err(ds, m1, s, "not a non-empty string", h)?
+                },
+            }
+        } else {
+            ignored(ds, cx, "build", key)?
+        }
+    }
+    Ok()
+}
+
+/// The `-f` flags `c_flags` may hold (D-2063: a short, checked list).
+pub const C_FLAGS_F: [_][]u8 = [
+    "-fPIC",
+    "-fno-PIC",
+    "-fno-strict-aliasing",
+    "-fwrapv",
+    "-fno-omit-frame-pointer",
+    "-fvisibility=hidden",
+    "-fno-common",
+    "-fno-builtin",
+    "-ffunction-sections",
+    "-fdata-sections",
+]
+
+/// Whether `f` is a `c_flags` entry charmc accepts: `-DNAME[=V]`,
+/// `-UNAME`, `-std=...`, `-O...`, `-g`, `-W...` or one of `C_FLAGS_F`.
+/// `-I` is `c_include`'s, so that its paths are relative to charmi.toml.
+pub fn c_flag_ok(f: []u8) bool {
+    if f.len < 2 { return false }
+    if mem.starts_with(f, "-D") or mem.starts_with(f, "-U") { return f.len > 2 }
+    if mem.starts_with(f, "-std=") or mem.starts_with(f, "-O") { return true }
+    // `-Wall`, `-Wno-x`, `-Werror=x`: never `-Wp,` / `-Wa,` / `-Wl,`, which pass
+    // flags that write files or read outside the package.
+    if mem.starts_with(f, "-W") {
+        if mem.index_of(f, 44).is_some() or f.len < 3 { return false }
+        return true
+    }
+    if f == "-g" { return true }
+    for a in &C_FLAGS_F {
+        if mem.eql(f, a) { return true }
+    }
+    false
+}
+
+pub const GEN_KEYS: [_][]u8 = ["name", "module", "inputs", "limit_steps"]
+
+pub const GEN_KEY_HELPS: [_][]u8 = [
+    "did you mean `name`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `module`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `inputs`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `limit_steps`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+]
+
+pub const GEN_HELP: []u8 =
+    "write `[[build.generate]]` with `name = \"tables\"`, `module = \"tools.tables\"` and `inputs = [\"data/*.csv\"]` below it"
+
+// `[[build.generate]]` (D-2266): each entry a table with `name`, `module`, `inputs` (globs, optional) and
+// `limit_steps` (optional); K0001 for anything else, with a help.
+pub fn read_generators(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    n: u32,
+) Abort!void {
+    let s = key_span(ds, cx.file, "build", "generate")
+    let gkey = ds.text("generate")?
+    let top = doc.node(n)
+    if not kind_is(top.kind, Kind.Array) {
+        let m1 = key_msg(ds, cx, "build", gkey, "` must be an array of tables")?
+        err(ds, m1, s, "not `[[build.generate]]`", GEN_HELP)?
+        return Ok()
+    }
+    var e = top.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let t = doc.node(en.val)
+        var g = Generator {
+            name: diagnostics.EMPTY,
+            module: diagnostics.EMPTY,
+            first_input: 0,
+            n_inputs: 0,
+            limit_steps: GEN_DEFAULT_STEPS
+        }
+        defer var globs = List(Text).init(ds.alloc())
+        var ok = kind_is(t.kind, Kind.Table)
+        var have_name = false
+        var have_module = false
+        var name_span = s
+        if not ok {
+            let m1 = key_msg(ds, cx, "build", gkey, "` must hold tables")?
+            err(ds, m1, s, "not a table", GEN_HELP)?
+        }
+        var k = if ok { t.first } else { NONE_ID }
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            defer var kbuf = List(u8).init(ds.alloc())
+            kbuf.extend_from_slice(ds.get_text(ke.key))?
+            let kname = kbuf.as_slice()
+            let v = doc.node(ke.val)
+            let at = key_span(ds, cx.file, "build.generate", kname)
+            if kname == "name" or kname == "module" {
+                match str_of(doc, ke.val) {
+                    Some(x) => {
+                        let text = ds.get_text(x)
+                        let good = if kname == "name" {
+                            gen_name_ok(text)
+                        } else {
+                            module_path_ok(text)
+                        }
+                        if not good {
+                            let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not accepted")?
+                            let h: []u8 = if kname == "name" {
+                                "a generator's name is its directory below `target/gen/`: letters, digits, `-` and `_`, e.g. `name = \"tables\"`"
+                            } else {
+                                "write the module's path as dotted names, e.g. `module = \"tools.tables\"`"
+                            }
+                            err(ds, m1, at, "not a valid value", h)?
+                            ok = false
+                        } else if kname == "name" {
+                            g.name = x
+                            have_name = true
+                            name_span = at
+                        } else {
+                            g.module = x
+                            have_module = true
+                        }
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, "build.generate", ke.key, "` must be a string")?
+                        err(ds, m1, at, "not a string", GEN_HELP)?
+                        ok = false
+                    },
+                }
+            } else if kname == "inputs" {
+                var good = kind_is(v.kind, Kind.Array)
+                if good {
+                    var a = v.first
+                    while a != NONE_ID {
+                        let ae = doc.entry(a) ?? break
+                        a = ae.next
+                        match str_of(doc, ae.val) {
+                            Some(x) => if x.len == 0 { good = false } else { globs.push(x)? },
+                            None => { good = false },
+                        }
+                    }
+                }
+                if not good {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a list of non-empty strings",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a list of strings",
+                        "write e.g. `inputs = [\"data/*.csv\"]` (paths and `*` globs relative to charmi.toml)",
+                    )?
+                    ok = false
+                }
+            } else if kname == "limit_steps" {
+                if kind_is(v.kind, Kind.Int) and
+                    not v.big and
+                    v.int > 0 and
+                    v.int <= 4611686018427387904 {
+                    g.limit_steps = u64.try_from(v.int) ?? GEN_DEFAULT_STEPS
+                } else {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a positive whole number",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a step count",
+                        "the comptime evaluator's step limit for this generator, e.g. `limit_steps = 1000000`; the default is 100000000",
+                    )?
+                    ok = false
+                }
+            } else {
+                let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not a key of a generator")?
+                var h: []u8 = "a generator takes `name`, `module`, `inputs` and `limit_steps`"
+                for i in 0..GEN_KEYS.len {
+                    if mem.starts_with(GEN_KEYS[i], kname) or mem.starts_with(kname, GEN_KEYS[i]) {
+                        h = GEN_KEY_HELPS[i]
+                    }
+                }
+                err(ds, m1, at, "unknown key", h)?
+                ok = false
+            }
+        }
+        if ok and not (have_name and have_module) {
+            let m1 = key_msg(ds, cx, "build", gkey, "` needs `name` and `module`")?
+            err(ds, m1, s, "an incomplete generator", GEN_HELP)?
+            ok = false
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            var dup = false
+            for prev in m.generators.as_slice() {
+                if ds.get_text(prev.name) == ds.get_text(g.name) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                errdefer var gname_buf = List(u8).init(ds.alloc())
+                put(&mut gname_buf, ds.get_text(g.name))?
+                let m1 = key_msg(ds, cx, "build", gkey, "` repeats generator `")?
+                errdefer var full = List(u8).init(ds.alloc())
+                put(&mut full, ds.get_text(m1))?
+                put(&mut full, &gname_buf)?
+                put(&mut full, "`")?
+                gname_buf.deinit()
+                let msg = ds.text(&full)?
+                full.deinit()
+                err(
+                    ds,
+                    msg,
+                    name_span,
+                    "a duplicate generator name",
+                    "choose a distinct `name` for each `[[build.generate]]` (it names the `target/gen/NAME/` directory)",
+                )?
+                ok = false
+            }
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            g.first_input = m.generator_inputs.len()
+            g.n_inputs = globs.len()
+            for x in globs.as_slice() { m.generator_inputs.push(x)? }
+            m.generators.push(g)?
+        }
+    }
+    Ok()
+}

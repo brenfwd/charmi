@@ -1,0 +1,666 @@
+import build.affected
+import build.build_options
+import build.driver
+import build.driver.link
+import build.events
+import build.fastcheck
+import build.inputs
+import build.testjobs
+import build.workspace
+import cli.CliArgs
+import cli.Out
+import cli.check.command
+import cli.check.error_format
+import cli.check.is
+import cli.check.runs_tests
+import cli.cmds.cmd_test
+import cli.fc_eligible
+import cli.fc_prefix_for
+import cli.run_package
+import cli.selects
+import cli.status.shuffle_seed
+import cli.status.status_line
+import cli.timeout_ok
+import cli.val
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import diagnostics.render
+// members: running a command over workspace members.
+import std.collections.List
+
+// `build` / `run` / `check` / `test` without FILE: the package around the
+// working directory, or the workspace members selected (D-2037).  Without
+// `-p` / `--workspace` / `--exclude`: inside a package (a member, or a root
+// that is a package) that package, exactly as without workspaces; at a
+// workspace root that is not a package, every member.
+pub fn run_members(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    defer var pre = Diagnostics.init(env.allocator())
+    defer var ws = workspace.Workspace.init(env.allocator())
+    let lazy_one = a.packages.len() == 1 and
+        not a.affected and
+        not a.all_members and
+        a.excludes.len() == 0
+    let found = if lazy_one {
+        workspace.load_for_package(
+            env,
+            &mut pre,
+            ".",
+            Some(val(argv, *a.packages.get(0)?)),
+            &mut ws,
+        )?
+    } else {
+        workspace.load(env, &mut pre, ".", &mut ws)?
+    }
+    if ws.is_workspace and pre.has_errors() {
+        if error_format(argv, a) == "json" {
+            events.put_diagnostics_with_fixes(&pre, env, &mut out.stderr)?
+        } else {
+            pre.render(short, &mut out.stderr)?
+        }
+        return Ok(1)
+    }
+    if ws.is_workspace and not a.json and error_format(argv, a) != "json" {
+        workspace.write_sparse_notes(&pre, &ws, short, &mut out.stderr)?
+    }
+    if not found or (not selects(a) and (ws.here.is_some() or not ws.is_workspace)) {
+        let ws_root: ?[]u8 = if found { Some(pre.get_text(ws.root)) } else { None }
+        return one_member(env, argv, a, short, ".", ws_root, ws.is_workspace, ds, out)
+    }
+    defer var chosen = List(usize).init(env.allocator())
+    defer var msg = List(u8).init(env.allocator())
+    for r in a.packages.as_slice() {
+        let name = val(argv, r)
+        match workspace.find(&pre, &ws, name) {
+            Some(k) => if not contains_index(&chosen, k) { chosen.push(k)? },
+            None => {
+                workspace.unknown_package(&pre, &ws, name, &mut msg)?
+                render.add(&mut out.stderr, &msg)?
+                return Ok(1)
+            },
+        }
+    }
+    if a.packages.len() == 0 {
+        for k in 0..ws.members.len() {
+            chosen.push(k)?
+        }
+    }
+    for r in a.excludes.as_slice() {
+        let name = val(argv, r)
+        match workspace.find(&pre, &ws, name) {
+            Some(k) => {
+                defer var kept = List(usize).init(env.allocator())
+                for c in chosen.as_slice() { if c != k { kept.push(c)? } }
+                chosen.clear()
+                chosen.extend_from_slice(&kept)?
+            },
+            None => {
+                workspace.unknown_package(&pre, &ws, name, &mut msg)?
+                render.add(&mut out.stderr, &msg)?
+                return Ok(1)
+            },
+        }
+    }
+    if a.affected {
+        let st = narrow_to_affected(env, argv, a, &mut pre, &ws, &mut chosen, out)?
+        if st == AFFECTED_NONE and is(a, "run") and not a.json {
+            render.add(&mut out.stderr, "Nothing to run: no affected package\n")?
+        }
+        if st != AFFECTED_SOME { return Ok(if st == AFFECTED_NONE { 0 } else { 1 }) }
+    }
+    if chosen.len() == 0 {
+        render.add(&mut out.stderr, "error: no package is selected (")?
+        render.add(
+            &mut out.stderr,
+            if ws.members.len() == 0 {
+                "the workspace has no members"
+            } else {
+                "every member is excluded"
+            },
+        )?
+        render.add(
+            &mut out.stderr,
+            ")\n  = help: the members are listed in `[workspace] members` of the root charmi.toml\n",
+        )?
+        return Ok(1)
+    }
+    if a.options.len() > 0 {
+        // A member skips an option it does not declare: a typo must still be an error.
+        defer var declared = List(u8).init(env.allocator())
+        for c in chosen.as_slice() {
+            let m = *ws.members.get(c)?
+            let mt = workspace.manifest_in(&mut pre, m.dir)?
+            defer var path = List(u8).init(env.allocator())
+            path.extend_from_slice(pre.get_text(mt))?
+            match inputs.read_text(env, &mut pre, &path)? {
+                inputs.ReadResult.Text(t) => {
+                    defer var copy = List(u8).init(env.allocator())
+                    copy.extend_from_slice(pre.get_text(t))?
+                    build_options.names_in_toml(&copy, &mut declared)?
+                },
+                inputs.ReadResult.Error(_) => {},
+            }
+        }
+        if not build_options.check_declared_somewhere(
+            &mut pre,
+            a.options.as_slice(),
+            declared.as_slice(),
+        )? {
+            pre.render(short, &mut out.stderr)?
+            return Ok(1)
+        }
+    }
+    if is(a, "run") {
+        // `run` needs exactly one program: libraries are left out, a named
+        // one is an error (D-2037).
+        defer var programs = List(usize).init(env.allocator())
+        for c in chosen.as_slice() {
+            let m = *ws.members.get(c)?
+            if workspace.is_program(env, pre.get_text(m.dir))? {
+                programs.push(c)?
+            } else if a.packages.len() > 0 {
+                render.add(&mut out.stderr, "error: `")?
+                render.add(&mut out.stderr, pre.get_text(m.name))?
+                render.add(
+                    &mut out.stderr,
+                    "` is a library: `run` needs a program (a package with `src/main.charmi` or `[package] main`)\n  = help: test it with `charmi test -p ",
+                )?
+                render.add(&mut out.stderr, pre.get_text(m.name))?
+                render.add(&mut out.stderr, "`\n")?
+                return Ok(1)
+            }
+        }
+        if programs.len() != 1 {
+            if programs.len() == 0 {
+                render.add(
+                    &mut out.stderr,
+                    "error: `run` needs a program, and the selected packages are libraries\n  = help: make one with `charmi new NAME`\n",
+                )?
+                return Ok(1)
+            }
+            render.add(&mut out.stderr, "error: `run` runs one program, and ")?
+            put_count(&mut out.stderr, programs.len())?
+            render.add(&mut out.stderr, " are selected: ")?
+            var first = true
+            for c in programs.as_slice() {
+                if not first { render.add(&mut out.stderr, ", ")? }
+                first = false
+                if ws.members.get(c) is Some(m) {
+                    render.add(&mut out.stderr, pre.get_text(m.name))?
+                }
+            }
+            render.add(&mut out.stderr, "\n  = help: pick one: `charmi run -p NAME`\n")?
+            return Ok(1)
+        }
+        chosen.clear()
+        chosen.extend_from_slice(&programs)?
+    }
+    var status: u8 = 0
+    defer var results = List(u8).init(env.allocator())
+    let check_prog = not runs_tests(a) and not is(a, "run")
+    defer var chosen_prog = List(bool).init(env.allocator())
+    if check_prog {
+        for c in chosen.as_slice() {
+            let m = *ws.members.get(c)?
+            let here = match ws.here { Some(h) => h == c, None => false }
+            let dir = if here { "." } else { pre.get_text(m.dir) }
+            chosen_prog.push(workspace.is_program_member(env, &ws, c, dir)?)?
+        }
+    }
+    defer var fast_hit = List(bool).init(env.allocator())
+    for _ in chosen.as_slice() { fast_hit.push(false)? }
+    if fc_eligible(env, a) and ws.is_workspace and a.packages.len() == 0 and chosen.len() > 0 {
+        defer var fc_pfx = List(u8).init(env.allocator())
+        if fc_prefix_for(env, argv, a, pre.get_text(ws.root), &mut fc_pfx)? {
+            defer var memo = fastcheck.StatMemo.init(env.allocator())
+            defer var fck = List(u8).init(env.allocator())
+            var ci: usize = 0
+            for c in chosen.as_slice() {
+                let is_p = *(chosen_prog.get(ci) ?? &false)
+                if is_p {
+                    let m = *ws.members.get(c)?
+                    let here = match ws.here { Some(h) => h == c, None => false }
+                    let dir = if here { "." } else { pre.get_text(m.dir) }
+                    fck.clear()
+                    fastcheck.member_key(&fc_pfx, dir, &mut fck)?
+                    if fastcheck.hit(env, &mut memo, &fck)? {
+                        if fast_hit.get_mut(ci) is Some(slot) { *slot = true }
+                    }
+                }
+                ci +%= 1
+            }
+        }
+    }
+    // `test --jobs N` (D-2073): the members' tests run in children, N at once, and are printed below in
+    // member order.
+    defer var jobs_tmp = List(u8).init(env.allocator())
+    var in_jobs = false
+    let jobs = member_jobs(env, a)
+    // The members whose command runs in a child: every one for `test`; the programs for `build` / `check`
+    // (a library is skipped or refused below, as without `--jobs`).
+    defer var job_set = List(usize).init(env.allocator())
+    if is_member_command(a) and jobs > 1 and chosen.len() > 1 and not a.json {
+        var ci: usize = 0
+        for c in chosen.as_slice() {
+            let skipped_fc = *(fast_hit.get(ci) ?? &false)
+            if not skipped_fc and (runs_tests(a) or *(chosen_prog.get(ci) ?? &false)) {
+                job_set.push(c)?
+            }
+            ci +%= 1
+        }
+        if job_set.len() > 1 {
+            in_jobs = run_member_jobs(
+                env,
+                argv,
+                a,
+                jobs,
+                &pre,
+                &ws,
+                job_set.as_slice(),
+                &mut jobs_tmp,
+            )?
+        }
+    }
+    defer remove_member_jobs(env, &jobs_tmp, job_set.len())
+    // `build` / `check` stop at the first failing member, `--keep-going` goes on (D-2181; `test` always
+    // reports every member).
+    let stops = (is(a, "build") or is(a, "check")) and not a.keep_going
+    var stopped = false
+    // The members a failure kept from starting; children that already ran still print, in member order.
+    defer var unrun = List(usize).init(env.allocator())
+    var next_job: usize = 0
+    var chosen_i: usize = 0
+    for c in chosen.as_slice() {
+        let ci = chosen_i
+        chosen_i +%= 1
+        if *(fast_hit.get(ci) ?? &false) {
+            results.push(0)?
+            continue
+        }
+        let in_child = in_jobs and contains_index(&job_set, c)
+        let child_ran = in_child and testjobs.ran(env, &jobs_tmp, next_job)
+        if in_child and not child_ran { stopped = true }
+        if stopped and not child_ran {
+            unrun.push(c)?
+            if in_child { next_job +%= 1 }
+            continue
+        }
+        let m = *ws.members.get(c)?
+        let here = match ws.here { Some(h) => h == c, None => false }
+        if a.json {
+            render.add(&mut out.stdout, "{\"type\":\"member\",\"name\":")?
+            events.put_string(pre.get_text(m.name), &mut out.stdout)?
+            render.add(&mut out.stdout, ",\"dir\":")?
+            events.put_string(pre.get_text(m.dir), &mut out.stdout)?
+            render.add(&mut out.stdout, "}\n")?
+        }
+        defer var dir = List(u8).init(env.allocator())
+        dir.extend_from_slice(if here { "." } else { pre.get_text(m.dir) })?
+        if runs_tests(a) and chosen.len() > 1 and not a.json {
+            // Which package the test lines below belong to.
+            status_line(&mut out.stdout, "Testing", pre.get_text(m.name), "")?
+        }
+        if in_child {
+            let st = print_member_job(env, &jobs_tmp, next_job, out)?
+            next_job +%= 1
+            results.push(st)?
+            if status == 0 { status = st }
+            continue
+        }
+        if a.packages.len() > 0 and
+            not runs_tests(a) and
+            not is(a, "run") and
+            not is(a, "check") and
+            not *(chosen_prog.get(ci) ?? &true) {
+            // A library named with -p: say so, not "no src/main.charmi".
+            render.add(&mut out.stderr, "error: `")?
+            render.add(&mut out.stderr, pre.get_text(m.name))?
+            render.add(&mut out.stderr, "` is a library: `")?
+            render.add(&mut out.stderr, command(a))?
+            render.add(&mut out.stderr, "` works on programs\n  = help: `charmi test -p ")?
+            render.add(&mut out.stderr, pre.get_text(m.name))?
+            render.add(&mut out.stderr, "` checks and tests it\n")?
+            results.push(1)?
+            if status == 0 { status = 1 }
+            continue
+        }
+        if a.packages.len() == 0 and
+            not runs_tests(a) and
+            not is(a, "check") and
+            not *(chosen_prog.get(ci) ?? &true) {
+            // A library member, not named: `test` checks it.
+            status_line(
+                &mut out.stderr,
+                "Skipping",
+                pre.get_text(m.name),
+                " (a library: `charmi test` checks it)",
+            )?
+            results.push(0)?
+            continue
+        }
+        // Each member's diagnostics are its own, as each FILE's.
+        var mds = Diagnostics.init(ds.alloc())
+        let ws_root_arg: ?[]u8 = if ws.is_workspace { Some(pre.get_text(ws.root)) } else { None }
+        let got = one_member(
+            env,
+            argv,
+            a,
+            short,
+            dir.as_slice(),
+            ws_root_arg,
+            ws.is_workspace,
+            &mut mds,
+            out,
+        )
+        ds.add_cache_counts(&mds.log.counts)
+        mds.deinit()
+        let st = got?
+        results.push(st)?
+        if status == 0 { status = st }
+        if st != 0 and stops { stopped = true }
+    }
+    if unrun.len() > 0 and not a.json {
+        say_stopped(&pre, &ws, &unrun, command(a), &mut out.stderr)?
+    }
+    if runs_tests(a) and chosen.len() > 1 and not a.json {
+        render.add(&mut out.stderr, "\ntest summary (")?
+        put_count(&mut out.stderr, chosen.len())?
+        render.add(&mut out.stderr, " packages):\n")?
+        var k: usize = 0
+        for c in chosen.as_slice() {
+            let m = *ws.members.get(c)?
+            let st = *results.get(k)?
+            render.add(&mut out.stderr, if st == 0 { "  ok      " } else { "  FAILED  " })?
+            render.add(&mut out.stderr, pre.get_text(m.name))?
+            render.add(&mut out.stderr, " (")?
+            render.add(&mut out.stderr, pre.get_text(m.rel))?
+            render.add(&mut out.stderr, ")\n")?
+            k +%= 1
+        }
+    }
+    Ok(status)
+}
+
+pub const AFFECTED_SOME: u8 = 0
+
+pub const AFFECTED_NONE: u8 = 1
+
+pub const AFFECTED_REFUSED: u8 = 2
+
+// `--affected[=REV]`: `chosen` keeps the members a change since REV can reach
+// (D-2094) and one line says which.  AFFECTED_NONE: nothing is left, which is
+// a success (nothing to do); AFFECTED_REFUSED: the message is on stderr.
+pub fn narrow_to_affected(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    pre: &mut Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: &mut List(usize),
+    out: &mut Out,
+) Abort!u8 {
+    let rev: []u8 = match a.affected_rev {
+        Some(t) => val(argv, t),
+        None => "",
+    }
+    if chosen.len() == 0 {
+        if not a.json and not a.quiet {
+            render.add(
+                &mut out.stderr,
+                "Affected: no package selected (`-p` and `--exclude` left none)\n",
+            )?
+        }
+        return Ok(AFFECTED_NONE)
+    }
+    defer var g = affected.Dag.init(env.allocator())
+    affected.build(env, pre, ws, &mut g)?
+    // The `-I` directories every member's compile searches.
+    defer var search = List(Text).init(env.allocator())
+    defer var real = List(u8).init(env.allocator())
+    for r in a.search_paths.iter() {
+        real.clear()
+        if inputs.realpath_now(val(argv, *r), &mut real) {
+            search.push(pre.text(&real)?)?
+        }
+    }
+    defer var flags = List(bool).init(env.allocator())
+    defer var reason = List(u8).init(env.allocator())
+    defer var err = List(u8).init(env.allocator())
+    if not affected.affected(
+        env,
+        pre,
+        ws,
+        &g,
+        rev,
+        runs_tests(a),
+        search.as_slice(),
+        "`--affected`",
+        &mut flags,
+        &mut reason,
+        &mut err,
+    )? {
+        render.add(&mut out.stderr, &err)?
+        return Ok(AFFECTED_REFUSED)
+    }
+    defer var kept = List(usize).init(env.allocator())
+    var narrowed = false
+    for c in chosen.as_slice() {
+        if *(flags.get(c) ?? &false) { kept.push(c)? } else { narrowed = true }
+    }
+    // Members reached that `-p` / `--exclude` left out.
+    var unselected: usize = 0
+    var m: usize = 0
+    for f in flags.as_slice() {
+        if f and not contains_index(&chosen, m) { unselected +%= 1 }
+        m +%= 1
+    }
+    // The line names what the command works on: the members chosen, not all.
+    defer var shown = List(bool).init(env.allocator())
+    for k in 0..ws.members.len() {
+        shown.push(contains_index(&kept, k))?
+    }
+    defer var line = List(u8).init(env.allocator())
+    affected.summary(
+        pre,
+        ws,
+        shown.as_slice(),
+        if narrowed and chosen.len() < ws.members.len() { "" } else { reason.as_slice() },
+        unselected,
+        &mut line,
+    )?
+    if a.json {
+        render.add(&mut out.stdout, "{\"type\":\"affected\",\"packages\":[")?
+        var first = true
+        for c in kept.as_slice() {
+            if not first { render.add(&mut out.stdout, ",")? }
+            first = false
+            if ws.members.get(c) is Some(m) {
+                events.put_string(pre.get_text(m.name), &mut out.stdout)?
+            }
+        }
+        render.add(&mut out.stdout, "]}\n")?
+    } else {
+        // Kept under `-q`: CI reads it to see what was skipped.
+        render.add(&mut out.stderr, &line)?
+        render.add(&mut out.stderr, "\n")?
+    }
+    chosen.clear()
+    chosen.extend_from_slice(&kept)?
+    Ok(if kept.len() == 0 { AFFECTED_NONE } else { AFFECTED_SOME })
+}
+
+// `build`, `check` and `test` work member by member, and take `--jobs`.
+pub fn is_member_command(a: &CliArgs) bool { is(a, "test") or is(a, "build") or is(a, "check") }
+
+// How many members run at once: `-j N` / `-j auto`, else `CHARMI_JOBS` (the same), else 1.  `auto` is the
+// CPU count, capped by the memory a compile takes (D-2180).
+pub fn member_jobs(env: &Env, a: &CliArgs) u32 {
+    var n = a.jobs
+    var auto = a.jobs_auto
+    if not a.jobs_given {
+        let v = env.vars().get("CHARMI_JOBS") ?? ""
+        if v == "auto" {
+            auto = true
+        } else if timeout_ok(v) is Some(k) and k > 0 {
+            n = k
+        }
+    }
+    if auto { return testjobs.auto_jobs(env, if is(a, "check") { 1536 } else { 3072 }) }
+    n
+}
+
+// The packages `say_stopped` names before it says `and N more`.
+pub const SHOWN_NAMES: usize = 5
+
+// One line when `build` / `check` left members unstarted after a failure.
+pub fn say_stopped(
+    pre: &Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: []usize,
+    cmd: []u8,
+    o: &mut List(u8),
+) Abort!void {
+    let first: usize = 0
+    let left = chosen.len -% first
+    if left == 0 { return Ok() }
+    render.add(o, "note: stopped after a failure; ")?
+    put_count(o, left)?
+    render.add(o, if left == 1 { " package" } else { " packages" })?
+    render.add(o, " not ")?
+    render.add(o, if cmd == "check" { "checked" } else { "built" })?
+    render.add(o, " (")?
+    var k = first
+    while k < chosen.len and k < first +% SHOWN_NAMES {
+        if k > first { render.add(o, ", ")? }
+        if ws.members.get(*(chosen.get(k) ?? break)) is Some(m) {
+            render.add(o, pre.get_text(m.name))?
+        }
+        k +%= 1
+    }
+    if left > SHOWN_NAMES {
+        render.add(o, ", and ")?
+        put_count(o, left -% SHOWN_NAMES)?
+        render.add(o, " more")?
+    }
+    render.add(o, ")\n  = help: `--keep-going` finishes the rest\n")
+}
+
+// Starts every chosen member's command (`charmi test|build|check -p NAME`, from this directory, so the paths in
+// its output are the ones a serial run prints) in its own process, `--jobs` at a time (testjobs); false when
+// that cannot be done, and the members then run one after the other.
+pub fn run_member_jobs(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    jobs: u32,
+    pre: &Diagnostics,
+    ws: &workspace.Workspace,
+    chosen: []usize,
+    tmp: &mut List(u8),
+) Abort!bool {
+    if not link.make_temp_dir(env, "charmc-jobs-", tmp) { return Ok(false) }
+    defer var names = List([]u8).init(env.allocator())
+    for c in chosen {
+        let m = *ws.members.get(c)?
+        names.push(pre.get_text(m.name))?
+    }
+    defer var words = List(u8).init(env.allocator())
+    testjobs.child_flags(argv, &mut words)?
+    if a.shuffle {
+        // One seed for every member, so the printed one repeats the whole run.
+        let seed = shuffle_seed(env, a) ?? 1
+        render.add(&mut words, "--seed")?
+        words.push(0)?
+        put_count(&mut words, seed as usize)?
+        words.push(0)?
+    }
+    // `test` reports every member (D-2181): only `build` and `check` stop scheduling at a failure.
+    let keep_going = a.keep_going or runs_tests(a)
+    if testjobs.run(env, &words, &names, jobs, keep_going, &tmp)? {
+        return Ok(true)
+    }
+    remove_member_jobs(env, tmp, chosen.len)
+    tmp.clear()
+    Ok(false)
+}
+
+// Prints member `i`'s captured output and returns its exit status.
+pub fn print_member_job(env: &Env, tmp: []u8, i: usize, out: &mut Out) Abort!u8 {
+    defer var p = List(u8).init(env.allocator())
+    testjobs.member_file(tmp, i, ".out", &mut p)?
+    _ = env.fs().read_into(&p, &mut out.stdout)
+    testjobs.member_file(tmp, i, ".err", &mut p)?
+    _ = env.fs().read_into(&p, &mut out.stderr)
+    Ok(testjobs.status_of(env, tmp, i))
+}
+
+// Removes the captures in `tmp` and the directory (nothing when no directory was made).
+pub fn remove_member_jobs(env: &Env, tmp: &List(u8), members: usize) void {
+    if tmp.len() == 0 { return }
+    defer var p = List(u8).init(env.allocator())
+    for i in 0..members {
+        let exts: [_][]u8 = [".out", ".err", ".st"]
+        for ext in &exts {
+            if testjobs.member_file(&tmp, i, ext, &mut p).is_ok() {
+                _ = env.fs().remove_file(&p)
+            }
+        }
+    }
+    p.clear()
+    if p.extend_from_slice(&tmp).is_ok() and p.extend_from_slice("/names").is_ok() {
+        _ = env.fs().remove_file(&p)
+    }
+    _ = env.fs().remove_dir(&tmp)
+}
+
+pub fn contains_index(xs: []usize, k: usize) bool {
+    for x in xs { if x == k { return true } }
+    false
+}
+
+pub fn put_count(o: &mut List(u8), n: usize) Abort!void {
+    defer var digits = List(u8).init(o.alloc)
+    var v = n
+    loop {
+        digits.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var k = digits.len()
+    while k > 0 {
+        k -%= 1
+        o.push(*(digits.get(k) ?? break))?
+    }
+    Ok()
+}
+
+// One package: `test` of the package in `dir`, or `build` / `run` / `check`
+// of its entry module.
+pub fn one_member(
+    env: &Env,
+    argv: &List([]u8),
+    a: &CliArgs,
+    short: bool,
+    dir: []u8,
+    ws_root: ?[]u8,
+    in_workspace: bool,
+    ds: &mut Diagnostics,
+    out: &mut Out,
+) Abort!u8 {
+    // `check` of a library member of a workspace has no entry module: it checks the modules as `test --no-run`
+    // does (D-2751).  A lone package without one keeps N0201 (D-107): a missing `src/main.charmi` is more likely
+    // than a library there.
+    let library_member = in_workspace and is(a, "check") and not workspace.is_program(env, dir)?
+    if runs_tests(a) or library_member {
+        return cmd_test(env, argv, a, short, if dir == "." { None } else { Some(dir) }, ds, out)
+    }
+    run_package(env, argv, a, short, dir, ws_root, ds, out)
+}

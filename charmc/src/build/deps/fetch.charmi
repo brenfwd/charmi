@@ -1,0 +1,863 @@
+import build.buildcache
+import build.cheaders
+import build.deps.chmod
+import build.deps.dep_graph.Resolver
+import build.deps.dep_graph.fail
+import build.deps.lockfile.kind_is
+import build.deps.trees.remove_tree
+import build.inputs
+import build.mvs
+import build.project
+import build.project.RefKind
+import build.project.root_search
+import build.workspace
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+// fetch: the package cache and git: mirrors, fetch, ref resolution.
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.io.IoError
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.process.pump
+import std.process.pump.Watch
+import std.str
+import support.pyfmt
+import support.sys
+import support.toml
+
+pub fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+pub fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+pub fn sub(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+pub fn join(out: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    if mem.starts_with(b, "/") or a.len == 0 { return put(out, b) }
+    put(out, a)?
+    if not mem.ends_with(a, "/") { put(out, "/")? }
+    put(out, b)
+}
+
+pub fn dirname(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and byte(p, k -% 1) != b'/' { k -%= 1 }
+    var e = k
+    while e > 1 and byte(p, e -% 1) == b'/' { e -%= 1 }
+    sub(p, 0, e)
+}
+
+pub fn basename(p: []u8) []u8 {
+    var k = p.len
+    while k > 0 and byte(p, k -% 1) != b'/' { k -%= 1 }
+    sub(p, k, p.len)
+}
+
+pub fn chmod_path(path: []u8, mode: u32) bool {
+    var c: [4097]u8 = [0u8] ** 4097
+    if path.len > 4096 { return false }
+    var i: usize = 0
+    while i < path.len and i < 4096 {
+        c[i] = byte(path, i)
+        i +%= 1
+    }
+    let v: []u8 = &c
+    // SAFETY: `c` is NUL-terminated.
+    unsafe { chmod(v.ptr, mode) } == 0
+}
+
+pub fn is_file(env: &Env, ds: &mut Diagnostics, p: []u8) bool { inputs.isfile(env, ds, p) }
+
+pub fn is_dir(env: &Env, ds: &mut Diagnostics, p: []u8) bool { inputs.isdir(env, ds, p) }
+
+pub fn realpath_into(ds: &mut Diagnostics, p: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if not inputs.realpath(ds, if p.len == 0 { "." } else { p }, out) {
+        out.clear()
+        put(out, p)?
+    }
+    Ok()
+}
+
+pub fn real_of(ds: &mut Diagnostics, t: Text) Abort!Text {
+    defer var b = List(u8).init(ds.alloc())
+    put(&mut b, ds.get_text(t))?
+    real_text(ds, &b)
+}
+
+pub fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
+    defer var o = List(u8).init(ds.alloc())
+    realpath_into(ds, p, &mut o)?
+    ds.text(&o)
+}
+
+/// What a git operation gave.
+pub const Git = enum { Ok, Fail, Cache, Refused }
+
+/// What `fetch` does with `charmi.lock`: write it, only check that it is up to date (`--locked`, K0202 when not), or
+/// leave it alone (`charmi update --dry-run`, D-2174).
+pub const LockMode = enum { Write, Check, Skip }
+
+pub fn is_ok(g: Git) bool { match g { Git.Ok => true, _ => false } }
+
+pub fn wget(xs: &List([]u8), i: usize) []u8 {
+    match xs.get(i) {
+        Some(x) => *x,
+        None => "",
+    }
+}
+
+/// `--package-cache DIR`, else `$XDG_CACHE_HOME/charmi/pkg` (buildcache.root_dir).
+pub fn package_cache_dir(env: &Env, explicit: []u8, out: &mut List(u8)) Abort!void {
+    if explicit.len != 0 {
+        if not mem.starts_with(explicit, "/") {
+            defer var cwd = out.new_like()
+            let _ = inputs.realpath_now(".", &mut cwd)
+            defer var j = out.new_like()
+            join(&mut j, &cwd, explicit)?
+            root_search.normpath(&j, out)?
+            return Ok()
+        }
+        return root_search.normpath(explicit, out)
+    }
+    buildcache.root_dir(env, out)?
+    put(out, "/pkg")
+}
+
+/// The environment git runs in, as `KEY=VALUE\0` words.
+pub fn git_env(env: &Env, out: &mut List(u8)) Abort!void {
+    var vs = env.vars()
+    loop {
+        let (k, v) = vs.next() ?? break
+        if mem.starts_with(k, "GIT_") { continue }
+        put(out, k)?
+        put(out, "=")?
+        put(out, v)?
+        put(out, "\x00")?
+    }
+    put(out, "GIT_CONFIG_NOSYSTEM=1\x00GIT_CONFIG_GLOBAL=/dev/null\x00GIT_TERMINAL_PROMPT=0\x00")?
+    // git older than 2.32 ignores GIT_CONFIG_GLOBAL: the XDG file is dropped too.
+    put(out, "XDG_CONFIG_HOME=/dev/null\x00")?
+    // ssh never asks on the terminal (a prompt would hang a build), and a dead host fails in seconds.
+    put(out, "GIT_SSH_COMMAND=")?
+    put(out, GIT_SSH)?
+    put(out, "\x00")?
+    put(out, "GIT_ALLOW_PROTOCOL=file:git:http:https:ssh\x00LC_ALL=C\x00")
+}
+
+pub const GIT_SSH: []u8 =
+    "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
+/// What one git run may print: more is a failure (a hostile repository cannot fill the memory).
+pub const GIT_OUT_MAX: usize = 67108864
+
+pub fn words(buf: []u8, out: &mut List([]u8)) Abort!void {
+    for w in str.split_terminator(buf, 0) { out.push(w)? }
+    Ok()
+}
+
+/// `s` appended to `out` without the password of a URL in it (D-2171).
+pub fn put_url(out: &mut List(u8), s: []u8) Abort!void { Ok(mvs.redact_url(s, out)?) }
+
+/// A URL (or a git message) into the diagnostic being built, without its password.
+pub fn push_url_bytes(ds: &mut Diagnostics, s: []u8) Abort!void {
+    defer var t = List(u8).init(ds.alloc())
+    put_url(&mut t, s)?
+    ds.push(&t)
+}
+
+pub fn push_url(ds: &mut Diagnostics, url: Text) Abort!void {
+    defer var t = List(u8).init(ds.alloc())
+    put_url(&mut t, ds.get_text(url))?
+    ds.push(&t)
+}
+
+/// May a dependency's manifest (not the user's own) name the repository `url`?  Public hosts: yes.  A private one
+/// (D-2172: `file:`, localhost, a private address, an intranet name) only when `r.allow_hosts` lists it.
+pub fn host_allowed(ds: &Diagnostics, r: &Resolver, url: Text) Abort!bool {
+    defer var host = List(u8).init(ds.alloc())
+    mvs.host_of(ds.get_text(url), &mut host)?
+    if not mvs.is_private_host(&host) { return Ok(true) }
+    Ok(mvs.host_allowed(ds.get_text(r.allow_hosts), &host))
+}
+
+/// K0105: the repository `url`, required by `by` (a chain) in a manifest that is not the user's, is on this machine
+/// or a private network and the user did not allow that host.
+pub fn refuse_host(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: Text,
+    by: Text,
+    span: ?Span,
+) Abort!void {
+    defer var host = List(u8).init(ds.alloc())
+    mvs.host_of(ds.get_text(url), &mut host)?
+    defer var h = List(u8).init(ds.alloc())
+    put(&mut h, &host)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(by)?
+    ds.push("` asks for `")?
+    push_url(ds, url)?
+    ds.push("`, a repository on this machine or a private network (`")?
+    ds.push(&h)?
+    ds.push("`), and you did not allow that host")?
+    let t = ds.since(m)
+    defer var help = List(u8).init(ds.alloc())
+    put(
+        &mut help,
+        "a dependency's manifest must not send charmi to your own machine or network by itself: if you trust it, run `charmi fetch --allow-host ",
+    )?
+    put(&mut help, &h)?
+    put(&mut help, "` (or set `CHARMI_ALLOW_HOSTS=")?
+    put(&mut help, &h)?
+    put(
+        &mut help,
+        "`); `--allow-host` and the variable take several hosts, `file` stands for `file:` URLs",
+    )?
+    fail(r, ds, "K0105", t, span, "private host", &[], &help)
+}
+
+/// A git call that runs longer than this many seconds is killed (a hang-stopper for a dead network or a stuck
+/// credential helper, never a deadline a healthy fetch meets): `CHARMI_GIT_TIMEOUT=SECS`, 0 for none.
+pub const GIT_TIMEOUT_DEFAULT: u64 = 900
+
+pub fn git_timeout(env: &Env) u64 {
+    parse_secs(env.vars().get("CHARMI_GIT_TIMEOUT") ?? "") ?? GIT_TIMEOUT_DEFAULT
+}
+
+/// Whole seconds of 1 to 9 decimal digits.
+pub fn parse_secs(t: []u8) ?u64 {
+    let s = strip(t)
+    if s.len == 0 or s.len > 9 { return None }
+    var x: u64 = 0
+    for c in s {
+        if c < b'0' or c > b'9' { return None }
+        x = x *% 10 +% ((c -% 48) as u64)
+    }
+    Some(x)
+}
+
+pub fn put_decimal(out: &mut List(u8), x: u64) Abort!void {
+    pyfmt.fmt_i64(out, i64.try_from(x) ?? 0, 10, false, 0, false)
+}
+
+pub fn on_terminal() bool { sys.is_terminal(0) or sys.is_terminal(1) or sys.is_terminal(2) }
+
+/// The default size limit of one repository's mirror, in MiB (`CHARMI_FETCH_MAX=MIB`, 0 for none).
+pub const FETCH_MAX_DEFAULT_MIB: u64 = 500
+
+pub fn parse_workspace_fetch_limit(alloc: mem.Allocator, bytes: []u8) ?u64 {
+    defer var pool = diagnostics.Pool.init(alloc)
+    defer var doc = toml.Doc.init(alloc)
+    let root = match toml.loads(&mut doc, &mut pool, bytes) {
+        Ok(r) => r,
+        Err(_) => return None,
+    }
+    let ws = toml.lookup(&doc, &pool, root, "workspace") ?? return None
+    if not kind_is(doc.node(ws).kind, toml.Kind.Table) { return None }
+    let fl = toml.lookup(&doc, &pool, ws, "fetch-limit")
+        ?? (toml.lookup(&doc, &pool, ws, "fetch_limit") ?? return None)
+    let node = doc.node(fl)
+    if kind_is(node.kind, toml.Kind.Int) and not node.big and node.int >= 0 {
+        return Some(u64.try_from(node.int) ?? 0)
+    }
+    None
+}
+
+pub fn workspace_fetch_limit(env: &Env) ?u64 {
+    defer var cand = List(u8).init(env.allocator())
+    defer var steps = List(u8).init(env.allocator())
+    if put(&mut steps, ".").is_err() { return None }
+    for level in 0usize..16 {
+        cand.clear()
+        if level == 0 {
+            if put(&mut cand, "charmi.toml").is_err() { return None }
+        } else if put(&mut cand, &steps).is_err() or put(&mut cand, "/charmi.toml").is_err() {
+            return None
+        }
+        if env.fs().stat(&cand) is Ok(_) {
+            defer var buf = List(u8).init(env.allocator())
+            if env.fs().read_into(&cand, &mut buf) is Ok(_) {
+                if parse_workspace_fetch_limit(env.allocator(), &buf) is Some(limit) {
+                    return Some(limit)
+                }
+            }
+        }
+        if put(&mut steps, "/..").is_err() { return None }
+    }
+    None
+}
+
+/// `CHARMI_FETCH_MAX` in bytes (D-2260) or `[workspace] fetch-limit` in charmi.toml (D-2420).
+pub fn fetch_max(env: &Env) u64 {
+    let ev = env.vars().get("CHARMI_FETCH_MAX") ?? ""
+    if ev.len > 0 {
+        let mib = parse_secs(ev) ?? FETCH_MAX_DEFAULT_MIB
+        return mib *% 1048576
+    }
+    if workspace_fetch_limit(env) is Some(mib) {
+        return mib *% 1048576
+    }
+    FETCH_MAX_DEFAULT_MIB *% 1048576
+}
+
+/// The bytes of the regular files directly in `dir`.
+pub fn files_bytes(env: &Env, dir: []u8) u64 {
+    defer var names = List(u8).init(env.allocator())
+    var total: u64 = 0
+    if not inputs.names_now(env, dir, &mut names) { return 0 }
+    for word in cheaders.words(&names) {
+        defer var p = List(u8).init(env.allocator())
+        if join(&mut p, dir, word).is_ok() {
+            if env.fs().stat(&p) is Ok(m) { total +%= m.size() }
+        }
+    }
+    total
+}
+
+/// The bytes of the loose objects (`objects/ab/...`) and the packs in the bare repository `mirror`.
+pub fn objects_bytes(env: &Env, mirror: []u8) u64 {
+    defer var objects = List(u8).init(env.allocator())
+    if join(&mut objects, mirror, "objects").is_err() { return 0 }
+    defer var pack = List(u8).init(env.allocator())
+    if join(&mut pack, objects.as_slice(), "pack").is_err() { return 0 }
+    var total = files_bytes(env, &pack)
+    total +%= files_bytes(env, &objects)
+    defer var names = List(u8).init(env.allocator())
+    if not inputs.names_now(env, &objects, &mut names) { return total }
+    for n in cheaders.words(&names) {
+        if n.len != 2 { continue }
+        defer var sub_dir = List(u8).init(env.allocator())
+        if join(&mut sub_dir, &objects, n).is_ok() {
+            total +%= files_bytes(env, &sub_dir)
+        }
+    }
+    total
+}
+
+/// Runs `git ARGS` (NUL words) in `cwd` (empty: here); its standard output
+/// into `out`, or Git.Fail with the command's error text in `why`.
+pub fn run_git(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8), why: &mut List(u8)) Abort!Git {
+    run_git_with(env, "", args, cwd, pump.NO_WATCH, out, why)
+}
+
+/// Runs `git ARGS` on the bare repository `mirror` of the package cache: `--git-dir` names it, so a mirror that is
+/// not a repository fails instead of git finding a repository above it.
+pub fn run_git_in_mirror(
+    env: &Env,
+    args: []u8,
+    mirror: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    defer var pre = out.new_like()
+    put(&mut pre, "--git-dir\x00")?
+    put(&mut pre, mirror)?
+    put(&mut pre, "\x00")?
+    run_git_with(env, &pre, args, "", pump.NO_WATCH, out, why)
+}
+
+/// `run_git_in_mirror` for a fetch: the call is stopped, and fails, when the mirror's objects pass the size limit
+/// (D-2260).  The limit is checked while git runs (the pack directory) and once more when it has finished (the
+/// loose objects a small fetch unpacks into).
+pub fn fetch_in_mirror(
+    env: &Env,
+    args: []u8,
+    mirror: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    defer var pre = out.new_like()
+    put(&mut pre, "--git-dir\x00")?
+    put(&mut pre, mirror)?
+    put(&mut pre, "\x00")?
+    let cap = fetch_max(env)
+    defer var packs = out.new_like()
+    join(&mut packs, mirror, "objects/pack")?
+    let watch = Watch { dir: packs.as_slice(), cap: cap }
+    var g = run_git_with(env, &pre, args, "", watch, out, why)?
+    if is_ok(g) and cap != 0 and objects_bytes(env, mirror) > cap {
+        put_too_large(why, cap)?
+        g = Git.Fail
+    }
+    if not is_ok(g) { drop_incoming(env, mirror) }
+    Ok(g)
+}
+
+pub fn put_too_large(why: &mut List(u8), cap: u64) Abort!void {
+    put(why, "the repository is larger than ")?
+    put_decimal(why, cap / 1048576)?
+    put(
+        why,
+        " MiB and was not fetched (`CHARMI_FETCH_MAX=MIB` or `[workspace] fetch-limit` changes the limit, 0 removes it)",
+    )
+}
+
+/// Removes the unfinished packs (`tmp_pack_*`) a stopped fetch left in `mirror`.
+pub fn drop_incoming(env: &Env, mirror: []u8) void {
+    defer var pack = List(u8).init(env.allocator())
+    if join(&mut pack, mirror, "objects/pack").is_err() { return }
+    defer var names = List(u8).init(env.allocator())
+    if not inputs.names_now(env, &pack, &mut names) { return }
+    for n in cheaders.words(&names) {
+        if not mem.starts_with(n, "tmp_pack_") { continue }
+        defer var p = List(u8).init(env.allocator())
+        if join(&mut p, &pack, n).is_ok() { let _ = env.fs().remove_file(&p) }
+    }
+}
+
+pub fn run_git_with(
+    env: &Env,
+    pre: []u8,
+    args: []u8,
+    cwd: []u8,
+    watch: Watch,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    defer var cmdb = out.new_like()
+    // Options before the command: the objects of a repository are checked on fetch (a malformed one is refused),
+    // and a stalled http transfer ends after a minute.
+    put(&mut cmdb, "git\x00-c\x00gc.auto=0\x00-c\x00core.autocrlf=false\x00")?
+    put(
+        &mut cmdb,
+        "-c\x00transfer.fsckObjects=true\x00-c\x00http.lowSpeedLimit=1000\x00-c\x00http.lowSpeedTime=60\x00",
+    )?
+    put(&mut cmdb, pre)?
+    put(&mut cmdb, args)?
+    defer var envb = out.new_like()
+    git_env(env, &mut envb)?
+    defer var argv = List([]u8).init(out.alloc)
+    words(&cmdb, &mut argv)?
+    defer var envv = List([]u8).init(out.alloc)
+    words(&envb, &mut envv)?
+    var c = Command.new(&argv)
+    c.env = Some(envv.as_slice())
+    if cwd.len != 0 { c.cwd = Some(cwd) }
+    c.stdin = Stdio.Null
+    c.stdout = Stdio.Pipe
+    c.stderr = Stdio.Pipe
+    // Away from a terminal git leads its own group, so that a stopped call takes the helpers it started (ssh,
+    // git-remote-https) with it.  On a terminal it stays in charmi's group: Ctrl-C then reaches git and its helpers
+    // too (a git in its own group would outlive an interrupted charmi); a timeout there ends git itself (D-2176).
+    c.new_group = not on_terminal()
+    defer var err = out.new_like()
+    let first = sub(args, 0, mem.index_of(args, 0) ?? args.len)
+    var result = Git.Ok
+    var too_big = false
+    var timed_out = false
+    var too_large = false
+    let limit = git_timeout(env)
+    match env.spawner().spawn(env.allocator(), &c) {
+        Ok(ch) => {
+            var child = ch
+            let po = child.take_stdout()
+            let pe = child.take_stderr()
+            match (po, pe) {
+                (Some(o), Some(e)) => {
+                    let p = pump.pump(
+                        env,
+                        &mut child,
+                        c.new_group,
+                        o,
+                        e,
+                        limit,
+                        GIT_OUT_MAX,
+                        watch,
+                        out,
+                        &mut err,
+                    )
+                    too_big = p.too_big
+                    timed_out = p.timed_out
+                    too_large = p.too_large
+                },
+                (Some(o), None) => { let _ = o.close() },
+                (None, Some(e)) => { let _ = e.close() },
+                (None, None) => {},
+            }
+            let good = match child.wait() {
+                Ok(ExitStatus.Exited(n)) => n == 0,
+                _ => false,
+            }
+            if timed_out {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` did not finish in ")?
+                put_decimal(why, limit)?
+                put(
+                    why,
+                    " s and was stopped (`CHARMI_GIT_TIMEOUT=SECS` changes the limit, 0 removes it)",
+                )?
+                result = Git.Fail
+            } else if too_large {
+                put_too_large(why, watch.cap)?
+                result = Git.Fail
+            } else if too_big {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` printed more than 64 MiB (refused)")?
+                result = Git.Fail
+            } else if not good {
+                put(why, "`git ")?
+                put(why, first)?
+                put(why, "` failed: ")?
+                // The last six non-empty lines, stripped, joined with " / ".
+                let text = err.as_slice()
+                errdefer var lines = List([]u8).init(out.alloc)
+                var i: usize = 0
+                while i <= text.len {
+                    var j = i
+                    while j < text.len and byte(text, j) != 10 { j +%= 1 }
+                    lines.push(sub(text, i, j))?
+                    i = j +% 1
+                }
+                // `.strip()` of the whole text drops leading/trailing blank lines.
+                var lo: usize = 0
+                var hi = lines.len()
+                while lo < hi and strip(wget(&lines, lo)).len == 0 { lo +%= 1 }
+                while hi > lo and strip(wget(&lines, hi -% 1)).len == 0 { hi -%= 1 }
+                if hi -% lo > 6 { lo = hi -% 6 }
+                var firstw = true
+                var k = lo
+                while k < hi {
+                    let l = strip(wget(&lines, k))
+                    k +%= 1
+                    if l.len == 0 { continue }
+                    if not firstw { put(why, " / ")? }
+                    firstw = false
+                    put_url(why, l)?
+                }
+                lines.deinit()
+                result = Git.Fail
+            }
+        },
+        Err(_) => {
+            put(why, "`git` was not found on PATH")?
+            result = Git.Fail
+        },
+    }
+    Ok(result)
+}
+
+pub fn strip(s: []u8) []u8 { str.trim(s) }
+
+pub fn url_id(url: []u8, out: &mut List(u8)) Abort!void { Ok(pyfmt.sha256_hex(out, url, 16)?) }
+
+pub fn mirror_path(cache: []u8, url: []u8, out: &mut List(u8)) Abort!void {
+    join(out, cache, "git/db/")?
+    url_id(url, out)?
+    put(out, ".git")
+}
+
+pub fn src_path(cache: []u8, name: []u8, commit: []u8, out: &mut List(u8)) Abort!void {
+    join(out, cache, "git/src/")?
+    put(out, name)?
+    put(out, "-")?
+    put(out, sub(commit, 0, if commit.len < 12 { commit.len } else { 12 }))
+}
+
+// `<mirror>.lock`, opened (created) and locked: concurrent runs take turns
+// at a mirror's `git init` and fetch (charmi0's MirrorLock, D-1043).  The
+// lock goes with the file's `close`.
+pub fn lock_mirror(env: &Env, mirror: []u8, cache: []u8, why: &mut List(u8)) Abort!?fs.File {
+    errdefer var lp = why.new_like()
+    put(&mut lp, mirror)?
+    put(&mut lp, ".lock")?
+    var o = fs.OpenOptions.new()
+    o.read = true
+    o.write = true
+    o.create = true
+    o.mode = 420
+    let r: IoError!fs.File = match fs.File.open_with(env.fs(), &lp, o) {
+        Ok(f) => match f.lock() {
+            Ok(_) => Ok(f),
+            Err(e) => {
+                let _ = f.close()
+                Err(e)
+            },
+        },
+        Err(e) => Err(e),
+    }
+    lp.deinit()
+    match r {
+        Ok(f) => Ok(Some(f)),
+        Err(e) => {
+            put(why, "cannot lock the package cache `")?
+            put(why, cache)?
+            put(why, "`: ")?
+            match e.errno() {
+                Some(n) => inputs.errno_name(n, why)?,
+                None => put(why, "I/O error")?,
+            }
+            Ok(None)
+        },
+    }
+}
+
+pub fn makedirs(env: &Env, p: []u8) bool {
+    if p.len == 0 or inputs.isdir_now(env, p) { return true }
+    var i: usize = 1
+    while i <= p.len {
+        if i == p.len or byte(p, i) == b'/' {
+            let d = sub(p, 0, i)
+            if not inputs.isdir_now(env, d) { let _ = env.fs().create_dir(d) }
+        }
+        i +%= 1
+    }
+    inputs.isdir_now(env, p)
+}
+
+/// Creates (if needed) and fetches the bare mirror of `url` into `mirror`.
+pub fn rewrite_git_protocol(env: &Env, url: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    let proto = env.vars().get("CHARMI_GIT_PROTOCOL") ?? ""
+    if proto.len > 0 and mem.starts_with(url, "https://") {
+        let rest = sub(url, 8, url.len)
+        if proto == "ssh" {
+            if mem.index_of(rest, 47) is Some(slash) {
+                put(out, "git@")?
+                put(out, sub(rest, 0, slash))?
+                put(out, ":")?
+                put(out, sub(rest, slash +% 1, rest.len))?
+                return Ok()
+            }
+        } else if proto == "git" {
+            put(out, "git://")?
+            put(out, rest)?
+            return Ok()
+        } else if proto == "http" {
+            put(out, "http://")?
+            put(out, rest)?
+            return Ok()
+        }
+    }
+    put(out, url)
+}
+
+pub fn update_mirror(
+    env: &Env,
+    cache: []u8,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(cache, url, mirror)?
+    if not makedirs(env, dirname(&mirror)) {
+        put(why, "cannot create the package cache `")?
+        put(why, cache)?
+        put(why, "`: Permission denied")?
+        return Ok(Git.Cache)
+    }
+    errdefer let lock = lock_mirror(env, &mirror, cache, why)? ?? return Ok(Git.Cache)
+    errdefer var head = mirror.new_like()
+    join(&mut head, &mirror, "HEAD")?
+    var created = false
+    errdefer var out = mirror.new_like()
+    errdefer var args = mirror.new_like()
+    var g = Git.Ok
+    if not inputs.isfile_now(env, &head) {
+        created = true
+        put(&mut args, "init\x00--bare\x00--quiet\x00")?
+        put(&mut args, &mirror)?
+        put(&mut args, "\x00")?
+        g = run_git(env, &args, "", &mut out, why)?
+    }
+    if is_ok(g) {
+        defer var fetch_url = mirror.new_like()
+        rewrite_git_protocol(env, url, &mut fetch_url)?
+        args.clear()
+        put(&mut args, "fetch\x00--quiet\x00--force\x00--prune\x00--no-tags\x00--\x00")?
+        put(&mut args, &fetch_url)?
+        put(&mut args, "\x00+refs/heads/*:refs/heads/*\x00+refs/tags/*:refs/tags/*\x00")?
+        g = fetch_in_mirror(env, &args, &mirror, &mut out, why)?
+        if not is_ok(g) and created { remove_tree(env, &mirror)? }
+    }
+    args.deinit()
+    out.deinit()
+    head.deinit()
+    let _ = lock.close()
+    Ok(g)
+}
+
+pub fn existing_mirror(
+    env: &Env,
+    cache: []u8,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(cache, url, mirror)?
+    errdefer var head = mirror.new_like()
+    join(&mut head, &mirror, "HEAD")?
+    let ok = inputs.isfile_now(env, &head)
+    head.deinit()
+    if not ok {
+        put(why, "`")?
+        put_url(why, url)?
+        put(why, "` has no mirror in the package cache `")?
+        put(why, cache)?
+        put(why, "`")?
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}
+
+pub fn git1(env: &Env, args: []u8, cwd: []u8, out: &mut List(u8)) Abort!bool {
+    defer var why = out.new_like()
+    let g = run_git_in_mirror(env, args, cwd, out, &mut why)?
+    Ok(is_ok(g))
+}
+
+pub fn has_commit(env: &Env, mirror: []u8, commit: []u8) Abort!bool {
+    defer var a = List(u8).init(env.allocator())
+    defer var o = List(u8).init(env.allocator())
+    put(&mut a, "cat-file\x00-e\x00")?
+    put(&mut a, commit)?
+    put(&mut a, "^{commit}\x00")?
+    let ok = git1(env, &a, mirror, &mut o)?
+    Ok(ok)
+}
+
+pub fn lower(s: []u8, out: &mut List(u8)) Abort!void {
+    for b in s { out.push(if b >= b'A' and b <= b'Z' { b +% 32 } else { b })? }
+    Ok()
+}
+
+/// The one commit whose hash starts with `rev` into `commit`, or why.
+pub fn commit_with_prefix(
+    env: &Env,
+    mirror: []u8,
+    rev: []u8,
+    commit: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    errdefer var prefix = commit.new_like()
+    lower(rev, &mut prefix)?
+    errdefer var a = commit.new_like()
+    put(&mut a, "rev-parse\x00--disambiguate=")?
+    put(&mut a, &prefix)?
+    put(&mut a, "\x00")?
+    errdefer var out = commit.new_like()
+    if not git1(env, &a, mirror, &mut out)? { out.clear() }
+    var found: u32 = 0
+    errdefer var o2 = commit.new_like()
+    for line in str.split(&out, b'\n') {
+        let cand = str.trim(line)
+        if cand.len != 40 or not mem.starts_with(cand, prefix.as_slice()) { continue }
+        a.clear()
+        put(&mut a, "cat-file\x00-t\x00")?
+        put(&mut a, cand)?
+        put(&mut a, "\x00")?
+        o2.clear()
+        if not git1(env, &a, mirror, &mut o2)? { continue }
+        if strip(&o2) == "commit" {
+            found +%= 1
+            if found == 1 { put(commit, cand)? }
+        }
+    }
+    o2.deinit()
+    out.deinit()
+    a.deinit()
+    prefix.deinit()
+    if found == 0 {
+        put(why, "the rev `")?
+        put(why, rev)?
+        put(why, "` does not name a commit in the repository")?
+        commit.clear()
+        return Ok(Git.Fail)
+    }
+    if found > 1 {
+        put(why, "the rev `")?
+        put(why, rev)?
+        put(why, "` is ambiguous: ")?
+        pyfmt.fmt_i64(why, found as i64, 10, false, 0, false)?
+        put(why, " commits start with it (write more digits)")?
+        commit.clear()
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}
+
+pub fn kind_name(k: RefKind) []u8 {
+    match k {
+        RefKind.Rev => "rev",
+        RefKind.Tag => "tag",
+        RefKind.Branch => "branch",
+        RefKind.NoRef => "",
+    }
+}
+
+pub fn is_rev(k: RefKind) bool { match k { RefKind.Rev => true, _ => false } }
+
+pub fn no_commit(why: &mut List(u8), kind: RefKind, value: []u8) Abort!Git {
+    put(why, "the ")?
+    put(why, kind_name(kind))?
+    put(why, " `")?
+    put(why, value)?
+    put(why, "` does not name a commit in the repository")?
+    Ok(Git.Fail)
+}
+
+/// The full commit hash of `kind` `value` in `mirror` into `commit`.
+pub fn resolve_ref(
+    env: &Env,
+    mirror: []u8,
+    kind: RefKind,
+    value: []u8,
+    commit: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    commit.clear()
+    defer var a = commit.new_like()
+    defer var o = commit.new_like()
+    if is_rev(kind) {
+        let g = commit_with_prefix(env, mirror, value, commit, why)?
+        if not is_ok(g) {
+            return Ok(g)
+        }
+    } else {
+        put(&mut a, "rev-parse\x00--verify\x00--quiet\x00")?
+        put(&mut a, match kind { RefKind.Tag => "refs/tags/", _ => "refs/heads/" })?
+        put(&mut a, value)?
+        put(&mut a, "^{commit}\x00")?
+        if not git1(env, &a, mirror, &mut o)? {
+            return no_commit(why, kind, value)
+        }
+        put(commit, strip(&o))?
+    }
+    if commit.len() != 40 {
+        return no_commit(why, kind, value)
+    }
+    if is_rev(kind) {
+        a.clear()
+        o.clear()
+        put(&mut a, "for-each-ref\x00--count=1\x00--format=%(refname)\x00--contains\x00")?
+        put(&mut a, &commit)?
+        put(&mut a, "\x00refs/heads\x00refs/tags\x00")?
+        let g = run_git_in_mirror(env, &a, mirror, &mut o, why)?
+        if not is_ok(g) {
+            return Ok(g)
+        }
+        if strip(&o).len == 0 {
+            put(why, "the commit `")?
+            put(why, value)?
+            put(why, "` is not reachable from any branch or tag of the repository")?
+            return Ok(Git.Fail)
+        }
+    }
+    Ok(Git.Ok)
+}

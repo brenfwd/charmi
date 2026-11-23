@@ -1,0 +1,870 @@
+import backend.staticlink.LINKER_SYMBOLS
+import backend.staticlink.MALLOC_MEMBER
+import backend.staticlink.SHF_ALLOC
+import backend.staticlink.SHT_REL
+import backend.staticlink.SHT_RELA
+import backend.staticlink.SHT_SYMTAB
+import backend.staticlink.STB_GLOBAL
+import backend.staticlink.STB_GNU_UNIQUE
+import backend.staticlink.STB_WEAK
+// elf: ELF and ar readers, archive checks, relocations and the static-PIE check.
+import backend.staticlink.Syms
+import backend.staticlink.add_joined
+import backend.staticlink.be
+import backend.staticlink.builtins_name
+import backend.staticlink.byte_at
+import backend.staticlink.dirs.is_file
+import backend.staticlink.dirs.why_q
+import backend.staticlink.dlen
+import backend.staticlink.find_nul
+import backend.staticlink.is_elf64le
+import backend.staticlink.link_flags
+import backend.staticlink.one_of
+import backend.staticlink.slice64
+import backend.staticlink.u16_at
+import backend.staticlink.u32_at
+import backend.staticlink.u64_at
+import build.cheaders
+import build.cheaders.add_word
+import build.cheaders.at
+import build.cheaders.path_join
+import build.cheaders.sub
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.mem.AllocError
+
+/// The defined and undefined global symbols of an ELF64 LE object's
+/// `.symtab` added to `defined` / `undefined` (weak undefined left out).
+pub fn elf_symbols(data: []u8, defined: &mut Syms, undefined: &mut Syms) AllocError!void {
+    if not is_elf64le(data) { return Ok() }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok() }
+    var i: u64 = 0
+    while i < shnum {
+        let base = shoff +% i *% shentsize
+        i +%= 1
+        if u32_at(data, base +% 4) != SHT_SYMTAB { continue }
+        let off = u64_at(data, base +% 24)
+        let size = u64_at(data, base +% 32)
+        let link = u32_at(data, base +% 40)
+        let entsize = u64_at(data, base +% 56)
+        if link >= shnum or entsize < 24 or off +% size > dlen(data) { return Ok() }
+        let sbase = shoff +% link *% shentsize
+        let stroff = u64_at(data, sbase +% 24)
+        let strsize = u64_at(data, sbase +% 32)
+        if stroff +% strsize > dlen(data) { return Ok() }
+        let count = size / entsize
+        var k: u64 = 1
+        while k < count {
+            let e = off +% k *% entsize
+            k +%= 1
+            let st_name = u32_at(data, e)
+            let info = byte_at(data, e +% 4)
+            let shndx = u16_at(data, e +% 6)
+            let bind = info >> 4
+            if (bind != STB_GLOBAL and bind != STB_WEAK and bind != STB_GNU_UNIQUE) or
+                st_name == 0 or
+                st_name >= strsize {
+                continue
+            }
+            let start = stroff +% st_name
+            let end = find_nul(data, start, stroff +% strsize) ?? continue
+            let name = slice64(data, start, end)
+            if shndx == 0 {
+                if bind != STB_WEAK { undefined.add(name)? }
+            } else {
+                defined.add(name)?
+            }
+        }
+        break
+    }
+    Ok()
+}
+
+/// A member of an `ar` archive: its name (in `ArMembers.names`) and its
+/// body's byte range in the archive.
+pub const Member = struct {
+    pub name_at: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// `ar_members`' result.
+pub const ArMembers = linear struct {
+    pub names: List(u8),
+    pub items: List(Member),
+
+    pub fn init() ArMembers {
+        // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept) (4 archive-reading callers)
+        ArMembers { names: List(u8).init(heap.page()), items: List(Member).init(heap.page()) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let ArMembers { names, items } = self
+        names.deinit()
+        items.deinit()
+    }
+
+    pub fn name(self: &Self, m: &Member) []u8 {
+        cheaders.word_at(self.names.as_slice(), m.name_at as usize)
+    }
+}
+
+pub fn trim_right(s: []u8, c: u8) []u8 {
+    var e = s.len
+    while e > 0 and at(s, e -% 1) == c { e -%= 1 }
+    sub(s, 0, e)
+}
+
+pub fn parse_uint(s: []u8) ?u64 {
+    let t = cheaders.strip(s)
+    if t.len == 0 { return None }
+    var v: u64 = 0
+    for b in t {
+        if b < b'0' or b > b'9' { return None }
+        v = v.checked_mul(10) ?? return None
+        v = v.checked_add((b -% 48) as u64) ?? return None
+    }
+    Some(v)
+}
+
+/// The members of a GNU/BSD `ar` archive, skipping the symbol table and the
+/// long-name table; none for anything else.
+pub fn ar_members(data: []u8, out: &mut ArMembers) AllocError!void {
+    if not mem.starts_with(data, "!<arch>\n") { return Ok() }
+    var pos: u64 = 8
+    var ln_start: u64 = 0
+    var ln_end: u64 = 0
+    while pos +% 60 <= dlen(data) {
+        let hdr = slice64(data, pos, pos +% 60)
+        let name = cheaders.strip(sub(hdr, 0, 16))
+        let size = parse_uint(sub(hdr, 48, 58)) ?? break
+        let body_start = pos +% 60
+        if body_start +% size > dlen(data) { break }
+        var bs = body_start
+        let be = body_start +% size
+        match name {
+            "/" | "/SYM64/" | "__.SYMDEF" | "__.SYMDEF SORTED" => {
+                // the symbol table
+            },
+            "//" => {
+                ln_start = body_start
+                ln_end = be
+            },
+            _ => {
+                let at_ = u32.try_from(cheaders.word_count(out.names.as_slice())) ?? 0
+                if mem.starts_with(name, "#1/") {
+                    // BSD: the name is the first bytes of the body
+                    let n = parse_uint(sub(name, 3, name.len)) ?? 0
+                    let nn = if n > size { size } else { n }
+                    add_word(
+                        &mut out.names,
+                        trim_right(slice64(data, body_start, body_start +% nn), 0),
+                    )?
+                    bs = body_start +% nn
+                } else if name.len > 1 and
+                    at(name, 0) == b'/' and
+                    (parse_uint(sub(name, 1, name.len))).is_some() {
+                    let off = ln_start +% (parse_uint(sub(name, 1, name.len)) ?? 0)
+                    var e = off
+                    while e < ln_end and byte_at(data, e) != 10 { e +%= 1 }
+                    add_word(&mut out.names, trim_right(slice64(data, off, e), 47))?
+                } else if mem.ends_with(name, "/") {
+                    add_word(&mut out.names, sub(name, 0, name.len -% 1))?
+                } else {
+                    add_word(&mut out.names, name)?
+                }
+                out.items.push(Member { name_at: at_, start: bs, end: be })?
+            },
+        }
+        pos = body_start +% size +% (size & 1)
+    }
+    Ok()
+}
+
+pub fn archive_symbols(data: []u8, defined: &mut Syms, undefined: &mut Syms) AllocError!void {
+    defer var ms = ArMembers.init()
+    ar_members(data, &mut ms)?
+    var has_bitcode = false
+    for m in ms.items.as_slice() {
+        let body = slice64(data, m.start, m.end)
+        if mem.starts_with(body, "\x7fELF") {
+            elf_symbols(body, defined, undefined)?
+        } else {
+            has_bitcode = true
+        }
+    }
+    // An LTO archive's members are bitcode, which has no ELF symbol table: its definitions are read from the
+    // archive's own index (its undefined symbols stay unknown).
+    if has_bitcode { armap_symbols(data, defined)? }
+    Ok()
+}
+
+/// The names the GNU symbol table of archive `data` lists (`/`, 32-bit
+/// big-endian count and offsets, or `/SYM64/`, 64-bit), added to `defined`.
+/// llvm-ar indexes a bitcode member's definitions there too.
+pub fn armap_symbols(data: []u8, defined: &mut Syms) AllocError!void {
+    if not mem.starts_with(data, "!<arch>\n") { return Ok() }
+    let body_start: u64 = 8 +% AR_HEADER_SIZE
+    if body_start > dlen(data) { return Ok() }
+    let hdr = slice64(data, 8, body_start)
+    let width: u64 = match cheaders.strip(sub(hdr, 0, 16)) {
+        "/" => 4,
+        "/SYM64/" => 8,
+        _ => return Ok(),
+    }
+    let size = parse_uint(sub(hdr, 48, 58)) ?? return Ok()
+    let end = body_start +% size
+    if end > dlen(data) or size < width { return Ok() }
+    let count = be(data, body_start, width)
+    if count > size / width { return Ok() }
+    var pos = body_start +% width +% count *% width
+    var n: u64 = 0
+    while n < count and pos < end {
+        let e = find_nul(data, pos, end) ?? break
+        defined.add(slice64(data, pos, e))?
+        pos = e +% 1
+        n +%= 1
+    }
+    Ok()
+}
+
+/// The size of an `ar` member header (name, date, ids, mode, size, magic).
+pub const AR_HEADER_SIZE: u64 = 60
+
+/// (defined, undefined) of an object or archive file (nothing when it
+/// cannot be read).
+pub fn file_symbols(
+    env: &Env,
+    path: []u8,
+    defined: &mut Syms,
+    undefined: &mut Syms,
+) AllocError!void {
+    defer var data = List(u8).init(env.allocator())
+    if env.fs().read_into(path, &mut data).is_ok() {
+        let d = data.as_slice()
+        if mem.starts_with(d, "!<arch>\n") {
+            archive_symbols(d, defined, undefined)?
+        } else {
+            elf_symbols(d, defined, undefined)?
+        }
+    }
+    Ok()
+}
+
+/// The symbols `path` (an archive) defines, added to `out` (not cached:
+/// D-1042).
+pub fn archive_index(env: &Env, path: []u8, out: &mut Syms) AllocError!void {
+    defer var und = Syms.init(env.allocator())
+    file_symbols(env, path, out, &mut und)?
+    Ok()
+}
+
+pub fn index_count(env: &Env, path: []u8) AllocError!usize {
+    defer var s = Syms.init(env.allocator())
+    archive_index(env, path, &mut s)?
+    let n = s.len()
+    Ok(n)
+}
+
+/// Why the archives of `libc_dir` cannot be read (nothing when they can).
+pub fn check_archives(env: &Env, libc_dir: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    defer var p = why.new_like()
+    defer var b = why.new_like()
+    builtins_name(arch, &mut b)?
+    for k in 0..2 {
+        p.clear()
+        path_join(&mut p, libc_dir, "lib/")?
+        p.extend_from_slice(if k == 0 { "libc.a" } else { b.as_slice() })?
+        if index_count(env, p.as_slice())? == 0 {
+            why_q(why, p.as_slice(), "` is not an archive with symbols (damaged or truncated)", "")?
+            return Ok()
+        }
+    }
+    p.clear()
+    path_join(&mut p, libc_dir, "lib/libm.a")?
+    defer var data = why.new_like()
+    match env.fs().read_into(p.as_slice(), &mut data) {
+        Ok(_) => {
+            if not mem.starts_with(data.as_slice(), "!<arch>\n") {
+                why_q(why, p.as_slice(), "` is not an archive (damaged or truncated)", "")?
+            }
+        },
+        Err(_) => why_q(why, p.as_slice(), "` cannot be read", "")?,
+    }
+    Ok()
+}
+
+/// The object and archive files a static link takes besides the program's
+/// object and libc (NUL words into `files`).
+pub fn extra_inputs(
+    env: &Env,
+    link_args: []u8,
+    libs: []u8,
+    libc_dir: []u8,
+    files: &mut List(u8),
+) AllocError!void {
+    defer var dirs = files.new_like()
+    let na = cheaders.word_count(link_args)
+    var k: usize = 0
+    while k < na {
+        let a = cheaders.word_at(link_args, k)
+        k +%= 1
+        if mem.starts_with(a, "-L") and a.len > 2 {
+            add_word(&mut dirs, sub(a, 2, a.len))?
+        } else if not mem.starts_with(a, "-") and is_file(env, a) {
+            add_word(files, a)?
+        }
+    }
+    add_joined(&mut dirs, libc_dir, "lib")?
+    defer var names = files.new_like()
+    k = 0
+    while k < na {
+        let a = cheaders.word_at(link_args, k)
+        k +%= 1
+        if mem.starts_with(a, "-l") and a.len > 2 { add_word(&mut names, sub(a, 2, a.len))? }
+    }
+    defer var flags = files.new_like()
+    defer var refused = files.new_like()
+    link_flags(libs, &mut flags, &mut refused)?
+    k = 0
+    while k < cheaders.word_count(flags.as_slice()) {
+        let f = cheaders.word_at(flags.as_slice(), k)
+        add_word(&mut names, sub(f, 2, f.len))?
+        k +%= 1
+    }
+    defer var p = files.new_like()
+    k = 0
+    while k < cheaders.word_count(names.as_slice()) {
+        let n = cheaders.word_at(names.as_slice(), k)
+        k +%= 1
+        var j: usize = 0
+        while j < cheaders.word_count(dirs.as_slice()) {
+            p.clear()
+            path_join(&mut p, cheaders.word_at(dirs.as_slice(), j), "lib")?
+            p.extend_from_slice(n)?
+            p.extend_from_slice(".a")?
+            j +%= 1
+            if is_file(env, p.as_slice()) {
+                add_word(files, p.as_slice())?
+                break
+            }
+        }
+    }
+    Ok()
+}
+
+pub const REAL_PREFIX: []u8 = "__real_"
+
+/// True when `n` is `__real_NAME` and the link wraps NAME (`-Wl,--wrap=NAME`,
+/// D-337): the linker then resolves `__real_NAME` to NAME itself.
+pub fn is_wrapped_real(n: []u8, link_args: []u8) bool {
+    if not mem.starts_with(n, REAL_PREFIX) { return false }
+    let name = sub(n, REAL_PREFIX.len, n.len)
+    for a in cheaders.words(link_args) {
+        if mem.ends_with(a, name) and mem.ends_with(sub(a, 0, a.len -% name.len), "--wrap=") {
+            return true
+        }
+    }
+    false
+}
+
+/// The symbols the static link of `object_code` leaves undefined, sorted,
+/// as NUL words into `out`.
+pub fn missing_symbols(
+    env: &Env,
+    object_code: []u8,
+    libc_dir: []u8,
+    arch: []u8,
+    link_args: []u8,
+    libs: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    defer var defined = Syms.init(env.allocator())
+    defer var needs = Syms.init(env.allocator())
+    elf_symbols(object_code, &mut defined, &mut needs)?
+    defer var files = out.new_like()
+    extra_inputs(env, link_args, libs, libc_dir, &mut files)?
+    for k in 0..cheaders.word_count(files.as_slice()) {
+        file_symbols(env, cheaders.word_at(files.as_slice(), k), &mut defined, &mut needs)?
+    }
+    defer var avail = Syms.init(env.allocator())
+    defer var p = out.new_like()
+    defer var b = out.new_like()
+    builtins_name(arch, &mut b)?
+    for k in 0..3 {
+        p.clear()
+        path_join(&mut p, libc_dir, "lib/")?
+        p.extend_from_slice(
+            if k == 0 { "libc.a" } else if k == 1 { "libm.a" } else { b.as_slice() },
+        )?
+        archive_index(env, p.as_slice(), &mut avail)?
+    }
+    defined.finish()?
+    needs.finish()?
+    avail.finish()?
+    for k in 0..needs.len() {
+        let n = needs.get(k)
+        if defined.contains(n) or avail.contains(n) or one_of(n, &LINKER_SYMBOLS) { continue }
+        if is_wrapped_real(n, link_args) { continue }
+        add_word(out, n)?
+    }
+    Ok()
+}
+
+/// The weak symbols an ELF64 LE object defines, added to `out`.
+pub fn weak_definitions(data: []u8, out: &mut Syms) AllocError!void {
+    if not is_elf64le(data) { return Ok() }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok() }
+    var i: u64 = 0
+    while i < shnum {
+        let base = shoff +% i *% shentsize
+        i +%= 1
+        if u32_at(data, base +% 4) != SHT_SYMTAB { continue }
+        let off = u64_at(data, base +% 24)
+        let size = u64_at(data, base +% 32)
+        let link = u32_at(data, base +% 40)
+        let entsize = u64_at(data, base +% 56)
+        if link >= shnum or entsize < 24 or off +% size > dlen(data) { return Ok() }
+        let sbase = shoff +% link *% shentsize
+        let stroff = u64_at(data, sbase +% 24)
+        let strsize = u64_at(data, sbase +% 32)
+        if stroff +% strsize > dlen(data) { return Ok() }
+        for k in 1..size / entsize {
+            let e = off +% k *% entsize
+            let st_name = u32_at(data, e)
+            let shndx = u16_at(data, e +% 6)
+            if (byte_at(data, e +% 4) >> 4) != STB_WEAK or
+                shndx == 0 or
+                st_name == 0 or
+                st_name >= strsize {
+                continue
+            }
+            if find_nul(data, stroff +% st_name, stroff +% strsize) is Some(end) {
+                out.add(slice64(data, stroff +% st_name, end))?
+            }
+        }
+        break
+    }
+    Ok()
+}
+
+/// The weak C functions libc.a's MALLOC_MEMBER defines (no `_Z...`), added
+/// to `out` (not cached: D-1042).
+pub fn libc_malloc_family(env: &Env, libc_dir: []u8, out: &mut Syms) AllocError!void {
+    defer var p = List(u8).init(env.allocator())
+    path_join(&mut p, libc_dir, "lib/libc.a")?
+    defer var data = List(u8).init(env.allocator())
+    let _ = env.fs().read_into(p.as_slice(), &mut data)
+    defer var ms = ArMembers.init()
+    ar_members(data.as_slice(), &mut ms)?
+    defer var w = Syms.init(env.allocator())
+    for m in ms.items.as_slice() {
+        if ms.name(&m) == MALLOC_MEMBER {
+            weak_definitions(slice64(data.as_slice(), m.start, m.end), &mut w)?
+        }
+    }
+    for k in 0..w.len() {
+        let n = w.get(k)
+        if not mem.starts_with(n, "_Z") { out.add(n)? }
+    }
+    Ok()
+}
+
+/// The malloc-family functions Scudo's member defines that the program's
+/// object does not, sorted, as NUL words into `out`.
+pub fn c_malloc_missing(
+    env: &Env,
+    object_code: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    defer var defined = Syms.init(env.allocator())
+    defer var und = Syms.init(env.allocator())
+    elf_symbols(object_code, &mut defined, &mut und)?
+    defined.finish()?
+    defer var fam = Syms.init(env.allocator())
+    libc_malloc_family(env, libc_dir, &mut fam)?
+    fam.finish()?
+    for k in 0..fam.len() {
+        let n = fam.get(k)
+        if not defined.contains(n) { add_word(out, n)? }
+    }
+    Ok()
+}
+
+pub fn position_dependent(arch: []u8, t: u64) ?[]u8 {
+    if arch == "x86_64" {
+        return match t {
+            10 => Some("R_X86_64_32"),
+            11 => Some("R_X86_64_32S"),
+            12 => Some("R_X86_64_16"),
+            14 => Some("R_X86_64_8"),
+            _ => None,
+        }
+    }
+    if arch == "aarch64" {
+        return match t {
+            258 => Some("R_AARCH64_ABS32"),
+            259 => Some("R_AARCH64_ABS16"),
+            263 => Some("R_AARCH64_MOVW_UABS_G0"),
+            264 => Some("R_AARCH64_MOVW_UABS_G0_NC"),
+            265 => Some("R_AARCH64_MOVW_UABS_G1"),
+            266 => Some("R_AARCH64_MOVW_UABS_G1_NC"),
+            267 => Some("R_AARCH64_MOVW_UABS_G2"),
+            268 => Some("R_AARCH64_MOVW_UABS_G2_NC"),
+            269 => Some("R_AARCH64_MOVW_UABS_G3"),
+            270 => Some("R_AARCH64_MOVW_SABS_G0"),
+            _ => None,
+        }
+    }
+    None
+}
+
+pub fn relocation_names(arch: []u8, t: u64) ?[]u8 {
+    if arch == "x86_64" {
+        return match t {
+            0 => Some("R_X86_64_NONE"),
+            1 => Some("R_X86_64_64"),
+            5 => Some("R_X86_64_COPY"),
+            6 => Some("R_X86_64_GLOB_DAT"),
+            7 => Some("R_X86_64_JUMP_SLOT"),
+            8 => Some("R_X86_64_RELATIVE"),
+            16 => Some("R_X86_64_DTPMOD64"),
+            17 => Some("R_X86_64_DTPOFF64"),
+            18 => Some("R_X86_64_TPOFF64"),
+            37 => Some("R_X86_64_IRELATIVE"),
+            _ => None,
+        }
+    }
+    if arch == "aarch64" {
+        return match t {
+            0 => Some("R_AARCH64_NONE"),
+            257 => Some("R_AARCH64_ABS64"),
+            1024 => Some("R_AARCH64_COPY"),
+            1025 => Some("R_AARCH64_GLOB_DAT"),
+            1026 => Some("R_AARCH64_JUMP_SLOT"),
+            1027 => Some("R_AARCH64_RELATIVE"),
+            1028 => Some("R_AARCH64_TLS_DTPMOD64"),
+            1029 => Some("R_AARCH64_TLS_DTPREL64"),
+            1030 => Some("R_AARCH64_TLS_TPREL64"),
+            1031 => Some("R_AARCH64_TLSDESC"),
+            1032 => Some("R_AARCH64_IRELATIVE"),
+            _ => None,
+        }
+    }
+    None
+}
+
+pub fn relocation_name(arch: []u8, rtype: u64, out: &mut List(u8)) AllocError!void {
+    if relocation_names(arch, rtype) is Some(n) {
+        return out.extend_from_slice(n)
+    }
+    if position_dependent(arch, rtype) is Some(n) {
+        return out.extend_from_slice(n)
+    }
+    out.extend_from_slice("relocation type ")?
+    cheaders.push_u(out, rtype)
+}
+
+/// A section header: (name offset, type, flags, offset, size, info).
+pub const Section = struct {
+    pub name: u64,
+    pub typ: u64,
+    pub flags: u64,
+    pub off: u64,
+    pub size: u64,
+    pub info: u64,
+}
+
+/// The section headers of an ELF64 LE file into `out`; false if it is none.
+pub fn sections(data: []u8, out: &mut List(Section)) AllocError!bool {
+    if not is_elf64le(data) { return Ok(false) }
+    let shoff = u64_at(data, 40)
+    let shentsize = u16_at(data, 58)
+    let shnum = u16_at(data, 60)
+    if shentsize < 64 or shoff == 0 or shoff +% shnum *% shentsize > dlen(data) { return Ok(false) }
+    for i in 0..shnum {
+        let b = shoff +% i *% shentsize
+        out.push(Section {
+            name: u32_at(data, b),
+            typ: u32_at(data, b +% 4),
+            flags: u64_at(data, b +% 8),
+            off: u64_at(data, b +% 24),
+            size: u64_at(data, b +% 32),
+            info: u32_at(data, b +% 44),
+        })?
+    }
+    Ok(true)
+}
+
+pub fn section_name(data: []u8, secs: []Section, k: usize) []u8 {
+    let shstrndx = u16_at(data, 62)
+    let sh = *(secs.get(usize.try_from(shstrndx) ?? return "") ?? return "")
+    let me = *(secs.get(k) ?? return "")
+    let start = sh.off +% me.name
+    let end = find_nul(data, start, dlen(data)) ?? return ""
+    slice64(data, start, end)
+}
+
+/// A relocation: the section it is in and its type.
+pub const Reloc = struct {
+    pub sec: u32,
+    pub typ: u64,
+}
+
+/// (section index, type) of every relocation of an ELF64 LE object in a
+/// REL/RELA section whose target is loaded; `secs` gets the headers
+/// (`section_name` names a relocation's section).
+pub fn elf_relocations(
+    data: []u8,
+    secs: &mut List(Section),
+    out: &mut List(Reloc),
+) AllocError!void {
+    if not sections(data, secs)? { return Ok() }
+    for k in 0..secs.len() {
+        let s = secs[k]
+        let idx = u32.try_from(k) ?? 0
+        if s.typ != SHT_RELA and s.typ != SHT_REL { continue }
+        let tgt = *(secs.get(usize.try_from(s.info) ?? continue) ?? continue)
+        if (tgt.flags & SHF_ALLOC) == 0 { continue }
+        let ent: u64 = if s.typ == SHT_RELA { 24 } else { 16 }
+        if s.off +% s.size > dlen(data) { continue }
+        var e = s.off
+        while e +% ent <= s.off +% s.size {
+            out.push(Reloc { sec: idx, typ: u64_at(data, e +% 8) & 4294967295 })?
+            e +%= ent
+        }
+    }
+    Ok()
+}
+
+/// (member, relocation name) of each object of `path` with a relocation a
+/// PIE cannot hold, once per member and type: `member\0name\0` pairs.
+pub fn position_dependent_relocations(
+    env: &Env,
+    path: []u8,
+    arch: []u8,
+    out: &mut List(u8),
+) AllocError!void {
+    defer var data = out.new_like()
+    if env.fs().read_into(path, &mut data).is_err() {
+        return Ok()
+    }
+    let d = data.as_slice()
+    defer var ms = ArMembers.init()
+    if mem.starts_with(d, "!<arch>\n") {
+        ar_members(d, &mut ms)?
+    } else {
+        add_word(&mut ms.names, cheaders.basename(path))?
+        ms.items.push(Member { name_at: 0, start: 0, end: dlen(d) })?
+    }
+    defer var secs = List(Section).init(out.alloc)
+    defer var rels = List(Reloc).init(out.alloc)
+    defer var seen = List(u64).init(out.alloc)
+    for m in ms.items.as_slice() {
+        secs.clear()
+        rels.clear()
+        seen.clear()
+        elf_relocations(slice64(d, m.start, m.end), &mut secs, &mut rels)?
+        for r in rels.as_slice() {
+            if position_dependent(arch, r.typ) is Some(n) {
+                var dup = false
+                for s in seen.as_slice() {
+                    if s == r.typ { dup = true }
+                }
+                if not dup {
+                    seen.push(r.typ)?
+                    add_word(out, ms.name(&m))?
+                    add_word(out, n)?
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+pub const PT_DYNAMIC: u64 = 2
+
+pub const PT_INTERP: u64 = 3
+
+pub const ET_DYN: u64 = 3
+
+pub const DT_NEEDED: u64 = 1
+
+pub const DT_RELA: u64 = 7
+
+pub const DT_RELASZ: u64 = 8
+
+pub const DT_TEXTREL: u64 = 22
+
+pub const DT_JMPREL: u64 = 23
+
+pub const DT_PLTRELSZ: u64 = 2
+
+pub const DT_FLAGS: u64 = 30
+
+pub const DF_TEXTREL: u64 = 4
+
+pub const Load = struct {
+    vaddr: u64,
+    off: u64,
+    filesz: u64,
+}
+
+pub fn file_offset(loads: &List(Load), vaddr: u64) ?u64 {
+    for l in loads.as_slice() {
+        if l.vaddr <= vaddr and vaddr < l.vaddr +% l.filesz {
+            return Some(l.off +% (vaddr -% l.vaddr))
+        }
+    }
+    None
+}
+
+/// Why the linked `path` is not a static-PIE the self-relocation entry can
+/// start (nothing when it is).
+pub fn check_static_pie(env: &Env, path: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    defer var data = why.new_like()
+    if env.fs().read_into(path, &mut data).is_err() {
+        why_q(why, path, "` cannot be read", "")?
+        return Ok()
+    }
+    defer var loads = List(Load).init(why.alloc)
+    pie_in(data.as_slice(), path, arch, &mut loads, why)
+}
+
+pub fn pie_in(
+    d: []u8,
+    path: []u8,
+    arch: []u8,
+    loads: &mut List(Load),
+    why: &mut List(u8),
+) AllocError!void {
+    if not is_elf64le(d) { return why_q(why, path, "` is not an ELF64 little-endian file", "") }
+    let e_type = u16_at(d, 16)
+    if e_type != ET_DYN {
+        why_q(why, path, "` is not position-independent (ELF type ", "")?
+        cheaders.push_u(why, e_type)?
+        return why.extend_from_slice(", not ET_DYN)")
+    }
+    let phoff = u64_at(d, 32)
+    let phentsize = u16_at(d, 54)
+    let phnum = u16_at(d, 56)
+    var has_dyn = false
+    var dyn_off: u64 = 0
+    var dyn_size: u64 = 0
+    var i: u64 = 0
+    while i < phnum {
+        let b = phoff +% i *% phentsize
+        i +%= 1
+        if b +% 56 > dlen(d) { return why_q(why, path, "` has a damaged program header table", "") }
+        let p_type = u32_at(d, b)
+        let p_offset = u64_at(d, b +% 8)
+        let p_vaddr = u64_at(d, b +% 16)
+        let p_filesz = u64_at(d, b +% 32)
+        if p_type == PT_INTERP {
+            return why_q(why, path, "` names a dynamic loader (PT_INTERP)", "")
+        }
+        if p_type == 1 { loads.push(Load { vaddr: p_vaddr, off: p_offset, filesz: p_filesz })? }
+        if p_type == PT_DYNAMIC {
+            has_dyn = true
+            dyn_off = p_offset
+            dyn_size = p_filesz
+        }
+    }
+    if not has_dyn { return why_q(why, path, "` has no dynamic section (PT_DYNAMIC)", "") }
+    var rela: ?u64 = None
+    var relasz: u64 = 0
+    var jmprel: ?u64 = None
+    var pltrelsz: u64 = 0
+    let lim0 = dyn_off +% dyn_size
+    let lim1 = dlen(d) -% 15
+    let lim: u64 = if dlen(d) < 15 { 0 } else if lim0 < lim1 { lim0 } else { lim1 }
+    var e = dyn_off
+    while e < lim {
+        let tag = u64_at(d, e)
+        let v = u64_at(d, e +% 8)
+        e +%= 16
+        if tag == 0 { break }
+        if tag == DT_NEEDED { return why_q(why, path, "` needs a shared library (DT_NEEDED)", "") }
+        if tag == DT_TEXTREL or (tag == DT_FLAGS and (v & DF_TEXTREL) != 0) {
+            return why_q(why, path, "` has relocations in its text (DT_TEXTREL)", "")
+        }
+        if tag == DT_RELA { rela = Some(v) }
+        if tag == DT_RELASZ { relasz = v }
+        if tag == DT_JMPREL { jmprel = Some(v) }
+        if tag == DT_PLTRELSZ { pltrelsz = v }
+    }
+    let relative: u64 = if arch == "x86_64" {
+        8
+    } else if arch == "aarch64" {
+        1027
+    } else {
+        18446744073709551615
+    }
+    for k in 0..2 {
+        let (addr, size) = if k == 0 { (rela, relasz) } else { (jmprel, pltrelsz) }
+        let a = addr ?? continue
+        let start = file_offset(loads, a)
+            ?? return why_q(why, path, "` has a damaged relocation table", "")
+        if start +% size > dlen(d) {
+            return why_q(why, path, "` has a damaged relocation table", "")
+        }
+        var x = start
+        while x +% 23 < start +% size {
+            let t = u64_at(d, x +% 8) & 4294967295
+            x +%= 24
+            if t != relative and t != 0 {
+                why.extend_from_slice("needs the relocation `")?
+                relocation_name(arch, t, why)?
+                return why.extend_from_slice("`")
+            }
+        }
+    }
+    Ok()
+}
+
+/// An `ar` member header: `name` padded to 16 bytes, zero date/ids/mode, and `size`.
+pub fn put_ar_header(out: &mut List(u8), name: []u8, size: usize) AllocError!void {
+    out.extend_from_slice(name)?
+    for k in name.len..48 {
+        out.push(if k >= 16 and k < 28 { b'0' } else { b' ' })?
+    }
+    defer var digits = List(u8).init(heap.page())
+    var v = size
+    while true {
+        digits.push(b'0' +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var d = digits.len()
+    while d > 0 {
+        d -%= 1
+        out.push(at(digits.as_slice(), d))?
+    }
+    for _ in digits.len()..10 {
+        out.push(b' ')?
+    }
+    out.extend_from_slice("`\n")?
+    Ok()
+}
+
+/// Stores `v` little-endian in `width` bytes of `d` at `at`.
+pub fn put_le(d: &mut [UNIQUE_ELF_SIZE]u8, at: u64, v: u64, width: u64) {
+    var i: u64 = 0
+    while i < width and i < 8 {
+        let j = (at +% i).truncate(usize)
+        if j >= UNIQUE_ELF_SIZE { return }
+        d[j] = (v >> (8 *% i)).truncate(u8)
+        i +%= 1
+    }
+}
+
+pub const UNIQUE_ELF_SIZE: usize = 312

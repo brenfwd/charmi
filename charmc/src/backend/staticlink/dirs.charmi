@@ -1,0 +1,542 @@
+import backend.staticlink.ASAN_RT
+import backend.staticlink.AWSLC_PREFIX
+import backend.staticlink.AWSLC_REQUIRED
+import backend.staticlink.CACHE_ENV
+import backend.staticlink.LIBC_ENV
+import backend.staticlink.MACOS_LIBC_OVERLAY_PREFIX
+import backend.staticlink.REQUIRED_FILES
+import backend.staticlink.Syms
+import backend.staticlink.VENDORED
+import backend.staticlink.Vendored
+import backend.staticlink.builtins_name
+import backend.staticlink.env_strip
+import backend.staticlink.is_ws
+import build.cheaders
+import build.cheaders.add_word
+import build.cheaders.at
+import build.cheaders.path_join
+import build.cheaders.sub
+import build.vendored_embed
+import std.collections.List
+// dirs: locating the static libc, aws-lc and macOS overlays in caches and vendored trees.
+import std.env.Env
+import std.fs
+import std.mem
+import std.mem.AllocError
+
+/// `$CHARMI_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HOME/charmc/llvm-libc`,
+/// else `~/.cache/charmc/llvm-libc`.
+pub fn cache_root(env: &Env, out: &mut List(u8)) AllocError!void {
+    let e = env_strip(env, CACHE_ENV)
+    if e.len != 0 { return out.extend_from_slice(e) }
+    let xdg = env_strip(env, "XDG_CACHE_HOME")
+    if xdg.len != 0 {
+        out.extend_from_slice(xdg)?
+    } else {
+        path_join(out, env.vars().get("HOME") ?? "~", ".cache")?
+    }
+    out.extend_from_slice("/charmc/llvm-libc")
+}
+
+pub fn is_file(env: &Env, p: []u8) bool {
+    match env.fs().stat(p) {
+        Ok(m) => m.kind().is(fs.FileKind.File),
+        Err(_) => false,
+    }
+}
+
+pub fn why_q(why: &mut List(u8), a: []u8, b: []u8, c: []u8) AllocError!void {
+    why.extend_from_slice("`")?
+    why.extend_from_slice(a)?
+    why.extend_from_slice(b)?
+    why.extend_from_slice(c)
+}
+
+/// Why `path` is no LLVM-libc directory for `arch` (nothing when it is).
+pub fn check_dir(env: &Env, path: []u8, arch: []u8, why: &mut List(u8)) AllocError!void {
+    if not cheaders.is_dir(env, path) { return why_q(why, path, "` is not a directory", "") }
+    defer var p = why.new_like()
+    defer var b = why.new_like()
+    b.extend_from_slice("lib/")?
+    builtins_name(arch, &mut b)?
+    for k in 0..5usize {
+        let rel = if k < 4 {
+            *(REQUIRED_FILES.get(k) ?? &"")
+        } else {
+            b.as_slice()
+        }
+        p.clear()
+        path_join(&mut p, path, rel)?
+        if not is_file(env, p.as_slice()) {
+            why_q(why, path, "` has no `", rel)?
+            why.extend_from_slice("`")?
+            break
+        }
+    }
+    if why.len() == 0 {
+        p.clear()
+        path_join(&mut p, path, "include")?
+        if not cheaders.is_dir(env, p.as_slice()) { why_q(why, path, "` has no `include/`", "")? }
+    }
+    Ok()
+}
+
+pub fn mtime_ns(env: &Env, p: []u8) i64 { cheaders.file_stamp(env, p).mtime_ns }
+
+// The names in directory `root`, sorted, NUL-terminated into `out`.
+pub fn listdir_sorted(env: &Env, root: []u8, out: &mut Syms) AllocError!bool {
+    var d = match fs.Dir.open(env.fs(), root) {
+        Ok(d) => d,
+        Err(_) => return Ok(false),
+    }
+    loop {
+        match d.next() {
+            Ok(Some(e)) => {
+                if out.add(e.name()).is_err() {
+                    let _ = d.close()
+                    return Err(AllocError.OutOfMemory)
+                }
+            },
+            _ => break,
+        }
+    }
+    let _ = d.close()
+    out.finish()?
+    Ok(true)
+}
+
+// Entries by (mtime, path) newest first: insertion into `out` keeping order.
+pub const Dated = struct {
+    t: i64,
+    at: u32,
+}
+
+pub fn newest_first(found: &mut List(Dated), names: &List(u8), out: &mut List(u8)) AllocError!void {
+    // found.sort(reverse=True): by mtime, then path, both descending.
+    var i: usize = 1
+    while i < found.len() {
+        var j = i
+        while j > 0 {
+            let a = *(found.get(j -% 1) ?? break)
+            let b = *(found.get(j) ?? break)
+            let pa = cheaders.word_at(names.as_slice(), a.at as usize)
+            let pb = cheaders.word_at(names.as_slice(), b.at as usize)
+            let less = a.t < b.t or (a.t == b.t and mem.compare(pa, pb) == .Less)
+            if not less { break }
+            found.swap(j -% 1, j)
+            j -%= 1
+        }
+        i +%= 1
+    }
+    for f in found.as_slice() { add_word(out, cheaders.word_at(names.as_slice(), f.at as usize))? }
+    Ok()
+}
+
+/// The complete cache entries for `arch`, newest first, into `out`.
+pub fn cache_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    entries(env, arch, "", out)
+}
+
+// A vendored entry (sqlite-...) is usable only with its archive: a COMPLETE file alone is not enough.
+pub fn check_vendored_dir(env: &Env, path: []u8, prefix: []u8, why: &mut List(u8)) AllocError!void {
+    defer var p = why.new_like()
+    for v in &VENDORED {
+        if v.prefix != prefix { continue }
+        p.extend_from_slice("lib/lib")?
+        p.extend_from_slice(v.lib)?
+        p.extend_from_slice(".a")?
+        defer var f = why.new_like()
+        path_join(&mut f, path, p.as_slice())?
+        if not is_file(env, f.as_slice()) {
+            why_q(why, path, "` has no `", p.as_slice())?
+            why.extend_from_slice("`")?
+        }
+    }
+    Ok()
+}
+
+// The complete cache entries for `arch` whose names start with `prefix`, newest first; an empty `prefix` means
+// the LLVM-libc entries (no dependency's prefix).  With none in the cache, the ones a release charmc embeds are
+// extracted into it first (vendored_embed).
+pub fn entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
+    let n0 = out.len()
+    cached_entries(env, arch, prefix, out)?
+    if out.len() == n0 and extract_embedded(env, arch, prefix)? {
+        cached_entries(env, arch, prefix, out)?
+    }
+    Ok()
+}
+
+// Extracts the embedded entries of `arch` and `prefix` the cache lacks; whether any was.
+pub fn extract_embedded(env: &Env, arch: []u8, prefix: []u8) AllocError!bool {
+    defer var root = List(u8).init(env.allocator())
+    cache_root(env, &mut root)?
+    Ok(vendored_embed.extract(env, root.as_slice(), arch, prefix)? > 0)
+}
+
+// `entries` of the cache alone.
+pub fn cached_entries(env: &Env, arch: []u8, prefix: []u8, out: &mut List(u8)) AllocError!void {
+    defer var root = out.new_like()
+    cache_root(env, &mut root)?
+    defer var names = Syms.init(env.allocator())
+    defer var found = List(Dated).init(out.alloc)
+    defer var paths = out.new_like()
+    defer var d = out.new_like()
+    defer var why = out.new_like()
+    if listdir_sorted(env, root.as_slice(), &mut names)? {
+        for i in 0..names.len() {
+            let name = names.get(i)
+            d.clear()
+            path_join(&mut d, root.as_slice(), name)?
+            let n0 = d.len()
+            d.extend_from_slice("/COMPLETE")?
+            let is_libc = prefix.len == 0
+            if is_libc and is_dependency_entry(name) { continue }
+            if not is_libc and not mem.starts_with(name, prefix) { continue }
+            if vendored_embed.entry_target(name) != arch or not is_file(env, d.as_slice()) {
+                continue
+            }
+            let t = mtime_ns(env, d.as_slice())
+            d.truncate(n0)
+            why.clear()
+            if is_libc {
+                check_dir(env, d.as_slice(), arch, &mut why)?
+            } else if prefix == AWSLC_PREFIX {
+                check_awslc_dir(env, d.as_slice(), &mut why)?
+            } else {
+                check_vendored_dir(env, d.as_slice(), prefix, &mut why)?
+            }
+            if why.len() != 0 { continue }
+            let at_ = u32.try_from(cheaders.word_count(paths.as_slice())) ?? 0
+            add_word(&mut paths, d.as_slice())?
+            found.push(Dated { t: t, at: at_ })?
+        }
+    }
+    newest_first(&mut found, &paths, out)?
+    Ok()
+}
+
+/// The LLVM-libc directory for `arch` into `out`, or why none: `explicit`
+/// (`--llvm-libc`, `[build] llvm-libc`), else `$CHARMI_LLVM_LIBC`, else the
+/// cache entry `most_vendored` picks among those of the pinned LLVM (`pinned_entries`).
+pub fn find_libc(
+    env: &Env,
+    arch: []u8,
+    explicit: []u8,
+    out: &mut List(u8),
+    why: &mut List(u8),
+) AllocError!bool {
+    if explicit.len != 0 {
+        check_dir(env, explicit, arch, why)?
+        if why.len() != 0 { return Ok(false) }
+        out.extend_from_slice(explicit)?
+        return Ok(true)
+    }
+    let e = env_strip(env, LIBC_ENV)
+    if e.len != 0 {
+        defer var w = out.new_like()
+        check_dir(env, e, arch, &mut w)?
+        if w.len() != 0 {
+            why.extend_from_slice("`$CHARMI_LLVM_LIBC`: ")?
+            why.extend_from_slice(w.as_slice())?
+            return Ok(false)
+        }
+        w.deinit()
+        out.extend_from_slice(e)?
+        return Ok(true)
+    }
+    defer var got = out.new_like()
+    pinned_entries(env, arch, &mut got)?
+    if got.len() == 0 and extract_embedded(env, arch, "")? { pinned_entries(env, arch, &mut got)? }
+    if got.len() > 0 {
+        most_vendored(env, arch, got.as_slice(), out)?
+        return Ok(true)
+    }
+    got.deinit()
+    why.extend_from_slice("no complete LLVM-libc entry of the pinned LLVM `")?
+    why.extend_from_slice(pinned_llvm_label())?
+    why.extend_from_slice("` (third_party/deps.toml [llvm]) for `")?
+    why.extend_from_slice(arch)?
+    why.extend_from_slice("` in `")?
+    cache_root(env, why)?
+    why.extend_from_slice(
+        "`: run `./x run -- uv run --group libcbuild python tools/deps.py build llvm-libc --arch ",
+    )?
+    why.extend_from_slice(arch)?
+    why.extend_from_slice("`")?
+    Ok(false)
+}
+
+/// `<version>-<commit[:12]>` of third_party/deps.toml's `[llvm]` pin, the name prefix of its LLVM-libc entries
+/// (tools/llvm_libc_build.py's `LLVM_LABEL`), and a line end.  tools/llvm_libc_bump.py rewrites the file (a
+/// package cannot embed third_party/); tests/unit/test_static.py checks it follows deps.toml.
+pub const LLVM_LABEL_FILE: []u8 = @embed_file("../../../llvm_label.txt")
+
+/// The pinned LLVM's label (`LLVM_LABEL_FILE` without its line end).
+pub fn pinned_llvm_label() []u8 {
+    cheaders.strip(LLVM_LABEL_FILE)
+}
+
+/// The complete LLVM-libc cache entries for `arch` of the LLVM this charmc pins, newest first, into `out`
+/// (words): the cache is shared by checkouts pinning other LLVM commits, and another commit's libc does not
+/// link with this one's libraries, however new it is.
+pub fn pinned_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    defer var all = out.new_like()
+    cache_entries(env, arch, &mut all)?
+    keep_of_llvm(all.as_slice(), pinned_llvm_label(), arch, out)
+}
+
+/// The entry paths of `paths` (words) whose names start `<label>-<arch>-` into `out`; all of them when `label`
+/// is empty.
+pub fn keep_of_llvm(paths: []u8, label: []u8, arch: []u8, out: &mut List(u8)) AllocError!void {
+    defer var prefix = out.new_like()
+    prefix.extend_from_slice(label)?
+    prefix.extend_from_slice("-")?
+    prefix.extend_from_slice(arch)?
+    prefix.extend_from_slice("-")?
+    for p in cheaders.words(paths) {
+        if label.len == 0 or mem.starts_with(cheaders.basename(p), prefix.as_slice()) {
+            add_word(out, p)?
+        }
+    }
+    Ok()
+}
+
+/// Of the LLVM-libc entries `libcs` (words, newest first), the one the most `VENDORED`
+/// dependencies were built against, the newest on a tie, into `out`: a newer LLVM-libc built
+/// alone (another checkout's recipe) does not hide the one aws-lc and SQLite were built against.
+/// Uses `find_cached` (never `extract_embedded`) so picking an LLVM-libc does not gratuitously
+/// unpack unused embedded vendored libraries into the shared cache.
+pub fn most_vendored(env: &Env, arch: []u8, libcs: []u8, out: &mut List(u8)) AllocError!void {
+    var best = cheaders.word_at(libcs, 0)
+    var best_count: usize = 0
+    defer var dir = out.new_like()
+    for libc in cheaders.words(libcs) {
+        var count: usize = 0
+        for v in &VENDORED {
+            dir.clear()
+            if find_cached(env, v, arch, libc, &mut dir)? { count +%= 1 }
+        }
+        if count > best_count {
+            best = libc
+            best_count = count
+        }
+    }
+    out.extend_from_slice(best)
+}
+
+pub fn is_hex(b: u8) bool { (b >= b'0' and b <= b'9') or (b >= b'a' and b <= b'f') }
+
+// The 12 hex digits after the first `prefix` in `text` followed by them.
+pub fn hex12_after(text: []u8, prefix: []u8) ?[]u8 {
+    var i: usize = 0
+    while i +% prefix.len <= text.len {
+        if sub(text, i, i +% prefix.len) == prefix {
+            let s = i +% prefix.len
+            var k: usize = 0
+            while k < 12 and is_hex(at(text, s +% k)) and s +% k < text.len { k +%= 1 }
+            if k == 12 { return Some(sub(text, s, s +% 12)) }
+        }
+        i +%= 1
+    }
+    None
+}
+
+/// The recipe hash of an LLVM-libc directory (the `recipe HASH` of its
+/// VERSION file, else the 12 hex digits ending its name), or nothing.
+pub fn libc_recipe(env: &Env, libc_dir: []u8, out: &mut List(u8)) AllocError!void {
+    defer var p = out.new_like()
+    path_join(&mut p, libc_dir, "VERSION")?
+    defer var text = out.new_like()
+    if env.fs().read_into(p.as_slice(), &mut text).is_ok() and
+        hex12_after(text.as_slice(), "recipe ") is Some(h) {
+        out.extend_from_slice(h)?
+        return Ok()
+    }
+    text.deinit()
+    p.deinit()
+    // basename(normpath(dir)): trailing slashes dropped.
+    var e = libc_dir.len
+    while e > 1 and at(libc_dir, e -% 1) == b'/' { e -%= 1 }
+    let base = cheaders.basename(sub(libc_dir, 0, e))
+    if base.len >= 13 and at(base, base.len -% 13) == b'-' {
+        let h = sub(base, base.len -% 12, base.len)
+        var ok = true
+        for b in h {
+            if not is_hex(b) { ok = false }
+        }
+        if ok { out.extend_from_slice(h)? }
+    }
+    Ok()
+}
+
+pub fn check_awslc_dir(env: &Env, path: []u8, why: &mut List(u8)) AllocError!void {
+    if not cheaders.is_dir(env, path) { return why_q(why, path, "` is not a directory", "") }
+    defer var p = why.new_like()
+    for rel in &AWSLC_REQUIRED {
+        p.clear()
+        path_join(&mut p, path, rel)?
+        if not is_file(env, p.as_slice()) {
+            why_q(why, path, "` has no `", rel)?
+            why.extend_from_slice("`")?
+            break
+        }
+    }
+    Ok()
+}
+
+/// The aws-lc entries for `arch`, newest first (tools/awslc_build.py).
+pub fn awslc_entries(env: &Env, arch: []u8, out: &mut List(u8)) AllocError!void {
+    entries(env, arch, AWSLC_PREFIX, out)
+}
+
+pub fn is_dependency_entry(name: []u8) bool {
+    if mem.starts_with(name, MACOS_LIBC_OVERLAY_PREFIX) { return true }
+    if mem.starts_with(name, ASAN_RT.prefix) { return true }
+    for v in &VENDORED {
+        if mem.starts_with(name, v.prefix) { return true }
+    }
+    false
+}
+
+/// Path to `lib/libllvmlibc.a` from the newest complete macOS LLVM-libc overlay entry, if present.
+pub fn find_macos_libc_overlay(env: &Env, out: &mut List(u8)) AllocError!bool {
+    defer var root = out.new_like()
+    cache_root(env, &mut root)?
+    defer var names = Syms.init(env.allocator())
+    defer var best = out.new_like()
+    var best_t: i64 = -1
+    defer var d = out.new_like()
+    if listdir_sorted(env, root.as_slice(), &mut names)? {
+        for i in 0..names.len() {
+            let name = names.get(i)
+            if not mem.starts_with(name, MACOS_LIBC_OVERLAY_PREFIX) { continue }
+            d.clear()
+            path_join(&mut d, root.as_slice(), name)?
+            let n0 = d.len()
+            d.extend_from_slice("/COMPLETE")?
+            if not is_file(env, d.as_slice()) { continue }
+            let t = mtime_ns(env, d.as_slice())
+            d.truncate(n0)
+            d.extend_from_slice("/lib/libllvmlibc.a")?
+            if not is_file(env, d.as_slice()) { continue }
+            if best.len() == 0 or t > best_t {
+                best.clear()
+                best.extend_from_slice(d.as_slice())?
+                best_t = t
+            }
+        }
+    }
+    if best.len() == 0 { return Ok(false) }
+    out.extend_from_slice(best.as_slice())?
+    Ok(true)
+}
+
+/// The newest complete cache entry of `v` for `target` (an architecture, or `HOST_TARGET`) into
+/// `out`, built against the LLVM-libc `libc_dir` (empty for a host entry); false when there is none.
+pub fn find_vendored(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    // The cache's entries may all be for another LLVM-libc: the embedded one for this one is extracted then.
+    if find_cached(env, v, target, libc_dir, out)? { return Ok(true) }
+    Ok(extract_embedded(env, target, v.prefix)? and find_cached(env, v, target, libc_dir, out)?)
+}
+
+// `find_vendored` in the cache's entries.
+pub fn find_cached(
+    env: &Env,
+    v: Vendored,
+    target: []u8,
+    libc_dir: []u8,
+    out: &mut List(u8),
+) AllocError!bool {
+    defer var ents = out.new_like()
+    entries(env, target, v.prefix, &mut ents)?
+    defer var want = out.new_like()
+    if libc_dir.len != 0 { libc_recipe(env, libc_dir, &mut want)? }
+    defer var have = out.new_like()
+    for d in cheaders.words(ents.as_slice()) {
+        have.clear()
+        built_against(env, d, &mut have)?
+        if built_for(libc_dir, want.as_slice(), have.as_slice()) {
+            out.extend_from_slice(d)?
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Whether an entry that records the LLVM-libc recipe `have` is for the LLVM-libc `libc_dir` of recipe `want`
+// (empty for a host entry's `libc_dir`, which matches any).  A static entry is built against one recipe.  A
+// hand-made `--llvm-libc` (or `-dev` build) that records none matches only an entry that records none either
+// (built against such a libc by the builder); an entry of a recorded recipe is for another libc, whose ABI
+// cannot be vouched for.
+pub fn built_for(libc_dir: []u8, want: []u8, have: []u8) bool {
+    libc_dir.len == 0 or have == want
+}
+
+pub fn built_against(env: &Env, dir: []u8, out: &mut List(u8)) AllocError!void {
+    defer var p = out.new_like()
+    path_join(&mut p, dir, "VERSION")?
+    defer var text = out.new_like()
+    if env.fs().read_into(p.as_slice(), &mut text).is_ok() and
+        (hex12_after(text.as_slice(), "built against LLVM-libc ")
+            ?? hex12_after(text.as_slice(), "libc ")) is Some(h) {
+        out.extend_from_slice(h)?
+    }
+    Ok()
+}
+
+/// Nothing when `configuration.h` seeds from `getrandom` only, else why not.
+pub fn rand_seed_problem(text: []u8, path: []u8, why: &mut List(u8)) AllocError!void {
+    defer var seeds = Syms.init(why.alloc)
+    // ^\s*#\s*define\s+(OPENSSL_RAND_SEED_[A-Z0-9_]+)  (re.M)
+    var i: usize = 0
+    while i < text.len {
+        var j = i
+        while j < text.len and at(text, j) != 10 { j +%= 1 }
+        let ln = sub(text, i, j)
+        i = j +% 1
+        var k: usize = 0
+        while k < ln.len and is_ws(at(ln, k)) { k +%= 1 }
+        if at(ln, k) != b'#' or k >= ln.len { continue }
+        k +%= 1
+        while k < ln.len and is_ws(at(ln, k)) { k +%= 1 }
+        if not mem.starts_with(sub(ln, k, ln.len), "define") { continue }
+        k +%= 6
+        let s0 = k
+        while k < ln.len and is_ws(at(ln, k)) { k +%= 1 }
+        if k == s0 { continue }
+        let pre = "OPENSSL_RAND_SEED_"
+        if not mem.starts_with(sub(ln, k, ln.len), pre) { continue }
+        let s = k
+        k +%= pre.len
+        let s1 = k
+        while k < ln.len and
+            ((at(ln, k) >= b'A' and at(ln, k) <= b'Z') or
+                (at(ln, k) >= b'0' and at(ln, k) <= b'9') or
+                at(ln, k) == b'_') {
+            k +%= 1
+        }
+        if k == s1 { continue }
+        seeds.add(sub(ln, s, k))?
+    }
+    seeds.finish()?
+    if not (seeds.len() == 1 and seeds.get(0) == "OPENSSL_RAND_SEED_GETRANDOM") {
+        why_q(why, path, "` defines ", "")?
+        if seeds.len() == 0 {
+            why.extend_from_slice("no OPENSSL_RAND_SEED_*")?
+        } else {
+            for n in 0..seeds.len() {
+                if n > 0 { why.extend_from_slice(", ")? }
+                why.extend_from_slice(seeds.get(n))?
+            }
+        }
+        why.extend_from_slice(", expected only OPENSSL_RAND_SEED_GETRANDOM")?
+    }
+    Ok()
+}

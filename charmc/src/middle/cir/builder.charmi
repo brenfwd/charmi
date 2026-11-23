@@ -1,0 +1,229 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir.BasicBlock
+import middle.cir.BlockId
+import middle.cir.Cir
+import middle.cir.EMPTY
+import middle.cir.FnId
+import middle.cir.Inst
+import middle.cir.Local
+import middle.cir.LocalId
+import middle.cir.LocalKind
+import middle.cir.NONE
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Range
+// builder: the function builder: blocks, instruction links.
+import middle.cir.Terminator
+import sema.types.Types
+import std.collections.Arena
+import std.collections.List
+import std.mem.Allocator
+import support.ids.TypeId
+
+/// A block under construction: its instructions are a chain through
+/// `FunctionBuilder.chain` (`first` / `last`: NONE when empty).
+pub const BlockBuild = struct {
+    pub first: u32,
+    pub last: u32,
+    pub count: u32,
+    pub term: ?Terminator,
+    pub merge_span: ?Span,
+    pub loop_span: ?Span,
+    pub iterations: Range,
+}
+
+/// One instruction of a block under construction.
+pub const InstLink = struct {
+    pub inst: Inst,
+    pub next: u32,
+}
+
+/// Builds the body of function `fn_id` (declared in the `Cir`); `finish`
+/// copies it into the arena.
+pub const FunctionBuilder = linear struct {
+    pub fn_id: FnId,
+    pub locals: Arena(Local, LocalId),
+    pub params: List(u32),
+    pub blocks: Arena(BlockBuild, BlockId),
+    chain: List(InstLink),
+    /// The block instructions are emitted into.
+    pub current: BlockId,
+
+    /// A builder for the declared function `fn_id`, with its entry block.
+    pub fn init(alloc: Allocator, fn_id: FnId) Abort!FunctionBuilder {
+        var b = FunctionBuilder {
+            fn_id: fn_id,
+            locals: Arena(Local, LocalId).init(alloc),
+            params: List(u32).init(alloc),
+            blocks: Arena(BlockBuild, BlockId).init(alloc),
+            chain: List(InstLink).init(alloc),
+            current: 0,
+        }
+        errdefer b.deinit()
+        let e = b.new_block()?
+        b.current = e
+        Ok(b)
+    }
+
+    pub fn deinit(self: Self) void {
+        let FunctionBuilder { fn_id: _, locals, params, blocks, chain, current: _ } = self
+        locals.deinit()
+        params.deinit()
+        blocks.deinit()
+        chain.deinit()
+    }
+
+    pub fn new_local(
+        self: &mut Self,
+        ty: TypeId,
+        kind: LocalKind,
+        name: ?Text,
+        span: ?Span,
+        mutable: bool,
+    ) Abort!LocalId {
+        let id = self.locals.next_id()?
+        self.locals.push(Local {
+            id: id,
+            ty: ty,
+            kind: kind,
+            name: name,
+            span: span,
+            mutable: mutable,
+            note: None,
+            referent: None,
+            topic: false,
+            held: false,
+        })?
+        if kind is LocalKind.Param {
+            self.params.push(id.raw())?
+        }
+        Ok(id)
+    }
+
+    /// Local `i`.
+    pub fn local(self: &Self, i: LocalId) ?&Local { self.locals.get(i) }
+
+    /// Local `i`, to set its fields.
+    pub fn local_mut(self: &mut Self, i: LocalId) ?&mut Local { self.locals.get_mut(i) }
+
+    /// The type of `p` in the function being built.
+    pub fn place_type(self: &Self, c: &Cir, ts: &mut Types, p: Place) Abort!TypeId {
+        let loc = self.local(p.local)?
+        c.proj_type(ts, loc.ty, p)
+    }
+
+    /// The type of `op` in the function being built.
+    pub fn operand_type(self: &Self, c: &Cir, ts: &mut Types, op: Operand) Abort!TypeId {
+        match op {
+            Operand.Const(k) => Ok(c.konst(k)?.ty),
+            Operand.Copy(p) => self.place_type(c, ts, p),
+            Operand.Move(p) => self.place_type(c, ts, p),
+        }
+    }
+
+    pub fn new_block(self: &mut Self) Abort!BlockId {
+        Ok(self.blocks.push(BlockBuild {
+                first: NONE,
+                last: NONE,
+                count: 0,
+                term: None,
+                merge_span: None,
+                loop_span: None,
+                iterations: EMPTY,
+            })?)
+    }
+
+    /// Block `b` under construction.
+    pub fn block_mut(self: &mut Self, b: BlockId) ?&mut BlockBuild {
+        self.blocks.get_mut(b)
+    }
+
+    /// Block `b` under construction.
+    pub fn block(self: &Self, b: BlockId) ?&BlockBuild { self.blocks.get(b) }
+
+    /// Link `i` of the builder's chain (an instruction and the next one).
+    pub fn link(self: &Self, i: u32) ?&InstLink { self.chain.get(i as usize) }
+
+    /// Instruction `i` of the builder's chain (a block's `first` / `last`).
+    pub fn inst_mut(self: &mut Self, i: u32) ?&mut Inst {
+        match self.chain.get_mut(i as usize) {
+            Some(l) => Some(&mut l.inst),
+            None => None,
+        }
+    }
+
+    pub fn switch_to(self: &mut Self, b: BlockId) void { self.current = b }
+
+    /// Appends `inst` to the current block (`Internal` if it is terminated).
+    pub fn emit(self: &mut Self, inst: Inst) Abort!void {
+        let i = u32.try_from(self.chain.len())?
+        let cur = self.current
+        let last = {
+            let b = self.blocks.get(cur)?
+            if b.term.is_some() { return Err(Abort.Internal) }
+            b.last
+        }
+        self.chain.push(InstLink { inst: inst, next: NONE })?
+        if last != NONE {
+            let l = self.chain.get_mut(last as usize)?
+            l.next = i
+        }
+        let b = self.blocks.get_mut(cur)?
+        if b.first == NONE { b.first = i }
+        b.last = i
+        b.count +%= 1
+        Ok()
+    }
+
+    pub fn terminate(self: &mut Self, term: Terminator) Abort!void {
+        let b = self.blocks.get_mut(self.current)?
+        if b.term.is_some() { return Err(Abort.Internal) }
+        b.term = Some(term)
+        Ok()
+    }
+
+    pub fn terminated(self: &Self) bool {
+        match self.blocks.get(self.current) {
+            Some(b) => b.term.is_some(),
+            None => true,
+        }
+    }
+
+    /// Copies the body into `c` (function `fn_id`'s locals, params and
+    /// blocks) and frees the builder.
+    pub fn finish(self: Self, c: &mut Cir) Abort!FnId {
+        defer var me = self
+        let fid = me.fn_id
+        let lstart = u32.try_from(c.locals.len())?
+        let nl = u32.try_from(me.locals.len())?
+        c.locals.extend_from_slice(me.locals.as_slice())?
+        let params = c.add_u32s(&me.params)?
+        let bstart = u32.try_from(c.blocks.len())?
+        let nb = u32.try_from(me.blocks.len())?
+        for (k, b) in me.blocks {
+            let bb = *b
+            let istart = u32.try_from(c.insts.len())?
+            var i = bb.first
+            while i != NONE {
+                let link = *me.chain.get(i as usize)?
+                c.insts.push(link.inst)?
+                i = link.next
+            }
+            c.blocks.push(BasicBlock {
+                id: k,
+                insts: Range { start: istart, len: bb.count },
+                term: bb.term,
+                merge_span: bb.merge_span,
+                loop_span: bb.loop_span,
+                iterations: bb.iterations,
+            })?
+        }
+        let f = c.func_mut(fid)?
+        f.locals = Range { start: lstart, len: nl }
+        f.params = params
+        f.blocks = Range { start: bstart, len: nb }
+        Ok(fid)
+    }
+}

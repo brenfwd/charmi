@@ -1,0 +1,805 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Range
+import middle.cir.Rvalue
+// places: lowering places, operands and rvalues.
+import middle.lower.Fl
+import middle.lower.LOWER_ERROR
+import middle.lower.Pending
+import middle.lower.assign
+import middle.lower.calls.callee
+import middle.lower.calls.lower_call
+import middle.lower.calls.lower_call_indirect
+import middle.lower.calls.lower_call_view
+import middle.lower.calls.lower_coerce
+import middle.lower.calls.lower_intrinsic
+import middle.lower.calls.lower_make_view
+import middle.lower.calls.lower_upcast
+import middle.lower.calls.lower_view_const
+import middle.lower.comptime_only.lower_comptime_builtin
+import middle.lower.comptime_only.lower_opaque
+import middle.lower.comptime_only.lower_quote
+import middle.lower.copy_text
+import middle.lower.dead_operand
+import middle.lower.deep_eq.is_deep_eq
+import middle.lower.deep_eq.lower_addr_of
+import middle.lower.deep_eq.lower_args
+import middle.lower.deep_eq.lower_block
+import middle.lower.deep_eq.lower_break
+import middle.lower.deep_eq.lower_continue
+import middle.lower.deep_eq.lower_deep_eq
+import middle.lower.deep_eq.lower_field_of_value
+import middle.lower.deep_eq.lower_if
+import middle.lower.deep_eq.lower_loop
+import middle.lower.deep_eq.lower_return
+import middle.lower.deep_eq.lower_short_circuit
+import middle.lower.deep_eq.lower_while
+import middle.lower.deep_eq.tuple_compare
+import middle.lower.discard_if_value
+import middle.lower.emit
+import middle.lower.goto
+import middle.lower.heq
+import middle.lower.hty
+import middle.lower.hx
+import middle.lower.int_value
+import middle.lower.is_stable
+import middle.lower.loops.lower_for
+import middle.lower.loops.lower_unrolled
+import middle.lower.new_temp
+import middle.lower.nopanic.lower_checked
+import middle.lower.nopanic.lower_index_get
+import middle.lower.nopanic.lower_int_convert
+import middle.lower.nopanic.lower_int_op
+import middle.lower.nopanic.lower_num_convert
+import middle.lower.nopanic.lower_slice_get
+import middle.lower.nopanic.lower_subslice
+import middle.lower.nothing
+import middle.lower.op_place
+import middle.lower.op_ty
+import middle.lower.operand_to_temp_local
+import middle.lower.patterns.lower_match
+import middle.lower.place_ty
+import middle.lower.purity.any_may_exit
+import middle.lower.purity.expr_children
+import middle.lower.purity.has_dyn_index
+import middle.lower.purity.is_pure
+import middle.lower.purity.no_value
+import middle.lower.purity.op_site
+import middle.lower.purity.static_index
+import middle.lower.ref_into_temp
+import middle.lower.rvalue_to_temp
+import middle.lower.scopes.finish_pending
+import middle.lower.scopes.hold_in_scope
+import middle.lower.scopes.local_id
+import middle.lower.set_variant
+import middle.lower.slice_operand
+import middle.lower.stabilize
+import middle.lower.start_dead_block
+import middle.lower.to_temp
+import middle.lower.use_of
+import middle.lower.use_place
+import middle.lower.vectors.lower_vector
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.hir_walk
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.is_linear
+import sema.types_preds.is_integer
+import sema.types_variants.tag_type_of
+import std.collections.List
+import support.ids.TypeId
+
+/// Lower a place expression (`hir.is_place`); `m`: written or borrowed
+/// mutably.
+@recursive(max_depth = 1024)
+pub fn lower_place(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    m: bool,
+) Abort!Place {
+    let x = hx(h, e)?
+    match x.kind {
+        HExprKind.LocalRef(r) => Ok(cir.local_place(cir.LocalId.try_from(local_id(fl, r.local)?)?)),
+        HExprKind.Field(f) => {
+            if not hir_walk.is_place(h, ts, f.base) { return Err(LOWER_ERROR) }
+            let bp = lower_place(fl, h, hp, ts, c, f.base, m)?
+            let idx = u32.try_from(f.index)?
+            let nm = copy_text(c, hp, f.name)?
+            c.field(bp, idx, nm)
+        },
+        HExprKind.Index(ix) => {
+            if not static_index(h, ts, &ix) { return element_place(fl, h, hp, ts, c, e, m) }
+            if not hir_walk.is_place(h, ts, ix.base) { return Err(LOWER_ERROR) }
+            let bp = lower_place(fl, h, hp, ts, c, ix.base, m)?
+            let k = const_index(h, &ix)?
+            c.index(bp, k)
+        },
+        HExprKind.Deref(d) => {
+            if hir_walk.is_place(h, ts, d.base) {
+                let bt = hty(h, d.base)?
+                let bm = m and match ts.kind(bt) {
+                    Ty.Ref(r) => r.mut_,
+                    _ => false,
+                }
+                let bp = lower_place(fl, h, hp, ts, c, d.base, bm)?
+                return c.deref(bp)
+            }
+            let op = lower_operand(fl, h, hp, ts, c, d.base)?
+            if op_ty(fl, c, ts, op)? == types.NEVER {
+                let rt = ts.ref_to(x.ty, false)?
+                let t = new_temp(fl, c, rt, None)?
+                return c.deref(cir.local_place(cir.LocalId.try_from(t)?))
+            }
+            let bs = (hx(h, d.base)?).span
+            let t = operand_to_temp_local(fl, c, ts, op, Some(bs))?
+            c.deref(cir.local_place(cir.LocalId.try_from(t)?))
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+pub fn const_index(h: &Hir, ix: &hir.HIndex) Abort!u32 {
+    match (hx(h, ix.index)?).kind {
+        HExprKind.IntLit(l) => if l.value.neg {
+            Err(LOWER_ERROR)
+        } else {
+            Ok(u32.try_from(l.value.mag)?)
+        },
+        _ => Err(LOWER_ERROR),
+    }
+}
+
+/// `_span_text(span, fallback)` as a CIR text: the source text of `span`,
+/// or `fallback` when it is empty, spans lines or is over 40 characters.
+pub fn span_text(c: &mut Cir, hp: &Pool, files: []Text, span: Span, fallback: []u8) Abort!Text {
+    let ft = match files.get(span.file as usize) {
+        Some(t) => *t,
+        None => return c.add_text(fallback),
+    }
+    let all = hp.get(ft)
+    let s = all.slice(span.start as usize, span.end as usize) ?? return c.add_text(fallback)
+    var chars: usize = 0
+    for b in s {
+        if b == 10 { return c.add_text(fallback) }
+        if b & 192 != 128 { chars +%= 1 }
+    }
+    if chars == 0 or chars > 40 { return c.add_text(fallback) }
+    c.add_text(s)
+}
+
+pub fn span_text_of(c: &mut Cir, hp: &Pool, files: []Text, span: ?Span, fallback: []u8) Abort!Text {
+    match span {
+        Some(s) => span_text(c, hp, files, s, fallback),
+        None => c.add_text(fallback),
+    }
+}
+
+/// `xs[i]` with a runtime index, or any element of a slice (D-119).
+@recursive(max_depth = 1024)
+pub fn element_place(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    m: bool,
+) Abort!Place {
+    let x = hx(h, e)?
+    let HExprKind.Index(ix) = x.kind else { return Err(LOWER_ERROR) }
+    let base = hx(h, ix.base)?
+    let index = hx(h, ix.index)?
+    let bt = base.ty
+    var site: ?cir.BoundsSite = None
+    let is_array = match ts.kind(bt) {
+        Ty.Array(_) => true,
+        _ => false,
+    }
+    if not ix.reported {
+        let txt = span_text_of(
+            c,
+            hp,
+            fl.ctx.file_texts.as_slice(),
+            Some(base.span),
+            if is_array { "the array" } else { "the slice" },
+        )?
+        site = Some(cir.BoundsSite { span: index.span, text: txt, lo_span: None, hi_span: None })
+    }
+    if ts.kind(bt) is Ty.Slice(s) {
+        if m and not s.mut_ { return Err(LOWER_ERROR) }
+        // A written `List` element's index with an effect (a call, a borrow)
+        // is evaluated before the list is borrowed `&mut`, as if bound with
+        // `let` first: `xs[xs.len() - 1] = v` (D-2631).
+        let index_first = m and ix.list and not is_pure(h, hp, ix.index)
+        var idx = Operand.Const(0)
+        if index_first {
+            let op = lower_operand(fl, h, hp, ts, c, ix.index)?
+            idx = stabilize(fl, c, ts, op, Some(index.span))?
+        }
+        var base_op = slice_operand(fl, h, hp, ts, c, ix.base, m)?
+        if op_ty(fl, c, ts, base_op)? == types.NEVER {
+            let rt = ts.ref_to(x.ty, false)?
+            let t = new_temp(fl, c, rt, None)?
+            return c.deref(cir.local_place(cir.LocalId.try_from(t)?))
+        }
+        if not index_first {
+            if not is_pure(h, hp, ix.index) {
+                base_op = stabilize(fl, c, ts, base_op, Some(base.span))?
+            }
+            idx = lower_operand(fl, h, hp, ts, c, ix.index)?
+        }
+        let ref_ty = ts.ref_to(x.ty, m)?
+        let r = new_temp(fl, c, ref_ty, Some(x.span))?
+        assign(
+            fl,
+            cir.local_place(cir.LocalId.try_from(r)?),
+            Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: base_op, index: idx, site: site }),
+            Some(x.span),
+        )?
+        return c.deref(cir.local_place(cir.LocalId.try_from(r)?))
+    }
+    if not is_array { return Err(LOWER_ERROR) }
+    var ap = cir.local_place(0)
+    if hir_walk.is_place(h, ts, ix.base) {
+        ap = lower_place(fl, h, hp, ts, c, ix.base, m)?
+    } else {
+        let op = lower_operand(fl, h, hp, ts, c, ix.base)?
+        if op_ty(fl, c, ts, op)? == types.NEVER {
+            let rt = ts.ref_to(x.ty, m)?
+            let t = new_temp(fl, c, rt, None)?
+            return c.deref(cir.local_place(cir.LocalId.try_from(t)?))
+        }
+        ap = cir.local_place(
+            cir.LocalId.try_from(operand_to_temp_local(fl, c, ts, op, Some(base.span))?)?,
+        )
+    }
+    var idx = lower_operand(fl, h, hp, ts, c, ix.index)?
+    if op_place(idx) is Some(ip) and not is_stable(fl, c, ip) {
+        idx = to_temp(fl, c, ts, idx, Some(index.span))?
+    }
+    let ptr = array_ref(fl, c, ts, ap, bt, m, Some(base.span))?
+    let ref_ty = ts.ref_to(x.ty, m)?
+    let r = new_temp(fl, c, ref_ty, Some(x.span))?
+    assign(
+        fl,
+        cir.local_place(cir.LocalId.try_from(r)?),
+        Rvalue.IndexRef(cir.IndexRef { ty: ref_ty, ptr: ptr, index: idx, site: site }),
+        Some(x.span),
+    )?
+    c.deref(cir.local_place(cir.LocalId.try_from(r)?))
+}
+
+/// A `&[N]T` (`&mut` when `m`) to the array place `ap`.
+pub fn array_ref(
+    fl: &mut Fl,
+    c: &Cir,
+    ts: &mut Types,
+    ap: Place,
+    aty: TypeId,
+    m: bool,
+    span: ?Span,
+) Abort!Operand {
+    let only_deref = ap.proj.len == 1 and match c.proj_list(ap).get(0) {
+        Some(pr) => match *pr {
+            cir.Proj.Deref => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if only_deref {
+        let loc = *fl.b.local(ap.local)?
+        let is_temp = match loc.kind {
+            cir.LocalKind.Temp => true,
+            _ => false,
+        }
+        if ts.kind(loc.ty) is Ty.Ref(r) and (is_temp and r.to == aty and (r.mut_ or not m)) {
+            if r.mut_ and not m {
+                let rt = ts.ref_to(aty, false)?
+                return ref_into_temp(fl, c, ts, ap, false, Some(rt), span, false)
+            }
+            return use_place(fl, c, ts, cir.local_place(ap.local))
+        }
+    }
+    let rt = ts.ref_to(aty, m)?
+    ref_into_temp(fl, c, ts, ap, m, Some(rt), span, false)
+}
+
+/// The place a borrow of `e` refers to; a non-place value is materialized
+/// into a temporary first (a linear one is discarded after, L0004).
+pub fn lower_borrow_target(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    later: []hir.ExprId,
+    pending: &mut Pending,
+    m: bool,
+) Abort!Place {
+    if hir_walk.is_place(h, ts, e) { return lower_place(fl, h, hp, ts, c, e, m) }
+    let op = lower_operand(fl, h, hp, ts, c, e)?
+    let sp = (hx(h, e)?).span
+    var t = operand_to_temp_local(fl, c, ts, op, Some(sp))?
+    let lty = fl.b.local(cir.LocalId.try_from(t)?)?.ty
+    if not is_linear(ts, lty)? { return Ok(cir.local_place(cir.LocalId.try_from(t)?)) }
+    if any_may_exit(h, later)? {
+        let held = hold_in_scope(
+            fl,
+            c,
+            ts,
+            Operand.Move(cir.local_place(cir.LocalId.try_from(t)?)),
+            Some(sp),
+            pending,
+            None,
+            None,
+        )?
+        t = (op_place(held)?.local).raw()
+    }
+    pending.discards.push((t, sp))?
+    Ok(cir.local_place(cir.LocalId.try_from(t)?))
+}
+
+/// Evaluate `e` for its value.
+@recursive(max_depth = 1024)
+pub fn lower_operand(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    match x.kind {
+        HExprKind.IntLit(l) => c.const_op(cir.ConstValue.Int(int_value(l.value)), x.ty),
+        HExprKind.BoolLit(b) => c.int_op(if b.value { 1 } else { 0 }, x.ty),
+        HExprKind.StrLit(s) => c.const_op(cir.ConstValue.Bytes(copy_text(c, hp, s.value)?), x.ty),
+        HExprKind.VoidLit => nothing(c, types.VOID),
+        HExprKind.FloatLit(f) => c.const_op(cir.ConstValue.Float(f.value.bit_cast(u64)), x.ty),
+        HExprKind.NullLit => nothing(c, x.ty),
+        HExprKind.Static(s) => c.const_op(cir.ConstValue.Static(s.obj.i), x.ty),
+        HExprKind.Deref(d) => {
+            if d.raw_owned { return lower_raw_read(fl, h, hp, ts, c, e) }
+            let p = lower_place(fl, h, hp, ts, c, e, false)?
+            let op = read_place(fl, h, hp, ts, c, p)?
+            read_dyn(fl, h, hp, ts, c, e, op)
+        },
+        HExprKind.LocalRef(_) => {
+            let p = lower_place(fl, h, hp, ts, c, e, false)?
+            let op = read_place(fl, h, hp, ts, c, p)?
+            read_dyn(fl, h, hp, ts, c, e, op)
+        },
+        HExprKind.Field(_) => {
+            if hir_walk.is_place(h, ts, e) {
+                let p = lower_place(fl, h, hp, ts, c, e, false)?
+                let op = read_place(fl, h, hp, ts, c, p)?
+                return read_dyn(fl, h, hp, ts, c, e, op)
+            }
+            lower_field_of_value(fl, h, hp, ts, c, e)
+        },
+        HExprKind.Index(_) => {
+            if hir_walk.is_place(h, ts, e) {
+                let p = lower_place(fl, h, hp, ts, c, e, false)?
+                let op = read_place(fl, h, hp, ts, c, p)?
+                return read_dyn(fl, h, hp, ts, c, e, op)
+            }
+            lower_field_of_value(fl, h, hp, ts, c, e)
+        },
+        HExprKind.TupleLit(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.ArrayLit(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.ArrayRepeat(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.MakeSlice(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.RawAddr(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.BitCast(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.AddrOf(_) => lower_addr_of(fl, h, hp, ts, c, e, &[], None, false),
+        HExprKind.Binary(b) => {
+            if heq(hp, b.op, "land") or heq(hp, b.op, "lor") {
+                return lower_short_circuit(fl, h, hp, ts, c, e)
+            }
+            if is_deep_eq(h, hp, ts, b)? { return lower_deep_eq(fl, h, hp, ts, c, e) }
+            lower_rvalue_expr(fl, h, hp, ts, c, e)
+        },
+        HExprKind.Unary(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.Cast(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.StructLit(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.MakeEnum(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.ErrorName(_) => lower_rvalue_expr(fl, h, hp, ts, c, e),
+        HExprKind.ErrWiden(_) => {
+            let m = (*fl.ctx.widened.get(&e)?) ?? return Err(LOWER_ERROR)
+            lower_match(fl, h, hp, ts, c, m)
+        },
+        HExprKind.Match(_) => lower_match(fl, h, hp, ts, c, e),
+        HExprKind.IndexGet(_) => lower_index_get(fl, h, hp, ts, c, e),
+        HExprKind.SliceGet(_) => lower_slice_get(fl, h, hp, ts, c, e),
+        HExprKind.Subslice(_) => lower_subslice(fl, h, hp, ts, c, e),
+        HExprKind.IntConvert(_) => lower_int_convert(fl, h, hp, ts, c, e),
+        HExprKind.NumConvert(_) => lower_num_convert(fl, h, hp, ts, c, e),
+        HExprKind.CheckedArith(_) => lower_checked(fl, h, hp, ts, c, e),
+        HExprKind.IntOp(_) => lower_int_op(fl, h, hp, ts, c, e),
+        HExprKind.Coerce(_) => lower_coerce(fl, h, hp, ts, c, e),
+        HExprKind.Call(_) => lower_call(fl, h, hp, ts, c, e),
+        HExprKind.Block(_) => lower_block(fl, h, hp, ts, c, e),
+        HExprKind.If(_) => lower_if(fl, h, hp, ts, c, e),
+        HExprKind.Loop(_) => lower_loop(fl, h, hp, ts, c, e),
+        HExprKind.While(_) => lower_while(fl, h, hp, ts, c, e),
+        HExprKind.For(_) => lower_for(fl, h, hp, ts, c, e),
+        HExprKind.Unrolled(_) => lower_unrolled(fl, h, hp, ts, c, e),
+        HExprKind.Break(_) => lower_break(fl, h, hp, ts, c, e),
+        HExprKind.Continue(_) => lower_continue(fl, h, hp, ts, c, e),
+        HExprKind.Return(_) => lower_return(fl, h, hp, ts, c, e),
+        HExprKind.FnRef(r) => {
+            // A function's address is a constant (D-090); a function outside
+            // the program is a signature stub in `check_only` mode.
+            let cir.Callee.Fn(f) = callee(fl, h, hp, ts, c, hir.Callee.Fn(r.func))? else {
+                return Err(LOWER_ERROR)
+            }
+            let k = c.add_const(cir.ConstValue.Fn(f), x.ty, Some(x.span))?
+            Ok(Operand.Const(k))
+        },
+        HExprKind.ExternRef(r) => {
+            let cal = callee(fl, h, hp, ts, c, hir.Callee.Extern(r.ext))?
+            let cir.Callee.Extern(xid) = cal else { return Err(LOWER_ERROR) }
+            let k = c.add_const(cir.ConstValue.Extern(xid), x.ty, Some(x.span))?
+            Ok(Operand.Const(k))
+        },
+        HExprKind.CallIndirect(_) => lower_call_indirect(fl, h, hp, ts, c, e),
+        HExprKind.MakeView(_) => lower_make_view(fl, h, hp, ts, c, e),
+        HExprKind.CallView(_) => lower_call_view(fl, h, hp, ts, c, e),
+        HExprKind.ViewConst(_) => lower_view_const(fl, h, hp, ts, c, e),
+        HExprKind.Upcast(_) => lower_upcast(fl, h, hp, ts, c, e),
+        HExprKind.IntrinsicCall(_) => lower_intrinsic(fl, h, hp, ts, c, e),
+        HExprKind.VectorOp(_) => lower_vector(fl, h, hp, ts, c, e),
+        HExprKind.ComptimeBuiltin(_) => lower_comptime_builtin(fl, h, hp, ts, c, e),
+        HExprKind.TypeValue(_) => {
+            if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+            let k = c.add_const(cir.ConstValue.Nothing, types.TYPE, Some(x.span))?
+            Ok(Operand.Const(k))
+        },
+        HExprKind.TypeExpr(_) => {
+            if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+            let k = c.add_const(cir.ConstValue.Nothing, types.TYPE, Some(x.span))?
+            Ok(Operand.Const(k))
+        },
+        HExprKind.TypeOp(_) => lower_opaque_children(fl, h, hp, ts, c, e, true),
+        // A type constructor's result is an opaque `type`; another lazy call's (decision
+        // comptime-lazy-instances) is a value of its declared result type.
+        HExprKind.DynCall(_) => lower_opaque_children(fl, h, hp, ts, c, e, x.ty == types.TYPE),
+        HExprKind.Opaque(_) => lower_opaque(fl, h, hp, ts, c, e),
+        HExprKind.Quote(_) => lower_quote(fl, h, hp, ts, c, e),
+        HExprKind.Meta(_) => lower_opaque_children(fl, h, hp, ts, c, e, false),
+        HExprKind.MetaValue(_) => lower_opaque_children(fl, h, hp, ts, c, e, false),
+        HExprKind.Reflect(_) => lower_opaque_children(fl, h, hp, ts, c, e, false),
+    }
+}
+
+/// The comptime-only arms of `lower_operand` (D-145, D-153, D-154, D-173):
+/// the children are used; the result is an opaque `type` (`as_type`) or a
+/// value of the expression's type for the checkers.
+@recursive(max_depth = 1024)
+pub fn lower_opaque_children(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    as_type: bool,
+) Abort!Operand {
+    if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+    let x = hx(h, e)?
+    errdefer var kids = List(hir.ExprId).init(h.alloc)
+    expr_children(h, e, &mut kids)?
+    for k in kids.as_slice() {
+        let v = lower_operand(fl, h, hp, ts, c, k)?
+        let ks = (hx(h, k)?).span
+        discard_if_value(fl, c, ts, v, Some(ks))?
+    }
+    kids.deinit()
+    if as_type {
+        let k = c.add_const(cir.ConstValue.Nothing, types.TYPE, Some(x.span))?
+        return Ok(Operand.Const(k))
+    }
+    let is_meta = match x.kind {
+        HExprKind.Reflect(_) => false,
+        _ => true,
+    }
+    if is_meta and no_value(ts, x.ty) { return nothing(c, types.VOID) }
+    let k = nothing(c, x.ty)?
+    rvalue_to_temp(fl, c, ts, use_of(k), x.ty, Some(x.span))
+}
+
+/// `p.read()` (D-150): one `Assign` marked `raw` moves the pointee out.
+@recursive(max_depth = 1024)
+pub fn lower_raw_read(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let base = match x.kind {
+        HExprKind.Deref(d) => d.base,
+        _ => return Err(LOWER_ERROR),
+    }
+    let op = lower_operand(fl, h, hp, ts, c, base)?
+    if op_ty(fl, c, ts, op)? == types.NEVER { return dead_operand(fl, h, hp, ts, c, x.ty) }
+    let bs = (hx(h, base)?).span
+    let t = operand_to_temp_local(fl, c, ts, op, Some(bs))?
+    let src = c.deref(cir.local_place(cir.LocalId.try_from(t)?))?
+    let dest = cir.local_place(cir.LocalId.try_from(new_temp(fl, c, x.ty, Some(x.span))?)?)
+    let rv = read_place(fl, h, hp, ts, c, src)?
+    emit(fl, cir.Inst.Assign(cir.Assign {
+        dest: dest,
+        value: use_of(rv),
+        span: Some(x.span),
+        proven: false,
+        raw: true
+    }))?
+    use_place(fl, c, ts, dest)
+}
+
+pub fn read_dyn(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    op: Operand,
+) Abort!Operand {
+    if op is Operand.Const(_) {
+        return Ok(op)
+    }
+    if not has_dyn_index(h, ts, e) { return Ok(op) }
+    let sp = (hx(h, e)?).span
+    to_temp(fl, c, ts, op, Some(sp))
+}
+
+/// By-value read of a place; a `never` place is an empty infinite loop
+/// (D-051).
+pub fn read_place(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    p: Place,
+) Abort!Operand {
+    if place_ty(fl, c, ts, p)? == types.NEVER {
+        let spin = fl.b.new_block()?
+        goto(fl, spin, None)?
+        fl.b.switch_to(spin)
+        goto(fl, spin, None)?
+        start_dead_block(fl)?
+        return nothing(c, types.NEVER)
+    }
+    use_place(fl, c, ts, p)
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_rvalue_expr(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    defer var pending = Pending.init(h.alloc)
+    let rv = lower_rvalue(fl, h, hp, ts, c, e, &mut pending)?
+    let op = rvalue_to_temp(fl, c, ts, rv, x.ty, Some(x.span))?
+    finish_pending(fl, &mut pending, Some(x.span))?
+    Ok(op)
+}
+
+/// `ids` as an operand list of the arena.
+pub fn ops_range(c: &mut Cir, ops: &List(Operand)) Abort!Range { c.add_ops(&ops) }
+
+/// Evaluate the operands of `e` and return the rvalue computing it; the
+/// caller emits the consuming Assign, then `finish_pending`.
+@recursive(max_depth = 1024)
+pub fn lower_rvalue(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+    pending: &mut Pending,
+) Abort!Rvalue {
+    let x = hx(h, e)?
+    defer var ops = List(Operand).init(h.alloc)
+    let rv = match x.kind {
+        HExprKind.Binary(b) => {
+            if heq(hp, b.op, "land") or heq(hp, b.op, "lor") or is_deep_eq(h, hp, ts, b)? {
+                use_of(lower_operand(fl, h, hp, ts, c, e)?)
+            } else {
+                let args = [b.lhs, b.rhs]
+                lower_args(fl, h, hp, ts, c, &args, None, &[], false, pending, false, &mut ops)?
+                let lt = hty(h, b.lhs)?
+                let a0 = *ops.get(0)?
+                let a1 = *ops.get(1)?
+                let is_tuple = match ts.kind(lt) {
+                    Ty.Tuple(_) => true,
+                    _ => false,
+                }
+                if is_tuple {
+                    tuple_compare(fl, h, hp, ts, c, b.op, a0, a1, lt, Some(x.span))?
+                } else {
+                    let site = op_site(h, hp, ts, c, e)?
+                    let op = copy_text(c, hp, b.op)?
+                    Rvalue.BinOp(cir.BinOp { op: op, lhs: a0, rhs: a1, ty: lt, site: site })
+                }
+            }
+        },
+        HExprKind.Unary(u) => {
+            let ot = hty(h, u.operand)?
+            var site: ?cir.OpSite = None
+            if heq(hp, u.op, "neg") and is_integer(ts, ot) {
+                site = Some(cir.OpSite {
+                    span: x.span,
+                    text: c.add_text("-")?,
+                    help: diagnostics.EMPTY
+                })
+            }
+            let v = lower_operand(fl, h, hp, ts, c, u.operand)?
+            Rvalue.UnOp(cir.UnOp { op: copy_text(c, hp, u.op)?, operand: v, ty: ot, site: site })
+        },
+        HExprKind.Cast(ca) => {
+            let et = hty(h, ca.expr)?
+            if ts.enum_of(et).is_some() {
+                var ep = cir.local_place(0)
+                if hir_walk.is_place(h, ts, ca.expr) and not has_dyn_index(h, ts, ca.expr) {
+                    ep = lower_place(fl, h, hp, ts, c, ca.expr, false)?
+                } else {
+                    let v = lower_operand(fl, h, hp, ts, c, ca.expr)?
+                    let es = (hx(h, ca.expr)?).span
+                    ep = cir.local_place(
+                        cir.LocalId.try_from(operand_to_temp_local(fl, c, ts, v, Some(es))?)?,
+                    )
+                }
+                let tag_ty = tag_type_of(ts, et)
+                let d = rvalue_to_temp(
+                    fl,
+                    c,
+                    ts,
+                    Rvalue.Discriminant(cir.Discriminant { place: ep }),
+                    tag_ty,
+                    Some(x.span),
+                )?
+                Rvalue.Cast(cir.Cast { operand: d, from_ty: tag_ty, to_ty: x.ty, site: None })
+            } else {
+                let v = lower_operand(fl, h, hp, ts, c, ca.expr)?
+                Rvalue.Cast(cir.Cast { operand: v, from_ty: et, to_ty: x.ty, site: None })
+            }
+        },
+        HExprKind.MakeEnum(me) => {
+            var payload: ?Operand = None
+            if me.payload is Some(p) {
+                let args = [p]
+                lower_args(fl, h, hp, ts, c, &args, None, &[], true, pending, false, &mut ops)?
+                payload = Some(*ops.get(0)?)
+            }
+            let k = u32.try_from(me.variant)?
+            Rvalue.MakeEnum(cir.MakeEnum { ty: x.ty, variant: k, payload: payload })
+        },
+        HExprKind.ErrorName(en) => {
+            let k = set_variant(fl, ts, x.ty, hp.get(en.name))?
+            Rvalue.MakeEnum(cir.MakeEnum { ty: x.ty, variant: k, payload: None })
+        },
+        HExprKind.StructLit(sl) => {
+            lower_args(
+                fl,
+                h,
+                hp,
+                ts,
+                c,
+                h.exprs_of(sl.fields),
+                None,
+                &[],
+                true,
+                pending,
+                false,
+                &mut ops,
+            )?
+            let r = ops_range(c, &ops)?
+            let um = i32.try_from(sl.union_member) ?? -1
+            Rvalue.MakeStruct(cir.MakeStruct { struct_: sl.struct_, fields: r, union_member: um })
+        },
+        HExprKind.TupleLit(t) => {
+            lower_args(
+                fl,
+                h,
+                hp,
+                ts,
+                c,
+                h.exprs_of(t.elems),
+                None,
+                &[],
+                true,
+                pending,
+                false,
+                &mut ops,
+            )?
+            Rvalue.MakeAggregate(cir.MakeAggregate { ty: x.ty, fields: ops_range(c, &ops)? })
+        },
+        HExprKind.ArrayLit(t) => {
+            lower_args(
+                fl,
+                h,
+                hp,
+                ts,
+                c,
+                h.exprs_of(t.elems),
+                None,
+                &[],
+                true,
+                pending,
+                false,
+                &mut ops,
+            )?
+            Rvalue.MakeAggregate(cir.MakeAggregate { ty: x.ty, fields: ops_range(c, &ops)? })
+        },
+        HExprKind.ArrayRepeat(r) => {
+            let v = lower_operand(fl, h, hp, ts, c, r.base)?
+            Rvalue.RepeatArray(cir.RepeatArray {
+                ty: x.ty,
+                operand: v,
+                count: u64.try_from(r.count) ?? 0
+            })
+        },
+        HExprKind.MakeSlice(ms) => {
+            let ptr = lower_operand(fl, h, hp, ts, c, ms.ptr)?
+            let st = c.int_op(ms.start as i128, types.USIZE)?
+            let ln = c.int_op(ms.length as i128, types.USIZE)?
+            Rvalue.MakeSlice(cir.MakeSlice {
+                ty: x.ty,
+                ptr: ptr,
+                start: st,
+                len: ln,
+                end: None,
+                site: None
+            })
+        },
+        HExprKind.RawAddr(ra) => {
+            let raw_mut = match ts.kind(x.ty) {
+                Ty.RawPtr(r) => r.mut_,
+                _ => false,
+            }
+            let p = lower_place(fl, h, hp, ts, c, ra.place, raw_mut)?
+            Rvalue.RawAddr(cir.RawAddr { place: p, ty: x.ty })
+        },
+        HExprKind.BitCast(bc) => {
+            let v = lower_operand(fl, h, hp, ts, c, bc.expr)?
+            Rvalue.BitCast(cir.BitCast { operand: v, from_ty: hty(h, bc.expr)?, to_ty: x.ty })
+        },
+        HExprKind.AddrOf(a) => {
+            if hir_walk.is_place(h, ts, a.place) {
+                let p = lower_place(fl, h, hp, ts, c, a.place, a.mut_)?
+                Rvalue.Ref(cir.Ref { place: p, mut_: a.mut_, two_phase: false })
+            } else {
+                use_of(lower_operand(fl, h, hp, ts, c, e)?)
+            }
+        },
+        _ => use_of(lower_operand(fl, h, hp, ts, c, e)?),
+    }
+    Ok(rv)
+}

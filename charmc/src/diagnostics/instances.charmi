@@ -1,0 +1,511 @@
+import diagnostics.Abort
+// instances: instance notes and the pre-check's C003.
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.NONE
+import diagnostics.Seen
+import diagnostics.Severity
+import diagnostics.Span
+import diagnostics.TAG_AT_CALLER
+import diagnostics.Text
+import diagnostics.code_of
+import diagnostics.in_std_file
+import std.collections.List
+import std.mem
+
+/// An error reported in nested instances names at most this many of them.
+pub const MAX_INSTANCE_NOTES: u32 = 8
+
+pub const INSTANCE_NOTE_PREFIX: []u8 = "in the instance `"
+
+pub const MORE_INSTANCES_PREFIX: []u8 = "also reported for "
+
+/// The codes the generic pre-check turns into L0006 (spec 6.2).
+pub const LINEARITY_CODES: [_][]u8 = [
+    "L0001",
+    "L0101",
+    "L0002",
+    "L0102",
+    "L0003",
+    "L0004",
+    "L0103",
+    "L0104",
+    "L0105",
+    "L0201",
+    "L0106",
+    "L0202",
+]
+
+pub fn is_linearity_code(code: []u8) bool {
+    for c in &LINEARITY_CODES {
+        if c == code { return true }
+    }
+    false
+}
+
+// The used bytes of a code (`""` for a code-less note).
+pub fn code_text(c: &[5]u8) []u8 {
+    let s: []u8 = c
+    if c[0] == 0 { return "" }
+    s
+}
+
+/// The instance notes of diagnostic `id`.
+pub fn instance_note_count(ds: &Diagnostics, id: u32) u32 {
+    var n: u32 = 0
+    var k = match ds.all.get(id as usize) {
+        Some(d) => d.notes_first,
+        None => NONE,
+    }
+    while k != NONE {
+        let node = ds.notes.get(k as usize) ?? break
+        let t = ds.pool.get(node.text)
+        if mem.starts_with(t, INSTANCE_NOTE_PREFIX) or mem.starts_with(t, "... in ") {
+            n +%= 1
+        }
+        k = node.next
+    }
+    n
+}
+
+/// The `instance_seen` entry of diagnostic `id` (what makes two errors of
+/// different instances the same error), with count 0.
+pub fn instance_key(ds: &Diagnostics, id: u32) Seen {
+    let d = ds.all.get(id as usize)
+        ?? return Seen {
+            has_span: false,
+            path: EMPTY,
+            start: 0,
+            end: 0,
+            code: [0u8] ** 5,
+            message: EMPTY,
+            diag: NONE,
+            count: 0,
+        }
+    let path = if d.has_span {
+        match ds.files.get(d.span.file as usize) {
+            Some(f) => f.path,
+            None => EMPTY,
+        }
+    } else {
+        EMPTY
+    }
+    Seen {
+        has_span: d.has_span,
+        path: path,
+        start: d.span.start,
+        end: d.span.end,
+        code: d.code,
+        message: d.message,
+        diag: id,
+        count: 0,
+    }
+}
+
+// The index in `ds.seen` of the entry with `key`'s key.
+pub fn find_seen(ds: &Diagnostics, key: &Seen) ?usize {
+    var i: usize = 0
+    for s in ds.seen {
+        if s.has_span == key.has_span and
+            &s.code == &key.code and
+            (not s.has_span or
+                (s.start == key.start and s.end == key.end and ds.text_eq(s.path, key.path))) and
+            ds.text_eq(s.message, key.message) {
+            return Some(i)
+        }
+        i +%= 1
+    }
+    None
+}
+
+// `del diags.instance_seen[instance_key(d)]` when the entry is `d`'s.
+pub fn forget_seen(ds: &mut Diagnostics, id: u32) void {
+    let key = instance_key(ds, id)
+    if find_seen(ds, &key) is Some(i) {
+        let mine = match ds.seen.get(i) {
+            Some(s) => s.diag == id,
+            None => false,
+        }
+        if mine { let _ = ds.seen.swap_remove(i) }
+    }
+}
+
+pub fn is_error(ds: &Diagnostics, id: u32) bool {
+    match ds.all.get(id as usize) {
+        Some(d) => match d.severity {
+            Severity.Error => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The errors reported since live diagnostic `first` in the standard
+/// library's code move to `at`, the user's code that made the instance
+/// (D-2622): the user sees their own line, and the library's line stays as
+/// a secondary label with the error's label.
+pub fn move_std_errors_to(ds: &mut Diagnostics, first: u32, at: Span) Abort!void {
+    if in_std_file(ds, Some(at)) { return Ok() }
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        i += 1
+        if not is_error(ds, id) { continue }
+        let d = *(ds.get(id) ?? continue)
+        if not d.has_span or not in_std_file(ds, Some(d.span)) { continue }
+        let m = ds.mark()
+        ds.push("in the standard library: ")?
+        ds.push_text(d.label)?
+        let lib_label = ds.since(m)
+        ds.add_secondary(id, d.span, lib_label)?
+        let label = ds.text("reported here, where the library was used")?
+        if ds.all.get_mut(id as usize) is Some(dm) {
+            dm.span = at
+            dm.label = label
+        }
+    }
+    Ok()
+}
+
+/// The errors reported since live diagnostic `first` were found in an
+/// instance (D-150): each gets `notes`, at most MAX_INSTANCE_NOTES in all,
+/// and one with the same code, span and message as an error of another
+/// instance is dropped, counted in a note of the first.
+pub fn note_instance_errors(ds: &mut Diagnostics, first: u32, notes: []Text) Abort!void {
+    note_errors_of_instance(ds, first, notes, false)
+}
+
+/// `note_instance_errors` for an instance the standard library made of its
+/// own function: an error at the user's code gets no note of it (the user's
+/// call is in an outer instance's note; ergo-staticmap).
+pub fn note_library_instance_errors(ds: &mut Diagnostics, first: u32, notes: []Text) Abort!void {
+    note_errors_of_instance(ds, first, notes, true)
+}
+
+pub fn note_errors_of_instance(
+    ds: &mut Diagnostics,
+    first: u32,
+    notes: []Text,
+    skip_user: bool,
+) Abort!void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        if not is_error(ds, id) {
+            i += 1
+            continue
+        }
+        let (is_l0006, at_user, at_caller) = match ds.all.get(id as usize) {
+            Some(d) => (
+                &d.code == "L0006",
+                d.has_span and not in_std_file(ds, Some(d.span)),
+                d.tag == TAG_AT_CALLER,
+            ),
+            None => (false, false, false),
+        }
+        if not is_l0006 and not at_caller and not (skip_user and at_user) {
+            for note in notes {
+                let c = instance_note_count(ds, id)
+                if c < MAX_INSTANCE_NOTES {
+                    ds.add_note(id, note)?
+                } else if c == MAX_INSTANCE_NOTES {
+                    let t = ds.text("... in more instances")?
+                    ds.add_note(id, t)?
+                }
+            }
+        }
+        let key = instance_key(ds, id)
+        match find_seen(ds, &key) {
+            Some(k) => {
+                let (fid, cnt) = match ds.seen.get(k) {
+                    Some(s) => (s.diag, s.count),
+                    None => return Err(Abort.Internal),
+                }
+                if fid != id {
+                    let cnt2 = cnt +% 1
+                    if ds.seen.get_mut(k) is Some(s) {
+                        s.count = cnt2
+                    }
+                    ds.drop_notes_with(fid, MORE_INSTANCES_PREFIX)
+                    let m = ds.mark()
+                    ds.push(MORE_INSTANCES_PREFIX)?
+                    ds.push_u64(cnt2 as u64)?
+                    ds.push(if cnt2 == 1 { " more instance" } else { " more instances" })?
+                    let t = ds.since(m)
+                    ds.add_note(fid, t)?
+                    ds.remove_at(i)
+                    continue
+                }
+            },
+            None => match ds.seen.push(key) {
+                Ok(_) => {},
+                Err(_) => return Err(Abort.OutOfMemory),
+            },
+        }
+        i += 1
+    }
+    Ok()
+}
+
+/// The diagnostics reported since live diagnostic `first` while
+/// pre-checking the generic `fn_name` (spec 6.2, D-148): each linearity
+/// error becomes one L0006, every other pre-check error is dropped (kept
+/// and unmarked under `full`, unless an artefact).  True if anything was
+/// reported or dropped.
+pub fn precheck_errors(
+    ds: &mut Diagnostics,
+    first: u32,
+    fn_name: Text,
+    name_span: ?Span,
+    params: []Text,
+    full: bool,
+) Abort!bool {
+    defer var kept = List(u32).init(ds.alloc())
+    errdefer var labs = List(Label).init(ds.alloc())
+    var dropped = false
+    let m = ds.mark()
+    var k: usize = 0
+    for p in params {
+        if k > 0 { ds.push(", ")? }
+        ds.push("`")?
+        ds.push_text(p)?
+        ds.push("`")?
+        k +%= 1
+    }
+    let names = ds.since(m)
+    let first_param = match params.get(0) {
+        Some(p) => *p,
+        None => ds.text("T")?,
+    }
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let d = *ds.all.get(id as usize)?
+        let err = match d.severity {
+            Severity.Error => true,
+            _ => false,
+        }
+        if not err or not d.precheck {
+            push_u32(&mut kept, id)?
+        } else if is_linearity_code(&d.code) {
+            let code = code_text(&d.code)
+            let mm = ds.mark()
+            ds.push("`")?
+            ds.push_text(fn_name)?
+            ds.push("` fails the linear pre-check (")?
+            ds.push(code)?
+            ds.push("): ")?
+            let msg = ds.pool.get(d.message)
+            let first_b = *(msg.get(0) ?? &0u8)
+            let lower_first = first_b >= 65 and first_b <= 90
+            push_lowered(ds, d.message, lower_first)?
+            let message = ds.since(mm)
+            let c = ds.make(
+                "L0006",
+                Severity.Error,
+                message,
+                if d.has_span { Some(d.span) } else { None },
+                d.label,
+                None,
+            )?
+            ds.labels_of(id, &mut labs)?
+            for lab in labs.iter() { ds.add_secondary(c, lab.span, lab.message)? }
+            if name_span is Some(ns) {
+                let lm = ds.mark()
+                ds.push("pre-checked with ")?
+                ds.push_text(names)?
+                ds.push(" linear")?
+                let lt = ds.since(lm)
+                ds.add_secondary(c, ns, lt)?
+            }
+            let nm = ds.mark()
+            ds.push("a `pub` or constrained generic is checked once with ")?
+            ds.push_text(names)?
+            ds.push(
+                " treated as an unknown linear type, so that it works for every type argument (the rule broken is ",
+            )?
+            ds.push(code)?
+            ds.push(")")?
+            let nt = ds.since(nm)
+            ds.add_note(c, nt)?
+            let hm = ds.mark()
+            ds.push(
+                "consume the value on every path, or begin the body with `comptime assert_free(",
+            )?
+            ds.push_text(first_param)?
+            ds.push(")` if the function only works for free types (spec 6.2, decisions D-148)")?
+            let ht = ds.since(hm)
+            ds.set_help(c, ht)
+            if ds.all.get_mut(c as usize) is Some(cd) {
+                cd.stage = d.stage
+            }
+            push_u32(&mut kept, c)?
+            dropped = true
+        } else if full and not d.artefact {
+            if ds.all.get_mut(id as usize) is Some(dd) {
+                dd.precheck = false
+            }
+            push_u32(&mut kept, id)?
+            dropped = true
+        } else {
+            dropped = true
+        }
+        i += 1
+    }
+    labs.deinit()
+    i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let pre = match ds.all.get(id as usize) {
+            Some(d) => d.precheck,
+            None => false,
+        }
+        if is_error(ds, id) and pre { forget_seen(ds, id) }
+        i += 1
+    }
+    ds.truncate_items(first)
+    for id in kept.iter() { ds.push_item(*id)? }
+    Ok(dropped)
+}
+
+pub fn push_u32(l: &mut List(u32), x: u32) Abort!void {
+    match l.push(x) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+// Appends text `t`, its first byte lowered (ASCII) when `lower`.
+pub fn push_lowered(ds: &mut Diagnostics, t: Text, lower: bool) Abort!void {
+    if t.len == 0 { return Ok() }
+    if lower {
+        let b = *(ds.pool.get(t).get(0) ?? return Ok())
+        ds.pool.push_byte(b +% 32)?
+        return ds.push_text(Text { start: t.start +% 1, len: t.len -% 1 })
+    }
+    ds.push_text(t)
+}
+
+/// A key of `iteration_notes`'s `seen` set (one set per checked function).
+pub const IterKey = struct {
+    pub code: [5]u8,
+    pub has_span: bool,
+    pub path: Text,
+    pub start: u32,
+    pub end: u32,
+    pub message: Text,
+}
+
+/// An error a CIR checker found in a block of unrolled `comptime for`
+/// iterations (D-156, D-161): false if the same (code, span, message) was
+/// already reported for this function (drop it), else true with its notes
+/// in `out` -- "in the `comptime for` iteration `f = x`", one per label.
+pub fn iteration_notes(
+    ds: &mut Diagnostics,
+    seen: &mut List(IterKey),
+    iterations: []Text,
+    code: []u8,
+    sp: ?Span,
+    message: Text,
+    out: &mut List(Text),
+) Abort!bool {
+    out.clear()
+    if iterations.len == 0 { return Ok(true) }
+    let key = match sp {
+        Some(s) => IterKey {
+            code: code_of(code),
+            has_span: true,
+            path: match ds.files.get(s.file as usize) {
+                Some(f) => f.path,
+                None => EMPTY,
+            },
+            start: s.start,
+            end: s.end,
+            message: message,
+        },
+        None => IterKey {
+            code: code_of(code),
+            has_span: false,
+            path: EMPTY,
+            start: 0,
+            end: 0,
+            message: message
+        },
+    }
+    for k in seen {
+        if &k.code == &key.code and
+            k.has_span == key.has_span and
+            k.start == key.start and
+            k.end == key.end and
+            ds.text_eq(k.path, key.path) and
+            ds.text_eq(k.message, key.message) {
+            return Ok(false)
+        }
+    }
+    if seen.push(key) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    for label in iterations {
+        let m = ds.mark()
+        ds.push("in the `comptime for` iteration `")?
+        ds.push_text(label)?
+        ds.push("`")?
+        let t = ds.since(m)
+        if out.push(t) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok(true)
+}
+
+/// Drops the errors reported since live diagnostic `first` while the
+/// generic pre-check ran; the others stay (D-153, D-161).
+pub fn drop_precheck_errors(ds: &mut Diagnostics, first: u32) void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let pre = match ds.all.get(id as usize) {
+            Some(d) => d.precheck,
+            None => false,
+        }
+        if pre and is_error(ds, id) {
+            forget_seen(ds, id)
+            ds.remove_at(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+/// `drop_precheck_errors` for the pre-check errors that are not linearity errors (those become L0006).
+pub fn drop_hidden_precheck_errors(ds: &mut Diagnostics, first: u32) void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        let hidden = match ds.all.get(id as usize) {
+            Some(d) => d.precheck and not is_linearity_code(&d.code),
+            None => false,
+        }
+        if hidden and is_error(ds, id) {
+            forget_seen(ds, id)
+            ds.remove_at(i)
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Drops every error reported since live diagnostic `first` (D-193).
+pub fn drop_errors_since(ds: &mut Diagnostics, first: u32) void {
+    var i = first
+    while i < ds.len() {
+        let id = ds.item(i)
+        if is_error(ds, id) {
+            forget_seen(ds, id)
+            ds.remove_at(i)
+            continue
+        }
+        i += 1
+    }
+}

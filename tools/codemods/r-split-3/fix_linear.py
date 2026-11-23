@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make `pub mut` (D-2740) the fields of a linear type that code moved by `charmc move` now changes from another
+"""Make `pub mut` (write access from other modules) the fields of a linear type that code moved by `charmc move` now changes from another
 module (T0601 "cannot assign to `x.f`", T0602 "cannot borrow `x.f` as mutable": "a field of the linear type `M.T`,
 read-only outside its module").
 

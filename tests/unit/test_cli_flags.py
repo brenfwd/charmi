@@ -1,9 +1,11 @@
-"""cli.charmi's LONG_FLAGS (what `unknown_option` suggests from) names every long flag of the FLAGS table (FT1).
+"""cli.charmi's LONG_FLAGS (what `unknown_option` suggests from) names every long flag of the FLAGS table (FT1, in
+cli/flags.charmi).
 
 `parse_args` looks flags up in FLAGS; LONG_FLAGS is a separate string, so this keeps the two from drifting."""
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import unittest
@@ -12,8 +14,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 
 def cli_text() -> str:
-    with open(os.path.join(ROOT, "charmc", "src", "cli.charmi"), encoding="utf-8") as f:
-        return f.read()
+    """cli.charmi and its modules (cli/*.charmi), one text."""
+    src = os.path.join(ROOT, "charmc", "src")
+    paths = [os.path.join(src, "cli.charmi")] + sorted(glob.glob(os.path.join(src, "cli", "*.charmi")))
+    return "\n".join(open(p, encoding="utf-8").read() for p in paths)
 
 
 def long_flags(text: str) -> set[str]:
