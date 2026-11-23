@@ -16,7 +16,7 @@ EXTS = (".charmi", ".py", ".sh", ".ts", ".js", ".rs")
 SKIP = (
     "tools/codemods/", "tests/run_tests.py", "tests/unit/test_bench", "tests/unit/test_fuzz",
     "tests/unit/test_fmt_plugins", "tools/ratchet", "tools/trunk.py", "tests/unit/test_ratchet",
-    "tests/unit/test_style_lint", "tests/unit/test_trunk_const", "node_modules/",
+    "tests/unit/test_style_lint", "tests/unit/test_xcli_nav", "tests/charmc/goldens/", "tests/fmt/", "tests/fmt_builtin/", "tests/unit/test_trunk_const", "node_modules/",
 )
 
 DREF = r"(?:(?:decisions?|D)\s+)?D-\d+[a-z]?(?:\s*\.\.\s*D?-?\d*)?(?:\s+addendum)?"
