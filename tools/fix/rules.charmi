@@ -1,0 +1,346 @@
+// tools/fix/rules.charmi: the Python codemods that were still useful, as `charmi fix` rules (w23 fx-port).
+// Each rule with `examples` is checked by tests/charmc/test_fix_port.py: the rewrite, a second run that changes
+// nothing, comments kept, `before` and `after` type-checking.  Which codemods were ported and which retired, and
+// why: docs/checklists/w23-fx-port.md.
+//
+//     charmi fix --rule tools/fix/rules.charmi --typed PATH...   (verified: a rewrite that breaks the build is skipped)
+//     charmc fmt --rule tools/fix/rules.charmi --check PATH...   (one file at a time, untyped; prints the diff)
+//
+// A pattern cannot see every type (`.iter()` of a type with no iterator, a `dyn` view): those rules rely on the
+// verification of `charmi fix --typed`.
+import std.mem
+import std.syntax.Node
+import std.syntax.Rule
+import std.syntax.Text
+
+/// Where `from` sits in the loop header of `t` (the text before its first `{`), if it does.
+fn in_header(t: []u8, from: []u8) ?usize {
+    let at = mem.index_of_slice(u8, t, from) ?? return None
+    let brace = mem.index_of(u8, t, b'{') ?? return None
+    if at < brace { Some(at) } else { None }
+}
+
+/// The loop `t` with the `from` of its header replaced by `to`; the body is copied as written.
+fn swap_in_header(out: &mut Text, t: []u8, from: []u8, to: []u8) void {
+    let at = in_header(t, from) ?? return
+    out.add(t.slice(0, at) ?? "")
+    out.add(to)
+    out.add(t.slice(at +% from.len, t.len) ?? "")
+}
+
+/// The loop `t` over `v.iter_mut()` written `for x in &mut v`.
+fn iter_mut_to_ref(out: &mut Text, t: []u8) void {
+    let in_at = in_header(t, " in ") ?? return
+    let call = ".iter_mut() "
+    let call_at = in_header(t, call) ?? return
+    let subject = in_at +% 4
+    out.add(t.slice(0, subject) ?? "")
+    out.add("&mut ")
+    out.add(t.slice(subject, call_at) ?? "")
+    out.add(" ")
+    out.add(t.slice(call_at +% call.len, t.len) ?? "")
+}
+
+pub const rules = [
+    // m-defer-init: a binding and the release scheduled right after it are one `defer let`.
+    Rule {
+        name: "defer-let",
+        on: .Code("let $x = $init; defer $x.deinit()"),
+        action: .Rewrite,
+        message: "bind and schedule the release together",
+        rewrite: "defer let $x = $init",
+        examples: &[
+            (
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) usize {\n    let l = List(u8).init(a)\n    defer l.deinit()  // freed at the end\n    l.len\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) usize {\n    defer let l = List(u8).init(a)  // freed at the end\n    l.len\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "defer-var",
+        on: .Code("var $x = $init; defer $x.deinit()"),
+        action: .Rewrite,
+        message: "bind and schedule the release together",
+        rewrite: "defer var $x = $init",
+        examples: &[
+            (
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !void {\n    var l = List(u8).init(a)\n    defer l.deinit()\n    l.push(1)\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !void {\n    defer var l = List(u8).init(a)\n    l.push(1)\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "errdefer-let",
+        on: .Code("let $x = $init; errdefer $x.deinit()"),
+        action: .Rewrite,
+        message: "bind and schedule the release together",
+        rewrite: "errdefer let $x = $init",
+        examples: &[
+            (
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !List(u8) {\n    let l = List(u8).init(a)\n    errdefer l.deinit()\n    Ok(l)\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !List(u8) {\n    errdefer let l = List(u8).init(a)\n    Ok(l)\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "errdefer-var",
+        on: .Code("var $x = $init; errdefer $x.deinit()"),
+        action: .Rewrite,
+        message: "bind and schedule the release together",
+        rewrite: "errdefer var $x = $init",
+        examples: &[
+            (
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !List(u8) {\n    var l = List(u8).init(a)\n    errdefer l.deinit()\n    l.push(1)?\n    Ok(l)\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\nimport std.mem\n\nfn f(a: mem.Allocator) !List(u8) {\n    errdefer var l = List(u8).init(a)\n    l.push(1)?\n    Ok(l)\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // coerce-container-slice: a `List` passed where `[]T` is expected coerces.
+    Rule {
+        name: "as-slice-list-arg",
+        on: .Code("$f(($xs: List(_)).as_slice())"),
+        action: .Rewrite,
+        message: "a `List` coerces to a slice",
+        rewrite: "$f(&$xs)",
+        examples: &[
+            (
+                "import std.collections.List\n\nfn sum(s: []u8) usize { s.len }\n\nfn f(xs: &List(u8)) usize {\n    sum(xs.as_slice())  // total\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\n\nfn sum(s: []u8) usize { s.len }\n\nfn f(xs: &List(u8)) usize {\n    sum(&xs)  // total\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "as-slice-list-first-of-two",
+        on: .Code("$f(($xs: List(_)).as_slice(), $a)"),
+        action: .Rewrite,
+        message: "a `List` coerces to a slice",
+        rewrite: "$f(&$xs, $a)",
+        examples: &[
+            (
+                "import std.collections.List\n\nfn pad(s: []u8, n: usize) usize { s.len +% n }\n\nfn f(xs: &List(u8)) usize {\n    pad(xs.as_slice(), 2)\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\n\nfn pad(s: []u8, n: usize) usize { s.len +% n }\n\nfn f(xs: &List(u8)) usize {\n    pad(&xs, 2)\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // for-into-iter: a loop over a container is written without `.iter()`.
+    Rule {
+        name: "for-iter",
+        on: .For(.Each),
+        where: fn (n) { in_header(n.text, ".iter() ").is_some() },
+        action: .Rewrite,
+        message: "`for` takes the container",
+        help: "write `for x in v`",
+        fix: fn (n, out) { swap_in_header(out, n.text, ".iter() ", " ") },
+        examples: &[
+            (
+                "const BagIter = struct {\n    bag: &Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?u32 {\n        if self.i >= self.bag.items.len { return None }\n        let v = self.bag.items[self.i]\n        self.i +%= 1\n        Some(v)\n    }\n}\n\nconst BagIterMut = struct {\n    bag: &mut Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?&mut u32 {\n        if self.i >= self.bag.items.len { return None }\n        let i = self.i\n        self.i +%= 1\n        Some(&mut self.bag.items[i])\n    }\n}\n\nconst Bag = struct {\n    items: [3]u32,\n\n    pub fn iter(self: &Self) BagIter { BagIter { bag: self, i: 0 } }\n    pub fn iter_mut(self: &mut Self) BagIterMut { BagIterMut { bag: self, i: 0 } }\n}\n\nfn total() u32 {\n    let bag = Bag { items: [1, 2, 3] }\n    var s: u32 = 0\n    for x in bag.iter() {\n        s +%= x  // add\n    }\n    s\n}\n\npub fn main() void {}\n",
+                "const BagIter = struct {\n    bag: &Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?u32 {\n        if self.i >= self.bag.items.len { return None }\n        let v = self.bag.items[self.i]\n        self.i +%= 1\n        Some(v)\n    }\n}\n\nconst BagIterMut = struct {\n    bag: &mut Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?&mut u32 {\n        if self.i >= self.bag.items.len { return None }\n        let i = self.i\n        self.i +%= 1\n        Some(&mut self.bag.items[i])\n    }\n}\n\nconst Bag = struct {\n    items: [3]u32,\n\n    pub fn iter(self: &Self) BagIter { BagIter { bag: self, i: 0 } }\n    pub fn iter_mut(self: &mut Self) BagIterMut { BagIterMut { bag: self, i: 0 } }\n}\n\nfn total() u32 {\n    let bag = Bag { items: [1, 2, 3] }\n    var s: u32 = 0\n    for x in bag {\n        s +%= x  // add\n    }\n    s\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "for-iter-mut",
+        on: .For(.Each),
+        where: fn (n) { in_header(n.text, ".iter_mut() ").is_some() },
+        action: .Rewrite,
+        message: "`for` takes `&mut` of the container",
+        help: "write `for x in &mut v`",
+        fix: fn (n, out) { iter_mut_to_ref(out, n.text) },
+        examples: &[
+            (
+                "const BagIter = struct {\n    bag: &Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?u32 {\n        if self.i >= self.bag.items.len { return None }\n        let v = self.bag.items[self.i]\n        self.i +%= 1\n        Some(v)\n    }\n}\n\nconst BagIterMut = struct {\n    bag: &mut Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?&mut u32 {\n        if self.i >= self.bag.items.len { return None }\n        let i = self.i\n        self.i +%= 1\n        Some(&mut self.bag.items[i])\n    }\n}\n\nconst Bag = struct {\n    items: [3]u32,\n\n    pub fn iter(self: &Self) BagIter { BagIter { bag: self, i: 0 } }\n    pub fn iter_mut(self: &mut Self) BagIterMut { BagIterMut { bag: self, i: 0 } }\n}\n\nfn clear() void {\n    var bag = Bag { items: [1, 2, 3] }\n    for x in bag.iter_mut() {\n        *x = 0  // clear\n    }\n}\n\npub fn main() void {}\n",
+                "const BagIter = struct {\n    bag: &Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?u32 {\n        if self.i >= self.bag.items.len { return None }\n        let v = self.bag.items[self.i]\n        self.i +%= 1\n        Some(v)\n    }\n}\n\nconst BagIterMut = struct {\n    bag: &mut Bag,\n    i: usize,\n\n    pub fn next(self: &mut Self) ?&mut u32 {\n        if self.i >= self.bag.items.len { return None }\n        let i = self.i\n        self.i +%= 1\n        Some(&mut self.bag.items[i])\n    }\n}\n\nconst Bag = struct {\n    items: [3]u32,\n\n    pub fn iter(self: &Self) BagIter { BagIter { bag: self, i: 0 } }\n    pub fn iter_mut(self: &mut Self) BagIterMut { BagIterMut { bag: self, i: 0 } }\n}\n\nfn clear() void {\n    var bag = Bag { items: [1, 2, 3] }\n    for x in &mut bag {\n        *x = 0  // clear\n    }\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // drop-usize-range: `0usize..n` is `0..n` where the counter stays a `usize`.
+    Rule {
+        name: "drop-usize-range",
+        on: .For(.Range),
+        where: fn (n) { in_header(n.text, " 0usize..").is_some() },
+        action: .Rewrite,
+        message: "the `usize` suffix of a range start is inferred",
+        help: "write `0..n`",
+        fix: fn (n, out) { swap_in_header(out, n.text, " 0usize..", " 0..") },
+        examples: &[
+            (
+                "import std.collections.List\n\nfn f(xs: &List(u8)) u32 {\n    var n: u32 = 0\n    for i in 0usize..xs.len {\n        n = n +% (xs[i] as u32)  // add\n    }\n    n\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\n\nfn f(xs: &List(u8)) u32 {\n    var n: u32 = 0\n    for i in 0..xs.len {\n        n = n +% (xs[i] as u32)  // add\n    }\n    n\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // drop_inferable_T, 11x_comptime_arg: the type argument follows from the other arguments.
+    Rule {
+        name: "mem-eql-infer",
+        on: .Code("mem.eql($t, $a, $b)"),
+        action: .Rewrite,
+        message: "the element type of `mem.eql` is inferred",
+        rewrite: "mem.eql($a, $b)",
+        examples: &[
+            (
+                "import std.mem\n\nfn same(a: []u8, b: []u8) bool {\n    mem.eql(u8, a, b)  // equal\n}\n\npub fn main() void {}\n",
+                "import std.mem\n\nfn same(a: []u8, b: []u8) bool {\n    mem.eql(a, b)  // equal\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "mem-swap-infer",
+        on: .Code("mem.swap($t, $a, $b)"),
+        action: .Rewrite,
+        message: "the type of `mem.swap` is inferred",
+        rewrite: "mem.swap($a, $b)",
+        examples: &[
+            (
+                "import std.mem\n\nfn f(a: &mut u32, b: &mut u32) void {\n    mem.swap(u32, a, b)  // exchange\n}\n\npub fn main() void {}\n",
+                "import std.mem\n\nfn f(a: &mut u32, b: &mut u32) void {\n    mem.swap(a, b)  // exchange\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "mem-replace-infer",
+        on: .Code("mem.replace($t, $dst, $v)"),
+        action: .Rewrite,
+        message: "the type of `mem.replace` is inferred",
+        rewrite: "mem.replace($dst, $v)",
+        examples: &[
+            (
+                "import std.mem\n\nfn f(a: &mut u32) u32 {\n    mem.replace(u32, a, 7)  // take the old one\n}\n\npub fn main() void {}\n",
+                "import std.mem\n\nfn f(a: &mut u32) u32 {\n    mem.replace(a, 7)  // take the old one\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "expect-eq-infer",
+        on: .Code("testing.expect_eq($t, $a, $b)"),
+        action: .Rewrite,
+        message: "the type of `expect_eq` is inferred",
+        rewrite: "testing.expect_eq($a, $b)",
+        examples: &[
+            (
+                "import std.testing\n\ntest \"sum\" {\n    let a: u32 = 7\n    testing.expect_eq(u32, a, 3 + 4)?  // seven\n}\n\npub fn main() void {}\n",
+                "import std.testing\n\ntest \"sum\" {\n    let a: u32 = 7\n    testing.expect_eq(a, 3 + 4)?  // seven\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // method-macros-println: `println` and `print` are methods of a standard stream.
+    Rule {
+        name: "io-println-method",
+        on: .Code("io.println(&mut $x, $..args)"),
+        action: .Rewrite,
+        message: "call `println` on the stream",
+        rewrite: "$x.println($..args)",
+        examples: &[
+            (
+                "import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = env.stdout()\n    io.println(&mut out, \"n = {}\", 3)  // report\n}\n",
+                "import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = env.stdout()\n    out.println(\"n = {}\", 3)  // report\n}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "io-print-method",
+        on: .Code("io.print(&mut $x, $..args)"),
+        action: .Rewrite,
+        message: "call `print` on the stream",
+        rewrite: "$x.print($..args)",
+        examples: &[
+            (
+                "import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = env.stdout()\n    io.print(&mut out, \"n = {}\", 3)  // report\n}\n",
+                "import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n    var out = env.stdout()\n    out.print(\"n = {}\", 3)  // report\n}\n",
+            )
+        ],
+    },
+    // dyn-arg-views: an argument `&x` for a `dyn I` parameter makes the view itself.
+    Rule {
+        name: "dyn-view-mut",
+        on: .Code("dyn $i(&mut $x)"),
+        action: .Rewrite,
+        message: "the `dyn` view of an argument is implicit",
+        rewrite: "&mut $x",
+        examples: &[
+            (
+                "const Show = interface { fn show(self: &Self) u32 }\n\nconst Ctr = struct {\n    n: u32,\n    pub fn show(self: &Self) u32 { self.n }\n}\n\nfn shown(s: dyn &Show) u32 { s.show() }\n\nfn f() u32 {\n    var c = Ctr { n: 7 }\n    shown(dyn Show(&mut c))  // view\n}\n\npub fn main() void {}\n",
+                "const Show = interface { fn show(self: &Self) u32 }\n\nconst Ctr = struct {\n    n: u32,\n    pub fn show(self: &Self) u32 { self.n }\n}\n\nfn shown(s: dyn &Show) u32 { s.show() }\n\nfn f() u32 {\n    var c = Ctr { n: 7 }\n    shown(&mut c)  // view\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "dyn-view",
+        on: .Code("dyn $i(&$x)"),
+        action: .Rewrite,
+        message: "the `dyn` view of an argument is implicit",
+        rewrite: "&$x",
+        examples: &[
+            (
+                "const Show = interface { fn show(self: &Self) u32 }\n\nconst Ctr = struct {\n    n: u32,\n    pub fn show(self: &Self) u32 { self.n }\n}\n\nfn shown(s: dyn &Show) u32 { s.show() }\n\nfn f() u32 {\n    let c = Ctr { n: 7 }\n    shown(dyn Show(&c))  // view\n}\n\npub fn main() void {}\n",
+                "const Show = interface { fn show(self: &Self) u32 }\n\nconst Ctr = struct {\n    n: u32,\n    pub fn show(self: &Self) u32 { self.n }\n}\n\nfn shown(s: dyn &Show) u32 { s.show() }\n\nfn f() u32 {\n    let c = Ctr { n: 7 }\n    shown(&c)  // view\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // st3b_new_like: a list with the allocator and element type of another is `xs.new_like()`.
+    Rule {
+        name: "list-new-like",
+        on: .Code("List($t).init($xs.alloc)"),
+        action: .Rewrite,
+        message: "`new_like` makes a list with the same allocator",
+        rewrite: "$xs.new_like()",
+        examples: &[
+            (
+                "import std.collections.List\n\nfn f(xs: &List(u8)) List(u8) {\n    let ys = List(u8).init(xs.alloc)  // same allocator\n    ys\n}\n\npub fn main() void {}\n",
+                "import std.collections.List\n\nfn f(xs: &List(u8)) List(u8) {\n    let ys = xs.new_like()  // same allocator\n    ys\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    // idiom_opt_exit: `let x = match e { Some(v) => v, None => exit }` is `let x = e ?? exit`.
+    Rule {
+        name: "opt-exit-return",
+        on: .Code("let $x = match $e { Some($v) => $v, None => return }"),
+        action: .Rewrite,
+        message: "`??` leaves when there is no value",
+        rewrite: "let $x = $e ?? return",
+        examples: &[
+            (
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = match o { Some(v) => v, None => return }  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = o ?? return  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "opt-exit-return-value",
+        on: .Code("let $x = match $e { Some($v) => $v, None => return $r }"),
+        action: .Rewrite,
+        message: "`??` leaves when there is no value",
+        rewrite: "let $x = $e ?? return $r",
+        examples: &[
+            (
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) u8 {\n    for _ in 0..1 {\n        let a = match o { Some(v) => v, None => return 5 }  // value\n        use(a)\n    }\n    0\n}\n\npub fn main() void {}\n",
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) u8 {\n    for _ in 0..1 {\n        let a = o ?? return 5  // value\n        use(a)\n    }\n    0\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "opt-exit-break",
+        on: .Code("let $x = match $e { Some($v) => $v, None => break }"),
+        action: .Rewrite,
+        message: "`??` leaves when there is no value",
+        rewrite: "let $x = $e ?? break",
+        examples: &[
+            (
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = match o { Some(v) => v, None => break }  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = o ?? break  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+    Rule {
+        name: "opt-exit-continue",
+        on: .Code("let $x = match $e { Some($v) => $v, None => continue }"),
+        action: .Rewrite,
+        message: "`??` leaves when there is no value",
+        rewrite: "let $x = $e ?? continue",
+        examples: &[
+            (
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = match o { Some(v) => v, None => continue }  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+                "fn use(x: u8) void {}\n\nfn f(o: ?u8) void {\n    for _ in 0..1 {\n        let a = o ?? continue  // value\n        use(a)\n    }\n}\n\npub fn main() void {}\n",
+            )
+        ],
+    },
+]
