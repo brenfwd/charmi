@@ -311,20 +311,19 @@ ONE_LINE = "const K: i32 = 1 " + "".join(
 
 
 class LongLineTest(unittest.TestCase):
-    def test_line_index_is_not_quadratic_in_line_length(self):
+    def test_hover_along_one_long_line(self):
         # Positions on one 800 KB line (a string literal with an astral
-        # character in the middle): hovers along it are each O(1)-ish.
+        # character in the middle).  The work bound (no whole-line scan per
+        # position) is the `test` block of charmc/src/lsp/documents.charmi.
         text = 'const S = "' + "x" * 400000 + "😀" + "y" * 400000 + '" const K: i32 = 1\n'
         c = LspClient()
         try:
             c.initialize()
             d = Doc(c, "longline.charmi", text)
-            t0 = c.server_cpu_time()  # CPU time: robust on a loaded host
             for ch in range(0, 800010, 20000):
                 c.request("textDocument/hover", c.pos(d.uri, 0, ch))
             k = text.index("K: i32")
             h = d.hover(k)
-            self.assertLess(c.server_cpu_time() - t0, 2.0)
             self.assertIsNotNone(h)
             self.assertIn("K: i32", h[0])
             self.assertEqual(h[1], (k, k + 1))
