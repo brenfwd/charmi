@@ -1,6 +1,6 @@
 # Formatter
 
-Spec: 11 (Phase 5.2, formatter; fmt plugins).  Code: `charmc/src/fmt.charmi` (`format_source`) and `charmc/src/fmt/`
+Spec: 11 (formatter; fmt plugins).  Code: `charmc/src/fmt.charmi` (`format_source`) and `charmc/src/fmt/`
 (`doc`, `trivia`, `printer`, `equiv`, `cli`, `diff`, `plugins`, `pattern`, `runner`, `lint`, `builtin`, `fixpoint`).
 Guides: `docs/style.md`, `docs/tooling.md` "fmt plugins".
 
