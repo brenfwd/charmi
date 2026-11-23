@@ -31,3 +31,6 @@ def main(cmd: str, argv: list[str]) -> int:
     if code != 0:
         return 1
     return exec_or_report([os.path.join("build", "bin", "charmi"), "--version"])
+
+
+HANDLERS = {"bootstrap": main}
