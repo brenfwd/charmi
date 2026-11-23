@@ -1,0 +1,954 @@
+// ranges_fn.lattice: lattice operations, killing facts and operands (split out of ranges_fn.charmi; pure move).
+
+import checkers.ranges
+import checkers.ranges.EMPTY
+import checkers.ranges.Facts
+import checkers.ranges.Iv
+import checkers.ranges.Key
+import checkers.ranges.Place
+import checkers.ranges.Pred
+import checkers.ranges.ROOT
+import checkers.ranges.StId
+import checkers.ranges_fn.BC
+import checkers.ranges_fn.Dropped
+import checkers.ranges_fn.Fr
+import checkers.ranges_fn.NONE
+import checkers.ranges_fn.Op
+import checkers.ranges_fn.facts.bget
+import checkers.ranges_fn.facts.const_int
+import checkers.ranges_fn.facts.const_ty
+import checkers.ranges_fn.facts.cut_same
+import checkers.ranges_fn.facts.escaped
+import checkers.ranges_fn.facts.has_owners
+import checkers.ranges_fn.facts.has_prefix
+import checkers.ranges_fn.facts.iempty
+import checkers.ranges_fn.facts.ieq
+import checkers.ranges_fn.facts.ijoin
+import checkers.ranges_fn.facts.imeet
+import checkers.ranges_fn.facts.is_const
+import checkers.ranges_fn.facts.is_single
+import checkers.ranges_fn.facts.is_slice
+import checkers.ranges_fn.facts.key_of
+import checkers.ranges_fn.facts.kill_rel_targets
+import checkers.ranges_fn.facts.klen
+import checkers.ranges_fn.facts.kpush
+import checkers.ranges_fn.facts.kslice
+import checkers.ranges_fn.facts.last_proj
+import checkers.ranges_fn.facts.live_bit
+import checkers.ranges_fn.facts.load_live
+import checkers.ranges_fn.facts.local_ty
+import checkers.ranges_fn.facts.n0
+import checkers.ranges_fn.facts.neqn
+import checkers.ranges_fn.facts.nlt
+import checkers.ranges_fn.facts.note_rel
+import checkers.ranges_fn.facts.nsub
+import checkers.ranges_fn.facts.opt_iv_eq
+import checkers.ranges_fn.facts.opt_place_eq
+import checkers.ranges_fn.facts.parent_place
+import checkers.ranges_fn.facts.place_type
+import checkers.ranges_fn.facts.preds_mentioning
+import checkers.ranges_fn.facts.rehome_rels
+import checkers.ranges_fn.facts.rel_key
+import checkers.ranges_fn.facts.rel_target
+import checkers.ranges_fn.facts.sget
+import checkers.ranges_fn.facts.uget
+import checkers.ranges_fn.transfer.place_difference
+import checkers.ranges_fn.transfer.rel_between
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+
+// ---------------------------------------------------------------------------
+// Lattice operations
+
+fn bounds(fr: &mut Fr, c: &Cir, ts: &mut Types, local: u32, key: Key) Abort!?Iv {
+    let ck = (local, key.id)
+    if fr.bcache.get(&ck) is Some(x) {
+        return Ok(if x.has { Some(x.iv) } else { None })
+    }
+    let split = ranges.rel_split(&fr.ks, key)
+    var res: ?Iv = None
+    if split >= 0 {
+        // A relational fact: the difference of two places' values (its two
+        // halves are plain places: no recursion, phase 8u item 8).
+        let sp = usize.try_from(split) ?? 0
+        let okey = kslice(fr, key, 0, sp)?
+        let tl = u32.try_from(fr.ks.at(key, sp +% 1)) ?? 0
+        let kl = klen(fr, key)
+        let tkey = kslice(fr, key, sp +% 2, kl)?
+        let ob = plain_bounds(fr, c, ts, local, okey)?
+        let tb = plain_bounds(fr, c, ts, tl, tkey)?
+        if (ob, tb) is (Some(o), Some(t)) {
+            let lo = nsub(fr, t.lo, o.hi)?
+            let hi = nsub(fr, t.hi, o.lo)?
+            res = Some(Iv { lo: lo, hi: hi })
+        }
+    } else {
+        res = plain_bounds(fr, c, ts, local, key)?
+    }
+    let bc = match res {
+        Some(iv) => BC { has: true, iv: iv },
+        None => BC { has: false, iv: EMPTY },
+    }
+    let _ = fr.bcache.insert(ck, bc)?
+    Ok(res)
+}
+
+fn plain_bounds(fr: &mut Fr, c: &Cir, ts: &mut Types, local: u32, key: Key) Abort!?Iv {
+    var ty = local_ty(fr, c, local)?
+    var parent = types.VOID
+    var has_parent = false
+    var last: i32 = -1
+    let n = klen(fr, key)
+    var i: usize = 0
+    while i < n {
+        let code = fr.ks.at(key, i)
+        i +%= 1
+        parent = ty
+        has_parent = true
+        last = code
+        let kind = ranges.code_mod4(code)
+        let idx = ranges.code_div4(code)
+        if code == ranges.DEREF_CODE {
+            match ts.kind(ty) {
+                Ty.Ref(r) => { ty = r.to },
+                _ => return Ok(None),
+            }
+        } else if kind == 0 {
+            let ui = u32.try_from(idx) ?? return Ok(None)
+            match ts.kind(ty) {
+                Ty.Struct(_) => {
+                    let si = ts.struct_of(ty) ?? return Ok(None)
+                    let fd = si.fields.get(ui as usize) ?? return Ok(None)
+                    ty = fd.ty
+                },
+                Ty.Tuple(e) => {
+                    let xs = ts.elems(e)
+                    ty = *(xs.get(ui as usize) ?? return Ok(None))
+                },
+                Ty.Slice(_) => {
+                    if ui != 1 { return Ok(None) }
+                    ty = types.USIZE
+                },
+                _ => return Ok(None),
+            }
+        } else if kind == 1 {
+            match ts.kind(ty) {
+                Ty.Array(a) => { ty = a.elem },
+                _ => return Ok(None),
+            }
+        } else {
+            let ui = u32.try_from(idx) ?? return Ok(None)
+            if not types.is_enum_like(ts, ty) or ui >= types.variant_count(ts, ty) {
+                return Ok(None)
+            }
+            ty = types.variant_payload_mk(ts, ty, ui)? ?? return Ok(None)
+        }
+    }
+    if has_parent and is_slice(ts, parent) and last == ranges.SLICE_LEN_CODE {
+        return Ok(Some(ranges.slice_len()))
+    }
+    ranges.type_bounds(&mut fr.z, ts, ty)
+}
+
+/// Bounds of any place (also behind a dereference).
+pub fn place_bounds(fr: &mut Fr, c: &Cir, ts: &mut Types, place: cir.Place) Abort!?Iv {
+    if place.proj.len > 0 and last_proj(c, place) is Some(cir.Proj.Field(fd)) and fd.index == 1 {
+        let pt = place_type(fr, c, ts, parent_place(place))?
+        if is_slice(ts, pt) { return Ok(Some(ranges.slice_len())) }
+    }
+    let t = place_type(fr, c, ts, place)?
+    ranges.type_bounds(&mut fr.z, ts, t)
+}
+
+pub fn lookup(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, local: u32, key: Key) Abort!?Iv {
+    match fr.sts.vget(s, Place { local: local, key: key }) {
+        Some(iv) => Ok(Some(iv)),
+        None => bounds(fr, c, ts, local, key),
+    }
+}
+
+pub fn lookup_p(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, p: Place) Abort!?Iv {
+    lookup(fr, c, ts, s, p.local, p.key)
+}
+
+pub fn set_val(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    local: u32,
+    key: Key,
+    iv0: Iv,
+) Abort!void {
+    if escaped(fr, local) { return Ok() }
+    let sp = ranges.rel_split(&fr.ks, key)
+    if sp >= 0 {
+        let t = rel_target(fr, key)? ?? return Ok()
+        if escaped(fr, t.local) { return Ok() }
+        let okey = kslice(fr, key, 0, usize.try_from(sp) ?? 0)?
+        if t.local == local and t.key.id == okey.id { return Ok() }  // a place compared with itself
+        note_rel(fr, local, key)?
+    }
+    let b = bounds(fr, c, ts, local, key)? ?? return Ok()
+    var iv = iv0
+    if not iempty(fr, iv) { iv = imeet(fr, iv, b) }
+    let p = Place { local: local, key: key }
+    let cur = fr.sts.vget(s, p)
+    if ieq(fr, iv, b) {
+        if cur.is_some() { fr.sts.vdel(s, p)? }
+        return Ok()
+    }
+    if cur is Some(x) and ieq(fr, x, iv) { return Ok() }
+    fr.sts.vput(s, p, iv)
+}
+
+/// The locals with facts in `s`, in first-appearance order, pushed on
+/// `fr.tu` (charmi0's outer dict order).
+fn locals_of(fr: &mut Fr, s: StId) Abort!void {
+    let base = fr.tu.len()
+    var i: u32 = 0
+    while i < fr.sts.vlen(s) {
+        let e = fr.sts.vat(s, i) ?? break
+        i +%= 1
+        var dup = false
+        for j in base..fr.tu.len() {
+            if uget(&fr.tu, j.truncate(u32)) == e.p.local {
+                dup = true
+                break
+            }
+        }
+        if not dup { fr.tu.push(e.p.local)? }
+    }
+    Ok()
+}
+
+/// The facts of `local` in `a` and `b` are equal (as dicts).
+fn local_equal(fr: &Fr, a: StId, b: StId, local: u32) bool {
+    var na: u32 = 0
+    var i: u32 = 0
+    while i < fr.sts.vlen(a) {
+        let e = fr.sts.vat(a, i) ?? return false
+        i +%= 1
+        if e.p.local != local { continue }
+        na +%= 1
+        let w = fr.sts.vget(b, e.p) ?? return false
+        if not ieq(fr, w, e.iv) { return false }
+    }
+    var nb: u32 = 0
+    i = 0
+    while i < fr.sts.vlen(b) {
+        let e = fr.sts.vat(b, i) ?? return false
+        i +%= 1
+        if e.p.local == local { nb +%= 1 }
+    }
+    na == nb
+}
+
+/// Copies `local`'s facts of `src` into `out`.
+fn copy_local(fr: &mut Fr, out: StId, src: StId, local: u32) Abort!void {
+    var i: u32 = 0
+    while i < fr.sts.vlen(src) {
+        let e = fr.sts.vat(src, i) ?? break
+        i +%= 1
+        if e.p.local == local { fr.sts.vput(out, e.p, e.iv)? }
+    }
+    Ok()
+}
+
+fn names_add(fr: &mut Fr, base: usize, k: Place) Abort!void {
+    for j in base..fr.tpl.len() {
+        if ranges.place_eq(*(fr.tpl.get(j) ?? break), k) { return Ok() }
+    }
+    fr.tpl.push(k)
+}
+
+/// The join of two states (neither changes).
+pub fn join(fr: &mut Fr, c: &Cir, ts: &mut Types, a: StId, b: StId) Abort!StId {
+    let out = fr.sts.new_state()?
+    let nb = fr.tpl.len()  // names
+    let lb = fr.tu.len()
+    let r = join_in(fr, c, ts, a, b, out, nb, lb)
+    fr.tu.truncate(lb)
+    fr.tpl.truncate(nb)
+    r?
+    Ok(out)
+}
+
+fn join_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    b: StId,
+    out: StId,
+    nb: usize,
+    lb: usize,
+) Abort!void {
+    locals_of(fr, a)?
+    let la = fr.tu.len()
+    var i = lb
+    while i < la {
+        let local = uget(&fr.tu, i.truncate(u32))
+        i +%= 1
+        if fr.sts.has_local(b, local) and local_equal(fr, a, b, local) {
+            copy_local(fr, out, a, local)?
+            continue
+        }
+        join_local(fr, c, ts, a, b, out, local, nb)?
+    }
+    locals_of(fr, b)?
+    let lbe = fr.tu.len()
+    i = la
+    while i < lbe {
+        let local = uget(&fr.tu, i.truncate(u32))
+        i +%= 1
+        if fr.sts.has_local(a, local) { continue }
+        var k: u32 = 0
+        while k < fr.sts.vlen(b) {
+            let e = fr.sts.vat(b, k) ?? break
+            k +%= 1
+            if e.p.local == local and is_single(fr, e.iv) { decided_in(fr, c, ts, b, a, e.p, nb)? }
+        }
+    }
+    join_same(fr, c, ts, a, b, out)?
+    var k: u32 = 0
+    while k < fr.sts.plen(a) {
+        let e = fr.sts.pat(a, k) ?? break
+        k +%= 1
+        fr.tpl.push(e.p)?
+    }
+    k = 0
+    while k < fr.sts.plen(b) {
+        let e = fr.sts.pat(b, k) ?? break
+        k +%= 1
+        if fr.sts.pget(a, e.p).is_none() { fr.tpl.push(e.p)? }
+    }
+    join_preds(fr, c, ts, a, b, out, nb)
+}
+
+/// The joined facts of one local into `out`; records the two-valued places
+/// one side decides.
+fn join_local(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    b: StId,
+    out: StId,
+    local: u32,
+    nb: usize,
+) Abort!void {
+    let has_b = fr.sts.has_local(b, local)
+    var i: u32 = 0
+    while i < fr.sts.vlen(a) {
+        let e = fr.sts.vat(a, i) ?? break
+        i +%= 1
+        if e.p.local != local { continue }
+        let jv = if has_b { fr.sts.vget(b, e.p) } else { None }
+        if is_single(fr, e.iv) and not opt_iv_eq(fr, jv, Some(e.iv)) {
+            decided_in(fr, c, ts, a, b, e.p, nb)?
+        }
+        let j = jv ?? continue
+        let h = ijoin(fr, e.iv, j)
+        let bd = bounds(fr, c, ts, local, e.p.key)?
+        if not opt_iv_eq(fr, Some(h), bd) { fr.sts.vput(out, e.p, h)? }
+    }
+    if has_b {
+        i = 0
+        while i < fr.sts.vlen(b) {
+            let e = fr.sts.vat(b, i) ?? break
+            i +%= 1
+            if e.p.local != local { continue }
+            if is_single(fr, e.iv) and fr.sts.vget(a, e.p).is_none() {
+                decided_in(fr, c, ts, b, a, e.p, nb)?
+            }
+        }
+    }
+    Ok()
+}
+
+/// The links both states have; a link only one side has is a difference
+/// `[0, 0]` there: joined with the other side's relational fact between
+/// the two places, it stays a relational fact (D-121).
+fn join_same(fr: &mut Fr, c: &Cir, ts: &mut Types, a: StId, b: StId, out: StId) Abort!void {
+    let base = fr.tdr.len()
+    let r = join_same_in(fr, c, ts, a, b, out, base)
+    fr.tdr.truncate(base)
+    r
+}
+
+fn join_same_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    b: StId,
+    out: StId,
+    base: usize,
+) Abort!void {
+    var i: u32 = 0
+    while i < fr.sts.slen(a) {
+        let e = fr.sts.sat(a, i) ?? break
+        i +%= 1
+        let w = fr.sts.sget(b, e.k)
+        if opt_place_eq(w, e.root) {
+            fr.sts.sput(out, e.k, e.root)?
+        } else {
+            fr.tdr.push(Dropped { k: e.k, v: e.root, other: b })?
+        }
+    }
+    i = 0
+    while i < fr.sts.slen(b) {
+        let e = fr.sts.sat(b, i) ?? break
+        i +%= 1
+        if not opt_place_eq(fr.sts.sget(a, e.k), e.root) {
+            fr.tdr.push(Dropped { k: e.k, v: e.root, other: a })?
+        }
+    }
+    var j = base
+    while j < fr.tdr.len() {
+        let d = fr.tdr[j]
+        j +%= 1
+        let r = place_difference(fr, c, ts, d.other, d.k, d.v)? ?? continue
+        if iempty(fr, r) { continue }
+        var h = ijoin(fr, Iv.of(0, 0), r)
+        let rk = rel_key(fr, d.k.key, d.v)?
+        match fr.sts.vget(out, Place { local: d.k.local, key: rk }) {
+            Some(x) => { h = ijoin(fr, h, x) },
+            None => {},
+        }
+        set_val(fr, c, ts, out, d.k.local, rk, h)?
+    }
+    Ok()
+}
+
+fn join_preds(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    b: StId,
+    out: StId,
+    nb: usize,
+) Abort!void {
+    var j = nb
+    while j < fr.tpl.len() {
+        let k = fr.tpl[j]
+        j +%= 1
+        let pat = part_of(fr, c, ts, a, k, true)?
+        let pbt = part_of(fr, c, ts, b, k, true)?
+        let jt = join_part(fr, c, ts, a, pat, b, pbt, out)?
+        let paf = part_of(fr, c, ts, a, k, false)?
+        let pbf = part_of(fr, c, ts, b, k, false)?
+        let jf = join_part(fr, c, ts, a, paf, b, pbf, out)?
+        if not jt.none and not jf.none and jt.len == 0 and jf.len == 0 { continue }
+        fr.sts.put_pred(out, k, Pred.new(jt, jf))?
+    }
+    Ok()
+}
+
+/// `a` decides a two-valued place that `b` does not: after the join its
+/// value tells which side the path came from (a new pred name).
+fn decided_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    b: StId,
+    k: Place,
+    nb: usize,
+) Abort!void {
+    if fr.sts.pget(a, k).is_some() or fr.sts.pget(b, k).is_some() { return Ok() }
+    let bd = bounds(fr, c, ts, k.local, k.key)?
+    if not opt_iv_eq(fr, bd, Some(Iv.of(0, 1))) { return Ok() }
+    names_add(fr, nb, k)
+}
+
+/// The facts that hold when the bool place `k` has `value`.
+fn part_of(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, k: Place, value: bool) Abort!Facts {
+    if lookup_p(fr, c, ts, s, k)? is Some(iv) {
+        if value and nlt(fr, iv.hi, n0(1)) { return Ok(ranges.NO_FACTS) }
+        if not value and nlt(fr, n0(0), iv.lo) { return Ok(ranges.NO_FACTS) }
+    }
+    match fr.sts.pget(s, k) {
+        Some(p) => Ok(if value { p.when_true } else { p.when_false }),
+        None => Ok(ranges.EMPTY_FACTS),
+    }
+}
+
+fn join_part(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    a: StId,
+    ca: Facts,
+    b: StId,
+    cb: Facts,
+    out: StId,
+) Abort!Facts {
+    if ca.none and cb.none { return Ok(ranges.NO_FACTS) }
+    if ca.none { return restrict(fr, c, ts, b, cb, out) }
+    if cb.none { return restrict(fr, c, ts, a, ca, out) }
+    var res = fr.fp.fresh()
+    var i: u32 = 0
+    while i < ca.len {
+        let e = fr.fp.at(ca, i) ?? break
+        i +%= 1
+        join_fact(fr, c, ts, e.place, a, ca, b, cb, out, &mut res)?
+    }
+    i = 0
+    while i < cb.len {
+        let e = fr.fp.at(cb, i) ?? break
+        i +%= 1
+        if fr.fp.get(ca, e.place).is_none() {
+            join_fact(fr, c, ts, e.place, a, ca, b, cb, out, &mut res)?
+        }
+    }
+    Ok(res)
+}
+
+fn join_fact(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    place: Place,
+    a: StId,
+    ca: Facts,
+    b: StId,
+    cb: Facts,
+    out: StId,
+    res: &mut Facts,
+) Abort!void {
+    let cur_a = lookup_p(fr, c, ts, a, place)? ?? return Ok()
+    let cur_b = lookup_p(fr, c, ts, b, place)? ?? return Ok()
+    let cur = lookup_p(fr, c, ts, out, place)? ?? return Ok()
+    var va = cur_a
+    if fr.fp.get(ca, place) is Some(x) {
+        va = imeet(fr, cur_a, x)
+    }
+    var vb = cur_b
+    if fr.fp.get(cb, place) is Some(x) {
+        vb = imeet(fr, cur_b, x)
+    }
+    let h = ijoin(fr, va, vb)
+    if not ieq(fr, h, cur) { fr.fp.put(res, place, h)? }
+    Ok()
+}
+
+/// The facts of `s` (assuming `cs`) that are narrower than the joined state
+/// `out`.  The facts `cs` come first (`MAX_PRED_FACTS`).
+fn restrict(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, cs: Facts, out: StId) Abort!Facts {
+    var res = fr.fp.fresh()
+    var i: u32 = 0
+    while i < cs.len {
+        let e = fr.fp.at(cs, i) ?? break
+        i +%= 1
+        let cur_s = lookup_p(fr, c, ts, s, e.place)? ?? continue
+        let v = imeet(fr, cur_s, e.iv)
+        let o = lookup_p(fr, c, ts, out, e.place)?
+        if not opt_iv_eq(fr, Some(v), o) { fr.fp.put(&mut res, e.place, v)? }
+    }
+    let lb = fr.tu.len()
+    let r = restrict_all(fr, c, ts, s, cs, out, &mut res, lb)
+    fr.tu.truncate(lb)
+    r?
+    Ok(res)
+}
+
+fn restrict_all(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    cs: Facts,
+    out: StId,
+    res: &mut Facts,
+    lb: usize,
+) Abort!void {
+    locals_of(fr, s)?
+    var li = lb
+    while li < fr.tu.len() {
+        let local = uget(&fr.tu, li.truncate(u32))
+        li +%= 1
+        restrict_local(fr, c, ts, s, local, cs, out, res)?
+    }
+    Ok()
+}
+
+fn restrict_local(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    local: u32,
+    cs: Facts,
+    out: StId,
+    res: &mut Facts,
+) Abort!void {
+    var i: u32 = 0
+    while i < fr.sts.vlen(s) {
+        let e = fr.sts.vat(s, i) ?? break
+        i +%= 1
+        if e.p.local != local { continue }
+        if fr.fp.get(*res, e.p).is_some() { continue }
+        var v = e.iv
+        if fr.fp.get(cs, e.p) is Some(x) {
+            v = imeet(fr, e.iv, x)
+        }
+        let o = lookup_p(fr, c, ts, out, e.p)?
+        if not opt_iv_eq(fr, Some(v), o) { fr.fp.put(res, e.p, v)? }
+    }
+    Ok()
+}
+
+/// Widen the header state `old` by `new`; a header's preds are dropped.
+pub fn widen(fr: &mut Fr, c: &Cir, ts: &mut Types, old: StId, new: StId) Abort!StId {
+    let out = fr.sts.new_state()?
+    let lb = fr.tu.len()
+    let r = widen_in(fr, c, ts, old, new, out, lb)
+    fr.tu.truncate(lb)
+    r?
+    join_same(fr, c, ts, new, old, out)?
+    Ok(out)
+}
+
+fn widen_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    old: StId,
+    new: StId,
+    out: StId,
+    lb: usize,
+) Abort!void {
+    locals_of(fr, new)?
+    var li = lb
+    while li < fr.tu.len() {
+        let local = uget(&fr.tu, li.truncate(u32))
+        li +%= 1
+        widen_local(fr, c, ts, old, new, local, out)?
+    }
+    Ok()
+}
+
+/// Widen one local's facts into `out`; sets `jumped` if a bound jumped.
+fn widen_local(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    old: StId,
+    new: StId,
+    local: u32,
+    out: StId,
+) Abort!void {
+    if not fr.sts.has_local(new, local) { return Ok() }
+    if not fr.sts.has_local(old, local) {
+        fr.jumped = true
+        return Ok()
+    }
+    if local_equal(fr, old, new, local) { return copy_local(fr, out, new, local) }
+    var i: u32 = 0
+    while i < fr.sts.vlen(new) {
+        let e = fr.sts.vat(new, i) ?? break
+        i +%= 1
+        if e.p.local != local { continue }
+        let ov = fr.sts.vget(old, e.p) ?? {
+            fr.jumped = true
+            continue
+        }
+        let b = bounds(fr, c, ts, local, e.p.key)? ?? continue
+        let w = ranges.widen_iv(&fr.z, ov, e.iv, b)
+        if not ieq(fr, w, e.iv) { fr.jumped = true }
+        if not ieq(fr, w, b) { fr.sts.vput(out, e.p, w)? }
+    }
+    Ok()
+}
+
+/// Narrow the header state `old` by `new`; no preds.
+pub fn narrow(fr: &mut Fr, c: &Cir, ts: &mut Types, old: StId, new: StId) Abort!StId {
+    let out = fr.sts.new_state()?
+    let lb = fr.tu.len()
+    let r = narrow_in(fr, c, ts, old, new, out, lb)
+    fr.tu.truncate(lb)
+    r?
+    fr.sts.copy_same(out, new)
+    Ok(out)
+}
+
+fn narrow_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    old: StId,
+    new: StId,
+    out: StId,
+    lb: usize,
+) Abort!void {
+    locals_of(fr, old)?
+    let la = fr.tu.len()
+    var li = lb
+    while li < la {
+        let local = uget(&fr.tu, li.truncate(u32))
+        li +%= 1
+        narrow_local(fr, c, ts, old, new, local, out)?
+    }
+    locals_of(fr, new)?
+    li = la
+    while li < fr.tu.len() {
+        let local = uget(&fr.tu, li.truncate(u32))
+        li +%= 1
+        if fr.sts.has_local(old, local) { continue }
+        narrow_local(fr, c, ts, old, new, local, out)?
+    }
+    Ok()
+}
+
+fn narrow_local(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    old: StId,
+    new: StId,
+    local: u32,
+    out: StId,
+) Abort!void {
+    let ho = fr.sts.has_local(old, local)
+    let hn = fr.sts.has_local(new, local)
+    if not ho and not hn { return Ok() }
+    if ho and hn and local_equal(fr, old, new, local) { return copy_local(fr, out, new, local) }
+    // keys: old's, then new's not in old.
+    for pass in [0u8, 1u8] {
+        let src = if pass == 0 { old } else { new }
+        var i: u32 = 0
+        while i < fr.sts.vlen(src) {
+            let e = fr.sts.vat(src, i) ?? break
+            i +%= 1
+            if e.p.local != local { continue }
+            if pass == 1 and fr.sts.vget(old, e.p).is_some() { continue }
+            let b = bounds(fr, c, ts, local, e.p.key)? ?? continue
+            let ov = fr.sts.vget(old, e.p) ?? b
+            let nv = fr.sts.vget(new, e.p) ?? b
+            let v = ranges.narrow_iv(&fr.z, ov, nv, b)
+            if not ieq(fr, v, b) { fr.sts.vput(out, e.p, v)? }
+        }
+    }
+    Ok()
+}
+
+/// Keep only the facts of locals live at the entry of `succ` (in place), for
+/// the state leaving block `src`.
+pub fn prune(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, src: u32, succ: u32) Abort!void {
+    let d = *(fr.dying.get(&(src, succ)) ?? return Ok())
+    let base = fr.tu.len()
+    for i in 0..d.len {
+        fr.tu.push(uget(&fr.d_list, d.start +% i))?
+    }
+    let end = fr.tu.len()
+    let r = prune_in(fr, c, ts, s, succ, base, end)
+    fr.tu.truncate(base)
+    r
+}
+
+fn prune_in(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    succ: u32,
+    base: usize,
+    end: usize,
+) Abort!void {
+    var i = base
+    while i < end {
+        let local = uget(&fr.tu, i.truncate(u32))
+        i +%= 1
+        if bget(&fr.rel_holders, local) or has_owners(fr, local) {
+            rehome_rels(fr, c, ts, s, local, ROOT, succ, true)?
+        }
+    }
+    i = base
+    while i < end {
+        fr.sts.drop(s, uget(&fr.tu, i.truncate(u32)))?
+        i +%= 1
+    }
+    i = base
+    while i < end {
+        let local = uget(&fr.tu, i.truncate(u32))
+        i +%= 1
+        if has_owners(fr, local) { kill_rel_targets(fr, s, local, ROOT)? }
+    }
+    if fr.sts.plen(s) > 0 {
+        load_live(fr, succ)?
+        i = base
+        while i < end {
+            let local = uget(&fr.tu, i.truncate(u32))
+            i +%= 1
+            let pb = fr.tpl.len()
+            preds_mentioning(fr, s, local)?
+            var j = pb
+            while j < fr.tpl.len() {
+                let k = fr.tpl[j]
+                j +%= 1
+                let p = fr.sts.pget(s, k) ?? continue
+                if not live_bit(fr, succ, k.local) {
+                    fr.sts.drop_pred(s, k)?
+                    continue
+                }
+                let wt = ranges.prune_facts(&mut fr.fp, &mut fr.ks, p.when_true, &fr.lw)?
+                let wf = ranges.prune_facts(&mut fr.fp, &mut fr.ks, p.when_false, &fr.lw)?
+                if facts_same(wt, p.when_true) and facts_same(wf, p.when_false) { continue }
+                if not wt.none and not wf.none and wt.len == 0 and wf.len == 0 {
+                    fr.sts.drop_pred(s, k)?
+                } else {
+                    fr.sts.put_pred(s, k, Pred.new(wt, wf))?
+                }
+            }
+            fr.tpl.truncate(pb)
+        }
+    }
+    if fr.sts.slen(s) > 0 { cut_same(fr, s, base, end, -1, ROOT, succ)? }
+    Ok()
+}
+
+fn facts_same(a: Facts, b: Facts) bool {
+    a.start == b.start and a.len == b.len and a.none == b.none
+}
+
+// ---------------------------------------------------------------------------
+// Killing facts
+
+/// `place` gets a new value: forget every fact on it and its parts.
+pub fn kill(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, place: cir.Place) Abort!void {
+    let key = key_of(fr, c, ts, place)? ?? return Ok()
+    kill_key(fr, c, ts, s, place.local.raw(), key)
+}
+
+pub fn kill_key(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, local: u32, key: Key) Abort!void {
+    let related = bget(&fr.rel_holders, local) or has_owners(fr, local)
+    if related { rehome_rels(fr, c, ts, s, local, key, NONE, false)? }
+    if fr.sts.has_local(s, local) {
+        if klen(fr, key) == 0 {
+            fr.sts.drop(s, local)?
+        } else {
+            var i: u32 = 0
+            while i < fr.sts.vlen(s) {
+                let e = fr.sts.vat(s, i) ?? break
+                if e.p.local == local and has_prefix(fr, e.p.key, key) {
+                    fr.sts.vdel(s, e.p)?
+                } else {
+                    i +%= 1
+                }
+            }
+        }
+    }
+    if related { kill_rel_targets(fr, s, local, key)? }
+    if fr.sts.slen(s) > 0 {
+        let base = fr.tu.len()
+        fr.tu.push(local)?
+        let r = cut_same(fr, s, base, base +% 1, local as i64, key, NONE)
+        fr.tu.truncate(base)
+        r?
+    }
+    let pb = fr.tpl.len()
+    preds_mentioning(fr, s, local)?
+    var j = pb
+    while j < fr.tpl.len() {
+        let k = fr.tpl[j]
+        j +%= 1
+        let p = fr.sts.pget(s, k) ?? continue
+        if k.local == local and has_prefix(fr, k.key, key) {
+            fr.sts.drop_pred(s, k)?
+            continue
+        }
+        let wt = ranges.kill_facts(&mut fr.fp, &mut fr.ks, p.when_true, local, key)?
+        let wf = ranges.kill_facts(&mut fr.fp, &mut fr.ks, p.when_false, local, key)?
+        if facts_same(wt, p.when_true) and facts_same(wf, p.when_false) { continue }
+        if not wt.none and not wf.none and wt.len == 0 and wf.len == 0 {
+            fr.sts.drop_pred(s, k)?
+        } else {
+            fr.sts.put_pred(s, k, Pred.new(wt, wf))?
+        }
+    }
+    fr.tpl.truncate(pb)
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// Operands
+
+/// The place an analysis operand reads, with its key (None: untracked).
+fn op_key(fr: &mut Fr, c: &Cir, ts: &mut Types, op: Op) Abort!?Place {
+    match op {
+        Op.Cir(o) => match ranges.op_place(o) {
+            Some(p) => match key_of(fr, c, ts, p)? {
+                Some(k) => Ok(Some(Place { local: p.local.raw(), key: k })),
+                None => Ok(None),
+            },
+            None => Ok(None),
+        },
+        Op.SliceLen(p) => match key_of(fr, c, ts, p)? {
+            Some(k) => Ok(Some(Place {
+                local: p.local.raw(),
+                key: kpush(fr, k, ranges.SLICE_LEN_CODE)?
+            })),
+            None => Ok(None),
+        },
+        Op.ConstN(_) => Ok(None),
+    }
+}
+
+pub fn operand_iv(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, op: Op) Abort!?Iv {
+    if is_const(op) {
+        let v = const_int(fr, c, op)? ?? return Ok(None)
+        let ty = const_ty(c, op)
+        if types.int_base(ts, ty).is_some() or ty == types.BOOL {
+            return Ok(Some(Iv { lo: v, hi: v }))
+        }
+        return Ok(None)
+    }
+    match op_key(fr, c, ts, op)? {
+        Some(k) => lookup_p(fr, c, ts, s, k),
+        None => match op {
+            Op.Cir(o) => match ranges.op_place(o) {
+                Some(p) => place_bounds(fr, c, ts, p),
+                None => Ok(None),
+            },
+            Op.SliceLen(_) => Ok(Some(ranges.slice_len())),
+            Op.ConstN(_) => Ok(None),
+        },
+    }
+}
+
+/// The tracked place an operand reads, or None.
+pub fn tracked(fr: &mut Fr, c: &Cir, ts: &mut Types, op: Op) Abort!?Place {
+    if is_const(op) { return Ok(None) }
+    let local = match op {
+        Op.Cir(o) => match ranges.op_place(o) {
+            Some(p) => p.local,
+            None => return Ok(None),
+        },
+        Op.SliceLen(p) => p.local,
+        Op.ConstN(_) => return Ok(None),
+    }
+    if escaped(fr, local.raw()) { return Ok(None) }
+    op_key(fr, c, ts, op)
+}
+
+/// The facts that hold when the bool operand `op` has `value`.
+pub fn bool_part(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, op: Op, value: bool) Abort!Facts {
+    if is_const(op) {
+        let one = match const_int(fr, c, op)? {
+            Some(v) => neqn(fr, v, n0(1)),
+            None => false,
+        }
+        return Ok(if one == value { ranges.EMPTY_FACTS } else { ranges.NO_FACTS })
+    }
+    match tracked(fr, c, ts, op)? {
+        Some(k) => part_of(fr, c, ts, s, k, value),
+        None => Ok(ranges.EMPTY_FACTS),
+    }
+}

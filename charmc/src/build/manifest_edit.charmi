@@ -1,0 +1,760 @@
+// manifest_edit: `charmi add` / `charmi remove` change one entry of
+// charmi.toml's `[dependencies]` or `[dev-dependencies]` and keep every
+// other byte (phase 12c part 2, D-2020).
+//
+// toml.charmi parses but keeps no comments or spans, so this is a
+// line-level editor: the text is split into statements (a header line, a
+// `key = value` that may span lines through a multi-line string or array,
+// or a blank / comment line), an entry is the statements of the table whose
+// first key is its name (`http = {...}`, `http.git = "..."`) or a
+// `[dependencies.http]` sub-table, and an edit cuts those statements and
+// inserts one line `NAME = VALUE` after the table's last entry (the table is
+// made at the end when it is missing).  Newlines follow the file's (CRLF
+// kept).  Every result is parsed again with toml.charmi and checked: the
+// entry is there (or gone) and the table's other entries are the same; a
+// manifest this editor cannot change safely (`dependencies = {...}` inline,
+// root-level dotted keys) is refused with `Edit.Unsupported`, never written.
+
+import build.deps
+import build.toml
+import diagnostics.Abort
+import diagnostics.Pool
+import std.collections.List
+import std.heap
+import std.mem
+import std.testing
+
+/// What an edit did.
+pub const Edit = enum { Done, NotFound, Unsupported }
+
+const Kind = enum { Trivia, Header, KeyVal }
+
+// One statement: bytes [start, end) (`end` after its newline); `key` is the
+// header's or the key's dotted path, starting at `k0`.
+const Stmt = struct { kind: Kind, start: usize, end: usize, k0: usize }
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn eq(a: []u8, b: []u8) bool { mem.eql(a, b) }
+
+fn is_blank(c: u8) bool { c == 32 or c == 9 }
+
+fn is_bare(c: u8) bool {
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 45
+}
+
+// The index after the string that starts at `i` (a `"` or `'`), multi-line
+// forms included; a basic one-line string ends at a newline at the latest.
+fn skip_string(t: []u8, i: usize) usize {
+    let q = byte(t, i)
+    let triple = byte(t, i +% 1) == q and byte(t, i +% 2) == q
+    var j = if triple { i +% 3 } else { i +% 1 }
+    while j < t.len {
+        let c = byte(t, j)
+        if c == 92 and q == 34 {
+            j +%= 2
+            continue
+        }
+        if triple {
+            if c == q and byte(t, j +% 1) == q and byte(t, j +% 2) == q {
+                // `""""` closes with the last three quotes
+                var k = j +% 3
+                while k < t.len and byte(t, k) == q and k < j +% 5 { k +%= 1 }
+                return k
+            }
+        } else {
+            if c == q { return j +% 1 }
+            if c == 10 { return j }
+        }
+        j +%= 1
+    }
+    t.len
+}
+
+// The statements of `t`.
+fn scan(t: []u8, out: &mut List(Stmt)) Abort!void {
+    var i: usize = 0
+    while i < t.len {
+        let start = i
+        while i < t.len and is_blank(byte(t, i)) { i +%= 1 }
+        let c = byte(t, i)
+        let kind = if i >= t.len or c == 10 or c == 13 or c == 35 {
+            Kind.Trivia
+        } else if c == 91 {
+            Kind.Header
+        } else {
+            Kind.KeyVal
+        }
+        let k0 = i
+        var depth: usize = 0
+        while i < t.len {
+            let d = byte(t, i)
+            if d == 34 or d == 39 {
+                i = skip_string(t, i)
+                continue
+            }
+            if d == 35 {
+                while i < t.len and byte(t, i) != 10 { i +%= 1 }
+                continue
+            }
+            if d == 91 or d == 123 { depth +%= 1 }
+            if (d == 93 or d == 125) and depth > 0 { depth -%= 1 }
+            i +%= 1
+            if d == 10 and depth == 0 { break }
+        }
+        out.push(Stmt { kind: kind, start: start, end: i, k0: k0 })?
+    }
+    Ok()
+}
+
+// The dotted key at `i` of `t` (a header's after its `[` / `[[`), its
+// segments as written (a quoted one with its quotes: `seg_is` knows a literal `'...'` from a basic `"..."`) into `out`.
+fn key_path(t: []u8, at: usize, out: &mut List([]u8)) Abort!void {
+    out.clear()
+    var i = at
+    while byte(t, i) == 91 { i +%= 1 }
+    while i < t.len {
+        while is_blank(byte(t, i)) { i +%= 1 }
+        let c = byte(t, i)
+        if c == 34 or c == 39 {
+            let e = skip_string(t, i)
+            out.push(t.slice(i, e) ?? "")?
+            i = e
+        } else {
+            let s = i
+            while i < t.len and is_bare(byte(t, i)) { i +%= 1 }
+            if i == s { return Ok() }
+            out.push(t.slice(s, i) ?? "")?
+        }
+        while is_blank(byte(t, i)) { i +%= 1 }
+        if byte(t, i) != 46 { return Ok() }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn seg(xs: &List([]u8), i: usize) []u8 {
+    match xs.get(i) {
+        Some(s) => *s,
+        None => "",
+    }
+}
+
+// Whether the key segment `seg`, as written in the manifest (`key_path`), names `name`: `a`, `'a'` and `"a"` are
+// the same key, and so are `"a\"b"` and `a"b` (the escapes `\"` and `\\` of a basic string are resolved; a
+// literal string has none).  Nothing is allocated.
+fn seg_is(written: []u8, name: []u8) bool {
+    let open = byte(written, 0)
+    if open != 34 and open != 39 { return eq(written, name) }
+    let seg = written.slice(1, if written.len >= 2 { written.len -% 1 } else { 1 }) ?? ""
+    if open == 39 { return eq(seg, name) }
+    var i: usize = 0
+    var j: usize = 0
+    while i < seg.len {
+        var c = byte(seg, i)
+        if c == 92 and i +% 1 < seg.len {
+            let next = byte(seg, i +% 1)
+            if next == 34 or next == 92 {
+                c = next
+                i +%= 1
+            }
+        }
+        if j >= name.len or byte(name, j) != c { return false }
+        i +%= 1
+        j +%= 1
+    }
+    j == name.len
+}
+
+// Where entry `name` of `table` is in `t`: the byte ranges to cut, the
+// insertion point (after the table's last entry; `None` without a
+// `[table]` header) and whether a form this editor cannot change is there.
+// A cut: bytes [start, end); `line`: an entry line of `[table]` itself.
+const Cut = struct { start: usize, end: usize, line: bool }
+
+const Found = linear struct {
+    cuts: List(Cut),
+    ins: ?usize,
+    unsupported: bool,
+
+    fn deinit(self: Self) void {
+        let Found { cuts, ins: _, unsupported: _ } = self
+        cuts.deinit()
+    }
+}
+
+fn find(alloc: mem.Allocator, t: []u8, table: []u8, name: []u8) Abort!Found {
+    var f = Found { cuts: List(Cut).init(alloc), ins: None, unsupported: false }
+    errdefer f.deinit()
+    var stmts = List(Stmt).init(alloc)
+    defer stmts.deinit()
+    scan(t, &mut stmts)?
+    var key = List([]u8).init(alloc)
+    defer key.deinit()
+    var in_root = true
+    var in_table = false
+    var in_sub = false
+    for s in stmts.as_slice() {
+        match s.kind {
+            Kind.Trivia => {
+                // A cut sub-table takes its blank lines with it (a comment stays: it may be the next table's).
+                let c = byte(t, s.k0)
+                if in_sub and (s.k0 >= t.len or c == 10 or c == 13) {
+                    f.cuts.push(Cut { start: s.start, end: s.end, line: false })?
+                }
+            },
+            Kind.Header => {
+                key_path(t, s.k0, &mut key)?
+                in_root = false
+                in_table = key.len() == 1 and seg_is(seg(&key, 0), table)
+                in_sub = key.len() >= 2 and
+                    seg_is(seg(&key, 0), table) and
+                    seg_is(seg(&key, 1), name)
+                if in_table { f.ins = Some(s.end) }
+                if in_sub { f.cuts.push(Cut { start: s.start, end: s.end, line: false })? }
+            },
+            Kind.KeyVal => {
+                key_path(t, s.k0, &mut key)?
+                if in_root and seg_is(seg(&key, 0), table) { f.unsupported = true }
+                if in_table {
+                    f.ins = Some(s.end)
+                    if seg_is(seg(&key, 0), name) {
+                        f.cuts.push(Cut { start: s.start, end: s.end, line: true })?
+                    }
+                }
+                if in_sub { f.cuts.push(Cut { start: s.start, end: s.end, line: false })? }
+            },
+        }
+    }
+    Ok(f)
+}
+
+/// `\r\n` when the file's first line ends so, else `\n`.
+fn newline(t: []u8) []u8 {
+    match mem.index_of(t, 10) {
+        Some(i) => if i > 0 and byte(t, i -% 1) == 13 { "\r\n" } else { "\n" },
+        None => "\n",
+    }
+}
+
+/// `name` as a TOML key: bare when it can be, else quoted.
+pub fn key_text(name: []u8, out: &mut List(u8)) Abort!void {
+    var bare = name.len > 0
+    for c in name {
+        if not is_bare(c) { bare = false }
+    }
+    if bare { put(out, name) } else { deps.toml_string(name, out) }
+}
+
+// `t` without the cuts, `insert` at `ins` (in `t`'s offsets).
+fn splice(t: []u8, cuts: []Cut, ins: usize, insert: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i <= t.len {
+        if i == ins { put(out, insert)? }
+        if i == t.len { break }
+        var skip_to = i
+        for c in cuts {
+            if c.start == i and c.end > skip_to { skip_to = c.end }
+        }
+        if skip_to > i {
+            i = skip_to
+            continue
+        }
+        out.push(byte(t, i))?
+        i +%= 1
+    }
+    Ok()
+}
+
+/// Sets entry `name` of `table` (`dependencies` / `dev-dependencies`) to
+/// `value` (TOML source, e.g. `{ path = "../util" }`) in manifest text `t`,
+/// into `out`: an existing entry is replaced (a line where it was, a
+/// sub-table cut and the line put after the table's last entry).
+pub fn upsert(t: []u8, table: []u8, name: []u8, value: []u8, out: &mut List(u8)) Abort!Edit {
+    let f = find(out.alloc, t, table, name)?
+    defer f.deinit()
+    if f.unsupported { return Ok(Edit.Unsupported) }
+    let nl = newline(t)
+    var line = List(u8).init(out.alloc)
+    defer line.deinit()
+    // An entry line in place of the first cut line, else after the last entry.
+    var ins = t.len
+    var made = false
+    match f.ins {
+        Some(p) => { ins = p },
+        None => { made = true },
+    }
+    for c in f.cuts.as_slice() {
+        if c.line and c.start < ins { ins = c.start }
+    }
+    if ins > 0 and byte(t, ins -% 1) != 10 { put(&mut line, nl)? }
+    if made {
+        if t.len > 0 { put(&mut line, nl)? }
+        put(&mut line, "[")?
+        put(&mut line, table)?
+        put(&mut line, "]")?
+        put(&mut line, nl)?
+    }
+    key_text(name, &mut line)?
+    put(&mut line, " = ")?
+    put(&mut line, value)?
+    put(&mut line, nl)?
+    splice(t, &f.cuts, ins, &line, out)?
+    Ok(
+        if verify(out.alloc, t, &out, table, name, true)? {
+            Edit.Done
+        } else {
+            Edit.Unsupported
+        },
+    )
+}
+
+/// Removes entry `name` of `table` from manifest text `t`, into `out`.
+pub fn remove(t: []u8, table: []u8, name: []u8, out: &mut List(u8)) Abort!Edit {
+    let f = find(out.alloc, t, table, name)?
+    defer f.deinit()
+    if f.unsupported { return Ok(Edit.Unsupported) }
+    if f.cuts.len() == 0 { return Ok(Edit.NotFound) }
+    splice(t, &f.cuts, t.len +% 1, "", out)?
+    Ok(
+        if verify(out.alloc, t, &out, table, name, false)? {
+            Edit.Done
+        } else {
+            Edit.Unsupported
+        },
+    )
+}
+
+/// The keys of `table` in manifest text `t`, each followed by `\n` (none
+/// when the text does not parse or has no such table).
+pub fn names(t: []u8, table: []u8, out: &mut List(u8)) Abort!void {
+    var pool = Pool.init(out.alloc)
+    var doc = toml.Doc.init(out.alloc)
+    let r = names_in(&mut doc, &mut pool, t, table, out)
+    doc.deinit()
+    pool.deinit()
+    r
+}
+
+fn names_in(
+    doc: &mut toml.Doc,
+    pool: &mut Pool,
+    t: []u8,
+    table: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let root = match toml.loads(doc, pool, t) {
+        Ok(r) => r,
+        Err(_) => return Ok(),
+    }
+    let tb = toml.lookup(doc, pool, root, table) ?? return Ok()
+    if (doc.node(tb).kind as u8) != (toml.Kind.Table as u8) { return Ok() }
+    var e = doc.node(tb).first
+    while true {
+        let x = doc.entry(e) ?? break
+        put(out, pool.get(x.key))?
+        put(out, "\n")?
+        e = x.next
+    }
+    Ok()
+}
+
+/// The string at `path` (table keys, then the key) of manifest text `t`
+/// into `out`; false when the text does not parse or has no string there.
+pub fn lookup_str(t: []u8, path: [][]u8, out: &mut List(u8)) Abort!bool {
+    var pool = Pool.init(out.alloc)
+    var doc = toml.Doc.init(out.alloc)
+    let r = lookup_in(&mut doc, &mut pool, t, path, out)
+    doc.deinit()
+    pool.deinit()
+    r
+}
+
+fn lookup_in(
+    doc: &mut toml.Doc,
+    pool: &mut Pool,
+    t: []u8,
+    path: [][]u8,
+    out: &mut List(u8),
+) Abort!bool {
+    var n = match toml.loads(doc, pool, t) {
+        Ok(r) => r,
+        Err(_) => return Ok(false),
+    }
+    for k in path {
+        if (doc.node(n).kind as u8) != (toml.Kind.Table as u8) { return Ok(false) }
+        n = toml.lookup(doc, pool, n, k) ?? return Ok(false)
+    }
+    let v = doc.node(n)
+    if (v.kind as u8) != (toml.Kind.Str as u8) { return Ok(false) }
+    put(out, pool.get(v.text))?
+    Ok(true)
+}
+
+// The edit is what was meant: `after` parses, `name` is in `table` iff
+// `present`, and the table's other keys are `before`'s.
+fn verify(
+    alloc: mem.Allocator,
+    before: []u8,
+    after: []u8,
+    table: []u8,
+    name: []u8,
+    present: bool,
+) Abort!bool {
+    var a = List(u8).init(alloc)
+    defer a.deinit()
+    var b = List(u8).init(alloc)
+    defer b.deinit()
+    names(before, table, &mut a)?
+    names(after, table, &mut b)?
+    if not parses(alloc, after)? { return Ok(false) }
+    var others_a = List(u8).init(alloc)
+    defer others_a.deinit()
+    var others_b = List(u8).init(alloc)
+    defer others_b.deinit()
+    let _ = without(&a, name, &mut others_a)?
+    let has = without(&b, name, &mut others_b)?
+    Ok(has == present and eq(&others_a, &others_b))
+}
+
+fn parses(alloc: mem.Allocator, t: []u8) Abort!bool {
+    var pool = Pool.init(alloc)
+    var doc = toml.Doc.init(alloc)
+    let ok = toml.loads(&mut doc, &mut pool, t).is_ok()
+    doc.deinit()
+    pool.deinit()
+    Ok(ok)
+}
+
+// The lines of `list` but `name`; whether `name` was one.
+fn without(list: []u8, name: []u8, out: &mut List(u8)) Abort!bool {
+    var found = false
+    var i: usize = 0
+    while i < list.len {
+        var j = i
+        while j < list.len and byte(list, j) != 10 { j +%= 1 }
+        let w = list.slice(i, j) ?? ""
+        if eq(w, name) {
+            found = true
+        } else {
+            put(out, w)?
+            put(out, "\n")?
+        }
+        i = j +% 1
+    }
+    Ok(found)
+}
+
+// --- tests: hand-written manifests (checklist item 8) ---
+
+fn expect_upsert(t: []u8, name: []u8, value: []u8, want: []u8) !void {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    let e = upsert(t, "dependencies", name, value, &mut o)?
+    testing.expect_msg((e as u8) == (Edit.Done as u8), "upsert refused")?
+    testing.expect_eq(want, o.as_slice())?
+    Ok()
+}
+
+fn expect_remove(t: []u8, name: []u8, want: []u8) !void {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    let e = remove(t, "dependencies", name, &mut o)?
+    testing.expect_msg((e as u8) == (Edit.Done as u8), "remove refused")?
+    testing.expect_eq(want, o.as_slice())?
+    Ok()
+}
+
+test "remove: a sub-table takes its blank lines, a comment stays" {
+    expect_remove(
+        "[dependencies]\nb = 1\n\n[dependencies.a]\ngit = \"u\"\n\n\n# next\n[x]\n",
+        "a",
+        "[dependencies]\nb = 1\n\n# next\n[x]\n",
+    )?
+}
+
+test "keys are compared unescaped: a re-add finds the entry" {
+    expect_upsert(
+        "[dependencies]\n\"a\\\"b\" = { path = \"l\" }\n",
+        "a\"b",
+        "{ path = \"m\" }",
+        "[dependencies]\n\"a\\\"b\" = { path = \"m\" }\n",
+    )?
+    expect_remove(
+        "[dependencies]\n\"a\\\"b\" = { path = \"l\" }\nc = 1\n",
+        "a\"b",
+        "[dependencies]\nc = 1\n",
+    )?
+}
+
+test "a literal key has no escapes: 'a\\b' is a backslash and a b" {
+    expect_remove(
+        "[dependencies]\n'a\\b' = 1\n'a\\\\b' = 2\n\"x\" = 3\n",
+        "a\\b",
+        "[dependencies]\n'a\\\\b' = 2\n\"x\" = 3\n",
+    )?
+    expect_remove(
+        "[dependencies]\n'a\\\\b' = 2\n\"x\" = 3\n",
+        "x",
+        "[dependencies]\n'a\\\\b' = 2\n",
+    )?
+    expect_remove(
+        "[dependencies]\nb = 1\n\n['dependencies'.'c\\\"']\ngit = \"u\"\n",
+        "c\\\"",
+        "[dependencies]\nb = 1\n\n",
+    )?
+}
+
+test "add: table made at the end, no trailing newline" {
+    expect_upsert(
+        "[package]\nname = \"a\"",
+        "u",
+        "{ path = \"../u\" }",
+        "[package]\nname = \"a\"\n\n[dependencies]\nu = { path = \"../u\" }\n",
+    )?
+    expect_upsert("", "u", "{ path = \"u\" }", "[dependencies]\nu = { path = \"u\" }\n")?
+}
+
+test "add: after the last entry, comments and spacing kept" {
+    let t =
+        "[package]\nname = \"a\"  # me\n\n[dependencies]\n# util first\nutil   =  { path = \"../util\" }  # local\n\n# tools\n[dev-dependencies]\n"
+    expect_upsert(
+        t,
+        "http",
+        "{ git = \"https://x/http\", tag = \"v1\" }",
+        "[package]\nname = \"a\"  # me\n\n[dependencies]\n# util first\nutil   =  { path = \"../util\" }  # local\nhttp = { git = \"https://x/http\", tag = \"v1\" }\n\n# tools\n[dev-dependencies]\n",
+    )?
+}
+
+test "add: replaces an entry in place; CRLF kept" {
+    expect_upsert(
+        "[dependencies]\r\na = { path = \"a\" }\r\nb = { path = \"b\" }\r\n",
+        "a",
+        "{ path = \"../a\" }",
+        "[dependencies]\r\na = { path = \"../a\" }\r\nb = { path = \"b\" }\r\n",
+    )?
+}
+
+test "add: a sub-table entry becomes one line; dotted keys replaced" {
+    expect_upsert(
+        "[dependencies]\nx = { path = \"x\" }\n\n[dependencies.a]\ngit = \"u\"\ntag = \"v1\"\n\n[z]\n",
+        "a",
+        "{ git = \"u\", tag = \"v2\" }",
+        "[dependencies]\nx = { path = \"x\" }\na = { git = \"u\", tag = \"v2\" }\n\n[z]\n",
+    )?
+    expect_upsert(
+        "[dependencies]\na.git = \"u\"\na.tag = \"v1\"\nb = { path = \"b\" }\n",
+        "a",
+        "{ git = \"u\" }",
+        "[dependencies]\na = { git = \"u\" }\nb = { path = \"b\" }\n",
+    )?
+}
+
+test "add: multi-line strings and arrays are not headers" {
+    let t =
+        "[package]\nname = \"a\"\nnote = \"\"\"\n[dependencies]\nfake = 1\n\"\"\"\nlist = [\n  \"[x]\",\n]\n"
+    expect_upsert(
+        t,
+        "u",
+        "{ path = \"u\" }",
+        "[package]\nname = \"a\"\nnote = \"\"\"\n[dependencies]\nfake = 1\n\"\"\"\nlist = [\n  \"[x]\",\n]\n\n[dependencies]\nu = { path = \"u\" }\n",
+    )?
+}
+
+test "add: quoted keys" {
+    expect_upsert(
+        "[dependencies]\n\"my-lib\" = { path = \"l\" }\n",
+        "my-lib",
+        "{ path = \"m\" }",
+        "[dependencies]\nmy-lib = { path = \"m\" }\n",
+    )?
+    expect_upsert(
+        "[ dependencies ] # deps\n",
+        "a.b",
+        "{ path = \"m\" }",
+        "[ dependencies ] # deps\n\"a.b\" = { path = \"m\" }\n",
+    )?
+}
+
+test "remove: line, sub-table, comments around kept" {
+    expect_remove(
+        "[dependencies]\n# a\na = { path = \"a\" } # x\n# b\nb = { path = \"b\" }\n",
+        "a",
+        "[dependencies]\n# a\n# b\nb = { path = \"b\" }\n",
+    )?
+    expect_remove(
+        "[dependencies]\nb = 1\n[dependencies.a]\ngit = \"u\"\n# keep\n[x]\n",
+        "a",
+        "[dependencies]\nb = 1\n# keep\n[x]\n",
+    )?
+    expect_remove("[dependencies]\r\na = { path = \"a\" }", "a", "[dependencies]\r\n")?
+}
+
+test "remove: unknown name; inline table refused" {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    testing.expect(
+        (remove("[dependencies]\na = 1\n", "dependencies", "b", &mut o)? as u8) ==
+            (Edit.NotFound as u8),
+    )?
+    testing.expect(
+        (upsert(
+            "dependencies = { a = { path = \"a\" } }\n",
+            "dependencies",
+            "b",
+            "{ path = \"b\" }",
+            &mut o,
+        )? as u8) ==
+            (Edit.Unsupported as u8),
+    )?
+}
+
+test "dev-dependencies are another table" {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    let e = upsert(
+        "[dependencies]\na = { path = \"a\" }\n",
+        "dev-dependencies",
+        "a",
+        "{ path = \"t\" }",
+        &mut o,
+    )?
+    testing.expect((e as u8) == (Edit.Done as u8))?
+    testing.expect_eq(
+        []u8,
+        "[dependencies]\na = { path = \"a\" }\n\n[dev-dependencies]\na = { path = \"t\" }\n",
+        o.as_slice(),
+    )?
+}
+
+/// Appends `rel` to `[workspace] members` of manifest text `t`, into `out`
+/// (D-2035: what `charmi new` does inside a workspace whose globs do not
+/// cover the new package); false when `t` has no `[workspace]` table or
+/// its `members` is not an array written on its own line.
+pub fn add_member(t: []u8, rel: []u8, out: &mut List(u8)) Abort!bool {
+    let nl = newline(t)
+    var item = List(u8).init(out.alloc)
+    defer item.deinit()
+    deps.toml_string(rel, &mut item)?
+    // The `[workspace]` header line.
+    let head = line_starting(t, 0, "[workspace]") ?? return Ok(false)
+    var after_head = head
+    while after_head < t.len and byte(t, after_head) != 10 { after_head +%= 1 }
+    if after_head < t.len { after_head +%= 1 }
+    // `members = [` before the next table header.
+    var i = after_head
+    var key: ?usize = None
+    while i < t.len {
+        var s = i
+        while s < t.len and (byte(t, s) == 32 or byte(t, s) == 9) { s +%= 1 }
+        if s < t.len and byte(t, s) == 91 { break }
+        if mem.starts_with(t.slice(s, t.len) ?? "", "members") { key = Some(s) }
+        if key.is_some() { break }
+        while i < t.len and byte(t, i) != 10 { i +%= 1 }
+        i +%= 1
+    }
+    match key {
+        None => {
+            put(out, t.slice(0, after_head) ?? t)?
+            if after_head > 0 and byte(t, after_head -% 1) != 10 { put(out, nl)? }
+            put(out, "members = [")?
+            put(out, &item)?
+            put(out, "]")?
+            put(out, nl)?
+            put(out, t.slice(after_head, t.len) ?? "")?
+            return Ok(true)
+        },
+        Some(k) => {
+            var j = k
+            while j < t.len and byte(t, j) != 91 and byte(t, j) != 10 { j +%= 1 }
+            if j >= t.len or byte(t, j) != 91 { return Ok(false) }
+            // The closing `]` (strings may hold one).
+            var c = j +% 1
+            var in_str = false
+            var close: ?usize = None
+            while c < t.len {
+                let b = byte(t, c)
+                if in_str {
+                    if b == 92 { c +%= 1 } else if b == 34 { in_str = false }
+                } else if b == 34 {
+                    in_str = true
+                } else if b == 35 {
+                    while c < t.len and byte(t, c) != 10 { c +%= 1 }
+                    continue
+                } else if b == 93 {
+                    close = Some(c)
+                    break
+                }
+                c +%= 1
+            }
+            let e = close ?? return Ok(false)
+            // The last character before `]` that is not white space.
+            var last = e
+            while last > j +% 1 and is_white(byte(t, last -% 1)) { last -%= 1 }
+            put(out, t.slice(0, last) ?? t)?
+            let prev = byte(t, last -% 1)
+            if prev == 91 {
+                put(out, &item)?
+            } else if prev == 44 {
+                if mem.index_of(t.slice(j, e) ?? "", 10).is_some() {
+                    put(out, nl)?
+                    put(out, "    ")?
+                } else {
+                    put(out, " ")?
+                }
+                put(out, &item)?
+                put(out, ",")?
+            } else {
+                put(out, ", ")?
+                put(out, &item)?
+            }
+            put(out, t.slice(last, t.len) ?? "")?
+            return Ok(true)
+        },
+    }
+}
+
+fn is_white(b: u8) bool { b == 32 or b == 9 or b == 10 or b == 13 }
+
+// The offset of the first line at or after `from` that starts with
+// `prefix` (after blanks).
+fn line_starting(t: []u8, from: usize, prefix: []u8) ?usize {
+    var i = from
+    while i < t.len {
+        var s = i
+        while s < t.len and (byte(t, s) == 32 or byte(t, s) == 9) { s +%= 1 }
+        if mem.starts_with(t.slice(s, t.len) ?? "", prefix) { return Some(s) }
+        while i < t.len and byte(t, i) != 10 { i +%= 1 }
+        i +%= 1
+    }
+    None
+}
+
+test "add a workspace member" {
+    var o = List(u8).init(heap.page())
+    defer o.deinit()
+    testing.expect(add_member("[workspace]\nmembers = [\"a\"]\n", "b", &mut o)?)?
+    testing.expect_eq([]u8, "[workspace]\nmembers = [\"a\", \"b\"]\n", &o)?
+    o.clear()
+    testing.expect(add_member("[workspace]\nmembers = []\n", "b", &mut o)?)?
+    testing.expect_eq([]u8, "[workspace]\nmembers = [\"b\"]\n", &o)?
+    o.clear()
+    testing.expect(add_member("[workspace]\nmembers = [\n    \"a\",\n]\n", "b", &mut o)?)?
+    testing.expect_eq([]u8, "[workspace]\nmembers = [\n    \"a\",\n    \"b\",\n]\n", &o)?
+    o.clear()
+    testing.expect(add_member("[package]\nname = \"r\"\n\n[workspace]\n", "b", &mut o)?)?
+    testing.expect_eq(
+        []u8,
+        "[package]\nname = \"r\"\n\n[workspace]\nmembers = [\"b\"]\n",
+        o.as_slice(),
+    )?
+    o.clear()
+    testing.expect(not add_member("[package]\nname = \"r\"\n", "b", &mut o)?)?
+}

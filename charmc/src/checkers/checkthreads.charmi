@@ -1,0 +1,94 @@
+// checkthreads: worker threads for the per-function checkers (decision
+// stack-plan-and-threaded-checkers).  A checker splits the functions it has
+// to check into lanes, one per worker; each worker gets the address of its
+// lane through `workers.run_all` (the one thread helper) and reads
+// the program (`Cir`, `Types`) while nothing writes it (`Types.freeze`).
+// What a worker finds is applied, and anything it cannot decide alone is
+// checked again, serially and in program order, so the diagnostics and the
+// CIR do not depend on the number of threads.  The wasm seed has no threads
+// (D005): `run_all` is None there and everything runs serially.
+
+import sema.types.Types
+import std.collections.List
+
+/// `backend.RunAll` (workers.run_all): each of the boxes replaced by the work
+/// function of it, on threads where it can.
+pub const RunAll = fn(fn(usize) usize, &mut List(usize)) void
+
+/// What runs a checker's workers and how many there are.
+pub const Threads = struct {
+    /// None: no threads (the wasm seed); everything runs on this thread.
+    pub run_all: ?RunAll,
+    /// The threads to use (1: serial).
+    pub count: usize,
+}
+
+/// No worker threads.
+pub const SERIAL: Threads = Threads { run_all: None, count: 1 }
+
+/// The default thread count's cap: each worker holds a checker's state for
+/// the function it checks, so memory grows with the count.
+pub const DEFAULT_MAX: usize = 8
+
+/// The lanes `items` work items split into on `t`: at most `t.count`, one
+/// per item; 1 (serial) without threads.
+pub fn lane_count(t: Threads, items: usize) usize {
+    if t.run_all is None or t.count < 2 or items < 2 { return 1 }
+    t.count.min(items)
+}
+
+/// Where a worker checks a function: the `at`th function of lane `lane`.
+pub const Slot = struct {
+    pub lane: u32,
+    pub at: u32,
+
+    /// Whether a worker checks the function (not `NO_SLOT`).
+    pub fn on_worker(self: Self) bool { self.lane != NO_SLOT.lane }
+}
+
+/// A function no worker checks (its record is replayed, or there are no workers).
+pub const NO_SLOT: Slot = Slot { lane: 4294967295, at: 4294967295 }
+
+/// The slot of the `k`th function to check on `lanes` lanes: round robin, so
+/// each lane's functions stay in program order.
+pub fn slot_of(k: usize, lanes: usize) Slot {
+    if lanes == 0 { return NO_SLOT }
+    Slot { lane: (k % lanes).truncate(u32), at: (k / lanes).truncate(u32) }
+}
+
+/// `work` on each of `boxes` (the lanes' addresses) with `ts` frozen
+/// (`Types.freeze`): the workers share it, read-only.
+pub fn run_frozen(
+    run_all: RunAll,
+    work: fn(usize) usize,
+    boxes: &mut List(usize),
+    ts: &mut Types,
+) void {
+    ts.freeze(true)
+    run_all(work, boxes)
+    ts.freeze(false)
+}
+
+/// The address of `r`, for a worker (`ref_at`, `mut_at`).
+pub fn addr_of(comptime T: type, r: &T) usize {
+    // SAFETY: an address only; dereferencing it is `ref_at` / `mut_at`'s caller's business.
+    unsafe { @bit_cast(usize, r as *T) }
+}
+
+/// The value at `addr` (`addr_of`) as a reference.
+///
+/// # Safety
+/// `addr` is the address of a live `T` that nothing writes while the reference is used.
+pub unsafe fn ref_at(comptime T: type, addr: usize) &T {
+    // SAFETY: the caller's guarantee.
+    unsafe { &*@bit_cast(*T, addr) }
+}
+
+/// The value at `addr` (`addr_of`) as a mutable reference.
+///
+/// # Safety
+/// `addr` is the address of a live `T` that only this reference writes while it is used.
+pub unsafe fn mut_at(comptime T: type, addr: usize) &mut T {
+    // SAFETY: the caller's guarantee.
+    unsafe { &mut *@bit_cast(*mut T, addr) }
+}

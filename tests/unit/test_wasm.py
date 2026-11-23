@@ -154,7 +154,7 @@ class TripleTests(unittest.TestCase):
                 self.assertIn("did you mean `--target wasm32-wasi`? (WASI preview 1)", out)
 
 
-# targets.data_layout (charmc/src/targets.charmi), the table D-1946 keeps.
+# targets.data_layout (charmc/src/build/targets.charmi), the table D-1946 keeps.
 LAYOUTS = {
     "x86_64-unknown-linux-gnu": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
     "aarch64-unknown-linux-gnu":
@@ -181,7 +181,7 @@ class LayoutTests(unittest.TestCase):
         cc = clang22()
         if cc is None:
             self.skipTest("no clang of LLVM 22 or later")
-        src = os.path.join(REPO, "charmc", "src", "targets.charmi")
+        src = os.path.join(REPO, "charmc", "src", "build", "targets.charmi")
         with open(src, encoding="utf-8") as f:
             text = f.read()
         for triple, want in LAYOUTS.items():
@@ -232,7 +232,7 @@ class FactsTests(unittest.TestCase):
             std = {m.group(1): int(m.group(2), 0) for m in
                    re.finditer(r"^pub\(package\) const ([A-Z_0-9]+): [a-z0-9]+ = (0x[0-9a-f]+|-?[0-9]+)$", f.read(),
                                re.M)}
-        with open(os.path.join(REPO, "charmc", "src", "targets.charmi"), encoding="utf-8") as f:
+        with open(os.path.join(REPO, "charmc", "src", "build", "targets.charmi"), encoding="utf-8") as f:
             m = re.search(r"WASI_C_LAYOUT: \[[_6]\]i64 = \[([0-9, ]+)\]", f.read())
         self.assertIsNotNone(m)
         for k, v in enumerate(m.group(1).split(",")):

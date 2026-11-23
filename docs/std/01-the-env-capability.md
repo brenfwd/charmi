@@ -84,7 +84,7 @@ seal: x86_64-linux, env.seal() is reached
 Check the report in as a golden to see a change that newly reaches `execve`
 in review.  A sealing program that reaches a C function charmc has no system
 call entry for (a hand-written `extern "c"`) is D032: add the function to
-`charmc/src/seal.charmi`.  The seal never fails silently: when the kernel
+`charmc/src/checkers/seal.charmi`.  The seal never fails silently: when the kernel
 refuses the filter the program prints why and exits 70.  A child spawned
 after the seal inherits it (the kernel keeps a seccomp filter across
 `exec`): spawn helpers before sealing, or expect them to be confined too.  macOS and WASI:

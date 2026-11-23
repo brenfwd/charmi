@@ -1,0 +1,827 @@
+// sema.ct.eval.allocator: split out of eval.charmi (pure move).
+
+import build.artifacts
+import build.features
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import frontend.macros.Code
+import sema.ct.eval.Cx
+import sema.ct.eval.FLOW_ABORT
+import sema.ct.eval.NO_LABELS
+import sema.ct.eval.NO_TEXTS
+import sema.ct.eval.abort
+import sema.ct.eval.cells_of
+import sema.ct.eval.dead_message
+import sema.ct.eval.eval
+import sema.ct.eval.expr
+import sema.ct.eval.fail
+import sema.ct.eval.fail1
+import sema.ct.eval.flowing
+import sema.ct.eval.icmp
+import sema.ct.eval.int_base_of
+import sema.ct.eval.int_of
+import sema.ct.eval.is_linear
+import sema.ct.eval.operators.round_float
+import sema.ct.eval.peek
+import sema.ct.eval.push_i64
+import sema.ct.eval.push_int
+import sema.ct.eval.push_type
+import sema.ct.eval.quotes.OPQ_SPAN
+import sema.ct.eval.quotes.arg_bytes
+import sema.ct.eval.quotes.span_value
+import sema.ct.eval.release
+import sema.ct.eval.reserve
+import sema.ct.eval.run_expr
+import sema.ct.eval.safety
+import sema.ct.eval.sat_mul
+import sema.ct.eval.slice_of
+import sema.ct.memory
+import sema.ct.value
+import sema.ct.value.MemObject
+import sema.ct.value.ObjId
+import sema.ct.value.ROOT
+import sema.ct.value.VPtr
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.fold
+import sema.hir
+import sema.hir.HExpr
+import sema.reflect
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import std.target
+import support.bigint.Int
+import support.ids.TypeId
+
+// ---------------------------------------------------------------------------
+// Numeric conversions over floats (phase 5g, D-269)
+
+fn num_ty(cx: &Cx, t: TypeId) fold.NumTy {
+    match cx.ts.kind(t) {
+        Ty.Float(b) => fold.NumTy { float: true, bits: b, signed: true },
+        Ty.ComptimeFloat => fold.NumTy { float: true, bits: 64, signed: true },
+        _ => match types.int_info(cx.ts, int_base_of(cx, t)) {
+            Some((b, sg)) => fold.NumTy { float: false, bits: b, signed: sg },
+            None => fold.NumTy { float: false, bits: 128, signed: true },
+        },
+    }
+}
+
+fn float_bits(cx: &Cx, t: TypeId) u32 {
+    match cx.ts.kind(t) {
+        Ty.Float(b) => b,
+        _ => 64,
+    }
+}
+
+/// `U.try_from(x)` / `F.round_from(x)` over floats, bit for bit like the
+/// compiled code.
+pub fn ev_num_convert(cx: &mut Cx, x: &HExpr, c: hir.HNumConvert) Abort!Value {
+    let v = eval(cx, c.expr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let src = expr(cx, c.expr)?.ty
+    if cx.ds.get_text(c.kind) == "round_from" {
+        let bits = float_bits(cx, x.ty)
+        return Ok(
+            match v {
+                Value.Float(f) => Value.Float(fold.round_float(f, bits)),
+                Value.Int(i) => {
+                    let Ok(f) = fold.int_to_float(&mut cx.ev.vals.ints, i, bits) else {
+                        return Err(Abort.Internal)
+                    }
+                    Value.Float(f)
+                },
+                _ => v,
+            },
+        )
+    }
+    let opt = x.ty
+    let dst = cx.ts.enum_payload(opt, types.SOME_VARIANT)?
+    let n = match v {
+        Value.Float(f) => fold.Num.F(f),
+        Value.Int(i) => fold.Num.I(i),
+        _ => return Err(Abort.Internal),
+    }
+    let st = num_ty(cx, src)
+    let dt = num_ty(cx, dst)
+    let Ok(r) = fold.num_try_from(&mut cx.ev.vals.ints, n, st, dt) else {
+        return Err(Abort.Internal)
+    }
+    match r {
+        None => cx.ev.vals.enum_(opt, types.NONE_VARIANT as i64, Value.Uninit),
+        Some(fold.Num.F(f)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Float(f)),
+        Some(fold.Num.I(i)) => cx.ev.vals.enum_(opt, types.SOME_VARIANT as i64, Value.Int(i)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The comptime allocator and @set_eval_quota (D-138, D-141)
+
+/// The bytes a `[]u8` value covers into `out` (false if a cell is not a
+/// byte).
+pub fn slice_bytes(cx: &mut Cx, v: VSlice, out: &mut List(u8)) Abort!bool {
+    let o = cx.ev.vals.obj_at(v.obj)
+    if o.has_data {
+        for k in v.start..v.start +% v.length {
+            let b = cx.ev.vals.data_byte(&o, k) ?? return Ok(false)
+            out.push(b)?
+        }
+        return Ok(true)
+    }
+    // peek_quiet (8o's)
+    var arr = o.value
+    for i in 0..v.path.len {
+        let s = cx.ev.vals.step(v.path, i)
+        match arr {
+            Value.Agg(a) => { arr = cx.ev.vals.elem(a, s) },
+            Value.Enum(e) => { arr = cx.ev.vals.enum_of(e).payload },
+            _ => {},
+        }
+    }
+    let Value.Agg(a) = arr else { return Ok(v.length == 0) }
+    for k in v.start..v.start +% v.length {
+        let b = match cx.ev.vals.elem(a, k) {
+            Value.Int(n) => n.to_i64() ?? -1,
+            _ => -1,
+        }
+        if b < 0 or b > 255 { return Ok(false) }
+        out.push(u8.try_from(b) ?? 0)?
+    }
+    Ok(true)
+}
+
+/// The message bytes of a `@compile_error` argument into the pool ("?"
+/// when they are not bytes; invalid UTF-8 kept as bytes).
+// TEMP(8p): charmi0 decodes with "replace" (U+FFFD for invalid UTF-8).
+fn message_text(cx: &mut Cx, m: Value) Abort!Text {
+    let s = match m {
+        Value.Slice(s) => s,
+        Value.Ref(_) => slice_of(cx, m),
+        _ => return cx.ds.text("?"),
+    }
+    defer var out = List(u8).init(cx.ds.alloc())
+    let ok = slice_bytes(cx, s, &mut out)?
+    if ok { cx.ds.text(&out) } else { cx.ds.text("?") }
+}
+
+pub fn ev_builtin(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin) Abort!Value {
+    var args = List(Value).init(cx.ds.alloc())
+    let r = builtin_in(cx, x, b, &mut args)
+    args.deinit()
+    r
+}
+
+/// `std.build.emit(path, bytes)` in a `comptime` block (module `artifacts`): records the
+/// artifact for `charmi build --emit-artifacts`; a bad path or other bytes at a recorded path is D033.
+pub fn ev_build_emit(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    var path_span = x.span
+    for k in 0..c.args.len {
+        let a = run_expr(cx, c.args, k)?
+        if k == 0 { path_span = expr(cx, a)?.span }
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        args.push(v)?
+    }
+    let path = message_text(cx, arg(&args, 0))?
+    let bytes = message_text(cx, arg(&args, 1))?
+    defer var buf = List(u8).init(cx.ds.alloc())
+    buf.extend_from_slice(cx.ds.get_text(path))?
+    if artifacts.path_problem(buf.as_slice()) is Some(why) {
+        let r = artifacts.bad_path_report(cx.ds, path, why)?
+        return fail(
+            cx,
+            artifacts.CODE,
+            r.message,
+            Some(path_span),
+            r.label,
+            NO_TEXTS,
+            Some(r.help),
+            NO_LABELS,
+            true,
+        )
+    }
+    if artifacts.record(cx.ds, path, bytes, x.span)? is Some(clash) {
+        let first = clash.first
+        let again = first.same(&x.span)
+        let r = artifacts.conflict_report(cx.ds, path, clash, again)?
+        if again {
+            return fail(
+                cx,
+                artifacts.CODE,
+                r.message,
+                Some(x.span),
+                r.label,
+                NO_TEXTS,
+                Some(r.help),
+                NO_LABELS,
+                true,
+            )
+        }
+        let l = artifacts.first_label(cx.ds, first)?
+        return fail(
+            cx,
+            artifacts.CODE,
+            r.message,
+            Some(x.span),
+            r.label,
+            NO_TEXTS,
+            Some(r.help),
+            &[l],
+            true,
+        )
+    }
+    Ok(Value.Void)
+}
+
+/// `build.gen_write(name, data)` (phase 12h, D-2266): the generator's one output channel.  The pair goes to the
+/// compile's `Diagnostics.gen_outputs`; the process that runs the generator writes the files after the compile.
+/// A name is one file name (no `/`, not empty, not starting with `.`): D024.
+pub fn ev_gen_write(cx: &mut Cx, x: &HExpr, c: hir.HIntrinsicCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    for k in 0..c.args.len {
+        let a = run_expr(cx, c.args, k)?
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        args.push(v)?
+    }
+    let name = message_text(cx, arg(&args, 0))?
+    let data = message_text(cx, arg(&args, 1))?
+    var bad = false
+    {
+        let nm = cx.ds.get_text(name)
+        bad = not diagnostics.gen_output_name_ok(nm)
+        // `!error` is the failure channel of the generator's runner (`gen.fail`, D-2266).
+        if nm == "!error" { bad = false }
+    }
+    if bad {
+        let m = cx.ds.mark()
+        cx.ds.push("`")?
+        cx.ds.push_text(name)?
+        cx.ds.push(
+            "` is not a valid output name: an output is one file name, not a path (a `.charmi` name of letters, digits, `_`, `-` and `.`, not starting with `.`)",
+        )?
+        let msg = cx.ds.since(m)
+        let h = cx.ds.text(
+            "write e.g. `write(\"tables.charmi\", text)`; outputs land in the generator's own directory (decisions D-2266)",
+        )?
+        return fail1(cx, "D024", msg, Some(x.span), "not a file name", Some(h))
+    }
+    cx.ds.add_gen_output(name, data)?
+    Ok(Value.Void)
+}
+
+pub fn arg(args: &List(Value), i: usize) Value { *(args.get(i) ?? return Value.Void) }
+
+fn builtin_in(cx: &mut Cx, x: &HExpr, b: hir.HComptimeBuiltin, args: &mut List(Value)) Abort!Value {
+    for k in 0..b.args.len {
+        let a = run_expr(cx, b.args, k)?
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        args.push(v)?
+    }
+    let n = cx.ds.get_text(b.name)
+    let name: []u8 = match n {
+        "compile_error" => {
+            "compile_error"
+        },
+        "compile_error_at" => {
+            "compile_error_at"
+        },
+        "set_eval_quota" => {
+            "set_eval_quota"
+        },
+        "compile_warning" => {
+            "compile_warning"
+        },
+        "caller_span" => {
+            "caller_span"
+        },
+        "in_comptime" => {
+            "in_comptime"
+        },
+        "comptime_alloc" => {
+            "comptime_alloc"
+        },
+        "comptime_free" => {
+            "comptime_free"
+        },
+        "comptime_slice" => {
+            "comptime_slice"
+        },
+        "assert_free" => {
+            "assert_free"
+        },
+        "enum literal to enum" => {
+            "enum literal to enum"
+        },
+        _ => {
+            ""
+        },
+    }
+    match name {
+        "compile_error" => {
+            if args.len() == 0 { return Ok(abort(cx)) }
+            let m = message_text(cx, arg(args, 0))?
+            if library_user_site(cx, x.span, b.at) is Some(at) {
+                if diagnostics.reported_error_text(cx.ds, "C011", m) { return Ok(abort(cx)) }
+                return fail_at_caller(
+                    cx,
+                    m,
+                    at,
+                    x.span,
+                    None,
+                    "@compile_error",
+                    "the library rejects this call",
+                    true,
+                )
+            }
+            return fail1(cx, "C011", m, Some(x.span), "`@compile_error` evaluated here", None)
+        },
+        "compile_error_at" => {
+            let m = message_text(cx, arg(args, 1))?
+            let help = if args.len() == 3 { Some(message_text(cx, arg(args, 2))?) } else { None }
+            // C011 at the span comptime code computed (D-188).
+            let target = error_target(cx, arg(args, 0))
+            let where_ = target ?? b.at ?? x.span
+            // A token of the caller (a `Span`), not a declaration (a type or a row, whose instance notes name the use).
+            let target_v = arg(args, 0)
+            let at_token = target_v is Value.Code(_)
+            if library_error_at_user(cx, x.span, where_) {
+                // a library's error at the user's code shows no library frames (staticmap-infer)
+                let label = if target.is_some() {
+                    library_label(target_v)
+                } else {
+                    library_label(Value.Void)
+                }
+                return fail_at_caller(
+                    cx,
+                    m,
+                    where_,
+                    x.span,
+                    help,
+                    "@compile_error_at",
+                    label,
+                    at_token or target.is_none(),
+                )
+            }
+            if at_token and where_.file != x.span.file {
+                return fail_at_caller(
+                    cx,
+                    m,
+                    where_,
+                    x.span,
+                    help,
+                    "@compile_error_at",
+                    "rejected here",
+                    true,
+                )
+            }
+            let label = cx.ds.text("reported here by `@compile_error_at`")?
+            let l = cx.ds.text("`@compile_error_at` called here")?
+            let sec = [Label { span: x.span, message: l }]
+            return fail(cx, "C011", m, Some(where_), label, NO_TEXTS, help, &sec, true)
+        },
+        "compile_warning" => return Ok(Value.Void),
+        // sema found the call (D-2620)
+        "caller_span" => return span_value(cx, b.at ?? x.span),
+        // the comptime path of `if @in_comptime()` (decision in-comptime)
+        "in_comptime" => return Ok(Value.Bool(true)),
+        // sema converted an `EnumLiteral` to the enum `type_arg` (annotation-enum-literal)
+        "enum literal to enum" => return enum_literal_value(cx, b.type_arg?, arg(args, 0), x.span),
+        _ => {},
+    }  // reported by sema (D-1807)
+    match name {
+        "set_eval_quota" => {
+            let nv = int_of(arg(args, 0))
+            let max = cx.ev.vals.ints.from_u128(18446744073709551615)?
+            if cx.ev.vals.ints.sign(nv) < 0 or icmp(cx, nv, max) > 0 {
+                let a0 = run_expr(cx, b.args, 0)?
+                let sp = expr(cx, a0)?.span
+                let m = cx.ds.mark()
+                cx.ds.push("the eval quota ")?
+                push_int(cx, nv)?
+                cx.ds.push(" is outside [0, 18446744073709551615]")?
+                let message = cx.ds.since(m)
+                return fail1(cx, "T004", message, Some(sp), "out of range", None)
+            }
+            let q = nv.to_i64() ?? i64.MAX
+            if cx.ds.gen_quota == 0 and q > cx.ev.quota { cx.ev.quota = q }
+            return Ok(Value.Void)
+        },
+        "comptime_alloc" => {
+            let t = b.type_arg?
+            let nv = int_of(arg(args, 0)).to_i64() ?? i64.MAX
+            return alloc(cx, t, nv, Some(x.span))
+        },
+        "comptime_free" => {
+            match arg(args, 0) {
+                Value.Ptr(p) => free(cx, p, Some(x.span))?,
+                _ => return Err(Abort.Internal),
+            }
+            return Ok(Value.Void)
+        },
+        "comptime_slice" => {
+            let Value.Ptr(p) = arg(args, 0) else { return Err(Abort.Internal) }
+            let nv = int_of(arg(args, 1)).to_i64() ?? i64.MAX
+            return heap_slice(cx, p, nv, Some(x.span))
+        },
+        "assert_free" => {
+            let Value.Type(t) = arg(args, 0) else { return Err(Abort.Internal) }
+            if not is_linear(cx, t)? { return Ok(Value.Void) }
+            let at = b.at ?? x.span
+            cx.ev.scratch.clear()
+            if b.args.len == 1 {
+                let a0 = run_expr(cx, b.args, 0)?
+                let sp = expr(cx, a0)?.span
+                let txt = cx.ds.file_text(sp.file)
+                let w = txt.slice(sp.start as usize, sp.end as usize) ?? "T"
+                for c in w { cx.ev.scratch.push(c)? }
+            } else {
+                cx.ev.scratch.push(b'T')?
+            }
+            let h = cx.ds.mark()
+            cx.ds.push("this generic copies or drops its `")?
+            cx.ds.push(&cx.ev.scratch)?
+            cx.ds.push(
+                "` values, so it accepts only free types; pass a free type, or consume the values explicitly (decisions D-149)",
+            )?
+            let help = cx.ds.since(h)
+            let m = cx.ds.mark()
+            cx.ds.push("type argument must be free: `")?
+            push_type(cx, t)?
+            cx.ds.push("` is linear")?
+            let message = cx.ds.since(m)
+            let l = cx.ds.text("required free by this `assert_free`")?
+            let sec = [Label { span: x.span, message: l }]
+            let label = cx.ds.text("a linear type")?
+            return fail(cx, "C010", message, Some(at), label, NO_TEXTS, Some(help), &sec, false)
+        },
+        _ => {},
+    }
+    let m = cx.ds.mark()
+    cx.ds.push("`@")?
+    cx.ds.push_text(b.name)?
+    cx.ds.push("` cannot be evaluated at compile time")?
+    let message = cx.ds.since(m)
+    fail1(cx, "C008", message, Some(x.span), "not evaluable", None)
+}
+
+/// `@comptime_alloc(T, n)`: a heap object of `n` uninitialized cells.
+pub fn alloc(cx: &mut Cx, elem: TypeId, n: i64, span: ?Span) Abort!Value {
+    let c = cells_of(cx, elem)?
+    let elem_cells: i64 = if c < 1 { 1 } else { c }
+    let cells = sat_mul(n, elem_cells)
+    if not reserve(cx, cells, span)? { return Ok(Value.Void) }
+    // Memory.alloc (8o's)
+    if n < 0 or not cx.ev.memory.fits(cells) or n > 4294967295 {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_alloc` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" cells")?
+        let message = cx.ds.since(m)
+        return safety(cx, message, span, "invalid size", None)
+    }
+    let ty = cx.ts.array(elem, u64.try_from(n) ?? 0)?
+    let v = cx.ev.vals.agg_fill(ty, u32.try_from(n) ?? 0, Value.Uninit)?
+    let name = cx.ds.text("a `@comptime_alloc` block")?
+    let o = cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_HEAP,
+        ty: ty,
+        value: v,
+        has_data: false,
+        data_start: 0,
+        data_len: 0,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: cells,
+    })?
+    cx.ev.memory.cells +%= cells
+    Ok(Value.Ptr(VPtr { obj: o, path: ROOT, index: 0, single: false }))
+}
+
+/// The `@comptime_alloc` block `p` points to the start of.
+fn heap_block(cx: &Cx, p: VPtr) ?ObjId {
+    let o = p.obj?
+    if cx.ev.vals.obj(o).kind != value.KIND_HEAP or p.path.len != 0 or p.index != 0 { return None }
+    Some(o)
+}
+
+fn free(cx: &mut Cx, p: VPtr, span: ?Span) Abort!void {
+    let Some(o) = heap_block(cx, p) else {
+        let m = cx.ds.text("`@comptime_free` needs a pointer returned by `@comptime_alloc`")?
+        _ = safety(cx, m, span, "not an allocation", None)?
+        return Ok()
+    }
+    if not cx.ev.vals.obj(o).alive {
+        let m = dead_message(cx, o)?
+        _ = safety(cx, m, span, "freed twice", None)?
+        return Ok()
+    }
+    release(cx, o)
+    if cx.ev.vals.obj_mut(o) is Some(r) {
+        r.freed = true
+    }
+    Ok()
+}
+
+/// `@comptime_slice(p, n)`: a `[]T` over `n` written cells.
+fn heap_slice(cx: &mut Cx, p: VPtr, n: i64, span: ?Span) Abort!Value {
+    let Some(o) = p.obj else {
+        let m = cx.ds.text("`@comptime_slice` of a null pointer")?
+        return safety(cx, m, span, "null pointer", None)
+    }
+    let r = cx.ev.vals.obj(o)
+    if not r.alive {
+        let m = dead_message(cx, o)?
+        return safety(cx, m, span, "dangling pointer", None)
+    }
+    if r.kind != value.KIND_HEAP {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_slice` needs a pointer into a `@comptime_alloc` block, not into ")?
+        cx.ds.push_text(r.name)?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "a slice of a local or of static data is `xs[a..b]` or `&xs`; `@comptime_slice` only reaches the cells of a `@comptime_alloc` block (decisions D-138)",
+        )?
+        return safety(cx, message, span, "not a comptime allocation", Some(help))
+    }
+    let target = peek(cx, o, p.path, span)?
+    if flowing(cx) { return Ok(Value.Void) }
+    var size: i64 = 1
+    if not p.single {
+        size = match target {
+            Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
+            _ => 0,
+        }
+    }
+    if n < 0 or p.index < 0 or p.index +% n > size {
+        let m = cx.ds.mark()
+        cx.ds.push("`@comptime_slice` of ")?
+        push_i64(cx, n)?
+        cx.ds.push(" element")?
+        cx.ds.push(if n == 1 { "" } else { "s" })?
+        cx.ds.push(" from element ")?
+        push_i64(cx, p.index)?
+        cx.ds.push(" leaves ")?
+        cx.ds.push_text(r.name)?
+        cx.ds.push(", which has ")?
+        push_i64(cx, size)?
+        let message = cx.ds.since(m)
+        return safety(cx, message, span, "out of its object", None)
+    }
+    if p.single { return Ok(Value.Slice(VSlice { obj: o, path: p.path, start: 0, length: n })) }
+    let Value.Agg(a) = target else { return Err(Abort.Internal) }
+    for k in p.index..p.index +% n {
+        if cx.ev.vals.elem(a, k) is Value.Uninit {
+            let m = cx.ds.mark()
+            cx.ds.push("`@comptime_slice` covers the uninitialized element ")?
+            push_i64(cx, k)?
+            cx.ds.push(" of ")?
+            cx.ds.push_text(r.name)?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text("write every cell before making a slice of it (decisions D-138)")?
+            return safety(cx, message, span, "uninitialized", Some(help))
+        }
+    }
+    Ok(Value.Slice(VSlice { obj: o, path: p.path, start: p.index, length: n }))
+}
+
+pub fn ev_bit_cast(cx: &mut Cx, x: &HExpr, bc: hir.HBitCast) Abort!Value {
+    let v = eval(cx, bc.expr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let src = expr(cx, bc.expr)?.ty
+    let dst = x.ty
+    if (cx.ts.kind(src), cx.ts.kind(dst)) is (Ty.RawPtr(a), Ty.RawPtr(b)) and
+        a.pointee == b.pointee {
+        return Ok(v)
+    }
+    if memory.contains_ptr(cx.ts, src)? or memory.contains_ptr(cx.ts, dst)? {
+        let m = cx.ds.mark()
+        cx.ds.push("`@bit_cast` from `")?
+        push_type(cx, src)?
+        cx.ds.push("` to `")?
+        push_type(cx, dst)?
+        cx.ds.push("` cannot be evaluated at compile time")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "comptime pointers are handles into comptime memory, not numbers: they convert only to pointers to the same type (decisions D-139)",
+        )?
+        return fail1(
+            cx,
+            "C008",
+            message,
+            Some(x.span),
+            "addresses are not known at compile time",
+            Some(help),
+        )
+    }
+    var data = List(u8).init(cx.ds.alloc())
+    let r = bit_cast_in(cx, v, src, dst, &mut data)
+    data.deinit()
+    r
+}
+
+fn bit_cast_in(cx: &mut Cx, v: Value, src: TypeId, dst: TypeId, data: &mut List(u8)) Abort!Value {
+    memory.value_bytes(&mut cx.ev.vals, cx.ts, v, src, data)?
+    memory.bytes_value(&mut cx.ev.vals, cx.ts, &data, 0, dst)
+}
+
+/// Where `@compile_error_at(target, ..)` reports (D-1897): a `Span` value's
+/// span, a type's declaration, or the declaration of a `T.fields` row's field
+/// (`owner`, `name`) or of a `T.variants` row's variant (D-2620); None when
+/// it has no span (the call's own).
+fn error_target(cx: &mut Cx, target: Value) ?Span {
+    match target {
+        Value.Code(o) => {
+            if o.kind != OPQ_SPAN { return None }
+            Some(*cx.code.spans.get(o.i as usize)?)
+        },
+        Value.Type(t) => {
+            let id = match cx.ts.struct_of(t) {
+                Some(st) => st.span,
+                None => cx.ts.enum_of(t)?.span,
+            }
+            cx.host.decl_span(id)
+        },
+        // an element of an array literal (`&entries[i]`): where it was written
+        Value.Ref(r) => {
+            if r.path.len != 1 { return None }
+            cx.ev.vals.elem_span(r.obj, cx.ev.vals.step(r.path, 0))
+        },
+        Value.Agg(a) => {
+            // A field row has a type in FIELD_COL_OWNER; a variant row has its
+            // tag there and its enum in VARIANT_COL_OWNER.
+            if cx.ev.vals.elem(a, reflect.FIELD_COL_OWNER) is Value.Type(owner) {
+                let name_v = cx.ev.vals.elem(a, reflect.FIELD_COL_NAME)
+                return field_target(cx, owner, name_v)
+            }
+            let Value.Type(owner) = cx.ev.vals.elem(a, reflect.VARIANT_COL_OWNER) else {
+                return None
+            }
+            let name_v = cx.ev.vals.elem(a, reflect.VARIANT_COL_NAME)
+            variant_target(cx, owner, name_v)
+        },
+        _ => None,
+    }
+}
+
+/// The variant of the enum `t` that the `EnumLiteral` `lit` names: N004 at its `.Name` token when `t` has no
+/// payload-less variant of that name, with the nearest one as help.
+fn enum_literal_value(cx: &mut Cx, t: TypeId, lit: Value, use_: Span) Abort!Value {
+    let Value.Agg(a) = lit else { return Err(Abort.Internal) }
+    defer var name = List(u8).init(cx.ds.alloc())
+    if not arg_bytes(cx, cx.ev.vals.elem(a, reflect.ENUM_LITERAL_NAME), &mut name)? {
+        return Err(Abort.Internal)
+    }
+    let at = error_target(cx, cx.ev.vals.elem(a, reflect.ENUM_LITERAL_AT)) ?? use_
+    let found = types.variant_index_of(cx.ts, t, &name)
+    if found is Some(k) and types.variant_payload(cx.ts, t, k).is_none() {
+        return cx.ev.vals.enum_(t, k as i64, Value.Uninit)
+    }
+    defer var names = List(u8).init(cx.ds.alloc())
+    defer var listed = List(u8).init(cx.ds.alloc())
+    var k: u32 = 0
+    while k < types.variant_count(cx.ts, t) {
+        if types.variant_payload(cx.ts, t, k).is_none() {
+            if names.len() > 0 {
+                names.push(b',')?
+                listed.extend_from_slice(", ")?
+            }
+            let v = types.variant_name(cx.ts, t, k)
+            names.extend_from_slice(v)?
+            listed.push(b'.')?
+            listed.extend_from_slice(v)?
+        }
+        k +%= 1
+    }
+    let m = cx.ds.mark()
+    if found.is_some() {
+        cx.ds.push("variant `")?
+        cx.ds.push(&name)?
+        cx.ds.push("` of `")?
+        push_type(cx, t)?
+        cx.ds.push("` has a payload: an enum literal names a variant without one")?
+    } else {
+        cx.ds.push("no variant named `")?
+        cx.ds.push(&name)?
+        cx.ds.push("` in `")?
+        push_type(cx, t)?
+        cx.ds.push("`")?
+    }
+    let message = cx.ds.since(m)
+    let h = cx.ds.mark()
+    if features.closest(cx.ds.alloc(), &names, &name)? is Some(near) {
+        cx.ds.push("did you mean `.")?
+        cx.ds.push(near)?
+        cx.ds.push("`? ")?
+    }
+    cx.ds.push("the variants of `")?
+    push_type(cx, t)?
+    cx.ds.push("` are ")?
+    cx.ds.push(&listed)?
+    let help = cx.ds.since(h)
+    let label = cx.ds.text("unknown variant")?
+    fail(cx, "N004", message, Some(at), label, NO_TEXTS, Some(help), &[], false)
+}
+
+/// The name of the outermost function being evaluated: the macro whose
+/// expansion called the builtin, when one did.
+fn outer_fn_name(cx: &Cx) ?Text {
+    for f in cx.ev.frames.as_slice() {
+        if f.func is Some(id) and cx.h.fn_of(Some(id)) is Some(hf) { return Some(hf.name) }
+    }
+    None
+}
+
+/// C011 that comptime code (`builtin` at `call`) reports at code of another
+/// file -- a macro at the caller's token, a library at the user's call or
+/// field (backlog 6): the token with `label`, the message and its help, and
+/// one note naming the generator and its line.  The comptime frames are left
+/// out; so is the chain of instance notes when `at_token` (`TAG_AT_CALLER`;
+/// lane macro-ergo) -- a declaration keeps them, they name the use.
+fn fail_at_caller(
+    cx: &mut Cx,
+    m: Text,
+    at: Span,
+    call: Span,
+    help: ?Text,
+    builtin: []u8,
+    label: []u8,
+    at_token: bool,
+) Abort!Value {
+    if cx.ev.flow == FLOW_ABORT { return Ok(Value.Void) }
+    let generator = if outer_fn_name(cx) is Some(name) {
+        Some(name)
+    } else {
+        cx.host.instance_name()
+    }
+    let note = diagnostics.generator_note(cx.ds, builtin, generator, call)?
+    let l = cx.ds.text(label)?
+    cx.ev.flow = FLOW_ABORT
+    let id = cx.ds.error_full("C011", m, Some(at), l, &[], &[note], help)?
+    if at_token { cx.ds.set_tag(id, diagnostics.TAG_AT_CALLER) }
+    Ok(Value.Void)
+}
+
+/// Code in the standard library (`call`) reports at the user's code (`at`).
+fn library_error_at_user(cx: &Cx, call: Span, at: Span) bool {
+    diagnostics.in_std_file(cx.ds, Some(call)) and not diagnostics.in_std_file(cx.ds, Some(at))
+}
+
+/// Where a plain `@compile_error` in the standard library (`call`) reports
+/// (backlog 6): the user's call sema found (`at`), else the user's code whose
+/// comptime evaluation reached it; None in user code, or with no user code.
+fn library_user_site(cx: &Cx, call: Span, at: ?Span) ?Span {
+    if at is Some(sp) and library_error_at_user(cx, call, sp) { return Some(sp) }
+    if library_error_at_user(cx, call, cx.ev.site) { return Some(cx.ev.site) }
+    None
+}
+
+/// The caret label of a library's error at the user's `target`: a call, an
+/// element, a field or variant row, or a type.
+fn library_label(target: Value) []u8 {
+    match target {
+        Value.Ref(_) => "the library rejects this element",
+        Value.Agg(_) => "rejected by the library",
+        Value.Type(_) => "the library rejects this type",
+        _ => "the library rejects this call",
+    }
+}
+
+/// The declaration of field `name_v` of struct `owner` (the struct's when
+/// it has none by that name).
+fn field_target(cx: &mut Cx, owner: TypeId, name_v: Value) ?Span {
+    defer var name = List(u8).init(cx.ds.alloc())
+    match arg_bytes(cx, name_v, &mut name) {
+        Ok(true) => {},
+        _ => return None,
+    }
+    let st = cx.ts.struct_of(owner)?
+    for f in st.fields.as_slice() {
+        if cx.ts.text(f.name) == name.as_slice() { return cx.host.decl_span(f.span) }
+    }
+    cx.host.decl_span(st.span)
+}
+
+/// The declaration of variant `name_v` of enum `owner` (the enum's when it
+/// has none by that name or the variant has no span).
+fn variant_target(cx: &mut Cx, owner: TypeId, name_v: Value) ?Span {
+    defer var name = List(u8).init(cx.ds.alloc())
+    match arg_bytes(cx, name_v, &mut name) {
+        Ok(true) => {},
+        _ => return None,
+    }
+    let en = cx.ts.enum_of(owner)?
+    for v in en.variants.as_slice() {
+        if cx.ts.text(v.name) == name.as_slice() and v.span is Some(id) {
+            return cx.host.decl_span(id)
+        }
+    }
+    cx.host.decl_span(en.span)
+}

@@ -183,7 +183,7 @@ Cost: **L**.  Depends on: nothing; must come **before** every per-directory code
 - Phase A / phase B: a feature lands unused, a seed is cut on a GREEN master-ci commit and passes a full gate, then
   a `*-phaseb` branch uses it.  It is a planning step on every language feature and the reason for the refresh rate.
 - `charmi0` (the deleted Python compiler) is still named 1,950 times in the tree: 156 times in 99 charmc/src files,
-  17 of them "port of charmi0/..." file headers (`charmc/src/ast.charmi:1`, `astprint.charmi:1`, `audit.charmi:1`,
+  17 of them "port of charmi0/..." file headers (`charmc/src/frontend/ast.charmi:1`, `astprint.charmi:1`, `audit.charmi:1`,
   `backend.charmi:2`), and `charmc/src/support/` holds `pyfmt`, `pyrepr`, `pyfloat` (Python's number formats, kept
   for parity with a compiler that no longer exists).
 
@@ -244,7 +244,7 @@ seed bit for bit).  Cost: **M**.  Depends on: section 9 (the rewrite needs step 
   `fmt/diff.charmi:54`, `fmt/doc.charmi:646`); hex helpers 14 times (`buildcache.charmi:418`, `ct/keys.charmi:19`,
   `embed.charmi:105`, `lexer.charmi:1923`, `project.charmi:744`, `staticlink.charmi:625`, ...); path join 3 times
   (`cheaders.charmi:1022`, `fastcheck.charmi:308`, `inputs.charmi:452`); 7 string-escape routines; a 1,605-line
-  `charmc/src/toml.charmi` beside a 175-line `std/toml.charmi`; per-feature JSON writers in `audit`, `cli`,
+  `charmc/src/build/toml.charmi` beside a 175-line `std/toml.charmi`; per-feature JSON writers in `audit`, `cli`,
   `phases`, `lsp/actions` and a separate `hir.charmi:2039` `add_json`.
 - **History in the code**: 618 `TEMP(8x)` markers (`TEMP(8l)` 252, `TEMP(8h)` 66, `TEMP(8j)` 47; for example
   `driver.charmi:4242`); 620 "phase N" lines in 253 charmc and std files; 177 in std comments
@@ -380,7 +380,7 @@ check them); the bootstrap NOTE "codegen shift" will fire and needs one more see
 | **total** | **69.4** (63 s user: one core of 16; 3.7 GB peak) |
 
 `check` alone is 18.8 s, also on one core.  `-O0` code generation in shards exists (D-2880) but only with the build
-cache on, without `-g`, for the Linux host (`charmc/src/driver.charmi:4254`); `-O2` is split by default
+cache on, without `-g`, for the Linux host (`charmc/src/build/driver.charmi:4254`); `-O2` is split by default
 (`driver.charmi:4285`) and takes 154 s per stage.  A corpus case compiles in 0.3 s (`tests/run/hello.charmi`) to 1.8 s
 (`tests/run/rpc_ambient_many.charmi`), so the corpus cost is the number of cases and variants, not the compiler.
 
@@ -443,7 +443,7 @@ not clean, which is where most landing time goes.  Risk: #5 and #7 change what t
   Mojang's game data; the examples use the Minecraft name.  A license and trademark check is needed before
   publishing; the fallback is to generate the data at test time.
 - **User-visible history**: `T015` "...in this compiler phase", `I002` "not ported to charmc yet", "(decisions
-  D-NNNN)" in 884 strings, `charmc/src/driver.charmi:4242` "TEMP(8w): LLVM's leftover stderr text is not printed yet".
+  D-NNNN)" in 884 strings, `charmc/src/build/driver.charmi:4242` "TEMP(8w): LLVM's leftover stderr text is not printed yet".
 - **A diagnostic that points at the wrong place**: building charmc without the LLVM link words reports `D012`
   "`LLVMDisposeModule` is not available in static builds" with the caret under `@stack_hint(2097152)` in
   `std/llvm/heavy.charmi:78`, 50 times.  It should be one error naming the missing link input.
@@ -495,7 +495,7 @@ charmi fix --diff | --check     # show the edits; exit 1 when something is pendi
 charmi fix -e 'PATTERN => REPLACEMENT' [PATHS]      # a one-off, no file
 charmi fix --rule FILE [PATHS]  # one rule file
 charmi rename std.collections.List.size len         # a symbol, field, method, module or package
-charmi move charmc/src/lexer.charmi charmc/src/frontend/lexer.charmi
+charmi move charmc/src/frontend/lexer.charmi charmc/src/frontend/lexer.charmi
 charmi move charmc.driver.sharding_wanted charmc.build.shards   # a declaration to another module
 ```
 
@@ -679,7 +679,7 @@ sha of the group).
 - `charmi0/` is **kept** by default: it is the project's origin, 0.3 MB at its largest file, and removing it would
   empty the first weeks of history.  It is one line in `strip-paths.txt` if the user prefers otherwise.
 - Renamed, not removed: every file the layout move relocates is rewritten to its new path in all history
-  (`charmc/src/lexer.charmi` was always `charmc/src/frontend/lexer.charmi`), so `git log` and `git blame` follow a
+  (`charmc/src/frontend/lexer.charmi` was always `charmc/src/frontend/lexer.charmi`), so `git log` and `git blame` follow a
   file to its beginning without `--follow`.
 
 **Pass 2, text.**  `/home/user` to `/home/user`; the three host names to `devhost`, `machost`, `armhost`; the

@@ -53,7 +53,7 @@ class OracleTests(unittest.TestCase):
         self.assertTrue(irhash.matches("std/a/b.charmi", irhash.STATIC_SALT_GLOBS))
         self.assertTrue(irhash.matches("tests/compiler.py", ("tests/*.py",)))
         self.assertFalse(irhash.matches("tests/unit/test_x.py", ("tests/*.py",)))
-        self.assertTrue(irhash.matches("charmc/src/ct/eval.charmi", irhash.TARGET_SENSITIVE))
+        self.assertTrue(irhash.matches("charmc/src/sema/ct/eval.charmi", irhash.TARGET_SENSITIVE))
         self.assertFalse(irhash.matches("charmc/src/sema/expr.charmi", irhash.SALT_GLOBS))
         self.assertTrue(irhash.matches("tests/run/pkg/src/m.charmi", irhash.STATIC_SALT_GLOBS))
         self.assertFalse(irhash.matches("tests/run/a.charmi", irhash.STATIC_SALT_GLOBS))

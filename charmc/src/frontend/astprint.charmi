@@ -1,0 +1,1138 @@
+// astprint: the AST's S-expression dump (charmi0/parser.py's `sexp`,
+// `dump`, `node_tree`, `FlatTree`; phase 8b's `--emit-ast`, D-482).  One
+// work stack expands nodes into a flat event list (open, atom, close) --
+// charmi0's `to_tree` -- which `format_flat` and `format_pretty` print
+// without recursion (D-641).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.Range
+import frontend.lexer
+import frontend.lexer.TokenArena
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import std.str.fmt_u64
+import support.ids
+
+/// An event of the flat tree: `(`, an atom (`len` bytes of `Printer.text`
+/// from `start`) or `)`.
+const Ev = struct {
+    kind: u8,
+    start: u32,
+    len: u32,
+}
+
+const OPEN: u8 = 0
+const ATOM: u8 = 1
+const CLOSE: u8 = 2
+/// A work item: a node still to expand.
+const NODE: u8 = 3
+/// A work item: an optional node that is absent (`_`).
+const NONE_: u8 = 4
+
+/// What the printer reads and builds.
+const Printer = linear struct {
+    text: List(u8),
+    evs: List(Ev),
+    work: List(Ev),
+    local: List(Ev),
+    spans: bool,
+
+    fn deinit(self: Self) void {
+        let Printer { text, evs, work, local, spans: _ } = self
+        text.deinit()
+        evs.deinit()
+        work.deinit()
+        local.deinit()
+    }
+}
+
+fn push_ev(xs: &mut List(Ev), e: Ev) Abort!void {
+    oom(xs.push(e))
+}
+
+fn add(pr: &mut Printer, s: []u8) Abort!void {
+    oom(pr.text.extend_from_slice(s))
+}
+
+fn mark(pr: &Printer) u32 { u32.try_from(pr.text.len()) ?? 0 }
+
+/// Ends the atom started at `m`.
+fn atom_from(pr: &mut Printer, m: u32) Abort!void {
+    let n = mark(pr)
+    push_ev(&mut pr.local, Ev { kind: ATOM, start: m, len: n -% m })
+}
+
+fn atom(pr: &mut Printer, s: []u8) Abort!void {
+    let m = mark(pr)
+    add(pr, s)?
+    atom_from(pr, m)
+}
+
+fn open(pr: &mut Printer) Abort!void { push_ev(&mut pr.local, Ev { kind: OPEN, start: 0, len: 0 }) }
+
+fn close(pr: &mut Printer) Abort!void {
+    push_ev(&mut pr.local, Ev { kind: CLOSE, start: 0, len: 0 })
+}
+
+fn child(pr: &mut Printer, id: NodeId) Abort!void {
+    push_ev(&mut pr.local, Ev { kind: NODE, start: id.i.raw(), len: 0 })
+}
+
+fn opt(pr: &mut Printer, id: ?NodeId) Abort!void {
+    match id {
+        Some(x) => child(pr, x),
+        None => atom(pr, "_"),
+    }
+}
+
+fn kids(pr: &mut Printer, a: &Ast, r: Range) Abort!void {
+    for x in a.list(r) { child(pr, x)? }
+    Ok()
+}
+
+fn add_u64(pr: &mut Printer, n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    add(pr, d)
+}
+
+/// Opens the node's list with head `name` (`name@L:C` with spans).
+fn head(pr: &mut Printer, a: &Ast, ds: &Diagnostics, id: NodeId, name: []u8) Abort!void {
+    open(pr)?
+    head_atom(pr, a, ds, id, name)
+}
+
+fn head_atom(pr: &mut Printer, a: &Ast, ds: &Diagnostics, id: NodeId, name: []u8) Abort!void {
+    let m = mark(pr)
+    add(pr, name)?
+    head_tail(pr, a, ds, id)?
+    atom_from(pr, m)
+}
+
+fn head_tail(pr: &mut Printer, a: &Ast, ds: &Diagnostics, id: NodeId) Abort!void {
+    if not pr.spans { return Ok() }
+    let sp = a.span(id) ?? return Ok()
+    let (l, c) = ds.line_col(sp.file, sp.start)
+    add(pr, "@")?
+    add_u64(pr, l as u64)?
+    add(pr, ":")?
+    add_u64(pr, c as u64)
+}
+
+fn dump_str(pr: &mut Printer, x: []u8) Abort!void { lexer.dump_str(x, &mut pr.text) }
+
+fn dump_bytes(pr: &mut Printer, x: []u8) Abort!void { lexer.dump_bytes(x, &mut pr.text) }
+
+fn attrs(pr: &mut Printer, a: &Ast, r: Range) Abort!void { kids(pr, a, r) }
+
+fn item_flags(pr: &mut Printer, a: &Ast, h: &ast.ItemHead) Abort!void {
+    if h.is_pub { atom(pr, "pub")? }
+    if h.pub_package { atom(pr, "pub-package")? }
+    if h.doc is Some(d) {
+        let m = mark(pr)
+        add(pr, "doc=")?
+        dump_str(pr, a.bytes(d))?
+        atom_from(pr, m)?
+    }
+    Ok()
+}
+
+fn name_atom(pr: &mut Printer, a: &Ast, s: ast.Sym) Abort!void { atom(pr, a.name(s)) }
+
+/// One node's events into `pr.local`, its children as NODE items.
+fn node_tree(pr: &mut Printer, a: &Ast, tk: &TokenArena, ds: &Diagnostics, id: NodeId) Abort!void {
+    let nd = a.get(id) ?? return atom(pr, "<?unknown-node>")
+    match nd.kind {
+        Kind.Module(mo) => {
+            head(pr, a, ds, id, "module")?
+            if mo.names_env { atom(pr, "names-env")? }
+            if mo.names_embed_dir { atom(pr, "names-embed-dir")? }
+            if mo.package_ is Some(pk) {
+                open(pr)?
+                atom(pr, "package")?
+                let m = mark(pr)
+                var first = true
+                for s in a.sym_list(pk) {
+                    if not first { add(pr, ".")? }
+                    first = false
+                    add(pr, a.name(s))?
+                }
+                atom_from(pr, m)?
+                close(pr)?
+            }
+            kids(pr, a, mo.attrs)?
+            kids(pr, a, mo.items)?
+            close(pr)
+        },
+        Kind.Attribute(at) => {
+            open(pr)?
+            let m = mark(pr)
+            add(pr, "@")?
+            add(pr, a.name(at.name))?
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)?
+            kids(pr, a, at.args)?
+            kwargs(pr, a, at.kwargs)?
+            close(pr)
+        },
+        Kind.FnDecl(f) => {
+            head(pr, a, ds, id, "fn")?
+            name_atom(pr, a, f.name)?
+            item_flags(pr, a, &f.head)?
+            if f.is_unsafe { atom(pr, "unsafe")? }
+            if f.is_extern {
+                atom(pr, "extern")?
+            } else if f.abi is Some(abi) {
+                let m = mark(pr)
+                add(pr, "extern ")?
+                dump_str(pr, a.bytes(abi))?
+                atom_from(pr, m)?
+            }
+            attrs(pr, a, f.head.attrs)?
+            open(pr)?
+            atom(pr, "params")?
+            kids(pr, a, f.params)?
+            if f.is_variadic { atom(pr, "...")? }
+            close(pr)?
+            opt(pr, f.ret)?
+            if f.body is Some(b) {
+                child(pr, b)?
+            }
+            close(pr)
+        },
+        Kind.Param(pm) => {
+            if pm.is_comptime {
+                head(pr, a, ds, id, "comptime")?
+                name_atom(pr, a, pm.name)?
+            } else {
+                head(pr, a, ds, id, a.name(pm.name))?
+            }
+            attrs(pr, a, pm.attrs)?
+            if pm.rest {
+                open(pr)?
+                atom(pr, "..")?
+                child(pr, pm.ty)?
+                close(pr)?
+            } else {
+                child(pr, pm.ty)?
+            }
+            if pm.default is Some(d) {
+                open(pr)?
+                atom(pr, "default")?
+                child(pr, d)?
+                close(pr)?
+            }
+            close(pr)
+        },
+        Kind.ConstDecl(c) => {
+            head(pr, a, ds, id, "const")?
+            name_atom(pr, a, c.name)?
+            item_flags(pr, a, &c.head)?
+            attrs(pr, a, c.head.attrs)?
+            opt(pr, c.ty)?
+            opt(pr, c.value)?
+            close(pr)
+        },
+        Kind.ImportDecl(im) => {
+            head(pr, a, ds, id, "import")?
+            let path = a.sym_list(im.path)
+            let m = mark(pr)
+            let dotdot = match path.get(0) {
+                Some(s) => a.name(*s) == "..",
+                None => false,
+            }
+            if im.relative and dotdot {
+                var first = true
+                for s in path {
+                    if not first { add(pr, "/")? }
+                    first = false
+                    add(pr, a.name(s))?
+                }
+            } else if im.relative {
+                add(pr, "./")?
+                var first = true
+                for s in path {
+                    if not first { add(pr, "/")? }
+                    first = false
+                    add(pr, a.name(s))?
+                }
+            } else {
+                var first = true
+                for s in path {
+                    if not first { add(pr, ".")? }
+                    first = false
+                    add(pr, a.name(s))?
+                }
+                if im.star { add(pr, ".*")? }
+            }
+            atom_from(pr, m)?
+            item_flags(pr, a, &im.head)?
+            attrs(pr, a, im.head.attrs)?
+            if im.alias is Some(s) {
+                atom(pr, "as")?
+                name_atom(pr, a, s)?
+            }
+            close(pr)
+        },
+        Kind.ExternBlock(eb) => {
+            head(pr, a, ds, id, "extern")?
+            let m = mark(pr)
+            dump_str(pr, a.bytes(eb.abi))?
+            atom_from(pr, m)?
+            item_flags(pr, a, &eb.head)?
+            attrs(pr, a, eb.head.attrs)?
+            kids(pr, a, eb.fns)?
+            close(pr)
+        },
+        Kind.TestDecl(td) => {
+            head(pr, a, ds, id, ast.test_word(&td))?
+            let m = mark(pr)
+            dump_str(pr, a.bytes(td.name))?
+            atom_from(pr, m)?
+            item_flags(pr, a, &td.head)?
+            attrs(pr, a, td.head.attrs)?
+            if td.params.len > 0 {
+                open(pr)?
+                atom(pr, "params")?
+                kids(pr, a, td.params)?
+                close(pr)?
+            }
+            child(pr, td.body)?
+            close(pr)
+        },
+        Kind.ComptimeItem(ci) => {
+            head(pr, a, ds, id, "comptime-item")?
+            item_flags(pr, a, &ci.head)?
+            attrs(pr, a, ci.head.attrs)?
+            child(pr, ci.body)?
+            close(pr)
+        },
+        Kind.MacroItem(mi) => {
+            head(pr, a, ds, id, "macro")?
+            item_flags(pr, a, &mi.head)?
+            attrs(pr, a, mi.head.attrs)?
+            child(pr, mi.expr)?
+            close(pr)
+        },
+        Kind.Let(l) => {
+            head(pr, a, ds, id, if l.else_.is_some() { "let-else" } else { "let" })?
+            child(pr, l.pattern)?
+            opt(pr, l.ty)?
+            child(pr, l.value)?
+            if l.else_ is Some(e) {
+                opt(pr, l.else_bind)?
+                child(pr, e)?
+            }
+            close(pr)
+        },
+        Kind.Var(v) => {
+            head(pr, a, ds, id, "var")?
+            name_atom(pr, a, v.name)?
+            opt(pr, v.ty)?
+            child(pr, v.value)?
+            close(pr)
+        },
+        Kind.Assign(asg) => {
+            head(pr, a, ds, id, ast.op_text(asg.op))?
+            child(pr, asg.target)?
+            child(pr, asg.value)?
+            close(pr)
+        },
+        Kind.ExprStmt(es) => child(pr, es.expr),
+        Kind.Defer(d) => {
+            head(pr, a, ds, id, "defer")?
+            child(pr, d.body)?
+            close(pr)
+        },
+        Kind.ErrDefer(d) => {
+            head(pr, a, ds, id, "errdefer")?
+            child(pr, d.call)?
+            close(pr)
+        },
+        Kind.ConstStmt(cs) => child(pr, cs.decl),
+        Kind.WildPat => head_atom(pr, a, ds, id, "_"),
+        Kind.BindPat(b) => head_atom(pr, a, ds, id, a.name(b.name)),
+        Kind.LitPat(l) => child(pr, l.value),
+        Kind.EnumPat(e) => {
+            head(pr, a, ds, id, "enumpat")?
+            child(pr, e.path)?
+            if e.sub is Some(s) {
+                child(pr, s)?
+            }
+            close(pr)
+        },
+        Kind.StructPat(sp) => {
+            head(pr, a, ds, id, "structpat")?
+            child(pr, sp.path)?
+            for f in a.list(sp.fields) {
+                if a.get(f) is Some(fn_) and fn_.kind is Kind.FieldPat(fp) {
+                    open(pr)?
+                    name_atom(pr, a, fp.name)?
+                    child(pr, fp.pattern)?
+                    close(pr)?
+                }
+            }
+            if sp.has_rest { atom(pr, "..")? }
+            close(pr)
+        },
+        Kind.TuplePat(tp) => {
+            head(pr, a, ds, id, "tuplepat")?
+            kids(pr, a, tp.elems)?
+            close(pr)
+        },
+        Kind.OrPat(op) => {
+            head(pr, a, ds, id, "|")?
+            kids(pr, a, op.alts)?
+            close(pr)
+        },
+        Kind.IntLit(il) => {
+            let m = mark(pr)
+            // TEMP(8c): the value's decimal digits.
+            add(pr, a.bytes(il.value.digits))?
+            if il.suffix is Some(s) {
+                add(pr, a.name(s))?
+            }
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)
+        },
+        Kind.FloatLit(fl) => {
+            let m = mark(pr)
+            lexer.dump_value(ds, &lexer.Value.Float(fl.value), &mut pr.text)?
+            if fl.suffix is Some(s) {
+                add(pr, a.name(s))?
+            }
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)
+        },
+        Kind.StrLit(sl) => {
+            if sl.is_raw {
+                head(pr, a, ds, id, "raw")?
+                let m = mark(pr)
+                dump_bytes(pr, a.bytes(sl.value))?
+                atom_from(pr, m)?
+                return close(pr)
+            }
+            let m = mark(pr)
+            dump_bytes(pr, a.bytes(sl.value))?
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)
+        },
+        Kind.CharLit(cl) => {
+            head(pr, a, ds, id, if cl.is_byte { "byte" } else { "char" })?
+            let m = mark(pr)
+            add_u64(pr, cl.value as u64)?
+            atom_from(pr, m)?
+            close(pr)
+        },
+        Kind.BoolLit(b) => head_atom(pr, a, ds, id, if b.value { "true" } else { "false" }),
+        Kind.NullLit => head_atom(pr, a, ds, id, "null"),
+        Kind.Name(n) => head_atom(pr, a, ds, id, a.name(n.ident)),
+        Kind.DotName(dn) => {
+            let m = mark(pr)
+            add(pr, ".")?
+            match dn.ident {
+                Some(s) => add(pr, a.name(s))?,
+                None => add(pr, "None")?,
+            }
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)
+        },
+        Kind.Field(f) => {
+            head(pr, a, ds, id, ".")?
+            if f.line_start { atom(pr, "line-start")? }
+            child(pr, f.base)?
+            name_atom(pr, a, f.name)?
+            close(pr)
+        },
+        Kind.Index(ix) => {
+            head(pr, a, ds, id, "index")?
+            child(pr, ix.base)?
+            child(pr, ix.index)?
+            close(pr)
+        },
+        Kind.SliceExpr(se) => {
+            head(pr, a, ds, id, "slice")?
+            child(pr, se.base)?
+            opt(pr, se.lo)?
+            opt(pr, se.hi)?
+            close(pr)
+        },
+        Kind.RawGroup(g) => {
+            head(pr, a, ds, id, "rawgroup")?
+            let m = mark(pr)
+            add_u64(pr, g.tokens.len as u64)?
+            atom_from(pr, m)?
+            close(pr)
+        },
+        Kind.Call(c) => {
+            head(pr, a, ds, id, "call")?
+            if c.paren_less {
+                atom(pr, "paren-less")?
+            } else if c.trailing_group {
+                atom(pr, "trailing")?
+            }
+            child(pr, c.callee)?
+            kids(pr, a, c.args)?
+            close(pr)
+        },
+        Kind.BuiltinCall(bc) => {
+            open(pr)?
+            let m = mark(pr)
+            add(pr, "@")?
+            add(pr, a.name(bc.name))?
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)?
+            kids(pr, a, bc.args)?
+            kwargs(pr, a, bc.kwargs)?
+            close(pr)
+        },
+        Kind.Unary(u) => {
+            head(pr, a, ds, id, ast.op_text(u.op))?
+            child(pr, u.operand)?
+            close(pr)
+        },
+        Kind.Try(t) => {
+            head(pr, a, ds, id, "?")?
+            child(pr, t.operand)?
+            close(pr)
+        },
+        Kind.Binary(b) => {
+            head(pr, a, ds, id, ast.op_text(b.op))?
+            child(pr, b.lhs)?
+            child(pr, b.rhs)?
+            close(pr)
+        },
+        Kind.Cast(c) => {
+            head(pr, a, ds, id, "as")?
+            child(pr, c.expr)?
+            child(pr, c.ty)?
+            close(pr)
+        },
+        Kind.StructLit(sl) => {
+            head(pr, a, ds, id, "structlit")?
+            child(pr, sl.ty)?
+            for f in a.list(sl.fields) {
+                if a.get(f) is Some(fnd) and fnd.kind is Kind.FieldInit(fi) {
+                    open(pr)?
+                    name_atom(pr, a, fi.name)?
+                    child(pr, fi.value)?
+                    close(pr)?
+                }
+            }
+            close(pr)
+        },
+        Kind.ArrayLit(al) => {
+            head(pr, a, ds, id, "array")?
+            kids(pr, a, al.elems)?
+            close(pr)
+        },
+        Kind.Tuple(t) => {
+            head(pr, a, ds, id, "tuple")?
+            kids(pr, a, t.elems)?
+            close(pr)
+        },
+        Kind.Paren(pa) => {
+            head(pr, a, ds, id, "paren")?
+            child(pr, pa.inner)?
+            close(pr)
+        },
+        Kind.Block(b) => {
+            var name: []u8 = "block"
+            if b.is_unsafe { name = "unsafe-block" }
+            if b.is_comptime { name = "comptime-block" }
+            head(pr, a, ds, id, name)?
+            kids(pr, a, b.stmts)?
+            if b.tail is Some(t) {
+                open(pr)?
+                atom(pr, "tail")?
+                child(pr, t)?
+                close(pr)?
+            }
+            close(pr)
+        },
+        Kind.If(i) => {
+            head(pr, a, ds, id, if i.is_comptime { "comptime-if" } else { "if" })?
+            child(pr, i.cond)?
+            child(pr, i.then)?
+            if i.else_ is Some(e) {
+                child(pr, e)?
+            }
+            close(pr)
+        },
+        Kind.Select(sl) => {
+            head(pr, a, ds, id, if sl.biased { "select biased" } else { "select" })?
+            for arm in a.list(sl.arms) {
+                if a.get(arm) is Some(an) and an.kind is Kind.SelectArm(sa) {
+                    head(pr, a, ds, arm, "arm")?
+                    if sa.pattern is Some(pat) { child(pr, pat)? }
+                    if sa.head is Some(h) { child(pr, h)? }
+                    child(pr, sa.body)?
+                    close(pr)?
+                }
+            }
+            close(pr)
+        },
+        Kind.Match(mt) => {
+            head(pr, a, ds, id, "match")?
+            child(pr, mt.scrutinee)?
+            for arm in a.list(mt.arms) {
+                if a.get(arm) is Some(an) and an.kind is Kind.MatchArm(ma) {
+                    head(pr, a, ds, arm, "arm")?
+                    child(pr, ma.pattern)?
+                    child(pr, ma.body)?
+                    close(pr)?
+                }
+            }
+            close(pr)
+        },
+        Kind.While(w) => {
+            head(pr, a, ds, id, "while")?
+            child(pr, w.cond)?
+            child(pr, w.body)?
+            close(pr)
+        },
+        Kind.For(f) => {
+            let tag = if f.is_comptime {
+                "comptime-for"
+            } else if f.try_kw.is_some() {
+                "for-try"
+            } else {
+                "for"
+            }
+            head(pr, a, ds, id, tag)?
+            child(pr, f.pattern)?
+            child(pr, f.iter)?
+            child(pr, f.body)?
+            close(pr)
+        },
+        Kind.Loop(l) => {
+            head(pr, a, ds, id, "loop")?
+            child(pr, l.body)?
+            close(pr)
+        },
+        Kind.Measure(l) => {
+            head(pr, a, ds, id, "measure")?
+            child(pr, l.body)?
+            close(pr)
+        },
+        Kind.Break(b) => {
+            head(pr, a, ds, id, "break")?
+            if b.value is Some(v) {
+                child(pr, v)?
+            }
+            close(pr)
+        },
+        Kind.Continue => {
+            head(pr, a, ds, id, "continue")?
+            close(pr)
+        },
+        Kind.Return(r) => {
+            head(pr, a, ds, id, "return")?
+            if r.value is Some(v) {
+                if r.value_on_next_line { atom(pr, "value-next-line")? }
+                child(pr, v)?
+            }
+            close(pr)
+        },
+        Kind.Closure(c) => {
+            head(pr, a, ds, id, "closure")?
+            open(pr)?
+            atom(pr, "captures")?
+            for cid in a.list(c.captures) {
+                if a.get(cid) is Some(cn) and cn.kind is Kind.Capture(cp) {
+                    let m = mark(pr)
+                    match cp.mode {
+                        ast.CaptureMode.Ref => add(pr, "&")?,
+                        ast.CaptureMode.Mut => add(pr, "&mut ")?,
+                        ast.CaptureMode.Move => {},
+                        ast.CaptureMode.Var => add(pr, "var ")?,
+                    }
+                    add(pr, a.name(cp.name))?
+                    atom_from(pr, m)?
+                }
+            }
+            close(pr)?
+            open(pr)?
+            atom(pr, "params")?
+            kids(pr, a, c.params)?
+            close(pr)?
+            opt(pr, c.ret)?
+            child(pr, c.body)?
+            close(pr)
+        },
+        Kind.Quote(q) => {
+            head(pr, a, ds, id, "quote")?
+            kids(pr, a, q.parts)?
+            close(pr)
+        },
+        Kind.QuoteTok(qt) => {
+            let t = *(tk.get(qt.tok.i) ?? return atom(pr, "?"))
+            let s = ds.get_text(t.text)
+            let quoted = match t.kind {
+                lexer.Kind.Str => true,
+                lexer.Kind.Char => true,
+                _ => s == "(" or s == ")" or s == " ",
+            }
+            let m = mark(pr)
+            if quoted { dump_str(pr, s)? } else { add(pr, s)? }
+            head_tail(pr, a, ds, id)?
+            atom_from(pr, m)
+        },
+        Kind.QuoteGroup(qg) => {
+            head(
+                pr,
+                a,
+                ds,
+                id,
+                match qg.delim {
+                    ast.Delim.Paren => "Paren",
+                    ast.Delim.Bracket => "Bracket",
+                    ast.Delim.Brace => "Brace",
+                },
+            )?
+            kids(pr, a, qg.parts)?
+            close(pr)
+        },
+        Kind.QuoteSplice(qs) => {
+            head(pr, a, ds, id, "$")?
+            if qs.nl_before { atom(pr, "nl")? }
+            child(pr, qs.expr)?
+            close(pr)
+        },
+        Kind.QuoteRepeat(qr) => {
+            head(pr, a, ds, id, "$*")?
+            kids(pr, a, qr.parts)?
+            close(pr)
+        },
+        Kind.StructType(st) => {
+            head(pr, a, ds, id, if st.is_linear { "linear-struct" } else { "struct" })?
+            if st.pub_destructure { atom(pr, "pub-destructure")? }
+            if st.package_destructure { atom(pr, "package-destructure")? }
+            attrs(pr, a, st.attrs)?
+            kids(pr, a, st.fields)?
+            kids(pr, a, st.decls)?
+            close(pr)
+        },
+        Kind.InterfaceType(it) => {
+            head(pr, a, ds, id, "interface")?
+            attrs(pr, a, it.attrs)?
+            for e in a.list(it.embeds) {
+                open(pr)?
+                atom(pr, "embed")?
+                child(pr, e)?
+                close(pr)?
+            }
+            kids(pr, a, it.decls)?
+            close(pr)
+        },
+        Kind.FieldDecl(fd) => {
+            head(pr, a, ds, id, "field")?
+            attrs(pr, a, fd.attrs)?
+            name_atom(pr, a, fd.name)?
+            if fd.is_pub { atom(pr, "pub")? }
+            if fd.pub_package { atom(pr, "pub-package")? }
+            if fd.is_mut { atom(pr, "pub-mut")? }
+            child(pr, fd.ty)?
+            if fd.default is Some(d) {
+                open(pr)?
+                atom(pr, "default")?
+                child(pr, d)?
+                close(pr)?
+            }
+            close(pr)
+        },
+        Kind.EnumType(et) => {
+            head(pr, a, ds, id, if et.is_linear { "linear-enum" } else { "enum" })?
+            if et.pub_destructure { atom(pr, "pub-destructure")? }
+            if et.package_destructure { atom(pr, "package-destructure")? }
+            attrs(pr, a, et.attrs)?
+            if et.tag_ty is Some(t) {
+                open(pr)?
+                atom(pr, "tag")?
+                child(pr, t)?
+                close(pr)?
+            }
+            kids(pr, a, et.variants)?
+            kids(pr, a, et.decls)?
+            close(pr)
+        },
+        Kind.VariantDecl(vd) => {
+            head(pr, a, ds, id, "variant")?
+            attrs(pr, a, vd.attrs)?
+            name_atom(pr, a, vd.name)?
+            if vd.payload is Some(pl) {
+                child(pr, pl)?
+            }
+            if vd.discr is Some(dv) {
+                child(pr, dv)?
+            }
+            close(pr)
+        },
+        Kind.UnionType(ut) => {
+            head(pr, a, ds, id, "union")?
+            attrs(pr, a, ut.attrs)?
+            kids(pr, a, ut.fields)?
+            kids(pr, a, ut.decls)?
+            close(pr)
+        },
+        Kind.PtrType(pt) => {
+            head(pr, a, ds, id, if pt.mut_ { "*mut" } else { "*" })?
+            child(pr, pt.pointee)?
+            close(pr)
+        },
+        Kind.ArrayType(at) => {
+            head(pr, a, ds, id, "arraytype")?
+            child(pr, at.length)?
+            child(pr, at.elem)?
+            close(pr)
+        },
+        Kind.SliceType(st) => {
+            head(pr, a, ds, id, "slicetype")?
+            if st.mut_ { atom(pr, "mut")? }
+            child(pr, st.elem)?
+            close(pr)
+        },
+        Kind.OptionalType(ot) => {
+            head(pr, a, ds, id, "optional")?
+            child(pr, ot.inner)?
+            close(pr)
+        },
+        Kind.UnitType(ut) => {
+            head(pr, a, ds, id, "unit-type")?
+            child(pr, ut.base)?
+            child(pr, ut.unit)?
+            close(pr)
+        },
+        Kind.DistinctType(dt) => {
+            head(pr, a, ds, id, "distinct")?
+            match dt.ops {
+                ast.DistinctSet.Compare => {},
+                ast.DistinctSet.Additive => atom(pr, ".additive")?,
+                ast.DistinctSet.All => atom(pr, ".all")?,
+                ast.DistinctSet.Secret => atom(pr, ".secret")?,
+            }
+            if dt.niche_max.is_some() { atom(pr, ".niche")? }
+            if dt.niche is Some(n) { child(pr, n)? }
+            if dt.scale is Some(s) { child(pr, s)? }
+            child(pr, dt.base)?
+            close(pr)
+        },
+        Kind.DynType(dt) => {
+            head(pr, a, ds, id, "dyn")?
+            if dt.linear_ { atom(pr, "linear")? }
+            if dt.shared { atom(pr, "&")? }
+            child(pr, dt.iface)?
+            close(pr)
+        },
+        Kind.DynConvert(dc) => {
+            head(pr, a, ds, id, "dyn-convert")?
+            if dc.linear_ { atom(pr, "linear")? }
+            child(pr, dc.iface)?
+            child(pr, dc.arg)?
+            close(pr)
+        },
+        Kind.ErrorUnionType(eu) => {
+            head(pr, a, ds, id, "errunion")?
+            opt(pr, eu.error)?
+            child(pr, eu.ok)?
+            close(pr)
+        },
+        Kind.FnTypeExpr(ft) => {
+            head(pr, a, ds, id, "fntype")?
+            if ft.is_extern_c { atom(pr, "extern-c")? }
+            open(pr)?
+            atom(pr, "params")?
+            kids(pr, a, ft.params)?
+            if ft.variadic { atom(pr, "...")? }
+            if ft.noescape != 0 { atom(pr, "@noescape-mask")? }
+            if ft.escapes != 0 { atom(pr, "@escapes-mask")? }
+            close(pr)?
+            opt(pr, ft.ret)?
+            close(pr)
+        },
+        _ => atom(pr, "<?unknown-node>"),
+    }
+}
+
+fn kwargs(pr: &mut Printer, a: &Ast, r: Range) Abort!void {
+    for k in a.list(r) {
+        if a.get(k) is Some(kn) and kn.kind is Kind.KwArg(kw) {
+            open(pr)?
+            atom(pr, "=")?
+            name_atom(pr, a, kw.name)?
+            child(pr, kw.value)?
+            close(pr)?
+        }
+    }
+    Ok()
+}
+
+/// The events of `root`'s tree into `pr.evs` (a work stack, no recursion).
+fn to_tree(pr: &mut Printer, a: &Ast, tk: &TokenArena, ds: &Diagnostics, root: NodeId) Abort!void {
+    push_ev(&mut pr.work, Ev { kind: NODE, start: root.i.raw(), len: 0 })?
+    loop {
+        let e = pr.work.pop() ?? break
+        if e.kind != NODE {
+            push_ev(&mut pr.evs, e)?
+            continue
+        }
+        pr.local.clear()
+        let nid = NodeId { i: ids.NodeId.try_from(e.start) ?? return Err(Abort.Internal) }
+        node_tree(pr, a, tk, ds, nid)?
+        var k = pr.local.len()
+        while k > 0 {
+            k -= 1
+            let x = *(pr.local.get(k) ?? break)
+            push_ev(&mut pr.work, x)?
+        }
+    }
+    Ok()
+}
+
+fn out_add(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+/// The one-line width of each list (at its OPEN event; atoms their length).
+fn widths(pr: &Printer, w: &mut List(u32)) Abort!void {
+    defer var stack = List(u32).init(pr.evs.alloc)
+    defer var counts = List(u32).init(pr.evs.alloc)
+    var r: Abort!void = Ok()
+    for e in pr.evs {
+        let idx = u32.try_from(w.len()) ?? 0
+        var cw: u32 = 0
+        if e.kind == ATOM {
+            let bs = pr.text
+                .as_slice()
+                .slice(e.start as usize, (e.start as usize) +% (e.len as usize))
+                ?? ""
+            for c in bs {
+                if c < 128 or c >= 192 { cw +%= 1 }
+            }
+        }
+        if w.push(cw) is Err(_) {
+            r = Err(Abort.Internal)
+        }
+        // A child adds its width (and a space after the first) to its list.
+        if e.kind == OPEN {
+            if stack.push(idx) is Err(_) {
+                r = Err(Abort.Internal)
+            }
+            if counts.push(0) is Err(_) {
+                r = Err(Abort.Internal)
+            }
+            continue
+        }
+        var mine = cw
+        if e.kind == CLOSE {
+            let o = stack.pop() ?? continue
+            let n = counts.pop() ?? 0
+            let ow = w.get_mut(o as usize) ?? continue
+            *ow +%= 2
+            if n > 1 { *ow = *ow +% n -% 1 }
+            mine = *ow
+        }
+        if stack.last() is Some(top) {
+            let t = *top
+            if w.get_mut(t as usize) is Some(pw) {
+                *pw +%= mine
+            }
+            let cn = counts.len()
+            if cn > 0 and counts.get_mut(cn - 1) is Some(c) {
+                *c +%= 1
+            }
+        }
+    }
+    r
+}
+
+fn format_flat(pr: &Printer, out: &mut List(u8)) Abort!void {
+    var first = true
+    for e in pr.evs {
+        if e.kind == CLOSE {
+            out_add(out, ")")?
+            first = false
+            continue
+        }
+        if not first and not last_is_open(out) { out_add(out, " ")? }
+        first = false
+        if e.kind == OPEN {
+            out_add(out, "(")?
+        } else {
+            let s = pr.text
+                .as_slice()
+                .slice(e.start as usize, (e.start as usize) +% (e.len as usize))
+                ?? ""
+            out_add(out, s)?
+        }
+    }
+    Ok()
+}
+
+fn bump_last(xs: &mut List(u32)) void {
+    let n = xs.len()
+    if n == 0 { return }
+    if xs.get_mut(n - 1) is Some(c) {
+        *c +%= 1
+    }
+}
+
+fn last_is_open(out: &List(u8)) bool {
+    match out.last() {
+        Some(c) => *c == 40,
+        None => true,
+    }
+}
+
+/// A list that fits in `width` columns from its indent on one line, else
+/// its first child after the `(` and each other on a line of its own,
+/// indented two more.
+fn format_pretty(pr: &Printer, width: u32, out: &mut List(u8)) Abort!void {
+    defer var w = List(u32).init(pr.evs.alloc)
+    widths(pr, &mut w)?
+    // Per open list: its indent, whether broken, and its child count.
+    defer var ind = List(u32).init(pr.evs.alloc)
+    defer var broken = List(bool).init(pr.evs.alloc)
+    defer var nkids = List(u32).init(pr.evs.alloc)
+    // Inside a list printed flat: its depth below the flat list's start.
+    var flat_depth: u32 = 0
+    var cur_ind: u32 = 0
+    var i: usize = 0
+    var r: Abort!void = Ok()
+    while i < pr.evs.len() {
+        let e = pr.evs[i]
+        let ew = *(w.get(i) ?? break)
+        if flat_depth > 0 {
+            if e.kind == OPEN {
+                if not last_is_open(out) { out_add(out, " ")? }
+                out_add(out, "(")?
+                flat_depth +%= 1
+            } else if e.kind == CLOSE {
+                out_add(out, ")")?
+                flat_depth -%= 1
+                if flat_depth == 0 {
+                    bump_last(&mut nkids)
+                }
+            } else {
+                if not last_is_open(out) { out_add(out, " ")? }
+                let s = pr.text
+                    .as_slice()
+                    .slice(e.start as usize, (e.start as usize) +% (e.len as usize))
+                    ?? ""
+                out_add(out, s)?
+            }
+            i +%= 1
+            continue
+        }
+        if e.kind == CLOSE {
+            out_add(out, ")")?
+            _ = ind.pop()
+            _ = broken.pop()
+            _ = nkids.pop()
+            bump_last(&mut nkids)
+            i +%= 1
+            continue
+        }
+        // A child of a broken list (or the root): its position.
+        let k = match nkids.last() {
+            Some(c) => *c,
+            None => 0,
+        }
+        var my_ind = cur_ind
+        if ind.last() is Some(pi) {
+            if k == 0 {
+                my_ind = *pi +% 1
+            } else {
+                my_ind = *pi +% 2
+                out_add(out, "\n")?
+                for s in 0..my_ind {
+                    out_add(out, " ")?
+                }
+            }
+        }
+        if e.kind == ATOM {
+            let s = pr.text
+                .as_slice()
+                .slice(e.start as usize, (e.start as usize) +% (e.len as usize))
+                ?? ""
+            out_add(out, s)?
+            bump_last(&mut nkids)
+        } else if my_ind +% ew <= width {
+            out_add(out, "(")?
+            flat_depth = 1
+        } else {
+            out_add(out, "(")?
+            if ind.push(my_ind) is Err(_) {
+                r = Err(Abort.Internal)
+            }
+            if broken.push(true) is Err(_) {
+                r = Err(Abort.Internal)
+            }
+            if nkids.push(0) is Err(_) {
+                r = Err(Abort.Internal)
+            }
+        }
+        cur_ind = my_ind
+        i +%= 1
+    }
+    r
+}
+
+fn printer(alloc: Allocator, spans: bool) Printer {
+    Printer {
+        text: List(u8).init(alloc),
+        evs: List(Ev).init(alloc),
+        work: List(Ev).init(alloc),
+        local: List(Ev).init(alloc),
+        spans: spans,
+    }
+}
+
+/// `root` as a one-line S-expression, appended to `out` (`spans`: heads
+/// carry `@line:col` of `src`).
+pub fn sexp(
+    a: &Ast,
+    tk: &TokenArena,
+    ds: &Diagnostics,
+    root: NodeId,
+    spans: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var pr = printer(out.alloc, spans)
+    if to_tree(&mut pr, a, tk, ds, root) is Err(e) {
+        pr.deinit()
+        return Err(e)
+    }
+    let r = format_flat(&pr, out)
+    pr.deinit()
+    r
+}
+
+/// `root` broken over lines of at most `width` columns where a list does
+/// not fit (`--emit-ast` uses width 100 with spans).
+pub fn dump(
+    a: &Ast,
+    tk: &TokenArena,
+    ds: &Diagnostics,
+    root: NodeId,
+    spans: bool,
+    width: u32,
+    out: &mut List(u8),
+) Abort!void {
+    var pr = printer(out.alloc, spans)
+    if to_tree(&mut pr, a, tk, ds, root) is Err(e) {
+        pr.deinit()
+        return Err(e)
+    }
+    let r = format_pretty(&pr, width, out)
+    pr.deinit()
+    r
+}

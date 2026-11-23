@@ -1,4 +1,4 @@
-"""charmc links in process (charmc/src/lld.charmi, charmc/native/lld_shim.cpp): a static build needs no `ld.lld`,
+"""charmc links in process (charmc/src/backend/lld.charmi, charmc/native/lld_shim.cpp): a static build needs no `ld.lld`,
 `zig cc` or C compiler on PATH, for the host and a cross target, and `--release` links with full LTO.  Every output
 and charmc itself are fully static (tools/check_static.py).
 

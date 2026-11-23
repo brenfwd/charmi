@@ -253,9 +253,9 @@ class XTestArgsTests(unittest.TestCase):
     def test_mixed_targets_split_per_runner(self) -> None:
         self.assertEqual(self.route("tests.unit.test_x", "run/hello.charmi"),
                          "unittest tests.unit.test_x\nrun_tests -k run/hello.charmi")
-        self.assertEqual(self.route("std.str", "charmc/src/lexer.charmi", "abi_spilled", "-k", "alias_before_struct",
+        self.assertEqual(self.route("std.str", "charmc/src/frontend/lexer.charmi", "abi_spilled", "-k", "alias_before_struct",
                                     "tests.charmc.test_remote_cache", "-k", "fuzz_seed"),
-                         "charmc test std/str.charmi\ncharmc test charmc/src/lexer.charmi <llvm link words>\n"
+                         "charmc test std/str.charmi\ncharmc test charmc/src/frontend/lexer.charmi <llvm link words>\n"
                          "run_tests -k abi_spilled -k alias_before_struct\n"
                          "unittest tests.charmc.test_remote_cache -k 'fuzz_seed'")
 

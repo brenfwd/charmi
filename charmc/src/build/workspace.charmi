@@ -1,0 +1,1320 @@
+// workspace: the packages of a workspace and the ones a command selects
+// (spec 7.6 "Workspaces", D-2034..D-2037).
+//
+// A workspace is the `[workspace]` table of a root charmi.toml: `members`
+// and `exclude` are paths or globs (`*` inside one segment) relative to the
+// root.  Its packages share one `charmi.lock` and one `target/` beside the
+// root manifest (project.lock_dir) and one profile set (the root's).  A
+// package outside any workspace is a workspace of one here, so `-p NAME`
+// works the same way for it.
+
+import build.buildcache
+import build.buildcache.Rd
+import build.deps
+import build.inputs
+import build.inputs.ReadResult
+import build.project
+import build.project.SearchPath
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import diagnostics.oom
+import std.collections.List
+import std.collections.Map
+import std.crypto.hash
+import std.env.Env
+import std.fs.FileKind
+import std.heap
+import std.mem
+
+/// One package of the workspace: `name` its `[package] name`, `dir` its
+/// directory as the commands use it (relative to the working directory when
+/// the workspace root is), `rel` its path below the root (`.` for the root).
+pub const Member = struct {
+    pub name: Text,
+    pub dir: Text,
+    pub rel: Text,
+    pub has_main: bool,
+    pub has_custom_roots: bool,
+    pub has_program_meta: bool,
+}
+
+/// One `path` dependency of a workspace member recorded during `workspace.load`
+/// so `affected.build` does not re-open member manifests (D-2182).
+pub const MemberDep = struct {
+    pub member: u32,
+    pub path: Text,
+    pub dev: bool,
+    pub line: u32,
+}
+
+/// One manifest root or `path_entry` of a workspace member recorded during
+/// `workspace.load` so `affected.build` does not re-open member manifests.
+pub const MemberRoot = struct {
+    pub member: u32,
+    pub root: Text,
+}
+
+/// The workspace around a directory.  `here`: the member whose directory
+/// holds the manifest found from it (None at a root without `[package]`).
+pub const Workspace = linear struct {
+    pub root: Text,
+    pub is_workspace: bool,
+    pub here: ?usize,
+    pub members: List(Member),
+    pub skipped: List(Text),
+    pub has_graph: bool,
+    pub deps: List(MemberDep),
+    pub extra_roots: List(MemberRoot),
+
+    pub fn init(alloc: mem.Allocator) Workspace {
+        Workspace {
+            root: diagnostics.EMPTY,
+            is_workspace: false,
+            here: None,
+            members: List(Member).init(alloc),
+            skipped: List(Text).init(alloc),
+            has_graph: false,
+            deps: List(MemberDep).init(alloc),
+            extra_roots: List(MemberRoot).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Workspace {
+            root: _,
+            is_workspace: _,
+            here: _,
+            members,
+            skipped,
+            has_graph: _,
+            deps,
+            extra_roots,
+        } = self
+        members.deinit()
+        skipped.deinit()
+        deps.deinit()
+        extra_roots.deinit()
+    }
+}
+
+fn fnv1a(s: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for b in s {
+        h ^= b as u64
+        h *%= 1099511628211
+    }
+    h
+}
+
+fn sha256_bytes(s: []u8) [32]u8 {
+    *hash.sha256(s).as_bytes()
+}
+
+fn line_of(ds: &Diagnostics, sp: ?diagnostics.Span) u32 {
+    let s = sp ?? return 0
+    let text = ds.file_text(s.file)
+    var n: u32 = 1
+    var i: usize = 0
+    let end = s.start as usize
+    while i < end and i < text.len {
+        if *(text.get(i) ?? break) == 10 { n +%= 1 }
+        i +%= 1
+    }
+    n
+}
+
+fn stat_of(env: &Env, path: []u8) (bool, u64, i64, u32) {
+    match env.fs().stat(path) {
+        Ok(m) => {
+            let ns = match m.modified().since_epoch() {
+                Some(d) => d.as_nanos(),
+                None => 0u128,
+            }
+            (
+                true,
+                m.size(),
+                i64.try_from(ns / 1000000000u128) ?? 0,
+                (ns % 1000000000u128).truncate(u32),
+            )
+        },
+        Err(_) => (false, 0, 0, 0),
+    }
+}
+
+fn manifest_meta(
+    ds: &Diagnostics,
+    m: &project.Manifest,
+    member: u32,
+    deps_out: &mut List(MemberDep),
+    roots_out: &mut List(MemberRoot),
+) Abort!(bool, bool) {
+    let has_main = m.main_span.is_some()
+    let has_custom_roots = m.roots.len() != 1 or
+        ds.get_text(*(m.roots.get(0) ?? &diagnostics.EMPTY)) != "src" or
+        ds.get_text(m.main) != "main"
+    for spec in m.dependencies.as_slice() {
+        if spec.path is Some(p) {
+            deps_out.push(MemberDep {
+                member: member,
+                path: p,
+                dev: spec.dev,
+                line: line_of(ds, spec.span),
+            })?
+        }
+    }
+    for spec in m.dev_dependencies.as_slice() {
+        if spec.path is Some(p) {
+            deps_out.push(MemberDep {
+                member: member,
+                path: p,
+                dev: true,
+                line: line_of(ds, spec.span),
+            })?
+        }
+    }
+    for r in m.roots.as_slice() {
+        if ds.get_text(r).len > 0 {
+            roots_out.push(MemberRoot { member: member, root: r })?
+        }
+    }
+    for r in m.path_entries.as_slice() {
+        if ds.get_text(r).len > 0 {
+            roots_out.push(MemberRoot { member: member, root: r })?
+        }
+    }
+    Ok((has_main, has_custom_roots))
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+// `a/b` normalized, as a text (`a` empty or `.`: `b`).
+pub fn join_text(ds: &mut Diagnostics, a: Text, b: Text) Abort!Text {
+    defer var j = List(u8).init(ds.alloc())
+    let at = ds.get_text(a)
+    if at.len != 0 and at != "." {
+        put(&mut j, at)?
+        put(&mut j, "/")?
+    }
+    put(&mut j, ds.get_text(b))?
+    defer var o = List(u8).init(ds.alloc())
+    project.normpath(j.as_slice(), &mut o)?
+    ds.text(o.as_slice())
+}
+
+// `dir/charmi.toml`, as a text.
+pub fn manifest_in(ds: &mut Diagnostics, dir: Text) Abort!Text {
+    let mf = ds.text(project.MANIFEST_NAME)?
+    join_text(ds, dir, mf)
+}
+
+/// The manifests of `root_manifest`, indices into `sp.manifests`.
+pub const Manifests = struct {
+    /// The one found from the directory (as `project.find_manifest`).
+    pub here: ?u32,
+    /// The one that decides the workspace-wide settings (profiles,
+    /// toolchain): the workspace root's when `here` is a member, else `here`.
+    pub root: ?u32,
+}
+
+/// The manifest around `dir` and its workspace root's, both read into
+/// `sp`; None for each when there is no manifest.
+pub fn root_manifest(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    dir: []u8,
+) Abort!Manifests {
+    var mi: ?u32 = None
+    if project.find_manifest(env, ds, dir)? is Some(mpath) {
+        defer var mp = List(u8).init(env.allocator())
+        put(&mut mp, ds.get_text(mpath))?
+        mi = project.read_manifest(env, ds, sp, mp.as_slice(), false)?
+    }
+    // A workspace member's are its root's (D-2036).
+    var root = mi
+    if mi is Some(i) and
+        sp.manifests.get(i as usize) is Some(m) and
+        not m.is_workspace and
+        m.workspace is Some(w) {
+        let rt = manifest_in(ds, w)?
+        defer var rp = List(u8).init(env.allocator())
+        put(&mut rp, ds.get_text(rt))?
+        root = project.read_manifest(env, ds, sp, rp.as_slice(), false)?
+    }
+    Ok(Manifests { here: mi, root: root })
+}
+
+/// The workspace around `start` (a directory) into `ws`; false when there
+/// is no package there (no charmi.toml here or above) or its manifests
+/// have errors (in `ds`).  A package that no workspace lists is a workspace
+/// of one member (`is_workspace` false).
+pub fn load(env: &Env, ds: &mut Diagnostics, start: []u8, ws: &mut Workspace) Abort!bool {
+    load_for_package(env, ds, start, None, ws)
+}
+
+/// Like `load`, except when `want` is `Some(name)` (a single `-p NAME`
+/// selection without `--affected` or `--exclude`): tries matching `name`
+/// against the root package or a member directory basename first so only the
+/// selected member's `charmi.toml` is opened (D-2182).
+pub fn load_for_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    start: []u8,
+    want: ?[]u8,
+    ws: &mut Workspace,
+) Abort!bool {
+    let mpath = project.find_manifest(env, ds, start)? ?? return Ok(false)
+    defer var sp = project.search_path_init(ds, ".")?
+    defer var mp = List(u8).init(env.allocator())
+    put(&mut mp, ds.get_text(mpath))?
+    let before = ds.error_count()
+    let mi = project.read_manifest(env, ds, &mut sp, mp.as_slice(), false)? ?? return Ok(false)
+    if ds.error_count() != before { return Ok(false) }
+    let (mdir, root, own, name) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.dir, m.workspace, m.is_workspace, m.name),
+        None => return Err(Abort.Internal),
+    }
+    let r = root ?? {
+        // A package on its own.
+        let d = if ds.get_text(mdir).len == 0 { ds.text(".")? } else { mdir }
+        ws.root = d
+        if name is Some(n) {
+            let (hm, hcr) = match sp.manifests.get(mi as usize) {
+                Some(rm) => manifest_meta(ds, rm, 0, &mut ws.deps, &mut ws.extra_roots)?,
+                None => (false, false),
+            }
+            let dot = ds.text(".")?
+            ws.members.push(Member {
+                name: n,
+                dir: d,
+                rel: dot,
+                has_main: hm,
+                has_custom_roots: hcr,
+                has_program_meta: true,
+            })?
+            ws.here = Some(0)
+            ws.has_graph = true
+        }
+        return Ok(true)
+    }
+    ws.root = r
+    ws.is_workspace = true
+    let ri = if own {
+        mi
+    } else {
+        defer var rp = List(u8).init(env.allocator())
+        let rt = manifest_in(ds, r)?
+        put(&mut rp, ds.get_text(rt))?
+        project.read_manifest(env, ds, &mut sp, rp.as_slice(), false)? ?? return Ok(false)
+    }
+    if ds.error_count() != before { return Ok(false) }
+    members_of(env, ds, &mut sp, ri, want, ws)?
+    if ds.error_count() != before { return Ok(false) }
+    // The member the start directory is in.
+    defer var here_real = List(u8).init(env.allocator())
+    defer var m_real = List(u8).init(env.allocator())
+    let hd = ds.get_text(mdir)
+    if inputs.realpath_now(if hd.len == 0 { "." } else { hd }, &mut here_real) {
+        var k: usize = 0
+        for m in ws.members.as_slice() {
+            m_real.clear()
+            if inputs.realpath_now(ds.get_text(m.dir), &mut m_real) and
+                m_real.as_slice() == here_real.as_slice() {
+                ws.here = Some(k)
+            }
+            k +%= 1
+        }
+    }
+    Ok(true)
+}
+
+const WSMETA_MAGIC: []u8 = "wsmeta1\n"
+
+fn wsmeta_key(env: &Env, ws_root: []u8, out: &mut List(u8)) Abort!bool {
+    if buildcache.env_disabled(env) or not buildcache.active(env, "build") { return Ok(false) }
+    defer var comp = List(u8).init(env.allocator())
+    if not buildcache.compiler_id(env, &mut comp) { return Ok(false) }
+    defer var real = List(u8).init(env.allocator())
+    if not inputs.realpath_now(if ws_root.len == 0 { "." } else { ws_root }, &mut real) {
+        put(&mut real, ws_root)?
+    }
+    defer var parts = List(u8).init(env.allocator())
+    buildcache.push_word(&mut parts, "wsmeta-v1")?
+    buildcache.push_word(&mut parts, real.as_slice())?
+    buildcache.key_of("build", comp.as_slice(), parts.as_slice(), out)?
+    Ok(true)
+}
+
+const WsMetaCache = linear struct {
+    rels: List((usize, usize)),
+    sizes: List(u64),
+    mtime_secs: List(i64),
+    mtime_nanos: List(u32),
+    sha_offs: List(usize),
+    names: List((usize, usize)),
+    flags: List(u8),
+    dep_start: List(usize),
+    dep_count: List(usize),
+    dep_paths: List((usize, usize)),
+    dep_devs: List(bool),
+    dep_lines: List(u32),
+    root_start: List(usize),
+    root_count: List(usize),
+    root_vals: List((usize, usize)),
+    by_rel: Map(u64, usize),
+
+    fn init(a: mem.Allocator) WsMetaCache {
+        WsMetaCache {
+            rels: List((usize, usize)).init(a),
+            sizes: List(u64).init(a),
+            mtime_secs: List(i64).init(a),
+            mtime_nanos: List(u32).init(a),
+            sha_offs: List(usize).init(a),
+            names: List((usize, usize)).init(a),
+            flags: List(u8).init(a),
+            dep_start: List(usize).init(a),
+            dep_count: List(usize).init(a),
+            dep_paths: List((usize, usize)).init(a),
+            dep_devs: List(bool).init(a),
+            dep_lines: List(u32).init(a),
+            root_start: List(usize).init(a),
+            root_count: List(usize).init(a),
+            root_vals: List((usize, usize)).init(a),
+            by_rel: Map(u64, usize).init(a),
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let WsMetaCache {
+            rels,
+            sizes,
+            mtime_secs,
+            mtime_nanos,
+            sha_offs,
+            names,
+            flags,
+            dep_start,
+            dep_count,
+            dep_paths,
+            dep_devs,
+            dep_lines,
+            root_start,
+            root_count,
+            root_vals,
+            by_rel,
+        } = self
+        rels.deinit()
+        sizes.deinit()
+        mtime_secs.deinit()
+        mtime_nanos.deinit()
+        sha_offs.deinit()
+        names.deinit()
+        flags.deinit()
+        dep_start.deinit()
+        dep_count.deinit()
+        dep_paths.deinit()
+        dep_devs.deinit()
+        dep_lines.deinit()
+        root_start.deinit()
+        root_count.deinit()
+        root_vals.deinit()
+        by_rel.deinit()
+    }
+}
+
+fn decode_wsmeta(data: []u8, root_sha: &[32]u8, out: &mut WsMetaCache) Abort!(bool, bool) {
+    if data.len < WSMETA_MAGIC.len +% 32 { return Ok((false, false)) }
+    if (data.slice(0, WSMETA_MAGIC.len) ?? "") != WSMETA_MAGIC { return Ok((false, false)) }
+    var same_root = true
+    for i in 0usize..32 {
+        let a = *(data.get(WSMETA_MAGIC.len +% i) ?? return Ok((false, false)))
+        let b = *(root_sha.get(i) ?? return Ok((false, false)))
+        if a != b { same_root = false }
+    }
+    var rd = Rd.init()
+    rd.at = WSMETA_MAGIC.len +% 32
+    let n = rd.r_u32(data) as usize
+    if rd.bad { return Ok((false, false)) }
+    for idx in 0..n {
+        let rel = rd.bytes(data)
+        let sz = rd.r_u64(data)
+        let ms = unsafe { @bit_cast(i64, rd.r_u64(data)) }
+        let mn = rd.r_u32(data)
+        if rd.bad or data.len -% rd.at < 32 { return Ok((false, false)) }
+        let sha_off = rd.at
+        rd.at +%= 32
+        let name = rd.bytes(data)
+        let fl = rd.r_u8(data)
+        let nd = rd.r_u32(data) as usize
+        let ds_i = out.dep_paths.len()
+        for d in 0..nd {
+            out.dep_paths.push(rd.bytes(data))?
+            out.dep_devs.push(rd.r_bool(data))?
+            out.dep_lines.push(rd.r_u32(data))?
+        }
+        let nr = rd.r_u32(data) as usize
+        let rs_i = out.root_vals.len()
+        for r in 0..nr {
+            out.root_vals.push(rd.bytes(data))?
+        }
+        if rd.bad { return Ok((false, false)) }
+        out.rels.push(rel)?
+        out.sizes.push(sz)?
+        out.mtime_secs.push(ms)?
+        out.mtime_nanos.push(mn)?
+        out.sha_offs.push(sha_off)?
+        out.names.push(name)?
+        out.flags.push(fl)?
+        out.dep_start.push(ds_i)?
+        out.dep_count.push(nd)?
+        out.root_start.push(rs_i)?
+        out.root_count.push(nr)?
+        let h = fnv1a(buildcache.at(data, rel))
+        if not out.by_rel.contains(&h) { let _ = out.by_rel.insert(h, idx)? }
+    }
+    if not rd.done(data) { return Ok((false, false)) }
+    Ok((true, same_root))
+}
+
+fn find_cached_rel(cache: &WsMetaCache, data: []u8, rel: []u8) ?usize {
+    let h = fnv1a(rel)
+    if cache.by_rel.get(&h) is Some(slot) {
+        let i = *slot
+        if cache.rels.get(i) is Some(ab) and buildcache.at(data, *ab) == rel {
+            return Some(i)
+        }
+    }
+    var i: usize = 0
+    for ab in cache.rels.as_slice() {
+        if buildcache.at(data, ab) == rel { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+fn write_cached_member(
+    blob: &mut List(u8),
+    rel: []u8,
+    sz: u64,
+    ms: i64,
+    mn: u32,
+    sha: &[32]u8,
+    name: []u8,
+    has_main: bool,
+    has_custom_roots: bool,
+    ds: &Diagnostics,
+    deps: []MemberDep,
+    roots: []MemberRoot,
+) Abort!void {
+    buildcache.w_bytes(blob, rel)?
+    buildcache.w_u64(blob, sz)?
+    buildcache.w_u64(blob, unsafe { @bit_cast(u64, ms) })?
+    buildcache.w_u32(blob, mn)?
+    for i in 0usize..32 {
+        blob.push(*(sha.get(i) ?? &0u8))?
+    }
+    buildcache.w_bytes(blob, name)?
+    let fl: u8 = (if has_main { 1 } else { 0 }) | (if has_custom_roots { 2 } else { 0 })
+    buildcache.w_u8(blob, fl)?
+    buildcache.w_u32(blob, u32.try_from(deps.len)?)?
+    for d in deps {
+        buildcache.w_bytes(blob, ds.get_text(d.path))?
+        buildcache.w_bool(blob, d.dev)?
+        buildcache.w_u32(blob, d.line)?
+    }
+    buildcache.w_u32(blob, u32.try_from(roots.len)?)?
+    for r in roots {
+        buildcache.w_bytes(blob, ds.get_text(r.root))?
+    }
+    Ok()
+}
+
+fn rel_basename(rel: []u8) []u8 {
+    var last: usize = 0
+    for i in 0..rel.len {
+        if *(rel.get(i) ?? &0u8) == 47 { last = i +% 1 }
+    }
+    rel.slice(last, rel.len) ?? rel
+}
+
+// The members of the workspace whose root manifest is `ri` (the root
+// package first, then `members` in order, globs sorted), into `ws`;
+// D004 / D008 in `ds`.
+fn members_of(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    ri: u32,
+    want: ?[]u8,
+    ws: &mut Workspace,
+) Abort!void {
+    defer var pats = List(Text).init(env.allocator())
+    defer var excl = List(Text).init(env.allocator())
+    let (root_name, root_path, root_src) = match sp.manifests.get(ri as usize) {
+        Some(m) => {
+            pats.extend_from_slice(m.ws_members.as_slice())?
+            excl.extend_from_slice(m.ws_exclude.as_slice())?
+            (m.name, m.path, m.source)
+        },
+        None => return Err(Abort.Internal),
+    }
+    let members_span = match sp.manifests.get(ri as usize) {
+        Some(m) => m.ws_members_span,
+        None => None,
+    }
+    defer var rels = List(Text).init(env.allocator())
+    for p in pats.as_slice() {
+        expand(env, ds, ws.root, p, root_path, members_span, &mut rels, &mut ws.skipped)?
+    }
+    defer var filtered = List(Text).init(env.allocator())
+    defer var seen_rels = Map(u64, usize).init(env.allocator())
+    let dot_t = ds.text(".")?
+    if root_name is Some(_) {
+        let _ = seen_rels.insert(fnv1a("."), 0)?
+    }
+    for rel in rels.as_slice() {
+        let rs = ds.get_text(rel)
+        if project.matches_any(ds, excl.as_slice(), rs)? { continue }
+        let rh = fnv1a(rs)
+        var dup = false
+        if seen_rels.get(&rh) is Some(idx) {
+            if *idx == 0 and root_name.is_some() and rs == "." {
+                dup = true
+            } else if *idx > 0 and
+                filtered.get(*idx -% 1) is Some(prev) and
+                ds.get_text(*prev) == rs {
+                dup = true
+            } else {
+                if rs == "." and root_name.is_some() { dup = true }
+                for prev in filtered.as_slice() {
+                    if ds.get_text(prev) == rs { dup = true }
+                }
+            }
+        }
+        if dup { continue }
+        let slot = filtered.len() +% 1
+        filtered.push(rel)?
+        if not seen_rels.contains(&rh) { let _ = seen_rels.insert(rh, slot)? }
+    }
+    let before = ds.error_count()
+    // Lazy `-p NAME` path: inspect only the root package or basename-matched member(s).
+    if want is Some(w) {
+        if root_name is Some(rn) and ds.get_text(rn) == w {
+            let (hm, hcr) = match sp.manifests.get(ri as usize) {
+                Some(rm) => manifest_meta(ds, rm, 0, &mut ws.deps, &mut ws.extra_roots)?,
+                None => (false, false),
+            }
+            ws.members.push(Member {
+                name: rn,
+                dir: ws.root,
+                rel: dot_t,
+                has_main: hm,
+                has_custom_roots: hcr,
+                has_program_meta: true,
+            })?
+            return Ok()
+        }
+        defer var mp = List(u8).init(env.allocator())
+        var cand_count: usize = 0
+        var matched = false
+        for rel in filtered.as_slice() {
+            if rel_basename(ds.get_text(rel)) != w { continue }
+            cand_count +%= 1
+            if cand_count > 1 { break }
+            let dir = join_text(ds, ws.root, rel)?
+            mp.clear()
+            let mt = manifest_in(ds, dir)?
+            put(&mut mp, ds.get_text(mt))?
+            let mi = project.read_manifest_in(env, ds, sp, mp.as_slice(), false, Some(ws.root))?
+                ?? continue
+            if ds.error_count() != before { return Ok() }
+            let (name, nested) = match sp.manifests.get(mi as usize) {
+                Some(m) => (m.name, m.is_workspace),
+                None => return Err(Abort.Internal),
+            }
+            if nested or name.is_none() { break }
+            if name is Some(n) and ds.get_text(n) == w {
+                let (hm, hcr) = match sp.manifests.get(mi as usize) {
+                    Some(m) => manifest_meta(ds, m, 0, &mut ws.deps, &mut ws.extra_roots)?,
+                    None => (false, false),
+                }
+                ws.members.push(Member {
+                    name: n,
+                    dir: dir,
+                    rel: rel,
+                    has_main: hm,
+                    has_custom_roots: hcr,
+                    has_program_meta: true,
+                })?
+                matched = true
+            }
+        }
+        if matched and cand_count == 1 { return Ok() }
+        ws.members.clear()
+        ws.deps.clear()
+        ws.extra_roots.clear()
+    }
+    if root_name is Some(n) {
+        let (hm, hcr) = match sp.manifests.get(ri as usize) {
+            Some(rm) => manifest_meta(ds, rm, 0, &mut ws.deps, &mut ws.extra_roots)?,
+            None => (false, false),
+        }
+        ws.members.push(Member {
+            name: n,
+            dir: ws.root,
+            rel: dot_t,
+            has_main: hm,
+            has_custom_roots: hcr,
+            has_program_meta: true,
+        })?
+    }
+    let root_sha = sha256_bytes(ds.file_text(root_src))
+    defer var mkey = List(u8).init(env.allocator())
+    let cache_on = wsmeta_key(env, ds.get_text(ws.root), &mut mkey)?
+    defer var cached_blob = List(u8).init(env.allocator())
+    defer var cache = WsMetaCache.init(env.allocator())
+    var has_cache = false
+    var same_root = false
+    if cache_on and buildcache.load_here(env, "build", mkey.as_slice(), &mut cached_blob) {
+        let (ok, sr) = decode_wsmeta(cached_blob.as_slice(), &root_sha, &mut cache)?
+        has_cache = ok
+        same_root = sr
+    }
+    var dirty_cache = not has_cache or not same_root or cache.rels.len() != filtered.len()
+    defer var new_blob = List(u8).init(env.allocator())
+    if cache_on {
+        put(&mut new_blob, WSMETA_MAGIC)?
+        for b in root_sha { new_blob.push(b)? }
+        buildcache.w_u32(&mut new_blob, u32.try_from(filtered.len())?)?
+    }
+    defer var name_map = Map(u64, usize).init(env.allocator())
+    if ws.members.get(0) is Some(rm0) {
+        let _ = name_map.insert(fnv1a(ds.get_text(rm0.name)), 0)?
+    }
+    defer var mp = List(u8).init(env.allocator())
+    defer var m_deps = List(MemberDep).init(env.allocator())
+    defer var m_roots = List(MemberRoot).init(env.allocator())
+    var f_idx: usize = 0
+    for rel in filtered.as_slice() {
+        let dir = join_text(ds, ws.root, rel)?
+        mp.clear()
+        let mt = manifest_in(ds, dir)?
+        put(&mut mp, ds.get_text(mt))?
+        let member_id = u32.try_from(ws.members.len())?
+        m_deps.clear()
+        m_roots.clear()
+        var used_cache = false
+        var n_text = diagnostics.EMPTY
+        var hm = false
+        var hcr = false
+        var c_sz: u64 = 0
+        var c_ms: i64 = 0
+        var c_mn: u32 = 0
+        var c_sha: [32]u8 = [0u8] ** 32
+        if has_cache {
+            if find_cached_rel(&cache, cached_blob.as_slice(), ds.get_text(rel)) is Some(ci) {
+                if ci != f_idx { dirty_cache = true }
+                let (st_ok, sz, ms, mn) = stat_of(env, mp.as_slice())
+                let e_sz = *(cache.sizes.get(ci) ?? &0u64)
+                let e_ms = *(cache.mtime_secs.get(ci) ?? &0i64)
+                let e_mn = *(cache.mtime_nanos.get(ci) ?? &0u32)
+                let e_off = *(cache.sha_offs.get(ci) ?? &0usize)
+                var stat_hit = st_ok and sz == e_sz and ms == e_ms and mn == e_mn
+                var pre_text: ?Text = None
+                if not stat_hit and st_ok {
+                    match inputs.read_text(env, ds, mp.as_slice())? {
+                        ReadResult.Text(t) => {
+                            let dg = sha256_bytes(ds.get_text(t))
+                            var k: usize = 0
+                            var eq = true
+                            while k < 32 {
+                                if dg[k] != *(cached_blob.as_slice().get(e_off +% k) ?? &255u8) {
+                                    eq = false
+                                    break
+                                }
+                                k +%= 1
+                            }
+                            if eq {
+                                stat_hit = true
+                                dirty_cache = true
+                                c_sz = sz
+                                c_ms = ms
+                                c_mn = mn
+                                c_sha = dg
+                            } else {
+                                pre_text = Some(t)
+                            }
+                        },
+                        ReadResult.Error(_) => {},
+                    }
+                } else if stat_hit {
+                    c_sz = e_sz
+                    c_ms = e_ms
+                    c_mn = e_mn
+                    for k in 0usize..32 {
+                        c_sha[k] = *(cached_blob.as_slice().get(e_off +% k) ?? &0u8)
+                    }
+                }
+                if stat_hit {
+                    let nb = *(cache.names.get(ci) ?? &(0, 0))
+                    n_text = ds.text(buildcache.at(cached_blob.as_slice(), nb))?
+                    let fl = *(cache.flags.get(ci) ?? &0u8)
+                    hm = (fl & 1) != 0
+                    hcr = (fl & 2) != 0
+                    let ds_i = *(cache.dep_start.get(ci) ?? &0usize)
+                    let nd = *(cache.dep_count.get(ci) ?? &0usize)
+                    for d in 0..nd {
+                        let pb = *(cache.dep_paths.get(ds_i +% d) ?? &(0, 0))
+                        let dv = *(cache.dep_devs.get(ds_i +% d) ?? &false)
+                        let ln = *(cache.dep_lines.get(ds_i +% d) ?? &0u32)
+                        m_deps.push(MemberDep {
+                            member: member_id,
+                            path: ds.text(buildcache.at(cached_blob.as_slice(), pb))?,
+                            dev: dv,
+                            line: ln,
+                        })?
+                    }
+                    let rs_i = *(cache.root_start.get(ci) ?? &0usize)
+                    let nr = *(cache.root_count.get(ci) ?? &0usize)
+                    for r in 0..nr {
+                        let rb = *(cache.root_vals.get(rs_i +% r) ?? &(0, 0))
+                        m_roots.push(MemberRoot {
+                            member: member_id,
+                            root: ds.text(buildcache.at(cached_blob.as_slice(), rb))?,
+                        })?
+                    }
+                    used_cache = true
+                } else if pre_text is Some(t) {
+                    dirty_cache = true
+                    c_sz = sz
+                    c_ms = ms
+                    c_mn = mn
+                    c_sha = sha256_bytes(ds.get_text(t))
+                    let mi = project.read_manifest_text(
+                        env,
+                        ds,
+                        sp,
+                        mp.as_slice(),
+                        t,
+                        false,
+                        Some(ws.root),
+                    )?
+                        ?? {
+                            f_idx +%= 1
+                            continue
+                        }
+                    let (name, nested, mspan) = match sp.manifests.get(mi as usize) {
+                        Some(m) => (
+                            m.name,
+                            m.is_workspace,
+                            project.key_span(ds, m.source, "", "workspace"),
+                        ),
+                        None => return Err(Abort.Internal),
+                    }
+                    if nested {
+                        let msg_t = message(
+                            ds,
+                            "workspace member `",
+                            rel,
+                            "` is a workspace root itself",
+                        )?
+                        let h = ds.text(
+                            "a member cannot be a workspace root: remove its `[workspace]` table, or list its members in the root's `[workspace] members`",
+                        )?
+                        let l = ds.text("nested workspace")?
+                        let _ = ds.error_full("D004", msg_t, mspan, l, &[], &[], Some(h))?
+                        f_idx +%= 1
+                        continue
+                    }
+                    n_text = name ?? {
+                        let msg_t = message(
+                            ds,
+                            "workspace member `",
+                            rel,
+                            "` has no `[package] name`",
+                        )?
+                        let h = ds.text(
+                            "give it one: `[package]` then `name = \"...\"` in its charmi.toml",
+                        )?
+                        let _ = ds.error_full(
+                            "D008",
+                            msg_t,
+                            None,
+                            diagnostics.EMPTY,
+                            &[],
+                            &[],
+                            Some(h),
+                        )?
+                        f_idx +%= 1
+                        continue
+                    }
+                    if sp.manifests.get(mi as usize) is Some(m) {
+                        let (m_hm, m_hcr) = manifest_meta(
+                            ds,
+                            m,
+                            member_id,
+                            &mut m_deps,
+                            &mut m_roots,
+                        )?
+                        hm = m_hm
+                        hcr = m_hcr
+                    }
+                    used_cache = true
+                }
+            }
+        }
+        if not used_cache {
+            dirty_cache = true
+            let (st_ok, sz, ms, mn) = stat_of(env, mp.as_slice())
+            c_sz = sz
+            c_ms = ms
+            c_mn = mn
+            let text = match inputs.read_text(env, ds, mp.as_slice())? {
+                ReadResult.Text(t) => t,
+                ReadResult.Error(e) => {
+                    let pt = ds.text(mp.as_slice())?
+                    let mk = ds.mark()
+                    ds.push("cannot read `")?
+                    ds.push_text(pt)?
+                    ds.push("`: ")?
+                    ds.push_text(e)?
+                    let mt_err = ds.since(mk)
+                    let h = ds.text(
+                        "check that the member's `charmi.toml` is a readable file, or remove the member from `[workspace] members`",
+                    )?
+                    let _ = ds.error_full(
+                        "D004",
+                        mt_err,
+                        None,
+                        diagnostics.EMPTY,
+                        &[],
+                        &[],
+                        Some(h),
+                    )?
+                    f_idx +%= 1
+                    continue
+                },
+            }
+            if st_ok { c_sha = sha256_bytes(ds.get_text(text)) }
+            let mi = project.read_manifest_text(
+                env,
+                ds,
+                sp,
+                mp.as_slice(),
+                text,
+                false,
+                Some(ws.root),
+            )?
+                ?? {
+                    f_idx +%= 1
+                    continue
+                }
+            let (name, nested, mspan) = match sp.manifests.get(mi as usize) {
+                Some(m) => (
+                    m.name,
+                    m.is_workspace,
+                    project.key_span(ds, m.source, "", "workspace"),
+                ),
+                None => return Err(Abort.Internal),
+            }
+            if nested {
+                let msg_t = message(ds, "workspace member `", rel, "` is a workspace root itself")?
+                let h = ds.text(
+                    "a member cannot be a workspace root: remove its `[workspace]` table, or list its members in the root's `[workspace] members`",
+                )?
+                let l = ds.text("nested workspace")?
+                let _ = ds.error_full("D004", msg_t, mspan, l, &[], &[], Some(h))?
+                f_idx +%= 1
+                continue
+            }
+            n_text = name ?? {
+                let msg_t = message(ds, "workspace member `", rel, "` has no `[package] name`")?
+                let h = ds.text(
+                    "give it one: `[package]` then `name = \"...\"` in its charmi.toml",
+                )?
+                let _ = ds.error_full("D008", msg_t, None, diagnostics.EMPTY, &[], &[], Some(h))?
+                f_idx +%= 1
+                continue
+            }
+            if sp.manifests.get(mi as usize) is Some(m) {
+                let (m_hm, m_hcr) = manifest_meta(ds, m, member_id, &mut m_deps, &mut m_roots)?
+                hm = m_hm
+                hcr = m_hcr
+            }
+        }
+        // Check duplicate member name using O(1) map lookup.
+        let ns = ds.get_text(n_text)
+        let nh = fnv1a(ns)
+        var clash: ?Text = None
+        if name_map.get(&nh) is Some(prev_idx) {
+            if ws.members.get(*prev_idx) is Some(pm) and ds.get_text(pm.name) == ns {
+                clash = Some(pm.rel)
+            } else {
+                for m in ws.members.as_slice() {
+                    if ds.get_text(m.name) == ns { clash = Some(m.rel) }
+                }
+            }
+        }
+        if clash is Some(other) {
+            let mk = ds.mark()
+            ds.push("two workspace members are named `")?
+            ds.push_text(n_text)?
+            ds.push("`: `")?
+            ds.push_text(other)?
+            ds.push("` and `")?
+            ds.push_text(rel)?
+            ds.push("`")?
+            let msg_t = ds.since(mk)
+            let h = ds.text(
+                "rename one of them (`[package] name` in its charmi.toml): `-p NAME` picks a member by name",
+            )?
+            let l = ds.text("listed in `members`")?
+            let _ = ds.error_full("D004", msg_t, members_span, l, &[], &[], Some(h))?
+            f_idx +%= 1
+            continue
+        }
+        if not name_map.contains(&nh) { let _ = name_map.insert(nh, ws.members.len())? }
+        ws.members.push(Member {
+            name: n_text,
+            dir: dir,
+            rel: rel,
+            has_main: hm,
+            has_custom_roots: hcr,
+            has_program_meta: true,
+        })?
+        ws.deps.extend_from_slice(m_deps.as_slice())?
+        ws.extra_roots.extend_from_slice(m_roots.as_slice())?
+        if cache_on {
+            write_cached_member(
+                &mut new_blob,
+                ds.get_text(rel),
+                c_sz,
+                c_ms,
+                c_mn,
+                &c_sha,
+                ds.get_text(n_text),
+                hm,
+                hcr,
+                ds,
+                m_deps.as_slice(),
+                m_roots.as_slice(),
+            )?
+        }
+        f_idx +%= 1
+    }
+    if ds.error_count() == before {
+        ws.has_graph = true
+        if cache_on and dirty_cache and mkey.len() > 0 {
+            let _ = buildcache.store_here(env, "build", mkey.as_slice(), new_blob.as_slice())
+        }
+    }
+    Ok()
+}
+
+fn message(ds: &mut Diagnostics, a: []u8, b: Text, c: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push(a)?
+    ds.push_text(b)?
+    ds.push(c)?
+    Ok(ds.since(m))
+}
+
+// The directories below `root` that the member pattern `pat` names, into
+// `out` (paths relative to `root`); a glob keeps only directories with a
+// charmi.toml, in name order; a plain path that is not a package is D008.
+fn expand(
+    env: &Env,
+    ds: &mut Diagnostics,
+    root: Text,
+    pat: Text,
+    manifest: Text,
+    members_span: ?diagnostics.Span,
+    out: &mut List(Text),
+    skipped: &mut List(Text),
+) Abort!void {
+    defer var np = List(u8).init(env.allocator())
+    project.normpath(ds.get_text(pat), &mut np)?
+    let glob = mem.index_of(np.as_slice(), 42).is_some()
+    defer var cur = List(Text).init(env.allocator())
+    defer var next = List(Text).init(env.allocator())
+    cur.push(ds.text(".")?)?
+    let p = np.as_slice()
+    var i: usize = 0
+    defer var names = List(Text).init(env.allocator())
+    while i <= p.len {
+        var j = i
+        while j < p.len and not mem.starts_with(p.slice(j, p.len) ?? "/", "/") { j +%= 1 }
+        let seg = p.slice(i, j) ?? ""
+        next.clear()
+        for c in cur.as_slice() {
+            if mem.index_of(seg, 42).is_none() {
+                let st = ds.text(seg)?
+                next.push(join_text(ds, c, st)?)?
+                continue
+            }
+            let full = join_text(ds, root, c)?
+            defer var fl = List(u8).init(env.allocator())
+            put(&mut fl, ds.get_text(full))?
+            names.clear()
+            if not inputs.listdir(env, ds, fl.as_slice(), &mut names)? { continue }
+            diagnostics.sort_texts(ds, &mut names)
+            for nt in names.as_slice() {
+                let n = ds.get_text(nt)
+                if mem.starts_with(n, ".") and not mem.starts_with(seg, ".") { continue }
+                if not project.glob_segment(seg, n) { continue }
+                let rel = join_text(ds, c, nt)?
+                let abs = join_text(ds, root, rel)?
+                defer var al = List(u8).init(env.allocator())
+                put(&mut al, ds.get_text(abs))?
+                if inputs.isdir(env, ds, al.as_slice()) { next.push(rel)? }
+            }
+        }
+        cur.clear()
+        cur.extend_from_slice(next.as_slice())?
+        i = j +% 1
+    }
+    for rel in cur.as_slice() {
+        let dir = join_text(ds, root, rel)?
+        let mt = manifest_in(ds, dir)?
+        defer var ml = List(u8).init(env.allocator())
+        put(&mut ml, ds.get_text(mt))?
+        if inputs.isfile(env, ds, ml.as_slice()) {
+            out.push(rel)?
+        } else if not glob {
+            ml.clear()
+            put(&mut ml, ds.get_text(dir))?
+            let exists = inputs.isdir(env, ds, ml.as_slice())
+            // Outside a sparse-checkout cone: skipped with a note (D-2451).
+            if not exists and sparse_excluded(env, ds, root, rel)? {
+                var seen = false
+                for s in skipped.as_slice() {
+                    if ds.get_text(s) == ds.get_text(rel) { seen = true }
+                }
+                if not seen { skipped.push(rel)? }
+                continue
+            }
+            let t = message(
+                ds,
+                "workspace member `",
+                rel,
+                if exists { "` has no charmi.toml" } else { "` does not exist" },
+            )?
+            let m = ds.mark()
+            ds.push("make it a package (`charmi new ")?
+            ds.push_text(rel)?
+            ds.push("`), or remove it from `[workspace] members` in `")?
+            ds.push_text(manifest)?
+            ds.push("`")?
+            let h = ds.since(m)
+            let l = ds.text("listed in `members`")?
+            let _ = ds.error_full("D008", t, members_span, l, &[], &[], Some(h))?
+        }
+    }
+    Ok()
+}
+
+// Whether `rel` (below the workspace root `root`) is left out of the work
+// tree by a git sparse checkout: `core.sparseCheckout` is on and the
+// index marks the member's charmi.toml skip-worktree (`git ls-files -t`
+// prints `S`). Asked only for a member directory that is missing.
+fn sparse_excluded(env: &Env, ds: &mut Diagnostics, root: Text, rel: Text) Abort!bool {
+    defer var cwd = List(u8).init(env.allocator())
+    put(&mut cwd, ds.get_text(root))?
+    defer var out = List(u8).init(env.allocator())
+    defer var why = List(u8).init(env.allocator())
+    match deps.run_git(
+        env,
+        "config\x00--bool\x00core.sparseCheckout",
+        cwd.as_slice(),
+        &mut out,
+        &mut why,
+    )? {
+        deps.Git.Ok => {},
+        _ => return Ok(false),
+    }
+    if not mem.starts_with(out.as_slice(), "true") { return Ok(false) }
+    defer var args = List(u8).init(env.allocator())
+    put(&mut args, "ls-files\x00-t\x00--\x00")?
+    put(&mut args, ds.get_text(rel))?
+    put(&mut args, "/charmi.toml")?
+    out.clear()
+    match deps.run_git(env, args.as_slice(), cwd.as_slice(), &mut out, &mut why)? {
+        deps.Git.Ok => {},
+        _ => return Ok(false),
+    }
+    Ok(mem.starts_with(out.as_slice(), "S "))
+}
+
+/// Renders one `note:` line per workspace member skipped for sparse checkout.
+pub fn write_sparse_notes(
+    ds: &Diagnostics,
+    ws: &Workspace,
+    short: bool,
+    out: &mut List(u8),
+) Abort!void {
+    let _ = short
+    for rel in ws.skipped.as_slice() {
+        put(out, "note: workspace member `")?
+        put(out, ds.get_text(rel))?
+        put(out, "` is outside the sparse checkout: skipped\n")?
+    }
+    Ok()
+}
+
+/// The member named `name`, if any.
+pub fn find(ds: &Diagnostics, ws: &Workspace, name: []u8) ?usize {
+    var k: usize = 0
+    for m in ws.members.as_slice() {
+        if ds.get_text(m.name) == name { return Some(k) }
+        k +%= 1
+    }
+    None
+}
+
+fn put_count(out: &mut List(u8), n: usize) Abort!void {
+    defer var digits = List(u8).init(out.alloc)
+    var v = n
+    loop {
+        digits.push(48 +% (v % 10).truncate(u8))?
+        v = v / 10
+        if v == 0 { break }
+    }
+    var k = digits.len()
+    while k > 0 {
+        k -%= 1
+        out.push(*digits.get(k)?)?
+    }
+    Ok()
+}
+
+// More members than this are not listed in an error.
+const LIST_MEMBERS: usize = 8
+
+/// `error: package `NAME` is not a member of the workspace at ROOT` with the
+/// members in the help (or, for a package on its own, its name), into `out`.
+pub fn unknown_package(
+    ds: &Diagnostics,
+    ws: &Workspace,
+    name: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    put(out, "error: package `")?
+    put(out, name)?
+    if ws.is_workspace {
+        put(out, "` is not a member of the workspace at ")?
+        defer var real = List(u8).init(out.alloc)
+        let r = ds.get_text(ws.root)
+        if inputs.realpath_now(r, &mut real) { put(out, real.as_slice())? } else { put(out, r)? }
+        put(out, "\n  = help: ")?
+        var close = false
+        for m in ws.members.as_slice() {
+            if is_close(ds.get_text(m.name), name) {
+                put(out, if close { ", `" } else { "did you mean `" })?
+                put(out, ds.get_text(m.name))?
+                put(out, "`")?
+                close = true
+            }
+        }
+        if close { put(out, "? ")? }
+        if ws.members.len() <= LIST_MEMBERS {
+            put(out, "members are: ")?
+            names(ds, ws, out)?
+            put(out, "; add it to `[workspace] members`\n")?
+        } else {
+            put(out, "the workspace has ")?
+            put_count(out, ws.members.len())?
+            put(
+                out,
+                " members: `charmi query members` lists them; a new one goes in `[workspace] members`\n",
+            )?
+        }
+        Ok()
+    } else {
+        put(out, "` is not this package")?
+        if ws.members.get(0) is Some(m) {
+            put(out, " (`")?
+            put(out, ds.get_text(m.name))?
+            put(out, "`)")?
+        }
+        put(
+            out,
+            "\n  = help: to work on several packages together, make a workspace: `[workspace] members = [\"crates/*\"]` in the root charmi.toml\n",
+        )
+    }
+}
+
+// `a` and `b` look like one name: one holds the other, or they share a
+// 3-byte prefix (or the whole of the shorter one when that is shorter).
+fn is_close(a: []u8, b: []u8) bool {
+    if a.len == 0 or b.len == 0 { return false }
+    if mem.starts_with(a, b) or mem.starts_with(b, a) { return true }
+    var n: usize = 0
+    while n < a.len and n < b.len and a[n] == b[n] { n +%= 1 }
+    if n >= 3 { return true }
+    var i: usize = 0
+    while i +% b.len <= a.len {
+        if (a.slice(i, i +% b.len) ?? "") == b { return true }
+        i +%= 1
+    }
+    false
+}
+
+/// The members' names, `, `-separated.
+pub fn names(ds: &Diagnostics, ws: &Workspace, out: &mut List(u8)) Abort!void {
+    var first = true
+    for m in ws.members.as_slice() {
+        if not first { put(out, ", ")? }
+        first = false
+        put(out, ds.get_text(m.name))?
+    }
+    Ok()
+}
+
+/// The package in `dir` is a program: its manifest names an entry module
+/// (`[package] main`), or its default entry module exists.  A library
+/// member is skipped by `build` / `check` of several members (D-2037).
+/// True after manifest errors, so the command reports them.
+pub fn is_program(env: &Env, dir: []u8) Abort!bool {
+    defer var ds = Diagnostics.init(env.allocator())
+    defer var sp = project.search_path_init(&mut ds, ".")?
+    let dt = ds.text(dir)?
+    let mt = manifest_in(&mut ds, dt)?
+    defer var mp = List(u8).init(env.allocator())
+    put(&mut mp, ds.get_text(mt))?
+    let mi = project.read_manifest(env, &mut ds, &mut sp, mp.as_slice(), false)? ?? return Ok(true)
+    if ds.has_errors() { return Ok(true) }
+    match sp.manifests.get(mi as usize) {
+        Some(m) => if m.main_span.is_some() { return Ok(true) },
+        None => return Err(Abort.Internal),
+    }
+    let none: [_]Text = []
+    project.make_search_path(&mut ds, Some(mi), &mut sp, "", &none)?
+    let (ok, _) = project.entry_module_file(env, &mut ds, &sp)?
+    Ok(ok)
+}
+
+/// Fast-path `is_program` using metadata already recorded on `ws.members[idx]`.
+pub fn is_program_member(env: &Env, ws: &Workspace, idx: usize, dir: []u8) Abort!bool {
+    let m = *(ws.members.get(idx) ?? return is_program(env, dir))
+    if not m.has_program_meta {
+        return is_program(env, dir)
+    }
+    if m.has_main { return Ok(true) }
+    if m.has_custom_roots { return is_program(env, dir) }
+    defer var p = List(u8).init(env.allocator())
+    if dir.len > 0 and dir != "." {
+        put(&mut p, dir)?
+        if not mem.ends_with(p.as_slice(), "/") { put(&mut p, "/")? }
+    }
+    put(&mut p, "src/main.charmi")?
+    Ok(
+        match env.fs().stat(p.as_slice()) {
+            Ok(st) => st.kind().is(FileKind.File),
+            Err(_) => false,
+        },
+    )
+}

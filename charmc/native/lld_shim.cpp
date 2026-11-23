@@ -2,7 +2,7 @@
 // (tools/llvm_static_build.py builds liblldELF.a, liblldMachO.a, liblldWasm.a and liblldCommon.a), so a link
 // needs no external `ld.lld` / `zig cc`, and `--release`'s LTO reads the bitcode of the LLVM charmc emits.
 //
-// The C ABI charmc/src/lld.charmi declares.  tools/llvm_config.py compiles this file against the entry's headers
+// The C ABI charmc/src/backend/lld.charmi declares.  tools/llvm_config.py compiles this file against the entry's headers
 // and puts the object in charmc's link words.
 
 #include "lld/Common/Driver.h"

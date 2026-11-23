@@ -1,0 +1,259 @@
+// codegen.c_entries: split out of codegen.charmi (pure move).
+
+import backend.codegen.CSig
+import backend.codegen.Gen
+import backend.codegen.by_pointer
+import backend.codegen.c_sig
+import backend.codegen.c_type
+import backend.codegen.callee_fn
+import backend.codegen.coerce_bytes
+import backend.codegen.foreign_limit
+import backend.codegen.func_of
+import backend.codegen.is_c_size
+import backend.codegen.is_never
+import backend.codegen.is_novalue
+import backend.codegen.load
+import backend.codegen.local_of
+import backend.codegen.mem_type
+import backend.codegen.narrow_c_size
+import backend.codegen.sig_abi
+import backend.codegen.stack_limit
+import backend.codegen.startup.ccall
+import backend.codegen.startup.i64c
+import backend.codegen.startup.is_internal
+import backend.codegen.store
+import backend.codegen.views.cast
+import backend.codegen.widen_c_size
+import backend.debuginfo
+import backend.llvmir
+import diagnostics.Abort
+import middle.cabi
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import support.ids.TypeId
+
+// ---------------------------------------------------------------------------
+// C entries (phase 6a, D-333..D-336)
+
+/// `base + off` bytes as a pointer to `llty`.
+fn byte_ptr(
+    g: &mut Gen,
+    b: &mut llvmir.Builder,
+    base: llvmir.Val,
+    off: i64,
+    llty: llvmir.Ty,
+) Abort!llvmir.Val {
+    var p = base
+    let i8t = g.m.int(8)?
+    let p8 = g.m.ptr_to(i8t)?
+    if not g.m.is_opaque(g.m.type_of(p)) { p = g.m.cast(b, "bitcast", p, p8, "")? }
+    if off != 0 {
+        if g.m.is_opaque(g.m.type_of(p)) { return Err(Abort.Internal) }
+        let o = i64c(g, off)?
+        let idx: [_]llvmir.Val = [o]
+        p = g.m.gep_typed(b, p, &idx, false, "")?
+    }
+    if g.m.is_opaque(g.m.type_of(p)) { return Ok(p) }
+    if g.m.kind(llty) == llvmir.T_PTR {
+        let pp = g.m.ptr_to(p8)?
+        return g.m.cast(b, "bitcast", p, pp, "")
+    }
+    let pt = g.m.ptr_to(llty)?
+    g.m.cast(b, "bitcast", p, pt, "")
+}
+
+/// The body of a C entry: the Charmi arguments from the C ones, the call,
+/// the result handed back the C way.
+pub fn c_entry_gen(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fid: cir.FnId,
+    w: llvmir.Val,
+) Abort!void {
+    let f = func_of(c, fid)?
+    defer var params = List(TypeId).init(ts.alloc)
+    for lid in c.params(&f) { params.push(local_of(c, &f, lid)?.ty)? }
+    let sig = c_sig(g, ts, &params, f.ret, false)?
+    defer var slots = List(llvmir.Val).init(ts.alloc)
+    defer var args = List(llvmir.Val).init(ts.alloc)
+    c_entry_in(g, c, ts, fid, &f, w, &params, &sig, &mut slots, &mut args)
+}
+
+fn c_entry_in(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fid: cir.FnId,
+    f: &cir.Function,
+    w: llvmir.Val,
+    params: []TypeId,
+    sig: &CSig,
+    slots: &mut List(llvmir.Val),
+    args: &mut List(llvmir.Val),
+) Abort!void {
+    let entry = g.m.append_block(w, "entry")?
+    var b = llvmir.builder()
+    g.m.position_at_end(&mut b, entry)?
+    if g.has_dbg {
+        let internal = is_internal(g, w)?
+        let sub = debuginfo.startup_subprogram(&mut g.dbg, &mut g.m, &g.src, w, f, internal)?
+        b.dbg = sub.entry_loc
+    }
+    let i8t = g.m.int(8)?
+    for k0 in 0..(params.len +% 1) {
+        var need: i128 = 16
+        if k0 == 0 {
+            if not is_novalue(f.ret) { need = coerce_bytes(types.size_of(ts, f.ret)?, &sig.ret) }
+        } else {
+            let a = sig_abi(g, sig, (k0 -% 1).truncate(u32))?
+            let pt = *params.get(k0 -% 1)?
+            need = coerce_bytes(types.size_of(ts, pt)?, &a)
+        }
+        let at = g.m.array(i8t, need.truncate(u64))?
+        let s = g.m.alloca(&mut b, at, None, "c")?
+        g.m.set_inst_align(s, 16)?
+        slots.push(s)?
+    }
+    let bp_ret = by_pointer(ts, f.ret)?
+    var ret_tmp = llvmir.NONE
+    if bp_ret and sig.ret.kind != cabi.A_SRET {
+        let mt = mem_type(g, ts, f.ret)?
+        ret_tmp = g.m.alloca(&mut b, mt, None, "ret")?
+    }
+    if g.has_recursive {
+        let i64t = g.m.int(64)?
+        let sl = stack_limit(g)?
+        let limit = g.m.load(&mut b, i64t, sl, None, "")?
+        let set_bb = g.m.append_block(w, "foreign_thread")?
+        let go = g.m.append_block(w, "call")?
+        let z = i64c(g, 0)?
+        let cz = g.m.icmp_unsigned(&mut b, "==", limit, z, "")?
+        let _ = g.m.cbranch(&mut b, cz, set_bb, go)?
+        g.m.position_at_end(&mut b, set_bb)?
+        let fl = foreign_limit(g)?
+        let flf = (fl, g.m.value_type(fl)?)
+        let none: [_]llvmir.Val = []
+        let _ = ccall(g, &mut b, flf, &none, "")?
+        let _ = g.m.branch(&mut b, go)?
+        g.m.position_at_end(&mut b, go)?
+    }
+    var k: u32 = 0
+    var sret_ptr = llvmir.NONE
+    if sig.ret.kind == cabi.A_SRET {
+        sret_ptr = g.m.arg(w, 0)?
+        k = 1
+    }
+    if bp_ret {
+        if sret_ptr != llvmir.NONE {
+            args.push(sret_ptr)?
+        } else {
+            let pty = g.ptr_type
+            args.push(g.m.cast(&mut b, "bitcast", ret_tmp, pty, "")?)?
+        }
+    }
+    var i: usize = 0
+    while i < params.len {
+        let p = params[i]
+        let a = sig_abi(g, sig, i.truncate(u32))?
+        i +%= 1
+        if a.kind == cabi.A_IGNORE { continue }
+        if a.kind == cabi.A_DIRECT and a.parts[0].kind == cabi.C_MEM {
+            args.push(g.m.arg(w, k)?)?
+            k +%= 1
+            continue
+        }
+        if is_c_size(&a) {
+            let av = g.m.arg(w, k)?
+            args.push(widen_c_size(g, &mut b, av, a.ext == cabi.EXT_SIZE_S)?)?
+            k +%= 1
+            continue
+        }
+        var ptr = llvmir.NONE
+        if a.kind == cabi.A_BYVAL or a.kind == cabi.A_REF {
+            ptr = g.m.arg(w, k)?
+            k +%= 1
+        } else {
+            let slot = *slots.get(i)?
+            for n in 0u32..a.nparts {
+                let llty = c_type(g, if n == 0 { a.parts[0] } else { a.parts[1] })?
+                let av = g.m.arg(w, k)?
+                let bp = byte_ptr(g, &mut b, slot, (8 *% n) as i64, llty)?
+                let _ = g.m.store(&mut b, av, bp, None)?
+                k +%= 1
+            }
+            ptr = slot
+        }
+        if by_pointer(ts, p)? {
+            let pty = g.ptr_type
+            args.push(g.m.cast(&mut b, "bitcast", ptr, pty, "")?)?
+        } else {
+            let mt = mem_type(g, ts, p)?
+            let bp = byte_ptr(g, &mut b, ptr, 0, mt)?
+            args.push(g.m.load(&mut b, mt, bp, None, "")?)?
+        }
+    }
+    let target = callee_fn(g, fid)?
+    let tf = (target, g.m.value_type(target)?)
+    let result = ccall(g, &mut b, tf, &args, "")?
+    let r = sig.ret
+    if is_never(f.ret) {
+        let _ = g.m.unreachable(&mut b)?
+        return Ok()
+    }
+    if r.kind == cabi.A_IGNORE {
+        let _ = g.m.ret_void(&mut b)?
+        return Ok()
+    }
+    if r.kind == cabi.A_SRET {
+        if not bp_ret {
+            let mt = mem_type(g, ts, f.ret)?
+            let bp = byte_ptr(g, &mut b, sret_ptr, 0, mt)?
+            let _ = g.m.store(&mut b, result, bp, None)?
+        }
+        let _ = g.m.ret_void(&mut b)?
+        return Ok()
+    }
+    if r.kind == cabi.A_DIRECT and r.parts[0].kind == cabi.C_MEM {
+        let _ = g.m.ret(&mut b, result)?
+        return Ok()
+    }
+    if is_c_size(&r) {
+        let n = narrow_c_size(g, &mut b, result, r.ext == cabi.EXT_SIZE_S)?
+        let _ = g.m.ret(&mut b, n)?
+        return Ok()
+    }
+    var out = *slots.get(0)?
+    if bp_ret {
+        out = ret_tmp
+    } else {
+        let mt = mem_type(g, ts, f.ret)?
+        let bp = byte_ptr(g, &mut b, out, 0, mt)?
+        let _ = g.m.store(&mut b, result, bp, None)?
+    }
+    if r.kind == cabi.A_PAIR {
+        let lo = c_type(g, r.parts[0])?
+        let hi = c_type(g, r.parts[1])?
+        let two: [_]llvmir.Ty = [lo, hi]
+        let st_ty = g.m.struct_ty(&two, false)?
+        var v = g.m.const_null(st_ty)?
+        let p0 = byte_ptr(g, &mut b, out, 0, lo)?
+        let l0 = g.m.load(&mut b, lo, p0, None, "")?
+        let k0: [_]u32 = [0]
+        v = g.m.insert_value(&mut b, v, l0, &k0, "")?
+        let p1 = byte_ptr(g, &mut b, out, 8, hi)?
+        let l1 = g.m.load(&mut b, hi, p1, None, "")?
+        let k1: [_]u32 = [1]
+        v = g.m.insert_value(&mut b, v, l1, &k1, "")?
+        let _ = g.m.ret(&mut b, v)?
+        return Ok()
+    }
+    let llty = c_type(g, r.parts[0])?
+    let p0 = byte_ptr(g, &mut b, out, 0, llty)?
+    let l0 = g.m.load(&mut b, llty, p0, None, "")?
+    let _ = g.m.ret(&mut b, l0)?
+    Ok()
+}

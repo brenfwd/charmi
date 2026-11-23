@@ -26,7 +26,7 @@ class UseXTest(unittest.TestCase):
         self.repo = os.path.join(self.top, "repo")
         for folder in ("charmc/src", "docs/checklists", "build"):
             os.makedirs(os.path.join(self.repo, folder))
-        for rel in ("charmc/src/types.charmi", "docs/spec.md", "docs/checklists/w1.md", "build/out.log"):
+        for rel in ("charmc/src/sema/types.charmi", "docs/spec.md", "docs/checklists/w1.md", "build/out.log"):
             with open(os.path.join(self.repo, rel), "w", encoding="utf-8") as f:
                 f.write("x\n" * 50)
         with open(os.path.join(self.repo, ".gitignore"), "w", encoding="utf-8") as f:
@@ -51,25 +51,25 @@ class UseXTest(unittest.TestCase):
         return json.loads(out.getvalue())["hookSpecificOutput"] if out.getvalue() else {}
 
     def test_a_hand_run_charmc_test_on_a_charmc_source_is_refused_with_the_x_form(self):
-        for command in ("build/dev/charmc test charmc/src/types.charmi --stdlib std",
+        for command in ("build/dev/charmc test charmc/src/sema/types.charmi --stdlib std",
                         "cd /w/lane && $CC test charmc/src/sema/core.charmi 2>&1 | tail -5",
                         "systemd-run --user --scope -q -- ./build/dev/charmc test /w/lane/charmc/src/types.charmi"):
             self.assertIn("./x q test charmc/src/", hook.refusal(command), command)
-        decision = self.call("build/dev/charmc test charmc/src/types.charmi", event="PreToolUse")
+        decision = self.call("build/dev/charmc test charmc/src/sema/types.charmi", event="PreToolUse")
         self.assertEqual(decision["permissionDecision"], "deny")
-        self.assertIn("`./x q test charmc/src/types.charmi`", decision["permissionDecisionReason"])
-        self.assertEqual(self.call("build/dev/charmc test charmc/src/types.charmi  # x-ok: probing the linker",
+        self.assertIn("`./x q test charmc/src/sema/types.charmi`", decision["permissionDecisionReason"])
+        self.assertEqual(self.call("build/dev/charmc test charmc/src/sema/types.charmi  # x-ok: probing the linker",
                                    event="PreToolUse"), {})
 
     def test_the_x_forms_and_other_tests_are_not_refused(self):
-        for command in ("./x q test charmc/src/types.charmi", "./x test charmc/src/types.charmi",
-                        "./x q -t 600 test charmc/src/types.charmi", "build/dev/charmc test std/io.charmi",
-                        "./x try test tests/test/t.charmi", "git log --oneline -- charmc/src/types.charmi"):
+        for command in ("./x q test charmc/src/sema/types.charmi", "./x test charmc/src/sema/types.charmi",
+                        "./x q -t 600 test charmc/src/sema/types.charmi", "build/dev/charmc test std/io.charmi",
+                        "./x try test tests/test/t.charmi", "git log --oneline -- charmc/src/sema/types.charmi"):
             self.assertEqual(hook.refusal(command), "", command)
 
     def test_sed_paging_of_a_repository_file_gets_the_exact_replacement(self):
-        notes = dict(hook.advice("sed -n 10,40p charmc/src/types.charmi; sed -n '5,9p' docs/spec.md", self.repo))
-        self.assertIn("`./x at charmc/src/types.charmi:10-40 docs/spec.md:5-9`", notes["sed -n"])
+        notes = dict(hook.advice("sed -n 10,40p charmc/src/sema/types.charmi; sed -n '5,9p' docs/spec.md", self.repo))
+        self.assertIn("`./x at charmc/src/sema/types.charmi:10-40 docs/spec.md:5-9`", notes["sed -n"])
 
     def test_what_is_and_is_not_a_raw_habit(self):
         self.assertEqual(self.kinds("grep -rn 'foo(' charmc/src | head"), ["grep"])
@@ -78,15 +78,15 @@ class UseXTest(unittest.TestCase):
         self.assertEqual(self.kinds("head -40 docs/checklists/w1.md"), ["cat doc"])
         self.assertEqual(self.kinds("build/dev/charmc run probe.charmi --stdlib std"), ["compiler"])
         for command in ("sed -n 1,20p build/out.log", "sed -n 1,20p $F", "sed -n 1,20p /nonexistent/x.charmi",
-                        "./x grep foo charmc/src", "./x at charmc/src/types.charmi:10-40",
+                        "./x grep foo charmc/src", "./x at charmc/src/sema/types.charmi:10-40",
                         "./x q test t 2>&1; grep -n FAIL build/q/last.log", "git status | grep modified",
                         "cat build/out.log", "./x try run probe.charmi", "ls charmc/src"):
             self.assertEqual(self.kinds(command), [], command)
 
     def test_a_kind_is_mentioned_once_per_quiet_period(self):
-        sed = "sed -n 1,5p charmc/src/types.charmi"
+        sed = "sed -n 1,5p charmc/src/sema/types.charmi"
         first = self.call(sed)
-        self.assertIn("./x at charmc/src/types.charmi:1-5", first["additionalContext"])
+        self.assertIn("./x at charmc/src/sema/types.charmi:1-5", first["additionalContext"])
         self.assertEqual([self.call(sed) for _ in range(hook.QUIET_CALLS - 1)], [{}] * (hook.QUIET_CALLS - 1))
         self.assertIn("./x at", self.call(sed)["additionalContext"])
         self.assertIn("./x grep", self.call("grep -rn x charmc/src")["additionalContext"])
@@ -96,7 +96,7 @@ class UseXTest(unittest.TestCase):
 
     def test_off_and_other_tools(self):
         with mock.patch.dict(os.environ, {"CHARMI_USE_X_HOOK": "off"}):
-            self.assertEqual(self.call("sed -n 1,5p charmc/src/types.charmi"), {})
+            self.assertEqual(self.call("sed -n 1,5p charmc/src/sema/types.charmi"), {})
         payload = {"tool_name": "Read", "hook_event_name": "PostToolUse", "tool_input": {"command": "sed -n 1,5p x"}}
         out = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), mock.patch.object(sys, "stdout", out):

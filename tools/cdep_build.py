@@ -32,7 +32,7 @@ One entry per target and recipe where the LLVM-libc entries are (``staticlink.ca
 
 ``bind`` writes the raw bindings ``std/<std>.charmi`` with ``charmc bindgen`` over ``headers`` (the module doc
 ``tools/<std>_doc.txt`` first).  charmc finds an entry by its prefix ``<NAME>-`` (``VENDORED`` in
-charmc/src/staticlink.charmi) and adds its ``lib`` directory to a link of ``@link("<lib>")``.
+charmc/src/backend/staticlink.charmi) and adds its ``lib`` directory to a link of ``@link("<lib>")``.
 """
 
 from __future__ import annotations

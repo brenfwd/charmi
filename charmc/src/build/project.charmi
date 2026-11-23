@@ -1,0 +1,5420 @@
+// project: packages, source roots and the search path (spec 7.6; D-100,
+// D-101; a port of charmi0/project.py, phase 8f).
+//
+// Every text (a path, a name, a module path segment) is a `Text` of the
+// compile's pool (diag.charmi), so the records here are plain data except
+// the lists they own.  A `SearchPath` holds its packages and manifests in
+// arenas: `PackageInfo` and `Manifest` are addressed by `u32` index
+// (charmc/CONVENTIONS.md), charmi0's object identity (`r.pkg is pkg`)
+// by index equality.  A source root's `prefix` is at most one segment
+// (`std` or a dependency's name; empty for the others), as in charmi0.
+
+import build.build_options
+import build.deps
+import build.features
+import build.inputs
+import build.inputs.ReadResult
+import build.mvs
+import build.remotecache
+import build.targets
+import build.toml
+import build.toml.Doc
+import build.toml.Kind
+import build.vendored_embed
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.lexer
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str
+import std.testing
+import support.ids
+import support.sys
+
+pub const MANIFEST_NAME: []u8 = "charmi.toml"
+pub const DEFAULT_MAIN: []u8 = "main"
+pub const SOURCE_EXT: []u8 = ".charmi"
+pub const TESTS_DIR: []u8 = "tests"
+/// The largest stack size `--main-stack` / `[package] main-stack` accept.
+pub const MAX_STACK_SIZE: u64 = 1099511627776
+
+/// `s` is a keyword of the language.
+pub fn is_keyword(s: []u8) bool {
+    for kw in &lexer.KEYWORDS {
+        if kw == s { return true }
+    }
+    false
+}
+
+/// The edition a package without `[package] edition` is written in, and
+/// the newest this charmi knows (D-2019).
+pub const DEFAULT_EDITION: []u8 = "2026"
+
+/// `text` is an edition this charmi knows.
+pub fn is_edition(text: []u8) bool { text == DEFAULT_EDITION }
+
+/// `[A-Za-z_][A-Za-z0-9_]*` and not a keyword (spec 2; D-109).
+pub fn is_identifier(s: []u8) bool {
+    if s.len == 0 or is_keyword(s) { return false }
+    var i: usize = 0
+    for c in s {
+        let letter = (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or c == b'_'
+        let digit = c >= b'0' and c <= b'9'
+        if not letter and not (i > 0 and digit) { return false }
+        i +%= 1
+    }
+    true
+}
+
+/// `[package] name` is one plain file name (D-107, D-109).  `s` is UTF-8;
+/// Python's `ord(c) < 32 or ord(c) == 127` tests code points, which for
+/// UTF-8 are exactly those bytes.
+pub fn is_file_name(s: []u8) bool {
+    if s.len == 0 or s == "." or s == ".." { return false }
+    if s.get(0) is Some(c) and *c == b'-' { return false }
+    for c in s {
+        if c == b'/' or c == b'\\' or c < b' ' or c == 127 { return false }
+    }
+    true
+}
+
+/// `"app.cli"` -> its segments, appended to `out` as runs of `text`;
+/// false unless every segment is an identifier.
+pub fn split_module_path(text: []u8, out: &mut List(Seg)) Abort!bool {
+    var start: usize = 0
+    for seg in str.split(text, b'.') {
+        if not is_identifier(seg) { return Ok(false) }
+        out.push(Seg { from: start, to: start +% seg.len })?
+        start = start +% seg.len +% 1
+    }
+    Ok(true)
+}
+
+/// A run of a text (a module path segment).
+pub const Seg = struct {
+    pub from: usize,
+    pub to: usize,
+}
+
+/// `split_module_path` without the segments.
+pub fn is_module_path(text: []u8) bool {
+    for seg in str.split(text, b'.') {
+        if not is_identifier(seg) { return false }
+    }
+    true
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+/// `[build] leak_check`: not given, `false`, `true` or `"all"` (D-255,
+/// D-512).
+pub const LeakCheck = enum { Unset, Off, On, All }
+
+/// `[build] c-malloc` (D-507): not given, `"scudo"` or `"charmi"`.
+pub const CMalloc = enum { Unset, Scudo, Charmi }
+
+/// A three-way `bool | None` of the manifest (`static`, `pie`).
+pub const Flag = enum { Unset, No, Yes }
+
+/// `-Os`'s level among `-O0` .. `-O3` (driver.Options.opt_level).
+pub const OPT_SIZE: u8 = 4
+
+/// The `-O` flag of a level: `-O0` .. `-O3`, `-Os`.
+pub fn level_flag(level: u8) []u8 {
+    match level { 0 => "-O0", 1 => "-O1", 2 => "-O2", 3 => "-O3", _ => "-Os" }
+}
+
+/// The level of an `-O` flag (`-O0` .. `-O3`, `-Os`), None for another word.
+pub fn flag_level(w: []u8) ?u8 {
+    match w {
+        "-O0" => Some(0),
+        "-O1" => Some(1),
+        "-O2" => Some(2),
+        "-O3" => Some(3),
+        "-Os" => Some(OPT_SIZE),
+        _ => None,
+    }
+}
+
+/// One `[profile.NAME]` table (D-2027): only the settings it writes.
+pub const ProfileSpec = struct {
+    pub name: Text,
+    pub inherits: ?Text,
+    pub opt_level: ?u8,
+    pub debug: ?bool,
+    pub static: Flag,
+    pub leak_check: LeakCheck,
+}
+
+/// A profile's settings once resolved (D-2027): what the flags `-O`, `-g`,
+/// `--static` and `--leak-check` would say.  Unset: the `[build]` table's
+/// (or the default) applies.
+pub const Profile = struct {
+    pub opt_level: u8,
+    pub debug: bool,
+    pub static: Flag,
+    pub leak_check: LeakCheck,
+}
+
+/// The built-in profiles, in the order help lists them (D-2019, D-2027).
+pub const BUILTIN_PROFILES: [_][]u8 = ["dev", "release", "small"]
+
+/// A built-in profile's settings: `dev` -O0, `release` -O2, `small` -Os.
+pub fn builtin_profile(name: []u8) ?Profile {
+    let level: u8 = match name {
+        "dev" => 0,
+        "release" => 2,
+        "small" => OPT_SIZE,
+        _ => return None,
+    }
+    Some(Profile {
+        opt_level: level,
+        debug: false,
+        static: Flag.Unset,
+        leak_check: LeakCheck.Unset
+    })
+}
+
+// The longest `inherits` chain followed; a longer one is a cycle.
+const MAX_INHERITS: u32 = 64
+
+/// Where a profile's `inherits` chain ends: the built-in's name and the number of steps to it.
+pub const ProfileBase = struct {
+    pub name: []u8,
+    pub depth: u32,
+}
+
+/// The built-in profile that profile `name`'s `inherits` chain ends in (`name` itself for a built-in).  None: no such
+/// profile, or a chain that does not end in a built-in.
+pub fn base_profile(ds: &Diagnostics, specs: []ProfileSpec, name: []u8) ?ProfileBase {
+    var n: u32 = 0
+    var cur = name
+    while builtin_profile(cur).is_none() {
+        if n >= MAX_INHERITS { return None }
+        let own = find_profile(ds, specs, cur) ?? return None
+        cur = parent_of(ds, own)
+        n +%= 1
+    }
+    Some(ProfileBase { name: cur, depth: n })
+}
+
+/// Profile `name` of `specs` (a manifest's `[profile.*]`) resolved: a
+/// built-in with its table's changes, or a custom one on top of what it
+/// `inherits` (`dev` when it does not say).  None: no such profile, or its
+/// `inherits` chain does not end in a built-in (read_profiles reported it).
+pub fn resolve_profile(ds: &Diagnostics, specs: []ProfileSpec, name: []u8) ?Profile {
+    let base = base_profile(ds, specs, name) ?? return None
+    let n = base.depth
+    var p = builtin_profile(base.name) ?? return None
+    // The tables from the built-in's (step n) out to `name`'s (step 0).
+    var step = n +% 1
+    while step > 0 {
+        step -%= 1
+        if find_profile(ds, specs, nth_in_chain(ds, specs, name, step)) is Some(sp) {
+            if sp.opt_level is Some(l) { p.opt_level = l }
+            if sp.debug is Some(d) { p.debug = d }
+            match sp.static { Flag.Unset => {}, f => { p.static = f } }
+            match sp.leak_check { LeakCheck.Unset => {}, l => { p.leak_check = l } }
+        }
+    }
+    Some(p)
+}
+
+// What profile `sp` inherits: its `inherits`, else `dev`.
+fn parent_of(ds: &Diagnostics, sp: ProfileSpec) []u8 {
+    if sp.inherits is Some(t) { ds.get_text(t) } else { "dev" }
+}
+
+// The profile `k` steps up `name`'s `inherits` chain.
+fn nth_in_chain(ds: &Diagnostics, specs: []ProfileSpec, name: []u8, k: u32) []u8 {
+    var cur = name
+    for i in 0..k {
+        let own = find_profile(ds, specs, cur) ?? return cur
+        cur = parent_of(ds, own)
+    }
+    cur
+}
+
+/// The `[profile.NAME]` table of `specs`, if written.
+pub fn find_profile(ds: &Diagnostics, specs: []ProfileSpec, name: []u8) ?ProfileSpec {
+    for sp in specs {
+        if ds.get_text(sp.name) == name { return Some(sp) }
+    }
+    None
+}
+
+/// One `[dependencies]` / `[dev-dependencies]` entry (D-424): `table` is
+/// `dev` for `[dev-dependencies]`.
+pub const DepSpec = struct {
+    pub name: Text,
+    pub dev: bool,
+    pub manifest: Text,
+    pub span: ?Span,
+    pub path: ?Text,
+    pub git: ?Text,
+    pub rev: ?Text,
+    pub tag: ?Text,
+    pub branch: ?Text,
+    pub version: ?Text,
+    /// The string form `"github.com/foo/http@v1.4"` (D-2051): the requirement `v1.4` (at least v1.4.0, the same
+    /// major).  `git` holds the URL and no `tag` is written: the resolver selects the tag (deps.charmi).
+    pub req: ?Text,
+    /// `optional = true` (D-2042): built only when a feature names it with
+    /// `dep:NAME`.
+    pub optional: bool,
+    /// `default-features = false` (D-2042): this requirer does not ask for the
+    /// dependency's `default` feature.
+    pub default_features: bool,
+    /// `features = [..]` (D-2042): the dependency's features this requirer
+    /// turns on, `,`-joined (EMPTY: none).
+    pub features: Text,
+}
+
+/// One `[features]` entry (D-2042): `name = ["other", "dep:x"]`; `items` are
+/// the list's strings `,`-joined (EMPTY: an empty list), `span` the key's line.
+pub const FeatureSpec = struct {
+    pub name: Text,
+    pub items: Text,
+    pub span: ?Span,
+}
+
+/// The type of a `[options]` value (D-2151): `true`/`false`, a whole number
+/// or a string; it is the type code must read it as.
+pub const OptionKind = enum { Bool, Int, Str }
+
+/// One `[options]` entry (D-2151): `max_players = 20`; `value` is the
+/// default as written (`true`, `20`, the string's bytes), `span` the key's line.
+pub const OptionSpec = struct {
+    pub name: Text,
+    pub kind: OptionKind,
+    pub value: Text,
+    pub span: ?Span,
+}
+
+/// The kind of a git ref (`DepSpec.ref`): none (a path dependency), `rev`,
+/// `tag` or `branch`.
+pub const RefKind = enum { NoRef, Rev, Tag, Branch }
+
+/// The requested git ref and its value.
+pub fn dep_ref(d: DepSpec) (RefKind, Text) {
+    if d.rev is Some(r) {
+        return (RefKind.Rev, r)
+    }
+    if d.tag is Some(r) {
+        return (RefKind.Tag, r)
+    }
+    if d.branch is Some(r) {
+        return (RefKind.Branch, r)
+    }
+    (RefKind.NoRef, diagnostics.EMPTY)
+}
+
+/// One `[[build.generate]]` entry (D-2266): `name` the generator's name (a directory name below `target/gen/`),
+/// `module` the module whose `generate` runs, `inputs` the globs of the files it may read, `limit_steps` the
+/// comptime evaluator's quota for it.
+pub const Generator = struct {
+    pub name: Text,
+    pub module: Text,
+    /// Its globs are `Manifest.generator_inputs[first_input .. first_input + n_inputs]`.
+    pub first_input: usize,
+    pub n_inputs: usize,
+    pub limit_steps: u64,
+}
+
+/// The default quota of a generator (`limit_steps`, D-2267).
+pub const GEN_DEFAULT_STEPS: u64 = 100000000
+
+/// What `charmi.toml` says (D-101); charmi0's fields, objects as ids.
+/// `[targets."TRIPLE"]` overrides (phase 12j item 11).
+pub const TargetSpec = linear struct {
+    pub name: Text,
+    pub c_flags: List(Text),
+    pub link_args: List(Text),
+    pub static: Flag,
+    pub runner: ?Text,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let TargetSpec {
+            name: _,
+            c_flags,
+            link_args,
+            static: _,
+            runner: _,
+        } = self
+        c_flags.deinit()
+        link_args.deinit()
+    }
+}
+
+/// `source` is the file's 8d `SourceFile` (an id of its file table).
+pub const Manifest = linear struct {
+    pub path: Text,
+    pub dir: Text,
+    pub source: u32,
+    pub name: ?Text,
+    pub id: ?Text,
+    pub id_span: ?Span,
+    pub version: ?Text,
+    pub main: Text,
+    pub main_span: ?Span,
+    pub roots: List(Text),
+    pub path_entries: List(Text),
+    pub main_stack: ?u64,
+    pub leak_check: LeakCheck,
+    pub c_malloc: CMalloc,
+    pub static: Flag,
+    pub pie: Flag,
+    pub llvm_libc: ?Text,
+    /// `[cache] remote` (phase 12l, D-2093): the remote build cache's URL;
+    /// only the workspace root's is used.
+    pub cache_remote: ?Text,
+    pub link_args: List(Text),
+    /// `[build] c_sources` (globs), `c_include`, `c_flags` (phase 12h, D-2058):
+    /// C compiled and linked.
+    pub c_sources: List(Text),
+    pub c_include: List(Text),
+    pub c_flags: List(Text),
+    /// `[[build.generate]]` (phase 12h unit 2, D-2266): the generators, in manifest order.
+    pub generators: List(Generator),
+    /// The globs of every generator's `inputs`, one after the other (`Generator.first_input`, `n_inputs`).
+    pub generator_inputs: List(Text),
+    pub dependencies: List(DepSpec),
+    pub dev_dependencies: List(DepSpec),
+    pub unknown_tables: List(Text),
+    pub has_audit_allow: bool,
+    pub audit_allow: List(Text),
+    /// `[profile.*]` (D-2027); only the root package's are used.
+    pub profiles: List(ProfileSpec),
+    /// `[features]` (D-2042), in the file's order.
+    pub mut features: List(FeatureSpec),
+    /// `[options]` (D-2151), in the file's order.
+    pub mut options: List(OptionSpec),
+    /// The workspace root's directory (D-2034) when this package is in a
+    /// workspace (its root or a member it lists); else None.
+    pub workspace: ?Text,
+    /// `[workspace]` is in this manifest (it is a workspace root).
+    pub is_workspace: bool,
+    /// `[workspace] members` / `exclude`: paths or globs relative to `dir`.
+    pub ws_members: List(Text),
+    pub ws_exclude: List(Text),
+    /// The `members` key, for the errors about the members it lists (the TOML tree keeps no spans of array items).
+    pub ws_members_span: ?Span,
+    /// `toolchain = "HEX"` of `[workspace]` or `[package]` (D-2098); only
+    /// the root manifest's is used.
+    pub toolchain: ?Text,
+    /// `fetch-limit = N` of `[workspace]` in MiB (D-2260, D-2420).
+    pub fetch_limit: ?u64,
+    /// `[targets."TRIPLE"]` overrides (phase 12j item 11).
+    pub targets: List(TargetSpec),
+
+    /// The defaults for the manifest at `path` (directory `dir`); `main` is
+    /// the text `main` of the pool.
+    pub fn init(
+        alloc: Allocator,
+        path: Text,
+        dir: Text,
+        source: u32,
+        main: Text,
+        src_root: Text,
+    ) Abort!Manifest {
+        var m = Manifest {
+            path: path,
+            dir: dir,
+            source: source,
+            name: None,
+            id: None,
+            id_span: None,
+            version: None,
+            main: main,
+            main_span: None,
+            roots: List(Text).init(alloc),
+            path_entries: List(Text).init(alloc),
+            main_stack: None,
+            leak_check: LeakCheck.Unset,
+            c_malloc: CMalloc.Unset,
+            static: Flag.Unset,
+            pie: Flag.Unset,
+            llvm_libc: None,
+            cache_remote: None,
+            link_args: List(Text).init(alloc),
+            c_sources: List(Text).init(alloc),
+            c_include: List(Text).init(alloc),
+            c_flags: List(Text).init(alloc),
+            generators: List(Generator).init(alloc),
+            generator_inputs: List(Text).init(alloc),
+            dependencies: List(DepSpec).init(alloc),
+            dev_dependencies: List(DepSpec).init(alloc),
+            unknown_tables: List(Text).init(alloc),
+            has_audit_allow: false,
+            audit_allow: List(Text).init(alloc),
+            profiles: List(ProfileSpec).init(alloc),
+            features: List(FeatureSpec).init(alloc),
+            options: List(OptionSpec).init(alloc),
+            workspace: None,
+            is_workspace: false,
+            ws_members: List(Text).init(alloc),
+            ws_exclude: List(Text).init(alloc),
+            ws_members_span: None,
+            toolchain: None,
+            fetch_limit: None,
+            targets: List(TargetSpec).init(alloc),
+        }
+        match m.roots.push(src_root) {
+            Ok(_) => Ok(m),
+            Err(_) => {
+                m.deinit()
+                Err(Abort.Internal)
+            },
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Manifest {
+            path: _,
+            dir: _,
+            source: _,
+            name: _,
+            id: _,
+            id_span: _,
+            version: _,
+            main: _,
+            main_span: _,
+            roots,
+            path_entries,
+            main_stack: _,
+            leak_check: _,
+            c_malloc: _,
+            static: _,
+            pie: _,
+            llvm_libc: _,
+            cache_remote: _,
+            link_args,
+            c_sources,
+            c_include,
+            c_flags,
+            generators,
+            generator_inputs,
+            dependencies,
+            dev_dependencies,
+            unknown_tables,
+            has_audit_allow: _,
+            audit_allow,
+            profiles,
+            features,
+            options,
+            workspace: _,
+            is_workspace: _,
+            ws_members,
+            ws_exclude,
+            ws_members_span: _,
+            toolchain: _,
+            fetch_limit: _,
+            targets,
+        } = self
+        targets.deinit()
+        features.deinit()
+        options.deinit()
+        ws_members.deinit()
+        ws_exclude.deinit()
+        profiles.deinit()
+        roots.deinit()
+        path_entries.deinit()
+        link_args.deinit()
+        c_sources.deinit()
+        c_include.deinit()
+        c_flags.deinit()
+        generators.deinit()
+        generator_inputs.deinit()
+        dependencies.deinit()
+        dev_dependencies.deinit()
+        unknown_tables.deinit()
+        audit_allow.deinit()
+    }
+}
+
+/// A stack size (D-131): digits, single `_` between two of them, then an
+/// optional suffix `K`/`KiB`, `M`/`MiB`, `G`/`GiB` (any case) or `B`; None
+/// if `text` is not one.  Python lowers the text first, so `K` (U+212A
+/// KELVIN SIGN, which `lower()` maps to `k`) counts as a `k` (D-665).
+/// A value above u64 is `MAX_STACK_SIZE + 1` (too big either way).
+pub fn parse_size(text: []u8) ?u64 {
+    // The lowered text, with the Kelvin sign as `k`.
+    var buf: [64]u8 = [0u8] ** 64
+    var n: usize = 0
+    var i: usize = 0
+    while i < text.len {
+        let c = *(text.get(i) ?? return None)
+        if c == 226 and
+            i +% 2 < text.len and
+            *(text.get(i +% 1) ?? return None) == 132 and
+            *(text.get(i +% 2) ?? return None) == 170 {
+            if n >= 64 { return too_long(text) }
+            buf[n] = 107
+            n +%= 1
+            i +%= 3
+            continue
+        }
+        if n >= 64 { return too_long(text) }
+        buf[n] = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+        n +%= 1
+        i +%= 1
+    }
+    let all: []u8 = &buf
+    var lower = all.slice(0, n) ?? return None
+    var mult: u64 = 1
+    let sufs: [_][]u8 = ["kib", "mib", "gib", "k", "m", "g", "b"]
+    let facts: [_]u64 = [1024, 1048576, 1073741824, 1024, 1048576, 1073741824, 1]
+    for k in 0usize..7 {
+        let suf = sufs[k]
+        if mem.ends_with(lower, suf) {
+            lower = lower.slice(0, lower.len -% suf.len) ?? return None
+            mult = facts[k]
+            break
+        }
+    }
+    if lower.len == 0 { return None }
+    var value: u64 = 0
+    var big = false
+    var prev: u8 = 0
+    for c in lower {
+        if c == b'_' {
+            if prev == 0 or prev == 95 { return None }
+        } else if c < b'0' or c > b'9' {
+            return None
+        } else {
+            match value.checked_mul(10) {
+                Some(v) => match v.checked_add((c -% 48) as u64) {
+                    Some(w) => { value = w },
+                    None => { big = true },
+                },
+                None => { big = true },
+            }
+        }
+        prev = c
+    }
+    if prev == 95 { return None }
+    if big { return Some(MAX_STACK_SIZE +% 1) }
+    match value.checked_mul(mult) {
+        Some(v) => Some(v),
+        None => Some(MAX_STACK_SIZE +% 1),
+    }
+}
+
+// A text longer than the buffer: only a valid size if it is digits and
+// `_` with a suffix, which is far above MAX_STACK_SIZE anyway; checked
+// without the buffer.
+fn too_long(text: []u8) ?u64 {
+    var prev: u8 = 0
+    var digits = 0
+    for c in text {
+        if c == b'_' {
+            if prev == 0 or prev == 95 { return None }
+        } else if c >= b'0' and c <= b'9' {
+            digits +%= 1
+        } else {
+            return None
+        }
+        prev = c
+    }
+    if prev == 95 or digits == 0 { return None }
+    Some(MAX_STACK_SIZE +% 1)
+}
+
+/// The line number in a TOML error message (`... (at line 3, column
+/// 8)`), else 1.
+pub fn toml_error_line(message: []u8) u64 {
+    let pat = "at line "
+    let pos = mem.index_of_slice(message, pat) ?? return 1
+    var j = pos +% pat.len
+    var v: u64 = 0
+    var any = false
+    while j < message.len {
+        let c = *(message.get(j) ?? break)
+        if c < b'0' or c > b'9' { break }
+        v = v *% 10 +% ((c -% 48) as u64)
+        any = true
+        j +%= 1
+    }
+    if not any { return 1 }
+    v
+}
+
+/// Why `text` is no `allow_unsafe` entry ("" when it is one).
+pub fn audit_pattern_problem(text: []u8) []u8 {
+    var body = text
+    if mem.ends_with(body, ".*") { body = body.slice(0, body.len -% 2) ?? "" }
+    if not is_module_path(body) {
+        return "which is not a module path (identifiers separated by `.`, optionally ending in `.*`)"
+    }
+    ""
+}
+
+const REF_CHARS: []u8 = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/+@#=-"
+
+fn contains(s: []u8, part: []u8) bool { mem.index_of_slice(s, part).is_some() }
+
+/// Why `text` cannot be a git tag or branch name, appended to `out`;
+/// false when it can be.
+pub fn ref_name_problem(text: []u8, out: &mut List(u8)) Abort!bool {
+    if text.len == 0 {
+        put(out, "is empty")?
+        return Ok(true)
+    }
+    for i in 0..text.len {
+        let c = *(text.get(i) ?? break)
+        if mem.index_of(REF_CHARS, c).is_none() {
+            // The whole code point (Python iterates characters).
+            put(out, "contains `")?
+            put(out, text.slice(i, i +% utf8_len(c)) ?? text.slice(i, text.len) ?? "")?
+            put(out, "`")?
+            return Ok(true)
+        }
+    }
+    let first = *(text.get(0) ?? return Ok(false))
+    let last = *(text.get(text.len -% 1) ?? return Ok(false))
+    if first == 45 or first == 47 or last == 47 or first == 46 {
+        put(out, "starts or ends in `-`, `.` or `/`")?
+        return Ok(true)
+    }
+    if contains(text, "..") or contains(text, "//") or mem.ends_with(text, ".lock") {
+        put(out, "is not a valid ref name")?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// The length of the UTF-8 sequence starting with byte `c`.
+fn utf8_len(c: u8) usize {
+    if c < 128 { return 1 }
+    if c >= 240 { return 4 }
+    if c >= 224 { return 3 }
+    if c >= 192 { return 2 }
+    1
+}
+
+/// Why `text` cannot be a git URL ("" when it can be; D-424).
+pub fn url_problem(text: []u8) []u8 {
+    if text.len == 0 { return "is empty" }
+    if text.get(0) is Some(c) and *c == b'-' { return "starts with `-`" }
+    var cut: usize = 0
+    var found = false
+    while cut +% 1 < text.len {
+        if (text.slice(cut, cut +% 2) ?? "") == "::" {
+            found = true
+            break
+        }
+        cut +%= 1
+    }
+    if found and cut > 0 {
+        var helper = true
+        for c in text.slice(0, cut) ?? "" {
+            let ok = (c >= b'a' and c <= b'z') or
+                (c >= b'A' and c <= b'Z') or
+                (c >= b'0' and c <= b'9') or
+                c == b'+' or
+                c == b'-' or
+                c == b'.'
+            if not ok { helper = false }
+        }
+        if helper { return "uses a helper transport (`ext::...`)" }
+    } else if found {
+        return "uses a helper transport (`::`)"
+    }
+    for c in text {
+        if c <= b' ' or c == 127 { return "contains a blank or control character" }
+    }
+    // Python's `ord(c) <= 32` on code points: U+0080..U+009F are > 32, as
+    // their UTF-8 bytes (0xC2 0x80..) are.
+    ""
+}
+
+pub fn is_hex(text: []u8) bool {
+    if text.len == 0 { return false }
+    for c in text {
+        let ok = (c >= b'0' and c <= b'9') or (c >= b'a' and c <= b'f') or (c >= b'A' and c <= b'F')
+        if not ok { return false }
+    }
+    true
+}
+
+/// A version: up to three components (`parse_version`).
+pub const Version = struct {
+    pub parts: [3]u64,
+    pub n: u32,
+}
+
+// Python's `str.strip()` for ASCII whitespace.
+fn strip(s: []u8) []u8 {
+    var lo: usize = 0
+    var hi = s.len
+    while lo < hi and is_space(s, lo) { lo +%= 1 }
+    while hi > lo and is_space(s, hi -% 1) { hi -%= 1 }
+    s.slice(lo, hi) ?? ""
+}
+
+fn is_space(s: []u8, i: usize) bool {
+    let c = *(s.get(i) ?? return false)
+    c == b' ' or (c >= 9 and c <= 13) or (c >= 28 and c <= 31)
+}
+
+/// `"1.2.3"` -> [1, 2, 3] (one to three numeric components of at most 9
+/// digits; a `-pre` or `+build` suffix is dropped), else None.
+pub fn parse_version(text: []u8) ?Version {
+    let t0 = strip(text)
+    var cut = t0.len
+    var i: usize = 0
+    for c in t0 {
+        if c == b'-' or c == b'+' {
+            cut = i
+            break
+        }
+        i +%= 1
+    }
+    let t = t0.slice(0, cut) ?? return None
+    if t.len == 0 { return None }
+    var v = Version { parts: [0u64] ** 3, n: 0 }
+    for part in str.split(t, b'.') {
+        if part.len == 0 or part.len > 9 { return None }
+        var x: u64 = 0
+        for c in part {
+            if c < b'0' or c > b'9' { return None }
+            x = x *% 10 +% ((c -% 48) as u64)
+        }
+        if v.n >= 3 { return None }
+        v.parts[v.n as usize] = x
+        v.n +%= 1
+    }
+    Some(v)
+}
+
+/// A caret requirement `"1.2"` / `"^1.2.3"` as its components.
+pub fn parse_requirement(text: []u8) ?Version {
+    var t = strip(text)
+    if mem.starts_with(t, "^") { t = t.slice(1, t.len) ?? "" }
+    parse_version(t)
+}
+
+/// Caret semantics: at least `req`, below the next bump of its first
+/// non-zero component.
+pub fn version_matches(req: Version, version: Version) bool {
+    let r = req.parts
+    let v = version.parts
+    if less3(v, r) { return false }
+    var pivot: u32 = if req.n > 0 { req.n -% 1 } else { 0 }
+    var i: u32 = 0
+    while i < req.n and i < 3 {
+        if r[i as usize] != 0 {
+            pivot = i
+            break
+        }
+        i +%= 1
+    }
+    var upper: [3]u64 = [0u64] ** 3
+    for k in 0u32..3 {
+        if k < pivot {
+            upper[k as usize] = r[k as usize]
+        } else if k == pivot {
+            upper[k as usize] = r[k as usize] +% 1
+        }
+    }
+    less3(v, upper)
+}
+
+fn less3(a: [3]u64, b: [3]u64) bool {
+    for i in 0usize..3 {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    false
+}
+
+// -- source roots and the search path -----------------------------------------
+
+/// What a package of the build is (`PackageInfo.kind`).
+pub const PackageKind = enum { Root, Dep, Std }
+
+/// One direct dependency mount visible from an importing package:
+/// `pkg` mounted under local manifest key `prefix` (dev-only when `dev` is true).
+pub const DepMount = struct {
+    pub pkg: u32,
+    pub prefix: Text,
+    pub dev: bool,
+}
+
+/// A package of the build (D-424): `deps` / `dev_deps` are indices of
+/// `SearchPath.packages`; `manifest` one of `SearchPath.manifests`; `spec`
+/// the entry that first required it.  The `charmi.lock` fields (`source`,
+/// `url`, `commit`, `hash`, `subdir`, `checkout`) are 8x's (deps.py).
+pub const PackageInfo = linear struct {
+    pub name: Text,
+    /// Reverse-DNS package identity (derived from git repository URL, or `[package] id` for non-git).
+    pub mut id: Text,
+    /// Optional `[package] id` declared in this package's `charmi.toml`.
+    pub mut declared_id: Text,
+    /// Additional local dependency keys (`web`, ...) that resolve to this package in this build.
+    pub mut aliases: List(Text),
+    pub dir: Text,
+    pub real: Text,
+    pub mut manifest: ?u32,
+    pub kind: PackageKind,
+    pub version: Text,
+    pub mut deps: List(u32),
+    pub mut dev_deps: List(u32),
+    pub mut dep_mounts: List(DepMount),
+    pub dev_only: bool,
+    pub spec: ?DepSpec,
+    pub mut chain: List(Text),
+    pub source: Text,
+    pub url: Text,
+    pub commit: Text,
+    pub hash: Text,
+    pub subdir: Text,
+    pub checkout: Text,
+    pub mut roots: List(Text),
+    /// The features this compile turns on (`features.resolve`, D-2044),
+    /// sorted and `,`-joined; EMPTY: none.
+    pub mut features_on: Text,
+    /// The features its manifest declares, `,`-joined (for diagnostics).
+    pub mut features_declared: Text,
+    /// An optional dependency no feature turns on in this compile (D-2047):
+    /// its code may be named only under an untaken `comptime if`.
+    pub mut off: bool,
+    /// The feature of the requirer that turns it on; EMPTY: none does.
+    pub mut off_feature: Text,
+    /// The `[options]` values this compile reads (`options.resolve`, D-2151):
+    /// `name=K:value` lines, `K` one of `b`, `i`, `s`; EMPTY: none declared.
+    pub mut options_on: Text,
+
+    pub fn init(
+        alloc: Allocator,
+        name: Text,
+        dir: Text,
+        real: Text,
+        manifest: ?u32,
+        kind: PackageKind,
+    ) PackageInfo {
+        PackageInfo {
+            name: name,
+            id: diagnostics.EMPTY,
+            declared_id: diagnostics.EMPTY,
+            aliases: List(Text).init(alloc),
+            dir: dir,
+            real: real,
+            manifest: manifest,
+            kind: kind,
+            version: diagnostics.EMPTY,
+            deps: List(u32).init(alloc),
+            dev_deps: List(u32).init(alloc),
+            dep_mounts: List(DepMount).init(alloc),
+            dev_only: false,
+            spec: None,
+            chain: List(Text).init(alloc),
+            source: diagnostics.EMPTY,
+            url: diagnostics.EMPTY,
+            commit: diagnostics.EMPTY,
+            hash: diagnostics.EMPTY,
+            subdir: diagnostics.EMPTY,
+            checkout: diagnostics.EMPTY,
+            roots: List(Text).init(alloc),
+            features_on: diagnostics.EMPTY,
+            features_declared: diagnostics.EMPTY,
+            off: false,
+            off_feature: diagnostics.EMPTY,
+            options_on: diagnostics.EMPTY,
+        }
+    }
+
+    /// `deps`, to change (8x's deps.py).
+
+    /// `dev_deps`, to change.
+
+    /// `roots`, to change.
+
+    /// `chain`, to change.
+
+    /// Sets `dev_only`.
+    pub fn set_dev_only(self: &mut Self, b: bool) void { self.dev_only = b }
+
+    /// Sets what deps.py's `make_package` fills in: the version, the entry
+    /// that required it and the lock fields.
+    pub fn set_dep_fields(
+        self: &mut Self,
+        version: Text,
+        spec: DepSpec,
+        source: Text,
+        url: Text,
+        commit: Text,
+        hash: Text,
+        subdir: Text,
+        checkout: Text,
+    ) void {
+        self.version = version
+        self.spec = Some(spec)
+        self.source = source
+        self.url = url
+        self.commit = commit
+        self.hash = hash
+        self.subdir = subdir
+        self.checkout = checkout
+    }
+
+    pub fn deinit(self: Self) void {
+        let PackageInfo {
+            name: _,
+            id: _,
+            declared_id: _,
+            aliases,
+            dir: _,
+            real: _,
+            manifest: _,
+            kind: _,
+            version: _,
+            deps,
+            dev_deps,
+            dep_mounts,
+            dev_only: _,
+            spec: _,
+            chain,
+            source: _,
+            url: _,
+            commit: _,
+            hash: _,
+            subdir: _,
+            checkout: _,
+            roots,
+            features_on: _,
+            features_declared: _,
+            off: _,
+            off_feature: _,
+            options_on: _,
+        } = self
+        aliases.deinit()
+        deps.deinit()
+        dev_deps.deinit()
+        dep_mounts.deinit()
+        chain.deinit()
+        roots.deinit()
+    }
+}
+
+/// `util` / `http 1.2.0`, for messages.
+pub fn package_label(pool: &Pool, p: &PackageInfo, out: &mut List(u8)) Abort!void {
+    put(out, pool.get(p.name))?
+    if p.version.len > 0 {
+        put(out, " ")?
+        put(out, pool.get(p.version))?
+    }
+    Ok()
+}
+
+/// What a source root is (`SourceRoot.kind`).
+pub const RootKind = enum { Package, File, Path, Cli, Dep, Std, Tests }
+
+/// `kind`'s name as charmi0 spells it (`"package"`, ...).
+pub fn root_kind_name(kind: RootKind) []u8 {
+    match kind {
+        RootKind.Package => "package",
+        RootKind.File => "file",
+        RootKind.Path => "path",
+        RootKind.Cli => "cli",
+        RootKind.Dep => "dep",
+        RootKind.Std => "std",
+        RootKind.Tests => "tests",
+    }
+}
+
+fn is_kind(a: RootKind, b: RootKind) bool { root_kind_name(a).ptr == root_kind_name(b).ptr }
+
+/// One directory of the search path: `dir` as printed, `real` its real
+/// path, `prefix` the one segment its modules start with (empty: none),
+/// `package` an index of `SearchPath.packages` (None: built by hand).
+pub const SourceRoot = struct {
+    pub dir: Text,
+    pub real: Text,
+    pub prefix: Text,
+    pub kind: RootKind,
+    pub pkg: ?u32,
+}
+
+/// The source roots imports search, in order (spec 7.6).  `manifest` is
+/// the package's `charmi.toml` (an index of `manifests`); `root_pkg` /
+/// `std_pkg` indices of `packages`, whose dependencies follow them in
+/// graph order (`deps` is the list charmi0 calls `packages`).
+/// charmi0's `views` memo is not kept: a view is a short walk over the
+/// roots, recomputed (D-666).
+pub const SearchPath = linear struct {
+    pub manifest: ?u32,
+    pub stdlib: Text,
+    pub mut roots: List(SourceRoot),
+    pub root_pkg: u32,
+    pub std_pkg: u32,
+    pub packages: List(PackageInfo),
+    pub mut deps: List(u32),
+    pub mut failed_packages: List(Text),
+    pub manifests: List(Manifest),
+
+    pub fn deinit(self: Self) void {
+        let SearchPath {
+            manifest: _,
+            stdlib: _,
+            roots,
+            root_pkg: _,
+            std_pkg: _,
+            packages,
+            deps,
+            failed_packages,
+            manifests,
+        } = self
+        roots.deinit()
+        packages.drain_each(drop_package).free_empty()
+        deps.deinit()
+        failed_packages.deinit()
+        manifests.drain_each(drop_manifest).free_empty()
+    }
+
+    /// The package `i` (its record).
+    pub fn pkg_info(self: &Self, i: u32) ?&PackageInfo { self.packages.get(i as usize) }
+
+    /// The package `i`, to change (8x's deps.py: the resolver fills it).
+    pub fn pkg_mut(self: &mut Self, i: u32) ?&mut PackageInfo { self.packages.get_mut(i as usize) }
+
+    /// The dependency packages in graph order, to change (deps.Graph.install).
+
+    /// The names whose dependency entries failed, to change.
+
+    /// The source roots, to change (deps.Graph.install appends the
+    /// dependencies' roots).
+
+    /// The package's manifest, if any.
+    pub fn the_manifest(self: &Self) ?&Manifest {
+        let i = self.manifest ?? return None
+        self.manifests.get(i as usize)
+    }
+
+    /// The package's own roots (kind `package` or `file`), as indices of
+    /// `roots`.
+    pub fn own_roots(self: &Self, out: &mut List(u32)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            if is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File) {
+                out.push(i)?
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// The roots a module of package `pkg` imports from, each with the
+    /// prefix an import spells for it (D-424); None and std see the root
+    /// package's view.
+    pub fn view_for(self: &Self, pkg: ?u32, tests: bool, out: &mut List(ViewEntry)) Abort!void {
+        var p = pkg ?? self.root_pkg
+        var t = tests
+        match self.pkg_info(p) {
+            Some(info) => match info.kind {
+                PackageKind.Std => {
+                    p = self.root_pkg
+                    t = false
+                },
+                _ => {},
+            },
+            None => {
+                p = self.root_pkg
+                t = false
+            },
+        }
+        let info = self.pkg_info(p)?
+        let is_root = match info.kind {
+            PackageKind.Root => true,
+            _ => false,
+        }
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            let own = match r.pkg {
+                Some(q) => q == p,
+                None => false,
+            }
+            if is_kind(r.kind, RootKind.Std) or r.pkg.is_none() or own {
+                let prefix = if own and not is_kind(r.kind, RootKind.Std) {
+                    diagnostics.EMPTY
+                } else {
+                    r.prefix
+                }
+                out.push(ViewEntry { root: i, prefix: prefix })?
+            } else {
+                let q = r.pkg ?? 0
+                var visible = false
+                if info.dep_mounts.len() > 0 {
+                    for dm in info.dep_mounts.as_slice() {
+                        if dm.pkg == q and (not dm.dev or (is_root and t)) {
+                            out.push(ViewEntry { root: i, prefix: dm.prefix })?
+                            visible = true
+                        }
+                    }
+                } else {
+                    visible = mem.index_of(info.deps.as_slice(), q).is_some()
+                    if not visible and is_root and t {
+                        visible = mem.index_of(info.dev_deps.as_slice(), q).is_some()
+                    }
+                    if visible { out.push(ViewEntry { root: i, prefix: r.prefix })? }
+                }
+                if visible {
+                    if self.pkg_info(q) is Some(qi) and qi.id.len != 0 {
+                        out.push(ViewEntry { root: i, prefix: qi.id })?
+                    }
+                }
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// Every root under its global prefix (plus any aliases and reverse-DNS id).
+    pub fn global_view(self: &Self, out: &mut List(ViewEntry)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            out.push(ViewEntry { root: i, prefix: r.prefix })?
+            if r.pkg is Some(q) and self.pkg_info(q) is Some(qi) {
+                for al in qi.aliases.as_slice() {
+                    out.push(ViewEntry { root: i, prefix: al })?
+                }
+                if qi.id.len != 0 {
+                    out.push(ViewEntry { root: i, prefix: qi.id })?
+                }
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// The roots, for messages: `` `src`, `vendor` and `std` `` (`view`:
+    /// those of a view; None: all).
+    pub fn describe(
+        self: &Self,
+        pool: &Pool,
+        view: ?&List(ViewEntry),
+        out: &mut List(u8),
+    ) Abort!void {
+        var idx = List(u32).init(pool.alloc)
+        let r = describe_into(self, pool, view, out, &mut idx)
+        idx.deinit()
+        r
+    }
+}
+
+fn describe_into(
+    sp: &SearchPath,
+    pool: &Pool,
+    view: ?&List(ViewEntry),
+    out: &mut List(u8),
+    idx: &mut List(u32),
+) Abort!void {
+    match view {
+        Some(v) => {
+            for e in v.as_slice() {
+                if mem.index_of(idx.as_slice(), e.root).is_none() { idx.push(e.root)? }
+            }
+        },
+        None => {
+            var i: u32 = 0
+            for _ in sp.roots.as_slice() {
+                idx.push(i)?
+                i +%= 1
+            }
+        },
+    }
+    let n = idx.len()
+    if n == 0 { return put(out, "(no source roots)") }
+    var k: usize = 0
+    for ri in idx.as_slice() {
+        if k > 0 { put(out, if k +% 1 == n { " and " } else { ", " })? }
+        if sp.roots.get(ri as usize) is Some(r) {
+            describe_root(sp, pool, r, out)?
+        }
+        k +%= 1
+    }
+    Ok()
+}
+
+/// An entry of a package view: a root (index of `SearchPath.roots`) and
+/// the prefix an import spells for it.
+pub const ViewEntry = struct {
+    pub root: u32,
+    pub prefix: Text,
+}
+
+fn drop_package(p: PackageInfo) void { p.deinit() }
+fn drop_manifest(m: Manifest) void { m.deinit() }
+
+/// `` `dir` ``, with the standard library or a dependency named.
+pub fn describe_root(sp: &SearchPath, pool: &Pool, r: &SourceRoot, out: &mut List(u8)) Abort!void {
+    put(out, "`")?
+    put(out, pool.get(r.dir))?
+    if is_kind(r.kind, RootKind.Std) { return put(out, "` (standard library, `std.*`)") }
+    if is_kind(r.kind, RootKind.Dep) and r.pkg is Some(p) and sp.pkg_info(p) is Some(info) {
+        put(out, "` (package `")?
+        put(out, pool.get(info.name))?
+        return put(out, "`)")
+    }
+    put(out, "`")
+}
+
+/// The segments of `segs` after `prefix` (a run start), or None if `segs`
+/// does not start with it.  `segs` are texts of the pool.
+pub fn rest_in(pool: &Pool, segs: []Text, prefix: Text) ?usize {
+    if prefix.len == 0 { return Some(0) }
+    var si: usize = 0
+    for part in str.split(pool.get(prefix), b'.') {
+        let s = segs.get(si) ?? return None
+        if pool.get(*s) != part { return None }
+        si +%= 1
+    }
+    Some(si)
+}
+
+/// A new search path over `stdlib` with the root and std packages and no
+/// roots (`SearchPath.__init__`).
+pub fn new_search_path(
+    alloc: Allocator,
+    pool: &mut Pool,
+    stdlib: Text,
+    std_real: Text,
+) Abort!SearchPath {
+    var sp = SearchPath {
+        manifest: None,
+        stdlib: stdlib,
+        roots: List(SourceRoot).init(alloc),
+        root_pkg: 0,
+        std_pkg: 1,
+        packages: List(PackageInfo).init(alloc),
+        deps: List(u32).init(alloc),
+        failed_packages: List(Text).init(alloc),
+        manifests: List(Manifest).init(alloc),
+    }
+    let std_name = match pool.text("std") {
+        Ok(t) => t,
+        Err(e) => {
+            sp.deinit()
+            return Err(e)
+        },
+    }
+    if push_package(
+        &mut sp,
+        PackageInfo.init(
+            alloc,
+            diagnostics.EMPTY,
+            diagnostics.EMPTY,
+            diagnostics.EMPTY,
+            None,
+            PackageKind.Root,
+        ),
+    ) is Err(e) {
+        sp.deinit()
+        return Err(e)
+    }
+    match push_package(
+        &mut sp,
+        PackageInfo.init(alloc, std_name, stdlib, std_real, None, PackageKind.Std),
+    ) {
+        Ok(_) => Ok(sp),
+        Err(e) => {
+            sp.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// Appends package `p`; its index.
+pub fn push_package(sp: &mut SearchPath, p: PackageInfo) Abort!u32 {
+    let i = sp.packages.len().truncate(u32)
+    match sp.packages.try_push(p) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Appends manifest `m`; its index.
+pub fn push_manifest(sp: &mut SearchPath, m: Manifest) Abort!u32 {
+    let i = sp.manifests.len().truncate(u32)
+    match sp.manifests.try_push(m) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Removes the input file's directory (`charmc test` of std).
+pub fn drop_file_root(sp: &mut SearchPath) void {
+    var i: usize = 0
+    while i < sp.roots.len() {
+        let file = match sp.roots.get(i) {
+            Some(r) => is_kind(r.kind, RootKind.File),
+            None => false,
+        }
+        if file {
+            let _ = sp.roots.remove(i)
+        } else {
+            i +%= 1
+        }
+    }
+}
+
+// -- module lookup over the search path (SearchPath's methods) ----------------
+
+/// Whether module file `<root_dir>/a/b.charmi` (`rest` = [a, b]) is spelled
+/// with exactly this case (D-514).
+pub fn exact_module_path(env: &Env, ds: &mut Diagnostics, root_dir: []u8, rest: []Text) Abort!bool {
+    let n = rest.len
+    if n == 0 { return inputs.exact_case(env, ds, root_dir, rest) }
+    defer var parts = List(Text).init(ds.alloc())
+    parts.extend_from_slice(rest.slice(0, n -% 1) ?? rest)?
+    let last = *rest.get(n -% 1)?
+    let mk = ds.mark()
+    ds.push_text(last)?
+    ds.push(SOURCE_EXT)?
+    parts.push(ds.since(mk))?
+    inputs.exact_case(env, ds, root_dir, &parts)
+}
+
+// `os.path.join(dir, *rest)` (+ `.charmi` when `ext`) into `out` (cleared).
+fn rest_path(pool: &Pool, dir: []u8, rest: []Text, ext: bool, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, dir)?
+    for t in rest {
+        if not inputs.path_join(out, pool.get(t)) { return Err(Abort.Internal) }
+    }
+    if ext { put(out, SOURCE_EXT)? }
+    Ok()
+}
+
+/// A module file found on the search path: the root (an index of
+/// `SearchPath.roots`), the file, and where in the imported segments the
+/// part below the root starts (the global segments are the root's prefix
+/// and `segs[rest..]`).
+pub const ModuleEntry = struct {
+    pub root: u32,
+    pub path: Text,
+    pub rest: usize,
+}
+
+// `view`, or the global view when None, into `out`.
+fn view_or_global(sp: &SearchPath, view: ?&List(ViewEntry), out: &mut List(ViewEntry)) Abort!void {
+    match view {
+        Some(v) => Ok(out.extend_from_slice(&v)?),
+        None => sp.global_view(out),
+    }
+}
+
+/// Every root where module `segs` (as imported from `view`; None: the
+/// global paths) exists, in search order: `<root>/a/b.charmi` for `a.b`.
+pub fn module_entries(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        if rest.len == 0 { continue }
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, true, &mut b)?
+        if inputs.isfile(env, ds, &b) and exact_module_path(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(ModuleEntry { root: e.root, path: t, rest: k })?
+        }
+    }
+    Ok()
+}
+
+/// Every (root, file) where module `segs` exists, in search order (the
+/// entries of `module_entries`; a caller ignores `rest`).
+pub fn module_files(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    module_entries(env, ds, sp, segs, view, out)
+}
+
+/// Paths `<root>/a/b.charmi` that exist but are not regular files (a
+/// directory named `b.charmi`), for N009's message.
+pub fn odd_module_paths(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(Text),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        if rest.len == 0 { continue }
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, true, &mut b)?
+        let p = b.as_slice()
+        if inputs.exists(env, ds, p) and
+            not inputs.isfile(env, ds, p) and
+            exact_module_path(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(t)?
+        }
+    }
+    Ok()
+}
+
+/// Every (root, directory) of package `segs`, in search order (`std`
+/// alone is the standard library root itself).
+pub fn package_dirs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, false, &mut b)?
+        if inputs.isdir(env, ds, &b) and inputs.exact_case(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(ModuleEntry { root: e.root, path: t, rest: k })?
+        }
+    }
+    Ok()
+}
+
+/// The `-Wl,` flags a dependency's `[build] link_args` may pass (T19, D-3001):
+/// how its libraries are searched and bound, never what the linker writes or
+/// how the output is protected.
+const DEP_LINKER_FLAGS: [_][]u8 = [
+    "--as-needed",
+    "--no-as-needed",
+    "--start-group",
+    "--end-group",
+    "--push-state",
+    "--pop-state",
+    "-Bstatic",
+    "-Bdynamic",
+    "-z,now",
+    "-z,relro",
+    "-z,noexecstack",
+]
+
+/// Whether a dependency's `[build] link_args` entry `a` is allowed (D-3001):
+/// `-lNAME`, `-LDIR`, `-Wl,-rpath,DIR` and the `-Wl,` flags of
+/// `DEP_LINKER_FLAGS`.  Everything else (`-Wl,-Map=FILE` writes a file outside
+/// the project, `-Wl,-z,execstack` makes the stack executable, `-o`,
+/// `-Wl,--wrap`, `@FILE`, `-T`, ...) belongs to the root package's own
+/// `link_args` or `--link-arg`.
+pub fn dependency_link_arg_allowed(a: []u8) bool {
+    if a.len > 2 and (mem.starts_with(a, "-l") or mem.starts_with(a, "-L")) { return true }
+    if not mem.starts_with(a, "-Wl,") { return false }
+    let flag = a.slice(4, a.len) ?? return false
+    if mem.starts_with(flag, "-rpath,") and flag.len > 7 {
+        // one `,` only: `-Wl,-rpath,/x,-Map=F` would smuggle a second option
+        var commas: u32 = 0
+        for b in flag { if b == b',' { commas +%= 1 } }
+        return commas == 1
+    }
+    for ok in &DEP_LINKER_FLAGS {
+        if mem.eql(flag, ok) { return true }
+    }
+    false
+}
+
+test "dependency_link_arg_allowed" {
+    testing.expect(dependency_link_arg_allowed("-lz"))?
+    testing.expect(dependency_link_arg_allowed("-L/opt/z/lib"))?
+    testing.expect(dependency_link_arg_allowed("-Wl,--as-needed"))?
+    testing.expect(dependency_link_arg_allowed("-Wl,-rpath,/opt/z/lib"))?
+    testing.expect(not dependency_link_arg_allowed("-l"))?
+    testing.expect(not dependency_link_arg_allowed("-Wl,-Map=/tmp/x.map"))?
+    testing.expect(not dependency_link_arg_allowed("-Wl,-z,execstack"))?
+    testing.expect(not dependency_link_arg_allowed("-Wl,-rpath,"))?
+    testing.expect(not dependency_link_arg_allowed("-Wl,-rpath,/x,-Map=/tmp/y"))?
+    testing.expect(not dependency_link_arg_allowed("-Wl,-rpath,/x,-z,execstack"))?
+    testing.expect(not dependency_link_arg_allowed("-o"))?
+    testing.expect(not dependency_link_arg_allowed("@/etc/passwd"))?
+    testing.expect(not dependency_link_arg_allowed("-T/tmp/x.ld"))?
+    Ok()
+}
+
+/// The `[build] link_args` of the dependencies in graph order (a
+/// self-contained `-L` / `-l` / `-Wl,` flag once; D-337, D-424).
+pub fn dependency_link_args(ds: &Diagnostics, sp: &SearchPath, out: &mut List(Text)) Abort!void {
+    for pi in sp.deps.as_slice() {
+        let pkg = sp.pkg_info(pi) ?? continue
+        let mi = pkg.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        for a in m.link_args.as_slice() {
+            let s = ds.get_text(a)
+            let flag = mem.starts_with(s, "-L") or
+                mem.starts_with(s, "-l") or
+                mem.starts_with(s, "-Wl,")
+            if flag {
+                var seen = false
+                for o in out.as_slice() {
+                    if ds.text_eq(o, a) { seen = true }
+                }
+                if seen { continue }
+            }
+            out.push(a)?
+        }
+    }
+    Ok()
+}
+
+/// The dependency whose directory holds the file `path` (as printed; the
+/// innermost one), or None.
+pub fn package_of_file(ds: &Diagnostics, sp: &SearchPath, path: []u8) Abort!?u32 {
+    defer var norm = List(u8).init(ds.alloc())
+    normpath(path, &mut norm)?
+    defer var d = List(u8).init(ds.alloc())
+    var best: ?u32 = None
+    var best_len: usize = 0
+    for pi in sp.deps.as_slice() {
+        let p = sp.pkg_info(pi) ?? continue
+        let dir = ds.get_text(p.dir)
+        normpath(if dir.len > 0 { dir } else { "." }, &mut d)?
+        put(&mut d, "/")?
+        if mem.starts_with(norm.as_slice(), d.as_slice()) {
+            let dl = d.len() -% 1
+            if best.is_none() or best_len < dl {
+                best = Some(pi)
+                best_len = dl
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// The package of the build named `segs[0]` that the view of `pkg` does
+/// not see (a transitive dependency, or a dev-dependency outside
+/// `tests/`), for N009's help; None if there is none.
+pub fn hidden_package(
+    ds: &Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    pkg: ?u32,
+    tests: bool,
+) Abort!?u32 {
+    let first = *(segs.get(0) ?? return Ok(None))
+    defer var view = List(ViewEntry).init(ds.alloc())
+    sp.view_for(pkg, tests, &mut view)?
+    var out: ?u32 = None
+    for pi in sp.deps.as_slice() {
+        let p = sp.pkg_info(pi) ?? continue
+        let id_match = p.id.len != 0 and rest_in(&ds.pool, segs, p.id).is_some()
+        if not ds.text_eq(p.name, first) and not id_match { continue }
+        var seen = false
+        for e in view.as_slice() {
+            if sp.roots.get(e.root as usize) is Some(r) and (r.pkg ?? NONE_ID) == pi { seen = true }
+        }
+        if not seen { out = Some(pi) }
+        break
+    }
+    Ok(out)
+}
+
+// The `/`-separated parts of `rel` all identifiers.
+fn all_identifiers(rel: []u8) bool {
+    var start: usize = 0
+    var j: usize = 0
+    for c in rel {
+        if c == b'/' {
+            if not is_identifier(rel.slice(start, j) ?? "") { return false }
+            start = j +% 1
+        }
+        j +%= 1
+    }
+    is_identifier(rel.slice(start, rel.len) ?? "")
+}
+
+// The root's prefix (if any, split on `.`) and the `/`-separated parts of `rel`, as texts.
+fn push_parts(ds: &mut Diagnostics, prefix: Text, rel: []u8, out: &mut List(Text)) Abort!void {
+    out.clear()
+    if prefix.len > 0 {
+        defer var pb = List(u8).init(ds.alloc())
+        put(&mut pb, ds.get_text(prefix))?
+        for seg in str.split(&pb, b'.') {
+            if seg.len > 0 { out.push(ds.text(seg)?)? }
+        }
+    }
+    if rel.len == 0 { return Ok() }
+    for part in str.split(rel, b'/') { out.push(ds.text(part)?)? }
+    Ok()
+}
+
+// `real` is `base` or below it: the part below ("" for `base`), else None.
+fn below(real: []u8, base: []u8, or_equal: bool) ?[]u8 {
+    if or_equal and real == base { return Some("") }
+    if real.len > base.len and mem.starts_with(real, base) and byte(real, base.len) == '/' {
+        return real.slice(base.len +% 1, real.len)
+    }
+    None
+}
+
+/// The first root containing the file `path` and its module path there
+/// (`src/net/http/client.charmi` -> `net.http.client`) in `out`, or None
+/// if it is under no root (or not named like a module).
+pub fn locate(ds: &mut Diagnostics, sp: &SearchPath, path: []u8, out: &mut List(Text)) Abort!?u32 {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if path.len == 0 { "." } else { path }, &mut real) {
+        put(&mut real, path)?
+    }
+    defer var base = List(u8).init(ds.alloc())
+    var res: ?u32 = None
+    // A file of the standard library is its `std.*` module even when another
+    // root contains it too (a source root at `std/str` when a std file is
+    // given by path): the std root is tried first (D-1961).
+    var pass: u32 = 0
+    while pass < 2 and res.is_none() and mem.ends_with(real.as_slice(), SOURCE_EXT) {
+        let std_pass = pass == 0
+        pass +%= 1
+        var i: u32 = 0
+        for root in sp.roots.as_slice() {
+            let ri = i
+            i +%= 1
+            let is_std = root.kind is RootKind.Std
+            if is_std != std_pass { continue }
+            base.clear()
+            put(&mut base, ds.get_text(root.real))?
+            let rs = real.as_slice()
+            let rel0 = below(rs, &base, false) ?? continue
+            let rel = rel0.slice(0, rel0.len -% SOURCE_EXT.len) ?? continue
+            if not all_identifiers(rel) { continue }
+            push_parts(ds, root.prefix, rel, out)?
+            res = Some(ri)
+            break
+        }
+    }
+    Ok(res)
+}
+
+/// The first root containing (or equal to) the directory `d` and the
+/// package it is there (`src/net` -> `net`) in `out`, or None (D-109).
+pub fn locate_dir(ds: &mut Diagnostics, sp: &SearchPath, d: []u8, out: &mut List(Text)) Abort!?u32 {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if d.len == 0 { "." } else { d }, &mut real) { put(&mut real, d)? }
+    defer var base = List(u8).init(ds.alloc())
+    var res: ?u32 = None
+    var i: u32 = 0
+    for root in sp.roots.as_slice() {
+        let ri = i
+        i +%= 1
+        base.clear()
+        put(&mut base, ds.get_text(root.real))?
+        let rel = below(&real, &base, true) ?? continue
+        if rel.len > 0 and not all_identifiers(rel) { continue }
+        push_parts(ds, root.prefix, rel, out)?
+        res = Some(ri)
+        break
+    }
+    Ok(res)
+}
+
+/// Why the file `path` under a root has no module path, for messages
+/// (`` `match` is a keyword``); None if it is under no root.
+pub fn no_module_path_reason(ds: &mut Diagnostics, sp: &SearchPath, path: []u8) Abort!?Text {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if path.len == 0 { "." } else { path }, &mut real) {
+        put(&mut real, path)?
+    }
+    defer var base = List(u8).init(ds.alloc())
+    defer var part = List(u8).init(ds.alloc())
+    var res: ?Text = None
+    for root in sp.roots.as_slice() {
+        base.clear()
+        put(&mut base, ds.get_text(root.real))?
+        let rel0 = below(&real, &base, false) ?? continue
+        let rel = if mem.ends_with(rel0, SOURCE_EXT) {
+            rel0.slice(0, rel0.len -% SOURCE_EXT.len) ?? rel0
+        } else {
+            rel0
+        }
+        for p in str.split(rel, b'/') {
+            let kw = is_keyword(p)
+            if kw or not is_identifier(p) {
+                part.clear()
+                put(&mut part, p)?
+                let m = ds.mark()
+                ds.push("its path under the source root `")?
+                ds.push_text(root.dir)?
+                ds.push(if kw { "` has the keyword `" } else { "` has `" })?
+                ds.push(&part)?
+                ds.push(if kw { "`" } else { "`, which is not an identifier" })?
+                res = Some(ds.since(m))
+                break
+            }
+        }
+        if res.is_some() { break }
+    }
+    Ok(res)
+}
+
+/// Every `*.charmi` file below the directory `d`, sorted by path
+/// (directories in name order, files before subdirectories; D-216).
+@recursive(max_depth = 4096)
+pub fn module_files_under(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    out: &mut List(Text),
+) Abort!void {
+    defer var names = List(Text).init(ds.alloc())
+    if not inputs.listdir(env, ds, d, &mut names)? {
+        return Ok()
+    }
+    diagnostics.sort_texts(ds, &mut names)
+    defer var subdirs = List(Text).init(ds.alloc())
+    errdefer var full = List(u8).init(ds.alloc())
+    for n in names.as_slice() {
+        full.clear()
+        put(&mut full, d)?
+        if not inputs.path_join(&mut full, ds.get_text(n)) { return Err(Abort.Internal) }
+        let is_dir = inputs.isdir(env, ds, &full)
+        let name = ds.get_text(n)
+        if is_dir {
+            if not mem.starts_with(name, ".") { subdirs.push(ds.text(full.as_slice())?)? }
+        } else if mem.ends_with(name, SOURCE_EXT) and inputs.isfile(env, ds, &full) {
+            out.push(ds.text(&full)?)?
+        }
+    }
+    full.deinit()
+    names.deinit()
+    defer var sd = List(u8).init(ds.alloc())
+    for t in subdirs.as_slice() {
+        sd.clear()
+        put(&mut sd, ds.get_text(t))?
+        module_files_under(env, ds, &sd, out)?
+    }
+    Ok()
+}
+
+test "project helpers" {
+    testing.expect(is_identifier("app") and not is_identifier("match") and not is_identifier("1a"))?
+    testing.expect(is_file_name("my-tool") and not is_file_name("-x") and not is_file_name("a/b"))?
+    testing.expect((parse_size("8M") ?? 0) == 8388608)?
+    testing.expect((parse_size("1_024KiB") ?? 0) == 1048576)?
+    testing.expect((parse_size("64\u{212a}") ?? 0) == 65536)?
+    testing.expect(
+        parse_size("1__0").is_none() and parse_size("K").is_none() and parse_size("_1").is_none(),
+    )?
+    testing.expect(toml_error_line("Invalid value (at line 3, column 8)") == 3)?
+    testing.expect(toml_error_line("x (at end of document)") == 1)?
+    let req = parse_requirement("^0.2") ?? return Err(error.Bad)
+    let v1 = parse_version("0.2.9") ?? return Err(error.Bad)
+    let v2 = parse_version("0.3") ?? return Err(error.Bad)
+    testing.expect(version_matches(req, v1) and not version_matches(req, v2))?
+    testing.expect(parse_version("1.2.3.4").is_none() and parse_version("1.2-pre").is_some())?
+    testing.expect(url_problem("ext::sh") == "uses a helper transport (`ext::...`)")?
+    testing.expect(url_problem("http://[::1]/x.git").len == 0)?
+}
+
+// -- charmi.toml ---------------------------------------------------------------
+
+// Byte `i` of `s` as u32 (256 past its end).
+fn byte(s: []u8, i: usize) u32 {
+    match s.get(i) {
+        Some(c) => *c as u32,
+        None => 256,
+    }
+}
+
+/// The text of line `line` (1-based, clamped) of file `file`, without its
+/// leading blanks.
+pub fn line_span(ds: &Diagnostics, file: u32, line: u64) Span {
+    let text = ds.file_text(file)
+    var n: u64 = 1
+    for c in text {
+        if c == 10 { n +%= 1 }
+    }
+    var l = line
+    if l < 1 { l = 1 }
+    if l > n { l = n }
+    // The start of line `l`.
+    var start: usize = 0
+    var k: u64 = 1
+    var i: usize = 0
+    while k < l and i < text.len {
+        if byte(text, i) == 10 {
+            k +%= 1
+            start = i +% 1
+        }
+        i +%= 1
+    }
+    var end = start
+    while end < text.len and byte(text, end) != 10 { end +%= 1 }
+    var s = start
+    while s < end {
+        let c = *(text.get(s) ?? break)
+        if c != b' ' and c != 9 { break }
+        s +%= 1
+    }
+    diagnostics.span(file, s.truncate(u32), end.truncate(u32))
+}
+
+// Python's `t.strip().strip('"').strip("'")`.
+fn strip_quotes(s: []u8) []u8 {
+    var t = strip(s)
+    var lo: usize = 0
+    var hi = t.len
+    while lo < hi and byte(t, lo) == '"' { lo +%= 1 }
+    while hi > lo and byte(t, hi -% 1) == '"' { hi -%= 1 }
+    t = t.slice(lo, hi) ?? ""
+    lo = 0
+    hi = t.len
+    while lo < hi and byte(t, lo) == '\'' { lo +%= 1 }
+    while hi > lo and byte(t, hi -% 1) == '\'' { hi -%= 1 }
+    t.slice(lo, hi) ?? ""
+}
+
+/// The line of `key = ...` in table `[table]` ("" the top level), or of
+/// the `[table]` header when `key` is "" (a plain line scan).
+pub fn key_span(ds: &Diagnostics, file: u32, table: []u8, key: []u8) ?Span {
+    let text = ds.file_text(file)
+    var cur: []u8 = ""
+    var line: u64 = 1
+    for raw in str.split(text, b'\n') {
+        let t = strip(raw)
+        if mem.starts_with(t, "[") and not mem.starts_with(t, "[[") {
+            if mem.index_of(t, 93) is Some(close) and close > 0 {
+                cur = strip(t.slice(1, close) ?? "")
+                // The table's own header, or the first of its `[table.NAME]` ones.
+                let child = mem.starts_with(cur, table) and byte(cur, table.len) == '.'
+                if key.len == 0 and (cur == table or (table.len > 0 and child)) {
+                    return Some(line_span(ds, file, line))
+                }
+            }
+        } else if key.len > 0 and cur == table {
+            if mem.index_of(t, 61) is Some(e) and
+                e > 0 and
+                strip_quotes(t.slice(0, e) ?? "") == key {
+                return Some(line_span(ds, file, line))
+            }
+        }
+        line +%= 1
+    }
+    None
+}
+
+// A message from parts.
+fn msg(ds: &mut Diagnostics, parts: [][]u8) Abort!Text {
+    let m = ds.mark()
+    for p in parts { ds.push(p)? }
+    Ok(ds.since(m))
+}
+
+fn err(ds: &mut Diagnostics, message: Text, sp: ?Span, label: []u8, help: []u8) Abort!void {
+    let l = ds.text(label)?
+    let h: ?Text = if help.len > 0 { Some(ds.text(help)?) } else { None }
+    let no_labels: [_]diagnostics.Label = []
+    let no_notes: [_]Text = []
+    ds.error_full("D004", message, sp, l, &no_labels, &no_notes, h)?  // `h` is the help
+    Ok()
+}
+
+/// The reader's view of one manifest: the file, its path and the doc.
+const Ctx = struct {
+    file: u32,
+    path: Text,
+}
+
+/// Reads and checks `charmi.toml` at `path` (D-101) into `sp.manifests`:
+/// its index, or None after a D004 for a file that cannot be read or
+/// parsed.  `dependency`: a dependency's manifest (`[audit]` ignored).
+pub fn read_manifest(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    dependency: bool,
+) Abort!?u32 {
+    read_manifest_in(env, ds, sp, path, dependency, None)
+}
+
+/// `read_manifest` of a package whose workspace root is already known (`root`: its directory, as
+/// `[workspace] members` lists the package): the walk up the directories for it, which reads the root
+/// manifest once more for every member, is not made (D-2182).
+pub fn read_manifest_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    dependency: bool,
+    root: ?Text,
+) Abort!?u32 {
+    let text = match inputs.read_text(env, ds, path)? {
+        ReadResult.Text(t) => t,
+        ReadResult.Error(e) => {
+            let pt = ds.text(path)?
+            let m = ds.mark()
+            ds.push("cannot read `")?
+            ds.push_text(pt)?
+            ds.push("`: ")?
+            ds.push_text(e)?
+            let mt = ds.since(m)
+            let h = ds.text(
+                "check that the file exists and is readable, or fix the `path` of the dependency or workspace member that names it",
+            )?
+            let _ = ds.error_full("D004", mt, None, diagnostics.EMPTY, &[], &[], Some(h))?
+            return Ok(None)
+        },
+    }
+    read_manifest_text(env, ds, sp, path, text, dependency, root)
+}
+
+/// `read_manifest_in` when the file's text is already in `ds` (single read per manifest).
+pub fn read_manifest_text(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    text: Text,
+    dependency: bool,
+    root: ?Text,
+) Abort!?u32 {
+    let pt = ds.text(path)?
+    let file = ds.add_file(pt, text)?
+    var doc = Doc.init(ds.alloc())
+    let r = read_doc(ds, sp, &mut doc, Ctx { file: file, path: pt }, text, dependency)
+    doc.deinit()
+    // The workspace a package is in (D-2034): its own `[workspace]`, else the
+    // first `[workspace]` above that lists it.  A dependency's is not looked for.
+    if not dependency and r is Ok(Some(idx)) {
+        let (mdir, own) = match sp.manifests.get(idx as usize) {
+            Some(m) => (m.dir, m.is_workspace),
+            None => return Err(Abort.Internal),
+        }
+        let ws = if own {
+            Some(mdir)
+        } else if root.is_some() {
+            root
+        } else {
+            find_workspace(env, ds, mdir)?
+        }
+        var member_profiles = false
+        var member_pin = false
+        if sp.manifests.get_mut(idx as usize) is Some(m) {
+            m.workspace = ws
+            member_profiles = ws.is_some() and not own and m.profiles.len() > 0
+            member_pin = ws.is_some() and not own and m.toolchain.is_some()
+        }
+        if member_pin {
+            let t = ds.text(
+                "the `toolchain` of a workspace member is ignored: a workspace's pin is its root's (`toolchain` in the root charmi.toml's `[workspace]`; `charmi toolchain pin` writes it)",
+            )?
+            let s = key_span(ds, file, "package", "toolchain")
+            ds.note(t, s, None)?
+        }
+        if member_profiles {
+            let t = ds.text(
+                "the `[profile.*]` tables of a workspace member are ignored: a workspace's profiles are its root's (`[profile.NAME]` in the root charmi.toml)",
+            )?
+            let s = key_span(ds, file, "profile", "")
+            ds.note(t, s, None)?
+        }
+    }
+    r
+}
+
+/// The directory `charmi.lock` and `target/` of the package of manifest `m`
+/// live in: the workspace root's, else the package's own (D-2034).
+pub fn lock_dir(m: &Manifest) Text {
+    m.workspace ?? m.dir
+}
+
+/// `[workspace]` (D-2034): `members` and `exclude`, paths or globs (`*` in a
+/// segment) relative to the manifest's directory.
+fn read_workspace_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    if manifest_mut(sp, idx) is Some(m) { m.is_workspace = true }
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let is_members = ds.get_text(key) == "members"
+        if is_members or ds.get_text(key) == "exclude" {
+            var out = List(Text).init(ds.alloc())
+            let ex = "[\"crates/*\"]`"
+            let ok = check_list_of(ds, doc, cx, "workspace", key, en.val, ex, &mut out)
+            if ok is Ok(true) {
+                let r = keep_members(ds, sp, idx, cx, key, is_members, &out)
+                out.deinit()
+                r?
+            } else {
+                out.deinit()
+                ok?
+            }
+        } else if ds.get_text(key) == "toolchain" {
+            read_toolchain(ds, sp, idx, doc, cx, "workspace", key, en.val)?
+        } else if ds.get_text(key) == "fetch-limit" or ds.get_text(key) == "fetch_limit" {
+            read_fetch_limit(ds, sp, idx, doc, cx, "workspace", key, en.val)?
+        } else {
+            ignored(ds, cx, "workspace", key)?
+        }
+    }
+    Ok()
+}
+
+/// Why `text` is no toolchain pin (empty when it is one): 8 to 64 lowercase
+/// hex digits, a prefix of `charmi toolchain show`'s identity (D-2098).
+pub fn toolchain_problem(text: []u8) []u8 {
+    var upper = false
+    for c in text {
+        if c >= b'A' and c <= b'F' { upper = true }
+        let hex = (c >= b'0' and c <= b'9') or
+            (c >= b'a' and c <= b'f') or
+            (c >= b'A' and c <= b'F')
+        if not hex { return "a toolchain is a build hash, not a version or a name" }
+    }
+    if upper { return "not lowercase hex digits" }
+    if text.len < MIN_TOOLCHAIN_DIGITS {
+        return "too short: at least 8 hex digits are needed to tell compilers apart"
+    }
+    if text.len > 64 { return "longer than a compiler identity (64 hex digits)" }
+    ""
+}
+
+// `fetch-limit = N` in `[workspace]` into the manifest; a negative or non-int value is D004.
+fn read_fetch_limit(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!void {
+    let node = doc.node(n)
+    if kind_is(node.kind, Kind.Int) and not node.big and node.int >= 0 {
+        let val = u64.try_from(node.int) ?? 0
+        if manifest_mut(sp, idx) is Some(m) { m.fetch_limit = Some(val) }
+        return Ok()
+    }
+    let m1 = key_msg(
+        ds,
+        cx,
+        table,
+        key,
+        "` must be a non-negative integer in MiB, e.g. `fetch-limit = 500`",
+    )?
+    let s = key_span(ds, cx.file, table, "fetch-limit")
+    err(
+        ds,
+        m1,
+        s,
+        "not a non-negative integer",
+        "write the size limit in MiB, e.g. `fetch-limit = 500`, or 0 for none",
+    )
+}
+
+/// The fewest digits of a compiler identity that a pin may give.
+pub const MIN_TOOLCHAIN_DIGITS: usize = 8
+
+// `toolchain = "..."` in `table` (`package` or `workspace`) into the
+// manifest; a malformed value is D004 and is not kept.
+fn read_toolchain(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!void {
+    let v = check_string(ds, doc, cx, table, key, n)? ?? return Ok()
+    let why = toolchain_problem(ds.get_text(v))
+    if why.len == 0 {
+        if manifest_mut(sp, idx) is Some(m) { m.toolchain = Some(v) }
+        return Ok()
+    }
+    let m1 = key_msg(ds, cx, table, key, "` must name a compiler build, found `")?
+    let m2 = append(ds, m1, v, "`")?
+    let s = key_span(ds, cx.file, table, "toolchain")
+    err(
+        ds,
+        m2,
+        s,
+        why,
+        "write 8 to 64 lowercase hex digits of the build hash that `charmi toolchain show` prints after `compiler`, e.g. `toolchain = \"3f9a1c07b2e4\"`, or run `charmi toolchain pin` to write this compiler's",
+    )
+}
+
+// The entries of `[workspace] members` (or `exclude`) into the manifest; an
+// entry written twice is D004.
+fn keep_members(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    cx: Ctx,
+    key: Text,
+    members: bool,
+    xs: []Text,
+) Abort!void {
+    if members and manifest_mut(sp, idx) is Some(m) {
+        m.ws_members_span = key_span(ds, cx.file, "workspace", "members")
+    }
+    for i in 0..xs.len {
+        let x = xs[i]
+        var twice = false
+        for j in 0..i {
+            if xs.get(j) is Some(y) and ds.get_text(*y) == ds.get_text(x) { twice = true }
+        }
+        if twice {
+            let mt = msg3(ds, "`", x, "` is listed twice in `[workspace] ")?
+            let mt2 = append(ds, mt, key, "`")?
+            let s = key_span(ds, cx.file, "workspace", ds.get_text(key))
+            let h = ds.text("remove one of them")?
+            let l = ds.text("listed twice")?
+            let no_labels: [_]diagnostics.Label = []
+            let no_notes: [_]Text = []
+            ds.error_full("D004", mt2, s, l, &no_labels, &no_notes, Some(h))?
+        } else if manifest_mut(sp, idx) is Some(m) {
+            if members { m.ws_members.push(x)? } else { m.ws_exclude.push(x)? }
+        }
+    }
+    Ok()
+}
+
+/// `name` matches the glob segment `pat` (`*`: any run of bytes but `/`).
+pub fn glob_segment(pat: []u8, name: []u8) bool {
+    var p: usize = 0
+    var n: usize = 0
+    var star: ?usize = None
+    var mark: usize = 0
+    while n < name.len {
+        if p < pat.len and byte(pat, p) == '*' {
+            star = Some(p)
+            mark = n
+            p +%= 1
+        } else if p < pat.len and byte(pat, p) == byte(name, n) {
+            p +%= 1
+            n +%= 1
+        } else if star is Some(sp_) {
+            p = sp_ +% 1
+            mark +%= 1
+            n = mark
+        } else {
+            return false
+        }
+    }
+    while p < pat.len and byte(pat, p) == '*' { p +%= 1 }
+    p == pat.len
+}
+
+/// The relative path `rel` (normalized, `/`-separated) matches the member
+/// pattern `pat` segment by segment (a `*` stays inside one segment).
+pub fn member_matches(alloc: mem.Allocator, pat: []u8, rel: []u8) Abort!bool {
+    defer var np = List(u8).init(alloc)
+    normpath(pat, &mut np)?
+    let a = np.as_slice()
+    var i: usize = 0
+    var j: usize = 0
+    loop {
+        var ie = i
+        while ie < a.len and byte(a, ie) != '/' { ie +%= 1 }
+        var je = j
+        while je < rel.len and byte(rel, je) != '/' { je +%= 1 }
+        if not glob_segment(a.slice(i, ie) ?? "", rel.slice(j, je) ?? "") { return Ok(false) }
+        let a_end = ie >= a.len
+        let r_end = je >= rel.len
+        if a_end or r_end { return Ok(a_end and r_end) }
+        i = ie +% 1
+        j = je +% 1
+    }
+}
+
+/// `rel` matches one of `pats` (texts of `ds`).
+pub fn matches_any(ds: &Diagnostics, pats: []Text, rel: []u8) Abort!bool {
+    for p in pats {
+        if member_matches(ds.alloc(), ds.get_text(p), rel)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// The root directory of the workspace that lists the package in `mdir`
+/// (D-2034): the first `charmi.toml` above it with a `[workspace]` table;
+/// None when there is none or it does not list the package (a package that
+/// a workspace does not list is on its own).  The directory is `mdir` with
+/// `/..` steps, normalized: relative when `mdir` is.  Its manifest's
+/// problems are reported when it is read as a manifest, not here.
+pub fn find_workspace(env: &Env, ds: &mut Diagnostics, mdir: Text) Abort!?Text {
+    var link = WsLink.Unlisted
+    let r = workspace_above(env, ds, mdir, &mut link)?
+    match link {
+        WsLink.Listed => Ok(r),
+        _ => Ok(None),
+    }
+}
+
+/// How the first `[workspace]` above a package sees it.
+pub const WsLink = enum { Listed, Excluded, Unlisted }
+
+/// The root directory of the first `[workspace]` above `mdir` (as
+/// `find_workspace` spells it), whether it lists the package or not
+/// (`link`); None when there is none.
+pub fn workspace_above(env: &Env, ds: &mut Diagnostics, mdir: Text, link: &mut WsLink) Abort!?Text {
+    defer var real = List(u8).init(ds.alloc())
+    let md = ds.get_text(mdir)
+    defer var mdl = List(u8).init(ds.alloc())
+    put(&mut mdl, if md.len == 0 { "." } else { md })?
+    if not inputs.realpath(ds, &mdl, &mut real) { return Ok(None) }
+    defer var up = List(u8).init(ds.alloc())
+    put(&mut up, &real)?
+    defer var steps = List(u8).init(ds.alloc())
+    put(&mut steps, &mdl)?
+    defer var cand = List(u8).init(ds.alloc())
+    loop {
+        let u = up.as_slice()
+        if u.len <= 1 { return Ok(None) }
+        var k = u.len
+        while k > 0 and byte(u, k -% 1) != '/' { k -%= 1 }
+        up.truncate(if k <= 1 { 1 } else { k -% 1 })
+        put(&mut steps, "/..")?
+        // Probe through the package's own spelling (`pkg/../charmi.toml`), not
+        // the real path: the build cache's input log records the probe, and an
+        // entry holds no machine path (D-2006).  The system resolves `..` the
+        // way `real` was walked (physically, through symbolic links).
+        cand.clear()
+        put(&mut cand, &steps)?
+        put(&mut cand, "/")?
+        put(&mut cand, MANIFEST_NAME)?
+        if not inputs.isfile(env, ds, &cand) { continue }
+        let text = match inputs.read_text(env, ds, &cand)? {
+            ReadResult.Text(t) => t,
+            ReadResult.Error(_) => continue,
+        }
+        defer var pats = List(Text).init(ds.alloc())
+        defer var excl = List(Text).init(ds.alloc())
+        match workspace_patterns(ds, text, &mut pats, &mut excl)? {
+            WsDoc.NoTable => continue,
+            WsDoc.Invalid => {
+                // Not valid TOML: report it as reading it from the root would,
+                // not as "no workspace here" (the path as a member spells it).
+                defer var rel_path = List(u8).init(ds.alloc())
+                put(&mut rel_path, &steps)?
+                put(&mut rel_path, "/")?
+                put(&mut rel_path, MANIFEST_NAME)?
+                defer var shown = List(u8).init(ds.alloc())
+                normpath(&rel_path, &mut shown)?
+                defer var scratch = search_path_init(ds, ".")?
+                let pt = ds.text(&shown)?
+                let file = ds.add_file(pt, text)?
+                defer var bad = Doc.init(ds.alloc())
+                let _ = read_doc(
+                    ds,
+                    &mut scratch,
+                    &mut bad,
+                    Ctx { file: file, path: pt },
+                    text,
+                    false,
+                )?
+                continue
+            },
+            WsDoc.Table => {},
+        }
+        // The package's path below the root, `/`-separated.
+        let base = up.as_slice().len
+        let r = real.as_slice()
+        let rel = if base == 1 { r.slice(1, r.len) ?? "" } else { r.slice(base +% 1, r.len) ?? "" }
+        *link = if not matches_any(ds, &pats, rel)? {
+            WsLink.Unlisted
+        } else if matches_any(ds, &excl, rel)? {
+            WsLink.Excluded
+        } else {
+            WsLink.Listed
+        }
+        defer var o = List(u8).init(ds.alloc())
+        normpath(&steps, &mut o)?
+        return Ok(Some(ds.text(&o)?))
+    }
+}
+
+// What `workspace_patterns` found in a manifest.
+const WsDoc = enum { NoTable, Table, Invalid }
+
+// The `[workspace]` `members` / `exclude` strings of the manifest `text`;
+// NoTable when it has no `[workspace]` table, Invalid when it is not valid TOML.
+fn workspace_patterns(
+    ds: &mut Diagnostics,
+    text: Text,
+    pats: &mut List(Text),
+    excl: &mut List(Text),
+) Abort!WsDoc {
+    defer var doc = Doc.init(ds.alloc())
+    defer var src = List(u8).init(ds.alloc())
+    src.extend_from_slice(ds.get_text(text))?
+    let root = match toml.loads(&mut doc, &mut ds.pool, &src) {
+        Ok(r) => r,
+        Err(_) => return Ok(WsDoc.Invalid),  // (too deeply nested too: the manifest's own read reports it)
+    }
+    var found = false
+    var e = doc.node(root).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        if ds.get_text(en.key) != "workspace" or not kind_is(doc.node(en.val).kind, Kind.Table) {
+            continue
+        }
+        found = true
+        var f = doc.node(en.val).first
+        while f != NONE_ID {
+            let fe = doc.entry(f) ?? break
+            f = fe.next
+            let fk = ds.get_text(fe.key)
+            if fk != "members" and fk != "exclude" { continue }
+            let arr = doc.node(fe.val)
+            if not kind_is(arr.kind, Kind.Array) { continue }
+            var g = arr.first
+            while g != NONE_ID {
+                let ge = doc.entry(g) ?? break
+                g = ge.next
+                if str_of(&doc, ge.val) is Some(t) {
+                    if fk == "members" { pats.push(t)? } else { excl.push(t)? }
+                }
+            }
+        }
+    }
+    Ok(if found { WsDoc.Table } else { WsDoc.NoTable })
+}
+
+fn read_doc(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    doc: &mut Doc,
+    cx: Ctx,
+    text: Text,
+    dependency: bool,
+) Abort!?u32 {
+    // The text is in the pool: copy it (loads reads it while adding texts).
+    var src = List(u8).init(ds.alloc())
+    let ok = src.extend_from_slice(ds.get_text(text)).is_ok()
+    let parsed = if ok {
+        toml.loads(doc, &mut ds.pool, &src)
+    } else {
+        Err(toml.TomlError.Internal)
+    }
+    src.deinit()
+    let root = match parsed {
+        Ok(r) => r,
+        Err(toml.TomlError.Decode) => {
+            let e = ds.text(&doc.err)?
+            let line = toml_error_line(ds.get_text(e))
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push_text(cx.path)?
+            ds.push("` is not valid TOML: ")?
+            ds.push_text(e)?
+            let mt = ds.since(m)
+            let sp0 = line_span(ds, cx.file, line)
+            err(
+                ds,
+                mt,
+                Some(sp0),
+                "here",
+                "fix the TOML syntax on this line, e.g. `name = \"value\"` or `[table]`",
+            )?
+            return Ok(None)
+        },
+        Err(toml.TomlError.StackExhausted) => {
+            // A manifest nested deeper than the parser follows (a hostile one): D004, not an internal error.
+            let m = ds.mark()
+            ds.push("`")?
+            ds.push_text(cx.path)?
+            ds.push("` is nested too deeply to read")?
+            let mt = ds.since(m)
+            err(
+                ds,
+                mt,
+                None,
+                "here",
+                "a manifest is a few flat tables: remove the deeply nested value",
+            )?
+            return Ok(None)
+        },
+        Err(_) => return Err(Abort.Internal),
+    }
+    let dir = dirname_text(ds, cx.path)?
+    let main = ds.text(DEFAULT_MAIN)?
+    let src_root = ds.text("src")?
+    let m = Manifest.init(ds.alloc(), cx.path, dir, cx.file, main, src_root)?
+    let idx = push_manifest(sp, m)?
+    var e = doc.node(root).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let val = doc.node(en.val)
+        let is_table = kind_is(val.kind, Kind.Table)
+        let k = ds.get_text(key)
+        if k == "package" and is_table {
+            read_package_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "source" and is_table {
+            read_source_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "build" and is_table {
+            read_build_table(ds, sp, idx, doc, cx, en.val)?
+        } else if (k == "dependencies" or k == "dev-dependencies") and is_table {
+            read_dependency_table(ds, sp, idx, doc, cx, key, en.val)?
+        } else if k == "features" and is_table {
+            features.read_features_table(
+                ds,
+                manifest_mut(sp, idx) ?? continue,
+                doc,
+                cx.file,
+                cx.path,
+                en.val,
+            )?
+        } else if k == "options" and is_table {
+            build_options.read_options_table(
+                ds,
+                manifest_mut(sp, idx) ?? continue,
+                doc,
+                cx.file,
+                cx.path,
+                en.val,
+            )?
+        } else if k == "audit" and dependency {
+            continue
+        } else if k == "profile" and dependency {
+            // A dependency's profiles are not used (Cargo's rule too, D-2027).
+            continue
+        } else if k == "profile" and is_table {
+            read_profiles(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "targets" and dependency {
+            continue
+        } else if k == "targets" and is_table {
+            read_targets_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "audit" and is_table {
+            read_audit_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "cache" and dependency {
+            // A dependency's remote cache is not used (the root's is).
+            continue
+        } else if k == "cache" and is_table {
+            read_cache_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "fmt" {
+            // `[fmt]` (fmt plugins, decision fmt-plugins): read and checked by `charmc fmt`.
+            continue
+        } else if k == "workspace" and dependency {
+            // A dependency's workspace is its own business (Cargo's too).
+            continue
+        } else if k == "workspace" and is_table {
+            read_workspace_table(ds, sp, idx, doc, cx, en.val)?
+        } else if k is "workspace" |
+            "cache" |
+            "audit" |
+            "profile" |
+            "targets" |
+            "package" |
+            "source" |
+            "build" |
+            "dependencies" |
+            "features" |
+            "options" |
+            "dev-dependencies" {
+            let mt = msg3(ds, "`", key, "` in `")?
+            let mt2 = append(ds, mt, cx.path, "` must be a table (`[")?
+            let mt3 = append(ds, mt2, key, "]`)")?
+            let s = key_span(ds, cx.file, "", ds.get_text(key))
+            err(
+                ds,
+                mt3,
+                s,
+                "not a table",
+                "write a table header with the entries below it, e.g. `[dependencies]`",
+            )?
+        } else {
+            if sp.manifests.get_mut(idx as usize) is Some(mm) {
+                let _ = mm.unknown_tables.push(key)
+            }
+            var wh = key_span(ds, cx.file, ds.get_text(key), "")
+            if wh.is_none() { wh = key_span(ds, cx.file, "", ds.get_text(key)) }
+            let mark = ds.mark()
+            ds.push("`")?
+            ds.push_text(key)?
+            ds.push("` in `")?
+            ds.push_text(cx.path)?
+            ds.push("` is ignored")?
+            let kb = ds.get_text(key)
+            if kb == "name" or kb == "version" or kb == "main" {
+                ds.push(" (write it in the `[package]` table: `[package]` then `")?
+                ds.push_text(key)?
+                ds.push(" = ...`)")?
+            } else if kb == "roots" or kb == "path" {
+                ds.push(" (write it in the `[source]` table: `[source]` then `")?
+                ds.push_text(key)?
+                ds.push(" = [...]`)")?
+            }
+            let nt = ds.since(mark)
+            ds.note(nt, wh, None)?
+        }
+    }
+    if manifest_mut(sp, idx) is Some(m) { features.check_features(ds, m)? }
+    Ok(Some(idx))
+}
+
+const NONE_ID: u32 = 4294967295
+
+fn kind_is(a: Kind, b: Kind) bool { a == b }
+
+// `a` + text `b` + `c` as a new text.
+fn msg3(ds: &mut Diagnostics, a: []u8, b: Text, c: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push(a)?
+    ds.push_text(b)?
+    ds.push(c)?
+    Ok(ds.since(m))
+}
+
+// Text `t` + text `u` + `rest`.
+fn append(ds: &mut Diagnostics, t: Text, u: Text, rest: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push_text(t)?
+    ds.push_text(u)?
+    ds.push(rest)?
+    Ok(ds.since(m))
+}
+
+// `os.path.dirname` of a pool text, as a pool text.
+fn dirname_text(ds: &mut Diagnostics, p: Text) Abort!Text {
+    let s = ds.get_text(p)
+    var k = s.len
+    while k > 0 and byte(s, k -% 1) != '/' { k -%= 1 }
+    var e = k
+    // Strip trailing slashes unless the head is all slashes.
+    var all = true
+    for c in s.slice(0, k) ?? "" {
+        if c != b'/' { all = false }
+    }
+    if not all {
+        while e > 0 and byte(s, e -% 1) == '/' { e -%= 1 }
+    }
+    Ok(ds.pool.sub(p, 0, e.truncate(u32)))
+}
+
+/// "`TABLE.KEY` in `PATH`" + `rest`.
+fn key_msg(ds: &mut Diagnostics, cx: Ctx, table: []u8, key: Text, rest: []u8) Abort!Text {
+    var tmp = List(u8).init(ds.alloc())
+    let ok = tmp.extend_from_slice("`").is_ok() and
+        tmp.extend_from_slice(table).is_ok() and
+        tmp.extend_from_slice(".").is_ok() and
+        tmp.extend_from_slice(ds.get_text(key)).is_ok() and
+        tmp.extend_from_slice("` in `").is_ok() and
+        tmp.extend_from_slice(ds.get_text(cx.path)).is_ok() and
+        tmp.extend_from_slice(rest).is_ok()
+    let r = if ok { ds.text(&tmp) } else { Err(Abort.Internal) }
+    tmp.deinit()
+    r
+}
+
+fn ignored(ds: &mut Diagnostics, cx: Ctx, table: []u8, key: Text) Abort!void {
+    let t = key_msg(ds, cx, table, key, "` is ignored")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    ds.note(t, s, None)?
+    Ok()
+}
+
+fn str_of(doc: &Doc, n: u32) ?Text {
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Str) { Some(x.text) } else { None }
+}
+
+fn bool_of(doc: &Doc, n: u32) ?bool {
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Bool) { Some(x.b) } else { None }
+}
+
+fn check_string(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!?Text {
+    if str_of(doc, n) is Some(t) {
+        return Ok(Some(t))
+    }
+    let t = key_msg(ds, cx, table, key, "` must be a string")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    err(ds, t, s, "not a string", "put the value in quotes, e.g. `name = \"app\"`")?
+    Ok(None)
+}
+
+// Appends the strings to `out`; false after the D004.
+fn check_string_list(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+    out: &mut List(Text),
+) Abort!bool {
+    check_list_of(ds, doc, cx, table, key, n, "[\"src\"]`", out)
+}
+
+// `check_string_list` whose help is "write e.g. `KEY = " + `example`.
+fn check_list_of(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+    example: []u8,
+    out: &mut List(Text),
+) Abort!bool {
+    let x = doc.node(n)
+    var ok = kind_is(x.kind, Kind.Array)
+    if ok {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            match str_of(doc, en.val) {
+                Some(t) => if t.len == 0 { ok = false },
+                None => { ok = false },
+            }
+            e = en.next
+        }
+    }
+    if ok {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            if out.push(str_of(doc, en.val) ?? diagnostics.EMPTY) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            e = en.next
+        }
+        return Ok(true)
+    }
+    let t = key_msg(ds, cx, table, key, "` must be a list of directory names")?
+    let s = key_span(ds, cx.file, table, ds.get_text(key))
+    let h0 = msg3(ds, "write e.g. `", key, " = ")?
+    let ex = ds.text(example)?
+    let h = append(ds, h0, ex, "")?
+    let l = ds.text("not a list of strings")?
+    let no_labels: [_]diagnostics.Label = []
+    let no_notes: [_]Text = []
+    ds.error_full("D004", t, s, l, &no_labels, &no_notes, Some(h))?
+    Ok(false)
+}
+
+fn manifest_mut(sp: &mut SearchPath, idx: u32) ?&mut Manifest { sp.manifests.get_mut(idx as usize) }
+
+fn read_package_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        if k == "name" {
+            var name = check_string(ds, doc, cx, "package", key, en.val)?
+            if name is Some(n) and not is_file_name(ds.get_text(n)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be usable as the executable's file name, found `",
+                )?
+                let m2 = append(ds, m1, n, "`")?
+                let s = key_span(ds, cx.file, "package", "name")
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "not a file name",
+                    "write a name such as `hello` or `my-tool`: not empty, `.` or `..`, without `/` or `\\`, not starting with `-`",
+                )?
+                name = None
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.name = name
+            }
+        } else if k == "id" {
+            let v = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            let s = key_span(ds, cx.file, "package", "id")
+            if not is_module_path(ds.get_text(v)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a reverse-DNS module path such as `com.github.foo.http`, found `",
+                )?
+                let m2 = append(ds, m1, v, "`")?
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "not a package id",
+                    "write a dotted module path like `com.example.pkg`",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.id = Some(v)
+                m.id_span = s
+            }
+        } else if k == "edition" {
+            // The language edition (phase 12c, D-2019): optional, `2026` the
+            // only one; nothing depends on it yet.
+            let v = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            if not is_edition(ds.get_text(v)) {
+                let m1 = key_msg(ds, cx, "package", key, "` names no edition this charmi knows: `")?
+                let m2 = append(ds, m1, v, "`")?
+                let s = key_span(ds, cx.file, "package", "edition")
+                err(
+                    ds,
+                    m2,
+                    s,
+                    "unknown edition",
+                    "write `edition = \"2026\"`, or leave the key out (it defaults to 2026)",
+                )?
+            }
+        } else if k == "license" {
+            // An SPDX expression, e.g. `Apache-2.0 WITH LLVM-exception`: metadata for tools and registries.
+            let _ = check_string(ds, doc, cx, "package", key, en.val)?
+        } else if k == "toolchain" {
+            read_toolchain(ds, sp, idx, doc, cx, "package", key, en.val)?
+        } else if k == "version" {
+            let v = check_string(ds, doc, cx, "package", key, en.val)?
+            if manifest_mut(sp, idx) is Some(m) {
+                m.version = v
+            }
+        } else if k == "main" {
+            let s = check_string(ds, doc, cx, "package", key, en.val)? ?? continue
+            let span = key_span(ds, cx.file, "package", "main")
+            if not is_module_path(ds.get_text(s)) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a module path such as `app.cli`, found `",
+                )?
+                let m2 = append(ds, m1, s, "`")?
+                err(
+                    ds,
+                    m2,
+                    span,
+                    "not a module path",
+                    "use dot-separated lowercase names, e.g. `main = \"app.cli\"`",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.main = s
+                m.main_span = span
+            }
+        } else if k == "main-stack" {
+            let x = doc.node(en.val)
+            var size: u64 = 0
+            if kind_is(x.kind, Kind.Str) {
+                size = parse_size(ds.get_text(x.text)) ?? 0
+            } else if kind_is(x.kind, Kind.Int) {
+                if x.big {
+                    size = MAX_STACK_SIZE +% 1
+                } else if x.int > 0 {
+                    size = u64.try_from(x.int) ?? (MAX_STACK_SIZE +% 1)
+                }
+            }
+            if size == 0 or size > MAX_STACK_SIZE {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "package",
+                    key,
+                    "` must be a stack size such as `\"8M\"`, `\"512K\"` or `65536`",
+                )?
+                let s = key_span(ds, cx.file, "package", "main-stack")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "not a stack size",
+                    "a positive number of bytes, optionally with the suffix K, M or G (KiB, MiB, GiB); at most 1 TiB",
+                )?
+                continue
+            }
+            if manifest_mut(sp, idx) is Some(m) {
+                m.main_stack = Some(size)
+            }
+        } else {
+            ignored(ds, cx, "package", key)?
+        }
+    }
+    Ok()
+}
+
+fn read_source_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        if k == "roots" or k == "path" {
+            let roots = k == "roots"
+            var out = List(Text).init(ds.alloc())
+            let ok = check_string_list(ds, doc, cx, "source", key, en.val, &mut out)
+            if ok is Ok(true) {
+                if roots and out.len() == 0 {
+                    let m1 = key_msg(ds, cx, "source", key, "` must name at least one directory")
+                    if m1 is Ok(mt) {
+                        let s = key_span(ds, cx.file, "source", "roots")
+                        let _ = err(
+                            ds,
+                            mt,
+                            s,
+                            "empty",
+                            "list at least one directory, e.g. `roots = [\"src\"]`",
+                        )
+                    }
+                } else if manifest_mut(sp, idx) is Some(m) {
+                    if roots { m.roots.clear() } else { m.path_entries.clear() }
+                    for x in out.as_slice() {
+                        let _ = if roots {
+                            m.roots.push(x)
+                        } else {
+                            m.path_entries.push(x)
+                        }
+                    }
+                }
+            }
+            out.deinit()
+            ok?
+        } else {
+            ignored(ds, cx, "source", key)?
+        }
+    }
+    Ok()
+}
+
+/// Returns the matching `[targets."TRIPLE"]` entry in `m`, matching either raw
+/// names or expanded target aliases (`aarch64-linux` == `aarch64-unknown-linux-llvm`).
+pub fn target_spec(ds: &Diagnostics, m: &Manifest, triple: []u8) ?&TargetSpec {
+    let want = targets.expand_alias(triple)
+    for ts in m.targets.as_slice() {
+        let raw = ds.get_text(ts.name)
+        if raw == triple or targets.expand_alias(raw) == want {
+            return Some(ts)
+        }
+    }
+    None
+}
+
+fn read_target_list(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    tn: []u8,
+    key: Text,
+    val_node: u32,
+    check_c_flags: bool,
+    check_no_ctrl: bool,
+    out: &mut List(Text),
+) Abort!void {
+    let kt = ds.get_text(key)
+    let x = doc.node(val_node)
+    var ok = kind_is(x.kind, Kind.Array)
+    var bad_ctl = false
+    var empty_item = false
+    let before = out.len()
+    if ok {
+        var a = x.first
+        while a != NONE_ID {
+            let ae = doc.entry(a) ?? break
+            match str_of(doc, ae.val) {
+                Some(s) => {
+                    let st = ds.get_text(s)
+                    if st.len == 0 { empty_item = true }
+                    if check_no_ctrl {
+                        for b in st {
+                            if b < b' ' { bad_ctl = true }
+                        }
+                    }
+                    out.push(s)?
+                },
+                None => { ok = false },
+            }
+            a = ae.next
+        }
+    }
+    let at = key_span(ds, cx.file, tn, kt)
+    if not ok {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` must be a list of strings")?
+        err(
+            ds,
+            m1,
+            at,
+            "not a list of strings",
+            "write a list of quoted strings, e.g. `flags = [\"-O2\", \"-g\"]`",
+        )?
+        return Ok()
+    }
+    if empty_item or bad_ctl {
+        out.truncate(before)
+        let m1 = key_msg(ds, cx, tn, key, "` holds an empty string or a control character")?
+        err(
+            ds,
+            m1,
+            at,
+            "invalid entry",
+            "remove the empty string or control character from the list",
+        )?
+        return Ok()
+    }
+    if check_c_flags {
+        let items = out.as_slice()
+        for i in before..items.len {
+            let t = items[i]
+            if not c_flag_ok(ds.get_text(t)) {
+                out.truncate(before)
+                let mm = ds.mark()
+                ds.push("`")?
+                ds.push_text(t)?
+                ds.push("` in `[")?
+                ds.push(tn)?
+                ds.push("] c_flags` is not an accepted C flag")?
+                let m1 = ds.since(mm)
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "a flag that is not accepted",
+                    "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and `-fPIC` / `-fno-PIC`",
+                )?
+                return Ok()
+            }
+        }
+    }
+    Ok()
+}
+
+fn read_targets_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name = en.key
+        defer var table = List(u8).init(ds.alloc())
+        table.extend_from_slice("targets.")?
+        table.extend_from_slice(ds.get_text(name))?
+        let tn = table.as_slice()
+        if not kind_is(doc.node(en.val).kind, Kind.Table) {
+            let m1 = msg3(ds, "`targets.", name, "` must be a table (`[targets.\"")?
+            let m2 = append(ds, m1, name, "\"]`)")?
+            let at = key_span(ds, cx.file, "targets", ds.get_text(name))
+            err(
+                ds,
+                m2,
+                at,
+                "not a table",
+                "write a table header with its keys below, e.g. `[targets.\"x86_64-linux\"]`",
+            )?
+            continue
+        }
+        var spec = TargetSpec {
+            name: name,
+            c_flags: List(Text).init(ds.alloc()),
+            link_args: List(Text).init(ds.alloc()),
+            static: Flag.Unset,
+            runner: None,
+        }
+        errdefer spec.deinit()
+        var ok_spec = true
+        var k = doc.node(en.val).first
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let key = ke.key
+            defer var kbuf = List(u8).init(ds.alloc())
+            kbuf.extend_from_slice(ds.get_text(key))?
+            let kt = kbuf.as_slice()
+            let at = key_span(ds, cx.file, tn, kt)
+            if kt == "c_flags" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, true, false, &mut spec.c_flags)?
+            } else if kt == "system_libs" {
+                removed_system_libs(ds, at)?
+                ok_spec = false
+            } else if kt == "link_args" {
+                read_target_list(ds, doc, cx, tn, key, ke.val, false, true, &mut spec.link_args)?
+            } else if kt == "static" {
+                match bool_of(doc, ke.val) {
+                    Some(b) => { spec.static = if b { Flag.Yes } else { Flag.No } },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be `true` or `false`")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "not a boolean",
+                            "write `static = true` or `static = false`",
+                        )?
+                    },
+                }
+            } else if kt == "runner" {
+                match str_of(doc, ke.val) {
+                    Some(s) => if ds.get_text(s).len == 0 {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a non-empty string")?
+                        err(
+                            ds,
+                            m1,
+                            at,
+                            "empty runner command",
+                            "write e.g. `runner = \"qemu-aarch64\"`",
+                        )?
+                    } else {
+                        spec.runner = Some(s)
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be a string")?
+                        err(ds, m1, at, "not a string", "write e.g. `runner = \"qemu-aarch64\"`")?
+                    },
+                }
+            } else {
+                let m1 = key_msg(ds, cx, tn, key, "` is not a supported target override key")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "unknown target key",
+                    "supported `[targets.\"TRIPLE\"]` keys: `c_flags`, `link_args`, `static`, `runner`",
+                )?
+                ok_spec = false
+            }
+        }
+        if ok_spec and manifest_mut(sp, idx) is Some(m) {
+            if m.targets.try_push(spec) is Err((_, leftover)) {
+                leftover.deinit()
+                return Err(Abort.Internal)
+            }
+        } else {
+            spec.deinit()
+        }
+    }
+    Ok()
+}
+
+fn read_build_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        let x = doc.node(en.val)
+        if k == "link_args" {
+            var ok = kind_is(x.kind, Kind.Array)
+            var empty = false
+            if ok {
+                var a = x.first
+                while a != NONE_ID {
+                    let ae = doc.entry(a) ?? break
+                    match str_of(doc, ae.val) {
+                        Some(s) => {
+                            if s.len == 0 { empty = true }
+                            for b in ds.get_text(s) {
+                                if b < b' ' { empty = true }
+                            }
+                        },
+                        None => { ok = false },
+                    }
+                    a = ae.next
+                }
+            }
+            if ok and empty {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "build",
+                    key,
+                    "` holds an empty argument or one with a control character",
+                )?
+                let s = key_span(ds, cx.file, "build", "link_args")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "an empty or control-character argument",
+                    "each entry is one linker flag, e.g. `link_args = [\"-L/opt/zlib/lib\"]`; remove the `\"\"`",
+                )?
+                continue
+            }
+            if not ok {
+                let m1 = key_msg(ds, cx, "build", key, "` must be a list of strings")?
+                let s = key_span(ds, cx.file, "build", "link_args")
+                err(
+                    ds,
+                    m1,
+                    s,
+                    "not a list of strings",
+                    "write e.g. `link_args = [\"-L/opt/zlib/lib\"]`",
+                )?
+                continue
+            }
+            var a = x.first
+            while a != NONE_ID {
+                let ae = doc.entry(a) ?? break
+                if manifest_mut(sp, idx) is Some(m) {
+                    let _ = m.link_args.push(str_of(doc, ae.val) ?? diagnostics.EMPTY)
+                }
+                a = ae.next
+            }
+        } else if k == "system_libs" {
+            removed_system_libs(ds, key_span(ds, cx.file, "build", "system_libs"))?
+        } else if c_key_index(k) is Some(ci) {
+            read_c_key(ds, sp, idx, doc, cx, key, ci, en.val)?
+        } else if k == "generate" {
+            read_generators(ds, sp, idx, doc, cx, en.val)?
+        } else if k == "leak_check" {
+            let lc = leak_check_of(ds, doc, cx, "build", key, en.val)?
+            match lc {
+                LeakCheck.Unset => {},
+                _ => match manifest_mut(sp, idx) {
+                    Some(m) => { m.leak_check = lc },
+                    None => {},
+                },
+            }
+        } else if k == "c-malloc" {
+            let cm = match str_of(doc, en.val) {
+                Some(s) => match ds.get_text(s) {
+                    "scudo" => CMalloc.Scudo,
+                    "charmi" => CMalloc.Charmi,
+                    _ => CMalloc.Unset,
+                },
+                None => CMalloc.Unset,
+            }
+            match cm {
+                CMalloc.Unset => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be `\"scudo\"` or `\"charmi\"`")?
+                    let s = key_span(ds, cx.file, "build", "c-malloc")
+                    err(
+                        ds,
+                        m1,
+                        s,
+                        "not \"scudo\" or \"charmi\"",
+                        "write `c-malloc = \"scudo\"` or `c-malloc = \"charmi\"`",
+                    )?
+                },
+                _ => match manifest_mut(sp, idx) {
+                    Some(m) => { m.c_malloc = cm },
+                    None => {},
+                },
+            }
+        } else if k == "static" or k == "pie" {
+            let st = k == "static"
+            match bool_of(doc, en.val) {
+                Some(b) => match manifest_mut(sp, idx) {
+                    Some(m) => {
+                        let f = if b { Flag.Yes } else { Flag.No }
+                        if st { m.static = f } else { m.pie = f }
+                    },
+                    None => {},
+                },
+                None => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be `true` or `false`")?
+                    let s = key_span(ds, cx.file, "build", if st { "static" } else { "pie" })
+                    let h: []u8 = if st {
+                        "write `static = true` for a static executable linked against LLVM-libc"
+                    } else {
+                        "write `pie = false` for a non-PIE executable at a fixed address"
+                    }
+                    err(ds, m1, s, "not a boolean", h)?
+                },
+            }
+        } else if k == "llvm-libc" {
+            let v = match str_of(doc, en.val) {
+                Some(s) => if s.len > 0 { Some(s) } else { None },
+                None => None,
+            }
+            match v {
+                Some(s) => {
+                    let dir = match sp.manifests.get(idx as usize) {
+                        Some(m) => m.dir,
+                        None => diagnostics.EMPTY,
+                    }
+                    let full = if mem.starts_with(ds.get_text(s), "/") {
+                        s
+                    } else {
+                        join_text(ds, dir, s)?
+                    }
+                    if manifest_mut(sp, idx) is Some(m) { m.llvm_libc = Some(full) }
+                },
+                None => {
+                    let m1 = key_msg(ds, cx, "build", key, "` must be a directory name")?
+                    let s = key_span(ds, cx.file, "build", "llvm-libc")
+                    let h: []u8 =
+                        "write e.g. `llvm-libc = \"../llvm-libc\"` (relative to charmi.toml)"
+                    err(ds, m1, s, "not a non-empty string", h)?
+                },
+            }
+        } else {
+            ignored(ds, cx, "build", key)?
+        }
+    }
+    Ok()
+}
+
+/// The `-f` flags `c_flags` may hold (D-2063: a short, checked list).
+const C_FLAGS_F: [_][]u8 = [
+    "-fPIC",
+    "-fno-PIC",
+    "-fno-strict-aliasing",
+    "-fwrapv",
+    "-fno-omit-frame-pointer",
+    "-fvisibility=hidden",
+    "-fno-common",
+    "-fno-builtin",
+    "-ffunction-sections",
+    "-fdata-sections",
+]
+
+/// Whether `f` is a `c_flags` entry charmc accepts: `-DNAME[=V]`,
+/// `-UNAME`, `-std=...`, `-O...`, `-g`, `-W...` or one of `C_FLAGS_F`.
+/// `-I` is `c_include`'s, so that its paths are relative to charmi.toml.
+pub fn c_flag_ok(f: []u8) bool {
+    if f.len < 2 { return false }
+    if mem.starts_with(f, "-D") or mem.starts_with(f, "-U") { return f.len > 2 }
+    if mem.starts_with(f, "-std=") or mem.starts_with(f, "-O") { return true }
+    // `-Wall`, `-Wno-x`, `-Werror=x`: never `-Wp,` / `-Wa,` / `-Wl,`, which pass
+    // flags that write files or read outside the package.
+    if mem.starts_with(f, "-W") {
+        if mem.index_of(f, 44).is_some() or f.len < 3 { return false }
+        return true
+    }
+    if f == "-g" { return true }
+    for a in &C_FLAGS_F {
+        if mem.eql(f, a) { return true }
+    }
+    false
+}
+
+const GEN_KEYS: [_][]u8 = ["name", "module", "inputs", "limit_steps"]
+
+const GEN_KEY_HELPS: [_][]u8 = [
+    "did you mean `name`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `module`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `inputs`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+    "did you mean `limit_steps`?  A generator takes `name`, `module`, `inputs` and `limit_steps`",
+]
+
+const GEN_HELP: []u8 =
+    "write `[[build.generate]]` with `name = \"tables\"`, `module = \"tools.tables\"` and `inputs = [\"data/*.csv\"]` below it"
+
+// `[[build.generate]]` (D-2266): each entry a table with `name`, `module`, `inputs` (globs, optional) and
+// `limit_steps` (optional); D004 for anything else, with a help.
+fn read_generators(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    n: u32,
+) Abort!void {
+    let s = key_span(ds, cx.file, "build", "generate")
+    let gkey = ds.text("generate")?
+    let top = doc.node(n)
+    if not kind_is(top.kind, Kind.Array) {
+        let m1 = key_msg(ds, cx, "build", gkey, "` must be an array of tables")?
+        err(ds, m1, s, "not `[[build.generate]]`", GEN_HELP)?
+        return Ok()
+    }
+    var e = top.first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let t = doc.node(en.val)
+        var g = Generator {
+            name: diagnostics.EMPTY,
+            module: diagnostics.EMPTY,
+            first_input: 0,
+            n_inputs: 0,
+            limit_steps: GEN_DEFAULT_STEPS
+        }
+        defer var globs = List(Text).init(ds.alloc())
+        var ok = kind_is(t.kind, Kind.Table)
+        var have_name = false
+        var have_module = false
+        var name_span = s
+        if not ok {
+            let m1 = key_msg(ds, cx, "build", gkey, "` must hold tables")?
+            err(ds, m1, s, "not a table", GEN_HELP)?
+        }
+        var k = if ok { t.first } else { NONE_ID }
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            defer var kbuf = List(u8).init(ds.alloc())
+            kbuf.extend_from_slice(ds.get_text(ke.key))?
+            let kname = kbuf.as_slice()
+            let v = doc.node(ke.val)
+            let at = key_span(ds, cx.file, "build.generate", kname)
+            if kname == "name" or kname == "module" {
+                match str_of(doc, ke.val) {
+                    Some(x) => {
+                        let text = ds.get_text(x)
+                        let good = if kname == "name" {
+                            gen_name_ok(text)
+                        } else {
+                            module_path_ok(text)
+                        }
+                        if not good {
+                            let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not accepted")?
+                            let h: []u8 = if kname == "name" {
+                                "a generator's name is its directory below `target/gen/`: letters, digits, `-` and `_`, e.g. `name = \"tables\"`"
+                            } else {
+                                "write the module's path as dotted names, e.g. `module = \"tools.tables\"`"
+                            }
+                            err(ds, m1, at, "not a valid value", h)?
+                            ok = false
+                        } else if kname == "name" {
+                            g.name = x
+                            have_name = true
+                            name_span = at
+                        } else {
+                            g.module = x
+                            have_module = true
+                        }
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, "build.generate", ke.key, "` must be a string")?
+                        err(ds, m1, at, "not a string", GEN_HELP)?
+                        ok = false
+                    },
+                }
+            } else if kname == "inputs" {
+                var good = kind_is(v.kind, Kind.Array)
+                if good {
+                    var a = v.first
+                    while a != NONE_ID {
+                        let ae = doc.entry(a) ?? break
+                        a = ae.next
+                        match str_of(doc, ae.val) {
+                            Some(x) => if x.len == 0 { good = false } else { globs.push(x)? },
+                            None => { good = false },
+                        }
+                    }
+                }
+                if not good {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a list of non-empty strings",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a list of strings",
+                        "write e.g. `inputs = [\"data/*.csv\"]` (paths and `*` globs relative to charmi.toml)",
+                    )?
+                    ok = false
+                }
+            } else if kname == "limit_steps" {
+                if kind_is(v.kind, Kind.Int) and
+                    not v.big and
+                    v.int > 0 and
+                    v.int <= 4611686018427387904 {
+                    g.limit_steps = u64.try_from(v.int) ?? GEN_DEFAULT_STEPS
+                } else {
+                    let m1 = key_msg(
+                        ds,
+                        cx,
+                        "build.generate",
+                        ke.key,
+                        "` must be a positive whole number",
+                    )?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not a step count",
+                        "the comptime evaluator's step limit for this generator, e.g. `limit_steps = 1000000`; the default is 100000000",
+                    )?
+                    ok = false
+                }
+            } else {
+                let m1 = key_msg(ds, cx, "build.generate", ke.key, "` is not a key of a generator")?
+                var h: []u8 = "a generator takes `name`, `module`, `inputs` and `limit_steps`"
+                for i in 0..GEN_KEYS.len {
+                    if mem.starts_with(GEN_KEYS[i], kname) or mem.starts_with(kname, GEN_KEYS[i]) {
+                        h = GEN_KEY_HELPS[i]
+                    }
+                }
+                err(ds, m1, at, "unknown key", h)?
+                ok = false
+            }
+        }
+        if ok and not (have_name and have_module) {
+            let m1 = key_msg(ds, cx, "build", gkey, "` needs `name` and `module`")?
+            err(ds, m1, s, "an incomplete generator", GEN_HELP)?
+            ok = false
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            var dup = false
+            for prev in m.generators.as_slice() {
+                if ds.get_text(prev.name) == ds.get_text(g.name) {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                errdefer var gname_buf = List(u8).init(ds.alloc())
+                put(&mut gname_buf, ds.get_text(g.name))?
+                let m1 = key_msg(ds, cx, "build", gkey, "` repeats generator `")?
+                errdefer var full = List(u8).init(ds.alloc())
+                put(&mut full, ds.get_text(m1))?
+                put(&mut full, &gname_buf)?
+                put(&mut full, "`")?
+                gname_buf.deinit()
+                let msg = ds.text(&full)?
+                full.deinit()
+                err(
+                    ds,
+                    msg,
+                    name_span,
+                    "a duplicate generator name",
+                    "choose a distinct `name` for each `[[build.generate]]` (it names the `target/gen/NAME/` directory)",
+                )?
+                ok = false
+            }
+        }
+        if ok and manifest_mut(sp, idx) is Some(m) {
+            g.first_input = m.generator_inputs.len()
+            g.n_inputs = globs.len()
+            for x in globs.as_slice() { m.generator_inputs.push(x)? }
+            m.generators.push(g)?
+        }
+    }
+    Ok()
+}
+
+/// A dotted module path: identifiers (letters, digits, `_`, not starting with a digit) joined by `.`.
+fn module_path_ok(t: []u8) bool {
+    if t.len == 0 { return false }
+    var start = true
+    for b in t {
+        if b == b'.' {
+            if start { return false }
+            start = true
+            continue
+        }
+        let letter = (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or b == b'_'
+        let digit = b >= b'0' and b <= b'9'
+        if not (letter or (digit and not start)) { return false }
+        start = false
+    }
+    not start
+}
+
+fn gen_name_ok(t: []u8) bool {
+    if t.len == 0 { return false }
+    for b in t {
+        let letter = (b >= b'a' and b <= b'z') or
+            (b >= b'A' and b <= b'Z') or
+            (b >= b'0' and b <= b'9')
+        if not (letter or b == b'-' or b == b'_') { return false }
+    }
+    true
+}
+
+const C_KEYS: [_][]u8 = ["c_sources", "c_include", "c_flags"]
+
+const C_KEY_HELPS: [_][]u8 = [
+    "write e.g. `c_sources = [\"src/*.c\"]` (paths and `*` globs relative to charmi.toml)",
+    "write e.g. `c_include = [\"include\"]` (directories relative to charmi.toml)",
+    "write e.g. `c_flags = [\"-DFAST=1\", \"-std=c11\"]`",
+]
+
+/// D004 at `at` (the `system_libs` key) for the removed `[build] system_libs` feature, in `[build]`,
+/// `[build.system_libs.NAME]` or `[targets."T"]`: Charmi links statically.
+fn removed_system_libs(ds: &mut Diagnostics, at: ?Span) Abort!void {
+    let msg = ds.text("`[build] system_libs` was removed: Charmi links statically")?
+    err(
+        ds,
+        msg,
+        at,
+        "removed key",
+        "vendor the library (third_party/deps.toml, as std.sqlite3 is) or link its static archive with `link_args = [\"path/libNAME.a\"]`",
+    )
+}
+
+fn c_key_index(k: []u8) ?usize {
+    for i in 0..C_KEYS.len {
+        if mem.eql(k, C_KEYS[i]) { return Some(i) }
+    }
+    None
+}
+
+// `[build] c_sources | c_include | c_flags` (D-2058), key `ci`
+// of `C_KEYS`: a list of non-empty strings, each flag of `c_flags` one
+// `c_flag_ok` accepts, into the manifest's list of that name; D004 with a
+// help otherwise.
+fn read_c_key(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    key: Text,
+    ci: usize,
+    n: u32,
+) Abort!void {
+    defer var items = List(Text).init(ds.alloc())
+    var ok = true
+    let x = doc.node(n)
+    if kind_is(x.kind, Kind.Array) {
+        var e = x.first
+        while e != NONE_ID {
+            let en = doc.entry(e) ?? break
+            e = en.next
+            match str_of(doc, en.val) {
+                Some(t) => if t.len == 0 { ok = false } else { items.push(t)? },
+                None => { ok = false },
+            }
+        }
+    } else {
+        ok = false
+    }
+    let kname = *(C_KEYS.get(ci) ?? return Ok())
+    let khelp = *(C_KEY_HELPS.get(ci) ?? return Ok())
+    let s = key_span(ds, cx.file, "build", kname)
+    if not ok {
+        let m1 = key_msg(ds, cx, "build", key, "` must be a list of non-empty strings")?
+        err(ds, m1, s, "not a list of strings", khelp)?
+        return Ok()
+    }
+    if ci == 2 {
+        for t in items.as_slice() {
+            if c_flag_ok(ds.get_text(t)) { continue }
+            let mm = ds.mark()
+            ds.push("`")?
+            ds.push_text(t)?
+            ds.push("` in `[build] c_flags` is not an accepted C flag")?
+            let m1 = ds.since(mm)
+            let h: []u8 = if mem.starts_with(ds.get_text(t), "-I") {
+                "name include directories in `c_include`, e.g. `c_include = [\"include\"]` (relative to charmi.toml)"
+            } else if mem.starts_with(ds.get_text(t), "-l") or
+                mem.starts_with(ds.get_text(t), "-L") {
+                "libraries go in `link_args = [\"-lNAME\"]` (or a static archive, `link_args = [\"path/libNAME.a\"]`)"
+            } else {
+                "`c_flags` takes `-DNAME[=VALUE]`, `-UNAME`, `-std=`, `-O`, `-g`, `-W` and a short list of `-f` flags (`-fPIC`, `-fwrapv`, `-fvisibility=hidden`, ...)"
+            }
+            err(ds, m1, s, "a flag that is not accepted", h)?
+            return Ok()
+        }
+    }
+    if manifest_mut(sp, idx) is Some(m) {
+        let dest = if ci == 0 {
+            &mut m.c_sources
+        } else if ci == 1 {
+            &mut m.c_include
+        } else {
+            &mut m.c_flags
+        }
+        for t in items.as_slice() { dest.push(t)? }
+    }
+    Ok()
+}
+
+// A `leak_check` / `leak-check` value of `[table]` (D-255, D-512):
+// `true`, `false` or `"all"`; Unset after a D004 for anything else.
+fn leak_check_of(
+    ds: &mut Diagnostics,
+    doc: &Doc,
+    cx: Ctx,
+    table: []u8,
+    key: Text,
+    n: u32,
+) Abort!LeakCheck {
+    let lc = match bool_of(doc, n) {
+        Some(true) => LeakCheck.On,
+        Some(false) => LeakCheck.Off,
+        None => match str_of(doc, n) {
+            Some(s) => if ds.get_text(s) == "all" { LeakCheck.All } else { LeakCheck.Unset },
+            None => LeakCheck.Unset,
+        },
+    }
+    if match lc { LeakCheck.Unset => true, _ => false } {
+        let m1 = key_msg(ds, cx, table, key, "` must be `true`, `false` or `\"all\"`")?
+        let s = key_span(ds, cx.file, table, ds.get_text(key))
+        let mark = ds.mark()
+        ds.push("write `")?
+        ds.push_text(key)?
+        ds.push(" = true`, or `")?
+        ds.push_text(key)?
+        ds.push(" = \"all\"` to check the C allocator of `c-malloc = \"charmi\"` too")?
+        let h = ds.since(mark)
+        let l = ds.text("not a boolean or \"all\"")?
+        let no_labels: [_]diagnostics.Label = []
+        let no_notes: [_]Text = []
+        ds.error_full("D004", m1, s, l, &no_labels, &no_notes, Some(h))?
+    }
+    Ok(lc)
+}
+
+// `[profile.NAME]` tables (D-2027) into the manifest's `profiles`: each
+// key checked; then every `inherits` must name a profile and end in a
+// built-in one.
+fn read_profiles(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name = en.key
+        defer var table = List(u8).init(ds.alloc())
+        table.extend_from_slice("profile.")?
+        table.extend_from_slice(ds.get_text(name))?
+        let tn = table.as_slice()
+        if not kind_is(doc.node(en.val).kind, Kind.Table) {
+            let m1 = msg3(ds, "`profile.", name, "` must be a table (`[profile.")?
+            let m2 = append(ds, m1, name, "]`)")?
+            let at = key_span(ds, cx.file, "profile", ds.get_text(name))
+            err(
+                ds,
+                m2,
+                at,
+                "not a table",
+                "write a table header with its keys below, e.g. `[profile.release]`",
+            )?
+            continue
+        }
+        if not is_profile_name(ds.get_text(name)) {
+            let m1 = msg3(
+                ds,
+                "`[profile.",
+                name,
+                "]`: a profile name is a directory name of `target/`",
+            )?
+            let at = key_span(ds, cx.file, tn, "")
+            err(
+                ds,
+                m1,
+                at,
+                "not a profile name",
+                "use letters, digits, `-` and `_`, e.g. `[profile.bench]`",
+            )?
+            continue
+        }
+        var spec = ProfileSpec {
+            name: name,
+            inherits: None,
+            opt_level: None,
+            debug: None,
+            static: Flag.Unset,
+            leak_check: LeakCheck.Unset,
+        }
+        let builtin = builtin_profile(ds.get_text(name)).is_some()
+        var k = doc.node(en.val).first
+        while k != NONE_ID {
+            let ke = doc.entry(k) ?? break
+            k = ke.next
+            let key = ke.key
+            defer var kbuf = List(u8).init(ds.alloc())
+            kbuf.extend_from_slice(ds.get_text(key))?
+            let kt = kbuf.as_slice()
+            let at = key_span(ds, cx.file, tn, kt)
+            let x = doc.node(ke.val)
+            if kt == "opt-level" {
+                var level: ?u8 = None
+                if kind_is(x.kind, Kind.Int) and not x.big and x.int >= 0 and x.int <= 3 {
+                    level = Some(x.int.truncate(u8))
+                } else if kind_is(x.kind, Kind.Str) and ds.get_text(x.text) == "s" {
+                    level = Some(OPT_SIZE)
+                }
+                if level.is_none() {
+                    let m1 = key_msg(ds, cx, tn, key, "` must be 0, 1, 2, 3 or `\"s\"`")?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not an optimization level",
+                        "write `opt-level = 3` for the fastest code or `opt-level = \"s\"` for the smallest",
+                    )?
+                }
+                spec.opt_level = level
+            } else if kt == "debug" or kt == "static" {
+                match bool_of(doc, ke.val) {
+                    Some(b) => if kt == "debug" {
+                        spec.debug = Some(b)
+                    } else {
+                        spec.static = if b { Flag.Yes } else { Flag.No }
+                    },
+                    None => {
+                        let m1 = key_msg(ds, cx, tn, key, "` must be `true` or `false`")?
+                        let h: []u8 = if kt == "debug" {
+                            "write `debug = true` for debug information (`-g`)"
+                        } else {
+                            "write `static = true` for a static executable linked against LLVM-libc"
+                        }
+                        err(ds, m1, at, "not a boolean", h)?
+                    },
+                }
+            } else if kt == "leak-check" {
+                spec.leak_check = leak_check_of(ds, doc, cx, tn, key, ke.val)?
+            } else if kt == "inherits" {
+                let v = str_of(doc, ke.val)
+                if builtin {
+                    let m1 = key_msg(ds, cx, tn, key, "`: a built-in profile inherits nothing")?
+                    err(
+                        ds,
+                        m1,
+                        at,
+                        "not allowed here",
+                        "remove the line; to start from another profile, make a profile of your own, e.g. `[profile.bench]` with `inherits = \"release\"`",
+                    )?
+                } else if v.is_none() {
+                    let m1 = key_msg(ds, cx, tn, key, "` must be a profile's name")?
+                    err(ds, m1, at, "not a string", "write e.g. `inherits = \"release\"`")?
+                } else {
+                    spec.inherits = v
+                }
+            } else {
+                let m1 = key_msg(ds, cx, tn, key, "` is ignored")?
+                let mark = ds.mark()
+                if kt == "opt_level" or kt == "leak_check" or kt == "opt" {
+                    ds.push("did you mean `")?
+                    ds.push(if kt == "leak_check" { "leak-check" } else { "opt-level" })?
+                    ds.push("`? ")?
+                }
+                ds.push(
+                    "a profile sets `opt-level`, `debug`, `static`, `leak-check` and `inherits`",
+                )?
+                let h = ds.since(mark)
+                ds.note(m1, at, Some(h))?
+            }
+        }
+        if manifest_mut(sp, idx) is Some(m) { m.profiles.push(spec)? }
+    }
+    // Every `inherits` names a profile, and the chain ends in a built-in.
+    let specs = match sp.manifests.get(idx as usize) {
+        Some(m) => m.profiles.as_slice(),
+        None => return Ok(),
+    }
+    var cycle_reported = false
+    for spec in specs {
+        let parent = spec.inherits ?? continue
+        if resolve_profile(ds, specs, ds.get_text(spec.name)).is_some() { continue }
+        defer var table = List(u8).init(ds.alloc())
+        table.extend_from_slice("profile.")?
+        table.extend_from_slice(ds.get_text(spec.name))?
+        let inh = ds.text("inherits")?
+        let at = key_span(ds, cx.file, &table, "inherits")
+        let known = find_profile(ds, specs, ds.get_text(parent)).is_some() or
+            builtin_profile(ds.get_text(parent)).is_some()
+        if not known {
+            let m0 = key_msg(ds, cx, &table, inh, "` names `")?
+            let m1 = append(ds, m0, parent, "`, which is not a profile")?
+            err(
+                ds,
+                m1,
+                at,
+                "no such profile",
+                "inherit `dev`, `release`, `small` or a `[profile.NAME]` of this file",
+            )?
+            continue
+        }
+        // The parent exists but does not resolve: `spec` is on a cycle
+        // (reported once, at its first profile), or inherits from a broken
+        // profile (reported there).
+        if cycle_reported or not on_cycle(ds, specs, spec) { continue }
+        cycle_reported = true
+        // `a` inherits `b` inherits `a`, while ds is only read.
+        defer var chain = List(u8).init(ds.alloc())
+        chain.extend_from_slice(ds.get_text(spec.name))?
+        var cur = parent_of(ds, spec)
+        for steps in 0..MAX_INHERITS {
+            chain.extend_from_slice("` inherits `")?
+            chain.extend_from_slice(cur)?
+            if cur == ds.get_text(spec.name) { break }
+            let own = find_profile(ds, specs, cur) ?? break
+            cur = parent_of(ds, own)
+        }
+        let mark = ds.mark()
+        ds.push("`")?
+        ds.push(&table)?
+        ds.push(".inherits` in `")?
+        ds.push_text(cx.path)?
+        ds.push("` makes a cycle: `")?
+        ds.push(&chain)?
+        ds.push("`")?
+        let m1 = ds.since(mark)
+        err(
+            ds,
+            m1,
+            at,
+            "a cycle",
+            "make one profile of the cycle inherit a built-in one (`dev`, `release` or `small`), or remove its `inherits`",
+        )?
+    }
+    Ok()
+}
+
+// Whether `spec`'s `inherits` chain comes back to it.
+fn on_cycle(ds: &Diagnostics, specs: []ProfileSpec, spec: ProfileSpec) bool {
+    var cur = parent_of(ds, spec)
+    for steps in 0..MAX_INHERITS {
+        if cur == ds.get_text(spec.name) { return true }
+        let own = find_profile(ds, specs, cur) ?? return false
+        cur = parent_of(ds, own)
+    }
+    false
+}
+
+/// The refusal of a command run outside a package (no `charmi.toml` here or above), with its help, as
+/// every command words it (no `error: ` before it, no newline after it).  `file` names what the command
+/// also takes instead (`a FILE`, `a FILE or a DIR`; empty when it works on a package only).
+pub fn not_in_package(o: &mut List(u8), command: []u8, file: []u8) Abort!void {
+    if file.len == 0 {
+        diagnostics.add(o, "`charmi ")?
+        diagnostics.add(o, command)?
+        diagnostics.add(
+            o,
+            "` works on a package, and there is no charmi.toml here or above\n  = help: make a package with `charmi init`, or cd into one",
+        )?
+        return Ok()
+    }
+    diagnostics.add(o, "`")?
+    diagnostics.add(o, command)?
+    diagnostics.add(o, "` needs ")?
+    diagnostics.add(o, file)?
+    diagnostics.add(
+        o,
+        ", or must run inside a package (a directory with `charmi.toml`, here or above)\n  = help: make one with `charmi new NAME`, or name a file: `charmi ",
+    )?
+    diagnostics.add(o, command)?
+    diagnostics.add(o, " FILE.charmi`")
+}
+
+/// A profile's name is one directory of `target/`: letters, digits, `-`, `_`.
+pub fn is_profile_name(n: []u8) bool {
+    if n.len == 0 { return false }
+    for c in n {
+        let ok = (c >= b'a' and c <= b'z') or
+            (c >= b'A' and c <= b'Z') or
+            (c >= b'0' and c <= b'9') or
+            c == b'-' or
+            c == b'_'
+        if not ok { return false }
+    }
+    true
+}
+
+/// `os.path.join(a, b)` of pool texts (b relative).
+pub fn join_text(ds: &mut Diagnostics, a: Text, b: Text) Abort!Text {
+    let at = ds.get_text(a)
+    if at.len == 0 { return Ok(b) }
+    let sep: []u8 = if mem.ends_with(at, "/") { "" } else { "/" }
+    let x = append(ds, a, diagnostics.EMPTY, sep)?
+    append(ds, x, b, "")
+}
+
+// Whether a `[cache]` key names a credential (which must not be committed).
+fn credential_key(k: []u8) bool {
+    k is "token" | "password" | "secret" | "auth" | "headers" | "credentials"
+}
+
+// `[cache]` (phase 12l, D-2093): `remote = "URL"`.  Credentials never go in
+// charmi.toml (it is committed): a key that names one, and a URL with a user,
+// password or query, are D004 (the URL itself is never printed).
+fn read_cache_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        let k = ds.get_text(key)
+        let at = key_span(ds, cx.file, "cache", k)
+        if k != "remote" {
+            if credential_key(k) {
+                let m1 = key_msg(
+                    ds,
+                    cx,
+                    "cache",
+                    key,
+                    "` would put a credential in charmi.toml, which is committed",
+                )?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "a credential",
+                    "set CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or CHARMI_REMOTE_CACHE_HEADERS (a header file) in the environment: a CI secret, or your shell profile",
+                )?
+            } else {
+                let m1 = key_msg(ds, cx, "cache", key, "` is not a known key")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "unknown key",
+                    "`[cache]` has one key, `remote = \"https://cache.example.com/charmi\"`",
+                )?
+            }
+            continue
+        }
+        let v = match str_of(doc, en.val) {
+            Some(x) => if x.len > 0 { Some(x) } else { None },
+            None => None,
+        }
+        match v {
+            Some(x) => {
+                defer var shown = List(u8).init(ds.alloc())
+                defer var what = List(u8).init(ds.alloc())
+                defer var help = List(u8).init(ds.alloc())
+                if remotecache.url_problem(ds.get_text(x), &mut shown, &mut what, &mut help) {
+                    defer var rest = List(u8).init(ds.alloc())
+                    rest.extend_from_slice("` ")?
+                    rest.extend_from_slice(&what)?
+                    let m1 = key_msg(ds, cx, "cache", key, &rest)?
+                    err(ds, m1, at, "not a usable remote cache URL", &help)?
+                } else if manifest_mut(sp, idx) is Some(m) {
+                    m.cache_remote = Some(x)
+                }
+            },
+            None => {
+                let m1 = key_msg(ds, cx, "cache", key, "` must be a URL")?
+                err(
+                    ds,
+                    m1,
+                    at,
+                    "not a non-empty string",
+                    "write e.g. `remote = \"https://cache.example.com/charmi\"` or `\"file:///mnt/cache\"`",
+                )?
+            },
+        }
+    }
+    Ok()
+}
+
+fn read_audit_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let key = en.key
+        if ds.get_text(key) != "allow_unsafe" {
+            let m1 = key_msg(ds, cx, "audit", key, "` is not a known key")?
+            let s = key_span(ds, cx.file, "audit", ds.get_text(key))
+            err(
+                ds,
+                m1,
+                s,
+                "unknown key",
+                "`[audit]` has one key, `allow_unsafe = [\"std\", \"util\"]`",
+            )?
+            continue
+        }
+        let x = doc.node(en.val)
+        var ok = kind_is(x.kind, Kind.Array)
+        var bad: ?Text = None
+        if ok {
+            var a = x.first
+            while a != NONE_ID {
+                let ae = doc.entry(a) ?? break
+                match str_of(doc, ae.val) {
+                    Some(s) => {
+                        if s.len == 0 { ok = false }
+                        if bad.is_none() and audit_pattern_problem(ds.get_text(s)).len > 0 {
+                            bad = Some(s)
+                        }
+                    },
+                    None => { ok = false },
+                }
+                a = ae.next
+            }
+        }
+        if not ok {
+            let m1 = key_msg(
+                ds,
+                cx,
+                "audit",
+                key,
+                "` must be a list of dependency names and module paths",
+            )?
+            let s = key_span(ds, cx.file, "audit", "allow_unsafe")
+            err(
+                ds,
+                m1,
+                s,
+                "not a list of strings",
+                "write e.g. `allow_unsafe = [\"std\", \"net.http.*\"]`",
+            )?
+            continue
+        }
+        if bad is Some(b) {
+            let m1 = key_msg(ds, cx, "audit", key, "` holds `")?
+            let m2 = append(ds, m1, b, "`, ")?
+            let m3 = msg3(
+                ds,
+                "",
+                m2,
+                "which is not a module path (identifiers separated by `.`, optionally ending in `.*`)",
+            )?
+            let s = key_span(ds, cx.file, "audit", "allow_unsafe")
+            err(
+                ds,
+                m3,
+                s,
+                "not a name or module-path pattern",
+                "an entry is a dependency name (`http`, `std`), a module path (`net.http.client`) or a pattern ending in `.*` (`net.http.*`)",
+            )?
+            continue
+        }
+        if manifest_mut(sp, idx) is Some(m) {
+            m.has_audit_allow = true
+            m.audit_allow.clear()
+            var a = x.first
+            while a != NONE_ID {
+                let ae = doc.entry(a) ?? break
+                let _ = m.audit_allow.push(str_of(doc, ae.val) ?? diagnostics.EMPTY)
+                a = ae.next
+            }
+        }
+    }
+    Ok()
+}
+
+// The pieces `ps` (literals and texts of the pool) concatenated, as a new
+// text.
+const Part = enum { L([]u8), T(Text) }
+
+fn cat(ds: &mut Diagnostics, ps: []Part) Abort!Text {
+    var b = List(u8).init(ds.alloc())
+    var ok = true
+    for x in ps {
+        let piece = match x {
+            Part.L(s) => s,
+            Part.T(t) => ds.get_text(t),
+        }
+        if b.extend_from_slice(piece).is_err() { ok = false }
+    }
+    let t = if ok { ds.text(&b) } else { Err(Abort.Internal) }
+    b.deinit()
+    t
+}
+
+/// A `[dependencies]` / `[dev-dependencies]` entry with no source yet.
+pub fn dep_spec(name: Text, dev: bool, manifest: Text, span: ?Span) DepSpec {
+    DepSpec {
+        name: name,
+        dev: dev,
+        manifest: manifest,
+        span: span,
+        path: None,
+        git: None,
+        rev: None,
+        tag: None,
+        branch: None,
+        version: None,
+        req: None,
+        optional: false,
+        default_features: true,
+        features: diagnostics.EMPTY,
+    }
+}
+
+/// `[dependencies]` / `[dev-dependencies]` (D-424): each entry is a table
+/// with `path` or `git` + one of `rev` / `tag` / `branch`, and `version`;
+/// unknown keys, wrong types, `path` with `git` and a key that is no
+/// identifier (or is `std`) are D004 at the key's line.
+fn read_dependency_table(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    table: Text,
+    t: u32,
+) Abort!void {
+    let dev = ds.get_text(table) == "dev-dependencies"
+    var tb = List(u8).init(ds.alloc())
+    let r = dep_entries(ds, sp, idx, doc, cx, table, t, dev, &mut tb)
+    tb.deinit()
+    r
+}
+
+fn dep_entries(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    table: Text,
+    t: u32,
+    dev: bool,
+    tb: &mut List(u8),
+) Abort!void {
+    tb.clear()
+    put(tb, ds.get_text(table))?
+    var nb = List(u8).init(ds.alloc())
+    var sub = List(u8).init(ds.alloc())
+    var hb = List(u8).init(ds.alloc())
+    var kb = List(u8).init(ds.alloc())
+    var vb = List(u8).init(ds.alloc())
+    let r = dep_entries_in(
+        ds,
+        sp,
+        idx,
+        doc,
+        cx,
+        t,
+        dev,
+        tb.as_slice(),
+        &mut nb,
+        &mut sub,
+        &mut hb,
+        &mut kb,
+        &mut vb,
+    )
+    kb.deinit()
+    vb.deinit()
+    nb.deinit()
+    sub.deinit()
+    hb.deinit()
+    r
+}
+
+/// `"URL@vX.Y"` (D-2051): splits the string form of a dependency into the repository URL (`host/user/repo` is read
+/// as `https://host/user/repo`; a URL with a scheme or `host:path` is kept) and the requirement after the last `@`.
+/// Returns (why, help), both empty when the string is good.
+pub fn split_dep_string(text: []u8, url: &mut List(u8), req: &mut List(u8)) Abort!([]u8, []u8) {
+    var at: usize = text.len
+    var i: usize = 0
+    for c in text {
+        if c == b'@' { at = i }
+        i +%= 1
+    }
+    let url_part = text.slice(0, at) ?? ""
+    let req_part = if at < text.len { text.slice(at +% 1, text.len) ?? "" } else { "" }
+    if at >= text.len {
+        return Ok(
+            (
+                "has no `@vX.Y` requirement",
+                "write `\"github.com/user/repo@v1.4\"`: the repository and the lowest tag that works",
+            ),
+        )
+    }
+    if mvs.parse_req(req_part).is_none() {
+        return Ok(
+            (
+                "has a requirement that is not a tag version",
+                "write `@v1`, `@v1.4` or `@v1.4.2` (digits after `v`), or `@v1.4.2-rc1` for exactly that pre-release; a branch or a commit is the table form: `{ git = \"URL\", branch = \"main\" }` or `rev = \"HASH\"`",
+            ),
+        )
+    }
+    let why = url_problem(url_part)
+    if why.len > 0 {
+        return Ok((why, "write the repository as `host/user/repo` or a full URL"))
+    }
+    if not has_scheme(url_part) { put(url, "https://")? }
+    put(url, url_part)?
+    put(req, req_part)?
+    Ok(("", ""))
+}
+
+/// The string form in a manifest: D004 at the entry when it is not good; true when `spec` is filled.
+fn read_string_dependency(
+    ds: &mut Diagnostics,
+    cx: Ctx,
+    sub: []u8,
+    value: Text,
+    span: ?Span,
+    spec: &mut DepSpec,
+) Abort!bool {
+    defer var vb = List(u8).init(ds.alloc())
+    put(&mut vb, ds.get_text(value))?
+    defer var url = List(u8).init(ds.alloc())
+    defer var req = List(u8).init(ds.alloc())
+    let (why, help) = split_dep_string(&vb, &mut url, &mut req)?
+    if why.len > 0 {
+        let ps: [_]Part = [
+            Part.L("the dependency `"),
+            Part.L(sub),
+            Part.L("` in `"),
+            Part.T(cx.path),
+            Part.L("` "),
+            Part.L(why),
+        ]
+        let m1 = cat(ds, &ps)?
+        err(ds, m1, span, "not a requirement", help)?
+        return Ok(false)
+    }
+    spec.git = Some(ds.text(&url)?)
+    spec.req = Some(ds.text(&req)?)
+    Ok(true)
+}
+
+/// `scheme://` or the scp-like `user@host:path` (a URL as git reads it, not a `host/user/repo` name).
+fn has_scheme(url: []u8) bool {
+    for c in url {
+        if c == b':' { return true }  // `://` or the `:` of `git@host:path`
+    }
+    false
+}
+
+fn dep_entries_in(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    idx: u32,
+    doc: &Doc,
+    cx: Ctx,
+    t: u32,
+    dev: bool,
+    tbl: []u8,
+    nb: &mut List(u8),
+    sub: &mut List(u8),
+    hb: &mut List(u8),
+    kb: &mut List(u8),
+    vb: &mut List(u8),
+) Abort!void {
+    var e = doc.node(t).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        let name_t = en.key
+        nb.clear()
+        put(nb, ds.get_text(name_t))?
+        let name = nb.as_slice()
+        var span = key_span(ds, cx.file, tbl, name)
+        sub.clear()
+        put(sub, tbl)?
+        put(sub, ".")?
+        put(sub, name)?
+        if span.is_none() { span = key_span(ds, cx.file, &sub, "") }
+        if span.is_none() { span = key_span(ds, cx.file, "", tbl) }
+        let x = doc.node(en.val)
+        if not kind_is(x.kind, Kind.Table) and not kind_is(x.kind, Kind.Str) {
+            let ps: [_]Part = [
+                Part.L("`"),
+                Part.L(tbl),
+                Part.L("."),
+                Part.L(name),
+                Part.L("` in `"),
+                Part.T(cx.path),
+                Part.L("` must be a table such as `"),
+                Part.L(name),
+                Part.L(" = { path = \"../"),
+            ]
+            let m0 = cat(ds, &ps)?
+            let ps2: [_]Part = [Part.T(m0), Part.L("\" }`")]
+            let m1 = cat(ds, &ps2)?
+            err(
+                ds,
+                m1,
+                span,
+                "not a table",
+                "a dependency is `{ path = \"DIR\" }` or `{ git = \"URL\", rev = \"HASH\" }` (spec 7.6)",
+            )?
+            continue
+        }
+        if not is_identifier(name) or name == "std" {
+            var why: []u8 = if name == "std" {
+                "is `std`, the standard library"
+            } else {
+                "is not an identifier"
+            }
+            hb.clear()
+            var dashed = false
+            for c in name {
+                if c == b'-' { dashed = true }
+            }
+            var und = List(u8).init(ds.alloc())
+            for c in name {
+                let _ = und.push(if c == b'-' { 95 } else { c })
+            }
+            if dashed and is_identifier(&und) {
+                why = "has a `-`"
+                let _ = hb.extend_from_slice("write `")
+                let _ = hb.extend_from_slice(&und)
+                let _ = hb.extend_from_slice("`: the key is the dependency's name with `-` as `_`")
+            } else {
+                let _ = hb.extend_from_slice(
+                    "the key is the module path the dependency's modules start with, e.g. `http`",
+                )
+            }
+            und.deinit()
+            let ps: [_]Part = [
+                Part.L("the dependency key `"),
+                Part.L(name),
+                Part.L("` in `"),
+                Part.T(cx.path),
+                Part.L("` "),
+                Part.L(why),
+            ]
+            let m1 = cat(ds, &ps)?
+            err(ds, m1, span, "not a package name", &hb)?
+            continue
+        }
+        var spec = dep_spec(name_t, dev, cx.path, span)
+        if kind_is(x.kind, Kind.Str) {
+            if read_string_dependency(ds, cx, &sub, x.text, span, &mut spec)? {
+                if manifest_mut(sp, idx) is Some(m) {
+                    if dev { m.dev_dependencies.push(spec) } else { m.dependencies.push(spec) }?
+                }
+            }
+            continue
+        }
+        var ok = true
+        var ke = x.first
+        while ke != NONE_ID {
+            let kn = doc.entry(ke) ?? break
+            ke = kn.next
+            kb.clear()
+            put(kb, ds.get_text(kn.key))?
+            let key = kb.as_slice()
+            let kspan = key_span(ds, cx.file, &sub, key) ?? span
+            let known = (key is "path" | "git" | "rev" | "tag" | "branch" | "version") or
+                features.is_dep_feature_key(key)
+            if not known {
+                let ps: [_]Part = [
+                    Part.L("unknown key `"),
+                    Part.T(kn.key),
+                    Part.L("` in `"),
+                    Part.L(&sub),
+                    Part.L("` of `"),
+                    Part.T(cx.path),
+                    Part.L("`"),
+                ]
+                let m1 = cat(ds, &ps)?
+                err(
+                    ds,
+                    m1,
+                    kspan,
+                    "unknown dependency key",
+                    "a dependency takes `path`, `git` with one of `rev` / `tag` / `branch`, `version`, `optional`, `features` and `default-features`",
+                )?
+                ok = false
+                continue
+            }
+            if features.is_dep_feature_key(key) {
+                if not features.read_dep_feature_key(
+                    ds,
+                    doc,
+                    cx.path,
+                    sub.as_slice(),
+                    kn.key,
+                    kn.val,
+                    kspan,
+                    &mut spec,
+                )? {
+                    ok = false
+                }
+                continue
+            }
+            let v = match str_of(doc, kn.val) {
+                Some(s) => if s.len > 0 { Some(s) } else { None },
+                None => None,
+            }
+            let vt = v ?? {
+                let ps: [_]Part = [
+                    Part.L("`"),
+                    Part.L(&sub),
+                    Part.L("."),
+                    Part.T(kn.key),
+                    Part.L("` in `"),
+                    Part.T(cx.path),
+                    Part.L("` must be a non-empty string"),
+                ]
+                let m1 = cat(ds, &ps)?
+                err(
+                    ds,
+                    m1,
+                    kspan,
+                    "not a string",
+                    "put the value in quotes, e.g. `name = \"1.2\"`",
+                )?
+                ok = false
+                continue
+            }
+            vb.clear()
+            put(vb, ds.get_text(vt))?
+            let vs = vb.as_slice()
+            if key == "path" {
+                spec.path = Some(vt)
+            } else if key == "git" {
+                spec.git = Some(vt)
+                let why2 = url_problem(vs)
+                if why2.len > 0 {
+                    let ps: [_]Part = [
+                        Part.L("`"),
+                        Part.L(&sub),
+                        Part.L(".git` in `"),
+                        Part.T(cx.path),
+                        Part.L("` "),
+                        Part.L(why2),
+                    ]
+                    let m1 = cat(ds, &ps)?
+                    err(
+                        ds,
+                        m1,
+                        kspan,
+                        "not a usable URL",
+                        "write e.g. `https://host/user/repo.git` or `file:///dir/repo.git`",
+                    )?
+                    ok = false
+                }
+            } else if key == "rev" {
+                if vs.len < 7 or vs.len > 40 or not is_hex(vs) {
+                    let ps: [_]Part = [
+                        Part.L("`"),
+                        Part.L(&sub),
+                        Part.L(".rev` in `"),
+                        Part.T(cx.path),
+                        Part.L("` must be 7 to 40 hex digits (a commit), found `"),
+                        Part.T(vt),
+                        Part.L("`"),
+                    ]
+                    let m1 = cat(ds, &ps)?
+                    err(
+                        ds,
+                        m1,
+                        kspan,
+                        "not a commit",
+                        "use `tag = \"v1\"` or `branch = \"main\"` to name a ref",
+                    )?
+                    ok = false
+                } else {
+                    hb.clear()
+                    for c in vs {
+                        let _ = hb.push(if c >= b'A' and c <= b'Z' { c +% 32 } else { c })
+                    }
+                    spec.rev = Some(ds.text(&hb)?)
+                }
+            } else if key == "tag" or key == "branch" {
+                hb.clear()
+                if ref_name_problem(vs, hb)? {
+                    let ps: [_]Part = [
+                        Part.L("`"),
+                        Part.L(&sub),
+                        Part.L("."),
+                        Part.T(kn.key),
+                        Part.L("` in `"),
+                        Part.T(cx.path),
+                        Part.L("` "),
+                        Part.L(&hb),
+                        Part.L(": `"),
+                    ]
+                    let m0 = cat(ds, &ps)?
+                    let ps2: [_]Part = [Part.T(m0), Part.T(vt), Part.L("`")]
+                    let m1 = cat(ds, &ps2)?
+                    let is_tag = key == "tag"
+                    err(
+                        ds,
+                        m1,
+                        kspan,
+                        if is_tag { "not a tag name" } else { "not a branch name" },
+                        if is_tag {
+                            "write the name of an existing tag, such as `tag = \"v1\"`"
+                        } else {
+                            "write the name of an existing branch, such as `branch = \"main\"`"
+                        },
+                    )?
+                    ok = false
+                } else if key == "tag" {
+                    spec.tag = Some(vt)
+                } else {
+                    spec.branch = Some(vt)
+                }
+            } else {
+                spec.version = Some(vt)
+            }
+        }
+        if not ok { continue }
+        var refs: u32 = 0
+        if spec.rev.is_some() { refs +%= 1 }
+        if spec.tag.is_some() { refs +%= 1 }
+        if spec.branch.is_some() { refs +%= 1 }
+        let head: [_]Part = [
+            Part.L("`"),
+            Part.L(&sub),
+            Part.L("` in `"),
+            Part.T(cx.path),
+            Part.L("` "),
+        ]
+        if spec.path.is_some() and spec.git.is_some() {
+            let m0 = cat(ds, &head)?
+            let ps: [_]Part = [Part.T(m0), Part.L("has both `path` and `git`")]
+            let m1 = cat(ds, &ps)?
+            err(ds, m1, span, "two sources", "a dependency has one source: remove one of them")?
+            continue
+        }
+        if spec.path.is_none() and spec.git.is_none() {
+            let m0 = cat(ds, &head)?
+            let ps: [_]Part = [Part.T(m0), Part.L("has neither `path` nor `git`")]
+            let m1 = cat(ds, &ps)?
+            hb.clear()
+            put(hb, "write `")?
+            put(hb, name)?
+            put(hb, " = { path = \"../")?
+            put(hb, name)?
+            put(hb, "\" }`")?
+            err(ds, m1, span, "no source", &hb)?
+            continue
+        }
+        if spec.path.is_some() and refs > 0 {
+            let m0 = cat(ds, &head)?
+            let ps: [_]Part = [
+                Part.T(m0),
+                Part.L("is a path dependency with `rev`, `tag` or `branch`"),
+            ]
+            let m1 = cat(ds, &ps)?
+            err(ds, m1, span, "a ref of a path", "remove the ref, or use `git`")?
+            continue
+        }
+        if spec.git.is_some() and refs != 1 {
+            let m0 = cat(ds, &head)?
+            hb.clear()
+            put(hb, "must have exactly one of `rev`, `tag` and `branch`, found ")?
+            diagnostics.add_u64(hb, refs as u64)?
+            let ps: [_]Part = [Part.T(m0), Part.L(&hb)]
+            let m1 = cat(ds, &ps)?
+            err(
+                ds,
+                m1,
+                span,
+                "needs one ref",
+                "write e.g. `rev = \"0123abc\"`, `tag = \"v1\"` or `branch = \"main\"`",
+            )?
+            continue
+        }
+        if spec.version is Some(vt) and parse_requirement(ds.get_text(vt)).is_none() {
+            let ps: [_]Part = [
+                Part.L("`"),
+                Part.L(&sub),
+                Part.L(".version` in `"),
+                Part.T(cx.path),
+                Part.L("` must be a version requirement such as `\"1.2\"`, found `"),
+                Part.T(vt),
+                Part.L("`"),
+            ]
+            let m1 = cat(ds, &ps)?
+            err(
+                ds,
+                m1,
+                span,
+                "not a version requirement",
+                "digits separated by dots, optionally after `^`",
+            )?
+            continue
+        }
+        if manifest_mut(sp, idx) is Some(m) {
+            if dev { m.dev_dependencies.push(spec) } else { m.dependencies.push(spec) }?
+        }
+    }
+    Ok()
+}
+
+// -- building the search path -------------------------------------------------
+
+/// `os.path.normpath` (POSIX) of `p` into `out` (cleared): relative paths
+/// keep their leading `..`.
+pub fn normpath(p: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var lead: usize = 0
+    while lead < p.len and byte(p, lead) == '/' { lead +%= 1 }
+    let abs = lead > 0
+    put(out, if lead == 2 { "//" } else if lead > 0 { "/" } else { "" })?
+    let base = out.len()
+    for seg in str.split(p.slice(lead, p.len) ?? "", b'/') {
+        if seg.len == 0 or seg == "." {} else if seg == ".." {
+            // The last segment, if any and not `..`.
+            let cur = out.as_slice().slice(base, out.len()) ?? ""
+            var k = cur.len
+            while k > 0 and byte(cur, k -% 1) != '/' { k -%= 1 }
+            let last = cur.slice(k, cur.len) ?? ""
+            if cur.len > 0 and last != ".." {
+                let cut = if k > 0 { base +% k -% 1 } else { base }
+                out.truncate(cut)
+            } else if not abs {
+                if out.len() > base { put(out, "/")? }
+                put(out, "..")?
+            }
+        } else {
+            if out.len() > base { put(out, "/")? }
+            put(out, seg)?
+        }
+    }
+    if out.len() == 0 { put(out, ".")? }
+    Ok()
+}
+
+/// `os.path.join(a, b)` then `normpath`, as a text.
+fn norm_join(ds: &mut Diagnostics, a: []u8, b: []u8) Abort!Text {
+    var j = List(u8).init(ds.alloc())
+    var o = List(u8).init(ds.alloc())
+    var r: Abort!void = Ok()
+    if mem.starts_with(b, "/") or a.len == 0 {
+        r = put(&mut j, b)
+    } else {
+        r = put(&mut j, a)
+        if r.is_ok() and not mem.ends_with(a, "/") { r = put(&mut j, "/") }
+        if r.is_ok() { r = put(&mut j, b) }
+    }
+    if r.is_ok() { r = normpath(&j, &mut o) }
+    let t = match r {
+        Ok(_) => ds.text(&o),
+        Err(e) => Err(e),
+    }
+    j.deinit()
+    o.deinit()
+    t
+}
+
+fn real_text(ds: &mut Diagnostics, p: []u8) Abort!Text {
+    var o = List(u8).init(ds.alloc())
+    let ok = inputs.realpath(ds, if p.len == 0 { "." } else { p }, &mut o)
+    let t = if ok { ds.text(&o) } else { ds.text(p) }
+    o.deinit()
+    t
+}
+
+/// Appends the root `dir` (its real path computed) to `sp.roots`.
+fn add_root(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    dir: Text,
+    prefix: Text,
+    kind: RootKind,
+    pkg: ?u32,
+) Abort!void {
+    var buf = List(u8).init(ds.alloc())
+    let ok = buf.extend_from_slice(ds.get_text(dir)).is_ok()
+    let real = if ok { real_text(ds, &buf) } else { Err(Abort.Internal) }
+    buf.deinit()
+    sp.roots.push(SourceRoot { dir: dir, real: real?, prefix: prefix, kind: kind, pkg: pkg })
+}
+
+/// The `charmi.toml` in `start_dir` or above, as a text: relative to the
+/// working directory (with `..` steps when it is not below it) when
+/// `start_dir` is relative, else absolute.
+pub fn find_manifest(env: &Env, ds: &mut Diagnostics, start_dir: []u8) Abort!?Text {
+    let sd: []u8 = if start_dir.len == 0 { "." } else { start_dir }
+    var cur = List(u8).init(ds.alloc())
+    var cand = List(u8).init(ds.alloc())
+    var cwd = List(u8).init(ds.alloc())
+    let r = find_in(env, ds, sd, &mut cur, &mut cand, &mut cwd)
+    cur.deinit()
+    cand.deinit()
+    cwd.deinit()
+    r
+}
+
+fn find_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sd: []u8,
+    cur: &mut List(u8),
+    cand: &mut List(u8),
+    cwd: &mut List(u8),
+) Abort!?Text {
+    if not sys.cwd_into(cwd) { return Ok(None) }
+    if mem.starts_with(sd, "/") {
+        normpath(sd, cur)?
+    } else {
+        var j = List(u8).init(ds.alloc())
+        let r = put(&mut j, &cwd)
+        let r2 = if r.is_ok() { put(&mut j, "/") } else { r }
+        let r3 = if r2.is_ok() { put(&mut j, sd) } else { r2 }
+        let r4 = if r3.is_ok() { normpath(&j, cur) } else { r3 }
+        j.deinit()
+        r4?
+    }
+    loop {
+        cand.clear()
+        put(cand, &cur)?
+        if not mem.ends_with(cur.as_slice(), "/") { put(cand, "/")? }
+        put(cand, MANIFEST_NAME)?
+        if inputs.isfile(env, ds, &cand) {
+            if mem.starts_with(sd, "/") { return Ok(Some(ds.text(cand.as_slice())?)) }
+            let c = cwd.as_slice()
+            let s = cand.as_slice()
+            if c == "/" { return Ok(Some(ds.text(s.slice(1, s.len) ?? s)?)) }
+            if mem.starts_with(s, c) and byte(s, c.len) == '/' {
+                return Ok(Some(ds.text(s.slice(c.len +% 1, s.len) ?? s)?))
+            }
+            // Beside or above the working directory: `../m/charmi.toml`, as
+            // the user spelled the start (not an absolute path in diagnostics).
+            defer var rel = List(u8).init(ds.alloc())
+            inputs.relative_from(c, s, &mut rel)?
+            return Ok(Some(ds.text(&rel)?))
+        }
+        let before = cur.len()
+        // dirname
+        var k = cur.len()
+        while k > 0 and byte(&cur, k -% 1) != '/' { k -%= 1 }
+        var e = k
+        while e > 1 and byte(&cur, e -% 1) == '/' { e -%= 1 }
+        cur.truncate(e)
+        if cur.len() == before or cur.len() == 0 { return Ok(None) }
+    }
+}
+
+/// The search path: the package's roots and `[source] path` (relative to
+/// charmi.toml) with a manifest, else `entry_dir`; then `cli_paths`; then
+/// std (D-100).  Dependencies (`graph`) are 8x's (deps.py).
+pub fn make_search_path(
+    ds: &mut Diagnostics,
+    manifest: ?u32,
+    sp: &mut SearchPath,
+    entry_dir: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    make_search_path_with(ds, manifest, sp, entry_dir, cli_paths, None)
+}
+
+/// `make_search_path` with the dependencies of `graph` (deps.Graph.install)
+/// between the `-I` roots and std.
+fn make_search_path_with(
+    ds: &mut Diagnostics,
+    manifest: ?u32,
+    sp: &mut SearchPath,
+    entry_dir: []u8,
+    cli_paths: []Text,
+    graph: ?&deps.Graph,
+) Abort!void {
+    sp.manifest = manifest
+    let root_pkg = sp.root_pkg
+    match manifest {
+        Some(mi) => {
+            let (mdir, name, version) = match sp.manifests.get(mi as usize) {
+                Some(m) => (m.dir, m.name, m.version),
+                None => return Err(Abort.Internal),
+            }
+            let mreal = {
+                var b = List(u8).init(ds.alloc())
+                let ok = b.extend_from_slice(ds.get_text(mdir)).is_ok()
+                let t = if ok { real_text(ds, &b) } else { Err(Abort.Internal) }
+                b.deinit()
+                t?
+            }
+            if sp.packages.get_mut(root_pkg as usize) is Some(p) {
+                p.dir = mdir
+                p.real = mreal
+                p.manifest = Some(mi)
+                if name is Some(n) {
+                    p.name = n
+                }
+                if version is Some(v) {
+                    p.version = v
+                }
+            }
+            var dirs = List(Text).init(ds.alloc())
+            var kinds = List(bool).init(ds.alloc())
+            if sp.manifests.get(mi as usize) is Some(m) {
+                for r in m.roots.as_slice() {
+                    let _ = dirs.push(r)
+                    let _ = kinds.push(true)
+                }
+                for r in m.path_entries.as_slice() {
+                    let _ = dirs.push(r)
+                    let _ = kinds.push(false)
+                }
+            }
+            var i: usize = 0
+            var res: Abort!void = Ok()
+            while i < dirs.len() and res.is_ok() {
+                let d = *(dirs.get(i) ?? break)
+                let own = *(kinds.get(i) ?? break)
+                var a = List(u8).init(ds.alloc())
+                var b = List(u8).init(ds.alloc())
+                let ok = a.extend_from_slice(ds.get_text(mdir)).is_ok() and
+                    b.extend_from_slice(ds.get_text(d)).is_ok()
+                let t = if ok {
+                    norm_join(ds, &a, &b)
+                } else {
+                    Err(Abort.Internal)
+                }
+                a.deinit()
+                b.deinit()
+                res = match t {
+                    Ok(tt) => add_root(
+                        ds,
+                        sp,
+                        tt,
+                        diagnostics.EMPTY,
+                        if own { RootKind.Package } else { RootKind.Path },
+                        Some(root_pkg),
+                    ),
+                    Err(e) => Err(e),
+                }
+                i +%= 1
+            }
+            dirs.deinit()
+            kinds.deinit()
+            res?
+        },
+        None => {
+            let d = ds.text(if entry_dir.len == 0 { "." } else { entry_dir })?
+            add_root(ds, sp, d, diagnostics.EMPTY, RootKind.File, Some(root_pkg))?
+        },
+    }
+    for p in cli_paths {
+        var b = List(u8).init(ds.alloc())
+        let ok = b.extend_from_slice(ds.get_text(p)).is_ok()
+        let t = if ok { norm_join(ds, "", b.as_slice()) } else { Err(Abort.Internal) }
+        b.deinit()
+        add_root(ds, sp, t?, diagnostics.EMPTY, RootKind.Cli, Some(root_pkg))?
+    }
+    if graph is Some(g) {
+        deps.install(ds, g, sp)?
+    }
+    let std_name = ds.text("std")?
+    let stdlib = sp.stdlib
+    let sp_std = sp.std_pkg
+    add_root(ds, sp, stdlib, std_name, RootKind.Std, Some(sp_std))
+}
+
+/// Fills `sp` (from `search_path_init`) for a program whose entry is the
+/// file `path`: the charmi.toml found above it, if any (D004 / notes).
+pub fn search_path_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    fill_for_file(env, ds, sp, path, cli_paths)
+}
+
+/// A new search path over the standard library `stdlib` (no roots yet).
+pub fn search_path_init(ds: &mut Diagnostics, stdlib: []u8) Abort!SearchPath {
+    let std_t = ds.text(stdlib)?
+    let std_real = real_text(ds, stdlib)?
+    let alloc = ds.alloc()
+    new_search_path(alloc, &mut ds.pool, std_t, std_real)
+}
+
+fn fill_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+    cli_paths: []Text,
+) Abort!void {
+    var k = path.len
+    while k > 0 and byte(path, k -% 1) != '/' { k -%= 1 }
+    var e = k
+    var all = true
+    for c in path.slice(0, k) ?? "" {
+        if c != b'/' { all = false }
+    }
+    if not all {
+        while e > 0 and byte(path, e -% 1) == '/' { e -%= 1 }
+    }
+    let d = path.slice(0, e) ?? ""
+    let found = find_manifest(env, ds, d)?
+    var manifest: ?u32 = None
+    if found is Some(f) {
+        var b = List(u8).init(ds.alloc())
+        let ok = b.extend_from_slice(ds.get_text(f)).is_ok()
+        let r = if ok {
+            read_manifest(env, ds, sp, &b, false)
+        } else {
+            Err(Abort.Internal)
+        }
+        b.deinit()
+        manifest = r?
+    }
+    search_path_with_deps(env, ds, manifest, sp, d, cli_paths, "")
+}
+
+/// Adds the package's `tests/` directory (if it is one) as a root of kind
+/// `tests` after the own roots and `[source] path` entries.
+pub fn add_tests_root(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath) Abort!?u32 {
+    let mi = sp.manifest ?? return Ok(None)
+    let mdir = (sp.manifests.get(mi as usize) ?? return Ok(None)).dir
+    var a = List(u8).init(ds.alloc())
+    let ok = a.extend_from_slice(ds.get_text(mdir)).is_ok()
+    let d = if ok { norm_join(ds, &a, TESTS_DIR) } else { Err(Abort.Internal) }
+    a.deinit()
+    let d = d?
+    var b = List(u8).init(ds.alloc())
+    let _ = b.extend_from_slice(ds.get_text(d))
+    let isdir = inputs.isdir(env, ds, &b)
+    let real = real_text(ds, &b)
+    b.deinit()
+    if not isdir { return Ok(None) }
+    let real = real?
+    for r in sp.roots.as_slice() {
+        if is_kind(r.kind, RootKind.Tests) or ds.get_text(r.real) == ds.get_text(real) {
+            return Ok(None)
+        }
+    }
+    var k: usize = 0
+    while k < sp.roots.len() {
+        let r = &sp.roots[k]
+        if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.Path)) { break }
+        k +%= 1
+    }
+    let root = SourceRoot {
+        dir: d,
+        real: real,
+        prefix: diagnostics.EMPTY,
+        kind: RootKind.Tests,
+        pkg: Some(sp.root_pkg)
+    }
+    if sp.roots.insert(k, root) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if sp.deps.len() > 0 { deps.check_roots(env, ds, sp)? }
+    Ok(Some(k.truncate(u32)))
+}
+
+/// Makes the generated directory `dir` (absolute; `target/gen/NAME`, phase 12h D-2266) a source root of the
+/// root package (`pkg` None), after its own roots, or of dependency `pkg` (D-2311), after that package's roots:
+/// its files are modules of the package.  False when it is already one or is no directory.
+pub fn add_generated_root(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    dir: []u8,
+    pkg: ?u32,
+) Abort!bool {
+    if not inputs.isdir_now(env, dir) { return Ok(false) }
+    let d = ds.text(dir)?
+    let real = real_text(ds, dir)?
+    for r in sp.roots.as_slice() {
+        if ds.get_text(r.real) == ds.get_text(real) { return Ok(false) }
+    }
+    var root = SourceRoot {
+        dir: d,
+        real: real,
+        prefix: diagnostics.EMPTY,
+        kind: RootKind.Package,
+        pkg: Some(sp.root_pkg)
+    }
+    var k: usize = 0
+    match pkg {
+        None => {
+            while k < sp.roots.len() {
+                let r = &sp.roots[k]
+                if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.Path)) {
+                    break
+                }
+                k +%= 1
+            }
+        },
+        Some(p) => {
+            // After the dependency's last root; the prefix is its name.
+            var last: usize = 0
+            var i: usize = 0
+            var prefix = diagnostics.EMPTY
+            for r in sp.roots.as_slice() {
+                i +%= 1
+                let mine = match r.pkg {
+                    Some(q) => q == p,
+                    None => false,
+                }
+                if is_kind(r.kind, RootKind.Dep) and mine {
+                    last = i
+                    prefix = r.prefix
+                }
+            }
+            if last == 0 { return Ok(false) }
+            k = last
+            root.prefix = prefix
+            root.kind = RootKind.Dep
+            root.pkg = Some(p)
+        },
+    }
+    if sp.roots.insert(k, root) is Err(_) { return Err(Abort.Internal) }
+    Ok(true)
+}
+
+/// `add_tests_root` when the file `path` is below the package's `tests/`
+/// directory: a test file built, checked or tested on its own is a module
+/// of the `tests/` root and sees the `[dev-dependencies]` (D-429).
+pub fn add_tests_root_for_file(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    path: []u8,
+) Abort!?u32 {
+    let mi = sp.manifest ?? return Ok(None)
+    let mdir = (sp.manifests.get(mi as usize) ?? return Ok(None)).dir
+    errdefer var j = List(u8).init(ds.alloc())
+    put(&mut j, ds.get_text(mdir))?
+    if not inputs.path_join(&mut j, TESTS_DIR) { return Err(Abort.Internal) }
+    errdefer var d = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, &j, &mut d) { put(&mut d, &j)? }
+    errdefer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if path.len == 0 { "." } else { path }, &mut real) {
+        put(&mut real, path)?
+    }
+    let inside = below(&real, &d, false).is_some()
+    j.deinit()
+    d.deinit()
+    real.deinit()
+    if not inside { return Ok(None) }
+    add_tests_root(env, ds, sp)
+}
+
+/// `make_search_path` with the dependencies of the manifest, read from its
+/// `charmi.lock` and the package cache without the network (D008 / D009;
+/// D-424).  `package_cache` "" is the default cache.
+pub fn search_path_with_deps(
+    env: &Env,
+    ds: &mut Diagnostics,
+    manifest: ?u32,
+    sp: &mut SearchPath,
+    entry_dir: []u8,
+    cli_paths: []Text,
+    package_cache: []u8,
+) Abort!void {
+    let has_deps = match manifest {
+        Some(mi) => match sp.manifests.get(mi as usize) {
+            Some(m) => m.dependencies.len() > 0 or m.dev_dependencies.len() > 0,
+            None => false,
+        },
+        None => false,
+    }
+    if not has_deps { return make_search_path(ds, manifest, sp, entry_dir, cli_paths) }
+    let mi = manifest?
+    var g = deps.Graph.init(env.allocator())
+    let r = deps.load_for_build(env, ds, sp, mi, package_cache, &mut g)
+    let r2 = if r.is_ok() {
+        make_search_path_with(ds, manifest, sp, entry_dir, cli_paths, Some(&g))
+    } else {
+        r
+    }
+    g.deinit()
+    r2?
+    deps.check_roots(env, ds, sp)
+}
+
+/// For `build` without FILE: the file of the package's entry module in
+/// its own roots (a text), or the error message (`Err` side of the pair).
+pub fn entry_module_file(env: &Env, ds: &mut Diagnostics, sp: &SearchPath) Abort!(bool, Text) {
+    let mi = sp.manifest ?? return Ok((false, ds.text("no `charmi.toml` here")?))
+    let (main, mpath) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.main, m.path),
+        None => return Err(Abort.Internal),
+    }
+    errdefer var segs = List(Text).init(ds.alloc())
+    if not main_segs(ds, main, &mut segs)? {
+        segs.deinit()
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push_text(main)?
+        ds.push("` is not a module path")?
+        return Ok((false, ds.since(m)))
+    }
+    var tried = List(Text).init(ds.alloc())
+    var dirs = List(Text).init(ds.alloc())
+    let r = entry_in(env, ds, sp, &segs, &mut tried, &mut dirs)
+    segs.deinit()
+    let out: Abort!(bool, Text) = match r {
+        Ok(Some(t)) => Ok((true, t)),
+        Ok(None) => entry_msg(ds, main, mpath, &tried, &dirs),
+        Err(e) => Err(e),
+    }
+    tried.deinit()
+    dirs.deinit()
+    out
+}
+
+/// Whether `path` is the program's entry point, so its `main` is checked
+/// (D-107, D-1472): its package's entry module, or a file in no package.
+pub fn is_entry_module(env: &Env, ds: &mut Diagnostics, sp: &SearchPath, path: []u8) Abort!bool {
+    if sp.manifest.is_none() { return Ok(true) }
+    let (ok, t) = entry_module_file(env, ds, sp)?
+    if not ok { return Ok(false) }
+    defer var a = List(u8).init(ds.alloc())
+    defer var b = List(u8).init(ds.alloc())
+    let same = inputs.realpath_now(ds.get_text(t), &mut a) and
+        inputs.realpath_now(path, &mut b) and
+        a.as_slice() == b.as_slice()
+    Ok(same)
+}
+
+// `split_module_path(main)` as texts into `out`; false if it is none.
+fn main_segs(ds: &mut Diagnostics, main: Text, out: &mut List(Text)) Abort!bool {
+    defer var b = List(u8).init(ds.alloc())
+    put(&mut b, ds.get_text(main))?
+    defer var runs = List(Seg).init(ds.alloc())
+    let ok = split_module_path(&b, &mut runs)?
+    if ok {
+        for r in runs.as_slice() {
+            out.push(ds.text(b.as_slice().slice(r.from, r.to) ?? "")?)?
+        }
+    }
+    Ok(ok)
+}
+
+fn entry_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    tried: &mut List(Text),
+    dirs: &mut List(Text),
+) Abort!?Text {
+    defer var d = List(u8).init(ds.alloc())
+    defer var p = List(u8).init(ds.alloc())
+    var res: ?Text = None
+    for r in sp.roots.as_slice() {
+        if not (is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File)) { continue }
+        d.clear()
+        put(&mut d, ds.get_text(r.dir))?
+        rest_path(&ds.pool, &d, segs, true, &mut p)?
+        if inputs.isfile(env, ds, &p) and exact_module_path(env, ds, &d, segs)? {
+            res = Some(ds.text(&p)?)
+            break
+        }
+        let t = ds.text(&p)?
+        tried.push(t)?
+        rest_path(&ds.pool, &d, segs, false, &mut p)?
+        if inputs.isdir(env, ds, &p) { dirs.push(ds.text(&p)?)? }
+    }
+    Ok(res)
+}
+
+/// The help of the N009 for a missing entry module: what to create, and --
+/// only if `main` was defaulted -- how to name another module.
+pub fn entry_module_help(ds: &mut Diagnostics, sp: &SearchPath) Abort!Text {
+    let mi = sp.manifest ?? return ds.text("run inside a package")
+    let (main, defaulted) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.main, m.main_span.is_none()),
+        None => return Err(Abort.Internal),
+    }
+    defer var segs = List(Text).init(ds.alloc())
+    let ok = main_segs(ds, main, &mut segs)?
+    var first_root: ?Text = None
+    for r in sp.roots.as_slice() {
+        if is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File) {
+            first_root = Some(r.dir)
+            break
+        }
+    }
+    let rd = first_root ?? return ds.text("set `main` in `[package]` to a module path")
+    if not ok {
+        return ds.text("set `main` in `[package]` to a module path")
+    }
+    defer var d = List(u8).init(ds.alloc())
+    put(&mut d, ds.get_text(rd))?
+    defer var p = List(u8).init(ds.alloc())
+    rest_path(&ds.pool, &d, &segs, true, &mut p)?
+    let m = ds.mark()
+    ds.push("create `")?
+    ds.push(&p)?
+    if defaulted {
+        ds.push(
+            "`, or name another entry module with `main = \"app.cli\"` in `[package]` (spec 7.6)",
+        )?
+    } else {
+        ds.push("`, or set `main` to the module path of an existing module (spec 7.6)")?
+    }
+    let t = ds.since(m)
+    Ok(t)
+}
+
+/// Where a problem with the entry module is reported: the `main` key, else
+/// the `[package]` header, else the first line of charmi.toml.
+pub fn entry_module_span(ds: &Diagnostics, m: &Manifest) Span {
+    if m.main_span is Some(s) {
+        return s
+    }
+    key_span(ds, m.source, "package", "") ?? line_span(ds, m.source, 1)
+}
+
+fn entry_msg(ds: &mut Diagnostics, main: Text, mpath: Text, tried: []Text, dirs: []Text) Abort!(
+    bool,
+    Text,
+) {
+    let m = ds.mark()
+    ds.push("cannot find the entry module `")?
+    ds.push_text(main)?
+    ds.push("` of `")?
+    ds.push_text(mpath)?
+    ds.push("`: ")?
+    let n = tried.len
+    if n == 1 {
+        q(ds, tried, 0)?
+        ds.push(" does not exist")?
+    } else if n == 2 {
+        ds.push("neither ")?
+        q(ds, tried, 0)?
+        ds.push(" nor ")?
+        q(ds, tried, 1)?
+        ds.push(" exists")?
+    } else {
+        ds.push("none of ")?
+        var i: usize = 0
+        while i +% 1 < n {
+            if i > 0 { ds.push(", ")? }
+            q(ds, tried, i)?
+            i +%= 1
+        }
+        ds.push(" or ")?
+        q(ds, tried, n -% 1)?
+        ds.push(" exists")?
+    }
+    if dirs.len > 0 {
+        ds.push(" (")?
+        q(ds, dirs, 0)?
+        ds.push(" is a directory: a package, not a module)")?
+    }
+    Ok((false, ds.since(m)))
+}
+
+fn q(ds: &mut Diagnostics, xs: []Text, i: usize) Abort!void {
+    ds.push("`")?
+    ds.push_text(*(xs.get(i) ?? return Ok()))?
+    ds.push("`")
+}
+
+/// The standard library: the first directory above charmc's executable
+/// (`sys.exe_path_into`) holding `std/mem.charmi`, plus `/std` (D-669;
+/// `--stdlib` wins; the harness always passes it).  "std" if none.
+pub fn default_stdlib(env: &Env, out: &mut List(u8)) Abort!void {
+    out.clear()
+    var exe = out.new_like()
+    var dir = out.new_like()
+    let ok = sys.exe_path_into(&mut exe) and inputs.realpath_now(&exe, &mut dir)
+    if ok {
+        exe.clear()
+        let _ = exe.extend_from_slice(&dir)
+        dir.clear()
+    }
+    var probe = out.new_like()
+    var found = false
+    if ok {
+        let _ = dir.extend_from_slice(&exe)
+        loop {
+            var k = dir.len()
+            while k > 0 and byte(&dir, k -% 1) != '/' { k -%= 1 }
+            if k <= 1 { break }
+            dir.truncate(k -% 1)
+            probe.clear()
+            let _ = probe.extend_from_slice(&dir)
+            let _ = probe.extend_from_slice("/std/mem.charmi")
+            if inputs.isfile_now(env, &probe) {
+                found = true
+                break
+            }
+        }
+    }
+    let r = if found {
+        let a = put(out, &dir)
+        if a.is_ok() { put(out, "/std") } else { a }
+    } else if vendored_embed.embedded_std_dir(env, out) {
+        Ok()
+    } else {
+        out.clear()
+        put(out, "std")
+    }
+    exe.deinit()
+    dir.deinit()
+    probe.deinit()
+    r
+}

@@ -1,0 +1,1421 @@
+// borrow_fn.threads: thread and spawn loan checks, access conflicts and the reports (split out of borrow_fn.charmi; pure move).
+
+import checkers.borrow
+import checkers.borrow.Loan
+import checkers.borrow.LoanId
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.Holder
+import checkers.borrow_fn.Inflow
+import checkers.borrow_fn.NONE
+import checkers.borrow_fn.SINK_HOLDER
+import checkers.borrow_fn.block_of
+import checkers.borrow_fn.clear_local
+import checkers.borrow_fn.copy_state
+import checkers.borrow_fn.escape.holds_in
+import checkers.borrow_fn.held
+import checkers.borrow_fn.hholder
+import checkers.borrow_fn.hloan
+import checkers.borrow_fn.hlocal
+import checkers.borrow_fn.holder
+import checkers.borrow_fn.holds.rvalue_loans
+import checkers.borrow_fn.holds.transfer_holds
+import checkers.borrow_fn.holds_loan
+import checkers.borrow_fn.holds_outside
+import checkers.borrow_fn.is_ext
+import checkers.borrow_fn.is_outside
+import checkers.borrow_fn.liveness.error
+import checkers.borrow_fn.liveness.first_report
+import checkers.borrow_fn.liveness.inst_uses_defs
+import checkers.borrow_fn.liveness.local_name
+import checkers.borrow_fn.liveness.pname
+import checkers.borrow_fn.liveness.push_type
+import checkers.borrow_fn.liveness.quoted
+import checkers.borrow_fn.liveness.unrolled_notes
+import checkers.borrow_fn.loan
+import checkers.borrow_fn.loan_at
+import checkers.borrow_fn.local_of
+import checkers.borrow_fn.op_place
+import checkers.borrow_fn.operand_loans
+import checkers.borrow_fn.otype
+import checkers.borrow_fn.ptype
+import checkers.borrow_fn.reserves
+import checkers.borrow_fn.returns.check_escaping_temps
+import checkers.borrow_fn.returns.check_returned_borrows
+import checkers.borrow_fn.sadd
+import checkers.borrow_fn.sadd_loan
+import checkers.borrow_fn.sdel
+import checkers.borrow_fn.sdel_loan
+import checkers.borrow_fn.shas
+import checkers.borrow_fn.shas_loan
+import checkers.borrow_fn.summaries.kept_help
+import checkers.borrow_fn.summaries.kept_note
+import checkers.linearity
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Callee
+import middle.cir.Cir
+import middle.cir.Inst
+import middle.cir.LocalKind
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+/// The spawn kind of a call's direct callee: 0 none, 1 `scoped`, 2 `thread`.
+fn spawn_kind(c: &Cir, call: &cir.Call) u8 {
+    match call.callee {
+        Callee.Fn(fid) => match c.func(fid) {
+            Some(g) => if c.eq(g.thread_spawn, "scoped") {
+                1
+            } else if c.eq(g.thread_spawn, "thread") {
+                2
+            } else {
+                0
+            },
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+pub fn is_closure(ts: &Types, t: TypeId) bool { types.closure_info(ts, t).is_some() }
+
+/// True in a `@thread_spawn` function, which hands its closure parameter on
+/// to another (`Scope.spawn_or_defer` calling `Scope.spawn`): the loans its
+/// closure holds through parameters were checked at the caller's call.
+fn forwards_closure(k: &Fc) bool { k.f.thread_spawn.len > 0 }
+
+/// `T.send_sync_problem(ty, query, None, strict)` as a text ("" : none).
+fn problem(ts: &mut Types, ds: &mut Diagnostics, ty: TypeId, send: bool, strict: bool) Abort!?Text {
+    defer var out = List(u8).init(ds.alloc())
+    var taint = types.NO_TAINT
+    let q = if send { types.Query.Send } else { types.Query.Sync }
+    let has = types.send_sync_problem(ts, ty, q, &mut out, &mut taint, strict)?
+    let r = if has and out.len() > 0 { Some(ds.text(&out)?) } else { None }
+    Ok(r)
+}
+
+/// A scoped thread's closure may hold loans only of owners other threads
+/// may use too (D-353): C011 at the call, once.
+fn check_thread_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    span: ?Span,
+) Abort!void {
+    for a in c.op_list(call.args) {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if not is_closure(ts, aty) { continue }
+        errdefer var ol = List(LoanId).init(k.alloc)
+        operand_loans(k, c, ts, h, a, &mut ol)?
+        var done = false
+        for lid in ol.as_slice() {
+            let l = loan(k, lid)?
+            var why: ?Text = None
+            var what: Text = ds.text("")?
+            if l.external() {
+                if l.param == NONE or forwards_closure(k) { continue }
+                let ploc = local_of(k, c, cir.LocalId.try_from(l.param)?)?
+                why = problem(ts, ds, ploc.ty, true, true)?
+                let pn = local_name(k, c, ds, cir.LocalId.try_from(l.param)?, "a parameter")?
+                let m = ds.mark()
+                ds.push("parameter `")?
+                ds.push_text(pn)?
+                ds.push("`")?
+                what = ds.since(m)
+            } else {
+                let pty = ptype(k, c, ts, l.place)?
+                why = problem(ts, ds, pty, l.mut_, false)?
+                let n = pname(k, c, ts, ds, l.place)?
+                what = quoted(ds, n)?
+            }
+            let w = why ?? continue
+            for lid2 in ol.as_slice() {
+                let other = loan(k, lid2)?
+                if not other.external() { sadd(&mut k.thread_refused, other.place.local.raw())? }
+            }
+            let m = ds.mark()
+            ds.push("a scoped thread cannot hold ")?
+            if l.external() {
+                ds.push("a loan of memory reached through ")?
+            } else if l.mut_ {
+                ds.push("a mutable borrow of ")?
+            } else {
+                ds.push("a borrow of ")?
+            }
+            ds.push_text(what)?
+            ds.push(": it holds ")?
+            ds.push_text(w)?
+            let msg = ds.since(m)
+            let label = ds.text("the thread's closure borrows it")?
+            let ll = ds.text("borrowed here")?
+            let help = ds.text(
+                "a scoped thread may share `Sync` data (`&x`) and take `Send` data (`&mut x`); an allocator view borrows its owner, so a closure using an `Arena` or a `Gpa` of this thread is refused -- allocate in the thread from `heap.page()` or an `env.allocator()` (spec 7.4, decisions D-353)",
+            )?
+            error(k, c, ds, "C011", -3, span, msg, label, Some(l), ll, &[], Some(help))?
+            done = true
+            break
+        }
+        ol.deinit()
+        if done { return Ok() }
+    }
+    Ok()
+}
+
+/// The loans on this frame's places a scoped thread's closure holds at its
+/// `Scope.spawn` (D-410): a replay of the may-hold states.
+pub fn collect_thread_loans(k: &mut Fc, c: &Cir, ts: &mut Types) Abort!void {
+    var spawns = false
+    for bid in k.order.as_slice() {
+        let bb = c.block(&k.f, bid)?
+        for inst in c.inst_list(bb) {
+            if inst is Inst.Call(call) and spawn_kind(c, &call) == 1 { spawns = true }
+        }
+    }
+    if not spawns { return Ok() }
+    defer var h = List(u64).init(k.alloc)
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = k.order[oi]
+        oi +%= 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) and spawn_kind(c, &call) == 1 {
+                for a in c.op_list(call.args) {
+                    if op_place(a).is_none() { continue }
+                    let aty = otype(k, c, ts, a)?
+                    if not is_closure(ts, aty) { continue }
+                    defer var ol = List(LoanId).init(k.alloc)
+                    operand_loans(k, c, ts, &h, a, &mut ol)?
+                    for lid in ol.as_slice() {
+                        if not is_ext(k, lid) { sadd_loan(&mut k.thread_loans, lid)? }
+                    }
+                }
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i +%= 1
+        }
+    }
+    Ok()
+}
+
+/// The locals a running scoped thread borrows before a call (D-410).
+pub fn thread_shared(k: &Fc, h: []u64, live: []u32, out: &mut List(u32)) Abort!void {
+    out.clear()
+    defer var ll = List(LoanId).init(k.alloc)
+    loans_of(h, live, NONE, &mut ll)?
+    for lid in ll.as_slice() {
+        if not shas_loan(&k.thread_loans, lid) { continue }
+        let owner = loan(k, lid)?.place.local.raw()
+        var dup = false
+        for o in out.as_slice() {
+            if o == owner { dup = true }
+        }
+        if not dup { out.push(owner)? }
+    }
+    Ok()
+}
+
+/// A call may store a value into memory a running scoped thread borrows;
+/// its loans must be ones a scoped thread could hold (D-410).  Findings
+/// go to `k.inflow` (reported by `report_inflows`).
+pub fn check_thread_inflow(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    shared: []u32,
+    block_id: cir.BlockId,
+    idx: u32,
+    inst: &Inst,
+) Abort!void {
+    if shared.len == 0 { return Ok() }
+    let span = linearity.inst_span(inst)
+    defer var probe = List(u64).init(k.alloc)
+    copy_state(h, &mut probe)?
+    for owner in shared { clear_local(&mut probe, holder(cir.LocalId.try_from(owner)?)) }
+    transfer_holds(k, c, ts, &mut probe, block_id, idx, inst)?
+    defer var hl = List(LoanId).init(k.alloc)
+    for owner in shared {
+        hl.clear()
+        held(&probe, holder(cir.LocalId.try_from(owner)?), &mut hl)?
+        for lid in hl.as_slice() {
+            let l = loan(k, lid)?
+            var why: ?Text = None
+            var what: Text = ds.text("")?
+            if l.external() {
+                if l.param == NONE { continue }
+                let ploc = local_of(k, c, cir.LocalId.try_from(l.param)?)?
+                why = problem(ts, ds, ploc.ty, true, true)?
+                let pn = local_name(k, c, ds, cir.LocalId.try_from(l.param)?, "a parameter")?
+                let m = ds.mark()
+                ds.push("memory reached through `")?
+                ds.push_text(pn)?
+                ds.push("`")?
+                what = ds.since(m)
+            } else {
+                if l.place.local.raw() == owner { continue }
+                let pty = ptype(k, c, ts, l.place)?
+                why = problem(ts, ds, pty, l.mut_, false)?
+                let n = pname(k, c, ts, ds, l.place)?
+                let m = ds.mark()
+                if l.mut_ { ds.push("a mutable borrow of `")? } else { ds.push("a borrow of `")? }
+                ds.push_text(n)?
+                ds.push("`")?
+                what = ds.since(m)
+            }
+            let w = why ?? continue
+            let oloc = local_of(k, c, cir.LocalId.try_from(owner)?)?
+            let oname: ?Text = match oloc.name {
+                Some(n) => Some(ds.text(c.bytes(n))?),
+                None => None,
+            }
+            let m = ds.mark()
+            ds.push("a value stored into ")?
+            match oname {
+                Some(n) => {
+                    ds.push("`")?
+                    ds.push_text(n)?
+                    ds.push("`")?
+                },
+                None => ds.push("a value")?,
+            }
+            ds.push(", which a running scoped thread borrows, cannot hold ")?
+            ds.push_text(what)?
+            ds.push(": it holds ")?
+            ds.push_text(w)?
+            let msg = ds.since(m)
+            var pos: u64 = 1 << 62
+            if span is Some(s) {
+                pos = s.start as u64
+            }
+            var found = false
+            var j: usize = 0
+            while j < k.inflow.len() {
+                let e = k.inflow[j]
+                if e.lid == lid {
+                    found = true
+                    if pos < e.pos and k.inflow.get_mut(j) is Some(x) {
+                        *x = Inflow {
+                            lid: lid,
+                            pos: pos,
+                            span: span,
+                            block: block_id,
+                            msg: msg,
+                            owner: owner
+                        }
+                    }
+                    break
+                }
+                j +%= 1
+            }
+            if not found {
+                k.inflow.push(Inflow {
+                    lid: lid,
+                    pos: pos,
+                    span: span,
+                    block: block_id,
+                    msg: msg,
+                    owner: owner
+                })?
+            }
+        }
+    }
+    Ok()
+}
+
+/// Reports `check_thread_inflow`'s findings, one per loan, in loan order.
+pub fn report_inflows(k: &mut Fc, c: &Cir, ds: &mut Diagnostics) Abort!void {
+    let n = k.inflow.len()
+    // sorted(self.inflow_found): by loan id (insertion sort).
+    var i: usize = 1
+    while i < n {
+        var j = i
+        while j > 0 {
+            let a = *(k.inflow.get(j -% 1) ?? break)
+            let b = *(k.inflow.get(j) ?? break)
+            if a.lid <= b.lid { break }
+            let _ = k.inflow.swap(j -% 1, j)
+            j -%= 1
+        }
+        i +%= 1
+    }
+    i = 0
+    while i < n {
+        let e = *(k.inflow.get(i) ?? break)
+        i +%= 1
+        k.cur_block = Some(e.block)
+        let l = loan(k, e.lid)?
+        let label = ds.text("the value may reach the other thread here")?
+        let ll = ds.text("borrowed here")?
+        let help = ds.text(
+            "the other thread may take the value (a `Channel`'s message, a `Mutex`'s contents) and use what it borrows at the same time as this thread; make it from `heap.page()` or an `env.allocator()`, not an `Arena`, a `FixedBuffer` or a `Gpa` of this thread (spec 7.4, decisions D-353, D-410)",
+        )?
+        error(k, c, ds, "C011", -3, e.span, e.msg, label, Some(l), ll, &[], Some(help))?
+        sadd(&mut k.thread_refused, e.owner)?
+        sadd(&mut k.thread_refused, l.place.local.raw())?
+    }
+    k.cur_block = None
+    Ok()
+}
+
+/// A plain thread's closure may hold no loan at all (D-353, D-360).
+fn check_spawn_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    span: ?Span,
+) Abort!void {
+    for a in c.op_list(call.args) {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if not is_closure(ts, aty) { continue }
+        defer var hl = List(LoanId).init(k.alloc)
+        operand_loans(k, c, ts, h, a, &mut hl)?
+        if hl.len() == 0 {
+            continue
+        }
+        if forwards_closure(k) and all_external(k, &hl)? { continue }
+        var l = loan(k, *hl.get(0)?)?
+        for lid in hl.as_slice() {
+            if not is_ext(k, lid) {
+                l = loan(k, lid)?
+                break
+            }
+        }
+        var what: Text = ds.text("")?
+        if l.external() {
+            var named: ?Text = None
+            if l.param != NONE and local_of(k, c, cir.LocalId.try_from(l.param)?)?.name is Some(n) {
+                named = Some(ds.text(c.bytes(n))?)
+            }
+            match named {
+                Some(n) => {
+                    let m = ds.mark()
+                    ds.push("memory reached through the parameter `")?
+                    ds.push_text(n)?
+                    ds.push("`")?
+                    what = ds.since(m)
+                },
+                None => { what = ds.text("memory reached through a parameter")? },
+            }
+        } else {
+            let n = pname(k, c, ts, ds, l.place)?
+            what = quoted(ds, n)?
+        }
+        for lid in hl.as_slice() {
+            let other = loan(k, lid)?
+            if not other.external() { sadd(&mut k.thread_refused, other.place.local.raw())? }
+        }
+        hl.deinit()
+        let m = ds.mark()
+        ds.push("`thread.spawn` cannot take a closure holding a loan: it borrows ")?
+        ds.push_text(what)?
+        let msg = ds.since(m)
+        let label = ds.text("the thread's closure borrows it")?
+        let ll = ds.text("borrowed here")?
+        let help = ds.text(
+            "the thread may outlive what it borrows; move values that borrow nothing into it (a container made from `heap.page()`, decisions D-355), allocate in the thread, or start it in a `thread.Scope`, whose threads may borrow `Sync` data (spec 7.4, decisions D-353, D-360)",
+        )?
+        error(k, c, ds, "C011", -3, span, msg, label, Some(l), ll, &[], Some(help))?
+        return Ok()
+    }
+    Ok()
+}
+
+/// Loans held by the live locals other than `skip`, plus SINK's.
+fn all_external(k: &Fc, loans: []LoanId) Abort!bool {
+    for lid in loans {
+        if not loan(k, lid)?.external() { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn loans_of(h: []u64, live: []u32, skip: u32, out: &mut List(LoanId)) Abort!void {
+    for x in h {
+        let l = hholder(x)
+        if is_outside(l) or (l.raw() != skip and shas(live, l.raw())) {
+            sadd_loan(out, hloan(x))?
+        }
+    }
+    Ok()
+}
+
+/// The two-phase loans among `loans` still reserved (D-048).
+fn reserved_loans(
+    k: &Fc,
+    h: []u64,
+    live: []u32,
+    skip: u32,
+    loans: []LoanId,
+    out: &mut List(LoanId),
+) Abort!void {
+    for lid in loans {
+        let l = loan(k, lid)?
+        if not l.two_phase { continue }
+        var reserved = true
+        for x in h {
+            if hloan(x) != lid { continue }
+            let holder = hholder(x)
+            if holder.raw() == skip or holder.raw() == l.origin { continue }
+            if not is_outside(holder) and not shas(live, holder.raw()) { continue }
+            reserved = false
+            break
+        }
+        if reserved { sadd_loan(out, lid)? }
+    }
+    Ok()
+}
+
+fn check_access(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    place: Place,
+    kind0: u8,
+    live_loans: []LoanId,
+    span: ?Span,
+    reserved: []LoanId,
+) Abort!void {
+    if live_loans.len == 0 { return Ok() }
+    var kind = kind0
+    if kind == borrow.MOVE {
+        let ty = ptype(k, c, ts, place)?
+        if types.is_copyable(ts, ty)? { kind = borrow.READ }
+    }
+    for lid in live_loans {
+        let l = loan(k, lid)?
+        if l.place.local != place.local { continue }
+        if not c.overlaps(l.place, place) {
+            let a = borrow.union_alias(c, ts, &k.f, l.place)?
+            let b = borrow.union_alias(c, ts, &k.f, place)?
+            if not c.overlaps(a, b) { continue }
+        }
+        if shas_loan(reserved, lid) and kind != borrow.MOVE { continue }
+        if kind == borrow.WRITE and borrow.behind_deref(c, place, l.place) { continue }
+        var code: []u8 = ""
+        if kind == borrow.READ or kind == borrow.BORROW_SHARED {
+            if l.mut_ { code = "B001" }
+        } else if kind == borrow.BORROW_MUT or kind == borrow.WRITE {
+            code = if l.mut_ { "B001" } else { "B002" }
+        } else if kind == borrow.MOVE {
+            let pty = ptype(k, c, ts, place)?
+            code = if types.is_linear(ts, pty)? { "L008" } else { "B002" }
+        }
+        if code.len == 0 { continue }
+        return report_conflict(k, c, ts, ds, code, kind, place, l, span)
+    }
+    Ok()
+}
+
+/// Why `rows[i].add(rows[i].n)` conflicts (D-2632).
+const ELEMENT_BORROW_NOTE: []u8 =
+    "a `&mut self` method on a `List` element borrows the list mutably (`as_mut_slice()`) before its arguments run, and that borrow is not two-phase: an argument that grows or clears the list would move the element (decisions D-2632)"
+
+/// `l` is the `&mut` borrow of a list by the `as_mut_slice()` call that a
+/// written element or a `&mut self` method on one implies (D-1731, D-2632):
+/// a two-phase receiver borrow whose call has the borrow's own span, which
+/// a call written `xs.as_mut_slice()` does not.
+fn implied_element_borrow(k: &Fc, c: &Cir, l: Loan) Abort!bool {
+    if not l.two_phase or l.origin == NONE { return Ok(false) }
+    let ls = l.span ?? return Ok(false)
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            let call = match inst {
+                Inst.Call(x) => x,
+                _ => continue,
+            }
+            if not passes_temp(c, &call, l.origin) { continue }
+            let cs = call.span ?? return Ok(false)
+            let name = match call.callee {
+                Callee.Fn(f) => (c.func(f) ?? return Ok(false)).name,
+                _ => return Ok(false),
+            }
+            let nb = c.bytes(name)
+            return Ok(
+                cs.same(&ls) and
+                    mem.starts_with(nb, "std.collections.List(") and
+                    mem.ends_with(nb, ".as_mut_slice"),
+            )
+        }
+    }
+    Ok(false)
+}
+
+/// The `&mut` loans of `loans`, appended to `out`.
+fn mutable_loans(k: &Fc, loans: []LoanId, out: &mut List(LoanId)) Abort!void {
+    for lid in loans {
+        if (loan(k, lid)?).mut_ { out.push(lid)? }
+    }
+    Ok()
+}
+
+/// `call` moves the whole local `t` in as an argument.
+fn passes_temp(c: &Cir, call: &cir.Call, t: u32) bool {
+    for a in c.op_list(call.args) {
+        if a is Operand.Move(p) and p.proj.len == 0 and p.local.raw() == t { return true }
+    }
+    false
+}
+
+/// The generic fix for a conflict between an access of `kind` and the earlier
+/// borrow `l`: each says to finish with the earlier borrow first.
+fn conflict_help(kind: u8, loan_mut: bool) []u8 {
+    if kind == borrow.READ {
+        return "finish using the earlier mutable borrow before reading, or copy the value out first"
+    }
+    if kind == borrow.BORROW_MUT {
+        return "end the earlier borrow (its last use) before borrowing mutably again, or pass the same `&mut` along"
+    }
+    if kind == borrow.WRITE {
+        if loan_mut {
+            return "assign after the earlier borrow's last use, or write through that borrow"
+        }
+        return "assign after the earlier borrow's last use"
+    }
+    if kind == borrow.BORROW_SHARED {
+        return "finish using the earlier mutable borrow before borrowing again, or share one borrow"
+    }
+    "end the earlier borrow (its last use) before moving the value"
+}
+
+/// `conflict_help`, naming the line where the named local holding the earlier borrow `l` is last used after the
+/// conflict at `at` (the borrow ends there).
+fn conflict_help_at(
+    k: &mut Fc,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    kind: u8,
+    l: Loan,
+    at: ?Span,
+) Abort!Text {
+    let base = conflict_help(kind, l.mut_)
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return ds.text(base) }
+    let line = last_use_line(k, c, ds, holder, at)? ?? return ds.text(base)
+    let hn = local_name(k, c, ds, cir.LocalId.try_from(holder)?, "None")?
+    let m = ds.mark()
+    ds.push(base)?
+    ds.push("; `")?
+    ds.push_text(hn)?
+    ds.push("`, which holds the borrow, is last used on line ")?
+    ds.push_u64(line as u64)?
+    Ok(ds.since(m))
+}
+
+/// The line of the last instruction after `after` (in the same file) that uses local `holder`.
+fn last_use_line(k: &Fc, c: &Cir, ds: &Diagnostics, holder: u32, after: ?Span) Abort!?u32 {
+    let from = after ?? return Ok(None)
+    var best: ?Span = None
+    var redefined: u32 = 0xffffffff
+    defer var cands = List(Span).init(k.alloc)
+    defer var uses = List(u32).init(k.alloc)
+    defer var defs = List(u32).init(k.alloc)
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            let sp = linearity.inst_span(&inst) ?? continue
+            if sp.file != from.file or sp.expansion != from.expansion or sp.start <= from.start {
+                continue
+            }
+            uses.clear()
+            defs.clear()
+            inst_uses_defs(c, &inst, &mut uses, &mut defs)?
+            if shas(&defs, holder) and sp.start < redefined { redefined = sp.start }
+            if shas(&uses, holder) { cands.push(sp)? }
+        }
+    }
+    // the holder reassigned after the conflict holds another borrow from there on
+    for sp in cands.as_slice() {
+        if sp.start >= redefined { continue }
+        if best is Some(b) and b.start >= sp.start { continue }
+        best = Some(sp)
+    }
+    let sp = best ?? return Ok(None)
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    Ok(Some(line))
+}
+
+fn report_conflict(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    kind: u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    // ("conflict", local, span): a code no diagnostic uses.
+    if not first_report(k, "~cfl", place.local as i64, span)? { return Ok() }
+    if kind == borrow.BORROW_MUT and k.cur_loan is Some(cl) and l.id == cl {
+        return report_reborrow_again(k, c, ts, ds, code, place, l, span)
+    }
+    let pn = pname(k, c, ts, ds, place)?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let m = ds.mark()
+    if l.mut_ { ds.push("mutable borrow of `")? } else { ds.push("borrow of `")? }
+    ds.push_text(ln)?
+    ds.push("` created here")?
+    let loan_label = ds.since(m)
+    let state: []u8 = if l.mut_ { "mutably borrowed" } else { "borrowed" }
+    var help: ?Text = None
+    let m2 = ds.mark()
+    var label: []u8 = ""
+    if code == "L008" {
+        ds.push("linear value `")?
+        ds.push_text(pn)?
+        ds.push("` is consumed while borrowed")?
+        label = "consumed here while the borrow is still in use"
+    } else {
+        if kind == borrow.READ {
+            ds.push("cannot use `")?
+            label = "use of borrowed value"
+        } else if kind == borrow.BORROW_SHARED {
+            ds.push("cannot borrow `")?
+            label = "borrow of a mutably borrowed value"
+        } else if kind == borrow.BORROW_MUT {
+            ds.push("cannot mutably borrow `")?
+            label = "mutable borrow while the earlier borrow is still in use"
+        } else if kind == borrow.WRITE {
+            ds.push("cannot assign to `")?
+            label = "assignment to borrowed value"
+        } else {
+            ds.push("cannot move `")?
+            label = "move out of borrowed value"
+        }
+        ds.push_text(pn)?
+        ds.push("` while it is ")?
+        ds.push(state)?
+    }
+    let msg = ds.since(m2)
+    if code == "L008" {
+        help = Some(ds.text("end every use of the borrow before consuming the value")?)
+    }
+    let element = implied_element_borrow(k, c, l)?
+    if element {
+        help = Some(ds.text("read what the arguments need into a `let` before the call")?)
+    }
+    let lt = ds.text(label)?
+    let note = ds.text(if element { ELEMENT_BORROW_NOTE } else { "the borrow is used later" })?
+    if help.is_none() { help = kept_help(k, c, ds, l.id)? }
+    if help.is_none() and not element and code != "L008" {
+        help = Some(conflict_help_at(k, c, ds, kind, l, span)?)
+    }
+    defer var notes = List(Text).init(k.alloc)
+    notes.push(note)?
+    if kept_note(k, c, ts, ds, l.id, span)? is Some(kn) { notes.push(kn)? }
+    if holder_field_note(k, c, ts, ds, l)? is Some(fnote) { notes.push(fnote)? }
+    error(
+        k,
+        c,
+        ds,
+        code,
+        place.local as i64,
+        span,
+        msg,
+        lt,
+        Some(l),
+        loan_label,
+        notes.as_slice(),
+        help,
+    )
+}
+
+/// The field through which the named local holding borrow `l` may hold it, when only the field's type says so: a
+/// reference or slice field whose type could point into the borrowed place, filled by a call that may keep its
+/// argument there (D-1720; a summary names the arguments it may store behind, D-3478 addendum, and the type rule
+/// places it in each of their fields that could point into it).  The note names the field and the way out: an owned
+/// container or an index.
+fn holder_field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    l: Loan,
+) Abort!?Text {
+    if not passed_to_call(k, c, l)? { return Ok(None) }
+    let holder = loan_holder(k, c, l.id)?
+    if holder == NONE { return Ok(None) }
+    let hl = cir.LocalId.try_from(holder)?
+    let hty = match c.local(&k.f, hl) {
+        Some(x) => x.ty,
+        None => return Ok(None),
+    }
+    let lty = ptype(k, c, ts, l.place)?
+    let sty = match ts.kind(hty) {
+        Ty.Ref(p) => p.to,
+        _ => hty,
+    }
+    // A reference straight into another borrowed value (`let r = &mut s.inner`) holds it as itself, not through a
+    // field; a borrow of what the holder itself points to (`f(&mut *c)`) can only be held inside it.
+    let into_other = l.place.local != hl and (sty == lty or borrow.has_component_of(ts, lty, sty)?)
+    if sty != hty and into_other { return Ok(None) }
+    let n = ts.field_count(sty)
+    for i in 0..n {
+        let fty = ts.field_ty(sty, i)
+        let by_ref = match ts.kind(fty) {
+            Ty.Slice(_) | Ty.Ref(_) => true,
+            _ => false,
+        }
+        if by_ref and borrow.can_point_into(ts, fty, lty, true, false)? {
+            return Ok(Some(field_note(k, c, ts, ds, hl, sty, i, l)?))
+        }
+    }
+    Ok(None)
+}
+
+/// The borrow `l` was made for an argument of a call (`f(&mut h)`), so a holder got it from the call's store rule,
+/// not from an assignment of its own (`c.pre = h.s`).
+fn passed_to_call(k: &Fc, c: &Cir, l: Loan) Abort!bool {
+    if l.origin == NONE { return Ok(false) }
+    for bid in k.order.as_slice() {
+        let bb = block_of(k, c, bid)?
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Call(call) and passes_temp(c, &call, l.origin) { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// "`c` may hold the borrow through its field `pre`: a `[]u32` could point into `h` ...", for `holder_field_note`.
+fn field_note(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    hl: cir.LocalId,
+    sty: TypeId,
+    field: u32,
+    l: Loan,
+) Abort!Text {
+    let hn = local_name(k, c, ds, hl, "None")?
+    let ln = pname(k, c, ts, ds, l.place)?
+    let fty = ts.field_ty(sty, field)
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(hn)?
+    ds.push("` may hold the borrow through its field `")?
+    ds.push(ts.field_name(sty, field))?
+    ds.push("`: a `")?
+    push_type(ds, ts, fty)?
+    ds.push("` could point into `")?
+    ds.push_text(ln)?
+    ds.push("`, and the call may store its argument in memory `")?
+    ds.push_text(hn)?
+    ds.push("` reaches (decisions D-1720, D-3478); ")?
+    ds.push(
+        "if nothing is stored there, an owned field (a `List`) or an index instead of the reference ends the ",
+    )?
+    ds.push("borrow with the call")?
+    Ok(ds.since(m))
+}
+
+/// A loop comes back to the borrow that made `l` while the borrow from an
+/// earlier iteration is still in use (D-080, D-083).
+fn report_reborrow_again(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    code: []u8,
+    place: Place,
+    l: Loan,
+    span0: ?Span,
+) Abort!void {
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, None) }
+    if not first_report(k, code, place.local as i64, span)? { return Ok() }
+    let pn = pname(k, c, ts, ds, place)?
+    let in_for = local_of(k, c, place.local)?.referent.is_some() and c.has_deref(place)
+    let m = ds.mark()
+    if in_for {
+        ds.push("cannot borrow `")?
+        ds.push_text(pn)?
+        ds.push(
+            "` for the next element while an element reference from an earlier iteration is still in use",
+        )?
+    } else {
+        ds.push("cannot mutably borrow `")?
+        ds.push_text(pn)?
+        ds.push("` again while the borrow from an earlier iteration is still in use")?
+    }
+    let msg = ds.since(m)
+    let m2 = ds.mark()
+    if in_for {
+        ds.push("the `for` loop borrows `")?
+        ds.push_text(pn)?
+        ds.push("` mutably here, for each element")?
+    } else {
+        ds.push("borrowed again here, in a later iteration")?
+    }
+    let label = ds.since(m2)
+    defer var secondary = List(Label).init(k.alloc)
+    defer var notes = List(Text).init(k.alloc)
+    let holder = loan_holder(k, c, l.id)?
+    if holder != NONE {
+        let hn = local_name(k, c, ds, cir.LocalId.try_from(holder)?, "None")?
+        let at = acquisition_span(k, c, ts, holder, l.id)?
+        let what: []u8 = if in_for { "the element reference" } else { "the borrow" }
+        if at is Some(sp) {
+            let m3 = ds.mark()
+            ds.push(what)?
+            ds.push(" of an earlier iteration is kept in `")?
+            ds.push_text(hn)?
+            ds.push("` here")?
+            secondary.push(Label { span: sp, message: ds.since(m3) })?
+        }
+        let m4 = ds.mark()
+        ds.push("`")?
+        ds.push_text(hn)?
+        ds.push("` is used later, so ")?
+        ds.push(what)?
+        ds.push(" it holds is still in use when the loop borrows `")?
+        ds.push_text(pn)?
+        ds.push("` again")?
+        notes.push(ds.since(m4))?
+    } else {
+        notes.push(ds.text("the borrow from an earlier iteration is used later")?)?
+    }
+    var help: ?Text = None
+    if in_for {
+        help = Some(
+            ds.text(
+                "each iteration of a `for` loop over `&mut` reborrows the array for its element, so element references of different iterations cannot be in use at the same time (decisions D-080); keep an index or a copy of the value instead of the reference",
+            )?,
+        )
+    }
+    if unrolled_notes(k, c, ds, code, span, msg, &mut notes)? {
+        let _ = ds.error_full(code, msg, span, label, &secondary, &notes, help)?
+    }
+    Ok()
+}
+
+/// A named local, live at the current instruction, that may hold loan
+/// `lid` (NONE if only temporaries do).
+fn loan_holder(k: &Fc, c: &Cir, lid: LoanId) Abort!u32 {
+    for l in k.cur_live.as_slice() {
+        if not holds_loan(&k.cur_h, holder(cir.LocalId.try_from(l)?), lid) { continue }
+        let loc = local_of(k, c, cir.LocalId.try_from(l)?)?
+        let temp = match loc.kind {
+            LocalKind.Temp => true,
+            _ => false,
+        }
+        if not temp and loc.name.is_some() { return Ok(l) }
+    }
+    Ok(NONE)
+}
+
+/// The span of the first instruction (in reverse postorder) that stores a
+/// value holding loan `lid` into `holder` (a replay of the may-hold states).
+fn acquisition_span(k: &mut Fc, c: &Cir, ts: &mut Types, hloc: u32, lid: LoanId) Abort!?Span {
+    defer var h = List(u64).init(k.alloc)
+    defer var new = List(LoanId).init(k.alloc)
+    var found: ?Span = None
+    var oi: usize = 0
+    while oi < k.order.len() and found.is_none() {
+        let bid = *(k.order.get(oi) ?? break)
+        oi +%= 1
+        holds_in(k, c, bid, &mut h)?
+        let bb = block_of(k, c, bid)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            if inst is Inst.Assign(a) and a.dest.local.raw() == hloc and a.span.is_some() {
+                new.clear()
+                let nl = loan_at(k, bid, i)
+                rvalue_loans(k, c, ts, &h, &a.value, nl, &mut new)?
+                if shas_loan(&new, lid) {
+                    found = a.span
+                    break
+                }
+            }
+            transfer_holds(k, c, ts, &mut h, bid, i, &inst)?
+            i +%= 1
+        }
+    }
+    Ok(found)
+}
+
+fn check_operand(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    op: Operand,
+    live: []LoanId,
+    span: ?Span,
+    reserved: []LoanId,
+) Abort!void {
+    match op {
+        Operand.Copy(p) => check_access(k, c, ts, ds, p, borrow.READ, live, span, reserved),
+        Operand.Move(p) => check_access(k, c, ts, ds, p, borrow.MOVE, live, span, reserved),
+        Operand.Const(_) => Ok(),
+    }
+}
+
+fn check_operands(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ops: []Operand,
+    live: []LoanId,
+    span: ?Span,
+    reserved: []LoanId,
+) Abort!void {
+    for o in ops { check_operand(k, c, ts, ds, o, live, span, reserved)? }
+    Ok()
+}
+
+fn check_rvalue(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: &Rvalue,
+    live: []LoanId,
+    span: ?Span,
+    reserved: []LoanId,
+) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Ref(r) => {
+            let kind = if r.mut_ { borrow.BORROW_MUT } else { borrow.BORROW_SHARED }
+            check_access(k, c, ts, ds, r.place, kind, live, span, reserved)
+        },
+        Rvalue.BinOp(b) => {
+            check_operand(k, c, ts, ds, b.lhs, live, span, reserved)?
+            check_operand(k, c, ts, ds, b.rhs, live, span, reserved)
+        },
+        Rvalue.UnOp(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Cast(x) => check_operand(k, c, ts, ds, x.operand, live, span, reserved),
+        Rvalue.MakeStruct(m) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(m.fields),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.MakeAggregate(m) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(m.fields),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.RepeatArray(r) => check_operand(k, c, ts, ds, r.operand, live, span, reserved),
+        Rvalue.MakeSlice(m) => {
+            check_operand(k, c, ts, ds, m.ptr, live, span, reserved)?
+            check_operand(k, c, ts, ds, m.start, live, span, reserved)?
+            check_operand(k, c, ts, ds, m.len, live, span, reserved)?
+            match m.end {
+                Some(e) => check_operand(k, c, ts, ds, e, live, span, reserved),
+                None => Ok(),
+            }
+        },
+        Rvalue.RawAddr(r) => check_access(k, c, ts, ds, r.place, borrow.READ, live, span, reserved),
+        Rvalue.BitCast(x) => check_operand(k, c, ts, ds, x.operand, live, span, reserved),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(p) => check_operand(k, c, ts, ds, p, live, span, reserved),
+            None => Ok(),
+        },
+        Rvalue.Discriminant(d) => check_access(
+            k,
+            c,
+            ts,
+            ds,
+            d.place,
+            borrow.READ,
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.IndexRef(x) => {
+            check_operand(k, c, ts, ds, x.ptr, live, span, reserved)?
+            check_operand(k, c, ts, ds, x.index, live, span, reserved)
+        },
+        Rvalue.OverflowOp(o) => {
+            check_operand(k, c, ts, ds, o.lhs, live, span, reserved)?
+            check_operand(k, c, ts, ds, o.rhs, live, span, reserved)
+        },
+        Rvalue.TakeElem(t) => {
+            var kind = borrow.READ
+            let ety = ptype(k, c, ts, t.place)?
+            if ts.kind(ety) is Ty.Array(a) and not types.is_copyable(ts, a.elem)? {
+                kind = borrow.MOVE
+            }
+            check_access(k, c, ts, ds, t.place, kind, live, span, reserved)?
+            check_operand(k, c, ts, ds, t.index, live, span, reserved)
+        },
+        Rvalue.EnterRecursion(_) => Ok(),
+        Rvalue.MakeView(m) => check_operand(k, c, ts, ds, m.ref_, live, span, reserved),
+        Rvalue.ViewConst(v) => check_access(
+            k,
+            c,
+            ts,
+            ds,
+            v.place,
+            borrow.READ,
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.Upcast(u) => check_operand(k, c, ts, ds, u.operand, live, span, reserved),
+        Rvalue.Intrinsic(x) => check_operands(
+            k,
+            c,
+            ts,
+            ds,
+            c.op_list(x.args),
+            live,
+            span,
+            reserved,
+        ),
+        Rvalue.VectorOp(x) => check_operands(k, c, ts, ds, c.op_list(x.args), live, span, reserved),
+    }
+}
+
+/// The whole locals a call moves in (`Operand.Move` without projections):
+/// the temporaries of its two-phase argument borrows.
+fn moved_arg_locals(c: &Cir, call: &cir.Call, out: &mut List(u32)) Abort!void {
+    for a in c.op_list(call.args) {
+        if a is Operand.Move(p) and p.proj.len == 0 { out.push(p.local.raw())? }
+    }
+    Ok()
+}
+
+/// Drops from `loans` the two-phase loans whose temporary is one of
+/// `temps` (call arguments).
+fn drop_by_origin(k: &Fc, loans: &mut List(LoanId), temps: []u32) Abort!void {
+    var i: usize = 0
+    while i < loans.len() {
+        let lid = *loans.get(i)?
+        if shas(temps, (loan(k, lid)?).origin) {
+            sdel_loan(loans, lid)
+        } else {
+            i += 1
+        }
+    }
+    Ok()
+}
+
+/// A call consuming the temporary of a reserved `&mut` argument borrow
+/// activates it (D-048, D-2630).  The call activates all its argument
+/// borrows at once, so none of them counts as reserved.  Each pair of them
+/// is checked once, when the `&mut` is activated: two `&mut` arguments at
+/// the later one (`f(&mut s, &mut s)`), a `&mut` and a shared borrow at the
+/// `&mut`, whichever comes first (`f(&mut s, &s.n)` is reported at
+/// `&mut s`).  A borrow still live from before the reservation
+/// (`let p = &s; f(&mut s, p.k)`) is checked here too (D-2633).
+fn check_activation(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    call: &cir.Call,
+    before: []u32,
+) Abort!void {
+    defer var hl = List(LoanId).init(k.alloc)
+    defer var others = List(LoanId).init(k.alloc)
+    defer var reserved = List(LoanId).init(k.alloc)
+    defer var args = List(u32).init(k.alloc)
+    moved_arg_locals(c, call, &mut args)?
+    var pos: usize = 0  // the position of `t` in `args`
+    for a in c.op_list(call.args) {
+        let t = match a {
+            Operand.Move(p) => if p.proj.len == 0 { p.local } else { continue },
+            _ => continue,
+        }
+        pos +%= 1
+        let later_args = args.as_slice().slice(pos, args.len()) ?? &[]
+        hl.clear()
+        held(h, holder(t), &mut hl)?
+        for lid in hl.as_slice() {
+            let l = loan(k, lid)?
+            if not l.two_phase or l.origin != t.raw() { continue }
+            others.clear()
+            loans_of(h, before, t.raw(), &mut others)?
+            sdel_loan(&mut others, lid)
+            drop_by_origin(k, &mut others, later_args)?
+            reserved.clear()
+            reserved_loans(k, h, before, t.raw(), &others, &mut reserved)?
+            drop_by_origin(k, &mut reserved, &args)?
+            let span = if l.span.is_some() { l.span } else { call.span }
+            check_access(
+                k,
+                c,
+                ts,
+                ds,
+                l.place,
+                borrow.BORROW_MUT,
+                others.as_slice(),
+                span,
+                reserved.as_slice(),
+            )?
+        }
+    }
+    Ok()
+}
+
+fn frozen_local(k: &Fc, c: &Cir, l: u32) bool { shas(c.u32_list(k.f.frozen_locals), l) }
+
+pub fn check_inst(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    inst: &Inst,
+    before: []u32,
+    after: []u32,
+) Abort!void {
+    defer var li = List(LoanId).init(k.alloc)
+    defer var ri = List(LoanId).init(k.alloc)
+    check_inst_in(k, c, ts, ds, h, inst, before, after, &mut li, &mut ri)?
+    Ok()
+}
+
+fn check_dest(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    dest: Place,
+    after: []u32,
+    span: ?Span,
+    lo: &mut List(LoanId),
+    ro: &mut List(LoanId),
+) Abort!void {
+    let skip = if dest.proj.len == 0 { dest.local.raw() } else { NONE }
+    lo.clear()
+    ro.clear()
+    loans_of(h, after, skip, lo)?
+    reserved_loans(k, h, after, skip, &lo, ro)?
+    check_access(k, c, ts, ds, dest, borrow.WRITE, &lo, span, &ro)
+}
+
+fn check_inst_in(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    inst: &Inst,
+    before: []u32,
+    after: []u32,
+    li: &mut List(LoanId),
+    ri: &mut List(LoanId),
+) Abort!void {
+    let span = linearity.inst_span(inst)
+    match *inst {
+        Inst.Assign(a) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, &li, ri)?
+            if reserves(&a) and a.value is Rvalue.Ref(r) {
+                // A reserved `&mut` only reads the place until the call
+                // activates it: a live `&mut` conflicts now, a shared borrow
+                // only if it is still live at the call (`let p = &s;
+                // f(&mut s, p.k)`, D-2633).
+                defer var muts = List(LoanId).init(k.alloc)
+                mutable_loans(k, &li, &mut muts)?
+                check_access(
+                    k,
+                    c,
+                    ts,
+                    ds,
+                    r.place,
+                    borrow.BORROW_MUT,
+                    muts.as_slice(),
+                    span,
+                    ri.as_slice(),
+                )?
+            } else {
+                check_rvalue(k, c, ts, ds, &a.value, &li, span, &ri)?
+            }
+            check_dest(k, c, ts, ds, h, a.dest, after, span, li, ri)
+        },
+        Inst.Call(call) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, &li, ri)?
+            check_operands(k, c, ts, ds, c.op_list(call.args), &li, span, &ri)?
+            if call.callee is Callee.Indirect(op) {
+                check_operand(k, c, ts, ds, op, &li, span, &ri)?
+            }
+            check_activation(k, c, ts, ds, h, &call, before)?
+            let sk = spawn_kind(c, &call)
+            if sk == 1 {
+                check_thread_loans(k, c, ts, ds, h, &call, span)?
+            } else if sk == 2 {
+                check_spawn_loans(k, c, ts, ds, h, &call, span)?
+            }
+            match call.dest {
+                Some(d) => check_dest(k, c, ts, ds, h, d, after, span, li, ri),
+                None => Ok(),
+            }
+        },
+        Inst.Discard(d) => {
+            loans_of(h, before, NONE, li)?
+            reserved_loans(k, h, before, NONE, &li, ri)?
+            check_operand(k, c, ts, ds, d.operand, &li, span, &ri)
+        },
+        Inst.Destructure(d) => {
+            loans_of(h, before, NONE, li)?
+            check_access(k, c, ts, ds, d.place, borrow.MOVE, &li, span, &[])
+        },
+        Inst.StorageDead(sd) => {
+            if frozen_local(k, c, sd.local.raw()) { return Ok() }
+            loans_of(h, before, sd.local.raw(), li)?
+            for lid in li.as_slice() {
+                let l = loan(k, lid)?
+                if l.place.local != sd.local or c.has_deref(l.place) { continue }
+                if shas_loan(&k.returned_bad, lid) { continue }
+                let nm = local_name(k, c, ds, sd.local, "temporary")?
+                let name = quoted(ds, nm)?
+                let ln = pname(k, c, ts, ds, l.place)?
+                let m = ds.mark()
+                ds.push_text(name)?
+                ds.push(" does not live long enough")?
+                let msg = ds.since(m)
+                let m2 = ds.mark()
+                ds.push_text(name)?
+                ds.push(" goes out of scope here while still borrowed")?
+                let label = ds.since(m2)
+                let m3 = ds.mark()
+                ds.push("borrow of `")?
+                ds.push_text(ln)?
+                ds.push("` created here")?
+                let ll = ds.since(m3)
+                let escaped = holds_outside(h, lid)
+                let note = if escaped {
+                    ds.text(
+                        "a reference to it was stored in memory that outlives this function (through a reference parameter; decisions D-047)",
+                    )?
+                } else {
+                    ds.text("the borrow is used later")?
+                }
+                let notes = [note]
+                // The value still using the borrow may hold it only indirectly
+                // (a view of a struct holding `&arr`, D-3281): name the fix,
+                // which does not depend on which value that is.  A borrow
+                // stored in outside memory (a sender in a shared table) is
+                // fixed by storing an owner instead.
+                let help = if escaped { stored_help(ds, name)? } else { outlive_help(ds, name)? }
+                error(
+                    k,
+                    c,
+                    ds,
+                    "B003",
+                    sd.local as i64,
+                    span,
+                    msg,
+                    label,
+                    Some(l),
+                    ll,
+                    &notes,
+                    Some(help),
+                )?
+                break
+            }
+            Ok()
+        },
+        _ => Ok(),
+    }
+}
+
+/// B003's help when the borrow was stored in memory that outlives the
+/// function (D-047): the dying local cannot outlive memory it does not know,
+/// so the stored value must own it instead (decisions stored-borrow-help:
+/// examples/minecraft's doorbell).
+fn stored_help(ds: &mut Diagnostics, name: Text) Abort!Text {
+    let m = ds.mark()
+    ds.push("store an owner instead of a borrow: put ")?
+    ds.push_text(name)?
+    ds.push(
+        " in a `std.sync.Shared` and store a `clone()` of the handle (the last handle frees it), or declare it where it outlives that memory",
+    )?
+    Ok(ds.since(m))
+}
+
+/// B003's help: move the dying local out, so it outlives every value that
+/// may still hold its borrow.
+fn outlive_help(ds: &mut Diagnostics, name: Text) Abort!Text {
+    let m = ds.mark()
+    ds.push("declare ")?
+    ds.push_text(name)?
+    ds.push(
+        " in an outer scope, so that it lives as long as every value that may still hold this borrow",
+    )?
+    Ok(ds.since(m))
+}
+
+pub fn check_term(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    b: cir.BlockId,
+    term_before: []u32,
+) Abort!void {
+    let bb = block_of(k, c, b)?
+    defer var li = List(LoanId).init(k.alloc)
+    defer var ri = List(LoanId).init(k.alloc)
+    loans_of(h, term_before, NONE, &mut li)?
+    reserved_loans(k, h, term_before, NONE, &li, &mut ri)?
+    let t = bb.term?
+    let span0 = linearity.term_span(&t)
+    let span = if span0.is_some() { span0 } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
+    match t {
+        Terminator.Branch(br) => check_operand(
+            k,
+            c,
+            ts,
+            ds,
+            br.cond,
+            li.as_slice(),
+            span,
+            ri.as_slice(),
+        )?,
+        Terminator.Return(r) => {
+            if r.value is Some(v) {
+                check_operand(k, c, ts, ds, v, &li, span, &ri)?
+                let value_span = if r.value_span.is_some() { r.value_span } else { span }
+                check_returned_borrows(k, c, ts, ds, h, v, value_span)?
+            }
+            check_escaping_temps(k, c, ts, ds, h, span)?
+        },
+        _ => {},
+    }
+    Ok()
+}

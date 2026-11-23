@@ -1,0 +1,1435 @@
+// ranges_fn: the range analysis of one function and its obligations
+// (charmi0/ranges.py `FunctionRanges` and `check_program`; phase 8u,
+// decisions D-113, D-114, D-117..D-123, D-288, D-960..D-964).
+//
+// `Fr` is charmi0's `FunctionRanges` object, reused for every function of
+// one `check_program` (its lists are cleared per function).  States are
+// ids of `ranges.States` (D-963).  charmi0's indexes `mentions`,
+// `same_index` and the anchors are speed-ups: here a pred or link
+// "mentioning" a local is decided from its current content (the same
+// results; D-964).  The temporary lists of charmi0's methods are stacks on
+// `Fr` (`tpl`, `tkv`, ...): a method records their length on entry and
+// truncates back on exit.
+
+import build.checkcache
+import build.checkkey
+import checkers.checkthreads
+import checkers.ranges
+import checkers.ranges.EMPTY
+import checkers.ranges.Iv
+import checkers.ranges.Key
+import checkers.ranges.Place
+import checkers.ranges.Pred
+import checkers.ranges.StId
+import checkers.ranges_fn.diagnostics.emit
+import checkers.ranges_fn.facts.bget
+import checkers.ranges_fn.facts.bset
+import checkers.ranges_fn.facts.escaped
+import checkers.ranges_fn.facts.fill_b
+import checkers.ranges_fn.facts.fill_none
+import checkers.ranges_fn.facts.fill_u
+import checkers.ranges_fn.facts.is_deref
+import checkers.ranges_fn.facts.last_proj
+import checkers.ranges_fn.facts.parent_place
+import checkers.ranges_fn.facts.scan_memory
+import checkers.ranges_fn.facts.sget
+import checkers.ranges_fn.facts.sset
+import checkers.ranges_fn.facts.uget
+import checkers.ranges_fn.facts.uset
+import checkers.ranges_fn.lattice.join
+import checkers.ranges_fn.lattice.narrow
+import checkers.ranges_fn.lattice.prune
+import checkers.ranges_fn.lattice.widen
+import checkers.ranges_fn.transfer.accessor_deps
+import checkers.ranges_fn.transfer.transfer
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.IterKey
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Types
+import std.collections.List
+import std.collections.Map
+import std.heap
+import std.mem
+import std.mem.Allocator
+import support.bigint.Ints
+
+// ranges_fn: the range analysis of one function and its obligations
+// (charmi0/ranges.py `FunctionRanges` and `check_program`; phase 8u,
+// decisions D-113, D-114, D-117..D-123, D-288, D-960..D-964).
+//
+// `Fr` is charmi0's `FunctionRanges` object, reused for every function of
+// one `check_program` (its lists are cleared per function).  States are
+// ids of `ranges.States` (D-963).  charmi0's indexes `mentions`,
+// `same_index` and the anchors are speed-ups: here a pred or link
+// "mentioning" a local is decided from its current content (the same
+// results; D-964).  The temporary lists of charmi0's methods are stacks on
+// `Fr` (`tpl`, `tkv`, ...): a method records their length on entry and
+// truncates back on exit.
+
+pub const NONE: u32 = 4294967295
+
+/// An operand of the analysis: a CIR operand, or charmi0's `Copy(s.len)`
+/// of a slice place and `Const(N, usize)` of an array's length
+/// (`length_of`; made without growing the CIR arena).
+pub const Op = enum {
+    Cir(cir.Operand),
+    SliceLen(cir.Place),
+    ConstN(u64),
+}
+
+/// A fact relative to a destination place: `(suffix, iv)`.
+pub const KIv = struct {
+    pub mut k: Key,
+    pub mut iv: Iv,
+}
+
+/// A pred relative to a destination place: `(suffix, pred)`.
+pub const KPred = struct {
+    pub mut k: Key,
+    pub mut pred: Pred,
+}
+
+/// A link `join_same` drops: `(k, v, other)`.
+pub const Dropped = struct {
+    pub mut k: Place,
+    pub mut v: Place,
+    pub mut other: StId,
+}
+
+/// A `&mut` temporary and one place it borrows (`ref_origin`).
+pub const Origin = struct {
+    pub mut local: u32,
+    pub mut place: cir.Place,
+}
+
+/// A temporary assigned `&mut *s` of a slice `s` (`reborrowed`).
+const Reborrow = struct {
+    pub mut local: u32,
+    pub mut place: cir.Place,
+    pub mut bad: bool,
+}
+
+/// What a call of an accessor reads (`accessor_of`, D-1730): the referent of
+/// parameter `param` at `path`, the callee's own place `(*param).f.g`.
+/// `slice`: the result is a slice whose `len` is that field (`as_slice`),
+/// else the result is the field itself (`len`).  `found` false: the callee
+/// is no accessor.
+pub const Accessor = struct {
+    pub mut found: bool,
+    pub mut param: u32,
+    pub mut proj_start: u32,
+    pub mut proj_len: u32,
+    pub mut slice: bool,
+    pub mut slice_field: bool,
+}
+
+pub const NO_ACCESSOR: Accessor = Accessor {
+    found: false,
+    param: 0,
+    proj_start: 0,
+    proj_len: 0,
+    slice: false,
+    slice_field: false,
+}
+
+/// A report key `(code, span)`.
+pub const RKey = struct {
+    pub mut code: [4]u8,
+    pub mut span: Span,
+}
+
+/// One recorded check result of a transfer (`pending`, D-288).
+pub const Item = enum {
+    Proven(u32, bool),
+    Report(Rep),
+}
+
+pub const Rep = struct {
+    pub mut code: [4]u8,
+    pub mut span: Span,
+    pub mut message: Text,
+    pub mut label: Text,
+    pub mut help: Text,
+    pub mut notes: ranges.Run,
+    /// A secondary label (P005: where the list may have changed, D-2763).
+    pub mut secondary: ?Label,
+}
+
+/// A call or `&mut` borrow at `span` killed the facts of `local` (D-048).
+pub const KillSite = struct {
+    pub mut local: u32,
+    pub mut span: Span,
+}
+
+/// A `proven` flag the check of a function sets (`apply_proven`).
+pub const ProvenAt = struct {
+    pub at: u32,
+    pub ok: bool,
+}
+
+/// A cached `bounds` result.
+pub const BC = struct {
+    pub mut has: bool,
+    pub mut iv: Iv,
+}
+
+/// The successors of a transfer (at most two): `(block, state)`.
+pub const Outs = struct {
+    pub mut n: u32,
+    pub mut b0: u32,
+    pub mut s0: StId,
+    pub mut b1: u32,
+    pub mut s1: StId,
+}
+
+pub const NO_OUTS: Outs = Outs { n: 0, b0: 0, s0: 0, b1: 0, s1: 0 }
+
+pub fn code4(s: []u8) [4]u8 {
+    var out: [4]u8 = [0u8] ** 4
+    var i: usize = 0
+    while i < 4 and i < s.len {
+        out[i] = s[i]
+        i +%= 1
+    }
+    out
+}
+
+pub fn span_eq(a: Span, b: Span) bool {
+    a.file == b.file and a.start == b.start and a.end == b.end  // `expansion` takes no part (diagnostics.Span)
+}
+
+/// charmi0's `FunctionRanges` (one function at a time).  Linear: `deinit`.
+pub const Fr = linear struct {
+    pub mut alloc: Allocator,
+    pub mut z: Ints,
+    pub mut ks: ranges.Keys,
+    pub mut fp: ranges.FactPool,
+    pub mut sts: ranges.States,
+    pub mut f: cir.Function,
+    pub mut nb: u32,
+    pub mut w: usize,
+    pub mut bcache: Map((u32, u32), BC),
+    pub mut escaped: List(bool),
+    pub mut track_derefs: bool,
+    pub mut ref_origin: List(Origin),
+    pub mut reported: List(RKey),
+    /// The latest call or `&mut` borrow that killed a local's facts (FF1, D-2763).
+    pub mut kill_sites: List(KillSite),
+    pub mut reborrowed: List(Reborrow),
+    pub mut accessors: List(Accessor),
+    pub mut accessor_known: List(bool),
+    /// `writes.field_writes` per `(fn, parameter)` (D-2762).
+    pub mut writes: List(u64),
+    pub mut writes_known: List(bool),
+    /// The function's facts survived a call by a callee's body (`writes`):
+    /// its result is not cached, since the check key holds no callee body (D-2762).
+    pub mut read_callee_writes: bool,
+    pub mut acc_projs: List(cir.Proj),
+    pub mut cur_block: u32,
+    pub mut unrolled_seen: List(IterKey),
+    pub mut checking: bool,
+    pub mut flows: u64,
+    pub mut rechecks: u64,
+    pub mut live_visits: u64,
+    pub mut live_blocks: u64,
+    pub mut items: List(Item),
+    pub mut notes: List(Text),
+    pub mut pending: List(ranges.Run),
+    pub mut checked_from: List(?StId),
+    pub mut buf: bool,
+    pub mut rel_owners: List(u64),
+    pub mut rel_holders: List(bool),
+    pub mut rpo: List(u32),
+    pub mut index: List(u32),
+    pub mut bp_start: List(u32),
+    pub mut bp: List(u32),
+    pub mut headers: List(bool),
+    pub mut latches: List(u64),
+    pub mut c_start: List(u32),
+    pub mut c_list: List(u32),
+    pub mut m_start: List(u32),
+    pub mut m_list: List(u32),
+    pub mut loop_last: List(u32),
+    pub mut live: List(u64),
+    pub mut dying: Map((u32, u32), ranges.Run),
+    pub mut d_list: List(u32),
+    pub mut in_states: List(?StId),
+    pub mut updates: List(u32),
+    pub mut edge_out: Map((u32, u32), StId),
+    pub mut visited: List(bool),
+    pub mut heap: List(u32),
+    pub mut queued: List(bool),
+    pub mut need_narrow: List(bool),
+    pub mut jumped: bool,
+    pub mut tpl: List(Place),
+    pub mut tkv: List(KIv),
+    pub mut tkp: List(KPred),
+    pub mut tve: List(ranges.VEnt),
+    pub mut tu: List(u32),
+    pub mut tdr: List(Dropped),
+    pub mut tproj: List(cir.Proj),
+    pub mut lw: List(u64),
+    pub mut sb: List(u8),
+    /// On a worker thread (`run_lane`): a report is not emitted but noted
+    /// (`reported_any`), and the function is checked again serially.
+    pub mut detached: bool,
+    pub mut reported_any: bool,
+    /// The `proven` flags the check set, applied by `apply_proven`.
+    pub mut proven_out: List(ProvenAt),
+
+    const Self = @This()
+
+    pub fn init(alloc: Allocator) Abort!Fr {
+        let ks = ranges.Keys.init(alloc)?
+        Ok(Fr {
+            alloc: alloc,
+            z: Ints.init(alloc),
+            ks: ks,
+            fp: ranges.FactPool.init(alloc),
+            sts: ranges.States.init(alloc),
+            f: cir.new_function(diagnostics.EMPTY, diagnostics.EMPTY, types.VOID, None),
+            nb: 0,
+            w: 0,
+            bcache: Map((u32, u32), BC).init(alloc),
+            escaped: List(bool).init(alloc),
+            track_derefs: true,
+            ref_origin: List(Origin).init(alloc),
+            reported: List(RKey).init(alloc),
+            kill_sites: List(KillSite).init(alloc),
+            reborrowed: List(Reborrow).init(alloc),
+            accessors: List(Accessor).init(alloc),
+            accessor_known: List(bool).init(alloc),
+            writes: List(u64).init(alloc),
+            writes_known: List(bool).init(alloc),
+            read_callee_writes: false,
+            acc_projs: List(cir.Proj).init(alloc),
+            cur_block: NONE,
+            unrolled_seen: List(IterKey).init(alloc),
+            checking: false,
+            flows: 0,
+            rechecks: 0,
+            live_visits: 0,
+            live_blocks: 0,
+            items: List(Item).init(alloc),
+            notes: List(Text).init(alloc),
+            pending: List(ranges.Run).init(alloc),
+            checked_from: List(?StId).init(alloc),
+            buf: false,
+            rel_owners: List(u64).init(alloc),
+            rel_holders: List(bool).init(alloc),
+            rpo: List(u32).init(alloc),
+            index: List(u32).init(alloc),
+            bp_start: List(u32).init(alloc),
+            bp: List(u32).init(alloc),
+            headers: List(bool).init(alloc),
+            latches: List(u64).init(alloc),
+            c_start: List(u32).init(alloc),
+            c_list: List(u32).init(alloc),
+            m_start: List(u32).init(alloc),
+            m_list: List(u32).init(alloc),
+            loop_last: List(u32).init(alloc),
+            live: List(u64).init(alloc),
+            dying: Map((u32, u32), ranges.Run).init(alloc),
+            d_list: List(u32).init(alloc),
+            in_states: List(?StId).init(alloc),
+            updates: List(u32).init(alloc),
+            edge_out: Map((u32, u32), StId).init(alloc),
+            visited: List(bool).init(alloc),
+            heap: List(u32).init(alloc),
+            queued: List(bool).init(alloc),
+            need_narrow: List(bool).init(alloc),
+            jumped: false,
+            tpl: List(Place).init(alloc),
+            tkv: List(KIv).init(alloc),
+            tkp: List(KPred).init(alloc),
+            tve: List(ranges.VEnt).init(alloc),
+            tu: List(u32).init(alloc),
+            tdr: List(Dropped).init(alloc),
+            tproj: List(cir.Proj).init(alloc),
+            lw: List(u64).init(alloc),
+            sb: List(u8).init(alloc),
+            detached: false,
+            reported_any: false,
+            proven_out: List(ProvenAt).init(alloc),
+        })
+    }
+
+    pub fn deinit(self: Self) void {
+        let Fr {
+            alloc: _,
+            z,
+            ks,
+            fp,
+            sts,
+            f: _,
+            nb: _,
+            w: _,
+            bcache,
+            escaped,
+            track_derefs: _,
+            ref_origin,
+            reported,
+            kill_sites,
+            reborrowed,
+            accessors,
+            accessor_known,
+            writes,
+            writes_known,
+            read_callee_writes: _,
+            acc_projs,
+            cur_block: _,
+            unrolled_seen,
+            checking: _,
+            flows: _,
+            rechecks: _,
+            live_visits: _,
+            live_blocks: _,
+            items,
+            notes,
+            pending,
+            checked_from,
+            buf: _,
+            rel_owners,
+            rel_holders,
+            rpo,
+            index,
+            bp_start,
+            bp,
+            headers,
+            latches,
+            c_start,
+            c_list,
+            m_start,
+            m_list,
+            loop_last,
+            live,
+            dying,
+            d_list,
+            in_states,
+            updates,
+            edge_out,
+            visited,
+            heap,
+            queued,
+            need_narrow,
+            jumped: _,
+            tpl,
+            tkv,
+            tkp,
+            tve,
+            tu,
+            tdr,
+            tproj,
+            lw,
+            sb,
+            detached: _,
+            reported_any: _,
+            proven_out,
+        } = self
+        z.deinit()
+        ks.deinit()
+        fp.deinit()
+        sts.deinit()
+        bcache.deinit()
+        escaped.deinit()
+        ref_origin.deinit()
+        reported.deinit()
+        kill_sites.deinit()
+        reborrowed.deinit()
+        accessors.deinit()
+        accessor_known.deinit()
+        writes.deinit()
+        writes_known.deinit()
+        acc_projs.deinit()
+        unrolled_seen.deinit()
+        items.deinit()
+        notes.deinit()
+        pending.deinit()
+        checked_from.deinit()
+        rel_owners.deinit()
+        rel_holders.deinit()
+        rpo.deinit()
+        index.deinit()
+        bp_start.deinit()
+        bp.deinit()
+        headers.deinit()
+        latches.deinit()
+        c_start.deinit()
+        c_list.deinit()
+        m_start.deinit()
+        m_list.deinit()
+        loop_last.deinit()
+        live.deinit()
+        dying.deinit()
+        d_list.deinit()
+        in_states.deinit()
+        updates.deinit()
+        edge_out.deinit()
+        visited.deinit()
+        heap.deinit()
+        queued.deinit()
+        need_narrow.deinit()
+        tpl.deinit()
+        tkv.deinit()
+        tkp.deinit()
+        tve.deinit()
+        tu.deinit()
+        tdr.deinit()
+        tproj.deinit()
+        lw.deinit()
+        sb.deinit()
+        proven_out.deinit()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fixpoint
+
+/// Resets the per-function lists for `fid`.
+fn setup(fr: &mut Fr, c: &Cir, fid: cir.FnId) Abort!void {
+    fr.f = *c.func(fid)?
+    fr.nb = fr.f.blocks.len
+    fr.w = ranges.words_for(fr.f.locals.len)
+    fr.sts.clear()
+    fr.fp.clear()
+    fr.bcache.clear()
+    fill_b(&mut fr.escaped, fr.f.locals.len, false)?
+    fr.track_derefs = true
+    fr.ref_origin.clear()
+    fr.reported.clear()
+    fr.kill_sites.clear()
+    fr.read_callee_writes = false
+    fr.reborrowed.clear()
+    fr.cur_block = NONE
+    fr.unrolled_seen.clear()
+    fr.checking = false
+    fr.flows = 0
+    fr.rechecks = 0
+    fr.items.clear()
+    fr.notes.clear()
+    fr.pending.clear()
+    fr.reported_any = false
+    fr.proven_out.clear()
+    var i: u32 = 0
+    while i < fr.nb {
+        fr.pending.push(ranges.Run { start: 0, len: 0 })?
+        i +%= 1
+    }
+    fill_none(&mut fr.checked_from, fr.nb)?
+    fr.buf = false
+    fr.rel_owners.clear()
+    fill_b(&mut fr.rel_holders, fr.f.locals.len, false)?
+    fr.dying.clear()
+    fr.d_list.clear()
+    fr.edge_out.clear()
+    fr.heap.clear()
+    fill_b(&mut fr.queued, fr.nb, false)?
+    fill_b(&mut fr.visited, fr.nb, false)?
+    fill_b(&mut fr.need_narrow, fr.nb, false)?
+    fill_none(&mut fr.in_states, fr.nb)?
+    fill_u(&mut fr.updates, fr.nb, 0)?
+    fill_b(&mut fr.headers, fr.nb, false)?
+    fr.latches.clear()
+    // reborrowed: a temporary assigned `&mut *s` of a slice `s`.
+    var b: u32 = 0
+    while b < fr.nb {
+        let bb = block_at(c, fr, b)?
+        for inst in c.inst_list(bb) {
+            if inst is cir.Inst.Assign(a) {
+                if a.dest.proj.len != 0 { continue }
+                let loc = c.local(&fr.f, a.dest.local)?
+                match loc.kind {
+                    cir.LocalKind.Temp => {},
+                    _ => continue,
+                }
+                if a.value is cir.Rvalue.Ref(r) and
+                    r.place.proj.len > 0 and
+                    is_deref(last_proj(c, r.place)) {
+                    note_reborrow(fr, c, a.dest.local.raw(), parent_place(r.place))?
+                }
+            }
+        }
+        b +%= 1
+    }
+    Ok()
+}
+
+fn note_reborrow(fr: &mut Fr, c: &Cir, local: u32, src: cir.Place) Abort!void {
+    // TEMP(8u): needs `ts`; recorded unconditionally, checked in `length_of`.
+    for r in &mut fr.reborrowed {
+        if r.local == local {
+            r.bad = true
+            return Ok()
+        }
+    }
+    fr.reborrowed.push(Reborrow { local: local, place: src, bad: false })
+}
+
+fn hpush(fr: &mut Fr, bid: u32) Abort!void {
+    if bget(&fr.queued, bid) { return Ok() }
+    bset(&mut fr.queued, bid, true)
+    let v = uget(&fr.index, bid)
+    fr.heap.push(v)?
+    var i = fr.heap.len() -% 1
+    while i > 0 {
+        let p = (i -% 1) / 2
+        let a = *(fr.heap.get(i) ?? break)
+        let pv = *(fr.heap.get(p) ?? break)
+        if a >= pv { break }
+        let _ = fr.heap.swap(i, p)
+        i = p
+    }
+    Ok()
+}
+
+fn hpop(fr: &mut Fr) ?u32 {
+    let n = fr.heap.len()
+    if n == 0 { return None }
+    let top = *(fr.heap.get(0) ?? return None)
+    let last = fr.heap.pop() ?? return None
+    if n > 1 {
+        if fr.heap.get_mut(0) is Some(x) {
+            *x = last
+        }
+        let m = n -% 1
+        var i: usize = 0
+        while true {
+            let l = i *% 2 +% 1
+            if l >= m { break }
+            var s = l
+            let r = l +% 1
+            if r < m and *(fr.heap.get(r) ?? break) < *(fr.heap.get(l) ?? break) { s = r }
+            if *(fr.heap.get(i) ?? break) <= *(fr.heap.get(s) ?? break) { break }
+            let _ = fr.heap.swap(i, s)
+            i = s
+        }
+    }
+    Some(top)
+}
+
+/// Block `b` of the function: the analysis keeps block ids as raw `u32`s, the index of its per-block
+/// tables (`bget` / `uget` / `sget`), as the shared state-slot numbering does.
+pub fn block_at(c: &Cir, fr: &Fr, b: u32) ?&cir.BasicBlock {
+    c.block(&fr.f, cir.BlockId.try_from(b) ?? return None)
+}
+
+fn succs_of(c: &Cir, fr: &Fr, b: u32) (u32, u32, u32) {
+    match block_at(c, fr, b) {
+        Some(bb) => {
+            let (n, x, y) = cir.successors(&bb.term)
+            (n, x as u32, y as u32)
+        },
+        None => (0, 0, 0),
+    }
+}
+
+pub fn ekey(a: u32, b: u32) u64 { ((a as u64) << 32) | (b as u64) }
+
+/// The analysis of `fid` and its reports.
+pub fn run(fr: &mut Fr, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, fid: cir.FnId) Abort!void {
+    setup(fr, c, fid)?
+    defer var order = List(cir.BlockId).init(fr.alloc)
+    ranges.reverse_postorder(c, &fr.f, fr.alloc, &mut order)?
+    fr.rpo.clear()
+    for b in order.as_slice() { fr.rpo.push(b as u32)? }
+    if fr.rpo.len() == 0 { return Ok() }
+    scan_memory(fr, c, ts)?
+    fill_u(&mut fr.index, fr.nb, NONE)?
+    var i: u32 = 0
+    while (i as usize) < fr.rpo.len() {
+        let b = uget(&fr.rpo, i)
+        uset(&mut fr.index, b, i)
+        i +%= 1
+    }
+    // Distinct predecessors; a loop header is the target of a retreating edge.
+    distinct_preds(fr, c)?
+    find_loops(fr)?
+    let visits = ranges.liveness(c, &fr.f, &order, fr.w, fr.alloc, &mut fr.live)?
+    fr.live_visits +%= visits
+    fr.live_blocks +%= fr.rpo.len() as u64
+    compute_dying(fr, c)?
+    hpush(fr, 0)?
+    errdefer var dirty = List(u32).init(fr.alloc)
+    fr.jumped = false
+    fr.checking = true
+    let n = fr.rpo.len().truncate(u32)
+    while true {
+        var nxt = n
+        if fr.heap.get(0) is Some(x) {
+            nxt = *x
+        }
+        var best = NONE
+        for h in dirty.iter() {
+            if uget(&fr.loop_last, *h) < nxt {
+                if best == NONE or innermost_less(fr, *h, best) { best = *h }
+            }
+        }
+        if best != NONE {
+            var j: usize = 0
+            while j < dirty.len() {
+                if *(dirty.get(j) ?? break) == best {
+                    let _ = dirty.remove(j)
+                    break
+                }
+                j +%= 1
+            }
+            if bget(&fr.need_narrow, best) {
+                bset(&mut fr.need_narrow, best, false)
+                narrow_loop(fr, c, ts, ds, best)?
+            }
+            continue
+        }
+        let pos = hpop(fr) ?? break
+        let b = uget(&fr.rpo, pos)
+        bset(&mut fr.queued, b, false)
+        if visit(fr, c, ts, ds, b)? {
+            let a = uget(&fr.c_start, b)
+            let e = uget(&fr.c_start, b +% 1)
+            for k in a..e {
+                let h = uget(&fr.c_list, k)
+                var has = false
+                for d in dirty.iter() { if *d == h { has = true } }
+                if not has { dirty.push(h)? }
+            }
+        }
+    }
+    dirty.deinit()
+    // Check: every block once, from its final entry state (D-288).
+    var p: u32 = 0
+    while p < n {
+        let b = uget(&fr.rpo, p)
+        p +%= 1
+        let Some(st) = sget(&fr.in_states, b) else { continue }
+        fr.cur_block = b
+        if sget(&fr.checked_from, b) != Some(st) {
+            let start = fr.items.len().truncate(u32)
+            fr.buf = true
+            let w = fr.sts.copy(st)?
+            let _ = transfer(fr, c, ts, ds, b, w)?
+            fr.buf = false
+            let r = fr.pending.get_mut(b as usize)?
+            *r = ranges.Run { start: start, len: fr.items.len().truncate(u32) -% start }
+            fr.rechecks +%= 1
+        }
+        let r = *fr.pending.get(b as usize)?
+        apply_checks(fr, c, ds, r)?
+    }
+    fr.cur_block = NONE
+    fr.checking = false
+    Ok()
+}
+
+fn distinct_preds(fr: &mut Fr, c: &Cir) Abort!void {
+    // Count, then fill (each block's list in RPO order of its predecessors).
+    defer var cnt = List(u32).init(fr.alloc)
+    fill_u(&mut cnt, fr.nb +% 1, 0)?
+    defer var lastp = List(u32).init(fr.alloc)
+    fill_u(&mut lastp, fr.nb, NONE)?
+    var i: usize = 0
+    while i < fr.rpo.len() {
+        let b = uget(&fr.rpo, i.truncate(u32))
+        i +%= 1
+        let (n, x, y) = succs_of(c, fr, b)
+        var j: u32 = 0
+        while j < n {
+            let s = if j == 0 { x } else { y }
+            j +%= 1
+            if uget(&lastp, s) != b {
+                uset(&mut lastp, s, b)
+                let cv = uget(&cnt, s +% 1)
+                uset(&mut cnt, s +% 1, cv +% 1)
+            }
+            if uget(&fr.index, s) <= uget(&fr.index, b) {
+                bset(&mut fr.headers, s, true)
+                fr.latches.push(ekey(s, b))?
+            }
+        }
+    }
+    var acc: u32 = 0
+    fr.bp_start.clear()
+    var k: u32 = 0
+    while k <= fr.nb {
+        acc +%= uget(&cnt, k)
+        fr.bp_start.push(acc)?
+        k +%= 1
+    }
+    fill_u(&mut fr.bp, acc, 0)?
+    fill_u(&mut lastp, fr.nb, NONE)?
+    // cursors
+    k = 0
+    while k < fr.nb {
+        uset(&mut cnt, k, uget(&fr.bp_start, k))
+        k +%= 1
+    }
+    i = 0
+    while i < fr.rpo.len() {
+        let b = uget(&fr.rpo, i.truncate(u32))
+        i +%= 1
+        let (n, x, y) = succs_of(c, fr, b)
+        var j: u32 = 0
+        while j < n {
+            let s = if j == 0 { x } else { y }
+            j +%= 1
+            if uget(&lastp, s) != b {
+                uset(&mut lastp, s, b)
+                let cur = uget(&cnt, s)
+                uset(&mut fr.bp, cur, b)
+                uset(&mut cnt, s, cur +% 1)
+            }
+        }
+    }
+    Ok()
+}
+
+/// The natural loop of every header (`members`, in reverse postorder), the
+/// largest position among them (`loop_last`), and for every block the
+/// loops containing it (`containing`).
+fn find_loops(fr: &mut Fr) Abort!void {
+    fill_u(&mut fr.loop_last, fr.nb, 0)?
+    // member lists per header (by block id), then containing per block.
+    fill_u(&mut fr.m_start, fr.nb +% 1, 0)?
+    fr.m_list.clear()
+    defer var seen = List(bool).init(fr.alloc)
+    defer var stack = List(u32).init(fr.alloc)
+    defer var order = List(u32).init(fr.alloc)
+    var h: u32 = 0
+    while h < fr.nb {
+        uset(&mut fr.m_start, h, fr.m_list.len().truncate(u32))
+        if not bget(&fr.headers, h) {
+            h +%= 1
+            continue
+        }
+        fill_b(&mut seen, fr.nb, false)?
+        bset(&mut seen, h, true)
+        stack.clear()
+        for e in fr.latches.iter() {
+            if (*e >> 32).truncate(u32) == h {
+                stack.push((*e & 0xffffffff).truncate(u32))?
+            }
+        }
+        while true {
+            let x = stack.pop() ?? break
+            if bget(&seen, x) { continue }
+            bset(&mut seen, x, true)
+            let a = uget(&fr.bp_start, x)
+            let e = uget(&fr.bp_start, x +% 1)
+            for k in a..e {
+                let q = uget(&fr.bp, k)
+                if not bget(&seen, q) { stack.push(q)? }
+            }
+        }
+        order.clear()
+        for b in 0..fr.nb {
+            if bget(&seen, b) and uget(&fr.index, b) != NONE {
+                order.push(uget(&fr.index, b))?
+            }
+        }
+        order.sort()?
+        for k in order.iter() { fr.m_list.push(uget(&fr.rpo, *k))? }
+        uset(&mut fr.loop_last, h, *(order.last() ?? &0u32))
+        h +%= 1
+    }
+    uset(&mut fr.m_start, fr.nb, fr.m_list.len().truncate(u32))
+    // containing[b]: the headers whose members include b (ascending ids).
+    fill_u(&mut fr.c_start, fr.nb +% 1, 0)?
+    fr.c_list.clear()
+    var b2: u32 = 0
+    while b2 < fr.nb {
+        uset(&mut fr.c_start, b2, fr.c_list.len().truncate(u32))
+        var hh: u32 = 0
+        while hh < fr.nb {
+            if bget(&fr.headers, hh) {
+                let a = uget(&fr.m_start, hh)
+                let e = uget(&fr.m_start, hh +% 1)
+                for k in a..e {
+                    if uget(&fr.m_list, k) == b2 {
+                        fr.c_list.push(hh)?
+                        break
+                    }
+                }
+            }
+            hh +%= 1
+        }
+        b2 +%= 1
+    }
+    uset(&mut fr.c_start, fr.nb, fr.c_list.len().truncate(u32))
+    Ok()
+}
+
+fn is_member(fr: &Fr, h: u32, b: u32) bool {
+    let a = uget(&fr.c_start, b)
+    let e = uget(&fr.c_start, b +% 1)
+    for k in a..e {
+        if uget(&fr.c_list, k) == h { return true }
+    }
+    false
+}
+
+/// `h` is narrowed before `best`: it ends first, or with it and later.
+fn innermost_less(fr: &Fr, h: u32, best: u32) bool {
+    let lh = uget(&fr.loop_last, h)
+    let lb = uget(&fr.loop_last, best)
+    lh < lb or (lh == lb and uget(&fr.index, h) > uget(&fr.index, best))
+}
+
+fn compute_dying(fr: &mut Fr, c: &Cir) Abort!void {
+    defer var seen = List(u64).init(fr.alloc)
+    defer var uses = List(i64).init(fr.alloc)
+    var i: usize = 0
+    while i < fr.rpo.len() {
+        let b = uget(&fr.rpo, i.truncate(u32))
+        i +%= 1
+        seen.clear()
+        for k in 0..fr.w {
+            seen.push(0)?
+        }
+        let bb = block_at(c, fr, b)?
+        ranges.block_locals(c, bb, seen.as_mut_slice(), &mut uses)?
+        let (n, x, y) = cir.successors(&bb.term)
+        var j: u32 = 0
+        while j < n {
+            let s = (if j == 0 { x } else { y }) as u32
+            j +%= 1
+            let start = fr.d_list.len().truncate(u32)
+            var wi: usize = 0
+            while wi < fr.w {
+                let lb = *(fr.live.get((b as usize) *% fr.w +% wi) ?? &0u64)
+                let ls = *(fr.live.get((s as usize) *% fr.w +% wi) ?? &0u64)
+                let sv = *(seen.get(wi) ?? &0u64)
+                var gone = (lb | sv) & ~ls
+                var bit: u32 = 0
+                while gone != 0 {
+                    if gone & 1 == 1 { fr.d_list.push((wi *% 64).truncate(u32) +% bit)? }
+                    gone = gone >> 1
+                    bit +%= 1
+                }
+                wi +%= 1
+            }
+            let len = fr.d_list.len().truncate(u32) -% start
+            if len > 0 {
+                let _ = fr.dying.insert((b, s), ranges.Run {
+                    start: start,
+                    len: len
+                })?
+            }
+        }
+    }
+    Ok()
+}
+
+/// Apply what a block's transfer recorded (`pending`), in order.
+fn apply_checks(fr: &mut Fr, c: &Cir, ds: &mut Diagnostics, r: ranges.Run) Abort!void {
+    var i: u32 = 0
+    while i < r.len {
+        let it = *fr.items.get((r.start +% i) as usize)?
+        i +%= 1
+        match it {
+            Item.Proven(at, ok) => fr.proven_out.push(ProvenAt { at: at, ok: ok })?,
+            Item.Report(rep) => if fr.detached {
+                fr.reported_any = true
+            } else {
+                emit(fr, c, ds, rep)?
+            },
+        }
+    }
+    Ok()
+}
+
+/// Sets the `proven` flags `run` found (`proven_out`).
+pub fn apply_proven(c: &mut Cir, flags: []ProvenAt) void {
+    for p in flags { c.set_proven(p.at, p.ok) }
+}
+
+/// `inst.proven = ok`, recorded while a transfer is in progress.
+pub fn set_proven(fr: &mut Fr, at: u32, ok: bool) Abort!void {
+    if at == NONE { return Ok() }
+    fr.items.push(Item.Proven(at, ok))
+}
+
+/// The join of the states on the edges into `b` (the empty state for the
+/// entry block), NONE if no edge is feasible.
+fn incoming(fr: &mut Fr, c: &Cir, ts: &mut Types, b: u32) Abort!?StId {
+    var out: ?StId = None
+    if b == 0 { out = Some(fr.sts.new_state()?) }
+    let a = uget(&fr.bp_start, b)
+    let e = uget(&fr.bp_start, b +% 1)
+    var k = a
+    while k < e {
+        let p = uget(&fr.bp, k)
+        k +%= 1
+        let st = *(fr.edge_out.get(&(p, b)) ?? continue)
+        out = Some(if out is Some(o) { join(fr, c, ts, o, st)? } else { st })
+    }
+    Ok(out)
+}
+
+fn same_st(fr: &Fr, a: ?StId, b: ?StId) bool { ranges.same_state(&fr.sts, &fr.fp, &fr.z, a, b) }
+
+/// Process `b` in the ascending phase; true if it was transferred.
+fn visit(fr: &mut Fr, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, b: u32) Abort!bool {
+    var st: ?StId = None
+    if bget(&fr.headers, b) {
+        st = sget(&fr.in_states, b)
+        if b == 0 and st == None {
+            st = Some(fr.sts.new_state()?)
+            sset(&mut fr.in_states, b, st)
+        }
+    } else {
+        st = incoming(fr, c, ts, b)?
+        let old = sget(&fr.in_states, b)
+        if bget(&fr.visited, b) and same_st(fr, old, st) { return Ok(false) }
+        sset(&mut fr.in_states, b, st)
+    }
+    bset(&mut fr.visited, b, true)
+    flow(fr, c, ts, ds, b, st, NONE)?
+    Ok(true)
+}
+
+/// Transfer `b` from entry state `st` (NONE: unreachable) and publish the
+/// states on its outgoing edges (see charmi0's docstring).
+fn flow(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    b: u32,
+    st: ?StId,
+    lp: u32,
+) Abort!void {
+    var outs = NO_OUTS
+    fr.flows +%= 1
+    if st is Some(st) {
+        let work = fr.sts.copy(st)?
+        let start = fr.items.len().truncate(u32)
+        fr.buf = true
+        let t = transfer(fr, c, ts, ds, b, work)?
+        outs = merge_edges(fr, c, ts, t)?
+        fr.buf = false
+        let r = fr.pending.get_mut(b as usize)?
+        *r = ranges.Run { start: start, len: fr.items.len().truncate(u32) -% start }
+        sset(&mut fr.checked_from, b, Some(st))
+    }
+    var live0 = NONE
+    var live1 = NONE
+    var k: u32 = 0
+    while k < outs.n {
+        let succ = if k == 0 { outs.b0 } else { outs.b1 }
+        let out = if k == 0 { outs.s0 } else { outs.s1 }
+        k +%= 1
+        if k == 1 { live0 = succ } else { live1 = succ }
+        prune(fr, c, ts, out, b, succ)?
+        let key = (b, succ)
+        let prev = match fr.edge_out.get(&key) {
+            Some(x) => Some(*x),
+            None => None,
+        }
+        let _ = fr.edge_out.insert(key, out)?
+        if lp != NONE and is_member(fr, lp, succ) { continue }
+        if bget(&fr.headers, succ) {
+            let old = sget(&fr.in_states, succ)
+            let back = uget(&fr.index, succ) <= uget(&fr.index, b)
+            var new = out
+            if old is Some(old) {
+                new = join(fr, c, ts, old, out)?
+                if back and uget(&fr.updates, succ) >= ranges.WIDEN_DELAY {
+                    fr.jumped = false
+                    new = widen(fr, c, ts, old, new)?
+                    if fr.jumped { bset(&mut fr.need_narrow, succ, true) }
+                } else if lp != NONE {
+                    bset(&mut fr.need_narrow, succ, true)
+                }
+            }
+            if not same_st(fr, old, Some(new)) {
+                sset(&mut fr.in_states, succ, Some(new))
+                if back {
+                    let uv = uget(&fr.updates, succ)
+                    uset(&mut fr.updates, succ, uv +% 1)
+                }
+                hpush(fr, succ)?
+            }
+        } else if not same_st(fr, prev, Some(out)) {
+            hpush(fr, succ)?
+        }
+    }
+    let (n, x, y) = succs_of(c, fr, b)
+    var j: u32 = 0
+    while j < n {
+        let s = if j == 0 { x } else { y }
+        j +%= 1
+        if s == live0 or s == live1 { continue }
+        let key = (b, s)
+        if fr.edge_out.contains(&key) {
+            let _ = fr.edge_out.remove(&key)
+            let inside = lp != NONE and is_member(fr, lp, s)
+            if not inside and not bget(&fr.headers, s) { hpush(fr, s)? }
+        }
+    }
+    Ok()
+}
+
+/// Descending sweeps over the loop of header `h`, at most `NARROW_SWEEPS`.
+fn narrow_loop(fr: &mut Fr, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, h: u32) Abort!void {
+    for sweep in 0..ranges.NARROW_SWEEPS {
+        var changed = false
+        let a = uget(&fr.m_start, h)
+        let e = uget(&fr.m_start, h +% 1)
+        var k = a
+        while k < e {
+            let b = uget(&fr.m_list, k)
+            k +%= 1
+            var new = incoming(fr, c, ts, b)?
+            let old = sget(&fr.in_states, b)
+            if bget(&fr.headers, b) and new is Some(n) and old is Some(o) {
+                new = Some(narrow(fr, c, ts, o, n)?)
+            }
+            if same_st(fr, old, new) { continue }
+            changed = true
+            sset(&mut fr.in_states, b, new)
+            flow(fr, c, ts, ds, b, new, h)?
+        }
+        if not changed { return Ok() }
+    }
+    Ok()
+}
+
+/// Join the states of two edges to the same block (`br c, bb, bb`).
+fn merge_edges(fr: &mut Fr, c: &Cir, ts: &mut Types, o: Outs) Abort!Outs {
+    if o.n == 2 and o.b0 == o.b1 {
+        let j = join(fr, c, ts, o.s0, o.s1)?
+        return Ok(Outs { n: 1, b0: o.b0, s0: j, b1: 0, s1: 0 })
+    }
+    Ok(o)
+}
+
+// ---------------------------------------------------------------------------
+// The program
+
+/// `checkcache.probe` for ranges, whose key also holds the shape of every
+/// accessor `fid` calls (`accessor_deps`, D-3250).
+fn probe(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+    deps: &mut List(u8),
+    key: &mut List(u8),
+    entry: &mut List(u8),
+) Abort!checkcache.Probe {
+    if cache.on { accessor_deps(fr, c, ts, fid, deps)? }
+    checkcache.probe(cache, c, ts, ds, fid, checkkey.Checker.Ranges, &deps, key, entry)
+}
+
+/// Range obligations hold per instance (D-150); the pre-check functions of
+/// `pub` generics are not range-checked.  The functions are checked on
+/// `th`'s worker threads where it has some (`check_on_threads`), else
+/// serially; the diagnostics and the `proven` flags are the same.  Returns
+/// the counters (`ranges_flows`, `ranges_rechecks`, `ranges_live_visits`,
+/// `ranges_live_blocks`).
+pub fn check_program(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    alloc: Allocator,
+    cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
+) Abort!(u64, u64, u64, u64) {
+    var fr = Fr.init(alloc)?
+    var pr = ProgramRun {
+        probes: checkcache.Probes.init(alloc),
+        lanes: List(Lane).init(alloc),
+        slots: List(checkthreads.Slot).init(alloc),
+    }
+    let r = check_all(&mut fr, c, ts, ds, prog, cache, th, &mut pr)
+    pr.deinit()
+    let counts = (fr.flows, fr.rechecks, fr.live_visits, fr.live_blocks)
+    fr.deinit()
+    r?
+    Ok(counts)
+}
+
+/// The state of one `check_program` across its three passes: probe every
+/// function, check the rest on worker threads, then apply or redo each in
+/// program order.
+const ProgramRun = linear struct {
+    /// Each function's `check` probe, by position in `prog.functions`.
+    probes: checkcache.Probes,
+    /// The workers' lanes (`check_on_threads`).
+    lanes: List(Lane),
+    /// Each function's lane and position in it; `NO_SLOT` for one checked
+    /// serially.
+    slots: List(checkthreads.Slot),
+
+    fn deinit(self: Self) void {
+        let ProgramRun { probes, lanes, slots } = self
+        probes.deinit()
+        let e = for l in lanes.drain() { l.deinit() }
+        e.free_empty()
+        slots.deinit()
+    }
+}
+
+/// One worker's functions and what it found (`run_lane`).
+const Lane = linear struct {
+    /// The program, read-only while the workers run: a `Cir` and a frozen
+    /// `Types` (`checkthreads.addr_of`).
+    c: usize,
+    ts: usize,
+    fids: List(cir.FnId),
+    /// One per function of `fids` checked (fewer if the worker stopped early).
+    outcomes: List(Outcome),
+    /// The `proven` flags of the clean outcomes.
+    proven: List(ProvenAt),
+
+    fn deinit(self: Self) void {
+        let Lane { c: _, ts: _, fids, outcomes, proven } = self
+        fids.deinit()
+        outcomes.deinit()
+        proven.deinit()
+    }
+}
+
+/// What a worker found for one function.
+const Outcome = struct {
+    /// Checked without a report and without an abort: its `proven` flags are
+    /// `Lane.proven[from..to]`.  Otherwise it is checked again serially.
+    clean: bool,
+    read_callee_writes: bool,
+    from: u32,
+    to: u32,
+    flows: u64,
+    rechecks: u64,
+    live_visits: u64,
+    live_blocks: u64,
+}
+
+fn check_all(
+    fr: &mut Fr,
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    probe_all(fr, c, ts, ds, prog, cache, pr)?
+    check_on_threads(fr, c, ts, prog, cache, th, pr)?
+    var flows: u64 = 0
+    var rechecks: u64 = 0
+    var i: u32 = 0
+    while i < prog.functions.len {
+        let fid = *c.fn_list(prog.functions).get(i as usize)?
+        let first = ds.len()
+        finish_one(fr, c, ts, ds, fid, cache, pr, i)?
+        i +%= 1
+        flows +%= fr.flows
+        rechecks +%= fr.rechecks
+        let f = *c.func(fid)?
+        if f.instance_notes.len > 0 {
+            errdefer var notes = List(Text).init(fr.alloc)
+            for t in c.name_list(f.instance_notes) { notes.push(ds.text(c.bytes(t))?)? }
+            let r = diagnostics.note_instance_errors(ds, first, &notes)
+            notes.deinit()
+            r?
+        }
+    }
+    fr.flows = flows
+    fr.rechecks = rechecks
+    Ok()
+}
+
+/// Every function's `check` probe, in program order, before any is checked.
+fn probe_all(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    pr: &mut ProgramRun,
+) Abort!void {
+    defer var key = List(u8).init(fr.alloc)
+    defer var entry = List(u8).init(fr.alloc)
+    defer var deps = List(u8).init(fr.alloc)
+    for fid in c.fn_list(prog.functions) {
+        key.clear()
+        entry.clear()
+        deps.clear()
+        let p = probe(fr, c, ts, ds, fid, cache, &mut deps, &mut key, &mut entry)?
+        pr.probes.push(p, &key, &entry)?
+        pr.slots.push(checkthreads.NO_SLOT)?
+    }
+    Ok()
+}
+
+/// The functions no record replays, checked on `th`'s workers, function
+/// `k` of them on lane `k % lanes`.  `ts` is frozen meanwhile: a worker
+/// that would add a type gives up on that function (`Outcome.clean`).
+fn check_on_threads(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    prog: &cir.Program,
+    cache: &checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    let Some(run_all) = th.run_all else { return Ok() }
+    let n = checkthreads.lane_count(th, pr.probes.misses(cache))
+    if n < 2 { return Ok() }
+    pr.lanes.reserve(n)?
+    while pr.lanes.len() < n {
+        // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+        let alloc = heap.page()
+        let lane = Lane {
+            c: checkthreads.addr_of(Cir, c),
+            ts: checkthreads.addr_of(Types, ts),
+            fids: List(cir.FnId).init(alloc),
+            outcomes: List(Outcome).init(alloc),
+            proven: List(ProvenAt).init(alloc),
+        }
+        if pr.lanes.try_push(lane) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    var k: usize = 0
+    var i: usize = 0
+    for fid in c.fn_list(prog.functions) {
+        let slot = pr.slots.get_mut(i)?
+        let replayed = pr.probes.replays(cache, i)
+        i +%= 1
+        if replayed { continue }
+        *slot = checkthreads.slot_of(k, n)
+        pr.lanes.get_mut(slot.lane as usize)?.fids.push(fid)?
+        k +%= 1
+    }
+    defer var boxes = List(usize).init(fr.alloc)
+    for l in pr.lanes.iter() { boxes.push(checkthreads.addr_of(Lane, l))? }
+    checkthreads.run_frozen(run_all, run_lane, &mut boxes, ts)
+    Ok()
+}
+
+/// A worker: checks its lane's functions with an `Fr` and a scratch
+/// `Diagnostics` of its own (a report goes nowhere: the function is checked
+/// again serially).
+fn run_lane(addr: usize) usize {
+    // SAFETY: `check_on_threads` passes each lane to one worker and keeps it
+    // alive until every worker is done.
+    let lane = unsafe { checkthreads.mut_at(Lane, addr) }
+    // SAFETY: the program is not written while the workers run (`Cir` is
+    // only read; `Types` is frozen, so its `&mut` methods fail instead of
+    // writing).
+    let c = unsafe { checkthreads.ref_at(Cir, lane.c) }
+    let ts = unsafe { checkthreads.mut_at(Types, lane.ts) }
+    // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+    let Ok(gpa) = heap.Gpa.init(heap.page()) else { return addr }
+    let alloc = gpa.allocator()
+    if Fr.init(alloc) is Ok(f) {
+        var fr = f
+        var scratch = Diagnostics.init(alloc)
+        fr.detached = true
+        check_lane(&mut fr, c, ts, &mut scratch, lane)
+        scratch.deinit()
+        fr.deinit()
+    }
+    // A leak only wastes the worker's memory, which this returns anyway.
+    let _ = gpa.deinit()
+    addr
+}
+
+fn check_lane(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    scratch: &mut Diagnostics,
+    lane: &mut Lane,
+) void {
+    for fid in lane.fids.iter() {
+        let visits = fr.live_visits
+        let blocks = fr.live_blocks
+        let checked = run(fr, c, ts, scratch, *fid).is_ok()
+        let from = lane.proven.len().truncate(u32)
+        let clean = checked and
+            not fr.reported_any and
+            scratch.len() == 0 and
+            lane.proven.extend_from_slice(&fr.proven_out).is_ok()
+        let o = Outcome {
+            clean: clean,
+            read_callee_writes: fr.read_callee_writes,
+            from: from,
+            to: lane.proven.len().truncate(u32),
+            flows: fr.flows,
+            rechecks: fr.rechecks,
+            live_visits: fr.live_visits -% visits,
+            live_blocks: fr.live_blocks -% blocks,
+        }
+        if lane.outcomes.push(o).is_err() { return }
+        if scratch.len() > 0 {
+            // Its reports are not needed: the function is checked again.
+            let alloc = scratch.alloc()
+            mem.replace(scratch, Diagnostics.init(alloc)).deinit()
+        }
+    }
+}
+
+/// Function `fid` (position `i`) in program order: its record replayed, or
+/// its worker's clean outcome applied, or else checked here; then its
+/// record kept.
+fn finish_one(
+    fr: &mut Fr,
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+    pr: &ProgramRun,
+    i: u32,
+) Abort!void {
+    let (probed, key, entry) = pr.probes.get(i as usize)?
+    if checkcache.replay(cache, &probed) and checkcache.set_proven_flags(c, fid, entry)? {
+        // The counters of a replayed function read 0.
+        fr.flows = 0
+        fr.rechecks = 0
+        return checkcache.keep_hit(cache, key, entry)
+    }
+    // As if probed now: `keep` stores the record only if this check reports nothing.
+    let p = checkcache.restamp(&probed, ds)
+    if clean_outcome(pr, i) is Some((lane, o)) {
+        apply_proven(c, lane.proven.as_slice().slice(o.from as usize, o.to as usize)?)
+        fr.flows = o.flows
+        fr.rechecks = o.rechecks
+        fr.live_visits +%= o.live_visits
+        fr.live_blocks +%= o.live_blocks
+        fr.read_callee_writes = o.read_callee_writes
+    } else {
+        if pr.slots.get(i as usize) is Some(s) and s.on_worker() {
+            ds.count(diagnostics.CHECK_REDONE)
+        }
+        run(fr, c, ts, ds, fid)?
+        apply_proven(c, &fr.proven_out)
+    }
+    if fr.read_callee_writes { return Ok() }
+    defer var payload = List(u8).init(fr.alloc)
+    checkcache.proven_flags(c, fid, &mut payload)?
+    checkcache.keep(cache, c, ds, fid, checkkey.Checker.Ranges, &p, key, entry, &payload)
+}
+
+/// The worker's outcome for function `i` when it was clean.
+fn clean_outcome(pr: &ProgramRun, i: u32) ?(&Lane, Outcome) {
+    let s = *pr.slots.get(i as usize)?
+    if not s.on_worker() { return None }
+    let lane = pr.lanes.get(s.lane as usize)?
+    let o = *lane.outcomes.get(s.at as usize)?
+    if o.clean { Some((lane, o)) } else { None }
+}

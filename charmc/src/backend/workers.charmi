@@ -1,0 +1,75 @@
+// Threads for code generation in partitions (D-2920): `NATIVE`, injected into the compiler by the
+// native entry point (main.charmi) through `cli.Extra`.  std.thread is not available on
+// wasm32-wasi (D005), so only main.charmi imports this module; the wasm seed's entry point
+// (main_wasm.charmi) passes no workers and its code generation stays one module.
+
+import backend.llvm as backend
+import std.collections.List
+import std.heap
+import std.testing
+import std.thread
+
+/// A worker thread's stack: LLVM's code generation under `@stack_hint`s of 2 MiB (std.llvm.heavy)
+/// and its own recursion on large functions.
+const WORKER_STACK: usize = 64 * 1024 * 1024
+
+/// The native build's threads.
+pub const NATIVE: backend.Workers = backend.Workers {
+    run_all: run_all,
+    cpus: thread.available_parallelism
+}
+
+/// `backend.RunAll`: each of `boxes` replaced by `work` of it.  All but the last run on threads of
+/// their own, the last on this one while they work; once a thread cannot be started (or kept), the
+/// rest run here, in order.
+pub fn run_all(work: fn(usize) usize, boxes: &mut List(usize)) void {
+    let n = boxes.len()
+    // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+    var handles = List(thread.JoinHandle(usize)).init(heap.page())
+    var i: usize = 0
+    let threaded = handles.reserve(n).is_ok()
+    while threaded and i +% 1 < n {
+        let job = *(boxes.get(i) ?? break)
+        // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+        match thread.spawn(heap.page(), WORKER_STACK, fn |work, job| () { work(job) }) {
+            Ok(h) => {
+                if handles.try_push(h) is Err((_, back)) {
+                    // Not kept (room was reserved): joined here, the rest run here.
+                    put(boxes, i, back.join())
+                    i +%= 1
+                    break
+                }
+            },
+            Err((_, f)) => {
+                put(boxes, i, f())
+                i +%= 1
+                break
+            },
+        }
+        i +%= 1
+    }
+    while i < n {
+        let job = *(boxes.get(i) ?? break)
+        put(boxes, i, work(job))
+        i +%= 1
+    }
+    var k: usize = 0
+    let e = for h in handles.drain() {
+        put(boxes, k, h.join())
+        k +%= 1
+    }
+    e.free_empty()
+}
+
+fn put(boxes: &mut List(usize), i: usize, v: usize) void {
+    if boxes.get_mut(i) is Some(slot) { *slot = v }
+}
+
+fn twice(x: usize) usize { x *% 2 }
+
+test "workers: run_all replaces each box by its result, in order" {
+    defer var boxes = List(usize).init(heap.page())
+    for x in [1usize, 2, 3, 4, 5] { boxes.push(x)? }
+    run_all(twice, &mut boxes)
+    testing.expect(boxes.as_slice() == [2usize, 4, 6, 8, 10])?
+}

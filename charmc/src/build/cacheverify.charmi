@@ -1,0 +1,485 @@
+// cacheverify: `charmi cache verify [--sample N|--all]` (spec 8.7 "Remote
+// cache", phase 12l, D-2092).
+//
+// A remote entry is trusted for its key alone: a poisoned one is a wrong
+// build on every machine that reads it.  Builds are reproducible, so the
+// entries a command took from the remote can be checked: `verify` runs the
+// recorded commands again (`remote-hits`, written by remotecache.fetch) with
+// an empty cache of their own (XDG_CACHE_HOME in a temporary directory below
+// the cache root) and no remote, then compares each entry the command took
+// with the one the rebuild made, byte for byte.  A difference is reported
+// with the entry's name and the sha256 of both.  CI runs it on a schedule
+// (`--sample 20`: 20 of the recorded commands, picked at random).
+//
+// `build` and `check` commands are rebuilt as recorded, `test` with `--no-run`
+// and `run` as a `build` (the program is never run again); the rebuilt
+// executable goes to a temporary path (`-o`), never over the one the command
+// wrote.  A hit whose entry was evicted here is compared with the remote's
+// entry of now (`CHARMI_REMOTE_CACHE`), when it is set.
+
+import build.buildcache
+import build.driver
+import build.remotecache
+import diagnostics.Abort
+import diagnostics.oom
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.mem
+import std.process.Command
+import std.process.ExitStatus
+import std.process.Stdio
+import std.testing
+import support.pyfmt
+import support.sys
+
+pub const USAGE: []u8 =
+    "usage: charmi cache verify [--sample N | --all]\n\nRebuilds the commands whose remote cache hits are recorded (a sample of N, default 20, picked at random, or all) with an empty cache and no remote, and compares every entry they took from the remote with the rebuilt one, byte for byte.  Exit 1 when one differs.  `run` is rebuilt as `build` and `test` with `--no-run`; an evicted hit is refetched from `CHARMI_REMOTE_CACHE` when it is set.\n"
+
+const DEFAULT_SAMPLE: u64 = 20
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+fn number(out: &mut List(u8), n: u64) Abort!void {
+    oom(pyfmt.fmt_i64(out, i64.try_from(n) ?? 0, 10, false, 0, false))
+}
+
+/// A line of the log: `text[at..end]`.
+const Span = struct {
+    pub at: usize,
+    pub end: usize,
+}
+
+// The lines of `text`.
+fn lines_of(text: []u8, out: &mut List(Span)) Abort!void {
+    var at: usize = 0
+    while at < text.len {
+        var end = at
+        while end < text.len and text[end] != 10 { end +%= 1 }
+        if end > at {
+            if out.push(Span { at: at, end: end }).is_err() { return Err(Abort.Internal) }
+        }
+        at = end +% 1
+    }
+    Ok()
+}
+
+// The tab-separated fields of `s`, as views.
+fn fields_of(s: []u8, out: &mut List([]u8)) Abort!void {
+    var at: usize = 0
+    loop {
+        var end = at
+        while end < s.len and s[end] != 9 { end +%= 1 }
+        if out.push(s.slice(at, end) ?? "").is_err() { return Err(Abort.Internal) }
+        if end >= s.len { break }
+        at = end +% 1
+    }
+    Ok()
+}
+
+// A command of the log: its `cmd` line (the index among the lines) and the
+// lines of its hits (the following ones, up to the next `cmd`).
+const Cmd = struct {
+    pub line: usize,
+    pub hits_end: usize,
+}
+
+fn text_of(text: []u8, sp: Span) []u8 { text.slice(sp.at, sp.end) ?? "" }
+
+// Line `k` of the log ("" past its end).
+fn line_at(text: []u8, lines: &List(Span), k: usize) []u8 {
+    match lines.get(k) {
+        Some(sp) => text_of(text, *sp),
+        None => "",
+    }
+}
+
+// Word `k` of `ws` ("" past its end).
+fn nth(ws: []([]u8), k: usize) []u8 {
+    match ws.get(k) {
+        Some(w) => *w,
+        None => "",
+    }
+}
+
+fn cmd_at(cmds: &List(Cmd), k: usize) Cmd {
+    match cmds.get(k) {
+        Some(c) => *c,
+        None => Cmd { line: 0, hits_end: 0 },
+    }
+}
+
+// The commands of `lines` (the lines the log has), each with the index of
+// the line after its last hit.
+fn commands_of(text: []u8, lines: &List(Span), out: &mut List(Cmd)) Abort!void {
+    var k: usize = 0
+    while k < lines.len() {
+        let l = line_at(text, lines, k)
+        if mem.starts_with(l, "cmd\t") or l == "cmd" {
+            if out.push(Cmd { line: k, hits_end: lines.len() }).is_err() {
+                return Err(Abort.Internal)
+            }
+            if out.len() > 1 {
+                let n = out.len()
+                if out.get_mut(n -% 2) is Some(prev) { prev.hits_end = k }
+            }
+        }
+        k +%= 1
+    }
+    Ok()
+}
+
+// A pseudo-random step (xorshift) of `x`.
+fn next_random(x: u64) u64 {
+    var v = x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^ (v << 17)
+}
+
+/// The command lines that can be rebuilt (a `cmd` with a directory), newest
+/// first, each distinct line once.
+fn rebuildable(text: []u8, lines: &List(Span), cmds: &List(Cmd), out: &mut List(usize)) Abort!void {
+    var k = cmds.len()
+    while k > 0 {
+        k -%= 1
+        let c = cmd_at(cmds, k)
+        let l = line_at(text, lines, c.line)
+        if mem.starts_with(l, "cmd\t") and l.len > 5 {
+            var seen = false
+            for j in out.as_slice() {
+                if line_at(text, lines, cmd_at(cmds, j).line) == l { seen = true }
+            }
+            if not seen and out.push(k).is_err() { return Err(Abort.Internal) }
+        }
+    }
+    Ok()
+}
+
+/// What `verify` saw of the entries.
+const Tally = struct {
+    pub same: u64,
+    pub differ: u64,
+    pub skipped: u64,
+    pub failed: u64,
+}
+
+fn digest_of(bytes: []u8, out: &mut List(u8)) Abort!void {
+    oom(buildcache.digest(bytes, out))
+}
+
+// The environment of a rebuild: this one without the remote cache and the
+// cache switches, with the cache in `xdg`.
+fn rebuild_env(env: &Env, xdg: []u8, buf: &mut List(u8)) Abort!void {
+    var it = env.vars()
+    loop {
+        let (k, v) = it.next() ?? break
+        if k == "XDG_CACHE_HOME" or
+            k == remotecache.VAR_URL or
+            k == remotecache.VAR_WRITE or
+            k == remotecache.VAR_OFF or
+            k == remotecache.VAR_TOKEN or
+            k == remotecache.VAR_HEADERS or
+            k == "CHARMI_NO_CACHE" {
+            continue
+        }
+        put(buf, k)?
+        put(buf, "=")?
+        put(buf, v)?
+        put(buf, "\x00")?
+    }
+    put(buf, "XDG_CACHE_HOME=")?
+    put(buf, xdg)?
+    put(buf, "\x00")?
+    put(buf, remotecache.VAR_OFF)?
+    put(buf, "=1\x00")
+}
+
+// Runs the command of field list `f` (`cmd`, the directory, the arguments)
+// with `exe`; Some(exit status), None when it could not be started.
+fn rebuild(env: &Env, f: &List([]u8), tmp: []u8, out_path: []u8) Abort!?u8 {
+    let alloc = env.allocator()
+    defer var exe = List(u8).init(alloc)
+    if not sys.exe_path_into(&mut exe) { return Ok(None) }
+    defer var envb = List(u8).init(alloc)
+    defer var xdg = List(u8).init(alloc)
+    put(&mut xdg, tmp)?
+    rebuild_env(env, &xdg, &mut envb)?
+    defer var envv = List([]u8).init(alloc)
+    driver.split_words(&envb, &mut envv)?
+    defer var argv = List([]u8).init(alloc)
+    if argv.push(&exe).is_err() { return Err(Abort.Internal) }
+    let fs_ = f.as_slice()
+    // `run` is rebuilt as a `build` of the same words, `test` without running.
+    let name = nth(fs_, 2)
+    let as_build = name == "build" or name == "run"
+    var k: usize = 2
+    var skip = false
+    while k < fs_.len {
+        let w = if k == 2 and name == "run" { "build" } else { nth(fs_, k) }
+        k +%= 1
+        // The executable goes to the rebuild's own path.
+        if skip {
+            skip = false
+        } else if w == "-o" and as_build {
+            skip = true
+        } else if not (mem.starts_with(w, "-o") and w.len > 2 and as_build) and
+            not (name == "test" and w == "--no-run") {
+            if argv.push(w).is_err() { return Err(Abort.Internal) }
+        }
+    }
+    if name == "test" and argv.push("--no-run").is_err() { return Err(Abort.Internal) }
+    if as_build {
+        if argv.push("-o").is_err() or argv.push(out_path).is_err() { return Err(Abort.Internal) }
+    }
+    var c = Command.new(&argv)
+    c.env = Some(envv.as_slice())
+    c.cwd = Some(nth(fs_, 1))
+    c.stdin = Stdio.Null
+    c.stdout = Stdio.Null
+    c.stderr = Stdio.Null
+    match env.spawner().spawn(alloc, &c) {
+        Ok(child) => match child.wait() {
+            Ok(ExitStatus.Exited(n)) => Ok(Some(n)),
+            Ok(ExitStatus.Signaled(s)) => Ok(Some((128 +% s).truncate(u8))),
+            Err(_) => Ok(Some(1u8)),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+// The remote's entry into an empty `out` (a failed local read may have left bytes).
+fn peek_fresh(env: &Env, ns: []u8, key: []u8, out: &mut List(u8)) bool {
+    out.clear()
+    remotecache.peek(env, ns, key, out)
+}
+
+// Compares the entry `ns/key` of this machine's cache (`root`) with the
+// rebuild's (`tmp`); a difference is written to `out`.
+fn compare(
+    env: &Env,
+    root: []u8,
+    tmp: []u8,
+    ns: []u8,
+    key: []u8,
+    t: &mut Tally,
+    out: &mut List(u8),
+) Abort!void {
+    defer var mine_p = List(u8).init(env.allocator())
+    put(&mut mine_p, root)?
+    buildcache.entry_path_in_root(ns, key, &mut mine_p)?
+    defer var theirs_p = List(u8).init(env.allocator())
+    put(&mut theirs_p, tmp)?
+    put(&mut theirs_p, "/charmi")?
+    buildcache.entry_path_in_root(ns, key, &mut theirs_p)?
+    defer var mine = List(u8).init(env.allocator())
+    defer var theirs = List(u8).init(env.allocator())
+    // Not made by the rebuild (its inputs changed since the hit): nothing to
+    // compare.  Evicted here: the remote's entry now is what is checked (when
+    // `CHARMI_REMOTE_CACHE` names it), as the hit was.
+    if env.fs().read_into(&theirs_p, &mut theirs).is_err() {
+        t.skipped +%= 1
+        return Ok()
+    }
+    if env.fs().read_into(&mine_p, &mut mine).is_err() and not peek_fresh(env, ns, key, &mut mine) {
+        t.skipped +%= 1
+        return Ok()
+    }
+    // A `build` entry's input log depends on the checkout's depth: its other
+    // fields are compared (`build_tail`).
+    var x = mine.as_slice()
+    var y = theirs.as_slice()
+    defer var px = List(u8).init(env.allocator())
+    defer var py = List(u8).init(env.allocator())
+    if ns == "build" {
+        if buildcache.open_entry(ns, key, x, &mut px) and
+            buildcache.open_entry(ns, key, y, &mut py) {
+            x = buildcache.build_tail(&px) ?? x
+            y = buildcache.build_tail(&py) ?? y
+        }
+    }
+    if mem.eql(x, y) {
+        t.same +%= 1
+        return Ok()
+    }
+    t.differ +%= 1
+    defer var a = List(u8).init(env.allocator())
+    defer var b = List(u8).init(env.allocator())
+    digest_of(x, &mut a)?
+    digest_of(y, &mut b)?
+    put(out, "MISMATCH ")?
+    put(out, ns)?
+    put(out, "/")?
+    put(out, key)?
+    put(out, ": the entry from the remote has sha256 ")?
+    put(out, &a)?
+    put(out, ", a local rebuild made ")?
+    put(out, &b)?
+    put(out, "\n")
+}
+
+// What `--sample N` and `--all` ask: (all, the sample size), None on a bad
+// argument.
+fn parse_args(argv: [][]u8) ?(bool, u64) {
+    var all = false
+    var n = DEFAULT_SAMPLE
+    var k: usize = 1
+    while k < argv.len {
+        let a = nth(argv, k)
+        if a == "--all" {
+            all = true
+        } else if a == "--sample" and k +% 1 < argv.len {
+            k +%= 1
+            var v: u64 = 0
+            let digits = nth(argv, k)
+            if digits.len == 0 or digits.len > 9 { return None }
+            for ch in digits {
+                if ch < 48 or ch > 57 { return None }
+                v = v *% 10 +% (ch as u64 -% 48)
+            }
+            n = v
+        } else {
+            return None
+        }
+        k +%= 1
+    }
+    Some((all, n))
+}
+
+/// `charmi cache verify`; `argv` is `verify` and its arguments.
+pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
+    var e = env.stderr()
+    let (all, want) = parse_args(argv) ?? {
+        let _ = e.write_all("error: `cache verify` takes `--sample N` or `--all`\n\n")
+        let _ = e.write_all(USAGE)
+        return Ok(2)
+    }
+    defer var root = List(u8).init(env.allocator())
+    buildcache.root_dir(env, &mut root)?
+    defer var log = List(u8).init(env.allocator())
+    defer var lp = List(u8).init(env.allocator())
+    put(&mut lp, &root)?
+    put(&mut lp, remotecache.HITS_FILE)?
+    var o = env.stdout()
+    if env.fs().read_into(&lp, &mut log).is_err() {
+        let _ = o.write_all(
+            "nothing to verify: no remote cache hit is recorded (build with CHARMI_REMOTE_CACHE set first)\n",
+        )
+        return Ok(0)
+    }
+    let text = log.as_slice()
+    defer var lines = List(Span).init(env.allocator())
+    lines_of(text, &mut lines)?
+    defer var cmds = List(Cmd).init(env.allocator())
+    commands_of(text, &lines, &mut cmds)?
+    defer var pool = List(usize).init(env.allocator())
+    rebuildable(text, &lines, &cmds, &mut pool)?
+    if pool.len() == 0 {
+        let _ = o.write_all(
+            "nothing to verify: the recorded hits are of commands other than `build`, `check`, `run` and `test`\n",
+        )
+        return Ok(0)
+    }
+    // A random sample (a poisoned entry is in no particular command).
+    var rnd = match env.clock().wall().since_epoch() {
+        Some(d) => d.as_nanos().truncate(u64) | 1,
+        None => 88172645463325252,
+    }
+    let take = if all or want >= pool.len() as u64 { pool.len() } else { want as usize }
+    for i in 0..take {
+        rnd = next_random(rnd)
+        let span = (pool.len() -% i) as u64
+        if span == 0 { break }
+        let j = i +% ((rnd % span) as usize)
+        pool.swap(i, j)
+    }
+    var t = Tally { same: 0, differ: 0, skipped: 0, failed: 0 }
+    defer var report = List(u8).init(env.allocator())
+    var n: usize = 0
+    while n < take {
+        let c = cmd_at(&cmds, match pool.get(n) { Some(x) => *x, None => 0 })
+        n +%= 1
+        defer var f = List([]u8).init(env.allocator())
+        fields_of(line_at(text, &lines, c.line), &mut f)?
+        defer var tmp = List(u8).init(env.allocator())
+        put(&mut tmp, &root)?
+        put(&mut tmp, "/verify-")?
+        number(&mut tmp, (sys.pid() as i64).truncate(u64))?
+        put(&mut tmp, "-")?
+        number(&mut tmp, n as u64)?
+        let _ = sys.mkdir_mode(&tmp, 448)
+        defer var outp = List(u8).init(env.allocator())
+        put(&mut outp, &tmp)?
+        put(&mut outp, "/out")?
+        let st = rebuild(env, &f, &tmp, &outp)?
+        let hits = c.hits_end -% c.line -% 1
+        if st != Some(0u8) {
+            t.failed +%= 1
+            t.skipped +%= hits as u64
+            put(&mut report, "could not rebuild `charmi")?
+            for k in 2..f.len() {
+                put(&mut report, " ")?
+                put(&mut report, nth(&f, k))?
+            }
+            put(&mut report, "` in ")?
+            put(&mut report, nth(&f, 1))?
+            put(&mut report, " (it fails or the directory is gone): its entries are not checked\n")?
+        } else {
+            var h = c.line +% 1
+            while h < c.hits_end {
+                defer var hf = List([]u8).init(env.allocator())
+                fields_of(line_at(text, &lines, h), &mut hf)?
+                h +%= 1
+                if hf.len() == 3 and nth(&hf, 0) == "hit" {
+                    compare(
+                        env,
+                        root.as_slice(),
+                        tmp.as_slice(),
+                        nth(&hf, 1),
+                        nth(&hf, 2),
+                        &mut t,
+                        &mut report,
+                    )?
+                }
+            }
+        }
+        buildcache.remove_tree(env, &tmp)?
+    }
+    put(&mut report, "verified ")?
+    number(&mut report, t.same +% t.differ)?
+    put(&mut report, " entries of ")?
+    number(&mut report, take as u64)?
+    put(&mut report, " commands: ")?
+    number(&mut report, t.same)?
+    put(&mut report, " identical, ")?
+    number(&mut report, t.differ)?
+    put(&mut report, " different, ")?
+    number(&mut report, t.skipped)?
+    put(&mut report, " not checked (evicted here, or the inputs changed since)")?
+    if t.failed > 0 {
+        put(&mut report, "; ")?
+        number(&mut report, t.failed)?
+        put(&mut report, " commands could not be rebuilt")?
+    }
+    put(&mut report, "\n")?
+    if t.differ > 0 {
+        let _ = e.write_all(&report)
+        let _ = e.write_all(
+            "  = help: delete the entries named above on the remote (the writer's CI writes them again) and find who holds its write credential\n",
+        )
+        return Ok(1)
+    }
+    let _ = o.write_all(&report)
+    Ok(0)
+}
+
+test "arguments" {
+    testing.expect(parse_args(&["verify"]) == Some((false, 20)))?
+    testing.expect(parse_args(&["verify", "--all"]) == Some((true, 20)))?
+    testing.expect(parse_args(&["verify", "--sample", "5"]) == Some((false, 5)))?
+    testing.expect(parse_args(&["verify", "--sample"]).is_none())?
+    testing.expect(parse_args(&["verify", "--sample", "x"]).is_none())?
+    testing.expect(parse_args(&["verify", "-n"]).is_none())?
+}

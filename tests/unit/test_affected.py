@@ -79,7 +79,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.stages(".agents/skills/charmi-nav/SKILL.md"), [])
 
     def test_compiler_and_std_run_everything(self) -> None:
-        for p in ("charmc/src/sema/expr.charmi", "charmc/src/driver.charmi", "charmc/charmi.toml"):
+        for p in ("charmc/src/sema/expr.charmi", "charmc/src/build/driver.charmi", "charmc/charmi.toml"):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES) + ["bootstrap"], p)
         for p in ("std/collections.charmi", "std/llvm/ir.charmi"):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES), p)
@@ -136,7 +136,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
                                               "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
         for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
-                  "charmc/src/driver.charmi", "charmc/src/backend.charmi", "charmc/src/ct/eval.charmi"):
+                  "charmc/src/build/driver.charmi", "charmc/src/backend/llvm.charmi", "charmc/src/sema/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])
         # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do
         self.assertEqual(affected.needs_full(["tools/xcli/nav.py", "tools/coord/queue_runner.py", "tools/lint.py",
@@ -144,16 +144,16 @@ class MapTests(unittest.TestCase):
         self.assertEqual(affected.needs_full(["tools/coord/gate.sh", "tools/preflight.py"]),
                          ["tools/coord/gate.sh", "tools/preflight.py"])
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--gate", "std/a.charmi",
-                            "charmc/src/staticlink.charmi"], capture_output=True, text=True, timeout=60)
+                            "charmc/src/backend/staticlink.charmi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout.strip(), "full")
-        self.assertIn("charmc/src/staticlink.charmi", r.stderr)
+        self.assertIn("charmc/src/backend/staticlink.charmi", r.stderr)
         # --cache-mode selects smoke unless build-cache / driver / harness files changed (D-2485)
         r_smoke = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
                                   "charmc/src/sema/expr.charmi", "std/fs.charmi"],
                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(r_smoke.stdout.strip(), "smoke")
         r_full = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "affected.py"), "--cache-mode",
-                                 "charmc/src/buildcache.charmi"], capture_output=True, text=True, timeout=60)
+                                 "charmc/src/build/buildcache.charmi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r_full.stdout.strip(), "full")
 
     def loop(self, *args: str) -> str:

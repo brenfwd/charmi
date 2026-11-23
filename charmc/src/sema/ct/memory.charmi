@@ -1,0 +1,863 @@
+// ct.memory: comptime memory objects, static bytes and static data (phase
+// 8o; a port of charmi0/comptime.py 442-690 and 3707-3792, 3949-3980,
+// 4184-4328; decisions D-840) on 8p's value model (ct/value.charmi).
+//
+// Memory objects are `ObjId`s of `Values.objects` (never reused: a dead one
+// still answers `alive = false`, C009; charmi0's `is` is `==`).  Names are
+// texts of the diagnostics pool.  A static object's origins (D-169) are an
+// `Origins` store kept beside `Values` (charmi0's `MemObject.origins`).
+// The value walkers recurse only into inline aggregates: bounded by 8f's
+// type nesting (`types.MAX_TYPE_PARTS`).
+//
+// 8p ported `Frame`, the `Evaluator` state, `run`, `ev_while`,
+// `is_aggregate`, `copy_value` and `Memory.release` as TEMP copies in
+// ct/eval.charmi (where they are used); `ev_for` follows there with 8p's
+// pattern binding (scratch/HANDOFF-8o.md).
+
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import sema.ct.value
+import sema.ct.value.MemObject
+import sema.ct.value.Memory
+import sema.ct.value.ObjId
+import sema.ct.value.Path
+import sema.ct.value.ROOT
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.ct.value.Values
+import sema.fold
+import sema.simdfold
+import sema.simdfold.Lane
+import sema.types
+import sema.types.Types
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.testing
+import support.bigint.Int
+import support.fbits
+import support.ids.NONE
+import support.ids.TypeId
+
+const VALUE_DEPTH: u32 = 4096
+
+pub const MAX_CELLS: i64 = 16777216
+
+/// A `Memory` with charmi0's default bound.
+pub fn new_memory() Memory { Memory { cells: 0, limit: MAX_CELLS } }
+
+fn object(kind: u8, ty: TypeId, v: Value, name: Text, cells: i64) MemObject {
+    MemObject {
+        kind: kind,
+        ty: ty,
+        value: v,
+        has_data: false,
+        data_start: 0,
+        data_len: 0,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: cells,
+    }
+}
+
+/// A frame object (the caller checked `fits`).
+pub fn frame_object(
+    m: &mut Memory,
+    vs: &mut Values,
+    ty: TypeId,
+    v: Value,
+    name: Text,
+    cells: i64,
+) Abort!ObjId {
+    let o = vs.add_object(object(value.KIND_FRAME, ty, v, name, cells))?
+    m.cells +%= cells
+    Ok(o)
+}
+
+/// A heap object of `n` uninitialized cells of `elem_ty` (each of
+/// `elem_cells` value cells), or None when it would exceed the bound.
+pub fn alloc(
+    m: &mut Memory,
+    vs: &mut Values,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    elem_ty: TypeId,
+    n: i64,
+    elem_cells: i64,
+) Abort!?ObjId {
+    let cells = n.checked_mul(elem_cells) ?? return Ok(None)
+    if n < 0 or not m.fits(cells) {
+        return Ok(None)
+    }
+    let len = u64.try_from(n) ?? return Ok(None)
+    let cnt = u32.try_from(n) ?? return Ok(None)
+    let ty = ts.array(elem_ty, len)?
+    let v = vs.agg_fill(ty, cnt, Value.Uninit)?
+    let name = ds.text("a `@comptime_alloc` block")?
+    let o = vs.add_object(object(value.KIND_HEAP, ty, v, name, cells))?
+    m.cells +%= cells
+    Ok(Some(o))
+}
+
+/// Free a heap object: "" on success, else why it cannot be freed.
+pub fn free(m: &mut Memory, vs: &mut Values, o: ObjId) []u8 {
+    let r = vs.obj(o)
+    if r.kind != value.KIND_HEAP {
+        return "not an allocation"
+    }
+    if not r.alive {
+        return "freed twice"
+    }
+    release(m, vs, o)
+    if vs.obj_mut(o) is Some(x) {
+        x.freed = true
+    }
+    ""
+}
+
+/// The object dies (its block or call ended, or it was freed).
+pub fn release(m: &mut Memory, vs: &mut Values, o: ObjId) void {
+    let n = match vs.obj_mut(o) {
+        Some(r) => {
+            if not r.alive { return }
+            r.alive = false
+            r.cells
+        },
+        None => return,
+    }
+    m.cells -%= n
+    vs.free_owned(o)
+}
+
+// ---------------------------------------------------------------------------
+// Static bytes and their origins (D-169)
+
+/// One source of an object's bytes: `text` empty for a string literal,
+/// else the file `@embed_file` read.
+pub const OriginRec = struct {
+    pub obj: ObjId,
+    pub text: Text,
+}
+
+/// charmi0's `MemObject.origins` of every object, in the order seen.
+pub const Origins = linear struct {
+    pub recs: List(OriginRec),
+
+    pub fn init(alloc: Allocator) Origins { Origins { recs: List(OriginRec).init(alloc) } }
+
+    pub fn deinit(self: Self) void {
+        let Origins { recs } = self
+        recs.deinit()
+    }
+
+    fn count(self: &Self, o: ObjId) u32 {
+        var n: u32 = 0
+        for r in self.recs.as_slice() {
+            if r.obj == o { n +%= 1 }
+        }
+        n
+    }
+
+    fn has(self: &Self, ds: &Diagnostics, o: ObjId, origin: []u8) bool {
+        for r in self.recs.as_slice() {
+            if r.obj == o and ds.get_text(r.text) == origin { return true }
+        }
+        false
+    }
+}
+
+/// How messages name static bytes from `o`'s origins (D-169): "a string
+/// literal", "the embedded file `x`", or, when one object serves several
+/// sources with the same bytes, all of them.
+pub fn bytes_name(ds: &mut Diagnostics, og: &Origins, o: ObjId) Abort!Text {
+    let names = og.count(o)
+    let m = ds.mark()
+    if names == 0 {
+        ds.push("a string literal")?
+        return Ok(ds.since(m))
+    }
+    if names > 1 {
+        ds.push("the bytes shared by ")?
+    }
+    var k: u32 = 0
+    for r in og.recs {
+        if r.obj != o { continue }
+        if k > 0 {
+            if k +% 1 == names { ds.push(" and ")? } else { ds.push(", ")? }
+        }
+        if r.text.len == 0 {
+            ds.push("a string literal")?
+        } else {
+            ds.push("the embedded file `")?
+            ds.push_text(r.text)?
+            ds.push("`")?
+        }
+        k +%= 1
+    }
+    Ok(ds.since(m))
+}
+
+fn push_origin(ds: &mut Diagnostics, og: &mut Origins, o: ObjId, origin: []u8) Abort!void {
+    let t = ds.text(origin)?
+    og.recs.push(OriginRec { obj: o, text: t })
+}
+
+fn rename(ds: &mut Diagnostics, vs: &mut Values, og: &Origins, o: ObjId) Abort!void {
+    let nm = bytes_name(ds, og, o)?
+    if vs.obj_mut(o) is Some(r) {
+        r.name = nm
+    }
+    Ok()
+}
+
+/// Record that `o`'s bytes are also reached from `origin`.
+pub fn add_origin(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    o: ObjId,
+    origin: []u8,
+) Abort!void {
+    if not og.has(ds, o, origin) {
+        push_origin(ds, og, o, origin)?
+        rename(ds, vs, og, o)?
+    }
+    Ok()
+}
+
+/// A read-only static object over a string literal's bytes (or those of a
+/// file that `@embed_file` read; `origins` None: a string literal).
+pub fn string_object(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    data: []u8,
+    origins: ?[][]u8,
+) Abort!ObjId {
+    let ty = ts.array(types.U8, data.len as u64)?
+    let start = u32.try_from(vs.bytes.len())?
+    for b in data { vs.push_byte(b)? }
+    let n = u32.try_from(data.len)?
+    var rec = object(value.KIND_STATIC, ty, Value.Uninit, EMPTY, 0)
+    rec.has_data = true
+    rec.data_start = start
+    rec.data_len = n
+    let o = vs.add_object(rec)?
+    match origins {
+        None => push_origin(ds, og, o, "")?,
+        Some(os) => {
+            for x in os {
+                if not og.has(ds, o, x) { push_origin(ds, og, o, x)? }
+            }
+        },
+    }
+    rename(ds, vs, og, o)?
+    Ok(o)
+}
+
+/// A read-only static object holding the frozen `v` of `ty`.
+pub fn static_object(ds: &mut Diagnostics, vs: &mut Values, ty: TypeId, v: Value) Abort!ObjId {
+    let name = ds.text("static data")?
+    vs.add_object(object(value.KIND_STATIC, ty, v, name, 0))
+}
+
+/// `const_object` of a scalar: one per value and type when `v` is an integer that fits `i64` or a `bool`.
+fn scalar_const_object(ds: &mut Diagnostics, vs: &mut Values, ty: TypeId, v: Value) Abort!ObjId {
+    let key: i64 = match v {
+        Value.Bool(b) => if b { 1 as i64 } else { 0 as i64 },
+        _ => value.small(v) ?? return static_object(ds, vs, ty, v),
+    }
+    if vs.scalar_objects.get(&(key, ty)) is Some(o) { return Ok(*o) }
+    let o = static_object(ds, vs, ty, v)?
+    if vs.scalar_objects.insert((key, ty), o) is Err(_) { return Err(Abort.Internal) }
+    Ok(o)
+}
+
+/// The static object of a constant's frozen value `v` of `ty`: one per
+/// aggregate and type however many uses read it (D-3095), so a table that
+/// three functions index is one global, not three.  A small integer or `bool` is shared the same way.
+pub fn const_object(ds: &mut Diagnostics, vs: &mut Values, ty: TypeId, v: Value) Abort!ObjId {
+    let Value.Agg(a) = v else { return scalar_const_object(ds, vs, ty, v) }
+    if vs.const_objects.get(&(a, ty)) is Some(o) { return Ok(*o) }
+    let o = static_object(ds, vs, ty, v)?
+    if vs.const_objects.insert((a, ty), o) is Err(_) { return Err(Abort.Internal) }
+    Ok(o)
+}
+
+/// An array whose elements are immutable scalars or handles.
+pub fn flat_array_type(ts: &Types, ty: TypeId) bool {
+    let el = match ts.kind(ty) {
+        types.Ty.Array(a) => a.elem,
+        _ => return false,
+    }
+    not is_aggregate(ts, el)
+}
+
+/// A copy of `v` that shares nothing mutable with it.
+@recursive(max_depth = VALUE_DEPTH)
+pub fn copy_value(vs: &mut Values, ts: &Types, v: Value) Abort!Value {
+    match v {
+        Value.Agg(a) => {
+            let g = vs.agg_of(a)
+            let flat = flat_array_type(ts, g.ty)
+            let out = vs.agg_fill(g.ty, g.len, Value.Uninit)?
+            let oid = match out { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
+            for k in 0..g.len {
+                let x = vs.elem(a, k as i64)
+                let y = if flat {
+                    x
+                } else {
+                    match x {
+                        Value.Agg(_) => copy_value(vs, ts, x)?,
+                        Value.Enum(_) => copy_value(vs, ts, x)?,
+                        _ => x,
+                    }
+                }
+                vs.set_elem(oid, k as i64, y)
+            }
+            vs.note_copy(out)
+            Ok(out)
+        },
+        Value.Enum(e) => {
+            let ev = vs.enum_of(e)
+            let p = copy_value(vs, ts, ev.payload)?
+            vs.enum_(ev.ty, ev.variant, p)
+        },
+        _ => Ok(v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memo entries (the data 8p / 8r build on)
+
+pub const MEMO_RUNNING: u32 = 0
+pub const MEMO_DONE: u32 = 1
+pub const MEMO_FAILED: u32 = 2
+
+pub const ArgSpan = struct {
+    pub name: Text,
+    pub span: Span,
+}
+
+/// One memoized comptime call of a function whose result type holds `type`
+/// (D-146), kept by sema per (function, canonical argument text).
+pub const MemoEntry = linear struct {
+    pub state: u32,
+    pub value: Value,
+    pub partial: ?TypeId,
+    pub display: Text,
+    pub span: ?Span,
+    pub made: u32,
+    pub started: bool,
+    pub precheck_only: bool,
+    pub saved_precheck: i64,
+    /// charmi0's `arg_spans` dict, in insertion order.
+    pub arg_spans: List(ArgSpan),
+    pub note: Text,
+    pub first_diag: u32,
+    pub has_result: bool,
+
+    pub fn init(alloc: Allocator, display: Text, span: ?Span) MemoEntry {
+        MemoEntry {
+            state: MEMO_RUNNING,
+            value: Value.Uninit,
+            partial: None,
+            display: display,
+            span: span,
+            made: 0,
+            started: false,
+            precheck_only: false,
+            saved_precheck: -1,
+            arg_spans: List(ArgSpan).init(alloc),
+            note: EMPTY,
+            first_diag: 0,
+            has_result: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let MemoEntry { arg_spans, .. } = self
+        arg_spans.deinit()
+    }
+}
+
+/// Equality of two scalar comptime values (an integer, a `bool`, a raw
+/// pointer) for a compare-exchange (phase 6d).  charmi0's `isinstance(x,
+/// int)` admits a bool: the `Bool` arms come first, as there.
+pub fn ct_equal(vs: &Values, a: Value, b: Value) bool {
+    match (a, b) {
+        (Value.Ptr(p), Value.Ptr(q)) => p.obj == q.obj and
+            vs.path_eq(p.path, q.path) and
+            p.index == q.index,
+        (Value.Bool(x), Value.Bool(y)) => x == y,
+        (Value.Bool(_), _) => false,
+        (_, Value.Bool(_)) => false,
+        (Value.Int(x), Value.Int(y)) => vs.ints.eq(x, y),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Static data (decisions D-061, D-140)
+
+@recursive(max_depth = VALUE_DEPTH)
+pub fn contains_ptr(ts: &Types, ty: TypeId) Abort!bool {
+    match ts.kind(ty) {
+        types.Ty.RawPtr(_) => Ok(true),
+        types.Ty.Ref(_) => Ok(true),
+        types.Ty.Slice(_) => Ok(true),
+        types.Ty.Fn(_) => Ok(true),
+        types.Ty.Array(a) => contains_ptr(ts, a.elem),
+        _ => Ok(false),
+    }
+}
+
+fn base_of(ts: &Types, ty: TypeId) TypeId {
+    match ts.kind(ty) {
+        types.Ty.Range(r) => r.base,
+        _ => ty,
+    }
+}
+
+fn size_u(ts: &mut Types, ty: TypeId) Abort!usize {
+    let s = types.size_of(ts, ty)?
+    if s < 0 { return Ok(0) }
+    Ok(usize.try_from(s)?)
+}
+
+fn int_bytes(vs: &mut Values, v: Int, size: usize, out: &mut List(u8)) Abort!void {
+    // (v & ((1 << (size * 8)) - 1)).to_bytes(size, "little")
+    let bits = (size as u64) *% 8
+    let p = vs.ints.pow2(bits)?
+    let mask = vs.ints.sub(p, Int.of(1))?
+    let mv = vs.ints.bit_and(v, mask)?
+    var limbs = List(u32).init(vs.cells.alloc)
+    let r = vs.ints.limbs_of(mv, &mut limbs)
+    var res: Abort!void = Ok()
+    match r {
+        Err(_) => { res = Err(Abort.Internal) },
+        Ok(_) => {
+            for k in 0..size {
+                let limb = match limbs.get(k / 4) { Some(x) => *x, None => 0 }
+                let b = limb.shr_wrapping((k % 4).truncate(u32) *% 8).truncate(u8)
+                if out.push(b) is Err(_) {
+                    res = Err(Abort.Internal)
+                    break
+                }
+            }
+        },
+    }
+    limbs.deinit()
+    res
+}
+
+fn push_le(out: &mut List(u8), v: u64, n: u32) Abort!void {
+    for k in 0..n {
+        out.push(v.shr_wrapping(k *% 8).truncate(u8))?
+    }
+    Ok()
+}
+
+/// A vector lane value as simdfold's `Lane`.
+pub fn to_lane(vs: &Values, v: Value) Lane {
+    match v {
+        Value.Int(i) => Lane.I(vs.ints.to_i128(i) ?? 0),
+        Value.Float(f) => Lane.F(f),
+        Value.Bool(b) => Lane.B(b),
+        _ => Lane.I(0),
+    }
+}
+
+/// The little-endian bytes of a plain-data value (integers, floats, arrays
+/// of them; decisions D-061), appended to `out`.
+@recursive(max_depth = VALUE_DEPTH)
+pub fn value_bytes(
+    vs: &mut Values,
+    ts: &mut Types,
+    v: Value,
+    ty0: TypeId,
+    out: &mut List(u8),
+) Abort!void {
+    let ty = base_of(ts, ty0)
+    match ts.kind(ty) {
+        types.Ty.Int(_) => {
+            let size = size_u(ts, ty)?
+            let iv = match v { Value.Int(x) => x, _ => return Err(Abort.Internal) }
+            int_bytes(vs, iv, size, out)
+        },
+        types.Ty.Float(bits) => {
+            let f = match v { Value.Float(x) => x, _ => return Err(Abort.Internal) }
+            if bits == 32 {
+                return push_le(out, fbits.f32_bits(f) as u64, 4)
+            }
+            push_le(out, fbits.f64_bits(f), 8)
+        },
+        types.Ty.Bool => {
+            let on = match v { Value.Bool(x) => x, _ => false }
+            out.push(if on { 1 } else { 0 })
+        },
+        types.Ty.Array(a) => {
+            let id = match v { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
+            let g = vs.agg_of(id)
+            for k in 0..g.len {
+                let x = vs.elem(id, k as i64)
+                value_bytes(vs, ts, x, a.elem, out)?
+            }
+            Ok()
+        },
+        types.Ty.Vector(vt) => {
+            let id = match v { Value.Vector(x) => x, _ => return Err(Abort.Internal) }
+            let g = *vs.vectors.get(id)?
+            if types.is_mask(ts, ty) {
+                // Bit-packed (spec 3.6): lane k is bit k.
+                var lanes = List(Lane).init(vs.cells.alloc)
+                var k: u32 = 0
+                var r: Abort!void = Ok()
+                while k < g.len {
+                    let x = *(vs.cells.get((g.start +% k) as usize) ?? break)
+                    if lanes.push(to_lane(vs, x)) is Err(_) {
+                        r = Err(Abort.Internal)
+                    }
+                    k +%= 1
+                }
+                let bits = simdfold.to_bits(&lanes)
+                lanes.deinit()
+                r?
+                let size = size_u(ts, ty)?
+                return push_le(out, bits, size.truncate(u32))
+            }
+            for k in 0..g.len {
+                let x = *(vs.cells.get((g.start +% k) as usize) ?? break)
+                value_bytes(vs, ts, x, vt.elem, out)?
+            }
+            Ok()
+        },
+        _ => Ok(),
+    }
+}
+
+fn read_le(data: []u8, offset: usize, size: usize) u128 {
+    var r: u128 = 0
+    var k = size
+    while k > 0 {
+        k -%= 1
+        let b = match data.get(offset +% k) { Some(x) => *x, None => 0 }
+        r = r.shl_wrapping(8) | (b as u128)
+    }
+    r
+}
+
+// 8h's `wrap_int` (comptime.wrap_int) of the raw bytes.
+fn wrap_int(vs: &mut Values, ts: &Types, raw: u128, ty: TypeId) Abort!Int {
+    let (bits, signed) = types.int_info(ts, ty) ?? (64, false)
+    let r = vs.ints.from_u128(raw)?
+    fold.wrap_int(&mut vs.ints, r, bits, signed)
+}
+
+/// The plain-data value of `ty` stored at `offset` in `data`.
+@recursive(max_depth = VALUE_DEPTH)
+pub fn bytes_value(
+    vs: &mut Values,
+    ts: &mut Types,
+    data: []u8,
+    offset: usize,
+    ty0: TypeId,
+) Abort!Value {
+    let ty = base_of(ts, ty0)
+    match ts.kind(ty) {
+        types.Ty.Int(_) => {
+            let size = size_u(ts, ty)?
+            let raw = read_le(data, offset, size)
+            Ok(Value.Int(wrap_int(vs, ts, raw, ty)?))
+        },
+        types.Ty.Float(bits) => {
+            if bits == 32 {
+                return Ok(Value.Float(fbits.f32_from_bits(read_le(data, offset, 4).truncate(u32))))
+            }
+            Ok(Value.Float(fbits.f64_from_bits(read_le(data, offset, 8).truncate(u64))))
+        },
+        types.Ty.Bool => Ok(
+            Value.Bool(match data.get(offset) { Some(b) => *b != 0, None => false }),
+        ),
+        types.Ty.Array(a) => {
+            let size = size_u(ts, a.elem)?
+            let n = u32.try_from(a.length)?
+            let out = vs.agg_fill(ty, n, Value.Uninit)?
+            let oid = match out { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
+            for k in 0..n {
+                let x = bytes_value(vs, ts, data, offset +% (k as usize) *% size, a.elem)?
+                vs.set_elem(oid, k as i64, x)
+            }
+            Ok(out)
+        },
+        types.Ty.Vector(vt) => {
+            var lanes = List(Value).init(vs.cells.alloc)
+            let r = vector_lanes(vs, ts, data, offset, ty, vt, &mut lanes)
+            let res = match r {
+                Ok(_) => vs.vector(ty, &lanes),
+                Err(e) => Err(e),
+            }
+            lanes.deinit()
+            res
+        },
+        _ => Ok(Value.Void),
+    }
+}
+
+fn vector_lanes(
+    vs: &mut Values,
+    ts: &mut Types,
+    data: []u8,
+    offset: usize,
+    ty: TypeId,
+    vt: types.VectorTy,
+    lanes: &mut List(Value),
+) Abort!void {
+    if types.is_mask(ts, ty) {
+        let size = size_u(ts, ty)?
+        let bits = read_le(data, offset, size)
+        for k2 in 0..vt.lanes {
+            lanes.push(Value.Bool((bits.shr_wrapping(k2) & 1) == 1))?
+        }
+        return Ok()
+    }
+    let esize = (types.lane_bits(ts, ty) / 8) as usize
+    for k3 in 0..vt.lanes {
+        let x = bytes_value(vs, ts, data, offset +% (k3 as usize) *% esize, vt.elem)?
+        lanes.push(x)?
+    }
+    Ok()
+}
+
+/// The stored value at `path` in `o` (`Uninit` if uninitialized).
+pub fn peek_quiet(vs: &mut Values, o: ObjId, path: Path) Abort!Value {
+    let r = vs.obj(o)
+    if r.has_data {
+        if path.len == 0 {
+            var elems = List(Value).init(vs.cells.alloc)
+            var res: Abort!void = Ok()
+            var i: u32 = 0
+            while i < r.data_len {
+                let b = vs.data_byte(&r, i as i64) ?? 0
+                if elems.push(Value.Int(Int.of(b as i64))) is Err(_) {
+                    res = Err(Abort.Internal)
+                }
+                i +%= 1
+            }
+            let out = match res {
+                Ok(_) => vs.agg(r.ty, &elems),
+                Err(e) => Err(e),
+            }
+            elems.deinit()
+            return out
+        }
+        let b = vs.data_byte(&r, vs.step(path, 0)) ?? return Ok(Value.Uninit)
+        return Ok(Value.Int(Int.of(b as i64)))
+    }
+    var v = r.value
+    var k: u32 = 0
+    while k < path.len {
+        let step = vs.step(path, k)
+        match v {
+            Value.Uninit => return Ok(Value.Uninit),
+            Value.Agg(a) => { v = vs.elem(a, step) },
+            Value.Enum(e) => { v = vs.enum_of(e).payload },
+            _ => {},
+        }
+        k +%= 1
+    }
+    Ok(v)
+}
+
+/// The type of field / element `i` of an aggregate type.
+pub fn elem_type(ts: &Types, ty: TypeId, i: u32) TypeId {
+    match ts.kind(ty) {
+        types.Ty.Array(a) => a.elem,
+        types.Ty.Tuple(e) => ts.elem(e, i),
+        types.Ty.Struct(_) => ts.field_ty(ty, i),
+        _ => types.VOID,
+    }
+}
+
+pub fn is_aggregate(ts: &Types, ty: TypeId) bool {
+    match ts.kind(ty) {
+        types.Ty.Array(_) => true,
+        types.Ty.Struct(_) => true,
+        types.Ty.Tuple(_) => true,
+        types.Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+/// Byte offsets of the fields of a struct (declaration order) or the
+/// elements of a tuple, as `types.layout_of` lays them out (appended).
+pub fn field_offsets(ts: &mut Types, ty: TypeId, out: &mut List(i128)) Abort!void {
+    var parts = List(TypeId).init(ts.alloc)
+    var order = List(u32).init(ts.alloc)
+    let r = field_offsets_in(ts, ty, &mut parts, &mut order, out)
+    parts.deinit()
+    order.deinit()
+    r
+}
+
+fn field_offsets_in(
+    ts: &mut Types,
+    ty: TypeId,
+    parts: &mut List(TypeId),
+    order: &mut List(u32),
+    out: &mut List(i128),
+) Abort!void {
+    let c_layout = match ts.struct_of(ty) {
+        Some(s) => s.is_union or s.packed or s.repr_c,
+        None => false,
+    }
+    if c_layout {
+        // C layouts (phase 6a, D-330..D-332): the offsets types.py computed.
+        let info = types.struct_layout_info(ts, ty)?
+        let n = ts.field_count(ty)
+        for k in 0..n {
+            let off = match types.layout_offsets(ts, &info).get(k as usize) {
+                Some(x) => *x,
+                None => 0,
+            }
+            out.push(off)?
+        }
+        return Ok()
+    }
+    match ts.kind(ty) {
+        types.Ty.Struct(_) => {
+            let n = ts.field_count(ty)
+            for k in 0..n {
+                parts.push(ts.field_ty(ty, k))?
+            }
+            types.struct_field_order(ts, ty, order)?
+        },
+        types.Ty.Tuple(e) => {
+            var i: u32 = 0
+            while i < e.len {
+                parts.push(ts.elem(e, i))?
+                order.push(i)?
+                i +%= 1
+            }
+        },
+        _ => {},
+    }
+    let base = out.len()
+    for j in 0..parts.len() {
+        out.push(0)?
+    }
+    var off: i128 = 0
+    for q in 0..order.len() {
+        let i = match order.get(q) { Some(x) => *x as usize, None => break }
+        let pt = match parts.get(i) { Some(x) => *x, None => break }
+        let lay = types.layout_of(ts, pt)?
+        let a = lay.align
+        if a > 1 {
+            off = ((off +% a -% 1) / a) *% a
+        }
+        if out.get_mut(base +% i) is Some(slot) {
+            *slot = off
+        }
+        off +%= lay.size
+    }
+    Ok()
+}
+
+/// What a static pointer points to: a string's bytes (matched by content,
+/// as codegen's `strings`) or another static object.
+pub const Target = enum {
+    Bytes(ObjId),
+    Object(ObjId),
+}
+
+pub fn pointer_target(vs: &Values, o: ObjId) Target {
+    if vs.obj(o).has_data { Target.Bytes(o) } else { Target.Object(o) }
+}
+
+/// A read-only `[]elem` over `values` (`node.children`, a call's `args`).
+pub fn static_slice(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    ts: &mut Types,
+    elem: TypeId,
+    values: []Value,
+) Abort!Value {
+    let aty = ts.array(elem, values.len as u64)?
+    let v = vs.agg(aty, values)?
+    let o = static_object(ds, vs, aty, v)?
+    Ok(Value.Slice(VSlice { obj: o, path: ROOT, start: 0, length: i64.try_from(values.len) ?? 0 }))
+}
+
+/// A comptime value as messages and hovers show it (scalars only until
+/// 8q's `disp` lands; anything else `...`).
+pub fn display_text(vs: &mut Values, v: Value, out: &mut List(u8)) AllocError!void {
+    match v {
+        Value.Bool(b) => out.extend_from_slice(if b { "true" } else { "false" }),
+        Value.Void => out.extend_from_slice("{}"),
+        Value.Int(i) => vs.ints.write_dec(out, i),
+        _ => out.extend_from_slice("..."),
+    }
+}
+
+fn memory_cases(
+    ds: &mut Diagnostics,
+    ts: &mut Types,
+    vs: &mut Values,
+    og: &mut Origins,
+) Abort!bool {
+    var m = new_memory()
+    let hid = alloc(&mut m, vs, ts, ds, types.U8, 4, 1)? ?? return Ok(false)
+    if m.cells != 4 { return Ok(false) }
+    if free(&mut m, vs, hid) != "" { return Ok(false) }
+    if free(&mut m, vs, hid) != "freed twice" { return Ok(false) }
+    if m.cells != 0 { return Ok(false) }
+    let os: [_][]u8 = ["", "a.txt"]
+    let s = string_object(ds, vs, og, ts, "hi", Some(&os))?
+    let nm = vs.obj(s).name
+    if not mem.eql(
+        ds.get_text(nm),
+        "the bytes shared by a string literal and the embedded file `a.txt`",
+    ) {
+        return Ok(false)
+    }
+    // value_bytes / bytes_value round trip of [2]i16 {-2, 300}
+    let aty = ts.array(types.I16, 2)?
+    let xs = [Value.Int(Int.of(-2)), Value.Int(Int.of(300))]
+    let v = vs.agg(aty, &xs)?
+    var out = List(u8).init(vs.cells.alloc)
+    let r = value_bytes(vs, ts, v, aty, &mut out)
+    let n = out.len()
+    let back = match r {
+        Ok(_) => bytes_value(vs, ts, &out, 0, aty),
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    if n != 4 { return Ok(false) }
+    let bid = match back? { Value.Agg(x) => x, _ => return Ok(false) }
+    let a = match vs.elem(bid, 0) { Value.Int(i) => vs.ints.eq(i, Int.of(-2)), _ => false }
+    let b = match vs.elem(bid, 1) { Value.Int(i) => vs.ints.eq(i, Int.of(300)), _ => false }
+    let c = ct_equal(vs, Value.Int(Int.of(3)), Value.Int(Int.of(3)))
+    let d = not ct_equal(vs, Value.Bool(true), Value.Int(Int.of(1)))
+    Ok(a and b and c and d)
+}
+
+test "comptime memory, origins, bytes" {
+    var ts = Types.init(heap.page())?
+    var ds = Diagnostics.init(ts.alloc)
+    var vs = Values.init(ts.alloc)
+    var og = Origins.init(ts.alloc)
+    let r = memory_cases(&mut ds, &mut ts, &mut vs, &mut og)
+    og.deinit()
+    vs.deinit()
+    ds.deinit()
+    ts.deinit()
+    testing.expect(r?)?
+}

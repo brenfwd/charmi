@@ -157,7 +157,7 @@ class SealTests(unittest.TestCase):
         self.assertIn("D032", out)
         self.assertIn("`env.seal()` cannot derive a system call policy: `getppid` is a C function with no system call "
                       "entry", out)
-        self.assertIn("add the function and the Linux system calls it makes to charmc/src/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
+        self.assertIn("add the function and the Linux system calls it makes to charmc/src/checkers/seal.charmi's `LIBC` (`Uses { c: \"getppid\"", out)
 
     def test_unknown_c_function_in_a_test_build_is_not_d032(self) -> None:
         path = os.path.join(self.tmp, "t.charmi")

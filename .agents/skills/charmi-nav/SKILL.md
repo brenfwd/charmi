@@ -51,9 +51,12 @@ smallest-tier search agent that returns `file:line` conclusions (`charmi-delegat
 
 ## Where things are
 
-- `charmc/src/`: the compiler.  `lexer` -> `parser` (`ast`) -> `resolve` -> `sema/` (`hir`, `types`) -> `lower`
-  (`cir`) -> checkers (`linearity`, `borrow`, `ranges`) -> `codegen` -> `driver`/`cli`.  `comptime*`, `macros`:
-  compile-time evaluation; `fmt/`: formatter; `lsp/`: language server; `project`, `deps`: packages and build tool.
+- `charmc/src/`: the compiler, by stage: `frontend/` (`lexer`, `parser`, `ast`, `resolve`, `macros`), `sema/` (the
+  checker, `hir`, `types`, `ct/` the comptime interpreter), `middle/` (`lower/`, `cir`), `checkers/` (`linearity`,
+  `borrow`, `ranges`, `callgraph`, `stack`), `backend/` (`codegen`, `llvmir`, `llvm`, `staticlink`), `build/`
+  (`driver`, `project`, `deps`, the build cache), `tools/` (`audit`, `bindgen/`, `docgen`, `fix/`, `testrun`, package
+  commands); `fmt/` the formatter, `lsp/` the language server, `support/`; `main`, `cli`, `diagnostics`, `codes` at the
+  root.  Moves: `tools/codemods/layout_moves.tsv`.
 - `std/`: the standard library.  `examples/minecraft`: the largest real program.
 - `tests/run`, `tests/reject`, `tests/test`: the corpus (runs, is rejected, test blocks); `tests/unit`: Python
   unittest modules; `tests/charmc`: goldens and bootstrap builds; `tests/lsp`.

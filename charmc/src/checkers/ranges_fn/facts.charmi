@@ -1,0 +1,760 @@
+// ranges_fn.facts: small accessors, relational facts and the per-function setup (split out of ranges_fn.charmi; pure move).
+
+import checkers.ranges
+import checkers.ranges.Iv
+import checkers.ranges.Key
+import checkers.ranges.Num
+import checkers.ranges.Place
+import checkers.ranges.Pred
+import checkers.ranges.ROOT
+import checkers.ranges.StId
+import checkers.ranges_fn.Fr
+import checkers.ranges_fn.NONE
+import checkers.ranges_fn.Op
+import checkers.ranges_fn.Origin
+import checkers.ranges_fn.block_at
+import checkers.ranges_fn.lattice.lookup
+import checkers.ranges_fn.lattice.set_val
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import support.ids.TypeId
+
+// ---------------------------------------------------------------------------
+// Small accessors
+
+pub fn bget(xs: &List(bool), i: u32) bool { *(xs.get(i as usize) ?? &false) }
+
+pub fn bset(xs: &mut List(bool), i: u32, v: bool) void {
+    if xs.get_mut(i as usize) is Some(x) {
+        *x = v
+    }
+}
+
+pub fn uget(xs: &List(u32), i: u32) u32 { *(xs.get(i as usize) ?? &NONE) }
+
+pub fn uset(xs: &mut List(u32), i: u32, v: u32) void {
+    if xs.get_mut(i as usize) is Some(x) {
+        *x = v
+    }
+}
+
+pub fn fill_b(xs: &mut List(bool), n: u32, v: bool) Abort!void {
+    xs.clear()
+    for i in 0..n {
+        xs.push(v)?
+    }
+    Ok()
+}
+
+/// The state of block `i` in a per-block table (`None`: unreachable or not yet seen).
+pub fn sget(xs: &List(?StId), i: u32) ?StId { *(xs.get(i as usize) ?? return None) }
+
+pub fn sset(xs: &mut List(?StId), i: u32, v: ?StId) void {
+    if xs.get_mut(i as usize) is Some(x) {
+        *x = v
+    }
+}
+
+/// A per-block state table of `n` blocks, all `None`.
+pub fn fill_none(xs: &mut List(?StId), n: u32) Abort!void {
+    xs.clear()
+    for i in 0..n {
+        xs.push(None)?
+    }
+    Ok()
+}
+
+pub fn fill_u(xs: &mut List(u32), n: u32, v: u32) Abort!void {
+    xs.clear()
+    for i in 0..n {
+        xs.push(v)?
+    }
+    Ok()
+}
+
+pub fn escaped(fr: &Fr, local: u32) bool { bget(&fr.escaped, local) }
+
+pub fn ieq(fr: &Fr, a: Iv, b: Iv) bool { ranges.iv_eq(&fr.z, a, b) }
+
+pub fn iempty(fr: &Fr, a: Iv) bool { ranges.is_empty(&fr.z, a) }
+
+pub fn imeet(fr: &Fr, a: Iv, b: Iv) Iv { ranges.meet_iv(&fr.z, a, b) }
+
+pub fn ijoin(fr: &Fr, a: Iv, b: Iv) Iv { ranges.join_iv(&fr.z, a, b) }
+
+pub fn nlt(fr: &Fr, a: Num, b: Num) bool { ranges.nlt(&fr.z, a, b) }
+
+pub fn nle(fr: &Fr, a: Num, b: Num) bool { ranges.nle(&fr.z, a, b) }
+
+pub fn neqn(fr: &Fr, a: Num, b: Num) bool { ranges.neq(&fr.z, a, b) }
+
+pub fn nplus(fr: &mut Fr, a: Num, k: i128) Abort!Num { Ok(ranges.nplus(&mut fr.z, a, k)?) }
+
+pub fn nsub(fr: &mut Fr, a: Num, b: Num) Abort!Num { Ok(ranges.nsub(&mut fr.z, a, b)?) }
+
+pub fn n0(v: i128) Num { Num.of(v) }
+
+/// `iv` is the singleton `[v, v]`.
+pub fn is_single(fr: &Fr, iv: Iv) bool { neqn(fr, iv.lo, iv.hi) }
+
+pub fn opt_iv_eq(fr: &Fr, a: ?Iv, b: ?Iv) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => ieq(fr, x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub fn kpush(fr: &mut Fr, k: Key, c: i32) Abort!Key { Ok(fr.ks.push(k, c)?) }
+
+pub fn kcat(fr: &mut Fr, a: Key, b: Key) Abort!Key { Ok(fr.ks.concat(a, b)?) }
+
+pub fn kslice(fr: &mut Fr, k: Key, a: usize, b: usize) Abort!Key { Ok(fr.ks.slice(k, a, b)?) }
+
+pub fn klen(fr: &Fr, k: Key) usize { fr.ks.len(k) }
+
+pub fn has_prefix(fr: &Fr, k: Key, p: Key) bool { ranges.has_prefix(&fr.ks, k, p) }
+
+pub fn rel_target(fr: &mut Fr, k: Key) Abort!?Place { Ok(ranges.rel_target(&mut fr.ks, k)?) }
+
+pub fn rel_key(fr: &mut Fr, okey: Key, t: Place) Abort!Key {
+    ranges.rel_key(&mut fr.ks, okey, t)
+}
+
+pub fn rel_into(fr: &mut Fr, k: Key, local: u32, prefix: Key) Abort!bool {
+    ranges.rel_into(&mut fr.ks, k, local, prefix)
+}
+
+pub fn live_bit(fr: &Fr, b: u32, local: u32) bool {
+    if b == NONE { return false }
+    let wi = (local >> 6) as usize
+    let word = *(fr.live.get((b as usize) *% fr.w +% wi) ?? &0u64)
+    (word >> ((local & 63) as u64)) & 1 == 1
+}
+
+/// `fr.lw` = the live-in words of block `b` (all zero for NONE).
+pub fn load_live(fr: &mut Fr, b: u32) Abort!void {
+    fr.lw.clear()
+    var i: usize = 0
+    while i < fr.w {
+        let v = if b == NONE { 0u64 } else { *(fr.live.get((b as usize) *% fr.w +% i) ?? &0u64) }
+        fr.lw.push(v)?
+        i +%= 1
+    }
+    Ok()
+}
+
+pub fn local_ty(fr: &Fr, c: &Cir, local: u32) Abort!TypeId {
+    Ok(c.local(&fr.f, cir.LocalId.try_from(local)?)?.ty)
+}
+
+pub fn place_type(fr: &Fr, c: &Cir, ts: &mut Types, p: cir.Place) Abort!TypeId {
+    c.place_type(ts, &fr.f, p)
+}
+
+pub fn op_type(fr: &Fr, c: &Cir, ts: &mut Types, op: Op) Abort!TypeId {
+    match op {
+        Op.Cir(o) => c.operand_type(ts, &fr.f, o),
+        Op.SliceLen(_) => Ok(types.USIZE),
+        Op.ConstN(_) => Ok(types.USIZE),
+    }
+}
+
+pub fn is_ref(ts: &Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Ref(_)
+}
+
+pub fn is_mut_ref(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Ref(r) => r.mut_,
+        _ => false,
+    }
+}
+
+pub fn is_raw(ts: &Types, t: TypeId) bool {
+    ts.kind(t) is Ty.RawPtr(_)
+}
+
+pub fn is_slice(ts: &Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Slice(_)
+}
+
+pub fn is_tuple(ts: &Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Tuple(_)
+}
+
+pub fn array_of(ts: &Types, t: TypeId) ?types.ArrayTy {
+    match ts.kind(t) {
+        Ty.Array(a) => Some(a),
+        _ => None,
+    }
+}
+
+pub fn is_int_type(ts: &Types, t: TypeId) bool {
+    ts.kind(t) is Ty.Int(_)
+}
+
+pub fn last_proj(c: &Cir, p: cir.Place) ?cir.Proj {
+    let xs = c.proj_list(p)
+    if xs.len == 0 { return None }
+    Some(*(xs.get(xs.len -% 1) ?? return None))
+}
+
+/// `place` without its last projection.
+pub fn parent_place(p: cir.Place) cir.Place {
+    cir.Place { local: p.local, proj: cir.Range { start: p.proj.start, len: p.proj.len -% 1 } }
+}
+
+pub fn is_deref(p: ?cir.Proj) bool {
+    p is Some(cir.Proj.Deref)
+}
+
+pub fn op_of(o: cir.Operand) Op { Op.Cir(o) }
+
+pub fn copy_of(p: cir.Place) Op { Op.Cir(cir.Operand.Copy(p)) }
+
+pub fn is_const(op: Op) bool {
+    match op {
+        Op.Cir(cir.Operand.Const(_)) => true,
+        Op.ConstN(_) => true,
+        _ => false,
+    }
+}
+
+/// The integer value of a constant operand (`isinstance(v, int)`), if any.
+pub fn const_int(fr: &mut Fr, c: &Cir, op: Op) Abort!?Num {
+    match op {
+        Op.ConstN(n) => Ok(Some(n0(n as i128))),
+        Op.Cir(cir.Operand.Const(id)) => {
+            let k = c.konst(id)?
+            match k.value {
+                cir.ConstValue.Int(b) => Ok(Some(ranges.num_of_bound(&mut fr.z, b)?)),
+                _ => Ok(None),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn const_ty(c: &Cir, op: Op) TypeId {
+    match op {
+        Op.Cir(cir.Operand.Const(id)) => match c.konst(id) {
+            Some(k) => k.ty,
+            None => types.VOID,
+        },
+        _ => types.USIZE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relational facts and copies
+
+pub fn note_rel(fr: &mut Fr, owner: u32, key: Key) Abort!void {
+    let t = rel_target(fr, key)? ?? return Ok()
+    bset(&mut fr.rel_holders, owner, true)
+    let e = ((t.local as u64) << 32) | (owner as u64)
+    for x in fr.rel_owners.iter() { if *x == e { return Ok() } }
+    fr.rel_owners.push(e)
+}
+
+pub fn has_owners(fr: &Fr, target: u32) bool {
+    for x in fr.rel_owners.iter() { if (*x >> 32).truncate(u32) == target { return true } }
+    false
+}
+
+/// The owners of relational facts about `target`, ascending, pushed on
+/// `fr.tu` (charmi0's set of small ints).
+pub fn owners_of(fr: &mut Fr, target: u32) Abort!void {
+    let base = fr.tu.len()
+    for x in fr.rel_owners.iter() {
+        if (*x >> 32).truncate(u32) == target {
+            let o = (*x & 0xffffffff).truncate(u32)
+            // insertion sort into fr.tu[base..]
+            fr.tu.push(o)?
+            var j = fr.tu.len() -% 1
+            while j > base {
+                let a = *(fr.tu.get(j -% 1) ?? break)
+                if a <= o { break }
+                uset(&mut fr.tu, j.truncate(u32), a)
+                uset(&mut fr.tu, (j -% 1).truncate(u32), o)
+                j -%= 1
+            }
+        }
+    }
+    Ok()
+}
+
+/// The places of `s.same` whose link mentions `local`, pushed on `fr.tpl`.
+fn links_mentioning(fr: &mut Fr, s: StId, local: u32) Abort!void {
+    var i: u32 = 0
+    let n = fr.sts.slen(s)
+    while i < n {
+        let e = fr.sts.sat(s, i) ?? break
+        if e.k.local == local or e.root.local == local { fr.tpl.push(e.k)? }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn pred_mentions(fr: &mut Fr, k: Place, p: Pred, local: u32) Abort!bool {
+    if k.local == local { return Ok(true) }
+    for side in [p.when_true, p.when_false] {
+        if side.none { continue }
+        for i in 0..side.len {
+            let e = fr.fp.at(side, i) ?? break
+            if e.place.local == local { return Ok(true) }
+            if rel_target(fr, e.place.key)? is Some(t) and t.local == local { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+/// The keys of `s`'s preds that mention `local`, pushed on `fr.tpl`.
+pub fn preds_mentioning(fr: &mut Fr, s: StId, local: u32) Abort!void {
+    var i: u32 = 0
+    let n = fr.sts.plen(s)
+    while i < n {
+        let e = fr.sts.pat(s, i) ?? break
+        if pred_mentions(fr, e.p, e.pred, local)? { fr.tpl.push(e.p)? }
+        i +%= 1
+    }
+    Ok()
+}
+
+pub fn store_pred(fr: &mut Fr, s: StId, k: Place, p: Pred) Abort!void { fr.sts.put_pred(s, k, p) }
+
+/// `k` joins the class of `root` (`State.same`).
+pub fn link_same(fr: &mut Fr, s: StId, k: Place, root: Place) Abort!void { fr.sts.sput(s, k, root) }
+
+/// `link_same(k, same.get(src, src))`.
+pub fn link_same_root(fr: &mut Fr, s: StId, k: Place, src: Place) Abort!void {
+    let root = fr.sts.root_of(s, src)
+    fr.sts.sput(s, k, root)
+}
+
+/// The places of `k`'s class of copies, `k` first, pushed on `fr.tpl`.
+pub fn class_of(fr: &mut Fr, s: StId, k: Place) Abort!void {
+    let base = fr.tpl.len()
+    fr.tpl.push(k)?
+    if fr.sts.slen(s) == 0 { return Ok() }
+    let root = fr.sts.root_of(s, k)
+    if not ranges.place_eq(root, k) { fr.tpl.push(root)? }
+    var i: u32 = 0
+    let n = fr.sts.slen(s)
+    while i < n {
+        let e = fr.sts.sat(s, i) ?? break
+        i +%= 1
+        if ranges.place_eq(e.k, k) or not ranges.place_eq(e.root, root) { continue }
+        var dup = false
+        for j in base..fr.tpl.len() {
+            let q = fr.tpl[j]
+            if ranges.place_eq(q, e.k) { dup = true }
+        }
+        if not dup { fr.tpl.push(e.k)? }
+    }
+    Ok()
+}
+
+/// A member of `p`'s class of copies that stays: not `(local, prefix)` or
+/// a part of it, and (`use_live`) live at block `live_b`.
+fn other_member(
+    fr: &mut Fr,
+    s: StId,
+    p: Place,
+    local: u32,
+    prefix: Key,
+    live_b: u32,
+    use_live: bool,
+) Abort!?Place {
+    let base = fr.tpl.len()
+    class_of(fr, s, p)?
+    var found: ?Place = None
+    var j = base
+    while j < fr.tpl.len() {
+        let q = fr.tpl[j]
+        j +%= 1
+        if ranges.place_eq(q, p) { continue }
+        if q.local == local and has_prefix(fr, q.key, prefix) { continue }
+        if use_live and not live_bit(fr, live_b, q.local) { continue }
+        found = Some(q)
+        break
+    }
+    fr.tpl.truncate(base)
+    Ok(found)
+}
+
+pub fn opt_place_eq(a: ?Place, b: Place) bool {
+    match a {
+        Some(x) => ranges.place_eq(x, b),
+        None => false,
+    }
+}
+
+/// `(local, prefix)` and its parts are about to lose their facts: the
+/// relational facts about them move to a copy of the same value that stays
+/// (D-121).
+pub fn rehome_rels(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    s: StId,
+    local: u32,
+    prefix: Key,
+    live_b: u32,
+    use_live: bool,
+) Abort!void {
+    if fr.sts.slen(s) == 0 or (not bget(&fr.rel_holders, local) and not has_owners(fr, local)) {
+        return Ok()
+    }
+    let base = fr.tve.len()
+    let r = rehome_in(fr, s, local, prefix, live_b, use_live, base)
+    if r.is_ok() {
+        var j = base
+        while j < fr.tve.len() {
+            let mv = fr.tve[j]
+            j +%= 1
+            if lookup(fr, c, ts, s, mv.p.local, mv.p.key)? is Some(cur) {
+                let m = imeet(fr, cur, mv.iv)
+                set_val(fr, c, ts, s, mv.p.local, mv.p.key, m)?
+            }
+        }
+    }
+    fr.tve.truncate(base)
+    r
+}
+
+fn rehome_in(
+    fr: &mut Fr,
+    s: StId,
+    local: u32,
+    prefix: Key,
+    live_b: u32,
+    use_live: bool,
+    base: usize,
+) Abort!void {
+    var i: u32 = 0
+    while i < fr.sts.vlen(s) {
+        let e = fr.sts.vat(s, i) ?? break
+        i +%= 1
+        if e.p.local != local { continue }
+        let sp = ranges.rel_split(&fr.ks, e.p.key)
+        if sp < 0 or not has_prefix(fr, e.p.key, prefix) { continue }
+        let t = rel_target(fr, e.p.key)? ?? continue
+        if t.local == local and has_prefix(fr, t.key, prefix) { continue }
+        let okey = kslice(fr, e.p.key, 0, usize.try_from(sp) ?? 0)?
+        let m = other_member(
+            fr,
+            s,
+            Place { local: local, key: okey },
+            local,
+            prefix,
+            live_b,
+            use_live,
+        )?
+        if m is Some(mm) and not ranges.place_eq(mm, t) {
+            let rk = rel_key(fr, mm.key, t)?
+            fr.tve.push(ranges.VEnt {
+                p: Place { local: mm.local, key: rk },
+                iv: e.iv
+            })?
+        }
+    }
+    let ob = fr.tu.len()
+    owners_of(fr, local)?
+    var oi = ob
+    while oi < fr.tu.len() {
+        let o = uget(&fr.tu, oi.truncate(u32))
+        oi +%= 1
+        if o == local { continue }
+        var k: u32 = 0
+        while k < fr.sts.vlen(s) {
+            let e = fr.sts.vat(s, k) ?? break
+            k +%= 1
+            if e.p.local != o { continue }
+            let t = rel_target(fr, e.p.key)? ?? continue
+            if t.local != local or not has_prefix(fr, t.key, prefix) { continue }
+            let sp = ranges.rel_split(&fr.ks, e.p.key)
+            let okey = kslice(fr, e.p.key, 0, usize.try_from(sp) ?? 0)?
+            let m = other_member(fr, s, t, local, prefix, live_b, use_live)?
+            if m is Some(mm) {
+                if not ranges.place_eq(mm, Place { local: o, key: okey }) {
+                    let rk = rel_key(fr, okey, mm)?
+                    fr.tve.push(ranges.VEnt { p: Place { local: o, key: rk }, iv: e.iv })?
+                }
+            }
+        }
+    }
+    fr.tu.truncate(ob)
+    let _ = base
+    Ok()
+}
+
+/// Forget the relational facts about `(local, key)` and its parts that
+/// other places own (D-121).
+pub fn kill_rel_targets(fr: &mut Fr, s: StId, local: u32, key: Key) Abort!void {
+    let ob = fr.tu.len()
+    owners_of(fr, local)?
+    var oi = ob
+    while oi < fr.tu.len() {
+        let o = uget(&fr.tu, oi.truncate(u32))
+        oi +%= 1
+        var k: u32 = 0
+        while k < fr.sts.vlen(s) {
+            let e = fr.sts.vat(s, k) ?? break
+            if e.p.local == o and rel_into(fr, e.p.key, local, key)? {
+                fr.sts.vdel(s, e.p)?
+            } else {
+                k +%= 1
+            }
+        }
+    }
+    fr.tu.truncate(ob)
+    Ok()
+}
+
+fn same_gone(fr: &Fr, place: Place, local: i64, key: Key, live_b: u32) bool {
+    if local >= 0 { return (place.local as i64) == local and has_prefix(fr, place.key, key) }
+    not live_bit(fr, live_b, place.local)
+}
+
+fn place_less(fr: &Fr, a: Place, b: Place) bool {
+    if a.local != b.local { return a.local < b.local }
+    fr.ks.cmp(a.key, b.key) < 0
+}
+
+/// Remove from `State.same` the places that are gone (`(local, key)` and
+/// its parts, or with `local` -1 the locals not live at `live_b`); a class
+/// whose root is gone takes its first remaining member as the new root.
+pub fn cut_same(
+    fr: &mut Fr,
+    s: StId,
+    aff_base: usize,
+    aff_end: usize,
+    local: i64,
+    key: Key,
+    live_b: u32,
+) Abort!void {
+    let base = fr.tpl.len()
+    var ai = aff_base
+    while ai < aff_end {
+        let a = uget(&fr.tu, ai.truncate(u32))
+        ai +%= 1
+        let lb = fr.tpl.len()
+        links_mentioning(fr, s, a)?
+        // Keep the first occurrence of each.
+        var j = lb
+        while j < fr.tpl.len() {
+            let p = fr.tpl[j]
+            var dup = false
+            for q in base..lb {
+                if ranges.place_eq(*(fr.tpl.get(q) ?? break), p) { dup = true }
+            }
+            if dup { let _ = fr.tpl.remove(j) } else { j +%= 1 }
+        }
+    }
+    // cands.sort() (tuple order).
+    var i = base +% 1
+    while i < fr.tpl.len() {
+        let x = fr.tpl[i]
+        var j = i
+        while j > base {
+            let y = *(fr.tpl.get(j -% 1) ?? break)
+            if not place_less(fr, x, y) { break }
+            if fr.tpl.get_mut(j) is Some(slot) {
+                *slot = y
+            }
+            j -%= 1
+        }
+        if fr.tpl.get_mut(j) is Some(slot) {
+            *slot = x
+        }
+        i +%= 1
+    }
+    let n = fr.tpl.len()
+    // reroot: (old root, new root) pairs after the candidates.
+    var k = base
+    while k < n {
+        let p = *(fr.tpl.get(k) ?? break)
+        k +%= 1
+        let v = fr.sts.sget(s, p) ?? continue
+        if same_gone(fr, p, local, key, live_b) {
+            fr.sts.sdel(s, p)?
+            continue
+        }
+        if same_gone(fr, v, local, key, live_b) {
+            var r: ?Place = None
+            var q = n
+            while q +% 1 < fr.tpl.len() {
+                let ov = *(fr.tpl.get(q) ?? break)
+                if ranges.place_eq(ov, v) { r = Some(*(fr.tpl.get(q +% 1) ?? break)) }
+                q +%= 2
+            }
+            match r {
+                None => {
+                    fr.tpl.push(v)?
+                    fr.tpl.push(p)?
+                    fr.sts.sdel(s, p)?
+                },
+                Some(rr) => link_same(fr, s, p, rr)?,
+            }
+        }
+    }
+    fr.tpl.truncate(base)
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+
+/// `place` goes through a dereference of a `&mut` reference.
+fn through_mut_ref(fr: &Fr, c: &Cir, ts: &mut Types, place: cir.Place) Abort!bool {
+    if not c.has_deref(place) { return Ok(false) }
+    var ty = local_ty(fr, c, place.local.raw())?
+    for p in c.proj_list(place) {
+        if is_deref(Some(p)) and is_mut_ref(ts, ty) { return Ok(true) }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(false)
+}
+
+/// `place` goes through a raw pointer (`*p` with `p: *T`).
+fn raw_deref(fr: &Fr, c: &Cir, ts: &mut Types, place: cir.Place) Abort!bool {
+    if not c.has_deref(place) { return Ok(false) }
+    var ty = local_ty(fr, c, place.local.raw())?
+    for p in c.proj_list(place) {
+        if is_deref(Some(p)) and is_raw(ts, ty) { return Ok(true) }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(false)
+}
+
+/// Find what unsafe code may write behind the analysis' back (D-113), and
+/// which places each `&mut` temporary borrows.
+pub fn scan_memory(fr: &mut Fr, c: &Cir, ts: &mut Types) Abort!void {
+    var ref_to_raw = false
+    defer var bases = List(u32).init(fr.alloc)
+    defer var uses = List(cir.Place).init(fr.alloc)
+    for bid in fr.rpo.iter() {
+        let b = block_at(c, fr, *bid)?
+        for inst in c.inst_list(b) {
+            match inst {
+                cir.Inst.Assign(a) => {
+                    if raw_deref(fr, c, ts, a.dest)? { fr.track_derefs = false }
+                    match a.value {
+                        cir.Rvalue.RawAddr(r) => {
+                            bset(&mut fr.escaped, r.place.local.raw(), true)
+                            fr.track_derefs = false
+                            if through_mut_ref(fr, c, ts, r.place)? { ref_to_raw = true }
+                        },
+                        cir.Rvalue.Ref(r) => {
+                            var dup = false
+                            for x in bases.iter() { if *x == r.place.local.raw() { dup = true } }
+                            if not dup { bases.push(r.place.local.raw())? }
+                            if r.mut_ and a.dest.proj.len == 0 {
+                                fr.ref_origin.push(Origin {
+                                    local: a.dest.local.raw(),
+                                    place: r.place
+                                })?
+                            }
+                        },
+                        cir.Rvalue.Cast(r) => {
+                            if is_ref(ts, r.from_ty) and is_raw(ts, r.to_ty) {
+                                ref_to_raw = true
+                                fr.track_derefs = false
+                            }
+                        },
+                        cir.Rvalue.BitCast(_) => { fr.track_derefs = false },
+                        _ => {},
+                    }
+                    uses.clear()
+                    ranges.rvalue_places(c, &a.value, &mut uses)?
+                    for pl in uses.iter() {
+                        if raw_deref(fr, c, ts, *pl)? { fr.track_derefs = false }
+                    }
+                },
+                cir.Inst.Call(call) => {
+                    for a in c.op_list(call.args) {
+                        if ranges.op_place(a) is Some(p) and raw_deref(fr, c, ts, p)? {
+                            fr.track_derefs = false
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if ref_to_raw {
+        for lid in bases.iter() { bset(&mut fr.escaped, *lid, true) }
+    }
+    Ok()
+}
+
+/// The key of a tracked place: None behind a raw pointer, and behind any
+/// reference when `track_derefs` is off.  `ext`: one more projection
+/// (charmi0's `place.deref()`).
+pub fn key_of(fr: &mut Fr, c: &Cir, ts: &mut Types, place: cir.Place) Abort!?Key {
+    key_of_ext(fr, c, ts, place, false)
+}
+
+pub fn key_of_ext(fr: &mut Fr, c: &Cir, ts: &mut Types, place: cir.Place, ext: bool) Abort!?Key {
+    fr.tproj.clear()
+    for p in c.proj_list(place) { fr.tproj.push(p)? }
+    if ext { fr.tproj.push(cir.Proj.Deref)? }
+    key_of_tproj(fr, c, ts, place.local.raw())
+}
+
+/// The key of `local` projected by `fr.tproj` (see `key_of`).
+pub fn key_of_tproj(fr: &mut Fr, c: &Cir, ts: &mut Types, local: u32) Abort!?Key {
+    if fr.tproj.len() == 0 { return Ok(Some(ROOT)) }
+    let lty = local_ty(fr, c, local)?
+    // through_union
+    var ty = lty
+    var i: usize = 0
+    while i < fr.tproj.len() {
+        let p = fr.tproj[i]
+        i +%= 1
+        var stop = false
+        match p {
+            cir.Proj.Deref => if not is_ref(ts, ty) and not is_raw(ts, ty) { stop = true },
+            cir.Proj.Field(_) => match ts.struct_of(ty) {
+                Some(si) => if si.is_union { return Ok(None) },
+                None => {},
+            },
+            _ => {},
+        }
+        if stop { break }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    var key = ROOT
+    var deref = false
+    i = 0
+    while i < fr.tproj.len() {
+        let p = fr.tproj[i]
+        i +%= 1
+        match p {
+            cir.Proj.Deref => {
+                deref = true
+                break
+            },
+            _ => { key = kpush(fr, key, ranges.proj_code(p))? },
+        }
+    }
+    if not deref { return Ok(Some(key)) }
+    if not fr.track_derefs { return Ok(None) }
+    key = ROOT
+    ty = lty
+    i = 0
+    while i < fr.tproj.len() {
+        let p = fr.tproj[i]
+        i +%= 1
+        if is_deref(Some(p)) and not is_ref(ts, ty) { return Ok(None) }
+        key = kpush(fr, key, ranges.proj_code(p))?
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(Some(key))
+}

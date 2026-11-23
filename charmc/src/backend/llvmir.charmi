@@ -1,0 +1,3156 @@
+// llvmir: the LLVM IR text writer (phase 8v item 1).  An arena model of the
+// subset of llvmlite.ir 0.50.0 that charmi0's codegen uses, printing exactly
+// llvmlite's `str(ir.Module)` (decisions D-980): codegen builds a `Module`
+// through this API in the order charmi0 builds its `ir.Module`, and
+// `Module.write` gives the same bytes.
+//
+// No LLVM here (docs/checklists/phase8-plan.md "Wasm seed compatibility"):
+// the text is a complete output a host `clang` / `llc` can read.
+//
+// Model (D-981): every text (type spellings, value references, names,
+// instruction bodies) is an interned `Name` of one `Interner`; types are
+// hash-consed by their spelling (llvmlite compares types by spelling except
+// identified structs, which compare by name and print as their name, so the
+// two agree); values are `Val` ids of one table; growable per-owner lists
+// (a block's instructions, a function's blocks, raw attributes, metadata
+// attachments, phi incomings) are linked lists of `Cell`s.  Pointers are
+// opaque `ptr` only (charmi0 never enables typed pointers).  Names follow
+// llvmlite's `NameScope`: one scope per function and one for the module,
+// `''` pre-registered, so an unnamed value is `%".N"` and a reused name
+// `name.N`, per base, in creation order -- every instruction, void ones
+// included, takes a number, as in llvmlite.
+
+import diagnostics.Abort
+import diagnostics.oom
+import std.collections.List
+import std.collections.Map
+import std.fs.File
+import std.heap
+import std.io.IoError
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.fmt
+import std.str.fmt_u64
+import std.testing
+import support.fbits
+import support.golden
+import support.intern.Interner
+import support.intern.Name
+
+/// No id.
+pub const NONE: u32 = 0xffff_ffff
+
+/// How much text `Module.write_spilling` gathers before writing it out.
+const SPILL_AT: usize = 1 << 20
+
+/// Where `Module.write_spilling` writes the module's text: `file`, a megabyte at a time; `err` is the
+/// first write error, which stops the writing (D-1964).
+pub const Spill = linear struct {
+    file: File,
+    err: ?IoError,
+
+    pub fn init(file: File) Spill { Spill { file: file, err: None } }
+
+    /// Closes the file; the first write error, else the close's.
+    pub fn finish(self: Self) IoError!void {
+        let Spill { file, err } = self
+        let closed = file.close()
+        if err is Some(e) { return Err(e) }
+        closed
+    }
+
+    /// Writes `s` to the file and empties it; false once a write failed.
+    fn spill(self: &mut Self, s: &mut List(u8)) bool {
+        if self.err.is_some() { return false }
+        if self.file.write_all(&s) is Err(e) {
+            self.err = Some(e)
+            return false
+        }
+        s.clear()
+        true
+    }
+}
+
+/// A type (an index of `Module.tys`).
+pub const Ty = u32
+/// A value (an index of `Module.vals`).
+pub const Val = u32
+
+/// What a type is.
+pub const TK = u8
+pub const T_VOID: u8 = 0
+pub const T_INT: u8 = 1
+pub const T_FLOAT: u8 = 2
+pub const T_DOUBLE: u8 = 3
+pub const T_PTR: u8 = 4
+pub const T_ARRAY: u8 = 5
+pub const T_VECTOR: u8 = 6
+pub const T_STRUCT: u8 = 7
+pub const T_IDENT: u8 = 8
+pub const T_FUNC: u8 = 9
+pub const T_LABEL: u8 = 10
+pub const T_META: u8 = 11
+
+const TyRec = struct {
+    kind: TK,
+    text: u32,      // spelling (a Name id)
+    a: u32,         // Int: bits; Array / Vector: element; Func: return type
+    n: u64,         // Array / Vector: count
+    first: u32,     // Struct / Ident / Func: elements in `tyl`
+    len: u32,
+    packed: bool,
+    var_arg: bool,
+    opaque: bool,   // Ident without a body
+}
+
+/// What a value is.
+pub const VK = u8
+pub const V_CONST: u8 = 0
+pub const V_GLOBAL: u8 = 1
+pub const V_FUNC: u8 = 2
+pub const V_ARG: u8 = 3
+pub const V_INST: u8 = 4
+pub const V_BLOCK: u8 = 5
+pub const V_MD: u8 = 6
+pub const V_MDSTR: u8 = 7
+pub const V_ASM: u8 = 8
+
+const ValRec = struct {
+    kind: VK,
+    ty: Ty,
+    reff: u32,      // reference text (a Name id): `%"x"`, `i32 7`'s `7`, ...
+    name: u32,      // a named value's name (Name id), else NONE
+    is_null: bool,  // a constant made from `None`
+    aux: u32,  // Func / Global: global index; Inst: inst index; Block: block index; Arg: function index; Asm: function type
+}
+
+const Cell = struct { a: u32, b: u32, next: u32 }
+
+/// Instruction printing shapes.
+const IK = u8
+const I_PLAIN: u8 = 0
+const I_PHI: u8 = 1
+const I_CALL: u8 = 2
+
+const InstRec = struct {
+    val: Val,
+    block: u32,
+    kind: IK,
+    head: u32,      // Name id of the body text
+    void: bool,
+    has_align: bool,
+    align: u32,
+    call_attrs: u32,  // Call: bitmask of CALL_ATTRS
+    md_head: u32,   // cells (Name of slot, md Val)
+    md_tail: u32,
+    inc_head: u32,  // Phi: cells (Val, block Val)
+    inc_tail: u32,
+    next: u32,
+}
+
+const BlockRec = struct {
+    val: Val,
+    func: u32,
+    first: u32,
+    last: u32,
+    terminated: bool,
+    next: u32,
+}
+
+/// Argument attributes: keyword ones as a bitmask of `ARG_ATTRS`, then
+/// `align N`, then raw ones (codegen's `CArgAttributes`).
+const ArgAttrs = struct {
+    mask: u32,
+    align: u32,
+    raw_head: u32,
+    raw_tail: u32,
+}
+
+const NO_ATTRS: ArgAttrs = ArgAttrs { mask: 0, align: 0, raw_head: NONE, raw_tail: NONE }
+
+const GlobalRec = struct {
+    val: Val,
+    is_fn: bool,
+    value_ty: Ty,       // variable: its value type; function: its function type
+    linkage: u32,       // Name id ("" = none)
+    storage: u32,
+    section: u32,
+    unnamed: bool,
+    constant: bool,
+    init: Val,
+    has_align: bool,
+    align: u32,
+    md_head: u32,
+    md_tail: u32,
+    // functions
+    first_block: u32,
+    last_block: u32,
+    first_arg: Val,
+    nargs: u32,
+    attrs: u64,          // bitmask of FN_ATTRS
+    raw_head: u32,       // raw function attributes in order
+    raw_tail: u32,
+    ret_attrs: ArgAttrs,
+    cconv: u32,
+    // `set_blob`: the global's whole text, `Module.blobs[blob_at ..][.. blob_len]`; NONE: none.
+    blob_at: u32,
+    blob_len: u32,
+}
+
+/// What starts and ends a placeholder: a worker's reference to a global or metadata node it made
+/// (`begin_worker`), the value's id in decimal between two of these.  No other text has the byte:
+/// names and strings escape it.
+pub const PLACEHOLDER: u8 = 1
+
+const FN_ATTRS: [_][]u8 = [
+    "alwaysinline",
+    "argmemonly",
+    "builtin",
+    "cold",
+    "convergent",
+    "inaccessiblemem_or_argmemonly",
+    "inaccessiblememonly",
+    "inlinehint",
+    "jumptable",
+    "minsize",
+    "naked",
+    "nobuiltin",
+    "noduplicate",
+    "noimplicitfloat",
+    "noinline",
+    "nonlazybind",
+    "norecurse",
+    "noredzone",
+    "noreturn",
+    "nounwind",
+    "optnone",
+    "optsize",
+    "readnone",
+    "readonly",
+    "returns_twice",
+    "sanitize_address",
+    "sanitize_memory",
+    "sanitize_thread",
+    "ssp",
+    "sspreg",
+    "sspstrong",
+    "uwtable",
+]
+
+const ARG_ATTRS: [_][]u8 = [
+    "byref",
+    "byval",
+    "captures(none)",
+    "elementtype",
+    "immarg",
+    "inalloca",
+    "inreg",
+    "nest",
+    "noalias",
+    "nofree",
+    "nonnull",
+    "noundef",
+    "preallocated",
+    "returned",
+    "signext",
+    "sret",
+    "swiftasync",
+    "swifterror",
+    "swiftself",
+    "zeroext",
+]
+
+const CALL_ATTRS: [_][]u8 = [
+    "alwaysinline",
+    "convergent",
+    "noinline",
+    "noreturn",
+    "nounwind",
+    "readnone",
+    "readonly",
+]
+
+/// An insertion point (llvmlite's `IRBuilder`): new instructions go after
+/// `after` in `block` (at its start when `after` is NONE).
+pub const Builder = struct {
+    pub block: u32,
+    pub after: u32,
+    /// `builder.debug_metadata` (8w): a `!dbg` node every new instruction
+    /// gets first, or NONE.
+    pub dbg: u32,
+}
+
+/// A builder positioned nowhere.
+pub fn builder() Builder { Builder { block: NONE, after: NONE, dbg: NONE } }
+
+/// The module (`ir.Module` plus its `ir.Context`).  Linear: `deinit`.
+pub const Module = linear struct {
+    pub alloc: Allocator,
+    names: Interner,
+    tys: List(TyRec),
+    tyl: List(u32),
+    ty_by_text: Map(u32, u32),
+    idents: List(u32),          // identified types, creation order
+    ident_by_name: Map(u32, u32),
+    vals: List(ValRec),
+    insts: List(InstRec),
+    blocks: List(BlockRec),
+    cells: List(Cell),
+    globals: List(GlobalRec),   // `module.globals` insertion order
+    global_by_name: Map(u32, u32),
+    used: Map((u32, u32), bool),       // (scope, name) registered
+    bases: Map(u64, u32),       // (scope << 32 | base name) -> last suffix
+    mds: List(Val),             // unnamed metadata, creation order
+    md_cache: Map(u32, Val),    // operand-key Name -> node
+    named_md: List(Cell),       // (name Name, head cell) of named metadata
+    blobs: List(u8),            // the globals' texts given whole (`set_blob`)
+    // Worker mode (`begin_worker`, decision sp-codegen-2): the values and globals of the copy it
+    // started from (NONE: not a worker), the function being made, whether it touched a global
+    // other than its own one (it is then made again on the main thread), and the globals and
+    // metadata nodes made after the copy that it used, in order of first use (`touch`).
+    w_vals: u32,
+    w_globals: u32,
+    w_owner: u32,
+    w_failed: bool,
+    touched: List(Val),
+    triple: u32,
+    layout: u32,
+    module_name: u32,
+    empty: u32,
+
+    const Self = @This()
+
+    // ---- life ----
+
+    /// An empty module (`ir.Module(name)`), triple
+    /// `unknown-unknown-unknown`, empty data layout.
+    pub fn init(alloc: Allocator, name: []u8) Abort!Module {
+        var m = Module {
+            alloc: alloc,
+            names: Interner.init(alloc),
+            tys: List(TyRec).init(alloc),
+            tyl: List(u32).init(alloc),
+            ty_by_text: Map(u32, u32).init(alloc),
+            idents: List(u32).init(alloc),
+            ident_by_name: Map(u32, u32).init(alloc),
+            vals: List(ValRec).init(alloc),
+            insts: List(InstRec).init(alloc),
+            blocks: List(BlockRec).init(alloc),
+            cells: List(Cell).init(alloc),
+            globals: List(GlobalRec).init(alloc),
+            global_by_name: Map(u32, u32).init(alloc),
+            used: Map((u32, u32), bool).init(alloc),
+            bases: Map(u64, u32).init(alloc),
+            mds: List(Val).init(alloc),
+            md_cache: Map(u32, Val).init(alloc),
+            named_md: List(Cell).init(alloc),
+            blobs: List(u8).init(alloc),
+            w_vals: NONE,
+            w_globals: NONE,
+            w_owner: NONE,
+            w_failed: false,
+            touched: List(Val).init(alloc),
+            triple: 0,
+            layout: 0,
+            module_name: 0,
+            empty: 0,
+        }
+        errdefer m.deinit()
+        m.empty = m.name("")?
+        m.triple = m.name("unknown-unknown-unknown")?
+        m.layout = m.empty
+        m.module_name = m.name(name)?
+        Ok(m)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Module {
+            alloc: _,
+            names,
+            tys,
+            tyl,
+            ty_by_text,
+            idents,
+            ident_by_name,
+            vals,
+            insts,
+            blocks,
+            cells,
+            globals,
+            global_by_name,
+            used,
+            bases,
+            mds,
+            md_cache,
+            named_md,
+            blobs,
+            w_vals: _,
+            w_globals: _,
+            w_owner: _,
+            w_failed: _,
+            touched,
+            triple: _,
+            layout: _,
+            module_name: _,
+            empty: _,
+        } = self
+        names.deinit()
+        tys.deinit()
+        tyl.deinit()
+        ty_by_text.deinit()
+        idents.deinit()
+        ident_by_name.deinit()
+        vals.deinit()
+        insts.deinit()
+        blocks.deinit()
+        cells.deinit()
+        globals.deinit()
+        global_by_name.deinit()
+        used.deinit()
+        bases.deinit()
+        mds.deinit()
+        md_cache.deinit()
+        named_md.deinit()
+        blobs.deinit()
+        touched.deinit()
+    }
+
+    /// `module.triple = t`.
+    pub fn set_triple(self: &mut Self, t: []u8) Abort!void {
+        self.triple = self.name(t)?
+        Ok()
+    }
+
+    /// `module.data_layout = d`.
+    pub fn set_data_layout(self: &mut Self, d: []u8) Abort!void {
+        self.layout = self.name(d)?
+        Ok()
+    }
+
+    // ---- texts ----
+
+    fn name(self: &mut Self, s: []u8) Abort!u32 {
+        match self.names.intern(s) {
+            Ok(n) => Ok(n.id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    /// `s` as a text id of the module (for callers' lookup keys).
+    pub fn intern(self: &mut Self, s: []u8) Abort!u32 { self.name(s) }
+
+    /// `module.triple`.
+    pub fn triple_text(self: &Self) []u8 { self.text(self.triple) }
+
+    /// Whether the identified type `name` exists.
+    pub fn has_ident(self: &mut Self, name: []u8) Abort!bool {
+        let n = self.name(name)?
+        Ok(self.ident_by_name.contains(&n))
+    }
+
+    /// The bytes of name id `n`.
+    pub fn text(self: &Self, n: u32) []u8 { self.names.text(Name { id: n }) }
+
+    fn fin(self: &mut Self, s: List(u8)) Abort!u32 {
+        let r = self.names.intern(&s)
+        s.deinit()
+        match r {
+            Ok(n) => Ok(n.id),
+            Err(_) => Err(Abort.Internal),
+        }
+    }
+
+    fn ty_rec(self: &Self, t: Ty) Abort!TyRec {
+        Ok(*self.tys.get(t as usize)?)
+    }
+    fn val_rec(self: &Self, v: Val) Abort!ValRec {
+        Ok(*self.vals.get(v as usize)?)
+    }
+    fn g_rec(self: &Self, g: u32) Abort!GlobalRec {
+        Ok(*self.globals.get(g as usize)?)
+    }
+    fn g_mut(self: &mut Self, g: u32) ?&mut GlobalRec { self.globals.get_mut(g as usize) }
+    fn i_rec(self: &Self, i: u32) Abort!InstRec {
+        Ok(*self.insts.get(i as usize)?)
+    }
+    fn i_mut(self: &mut Self, i: u32) ?&mut InstRec { self.insts.get_mut(i as usize) }
+    fn b_rec(self: &Self, b: u32) Abort!BlockRec {
+        Ok(*self.blocks.get(b as usize)?)
+    }
+    fn b_mut(self: &mut Self, b: u32) ?&mut BlockRec { self.blocks.get_mut(b as usize) }
+    fn cell(self: &Self, c: u32) Abort!Cell {
+        Ok(*self.cells.get(c as usize)?)
+    }
+
+    fn new_cell(self: &mut Self, a: u32, b: u32) Abort!u32 {
+        let id = self.cells.len().truncate(u32)
+        self.cells.push(Cell { a: a, b: b, next: NONE })?
+        Ok(id)
+    }
+
+    // Appends (a, b) to the list (head, tail); returns the new (head, tail).
+    fn append(self: &mut Self, head: u32, tail: u32, a: u32, b: u32) Abort!(u32, u32) {
+        let c = self.new_cell(a, b)?
+        if head == NONE { return Ok((c, c)) }
+        let t = self.cells.get_mut(tail as usize)?
+        t.next = c
+        Ok((head, c))
+    }
+
+    // ---- name scopes (llvmlite `_utils.NameScope`) ----
+
+    fn is_used(self: &Self, scope: u32, n: u32) bool {
+        if n == self.empty { return true }
+        self.used.contains(&(scope, n))
+    }
+
+    // `scope.register(name, deduplicate)`: the name actually used.
+    fn register(self: &mut Self, scope: u32, n: u32, dedup: bool) Abort!u32 {
+        var cur = n
+        if dedup {
+            let base = n
+            while self.is_used(scope, cur) {
+                let key = ((scope as u64) << 32) | (base as u64)
+                let ident = (*(self.bases.get(&key) ?? &0u32)) +% 1
+                self.bases.insert(key, ident)?
+                errdefer var s = List(u8).init(self.alloc)
+                s.extend_from_slice(self.text(base))?
+                s.push(46)?
+                push_u64(&mut s, ident as u64)?
+                cur = self.fin(s)?
+            }
+        } else if self.is_used(scope, cur) {
+            return Err(Abort.Internal)  // DuplicatedNameError
+        }
+        self.used.insert((scope, cur), true)?
+        Ok(cur)
+    }
+
+    // `name_prefix + '"' + escaped + '"'`.
+    fn quoted(self: &mut Self, prefix: u8, n: u32) Abort!u32 {
+        errdefer var s = List(u8).init(self.alloc)
+        s.push(prefix)?
+        s.push(34)?
+        escape_name(&mut s, self.text(n))?
+        s.push(34)?
+        self.fin(s)
+    }
+
+    // ---- types ----
+
+    fn intern_ty(self: &mut Self, rec: TyRec) Abort!Ty {
+        if self.ty_by_text.get(&rec.text) is Some(t) {
+            return Ok(*t)
+        }
+        let id = self.tys.len().truncate(u32)
+        self.tys.push(rec)?
+        self.ty_by_text.insert(rec.text, id)?
+        Ok(id)
+    }
+
+    fn simple(self: &mut Self, kind: TK, spelling: []u8, a: u32) Abort!Ty {
+        let t = self.name(spelling)?
+        self.intern_ty(TyRec {
+            kind: kind,
+            text: t,
+            a: a,
+            n: 0,
+            first: 0,
+            len: 0,
+            packed: false,
+            var_arg: false,
+            opaque: false
+        })
+    }
+
+    /// `ir.IntType(bits)`.
+    pub fn int(self: &mut Self, bits: u32) Abort!Ty {
+        errdefer var s = List(u8).init(self.alloc)
+        s.push(105)?
+        push_u64(&mut s, bits as u64)?
+        let t = self.fin(s)?
+        self.intern_ty(TyRec {
+            kind: T_INT,
+            text: t,
+            a: bits,
+            n: 0,
+            first: 0,
+            len: 0,
+            packed: false,
+            var_arg: false,
+            opaque: false
+        })
+    }
+    pub fn void_ty(self: &mut Self) Abort!Ty { self.simple(T_VOID, "void", 0) }
+    pub fn float(self: &mut Self) Abort!Ty { self.simple(T_FLOAT, "float", 0) }
+    pub fn double(self: &mut Self) Abort!Ty { self.simple(T_DOUBLE, "double", 0) }
+    pub fn ptr(self: &mut Self) Abort!Ty { self.simple(T_PTR, "ptr", NONE) }
+    /// `pointee.as_pointer()`: llvmlite's typed pointer, spelled `T*` (typed
+    /// IR-layer pointers are llvmlite 0.50's default), except that a
+    /// pointer to the opaque `ptr` is `ptr` itself.
+    pub fn ptr_to(self: &mut Self, pointee: Ty) Abort!Ty {
+        if self.is_opaque(pointee) { return Ok(pointee) }
+        errdefer var s = List(u8).init(self.alloc)
+        self.put_ty(&mut s, pointee)?
+        s.push(42)?
+        let t = self.fin(s)?
+        self.intern_ty(TyRec {
+            kind: T_PTR,
+            text: t,
+            a: pointee,
+            n: 0,
+            first: 0,
+            len: 0,
+            packed: false,
+            var_arg: false,
+            opaque: false
+        })
+    }
+
+    /// The opaque `ptr`.
+    pub fn is_opaque(self: &Self, t: Ty) bool {
+        match self.tys.get(t as usize) {
+            Some(r) => r.kind == T_PTR and r.a == NONE,
+            None => false,
+        }
+    }
+
+    /// A typed pointer's pointee (NONE for `ptr`).
+    pub fn pointee(self: &Self, t: Ty) Ty {
+        match self.tys.get(t as usize) {
+            Some(r) => if r.kind == T_PTR { r.a } else { NONE },
+            None => NONE,
+        }
+    }
+
+    /// Type equality as llvmlite's `==`: an opaque pointer equals every
+    /// pointer, typed pointers compare pointees, literal structs, arrays,
+    /// vectors and function types compare structurally.
+    @recursive(max_depth = 64)
+    pub fn ty_eq(self: &Self, a: Ty, b: Ty) Abort!bool {
+        if a == b { return Ok(true) }
+        let ra = self.ty_rec(a)?
+        let rb = self.ty_rec(b)?
+        if ra.kind != rb.kind { return Ok(false) }
+        if ra.kind == T_PTR {
+            if ra.a == NONE or rb.a == NONE { return Ok(true) }
+            return self.ty_eq(ra.a, rb.a)
+        }
+        if ra.kind == T_ARRAY or ra.kind == T_VECTOR {
+            if ra.n != rb.n { return Ok(false) }
+            return self.ty_eq(ra.a, rb.a)
+        }
+        if ra.kind == T_STRUCT or ra.kind == T_FUNC {
+            if ra.len != rb.len or ra.packed != rb.packed or ra.var_arg != rb.var_arg {
+                return Ok(false)
+            }
+            if ra.kind == T_FUNC and not self.ty_eq(ra.a, rb.a)? { return Ok(false) }
+            for i in 0u32..ra.len {
+                let x = *self.tyl.get((ra.first +% i) as usize)?
+                let y = *self.tyl.get((rb.first +% i) as usize)?
+                if not self.ty_eq(x, y)? { return Ok(false) }
+            }
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    /// llvmlite's `==` (see `ty_eq`); false on a broken id.
+    pub fn same_type(self: &Self, a: Ty, b: Ty) bool {
+        match self.ty_eq(a, b) {
+            Ok(x) => x,
+            Err(_) => false,
+        }
+    }
+
+    pub fn label(self: &mut Self) Abort!Ty { self.simple(T_LABEL, "label", 0) }
+    pub fn metadata(self: &mut Self) Abort!Ty { self.simple(T_META, "metadata", 0) }
+
+    fn seq_ty(self: &mut Self, kind: TK, elem: Ty, count: u64) Abort!Ty {
+        let e = self.ty_rec(elem)?
+        errdefer var s = List(u8).init(self.alloc)
+        s.push(if kind == T_ARRAY { 91u8 } else { 60u8 })?
+        push_u64(&mut s, count)?
+        s.extend_from_slice(" x ")?
+        s.extend_from_slice(self.text(e.text))?
+        s.push(if kind == T_ARRAY { 93u8 } else { 62u8 })?
+        let t = self.fin(s)?
+        self.intern_ty(TyRec {
+            kind: kind,
+            text: t,
+            a: elem,
+            n: count,
+            first: 0,
+            len: 0,
+            packed: false,
+            var_arg: false,
+            opaque: false
+        })
+    }
+
+    /// `ir.ArrayType(elem, count)`.
+    pub fn array(self: &mut Self, elem: Ty, count: u64) Abort!Ty {
+        self.seq_ty(T_ARRAY, elem, count)
+    }
+    /// `ir.VectorType(elem, count)`.
+    pub fn vector(self: &mut Self, elem: Ty, count: u64) Abort!Ty {
+        self.seq_ty(T_VECTOR, elem, count)
+    }
+
+    fn push_tys(self: &mut Self, elems: []Ty) Abort!u32 {
+        let first = self.tyl.len().truncate(u32)
+        for e in elems { self.tyl.push(e)? }
+        Ok(first)
+    }
+
+    // `{a, b}` / `<{a, b}>` (`structure_repr`).
+    fn struct_repr(self: &Self, s: &mut List(u8), elems: []Ty, packed: bool) Abort!void {
+        if packed { s.push(60)? }
+        s.push(123)?
+        var i: usize = 0
+        for e in elems {
+            if i > 0 { s.extend_from_slice(", ")? }
+            s.extend_from_slice(self.text(self.ty_rec(e)?.text))?
+            i +%= 1
+        }
+        s.push(125)?
+        if packed { s.push(62)? }
+        Ok()
+    }
+
+    /// `ir.LiteralStructType(elems, packed)`.
+    pub fn struct_ty(self: &mut Self, elems: []Ty, packed: bool) Abort!Ty {
+        errdefer var s = List(u8).init(self.alloc)
+        self.struct_repr(&mut s, elems, packed)?
+        let t = self.fin(s)?
+        if self.ty_by_text.get(&t) is Some(x) {
+            return Ok(*x)
+        }
+        let first = self.push_tys(elems)?
+        self.intern_ty(TyRec {
+            kind: T_STRUCT,
+            text: t,
+            a: 0,
+            n: 0,
+            first: first,
+            len: elems.len.truncate(u32),
+            packed: packed,
+            var_arg: false,
+            opaque: false,
+        })
+    }
+
+    /// `ir.FunctionType(ret, args, var_arg)`.
+    pub fn func(self: &mut Self, ret: Ty, args: []Ty, var_arg: bool) Abort!Ty {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(self.text(self.ty_rec(ret)?.text))?
+        s.extend_from_slice(" (")?
+        var i: usize = 0
+        for a in args {
+            if i > 0 { s.extend_from_slice(", ")? }
+            s.extend_from_slice(self.text(self.ty_rec(a)?.text))?
+            i +%= 1
+        }
+        if var_arg {
+            if args.len > 0 {
+                s.extend_from_slice(", ...")?
+            } else {
+                s.extend_from_slice("...")?
+            }
+        }
+        s.push(41)?
+        let t = self.fin(s)?
+        if self.ty_by_text.get(&t) is Some(x) {
+            return Ok(*x)
+        }
+        let first = self.push_tys(args)?
+        self.intern_ty(TyRec {
+            kind: T_FUNC,
+            text: t,
+            a: ret,
+            n: 0,
+            first: first,
+            len: args.len.truncate(u32),
+            packed: false,
+            var_arg: var_arg,
+            opaque: false,
+        })
+    }
+
+    /// `context.get_identified_type(name, packed)`: made on first use (and
+    /// then printed in that order), else the existing one.
+    pub fn ident(self: &mut Self, name: []u8, packed: bool) Abort!Ty {
+        let n = self.name(name)?
+        if self.ident_by_name.get(&n) is Some(t) {
+            return Ok(*t)
+        }
+        // A worker's new identified type would be ordered among the main module's by its first
+        // user: the function is made again on the main thread.
+        if self.w_vals != NONE {
+            self.w_failed = true
+            return Err(Abort.Internal)
+        }
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("%\"")?
+        escape_name(&mut s, name)?
+        s.push(34)?
+        let t = self.fin(s)?
+        let id = self.tys.len().truncate(u32)
+        self.tys.push(TyRec {
+            kind: T_IDENT,
+            text: t,
+            a: n,
+            n: 0,
+            first: 0,
+            len: 0,
+            packed: packed,
+            var_arg: false,
+            opaque: true,
+        })?
+        self.ty_by_text.insert(t, id)?
+        self.ident_by_name.insert(n, id)?
+        self.idents.push(id)?
+        Ok(id)
+    }
+
+    /// `ident.set_body(*elems)`.
+    pub fn set_body(self: &mut Self, t: Ty, elems: []Ty) Abort!void {
+        let r = self.ty_rec(t)?
+        if r.kind != T_IDENT or not r.opaque { return Err(Abort.Internal) }
+        let first = self.push_tys(elems)?
+        let rm = self.tys.get_mut(t as usize)?
+        rm.first = first
+        rm.len = elems.len.truncate(u32)
+        rm.opaque = false
+        Ok()
+    }
+
+    /// The kind of `t`.
+    pub fn kind(self: &Self, t: Ty) TK {
+        match self.tys.get(t as usize) {
+            Some(r) => r.kind,
+            None => T_VOID,
+        }
+    }
+
+    /// An integer type's width (0 for others).
+    pub fn width(self: &Self, t: Ty) u32 {
+        match self.tys.get(t as usize) {
+            Some(r) => if r.kind == T_INT { r.a } else { 0 },
+            None => 0,
+        }
+    }
+
+    /// An array's or vector's element type.
+    pub fn element(self: &Self, t: Ty) Abort!Ty { Ok(self.ty_rec(t)?.a) }
+
+    /// An array's or vector's count.
+    pub fn count(self: &Self, t: Ty) Abort!u64 { Ok(self.ty_rec(t)?.n) }
+
+    /// A struct's (or function's parameter) element `i`.
+    pub fn elem_at(self: &Self, t: Ty, i: u32) Abort!Ty {
+        let r = self.ty_rec(t)?
+        if i >= r.len { return Err(Abort.Internal) }
+        Ok(*self.tyl.get((r.first +% i) as usize)?)
+    }
+
+    /// A struct's element count / a function type's parameter count.
+    pub fn elem_count(self: &Self, t: Ty) Abort!u32 { Ok(self.ty_rec(t)?.len) }
+
+    /// A function type's return type.
+    pub fn ret_of(self: &Self, fty: Ty) Abort!Ty { Ok(self.ty_rec(fty)?.a) }
+
+    /// `str(t)`.
+    pub fn ty_text(self: &Self, t: Ty) []u8 {
+        match self.tys.get(t as usize) {
+            Some(r) => self.text(r.text),
+            None => "",
+        }
+    }
+
+    // ---- values ----
+
+    fn new_val(
+        self: &mut Self,
+        kind: VK,
+        ty: Ty,
+        reff: u32,
+        name: u32,
+        is_null: bool,
+        aux: u32,
+    ) Abort!Val {
+        let id = self.vals.len().truncate(u32)
+        self.vals.push(ValRec {
+            kind: kind,
+            ty: ty,
+            reff: reff,
+            name: name,
+            is_null: is_null,
+            aux: aux
+        })?
+        Ok(id)
+    }
+
+    /// The type of `v`.
+    pub fn type_of(self: &Self, v: Val) Ty {
+        match self.vals.get(v as usize) {
+            Some(r) => r.ty,
+            None => 0,
+        }
+    }
+
+    /// The kind of `v`.
+    pub fn val_kind(self: &Self, v: Val) VK {
+        match self.vals.get(v as usize) {
+            Some(r) => r.kind,
+            None => V_CONST,
+        }
+    }
+
+    /// `v.get_reference()`.
+    pub fn reference(self: &Self, v: Val) []u8 {
+        match self.vals.get(v as usize) {
+            Some(r) => self.text(r.reff),
+            None => "",
+        }
+    }
+
+    /// A named value's name (`v.name`).
+    pub fn name_of(self: &Self, v: Val) []u8 {
+        match self.vals.get(v as usize) {
+            Some(r) => if r.name == NONE { "" } else { self.text(r.name) },
+            None => "",
+        }
+    }
+
+    // `T ref`.
+    fn put_typed(self: &Self, s: &mut List(u8), v: Val) Abort!void {
+        let r = self.val_rec(v)?
+        s.extend_from_slice(self.text(self.ty_rec(r.ty)?.text))?
+        s.push(32)?
+        s.extend_from_slice(self.text(r.reff))
+    }
+
+    fn put_ref(self: &Self, s: &mut List(u8), v: Val) Abort!void {
+        s.extend_from_slice(self.text(self.val_rec(v)?.reff))
+    }
+
+    fn put_ty(self: &Self, s: &mut List(u8), t: Ty) Abort!void {
+        s.extend_from_slice(self.text(self.ty_rec(t)?.text))
+    }
+
+    fn konst(self: &mut Self, ty: Ty, s: List(u8), is_null: bool) Abort!Val {
+        let r = self.fin(s)?
+        self.new_val(V_CONST, ty, r, NONE, is_null, 0)
+    }
+
+    /// `ir.Constant(ty, None)`: `0`, `0.0`, `null` or `zeroinitializer`.
+    pub fn const_null(self: &mut Self, ty: Ty) Abort!Val {
+        let k = self.kind(ty)
+        let t: []u8 = match k {
+            T_INT => "0",
+            T_FLOAT => "0.0",
+            T_DOUBLE => "0.0",
+            T_PTR => "null",
+            _ => "zeroinitializer",
+        }
+        let r = self.name(t)?
+        self.new_val(V_CONST, ty, r, NONE, true, 0)
+    }
+
+    /// `ir.Constant(ty, ir.Undefined)`.
+    pub fn const_undef(self: &mut Self, ty: Ty) Abort!Val {
+        let r = self.name("undef")?
+        self.new_val(V_CONST, ty, r, NONE, false, 0)
+    }
+
+    /// `ir.Constant(ty, v)` for an integer `v`.
+    pub fn const_int(self: &mut Self, ty: Ty, v: i64) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        if v < 0 {
+            s.push(45)?
+            push_u64(&mut s, 0u64 -% v.bit_cast(u64))?
+        } else {
+            push_u64(&mut s, v.bit_cast(u64))?
+        }
+        self.konst(ty, s, false)
+    }
+
+    /// `ir.Constant(ty, v)` for an integer given as decimal digits (big
+    /// values: i128 and u64 above i64's range).
+    pub fn const_int_text(self: &mut Self, ty: Ty, digits: []u8) Abort!Val {
+        let r = self.name(digits)?
+        self.new_val(V_CONST, ty, r, NONE, false, 0)
+    }
+
+    /// `ir.Constant(ty, b)` for a Python bool: `true` / `false`.
+    pub fn const_bool(self: &mut Self, ty: Ty, b: bool) Abort!Val {
+        let r = self.name(if b { "true" } else { "false" })?
+        self.new_val(V_CONST, ty, r, NONE, false, 0)
+    }
+
+    /// `ir.Constant(ty, v)` for a float type: `'{0:#16x}'` of the double's
+    /// bits (`float` rounds to f32 first, as `struct.pack('f')`).
+    pub fn const_float(self: &mut Self, ty: Ty, v: f64) Abort!Val {
+        var x = v
+        if self.kind(ty) == T_FLOAT { x = fbits.f32_round(v, fbits.NanPolicy.Quiet) }
+        errdefer var s = List(u8).init(self.alloc)
+        // `'{0:#16x}'`: the `0x` counts toward the width, space padded on the left.
+        defer var hex = List(u8).init(self.alloc)
+        fmt("0x{:x}", fbits.f64_bits(x)).append_to_bytes(&mut hex)?
+        fmt("{:>16}", hex.as_slice()).append_to_bytes(&mut s)?
+        self.konst(ty, s, false)
+    }
+
+    /// `ir.FormattedConstant(ty, "0x%016X" % bits)` (codegen's float
+    /// constants that must keep a NaN's payload).
+    pub fn const_float_bits(self: &mut Self, ty: Ty, bits: u64) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        fmt("0x{:016X}", bits).append_to_bytes(&mut s)?
+        self.konst(ty, s, false)
+    }
+
+    /// `ir.FormattedConstant(ptr, g.get_reference())`.
+    pub fn const_ref(self: &mut Self, ty: Ty, g: Val) Abort!Val {
+        let r = self.val_rec(g)?.reff
+        self.new_val(V_CONST, ty, r, NONE, false, 0)
+    }
+
+    /// `ir.Constant(ty, bytearray(data))`: `c"..."`.
+    pub fn const_bytes(self: &mut Self, ty: Ty, data: []u8) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("c\"")?
+        escape_string(&mut s, data)?
+        s.push(34)?
+        self.konst(ty, s, false)
+    }
+
+    /// `ir.Constant(ty, [elems])` for an array, vector or (literal or
+    /// identified) struct type.
+    pub fn const_agg(self: &mut Self, ty: Ty, elems: []Val) Abort!Val {
+        let r = self.ty_rec(ty)?
+        errdefer var s = List(u8).init(self.alloc)
+        let packed = (r.kind == T_STRUCT or r.kind == T_IDENT) and r.packed
+        if packed { s.push(60)? }
+        s.push(match r.kind { T_ARRAY => 91u8, T_VECTOR => 60u8, _ => 123u8 })?
+        var i: usize = 0
+        for e in elems {
+            if i > 0 { s.extend_from_slice(", ")? }
+            self.put_typed(&mut s, e)?
+            i +%= 1
+        }
+        s.push(match r.kind { T_ARRAY => 93u8, T_VECTOR => 62u8, _ => 125u8 })?
+        if packed { s.push(62)? }
+        self.konst(ty, s, false)
+    }
+
+    /// `ir.Constant.literal_struct(elems, packed)`.
+    pub fn const_struct(self: &mut Self, elems: []Val, packed: bool) Abort!Val {
+        errdefer var tys = List(Ty).init(self.alloc)
+        for e in elems { tys.push(self.type_of(e))? }
+        let t = self.struct_ty(&tys, packed)
+        tys.deinit()
+        self.const_agg(t?, elems)
+    }
+
+    /// `ir.Constant.literal_array(elems)`.
+    pub fn const_array(self: &mut Self, elems: []Val) Abort!Val {
+        let first = *elems.get(0)?
+        let t = self.array(self.type_of(first), elems.len as u64)?
+        self.const_agg(t, elems)
+    }
+
+    /// A constant cast (`c.inttoptr(t)`, `.ptrtoint`, `.bitcast`): the
+    /// value itself when the types are equal.
+    pub fn const_cast(self: &mut Self, op: []u8, v: Val, ty: Ty) Abort!Val {
+        if self.same_type(self.type_of(v), ty) { return Ok(v) }
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(op)?
+        s.extend_from_slice(" (")?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(" to ")?
+        self.put_ty(&mut s, ty)?
+        s.push(41)?
+        self.konst(ty, s, false)
+    }
+
+    // ---- metadata ----
+
+    /// A metadata string operand (`MetaDataString`): registered in the
+    /// module scope like llvmlite's.
+    pub fn md_string(self: &mut Self, str: []u8) Abort!Val {
+        let _ = self.register(0, self.empty, true)?
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("!\"")?
+        escape_string(&mut s, str)?
+        s.push(34)?
+        let r = self.fin(s)?
+        let mt = self.metadata()?
+        self.new_val(V_MDSTR, mt, r, NONE, false, 0)
+    }
+
+    /// A metadata `null` operand (`None`).
+    pub fn md_null(self: &mut Self) Abort!Val {
+        let mt = self.metadata()?
+        self.const_null(mt)
+    }
+
+    /// `module.add_metadata(operands)`: an equal earlier node is returned
+    /// (`_metadatacache`); else a new `!N`.
+    pub fn add_metadata(self: &mut Self, ops: []Val) Abort!Val {
+        // The cache key: operand equality is by spelling for constants and
+        // strings, by identity (= dedup'd spelling) for nodes.
+        errdefer var k = List(u8).init(self.alloc)
+        defer var body = List(u8).init(self.alloc)
+        body.extend_from_slice("!{ ")?
+        var i: usize = 0
+        for op in ops {
+            let r = self.val_rec(op)?
+            k.push(r.kind as u8)?
+            self.put_typed(&mut k, op)?
+            k.push(0)?
+            if i > 0 { body.extend_from_slice(", ")? }
+            if self.kind(r.ty) == T_META {
+                if r.kind == V_CONST and r.is_null {
+                    body.extend_from_slice("null")?
+                } else {
+                    self.put_ref(&mut body, op)?
+                }
+            } else {
+                self.put_typed(&mut body, op)?
+            }
+            i +%= 1
+        }
+        body.extend_from_slice(" }")?
+        let key = self.fin(k)?
+        if self.md_cache.get(&key) is Some(v) {
+            let hit = *v
+            self.touch(hit)?
+            return Ok(hit)
+        }
+        let n = self.mds.len()
+        errdefer var ns = List(u8).init(self.alloc)
+        push_u64(&mut ns, n as u64)?
+        let nm = self.fin(ns)?
+        let nm2 = self.register(0, nm, true)?
+        errdefer var rs = List(u8).init(self.alloc)
+        rs.push(33)?
+        rs.extend_from_slice(self.text(nm2))?
+        let reff = if self.w_vals == NONE {
+            self.fin(rs)?
+        } else {
+            rs.deinit()
+            self.placeholder()?
+        }
+        let b = self.fin(body)?
+        let mt = self.metadata()?
+        let v = self.new_val(V_MD, mt, reff, nm2, false, b)
+        let v2 = v?
+        self.mds.push(v2)?
+        self.md_cache.insert(key, v2)?
+        self.touch(v2)?
+        Ok(v2)
+    }
+
+    /// A new metadata node `!N = body` without the cache (8w: llvmlite's
+    /// `ir.DIValue` / `ir.MDValue` made directly, as debuginfo.py does;
+    /// `body` is e.g. `distinct !DIFile(...)` or `!{ !3, null }`).
+    pub fn md_raw(self: &mut Self, body: []u8) Abort!Val {
+        let n = self.mds.len()
+        errdefer var ns = List(u8).init(self.alloc)
+        push_u64(&mut ns, n as u64)?
+        let nm = self.fin(ns)?
+        let nm2 = self.register(0, nm, true)?
+        errdefer var rs = List(u8).init(self.alloc)
+        rs.push(33)?
+        rs.extend_from_slice(self.text(nm2))?
+        let reff = self.fin(rs)?
+        let b = self.name(body)?
+        let mt = self.metadata()?
+        let v = self.new_val(V_MD, mt, reff, nm2, false, b)?
+        self.mds.push(v)?
+        Ok(v)
+    }
+
+    /// `module.add_named_metadata(name, element)` with a node.
+    pub fn add_named_metadata(self: &mut Self, name: []u8, md: Val) Abort!void {
+        let n = self.name(name)?
+        var i: usize = 0
+        while i < self.named_md.len() {
+            let c = *self.named_md.get(i)?
+            if c.a == n {
+                let (h, t) = self.append(c.b, c.next, md, 0)?
+                let cm = self.named_md.get_mut(i)?
+                cm.b = h
+                cm.next = t
+                return Ok()
+            }
+            i +%= 1
+        }
+        let (h, t) = self.append(NONE, NONE, md, 0)?
+        self.named_md.push(Cell { a: n, b: h, next: t })
+    }
+
+    // ---- globals and functions ----
+
+    fn new_global(self: &mut Self, name: []u8, value_ty: Ty, is_fn: bool) Abort!u32 {
+        let n0 = self.name(name)?
+        let n = self.register(0, n0, false)?
+        let reff = if self.w_vals == NONE { self.quoted(64, n)? } else { self.placeholder()? }
+        let g = self.globals.len().truncate(u32)
+        let p = self.ptr_to(value_ty)?
+        let v = self.new_val(if is_fn { V_FUNC } else { V_GLOBAL }, p, reff, n, false, g)?
+        self.globals.push(GlobalRec {
+            val: v,
+            is_fn: is_fn,
+            value_ty: value_ty,
+            linkage: self.empty,
+            storage: self.empty,
+            section: self.empty,
+            unnamed: false,
+            constant: false,
+            init: NONE,
+            has_align: false,
+            align: 0,
+            md_head: NONE,
+            md_tail: NONE,
+            first_block: NONE,
+            last_block: NONE,
+            first_arg: NONE,
+            nargs: 0,
+            attrs: 0,
+            raw_head: NONE,
+            raw_tail: NONE,
+            ret_attrs: NO_ATTRS,
+            cconv: self.empty,
+            blob_at: NONE,
+            blob_len: 0,
+        })?
+        self.global_by_name.insert(n, g)?
+        self.touch(v)?
+        Ok(g)
+    }
+
+    /// `ir.GlobalVariable(module, ty, name)`.
+    pub fn global_var(self: &mut Self, ty: Ty, name: []u8) Abort!Val {
+        let g = self.new_global(name, ty, false)?
+        Ok(self.g_rec(g)?.val)
+    }
+
+    /// `ir.Function(module, fnty, name)`: its arguments are `%".1"` ..
+    pub fn function(self: &mut Self, fty: Ty, name: []u8) Abort!Val {
+        let g = self.new_global(name, fty, true)?
+        let scope = g +% 1
+        let r = self.ty_rec(fty)?
+        let first = self.vals.len().truncate(u32)
+        for i in 0..r.len {
+            let t = *self.tyl.get((r.first +% i) as usize)?
+            let n = self.register(scope, self.empty, true)?
+            let reff = self.quoted(37, n)?
+            let _ = self.new_val(V_ARG, t, reff, n, false, g)?
+        }
+        let gm = self.g_mut(g)?
+        gm.first_arg = first
+        gm.nargs = r.len
+        Ok(gm.val)
+    }
+
+    /// The global value named `name` (`module.globals.get(name)`).
+    pub fn get_global(self: &mut Self, name: []u8) Abort!?Val {
+        let n = self.name(name)?
+        match self.global_by_name.get(&n) {
+            Some(g) => {
+                let v = self.g_rec(*g)?.val
+                self.touch(v)?
+                Ok(Some(v))
+            },
+            None => Ok(None),
+        }
+    }
+
+    fn gidx(self: &Self, v: Val) Abort!u32 {
+        let r = self.val_rec(v)?
+        if r.kind != V_FUNC and r.kind != V_GLOBAL { return Err(Abort.Internal) }
+        Ok(r.aux)
+    }
+
+    /// Whether `v` is a function (`isinstance(v, ir.Function)`).
+    pub fn is_function(self: &Self, v: Val) bool { self.val_kind(v) == V_FUNC }
+
+    /// A function's type (`f.function_type`) or a global's value type.
+    pub fn value_type(self: &Self, v: Val) Abort!Ty { Ok(self.g_rec(self.gidx(v)?)?.value_ty) }
+
+    /// `f.args[i]`.
+    pub fn arg(self: &Self, f: Val, i: u32) Abort!Val {
+        let g = self.g_rec(self.gidx(f)?)?
+        if i >= g.nargs { return Err(Abort.Internal) }
+        Ok(g.first_arg +% i)
+    }
+
+    /// `f.args` count.
+    pub fn arg_count(self: &Self, f: Val) Abort!u32 { Ok(self.g_rec(self.gidx(f)?)?.nargs) }
+
+    /// Whether `f` has blocks (`not f.is_declaration`).
+    pub fn has_blocks(self: &Self, f: Val) Abort!bool {
+        let g = self.g_rec(self.gidx(f)?)?
+        Ok(g.first_block != NONE or g.blob_at != NONE)
+    }
+
+    /// `g.linkage = s`.
+    pub fn set_linkage(self: &mut Self, g: Val, s: []u8) Abort!void {
+        let n = self.name(s)?
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.linkage = n
+        Ok()
+    }
+
+    /// `g.linkage`.
+    pub fn linkage(self: &Self, g: Val) Abort!u32 { Ok(self.g_rec(self.gidx(g)?)?.linkage) }
+
+    /// `g.storage_class = s` (`thread_local`, `dso_local`, ...).
+    pub fn set_storage_class(self: &mut Self, g: Val, s: []u8) Abort!void {
+        let n = self.name(s)?
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.storage = n
+        Ok()
+    }
+
+    /// `g.section = s`.
+    pub fn set_section(self: &mut Self, g: Val, s: []u8) Abort!void {
+        let n = self.name(s)?
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.section = n
+        Ok()
+    }
+
+    /// `g.unnamed_addr = b`.
+    pub fn set_unnamed_addr(self: &mut Self, g: Val, b: bool) Abort!void {
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.unnamed = b
+        Ok()
+    }
+
+    /// `g.global_constant = b`.
+    pub fn set_constant(self: &mut Self, g: Val, b: bool) Abort!void {
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.constant = b
+        Ok()
+    }
+
+    /// `g.align = n`.
+    pub fn set_align(self: &mut Self, g: Val, n: u32) Abort!void {
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        let gm = self.g_mut(gi)?
+        gm.has_align = true
+        gm.align = n
+        Ok()
+    }
+
+    /// `g.initializer = c`.
+    pub fn set_initializer(self: &mut Self, g: Val, c: Val) Abort!void {
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        self.g_mut(gi)?.init = c
+        Ok()
+    }
+
+    /// `g.set_metadata(slot, md)` on a global or function.
+    pub fn set_global_metadata(self: &mut Self, g: Val, slot: []u8, md: Val) Abort!void {
+        let gi = self.gidx(g)?
+        self.guard(gi)
+        let k = self.name(slot)?
+        let r = self.g_rec(gi)?
+        let (h, t) = self.set_md(r.md_head, r.md_tail, k, md)?
+        let gm = self.g_mut(gi)?
+        gm.md_head = h
+        gm.md_tail = t
+        Ok()
+    }
+
+    // dict assignment: an existing key keeps its position.
+    fn set_md(self: &mut Self, head: u32, tail: u32, k: u32, md: Val) Abort!(u32, u32) {
+        var c = head
+        while c != NONE {
+            let cr = self.cell(c)?
+            if cr.a == k {
+                let cm = self.cells.get_mut(c as usize)?
+                cm.b = md
+                return Ok((head, tail))
+            }
+            c = cr.next
+        }
+        self.append(head, tail, k, md)
+    }
+
+    /// `f.attributes.add(name)` (a keyword attribute).
+    pub fn add_fn_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
+        let bit = index_of(&FN_ATTRS, attr)?
+        let gi = self.gidx(f)?
+        self.guard(gi)
+        let gm = self.g_mut(gi)?
+        gm.attrs |= 1u64.shl_wrapping(bit.truncate(u32))
+        Ok()
+    }
+
+    /// A raw function attribute after the keyword ones (codegen's
+    /// `FrameSizeAttributes` `"warn-stack-size"="0"`, `FeatureAttributes`).
+    pub fn add_fn_raw_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
+        let n = self.name(attr)?
+        let gi = self.gidx(f)?
+        self.guard(gi)
+        let r = self.g_rec(gi)?
+        let (h, t) = self.append(r.raw_head, r.raw_tail, n, 0)?
+        let gm = self.g_mut(gi)?
+        gm.raw_head = h
+        gm.raw_tail = t
+        Ok()
+    }
+
+    /// `f.return_value.add_attribute(name)`.
+    pub fn add_ret_attr(self: &mut Self, f: Val, attr: []u8) Abort!void {
+        let bit = index_of(&ARG_ATTRS, attr)?
+        let gi = self.gidx(f)?
+        self.guard(gi)
+        let gm = self.g_mut(gi)?
+        gm.ret_attrs.mask |= 1u32.shl_wrapping(bit.truncate(u32))
+        Ok()
+    }
+
+    // Argument attributes live in a side table keyed by the argument value.
+    // (Most arguments have none.)
+
+    /// `arg.add_attribute(name)` (keyword) or a raw attribute
+    /// (`CArgAttributes`), in the order given.
+    pub fn add_arg_attr(self: &mut Self, a: Val, attr: []u8) Abort!void {
+        let r = self.val_rec(a)?
+        if r.kind != V_ARG { return Err(Abort.Internal) }
+        let gi = r.aux
+        self.guard(gi)
+        let k = a -% self.g_rec(gi)?.first_arg
+        // Stored as (arg index | 0x8000_0000 for raw, Name) cells on the
+        // function's raw list would mix with function attributes; use the
+        // dedicated list in `arg_attrs`.
+        match index_of(&ARG_ATTRS, attr) {
+            Some(bit) => self.arg_attr_cell(gi, k, bit.truncate(u32), false),
+            None => {
+                let n = self.name(attr)?
+                self.arg_attr_cell(gi, k, n, true)
+            },
+        }
+    }
+
+    /// A raw argument attribute given as a text id of the module.
+    pub fn add_arg_raw_attr(self: &mut Self, a: Val, n: u32) Abort!void {
+        let r = self.val_rec(a)?
+        if r.kind != V_ARG { return Err(Abort.Internal) }
+        let gi = r.aux
+        self.guard(gi)
+        let k = a -% self.g_rec(gi)?.first_arg
+        self.arg_attr_cell(gi, k, n, true)
+    }
+
+    fn arg_attr_cell(self: &mut Self, gi: u32, k: u32, x: u32, raw: bool) Abort!void {
+        // Encoded as a cell on the function's raw list with a = NONE - 1 -
+        // (k * 2 + raw) marker... kept simple: a separate table.
+        let key = ((gi as u64) << 32) | (k as u64)
+        let (h, t) = match self.arg_lists_get(key) {
+            Some((h, t)) => self.append(h, t, x, if raw { 1u32 } else { 0u32 })?,
+            None => self.append(NONE, NONE, x, if raw { 1u32 } else { 0u32 })?,
+        }
+        self.arg_lists_set(key, h, t)
+    }
+
+    fn arg_lists_get(self: &Self, key: u64) ?(u32, u32) {
+        match self.bases.get(&(key | (1u64 << 63))) {
+            Some(h) => match self.bases.get(&(key | (1u64 << 62))) {
+                Some(t) => Some((*h, *t)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    fn arg_lists_set(self: &mut Self, key: u64, h: u32, t: u32) Abort!void {
+        self.bases.insert(key | (1u64 << 63), h)?
+        _ = self.bases.insert(key | (1u64 << 62), t)?
+        Ok()
+    }
+
+    // `ArgumentAttributes._to_list` (+ raw): keyword sorted, align, raw.
+    fn put_arg_attrs(self: &Self, s: &mut List(u8), gi: u32, k: u32) Abort!bool {
+        let key = ((gi as u64) << 32) | (k as u64)
+        let (h, _) = self.arg_lists_get(key) ?? return Ok(false)
+        var mask: u32 = 0
+        var c = h
+        while c != NONE {
+            let cr = self.cell(c)?
+            if cr.b == 0 { mask |= 1u32.shl_wrapping(cr.a) }
+            c = cr.next
+        }
+        var first = true
+        for i in 0..20 {
+            if (mask >> (i as u32)) & 1 == 1 {
+                if not first { s.push(32)? }
+                s.extend_from_slice(ARG_ATTRS[i])?
+                first = false
+            }
+        }
+        c = h
+        while c != NONE {
+            let cr = self.cell(c)?
+            if cr.b == 1 {
+                if not first { s.push(32)? }
+                s.extend_from_slice(self.text(cr.a))?
+                first = false
+            }
+            c = cr.next
+        }
+        Ok(not first)
+    }
+
+    /// `v.name = n` for an argument or instruction (re-registered in its
+    /// function's scope, deduplicated; the old name stays used).
+    pub fn set_name(self: &mut Self, v: Val, n: []u8) Abort!void {
+        let r = self.val_rec(v)?
+        let scope = match r.kind {
+            V_ARG => r.aux +% 1,
+            V_INST => self.b_rec(self.i_rec(r.aux)?.block)?.func +% 1,
+            V_BLOCK => self.b_rec(r.aux)?.func +% 1,
+            _ => return Err(Abort.Internal),
+        }
+        self.guard(scope -% 1)
+        let n0 = self.name(n)?
+        let nm = self.register(scope, n0, true)?
+        let reff = self.quoted(37, nm)?
+        let vm = self.vals.get_mut(v as usize)?
+        vm.name = nm
+        vm.reff = reff
+        Ok()
+    }
+
+    // ---- blocks ----
+
+    /// `f.append_basic_block(name)`.
+    pub fn append_block(self: &mut Self, f: Val, name: []u8) Abort!Val {
+        let gi = self.gidx(f)?
+        self.guard(gi)
+        let n0 = self.name(name)?
+        let n = self.register(gi +% 1, n0, true)?
+        let reff = self.quoted(37, n)?
+        let lt = self.label()?
+        let b = self.blocks.len().truncate(u32)
+        let v = self.new_val(V_BLOCK, lt, reff, n, false, b)?
+        self.blocks.push(BlockRec {
+            val: v,
+            func: gi,
+            first: NONE,
+            last: NONE,
+            terminated: false,
+            next: NONE
+        })?
+        let g = self.g_rec(gi)?
+        if g.last_block == NONE {
+            let gm = self.g_mut(gi)?
+            gm.first_block = b
+            gm.last_block = b
+        } else {
+            self.b_mut(g.last_block)?.next = b
+            self.g_mut(gi)?.last_block = b
+        }
+        Ok(v)
+    }
+
+    /// `len(f.blocks)`.
+    pub fn block_count(self: &Self, f: Val) Abort!u32 {
+        let g = self.g_rec(self.gidx(f)?)?
+        var n: u32 = 0
+        var b = g.first_block
+        while b != NONE {
+            n +%= 1
+            b = self.b_rec(b)?.next
+        }
+        Ok(n)
+    }
+
+    fn bidx(self: &Self, blk: Val) Abort!u32 {
+        let r = self.val_rec(blk)?
+        if r.kind != V_BLOCK { return Err(Abort.Internal) }
+        Ok(r.aux)
+    }
+
+    /// `block.is_terminated`.
+    pub fn is_terminated(self: &Self, blk: Val) Abort!bool {
+        Ok(self.b_rec(self.bidx(blk)?)?.terminated)
+    }
+
+    /// `builder.position_at_end(block)`.
+    pub fn position_at_end(self: &Self, b: &mut Builder, blk: Val) Abort!void {
+        let bi = self.bidx(blk)?
+        b.block = bi
+        b.after = self.b_rec(bi)?.last
+        Ok()
+    }
+
+    /// `builder.position_at_start(block)`.
+    pub fn position_at_start(self: &Self, b: &mut Builder, blk: Val) Abort!void {
+        b.block = self.bidx(blk)?
+        b.after = NONE
+        Ok()
+    }
+
+    /// `builder.block`.
+    pub fn current_block(self: &Self, b: &Builder) Abort!Val { Ok(self.b_rec(b.block)?.val) }
+
+    // ---- instructions ----
+
+    // Makes an instruction of type `ty` (void: no `%x =`) with body `head`
+    // and inserts it at the builder.
+    fn insert(
+        self: &mut Self,
+        b: &mut Builder,
+        ty: Ty,
+        kind: IK,
+        head: List(u8),
+        name: []u8,
+    ) Abort!Val {
+        // llvmlite's `Unreachable.descr` prints no metadata: no `!dbg`
+        // (codegen's `LocatedUnreachable` sets it, D-099).
+        let plain_unreachable = head.as_slice() == "unreachable"
+        let h = self.fin(head)?
+        let br = self.b_rec(b.block)?
+        let n0 = self.name(name)?
+        let n = self.register(br.func +% 1, n0, true)?
+        let reff = self.quoted(37, n)?
+        let i = self.insts.len().truncate(u32)
+        let v = self.new_val(V_INST, ty, reff, n, false, i)?
+        let is_void = self.kind(ty) == T_VOID
+        var next = NONE
+        if b.after == NONE { next = br.first } else { next = self.i_rec(b.after)?.next }
+        self.insts.push(InstRec {
+            val: v,
+            block: b.block,
+            kind: kind,
+            head: h,
+            void: is_void,
+            has_align: false,
+            align: 0,
+            call_attrs: 0,
+            md_head: NONE,
+            md_tail: NONE,
+            inc_head: NONE,
+            inc_tail: NONE,
+            next: next,
+        })?
+        if b.after == NONE {
+            self.b_mut(b.block)?.first = i
+        } else {
+            self.i_mut(b.after)?.next = i
+        }
+        if next == NONE { self.b_mut(b.block)?.last = i }
+        b.after = i
+        if b.dbg != NONE and not plain_unreachable { self.set_metadata(v, "dbg", b.dbg)? }
+        Ok(v)
+    }
+
+    fn inst_of(self: &Self, v: Val) Abort!u32 {
+        let r = self.val_rec(v)?
+        if r.kind != V_INST { return Err(Abort.Internal) }
+        Ok(r.aux)
+    }
+
+    /// `instr.set_metadata(slot, md)`.
+    pub fn set_metadata(self: &mut Self, v: Val, slot: []u8, md: Val) Abort!void {
+        let i = self.inst_of(v)?
+        let k = self.name(slot)?
+        let r = self.i_rec(i)?
+        let (h, t) = self.set_md(r.md_head, r.md_tail, k, md)?
+        let im = self.i_mut(i)?
+        im.md_head = h
+        im.md_tail = t
+        Ok()
+    }
+
+    /// `instr.align = n` (load, store, alloca).
+    pub fn set_inst_align(self: &mut Self, v: Val, n: u32) Abort!void {
+        let i = self.inst_of(v)?
+        let im = self.i_mut(i)?
+        im.has_align = true
+        im.align = n
+        Ok()
+    }
+
+    /// `call.attributes.add(name)`.
+    pub fn add_call_attr(self: &mut Self, v: Val, attr: []u8) Abort!void {
+        let bit = index_of(&CALL_ATTRS, attr)?
+        let i = self.inst_of(v)?
+        let im = self.i_mut(i)?
+        im.call_attrs |= 1u32.shl_wrapping(bit.truncate(u32))
+        Ok()
+    }
+
+    // `opname[ flags] T a, b`
+    fn binop_like(
+        self: &mut Self,
+        b: &mut Builder,
+        op: []u8,
+        flags: []u8,
+        ty: Ty,
+        ops: []Val,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(op)?
+        if flags.len > 0 {
+            s.push(32)?
+            s.extend_from_slice(flags)?
+        }
+        s.push(32)?
+        self.put_ty(&mut s, ty)?
+        s.push(32)?
+        var i: usize = 0
+        for o in ops {
+            if i > 0 { s.extend_from_slice(", ")? }
+            self.put_ref(&mut s, o)?
+            i +%= 1
+        }
+        self.insert(b, ty, I_PLAIN, s, name)
+    }
+
+    /// A binary instruction (`builder.add`, `sub`, `mul`, `udiv`, `sdiv`,
+    /// `urem`, `srem`, `and_`, `or_`, `xor`, `shl`, `lshr`, `ashr`, `fadd`,
+    /// ...): `op` is the LLVM opcode; `flags` space-separated (`nsw nuw`).
+    pub fn binop(
+        self: &mut Self,
+        b: &mut Builder,
+        op: []u8,
+        lhs: Val,
+        rhs: Val,
+        flags: []u8,
+        name: []u8,
+    ) Abort!Val {
+        let ty = self.type_of(lhs)
+        if not self.same_type(ty, self.type_of(rhs)) { return Err(Abort.Internal) }
+        let ops: [_]Val = [lhs, rhs]
+        self.binop_like(b, op, flags, ty, &ops, name)
+    }
+
+    /// `builder.fneg(v)`.
+    pub fn fneg(self: &mut Self, b: &mut Builder, v: Val, name: []u8) Abort!Val {
+        let ops: [_]Val = [v]
+        self.binop_like(b, "fneg", "", self.type_of(v), &ops, name)
+    }
+
+    /// `builder.not_(v)`: `xor v, -1`.
+    pub fn not_(self: &mut Self, b: &mut Builder, v: Val, name: []u8) Abort!Val {
+        let ty = self.type_of(v)
+        var m1 = NONE
+        if self.kind(ty) == T_VECTOR {
+            let e = self.element(ty)?
+            let c = self.const_int(e, -1)?
+            let n = self.count(ty)?
+            errdefer var xs = List(Val).init(self.alloc)
+            for _ in 0u64..n { xs.push(c)? }
+            let r = self.const_agg(ty, &xs)
+            xs.deinit()
+            m1 = r?
+        } else {
+            m1 = self.const_int(ty, -1)?
+        }
+        self.binop(b, "xor", v, m1, "", name)
+    }
+
+    /// `builder.neg(v)`: `sub 0, v`.
+    pub fn neg(self: &mut Self, b: &mut Builder, v: Val, name: []u8) Abort!Val {
+        let z = self.const_int(self.type_of(v), 0)?
+        self.binop(b, "sub", z, v, "", name)
+    }
+
+    fn cmp(
+        self: &mut Self,
+        b: &mut Builder,
+        opname: []u8,
+        op: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        let lt = self.type_of(lhs)
+        var rt = self.int(1)?
+        if self.kind(lt) == T_VECTOR { rt = self.vector(rt, self.count(lt)?)? }
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(opname)?
+        s.push(32)?
+        s.extend_from_slice(op)?
+        s.push(32)?
+        self.put_ty(&mut s, lt)?
+        s.push(32)?
+        self.put_ref(&mut s, lhs)?
+        s.extend_from_slice(", ")?
+        self.put_ref(&mut s, rhs)?
+        s.push(32)?
+        self.insert(b, rt, I_PLAIN, s, name)
+    }
+
+    /// `builder.icmp_signed(cmpop, a, b)` (`cmpop` as Python's: `==`, `<`, ...).
+    pub fn icmp_signed(
+        self: &mut Self,
+        b: &mut Builder,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        self.icmp(b, 115, cmpop, lhs, rhs, name)
+    }
+
+    /// `builder.icmp_unsigned(cmpop, a, b)`.
+    pub fn icmp_unsigned(
+        self: &mut Self,
+        b: &mut Builder,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        self.icmp(b, 117, cmpop, lhs, rhs, name)
+    }
+
+    fn icmp(
+        self: &mut Self,
+        b: &mut Builder,
+        prefix: u8,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        let (c0, c1) = cmp_map(cmpop)?
+        if cmpop == "==" or cmpop == "!=" {
+            let op2: [_]u8 = [c0, c1]
+            return self.cmp(b, "icmp", &op2, lhs, rhs, name)
+        }
+        let op: [_]u8 = [prefix, c0, c1]
+        self.cmp(b, "icmp", &op, lhs, rhs, name)
+    }
+
+    /// `builder.fcmp_ordered(cmpop, a, b)`.
+    pub fn fcmp_ordered(
+        self: &mut Self,
+        b: &mut Builder,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        self.fcmp(b, 111, cmpop, lhs, rhs, name)
+    }
+
+    /// `builder.fcmp_unordered(cmpop, a, b)`.
+    pub fn fcmp_unordered(
+        self: &mut Self,
+        b: &mut Builder,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        self.fcmp(b, 117, cmpop, lhs, rhs, name)
+    }
+
+    fn fcmp(
+        self: &mut Self,
+        b: &mut Builder,
+        prefix: u8,
+        cmpop: []u8,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        match cmp_map(cmpop) {
+            Some((c0, c1)) => {
+                let op: [_]u8 = [prefix, c0, c1]
+                self.cmp(b, "fcmp", &op, lhs, rhs, name)
+            },
+            None => self.cmp(b, "fcmp", cmpop, lhs, rhs, name),
+        }
+    }
+
+    /// `builder.select(cond, a, b)`.
+    pub fn select(
+        self: &mut Self,
+        b: &mut Builder,
+        cond: Val,
+        lhs: Val,
+        rhs: Val,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("select  ")?
+        self.put_typed(&mut s, cond)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, lhs)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, rhs)?
+        s.push(32)?
+        self.insert(b, self.type_of(lhs), I_PLAIN, s, name)
+    }
+
+    /// A cast (`builder.zext`, `sext`, `trunc`, `bitcast`, `ptrtoint`,
+    /// `inttoptr`, `fpext`, `fptrunc`, `sitofp`, `uitofp`, `fptosi`,
+    /// `fptoui`): the value itself when the types are equal.
+    pub fn cast(self: &mut Self, b: &mut Builder, op: []u8, v: Val, ty: Ty, name: []u8) Abort!Val {
+        if self.same_type(self.type_of(v), ty) { return Ok(v) }
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(op)?
+        s.push(32)?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(" to ")?
+        self.put_ty(&mut s, ty)?
+        s.push(32)?
+        self.insert(b, ty, I_PLAIN, s, name)
+    }
+
+    /// `builder.alloca(ty, size=None, name)`.
+    pub fn alloca(self: &mut Self, b: &mut Builder, ty: Ty, size: ?Val, name: []u8) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("alloca ")?
+        self.put_ty(&mut s, ty)?
+        if size is Some(n) {
+            s.extend_from_slice(", ")?
+            self.put_typed(&mut s, n)?
+        }
+        let p = self.ptr_to(ty)?
+        self.insert(b, p, I_PLAIN, s, name)
+    }
+
+    /// `builder.load(ptr, name, align, typ)`.
+    pub fn load(
+        self: &mut Self,
+        b: &mut Builder,
+        ty: Ty,
+        p: Val,
+        align: ?u32,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("load ")?
+        self.put_ty(&mut s, ty)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        let v = self.insert(b, ty, I_PLAIN, s, name)?
+        if align is Some(a) {
+            self.set_inst_align(v, a)?
+        }
+        Ok(v)
+    }
+
+    /// `builder.store(value, ptr, align)`.
+    pub fn store(self: &mut Self, b: &mut Builder, v: Val, p: Val, align: ?u32) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("store ")?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        let vt = self.void_ty()?
+        let st = self.insert(b, vt, I_PLAIN, s, "")?
+        if align is Some(a) {
+            self.set_inst_align(st, a)?
+        }
+        Ok(st)
+    }
+
+    /// `builder.load_atomic(ptr, ordering, align, typ=ty)`.
+    pub fn load_atomic(
+        self: &mut Self,
+        b: &mut Builder,
+        ty: Ty,
+        p: Val,
+        ordering: []u8,
+        align: u32,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("load atomic ")?
+        self.put_ty(&mut s, ty)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        s.push(32)?
+        s.extend_from_slice(ordering)?
+        s.extend_from_slice(", align ")?
+        push_u64(&mut s, align as u64)?
+        self.insert(b, ty, I_PLAIN, s, name)
+    }
+
+    /// `builder.store_atomic(value, ptr, ordering, align)`.
+    pub fn store_atomic(
+        self: &mut Self,
+        b: &mut Builder,
+        v: Val,
+        p: Val,
+        ordering: []u8,
+        align: u32,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("store atomic ")?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        s.push(32)?
+        s.extend_from_slice(ordering)?
+        s.extend_from_slice(", align ")?
+        push_u64(&mut s, align as u64)?
+        let vt = self.void_ty()?
+        self.insert(b, vt, I_PLAIN, s, "")
+    }
+
+    /// `builder.atomic_rmw(op, ptr, val, ordering)`.
+    pub fn atomic_rmw(
+        self: &mut Self,
+        b: &mut Builder,
+        op: []u8,
+        p: Val,
+        v: Val,
+        ordering: []u8,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("atomicrmw ")?
+        s.extend_from_slice(op)?
+        s.push(32)?
+        self.put_typed(&mut s, p)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, v)?
+        s.push(32)?
+        s.extend_from_slice(ordering)?
+        s.push(32)?
+        self.insert(b, self.type_of(v), I_PLAIN, s, name)
+    }
+
+    /// `builder.cmpxchg(ptr, cmp, val, ordering, failordering)`.
+    pub fn cmpxchg(
+        self: &mut Self,
+        b: &mut Builder,
+        p: Val,
+        c: Val,
+        v: Val,
+        ordering: []u8,
+        fail: []u8,
+        name: []u8,
+    ) Abort!Val {
+        let vt = self.type_of(v)
+        let i1 = self.int(1)?
+        let pair: [_]Ty = [vt, i1]
+        let rt = self.struct_ty(&pair, false)?
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("cmpxchg ")?
+        self.put_typed(&mut s, p)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, c)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, v)?
+        s.push(32)?
+        s.extend_from_slice(ordering)?
+        s.push(32)?
+        s.extend_from_slice(fail)?
+        s.push(32)?
+        self.insert(b, rt, I_PLAIN, s, name)
+    }
+
+    /// `builder.fence(ordering)`.
+    pub fn fence(self: &mut Self, b: &mut Builder, ordering: []u8) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("fence ")?
+        s.extend_from_slice(ordering)?
+        let vt = self.void_ty()?
+        self.insert(b, vt, I_PLAIN, s, "")
+    }
+
+    /// `builder.gep(ptr, indices, inbounds, source_etype=ety)`.
+    pub fn gep(
+        self: &mut Self,
+        b: &mut Builder,
+        ety: Ty,
+        p: Val,
+        idx: []Val,
+        inbounds: bool,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(if inbounds { "getelementptr inbounds " } else { "getelementptr " })?
+        self.put_ty(&mut s, ety)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        s.extend_from_slice(", ")?
+        var i: usize = 0
+        for x in idx {
+            if i > 0 { s.extend_from_slice(", ")? }
+            self.put_typed(&mut s, x)?
+            i +%= 1
+        }
+        s.push(32)?
+        self.insert(b, self.type_of(p), I_PLAIN, s, name)
+    }
+
+    /// `builder.gep(ptr, indices, inbounds)` on a typed pointer (no
+    /// `source_etype`): the source type is the pointee and the result the
+    /// typed pointer to the indexed element (`GEPInstr.__init__`).
+    pub fn gep_typed(
+        self: &mut Self,
+        b: &mut Builder,
+        p: Val,
+        idx: []Val,
+        inbounds: bool,
+        name: []u8,
+    ) Abort!Val {
+        let pt = self.type_of(p)
+        let ety = self.pointee(pt)
+        if ety == NONE { return Err(Abort.Internal) }
+        var typ = pt
+        var last = NONE
+        for x in idx {
+            last = typ
+            let r = self.ty_rec(typ)?
+            typ = match r.kind {
+                T_PTR => r.a,
+                T_ARRAY => r.a,
+                T_VECTOR => r.a,
+                T_STRUCT => self.elem_at(typ, self.const_u32(x)?)?,
+                T_IDENT => self.elem_at(typ, self.const_u32(x)?)?,
+                _ => return Err(Abort.Internal),
+            }
+            if typ == NONE { return Err(Abort.Internal) }
+        }
+        let rt = if self.kind(typ) != T_PTR and last != NONE and self.kind(last) == T_PTR {
+            last
+        } else {
+            self.ptr_to(typ)?
+        }
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice(if inbounds { "getelementptr inbounds " } else { "getelementptr " })?
+        self.put_ty(&mut s, ety)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, p)?
+        s.extend_from_slice(", ")?
+        var i: usize = 0
+        for x in idx {
+            if i > 0 { s.extend_from_slice(", ")? }
+            self.put_typed(&mut s, x)?
+            i +%= 1
+        }
+        s.push(32)?
+        self.insert(b, rt, I_PLAIN, s, name)
+    }
+
+    // The value of an integer constant (its decimal spelling).
+    fn const_u32(self: &Self, v: Val) Abort!u32 {
+        let t = self.text(self.val_rec(v)?.reff)
+        var n: u32 = 0
+        for ch in t {
+            if ch < 48 or ch > 57 { return Err(Abort.Internal) }
+            n = n *% 10 +% (ch -% 48) as u32
+        }
+        Ok(n)
+    }
+
+    fn agg_path(self: &Self, s: &mut List(u8), agg: Ty, idx: []u32) Abort!Ty {
+        var t = agg
+        var i: usize = 0
+        for k in idx {
+            if i > 0 { s.extend_from_slice(", ")? }
+            push_u64(s, k as u64)?
+            let r = self.ty_rec(t)?
+            t = if r.kind == T_ARRAY or r.kind == T_VECTOR { r.a } else { self.elem_at(t, k)? }
+            i +%= 1
+        }
+        Ok(t)
+    }
+
+    /// `builder.extract_value(agg, idx)`.
+    pub fn extract_value(
+        self: &mut Self,
+        b: &mut Builder,
+        agg: Val,
+        idx: []u32,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("extractvalue ")?
+        self.put_typed(&mut s, agg)?
+        s.extend_from_slice(", ")?
+        let t = self.agg_path(&mut s, self.type_of(agg), idx)?
+        s.push(32)?
+        self.insert(b, t, I_PLAIN, s, name)
+    }
+
+    /// `builder.insert_value(agg, value, idx)`.
+    pub fn insert_value(
+        self: &mut Self,
+        b: &mut Builder,
+        agg: Val,
+        v: Val,
+        idx: []u32,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("insertvalue ")?
+        self.put_typed(&mut s, agg)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(", ")?
+        let _ = self.agg_path(&mut s, self.type_of(agg), idx)?
+        s.push(32)?
+        self.insert(b, self.type_of(agg), I_PLAIN, s, name)
+    }
+
+    /// `builder.extract_element(vec, idx)`.
+    pub fn extract_element(
+        self: &mut Self,
+        b: &mut Builder,
+        vec: Val,
+        idx: Val,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("extractelement ")?
+        self.put_typed(&mut s, vec)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, idx)?
+        let et = self.element(self.type_of(vec))?
+        self.insert(b, et, I_PLAIN, s, name)
+    }
+
+    /// `builder.insert_element(vec, value, idx)`.
+    pub fn insert_element(
+        self: &mut Self,
+        b: &mut Builder,
+        vec: Val,
+        v: Val,
+        idx: Val,
+        name: []u8,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("insertelement ")?
+        self.put_typed(&mut s, vec)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, v)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, idx)?
+        self.insert(b, self.type_of(vec), I_PLAIN, s, name)
+    }
+
+    /// `builder.shuffle_vector(a, b, mask)`.
+    pub fn shuffle_vector(
+        self: &mut Self,
+        b: &mut Builder,
+        v1: Val,
+        v2: Val,
+        mask: Val,
+        name: []u8,
+    ) Abort!Val {
+        let et = self.element(self.type_of(v1))?
+        let rt = self.vector(et, self.count(self.type_of(mask))?)?
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("shufflevector ")?
+        self.put_typed(&mut s, v1)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, v2)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, mask)?
+        s.push(32)?
+        self.insert(b, rt, I_PLAIN, s, name)
+    }
+
+    /// `builder.phi(ty)`; incomings come with `add_incoming`.
+    pub fn phi(self: &mut Self, b: &mut Builder, ty: Ty, name: []u8) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("phi  ")?
+        self.put_ty(&mut s, ty)?
+        s.push(32)?
+        self.insert(b, ty, I_PHI, s, name)
+    }
+
+    /// `phi.add_incoming(value, block)`.
+    pub fn add_incoming(self: &mut Self, phi: Val, v: Val, blk: Val) Abort!void {
+        let i = self.inst_of(phi)?
+        let r = self.i_rec(i)?
+        let (h, t) = self.append(r.inc_head, r.inc_tail, v, blk)?
+        let im = self.i_mut(i)?
+        im.inc_head = h
+        im.inc_tail = t
+        Ok()
+    }
+
+    /// `builder.call(fn, args)` for a callee of function type `fty` (a
+    /// function, a loaded function pointer, an inline asm); `arg_raw`
+    /// gives raw attributes per argument (`CArgAttributes`; an empty slice
+    /// for none).
+    pub fn call(
+        self: &mut Self,
+        b: &mut Builder,
+        fty: Ty,
+        callee: Val,
+        args: []Val,
+        arg_raw: [][]u8,
+        name: []u8,
+    ) Abort!Val {
+        let fr = self.ty_rec(fty)?
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("call ")?
+        let cr = self.val_rec(callee)?
+        if cr.kind == V_FUNC {
+            let cc = self.g_rec(cr.aux)?.cconv
+            if cc != self.empty {
+                s.extend_from_slice(self.text(cc))?
+                s.push(32)?
+            }
+        }
+        self.put_ty(&mut s, if fr.var_arg { fty } else { fr.a })?
+        s.push(32)?
+        self.put_ref(&mut s, callee)?
+        s.push(40)?
+        var i: usize = 0
+        for a in args {
+            if i > 0 { s.extend_from_slice(", ")? }
+            // A value passed for a `metadata` parameter (`llvm.dbg.declare`'s
+            // address) is spelled `metadata ptr %x`, as llvmlite writes it.
+            if i < (fr.len as usize) {
+                let pt = *self.tyl.get((fr.first as usize) +% i)?
+                if self.ty_rec(pt)?.kind == T_META and
+                    self.ty_rec(self.type_of(a))?.kind != T_META {
+                    s.extend_from_slice("metadata ")?
+                }
+            }
+            self.put_ty(&mut s, self.type_of(a))?
+            s.push(32)?
+            if arg_raw.get(i) is Some(r) and r.len > 0 {
+                s.extend_from_slice(*r)?
+                s.push(32)?
+            }
+            self.put_ref(&mut s, a)?
+            i +%= 1
+        }
+        s.push(41)?
+        self.insert(b, fr.a, I_CALL, s, name)
+    }
+
+    /// `ir.InlineAsm(fty, asm, constraint, side_effect)` as a callee.
+    pub fn inline_asm(
+        self: &mut Self,
+        fty: Ty,
+        asm: []u8,
+        constraint: []u8,
+        side_effect: bool,
+    ) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("asm ")?
+        if side_effect { s.extend_from_slice("sideeffect")? }
+        s.extend_from_slice(" \"")?
+        s.extend_from_slice(asm)?
+        s.extend_from_slice("\", \"")?
+        s.extend_from_slice(constraint)?
+        s.push(34)?
+        let r = self.fin(s)?
+        let rt = self.ret_of(fty)?
+        self.new_val(V_ASM, rt, r, NONE, false, fty)
+    }
+
+    fn terminate(self: &mut Self, b: &mut Builder, s: List(u8)) Abort!Val {
+        let br = self.b_rec(b.block)
+        match br {
+            Ok(r) => if r.terminated {
+                s.deinit()
+                return Err(Abort.Internal)
+            },
+            Err(e) => {
+                s.deinit()
+                return Err(e)
+            },
+        }
+        let vt = self.void_ty()
+        let v = match vt {
+            Ok(t) => self.insert(b, t, I_PLAIN, s, "")?,
+            Err(e) => {
+                s.deinit()
+                return Err(e)
+            },
+        }
+        self.b_mut(b.block)?.terminated = true
+        Ok(v)
+    }
+
+    /// `builder.branch(target)`.
+    pub fn branch(self: &mut Self, b: &mut Builder, target: Val) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("br ")?
+        self.put_typed(&mut s, target)?
+        self.terminate(b, s)
+    }
+
+    /// `builder.cbranch(cond, then, else)`.
+    pub fn cbranch(self: &mut Self, b: &mut Builder, cond: Val, t: Val, f: Val) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("br ")?
+        self.put_typed(&mut s, cond)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, t)?
+        s.extend_from_slice(", ")?
+        self.put_typed(&mut s, f)?
+        self.terminate(b, s)
+    }
+
+    /// `builder.ret(v)`.
+    pub fn ret(self: &mut Self, b: &mut Builder, v: Val) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("ret ")?
+        self.put_typed(&mut s, v)?
+        self.terminate(b, s)
+    }
+
+    /// `builder.ret_void()`.
+    pub fn ret_void(self: &mut Self, b: &mut Builder) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("ret void")?
+        self.terminate(b, s)
+    }
+
+    /// `builder.unreachable()` (with `!dbg` set afterwards for codegen's
+    /// `LocatedUnreachable`, D-099).
+    pub fn unreachable(self: &mut Self, b: &mut Builder) Abort!Val {
+        errdefer var s = List(u8).init(self.alloc)
+        s.extend_from_slice("unreachable")?
+        self.terminate(b, s)
+    }
+
+    /// codegen's `LocatedUnreachable`: an `unreachable` that keeps the
+    /// builder's `!dbg` location (D-099).
+    pub fn located_unreachable(self: &mut Self, b: &mut Builder) Abort!Val {
+        let v = self.unreachable(b)?
+        if b.dbg != NONE { self.set_metadata(v, "dbg", b.dbg)? }
+        Ok(v)
+    }
+
+    // ---- workers (decision sp-codegen-2) ----
+
+    /// A copy of the module, from the same allocator: a worker's starting point (`begin_worker`).
+    pub fn clone(self: &Self) Abort!Module {
+        errdefer var m = Module.init(self.alloc, "")?
+        mem.replace(&mut m.names, self.names.clone()?).deinit()
+        mem.replace(&mut m.tys, self.tys.clone()?).deinit()
+        mem.replace(&mut m.tyl, self.tyl.clone()?).deinit()
+        mem.replace(&mut m.ty_by_text, copy_map(u32, u32, self.alloc, &self.ty_by_text)?).deinit()
+        mem.replace(&mut m.idents, self.idents.clone()?).deinit()
+        mem
+            .replace(&mut m.ident_by_name, copy_map(u32, u32, self.alloc, &self.ident_by_name)?)
+            .deinit()
+        mem.replace(&mut m.vals, self.vals.clone()?).deinit()
+        mem.replace(&mut m.insts, self.insts.clone()?).deinit()
+        mem.replace(&mut m.blocks, self.blocks.clone()?).deinit()
+        mem.replace(&mut m.cells, self.cells.clone()?).deinit()
+        mem.replace(&mut m.globals, self.globals.clone()?).deinit()
+        mem
+            .replace(&mut m.global_by_name, copy_map(u32, u32, self.alloc, &self.global_by_name)?)
+            .deinit()
+        mem.replace(&mut m.used, copy_map((u32, u32), bool, self.alloc, &self.used)?).deinit()
+        mem.replace(&mut m.bases, copy_map(u64, u32, self.alloc, &self.bases)?).deinit()
+        mem.replace(&mut m.mds, self.mds.clone()?).deinit()
+        mem.replace(&mut m.md_cache, copy_map(u32, Val, self.alloc, &self.md_cache)?).deinit()
+        mem.replace(&mut m.named_md, self.named_md.clone()?).deinit()
+        mem.replace(&mut m.blobs, self.blobs.clone()?).deinit()
+        m.triple = self.triple
+        m.layout = self.layout
+        m.module_name = self.module_name
+        m.empty = self.empty
+        Ok(m)
+    }
+
+    /// Worker mode: each global and metadata node made from now on is referred to by a
+    /// placeholder (`PLACEHOLDER`), and its uses are logged (`touch`), so that the main thread can
+    /// make its own and rewrite the references (`rewrite`).
+    pub fn begin_worker(self: &mut Self) void {
+        self.w_vals = self.vals.len().truncate(u32)
+        self.w_globals = self.globals.len().truncate(u32)
+    }
+
+    /// The worker makes `f`'s body now: changing another global of the copy fails it (`failed`).
+    pub fn begin_owner(self: &mut Self, f: Val) Abort!void {
+        self.w_owner = self.gidx(f)?
+        self.w_failed = false
+        Ok()
+    }
+
+    /// Whether the function begun last (`begin_owner`) changed a global of the copy but its own,
+    /// or made an identified type.
+    pub fn failed(self: &Self) bool { self.w_failed }
+
+    /// The globals and metadata nodes made by the worker, in order of use (`touch`), repeats
+    /// included.
+    pub fn touches(self: &Self) []Val { self.touched.as_slice() }
+
+    /// Logs a use of `v` when it is a global or metadata node the worker made.
+    pub fn touch(self: &mut Self, v: Val) Abort!void {
+        if self.w_vals == NONE or v < self.w_vals { return Ok() }
+        let k = self.val_kind(v)
+        if k == V_GLOBAL or k == V_FUNC or k == V_MD { self.touched.push(v)? }
+        Ok()
+    }
+
+    /// Whether `v` is a value of the copy the worker started from.
+    pub fn is_shared(self: &Self, v: Val) bool { self.w_vals == NONE or v < self.w_vals }
+
+    // A change of global `gi` while the worker makes another function's body.
+    fn guard(self: &mut Self, gi: u32) void {
+        if self.w_vals != NONE and gi < self.w_globals and gi != self.w_owner {
+            self.w_failed = true
+        }
+    }
+
+    // A placeholder for the value about to be made.
+    fn placeholder(self: &mut Self) Abort!u32 {
+        errdefer var s = List(u8).init(self.alloc)
+        s.push(PLACEHOLDER)?
+        push_u64(&mut s, self.vals.len() as u64)?
+        s.push(PLACEHOLDER)?
+        self.fin(s)
+    }
+
+    /// The text of global `v` as `write` gives it (placeholders included).
+    pub fn render(self: &Self, v: Val, out: &mut List(u8)) Abort!void {
+        self.write_global(out, self.g_rec(self.gidx(v)?)?)
+    }
+
+    /// `text` is the whole text of global `v` (`render`), written in place of its records.
+    pub fn set_blob(self: &mut Self, v: Val, text: []u8) Abort!void {
+        let gi = self.gidx(v)?
+        let at = self.blobs.len()
+        if at +% text.len >= (NONE as usize) { return Err(Abort.OutOfMemory) }
+        self.blobs.extend_from_slice(text)?
+        let gm = self.g_mut(gi)?
+        gm.blob_at = at.truncate(u32)
+        gm.blob_len = text.len.truncate(u32)
+        Ok()
+    }
+
+    /// Type `t` of worker module `w`, made in this module.  An identified type must exist here.
+    @recursive(max_depth = 64)
+    pub fn import_ty(self: &mut Self, w: &Module, t: Ty) Abort!Ty {
+        let r = w.ty_rec(t)?
+        if self.names.find(w.text(r.text)) is Some(n) and self.ty_by_text.get(&n.id) is Some(mine) {
+            return Ok(*mine)
+        }
+        let elems = w.tyl.as_slice().slice(r.first as usize, (r.first +% r.len) as usize)
+            ?? return Err(Abort.Internal)
+        match r.kind {
+            T_INT => self.int(r.a),
+            T_FLOAT => self.float(),
+            T_DOUBLE => self.double(),
+            T_PTR => self.ptr(),
+            T_VOID => self.void_ty(),
+            T_LABEL => self.label(),
+            T_META => self.metadata(),
+            T_ARRAY => {
+                let e = self.import_ty(w, r.a)?
+                self.array(e, r.n)
+            },
+            T_VECTOR => {
+                let e = self.import_ty(w, r.a)?
+                self.vector(e, r.n)
+            },
+            T_STRUCT => {
+                defer var mine = List(Ty).init(self.alloc)
+                for e in elems { mine.push(self.import_ty(w, e)?)? }
+                self.struct_ty(mine.as_slice(), r.packed)
+            },
+            T_FUNC => {
+                let ret = self.import_ty(w, r.a)?
+                defer var mine = List(Ty).init(self.alloc)
+                for e in elems { mine.push(self.import_ty(w, e)?)? }
+                self.func(ret, mine.as_slice(), r.var_arg)
+            },
+            _ => Err(Abort.Internal),
+        }
+    }
+
+    /// Global `wv` of worker module `w` declared in this module under its name, and true; the
+    /// global of that name and false when there is one.  A new one's text is the caller's
+    /// (`set_blob`).
+    pub fn import_global(self: &mut Self, w: &Module, wv: Val) Abort!(Val, bool) {
+        let r = w.val_rec(wv)?
+        let name = w.text(r.name)
+        if self.get_global(name)? is Some(v) { return Ok((v, false)) }
+        let g = w.g_rec(r.aux)?
+        let ty = self.import_ty(w, g.value_ty)?
+        let v = if g.is_fn { self.function(ty, name)? } else { self.global_var(ty, name)? }
+        Ok((v, true))
+    }
+
+    /// The number of values (the next value's id).
+    pub fn val_count(self: &Self) u32 { self.vals.len().truncate(u32) }
+
+    /// Whether metadata node `v` has no operands (`add_metadata(&[])`).
+    pub fn is_empty_md(self: &Self, v: Val) bool {
+        match self.vals.get(v as usize) {
+            Some(r) => r.kind == V_MD and self.text(r.aux) == "!{  }",
+            None => false,
+        }
+    }
+
+    /// `text` with each placeholder replaced by the reference of the value `map` gives for it;
+    /// false when `map` has none.
+    pub fn rewrite(self: &Self, text: []u8, map: &Map(Val, Val), out: &mut List(u8)) Abort!bool {
+        var rest = text
+        while mem.index_of(u8, rest, PLACEHOLDER) is Some(open) {
+            out.extend_from_slice(rest.slice(0, open) ?? "")?
+            let after = rest.slice(open +% 1, rest.len) ?? ""
+            let close = mem.index_of(u8, after, PLACEHOLDER) ?? return Ok(false)
+            var id: u32 = 0
+            for c in after.slice(0, close) ?? "" { id = id *% 10 +% ((c -% 48) as u32) }
+            let mine = *(map.get(&id) ?? return Ok(false))
+            self.put_ref(out, mine)?
+            rest = after.slice(close +% 1, after.len) ?? ""
+        }
+        out.extend_from_slice(rest)?
+        Ok(true)
+    }
+
+    // ---- printing ----
+
+    fn put_md_list(self: &Self, s: &mut List(u8), head: u32, leading: bool) Abort!void {
+        var c = head
+        var first = true
+        while c != NONE {
+            let cr = self.cell(c)?
+            if leading or not first { s.extend_from_slice(", ")? }
+            s.push(33)?
+            s.extend_from_slice(self.text(cr.a))?
+            s.push(32)?
+            self.put_ref(s, cr.b)?
+            first = false
+            c = cr.next
+        }
+        Ok()
+    }
+
+    fn write_inst(self: &Self, s: &mut List(u8), i: u32) Abort!void {
+        let r = self.i_rec(i)?
+        let start = s.len()
+        if not r.void {
+            self.put_ref(s, r.val)?
+            s.extend_from_slice(" = ")?
+        }
+        s.extend_from_slice(self.text(r.head))?
+        if r.kind == I_CALL and r.call_attrs != 0 {
+            for k in 0..7 {
+                if (r.call_attrs >> (k as u32)) & 1 == 1 {
+                    s.push(32)?
+                    s.extend_from_slice(CALL_ATTRS[k])?
+                }
+            }
+        }
+        if r.kind == I_PHI {
+            var c = r.inc_head
+            var first = true
+            while c != NONE {
+                let cr = self.cell(c)?
+                if not first { s.extend_from_slice(", ")? }
+                s.push(91)?
+                self.put_ref(s, cr.a)?
+                s.extend_from_slice(", ")?
+                self.put_ref(s, cr.b)?
+                s.push(93)?
+                first = false
+                c = cr.next
+            }
+            s.push(32)?
+        }
+        if r.has_align {
+            s.extend_from_slice(", align ")?
+            push_u64(s, r.align as u64)?
+        }
+        self.put_md_list(s, r.md_head, true)?
+        // `str(instr)` is rstripped.
+        while s.len() > start {
+            let last = *(s.last() ?? break)
+            if last == 32 or last == 10 { let _ = s.pop() } else { break }
+        }
+        Ok()
+    }
+
+    fn write_global(self: &Self, s: &mut List(u8), g: GlobalRec) Abort!void {
+        if g.blob_at != NONE {
+            let at = g.blob_at as usize
+            let text = self.blobs.as_slice().slice(at, at +% (g.blob_len as usize))
+                ?? return Err(Abort.Internal)
+            return Ok(s.extend_from_slice(text)?)
+        }
+        if g.is_fn { return self.write_function(s, g) }
+        // `str(gv)`: "@x = " + descr, rstripped (descr ends "\n").
+        self.put_ref(s, g.val)?
+        s.extend_from_slice(" = ")?
+        var linkage = self.text(g.linkage)
+        if linkage.len == 0 and g.init == NONE { linkage = "external" }
+        if linkage.len > 0 {
+            s.extend_from_slice(linkage)?
+            s.push(32)?
+        }
+        if g.storage != self.empty {
+            s.extend_from_slice(self.text(g.storage))?
+            s.push(32)?
+        }
+        if g.unnamed { s.extend_from_slice("unnamed_addr ")? }
+        s.extend_from_slice(if g.constant { "constant " } else { "global " })?
+        self.put_ty(s, g.value_ty)?
+        if g.init != NONE {
+            s.push(32)?
+            self.put_ref(s, g.init)?
+        } else if linkage != "external" and linkage != "extern_weak" {
+            s.extend_from_slice(" undef")?
+        }
+        if g.section != self.empty {
+            s.extend_from_slice(", section \"")?
+            s.extend_from_slice(self.text(g.section))?
+            s.push(34)?
+        }
+        if g.has_align {
+            s.extend_from_slice(", align ")?
+            push_u64(s, g.align as u64)?
+        }
+        self.put_md_list(s, g.md_head, true)?
+        s.push(10)
+    }
+
+    fn write_function(self: &Self, s: &mut List(u8), g: GlobalRec) Abort!void {
+        let fr = self.ty_rec(g.value_ty)?
+        // prefix: state, linkage, cconv, ret (each when non-empty)
+        s.extend_from_slice(if g.first_block != NONE { "define" } else { "declare" })?
+        if g.linkage != self.empty {
+            s.push(32)?
+            s.extend_from_slice(self.text(g.linkage))?
+        }
+        if g.cconv != self.empty {
+            s.push(32)?
+            s.extend_from_slice(self.text(g.cconv))?
+        }
+        s.push(32)?
+        // str(return_value): "attrs T" or "T"
+        if g.ret_attrs.mask != 0 {
+            var first = true
+            for k in 0..20 {
+                if (g.ret_attrs.mask >> (k as u32)) & 1 == 1 {
+                    if not first { s.push(32)? }
+                    s.extend_from_slice(ARG_ATTRS[k])?
+                    first = false
+                }
+            }
+            s.push(32)?
+        }
+        self.put_ty(s, fr.a)?
+        s.push(32)?
+        self.put_ref(s, g.val)?
+        s.push(40)?
+        for i in 0..g.nargs {
+            if i > 0 { s.extend_from_slice(", ")? }
+            let a = g.first_arg +% i
+            self.put_ty(s, self.type_of(a))?
+            s.push(32)?
+            let gi = self.val_rec(g.val)?.aux
+            if self.put_arg_attrs(s, gi, i)? { s.push(32)? }
+            self.put_ref(s, a)?
+        }
+        if fr.var_arg { s.extend_from_slice(if g.nargs > 0 { ", ..." } else { "..." })? }
+        s.push(41)?
+        if g.attrs != 0 {
+            for k in 0..32 {
+                if (g.attrs >> (k as u64)) & 1 == 1 {
+                    s.push(32)?
+                    s.extend_from_slice(FN_ATTRS[k])?
+                }
+            }
+            var c = g.raw_head
+            while c != NONE {
+                let cr = self.cell(c)?
+                s.push(32)?
+                s.extend_from_slice(self.text(cr.a))?
+                c = cr.next
+            }
+        }
+        if g.section != self.empty {
+            s.extend_from_slice(" section \"")?
+            s.extend_from_slice(self.text(g.section))?
+            s.push(34)?
+        }
+        if g.md_head != NONE {
+            s.push(32)?
+            self.put_md_list(s, g.md_head, false)?
+        }
+        s.push(10)?
+        if g.first_block == NONE { return Ok() }
+        s.extend_from_slice("{\n")?
+        var bi = g.first_block
+        while bi != NONE {
+            let br = self.b_rec(bi)?
+            self.write_label(s, self.val_rec(br.val)?.name)?
+            s.extend_from_slice(":\n")?
+            var ii = br.first
+            while ii != NONE {
+                s.extend_from_slice("  ")?
+                self.write_inst(s, ii)?
+                s.push(10)?
+                ii = self.i_rec(ii)?.next
+            }
+            bi = br.next
+        }
+        Ok(s.extend_from_slice("}\n")?)
+    }
+
+    // `Block._format_name`: bare when `[-a-zA-Z$._][-a-zA-Z$._0-9]*`.
+    fn write_label(self: &Self, s: &mut List(u8), n: u32) Abort!void {
+        let t = self.text(n)
+        var simple = t.len > 0
+        var k: usize = 0
+        for c in t {
+            let ch = c
+            let ok = (ch >= 97 and ch <= 122) or
+                (ch >= 65 and ch <= 90) or
+                ch == 45 or
+                ch == 36 or
+                ch == 46 or
+                ch == 95 or
+                (k > 0 and ch >= 48 and ch <= 57)
+            if not ok { simple = false }
+            k +%= 1
+        }
+        if simple { return Ok(s.extend_from_slice(t)?) }
+        s.push(34)?
+        escape_name(s, t)?
+        s.push(34)
+    }
+
+    /// `str(module)`.
+    pub fn write(self: &Self, s: &mut List(u8)) Abort!void {
+        self.write_head(s)?
+        for g in self.globals.as_slice() {
+            s.push(10)?
+            self.write_global(s, g)?
+        }
+        self.write_tail(s)
+    }
+
+    /// `write`, with the text going to `sp.file` whenever `s` holds `SPILL_AT` bytes, and at the end:
+    /// the module's text is never whole in memory (`--emit-llvm-raw` with `--stop-after=irbuild`,
+    /// D-1964).  `s` is left empty; a write error stops the spilling and is `sp.err`.
+    pub fn write_spilling(self: &Self, s: &mut List(u8), sp: &mut Spill) Abort!void {
+        self.write_head(s)?
+        for g in self.globals.as_slice() {
+            s.push(10)?
+            self.write_global(s, g)?
+            if s.len() >= SPILL_AT and not sp.spill(s) { return Ok() }
+        }
+        self.write_tail(s)?
+        let _ = sp.spill(s)
+        Ok()
+    }
+
+    // The header and the identified structs' bodies.
+    fn write_head(self: &Self, s: &mut List(u8)) Abort!void {
+        s.extend_from_slice("; ModuleID = \"")?
+        s.extend_from_slice(self.text(self.module_name))?
+        s.extend_from_slice("\"\ntarget triple = \"")?
+        s.extend_from_slice(self.text(self.triple))?
+        s.extend_from_slice("\"\ntarget datalayout = \"")?
+        s.extend_from_slice(self.text(self.layout))?
+        s.extend_from_slice("\"\n")?
+        // Lines joined by "\n": header's '' then the body lines.
+        for t in self.idents.as_slice() {
+            s.push(10)?
+            let r = self.ty_rec(t)?
+            s.extend_from_slice(self.text(r.text))?
+            if r.opaque {
+                s.extend_from_slice(" = type opaque")?
+            } else {
+                s.extend_from_slice(" = type ")?
+                let elems = self.tyl.as_slice().slice(r.first as usize, (r.first +% r.len) as usize)
+                    ?? return Err(Abort.Internal)
+                self.struct_repr(s, elems, r.packed)?
+            }
+        }
+        Ok()
+    }
+
+    // The named and the numbered metadata.
+    fn write_tail(self: &Self, s: &mut List(u8)) Abort!void {
+        for nm in self.named_md.as_slice() {
+            s.extend_from_slice("\n!")?
+            s.extend_from_slice(self.text(nm.a))?
+            s.extend_from_slice(" = !{ ")?
+            var c = nm.b
+            var first = true
+            while c != NONE {
+                let cr = self.cell(c)?
+                if not first { s.extend_from_slice(", ")? }
+                self.put_ref(s, cr.a)?
+                first = false
+                c = cr.next
+            }
+            s.extend_from_slice(" }")?
+        }
+        for md in self.mds.as_slice() {
+            s.push(10)?
+            let r = self.val_rec(md)?
+            s.extend_from_slice(self.text(r.reff))?
+            s.extend_from_slice(" = ")?
+            s.extend_from_slice(self.text(r.aux))?
+        }
+        Ok()
+    }
+}
+
+// ---- helpers ----
+
+fn push_u64(s: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    s.extend_from_slice(d)
+}
+
+// `\` -> `\5c`, `"` -> `\22` (`_wrapname`, `NamedValue._get_reference`).
+fn escape_name(s: &mut List(u8), t: []u8) Abort!void {
+    for c in t {
+        if c == 92 {
+            s.extend_from_slice("\\5c")?
+        } else if c == 34 {
+            s.extend_from_slice("\\22")?
+        } else {
+            s.push(c)?
+        }
+    }
+    Ok()
+}
+
+// `_escape_string`: `_VALID_CHARS` as is, else `\%02x`.
+pub fn escape_string(s: &mut List(u8), t: []u8) Abort!void {
+    let hex = "0123456789abcdef"
+    for c in t {
+        let ch = c
+        let valid = (ch >= 48 and ch <= 57) or
+            (ch >= 65 and ch <= 90) or
+            (ch >= 97 and ch <= 122) or
+            (ch >= 32 and ch <= 126 and ch != 34 and ch != 92)
+        if valid {
+            s.push(ch)?
+        } else {
+            s.push(92)?
+            s.push(hex[(ch >> 4) as usize])?
+            s.push(hex[(ch & 15) as usize])?
+        }
+    }
+    Ok()
+}
+
+fn cmp_map(op: []u8) ?(u8, u8) {
+    match op {
+        ">" => return Some((103, 116)),
+        "<" => return Some((108, 116)),
+        "==" => return Some((101, 113)),
+        "!=" => return Some((110, 101)),
+        ">=" => return Some((103, 101)),
+        "<=" => return Some((108, 101)),
+        _ => {},
+    }
+    None
+}
+
+fn index_of(table: [][]u8, x: []u8) ?usize {
+    var i: usize = 0
+    for t in table {
+        if t == x { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+// ---- tests: the goldens are the same modules built with llvmlite ----
+
+const GOLDEN_BASIC = @embed_file("../../testdata/irwriter/basic.ll")
+
+test "IR text matches llvmlite (golden basic.ll)" {
+    var m = Module.init(heap.page(), "charmi")?
+    var out = List(u8).init(heap.page())
+    let r = build_basic(&mut m, &mut out)
+    m.deinit()
+    let got = first_diff(&out, GOLDEN_BASIC)
+    if got.len != 0 {
+        let res = testing.expect_msg(false, got)
+        out.deinit()
+        return res
+    }
+    out.deinit()
+    testing.expect(r.is_ok())?
+}
+
+// The line of `got` where it first differs from `want` (with the wanted
+// line after `|||`), or "" when equal.
+fn first_diff(got: []u8, want: []u8) []u8 {
+    if got == want { return "" }
+    var i: usize = 0
+    var ls: usize = 0
+    while i < got.len and i < want.len and got[i] == want[i] {
+        if got[i] == 10 { ls = i +% 1 }
+        i +%= 1
+    }
+    var e = ls
+    while e < got.len and got[e] != 10 { e +%= 1 }
+    got.slice(ls, e) ?? "?"
+}
+
+fn build_basic(m: &mut Module, out: &mut List(u8)) Abort!void {
+    m.set_triple("x86_64-unknown-linux-gnu")?
+    m.set_data_layout("e-m:e-i64:64")?
+    let t_i1 = m.int(1)?
+    let t_i8 = m.int(8)?
+    let t_i32 = m.int(32)?
+    let t_i64 = m.int(64)?
+    let t_i128 = m.int(128)?
+    let p = m.ptr()?
+    let st = m.ident("struct.A\"b\\c.0", false)?
+    let a3 = m.array(t_i8, 3)?
+    let stb: [_]Ty = [t_i32, a3]
+    m.set_body(st, &stb)?
+    let pk = m.ident("struct.P.1", true)?
+    let pkb: [_]Ty = [t_i8, t_i64]
+    m.set_body(pk, &pkb)?
+    let a6 = m.array(t_i8, 6)?
+    let g = m.global_var(a6, ".str")?
+    m.set_linkage(g, "private")?
+    m.set_unnamed_addr(g, true)?
+    m.set_constant(g, true)?
+    m.set_align(g, 1)?
+    let data: [_]u8 = [97, 34, 92, 0, 10, 126]
+    let gi = m.const_bytes(a6, &data)?
+    m.set_initializer(g, gi)?
+    let g2 = m.global_var(t_i64, "tls")?
+    m.set_linkage(g2, "internal")?
+    m.set_storage_class(g2, "thread_local")?
+    let z64 = m.const_int(t_i64, 0)?
+    m.set_initializer(g2, z64)?
+    let _ = m.global_var(t_i32, "ext")?
+    let dbl = m.double()?
+    let flt = m.float()?
+    let kt: [_]Ty = [t_i128, dbl, flt, p]
+    let kty = m.struct_ty(&kt, true)?
+    let g4 = m.global_var(kty, "k")?
+    let k0 = m.const_int_text(t_i128, "-170141183460469231731687303715884105728")?
+    let k1 = m.const_float(dbl, -0.0)?
+    let k2 = m.const_float(flt, 0.1)?
+    let k3 = m.const_null(p)?
+    let ks: [_]Val = [k0, k1, k2, k3]
+    let kc = m.const_agg(kty, &ks)?
+    m.set_initializer(g4, kc)?
+    m.set_section(g4, ".data.k")?
+    let v2f = m.vector(flt, 2)?
+    let g5 = m.global_var(v2f, "nan")?
+    let n0 = m.const_float_bits(flt, 0x7FF8000000000001)?
+    let n1 = m.const_float(flt, 0.0)?
+    let ns: [_]Val = [n0, n1]
+    let nc = m.const_agg(v2f, &ns)?
+    m.set_initializer(g5, nc)?
+    let pargs: [_]Ty = [p]
+    let pfty = m.func(t_i32, &pargs, true)?
+    let decl = m.function(pfty, "printf")?
+    m.add_fn_attr(decl, "nounwind")?
+    let fargs: [_]Ty = [t_i64, p, t_i1]
+    let fty = m.func(t_i64, &fargs, false)?
+    let f = m.function(fty, "f")?
+    m.set_linkage(f, "internal")?
+    m.add_fn_attr(f, "nounwind")?
+    m.add_fn_attr(f, "noinline")?
+    let fa0 = m.arg(f, 0)?
+    let fa1 = m.arg(f, 1)?
+    let fa2 = m.arg(f, 2)?
+    m.set_name(fa1, "arg.x")?
+    m.add_arg_attr(fa2, "zeroext")?
+    m.add_ret_attr(f, "signext")?
+    let entry = m.append_block(f, "entry")?
+    let bb1 = m.append_block(f, "bb1")?
+    let bb2 = m.append_block(f, "bb 2")?
+    var b = builder()
+    m.position_at_end(&mut b, entry)?
+    let a = m.alloca(&mut b, st, None, "x.3")?
+    let a2 = m.alloca(&mut b, t_i64, None, "x.3")?
+    let _ = m.store(&mut b, fa0, a2, Some(8))?
+    let v = m.load(&mut b, t_i64, a2, None, "x")?
+    let one = m.const_int(t_i64, 1)?
+    let v2 = m.binop(&mut b, "add", v, one, "nsw", "x")?
+    let v3 = m.binop(&mut b, "mul", v2, v2, "", "")?
+    let ten = m.const_int(t_i64, 10)?
+    let mops: [_]Val = [z64, ten]
+    let md = m.add_metadata(&mops)?
+    let md2 = m.add_metadata(&mops)?
+    if md != md2 { return Err(Abort.Internal) }
+    m.set_metadata(v, "range", md)?
+    let hs = m.md_string("charmi.hint")?
+    let mn = m.md_null()?
+    let hops: [_]Val = [hs, mn, md]
+    let _ = m.add_metadata(&hops)?
+    let five = m.const_int(t_i64, 5)?
+    let c = m.icmp_signed(&mut b, "<", v3, five, "")?
+    let c0 = m.const_int(t_i32, 0)?
+    let c1 = m.const_int(t_i32, 1)?
+    let gidx: [_]Val = [c0, c1]
+    let gp = m.gep(&mut b, st, a, &gidx, true, "")?
+    let z = m.cast(&mut b, "zext", fa2, t_i64, "")?
+    let z2 = m.cast(&mut b, "zext", z, t_i64, "")?
+    if z != z2 { return Err(Abort.Internal) }
+    let none: [_][]u8 = []
+    let cargs: [_]Val = [g, v3]
+    let _ = m.call(&mut b, pfty, decl, &cargs, &none, "")?
+    let t = m.const_bool(t_i1, true)?
+    let fcargs: [_]Val = [v3, gp, t]
+    let cl = m.call(&mut b, fty, f, &fcargs, &none, "r")?
+    m.add_call_attr(cl, "noreturn")?
+    let _ = m.cbranch(&mut b, c, bb1, bb2)?
+    m.position_at_end(&mut b, bb1)?
+    let s = m.select(&mut b, fa2, v, v2, "")?
+    let u = m.const_undef(st)?
+    let seven = m.const_int(t_i32, 7)?
+    let i0: [_]u32 = [0]
+    let agg = m.insert_value(&mut b, u, seven, &i0, "")?
+    let i12: [_]u32 = [1, 2]
+    let _ = m.extract_value(&mut b, agg, &i12, "")?
+    let x15 = m.const_float(dbl, 1.5)?
+    let x20 = m.const_float(dbl, 2.0)?
+    let _ = m.fcmp_ordered(&mut b, "==", x15, x20, "")?
+    let _ = m.ret(&mut b, s)?
+    m.position_at_end(&mut b, bb2)?
+    let ph = m.phi(&mut b, t_i64, "p")?
+    m.add_incoming(ph, v, entry)?
+    let three = m.const_int(t_i64, 3)?
+    m.add_incoming(ph, three, bb1)?
+    m.position_at_start(&mut b, bb2)?
+    let _ = m.not_(&mut b, v, "")?
+    let _ = m.unreachable(&mut b)?
+    m.write(out)
+}
+
+/// A copy of map `m` from `alloc`.
+pub fn copy_map(comptime K: type, comptime V: type, alloc: Allocator, m: &Map(K, V)) Abort!Map(
+    K,
+    V,
+) {
+    comptime assert_free(K)
+    comptime assert_free(V)
+    var out = Map(K, V).init(alloc)
+    for (k, v) in m.iter() {
+        if out.insert(*k, *v) is Err(_) {
+            out.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    Ok(out)
+}

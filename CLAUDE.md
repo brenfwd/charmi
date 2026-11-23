@@ -40,7 +40,7 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 | a pattern; a lane's changes; a file at a revision | `./x grep REGEX [paths] [--at] [--rev REF]`, `-e A -e B`; `./x changed [BASE] [paths] [--diff [-k PAT]]` |
 | docs, decisions, lists | `./x doc NAME [heading]`, `--items`; `./x d D-NNNN`, `./x d -k PAT` |
 | build, test, long output | `./x q check\|dev\|test <mods>`, `./x q -- <cmd>`, `./x q --last`; `./x check FILE` (1 s, that file only) |
-| one file's test blocks | `./x q test std.NAME` or `charmc/src/NAME.charmi` |
+| one file's test blocks | `./x q test std.NAME` or `charmc/src/DIR/NAME.charmi` |
 | a probe program | `./x try [run\|check\|test] <<'EOF' ... EOF` |
 | an edit | `./x sub FILE OLD NEW` (checked); several, a rename, edit-then-check: `./x py -c <<'EOF'`; a larger block: the edit tool |
 | a gate log | `./x why <lane>` |

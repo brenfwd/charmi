@@ -408,7 +408,7 @@ D005 at the use.
 
 ### The remote build cache (phase 12l, D-2090..D-2093)
 
-charmc/src/remotecache.charmi.  `buildcache.load` asks the remote after a local miss (`remotecache.fetch`), checks
+charmc/src/build/remotecache.charmi.  `buildcache.load` asks the remote after a local miss (`remotecache.fetch`), checks
 the bytes with `buildcache.open_entry` (the same check as a local entry: header, namespace, format, key, sha256) and
 only then writes them locally by the usual temporary-file rename; `buildcache.store` uploads after the local write
 when writes are on (`remotecache.upload`).  `load_here` / `store_here` never touch the remote: a checkout's own
@@ -423,7 +423,7 @@ the remote off after two failures and feeds `charmi cache stats`.  Unit 2 (D-213
 NONCE`, the nonce being `Settings.nonce` (the clock's nanoseconds, made once in cli.run_args), so a command that
 reuses a pid does not inherit the failure count of the last.  Every remote hit is appended to `<cache>/remote-hits`
 (`cmd TAB CWD TAB ARGS...` once per command, `hit TAB NS TAB KEY` per entry; a `build` or `check` command only is
-recorded for a rebuild; the file is dropped at 256 KiB): `charmi cache verify` (charmc/src/cacheverify.charmi) runs a
+recorded for a rebuild; the file is dropped at 256 KiB): `charmi cache verify` (charmc/src/build/cacheverify.charmi) runs a
 random sample of those commands again with an empty `XDG_CACHE_HOME` below the cache root, no remote and the
 executable at a temporary `-o`, and compares each hit entry with the rebuild's byte for byte.  A `build` entry is
 compared from the part after its input log (`buildcache.build_tail`): the log probes every parent directory's
@@ -442,7 +442,7 @@ the linker runs; the `build` entry stored after `stage_link` uploads in `buildca
 
 ### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
 
-`CHARMI_PHASE_TIMES=<file>` (charmc/src/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`
+`CHARMI_PHASE_TIMES=<file>` (charmc/src/build/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`
 reads it (`start_phases`; unset: no timers at all), `driver.run_stage` times each pipeline stage as `stage_<name>`
 (`phases.begin` / `end`, exclusive: a nested stage pauses its parent) and the compile appends one JSON line,
 `{"argv", "counters", "stages"}`, keys sorted.  The times are seconds of the monotonic clock (wall time, not CPU: std
@@ -493,7 +493,7 @@ Below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`; `charmc/` before D-
 identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
 `std-ast/` are counted and cleaned only.
 
-* **Store** (charmc/src/buildcache.charmi).  An entry is `<ns>/<key[:2]>/<key>.entry`: `charmc-cache NUL ns NUL
+* **Store** (charmc/src/build/buildcache.charmi).  An entry is `<ns>/<key[:2]>/<key>.entry`: `charmc-cache NUL ns NUL
   format NUL key NUL`, the payload's sha256 (hex) and a NUL, then the payload (little-endian records, `w_*` / `Rd`).
   `key_of(ns, compiler, parts)` is the sha256 of the namespace, its format word, `compiler_id` (the sha256 of
   `/proc/self/exe`, memoized in `compiler/<digest of path, device, inode, size, mtime, ctime>`; sys.charmi
@@ -509,7 +509,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   entries of `ast`..`build` to 75 %.
 * **`obj`** (driver.stage_codegen): key = the IR text, triple, CPU, features, `-O`, `-g`, whether the IR is wanted
   (`--emit-llvm`); payload = the frame sizes (P007), the object and the module text when wanted.
-* **`build`** (charmc/src/buildstore.charmi; driver.compile_cached for every compile without a dump; not `--static`,
+* **`build`** (charmc/src/build/buildstore.charmi; driver.compile_cached for every compile without a dump; not `--static`,
   not `--variants`): `build_key` = the entry path as given, the working directory, the front end's and the back end's
   flags (`--target`, `--cpu` and for `native` the host's CPU and features, `--target-features`, `--stdlib` and std's
   directory, the `-I` roots, the package cache, `--main-stack`, `--leak-check`, `--c-malloc`, `--pie`, check / test
@@ -534,7 +534,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   (`inputs.note_content` sets `InputLog.pinned` against `InputLog.anchors`, set by `log_start_at`).  Each entry is
   stored under the shared key and under `local_key` (the key and the anchors); `replay` tries the local one first.
   `build` format 3.
-* **The input log** (charmc/src/inputs.charmi, `Diagnostics.log`: `InputLog`).  `project`, `resolve`, `embed`, `deps`,
+* **The input log** (charmc/src/build/inputs.charmi, `Diagnostics.log`: `InputLog`).  `project`, `resolve`, `embed`, `deps`,
   `csyms` and the codegen stage ask through `inputs.isfile` / `isdir` / `exists` / `islink` / `realpath` /
   `readlink` / `listdir` / `read_text` with the compile's `Diagnostics`; whole questions `embed`, `tree`, `csyms`,
   `cfacts` (`answer_now` recomputes each); `log_pause` around a whole question's own reads, `log_taint` when git ran.

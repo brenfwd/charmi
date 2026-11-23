@@ -1,0 +1,743 @@
+// ranges_fn.diagnostics: diagnostic text and reports (split out of ranges_fn.charmi; pure move).
+
+import checkers.ranges
+import checkers.ranges.Iv
+import checkers.ranges.Num
+import checkers.ranges.StId
+import checkers.ranges_fn.Fr
+import checkers.ranges_fn.Item
+import checkers.ranges_fn.NONE
+import checkers.ranges_fn.Op
+import checkers.ranges_fn.RKey
+import checkers.ranges_fn.Rep
+import checkers.ranges_fn.block_at
+import checkers.ranges_fn.code4
+import checkers.ranges_fn.facts.class_of
+import checkers.ranges_fn.facts.const_int
+import checkers.ranges_fn.facts.iempty
+import checkers.ranges_fn.facts.is_const
+import checkers.ranges_fn.facts.n0
+import checkers.ranges_fn.facts.neqn
+import checkers.ranges_fn.facts.nle
+import checkers.ranges_fn.facts.nlt
+import checkers.ranges_fn.facts.op_of
+import checkers.ranges_fn.lattice.operand_iv
+import checkers.ranges_fn.lattice.tracked
+import checkers.ranges_fn.span_eq
+import checkers.ranges_fn.transfer.accessor_of
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Types
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+pub fn put_type(fr: &mut Fr, ts: &Types, ds: &mut Diagnostics, t: TypeId) Abort!void {
+    fr.sb.clear()
+    types.write_type(ts, t, &mut fr.sb)?
+    ds.push(&fr.sb)
+}
+
+pub fn put_iv(fr: &mut Fr, ds: &mut Diagnostics, iv: Iv) Abort!void {
+    fr.sb.clear()
+    ranges.fmt_iv(&mut fr.z, &mut fr.sb, iv)?
+    ds.push(&fr.sb)
+}
+
+pub fn put_opt_iv(fr: &mut Fr, ds: &mut Diagnostics, iv: ?Iv) Abort!void {
+    match iv {
+        Some(x) => put_iv(fr, ds, x),
+        None => ds.push("(unknown)"),
+    }
+}
+
+fn put_num(fr: &mut Fr, ds: &mut Diagnostics, n: Num) Abort!void {
+    fr.sb.clear()
+    ranges.write_num(&mut fr.z, &mut fr.sb, n)?
+    ds.push(&fr.sb)
+}
+
+pub fn put_u64(ds: &mut Diagnostics, n: u64) Abort!void {
+    var buf: [20]u8 = [48u8] ** 20
+    var x = n
+    var i: usize = 20
+    while i > 0 {
+        i -%= 1
+        buf[i] = 48 +% (x % 10).truncate(u8)
+        x = x / 10
+        if x == 0 { break }
+    }
+    let view: []u8 = &buf
+    ds.push(view.slice(i, 20) ?? view)
+}
+
+fn put_cir_text(c: &Cir, ds: &mut Diagnostics, t: Text) Abort!void { ds.push(c.bytes(t)) }
+
+/// Records a report (`pending`, D-288): `report` with an `OpSite` (its
+/// `help` overrides a P001's).
+pub fn report(
+    fr: &mut Fr,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    site: cir.OpSite,
+    msg: Text,
+    label: []u8,
+    help: Text,
+    note: Text,
+) Abort!void {
+    var h = help
+    if site.help.len > 0 and code == "P001" { h = ds.text(c.bytes(site.help))? }
+    report_at(fr, c, ds, code, site.span, msg, label, h, note)
+}
+
+pub fn report_at(
+    fr: &mut Fr,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    span: Span,
+    msg: Text,
+    label: []u8,
+    help: Text,
+    note: Text,
+) Abort!void {
+    let lt = ds.text(label)?
+    let ns = fr.notes.len().truncate(u32)
+    fr.notes.push(note)?
+    let rep = Rep {
+        code: code4(code),
+        span: span,
+        message: msg,
+        label: lt,
+        help: help,
+        notes: ranges.Run { start: ns, len: 1 },
+        secondary: None,
+    }
+    let _ = c
+    fr.items.push(Item.Report(rep))
+}
+
+/// Applies a recorded report: once per `(code, span)`.
+pub fn emit(fr: &mut Fr, c: &Cir, ds: &mut Diagnostics, rep: Rep) Abort!void {
+    for k in fr.reported {
+        if &k.code == &rep.code and span_eq(k.span, rep.span) { return Ok() }
+    }
+    fr.reported.push(RKey { code: rep.code, span: rep.span })?
+    errdefer var notes = List(Text).init(fr.alloc)
+    for i in 0..rep.notes.len {
+        notes.push(*fr.notes.get((rep.notes.start +% i) as usize)?)?
+    }
+    unrolled_notes(fr, c, ds, &rep, &mut notes)?
+    let code = rep.code
+    let cs: []u8 = &code
+    errdefer var secs = List(Label).init(fr.alloc)
+    if rep.secondary is Some(l) { secs.push(l)? }
+    let r = ds.error_full(
+        cs,
+        rep.message,
+        Some(rep.span),
+        rep.label,
+        secs.as_slice(),
+        notes.as_slice(),
+        Some(rep.help),
+    )
+    secs.deinit()
+    notes.deinit()
+    let _ = r?
+    Ok()
+}
+
+/// The `comptime for` iterations of the block being checked, as notes
+/// (D-161).
+fn unrolled_notes(
+    fr: &mut Fr,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    rep: &Rep,
+    notes: &mut List(Text),
+) Abort!void {
+    if fr.cur_block == NONE { return Ok() }
+    let b = *(block_at(c, fr, fr.cur_block) ?? return Ok())
+    if b.iterations.len == 0 { return Ok() }
+    defer var its = List(Text).init(fr.alloc)
+    for t in c.name_list(b.iterations) { its.push(ds.text(c.bytes(t))?)? }
+    defer var more = List(Text).init(fr.alloc)
+    let code = rep.code
+    let cs: []u8 = &code
+    let keep = diagnostics.iteration_notes(
+        ds,
+        &mut fr.unrolled_seen,
+        its.as_slice(),
+        cs,
+        Some(rep.span),
+        rep.message,
+        &mut more,
+    )?
+    if keep {
+        for t in more.iter() { notes.push(*t)? }
+    }
+    Ok()
+}
+
+fn length_text(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    s: StId,
+    length: ?Op,
+) Abort!void {
+    let l = length ?? return ds.push("of unknown length")
+    if is_const(l) {
+        let v = const_int(fr, c, l)? ?? n0(0)
+        ds.push("has ")?
+        put_num(fr, ds, v)?
+        ds.push(" element")?
+        if not neqn(fr, v, n0(1)) { ds.push("s")? }
+        return Ok()
+    }
+    match operand_iv(fr, c, ts, s, l)? {
+        Some(lv) => {
+            ds.push("has a length in ")?
+            put_iv(fr, ds, lv)
+        },
+        None => ds.push("has a length known only at run time"),
+    }
+}
+
+pub fn report_p005_index(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    s: StId,
+    rv: cir.IndexRef,
+    length: ?Op,
+    iv: ?Iv,
+) Abort!void {
+    let site = rv.site?
+    let of_list = sliced_by_accessor(fr, c, ts, rv.ptr)?
+    let m = ds.mark()
+    let const_len = match length {
+        Some(l) => is_const(l),
+        None => true,
+    }
+    if const_len {
+        ds.push("range analysis: the index lies in ")?
+        put_opt_iv(fr, ds, iv)?
+        ds.push(", and `")?
+        put_what(c, ds, site.text, "the array")?
+        ds.push("` ")?
+        length_text(fr, c, ts, ds, s, length)?
+    } else {
+        // In the user's terms (D-1730): what the index may reach, and the
+        // interval only when it says more than "any `usize`".
+        ds.push("range analysis: the index may be `")?
+        put_len_expr(c, ds, site.text, of_list)?
+        ds.push("` or more here")?
+        if iv is Some(x) and not iempty(fr, x) and nle(fr, x.hi, n0(SMALL_BOUND)) {
+            ds.push(" (it lies in ")?
+            put_iv(fr, ds, x)?
+            ds.push(")")?
+        }
+    }
+    let note = ds.since(m)
+    let help = if of_list {
+        ds.text(
+            "test the index first (`if i < xs.len() { xs[i] }`), iterate with `for x in xs.iter()`, or use `xs.get(i)`, which returns a `?&T` (decisions D-119, D-1730)",
+        )?
+    } else {
+        ds.text(
+            "test the index first (`if i < xs.len { xs[i] }`), loop with `for i in 0..xs.len`, or use `xs.get(i)`, which returns a `?&T` (decisions D-119)",
+        )?
+    }
+    let m2 = ds.mark()
+    ds.push("index into `")?
+    put_what(c, ds, site.text, "the array")?
+    ds.push("` is not proven in range")?
+    let msg = ds.since(m2)
+    report_at(fr, c, ds, "P005", site.span, msg, "may be out of bounds", help, note)?
+    let changed = kill_before(fr, c, ts, s, length, site.span)? ?? return Ok()
+    let m3 = ds.mark()
+    ds.push("`")?
+    put_what(c, ds, site.text, "the container")?
+    ds.push("` may have changed here, so a length tested before no longer holds")?
+    set_last_secondary(fr, Label { span: changed, message: ds.since(m3) })
+}
+
+/// Where a call or `&mut` borrow before `at` killed the facts of a place
+/// whose class holds the length `length` (D-2763), or None.
+fn kill_before(fr: &mut Fr, c: &Cir, ts: &mut Types, s: StId, length: ?Op, at: Span) Abort!?Span {
+    if fr.kill_sites.len() == 0 { return Ok(None) }
+    let l = length ?? return Ok(None)
+    let k = tracked(fr, c, ts, l)? ?? return Ok(None)
+    let base = fr.tpl.len()
+    class_of(fr, s, k)?
+    var found: ?Span = None
+    var i = base
+    while i < fr.tpl.len() {
+        let m = fr.tpl[i]
+        i +%= 1
+        for ks in fr.kill_sites {
+            if ks.local != m.local or ks.span.file != at.file or ks.span.start >= at.start {
+                continue
+            }
+            // The latest change before the index.
+            if found is Some(f) and f.start >= ks.span.start { continue }
+            found = Some(ks.span)
+        }
+    }
+    fr.tpl.truncate(base)
+    Ok(found)
+}
+
+/// Attaches a secondary label to the report just recorded.
+fn set_last_secondary(fr: &mut Fr, l: Label) Abort!void {
+    let last = fr.items.len()
+    if last == 0 { return Ok() }
+    if fr.items.get_mut(last -% 1) is Some(x) and *x is Item.Report(r0) {
+        var r = r0
+        r.secondary = Some(l)
+        *x = Item.Report(r)
+    }
+    Ok()
+}
+
+/// Index intervals up to this bound are printed in P005's note; past it
+/// the interval only says "any value" (D-1730).
+const SMALL_BOUND: i128 = 4294967296
+
+/// The length of the indexed thing as the source would spell it:
+/// `xs.len()` for a `List` (an accessor's slice, `xs[i]`), `s.len` for a
+/// slice.
+fn put_len_expr(c: &Cir, ds: &mut Diagnostics, t: Text, of_list: bool) Abort!void {
+    if t.len == 0 { return ds.push("its length") }
+    let text = c.bytes(t)
+    ds.push(text)?
+    let called = mem.ends_with(text, ")")
+    ds.push(if of_list and not called { ".len()" } else { ".len" })
+}
+
+/// `ptr` is the result of an accessor that makes a slice (`as_slice`).
+fn sliced_by_accessor(fr: &mut Fr, c: &Cir, ts: &mut Types, ptr: cir.Operand) Abort!bool {
+    let p = ranges.op_place(ptr) ?? return Ok(false)
+    if p.proj.len != 0 or ptr is cir.Operand.Const(_) { return Ok(false) }
+    for b in cir.block_ids(&fr.f) {
+        let bb = *c.block(&fr.f, b)?
+        for inst in c.inst_list(&bb) {
+            let cir.Inst.Call(call) = inst else { continue }
+            let d = call.dest ?? continue
+            if d.local != p.local or d.proj.len != 0 { continue }
+            let cir.Callee.Fn(fid) = call.callee else { continue }
+            let acc = accessor_of(fr, c, ts, fid)?
+            if acc.found and acc.slice { return Ok(true) }
+        }
+    }
+    Ok(false)
+}
+
+fn put_what(c: &Cir, ds: &mut Diagnostics, t: Text, dflt: []u8) Abort!void {
+    if t.len == 0 { ds.push(dflt) } else { ds.push(c.bytes(t)) }
+}
+
+pub fn report_p005_slice(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    s: StId,
+    rv: cir.MakeSlice,
+    length: Op,
+    first: bool,
+    second: bool,
+) Abort!void {
+    let site = rv.site?
+    let sv = operand_iv(fr, c, ts, s, op_of(rv.start))?
+    let ev = match rv.end {
+        Some(e) => operand_iv(fr, c, ts, s, op_of(e))?,
+        None => None,
+    }
+    let m = ds.mark()
+    ds.push("range analysis: the start lies in ")?
+    put_opt_iv(fr, ds, sv)?
+    ds.push(", the end in ")?
+    put_opt_iv(fr, ds, ev)?
+    ds.push(", and `")?
+    put_what(c, ds, site.text, "the slice")?
+    ds.push("` ")?
+    length_text(fr, c, ts, ds, s, Some(length))?
+    let note = ds.since(m)
+    let help = ds.text(
+        "test the bounds first (`if a <= b and b <= xs.len { xs[a..b] }`), or use `xs.slice(a, b)`, which returns a `?[]T` (decisions D-119)",
+    )?
+    let m2 = ds.mark()
+    ds.push("slice bounds of `")?
+    put_what(c, ds, site.text, "the slice")?
+    ds.push("` are not proven in range: ")?
+    if not first { ds.push("the start is not proven at most the end")? }
+    if not first and not second { ds.push(" and ")? }
+    if not second {
+        ds.push("the end is not proven at most the length of `")?
+        put_what(c, ds, site.text, "the slice")?
+        ds.push("`")?
+    }
+    let msg = ds.since(m2)
+    report_at(fr, c, ds, "P005", site.span, msg, "needs start <= end <= length", help, note)
+}
+
+pub fn report_p008(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.Cast,
+    iv: ?Iv,
+    to: Iv,
+) Abort!void {
+    let site = rv.site?
+    var what: []u8 = "the value"
+    if site.text.len > 0 { what = c.bytes(site.text) }
+    if not ranges.is_range(ts, rv.to_ty) {
+        return report_negative_cast(fr, c, ts, ds, rv, iv, what)
+    }
+    let m = ds.mark()
+    ds.push("range analysis: the value lies in ")?
+    put_opt_iv(fr, ds, iv)?
+    ds.push(", but `")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("` holds ")?
+    put_iv(fr, ds, to)?
+    let note = ds.since(m)
+    var has_space = false
+    for ch in what { if ch == b' ' { has_space = true } }
+    var x: []u8 = what
+    if has_space or what == "the value" { x = "x" }
+    var form: u8 = 0  // 0 both, 1 hi only, 2 lo only
+    if types.int_base(ts, rv.to_ty) is Some(base) {
+        let tbb = ranges.type_bounds(&mut fr.z, ts, base)?
+        if tbb is Some(bb) {
+            if neqn(fr, to.lo, bb.lo) {
+                form = 1
+            } else if neqn(fr, to.hi, bb.hi) {
+                form = 2
+            }
+        }
+    }
+    let m2 = ds.mark()
+    ds.push("test the value first (`if ")?
+    if form == 1 {
+        ds.push(x)?
+        ds.push(" <= ")?
+        put_num(fr, ds, to.hi)?
+    } else if form == 2 {
+        ds.push(x)?
+        ds.push(" >= ")?
+        put_num(fr, ds, to.lo)?
+    } else {
+        ds.push(x)?
+        ds.push(" >= ")?
+        put_num(fr, ds, to.lo)?
+        ds.push(" and ")?
+        ds.push(x)?
+        ds.push(" <= ")?
+        put_num(fr, ds, to.hi)?
+    }
+    ds.push(" { ... }`), or keep the integer type (decisions D-120)")?
+    let help = ds.since(m2)
+    let m3 = ds.mark()
+    ds.push("`")?
+    ds.push(what)?
+    ds.push("` is not proven to lie in `")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("`")?
+    let msg = ds.since(m3)
+    report_at(fr, c, ds, "P008", site.span, msg, "may be out of range", help, note)
+}
+
+/// P008 for `x as usize` of a signed `x` that may be negative (D-1733): the
+/// cast is exact only for `x >= 0`.
+fn report_negative_cast(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.Cast,
+    iv: ?Iv,
+    what: []u8,
+) Abort!void {
+    let site = rv.site?
+    var x: []u8 = what
+    var has_space = false
+    for ch in what { if ch == b' ' { has_space = true } }
+    if has_space or what == "the value" { x = "x" }
+    let m = ds.mark()
+    ds.push("range analysis: the value lies in ")?
+    put_opt_iv(fr, ds, iv)?
+    let note = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("test `")?
+    ds.push(x)?
+    ds.push(" >= 0` first (`if ")?
+    ds.push(x)?
+    ds.push(" >= 0 { ")?
+    ds.push(x)?
+    ds.push(" as ")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push(" }`), or use `")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push(".try_from(")?
+    ds.push(x)?
+    ds.push(")`, a `?")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("` (spec 5.2, decisions D-1733)")?
+    let help = ds.since(m2)
+    let m3 = ds.mark()
+    ds.push("`")?
+    ds.push(what)?
+    ds.push("` may be negative here, so `")?
+    ds.push(what)?
+    ds.push(" as ")?
+    put_type(fr, ts, ds, rv.to_ty)?
+    ds.push("` may change its value")?
+    let msg = ds.since(m3)
+    report_at(fr, c, ds, "P008", site.span, msg, "may be negative", help, note)
+}
+
+/// `OP_TEXT.get(op, site.text)`.
+fn op_text(c: &Cir, op: Text, dflt: Text) []u8 {
+    let pairs: [_][2][]u8 = [
+        ["add", "+"],
+        ["sub", "-"],
+        ["mul", "*"],
+        ["div", "/"],
+        ["rem", "%"],
+        ["shl", "<<"],
+        ["shr", ">>"],
+    ]
+    for p in pairs { if c.eq(op, p[0]) { return p[1] } }
+    c.bytes(dflt)
+}
+
+pub fn report_p001(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.BinOp,
+    a: Iv,
+    b: Iv,
+    exact: Iv,
+    tb: Iv,
+) Abort!void {
+    let site = rv.site?
+    let base = op_text(c, rv.op, site.text)
+    var wrap: []u8 = "*%"
+    if base == "+" { wrap = "+%" } else if base == "-" { wrap = "-%" }
+    var stem: []u8 = "mul"
+    if base == "+" { stem = "add" } else if base == "-" { stem = "sub" }
+    let m = ds.mark()
+    ds.push("use the wrapping operator `")?
+    ds.push(wrap)?
+    ds.push("`, `checked_")?
+    ds.push(stem)?
+    ds.push("` or `saturating_")?
+    ds.push(stem)?
+    ds.push("` (decisions D-114)")?
+    let help = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("range analysis: the operands lie in ")?
+    put_iv(fr, ds, a)?
+    ds.push(" and ")?
+    put_iv(fr, ds, b)?
+    ds.push(", so the result lies in ")?
+    put_iv(fr, ds, exact)?
+    ds.push(", but `")?
+    put_type(fr, ts, ds, rv.ty)?
+    ds.push("` holds ")?
+    put_iv(fr, ds, tb)?
+    let note = ds.since(m2)
+    let m3 = ds.mark()
+    ds.push("`")?
+    put_cir_text(c, ds, site.text)?
+    ds.push("` is not proven free of overflow")?
+    let msg = ds.since(m3)
+    report(fr, c, ds, "P001", site, msg, "may overflow", help, note)
+}
+
+pub fn report_p002(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.BinOp,
+    b: Iv,
+) Abort!void {
+    let site = rv.site?
+    let what = op_text(c, rv.op, site.text)
+    let help = ds.text(
+        "test the divisor first (`if d > 0 { x / d }`), or use `checked_div` / `checked_rem` (decisions D-114)",
+    )?
+    let m = ds.mark()
+    ds.push("range analysis: the divisor lies in ")?
+    put_iv(fr, ds, b)?
+    let note1 = ds.since(m)
+    let signed = match types.int_info(ts, rv.ty) {
+        Some((_, sg)) => sg,
+        None => false,
+    }
+    var note2: ?Text = None
+    if signed and nlt(fr, b.lo, n0(0)) and nlt(fr, n0(0), b.hi) {
+        note2 = Some(
+            ds.text(
+                "an interval cannot exclude 0 from its middle: for a signed divisor `d != 0` proves nothing, test `d > 0` or `d < 0`",
+            )?,
+        )
+    }
+    let m2 = ds.mark()
+    var zero = false
+    if neqn(fr, b.lo, n0(0)) and neqn(fr, b.hi, n0(0)) {
+        zero = true
+        ds.push("`")?
+        ds.push(what)?
+        ds.push("` by zero")?
+    } else {
+        ds.push("divisor of `")?
+        ds.push(what)?
+        ds.push("` is not proven nonzero")?
+    }
+    let msg = ds.since(m2)
+    var label: []u8 = "may divide by zero"
+    if zero { label = "divisor is zero" }
+    report(fr, c, ds, "P002", site, msg, label, help, note1)?
+    if note2 is Some(n2) {
+        add_note_last(fr, n2)?
+    }
+    Ok()
+}
+
+/// A second note on the report just recorded.
+fn add_note_last(fr: &mut Fr, n: Text) Abort!void {
+    let last = fr.items.len()
+    if last == 0 { return Ok() }
+    let it = *(fr.items.get(last -% 1) ?? return Ok())
+    if it is Item.Report(r0) {
+        var r = r0
+        if (r.notes.start as usize) +% (r.notes.len as usize) == fr.notes.len() {
+            fr.notes.push(n)?
+            r.notes.len +%= 1
+            if fr.items.get_mut(last -% 1) is Some(x) {
+                *x = Item.Report(r)
+            }
+        }
+    }
+    Ok()
+}
+
+pub fn report_p003(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.BinOp,
+    a: Iv,
+    b: Iv,
+) Abort!void {
+    let site = rv.site?
+    let what = op_text(c, rv.op, site.text)
+    let help = ds.text(
+        "exclude MIN from the dividend or -1 from the divisor (`if d > 0 { x / d }`), or use `checked_div` / `checked_rem` (decisions D-114)",
+    )?
+    let m = ds.mark()
+    ds.push("range analysis: the dividend lies in ")?
+    put_iv(fr, ds, a)?
+    ds.push(" and the divisor in ")?
+    put_iv(fr, ds, b)?
+    let note = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push(what)?
+    ds.push("` is not proven free of `")?
+    put_type(fr, ts, ds, rv.ty)?
+    ds.push("` MIN / -1 overflow")?
+    let msg = ds.since(m2)
+    report(fr, c, ds, "P003", site, msg, "may overflow", help, note)
+}
+
+pub fn report_p004(
+    fr: &mut Fr,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    rv: cir.BinOp,
+    b: Iv,
+    bits: u32,
+) Abort!void {
+    let site = rv.site?
+    var name: []u8 = "shl"
+    if c.eq(rv.op, "shr") { name = "shr" }
+    let m = ds.mark()
+    ds.push("`")?
+    put_type(fr, ts, ds, rv.ty)?
+    ds.push("` shifts by 0 to ")?
+    put_u64(ds, (bits as u64) -% 1)?
+    ds.push(": test the amount first, or use `")?
+    ds.push(name)?
+    ds.push("_wrapping`, which masks it (decisions D-114)")?
+    let help = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("range analysis: the shift amount lies in ")?
+    put_iv(fr, ds, b)?
+    let note = ds.since(m2)
+    let nb = n0(bits as i128)
+    let m3 = ds.mark()
+    if neqn(fr, b.lo, b.hi) {
+        if nlt(fr, b.lo, n0(0)) {
+            ds.push("shift amount ")?
+            put_num(fr, ds, b.lo)?
+            ds.push(" is negative")?
+        } else {
+            ds.push("shift amount ")?
+            put_num(fr, ds, b.lo)?
+            ds.push(" is not less than the bit width of `")?
+            put_type(fr, ts, ds, rv.ty)?
+            ds.push("` (")?
+            put_u64(ds, bits as u64)?
+            ds.push(")")?
+        }
+        let msg = ds.since(m3)
+        return report(fr, c, ds, "P004", site, msg, "shift amount out of range", help, note)
+    }
+    if nlt(fr, b.hi, n0(0)) {
+        ds.push("shift amount is negative")?
+        let msg = ds.since(m3)
+        return report(fr, c, ds, "P004", site, msg, "shift amount out of range", help, note)
+    }
+    if nlt(fr, b.lo, n0(0)) and nlt(fr, b.hi, nb) {
+        ds.push("shift amount is not proven non-negative")?
+    } else if nlt(fr, b.lo, n0(0)) {
+        ds.push("shift amount is not proven to lie in [0, ")?
+        put_u64(ds, bits as u64)?
+        ds.push(") for `")?
+        put_type(fr, ts, ds, rv.ty)?
+        ds.push("`")?
+    } else {
+        ds.push("shift amount is not proven less than the bit width of `")?
+        put_type(fr, ts, ds, rv.ty)?
+        ds.push("` (")?
+        put_u64(ds, bits as u64)?
+        ds.push(")")?
+    }
+    let msg = ds.since(m3)
+    report(fr, c, ds, "P004", site, msg, "may shift out of range", help, note)
+}

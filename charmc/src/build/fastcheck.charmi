@@ -1,0 +1,728 @@
+// fastcheck: directory- and stat-level fast path for workspace `charmi check`
+// (phase 12m item 6, D-2452).
+//
+// When a member's `charmi check` finishes cleanly (exit 0, zero diagnostics),
+// its `build` entry key and the stat snapshots of every input file/directory
+// from its input log (plus workspace `charmi.toml`, `charmi.lock`, member
+// `charmi.toml`, and member `src/`) are stored under `buildcache` namespace
+// `"build"`.  A subsequent workspace `charmi check` validates those stats
+// through an in-memory `StatMemo` (so shared files such as `std/*.charmi`
+// and transitive dependencies are `stat`-ed once per command) and skips
+// unchanged members without spawning a child or running a compile, printing
+// nothing for them.  Composes with `--affected` and `-j`.
+//
+// Trade-off (D-2550): a file counts as unchanged when its kind, size and
+// mtime (seconds and nanoseconds) match, as in git and Cargo; its content is
+// not read.  An edit that keeps the size and restores the mtime (`touch -r`,
+// an archive extract, a filesystem with coarse timestamps writing twice in
+// one tick) is missed until any other change; `charmi check` without the
+// workspace fast path, or deleting the `build` cache, checks it.  The entry
+// is written only when every input still gives the answer the check got
+// after its stat is taken, so a save during the check is not paired with
+// the old, clean result.
+
+import build.buildcache
+import build.buildcache.Rd
+import build.buildstore
+import build.features
+import build.inputs
+import build.project
+import build.targets
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.oom
+import std.collections.List
+import std.collections.Map
+import std.env.Env
+import std.fs.FileKind
+import std.heap
+import std.mem
+import support.sys
+
+const MAGIC: []u8 = "fchk1\n"
+
+const STAT_MISSING: u8 = 0
+const STAT_FILE: u8 = 1
+const STAT_DIR: u8 = 2
+const STAT_ANY: u8 = 3
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(b) => *b,
+        None => 0,
+    }
+}
+
+fn fnv1a(s: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for b in s {
+        h ^= b as u64
+        h *%= 1099511628211
+    }
+    h
+}
+
+pub const StatInfo = struct {
+    pub exists: bool,
+    pub kind: u8,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+}
+
+fn kind_code(k: FileKind) u8 {
+    if k.is(FileKind.File) { return STAT_FILE }
+    if k.is(FileKind.Dir) { return STAT_DIR }
+    STAT_ANY
+}
+
+fn stat_now(env: &Env, path: []u8) StatInfo {
+    match env.fs().stat(path) {
+        Ok(m) => {
+            let ns = match m.modified().since_epoch() {
+                Some(d) => d.as_nanos(),
+                None => 0u128,
+            }
+            StatInfo {
+                exists: true,
+                kind: kind_code(m.kind()),
+                size: m.size(),
+                mtime_secs: i64.try_from(ns / 1000000000u128) ?? 0,
+                mtime_nanos: (ns % 1000000000u128).truncate(u32),
+            }
+        },
+        Err(_) => StatInfo {
+            exists: false,
+            kind: STAT_MISSING,
+            size: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+        },
+    }
+}
+
+/// Per-command in-memory memo for `stat` and `realpath_now` so 500 members
+/// sharing `std` and transitive dependencies issue one syscall per unique path.
+pub const StatMemo = linear struct {
+    pool: List(u8),
+    stat_bounds: List((u32, u32)),
+    stat_vals: List(StatInfo),
+    stat_idx: Map(u64, u32),
+    real_in: List((u32, u32)),
+    real_out: List((u32, u32)),
+    real_idx: Map(u64, u32),
+
+    pub fn init(alloc: mem.Allocator) StatMemo {
+        StatMemo {
+            pool: List(u8).init(alloc),
+            stat_bounds: List((u32, u32)).init(alloc),
+            stat_vals: List(StatInfo).init(alloc),
+            stat_idx: Map(u64, u32).init(alloc),
+            real_in: List((u32, u32)).init(alloc),
+            real_out: List((u32, u32)).init(alloc),
+            real_idx: Map(u64, u32).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let StatMemo {
+            pool,
+            stat_bounds,
+            stat_vals,
+            stat_idx,
+            real_in,
+            real_out,
+            real_idx,
+        } = self
+        pool.deinit()
+        stat_bounds.deinit()
+        stat_vals.deinit()
+        stat_idx.deinit()
+        real_in.deinit()
+        real_out.deinit()
+        real_idx.deinit()
+    }
+
+    pub fn stat(self: &mut Self, env: &Env, path: []u8) Abort!StatInfo {
+        let h = fnv1a(path)
+        if self.stat_idx.get(&h) is Some(slot) {
+            let idx = *slot as usize
+            if self.stat_bounds.get(idx) is Some(b) {
+                let p = self.pool.as_slice().slice(b.0 as usize, b.1 as usize) ?? ""
+                if p == path {
+                    return Ok(*self.stat_vals.get(idx)?)
+                }
+            }
+            return Ok(stat_now(env, path))
+        }
+        let info = stat_now(env, path)
+        let s0 = u32.try_from(self.pool.len())?
+        put(&mut self.pool, path)?
+        let s1 = u32.try_from(self.pool.len())?
+        let slot = u32.try_from(self.stat_vals.len())?
+        self.stat_bounds.push((s0, s1))?
+        self.stat_vals.push(info)?
+        let _ = self.stat_idx.insert(h, slot)?
+        Ok(info)
+    }
+
+    pub fn realpath(self: &mut Self, path: []u8, out: &mut List(u8)) Abort!bool {
+        let h = fnv1a(path)
+        if self.real_idx.get(&h) is Some(slot) {
+            let idx = *slot as usize
+            if self.real_in.get(idx) is Some(b) and self.real_out.get(idx) is Some(rb) {
+                let p = self.pool.as_slice().slice(b.0 as usize, b.1 as usize) ?? ""
+                if p == path {
+                    if rb.1 == rb.0 { return Ok(false) }
+                    let r = self.pool.as_slice().slice(rb.0 as usize, rb.1 as usize) ?? ""
+                    put(out, r)?
+                    return Ok(true)
+                }
+            }
+            return Ok(inputs.realpath_now(path, out))
+        }
+        defer var buf = List(u8).init(out.alloc)
+        let ok = inputs.realpath_now(path, &mut buf)
+        let i0 = u32.try_from(self.pool.len())?
+        put(&mut self.pool, path)?
+        let i1 = u32.try_from(self.pool.len())?
+        let o0 = u32.try_from(self.pool.len())?
+        if ok { put(&mut self.pool, &buf)? }
+        let o1 = u32.try_from(self.pool.len())?
+        let slot = u32.try_from(self.real_in.len())?
+        self.real_in.push((i0, i1))?
+        self.real_out.push((o0, o1))?
+        let _ = self.real_idx.insert(h, slot)?
+        if ok { put(out, &buf)? }
+        Ok(ok)
+    }
+}
+
+/// Canonical options needed to key a member's fast-check entry.
+pub const CheckKeyOpts = struct {
+    pub opt_level: u8,
+    pub debug: bool,
+    pub leak_check_ord: u64,
+    pub target: ?[]u8,
+    pub cpu: ?[]u8,
+    pub target_features: ?[]u8,
+    pub stdlib: ?[]u8,
+    pub search_paths: [][]u8,
+    pub package_cache: ?[]u8,
+    pub features_canon: []u8,
+    pub no_default_features: bool,
+    pub all_features: bool,
+    pub options_canon: []u8,
+    pub c_malloc_ord: u64,
+    pub pie_val: bool,
+    pub pie_set: bool,
+    pub main_stack: ?u64,
+}
+
+fn push_opt(parts: &mut List(u8), v: ?[]u8) Abort!void {
+    match v {
+        Some(x) => {
+            buildcache.push_word(parts, "1")?
+            buildcache.push_word(parts, x)
+        },
+        None => buildcache.push_word(parts, "0"),
+    }
+}
+
+fn flag(parts: &mut List(u8), b: bool) Abort!void {
+    buildcache.push_word(parts, if b { "1" } else { "0" })
+}
+
+/// Builds the shared prefix of fast-check keys for one `charmi check` command.
+pub fn key_prefix(env: &Env, ws_root: []u8, o: &CheckKeyOpts, out: &mut List(u8)) Abort!bool {
+    out.clear()
+    defer var comp = List(u8).init(env.allocator())
+    if not buildcache.compiler_id(env, &mut comp) { return Ok(false) }
+    buildcache.push_word(out, "fastcheck")?
+    buildcache.push_word(out, &comp)?
+    defer var ws_real = List(u8).init(env.allocator())
+    if inputs.realpath_now(if ws_root.len == 0 { "." } else { ws_root }, &mut ws_real) {
+        buildcache.push_word(out, &ws_real)?
+    } else {
+        buildcache.push_word(out, ws_root)?
+    }
+    buildcache.word_u64(out, o.opt_level as u64)?
+    flag(out, o.debug)?
+    buildcache.word_u64(out, o.leak_check_ord)?
+    push_opt(out, o.target)?
+    push_opt(out, o.cpu)?
+    if o.cpu is Some(c) and c == "native" { targets.host_cpu_words(out)? }
+    push_opt(out, o.target_features)?
+    push_opt(out, o.stdlib)?
+    buildcache.word_u64(out, o.search_paths.len as u64)?
+    var has_rel = false
+    if o.stdlib is Some(s) and not mem.starts_with(s, "/") { has_rel = true }
+    if o.package_cache is Some(p) and not mem.starts_with(p, "/") { has_rel = true }
+    for d in o.search_paths {
+        buildcache.push_word(out, d)?
+        if not mem.starts_with(d, "/") { has_rel = true }
+    }
+    push_opt(out, o.package_cache)?
+    if has_rel {
+        defer var cwd = List(u8).init(env.allocator())
+        if not sys.cwd_into(&mut cwd) { return Ok(false) }
+        buildcache.push_word(out, &cwd)?
+    }
+    buildcache.push_word(out, o.features_canon)?
+    flag(out, o.no_default_features)?
+    flag(out, o.all_features)?
+    buildcache.push_word(out, o.options_canon)?
+    buildcache.word_u64(out, o.c_malloc_ord)?
+    flag(out, o.pie_val)?
+    flag(out, o.pie_set)?
+    buildcache.word_u64(out, match o.main_stack { Some(n) => n +% 1, None => 0 })?
+    buildstore.env_words(env, out)?
+    Ok(true)
+}
+
+/// Computes the 64-hex fast-check cache key for member `pkg_dir`.
+pub fn member_key(prefix: []u8, pkg_dir: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    defer var parts = List(u8).init(out.alloc)
+    put(&mut parts, prefix)?
+    defer var real = List(u8).init(out.alloc)
+    if inputs.realpath_now(if pkg_dir.len == 0 { "." } else { pkg_dir }, &mut real) {
+        buildcache.push_word(&mut parts, &real)?
+    } else {
+        buildcache.push_word(&mut parts, pkg_dir)?
+    }
+    buildcache.digest(&parts, out)?
+    Ok()
+}
+
+fn join_path(a: []u8, b: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if a.len != 0 and a != "." {
+        put(out, a)?
+        if not mem.ends_with(a, "/") { put(out, "/")? }
+    }
+    put(out, b)
+}
+
+fn stat_matches(
+    now: StatInfo,
+    want_op: u8,
+    want_kind: u8,
+    want_sz: u64,
+    want_s: i64,
+    want_ns: u32,
+) bool {
+    if want_op == STAT_MISSING { return not now.exists }
+    if not now.exists { return false }
+    if want_op == STAT_FILE {
+        return now.kind == STAT_FILE and
+            now.size == want_sz and
+            now.mtime_secs == want_s and
+            now.mtime_nanos == want_ns
+    }
+    if want_op == STAT_DIR {
+        return now.kind == STAT_DIR and now.mtime_secs == want_s and now.mtime_nanos == want_ns
+    }
+    now.kind == want_kind and
+        now.size == want_sz and
+        now.mtime_secs == want_s and
+        now.mtime_nanos == want_ns
+}
+
+/// Returns true iff `fc_key` has a valid fast-check entry whose build entry
+/// still exists and whose recorded input stats + realpaths still match.
+pub fn hit(env: &Env, memo: &mut StatMemo, fc_key: []u8) Abort!bool {
+    if fc_key.len == 0 { return Ok(false) }
+    defer var data = List(u8).init(env.allocator())
+    if not buildcache.load_here(env, "build", fc_key, &mut data) { return Ok(false) }
+    let d = data.as_slice()
+    if not mem.starts_with(d, MAGIC) { return Ok(false) }
+    var rd = Rd { at: MAGIC.len, bad: false }
+    let bkey = buildcache.at(d, rd.bytes(d))
+    if rd.bad or bkey.len == 0 { return Ok(false) }
+    defer var ep = List(u8).init(env.allocator())
+    buildcache.entry_path(env, "build", bkey, &mut ep)?
+    if not memo.stat(env, &ep)?.exists { return Ok(false) }
+    let n_stats = rd.r_u32(d)
+    var i: u32 = 0
+    while i < n_stats and not rd.bad {
+        let want_op = rd.r_u8(d)
+        let path = buildcache.at(d, rd.bytes(d))
+        var want_kind: u8 = STAT_MISSING
+        var want_sz: u64 = 0
+        var want_s: i64 = 0
+        var want_ns: u32 = 0
+        if want_op != STAT_MISSING {
+            want_kind = rd.r_u8(d)
+            want_sz = rd.r_u64(d)
+            // SAFETY: restoring the exact i64 bit pattern serialized in `store`.
+            want_s = unsafe { @bit_cast(i64, rd.r_u64(d)) }
+            want_ns = rd.r_u32(d)
+        }
+        if rd.bad { return Ok(false) }
+        let now = memo.stat(env, path)?
+        if not stat_matches(now, want_op, want_kind, want_sz, want_s, want_ns) { return Ok(false) }
+        i +%= 1
+    }
+    let n_reals = rd.r_u32(d)
+    defer var real = List(u8).init(env.allocator())
+    i = 0
+    while i < n_reals and not rd.bad {
+        let path = buildcache.at(d, rd.bytes(d))
+        let want = buildcache.at(d, rd.bytes(d))
+        if rd.bad { return Ok(false) }
+        real.clear()
+        let ok = memo.realpath(path, &mut real)?
+        if want.len == 0 {
+            if ok { return Ok(false) }
+        } else if not ok or real.as_slice() != want {
+            return Ok(false)
+        }
+        i +%= 1
+    }
+    Ok(rd.done(d))
+}
+
+const StatCheck = struct {
+    op: u8,
+    path_start: u32,
+    path_len: u32,
+    info: StatInfo,
+}
+
+const RealCheck = struct {
+    in_start: u32,
+    in_len: u32,
+    out_start: u32,
+    out_len: u32,
+}
+
+fn add_pool(pool: &mut List(u8), s: []u8) Abort!(u32, u32) {
+    let a = u32.try_from(pool.len())?
+    put(pool, s)?
+    Ok((a, u32.try_from(s.len)?))
+}
+
+fn add_stat_check(
+    env: &Env,
+    pool: &mut List(u8),
+    seen: &mut Map(u64, u32),
+    checks: &mut List(StatCheck),
+    path: []u8,
+    op: u8,
+) Abort!bool {
+    defer var abs = List(u8).init(env.allocator())
+    let key_path: []u8 = if path.len > 0 and driver_abspath(path, &mut abs) {
+        abs.as_slice()
+    } else {
+        path
+    }
+    let h = fnv1a(key_path)
+    if seen.get(&h) is Some(idx) {
+        let i = *idx as usize
+        if checks.get(i) is Some(c) {
+            let existing = pool
+                .as_slice()
+                .slice(c.path_start as usize, (c.path_start +% c.path_len) as usize)
+                ?? ""
+            if existing == key_path {
+                // Upgrade STAT_ANY to a stricter check if needed.
+                if c.op == STAT_ANY and (op == STAT_FILE or op == STAT_DIR) {
+                    if not c.info.exists or c.info.kind != op { return Ok(false) }
+                    if checks.get_mut(i) is Some(cm) { cm.op = op }
+                }
+                return Ok(true)
+            }
+        }
+        return Ok(false)
+    }
+    let info = stat_now(env, key_path)
+    if op == STAT_MISSING and info.exists { return Ok(false) }
+    if op == STAT_FILE and (not info.exists or info.kind != STAT_FILE) { return Ok(false) }
+    if op == STAT_DIR and (not info.exists or info.kind != STAT_DIR) { return Ok(false) }
+    if op == STAT_ANY and not info.exists { return Ok(false) }
+    let (ps, pl) = add_pool(pool, key_path)?
+    let slot = u32.try_from(checks.len())?
+    checks.push(StatCheck { op: op, path_start: ps, path_len: pl, info: info })?
+    let _ = seen.insert(h, slot)?
+    Ok(true)
+}
+
+fn driver_abspath(p: []u8, out: &mut List(u8)) bool {
+    out.clear()
+    defer var raw = List(u8).init(out.alloc)
+    if mem.starts_with(p, "/") {
+        if raw.extend_from_slice(p).is_err() { return false }
+    } else {
+        defer var cwd = List(u8).init(out.alloc)
+        if not sys.cwd_into(&mut cwd) { return false }
+        if raw.extend_from_slice(&cwd).is_err() or
+            raw.extend_from_slice("/").is_err() or
+            raw.extend_from_slice(p).is_err() {
+            return false
+        }
+    }
+    project.normpath(&raw, out).is_ok()
+}
+
+fn add_stat_if_present_or_missing(
+    env: &Env,
+    pool: &mut List(u8),
+    seen: &mut Map(u64, u32),
+    checks: &mut List(StatCheck),
+    path: []u8,
+    want_kind: u8,
+) Abort!bool {
+    defer var abs = List(u8).init(env.allocator())
+    let kp: []u8 = if path.len > 0 and driver_abspath(path, &mut abs) {
+        abs.as_slice()
+    } else {
+        path
+    }
+    let info = stat_now(env, kp)
+    let op = if not info.exists {
+        STAT_MISSING
+    } else if info.kind == want_kind {
+        want_kind
+    } else {
+        STAT_ANY
+    }
+    add_stat_check(env, pool, seen, checks, kp, op)
+}
+
+/// Test-only seam (D-2550): when set, `store` appends `TEST_EDIT_TEXT` to the
+/// file this variable names after the check and before the entry is
+/// written: a save racing the check, without timing.
+pub const TEST_EDIT_VAR: []u8 = "CHARMI_TEST_FASTCHECK_EDIT"
+const TEST_EDIT_TEXT: []u8 = "\n@ edited during the check\n"
+
+fn run_test_edit_hook(env: &Env) void {
+    let path = env.vars().get(TEST_EDIT_VAR) ?? return
+    if path.len == 0 { return }
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_into(path, &mut text).is_err() { return }
+    if text.extend_from_slice(TEST_EDIT_TEXT).is_err() { return }
+    let _ = env.fs().write_file(path, &text)
+}
+
+/// Whether every question of `fast_log` (the check's input log) still has
+/// the answer the check got.
+fn answers_still_hold(env: &Env, fast_log: []u8) Abort!bool {
+    defer var ds = Diagnostics.init(env.allocator())
+    defer var now = List(u8).init(env.allocator())
+    var rd = Rd.init()
+    while rd.at < fast_log.len and not rd.bad {
+        let op = rd.r_u8(fast_log)
+        let arg = buildcache.at(fast_log, rd.bytes(fast_log))
+        let ans = buildcache.at(fast_log, rd.bytes(fast_log))
+        if rd.bad { return Ok(false) }
+        now.clear()
+        inputs.answer_now(env, &mut ds, op, arg, &mut now)?
+        if now.as_slice() != ans { return Ok(false) }
+    }
+    Ok(not rd.bad)
+}
+
+/// Stores a fast-check entry for member `pkg_dir` after a clean `check`
+/// (exit 0, zero diagnostics).
+pub fn store(
+    env: &Env,
+    fc_key: []u8,
+    ws_root: []u8,
+    pkg_dir: []u8,
+    build_key: []u8,
+    fast_log: []u8,
+) Abort!void {
+    if fc_key.len == 0 or build_key.len == 0 { return Ok() }
+    run_test_edit_hook(env)
+    defer var pool = List(u8).init(env.allocator())
+    defer var seen = Map(u64, u32).init(env.allocator())
+    defer var checks = List(StatCheck).init(env.allocator())
+    defer var reals = List(RealCheck).init(env.allocator())
+    defer var pbuf = List(u8).init(env.allocator())
+
+    let root = if ws_root.len == 0 { "." } else { ws_root }
+    join_path(root, "charmi.toml", &mut pbuf)?
+    if not add_stat_check(env, &mut pool, &mut seen, &mut checks, &pbuf, STAT_FILE)? {
+        return Ok()
+    }
+    join_path(root, "charmi.lock", &mut pbuf)?
+    if not add_stat_if_present_or_missing(
+        env,
+        &mut pool,
+        &mut seen,
+        &mut checks,
+        pbuf.as_slice(),
+        STAT_FILE,
+    )? {
+        return Ok()
+    }
+    let dir = if pkg_dir.len == 0 { "." } else { pkg_dir }
+    join_path(dir, "charmi.toml", &mut pbuf)?
+    if not add_stat_check(env, &mut pool, &mut seen, &mut checks, &pbuf, STAT_FILE)? {
+        return Ok()
+    }
+    if not add_stat_check(env, &mut pool, &mut seen, &mut checks, dir, STAT_DIR)? { return Ok() }
+    join_path(dir, "src", &mut pbuf)?
+    if not add_stat_if_present_or_missing(
+        env,
+        &mut pool,
+        &mut seen,
+        &mut checks,
+        pbuf.as_slice(),
+        STAT_DIR,
+    )? {
+        return Ok()
+    }
+
+    var rd = Rd.init()
+    while rd.at < fast_log.len and not rd.bad {
+        let op = rd.r_u8(fast_log)
+        let arg = buildcache.at(fast_log, rd.bytes(fast_log))
+        let ans = buildcache.at(fast_log, rd.bytes(fast_log))
+        if rd.bad { return Ok() }
+        if op == inputs.OP_TREE or
+            op == inputs.OP_CSYMS or
+            op == inputs.OP_CFACTS or
+            op == inputs.OP_ISLINK or
+            op == inputs.OP_READLINK {
+            return Ok()
+        }
+        if op == inputs.OP_REALPATH {
+            let (is0, il0) = add_pool(&mut pool, arg)?
+            let (os0, ol0) = if ans == "!" { (0u32, 0u32) } else { add_pool(&mut pool, ans)? }
+            reals.push(RealCheck { in_start: is0, in_len: il0, out_start: os0, out_len: ol0 })?
+            continue
+        }
+        if op == inputs.OP_READ {
+            let ok = if mem.starts_with(ans, "!") {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_MISSING)?
+            } else {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_FILE)?
+            }
+            if not ok { return Ok() }
+            continue
+        }
+        if op == inputs.OP_EMBED {
+            let sep = mem.index_of(arg, 0) ?? return Ok()
+            let ep = arg.slice(sep +% 1, arg.len) ?? return Ok()
+            let ok = if mem.starts_with(ans, "!") {
+                add_stat_if_present_or_missing(
+                    env,
+                    &mut pool,
+                    &mut seen,
+                    &mut checks,
+                    ep,
+                    STAT_FILE,
+                )?
+            } else {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, ep, STAT_FILE)?
+            }
+            if not ok { return Ok() }
+            continue
+        }
+        if op == inputs.OP_LISTDIR or op == inputs.OP_LISTMODS or op == inputs.OP_DIRNAMES {
+            let ok = if mem.starts_with(ans, "!") {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_MISSING)?
+            } else {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_DIR)?
+            }
+            if not ok { return Ok() }
+            continue
+        }
+        if op == inputs.OP_ISFILE {
+            let ok = if ans == "1" {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_FILE)?
+            } else {
+                add_stat_if_present_or_missing(
+                    env,
+                    &mut pool,
+                    &mut seen,
+                    &mut checks,
+                    arg,
+                    STAT_ANY,
+                )?
+            }
+            if not ok { return Ok() }
+            continue
+        }
+        if op == inputs.OP_ISDIR {
+            let ok = if ans == "1" {
+                add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, STAT_DIR)?
+            } else {
+                add_stat_if_present_or_missing(
+                    env,
+                    &mut pool,
+                    &mut seen,
+                    &mut checks,
+                    arg,
+                    STAT_ANY,
+                )?
+            }
+            if not ok { return Ok() }
+            continue
+        }
+        if op == inputs.OP_EXISTS {
+            let want = if ans == "1" { STAT_ANY } else { STAT_MISSING }
+            if not add_stat_check(env, &mut pool, &mut seen, &mut checks, arg, want)? {
+                return Ok()
+            }
+            continue
+        }
+        if op == inputs.OP_KIND {
+            if not add_stat_if_present_or_missing(
+                env,
+                &mut pool,
+                &mut seen,
+                &mut checks,
+                arg,
+                STAT_ANY,
+            )? {
+                return Ok()
+            }
+            continue
+        }
+        return Ok()
+    }
+    if rd.bad { return Ok() }
+    // The stats above were taken after the check read its inputs: a file
+    // saved in between would pair this clean result with the new stat.  The
+    // answers are re-asked after the stats, so an edit before a stat changes
+    // an answer (no entry) and one after it changes the stat (a later miss).
+    if not answers_still_hold(env, fast_log)? { return Ok() }
+
+    defer var payload = List(u8).init(env.allocator())
+    put(&mut payload, MAGIC)?
+    buildcache.w_bytes(&mut payload, build_key)?
+    buildcache.w_u32(&mut payload, u32.try_from(checks.len())?)?
+    for c in checks.as_slice() {
+        let p = pool.as_slice().slice(c.path_start as usize, (c.path_start +% c.path_len) as usize)
+            ?? ""
+        buildcache.w_u8(&mut payload, c.op)?
+        buildcache.w_bytes(&mut payload, p)?
+        if c.op != STAT_MISSING {
+            buildcache.w_u8(&mut payload, c.info.kind)?
+            buildcache.w_u64(&mut payload, c.info.size)?
+            // SAFETY: reinterpreting i64 bit pattern as u64 for little-endian serialization.
+            buildcache.w_u64(&mut payload, unsafe { @bit_cast(u64, c.info.mtime_secs) })?
+            buildcache.w_u32(&mut payload, c.info.mtime_nanos)?
+        }
+    }
+    buildcache.w_u32(&mut payload, u32.try_from(reals.len())?)?
+    for r in reals.as_slice() {
+        let ip = pool.as_slice().slice(r.in_start as usize, (r.in_start +% r.in_len) as usize) ?? ""
+        let op = if r.out_len == 0 {
+            ""
+        } else {
+            pool.as_slice().slice(r.out_start as usize, (r.out_start +% r.out_len) as usize) ?? ""
+        }
+        buildcache.w_bytes(&mut payload, ip)?
+        buildcache.w_bytes(&mut payload, op)?
+    }
+    let _ = buildcache.store_here(env, "build", fc_key, &payload)
+    Ok()
+}

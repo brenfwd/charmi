@@ -46,8 +46,8 @@ ALLOWED = {
 # from a table, a renderer), with where: the scan cannot follow the call.
 HELPED_ELSEWHERE: dict[str, str] = {
     "T049": "sema/ffi.charmi:check_ffi_type: `Some(prob.help)` goes to `error_full`",
-    "B001": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
-    "B002": "borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "B001": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
+    "B002": "checkers/borrow_fn/threads.charmi:report_conflict: the code is a variable; `help` is set there",
     "D030": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_error(FORBID_CODE, ..)`",
     "W009": "fmt/lint.charmi: the rule's `help` is set with `ds.set_help(id, h)` after `open_warning(LINT_CODE, ..)`",
     "W011": "linearity.charmi:warn_dead_defers: `ds.set_help(id, ..)` ten lines below `open_warning`",
