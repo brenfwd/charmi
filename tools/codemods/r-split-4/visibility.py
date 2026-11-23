@@ -6,6 +6,9 @@ origin/r-split-4) are aligned line by line with their visibility stripped (diffl
 import difflib, os, re, subprocess, sys
 
 os.chdir(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+sys.path.insert(0, "tools")
+from trunk import ORIGIN_TRUNK  # noqa: E402
+
 REF = sys.argv[1] if len(sys.argv) > 1 else "origin/r-split-4"
 VIS = re.compile(r"^( *)(pub mut |pub |)(.*)$")
 RANK = {"": 0, "pub ": 1, "pub mut ": 2}
@@ -20,7 +23,7 @@ def split(lines):
     return [VIS.match(line).group(1, 3, 2) for line in lines]
 
 
-base = git("merge-base", "origin/master", REF).strip()
+base = git("merge-base", ORIGIN_TRUNK, REF).strip()
 for path in git("diff", "--name-only", base, REF, "--", "charmc/src").split():
     if not os.path.exists(path):
         continue
