@@ -25,3 +25,11 @@ class PinToolCachesTests(unittest.TestCase):
             import test_fmt_charmc
             importlib.reload(test_fmt_charmc)
             self.assertNotEqual(os.environ.get("CHARMI_LLVM_LIBC_CACHE", ""), "")
+
+    def test_every_charmc_test_module_gets_the_pin_from_the_package(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CHARMI_LLVM_LIBC_CACHE", None)
+            import importlib
+            import tests.charmc
+            importlib.reload(tests.charmc)
+            self.assertNotEqual(os.environ.get("CHARMI_LLVM_LIBC_CACHE", ""), "")
