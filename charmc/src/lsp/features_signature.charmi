@@ -1,0 +1,394 @@
+import diagnostics.Abort
+import diagnostics.NONE
+import frontend.ast
+// features_signature: features: signature help.
+import lsp.analysis.Analysis
+import lsp.features.add
+import lsp.features.byte
+import lsp.features.u32_of
+import lsp.features_completion_members.R_TYPE
+import lsp.features_completion_members.def_state
+import lsp.features_decl_text.fn_signature_parts
+import lsp.features_decl_text.write_type
+import lsp.features_hover.word_at
+import lsp.features_navigation.occ_def
+import lsp.index
+import lsp.index.Index
+import lsp.index.follow
+import lsp.index_declare.member_lookup
+import lsp.index_declare.members_of
+import lsp.index_walk.is_ident
+import lsp.jsonrpc
+import sema.types
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+/// Inside the arguments of an annotation `@A(..)` at `off`: (the struct
+/// type def of `A`, the index of the argument at `off`), or None.
+pub fn annotation_at(alloc: mem.Allocator, an: &Analysis, ix: &Index, text: []u8, off: u32) Abort!?(
+    u32,
+    u32,
+) {
+    let (paren, active) = open_call_at(alloc, text, off)? ?? return Ok(None)
+    let p = paren as usize
+    let (s, e) = word_at(text, paren) ?? return Ok(None)
+    if (e as usize) != p { return Ok(None) }
+    // `@json.field(`: the name's first part, back over `part.` (D-1760).
+    var first = s
+    while first > 1 and byte(text, (first as usize) - 1) == ast.NAME_DOT {
+        let (ps, _) = word_at(text, first - 1) ?? return Ok(None)
+        if ps == first - 1 { return Ok(None) }
+        first = ps
+    }
+    if first == 0 or byte(text, (first as usize) - 1) != 64 { return Ok(None) }
+    let d = occ_def(ix, s)
+    if d == NONE { return Ok(None) }
+    let (st, t) = def_state(an, ix, d)?
+    if st != R_TYPE { return Ok(None) }
+    Ok(Some((t, active)))
+}
+
+/// The field of annotation type `t` that the argument whose `.` is at `dot`
+/// gives: `name = .` names it; the first positional argument is the first
+/// field.  NONE when neither.
+pub fn annotation_field(
+    alloc: mem.Allocator,
+    ix: &Index,
+    text: []u8,
+    dot: u32,
+    t: u32,
+    active: u32,
+) u32 {
+    var k = dot as usize
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if k > 0 and byte(text, k - 1) == 61 {
+        k -= 1
+        while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+        let (s, e) = word_at(text, u32_of(k)) ?? return NONE
+        let name = text.slice(s as usize, e as usize) ?? return NONE
+        return member_lookup(ix, t, name, 0)
+    }
+    if active != 0 { return NONE }
+    defer var ms = List(u32).init(alloc)
+    if members_of(ix, t, &mut ms) is Err(_) { return NONE }
+    for m in ms.as_slice() {
+        if ix.def(m) is Some(x) and x.kind == index.K_FIELD { return m }
+    }
+    NONE
+}
+
+/// (offset of the `(`, index of the argument at `off`) of the innermost
+/// call parenthesis still open at `off`.
+pub fn open_call_at(alloc: mem.Allocator, text: []u8, off: u32) Abort!?(u32, u32) {
+    let n = if (off as usize) < text.len { off as usize } else { text.len }
+    // (bracket << 56) | (offset << 24) | commas
+    errdefer var opens = List(u64).init(alloc)
+    var i: usize = 0
+    var bad = false
+    while i < n {
+        let c = byte(text, i)
+        if (c == 47 and byte(text, i +% 1) == 47) or (c == 92 and byte(text, i +% 1) == 92) {
+            let rest = text.slice(i, text.len) ?? ""
+            let nl = mem.index_of(rest, 10) ?? rest.len
+            if i +% nl >= n {
+                bad = true
+                break
+            }
+            i = i +% nl +% 1
+            continue
+        }
+        let p = if i > 0 { byte(text, i - 1) } else { 0 }
+        if c == 34 or (c == 39 and not (i > 0 and is_ident(p) and p != 98)) {
+            let q = c
+            i +%= 1
+            while i < n and byte(text, i) != q and byte(text, i) != 10 {
+                if byte(text, i) == 92 { i +%= 1 }
+                i +%= 1
+            }
+            if i >= n {
+                bad = true
+                break
+            }
+            i +%= 1
+            continue
+        }
+        if c == 40 or c == 91 or c == 123 {
+            opens.push(((c as u64) << 56) | (((i as u64) & 0xffffffff) << 24))?
+        } else if c == 41 or c == 93 or c == 125 {
+            let want: u64 = if c == 41 { 40 } else if c == 93 { 91 } else { 123 }
+            var k = opens.len()
+            while k > 0 and ((opens[k - 1]) >> 56) != want { k -= 1 }
+            if k == 0 { opens.clear() } else { opens.truncate(k - 1) }
+        } else if c == 44 {
+            let last = opens.len() -% 1
+            if opens.get_mut(last) is Some(t) { *t +%= 1 }
+        }
+        i +%= 1
+    }
+    let top = *(opens.last() ?? &0)
+    opens.deinit()
+    if bad or top == 0 or (top >> 56) != 40 { return Ok(None) }
+    Ok(Some((((top >> 24) & 0xffffffff).truncate(u32), (top & 0xffffff).truncate(u32))))
+}
+
+// The function def a call's callee word names (its occurrence, else the
+// one function of that name in the file).
+pub fn callee_def(ix: &Index, text: []u8, s: u32, e: u32) u32 {
+    let oi = index.occurrence_at(ix, s)
+    if oi != NONE and ix.occs.get(oi as usize) is Some(o) and o.start == s and o.end == e {
+        return o.def
+    }
+    let w = text.slice(s as usize, e as usize) ?? ""
+    var d = NONE
+    var i: u32 = 0
+    for x in ix.defs.as_slice() {
+        if index.is_fn_kind(x.kind) and ix.pool.get(x.name) == w {
+            if d != NONE { return NONE }
+            d = i
+        }
+        i +%= 1
+    }
+    d
+}
+
+pub fn drops_self(ix: &Index, text: []u8, kind: u8, s: u32) bool {
+    if kind != index.K_METHOD { return false }
+    var k = s as usize
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if k == 0 or byte(text, k - 1) != b'.' { return false }
+    let (rs, _) = word_at(text, u32_of(k - 1)) ?? return true
+    let rd = occ_def(ix, rs)
+    let rk = match ix.def(rd) { Some(y) => y.kind, None => 0 }
+    not (index.is_type_kind(rk) or rk == index.K_CONST)
+}
+
+/// A signature part a call may leave out: `comptime T: type` (D-1833); a closure bound `comptime F: fn(..) R` that a
+/// later part, one of the NUL-separated `later`, has as its whole type (`f: F`, D-2690); or an interface-constrained
+/// `comptime S: Source` that a later part has as its type, behind `&`, `[]` or `*` or not (`src: &S`).
+pub fn is_type_param_part(part: []u8, later: []u8) bool {
+    if not mem.starts_with(part, "comptime ") { return false }
+    if mem.ends_with(part, ": type") { return true }
+    let decl = part.slice(COMPTIME_PREFIX_LEN, part.len) ?? return false
+    let colon = mem.index_of(decl, COLON) ?? return false
+    let bound = mem.starts_with(decl.slice(colon, decl.len) ?? "", ": fn(")
+    let name = decl.slice(0, colon) ?? return false
+    var rest = later
+    while rest.len > 0 {
+        let z = mem.index_of(rest, 0) ?? rest.len
+        let q = rest.slice(0, z) ?? ""
+        if not mem.starts_with(q, "comptime ") and part_type_names(q, name, not bound) {
+            return true
+        }
+        rest = rest.slice(if z < rest.len { z +% 1 } else { z }, rest.len) ?? ""
+    }
+    false
+}
+
+/// The signature part `q` (`src: &S`) has the type `name`, or with `through_refs` also `&name`, `&mut name`, `[]name`,
+/// `[]mut name`, `*name` or `*mut name`.
+pub fn part_type_names(q: []u8, name: []u8, through_refs: bool) bool {
+    let colon = mem.index_of(q, COLON) ?? return false
+    var ty = q.slice(colon +% 2, q.len) ?? return false
+    if through_refs {
+        for prefix in TYPE_PREFIXES {
+            if mem.starts_with(ty, prefix) {
+                ty = ty.slice(prefix.len, ty.len) ?? return false
+                break
+            }
+        }
+    }
+    mem.eql(ty, name)
+}
+
+/// The reference, slice and pointer prefixes a left-out type parameter's source may have (D-1833), longest first.
+pub const TYPE_PREFIXES: [6][]u8 = ["&mut ", "&", "[]mut ", "[]", "*mut ", "*"]
+
+/// `"comptime ".len`.
+pub const COMPTIME_PREFIX_LEN: usize = 9
+
+/// Whether the call whose `(` is at `paren` leaves out its comptime type arguments (D-1833): its first argument is a
+/// value (`&mut a`, a literal, a local or a parameter, a call of a function, a field access), not a type.
+pub fn omits_type_args(ix: &Index, text: []u8, paren: u32) bool {
+    var i = (paren as usize) +% 1
+    while i < text.len and is_blank(byte(text, i)) { i +%= 1 }
+    let c = byte(text, i)
+    // nothing written yet: the common case is a value, so show the first run-time parameter
+    if c == CLOSE_PAREN or c == COMMA or i >= text.len { return true }
+    if c == AMP or c == QUOTE or c == APOSTROPHE or c == MINUS or (c >= DIGIT_0 and c <= DIGIT_9) {
+        return true
+    }
+    if not is_ident(c) { return false }
+    // the last word of a path `a.b.c`
+    let (s0, e0) = word_at(text, u32_of(i)) ?? return false
+    var s = s0
+    var e = e0
+    var dotted = false
+    while byte(text, e as usize) == DOT and is_ident(byte(text, (e as usize) +% 1)) {
+        let (s1, e1) = word_at(text, e +% 1) ?? return false
+        s = s1
+        e = e1
+        dotted = true
+    }
+    let x = ix.def(follow(ix, callee_def(ix, text, s, e))) ?? return false
+    if byte(text, e as usize) == OPEN_PAREN {
+        // a call of a function (a lower-case name: `List(u32)` is a type constructor) is a value
+        let name = text.slice(s as usize, e as usize) ?? ""
+        return index.is_fn_kind(x.kind) and byte(name, 0) >= LOWER_A
+    }
+    if dotted { return x.kind == index.K_FIELD }  // `p.x`; `mod.Type` is a type
+    // a local `const U = u32` may be a type: not a sign either way
+    not x.type_param and
+        (x.kind == index.K_PARAM or
+            x.kind == index.K_LET or
+            x.kind == index.K_VAR or
+            x.kind == index.K_BINDING)
+}
+
+pub const DOT: u8 = 46
+
+pub const OPEN_PAREN: u8 = 40
+
+pub const LOWER_A: u8 = 97
+
+pub const AMP: u8 = 38
+
+pub const QUOTE: u8 = 34
+
+pub const APOSTROPHE: u8 = 39
+
+pub const MINUS: u8 = 45
+
+pub const COMMA: u8 = 44
+
+pub const COLON: u8 = 58
+
+pub const CLOSE_PAREN: u8 = 41
+
+pub const DIGIT_0: u8 = 48
+
+pub const DIGIT_9: u8 = 57
+
+pub fn is_blank(c: u8) bool { c == 32 or c == 9 or c == 10 or c == 13 }  // space, tab, newline, return
+
+pub fn signature_help(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
+    let ix = &an.ix
+    let (paren, active0) = open_call_at(out.alloc, text, off)? ?? return add(out, "null")
+    var j = paren as usize
+    while j > 0 and (byte(text, j - 1) == b' ' or byte(text, j - 1) == 9) { j -= 1 }
+    if j == 0 { return add(out, "null") }
+    let (s, e) = word_at(text, u32_of(j - 1)) ?? return add(out, "null")
+    if (e as usize) != j { return add(out, "null") }
+    var d = follow(ix, callee_def(ix, text, s, e))
+    defer var head = out.new_like()
+    defer var parts = out.new_like()
+    defer var tail = out.new_like()
+    let is_fn = match ix.def(d) { Some(x) => index.is_fn_kind(x.kind), None => false }
+    var dropped = false
+    if is_fn {
+        let _ = fn_signature_parts(an, ix, d, &mut head, &mut parts, &mut tail)?
+        let k = match ix.def(d) { Some(x) => x.kind, None => 0 }
+        dropped = drops_self(ix, text, k, s)
+    } else {
+        // A C function pointer or a Charmi `fn` value: its type (phase 6a, D-333).
+        var ft = match ix.def(d) { Some(x) => x.hir_ty, None => None }
+        if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
+            ft = match index.type_at(ix, s) {
+                Some((_, te, ty, _)) => if te == e { Some(ty) } else { None },
+                None => None,
+            }
+            if not fn_type_parts(an, ft, &mut head, &mut parts, &mut tail)? {
+                return add(out, "null")
+            }
+        }
+        d = NONE
+    }
+    var ps = parts.as_slice()
+    if dropped and mem.starts_with(ps, "self") {
+        ps = match mem.index_of(ps, 0) { Some(z) => ps.slice(z +% 1, ps.len) ?? "", None => "" }
+    }
+    defer var label = out.new_like()
+    defer var params = out.new_like()
+    add(&mut label, head.as_slice())?
+    var np: u32 = 0
+    var last_rest = false
+    var at: usize = 0
+    // A call that leaves out its comptime type arguments (D-1833): argument k fills the k-th other parameter.
+    let omitted = is_fn and omits_type_args(ix, text, paren)
+    var active = active0
+    var runtime_seen: u32 = 0
+    var mapped = not omitted
+    while ps.len > 0 and at <= ps.len {
+        let rest = ps.slice(at, ps.len) ?? ""
+        let z = mem.index_of(rest, 0) ?? rest.len
+        let part = rest.slice(0, z) ?? ""
+        if np > 0 {
+            add(&mut label, ", ")?
+            add(&mut params, ",")?
+        }
+        add(&mut params, "{\"label\":[")?
+        jsonrpc.put_u64(&mut params, label.len() as u64)?
+        add(&mut params, ",")?
+        jsonrpc.put_u64(&mut params, (label.len() +% part.len) as u64)?
+        add(&mut params, "]}")?
+        add(&mut label, part)?
+        last_rest = mem.starts_with(part, "...")
+        if not mapped and not is_type_param_part(part, ps.slice(at +% z, ps.len) ?? "") {
+            if runtime_seen == active0 {
+                active = np
+                mapped = true
+            }
+            runtime_seen +%= 1
+        }
+        np +%= 1
+        at = at +% z +% 1
+    }
+    add(&mut label, tail.as_slice())?
+    if not mapped and np > 0 { active = np -% 1 }  // more arguments than run-time parameters: the last one
+    if np == 0 {
+        active = 0
+    } else if active >= np and last_rest {
+        active = np -% 1
+    }
+    add(out, "{\"signatures\":[{\"label\":")?
+    jsonrpc.put_str(out, label.as_slice())?
+    add(out, ",\"parameters\":[")?
+    add(out, params.as_slice())?
+    add(out, "]")?
+    if ix.doc(d) is Some(doc) {
+        add(out, ",\"documentation\":{\"kind\":\"markdown\",\"value\":")?
+        jsonrpc.put_str(out, doc)?
+        add(out, "}")?
+    }
+    add(out, "}],\"activeSignature\":0,\"activeParameter\":")?
+    jsonrpc.put_u64(out, active as u64)?
+    add(out, "}")?
+    Ok()
+}
+
+/// The signature parts of `fn` type `t` (false: `t` is no `fn` type).
+pub fn fn_type_parts(
+    an: &Analysis,
+    t: ?TypeId,
+    head: &mut List(u8),
+    parts: &mut List(u8),
+    tail: &mut List(u8),
+) Abort!bool {
+    let ty = t ?? return Ok(false)
+    let p = &an.res.sema ?? return Ok(false)
+    let ft = match p.ts.kind(ty) { types.Ty.Fn(f) => f, _ => return Ok(false) }
+    add(head, if ft.c_abi { "extern \"c\" fn(" } else { "fn(" })?
+    var count: u32 = 0
+    for pt in p.ts.elems(ft.params) {
+        if count > 0 { parts.push(0)? }
+        let _ = write_type(an, Some(pt), parts)?
+        count +%= 1
+    }
+    if ft.variadic {
+        if count > 0 { parts.push(0)? }
+        add(parts, "...")?
+    }
+    add(tail, ") ")?
+    let _ = write_type(an, ft.ret, tail)?
+    Ok(true)
+}

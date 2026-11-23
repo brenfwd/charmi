@@ -1,0 +1,1006 @@
+import build.embed
+import build.inputs
+import diagnostics.Abort
+import frontend.ast.Kind
+import frontend.lexer
+import lsp.analysis.Analysis
+import lsp.features.add
+import lsp.features.byte
+import lsp.features.u32_of
+import lsp.features_completion.put_doc_item
+import lsp.features_decl_text.get_node
+import lsp.features_decl_text.note
+import lsp.features_decl_text.write_type
+import lsp.features_hover.COALESCE_DOC
+import lsp.features_hover.PIPE_DOC
+import lsp.features_hover.hover_markdown
+import lsp.features_hover.short_source
+import lsp.features_hover.word_at
+import lsp.features_rename.line_of
+import lsp.index
+import lsp.index.Index
+import lsp.index_walk.is_ident
+import lsp.index_walk.is_ident_start
+import lsp.jsonrpc
+import sema.types
+// features_hover_syntax: features: hover on special syntax (for, try, `??`, pipes, errdefer, embeds, reflection, vectors).
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+/// The note of a hex byte string `x"de ad"` (decision hex-bytes-literal): how many bytes it holds.
+pub fn hex_bytes_note(text: []u8, s: u32, e: u32, notes: &mut List(u8)) Abort!void {
+    let lit = text.slice(s as usize, e as usize) ?? return Ok()
+    if lit.len < 3 or not mem.starts_with(lit, "x\"") { return Ok() }
+    var digits: u64 = 0
+    for c in lit.slice(2, lit.len) ?? "" {
+        if lexer.is_hex_digit(c) { digits +%= 1 }
+    }
+    errdefer var n = notes.new_like()
+    add(&mut n, "hex byte string: ")?
+    jsonrpc.put_u64(&mut n, digits / 2)?
+    add(&mut n, " bytes")?
+    note(notes, n.as_slice())?
+    n.deinit()
+    Ok()
+}
+
+/// `?` may return the error `src` from a function whose error type is `dst`:
+/// the same type, a `@from` lift, or an inferred set's widening.
+pub fn propagates_into(ts: &types.Types, src: TypeId, dst: TypeId) bool {
+    src == dst or ts.lift_of(dst, Some(src)).is_some() or ts.error_set_of(dst).is_some()
+}
+
+/// `E.V`, the variant a `@from` lift `l` of the enum `dst` builds.
+pub fn write_lift_variant(
+    ts: &types.Types,
+    dst: TypeId,
+    l: types.Lift,
+    out: &mut List(u8),
+) Abort!void {
+    types.write_type(ts, dst, out)?
+    add(out, ".")?
+    if ts.enum_of(dst) is Some(e) and e.variants.get(l.variant as usize) is Some(v) {
+        add(out, ts.names.get(v.name))?
+    }
+    Ok()
+}
+
+/// The error type `E` of a `E!T`.
+pub fn result_err(ts: &types.Types, t: TypeId) ?TypeId {
+    match ts.enum_of(t) {
+        Some(e) => if e.args.len >= 2 { Some(ts.elem(e.args, 1)) } else { None },
+        None => None,
+    }
+}
+
+pub fn coalesce_hover(an: &Analysis, ix: &Index, o: index.OpRec, md: &mut List(u8)) Abort!void {
+    defer var notes = md.new_like()
+    defer var code = md.new_like()
+    note(&mut notes, COALESCE_DOC)?
+    let c = index.type_of_coal(ix, o.start) as usize
+    let l = match ix.coal.get(c) { Some(t) => Some(*t), None => None }
+    let r = match ix.coal.get(c +% 1) { Some(t) => Some(*t), None => None }
+    let w = match ix.coal.get(c +% 2) { Some(t) => Some(*t), None => None }
+    var typed = false
+    if (l, r, w) is (Some(lt), Some(rt), Some(wt)) {
+        defer var res = md.new_like()
+        if write_type(an, lt.ty, &mut code)? {
+            add(&mut code, " ?? ")?
+            if write_type(an, rt.ty, &mut code)? and write_type(an, wt.ty, &mut res)? {
+                typed = true
+                errdefer var n = md.new_like()
+                add(&mut n, "result: `")?
+                add(&mut n, res.as_slice())?
+                add(&mut n, "`")?
+                note(&mut notes, n.as_slice())?
+                n.deinit()
+                let cs = code.as_slice()
+                if mem.ends_with(cs, " ?? never") {
+                    note(
+                        &mut notes,
+                        "the right-hand side leaves (`return`, `break`, `continue`) when `opt` is `None`",
+                    )?
+                } else if mem.starts_with(res.as_slice(), "?") {
+                    note(
+                        &mut notes,
+                        "the right-hand side is an option too, so the result is one (`a ?? b ?? c` chains)",
+                    )?
+                }
+                if lt.lin {
+                    note(&mut notes, "`opt` is consumed: its linear payload is moved out")?
+                }
+            }
+        }
+    }
+    if not typed {
+        code.truncate(0)
+        add(&mut code, "??")?
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+/// The constant topic of pipeline `o` (D-134), if any.
+pub fn pipe_const(ix: &Index, o: index.OpRec) ?index.ToolRec {
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_PIPE_CONST and r.start == o.start { return Some(r) }
+    }
+    None
+}
+
+/// What a constant topic is (D-133, D-134): the literal, or the constant
+/// expression and the value it folds to; nothing for another topic.
+pub fn constant_note(ix: &Index, text: []u8, o: index.OpRec, notes: &mut List(u8)) Abort!void {
+    defer var src = notes.new_like()
+    short_source(text, o.lhs_s, o.lhs_e, &mut src)?
+    defer var x = notes.new_like()
+    match pipe_const(ix, o) {
+        Some(c) => {
+            let val = index.tool_text(ix, c.b)
+            if val == src.as_slice() {
+                add(&mut x, "`_` is the literal `")?
+                add(&mut x, src.as_slice())?
+            } else {
+                add(&mut x, "`_` is the constant `")?
+                add(&mut x, src.as_slice())?
+                add(&mut x, "` = `")?
+                add(&mut x, val)?
+            }
+            add(&mut x, "` (a constant at every use)")?
+        },
+        None => if o.lit {
+            add(&mut x, "`_` is the literal `")?
+            add(&mut x, src.as_slice())?
+            add(&mut x, "` (a constant at every use)")?
+        },
+    }
+    if x.len() > 0 { note(notes, x.as_slice())? }
+    Ok()
+}
+
+pub fn pipe_hover(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    oi: u32,
+    o: index.OpRec,
+    md: &mut List(u8),
+) Abort!void {
+    defer var notes = md.new_like()
+    defer var code = md.new_like()
+    note(&mut notes, PIPE_DOC)?
+    constant_note(ix, text, o, &mut notes)?
+    errdefer var ts = md.new_like()
+    errdefer var rs = md.new_like()
+    var lin = false
+    var have_t = false
+    match pipe_const(ix, o) {
+        Some(c) => {
+            add(&mut ts, index.tool_text(ix, c.a))?
+            have_t = true
+        },
+        None => match index.type_of_span(ix, o.lhs_s, o.lhs_e) {
+            Some(lt) => {
+                have_t = write_type(an, lt.ty, &mut ts)?
+                lin = lt.lin
+            },
+            None => {},
+        },
+    }
+    var have_r = match index.type_of_span(ix, o.s, o.e) {
+        Some(wt) => write_type(an, wt.ty, &mut rs)?,
+        None => false,
+    }
+    if not have_r {
+        rs.clear()
+        have_r = match index.type_of_span(ix, o.rhs_s, o.rhs_e) {
+            Some(wt) => write_type(an, wt.ty, &mut rs)?,
+            None => false,
+        }
+    }
+    if have_t and have_r {
+        let n = index.topic_uses(ix, oi)
+        errdefer var x = md.new_like()
+        add(&mut x, "`_`: `")?
+        add(&mut x, ts.as_slice())?
+        add(&mut x, "` (")?
+        jsonrpc.put_u64(&mut x, n as u64)?
+        add(&mut x, if n == 1 { " use); result: `" } else { " uses); result: `" })?
+        add(&mut x, rs.as_slice())?
+        add(&mut x, "`")?
+        note(&mut notes, x.as_slice())?
+        x.deinit()
+        if lin {
+            note(&mut notes, "`_` is linear: the right-hand side must consume it exactly once")?
+        }
+        add(&mut code, ts.as_slice())?
+        add(&mut code, " |> ")?
+        add(&mut code, rs.as_slice())?
+    } else {
+        add(&mut code, "|>")?
+    }
+    ts.deinit()
+    rs.deinit()
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+/// On an `errdefer` keyword sema checked (D-290), or the `defer` of a
+/// `defer <call>` (D-1620): when its call runs and the linear values it names.
+pub fn errdefer_hover(ix: &Index, ed: index.ErrDeferRec, md: &mut List(u8)) Abort!void {
+    defer var notes = md.new_like()
+    if ed.binding {
+        let names = ix.pool.get(ed.names)
+        add(&mut notes, "binds ")?
+        add(&mut notes, names)?
+        if ed.every {
+            add(&mut notes, " and releases it at every exit of its block where it is still live")?
+        } else {
+            add(
+                &mut notes,
+                " and releases it at the error exits of its block where it is still live",
+            )?
+        }
+        add(
+            &mut notes,
+            ", with its type's `@release` method, else `deinit`; skipped where it was handed on (returned, moved) or released by hand",
+        )?
+        hover_markdown(
+            if ed.every { "defer let" } else { "errdefer let" },
+            notes.as_slice(),
+            None,
+            md,
+        )?
+        return Ok()
+    }
+    if ed.every {
+        add(
+            &mut notes,
+            "runs at every exit of its block after this point (the normal end, `return`, `break`, `continue`, a `?` / `try` that propagates), innermost scope first, in reverse order with the other `defer`s and `errdefer`s",
+        )?
+        let names = ix.pool.get(ed.names)
+        if names.len > 0 {
+            add(&mut notes, "  \nnames ")?
+            add(&mut notes, names)?
+            add(
+                &mut notes,
+                ": consumed by the call at an exit where they are live, skipped where they were consumed already (returned, moved on)",
+            )?
+        } else {
+            add(&mut notes, "  \nnames no linear value: runs at every exit")?
+        }
+        hover_markdown("defer", notes.as_slice(), None, md)?
+        return Ok()
+    }
+    add(
+        &mut notes,
+        "runs at the error exits of its block after this point (a `?` / `try` that propagates, `return Err(..)`, `return None`), innermost scope first, in reverse order with the `defer`s; the block's normal end, `break` and `continue` skip it",
+    )?
+    let names = ix.pool.get(ed.names)
+    if names.len > 0 {
+        add(&mut notes, "  \nnames ")?
+        add(&mut notes, names)?
+        add(
+            &mut notes,
+            ": consumed by the call at an error exit where they are live, skipped where they were consumed already",
+        )?
+    } else {
+        add(&mut notes, "  \nnames no linear value: runs at every error exit")?
+    }
+    hover_markdown("errdefer", notes.as_slice(), None, md)?
+    Ok()
+}
+
+pub fn topic_hover(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    t: index.TopicRef,
+    md: &mut List(u8),
+) Abort!void {
+    let o = *ix.ops.get(t.op as usize)?
+    defer var notes = md.new_like()
+    defer var code = md.new_like()
+    errdefer var x = md.new_like()
+    add(&mut x, "the value of the pipeline `")?
+    short_source(text, o.lhs_s, o.lhs_e, &mut x)?
+    add(&mut x, " |> ...` (line ")?
+    jsonrpc.put_u64(&mut x, line_of(text, o.start) +% 1)?
+    add(&mut x, ")")?
+    note(&mut notes, x.as_slice())?
+    x.deinit()
+    add(&mut code, "_")?
+    match pipe_const(ix, o) {
+        Some(c) => {
+            // A constant topic (D-134): its value, and its type unless untyped.
+            note(&mut notes, "a constant: every `_` is this value")?
+            let ty = index.tool_text(ix, c.a)
+            if c.flag {
+                defer var u = md.new_like()
+                add(&mut u, "untyped (`")?
+                add(&mut u, ty)?
+                add(&mut u, "`): it takes the type each use needs")?
+                note(&mut notes, u.as_slice())?
+            } else {
+                add(&mut code, ": ")?
+                add(&mut code, ty)?
+            }
+            add(&mut code, " = ")?
+            add(&mut code, index.tool_text(ix, c.b))?
+        },
+        None => match index.type_of_span(ix, o.lhs_s, o.lhs_e) {
+            Some(lt) => {
+                if lt.lin {
+                    note(
+                        &mut notes,
+                        "linear value: the right-hand side must consume it exactly once",
+                    )?
+                }
+                add(&mut code, ": ")?
+                if not write_type(an, lt.ty, &mut code)? { code.truncate(1) }
+            },
+            None => if o.lit {
+                note(&mut notes, "a literal: every `_` is this constant")?
+                add(&mut code, " = ")?
+                short_source(text, o.lhs_s, o.lhs_e, &mut code)?
+            },
+        },
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+/// `s..e` is one identifier (no occurrence there: unresolved).
+pub fn is_bare_ident(text: []u8, s: u32, e: u32) bool {
+    let w = text.slice(s as usize, e as usize) ?? ""
+    if w.len == 0 or not is_ident_start(byte(w, 0)) { return false }
+    for c in w { if not is_ident(c) { return false } }
+    true
+}
+
+// The embedded file of builtin call `b` (an `@embed_file`): (printed, real
+// path), from sema's list by the real path of the literal next to the document.
+pub fn embed_use(
+    an: &Analysis,
+    b: index.BuiltinRec,
+    which: []u8,
+    real: &mut List(u8),
+    printed: &mut List(u8),
+) Abort!bool {
+    let n = *(get_node(&an.res.ast, b.node) ?? return Ok(false))
+    let bc = match n.kind { Kind.BuiltinCall(bc) => bc, _ => return Ok(false) }
+    if an.res.ast.name(bc.name) != which { return Ok(false) }
+    let args = an.res.ast.list(bc.args)
+    if args.len == 0 { return Ok(false) }
+    let lit = match an.res.ast.get(args[0]) {
+        Some(x) => match &x.kind {
+            Kind.StrLit(sl) => an.res.ast.bytes(sl.value),
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    let p = &an.res.sema ?? return Ok(false)
+    defer var want = real.new_like()
+    let doc = an.ds.file_path(an.file)
+    var k = doc.len
+    while k > 0 and byte(doc, k -% 1) != 47 { k -%= 1 }
+    add(&mut want, doc.slice(0, k) ?? "")?
+    add(&mut want, lit)?
+    defer var r = real.new_like()
+    if not inputs.realpath_now(want.as_slice(), &mut r) { add(&mut r, want.as_slice())? }
+    var found = false
+    for e in p.hir.embedded.as_slice() {
+        if an.ds.get_text(e.real) == r.as_slice() {
+            add(real, r.as_slice())?
+            add(printed, an.ds.get_text(e.path))?
+            found = true
+            break
+        }
+    }
+    Ok(found)
+}
+
+pub fn starts_at(text: []u8, s: usize, w: []u8) bool {
+    match text.slice(s, s +% w.len) { Some(x) => x == w, None => false }
+}
+
+/// On the `linear` keyword of a `linear dyn I(b)` or the `dyn` keyword of a
+/// view conversion sema checked (D-204, D-238): the hover into `md` and its range.
+pub fn conversion_at(ix: &Index, text: []u8, off: u32, md: &mut List(u8)) Abort!?(u32, u32) {
+    defer var notes = md.new_like()
+    var i: usize = 0
+    let n = ix.tools.len()
+    while i < n {
+        let r = *(ix.tools.get(i) ?? break)
+        i +%= 1
+        if r.kind != index.TL_LDYN or index.tool_text(ix, r.c).len > 0 { continue }
+        if not (r.start <= off and off <= r.start +% 6) or
+            not starts_at(text, r.start as usize, "linear") {
+            continue
+        }
+        if r.flag {
+            note(&mut notes, "owns the erased `")?
+            add(&mut notes, index.tool_text(ix, r.b))?
+            add(&mut notes, "`")?
+        }
+        var k = i
+        var first = true
+        while k < n {
+            let c = *(ix.tools.get(k) ?? break)
+            if c.kind != index.TL_LDYN_CONSUMER or c.start != r.start or c.end != r.end { break }
+            if first {
+                note(&mut notes, "consumed exactly once by `")?
+            } else {
+                add(&mut notes, ", `")?
+            }
+            add(&mut notes, index.tool_text(ix, c.a))?
+            add(&mut notes, "`")?
+            first = false
+            k +%= 1
+        }
+        if not first { add(&mut notes, ", which unbox it through the function table")? }
+        note(&mut notes, "linear value: must be consumed exactly once (spec 3.5)")?
+        hover_markdown(index.tool_text(ix, r.a), notes.as_slice(), None, md)?
+        return Ok(Some((r.start, r.start +% 6)))
+    }
+    for r in ix.tools.as_slice() {
+        if r.kind != index.TL_VIEW { continue }
+        if not (r.start <= off and off <= r.start +% 3) or
+            not starts_at(text, r.start as usize, "dyn") {
+            continue
+        }
+        let conc = index.tool_text(ix, r.b)
+        if conc.len > 0 {
+            note(&mut notes, "a view of `")?
+            add(&mut notes, conc)?
+            add(&mut notes, "` (erased) through its function table for `")?
+            add(&mut notes, view_iface(index.tool_text(ix, r.a)))?
+            add(&mut notes, "`")?
+        }
+        let tx = index.tool_text(ix, r.c)
+        if tx.len > 0 { note(&mut notes, tx)? }
+        note(
+            &mut notes,
+            if r.flag {
+                "a mutable `dyn` view: two pointers, affine like `&mut T` (moved, not copied; reborrowed for calls), borrow-checked as a view (spec 3.5, 4.4)"
+            } else {
+                "a shared `dyn &` view: free and copyable like `&T`, two pointers, borrow-checked as a view (spec 3.5, 4.4)"
+            },
+        )?
+        hover_markdown(index.tool_text(ix, r.a), notes.as_slice(), None, md)?
+        return Ok(Some((r.start, r.start +% 3)))
+    }
+    Ok(None)
+}
+
+/// The interface of a printed view type (`dyn &mut io.Writer` -> `io.Writer`).
+pub fn view_iface(t: []u8) []u8 {
+    var k: usize = 0
+    if starts_at(t, 0, "dyn ") { k = 4 }
+    if starts_at(t, k, "&mut ") { k +%= 5 } else if starts_at(t, k, "&") { k +%= 1 }
+    t.slice(k, t.len) ?? t
+}
+
+pub fn this_or_error_hover(
+    an: &Analysis,
+    ix: &Index,
+    b: index.BuiltinRec,
+    this: bool,
+    md: &mut List(u8),
+) Abort!void {
+    defer var code = md.new_like()
+    defer var notes = md.new_like()
+    if this {
+        note(
+            &mut notes,
+            "`@This()`: the innermost enclosing `struct` / `enum` type expression, like `Self` (spec 6.3)",
+        )?
+        let t = index.tool_at(ix, index.TL_THIS, b.start, b.end)
+        match ix.tools.get(t as usize) {
+            Some(r) => {
+                let kind = index.tool_text(ix, r.b)
+                if r.flag { add(&mut code, "linear ")? }
+                add(
+                    &mut code,
+                    if kind == "Struct" {
+                        "struct"
+                    } else if kind == "Enum" {
+                        "enum"
+                    } else {
+                        "type"
+                    },
+                )?
+                add(&mut code, " ")?
+                add(&mut code, index.tool_text(ix, r.a))?
+                note(&mut notes, "kind: `TypeKind.")?
+                add(&mut notes, kind)?
+                add(&mut notes, "`")?
+            },
+            None => add(&mut code, "@This()")?,
+        }
+    } else {
+        note(
+            &mut notes,
+            "`@compile_error(msg)`: fails compilation with `msg` when it is evaluated (spec 6.1)",
+        )?
+        let t = index.tool_at(ix, index.TL_COMPILE_ERROR, b.start, b.end)
+        match ix.tools.get(t as usize) {
+            Some(r) => {
+                add(&mut code, "@compile_error(\"")?
+                add(&mut code, index.tool_text(ix, r.a))?
+                add(&mut code, "\")")?
+                note(&mut notes, "evaluated here: error C0005")?
+            },
+            None => {
+                let n = *get_node(&an.res.ast, b.node)?
+                var lit = false
+                if n.kind is Kind.BuiltinCall(bc) and an.res.ast.list(bc.args).len == 1 {
+                    if an.res.ast.get(*an.res.ast.list(bc.args).get(0)?) is Some(a) {
+                        if a.kind is Kind.StrLit(sl) {
+                            add(&mut code, "@compile_error(\"")?
+                            add(&mut code, an.res.ast.bytes(sl.value))?
+                            add(&mut code, "\")")?
+                            note(&mut notes, "not evaluated here")?
+                            lit = true
+                        }
+                    }
+                }
+                if not lit { add(&mut code, "@compile_error(msg)")? }
+            },
+        }
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+pub fn embed_hover(an: &Analysis, ix: &Index, b: index.BuiltinRec, md: &mut List(u8)) Abort!void {
+    let doc =
+        "`@embed_file(\"path\")`: the bytes of a file, read by the compiler, as a constant (spec 6.1)"
+    defer var real = md.new_like()
+    defer var printed = md.new_like()
+    defer var notes = md.new_like()
+    defer var code = md.new_like()
+    note(&mut notes, doc)?
+    let st = index.type_of_span(ix, b.start, b.end)
+    let typed = match st { Some(t) => write_type(an, t.ty, &mut code)?, None => false }
+    if not embed_use(an, b, "embed_file", &mut real, &mut printed)? or not typed {
+        code.clear()
+        add(&mut code, "@embed_file(\"path\") &[N]u8")?
+        note(&mut notes, "not embedded here")?
+    } else {
+        // `&[N]u8`: N bytes.
+        let c = code.as_slice()
+        var size: []u8 = "?"
+        defer var nb = md.new_like()
+        if mem.starts_with(c, "&[") {
+            var q: usize = 2
+            while q < c.len and byte(c, q) >= 48 and byte(c, q) <= 57 { q +%= 1 }
+            let digits = c.slice(2, q) ?? ""
+            add(&mut nb, digits)?
+            add(&mut nb, if digits == "1" { " byte" } else { " bytes" })?
+            size = nb.as_slice()
+        }
+        defer var x = md.new_like()
+        add(&mut x, "embeds `")?
+        add(&mut x, printed.as_slice())?
+        add(&mut x, "` (")?
+        add(&mut x, size)?
+        add(&mut x, ")")?
+        note(&mut notes, x.as_slice())?
+        if not mem.ends_with(real.as_slice(), printed.as_slice()) {
+            x.clear()
+            add(&mut x, "real path: `")?
+            add(&mut x, real.as_slice())?
+            add(&mut x, "`")?
+            note(&mut notes, x.as_slice())?
+        }
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+/// `@embed_dir(...)` (D-1909): the doc, the type, and how many files and bytes the
+/// tree embedded (counted from sema's list of build inputs below the directory).
+pub fn embed_dir_hover(an: &Analysis, b: index.BuiltinRec, md: &mut List(u8)) Abort!void {
+    defer var real = md.new_like()
+    defer var printed = md.new_like()
+    defer var notes = md.new_like()
+    defer var code = md.new_like()
+    note(
+        &mut notes,
+        "`@embed_dir(\"path\", include = [..], exclude = [..], hidden = true)`: the files below a directory, read by the compiler, as a constant `std.embed.Dir` (spec 6.1)",
+    )?
+    if not embed_use(an, b, "embed_dir", &mut real, &mut printed)? {
+        add(&mut code, "@embed_dir(\"path\") std.embed.Dir")?
+        note(&mut notes, "not embedded here")?
+    } else {
+        add(&mut code, "@embed_dir(\"")?
+        add(&mut code, printed.as_slice())?
+        add(&mut code, "\") std.embed.Dir")?
+        var count: usize = 0
+        var bytes: u64 = 0
+        if (&an.res.sema) is Some(p) {
+            for e in p.hir.embedded.as_slice() {
+                let ep = an.ds.get_text(e.path)
+                if ep.len > printed.len() and
+                    mem.starts_with(ep, printed.as_slice()) and
+                    byte(ep, printed.len()) == 47 and
+                    embed.is_regular(an.ds.get_text(e.real)) {
+                    count +%= 1
+                    bytes +%= e.size
+                }
+            }
+        }
+        defer var x = md.new_like()
+        add(&mut x, "embeds `")?
+        add(&mut x, printed.as_slice())?
+        add(&mut x, "` (")?
+        embed_dir_count(&mut x, count)?
+        add(&mut x, if count == 1 { " file, " } else { " files, " })?
+        embed.size_text(&mut x, bytes)?
+        add(&mut x, ")")?
+        note(&mut notes, x.as_slice())?
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+pub fn embed_dir_count(out: &mut List(u8), n: usize) Abort!void {
+    var digits: [24]u8 = [0u8] ** 24
+    var i: usize = 24
+    var v = n
+    if v == 0 { return add(out, "0") }
+    while v > 0 and i > 0 {
+        i -%= 1
+        digits[i] = (48 +% (v % 10)).truncate(u8)
+        v = v / 10
+    }
+    let all: []u8 = &digits
+    add(out, all.slice(i, 24) ?? "")
+}
+
+pub const MEMBER_TYPES: [_][2][]u8 = [
+    ["linear", "bool"],
+    ["view", "bool"],
+    ["size", "usize"],
+    ["align", "usize"],
+    ["name", "[]u8"],
+    ["kind_of", "TypeKind"],
+    ["fields", "[]Field"],
+    ["variants", "[]Variant"],
+    ["decls", "[]Decl"],
+    ["has", "fn([]u8) bool"],
+    ["child", "type"],
+    ["MIN", "comptime_int"],
+    ["MAX", "comptime_int"],
+    ["BITS", "comptime_int"],
+    ["signed", "bool"],
+    ["copyable", "bool"],
+    ["INF", "float"],
+    ["NAN", "float"],
+    ["EPSILON", "float"],
+    ["MIN_POSITIVE", "float"],
+    ["lanes", "usize"],
+    ["send", "bool"],
+    ["sync", "bool"],
+    ["result", "type"],
+    ["niche", "?B"],
+    ["private_fields", "usize"],
+    ["unit", "[]u8"],
+    ["params", "type"],
+    ["", ""],
+]
+
+/// A reflection member (D-154): its type and value (`usize = 8`) or, for a
+/// member answered several times, each distinct answer.
+pub fn reflect_hover(ix: &Index, first: index.ToolRec, md: &mut List(u8)) Abort!void {
+    let member = index.tool_text(ix, first.b)
+    let text = index.tool_text(ix, first.c)
+    var rtype: []u8 = ""
+    for mt in &MEMBER_TYPES {
+        if member.len > 0 and mt[0] == member { rtype = mt[1] }
+    }
+    let float_only = member is "INF" | "NAN" | "EPSILON" | "MIN_POSITIVE"
+    if float_only or ((member == "MAX" or member == "MIN") and first.flag) {
+        rtype = index.tool_text(ix, first.a)
+    }
+    // The distinct lines, "\n"-separated.
+    defer var shown = md.new_like()
+    defer var line = md.new_like()
+    var n: usize = 0
+    for r in ix.tools.as_slice() {
+        if r.kind != index.TL_REFLECT or r.start != first.start or r.end != first.end { continue }
+        line.clear()
+        add(&mut line, "`")?
+        add(&mut line, index.tool_text(ix, r.a))?
+        add(&mut line, ".")?
+        add(&mut line, member)?
+        add(&mut line, "`")?
+        let v = index.tool_text(ix, r.c)
+        if v.len > 0 {
+            add(&mut line, " = ")?
+            add(&mut line, v)?
+        }
+        var dup = false
+        var a: usize = 0
+        var k: usize = 0
+        let sv = shown.as_slice()
+        while k < sv.len {
+            if byte(sv, k) == 10 {
+                if (sv.slice(a, k) ?? "") == line.as_slice() { dup = true }
+                a = k +% 1
+            }
+            k +%= 1
+        }
+        if dup { continue }
+        add(&mut shown, line.as_slice())?
+        add(&mut shown, "\n")?
+        n +%= 1
+    }
+    defer var code = md.new_like()
+    defer var notes = md.new_like()
+    add(&mut code, rtype)?
+    let listy = member == "fields" or member == "variants" or member == "decls"
+    if n == 1 and text.len > 0 and not listy {
+        add(&mut code, " = ")?
+        add(&mut code, text)?
+    } else if n == 1 and text.len > 0 {
+        note(&mut notes, text)?
+    }
+    note(&mut notes, "reflection member `")?
+    add(&mut notes, member)?
+    add(&mut notes, "` of `")?
+    add(&mut notes, index.tool_text(ix, first.a))?
+    add(&mut notes, "` (spec 3.2)")?
+    if n > 1 {
+        note(&mut notes, "answered for each instance or `comptime for` iteration:")?
+        var a: usize = 0
+        var k: usize = 0
+        var m: usize = 0
+        let sv = shown.as_slice()
+        while k < sv.len {
+            if byte(sv, k) == 10 {
+                if m < 8 { note(&mut notes, sv.slice(a, k) ?? "")? }
+                m +%= 1
+                a = k +% 1
+            }
+            k +%= 1
+        }
+        if n > 8 {
+            note(&mut notes, "... and ")?
+            jsonrpc.put_u64(&mut notes, (n -% 8) as u64)?
+            add(&mut notes, " more")?
+        }
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok()
+}
+
+pub const VECTOR_MEMBERS: [_][4][]u8 = [
+    ["splat", "V.splat(x: T) V", "every lane `x`", "t"],
+    ["from_array", "V.from_array(a: [N]T) V", "the lanes of an array", "t"],
+    [
+        "load",
+        "V.load(xs: []T, at: usize) ?V",
+        "`xs[at..at + N]`, or None past the end of `xs`",
+        "t",
+    ],
+    [
+        "load_unchecked",
+        "V.load_unchecked(xs: []T, at: usize) V",
+        "unsafe: `at + N <= xs.len` is the caller's proof",
+        "t",
+    ],
+    [
+        "try_from",
+        "V.try_from(v: Vector(N, U)) ?V",
+        "every lane converted exactly, else None (a NaN lane is None)",
+        "t",
+    ],
+    ["Index", "V.Index", "`Range(usize, 0, N - 1)`: a lane index that needs no proof", "t"],
+    ["to_array", "to_array() [N]T", "the lanes as an array", "v"],
+    ["get", "get(i: usize) ?T", "lane `i`, or None when `i >= N`", "v"],
+    [
+        "shuffle",
+        "shuffle(b: V, idx: [M]u32) Vector(M, T)",
+        "lanes of `self` (indices below N) and `b` (N to 2N - 1); the indices are constants",
+        "v",
+    ],
+    [
+        "swizzle",
+        "swizzle(idx: [M]u32) Vector(M, T)",
+        "lanes of `self` picked by constant indices",
+        "v",
+    ],
+    [
+        "store",
+        "store(xs: []mut T, at: usize) bool",
+        "writes the lanes to `xs[at..at + N]`; false (nothing written) past the end",
+        "v",
+    ],
+    [
+        "store_unchecked",
+        "store_unchecked(xs: []mut T, at: usize) void",
+        "unsafe: `at + N <= xs.len` is the caller's proof",
+        "v",
+    ],
+    [
+        "bit_cast",
+        "bit_cast(U) U",
+        "the same bits as another vector or scalar of the same size",
+        "v",
+    ],
+    ["truncate", "truncate(U) Vector(N, U)", "each lane wrapped to a narrower integer type", "i"],
+    ["checked_add", "checked_add(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_sub", "checked_sub(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_mul", "checked_mul(b: V) ?V", "None when some lane overflows", "i"],
+    ["checked_div", "checked_div(b: V) ?V", "None when some lane divides by 0 or is MIN / -1", "i"],
+    ["checked_rem", "checked_rem(b: V) ?V", "None when some lane divides by 0 or is MIN % -1", "i"],
+    [
+        "saturating_add",
+        "saturating_add(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "saturating_sub",
+        "saturating_sub(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "saturating_mul",
+        "saturating_mul(b: V) V",
+        "lane-wise, clamped at the lane type's bounds",
+        "i",
+    ],
+    [
+        "shl_wrapping",
+        "shl_wrapping(n: V) V",
+        "lane-wise shift by `n` masked to the lane width",
+        "i",
+    ],
+    [
+        "shr_wrapping",
+        "shr_wrapping(n: V) V",
+        "lane-wise shift by `n` masked to the lane width",
+        "i",
+    ],
+    ["min", "min(b: V) V", "the lane-wise smaller", "i"],
+    ["max", "max(b: V) V", "the lane-wise larger", "i"],
+    ["clamp", "clamp(lo: V, hi: V) V", "each lane limited to [lo, hi]", "i"],
+    ["count_ones", "count_ones() V", "set bits per lane", "i"],
+    ["leading_zeros", "leading_zeros() V", "leading zero bits per lane", "i"],
+    ["trailing_zeros", "trailing_zeros() V", "trailing zero bits per lane", "i"],
+    ["byte_swap", "byte_swap() V", "bytes of each lane reversed", "i"],
+    ["reverse_bits", "reverse_bits() V", "bits of each lane reversed", "i"],
+    ["reduce_add_wrapping", "reduce_add_wrapping() T", "the wrapping sum of the lanes", "i"],
+    ["reduce_mul_wrapping", "reduce_mul_wrapping() T", "the wrapping product of the lanes", "i"],
+    ["reduce_min", "reduce_min() T", "the smallest lane", "i"],
+    ["reduce_max", "reduce_max() T", "the largest lane", "i"],
+    ["reduce_and", "reduce_and() T", "the lanes AND-ed", "im"],
+    ["reduce_or", "reduce_or() T", "the lanes OR-ed", "im"],
+    ["reduce_xor", "reduce_xor() T", "the lanes XOR-ed", "im"],
+    ["sqrt", "sqrt() V", "IEEE square root per lane", "f"],
+    ["floor", "floor() V", "per lane", "f"],
+    ["ceil", "ceil() V", "per lane", "f"],
+    ["trunc", "trunc() V", "per lane", "f"],
+    ["round", "round() V", "per lane, ties away from zero", "f"],
+    ["round_even", "round_even() V", "per lane, ties to even", "f"],
+    ["abs", "abs() V", "per lane", "f"],
+    ["copysign", "copysign(b: V) V", "the magnitude of `self` with the sign of `b`, per lane", "f"],
+    ["minimum", "minimum(b: V) V", "IEEE 754-2019 minimum per lane (a NaN wins, -0.0 < 0.0)", "f"],
+    ["maximum", "maximum(b: V) V", "IEEE 754-2019 maximum per lane", "f"],
+    ["fma", "fma(b: V, c: V) V", "`self * b + c` rounded once, per lane", "f"],
+    ["reduce_add", "reduce_add() T", "the lanes added in order from -0.0 (no reassociation)", "f"],
+    ["reduce_mul", "reduce_mul() T", "the lanes multiplied in order", "f"],
+    ["reduce_minimum", "reduce_minimum() T", "the IEEE minimum of the lanes", "f"],
+    ["reduce_maximum", "reduce_maximum() T", "the IEEE maximum of the lanes", "f"],
+    [
+        "select",
+        "select(a: Vector(N, T), b: Vector(N, T)) Vector(N, T)",
+        "lane k of `a` where this mask is true, else of `b`",
+        "m",
+    ],
+    ["all", "all() bool", "every lane is true", "m"],
+    ["any", "any() bool", "some lane is true", "m"],
+    ["count", "count() Range(u32, 0, N + 1)", "how many lanes are true", "m"],
+    ["to_bits", "to_bits() uN", "lane k is bit k (an unsigned integer of at least N bits)", "m"],
+]
+
+pub fn has_char(s: []u8, c: u8) bool { mem.index_of(s, c).is_some() }
+
+/// The vector type of `t` (through references and an Option): its lane type, or NONE.
+pub fn vector_elem(an: &Analysis, t0: TypeId) ?(TypeId, TypeId) {
+    let p = &an.res.sema ?? return None
+    var t = t0
+    for n in 0..16 {
+        match p.ts.kind(t) {
+            types.Ty.Ref(r) => { t = r.to },
+            _ => break,
+        }
+    }
+    if p.ts.enum_of(t) is Some(en) and types.is_option(&p.ts, t) {
+        for v in en.variants.as_slice() {
+            if v.payload is Some(pt) { t = pt }
+        }
+    }
+    match p.ts.kind(t) {
+        types.Ty.Vector(v) => Some((t, v.elem)),
+        _ => None,
+    }
+}
+
+/// The group letter of the value members of a vector with lane type `elem`.
+pub fn vector_group(an: &Analysis, elem: TypeId) u8 {
+    let p = &an.res.sema ?? return 109
+    match p.ts.kind(elem) {
+        types.Ty.Int(_) => 105,
+        types.Ty.Float(_) => 102,
+        _ => 109,
+    }
+}
+
+/// A vector member under `off` (`reduce_add` in `v.reduce_add()`,
+/// `splat` in `V.splat(x)`): its range and hover.
+pub fn vector_member_at(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut List(u8)) Abort!?(
+    u32,
+    u32,
+) {
+    let (ws, we) = word_at(text, off) ?? return Ok(None)
+    let name = text.slice(ws as usize, we as usize) ?? return Ok(None)
+    var row: ?[4][]u8 = None
+    for r in &VECTOR_MEMBERS { if r[0] == name { row = Some(r) } }
+    let r = row ?? return Ok(None)
+    var k = ws as usize
+    while k > 0 and (byte(text, k -% 1) == b' ' or byte(text, k -% 1) == 9) { k -%= 1 }
+    if k < 2 or byte(text, k -% 1) != b'.' { return Ok(None) }
+    let dot = u32_of(k -% 1)
+    var vt: ?(TypeId, TypeId) = None
+    if has_char(r[3], 116) and index.type_at(ix, ws) is Some((_, _, ty, _)) {
+        vt = vector_elem(an, ty)
+    }
+    if vt.is_none() {
+        if index.type_at(ix, dot -% 1) is Some((_, e, ty, _)) and e <= dot {
+            vt = vector_elem(an, ty)
+        }
+        if vt is Some((_, el)) {
+            if not has_char(r[3], 116) and
+                not has_char(r[3], 118) and
+                not has_char(r[3], vector_group(an, el)) {
+                return Ok(None)
+            }
+        }
+    }
+    let (v, _) = vt ?? return Ok(None)
+    defer var notes = md.new_like()
+    note(&mut notes, r[2])?
+    add(&mut notes, " (spec 3.6)")?
+    note(&mut notes, "member of `")?
+    let _ = write_type(an, v, &mut notes)?
+    add(&mut notes, "`")?
+    hover_markdown(r[1], notes.as_slice(), None, md)?
+    Ok(Some((ws, we)))
+}
+
+/// Method completion for a vector value with lane type `elem`.
+pub fn vector_method_items(an: &Analysis, elem: TypeId, out: &mut List(u8)) Abort!void {
+    let g = vector_group(an, elem)
+    var first = true
+    for pass in 0u8..2 {
+        for r in &VECTOR_MEMBERS {
+            let ok = if pass == 0 {
+                has_char(r[3], 118)
+            } else {
+                has_char(r[3], g) and not has_char(r[3], 118)
+            }
+            if not ok { continue }
+            put_doc_item(r[0], 2, r[1], r[2], "1", first, out)?
+            first = false
+        }
+    }
+    Ok()
+}
+
+pub const FMT_SIGNATURE: []u8 = "pub fn fmt(comptime f: []u8, comptime args: ..Ast(.Expr)) Tokens"

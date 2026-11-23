@@ -1,0 +1,508 @@
+import build.driver
+import diagnostics
+// audit_index: audit: indexing a module's unsafe sites and comments.
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.NodeId
+import frontend.lexer
+import frontend.lexer.TokenArena
+import sema.macros
+import std.collections.List
+import std.collections.Set
+import std.mem
+import support.omap.BitSet
+import tools.audit.add
+import tools.audit_model.AstSite
+import tools.audit_model.FileIndex
+import tools.audit_model.Indexes
+import tools.audit_model.Scope
+import tools.audit_model.Template
+
+pub fn len32(n: usize) Abort!u32 {
+    match u32.try_from(n) { Some(x) => Ok(x), None => Err(Abort.Internal) }
+}
+
+pub fn scope_less(ix: &Indexes, a: &u32, b: &u32) bool {
+    let sa = ix.scopes.get(*a as usize) ?? return false
+    let sb = ix.scopes.get(*b as usize) ?? return false
+    if sa.start != sb.start { return sa.start < sb.start }
+    if sa.end != sb.end { return sa.end > sb.end }
+    *a < *b
+}
+
+/// Sorts the file's scopes by (start, -end) into `ix.order`.
+pub fn finish(ix: &mut Indexes, fi: &mut FileIndex) Abort!void {
+    defer var idx = List(u32).init(ix.order.alloc)
+    for k in fi.scopes_from..fi.scopes_to {
+        idx.push(k)?
+    }
+    let r = idx.sort_by_ctx(ix, scope_less)
+    if r is Err(_) {
+        return Err(Abort.Internal)
+    }
+    fi.order_from = len32(ix.order.len())?
+    for s in idx.as_slice() {
+        let st = ix.scopes.get(s as usize)?.start
+        ix.order.push(s)?
+        ix.starts.push(st)?
+    }
+    fi.order_to = len32(ix.order.len())?
+    Ok()
+}
+
+/// `fi.by_key[(kind, start, end)]`: the last such site of the file.
+pub fn ast_site_at(ix: &Indexes, fi: &FileIndex, is_fn: bool, start: u32, end: u32) ?AstSite {
+    var found: ?AstSite = None
+    for k in fi.sites_from..fi.sites_to {
+        let a = *(ix.sites.get(k as usize) ?? break)
+        if a.is_fn == is_fn and a.start == start and a.end == end { found = Some(a) }
+    }
+    found
+}
+
+/// The innermost scope holding `offset`, or -1.  Scopes nest, so the
+/// last scope starting at or before `offset` is the innermost candidate;
+/// if it ended already, its ancestors are tried.
+pub fn scope_at(ix: &Indexes, fi: &FileIndex, offset: u32) i64 {
+    // bisect_right over starts[order_from..order_to]
+    var lo = fi.order_from
+    var hi = fi.order_to
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        let s = *(ix.starts.get(mid as usize) ?? return -1)
+        if offset < s { hi = mid } else { lo = mid +% 1 }
+    }
+    if lo == fi.order_from { return -1 }
+    var k: i64 = (*(ix.order.get((lo -% 1) as usize) ?? return -1)) as i64
+    while k >= 0 {
+        let s = ix.scope(k) ?? return -1
+        if s.start <= offset and offset < s.end { return k }
+        k = s.parent
+    }
+    -1
+}
+
+pub fn template_less(ix: &Indexes, a: &Template, b: &Template) bool {
+    let _ = ix
+    a.keyword < b.keyword
+}
+
+pub fn qualify(ds: &mut Diagnostics, parent: Text, name: []u8) Abort!Text {
+    if parent.len == 0 { return ds.text(name) }
+    let m = ds.mark()
+    ds.push_text(parent)?
+    ds.push(".")?
+    ds.push(name)?
+    Ok(ds.since(m))
+}
+
+pub fn is_unsafe_kw(ds: &Diagnostics, tk: &TokenArena, t: ast.TokId) bool {
+    let tok = tk.get(t.i) ?? return false
+    let kw = match tok.kind { lexer.Kind.Kw => true, _ => false }
+    kw and ds.get_text(tok.text) == "unsafe"
+}
+
+pub fn tok_is(ds: &Diagnostics, tk: &TokenArena, t: ast.TokId, text: []u8) bool {
+    let tok = tk.get(t.i) ?? return false
+    ds.get_text(tok.text) == text
+}
+
+/// Records each `unsafe` keyword a `quote` template writes, with what
+/// follows it (a brace group: a block; `fn`: a function), iteratively.
+pub fn scan_quote(
+    ar: &Ast,
+    tk: &TokenArena,
+    ds: &Diagnostics,
+    ix: &mut Indexes,
+    parts: ast.Range,
+    scope: i64,
+) Abort!void {
+    defer var work = List(ast.Range).init(ix.templates.alloc)
+    work.push(parts)?
+    while work.len() > 0 {
+        let cur = ar.list(work.pop() ?? break)
+        for i in 0..cur.len {
+            let part = *(cur.get(i) ?? break)
+            let node = ar.get(part)?
+            match node.kind {
+                ast.Kind.QuoteTok(q) => if is_unsafe_kw(ds, tk, q.tok) {
+                    var is_fn = false
+                    if cur.get(i +% 1) is Some(nx) and ar.get(*nx)?.kind is ast.Kind.QuoteTok(q2) {
+                        is_fn = tok_is(ds, tk, q2.tok, "fn")
+                    }
+                    let start = tk.get(q.tok.i)?.span.start
+                    ix.templates.push(Template { keyword: start, is_fn: is_fn, scope: scope })?
+                },
+                ast.Kind.QuoteGroup(g) => work.push(g.parts)?,
+                ast.Kind.QuoteRepeat(g) => work.push(g.parts)?,
+                _ => {},
+            }
+        }
+    }
+    Ok()
+}
+
+/// A node of the walk: the node, its scope (-1: none), its statement's
+/// start.
+pub const Work = struct {
+    node: NodeId,
+    parent: i64,
+    stmt: u32,
+}
+
+pub fn is_type_decl(ar: &Ast, v: ?NodeId) bool {
+    let n = v ?? return false
+    match (ar.get(n) ?? return false).kind {
+        ast.Kind.StructType(_) => true,
+        ast.Kind.EnumType(_) => true,
+        ast.Kind.UnionType(_) => true,
+        ast.Kind.InterfaceType(_) => true,
+        _ => false,
+    }
+}
+
+pub fn push_scope(ix: &mut Indexes, s: Scope) Abort!i64 {
+    let k = ix.scopes.len()
+    ix.scopes.push(s)?
+    match i64.try_from(k) { Some(x) => Ok(x), None => Err(Abort.Internal) }
+}
+
+/// Walks module `module` once (iteratively, each node once) and records its
+/// scopes and `unsafe` nodes into `ix`: the new file index.  Nodes made by
+/// a macro expansion are skipped: the HIR has them.  Without `tests`
+/// (`--no-tests`) the `test` blocks are not walked.
+pub fn index_module(
+    ar: &Ast,
+    tk: &TokenArena,
+    ds: &mut Diagnostics,
+    ix: &mut Indexes,
+    module: NodeId,
+    tests: bool,
+) Abort!FileIndex {
+    let mnode = *ar.get(module)?
+    let items = match mnode.kind {
+        ast.Kind.Module(m) => m.items,
+        _ => return Err(Abort.Internal),
+    }
+    let file = mnode.span.file
+    let path = match ds.file(file) { Some(f) => f.path, None => diagnostics.EMPTY }
+    var fi = FileIndex {
+        file: file,
+        path: path,
+        scopes_from: len32(ix.scopes.len())?,
+        scopes_to: 0,
+        sites_from: len32(ix.sites.len())?,
+        sites_to: 0,
+        templates_from: len32(ix.templates.len())?,
+        templates_to: 0,
+        order_from: 0,
+        order_to: 0,
+    }
+    errdefer var seen = BitSet.init(ds.alloc())
+    errdefer var signatures = BitSet.init(ds.alloc())
+    errdefer var stack = List(Work).init(ds.alloc())
+    errdefer var kids = List((u8, NodeId)).init(ds.alloc())
+    let its = ar.list(items)
+    var k = its.len
+    while k > 0 {
+        k -%= 1
+        let it = *(its.get(k) ?? break)
+        let sp = ar.span(it)?
+        stack.push(Work { node: it, parent: -1, stmt: sp.start })?
+    }
+    while stack.len() > 0 {
+        let w = stack.pop() ?? break
+        let node = *ar.get(w.node)?
+        let fresh = match seen.insert(w.node.i.raw()) {
+            Ok(b) => b,
+            Err(_) => return Err(Abort.OutOfMemory),
+        }
+        if not fresh { continue }
+        if node.span.expansion != NONE { continue }
+        let parent = w.parent
+        var scope = parent
+        var pname = diagnostics.EMPTY
+        var ptest = false
+        var pcomptime = false
+        var pevaluated = false
+        if ix.scope(parent) is Some(p) {
+            pname = p.name
+            ptest = p.test
+            pcomptime = p.comptime_
+            pevaluated = p.evaluated
+        }
+        let has_parent = parent >= 0
+        match node.kind {
+            ast.Kind.FnDecl(f) => {
+                if f.macro_origin != 0 { continue }
+                let name = qualify(ds, pname, ar.name(f.name))?
+                scope = push_scope(ix, Scope {
+                    start: node.span.start,
+                    name_start: f.name_span.start as i64,
+                    end: node.span.end,
+                    name: name,
+                    test: ptest,
+                    comptime_: has_parent and pcomptime,
+                    evaluated: false,
+                    parent: parent,
+                })?
+                // A bodiless signature of an interface defines no code (a
+                // bodiless `unsafe fn` elsewhere is an intrinsic or an
+                // extern: listed).
+                if f.unsafe_span is Some(us) and not signatures.contains(w.node.i.raw()) {
+                    ix.sites.push(AstSite {
+                        is_fn: true,
+                        start: f.name_span.start,
+                        end: f.name_span.end,
+                        keyword: us.start,
+                        scope: scope,
+                        stmt: w.stmt as i64,
+                    })?
+                }
+            },
+            ast.Kind.TestDecl(t) => {
+                if not tests { continue }
+                let m = ds.mark()
+                ds.push("test \"")?
+                ds.push(ar.bytes(t.name))?
+                ds.push("\"")?
+                let name = ds.since(m)
+                scope = push_scope(ix, Scope {
+                    start: node.span.start,
+                    name_start: -1,
+                    end: node.span.end,
+                    name: name,
+                    test: true,
+                    comptime_: false,
+                    evaluated: false,
+                    parent: parent,
+                })?
+            },
+            ast.Kind.ConstDecl(c) => {
+                let evaluated = parent < 0 or pevaluated
+                // `const T = struct { .. }` declares a type: its methods
+                // are run-time code, so the declaration is comptime only
+                // when its parent is (a value initializer is always
+                // evaluated).
+                var comptime_ = true
+                if is_type_decl(ar, c.value) { comptime_ = has_parent and pcomptime }
+                let name = qualify(ds, pname, ar.name(c.name))?
+                scope = push_scope(ix, Scope {
+                    start: node.span.start,
+                    name_start: -1,
+                    end: node.span.end,
+                    name: name,
+                    test: ptest,
+                    comptime_: comptime_,
+                    evaluated: evaluated,
+                    parent: parent,
+                })?
+            },
+            ast.Kind.ComptimeItem(_) => {
+                let evaluated = parent < 0 or pevaluated
+                scope = push_scope(ix, Scope {
+                    start: node.span.start,
+                    name_start: -1,
+                    end: node.span.end,
+                    name: pname,
+                    test: false,
+                    comptime_: true,
+                    evaluated: evaluated,
+                    parent: parent,
+                })?
+            },
+            ast.Kind.Block(b) => {
+                if b.is_comptime {
+                    scope = push_scope(ix, Scope {
+                        start: node.span.start,
+                        name_start: -1,
+                        end: node.span.end,
+                        name: pname,
+                        test: ptest,
+                        comptime_: true,
+                        evaluated: has_parent and pevaluated,
+                        parent: parent,
+                    })?
+                }
+                if b.is_unsafe and b.macro_origin == 0 {
+                    ix.sites.push(AstSite {
+                        is_fn: false,
+                        start: node.span.start,
+                        end: node.span.end,
+                        keyword: node.span.start,
+                        scope: scope,
+                        stmt: w.stmt as i64,
+                    })?
+                }
+            },
+            ast.Kind.InterfaceType(it) => {
+                for d in ar.list(it.decls) {
+                    if ar.get(d)?.kind is ast.Kind.FnDecl(fd) and
+                        fd.body.is_none() and
+                        signatures.insert(d.i.raw()) is Err(_) {
+                        return Err(Abort.Internal)
+                    }
+                }
+            },
+            ast.Kind.Quote(q) => scan_quote(ar, tk, ds, ix, q.parts, scope)?,
+            _ => {},
+        }
+        kids.clear()
+        macros.child_nodes(ar, w.node, &mut kids)?
+        if node.kind is ast.Kind.RawGroup(g) and g.block is Some(b) {
+            kids.push((0u8, b))?
+        }
+        let is_block = match node.kind { ast.Kind.Block(_) => true, _ => false }
+        var j = kids.len()
+        while j > 0 {
+            j -%= 1
+            let (_, child) = *(kids.get(j) ?? break)
+            var cstmt = w.stmt
+            if is_block { cstmt = ar.span(child)?.start }
+            stack.push(Work { node: child, parent: scope, stmt: cstmt })?
+        }
+    }
+    kids.deinit()
+    stack.deinit()
+    signatures.deinit()
+    seen.deinit()
+    fi.scopes_to = len32(ix.scopes.len())?
+    fi.sites_to = len32(ix.sites.len())?
+    fi.templates_to = len32(ix.templates.len())?
+    finish(ix, &mut fi)?
+    Ok(fi)
+}
+
+/// The lines with a comment holding `SAFETY:` and the lines holding only
+/// a comment, of each file read so far (`files[i]` the path of file i;
+/// keys `(i, line)`).
+pub const Comments = linear struct {
+    pub mut files: List(Text),
+    pub safety: Set((u32, u32)),
+    pub comment: Set((u32, u32)),
+
+    pub fn init(alloc: mem.Allocator) Comments {
+        Comments {
+            files: List(Text).init(alloc),
+            safety: Set((u32, u32)).init(alloc),
+            comment: Set((u32, u32)).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Comments { files, safety, comment } = self
+        files.deinit()
+        safety.deinit()
+        comment.deinit()
+    }
+}
+
+pub fn set_add(s: &mut Set((u32, u32)), k: (u32, u32)) Abort!void {
+    match s.insert(k) { Ok(_) => Ok(), Err(_) => Err(Abort.OutOfMemory) }
+}
+
+pub fn tok_less(c: &u8, a: &u64, b: &u64) bool {
+    let _ = c
+    *a < *b
+}
+
+// Only spaces, tabs, CRs and BOM bytes precede `start` on its line.
+pub fn line_start(text: []u8, start: usize) bool {
+    var k = start
+    while k > 0 {
+        k -%= 1
+        let c = *(text.get(k) ?? return true)
+        if c == 10 { return true }
+        if c != 32 and c != 9 and c != 13 and c != 0xef and c != 0xbb and c != 0xbf { return false }
+    }
+    true
+}
+
+/// Reads file `file`'s comments into `c` as its file `ci`.  The file is
+/// lexed again in a scratch `Diagnostics` (a file that compiled lexes; on
+/// an error the file has no comments, as charmi0's `except`).
+pub fn read_comments(ds: &Diagnostics, file: u32, ci: u32, c: &mut Comments) Abort!void {
+    defer var text = List(u8).init(ds.alloc())
+    add(&mut text, ds.file_text(file))?
+    defer var scratch = Diagnostics.init(ds.alloc())
+    defer var tk = TokenArena.init(ds.alloc())
+    defer var spans = List(u64).init(ds.alloc())
+    let fid = scratch.add_file_bytes(ds.file_path(file), &text)?
+    let lexed = lexer.lex(&mut scratch, &mut tk, fid).is_ok()
+    if lexed {
+        var t: u32 = 0
+        loop {
+            let tok = tk.get(t) ?? break
+            let skip = match tok.kind {
+                lexer.Kind.Group => true,
+                lexer.Kind.Eof => true,
+                _ => false,
+            }
+            if not skip and tok.span.end > tok.span.start {
+                spans.push(((tok.span.start as u64) << 32) | (tok.span.end as u64))?
+            }
+            t +%= 1
+        }
+        let z: u8 = 0
+        spans.sort_by_ctx(&z, tok_less)?
+        let src = text.as_slice()
+        var pos: usize = 0
+        var k: usize = 0
+        while pos < src.len {
+            let next: usize = match spans.get(k) { Some(s) => (*s >> 32) as usize, None => src.len }
+            // The gap [pos, next): whitespace and comments only.
+            while pos < next and pos < src.len {
+                let b = *(src.get(pos) ?? break)
+                if b == 47 and *(src.get(pos +% 1) ?? &0) == 47 {
+                    var end = pos
+                    while end < src.len and *(src.get(end) ?? &10) != 10 { end +%= 1 }
+                    var stop = end
+                    if stop > pos and src[stop - 1] == 13 { stop -%= 1 }
+                    let ctext = src.slice(pos, stop) ?? ""
+                    let (line, _) = scratch.line_col(fid, u32.try_from(pos) ?? 0)
+                    let key = (ci, line)
+                    if driver.contains(ctext, "SAFETY:") { set_add(&mut c.safety, key)? }
+                    if line_start(src, pos) { set_add(&mut c.comment, key)? }
+                    pos = end
+                } else {
+                    pos +%= 1
+                }
+            }
+            match spans.get(k) {
+                Some(s) => {
+                    let e = (*s & 0xffffffff) as usize
+                    if e > pos { pos = e }
+                    k +%= 1
+                },
+                None => break,
+            }
+        }
+    }
+    Ok()
+}
+
+/// `// SAFETY:` on the line, the three lines before it, or in the comment
+/// block directly above (D-436).
+pub fn has_safety(c: &Comments, ci: u32, line: u32) bool {
+    let ln = line as i64
+    if c.safety.contains(&(ci, line)) { return true }
+    var k = ln - 1
+    while k >= 1 and k >= ln - 3 {
+        if c.safety.contains(&(ci, k.truncate(u32))) { return true }
+        k -%= 1
+    }
+    k = ln - 1
+    while k >= 1 and c.comment.contains(&(ci, k.truncate(u32))) {
+        if c.safety.contains(&(ci, k.truncate(u32))) { return true }
+        k -%= 1
+    }
+    false
+}
+
+pub const GENERATED_LINE: []u8 = "// generated by charmc bindgen"
+
+pub fn none_if_empty(t: Text) ?Text { if t.len == 0 { None } else { Some(t) } }

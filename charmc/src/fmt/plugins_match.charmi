@@ -1,0 +1,767 @@
+import diagnostics.Abort
+import diagnostics.Span
+import fmt.equiv.Bound
+import fmt.pattern
+import fmt.plugins.DOT
+import fmt.plugins.Decl
+import fmt.plugins.Facts
+import fmt.plugins.Fit
+import fmt.plugins.On
+import fmt.plugins.Rule
+import fmt.plugins.Set
+import fmt.plugins.Tree
+import fmt.plugins.add
+import fmt.plugins.fact_fits
+import fmt.plugins.index_of
+import fmt.plugins.join_syms
+import fmt.plugins.parent
+import fmt.plugins.pat_of
+import fmt.plugins_read.int_lit
+import fmt.plugins_report.in_test
+import frontend.ast
+// plugins_match: plugins: matching a rule on a tree, with types.
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import std.collections.List
+import std.mem
+import support.ids
+
+pub fn span_of(a: &Ast, id: NodeId) Span {
+    a.span(id) ?? Span { file: 0, start: 0, end: 0, expansion: 0 }
+}
+
+pub fn node_at(i: u32) ?NodeId {
+    Some(NodeId { i: ids.NodeId.try_from(i) ?? return None })
+}
+
+// What the nearest binding of `name` before `at` in its function says of
+// its type: a type expression, or a value whose type it is (`let x = P { }`).
+pub const Binding = enum { Unknown, Type(NodeId), Value(NodeId) }
+
+// The binding of `name` in force at `at`: of the bindings whose scope holds
+// `at` and that are in force by then, the last; None when nothing binds `name`.
+pub fn binding_of(t: &Tree, name: []u8, at: u32) ?Binding {
+    var best: ?Binding = None
+    var best_from: u32 = 0
+    for b in t.binds {
+        if b.from > at or at < b.scope_start or at >= b.scope_end { continue }
+        if best.is_some() and b.from < best_from { continue }
+        if t.a.name(b.name) != name { continue }
+        best = Some(b.what)
+        best_from = b.from
+    }
+    best
+}
+
+// Whether `name` is a local value at `at` (a parameter or a binding of the
+// enclosing function), which hides an import of the same name.
+pub fn is_local(t: &Tree, name: []u8, at: u32) bool { binding_of(t, name, at).is_some() }
+
+// How many bindings and wrappers `declared_type` follows from one expression.
+pub const MAX_HOPS: u32 = 32
+
+// The type a `self.field` names: the `FieldDecl` of the type around `at`.
+pub fn field_type(t: &Tree, field: []u8, at: u32) ?NodeId {
+    let a = &t.a
+    var best: ?NodeId = None
+    var best_len: u32 = u32.MAX
+    var i: u32 = 0
+    while i < t.limit {
+        let id = node_at(i) ?? break
+        i +%= 1
+        let n = a.get(id) ?? continue
+        let fields = match n.kind {
+            Kind.StructType(st) => st.fields,
+            _ => continue,
+        }
+        if n.span.start > at or at >= n.span.end or n.span.end -% n.span.start >= best_len {
+            continue
+        }
+        for fd in a.list(fields) {
+            if a.get(fd) is Some(fnode) {
+                if fnode.kind is Kind.FieldDecl(d) {
+                    if a.name(d.name) == field {
+                        best = Some(d.ty)
+                        best_len = n.span.end -% n.span.start
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// The name of the innermost type declared around `at` (what `Self` is there).
+pub fn self_type(t: &Tree, at: u32) ?[]u8 {
+    var best: ?Decl = None
+    for d in t.decls.iter() {
+        if d.start > at or at >= d.end { continue }
+        if best is Some(b) {
+            if b.end -% b.start <= d.end -% d.start { continue }
+        }
+        best = Some(*d)
+    }
+    Some(t.a.name((best ?? return None).name))
+}
+
+// The full path of type expression `ty` into `out` (`?T` is `Option`, `&T`
+// is `T`, `List(u8)` is `std.collections.List` after its import); false for a
+// type without a path.
+@recursive(max_depth = 64)
+pub fn type_path(t: &Tree, imps: []u8, ty: NodeId, at: u32, out: &mut List(u8)) Abort!bool {
+    let n = t.a.get(ty) ?? return Ok(false)
+    match n.kind {
+        Kind.OptionalType(_) => {
+            add(out, "Option")?
+            Ok(true)
+        },
+        Kind.PtrType(p) => type_path(t, imps, p.pointee, at, out),
+        // `&T`, `&mut T` in a type are parsed as references
+        Kind.Unary(u) => if u.op == ast.Op.Ref or u.op == ast.Op.RefMut or u.op == ast.Op.Deref {
+            type_path(t, imps, u.operand, at, out)
+        } else {
+            Ok(false)
+        },
+        Kind.Paren(p) => type_path(t, imps, p.inner, at, out),
+        Kind.Call(c) => type_path(t, imps, c.callee, at, out),
+        _ => {
+            defer var p = List(u8).init(out.alloc)
+            if not path_of(&t.a, ty, &mut p)? { return Ok(false) }
+            if p.as_slice() == "Self" {
+                add(out, self_type(t, at) ?? return Ok(false))?
+                return Ok(true)
+            }
+            expand(imps, &p, out)?
+            Ok(true)
+        },
+    }
+}
+
+// The type of expression `e` as far as the file declares it, into `out`: a
+// local's or parameter's declared type, `self.field`'s, a struct literal's,
+// `Some(..)`'s; false when the file does not say, or after `MAX_HOPS` steps
+// (`let b = a`, `(a)`, `&a`).
+@recursive(max_depth = 64)
+pub fn declared_type(t: &Tree, imps: []u8, e: NodeId, hops: u32, out: &mut List(u8)) Abort!bool {
+    if hops >= MAX_HOPS { return Ok(false) }
+    let a = &t.a
+    let n = a.get(e) ?? return Ok(false)
+    let at = n.span.start
+    match n.kind {
+        Kind.Paren(p) => declared_type(t, imps, p.inner, hops +% 1, out),
+        Kind.Unary(u) => if u.op == ast.Op.Deref or u.op == ast.Op.Ref or u.op == ast.Op.RefMut {
+            declared_type(t, imps, u.operand, hops +% 1, out)
+        } else {
+            Ok(false)
+        },
+        Kind.StructLit(s) => type_path(t, imps, s.ty, at, out),
+        Kind.Call(c) => {
+            let callee = match a.get(c.callee) {
+                Some(cn) => match cn.kind {
+                    Kind.Name(nm) => a.name(nm.ident),
+                    _ => return Ok(false),
+                },
+                None => return Ok(false),
+            }
+            if is_local(t, callee, at) { return Ok(false) }
+            if callee == "Some" {
+                add(out, "Option")?
+                return Ok(true)
+            }
+            if callee == "Ok" or callee == "Err" {
+                add(out, "Result")?
+                return Ok(true)
+            }
+            Ok(false)
+        },
+        Kind.Field(f) => {
+            let is_self = match a.get(f.base) {
+                Some(b) => match b.kind {
+                    Kind.Name(nm) => a.name(nm.ident) == "self",
+                    _ => false,
+                },
+                None => false,
+            }
+            if not is_self { return Ok(false) }
+            let ty = field_type(t, a.name(f.name), at) ?? return Ok(false)
+            type_path(t, imps, ty, at, out)
+        },
+        Kind.Name(nm) => match binding_of(t, a.name(nm.ident), at) {
+            Some(Binding.Type(ty)) => type_path(t, imps, ty, at, out),
+            Some(Binding.Value(v)) => declared_type(t, imps, v, hops +% 1, out),
+            _ => Ok(false),
+        },
+        _ => Ok(false),
+    }
+}
+
+// Whether type path `full` is the type `want` names: the same path, or
+// `want`'s single segment is `full`'s last (`Option`, `List`).
+pub fn type_is(full: []u8, want: []u8) bool {
+    if full == want { return true }
+    if index_of(want, 0, ".").is_some() { return false }
+    var i = full.len
+    while i > 0 and full[i -% 1] != DOT { i -%= 1 }
+    (full.slice(i, full.len) ?? "") == want
+}
+
+// Whether expression `e` has type `want`: sema's type when `facts` know it,
+// else the type the file declares for it.
+pub fn has_type(t: &Tree, imps: []u8, facts: ?&Facts, e: NodeId, want: []u8) Abort!bool {
+    if facts is Some(f) {
+        let sp = span_of(&t.a, e)
+        if fact_fits(f, sp.start, sp.end, want, Fit.Type) is Some(yes) { return Ok(yes) }
+    }
+    defer var ty = List(u8).init(t.lines.alloc)
+    Ok(declared_type(t, imps, e, 0, &mut ty)? and type_is(&ty, want))
+}
+
+// `a.b.c` of a name or field chain into `out`; false for anything else.
+@recursive(max_depth = 256)
+pub fn path_of(a: &Ast, id: NodeId, out: &mut List(u8)) Abort!bool {
+    let n = a.get(id) ?? return Ok(false)
+    match n.kind {
+        Kind.Name(x) => {
+            add(out, a.name(x.ident))?
+            Ok(true)
+        },
+        Kind.Field(f) => {
+            if not path_of(a, f.base, out)? { return Ok(false) }
+            add(out, ".")?
+            add(out, a.name(f.name))?
+            Ok(true)
+        },
+        _ => Ok(false),
+    }
+}
+
+// The file's imports, `local=full\n` each (`import std.heap` is
+// `heap=std.heap`; `as h`, `h=std.heap`).
+pub fn imports_of(t: &Tree, out: &mut List(u8)) Abort!void {
+    let a = &t.a
+    for it in t.items() {
+        let n = a.get(it) ?? continue
+        let d = match n.kind {
+            Kind.ImportDecl(d) => d,
+            _ => continue,
+        }
+        if d.star or d.relative { continue }
+        let segs = a.sym_list(d.path)
+        let last = *(segs.get(segs.len -% 1) ?? continue)
+        add(out, a.name(d.alias ?? last))?
+        add(out, "=")?
+        join_syms(a, segs, out)?
+        add(out, "\n")?
+    }
+    Ok()
+}
+
+// The full path an import gives local name `local`.
+pub fn import_full(imps: []u8, local: []u8) ?[]u8 {
+    var start: usize = 0
+    while index_of(imps, start, "\n") is Some(nl) {
+        let line = imps.slice(start, nl) ?? ""
+        start = nl +% 1
+        let eq = index_of(line, 0, "=") ?? continue
+        if (line.slice(0, eq) ?? "") == local { return line.slice(eq +% 1, line.len) }
+    }
+    None
+}
+
+pub fn first_seg(p: []u8) []u8 {
+    match index_of(p, 0, ".") {
+        Some(i) => p.slice(0, i) ?? p,
+        None => p,
+    }
+}
+
+// `p` with its first segment replaced by the import it names, into `out`.
+pub fn expand(imps: []u8, p: []u8, out: &mut List(u8)) Abort!void {
+    let seg = first_seg(p)
+    match import_full(imps, seg) {
+        Some(full) => {
+            add(out, full)?
+            add(out, p.slice(seg.len, p.len) ?? "")?
+        },
+        None => add(out, p)?,
+    }
+    Ok()
+}
+
+pub fn literal_kind(k: &Kind) ?[]u8 {
+    match *k {
+        Kind.IntLit(_) => Some("Int"),
+        Kind.FloatLit(_) => Some("Float"),
+        Kind.StrLit(_) => Some("Str"),
+        Kind.CharLit(_) => Some("Char"),
+        Kind.BoolLit(_) => Some("Bool"),
+        Kind.NullLit => Some("Null"),
+        _ => None,
+    }
+}
+
+// Whether path expression `id` (`heap.page`) starts at an imported module
+// that no local value hides.
+pub fn is_module_path(t: &Tree, imps: []u8, id: NodeId) Abort!bool {
+    defer var p = List(u8).init(t.lines.alloc)
+    if not path_of(&t.a, id, &mut p)? { return Ok(false) }
+    let seg = first_seg(&p)
+    Ok(import_full(imps, seg).is_some() and not is_local(t, seg, span_of(&t.a, id).start))
+}
+
+// The method name of call `c` and its receiver, when it calls a method.
+pub fn method_of(t: &Tree, imps: []u8, c: &ast.Call) Abort!?(ast.Sym, NodeId) {
+    let f = match t.a.get(c.callee) {
+        Some(cn) => match cn.kind {
+            Kind.Field(f) => f,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    // `heap.page()` after `import std.heap` calls a function, not a method.
+    if is_module_path(t, imps, c.callee)? { return Ok(None) }
+    Ok(Some((f.name, f.base)))
+}
+
+// Whether node `id` is the callee of a call (`x.f` of `x.f()`): the first
+// node around it with a larger span is a call whose callee spans the same.
+pub fn is_callee(t: &Tree, id: NodeId) bool {
+    let a = &t.a
+    let sp = span_of(a, id)
+    var up = parent(t, id)
+    while up is Some(u) {
+        let un = a.get(u) ?? return false
+        if un.span.start == sp.start and un.span.end == sp.end {
+            up = parent(t, u)
+            continue
+        }
+        return match un.kind {
+            Kind.Call(c) => {
+                let cs = span_of(a, c.callee)
+                cs.start == sp.start and cs.end == sp.end
+            },
+            _ => false,
+        }
+    }
+    false
+}
+
+// The `@` attributes of a declaration node.
+pub fn attrs_of(a: &Ast, k: &Kind) []NodeId {
+    match ast.item_head(k) {
+        Some(h) => a.list(h.attrs),
+        None => match *k {
+            Kind.FieldDecl(d) => a.list(d.attrs),
+            Kind.Param(p) => a.list(p.attrs),
+            Kind.VariantDecl(v) => a.list(v.attrs),
+            _ => &[],
+        },
+    }
+}
+
+// The type a `match` arm's pattern names (`Shape` of `Shape.Circle(r)`,
+// `Option` of `Some(x)`) into `out`; false for a pattern that names none.
+pub fn pattern_type(t: &Tree, imps: []u8, pat: NodeId, out: &mut List(u8)) Abort!bool {
+    let a = &t.a
+    let n = a.get(pat) ?? return Ok(false)
+    let path = match n.kind {
+        Kind.EnumPat(e) => e.path,
+        Kind.Name(_) | Kind.Field(_) => pat,
+        Kind.BindPat(b) => {
+            // `None` in a pattern
+            if a.name(b.name) == "None" {
+                add(out, "Option")?
+                return Ok(true)
+            }
+            return Ok(false)
+        },
+        _ => return Ok(false),
+    }
+    defer var p = List(u8).init(out.alloc)
+    if not path_of(a, path, &mut p)? { return Ok(false) }
+    let ps = p.as_slice()
+    match index_of(ps, 0, ".") {
+        Some(_) => {
+            var i = ps.len
+            while i > 0 and ps[i -% 1] != DOT { i -%= 1 }
+            expand(imps, ps.slice(0, i -% 1) ?? "", out)?
+            Ok(true)
+        },
+        None => {
+            let ty = if ps == "Some" or ps == "None" {
+                "Option"
+            } else if ps == "Ok" or ps == "Err" {
+                "Result"
+            } else {
+                return Ok(false)
+            }
+            add(out, ty)?
+            Ok(true)
+        },
+    }
+}
+
+pub fn match_on(t: &Tree, imps: []u8, facts: ?&Facts, m: &ast.Match, want: []u8) Abort!bool {
+    if m.origin != 0 { return Ok(false) }
+    if has_type(t, imps, facts, m.scrutinee, want)? { return Ok(true) }
+    defer var ty = List(u8).init(t.lines.alloc)
+    for arm in t.a.list(m.arms) {
+        let an = t.a.get(arm) ?? continue
+        let ma = match an.kind {
+            Kind.MatchArm(x) => x,
+            _ => continue,
+        }
+        ty.clear()
+        if pattern_type(t, imps, ma.pattern, &mut ty)? and type_is(&ty, want) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// Whether `id` is `xs.len` or `xs.len()`.
+pub fn is_len(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    let field = match n.kind {
+        Kind.Call(c) => if c.args.len == 0 { c.callee } else { return false },
+        _ => id,
+    }
+    match (a.get(field) ?? return false).kind {
+        Kind.Field(f) => a.name(f.name) == "len",
+        _ => false,
+    }
+}
+
+pub fn is_zero(a: &Ast, id: NodeId) bool {
+    match (a.get(id) ?? return false).kind {
+        Kind.IntLit(_) => int_lit(a, id) == Some(0),
+        _ => false,
+    }
+}
+
+pub fn loop_is(a: &Ast, f: &ast.For, shape: []u8) bool {
+    if shape == "Any" { return true }
+    let range = match a.get(f.iter) {
+        Some(n) => match n.kind {
+            Kind.Binary(b) => if b.op == ast.Op.DotDot { Some(b) } else { None },
+            _ => None,
+        },
+        None => None,
+    }
+    match range {
+        Some(b) => shape == "Range" or
+            (shape == "Index" and is_zero(a, b.lhs) and is_len(a, b.rhs)),
+        None => shape == "Each",
+    }
+}
+
+/// What a match binds: the holes of `.Code` and `.Bind` matchers, and the last
+/// statement of a statement sequence (None: the match is the node itself).
+pub const Got = linear struct {
+    pub mut binds: List(Bound),
+    pub mut last: ?NodeId,
+
+    pub fn init(alloc: mem.Allocator) Got { Got { binds: List(Bound).init(alloc), last: None } }
+
+    pub fn deinit(self: Self) void {
+        let Got { binds, last: _ } = self
+        binds.deinit()
+    }
+}
+
+// Whether `id` is inside `up` (by the parents index).
+pub fn descends(t: &Tree, id: NodeId, up: NodeId) bool {
+    var at = parent(t, id)
+    while at is Some(j) {
+        if j.i == up.i { return true }
+        at = parent(t, j)
+    }
+    false
+}
+
+// A type's name without its arguments: `List(_)` is `List` (fmt compares
+// types by name; `charmi fix`'s typed mode compares them whole).
+pub fn type_name(ty: []u8) []u8 {
+    match index_of(ty, 0, "(") {
+        Some(k) => ty.slice(0, k) ?? ty,
+        None => ty,
+    }
+}
+
+// The `.Code` matcher `mi` at node `id`, its typed holes checked.
+pub fn match_code(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    mi: u32,
+    id: NodeId,
+    got: &mut Got,
+) Abort!bool {
+    let p = pat_of(t, mi) ?? return Ok(false)
+    let roots = t.roots.as_slice().slice(p.first as usize, (p.first +% p.count) as usize)
+        ?? return Ok(false)
+    let keep = got.binds.len()
+    let last = pattern.match_at(
+        &t.ds,
+        &t.tk,
+        &t.a,
+        t.limit,
+        roots,
+        parent(t, id),
+        id,
+        &mut got.binds,
+    )?
+        ?? return Ok(false)
+    for h in set.typed {
+        if h.m != mi { continue }
+        let mine = got.binds.as_slice().slice(keep, got.binds.len()) ?? &[]
+        let node = match pattern.find_bound(&t.a, mine, set.text(h.hole)) {
+            Some(b) => b.node,
+            None => None,
+        }
+        let fits = match node {
+            Some(x) => has_type(t, imps, facts, x, type_name(set.text(h.ty)))?,
+            None => false,
+        }
+        if not fits {
+            got.binds.truncate(keep)
+            return Ok(false)
+        }
+    }
+    if last.i != id.i { got.last = Some(last) }
+    Ok(true)
+}
+
+// Whether matcher `mi` of `set` matches node `id`; what it binds goes to `got`.
+@recursive(max_depth = 64)
+pub fn matches(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    mi: u32,
+    id: NodeId,
+    got: &mut Got,
+) Abort!bool {
+    let m = set.matchers.get(mi as usize) ?? return Err(Abort.Internal)
+    let what = set.text(m.what)
+    let a = &t.a
+    let n = a.get(id) ?? return Ok(false)
+    match m.on {
+        On.All => {
+            var k: u32 = 0
+            while k < m.count {
+                if not matches(t, imps, facts, set, set.operand(m, k), id, got)? {
+                    return Ok(false)
+                }
+                k +%= 1
+            }
+            return Ok(true)
+        },
+        On.Any => {
+            let keep = got.binds.len()
+            var k: u32 = 0
+            while k < m.count {
+                if matches(t, imps, facts, set, set.operand(m, k), id, got)? { return Ok(true) }
+                got.binds.truncate(keep)
+                k +%= 1
+            }
+            return Ok(false)
+        },
+        On.Not => {
+            // What a `.Not` matched binds nothing.
+            let keep = got.binds.len()
+            let yes = matches(t, imps, facts, set, set.operand(m, 0), id, got)?
+            got.binds.truncate(keep)
+            return Ok(not yes)
+        },
+        On.Inside | On.HasParent => {
+            let inner = set.operand(m, 0)
+            var up = parent(t, id)
+            while up is Some(j) {
+                up = parent(t, j)
+                let o = a.get(j) ?? continue
+                if o.span.start == n.span.start and o.span.end == n.span.end { continue }
+                let keep = got.binds.len()
+                if matches(t, imps, facts, set, inner, j, got)? { return Ok(true) }
+                got.binds.truncate(keep)
+                // `.HasParent`: the nearest node around it only.
+                if m.on == On.HasParent { return Ok(false) }
+            }
+            return Ok(false)
+        },
+        On.Has => {
+            let inner = set.operand(m, 0)
+            var i: u32 = 0
+            while i < t.limit {
+                let j = node_at(i) ?? break
+                i +%= 1
+                let o = a.get(j) ?? continue
+                if j.i == id.i or o.span.start < n.span.start or o.span.end > n.span.end {
+                    continue
+                }
+                if not descends(t, j, id) { continue }
+                let keep = got.binds.len()
+                if matches(t, imps, facts, set, inner, j, got)? { return Ok(true) }
+                got.binds.truncate(keep)
+            }
+            return Ok(false)
+        },
+        On.Bind => {
+            if not matches(t, imps, facts, set, set.operand(m, 0), id, got)? { return Ok(false) }
+            let sym = (pat_of(t, mi) ?? return Err(Abort.Internal)).sym
+                ?? return Err(Abort.Internal)
+            got.binds.push(Bound { hole: sym, node: Some(id), last: Some(id), name: None })?
+            return Ok(true)
+        },
+        On.Code => return match_code(t, imps, facts, set, mi, id, got),
+        On.InTest => return Ok(in_test(t, n.span.start)),
+        _ => {},
+    }
+    match n.kind {
+        Kind.Call(c) => {
+            if m.on == On.Call {
+                // sema's callee when the facts know it: an import, an alias
+                // or a re-export is seen through.
+                if facts is Some(f) and
+                    fact_fits(f, n.span.start, n.span.end, what, Fit.Callee) is Some(yes) {
+                    return Ok(yes)
+                }
+                defer var p = List(u8).init(t.lines.alloc)
+                if not path_of(a, c.callee, &mut p)? { return Ok(false) }
+                defer var full = List(u8).init(t.lines.alloc)
+                expand(imps, &p, &mut full)?
+                if full.as_slice() != what { return Ok(false) }
+                // `heap.page()` with a parameter `heap` is a method call.
+                return Ok(not is_local(t, first_seg(&p), n.span.start))
+            }
+            if m.on != On.Method and m.on != On.MethodOn { return Ok(false) }
+            let (name, recv) = method_of(t, imps, &c)? ?? return Ok(false)
+            if m.on == On.Method { return Ok(a.name(name) == what) }
+            if a.name(name) != set.text(m.method) { return Ok(false) }
+            // A method of the type (whatever the receiver), else a receiver of the type.
+            if facts is Some(f) and
+                fact_fits(f, n.span.start, n.span.end, what, Fit.Owner) is Some(true) {
+                return Ok(true)
+            }
+            has_type(t, imps, facts, recv, what)
+        },
+        Kind.ImportDecl(d) => {
+            if m.on != On.Import { return Ok(false) }
+            defer var p = List(u8).init(t.lines.alloc)
+            join_syms(a, a.sym_list(d.path), &mut p)?
+            let ps = p.as_slice()
+            Ok(ps == what or (mem.starts_with(ps, what) and *(ps.get(what.len) ?? &0u8) == DOT))
+        },
+        Kind.StructLit(s) => {
+            if m.on != On.StructLit { return Ok(false) }
+            defer var ty = List(u8).init(t.lines.alloc)
+            Ok(type_path(t, imps, s.ty, n.span.start, &mut ty)? and type_is(&ty, what))
+        },
+        Kind.Field(f) => {
+            if m.on != On.Field or a.name(f.name) != what { return Ok(false) }
+            Ok(not is_module_path(t, imps, id)? and not is_callee(t, id))
+        },
+        Kind.Match(x) => Ok(m.on == On.MatchOn and match_on(t, imps, facts, &x, what)?),
+        Kind.For(f) => Ok(m.on == On.For and loop_is(a, &f, what)),
+        Kind.FnDecl(f) => Ok(
+            (m.on == On.Fn and a.name(f.name) == what) or
+                (m.on == On.Attr and has_attr(a, &n.kind, what)),
+        ),
+        _ => {
+            if m.on == On.Attr { return Ok(has_attr(a, &n.kind, what)) }
+            if m.on != On.Literal { return Ok(false) }
+            Ok(
+                match literal_kind(&n.kind) {
+                    Some(k) => k == what,
+                    None => false,
+                },
+            )
+        },
+    }
+}
+
+pub fn has_attr(a: &Ast, k: &Kind, name: []u8) bool {
+    for at in attrs_of(a, k) {
+        if a.get(at) is Some(an) {
+            if an.kind is Kind.Attribute(x) {
+                if a.name(x.name) == name { return true }
+            }
+        }
+    }
+    false
+}
+
+// Whether node `id` has the argument count rule `r` asks for (`args`: a
+// call with that many; anything else that is not a call).
+pub fn args_fit(a: &Ast, r: &Rule, id: NodeId) bool {
+    let k = r.args ?? return true
+    match (a.get(id) ?? return false).kind {
+        Kind.Call(c) => c.args.len == k,
+        _ => true,
+    }
+}
+
+// A rule's match in a tree.
+pub const Hit = struct {
+    pub rule: u32,
+    pub node: NodeId,
+    pub start: u32,
+    pub end: u32,
+    pub at: u32,
+    /// Its rule's `where` dropped it.
+    pub dropped: bool,
+    /// Its rule's `fix` wrote the replacement, `run`'s `fixes[fix_start..fix_end]`.
+    pub fixed: bool,
+    pub fix_start: u32,
+    pub fix_end: u32,
+    /// What its matcher bound: `binds[binds_start..binds_start + binds_len]` of `find_in`.
+    pub binds_start: u32,
+    pub binds_len: u32,
+}
+
+// Position order, the outermost first, then rule order.
+pub fn before(x: &Hit, y: &Hit) bool {
+    if x.start != y.start { return x.start < y.start }
+    if x.end != y.end { return x.end > y.end }
+    x.rule < y.rule
+}
+
+pub fn same(x: &Hit, y: &Hit) bool {
+    x.rule == y.rule and x.start == y.start and x.end == y.end
+}
+
+// A property of a matcher that combinators pass on: `.All` has it when an
+// operand has it, `.Any` when every operand has it.
+pub const Trait = enum {
+    /// It reports at a method's name: `.Method`, `.MethodOn`, `.Field`.
+    AtName,
+    /// It names the code it matches (`.Call`, `.Method`, ...), so it does not
+    /// match every node: `.Not`, `.Inside` and `.InTest` only narrow.
+    Anchored,
+    /// It matches only calls (what `args` counts).
+    CallsOnly,
+}
+
+// Whether matcher `mi` has `tr`.
+@recursive(max_depth = 64)
+pub fn has_trait(set: &Set, mi: u32, tr: Trait) Abort!bool {
+    let m = set.matchers.get(mi as usize) ?? return Ok(false)
+    let all = match m.on {
+        On.All | On.Bind => false,
+        On.Any => true,
+        On.Method | On.MethodOn => return Ok(true),
+        On.Field => return Ok(tr != Trait.CallsOnly),
+        On.Call => return Ok(tr != Trait.AtName),
+        On.Not | On.Inside | On.InTest | On.Has | On.HasParent => return Ok(false),
+        _ => return Ok(tr == Trait.Anchored),
+    }
+    var k: u32 = 0
+    while k < m.count {
+        if has_trait(set, set.operand(m, k), tr)? != all { return Ok(not all) }
+        k +%= 1
+    }
+    Ok(all)
+}

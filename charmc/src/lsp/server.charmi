@@ -41,6 +41,14 @@ import lsp.fmtlint.Lint
 import lsp.io
 import lsp.jsonrpc
 import lsp.refindex.RefCache
+import lsp.server_analysis.Goal
+import lsp.server_analysis.Outcome
+import lsp.server_analysis.advance
+import lsp.server_analysis.refresh
+import lsp.server_watch.dirname
+import lsp.server_watch.has_line
+import lsp.server_watch.on_watched_files
+import lsp.server_watch.recheck_file_readers
 import std.collections.List
 import std.json
 import std.json.JsonRef
@@ -55,18 +63,15 @@ const DEFAULT_DELAY_MS: u64 = 200
 const MAX_DELAY_MS: f64 = 60000.0
 const MAX_LOG_CHARS: usize = 20000
 /// `window/logMessage`'s `MessageType.Warning`.
-const LOG_WARNING: u8 = 2
+pub const LOG_WARNING: u8 = 2
 /// How many other package files one `textDocument/references` request
 /// analyzes at most (`maxReferenceFiles`; D-2581).
 pub const DEFAULT_MAX_REFERENCE_FILES: u64 = 32
 const MAX_WAIT_MS: u64 = 3600000
 
-fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+pub fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 
-fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
-
-// ---------------------------------------------------------------------------
-// JSON access (charmi0's `_obj`, `_version`, isinstance checks)
+pub fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
 
 /// `r` if it is a JSON object.
 pub fn obj(r: ?JsonRef) ?JsonRef {
@@ -155,9 +160,6 @@ fn is_true(r: ?JsonRef) bool {
     match x.kind() { json.NodeKind.True => true, _ => false }
 }
 
-// ---------------------------------------------------------------------------
-// State
-
 /// One open document.
 pub const Doc = linear struct {
     pub uri: List(u8),
@@ -166,18 +168,18 @@ pub const Doc = linear struct {
     pub has_version: bool,
     pub version: i64,
     pub li: LineIndex,
-    pub analysis: ?Analysis,
+    pub mut analysis: ?Analysis,
     /// The text the analysis is of.
-    pub analyzed: List(u8),
+    pub mut analyzed: List(u8),
     /// False: `analyzed_text = None` (the next refresh analyzes again).
-    pub fresh: bool,
+    pub mut fresh: bool,
     /// When the debounced analysis is due (ms since the server started).
-    pub has_deadline: bool,
-    pub deadline: u64,
+    pub mut has_deadline: bool,
+    pub mut deadline: u64,
     /// The last compiler failure logged (its stage names).
-    pub last_failure: List(u8),
+    pub mut last_failure: List(u8),
     /// The fmt plugins' findings in `analyzed` (lsp.fmtlint).
-    pub lint: Lint,
+    pub mut lint: Lint,
 
     pub fn deinit(self: Self) void {
         let Doc {
@@ -212,15 +214,15 @@ pub const Doc = linear struct {
 pub const Verdict = struct {
     pub key: u64,
     pub len: usize,
-    pub ok: bool,
+    pub mut ok: bool,
 }
 
-const ItemKind = enum { Body, Framing }
+pub const ItemKind = enum { Body, Framing }
 
-const Item = struct {
-    kind: ItemKind,
-    start: u32,
-    len: u32,
+pub const Item = struct {
+    pub kind: ItemKind,
+    pub start: u32,
+    pub len: u32,
 }
 
 /// The server's state.
@@ -234,7 +236,7 @@ pub const Server = linear struct {
     pub qbytes: List(u8),
     /// `$/cancelRequest` ids seen, as `TYPE:JSON\n` keys.
     pub cancelled: List(u8),
-    pub docs: List(Doc),
+    pub mut docs: List(Doc),
     pub initialized: bool,
     pub shutdown: bool,
     pub exit_code: i32,
@@ -253,7 +255,7 @@ pub const Server = linear struct {
     pub t0: time.Instant,
     pub log_fd: i32,
     pub out_closed: bool,
-    pub analysis_runs: u64,
+    pub mut analysis_runs: u64,
     /// The error of the request being handled (0: none) and its message.
     pub err_code: i64,
     pub err_msg: List(u8),
@@ -262,14 +264,14 @@ pub const Server = linear struct {
     pub watch_dynamic: bool,
     pub watch_relative: bool,
     /// The real paths watched and the glob keys registered, one per line.
-    pub watched: List(u8),
-    pub patterns: List(u8),
+    pub mut watched: List(u8),
+    pub mut patterns: List(u8),
     /// Directories watched through `*` / trees through `DIR/**`, one per line.
-    pub broad_dirs: List(u8),
-    pub broad_trees: List(u8),
-    pub registrations: u64,
+    pub mut broad_dirs: List(u8),
+    pub mut broad_trees: List(u8),
+    pub mut registrations: u64,
     /// The code actions' recent check results (D-1863), oldest first.
-    pub verdicts: List(Verdict),
+    pub mut verdicts: List(Verdict),
     /// The toolchain pins of opened packages already logged as different from this server's build, one per line.
     pub toolchain_noted: List(u8),
     /// The package files' reference indexes kept across references requests
@@ -278,12 +280,12 @@ pub const Server = linear struct {
     /// The id key (`id_key`) of the request being handled; empty between requests.
     pub current_req: List(u8),
     /// `CHARMI_LSP_PAUSE_BEFORE` has paused an analysis (once per server, D-2973).
-    pub paused: bool,
+    pub mut paused: bool,
     /// The fmt plugins' findings are published (the `fmtPlugins`
     /// initialization option, default true; D-3350).
     pub fmt_plugins: bool,
     /// The fmt plugins last loaded, their code's program running (lsp.fmtlint).
-    pub fmt: fmtlint.Plugins,
+    pub mut fmt: fmtlint.Plugins,
 
     pub fn deinit(self: Self) void {
         let Server {
@@ -359,14 +361,11 @@ pub const Server = linear struct {
 
 fn drop_doc(d: Doc) void { d.deinit() }
 
-fn now_ms(env: &Env, srv: &Server) u64 {
+pub fn now_ms(env: &Env, srv: &Server) u64 {
     let n = env.clock().now()
     let d = n.saturating_since(srv.t0)
     d.as_millis()
 }
-
-// ---------------------------------------------------------------------------
-// Output and logging
 
 /// Frames and writes one message.
 pub fn send(srv: &mut Server, body: []u8) Abort!void {
@@ -443,9 +442,6 @@ pub fn log(srv: &mut Server, message: []u8, level: u8) Abort!void {
     Ok()
 }
 
-// ---------------------------------------------------------------------------
-// Input
-
 // The `_id_key` of an id: its Python type name and its JSON text.
 fn id_key(r: ?JsonRef, out: &mut List(u8)) Abort!void {
     add(out, type_name(r))?
@@ -454,7 +450,7 @@ fn id_key(r: ?JsonRef, out: &mut List(u8)) Abort!void {
     add(out, "\n")
 }
 
-fn find_key(keys: []u8, key: []u8) ?usize {
+pub fn find_key(keys: []u8, key: []u8) ?usize {
     var i: usize = 0
     while i < keys.len {
         let rest = keys.slice(i, keys.len) ?? ""
@@ -560,11 +556,11 @@ fn frame_input(srv: &mut Server) Abort!void {
     Ok()
 }
 
-fn queue_empty(srv: &Server) bool { srv.qhead >= srv.queue.len() }
+pub fn queue_empty(srv: &Server) bool { srv.qhead >= srv.queue.len() }
 
 // Reads what stdin has (waiting at most `timeout_ms`; negative: forever)
 // and frames it.
-fn pump(srv: &mut Server, timeout_ms: i32) Abort!void {
+pub fn pump(srv: &mut Server, timeout_ms: i32) Abort!void {
     if srv.eof { return Ok() }
     match io.read_stdin(timeout_ms, &mut srv.inbuf) {
         io.Wait.Data => {
@@ -1031,7 +1027,7 @@ fn whole_part(r: ?JsonRef) u64 {
 
 fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) or (c >= 28 and c <= 31) }
 
-fn strip(s: []u8) []u8 {
+pub fn strip(s: []u8) []u8 {
     var lo: usize = 0
     var hi = s.len
     while lo < hi and is_ws(byte(s, lo)) { lo +%= 1 }
@@ -1355,654 +1351,6 @@ fn on_did_save(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
     }
     refresh(env, srv, i)?
     recheck_file_readers(env, srv, Some(i))
-}
-
-// The document may read other files: an `import` (or an @import/@embed
-// style builtin) -- server.py's READS_FILES_RE.
-fn reads_files(text: []u8) bool {
-    var i: usize = 0
-    while i < text.len {
-        let c = byte(text, i)
-        if c == 105 and mem.starts_with(text.slice(i, text.len) ?? "", "import") {
-            let before_ok = i == 0 or not is_word(byte(text, i -% 1))
-            let after_ok = not is_word(byte(text, i +% 6))
-            if before_ok and after_ok { return true }
-        }
-        if c == 64 {
-            var k = i +% 1
-            while k < text.len and is_word(byte(text, k)) { k +%= 1 }
-            let w = text.slice(i +% 1, k) ?? ""
-            if contains(w, "import") or contains(w, "embed") or contains(w, "include") {
-                return true
-            }
-        }
-        i +%= 1
-    }
-    false
-}
-
-fn contains(h: []u8, n: []u8) bool {
-    var i: usize = 0
-    while i +% n.len <= h.len {
-        if mem.starts_with(h.slice(i, h.len) ?? "", n) { return true }
-        i +%= 1
-    }
-    false
-}
-
-fn is_word(c: u8) bool {
-    (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c >= 128
-}
-
-fn recheck_file_readers(env: &Env, srv: &mut Server, exclude: ?usize) Abort!void {
-    let due = now_ms(env, srv) +% srv.delay_ms
-    var i: usize = 0
-    while i < srv.docs.len() {
-        let skip = match exclude { Some(x) => x == i, None => false }
-        if srv.docs.get_mut(i) is Some(d) and not skip and reads_files(&d.text) {
-            d.fresh = false
-            d.has_deadline = true
-            d.deadline = due
-        }
-        i +%= 1
-    }
-    Ok()
-}
-
-fn on_watched_files(env: &Env, srv: &mut Server, params: ?JsonRef) Abort!void {
-    let changes = get(params, "changes") ?? return Ok()
-    match changes.kind() { json.NodeKind.Array => {}, _ => return Ok() }
-    // A file on disk changed: no code action verdict holds any more.
-    srv.verdicts.clear()
-    // Open documents are owned by the editor (their saves arrive as
-    // didSave); only a change to another file can affect an open one.  A
-    // file `@embed_file` read re-checks exactly the documents that embed it
-    // (D-167); any other file (a module) every document that may read files.
-    var readers = false
-    let due = now_ms(env, srv) +% srv.delay_ms
-    errdefer var path = List(u8).init(srv.alloc)
-    errdefer var real = List(u8).init(srv.alloc)
-    errdefer var wl = List(u8).init(srv.alloc)
-    var it = changes.items()
-    loop {
-        let c = it.next() ?? break
-        let uri = str_of(get(Some(c), "uri")) ?? continue
-        if find_doc(srv, uri).is_some() { continue }
-        path.clear()
-        real.clear()
-        documents.uri_to_path(uri, &mut path)?
-        if not inputs.realpath_now(&path, &mut real) { add(&mut real, &path)? }
-        var embedded = false
-        var k: usize = 0
-        while k < srv.docs.len() {
-            wl.clear()
-            if srv.docs.get(k) is Some(d) and &d.analysis is Some(a) {
-                analysis.watch_paths(a, &mut wl)?
-            }
-            if has_line(&wl, &real) {
-                embedded = true
-                if srv.docs.get_mut(k) is Some(d) {
-                    d.fresh = false
-                    if not d.has_deadline or d.deadline > due {
-                        d.has_deadline = true
-                        d.deadline = due
-                    }
-                }
-            }
-            k +%= 1
-        }
-        if embedded and not mem.ends_with(real.as_slice(), ".charmi") { continue }
-        if not embedded and broadly_watched(srv, &real) { continue }
-        readers = true
-    }
-    wl.deinit()
-    real.deinit()
-    path.deinit()
-    if readers { recheck_file_readers(env, srv, None)? }
-    Ok()
-}
-
-// ---------------------------------------------------------------------------
-// Analysis
-
-/// How far a caller needs document `i`'s analysis (D-2970): a feature
-/// answers from the front (sema's HIR and the symbol index); the published
-/// diagnostics and the code actions need the whole pipeline.
-pub const Goal = enum { Front, Done }
-
-/// Why `advance` returned (D-2971).
-pub const Outcome = enum {
-    /// The goal was reached, or already was.
-    Reached,
-    /// Put aside after the front because messages are waiting; it continues
-    /// (the document's deadline is now) once they are handled.
-    Yielded,
-    /// Stopped in the front: a newer `didChange` / `didClose` of the
-    /// document is waiting, so its result would be thrown away.
-    Edited,
-    /// Stopped: the request it ran for was cancelled (`$/cancelRequest`).
-    Cancelled,
-}
-
-/// Brings document `i`'s analysis to the end if it is stale or unfinished,
-/// and publishes its diagnostics.
-pub fn refresh(env: &Env, srv: &mut Server, i: usize) Abort!void {
-    let _ = advance(env, srv, i, Goal.Done)?
-    Ok()
-}
-
-// The stored analysis is of the document's current text.
-fn is_current(d: &Doc) bool {
-    d.analysis.is_some() and d.fresh and d.analyzed.as_slice() == d.text.as_slice()
-}
-
-fn reached(an: &Analysis, goal: Goal) bool {
-    match goal {
-        Goal.Front => analysis.front_done(an),
-        Goal.Done => analysis.done(an),
-    }
-}
-
-/// Brings document `i`'s analysis to `goal` (D-2970, D-2971): a stale
-/// document is analyzed from the start, a current one continues where its
-/// analysis stopped.  Before each step `checkpoint` may stop or put aside
-/// the analysis.  An analysis whose front is done is stored (the features
-/// answer from it); one that reaches the end publishes its diagnostics.
-fn advance(env: &Env, srv: &mut Server, i: usize, goal: Goal) Abort!Outcome {
-    defer var path = List(u8).init(srv.alloc)
-    defer var target = List(u8).init(srv.alloc)
-    add(&mut target, &srv.target)?
-    let has_target = srv.has_target
-    var resume = false
-    {
-        let d = srv.docs.get_mut(i) ?? return Ok(Outcome.Reached)
-        if goal is Goal.Done { d.has_deadline = false }
-        add(&mut path, &d.path)?
-        if is_current(d) {
-            resume = true
-            let ready = match &d.analysis { Some(a) => reached(a, goal), None => false }
-            if ready { return Ok(Outcome.Reached) }
-        }
-    }
-    errdefer var an = if resume { take_analysis(srv, i) } else { start_analysis(env, srv, i)? }
-    let first_stage = an.stages.len()
-    let tp: ?[]u8 = if has_target { Some(target.as_slice()) } else { None }
-    var out = Outcome.Reached
-    while not reached(&an, goal) {
-        if checkpoint(env, srv, i, &an)? is Some(o) {
-            out = o
-            break
-        }
-        analysis.step(env, &mut an, &path, tp)?
-    }
-    trace_analysis(srv, i, &an, first_stage, out)?
-    let finished = analysis.done(&an)
-    let front_stored = analysis.front_done(&an)
-    if front_stored { store_analysis(srv, i, an)? } else { an.deinit() }
-    if finished {
-        note_failures(srv, i)?
-        lint(env, srv, i)?
-        publish(srv, i)?
-        watch_embedded(srv, i)?
-    } else {
-        schedule_rest(env, srv, i, front_stored)
-    }
-    Ok(out)
-}
-
-// Document `i`'s stored analysis, taken out to continue it.
-fn take_analysis(srv: &mut Server, i: usize) Analysis {
-    let alloc = srv.alloc
-    let d = srv.docs.get_mut(i) ?? return Analysis.init(alloc)
-    mem.replace(&mut d.analysis, None) ?? Analysis.init(alloc)
-}
-
-// A new analysis of document `i`'s text, the other open documents as the overlay.
-fn start_analysis(env: &Env, srv: &mut Server, i: usize) Abort!Analysis {
-    srv.analysis_runs +%= 1
-    // wasm32 has 4 GiB in all (the bundled server, D-2113): the old analysis
-    // goes before the new one is built, so a program needs one analysis' memory, not two.
-    comptime if target.is_wasm32() { drop_analysis(srv, i) }
-    errdefer var an = Analysis.init(srv.alloc)
-    add_overlays(srv, i, &mut an)?
-    let d = srv.docs.get(i)?
-    analysis.begin(&mut an, &d.path, &d.text)?
-    Ok(an)
-}
-
-// The rest of document `i`'s analysis runs when the server is idle: a
-// stored front continues at once (its text is analyzed already, and the back
-// gives way to input); a stopped one keeps the document's debounce deadline,
-// or gets a new one.
-fn schedule_rest(env: &Env, srv: &mut Server, i: usize, front_stored: bool) void {
-    let now = now_ms(env, srv)
-    let delay = srv.delay_ms
-    let d = srv.docs.get_mut(i) ?? return
-    let due = if front_stored { now } else { now +% delay }
-    if d.has_deadline and d.deadline <= due { return }
-    d.has_deadline = true
-    d.deadline = due
-}
-
-const PAUSE_ENV: []u8 = "CHARMI_LSP_PAUSE_BEFORE"
-
-// A test hook (D-2973): `CHARMI_LSP_PAUSE_BEFORE=STAGE` (`STAGE@request`:
-// a request's analysis only) makes the first analysis that reaches step STAGE log "analysis paused before STAGE" and
-// wait for input, so a test can send a message while an analysis is known to
-// be running, and the order of events decides the outcome, not timing.
-fn pause_hook(env: &Env, srv: &mut Server, next: analysis.Step) Abort!void {
-    if srv.paused { return Ok() }
-    let want = env.vars().get(PAUSE_ENV) ?? return Ok()
-    let name = analysis.step_name(next)
-    let serving = srv.current_req.len() > 0
-    let ok = want == name or
-        (serving and
-            mem.starts_with(want, name) and
-            (want.slice(name.len, want.len) ?? "") == "@request")
-    if not ok { return Ok() }
-    srv.paused = true
-    defer var m = List(u8).init(srv.alloc)
-    add(&mut m, "analysis paused before ")?
-    add(&mut m, name)?
-    log(srv, &m, 3)?
-    // Until a whole message has come (it may arrive in several reads).
-    while queue_empty(srv) and not srv.eof { pump(srv, -1)? }
-    Ok()
-}
-
-// Before each step of an analysis (D-2971): None to go on.  A request's
-// analysis stops only when the request is cancelled; any other stops in its
-// front for a waiting edit of its document, and is put aside after its
-// front for any waiting message.
-fn checkpoint(env: &Env, srv: &mut Server, i: usize, an: &Analysis) Abort!?Outcome {
-    pause_hook(env, srv, an.next)?
-    pump(srv, 0)?
-    let serving = srv.current_req.len() > 0
-    if serving {
-        let cancelled = find_key(&srv.cancelled, &srv.current_req).is_some()
-        return Ok(if cancelled { Some(Outcome.Cancelled) } else { None })
-    }
-    if queue_empty(srv) { return Ok(None) }
-    if analysis.front_done(an) { return Ok(Some(Outcome.Yielded)) }
-    if edit_queued(srv, i)? { return Ok(Some(Outcome.Edited)) }
-    Ok(None)
-}
-
-// A `didChange` / `didClose` of document `i` is waiting in the queue.
-fn edit_queued(srv: &Server, i: usize) Abort!bool {
-    let uri = match srv.docs.get(i) { Some(d) => d.uri.as_slice(), None => return Ok(false) }
-    var k = srv.qhead
-    while k < srv.queue.len() {
-        let item = *(srv.queue.get(k) ?? break)
-        k +%= 1
-        if item.kind is ItemKind.Framing { continue }
-        let at = item.start as usize
-        let body = srv.qbytes.as_slice().slice(at, at +% (item.len as usize)) ?? ""
-        if not contains(body, "textDocument/didChange") and
-            not contains(body, "textDocument/didClose") {
-            continue
-        }
-        if is_edit_of(srv, body, uri)? { return Ok(true) }
-    }
-    Ok(false)
-}
-
-// `body` is a `didChange` / `didClose` notification of `uri`.
-fn is_edit_of(srv: &Server, body: []u8, uri: []u8) Abort!bool {
-    var doc = match json.parse_with(srv.alloc, body, jsonrpc.parse_options()) {
-        Ok(d) => d,
-        Err(_) => return Ok(false),
-    }
-    defer doc.deinit()
-    let root = Some(doc.root())
-    let m = str_of(get(root, "method")) ?? ""
-    if m != "textDocument/didChange" and m != "textDocument/didClose" { return Ok(false) }
-    let target = str_of(get(get(get(root, "params"), "textDocument"), "uri")) ?? ""
-    Ok(target == uri)
-}
-
-// With tracing on, one line per call of `advance` that ran or stopped an
-// analysis (D-2974): `analysis: URI: STAGES -> OUTCOME`.  Tests count them.
-fn trace_analysis(srv: &mut Server, i: usize, an: &Analysis, from: usize, out: Outcome) Abort!void {
-    if srv.trace.as_slice() == "off" { return Ok() }
-    defer var m = List(u8).init(srv.alloc)
-    add(&mut m, "analysis: ")?
-    if srv.docs.get(i) is Some(d) { add(&mut m, &d.uri)? }
-    add(&mut m, ": ")?
-    let ran = an.stages.as_slice()
-    let names = strip(ran.slice(from, ran.len) ?? "")
-    add(&mut m, if names.len == 0 { "-" } else { names })?
-    add(&mut m, " -> ")?
-    add(
-        &mut m,
-        match out {
-            Outcome.Reached => if analysis.done(an) { "published" } else { "front" },
-            Outcome.Yielded => "yielded",
-            Outcome.Edited => "stopped: newer edit",
-            Outcome.Cancelled => "stopped: request cancelled",
-        },
-    )?
-    log(srv, &m, 4)
-}
-
-fn has_line(lines: []u8, x: []u8) bool {
-    var a: usize = 0
-    for k in 0..lines.len {
-        if lines[k] == 10 {
-            if (lines.slice(a, k) ?? "") == x { return true }
-            a = k +% 1
-        }
-    }
-    false
-}
-
-/// `text` matches itself as an LSP glob pattern.
-fn glob_safe(text: []u8) bool {
-    for c in text {
-        if c == 42 or c == 63 or c == 91 or c == 93 or c == 123 or c == 125 or c == 92 {
-            return false
-        }
-    }
-    true
-}
-
-fn dirname(p: []u8) []u8 {
-    var k = p.len
-    while k > 0 and p[k -% 1] != 47 { k -%= 1 }
-    if k <= 1 { return if k == 1 { "/" } else { "" } }
-    p.slice(0, k -% 1) ?? ""
-}
-
-fn basename(p: []u8) []u8 {
-    var k = p.len
-    while k > 0 and p[k -% 1] != 47 { k -%= 1 }
-    p.slice(k, p.len) ?? p
-}
-
-/// The `globPattern` (JSON) watching file `p`, and its dedup key (D-167,
-/// D-169): a name with a glob metacharacter is watched through a wider
-/// pattern and the server filters the events itself.
-fn watch_pattern(srv: &mut Server, p: []u8, pat: &mut List(u8), key: &mut List(u8)) Abort!void {
-    // A directory `@embed_dir` read: everything below it (a file added there changes the tree).
-    if glob_safe(p) and embed.is_dir(p) {
-        if srv.watch_relative {
-            errdefer var u = List(u8).init(srv.alloc)
-            documents.path_to_uri(p, &mut u)?
-            add(pat, "{\"baseUri\":")?
-            jsonrpc.put_str(pat, &u)?
-            add(pat, ",\"pattern\":\"**\"}")?
-            add(key, &u)?
-            add(key, "\t**")?
-            u.deinit()
-            return Ok()
-        }
-        errdefer var g = List(u8).init(srv.alloc)
-        add(&mut g, p)?
-        add(&mut g, "/**")?
-        jsonrpc.put_str(pat, &g)?
-        add(key, &g)?
-        g.deinit()
-        return Ok()
-    }
-    let d = dirname(p)
-    let name = basename(p)
-    defer var u = List(u8).init(srv.alloc)
-    if srv.watch_relative {
-        documents.path_to_uri(d, &mut u)?
-        let pn: []u8 = if glob_safe(name) { name } else { "*" }
-        if not glob_safe(name) {
-            add(&mut srv.broad_dirs, d)?
-            add(&mut srv.broad_dirs, "\n")?
-        }
-        add(pat, "{\"baseUri\":")?
-        jsonrpc.put_str(pat, &u)?
-        add(pat, ",\"pattern\":")?
-        jsonrpc.put_str(pat, pn)?
-        add(pat, "}")?
-        add(key, &u)?
-        add(key, "\t")?
-        add(key, pn)?
-        return Ok()
-    }
-    u.deinit()
-    if glob_safe(p) {
-        jsonrpc.put_str(pat, p)?
-        add(key, p)?
-        return Ok()
-    }
-    var dd = d
-    while not glob_safe(dd) and dirname(dd).len > 0 and dirname(dd) != dd { dd = dirname(dd) }
-    if not glob_safe(dd) { dd = "/" }
-    add(&mut srv.broad_trees, dd)?
-    add(&mut srv.broad_trees, "\n")?
-    defer var g = List(u8).init(srv.alloc)
-    add(&mut g, if dd == "/" { "" } else { dd })?
-    add(&mut g, "/**")?
-    jsonrpc.put_str(pat, &g)?
-    add(key, &g)?
-    Ok()
-}
-
-/// Asks the client to watch the files of document `i`'s analysis not
-/// watched yet (D-167): its VS Code watcher covers only `**/*.charmi`.
-fn watch_embedded(srv: &mut Server, i: usize) Abort!void {
-    if not srv.watch_dynamic or not srv.initialized or srv.shutdown { return Ok() }
-    defer var paths = List(u8).init(srv.alloc)
-    if srv.docs.get(i) is Some(d) and &d.analysis is Some(a) {
-        analysis.watch_paths(a, &mut paths)?
-    }
-    defer var watchers = List(u8).init(srv.alloc)
-    defer var pat = List(u8).init(srv.alloc)
-    defer var key = List(u8).init(srv.alloc)
-    var nw: u32 = 0
-    let ps = paths.as_slice()
-    var a: usize = 0
-    for k in 0..ps.len {
-        if ps[k] == 10 {
-            let p = ps.slice(a, k) ?? ""
-            a = k +% 1
-            if p.len > 0 and not has_line(&srv.watched, p) {
-                add(&mut srv.watched, p)?
-                add(&mut srv.watched, "\n")?
-                pat.clear()
-                key.clear()
-                watch_pattern(srv, p, &mut pat, &mut key)?
-                if not has_line(&srv.patterns, &key) {
-                    add(&mut srv.patterns, &key)?
-                    add(&mut srv.patterns, "\n")?
-                    if nw > 0 { add(&mut watchers, ",")? }
-                    add(&mut watchers, "{\"globPattern\":")?
-                    add(&mut watchers, &pat)?
-                    add(&mut watchers, "}")?
-                    nw +%= 1
-                }
-            }
-        }
-    }
-    if nw > 0 {
-        srv.registrations +%= 1
-        defer var b = List(u8).init(srv.alloc)
-        add(&mut b, "{\"jsonrpc\":\"2.0\",\"id\":\"charmc-watch-")?
-        jsonrpc.put_u64(&mut b, srv.registrations)?
-        add(
-            &mut b,
-            "\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"charmc-embedded-files-",
-        )?
-        jsonrpc.put_u64(&mut b, srv.registrations)?
-        add(
-            &mut b,
-            "\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[",
-        )?
-        add(&mut b, &watchers)?
-        add(&mut b, "]}}]}}")?
-        send(srv, &b)?
-    }
-    Ok()
-}
-
-/// `real` (no module, no `charmi.toml`) lies where only a wider watcher of ours looks.
-fn broadly_watched(srv: &Server, real: []u8) bool {
-    if mem.ends_with(real, ".charmi") or basename(real) == "charmi.toml" { return false }
-    if has_line(&srv.broad_dirs, dirname(real)) { return true }
-    let ts = srv.broad_trees.as_slice()
-    var a: usize = 0
-    for k in 0..ts.len {
-        if ts[k] == 10 {
-            let t = ts.slice(a, k) ?? ""
-            a = k +% 1
-            if t == "/" or (mem.starts_with(real, t) and *(real.get(t.len) ?? &0) == 47) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-/// Analyses `text` as document `i` (the other open documents as the
-/// overlay): the document's analysis, or with `with_index` false a code action's
-/// check, which needs only the diagnostics (D-1862, D-1863).
-pub fn analyze_text(
-    env: &Env,
-    srv: &Server,
-    i: usize,
-    text: []u8,
-    with_index: bool,
-    an: &mut Analysis,
-) Abort!void {
-    add_overlays(srv, i, an)?
-    let d = srv.docs.get(i)?
-    let target: ?[]u8 = if srv.has_target { Some(srv.target.as_slice()) } else { None }
-    if with_index {
-        analysis.analyze(env, an, &d.path, text, target)
-    } else {
-        analysis.diagnose(env, an, &d.path, text, target)
-    }
-}
-
-// The other open documents' texts replace their files (the overlay, D-1460).
-fn add_overlays(srv: &Server, i: usize, an: &mut Analysis) Abort!void {
-    var k: usize = 0
-    for o in srv.docs.as_slice() {
-        if k != i and not documents.is_unsaved_path(&o.path) {
-            analysis.add_overlay(an, &o.path, &o.text)?
-        }
-        k +%= 1
-    }
-    Ok()
-}
-
-/// Frees document `i`'s analysis (the features answer from none until the next is stored).
-fn drop_analysis(srv: &mut Server, i: usize) void {
-    let d = srv.docs.get_mut(i) ?? return
-    if mem.replace(&mut d.analysis, None) is Some(o) { o.deinit() }
-}
-
-// Stores `an` as document `i`'s analysis, of its current text.
-fn store_analysis(srv: &mut Server, i: usize, an: Analysis) Abort!void {
-    let d = srv.docs.get_mut(i) ?? {
-        an.deinit()
-        return Err(Abort.Internal)
-    }
-    if mem.replace(&mut d.analysis, Some(an)) is Some(o) { o.deinit() }
-    // The findings are of the old text until the analysis finishes (`lint`).
-    if d.analyzed.as_slice() != d.text.as_slice() {
-        d.lint.drop_findings()
-    }
-    d.analyzed.clear()
-    let t = d.text.as_slice()
-    add(&mut d.analyzed, t)?
-    d.fresh = true
-    Ok()
-}
-
-// The fmt plugins' findings in document `i`'s analyzed text; their
-// `[fmt]` mistakes are logged when they change.
-fn lint(env: &Env, srv: &mut Server, i: usize) Abort!void {
-    let enabled = srv.fmt_plugins
-    defer var before = List(u8).init(srv.alloc)
-    defer var message = List(u8).init(srv.alloc)
-    {
-        let d = srv.docs.get_mut(i) ?? return Ok()
-        add(&mut before, &d.lint.problems)?
-        d.lint.clear()
-        if not enabled { return Ok() }
-        // sema's types and callees of the analyzed text, so that the editor matches as `charmc check` does (none,
-        // not some, when collecting them failed).
-        defer var facts = plugins.Facts.init(srv.alloc)
-        let have_facts = match &d.analysis {
-            Some(an) => fmtsema.collect(&an.res, &an.ds, an.file, &mut facts).is_ok() and
-                facts.len() > 0,
-            None => false,
-        }
-        // An optional feature: its failure leaves the document without
-        // findings, never without its compiler diagnostics.
-        if fmtlint.compute(
-            env,
-            &mut srv.fmt,
-            d.path.as_slice(),
-            d.analyzed.as_slice(),
-            if have_facts { Some(&facts) } else { None },
-            &mut d.lint,
-        ) is Err(_) {
-            d.lint.clear()
-        }
-        let now = d.lint.problems.as_slice()
-        if now.len == 0 or now == before.as_slice() { return Ok() }
-        add(&mut message, "fmt plugins of ")?
-        add(&mut message, &d.path)?
-        add(&mut message, " (run `charmc fmt --check` there):\n")?
-        add(&mut message, now)?
-    }
-    log(srv, &message, LOG_WARNING)
-}
-
-// Logs the compiler failures of document `i`'s finished analysis when they
-// differ from the last ones logged.
-fn note_failures(srv: &mut Server, i: usize) Abort!void {
-    defer var failures = List(u8).init(srv.alloc)
-    let d = srv.docs.get_mut(i) ?? return Ok()
-    if (&d.analysis) is Some(a) { analysis.failures_of(a, &mut failures)? }
-    if failures.as_slice() == d.last_failure.as_slice() { return Ok() }
-    d.last_failure.clear()
-    add(&mut d.last_failure, &failures)?
-    if failures.len() > 0 { log_failure(srv, i, &failures)? }
-    Ok()
-}
-
-// A persistent compiler failure is logged once, not per keystroke.
-fn log_failure(srv: &mut Server, i: usize, failures: []u8) Abort!void {
-    defer var m = List(u8).init(srv.alloc)
-    add(&mut m, "compiler failure for ")?
-    if srv.docs.get(i) is Some(d) { add(&mut m, &d.uri)? }
-    add(&mut m, ":\n")?
-    add(&mut m, failures)?
-    log(srv, &m, 1)?
-    Ok()
-}
-
-fn publish(srv: &mut Server, i: usize) Abort!void {
-    defer var p = List(u8).init(srv.alloc)
-    let ok = publish_params(srv, i, &mut p)?
-    if ok { notify(srv, "textDocument/publishDiagnostics", &p)? }
-    Ok()
-}
-
-fn publish_params(srv: &Server, i: usize, p: &mut List(u8)) Abort!bool {
-    let d = srv.docs.get(i) ?? return Ok(false)
-    let an = &d.analysis ?? return Ok(false)
-    add(p, "{\"uri\":")?
-    jsonrpc.put_str(p, &d.uri)?
-    add(p, ",\"diagnostics\":[")?
-    let text = d.text.as_slice()
-    let none = analysis.put_diagnostic_items(an, &d.path, &d.li, text, p)?
-    fmtlint.put_diagnostics(&d.lint, &d.li, text, none, p)?
-    add(p, "]")?
-    if d.has_version {
-        add(p, ",\"version\":")?
-        jsonrpc.put_i64(p, d.version)?
-    }
-    add(p, "}")?
-    Ok(true)
 }
 
 // ---------------------------------------------------------------------------

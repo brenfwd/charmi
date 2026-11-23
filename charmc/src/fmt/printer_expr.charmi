@@ -1,0 +1,1163 @@
+import diagnostics.Abort
+import diagnostics.oom
+import fmt.doc
+import fmt.printer.DEPTH
+import fmt.printer.E_ARM
+import fmt.printer.E_CAPTURE
+import fmt.printer.E_EXPR
+import fmt.printer.E_FIELDINIT
+import fmt.printer.E_KWARG
+import fmt.printer.E_PATTERN
+import fmt.printer.E_REST
+import fmt.printer.E_VARIADIC
+import fmt.printer.Entry
+import fmt.printer.K_ARMS
+import fmt.printer.K_CALL
+import fmt.printer.K_FIELDS
+import fmt.printer.K_MEMBERS
+import fmt.printer.K_SINGLE
+import fmt.printer.K_TUPLE
+import fmt.printer.binary_class
+import fmt.printer.blank
+import fmt.printer.block
+import fmt.printer.distinct_type
+import fmt.printer.entries_of
+import fmt.printer.entry
+import fmt.printer.entry_doc
+import fmt.printer.hard
+import fmt.printer.is_block_like
+import fmt.printer.is_huggable
+import fmt.printer.leading
+import fmt.printer.line
+import fmt.printer.nd
+import fmt.printer.nid
+import fmt.printer.one_line_ok
+import fmt.printer.pd
+import fmt.printer.push_entry
+import fmt.printer.soft
+import fmt.printer.sp
+import fmt.printer.sp_of
+import fmt.printer.synth_comma
+import fmt.printer.t
+import fmt.printer.tany
+import fmt.printer.tn
+import fmt.printer.trailing
+import fmt.printer.unknown
+import fmt.printer_module.builtin_tok
+import fmt.printer_module.com_start
+import fmt.printer_module.params
+import fmt.printer_module.push_node
+import fmt.printer_module.tok_start
+import fmt.printer_types.dyn_expr
+import fmt.printer_types.fn_type
+import fmt.printer_types.pattern
+import fmt.printer_types.type_decl
+import fmt.trivia.Cursor
+import frontend.ast
+// printer_expr: printer: expressions, calls, lists and chains.
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import std.collections.List
+
+pub fn is_raw_str(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    match n.kind {
+        Kind.StrLit(s) => s.is_raw,
+        _ => false,
+    }
+}
+
+/// `open e1, e2, .. close`: on one line when it fits, else one element per
+/// line at +4 with a trailing comma (D-299).  `kind`: K_CALL (a single
+/// element gets a comma too), K_TUPLE (a 1-tuple keeps its comma),
+/// K_SINGLE (no comma is ever added after a single element).
+/// `keep_single`: the source's comma after a single element is kept in
+/// both layouts.
+pub fn bracket_list(
+    c: &mut Cursor,
+    a: &Ast,
+    open_text: []u8,
+    close_text: []u8,
+    entries: []Entry,
+    kind: u8,
+    keep_single: bool,
+    brk0: bool,
+) Abort!void {
+    var brk = brk0
+    let open_doc = c.tok(open_text)?
+    let tr_open = c.trailing()?
+    if entries.len == 0 {
+        if c.has_comment_before(c.next_offset()) {
+            let inner = c.leading(false, true)?
+            pd(c, open_doc)?
+            pd(c, tr_open)?
+            let mi = c.d.mark()
+            pd(c, inner)?
+            let ind = c.d.indent(mi)?
+            pd(c, ind)?
+            hard(c)?
+            return t(c, close_text)
+        }
+        pd(c, open_doc)?
+        pd(c, tr_open)?
+        return t(c, close_text)
+    }
+    let before = c.comments_out
+    let mb = c.d.mark()
+    let n = entries.len
+    var k: usize = 0
+    let last = entries[n -% 1]
+    while k < n {
+        if k > 0 { line(c)? }
+        leading(c, false, false)?
+        entry_doc(c, a, entries[k])?
+        if k +% 1 < n {
+            t(c, ",")?
+            trailing(c)?
+        }
+        k +%= 1
+    }
+    // The trailing comma.
+    var no_comma = last.kind == E_VARIADIC or last.kind == E_REST
+    if (last.kind == E_EXPR or last.kind == E_PATTERN) and
+        last.node is Some(ln) and
+        is_raw_str(a, ln) {
+        no_comma = true  // a `\\` line ends its line: no comma after it (D-299)
+    }
+    if c.at(",") {
+        if n == 1 and keep_single {
+            t(c, ",")?
+        } else if no_comma {
+            t(c, ",")?
+        } else {
+            let x = c.tok_if_break(",")?
+            pd(c, x)?
+        }
+    } else if not no_comma and (n > 1 or kind == K_CALL) {
+        let d = synth_comma(c)?
+        let mi = c.d.mark()
+        pd(c, d)?
+        let ib = c.d.if_break(mi)?
+        pd(c, ib)?
+    }
+    trailing(c)?
+    let body = c.d.concat(mb)?
+    let dangling = c.leading(false, true)?
+    if c.comments_out > before { brk = true }
+    let close_doc = c.tok(close_text)?
+    let m = c.d.mark()
+    pd(c, open_doc)?
+    pd(c, tr_open)?
+    let mi = c.d.mark()
+    soft(c)?
+    pd(c, body)?
+    pd(c, dangling)?
+    let ind = c.d.indent(mi)?
+    pd(c, ind)?
+    soft(c)?
+    pd(c, close_doc)?
+    let g = c.d.group(m, brk)?
+    pd(c, g)
+}
+
+/// `{ e1, e2 }` (struct literal and pattern fields, match arms, field-only
+/// type bodies): one line with spaces inside when it fits, else one member
+/// per line with a comma after each (D-300).  `keep_comma`: the source's
+/// trailing comma is kept, or left out, in both layouts (D-318).
+pub fn brace_list(
+    c: &mut Cursor,
+    a: &Ast,
+    entries: []Entry,
+    kind: u8,
+    brk0: bool,
+    keep_comma: bool,
+) Abort!void {
+    var brk = brk0
+    let open_tok = c.peek(0)
+    let open_doc = c.tok("{")?
+    let tr_open = c.trailing()?
+    if open_tok.is_some() and c.newline_before_next() { brk = true }
+    if entries.len == 0 {
+        if c.has_comment_before(c.next_offset()) {
+            let inner = c.leading(false, true)?
+            pd(c, open_doc)?
+            pd(c, tr_open)?
+            let mi = c.d.mark()
+            pd(c, inner)?
+            let ind = c.d.indent(mi)?
+            pd(c, ind)?
+            hard(c)?
+            return t(c, "}")
+        }
+        pd(c, open_doc)?
+        pd(c, tr_open)?
+        return t(c, "}")
+    }
+    let before = c.comments_out
+    let mb = c.d.mark()
+    let n = entries.len
+    let last = entries[n -% 1]
+    for k in 0..n {
+        if k > 0 {
+            line(c)?
+            if kind == K_MEMBERS and c.blank_before_next() { blank(c)? }
+        }
+        leading(c, kind == K_MEMBERS and k > 0, false)?
+        entry_doc(c, a, entries[k])?
+        if k +% 1 < n {
+            if c.at(",") {
+                t(c, ",")?
+            } else {
+                let d = synth_comma(c)?
+                pd(c, d)?  // a match arm with a block body (synth)
+            }
+            trailing(c)?
+        }
+    }
+    if last.kind != E_REST {
+        if c.at(",") and keep_comma {
+            t(c, ",")?
+        } else if c.at(",") {
+            let x = c.tok_if_break(",")?
+            pd(c, x)?
+        } else if not keep_comma {
+            let d = synth_comma(c)?
+            let mi = c.d.mark()
+            pd(c, d)?
+            let ib = c.d.if_break(mi)?
+            pd(c, ib)?
+        }
+    }
+    trailing(c)?
+    let body = c.d.concat(mb)?
+    let dangling = c.leading(kind == K_MEMBERS, true)?
+    if c.comments_out > before { brk = true }
+    let close_doc = c.tok("}")?
+    let m = c.d.mark()
+    pd(c, open_doc)?
+    pd(c, tr_open)?
+    let mi = c.d.mark()
+    line(c)?
+    pd(c, body)?
+    pd(c, dangling)?
+    let ind = c.d.indent(mi)?
+    pd(c, ind)?
+    line(c)?
+    pd(c, close_doc)?
+    let g = c.d.group(m, brk)?
+    pd(c, g)
+}
+
+pub fn builtin_args(c: &mut Cursor, a: &Ast, args: ast.Range, kwargs: ast.Range) Abort!void {
+    if kwargs.len == 0 { return call_args(c, a, a.list(args)) }
+    defer var entries = entries_of(c, a, args, E_EXPR)?
+    for kw in a.list(kwargs) { push_entry(&mut entries, entry(kw, E_KWARG))? }
+    bracket_list(c, a, "(", ")", &entries, K_CALL, false, false)
+}
+
+// `bracket_list("(", ")", args as expressions, "call")`.
+pub fn plain_call_args(c: &mut Cursor, a: &Ast, args: []NodeId) Abort!void {
+    defer var entries = List(Entry).init(c.text.alloc)
+    for x in args { push_entry(&mut entries, entry(x, E_EXPR))? }
+    bracket_list(c, a, "(", ")", &entries, K_CALL, false, false)
+}
+
+// The document of expression `e` as one node.
+pub fn wrap_expr(c: &mut Cursor, a: &Ast, e: NodeId) Abort!u32 {
+    let m = c.d.mark()
+    expr(c, a, e)?
+    c.d.concat(m)
+}
+
+/// A call's arguments, with the last-argument hug (D-299): a closure,
+/// block, raw group or non-empty struct or array literal as the last
+/// argument keeps its opening bracket on the call's line when the other
+/// arguments fit there.
+pub fn call_args(c: &mut Cursor, a: &Ast, args: []NodeId) Abort!void {
+    let n = args.len
+    if n == 0 or not is_huggable(a, nid(args, n -% 1)) { return plain_call_args(c, a, args) }
+    var k: usize = 0
+    while k +% 1 < n {
+        if is_huggable(a, nid(args, k)) { return plain_call_args(c, a, args) }
+        k +%= 1
+    }
+    // Comments anywhere in the arguments: the plain list.
+    let start = c.next_offset()
+    if c.has_comment_before(start) or list_level_comment(c, a, start, args) {
+        return plain_call_args(c, a, args)
+    }
+    let alloc = c.text.alloc
+    var docs = List(u32).init(alloc)
+    var commas = List(u32).init(alloc)
+    let r = hug_args(c, a, args, &mut docs, &mut commas)
+    docs.deinit()
+    commas.deinit()
+    r
+}
+
+pub fn push_u32(l: &mut List(u32), x: u32) Abort!void {
+    oom(l.push(x))
+}
+
+pub fn hug_args(
+    c: &mut Cursor,
+    a: &Ast,
+    args: []NodeId,
+    docs: &mut List(u32),
+    commas: &mut List(u32),
+) Abort!void {
+    let n = args.len
+    let open_doc = c.tok("(")?
+    var k: usize = 0
+    while k < n {
+        let x = wrap_expr(c, a, nid(args, k))?
+        push_u32(docs, x)?
+        if k +% 1 < n {
+            let cm = c.tok(",")?
+            push_u32(commas, cm)?
+        }
+        k +%= 1
+    }
+    var trailing_src = doc.EMPTY
+    var has_src = false
+    if c.at(",") {
+        trailing_src = c.tok_if_break(",")?
+        has_src = true
+    }
+    let close_doc = c.tok(")")?
+    let last = doc.id_at(&docs, n -% 1)
+    // State 0 / 1: everything on the call's line (the last argument's own
+    // groups may break); state 2: one argument per line.
+    let ms = c.d.mark()
+    for state in 0..2 {
+        let m = c.d.mark()
+        pd(c, open_doc)?
+        k = 0
+        while k < n {
+            let dk = doc.id_at(&docs, k)
+            if state == 1 and k +% 1 == n {
+                let mg = c.d.mark()
+                pd(c, last)?
+                let g = c.d.group(mg, true)?
+                pd(c, g)?
+            } else {
+                pd(c, dk)?
+            }
+            if k +% 1 < n {
+                pd(c, doc.id_at(&commas, k))?
+                sp(c)?
+            }
+            k +%= 1
+        }
+        if has_src { pd(c, trailing_src)? }
+        pd(c, close_doc)?
+        let hug = c.d.concat(m)?
+        pd(c, hug)?
+    }
+    let mb = c.d.mark()
+    k = 0
+    while k < n {
+        if k > 0 { line(c)? }
+        pd(c, doc.id_at(&docs, k))?
+        if k +% 1 < n { pd(c, doc.id_at(&commas, k))? }
+        k +%= 1
+    }
+    if has_src {
+        pd(c, trailing_src)?
+    } else {
+        let d = synth_comma(c)?
+        let mi = c.d.mark()
+        pd(c, d)?
+        let ib = c.d.if_break(mi)?
+        pd(c, ib)?
+    }
+    let body = c.d.concat(mb)?
+    let m = c.d.mark()
+    pd(c, open_doc)?
+    let mi = c.d.mark()
+    soft(c)?
+    pd(c, body)?
+    let ind = c.d.indent(mi)?
+    pd(c, ind)?
+    soft(c)?
+    pd(c, close_doc)?
+    let broken = c.d.group(m, true)?
+    pd(c, broken)?
+    let cg = c.d.cond_group(ms)?
+    pd(c, cg)
+}
+
+/// A comment between `start` and the `)` after `args` that is not inside
+/// an argument (one before or after an argument).
+pub fn list_level_comment(c: &Cursor, a: &Ast, start: u32, args: []NodeId) bool {
+    var end = sp_of(a, nid(args, args.len -% 1)).end
+    var j = c.pos
+    while j < c.tok_limit and tok_start(c, j) < end { j +%= 1 }
+    while j < c.tok_limit {
+        let tk = c.tok_at(j) ?? break
+        if c.tok_text(&tk) == ")" { break }
+        j +%= 1
+    }
+    if j < c.tok_limit { end = tok_start(c, j) }
+    var k = c.cpos
+    while k < c.com_limit {
+        let off = com_start(c, k)
+        if off >= end { return false }
+        if off >= start {
+            var inside = false
+            for x in args {
+                let s = sp_of(a, x)
+                if s.start <= off and off < s.end {
+                    inside = true
+                    break
+                }
+            }
+            if not inside { return true }
+        }
+        k +%= 1
+    }
+    false
+}
+
+/// `ok` is a type named `impl` (so the `impl` token after a `!` is that type, not D-3030's marker).
+pub fn named_impl(a: &Ast, ok: NodeId) Abort!bool {
+    match nd(a, ok)?.kind {
+        Kind.Name(x) => Ok(a.name(x.ident) == "impl"),
+        _ => Ok(false),
+    }
+}
+
+@recursive(max_depth = DEPTH)
+pub fn expr(c: &mut Cursor, a: &Ast, e: NodeId) Abort!void {
+    let n = nd(a, e)?
+    match n.kind {
+        Kind.Name(x) => tn(c, a, x.ident),
+        Kind.IntLit(_) |
+            Kind.FloatLit(_) |
+            Kind.CharLit(_) |
+            Kind.BoolLit(_) |
+            Kind.NullLit => tany(c),
+        Kind.StrLit(s) => {
+            if s.is_raw {
+                let x = c.raw_string()?
+                return pd(c, x)
+            }
+            if c.at_multiline_hex() {
+                let x = c.hex_string()?
+                return pd(c, x)
+            }
+            tany(c)
+        },
+        Kind.DotName(_) => {
+            t(c, ".")?
+            tany(c)
+        },
+        Kind.Field(_) |
+            Kind.Call(_) |
+            Kind.Try(_) |
+            Kind.Index(_) |
+            Kind.SliceExpr(_) => postfix_chain(c, a, e),
+        Kind.Binary(b) => binary(c, a, e, &b),
+        Kind.Unary(u) => unary(c, a, &u),
+        Kind.Cast(x) => {
+            expr(c, a, x.expr)?
+            sp(c)?
+            t(c, "as")?
+            sp(c)?
+            expr(c, a, x.ty)
+        },
+        Kind.Is(x) => {
+            expr(c, a, x.scrutinee)?
+            sp(c)?
+            tany(c)?  // the contextual `is` (an identifier token)
+            sp(c)?
+            pattern(c, a, x.pattern)
+        },
+        Kind.Paren(x) => {
+            t(c, "(")?
+            expr(c, a, x.inner)?
+            t(c, ")")
+        },
+        Kind.Tuple(x) => {
+            var entries = entries_of(c, a, x.elems, E_EXPR)?
+            let r = bracket_list(c, a, "(", ")", &entries, K_TUPLE, true, false)
+            entries.deinit()
+            r
+        },
+        Kind.ArrayLit(x) => {
+            var entries = entries_of(c, a, x.elems, E_EXPR)?
+            let r = bracket_list(c, a, "[", "]", &entries, K_TUPLE, false, false)
+            entries.deinit()
+            r
+        },
+        Kind.ArrayType(x) => {
+            t(c, "[")?
+            expr(c, a, x.length)?
+            t(c, "]")?
+            expr(c, a, x.elem)
+        },
+        Kind.SliceType(x) => {
+            t(c, "[")?
+            t(c, "]")?
+            if x.mut_ {
+                t(c, "mut")?
+                sp(c)?
+            }
+            expr(c, a, x.elem)
+        },
+        Kind.StructLit(x) => {
+            expr(c, a, x.ty)?
+            sp(c)?
+            var entries = entries_of(c, a, x.fields, E_FIELDINIT)?
+            // A literal a macro may take as its tokens keeps every comma of
+            // its source, nested lists included (D-318, D-1419).
+            let raw = x.raw.is_some()
+            if raw { c.keep(true) }
+            let r = brace_list(c, a, &entries, K_FIELDS, false, raw)
+            if raw { c.keep(false) }
+            entries.deinit()
+            r
+        },
+        Kind.Block(b) => block_expr(c, a, e, &b),
+        Kind.If(_) => if_expr(c, a, e, false, false),
+        Kind.Select(x) => {
+            t(c, "select")?
+            sp(c)?
+            if x.biased {
+                t(c, "biased")?
+                sp(c)?
+            }
+            var entries = entries_of(c, a, x.arms, E_ARM)?
+            let r = brace_list(c, a, &entries, K_ARMS, false, false)
+            entries.deinit()
+            r
+        },
+        Kind.Match(x) => {
+            if x.origin == ast.MATCH_TYPES {
+                t(c, "comptime")?
+                sp(c)?
+            }
+            t(c, "match")?
+            sp(c)?
+            expr(c, a, x.scrutinee)?
+            sp(c)?
+            var entries = entries_of(c, a, x.arms, E_ARM)?
+            let r = brace_list(c, a, &entries, K_ARMS, false, false)
+            entries.deinit()
+            r
+        },
+        Kind.While(x) => {
+            t(c, "while")?
+            sp(c)?
+            expr(c, a, x.cond)?
+            sp(c)?
+            block(c, a, x.body, true, false)
+        },
+        Kind.For(x) => {
+            if x.is_comptime {
+                tany(c)?  // `comptime` / `inline`
+                sp(c)?
+            }
+            t(c, "for")?
+            sp(c)?
+            if x.try_kw.is_some() {
+                t(c, "try")?
+                sp(c)?
+            }
+            pattern(c, a, x.pattern)?
+            sp(c)?
+            t(c, "in")?
+            sp(c)?
+            expr(c, a, x.iter)?
+            sp(c)?
+            block(c, a, x.body, true, false)
+        },
+        Kind.Loop(x) => {
+            t(c, "loop")?
+            sp(c)?
+            block(c, a, x.body, true, false)
+        },
+        Kind.Measure(x) => {
+            t(c, "measure")?
+            sp(c)?
+            block(c, a, x.body, true, false)
+        },
+        Kind.Break(x) => {
+            t(c, "break")?
+            match x.value {
+                Some(v) => {
+                    sp(c)?
+                    expr(c, a, v)
+                },
+                None => Ok(),
+            }
+        },
+        Kind.Continue => t(c, "continue"),
+        Kind.Return(x) => {
+            t(c, "return")?
+            match x.value {
+                Some(v) => {
+                    sp(c)?
+                    expr(c, a, v)
+                },
+                None => Ok(),
+            }
+        },
+        Kind.Closure(x) => closure(c, a, &x),
+        Kind.Quote(q) => {
+            t(c, "quote")?
+            sp(c)?
+            let v = c.verbatim(q.open_span.start, q.close_span.end)?
+            pd(c, v)
+        },
+        Kind.RawGroup(_) => {
+            let v = c.verbatim(n.span.start, n.span.end)?
+            pd(c, v)
+        },
+        Kind.BuiltinCall(x) => {
+            builtin_tok(c, a, x.name)?
+            builtin_args(c, a, x.args, x.kwargs)
+        },
+        Kind.StructType(_) |
+            Kind.EnumType(_) |
+            Kind.UnionType(_) |
+            Kind.InterfaceType(_) => type_decl(c, a, e),
+        Kind.DynType(_) | Kind.DynConvert(_) => dyn_expr(c, a, e),
+        Kind.PtrType(x) => {
+            t(c, "*")?
+            t(c, "mut")?
+            sp(c)?
+            expr(c, a, x.pointee)
+        },
+        Kind.OptionalType(x) => {
+            if c.at("??") {
+                let Kind.OptionalType(inner) = nd(a, x.inner)?.kind else { return Err(c.fail("?")) }
+                t(c, "??")?
+                return expr(c, a, inner.inner)
+            }
+            t(c, "?")?
+            expr(c, a, x.inner)
+        },
+        Kind.UnitType(x) => {
+            expr(c, a, x.base)?
+            sp(c)?
+            t(c, "in")?
+            sp(c)?
+            unit_expr(c, a, x.unit)
+        },
+        Kind.DistinctType(x) => distinct_type(c, a, x),
+        Kind.ErrorUnionType(x) => {
+            match x.error {
+                Some(er) => {
+                    expr(c, a, er)?
+                    t(c, "!")?
+                },
+                None => { t(c, "!")? },
+            }
+            if c.peek_text(0) == "impl" and not named_impl(a, x.ok)? {
+                t(c, "impl")?  // `!impl fn(..) R` (D-3030)
+                sp(c)?
+            }
+            expr(c, a, x.ok)
+        },
+        Kind.FnTypeExpr(x) => fn_type(c, a, &x),
+        _ => Err(unknown(c, "expression", &n.kind, n.span.start)),
+    }
+}
+
+pub fn unary(c: &mut Cursor, a: &Ast, u: &ast.Unary) Abort!void {
+    let op = ast.op_text(u.op)
+    match op {
+        "not" | "try" => {
+            t(c, op)?
+            sp(c)?
+            return expr(c, a, u.operand)
+        },
+        "&mut" => {
+            t(c, "&")?
+            t(c, "mut")?
+            sp(c)?
+            return expr(c, a, u.operand)
+        },
+        _ => {},
+    }
+    if op == "*" and c.at("**") {
+        match nd(a, u.operand)?.kind {
+            Kind.Unary(inner) => {
+                if ast.op_text(inner.op) == "*" {
+                    t(c, "**")?
+                    return expr(c, a, inner.operand)
+                }
+            },
+            Kind.PtrType(inner) => {
+                t(c, "**")?
+                t(c, "mut")?
+                sp(c)?
+                return expr(c, a, inner.pointee)
+            },
+            _ => {},
+        }
+        return Err(c.fail("*"))
+    }
+    t(c, op)?
+    expr(c, a, u.operand)
+}
+
+pub fn binary_of(a: &Ast, id: NodeId) ?ast.Binary {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.Binary(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// The unit after `in` (`kg*m/s^2`): no spaces around `*`, `/` and `^`
+/// (decision si-unit-symbols), as `ast.write_unit_type` spells it.
+@recursive(max_depth = 272)
+pub fn unit_expr(c: &mut Cursor, a: &Ast, e: NodeId) Abort!void {
+    match (nd(a, e)?).kind {
+        Kind.Binary(b) => {
+            unit_expr(c, a, b.lhs)?
+            t(c, ast.op_text(b.op))?
+            unit_expr(c, a, b.rhs)
+        },
+        Kind.Paren(x) => {
+            t(c, "(")?
+            unit_expr(c, a, x.inner)?
+            t(c, ")")
+        },
+        Kind.Unary(x) => {
+            t(c, "-")?
+            unit_expr(c, a, x.operand)
+        },
+        _ => expr(c, a, e),
+    }
+}
+
+/// A chain of one operator class: break after each operator at +4 (`a +`
+/// / `b`), except `|>` and `??`, which break before (D-303); `..` takes no
+/// spaces and never breaks.
+pub fn binary(c: &mut Cursor, a: &Ast, e: NodeId, b: &ast.Binary) Abort!void {
+    let op = ast.op_text(b.op)
+    if op == ".." {
+        expr(c, a, b.lhs)?
+        t(c, "..")?
+        return expr(c, a, b.rhs)
+    }
+    let alloc = c.text.alloc
+    var operands = List(NodeId).init(alloc)
+    var ops = List(ast.Op).init(alloc)
+    let r = binary_in(c, a, e, b, &mut operands, &mut ops)
+    operands.deinit()
+    ops.deinit()
+    r
+}
+
+pub fn binary_in(
+    c: &mut Cursor,
+    a: &Ast,
+    e: NodeId,
+    b: &ast.Binary,
+    operands: &mut List(NodeId),
+    ops: &mut List(ast.Op),
+) Abort!void {
+    let op = ast.op_text(b.op)
+    let cls = binary_class(op)
+    // Flatten the chain: left-associative operators nest on the left, `??`
+    // (right-associative) on the right.
+    if op == "??" {
+        var cur = e
+        loop {
+            let cb = binary_of(a, cur) ?? break
+            if ast.op_text(cb.op) != "??" { break }
+            push_node(operands, cb.lhs)?
+            if ops.push(cb.op) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            cur = cb.rhs
+        }
+        push_node(operands, cur)?
+    } else {
+        defer var stack = List(ast.Binary).init(c.text.alloc)
+        var cur = e
+        loop {
+            let cb = binary_of(a, cur) ?? break
+            let ct = ast.op_text(cb.op)
+            if ct == ".." or binary_class(ct) != cls { break }
+            if stack.push(cb) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            cur = cb.lhs
+        }
+        let r1 = push_node(operands, cur)
+        var k = stack.len()
+        var ok = r1.is_ok()
+        while k > 0 {
+            k -%= 1
+            let sb = *(stack.get(k) ?? break)
+            if ops.push(sb.op).is_err() { ok = false }
+            if operands.push(sb.rhs).is_err() { ok = false }
+        }
+        stack.deinit()
+        if not ok { return Err(Abort.Internal) }
+    }
+    let first = wrap_expr(c, a, nid(&operands, 0))?
+    let before_op = op == "|>" or op == "??"
+    let mr = c.d.mark()
+    for k in 0..ops.len() {
+        // A trailing comment between an operand and its operator (the
+        // operator starting the next source line) stays on the operand's
+        // line: before a `|>` / `??` break, after the other operators.
+        let tr = c.trailing()?
+        let o = *ops.get(k)?
+        let ot = ast.op_text(o)
+        if before_op {
+            pd(c, tr)?
+            line(c)?
+            t(c, ot)?
+            trailing(c)?
+            sp(c)?
+            expr(c, a, nid(&operands, k +% 1))?
+        } else {
+            sp(c)?
+            t(c, ot)?
+            pd(c, tr)?
+            trailing(c)?
+            line(c)?
+            expr(c, a, nid(&operands, k +% 1))?
+        }
+    }
+    let rest = c.d.finish(mr)?
+    let last = nid(&operands, operands.len() -% 1)
+    let es = sp_of(a, e)
+    if is_block_like(a, last) and not c.comments_between(es.start, es.end) {
+        // `o ?? {` / `x == if c {`: a block-like last operand keeps its `{`
+        // on the operator's line (a conditional group: its own breaks do
+        // not break the chain, D-303).
+        let rc = c.d.concat_run(rest)?
+        let flat = c.d.concat_of(&[first, rc])?
+        let ri = c.d.indent_run(rest)?
+        let other = c.d.concat_of(&[first, ri])?
+        let ms = c.d.mark()
+        pd(c, flat)?
+        pd(c, other)?
+        let cg = c.d.cond_group(ms)?
+        return pd(c, cg)
+    }
+    let ri = c.d.indent_run(rest)?
+    let m = c.d.mark()
+    pd(c, first)?
+    pd(c, ri)?
+    let g = c.d.group(m, false)?
+    pd(c, g)
+}
+
+// A link of a postfix chain.
+pub fn link_of(a: &Ast, cur: NodeId) ?NodeId {
+    let n = a.get(cur) ?? return None
+    match n.kind {
+        Kind.Field(f) => Some(f.base),
+        Kind.Call(call) => if call.paren_less { None } else { Some(call.callee) },
+        Kind.Try(x) => Some(x.operand),
+        Kind.Index(x) => Some(x.base),
+        Kind.SliceExpr(x) => Some(x.base),
+        _ => None,
+    }
+}
+
+pub fn is_field(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    match n.kind {
+        Kind.Field(_) => true,
+        _ => false,
+    }
+}
+
+pub fn call_of_callee(a: &Ast, call: NodeId, callee: NodeId) bool {
+    let n = a.get(call) ?? return false
+    match n.kind {
+        Kind.Call(x) => x.callee.i == callee.i,
+        _ => false,
+    }
+}
+
+/// Calls, fields, indexes and `?` on a head: a chain with two or more
+/// method calls breaks before each `.name(` (all or nothing, D-303);
+/// fields and tuple indexes stay on their receiver.
+pub fn postfix_chain(c: &mut Cursor, a: &Ast, e: NodeId) Abort!void {
+    let alloc = c.text.alloc
+    var links = List(NodeId).init(alloc)
+    var out = List(u32).init(alloc)
+    var tail = List(u32).init(alloc)
+    let r = postfix_in(c, a, e, &mut links, &mut out, &mut tail)
+    links.deinit()
+    out.deinit()
+    tail.deinit()
+    r
+}
+
+pub fn postfix_in(
+    c: &mut Cursor,
+    a: &Ast,
+    e: NodeId,
+    links: &mut List(NodeId),
+    out: &mut List(u32),
+    tail: &mut List(u32),
+) Abort!void {
+    var cur = e
+    loop {
+        let next = link_of(a, cur) ?? break
+        push_node(links, cur)?
+        cur = next
+    }
+    // links are outermost first; the head is `cur`.
+    let n = links.len()
+    var lo: usize = 0
+    var hi = n
+    while lo +% 1 < hi {
+        hi -%= 1
+        links.swap(lo, hi)
+        lo +%= 1
+    }
+    let ls = links.as_slice()
+    var methods: u32 = 0
+    var k: usize = 0
+    while k < n {
+        let lk = nid(ls, k)
+        if is_field(a, lk) and k +% 1 < n and call_of_callee(a, nid(ls, k +% 1), lk) {
+            methods +%= 1
+        }
+        k +%= 1
+    }
+    let head_paren_less = match nd(a, cur)?.kind {
+        Kind.Call(call) => call.paren_less,
+        _ => false,
+    }
+    let mh = c.d.mark()
+    if head_paren_less { paren_less(c, a, cur)? } else { expr(c, a, cur)? }
+    let head = c.d.concat(mh)?
+    let breakable = methods >= 2
+    push_u32(out, head)?
+    k = 0
+    while k < n {
+        let lk = nid(ls, k)
+        // A trailing comment before a line-leading `.` stays on the
+        // receiver's line (D-317), never between `.` and its name.
+        var tr = doc.EMPTY
+        if is_field(a, lk) { tr = c.trailing()? }
+        let ml = c.d.mark()
+        link(c, a, lk)?
+        let d = c.d.concat(ml)?
+        let is_method = is_field(a, lk) and k +% 1 < n and call_of_callee(a, nid(ls, k +% 1), lk)
+        if tr != doc.EMPTY {
+            // The comment ends the line: the rest of the chain goes on the
+            // next lines at +4, as a broken chain would.
+            push_u32(tail, tr)?
+            let h = c.d.hardline()?
+            push_u32(tail, h)?
+        } else if breakable and is_method {
+            let s = c.d.softline()?
+            push_u32(tail, s)?
+        }
+        if (breakable and is_method) or tail.len() > 0 {
+            push_u32(tail, d)?
+        } else {
+            push_u32(out, d)?
+        }
+        k +%= 1
+    }
+    if tail.len() == 0 {
+        let x = c.d.concat_of(&out)?
+        return pd(c, x)
+    }
+    let co = c.d.concat_of(&out)?
+    let rt = c.d.run_of(&tail)?
+    let it = c.d.indent_run(rt)?
+    let m = c.d.mark()
+    pd(c, co)?
+    pd(c, it)?
+    let g = c.d.group(m, false)?
+    pd(c, g)
+}
+
+pub fn link(c: &mut Cursor, a: &Ast, lk: NodeId) Abort!void {
+    let n = nd(a, lk)?
+    match n.kind {
+        Kind.Field(_) => {
+            t(c, ".")?
+            tany(c)
+        },
+        Kind.Try(_) => t(c, "?"),
+        Kind.Index(x) => {
+            t(c, "[")?
+            expr(c, a, x.index)?
+            t(c, "]")
+        },
+        Kind.SliceExpr(x) => {
+            t(c, "[")?
+            if x.lo is Some(v) {
+                expr(c, a, v)?
+            }
+            t(c, "..")?
+            if x.hi is Some(v) {
+                expr(c, a, v)?
+            }
+            t(c, "]")
+        },
+        Kind.Call(call) => {
+            let args = a.list(call.args)
+            if call.trailing_group {
+                let m = args.len
+                let group_arg = nid(args, m -% 1)
+                if c.at("(") {
+                    let front = args.slice(0, m -% 1)?
+                    call_args(c, a, front)?
+                }
+                sp(c)?
+                return expr(c, a, group_arg)
+            }
+            call_args(c, a, args)
+        },
+        _ => Err(Abort.Internal),
+    }
+}
+
+pub fn paren_less(c: &mut Cursor, a: &Ast, call: NodeId) Abort!void {
+    let Kind.Call(x) = nd(a, call)?.kind else { return Err(Abort.Internal) }
+    expr(c, a, x.callee)?
+    sp(c)?
+    expr(c, a, nid(a.list(x.args), 0))
+}
+
+pub fn block_expr(c: &mut Cursor, a: &Ast, id: NodeId, b: &ast.Block) Abort!void {
+    if b.is_unsafe and c.at("unsafe") {
+        t(c, "unsafe")?
+        sp(c)?
+        return block(c, a, id, true, false)
+    }
+    if b.is_comptime and c.at("comptime") {
+        let shorthand = b.stmts.len == 0 and b.tail.is_some() and b.end_span.start == b.end_span.end
+        if c.peek_text(1) == "{" and not shorthand {
+            t(c, "comptime")?
+            sp(c)?
+            return block(c, a, id, true, false)
+        }
+        // `comptime e` (D-040): the same node as `comptime { e }`.
+        let tl = b.tail?
+        t(c, "comptime")?
+        sp(c)?
+        return expr(c, a, tl)
+    }
+    block(c, a, id, true, false)
+}
+
+pub fn if_of(a: &Ast, id: NodeId) ?ast.If {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.If(x) => Some(x),
+        _ => None,
+    }
+}
+
+pub fn is_block(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    match n.kind {
+        Kind.Block(_) => true,
+        _ => false,
+    }
+}
+
+/// `if c { a } else if d { b } else { c }`: when every block may stay on
+/// one line, the chain is one group -- all on one line, or every block
+/// expanded (D-300).
+@recursive(max_depth = DEPTH)
+pub fn if_expr(c: &mut Cursor, a: &Ast, id: NodeId, inline0: bool, expanded: bool) Abort!void {
+    let e = if_of(a, id)?
+    var inline = inline0
+    var top = false
+    if not inline and not expanded {
+        var chain_ok = true
+        var cur = id
+        loop {
+            let ci = if_of(a, cur) ?? break
+            if not one_line_ok(c, a, ci.then)? {
+                chain_ok = false
+                break
+            }
+            let nxt = ci.else_ ?? break
+            if is_block(a, nxt) {
+                if not one_line_ok(c, a, nxt)? { chain_ok = false }
+                break
+            }
+            cur = nxt
+        }
+        if chain_ok {
+            inline = true
+            top = true
+        }
+    }
+    // A chain that cannot be one line has every block expanded.
+    let one = inline or top
+    let m = c.d.mark()
+    if e.is_comptime and c.at("comptime") {
+        t(c, "comptime")?
+        sp(c)?
+    }
+    t(c, "if")?
+    sp(c)?
+    expr(c, a, e.cond)?
+    sp(c)?
+    block(c, a, e.then, one, inline)?
+    if e.else_ is Some(el) {
+        sp(c)?
+        t(c, "else")?
+        sp(c)?
+        if if_of(a, el).is_some() {
+            if_expr(c, a, el, inline, not one)?
+        } else {
+            block(c, a, el, one, inline)?
+        }
+    }
+    let out = if top { c.d.group(m, false)? } else { c.d.concat(m)? }
+    pd(c, out)
+}
+
+/// After `=>`: a comment there puts the body on the next line.
+pub fn arm_body(c: &mut Cursor, a: &Ast, body: NodeId) Abort!void {
+    if c.has_comment_before(c.next_offset()) {
+        let mi = c.d.mark()
+        trailing(c)?
+        line(c)?
+        expr(c, a, body)?
+        let ind = c.d.indent(mi)?
+        return pd(c, ind)
+    }
+    sp(c)?
+    expr(c, a, body)
+}
+
+pub fn closure(c: &mut Cursor, a: &Ast, e: &ast.Closure) Abort!void {
+    t(c, "fn")?
+    sp(c)?
+    if e.captures.len > 0 {
+        var entries = entries_of(c, a, e.captures, E_CAPTURE)?
+        let r = bracket_list(c, a, "|", "|", &entries, K_SINGLE, false, false)
+        entries.deinit()
+        r?
+        sp(c)?
+    } else if c.at("|") {
+        // an empty `||` is left out: `fn (a, b) { .. }` (D-1831 phase B); a comment in it is kept
+        let first = c.skip("|")?
+        pd(c, first)?
+        let second = c.skip("|")?
+        pd(c, second)?
+    }
+    params(c, a, e.params, false)?
+    if e.ret is Some(r) {
+        sp(c)?
+        expr(c, a, r)?
+    }
+    sp(c)?
+    block(c, a, e.body, true, false)
+}

@@ -1,0 +1,616 @@
+import diagnostics.Abort
+import diagnostics.Span
+import fmt.builtin
+import fmt.equiv.Bound
+import fmt.pattern
+import fmt.plugins.ALLOW
+import fmt.plugins.BACKSLASH
+import fmt.plugins.COMMA
+import fmt.plugins.CR
+import fmt.plugins.DOLLAR
+import fmt.plugins.DOT
+import fmt.plugins.Facts
+import fmt.plugins.Level
+import fmt.plugins.NEWLINE
+import fmt.plugins.QUOTE
+import fmt.plugins.Rule
+import fmt.plugins.SEMI
+import fmt.plugins.SPACE
+import fmt.plugins.Set
+import fmt.plugins.TAB
+import fmt.plugins.TICK
+import fmt.plugins.Tree
+import fmt.plugins.add
+import fmt.plugins.add_u32
+import fmt.plugins.index_of
+import fmt.plugins.is_digit
+import fmt.plugins.parent
+import fmt.plugins.spec_of
+import fmt.plugins.text_at
+import fmt.plugins_ask.u32_of
+import fmt.plugins_load.did_you_mean
+import fmt.plugins_load.rule_names_help
+import fmt.plugins_match.Got
+import fmt.plugins_match.Hit
+import fmt.plugins_match.Trait
+import fmt.plugins_match.args_fit
+import fmt.plugins_match.before
+import fmt.plugins_match.has_trait
+import fmt.plugins_match.literal_kind
+import fmt.plugins_match.matches
+import fmt.plugins_read.hole_at
+// plugins_report: plugins: allow comments and rendering a finding.
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import std.collections.List
+import std.mem
+import support.ids
+
+// Where a match of `r` at node `id` (spanning from `start`) is reported: a
+// method call at its name (`x.unwrap()` at `unwrap`), anything else at its start.
+pub fn report_at(a: &Ast, set: &Set, r: &Rule, id: NodeId, start: u32) Abort!u32 {
+    if not has_trait(set, r.m, Trait.AtName)? { return Ok(start) }
+    let n = a.get(id) ?? return Ok(start)
+    let callee = match n.kind {
+        Kind.Call(c) => c.callee,
+        Kind.Field(_) => id,
+        _ => return Ok(start),
+    }
+    match (a.get(callee) ?? return Ok(start)).kind {
+        Kind.Field(f) => Ok(f.name_span.start),
+        _ => Ok(start),
+    }
+}
+
+pub fn blank(s: []u8) bool {
+    for b in s {
+        if b != SPACE and b != TAB { return false }
+    }
+    true
+}
+
+pub fn is_separator(b: u8) bool { b == SPACE or b == COMMA or b == TAB or b == NEWLINE or b == CR }
+
+// The `// fmt-allow:` comment `c` (a span of `Tree.comments`): the offset
+// of its names in `text` and the names; None for another comment.  Only real
+// comments count, so a `"// fmt-allow: x"` in a string silences nothing.
+pub fn allow_names(text: []u8, c: Span) ?(u32, []u8) {
+    let body = text_at(text, c)
+    if not mem.starts_with(body, "//") { return None }
+    var k: usize = 2
+    while k < body.len and (body[k] == SPACE or body[k] == TAB) { k +%= 1 }
+    if not mem.starts_with(body.slice(k, body.len) ?? "", ALLOW) { return None }
+    let off = k +% ALLOW.len
+    Some((c.start +% (u32.try_from(off) ?? 0), body.slice(off, body.len) ?? ""))
+}
+
+// The `// fmt-allow:` comment on line `line`: as `allow_names`; `own`: the
+// comment must be alone on its line.
+pub fn allow_on(t: &Tree, text: []u8, line: u32, own: bool) ?(u32, []u8) {
+    if line == 0 { return None }
+    let ls = *(t.lines.get((line -% 1) as usize) ?? return None)
+    let le = match t.lines.get(line as usize) {
+        Some(x) => *x,
+        None => u32.MAX,
+    }
+    for c in t.comments.iter() {
+        if c.start < ls or c.start >= le { continue }
+        let found = allow_names(text, *c) ?? continue
+        if own and not blank(text.slice(ls as usize, c.start as usize) ?? "x") { return None }
+        return Some(found)
+    }
+    None
+}
+
+// The next name of a `// fmt-allow: NAME, NAME reason` list, from `*i`: its
+// offset and text; None at the end.  The list ends at the first name not
+// followed by a comma, so a reason may follow it.
+pub fn next_name(names: []u8, i: &mut usize) ?(usize, []u8) {
+    if *i > names.len { return None }
+    while *i < names.len and is_separator(names[*i]) { *i +%= 1 }
+    let st = *i
+    while *i < names.len and not is_separator(names[*i]) { *i +%= 1 }
+    if *i == st { return None }
+    let name = names.slice(st, *i) ?? ""
+    while *i < names.len and (names[*i] == SPACE or names[*i] == TAB) { *i +%= 1 }
+    if *i < names.len and names[*i] == COMMA {
+        *i +%= 1
+    } else {
+        *i = names.len +% 1
+    }
+    Some((st, name))
+}
+
+// Whether line `line` holds `// fmt-allow:` naming `name`.
+pub fn allows_at(t: &Tree, text: []u8, line: u32, name: []u8, own: bool) bool {
+    let names = match allow_on(t, text, line, own) {
+        Some((_, ns)) => ns,
+        None => return false,
+    }
+    var i: usize = 0
+    while next_name(names, &mut i) is Some((_, n)) {
+        if n == name { return true }
+    }
+    false
+}
+
+// Whether offset `at` is the first non-blank byte of its line.
+pub fn starts_line(t: &Tree, text: []u8, at: u32) bool {
+    let s = *(t.lines.get((t.line(at) -% 1) as usize) ?? &0u32)
+    blank(text.slice(s as usize, at as usize) ?? "x")
+}
+
+// Whether a finding of `name` reported at `at` (at node `id`) is silenced:
+// by a comment on its line, alone on the line above, or alone on the line
+// above a construct holding it that starts its line (an item, a member, a
+// statement).
+pub fn suppressed(t: &Tree, text: []u8, name: []u8, at: u32, id: NodeId) bool {
+    let line = t.line(at)
+    if allows_at(t, text, line, name, false) or allows_at(t, text, line -% 1, name, true) {
+        return true
+    }
+    var up: ?NodeId = Some(id)
+    while up is Some(u) {
+        up = parent(t, u)
+        let sp = t.a.span(u) ?? continue
+        if starts_line(t, text, sp.start) and
+            allows_at(t, text, t.line(sp.start) -% 1, name, true) {
+            return true
+        }
+    }
+    false
+}
+
+// A warning for each `// fmt-allow:` name that no rule has (a misspelt name
+// would silently silence nothing), into `notes`.
+pub fn unknown_allows(set: &Set, t: &Tree, text: []u8, path: []u8, notes: &mut Notes) Abort!void {
+    for c in t.comments.iter() {
+        let (off, names) = allow_names(text, *c) ?? continue
+        var i: usize = 0
+        while next_name(names, &mut i) is Some((st, n)) {
+            if set.find(n).is_some() { continue }
+            let at = off +% (u32.try_from(st) ?? 0)
+            let out = notes.open()
+            position(out, t, path, at)?
+            add(out, ": warning[fmt-allow]: `// fmt-allow:` names `")?
+            add(out, n)?
+            add(out, "`, which no built-in rule or fmt plugin defines\n")?
+            did_you_mean(set, n, out)?
+            rule_names_help(set, out)?
+            notes.close(at)?
+        }
+    }
+    Ok()
+}
+
+pub fn in_test(t: &Tree, start: u32) bool {
+    for it in t.items() {
+        let n = t.a.get(it) ?? continue
+        if n.kind is Kind.TestDecl(_) and n.span.start <= start and start < n.span.end {
+            return true
+        }
+    }
+    false
+}
+
+// Whether node `id` can take `.x` without parentheses.
+pub fn is_primary(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return true
+    match n.kind {
+        Kind.Name(_) => true,
+        Kind.Field(_) => true,
+        Kind.Call(_) => true,
+        Kind.Index(_) => true,
+        Kind.Paren(_) => true,
+        _ => literal_kind(&n.kind).is_some(),
+    }
+}
+
+// Template `tmpl` filled in for node `id` into `out`: None, or the placeholder
+// (`$3`, `$recv`) this code has nothing for.  A receiver or argument followed
+// by `.` in the template is parenthesized unless primary (`(a + b).f()`).
+// Writes the replacement of hit `f` from template `tmpl`; returns the first
+// placeholder it has no code for.  `;` outside a string or character literal
+// separates statements: each goes on its own line at the match's indentation,
+// and one that is blank (an empty run) is left out.
+pub fn render(
+    a: &Ast,
+    text: []u8,
+    tmpl: []u8,
+    f: &Hit,
+    binds: []Bound,
+    out: &mut List(u8),
+) Abort!?[]u8 {
+    let mine = binds.slice(f.binds_start as usize, (f.binds_start +% f.binds_len) as usize) ?? &[]
+    defer var parts = List(u8).init(out.alloc)
+    var seg: usize = 0
+    var i: usize = 0
+    var written = false
+    while i <= tmpl.len {
+        let b = *(tmpl.get(i) ?? &SEMI)
+        if b == QUOTE or b == TICK {
+            i = literal_end(tmpl, i)
+            continue
+        }
+        if b != SEMI {
+            i +%= 1
+            continue
+        }
+        parts.clear()
+        let piece = tmpl.slice(seg, i) ?? ""
+        if render_one(a, text, piece, f.node, mine, &mut parts)? is Some(m) {
+            return Ok(tmpl.slice(seg +% m.at, seg +% m.at +% m.len))
+        }
+        let line = trim_start(&parts)
+        if not blank(line) or (seg == 0 and i >= tmpl.len) {
+            if written { init_line(text, f.start, out)? }
+            add(out, line)?
+            written = true
+        }
+        i +%= 1
+        seg = i
+    }
+    Ok(None)
+}
+
+// The end of the string or character literal that starts at `s[i]`.
+pub fn literal_end(s: []u8, i: usize) usize {
+    let q = *(s.get(i) ?? &0u8)
+    var j = i +% 1
+    while j < s.len {
+        let b = s[j]
+        j +%= if b == BACKSLASH { 2 } else { 1 }
+        if b == q { break }
+    }
+    if j > s.len { s.len } else { j }
+}
+
+pub fn trim_start(s: []u8) []u8 {
+    var i: usize = 0
+    while i < s.len and (s[i] == SPACE or s[i] == TAB) { i +%= 1 }
+    s.slice(i, s.len) ?? ""
+}
+
+// A line break and the indentation of the line holding `at`.
+pub fn init_line(text: []u8, at: u32, out: &mut List(u8)) Abort!void {
+    var start = at as usize
+    while start > 0 and *(text.get(start -% 1) ?? &0u8) != NEWLINE { start -%= 1 }
+    var end = start
+    while end < text.len and (text[end] == SPACE or text[end] == TAB) { end +%= 1 }
+    add(out, "\n")?
+    add(out, text.slice(start, end) ?? "")
+}
+
+// A placeholder of a template piece with no code for it: its offset and length.
+pub const Missing = struct { at: usize, len: usize }
+
+pub fn render_one(
+    a: &Ast,
+    text: []u8,
+    tmpl: []u8,
+    id: NodeId,
+    binds: []Bound,
+    out: &mut List(u8),
+) Abort!?Missing {
+    var args: []NodeId = &[]
+    var recv: ?NodeId = None
+    if a.get(id) is Some(n) {
+        match n.kind {
+            Kind.Call(c) => {
+                args = a.list(c.args)
+                if a.get(c.callee) is Some(cn) {
+                    if cn.kind is Kind.Field(f) { recv = Some(f.base) }
+                }
+            },
+            Kind.Field(f) => { recv = Some(f.base) },
+            _ => {},
+        }
+    }
+    var i: usize = 0
+    while tmpl.get(i) is Some(bp) {
+        let b = *bp
+        let rest = tmpl.slice(i, tmpl.len) ?? ""
+        let next = *(tmpl.get(i +% 1) ?? &0u8)
+        if b != DOLLAR {
+            out.push(b)?
+            i +%= 1
+            continue
+        }
+        if next == DOLLAR {
+            add(out, "$")?
+            i +%= 2
+            continue
+        }
+        if mem.starts_with(rest, "$args") {
+            if args.get(0) is Some(first) {
+                let f = a.span(*first) ?? return Err(Abort.Internal)
+                let l = a.span(*(args.get(args.len -% 1) ?? first)) ?? return Err(Abort.Internal)
+                add(out, text.slice(f.start as usize, l.end as usize) ?? "")?
+            }
+            i +%= 5
+            continue
+        }
+        // `$recv`, `$0`..`$9`, a hole (`template_problem` refused anything else).
+        let (first, last, len): (NodeId, NodeId, usize) = if hole_at(tmpl, i) is Some(
+            (name, end)
+        ) and
+            name != "recv" {
+            let b = pattern.find_bound(a, binds, name)
+                ?? return Ok(Some(Missing { at: i, len: end -% i }))
+            if b.name is Some(nm) {
+                add(out, a.name(nm))?
+                i = end
+                continue
+            }
+            // An empty run writes nothing.
+            let Some(f) = b.node else {
+                i = end
+                continue
+            }
+            (f, b.last ?? f, end -% i)
+        } else if mem.starts_with(rest, "$recv") {
+            let r = recv ?? return Ok(Some(Missing { at: i, len: 5 }))
+            (r, r, 5)
+        } else if is_digit(next) {
+            let k = (next -% 48) as usize
+            let nd = if k == 0 {
+                id
+            } else {
+                *(args.get(k -% 1) ?? return Ok(Some(Missing { at: i, len: 2 })))
+            }
+            (nd, nd, 2)
+        } else {
+            return Err(Abort.Internal)
+        }
+        let wrap = first.i == last.i and
+            *(tmpl.get(i +% len) ?? &0u8) == DOT and
+            not is_primary(a, first)
+        if wrap { add(out, "(")? }
+        let from = a.span(first) ?? return Err(Abort.Internal)
+        let to = a.span(last) ?? return Err(Abort.Internal)
+        add(out, text.slice(from.start as usize, to.end as usize) ?? "")?
+        if wrap { add(out, ")")? }
+        i +%= len
+    }
+    Ok(None)
+}
+
+// `path:LINE:COL` of offset `at` into `out`.
+pub fn position(out: &mut List(u8), t: &Tree, path: []u8, at: u32) Abort!void {
+    add(out, path)?
+    add(out, ":")?
+    add_u32(out, t.line(at))?
+    add(out, ":")?
+    add_u32(out, t.col(at))?
+    Ok()
+}
+
+/// The messages of a run, printed in position order (`at`, then the order
+/// they were made) whatever order they were found in.
+pub const Notes = linear struct {
+    text: List(u8),
+    marks: List(Note),
+
+    pub fn init(alloc: mem.Allocator) Notes {
+        Notes { text: List(u8).init(alloc), marks: List(Note).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Notes { text, marks } = self
+        text.deinit()
+        marks.deinit()
+    }
+
+    // The buffer the next message is written to; `close` ends it.
+    pub fn open(self: &mut Self) &mut List(u8) { &mut self.text }
+
+    // Ends the message written since the last `close`, reported at `at`.
+    pub fn close(self: &mut Self, at: u32) Abort!void {
+        let start = match self.marks.last() {
+            Some(m) => m.end,
+            None => 0,
+        }
+        let seq = u32.try_from(self.marks.len()) ?? return Err(Abort.Internal)
+        let end = u32.try_from(self.text.len()) ?? return Err(Abort.Internal)
+        self.marks.push(Note { at: at, seq: seq, start: start, end: end })?
+        Ok()
+    }
+
+    // The messages in position order into `out`.
+    pub fn flush(self: &mut Self, out: &mut List(u8)) Abort!void {
+        self.marks.sort_by(note_before)?
+        for m in self.marks {
+            add(out, self.text.as_slice().slice(m.start as usize, m.end as usize) ?? "")?
+        }
+        Ok()
+    }
+}
+
+/// One message of `Notes`: `start..end` of its text.
+pub const Note = struct { at: u32, seq: u32, start: u32, end: u32 }
+
+pub fn note_before(x: &Note, y: &Note) bool {
+    if x.at != y.at { return x.at < y.at }
+    x.seq < y.seq
+}
+
+pub fn report(
+    notes: &mut Notes,
+    set: &Set,
+    t: &Tree,
+    path: []u8,
+    r: &Rule,
+    level: Level,
+    start: u32,
+    replacement: Rewritten,
+    note: []u8,
+) Abort!void {
+    let out = notes.open()
+    position(out, t, path, start)?
+    add(
+        out,
+        match level {
+            Level.Forbid => ": error[",
+            Level.Rewrite => ": note[",
+            _ => ": warning[",
+        },
+    )?
+    add(out, set.text(r.name))?
+    add(out, "]: ")?
+    add(out, set.text(r.message))?
+    add(out, note)?
+    add(out, "\n")?
+    if r.help.len > 0 {
+        add(out, "  help: ")?
+        add(out, set.text(r.help))?
+        add(out, "\n")?
+    }
+    match replacement {
+        Rewritten.Applied(s) => {
+            add(out, "  rewrite: ")?
+            add(out, s)?
+            add(out, "\n")?
+        },
+        Rewritten.Offered(Some(s)) => {
+            // One line is shown; a longer fix is only announced.
+            if index_of(s, 0, "\n").is_none() and s.len > 0 {
+                add(out, "  fix: ")?
+                add(out, s)?
+                add(out, " (`charmc fmt --fix` applies it)\n")?
+            } else {
+                add(out, "  fix: `charmc fmt --fix` rewrites it, or the editor's quick fix\n")?
+            }
+        },
+        Rewritten.Offered(None) => {},
+    }
+    notes.close(start)
+}
+
+// What `report` adds after a finding: the rewrite applied, or the fix a
+// built-in rule offers (None: nothing).
+pub const Rewritten = enum { Applied([]u8), Offered(?[]u8) }
+
+// The level a finding is shown at: a built-in rule set to "fix" reports the
+// matches it cannot fix as a lint.
+pub fn shown_level(r: &Rule, f: &Hit) Level {
+    if r.level == Level.Rewrite and r.group.is_some() and not f.fixed {
+        Level.Lint
+    } else {
+        r.level
+    }
+}
+
+// Most files have no suppression comment: they skip the search for one.
+pub fn has_allow(text: []u8) bool { index_of(text, 0, ALLOW).is_some() }
+
+// The matches of `set`'s rules in parsed file `t` (`text`), sorted by
+// position (`before`); a node the parser made twice is found twice (`same`).
+pub fn find_in(
+    t: &Tree,
+    imps: []u8,
+    facts: ?&Facts,
+    set: &Set,
+    text: []u8,
+    found: &mut List(Hit),
+    fixes: &mut List(u8),
+    binds: &mut List(Bound),
+) Abort!void {
+    let any_allow = has_allow(text)
+    defer var got = Got.init(t.lines.alloc)
+    var i: u32 = 0
+    while i < t.limit {
+        let id = NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i +%= 1
+        let sp = t.a.span(id) ?? continue
+        var k: u32 = 0
+        for r in set.rules.iter() {
+            let rk = k
+            k +%= 1
+            if r.level == Level.Allow or r.group.is_some() or not args_fit(&t.a, r, id) { continue }
+            got.binds.clear()
+            got.last = None
+            if not matches(t, imps, facts, set, r.m, id, &mut got)? { continue }
+            // A statement sequence ends at its last statement.
+            let end = match got.last {
+                Some(l) => (t.a.span(l) ?? sp).end,
+                None => sp.end,
+            }
+            if r.skip_tests and in_test(t, sp.start) { continue }
+            let at = report_at(&t.a, set, r, id, sp.start)?
+            if any_allow and suppressed(t, text, set.text(r.name), at, id) { continue }
+            let binds_start = u32_of(binds.len())?
+            binds.extend_from_slice(&got.binds)?
+            found.push(Hit {
+                rule: rk,
+                node: id,
+                start: sp.start,
+                end: end,
+                at: at,
+                dropped: false,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+                binds_start: binds_start,
+                binds_len: u32_of(got.binds.len())?,
+            })?
+        }
+    }
+    find_builtin(t, imps, set, text, any_allow, found, fixes)?
+    Ok(found.sort_by(before)?)
+}
+
+// The matches of the built-in rules `set` has on (fmt.builtin) into `found`,
+// their fixes appended to `fixes`.
+pub fn find_builtin(
+    t: &Tree,
+    imps: []u8,
+    set: &Set,
+    text: []u8,
+    any_allow: bool,
+    found: &mut List(Hit),
+    fixes: &mut List(u8),
+) Abort!void {
+    let cx = builtin.Cx {
+        a: &t.a,
+        text: text,
+        parents: t.parents.as_slice(),
+        comments: t.comments.as_slice(),
+        items: t.items(),
+        imps: imps,
+    }
+    defer var out = builtin.Out.init(fixes.alloc)
+    var k: u32 = 0
+    for r in set.rules.iter() {
+        let rk = k
+        k +%= 1
+        if r.level == Level.Allow { continue }
+        let spec = spec_of(r) ?? continue
+        out.clear()
+        builtin.find(&cx, spec.check, &mut out)?
+        for h in out.hits.iter() {
+            if any_allow and suppressed(t, text, set.text(r.name), h.at, h.node) { continue }
+            var hit = Hit {
+                rule: rk,
+                node: h.node,
+                start: h.start,
+                end: h.end,
+                at: h.at,
+                dropped: false,
+                fixed: false,
+                fix_start: 0,
+                fix_end: 0,
+                binds_start: 0,
+                binds_len: 0,
+            }
+            if h.fixed {
+                hit.fixed = true
+                hit.fix_start = u32_of(fixes.len())?
+                add(fixes, out.fix_of(h))?
+                hit.fix_end = u32_of(fixes.len())?
+            }
+            found.push(hit)?
+        }
+    }
+    Ok()
+}

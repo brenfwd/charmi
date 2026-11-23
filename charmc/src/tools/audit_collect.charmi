@@ -1,0 +1,814 @@
+import build.driver
+import build.project
+import build.project.SearchPath
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import diagnostics.Span
+import diagnostics.Text
+import frontend.resolve.ModuleScope
+import sema.hir
+import sema.hir.UnsafeSite
+import sema.run.Program
+import std.collections.List
+import tools.audit.add
+import tools.audit.is_space
+import tools.audit.starts
+import tools.audit_index.Comments
+import tools.audit_index.GENERATED_LINE
+import tools.audit_index.ast_site_at
+import tools.audit_index.has_safety
+import tools.audit_index.index_module
+import tools.audit_index.none_if_empty
+import tools.audit_index.read_comments
+import tools.audit_index.scope_at
+import tools.audit_index.template_less
+import tools.audit_model.AstSite
+import tools.audit_model.FfiEntry
+import tools.audit_model.FileIndex
+import tools.audit_model.GroupKind
+// audit_collect: audit: collecting sites and FFI entries per package.
+import tools.audit_model.Indexes
+import tools.audit_model.MacroRef
+import tools.audit_model.Report
+import tools.audit_model.Scope
+import tools.audit_model.Site
+import tools.audit_model.Template
+import tools.audit_model.cmp_bytes
+import tools.audit_model.ffi_cmp
+import tools.audit_model.group_kind_rank
+import tools.audit_model.new_ffi
+import tools.audit_model.new_group
+import tools.audit_model.new_site
+import tools.audit_model.site_cmp
+
+/// The collection state: the report, the file indices and comments, the
+/// group keys.  The program (module graph, HIR, search path) is the
+/// `driver.Result` each function receives.
+pub const Collector = linear struct {
+    pub no_tests: bool,
+    pub is_std: bool,
+    pub mut ix: Indexes,
+    pub mut comments: Comments,
+    pub mut report: Report,
+    pub k_root: Text,
+    pub k_path: Text,
+    pub k_cli: Text,
+    pub k_std: Text,
+
+    pub fn init(ds: &mut Diagnostics, no_tests: bool, is_std: bool) Abort!Collector {
+        let k_root = ds.text("root")?
+        let k_path = ds.text("path")?
+        let k_cli = ds.text("cli")?
+        let k_std = ds.text("std")?
+        Ok(Collector {
+            no_tests: no_tests,
+            is_std: is_std,
+            ix: Indexes.init(ds.alloc()),
+            comments: Comments.init(ds.alloc()),
+            report: Report.init(ds.alloc()),
+            k_root: k_root,
+            k_path: k_path,
+            k_cli: k_cli,
+            k_std: k_std,
+        })
+    }
+
+    pub fn deinit(self: Self) void {
+        let Collector { ix, comments, report, .. } = self
+        ix.deinit()
+        comments.deinit()
+        report.deinit()
+    }
+
+    /// The finished report; the rest of the collector is released.
+    pub fn into_report(self: Self) Report {
+        let Collector { ix, comments, report, .. } = self
+        ix.deinit()
+        comments.deinit()
+        report
+    }
+}
+
+pub fn search_of(res: &driver.Result) Abort!&SearchPath {
+    match &res.search { Some(s) => Ok(s), None => Err(Abort.Internal) }
+}
+
+/// `self.mods.get(path)`: the module of path `path`.
+pub fn mod_of_path(res: &driver.Result, ds: &Diagnostics, path: []u8) ?ModuleScope {
+    for ms in res.scope.mods.as_slice() {
+        if ds.get_text(ms.path) == path { return Some(ms) }
+    }
+    None
+}
+
+/// The module whose path is file `file`'s.
+pub fn mod_of_file(res: &driver.Result, ds: &Diagnostics, file: u32) ?ModuleScope {
+    mod_of_path(res, ds, ds.file_path(file))
+}
+
+pub fn file_path_text(ds: &Diagnostics, file: u32) Text {
+    match ds.file(file) { Some(f) => f.path, None => diagnostics.EMPTY }
+}
+
+pub fn group_key(
+    col: &Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    ms: ?ModuleScope,
+) Abort!Text {
+    let m = ms ?? return Ok(col.k_root)
+    if m.root == NONE { return Ok(col.k_root) }
+    let sp = search_of(res)?
+    let root = *(sp.roots.get(m.root as usize) ?? return Ok(col.k_root))
+    match root.kind {
+        project.RootKind.Path => return Ok(col.k_path),
+        project.RootKind.Cli => return Ok(col.k_cli),
+        project.RootKind.Std => return Ok(col.k_std),
+        project.RootKind.Dep => {
+            let pi = root.pkg ?? return Ok(col.k_root)
+            let name = (sp.packages.get(pi as usize) ?? return Ok(col.k_root)).name
+            let mk = ds.mark()
+            ds.push("dep:")?
+            ds.push_text(name)?
+            return Ok(ds.since(mk))
+        },
+        _ => {},
+    }
+    Ok(col.k_root)
+}
+
+pub fn find_group(col: &Collector, ds: &Diagnostics, key: []u8) ?usize {
+    var i: usize = 0
+    for g in col.report.groups.as_slice() {
+        if ds.get_text(g.key) == key { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+/// The group of `key`, made (and appended to the report) when new.
+pub fn make_group(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    key: Text,
+) Abort!void {
+    if find_group(col, ds, ds.get_text(key)).is_some() { return Ok() }
+    let kb = ds.get_text(key)
+    var g = new_group(col.k_root, GroupKind.Root, diagnostics.EMPTY)
+    if starts(kb, "dep:") {
+        let name = ds.pool.sub(key, 4, key.len)
+        g = new_group(key, GroupKind.Dependency, name)
+        if package_named(res, ds, name)? is Some(pi) {
+            let sp = search_of(res)?
+            let p = sp.packages.get(pi)?
+            g.package_id = p.id
+            g.declared_id = p.declared_id
+            g.name = Some(p.name)
+            g.version = none_if_empty(p.version)
+            g.source = none_if_empty(p.source)
+            g.commit = none_if_empty(p.commit)
+            g.hash = none_if_empty(p.hash)
+        }
+    } else if kb == "std" {
+        g = new_group(key, GroupKind.Std, col.k_std)
+    } else if kb == "path" {
+        g = new_group(key, GroupKind.Path, diagnostics.EMPTY)
+    } else if kb == "cli" {
+        g = new_group(key, GroupKind.Cli, diagnostics.EMPTY)
+    } else if search_of(res)?.the_manifest() is Some(m) {
+        g.name = m.name
+        g.version = m.version
+    }
+    col.report.groups.push(g)
+}
+
+/// The dependency (`SearchPath.deps`, charmi0's `packages`) named `name`:
+/// an index of `packages`.
+pub fn package_named(res: &driver.Result, ds: &Diagnostics, name: Text) Abort!?usize {
+    let sp = search_of(res)?
+    for d in sp.deps.as_slice() {
+        let p = sp.packages.get(d as usize) ?? continue
+        if ds.get_text(p.name) == ds.get_text(name) { return Ok(Some(d as usize)) }
+    }
+    Ok(None)
+}
+
+pub fn module_name(ds: &mut Diagnostics, ms: ?ModuleScope, path: Text) Abort!Text {
+    let m = ms ?? return Ok(diagnostics.EMPTY)
+    if m.module_path.len > 0 { return Ok(m.module_path) }
+    defer var buf = List(u8).init(ds.alloc())
+    add(&mut buf, ds.get_text(path))?
+    let b = driver.basename(&buf)
+    // os.path.splitext: the last dot not leading the name
+    var k = b.len
+    while k > 0 and b[k - 1] != 46 { k -%= 1 }
+    var lead: usize = 0
+    while lead < b.len and b[lead] == 46 { lead +%= 1 }
+    let stem = if k > lead { b.slice(0, k - 1) ?? b } else { b }
+    ds.text(stem)
+}
+
+/// The file index of module `ms`, made on first use.
+pub fn file_index(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    ms: &ModuleScope,
+) Abort!FileIndex {
+    for fi in col.ix.files.as_slice() {
+        if ds.get_text(fi.path) == ds.get_text(ms.path) { return Ok(fi) }
+    }
+    var fi = index_module(&res.ast, &res.tk, ds, &mut col.ix, ms.module, not col.no_tests)?
+    fi.path = ms.path
+    col.ix.files.push(fi)?
+    Ok(fi)
+}
+
+/// The index of file `file`'s comments, read on first use.
+pub fn comments_of(col: &mut Collector, ds: &Diagnostics, file: u32) Abort!u32 {
+    let p = ds.file_path(file)
+    var i: u32 = 0
+    for t in col.comments.files.as_slice() {
+        if ds.get_text(t) == p { return Ok(i) }
+        i +%= 1
+    }
+    col.comments.files.push(file_path_text(ds, file))?
+    read_comments(ds, file, i, &mut col.comments)?
+    Ok(i)
+}
+
+/// "bindgen" when the module at `path` starts with GENERATED_LINE.
+pub fn generated_of(res: &driver.Result, ds: &mut Diagnostics, path: []u8) Abort!Text {
+    let ms = mod_of_path(res, ds, path) ?? return Ok(diagnostics.EMPTY)
+    let file = (res.ast.span(ms.module) ?? return Ok(diagnostics.EMPTY)).file
+    let text = ds.file_text(file)
+    var e: usize = 0
+    while e < text.len and *(text.get(e) ?? &10) != 10 { e +%= 1 }
+    while e > 0 and is_space(*(text.get(e - 1) ?? &0)) { e -%= 1 }
+    if (text.slice(0, e) ?? "") == GENERATED_LINE { return ds.text("bindgen") }
+    Ok(diagnostics.EMPTY)
+}
+
+/// Collects the report of the compiled program `res`.
+pub fn collect(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    link_args: [][]u8,
+) Abort!void {
+    let kr = col.k_root
+    if not col.is_std { make_group(col, res, ds, kr)? }
+    for ms in res.scope.mods.as_slice() {
+        let k = group_key(col, res, ds, Some(ms))?
+        make_group(col, res, ds, k)?
+    }
+    let sp = search_of(res)?
+    errdefer var deps = List(Text).init(ds.alloc())
+    for d in sp.deps.as_slice() {
+        let p = sp.packages.get(d as usize) ?? continue
+        deps.push(p.name)?
+    }
+    for name in deps.as_slice() {
+        let mk = ds.mark()
+        ds.push("dep:")?
+        ds.push_text(name)?
+        let k = ds.since(mk)
+        make_group(col, res, ds, k)?
+    }
+    deps.deinit()
+    sort_groups(col, ds)?
+    collect_sites(col, res, ds)?
+    collect_ffi(col, res, ds, link_args)?
+    finish_groups(col, ds)
+}
+
+pub fn sort_groups(col: &mut Collector, ds: &Diagnostics) Abort!void {
+    Ok(col.report.groups.sort_by(fn |ds| (a, b) {
+            let ra = group_kind_rank(a.kind)
+            let rb = group_kind_rank(b.kind)
+            if ra != rb { return ra < rb }
+            cmp_bytes(ds.get_text(a.key), ds.get_text(b.key)) < 0
+        })?)
+}
+
+/// The HIR of the checked program.
+pub fn sema_of(res: &driver.Result) Abort!&Program {
+    match &res.sema { Some(p) => Ok(p), None => Err(Abort.Internal) }
+}
+
+/// A HIR site's key without a macro origin: (fn, file, start, end).
+pub const PlainKey = struct {
+    is_fn: bool,
+    file: u32,
+    start: u32,
+    end: u32,
+}
+
+pub fn collect_sites(col: &mut Collector, res: &driver.Result, ds: &mut Diagnostics) Abort!void {
+    let prog = sema_of(res)?
+    let hp = prog.hprog?
+    errdefer var hs = List(UnsafeSite).init(ds.alloc())
+    hir.unsafe_sites(&prog.hir, &mut ds.pool, &hp, &mut hs)?
+    errdefer var keys = List(PlainKey).init(ds.alloc())
+    // `made`: (keyword file path, keyword offset) of macro-made sites
+    errdefer var made = List((Text, u32)).init(ds.alloc())
+    for h in hs.as_slice() {
+        let is_fn = ds.get_text(h.kind) == "fn"
+        if h.origin.is_none() {
+            keys.push(PlainKey {
+                is_fn: is_fn,
+                file: h.span.file,
+                start: h.span.start,
+                end: h.span.end
+            })?
+        }
+        let site = site_of_hir(col, res, ds, &h)?
+        if site.macro.is_some() and site.keyword_file != NONE {
+            made.push((file_path_text(ds, site.keyword_file), site.keyword_start))?
+        }
+        col.report.sites.push(site)?
+    }
+    hs.deinit()
+    errdefer var tmpl = List(Template).init(ds.alloc())
+    for ms in res.scope.mods.as_slice() {
+        let fi = file_index(col, res, ds, &ms)?
+        tmpl.clear()
+        var k = fi.templates_from
+        while k < fi.templates_to {
+            tmpl.push(*col.ix.templates.get(k as usize)?)?
+            k +%= 1
+        }
+        tmpl.sort_by_ctx(&col.ix, template_less)?
+        for t in tmpl.as_slice() {
+            var seen = false
+            for m in made.as_slice() {
+                let (p, s) = m
+                if s == t.keyword and ds.get_text(p) == ds.get_text(fi.path) { seen = true }
+            }
+            if not seen {
+                let site = site_of_template(col, res, ds, &ms, &fi, &t)?
+                col.report.sites.push(site)?
+            }
+        }
+        k = fi.sites_from
+        while k < fi.sites_to {
+            let a = *col.ix.sites.get(k as usize)?
+            k +%= 1
+            var known = false
+            for x in keys.as_slice() {
+                if x.is_fn == a.is_fn and
+                    x.file == fi.file and
+                    x.start == a.start and
+                    x.end == a.end {
+                    known = true
+                }
+            }
+            if known { continue }
+            let site = site_of_ast(col, res, ds, &ms, &fi, &a)?
+            col.report.sites.push(site)?
+        }
+    }
+    tmpl.deinit()
+    made.deinit()
+    keys.deinit()
+    var j: usize = 0
+    while j < col.report.sites.len() {
+        let g = (col.report.sites.get(j) ?? break).group
+        let r = rank_of(col, ds, g)
+        if col.report.sites.get_mut(j) is Some(s) { s.rank = r }
+        j +%= 1
+    }
+    col.report.sites.sort_by(fn |ds| (a, b) { site_cmp(ds, a, b) < 0 })
+}
+
+/// The position of group `key` in the report.
+pub fn rank_of(col: &Collector, ds: &Diagnostics, key: Text) u32 {
+    var k: u32 = 0
+    for g in col.report.groups.as_slice() {
+        if ds.get_text(g.key) == ds.get_text(key) { return k }
+        k +%= 1
+    }
+    k
+}
+
+pub fn site_of_ast(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    ms: &ModuleScope,
+    fi: &FileIndex,
+    a: &AstSite,
+) Abort!Site {
+    let (line, col_) = ds.line_col(fi.file, a.keyword)
+    var name = diagnostics.EMPTY
+    var sc: ?Scope = None
+    if col.ix.scope(a.scope) is Some(s) {
+        sc = Some(*s)
+        name = s.name
+    }
+    let module = module_name(ds, Some(*ms), ms.path)?
+    let group = group_key(col, res, ds, Some(*ms))?
+    var site = new_site(a.is_fn, fi.path, line, col_, name, module, group)
+    site.keyword_file = fi.file
+    site.keyword_start = a.keyword
+    site.stmt_start = a.stmt
+    // An `unsafe` in a module-level `comptime` item or constant is run by
+    // the compiler (always, used or not): checked, not run time.
+    match sc {
+        Some(s) => {
+            site.checked = s.evaluated
+            site.comptime_ = s.comptime_
+            site.test = s.test
+        },
+        None => {
+            site.checked = false
+            site.comptime_ = false
+            site.test = false
+        },
+    }
+    Ok(site)
+}
+
+/// An `unsafe` a macro's `quote` writes that no expansion the program made
+/// contains: listed where the keyword is, unchecked.
+pub fn site_of_template(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    ms: &ModuleScope,
+    fi: &FileIndex,
+    t: &Template,
+) Abort!Site {
+    let (line, col_) = ds.line_col(fi.file, t.keyword)
+    var name = diagnostics.EMPTY
+    var def_line = line
+    if col.ix.scope(t.scope) is Some(s) {
+        name = s.name
+        if s.name_start >= 0 {
+            let (l, _) = ds.line_col(fi.file, u32.try_from(s.name_start) ?? 0)
+            def_line = l
+        }
+    }
+    let module = module_name(ds, Some(*ms), ms.path)?
+    let group = group_key(col, res, ds, Some(*ms))?
+    var site = new_site(t.is_fn, fi.path, line, col_, name, module, group)
+    site.macro = Some(MacroRef {
+        name: name,
+        def_file: fi.path,
+        def_line: def_line,
+        call_line: None
+    })
+    site.keyword_file = fi.file
+    site.keyword_start = t.keyword
+    site.checked = false
+    Ok(site)
+}
+
+pub fn site_of_hir(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    hs: &UnsafeSite,
+) Abort!Site {
+    let is_fn = ds.get_text(hs.kind) == "fn"
+    let span = hs.span
+    let file = span.file
+    let ms = mod_of_file(res, ds, file)
+    var name = hs.function
+    var test = false
+    var comptime_ = hs.comptime_
+    var site = new_site(is_fn, diagnostics.EMPTY, 0, 0, name, diagnostics.EMPTY, col.k_root)
+    let origin = match hs.origin {
+        Some(o) => Some(*(sema_of(res)?).hir.origin(o)?),
+        None => None,
+    }
+    match origin {
+        None => {
+            let (l0, c0) = ds.line_col(file, span.start)
+            var line = l0
+            var col_ = c0
+            var kw = span.start
+            var stmt: i64 = -1
+            if ms is Some(m) {
+                let fi = file_index(col, res, ds, &m)?
+                var scope_idx: i64 = -1
+                match ast_site_at(&col.ix, &fi, is_fn, span.start, span.end) {
+                    Some(a) => {
+                        kw = a.keyword
+                        stmt = a.stmt
+                        let (l, c) = ds.line_col(file, kw)
+                        line = l
+                        col_ = c
+                        scope_idx = a.scope
+                    },
+                    None => { scope_idx = scope_at(&col.ix, &fi, span.start) },
+                }
+                if col.ix.scope(scope_idx) is Some(sc) {
+                    name = sc.name
+                    test = sc.test
+                    comptime_ = comptime_ or sc.comptime_
+                }
+            }
+            let path = file_path_text(ds, file)
+            let module = module_name(ds, ms, path)?
+            let group = group_key(col, res, ds, ms)?
+            site = new_site(is_fn, path, line, col_, name, module, group)
+            site.keyword_file = file
+            site.keyword_start = kw
+            site.stmt_start = stmt
+        },
+        Some(o) => {
+            let call = o.call
+            let (line, col_) = ds.line_col(call.file, call.start)
+            let dsp = o.def_span
+            let dms = mod_of_file(res, ds, dsp.file)
+            if mod_of_file(res, ds, call.file) is Some(cms) {
+                let cfi = file_index(col, res, ds, &cms)?
+                let k = scope_at(&col.ix, &cfi, call.start)
+                if col.ix.scope(k) is Some(sc) {
+                    name = sc.name
+                    test = sc.test
+                    comptime_ = comptime_ or sc.comptime_
+                }
+            }
+            let dpath = file_path_text(ds, dsp.file)
+            let module = module_name(ds, dms, dpath)?
+            let group = group_key(col, res, ds, dms)?
+            site = new_site(is_fn, file_path_text(ds, call.file), line, col_, name, module, group)
+            site.macro = Some(MacroRef {
+                name: o.macro,
+                def_file: dpath,
+                def_line: ds.line(&dsp),
+                call_line: Some(ds.line(&call)),
+            })
+            let kwsp = o.keyword ?? dsp
+            site.keyword_file = kwsp.file
+            site.keyword_start = kwsp.start
+        },
+    }
+    site.test = test
+    site.comptime_ = comptime_
+    site.instances = hs.instances
+    site.copies = hs.copies
+    site.checked = true
+    Ok(site)
+}
+
+/// An FFI entry at `span`.  Code a macro made is listed at the call and
+/// attributed to the module and group defining the macro (spec 6.4), with
+/// the `macro` field, as a macro-made `unsafe`.
+pub fn ffi_at(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    kind: Text,
+    span: Span,
+    name: Text,
+) Abort!FfiEntry {
+    let ms = mod_of_file(res, ds, span.file)
+    let (line, col_) = ds.line_col(span.file, span.start)
+    let path = file_path_text(ds, span.file)
+    if span.expansion != NONE {
+        let link = *ds.link(span.expansion)?
+        let osp = link.origin
+        let dms = mod_of_file(res, ds, osp.file)
+        var def_line = ds.line(&osp)
+        if dms is Some(m) {
+            let fi = file_index(col, res, ds, &m)?
+            let k = scope_at(&col.ix, &fi, osp.start)
+            if col.ix.scope(k) is Some(sc) and sc.name_start >= 0 {
+                let (l, _) = ds.line_col(osp.file, u32.try_from(sc.name_start) ?? 0)
+                def_line = l
+            }
+        }
+        let opath = file_path_text(ds, osp.file)
+        let module = module_name(ds, dms, opath)?
+        let group = group_key(col, res, ds, dms)?
+        var e = new_ffi(kind, Some(path), line, col_, name, module, group)
+        e.macro = Some(MacroRef {
+            name: link.macro,
+            def_file: opath,
+            def_line: def_line,
+            call_line: Some(line)
+        })
+        defer var ob = List(u8).init(ds.alloc())
+        add(&mut ob, ds.get_text(opath))?
+        e.generated = generated_of(res, ds, &ob)?
+        return Ok(e)
+    }
+    let module = module_name(ds, ms, path)?
+    let group = group_key(col, res, ds, ms)?
+    var e = new_ffi(kind, Some(path), line, col_, name, module, group)
+    defer var pb = List(u8).init(ds.alloc())
+    add(&mut pb, ds.get_text(path))?
+    e.generated = generated_of(res, ds, &pb)?
+    Ok(e)
+}
+
+pub fn collect_ffi(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    link_args: [][]u8,
+) Abort!void {
+    let prog = sema_of(res)?
+    let hp = prog.hprog?
+    let h = &prog.hir
+    let k_extern = ds.text("extern")?
+    let k_link = ds.text("link")?
+    let k_export = ds.text("export")?
+    for x in h.ids_of(hp.externs) {
+        let ext = *h.ext(hir.ExternId.try_from(x)?)?
+        var e = ffi_at(col, res, ds, k_extern, ext.span, ext.name)?
+        e.abi = Some(ext.abi)
+        e.variadic = ext.variadic
+        col.report.ffi.push(e)?
+    }
+    for x in h.ids_of(hp.link_uses) {
+        let st = *h.span_texts.get(x as usize)?
+        let e = ffi_at(col, res, ds, k_link, st.span, st.text)?
+        col.report.ffi.push(e)?
+    }
+    for x in h.ids_of(hp.exports) {
+        let st = *h.span_texts.get(x as usize)?
+        let e = ffi_at(col, res, ds, k_export, st.span, st.text)?
+        col.report.ffi.push(e)?
+    }
+    let k_audited = ds.text("audited")?
+    for x in h.ids_of(hp.audited) {
+        // (name span, name, reason as `extra`)
+        let st = *h.span_texts.get(x as usize)?
+        var e = ffi_at(col, res, ds, k_audited, st.span, st.text)?
+        e.attribute = Some(st.extra)
+        col.report.ffi.push(e)?
+    }
+    for x in h.ids_of(hp.send_overrides) {
+        // (span, which, cond): `text` is which ("send" / "sync"), `extra` the condition
+        let st = *h.span_texts.get(x as usize)?
+        let mk = ds.mark()
+        ds.push_text(st.text)?
+        ds.push("_override")?
+        let kind = ds.since(mk)
+        var e = ffi_at(col, res, ds, kind, st.span, st.extra)?
+        e.attribute = Some(st.text)
+        col.report.ffi.push(e)?
+    }
+    collect_link_args(col, res, ds, link_args)?
+    var j: usize = 0
+    while j < col.report.ffi.len() {
+        let g = (col.report.ffi.get(j) ?? break).group
+        let r = rank_of(col, ds, g)
+        if col.report.ffi.get_mut(j) is Some(e) { e.rank = r }
+        j +%= 1
+    }
+    col.report.ffi.sort_by(fn |ds| (a, b) { ffi_cmp(ds, a, b) < 0 })
+}
+
+pub fn manifest_link_args(
+    col: &mut Collector,
+    ds: &mut Diagnostics,
+    m: &project.Manifest,
+    gkey: Text,
+) Abort!void {
+    if m.link_args.len() > 0 {
+        var line: u32 = 0
+        var c: u32 = 0
+        if project.key_span(ds, m.source, "build", "link_args") is Some(w) {
+            let (l, cc) = ds.line_col(w.file, w.start)
+            line = l
+            c = cc
+        }
+        let k = ds.text("link_arg")?
+        let src = ds.text("manifest")?
+        for flag in m.link_args.as_slice() {
+            var e = new_ffi(k, Some(m.path), line, c, flag, diagnostics.EMPTY, gkey)
+            e.source = Some(src)
+            col.report.ffi.push(e)?
+        }
+    }
+    if m.c_sources.len() > 0 {
+        var line: u32 = 0
+        var c: u32 = 0
+        if project.key_span(ds, m.source, "build", "c_sources") is Some(w) {
+            let (l, cc) = ds.line_col(w.file, w.start)
+            line = l
+            c = cc
+        }
+        let k = ds.text("c_source")?
+        let src = ds.text("manifest")?
+        for pat in m.c_sources.as_slice() {
+            var e = new_ffi(k, Some(m.path), line, c, pat, diagnostics.EMPTY, gkey)
+            e.source = Some(src)
+            col.report.ffi.push(e)?
+        }
+    }
+    if m.generators.len() > 0 {
+        var line: u32 = 0
+        var c: u32 = 0
+        if project.key_span(ds, m.source, "build", "generate") is Some(w) {
+            let (l, cc) = ds.line_col(w.file, w.start)
+            line = l
+            c = cc
+        }
+        let k = ds.text("generator")?
+        let src = ds.text("manifest")?
+        for g in m.generators.as_slice() {
+            var e = new_ffi(k, Some(m.path), line, c, g.name, g.module, gkey)
+            e.source = Some(src)
+            col.report.ffi.push(e)?
+        }
+    }
+    Ok()
+}
+
+pub fn collect_link_args(
+    col: &mut Collector,
+    res: &driver.Result,
+    ds: &mut Diagnostics,
+    link_args: [][]u8,
+) Abort!void {
+    let sp = search_of(res)?
+    let kr = col.k_root
+    if sp.the_manifest() is Some(m) {
+        manifest_link_args(col, ds, m, kr)?
+    }
+    for d in sp.deps.as_slice() {
+        let pkg = sp.packages.get(d as usize) ?? continue
+        let mi = pkg.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        let mk = ds.mark()
+        ds.push("dep:")?
+        ds.push_text(pkg.name)?
+        let g = ds.since(mk)
+        manifest_link_args(col, ds, m, g)?
+    }
+    let k = ds.text("link_arg")?
+    let src = ds.text("cli")?
+    for flag in link_args {
+        let f = ds.text(flag)?
+        var e = new_ffi(k, None, 0, 0, f, diagnostics.EMPTY, col.k_root)
+        e.source = Some(src)
+        col.report.ffi.push(e)?
+    }
+    Ok()
+}
+
+/// The SAFETY comments of the sites, then each group's counts.
+pub fn finish_groups(col: &mut Collector, ds: &Diagnostics) Abort!void {
+    var j: usize = 0
+    while j < col.report.sites.len() {
+        let s = col.report.sites[j]
+        if s.keyword_file != NONE {
+            let (line, _) = ds.line_col(s.keyword_file, s.keyword_start)
+            let ci = comments_of(col, ds, s.keyword_file)?
+            var safety = has_safety(&col.comments, ci, line)
+            if not safety and s.stmt_start >= 0 {
+                let (l2, _) = ds.line_col(s.keyword_file, u32.try_from(s.stmt_start) ?? 0)
+                safety = has_safety(&col.comments, ci, l2)
+            }
+            if col.report.sites.get_mut(j) is Some(x) { x.safety = safety }
+        }
+        j +%= 1
+    }
+    for s in col.report.sites.as_slice() {
+        let gi = find_group(col, ds, ds.get_text(s.group)) ?? continue
+        let g = col.report.groups.get_mut(gi) ?? continue
+        if s.is_fn { g.fns +%= 1 } else { g.blocks +%= s.copies }
+        if s.macro.is_some() { g.macro_made +%= s.copies }
+        if not s.checked { g.unchecked +%= 1 }
+        if not s.safety { g.missing_safety +%= 1 }
+    }
+    for e in col.report.ffi.as_slice() {
+        let gi = find_group(col, ds, ds.get_text(e.group)) ?? continue
+        let g = col.report.groups.get_mut(gi) ?? continue
+        let k = ds.get_text(e.kind)
+        match k {
+            "extern" => {
+                g.externs +%= 1
+            },
+            "link" => {
+                g.links +%= 1
+            },
+            "export" => {
+                g.exports +%= 1
+            },
+            "audited" => {
+                g.audited +%= 1
+            },
+            "link_arg" => {
+                g.link_args +%= 1
+            },
+            "c_source" => {
+                g.link_args +%= 1
+            },
+            "generator" => {},
+            _ => {
+                g.overrides +%= 1
+            },
+        }
+    }
+    Ok()
+}

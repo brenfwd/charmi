@@ -1,0 +1,329 @@
+// testrun_variants: testrun: running each variant of a target.
+import build.driver
+import build.project
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import std.collections.List
+import std.mem
+import tools.testrun.add
+import tools.testrun.add_dec
+import tools.testrun.test_target
+import tools.testrun_select.Target
+
+/// The flag set of one `--variants` entry: `-O` level (0, 2, 4 for `-Os`),
+/// `-g`, and its `--link-arg`s (`[link_from, link_to)` of `TestArgs.variant_links`).
+pub const VariantSpec = struct {
+    pub opt_level: u8,
+    pub debug: bool,
+    pub link_from: usize,
+    pub link_to: usize,
+}
+
+/// What `testrun` reads of the command line (charmi0's `CliArgs` fields
+/// `filters`, `exact`, `no_run`, `timeout`, `error_format`, `emit_llvm`,
+/// `dump`, `output`, `variants`, and the build flags in `base`).  The
+/// slices are views of the command line, which outlives the command.
+pub const TestArgs = struct {
+    /// The build flags (`opt_level`, `debug`, `target`, `stdlib`, `link_args`, ...).
+    pub base: driver.Options,
+    pub filters: [][]u8,
+    pub exact: bool,
+    pub no_run: bool,
+    /// `--list`: print the selected tests' names, run nothing (D-2072).
+    pub list: bool,
+    /// `--fail-fast`: stop after the first failure (D-2072).
+    pub fail_fast: bool,
+    /// `--shuffle` / `--seed N`: the seed that orders the selected tests (D-2073); None: declaration order.
+    pub shuffle: ?u32,
+    /// `--sim [--seed N]`: the seed each test's process gets in `CHARMI_SIM_SEED` (std.sim, decision
+    /// deterministic-sim); None: not simulated.  `sim_files`: the FILE arguments, for the replay command.
+    pub sim: ?u64,
+    pub sim_files: [][]u8,
+    /// `--timeout SECS` (0: no limit); None: not given (`DEFAULT_TIMEOUT`, `fuzz_timeout`).
+    pub timeout: ?u32,
+    /// `--error-format short`.
+    pub short: bool,
+    pub emit_llvm: bool,
+    pub emit_llvm_path: ?[]u8,
+    pub dump: driver.Dump,
+    /// `-o DIR` of `--variants`.
+    pub output: ?[]u8,
+    /// `--variants` sets (empty: no `--variants`).
+    pub variants: []VariantSpec,
+    pub variant_links: [][]u8,
+    /// Write output to the standard streams as it is produced (not into
+    /// the caller's buffers only), so a long run shows its progress.
+    pub live: bool,
+    /// `--json` (D-2023): `diagnostic` and `test` events on stdout instead
+    /// of the human text.
+    pub json: bool,
+    /// `charmi bench` (D-2069..D-2071): run the `bench` blocks and report their timings.
+    pub bench: bool,
+    /// `--time S` in ms (0: std.bench's default), `--samples N` (0: by time).
+    pub bench_time_ms: u64,
+    pub bench_samples: u32,
+    /// `--save NAME`, `--compare NAME`: target/bench/NAME.json.
+    pub bench_save: ?[]u8,
+    pub bench_compare: ?[]u8,
+    /// The text of `--compare NAME`'s file (`read_baseline`, before the build); empty without `--compare`.
+    pub bench_baseline: []u8,
+    /// `charmi fuzz` and `--fuzz-cases N` / `--fuzz-time S` / `--seed S` (phase 12j).
+    pub fuzz: bool,
+    pub fuzz_cases: u64,
+    pub fuzz_time_ms: u64,
+    pub fuzz_seed: ?[]u8,
+    pub fuzz_corpus: ?[]u8,
+    pub fuzz_jobs: u32,
+    pub runner: ?[]u8,
+}
+
+pub fn is_ws(c: u8) bool { c == 32 or (c >= 9 and c <= 13) }
+
+pub fn byte(s: []u8, i: usize) u8 {
+    match s.get(i) {
+        Some(c) => *c,
+        None => 0,
+    }
+}
+
+// The sets of `--variants "FLAGS;FLAGS..."` (`__main__.parse_variants`, whose
+// checks cli.check_variant_sets made): -O0 / -O2 / -Os, -g / -g0 and
+// `--link-arg=FLAG` per set, appended to `specs`; a set's link args are
+// `[link_from, link_to)` of the list `variant_links` builds from the same texts.
+pub fn variant_specs(text: []u8, specs: &mut List(VariantSpec)) Abort!void {
+    var next: usize = 0
+    if specs.last() is Some(l) { next = l.link_to }
+    var start: usize = 0
+    while start <= text.len {
+        var end = start
+        while end < text.len and byte(text, end) != 59 { end += 1 }
+        let part = text.slice(start, end) ?? ""
+        var spec = VariantSpec { opt_level: 0, debug: false, link_from: next, link_to: next }
+        var i: usize = 0
+        while i < part.len {
+            while i < part.len and is_ws(byte(part, i)) { i += 1 }
+            var j = i
+            while j < part.len and not is_ws(byte(part, j)) { j += 1 }
+            let w = part.slice(i, j) ?? ""
+            if w.len > 11 and mem.starts_with(w, "--link-arg=") {
+                spec.link_to +%= 1
+            } else if project.flag_level(w) is Some(level) {
+                spec.opt_level = level
+            } else if w == "-g" {
+                spec.debug = true
+            } else if w == "-g0" {
+                spec.debug = false
+            }
+            i = j
+        }
+        next = spec.link_to
+        specs.push(spec)?
+        start = end + 1
+    }
+    Ok()
+}
+
+// The `--link-arg=FLAG` values of `text`'s sets, in order, appended to `links`.
+pub fn variant_links(text: []u8, links: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < text.len {
+        while i < text.len and (is_ws(byte(text, i)) or byte(text, i) == 59) { i += 1 }
+        var j = i
+        while j < text.len and not is_ws(byte(text, j)) and byte(text, j) != 59 { j += 1 }
+        let w = text.slice(i, j) ?? ""
+        if w.len > 11 and mem.starts_with(w, "--link-arg=") {
+            links.push(w.slice(11, w.len) ?? "")?
+        }
+        i = j
+    }
+    Ok()
+}
+
+/// The output of one `--variants` set (charmi0 swaps `sys.stdout` and
+/// `sys.stderr` for string buffers; charmc's report functions write into
+/// buffers already, so a `Captured` is the two buffers).
+pub const Captured = linear struct {
+    pub out: List(u8),
+    pub err: List(u8),
+
+    pub fn init(alloc: mem.Allocator, out: []u8, err: []u8) Abort!Captured {
+        defer var o = List(u8).init(alloc)
+        defer var e = List(u8).init(alloc)
+        if o.extend_from_slice(out) is Err(_) {
+            return Err(Abort.Internal)
+        }
+        if e.extend_from_slice(err) is Err(_) {
+            return Err(Abort.Internal)
+        }
+        Ok(Captured { out: o, err: e })
+    }
+
+    /// Nothing to swap: the report functions write into `out` and `err`.
+    pub fn enter(self: &mut Self) void {}
+
+    pub fn exit(self: &mut Self) void {}
+
+    pub fn deinit(self: Self) void {
+        let Captured { out, err } = self
+        out.deinit()
+        err.deinit()
+    }
+}
+
+/// `DIR/K.stdout`, `DIR/K.stderr`, then `DIR/K.status` (the exit status a
+/// compile with only those flags gives; written last, by rename, so a
+/// reader that sees it sees the outputs complete).
+pub fn write_variant_result(
+    env: &Env,
+    directory: []u8,
+    k: usize,
+    cap: &Captured,
+    status: u8,
+) Abort!void {
+    defer var base = List(u8).init(env.allocator())
+    add(&mut base, directory)?
+    add(&mut base, "/")?
+    add_dec(&mut base, k as u64)?
+    write_variant_files(env, base.as_slice(), cap, status)
+}
+
+pub fn put_file(env: &Env, base: []u8, suffix: []u8, data: []u8) Abort!void {
+    errdefer var p = List(u8).init(env.allocator())
+    add(&mut p, base)?
+    add(&mut p, suffix)?
+    let w = env.fs().write_file(p.as_slice(), data)
+    p.deinit()
+    match w { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+pub fn write_variant_files(env: &Env, base: []u8, cap: &Captured, status: u8) Abort!void {
+    put_file(env, base, ".stdout", cap.out.as_slice())?
+    put_file(env, base, ".stderr", cap.err.as_slice())?
+    errdefer var line = List(u8).init(env.allocator())
+    add_dec(&mut line, status as u64)?
+    add(&mut line, "\n")?
+    put_file(env, base, ".status.tmp", line.as_slice())?
+    line.deinit()
+    errdefer var from = List(u8).init(env.allocator())
+    errdefer var to = List(u8).init(env.allocator())
+    add(&mut from, base)?
+    add(&mut from, ".status.tmp")?
+    add(&mut to, base)?
+    add(&mut to, ".status")?
+    let rn = env.fs().rename(from.as_slice(), to.as_slice())
+    from.deinit()
+    to.deinit()
+    match rn { Ok(_) => Ok(), Err(_) => Err(Abort.Internal) }
+}
+
+// `os.makedirs(path, exist_ok=True)`.
+pub fn make_dirs(env: &Env, path: []u8) Abort!void {
+    var k: usize = 1
+    while k <= path.len {
+        if k == path.len or byte(path, k) == 47 {
+            let pre = path.slice(0, k) ?? path
+            if not driver.is_dir(env, pre) and env.fs().create_dir(pre) is Err(_) {
+                return Err(Abort.Internal)
+            }
+        }
+        k += 1
+    }
+    Ok()
+}
+
+/// Creates `-o DIR` and `DIR/K` per `--variants` set; the directory.
+pub fn variant_dirs(env: &Env, args: &TestArgs) Abort![]u8 {
+    let dir = args.output ?? return Err(Abort.Internal)
+    make_dirs(env, dir)?
+    for k in 0..args.variants.len {
+        errdefer var p = List(u8).init(env.allocator())
+        add(&mut p, dir)?
+        add(&mut p, "/")?
+        add_dec(&mut p, k as u64)?
+        let r = make_dirs(env, p.as_slice())
+        p.deinit()
+        r?
+    }
+    Ok(dir)
+}
+
+/// `test FILE|DIR --variants "FLAGS;..." -o DIR`: per flag set K the test
+/// executable and its run, with `DIR/K.stdout` / `.stderr` / `.status`
+/// exactly what `test FILE|DIR FLAGS` prints and exits with; the exit
+/// status is the first nonzero one.
+pub fn test_target_variants(
+    env: &Env,
+    args: &TestArgs,
+    t: &Target,
+    path: []u8,
+    files: [][]u8,
+    pre_stderr: []u8,
+    alloc: mem.Allocator,
+) Abort!u8 {
+    let dir = variant_dirs(env, args)?
+    var status: u8 = 0
+    var k: usize = 0
+    while k < args.variants.len {
+        var cap = Captured.init(alloc, "", pre_stderr)?
+        let r = variant_run(env, alloc, args, t, path, files, k, &mut cap)
+        match r {
+            Ok(st) => {
+                let w = write_variant_result(env, dir, k, &cap, st)
+                cap.deinit()
+                w?
+                if status == 0 { status = st }
+            },
+            Err(e) => {
+                cap.deinit()
+                return Err(e)
+            },
+        }
+        k += 1
+    }
+    Ok(status)
+}
+
+// One set's compile and run, its output into `cap`.
+pub fn variant_run(
+    env: &Env,
+    alloc: mem.Allocator,
+    args: &TestArgs,
+    t: &Target,
+    path: []u8,
+    files: [][]u8,
+    k: usize,
+    cap: &mut Captured,
+) Abort!u8 {
+    let v = *args.variants.get(k)?
+    var va = *args
+    va.live = false
+    va.base.opt_level = v.opt_level
+    va.base.debug = v.debug
+    // The set's own `--link-arg`s come after the front end's.
+    defer var links = List([]u8).init(alloc)
+    for l in args.base.link_args { links.push(l)? }
+    let own = args.variant_links.slice(v.link_from, v.link_to)
+        ?? args.variant_links.slice(0, 0)
+        ?? args.variant_links
+    for l in own { links.push(l)? }
+    va.base.link_args = links.as_slice()
+    // A set's cache counts are not reported (`--variants` sets).
+    var counts: [diagnostics.COUNTERS]u32 = [0u32] ** diagnostics.COUNTERS
+    test_target(env, &va, t, path, files, alloc, &mut cap.out, &mut cap.err, &mut counts)
+}
+
+// The extra module files of `t` (`[files_from, files_to)` of `extra`) as slices of `ds`.
+pub fn target_files(
+    ds: &Diagnostics,
+    extra: &List(Text),
+    t: &Target,
+    out: &mut List([]u8),
+) Abort!void {
+    for k in t.files_from..t.files_to {
+        let f = *extra.get(k)?
+        out.push(ds.get_text(f))?
+    }
+    Ok()
+}

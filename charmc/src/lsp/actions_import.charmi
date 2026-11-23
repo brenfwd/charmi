@@ -1,0 +1,434 @@
+import build.inputs
+import build.project
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import diagnostics.Span
+import fmt.cli
+import fmt.lex_and_parse
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.lexer
+// actions_import: actions: import fixes (did-you-mean, N001, finding the module that exports a name).
+import frontend.resolve
+import lsp.actions.ActionKind
+import lsp.actions.Actions
+import lsp.actions.DOT
+import lsp.actions.add
+import lsp.actions.byte
+import lsp.actions.contains
+import lsp.actions.eq
+import lsp.actions.line_rest_end
+import lsp.actions.line_start
+import lsp.actions_diag.quoted
+import lsp.actions_release.at_usize
+import lsp.analysis.Analysis
+import lsp.index.Index
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.ids.ModId
+
+pub fn exportable(k: &resolve.SymKind) bool {
+    match k {
+        resolve.SymKind.Fn(_) => true,
+        resolve.SymKind.ExternFn(_) => true,
+        resolve.SymKind.Const(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `mpath` matches a module already loaded by `an`.
+pub fn mod_already_loaded(an: &Analysis, mpath: []u8) bool {
+    for ms in an.res.scope.mods.as_slice() {
+        if eq(an.ds.get_text(ms.module_path), mpath) { return true }
+    }
+    false
+}
+
+/// Whether top-level AST of module `m` exports `pub` fn, extern fn, or const/type `name`.
+pub fn ast_exports_name(a: &Ast, m: ast.NodeId, name: []u8) bool {
+    let mn = a.get(m) ?? return false
+    let items = match &mn.kind { Kind.Module(md) => md.items, _ => return false }
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        match &nd.kind {
+            Kind.FnDecl(f) => {
+                if f.head.is_pub and eq(a.name(f.name), name) { return true }
+            },
+            Kind.ConstDecl(c) => {
+                if c.head.is_pub and eq(a.name(c.name), name) { return true }
+            },
+            Kind.ExternBlock(eb) => {
+                if eb.head.is_pub {
+                    for fid in a.list(eb.fns) {
+                        let fn_nd = a.get(fid) ?? continue
+                        if &fn_nd.kind is Kind.FnDecl(f) and
+                            f.head.is_pub and
+                            eq(a.name(f.name), name) {
+                            return true
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Parses `src` (path `full`) only to test if it exports `pub` `name` at module scope.
+pub fn file_exports_name(
+    env: &Env,
+    alloc: mem.Allocator,
+    full: []u8,
+    name: []u8,
+    src_buf: &mut List(u8),
+) Abort!bool {
+    src_buf.clear()
+    if cli.read_file(env, full, src_buf)? != 0 { return Ok(false) }
+    if not contains(&src_buf, name) { return Ok(false) }
+    defer var ds = Diagnostics.init(alloc)
+    defer var a = Ast.init(alloc)
+    defer var tk = lexer.TokenArena.init(alloc)
+    defer var sink = lexer.TriviaSink.init(alloc)
+    defer var flat = List(u32).init(alloc)
+    let parsed = lex_and_parse(
+        &mut ds,
+        &mut a,
+        &mut tk,
+        full,
+        src_buf.as_slice(),
+        &mut sink,
+        &mut flat,
+    )?
+    match parsed.module {
+        Some(m) => Ok(ast_exports_name(&a, m, name)),
+        None => Ok(false),
+    }
+}
+
+/// The `Std` root directory of `an`'s search path ("" when absent).
+pub fn std_root_dir(an: &Analysis) []u8 {
+    let sp = &an.res.search ?? return ""
+    for r in sp.roots.as_slice() {
+        if r.kind is project.RootKind.Std {
+            let rp = an.ds.get_text(r.real)
+            return if rp.len > 0 { rp } else { an.ds.get_text(r.dir) }
+        }
+    }
+    ""
+}
+
+/// Finds the sole exporter of `name` across loaded modules and the entire `std`
+/// source tree (excluding `std.sys.*`), or a `std.<name>` module fallback when
+/// no symbol matches. Writes the import path (e.g. `std.collections.Map` or
+/// `std.fs`) into `path_out` and returns true when unique.
+pub fn find_sole_exporter(
+    env: &Env,
+    an: &Analysis,
+    name: []u8,
+    path_out: &mut List(u8),
+) Abort!bool {
+    path_out.clear()
+    let sc = &an.res.scope
+    let own = an.res.entry
+    var count: u32 = 0
+    var i: u32 = 0
+    while (i as usize) < sc.mods.len() {
+        let m = ModId.try_from(i) ?? break
+        if Some(m) != own and
+            sc.lookup(m, name) is Some(sid) and
+            sc.sym(sid) is Some(x) and
+            x.module == Some(m) and
+            x.is_pub and
+            exportable(&x.kind) {
+            if count > 0 { return Ok(false) }
+            if sc.mods.get(m) is Some(ms) {
+                path_out.clear()
+                add(path_out, an.ds.get_text(ms.module_path))?
+                add(path_out, ".")?
+                add(path_out, name)?
+            }
+            count +%= 1
+        }
+        i +%= 1
+    }
+    let std_dir = std_root_dir(an)
+    if std_dir.len > 0 {
+        let alloc = path_out.alloc
+        defer var dir_buf = List(u8).init(alloc)
+        defer var dir_cuts = List(usize).init(alloc)
+        defer var pref_buf = List(u8).init(alloc)
+        defer var pref_cuts = List(usize).init(alloc)
+        add(&mut dir_buf, std_dir)?
+        dir_cuts.push(dir_buf.len())?
+        add(&mut pref_buf, "std")?
+        pref_cuts.push(pref_buf.len())?
+        var cur_dir_start: usize = 0
+        var cur_pref_start: usize = 0
+        var idx: usize = 0
+        defer var names_buf = List(u8).init(alloc)
+        defer var full = List(u8).init(alloc)
+        defer var mpath = List(u8).init(alloc)
+        defer var src_buf = List(u8).init(alloc)
+        defer var cur_dir_buf = List(u8).init(alloc)
+        defer var cur_pref_buf = List(u8).init(alloc)
+        while idx < dir_cuts.len() and count <= 1 {
+            let dir_end = at_usize(&dir_cuts, idx)
+            let pref_end = at_usize(&pref_cuts, idx)
+            cur_dir_buf.clear()
+            add(&mut cur_dir_buf, dir_buf.as_slice().slice(cur_dir_start, dir_end) ?? "")?
+            cur_pref_buf.clear()
+            add(&mut cur_pref_buf, pref_buf.as_slice().slice(cur_pref_start, pref_end) ?? "")?
+            let cur_dir = cur_dir_buf.as_slice()
+            let cur_pref = cur_pref_buf.as_slice()
+            cur_dir_start = dir_end
+            cur_pref_start = pref_end
+            idx +%= 1
+            names_buf.clear()
+            if not inputs.names_now(env, cur_dir, &mut names_buf) { continue }
+            var off: usize = 0
+            while off < names_buf.len() and count <= 1 {
+                var e = off
+                while e < names_buf.len() and byte(&names_buf, e) != 0 { e +%= 1 }
+                let fname = names_buf.as_slice().slice(off, e) ?? ""
+                off = e +% 1
+                if fname.len == 0 or eq(fname, ".") or eq(fname, "..") { continue }
+                if eq(cur_pref, "std") and eq(fname, "sys") { continue }
+                full.clear()
+                add(&mut full, cur_dir)?
+                add(&mut full, "/")?
+                add(&mut full, fname)?
+                if mem.ends_with(fname, ".charmi") and inputs.isfile_now(env, &full) {
+                    let stem = fname.slice(0, fname.len -% 7) ?? ""
+                    if not project.is_identifier(stem) { continue }
+                    mpath.clear()
+                    add(&mut mpath, cur_pref)?
+                    add(&mut mpath, ".")?
+                    add(&mut mpath, stem)?
+                    if mod_already_loaded(an, &mpath) { continue }
+                    if file_exports_name(env, alloc, &full, name, &mut src_buf)? {
+                        count +%= 1
+                        if count > 1 { break }
+                        path_out.clear()
+                        add(path_out, &mpath)?
+                        add(path_out, ".")?
+                        add(path_out, name)?
+                    }
+                } else if project.is_identifier(fname) and inputs.isdir_now(env, &full) {
+                    add(&mut dir_buf, &full)?
+                    dir_cuts.push(dir_buf.len())?
+                    add(&mut pref_buf, cur_pref)?
+                    add(&mut pref_buf, ".")?
+                    add(&mut pref_buf, fname)?
+                    pref_cuts.push(pref_buf.len())?
+                }
+            }
+        }
+        if count == 0 and project.is_identifier(name) {
+            full.clear()
+            add(&mut full, std_dir)?
+            add(&mut full, "/")?
+            add(&mut full, name)?
+            add(&mut full, ".charmi")?
+            if inputs.isfile_now(env, &full) {
+                path_out.clear()
+                add(path_out, "std.")?
+                add(path_out, name)?
+                return Ok(true)
+            }
+        }
+    }
+    Ok(count == 1)
+}
+
+/// Whether `a` sorts before `b` (bytes).
+pub fn less(a: []u8, b: []u8) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if byte(a, i) != byte(b, i) { return byte(a, i) < byte(b, i) }
+        i +%= 1
+    }
+    a.len < b.len
+}
+
+/// Where the line `line` (`import ..`) goes among the document's imports: before
+/// the first one that sorts after it, else after the last; with no import, at
+/// the top (`blank`: a blank line follows it).
+pub fn import_at(an: &Analysis, text: []u8, line: []u8) (u32, bool) {
+    let a = &an.res.ast
+    let m = an.res.module ?? return (0, true)
+    let n = a.get(m) ?? return (0, true)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return (0, true) }
+    var after: u32 = NONE
+    for it in a.list(items) {
+        let x = a.get(it) ?? continue
+        if not (x.kind is Kind.ImportDecl(_)) { continue }
+        let sp = a.span(it) ?? continue
+        if sp.file != an.file { continue }
+        let ls = line_start(text, sp.start)
+        if less(line, text.slice(ls as usize, sp.end as usize) ?? "") { return (ls, false) }
+        after = match line_rest_end(text, sp.end) { Some(e) => e +% 1, None => sp.end }
+    }
+    if after == NONE { (0, true) } else { (after, false) }
+}
+
+/// A help "did you mean `name`?" (an annotation's `@name`, an unknown field or argument, T0404 / N0001):
+/// "Change to `name`" replaces the misspelt name at `sp` (after its `@`).  A diagnostic without such a help, or
+/// whose span is no name, gets no action.
+pub fn did_you_mean_fix(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    sp: Span,
+    acts: &mut Actions,
+) Abort!void {
+    let d = *(an.ds.get(id) ?? return Ok())
+    if not d.has_help { return Ok() }
+    let help = an.ds.get_text(d.help)
+    if not mem.starts_with(help, "did you mean `") { return Ok() }
+    let meant = quoted(help, 0)
+    let at_span = text.slice(sp.start as usize, sp.end as usize) ?? return Ok()
+    let start = if at_span.len > 0 and at_span[0] == b'@' { sp.start +% 1 } else { sp.start }
+    let typo = text.slice(start as usize, sp.end as usize) ?? return Ok()
+    let bare = if meant.len > 0 and meant[0] == b'@' { meant[1..meant.len] } else { meant }
+    if typo.len == 0 or typo == bare or mem.index_of(typo, b'`').is_some() { return Ok() }
+    defer var title = List(u8).init(acts.buf.alloc)
+    add(&mut title, "Change to `")?
+    add(&mut title, meant)?
+    add(&mut title, "`")?
+    acts.begin(ActionKind.QuickFix, title.as_slice(), id)?
+    acts.edit(start, sp.end, bare)?
+    Ok()
+}
+
+/// N0001 on a member of the enclosing type used unqualified (help "write
+/// `Self.X`" or, for a field, "write `self.X`"; D-023): "Write `Self.X`"
+/// inserts `Self.` (or `self.`) before the name.
+pub fn n001_self_fix(
+    text: []u8,
+    id: u32,
+    sp: Span,
+    msg: []u8,
+    help: []u8,
+    acts: &mut Actions,
+) Abort!void {
+    let prefix = if mem.index_of_slice(u8, help, "write `Self.").is_some() {
+        "Self."
+    } else if mem.index_of_slice(u8, help, "write `self.").is_some() {
+        "self."
+    } else {
+        return Ok()
+    }
+    // A name a macro's `quote` wrote is reported at the call: nothing to edit there.
+    let at_name = text.slice(sp.start as usize, sp.end as usize) ?? return Ok()
+    if at_name != quoted(msg, 0) { return Ok() }
+    defer var title = List(u8).init(acts.buf.alloc)
+    add(&mut title, "Write `")?
+    add(&mut title, prefix)?
+    add(&mut title, quoted(msg, 0))?
+    add(&mut title, "`")?
+    acts.begin(ActionKind.QuickFix, &title, id)?
+    acts.edit(sp.start, sp.start, prefix)?
+    Ok()
+}
+
+/// N0001 "cannot find value `X` in this scope" where a unique module (loaded
+/// or anywhere in `std`) exports `X` (or `std.<X>` exists): "Import `m.X`".
+pub fn n001_fix(
+    env: &Env,
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    msg: []u8,
+    acts: &mut Actions,
+) Abort!void {
+    if not mem.starts_with(msg, "cannot find ") or not mem.ends_with(msg, "` in this scope") {
+        return Ok()
+    }
+    let name = quoted(msg, 0)
+    if name.len == 0 { return Ok() }
+    defer var path = List(u8).init(acts.buf.alloc)
+    if not find_sole_exporter(env, an, name, &mut path)? {
+        return Ok()
+    }
+    defer var line = List(u8).init(acts.buf.alloc)
+    add(&mut line, "import ")?
+    add(&mut line, &path)?
+    let (at_, blank) = import_at(an, text, &line)
+    add(&mut line, if blank { "\n\n" } else { "\n" })?
+    defer var title = List(u8).init(acts.buf.alloc)
+    add(&mut title, "Import `")?
+    add(&mut title, &path)?
+    add(&mut title, "`")?
+    acts.begin(ActionKind.QuickFix, &title, id)?
+    acts.edit(at_, at_, &line)?
+    Ok()
+}
+
+/// Whether type def `st` already declares a member named `name`.
+pub fn type_has_member(ix: &Index, st: u32, name: []u8) bool {
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if x.parent == st and eq(ix.name(d), name) { return true }
+        d +%= 1
+    }
+    false
+}
+
+/// Joins import path `syms` with `.` into `out`.
+pub fn join_import_path(a: &Ast, syms: []ast.Sym, out: &mut List(u8)) Abort!void {
+    out.clear()
+    for s in syms {
+        if out.len() > 0 { add(out, ".")? }
+        add(out, a.name(s))?
+    }
+    Ok()
+}
+
+/// Checks whether the document imports `prefix` (e.g. `std.wire`, `std.io`, `std.testing`);
+/// returns the module's last path segment / alias for qualified access, `""` if star-imported
+/// (`import std.wire.*`), or None if not imported as a module.
+pub fn module_import_alias(an: &Analysis, mod_path: []u8) Abort!?[]u8 {
+    let a = &an.res.ast
+    let m = an.res.module ?? return Ok(None)
+    let n = a.get(m) ?? return Ok(None)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return Ok(None) }
+    defer var path_buf = List(u8).init(a.text.alloc)
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        let im = match &nd.kind { Kind.ImportDecl(i) => i, _ => continue }
+        if im.relative { continue }
+        let syms = a.sym_list(im.path)
+        join_import_path(a, syms, &mut path_buf)?
+        if not eq(&path_buf, mod_path) { continue }
+        if im.star { return Ok(Some("")) }
+        if im.alias is Some(al) { return Ok(Some(a.name(al))) }
+        let last_sym = *(syms.get(syms.len -% 1) ?? continue)
+        return Ok(Some(a.name(last_sym)))
+    }
+    Ok(None)
+}
+
+/// Whether the document has any `import` starting with `prefix` (e.g. `std.collections.Map`).
+pub fn has_import_prefix(an: &Analysis, prefix: []u8) Abort!bool {
+    let a = &an.res.ast
+    let m = an.res.module ?? return Ok(false)
+    let n = a.get(m) ?? return Ok(false)
+    let items = match &n.kind { Kind.Module(md) => md.items, _ => return Ok(false) }
+    defer var path_buf = List(u8).init(a.text.alloc)
+    for it in a.list(items) {
+        let nd = a.get(it) ?? continue
+        let im = match &nd.kind { Kind.ImportDecl(i) => i, _ => continue }
+        if im.relative { continue }
+        join_import_path(a, a.sym_list(im.path), &mut path_buf)?
+        let built = path_buf.as_slice()
+        if eq(built, prefix) or
+            (mem.starts_with(built, prefix) and byte(built, prefix.len) == DOT) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}

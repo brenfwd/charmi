@@ -1,0 +1,405 @@
+import diagnostics.Abort
+import diagnostics.NONE
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.Op
+import frontend.resolve
+import lsp.analysis.Analysis
+// index_resolve: index: name resolution and member lookup.
+import lsp.index.Index
+import lsp.index.K_ASSOC_CONST
+import lsp.index.K_ASSOC_FN
+import lsp.index.K_CONST
+import lsp.index.K_FIELD
+import lsp.index.K_IMPORT
+import lsp.index.K_LOCAL_CONST
+import lsp.index.K_METHOD
+import lsp.index.ext_def_at
+import lsp.index.follow
+import lsp.index.is_fn_kind
+import lsp.index.is_type_kind
+import lsp.index.node_of
+import lsp.index.opt
+import lsp.index.scope_lookup
+import lsp.index.span_of
+import lsp.index_declare.SIDE_CODE
+import lsp.index_declare.SIDE_DATA
+import lsp.index_declare.callee_lookup
+import lsp.index_declare.find_member
+import lsp.index_declare.lookup_in
+import lsp.index_declare.member_lookup
+import lsp.index_declare.side_of
+import lsp.index_declare.sym_name
+import lsp.index_declare.symbol_def
+import lsp.index_declare.unparen
+import lsp.index_link.constructed_def
+import sema.state
+import sema.types
+import std.collections.List
+import support.ids.SymId
+import support.ids.TypeId
+
+pub fn lookup_scope(ix: &Index, nm: []u8) u32 {
+    let s = ix.scope.as_slice()
+    var k = s.len
+    while k > 0 {
+        k -= 1
+        if ix.name(s[k]) == nm { return s[k] }
+    }
+    NONE
+}
+
+pub fn resolve_name(ix: &mut Index, an: &Analysis, nm: []u8) Abort!u32 {
+    let d = lookup_scope(ix, nm)
+    if d != NONE { return Ok(d) }
+    if nm == "Self" and ix.owner != NONE { return Ok(ix.owner) }
+    let m = lookup_in(ix, ix.mscope.as_slice(), nm)
+    if m != NONE {
+        if ix.defs.get(m as usize) is Some(x) and x.kind == K_IMPORT and x.target != NONE {
+            let alias = match node_of(&an.res.ast, x.node) {
+                Some(n) => match &n.kind {
+                    Kind.ImportDecl(i) => i.alias.is_some(),
+                    _ => false,
+                },
+                None => false,
+            }
+            if not alias { return Ok(x.target) }
+        }
+        return Ok(m)
+    }
+    let im = ix.module ?? return Ok(NONE)
+    if scope_lookup(an, im, nm) is Some(sid) {
+        return symbol_def(ix, an, sid, 0)
+    }
+    // Single-item and on-demand imports (spec 7.6).
+    errdefer var cands = List(SymId).init(ix.pool.alloc)
+    resolve.lookup_unqualified(&an.res.scope, &an.ds, im, nm, &mut cands)?
+    let one: ?SymId = if cands.len() == 1 {
+        match cands.get(0) { Some(x) => Some(*x), None => None }
+    } else {
+        None
+    }
+    let none = cands.len() == 0
+    cands.deinit()
+    if one is Some(sid) { return symbol_def(ix, an, sid, 0) }
+    if none and nm == "Env" {
+        // The soft built-in `Env`: std.env's (phase 5f, D-255).
+        for (m, ms) in an.res.scope.mods {
+            if an.ds.get_text(ms.module_path) == "std.env" and
+                an.res.scope.lookup(m, "Env") is Some(sid) {
+                return symbol_def(ix, an, sid, 0)
+            }
+        }
+    }
+    Ok(NONE)
+}
+
+pub fn def_at_span(ix: &Index, s: u32, e: u32) u32 {
+    let k = (s, e)
+    match ix.occ_at.get(&k) {
+        Some(i) => match ix.occs.get(i as usize) { Some(o) => o.def, None => NONE },
+        None => NONE,
+    }
+}
+
+/// The def a name at `sp` (`nm`) denotes: the document's occurrence there, or, in another file (a std generic's
+/// return type `Client(Svc)`), the external def resolve binds `nm` to in that file's module (NONE: none yet).
+pub fn def_at(ix: &Index, an: &Analysis, sp: Span, nm: []u8) u32 {
+    if sp.file == ix.file { return def_at_span(ix, sp.start, sp.end) }
+    for (m, ms) in an.res.scope.mods {
+        let ok = match span_of(&an.res.ast, ms.module.i.raw()) {
+            Some(x) => x.file == sp.file,
+            None => false,
+        }
+        if not ok { continue }
+        var sid = an.res.scope.lookup(m, nm) ?? return NONE
+        for hops in 0..8 {
+            let sym = *(an.res.scope.sym(sid) ?? return NONE)
+            match sym.kind {
+                resolve.SymKind.ItemImport(ii) => { sid = ii.target ?? return NONE },
+                _ => return follow(ix, ext_def_at(ix, sym.name_span.file, sym.name_span.start)),
+            }
+        }
+        return NONE
+    }
+    NONE
+}
+
+pub fn kind_of_def(ix: &Index, d: u32) u8 {
+    match ix.defs.get(d as usize) { Some(x) => x.kind, None => 0 }
+}
+
+@recursive(max_depth = 40)
+pub fn as_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
+    if d == NONE or depth > 16 { return Ok(NONE) }
+    let d = follow(ix, d)
+    let x = *(ix.defs.get(d as usize) ?? return Ok(NONE))
+    if is_type_kind(x.kind) { return Ok(d) }
+    if x.constraint != NONE { return Ok(x.constraint) }
+    if (x.kind == K_CONST or x.kind == K_ASSOC_CONST or x.kind == K_LOCAL_CONST) and
+        x.init_node != NONE {
+        return type_def_of_expr(ix, an, x.init_node, depth +% 1)
+    }
+    Ok(NONE)
+}
+
+/// The struct/enum/union/interface def a type expression denotes.
+@recursive(max_depth = 40)
+pub fn type_def_of_expr(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
+    if e0 == NONE or depth > 16 { return Ok(NONE) }
+    let e = unparen(&an.res.ast, e0)
+    let n = *(node_of(&an.res.ast, e) ?? return Ok(NONE))
+    match n.kind {
+        Kind.Unary(u) => match u.op {
+            Op.Ref => type_def_of_expr(ix, an, u.operand.i.raw(), depth +% 1),
+            Op.RefMut => type_def_of_expr(ix, an, u.operand.i.raw(), depth +% 1),
+            Op.Deref => type_def_of_expr(ix, an, u.operand.i.raw(), depth +% 1),
+            _ => Ok(NONE),
+        },
+        Kind.PtrType(p) => type_def_of_expr(ix, an, p.pointee.i.raw(), depth +% 1),
+        Kind.DynType(dy) => type_def_of_expr(ix, an, dy.iface.i.raw(), depth +% 1),
+        Kind.Name(nm) => {
+            var d = def_at(ix, an, n.span, sym_name(an, nm.ident))
+            if d == NONE and n.span.file == ix.file {
+                d = lookup_in(ix, ix.mscope.as_slice(), sym_name(an, nm.ident))
+            }
+            as_type_def(ix, an, d, depth)
+        },
+        Kind.Field(f) => {
+            let d = if f.name_span.file == ix.file {
+                def_at_span(ix, f.name_span.start, f.name_span.end)
+            } else {
+                NONE
+            }
+            if d != NONE { return as_type_def(ix, an, d, depth) }
+            let b = type_def_of_expr(ix, an, f.base.i.raw(), depth +% 1)?
+            if b == NONE { return Ok(NONE) }
+            as_type_def(ix, an, member_lookup(ix, b, sym_name(an, f.name), 0), depth)
+        },
+        Kind.Call(c) => {
+            // `Box(u8)`: the type the constructor `Box` makes (the `struct` expression in it, D-146).
+            let callee = unparen(&an.res.ast, c.callee.i.raw())
+            let cn = *(node_of(&an.res.ast, callee) ?? return Ok(NONE))
+            let f = match cn.kind {
+                Kind.Name(cnm) => {
+                    let d = def_at(ix, an, cn.span, sym_name(an, cnm.ident))
+                    if d != NONE or cn.span.file != ix.file {
+                        d
+                    } else {
+                        lookup_in(ix, ix.mscope.as_slice(), sym_name(an, cnm.ident))
+                    }
+                },
+                // `mem.Box(u8)`: the constructor through its module.
+                Kind.Field(fl) => if fl.name_span.file == ix.file {
+                    def_at_span(ix, fl.name_span.start, fl.name_span.end)
+                } else {
+                    NONE
+                },
+                _ => NONE,
+            }
+            constructed_def(ix, follow(ix, f))  // `import std.collections.List`: the constructor itself
+        },
+        _ => Ok(NONE),
+    }
+}
+
+@recursive(max_depth = 60)
+pub fn value_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
+    if d == NONE or depth > 16 { return Ok(NONE) }
+    let x = *(ix.defs.get(d as usize) ?? return Ok(NONE))
+    if is_type_kind(x.kind) or is_fn_kind(x.kind) { return Ok(NONE) }
+    if x.type_node != NONE {
+        let t = type_def_of_expr(ix, an, x.type_node, depth +% 1)?
+        if t != NONE { return Ok(t) }
+    }
+    if x.init_node != NONE {
+        let t = expr_type_def(ix, an, x.init_node, depth +% 1)?
+        if t != NONE { return Ok(t) }
+    }
+    Ok(x.ty_def)
+}
+
+pub fn ret_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
+    let x = *(ix.defs.get(d as usize) ?? return Ok(NONE))
+    if not is_fn_kind(x.kind) { return Ok(NONE) }
+    // `Self` in a method's return type is its owner.
+    if node_of(&an.res.ast, unparen(&an.res.ast, x.type_node)) is Some(n) {
+        if (&n.kind) is Kind.Name(nm) {
+            if sym_name(an, nm.ident) == "Self" and x.owner != NONE {
+                return Ok(x.owner)
+            }
+        }
+    }
+    type_def_of_expr(ix, an, x.type_node, depth +% 1)
+}
+
+/// AST-level inference: the type def of an expression's value.
+@recursive(max_depth = 60)
+pub fn expr_type_def(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
+    let t = expr_type_def_ast(ix, an, e0, depth)?
+    if t != NONE or e0 == NONE { return Ok(t) }
+    // Else sema's type of the expression (a call's result, a field's type).
+    let sp = span_of(&an.res.ast, unparen(&an.res.ast, e0)) ?? return Ok(NONE)
+    for x in ix.expr_types.as_slice() {
+        if x.start == sp.start and x.end == sp.end { return Ok(x.td) }
+    }
+    Ok(NONE)
+}
+
+@recursive(max_depth = 60)
+pub fn expr_type_def_ast(ix: &Index, an: &Analysis, e0: u32, depth: u32) Abort!u32 {
+    if e0 == NONE or depth > 16 { return Ok(NONE) }
+    let e = unparen(&an.res.ast, e0)
+    let n = *(node_of(&an.res.ast, e) ?? return Ok(NONE))
+    match n.kind {
+        Kind.Name(nm) => value_type_def(
+            ix,
+            an,
+            def_at(ix, an, n.span, sym_name(an, nm.ident)),
+            depth +% 1,
+        ),
+        Kind.StructLit(s) => type_def_of_expr(ix, an, s.ty.i.raw(), depth +% 1),
+        Kind.DynConvert(dc) => type_def_of_expr(ix, an, dc.iface.i.raw(), depth +% 1),
+        Kind.Unary(u) => match u.op {
+            Op.Ref => expr_type_def(ix, an, u.operand.i.raw(), depth +% 1),
+            Op.RefMut => expr_type_def(ix, an, u.operand.i.raw(), depth +% 1),
+            Op.Deref => expr_type_def(ix, an, u.operand.i.raw(), depth +% 1),
+            _ => Ok(NONE),
+        },
+        Kind.Field(f) => {
+            var m = if f.name_span.file == ix.file {
+                def_at_span(ix, f.name_span.start, f.name_span.end)
+            } else {
+                NONE
+            }
+            if m == NONE {
+                let b = expr_type_def(ix, an, f.base.i.raw(), depth +% 1)?
+                if b != NONE { m = member_lookup(ix, b, sym_name(an, f.name), 0) }
+            }
+            value_type_def(ix, an, m, depth +% 1)
+        },
+        Kind.Call(c) => {
+            let callee = unparen(&an.res.ast, c.callee.i.raw())
+            let cn = *(node_of(&an.res.ast, callee) ?? return Ok(NONE))
+            let f = match cn.kind {
+                Kind.Name(cnm) => def_at(ix, an, cn.span, sym_name(an, cnm.ident)),
+                Kind.Field(fl) => if fl.name_span.file == ix.file {
+                    def_at_span(ix, fl.name_span.start, fl.name_span.end)
+                } else {
+                    NONE
+                },
+                _ => NONE,
+            }
+            if f != NONE and is_fn_kind(kind_of_def(ix, f)) {
+                return ret_type_def(ix, an, f, depth +% 1)
+            }
+            Ok(NONE)
+        },
+        Kind.Block(b) => expr_type_def(ix, an, opt(b.tail), depth +% 1),
+        Kind.If(i) => expr_type_def(ix, an, i.then.i.raw(), depth +% 1),
+        _ => Ok(NONE),
+    }
+}
+
+/// The struct def `S` of type def `t`'s method family `fn [name in S]` (decision method-family), or NONE: also
+/// NONE when `S` is a comptime parameter, which only an instance of `t` knows.
+pub fn family_fields(ix: &Index, an: &Analysis, t: u32) Abort!u32 {
+    let x = ix.def(t) ?? return Ok(NONE)
+    let st = struct_type_of(&an.res.ast, x.node) ?? return Ok(NONE)
+    for d in an.res.ast.list(st.decls) {
+        if node_of(&an.res.ast, d.i.raw()) is Some(n) {
+            if n.kind is Kind.FnDecl(f) and f.family is Some(fam) {
+                return type_def_of_expr(ix, an, fam.fields.i.raw(), 0)
+            }
+        }
+    }
+    Ok(NONE)
+}
+
+/// The struct type a type def's node declares: the node itself, or the value of its `const`.
+pub fn struct_type_of(a: &Ast, node: u32) ?ast.StructType {
+    let n = node_of(a, node) ?? return None
+    let v = match &n.kind {
+        Kind.ConstDecl(c) => node_of(a, unparen(a, opt(c.value))) ?? return None,
+        _ => n,
+    }
+    match &v.kind {
+        Kind.StructType(st) => Some(*st),
+        _ => None,
+    }
+}
+
+/// The field of `S` that gives type def `t` its family method `nm`, or NONE.
+pub fn family_member(ix: &Index, an: &Analysis, t: u32, nm: []u8) Abort!u32 {
+    let s = family_fields(ix, an, t)?
+    if s == NONE { return Ok(NONE) }
+    let m = member_lookup(ix, s, nm, 0)
+    Ok(if kind_of_def(ix, m) == K_FIELD { m } else { NONE })
+}
+
+/// The struct type `S` of the method family `fn [name in S]` of struct type `t`, from the constant sema
+/// evaluated: `S` may be anonymous and inline (`rpc.Service(struct { .. }, Role)`), which has no def here.
+pub fn family_struct(an: &Analysis, ts: &types.Types, t: TypeId) ?TypeId {
+    let p = &an.res.sema ?? return None
+    let si = ts.struct_of(t) ?? return None
+    for a in si.assoc.as_slice() {
+        if ts.text(a.name) != ast.FAMILY_FIELDS { continue }
+        let s = an.res.scope.sym(a.sym) ?? return None
+        let resolve.SymKind.Const(c) = s.kind else { return None }
+        if c.value == NONE { return None }
+        let cv = *(p.consts.get(c.value as usize) ?? return None)
+        if cv.value is state.CtVal.Type(st) and ts.struct_of(st).is_some() { return Some(st) }
+    }
+    None
+}
+
+/// Whether member name `nm` is one a method family declares, which no source can spell.
+pub fn is_family_hidden(nm: []u8) bool { nm == ast.FAMILY_FN or nm == ast.FAMILY_FIELDS }
+
+pub fn pick_member(ix: &Index, t: u32, nm: []u8, call: bool) u32 {
+    if call { return callee_lookup(ix, t, nm) }
+    let m = member_lookup(ix, t, nm, 0)
+    // Another file's private field (`List`'s `len`) under a public method's name: the method (`xs.len`).
+    let hidden = match ix.def(m) { Some(x) => x.file != ix.file and not x.is_pub, None => false }
+    if not hidden { return m }
+    let other = find_member(
+        ix,
+        t,
+        nm,
+        if side_of(ix, m) == SIDE_DATA { SIDE_CODE } else { SIDE_DATA },
+    )
+    if other != NONE { other } else { m }
+}
+
+/// The member def `base.nm` names; `call`: it is called (`base.nm()`), so a method before a same-named field.
+pub fn member_of(ix: &Index, an: &Analysis, base: u32, nm: []u8, call: bool) Abort!u32 {
+    let t = type_def_of_expr(ix, an, base, 0)?
+    if t != NONE {
+        let m = pick_member(ix, t, nm, call)
+        if m != NONE { return Ok(m) }
+    }
+    let b = unparen(&an.res.ast, base)
+    if node_of(&an.res.ast, b) is Some(bn) {
+        let (s, e) = match &bn.kind {
+            Kind.Name(_) => (bn.span.start, bn.span.end),
+            Kind.Field(f) => (f.name_span.start, f.name_span.end),
+            _ => (0u32, 0u32),
+        }
+        if e > s {
+            let bd = def_at_span(ix, s, e)
+            if bd != NONE and is_type_kind(kind_of_def(ix, bd)) { return Ok(NONE) }
+        }
+    }
+    let v = expr_type_def(ix, an, base, 0)?
+    if v != NONE {
+        var m = pick_member(ix, v, nm, call)
+        if m == NONE { m = family_member(ix, an, v, nm)? }  // `kv.get(3)` through `fn [name in S]`
+        let k = kind_of_def(ix, m)
+        if m != NONE and (k == K_FIELD or k == K_METHOD or k == K_ASSOC_FN or k == K_ASSOC_CONST) {
+            return Ok(m)
+        }
+    }
+    Ok(NONE)
+}
