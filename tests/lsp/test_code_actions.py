@@ -1,4 +1,4 @@
-"""The language server's code actions (phase 11aa, decisions D-1860..D-1862), end to end
+"""The language server's code actions, end to end
 over JSON-RPC: an L0001 offers "Add `defer x.<release>()`" right after the binding (the
 release method chosen from the type, `deinit` first); a linear struct without a release
 method offers "Generate `deinit`" (its linear fields released in reverse declaration
@@ -384,7 +384,7 @@ class CodeActionTest(unittest.TestCase):
         self.assertIn("take(b.clone())", t3)
 
     def test_shared_slice_write_quick_fix(self):
-        # T0601 / T0602 at an element of a shared slice: the fix makes the declaration a `[]mut T` (D-220).
+        # T0601 / T0602 at an element of a shared slice: the fix makes the declaration a `[]mut T`.
         src = (
             "fn f() i32 {\n"
             "    var b = [1, 2, 3]\n"

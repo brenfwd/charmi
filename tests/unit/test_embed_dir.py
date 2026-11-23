@@ -1,4 +1,4 @@
-"""Unit tests for phase 9a: ``@embed_dir`` (spec 6.1; decisions D-1900..D-1919;
+"""Unit tests for: ``@embed_dir`` (spec 6.1;;
 docs/checklists/phase9a-embed-dir.md).
 
 Every tree is written to a fresh temporary directory, so the file system cases

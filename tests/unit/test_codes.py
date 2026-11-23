@@ -1,4 +1,4 @@
-"""The diagnostic code registry, charmc/src/codes.charmi (D-1600, w23): the file is the source of truth, and
+"""The diagnostic code registry, charmc/src/codes.charmi (w23): the file is the source of truth, and
 tools/codes/mapping.tsv is the table it was renumbered from, so its shape is checked here without the compiler:
 codes `L` + four digits grouped by letter, numbers rising inside a group, no duplicates, a kebab-case name and a
 summary for every code, WARNING_CODES a subset, every code the corpus expects registered, and the registry

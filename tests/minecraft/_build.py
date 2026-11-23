@@ -8,7 +8,7 @@ shares it.  Under ./ci.sh it takes a token of the job server
 at a binary built elsewhere.  `bot_binary()` builds the bots
 (examples/minecraft/bot) the same way (`CHARMI_MC_BOT_BINARY`).
 
-`CHARMI_MC_STATIC=1` (ci.sh's `static` stage, phase 7e, decisions D-459)
+`CHARMI_MC_STATIC=1` (ci.sh's `static` stage)
 builds the server and the bots with `--static`: one self-contained
 executable each, std.crypto linked against OpenSSL built for LLVM-libc.  The
 cache key then includes the static flag and the `VERSION` of the LLVM-libc and
@@ -78,7 +78,7 @@ def _entry_versions():
 
 def check_static(exe):
     """Whether `exe` is a static executable (no program interpreter): a
-    static-PIE, the default of `--static` (phase 7f, D-503)."""
+    static-PIE, the default of `--static`."""
     if shutil.which("readelf") is None:
         return True
     out = subprocess.run(["readelf", "-l", exe], capture_output=True, text=True).stdout
@@ -163,7 +163,7 @@ def _child_setup(preexec):
     """The server starts with the stop signals at their default actions: a
     background job of a non-interactive shell (ci.sh's stages) inherits
     SIGINT ignored, and std.os.signal keeps an ignored signal ignored
-    (D-2643), so Ctrl-C would never reach it.  Then `preexec`, if any."""
+    so Ctrl-C would never reach it.  Then `preexec`, if any."""
 
     def run():
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

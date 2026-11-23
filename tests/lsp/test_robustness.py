@@ -2,7 +2,7 @@
 hostile input on the wire, very long lines and large files, deep nesting,
 rename conflicts, and lifecycle edge cases.  Every test drives the server
 (``charmc lsp``) through real ``Content-Length``-framed JSON-RPC, the
-building blocks through the server too (decisions D-1455)."""
+building blocks through the server too."""
 
 from __future__ import annotations
 
@@ -374,8 +374,8 @@ class RenameScalingTest(unittest.TestCase):
 
 class DeepNestingTest(unittest.TestCase):
     def test_index_handles_operator_chains_the_compiler_accepts(self):
-        # charmc's parser nests each fold one level and stops at 256 (I0102,
-        # D-1466): 200 terms are accepted; 2,000 are I0102, never I0001.
+        # charmc's parser nests each fold one level and stops at 256 (I0102)
+        # 200 terms are accepted; 2,000 are I0102, never I0001.
         n = 200
         text = ("const P = struct { a: i32, b: i32 }\n"
                 "fn main() i32 {\n"
@@ -430,7 +430,7 @@ class DeepNestingTest(unittest.TestCase):
 
 
 class UntakenTypingTest(ServerCase):
-    """Phase 4i (decisions D-208): an untaken `comptime if` branch is
+    """An untaken `comptime if` branch is
     name-resolved, so every prefix of one being typed -- unfinished
     expressions, a half-written `match`, a closure, a `quote`, a nested
     `comptime for` -- is analyzed without a crash (no I0001) or a hang, and
@@ -567,7 +567,7 @@ class ComptimeLoopTest(ServerCase):
 
 
 class EmbedRobustnessTest(ServerCase):
-    """Phase 4d (decisions D-167): `@embed_file` of a FIFO (with no writer),
+    """`@embed_file` of a FIFO (with no writer),
     a directory, an unreadable file and one over the size limit publishes
     C0201 / I0102 at the literal -- the server neither blocks nor crashes and
     keeps answering."""
@@ -623,7 +623,7 @@ class EmbedRobustnessTest(ServerCase):
 
 
 class EmbedCacheTest(unittest.TestCase):
-    """Phase 4d (decisions D-167): re-analysis while typing does not read
+    """Re-analysis while typing does not read
     a large embedded file again; a change on disk does."""
 
     def test_large_file_is_read_once_while_typing(self):
@@ -661,7 +661,7 @@ class EmbedCacheTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_cached_file_that_became_unreadable_is_c0201(self):
-        # Review 4d #4 (D-169): the cache saves the reading, not the open:
+        # Review 4d #4: the cache saves the reading, not the open:
         # after `chmod 000` the editor reports what `charmc check` does.
         if os.geteuid() == 0:
             self.skipTest("root reads any file")
@@ -679,7 +679,7 @@ class EmbedCacheTest(unittest.TestCase):
             os.chmod(data, 0)
             c.change(uri, 2, [{"text": text + "\n"}])
             diags = c.diagnostics_for(uri, 2)
-            # The message is `charmc check`'s, with its label and note (D-1471).
+            # The message is `charmc check`'s, with its label and note.
             self.assertEqual([(d["code"], d["message"].split("\n")[0]) for d in diags],
                              [("C0201", f"cannot embed `{data}`: permission denied")])
             os.chmod(data, 0o600)
@@ -694,7 +694,7 @@ class EmbedCacheTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_untitled_document_embeds_nothing(self):
-        # Review 4d #3 / #15 (D-169): an `untitled:` document has no
+        # Review 4d #3 / #15: an `untitled:` document has no
         # directory; the server's working directory is never used.
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-untitled-"))
         try:

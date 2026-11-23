@@ -1,4 +1,4 @@
-"""Unclosed-brace recovery (decisions D-3150): one missing `}` costs one
+"""Unclosed-brace recovery: one missing `}` costs one
 diagnostic, and the items after it keep their symbols, hover and
 diagnostics in the language server."""
 

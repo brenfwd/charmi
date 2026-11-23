@@ -162,7 +162,7 @@ class TablesTest(unittest.TestCase):
             else:
                 self.assertEqual(int(state), b["defaultState"])  # axis=y
         # the full block-state extract the world files' palette reads
-        # (mc.blocks, decisions D-2910) agrees with the trimmed one
+        # (mc.blocks) agrees with the trimmed one
         full = {b["name"]: b for b in load("blockstates-1.21.1.json")["blocks"]}
         self.assertEqual(max(b["maxStateId"] for b in full.values()) + 1, 26684)
         for name, b in by_name.items():

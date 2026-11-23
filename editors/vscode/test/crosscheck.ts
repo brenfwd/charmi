@@ -138,7 +138,7 @@ function acceptable(k: LexToken, t: TmToken): boolean {
     case "builtin":
       return has(t, "support.function.builtin.") || has(t, "meta.attribute.");
     case "punct":
-      // Inside a raw brace group (phase 4f, decisions D-180): rule 6's
+      // Inside a raw brace group: rule 6's
       // characters are `Punct` tokens, `\\` (rule 4) one escaped backslash.
       if (k.invalid && k.escaped) return lastIs(t, "constant.character.escape.backslash.");
       if (k.invalid) return lastIs(t, "punctuation.other.raw.");

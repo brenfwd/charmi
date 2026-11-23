@@ -1,4 +1,4 @@
-"""T0301 interface stubs (phase 11aa item 4, decision D-2275): a type that declares
+"""T0301 interface stubs: a type that declares
 `@satisfies(I)` but lacks members gets "Add the missing members of `I`": each missing
 method with the signature as the interface declares it and a placeholder body (the zero of
 its return type, `loop {}` where it has none), each missing constant with a zero.  The

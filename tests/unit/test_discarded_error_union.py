@@ -1,5 +1,5 @@
-"""Unit tests for phase 5.1b: warning T0905, a free `E!T` discarded in
-statement position (spec 5.1 and 8.5; decisions D-291).
+"""Unit tests for: warning T0905, a free `E!T` discarded in
+statement position (spec 5.1 and 8.5).
 
 Where it is (and is not) reported, deduplication by span (generic instances,
 a `defer` body's exits, comptime unrolling), the exemptions (`_ = e`,

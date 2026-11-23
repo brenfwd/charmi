@@ -1,4 +1,4 @@
-"""Fuzz testing runner, shrinking, corpus replay, and compiler frontend fuzz tests (phase 12j, D-2074..D-2081).
+"""Fuzz testing runner, shrinking, corpus replay, and compiler frontend fuzz tests.
 
     uv run python -m unittest tests.charmc.test_fuzz   (CHARMC=path overrides the binary)
 """

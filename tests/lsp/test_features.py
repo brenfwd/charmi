@@ -258,7 +258,7 @@ class FeatureTest(unittest.TestCase):
         self.assertIn((26, "parameter", {"declaration", "readonly"}), toks["a"])
 
     def test_coalesce_hover_and_semantic_token(self):
-        # Phase 2.2 (decisions D-111), end to end over JSON-RPC.
+        # , end to end over JSON-RPC.
         text = PROGRAM.replace("    let s = p.sum()\n", "    let s = Some(p.sum()) ?? LIMIT\n")
         try:
             self.c.change(self.uri, self.version_bump(), [{"text": text}])
@@ -282,7 +282,7 @@ class FeatureTest(unittest.TestCase):
             self.restore()
 
     def test_pub_mut_field_hover(self):
-        # Phase 11j (decisions D-1690): hover on a `pub mut` field and the struct summary show `pub mut`.
+        # hover on a `pub mut` field and the struct summary show `pub mut`.
         text = PROGRAM.replace("    id: i32,\n\n    pub fn new", "    pub mut id: i32,\n\n    pub fn new")
         try:
             version = self.version_bump()
@@ -298,7 +298,7 @@ class FeatureTest(unittest.TestCase):
             self.restore()
 
     def test_pipeline_hover_definition_and_semantic_tokens(self):
-        # Phase 2.3 (decisions D-133), end to end over JSON-RPC.
+        # , end to end over JSON-RPC.
         text = PROGRAM.replace("    let s = p.sum()\n", "    let s = p |> _.sum() |> add(_, _)\n")
         try:
             version = self.version_bump()
@@ -381,8 +381,8 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(sorted(items), ["id", "redeem"])
             text = PROGRAM.replace("    t.redeem() +% s\n", "    Ticket.\n    t.redeem() +% s\n")
             items = self.completion_at(text, "Ticket.\n", 7)
-            # The associated fns, then the reflection members (phase 4c, D-154;
-            # `send` / `sync` phase 6d, D-350).
+            # The associated fns, then the reflection members (`send` / `sync` phase 6d)
+            # .
             self.assertEqual(sorted(items), sorted(["new", "redeem", "linear", "view", "size", "align", "name",
                                                     "kind_of", "fields", "variants", "decls", "has", "copyable",
                                                     "send", "sync"]))
@@ -500,7 +500,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("created here", rel[0]["message"])
 
     def test_generic_precheck_and_instance_notes(self):
-        # Phase 4b (decisions D-148..D-150): L0006, T0304 and the instance
+        # L0006, T0304 and the instance
         # notes are published as `charmc check` reports them.
         text = "pub fn keep(comptime T: type, a: T, b: T) T { a }\npub fn main() i32 { 0 }\n"
         diags = self.c.open(uri_for("generic.charmi"), text)
@@ -753,7 +753,7 @@ class CompilerFailureTest(unittest.TestCase):
             self.assertIn("fault injected", diags[0]["message"])
             log = c.wait_notification("window/logMessage",
                                       lambda p: p["type"] == 1 and "compiler failure" in p["message"])
-            # charmc has no Python traceback: the log carries the I0001 text (D-1470).
+            # charmc has no Python traceback: the log carries the I0001 text.
             self.assertIn("internal compiler error in stage `sema`", log["message"])
             self.assertIn("fault injected", log["message"])
             line, ch = find(PROGRAM, "add(p.x")
@@ -856,7 +856,7 @@ class ReflectionFeatureTest(unittest.TestCase):
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
     def test_c0005_with_instance_note_as_related_information(self):
-        # The untaken branch's unknown name is N0001 (phase 4i, D-208).
+        # The untaken branch's unknown name is N0001.
         self.assertEqual(sorted(d["code"] for d in self.diags), ["C0005", "N0001"])
         n0001 = [d for d in self.diags if d["code"] == "N0001"][0]
         mline, mch = find(REFLECT, "missing_name")
@@ -895,7 +895,7 @@ class ReflectionFeatureTest(unittest.TestCase):
     def test_unrolled_binding_hovers(self):
         # A local of an unrolled body: its type in each iteration, at the
         # declaration and at a use; the loop pattern's name: its element
-        # type and the iterations (decisions D-161).
+        # type and the iterations.
         for needle, delta in (("v: f.ty", 0), ("v as usize", 0)):
             h = self.hover(needle, delta)
             self.assertIn("let v: u8 / u16 / u32", h)
@@ -905,7 +905,7 @@ class ReflectionFeatureTest(unittest.TestCase):
         self.assertIn("`f = a`, `f = b`, `f = c`", h)
 
     def test_untaken_branch(self):
-        # Phase 4i (decisions D-208): sema resolves the names of an untaken
+        # Sema resolves the names of an untaken
         # branch (`HProgram.untaken_uses`), so definition, references,
         # highlight and rename include them; hover says it is not
         # type-checked; an unknown name has no hover (and is N0001).
@@ -986,7 +986,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             self.assertEqual(len([x for x in sized if x == "size"]), 1)
             self.assertIn("align", sized)
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
-            # An integer type also has phase 5a's members (D-214), not `child`.
+            # An integer type also has phase 5a's members, not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
                                     "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "send", "sync",
                                     "niche", "try_from"])
@@ -994,7 +994,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             self.c.change(self.uri, 3, [{"text": REFLECT}])
 
     def test_completion_of_type_kind_variants(self):
-        # `T.kind_of == .` and `TypeKind.` list the kinds (D-3017).
+        # `T.kind_of == .` and `TypeKind.` list the kinds.
         text = REFLECT.replace("    let s = Point.size\n", "    let s = Point.size\n    let a = Point.kind_of == .\n"
                                                            "    let b = Point.kind_of != TypeKind.\n")
         try:
@@ -1100,7 +1100,7 @@ class EmbedFeatureTest(unittest.TestCase):
         items = [i for i in r["items"] if i["label"] == "embed_file"]
         self.assertEqual(len(items), 1)
         self.assertIn("&[N]u8", items[0]["detail"])
-        # Phase 5e (decisions D-249): `@type_of` is completed too.
+        # `@type_of` is completed too.
         tys = [i for i in r["items"] if i["label"] == "type_of"]
         self.assertEqual(len(tys), 1)
         self.assertIn("@type_of(e) type", tys[0]["detail"])
@@ -1235,7 +1235,7 @@ class QuoteFeatureTest(unittest.TestCase):
 
 
 class IsTestFeatureTest(unittest.TestCase):
-    """Phase 11d (D-1630) over JSON-RPC: a name bound by `if e is PAT` has a hover and a definition inside the
+    """Over JSON-RPC: a name bound by `if e is PAT` has a hover and a definition inside the
     branch, the contextual `is` is a `keyword` semantic token, and `fn is()` stays an ordinary function."""
 
     PROGRAM = """\
@@ -1339,7 +1339,7 @@ fn pick(m: Msg) i32 {
 
 
 # ---------------------------------------------------------------------------
-# Interfaces (phase 4g, spec 3.5; decisions D-191..D-198): hovers on an
+# Interfaces (spec 3.5): hovers on an
 # interface, a constrained parameter and a member called in a constrained
 # body; definition from `w.write`, `W.BUFFERED`, `Writer.write_all` and an
 # embedded `Reader`; completion after `w.` / `W.` / `Writer.`; document
@@ -2244,8 +2244,8 @@ class LinearDynDiagnosticsTest(unittest.TestCase):
             self.assertEqual(c.shutdown_and_exit(), 0)
 
 
-# Phase 5e (decisions D-249, D-252, D-293): hover on `@type_of(e)` and a
-# `fmt(..)` call (variadic since phase 5.1c); fmt's C0005 is published at the call with the
+# Hover on `@type_of(e)` and a
+# `fmt(..)` call (variadic since.1c); fmt's C0005 is published at the call with the
 # expansion label as related information.
 STR_PROGRAM = """\
 import std.str.fmt
@@ -2919,7 +2919,7 @@ class FiberFeatureTest(unittest.TestCase):
         self.assertIn("queued fibers", h)
         h = self.hover("Scheduler.init(", 11)
         self.assertIn("InitError!", h)
-        # fiber-select (D-2950): the signature and the doc's wake-up order
+        # fiber-select: the signature and the doc's wake-up order
         h = self.hover("fiber.select(", 7)
         self.assertIn("fn std.fiber.select(", h)
         self.assertIn("std.fiber.Selected(u32)", h)

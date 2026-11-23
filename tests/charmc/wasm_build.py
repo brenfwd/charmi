@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The `charmc-build` stage: HEAD's charmc from the wasm route (decisions D-1952, D-1951).
+"""The `charmc-build` stage: HEAD's charmc from the wasm route.
 
     uv run python tests/charmc/wasm_build.py      # prints `wasm: HEAD charmc PATH` last
 
@@ -45,7 +45,7 @@ def scope() -> list[str]:
 
 
 def link_bin(charmc: str) -> None:
-    """build/bin/charmi and build/bin/charmc: stable links to HEAD's binary for PATH (D-2018), as the chain makes."""
+    """build/bin/charmi and build/bin/charmc: stable links to HEAD's binary for PATH, as the chain makes."""
     d = os.path.join(ROOT, "build", "bin")
     os.makedirs(d, exist_ok=True)
     for name in ("charmi", "charmc"):

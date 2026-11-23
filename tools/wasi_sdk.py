@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Installs the WASI SDK that `charmc build --target wasm32-wasi` links with
-(decisions D-1943; docs/checklists/wasm.md item 1).
+(docs/checklists/wasm.md item 1).
 
     python3 tools/wasi_sdk.py [--cache DIR] [--archive FILE]
 

@@ -28,7 +28,7 @@ def write(path: str, text: str) -> None:
 
 
 class RunDirectiveTests(unittest.TestCase):
-    """Phase 5f (decisions D-263): `// run-args:`, `// run-stdin:`,
+    """`// run-args:`, `// run-stdin:`,
     `// run-env:` and `// expect-stderr:`."""
 
     def test_all_four(self):
@@ -195,7 +195,7 @@ class ParseDirectiveTests(unittest.TestCase):
 
 
 class StdAnchorTests(unittest.TestCase):
-    """D-1482: `CODE at fn NAME in <std>/FILE` anchors a std expectation to a function, not a line."""
+    """`CODE at fn NAME in <std>/FILE` anchors a std expectation to a function, not a line."""
 
     SRC = textwrap.dedent(
         """\
@@ -472,7 +472,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(rt.load_case(cases[1]).problems, [])
 
     def test_discover_package_tests(self):
-        # A directory with charmi.toml is one package test (D-108); nothing
+        # A directory with charmi.toml is one package test; nothing
         # below it is a test.  A directory with only a main.charmi is not.
         with tempfile.TemporaryDirectory() as tmp:
             write(os.path.join(tmp, "run", "a.charmi"), "// expect-exit: 0\n")
@@ -625,7 +625,7 @@ class FakeCompilerTests(unittest.TestCase):
         return rt.TestCase(kind, path, self.dir)
 
     def test_reject_std_anchor(self):
-        """D-1482: an error in a std function matches `at fn NAME` wherever the function's line is."""
+        """An error in a std function matches `at fn NAME` wherever the function's line is."""
         lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
         n = next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
         c = self.case("reject", "std.charmi", "// expect-error: C0005 at fn Box.new in <std>/mem.charmi\n"
@@ -711,7 +711,7 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertEqual(r.status, rt.TEST_BUG)
 
     def multi_case(self, kind: str, name: str, files: dict[str, str]) -> rt.TestCase:
-        """A package test (D-108): ``files`` relative to the package
+        """A package test: ``files`` relative to the package
         directory, the entry module ``src/main.charmi`` (``main.charmi``
         stands for it), plus a ``charmi.toml``."""
         root = os.path.join(self.dir, kind, name)
@@ -864,7 +864,7 @@ class FakeCompilerTests(unittest.TestCase):
 
 
 class ExpectCompilerTests(unittest.TestCase):
-    """`// expect-compiler: charmc` (phase 8za, D-1366)."""
+    """`// expect-compiler: charmc`."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -956,7 +956,7 @@ class CorpusLintTests(unittest.TestCase):
 
 
 class ExpectMessageTests(unittest.TestCase):
-    """Phase 11a (D-1601): `// expect-message: CODE at line N [in FILE]: TEXT`."""
+    """`// expect-message: CODE at line N [in FILE]: TEXT`."""
 
     HUMAN = (
         "warning[T0905]: the `E!u32` result is never used\n"

@@ -1,4 +1,4 @@
-"""Toolchain pinning (phase 12n, D-2098) from the outside: ``toolchain = "HEX"`` in ``[workspace]`` or
+"""Toolchain pinning from the outside: ``toolchain = "HEX"`` in ``[workspace]`` or
 ``[package]``, the warning (an error with ``--locked-toolchain`` / ``CHARMI_LOCKED_TOOLCHAIN=1``), K0001 for a
 malformed value, ``charmi toolchain show`` and ``pin``.
 

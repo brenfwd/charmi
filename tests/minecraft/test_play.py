@@ -323,7 +323,7 @@ class RulesTest(unittest.TestCase):
         # --keepalive-ms.  The joining "Sleepy" client must answer its
         # keep-alives while it reads its chunks, so the interval is long
         # enough (2 s, a 6 s limit) that a starved client under CI load (35-60
-        # on 16 cores) still answers in time (D-460); the test asserts on
+        # on 16 cores) still answers in time; the test asserts on
         # the kick reason, not on how long it took, and the 60 s read bound
         # only stops a hung test.
         with _build.Server("--keepalive-ms", "2000") as s:
@@ -382,7 +382,7 @@ class BackpressureTest(unittest.TestCase):
     def test_a_player_who_stops_reading(self):
         # Compression off: a compressed chunk is about 300 bytes, so the
         # kernel's socket buffers (megabytes on loopback) would take minutes
-        # to fill before a write stalls (decisions D-415).
+        # to fill before a write stalls.
         with _build.Server("--compression-threshold", "-1") as s:
             fast = join(s.port, "Fast")
             slow = Player(s.port, "Slow", view=8)

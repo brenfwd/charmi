@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The index from a compiler build hash to the commit it was built from (WK8, D-2754).
+"""The index from a compiler build hash to the commit it was built from (WK8).
 
     tools/toolchain_index.py record CHARMC [--commit SHA]   append `HASH COMMIT` (HEAD's commit by default)
     tools/toolchain_index.py find HASH                      the commit of a build hash (8 hex digits or more)
 
 `charmi toolchain show` prints a build's hash, `toolchain = "HASH"` pins it, and a pin that differs from the running
 compiler is a warning that names only the hash.  The wasm route builds a tree to the same bytes every time (the chain
-audit, D-1951), so the hash is a function of the commit: `tests/charmc/wasm_build.py` records each HEAD build it makes
+audit), so the hash is a function of the commit: `tests/charmc/wasm_build.py` records each HEAD build it makes
 in `toolchains.txt` next to the cached builds (shared by every checkout on the host), and `find` answers from it.  A
 hash that is not in the index is built by checking out a commit and running `tests/charmc/wasm_build.py`, which records it.
 A line is `HASH` (64 hex digits, the sha256 of the executable, as `compiler_id` computes it), a space, the commit, and

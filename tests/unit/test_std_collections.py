@@ -1,4 +1,4 @@
-"""Phase 5d: std.collections (decisions D-241..D-245): the `"iter"` and
+"""Std.collections: the `"iter"` and
 `"drain"` `for` kinds through sema, lowering and `--dump-cir`, `T.copyable`,
 sorting 100,000 seeded elements against Python's `sorted` (stability with
 keyed pairs), `std.hash.fxhash` and `hash_key` against a Python reference
@@ -29,7 +29,7 @@ def fx_add(h: int, w: int) -> int:
 
 
 def fxhash(data: bytes) -> int:
-    """rustc-hash 1.x's 64-bit FxHasher over ``data`` (decisions D-242)."""
+    """rustc-hash 1.x's 64-bit FxHasher over ``data``."""
     h = 0
     i = 0
     while len(data) - i >= 8:

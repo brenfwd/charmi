@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command Phase A -> Wasm seed step (`./x seed-step`, D-1953, D-2486).
+"""One-command Phase A -> Wasm seed step (`./x seed-step`).
 
 Automates the bootstrap seed refresh workflow on top of a clean Phase A commit:
 1. Verifies the working tree is clean and `charmc/` + `std/` pass the outgoing seed's `$STAGE1 check`.

@@ -1,6 +1,6 @@
-"""Item-5 refactor (phase 11aa, D-1866): an `errdefer x.deinit()` whose call is also written as a
+"""Item-5 refactor: an `errdefer x.deinit()` whose call is also written as a
 statement at the exits after it becomes one `defer`, and those statements go.  Not offered with no
-such statement (the `defer` would change what runs on success), nor where the checker (D-1862)
+such statement (the `defer` would change what runs on success), nor where the checker
 rejects the result."""
 
 from __future__ import annotations

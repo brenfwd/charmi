@@ -1,4 +1,4 @@
-"""The language server and phase 11s's composite map keys (D-2201): hover on a `Map(K, V)` / `Set(K)` type
+"""The language server and phase 11s's composite map keys: hover on a `Map(K, V)` / `Set(K)` type
 expression names the key kind (how the key is hashed and compared)."""
 
 from __future__ import annotations

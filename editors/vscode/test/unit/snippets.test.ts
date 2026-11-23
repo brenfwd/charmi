@@ -51,7 +51,7 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   },
   Struct: { wrap: (s) => s + MAIN, full: true },
   Enum: { wrap: (s) => s + MAIN, full: false },
-  // Phase 4g: an interface with a default method, satisfied by a struct.
+  // An interface with a default method, satisfied by a struct.
   Interface: {
     wrap: (s) =>
       `${s}\n\nconst Buf = struct {\n    n: usize,\n    pub fn write(self: &mut Buf, bytes: []u8) usize { bytes.len }\n}\n` +
@@ -70,19 +70,19 @@ const CASES: Record<string, { wrap: (s: string) => string; full: boolean }> = {
   Match: { wrap: (s) => `fn f(value: i32, expr: i32) i32 {\n${s}\n}\n${MAIN}`, full: false },
   "Unsafe block": { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: true },
   "Comptime block": { wrap: (s) => `fn f() i32 {\n${s}\n}\n${MAIN}`, full: true },
-  // Phase 4c: a generic's guard (the default condition `T.linear` is false
+  // A generic's guard (the default condition `T.linear` is false
   // for `u8`, so the `@compile_error` is not evaluated) and an unrolled loop.
   "Comptime if": { wrap: (s) => `fn f(comptime T: type) void {\n${s}\n}\n\npub fn main() i32 {\n    f(u8)\n    0\n}\n`, full: true },
   "Comptime for": {
     wrap: (s) => `const P = struct { x: u8 }\nfn f(comptime T: type) void {\n${s}\n}\n\npub fn main() i32 {\n    f(P)\n    0\n}\n`,
     full: true,
   },
-  // Phase 4e: a macro function (comptime-only), called from a constant.
+  // A macro function (comptime-only), called from a constant.
   Quote: { wrap: (s) => `${s}\n\nconst N: usize = twice(quote { x }).len()\n${MAIN}`, full: true },
   Defer: { wrap: (s) => `fn f() void {\n${s}\n}\n${MAIN}`, full: false },
-  // Phase 5a: test blocks are checked by `charmc check` (decisions D-211).
+  // Test blocks are checked by `charmc check`.
   Test: { wrap: (s) => s + MAIN, full: true },
-  // Phase 5e: std.str's `fmt`, measured (a lazy `Formatted` value).
+  // Std.str's `fmt`, measured (a lazy `Formatted` value).
   Fmt: {
     wrap: (s) =>
       `import std.str.fmt\n\nfn f(name: []u8, x: f64) usize {\n    ${s}.len()\n}\n${MAIN}`,

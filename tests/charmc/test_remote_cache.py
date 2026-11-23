@@ -1,5 +1,5 @@
-"""charmc's remote build cache (spec 8.7 "Remote cache", phase 12l,
-D-2090..D-2093) from the outside, with no network: a ``file://`` directory
+"""charmc's remote build cache (spec 8.7 "Remote cache")
+ from the outside, with no network: a ``file://`` directory
 in a temporary directory, or a stdlib HTTP server on 127.0.0.1 started and
 stopped by the test.
 
@@ -479,7 +479,7 @@ class FileRemote(RemoteCase):
 
     @staticmethod
     def writer_identity() -> str:
-        """The identity charmc puts in the names of its journals and tmp files (D-3102)."""
+        """The identity charmc puts in the names of its journals and tmp files."""
         with open("/proc/sys/kernel/hostname") as f:
             host = f.read().split("\n")[0][:64]
         ident = "".join(c if c.isascii() and (c.isalnum() or c in ".-") else "_" for c in host) or "host"
@@ -902,7 +902,7 @@ class HttpRemote(RemoteCase):
         self.assertTrue(any("/obj/" in k for k in blobs) and any("/build/" in k for k in blobs), sorted(blobs))
 
     def test_objects_upload_while_it_links(self) -> None:
-        # D-2440: the `obj` (and `check`) entries are sent while the link
+        # The `obj` (and `check`) entries are sent while the link
         # runs.  The linker wrapper calls `/_link_hook` (blocked until an
         # `/obj/` PUT arrives) and the server holds `/obj/` PUT until
         # `/_link_hook` has arrived: neither can finish unless they run at

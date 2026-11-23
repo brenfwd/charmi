@@ -1,4 +1,4 @@
-"""`bench` blocks and `charmi bench` (phase 12i unit 2, D-2069..D-2071), from the outside.
+"""`bench` blocks and `charmi bench` (phase 12i unit 2), from the outside.
 
 Nothing here depends on how fast anything runs: the report's shape, the records and the
 diagnostics are checked, never a time (benchrun.charmi's own tests check the statistics on
@@ -166,9 +166,9 @@ class TestBench(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[S0102]: bench `none` has no `measure { .. }` block\n", r.stderr)
         self.assertIn("nothing here is measured", r.stderr)
-        self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once (decisions D-2069)", r.stderr)
+        self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once", r.stderr)
         self.assertIn("error[S0102]: a bench has one `measure { .. }` block\n", r.stderr)
-        self.assertIn("= help: split it into two `bench` blocks, one per thing to time (decisions D-2069)", r.stderr)
+        self.assertIn("= help: split it into two `bench` blocks, one per thing to time", r.stderr)
         with open(f, "w", encoding="utf-8") as h:
             h.write('pub fn main() void {\n    bench "x" {}\n}\n')
         r = self.run_cmd("check", "m.charmi", cwd=d)
@@ -254,7 +254,7 @@ class TestBench(unittest.TestCase):
         self.assertIn("no tests found\ntest result: ok. 0 passed; 0 failed; 0 filtered out\n", r.stdout)
 
     def test_test_with_only_benches_names_charmi_bench(self) -> None:
-        # BN1 (D-2701): sema leaves the benches out of `charmi test`, but counts them; the second run is a
+        # BN1: sema leaves the benches out of `charmi test`, but counts them; the second run is a
         # build cache hit, which must still know them.
         d = self.package_without_blocks("onlybench")
         with open(os.path.join(d, "src", "main.charmi"), "w", encoding="utf-8") as f:

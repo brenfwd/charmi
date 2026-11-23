@@ -1,4 +1,4 @@
-"""The static build of the server (phase 7e, decisions D-459): with
+"""The static build of the server: with
 `CHARMI_MC_STATIC=1` (ci.sh's `static` stage) the server and the bots are
 `--static` executables -- no program interpreter, std.crypto's OpenSSL inside
 -- and the other tests of this directory run against them (online-mode RSA key

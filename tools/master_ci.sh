@@ -1,5 +1,5 @@
 #!/bin/sh
-# tools/master_ci.sh -- the full tier on each new origin/<trunk> (decisions D-1479, D-1480).
+# tools/master_ci.sh -- the full tier on each new origin/<trunk>.
 #
 # Lanes land on a smoke gate (`gate.sh smoke`) or, for the test machinery and charmc's target, link and backend
 # files, a full one (`gate.sh full`: `./ci.sh --affected` beside `./ci.sh --bootstrap --affected`).  This script is
@@ -43,7 +43,7 @@
 #     interp-audit.day the UTC day of the last interpreter audit
 #
 # The interpreter audit, once a day (the first run of each UTC day): day-to-day builds run the wasm seed with
-# `wasmtime` when it is installed (D-2482); this run also takes stage 0 through the zero-dependency C interpreter
+# `wasmtime` when it is installed; this run also takes stage 0 through the zero-dependency C interpreter
 # (bootstrap/wasm.c) and fails as `interp-audit` when that does not work.  It is not bisected.  (The Python-rooted
 # audit chain it replaced was retired with the chain itself: the wasm seed is the only seed, docs/bootstrap.md.)
 #
@@ -206,7 +206,7 @@ interp_audit() {
     echo "$day" > "$O/interp-audit.day"
 }
 
-# publish_vsix SHA: package the VS Code extension with the tree's bundled wasm server (D-2464).
+# publish_vsix SHA: package the VS Code extension with the tree's bundled wasm server.
 publish_vsix() {
     command -v bun >/dev/null 2>&1 || return 0
     # shellcheck disable=SC2086

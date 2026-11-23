@@ -377,7 +377,7 @@ export interface MockState {
   codeLensProviders?: any[];
   /** optional extensions map (`extensions.getExtension`) */
   extensions?: Record<string, unknown>;
-  /** the language status item (createLanguageStatusItem) and the information messages shown (D-2110) */
+  /** the language status item (createLanguageStatusItem) and the information messages shown */
   status?: { text: string; detail: string; severity: number };
   infos?: string[];
   /** text sent to terminals created with `window.createTerminal` (phase 5a's test lenses) */

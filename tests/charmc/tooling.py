@@ -1,9 +1,9 @@
-"""charmc's tools against their goldens (phase 8, the tooling port;
-decisions D-1400..): ``charmc audit`` on tests/audit/* (the goldens
-tests/unit/test_audit.py checks charmi0 against, D-1400); ``charmc fmt``
-through tests/charmc/test_fmt_charmc.py (D-1417); ``charmc bindgen`` on tests/bindgen/*.h and
+"""charmc's tools against their goldens (the tooling port)
+``charmc audit`` on tests/audit/* (the goldens
+tests/unit/test_audit.py checks charmi0 against); ``charmc fmt``
+through tests/charmc/test_fmt_charmc.py; ``charmc bindgen`` on tests/bindgen/*.h and
 tests/charmc/goldens/bindgen/*.h, then tests/charmc/test_bindgen_charmc.py
-(D-1430..D-1435).  Each tool that
+Each tool that
 is ported adds its golden suite here, so the tooling runs on charmc alone.
 
     uv run python tests/charmc/tooling.py [--compiler charmc|CMD] [--suite audit|bindgen]...
@@ -102,7 +102,7 @@ def audit_suite(cmd: list[str]) -> list[str]:
 def fmt_suite(cmd: list[str]) -> list[str]:
     """``charmc fmt``: tests/charmc/test_fmt_charmc.py (goldens, the recorded
     unit-test cases, the command line, the performance budget) against
-    ``cmd``'s binary (D-1417)."""
+    ``cmd``'s binary."""
     import subprocess
     env = dict(os.environ)
     env["CHARMC"] = cmd[0]

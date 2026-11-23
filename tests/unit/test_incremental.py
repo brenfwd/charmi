@@ -1,5 +1,5 @@
-"""Unit tests for phase 7c: the build cache (charmi0/buildcache.py, inputs.py;
-decisions D-440..; spec 8.7).
+"""Unit tests for: the build cache (charmi0/buildcache.py, inputs.py;
+; spec 8.7).
 
 The property tested everywhere: the cache never changes what a compile does.
 For each change to a program, its files or its flags, the compile with a warm
@@ -453,7 +453,7 @@ class InvalidationTests(unittest.TestCase):
         a = lab.build()
         self.assertEqual(hits(a), (1, 0))
         # The entry given as a path: a compile without messages is the same compile whatever the directory it ran in
-        # and however the entry was spelled (the key holds the absolute entry; 12e, D-2034); one with messages keeps
+        # and however the entry was spelled (the key holds the absolute entry); one with messages keeps
         # the spelling in its key (`buildstore.spelled_key`), its messages name files as the command line did.
         e1, _ = lab.same(self, entry=["src/main.charmi"], cwd=lab.pkg)
         e2 = lab.build(entry=[lab.path("pkg/src/main.charmi")], cwd=lab.root)
@@ -466,7 +466,7 @@ have_cc = unittest.skipUnless(shutil.which("cc") is not None, "needs a C compile
 
 
 class AnnotationCacheTests(unittest.TestCase):
-    """D-3016: the `@annotation` mark of a type belongs to its defining module's cached items."""
+    """The `@annotation` mark of a type belongs to its defining module's cached items."""
 
     TAG = "@annotation\npub const tag = struct { pub name: ?[]u8 }\n"
     USE = textwrap.dedent("""\
@@ -868,7 +868,7 @@ class StoreTests(unittest.TestCase):
                     out.append(os.path.join(dirpath, n))
         return sorted(out)
 
-    @unittest.expectedFailure  # charmi0's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests (12a, D-2000)
+    @unittest.expectedFailure  # charmi0's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
     def test_corrupt_truncated_and_other_format_entries_are_misses(self) -> None:
         lab = Lab(self)
         want = lab.build()
@@ -1024,7 +1024,7 @@ class FuzzTests(unittest.TestCase):
 
     def test_checkers_from_check_equal_off_after_every_step(self) -> None:
         # The same with the `build` namespace off: every warm compile runs the front end, and the CIR checkers'
-        # results of the functions an edit left alone come from `check` (D-446).
+        # results of the functions an edit left alone come from `check`.
         from tests import incremental_fuzz
         lab = Lab(self, None)
         hits = [0]
@@ -1053,7 +1053,7 @@ CHECK_CORPUS = [
 
 
 class CheckCacheTests(unittest.TestCase):
-    """The `check` namespace (checkcache.py, D-446): per-function results of the three CIR checkers, keyed by
+    """The `check` namespace (checkcache.py): per-function results of the three CIR checkers, keyed by
     a fingerprint of everything each one reads."""
 
 
@@ -1072,7 +1072,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n"})
         warm, _ = lab.same(self)
         h, m = self.checked(warm)
-        # `twice` (the two cached checkers: borrow_fn is not cached, D-1720); its caller `main` keeps its key (a
+        # `twice` (the two cached checkers: borrow_fn is not cached); its caller `main` keeps its key (a
         # callee's body is not part of it), and so do the others.
         self.assertEqual(m, 2)
         self.assertGreaterEqual(h, 3)
@@ -1122,7 +1122,7 @@ class CheckCacheBuildTests(unittest.TestCase):
 
     @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (D-2010 "Part C2", docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
-        # Instance notes (D-150), pre-check L0006 (D-148), `comptime for` iterations (D-161): the second compile
+        # Instance notes, pre-check L0006, `comptime for` iterations: the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
         lab = Lab(self, None)
         for rel in ("tests/reject/l0006_precheck.charmi", "tests/reject/bp_errdefer_copies.charmi"):
@@ -1255,7 +1255,7 @@ class SpeedTests(unittest.TestCase):
     @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
     def test_warm_one_module_costs_less_than_cold(self) -> None:
         # -O2 of a std-heavy program: a comment in one module leaves the IR as it was, so LLVM's
-        # work comes from the `obj` namespace (D-445).
+        # work comes from the `obj` namespace.
         lab = Lab(self, None)
         self.package(lab)
         env = self.env(lab)
@@ -1281,7 +1281,7 @@ class SpeedTests(unittest.TestCase):
     @unittest.skip("timing-based and charmc has no phase-times counters (docs/backlog.md, M4 port)")
     def test_changed_body_at_o0_reuses_the_checkers(self) -> None:
         # -O0 of the same program, one function body changed: every other function's checker results come
-        # from the `check` namespace (D-446; measured 0.61 of a cold build).
+        # from the `check` namespace (measured 0.61 of a cold build).
         lab = Lab(self, None)
         self.package(lab)
         env = self.env(lab)
@@ -1302,7 +1302,7 @@ class SpeedTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only (D-2880)")
 class ShardTests(unittest.TestCase):
-    """`-O0` code generation in shards, one `obj` entry per module (D-2880);
+    """`-O0` code generation in shards, one `obj` entry per module;
     ``CHARMI_CODEGEN_SHARDS=1`` shards this small package too."""
 
     SHARDS = {"CHARMI_CODEGEN_SHARDS": "1"}

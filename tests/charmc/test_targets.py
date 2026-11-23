@@ -1,4 +1,4 @@
-"""Cross targets from the outside (phase 12j-c, D-2271, D-2272): the short aliases name the same build as the
+"""Cross targets from the outside (phase 12j-c): the short aliases name the same build as the
 full triple, and a cross build links with `zig cc` and runs under `qemu-<arch>` with no setup.
 
     uv run python -m unittest tests.charmc.test_targets   (CHARMC=path overrides the binary)
@@ -106,7 +106,7 @@ class AliasTests(unittest.TestCase):
 
 @unittest.skipUnless(_available(), "no charmc binary")
 class DiagnosticTests(unittest.TestCase):
-    """Item 12 of docs/checklists/phase12j-fuzz-cross.md (D-2430): exact texts."""
+    """Item 12 of docs/checklists/phase12j-fuzz-cross.md: exact texts."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="charmc-targets-diag-")

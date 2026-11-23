@@ -1,5 +1,5 @@
-"""Phase 5a: `test` blocks, std.testing and `charmc test` (spec 7.5, 8.4;
-decisions D-210..D-217).
+"""`test` blocks, std.testing and `charmc test` (spec 7.5, 8.4)
+.
 
 * sema: the function made for a test (display, link and set names), the
   order of ``HProgram.tests``, the generated runner, tests ignored by
@@ -234,7 +234,7 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"==> {b} <==\ntest b: \"b\" ... FAILED", proc.stdout)
 
     def test_std_file_by_path(self):
-        """A std file given by path keeps its owner markers (D-233, D-246)."""
+        """A std file given by path keeps its owner markers."""
         proc = run_cli(["test", os.path.join(ROOT, "std", "collections.charmi")])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("test result: ok.", proc.stdout)
@@ -294,7 +294,7 @@ class CliTests(unittest.TestCase):
     def test_build_without_main(self):
         """Review 5a #4: `build` / `run` of a module without `main` is T0501
         (at the first test, naming `charmc test`), not a linker error;
-        `check` and `test` accept it (D-219)."""
+        `check` and `test` accept it."""
         path = self.write("only.charmi", 'import std.testing\n\ntest "t" { testing.expect(true)? }\n')
         for argv in (["build", path, "-o", os.path.join(self.tmp, "only"), "--error-format=short"],
                      ["run", path, "--error-format=short"]):
@@ -311,7 +311,7 @@ class CliTests(unittest.TestCase):
 
     def test_a_library_main_in_a_package_is_not_checked(self):
         """`charmc test FILE` of a package module that is not its entry: its `main`
-        is a plain function, not the program's (D-107); a file in no package keeps T0501."""
+        is a plain function, not the program's; a file in no package keeps T0501."""
         self.write("pkg/charmi.toml", '[package]\nname = "pkg"\n')
         self.write("pkg/src/main.charmi", "pub fn main() void {}\n")
         tool = self.write("pkg/src/tool.charmi",
@@ -326,7 +326,7 @@ class CliTests(unittest.TestCase):
 
     def test_timeout(self):
         """Review 5a #3: a test still running after `--timeout SECS` is
-        killed and FAILED, and the next test still runs (D-216)."""
+        killed and FAILED, and the next test still runs."""
         path = self.write("hang.charmi", """\
             import std.testing
             test "spins" {

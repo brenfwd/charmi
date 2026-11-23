@@ -1,4 +1,4 @@
-"""tools/ergo_counts.py (phase 11a, D-1601): the row table is well formed and each
+"""tools/ergo_counts.py: the row table is well formed and each
 pattern counts what its name says on sample lines."""
 
 from __future__ import annotations

@@ -1,5 +1,5 @@
 #!/bin/sh
-# ci.sh's `llvm` stage (phase 8a item 9, decisions D-479): std.llvm against
+# ci.sh's `llvm` stage: std.llvm against
 # the pinned LLVM 22.1 that tools/llvm_config.py finds.
 #
 #   tools/ci_llvm.sh            the full tier: --check, then (CHARMI_LLVM_STAGE=1)
@@ -14,7 +14,7 @@
 # `--charmc-full` sets) it fails instead.
 set -eu
 cd "$(dirname "$0")/.." || exit 2
-# charmc is the compiler (D-1374): ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
+# charmc is the compiler: ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
 cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import compiler; print(compiler.charmc_binary())')}
 mode=${1:-}
 check=$(uv run python tools/llvm_config.py --check) || { echo "$check"; exit 1; }

@@ -1,4 +1,4 @@
-"""The `charmi` command (phase 12c, D-2018 / D-2019) from the outside: each test
+"""The `charmi` command (D-2018 / D-2019) from the outside: each test
 drives the binary in a fresh temporary directory with a private
 ``XDG_CACHE_HOME`` and ``HOME``, every call under a timeout.
 
@@ -12,7 +12,7 @@ drives the binary in a fresh temporary directory with a private
   byte around the entry, put back when the fetch fails), ``tree``, ``update``'s
   report, ``clean`` (part 2, D-2020 / D-2021);
 * profiles: ``--release``, ``--profile``, ``[profile.*]``, ``-O1`` / ``-O3``,
-  ``target/<profile>/`` and the cache shared by equal settings (12d, D-2027).
+  ``target/<profile>/`` and the cache shared by equal settings.
 
     uv run python -m unittest tests.charmc.test_charmi_cmd   (CHARMC=path overrides the binary)
 """
@@ -235,7 +235,7 @@ class HelpTests(CharmiTest):
 
 
 class StatusAndJsonTests(CharmiTest):
-    """Part 3 (D-2023): status lines, --json, per-command usage, the cache directory, the PATH link."""
+    """Part 3: status lines, --json, per-command usage, the cache directory, the PATH link."""
 
     def new_package(self, name: str = "hello") -> str:
         r = self.charmi("new", name, "--vcs", "none")
@@ -377,7 +377,7 @@ class EditionTests(CharmiTest):
 
 
 class PackageCommandTests(CharmiTest):
-    """add, remove, tree, update, clean (D-2020, D-2021)."""
+    """add, remove, tree, update, clean."""
 
     def tearDown(self) -> None:
         gitrepo.rmtree_force(self.tmp)  # the package cache is read-only

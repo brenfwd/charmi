@@ -1,4 +1,4 @@
-"""The language server and phase 5.3's vectors (decisions D-319, D-324),
+"""The language server and.3's vectors,
 end to end over JSON-RPC: a program using `Vector(4, f32)`, its methods,
 `T.lanes`, std.simd, std.arch and std.target publishes no diagnostics (the
 server checks for the build default: the host triple and the generic

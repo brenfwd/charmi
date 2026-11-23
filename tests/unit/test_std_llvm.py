@@ -1,5 +1,5 @@
-"""Phase 8a: std.llvm, the LLVM-C bindings and linear wrappers (decisions
-D-470 .. D-479; docs/checklists/phase8a-std-llvm.md).
+"""Std.llvm, the LLVM-C bindings and linear wrappers (docs/checklists/phase8a-std-llvm.md)
+.
 
 Always run (no LLVM needed):
 
@@ -15,7 +15,7 @@ pinned LLVM 22.1 that tools/llvm_config.py finds):
   std/llvm.charmi has bindgen's signature.
 
 (The llvmlite parity, qemu, LeakSanitizer and fallback-21 tests of 8a compared
-the self-hosted back end's LLVM with charmi0's; they went with charmi0, D-1477,
+the self-hosted back end's LLVM with charmi0's; they went with charmi0,,
 and the tests/llvm package's own `test` blocks, run by tools/ci_llvm.sh, cover
 the wrappers.)
 """
@@ -163,7 +163,7 @@ class StaticTests(unittest.TestCase):
 
     def test_link_without_llvm_words_names_llvm_config(self) -> None:
         # A std.llvm program linked without LLVM's libraries: F0202 (static builds check every symbol before the
-        # link) says how to link them (D-473; was ld's raw undefined references only,
+        # link) says how to link them (was ld's raw undefined references only,
         # tests/backlog/8a_llvm_link_hint).
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "p.charmi")

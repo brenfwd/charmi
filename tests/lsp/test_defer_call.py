@@ -1,4 +1,4 @@
-"""The language server and phase 11c's `defer <call>` (decisions D-1620), end to
+"""The language server and phase 11c's `defer <call>`, end to
 end over JSON-RPC: a program with call-form defers reports no error; hover on
 the `defer` keyword says that its call runs at every exit and names the linear
 values the call names (or that it names none); names inside the call have hover

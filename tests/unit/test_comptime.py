@@ -1,5 +1,5 @@
-"""The comptime interpreter (charmi0/comptime.py; phase 4a, decisions
-D-135..D-143): one test per HIR node class it evaluates, the guard that
+"""The comptime interpreter (charmi0/comptime.py)
+one test per HIR node class it evaluates, the guard that
 every `hir` class is evaluated or rejected with a diagnostic, the comptime
 allocator, memoization counts, determinism, performance bounds and a seeded
 random differential test against the compiled code."""

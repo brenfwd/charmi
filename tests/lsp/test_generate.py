@@ -1,4 +1,4 @@
-"""LSP navigation and hover attribution for generated modules (`[[build.generate]]`, phase 12h)."""
+"""LSP navigation and hover attribution for generated modules (`[[build.generate]]`)."""
 
 from __future__ import annotations
 

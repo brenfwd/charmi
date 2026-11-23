@@ -1,4 +1,4 @@
-"""The language server and field defaults (`name: T = value`, D-3265): the
+"""The language server and field defaults (`name: T = value`): the
 program checks clean, hover on a defaulted field shows its default, names in
 a default are references (go-to-definition reaches the constant), the
 struct's hover lists it, and completion after `.` offers the field."""

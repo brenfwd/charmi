@@ -1,4 +1,4 @@
-"""Hover and completion of feature names in ``build.feature("..")`` (phase 12f, D-2043)."""
+"""Hover and completion of feature names in ``build.feature("..")``."""
 
 from __future__ import annotations
 

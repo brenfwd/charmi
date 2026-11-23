@@ -1,4 +1,4 @@
-"""``charmc bindgen`` (decisions D-1430..D-1436): tests/unit/test_bindgen.py's
+"""``charmc bindgen``: tests/unit/test_bindgen.py's
 cases run against charmc alone, with no charmi0 in the loop, so they survive
 charmi0's removal.
 
@@ -10,7 +10,7 @@ charmi0's removal.
   option, error, scale and review cases, with the same assertions.
 
 The compiler is ``$CHARMC`` (a path), else the harness's build of charmc.
-charmc links libclang statically (D-3396); with ``CHARMI_SKIP_BINDGEN=1`` they are skipped.
+charmc links libclang statically; with ``CHARMI_SKIP_BINDGEN=1`` they are skipped.
 
     uv run python -m unittest tests.charmc.test_bindgen_charmc
 """
@@ -372,7 +372,7 @@ class RobustnessTests(Tmp):
         self.assertNotIn(self.tmp, text)
 
     def test_long_lines_take_the_formatters_layout(self):
-        """D-1434: constructs wider than 100 columns break as charmi0 fmt
+        """Constructs wider than 100 columns break as charmi0 fmt
         broke them (tests/charmc/goldens/bindgen/wide.h, golden made by
         charmi0 bindgen)."""
         h = os.path.join(CHARMC_GOLDENS, "wide.h")

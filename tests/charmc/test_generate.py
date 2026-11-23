@@ -1,4 +1,4 @@
-"""Build-time generators, ``[[build.generate]]`` (phase 12h unit 2, D-2266..D-2269): a Charmi function of
+"""Build-time generators, ``[[build.generate]]`` (phase 12h unit 2): a Charmi function of
 the package, run in the compiler's comptime sandbox, whose outputs become a module of the package.  The
 tests count work, never time: a generator that ran is ``gen_runs`` and one served from the build cache
 ``gen_hits`` in the ``CHARMI_PHASE_TIMES`` line of the command.  Errors are checked with their exact text.
@@ -291,7 +291,7 @@ class ErrorTests(GenerateTest):
         self.assertIn("`../tables.charmi` is not a valid output name: an output is one file name, not a path", err)
 
     def test_an_output_that_cannot_be_written_is_reported_once(self) -> None:
-        # fix19c C7 (D-2554): a write failure is a K0203 with the reason (it was a silent failure), once
+        # fix19c C7: a write failure is a K0203 with the reason (it was a silent failure), once
         # (a cache restore that fails is a miss, not a second report).
         pkg = self.app()
         self.run_ok(pkg)
@@ -303,7 +303,7 @@ class ErrorTests(GenerateTest):
         self.assertEqual(err.count("error["), 1, err)
 
     def test_scratch_of_a_dead_compile_is_removed(self) -> None:
-        # fix19c C7 (D-2554): `.w<pid><a|b>` of a process that is gone does not stay for good.
+        # fix19c C7: `.w<pid><a|b>` of a process that is gone does not stay for good.
         pkg = self.app()
         stale = os.path.join(pkg, "target", "gen", "tables", ".w999999999a")
         self.write("app/target/gen/tables/.w999999999a/out/x.charmi", "x")

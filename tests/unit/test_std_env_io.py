@@ -1,5 +1,5 @@
-"""Phase 5f: the `Env` capability, std.io, std.fs, std.process and std.time
-(decisions D-255..D-264).
+"""The `Env` capability, std.io, std.fs, std.process and std.time
+
 
 * RuntimeTests build one program and drive it as a binary (like D-132's
   start-up tests): each failure mode surfaces as an `IoError` of the stated
@@ -7,7 +7,7 @@
   (never a SIGPIPE death), and descriptors and children are not leaked.
 * LeakCheckTests: `--leak-check` and `[build] leak_check` (the flag wins).
 * TargetTests: F0204 for an x86-64 macOS / Windows `--target` with std.fs
-  (aarch64 macOS builds, phase 6h), and the 5f
+  (aarch64 macOS builds), and the 5f
   constants and `statx` offsets in the IR are the same for x86-64 and
   aarch64 Linux.
 * CodeTests: X0002 is registered, `Env` is a soft built-in name.
@@ -439,7 +439,7 @@ class TargetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_f0204_for_darwin(self):
-        # Phase 6h (D-383): `aarch64-apple-darwin` builds std.fs; x86-64
+        # `aarch64-apple-darwin` builds std.fs; x86-64
         # macOS and Windows stay F0204.
         obj = os.path.join(self.tmp.name, "x.o")
         r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
@@ -452,7 +452,7 @@ class TargetTests(unittest.TestCase):
     def test_same_constants_on_aarch64(self):
         # The open flags and the stat calls are the same in the IR for both
         # Linux targets; `struct stat`'s layout is each target's C headers'
-        # (sys.c_layout, D-458: glibc's st_mode at 24 on x86-64, 16 on aarch64).
+        # (sys.c_layout,: glibc's st_mode at 24 on x86-64, 16 on aarch64).
         found = []
         for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")

@@ -1,4 +1,4 @@
-"""Phase 11h (D-1670): the slice comparison `a == b` is not slower than `mem.eql` (CPU time of the compiled
+"""The slice comparison `a == b` is not slower than `mem.eql` (CPU time of the compiled
 program at -O2, best of three, so a loaded host does not fail it)."""
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Phase 8c: the support goldens (charmc/testdata/support) stay small."""
+"""The support goldens (charmc/testdata/support) stay small."""
 
 from __future__ import annotations
 

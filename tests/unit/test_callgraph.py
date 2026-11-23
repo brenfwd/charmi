@@ -1,5 +1,5 @@
-"""Unit tests for phase 3d: the call graph, recursion and stack bounds
-(spec 5.5, 7.1, 8.1 steps 6 and 8, 8.3; decisions D-127..D-131).
+"""Unit tests for: the call graph, recursion and stack bounds
+(spec 5.5, 7.1, 8.1 steps 6 and 8, 8.3).
 
 Covers ``callgraph.build`` (direct, extern and indirect edges, address-taken
 functions, closures, calls in ``unsafe`` blocks), ``sccs``, P0201 (rejected
@@ -73,7 +73,7 @@ pub fn main() i32 {
 
 
 # ---------------------------------------------------------------------------
-# Run-time roots and reachability (phase 4i, decisions D-207)
+# Run-time roots and reachability
 
 
 class ReachabilityTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class CodegenTests(unittest.TestCase):
     def test_llvm_fatal_errors_are_reported(self):
         # bpfel has no thread-local storage: LLVM aborts while emitting the
         # object.  The emission runs in a child process, so the compiler
-        # survives and reports F0201 with LLVM's message (decisions D-130).
+        # survives and reports F0201 with LLVM's message.
         with tempfile.TemporaryDirectory() as tmp:
             path = write_program(tmp, "r.charmi", RECURSIVE)
             r = subprocess.run([*compiler.command(), "build", path, "--target", "bpfel",
@@ -117,7 +117,7 @@ class CodegenTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Frame sizes (decisions D-130)
+# Frame sizes
 
 
 SIZES = """
@@ -172,7 +172,7 @@ class FrameSizeTests(unittest.TestCase):
         self.assertEqual(r.stderr, "")
 
     def test_stack_report_lists_the_whole_path(self):
-        # CHARMI_STACK_REPORT (D-3230): the entry's bound, each recursion's pieces and the largest frames on stderr,
+        # CHARMI_STACK_REPORT: the entry's bound, each recursion's pieces and the largest frames on stderr,
         # also when the bound fits.
         with tempfile.TemporaryDirectory() as tmp:
             path = write_program(tmp, "r.charmi", FULL_DEPTH)

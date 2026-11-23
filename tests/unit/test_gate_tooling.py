@@ -1,5 +1,5 @@
-"""Regression tests for the gate and tooling findings of fix wave 19 lane B (docs/checklists/fix19b-gate-tooling.md,
-D-2540..D-2549): docs-only detection, the perf retry, clean_wave safety, `./x test -k`, the systemd-run fallback and
+"""Regression tests for the gate and tooling findings of fix wave 19 lane B (docs/checklists/fix19b-gate-tooling.md)
+docs-only detection, the perf retry, clean_wave safety, `./x test -k`, the systemd-run fallback and
 preflight's SKIP lines.  Temporary git repos only; no wall-clock assertions.
 """
 
@@ -508,7 +508,7 @@ class PreflightSkipTests(unittest.TestCase):
 
 
 class Stage1SeedTests(unittest.TestCase):
-    """D-3276: preflight's seed check runs the stage-1 compiler of THIS tree's seed, not the newest cached one."""
+    """Preflight's seed check runs the stage-1 compiler of THIS tree's seed, not the newest cached one."""
 
     def setUp(self) -> None:  # lint runs real unittest subprocesses on the real tree: tested in test_xlint
         patcher = mock.patch.object(preflight.lint, "run_lint", return_value=0)

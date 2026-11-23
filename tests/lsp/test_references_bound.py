@@ -1,7 +1,7 @@
-"""Bounded ``textDocument/references`` across a package (lane lsprefs, D-2580..D-2582): only the package files
+"""Bounded ``textDocument/references`` across a package: only the package files
 whose text mentions the symbol's name are analyzed, an open document's analysis is reused, and at most
 ``maxReferenceFiles`` files are analyzed per request, the rest reported as a partial result.  Each analyzed file's
-reference index is kept across requests until the package changes (LR1, D-2960).  The assertions count analyses
+reference index is kept across requests until the package changes (LR1).  The assertions count analyses
 through the server's ``references: ...`` trace line, never elapsed time.
 
     uv run python -m unittest tests.lsp.test_references_bound
@@ -218,7 +218,7 @@ class ReferencesBoundTest(unittest.TestCase):
         with open(os.path.join(self.tmp, "src/other.charmi"), "w", encoding="utf-8") as f:
             f.write(edited)
         refs, counts, _ = self.references()
-        # Any package file changed: every index is dropped, not only the changed file's (D-2961).
+        # Any package file changed: every index is dropped, not only the changed file's.
         self.assertEqual(counts, (OTHER_FILES, CANDIDATES, CANDIDATES, 0, 0, 0))
         line, ch = find(edited, "helper(3")
         got = [r["range"]["start"] for r in refs if r["uri"] == self.uri("src/other.charmi")]

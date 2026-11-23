@@ -1,4 +1,4 @@
-"""./ci.sh --remote (decisions D-1481): a remote run's output split back into the stages' logs and rows, and the
+"""./ci.sh --remote: a remote run's output split back into the stages' logs and rows, and the
 fallback to running a stage here when the remote did not run it."""
 
 from __future__ import annotations

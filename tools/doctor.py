@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Environment & host health diagnostics for Charmi (`./x doctor` / `make doctor`, D-2480).
+"""Environment & host health diagnostics for Charmi (`./x doctor` / `make doctor`).
 
 Checks required toolchain components, speed accelerators (`lld`, `wasmtime`), optional
 cross/editor tools, Linux `charmi.slice` cgroup configuration, and disk/`/tmp` health.

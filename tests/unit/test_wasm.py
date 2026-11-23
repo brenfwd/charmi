@@ -1,5 +1,5 @@
-"""WebAssembly: the wasm32-wasi target and the wasm bootstrap (decisions
-D-1940..D-1950; docs/checklists/wasm.md).
+"""WebAssembly: the wasm32-wasi target and the wasm bootstrap (docs/checklists/wasm.md)
+.
 
 Everything here needs the WASI SDK (``tools/wasi_sdk.py``; a test without it
 is skipped with a printed reason).  A module runs under ``$CHARMI_WASM_RUNNER``
@@ -11,21 +11,21 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * LayoutTests: charmc's data-layout table (targets.data_layout, D-1946) is
   LLVM's, for every supported triple (needs a clang of LLVM 22 or later).
 * FactsTests: std/sys/wasi.charmi's constants and charmc's fixed WASI C facts
-  (D-1945) are the SDK's headers' values.
+  are the SDK's headers' values.
 * BuildTests: a hello world with arguments, the environment and a file runs;
   calling into std.thread for wasm is F0204 at the call, importing it alone is not; a `usize` crosses the C
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
-  program like wasmtime does (D-1948).
+  program like wasmtime does.
 * SeedTests: the wasm seed (third_party/deps.toml `seed`) matches its manifest; the seed builds a
-  program for the host and checks its own commit's charmc (D-1952);
+  program for the host and checks its own commit's charmc;
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
-  seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi (D-3220).
+  seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi.
 * SeedStackTests (the `cross` stage): the static stack bound of charmc's wasm
-  entry point (P0202) stays within STACK_BUDGET (D-3230).
+  entry point (P0202) stays within STACK_BUDGET.
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
-  wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
+  wasm (`// run-hosts:` without `wasm32` / `wasi`) builds for
   wasm32-wasi and runs with the expected output and exit status; a program
   that reaches a module WASI cannot back (F0204) is skipped.
 """
@@ -314,7 +314,7 @@ import std.thread
 pub fn main() void {}
 """
 
-# std.thread reached at run time: F0204 at the call (D-3094).
+# std.thread reached at run time: F0204 at the call.
 AEAD_CIPHERS = """\
 import std.collections.List
 import std.crypto.aead
@@ -392,7 +392,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(p.stdout, "hello from wasm\none\ntwo\nhi\nwritten by wasm\n")
 
     def test_charmc_test_runs_the_tests_under_the_wasi_runner(self):
-        # `charmc test --target wasm32-wasi` (D-2860): each test in its own process under the runtime, its
+        # `charmc test --target wasm32-wasi`: each test in its own process under the runtime, its
         # verdict through a file (a WASI module has no descriptor 3).
         need_sdk(self)
         if shutil.which("wasmtime") is None and not os.environ.get("CHARMI_WASM_RUNNER"):
@@ -411,9 +411,9 @@ class BuildTests(unittest.TestCase):
             self.assertIn("1 passed; 1 failed", out)
 
     def test_threads_reached_are_f0204_at_the_call(self):
-        # F0204 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
+        # F0204 only when a refused module's function is reached at run time, at the call.  No SDK: the
         # call graph runs before code generation.  `build` frees the syntax trees the module spans live in before
-        # the call graph (D-1964), which once made it miss every F0204 and fail at link time instead.
+        # the call graph, which once made it miss every F0204 and fail at link time instead.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -623,7 +623,7 @@ class SeedTests(unittest.TestCase):
 
     def test_head_entry_point_checks_for_wasm(self):
         # What tools/wasm_seed.py builds, check-only: charmc's wasm entry point and every module it imports must be
-        # available on wasm32-wasi (D-3220: `watch` imported std.fiber through cli, F0204, and only a seed refresh saw
+        # available on wasm32-wasi (`watch` imported std.fiber through cli, F0204, and only a seed refresh saw
         # it).  About 10 s, no SDK.
         r = charmc(["check", "src/main_wasm.charmi", "--target", TRIPLE, "--error-format=short"],
                    cwd=os.path.join(REPO, "charmc"))
@@ -678,7 +678,7 @@ class SeedTests(unittest.TestCase):
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_seed_checks_its_own_charmc(self):
         # Stage 0 of the bootstrap in small: the seed (under wasmtime) runs the front end and the checkers over its
-        # own commit's charmc (D-1952: stage 1 is that commit; it, not the seed, must build HEAD).  About 20 s and
+        # own commit's charmc (stage 1 is that commit; it, not the seed, must build HEAD).  About 20 s and
         # 2 GiB; bootstrap/wasm_bootstrap.sh is the full test.
         if shutil.which("wasmtime") is None:
             self.skipTest("no wasmtime (bootstrap/wasm.c would take minutes)")
@@ -723,7 +723,7 @@ class SeedTests(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_check_reproduces_the_seed(self):
-        # D-1950: the seed rebuilds bit for bit from the commit it records.  Here only when this tree's charmc/ and
+        # the seed rebuilds bit for bit from the commit it records.  Here only when this tree's charmc/ and
         # std/ are that commit's (right after a refresh); later `git checkout COMMIT && tools/wasm_seed.py --check`.
         need_sdk(self)
         if not self._seed_is_heads():
@@ -734,11 +734,11 @@ class SeedTests(unittest.TestCase):
         self.assertIn("reproduced bit for bit", p.stdout)
 
 
-# The stack charmc's wasm entry point may need (P0202's static bound, D-3230): the seed is linked with
+# The stack charmc's wasm entry point may need (P0202's static bound): the seed is linked with
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
 # bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
-# in one component, each counted at its own max_depth) and 298 MiB after D-3294 (the checker's tree recursions share a
-# counted nesting limit of 1024 instead of declaring 4096 each).  It regrew to 318 MiB on ee6c2003 (comptime-meta-4's
+# in one component, each counted at its own max_depth) and 298 MiB after
+# It regrew to 318 MiB on ee6c2003 (comptime-meta-4's
 # `comptime match` path put a 4 KiB piece, `check_match` -> `untaken.check_comptime_match` -> `no_type_arm` ->
 # `eval_type`, under `sema.matching.check_match`'s 4096) and is 302 MiB once `check_match`, `check_arm_body`,
 # `control.check_if_branches` and `control.check_else`, which recurse only under nesting-counted callers, declare 1024
@@ -747,7 +747,7 @@ class SeedTests(unittest.TestCase):
 # (`body.new_stand_in`) and `fnbody.RunParts` are made and freed in heap blocks by helpers rather than as frame
 # locals (docs/decisions/unassigned/wasm-stack-comptime-chain.md).  To measure it: in charmc/, `CHARMI_NO_CACHE=1 CHARMI_STACK_REPORT=1 charmc build
 # src/main_wasm.charmi` with tools/wasm_seed.py's flags (about 6 min) prints the bound, the deepest path with each
-# recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending D-3230.
+# recursion's pieces, and the largest frames on stderr.  Raise it only deliberately, with a decision amending.
 STACK_BUDGET = "310M"
 
 
@@ -777,7 +777,7 @@ def run_seed(seed: str, args: list[str], cwd: str, dirs: list[str], timeout: flo
     """Runs `seed` with `dirs` preopened; `env` adds variables (the runner passes the module none of the host's)."""
     argv = runner(dirs)
     if os.path.basename(argv[0]) == "wasmtime":
-        # wasm calls run on the native stack under wasmtime (D-1950).
+        # wasm calls run on the native stack under wasmtime.
         argv = ["sh", "-c", 'ulimit -s unlimited 2> /dev/null; exec "$@"', "sh", argv[0], "run",
                 "-W", "max-memory-size=4294967296", "-W", "max-wasm-stack=268435456"] + argv[2:]
     if os.path.basename(argv[0]) in ("wasm", "sh"):

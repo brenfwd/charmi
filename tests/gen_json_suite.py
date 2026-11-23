@@ -1,4 +1,4 @@
-"""Generates tests/run/json_suite/cases.bin and cases.txt (phase 6g, decisions D-380).
+"""Generates tests/run/json_suite/cases.bin and cases.txt.
 
 About 150 inputs in the three classes of Nicolas Seriot's JSONTestSuite
 ("Parsing JSON is a minefield"): ``y_`` (RFC 8259 says accept), ``n_``
@@ -303,7 +303,7 @@ case("n_structure_unicode-identifier", "\u00e5")
 case("n_structure_whitespace_U+2060_word_joiner", "[\u2060]")
 case("n_structure_whitespace_formfeed", b"[\x0c]")
 
-# -- implementation-defined: std.json's choices (decisions D-376..D-381) ---------------
+# -- implementation-defined: std.json's choices ---------------
 # Accepted: big and tiny numbers keep their text, duplicate keys are kept.
 case("i_number_huge_exp", "[0.4e00669999999999999999999999999999999999999999999999999999999999999999999999999999999]")
 case("i_number_neg_int_huge_exp", "[-1e+9999]")

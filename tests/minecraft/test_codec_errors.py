@@ -1,5 +1,5 @@
 """The packet codec's compile-time errors (examples/minecraft's
-mc.proto.codec on std.wire, decisions D-403, D-1767): a packet field with no
+mc.proto.codec on std.wire): a packet field with no
 wire form, a packet type that reaches itself, a dispatch enum carrying a
 struct that is no packet, and two packets with one id are each a C0005 naming
 the struct and the field (no cascade, no internal names), checked by

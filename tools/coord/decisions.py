@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conflict-free unassigned decision notes (`docs/decisions/unassigned/<slug>.md`, D-2487).
+"""Conflict-free unassigned decision notes (`docs/decisions/unassigned/<slug>.md`).
 
 Parallel lanes can draft decision entries in `docs/decisions/unassigned/<slug>.md` with
 placeholder `D-XXXX` (or `D-TBD`) instead of contending on the tail of `docs/decisions.md`

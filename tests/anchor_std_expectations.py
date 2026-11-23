@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rewrite pinned std lines in test expectations to std function anchors (D-1482).
+"""Rewrite pinned std lines in test expectations to std function anchors.
 
 `// expect-error: C0005 at line 484 in <std>/mem.charmi` becomes `// expect-error: C0005 at fn Box.new in
 <std>/mem.charmi` (also expect-warning and expect-message), for every test below tests/ and examples/.

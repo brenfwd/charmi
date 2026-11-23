@@ -1,4 +1,4 @@
-"""Optimized code generation in partitions on several threads (D-2920, D-3340):
+"""Optimized code generation in partitions on several threads:
 the module after the passes is split into ``CHARMI_CODEGEN_SPLIT`` partitions
 (by default at -O0, with or without -g, and -O2: as many as its size gives) whose objects ``cc -r`` combines.  The executable must not depend on the number of
 threads (``--threads``), and must behave as the one-module build.  The function bodies are made
@@ -85,7 +85,7 @@ pub fn paths(a: i32, b: i32) i32 {
 EXPECT = "0\n144 84 120 hello split\n"
 
 
-@unittest.skipUnless(platform.system() == "Linux", "the split is for the Linux host (D-2920)")
+@unittest.skipUnless(platform.system() == "Linux", "the split is for the Linux host")
 class SplitTests(unittest.TestCase):
 
     def build(self, lab: Lab, split: str, threads: str, flags: tuple[str, ...] = ("-O2",)) -> tuple[Run, str]:
@@ -117,7 +117,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(split.program, whole.program)
 
     def test_a_small_module_is_one_module_by_default(self) -> None:
-        # The split is -O2's default (D-3340), as `auto`: a module this small is not split, and
+        # The split is -O2's default, as `auto`: a module this small is not split, and
         # its pipeline halves on the one module give the bytes of the whole pipeline.
         lab = Lab(self, FILES)
         whole, h0 = self.build(lab, "0", "4")

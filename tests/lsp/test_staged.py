@@ -1,4 +1,4 @@
-"""Staged and cancellable analysis in the language server (lane lsp-staged, BC6; D-2970..D-2974).
+"""Staged and cancellable analysis in the language server (lane lsp-staged, BC6).
 
 A request on a stale document waits for the front only (project, parse, resolve, sema and the symbol index); the
 back (lowering and the CIR checkers) completes the diagnostics later, from the stored front.  Between two steps an

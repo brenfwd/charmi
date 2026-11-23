@@ -1,5 +1,5 @@
-"""Unit tests for phase 2d: multiple files, ``import``, ``pub`` visibility and
-L0103 across modules (spec 7.3; decisions D-084..D-087).
+"""Unit tests for: multiple files, ``import``, ``pub`` visibility and
+L0103 across modules (spec 7.3).
 
 Programs are written to a temporary directory and compiled from their entry
 file with ``parser.parse`` + ``resolve.resolve`` + ``sema.check`` (the
@@ -56,19 +56,19 @@ class ModuleTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Source roots, the search path and charmi.toml (D-100, D-101)
+# Source roots, the search path and charmi.toml
 
 
 # ---------------------------------------------------------------------------
-# The module graph (D-085)
+# The module graph
 
 
 # ---------------------------------------------------------------------------
-# Qualified access and visibility (D-085, D-086)
+# Qualified access and visibility
 
 
 # ---------------------------------------------------------------------------
-# Linear types across modules (D-086, D-087)
+# Linear types across modules
 
 
 TOKENS = """\
@@ -99,8 +99,8 @@ TOKENS = """\
     """
 
 
-# ---------------------------------------------------------------------------
-# Phase 2d review fixes (D-089)
+# -------------------------------------------------------------------------
+#  fixes
 
 
 HANDLE = """\
@@ -139,7 +139,7 @@ class CliTests(ModuleTestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         # The error is reported in the imported file, with its path.
         self.assertIn(os.path.join(self.root, "app", "util.charmi") + ":2:16: error[T0001]", proc.stderr)
-        # A `--stdlib` that is not a directory is a usage error (D-109).
+        # A `--stdlib` that is not a directory is a usage error.
         argv[argv.index("--stdlib") + 1] = os.path.join(self.root, "nowhere")
         proc = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(proc.returncode, 2, proc.stderr)

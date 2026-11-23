@@ -1,4 +1,4 @@
-"""Item-5 refactor (phase 11aa, D-1866): `let x = match e { P(x) => x, _ => return .. }` becomes
+"""Item-5 refactor: `let x = match e { P(x) => x, _ => return .. }` becomes
 `let P(x) = e else { return .. }` (11e); not where the other arm's pattern binds a name the arm uses,
 nor where the first arm does more than return the binding."""
 

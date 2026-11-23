@@ -1,4 +1,4 @@
-"""The language server and parameter defaults (`name: T = value`, D-3061):
+"""The language server and parameter defaults (`name: T = value`):
 the program checks clean, hover on the function and on a call shows each
 default, signature help shows it in the parameter's label, and names in a
 default are references (go-to-definition reaches the constant)."""

@@ -1,4 +1,4 @@
-"""`[options]` and `std.build.option` / `std.build.profile` (phase 12f unit 2, D-2151..D-2155) from the
+"""`[options]` and `std.build.option` / `std.build.profile` (phase 12f unit 2) from the
 outside: typed defaults in charmi.toml, `--option NAME=VALUE` (and `PKG/NAME=VALUE`), the build cache keyed by
 the values, and the errors (exact text).
 

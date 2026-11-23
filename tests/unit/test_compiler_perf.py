@@ -1,5 +1,5 @@
-"""Phase 5i: compiler performance (docs/checklists/phase5i-compiler-perf.md;
-decisions D-282..D-289).  Nothing here changes what charmi0 reports: the
+"""Compiler performance (docs/checklists/phase5i-compiler-perf.md)
+Nothing here changes what charmi0 reports: the
 tests check that the faster algorithms reach the old results -- the
 worklists against the round-robin sweeps (``CHARMI_DATAFLOW_CHECK``), the
 new lexer against the old one's frozen token streams, the kind
@@ -120,7 +120,7 @@ class ShapeTests(unittest.TestCase):
 
 # stage_linearity + stage_borrow + stage_ranges of `check
 # tests/run/collections_linear.charmi`, best of 5, measured after phase 5i
-# on the development host (decisions D-287: 0.92 s; 1.45 s before); the
+# on the development host (0.92 s; 1.45 s before); the
 # budget is 25% above.
 CHECKERS_AFTER = 0.92
 

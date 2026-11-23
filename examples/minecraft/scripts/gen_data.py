@@ -1,5 +1,5 @@
 """Writes the generated `const` tables of examples/minecraft from the
-vendored minecraft-data extracts in tests/minecraft/data (decisions D-2910):
+vendored minecraft-data extracts in tests/minecraft/data:
 
 * src/mc/registries.charmi -- the registries the configuration state sends
   (from registries-1.21.1.json; it replaced a compile-time parse of an

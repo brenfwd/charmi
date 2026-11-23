@@ -1,4 +1,4 @@
-"""The standard library's test policy (phase 5a, decisions D-217): every
+"""The standard library's test policy: every
 module under ``std/`` ships its own `test` blocks -- so later slices (5b-5g)
 land each module with tests covering every `pub` function, error paths
 included -- and `charmc test std` runs them (``./ci.sh``).  This fails when
@@ -25,7 +25,7 @@ class StdTestPolicyTests(unittest.TestCase):
                 count = len(TEST_DECL.findall(f.read()))
             rel = os.path.relpath(path, std)
             # std.llvm's tests are the package tests/llvm: they need LLVM,
-            # which `charmc test std` never links (phase 8a, D-473).
+            # which `charmc test std` never links.
             if rel == "llvm.charmi" or rel.startswith("llvm" + os.sep):
                 self.assertEqual(count, 0, rel)
                 continue
@@ -42,7 +42,7 @@ class StdTestPolicyTests(unittest.TestCase):
                 continue
             # std.heap.cexport only exports std.heap.cmalloc's functions under the
             # C names; its tests are cmalloc's and tests/unit/test_c_malloc.py
-            # (phase 7g, D-510), since a test executable would export `malloc`.
+            # since a test executable would export `malloc`.
             if rel == os.path.join("heap", "cexport.charmi"):
                 self.assertEqual(count, 0, rel)
                 continue

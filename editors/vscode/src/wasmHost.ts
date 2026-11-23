@@ -1,4 +1,4 @@
-// The bundled language server's host (decisions D-1960): runs charmc built for
+// The bundled language server's host: runs charmc built for
 // wasm32-wasi (dist/server/charmc.wasm) under Node's WASI, with the process's
 // own stdin/stdout/stderr, so the extension spawns it like a native server:
 //

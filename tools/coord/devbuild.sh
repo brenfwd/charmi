@@ -1,6 +1,6 @@
 #!/bin/sh
 # devbuild.sh [PREV_CHARMC]  (cwd: any checkout/worktree): ONE -O0 compile of this tree's charmc
-# with an existing charmc into build/dev/charmc under charmi.slice + charmc-slot + lld (D-2480).
+# with an existing charmc into build/dev/charmc under charmi.slice + charmc-slot + lld.
 # Set CHARMI_DEV_LINK=dynamic for dynamic LLVM linking, or default static so build/dev/charmc is self-contained.
 set -e
 S=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

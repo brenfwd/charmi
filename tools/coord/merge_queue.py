@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Micro-batch merge & bisect queue (`./x queue`, D-2487).
+"""Micro-batch merge & bisect queue (`./x queue`).
 
 Replaces giant 10-15 lane mega-waves with deterministic 1-4 lane micro-batches:
 1. Validates each candidate ref and merges up to `--max-batch` (default 4) lanes with `--no-ff`

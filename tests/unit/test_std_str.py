@@ -1,4 +1,4 @@
-"""Phase 5e: std.str (decisions D-247..D-249).
+"""Std.str.
 
 * std/str has no `extern` and no `printf`; its only `unsafe` blocks are
   the float bit casts and std.str.format's comptime cell writes (their
@@ -157,9 +157,9 @@ def corpus() -> list[bytes]:
 class StdStrSource(unittest.TestCase):
     def test_no_extern_printf_or_unsafe(self) -> None:
         # The only `unsafe` blocks: std.str.format's writes into
-        # comptime-only `@comptime_alloc` cells (decisions D-252, D-253).
+        # comptime-only `@comptime_alloc` cells.
         # The float bit casts of num / parse are the safe `x.bit_cast(U)`
-        # (phase 5g, D-268): std/str has no `@bit_cast` and no `unsafe`
+        # std/str has no `@bit_cast` and no `unsafe`
         # outside format.charmi.
         for rel in STR_FILES:
             with open(os.path.join(ROOT, rel)) as fh:

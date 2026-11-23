@@ -1,4 +1,4 @@
-"""The one registry of ./x subcommands (D-3160): name, usage, help, handler module, needs-slice, aliases.
+"""The one registry of ./x subcommands: name, usage, help, handler module, needs-slice, aliases.
 
 `./x help` is generated from `COMMANDS`; handler modules are imported only when their subcommand runs, so `./x st`
 does not load the language-server client.  Handler modules export `main(cmd, argv) -> int`.

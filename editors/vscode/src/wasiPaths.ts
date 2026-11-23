@@ -1,4 +1,4 @@
-// Path and URI mapping between VS Code and the bundled charmc.wasm under WASI (D-2460, D-2461).
+// Path and URI mapping between VS Code and the bundled charmc.wasm under WASI.
 //
 // Windows (desktop, Node WASI): wasmHost.ts preopens every drive as "/c", "/d", ... so charmc sees
 // `/c/Users/x/a.charmi`.  VS Code's URIs are `file:///c%3A/Users/x/a.charmi` (or `file:///C:/...`); the client's

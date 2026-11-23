@@ -1,7 +1,7 @@
-"""Generated `deinit` for a `Map` of linear values (phase 11aa item 7, D-2276): the values
+"""Generated `deinit` for a `Map` of linear values: the values
 are released by draining the map (`for (_, v) in m.drain() { v.deinit() } |> _.free_empty()`),
 and a struct holding a type whose only release is fallible (`close() E!void`) gets no
-generated `deinit` (D-2277: a body that propagates the first error would leak the other
+generated `deinit` (a body that propagates the first error would leak the other
 fields, and one that collects errors needs an error union the editor cannot name).  The
 "after" text is opened again and must compile."""
 

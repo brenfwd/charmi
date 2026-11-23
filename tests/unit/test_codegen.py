@@ -92,14 +92,14 @@ class CliTests(CodegenTestCase):
     def test_cli_exit_codes(self):
         proc = run_cli(["frob"])
         self.assertEqual(proc.returncode, 2)
-        # An unknown command prints one error with a help line, not the overview (pkgcmd C3c, D-2700).
+        # An unknown command prints one error with a help line, not the overview (pkgcmd C3c).
         self.assertIn("unknown command `frob`", proc.stderr)
         self.assertIn("charmi help", proc.stderr)
         proc = run_cli(["--help"])
         self.assertEqual(proc.returncode, 0)
         self.assertIn("usage:", proc.stdout)
         # `test` with no FILE outside a package, or a DIR that is neither a
-        # package nor the standard library: usage errors (phase 5a, D-216).
+        # package nor the standard library: usage errors.
         proc = run_cli(["test"], cwd=self.tmp)
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("usage:", proc.stderr)
@@ -173,7 +173,7 @@ class SmokeTests(CodegenTestCase):
 
 
 class MemoryTests(CodegenTestCase):
-    """D-1964: the front end's data is freed once the CIR is made, and `--emit-llvm-raw` with
+    """The front end's data is freed once the CIR is made, and `--emit-llvm-raw` with
     `--stop-after=irbuild` writes the IR as it is made; neither changes what charmc produces."""
 
     def test_spilled_ir_is_the_whole_ir(self):
@@ -215,7 +215,7 @@ class MemoryTests(CodegenTestCase):
         self.assertRegex(proc.stderr, r"charmc mem: sema live \d+ MiB, peak \d+ MiB\n")
 
 
-# A non-copyable by-pointer value moved into a call (D-2872).
+# A non-copyable by-pointer value moved into a call.
 MOVE_INTO_CALL = """\
 const Big = linear struct {
     data: [256]u8,

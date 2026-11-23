@@ -1,5 +1,5 @@
-"""Phase 5g: std.hash against Python's reference implementations (decisions
-D-273..D-277).
+"""Std.hash against Python's reference implementations
+.
 
 One compiled program hashes 10,000 seeded inputs of length 0..300 and a
 1 MiB stream (fed in 256-byte chunks) with CRC-32,

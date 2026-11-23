@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What static builds need from the C library, and whether a given LLVM-libc
-has it (phase 7d, decisions D-447, D-450; docs/checklists/phase7d-static-llvm-libc.md).
+has it (docs/checklists/phase7d-static-llvm-libc.md).
 
 Run with ``python -I tools/llvm_libc_probe.py ...`` (standard library only;
 the ELF and archive readers are tools/staticlink.py, which imports nothing
@@ -20,19 +20,19 @@ else).
                            libm.a, builtins and crt files (and of the aws-lc
                            entry built against it, if any) with a relocation
                            a position-independent executable cannot hold
-                           (phase 7f, D-501); exit 1 when there is one
+                           exit 1 when there is one
 
 The symbol list is built from the standard library: every ``extern "c"``
 block and one-line ``extern "c" fn`` of std/**/*.charmi, the aws-lc file
 (std/awslc.charmi) and std.llvm's LLVM-C API (std/llvm.charmi, std/llvm/, linked from LLVM's
-own libraries, D-473) listed apart, the names only std/sys/macos.charmi
+own libraries) listed apart, the names only std/sys/macos.charmi
 declares dropped, plus the C functions the generated start-up calls
 (``staticlink.STARTUP_C_FUNCTIONS``) and the ones the compiler emits calls to
 (``staticlink.COMPILER_EMITTED``).  For ``--archive DIR`` (an LLVM-libc
 entry) the list also has the functions the entry's headers name for std's
 intrinsics (tools/cheaders.py): the one ``errno`` expands to
-(``sys.errno_location``, D-457) and the ``addchdir`` file action
-(``sys.spawn_addchdir``, D-458); it needs clang.
+(``sys.errno_location``) and the ``addchdir`` file action
+(``sys.spawn_addchdir``); it needs clang.
 """
 
 from __future__ import annotations
@@ -166,7 +166,7 @@ def std_files(std: str) -> list[str]:
 def symbol_list(std: str) -> dict[str, list[str]]:
     """The probe's input: ``libc`` (what a Linux static build can reach),
     ``awslc`` (libcrypto, kept apart), ``llvm`` (std.llvm's LLVM-C API, kept
-    apart: LLVM's libraries define it, D-473) and ``macos`` (dropped)."""
+    apart: LLVM's libraries define it) and ``macos`` (dropped)."""
     libc: set[str] = set()
     awslc: set[str] = set()
     llvm: set[str] = set()
@@ -231,7 +231,7 @@ def header_names(entry: str) -> tuple[list[str], str]:
     """The functions std's intrinsics call in the LLVM-libc entry ``entry``
     (what its headers name: the function ``errno`` calls,
     ``cheaders.errno_function``, and the ``addchdir`` file action,
-    ``cheaders.spawn_chdir_function``; D-457, D-458), or [] and why."""
+    ``cheaders.spawn_chdir_function``), or [] and why."""
     arch = "aarch64" if "aarch64" in os.path.basename(os.path.normpath(entry)) else "x86_64"
     for name in ("x86_64", "aarch64"):
         if os.path.isfile(os.path.join(entry, "lib", staticlink.builtins_name(name))):
@@ -282,7 +282,7 @@ def program_undefined(path: str) -> list[str]:
     with open(path, "rb") as f:
         data = f.read()
     # a name the linker defines (`__ehdr_start`, which the static start-up's
-    # RELRO protection reads, phase 7f) is no libc function
+    # RELRO protection reads) is no libc function
     return sorted(staticlink.elf_symbols(data)[1] - staticlink.LINKER_SYMBOLS)
 
 

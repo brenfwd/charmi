@@ -1,4 +1,4 @@
-"""Phase 11i (D-1680): a 23-arm keyword `match` on a byte slice is not slower than the `mem.eql` if-chain it
+"""A 23-arm keyword `match` on a byte slice is not slower than the `mem.eql` if-chain it
 replaces (CPU time of the compiled program at -O2, best of three, so a loaded host does not fail it)."""
 
 from __future__ import annotations

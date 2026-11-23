@@ -1,5 +1,5 @@
-"""Static-PIE executables (phase 7f, decisions D-501..D-506;
-docs/checklists/phase7f-static-pie.md).
+"""Static-PIE executables (docs/checklists/phase7f-static-pie.md)
+.
 
 The tests without a libc (the readers, the post-link check on hand-made ELF
 files, the self-relocation entry's object, the command lines with a fake
@@ -48,7 +48,7 @@ def setUpModule() -> None:
 
 
 class StubTests(unittest.TestCase):
-    """The self-relocation entry's object (item 4, D-501)."""
+    """The self-relocation entry's object."""
 
     ALLOWED = {"x86_64": {2, 4}, "aarch64": {275, 277, 283, 282}}  # PC32 PLT32 / ADR_PREL_PG_HI21 ADD_ABS_LO12_NC CALL26 JUMP26
 
@@ -130,7 +130,7 @@ class PieLinkTests(unittest.TestCase):
                     env_extra={"CC": zig + " cc -target aarch64-linux-none", "FAKE_CC_LOG": self.log,
                                "FAKE_CC_COPY": self.image, "CHARMI_LINKER": "cc"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld` (D-3315)
+        # `zig cc` refuses `-z pack-relative-relocs`, so the link is `zig ld.lld`
         args = self.command()
         self.assertEqual(args[:11], ["ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z",
                                      "pack-relative-relocs", "-e", "__charmi_rstart", "--gc-sections"])
@@ -175,7 +175,7 @@ class PieLinkTests(unittest.TestCase):
         args = self.zig_link(None, "cc", ["-Wl,-z,relro", "-Wl,--opt=a,b", "-Xlinker", "-static", "-Xlinker",
                                           "--gc-sections", "-pthread", "-Wl,,x,"])
         # clang splits `-Wl,` on every comma (also inside `--opt=a,b`); `-Xlinker W` is `W` (even `-static`,
-        # which the driver-only list drops); empty pieces are dropped (D-3315)
+        # which the driver-only list drops); empty pieces are dropped
         main = [i for i, a in enumerate(args) if a.endswith("main.o")][0]
         # (then the driver's own `--strip-debug`: no `-g`)
         self.assertEqual(args[main + 1:main + 10],
@@ -309,7 +309,7 @@ class RealPieTests(unittest.TestCase):
     '''
 
     def test_relro_is_read_only_before_init_array(self):
-        """The static-PIE entry protects RELRO before `_start` runs the constructors (T21, D-3003)."""
+        """The static-PIE entry protects RELRO before `_start` runs the constructors (T21)."""
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
         self.libc_or_skip("x86_64")
         cc = clang()
@@ -358,7 +358,7 @@ class RealPieTests(unittest.TestCase):
 
 
     def test_static_pie_packs_relative_relocations_as_relr(self):
-        """Both architectures link with DT_RELR and the entry applies it (T31, D-3315)."""
+        """Both architectures link with DT_RELR and the entry applies it (T31)."""
         prog = os.path.join(REPO, "tests", "run", "static_pie_aslr.charmi")
         for arch in ("x86_64", "aarch64"):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory(prefix="charmi-pie-relr-") as tmp:

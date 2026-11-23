@@ -208,7 +208,7 @@ class PathGraphTests(TmpCase):
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [("K0101", 6)])
         self.assertIn("`[package] name`", diags.items[0].message)
-        # no version: 0.0.0 (what `charmi new --lib` makes, D-2020)
+        # no version: 0.0.0 (what `charmi new --lib` makes)
         self.write({"u/charmi.toml": pkg_toml("u", None)})
         _, diags = self.resolve_deps()
         self.assertEqual(codes(diags), [])

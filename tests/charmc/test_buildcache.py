@@ -1,4 +1,4 @@
-"""charmc's build cache (spec 8.7, phase 12a) from the outside: the
+"""charmc's build cache (spec 8.7) from the outside: the
 command-line contract, on small temporary packages, each test with a
 private ``XDG_CACHE_HOME``.
 
@@ -22,7 +22,7 @@ Entries are ``$XDG_CACHE_HOME/charmi/<ns>/<xx>/<key>.entry``.  Whether a
 compile hit is judged by ``cache_outcome`` alone (an entry created or
 replaced is a miss; see there), so it is one place to change when charmc
 reports hits itself.  The module is skipped when the compiler stores no
-entry (a charmc without the cache, D-625), unless
+entry (a charmc without the cache), unless
 ``CHARMI_BUILDCACHE_REQUIRED=1`` (ci.sh's charmc stage) makes that a
 failure.
 
@@ -666,7 +666,7 @@ class CorruptEntryTests(CacheCase):
 
 
 class ReviewTests(CacheCase):
-    """Stale hits the 12a correctness review found (D-2000)."""
+    """Stale hits the 12a correctness review found."""
 
     def test_emit_llvm_after_an_entry_stored_without_it(self) -> None:
         args, outs = self.build_args()
@@ -681,7 +681,7 @@ class ReviewTests(CacheCase):
         self.assertSameResult(r1, r2, "--emit-llvm and its hit")
 
     def test_header_created_in_an_include_directory_of_cc(self) -> None:
-        # The C header facts (the `errno` function, D-457) come from the headers $CC finds: a header created in
+        # The C header facts (the `errno` function) come from the headers $CC finds: a header created in
         # one of its -I directories changes them.
         inc = os.path.join(self.tmp, "inc")
         os.makedirs(inc)
@@ -825,7 +825,7 @@ class RelocationTests(CacheCase):
 
     def test_absolute_entry_path_is_pinned(self) -> None:
         # An absolute entry path makes the program's value paths (`span.file`) absolute: comptime code may compute
-        # with them, so the entry is pinned to its directory (D-2006): another checkout misses, the same one hits.
+        # with them, so the entry is pinned to its directory: another checkout misses, the same one hits.
         a, b = self.copies()
         args_a = ["check", os.path.join(a, "src", "main.charmi")]
         self.compile(args_a, cwd=a)
@@ -918,7 +918,7 @@ class RelocationTests(CacheCase):
 
 
 class PhaseTimesTests(CacheCase):
-    """`CHARMI_PHASE_TIMES` splits the front end (D-2010): every file lexed and parsed counts in `parsed_files`
+    """`CHARMI_PHASE_TIMES` splits the front end: every file lexed and parsed counts in `parsed_files`
     and its time in `stage_parse`, whichever stage parsed it (an imported module is parsed during `resolve`)."""
 
     def times(self, args: list[str], extra_env: dict[str, str] | None = None) -> dict:
@@ -1019,7 +1019,7 @@ class CacheCommandTests(CacheCase):
 
 
 class ExplainTests(CacheCase):
-    """``--explain-cache`` (D-2802): one ``cache: PATH: ...`` line on stderr
+    """``--explain-cache``: one ``cache: PATH: ...`` line on stderr
     per lookup and per store, and nothing else changes."""
 
     def explained(self, args: list[str], outputs: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
@@ -1086,7 +1086,7 @@ class ExplainTests(CacheCase):
 
 
 class SwitchAndSizeTests(CacheCase):
-    """D-2801: ``CHARMI_NO_CACHE`` reads as a switch; ``CHARMI_CACHE_MAX``
+    """``CHARMI_NO_CACHE`` reads as a switch; ``CHARMI_CACHE_MAX``
     takes decimals."""
 
     def test_no_cache_spellings(self) -> None:
@@ -1105,7 +1105,7 @@ class SwitchAndSizeTests(CacheCase):
 
 
 class PackageRootKeyTests(CacheCase):
-    """BC2 (6), D-2804: `build` with no FILE is one entry from the package
+    """BC2 (6),: `build` with no FILE is one entry from the package
     root and from a directory below it."""
 
     def test_build_without_file_hits_from_a_subdirectory(self) -> None:
@@ -1116,7 +1116,7 @@ class PackageRootKeyTests(CacheCase):
 
 
 class PinTests(CacheCase):
-    """BC2 (7), D-2803: a pinned entry holds only to the anchors its output
+    """BC2 (7),: a pinned entry holds only to the anchors its output
     names."""
 
     def test_pinned_entry_hits_under_another_home(self) -> None:
@@ -1150,7 +1150,7 @@ def host_llvm_libc() -> str | None:
 
 
 class StaticBuildTests(CacheCase):
-    """BC3, D-2805: a `--static` build is one entry whose log holds the
+    """BC3,: a `--static` build is one entry whose log holds the
     LLVM-libc archives it linked."""
 
     def setUp(self) -> None:

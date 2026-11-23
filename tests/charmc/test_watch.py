@@ -1,4 +1,4 @@
-"""`charmi watch` (phase 12i, D-2067 / D-2068) from the outside: the watcher sees saves, rename-saves and new
+"""`charmi watch` (D-2067 / D-2068) from the outside: the watcher sees saves, rename-saves and new
 directories, ignores editors' temporary files and target/, turns a burst of saves into one run, cancels a `run` in
 progress (its program too), exits when the package is removed, and refuses commands it cannot repeat.
 
@@ -294,7 +294,7 @@ class WatchTest(unittest.TestCase):
 
     def test_killed_alone_stops_the_program(self) -> None:
         # `kill PID` of the watcher alone (not its group, as Ctrl-C would): it stops the run's program, then
-        # exits with the shell's status for the signal (WT4, D-2644).
+        # exits with the shell's status for the signal (WT4).
         pidfile = os.path.join(self.tmp, "pid")
         prog = ("import std.time.Duration\n\npub fn main(env: Env) !void {\n"
                 f'    let _ = env.fs().write_file("{pidfile}", "started")\n'

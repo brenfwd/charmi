@@ -1,7 +1,7 @@
-"""Phase 5.2 item 9: the formatter's speed (decisions D-312), as child CPU
+"""The formatter's speed, as child CPU
 time (``RUSAGE_CHILDREN``), best of three runs, so a loaded CI host does not
 fail it.  The limits are generous multiples of the measured numbers
-recorded in D-312, safety net included."""
+recorded in, safety net included."""
 
 from __future__ import annotations
 

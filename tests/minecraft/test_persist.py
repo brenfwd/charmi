@@ -1,4 +1,4 @@
-"""The Minecraft server's world persistence (slice 6.1c, decisions D-420):
+"""The Minecraft server's world persistence (slice 6.1c):
 the Anvil region files, decoded here independently (struct, zlib and
 mcclient's NBT reader, standard library only).
 
@@ -276,7 +276,7 @@ class FatalPathTest(unittest.TestCase):
     def test_exit_1_still_saves(self):
         # 24 descriptors: enough for the server and one player; the
         # connections opened next exhaust it, so `accept` fails (EMFILE)
-        # 101 times in a row: the fatal path (decisions D-401, D-420).
+        # 101 times in a row: the fatal path.
         def limit():
             resource.setrlimit(resource.RLIMIT_NOFILE, (24, 24))
 
@@ -310,7 +310,7 @@ class FatalPathTest(unittest.TestCase):
 
 class SignalStopTest(unittest.TestCase):
     """Ctrl-C, SIGTERM and SIGHUP stop the server as `stop` does: the world is
-    saved, every connection closed, exit 0 (std.os.signal, decisions D-2643).
+    saved, every connection closed, exit 0 (std.os.signal).
     The handlers are installed before `listening on` is printed, so the
     signal is sent once that line has been read (no sleep)."""
 

@@ -1,4 +1,4 @@
-"""The per-function `check` fingerprint (phase 12b part C1, D-2010): charmc/src/build/checkkey.charmi.
+"""The per-function `check` fingerprint (phase 12b part C1): charmc/src/build/checkkey.charmi.
 
 `CHARMI_CHECK_KEYS=FILE` makes a compile append one line `CHECKER SYMBOL KEY` per function and checker
 (linearity, borrow, ranges), the key taken right before that checker runs (`-`: the function cannot be
@@ -28,7 +28,7 @@ key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and rea
 * a function whose check reported anything is not stored: its report comes back on every compile;
 * an accessor's body edited (range analysis reads it, D-1730) misses its callers' ranges checks: a
   cached proof of `b.as_slice()[i]` under `i < b.len()` is P0001 once `len` returns another field or
-  is no accessor (D-3250).
+  is no accessor.
 
     CHARMC=build/dev/charmc uv run python -m unittest tests.charmc.test_checkkey
 """
@@ -400,7 +400,7 @@ class CacheTests(unittest.TestCase):
         first = lab.check()
         self.assertEqual(first.rc, 0, first.err)
         self.assertEqual(first.hits, 0)
-        self.assertGreaterEqual(first.misses, 2 * len(USER))  # linearity and ranges; borrow_fn is not cached (D-1720)
+        self.assertGreaterEqual(first.misses, 2 * len(USER))  # linearity and ranges; borrow_fn is not cached
         self.assertEqual(len(lab.packs()), 1)
         second = lab.check()
         self.assertEqual((second.rc, second.err), (0, first.err))
@@ -415,7 +415,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(changed, 3)
         warm = lab.check()
         self.assertEqual(warm.rc, 0, warm.err)
-        # borrow_fn is keyed but not cached: it reads its callees' inferred escape summaries (D-1720).
+        # borrow_fn is keyed but not cached: it reads its callees' inferred escape summaries.
         self.assertEqual(warm.misses, changed - 1)
         self.assertGreater(warm.hits, 0)
         # Undone: the edit's records were kept beside the new ones, the original ones carried over.

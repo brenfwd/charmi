@@ -1,13 +1,13 @@
 """The unit tests.
 
-Every unit-test process gets an empty build cache of its own (phase 5i,
-decisions D-286, D-440): ``XDG_CACHE_HOME`` points at a temporary directory,
+Every unit-test process gets an empty build cache of its own
+``XDG_CACHE_HOME`` points at a temporary directory,
 removed at exit, so no test reads (or writes) the user's cache.  The
 compiler processes the tests start inherit it.  The LLVM-libc cache of
-static builds (phase 7d) is the exception: it is a build tool, not a compile
+static builds is the exception: it is a build tool, not a compile
 cache, so ``CHARMI_LLVM_LIBC_CACHE`` keeps naming the caller's
 (``$XDG_CACHE_HOME/charmc/llvm-libc`` before the override), as ci.sh does;
-so does ``CHARMI_WASI_SDK`` (the WASI SDK, decisions D-1943).
+so does ``CHARMI_WASI_SDK`` (the WASI SDK).
 """
 
 import os

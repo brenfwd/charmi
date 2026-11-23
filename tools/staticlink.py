@@ -1,5 +1,5 @@
 """Static executables: the LLVM-libc directory, the link command and the
-undefined-symbol check (phase 7d, decisions D-447 to D-453; spec 8.3, 8.4).
+undefined-symbol check (decisions D-447 to; spec 8.3, 8.4).
 
 ``--static`` links the program with LLVM-libc built in full-build mode, the
 only static libc charmc supports (no musl, never static glibc).  A libc
@@ -60,7 +60,7 @@ ASAN_RT = Vendored("clang_rt.asan", "asan-rt-")
 
 # The C functions the generated start-up calls (codegen.StartupGen maps the
 # main thread's stack and starts it with POSIX calls only, the same in a
-# static build as in a dynamic one and on macOS, D-458); macOS's CPU feature
+# static build as in a dynamic one and on macOS); macOS's CPU feature
 # query (`sysctlbyname`) is never in a Linux object.
 # tests/unit/test_static.py checks them against the ``c_fn`` / ``c_function``
 # calls of codegen.py.
@@ -361,13 +361,13 @@ def link_flags(libs: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     return flags, refused
 
 
-# The entry symbol of a static-PIE executable (codegen.RSTART_SYMBOL, D-501).
+# The entry symbol of a static-PIE executable (codegen.RSTART_SYMBOL).
 RSTART_SYMBOL = "__charmi_rstart"
 
 
 def is_zig_cc(cc: list[str]) -> bool:
     """``zig cc`` / ``zig c++`` (also behind ``ccache``): its driver refuses ``-z pack-relative-relocs``
-    (D-3315), so a static-PIE link goes to ``zig ld.lld`` directly."""
+    so a static-PIE link goes to ``zig ld.lld`` directly."""
     k = compiler_index(cc)
     return k + 1 < len(cc) and os.path.basename(cc[k]) == "zig" and cc[k + 1] in ("cc", "c++")
 
@@ -407,7 +407,7 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     """The command that links ``obj_path`` into the static executable
     ``output`` against ``libc_dir``.  With ``stub_path`` (the
     self-relocation entry, codegen.self_relocation_object) it is a
-    static-PIE (phase 7f, D-503):
+    static-PIE:
 
         CC [--target=T] -static-pie -nostdlib -nostartfiles -Wl,-e,__charmi_rstart
            -Wl,--gc-sections -o OUT STUB.o crt1.o crti.o OBJ LINK_ARGS ...
@@ -423,9 +423,9 @@ def static_link_command(cc: list[str], libc_dir: str, triple: str, arch: str, ob
     aws-lc entry and stands before libc.a, which it needs.
 
     No ``-pthread`` (threads are in libc.a), no ``-Wl,-z,now`` (no dynamic
-    loader to bind lazily), no macOS flag (D-447, D-448).  libc.a and libm.a
+    loader to bind lazily), no macOS flag.  libc.a and libm.a
     are named by path, not ``-lc -lm``: ``zig cc`` reads ``-lc`` as "link
-    the target's own libc" and fails for ``-target ...-none`` (D-455).
+    the target's own libc" and fails for ``-target ...-none``.
     ``-static`` alone gives a non-PIE ``ET_EXEC`` (clang ignores and warns
     about ``-no-pie`` beside it, measured with the real libc)."""
     lib = os.path.join(libc_dir, "lib")
@@ -619,7 +619,7 @@ def check_archives(libc_dir: str, arch: str) -> str:
     ``libc.a`` and the compiler-rt builtins must be ``ar`` archives that
     define symbols, ``libm.a`` an ``ar`` archive (it may be empty).  A
     damaged install is reported as such, not as a missing function for
-    every symbol (D-455)."""
+    every symbol."""
     lib = os.path.join(libc_dir, "lib")
     for name in ("libc.a", builtins_name(arch)):
         if len(archive_index(os.path.join(lib, name))) == 0:
@@ -671,7 +671,7 @@ def extra_inputs(link_args: list[str], libs: list[str], libc_dir: str, entry_dir
 
 
 def is_wrapped_real(name: str, link_args: list[str]) -> bool:
-    """``__real_NAME`` when the link wraps NAME (``-Wl,--wrap=NAME``, D-337):
+    """``__real_NAME`` when the link wraps NAME (``-Wl,--wrap=NAME``):
     the linker resolves it to NAME itself."""
     real = name.removeprefix("__real_")
     return real != name and any(a.endswith("--wrap=" + real) for a in link_args)
@@ -700,7 +700,7 @@ def missing_symbols(object_code: bytes, libc_dir: str, arch: str, link_args: lis
     return out
 
 
-# -- `--c-malloc=charmi` (phase 7g, decisions D-510, D-511) ---------------------
+# -- `--c-malloc=charmi` ---------------------
 
 # What std.heap.cexport defines: every function of LLVM-libc's malloc family.
 C_MALLOC_FAMILY = ("malloc", "free", "calloc", "realloc", "reallocarray", "aligned_alloc", "posix_memalign",
@@ -784,7 +784,7 @@ def c_malloc_missing(object_code: bytes, libc_dir: str) -> list[str]:
     """The malloc-family functions LLVM-libc's Scudo member defines that
     the program's object does not (sorted): with `--c-malloc=charmi` any of
     them would make the linker extract Scudo beside Charmi's allocator, and
-    a block from one would be freed by the other (D-511)."""
+    a block from one would be freed by the other."""
     defined, _ = elf_symbols(object_code)
     return sorted(n for n in libc_malloc_family(libc_dir) if n not in defined)
 
@@ -798,7 +798,7 @@ LINKER_SYMBOLS = frozenset((
     "_DYNAMIC", "__global_pointer$", "_TLS_MODULE_BASE_", "__tls_get_addr",
 ))
 
-# What a missing function is replaced by, for the F0202 help (decisions D-450).
+# What a missing function is replaced by, for the F0202 help.
 REPLACEMENTS = {
     "dlopen": "static executables have no dynamic loader; link the code in, or build without `--static`",
     "dlsym": "static executables have no dynamic loader; link the code in, or build without `--static`",
@@ -808,7 +808,7 @@ REPLACEMENTS = {
 }
 
 
-# -- relocations and the static-PIE check (phase 7f, D-501..D-504) -------------
+# -- relocations and the static-PIE check -------------
 
 SHT_RELA = 4
 SHT_REL = 9
@@ -834,7 +834,7 @@ RELOCATION_NAMES = {
 }
 # x86-64 / AArch64 TLS relocation types of an object that need the dynamic
 # loader's `__tls_get_addr` or a GOT entry (general / local dynamic, initial
-# exec, TLS descriptors): a static build's own code has none (D-502).
+# exec, TLS descriptors): a static build's own code has none.
 NON_LOCAL_EXEC_TLS = {
     "x86_64": {16, 17, 18, 19, 20, 21, 22, 34, 35, 36},
     "aarch64": set(range(512, 549)) | set(range(560, 570)),
@@ -943,7 +943,7 @@ def check_static_pie(path: str, arch: str) -> str:
     with no ``DT_NEEDED`` and no text relocation, and every ``DT_RELA`` /
     ``DT_JMPREL`` entry ``R_*_RELATIVE`` or ``R_*_NONE`` (``DT_RELR`` holds
     only relative ones).  The relocation it names is the first other one
-    (phase 7f, D-504)."""
+    """
     try:
         with open(path, "rb") as f:
             data = f.read()

@@ -1,5 +1,5 @@
 """Unit tests for the macOS / cross-target portability fixes found by
-tools/target_smoke.sh on a Mac (decisions D-514..D-519).
+tools/target_smoke.sh on a Mac.
 
 Each test reproduces its cause on Linux with a fake: a case-insensitive
 file system (the ``inputs`` layer answering like APFS), a fake Homebrew
@@ -27,10 +27,10 @@ class CaseExactModuleTests(PackageTestCase):
     }
 
 
-# -- 2: Homebrew OpenSSL for a dynamic macOS link (D-515) ---------------------
+# -- 2: Homebrew OpenSSL for a dynamic macOS link ---------------------
 
 
-# -- 3: libclang.dylib and the SDK's headers (D-516) --------------------------
+# -- 3: libclang.dylib and the SDK's headers --------------------------
 
 
 class MacLibclangTests(unittest.TestCase):
@@ -48,14 +48,14 @@ class MacLibclangTests(unittest.TestCase):
                          "/usr/include/zlib.h")
 
 
-# -- 4: the addchdir file action of a cross target (D-517) --------------------
+# -- 4: the addchdir file action of a cross target --------------------
 
 SPAWN_BOTH = ("extern int posix_spawn (void);\nextern int posix_spawn_file_actions_addchdir (void *, const char *);\n"
               "extern int posix_spawn_file_actions_addchdir_np (void *, const char *);\n")
 SPAWN_STD_ONLY = "extern int posix_spawn (void);\nextern int posix_spawn_file_actions_addchdir (void *, const char *);\n"
 
 
-# -- 5: `// run-hosts:` and per-OS example output (D-518) ---------------------
+# -- 5: `// run-hosts:` and per-OS example output ---------------------
 
 
 class HostDirectiveTests(unittest.TestCase):

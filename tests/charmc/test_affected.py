@@ -1,4 +1,4 @@
-"""`--affected` and `charmi query` (phase 12m, D-2094..D-2097) from the outside.
+"""`--affected` and `charmi query` from the outside.
 
 Each test builds a small workspace in a temporary git repository (no network):
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # gate.sh [full|smoke|co|rebase] [PREV_GATE_OUTPUT] [--no-preflight]
-# Portable pre-merge gate (D-1479, D-1480, D-2481, D-2484):
+# Portable pre-merge gate:
 #   full    ./ci.sh --affected + ./ci.sh --bootstrap --affected in two memory-capped scopes
 #   smoke   ./ci.sh --smoke --affected + ./ci.sh --bootstrap --affected (refused when tools/affected.py --gate == full)
 #   co      ./ci.sh --charmc-only + ./ci.sh --bootstrap
@@ -99,7 +99,7 @@ if [ -z "$(ci_paths "$base" "$head")" ]; then
     exit 0
 fi
 
-# Unified gate requirement (tools/affected.py --gate, D-1480, D-2484).
+# Unified gate requirement (tools/affected.py --gate).
 if [ -f tools/affected.py ] && python3 -I tools/affected.py --help 2>&1 | grep -q -- '--head'; then
     needed=$(python3 -I tools/affected.py --gate --base "$base" --head "$head" 2> "$L/g-needed.txt")
 else
@@ -122,7 +122,7 @@ if [ -z "$no_preflight" ] && [ -f tools/preflight.py ]; then
     fi
 fi
 
-# The wasm seed refresh (D-1953; the wasm seed is the only seed, docs/bootstrap.md).
+# The wasm seed refresh (the wasm seed is the only seed, docs/bootstrap.md).
 if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.txt; then
     mc=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^commit \([0-9a-f]*\).*/\1/p')
     mtree=$(git show "$head:bootstrap/charmc.wasm.txt" | sed -n 's/^tree \([0-9a-f]*\).*/\1/p')
@@ -170,7 +170,7 @@ case $mode in
     *) echo "usage: gate.sh [full|smoke|co|rebase] [PREV] [--no-preflight]"; exit 2 ;;
 esac
 
-# 8: the full tier at 8 jobs fits the main scope's MemoryMax=8G (ci.sh, D-1479); at 12 the kernel killed charmc
+# 8: the full tier at 8 jobs fits the main scope's MemoryMax=8G (ci.sh); at 12 the kernel killed charmc
 # processes of 3.1 and 1.7 GB in two gates of 2026-11-15 (a check of charmc/src/main_wasm.charmi, an LSP test).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-8}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}

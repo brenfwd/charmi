@@ -128,7 +128,7 @@ describe("resolveCommand", () => {
     expect(checkoutCharmc(devOnly)).toBe(onlyDev);
     const local = executable(path.join(home, ".local", "bin"), "charmc");
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe(local);
-    // `charmi` (the default, D-2023) finds the same program under its other name
+    // `charmi` (the default) finds the same program under its other name
     expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(local);
     const linked = executable(path.join(home, ".local", "bin"), "charmi");
     expect(resolveCommand("charmi", { PATH: "" }, home, "linux", co)).toBe(linked);
@@ -189,7 +189,7 @@ describe("buildServerLaunch", () => {
   });
 });
 
-// The bundled wasm server and the resolution order (decisions D-2110, D-2111).
+// The bundled wasm server and the resolution order.
 describe("resolveServer", () => {
   const root = fakeCheckout("repo3");
   const home = mkdirp("home3");

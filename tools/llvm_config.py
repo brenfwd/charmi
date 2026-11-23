@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find the LLVM that std.llvm links against (phase 8a, decisions D-470).
+"""Find the LLVM that std.llvm links against.
 
     tools/llvm_config.py                 version, include dir and link words
     tools/llvm_config.py --check         fails unless the LLVM found is the pinned major.minor
@@ -28,7 +28,7 @@ the pin of tools/llvm_libc_build.py), `llvm-config-22` on PATH
 (Ubuntu's `llvm-22-dev`), then `~/.local/opt/llvm-22/bin/llvm-config`.  With
 `CHARMI_LLVM_FALLBACK=21` the host's LLVM 21 (`llvm-config-21`,
 /usr/lib/llvm-21) is used instead; it is a build-only fallback
-(D-470).  `CHARMI_LLVM_LINK=dynamic` makes `--link dynamic` the default (macOS).
+`CHARMI_LLVM_LINK=dynamic` makes `--link dynamic` the default (macOS).
 `CHARMI_LLVM_LTO=1` takes the full-LTO entries (the release link, through lld).
 
 When no LLVM is found, `--check` prints `llvm: skipped (no LLVM 22.1; set
@@ -50,7 +50,7 @@ FALLBACK = (21, 1)
 # reader, target machines, the new pass manager, the verifier, bitcode
 # writing, support, and the x86-64 and aarch64 back ends with their
 # assembly parsers (inline asm), descriptions and target infos, and the
-# WebAssembly back end (wasm32-wasi, D-1940; no inline asm there).
+# WebAssembly back end (wasm32-wasi,; no inline asm there).
 COMPONENTS = [
     "core", "irreader", "target", "passes", "analysis", "bitwriter", "support",
     "x86codegen", "x86asmparser", "x86desc", "x86info",
@@ -59,7 +59,7 @@ COMPONENTS = [
 ]
 
 # libclang (`charmc bindgen`, charmc/src/tools/bindgen/clang.charmi) is linked statically: a static executable has no
-# `dlopen` (D-3396).  Its archives are the entry's `libclang*.a`, grouped (they reference each other), over every
+# `dlopen`.  Its archives are the entry's `libclang*.a`, grouped (they reference each other), over every
 # LLVM component (clang's front end reaches far beyond std.llvm's).  The linker takes only the members referenced.
 CLANG_ARCHIVES = "libclang*.a"
 CLANG_COMPONENTS = ["all"]
@@ -184,7 +184,7 @@ def version_of(config: str) -> tuple[int, int, int]:
 
 def lld_flags(config: str) -> list[str]:
     """Fast ELF linker flags (`-B<bindir> -fuse-ld=lld` or `-fuse-ld=lld`) on Linux when a working `ld.lld` is
-    available (D-2481); `CHARMI_USE_LLD=0` opts out and falls back to the system default linker."""
+    available; `CHARMI_USE_LLD=0` opts out and falls back to the system default linker."""
     if not sys.platform.startswith("linux") or os.environ.get("CHARMI_USE_LLD", "1") == "0":
         return []
     # beside the LLVM, else beside the release pin's (the static entry builds no ld.lld)

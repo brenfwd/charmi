@@ -1,4 +1,4 @@
-"""The language server and std.meta.text (phase 11p, decisions D-1751, D-1752): a constant built by `text.fmt` hovers
+"""The language server and std.meta.text: a constant built by `text.fmt` hovers
 with its evaluated string, a call of `text.concat` hovers with the intrinsic's signature, and a bad `text.fmt` is a C0101
 diagnostic at the call."""
 

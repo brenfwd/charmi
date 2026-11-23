@@ -1,4 +1,4 @@
-"""LLVM-libc's `getaddrinfo` resolver (third_party/patches/llvm-libc/0007-*.patch; D-3006, D-3007).
+"""LLVM-libc's `getaddrinfo` resolver (third_party/patches/llvm-libc/0007-*.patch).
 
 The resolver's source is the patch's new file `libc/src/netdb/linux/getaddrinfo.cpp`.  These tests
 extract it, build it against the host C library with stand-ins for the few LLVM-libc internals it

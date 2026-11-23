@@ -1,18 +1,18 @@
 #!/bin/sh
 # tools/target_smoke.sh -- build and run the run-test corpus, the examples
 # and std's tests on THIS machine, natively, comparing every program's
-# output with what it expects (phase 6h, decisions D-386).
+# output with what it expects.
 #
 # It is the runtime check of a target that ./ci.sh cannot run here: the
 # repository has no hosted CI, and macOS behaviour stays unverified until
 # someone runs this script on a Mac (aarch64, macOS 11 or later) and records
-# the result in docs/decisions.md (D-386).  On Linux it repeats what ./ci.sh
+# the result in docs/decisions.md.  On Linux it repeats what ./ci.sh
 # already runs.  Needs uv and a C compiler (`cc` / clang; on macOS the Xcode
 # command-line tools) and the vendored libraries (`make vendored`: aws-lc for
 # the std.crypto programs).  bindgen tests need
-# libclang (macOS: the command-line tools' libclang.dylib is found, D-516).
+# libclang (macOS: the command-line tools' libclang.dylib is found).
 #
-# CHARMI_SMOKE_STATIC=1 (Linux only, phase 7d, decisions D-453) adds a fourth
+# CHARMI_SMOKE_STATIC=1 (Linux only) adds a fourth
 # part: the static hello (`--static`, LLVM-libc, static-PIE and `--no-pie`; build the cache first with
 # `uv run python tools/llvm_libc_build.py`) and std's tests built and run
 # statically (`charmc test std --static`).
@@ -41,7 +41,7 @@ if [ "${CHARMI_SMOKE_STATIC:-}" = 1 ]; then
     out=$(mktemp -d "${TMPDIR:-/tmp}/charmi-smoke.XXXXXX")
     "$(uv run python tests/compiler.py)" build examples/01_hello.charmi --static -o "$out/hello" && "$out/hello"
     note $? "static hello"
-    # the non-PIE static executable too (phase 7f, D-503; the default is static-PIE)
+    # the non-PIE static executable too (the default is static-PIE)
     "$(uv run python tests/compiler.py)" build examples/01_hello.charmi --static --no-pie -o "$out/hello-exec" && "$out/hello-exec"
     note $? "static hello --no-pie"
     rm -rf "$out"

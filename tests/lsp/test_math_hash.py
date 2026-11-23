@@ -1,5 +1,5 @@
-"""The language server and phase 5g's std.math / std.hash (decisions D-267,
-D-268, D-269, D-273), end to end over JSON-RPC: hover shows the `///` docs of
+"""The language server and phase 5g's std.math / std.hash
+, end to end over JSON-RPC: hover shows the `///` docs of
 `math.isqrt`, `float.sqrt` and `crc32.Crc32.update`; definition opens
 std/math.charmi and std/hash/crc32.charmi; completion after `import std.`
 lists `math` and `hash`, after `import std.hash.` the four modules (`hasher` since 5.1c); the

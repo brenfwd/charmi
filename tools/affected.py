@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which ./ci.sh stages a change can affect (`./ci.sh --affected [BASE]`, decisions D-1479, D-2484).
+"""Which ./ci.sh stages a change can affect (`./ci.sh --affected [BASE]`).
 
     uv run python tools/affected.py [--base REV] [--head REV] [--explain] [PATH...]
 
@@ -109,7 +109,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("tests/unit/*",), ("corpus", "cross", "static", "performance"), "a unit test helper"),
 ]
 
-# D-1480, D-2484: unified gate requirement (replaces unversioned gate_needed.sh).
+# Unified gate requirement (replaces unversioned gate_needed.sh).
 FULL_ONLY = (
     "ci.sh", "x", "Makefile", "tools/**", "bootstrap/**", "pyproject.toml", "uv.lock",
     "tests/run_tests.py", "tests/corpus_runner/**", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
@@ -117,7 +117,7 @@ FULL_ONLY = (
 )
 
 # Pre-merge gates run `--cache-smoke` (~32 representative cases + debug + remote leg) unless one of these
-# build-cache / driver / harness paths changed; `tools/master_ci.sh` always runs full `--cache-twice` (D-2485).
+# build-cache / driver / harness paths changed; `tools/master_ci.sh` always runs full `--cache-twice`.
 CACHE_FULL_ONLY = (
     "ci.sh", "x", "tools/**", "bootstrap/**", "tests/run_tests.py",
     "tests/corpus_runner/**",

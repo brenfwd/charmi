@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate std/llvm/passes.charmi's pinned halves of `default<O2>` (D-3340, CS1).
+"""Regenerate std/llvm/passes.charmi's pinned halves of `default<O2>` (CS1).
 
     uv run tools/gen_split_pipeline.py           rewrite passes.charmi from the linked LLVM's `opt`
     uv run tools/gen_split_pipeline.py --check   exit 1 (with the reason) unless it is up to date
@@ -24,7 +24,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PASSES = os.path.join(ROOT, "std", "llvm", "passes.charmi")
-# The per-partition half starts here (D-3340): everything before it needs the whole module.
+# The per-partition half starts here: everything before it needs the whole module.
 CUT = "recompute-globalsaa,"
 # passes.charmi's constant per triple, and the per-partition one (the same on both).
 SERIAL = (("x86_64-unknown-linux-gnu", "O2_SERIAL_X86_64"), ("aarch64-unknown-linux-gnu", "O2_SERIAL_AARCH64"))

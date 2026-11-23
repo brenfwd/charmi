@@ -1,4 +1,4 @@
-"""C sources of ``[build]`` (phase 12h, D-2058..): ``c_sources``,
+"""C sources of ``[build]``: ``c_sources``,
 ``c_include`` and ``c_flags`` from the outside, the object cache (one entry per C
 file, keyed by the file, its headers and the flags) and the errors (exact text); ``system_libs``
 was removed (Charmi links statically) and is a K0001 error.  A package without these keys builds as before (test_charmi_cmd covers it).
