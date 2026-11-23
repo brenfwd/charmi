@@ -166,9 +166,9 @@ class TestBench(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[S0102]: bench `none` has no `measure { .. }` block\n", r.stderr)
         self.assertIn("nothing here is measured", r.stderr)
-        self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once (decisions D-2069)", r.stderr)
+        self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once", r.stderr)
         self.assertIn("error[S0102]: a bench has one `measure { .. }` block\n", r.stderr)
-        self.assertIn("= help: split it into two `bench` blocks, one per thing to time (decisions D-2069)", r.stderr)
+        self.assertIn("= help: split it into two `bench` blocks, one per thing to time", r.stderr)
         with open(f, "w", encoding="utf-8") as h:
             h.write('pub fn main() void {\n    bench "x" {}\n}\n')
         r = self.run_cmd("check", "m.charmi", cwd=d)
