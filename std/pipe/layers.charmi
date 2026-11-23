@@ -1,0 +1,333 @@
+// std.pipe.layer
+import std.wire
+import std.compress.inflate
+import std.mem
+import std.io
+import std.collections.List
+import std.pipe.prefix_max
+
+/// Where a layer sits.  A stack is `Bytes* Framer Frames*` (D-1840).
+pub(package) const Level = enum {
+    /// A stream transform (a stream cipher): `decode_in_place(buf)` /
+    /// `encode_in_place(buf)`, byte for byte, both `Reject!void`.  A linear
+    /// one (a cipher context) also has `peek_in_place(buf)`: decoding without
+    /// advancing its state (the framer reads a prefix through it).
+    Bytes,
+    /// Cuts the byte stream into frames: `pipe.Framed(proto, framing)`.
+    Framer,
+    /// A whole-frame transform (compression, checksums, AEAD records):
+    /// `decode(frame: &mut List(u8))` / `encode(frame: &mut List(u8))`,
+    /// both `Reject!void`.
+    Frames,
+    /// Frames as typed messages: `pipe.Codec(proto)` (std.wire packets),
+    /// used through `stack.read(E)` / `stack.write(P, &p)`.
+    Messages,
+}
+
+// `spare_at` while no `spare` slice is outstanding.
+pub(package) const NO_SPARE: usize = 0xFFFFFFFFFFFFFFFF
+
+/// How much the read-ahead takes from a reader at a time.
+pub(package) const READ_CHUNK: usize = 16384
+
+/// Longest layer name kept in an error.
+pub(package) const NAME_MAX: usize = 32
+
+/// A layer's own reason to reject a frame.
+pub(package) const Reject = enum {
+    /// A size (`value`) over its limit (`max`), e.g. an inflated size.
+    TooLarge(Limit),
+    /// A value the layer rejects (a bad checksum): `value` found, `expected`
+    /// the right one (0 is a real expected value like any other).
+    Invalid(Expect),
+    /// A malformed value with no single right one (a bad header field): the
+    /// signed value found.
+    Malformed(i64),
+    /// The framer's (or the codec's) error: a bad prefix, a frame over `max`.
+    Wire(wire.Error),
+    /// A size (`value`) under its minimum (`min`), e.g. a data length below
+    /// the compression threshold.
+    TooSmall(Floor),
+    /// A value the frame carries (`value`) that is not the one it
+    /// should be (`expected`), e.g. a declared size that is not the
+    /// inflated size.
+    Mismatch(Expect),
+    /// Compressed data that does not inflate (`InflateError`, the zlib or
+    /// deflate layer).
+    Inflate(inflate.InflateError),
+    /// An AEAD tag did not match (std.pipe.cipher): the frame was altered,
+    /// replayed, reordered or not sealed by the peer.
+    AuthFailed,
+    /// A cipher backend failure (aws-lc's error code, 0 when it queued
+    /// none).
+    Cipher(u64),
+    /// The layer's nonce sequence is used up (2^64 - 1 frames under one key):
+    /// the stream needs a new key; a nonce never wraps.
+    NonceExhausted,
+    /// A frame body that contains the framer's own terminator (at byte
+    /// `at`): written as it is, the reader would cut it in two.
+    Delimiter(u64),
+    @from(mem.AllocError) OutOfMemory,
+
+    /// A short name for the reason, for logs and close codes: "too-large",
+    /// "invalid", "malformed", "wire", "too-small", "mismatch", "inflate", "auth-failed",
+    /// "cipher", "nonce-exhausted", "delimiter", "out-of-memory".
+    pub fn name(self: &Self) []u8 {
+        match *self {
+            Reject.TooLarge(_) => "too-large",
+            Reject.Invalid(_) => "invalid",
+            Reject.Malformed(_) => "malformed",
+            Reject.Wire(_) => "wire",
+            Reject.TooSmall(_) => "too-small",
+            Reject.Mismatch(_) => "mismatch",
+            Reject.Inflate(_) => "inflate",
+            Reject.AuthFailed => "auth-failed",
+            Reject.Cipher(_) => "cipher",
+            Reject.NonceExhausted => "nonce-exhausted",
+            Reject.Delimiter(_) => "delimiter",
+            Reject.OutOfMemory => "out-of-memory",
+        }
+    }
+
+    /// The reason as a sentence ("invalid value 5, expected 7"), for `{}`.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        write_reject(self, w)
+    }
+
+    /// `Malformed` for a value with no single right one (a bad header
+    /// field): printed as the signed `value`.
+    pub fn malformed(value: i64) Self {
+        Reject.Malformed(value)
+    }
+
+    /// `Invalid` for a value that should have been `expected` (a checksum).
+    pub fn invalid(value: u64, expected: u64) Self {
+        Reject.Invalid(Expect { value: value, expected: expected })
+    }
+}
+
+/// `value` against `max`.
+pub(package) const Limit = struct {
+    pub value: u64,
+    pub max: u64,
+}
+
+/// `value` against its minimum `min`.
+pub(package) const Floor = struct {
+    pub value: u64,
+    pub min: u64,
+}
+
+/// `value` where `expected` was required.
+pub(package) const Expect = struct {
+    pub value: u64,
+    pub expected: u64,
+}
+
+/// The layer (by name) and frame (counted from 0 per direction) of an error.
+pub(package) const Fault = struct {
+    name: [NAME_MAX]u8,
+    name_len: usize,
+    /// The frame, counted from 0 in its direction.
+    pub frame: u64,
+    /// What the layer said.
+    pub why: Reject,
+
+    /// The layer's `NAME`.
+    pub fn layer(self: &Self) []u8 { self.name.slice(0, self.name_len) ?? "" }
+}
+
+/// Every error of a stack names its layer and frame.
+pub(package) const Error = enum {
+    /// A layer (the framer or a frame layer) rejected frame `frame`.
+    Layer(Fault),
+    /// The stream ended inside a frame (`why`: `TooLarge` with the bytes
+    /// held as `value`).
+    StreamEnd(Fault),
+    /// `enable` / `disable` of a byte layer while a frame is partly cut.
+    NotAtBoundary(Fault),
+    /// `feed` past the read-ahead bound (`why`: `TooLarge`).
+    Buffered(Fault),
+    /// `enable_key` of a keyed layer that is on (a new key would restart its
+    /// nonces): `disable` it first.
+    AlreadyOn(Fault),
+    @from Io(io.IoError),
+    @from(mem.AllocError) OutOfMemory,
+
+    /// A short name of what went wrong, for logs and close codes: a layer's
+    /// `Reject.name()` for `Layer`, else the variant ("stream-end",
+    /// "not-at-boundary", "buffered", "already-on", "io", "out-of-memory").
+    pub fn kind(self: &Self) []u8 {
+        match *self {
+            Error.Layer(f) => f.why.name(),
+            Error.StreamEnd(_) => "stream-end",
+            Error.NotAtBoundary(_) => "not-at-boundary",
+            Error.Buffered(_) => "buffered",
+            Error.AlreadyOn(_) => "already-on",
+            Error.Io(_) => "io",
+            Error.OutOfMemory => "out-of-memory",
+        }
+    }
+
+    /// The fault, or None for `Io` and `OutOfMemory`.
+    pub fn fault(self: &Self) ?Fault {
+        match *self {
+            Error.Layer(f) => Some(f),
+            Error.StreamEnd(f) => Some(f),
+            Error.NotAtBoundary(f) => Some(f),
+            Error.Buffered(f) => Some(f),
+            Error.AlreadyOn(f) => Some(f),
+            Error.Io(_) => None,
+            Error.OutOfMemory => None,
+        }
+    }
+
+    /// "framing: frame 3: `frame`: length 5 exceeds max 4 (at byte 0)".
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void {
+        match *self {
+            Error.Layer(f) => {
+                w.print("{}: frame {}: ", f.layer(), f.frame)?
+                write_reject(&f.why, w)
+            },
+            Error.StreamEnd(f) => w.print(
+                "{}: the stream ends inside frame {} ({} bytes of it read)",
+                f.layer(),
+                f.frame,
+                limit_value(&f.why),
+            ),
+            Error.NotAtBoundary(f) => w.print(
+                "{}: cannot switch inside frame {}: switch between frames, after `next` returns one",
+                f.layer(),
+                f.frame,
+            ),
+            Error.AlreadyOn(f) => w.print(
+                "{}: already on before frame {}: switching it on again with a key restarts its nonces; `disable` it first",
+                f.layer(),
+                f.frame,
+            ),
+            Error.Buffered(f) => w.print(
+                "{}: {} bytes of read-ahead exceed the bound {} before frame {}",
+                f.layer(),
+                limit_value(&f.why),
+                limit_max(&f.why),
+                f.frame,
+            ),
+            Error.Io(e) => w.print("transport: {:?}", e),
+            Error.OutOfMemory => w.print("out of memory"),
+        }
+    }
+}
+
+fn write_reject(r: &Reject, w: dyn io.Writer) io.IoError!void {
+    match *r {
+        Reject.TooLarge(l) => w.print("size {} exceeds max {}", l.value, l.max),
+        Reject.Invalid(x) => w.print("invalid value {}, expected {}", x.value, x.expected),
+        Reject.Malformed(v) => w.print("malformed value {}", v),
+        Reject.Wire(e) => w.print("{}", e),
+        Reject.TooSmall(f) => w.print("size {} is below the minimum {}", f.value, f.min),
+        Reject.Mismatch(x) => w.print("size {}, expected {}", x.value, x.expected),
+        Reject.Inflate(e) => w.print("{}", inflate_text(e)),
+        Reject.AuthFailed => w.print(
+            "authentication failed: the frame was altered, replayed or reordered, or not sealed with this key (or both ends declare the same role)",
+        ),
+        Reject.Cipher(code) => w.print("cipher failure (aws-lc error {:x})", code),
+        Reject.NonceExhausted => w.print(
+            "the nonce sequence is used up: no more frames under this key (switch to a new key)",
+        ),
+        Reject.Delimiter(at) => w.print(
+            "the frame body contains the terminator at byte {}: it would be cut in two",
+            at,
+        ),
+        Reject.OutOfMemory => w.print("out of memory"),
+    }
+}
+
+fn inflate_text(e: inflate.InflateError) []u8 {
+    match e {
+        inflate.InflateError.Truncated => "corrupt compressed data: the stream ends early",
+        inflate.InflateError.BadBlockType => "corrupt compressed data: bad block type",
+        inflate.InflateError.BadStoredLength => "corrupt compressed data: bad stored block length",
+        inflate.InflateError.BadCodeLengths => "corrupt compressed data: bad code lengths",
+        inflate.InflateError.BadSymbol => "corrupt compressed data: bad symbol",
+        inflate.InflateError.BadDistance => "corrupt compressed data: bad distance",
+        inflate.InflateError.BadHeader => "corrupt compressed data: bad header or bytes after the stream",
+        inflate.InflateError.ChecksumMismatch => "corrupt compressed data: checksum mismatch",
+        inflate.InflateError.LimitExceeded => "the data inflates past its limit",
+        inflate.InflateError.OutOfMemory => "out of memory inflating",
+    }
+}
+
+fn limit_value(r: &Reject) u64 {
+    match *r {
+        Reject.TooLarge(l) => l.value,
+        _ => 0,
+    }
+}
+
+fn limit_max(r: &Reject) u64 {
+    match *r {
+        Reject.TooLarge(l) => l.max,
+        _ => 0,
+    }
+}
+
+pub(package) fn fault(comptime name: []u8, frame: u64, why: Reject) Fault {
+    var a: [NAME_MAX]u8 = [0u8] ** NAME_MAX
+    let n = if name.len > NAME_MAX { NAME_MAX } else { name.len }
+    for k in 0..n { a[k] = *(name.get(k) ?? break) }
+    Fault { name: a, name_len: n, frame: frame, why: why }
+}
+
+pub(package) fn too_large(value: usize, max: usize) Reject {
+    Reject.TooLarge(Limit { value: value as u64, max: max as u64 })
+}
+
+/// The identity layer at `level` (`.Bytes` or `.Frames`): a placeholder, and
+/// what a `Switch` is while off.
+pub(package) fn Pass(comptime level: Level) type {
+    comptime if level == Level.Framer {
+        @compile_error(
+            "`pipe.Pass(.Framer)` is not a layer: the framer cuts frames; use `pipe.Framed(proto, framing)`",
+        )
+    }
+    struct {
+        pub const LEVEL: Level = level
+        pub const NAME: []u8 = "pass"
+
+        pub fn init() Self { Self {} }
+
+        pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void { Ok() }
+        pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void { Ok() }
+        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void { Ok() }
+        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void { Ok() }
+    }
+}
+
+/// The framer: std.wire's `Framing` (a length prefix of protocol `proto`'s
+/// kind, `min..=max` bytes) as the layer from bytes to frames.
+pub(package) fn Framed(comptime proto: wire.Protocol, comptime framing: wire.Framing) type {
+    struct {
+        pub const LEVEL: Level = Level.Framer
+        pub const NAME: []u8 = "framing"
+        pub const PROTO: wire.Protocol = proto
+        pub const FRAMING: wire.Framing = framing
+        /// The longest prefix this framing writes.
+        pub const PREFIX_MAX: usize = prefix_max(proto, framing)
+
+        pub fn init() Self { Self {} }
+    }
+}
+
+/// The codec: each frame is one std.wire packet of protocol `proto` (a
+/// varint id, then the packet): `stack.read(E)` decodes a frame into the
+/// dispatch enum `E`, `stack.write(P, &p)` encodes a packet (or a dispatch
+/// enum value) as one frame.  The protocol version is `stack.cx`.
+pub(package) fn Codec(comptime proto: wire.Protocol) type {
+    struct {
+        pub const LEVEL: Level = Level.Messages
+        pub const NAME: []u8 = "codec"
+        pub const CODEC: wire.Protocol = proto
+
+        pub fn init() Self { Self {} }
+    }
+}

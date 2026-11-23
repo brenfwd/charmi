@@ -1,21 +1,28 @@
-"""Usage: open_members.py FILE NAME... -- give the private fields and methods of each top-level struct/enum NAME
-(its members at one indent level) `pub(package)`, for a type whose users moved to sibling modules."""
+"""Usage: open_members.py FILE [--mut] NAME... -- give the private fields and methods of each top-level type
+NAME (a `const X = struct {..}` or a `fn X(..) type` returning one) `pub(package)`, for a type whose users
+moved to sibling modules.  --mut: fields become `pub(package) mut` (other modules assign them)."""
 import re, sys
 args = [a for a in sys.argv[1:] if a != "--mut"]
-mut = "mut " if "--mut" in sys.argv else ""  # fields other modules assign need `pub(package) mut`
+mut = "mut " if "--mut" in sys.argv else ""
 path, names = args[0], set(args[1:])
-L = open(path).read().split("\n")
-out, inside = [], False
-for line in L:
-    m = re.match(r"(?:pub(?:\(package\))? )?(?:const|fn) (\w+)\b.*[{]\s*$", line)
+BODY = re.compile(r"^(\s*)(?:return )?(?:@\w+(?:\([^)]*\))? )*(?:pub )?(?:destructure )?(?:linear )?(?:struct|enum|union)\b.*\{\s*$")
+out, inside, indent = [], False, None
+for line in open(path).read().split("\n"):
     if re.match(r"\S", line):
-        inside = bool(m and m.group(1) in names)
+        m = re.match(r"(?:pub(?:\(package\))? )?(?:const|fn) (\w+)\b", line)
+        inside, indent = bool(m and m.group(1) in names), None
+        if inside and (b := BODY.match(line)):
+            indent = len(b.group(1)) + 4
     elif inside:
-        mm = re.match(r"( {4}|\t)((?:unsafe )?fn |[a-z_]\w*: |const [A-Za-z_]\w*)", line)
-        if mm and not line.lstrip().startswith(("pub", "//", "@")):
-            field = re.match(r"[a-z_]\w*: ", line[len(mm.group(1)):])
-            line = mm.group(1) + "pub(package) " + (mut if field else "") + line[len(mm.group(1)):]
-        elif re.match(r"( {4}|\t)pub\(package\) [a-z_]\w*: ", line) and mut:
-            line = line.replace("pub(package) ", "pub(package) mut ", 1)
+        if indent is None and (b := BODY.match(line)):
+            indent = len(b.group(1)) + 4
+        elif indent is not None:
+            pad = " " * indent
+            if line.startswith(pad) and not line[indent:indent + 1].isspace() and not line.startswith(pad + ("pub", "//", "@", "}", ")")):
+                mm = re.match(r"((?:unsafe )?fn |const [A-Za-z_]\w*|([a-z_]\w*): )", line[indent:])
+                if mm:
+                    line = pad + "pub(package) " + (mut if mm.group(2) else "") + line[indent:]
+            elif mut and line.startswith(pad + "pub(package) ") and re.match(r"[a-z_]\w*: ", line[indent + 13:]):
+                line = pad + "pub(package) mut " + line[indent + 13:]
     out.append(line)
 open(path, "w").write("\n".join(out))
