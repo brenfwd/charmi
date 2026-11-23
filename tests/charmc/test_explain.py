@@ -83,6 +83,12 @@ class FormatTests(unittest.TestCase):
                 self.assertEqual(m.group(2), names.get(code), f"{code}.md: the name is the registered one")
                 self.assertEqual(list(parts(text)), PARTS, f"{code}.md: the parts are ## {', ## '.join(PARTS)}")
 
+    def test_explained_list_is_the_files(self) -> None:
+        with open(os.path.join(ROOT, "charmc", "src", "codes.charmi"), encoding="utf-8") as f:
+            listed = f.read().partition("pub const EXPLAINED")[2].partition("\n]")[0]
+        self.assertEqual(sorted(re.findall(r'"([A-Z]\d{4})"', listed)), sorted(explanations()),
+                         "codes.EXPLAINED (the footer's list) names exactly the files of charmc/explain")
+
     def test_spec_section_exists(self) -> None:
         for code, text in explanations().items():
             with self.subTest(code=code):

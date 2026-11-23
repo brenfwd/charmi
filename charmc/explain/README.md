@@ -1,8 +1,9 @@
 # Diagnostic explanations
 
 `charmi explain CODE` (or `charmi explain NAME`) prints the registry record of a code (charmc/src/codes.charmi)
-followed by `CODE.md` from this directory, which charmc embeds (`codes.EXPLANATIONS`).  A diagnostic whose code has
-a file here ends with `= for more: charmi explain CODE`.
+followed by `CODE.md` from this directory, which the CLI module charmc/src/explain.charmi embeds.  A new file
+also goes into `codes.EXPLAINED` (charmc/src/codes.charmi): a diagnostic whose code is listed there ends with
+`= for more: charmi explain CODE`.
 
 Each file is named after its code (`T0001.md`) and has exactly these parts, in this order:
 
