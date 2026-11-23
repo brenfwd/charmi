@@ -26,8 +26,8 @@
 // slices of D-3397.
 
 import std.build as build_info
-import std.collections.Deque
 import std.collections.List
+import std.collections.seq.Deque
 import std.crypto.error.CryptoError
 import std.crypto.hash
 import std.crypto.tls
@@ -54,12 +54,35 @@ import std.net
 import std.netcap
 import std.pipe
 import std.process
+import std.rpc.client
+import std.rpc.client.result_accepts
+import std.rpc.client.send_cancel_frame
 import std.rpc.dev_ca
 import std.rpc.dev_ca.DevCa
 import std.rpc.dev_ca.DevCaError
 import std.rpc.observe
 import std.rpc.scope
 import std.rpc.scope.ScopeError
+import std.rpc.server as serving
+import std.rpc.server.call_status_of
+import std.rpc.server.fault_call_status
+import std.rpc.server.fault_of
+import std.rpc.transport
+import std.rpc.transport.Accepted
+import std.rpc.transport.Conn
+import std.rpc.transport.POLL_FOREVER
+import std.rpc.transport.PRE_AUTH_EXCEEDED
+import std.rpc.transport.Stream
+import std.rpc.transport.Wire
+import std.rpc.transport.client_handshake
+import std.rpc.transport.client_tls
+import std.rpc.transport.host_of
+import std.rpc.transport.is_cert_refusal
+import std.rpc.transport.poll_readable
+import std.rpc.transport.poll_two
+import std.rpc.transport.tls_error
+import std.rpc.transport.wake_pipe_close
+import std.rpc.transport.wake_pipe_open
 import std.str
 import std.sys
 import std.testing
@@ -67,10 +90,116 @@ import std.thread
 import std.time
 import std.wire
 
+/// What a local client calls: an in-process server whose peers hold `Role`s (every `Server(B)` is one).  The reply
+/// is a new frame rather than an `&mut` buffer, so the call through `dyn` keeps none of the client's memory.
+pub(package) fn Handler(comptime Role: type) type { client.Handler(Role) }
+
+/// What a client's calls travel on: an in-process server (and who this client is to it), or a connection.
+pub(package) fn Link(comptime Role: type) type { client.Link(Role) }
+
+/// A client of an in-process server: `var kv = rpc.local(&mut server)`.  Calls are encoded and decoded as over a
+/// network, so a test against `rpc.local` exercises what `rpc.dial` will send.  `opts.identity` (default: an
+/// authenticated peer named `local` holding no role) or `opts.anonymous` is who this client is to the server.
+/// Inherits `server.clock` when `opts.clock` is `None`.
+pub fn local(
+    comptime SV: type,
+    server: &mut SV,
+    opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
+) Client(SV.Binding.Def) { client.local(SV, server, opts) }
+
+/// What a client does about deadlines when no scope says otherwise.
+pub(package) const CallDefaults = client.CallDefaults
+
+pub(package) fn defaults_of(comptime Role: type, opts: &ClientOptions(Role)) CallDefaults {
+    client.defaults_of(Role, opts)
+}
+
+/// The type `kv.name(..)` returns.
+pub fn Outcome(comptime B: type, comptime name: []u8) type { client.Outcome(B, name) }
+
+/// A client of the service `Svc`, whatever carries its calls: `rpc.local(&mut server)` (in-process) or
+/// `rpc.dial(env, Kv, "127.0.0.1:7000")?` (a connection).  One method per service method, the same on both:
+/// `kv.put("k1", 5)?`.  `deinit` closes the connection, if any.
+pub fn Client(comptime Svc: type) type { client.Client(Svc) }
+
+pub(package) fn decode_fault(body: []u8) Error!Fault { client.decode_fault(body) }
+
+pub(package) fn ParamsOf(comptime B: type, comptime idx: usize) type { client.ParamsOf(B, idx) }
+
+/// What the handler of method `idx` returns: the method's result, or for a list `[]T` possibly `Seq(T)`.
+pub(package) fn HandlerResult(comptime B: type, comptime idx: usize) type {
+    client.HandlerResult(B, idx)
+}
+
+pub const HealthStatus = client.HealthStatus
+
+/// The standard health service: serve it beside yours (`rpc.serve(&env, rpc.Health.bind(&mut state))?`) and probe
+/// it with `check`.  Open to any caller.
+pub const Health = client.Health
+
+/// The state `rpc.Health` reads: flip `status` to `NotServing` while draining.
+pub const HealthState = client.HealthState
+
+/// Serves `bound` (the in-process listener).  `rpc.serve(&env, Kv.bind(&mut store))?`.
+pub fn serve(
+    env: &Env,
+    comptime B: type,
+    bound: B,
+    opts: ServerOptions = ServerOptions {},
+) Error!Server(B) { serving.serve(env, B, bound, opts) }
+
+/// `serve` with an explicit allocator (for code that has no `Env`, tests).  Accepts an injected
+/// `opts.clock` for deterministic non-wall-clock tests of deadlines, latency histograms, and
+/// error rate limiting.
+pub fn serve_in(
+    alloc: mem.Allocator,
+    comptime B: type,
+    bound: B,
+    opts: ServerOptions = ServerOptions {},
+) Error!Server(B) { serving.serve_in(alloc, B, bound, opts) }
+
+pub fn Server(comptime B: type) type { serving.Server(B) }
+
+/// A listening socket (`rpc.listen`): TCP or unix, with the TLS configuration of `rpc.mtls`.  `close` it (a unix
+/// socket's file is removed).
+pub const Listener = transport.Listener
+
+/// Listens on `opts.listen` (a network address): `"127.0.0.1:0"` (the OS picks the port, see `local_addr`) or
+/// `"unix:/path"`.  The security is `opts.security`, else mTLS with the per-user dev CA.  Refuses plaintext off
+/// loopback (`PlaintextNotLoopback`) and the dev CA off loopback (`NeedPeers`) before any socket exists.
+pub fn listen(env: &Env, opts: ServerOptions = ServerOptions {}) Error!Listener {
+    transport.listen(env, opts)
+}
+
+/// `listen` with an explicit `Net` capability (tests without an `Env`): plaintext only, since mTLS reads its
+/// certificates through the `Env` (`BadOptions` otherwise).
+pub fn listen_with(capability: &net.Net, opts: ServerOptions) Error!Listener {
+    transport.listen_with(capability, opts)
+}
+
+/// Dials a network server (`"127.0.0.1:7000"`, `"unix:/path"`): `rpc.dial(env, Kv, "127.0.0.1:7000")?`.  The
+/// security is `opts.security`, else mTLS with the per-user dev CA, as for the server.
+pub fn dial(
+    env: &Env,
+    comptime Svc: type,
+    address: []u8,
+    options: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
+) Error!Client(Svc) { transport.dial(env, Svc, address, options) }
+
+/// `dial` with an explicit `Net` capability and allocator: plaintext only (`BadOptions` for mTLS, which reads its
+/// certificates through the `Env`).  Accepts an injected `opts.clock` for deterministic tests.
+pub fn dial_with(
+    capability: &net.Net,
+    alloc: mem.Allocator,
+    comptime Svc: type,
+    address: []u8,
+    opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
+) Error!Client(Svc) { transport.dial_with(capability, alloc, Svc, address, opts) }
+
 /// The longest frame a server accepts or a client sends (`ServerOptions.max_frame` lowers it).
 pub const MAX_FRAME: usize = 1048576
 
-const PROTO = wire.Protocol {
+pub(package) const PROTO = wire.Protocol {
     endian: .Big,
     varint: wire.VarKind.LEB,
     bools: .Strict,
@@ -141,8 +270,8 @@ pub const Cancel = struct {
 }
 
 // 1-byte client->server network frame discriminator on `Conn` (`Server.handle` still accepts plain `Call` bytes).
-const WIRE_CALL: u8 = 0
-const WIRE_CANCEL: u8 = 1
+pub(package) const WIRE_CALL: u8 = 0
+pub(package) const WIRE_CANCEL: u8 = 1
 
 // -- errors --------------------------------------------------------------------
 
@@ -267,7 +396,7 @@ pub fn Grant(comptime Role: type) type {
 /// `Grant.peer` for every authenticated peer.
 pub const ANY_PEER = "*"
 
-fn roles_of(comptime Role: type, grants: []Grant(Role), name: []u8) []Role {
+pub(package) fn roles_of(comptime Role: type, grants: []Grant(Role), name: []u8) []Role {
     var any: []Role = &[]
     var found_any = false
     for g in grants {
@@ -300,10 +429,10 @@ pub fn Peer(comptime Role: type) type {
     struct {
         /// The SPIFFE id of an mTLS peer whose leaf has one (`spiffe://dev.local/user/1000`), else `spki:<hex>`;
         /// a test identity's name; `anonymous`.
-        name: []u8,
-        roles: []Role,
-        authenticated: bool,
-        how: PeerHow,
+        pub(package) mut name: []u8,
+        pub(package) mut roles: []Role,
+        pub(package) mut authenticated: bool,
+        pub(package) mut how: PeerHow,
 
         pub fn name(self: &Self) []u8 { self.name }
         pub fn is_authenticated(self: &Self) bool { self.authenticated }
@@ -317,8 +446,8 @@ pub fn Peer(comptime Role: type) type {
 /// cannot be called from a `Reader` handler (T0001 naming both).
 pub fn Auth(comptime Role: type, comptime level: ?Role) type {
     struct {
-        peer: Peer(Role),
-        slot: scope.BorrowedSlot,
+        pub(package) mut peer: Peer(Role),
+        pub(package) mut slot: scope.BorrowedSlot,
 
         pub fn peer(self: &Self) &Peer(Role) { &self.peer }
         /// This call's scope: `remaining`/`is_cancelled`/`is_done`/`check`/`trace`.  Pass it to a
@@ -331,7 +460,12 @@ pub fn Auth(comptime Role: type, comptime level: ?Role) type {
     }
 }
 
-fn has_role(comptime Role: type, peer: &Peer(Role), role: Role) bool {
+// A face for sibling modules: the pre-check skips the private `has_role_unchecked`.
+pub(package) fn has_role(comptime Role: type, peer: &Peer(Role), role: Role) bool {
+    has_role_unchecked(Role, peer, role)
+}
+
+fn has_role_unchecked(comptime Role: type, peer: &Peer(Role), role: Role) bool {
     comptime if Role == PeerRole { return peer.authenticated }
     for i in 0..peer.roles.len {
         if *(peer.roles.get(i) ?? return false) == role { return true }
@@ -468,7 +602,7 @@ fn check_service(comptime S: type, comptime Role: type) void {
 
 /// The role method `idx` requires: `None` for `@rpc.public`, the `@rpc.requires` role, or `Peer` for a method of
 /// a service with no roles.
-fn level_of(comptime S: type, comptime Role: type, comptime idx: usize) ?Role {
+pub(package) fn level_of(comptime S: type, comptime Role: type, comptime idx: usize) ?Role {
     const f = S.fields[idx]
     comptime if f.annotation(public).is_some() { return None }
     comptime if f.annotation(requires).is_some() {
@@ -477,11 +611,11 @@ fn level_of(comptime S: type, comptime Role: type, comptime idx: usize) ?Role {
     Some(role_named(Role, "Peer"))
 }
 
-fn level_role(comptime Role: type, comptime level: ?Role) Role {
+pub(package) fn level_role(comptime Role: type, comptime level: ?Role) Role {
     level ?? build_variant(Role.variants[0])
 }
 
-fn index_of(comptime S: type, comptime name: []u8) usize {
+pub(package) fn index_of(comptime S: type, comptime name: []u8) usize {
     comptime if not has_method(S, name) {
         @compile_error(
             text.fmt(
@@ -524,7 +658,7 @@ fn method_list_from(comptime S: type, comptime i: usize) []u8 {
 
 // -- the impl check ------------------------------------------------------------
 
-fn is_result(comptime R: type) bool {
+pub(package) fn is_result(comptime R: type) bool {
     comptime if R.kind_of == TypeKind.Enum { enum_is_result(R) } else { false }
 }
 
@@ -537,12 +671,12 @@ fn enum_is_result(comptime R: type) bool {
 }
 
 /// The success type of a method's result: `T` of `E!T`, or the result itself.
-fn Value(comptime R: type) type {
+pub(package) fn Value(comptime R: type) type {
     comptime if is_result(R) { R.variants[0].payload } else { R }
 }
 
 /// The service's error type of a method's result: `E` of `E!T`, or `NoError`.
-fn Failure(comptime R: type) type {
+pub(package) fn Failure(comptime R: type) type {
     comptime if is_result(R) { R.variants[1].payload } else { NoError }
 }
 
@@ -567,7 +701,7 @@ fn param_text(comptime f: Field, comptime i: usize) []u8 {
     }
 }
 
-fn handler_decl_ty(comptime I: type, comptime name: []u8) type {
+pub(package) fn handler_decl_ty(comptime I: type, comptime name: []u8) type {
     comptime for d in I.decls {
         comptime if d.name == name { return d.ty }
     }
@@ -583,7 +717,7 @@ fn has_decl(comptime I: type, comptime name: []u8) bool {
 
 /// Whether the handler of method `idx` takes the `auth` proof (it is the one parameter between `self` and the
 /// wire parameters); the impl check made sure the count is one of the two.
-fn takes_auth(comptime Svc: type, comptime I: type, comptime idx: usize) bool {
+pub(package) fn takes_auth(comptime Svc: type, comptime I: type, comptime idx: usize) bool {
     const f = Svc.Spec.fields[idx]
     handler_decl_ty(I, f.name).params.fields.len == f.ty.params.fields.len + 2
 }
@@ -683,7 +817,7 @@ pub fn Bound(comptime Svc: type, comptime I: type) type {
     struct {
         pub const Def = Svc
         pub const Impl = I
-        impl: &mut I,
+        pub(package) mut impl: &mut I,
     }
 }
 
@@ -693,7 +827,7 @@ pub fn Bound(comptime Svc: type, comptime I: type) type {
 pub const MAX_LIST: usize = MAX_FRAME
 
 /// True for a list `[]T` other than a byte string.
-fn is_list(comptime T: type) bool {
+pub(package) fn is_list(comptime T: type) bool {
     comptime if T.kind_of != TypeKind.Slice { return false }
     T != []u8
 }
@@ -745,7 +879,7 @@ pub fn SeqBuilder(comptime T: type) type {
 
 /// What a caller receives for a value the handler returns as `T`: a list `[]T` arrives as `Seq(T)` (decoding a
 /// list in place needs no allocation), everything else as itself.
-fn Received(comptime T: type) type {
+pub(package) fn Received(comptime T: type) type {
     comptime if is_list(T) { Seq(T.child) } else { T }
 }
 
@@ -766,26 +900,34 @@ fn Arg(comptime T: type) type {
     }
 }
 
-fn put_arg(comptime T: type, v: &T, out: &mut wire.Out) Error!void {
+// A face for sibling modules: the pre-check skips the private `put_arg_unchecked`.
+pub(package) fn put_arg(comptime T: type, v: &T, out: &mut wire.Out) Error!void {
+    put_arg_unchecked(T, v, out)
+}
+
+fn put_arg_unchecked(comptime T: type, v: &T, out: &mut wire.Out) Error!void {
     let a = Arg(T) { v: *v }
     wire.encode(PROTO, Arg(T), &a, out)?
     Ok()
 }
 
-fn get_arg(comptime T: type, data: []u8, r: &mut wire.In) Error!T {
+pub(package) fn get_arg(comptime T: type, data: []u8, r: &mut wire.In) Error!T {
     let a = wire.read(PROTO, Arg(T), data, r)?
     Ok(a.v)
 }
 
-fn put_args(comptime P: type, args: &P, out: &mut wire.Out) Error!void {
+pub(package) fn put_args(comptime P: type, args: &P, out: &mut wire.Out) Error!void {
     comptime for e in P.fields {
         put_arg(e.ty, &@field(*args, e.name), out)?
     }
     Ok()
 }
 
+// A face for sibling modules: the pre-check skips the private `get_args_unchecked`.
+pub(package) fn get_args(comptime P: type, data: []u8) Error!P { get_args_unchecked(P, data) }
+
 /// Reads the parameter tuple `P` from `data`, all of it.
-fn get_args(comptime P: type, data: []u8) Error!P {
+fn get_args_unchecked(comptime P: type, data: []u8) Error!P {
     var r = wire.In { pos: 0 }
     let args = build(P, fn (comptime e) { get_arg(e.ty, data, &mut r)? })
     if r.remaining(data) != 0 { return Err(Error.Malformed) }
@@ -972,2409 +1114,11 @@ pub fn ClientOptions(comptime Role: type) type {
 
 // -- transports: byte streams under a pipe stack ---------------------------------
 
-/// Frames on the wire: a 4-byte big-endian length, then the encoded envelope.
-const FRAME = wire.Framing { prefix: .U32, max_bytes: None, min: 1, max: MAX_FRAME }
-
-/// The connection's pipe stack: the framing layer.  A `Security` that seals (A1, N1) adds its layer below it.
-const FrameStack = pipe.Stack(struct { pub framing: pipe.Framed(PROTO, FRAME) })
-
-/// A connected byte stream, whichever transport made it.
-const Stream = @satisfies(io.Reader, io.Writer) linear enum {
-    Tcp(net.TcpStream),
-    Unix(net.UnixStream),
-
-    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
-        match self {
-            Stream.Tcp(s) => s.read(buf),
-            Stream.Unix(s) => s.read(buf),
-        }
-    }
-
-    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
-        match self {
-            Stream.Tcp(s) => s.write(buf),
-            Stream.Unix(s) => s.write(buf),
-        }
-    }
-
-    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
-
-    pub fn raw_fd(self: &Self) i32 {
-        match self {
-            Stream.Tcp(s) => s.raw_fd(),
-            Stream.Unix(s) => s.raw_fd(),
-        }
-    }
-
-    @release
-    pub fn close(self: Self) void {
-        match self {
-            Stream.Tcp(s) => s.close(),
-            Stream.Unix(s) => s.close(),
-        }
-    }
-}
-
-/// A raw stream with a read budget: the bytes a peer may send before its handshake finishes
-/// (`limits.pre_auth.handshake`).  `None` once the handshake is done.
-const Budgeted = @satisfies(io.Reader, io.Writer) linear struct {
-    inner: Stream,
-    budget: ?usize,
-
-    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
-        let n = self.inner.read(buf)?
-        if self.budget is Some(left) {
-            if n > left { return Err(io.IoError.Os(PRE_AUTH_EXCEEDED)) }
-            self.budget = Some(left - n)
-        }
-        Ok(n)
-    }
-
-    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize { self.inner.write(buf) }
-
-    pub fn write_all(self: &mut Self, buf: []u8) io.IoError!void {
-        var done: usize = 0
-        while done < buf.len {
-            let n = self.inner.write(buf.slice(done, buf.len) ?? return Ok())?
-            if n == 0 { return Err(io.IoError.Short) }
-            done +%= n
-        }
-        Ok()
-    }
-
-    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
-
-    pub fn raw_fd(self: &Self) i32 { self.inner.raw_fd() }
-
-    @release
-    pub fn close(self: Self) void {
-        let Budgeted { inner, budget: _ } = self
-        inner.close()
-    }
-}
-
-const TlsStream = tls.stream.Stream(Budgeted)
-
-// The errno a TLS read reports when the peer refused our certificate (an alert about it), so the framing layer's
-// `IoError` still says "unauthenticated": EACCES.
-const PEER_REFUSED: i32 = 13
-// The errno a handshake reports past `limits.pre_auth.handshake`: EMSGSIZE.
-const PRE_AUTH_EXCEEDED: i32 = 90
-// TLS alerts about a certificate (RFC 8446 section 6.2): bad_certificate .. unknown_ca, access_denied,
-// certificate_required.
-const CERT_ALERT_FIRST: u32 = 42
-const CERT_ALERT_LAST: u32 = 49
-const ALERT_CERTIFICATE_REQUIRED: u32 = 116
-
-// True when a TLS failure is about a certificate: ours refused by the peer, or the peer's refused here.
-fn is_cert_refusal(e: &TlsError) bool {
-    match *e {
-        TlsError.CertVerify(_) => true,
-        TlsError.Rejected => true,
-        TlsError.Handshake(f) => match f.kind {
-            HandshakeKind.NoPeerCertificate => true,
-            HandshakeKind.PeerAlert(n) => (n >= CERT_ALERT_FIRST and n <= CERT_ALERT_LAST) or
-                n == ALERT_CERTIFICATE_REQUIRED,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn tls_error(e: &TlsError) Error {
-    if is_cert_refusal(e) { return Error.Unauthenticated }
-    match *e {
-        TlsError.Io(io.IoError.Os(PRE_AUTH_EXCEEDED)) => Error.TooLarge,
-        TlsError.Io(inner) => Error.Io(inner),
-        TlsError.Closed => Error.Closed,
-        _ => Error.Handshake,
-    }
-}
-
-/// The byte stream frames travel on: plaintext, or TLS over the raw stream.
-const Wire = @satisfies(io.Reader, io.Writer) linear enum {
-    Plain(Stream),
-    Tls(TlsStream),
-
-    pub fn read(self: &mut Self, buf: []mut u8) io.IoError!usize {
-        match self {
-            Wire.Plain(s) => s.read(buf),
-            Wire.Tls(s) => match s.recv(buf) {
-                Ok(n) => Ok(n),
-                Err(e) => if is_cert_refusal(&e) {
-                    Err(io.IoError.Os(PEER_REFUSED))
-                } else {
-                    Err(tls.stream.io_error_of(e))
-                },
-            },
-        }
-    }
-
-    pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
-        match self {
-            Wire.Plain(s) => s.write(buf),
-            Wire.Tls(s) => s.write(buf),
-        }
-    }
-
-    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
-
-    pub fn raw_fd(self: &mut Self) i32 {
-        match self {
-            Wire.Plain(s) => s.raw_fd(),
-            Wire.Tls(s) => s.transport().raw_fd(),
-        }
-    }
-
-    @release
-    pub fn close(self: Self) void {
-        match self {
-            Wire.Plain(s) => s.close(),
-            Wire.Tls(s) => s.close(),
-        }
-    }
-
-    // Whether bytes read from the socket wait above it (TLS reads ahead whole chunks), where a poll
-    // of the socket cannot see them.
-    fn has_buffered_input(self: &Self) bool {
-        match self {
-            Wire.Plain(_) => false,
-            Wire.Tls(s) => s.has_buffered_input(),
-        }
-    }
-}
-
-/// What a framing failure means to a caller: a refused frame is `TooLarge`, a stream cut inside one `Closed`.
-fn frame_error(e: pipe.Error) Error {
-    match e {
-        pipe.Error.Io(io.IoError.Os(PEER_REFUSED)) => Error.Unauthenticated,
-        pipe.Error.Io(io_err) => Error.Io(io_err),
-        pipe.Error.OutOfMemory => Error.Alloc,
-        pipe.Error.StreamEnd(_) => Error.Closed,
-        _ => Error.TooLarge,
-    }
-}
-
-/// One connection: its byte stream and the stack that frames it.
-const Conn = linear struct {
-    stream: Wire,
-    stack: FrameStack,
-
-    fn open(alloc: mem.Allocator, stream: Wire, max_frame: usize) Conn {
-        var stack = FrameStack.init(alloc)
-        stack.limit_reads(max_frame)
-        Conn { stream: stream, stack: stack }
-    }
-
-    fn raw_fd(self: &mut Self) i32 { self.stream.raw_fd() }
-
-    // Whether a read may find bytes without the socket becoming readable: a poll of `raw_fd` alone
-    // would wait for input that already arrived.
-    fn has_buffered_input(self: &Self) bool { self.stream.has_buffered_input() }
-
-    /// Returns a buffered frame already in the pipe stack without reading the socket, else `None`.
-    fn try_read_buffered(self: &mut Self) Error!?[]u8 {
-        match self.stack.next() {
-            Ok(frame) => Ok(frame),
-            Err(e) => Err(frame_error(e)),
-        }
-    }
-
-    /// The next frame (a view, valid until the next call), or None when the peer closed between frames.
-    fn read_frame(self: &mut Self) Error!?[]u8 {
-        match self.stack.read_frame(&mut self.stream) {
-            Ok(frame) => Ok(frame),
-            Err(e) => Err(frame_error(e)),
-        }
-    }
-
-    fn write_frame(self: &mut Self, body: []u8) Error!void {
-        if body.len > MAX_FRAME { return Err(Error.TooLarge) }
-        if self.stack.write_frame(body) is Err(e) { return Err(frame_error(e)) }
-        match self.stack.send_to(&mut self.stream) {
-            Ok(_) => Ok(),
-            Err(e) => Err(frame_error(e)),
-        }
-    }
-
-    @release
-    fn close(self: Self) void {
-        let Conn { stream, stack } = self
-        stack.deinit()
-        stream.close()
-    }
-}
-
-// `poll(2)` on one descriptor for POLLIN (1); retries on EINTR.
-fn poll_readable(fd: i32, timeout_ms: i32) bool {
-    var pfd: [_]i32 = [fd, 1]
-    loop {
-        // SAFETY: `pfd` is one writable `struct pollfd { int fd; short events; short revents; }`.
-        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, timeout_ms) }
-        if r > 0 { return true }
-        if r == 0 { return false }
-        if sys.errno() != sys.EINTR { return true }
-    }
-}
-
-// A `poll(2)` timeout that never expires.
-const POLL_FOREVER: i32 = 0 - 1
-
-// `poll(2)` on two descriptors (`fd_a` and `fd_b`) for POLLIN (1), for up to `timeout_ms`
-// (`POLL_FOREVER`: until one is ready).
-fn poll_two(fd_a: i32, fd_b: i32, timeout_ms: i32) (bool, bool) {
-    var pfds: [_]i32 = [fd_a, 1, fd_b, 1]
-    loop {
-        // SAFETY: `pfds` is two writable `struct pollfd` structs.
-        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfds as *mut [4]i32), 2, timeout_ms) }
-        if r == 0 { return (false, false) }
-        if r > 0 {
-            let rev_a = (pfds[1] >> 16) & 0xffff
-            let rev_b = (pfds[3] >> 16) & 0xffff
-            return (rev_a != 0, rev_b != 0)
-        }
-        if r < 0 and sys.errno() == sys.EINTR { continue }
-        return (false, true)
-    }
-}
-
-fn wake_pipe_open() ?(i32, i32) {
-    var fds: [_]i32 = [0 - 1, 0 - 1]
-    // SAFETY: `fds` holds two writable `i32` slots.
-    if unsafe { sys.pipe_cloexec(@bit_cast(*mut i32, &mut fds as *mut [2]i32)) } != 0 {
-        return None
-    }
-    Some((fds[0], fds[1]))
-}
-
-fn wake_pipe_close(rfd: i32, wfd: i32) void {
-    // SAFETY: `rfd` and `wfd` are owned file descriptors opened by `wake_pipe_open` (or -1 if unset).
-    if rfd >= 0 { let _ = unsafe { sys.close(rfd) } }
-    if wfd >= 0 { let _ = unsafe { sys.close(wfd) } }
-}
-
-// A listening socket: TCP or unix.
-const Socket = linear enum {
-    Tcp(net.TcpListener),
-    Unix(net.UnixListener),
-
-    fn accept(self: &mut Self) Error!Stream {
-        match self {
-            Socket.Tcp(l) => Ok(Stream.Tcp(l.accept()?)),
-            Socket.Unix(l) => Ok(Stream.Unix(l.accept()?)),
-        }
-    }
-
-    fn close(self: Self) void {
-        match self {
-            Socket.Tcp(l) => l.close(),
-            Socket.Unix(l) => l.close(),
-        }
-    }
-}
-
-/// An accepted connection and who is on the other end (the name a `Peer` borrows).
-const Accepted = linear struct {
-    conn: Conn,
-    name: List(u8),
-    how: PeerHow,
-}
-
-/// A listening socket (`rpc.listen`): TCP or unix, with the TLS configuration of `rpc.mtls`.  `close` it (a unix
-/// socket's file is removed).
-pub const Listener = linear struct {
-    socket: Socket,
-    tls: ?ServerConfig,
-    handshake_budget: usize,
-
-    /// The TCP address the listener is bound to (its port when `listen:` said 0); None for a unix socket.
-    pub fn local_addr(self: &Self) ?net.SocketAddr {
-        match &self.socket {
-            Socket.Tcp(l) => l.local_addr().ok(),
-            Socket.Unix(_) => None,
-        }
-    }
-
-    @release
-    pub fn close(self: Self) void {
-        let Listener { socket, tls: config, handshake_budget: _ } = self
-        socket.close()
-        if config is Some(c) { c.deinit() }
-    }
-
-    // Runs the handshake on a freshly accepted stream; plaintext has none and an anonymous peer.
-    fn secure(self: &Self, alloc: mem.Allocator, raw: Stream, max_frame: usize) Error!Accepted {
-        let config = (&self.tls) ?? return Ok(Accepted {
-                conn: Conn.open(alloc, Wire.Plain(raw), max_frame),
-                name: List(u8).init(alloc),
-                how: PeerHow.Anonymous,
-            })
-        let session = match config.session() {
-            Ok(s) => s,
-            Err(e) => {
-                raw.close()
-                return Err(tls_error(&e))
-            },
-        }
-        var s = TlsStream.new(session, Budgeted { inner: raw, budget: Some(self.handshake_budget) })
-        if s.handshake() is Err(e) {
-            s.close()
-            return Err(tls_error(&e))
-        }
-        s.transport().budget = None
-        var name = List(u8).init(alloc)
-        match peer_identity(alloc, &s, &mut name) {
-            Ok(digest) => Ok(Accepted {
-                conn: Conn.open(alloc, Wire.Tls(s), max_frame),
-                name: name,
-                how: PeerHow.MutualTls(digest),
-            }),
-            Err(e) => {
-                name.deinit()
-                s.close()
-                Err(e)
-            },
-        }
-    }
-}
-
-// The identity of a verified mTLS client: the SPKI digest of its leaf, and its name (the SPIFFE id, else
-// `spki:<hex>`) appended to `name`.  A leaf with more than one SPIFFE URI SAN is refused (invariant 13).
-fn peer_identity(
-    alloc: mem.Allocator,
-    @noescape s: &TlsStream,
-    name: &mut List(u8),
-) Error!SpkiDigest {
-    let peer = s.peer_in(alloc)? ?? return Err(Error.Unauthenticated)
-    let r = identity_of(alloc, &peer, name)
-    peer.deinit()
-    r
-}
-
-fn identity_of(
-    alloc: mem.Allocator,
-    @noescape peer: &tls.Peer,
-    name: &mut List(u8),
-) Error!SpkiDigest {
-    let leaf = peer.chain.leaf() ?? return Err(Error.Unauthenticated)
-    let r = leaf_identity(alloc, &leaf, name)
-    leaf.deinit()
-    r
-}
-
-fn leaf_identity(
-    alloc: mem.Allocator,
-    @noescape leaf: &x509.Cert,
-    name: &mut List(u8),
-) Error!SpkiDigest {
-    let sans = leaf.sans(alloc)?
-    var spiffe: usize = 0
-    var at: usize = 0
-    for i in 0..sans.len() {
-        if sans.kind(i) == x509.SanKind.Uri and mem.starts_with(sans.value(i), "spiffe://") {
-            spiffe +%= 1
-            at = i
-        }
-    }
-    if spiffe > 1 {
-        sans.deinit()
-        return Err(Error.Unauthenticated)
-    }
-    defer var der = List(u8).init(alloc)
-    let key = match leaf.public_key() {
-        Ok(k) => k,
-        Err(e) => {
-            sans.deinit()
-            return Err(Error.Crypto(e))
-        },
-    }
-    let encoded = key.to_spki_der(&mut der)
-    key.deinit()
-    let digest = hash.sha256(&der)
-    let named = if spiffe == 1 {
-        name.extend_from_slice(sans.value(at))
-    } else {
-        push_spki_name(name, &digest)
-    }
-    sans.deinit()
-    encoded?
-    match named {
-        Ok(_) => Ok(*digest.as_bytes()),
-        Err(_) => Err(Error.Alloc),
-    }
-}
-
-fn push_spki_name(name: &mut List(u8), digest: &hash.Digest(32)) mem.AllocError!void {
-    name.extend_from_slice("spki:")?
-    let h = digest.hex()
-    name.extend_from_slice(&h)
-}
-
-/// Listens on `opts.listen` (a network address): `"127.0.0.1:0"` (the OS picks the port, see `local_addr`) or
-/// `"unix:/path"`.  The security is `opts.security`, else mTLS with the per-user dev CA.  Refuses plaintext off
-/// loopback (`PlaintextNotLoopback`) and the dev CA off loopback (`NeedPeers`) before any socket exists.
-pub fn listen(env: &Env, opts: ServerOptions = ServerOptions {}) Error!Listener {
-    let endpoint = Endpoint.parse(opts.listen)?
-    check_security(&endpoint, &opts.security)?
-    let security = effective_security(&opts.security)
-    let config = match security.mtls {
-        Some(m) => Some(server_tls(env, &m)?),
-        None => None,
-    }
-    bind_listener(env.net(), &endpoint, config, opts.limits.pre_auth.handshake)
-}
-
-/// `listen` with an explicit `Net` capability (tests without an `Env`): plaintext only, since mTLS reads its
-/// certificates through the `Env` (`BadOptions` otherwise).
-pub fn listen_with(capability: &net.Net, opts: ServerOptions) Error!Listener {
-    let endpoint = Endpoint.parse(opts.listen)?
-    check_security(&endpoint, &opts.security)?
-    if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
-    bind_listener(capability, &endpoint, None, opts.limits.pre_auth.handshake)
-}
-
-fn bind_listener(
-    capability: &net.Net,
-    endpoint: &Endpoint,
-    config: ?ServerConfig,
-    handshake_budget: usize,
-) Error!Listener {
-    let socket = match *endpoint {
-        Endpoint.Tcp(addr) => net.TcpListener.bind_addr(capability, addr).map(Socket.Tcp),
-        Endpoint.Unix(path) => net.UnixListener.bind(capability, path).map(Socket.Unix),
-        Endpoint.Local => Err(io.IoError.Os(0)),
-    }
-    match socket {
-        Ok(sock) => Ok(Listener { socket: sock, tls: config, handshake_budget: handshake_budget }),
-        Err(e) => {
-            if config is Some(c) { c.deinit() }
-            if endpoint.is_network() { Err(Error.Io(e)) } else { Err(Error.BadOptions) }
-        },
-    }
-}
-
-// The dev CA `m` names, refused in a release build unless it allows it.
-fn open_dev_ca(env: &Env, m: &Mtls) Error!DevCa {
-    let opts = dev_ca.DevCaOptions { allow_in_release: m.allow_dev_ca_in_release }
-    match m.dev_ca_dir {
-        Some(dir) => {
-            dev_ca.check_profile(build_info.profile(), opts)?
-            Ok(DevCa.open_in(env.fs(), env.allocator(), dir, dev_ca.now_secs(env))?)
-        },
-        None => Ok(DevCa.open(env, opts)?),
-    }
-}
-
-// This side's identity and the roots that sign the other side: issued by the dev CA, or read from `m`'s files.
-fn credentials(env: &Env, m: &Mtls, server: bool) Error!(Identity, Roots) {
-    let alloc = env.allocator()
-    if m.uses_dev_ca() {
-        let ca = open_dev_ca(env, m)?
-        let now = dev_ca.now_secs(env)
-        let id = if server {
-            ca.server_identity(alloc, now)
-        } else {
-            ca.client_identity(alloc, now)
-        }
-        let roots = ca.roots()
-        ca.deinit()
-        return match id {
-            Ok(i) => pair(i, roots),
-            Err(e) => {
-                if roots is Ok(r) { r.deinit() }
-                Err(Error.DevCa(e))
-            },
-        }
-    }
-    let cert_file = m.cert_file ?? return Err(Error.BadOptions)
-    let key_file = m.key_file ?? return Err(Error.BadOptions)
-    let roots_file = m.roots_file ?? return Err(Error.BadOptions)
-    var cert = dev_ca.read_text(env.fs(), alloc, cert_file)?
-    var key = match dev_ca.read_text(env.fs(), alloc, key_file) {
-        Ok(k) => k,
-        Err(e) => {
-            cert.deinit()
-            return Err(Error.DevCa(e))
-        },
-    }
-    let id = Identity.from_pem(alloc, &cert, &key)
-    dev_ca.wipe(&mut key)
-    key.deinit()
-    cert.deinit()
-    pair(id?, Roots.from_pem_file(roots_file))
-}
-
-fn pair(id: Identity, roots: CryptoError!Roots) Error!(Identity, Roots) {
-    match roots {
-        Ok(r) => Ok((id, r)),
-        Err(e) => {
-            id.deinit()
-            Err(Error.Crypto(e))
-        },
-    }
-}
-
-fn server_tls(env: &Env, m: &Mtls) Error!ServerConfig {
-    let (id, roots) = credentials(env, m, true)?
-    let protos: [_][]u8 = [ALPN]
-    Ok(
-        ServerConfig
-            .builder(env.allocator())
-            .identity(id)
-            .client_auth(ClientAuth.Require(roots))
-            .alpn(&protos)
-            .build()?,
-    )
-}
-
-fn client_tls(env: &Env, m: &Mtls) Error!ClientConfig {
-    let (id, roots) = credentials(env, m, false)?
-    let protos: [_][]u8 = [ALPN]
-    Ok(ClientConfig.builder(env.allocator()).roots(roots).identity(id).alpn(&protos).build()?)
-}
-
-/// The host a client checks the server's certificate against: the address without its port (`[::1]:7000` is
-/// `::1`); a unix socket's server is `localhost`.
-fn host_of(endpoint: &Endpoint, address: []u8) []u8 {
-    match *endpoint {
-        Endpoint.Tcp(_) => {
-            var end = address.len
-            while end > 0 {
-                end -= 1
-                if address[end] == b':' { break }
-            }
-            let host = address.slice(0, end) ?? return address
-            if mem.starts_with(host, "[") and mem.ends_with(host, "]") {
-                return host.slice(1, host.len -% 1) ?? host
-            }
-            host
-        },
-        _ => "localhost",
-    }
-}
-
-/// Dials a network server (`"127.0.0.1:7000"`, `"unix:/path"`): `rpc.dial(env, Kv, "127.0.0.1:7000")?`.  The
-/// security is `opts.security`, else mTLS with the per-user dev CA, as for the server.
-pub fn dial(
-    env: &Env,
-    comptime Svc: type,
-    address: []u8,
-    options: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
-) Error!Client(Svc) {
-    var opts = options
-    if opts.clock is None { opts.clock = Some(env.clock()) }
-    let endpoint = Endpoint.parse(address)?
-    check_security(&endpoint, &opts.security)?
-    let config = match effective_security(&opts.security).mtls {
-        Some(m) => Some(client_tls(env, &m)?),
-        None => None,
-    }
-    connect_secured(
-        env.net(),
-        env.allocator(),
-        Svc,
-        &endpoint,
-        host_of(&endpoint, address),
-        config,
-        opts.max_frame,
-        defaults_of(Svc.Roles, &opts),
-        opts.observer,
-    )
-}
-
-/// `dial` with an explicit `Net` capability and allocator: plaintext only (`BadOptions` for mTLS, which reads its
-/// certificates through the `Env`).  Accepts an injected `opts.clock` for deterministic tests.
-pub fn dial_with(
-    capability: &net.Net,
-    alloc: mem.Allocator,
-    comptime Svc: type,
-    address: []u8,
-    opts: ClientOptions(Svc.Roles) = ClientOptions(Svc.Roles) {},
-) Error!Client(Svc) {
-    let endpoint = Endpoint.parse(address)?
-    check_security(&endpoint, &opts.security)?
-    if effective_security(&opts.security).mtls is Some(_) { return Err(Error.BadOptions) }
-    connect_secured(
-        capability,
-        alloc,
-        Svc,
-        &endpoint,
-        "",
-        None,
-        opts.max_frame,
-        defaults_of(Svc.Roles, &opts),
-        opts.observer,
-    )
-}
-
-fn connect_secured(
-    capability: &net.Net,
-    alloc: mem.Allocator,
-    comptime Svc: type,
-    endpoint: &Endpoint,
-    host: []u8,
-    config: ?ClientConfig,
-    max_frame: usize,
-    defaults: CallDefaults,
-    obs: ?ObserverSink,
-) Error!Client(Svc) {
-    let connected = match *endpoint {
-        Endpoint.Tcp(addr) => net.TcpStream.connect(capability, addr).map(Stream.Tcp),
-        Endpoint.Unix(path) => net.UnixStream.connect(capability, path).map(Stream.Unix),
-        Endpoint.Local => Err(io.IoError.Os(0)),
-    }
-    let raw = match connected {
-        Ok(r) => r,
-        Err(e) => {
-            if config is Some(c) { c.deinit() }
-            if endpoint.is_network() {
-                return Err(Error.Io(e))
-            } else {
-                return Err(Error.BadOptions)
-            }
-        },
-    }
-    let stream = match config {
-        None => Wire.Plain(raw),
-        Some(c) => {
-            let secured = client_handshake(&c, raw, host)
-            c.deinit()
-            Wire.Tls(secured?)
-        },
-    }
-    Ok(
-        Client(Svc).over(
-            alloc,
-            Link(Svc.Roles).Net(Conn.open(alloc, stream, max_frame)),
-            max_frame,
-            defaults,
-            obs,
-            "remote",
-        ),
-    )
-}
-
-fn client_handshake(config: &ClientConfig, raw: Stream, host: []u8) Error!TlsStream {
-    let session = match config.session(host) {
-        Ok(s) => s,
-        Err(e) => {
-            raw.close()
-            return Err(tls_error(&e))
-        },
-    }
-    var s = TlsStream.new(session, Budgeted { inner: raw, budget: Some(PreAuth {}.handshake) })
-    match s.handshake() {
-        Ok(_) => {
-            s.transport().budget = None
-            Ok(s)
-        },
-        Err(e) => {
-            s.close()
-            Err(tls_error(&e))
-        },
-    }
-}
-
 // -- the server ----------------------------------------------------------------
-
-/// Serves `bound` (the in-process listener).  `rpc.serve(&env, Kv.bind(&mut store))?`.
-pub fn serve(
-    env: &Env,
-    comptime B: type,
-    bound: B,
-    opts: ServerOptions = ServerOptions {},
-) Error!Server(B) {
-    var o = opts
-    if o.clock is None { o.clock = Some(env.clock()) }
-    serve_in(env.allocator(), B, bound, o)
-}
-
-/// `serve` with an explicit allocator (for code that has no `Env`, tests).  Accepts an injected
-/// `opts.clock` for deterministic non-wall-clock tests of deadlines, latency histograms, and
-/// error rate limiting.
-pub fn serve_in(
-    alloc: mem.Allocator,
-    comptime B: type,
-    bound: B,
-    opts: ServerOptions = ServerOptions {},
-) Error!Server(B) {
-    comptime assert_free(B)
-    if opts.max_frame == 0 or opts.max_frame > MAX_FRAME { return Err(Error.BadOptions) }
-    if opts.limits.pre_auth.frame == 0 { return Err(Error.BadOptions) }
-    let endpoint = Endpoint.parse(opts.listen)?
-    check_security(&endpoint, &opts.security)?
-    let limiter: ?log.RateLimiter = match opts.clock {
-        Some(c) => Some(log.RateLimiter.init(c, opts.error_rate_per_sec, opts.error_rate_burst)),
-        None => None,
-    }
-    const M: usize = B.Def.METHODS
-    const SC: usize = CallStatus.COUNT
-    const NB: usize = 12
-    Ok(Server(B) {
-        bound: bound,
-        alloc: alloc,
-        max_frame: opts.max_frame,
-        next_id: 1,
-        clock: opts.clock,
-        observer: opts.observer,
-        log_errors: opts.log_errors,
-        log_app_errors: opts.log_app_errors,
-        error_log: opts.error_log,
-        err_limiter: limiter,
-        err_suppressed: 0,
-        calls: [[0u64] ** SC] ** M,
-        in_flight: [0i64] ** M,
-        req_bytes: [0u64] ** M,
-        resp_bytes: [0u64] ** M,
-        hist_buckets: [[0u64] ** NB] ** M,
-        hist_count: [0u64] ** M,
-        hist_sum: [0.0f64] ** M,
-    })
-}
-
-/// Stack size of a call's watcher task: it only reads frames and flips flags.
-const WATCHER_STACK: usize = 256 * 1024
-
-// Frames the watcher reads ahead of the running call before it stops reading (TCP backpressure).
-const MAX_READ_AHEAD: usize = 64
-
-// What a connection's loop tells its watcher thread over the control pipe.
-const WATCH_GO: u8 = 1
-const WATCH_STOP: u8 = 2
-const WATCH_QUIT: u8 = 3
-
-// The state a connection's loop shares with its one watcher thread (D-3397).  The loop writes the
-// call fields, sends `WATCH_GO`, runs the handler, sends `WATCH_STOP` and waits for the watcher's
-// acknowledgement: between those two the watcher alone touches the connection and this state, so the
-// handler's `Cancel { id }` is seen while it runs and frames pipelined behind it are read ahead.
-const ConnWatch = struct {
-    // `*mut Conn` of the connection, fixed for its lifetime.
-    conn_addr: usize,
-    // The running call's id and `*Scope`.
-    call_id: u64,
-    scope_addr: usize,
-    // Frames read while a handler ran, oldest first.
-    ahead: Deque(wire.Out),
-    // The peer closed the connection while a handler ran.
-    closed: bool,
-    // Reading the connection failed while a handler ran (the call's scope was cancelled).
-    failure: ?Error,
-}
-
-// One control byte; a closed or failed pipe reads as `WATCH_QUIT`.
-fn read_ctl(fd: i32) u8 {
-    var b: [_]u8 = [WATCH_QUIT]
-    loop {
-        // SAFETY: `b` is one writable byte.
-        let n = unsafe { sys.read(fd, @bit_cast(*mut u8, &mut b as *mut [1]u8), 1) }
-        if n == 1 { return b[0] }
-        if n < 0 and sys.errno() == sys.EINTR { continue }
-        return WATCH_QUIT
-    }
-}
-
-fn write_ctl(fd: i32, byte: u8) void {
-    let b: [_]u8 = [byte]
-    loop {
-        // SAFETY: `b` is one readable byte.
-        let n = unsafe { sys.write(fd, @bit_cast(*u8, &b as *[1]u8), 1) }
-        if n < 0 and sys.errno() == sys.EINTR { continue }
-        return
-    }
-}
-
-// The watcher thread of one connection: watches each call the loop hands it until `WATCH_QUIT`.
-fn run_conn_watcher(watch_addr: usize, ctl_r: i32, ack_w: i32) void {
-    // SAFETY: `serve_conn` keeps the `ConnWatch` alive until it has joined this thread, and touches
-    // it only while this thread is idle (between an acknowledgement and the next `WATCH_GO`).
-    let w = unsafe { &mut *@bit_cast(*mut ConnWatch, watch_addr) }
-    while read_ctl(ctl_r) == WATCH_GO {
-        watch_call(w, ctl_r)
-        write_ctl(ack_w, WATCH_STOP)
-    }
-}
-
-// Reads the connection while one handler runs, until the loop's `WATCH_STOP`: a `Cancel` of this call
-// cancels its scope, every other frame is kept in `w.ahead`, and an end or failure of the connection
-// cancels the scope and is recorded for the loop.
-fn watch_call(w: &mut ConnWatch, ctl_r: i32) void {
-    // SAFETY: exclusive to this thread until it acknowledges `WATCH_STOP` (see `ConnWatch`).
-    let conn = unsafe { &mut *@bit_cast(*mut Conn, w.conn_addr) }
-    let call_scope = unsafe { &*@bit_cast(*Scope, w.scope_addr) }
-    let cfd = conn.raw_fd()
-    loop {
-        let reading = not w.closed and w.failure is None and w.ahead.len() < MAX_READ_AHEAD
-        if reading {
-            match conn.try_read_buffered() {
-                Ok(Some(f)) => {
-                    keep_frame(w, call_scope, f)
-                    continue
-                },
-                Ok(None) => {},
-                Err(e) => {
-                    fail_watch(w, call_scope, e)
-                    continue
-                },
-            }
-        }
-        // Input TLS already read ahead is ready now: poll only for a `WATCH_STOP`, without waiting.
-        let buffered = reading and conn.has_buffered_input()
-        let wait_ms = if buffered { 0 } else { POLL_FOREVER }
-        let (socket_ready, ctl_ready) = poll_two(if reading { cfd } else { 0 - 1 }, ctl_r, wait_ms)
-        if ctl_ready {
-            let _ = read_ctl(ctl_r)
-            return
-        }
-        if not socket_ready and not buffered { continue }
-        match conn.read_frame() {
-            Ok(Some(f)) => keep_frame(w, call_scope, f),
-            Ok(None) => {
-                w.closed = true
-                call_scope.cancel()
-            },
-            Err(e) => fail_watch(w, call_scope, e),
-        }
-    }
-}
-
-fn fail_watch(w: &mut ConnWatch, call_scope: &Scope, e: Error) void {
-    w.failure = Some(e)
-    call_scope.cancel()
-}
-
-// A frame read while a handler runs: cancels the call it names, else waits in `w.ahead`.
-fn keep_frame(w: &mut ConnWatch, call_scope: &Scope, f: []u8) void {
-    if cancel_id_of(f) == Some(w.call_id) {
-        call_scope.cancel()
-        return
-    }
-    var copy = wire.Out.init(heap.process())
-    if copy.raw(f) is Err(e) {
-        copy.deinit()
-        fail_watch(w, call_scope, Error.Decode(e))
-        return
-    }
-    if w.ahead.try_push_back(copy) is Err((_, lost)) {
-        lost.deinit()
-        fail_watch(w, call_scope, Error.Alloc)
-    }
-}
-
-// The id a `Cancel { id }` frame names, or None for any other frame.
-fn cancel_id_of(f: []u8) ?u64 {
-    if f.len == 0 or *(f.get(0) ?? &0u8) != WIRE_CANCEL { return None }
-    match wire.decode(PROTO, Cancel, f.slice(1, f.len) ?? "") {
-        Ok(c) => Some(c.id),
-        Err(_) => None,
-    }
-}
-
-// Takes a `Cancel { id }` frame read ahead of call `id` out of `ahead`: true when there was one.
-fn take_ahead_cancel(ahead: &mut Deque(wire.Out), id: u64) bool {
-    var found = false
-    var n = ahead.len()
-    while n > 0 {
-        n -= 1
-        let f = ahead.pop_front() ?? return found
-        if not found and cancel_id_of(f.as_slice()) == Some(id) {
-            found = true
-            f.deinit()
-            continue
-        }
-        // Pushing back into the slot `pop_front` just freed cannot allocate.
-        if ahead.try_push_back(f) is Err((_, lost)) { lost.deinit() }
-    }
-    found
-}
-
-// The connection's watcher thread and its pipes; `None` from `start` when the platform refused a pipe
-// or a thread (the connection is then served without watching for cancels).
-const Watcher = linear struct {
-    handle: thread.JoinHandle(void),
-    ctl_r: i32,
-    ctl_w: i32,
-    ack_r: i32,
-    ack_w: i32,
-
-    // `watch_addr` is a `*mut ConnWatch` the caller keeps live and in place until `stop` returns.
-    fn start(alloc: mem.Allocator, watch_addr: usize) ?Watcher {
-        let (ctl_r, ctl_w) = wake_pipe_open() ?? return None
-        let (ack_r, ack_w) = wake_pipe_open() ?? {
-            wake_pipe_close(ctl_r, ctl_w)
-            return None
-        }
-        match thread.spawn(alloc, WATCHER_STACK, fn |watch_addr, ctl_r, ack_w| () void {
-            run_conn_watcher(watch_addr, ctl_r, ack_w)
-        }) {
-            Ok(h) => Some(Watcher {
-                handle: h,
-                ctl_r: ctl_r,
-                ctl_w: ctl_w,
-                ack_r: ack_r,
-                ack_w: ack_w,
-            }),
-            Err(_) => {
-                wake_pipe_close(ctl_r, ctl_w)
-                wake_pipe_close(ack_r, ack_w)
-                None
-            },
-        }
-    }
-
-    // Hands the connection to the watcher until `end_call`.
-    fn begin_call(self: &Self) void { write_ctl(self.ctl_w, WATCH_GO) }
-
-    // Takes the connection back: returns once the watcher has stopped reading.
-    fn end_call(self: &Self) void {
-        write_ctl(self.ctl_w, WATCH_STOP)
-        let _ = read_ctl(self.ack_r)
-    }
-
-    fn stop(self: Self) void {
-        let Watcher { handle, ctl_r, ctl_w, ack_r, ack_w } = self
-        write_ctl(ctl_w, WATCH_QUIT)
-        handle.join()
-        wake_pipe_close(ctl_r, ctl_w)
-        wake_pipe_close(ack_r, ack_w)
-    }
-}
-
-fn drop_out(o: wire.Out) void { o.deinit() }
-
-fn deinit_opt_watcher(w: ?Watcher) void {
-    if w is Some(x) { x.stop() }
-}
-
-fn read_next_wire_frame(alloc: mem.Allocator, c: &mut Conn, w: &mut ConnWatch) Error!?wire.Out {
-    if w.ahead.pop_front() is Some(q) { return Ok(Some(q)) }
-    if w.closed { return Ok(None) }
-    let frame = c.read_frame()? ?? return Ok(None)
-    var owned = wire.Out.init(alloc)
-    if owned.raw(frame) is Err(e) {
-        owned.deinit()
-        return Err(Error.Decode(e))
-    }
-    Ok(Some(owned))
-}
-
-pub fn Server(comptime B: type) type {
-    const M: usize = B.Def.METHODS
-    const SC: usize = CallStatus.COUNT
-    const NB: usize = 12
-    @satisfies(Handler(B.Def.Roles)) struct {
-        pub const Binding = B
-        bound: B,
-        alloc: mem.Allocator,
-        max_frame: usize,
-        next_id: u64,
-        // Deadlines, durations and error rate limits are read on it; None: no deadlines.
-        clock: ?&time.Clock,
-        observer: ?ObserverSink,
-        log_errors: bool,
-        log_app_errors: bool,
-        error_log: ?ErrorSink,
-        err_limiter: ?log.RateLimiter,
-        err_suppressed: u64,
-        // Inline zero-alloc in-process RPC metrics per service method (D-3397 slice O1).
-        calls: [M][SC]u64,
-        in_flight: [M]i64,
-        req_bytes: [M]u64,
-        resp_bytes: [M]u64,
-        hist_buckets: [M][NB]u64,
-        hist_count: [M]u64,
-        hist_sum: [M]f64,
-
-        /// Handles one request frame from `peer`: appends the reply frame to `out`.  Everything a caller can get
-        /// wrong (an unknown method, a refused role, malformed bytes) is a `Fault` reply; only a frame that is
-        /// no `Call` at all, or too large, is an `Error`.
-        pub fn handle(
-            self: &mut Self,
-            @noescape peer: &Peer(B.Def.Roles),
-            @noescape frame: []u8,
-            out: &mut wire.Out,
-        ) Error!void {
-            self.handle_in(peer, None, frame, out)
-        }
-
-        /// `handle` for a caller in this process: the call's scope is a child of `caller`, so cancelling it
-        /// reaches the handler.
-        pub fn handle_in(
-            self: &mut Self,
-            @noescape peer: &Peer(B.Def.Roles),
-            @noescape caller: ?&CallCtx,
-            @noescape frame: []u8,
-            out: &mut wire.Out,
-        ) Error!void {
-            defer let reply = self.answer(peer, caller, frame)?
-            out.raw(reply.as_slice())?
-            Ok()
-        }
-
-        /// `handle` into a new reply frame: what an in-process client (`rpc.local`) calls.
-        pub fn answer(
-            self: &mut Self,
-            @noescape peer: &Peer(B.Def.Roles),
-            @noescape caller: ?&CallCtx,
-            @noescape frame: []u8,
-        ) Error!wire.Out {
-            if frame.len > self.max_frame { return Err(Error.TooLarge) }
-            let call = wire.decode(PROTO, Call, frame)?
-            let trace = if call.trace.is_empty() {
-                TraceContext.generate_root()
-            } else {
-                call.trace
-            }
-            var call_scope = Scope.from_remaining(self.clock, call.deadline_ns, caller, trace)
-            let res = self.answer_in_scope(peer, &call_scope, &call, frame.len)
-            call_scope.deinit()
-            res
-        }
-
-        fn answer_in_scope(
-            self: &mut Self,
-            @noescape peer: &Peer(B.Def.Roles),
-            @noescape call_scope: &Scope,
-            @noescape call: &Call,
-            req_len: usize,
-        ) Error!wire.Out {
-            let mname = method_name(B.Def.Spec, call.method)
-            let midx = call.method as usize
-            let trace = call_scope.trace()
-            let t0: ?time.Instant = match self.clock {
-                Some(c) => Some(c.now()),
-                None => None,
-            }
-            if midx < M { self.in_flight[midx] +%= 1 }
-            let start_ev = CallStart {
-                side: Side.Server,
-                id: call.id,
-                method: mname,
-                peer: peer.name(),
-                trace: trace,
-                request_bytes: req_len,
-            }
-            if self.observer is Some(obs) { obs.on_start(&start_ev) }
-
-            let ambient = scope.enter(call_scope.ctx())
-            let ran = run_scoped(B, self.alloc, self.bound.impl, peer, call_scope.ctx(), call)
-            ambient.deinit()
-            // Every path below ends the call once in the metrics and the observer, failures included.
-            let (status, body) = match ran {
-                Ok(v) => v,
-                Err(e) => {
-                    let st = error_call_status(&e)
-                    self.record_server_end(
-                        midx,
-                        mname,
-                        peer.name(),
-                        call.id,
-                        trace,
-                        st,
-                        req_len,
-                        0,
-                        self.elapsed(t0),
-                    )
-                    return Err(e)
-                },
-            }
-            // A call that finished past its deadline (or was cancelled meanwhile) answers with that fault, not its result.
-            var late = wire.Out.init(self.alloc)
-            let (final_status, reply) = match call_scope.check() {
-                Ok(_) => (
-                    call_status_of(status, body.as_slice()),
-                    Reply { id: call.id, status: status, body: body.as_slice() },
-                ),
-                Err(e) => {
-                    let fc = fault_of(e)
-                    if put_fault(fc, 0, &mut late) is Err(pe) {
-                        late.deinit()
-                        body.deinit()
-                        let st = error_call_status(&pe)
-                        self.record_server_end(
-                            midx,
-                            mname,
-                            peer.name(),
-                            call.id,
-                            trace,
-                            st,
-                            req_len,
-                            0,
-                            self.elapsed(t0),
-                        )
-                        return Err(pe)
-                    }
-                    (
-                        fault_call_status(fc),
-                        Reply { id: call.id, status: Status.Fault, body: late.as_slice() },
-                    )
-                },
-            }
-            var out = wire.Out.init(self.alloc)
-            let encoded = wire.encode(PROTO, Reply, &reply, &mut out)
-            late.deinit()
-            body.deinit()
-            match encoded {
-                Ok(_) => {
-                    let resp_len = out.len()
-                    // A reply over `max_frame` is never sent: the call failed, whatever its result.
-                    let too_large = resp_len > self.max_frame
-                    let st = if too_large { CallStatus.TransportError } else { final_status }
-                    let sent_len = if too_large { 0 } else { resp_len }
-                    self.record_server_end(
-                        midx,
-                        mname,
-                        peer.name(),
-                        call.id,
-                        trace,
-                        st,
-                        req_len,
-                        sent_len,
-                        self.elapsed(t0),
-                    )
-                    if too_large {
-                        out.deinit()
-                        return Err(Error.TooLarge)
-                    }
-                    Ok(out)
-                },
-                Err(e) => {
-                    out.deinit()
-                    let err = Error.Decode(e)
-                    let st = error_call_status(&err)
-                    self.record_server_end(
-                        midx,
-                        mname,
-                        peer.name(),
-                        call.id,
-                        trace,
-                        st,
-                        req_len,
-                        0,
-                        self.elapsed(t0),
-                    )
-                    Err(err)
-                },
-            }
-        }
-
-        fn elapsed(self: &Self, t0: ?time.Instant) time.Duration {
-            match (self.clock, t0) {
-                (Some(c), Some(s)) => c.now().saturating_since(s),
-                _ => time.Duration.ZERO,
-            }
-        }
-
-        fn record_server_end(
-            self: &mut Self,
-            midx: usize,
-            @noescape mname: []u8,
-            @noescape peer_name: []u8,
-            id: u64,
-            trace: TraceContext,
-            status: CallStatus,
-            req_len: usize,
-            resp_len: usize,
-            dur: time.Duration,
-        ) void {
-            if midx < M {
-                self.in_flight[midx] -%= 1
-                let si = status.index()
-                if si < SC { self.calls[midx][si] +%= 1 }
-                self.req_bytes[midx] +%= req_len as u64
-                self.resp_bytes[midx] +%= resp_len as u64
-                let secs = dur.as_secs_f64()
-                self.hist_count[midx] +%= 1
-                self.hist_sum[midx] += secs
-                for bi in 0..NB {
-                    if secs <= metrics.DEFAULT_LATENCY_BUCKETS[bi] {
-                        self.hist_buckets[midx][bi] +%= 1
-                    }
-                }
-            }
-            let end_ev = CallEnd {
-                side: Side.Server,
-                id: id,
-                method: mname,
-                peer: peer_name,
-                trace: trace,
-                status: status,
-                request_bytes: req_len,
-                response_bytes: resp_len,
-                duration: dur,
-            }
-            if self.observer is Some(obs) { obs.on_end(&end_ev) }
-            let should_log = self.log_errors and
-                (status.is_fault() or (self.log_app_errors and status == CallStatus.AppError))
-            if should_log { self.emit_error_line(&end_ev) }
-        }
-
-        fn emit_error_line(self: &mut Self, @noescape ev: &CallEnd) void {
-            var suppressed: u64 = 0
-            if self.clock is Some(c) {
-                if (&mut self.err_limiter) is Some(rl) {
-                    match rl.allow(c) {
-                        Some(drop_n) => { suppressed = drop_n },
-                        None => {
-                            self.err_suppressed +%= 1
-                            return
-                        },
-                    }
-                }
-            } else {
-                // Without a clock, emit only when an explicit `error_log` writer is configured.
-                if self.error_log is None { return }
-            }
-            match &mut self.error_log {
-                Some(sink) => observe.write_error_line(
-                    dyn io.Writer(sink),
-                    self.clock,
-                    ev,
-                    suppressed,
-                ),
-                None => {
-                    var stderr = observe.StderrFd.new()
-                    observe.write_error_line(&mut stderr, self.clock, ev, suppressed)
-                },
-            }
-        }
-
-        /// Total calls recorded for method index `method_idx` with outcome `status`.
-        pub fn call_count(self: &Self, method_idx: usize, status: CallStatus) u64 {
-            if method_idx >= M { return 0 }
-            let si = status.index()
-            if si >= SC { return 0 }
-            self.calls[method_idx][si]
-        }
-
-        /// Number of failed-call error lines suppressed by the server's error rate limiter.
-        pub fn error_suppressed_count(self: &Self) u64 { self.err_suppressed }
-
-        /// Writes this server's built-in in-process RPC metrics in Prometheus text format (0.0.4).
-        pub fn write_prometheus(self: &Self, w: dyn io.Writer) io.IoError!void {
-            metrics.write_header(
-                w,
-                "rpc_server_calls_total",
-                "Total RPC calls handled",
-                metrics.MetricKind.Counter,
-            )?
-            var mi: usize = 0
-            comptime for f in B.Def.Spec.fields {
-                for si in 0..SC {
-                    let cnt = self.calls[mi][si]
-                    if cnt > 0 {
-                        let lbls: [_]metrics.Label = [
-                            metrics.Label { name: "method", value: f.name },
-                            metrics.Label {
-                                name: "status",
-                                value: CallStatus.from_index(si).as_str()
-                            },
-                        ]
-                        metrics.write_counter_sample(w, "rpc_server_calls_total", &lbls, cnt)?
-                    }
-                }
-                mi += 1
-            }
-            metrics.write_header(
-                w,
-                "rpc_server_calls_in_flight",
-                "In-flight RPC calls",
-                metrics.MetricKind.Gauge,
-            )?
-            mi = 0
-            comptime for f in B.Def.Spec.fields {
-                let lbls: [_]metrics.Label = [metrics.Label { name: "method", value: f.name }]
-                metrics.write_gauge_sample(
-                    w,
-                    "rpc_server_calls_in_flight",
-                    &lbls,
-                    self.in_flight[mi],
-                )?
-                mi += 1
-            }
-            metrics.write_header(
-                w,
-                "rpc_server_call_duration_seconds",
-                "RPC server call duration in seconds",
-                metrics.MetricKind.Histogram,
-            )?
-            mi = 0
-            comptime for f in B.Def.Spec.fields {
-                if self.hist_count[mi] > 0 {
-                    let lbls: [_]metrics.Label = [metrics.Label { name: "method", value: f.name }]
-                    metrics.write_histogram_samples(
-                        w,
-                        "rpc_server_call_duration_seconds",
-                        &lbls,
-                        &metrics.DEFAULT_LATENCY_BUCKETS,
-                        &self.hist_buckets[mi],
-                        self.hist_count[mi],
-                        self.hist_sum[mi],
-                    )?
-                }
-                mi += 1
-            }
-            metrics.write_header(
-                w,
-                "rpc_server_request_bytes_total",
-                "Total RPC request bytes",
-                metrics.MetricKind.Counter,
-            )?
-            mi = 0
-            comptime for f in B.Def.Spec.fields {
-                let lbls: [_]metrics.Label = [metrics.Label { name: "method", value: f.name }]
-                metrics.write_counter_sample(
-                    w,
-                    "rpc_server_request_bytes_total",
-                    &lbls,
-                    self.req_bytes[mi],
-                )?
-                mi += 1
-            }
-            metrics.write_header(
-                w,
-                "rpc_server_response_bytes_total",
-                "Total RPC response bytes",
-                metrics.MetricKind.Counter,
-            )?
-            mi = 0
-            comptime for f in B.Def.Spec.fields {
-                let lbls: [_]metrics.Label = [metrics.Label { name: "method", value: f.name }]
-                metrics.write_counter_sample(
-                    w,
-                    "rpc_server_response_bytes_total",
-                    &lbls,
-                    self.resp_bytes[mi],
-                )?
-                mi += 1
-            }
-            Ok()
-        }
-
-        /// Renders this server's built-in in-process RPC metrics as Prometheus text.
-        pub fn prometheus_text(self: &Self, alloc: mem.Allocator) mem.AllocError!str.String {
-            var out = str.String.init(alloc)
-            if self.write_prometheus(&mut out) is Err(_) {
-                out.deinit()
-                return Err(mem.AllocError.OutOfMemory)
-            }
-            Ok(out)
-        }
-
-        /// Accepts one connection on `listener` and answers its calls until the peer closes it; a failure of that
-        /// connection (an oversized frame, a reset) is the result.  `rpc.listen` made the listener.
-        pub fn accept_one(
-            self: &mut Self,
-            listener: &mut Listener,
-            grants: []Grant(B.Def.Roles) = &[],
-        ) Error!void {
-            let raw = listener.socket.accept()?
-            self.serve_accepted(listener.secure(self.alloc, raw, self.max_frame)?, grants)
-        }
-
-        /// Serves connections one after another until accepting fails.  A connection that misbehaves is dropped;
-        /// the server goes on.
-        pub fn run(
-            self: &mut Self,
-            listener: &mut Listener,
-            grants: []Grant(B.Def.Roles) = &[],
-        ) Error!void {
-            loop {
-                let raw = listener.socket.accept()?
-                // A failed handshake (an unknown client certificate) drops that connection only.
-                if listener.secure(self.alloc, raw, self.max_frame) is Ok(accepted) {
-                    let _ = self.serve_accepted(accepted, grants)
-                }
-            }
-        }
-
-        fn serve_accepted(
-            self: &mut Self,
-            accepted: Accepted,
-            grants: []Grant(B.Def.Roles),
-        ) Error!void {
-            let Accepted { conn, name, how } = accepted
-            let authenticated = match how {
-                PeerHow.Anonymous => false,
-                _ => true,
-            }
-            let peer = Peer(B.Def.Roles) {
-                name: if authenticated { name.as_slice() } else { "anonymous" },
-                roles: if authenticated {
-                    roles_of(B.Def.Roles, grants, &name)
-                } else {
-                    &[]
-                },
-                authenticated: authenticated,
-                how: how,
-            }
-            let result = self.serve_conn(&peer, conn)
-            name.deinit()
-            result
-        }
-
-        // The calls of one connection, in order, from `peer`; the connection's watcher thread reads
-        // `Cancel { id }` and pipelined frames while each handler runs.
-        fn serve_conn(self: &mut Self, @noescape peer: &Peer(B.Def.Roles), conn: Conn) Error!void {
-            defer var c = conn
-            var w = ConnWatch {
-                // SAFETY: `c` stays in place until after the watcher is stopped below.
-                conn_addr: unsafe { @bit_cast(usize, &mut c as *mut Conn) },
-                call_id: 0,
-                scope_addr: 0,
-                ahead: Deque(wire.Out).init(self.alloc),
-                closed: false,
-                failure: None,
-            }
-            // SAFETY: `w` lives in this frame until after `deinit_opt_watcher` joins the thread.
-            let watcher = Watcher.start(self.alloc, unsafe {
-                @bit_cast(usize, &mut w as *mut ConnWatch)
-            })
-            let res: Error!void = loop {
-                let owned_frame = match read_next_wire_frame(self.alloc, &mut c, &mut w) {
-                    Ok(Some(f)) => f,
-                    Ok(None) => break Ok(),
-                    Err(e) => break Err(e),
-                }
-                let raw = owned_frame.as_slice()
-                if raw.len == 0 {
-                    owned_frame.deinit()
-                    break Err(Error.Malformed)
-                }
-                let tag = *(raw.get(0) ?? &0u8)
-                if tag == WIRE_CANCEL {
-                    owned_frame.deinit()
-                    continue
-                }
-                if tag != WIRE_CALL {
-                    owned_frame.deinit()
-                    break Err(Error.Malformed)
-                }
-                let payload = raw.slice(1, raw.len) ?? ""
-                if payload.len > self.max_frame {
-                    owned_frame.deinit()
-                    break Err(Error.TooLarge)
-                }
-                let call = match wire.decode(PROTO, Call, payload) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        owned_frame.deinit()
-                        break Err(Error.Decode(e))
-                    },
-                }
-                let trace = if call.trace.is_empty() {
-                    TraceContext.generate_root()
-                } else {
-                    call.trace
-                }
-                var call_scope = Scope.from_remaining(self.clock, call.deadline_ns, None, trace)
-                // A `Cancel` pipelined behind this call arrived while an earlier handler ran.
-                if take_ahead_cancel(&mut w.ahead, call.id) { call_scope.cancel() }
-                let reply_res = match &watcher {
-                    Some(wt) => {
-                        w.call_id = call.id
-                        // SAFETY: `call_scope` outlives the watch, which `end_call` ends.
-                        w.scope_addr = unsafe { @bit_cast(usize, &call_scope as *Scope) }
-                        wt.begin_call()
-                        let res = self.answer_in_scope(peer, &call_scope, &call, payload.len)
-                        wt.end_call()
-                        w.scope_addr = 0
-                        res
-                    },
-                    None => self.answer_in_scope(peer, &call_scope, &call, payload.len),
-                }
-                call_scope.deinit()
-                owned_frame.deinit()
-                let reply = match reply_res {
-                    Ok(r) => r,
-                    Err(e) => break Err(e),
-                }
-                // The connection failed while the handler ran: its reply has nowhere to go.
-                if w.failure is Some(e) {
-                    reply.deinit()
-                    break Err(e)
-                }
-                let sent = c.write_frame(reply.as_slice())
-                reply.deinit()
-                // A peer that closed mid-call may still read the reply; its write error is not ours.
-                if w.closed { break Ok() }
-                if sent is Err(e) { break Err(e) }
-            }
-            deinit_opt_watcher(watcher)
-            let ConnWatch {
-                ahead,
-                conn_addr: _,
-                call_id: _,
-                scope_addr: _,
-                closed: _,
-                failure: _,
-            } = w
-            ahead.drain_each(drop_out).free_empty()
-            res
-        }
-    }
-}
-
-fn method_name(comptime S: type, method: u16) []u8 {
-    var idx: u16 = 0
-    comptime for f in S.fields {
-        if method == idx { return f.name }
-        idx += 1
-    }
-    "<unknown>"
-}
-
-fn fault_call_status(code: FaultCode) CallStatus {
-    match code {
-        FaultCode.Unauthenticated => CallStatus.Unauthenticated,
-        FaultCode.PermissionDenied => CallStatus.PermissionDenied,
-        FaultCode.NoSuchMethod => CallStatus.NoSuchMethod,
-        FaultCode.Malformed => CallStatus.Malformed,
-        FaultCode.DeadlineExceeded => CallStatus.DeadlineExceeded,
-        FaultCode.Cancelled => CallStatus.Cancelled,
-    }
-}
-
-fn call_status_of(status: Status, body: []u8) CallStatus {
-    match status {
-        Status.Ok => CallStatus.Ok,
-        Status.Err => CallStatus.AppError,
-        Status.Fault => match decode_fault(body) {
-            Ok(f) => fault_call_status(f.code),
-            Err(_) => CallStatus.Malformed,
-        },
-    }
-}
-
-/// `dispatch` inside the call's scope: a call that is already done never reaches its handler.
-fn run_scoped(
-    comptime B: type,
-    alloc: mem.Allocator,
-    impl: &mut B.Impl,
-    @noescape peer: &Peer(B.Def.Roles),
-    @noescape call_scope: &CallCtx,
-    @noescape call: &Call,
-) Error!(Status, wire.Out) {
-    match call_scope.check() {
-        Err(e) => fault_out(alloc, fault_of(e), 0),
-        Ok(_) => dispatch(B, alloc, impl, peer, call_scope, call),
-    }
-}
-
-// How a server call that failed before its reply was encoded is counted.
-fn error_call_status(e: &Error) CallStatus {
-    match e {
-        Error.Decode(_) => CallStatus.Malformed,
-        _ => CallStatus.TransportError,
-    }
-}
-
-fn fault_of(e: ScopeError) FaultCode {
-    match e {
-        ScopeError.DeadlineExceeded => FaultCode.DeadlineExceeded,
-        ScopeError.Cancelled => FaultCode.Cancelled,
-    }
-}
-
-fn put_fault(code: FaultCode, role: u16, body: &mut wire.Out) Error!Status {
-    let f = Fault { code: code, role: role }
-    wire.encode(PROTO, Fault, &f, body)?
-    Ok(Status.Fault)
-}
-
-fn fault_out(alloc: mem.Allocator, code: FaultCode, role: u16) Error!(Status, wire.Out) {
-    var body = wire.Out.init(alloc)
-    match put_fault(code, role, &mut body) {
-        Ok(status) => Ok((status, body)),
-        Err(e) => {
-            body.deinit()
-            Err(e)
-        },
-    }
-}
-
-fn role_index(comptime Role: type, role: Role) u16 {
-    var i: u16 = 0
-    comptime for v in Role.variants {
-        if role == build_variant(v) { return i }
-        i += 1
-    }
-    0
-}
-
-/// The interceptor and the dispatcher: finds the method, checks the peer (identity, then role), reads the
-/// parameters, calls the handler with its proof, and writes the result.
-fn dispatch(
-    comptime B: type,
-    alloc: mem.Allocator,
-    impl: &mut B.Impl,
-    @noescape peer: &Peer(B.Def.Roles),
-    @noescape call_scope: &CallCtx,
-    @noescape call: &Call,
-) Error!(Status, wire.Out) {
-    const S = B.Def.Spec
-    var idx: u16 = 0
-    comptime for f in S.fields {
-        if call.method == idx {
-            return invoke(B, comptime index_of(S, f.name), alloc, impl, peer, call_scope, call)
-        }
-        idx += 1
-    }
-    fault_out(alloc, FaultCode.NoSuchMethod, 0)
-}
-
-fn invoke(
-    comptime B: type,
-    comptime idx: usize,
-    alloc: mem.Allocator,
-    impl: &mut B.Impl,
-    @noescape peer: &Peer(B.Def.Roles),
-    @noescape call_scope: &CallCtx,
-    @noescape call: &Call,
-) Error!(Status, wire.Out) {
-    const Role = B.Def.Roles
-    const f = B.Def.Spec.fields[idx]
-    const level = level_of(B.Def.Spec, Role, idx)
-    // 1. identity: only a public method answers a peer that is not authenticated.
-    comptime if level.is_some() {
-        if not peer.authenticated { return fault_out(alloc, FaultCode.Unauthenticated, 0) }
-        // 2. policy: the method's role against the peer's.
-        const need = level_role(Role, level)
-        if not has_role(Role, peer, need) {
-            return fault_out(alloc, FaultCode.PermissionDenied, role_index(Role, need))
-        }
-    }
-    // 3. the parameters (a malformed body never reaches the handler).
-    let args = match get_args(f.ty.params, call.body) {
-        Ok(a) => a,
-        Err(_) => return fault_out(alloc, FaultCode.Malformed, 0),
-    }
-    // 4. the handler, with its proof.
-    let auth = Auth(Role, level) { peer: *peer, slot: scope.BorrowedSlot.from(call_scope) }
-    let result = call_handler(B, idx, impl, auth, args)
-    var body = wire.Out.init(alloc)
-    match write_result(HandlerResult(B, idx), result, &mut body) {
-        Ok(status) => Ok((status, body)),
-        Err(e) => {
-            body.deinit()
-            Err(e)
-        },
-    }
-}
-
-/// Calls the handler of method `idx`: `impl.name(auth, a, b)` or, when it takes no proof, `impl.name(a, b)`.
-fn call_handler(
-    comptime B: type,
-    comptime idx: usize,
-    impl: &mut B.Impl,
-    auth: Auth(B.Def.Roles, level_of(B.Def.Spec, B.Def.Roles, idx)),
-    args: ParamsOf(B, idx),
-) HandlerResult(B, idx) {
-    const name = B.Def.Spec.fields[idx].name
-    comptime if takes_auth(B.Def, B.Impl, idx) {
-        @call(impl, name, (auth,), args)
-    } else {
-        @call(impl, name, args)
-    }
-}
-
-fn write_result(comptime R: type, result: R, body: &mut wire.Out) Error!Status {
-    comptime if is_result(R) {
-        match result {
-            Ok(v) => {
-                comptime if Value(R) != void { put_arg(Value(R), &v, body)? }
-                Ok(Status.Ok)
-            },
-            Err(e) => {
-                put_arg(Failure(R), &e, body)?
-                Ok(Status.Err)
-            },
-        }
-    } else {
-        comptime if R != void { put_arg(R, &result, body)? }
-        Ok(Status.Ok)
-    }
-}
 
 // -- the client ----------------------------------------------------------------
 
-/// What a local client calls: an in-process server whose peers hold `Role`s (every `Server(B)` is one).  The reply
-/// is a new frame rather than an `&mut` buffer, so the call through `dyn` keeps none of the client's memory.
-fn Handler(comptime Role: type) type {
-    interface {
-        fn answer(
-            self: &mut Self,
-            @noescape peer: &Peer(Role),
-            @noescape caller: ?&CallCtx,
-            @noescape frame: []u8,
-        ) Error!wire.Out
-    }
-}
-
-/// What a client's calls travel on: an in-process server (and who this client is to it), or a connection.
-fn Link(comptime Role: type) type {
-    linear enum {
-        Local(LocalServer(Role)),
-        Net(Conn),
-    }
-}
-
-/// An in-process server and who the client is to it.
-fn LocalServer(comptime Role: type) type {
-    const H = Handler(Role)
-    struct {
-        server: dyn H,
-        peer: Peer(Role),
-    }
-}
-
-/// A client of an in-process server: `var kv = rpc.local(&mut server)`.  Calls are encoded and decoded as over a
-/// network, so a test against `rpc.local` exercises what `rpc.dial` will send.  `opts.identity` (default: an
-/// authenticated peer named `local` holding no role) or `opts.anonymous` is who this client is to the server.
-/// Inherits `server.clock` when `opts.clock` is `None`.
-pub fn local(
-    comptime SV: type,
-    server: &mut SV,
-    opts: ClientOptions(SV.Binding.Def.Roles) = ClientOptions(SV.Binding.Def.Roles) {},
-) Client(SV.Binding.Def) {
-    const Role = SV.Binding.Def.Roles
-    const H = Handler(Role)
-    let peer = Peer(Role) {
-        name: opts.identity.name,
-        roles: opts.identity.roles,
-        authenticated: not opts.anonymous,
-        how: if opts.anonymous { PeerHow.Anonymous } else { PeerHow.Local },
-    }
-    let defaults = CallDefaults {
-        clock: opts.clock ?? server.clock,
-        timeout: opts.timeout,
-    }
-    let alloc = server.alloc
-    Client(SV.Binding.Def).over(
-        alloc,
-        Link(Role).Local(LocalServer(Role) { server: dyn H(server), peer: peer }),
-        opts.max_frame,
-        defaults,
-        opts.observer,
-        opts.identity.name,
-    )
-}
-
-/// What a client does about deadlines when no scope says otherwise.
-const CallDefaults = struct {
-    clock: ?&time.Clock,
-    timeout: ?time.Duration,
-}
-
-fn defaults_of(comptime Role: type, opts: &ClientOptions(Role)) CallDefaults {
-    CallDefaults { clock: opts.clock, timeout: opts.timeout }
-}
-
-/// The `deadline_ns` a call carries: what its scope has left, else the client's default timeout (0: none).  A
-/// scope that is already done fails the call before anything is sent.
-fn call_deadline(defaults: &CallDefaults, @noescape caller: ?&CallCtx) ScopeError!u64 {
-    var left: ?u64 = None
-    if caller is Some(s) {
-        s.check()?
-        left = s.remaining_ns()
-    }
-    if left is None and defaults.clock is Some(_) {
-        if defaults.timeout is Some(d) { left = Some(u64.try_from(d.as_nanos()) ?? u64.MAX) }
-    }
-    match left {
-        Some(ns) => Ok(ns.max(1)),
-        None => Ok(0),
-    }
-}
-
-// A scope for a call made outside any scope: `timeout` on `clock`, when both are set.
-fn default_timeout_scope(defaults: &CallDefaults) ?Scope {
-    match (defaults.clock, defaults.timeout) {
-        (Some(c), Some(d)) => Some(Scope.timeout(c, d)),
-        _ => None,
-    }
-}
-
-fn deinit_opt_scope(s: ?Scope) void {
-    if s is Some(v) { v.deinit() }
-}
-
-fn call_trace(@noescape explicit: ?&CallCtx, @noescape ambient: ?&CallCtx) TraceContext {
-    if explicit is Some(s) {
-        let t = s.trace()
-        if not t.is_empty() { return t.child() }
-    }
-    if ambient is Some(a) {
-        let t = a.trace()
-        if not t.is_empty() { return t.child() }
-    }
-    TraceContext.generate_root()
-}
-
-fn scope_failure(comptime CE: type, e: ScopeError) CE {
-    match e {
-        ScopeError.DeadlineExceeded => CE.DeadlineExceeded,
-        ScopeError.Cancelled => CE.Cancelled,
-    }
-}
-
-const SendError = enum {
-    @from Transport(Error),
-    Scope(ScopeError),
-}
-
-/// The type `kv.name(..)` returns.
-pub fn Outcome(comptime B: type, comptime name: []u8) type {
-    const R = B.Def.Spec.fields[index_of(B.Def.Spec, name)].ty.result
-    CallError(B.Def.Roles, Failure(R))!Received(Value(R))
-}
-
-/// A client of the service `Svc`, whatever carries its calls: `rpc.local(&mut server)` (in-process) or
-/// `rpc.dial(env, Kv, "127.0.0.1:7000")?` (a connection).  One method per service method, the same on both:
-/// `kv.put("k1", 5)?`.  `deinit` closes the connection, if any.
-pub fn Client(comptime Svc: type) type {
-    const B = Remote(Svc)
-    const L = Link(Svc.Roles)
-    linear struct {
-        link: L,
-        alloc: mem.Allocator,
-        max_frame: usize,
-        next_id: u64,
-        // The latest reply frame: what a call returns (a byte string, say) is a view of it until the next call.
-        reply: wire.Out,
-        defaults: CallDefaults,
-        scope: ?CallCtx,
-        observer: ?ObserverSink,
-        peer_label: []u8,
-
-        /// Calls from now on run inside `s`: they carry its remaining time, trace context, and fail
-        /// `Cancelled` / `DeadlineExceeded` once it is done.  Retains a refcount to `s`, so moving
-        /// or retiring the `Scope` never dangles.
-        pub fn set_scope(self: &mut Self, @noescape s: &CallCtx) void {
-            let prev = mem.replace(?CallCtx, &mut self.scope, Some(s.clone()))
-            if prev is Some(old) { old.deinit() }
-        }
-
-        /// Back to the default timeout (and ambient handler scope, if any).
-        pub fn clear_scope(self: &mut Self) void {
-            let prev = mem.replace(?CallCtx, &mut self.scope, None)
-            if prev is Some(old) { old.deinit() }
-        }
-
-        fn over(
-            alloc: mem.Allocator,
-            link: L,
-            max_frame: usize,
-            defaults: CallDefaults,
-            obs: ?ObserverSink,
-            peer_label: []u8,
-        ) Self {
-            Self {
-                link: link,
-                alloc: alloc,
-                max_frame: max_frame,
-                next_id: 1,
-                reply: wire.Out.init(alloc),
-                defaults: defaults,
-                scope: None,
-                observer: obs,
-                peer_label: peer_label,
-            }
-        }
-
-        /// One method per service method: `kv.put("k1", 5)?` encodes the request, sends it and decodes the
-        /// reply.  Byte strings in the result are views of the reply frame, valid until the next call.  A typo, a
-        /// wrong argument count or type is an error at the call, as for any method.
-        pub fn [name in Svc.Spec](
-            self: &mut Self,
-            args: ..ParamsOf(B, index_of(Svc.Spec, name)),
-        ) Outcome(B, name) {
-            const idx = index_of(Svc.Spec, name)
-            // Clone explicit scope (if set) and ambient handler scope (if any) so `self.scope` is
-            // not borrowed across `self.exchange`.
-            let explicit_ctx: ?CallCtx = match &self.scope {
-                Some(s) => Some(s.clone()),
-                None => None,
-            }
-            let ambient_ctx: ?CallCtx = scope.current()
-            self.run_call(name, idx, explicit_ctx, ambient_ctx, &args)
-        }
-
-        fn run_call(
-            self: &mut Self,
-            comptime name: []u8,
-            comptime idx: usize,
-            explicit_ctx: ?CallCtx,
-            ambient_ctx: ?CallCtx,
-            args: &ParamsOf(B, idx),
-        ) Outcome(B, name) {
-            defer deinit_opt_ctx(explicit_ctx)
-            defer deinit_opt_ctx(ambient_ctx)
-            const CE = CallError(Svc.Roles, Failure(ResultOf(B, idx)))
-            let explicit_ref: ?&CallCtx = match &explicit_ctx {
-                Some(s) => Some(s),
-                None => None,
-            }
-            let ambient_ref: ?&CallCtx = match &ambient_ctx {
-                Some(a) => Some(a),
-                None => None,
-            }
-            // With neither scope, `ClientOptions.timeout` bounds the wait for the reply too.
-            let default_scope: ?Scope = match (explicit_ref, ambient_ref) {
-                (None, None) => default_timeout_scope(&self.defaults),
-                _ => None,
-            }
-            defer deinit_opt_scope(default_scope)
-            let active_scope: ?&CallCtx = match explicit_ref {
-                Some(s) => Some(s),
-                None => match ambient_ref {
-                    Some(a) => Some(a),
-                    None => match &default_scope {
-                        Some(d) => Some(d.ctx()),
-                        None => None,
-                    },
-                },
-            }
-            let trace = call_trace(explicit_ref, ambient_ref)
-            let clk: ?&time.Clock = match self.defaults.clock {
-                Some(c) => Some(c),
-                None => match active_scope {
-                    Some(s) => s.clock(),
-                    None => None,
-                },
-            }
-            let t0: ?time.Instant = match clk {
-                Some(c) => Some(c.now()),
-                None => None,
-            }
-            let id = self.next_id
-            self.next_id +%= 1
-            let peer_label = self.peer_label
-            let deadline_ns = match call_deadline(&self.defaults, active_scope) {
-                Ok(d) => d,
-                Err(e) => {
-                    let st = fault_call_status(fault_of(e))
-                    self.notify_client(id, name, peer_label, trace, 0, 0, st, clk, t0)
-                    return Err(scope_failure(CE, e))
-                },
-            }
-            let req_len = match self.exchange(
-                id,
-                idx.truncate(u16),
-                deadline_ns,
-                trace,
-                active_scope,
-                name,
-                peer_label,
-                ParamsOf(B, idx),
-                args,
-            ) {
-                Ok(n) => n,
-                Err(SendError.Scope(e)) => {
-                    let st = fault_call_status(fault_of(e))
-                    self.notify_client_end(id, name, peer_label, trace, 0, 0, st, clk, t0)
-                    return Err(scope_failure(CE, e))
-                },
-                // The server refused this client's certificate: its alert arrives with the first reply.
-                Err(SendError.Transport(Error.Unauthenticated)) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
-                        0,
-                        0,
-                        CallStatus.Unauthenticated,
-                        clk,
-                        t0,
-                    )
-                    return Err(CE.Unauthenticated)
-                },
-                Err(SendError.Transport(e)) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
-                        0,
-                        0,
-                        CallStatus.TransportError,
-                        clk,
-                        t0,
-                    )
-                    return Err(CE.Transport(e))
-                },
-            }
-            let resp_len = self.reply.len()
-            let reply = match decode_reply(self.reply.as_slice(), id) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
-                        req_len,
-                        resp_len,
-                        CallStatus.Malformed,
-                        clk,
-                        t0,
-                    )
-                    return Err(CE.Transport(e))
-                },
-            }
-            let cst = call_status_of(reply.status, reply.body)
-            self.notify_client_end(id, name, peer_label, trace, req_len, resp_len, cst, clk, t0)
-            read_outcome(B, name, &reply)
-        }
-
-        fn notify_client(
-            self: &Self,
-            id: u64,
-            mname: []u8,
-            peer_label: []u8,
-            trace: TraceContext,
-            req_len: usize,
-            resp_len: usize,
-            status: CallStatus,
-            clk: ?&time.Clock,
-            t0: ?time.Instant,
-        ) void {
-            if self.observer is Some(obs) {
-                let st = CallStart {
-                    side: Side.Client,
-                    id: id,
-                    method: mname,
-                    peer: peer_label,
-                    trace: trace,
-                    request_bytes: req_len,
-                }
-                obs.on_start(&st)
-                self.notify_client_end(
-                    id,
-                    mname,
-                    peer_label,
-                    trace,
-                    req_len,
-                    resp_len,
-                    status,
-                    clk,
-                    t0,
-                )
-            }
-        }
-
-        fn notify_client_end(
-            self: &Self,
-            id: u64,
-            mname: []u8,
-            peer_label: []u8,
-            trace: TraceContext,
-            req_len: usize,
-            resp_len: usize,
-            status: CallStatus,
-            clk: ?&time.Clock,
-            t0: ?time.Instant,
-        ) void {
-            if self.observer is Some(obs) {
-                let dur = match (clk, t0) {
-                    (Some(c), Some(s)) => c.now().saturating_since(s),
-                    _ => time.Duration.ZERO,
-                }
-                let ev = CallEnd {
-                    side: Side.Client,
-                    id: id,
-                    method: mname,
-                    peer: peer_label,
-                    trace: trace,
-                    status: status,
-                    request_bytes: req_len,
-                    response_bytes: resp_len,
-                    duration: dur,
-                }
-                obs.on_end(&ev)
-            }
-        }
-
-        /// Encodes the request, sends it over the link, leaves the reply frame in `self.reply`.  A peer that
-        /// closes before replying is `Closed`.  Returns request byte length.
-        fn exchange(
-            self: &mut Self,
-            id: u64,
-            method: u16,
-            deadline_ns: u64,
-            trace: TraceContext,
-            @noescape caller: ?&CallCtx,
-            mname: []u8,
-            peer_label: []u8,
-            comptime P: type,
-            args: &P,
-        ) SendError!usize {
-            defer var frame = wire.Out.init(self.alloc)
-            encode_call(
-                self.alloc,
-                self.max_frame,
-                id,
-                method,
-                deadline_ns,
-                trace,
-                P,
-                args,
-                &mut frame,
-            )?
-            let req_len = frame.len()
-            if self.observer is Some(obs) {
-                let st = CallStart {
-                    side: Side.Client,
-                    id: id,
-                    method: mname,
-                    peer: peer_label,
-                    trace: trace,
-                    request_bytes: req_len,
-                }
-                obs.on_start(&st)
-            }
-            let reply = send(Svc.Roles, self.alloc, &mut self.link, id, caller, frame.as_slice())?
-            self.reply.clear()
-            let copied = self.reply.raw(reply.as_slice())
-            reply.deinit()
-            if copied is Err(e) { return Err(SendError.Transport(Error.Decode(e))) }
-            Ok(req_len)
-        }
-
-        pub fn deinit(self: Self) void {
-            let Self {
-                link,
-                alloc: _,
-                max_frame: _,
-                next_id: _,
-                reply,
-                defaults: _,
-                scope,
-                observer: _,
-                peer_label: _,
-            } = self
-            match link {
-                L.Local(_) => {},
-                L.Net(conn) => conn.close(),
-            }
-            if scope is Some(s) { s.deinit() }
-            reply.deinit()
-        }
-    }
-}
-
-fn deinit_opt_ctx(v: ?CallCtx) void {
-    if v is Some(c) { c.deinit() }
-}
-
-fn send_cancel_frame(alloc: mem.Allocator, conn: &mut Conn, id: u64) void {
-    defer var wf = wire.Out.init(alloc)
-    let tag: [_]u8 = [WIRE_CANCEL]
-    if wf.raw(&tag) is Err(_) { return }
-    if wire.encode(PROTO, Cancel, &Cancel { id: id }, &mut wf) is Err(_) { return }
-    let _ = conn.write_frame(wf.as_slice())
-}
-
-// How long one wait for a reply may block before the scope is checked again: until the deadline,
-// at most `CANCEL_POLL_MS` so that a cancel from another thread is seen promptly.
-const CANCEL_POLL_MS: u64 = 20
-const NANOS_PER_MILLI: u64 = 1000000
-
-fn reply_poll_ms(@noescape s: &CallCtx) i32 {
-    let ms = match s.remaining_ns() {
-        Some(ns) => (ns / NANOS_PER_MILLI +% 1).min(CANCEL_POLL_MS),
-        None => CANCEL_POLL_MS,
-    }
-    ms.truncate(i32)
-}
-
-fn read_matching_reply(
-    alloc: mem.Allocator,
-    conn: &mut Conn,
-    id: u64,
-    @noescape caller: ?&CallCtx,
-) SendError!wire.Out {
-    loop {
-        // A reply already read wins over a scope that ended meanwhile: the call finished.
-        let reply = conn.try_read_buffered()? ?? {
-            if caller is Some(s) {
-                if s.check() is Err(se) {
-                    send_cancel_frame(alloc, conn, id)
-                    return Err(SendError.Scope(se))
-                }
-                let ready = conn.has_buffered_input() or
-                    poll_readable(conn.raw_fd(), reply_poll_ms(s))
-                if not ready { continue }
-            }
-            conn.read_frame()? ?? return Err(SendError.Transport(Error.Closed))
-        }
-        // Skip any stale reply from an earlier cancelled call on the same connection.
-        if wire.decode(PROTO, Reply, reply) is Ok(parsed) {
-            if parsed.id != id { continue }
-        }
-        var out = wire.Out.init(alloc)
-        match out.raw(reply) {
-            Ok(_) => return Ok(out),
-            Err(e) => {
-                out.deinit()
-                return Err(SendError.Transport(Error.Decode(e)))
-            },
-        }
-    }
-}
-
-/// Sends one request frame over `link`, returns the reply frame.  A peer that closes before replying is
-/// `Closed`.  Over a network connection, watches `caller` while waiting and sends `Cancel { id }` if it
-/// cancels or expires mid-call.
-fn send(
-    comptime Role: type,
-    alloc: mem.Allocator,
-    link: &mut Link(Role),
-    id: u64,
-    @noescape caller: ?&CallCtx,
-    frame: []u8,
-) SendError!wire.Out {
-    const L = Link(Role)
-    match link {
-        L.Local(l) => Ok(l.server.answer(&l.peer, caller, frame)?),
-        L.Net(conn) => {
-            defer var wf = wire.Out.init(alloc)
-            let tag: [_]u8 = [WIRE_CALL]
-            wf.raw(&tag).map_err(Error.Decode)?
-            wf.raw(frame).map_err(Error.Decode)?
-            conn.write_frame(wf.as_slice())?
-            read_matching_reply(alloc, conn, id, caller)
-        },
-    }
-}
-
-/// The binding of a service with no local implementation: what a client of a remote server holds.
-fn Remote(comptime Svc: type) type {
-    struct {
-        pub const Def = Svc
-    }
-}
-
-/// Encodes the request frame of a call.
-fn encode_call(
-    alloc: mem.Allocator,
-    max_frame: usize,
-    id: u64,
-    method: u16,
-    deadline_ns: u64,
-    trace: TraceContext,
-    comptime P: type,
-    args: &P,
-    frame: &mut wire.Out,
-) Error!void {
-    defer var params = wire.Out.init(alloc)
-    put_args(P, args, &mut params)?
-    let request = Call {
-        id: id,
-        method: method,
-        deadline_ns: deadline_ns,
-        trace: trace,
-        body: params.as_slice(),
-    }
-    wire.encode(PROTO, Call, &request, frame)?
-    if frame.len() > max_frame { return Err(Error.TooLarge) }
-    Ok()
-}
-
-fn decode_reply(frame: []u8, id: u64) Error!Reply {
-    let reply = wire.decode(PROTO, Reply, frame)?
-    if reply.id != id { return Err(Error.Malformed) }
-    Ok(reply)
-}
-
-fn decode_fault(body: []u8) Error!Fault { Ok(wire.decode(PROTO, Fault, body)?) }
-
-fn MethodTy(comptime B: type, comptime idx: usize) type { B.Def.Spec.fields[idx].ty }
-
-fn ParamsOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).params }
-
-fn ResultOf(comptime B: type, comptime idx: usize) type { MethodTy(B, idx).result }
-
-/// What the handler of method `idx` returns: the method's result, or for a list `[]T` possibly `Seq(T)`.
-fn HandlerResult(comptime B: type, comptime idx: usize) type {
-    handler_decl_ty(B.Impl, B.Def.Spec.fields[idx].name).result
-}
-
-/// Whether a handler may return `H` for a method declared to return `R`: `R` itself, or `Seq(T)` in place of a
-/// list `[]T` (a `SeqBuilder`'s items).
-fn result_accepts(comptime R: type, comptime H: type) bool {
-    comptime if H == R { return true }
-    comptime if not is_list(Value(R)) { return false }
-    comptime if is_result(R) { H == (Failure(R)!Seq(Value(R).child)) } else { H == Seq(R.child) }
-}
-
-fn read_outcome(comptime B: type, comptime name: []u8, reply: &Reply) Outcome(B, name) {
-    const Role = B.Def.Roles
-    const R = ResultOf(B, index_of(B.Def.Spec, name))
-    const CE = CallError(Role, Failure(R))
-    var r = wire.In { pos: 0 }
-    match reply.status {
-        Status.Ok => {
-            comptime if Value(R) == void {
-                if reply.body.len != 0 { return Err(CE.Transport(Error.Malformed)) }
-                Ok()
-            } else {
-                let v = get_arg(Received(Value(R)), reply.body, &mut r)?
-                if r.remaining(reply.body) != 0 { return Err(CE.Transport(Error.Malformed)) }
-                Ok(v)
-            }
-        },
-        Status.Err => {
-            comptime if is_result(R) {
-                let e = get_arg(Failure(R), reply.body, &mut r)?
-                Err(CE.App(e))
-            } else {
-                Err(CE.Transport(Error.Malformed))
-            }
-        },
-        Status.Fault => {
-            let f = decode_fault(reply.body)?
-            match f.code {
-                FaultCode.Unauthenticated => Err(CE.Unauthenticated),
-                FaultCode.PermissionDenied => Err(
-                    CE.PermissionDenied(role_from_index(Role, f.role)),
-                ),
-                FaultCode.NoSuchMethod => Err(CE.NoSuchMethod),
-                FaultCode.Malformed => Err(CE.Transport(Error.Malformed)),
-                FaultCode.DeadlineExceeded => Err(CE.DeadlineExceeded),
-                FaultCode.Cancelled => Err(CE.Cancelled),
-            }
-        },
-    }
-}
-
-fn role_from_index(comptime Role: type, i: u16) Role {
-    var n: u16 = 0
-    comptime for v in Role.variants {
-        if n == i { return build_variant(v) }
-        n += 1
-    }
-    build_variant(Role.variants[0])
-}
-
 // -- health --------------------------------------------------------------------
-
-pub const HealthStatus = enum { Serving, NotServing }
-
-/// The standard health service: serve it beside yours (`rpc.serve(&env, rpc.Health.bind(&mut state))?`) and probe
-/// it with `check`.  Open to any caller.
-pub const Health = Service(
-    struct {
-        @public check: fn() HealthStatus,
-    },
-)
-
-/// The state `rpc.Health` reads: flip `status` to `NotServing` while draining.
-pub const HealthState = struct {
-    pub status: HealthStatus,
-
-    pub fn check(self: &HealthState) HealthStatus { self.status }
-}
 
 // -- tests ---------------------------------------------------------------------
 

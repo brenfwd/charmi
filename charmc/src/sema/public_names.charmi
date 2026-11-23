@@ -1,0 +1,111 @@
+// sema.public_names: the public names of the nominal types a module re-exports from one of its
+// submodules (`Types.add_public_name`).
+//
+// A module re-exports a submodule's type with a `pub const`, or a generic one with a forwarder that
+// passes its parameters through:
+//
+//     import std.sync.owned
+//     pub const SendError = channels.SendError
+//     pub fn Tx(comptime T: type) type { owned.Tx(T) }
+//
+// Diagnostics, hovers and `T.name` then say `std.sync.Tx(Job)`, the path a program imports, rather
+// than where the type is defined (`std.sync.owned.Tx(Job)`), so splitting a module into submodules
+// changes no message.
+
+import diagnostics.Abort
+import frontend.ast
+import frontend.ast.Kind
+import frontend.resolve.SymKind
+import sema.helpers
+import sema.state.Checker
+import std.collections.List
+import std.mem
+import support.ids.ModId
+import support.ids.SymId
+
+/// Records every re-export of a submodule's item by name, before any type is made (`run_phases`).
+pub fn collect(ck: &mut Checker) Abort!void {
+    var i: usize = 0
+    while i < ck.res.syms.len() {
+        collect_sym(ck, SymId.try_from(i)?)?
+        i +%= 1
+    }
+    Ok()
+}
+
+// `s` re-exports a submodule's item of its own name: record the two qualified names.
+fn collect_sym(ck: &mut Checker, s: SymId) Abort!void {
+    let x = *(ck.res.sym(s) ?? return Ok())
+    if not x.is_pub { return Ok() }
+    let m = x.module ?? return Ok()
+    let item = match ck.ast.get(x.decl) {
+        Some(node) => match node.kind {
+            Kind.ConstDecl(d) => d.value,
+            Kind.FnDecl(f) => forwarded(&ck.ast, f),
+            _ => None,
+        },
+        None => None,
+    }
+        ?? return Ok()
+    let name = ck.ds.get_text(x.name)
+    let sub = submodule_item(ck, m, item, name) ?? return Ok()
+    defer var defining = List(u8).init(ck.alloc)
+    defer var public = List(u8).init(ck.alloc)
+    ck.res.qualify(&ck.ds, sub, name, &mut defining)?
+    ck.res.qualify(&ck.ds, m, name, &mut public)?
+    ck.ts.add_public_name(defining.as_slice(), public.as_slice())
+}
+
+// The callee of forwarder `f`, whose body is only a call that passes `f`'s parameters on in order:
+// `owned.Tx` of `fn Tx(comptime T: type) type { owned.Tx(T) }`.
+fn forwarded(a: &ast.Ast, f: ast.FnDecl) ?ast.NodeId {
+    let body = match a.get(f.body ?? return None)?.kind {
+        Kind.Block(b) => b,
+        _ => return None,
+    }
+    if body.stmts.len != 0 { return None }
+    let call = match a.get(helpers.unparen(a, body.tail ?? return None))?.kind {
+        Kind.Call(c) => c,
+        _ => return None,
+    }
+    let params = a.list(f.params)
+    let args = a.list(call.args)
+    if params.len != args.len { return None }
+    for i in 0..params.len {
+        let p = match a.get(params[i])?.kind {
+            Kind.Param(p) => p,
+            _ => return None,
+        }
+        let passed = match a.get(helpers.unparen(a, args[i]))?.kind {
+            Kind.Name(n) => a.name(n.ident) == a.name(p.name),
+            _ => false,
+        }
+        if not passed { return None }
+    }
+    Some(call.callee)
+}
+
+// The submodule of `m` whose item `e` names, when `e` is `sub.name` and `sub` imports a module
+// under `m` (`std.sync.owned` under `std.sync`).
+fn submodule_item(ck: &Checker, m: ModId, e: ast.NodeId, name: []u8) ?ModId {
+    let field = match ck.ast.get(helpers.unparen(&ck.ast, e))?.kind {
+        Kind.Field(f) => f,
+        _ => return None,
+    }
+    if ck.ast.name(field.name) != name { return None }
+    let alias = match ck.ast.get(field.base)?.kind {
+        Kind.Name(n) => ck.ast.name(n.ident),
+        _ => return None,
+    }
+    let target = match ck.res.sym(ck.res.lookup(m, alias)?)?.kind {
+        SymKind.Import(i) => i.target?,
+        _ => return None,
+    }
+    let parent = ck.ds.get_text(ck.res.module(m)?.display_name)
+    let child = ck.ds.get_text(ck.res.module(target)?.display_name)
+    let under = parent.len > 0 and
+        child.len > parent.len and
+        mem.starts_with(u8, child, parent) and
+        child[parent.len] == 46  // '.'
+    if under { Some(target) } else { None }
+}

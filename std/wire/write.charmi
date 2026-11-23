@@ -1,0 +1,399 @@
+// std.wire.writ
+import std.collections.List
+import std.mem
+import std.wire.Endian
+import std.wire.Error
+import std.wire.Measure
+import std.wire.Prefix
+import std.wire.Protocol
+import std.wire.Unit
+import std.wire.VarEnc
+import std.wire.VarKind
+import std.wire.fault
+import std.wire.measure_of
+import std.wire.read.byte_cap
+import std.wire.read.count_units
+import std.wire.read.varint_problem
+import std.wire.schema.DECIMAL_TERM
+import std.wire.to_bits
+import std.wire.var_cap
+import std.wire.width
+import std.wire.zigzag
+
+/// The output of `encode`: a growable buffer and the field being written
+/// (named by errors).  Linear through its `List`: `deinit` it.
+const BackRef = struct {
+    key_at: usize,
+    key_len: usize,
+    at: usize,
+}
+
+pub const Out = struct {
+    pub mut buf: List(u8),
+    // The back-reference table (`remember` / `recall`) and the bytes of its keys.
+    pub mut refs: List(BackRef),
+    pub mut ref_keys: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Out {
+        Out {
+            buf: List(u8).init(alloc),
+            refs: List(BackRef).init(alloc),
+            ref_keys: List(u8).init(alloc)
+        }
+    }
+
+    /// The bytes written so far.
+    pub fn as_slice(self: &Self) []u8 { self.buf.as_slice() }
+
+    /// The bytes written so far, to change in place (a stream cipher).
+    pub fn as_mut_slice(self: &mut Self) []mut u8 { self.buf.as_mut_slice() }
+
+    /// The number of bytes written.
+    pub fn len(self: &Self) usize { self.buf.len() }
+
+    /// Forgets the bytes written and what was remembered (keeps the memory).
+    pub fn clear(self: &mut Self) void {
+        self.buf.clear()
+        self.refs.clear()
+        self.ref_keys.clear()
+    }
+
+    pub fn deinit(self: Self) void {
+        let Out { buf, refs, ref_keys } = self
+        buf.deinit()
+        refs.deinit()
+        ref_keys.deinit()
+    }
+
+    /// Notes that the bytes `key` were written at offset `at`, for a later `recall`: the state of a codec that
+    /// points back at earlier output (DNS name compression, RFC 1035 section 4.1.4).  A custom `wire_encode` uses
+    /// it; the table lives and dies with this `Out` (`clear` and `truncate` drop what they cut off), so no
+    /// codec signature carries state and a second message starts with an empty table.
+    pub fn remember(self: &mut Self, key: []u8, at: usize) Error!void {
+        let start = self.ref_keys.len()
+        self.ref_keys.extend_from_slice(key)?
+        self.refs.push(BackRef { key_at: start, key_len: key.len, at: at })?
+        Ok()
+    }
+
+    /// The offset of the earliest `remember`ed occurrence of exactly `key`, or None.
+    pub fn recall(self: &Self, key: []u8) ?usize {
+        let keys = self.ref_keys.as_slice()
+        for r in self.refs {
+            let stored = keys.slice(r.key_at, r.key_at +% r.key_len) ?? continue
+            if stored == key { return Some(r.at) }
+        }
+        None
+    }
+
+    /// The bytes written, as the list that holds them (to keep or pass on
+    /// a message after encoding it).
+    pub fn into_list(self: Self) List(u8) {
+        let Out { buf, refs, ref_keys } = self
+        refs.deinit()
+        ref_keys.deinit()
+        buf
+    }
+
+    /// Where the next byte goes: the start of a length-delimited part
+    /// that `prefix_from` closes.
+    pub fn mark(self: &Self) usize { self.buf.len() }
+
+    /// Drops the bytes written since `start` (a `mark`): undoes a failed
+    /// encode.
+    pub fn truncate(self: &mut Self, start: usize) void {
+        self.buf.truncate(start)
+        self.forget_from(start)
+    }
+
+    // Drops the remembered offsets at or after `start`, whatever order they were remembered in (their key bytes stay
+    // unreferenced until `clear`).
+    pub(package) fn forget_from(self: &mut Self, start: usize) void {
+        var i: usize = 0
+        while i < self.refs.len() {
+            let at = match self.refs.get(i) { Some(r) => r.at, None => break }
+            if at >= start {
+                let _ = self.refs.remove(i)
+            } else {
+                i +%= 1
+            }
+        }
+    }
+
+    /// The bytes written since `start` (a `mark`), to transform in place
+    /// (std.pipe's byte layers).
+    /// Empty when `start` is past the end.
+    pub fn written_mut(self: &mut Self, start: usize) []mut u8 {
+        let all = self.buf.as_mut_slice()
+        let from = if start > all.len { all.len } else { start }
+        all.slice_mut(from, all.len) ?? all
+    }
+
+    /// Puts the length of the bytes written since `start` (a `mark`) in
+    /// front of them as prefix `p` (a varint of at most `max_bytes` bytes
+    /// when given, as in `Framing`): `TooLong` over `max`.  For frames and
+    /// sub-messages whose size is known only once written.
+    pub fn prefix_from(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime max_bytes: ?usize,
+        start: usize,
+        max: usize,
+    ) Error!void {
+        let body = self.buf.len() -% start
+        let end = self.buf.len()
+        if self.length_capped(field, proto, p, comptime max_bytes ?? 0, body, max) is Err(e) {
+            return Err(e.at(start).counting(Measure.Bytes))
+        }
+        // Rotate the prefix (written at the end) in front of the body.
+        let len = self.buf.len()
+        reverse(&mut self.buf, start, end)
+        reverse(&mut self.buf, end, len)
+        reverse(&mut self.buf, start, len)
+        Ok()
+    }
+
+    pub fn byte(self: &mut Self, b: u8) Error!void {
+        self.buf.push(b)?
+        Ok()
+    }
+
+    pub fn raw(self: &mut Self, b: []u8) Error!void {
+        self.buf.extend_from_slice(b)?
+        Ok()
+    }
+
+    /// A fixed-width integer or float in byte order `e`.
+    pub fn fixed(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime e: Endian,
+        v: T,
+    ) Error!void {
+        let raw = to_bits(T, v)
+        let n = T.size as u64
+        for i in 0..n {
+            let shift = comptime if e == Endian.Big { (n -% 1 -% i) *% 8 } else { i *% 8 }
+            self.byte(raw.shr_wrapping(shift).truncate(u8))?
+        }
+        Ok()
+    }
+
+    /// `n` in ASCII decimal digits, then `term` (`In.decimal`'s inverse for
+    /// a length or count: RESP's `:42\r\n` after its type byte).
+    pub fn decimal(self: &mut Self, n: u64, comptime term: []u8) Error!void {
+        // 20 digits hold every `u64`.
+        var digits: [20]u8 = [0u8] ** 20
+        var k: usize = 20
+        var v = n
+        while k > 0 {
+            k -= 1
+            digits[k] = b'0' +% (v % 10).truncate(u8)
+            v = v / 10
+            if v == 0 { break }
+        }
+        self.raw(digits.slice(k, 20) ?? "")?
+        self.raw(term)
+    }
+
+    pub fn boolean(self: &mut Self, comptime field: []u8, v: bool) Error!void {
+        self.byte(if v { 1 } else { 0 })
+    }
+
+    /// A varint of kind `k` (always the shortest form).
+    pub fn varint(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+        v: T,
+    ) Error!void {
+        self.varint_capped(field, T, k, 0, v)
+    }
+
+    /// A varint of at most `cap` bytes (0: no cap below the type's own): a
+    /// value that needs more is `VarIntTooLong` and nothing is written.
+    pub fn varint_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+        comptime cap: usize,
+        v: T,
+    ) Error!void {
+        let at = self.buf.len()
+        self.varint_any(field, T, k, v)?
+        if (self.buf.len() -% at) as u64 > var_cap(T, cap) {
+            self.buf.truncate(at)
+            return Err(Error.VarIntTooLong(fault(field, at, 0, var_cap(T, cap))))
+        }
+        Ok()
+    }
+
+    pub(package) fn varint_any(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+        v: T,
+    ) Error!void {
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
+        comptime if k.enc == VarEnc.Sleb {
+            var s = v as i64
+            loop {
+                let b = s.bit_cast(u64).truncate(u8) & 0x7f
+                s = s >> 7
+                if (s == 0 and b & 0x40 == 0) or (s == -1 and b & 0x40 != 0) {
+                    self.byte(b)?
+                    return Ok()
+                }
+                self.byte(b | 0x80)?
+            }
+        } else {
+            var u = comptime if k.enc == VarEnc.Zigzag {
+                zigzag(v as i64) & (0xffffffffffffffff as u64).shr_wrapping(64 -% width(T))
+            } else {
+                to_bits(T, v)
+            }
+            loop {
+                let b = u.truncate(u8) & 0x7f
+                u = u >> 7
+                if u == 0 {
+                    self.byte(b)?
+                    return Ok()
+                }
+                self.byte(b | 0x80)?
+            }
+        }
+    }
+
+    /// A length `n` as prefix `p`; `TooLong` over `max` or over what the
+    /// prefix can hold.
+    pub fn length(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        n: usize,
+        max: usize,
+    ) Error!void {
+        self.length_capped(field, proto, p, 0, n, max)
+    }
+
+    /// `length` whose varint prefix takes at most `bytes` bytes (0: five).
+    pub fn length_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime bytes: usize,
+        n: usize,
+        max: usize,
+    ) Error!void {
+        let cap: usize = comptime if p == Prefix.Varint {
+            i32.MAX as usize
+        } else if p == Prefix.U8 {
+            u8.MAX as usize
+        } else if p == Prefix.U16 {
+            u16.MAX as usize
+        } else {
+            // `U32` and `Decimal`.
+            u32.MAX as usize
+        }
+        let limit = if max < cap { max } else { cap }
+        if n > limit {
+            return Err(Error.TooLong(fault(field, self.buf.len(), n.bit_cast(i64), limit as u64)))
+        }
+        comptime if p == Prefix.Varint {
+            self.varint_capped(field, i32, proto.varint, bytes, n.truncate(i32))
+        } else if p == Prefix.U8 {
+            self.fixed(field, u8, proto.endian, n.truncate(u8))
+        } else if p == Prefix.U16 {
+            self.fixed(field, u16, proto.endian, n.truncate(u16))
+        } else if p == Prefix.Decimal {
+            self.decimal(n as u64, DECIMAL_TERM)
+        } else {
+            self.fixed(field, u32, proto.endian, n.truncate(u32))
+        }
+    }
+
+    pub fn bytes(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        b: []u8,
+    ) Error!void {
+        self.bytes_capped(field, proto, p, 0, max, b)
+    }
+
+    // `bytes` whose varint prefix takes at most `cap` bytes (0: five).
+    pub(package) fn bytes_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+        max: usize,
+        b: []u8,
+    ) Error!void {
+        if self.length_capped(field, proto, p, cap, b.len, max) is Err(e) {
+            return Err(e.counting(Measure.Bytes))
+        }
+        self.raw(b)
+    }
+
+    /// A string of at most `max` `unit`s: an over-long string is `TooLong`,
+    /// never truncated; invalid UTF-8 is `BadUtf8`.
+    pub fn str(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        comptime unit: Unit,
+        s: []u8,
+    ) Error!void {
+        self.str_capped(field, proto, p, 0, max, unit, s)
+    }
+
+    // `str` whose varint prefix takes at most `cap` bytes (0: five).
+    pub(package) fn str_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+        max: usize,
+        comptime unit: Unit,
+        s: []u8,
+    ) Error!void {
+        let units = count_units(s, unit)
+            ?? return Err(Error.BadUtf8(fault(field, self.buf.len(), 0, 0)))
+        if units > max {
+            return Err(
+                Error.TooLong(
+                    fault(field, self.buf.len(), units.bit_cast(i64), max as u64).counting(
+                        measure_of(unit),
+                    ),
+                ),
+            )
+        }
+        self.bytes_capped(field, proto, p, cap, byte_cap(max, unit), s)
+    }
+}
+
+// Reverses `s[lo..hi]` in place.
+fn reverse(s: &mut List(u8), lo: usize, hi: usize) void {
+    var i = lo
+    var j = hi
+    while i +% 1 < j {
+        j -%= 1
+        _ = s.swap(i, j)
+        i +%= 1
+    }
+}

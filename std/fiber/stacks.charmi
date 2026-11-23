@@ -1,0 +1,157 @@
+import std.fiber.Anchor
+import std.fiber.CACHE_PER_SIZE
+import std.fiber.CACHE_SIZES
+import std.fiber.Context
+import std.fiber.DONE
+import std.fiber.FIBER_RESERVE
+import std.fiber.Fiber
+import std.fiber.Header
+import std.fiber.NO_SLOT
+import std.fiber.Packet
+import std.fiber.RUNNING
+// std.fiber.stack
+import std.fiber.State
+import std.fiber.addr
+import std.fiber.queues.enqueue
+import std.fiber.queues.reserve
+import std.fiber.round_stack
+import std.fiber.switch
+import std.mem
+import std.mem.Allocator
+import std.sys
+
+// A mapping for a stack of `stack` bytes: from the cache, or new (a guard
+// page below the stack); the address of its record, or 0.
+// SAFETY: `st` is live
+pub(package) unsafe fn take_stack(st: *mut State, stack: usize) usize {
+    // SAFETY: the caller's guarantee; a cached mapping is one this
+    // scheduler made for this size and no fiber uses.
+    unsafe {
+        var i: usize = 0
+        while i < CACHE_SIZES {
+            let e = &mut (*st).cache[i]
+            if e.stack == stack and e.head != 0 {
+                let f = e.head
+                e.head = (*@bit_cast(*mut Fiber, f)).next
+                e.count -%= 1
+                return f
+            }
+            i +%= 1
+        }
+    }
+    let page = sys.page_size()
+    let len = stack.checked_add(page) ?? return 0
+    let p = sys.map_pages(len) ?? return 0
+    // SAFETY: `p` is the fresh mapping of `len` bytes; its first page
+    // becomes the guard page.
+    if not unsafe { sys.protect_none(p, page) } {
+        // SAFETY: the mapping just made, unused.
+        unsafe { sys.unmap_pages(p, len) }
+        return 0
+    }
+    let base = addr(p)
+    let rec = base +% len -% FIBER_RESERVE
+    // SAFETY: the record lies in the reserve at the top of the new
+    // mapping, aligned to 16.
+    unsafe {
+        let f = @bit_cast(*mut Fiber, rec)
+        (*f).map = base
+        (*f).map_len = len
+        (*f).stack = stack
+        (*f).next = 0
+    }
+    rec
+}
+
+// Keeps the stack of the ended fiber `rec` for reuse, or unmaps it.
+// SAFETY: `st` is live; no stack runs on `rec`'s mapping
+unsafe fn give_stack(st: *mut State, rec: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let f = @bit_cast(*mut Fiber, rec)
+        let stack = (*f).stack
+        var free_at = CACHE_SIZES
+        var i: usize = 0
+        while i < CACHE_SIZES {
+            let e = &mut (*st).cache[i]
+            if e.stack == stack {
+                if e.count >= CACHE_PER_SIZE { break }
+                (*f).next = e.head
+                e.head = rec
+                e.count +%= 1
+                return
+            }
+            if e.stack == 0 and free_at == CACHE_SIZES { free_at = i }
+            i +%= 1
+        }
+        if i == CACHE_SIZES and free_at < CACHE_SIZES {
+            let e = &mut (*st).cache[free_at]
+            e.stack = stack
+            (*f).next = 0
+            e.head = rec
+            e.count = 1
+            return
+        }
+        sys.unmap_pages(@bit_cast(*mut u8, (*f).map), (*f).map_len)
+    }
+}
+
+// Ends the fiber `fib`: its joiner wakes, and the loop releases its stack.
+// SAFETY: `fib` is the running fiber, its result written
+pub(package) unsafe fn finish(fib: *mut Fiber) never {
+    // SAFETY: the caller's guarantee; after the switch this stack is never
+    // resumed (the loop releases it).
+    unsafe {
+        let st = (*fib).sched
+        let h = (*fib).header
+        (*h).done = true
+        let j = (*h).joiner
+        if j != 0 {
+            (*h).joiner = 0
+            enqueue(st, @bit_cast(*mut Fiber, j))
+        }
+        (*fib).wait = DONE
+        (*st).live = (*st).live -% 1
+        (*st).finished = addr(@bit_cast(*mut u8, fib))
+        loop {
+            switch(
+                @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
+                @bit_cast(*mut u8, &mut (*st).main as *mut Context),
+            )
+        }
+    }
+}
+
+// Parks the running fiber `fib` until something enqueues it.
+// SAFETY: `fib` is the running fiber of `st`, its wait recorded
+pub(package) unsafe fn park(st: *mut State, fib: *mut Fiber) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        switch(
+            @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
+            @bit_cast(*mut u8, &mut (*st).main as *mut Context),
+        )
+    }
+}
+
+// Runs the queued fiber `f` until it parks or ends.
+// SAFETY: `st` is live and the loop runs (no fiber is current)
+pub(package) unsafe fn resume(st: *mut State, f: usize) void {
+    // SAFETY: the caller's guarantee; an ended fiber's stack is no longer in
+    // use once the switch back returns.
+    unsafe {
+        let fib = @bit_cast(*mut Fiber, f)
+        (*fib).wait = RUNNING
+        (*st).current = f
+        switch(
+            @bit_cast(*mut u8, &mut (*st).main as *mut Context),
+            @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
+        )
+        (*st).current = 0
+        let done = (*st).finished
+        if done != 0 {
+            (*st).finished = 0
+            give_stack(st, done)
+        }
+    }
+}

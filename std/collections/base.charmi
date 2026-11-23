@@ -1,0 +1,548 @@
+import std.hash.fxhash
+// std.collections.base
+import std.mem
+
+pub(package) const Allocator = mem.Allocator
+
+pub(package) const AllocError = mem.AllocError
+
+pub(package) const OOM = mem.AllocError.OutOfMemory
+
+// The largest block any allocator hands out (`isize.MAX` bytes).
+pub(package) const ISIZE_MAX: usize = 9223372036854775807
+
+/// The errors of the methods that take a position (`insert`): a refused
+/// allocator (like `AllocError`), or a position past the end.
+pub const CollectionError = enum { OutOfMemory, OutOfRange }
+
+/// The answer of a binary search of a sorted slice: `Found(i)` when an
+/// element matches (any one of a run of equal ones), else `Insert(i)`, the
+/// index that keeps the slice sorted when the target goes there
+/// (`List.insert(i, x)`).
+pub const Search = enum { Found(usize), Insert(usize) }
+
+// False for a type that exists only at compile time (`type`,
+// `comptime_int`, `comptime_float`, the code kinds, and arrays and tuples
+// of them): no collection can store it (decisions D-246).  A struct's
+// fields are not walked: a private one is not visible here, and a
+// recursive owner (`Node { kids: List(Node) }`) is still being defined.
+pub(package) fn run_time_elem(comptime T: type) bool {
+    comptime if T.kind_of == .Type or
+        T.kind_of == .ComptimeInt or
+        T.kind_of == .ComptimeFloat or
+        T.kind_of == .Code {
+        return false
+    }
+    comptime if T.kind_of == .Tuple {
+        comptime for f in T.fields {
+            if not run_time_elem(f.ty) { return false }
+        }
+    }
+    comptime if T.kind_of == .Array { return run_time_elem(T.child) }
+    true
+}
+
+pub(package) fn elem_message(comptime T: type) []u8 {
+    named(
+        "`",
+        T,
+        "` exists only at compile time: a collection's element type must be a run-time type",
+    )
+}
+
+// `a`, then `T.name`, then `b`: a message naming a type.
+pub(package) fn named(comptime a: []u8, comptime T: type, comptime b: []u8) []u8 {
+    cat3(a, T.name, b)
+}
+
+// `a`, `b` and `c` joined, at compile time.
+fn cat3(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
+    comptime {
+        let n = a.len +% b.len +% c.len
+        let buf = @comptime_alloc(u8, n)
+        var k: usize = 0
+        for x in a {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k +%= 1
+        }
+        for x in b {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k +%= 1
+        }
+        for x in c {
+            unsafe { *buf.add(k) = x }  // SAFETY: `k < n`, each byte written once
+            k +%= 1
+        }
+        @comptime_slice(buf, n)
+    }
+}
+
+// The next capacity of a growing container that needs `need` slots: 4,
+// then doubling (always a power of two).  None past `usize`.
+pub(package) fn grown(cap: usize, need: usize) ?usize {
+    var c = cap
+    if c < 4 { c = 4 }
+    while c < need { c = c.checked_mul(2) ?? return None }
+    Some(c)
+}
+
+/// A block of `cap` slots of `T` without an allocator: the owner keeps the
+/// allocator and passes it to `resize` / `free`.  Linear, because a copy
+/// would alias the block untracked (decisions D-099).  Shared with 5e's
+/// `String`.
+pub(package) fn Buf(comptime T: type) type {
+    return linear struct {
+        pub(package) ptr: *mut T,
+        pub(package) cap: usize,
+
+        const Self = @This()
+        // The pointer owns its block alone (decisions D-233).
+        const OWNS_POINTEE: bool = true
+
+        /// No block.  A zero-sized `T` has room for `usize.MAX` elements
+        /// and never allocates.
+        pub(package) fn empty() Self {
+            var cap: usize = 0
+            if T.size == 0 { cap = usize.MAX }
+            Self { ptr: mem.dangling(T), cap: cap }
+        }
+
+        /// True when a block of `n` slots stays within `isize.MAX` bytes.
+        pub(package) fn fits(n: usize) bool {
+            let bytes = n.checked_mul(T.size) ?? return false
+            bytes <= ISIZE_MAX
+        }
+
+        /// A block of `n` slots (none for zero).
+        pub(package) fn with_cap(alloc: Allocator, n: usize) AllocError!Self {
+            if T.size == 0 or n == 0 { return Ok(Self.empty()) }
+            if not Self.fits(n) { return Err(OOM) }
+            let p = alloc.alloc(T, n)?
+            Ok(Self { ptr: p, cap: n })
+        }
+
+        /// Moves the first `len` slots (`len <= cap`, `len <= new_cap`)
+        /// into a block of `new_cap` slots.  On `Err` nothing changed.
+        pub(package) fn resize(
+            self: &mut Self,
+            alloc: Allocator,
+            len: usize,
+            new_cap: usize,
+        ) AllocError!void {
+            if T.size == 0 { return Ok() }
+            if not Self.fits(new_cap) { return Err(OOM) }
+            if new_cap < len { return Err(OOM) }
+            // SAFETY: `ptr` holds `cap` slots of this allocator (or none);
+            // `realloc` moves the first `min(cap, new_cap)` of them, which
+            // include the `len` live ones, and frees the old block.
+            let p = unsafe { alloc.realloc(T, self.ptr, self.cap, new_cap) }?
+            self.ptr = p
+            self.cap = new_cap
+            Ok()
+        }
+
+        /// The address of slot `i` (never dereferenced here).
+        pub(package) fn at(self: &Self, i: usize) *mut T {
+            // SAFETY: the owner passes `i <= cap`; offsetting within (or
+            // one past) the block is defined.
+            unsafe { self.ptr.add(i) }
+        }
+
+        /// Frees the block; its slots hold no live element.
+        pub(package) fn free(self: Self, alloc: Allocator) void {
+            let Self { ptr, cap } = self
+            // SAFETY: `ptr` holds `cap` slots from `alloc` (none for a
+            // zero-sized `T`, where `free` does nothing); the owner moved
+            // every element out.
+            unsafe { alloc.free(T, ptr, cap) }
+        }
+    }
+}
+
+/// What a drain of the container `C` yields: the next element with the
+/// rest of the drain, or the `Empty` marker once every element is out.
+pub(package) fn StepOf(comptime C: type, comptime X: type) type {
+    return pub destructure linear enum { Item(X, DrainOf(C, X)), Done(EmptyOf(C)) }
+}
+
+/// A consuming drain of the container `C`: it owns the storage, the
+/// remaining elements and the allocator.  `next(self)` hands back the
+/// next element and the rest of the drain, then the `Empty` marker.
+pub(package) fn DrainOf(comptime C: type, comptime X: type) type {
+    return linear struct {
+        pub(package) c: C,
+        pub(package) at: usize,
+
+        const Self = @This()
+
+        /// The next element and the rest, or `Done` with the marker.
+        pub fn next(self: Self) StepOf(C, X) {
+            let Self { c, at } = self
+            var c2 = c
+            match drain_take_raw(C, X, &mut c2 as *mut C, at) {
+                Some(xa) => {
+                    let (x, at2) = xa
+                    StepOf(C, X).Item(x, Self { c: c2, at: at2 })
+                },
+                None => StepOf(C, X).Done(EmptyOf(C) { c: c2 }),
+            }
+        }
+    }
+}
+
+/// The marker a drain ends with: an emptied container, whose storage
+/// `free_empty()` frees.  Only a finished drain makes one.
+pub(package) fn EmptyOf(comptime C: type) type {
+    return linear struct {
+        pub(package) c: C,
+
+        const Self = @This()
+
+        /// Frees the storage of the drained container.  Cannot fail.
+        pub fn free_empty(self: Self) void {
+            let Self { c } = self
+            c.release()
+        }
+    }
+}
+
+/// How `PriorityQueue` and `List.sort` order a `T`: `a.less(b)` is a
+/// strict weak order ("`a` comes before `b`").  Integers, `bool` and
+/// `Range` types are ordered by `<` without it; floats are not ordered
+/// (NaN breaks a strict weak order): sort them with `sort_by`.
+pub const Ordered = interface {
+    fn less(self: &Self, other: &Self) bool
+}
+
+/// True when `T` has an order: `Ordered`, an integer, `bool`, a `Range`,
+/// `[]u8` (bytewise), a payload-free enum (declaration order) or a tuple of
+/// ordered parts (first part first).
+pub(package) fn orderable(comptime T: type) bool {
+    comptime if T.satisfies(Ordered) { return true }
+    comptime if T.kind_of == .Tuple {
+        comptime for f in T.fields {
+            if not orderable(f.ty) { return false }
+        }
+        return true
+    }
+    T.kind_of == .Int or T.kind_of == .Range or T.kind_of == .Bool or is_bytes(T) or plain_enum(T)
+}
+
+// `T` is an enum without payloads: ordered by declaration (its tag).
+fn plain_enum(comptime T: type) bool {
+    comptime if T.kind_of == .Enum {
+        comptime for v in T.variants {
+            if v.has_payload { return false }
+        }
+        return true
+    }
+    false
+}
+
+// `T` is `[]u8`.
+pub(package) fn is_bytes(comptime T: type) bool {
+    comptime if T.kind_of == .Slice {
+        comptime if T.child.kind_of == .Int { return T.child.BITS == 8 and not T.child.signed }
+    }
+    false
+}
+
+/// `a` before `b` in `T`'s order (`orderable(T)`).
+pub(package) fn less_than(comptime T: type, a: &T, b: &T) bool {
+    comptime if T.satisfies(Ordered) { a.less(b) } else { less_plain(T, a, b) }
+}
+
+// The built-in orders.  Private: the pre-check of the `pub` `less_than`
+// does not look into it (its guards are calls, which it cannot run, and
+// its branches are written for free `T`; decisions D-279).
+fn less_plain(comptime T: type, a: &T, b: &T) bool {
+    comptime if T.kind_of == .Bool {
+        not *a and *b
+    } else if T.kind_of == .Int or T.kind_of == .Range {
+        *a < *b
+    } else if plain_enum(T) {
+        @tag_of(a) < @tag_of(b)
+    } else if is_bytes(T) {
+        match mem.compare(*a, *b) {
+            .Less => true,
+            _ => false,
+        }
+    } else if T.kind_of == .Tuple {
+        comptime for f in T.fields {
+            if less_than(f.ty, &@field(*a, f.name), &@field(*b, f.name)) { return true }
+            if less_than(f.ty, &@field(*b, f.name), &@field(*a, f.name)) { return false }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+/// What a struct, enum or tuple key declares: a hash and an equality that
+/// agree (`a.eql(b)` implies `a.hash() == b.hash()`).
+pub const Hashable = interface {
+    fn hash(self: &Self) u64
+    fn eql(self: &Self, other: &Self) bool
+}
+
+// The key kind of `K`.
+fn key_kind(comptime K: type) comptime_int {
+    comptime if K.satisfies(Hashable) { return KEY_HASHABLE }
+    comptime if K.kind_of == .Int or K.kind_of == .Range { return KEY_INT }
+    comptime if K.kind_of == .Bool { return KEY_BOOL }
+    comptime if K.kind_of == .Slice {
+        comptime if K.child.kind_of == .Int {
+            comptime if K.child.BITS == 8 and not K.child.signed { return KEY_BYTES }
+        }
+        return KEY_NONE
+    }
+    comptime if K.kind_of == .Array {
+        comptime if key_kind(K.child) == KEY_NONE { return KEY_NONE }
+        return KEY_ARRAY
+    }
+    comptime if K.kind_of == .Tuple {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE { return KEY_NONE }
+        }
+        return KEY_TUPLE
+    }
+    comptime if K.kind_of == .Struct {
+        comptime if K.linear or declares_hash(K) or not fields_cover(K) { return KEY_NONE }
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE { return KEY_NONE }
+        }
+        return KEY_STRUCT
+    }
+    comptime if K.kind_of == .Enum {
+        comptime for v in K.variants {
+            if v.has_payload { return KEY_NONE }
+        }
+        return KEY_ENUM
+    }
+    KEY_NONE
+}
+
+// std sees every field of `K` (no private one holds data the structural
+// hash and equality would miss).  Padding is fine: they go field by field
+// (D-2841 lifts D-1781's padding rule).
+fn fields_cover(comptime K: type) bool {
+    comptime if K.kind_of != .Struct {
+        false
+    } else {
+        K.private_fields == 0
+    }
+}
+
+// `K` declares `hash` or `eql` but not as `Hashable` asks: a typo there
+// must not silently fall back to the structural hash.
+fn declares_hash(comptime K: type) bool {
+    (K.has("hash") or K.has("eql")) and not K.satisfies(Hashable)
+}
+
+/// True when `K` can be a `Map` key or a `Set` element.
+pub(package) fn hashable(comptime K: type) bool {
+    key_kind(K) != KEY_NONE
+}
+
+// MurmurHash3's 64-bit finalizer.
+pub(package) fn fmix64(x: u64) u64 {
+    var h = x
+    h ^= h.shr_wrapping(33)
+    h *%= 0xff51afd7ed558ccd
+    h ^= h.shr_wrapping(33)
+    h *%= 0xc4ceb9fe1a85ec53
+    h ^ h.shr_wrapping(33)
+}
+
+// Feeds the built-in key `k` to `h`.
+fn feed(comptime K: type, h: &mut fxhash.FxHasher, k: &K) void {
+    comptime if key_kind(K) == KEY_HASHABLE {
+        h.update_u64(k.hash())
+    } else if key_kind(K) == KEY_INT {
+        comptime if K.signed {
+            let w = (*k as i128).truncate(u64)
+            h.update_u64(w)
+            comptime if K.BITS > 64 { h.update_u64(((*k as i128) >> 64).truncate(u64)) }
+        } else {
+            let w = (*k as u128).truncate(u64)
+            h.update_u64(w)
+            comptime if K.BITS > 64 { h.update_u64(((*k as u128) >> 64).truncate(u64)) }
+        }
+    } else if key_kind(K) == KEY_BOOL {
+        h.update_u64(if *k { 1 } else { 0 })
+    } else if key_kind(K) == KEY_BYTES {
+        h.update(*k)
+        h.update_u64(k.len as u64)
+    } else if key_kind(K) == KEY_ARRAY {
+        for i in 0..k.len { feed(K.child, h, &k[i]) }
+    } else if key_kind(K) == KEY_TUPLE or key_kind(K) == KEY_STRUCT {
+        comptime for f in K.fields { feed(f.ty, h, &@field(*k, f.name)) }
+    } else if key_kind(K) == KEY_ENUM {
+        h.update_u64(@tag_of(k) as u64)
+    }
+}
+
+/// The hash `Map` and `Set` use for `k`: a `Hashable` key's own `hash()`,
+/// or FxHash of a built-in key (integers, `bool`, `Range`, `[]u8`,
+/// arrays of keys), finished with MurmurHash3's `fmix64`.  Deterministic
+/// and unseeded: not DoS-resistant.  5g keeps these values.
+pub(package) fn hash_key(comptime K: type, k: &K) u64 {
+    comptime if not hashable(K) { reject_key(K) }
+    var h = fxhash.FxHasher.init()
+    feed(K, &mut h, k)
+    fmix64(h.finish())
+}
+
+/// The key equality `Map` and `Set` use.
+pub(package) fn keys_equal(comptime K: type, a: &K, b: &K) bool {
+    comptime if not hashable(K) {
+        reject_key(K)
+        false
+    } else if key_kind(K) == KEY_HASHABLE {
+        a.eql(b)
+    } else {
+        keys_equal_plain(K, a, b)
+    }
+}
+
+// The built-in key kinds (private; see `less_plain`).
+fn keys_equal_plain(comptime K: type, a: &K, b: &K) bool {
+    comptime if key_kind(K) == KEY_INT or key_kind(K) == KEY_BOOL {
+        *a == *b
+    } else if key_kind(K) == KEY_BYTES {
+        *a == *b
+    } else if key_kind(K) == KEY_ARRAY {
+        for i in 0..a.len {
+            if not keys_equal(K.child, &a[i], &b[i]) { return false }
+        }
+        true
+    } else if key_kind(K) == KEY_TUPLE or key_kind(K) == KEY_STRUCT {
+        // Part by part with each part's own key equality, so it agrees
+        // with `feed` (a `Hashable` field compares by its `eql`).
+        comptime for f in K.fields {
+            if not keys_equal(f.ty, &@field(*a, f.name), &@field(*b, f.name)) { return false }
+        }
+        true
+    } else if key_kind(K) == KEY_ENUM {
+        @tag_of(a) == @tag_of(b)
+    } else {
+        false
+    }
+}
+
+// C0005 for a type that cannot be a key, reported at the declaration of the user's struct or enum (the line the fix
+// goes on, D-2202); a tuple, array or primitive has none, so the call reports at the instantiation.
+pub(package) fn reject_key(comptime K: type) void {
+    comptime if K.kind_of == .Struct or K.kind_of == .Enum {
+        comptime { @compile_error_at(K, key_message(K)) }
+    } else {
+        comptime { @compile_error_at(@caller_span(), key_message(K)) }
+    }
+}
+
+fn key_message(comptime K: type) []u8 {
+    // Every branch that returns has an `else`: code after a taken branch
+    // would still be checked for this `K`.
+    comptime if K.kind_of == .Tuple {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE {
+                return cat3(cat3("element ", f.name, " of `"), K.name, part_message(f.ty))
+            }
+        }
+        named("`", K, part_message(K))
+    } else if K.kind_of == .Struct and declares_hash(K) {
+        named(
+            "`",
+            K,
+            "` cannot be a map key: its `hash` / `eql` do not match std.collections.Hashable; declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool`",
+        )
+    } else if K.kind_of == .Struct and
+        not K.linear and
+        not K.satisfies(Hashable) and
+        not fields_cover(K) {
+        named(
+            "`",
+            K,
+            "` cannot be a map key: std sees only its `pub` fields, and it has a private one; make every field `pub`, use a tuple, or declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable)",
+        )
+    } else if K.kind_of == .Struct and not K.linear and not K.satisfies(Hashable) {
+        comptime for f in K.fields {
+            if key_kind(f.ty) == KEY_NONE {
+                return cat3(
+                    cat3(cat3("field `", f.name, ": "), f.ty.name, "` of `"),
+                    K.name,
+                    part_message(f.ty),
+                )
+            }
+        }
+        named("`", K, part_message(K))
+    } else if K.kind_of == .Enum and not K.satisfies(Hashable) {
+        named(
+            "`",
+            K,
+            "` cannot be a map key: its variants carry payloads; declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` (std.collections.Hashable), or key by a payload-free enum",
+        )
+    } else {
+        named("`", K, part_message(K))
+    }
+}
+
+// The end of a key message about the part `P` (after "`K`"): why `P` is
+// not a key and how to fix that part.
+fn part_message(comptime P: type) []u8 {
+    comptime if P.kind_of == .Vector {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` is a vector, whose `==` is a mask; use its `to_array()` as the key",
+        )
+    } else if P.kind_of == .Float {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` is a float, and NaN is not equal to itself; key by its bits (`to_bits()`) or a scaled integer",
+        )
+    } else if P.kind_of == .Tuple or
+        P.kind_of == .Array or
+        (P.kind_of == .Struct and not P.linear) {
+        named("` cannot be a map key: `", P, "` has a part that is not a key")
+    } else {
+        named(
+            "` cannot be a map key: `",
+            P,
+            "` has no hash; declare `fn hash(self: &Self) u64` and `fn eql(self: &Self, other: &Self) bool` on it (std.collections.Hashable)",
+        )
+    }
+}
+
+pub(package) const KEY_HASHABLE = 5  // its own `hash` and `eql` (`Hashable`)
+
+pub(package) const KEY_INT = 1  // an integer or a `Range`
+
+pub(package) const KEY_BOOL = 2
+
+pub(package) const KEY_BYTES = 3  // `[]u8`
+
+// The key kinds (`key_kind`): how `Map` and `Set` hash and compare a `K`.
+pub(package) const KEY_NONE = 0  // not a key
+
+pub(package) const KEY_ARRAY = 4  // `[N]K2` of a key
+
+pub(package) const KEY_TUPLE = 6  // a tuple of keys, part by part (D-1781)
+
+pub(package) const KEY_STRUCT = 7  // a struct that is not linear whose fields are keys
+
+pub(package) const KEY_ENUM = 8  // an enum without payloads, by its tag
+
+// `(*cp).drain_take(at)` for `DrainOf.next` (phase 6d, decisions D-353): an
+// element that reaches raw memory (a thread handle) would otherwise keep the
+// container borrowed by the borrow checker's conservative call rule (D-099),
+// although a value moved out of a container never points into its storage.
+pub(package) fn drain_take_raw(comptime C: type, comptime X: type, cp: *mut C, at: usize) ?(
+    X,
+    usize,
+) {
+    // SAFETY: `cp` is the address of `DrainOf.next`'s live container, used
+    // for this one call while nothing else accesses it.
+    unsafe { (*cp).drain_take(at) }
+}

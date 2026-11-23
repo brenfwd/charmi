@@ -1,0 +1,1177 @@
+import std.compat
+import std.mem
+import std.meta.annotation
+// std.wire.schem
+import std.meta.text
+import std.wire.Ctx
+import std.wire.Endian
+import std.wire.Error
+import std.wire.In
+import std.wire.Kind
+import std.wire.Out
+import std.wire.Prefix
+import std.wire.Protocol
+import std.wire.Unit
+import std.wire.VarEnc
+import std.wire.VarKind
+import std.wire.bits
+import std.wire.counted_by
+import std.wire.derive.BitSlot
+import std.wire.derive.NO_SLOT
+import std.wire.derive.bit_slot
+import std.wire.derive.field_index
+import std.wire.derive.flag_name
+import std.wire.derive.flag_type
+import std.wire.derive.holder_type
+import std.wire.derive.is_flag_type
+import std.wire.derive.member_type
+import std.wire.derive.root_of
+import std.wire.derive.tail_of
+import std.wire.field
+import std.wire.is_float
+import std.wire.is_int
+import std.wire.is_linked
+import std.wire.linked.is_other
+import std.wire.linked.variant_tag
+import std.wire.otherwise
+import std.wire.packet
+import std.wire.present_if
+import std.wire.since
+import std.wire.size_source
+import std.wire.sized_by
+import std.wire.tag_source
+import std.wire.tagged_by
+import std.wire.until
+import std.wire.when
+
+pub(package) const EMPTY_PROTOCOL: []u8 =
+    "std.wire: the protocol's `max_len` is 0, so every length-prefixed field without its own `max` would have to be empty: give the longest length the protocol allows (`max_len: 65535`)"
+
+// What ends a `Prefix.Decimal` length.
+pub(package) const DECIMAL_TERM: []u8 = "\r\n"
+
+// The error for `max_bytes` on a field whose length prefix is not a varint.
+pub(package) fn fixed_prefix_cap(comptime path: []u8) []u8 {
+    text.fmt(
+        "std.wire: `{}`: `max_bytes` caps a varint length prefix, but this field's prefix is not a varint: add `prefix = .Varint`, or drop `max_bytes`",
+        path,
+    )
+}
+
+pub(package) fn kind(comptime a: ?field) Kind {
+    match a { Some(w) => w.kind, None => Kind.Fixed }
+}
+
+pub(package) fn limit(comptime proto: Protocol, comptime a: ?field) usize {
+    match a { Some(w) => w.max ?? proto.max_len, None => proto.max_len }
+}
+
+pub(package) fn unit(comptime proto: Protocol, comptime a: ?field) Unit {
+    match a { Some(w) => w.unit ?? proto.unit, None => proto.unit }
+}
+
+pub(package) fn prefix(comptime proto: Protocol, comptime a: ?field) Prefix {
+    match a { Some(w) => w.prefix ?? proto.prefix, None => proto.prefix }
+}
+
+pub(package) fn var_kind(comptime proto: Protocol, comptime k: Kind) VarKind {
+    comptime if k == Kind.Varint {
+        proto.varint
+    } else if k == Kind.Leb {
+        VarKind { enc: VarEnc.Leb, overlong: proto.varint.overlong }
+    } else if k == Kind.Sleb {
+        VarKind { enc: VarEnc.Sleb, overlong: proto.varint.overlong }
+    } else {
+        VarKind { enc: VarEnc.Zigzag, overlong: proto.varint.overlong }
+    }
+}
+
+// `@wire.field`'s kind takes a length prefix and a max.
+pub(package) fn has_len(comptime a: ?field) bool {
+    kind(a) == Kind.Str or kind(a) == Kind.Bytes or kind(a) == Kind.List or kind(a) == Kind.Sub
+}
+
+// The `max` of a `.Rest` field (None: every remaining byte, unbounded).
+pub(package) fn rest_max(comptime a: ?field) ?usize {
+    match a { Some(w) => w.max, None => None }
+}
+
+// The annotation gives `prefix`.
+fn gives_prefix(comptime a: ?field) bool {
+    match a { Some(w) => w.prefix.is_some(), None => false }
+}
+
+// A varint kind (the others of the number kinds are fixed-width).
+pub(package) fn is_var(comptime k: Kind) bool {
+    k == Kind.Varint or k == Kind.Leb or k == Kind.Sleb or k == Kind.Zigzag
+}
+
+// A kind for a number: fixed-width or a varint.
+fn is_number_kind(comptime k: Kind) bool {
+    is_var(k) or k == Kind.Fixed or k == Kind.Be or k == Kind.Le
+}
+
+pub(package) fn endian_of(comptime proto: Protocol, comptime k: Kind) Endian {
+    comptime if k == Kind.Be {
+        Endian.Big
+    } else if k == Kind.Le {
+        Endian.Little
+    } else {
+        proto.endian
+    }
+}
+
+// `max_bytes` as `prefix_from` takes it.
+pub(package) fn sub_cap(comptime a: ?field) ?usize {
+    match a { Some(w) => w.max_bytes, None => None }
+}
+
+pub(package) fn max_bytes(comptime a: ?field) usize {
+    match a { Some(w) => w.max_bytes ?? 0, None => 0 }
+}
+
+// The annotation of a `.List`'s items: its `item` kind, or none.
+pub(package) fn item_wire(comptime a: ?field) ?field {
+    match a {
+        Some(w) => match w.item {
+            Some(k) => Some(field {
+                kind: k,
+                max: None,
+                unit: None,
+                prefix: None,
+                max_bytes: None,
+                item: None
+            }),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub(package) fn item_path(comptime path: []u8) []u8 { text.concat(path, "[]") }
+
+pub(package) fn is_option(comptime T: type) bool {
+    comptime if T.kind_of == TypeKind.Enum {
+        let n = text.name(T)
+        return n.len > 0 and *(n.get(0) ?? return false) == b'?'
+    }
+    false
+}
+
+pub(package) fn option_inner(comptime T: type) type { T.variants[0].payload }
+
+// `T` defines its own wire form (`wire_decode` / `wire_encode`).
+pub(package) fn has_codec(comptime T: type) bool {
+    comptime if T.kind_of == TypeKind.Struct or (T.kind_of == TypeKind.Enum and not is_option(T)) {
+        return has_decoder(T) or has_encoder(T)
+    }
+    false
+}
+
+// A custom codec's reader: `wire_decode(proto, r, data, cx)`, or `wire_read(proto, r, data)` when it needs no `Ctx`.
+pub(package) fn has_decoder(comptime T: type) bool { T.has("wire_decode") or T.has("wire_read") }
+
+// Its writer: `wire_encode(self, proto, out, cx)` or `wire_write(self, proto, out)`.
+pub(package) fn has_encoder(comptime T: type) bool { T.has("wire_encode") or T.has("wire_write") }
+
+pub(package) fn custom_decode(
+    comptime proto: Protocol,
+    comptime T: type,
+    r: &mut In,
+    data: []u8,
+    cx: Ctx,
+) Error!T {
+    comptime if T.has("wire_decode") {
+        T.wire_decode(proto, r, data, cx)
+    } else {
+        T.wire_read(proto, r, data)
+    }
+}
+
+pub(package) fn custom_encode(
+    comptime proto: Protocol,
+    comptime T: type,
+    v: &T,
+    out: &mut Out,
+    cx: Ctx,
+) Error!void {
+    comptime if T.has("wire_encode") {
+        v.wire_encode(proto, out, cx)
+    } else {
+        v.wire_write(proto, out)
+    }
+}
+
+// An enum without payloads (a discriminant on the wire).
+pub(package) fn is_plain_enum(comptime T: type) bool {
+    comptime if T.kind_of == TypeKind.Enum and not is_option(T) {
+        comptime for v in T.variants {
+            comptime if v.has_payload { return false }
+        }
+        return true
+    }
+    false
+}
+
+// The kind of an enum field: its own `@wire.field`, else the enum type's, else
+// `.Fixed` (the enum's size in the protocol's byte order).
+pub(package) fn enum_kind(comptime T: type, comptime a: ?field) Kind {
+    match a {
+        Some(w) => w.kind,
+        None => match annotation.of_type(T, field) {
+            Some(w) => w.kind,
+            None => Kind.Fixed,
+        },
+    }
+}
+
+// The integer an enum's varint is read as: `i32` (Minecraft's VarInt) for
+// enums up to 2 bytes, `i64` for `enum(u32)` and wider (their values may
+// not fit an `i32`).
+pub(package) fn enum_var_type(comptime T: type) type {
+    comptime if T.size >= 4 { i64 } else { i32 }
+}
+
+pub(package) fn array_len(comptime T: type) usize {
+    comptime if T.child.size == 0 { 0 } else { T.size / T.child.size }
+}
+
+// The version range of a field or packet (`@wire.since` / `@wire.until`).
+pub const Versions = struct {
+    pub mut since: ?i64,
+    pub mut until: ?i64,
+
+    pub(package) fn given(self: &Self) bool { self.since.is_some() or self.until.is_some() }
+
+    pub(package) fn has(self: &Self, v: i64) bool {
+        let low = match self.since { Some(s) => v >= s, None => true }
+        let high = match self.until { Some(u) => v < u, None => true }
+        low and high
+    }
+}
+
+pub(package) fn versions(comptime s: ?since, comptime u: ?until) Versions {
+    Versions {
+        since: match s { Some(x) => Some(x.version), None => None },
+        until: match u { Some(x) => Some(x.version), None => None },
+    }
+}
+
+// The version range of packet `P` (`@wire.since` / `@wire.until` on its type).
+pub(package) fn packet_versions(comptime P: type) Versions {
+    versions(annotation.of_type(P, since), annotation.of_type(P, until))
+}
+
+// `P` is a struct with `@wire.packet`.
+pub(package) fn is_packet(comptime P: type) bool {
+    comptime if P.kind_of == TypeKind.Struct { return annotation.of_type(P, packet).is_some() }
+    false
+}
+
+/// The `@wire.packet` id of `P` (`wire.packet_id(LoginStart)`; comptime).
+pub(package) fn packet_id(comptime P: type) i32 {
+    comptime if annotation.of_type(P, packet).is_none() {
+        @compile_error(
+            text.fmt("std.wire: `{}` has no `@wire.packet(id)`: add one to send or dispatch it", P),
+        )
+    }
+    (annotation.of_type(P, packet) ?? packet { id: 0 }).id
+}
+
+// A dispatch enum: every variant carries one `@wire.packet` struct, ids distinct.
+pub(package) fn check_dispatch(comptime E: type) void {
+    comptime if E.kind_of != TypeKind.Enum or is_option(E) {
+        comptime @compile_error_at(
+            @caller_span(),
+            text.fmt("std.wire: `{}` is not an enum of packets (`enum {{ A(A), B(B) }}`)", E),
+        )
+    } else {
+        comptime for v in E.variants {
+            comptime if not v.has_payload {
+                comptime @compile_error_at(
+                    v,
+                    text.fmt(
+                        "std.wire: `{}.{}` carries no packet: every variant of a dispatch enum carries one `@wire.packet` struct",
+                        (E, v.name),
+                    ),
+                )
+            }
+            comptime if v.has_payload and not is_packet(v.payload) {
+                comptime @compile_error_at(
+                    v.payload,
+                    text.fmt(
+                        "std.wire: `{}.{}` carries a `{}`, which has no `@wire.packet(id)`",
+                        (E, v.name, v.payload),
+                    ),
+                )
+            }
+            comptime for w in E.variants {
+                // (Nested: `and` would instantiate `packet_id` of a non-packet.)
+                comptime if w.tag > v.tag and is_packet(v.payload) and is_packet(w.payload) {
+                    comptime if v.payload == w.payload {
+                        comptime @compile_error_at(
+                            w.payload,
+                            text.fmt(
+                                "std.wire: `{}.{}` and `{}.{}` both carry a `{}`: a packet type goes in one variant of a dispatch enum",
+                                (E, v.name, E, w.name, v.payload),
+                            ),
+                        )
+                    } else if packet_id(w.payload) == packet_id(v.payload) {
+                        comptime @compile_error_at(
+                            w.payload,
+                            text.fmt(
+                                "std.wire: `{}` (variant `{}`) and `{}` (variant `{}`) in `{}` both have packet id {}",
+                                (v.payload, v.name, w.payload, w.name, E, packet_id(v.payload)),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The annotation gives `max` or `prefix`.
+fn gives_len_params(comptime a: ?field) bool {
+    match a { Some(w) => w.max.is_some() or w.prefix.is_some(), None => false }
+}
+
+// The annotation gives `unit`.
+fn gives_unit(comptime a: ?field) bool {
+    match a { Some(w) => w.unit.is_some(), None => false }
+}
+
+fn kind_name(comptime k: Kind) []u8 {
+    match k {
+        Kind.Fixed => "Fixed",
+        Kind.Be => "Be",
+        Kind.Le => "Le",
+        Kind.Varint => "Varint",
+        Kind.Leb => "Leb",
+        Kind.Sleb => "Sleb",
+        Kind.Zigzag => "Zigzag",
+        Kind.Str => "Str",
+        Kind.Bytes => "Bytes",
+        Kind.Rest => "Rest",
+        Kind.List => "List",
+        Kind.Sub => "Sub",
+        Kind.CStr => "CStr",
+    }
+}
+
+// `T`'s name without its module path: `Login` for `app.proto.Login`.
+pub(package) fn short_name(comptime T: type) []u8 {
+    let n = text.name(T)
+    var start: usize = 0
+    var i: usize = 0
+    while i < n.len {
+        let c = *(n.get(i) ?? return n)
+        if c == b'(' { break }
+        if c == b'.' { start = i +% 1 }
+        i +%= 1
+    }
+    n.slice(start, n.len) ?? n
+}
+
+pub(package) fn field_path(comptime path: []u8, comptime name: []u8) []u8 {
+    text.concat(text.concat(path, "."), name)
+}
+
+pub(package) fn check_struct(comptime P: type, comptime path: []u8) void {
+    comptime if P.kind_of != TypeKind.Struct {
+        @compile_error(text.fmt("std.wire: `{}` (at `{}`) is not a struct", (P, path)))
+    }
+    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
+    // A field std.wire cannot see would be left out of the wire form silently.
+    comptime if P.private_fields > 0 {
+        comptime @compile_error_at(
+            P,
+            text.fmt(
+                "std.wire: `{}` (at `{}`) has {} field(s) that are not `pub`, which std.wire cannot read or build: make every field of a wire message `pub`, or give `{}` a custom codec (`wire_decode` / `wire_encode`)",
+                (short_name(P), path, P.private_fields, short_name(P)),
+            ),
+        )
+    }
+    comptime for f in P.fields {
+        // at the user's field, before `read_field` / `write_field` meet it (backlog 6)
+        comptime if not is_linked(P, f.name) and
+            field_problem(f.ty, f.annotation(field), field_path(path, f.name)).len > 0 {
+            comptime @compile_error_at(
+                f,
+                field_problem(f.ty, f.annotation(field), field_path(path, f.name)),
+            )
+        }
+        comptime if reaches(f.ty, P, 0) {
+            comptime @compile_error_at(
+                f,
+                text.fmt(
+                    "std.wire: `{}` holds a `{}` again: a recursive type has no derived codec (it would recurse without a depth limit); give `{}` a custom codec (`wire_decode` / `wire_encode`) that passes its depth down and stops with `too_deep`",
+                    (field_path(path, f.name), short_name(P), short_name(P)),
+                ),
+            )
+        }
+        comptime if bit_slot(P, f.name).is_some() {
+            comptime if bit_problem(
+                f.ty,
+                bit_slot(P, f.name) ?? NO_SLOT,
+                f.annotation(field),
+                field_path(path, f.name),
+            ).len >
+                0 {
+                comptime @compile_error_at(
+                    f,
+                    bit_problem(
+                        f.ty,
+                        bit_slot(P, f.name) ?? NO_SLOT,
+                        f.annotation(field),
+                        field_path(path, f.name),
+                    ),
+                )
+            }
+        }
+        comptime if f.annotation(present_if).is_some() {
+            comptime if flag_problem(
+                P,
+                f.ty,
+                f.name,
+                flag_name(f.annotation(present_if)),
+                path,
+            ).len >
+                0 {
+                comptime @compile_error_at(
+                    f,
+                    flag_problem(P, f.ty, f.name, flag_name(f.annotation(present_if)), path),
+                )
+            }
+        }
+        comptime if is_linked(P, f.name) {
+            comptime if link_problem(
+                P,
+                f.ty,
+                f.name,
+                f.annotation(sized_by),
+                f.annotation(counted_by),
+                f.annotation(tagged_by),
+                path,
+            ).len >
+                0 {
+                comptime @compile_error_at(
+                    f,
+                    link_problem(
+                        P,
+                        f.ty,
+                        f.name,
+                        f.annotation(sized_by),
+                        f.annotation(counted_by),
+                        f.annotation(tagged_by),
+                        path,
+                    ),
+                )
+            }
+        }
+        comptime if versions(f.annotation(since), f.annotation(until)).given() and
+            not is_option(f.ty) {
+            comptime @compile_error_at(
+                f,
+                text.fmt(
+                    "std.wire: `{}` has `@wire.since` / `@wire.until`, so it is absent at some versions: make it `?{}`",
+                    (field_path(path, f.name), f.ty),
+                ),
+            )
+        }
+        comptime if f.name != P.fields[P.fields.len - 1].name {
+            comptime if kind(f.annotation(field)) == Kind.Rest {
+                comptime @compile_error_at(
+                    f,
+                    text.fmt(
+                        "std.wire: `{}` is `.Rest` but not the last field of `{}`",
+                        (field_path(path, f.name), P),
+                    ),
+                )
+            }
+            // A `.Sub` bounds the `.Rest` inside it.
+            comptime if kind(f.annotation(field)) != Kind.Sub and ends_in_rest(f.ty) {
+                comptime @compile_error_at(
+                    f,
+                    text.fmt(
+                        "std.wire: `{}` ends in a `.Rest` field, so it must be the last field of `{}`",
+                        (field_path(path, f.name), P),
+                    ),
+                )
+            }
+        }
+    }
+    // A `@compat.locked` message must stay compatible with its lock.
+    comptime compat.check_wire(P, compat_shape(P))
+}
+
+/// The shape std.compat locks (decision compat-locks): one `name = "desc"`
+/// line per field, in wire order; `desc` is the type as written, then the
+/// `@wire.field` kind and parameters and the field's other wire annotations
+/// (`since=`, `until=`, `present_if=`, `bits=`).
+pub(package) fn compat_shape(comptime P: type) []u8 {
+    comptime {
+        var s: []u8 = ""
+        comptime for f in P.fields {
+            s = text.concat(s, text.fmt("{} = \"{}\"\n", (f.name, member_desc(P, f.name, f.ty, 0))))
+        }
+        s
+    }
+}
+
+/// How deep `compat_shape` spells out nested structs and enums (a recursive
+/// type is `check_struct`'s error before it gets here).
+const COMPAT_DEPTH: usize = 8
+
+// One field of struct `P` (or one payload of an enum): its type's shape, then
+// its wire annotations.
+fn member_desc(
+    comptime P: type,
+    comptime name: []u8,
+    comptime T: type,
+    comptime depth: usize,
+) []u8 {
+    comptime {
+        var d = text.concat(type_desc(T, depth), field_words(annotation.of_field(P, name, field)))
+        if annotation.of_field(P, name, since) is Some(x) {
+            d = text.concat(d, text.fmt(" since={}", x.version))
+        }
+        if annotation.of_field(P, name, until) is Some(x) {
+            d = text.concat(d, text.fmt(" until={}", x.version))
+        }
+        if annotation.of_field(P, name, present_if) is Some(x) {
+            d = text.concat(d, text.fmt(" present_if={}", x.field))
+        }
+        if annotation.of_field(P, name, bits) is Some(x) {
+            d = text.concat(d, text.fmt(" bits={}", x.width))
+        }
+        if annotation.of_field(P, name, tagged_by) is Some(x) {
+            d = text.concat(d, text.fmt(" tagged_by={}", x.field))
+        }
+        if annotation.of_field(P, name, sized_by) is Some(x) {
+            d = text.concat(d, text.fmt(" sized_by={}", x.field))
+            if x.plus is Some(n) { d = text.concat(d, text.fmt("+{}", n)) }
+        }
+        if annotation.of_field(P, name, counted_by) is Some(x) {
+            d = text.concat(d, text.fmt(" counted_by={}", x.field))
+        }
+        if annotation.of_field(P, name, when) is Some(x) {
+            d = text.concat(d, text.fmt(" when={}", x.value))
+        }
+        if annotation.of_field(P, name, otherwise).is_some() { d = text.concat(d, " otherwise") }
+        d
+    }
+}
+
+// A type's shape: its name, with the fields of a struct and the variants of an
+// enum spelled out, so a change inside a nested type changes the shape too.
+fn type_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime if depth >= COMPAT_DEPTH { return text.name(T) }
+    comptime if is_option(T) {
+        return comptime { text.concat("?", type_desc(option_inner(T), depth +% 1)) }
+    }
+    comptime if T.kind_of == TypeKind.Array or T.kind_of == TypeKind.Slice {
+        comptime if T.child.kind_of == TypeKind.Struct or T.child.kind_of == TypeKind.Enum {
+            return comptime { text.fmt("{} of {}", (text.name(T), type_desc(T.child, depth +% 1))) }
+        }
+        return text.name(T)
+    }
+    comptime if T.kind_of == TypeKind.Struct { return comptime { struct_desc(T, depth) } }
+    comptime if T.kind_of == TypeKind.Enum { return comptime { enum_desc(T, depth) } }
+    text.name(T)
+}
+
+// `Name { a: desc, b: desc }`.
+fn struct_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime {
+        var s = text.concat(short_name(T), " {")
+        var first = true
+        comptime for f in T.fields {
+            if not first { s = text.concat(s, ",") }
+            first = false
+            s = text.concat(
+                s,
+                text.concat(
+                    text.concat(" ", f.name),
+                    text.concat(": ", member_desc(T, f.name, f.ty, depth +% 1)),
+                ),
+            )
+        }
+        text.concat(s, " }")
+    }
+}
+
+// Whether some variant of enum `T` carries a payload.
+fn has_payloads(comptime T: type) bool {
+    comptime for v in T.variants {
+        comptime if v.has_payload { return true }
+    }
+    false
+}
+
+// `Name Kind { A=0, B=5 }` for a plain enum (its discriminants);
+// `Name { A(desc), B }` for one with payloads.
+fn enum_desc(comptime T: type, comptime depth: usize) []u8 {
+    comptime {
+        var s = text.concat(
+            text.concat(short_name(T), field_words(annotation.of_type(T, field))),
+            " {",
+        )
+        var first = true
+        comptime for v in T.variants {
+            if not first { s = text.concat(s, ",") }
+            first = false
+            comptime if has_payloads(T) {
+                // `payload` is `void` for a variant without one; its tag is `when=`.
+                s = text.concat(
+                    s,
+                    text.concat(
+                        text.fmt(" {}(", v.name),
+                        member_desc(T, v.name, v.payload, depth +% 1),
+                    ),
+                )
+                s = text.concat(s, ")")
+            } else {
+                // A plain enum is its discriminant on the wire.
+                s = text.concat(s, text.fmt(" {}={}", (v.name, @field(T, v.name) as i64)))
+            }
+        }
+        text.concat(s, " }")
+    }
+}
+
+// ` Kind max=N prefix=P unit=U max_bytes=N item=K` of a `@wire.field`, the
+// parameters it gives.
+fn field_words(comptime a: ?field) []u8 {
+    comptime {
+        match a {
+            Some(x) => {
+                var s = text.fmt(" {}", enum_word(text.fmt("{}", x.kind)))
+                if x.max is Some(m) { s = text.concat(s, text.fmt(" max={}", m)) }
+                if x.prefix is Some(p) {
+                    s = text.concat(s, text.fmt(" prefix={}", enum_word(text.fmt("{}", p))))
+                }
+                if x.unit is Some(u) {
+                    s = text.concat(s, text.fmt(" unit={}", enum_word(text.fmt("{}", u))))
+                }
+                if x.max_bytes is Some(m) { s = text.concat(s, text.fmt(" max_bytes={}", m)) }
+                if x.item is Some(k) {
+                    s = text.concat(s, text.fmt(" item={}", enum_word(text.fmt("{}", k))))
+                }
+                s
+            },
+            None => "",
+        }
+    }
+}
+
+// An enum value as its name, without `fmt`'s leading `.`.
+fn enum_word(comptime s: []u8) []u8 {
+    comptime { if s.len > 0 and s[0] == b'.' { s[1..s.len] } else { s } }
+}
+
+// `T` is a struct whose last field (or its last field's last field, ..) is
+// `.Rest`: it takes the rest of the message.
+fn ends_in_rest(comptime T: type) bool {
+    comptime if T.kind_of == TypeKind.Struct {
+        comptime for f in T.fields {
+            comptime if f.name == T.fields[T.fields.len - 1].name {
+                comptime if kind(f.annotation(field)) == Kind.Rest { return true }
+                comptime if kind(f.annotation(field)) == Kind.Sub { return false }
+                return ends_in_rest(f.ty)
+            }
+        }
+    }
+    false
+}
+
+// The most struct levels `reaches` looks through (a cycle that does not
+// pass `P` stops here; the instantiation limit still catches it).
+const REACH_DEPTH: usize = 8
+
+// A value of `T` holds a `P` (through options, arrays, lists and the fields
+// of structs without their own codec): `P` is recursive at that field.
+fn reaches(comptime T: type, comptime P: type, comptime depth: usize) bool {
+    comptime if T == P {
+        return true
+    } else if depth >= REACH_DEPTH or has_codec(T) or T == []u8 {
+        return false
+    } else if is_option(T) {
+        return reaches(option_inner(T), P, depth)
+    } else if T.kind_of == TypeKind.Array or T.kind_of == TypeKind.Slice {
+        return reaches(T.child, P, depth)
+    } else if T.kind_of == TypeKind.Struct {
+        comptime for f in T.fields {
+            comptime if reaches(f.ty, P, depth +% 1) { return true }
+        }
+    }
+    false
+}
+
+// Some field of the struct `P` holds a `P` again.
+pub(package) fn is_recursive(comptime P: type) bool {
+    comptime for f in P.fields {
+        comptime if reaches(f.ty, P, 0) { return true }
+    }
+    false
+}
+
+// What is wrong with the bit field `at` of type `T` in slot `s`, or "".
+fn bit_problem(comptime T: type, comptime s: BitSlot, comptime a: ?field, comptime at: []u8) []u8 {
+    comptime if a.is_some() {
+        return text.fmt(
+            "std.wire: `{}` has `@wire.bits` and `@wire.field`: a bit field takes no `@wire.field`",
+            at,
+        )
+    }
+    comptime if not is_flag_type(T) {
+        return text.fmt(
+            "std.wire: `{}` is a `{}`; `@wire.bits` goes on an integer, `bool` or plain-enum field",
+            (at, T),
+        )
+    }
+    comptime if T == bool and s.width != 1 {
+        return text.fmt(
+            "std.wire: `{}` is a `bool`, which is one bit: `@wire.bits(1)`, not {} (a wider field is an integer: `u8`)",
+            (at, s.width),
+        )
+    }
+    comptime if s.width == 0 or s.width > T.size * 8 {
+        return text.fmt(
+            "std.wire: `{}` is a `{}`, which holds 1 to {} bits, not {}",
+            (at, T, T.size * 8, s.width),
+        )
+    }
+    comptime if s.offset % 8 +% s.width > 64 {
+        return text.fmt(
+            "std.wire: `{}` would span more than 8 bytes (its {} bits start at bit {} of a byte)",
+            (at, s.width, s.offset % 8),
+        )
+    }
+    comptime if s.offset +% s.width == s.run and s.run % 8 != 0 {
+        return text.fmt(
+            "std.wire: the run of `@wire.bits` fields ending at `{}` takes {} bits; a run fills whole bytes: add a reserved field (`@wire.bits({}) pub reserved: u8`)",
+            (at, s.run, 8 -% s.run % 8),
+        )
+    }
+    ""
+}
+
+// What is wrong with the field `name` of `P`, `@wire.present_if(flag)`, or "".
+fn flag_problem(
+    comptime P: type,
+    comptime T: type,
+    comptime name: []u8,
+    comptime flag: []u8,
+    comptime path: []u8,
+) []u8 {
+    comptime if not is_option(T) {
+        return text.fmt(
+            "std.wire: `{}` has `@wire.present_if`, so it is absent when `{}` is zero: make it `?{}`",
+            (field_path(path, name), flag, T),
+        )
+    }
+    comptime if annotation.of_field(P, name, since).is_some() or
+        annotation.of_field(P, name, until).is_some() {
+        return text.fmt(
+            "std.wire: `{}` has `@wire.present_if` and `@wire.since` / `@wire.until`: give it one condition",
+            field_path(path, name),
+        )
+    }
+    comptime if field_index(P, root_of(flag)).is_none() {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` has no field `{}` (a flag is an earlier field of the same struct, or `\"outer.flag\"`: a field of an earlier struct field)",
+            (field_path(path, name), flag, short_name(P), root_of(flag)),
+        )
+    }
+    comptime if (field_index(P, root_of(flag)) ?? 0) >= (field_index(P, name) ?? 0) {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is not an earlier field: decode reads the flag first",
+            (field_path(path, name), flag, root_of(flag)),
+        )
+    }
+    comptime if tail_of(flag).len > 0 {
+        comptime if holder_type(P, flag).kind_of != TypeKind.Struct or
+            has_codec(holder_type(P, flag)) or
+            field_index(holder_type(P, flag), tail_of(flag)).is_none() {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is a `{}`, not a message struct with a field `{}`",
+                (field_path(path, name), flag, root_of(flag), holder_type(P, flag), tail_of(flag)),
+            )
+        }
+    }
+    comptime if not is_flag_type(flag_type(P, flag)) {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.present_if(\"{}\")`, but `{}` is a `{}`; a flag is a `bool`, integer or plain enum",
+            (field_path(path, name), flag, flag, flag_type(P, flag)),
+        )
+    }
+    ""
+}
+
+// Why the sized, counted or tagged field `name` of `P` (a `T`) has no wire form, or "".
+fn link_problem(
+    comptime P: type,
+    comptime T: type,
+    comptime name: []u8,
+    comptime s: ?sized_by,
+    comptime c: ?counted_by,
+    comptime t: ?tagged_by,
+    comptime path: []u8,
+) []u8 {
+    comptime if s.is_some() and c.is_some() {
+        return text.fmt(
+            "std.wire: `{}` has `@wire.sized_by` and `@wire.counted_by`: give it one (a count for a list's items, a size for its bytes)",
+            field_path(path, name),
+        )
+    }
+    comptime if annotation.of_field(P, name, present_if).is_some() or
+        versions(annotation.of_field(P, name, since), annotation.of_field(P, name, until)).given() {
+        return text.fmt(
+            "std.wire: `{}` is sized, counted or tagged by another field, so it is always present: drop its `@wire.present_if` / `@wire.since` / `@wire.until`",
+            field_path(path, name),
+        )
+    }
+    comptime if bit_slot(P, name).is_some() {
+        return text.fmt(
+            "std.wire: `{}` is a `@wire.bits` field, which cannot also be sized, counted or tagged: drop the `@wire.bits` or the link",
+            field_path(path, name),
+        )
+    }
+    comptime if size_source(s, c).len > 0 {
+        comptime if source_problem(P, name, size_source(s, c), path).len > 0 {
+            return source_problem(P, name, size_source(s, c), path)
+        }
+    }
+    comptime if tag_source(t).len > 0 {
+        comptime if source_problem(P, name, tag_source(t), path).len > 0 {
+            return source_problem(P, name, tag_source(t), path)
+        }
+    }
+    comptime if s.is_some() and is_var(kind(annotation.of_field(P, size_source(s, c), field))) {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.sized_by(\"{}\")`, but `{}` is a varint, whose width depends on the size it holds: make it fixed-width (drop its `@wire.field(.Varint)`), or give `{}` a length prefix (`@wire.field(.Sub)` / `.Bytes`) instead",
+            (field_path(path, name), size_source(s, c), size_source(s, c), field_path(path, name)),
+        )
+    }
+    comptime if t.is_some() {
+        comptime if T.kind_of != TypeKind.Enum {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.tagged_by(\"{}\")`, but it is a `{}`: a tagged field is an enum whose variants carry `@wire.when(n)`",
+                (field_path(path, name), tag_source(t), T),
+            )
+        }
+        comptime if tag_clash(T, P, tag_source(t)).len > 0 {
+            return text.fmt(
+                "std.wire: `{}`: {}",
+                (field_path(path, name), tag_clash(T, P, tag_source(t))),
+            )
+        }
+        comptime for v in T.variants {
+            comptime if is_other(T, v.name) {
+                comptime if not v.has_payload or v.payload != []u8 {
+                    return text.fmt(
+                        "std.wire: `{}.{}` is `@wire.otherwise`, so it holds the bytes of an unknown tag: give it a `[]u8` payload (`{}([]u8)`)",
+                        (short_name(T), v.name, v.name),
+                    )
+                }
+            } else if variant_tag(T, v.name).is_none() {
+                return text.fmt(
+                    "std.wire: `{}.{}` has no `@wire.when(n)`, so `{}` cannot select it: add one before the variant (or `@wire.otherwise` for the unknown tags)",
+                    (short_name(T), v.name, field_path(path, name)),
+                )
+            }
+        }
+    } else if c.is_some() {
+        comptime if T.kind_of != TypeKind.Slice and not T.has("wire_decode_counted") {
+            return text.fmt(
+                "std.wire: `{}` is `@wire.counted_by(\"{}\")`, but it is a `{}`: a counted field is a `wire.Seq(PROTO, T, MAX)` or a `[]T`",
+                (field_path(path, name), size_source(s, c), T),
+            )
+        }
+    } else if T == []u8 and annotation.of_field(P, name, field).is_some() {
+        return text.fmt(
+            "std.wire: `{}` is `@wire.sized_by`, which gives its length: a `[]u8` there takes no `@wire.field`",
+            field_path(path, name),
+        )
+    }
+    ""
+}
+
+// More than one size, count or tag of `P` reads from `src` (two fields, or one field both sized and tagged by it).
+fn shared_source(comptime P: type, comptime src: []u8) bool {
+    comptime for g in P.fields {
+        comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == src and
+            tag_source(g.annotation(tagged_by)) == src {
+            return true
+        }
+        comptime for h in P.fields {
+            comptime if g.name != h.name and
+                (size_source(g.annotation(sized_by), g.annotation(counted_by)) == src or
+                    tag_source(g.annotation(tagged_by)) == src) and
+                (size_source(h.annotation(sized_by), h.annotation(counted_by)) == src or
+                    tag_source(h.annotation(tagged_by)) == src) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// What is wrong with the `@wire.when` values of the tagged enum `E` read from `src` of `P`, or "".
+fn tag_clash(comptime E: type, comptime P: type, comptime src: []u8) []u8 {
+    comptime for v in E.variants {
+        comptime for w in E.variants {
+            comptime if v.name != w.name and is_other(E, v.name) and is_other(E, w.name) {
+                return "only one variant may be `@wire.otherwise`: it takes every tag no other variant has"
+            }
+        }
+    }
+    comptime for v in E.variants {
+        comptime if not is_other(E, v.name) and variant_tag(E, v.name).is_some() {
+            comptime if member_type(P, src).try_from(variant_tag(E, v.name) ?? 0).is_none() {
+                return text.fmt(
+                    "`{}.{}` is `@wire.when({})`, which does not fit `{}`, a `{}`: use a tag in its range, or widen the field",
+                    (short_name(E), v.name, variant_tag(E, v.name) ?? 0, src, member_type(P, src)),
+                )
+            }
+            comptime for w in E.variants {
+                comptime if w.name != v.name and
+                    not is_other(E, w.name) and
+                    variant_tag(E, w.name) == variant_tag(E, v.name) {
+                    return text.fmt(
+                        "`{}.{}` and `{}.{}` both have tag {}: each variant needs its own `@wire.when(n)`",
+                        (short_name(E), v.name, short_name(E), w.name, variant_tag(E, v.name) ?? 0),
+                    )
+                }
+            }
+        }
+    }
+    ""
+}
+
+// Why `src` cannot hold the size, count or tag of the field `name` of `P`, or "".
+fn source_problem(
+    comptime P: type,
+    comptime name: []u8,
+    comptime src: []u8,
+    comptime path: []u8,
+) []u8 {
+    comptime if field_index(P, src).is_none() {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, but `{}` has no field `{}` (a size, count or tag is an earlier integer field of the same struct)",
+            (field_path(path, name), src, short_name(P), src),
+        )
+    }
+    comptime if (field_index(P, src) ?? 0) >= (field_index(P, name) ?? 0) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, which is not an earlier field: decode reads the size, count or tag first",
+            (field_path(path, name), src),
+        )
+    }
+    comptime if not is_int(member_type(P, src)) {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, a `{}`; a size, count or tag is an integer field",
+            (field_path(path, name), src, member_type(P, src)),
+        )
+    }
+    comptime if shared_source(P, src) {
+        return text.fmt(
+            "std.wire: more than one field is sized, counted or tagged by `{}`, which can hold only one value: give each its own earlier integer field",
+            field_path(path, src),
+        )
+    }
+    comptime if bit_slot(P, src).is_some() {
+        return text.fmt(
+            "std.wire: `{}` names `{}`, a `@wire.bits` field; a size, count or tag in a bit field is not supported yet: read it with a custom codec",
+            (field_path(path, name), src),
+        )
+    }
+    ""
+}
+
+// Why a linear message `P` cannot be decoded, or "": a linear message and
+// each of its linear fields need `deinit(self: Self) void`, which a decode
+// that fails after reading them calls (`build` releases the fields read so
+// far; `decode` releases the message on trailing bytes).
+pub(package) fn linear_problem(comptime P: type) []u8 {
+    comptime if not P.linear { return "" }
+    comptime if P.kind_of == TypeKind.Struct {
+        comptime for f in P.fields {
+            comptime if f.ty.linear and not f.ty.satisfies(mem.Deinit) {
+                return text.fmt(
+                    "std.wire: `{}.{}` is a `{}`, which is linear without `deinit(self: Self) void`; a decode that fails after reading it must release it",
+                    (short_name(P), f.name, f.ty),
+                )
+            }
+        }
+    }
+    comptime if not P.satisfies(mem.Deinit) {
+        return text.fmt(
+            "std.wire: `{}` is linear without `deinit(self: Self) void`; a decode that fails after reading it must release it",
+            (P,),
+        )
+    }
+    ""
+}
+
+// What is wrong with the field `path` of type `T` and annotation `a`, or
+// "" (checked before any reader is instantiated, so a misuse is one error
+// naming the field, not a cascade from inside std.wire).
+pub(package) fn field_problem(comptime T: type, comptime a: ?field, comptime path: []u8) []u8 {
+    comptime if has_codec(T) {
+        comptime if a.is_some() {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`, which has its own codec (`wire_decode` / `wire_encode`); it takes no `@wire.field`",
+                (path, T),
+            )
+        }
+        return ""
+    } else if is_option(T) {
+        // `?T`: a presence bool, then `T` with the field's annotation.
+        return field_problem(option_inner(T), a, path)
+    } else if T.kind_of == TypeKind.Struct {
+        comptime if a.is_some() and kind(a) != Kind.Sub {
+            return text.fmt(
+                "std.wire: `{}` is a struct; `@wire.field` goes on its fields (or `@wire.field(.Sub, max = N)` for a length-delimited sub-message)",
+                path,
+            )
+        }
+    } else if T.kind_of == TypeKind.Enum {
+        comptime if not is_plain_enum(T) {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`, an enum with payloads, which has no wire form: give it `wire_decode` / `wire_encode`, or decode packets with `dispatch`",
+                (path, T),
+            )
+        }
+        comptime if not is_number_kind(enum_kind(T, a)) {
+            return text.fmt(
+                "std.wire: `{}` is an enum `{}`; its discriminant is a number: `.Fixed`, `.Be`, `.Le` or a varint kind, not `.{}`",
+                (path, T, kind_name(enum_kind(T, a))),
+            )
+        }
+    } else if T.kind_of == TypeKind.Array {
+        comptime if array_len(T) == 0 {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`, which has nothing on the wire: remove the field",
+                (path, T),
+            )
+        }
+        comptime if T.child == u8 {
+            comptime if a.is_some() {
+                return text.fmt(
+                    "std.wire: `{}` is a `{}`, which is that many raw bytes; it takes no `@wire.field`",
+                    (path, T),
+                )
+            }
+            return ""
+        }
+        // `[N]T`: the annotation describes the elements.
+        return field_problem(T.child, a, item_path(path))
+    } else if T == []u8 {
+        comptime if a.is_none() {
+            return text.fmt(
+                "std.wire: `{}` is a `[]u8` with no wire form: add `@wire.field(.Str, max = N)`, `@wire.field(.Bytes, max = N)` or `@wire.field(.Rest)`",
+                path,
+            )
+        }
+        comptime if kind(a) != Kind.Str and
+            kind(a) != Kind.Bytes and
+            kind(a) != Kind.Rest and
+            kind(a) != Kind.CStr {
+            return text.fmt(
+                "std.wire: `{}` is a `[]u8`; `.{}` does not apply: use `.Str`, `.Bytes`, `.CStr` or `.Rest`",
+                (path, kind_name(kind(a))),
+            )
+        }
+    } else if T.kind_of == TypeKind.Slice {
+        comptime if kind(a) != Kind.List {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`: add `@wire.field(.List, max = N)` (and `item = ..` for the elements' kind)",
+                (path, T),
+            )
+        }
+        comptime if field_problem(T.child, item_wire(a), item_path(path)).len > 0 {
+            return field_problem(T.child, item_wire(a), item_path(path))
+        }
+    } else if T == bool {
+        comptime if a.is_some() {
+            return text.fmt(
+                "std.wire: `{}` is a `bool` (one byte, decoded per the protocol's `bools`); it takes no `@wire.field`",
+                path,
+            )
+        }
+    } else if is_int(T) or is_float(T) {
+        comptime if T.size > 8 {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; integers and floats up to 64 bits have a wire form",
+                (path, T),
+            )
+        }
+        comptime if not is_number_kind(kind(a)) {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; `.{}` is not a number kind",
+                (path, T, kind_name(kind(a))),
+            )
+        }
+        comptime if is_float(T) and is_var(kind(a)) {
+            return text.fmt(
+                "std.wire: `{}` is a `{}`; a float is fixed-width: `.Fixed`, `.Be` or `.Le`",
+                (path, T),
+            )
+        }
+        comptime if is_int(T) and (kind(a) == Kind.Sleb or kind(a) == Kind.Zigzag) {
+            comptime if not T.signed {
+                return text.fmt(
+                    "std.wire: `{}` is a `{}`, which is unsigned: `.{}` is for signed fields; use `.Leb` or `.Varint`",
+                    (path, T, kind_name(kind(a))),
+                )
+            }
+        }
+    } else {
+        return text.fmt(
+            "std.wire: `{}` is a `{}`, which has no wire form (integers, floats, `bool`, `[]u8`, structs, plain enums, `?T`, `[N]T`, `[]T` lists, types with `wire_decode` / `wire_encode`); a tuple needs a struct with named fields",
+            (path, T),
+        )
+    }
+    comptime if kind(a) == Kind.Rest and gives_prefix(a) {
+        return text.fmt(
+            "std.wire: `{}`: `.Rest` has no prefix (it takes every remaining byte); `max` bounds it",
+            path,
+        )
+    }
+    comptime if kind(a) == Kind.CStr and gives_prefix(a) {
+        return text.fmt(
+            "std.wire: `{}`: `.CStr` has no prefix (a NUL ends it); `max` bounds it",
+            path,
+        )
+    }
+    comptime if not has_len(a) and
+        kind(a) != Kind.Rest and
+        kind(a) != Kind.CStr and
+        gives_len_params(a) {
+        return text.fmt(
+            "std.wire: `{}`: `max` and `prefix` go with `.Str`, `.Bytes`, `.List` and `.Sub` (`max` also with `.Rest`), not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    comptime if kind(a) != Kind.Str and gives_unit(a) {
+        return text.fmt(
+            "std.wire: `{}`: `unit` goes with `.Str`, not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    comptime if not is_var(kind(a)) and not has_len(a) and max_bytes(a) > 0 {
+        return text.fmt(
+            "std.wire: `{}`: `max_bytes` goes with a varint kind or a varint length prefix (`.Str`, `.Bytes`, `.List`, `.Sub`), not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    comptime if kind(a) != Kind.List and item_wire(a).is_some() {
+        return text.fmt(
+            "std.wire: `{}`: `item` goes with `.List`, not `.{}`",
+            (path, kind_name(kind(a))),
+        )
+    }
+    ""
+}

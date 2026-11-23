@@ -1,0 +1,588 @@
+import std.event.Interest
+import std.event.Source
+import std.fiber.Fiber
+import std.fiber.State
+import std.fiber.WAIT_IO
+import std.fiber.WAIT_SELECT
+import std.fiber.current_fiber
+import std.fiber.current_state
+import std.fiber.queues.io_register
+import std.fiber.queues.io_unregister
+import std.fiber.queues.timer_add
+import std.fiber.queues.timer_remove
+import std.fiber.queues.waiters_add
+import std.fiber.queues.waiters_remove
+import std.fiber.stacks.park
+import std.fiber.yield_now
+import std.io
+import std.io.IoError
+import std.net
+import std.os
+import std.sync
+import std.sync.Mutex
+import std.sync.MutexGuard
+import std.sync.RecvError
+import std.sync.SendError
+import std.sys
+// std.fiber.wait
+import std.time
+import std.time.Duration
+
+// The clock of this thread's scheduler, if any.
+fn sched_clock() ?*time.Clock {
+    let s = current_state()
+    if s == 0 { return None }
+    // SAFETY: a set slot holds this thread's live scheduler.
+    unsafe { Some((*@bit_cast(*mut State, s)).clock) }
+}
+
+// The deadline `t` from now on the scheduler's clock (ns), or None.
+fn deadline_of(t: ?Duration) ?u64 {
+    let d = t ?? return None
+    let c = sched_clock() ?? return None
+    // SAFETY: the clock outlives the scheduler, which is live.
+    let now = unsafe { (*c).now() }
+    let at = now.checked_add(d) ?? return Some(18446744073709551615)
+    Some(at.nanos())
+}
+
+// Waits until `fd` is ready for `interest` or the deadline passes
+// (`Err(WouldBlock)` then).  On a fiber it parks (register, park,
+// deregister); off the fibers it is `poll(2)`.
+//
+// `limit` is a timeout with no scheduler on the thread, so no clock to take
+// a deadline from (D-395, 6i review #4): each `poll(2)` waits at most that
+// long, on the kernel's timer, as `TcpStream.set_timeout` does.
+fn wait_fd(fd: i32, interest: Interest, deadline: ?u64, limit: ?Duration) IoError!void {
+    match current_fiber() {
+        Some((st, f)) => wait_on_fiber(st, f, fd, interest, deadline),
+        None => wait_off_fiber(fd, interest, deadline, limit),
+    }
+}
+
+// The `limit` of a wait with timeout `t` (`wait_fd`): `t` when this thread
+// has no scheduler, so `deadline_of(t)` is None.
+fn limit_of(t: ?Duration) ?Duration {
+    match sched_clock() {
+        Some(_) => None,
+        None => t,
+    }
+}
+
+// An `event.Source` of a bare descriptor this module waits on.
+pub const Fd = @satisfies(Source) struct {
+    pub(package) mut fd: i32,
+
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+}
+
+fn wait_on_fiber(
+    st: *mut State,
+    f: *mut Fiber,
+    fd: i32,
+    interest: Interest,
+    deadline: ?u64,
+) IoError!void {
+    // SAFETY: `f` is the running fiber of `st`; its timer slot and I/O waiter
+    // table room were reserved at its spawn.
+    unsafe {
+        io_register(st, fd, interest, f)?
+        (*f).timed_out = false
+        (*f).wait = WAIT_IO
+        if deadline is Some(at) {
+            (*f).deadline = at
+            timer_add(st, f)
+        }
+        park(st, f)
+        timer_remove(st, f)
+        let r = io_unregister(st, fd, interest, f)
+        if (*f).timed_out {
+            (*f).timed_out = false
+            return Err(IoError.WouldBlock)
+        }
+        r
+    }
+}
+
+fn wait_off_fiber(fd: i32, interest: Interest, deadline: ?u64, limit: ?Duration) IoError!void {
+    // `struct pollfd { int fd; short events; short revents; }`: POLLIN 1,
+    // POLLOUT 4.
+    var ev: i32 = 0
+    if interest.is_readable() { ev |= 1 }
+    if interest.is_writable() { ev |= 4 }
+    var pfd: [_]i32 = [fd, ev]
+    loop {
+        var ms: i32 = 0 - 1
+        match deadline {
+            Some(at) => {
+                let c = sched_clock() ?? return Err(IoError.WouldBlock)
+                // SAFETY: the clock outlives the live scheduler.
+                let now = unsafe { (*c).now() }.nanos()
+                if now >= at { return Err(IoError.WouldBlock) }
+                let left = (at -% now).saturating_add(999999) / 1000000
+                ms = i32.try_from(left.min(2147483647)) ?? 2147483647
+            },
+            None => match limit {
+                Some(d) => {
+                    let left = d.as_nanos().saturating_add(999999) / 1000000
+                    ms = i32.try_from(left.min(2147483647)) ?? 2147483647
+                },
+                None => {},
+            },
+        }
+        // SAFETY: `pfd` is one writable `struct pollfd`.
+        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, ms) }
+        if r > 0 { return Ok() }
+        if r == 0 {
+            match deadline {
+                Some(_) => {},
+                None => match limit {
+                    Some(_) => return Err(IoError.WouldBlock),
+                    None => return Ok(),
+                },
+            }
+            continue
+        }
+        let e = sys.errno()
+        if e != sys.EINTR { return Err(os.err(e)) }
+    }
+}
+
+/// Waits until `src` is readable: on a fiber it parks on the scheduler's
+/// poller; off the fibers it blocks in `poll(2)`.  At most one fiber may wait
+/// for readability on a descriptor at a time: a second concurrent read wait
+/// fails at once with `Err(IoError.Os(EEXIST))` (`ErrorKind.AlreadyExists`)
+/// on every OS without disturbing the first waiter.  A concurrent write wait
+/// (`wait_writable`) on the same descriptor is allowed.
+pub(package) fn wait_readable(comptime S: Source, src: &S) IoError!void {
+    wait_fd(src.raw_fd(), Interest.READABLE, None, None)
+}
+
+/// Waits until `src` is readable or `t` has passed (`Err(WouldBlock)`
+/// then), as `wait_readable`: on a fiber the deadline is on the
+/// scheduler's clock, off the fibers `poll(2)` waits at most `t` (D-410).
+pub(package) fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
+    wait_fd(src.raw_fd(), Interest.READABLE, deadline_of(Some(t)), limit_of(Some(t)))
+}
+
+/// Waits until `src` is writable (as `wait_readable`: at most one concurrent
+/// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
+/// read wait on the same descriptor is allowed).
+pub(package) fn wait_writable(comptime S: Source, src: &S) IoError!void {
+    wait_fd(src.raw_fd(), Interest.WRITABLE, None, None)
+}
+
+/// A TCP connection for fibers: a non-blocking `net.TcpStream` whose
+/// operations park the fiber when they would block.  Linear (so one
+/// descriptor never has two waiters); `io.Reader` and `io.Writer`.
+pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
+    stream: net.TcpStream,
+    timeout: ?Duration,
+
+    /// The connection of `stream`, switched to non-blocking mode; on
+    /// failure the stream comes back.
+    pub fn from(stream: net.TcpStream) (IoError, net.TcpStream)!Conn {
+        var s = stream
+        match s.set_nonblocking(true) {
+            Ok(_) => Ok(Conn { stream: s, timeout: None }),
+            Err(e) => Err((e, s)),
+        }
+    }
+
+    /// A time limit for each wait of `read` and `write` (None: forever),
+    /// on the scheduler's clock; expiry is `Err(IoError.WouldBlock)`.  With
+    /// no scheduler on the thread there is no clock to read: each `poll(2)`
+    /// then waits at most `t` on the kernel's timer (D-395).
+    pub fn set_timeout(self: &mut Self, t: ?Duration) void { self.timeout = t }
+
+    /// Reads at most `buf.len` bytes, parking until some arrive; `Ok(0)` is
+    /// the end of the stream.
+    pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
+        let deadline = deadline_of(self.timeout)
+        let limit = limit_of(self.timeout)
+        loop {
+            match self.stream.read(buf) {
+                Err(IoError.WouldBlock) => wait_fd(
+                    self.stream.raw_fd(),
+                    Interest.READABLE,
+                    deadline,
+                    limit,
+                )?,
+                r => return r,
+            }
+        }
+    }
+
+    /// Writes at least one byte of a non-empty `buf`, parking until the
+    /// socket takes some.
+    pub fn write(self: &mut Self, buf: []u8) IoError!usize {
+        let deadline = deadline_of(self.timeout)
+        let limit = limit_of(self.timeout)
+        loop {
+            match self.stream.write(buf) {
+                Err(IoError.WouldBlock) => wait_fd(
+                    self.stream.raw_fd(),
+                    Interest.WRITABLE,
+                    deadline,
+                    limit,
+                )?,
+                r => return r,
+            }
+        }
+    }
+
+    /// Writes all of `buf`.
+    pub fn write_all(self: &mut Self, buf: []u8) IoError!void {
+        var rest = buf
+        while rest.len > 0 {
+            let n = self.write(rest)?
+            rest = rest.slice(n, rest.len) ?? return Err(IoError.Short)
+        }
+        Ok()
+    }
+
+    /// Nothing to do: a connection is unbuffered.
+    pub fn flush(self: &mut Self) IoError!void { Ok() }
+
+    /// The descriptor (`event.Source`).
+    pub fn raw_fd(self: &Self) i32 { self.stream.raw_fd() }
+
+    /// The address of the other end.
+    pub fn peer_addr(self: &Self) IoError!net.SocketAddr { self.stream.peer_addr() }
+
+    /// Shuts down reading, writing or both.
+    pub fn shutdown(self: &mut Self, how: net.Shutdown) IoError!void { self.stream.shutdown(how) }
+
+    /// The stream, back in blocking mode.
+    pub fn into_inner(self: Self) net.TcpStream {
+        let Conn { stream, timeout: _ } = self
+        var s = stream
+        let _ = s.set_nonblocking(false)
+        s
+    }
+
+    /// Closes the connection.
+    @release
+    pub fn close(self: Self) void {
+        let Conn { stream, timeout: _ } = self
+        stream.close()
+    }
+}
+
+/// A listening socket for fibers: `accept` parks until a connection
+/// arrives.  Linear.
+pub const Listener = @satisfies(Source) linear struct {
+    inner: net.TcpListener,
+
+    /// Binds `addr` ("127.0.0.1:8080", port 0 for any free one) and listens
+    /// for fibers: `net.TcpListener.bind` and `from` in one call.
+    pub fn bind(net_cap: &net.Net, addr: []u8) IoError!Listener {
+        match Listener.from(net.TcpListener.bind(net_cap, addr)?) {
+            Ok(l) => Ok(l),
+            Err((e, back)) => {
+                back.close()
+                Err(e)
+            },
+        }
+    }
+
+    /// The listener of `l`, switched to non-blocking mode; on failure it
+    /// comes back.
+    pub fn from(l: net.TcpListener) (IoError, net.TcpListener)!Listener {
+        var x = l
+        match x.set_nonblocking(true) {
+            Ok(_) => Ok(Listener { inner: x }),
+            Err(e) => Err((e, x)),
+        }
+    }
+
+    /// Accepts a connection, parking until one is pending.  Running out of
+    /// descriptors is `Err(Os(EMFILE))` (or ENFILE) at once: level-triggered
+    /// readiness would report the pending connection again at once, so a
+    /// caller that retries should `fiber.sleep` a little first.
+    pub fn accept(self: &mut Self) IoError!Conn {
+        loop {
+            match self.inner.accept() {
+                Ok(s) => {
+                    return match Conn.from(s) {
+                        Ok(c) => Ok(c),
+                        Err((e, back)) => {
+                            back.close()
+                            Err(e)
+                        },
+                    }
+                },
+                Err(IoError.WouldBlock) => wait_fd(
+                    self.inner.raw_fd(),
+                    Interest.READABLE,
+                    None,
+                    None,
+                )?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The address the listener is bound to.
+    pub fn local_addr(self: &Self) IoError!net.SocketAddr { self.inner.local_addr() }
+
+    /// The descriptor (`event.Source`).
+    pub fn raw_fd(self: &Self) i32 { self.inner.raw_fd() }
+
+    /// The listener, back in blocking mode.
+    pub fn into_inner(self: Self) net.TcpListener {
+        let Listener { inner } = self
+        var l = inner
+        let _ = l.set_nonblocking(false)
+        l
+    }
+
+    /// Closes the listener.
+    @release
+    pub fn close(self: Self) void {
+        let Listener { inner } = self
+        inner.close()
+    }
+}
+
+/// Connects to `addr`, parking until the connection is made.
+pub(package) fn connect(net_cap: &net.Net, addr_to: net.SocketAddr) IoError!Conn {
+    connect_within(net_cap, addr_to, None)
+}
+
+/// Connects to `addr`, parking at most `t` for the connection (on the
+/// scheduler's clock, also off the fibers on a thread that has a scheduler,
+/// so under a `manual_clock` the connect must complete or fail by itself;
+/// on a thread without one, `poll(2)` waits at most `t`; a zero `t`
+/// gives up at once unless the connection is already made): past
+/// it the attempt is abandoned with `Err(IoError.WouldBlock)`, as a `Conn`
+/// read timeout is, instead of the kernel's minutes-long SYN retries.  The
+/// `Conn` has no read or write timeout yet (`set_timeout`).
+pub(package) fn connect_timeout(
+    net_cap: &net.Net,
+    addr_to: net.SocketAddr,
+    t: Duration,
+) IoError!Conn {
+    connect_within(net_cap, addr_to, Some(t))
+}
+
+fn connect_within(net_cap: &net.Net, addr_to: net.SocketAddr, t: ?Duration) IoError!Conn {
+    var s = net.TcpStream.connect_nonblocking(net_cap, addr_to)?
+    if wait_fd(s.raw_fd(), Interest.WRITABLE, deadline_of(t), limit_of(t)) is Err(e) {
+        s.close()
+        return Err(e)
+    }
+    match s.take_error() {
+        Ok(None) => {},
+        Ok(Some(e)) => {
+            s.close()
+            return Err(e)
+        },
+        Err(e) => {
+            s.close()
+            return Err(e)
+        },
+    }
+    Ok(Conn { stream: s, timeout: None })
+}
+
+/// A queue other threads and fibers send to and a fiber receives from: now
+/// simply a `sync.Channel(T)`, which parks a waiting fiber itself (one
+/// channel type for threads and fibers).  Kept so code written against the
+/// fiber inbox compiles unchanged; new code names `sync.Channel` or uses
+/// `sync.channel(T, alloc, cap)`.
+pub(package) fn Inbox(comptime T: type) type { sync.Channel(T) }
+
+/// The receiving end of an `Inbox(T)`: `sync.Receiver(T)`.
+pub(package) fn InboxReceiver(comptime T: type) type { sync.Receiver(T) }
+
+/// The sending end of an `Inbox(T)`: `sync.Sender(T)`.
+pub(package) fn InboxSender(comptime T: type) type { sync.Sender(T) }
+
+/// What `select` woke for.
+pub fn Selected(comptime T: type) type {
+    enum {
+        /// The next value from the inbox.
+        Message(T),
+        /// The source is readable: a read now returns at once (data, or the
+        /// end of the stream).
+        Readable,
+        /// The inbox is sealed and empty.
+        Closed,
+    }
+}
+
+/// Waits until `rx`'s channel has a value or `src` is readable, whichever
+/// comes first, parking the fiber on the scheduler's poller and the
+/// channel's waiter list at once (Go's `select` on a channel and a read;
+/// decisions D-2950).  A waiting value wins: the channel is looked at first,
+/// on entry and after each wake-up, so a busy socket never starves it (a
+/// value that arrives in the same wake-up as the data waits for the next
+/// call).  `Message` takes the value out; `Readable` reads nothing (read
+/// the source next, e.g. `conn.read`); `Closed` once the channel is sealed
+/// and empty.  One read wait per descriptor, as `wait_readable`.  Off the fibers
+/// there is nothing to park on: it looks at both once and returns
+/// `Err(WouldBlock)` when neither is ready.  No timeout: a deadline is a
+/// message from a fiber that `sleep`s (tests/run/fiber_select.charmi shows
+/// a whole program), or `select_timeout`.  The `select` statement (slices
+/// 3-4 of the channels design) replaces it.
+pub(package) fn select(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut sync.Receiver(T),
+) IoError!Selected(T) {
+    select_on(S, src, T, rx.source(), None)
+}
+
+/// As `select`, waiting at most `t`: `Err(WouldBlock)` when neither the
+/// inbox nor `src` is ready by then.
+pub(package) fn select_timeout(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut sync.Receiver(T),
+    t: Duration,
+) IoError!Selected(T) {
+    select_on(S, src, T, rx.source(), Some(t))
+}
+
+/// As `select_timeout` (no timeout when `t` is None), on a `Consumer` view:
+/// any number of fibers can wait on one channel this way, and sealing it
+/// wakes every one of them with `Closed`, a broadcast stop (std.http's
+/// shutdown).  A value goes to one of them.
+pub(package) fn select_consumer(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    c: &sync.Consumer(T),
+    t: ?Duration,
+) IoError!Selected(T) {
+    select_on(S, src, T, c.source(), t)
+}
+
+// `select` on the channel `chan` (None: a closed view), until the timeout `t`.
+fn select_on(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    chan: ?&sync.Channel(T),
+    t: ?Duration,
+) IoError!Selected(T) {
+    let Some(ch) = chan else { return Ok(Selected(T).Closed) }
+    var w = sync.Waiter.here()
+    if take_selected(T, ch, &mut w) is Some(got) {
+        return Ok(got)
+    }
+    // `w` is listed on the channel now: every way out delists it first.
+    let fd = Fd { fd: src.raw_fd() }
+    let Some((st, f)) = current_fiber() else {
+        ch.delist(&mut w)
+        wait_off_fiber(fd.fd, Interest.READABLE, None, Some(Duration.ZERO))?
+        return Ok(Selected(T).Readable)
+    }
+    // SAFETY: `f` is the running fiber of `st`; `w` is delisted before
+    // `select` returns.
+    unsafe {
+        if io_register(st, fd.fd, Interest.READABLE, f) is Err(e) {
+            ch.delist(&mut w)
+            return Err(e)
+        }
+        let got = park_selected(T, ch, &mut w, st, f, deadline_of(t))
+        // The descriptor was registered here, so this cannot fail while it
+        // is open; a value already taken is not dropped for its error.
+        let _ = io_unregister(st, fd.fd, Interest.READABLE, f)
+        got.ok_or(IoError.WouldBlock)
+    }
+}
+
+// The channel's next value, or `Closed`; None: it is empty and open, and
+// `w` is listed on it (the caller delists it).
+fn take_selected(comptime T: type, ch: &sync.Channel(T), w: &mut sync.Waiter) ?Selected(T) {
+    match ch.take_or_enlist(w) {
+        Ok(x) => Some(Selected(T).Message(x)),
+        Err(RecvError.Empty) => None,
+        Err(_) => Some(Selected(T).Closed),
+    }
+}
+
+// Parks the fiber `f` until its channel has a value (looked at again after
+// each wake-up), its registered descriptor is readable, or the deadline
+// passes (None then).
+// SAFETY: `f` is the running fiber of `st`, registered on its poller with
+// `f` as the token; its timer slot was reserved at its spawn; `w` is listed
+// on `ch`
+unsafe fn park_selected(
+    comptime T: type,
+    ch: &sync.Channel(T),
+    w: &mut sync.Waiter,
+    st: *mut State,
+    f: *mut Fiber,
+    deadline: ?u64,
+) ?Selected(T) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        loop {
+            (*f).woke_io = false
+            (*f).timed_out = false
+            (*f).wait = WAIT_SELECT
+            waiters_add(st, f)
+            if deadline is Some(at) {
+                (*f).deadline = at
+                timer_add(st, f)
+            }
+            park(st, f)
+            waiters_remove(st, f)
+            timer_remove(st, f)
+            ch.delist(w)
+            if (*f).woke_io {
+                (*f).woke_io = false
+                return Some(Selected(T).Readable)
+            }
+            if take_selected(T, ch, w) is Some(got) {
+                return Some(got)
+            }
+            if (*f).timed_out {
+                // `take_selected` listed `w` again: nothing waits on it now.
+                ch.delist(w)
+                (*f).timed_out = false
+                return None
+            }
+        }
+    }
+}
+
+/// Sends `x` on a channel from a fiber or a thread: `s.send(x)`, which
+/// parks a fiber while the channel is full (no polling).  Kept for code
+/// written before channels parked fibers themselves.
+pub(package) fn send(comptime T: type, s: &sync.Sender(T), x: T) (SendError, T)!void { s.send(x) }
+
+/// Takes `m`'s lock from a fiber: `try_lock`, then `yield_now` until it is
+/// free, so other fibers run meanwhile (`Mutex.lock` would block the
+/// thread).  Off the fibers it is `m.lock()`.
+pub(package) fn lock(comptime T: type, m: &Mutex(T)) MutexGuard(T) {
+    match current_fiber() {
+        None => return m.lock(),
+        Some(_) => {},
+    }
+    loop {
+        match m.try_lock() {
+            Some(g) => return g,
+            None => yield_now(),
+        }
+    }
+}
+
+/// Runs `f` on `m`'s value with the lock taken as `lock` takes it (other
+/// fibers run while it waits), unlocks, and returns `f`'s result:
+/// `fiber.with_lock(u32, &m, fn (c) { *c = *c +% 1 })`.  As
+/// `Mutex.with`, `f` may capture and its result holds no reference (D-1772).
+pub(package) fn with_lock(comptime T: type, m: &Mutex(T), comptime F: fn(&mut T) _, f: F) F.result {
+    comptime if sync.holds_ref(F.result) {
+        @compile_error("fiber.with_lock: a result holding a reference would outlive the lock")
+    }
+    defer var g = lock(T, m)
+    // a local copy: `f` may change what it captured (drain a list it owns)
+    var call = f
+    call(g.get_mut())
+}

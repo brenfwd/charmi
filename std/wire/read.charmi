@@ -1,0 +1,452 @@
+import std.meta.text
+import std.str.utf8
+import std.wire.Bools
+import std.wire.Endian
+// std.wire.rea
+import std.wire.Error
+import std.wire.Measure
+import std.wire.Overlong
+import std.wire.Prefix
+import std.wire.Protocol
+import std.wire.Unit
+import std.wire.VarEnc
+import std.wire.VarKind
+import std.wire.fault
+import std.wire.from_bits
+import std.wire.is_int
+import std.wire.measure_of
+import std.wire.missing
+import std.wire.out_of_range
+import std.wire.schema.DECIMAL_TERM
+import std.wire.signed_int
+import std.wire.var_cap
+import std.wire.width
+
+/// A read position in one message.  Every read takes the message `data`
+/// (the reader holds no view of it, so a slice it returns borrows `data`
+/// alone, not the reader), checks the remaining input and returns an `Error`
+/// naming `field` (a compile-time path such as `"Login.name"`).
+pub const In = struct {
+    pub pos: usize,
+
+    /// Bytes of `data` not read yet.
+    pub fn remaining(self: &Self, data: []u8) usize {
+        if self.pos >= data.len { return 0 }
+        data.len - self.pos
+    }
+
+    pub fn byte(self: &mut Self, comptime field: []u8, data: []u8) Error!u8 {
+        let b = *(data.get(self.pos) ?? return Err(Error.Truncated(fault(field, self.pos, 1, 0))))
+        self.pos +%= 1
+        Ok(b)
+    }
+
+    /// The next `n` bytes as a view; `Truncated` (nothing read) when fewer
+    /// remain.
+    pub fn take(self: &mut Self, comptime field: []u8, data: []u8, n: usize) Error![]u8 {
+        if n > self.remaining(data) {
+            return Err(Error.Truncated(fault(field, data.len, missing(n, self.remaining(data)), 0)))
+        }
+        let end = self.pos +% n
+        let s = data.slice(self.pos, end)
+            ?? return Err(Error.Truncated(fault(field, data.len, 0, 0)))
+        self.pos = end
+        Ok(s)
+    }
+
+    /// Everything not read yet, consumed (`peek` leaves it).
+    pub fn rest(self: &mut Self, data: []u8) []u8 {
+        let s = self.peek(data)
+        self.pos = data.len
+        s
+    }
+
+    /// Everything not read yet, left unread: look ahead before choosing
+    /// how to read it.
+    pub fn peek(self: &Self, data: []u8) []u8 { data.slice(self.pos, data.len) ?? "" }
+
+    /// The bytes before the next `term` (a view; the `term` is consumed, not
+    /// returned), at most `max` of them: a RESP, HTTP or SMTP line
+    /// (`r.line("status", data, 8192, "\r\n")`).  `TooLong` when `max` bytes
+    /// pass with no `term`; `Truncated` (nothing read) when the input ends
+    /// first: read more and call again.
+    pub fn line(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        max: usize,
+        comptime term: []u8,
+    ) Error![]u8 {
+        comptime if term.len == 0 {
+            @compile_error("std.wire: `In.line` needs a terminator, not \"\"")
+        }
+        let rest = self.peek(data)
+        var i: usize = 0
+        while i +% term.len <= rest.len {
+            if i > max {
+                return Err(
+                    Error.TooLong(
+                        fault(field, self.pos, i.bit_cast(i64), max as u64).counting(Measure.Bytes),
+                    ),
+                )
+            }
+            if (rest.slice(i, i +% term.len) ?? "") == term {
+                let s = rest.slice(0, i) ?? ""
+                self.pos = self.pos +% i +% term.len
+                return Ok(s)
+            }
+            i +%= 1
+        }
+        if rest.len > max +% term.len {
+            return Err(
+                Error.TooLong(
+                    fault(field, self.pos, rest.len.bit_cast(i64), max as u64).counting(
+                        Measure.Bytes,
+                    ),
+                ),
+            )
+        }
+        Err(Error.Truncated(fault(field, data.len, 1, 0)))
+    }
+
+    /// A decimal integer line: an optional `-`, digits, then `term`
+    /// (RESP's `:42\r\n` after its type byte, HTTP's `Content-Length`).
+    /// `Invalid` (`value`: the byte) for anything else, `OutOfRange` for a
+    /// number `T` cannot hold (the line is consumed either way);
+    /// `Truncated` as `line`.
+    pub fn decimal(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime term: []u8,
+    ) Error!T {
+        let at = self.pos
+        // 20 digits and a sign hold every 64-bit value.
+        let s = self.line(field, data, 21, term)?
+        let neg = s.len > 0 and *(s.get(0) ?? &0) == b'-'
+        let digits = if neg { s.slice(1, s.len) ?? "" } else { s }
+        if digits.len == 0 {
+            return Err(Error.Invalid(fault(field, at, *(s.get(0) ?? &0) as i64, 0)))
+        }
+        var n: u64 = 0
+        var k: usize = 0
+        for c in digits {
+            if c < b'0' or c > b'9' {
+                let off = at +% k +% (if neg { 1 } else { 0 })
+                return Err(Error.Invalid(fault(field, off, c as i64, 0)))
+            }
+            n = n.checked_mul(10)
+                ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
+            n = n.checked_add((c -% b'0') as u64)
+                ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
+            k +%= 1
+        }
+        comptime if T == u64 {
+            if not neg { return Ok(n) }
+        }
+        let v: i64 = if neg {
+            if n > (i64.MAX as u64) +% 1 {
+                return Err(out_of_range(field, at, i64.MIN, width(T), signed_int(T)))
+            }
+            0 -% n.bit_cast(i64)
+        } else {
+            i64.try_from(n) ?? return Err(out_of_range(field, at, i64.MAX, width(T), signed_int(T)))
+        }
+        Ok(T.try_from(v) ?? return Err(out_of_range(field, at, v, width(T), signed_int(T))))
+    }
+
+    /// A fixed-width integer or float in byte order `e`.
+    pub fn fixed(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime e: Endian,
+    ) Error!T {
+        let b = self.take(field, data, T.size)?
+        var raw: u64 = 0
+        var shift: u64 = 0
+        for x in b {
+            comptime if e == Endian.Big {
+                raw = (raw << 8) | (x as u64)
+            } else {
+                raw |= (x as u64).shl_wrapping(shift)
+                shift +%= 8
+            }
+        }
+        Ok(from_bits(T, raw))
+    }
+
+    /// A `bool` byte under policy `b`.
+    pub fn boolean(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime b: Bools,
+    ) Error!bool {
+        let at = self.pos
+        let x = self.byte(field, data)?
+        comptime if b == Bools.Strict {
+            if x > 1 { return Err(Error.BadBool(fault(field, at, x as i64, 1))) }
+        }
+        Ok(x != 0)
+    }
+
+    /// A varint of kind `k` into an integer `T` of at most 64 bits.
+    pub fn varint(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+    ) Error!T {
+        self.varint_capped(field, data, T, k, 0)
+    }
+
+    /// A varint of at most `cap` bytes (0: the type's `ceil(bits / 7)`).
+    pub fn varint_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime T: type,
+        comptime k: VarKind,
+        comptime cap: usize,
+    ) Error!T {
+        comptime if varint_problem(T, k).len > 0 { @compile_error(varint_problem(T, k)) }
+        let at = self.pos
+        let w = width(T)
+        let max_bytes = var_cap(T, cap)
+        var acc: u64 = 0
+        var i: u64 = 0
+        var last: u8 = 0
+        var prev: u8 = 0
+        loop {
+            if i == max_bytes { return Err(Error.VarIntTooLong(fault(field, at, 0, max_bytes))) }
+            prev = last
+            last = self.byte(field, data)?
+            acc |= ((last & 0x7f) as u64).shl_wrapping(7 *% i)
+            if last & 0x80 == 0 { break }
+            i +%= 1
+        }
+        let strict = k.overlong == Overlong.Reject
+        // Bits beyond the field's width in the last group.
+        let used = 7 *% i
+        let excess = used +% 7 > w and ((last & 0x7f) as u64).shr_wrapping(w -% used) != 0
+        comptime if k.enc == VarEnc.Sleb {
+            if strict and
+                i > 0 and
+                ((last == 0 and prev & 0x40 == 0) or (last == 0x7f and prev & 0x40 != 0)) {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            let shift = used +% 7
+            if shift < 64 and last & 0x40 != 0 {
+                acc |= (0xffffffffffffffff as u64).shl_wrapping(shift)
+            }
+            if shift > 64 and (last & 0x7f) != 0 and (last & 0x7f) != 0x7f {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            let v = T.try_from(acc.bit_cast(i64))
+                ?? return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            Ok(v)
+        } else {
+            if strict and i > 0 and last == 0 {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            if excess and (strict or k.enc == VarEnc.Zigzag) {
+                return Err(Error.VarIntTooLong(fault(field, at, 0, 0)))
+            }
+            comptime if k.enc == VarEnc.Zigzag {
+                Ok(from_bits(T, unzigzag(acc).bit_cast(u64)))
+            } else {
+                Ok(from_bits(T, acc))
+            }
+        }
+    }
+
+    /// A length in `0..=max` written as prefix `p` of protocol `proto`;
+    /// also at most the remaining input, checked before anything is sliced.
+    pub fn length(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+    ) Error!usize {
+        self.length_capped(field, data, proto, p, 0, max)
+    }
+
+    /// `length` whose varint prefix takes at most `cap` bytes (0: five).
+    pub fn length_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+        max: usize,
+    ) Error!usize {
+        let at = self.pos
+        let n = self.prefix_value(field, data, proto, p, cap)?
+        if n < 0 { return Err(Error.Negative(fault(field, at, n, max as u64))) }
+        let u = n.bit_cast(u64) as usize
+        if u > max { return Err(Error.TooLong(fault(field, at, n, max as u64))) }
+        if u > self.remaining(data) {
+            return Err(Error.Truncated(fault(field, data.len, missing(u, self.remaining(data)), 0)))
+        }
+        Ok(u)
+    }
+
+    /// The value of a length prefix `p` (a varint of at most `cap` bytes,
+    /// 0: five), not checked against any limit.
+    pub fn prefix_value(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+    ) Error!i64 {
+        comptime if p == Prefix.Varint {
+            // Read wide, then check: a lenient kind (Overlong.Accept) drops bits past the integer's width, which
+            // would turn a length of 2^32 + 5 into 5 and desynchronize the framing.
+            let at = self.pos
+            let wide = self.varint_capped(
+                field,
+                data,
+                u64,
+                proto.varint,
+                if cap == 0 or cap > 5 { 5 } else { cap },
+            )?
+            if wide > 0xffffffff { return Err(Error.VarIntTooLong(fault(field, at, 0, 0))) }
+            Ok(wide.truncate(u32).bit_cast(i32) as i64)
+        } else if p == Prefix.U8 {
+            Ok(self.fixed(field, data, u8, proto.endian)? as i64)
+        } else if p == Prefix.U16 {
+            Ok(self.fixed(field, data, u16, proto.endian)? as i64)
+        } else if p == Prefix.Decimal {
+            self.decimal(field, data, i64, DECIMAL_TERM)
+        } else {
+            Ok(self.fixed(field, data, u32, proto.endian)? as i64)
+        }
+    }
+
+    /// A length-prefixed byte string of at most `max` bytes.
+    pub fn bytes(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+    ) Error![]u8 {
+        self.bytes_capped(field, data, proto, p, 0, max)
+    }
+
+    // `bytes` whose varint prefix takes at most `cap` bytes (0: five).
+    pub(package) fn bytes_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+        max: usize,
+    ) Error![]u8 {
+        let n = match self.length_capped(field, data, proto, p, cap, max) {
+            Ok(n) => n,
+            Err(e) => return Err(e.counting(Measure.Bytes)),
+        }
+        self.take(field, data, n)
+    }
+
+    /// A length-prefixed UTF-8 string of at most `max` `unit`s.
+    pub fn str(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        max: usize,
+        comptime unit: Unit,
+    ) Error![]u8 {
+        self.str_capped(field, data, proto, p, 0, max, unit)
+    }
+
+    // `str` whose varint prefix takes at most `cap` bytes (0: five).
+    pub(package) fn str_capped(
+        self: &mut Self,
+        comptime field: []u8,
+        data: []u8,
+        comptime proto: Protocol,
+        comptime p: Prefix,
+        comptime cap: usize,
+        max: usize,
+        comptime unit: Unit,
+    ) Error![]u8 {
+        let at = self.pos
+        let s = self.bytes_capped(field, data, proto, p, cap, byte_cap(max, unit))?
+        let units = count_units(s, unit) ?? return Err(Error.BadUtf8(fault(field, at, 0, 0)))
+        if units > max {
+            return Err(
+                Error.TooLong(
+                    fault(field, at, units.bit_cast(i64), max as u64).counting(measure_of(unit)),
+                ),
+            )
+        }
+        Ok(s)
+    }
+}
+
+/// Zigzag-maps a signed value so small magnitudes stay small: 0, -1, 1, -2 become 0, 1, 2, 3
+/// (protobuf `sint32` / `sint64`; the low 32 bits of `zigzag(v as i64)` are the 32-bit form).
+pub(package) fn zigzag(v: i64) u64 { v.bit_cast(u64).shl_wrapping(1) ^ (v >> 63).bit_cast(u64) }
+
+/// The inverse of `zigzag`.
+pub(package) fn unzigzag(z: u64) i64 { ((z >> 1) ^ (0 -% (z & 1))).bit_cast(i64) }
+
+// What keeps `T` from being a varint of kind `k`, or "".
+pub(package) fn varint_problem(comptime T: type, comptime k: VarKind) []u8 {
+    comptime if not is_int(T) {
+        return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T)
+    }
+    comptime if T.size > 8 {
+        return text.fmt("std.wire: a varint is an integer of at most 64 bits, not `{}`", T)
+    }
+    comptime if k.enc != VarEnc.Leb and not T.signed {
+        return text.fmt(
+            "std.wire: `{}` is unsigned: use `.Leb` or `.Varint` (sleb128 and zigzag are for signed fields)",
+            T,
+        )
+    }
+    ""
+}
+
+// The byte cap of a string of `max` `unit`s (saturating).
+pub(package) fn byte_cap(max: usize, comptime unit: Unit) usize {
+    comptime if unit == Unit.Bytes {
+        max
+    } else if unit == Unit.Scalars {
+        max.checked_mul(4) ?? usize.MAX
+    } else {
+        max.checked_mul(3) ?? usize.MAX
+    }
+}
+
+// The number of `unit`s in `s`, or None when `s` is not valid UTF-8.
+pub(package) fn count_units(s: []u8, comptime unit: Unit) ?usize {
+    if utf8.validate(s) is Err(_) { return None }
+    comptime if unit == Unit.Bytes { return Some(s.len) }
+    var n: usize = 0
+    for b in s {
+        if not utf8.is_continuation(b) {
+            n +%= 1
+            // A four-byte sequence is two UTF-16 units.
+            comptime if unit == Unit.Utf16 {
+                if b >= 0xf0 { n +%= 1 }
+            }
+        }
+    }
+    Some(n)
+}

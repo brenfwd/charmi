@@ -1,0 +1,421 @@
+import std.cli.arg
+import std.cli.canon
+import std.cli.group_prefix
+import std.cli.help.value_name
+import std.cli.is_list
+import std.cli.is_switch
+import std.cli.kebab
+import std.cli.kebab_variant
+import std.cli.no_value
+import std.cli.parse.check_all
+import std.cli.parse.has_rest
+import std.cli.parse.has_subcommand
+import std.cli.parse.rest_index
+import std.cli.parse.short_text
+import std.cli.parse.shown_no
+import std.cli.put
+import std.cli.shown
+import std.cli.spec
+import std.cli.type_spec
+import std.cli.value_type
+import std.cli.variant_list
+import std.cli.variant_word
+// std.cli.completion
+import std.io
+import std.io.IoError
+import std.meta.text
+
+/// The shells `write_completions` writes for.
+pub const Shell = enum { Bash, Zsh, Fish }
+
+/// A completion script for `prog` (D-1810): options (with their help
+/// texts, short forms and enum values where the shell shows them) and
+/// subcommands.  Install it the shell's way, e.g.
+/// `prog completions fish > ~/.config/fish/completions/prog.fish`.
+pub(package) fn write_completions(
+    comptime T: type,
+    prog: []u8,
+    shell: Shell,
+    w: dyn io.Writer,
+) IoError!void {
+    check_all(T, "")
+    match shell {
+        .Bash => {
+            put_func_name(w, prog)?
+            put(
+                w,
+                "() {\n    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    COMPREPLY=($(compgen -W \"",
+            )?
+            put(w, "--help")?
+            words_of(T, w)?
+            put(w, "\" -- \"$cur\"))\n}\ncomplete -F ")?
+            put_func_name(w, prog)?
+            put(w, " ")?
+            put_shell_word(w, prog)?
+            put(w, "\n")
+        },
+        .Zsh => {
+            put(w, "#compdef ")?
+            put(w, prog)?
+            put(w, "\n")?
+            comptime if has_commands(T) {
+                // `case $state` needs a function's locals
+                put_func_name(w, prog)?
+                put(w, "() {\n  local line state\n")?
+                zsh_command(T, 1, w)?
+                put(w, "}\n")?
+                put_func_name(w, prog)?
+                put(w, " \"$@\"\n")
+            } else {
+                zsh_command(T, 0, w)
+            }
+        },
+        .Fish => {
+            put(w, "complete -c ")?
+            put_shell_word(w, prog)?
+            put(w, " -s h -l help -d 'Print help'\n")?
+            fish_command(T, prog, "", w)
+        },
+    }
+}
+
+// The options and command words of `T` for bash, each after a space.
+fn words_of(comptime T: type, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        put(w, comptime { text.concat(" ", variant_list(T, " ")) })
+    } else {
+        put(w, comptime { option_words(T, "", 0) })?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                put(w, comptime { text.concat(" ", variant_list(value_type(f.ty), " ")) })?
+            }
+        }
+        Ok()
+    }
+}
+
+// ` --a --b ..` for the options of `T` and its groups, from field `k`.
+fn option_words(comptime T: type, comptime prefix: []u8, comptime k: usize) []u8 {
+    comptime if k >= T.fields.len {
+        ""
+    } else {
+        comptime {
+            text.concat(
+                option_word(T, prefix, T.fields[k].name, T.fields[k].ty),
+                option_words(T, prefix, k +% 1),
+            )
+        }
+    }
+}
+
+fn option_word(
+    comptime T: type,
+    comptime prefix: []u8,
+    comptime name: []u8,
+    comptime F: type,
+) []u8 {
+    comptime if spec(T, name).flatten {
+        option_words(F, group_prefix(prefix, T, name), 0)
+    } else if spec(T, name).positional or spec(T, name).subcommand {
+        ""
+    } else {
+        comptime {
+            if offers_no(F, spec(T, name)) {
+                text.concat(
+                    text.concat(" ", shown(prefix, T, name)),
+                    text.concat(" ", shown_no(prefix, T, name)),
+                )
+            } else {
+                text.concat(" ", shown(prefix, T, name))
+            }
+        }
+    }
+}
+
+// A switch that can be on without the command line saying so (its `default`
+// is `true`, or it reads an environment variable): its completions offer the
+// `--no-x` form too (D-3075).  The parser accepts `--no-x` for every switch.
+fn offers_no(comptime F: type, comptime a: arg) bool {
+    comptime { is_switch(F) and ((a.default ?? "") == "true" or a.env.is_some()) }
+}
+
+// Whether `T` (a struct or an enum of commands) has subcommands.
+fn has_commands(comptime T: type) bool {
+    comptime if T.kind_of == .Enum { true } else { has_subcommand(T) }
+}
+
+// The zsh completion of `T` (a struct, or an enum of commands) at nesting
+// `depth`: an `_arguments` call with its options and, with subcommands, a
+// `case` on the command word that completes each command's own options and
+// its subcommands the same way (D-3075).
+fn zsh_command(comptime T: type, depth: usize, w: dyn io.Writer) IoError!void {
+    put_indent(w, depth)?
+    put(w, "_arguments")?
+    comptime if has_commands(T) { put(w, " -C")? }
+    put(w, " \\\n")?
+    put_indent(w, depth +% 1)?
+    put(w, "'(-h --help)'{-h,--help}'[Print help]'")?
+    comptime if T.kind_of == .Enum {
+        zsh_words(T, depth, w)?
+        put(w, "\n")?
+        zsh_dispatch(T, depth, w)
+    } else {
+        zsh_options(T, "", depth, w)?
+        comptime if has_rest(T) {
+            // the positional list: any words, as the shell completes them
+            put(w, " \\\n")?
+            put_indent(w, depth +% 1)?
+            put(w, comptime { text.fmt("'*:{}:_default'", kebab(T.fields[rest_index(T)].name)) })?
+        }
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand { zsh_words(value_type(f.ty), depth, w)? }
+        }
+        put(w, "\n")?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand { zsh_dispatch(value_type(f.ty), depth, w)? }
+        }
+        Ok()
+    }
+}
+
+// ` \` + the specs for the command word of `E` and the words after it.
+fn zsh_words(comptime E: type, depth: usize, w: dyn io.Writer) IoError!void {
+    put(w, " \\\n")?
+    put_indent(w, depth +% 1)?
+    put(w, comptime { text.fmt("'1:command:({})' \\\n", variant_list(E, " ")) })?
+    put_indent(w, depth +% 1)?
+    put(w, "'*::arg:->args'")
+}
+
+// The `case` that gives each command of `E` its own completion.
+fn zsh_dispatch(comptime E: type, depth: usize, w: dyn io.Writer) IoError!void {
+    put_indent(w, depth)?
+    put(w, "case $state in\n")?
+    put_indent(w, depth +% 1)?
+    put(w, "args)\n")?
+    put_indent(w, depth +% 2)?
+    put(w, "case $line[1] in\n")?
+    comptime for v in E.variants {
+        put_indent(w, depth +% 3)?
+        put(w, comptime { text.concat(kebab_variant(v.name), ")\n") })?
+        comptime if v.has_payload { zsh_command(v.payload, depth +% 4, w)? }
+        put_indent(w, depth +% 4)?
+        put(w, ";;\n")?
+    }
+    put_indent(w, depth +% 2)?
+    put(w, "esac\n")?
+    put_indent(w, depth +% 2)?
+    put(w, ";;\n")?
+    put_indent(w, depth)?
+    put(w, "esac\n")
+}
+
+// Two spaces for each level.
+fn put_indent(w: dyn io.Writer, depth: usize) IoError!void {
+    var n = depth
+    while n > 0 {
+        put(w, "  ")?
+        n -%= 1
+    }
+    Ok()
+}
+
+// ` \` + `'--port[Port]:N:'` per option of `T` and its groups.
+fn zsh_options(
+    comptime T: type,
+    comptime prefix: []u8,
+    depth: usize,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            zsh_options(f.ty, group_prefix(prefix, T, f.name), depth, w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            put(w, " \\\n")?
+            put_indent(w, depth +% 1)?
+            // `*`: the option may be given more than once
+            let again = comptime { if spec(T, f.name).count or is_list(f.ty) { "*" } else { "" } }
+            w.print("'{}{}[", again, shown(prefix, T, f.name))?
+            put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b']')?
+            put(w, "]")?
+            comptime if not no_value(f.ty, spec(T, f.name)) {
+                w.print(":{}:", value_name(f.ty, f.name, spec(T, f.name)))?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime { text.fmt("({})", variant_list(value_type(f.ty), " ")) })?
+                }
+            }
+            put(w, "'")?
+            comptime if offers_no(f.ty, spec(T, f.name)) {
+                put(w, " \\\n")?
+                put_indent(w, depth +% 1)?
+                put(w, comptime {
+                    text.fmt(
+                        "'{}[Negate {}]'",
+                        (shown_no(prefix, T, f.name), shown(prefix, T, f.name)),
+                    )
+                })?
+            }
+        }
+    }
+    Ok()
+}
+
+// fish `complete` lines of `T` (a struct, or an enum of commands) that is
+// the command `sub` ("" at the top): its options, then its commands.
+fn fish_command(comptime T: type, prog: []u8, sub: []u8, w: dyn io.Writer) IoError!void {
+    comptime if T.kind_of == .Enum {
+        fish_commands(T, prog, sub, w)
+    } else {
+        fish_options(T, "", prog, sub, w)?
+        comptime for f in T.fields {
+            comptime if spec(T, f.name).subcommand {
+                fish_commands(value_type(f.ty), prog, sub, w)?
+            }
+        }
+        Ok()
+    }
+}
+
+// The commands of `E`, offered while `parent` (the command `E` belongs to, ""
+// at the top) is the last command word, and under each its own completion.
+fn fish_commands(comptime E: type, prog: []u8, parent: []u8, w: dyn io.Writer) IoError!void {
+    comptime for v in E.variants {
+        put(w, "complete -c ")?
+        put_shell_word(w, prog)?
+        if parent.len == 0 {
+            put(w, " -n __fish_use_subcommand")?
+        } else {
+            w.print(
+                " -n '__fish_seen_subcommand_from {}; and not __fish_seen_subcommand_from {}'",
+                parent,
+                comptime { variant_list(E, " ") },
+            )?
+        }
+        w.print(" -f -a {}", kebab_variant(variant_word(E, v.name)))?
+        comptime if v.has_payload {
+            comptime if type_spec(v.payload).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { type_spec(v.payload).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+        }
+        put(w, "\n")?
+        comptime if v.has_payload {
+            fish_command(v.payload, prog, kebab_variant(variant_word(E, v.name)), w)?
+        }
+    }
+    Ok()
+}
+
+fn fish_options(
+    comptime T: type,
+    comptime prefix: []u8,
+    prog: []u8,
+    sub: []u8,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime for f in T.fields {
+        comptime if spec(T, f.name).flatten {
+            fish_options(f.ty, group_prefix(prefix, T, f.name), prog, sub, w)?
+        } else if not (spec(T, f.name).positional or spec(T, f.name).subcommand) {
+            put(w, "complete -c ")?
+            put_shell_word(w, prog)?
+            if sub.len > 0 { w.print(" -n '__fish_seen_subcommand_from {}'", sub)? }
+            put(w, comptime { text.concat(" -l ", kebab(canon(prefix, T, f.name))) })?
+            comptime if spec(T, f.name).short is Some(_) {
+                put(w, comptime {
+                    text.concat(" -s ", tail_of(short_text(spec(T, f.name).short ?? 0)))
+                })?
+            }
+            comptime if not no_value(f.ty, spec(T, f.name)) {
+                put(w, " -r")?
+                comptime if value_type(f.ty).kind_of == .Enum {
+                    put(w, comptime {
+                        text.fmt(" -f -a '{}'", variant_list(value_type(f.ty), " "))
+                    })?
+                }
+            }
+            comptime if spec(T, f.name).help is Some(_) {
+                put(w, " -d '")?
+                put_quoted(w, comptime { spec(T, f.name).help ?? "" }, b'\'')?
+                put(w, "'")?
+            }
+            put(w, "\n")?
+            comptime if offers_no(f.ty, spec(T, f.name)) {
+                put(w, "complete -c ")?
+                put_shell_word(w, prog)?
+                if sub.len > 0 { w.print(" -n '__fish_seen_subcommand_from {}'", sub)? }
+                put(w, comptime {
+                    text.fmt(
+                        " -l no-{} -d 'Negate {}'\n",
+                        (kebab(canon(prefix, T, f.name)), shown(prefix, T, f.name)),
+                    )
+                })?
+            }
+        }
+    }
+    Ok()
+}
+
+// `s` as one shell word, in single quotes unless it is made of characters
+// no shell reads specially (D-3072): a program name with a space or a quote
+// stays one word, in bash, zsh and fish alike.
+fn put_shell_word(w: dyn io.Writer, s: []u8) IoError!void {
+    if is_plain_word(s) { return put(w, s) }
+    put(w, "'")?
+    for c in s {
+        let one = [c]
+        if c == b'\'' { put(w, "'\\''")? } else { put(w, &one)? }
+    }
+    put(w, "'")
+}
+
+// `s` has no character a shell or troff reads specially: letters, digits and
+// `_`, `.`, `/`, `+`, `-`.
+pub(package) fn is_plain_word(s: []u8) bool {
+    var plain = s.len > 0
+    for c in s {
+        if not (is_word_char(c) or c == b'.' or c == b'/' or c == b'+' or c == b'-') {
+            plain = false
+        }
+    }
+    plain
+}
+
+// `s` as the name of a bash function: `_` for a character a name cannot have.
+fn put_func_name(w: dyn io.Writer, s: []u8) IoError!void {
+    put(w, "_")?
+    for c in s {
+        let one = [if is_word_char(c) { c } else { b'_' }]
+        put(w, &one)?
+    }
+    Ok()
+}
+
+// A letter, a digit or `_`.
+fn is_word_char(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+// `-p` as `p`.
+pub(package) fn tail_of(comptime s: []u8) []u8 { comptime { s[1..] } }
+
+// `s` inside a quoted word: `q` and `\` escaped with `\`, a newline as a
+// space; inside a zsh spec (`q` is `]`) a `'` ends and reopens the quotes.
+fn put_quoted(w: dyn io.Writer, s: []u8, q: u8) IoError!void {
+    for c in s {
+        if c == b'\'' and q != b'\'' {
+            put(w, "'\\''")?
+        } else if c == q or c == b'\\' {
+            put(w, "\\")?
+            let one = [c]
+            put(w, &one)?
+        } else if c == b'\n' {
+            put(w, " ")?
+        } else {
+            let one = [c]
+            put(w, &one)?
+        }
+    }
+    Ok()
+}
