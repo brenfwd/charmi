@@ -61,7 +61,7 @@ class FamilyListTests(unittest.TestCase):
         import staticlink
         family = set(staticlink.C_MALLOC_FAMILY)
         self.assertEqual(self.names("std/heap/cexport.charmi", r"^pub fn (\w+)\("), family)
-        with open(os.path.join(REPO, "charmc/src/build/driver.charmi"), encoding="utf-8") as f:
+        with open(os.path.join(REPO, "charmc/src/build/driver/ld.charmi"), encoding="utf-8") as f:
             block = f.read().split("const C_MALLOC_FAMILY: [_][]u8 = [", 1)[1].split("]", 1)[0]
         self.assertEqual(set(re.findall(r'"(\w+)"', block)), family)
 

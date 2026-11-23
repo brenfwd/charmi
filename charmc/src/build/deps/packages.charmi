@@ -1,0 +1,1093 @@
+import build.deps.dep_graph.Request
+import build.deps.dep_graph.Resolver
+import build.deps.dep_graph.chain_of_req
+import build.deps.dep_graph.chain_text
+import build.deps.dep_graph.check_version
+import build.deps.dep_graph.fail
+import build.deps.dep_graph.get_lock
+import build.deps.dep_graph.lockdir
+import build.deps.dep_graph.mdir
+import build.deps.dep_graph.mname
+import build.deps.dep_graph.note_outside_workspace
+import build.deps.dep_graph.path_dir
+import build.deps.dep_graph.relative_source
+import build.deps.dep_graph.same_canon_url
+import build.deps.dep_graph.starts_dir
+import build.deps.fetch.Git
+import build.deps.fetch.byte
+import build.deps.fetch.existing_mirror
+import build.deps.fetch.has_commit
+import build.deps.fetch.is_file
+import build.deps.fetch.is_ok
+import build.deps.fetch.is_rev
+import build.deps.fetch.join
+import build.deps.fetch.kind_name
+import build.deps.fetch.mirror_path
+import build.deps.fetch.push_url
+import build.deps.fetch.push_url_bytes
+import build.deps.fetch.put
+import build.deps.fetch.real_of
+import build.deps.fetch.real_text
+import build.deps.fetch.realpath_into
+import build.deps.fetch.resolve_ref
+import build.deps.fetch.src_path
+import build.deps.fetch.sub
+import build.deps.fetch.update_mirror
+import build.deps.fetch.wget
+import build.deps.lockfile.LockedPackage
+import build.deps.lockfile.VENDOR_LIST
+import build.deps.lockfile.lock_get
+import build.deps.lockfile.lock_get_any
+import build.deps.lockfile.locked_package
+import build.deps.lockfile.locked_ref
+import build.deps.trees.Marker
+import build.deps.trees.content_matches
+import build.deps.trees.extract
+import build.deps.trees.marker_is
+import build.deps.trees.read_marker
+import build.inputs
+import build.mvs
+import build.project
+import build.project.DepSpec
+import build.project.manifest_read
+import build.project.root_search
+import build.project.search
+import build.project.search.PackageInfo
+import build.project.search.PackageKind
+import build.project.search.SearchPath
+import build.workspace
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+// packages: loading and fetching packages: path, vendor and git sources.
+import diagnostics.Text
+import diagnostics.oom
+import std.collections.List
+import std.env.Env
+import std.mem
+import std.str
+
+/// What a git package resolved to (`git_package`'s tuple).
+pub const GitPkg = struct {
+    dir: Text,
+    url: Text,
+    commit: Text,
+    hash: Text,
+}
+
+// `os.path.relpath(path, start)` for normalized absolute paths.
+pub fn relpath(path: []u8, start: []u8, out: &mut List(u8)) Abort!void {
+    defer var pc = List([]u8).init(out.alloc)
+    defer var sc = List([]u8).init(out.alloc)
+    comps(path, &mut pc)?
+    comps(start, &mut sc)?
+    var n: usize = 0
+    while n < pc.len() and n < sc.len() and wget(&pc, n) == wget(&sc, n) { n +%= 1 }
+    var first = true
+    for _ in n..sc.len() {
+        if not first { put(out, "/")? }
+        first = false
+        put(out, "..")?
+    }
+    for k in n..pc.len() {
+        if not first { put(out, "/")? }
+        first = false
+        put(out, wget(&pc, k))?
+    }
+    if first { put(out, ".")? }
+    Ok()
+}
+
+pub fn comps(p: []u8, out: &mut List([]u8)) Abort!void {
+    for c in str.split(p, b'/') {
+        if c.len > 0 { out.push(c)? }
+    }
+    Ok()
+}
+
+pub fn load_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+) Abort!?u32 {
+    let spec = req.spec
+    defer var pkg_dir = List(u8).init(ds.alloc())
+    var url = diagnostics.EMPTY
+    var commit = diagnostics.EMPTY
+    var hash = diagnostics.EMPTY
+    var checkout = diagnostics.EMPTY
+    var subdir = diagnostics.EMPTY
+    if spec.path.is_some() {
+        if not path_dir(ds, sp, r, req, &mut pkg_dir)? {
+            return Ok(None)
+        }
+        note_outside_workspace(ds, sp, r, req, &pkg_dir)?
+        if req.requester is Some(q) {
+            let p = match sp.packages.get(q as usize) {
+                Some(p) => (p.checkout, p.url, p.commit, p.hash),
+                None => (
+                    diagnostics.EMPTY,
+                    diagnostics.EMPTY,
+                    diagnostics.EMPTY,
+                    diagnostics.EMPTY,
+                ),
+            }
+            let (co, u, c, h) = p
+            if co.len != 0 {
+                checkout = co
+                url = u
+                commit = c
+                hash = h
+                defer var real = List(u8).init(ds.alloc())
+                realpath_into(ds, &pkg_dir, &mut real)?
+                defer var rel = List(u8).init(ds.alloc())
+                defer var cos = List(u8).init(ds.alloc())
+                put(&mut cos, ds.get_text(co))?
+                relpath(&real, &cos, &mut rel)?
+                subdir = ds.text(&rel)?
+            }
+        }
+    } else {
+        let got = git_package(env, ds, sp, r, &spec)? ?? {
+            return Ok(None)
+        }
+        put(&mut pkg_dir, ds.get_text(got.dir))?
+        url = got.url
+        commit = got.commit
+        hash = got.hash
+        checkout = real_text(ds, &pkg_dir)?
+    }
+    defer var mpath = List(u8).init(ds.alloc())
+    join(&mut mpath, &pkg_dir, project.MANIFEST_NAME)?
+    if not is_file(env, ds, &mpath) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` has no `charmi.toml` in `")?
+        ds.push(&pkg_dir)?
+        ds.push("`")?
+        let t = ds.since(m)
+        let m2 = ds.mark()
+        ds.push("required by ")?
+        chain_text(ds, chain_of_req(r, req), spec.name)?
+        let n = ds.since(m2)
+        fail(
+            r,
+            ds,
+            "K0101",
+            t,
+            spec.span,
+            "not a package",
+            &[n],
+            "a dependency is a directory with a `charmi.toml` that names it",
+        )?
+        return Ok(None)
+    }
+    let before = ds.error_count()
+    let mi = manifest_read.read_manifest(env, ds, sp, &mpath, true)?
+    mpath.deinit()
+    let mi = mi ?? {
+        r.graph.ok = false
+        return Ok(None)
+    }
+    if ds.error_count() > before {
+        r.graph.ok = false
+        return Ok(None)
+    }
+    let pd = ds.text(&pkg_dir)?
+    pkg_dir.deinit()
+    make_package(env, ds, sp, r, req, mi, pd, url, commit, hash, checkout, subdir)
+}
+
+pub fn make_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    req: &Request,
+    mi: u32,
+    pkg_dir: Text,
+    url: Text,
+    commit: Text,
+    hash: Text,
+    checkout: Text,
+    subdir: Text,
+) Abort!?u32 {
+    let spec = req.spec
+    let m0 = ds.mark()
+    ds.push("required by ")?
+    chain_text(ds, chain_of_req(r, req), spec.name)?
+    let where_ = ds.since(m0)
+    let (name, version, decl_id, _) = match sp.manifests.get(mi as usize) {
+        Some(m) => (m.name, m.version, m.id, m.id_span),
+        None => return Ok(None),
+    }
+    // A package without `[package] version` (what `charmi new` makes, D-2019)
+    // is version 0.0.0 (D-2020).
+    let unversioned = ds.text("0.0.0")?
+    let Some(n) = name else {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` in `")?
+        ds.push_text(pkg_dir)?
+        ds.push("` has no `[package] name`")?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "K0101",
+            t,
+            spec.span,
+            "not a package",
+            &[where_],
+            "a dependency needs `[package] name`",
+        )?
+        return Ok(None)
+    }
+    let v = version ?? unversioned
+    defer var norm = List(u8).init(ds.alloc())
+    for b in ds.get_text(n) { norm.push(if b == b'-' { 95 } else { b })? }
+    if spec.path.is_some() and norm.as_slice() != ds.get_text(spec.name) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is the package `")?
+        ds.push_text(n)?
+        ds.push("`")?
+        let t = ds.since(m)
+        defer var help = List(u8).init(ds.alloc())
+        put(&mut help, "write the key as `")?
+        put(&mut help, &norm)?
+        put(&mut help, "`: it is the package's name with `-` as `_`")?
+        fail(r, ds, "K0101", t, spec.span, "name mismatch", &[where_], &help)?
+        return Ok(None)
+    }
+    norm.deinit()
+    if project.parse_version(ds.get_text(v)).is_none() {
+        let m = ds.mark()
+        ds.push("the package `")?
+        ds.push_text(n)?
+        ds.push("` has the version `")?
+        ds.push_text(v)?
+        ds.push("`, which is not a version number")?
+        let t = ds.since(m)
+        fail(
+            r,
+            ds,
+            "K0101",
+            t,
+            spec.span,
+            "bad version",
+            &[where_],
+            "write `version = \"1.2.3\"` in its `[package]`",
+        )?
+        return Ok(None)
+    }
+    let real = real_of(ds, pkg_dir)?
+    let source = if url.len != 0 {
+        let m = ds.mark()
+        ds.push("git+")?
+        push_url(ds, url)?
+        ds.since(m)
+    } else {
+        errdefer var rel = List(u8).init(ds.alloc())
+        errdefer var rd = List(u8).init(ds.alloc())
+        // Relative to the lock's directory (a workspace's root, D-2035).
+        put(&mut rd, ds.get_text(lockdir(sp, r.manifest)))?
+        errdefer var pd = List(u8).init(ds.alloc())
+        put(&mut pd, ds.get_text(pkg_dir))?
+        relative_source(ds, &rd, &pd, &mut rel)?
+        let m = ds.mark()
+        ds.push("path+")?
+        ds.push(&rel)?
+        pd.deinit()
+        rd.deinit()
+        rel.deinit()
+        ds.since(m)
+    }
+    var derived_id = diagnostics.EMPTY
+    if url.len != 0 {
+        defer var id_buf = List(u8).init(ds.alloc())
+        oom(mvs.reverse_dns_id(ds.get_text(url), &mut id_buf))?
+        derived_id = ds.text(&id_buf)?
+        if decl_id is Some(did) and ds.get_text(did) != ds.get_text(derived_id) {
+            let m = ds.mark()
+            ds.push("package `")?
+            ds.push_text(n)?
+            ds.push("` declares `[package] id = \"")?
+            ds.push_text(did)?
+            ds.push("\"` which differs from repository URL id `")?
+            ds.push_text(derived_id)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            let lbl = ds.text("package id differs from repository URL")?
+            let wid = ds.warning("K0005", msg, spec.span, lbl)?
+            let mh = ds.mark()
+            ds.push("forks and mirrors still build; import by local key `")?
+            ds.push_text(spec.name)?
+            ds.push("` or repository id `")?
+            ds.push_text(derived_id)?
+            ds.push("`")?
+            ds.set_help(wid, ds.since(mh))
+        }
+    }
+    var info = PackageInfo.init(ds.alloc(), spec.name, pkg_dir, real, Some(mi), PackageKind.Dep)
+    for c in chain_of_req(r, req) { let _ = info.chain.push(c) }
+    let _ = info.chain.push(spec.name)
+    info.set_dep_fields(v, spec, source, url, commit, hash, subdir, checkout)
+    if url.len != 0 {
+        info.id = derived_id
+        if decl_id is Some(did) { info.declared_id = did }
+    } else if decl_id is Some(did) {
+        info.id = did
+        info.declared_id = did
+    }
+    let pi = search.push_package(sp, info)?
+    if spec.version.is_some() and not check_version(ds, sp, r, &spec, pi)? { return Ok(None) }
+    if ds.text_eq(real, r.root_real) {
+        let m = ds.mark()
+        ds.push("the dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is the root package itself")?
+        let t = ds.since(m)
+        let help = "remove this entry: a package cannot depend on itself"
+        fail(r, ds, "K0101", t, spec.span, "a cycle", &[where_], help)?
+        return Ok(None)
+    }
+    if mname(sp, r.manifest) is Some(rn) {
+        errdefer var rnorm = List(u8).init(ds.alloc())
+        for b in ds.get_text(rn) { rnorm.push(if b == b'-' { 95 } else { b })? }
+        let same = rnorm.as_slice() == ds.get_text(spec.name)
+        rnorm.deinit()
+        if same {
+            let m = ds.mark()
+            ds.push("the dependency `")?
+            ds.push_text(spec.name)?
+            ds.push("` has the root package's name")?
+            let t = ds.since(m)
+            fail(
+                r,
+                ds,
+                "K0101",
+                t,
+                spec.span,
+                "same name as the root",
+                &[where_],
+                "every package of a build has its own name: rename one of them",
+            )?
+            return Ok(None)
+        }
+    }
+    if not check_roots_inside(ds, sp, r, pi, mi, req)? { return Ok(None) }
+    note_ignored(ds, sp, mi)?
+    Ok(Some(pi))
+}
+
+pub fn check_roots_inside(
+    ds: &mut Diagnostics,
+    sp: &mut SearchPath,
+    r: &mut Resolver,
+    pi: u32,
+    mi: u32,
+    req: &Request,
+) Abort!bool {
+    let (pdir, pname) = match sp.packages.get(pi as usize) {
+        Some(p) => (p.dir, p.name),
+        None => return Ok(false),
+    }
+    let real = real_of(ds, pdir)?
+    defer var roots = List(Text).init(ds.alloc())
+    defer var pents = List(Text).init(ds.alloc())
+    let md = mdir(sp, mi)
+    if sp.manifests.get(mi as usize) is Some(m) {
+        roots.extend_from_slice(&m.roots)?
+        pents.extend_from_slice(&m.path_entries)?
+    }
+    var ok = true
+    defer var got = List(Text).init(ds.alloc())
+    defer var j = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for rt in roots.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(md), ds.get_text(rt))?
+        root_search.normpath(&j, &mut d)?
+        let rr = real_text(ds, &d)?
+        if not starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            let m = ds.mark()
+            ds.push("the source root `")?
+            ds.push_text(rt)?
+            ds.push("` of the dependency `")?
+            ds.push_text(pname)?
+            ds.push("` is outside the package")?
+            let t = ds.since(m)
+            let m2 = ds.mark()
+            ds.push("it is `")?
+            ds.push(&d)?
+            ds.push("`")?
+            let n = ds.since(m2)
+            fail(
+                r,
+                ds,
+                "K0101",
+                t,
+                req.spec.span,
+                "root outside the package",
+                &[n],
+                "a dependency's `[source] roots` must be inside its directory",
+            )?
+            ok = false
+        } else {
+            let dt = ds.text(&d)?
+            got.push(dt)?
+        }
+    }
+    for rt in pents.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(md), ds.get_text(rt))?
+        root_search.normpath(&j, &mut d)?
+        let rr = real_text(ds, &d)?
+        if starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            var dup = false
+            for g in got.as_slice() {
+                if ds.get_text(g) == d.as_slice() { dup = true }
+            }
+            if not dup {
+                let dt = ds.text(&d)?
+                got.push(dt)?
+            }
+        }
+    }
+    if sp.pkg_mut(pi) is Some(p) {
+        p.roots.extend_from_slice(&got)?
+    }
+    Ok(ok)
+}
+
+pub fn note_ignored(ds: &mut Diagnostics, sp: &SearchPath, mi: u32) Abort!void {
+    let m = sp.manifests.get(mi as usize) ?? return Ok()
+    let (mpath, mdir_, main_span, main_stack, source) = (
+        m.path,
+        m.dir,
+        m.main_span,
+        m.main_stack,
+        m.source,
+    )
+    defer var pents = List(Text).init(ds.alloc())
+    pents.extend_from_slice(&m.path_entries)?
+    let real = real_of(ds, mdir_)?
+    if main_span is Some(s) {
+        let k = ds.mark()
+        ds.push("`package.main` in `")?
+        ds.push_text(mpath)?
+        ds.push("` is ignored: a dependency has no entry point")?
+        let t = ds.since(k)
+        let _ = ds.note(t, Some(s), None)?
+    }
+    if main_stack.is_some() {
+        let span = manifest_read.key_span(ds, source, "package", "main-stack")
+        let k = ds.mark()
+        ds.push("`package.main-stack` in `")?
+        ds.push_text(mpath)?
+        ds.push("` is ignored: only the root package sets the stack")?
+        let t = ds.since(k)
+        let _ = ds.note(t, span, None)?
+    }
+    defer var j = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for rt in pents.as_slice() {
+        j.clear()
+        join(&mut j, ds.get_text(mdir_), ds.get_text(rt))?
+        root_search.normpath(&j, &mut d)?
+        let rr = real_text(ds, &d)?
+        if not starts_dir(ds.get_text(rr), ds.get_text(real)) {
+            let span = manifest_read.key_span(ds, source, "source", "path")
+            let k = ds.mark()
+            ds.push("`source.path` entry `")?
+            ds.push_text(rt)?
+            ds.push("` in `")?
+            ds.push_text(mpath)?
+            ds.push("` leaves the package and is ignored")?
+            let t = ds.since(k)
+            let _ = ds.note(t, span, None)?
+        }
+    }
+    Ok()
+}
+
+pub fn git_package(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    if not r.fetch { return git_locked(env, ds, sp, r, spec) }
+    git_fetch(env, ds, sp, r, spec)
+}
+
+pub fn lock_matches(ds: &mut Diagnostics, entry: &LockedPackage, spec: &DepSpec) Abort!bool {
+    let (kind, value) = project.dep_ref(*spec)
+    let (ekind, evalue) = locked_ref(entry)
+    let git_url = ds.get_text(spec.git ?? diagnostics.EMPTY)
+    let same = same_canon_url(ds.alloc(), ds.get_text(entry.source), git_url)?
+    Ok(
+        same and
+            kind_name(kind) == kind_name(ekind) and
+            ds.text_eq(value, evalue) and
+            entry.subdir.len == 0,
+    )
+}
+
+pub fn hash_mismatch(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    commit: Text,
+    a_label: []u8,
+    a: Text,
+    locked: Text,
+    help_a: []u8,
+) Abort!void {
+    let m = ds.mark()
+    ds.push("the package `")?
+    ds.push_text(spec.name)?
+    ds.push("` at ")?
+    ds.push_text(ds.pool.sub(commit, 0, if commit.len < 12 { commit.len } else { 12 }))?
+    ds.push(" has a different content hash than `charmi.lock` says")?
+    let t = ds.since(m)
+    let m1 = ds.mark()
+    ds.push(a_label)?
+    ds.push(" ")?
+    ds.push_text(a)?
+    let n1 = ds.since(m1)
+    let m2 = ds.mark()
+    ds.push("locked ")?
+    ds.push_text(locked)?
+    let n2 = ds.since(m2)
+    defer var help = List(u8).init(ds.alloc())
+    put(&mut help, help_a)?
+    put(&mut help, ds.get_text(spec.name))?
+    put(&mut help, "`")?
+    fail(r, ds, "K0201", t, spec.span, "hash mismatch", &[n1, n2], &help)?
+    Ok()
+}
+
+pub const VendorState = enum {
+    Absent,
+    Match,
+    MissingDir,
+}
+
+pub fn split_space_field(s: []u8, pos: usize) ?([]u8, usize) {
+    var i = pos
+    while i < s.len and byte(s, i) == b' ' { i +%= 1 }
+    if i >= s.len { return None }
+    var j = i
+    while j < s.len and byte(s, j) != b' ' { j +%= 1 }
+    Some((sub(s, i, j), j))
+}
+
+pub fn strip_git_prefix(u: []u8) []u8 {
+    if mem.starts_with(u, "git+") { sub(u, 4, u.len) } else { u }
+}
+
+pub fn vendor_resolve(
+    env: &Env,
+    ds: &mut Diagnostics,
+    lock_dir: []u8,
+    name: []u8,
+    url: []u8,
+    commit: []u8,
+    hash: []u8,
+    out_dir: &mut List(u8),
+) Abort!VendorState {
+    defer var vdir = List(u8).init(ds.alloc())
+    join(&mut vdir, lock_dir, "vendor")?
+    defer var vtxt = List(u8).init(ds.alloc())
+    join(&mut vtxt, &vdir, VENDOR_LIST)?
+    if not inputs.isfile_now(env, &vtxt) { return Ok(VendorState.Absent) }
+    defer var buf = List(u8).init(ds.alloc())
+    if env.fs().read_into(&vtxt, &mut buf) is Err(_) { return Ok(VendorState.Absent) }
+    var listed = false
+    for raw in str.split_terminator(&buf, b'\n') {
+        let line = if mem.ends_with(raw, "\r") { sub(raw, 0, raw.len -% 1) } else { raw }
+        if line.len == 0 or byte(line, 0) == b'#' { continue }
+        let (f_name, p1) = split_space_field(line, 0) ?? continue
+        let (f_url, p2) = split_space_field(line, p1) ?? continue
+        let (_f_tag, p3) = split_space_field(line, p2) ?? continue
+        let (f_commit, p4) = split_space_field(line, p3) ?? continue
+        let (f_hash, _) = split_space_field(line, p4) ?? continue
+        if f_name == name and
+            strip_git_prefix(f_url) == strip_git_prefix(url) and
+            f_commit == commit and
+            f_hash == hash {
+            listed = true
+            break
+        }
+    }
+    if not listed { return Ok(VendorState.Absent) }
+    out_dir.clear()
+    join(out_dir, &vdir, name)?
+    if inputs.isdir_now(env, &out_dir) {
+        Ok(VendorState.Match)
+    } else {
+        Ok(VendorState.MissingDir)
+    }
+}
+
+pub fn fail_vendor_missing(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    lock_dir: []u8,
+) Abort!void {
+    defer var vdir = List(u8).init(ds.alloc())
+    join(&mut vdir, lock_dir, "vendor")?
+    let m = ds.mark()
+    ds.push("the vendored package `")?
+    ds.push_text(spec.name)?
+    ds.push("` is missing from `")?
+    ds.push(&vdir)?
+    ds.push("`")?
+    let t = ds.since(m)
+    fail(
+        r,
+        ds,
+        "K0201",
+        t,
+        spec.span,
+        "missing vendored package",
+        &[],
+        "run `charmi vendor` to vendor dependencies",
+    )
+}
+
+pub fn fail_hash_corrupt(
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    spec: &DepSpec,
+    dir: []u8,
+    expected_hash: Text,
+    vendored: bool,
+) Abort!void {
+    let m = ds.mark()
+    ds.push(if vendored { "the vendored package `" } else { "the cached package `" })?
+    ds.push_text(spec.name)?
+    ds.push("` in `")?
+    ds.push(dir)?
+    ds.push("` does not match its hash")?
+    let t = ds.since(m)
+    let m2 = ds.mark()
+    ds.push("locked ")?
+    ds.push_text(expected_hash)?
+    let n = ds.since(m2)
+    let help_text: []u8 = if vendored {
+        "a vendored file was changed: run `charmi vendor` to restore it"
+    } else {
+        "a file of the package cache was changed: run `charmi fetch`, which extracts it again"
+    }
+    fail(
+        r,
+        ds,
+        "K0201",
+        t,
+        spec.span,
+        if vendored { "vendor corrupted" } else { "cache corrupted" },
+        &[n],
+        help_text,
+    )
+}
+
+pub fn git_locked(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    let git = spec.git ?? diagnostics.EMPTY
+    let has = get_lock(env, ds, sp, r)?
+    if r.lock_failed { return Ok(None) }
+    let help = "run `charmi fetch` to lock and fetch the dependencies"
+    if not has {
+        let m = ds.mark()
+        ds.push("the git dependency `")?
+        ds.push_text(spec.name)?
+        ds.push("` is not locked: there is no `charmi.lock`")?
+        let t = ds.since(m)
+        fail(r, ds, "K0201", t, spec.span, "not locked", &[], help)?
+        return Ok(None)
+    }
+    let entry = lock_get_any(ds, &r.lock, ds.get_text(spec.name))
+    let matches = match entry {
+        Some(e) => lock_matches(ds, &e, spec)?,
+        None => false,
+    }
+    let e = match entry {
+        Some(e) => if matches { e } else { locked_package(diagnostics.EMPTY) },
+        None => locked_package(diagnostics.EMPTY),
+    }
+    if not matches {
+        let m = ds.mark()
+        ds.push("`charmi.lock` is stale: it does not match the entry `")?
+        ds.push_text(spec.name)?
+        ds.push("` of `")?
+        ds.push_text(spec.manifest)?
+        ds.push("`")?
+        let t = ds.since(m)
+        fail(r, ds, "K0201", t, spec.span, "stale lock", &[], help)?
+        return Ok(None)
+    }
+    defer var d = List(u8).init(ds.alloc())
+    defer var cache = List(u8).init(ds.alloc())
+    put(&mut cache, ds.get_text(r.cache))?
+    defer var nm = List(u8).init(ds.alloc())
+    put(&mut nm, ds.get_text(spec.name))?
+    defer var cm = List(u8).init(ds.alloc())
+    put(&mut cm, ds.get_text(e.commit))?
+    defer var vdir_root = List(u8).init(ds.alloc())
+    put(&mut vdir_root, ds.get_text(lockdir(sp, r.manifest)))?
+    defer var url_s = List(u8).init(ds.alloc())
+    put(&mut url_s, ds.get_text(git))?
+    defer var hs = List(u8).init(ds.alloc())
+    put(&mut hs, ds.get_text(e.hash))?
+    defer var ename = List(u8).init(ds.alloc())
+    put(&mut ename, ds.get_text(e.name))?
+    let vstate = vendor_resolve(
+        env,
+        ds,
+        vdir_root.as_slice(),
+        ename.as_slice(),
+        url_s.as_slice(),
+        cm.as_slice(),
+        hs.as_slice(),
+        &mut d,
+    )?
+    let vendored = match vstate { VendorState.Match => true, _ => false }
+    let missing_vendor = match vstate { VendorState.MissingDir => true, _ => false }
+    if not vendored and not missing_vendor {
+        d.clear()
+        src_path(&cache, &ename, &cm, &mut d)?
+    }
+    let marker: ?Marker = if vendored or missing_vendor {
+        None
+    } else {
+        read_marker(env, ds, &d)?
+    }
+    let good = if vendored {
+        true
+    } else if missing_vendor {
+        false
+    } else {
+        match marker {
+            Some(mk) => ds.text_eq(mk.commit, e.commit) and
+                same_canon_url(ds.alloc(), ds.get_text(mk.url), ds.get_text(git))?,
+            None => false,
+        }
+    }
+    let short = ds.pool.sub(e.commit, 0, if e.commit.len < 12 { e.commit.len } else { 12 })
+    var result: ?GitPkg = None
+    if not good {
+        if missing_vendor {
+            fail_vendor_missing(ds, r, spec, &vdir_root)?
+        } else {
+            let m = ds.mark()
+            ds.push("the git dependency `")?
+            ds.push_text(spec.name)?
+            ds.push("` (")?
+            ds.push_text(short)?
+            ds.push(") is not in the package cache `")?
+            ds.push_text(r.cache)?
+            ds.push("`")?
+            let t = ds.since(m)
+            fail(r, ds, "K0201", t, spec.span, "not cached", &[], help)?
+        }
+    } else {
+        let mh = if vendored {
+            e.hash
+        } else {
+            match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+        }
+        if not ds.text_eq(mh, e.hash) {
+            hash_mismatch(
+                ds,
+                r,
+                spec,
+                e.commit,
+                "cached",
+                mh,
+                e.hash,
+                "the lock was edited or the repository rewritten: run `charmi update ",
+            )?
+        } else if not content_matches(env, ds, &d, &hs)? {
+            fail_hash_corrupt(ds, r, spec, &d, e.hash, vendored)?
+        } else {
+            let dt = ds.text(&d)?
+            result = Some(GitPkg { dir: dt, url: git, commit: e.commit, hash: e.hash })
+        }
+    }
+    Ok(result)
+}
+
+pub fn git_fetch(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!?GitPkg {
+    // A compile that runs git is never stored by the build cache (D-2000).
+    ds.log_taint()
+    let urlt = spec.git ?? diagnostics.EMPTY
+    let _ = get_lock(env, ds, sp, r)?
+    if r.lock_failed { return Ok(None) }
+    let entry = if r.has_lock { lock_get(ds, &r.lock, ds.get_text(spec.name)) } else { None }
+    let (kind, value) = project.dep_ref(*spec)
+    var keep = match entry {
+        Some(e) => lock_matches(ds, &e, spec)?,
+        None => false,
+    }
+    if keep and not is_rev(kind) {
+        var named = false
+        for n in r.update_names.as_slice() {
+            if ds.text_eq(n, spec.name) { named = true }
+        }
+        if r.update_all or named { keep = false }
+    }
+    let e = entry ?? locked_package(diagnostics.EMPTY)
+    // Byte copies of the pool texts (the pool grows while we work).
+    defer var url = List(u8).init(ds.alloc())
+    put(&mut url, ds.get_text(urlt))?
+    defer var cache = List(u8).init(ds.alloc())
+    put(&mut cache, ds.get_text(r.cache))?
+    defer var name = List(u8).init(ds.alloc())
+    put(&mut name, ds.get_text(spec.name))?
+    defer var commit = List(u8).init(ds.alloc())
+    defer var mirror = List(u8).init(ds.alloc())
+    defer var why = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    defer var hash = List(u8).init(ds.alloc())
+    var g = Git.Ok
+    var done: ?GitPkg = None
+    var stop = false
+    if keep {
+        put(&mut commit, ds.get_text(e.commit))?
+        defer var vdir_root = List(u8).init(ds.alloc())
+        put(&mut vdir_root, ds.get_text(lockdir(sp, r.manifest)))?
+        defer var hs = List(u8).init(ds.alloc())
+        put(&mut hs, ds.get_text(e.hash))?
+        defer var ename = List(u8).init(ds.alloc())
+        put(&mut ename, ds.get_text(e.name))?
+        let vstate = vendor_resolve(
+            env,
+            ds,
+            vdir_root.as_slice(),
+            ename.as_slice(),
+            url.as_slice(),
+            commit.as_slice(),
+            hs.as_slice(),
+            &mut d,
+        )?
+        if vstate is VendorState.Match {
+            if content_matches(env, ds, &d, &hs)? {
+                let dt = ds.text(&d)?
+                done = Some(GitPkg { dir: dt, url: urlt, commit: e.commit, hash: e.hash })
+            }
+        }
+        if done.is_none() and not stop {
+            d.clear()
+            src_path(&cache, &name, &commit, &mut d)?
+            let marker = read_marker(env, ds, &d)?
+            if marker_is(ds, marker, &commit, &url) {
+                let mh = match marker { Some(mk) => mk.hash, None => diagnostics.EMPTY }
+                if not ds.text_eq(mh, e.hash) {
+                    hash_mismatch(
+                        ds,
+                        r,
+                        spec,
+                        e.commit,
+                        "cached",
+                        mh,
+                        e.hash,
+                        "the lock was edited or the repository rewritten: run `charmi update ",
+                    )?
+                    stop = true
+                } else {
+                    defer var hs = List(u8).init(ds.alloc())
+                    put(&mut hs, ds.get_text(e.hash))?
+                    if content_matches(env, ds, &d, &hs)? {
+                        let dt = ds.text(&d)?
+                        done = Some(GitPkg { dir: dt, url: urlt, commit: e.commit, hash: e.hash })
+                    }
+                }
+            }
+        }
+        if not stop and done.is_none() {
+            g = mirror_with(env, ds, r, &url, &commit, &mut mirror, &mut why)?
+        }
+    } else {
+        g = mirror_for(env, ds, r, &url, &mut mirror, &mut why)?
+        if is_ok(g) {
+            defer var vs = List(u8).init(ds.alloc())
+            put(&mut vs, ds.get_text(value))?
+            g = resolve_ref(env, &mirror, kind, &vs, &mut commit, &mut why)?
+        }
+    }
+    if not stop and done.is_none() and is_ok(g) {
+        g = extract(
+            env,
+            ds,
+            cache.as_slice(),
+            mirror.as_slice(),
+            name.as_slice(),
+            url.as_slice(),
+            commit.as_slice(),
+            &mut d,
+            &mut hash,
+            &mut why,
+        )?
+        if is_ok(g) {
+            let ct = ds.text(&commit)?
+            let ht = ds.text(&hash)?
+            if keep and not ds.text_eq(ht, e.hash) {
+                hash_mismatch(
+                    ds,
+                    r,
+                    spec,
+                    ct,
+                    "fetched",
+                    ht,
+                    e.hash,
+                    "the repository was rewritten, or the lock edited: run `charmi update ",
+                )?
+            } else {
+                let dt = ds.text(&d)?
+                done = Some(GitPkg { dir: dt, url: urlt, commit: ct, hash: ht })
+            }
+        }
+    }
+    if not stop and done.is_none() {
+        match g {
+            Git.Cache => {
+                if not r.cache_failed {
+                    r.cache_failed = true
+                    let t = ds.text(&why)?
+                    fail(
+                        r,
+                        ds,
+                        "K0201",
+                        t,
+                        spec.span,
+                        "package cache unusable",
+                        &[],
+                        "choose a writable directory with `--package-cache DIR`",
+                    )?
+                } else {
+                    r.graph.ok = false
+                }
+            },
+            Git.Refused => {
+                let m = ds.mark()
+                ds.push("cannot use the git dependency `")?
+                ds.push_text(spec.name)?
+                ds.push("` from `")?
+                push_url_bytes(ds, &url)?
+                ds.push("`: ")?
+                ds.push(&why)?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "K0201",
+                    t,
+                    spec.span,
+                    "refused",
+                    &[],
+                    "a package's tree must hold only regular files with safe names; fix the repository or pin another commit",
+                )?
+            },
+            Git.Fail => {
+                let m = ds.mark()
+                ds.push("cannot fetch the git dependency `")?
+                ds.push_text(spec.name)?
+                ds.push("` from `")?
+                push_url_bytes(ds, &url)?
+                ds.push("`: ")?
+                ds.push(&why)?
+                let t = ds.since(m)
+                fail(
+                    r,
+                    ds,
+                    "K0201",
+                    t,
+                    spec.span,
+                    "fetch failed",
+                    &[],
+                    "check the URL and the ref; `--offline` uses only mirrors already in the package cache",
+                )?
+            },
+            Git.Ok => {},
+        }
+    }
+    Ok(done)
+}
+
+pub fn mirror_for(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    defer var cache = mirror.new_like()
+    put(&mut cache, ds.get_text(r.cache))?
+    var g = Git.Ok
+    if r.offline {
+        g = existing_mirror(env, &cache, url, mirror, why)?
+    } else {
+        var seen = false
+        for f in r.fetched.as_slice() {
+            if ds.get_text(f) == url { seen = true }
+        }
+        if not seen {
+            let t = ds.text(url)?
+            r.fetched.push(t)?
+            g = update_mirror(env, &cache, url, mirror, why)?
+        } else {
+            mirror.clear()
+            mirror_path(&cache, url, mirror)?
+        }
+    }
+    Ok(g)
+}
+
+pub fn mirror_with(
+    env: &Env,
+    ds: &mut Diagnostics,
+    r: &mut Resolver,
+    url: []u8,
+    commit: []u8,
+    mirror: &mut List(u8),
+    why: &mut List(u8),
+) Abort!Git {
+    mirror.clear()
+    mirror_path(ds.get_text(r.cache), url, mirror)?
+    errdefer var head = mirror.new_like()
+    join(&mut head, &mirror, "HEAD")?
+    let have = is_file(env, ds, &head)
+    head.deinit()
+    if have and has_commit(env, &mirror, commit)? { return Ok(Git.Ok) }
+    let g = mirror_for(env, ds, r, url, mirror, why)?
+    if not is_ok(g) { return Ok(g) }
+    if not has_commit(env, &mirror, commit)? {
+        put(why, "the locked commit ")?
+        put(why, sub(commit, 0, 12))?
+        put(why, " is no longer in the repository (run `charmi update NAME` to lock a new one)")?
+        return Ok(Git.Fail)
+    }
+    Ok(Git.Ok)
+}

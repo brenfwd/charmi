@@ -1,0 +1,1001 @@
+import build.deps
+import build.features
+import build.inputs
+import build.project.DepSpec
+import build.project.Manifest
+import build.project.SOURCE_EXT
+import build.project.is_identifier
+import build.project.is_keyword
+import build.project.manifest_read.byte
+import build.project.put
+import build.project.root_search.normpath
+import build.project.tables.NONE_ID
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Pool
+// search: packages, source roots, the search path and module lookup over it.
+import diagnostics.Text
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import std.str
+
+/// What a package of the build is (`PackageInfo.kind`).
+pub const PackageKind = enum { Root, Dep, Std }
+
+/// One direct dependency mount visible from an importing package:
+/// `pkg` mounted under local manifest key `prefix` (dev-only when `dev` is true).
+pub const DepMount = struct {
+    pub pkg: u32,
+    pub prefix: Text,
+    pub dev: bool,
+}
+
+/// A package of the build (D-424): `deps` / `dev_deps` are indices of
+/// `SearchPath.packages`; `manifest` one of `SearchPath.manifests`; `spec`
+/// the entry that first required it.  The `charmi.lock` fields (`source`,
+/// `url`, `commit`, `hash`, `subdir`, `checkout`) are 8x's (deps.py).
+pub const PackageInfo = linear struct {
+    pub mut name: Text,
+    /// Reverse-DNS package identity (derived from git repository URL, or `[package] id` for non-git).
+    pub mut id: Text,
+    /// Optional `[package] id` declared in this package's `charmi.toml`.
+    pub mut declared_id: Text,
+    /// Additional local dependency keys (`web`, ...) that resolve to this package in this build.
+    pub mut aliases: List(Text),
+    pub mut dir: Text,
+    pub mut real: Text,
+    pub mut manifest: ?u32,
+    pub kind: PackageKind,
+    pub mut version: Text,
+    pub mut deps: List(u32),
+    pub mut dev_deps: List(u32),
+    pub mut dep_mounts: List(DepMount),
+    pub dev_only: bool,
+    pub spec: ?DepSpec,
+    pub mut chain: List(Text),
+    pub source: Text,
+    pub url: Text,
+    pub commit: Text,
+    pub hash: Text,
+    pub subdir: Text,
+    pub checkout: Text,
+    pub mut roots: List(Text),
+    /// The features this compile turns on (`features.resolve`, D-2044),
+    /// sorted and `,`-joined; EMPTY: none.
+    pub mut features_on: Text,
+    /// The features its manifest declares, `,`-joined (for diagnostics).
+    pub mut features_declared: Text,
+    /// An optional dependency no feature turns on in this compile (D-2047):
+    /// its code may be named only under an untaken `comptime if`.
+    pub mut off: bool,
+    /// The feature of the requirer that turns it on; EMPTY: none does.
+    pub mut off_feature: Text,
+    /// The `[options]` values this compile reads (`options.resolve`, D-2151):
+    /// `name=K:value` lines, `K` one of `b`, `i`, `s`; EMPTY: none declared.
+    pub mut options_on: Text,
+
+    pub fn init(
+        alloc: Allocator,
+        name: Text,
+        dir: Text,
+        real: Text,
+        manifest: ?u32,
+        kind: PackageKind,
+    ) PackageInfo {
+        PackageInfo {
+            name: name,
+            id: diagnostics.EMPTY,
+            declared_id: diagnostics.EMPTY,
+            aliases: List(Text).init(alloc),
+            dir: dir,
+            real: real,
+            manifest: manifest,
+            kind: kind,
+            version: diagnostics.EMPTY,
+            deps: List(u32).init(alloc),
+            dev_deps: List(u32).init(alloc),
+            dep_mounts: List(DepMount).init(alloc),
+            dev_only: false,
+            spec: None,
+            chain: List(Text).init(alloc),
+            source: diagnostics.EMPTY,
+            url: diagnostics.EMPTY,
+            commit: diagnostics.EMPTY,
+            hash: diagnostics.EMPTY,
+            subdir: diagnostics.EMPTY,
+            checkout: diagnostics.EMPTY,
+            roots: List(Text).init(alloc),
+            features_on: diagnostics.EMPTY,
+            features_declared: diagnostics.EMPTY,
+            off: false,
+            off_feature: diagnostics.EMPTY,
+            options_on: diagnostics.EMPTY,
+        }
+    }
+
+    /// `deps`, to change (8x's deps.py).
+
+    /// `dev_deps`, to change.
+
+    /// `roots`, to change.
+
+    /// `chain`, to change.
+
+    /// Sets `dev_only`.
+    pub fn set_dev_only(self: &mut Self, b: bool) void { self.dev_only = b }
+
+    /// Sets what deps.py's `make_package` fills in: the version, the entry
+    /// that required it and the lock fields.
+    pub fn set_dep_fields(
+        self: &mut Self,
+        version: Text,
+        spec: DepSpec,
+        source: Text,
+        url: Text,
+        commit: Text,
+        hash: Text,
+        subdir: Text,
+        checkout: Text,
+    ) void {
+        self.version = version
+        self.spec = Some(spec)
+        self.source = source
+        self.url = url
+        self.commit = commit
+        self.hash = hash
+        self.subdir = subdir
+        self.checkout = checkout
+    }
+
+    pub fn deinit(self: Self) void {
+        let PackageInfo {
+            name: _,
+            id: _,
+            declared_id: _,
+            aliases,
+            dir: _,
+            real: _,
+            manifest: _,
+            kind: _,
+            version: _,
+            deps,
+            dev_deps,
+            dep_mounts,
+            dev_only: _,
+            spec: _,
+            chain,
+            source: _,
+            url: _,
+            commit: _,
+            hash: _,
+            subdir: _,
+            checkout: _,
+            roots,
+            features_on: _,
+            features_declared: _,
+            off: _,
+            off_feature: _,
+            options_on: _,
+        } = self
+        aliases.deinit()
+        deps.deinit()
+        dev_deps.deinit()
+        dep_mounts.deinit()
+        chain.deinit()
+        roots.deinit()
+    }
+}
+
+/// `util` / `http 1.2.0`, for messages.
+pub fn package_label(pool: &Pool, p: &PackageInfo, out: &mut List(u8)) Abort!void {
+    put(out, pool.get(p.name))?
+    if p.version.len > 0 {
+        put(out, " ")?
+        put(out, pool.get(p.version))?
+    }
+    Ok()
+}
+
+/// What a source root is (`SourceRoot.kind`).
+pub const RootKind = enum { Package, File, Path, Cli, Dep, Std, Tests }
+
+/// `kind`'s name as charmi0 spells it (`"package"`, ...).
+pub fn root_kind_name(kind: RootKind) []u8 {
+    match kind {
+        RootKind.Package => "package",
+        RootKind.File => "file",
+        RootKind.Path => "path",
+        RootKind.Cli => "cli",
+        RootKind.Dep => "dep",
+        RootKind.Std => "std",
+        RootKind.Tests => "tests",
+    }
+}
+
+pub fn is_kind(a: RootKind, b: RootKind) bool { root_kind_name(a).ptr == root_kind_name(b).ptr }
+
+/// One directory of the search path: `dir` as printed, `real` its real
+/// path, `prefix` the one segment its modules start with (empty: none),
+/// `package` an index of `SearchPath.packages` (None: built by hand).
+pub const SourceRoot = struct {
+    pub dir: Text,
+    pub real: Text,
+    pub prefix: Text,
+    pub kind: RootKind,
+    pub pkg: ?u32,
+}
+
+/// The source roots imports search, in order (spec 7.6).  `manifest` is
+/// the package's `charmi.toml` (an index of `manifests`); `root_pkg` /
+/// `std_pkg` indices of `packages`, whose dependencies follow them in
+/// graph order (`deps` is the list charmi0 calls `packages`).
+/// charmi0's `views` memo is not kept: a view is a short walk over the
+/// roots, recomputed (D-666).
+pub const SearchPath = linear struct {
+    pub mut manifest: ?u32,
+    pub stdlib: Text,
+    pub mut roots: List(SourceRoot),
+    pub root_pkg: u32,
+    pub std_pkg: u32,
+    pub mut packages: List(PackageInfo),
+    pub mut deps: List(u32),
+    pub mut failed_packages: List(Text),
+    pub mut manifests: List(Manifest),
+
+    pub fn deinit(self: Self) void {
+        let SearchPath {
+            manifest: _,
+            stdlib: _,
+            roots,
+            root_pkg: _,
+            std_pkg: _,
+            packages,
+            deps,
+            failed_packages,
+            manifests,
+        } = self
+        roots.deinit()
+        packages.drain_each(drop_package).free_empty()
+        deps.deinit()
+        failed_packages.deinit()
+        manifests.drain_each(drop_manifest).free_empty()
+    }
+
+    /// The package `i` (its record).
+    pub fn pkg_info(self: &Self, i: u32) ?&PackageInfo { self.packages.get(i as usize) }
+
+    /// The package `i`, to change (8x's deps.py: the resolver fills it).
+    pub fn pkg_mut(self: &mut Self, i: u32) ?&mut PackageInfo { self.packages.get_mut(i as usize) }
+
+    /// The dependency packages in graph order, to change (deps.Graph.install).
+
+    /// The names whose dependency entries failed, to change.
+
+    /// The source roots, to change (deps.Graph.install appends the
+    /// dependencies' roots).
+
+    /// The package's manifest, if any.
+    pub fn the_manifest(self: &Self) ?&Manifest {
+        let i = self.manifest ?? return None
+        self.manifests.get(i as usize)
+    }
+
+    /// The package's own roots (kind `package` or `file`), as indices of
+    /// `roots`.
+    pub fn own_roots(self: &Self, out: &mut List(u32)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            if is_kind(r.kind, RootKind.Package) or is_kind(r.kind, RootKind.File) {
+                out.push(i)?
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// The roots a module of package `pkg` imports from, each with the
+    /// prefix an import spells for it (D-424); None and std see the root
+    /// package's view.
+    pub fn view_for(self: &Self, pkg: ?u32, tests: bool, out: &mut List(ViewEntry)) Abort!void {
+        var p = pkg ?? self.root_pkg
+        var t = tests
+        match self.pkg_info(p) {
+            Some(info) => match info.kind {
+                PackageKind.Std => {
+                    p = self.root_pkg
+                    t = false
+                },
+                _ => {},
+            },
+            None => {
+                p = self.root_pkg
+                t = false
+            },
+        }
+        let info = self.pkg_info(p)?
+        let is_root = match info.kind {
+            PackageKind.Root => true,
+            _ => false,
+        }
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            let own = match r.pkg {
+                Some(q) => q == p,
+                None => false,
+            }
+            if is_kind(r.kind, RootKind.Std) or r.pkg.is_none() or own {
+                let prefix = if own and not is_kind(r.kind, RootKind.Std) {
+                    diagnostics.EMPTY
+                } else {
+                    r.prefix
+                }
+                out.push(ViewEntry { root: i, prefix: prefix })?
+            } else {
+                let q = r.pkg ?? 0
+                var visible = false
+                if info.dep_mounts.len() > 0 {
+                    for dm in info.dep_mounts.as_slice() {
+                        if dm.pkg == q and (not dm.dev or (is_root and t)) {
+                            out.push(ViewEntry { root: i, prefix: dm.prefix })?
+                            visible = true
+                        }
+                    }
+                } else {
+                    visible = mem.index_of(info.deps.as_slice(), q).is_some()
+                    if not visible and is_root and t {
+                        visible = mem.index_of(info.dev_deps.as_slice(), q).is_some()
+                    }
+                    if visible { out.push(ViewEntry { root: i, prefix: r.prefix })? }
+                }
+                if visible {
+                    if self.pkg_info(q) is Some(qi) and qi.id.len != 0 {
+                        out.push(ViewEntry { root: i, prefix: qi.id })?
+                    }
+                }
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// Every root under its global prefix (plus any aliases and reverse-DNS id).
+    pub fn global_view(self: &Self, out: &mut List(ViewEntry)) Abort!void {
+        var i: u32 = 0
+        for r in self.roots.as_slice() {
+            out.push(ViewEntry { root: i, prefix: r.prefix })?
+            if r.pkg is Some(q) and self.pkg_info(q) is Some(qi) {
+                for al in qi.aliases.as_slice() {
+                    out.push(ViewEntry { root: i, prefix: al })?
+                }
+                if qi.id.len != 0 {
+                    out.push(ViewEntry { root: i, prefix: qi.id })?
+                }
+            }
+            i +%= 1
+        }
+        Ok()
+    }
+
+    /// The roots, for messages: `` `src`, `vendor` and `std` `` (`view`:
+    /// those of a view; None: all).
+    pub fn describe(
+        self: &Self,
+        pool: &Pool,
+        view: ?&List(ViewEntry),
+        out: &mut List(u8),
+    ) Abort!void {
+        var idx = List(u32).init(pool.alloc)
+        let r = describe_into(self, pool, view, out, &mut idx)
+        idx.deinit()
+        r
+    }
+}
+
+pub fn describe_into(
+    sp: &SearchPath,
+    pool: &Pool,
+    view: ?&List(ViewEntry),
+    out: &mut List(u8),
+    idx: &mut List(u32),
+) Abort!void {
+    match view {
+        Some(v) => {
+            for e in v.as_slice() {
+                if mem.index_of(idx.as_slice(), e.root).is_none() { idx.push(e.root)? }
+            }
+        },
+        None => {
+            var i: u32 = 0
+            for _ in sp.roots.as_slice() {
+                idx.push(i)?
+                i +%= 1
+            }
+        },
+    }
+    let n = idx.len()
+    if n == 0 { return put(out, "(no source roots)") }
+    var k: usize = 0
+    for ri in idx.as_slice() {
+        if k > 0 { put(out, if k +% 1 == n { " and " } else { ", " })? }
+        if sp.roots.get(ri as usize) is Some(r) {
+            describe_root(sp, pool, r, out)?
+        }
+        k +%= 1
+    }
+    Ok()
+}
+
+/// An entry of a package view: a root (index of `SearchPath.roots`) and
+/// the prefix an import spells for it.
+pub const ViewEntry = struct {
+    pub root: u32,
+    pub prefix: Text,
+}
+
+pub fn drop_package(p: PackageInfo) void { p.deinit() }
+
+pub fn drop_manifest(m: Manifest) void { m.deinit() }
+
+/// `` `dir` ``, with the standard library or a dependency named.
+pub fn describe_root(sp: &SearchPath, pool: &Pool, r: &SourceRoot, out: &mut List(u8)) Abort!void {
+    put(out, "`")?
+    put(out, pool.get(r.dir))?
+    if is_kind(r.kind, RootKind.Std) { return put(out, "` (standard library, `std.*`)") }
+    if is_kind(r.kind, RootKind.Dep) and r.pkg is Some(p) and sp.pkg_info(p) is Some(info) {
+        put(out, "` (package `")?
+        put(out, pool.get(info.name))?
+        return put(out, "`)")
+    }
+    put(out, "`")
+}
+
+/// The segments of `segs` after `prefix` (a run start), or None if `segs`
+/// does not start with it.  `segs` are texts of the pool.
+pub fn rest_in(pool: &Pool, segs: []Text, prefix: Text) ?usize {
+    if prefix.len == 0 { return Some(0) }
+    var si: usize = 0
+    for part in str.split(pool.get(prefix), b'.') {
+        let s = segs.get(si) ?? return None
+        if pool.get(*s) != part { return None }
+        si +%= 1
+    }
+    Some(si)
+}
+
+/// A new search path over `stdlib` with the root and std packages and no
+/// roots (`SearchPath.__init__`).
+pub fn new_search_path(
+    alloc: Allocator,
+    pool: &mut Pool,
+    stdlib: Text,
+    std_real: Text,
+) Abort!SearchPath {
+    var sp = SearchPath {
+        manifest: None,
+        stdlib: stdlib,
+        roots: List(SourceRoot).init(alloc),
+        root_pkg: 0,
+        std_pkg: 1,
+        packages: List(PackageInfo).init(alloc),
+        deps: List(u32).init(alloc),
+        failed_packages: List(Text).init(alloc),
+        manifests: List(Manifest).init(alloc),
+    }
+    let std_name = match pool.text("std") {
+        Ok(t) => t,
+        Err(e) => {
+            sp.deinit()
+            return Err(e)
+        },
+    }
+    if push_package(
+        &mut sp,
+        PackageInfo.init(
+            alloc,
+            diagnostics.EMPTY,
+            diagnostics.EMPTY,
+            diagnostics.EMPTY,
+            None,
+            PackageKind.Root,
+        ),
+    ) is Err(e) {
+        sp.deinit()
+        return Err(e)
+    }
+    match push_package(
+        &mut sp,
+        PackageInfo.init(alloc, std_name, stdlib, std_real, None, PackageKind.Std),
+    ) {
+        Ok(_) => Ok(sp),
+        Err(e) => {
+            sp.deinit()
+            Err(e)
+        },
+    }
+}
+
+/// Appends package `p`; its index.
+pub fn push_package(sp: &mut SearchPath, p: PackageInfo) Abort!u32 {
+    let i = sp.packages.len().truncate(u32)
+    match sp.packages.try_push(p) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Appends manifest `m`; its index.
+pub fn push_manifest(sp: &mut SearchPath, m: Manifest) Abort!u32 {
+    let i = sp.manifests.len().truncate(u32)
+    match sp.manifests.try_push(m) {
+        Ok(_) => Ok(i),
+        Err((_, back)) => {
+            back.deinit()
+            Err(Abort.Internal)
+        },
+    }
+}
+
+/// Removes the input file's directory (`charmc test` of std).
+pub fn drop_file_root(sp: &mut SearchPath) void {
+    var i: usize = 0
+    while i < sp.roots.len() {
+        let file = match sp.roots.get(i) {
+            Some(r) => is_kind(r.kind, RootKind.File),
+            None => false,
+        }
+        if file {
+            let _ = sp.roots.remove(i)
+        } else {
+            i +%= 1
+        }
+    }
+}
+
+/// Whether module file `<root_dir>/a/b.charmi` (`rest` = [a, b]) is spelled
+/// with exactly this case (D-514).
+pub fn exact_module_path(env: &Env, ds: &mut Diagnostics, root_dir: []u8, rest: []Text) Abort!bool {
+    let n = rest.len
+    if n == 0 { return inputs.exact_case(env, ds, root_dir, rest) }
+    defer var parts = List(Text).init(ds.alloc())
+    parts.extend_from_slice(rest.slice(0, n -% 1) ?? rest)?
+    let last = *rest.get(n -% 1)?
+    let mk = ds.mark()
+    ds.push_text(last)?
+    ds.push(SOURCE_EXT)?
+    parts.push(ds.since(mk))?
+    inputs.exact_case(env, ds, root_dir, &parts)
+}
+
+// `os.path.join(dir, *rest)` (+ `.charmi` when `ext`) into `out` (cleared).
+pub fn rest_path(pool: &Pool, dir: []u8, rest: []Text, ext: bool, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, dir)?
+    for t in rest {
+        if not inputs.path_join(out, pool.get(t)) { return Err(Abort.Internal) }
+    }
+    if ext { put(out, SOURCE_EXT)? }
+    Ok()
+}
+
+/// A module file found on the search path: the root (an index of
+/// `SearchPath.roots`), the file, and where in the imported segments the
+/// part below the root starts (the global segments are the root's prefix
+/// and `segs[rest..]`).
+pub const ModuleEntry = struct {
+    pub root: u32,
+    pub path: Text,
+    pub rest: usize,
+}
+
+// `view`, or the global view when None, into `out`.
+pub fn view_or_global(
+    sp: &SearchPath,
+    view: ?&List(ViewEntry),
+    out: &mut List(ViewEntry),
+) Abort!void {
+    match view {
+        Some(v) => Ok(out.extend_from_slice(&v)?),
+        None => sp.global_view(out),
+    }
+}
+
+/// Every root where module `segs` (as imported from `view`; None: the
+/// global paths) exists, in search order: `<root>/a/b.charmi` for `a.b`.
+pub fn module_entries(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        if rest.len == 0 { continue }
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, true, &mut b)?
+        if inputs.isfile(env, ds, &b) and exact_module_path(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(ModuleEntry { root: e.root, path: t, rest: k })?
+        }
+    }
+    Ok()
+}
+
+/// Every (root, file) where module `segs` exists, in search order (the
+/// entries of `module_entries`; a caller ignores `rest`).
+pub fn module_files(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    module_entries(env, ds, sp, segs, view, out)
+}
+
+/// Paths `<root>/a/b.charmi` that exist but are not regular files (a
+/// directory named `b.charmi`), for N0201's message.
+pub fn odd_module_paths(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(Text),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        if rest.len == 0 { continue }
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, true, &mut b)?
+        let p = b.as_slice()
+        if inputs.exists(env, ds, p) and
+            not inputs.isfile(env, ds, p) and
+            exact_module_path(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(t)?
+        }
+    }
+    Ok()
+}
+
+/// Every (root, directory) of package `segs`, in search order (`std`
+/// alone is the standard library root itself).
+pub fn package_dirs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    view: ?&List(ViewEntry),
+    out: &mut List(ModuleEntry),
+) Abort!void {
+    defer var vw = List(ViewEntry).init(ds.alloc())
+    view_or_global(sp, view, &mut vw)?
+    defer var b = List(u8).init(ds.alloc())
+    defer var d = List(u8).init(ds.alloc())
+    for e in vw.as_slice() {
+        let root = sp.roots.get(e.root as usize) ?? continue
+        let k = rest_in(&ds.pool, segs, e.prefix) ?? continue
+        let rest = segs.slice(k, segs.len) ?? continue
+        d.clear()
+        put(&mut d, ds.get_text(root.dir))?
+        rest_path(&ds.pool, &d, rest, false, &mut b)?
+        if inputs.isdir(env, ds, &b) and inputs.exact_case(env, ds, &d, rest)? {
+            let t = ds.text(&b)?
+            out.push(ModuleEntry { root: e.root, path: t, rest: k })?
+        }
+    }
+    Ok()
+}
+
+/// The `-Wl,` flags a dependency's `[build] link_args` may pass (T19, D-3001):
+/// how its libraries are searched and bound, never what the linker writes or
+/// how the output is protected.
+pub const DEP_LINKER_FLAGS: [_][]u8 = [
+    "--as-needed",
+    "--no-as-needed",
+    "--start-group",
+    "--end-group",
+    "--push-state",
+    "--pop-state",
+    "-Bstatic",
+    "-Bdynamic",
+    "-z,now",
+    "-z,relro",
+    "-z,noexecstack",
+]
+
+/// Whether a dependency's `[build] link_args` entry `a` is allowed (D-3001):
+/// `-lNAME`, `-LDIR`, `-Wl,-rpath,DIR` and the `-Wl,` flags of
+/// `DEP_LINKER_FLAGS`.  Everything else (`-Wl,-Map=FILE` writes a file outside
+/// the project, `-Wl,-z,execstack` makes the stack executable, `-o`,
+/// `-Wl,--wrap`, `@FILE`, `-T`, ...) belongs to the root package's own
+/// `link_args` or `--link-arg`.
+pub fn dependency_link_arg_allowed(a: []u8) bool {
+    if a.len > 2 and (mem.starts_with(a, "-l") or mem.starts_with(a, "-L")) { return true }
+    if not mem.starts_with(a, "-Wl,") { return false }
+    let flag = a.slice(4, a.len) ?? return false
+    if mem.starts_with(flag, "-rpath,") and flag.len > 7 {
+        // one `,` only: `-Wl,-rpath,/x,-Map=F` would smuggle a second option
+        var commas: u32 = 0
+        for b in flag { if b == b',' { commas +%= 1 } }
+        return commas == 1
+    }
+    for ok in &DEP_LINKER_FLAGS {
+        if mem.eql(flag, ok) { return true }
+    }
+    false
+}
+
+/// The `[build] link_args` of the dependencies in graph order (a
+/// self-contained `-L` / `-l` / `-Wl,` flag once; D-337, D-424).
+pub fn dependency_link_args(ds: &Diagnostics, sp: &SearchPath, out: &mut List(Text)) Abort!void {
+    for pi in sp.deps.as_slice() {
+        let pkg = sp.pkg_info(pi) ?? continue
+        let mi = pkg.manifest ?? continue
+        let m = sp.manifests.get(mi as usize) ?? continue
+        for a in m.link_args.as_slice() {
+            let s = ds.get_text(a)
+            let flag = mem.starts_with(s, "-L") or
+                mem.starts_with(s, "-l") or
+                mem.starts_with(s, "-Wl,")
+            if flag {
+                var seen = false
+                for o in out.as_slice() {
+                    if ds.text_eq(o, a) { seen = true }
+                }
+                if seen { continue }
+            }
+            out.push(a)?
+        }
+    }
+    Ok()
+}
+
+/// The dependency whose directory holds the file `path` (as printed; the
+/// innermost one), or None.
+pub fn package_of_file(ds: &Diagnostics, sp: &SearchPath, path: []u8) Abort!?u32 {
+    defer var norm = List(u8).init(ds.alloc())
+    normpath(path, &mut norm)?
+    defer var d = List(u8).init(ds.alloc())
+    var best: ?u32 = None
+    var best_len: usize = 0
+    for pi in sp.deps.as_slice() {
+        let p = sp.pkg_info(pi) ?? continue
+        let dir = ds.get_text(p.dir)
+        normpath(if dir.len > 0 { dir } else { "." }, &mut d)?
+        put(&mut d, "/")?
+        if mem.starts_with(norm.as_slice(), d.as_slice()) {
+            let dl = d.len() -% 1
+            if best.is_none() or best_len < dl {
+                best = Some(pi)
+                best_len = dl
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// The package of the build named `segs[0]` that the view of `pkg` does
+/// not see (a transitive dependency, or a dev-dependency outside
+/// `tests/`), for N0201's help; None if there is none.
+pub fn hidden_package(
+    ds: &Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    pkg: ?u32,
+    tests: bool,
+) Abort!?u32 {
+    let first = *(segs.get(0) ?? return Ok(None))
+    defer var view = List(ViewEntry).init(ds.alloc())
+    sp.view_for(pkg, tests, &mut view)?
+    var out: ?u32 = None
+    for pi in sp.deps.as_slice() {
+        let p = sp.pkg_info(pi) ?? continue
+        let id_match = p.id.len != 0 and rest_in(&ds.pool, segs, p.id).is_some()
+        if not ds.text_eq(p.name, first) and not id_match { continue }
+        var seen = false
+        for e in view.as_slice() {
+            if sp.roots.get(e.root as usize) is Some(r) and (r.pkg ?? NONE_ID) == pi { seen = true }
+        }
+        if not seen { out = Some(pi) }
+        break
+    }
+    Ok(out)
+}
+
+// The `/`-separated parts of `rel` all identifiers.
+pub fn all_identifiers(rel: []u8) bool {
+    var start: usize = 0
+    var j: usize = 0
+    for c in rel {
+        if c == b'/' {
+            if not is_identifier(rel.slice(start, j) ?? "") { return false }
+            start = j +% 1
+        }
+        j +%= 1
+    }
+    is_identifier(rel.slice(start, rel.len) ?? "")
+}
+
+// The root's prefix (if any, split on `.`) and the `/`-separated parts of `rel`, as texts.
+pub fn push_parts(ds: &mut Diagnostics, prefix: Text, rel: []u8, out: &mut List(Text)) Abort!void {
+    out.clear()
+    if prefix.len > 0 {
+        defer var pb = List(u8).init(ds.alloc())
+        put(&mut pb, ds.get_text(prefix))?
+        for seg in str.split(&pb, b'.') {
+            if seg.len > 0 { out.push(ds.text(seg)?)? }
+        }
+    }
+    if rel.len == 0 { return Ok() }
+    for part in str.split(rel, b'/') { out.push(ds.text(part)?)? }
+    Ok()
+}
+
+// `real` is `base` or below it: the part below ("" for `base`), else None.
+pub fn below(real: []u8, base: []u8, or_equal: bool) ?[]u8 {
+    if or_equal and real == base { return Some("") }
+    if real.len > base.len and mem.starts_with(real, base) and byte(real, base.len) == '/' {
+        return real.slice(base.len +% 1, real.len)
+    }
+    None
+}
+
+/// The first root containing the file `path` and its module path there
+/// (`src/net/http/client.charmi` -> `net.http.client`) in `out`, or None
+/// if it is under no root (or not named like a module).
+pub fn locate(ds: &mut Diagnostics, sp: &SearchPath, path: []u8, out: &mut List(Text)) Abort!?u32 {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if path.len == 0 { "." } else { path }, &mut real) {
+        put(&mut real, path)?
+    }
+    defer var base = List(u8).init(ds.alloc())
+    var res: ?u32 = None
+    // A file of the standard library is its `std.*` module even when another
+    // root contains it too (a source root at `std/str` when a std file is
+    // given by path): the std root is tried first (D-1961).
+    var pass: u32 = 0
+    while pass < 2 and res.is_none() and mem.ends_with(real.as_slice(), SOURCE_EXT) {
+        let std_pass = pass == 0
+        pass +%= 1
+        var i: u32 = 0
+        for root in sp.roots.as_slice() {
+            let ri = i
+            i +%= 1
+            let is_std = root.kind is RootKind.Std
+            if is_std != std_pass { continue }
+            base.clear()
+            put(&mut base, ds.get_text(root.real))?
+            let rs = real.as_slice()
+            let rel0 = below(rs, &base, false) ?? continue
+            let rel = rel0.slice(0, rel0.len -% SOURCE_EXT.len) ?? continue
+            if not all_identifiers(rel) { continue }
+            push_parts(ds, root.prefix, rel, out)?
+            res = Some(ri)
+            break
+        }
+    }
+    Ok(res)
+}
+
+/// The first root containing (or equal to) the directory `d` and the
+/// package it is there (`src/net` -> `net`) in `out`, or None (D-109).
+pub fn locate_dir(ds: &mut Diagnostics, sp: &SearchPath, d: []u8, out: &mut List(Text)) Abort!?u32 {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if d.len == 0 { "." } else { d }, &mut real) { put(&mut real, d)? }
+    defer var base = List(u8).init(ds.alloc())
+    var res: ?u32 = None
+    var i: u32 = 0
+    for root in sp.roots.as_slice() {
+        let ri = i
+        i +%= 1
+        base.clear()
+        put(&mut base, ds.get_text(root.real))?
+        let rel = below(&real, &base, true) ?? continue
+        if rel.len > 0 and not all_identifiers(rel) { continue }
+        push_parts(ds, root.prefix, rel, out)?
+        res = Some(ri)
+        break
+    }
+    Ok(res)
+}
+
+/// Why the file `path` under a root has no module path, for messages
+/// (`` `match` is a keyword``); None if it is under no root.
+pub fn no_module_path_reason(ds: &mut Diagnostics, sp: &SearchPath, path: []u8) Abort!?Text {
+    defer var real = List(u8).init(ds.alloc())
+    if not inputs.realpath(ds, if path.len == 0 { "." } else { path }, &mut real) {
+        put(&mut real, path)?
+    }
+    defer var base = List(u8).init(ds.alloc())
+    defer var part = List(u8).init(ds.alloc())
+    var res: ?Text = None
+    for root in sp.roots.as_slice() {
+        base.clear()
+        put(&mut base, ds.get_text(root.real))?
+        let rel0 = below(&real, &base, false) ?? continue
+        let rel = if mem.ends_with(rel0, SOURCE_EXT) {
+            rel0.slice(0, rel0.len -% SOURCE_EXT.len) ?? rel0
+        } else {
+            rel0
+        }
+        for p in str.split(rel, b'/') {
+            let kw = is_keyword(p)
+            if kw or not is_identifier(p) {
+                part.clear()
+                put(&mut part, p)?
+                let m = ds.mark()
+                ds.push("its path under the source root `")?
+                ds.push_text(root.dir)?
+                ds.push(if kw { "` has the keyword `" } else { "` has `" })?
+                ds.push(&part)?
+                ds.push(if kw { "`" } else { "`, which is not an identifier" })?
+                res = Some(ds.since(m))
+                break
+            }
+        }
+        if res.is_some() { break }
+    }
+    Ok(res)
+}
+
+/// Every `*.charmi` file below the directory `d`, sorted by path
+/// (directories in name order, files before subdirectories; D-216).
+@recursive(max_depth = 4096)
+pub fn module_files_under(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    out: &mut List(Text),
+) Abort!void {
+    defer var names = List(Text).init(ds.alloc())
+    if not inputs.listdir(env, ds, d, &mut names)? {
+        return Ok()
+    }
+    diagnostics.sort_texts(ds, &mut names)
+    defer var subdirs = List(Text).init(ds.alloc())
+    errdefer var full = List(u8).init(ds.alloc())
+    for n in names.as_slice() {
+        full.clear()
+        put(&mut full, d)?
+        if not inputs.path_join(&mut full, ds.get_text(n)) { return Err(Abort.Internal) }
+        let is_dir = inputs.isdir(env, ds, &full)
+        let name = ds.get_text(n)
+        if is_dir {
+            if not mem.starts_with(name, ".") { subdirs.push(ds.text(full.as_slice())?)? }
+        } else if mem.ends_with(name, SOURCE_EXT) and inputs.isfile(env, ds, &full) {
+            out.push(ds.text(&full)?)?
+        }
+    }
+    full.deinit()
+    names.deinit()
+    defer var sd = List(u8).init(ds.alloc())
+    for t in subdirs.as_slice() {
+        sd.clear()
+        put(&mut sd, ds.get_text(t))?
+        module_files_under(env, ds, &sd, out)?
+    }
+    Ok()
+}

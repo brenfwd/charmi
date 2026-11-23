@@ -1,0 +1,1148 @@
+import diagnostics
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.ExprId
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.Op
+import frontend.ast.Sym
+import frontend.lexer.token_list.Token
+import frontend.parser.CAST_BP
+import frontend.parser.COMPARE_BP
+import frontend.parser.Head
+import frontend.parser.PErr
+// expr: expressions: binary operators, `is`, distinct, unary, keyword expressions, parentheses.
+import frontend.parser.Parser
+import frontend.parser.RANGE_BP
+import frontend.parser.TokKind
+import frontend.parser.ab
+import frontend.parser.accept
+import frontend.parser.advance
+import frontend.parser.at
+import frontend.parser.at_newline
+import frontend.parser.attrs.parse_attributes
+import frontend.parser.attrs.parse_builtin_args
+import frontend.parser.binary_bp
+import frontend.parser.can_start_expr
+import frontend.parser.closure.closure_body_follows
+import frontend.parser.closure.parse_closure
+import frontend.parser.closure.parse_fn_type
+import frontend.parser.control.parse_block
+import frontend.parser.control.parse_comptime
+import frontend.parser.control.parse_for
+import frontend.parser.control.parse_head_and_block
+import frontend.parser.control.parse_if
+import frontend.parser.control.parse_match
+import frontend.parser.cur
+import frontend.parser.diag.clear
+import frontend.parser.diag.describe
+import frontend.parser.diag.emit
+import frontend.parser.diag.enter
+import frontend.parser.diag.expect
+import frontend.parser.diag.expect_close
+import frontend.parser.diag.expect_ident
+import frontend.parser.diag.fail_expected
+import frontend.parser.diag.fail_help
+import frontend.parser.diag.hlp
+import frontend.parser.diag.lab
+import frontend.parser.diag.m
+import frontend.parser.diag.mnum
+import frontend.parser.diag.msrc
+import frontend.parser.diag.mt
+import frontend.parser.diag.report_help
+import frontend.parser.ident_is
+import frontend.parser.is_eof
+import frontend.parser.is_ident
+import frontend.parser.is_kind
+import frontend.parser.is_type_decl_start
+import frontend.parser.members.parse_interface_type
+import frontend.parser.members.parse_type_decl_expr
+import frontend.parser.mk_span
+import frontend.parser.newline_breaking
+import frontend.parser.pattern.parse_pattern
+import frontend.parser.peek
+import frontend.parser.postfix.at_in_on_value
+import frontend.parser.postfix.at_unit_in
+import frontend.parser.postfix.in_on_value
+import frontend.parser.postfix.parse_bracket_prefix
+import frontend.parser.postfix.parse_call_args
+import frontend.parser.postfix.parse_postfix
+import frontend.parser.postfix.parse_primary
+import frontend.parser.postfix.parse_unit_type
+import frontend.parser.postfix.parse_value_opt
+import frontend.parser.pub_destructure_len
+import frontend.parser.quotes.parse_quote
+import frontend.parser.raw.begin
+import frontend.parser.raw.finish
+import frontend.parser.raw.intern
+import frontend.parser.raw.intern_tok
+import frontend.parser.raw.kind_of
+import frontend.parser.raw.name_node
+import frontend.parser.raw.node
+import frontend.parser.raw.node_from
+import frontend.parser.raw.push
+import frontend.parser.raw.span_of
+import frontend.parser.span_from
+import frontend.parser.start_offset
+import frontend.parser.text
+import frontend.parser.tok_at
+import frontend.parser.tok_bytes
+import frontend.parser.tok_is
+import std.collections.List
+import support.ids
+
+/// I0102 if one more level would pass the limit, at the current token (a
+/// fold, postfix operator or bracket prefix about to start one, D-642).
+pub fn level_check(p: &mut Parser) PErr!void {
+    if p.depth >= p.max_nesting {
+        enter(p)?
+        p.depth -%= 1
+    }
+    Ok()
+}
+
+pub fn binary_kind(p: &Parser, op: Op, lhs: ExprId, rhs: ExprId, op_span: Span) Kind {
+    _ = p
+    Kind.Binary(ast.Binary { op: op, lhs: lhs, rhs: rhs, op_span: Some(op_span), hygiene: 0 })
+}
+
+/// Pratt loop.  `no_struct` forbids `T { ... }` struct literals outside
+/// parentheses (if/while/match/for heads, return types).
+@recursive(max_depth = 272)
+pub fn parse_expr(p: &mut Parser, min_bp: u8, no_struct: bool) PErr!ExprId {
+    enter(p)?
+    let depth = p.depth
+    var lhs = parse_unary(p, no_struct)?
+    var nonassoc_level: u8 = 255
+    // One error per chain: `a < b < c < d` is one mistake (D-042).
+    var chain_reported = false
+    loop {
+        let t = cur(p)
+        if tok_is(p, &t, "as") {
+            if CAST_BP < min_bp { break }
+            level_check(p)?
+            _ = advance(p)?
+            let ty = parse_unary(p, no_struct)?
+            let sp = span_from(p, span_of(p, lhs).start)
+            lhs = node(p, sp, Kind.Cast(ast.Cast { expr: lhs, ty: ty }))?
+            p.depth +%= 1
+            nonassoc_level = 255
+            continue
+        }
+        if is_test_op(p, &t) {
+            if COMPARE_BP < min_bp { break }
+            level_check(p)?
+            if nonassoc_level == COMPARE_BP and not chain_reported {
+                chain_reported = true
+                clear(p)
+                m(p, "comparison operators cannot be chained")?
+                lab(p, "`is` is a comparison: parenthesize one side")?
+                let help =
+                    "split the comparison with `and`, e.g. write `a < b and b is Some(_)`, or parenthesize one side"
+                report_help(p, "S0201", t.span, help)?
+            }
+            lhs = parse_is(p, lhs, &t, no_struct)?
+            p.depth +%= 1
+            nonassoc_level = COMPARE_BP
+            continue
+        }
+        var found: ?Op = None
+        if is_kind(&t, TokKind.Punct) or is_kind(&t, TokKind.Kw) {
+            found = ast.binary_op(text(p, &t))
+        }
+        let is_kw_op = match found {
+            Some(o) => ast.op_text(o) == "and" or ast.op_text(o) == "or",
+            None => false,
+        }
+        if is_kind(&t, TokKind.Kw) and not is_kw_op { found = None }
+        if is_kind(&t, TokKind.Punct) and is_kw_op { found = None }
+        var op: []u8 = match found {
+            Some(o) => ast.op_text(o),
+            None => "",
+        }
+        if op.len == 0 { break }
+        if t.nl_before and p.nl_sensitive and newline_breaking(op) { break }
+        // C-style `&&` / `||` (two adjacent tokens, D-037): report once and
+        // continue as `and` / `or`.
+        var c_style = false
+        let n = peek(p, 1)
+        if (op == "&" or op == "|") and tok_is(p, &n, op) and n.span.start == t.span.end {
+            c_style = true
+            op = if op == "&" { "and" } else { "or" }
+        }
+        let bp = binary_bp(op)
+        if bp < min_bp { break }
+        level_check(p)?
+        _ = advance(p)?
+        if c_style {
+            let second = advance(p)?
+            clear(p)
+            m(p, "`")?
+            m(p, if op == "and" { "&&" } else { "||" })?
+            m(p, "` is not a Charmi operator; use `")?
+            m(p, op)?
+            m(p, "`")?
+            lab(p, "write `")?
+            lab(p, op)?
+            lab(p, "`")?
+            report_help(
+                p,
+                "S0001",
+                Span {
+                    file: t.span.file,
+                    start: t.span.start,
+                    end: second.span.end,
+                    expansion: diagnostics.NONE
+                },
+                "write the word instead: `a and b`, `a or b`",
+            )?
+        }
+        if bp == nonassoc_level and not chain_reported {
+            chain_reported = true
+            clear(p)
+            if bp == COMPARE_BP {
+                m(p, "comparison operators cannot be chained")?
+                lab(p, "second comparison here")?
+                let help =
+                    "write each comparison separately and join them with `and`, e.g. `a < b and b < c`"
+                report_help(p, "S0201", t.span, help)?
+            } else {
+                m(p, "range operator `..` cannot be chained")?
+                report_help(p, "S0001", t.span, "write each range separately: `0..n`, then `n..m`")?
+            }
+        }
+        var rhs_bp = bp +% 1
+        if op == "??" {
+            // Right-associative: `a ?? b ?? c` is `a ?? (b ?? c)` (spec 2).
+            rhs_bp = bp
+            check_coalesce_rhs(p, &t)?
+        }
+        let o = ast.binary_op(op)?
+        let rhs = parse_expr(p, rhs_bp, no_struct)?
+        let sp = span_from(p, span_of(p, lhs).start)
+        let bk = binary_kind(p, o, lhs, rhs, t.span)
+        lhs = node(p, sp, bk)?
+        p.depth +%= 1
+        if bp == COMPARE_BP or bp == RANGE_BP {
+            nonassoc_level = bp
+        } else {
+            nonassoc_level = 255
+            chain_reported = false
+        }
+    }
+    p.depth = depth -% 1
+    Ok(lhs)
+}
+
+/// `t` is the contextual operator `is` (D-1630): the identifier `is` on the line of the operand it follows, and
+/// followed by the start of a pattern.  Anywhere else `is` is an ordinary identifier.
+pub fn is_test_op(p: &Parser, t: &Token) bool {
+    if not ident_is(p, t, "is") or t.nl_before { return false }
+    let n = peek(p, 1)
+    if n.nl_before and p.nl_sensitive { return false }
+    match n.kind {
+        TokKind.Ident => true,
+        TokKind.Int => true,
+        TokKind.Float => true,
+        TokKind.Str => true,
+        TokKind.Char => true,
+        TokKind.Kw => {
+            let w = text(p, &n)
+            (w == "true") or w == "false" or w == "null"
+        },
+        TokKind.Punct => {
+            let w = text(p, &n)
+            (w == ".") or w == "-" or w == "("
+        },
+        _ => false,
+    }
+}
+
+pub fn op_eq(a: Op, b: Op) bool { a == b }
+
+/// A place expression an `is` test borrows (D-1630): a name, field, index or dereference.
+pub fn is_place_expr(p: &Parser, e0: ExprId) bool {
+    var e = e0
+    loop {
+        match kind_of(p, e) {
+            Kind.Name(_) => return true,
+            Kind.Field(_) => return true,
+            Kind.Index(_) => return true,
+            Kind.Unary(u) => return op_eq(u.op, Op.Deref),
+            Kind.Paren(x) => { e = x.inner },
+            _ => return false,
+        }
+    }
+}
+
+/// `lhs is PATTERN` after its operand (D-1630): the `Is` node with the boolean `match` it is checked as
+/// (origin 1: `match &lhs { PATTERN => true, _ => false }`; a non-place scrutinee is matched by value).
+pub fn parse_is(p: &mut Parser, lhs: ExprId, t: &Token, no_struct: bool) PErr!ExprId {
+    _ = advance(p)?  // is
+    let saved = p.pat_no_struct
+    p.pat_no_struct = no_struct
+    let pat = parse_pattern(p)
+    p.pat_no_struct = saved
+    let pattern = pat?
+    if no_struct and at(p, "{") {
+        let f = peek(p, 1)
+        let c = peek(p, 2)
+        if is_ident(&f) and tok_is(p, &c, ":") {
+            // `if p is Point { x: 1 } { .. }`: the head cannot hold a struct pattern (D-1630).
+            let bsp = cur(p).span
+            clear(p)
+            m(p, "a struct pattern after `is` in an `if` or `while` head must be parenthesized")?
+            lab(p, "this `{` starts the body, not the pattern's fields")?
+            hlp(
+                p,
+                "write `e is (Point { x: 1 })`, as a struct literal in a head needs parentheses (decisions D-039, D-1630)",
+            )?
+            emit(p, "S0001", bsp, None)?
+            return Err(PErr.Syntax)
+        }
+    }
+    let sp = span_from(p, span_of(p, lhs).start)
+    let lsp = span_of(p, lhs)
+    var scrut = lhs
+    if is_place_expr(p, lhs) {
+        scrut = node(p, lsp, Kind.Unary(ast.Unary { op: Op.Ref, operand: lhs }))?
+    }
+    let yes = node(p, t.span, Kind.BoolLit(ast.BoolLit { value: true }))?
+    let no = node(p, t.span, Kind.BoolLit(ast.BoolLit { value: false }))?
+    let m = mk_two_arms(p, sp, scrut, pattern, yes, no, t.span, 1)?
+    node(p, sp, Kind.Is(ast.Is { scrutinee: lhs, pattern: pattern, op_span: t.span, lowered: m }))
+}
+
+/// `match scrut { pattern => first, _ => second }` made by the parser.
+pub fn mk_two_arms(
+    p: &mut Parser,
+    sp: Span,
+    scrut: ExprId,
+    pattern: NodeId,
+    first: ExprId,
+    second: ExprId,
+    wild_span: Span,
+    origin: u8,
+) PErr!ExprId {
+    let wild = node(p, wild_span, Kind.WildPat)?
+    let psp = span_of(p, pattern)
+    let a1 = node(p, psp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: first }))?
+    let a2 = node(p, wild_span, Kind.MatchArm(ast.MatchArm { pattern: wild, body: second }))?
+    let mark = begin(p)
+    push(p, a1)?
+    push(p, a2)?
+    let arms = finish(p, mark)?
+    node(p, sp, Kind.Match(ast.Match { scrutinee: scrut, arms: arms, origin: origin }))
+}
+
+/// An empty block made by the parser (the `else` of an `if` without one, D-1630).
+pub fn mk_empty_block(p: &mut Parser, sp: Span) PErr!ExprId {
+    node(p, sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: None,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// A block whose tail is `e` (an `if`'s `then` must be a block).
+pub fn mk_tail_block(p: &mut Parser, e: ExprId) PErr!ExprId {
+    let sp = span_of(p, e)
+    node(p, sp, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: Some(e),
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// The conjuncts of `c` (`a and b and c`), left to right; whether one is an `e is PAT` (D-1630).
+pub fn conjuncts(p: &Parser, c: ExprId, out: &mut List(ExprId)) PErr!bool {
+    var stack = List(ExprId).init(p.ds.alloc())
+    var any_is = false
+    var ok = true
+    if stack.push(c).is_err() { ok = false }
+    while ok and stack.len() > 0 {
+        let cur = stack.pop() ?? break
+        match kind_of(p, cur) {
+            Kind.Binary(b) => if op_eq(b.op, Op.And) {
+                if stack.push(b.rhs).is_err() or stack.push(b.lhs).is_err() { ok = false }
+                continue
+            },
+            Kind.Is(_) => { any_is = true },
+            _ => {},
+        }
+        if out.push(cur).is_err() { ok = false }
+    }
+    stack.deinit()
+    if not ok { return Err(PErr.Internal) }
+    Ok(any_is)
+}
+
+/// Whether the condition `c` has an `e is PAT` conjunct (the operands of `and`, D-1630).
+pub fn has_is_conjunct(p: &Parser, c: ExprId) bool {
+    match kind_of(p, c) {
+        Kind.Is(_) => return true,
+        Kind.Binary(_) => {},
+        _ => return false,
+    }
+    var cs = List(ExprId).init(p.ds.alloc())
+    let r = match conjuncts(p, c, &mut cs) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+    cs.deinit()
+    r
+}
+
+/// The nested `match` / `if` nodes of a condition with `is` conjuncts (D-1630): each `is` test is a two-arm `match`
+/// (origin 2) whose pattern arm holds the rest of the chain and whose `_` arm is `fail`, each other conjunct an `if`
+/// with `fail` as its `else`.  `fail` is checked once per conjunct (the same node, as `comptime for` checks a body
+/// once per element).  `None` if the condition has no `is` conjunct.
+pub fn lower_cond(p: &mut Parser, cond: ExprId, body: ExprId, fail: ExprId, sp: Span) PErr!?ExprId {
+    if not has_is_conjunct(p, cond) { return Ok(None) }
+    var cs = List(ExprId).init(p.ds.alloc())
+    if conjuncts(p, cond, &mut cs) is Err(e) {
+        cs.deinit()
+        return Err(e)
+    }
+    var inner = body
+    var k = cs.len()
+    var res: PErr!void = Ok()
+    while k > 0 {
+        k -= 1
+        let c = *(cs.get(k) ?? break)
+        match kind_of(p, c) {
+            Kind.Is(i) => match mk_two_arms(
+                p,
+                sp,
+                i.scrutinee,
+                i.pattern,
+                inner,
+                fail,
+                i.op_span,
+                2,
+            ) {
+                Ok(m) => { inner = m },
+                Err(e) => {
+                    res = Err(e)
+                    break
+                },
+            },
+            _ => {
+                let then = match mk_tail_block(p, inner) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        res = Err(e)
+                        break
+                    },
+                }
+                match node(p, sp, Kind.If(ast.If {
+                    cond: c,
+                    then: then,
+                    else_: Some(fail),
+                    is_comptime: false,
+                    lowered: None,
+                })) {
+                    Ok(i2) => { inner = i2 },
+                    Err(e) => {
+                        res = Err(e)
+                        break
+                    },
+                }
+            },
+        }
+    }
+    cs.deinit()
+    res?
+    Ok(Some(inner))
+}
+
+/// After a binary `??`: its right-hand side must follow (D-111).
+pub fn check_coalesce_rhs(p: &mut Parser, op_tok: &Token) PErr!void {
+    let t = cur(p)
+    if can_start_expr(p, &t) or is_eof(&t) { return Ok() }
+    clear(p)
+    m(p, "expected the right-hand side of `??`, found ")?
+    describe(p, &t)?
+    lab(p, "`opt ?? alt` needs an alternative")?
+    hlp(
+        p,
+        "`??` is one token, the option-default operator (spec 5.1); to apply `?` twice, write `(x?)?` (decisions D-111)",
+    )?
+    emit(p, "S0001", op_tok.span, None)?
+    Err(PErr.Syntax)
+}
+
+/// A prefix operator's operand, one level deeper (D-642).
+/// `impl` before a function's result type (`fn make_adder(n: i32) impl fn(i32) i32`, D-3030): a keyword only there,
+/// and only when a type follows on the same line (sema takes only `fn(..) R`, I0002).  Returns its span, consumed.
+pub fn impl_result(p: &mut Parser) PErr!?Span {
+    let t = cur(p)
+    if not (is_ident(&t) and text(p, &t) == "impl") { return Ok(None) }
+    let n = peek(p, 1)
+    if n.nl_before or tok_is(p, &n, "{") { return Ok(None) }  // a type named `impl`
+    Ok(Some(advance(p)?.span))
+}
+
+/// `impl` after the `!` of a function's result type, `!impl fn(..) R` or `E!impl fn(..) R` (D-3030): `union_start` is where
+/// the union begins; only the whole result type counts, not one nested in it.  The span goes to `ret_impl_in`.
+pub fn union_impl(p: &mut Parser, union_start: u32) PErr!void {
+    if p.ret_start != union_start { return Ok() }
+    p.ret_impl_in = impl_result(p)?
+    Ok()
+}
+
+/// `distinct` is a keyword only where a type follows on the same line, or
+/// `(.` an option list (D-1700): `distinct u32`, `distinct(.all) i64`.
+pub fn is_distinct_start(p: &Parser) bool {
+    let t = cur(p)
+    if not (is_ident(&t) and text(p, &t) == "distinct") { return false }
+    let n = peek(p, 1)
+    if n.nl_before { return false }
+    if is_kind(&n, TokKind.Ident) or is_kind(&n, TokKind.Builtin) { return true }
+    let n2 = peek(p, 2)
+    tok_is(p, &n, "(") and tok_is(p, &n2, ".")
+}
+
+/// `distinct [( .additive | .all | .secret | .niche [= N], ... )] Base` (D-1700, D-3090).
+pub fn parse_distinct(p: &mut Parser, start: u32, no_struct: bool) PErr!ExprId {
+    enter(p)?
+    _ = advance(p)?
+    var ops = ast.DistinctSet.Compare
+    var niche: ?ExprId = None
+    var niche_max: ?Span = None
+    var scale: ?ExprId = None
+    if accept(p, "(")? {
+        let saved = p.nl_sensitive
+        p.nl_sensitive = false
+        loop {
+            _ = expect(p, ".")?
+            let name = expect_ident(
+                p,
+                "an option name (`additive`, `all`, `secret`, `niche` or `scale`)",
+            )?
+            let is_additive = text(p, &name) == "additive"
+            let is_all = text(p, &name) == "all"
+            let is_niche = text(p, &name) == "niche"
+            let is_secret = text(p, &name) == "secret"
+            if (is_additive or is_all or is_secret) and
+                ops != ast.DistinctSet.Compare and
+                (is_secret or ops == ast.DistinctSet.Secret) {
+                clear(p)
+                m(p, "`.secret` does not combine with another operator set")?
+                lab(p, "second operator set")?
+                return Err(
+                    fail_help(
+                        p,
+                        "S0001",
+                        Some(name.span),
+                        "a secret type has its own operators (arithmetic and bitwise, no comparison): keep `.secret` alone",
+                    ),
+                )
+            }
+            if is_additive {
+                ops = ast.DistinctSet.Additive
+            } else if is_secret {
+                ops = ast.DistinctSet.Secret
+            } else if is_all {
+                ops = ast.DistinctSet.All
+            } else if is_niche {
+                if niche.is_some() or niche_max.is_some() {
+                    clear(p)
+                    m(p, "`.niche` given twice")?
+                    lab(p, "second niche")?
+                    return Err(
+                        fail_help(
+                            p,
+                            "S0001",
+                            Some(name.span),
+                            "a distinct type has one niche value; keep one `.niche = N`",
+                        ),
+                    )
+                }
+                if accept(p, "=")? {
+                    niche = Some(parse_expr(p, 0, false)?)
+                } else {
+                    niche_max = Some(name.span)
+                }
+            } else if text(p, &name) == "scale" {
+                if scale.is_some() {
+                    clear(p)
+                    m(p, "`.scale` given twice")?
+                    lab(p, "second scale")?
+                    return Err(
+                        fail_help(
+                            p,
+                            "S0001",
+                            Some(name.span),
+                            "a unit is a multiple of one other unit; keep one `.scale = U * k`",
+                        ),
+                    )
+                }
+                _ = expect(p, "=")?
+                scale = Some(parse_expr(p, 0, false)?)
+            } else {
+                clear(p)
+                m(p, "unknown `distinct` option `.")?
+                mt(p, 0, &name)?
+                m(p, "`")?
+                lab(p, "not an option of `distinct`")?
+                return Err(
+                    fail_help(
+                        p,
+                        "S0001",
+                        Some(name.span),
+                        "the options are `.additive` (`+`, `-`, scaling), `.all` (every operator of the base), `.secret` (constant-time arithmetic), `.niche` (the base's `MAX`) or `.niche = N` and `.scale = U / k`",
+                    ),
+                )
+            }
+            if not accept(p, ",")? { break }
+            if at(p, ")") { break }
+        }
+        _ = expect_close(p, ")", "")?
+        p.nl_sensitive = saved
+    }
+    let base = prefix_operand(p, no_struct)?
+    node_from(p, start, Kind.DistinctType(ast.DistinctType {
+        base: base,
+        ops: ops,
+        niche: niche,
+        niche_max: niche_max,
+        scale: scale
+    }))
+}
+
+pub fn prefix_operand(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let r = parse_unary(p, no_struct)
+    p.depth -%= 1
+    r
+}
+
+@recursive(max_depth = 272)
+pub fn parse_unary(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let t = cur(p)
+    let start = t.span.start
+    if tok_is(p, &t, "-") or tok_is(p, &t, "~") or tok_is(p, &t, "not") or tok_is(p, &t, "try") {
+        enter(p)?
+        _ = advance(p)?
+        let operand = prefix_operand(p, no_struct)?
+        let op = ast.unary_op(text(p, &t))?
+        return node_from(p, start, Kind.Unary(ast.Unary { op: op, operand: operand }))
+    }
+    if tok_is(p, &t, "&") {
+        enter(p)?
+        _ = advance(p)?
+        var op = Op.Ref
+        if accept(p, "mut")? { op = Op.RefMut }
+        let operand = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.Unary(ast.Unary { op: op, operand: operand }))
+    }
+    if tok_is(p, &t, "*") {
+        enter(p)?
+        _ = advance(p)?
+        if accept(p, "mut")? {
+            let pointee = prefix_operand(p, no_struct)?
+            return node_from(p, start, Kind.PtrType(ast.PtrType { pointee: pointee, mut_: true }))
+        }
+        let operand = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.Unary(ast.Unary { op: Op.Deref, operand: operand }))
+    }
+    if tok_is(p, &t, "**") {
+        // `**p` / `**T` / `**mut T`: two pointer prefixes lexed as one token.
+        enter(p)?
+        enter(p)?
+        _ = advance(p)?
+        var inner = NodeId { i: ids.NodeId.from(0) }
+        if accept(p, "mut")? {
+            let pointee = parse_unary(p, no_struct)?
+            inner = node_from(p, start +% 1, Kind.PtrType(ast.PtrType {
+                pointee: pointee,
+                mut_: true
+            }))?
+        } else {
+            let operand = parse_unary(p, no_struct)?
+            inner = node_from(p, start +% 1, Kind.Unary(ast.Unary {
+                op: Op.Deref,
+                operand: operand
+            }))?
+        }
+        p.depth -%= 2
+        return node_from(p, start, Kind.Unary(ast.Unary { op: Op.Deref, operand: inner }))
+    }
+    if is_distinct_start(p) { return parse_distinct(p, start, no_struct) }
+    if tok_is(p, &t, "?") {
+        enter(p)?
+        _ = advance(p)?
+        let inner_ty = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.OptionalType(ast.OptionalType { inner: inner_ty }))
+    }
+    if tok_is(p, &t, "??") {
+        // `??T`: two option prefixes lexed as one token (D-111).
+        enter(p)?
+        enter(p)?
+        _ = advance(p)?
+        let inner_ty = parse_unary(p, no_struct)?
+        p.depth -%= 2
+        let inner_opt = node_from(p, start +% 1, Kind.OptionalType(ast.OptionalType {
+            inner: inner_ty
+        }))?
+        return node_from(p, start, Kind.OptionalType(ast.OptionalType { inner: inner_opt }))
+    }
+    if tok_is(p, &t, "!") {
+        enter(p)?
+        _ = advance(p)?
+        union_impl(p, start)?
+        let ok = prefix_operand(p, no_struct)?
+        return node_from(p, start, Kind.ErrorUnionType(ast.ErrorUnionType { error: None, ok: ok }))
+    }
+    let depth = p.depth
+    var e = NodeId { i: ids.NodeId.from(0) }
+    if tok_is(p, &t, "[") {
+        let nd = parse_bracket_prefix(p, no_struct)?
+        let is_lit = match kind_of(p, nd) {
+            Kind.ArrayLit(_) => true,
+            _ => false,
+        }
+        if not is_lit { return Ok(nd) }
+        e = parse_postfix(p, nd, no_struct)?
+    } else {
+        let prim = parse_primary(p, no_struct)?
+        e = parse_postfix(p, prim, no_struct)?
+        if at_unit_in(p, e) {
+            e = parse_unit_type(p, e)?
+        } else if at_in_on_value(p) {
+            return in_on_value(p)
+        }
+    }
+    if at(p, "!") {
+        level_check(p)?
+        _ = advance(p)?
+        p.depth +%= 1
+        union_impl(p, span_of(p, e).start)?
+        let ok_ty = parse_unary(p, no_struct)?
+        let sp = span_from(p, span_of(p, e).start)
+        e = node(p, sp, Kind.ErrorUnionType(ast.ErrorUnionType { error: Some(e), ok: ok_ty }))?
+    }
+    p.depth = depth
+    Ok(e)
+}
+
+/// The keyword cases of `parse_primary`.
+pub fn parse_keyword_expr(p: &mut Parser, t: &Token, no_struct: bool) PErr!ExprId {
+    let start = t.span.start
+    let w = text(p, t)
+    match w {
+        "true" | "false" => {
+            let v = w == "true"
+            _ = advance(p)?
+            return node(p, t.span, Kind.BoolLit(ast.BoolLit { value: v }))
+        },
+        "null" => {
+            _ = advance(p)?
+            return node(p, t.span, Kind.NullLit)
+        },
+        "type" => {
+            _ = advance(p)?
+            let s = intern(p, "type")?
+            return node(p, t.span, Kind.Name(ast.Name { ident: s, hygiene: 0 }))
+        },
+        "if" => return parse_if(p, start, false),
+        "match" => return parse_match(p, None),
+        "while" => {
+            _ = advance(p)?
+            let (cond, body) = parse_head_and_block(p, Head.While)?
+            var lowered: ?ExprId = None
+            if has_is_conjunct(p, cond) {
+                // `while c and e is P { B }` is `loop { <c and e is P: B, else break> }` (D-1630).
+                let sp = span_from(p, start)
+                let brk = node(p, sp, Kind.Break(ast.Break {
+                    value: None,
+                    origin: ast.BREAK_PLAIN
+                }))?
+                let fail = mk_tail_block(p, brk)?
+                if lower_cond(p, cond, body, fail, sp)? is Some(inner) {
+                    let lbody = mk_tail_block(p, inner)?
+                    lowered = Some(
+                        node(p, sp, Kind.Loop(ast.Loop { body: lbody, origin: ast.LOOP_PLAIN }))?,
+                    )
+                }
+            }
+            return node_from(p, start, Kind.While(ast.While {
+                cond: cond,
+                body: body,
+                lowered: lowered
+            }))
+        },
+        "for" => return parse_for(p, start, false),
+        "loop" => {
+            _ = advance(p)?
+            let body = parse_block(p, false, false, None)?
+            return node_from(p, start, Kind.Loop(ast.Loop { body: body, origin: ast.LOOP_PLAIN }))
+        },
+        "break" => {
+            _ = advance(p)?
+            let value = parse_value_opt(p, no_struct)?
+            return node_from(p, start, Kind.Break(ast.Break {
+                value: value,
+                origin: ast.BREAK_PLAIN
+            }))
+        },
+        "continue" => {
+            _ = advance(p)?
+            return node(p, t.span, Kind.Continue)
+        },
+        "return" => {
+            _ = advance(p)?
+            let nxt = cur(p)
+            let rvalue = parse_value_opt(p, no_struct)?
+            let next_line = rvalue.is_none() and
+                can_start_expr(p, &nxt) and
+                nxt.nl_before and
+                not tok_is(p, &nxt, "}")
+            return node_from(p, start, Kind.Return(ast.Return {
+                value: rvalue,
+                value_on_next_line: next_line
+            }))
+        },
+        "comptime" => return parse_comptime(p, no_struct),
+        "unsafe" => {
+            _ = advance(p)?
+            if not at(p, "{") { return Err(fail_expected(p, "`{` after `unsafe`")) }
+            return parse_block(p, true, false, Some(start))
+        },
+        "fn" => {
+            let n = peek(p, 1)
+            if tok_is(p, &n, "|") { return parse_closure(p) }
+            if tok_is(p, &n, "(") {
+                if not no_struct and closure_body_follows(p) { return parse_closure(p) }
+                return parse_fn_type(p, start, false, no_struct)
+            }
+            _ = advance(p)?
+            return Err(
+                fail_expected(
+                    p,
+                    "a function type `fn(T) R`, a closure `fn (a, b) { .. }` or a capturing closure `fn |x| (a) { .. }` after `fn`",
+                ),
+            )
+        },
+        "dyn" => return parse_dyn(p, start, false),
+        _ => {},
+    }
+    let n1 = peek(p, 1)
+    if w == "linear" and tok_is(p, &n1, "dyn") {
+        _ = advance(p)?
+        return parse_dyn(p, start, true)
+    }
+    match w {
+        "struct" | "enum" | "union" | "linear" => {
+            return parse_type_decl_expr(p, start, ast.NONE)
+        },
+        "interface" => return parse_interface_type(p, start, ast.NONE),
+        _ => {},
+    }
+    if pub_destructure_len(p, p.pos) > 0 { return parse_type_decl_expr(p, start, ast.NONE) }
+    if w == "quote" { return parse_quote(p) }
+    if w == "extern" {
+        _ = advance(p)?
+        let abi_tok = cur(p)
+        if not is_kind(&abi_tok, TokKind.Str) {
+            return Err(fail_expected(p, "an ABI string such as `\"c\"`"))
+        }
+        _ = advance(p)?
+        if p.ds.get_text(tok_bytes(&abi_tok)) != "c" {
+            clear(p)
+            m(p, "only the `\"c\"` ABI is supported for function types")?
+            report_help(
+                p,
+                "S0001",
+                abi_tok.span,
+                "leave the ABI out for a Charmi function type, or write `extern \"c\" fn(A) R`",
+            )?
+        }
+        if not at(p, "fn") { return Err(fail_expected(p, "`fn` after `extern \"c\"`")) }
+        return parse_fn_type(p, start, true, false)
+    }
+    Err(fail_expected(p, "expression"))
+}
+
+/// `"dyn" [ "&" ] ( path | "(" expr ")" ) [ "(" expr ")" ]` (spec 3.5;
+/// D-200): `DynType` without an argument, `DynConvert` with one.
+pub fn parse_dyn(p: &mut Parser, start: u32, lin: bool) PErr!ExprId {
+    enter(p)?
+    let r = parse_dyn_in(p, start, lin)
+    p.depth -%= 1
+    r
+}
+
+pub fn parse_dyn_in(p: &mut Parser, start: u32, lin: bool) PErr!ExprId {
+    let dyn_tok = advance(p)?  // dyn
+    var shared = false
+    var amp: ?Token = None
+    if at(p, "&") {
+        let a = advance(p)?
+        amp = Some(a)
+        shared = true
+        if lin {
+            // Phase 5c (D-235): an owning value has no shared form.
+            clear(p)
+            m(p, "`linear dyn` has no shared form: `linear dyn &I` is not a type")?
+            lab(p, "`&` after `linear dyn`")?
+            hlp(
+                p,
+                "a `linear dyn I` owns its box; borrow it instead -- `&ld`, or the view `dyn &I(&ld)` -- or write `dyn &I` for a shared view (decisions D-235)",
+            )?
+            let esp = mk_span(p, start, a.span.end)
+            emit(p, "S0001", esp, None)?
+            return Err(PErr.Syntax)
+        }
+    }
+    let t = cur(p)
+    var iface = NodeId { i: ids.NodeId.from(0) }
+    if is_ident(&t) {
+        _ = advance(p)?
+        iface = name_node(p, &t)?
+        while at(p, ".") and is_ident(&peek(p, 1)) {
+            _ = advance(p)?
+            let n = advance(p)?
+            let name = intern_tok(p, &n)?
+            iface = node_from(p, t.span.start, Kind.Field(ast.Field {
+                base: iface,
+                name: name,
+                name_span: n.span,
+                line_start: false,
+            }))?
+        }
+    } else if tok_is(p, &t, "(") and not t.invisible {
+        iface = parse_paren(p)?
+    } else if is_kind(&t, TokKind.Builtin) or (tok_is(p, &t, "(") and t.invisible) {
+        // `dyn @This()` is no interface either, but sema says why (N0005).
+        iface = parse_primary(p, false)?
+    } else {
+        clear(p)
+        if tok_is(p, &t, "mut") {
+            hlp(
+                p,
+                "a `dyn I` is the view made from `&mut x` and `dyn &I` the one made from `&x`: write `dyn I` (decisions D-200)",
+            )?
+        } else {
+            hlp(
+                p,
+                "write the interface's name, `dyn Writer`; a generic one in parentheses, `dyn (Iter(u8))`",
+            )?
+        }
+        var at_sp = t.span
+        if t.nl_before or is_eof(&t) {
+            at_sp = dyn_tok.span  // nothing follows on its line: the `dyn` itself
+            if amp is Some(a) {
+                at_sp = mk_span(p, dyn_tok.span.start, a.span.end)
+            }
+        }
+        m(p, "expected an interface after `")?
+        m(p, if shared { "dyn &" } else { "dyn" })?
+        m(p, "`, found ")?
+        describe(p, &t)?
+        lab(p, "expected an interface")?
+        emit(p, "S0001", at_sp, None)?
+        return Err(PErr.Syntax)
+    }
+    let nxt = cur(p)
+    if not tok_is(p, &nxt, "(") or nxt.invisible or (nxt.nl_before and p.nl_sensitive) {
+        return node_from(p, start, Kind.DynType(ast.DynType {
+            iface: iface,
+            shared: shared,
+            linear_: lin
+        }))
+    }
+    let open_tok = nxt
+    let args = parse_call_args(p)?
+    let whole = span_from(p, start)
+    if amp is Some(a) and shared {
+        let isp = span_of(p, iface)
+        clear(p)
+        m(p, "a conversion is written `dyn I(&x)`, not `dyn &I(x)`")?
+        lab(p, "`&` before the interface")?
+        hlp(p, "borrow the argument instead: `dyn ")?
+        msrc(p, 2, isp.start, isp.end)?
+        hlp(p, "(&x)` makes the view of `&x`, whose type is `dyn &")?
+        msrc(p, 2, isp.start, isp.end)?
+        hlp(p, "` (decisions D-200)")?
+        let esp = mk_span(p, a.span.start, whole.end)
+        emit(p, "S0001", esp, None)?
+    }
+    if args.len != 1 {
+        clear(p)
+        m(
+            p,
+            if lin {
+                "`linear dyn` conversion takes exactly one argument, found "
+            } else {
+                "`dyn` conversion takes exactly one argument, found "
+            },
+        )?
+        if args.len == 0 {
+            m(p, "no argument")?
+        } else {
+            mnum(p, 0, args.len as u64)?
+            m(p, " arguments")?
+        }
+        lab(p, "expected one argument")?
+        if lin {
+            hlp(
+                p,
+                "write `linear dyn I(b)` for a `std.mem.Box(T)` `b`: the box keeps its own allocator, which frees it when a consuming method runs (decisions D-236)",
+            )?
+        } else {
+            hlp(
+                p,
+                "write `dyn I(&x)` or `dyn I(&mut x)` (one reference), or `dyn I` alone for the type (decisions D-200)",
+            )?
+        }
+        let esp = mk_span(p, open_tok.span.start, whole.end)
+        emit(p, "S0001", esp, None)?
+    }
+    if args.len == 0 or (shared and amp.is_some()) {
+        return node(p, whole, Kind.DynType(ast.DynType {
+            iface: iface,
+            shared: shared,
+            linear_: lin
+        }))
+    }
+    let arg = *p.ast.list(args).get(0)?
+    node(p, whole, Kind.DynConvert(ast.DynConvert { iface: iface, arg: arg, linear_: lin }))
+}
+
+pub fn parse_paren(p: &mut Parser) PErr!ExprId {
+    let open_tok = advance(p)?
+    let start = open_tok.span.start
+    let saved = p.nl_sensitive
+    p.nl_sensitive = false
+    if at(p, ")") {
+        clear(p)
+        m(p, "`()` is not a value; write `{}` for the void value")?
+        return Err(
+            fail_help(
+                p,
+                "S0001",
+                None,
+                "write `{}` for the void value, or put a value between the parentheses",
+            ),
+        )
+    }
+    let first = parse_expr(p, 0, false)?
+    if at(p, ",") {
+        let mark = begin(p)
+        push(p, first)?
+        while accept(p, ",")? {
+            if at(p, ")") { break }
+            let el = parse_expr(p, 0, false)?
+            push(p, el)?
+        }
+        _ = expect_close(p, ")", "`,` or `)`")?
+        let elems = finish(p, mark)?
+        p.nl_sensitive = saved
+        return node_from(p, start, Kind.Tuple(ast.Tuple { elems: elems }))
+    }
+    _ = expect_close(p, ")", "")?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.Paren(ast.Paren { inner: first, invisible: open_tok.invisible }))
+}
+
+pub fn parse_dot_name(p: &mut Parser) PErr!ExprId {
+    let dot = advance(p)?
+    let start = dot.span.start
+    if at(p, "{") {
+        // Phase 5e's anonymous tuples were removed (5.1c, D-293).
+        clear(p)
+        m(p, "anonymous tuples `.{..}` were removed")?
+        lab(p, "`.{` is no longer an expression")?
+        let sp = mk_span(p, start, cur(p).span.end)
+        return Err(
+            fail_help(
+                p,
+                "S0001",
+                Some(sp),
+                "write `(a, b)` / `(a,)` / `{}`, or pass the arguments to `fmt` directly: `fmt(\"{} {}\", a, b)`",
+            ),
+        )
+    }
+    let n = cur(p)
+    if is_ident(&n) or is_kind(&n, TokKind.Kw) {
+        _ = advance(p)?
+        let s = intern_tok(p, &n)?
+        return node_from(p, start, Kind.DotName(ast.DotName { ident: Some(s) }))
+    }
+    Err(fail_expected(p, "a name after `.`"))
+}
+
+/// The flat index after the attribute run at `pos` (None at the end of
+/// the file inside one).
+pub fn skip_attr_run(p: &Parser) ?u32 {
+    var j = p.pos
+    while is_kind(&tok_at(p, j), TokKind.Builtin) {
+        j +%= 1
+        // `@json.field`: the parts of a dotted name (D-1760).
+        while tok_is(p, &tok_at(p, j), ".") and is_ident(&tok_at(p, j +% 1)) { j +%= 2 }
+        if tok_is(p, &tok_at(p, j), "(") {
+            var depth: u32 = 0
+            loop {
+                let tj = tok_at(p, j)
+                if is_eof(&tj) { return None }
+                if tok_is(p, &tj, "(") or tok_is(p, &tj, "[") or tok_is(p, &tj, "{") {
+                    depth +%= 1
+                } else if tok_is(p, &tj, ")") or tok_is(p, &tj, "]") or tok_is(p, &tj, "}") {
+                    depth -%= 1
+                    if depth == 0 {
+                        j +%= 1
+                        break
+                    }
+                }
+                j +%= 1
+            }
+        }
+    }
+    Some(j)
+}
+
+/// At a builtin token: is this a run of attributes before `struct`/`enum`/`union`?
+pub fn attrs_before_type_ahead(p: &Parser) bool {
+    let j = skip_attr_run(p) ?? return false
+    if pub_destructure_len(p, j) > 0 { return true }
+    is_type_decl_start(p, &tok_at(p, j))
+}
+
+pub fn parse_builtin_expr(p: &mut Parser) PErr!ExprId {
+    let start = start_offset(p)
+    if attrs_before_type_ahead(p) {
+        let attrs = parse_attributes(p)?
+        return parse_type_decl_expr(p, start, attrs)
+    }
+    let t = advance(p)?
+    if not at(p, "(") or at_newline(p) {
+        clear(p)
+        m(p, "expected `(` after builtin `")?
+        mt(p, 0, &t)?
+        m(p, "`")?
+        return Err(
+            fail_help(
+                p,
+                "S0001",
+                Some(t.span),
+                "write the arguments in parentheses on the same line: `@name(args)`",
+            ),
+        )
+    }
+    let (args, kwargs) = parse_builtin_args(p)?
+    let name = ab(Sym, p.ast.intern(p.ds.get_text(tok_bytes(&t))))?
+    node_from(p, start, Kind.BuiltinCall(ast.BuiltinCall {
+        name: name,
+        args: args,
+        kwargs: kwargs
+    }))
+}

@@ -1,0 +1,407 @@
+import diagnostics.Abort
+import frontend.ast
+import frontend.ast.ExprId
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.TokId
+import frontend.lexer.token_list.Token
+import frontend.parser.PErr
+// quotes: `quote` templates and fragment parsing.
+import frontend.parser.Parser
+import frontend.parser.TokKind
+import frontend.parser.ab
+import frontend.parser.add_bytes
+import frontend.parser.advance
+import frontend.parser.at
+import frontend.parser.at_eof
+import frontend.parser.control.parse_block
+import frontend.parser.control.parse_stmt
+import frontend.parser.cur
+import frontend.parser.delim_closer
+import frontend.parser.delim_name
+import frontend.parser.diag.clear
+import frontend.parser.diag.describe
+import frontend.parser.diag.emit
+import frontend.parser.diag.enter
+import frontend.parser.diag.expect
+import frontend.parser.diag.fail_eof
+import frontend.parser.diag.fail_expected
+import frontend.parser.diag.fail_help
+import frontend.parser.diag.lab
+import frontend.parser.diag.m
+import frontend.parser.diag.mt
+import frontend.parser.down
+import frontend.parser.expr.parse_expr
+import frontend.parser.is_closer
+import frontend.parser.is_eof
+import frontend.parser.is_ident
+import frontend.parser.is_kind
+import frontend.parser.is_opener
+import frontend.parser.is_syntax
+import frontend.parser.item.parse_item
+import frontend.parser.item.parse_type
+import frontend.parser.mk_span
+import frontend.parser.open_text
+import frontend.parser.opener_of
+import frontend.parser.pattern.parse_pattern
+import frontend.parser.peek
+import frontend.parser.raw.begin
+import frontend.parser.raw.finish
+import frontend.parser.raw.intern_tok
+import frontend.parser.raw.kind_of
+import frontend.parser.raw.name_node
+import frontend.parser.raw.node
+import frontend.parser.raw.node_at
+import frontend.parser.raw.node_from
+import frontend.parser.raw.push
+import frontend.parser.raw.span_of
+import frontend.parser.text
+import frontend.parser.tok_at
+import frontend.parser.tok_is
+
+/// `quote { ... }`: a template of literal tokens, balanced groups, `$path`
+/// splices and `$( ... )*` repetitions; `$$` is one literal `$`.
+pub fn parse_quote(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // quote
+    let open_tok = expect(p, "{")?
+    let open_i = p.pos -% 1
+    let saved_base = p.quote_base
+    let n = u32.try_from(p.open_stack.len())?
+    p.quote_base = n -% 1
+    let mark = begin(p)
+    let r = parse_quote_parts(p, "}", open_i)
+    p.quote_base = saved_base
+    let close = r?
+    let parts = finish(p, mark)?
+    node_from(p, start, Kind.Quote(ast.Quote {
+        parts: parts,
+        open_span: open_tok.span,
+        close_span: close.span
+    }))
+}
+
+/// The parts (pushed to the open list) up to the `closer` matching the
+/// opener at flat index `opener` (consumed and returned).
+@recursive(max_depth = 272)
+pub fn parse_quote_parts(p: &mut Parser, closer: []u8, opener: u32) PErr!Token {
+    loop {
+        let c = cur(p)
+        if is_eof(&c) {
+            p.nb.clear()
+            add_bytes(&mut p.nb, "in `quote { ... }`")?
+            return Err(fail_eof(p))
+        }
+        let s = text(p, &c)
+        if is_kind(&c, TokKind.Punct) and is_closer(s) {
+            if s == closer { return advance(p) }
+            if closes_enclosing(p, s) {
+                let o = tok_at(p, opener)
+                clear(p)
+                m(p, "unclosed delimiter `")?
+                mt(p, 0, &o)?
+                m(p, "`")?
+                lab(p, "this delimiter is never closed")?
+                add_bytes(&mut p.sb, "`")?
+                mt(p, 3, &c)?
+                add_bytes(&mut p.sb, "` closes an enclosing delimiter here")?
+                add_bytes(&mut p.nb, "in `quote { ... }`")?
+                emit(p, "S0002", o.span, Some(c.span))?
+                return Err(PErr.Syntax)
+            }
+            clear(p)
+            m(p, "unexpected closing delimiter `")?
+            mt(p, 0, &c)?
+            m(p, "` in `quote { ... }`")?
+            lab(p, "no matching opening delimiter")?
+            return Err(
+                fail_help(
+                    p,
+                    "S0001",
+                    None,
+                    "remove the extra closing delimiter, or open it inside the quote",
+                ),
+            )
+        }
+        if is_kind(&c, TokKind.Punct) and is_opener(s) {
+            // A group nests like a block (D-642): without the level, deep `((..))` in a quote ran the parser out of
+            // stack instead of giving I0102.
+            enter(p)?
+            let oi = p.pos
+            let o = advance(p)?
+            let mark = begin(p)
+            let dl = delim_name(text(p, &o))
+            let closer_s = delim_closer(dl)
+            let cl = parse_quote_parts(p, closer_s, oi)?
+            p.depth -%= 1
+            let inner = finish(p, mark)?
+            let open_id = *p.tokens.get(oi as usize)?
+            let close_id = *p.tokens.get((p.pos -% 1) as usize)?
+            let g = node_at(p, o.span.start, cl.span.end, Kind.QuoteGroup(ast.QuoteGroup {
+                delim: dl,
+                parts: inner,
+                open_tok: TokId { i: open_id },
+                close_tok: TokId { i: close_id },
+            }))?
+            push(p, g)?
+            continue
+        }
+        if tok_is(p, &c, "$") {
+            let d = parse_quote_dollar(p)?
+            push(p, d)?
+            continue
+        }
+        let id = *p.tokens.get(p.pos as usize)?
+        _ = advance(p)?
+        let qt = node(p, c.span, Kind.QuoteTok(ast.QuoteTok { tok: TokId { i: id } }))?
+        push(p, qt)?
+    }
+}
+
+/// `s` closes a delimiter of the quote opened before the innermost one.
+pub fn closes_enclosing(p: &Parser, s: []u8) bool {
+    let want = opener_of(s)
+    var k = p.open_stack.len()
+    if k < 2 { return false }
+    k -= 2
+    loop {
+        if k < (p.quote_base as usize) { return false }
+        if open_text(p, k) == want { return true }
+        if k == 0 { return false }
+        k -= 1
+    }
+}
+
+/// `$$` (a literal `$`), `$( ... )*` or `$path` (D-172).
+pub fn parse_quote_dollar(p: &mut Parser) PErr!NodeId {
+    let dollar = advance(p)?
+    let n = cur(p)
+    if tok_is(p, &n, "$") {
+        let second = advance(p)?
+        let sp = mk_span(p, dollar.span.start, second.span.end)
+        var tk = dollar
+        tk.span = sp
+        let id = ab(u32, p.tk.add(tk))?
+        return node(p, sp, Kind.QuoteTok(ast.QuoteTok { tok: TokId { i: id } }))
+    }
+    if tok_is(p, &n, "(") {
+        enter(p)?
+        let oi = p.pos
+        let o = advance(p)?
+        let mark = begin(p)
+        let cl = parse_quote_parts(p, ")", oi)?
+        let inner = finish(p, mark)?
+        if not at(p, "*") {
+            clear(p)
+            m(p, "`$( ... )` must be followed by `*`")?
+            lab(p, "a repetition is written `$( ... )*`")?
+            return Err(
+                fail_help(
+                    p,
+                    "S0001",
+                    Some(dollar.span),
+                    "write `$( ... )*` to repeat over a comptime slice, or `$$( ... )` for a literal `$` before a group",
+                ),
+            )
+        }
+        let star = advance(p)?
+        p.depth -%= 1
+        let osp = mk_span(p, dollar.span.start, o.span.end)
+        let csp = mk_span(p, cl.span.start, star.span.end)
+        return node_at(p, dollar.span.start, star.span.end, Kind.QuoteRepeat(ast.QuoteRepeat {
+            parts: inner,
+            open_span: osp,
+            close_span: csp,
+        }))
+    }
+    if is_ident(&n) {
+        let t = advance(p)?
+        var path = name_node(p, &t)?
+        loop {
+            let n1 = peek(p, 1)
+            if not (at(p, ".") and (is_ident(&n1) or is_kind(&n1, TokKind.Int))) { break }
+            _ = advance(p)?
+            let nt = advance(p)?
+            let name = intern_tok(p, &nt)?
+            path = node_at(p, t.span.start, nt.span.end, Kind.Field(ast.Field {
+                base: path,
+                name: name,
+                name_span: nt.span,
+                line_start: false,
+            }))?
+        }
+        let pe = span_of(p, path).end
+        return node_at(p, dollar.span.start, pe, Kind.QuoteSplice(ast.QuoteSplice {
+            expr: path,
+            nl_before: dollar.nl_before,
+        }))
+    }
+    clear(p)
+    m(p, "expected a name, `(` or `$` after `$` in `quote`, found ")?
+    if not is_eof(&n) and not tok_is(p, &n, "}") {
+        describe(p, &n)?
+    } else {
+        m(p, "the end of the quote")?
+    }
+    lab(p, "`$` starts a splice here")?
+    Err(
+        fail_help(
+            p,
+            "S0001",
+            Some(dollar.span),
+            "`$x` / `$x.field` splices a comptime value, `$( ... )*` repeats over a comptime slice, and `$$` is a literal `$`",
+        ),
+    )
+}
+
+/// Block contents up to the end: statements and an optional tail, stopping
+/// at the first error (`before`: the diagnostics before the fragment).
+pub fn parse_fragment_stmts(p: &mut Parser, before: usize) PErr!NodeId {
+    let mark = begin(p)
+    var count: u32 = 0
+    while not at_eof(p) {
+        let st = parse_stmt(p)?
+        if (p.ds.len() as usize) > before { return Err(PErr.Syntax) }
+        if st is Some(s) {
+            push(p, s)?
+            count +%= 1
+        }
+    }
+    var tail: ?ExprId = None
+    if count > 0 {
+        let last = *(p.ast.list_scratch(mark).get((count - 1) as usize)
+            ?? return Err(PErr.Internal))
+        if kind_of(p, last) is Kind.ExprStmt(es) {
+            p.ast.abandon(mark +% count -% 1)
+            tail = Some(es.expr)
+        }
+    }
+    let stmts = finish(p, mark)?
+    let end = cur(p).span
+    node_at(p, 0, end.end, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: tail,
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+/// Zero or more items up to the end, stopping at the first error.
+pub fn parse_fragment_items(p: &mut Parser, before: usize) PErr!NodeId {
+    let mark = begin(p)
+    while not at_eof(p) {
+        let it = parse_item(p)?
+        if (p.ds.len() as usize) > before { return Err(PErr.Syntax) }
+        if it is Some(i) {
+            push(p, i)?
+        }
+    }
+    let items = finish(p, mark)?
+    let amark = begin(p)
+    var k: usize = 0
+    while k < p.module_attrs.len() {
+        let a = p.module_attrs[k]
+        push(p, a)?
+        k += 1
+    }
+    let attrs = finish(p, amark)?
+    let end = cur(p).span.end
+    let path = p.path
+    node_at(p, 0, end, Kind.Module(ast.Module {
+        path: path,
+        items: items,
+        attrs: attrs,
+        package_: None,
+        package_span: None,
+        package_seg_spans: ast.NONE,
+        names_env: false,
+        names_embed_dir: false,
+        names_units: false,
+        item_groups: None,
+    }))
+}
+
+/// `parse_fragment`'s kinds (an `AstKind` name, phase 4e/4f).
+pub const FragKind = enum { Expr, Type, Pattern, Block, Stmt, Item, Stmts, Items }
+
+pub fn kind_noun(kind: FragKind) []u8 {
+    match kind {
+        FragKind.Stmts => "statements",
+        FragKind.Items => "items",
+        FragKind.Expr => "expression",
+        FragKind.Stmt => "statement",
+        FragKind.Block => "block",
+        FragKind.Item => "item",
+        FragKind.Type => "type",
+        FragKind.Pattern => "pattern",
+    }
+}
+
+/// Parses exactly one `kind` from the parser's tokens (D-175, D-182): None
+/// after an error (reported to `p.ds`).
+pub fn parse_fragment(p: &mut Parser, kind: FragKind) Abort!?NodeId {
+    p.in_fragment = true
+    let before = p.ds.len() as usize
+    match fragment(p, kind, before) {
+        Ok(n) => {
+            if (p.ds.len() as usize) > before { return Ok(None) }
+            Ok(n)
+        },
+        Err(e) => {
+            if is_syntax(e) { return Ok(None) }
+            Err(down(e))
+        },
+    }
+}
+
+pub fn fragment(p: &mut Parser, kind: FragKind, before: usize) PErr!?NodeId {
+    var nd: ?NodeId = None
+    match kind {
+        FragKind.Expr => { nd = Some(parse_expr(p, 0, false)?) },
+        FragKind.Type => { nd = Some(parse_type(p)?) },
+        FragKind.Pattern => { nd = Some(parse_pattern(p)?) },
+        FragKind.Block => {
+            if not at(p, "{") { return Err(fail_expected(p, "a block `{ ... }`")) }
+            nd = Some(parse_block(p, false, false, None)?)
+        },
+        FragKind.Stmt => {
+            if at_eof(p) { return Err(fail_expected(p, "a statement")) }
+            nd = parse_stmt(p)?
+            if nd.is_none() and (p.ds.len() as usize) == before {
+                return Err(fail_expected(p, "a statement"))
+            }
+        },
+        FragKind.Item => {
+            if at_eof(p) { return Err(fail_expected(p, "an item")) }
+            nd = parse_item(p)?
+            if nd.is_none() and (p.ds.len() as usize) == before {
+                return Err(fail_expected(p, "an item"))
+            }
+        },
+        FragKind.Stmts => { nd = Some(parse_fragment_stmts(p, before)?) },
+        FragKind.Items => { nd = Some(parse_fragment_items(p, before)?) },
+    }
+    if (p.ds.len() as usize) == before and not at_eof(p) {
+        var extra = cur(p)
+        if extra.invisible and tok_is(p, &extra, "(") {
+            extra = peek(p, 1)  // a spliced operand reads as its first token (D-179)
+        }
+        clear(p)
+        m(p, "unexpected ")?
+        describe(p, &extra)?
+        m(p, " after the ")?
+        m(p, kind_noun(kind))?
+        lab(p, "expected the end here")?
+        return Err(
+            fail_help(
+                p,
+                "S0001",
+                None,
+                "remove the extra token, or start a new line for a new statement",
+            ),
+        )
+    }
+    Ok(nd)
+}

@@ -10,7 +10,12 @@
 
 import build.buildcache
 import build.deps
-import build.deps.Graph
+import build.deps.dep_graph
+import build.deps.dep_graph.Graph
+import build.deps.fetch
+import build.deps.lockfile
+import build.deps.packages
+import build.deps.trees
 import build.events
 import build.features
 import build.inputs
@@ -18,13 +23,18 @@ import build.manifest_edit
 import build.manifest_edit.Edit
 import build.mvs
 import build.project
-import build.project.PackageInfo
+import build.project.manifest_read
+import build.project.root_search
+import build.project.search
+import build.project.search.PackageInfo
+import build.project.sections
 import build.vsel
 import build.workspace
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
+import diagnostics.render
 import std.collections.List
 import std.env.Env
 import std.heap
@@ -282,7 +292,7 @@ pub fn refuse(env: &Env, msg: []u8, help: []u8) u8 {
 // `command` run outside a package.
 fn refuse_no_package(env: &Env, command: []u8) Abort!void {
     defer var m = List(u8).init(env.allocator())
-    project.not_in_package(&mut m, command, "")?
+    sections.not_in_package(&mut m, command, "")?
     var e = env.stderr()
     let _ = e.write_all("error: ")
     let _ = e.write_all(&m)
@@ -346,7 +356,7 @@ fn new_here(alloc: mem.Allocator) Here {
 
 // The package around the working directory into `h`; false after an error.
 fn here(env: &Env, ds: &mut Diagnostics, command: []u8, h: &mut Here) Abort!bool {
-    let found = project.find_manifest(env, ds, ".")? ?? {
+    let found = root_search.find_manifest(env, ds, ".")? ?? {
         refuse_no_package(env, command)?
         return Ok(false)
     }
@@ -704,7 +714,7 @@ fn lock_or_restore(env: &Env, ds: &mut Diagnostics, h: &Here, cache: []u8, comma
         "fetch",
         cache,
         false,
-        deps.LockMode.Write,
+        fetch.LockMode.Write,
         false,
         false,
         &[],
@@ -741,14 +751,14 @@ fn run_add_audit(
     if (kind as u8) == (Source.Path as u8) {
         put(&mut pkg_dir, source)?
     } else {
-        defer var lock = deps.Lock.init(env.allocator())
+        defer var lock = lockfile.Lock.init(env.allocator())
         defer var lpath = List(u8).init(env.allocator())
-        deps.join(&mut lpath, h.dir(), "charmi.lock")?
-        if deps.read_lock(env, ds, &lpath, &mut lock)? == deps.LockRead.Good {
-            if deps.lock_get(ds, &lock, name) is Some(lp) {
+        fetch.join(&mut lpath, h.dir(), "charmi.lock")?
+        if lockfile.read_lock(env, ds, &lpath, &mut lock)? == lockfile.LockRead.Good {
+            if lockfile.lock_get(ds, &lock, name) is Some(lp) {
                 defer var cache_dir = List(u8).init(env.allocator())
-                deps.package_cache_dir(env, req.cache, &mut cache_dir)?
-                deps.src_path(&cache_dir, name, ds.get_text(lp.commit), &mut pkg_dir)?
+                fetch.package_cache_dir(env, req.cache, &mut cache_dir)?
+                fetch.src_path(&cache_dir, name, ds.get_text(lp.commit), &mut pkg_dir)?
             }
         }
     }
@@ -826,7 +836,7 @@ fn string_form_url(manifest: []u8, table: []u8, name: []u8, url: &mut List(u8)) 
     let path: [_][]u8 = [table, name]
     if not manifest_edit.lookup_str(manifest, &path, &mut text)? { return Ok(false) }
     defer var req = List(u8).init(url.alloc)
-    let (why, _) = project.split_dep_string(&text, url, &mut req)?
+    let (why, _) = sections.split_dep_string(&text, url, &mut req)?
     Ok(why.len == 0)
 }
 
@@ -950,9 +960,9 @@ fn path_entry(
         not inputs.realpath_now(manifest_dir, &mut real_here) {
         return Ok(refuse(env, "cannot resolve the dependency's directory", "check that it exists"))
     }
-    deps.relpath(&real_dep, &real_here, source)?
+    packages.relpath(&real_dep, &real_here, source)?
     put(value, "{ path = ")?
-    deps.toml_string(&source, value)?
+    lockfile.toml_string(&source, value)?
     put(value, " }")?
     put(shown, "path ")?
     put(shown, &source)?
@@ -1040,17 +1050,17 @@ fn git_entry(
         )?
         put(&mut entry, "@")?
         put(&mut entry, v)?
-        deps.toml_string(&entry, value)?
+        lockfile.toml_string(&entry, value)?
         put(shown, ", tag ")?
         put(shown, v)?
         return Ok(0)
     }
     put(value, "{ git = ")?
-    deps.toml_string(&source, value)?
+    lockfile.toml_string(&source, value)?
     put(value, ", ")?
     put(value, k)?
     put(value, " = ")?
-    deps.toml_string(v, value)?
+    lockfile.toml_string(v, value)?
     put(value, " }")?
     put(shown, ", ")?
     put(shown, k)?
@@ -1072,14 +1082,14 @@ fn last_index(s: []u8, c: u8) ?usize {
 // the exit status.
 fn fetch_mirror(env: &Env, explicit_cache: []u8, url: []u8, mirror: &mut List(u8)) Abort!u8 {
     defer var cache = List(u8).init(env.allocator())
-    deps.package_cache_dir(env, explicit_cache, &mut cache)?
+    fetch.package_cache_dir(env, explicit_cache, &mut cache)?
     defer var why = List(u8).init(env.allocator())
-    match deps.update_mirror(env, &cache, url, mirror, &mut why)? {
-        deps.Git.Ok => Ok(0),
+    match fetch.update_mirror(env, &cache, url, mirror, &mut why)? {
+        fetch.Git.Ok => Ok(0),
         _ => {
             defer var m = List(u8).init(env.allocator())
             put(&mut m, "cannot fetch `")?
-            deps.put_url(&mut m, url)?
+            fetch.put_url(&mut m, url)?
             put(&mut m, "`: ")?
             put(&mut m, &why)?
             Ok(
@@ -1111,8 +1121,8 @@ fn package_name_at(
     }
     defer var commit = List(u8).init(env.allocator())
     defer var why = List(u8).init(env.allocator())
-    match deps.resolve_ref(env, mirror, rk, value, &mut commit, &mut why)? {
-        deps.Git.Ok => {},
+    match fetch.resolve_ref(env, mirror, rk, value, &mut commit, &mut why)? {
+        fetch.Git.Ok => {},
         _ => return Ok(),
     }
     defer var args = List(u8).init(env.allocator())
@@ -1120,8 +1130,8 @@ fn package_name_at(
     put(&mut args, &commit)?
     put(&mut args, ":charmi.toml\x00")?
     defer var text = List(u8).init(env.allocator())
-    match deps.run_git_in_mirror(env, &args, mirror, &mut text, &mut why)? {
-        deps.Git.Ok => {},
+    match fetch.run_git_in_mirror(env, &args, mirror, &mut text, &mut why)? {
+        fetch.Git.Ok => {},
         _ => return Ok(),
     }
     let key: [_][]u8 = ["package", "name"]
@@ -1138,12 +1148,12 @@ fn highest_tag(env: &Env, mirror: []u8, url: []u8, out: &mut List(u8)) Abort!u8 
     put(&mut args, "\x00")?
     defer var got = List(u8).init(env.allocator())
     defer var why = List(u8).init(env.allocator())
-    match deps.run_git(env, &args, "", &mut got, &mut why)? {
-        deps.Git.Ok => {},
+    match fetch.run_git(env, &args, "", &mut got, &mut why)? {
+        fetch.Git.Ok => {},
         _ => {
             defer var m = List(u8).init(env.allocator())
             put(&mut m, "cannot list the tags of `")?
-            deps.put_url(&mut m, url)?
+            fetch.put_url(&mut m, url)?
             put(&mut m, "`: ")?
             put(&mut m, &why)?
             return Ok(
@@ -1159,7 +1169,7 @@ fn highest_tag(env: &Env, mirror: []u8, url: []u8, out: &mut List(u8)) Abort!u8 
     if out.len() == 0 {
         defer var m = List(u8).init(env.allocator())
         put(&mut m, "`")?
-        deps.put_url(&mut m, url)?
+        fetch.put_url(&mut m, url)?
         put(&mut m, "` has no version tag (like v1.2.3)")?
         return Ok(
             refuse(
@@ -1402,20 +1412,20 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
 
     if offline and locked {
         defer var fpath = List(u8).init(env.allocator())
-        let found = project.find_manifest(env, ds, ".")? ?? return Ok(1)
+        let found = root_search.find_manifest(env, ds, ".")? ?? return Ok(1)
         put(&mut fpath, ds.get_text(found))?
         let empty_t = ds.text("")?
-        defer var sp = project.new_search_path(ds.alloc(), &mut ds.pool, empty_t, empty_t)?
-        let mi = project.read_manifest(env, ds, &mut sp, &fpath, false)?
+        defer var sp = search.new_search_path(ds.alloc(), &mut ds.pool, empty_t, empty_t)?
+        let mi = manifest_read.read_manifest(env, ds, &mut sp, &fpath, false)?
         if mi is Some(m) and not ds.has_errors() {
             defer var g = Graph.init(env.allocator())
             if sp.manifests.get(m as usize) is Some(man) {
                 if man.dependencies.len() > 0 or man.dev_dependencies.len() > 0 {
-                    deps.load_for_build(env, ds, &mut sp, m, cache_opt, &mut g)?
+                    dep_graph.load_for_build(env, ds, &mut sp, m, cache_opt, &mut g)?
                 }
             }
             if not ds.has_errors() {
-                let _ = deps.verify_locked_graph(env, ds, &sp, m, &g)?
+                let _ = dep_graph.verify_locked_graph(env, ds, &sp, m, &g)?
             }
         }
         if ds.len() > 0 {
@@ -1432,18 +1442,18 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
             allow_hosts: "",
             pin_names: &[]
         }
-        let mode = if locked { deps.LockMode.Check } else { deps.LockMode.Write }
+        let mode = if locked { fetch.LockMode.Check } else { fetch.LockMode.Write }
         let st = deps.fetch_here(env, ds, "fetch", cache_opt, offline, mode, false, false, &[], q)?
         if st != 0 { return Ok(st) }
     }
 
-    defer var lock = deps.Lock.init(env.allocator())
+    defer var lock = lockfile.Lock.init(env.allocator())
     defer var lpath = List(u8).init(env.allocator())
-    deps.join(&mut lpath, lock_root, "charmi.lock")?
+    fetch.join(&mut lpath, lock_root, "charmi.lock")?
     if not inputs.exists(env, ds, &lpath) {
         return Ok(refuse(env, "no charmi.lock found", "run `charmi fetch` first"))
     }
-    if deps.read_lock(env, ds, &lpath, &mut lock)? != deps.LockRead.Good {
+    if lockfile.read_lock(env, ds, &lpath, &mut lock)? != lockfile.LockRead.Good {
         return Ok(1)
     }
 
@@ -1451,13 +1461,13 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     if explicit_dir.len > 0 {
         put(&mut vendor_dir, explicit_dir)?
     } else {
-        deps.join(&mut vendor_dir, lock_root, "vendor")?
+        fetch.join(&mut vendor_dir, lock_root, "vendor")?
     }
-    if not deps.makedirs(env, &vendor_dir) {
+    if not fetch.makedirs(env, &vendor_dir) {
         return Ok(refuse(env, "cannot create vendor directory", "check permissions"))
     }
     defer var vtxt_path = List(u8).init(env.allocator())
-    deps.join(&mut vtxt_path, &vendor_dir, deps.VENDOR_LIST)?
+    fetch.join(&mut vtxt_path, &vendor_dir, lockfile.VENDOR_LIST)?
     // Only what an earlier `charmi vendor` listed is ever removed: `charmi vendor src` must not wipe src.
     defer var previous = List(u8).init(env.allocator())
     let listed_before = read_vendor_list(env, &vtxt_path, &mut previous)?
@@ -1482,7 +1492,7 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     }
 
     defer var cache = List(u8).init(env.allocator())
-    deps.package_cache_dir(env, cache_opt, &mut cache)?
+    fetch.package_cache_dir(env, cache_opt, &mut cache)?
 
     defer var vendored_names = List(Text).init(env.allocator())
 
@@ -1499,12 +1509,12 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         hash_buf.clear()
         put(&mut hash_buf, ds.get_text(p.hash))?
         src_dir.clear()
-        deps.src_path(&cache, ds.get_text(p.name), ds.get_text(p.commit), &mut src_dir)?
+        fetch.src_path(&cache, ds.get_text(p.name), ds.get_text(p.commit), &mut src_dir)?
         target_dir.clear()
-        deps.join(&mut target_dir, &vendor_dir, ds.get_text(p.name))?
+        fetch.join(&mut target_dir, &vendor_dir, ds.get_text(p.name))?
 
         let already_ok = inputs.isdir_now(env, &target_dir) and
-            deps.content_matches(env, ds, &target_dir, &hash_buf)?
+            trees.content_matches(env, ds, &target_dir, &hash_buf)?
         if not already_ok {
             if not inputs.isdir_now(env, &src_dir) {
                 return Ok(
@@ -1523,9 +1533,9 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
                     put(&mut m, "` is in the way: it is not a package charmi-vendor.txt lists")?
                     return Ok(refuse(env, &m, "move it away and run `charmi vendor` again"))
                 }
-                deps.remove_tree(env, &target_dir)?
+                trees.remove_tree(env, &target_dir)?
             }
-            if not deps.copy_tree(env, ds, &src_dir, &target_dir)? {
+            if not trees.copy_tree(env, ds, &src_dir, &target_dir)? {
                 return Ok(
                     refuse(env, "cannot copy package into vendor directory", "check permissions"),
                 )
@@ -1563,8 +1573,8 @@ pub fn vendor(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
         }
         if not needed and vendor_list_has(&previous, st) {
             target_dir.clear()
-            deps.join(&mut target_dir, &vendor_dir, st)?
-            deps.remove_tree(env, &target_dir)?
+            fetch.join(&mut target_dir, &vendor_dir, st)?
+            trees.remove_tree(env, &target_dir)?
         }
     }
 
@@ -1722,7 +1732,7 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     // The workspace is read on diagnostics of its own: each package's
     // manifest is read again below and reports its notes once.
     defer var pre = Diagnostics.init(env.allocator())
-    if project.find_manifest(env, &mut pre, ".")?.is_none() {
+    if root_search.find_manifest(env, &mut pre, ".")?.is_none() {
         refuse_no_package(env, "tree")?
         return Ok(1)
     }
@@ -1796,17 +1806,17 @@ fn tree(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
 // its dependencies could not be loaded (the errors are in `ds`).
 fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool {
     t.dev = false
-    let found = project.find_manifest(env, ds, dir)? ?? return Ok(false)
+    let found = root_search.find_manifest(env, ds, dir)? ?? return Ok(false)
     defer var fpath = List(u8).init(env.allocator())
     put(&mut fpath, ds.get_text(found))?
     let st = ds.text("")?
-    defer var sp = project.new_search_path(ds.alloc(), &mut ds.pool, st, st)?
-    let mi = project.read_manifest(env, ds, &mut sp, &fpath, false)?
+    defer var sp = search.new_search_path(ds.alloc(), &mut ds.pool, st, st)?
+    let mi = manifest_read.read_manifest(env, ds, &mut sp, &fpath, false)?
     defer var g = Graph.init(env.allocator())
     if mi is Some(m) and not ds.has_errors() {
-        deps.load_for_build(env, ds, &mut sp, m, &t.cache, &mut g)?
+        dep_graph.load_for_build(env, ds, &mut sp, m, &t.cache, &mut g)?
         if t.locked and not ds.has_errors() {
-            let _ = deps.verify_locked_graph(env, ds, &sp, m, &g)?
+            let _ = dep_graph.verify_locked_graph(env, ds, &sp, m, &g)?
         }
         if g.ok and not ds.has_errors() {
             // The resolver leaves the root package without its manifest and edges:
@@ -1867,7 +1877,7 @@ fn tree_of(env: &Env, ds: &mut Diagnostics, dir: []u8, t: &mut Tree) Abort!bool 
 
 fn why_report(
     ds: &Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     target: []u8,
     out: &mut List(u8),
 ) Abort!void {
@@ -1895,7 +1905,7 @@ const MAX_WHY_PATHS: usize = 20
 @recursive(max_depth = 256)
 fn why_dfs(
     ds: &Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     cur: u32,
     target: []u8,
     visited: &mut List(u32),
@@ -1915,7 +1925,7 @@ fn why_dfs(
         *count +%= 1
         if *count > MAX_WHY_PATHS {
             put(out, "... more paths (the first ")?
-            diagnostics.add_u64(out, MAX_WHY_PATHS as u64)?
+            render.add_u64(out, MAX_WHY_PATHS as u64)?
             put(out, " are shown)\n")?
         } else {
             print_why_chain(ds, sp, &path, out)?
@@ -1946,7 +1956,7 @@ fn why_dfs(
 
 fn find_edge_spec(
     ds: &Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     parent_idx: u32,
     child_name: Text,
 ) ?project.DepSpec {
@@ -1966,7 +1976,7 @@ fn find_edge_spec(
 
 fn print_why_chain(
     ds: &Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     chain: []u32,
     out: &mut List(u8),
 ) Abort!void {
@@ -2040,12 +2050,12 @@ fn print_why_chain(
 fn outdated_report(
     env: &Env,
     ds: &mut Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     g: &Graph,
     t: &mut Tree,
 ) Abort!void {
     defer var cache = List(u8).init(env.allocator())
-    deps.package_cache_dir(env, &t.cache, &mut cache)?
+    fetch.package_cache_dir(env, &t.cache, &mut cache)?
     var any = false
     for i in g.packages.as_slice() {
         let p = sp.packages.get(i as usize) ?? continue
@@ -2058,14 +2068,14 @@ fn outdated_report(
         defer var why = List(u8).init(env.allocator())
         defer var refs = List(u8).init(env.allocator())
         let g1 = if t.check {
-            deps.update_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
+            fetch.update_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
         } else {
-            deps.existing_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
+            fetch.existing_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
         }
-        if not deps.is_ok(g1) { continue }
+        if not fetch.is_ok(g1) { continue }
         let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
-        let g2 = deps.run_git_in_mirror(env, args, &mirror, &mut refs, &mut why)?
-        if not deps.is_ok(g2) { continue }
+        let g2 = fetch.run_git_in_mirror(env, args, &mirror, &mut refs, &mut why)?
+        if not fetch.is_ok(g2) { continue }
         defer var names = List(u8).init(env.allocator())
         vsel.release_tags(&refs, &mut names)?
         var same: []u8 = ""
@@ -2144,7 +2154,7 @@ fn package_event_rest(
     if p.url.len != 0 {
         put(&mut t.out, ",\"source\":\"git\",\"url\":")?
         defer var shown = List(u8).init(t.out.alloc)
-        deps.put_url(&mut shown, ds.get_text(p.url))?
+        fetch.put_url(&mut shown, ds.get_text(p.url))?
         events.put_string(&shown, &mut t.out)?
         if p.spec is Some(s) {
             let (kind, value) = project.dep_ref(s)
@@ -2184,15 +2194,15 @@ fn all_digits(s: []u8) bool {
 fn put_ignored_tags(env: &Env, ds: &mut Diagnostics, p: &PackageInfo, t: &mut Tree) Abort!void {
     if p.url.len == 0 { return Ok() }
     defer var cache = List(u8).init(env.allocator())
-    deps.package_cache_dir(env, &t.cache, &mut cache)?
+    fetch.package_cache_dir(env, &t.cache, &mut cache)?
     defer var mirror = List(u8).init(env.allocator())
     defer var why = List(u8).init(env.allocator())
-    let g1 = deps.existing_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
-    if not deps.is_ok(g1) { return Ok() }
+    let g1 = fetch.existing_mirror(env, &cache, ds.get_text(p.url), &mut mirror, &mut why)?
+    if not fetch.is_ok(g1) { return Ok() }
     defer var refs = List(u8).init(env.allocator())
     let args = "for-each-ref\x00--format=%(refname)\x00refs/tags\x00"
-    let g2 = deps.run_git_in_mirror(env, args, &mirror, &mut refs, &mut why)?
-    if not deps.is_ok(g2) { return Ok() }
+    let g2 = fetch.run_git_in_mirror(env, args, &mirror, &mut refs, &mut why)?
+    if not fetch.is_ok(g2) { return Ok() }
     var first = true
     var a: usize = 0
     let all = refs.as_slice()
@@ -2227,7 +2237,7 @@ fn put_ignored_tags(env: &Env, ds: &mut Diagnostics, p: &PackageInfo, t: &mut Tr
 fn branches(
     env: &Env,
     ds: &mut Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     xs: []u32,
     t: &mut Tree,
     level: u64,
@@ -2275,7 +2285,7 @@ fn branches(
 // requirer (manifest `parent`) that turns it on, else ` (optional)`.
 fn put_gate(
     ds: &Diagnostics,
-    sp: &project.SearchPath,
+    sp: &search.SearchPath,
     p: &PackageInfo,
     parent: ?u32,
     out: &mut List(u8),
@@ -2318,7 +2328,7 @@ fn describe(ds: &Diagnostics, p: &PackageInfo, out: &mut List(u8)) Abort!void {
     }
     if p.url.len != 0 {
         put(out, " (git ")?
-        deps.put_url(out, ds.get_text(p.url))?
+        fetch.put_url(out, ds.get_text(p.url))?
         if p.spec is Some(s) {
             let (kind, value) = project.dep_ref(s)
             match kind {
@@ -2359,7 +2369,7 @@ fn shown_path(p: []u8, out: &mut List(u8)) Abort!void {
         return put(out, p)
     }
     defer var rel = List(u8).init(out.alloc)
-    deps.relpath(&parent, &cwd, &mut rel)?
+    packages.relpath(&parent, &cwd, &mut rel)?
     if not eq(&rel, ".") {
         put(out, &rel)?
         put(out, "/")?
@@ -2427,7 +2437,7 @@ fn clean(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
     put(&mut line, "/")?
     if env.fs().stat(&target).is_ok() {
         let (n, size) = buildcache.walk_count(env, &target)?
-        deps.remove_tree(env, &target)?
+        trees.remove_tree(env, &target)?
         if env.fs().stat(&target).is_ok() {
             defer var m = List(u8).init(env.allocator())
             put(&mut m, "cannot remove `")?

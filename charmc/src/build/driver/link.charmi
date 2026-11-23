@@ -1,0 +1,814 @@
+import backend.codegen.startup.wasi_stack_size
+import backend.codegen.valgrind
+import backend.lld
+import backend.staticlink
+import backend.staticlink.dirs
+import build.buildcache
+import build.cheaders
+import build.csources
+import build.deps
+import build.deps.trees
+import build.driver.Result
+import build.driver.codegen.push_io_error
+import build.driver.codegen.write_object
+import build.driver.ld.LTO_LINK_ARGS
+import build.driver.ld.arch_text
+import build.driver.ld.cross_zig_cc
+import build.driver.ld.link_failed
+import build.driver.ld.link_in
+import build.driver.ld.run_capture
+import build.driver.ld.strip
+// link: the link stage and the linker command.
+import build.driver.options.Options
+import build.driver.path_ops.at
+import build.driver.path_ops.is_dir
+import build.driver.settle.target_of
+import build.driver.static_checks.check_c_malloc_family
+import build.driver.static_checks.check_static_symbols
+import build.driver.static_checks.link_args_of
+import build.driver.static_checks.missing_vendored
+import build.driver.static_checks.note_static_inputs
+import build.driver.static_checks.refused_static_libs
+import build.driver.static_checks.refused_system_libs
+import build.driver.static_checks.static_libc
+import build.driver.static_checks.targets_host
+import build.driver.static_checks.uses_c_malloc
+import build.driver.static_checks.vendored_dirs
+import build.targets
+import checkers.stack
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.oom
+import sema.run
+import std.collections.List
+import std.fs
+import std.heap
+import std.io.IoError
+import std.llvm.target
+import std.mem
+import std.process
+import std.str.fmt_u64
+import support.sys
+import tools.targetcmd
+
+// The `link` stage: the `@link` libraries (and libm, D-329), the link
+// arguments; for a static build the libc and symbol checks first.
+// The entries queued so far (`check`, `obj`) upload while it links
+// (D-2440); the `build` entry stored after it goes with the final flush.
+pub fn stage_link(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let up = if opts.use_cache and opts.output.is_some() {
+        buildcache.begin_uploads(env, &opts.remote)
+    } else {
+        None
+    }
+    let r = link_stage(env, opts, res, ds)
+    buildcache.end_uploads(env, &opts.remote, up)
+    r
+}
+
+pub fn link_stage(env: &Env, opts: &Options, res: &mut Result, ds: &mut Diagnostics) Abort!bool {
+    let output = opts.output ?? return Ok(true)
+    defer var libs = List(u8).init(ds.alloc())
+    put(&mut libs, &res.libs)?
+    if not cheaders.word_in(&libs, "m") and res.needs_libm { word(&mut libs, "m")? }
+    defer var largs = List(u8).init(ds.alloc())
+    link_args_of(res, opts, ds, &mut largs)?
+    if not csources.has_native(&largs) {
+        return link_with(env, opts, res, ds, output, &libs, &largs)
+    }
+    // `[build] c_sources` (12h): compiled at
+    // every link, the objects in a directory of their own.
+    let tg0 = opts.target ?? ""
+    if tg0.len > 0 and targets.os_of_triple(tg0) == targets.WASI {
+        let msg = ds.text("`[build] c_sources` is not supported for wasm32-wasi links yet")?
+        let id = ds.error(csources.CODE, msg, None, diagnostics.EMPTY)?
+        let h = ds.text("link dynamically or statically for the host or a native `--target`")?
+        ds.set_help(id, h)
+        return Ok(false)
+    }
+    defer var libc = List(u8).init(ds.alloc())
+    if opts.static ?? false {
+        let lt = static_libc(env, res, opts, ds)?
+        put(&mut libc, ds.get_text(lt))?
+        if libc.len() == 0 { return Ok(false) }
+    }
+    defer var tmp = List(u8).init(ds.alloc())
+    if not temp_dir_or_f0201(env, "charmc-c-", "compiling C sources", &mut tmp, ds)? {
+        return Ok(false)
+    }
+    defer var made = List(u8).init(ds.alloc())
+    defer var full = List(u8).init(ds.alloc())
+    let built = csources.resolve(
+        env,
+        opts,
+        ds,
+        largs.as_slice(),
+        libc.as_slice(),
+        tmp.as_slice(),
+        &mut full,
+        &mut made,
+    )
+    let ok = match built {
+        Ok(true) => link_with(env, opts, res, ds, output, &libs, &full),
+        Ok(false) => Ok(false),
+        Err(e) => Err(e),
+    }
+    csources.remove_made(env, &tmp, &made)
+    ok
+}
+
+// The rest of `stage_link`: the static checks, then the link, with the
+// library words `libs` and the link arguments `largs`.
+pub fn link_with(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    ds: &mut Diagnostics,
+    output: []u8,
+    libs0: []u8,
+    largs0: []u8,
+) Abort!bool {
+    defer var libs = List(u8).init(ds.alloc())
+    put(&mut libs, libs0)?
+    defer var libc = List(u8).init(ds.alloc())
+    defer var args = List(u8).init(ds.alloc())
+    put(&mut args, largs0)?
+    if opts.sanitize_address and not asan_link_supported(opts, ds)? { return Ok(false) }
+    var ok = true
+    if opts.static ?? false {
+        ok = static_checks(env, opts, res, &mut libs, &mut args, &mut libc, ds)?
+    } else {
+        ok = refused_system_libs(&libs, ds)?
+        if ok and targets_host(opts, ds)? {
+            ok = vendored_dirs(env, ds, &libs, staticlink.HOST_TARGET, "", &mut args)?
+        }
+    }
+    let largs = args.as_slice()
+    let tg = opts.target ?? ""
+    if ok and tg.len > 0 and targets.os_of_triple(tg) == targets.WASI {
+        ok = wasi_link(env, res, output, &libs, largs, ds)?
+        return Ok(ok)
+    }
+    if ok {
+        ok = link(
+            env,
+            res.object.as_slice(),
+            res.lto_bitcode.as_slice(),
+            output,
+            libs.as_slice(),
+            opts.target,
+            largs,
+            libc.as_slice(),
+            opts.pie ?? true,
+            opts.debug,
+            ds,
+        )?
+    }
+    Ok(ok)
+}
+
+/// `--sanitize=address` links AddressSanitizer's static runtime over LLVM-libc (decision sanitizers): Linux x86_64
+/// or aarch64 (the targets the runtime is built for; every Linux executable is static); F0104 otherwise.
+pub fn asan_link_supported(opts: &Options, ds: &mut Diagnostics) Abort!bool {
+    let triple = opts.target ?? targets.host_triple_guess()
+    if not valgrind.supported(triple) {
+        let msg = ds.text(
+            "`--sanitize=address` cannot link for this target: AddressSanitizer's static runtime is built for Linux x86_64 and aarch64 only",
+        )?
+        let id = ds.error("F0104", msg, None, diagnostics.EMPTY)?
+        let n = ds.text(
+            "every Charmi executable links statically (no `libasan.so`, no `LD_PRELOAD`); on macOS that waits for the LLVM-libc overlay",
+        )?
+        ds.add_note(id, n)?
+        let h = ds.text(
+            "build for a Linux x86_64 or aarch64 target, or drop `--sanitize=address` (`--emit-obj` still writes the instrumented object)",
+        )?
+        ds.set_help(id, h)
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// `--sanitize=address`: the runtime entry built against `libc` (whole, for its `.preinit_array` start-up) and
+/// `-Wl,--wrap=NAME` for each function it intercepts; F0202 when there is no entry.
+pub fn add_asan_runtime(
+    env: &Env,
+    ds: &mut Diagnostics,
+    arch: []u8,
+    libc: []u8,
+    args: &mut List(u8),
+) Abort!bool {
+    defer var dir = List(u8).init(ds.alloc())
+    if not dirs.find_vendored(env, staticlink.ASAN_RT, arch, libc, &mut dir)? {
+        missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
+        return Ok(false)
+    }
+    defer var path = List(u8).init(ds.alloc())
+    put(&mut path, &dir)?
+    put(&mut path, staticlink.ASAN_WRAP_LIST)?
+    defer var names = List(u8).init(ds.alloc())
+    if env.fs().read_into(&path, &mut names).is_err() {
+        missing_vendored(env, ds, staticlink.ASAN_RT.lib, staticlink.ASAN_RT.builder, arch)?
+        return Ok(false)
+    }
+    word(args, "-Wl,--whole-archive")?
+    word2(args, &dir, "/lib/libclang_rt.asan.a")?
+    word(args, "-Wl,--no-whole-archive")?
+    let text = names.as_slice()
+    var start: usize = 0
+    for i in 0..text.len {
+        if text[i] == '\n' as u8 {
+            if i > start { word2(args, "-Wl,--wrap=", text[start..i])? }
+            start = i + 1
+        }
+    }
+    Ok(true)
+}
+
+// The checks of a static link before it runs (driver.do_stage's link arm).
+pub fn static_checks(
+    env: &Env,
+    opts: &Options,
+    res: &mut Result,
+    libs: &mut List(u8),
+    args: &mut List(u8),
+    libc: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if not refused_static_libs(&libs, ds)? { return Ok(false) }
+    let lt = static_libc(env, res, opts, ds)?
+    put(libc, ds.get_text(lt))?
+    if libc.len() == 0 { return Ok(false) }
+    let ti = target_of(opts, ds)? ?? return Ok(false)
+    let arch = arch_text(ti.arch)
+    if not vendored_dirs(env, ds, &libs, arch, &libc, args)? {
+        return Ok(false)
+    }
+    if opts.sanitize_address and not add_asan_runtime(env, ds, arch, &libc, args)? {
+        return Ok(false)
+    }
+    let largs = args.as_slice()
+    note_static_inputs(env, ds, &libc, arch)?
+    if not check_static_symbols(env, res, arch, &libc, &libs, largs, ds)? {
+        return Ok(false)
+    }
+    if uses_c_malloc(opts) and not check_c_malloc_family(env, &res.object, &libc, ds)? {
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+pub const LIBM_INTRINSICS: [_][]u8 = [
+    "floor",
+    "ceil",
+    "trunc",
+    "round",
+    "roundeven",
+    "fma",
+    "rint",
+    "nearbyint",
+]
+
+/// True if the IR declares an LLVM intrinsic the backend may expand into a
+/// libm call (D-329).
+pub fn needs_libm(ir: []u8) bool {
+    // heap.page(): a leaf `[]u8` helper with a small bounded scratch; its callers sit several layers from an allocator, so a parameter would cascade (kept)
+    var pat = List(u8).init(heap.page())
+    let found = needs_libm_in(ir, &mut pat)
+    pat.deinit()
+    found
+}
+
+pub const LLVM_PREFIXES: [_][]u8 = ["@\"llvm.", "@llvm."]
+
+/// True if `needle` occurs in `hay`.
+pub fn contains(hay: []u8, needle: []u8) bool {
+    if needle.len > hay.len { return false }
+    let last = hay.len - needle.len
+    var i: usize = 0
+    while i <= last {
+        let w = hay.slice(i, i +% needle.len) ?? return false
+        if w == needle { return true }
+        i +%= 1
+    }
+    false
+}
+
+pub fn needs_libm_in(ir: []u8, pat: &mut List(u8)) bool {
+    for name in &LIBM_INTRINSICS {
+        for q in &LLVM_PREFIXES {
+            pat.clear()
+            if pat.extend_from_slice(q).is_err() { return false }
+            if pat.extend_from_slice(name).is_err() { return false }
+            if pat.extend_from_slice(".").is_err() { return false }
+            if contains(ir, &pat) { return true }
+        }
+    }
+    false
+}
+
+/// Python whitespace for `str.split()` / `str.strip()` on ASCII.
+pub fn is_ws(b: u8) bool { b == 32 or (b >= 9 and b <= 13) }
+
+/// The WASI SDK a `wasm32-wasi` build links with (D-1943):
+/// `$CHARMI_WASI_SDK`, else `$XDG_CACHE_HOME/charmc/wasi-sdk`, else
+/// `~/.cache/charmc/wasi-sdk` (where `tools/wasi_sdk.py` installs wasi-sdk
+/// 34); false when it has no `bin/clang`.
+pub fn wasi_sdk(env: &Env, out: &mut List(u8)) Abort!bool {
+    targetcmd.wasi_sdk_path(env, out)
+}
+
+// Links a wasm32-wasi module with the WASI SDK's clang (which runs its
+// wasm-ld against its wasi-libc), the stack sized for `main` (D-1943, D-1944).
+/// The architecture name of the wasm32-wasi entries of the vendored libraries in the cache.
+pub const WASI_VENDORED_TARGET: []u8 = "wasm32"
+
+pub fn wasi_link(
+    env: &Env,
+    res: &Result,
+    output: []u8,
+    libs: []u8,
+    link_args: []u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    defer var sdk = List(u8).init(ds.alloc())
+    if not wasi_sdk(env, &mut sdk)? {
+        if not targetcmd.ensure_wasi_sdk(env, ds)? {
+            return Ok(false)
+        }
+    }
+    if not wasi_sdk(env, &mut sdk)? {
+        let m = ds.mark()
+        ds.push("no WASI SDK to link `wasm32-wasi` with: `")?
+        ds.push(&sdk)?
+        ds.push("/bin/clang` does not exist")?
+        let msg = ds.since(m)
+        let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
+        let h = ds.text(
+            "install it once with `uv run python tools/wasi_sdk.py` (wasi-sdk 34, about 190 MB, into ~/.cache/charmc/wasi-sdk), or name one with `$CHARMI_WASI_SDK`",
+        )?
+        ds.set_help(id, h)
+        return Ok(false)
+    }
+    defer var tmp = List(u8).init(ds.alloc())
+    if not temp_dir_or_f0201(env, "charmc-", "linking", &mut tmp, ds)? {
+        return Ok(false)
+    }
+    // `-L` of the wasm32 entries of the vendored libraries (aws-lc: `awslc_build.py --arch wasm32`)
+    defer var vendored = List(u8).init(ds.alloc())
+    if not vendored_dirs(env, ds, libs, WASI_VENDORED_TARGET, "", &mut vendored)? {
+        return Ok(false)
+    }
+    defer var obj = List(u8).init(ds.alloc())
+    put(&mut obj, &tmp)?
+    put(&mut obj, "/main.o")?
+    var ok = write_object(env, &res.object, &obj, ds)?
+    if ok {
+        errdefer var words = List(u8).init(ds.alloc())
+        word2(&mut words, &sdk, "/bin/clang")?
+        word2(&mut words, "--target=", targets.WASI_LLVM_TRIPLE)?
+        word(&mut words, &obj)?
+        word(&mut words, "-o")?
+        if mem.starts_with(output, "-") {
+            word2(&mut words, "./", output)?
+        } else {
+            word(&mut words, output)?
+        }
+        word(&mut words, staticlink.GC_SECTIONS_CC)?  // wasm-ld's default, said for the output's size
+        put(&mut words, "-Wl,-z,stack-size=")?
+        let ss = wasi_stack_size(res.main_stack.bit_cast(i64))
+        push_dec(&mut words, ss.bit_cast(u64))?
+        words.push(0)?
+        put(&mut words, link_args)?
+        put(&mut words, &vendored)?
+        for lib in cheaders.words(libs) {
+            // aws-lc's wasm32 entry builds no libssl (C++): std.awslc's `@link("ssl")` block asks wasm-ld for nothing.
+            if mem.eql(lib, "ssl") { continue }
+            word2(&mut words, "-l", lib)?
+        }
+        errdefer var text = List(u8).init(ds.alloc())
+        match run_capture(env, &words, &mut text, ds)? {
+            Some(0) => {},
+            Some(code) => {
+                let _ = link_failed(
+                    env,
+                    ds,
+                    code,
+                    words.as_slice(),
+                    text.as_slice(),
+                    Some("wasm32-wasi"),
+                )?
+                ok = false
+            },
+            None => { ok = false },
+        }
+        text.deinit()
+        words.deinit()
+    }
+    _ = env.fs().remove_file(&obj)
+    _ = env.fs().remove_dir(&tmp)
+    Ok(ok)
+}
+
+/// The linker argv into `out` (words, NUL-separated): `$CC` if set and not
+/// blank, else `clang` if on PATH, else `cc`.
+pub fn linker_command(env: &Env, out: &mut List([]u8)) Abort!void {
+    linker_command_for(env, None, out)
+}
+
+/// `linker_command` for a build of `triple`: with no `$CC`, a cross target links with `zig cc` when zig is
+/// on PATH (D-2271: `charmi build --target aarch64-linux` needs no setup).
+pub fn linker_command_for(env: &Env, triple: ?[]u8, out: &mut List([]u8)) Abort!void {
+    out.clear()
+    push_words(env.vars().get("CC") ?? "", out)?
+    if out.len() > 0 { return Ok() }
+    let zig = cross_zig_cc(triple ?? "")
+    if zig.len > 0 and which(env, "zig") {
+        push_words(zig, out)?
+        return Ok()
+    }
+    let w: []u8 = if which(env, "clang") { "clang" } else { "cc" }
+    oom(out.push(w))?
+    Ok()
+}
+
+pub fn push_words(text: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < text.len {
+        while i < text.len and is_ws(at(text, i)) { i += 1 }
+        let s = i
+        while i < text.len and not is_ws(at(text, i)) { i += 1 }
+        if i > s and out.push(text.slice(s, i) ?? "") is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+/// `linker_command` as NUL words.
+pub fn linker_words(env: &Env, out: &mut List(u8)) Abort!void {
+    linker_words_for(env, None, out)
+}
+
+pub fn linker_words_for(env: &Env, triple: ?[]u8, out: &mut List(u8)) Abort!void {
+    defer var cc = List([]u8).init(out.alloc)
+    linker_command_for(env, triple, &mut cc)?
+    for w in cc.as_slice() { cheaders.add_word(out, w)? }
+    Ok()
+}
+
+/// `shutil.which(name) is not None` for a bare name: an executable regular
+/// file in a `$PATH` directory.
+pub fn which(env: &Env, name: []u8) bool {
+    let path = env.vars().get("PATH") ?? return false
+    var cand = List(u8).init(env.allocator())
+    let found = which_in(env, path, name, &mut cand)
+    cand.deinit()
+    found
+}
+
+pub fn which_in(env: &Env, path: []u8, name: []u8, cand: &mut List(u8)) bool {
+    var i: usize = 0
+    while i <= path.len {
+        var j = i
+        while j < path.len and at(path, j) != 58 { j += 1 }
+        cand.clear()
+        let dir = path.slice(i, j) ?? ""
+        let d: []u8 = if dir.len == 0 { "." } else { dir }
+        if cand.extend_from_slice(d).is_err() { return false }
+        if cand.extend_from_slice("/").is_err() { return false }
+        if cand.extend_from_slice(name).is_err() { return false }
+        if env.fs().stat(&cand) is Ok(m) and
+            m.kind().is(fs.FileKind.File) and
+            (m.mode() & 73) != 0 {
+            return true
+        }
+        i = j + 1
+    }
+    false
+}
+
+// The note `command: ` + `shlex.join(cmd)` (`cmd` NUL words).
+pub fn command_note(ds: &mut Diagnostics, id: u32, cmd: []u8) Abort!void {
+    errdefer var j = List(u8).init(ds.alloc())
+    put(&mut j, "command: ")?
+    cheaders.shlex_join(&mut j, cmd)?
+    let t = ds.text(&j)?
+    j.deinit()
+    ds.add_note(id, t)
+}
+
+/// A fresh temporary directory `$TMPDIR/charmc-PID-N` into `out`
+/// (TEMP(8x): not `mkdtemp`'s random names; std.fs has no make_temp_dir yet).
+pub fn make_temp_dir(env: &Env, prefix: []u8, out: &mut List(u8)) bool {
+    make_temp_dir_errno(env, prefix, out) == 0
+}
+
+/// `EEXIST`: another process took the name; the next number is tried.
+pub const EEXIST: i32 = 17
+
+/// `make_temp_dir`: 0, or the errno of the `mkdir` that failed (`out` holds the directory it tried;
+/// `ENOSPC` and `EDQUOT` stop the search at once, only `EEXIST` tries the next name).
+pub fn make_temp_dir_errno(env: &Env, prefix: []u8, out: &mut List(u8)) i32 {
+    let base = env.vars().get("TMPDIR") ?? "/tmp"
+    let b: []u8 = if base.len == 0 { "/tmp" } else { base }
+    for n in 0u64..1000 {
+        out.clear()
+        if out.extend_from_slice(b).is_err() { return ENOMEM }
+        if not mem.ends_with(b, "/") and out.extend_from_slice("/").is_err() { return ENOMEM }
+        if out.extend_from_slice(prefix).is_err() { return ENOMEM }
+        if push_dec(out, process.id() as u64).is_err() { return ENOMEM }
+        if out.extend_from_slice("_").is_err() { return ENOMEM }
+        if push_dec(out, n).is_err() { return ENOMEM }
+        if sys.mkdir_mode(&out, 448) { return 0 }
+        let e = sys.errno()
+        if e != EEXIST { return e }
+    }
+    EEXIST
+}
+
+pub const ENOMEM: i32 = 12
+
+/// `make_temp_dir`, else F0201 ``cannot create a temporary directory for WHAT `DIR`: [Errno N] NAME``
+/// (a full or read-only `$TMPDIR` is a user error, never I0001); false.
+pub fn temp_dir_or_f0201(
+    env: &Env,
+    prefix: []u8,
+    what: []u8,
+    out: &mut List(u8),
+    ds: &mut Diagnostics,
+) Abort!bool {
+    let e = make_temp_dir_errno(env, prefix, out)
+    if e == 0 { return Ok(true) }
+    let m = ds.mark()
+    ds.push("cannot create a temporary directory for ")?
+    ds.push(what)?
+    ds.push(" `")?
+    ds.push(&out)?
+    ds.push("`: ")?
+    push_io_error(ds, IoError.Os(e))?
+    let msg = ds.since(m)
+    let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
+    let h = ds.text("name a writable directory with `$TMPDIR`, or free space in `/tmp`")?
+    ds.set_help(id, h)
+    Ok(false)
+}
+
+pub fn push_dec(out: &mut List(u8), n: u64) mem.AllocError!void {
+    var buf: [20]u8 = [0u8] ** 20
+    out.extend_from_slice(fmt_u64(&mut buf, n))
+}
+
+/// Links `object` into the executable `output`: the object, then
+/// `link_args` (NUL words: `[build] link_args`, `--link-arg`; D-337), then
+/// `-l` for each `@link` library (`libs`, NUL words).  F0201 on failure,
+/// with the linker's output in a note.  A non-empty `libc_dir` makes it a
+/// static link against that LLVM-libc (D-448); `pie` false (`--no-pie`,
+/// D-503) links a non-PIE executable.
+pub fn link(
+    env: &Env,
+    object: []u8,
+    bitcode: []u8,
+    output: []u8,
+    libs: []u8,
+    triple: ?[]u8,
+    link_args: []u8,
+    libc_dir: []u8,
+    pie: bool,
+    debug: bool,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    if is_dir(env, output) {
+        let m = ds.mark()
+        ds.push("cannot write the executable `")?
+        ds.push(output)?
+        ds.push("`: it is a directory")?
+        let msg = ds.since(m)
+        let id = ds.error("F0201", msg, None, diagnostics.EMPTY)?
+        let note = ds.text(
+            "choose another output path with `-o PATH` (or another `[package] name`)",
+        )?
+        ds.add_note(id, note)?
+        return Ok(false)
+    }
+    defer var outp = List(u8).init(ds.alloc())
+    // Never an option of the linker.
+    if mem.starts_with(output, "-") { put(&mut outp, "./")? }
+    put(&mut outp, output)?
+    defer var tmp = List(u8).init(ds.alloc())
+    if not temp_dir_or_f0201(env, "charmc-", "linking", &mut tmp, ds)? {
+        return Ok(false)
+    }
+    defer var obj = List(u8).init(ds.alloc())
+    put(&mut obj, &tmp)?
+    put(&mut obj, "/main.o")?
+    defer var stub = List(u8).init(ds.alloc())
+    defer var args = List(u8).init(ds.alloc())
+    put(&mut args, link_args)?
+    // Without `-g` a static output carries no debug information: the vendored archives' (scudo is built
+    // with its own `-g`) is dropped, for the output's size.
+    if not debug and libc_dir.len > 0 { word(&mut args, staticlink.STRIP_DEBUG_CC)? }
+    let ok = link_in(
+        env,
+        object,
+        bitcode,
+        obj.as_slice(),
+        outp.as_slice(),
+        libs,
+        triple,
+        args.as_slice(),
+        libc_dir,
+        pie,
+        tmp.as_slice(),
+        &mut stub,
+        ds,
+    )
+    if debug and libc_dir.len == 0 and ok is Ok(true) {
+        macos_dsym(env, triple, &tmp, &outp, ds)?
+    }
+    _ = env.fs().remove_file(&obj)
+    if stub.len() > 0 { _ = env.fs().remove_file(&stub) }
+    _ = env.fs().remove_dir(&tmp)
+    ok
+}
+
+// The macOS SDK: `$SDKROOT`, else `xcrun --show-sdk-path`, else the Command Line Tools' SDK.
+pub fn macos_sdk_root(env: &Env, out: &mut List(u8), ds: &mut Diagnostics) Abort!void {
+    let sr = strip(env.vars().get("SDKROOT") ?? "")
+    if sr.len > 0 {
+        put(out, sr)?
+        return Ok()
+    }
+    defer var cmd = List(u8).init(ds.alloc())
+    word(&mut cmd, "xcrun")?
+    word(&mut cmd, "--sdk")?
+    word(&mut cmd, "macosx")?
+    word(&mut cmd, "--show-sdk-path")?
+    defer var text = List(u8).init(ds.alloc())
+    let st = run_capture(env, &cmd, &mut text, ds)?
+    if st is Some(c) and c == 0 {
+        let s = strip(&text)
+        if s.len > 0 {
+            put(out, s)?
+            return Ok()
+        }
+    }
+    put(out, "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")?
+    Ok()
+}
+
+pub fn macos_sdk_version(env: &Env, sdk_root: []u8, out: &mut List(u8)) mem.AllocError!void {
+    defer var p = List(u8).init(out.alloc)
+    p.extend_from_slice(sdk_root)?
+    p.extend_from_slice("/SDKSettings.json")?
+    defer var buf = List(u8).init(out.alloc)
+    if env.fs().read_into(&p, &mut buf).is_err() {
+        out.extend_from_slice(targets.MACOS_MIN)?
+        return Ok()
+    }
+    let data = buf.as_slice()
+    // SDKSettings.json's top-level `"Version":"27.2"` (the SDK version lld records in LC_BUILD_VERSION).
+    let needle: []u8 = "\"Version\":\""
+    if mem.index_of_slice(u8, data, needle) is Some(at_) {
+        let rest = cheaders.sub(data, at_ +% needle.len, data.len)
+        let end = mem.index_of(u8, rest, 34) ?? 0
+        if end > 0 {
+            out.extend_from_slice(cheaders.sub(rest, 0, end))?
+            return Ok()
+        }
+    }
+    out.extend_from_slice(targets.MACOS_MIN)?
+    Ok()
+}
+
+pub fn macos_lld_link(
+    env: &Env,
+    full_triple: []u8,
+    obj_path: []u8,
+    bitcode: []u8,
+    output: []u8,
+    libs: []u8,
+    link_args: []u8,
+    tmpdir: []u8,
+    triple: ?[]u8,
+    ds: &mut Diagnostics,
+) Abort!bool {
+    defer var sdk_root = List(u8).init(ds.alloc())
+    macos_sdk_root(env, &mut sdk_root, ds)?
+    defer var sdk_ver = List(u8).init(ds.alloc())
+    macos_sdk_version(env, &sdk_root, &mut sdk_ver)?
+    defer var overlay = List(u8).init(ds.alloc())
+    // Required: it defines the POSIX names libSystem lacks before macOS 26 (posix_spawn_file_actions_addchdir).
+    if not dirs.find_macos_libc_overlay(env, &mut overlay)? {
+        missing_vendored(
+            env,
+            ds,
+            "llvmlibc",
+            "tools/llvm_libc_overlay_build.py --lto",
+            "aarch64-macos",
+        )?
+        return Ok(false)
+    }
+    defer var bc_path = List(u8).init(ds.alloc())
+    if bitcode.len > 0 {
+        put(&mut bc_path, obj_path)?
+        put(&mut bc_path, ".bc")?
+        if not write_object(env, bitcode, &bc_path, ds)? { return Ok(false) }
+    }
+    defer var cmd = List(u8).init(ds.alloc())
+    let arch = targets.arch_text(targets.arch_of_triple(full_triple))
+    staticlink.macos_lld_link_command(
+        arch,
+        targets.MACOS_MIN,
+        sdk_root.as_slice(),
+        sdk_ver.as_slice(),
+        tmpdir,
+        if bitcode.len > 0 { bc_path.as_slice() } else { obj_path },
+        output,
+        link_args,
+        libs,
+        overlay.as_slice(),
+        if bitcode.len > 0 { LTO_LINK_ARGS } else { "" },
+        &mut cmd,
+    )?
+    defer var text = List(u8).init(ds.alloc())
+    let code = lld.link(ds.alloc(), lld.MACHO, &cmd, &mut text)?
+    if bitcode.len > 0 { _ = env.fs().remove_file(&bc_path) }
+    if code == 0 { return Ok(true) }
+    let _ = link_failed(env, ds, code, &cmd, &text, triple)?
+    Ok(false)
+}
+
+// macOS keeps a `-g` build's DWARF in the object, which the executable's
+// debug map names (`-oso_prefix`: relative to the temporary directory):
+// `dsymutil` copies it into OUTPUT.dSYM before the object is removed.  Only
+// on a macOS host linking for macOS, with dsymutil on PATH (Xcode's tools).
+pub fn macos_dsym(
+    env: &Env,
+    triple: ?[]u8,
+    tmpdir: []u8,
+    output: []u8,
+    ds: &mut Diagnostics,
+) Abort!void {
+    let host = targets.host_triple_guess()
+    if targets.os_of_triple(host) != targets.MACOS { return Ok() }
+    if targets.os_of_triple(triple ?? host) != targets.MACOS { return Ok() }
+    defer var tool = List(u8).init(ds.alloc())
+    let have = match cheaders.which_path(env, "dsymutil", &mut tool) { Ok(b) => b, Err(_) => false }
+    if have {
+        defer var words = List(u8).init(ds.alloc())
+        word(&mut words, &tool)?
+        word2(&mut words, "--oso-prepend-path=", tmpdir)?
+        word(&mut words, output)?
+        word(&mut words, "-o")?
+        put(&mut words, output)?
+        word(&mut words, ".dSYM")?
+        defer var text = List(u8).init(ds.alloc())
+        // a failure leaves the executable without its debug information, nothing worse
+        let _ = run_capture(env, &words, &mut text, ds)?
+    }
+    Ok()
+}
+
+/// Removes the `.dSYM` that macos_dsym made beside `exe`, if any (a
+/// temporary executable of `charmc run` / `charmc test`).
+pub fn remove_dsym(env: &Env, exe: []u8) Abort!void {
+    defer var p = List(u8).init(env.allocator())
+    put(&mut p, exe)?
+    put(&mut p, ".dSYM")?
+    trees.remove_tree(env, &p)?
+    Ok()
+}
+
+pub fn push_word(cmd: &mut List([]u8), w: []u8) Abort!void {
+    oom(cmd.push(w))
+}
+
+// Appends word `w` and its NUL terminator.
+pub fn word(words: &mut List(u8), w: []u8) Abort!void {
+    oom(words.extend_from_slice(w))?
+    oom(words.push(0))
+}
+
+// Appends `a` + `b` as one word.
+pub fn word2(words: &mut List(u8), a: []u8, b: []u8) Abort!void {
+    oom(words.extend_from_slice(a))?
+    word(words, b)
+}
+
+/// The NUL-separated words of `buf` as slices into `out`.
+pub fn split_words(buf: []u8, out: &mut List([]u8)) Abort!void {
+    var i: usize = 0
+    while i < buf.len {
+        var j = i
+        while j < buf.len and at(buf, j) != 0 { j += 1 }
+        push_word(out, buf.slice(i, j) ?? "")?
+        i = j + 1
+    }
+    Ok()
+}
+
+pub fn put(l: &mut List(u8), s: []u8) Abort!void {
+    oom(l.extend_from_slice(s))
+}

@@ -122,7 +122,8 @@ CACHE_FULL_ONLY = (
     "ci.sh", "x", "tools/**", "scripts/**", "bootstrap/**", "tests/run_tests.py",
     "tests/charmc/test_buildcache.py", "tests/charmc/test_remote_cache.py",
     "charmc/src/build/buildcache.charmi", "charmc/src/build/buildstore.charmi", "charmc/src/build/remotecache.charmi",
-    "charmc/src/build/driver.charmi", "charmc/src/cli.charmi", "charmc/src/main.charmi",
+    "charmc/src/build/driver.charmi", "charmc/src/build/driver/**", "charmc/src/cli.charmi", "charmc/src/cli/**",
+    "charmc/src/main.charmi",
 )
 
 

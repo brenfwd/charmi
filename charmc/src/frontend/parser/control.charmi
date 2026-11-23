@@ -1,0 +1,801 @@
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.ExprId
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.lexer.token_list.Token
+import frontend.parser.ASSIGN_TEXTS
+import frontend.parser.Head
+import frontend.parser.Mode
+import frontend.parser.PErr
+// control: blocks, statements and control flow: if, match, select, for, comptime.
+import frontend.parser.Parser
+import frontend.parser.TokKind
+import frontend.parser.accept
+import frontend.parser.advance
+import frontend.parser.at
+import frontend.parser.at_eof
+import frontend.parser.attrs.parse_head_attrs
+import frontend.parser.attrs.reject_non_doc_attrs
+import frontend.parser.attrs.skip_stray_semicolon
+import frontend.parser.closure.say_three
+import frontend.parser.cur
+import frontend.parser.diag.clear
+import frontend.parser.diag.defer_block_method
+import frontend.parser.diag.emit
+import frontend.parser.diag.enter
+import frontend.parser.diag.expect
+import frontend.parser.diag.expect_ident
+import frontend.parser.diag.fail
+import frontend.parser.diag.fail_expected
+import frontend.parser.diag.fail_help
+import frontend.parser.diag.hlp
+import frontend.parser.diag.lab
+import frontend.parser.diag.m
+import frontend.parser.diag.mt
+import frontend.parser.diag.parse_discard
+import frontend.parser.diag.report_help
+import frontend.parser.expr.has_is_conjunct
+import frontend.parser.expr.lower_cond
+import frontend.parser.expr.mk_empty_block
+import frontend.parser.expr.parse_expr
+import frontend.parser.ident_is
+import frontend.parser.is_ident
+import frontend.parser.is_kind
+import frontend.parser.is_test_kw
+import frontend.parser.item.lift_doc_test
+import frontend.parser.item.parse_const_decl
+import frontend.parser.item.parse_type
+import frontend.parser.members.attrs_before_const_ahead
+import frontend.parser.members.is_doc_attr_token
+import frontend.parser.mk_span
+import frontend.parser.one_of
+import frontend.parser.pattern.parse_pattern
+import frontend.parser.peek
+import frontend.parser.postfix.is_block_like
+import frontend.parser.raw.at_resync
+import frontend.parser.raw.begin
+import frontend.parser.raw.caught
+import frontend.parser.raw.close_body
+import frontend.parser.raw.finish
+import frontend.parser.raw.intern_tok
+import frontend.parser.raw.kind_of
+import frontend.parser.raw.mark_entry
+import frontend.parser.raw.node
+import frontend.parser.raw.node_from
+import frontend.parser.raw.point
+import frontend.parser.raw.push
+import frontend.parser.raw.span_of
+import frontend.parser.span_from
+import frontend.parser.start_offset
+import frontend.parser.test_kw_quoted
+import frontend.parser.text
+import frontend.parser.tok_is
+import std.collections.List
+import support.ids
+
+@recursive(max_depth = 272)
+pub fn parse_block(p: &mut Parser, is_unsafe: bool, is_comptime: bool, start: ?u32) PErr!ExprId {
+    enter(p)?
+    let depth = p.depth
+    let head = p.entry_head
+    let open_i = p.pos
+    let open_tok = expect(p, "{")?
+    let st = start ?? open_tok.span.start
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let saved_head = p.head_kw
+    p.head_kw = Head.None
+    let mark = begin(p)
+    var count: u32 = 0
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
+        let pt = point(p)
+        mark_entry(p)
+        match parse_stmt(p) {
+            Ok(s) => {
+                if s is Some(stmt) {
+                    push(p, stmt)?
+                    count +%= 1
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Stmt)?,
+        }
+    }
+    let close = close_body(p, open_i, head)?
+    p.nl_sensitive = saved
+    p.head_kw = saved_head
+    var tail: ?ExprId = None
+    if count > 0 {
+        let ids = p.ast.list_scratch(mark)
+        let last = *ids.get((count - 1) as usize)?
+        if kind_of(p, last) is Kind.ExprStmt(es) {
+            p.ast.abandon(mark +% count -% 1)
+            tail = Some(es.expr)
+        }
+    }
+    let stmts = finish(p, mark)?
+    p.depth = depth -% 1
+    node_from(p, st, Kind.Block(ast.Block {
+        stmts: stmts,
+        tail: tail,
+        end_span: close,
+        is_unsafe: is_unsafe,
+        is_comptime: is_comptime,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}
+
+pub fn parse_stmt(p: &mut Parser) PErr!?NodeId {
+    let t = cur(p)
+    let start = t.span.start
+    if at(p, ";") {
+        skip_stray_semicolon(p)?
+        return Ok(None)
+    }
+    if at(p, "let") { return Ok(Some(parse_let(p)?)) }
+    if at(p, "var") { return Ok(Some(parse_var(p)?)) }
+    if at(p, "const") or (is_doc_attr_token(p) and attrs_before_const_ahead(p)) {
+        // a local `const` takes `///` and `@doc("..")` alike (D-2610)
+        let (doc, attrs) = parse_head_attrs(p)?
+        reject_non_doc_attrs(p, attrs, "a local `const`")?
+        let decl = parse_const_decl(p, start, false, attrs, doc)?
+        let sp = span_of(p, decl)
+        return Ok(Some(node(p, sp, Kind.ConstStmt(ast.ConstStmt { decl: decl }))?))
+    }
+    if at(p, "defer") {
+        // `defer { block }` or `defer <call>` (D-1620): sema checks the call form is a call.
+        _ = advance(p)?
+        if at(p, "unsafe") or at(p, "comptime") {
+            return Err(fail_expected(p, "`{` or a call after `defer`"))
+        }
+        let here = cur(p)
+        let next = peek(p, 1)
+        let body = if at(p, "let") or at(p, "var") {
+            // `defer let x = e` (D-defer-let): sema releases `x` with its type's release method.
+            deferred_binding(p)?
+        } else if at(p, "{") {
+            let b = parse_block(p, false, false, None)?
+            if at(p, ".") { return Err(defer_block_method(p, b)) }
+            b
+        } else if ident_is(p, &here, "_") and tok_is(p, &next, "=") {
+            // `defer _ = <call>`: the call's `E!T` dropped on purpose (L0206)
+            parse_discard(p)?
+        } else {
+            parse_expr(p, 0, false)?
+        }
+        return Ok(Some(node_from(p, start, Kind.Defer(ast.Defer { body: body }))?))
+    }
+    if at(p, "errdefer") {
+        // `errdefer <call>` (phase 5.1, D-290): sema checks it is a call.
+        _ = advance(p)?
+        let call = if at(p, "let") or at(p, "var") {
+            deferred_binding(p)?
+        } else {
+            parse_expr(p, 0, false)?
+        }
+        return Ok(Some(node_from(p, start, Kind.ErrDefer(ast.ErrDefer { call: call }))?))
+    }
+    let n1 = peek(p, 1)
+    let n2 = peek(p, 2)
+    let n3 = peek(p, 3)
+    let c_fn_type = at(p, "extern") and
+        is_kind(&n1, TokKind.Str) and
+        tok_is(p, &n2, "fn") and
+        tok_is(p, &n3, "(")
+    if at(p, "pub") or at(p, "import") or (at(p, "extern") and not c_fn_type) or at(p, "package") {
+        clear(p)
+        m(p, "`")?
+        mt(p, 0, &t)?
+        m(p, "` is only allowed at module level")?
+        return Err(
+            fail_help(
+                p,
+                "S0101",
+                None,
+                "move it to the top level of the file, outside any function",
+            ),
+        )
+    }
+    if at(p, "fn") and is_ident(&n1) {
+        clear(p)
+        m(p, "nested function declarations are not supported; use a closure or a module-level fn")?
+        return Err(
+            fail_help(
+                p,
+                "S0101",
+                None,
+                "move the function to the top level of the file and call it from here",
+            ),
+        )
+    }
+    if at(p, "unsafe") and tok_is(p, &n1, "fn") {
+        clear(p)
+        m(p, "nested function declarations are not supported")?
+        return Err(
+            fail_help(
+                p,
+                "S0101",
+                None,
+                "move the function to the top level of the file and call it from here",
+            ),
+        )
+    }
+    if is_test_kw(p, &t) and is_kind(&n1, TokKind.Str) {
+        if p.ds.is_doc_file(p.file) {
+            // a doc example in a `///` comment inside a body (D-2083)
+            lift_doc_test(p, start, &t, ast.NONE, None)?
+            return Ok(None)
+        }
+        let kw: []u8 = test_kw_quoted(p, &t)
+        clear(p)
+        m(p, kw)?
+        m(p, " blocks are only allowed at module level")?
+        return Err(
+            fail_help(
+                p,
+                "S0101",
+                None,
+                "move the block to the top level of the file, outside any function",
+            ),
+        )
+    }
+    let expr = parse_expr(p, 0, false)?
+    let op = cur(p)
+    if is_kind(&op, TokKind.Punct) and one_of(text(p, &op), &ASSIGN_TEXTS) {
+        _ = advance(p)?
+        let value = parse_expr(p, 0, false)?
+        let o = ast.assign_op(text(p, &op))?
+        return Ok(Some(node_from(p, start, Kind.Assign(ast.Assign {
+                    target: expr,
+                    op: o,
+                    value: value,
+                    op_span: Some(op.span),
+                }))?))
+    }
+    let sp = span_of(p, expr)
+    Ok(Some(node(p, sp, Kind.ExprStmt(ast.ExprStmt { expr: expr }))?))
+}
+
+/// The `let` / `var` of `defer let x = e` / `errdefer var x = e` (D-defer-let).
+pub fn deferred_binding(p: &mut Parser) PErr!NodeId {
+    if at(p, "let") { parse_let(p) } else { parse_var(p) }
+}
+
+pub fn parse_let(p: &mut Parser) PErr!NodeId {
+    let start = advance(p)?.span.start
+    let pattern = parse_pattern(p)?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    _ = expect(p, "=")?
+    let value = parse_expr(p, 0, false)?
+    if not at(p, "else") {
+        return node_from(p, start, Kind.Let(ast.Let {
+            pattern: pattern,
+            ty: ty,
+            value: value,
+            else_: None,
+            else_bind: None,
+            lowered: None,
+        }))
+    }
+    // `let P = e else [|name|] { .. }` (D-1640): checked as `match e { P => {}, _ | name => else-block }`.
+    let else_tok = advance(p)?
+    var else_bind: ?NodeId = None
+    if at(p, "|") {
+        _ = advance(p)?
+        let n = expect_ident(p, "a name for the value that did not match")?
+        if text(p, &n) == "_" {
+            else_bind = Some(node(p, n.span, Kind.WildPat)?)
+        } else {
+            let nm = intern_tok(p, &n)?
+            else_bind = Some(node(p, n.span, Kind.BindPat(ast.BindPat {
+                    name: nm,
+                    hygiene: 0,
+                    mutable: false
+                }))?)
+        }
+        _ = expect(p, "|")?
+    }
+    if not at(p, "{") {
+        return Err(
+            fail_expected(
+                p,
+                "`{` after `else` (the block a `let .. else` runs when the pattern does not match)",
+            ),
+        )
+    }
+    let block = parse_block(p, false, false, None)?
+    let sp = span_from(p, start)
+    let psp = span_of(p, pattern)
+    let hole = mk_empty_block(p, psp)?
+    let other = else_bind ?? node(p, else_tok.span, Kind.WildPat)?
+    let a1 = node(p, psp, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: hole }))?
+    let bsp = span_of(p, block)
+    let a2 = node(p, bsp, Kind.MatchArm(ast.MatchArm { pattern: other, body: block }))?
+    let mark = begin(p)
+    push(p, a1)?
+    push(p, a2)?
+    let arms = finish(p, mark)?
+    let lowered = node(p, sp, Kind.Match(ast.Match { scrutinee: value, arms: arms, origin: 3 }))?
+    node_from(p, start, Kind.Let(ast.Let {
+        pattern: pattern,
+        ty: ty,
+        value: value,
+        else_: Some(block),
+        else_bind: else_bind,
+        lowered: Some(lowered),
+    }))
+}
+
+pub fn parse_var(p: &mut Parser) PErr!NodeId {
+    let start = advance(p)?.span.start
+    if at(p, "(") or at(p, "{") {
+        clear(p)
+        m(
+            p,
+            "`var` declares one name; to take a value apart into mutable locals, write `let (var a, var b) = ..`",
+        )?
+        return Err(fail_help(p, "S0001", None, "declare one name: `var x = 0`"))
+    }
+    let name_tok = expect_ident(p, "variable name")?
+    var ty: ?ExprId = None
+    if accept(p, ":")? { ty = Some(parse_type(p)?) }
+    _ = expect(p, "=")?
+    let value = parse_expr(p, 0, false)?
+    let name = intern_tok(p, &name_tok)?
+    node_from(p, start, Kind.Var(ast.Var {
+        name: name,
+        name_span: name_tok.span,
+        ty: ty,
+        value: value,
+        hygiene: 0,
+    }))
+}
+
+/// The head of `if`/`while`/`match`/`for`: no struct literals unless
+/// parenthesized (spec 2, D-039).
+pub fn parse_head(p: &mut Parser, kw: Head) PErr!ExprId {
+    let saved = p.head_kw
+    p.head_kw = kw
+    let r = parse_expr(p, 0, true)
+    p.head_kw = saved
+    r
+}
+
+/// The head of `if`/`while`/`for` and the block after it; a head ending in
+/// `.. { ... }` with no `{` after it is S0001 at the `..` (D-083).
+pub fn parse_head_and_block(p: &mut Parser, kw: Head) PErr!(ExprId, ExprId) {
+    let h = parse_head(p, kw)?
+    if not at(p, "{") {
+        if kind_of(p, h) is Kind.Binary(b) {
+            let rhs_block = match kind_of(p, b.rhs) {
+                Kind.Block(_) => true,
+                _ => false,
+            }
+            if ast.op_text(b.op) == ".." and rhs_block {
+                let at_sp = b.op_span ?? span_of(p, h)
+                clear(p)
+                m(
+                    p,
+                    match kw {
+                        Head.For => "a `for` range needs an upper bound",
+                        _ => "a range needs an upper bound",
+                    },
+                )?
+                lab(p, "the block after `..` was read as the upper bound, so no body follows")?
+                hlp(
+                    p,
+                    "write both bounds, `a..b` (open ranges `a..` are not supported; decisions D-079, D-083); a block bound is followed by the body: `a..{ n } { ... }`",
+                )?
+                emit(p, "S0001", at_sp, None)?
+                return Ok((b.lhs, b.rhs))
+            }
+        }
+    }
+    let body = parse_block(p, false, false, None)?
+    Ok((h, body))
+}
+
+/// One `if` of an `else if` chain (`parse_if` builds them innermost first).
+pub const IfPart = struct {
+    start: u32,
+    cond: ExprId,
+    then: ExprId,
+    is_comptime: bool,
+}
+
+/// `if` and its `else if` chain, as a loop (D-642: each `else if` is one
+/// level deeper).
+pub fn parse_if(p: &mut Parser, start0: u32, is_comptime0: bool) PErr!ExprId {
+    let depth = p.depth
+    defer var parts = List(IfPart).init(p.ds.alloc())
+    match parse_if_chain(p, start0, is_comptime0, &mut parts) {
+        Ok(else_) => {
+            p.depth = depth
+            var e = else_
+            var k = parts.len()
+            while k > 0 {
+                k -= 1
+                let pt = *(parts.get(k) ?? break)
+                let sp = span_from(p, pt.start)
+                var lowered: ?ExprId = None
+                if not pt.is_comptime and has_is_conjunct(p, pt.cond) {
+                    let esp = mk_span(p, sp.end, sp.end)
+                    let fail = e ?? mk_empty_block(p, esp)?
+                    match lower_cond(p, pt.cond, pt.then, fail, sp) {
+                        Ok(l) => { lowered = l },
+                        Err(err) => {
+                            return Err(err)
+                        },
+                    }
+                }
+                let r = node(p, sp, Kind.If(ast.If {
+                    cond: pt.cond,
+                    then: pt.then,
+                    else_: e,
+                    is_comptime: pt.is_comptime,
+                    lowered: lowered
+                }))
+                match r {
+                    Ok(id) => { e = Some(id) },
+                    Err(err) => {
+                        return Err(err)
+                    },
+                }
+            }
+            parts.deinit()
+            match e {
+                Some(id) => Ok(id),
+                None => Err(PErr.Internal),
+            }
+        },
+        Err(e) => {
+            parts.deinit()
+            Err(e)
+        },
+    }
+}
+
+pub fn parse_if_chain(
+    p: &mut Parser,
+    start0: u32,
+    is_comptime0: bool,
+    parts: &mut List(IfPart),
+) PErr!?ExprId {
+    var start = start0
+    var is_comptime = is_comptime0
+    loop {
+        _ = expect(p, "if")?
+        let (cond, then) = parse_head_and_block(p, Head.If)?
+        match parts.push(IfPart {
+            start: start,
+            cond: cond,
+            then: then,
+            is_comptime: is_comptime
+        }) {
+            Ok(_) => {},
+            Err(_) => return Err(PErr.OutOfMemory),
+        }
+        if not accept(p, "else")? { return Ok(None) }
+        if at(p, "if") {
+            enter(p)?
+            start = start_offset(p)
+            continue
+        }
+        if at(p, "comptime") and tok_is(p, &peek(p, 1), "if") {
+            enter(p)?
+            start = advance(p)?.span.start
+            is_comptime = true
+            continue
+        }
+        if not at(p, "{") { return Err(fail_expected(p, "`{` or `if` after `else`")) }
+        return Ok(Some(parse_block(p, false, false, None)?))
+    }
+}
+
+/// `match e { .. }`; after `comptime` (its start in `comptime_start`), a type match whose arms are types
+/// (`ast.MATCH_TYPES`, D-3011).
+pub fn parse_match(p: &mut Parser, comptime_start: ?u32) PErr!ExprId {
+    let kw = advance(p)?.span.start  // match
+    let start = comptime_start ?? kw
+    let types = comptime_start is Some(_)
+    let scrutinee = parse_head(p, if types { Head.TypeMatch } else { Head.Match })?
+    let head = p.entry_head
+    let open_i = p.pos
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
+        let pt = point(p)
+        mark_entry(p)
+        match parse_arm(p, types) {
+            Ok(arm) => {
+                // charmi0 appends the arm before checking its separator.
+                push(p, arm.0)?
+                var pt2 = pt
+                pt2.list = begin(p)
+                if arm_separator(p, arm.1) is Err(e) {
+                    caught(p, pt2, e, Mode.Arm)?
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Arm)?,
+        }
+    }
+    _ = close_body(p, open_i, head)?
+    let arms = finish(p, mark)?
+    p.nl_sensitive = saved
+    let origin: u8 = if types { ast.MATCH_TYPES } else { 0 }
+    node_from(p, start, Kind.Match(ast.Match { scrutinee: scrutinee, arms: arms, origin: origin }))
+}
+
+pub fn parse_arm(p: &mut Parser, types: bool) PErr!(NodeId, ExprId) {
+    let arm_start = start_offset(p)
+    let pattern = if types { parse_type_arm(p)? } else { parse_pattern(p)? }
+    _ = expect(p, "=>")?
+    let body = parse_expr(p, 0, false)?
+    let arm = node_from(p, arm_start, Kind.MatchArm(ast.MatchArm { pattern: pattern, body: body }))?
+    Ok((arm, body))
+}
+
+/// Whether `t` (followed by `n1`) starts a `select` statement: `select {` or `select biased {` (`select` is a
+/// contextual keyword, so `fiber.select(..)` and a function named `select` keep working; D select-syntax-a).
+pub fn select_follows(p: &Parser, t: &Token, n1: &Token) bool {
+    if not ident_is(p, t, "select") { return false }
+    if tok_is(p, n1, "{") { return true }
+    ident_is(p, n1, "biased") and tok_is(p, &peek(p, 2), "{")
+}
+
+/// `select { arms }` / `select biased { arms }`: arms separated as `match` arms are.
+pub fn parse_select(p: &mut Parser) PErr!ExprId {
+    let start = advance(p)?.span.start  // select
+    let biased = ident_is(p, &cur(p), "biased")
+    if biased { _ = advance(p)? }
+    let head = p.entry_head
+    let open_i = p.pos
+    _ = expect(p, "{")?
+    let saved = p.nl_sensitive
+    p.nl_sensitive = true
+    let mark = begin(p)
+    while not at(p, "}") and not at_eof(p) and not at_resync(p) {
+        let pt = point(p)
+        mark_entry(p)
+        match parse_select_arm(p) {
+            Ok(arm) => {
+                push(p, arm.0)?
+                var pt2 = pt
+                pt2.list = begin(p)
+                if arm_separator(p, arm.1) is Err(e) {
+                    caught(p, pt2, e, Mode.Arm)?
+                }
+            },
+            Err(e) => caught(p, pt, e, Mode.Arm)?,
+        }
+    }
+    _ = close_body(p, open_i, head)?
+    let arms = finish(p, mark)?
+    p.nl_sensitive = saved
+    node_from(p, start, Kind.Select(ast.Select { arms: arms, biased: biased }))
+}
+
+/// One `select` arm: `[let PAT =] OPERATION => body` or `else => body`.
+pub fn parse_select_arm(p: &mut Parser) PErr!(NodeId, ExprId) {
+    let arm_start = start_offset(p)
+    var pattern: ?NodeId = None
+    var head: ?ExprId = None
+    var op = ast.SEL_ELSE
+    if at(p, "else") {
+        _ = advance(p)?
+    } else {
+        let let_tok = cur(p)
+        if at(p, "let") {
+            _ = advance(p)?
+            pattern = Some(parse_pattern(p)?)
+            _ = expect(p, "=")?
+        }
+        let h = parse_expr(p, 0, true)?
+        head = Some(h)
+        op = select_op(p, h)
+        if op == ast.SEL_ELSE { select_arm_error(p, h)? }
+        if pattern.is_some() and op != ast.SEL_RECV {
+            clear(p)
+            m(p, "only a receive arm binds a value")?
+            lab(p, "this operation gives no value to bind")?
+            let help = "remove `let .. =`, or receive with `let v = rx.recv() => ..`"
+            report_help(p, "S0103", let_tok.span, help)?
+        }
+    }
+    _ = expect(p, "=>")?
+    let body = parse_expr(p, 0, false)?
+    let arm = node_from(p, arm_start, Kind.SelectArm(ast.SelectArm {
+        op: op,
+        head: head,
+        pattern: pattern,
+        body: body
+    }))?
+    Ok((arm, body))
+}
+
+/// The `SelectArm.op` of the operation `h` (`SEL_ELSE` when it is none of the arm forms).
+pub fn select_op(p: &Parser, h: ExprId) u8 {
+    let Kind.Call(c) = kind_of(p, h) else { return ast.SEL_ELSE }
+    let nargs = c.args.len
+    match kind_of(p, c.callee) {
+        Kind.Field(f) => {
+            let name = p.ast.name(f.name)
+            if name == "recv" and nargs == 0 { return ast.SEL_RECV }
+            if name == "send" and nargs == 1 { return ast.SEL_SEND }
+            if name == "closed" and nargs == 0 { return ast.SEL_CLOSED }
+        },
+        Kind.Name(n) => {
+            let name = p.ast.name(n.ident)
+            if name == "after" and nargs == 1 { return ast.SEL_AFTER }
+            if name == "at" and nargs == 1 { return ast.SEL_AT }
+        },
+        _ => {},
+    }
+    ast.SEL_ELSE
+}
+
+/// S0103: an arm whose operation is none of the forms a `select` waits on.
+pub fn select_arm_error(p: &mut Parser, h: ExprId) PErr!void {
+    clear(p)
+    m(p, "a `select` arm waits on a channel operation or a timer")?
+    lab(p, "not a `select` operation")?
+    let help =
+        "write `let v = rx.recv()`, `tx.send(v)`, `ch.closed()`, `after(duration)`, `at(instant)` or `else`; to test a condition, put a `match` or `if` in an arm's body"
+    report_help(p, "S0103", span_of(p, h), help)
+}
+
+/// A type match's arm head (D-3011): `_`, or types separated by `|`, each a `LitPat` holding the type expression.
+pub fn parse_type_arm(p: &mut Parser) PErr!NodeId {
+    let t = cur(p)
+    if is_ident(&t) and text(p, &t) == "_" {
+        _ = advance(p)?
+        return node(p, t.span, Kind.WildPat)
+    }
+    let start = start_offset(p)
+    let first = parse_arm_type(p)?
+    if not at(p, "|") and not at(p, ",") { return Ok(first) }
+    let mark = begin(p)
+    push(p, first)?
+    var last = first
+    while at(p, "|") or at(p, ",") {
+        let comma = at(p, ",")
+        if comma { comma_in_type_arm(p, start, last)? }
+        _ = advance(p)?
+        if comma and at(p, "=>") { break }  // `u8 | i8, =>`: a trailing `,`, reported above
+        last = parse_arm_type(p)?
+        push(p, last)?
+    }
+    let alts = finish(p, mark)?
+    node_from(p, start, Kind.OrPat(ast.OrPat { alts: alts }))
+}
+
+/// `comptime match T { u8, i8 => .. }`: S0001 at the `,`, then parsed as `|` (D-3016).
+///
+/// S0001 at the `,` after the arm type `before`, in the arm that starts at
+/// offset `start`.  The help writes the arm with `|`: its text up to
+/// `before` and the names that follow, joined by `,` or `|` (`bool | u8 |
+/// i8`); a `,` right before `=>` is to be removed.
+pub fn comma_in_type_arm(p: &mut Parser, start: u32, before: NodeId) PErr!void {
+    let at_comma = cur(p).span
+    let sp = span_of(p, before)
+    defer var arm = List(u8).init(p.ds.alloc())
+    let src = p.ds.file_text(sp.file)
+    // The arm so far, with an earlier `,` written as ` |`.
+    for c in src.slice(start as usize, sp.end as usize) ?? "T" {
+        let r = if c == (',' as u8) { arm.extend_from_slice(" |") } else { arm.push(c) }
+        if r is Err(_) { return Err(PErr.OutOfMemory) }
+    }
+    let trailing = tok_is(p, &peek(p, 1), "=>")
+    // The names after the comma; a type of several tokens (`std.X`, `[]u8`)
+    // is shown as `..`.
+    var k: u32 = 1
+    var whole = trailing
+    while is_ident(&peek(p, k)) {
+        let name = peek(p, k)
+        let sep = peek(p, k +% 1)
+        let ends = tok_is(p, &sep, "=>")
+        if not ends and not tok_is(p, &sep, ",") and not tok_is(p, &sep, "|") { break }
+        if arm.extend_from_slice(" | ") is Err(_) or
+            arm.extend_from_slice(text(p, &name)) is Err(_) {
+            return Err(PErr.OutOfMemory)
+        }
+        if ends {
+            whole = true
+            break
+        }
+        k +%= 2
+    }
+    if not whole and arm.extend_from_slice(" | ..") is Err(_) { return Err(PErr.OutOfMemory) }
+    clear(p)
+    m(p, "the types of a `comptime match` arm are joined with `|`, not `,`")?
+    if trailing {
+        lab(p, "remove this `,`")?
+        hlp(p, "an arm's types end at `=>`: `")?
+    } else {
+        lab(p, "write `|` here")?
+        hlp(p, "one arm for several types joins them with `|`: `")?
+    }
+    hlp(p, &arm)?
+    hlp(p, " => ..` (decisions D-3011)")?
+    emit(p, "S0001", at_comma, None)
+}
+
+/// One type of a type match's arm: an expression without struct literals that stops before `|`.
+pub fn parse_arm_type(p: &mut Parser) PErr!NodeId {
+    let start = start_offset(p)
+    let ty = parse_expr(p, TYPE_ARM_MIN_BP, true)?
+    node_from(p, start, Kind.LitPat(ast.LitPat { value: ty }))
+}
+
+/// Binds tighter than `|` (`binary_bp`): `u8 | u16` in a type arm is two alternatives.
+pub const TYPE_ARM_MIN_BP: u8 = 8
+
+pub fn arm_separator(p: &mut Parser, body: ExprId) PErr!void {
+    if accept(p, ",")? { return Ok() }
+    if at(p, "}") { return Ok() }
+    if is_block_like(p, body) { return Ok() }
+    let t = cur(p)
+    if is_kind(&t, TokKind.Punct) and one_of(text(p, &t), &ASSIGN_TEXTS) {
+        return Err(arm_assignment(p))
+    }
+    Err(fail_expected(p, "`,` or `}` after match arm"))
+}
+
+/// S0001 at the `=` of `X => a = b,`: an arm's body is an expression, and an assignment is a statement.
+pub fn arm_assignment(p: &mut Parser) PErr {
+    clear(p)
+    let r = say_three(
+        p,
+        "an assignment cannot be a match arm's value",
+        "the arm's value ends before this",
+        "put the assignment in a block: `X => { a = b },`",
+    )
+    if r is Err(e) { return e }
+    fail(p, "S0001", None)  // the help was set above
+}
+
+pub fn parse_for(p: &mut Parser, start: u32, is_comptime: bool) PErr!ExprId {
+    _ = expect(p, "for")?
+    let tk = cur(p)
+    var try_kw: ?Span = None
+    if tok_is(p, &tk, "try") {
+        _ = advance(p)?
+        try_kw = Some(tk.span)
+    }
+    let pattern = parse_pattern(p)?
+    _ = expect(p, "in")?
+    let (it, body) = parse_head_and_block(p, Head.For)?
+    node_from(p, start, Kind.For(ast.For {
+        pattern: pattern,
+        iter: it,
+        body: body,
+        is_comptime: is_comptime,
+        try_kw: try_kw,
+    }))
+}
+
+pub fn parse_comptime(p: &mut Parser, no_struct: bool) PErr!ExprId {
+    let t = advance(p)?  // comptime
+    let start = t.span.start
+    if at(p, "{") { return parse_block(p, false, true, Some(start)) }
+    if at(p, "if") { return parse_if(p, start, true) }
+    if at(p, "for") { return parse_for(p, start, true) }
+    if at(p, "match") { return parse_match(p, Some(start)) }
+    // `comptime expr` is `comptime { expr }` (D-040).
+    let e = parse_expr(p, 0, no_struct)?
+    let ee = span_of(p, e).end
+    let end = mk_span(p, ee, ee)
+    node_from(p, start, Kind.Block(ast.Block {
+        stmts: ast.NONE,
+        tail: Some(e),
+        end_span: end,
+        is_unsafe: false,
+        is_comptime: true,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))
+}

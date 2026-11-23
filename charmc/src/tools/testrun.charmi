@@ -6,14 +6,23 @@
 
 import build.buildcache
 import build.driver
+import build.driver.ld
+import build.driver.link
+import build.driver.options
+import build.driver.path_ops
 import build.events
 import build.inputs
 import build.project
+import build.project.manifest_read
+import build.project.root_search
+import build.project.search
+import build.project.sections
 import build.remotecache
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Diagnostics
 import diagnostics.Text
+import diagnostics.counters
 import diagnostics.oom
 import sema.embed_tests
 import std.collections.List
@@ -66,7 +75,7 @@ pub fn exit_status(ds: &Diagnostics) u8 { ds.exit_status() }
 
 /// `os.path.splitext(os.path.basename(path))[0]`, `a.out` when empty.
 pub fn file_stem(path: []u8) []u8 {
-    let b = driver.basename(path)
+    let b = ld.basename(path)
     var k = b.len
     while k > 0 and b[k - 1] != 46 { k -= 1 }
     var lead: usize = 0
@@ -93,7 +102,7 @@ pub fn selected(module: []u8, name: []u8, filters: [][]u8, exact: bool) Abort!bo
     for f in filters {
         if exact {
             if f == name or f == q.as_slice() or f == l.as_slice() { hit = true }
-        } else if driver.contains(q.as_slice(), f) or driver.contains(l.as_slice(), f) {
+        } else if link.contains(q.as_slice(), f) or link.contains(l.as_slice(), f) {
             hit = true
         }
     }
@@ -434,7 +443,7 @@ pub fn run_one_in(
         paths.push(0)?
     }
     defer var ps = List([]u8).init(text.alloc)
-    driver.split_words(paths.as_slice(), &mut ps)?
+    link.split_words(paths.as_slice(), &mut ps)?
     let pv = *ps.get(0)?
     let po = *ps.get(1)?
     let pe = *ps.get(2)?
@@ -442,7 +451,7 @@ pub fn run_one_in(
     add_dec(&mut idx_s, index)?
     build_exec_words(pv, po, pe, bench_env, runner, exe, idx_s.as_slice(), &mut words)?
     errdefer var argv = List([]u8).init(text.alloc)
-    driver.split_words(words.as_slice(), &mut argv)?
+    link.split_words(words.as_slice(), &mut argv)?
     defer var scratch = text.new_like()
     var c = Command.new(argv.as_slice())
     // The tests do not see the remote cache's credentials (phase 12l).
@@ -592,12 +601,12 @@ pub fn module_files_under(
                 add(&mut full, "/")?
                 add(&mut full, ds.get_text(n))?
                 let nm = ds.get_text(n)
-                if driver.is_dir(env, full.as_slice()) {
+                if path_ops.is_dir(env, full.as_slice()) {
                     if not mem.starts_with(nm, ".") {
                         let t = ds.text(full.as_slice())?
                         subs.push(t)?
                     }
-                } else if mem.ends_with(nm, ".charmi") and driver.is_file(env, full.as_slice()) {
+                } else if mem.ends_with(nm, ".charmi") and path_ops.is_file(env, full.as_slice()) {
                     let t = ds.text(full.as_slice())?
                     out.push(t)?
                 }
@@ -675,15 +684,15 @@ fn select_in(
 ) Abort!Selected {
     if files.len == 0 {
         errdefer var dir = List(u8).init(ds.alloc())
-        let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
+        let found = path_ops.abspath(".", &mut dir) and path_ops.find_manifest(env, &mut dir)
         dir.deinit()
         if not found {
             defer var m = List(u8).init(env.allocator())
-            project.not_in_package(&mut m, "test", "a FILE or a DIR")?
+            sections.not_in_package(&mut m, "test", "a FILE or a DIR")?
             return Ok(Selected.Usage(ds.text(m.as_slice())?))
         }
         // relative to the working directory, so paths print short (as charmi0's)
-        let mt = project.find_manifest(env, ds, ".")?
+        let mt = root_search.find_manifest(env, ds, ".")?
         let mpath = mt?
         defer var mp = List(u8).init(ds.alloc())
         add(&mut mp, ds.get_text(mpath))?
@@ -697,7 +706,7 @@ fn select_in(
         }
     }
     let first = *files.get(0)?
-    if files.len == 1 and driver.is_dir(env, first) {
+    if files.len == 1 and path_ops.is_dir(env, first) {
         errdefer var a = List(u8).init(ds.alloc())
         errdefer var b = List(u8).init(ds.alloc())
         let same = inputs.realpath(ds, first, &mut a) and
@@ -714,7 +723,7 @@ fn select_in(
         add(&mut mp, first)?
         add(&mut mp, "/")?
         add(&mut mp, driver.MANIFEST_NAME)?
-        let is_pkg = driver.is_file(env, mp.as_slice())
+        let is_pkg = path_ops.is_file(env, mp.as_slice())
         if is_pkg {
             let r = package_target(env, ds, mp.as_slice(), std_dir, files_out)?
             return match r {
@@ -737,7 +746,7 @@ fn select_in(
         return Ok(Selected.Usage(ds.since(m)))
     }
     for f in files {
-        if driver.is_dir(env, f) {
+        if path_ops.is_dir(env, f) {
             out.clear()
             let m = ds.mark()
             ds.push("a DIR is tested alone: `")?
@@ -761,21 +770,21 @@ pub fn package_target(
     std_dir: []u8,
     files_out: &mut List(Text),
 ) Abort!?Target {
-    defer var sp = project.search_path_init(ds, std_dir)?
+    defer var sp = root_search.search_path_init(ds, std_dir)?
     let before = ds.error_count()
-    let mi = project.read_manifest(env, ds, &mut sp, manifest_path, false)? ?? return Ok(None)
+    let mi = manifest_read.read_manifest(env, ds, &mut sp, manifest_path, false)? ?? return Ok(None)
     if ds.error_count() != before {
         return Ok(None)
     }
     let none: [_]Text = []
-    project.make_search_path(ds, Some(mi), &mut sp, "", &none)?
-    let _ = project.add_tests_root(env, ds, &mut sp)?
+    root_search.make_search_path(ds, Some(mi), &mut sp, "", &none)?
+    let _ = root_search.add_tests_root(env, ds, &mut sp)?
     let from = files_out.len()
     errdefer var found = List(Text).init(ds.alloc())
     for root in sp.roots.as_slice() {
         let take = match root.kind {
-            project.RootKind.Package => true,
-            project.RootKind.Tests => true,
+            search.RootKind.Package => true,
+            search.RootKind.Tests => true,
             _ => false,
         }
         if not take { continue }
@@ -794,7 +803,7 @@ pub fn package_target(
         }
     }
     found.deinit()
-    let (has_entry, entry) = project.entry_module_file(env, ds, &sp)?
+    let (has_entry, entry) = root_search.entry_module_file(env, ds, &sp)?
     let dir = match sp.the_manifest() { Some(m) => m.dir, None => diagnostics.EMPTY }
     sp.deinit()
     var t = new_target(entry, TargetScope.Package)
@@ -875,7 +884,7 @@ pub const VariantSpec = struct {
 /// slices are views of the command line, which outlives the command.
 pub const TestArgs = struct {
     /// The build flags (`opt_level`, `debug`, `target`, `stdlib`, `link_args`, ...).
-    pub base: driver.Options,
+    pub base: options.Options,
     pub filters: [][]u8,
     pub exact: bool,
     pub no_run: bool,
@@ -1129,10 +1138,10 @@ pub fn run_built(
 // directory itself).
 fn baseline_path(env: &Env, name: []u8, out: &mut List(u8)) Abort!void {
     defer var pre = Diagnostics.init(out.alloc)
-    if project.find_manifest(env, &mut pre, ".")? is Some(m) {
+    if root_search.find_manifest(env, &mut pre, ".")? is Some(m) {
         let at = out.len()
         add(out, pre.get_text(m))?
-        driver.dirname(out)
+        path_ops.dirname(out)
         // The current directory's own manifest: a relative path (`target/bench/NAME.json`).
         let dir = out.as_slice().slice(at, out.len()) ?? ""
         if dir.len == 0 or dir == "." {
@@ -1363,7 +1372,7 @@ fn run_benches(
         benchrun.merge_records(old.as_slice(), &mut saved)?
         defer var dir = List(u8).init(alloc)
         add(&mut dir, path.as_slice())?
-        driver.dirname(&mut dir)
+        path_ops.dirname(&mut dir)
         if make_dirs(env, dir.as_slice()) is Err(_) or
             env.fs().write_file(path.as_slice(), saved.as_slice()) is Err(_) {
             add(stderr, "error: cannot write ")?
@@ -1636,7 +1645,7 @@ fn test_event(
 /// `emit_llvm_path` (a view may borrow from one parameter only).
 // The caller sets `test_files` (`t`'s extra files); `search_paths` come
 // with the command line's flags (`args.base`).
-pub fn test_options(args: &TestArgs, t: &Target) driver.Options {
+pub fn test_options(args: &TestArgs, t: &Target) options.Options {
     var o = args.base
     o.check_only = false
     o.tests = true
@@ -1644,9 +1653,9 @@ pub fn test_options(args: &TestArgs, t: &Target) driver.Options {
     o.bench = args.bench
     o.fuzz = args.fuzz
     o.test_scope = match t.scope {
-        TargetScope.File => driver.TestScope.File,
-        TargetScope.Package => driver.TestScope.Package,
-        TargetScope.Std => driver.TestScope.Std,
+        TargetScope.File => options.TestScope.File,
+        TargetScope.Package => options.TestScope.Package,
+        TargetScope.Std => options.TestScope.Std,
     }
     o.entry_main = t.entry_main
     // `--no-cache` (`args.base`) or not; never with a dump.
@@ -1713,7 +1722,7 @@ pub fn test_target(
     alloc: mem.Allocator,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
-    counts: &mut [diagnostics.COUNTERS]u32,
+    counts: &mut [counters.COUNTERS]u32,
 ) Abort!u8 {
     if args.dump is driver.Dump.Modules {
         return dump_target_modules(env, args, t, path, files, alloc, stdout, stderr)
@@ -1726,7 +1735,7 @@ pub fn test_target(
     }
     defer var tmp = List(u8).init(alloc)
     defer var tmp_ds = Diagnostics.init(alloc)
-    if not driver.temp_dir_or_f0201(
+    if not link.temp_dir_or_f0201(
         env,
         "charmc-test-",
         "the test executable",
@@ -1753,7 +1762,7 @@ pub fn test_target(
         counts,
     )
     _ = env.fs().remove_file(exe.as_slice())
-    driver.remove_dsym(env, exe.as_slice())?
+    link.remove_dsym(env, exe.as_slice())?
     buildcache.remove_tree(env, tmp.as_slice())?
     r
 }
@@ -1769,7 +1778,7 @@ fn test_in_tmp(
     tmp: []u8,
     stdout: &mut List(u8),
     stderr: &mut List(u8),
-    counts: &mut [diagnostics.COUNTERS]u32,
+    counts: &mut [counters.COUNTERS]u32,
 ) Abort!u8 {
     errdefer var emit_buf = List(u8).init(alloc)
     var emit: ?[]u8 = None
@@ -1827,7 +1836,7 @@ fn test_in_tmp(
     }
     tests.deinit()
     dumped.deinit()
-    diagnostics.add_counts(counts, &tds.log.counts)
+    counters.add_counts(counts, &tds.log.counts)
     tds.deinit()
     emit_buf.deinit()
     res?
@@ -1919,7 +1928,7 @@ fn make_dirs(env: &Env, path: []u8) Abort!void {
     while k <= path.len {
         if k == path.len or byte(path, k) == 47 {
             let pre = path.slice(0, k) ?? path
-            if not driver.is_dir(env, pre) and env.fs().create_dir(pre) is Err(_) {
+            if not path_ops.is_dir(env, pre) and env.fs().create_dir(pre) is Err(_) {
                 return Err(Abort.Internal)
             }
         }
@@ -2005,7 +2014,7 @@ fn variant_run(
     for l in own { links.push(l)? }
     va.base.link_args = links.as_slice()
     // A set's cache counts are not reported (`--variants` sets).
-    var counts: [diagnostics.COUNTERS]u32 = [0u32] ** diagnostics.COUNTERS
+    var counts: [counters.COUNTERS]u32 = [0u32] ** counters.COUNTERS
     test_target(env, &va, t, path, files, alloc, &mut cap.out, &mut cap.err, &mut counts)
 }
 
@@ -2114,7 +2123,7 @@ fn run_tests_in(
         }
         errdefer var fl = List([]u8).init(alloc)
         target_files(ds, extra, &t, &mut fl)?
-        var counts: [diagnostics.COUNTERS]u32 = [0u32] ** diagnostics.COUNTERS
+        var counts: [counters.COUNTERS]u32 = [0u32] ** counters.COUNTERS
         let got = test_target(
             env,
             args,
@@ -2210,7 +2219,7 @@ fn apply_child_env(
         add(envb, v)?
         envb.push(0)?
     }
-    driver.split_words(envb.as_slice(), envv)?
+    link.split_words(envb.as_slice(), envv)?
     Ok()
 }
 
@@ -2287,13 +2296,13 @@ fn build_fuzz_env_words(
 fn auto_corpus_dir(env: &Env, t: &Target, path: []u8, always: bool, out: &mut List(u8)) Abort!bool {
     defer var dir = out.new_like()
     add(&mut dir, path)?
-    driver.dirname(&mut dir)
+    path_ops.dirname(&mut dir)
     if dir.len() == 0 { add(&mut dir, ".")? }
     defer var pre = Diagnostics.init(out.alloc)
-    if project.find_manifest(env, &mut pre, dir.as_slice())? is Some(m) {
+    if root_search.find_manifest(env, &mut pre, dir.as_slice())? is Some(m) {
         dir.clear()
         add(&mut dir, pre.get_text(m))?
-        driver.dirname(&mut dir)
+        path_ops.dirname(&mut dir)
     }
     out.clear()
     // Absolute: the test binary runs in its private scratch directory, not the caller's.
@@ -2310,7 +2319,7 @@ fn auto_corpus_dir(env: &Env, t: &Target, path: []u8, always: bool, out: &mut Li
     }
     add(out, "fuzz/corpus")?
     let pkg_scope = match t.scope { TargetScope.Package => true, _ => false }
-    Ok(always or pkg_scope or driver.is_dir(env, out.as_slice()))
+    Ok(always or pkg_scope or path_ops.is_dir(env, out.as_slice()))
 }
 
 fn fnv1a_hash(s: []u8) u64 {
@@ -2445,7 +2454,7 @@ fn spawn_fuzz_worker(
         &mut words,
     )?
     defer var argv = List([]u8).init(alloc)
-    driver.split_words(words.as_slice(), &mut argv)?
+    link.split_words(words.as_slice(), &mut argv)?
     defer var scratch = List(u8).init(alloc)
     var c = Command.new(argv.as_slice())
     defer var envb = List(u8).init(alloc)

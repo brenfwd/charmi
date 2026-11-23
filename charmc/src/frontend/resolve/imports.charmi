@@ -1,0 +1,829 @@
+import build.inputs
+import build.project
+import build.project.search
+import build.project.search.SearchPath
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+// imports: binding imports: plans, item and star imports, failed-import reports.
+import frontend.ast.Ast
+import frontend.ast.ImportDecl
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.lexer.token_list.TokenArena
+import frontend.resolve.ImportSym
+import frontend.resolve.ItemImportSym
+import frontend.resolve.Resolve
+import frontend.resolve.StarImport
+import frontend.resolve.StarKind
+import frontend.resolve.SymKind
+import frontend.resolve.check_item_name
+import frontend.resolve.import_help.CRYPTO_MOVED_HELP
+import frontend.resolve.import_help.moved_crypto_module
+import frontend.resolve.import_help.not_found_error
+import frontend.resolve.import_help.relative_help
+import frontend.resolve.load.Found
+import frontend.resolve.load.find_module
+import frontend.resolve.load.package_dirs
+import frontend.resolve.load.package_error
+import frontend.resolve.load.package_modules
+import frontend.resolve.load.view_of
+import frontend.resolve.mkey
+import frontend.resolve.mod_key
+import frontend.resolve.new_symbol
+import frontend.resolve.visible_from
+import sema.types_preds.primitive
+import std.collections.List
+import std.env.Env
+import support.ids.ModId
+import support.ids.SymId
+
+/// The name an import binds: its alias, else the last path segment.
+pub fn import_name(a: &Ast, d: &ImportDecl) []u8 {
+    if d.alias is Some(x) {
+        return a.name(x)
+    }
+    let segs = a.sym_list(d.path)
+    match segs.get(segs.len -% 1) {
+        Some(x) => a.name(*x),
+        None => "<import>",
+    }
+}
+
+/// The span of the name an import binds, else the whole import's.
+pub fn import_name_span(a: &Ast, d: &ImportDecl, whole: Span) Span {
+    if d.alias_span is Some(x) {
+        return x
+    }
+    let sp = a.span_list(d.seg_spans)
+    match sp.get(sp.len -% 1) {
+        Some(x) => *x,
+        None => whole,
+    }
+}
+
+/// The import path as written: `net.http.client`, `net.http.*`,
+/// `./util`, `../x/y`.
+pub fn import_text(a: &Ast, d: &ImportDecl, out: &mut List(u8)) Abort!void {
+    let segs = a.sym_list(d.path)
+    if not d.relative {
+        var i: usize = 0
+        for x in segs {
+            if i > 0 { out.push(46)? }
+            out.extend_from_slice(a.name(x))?
+            i +%= 1
+        }
+        if d.star { out.extend_from_slice(".*")? }
+        return Ok()
+    }
+    let dotdot = match segs.get(0) {
+        Some(x) => a.name(*x) == "..",
+        None => false,
+    }
+    if not dotdot { out.extend_from_slice("./")? }
+    var j: usize = 0
+    for x in segs {
+        if j > 0 { out.push(47)? }
+        out.extend_from_slice(a.name(x))?
+        j +%= 1
+    }
+    Ok()
+}
+
+/// What `plan_import` decided for one import.
+pub const PlanKind = enum { Module, Item, StarModule, StarPackage, Failed }
+
+/// One import of module `owner`: the module it names (`target`), or the
+/// modules of a package import (`Resolve.plan_modules[mod_start..]`).
+pub const ImportPlan = struct {
+    pub owner: ModId,
+    pub decl: NodeId,
+    pub kind: PlanKind,
+    pub target: ?ModId,
+    pub mod_start: u32,
+    pub mod_len: u32,
+}
+
+/// A module a package import supplies: its short name and module.
+pub const PlanModule = struct {
+    pub name: Text,
+    pub module: ModId,
+}
+
+pub fn import_decl(a: &Ast, n: NodeId) Abort!(ImportDecl, Span) {
+    let node = a.get(n)?
+    match &node.kind {
+        Kind.ImportDecl(d) => Ok((*d, node.span)),
+        _ => Err(Abort.Internal),
+    }
+}
+
+/// N0203: an import binding `name` clashes with `other` (D-105).
+pub fn conflict_error(
+    ds: &mut Diagnostics,
+    name: []u8,
+    span: Span,
+    other: Span,
+    other_what: []u8,
+) Abort!void {
+    let mk = ds.mark()
+    ds.push("the import of `")?
+    ds.push(name)?
+    ds.push("` conflicts with ")?
+    ds.push(other_what)?
+    ds.push(" of `")?
+    ds.push(name)?
+    ds.push("`")?
+    let msg = ds.since(mk)
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push(name)?
+    ds.push("` imported here")?
+    let label = ds.since(m2)
+    let id = ds.error("N0203", msg, Some(span), label)?
+    let m3 = ds.mark()
+    ds.push("`")?
+    ds.push(name)?
+    ds.push("` also bound here")?
+    let sec = ds.since(m3)
+    ds.add_secondary(id, other, sec)?
+    let help = ds.text("use `as` to import it under another name")?
+    ds.set_help(id, help)
+    Ok()
+}
+
+/// `import a.b` / `import a.b as x`: binds the module's name in `owner`
+/// (N0002 for a built-in type name, N0203 for a clash).
+pub fn bind_module_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let nm = import_name(a, &d)
+    let name = ds.text(nm)?
+    let nspan = import_name_span(a, &d, dspan)
+    if not check_item_name(ds, name, nspan)? { return Ok() }
+    let m = plan.owner
+    if r.lookup(m, nm) is Some(prev) {
+        let p = *r.sym(prev)?
+        match p.kind {
+            SymKind.Import(pi) => {
+                if pi.target.is_some() and pi.target == plan.target { return Ok() }
+                let pspan = a.span(p.decl)?
+                if pspan.start > dspan.start {
+                    return conflict_error(ds, nm, pspan, dspan, "another import")
+                }
+                return conflict_error(ds, nm, dspan, p.name_span, "another import")
+            },
+            _ => return conflict_error(ds, nm, dspan, p.name_span, "the declaration"),
+        }
+    }
+    let s = r.add_sym(new_symbol(name, dspan, plan.decl, Some(d.head), SymKind.Import(ImportSym {
+        target: plan.target
+    })))?
+    let k = r.intern(nm)?
+    let w = r.sym_mut(s)?
+    w.module = Some(m)
+    if r.symbols.insert(mod_key(m, k), s) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    r.order.push(mod_key(m, s.raw()))?
+    r.imports.push(mod_key(m, s.raw()))
+}
+
+pub fn has_macro_items(r: &Resolve, a: &Ast, m: ModId) bool {
+    let ms = r.module(m) ?? return false
+    let node = a.get(ms.module) ?? return false
+    let items = match &node.kind {
+        Kind.Module(md) => md.items,
+        _ => return false,
+    }
+    for it in a.list(items) {
+        if a.get(it) is Some(n) and &n.kind is Kind.MacroItem(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// `net.http`, `<DIR>` for modules directly under a root, `std` for every
+/// standard-library module (D-368).
+pub fn package_label(r: &Resolve, ds: &mut Diagnostics, m: ModId) Abort!Text {
+    let ms = *r.module(m)?
+    if ms.is_std { return ds.text("std") }
+    if ms.package_path.len > 0 { return Ok(ms.package_path) }
+    let mk = ds.mark()
+    ds.push("<")?
+    if ms.root_dir.len > 0 {
+        ds.push_text(ms.root_dir)?
+    } else {
+        // TEMP(8f): os.path.dirname of the path; 8f's pathx replaces it.
+        let p = ds.get_text(ms.path)
+        var cut: usize = 0
+        var i: usize = 0
+        for c in p {
+            if c == 47 { cut = i }
+            i +%= 1
+        }
+        let mk2 = ds.mark()
+        let _ = mk2
+        ds.push_text(Text { start: ms.path.start, len: u32.try_from(cut) ?? 0 })?
+    }
+    ds.push(">")?
+    Ok(ds.since(mk))
+}
+
+/// N0101 for importing an item the importer cannot see (D-086, D-104).
+pub fn report_private(
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    s: SymId,
+    target: ModId,
+    span: Span,
+) Abort!void {
+    let x = *r.sym(s)?
+    let t = *r.module(target)?
+    let mk = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    if x.pub_package {
+        let label_text = package_label(r, ds, target)?
+        let _ = label_text
+    }
+    ds.reset(mk)
+    if x.pub_package {
+        let pl = package_label(r, ds, target)?
+        let m1 = ds.mark()
+        ds.push("`")?
+        ds.push_text(x.name)?
+        ds.push("` is visible only in package `")?
+        ds.push_text(pl)?
+        ds.push("`")?
+        let msg = ds.since(m1)
+        let label = ds.text("package-private item")?
+        let id = ds.error("N0101", msg, Some(span), label)?
+        let m2 = ds.mark()
+        ds.push("`")?
+        ds.push_text(x.name)?
+        ds.push("` defined here")?
+        let sec = ds.since(m2)
+        ds.add_secondary(id, x.name_span, sec)?
+        let m3 = ds.mark()
+        ds.push("declare it `pub` in `")?
+        ds.push_text(t.path)?
+        ds.push("` to use it from other packages")?
+        let help = ds.since(m3)
+        ds.set_help(id, help)
+        return Ok()
+    }
+    let m1 = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    ds.push("` is private to module `")?
+    ds.push_text(t.module_path)?
+    ds.push("`")?
+    let msg = ds.since(m1)
+    let label = ds.text("private item")?
+    let id = ds.error("N0101", msg, Some(span), label)?
+    let m2 = ds.mark()
+    ds.push("`")?
+    ds.push_text(x.name)?
+    ds.push("` defined here")?
+    let sec = ds.since(m2)
+    ds.add_secondary(id, x.name_span, sec)?
+    let m3 = ds.mark()
+    ds.push("declare it `pub` in `")?
+    ds.push_text(t.path)?
+    ds.push("` to use it from other modules")?
+    let help = ds.since(m3)
+    ds.set_help(id, help)
+    Ok()
+}
+
+/// Records an on-demand import of `plan.owner`.
+pub fn bind_star_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+    mods: []PlanModule,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let star_index = u32.try_from(r.stars.len())?
+    let is_module = match plan.kind {
+        PlanKind.StarModule => true,
+        _ => false,
+    }
+    if is_module {
+        return Ok(r.stars.push(StarImport {
+                owner: plan.owner,
+                decl: plan.decl,
+                kind: StarKind.Module,
+                package_: EMPTY,
+                target: plan.target
+            })?)
+    }
+    let mk = ds.mark()
+    var i: usize = 0
+    for x in a.sym_list(d.path) {
+        if i > 0 { ds.push(".")? }
+        ds.push(a.name(x))?
+        i +%= 1
+    }
+    let pkg = ds.since(mk)
+    for pm in mods {
+        let s = r.add_sym(new_symbol(pm.name, dspan, plan.decl, None, SymKind.Import(ImportSym {
+            target: pm.module
+        })))?
+        let w = r.sym_mut(s)?
+        w.module = plan.owner
+        let k = r.intern(ds.get_text(pm.name))?
+        if r.star_modules.insert(mkey(star_index, k), s) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok(r.stars.push(StarImport {
+            owner: plan.owner,
+            decl: plan.decl,
+            kind: StarKind.Package,
+            package_: pkg,
+            target: None
+        })?)
+}
+
+/// The texts of `segs` joined by `sep`, appended to `out`.
+pub fn join_segs(ds: &Diagnostics, segs: []Text, sep: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    for s in segs {
+        if i > 0 { out.extend_from_slice(sep)? }
+        out.extend_from_slice(ds.get_text(s))?
+        i +%= 1
+    }
+    Ok()
+}
+
+pub const NO_SEGS: [0]Text = [EMPTY] ** 0
+
+pub const NO_PLAN_MODS: [0]PlanModule = [PlanModule { name: EMPTY, module: 0 }] ** 0
+
+/// The segments of module `m`.
+pub fn segs_of(r: &Resolve, m: ModId) []Text {
+    let ms = r.module(m) ?? return &NO_SEGS
+    let a = ms.segs_start as usize
+    r.segs.as_slice().slice(a, a + (ms.segs_len as usize)) ?? &NO_SEGS
+}
+
+/// A run of `Resolve.segs` holding `xs`.
+pub fn seg_run(r: &mut Resolve, xs: []Text) Abort!(u32, u32) {
+    let a = u32.try_from(r.segs.len())?
+    let n = u32.try_from(xs.len)?
+    r.segs.extend_from_slice(xs)?
+    Ok((a, n))
+}
+
+/// The real path of `path` as a text (the path itself when it cannot be
+/// resolved).
+pub fn real_text(ds: &mut Diagnostics, path: Text) Abort!Text {
+    defer var b = List(u8).init(ds.alloc())
+    errdefer var given = List(u8).init(ds.alloc())
+    given.extend_from_slice(ds.get_text(path))?
+    let ok = inputs.realpath(ds, &given, &mut b)
+    given.deinit()
+    let t = if ok { ds.text(&b)? } else { path }
+    Ok(t)
+}
+
+/// The segments of a root's dotted prefix.
+pub fn prefix_segs(ds: &Diagnostics, prefix: Text, out: &mut List(Text)) Abort!void {
+    let p = ds.get_text(prefix)
+    if p.len == 0 { return Ok() }
+    var start: usize = 0
+    var i: usize = 0
+    for c in p {
+        if c == 46 {
+            out.push(Text {
+                start: prefix.start +% (start).truncate(u32),
+                len: (i -% start).truncate(u32)
+            })?
+            start = i +% 1
+        }
+        i +%= 1
+    }
+    Ok(out.push(Text {
+            start: prefix.start +% (start).truncate(u32),
+            len: (p.len -% start).truncate(u32)
+        })?)
+}
+
+/// `Text` of the directory of `t` (`os.path.dirname`; empty without `/`).
+pub fn dirname_text(ds: &Diagnostics, t: Text) Text {
+    var cut: u32 = 0
+    var i: u32 = 0
+    for c in ds.get_text(t) {
+        if c == 47 { cut = i }
+        i +%= 1
+    }
+    Text { start: t.start, len: cut }
+}
+
+/// The import declaration's path as texts of the pool.
+pub fn decl_segs(a: &Ast, ds: &mut Diagnostics, d: &ImportDecl, out: &mut List(Text)) Abort!void {
+    for s in a.sym_list(d.path) {
+        let t = ds.text(a.name(s))?
+        out.push(t)?
+    }
+    Ok()
+}
+
+/// I0002 for a `pub` on-demand import (`star`) or single-item import.
+pub fn i0002(a: &Ast, ds: &mut Diagnostics, d: &ImportDecl, span: Span, star: bool) Abort!void {
+    errdefer var b = List(u8).init(ds.alloc())
+    import_text(a, d, &mut b)?
+    let it = ds.text(&b)?
+    b.deinit()
+    let mk = ds.mark()
+    if star {
+        ds.push("an on-demand import cannot be `pub`: `import ")?
+    } else {
+        ds.push("a single item cannot be re-exported: `import ")?
+    }
+    ds.push_text(it)?
+    ds.push("`")?
+    let msg = ds.since(mk)
+    let label = ds.text(if star { "re-exports names" } else { "re-exports an item" })?
+    let id = ds.error("I0002", msg, Some(span), label)?
+    let help = if star {
+        ds.text("only a module import (`pub import a.b`) can be re-exported")?
+    } else {
+        ds.text(
+            "only a module import (`pub import a.b`) can be re-exported; import the item where it is used",
+        )?
+    }
+    ds.set_help(id, help)
+    Ok()
+}
+
+/// Resolves import `decl` of module `m` to a module, an item of a module
+/// or a package (loading what it names), reporting N0201 / I0002.
+pub fn plan_import(
+    env: &Env,
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    sp: &SearchPath,
+    m: ModId,
+    decl: NodeId,
+) Abort!ImportPlan {
+    let (d, span) = import_decl(a, decl)?
+    let plan = ImportPlan {
+        owner: m,
+        decl: decl,
+        kind: PlanKind.Failed,
+        target: None,
+        mod_start: 0,
+        mod_len: 0
+    }
+    if d.relative {
+        errdefer var b = List(u8).init(ds.alloc())
+        import_text(a, &d, &mut b)?
+        let it = ds.text(&b)?
+        b.deinit()
+        let mk = ds.mark()
+        ds.push("relative imports were removed: `import ")?
+        ds.push_text(it)?
+        ds.push("`")?
+        let msg = ds.since(mk)
+        let label = ds.text("relative import")?
+        let help = relative_help(env, r, ds, a, sp, &d, m)?
+        let id = ds.error("N0201", msg, Some(span), label)?
+        ds.set_help(id, help)
+        return Ok(plan)
+    }
+    defer var segs = List(Text).init(ds.alloc())
+    decl_segs(a, ds, &d, &mut segs)?
+    plan_segs(env, r, ds, a, tk, sp, &d, span, &segs, plan, m)
+}
+
+pub fn plan_segs(
+    env: &Env,
+    r: &mut Resolve,
+    ds: &mut Diagnostics,
+    a: &mut Ast,
+    tk: &mut TokenArena,
+    sp: &SearchPath,
+    d: &ImportDecl,
+    span: Span,
+    segs: []Text,
+    plan0: ImportPlan,
+    importer: ModId,
+) Abort!ImportPlan {
+    var plan = plan0
+    if segs.len == 0 { return Ok(plan) }
+    let exported = d.head.is_pub or d.head.pub_package
+    if d.star {
+        let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), Some(importer))?
+        if exists {
+            plan.kind = PlanKind.StarModule
+            plan.target = ms
+        } else {
+            errdefer var dirs = List(Found).init(ds.alloc())
+            importer_dirs(env, r, ds, sp, segs, importer, &mut dirs)?
+            if dirs.len() == 0 {
+                dirs.deinit()
+                not_found_error(env, r, ds, sp, span, segs, Some(importer))?
+                return Ok(plan)
+            }
+            plan.kind = PlanKind.StarPackage
+            let (s0, n0) = package_modules(env, r, ds, a, tk, sp, segs, &dirs, span, importer)?
+            dirs.deinit()
+            plan.mod_start = s0
+            plan.mod_len = n0
+        }
+        if exported { i0002(a, ds, d, span, true)? }
+        return Ok(plan)
+    }
+    let (exists, ms) = find_module(env, r, ds, a, tk, sp, segs, Some(span), Some(importer))?
+    if exists {
+        plan.kind = PlanKind.Module
+        plan.target = ms
+        return Ok(plan)
+    }
+    if segs.len >= 2 {
+        let prefix = segs.slice(0, segs.len - 1) ?? segs
+        let (pexists, pms) = find_module(env, r, ds, a, tk, sp, prefix, Some(span), Some(importer))?
+        if pexists {
+            plan.kind = PlanKind.Item
+            plan.target = pms
+            if exported { i0002(a, ds, d, span, false)? }
+            return Ok(plan)
+        }
+    }
+    errdefer var dirs2 = List(Found).init(ds.alloc())
+    importer_dirs(env, r, ds, sp, segs, importer, &mut dirs2)?
+    let first = match dirs2.get(0) {
+        Some(f) => Some(*f),
+        None => None,
+    }
+    dirs2.deinit()
+    // `import util` (or `import com.github.foo.util` / `import alias`) of a
+    // dependency whose root holds `<pkg>.charmi` (what `charmi new util --lib`
+    // makes): that module, as in the package itself (D-2022).
+    if first is Some(f) and segs.len >= 1 {
+        let rt_prefix = match sp.roots.get(f.root as usize) {
+            Some(rt) => rt.prefix,
+            None => diagnostics.EMPTY,
+        }
+        defer var lib_segs = List(Text).init(ds.alloc())
+        lib_segs.extend_from_slice(segs)?
+        if rt_prefix.len != 0 {
+            lib_segs.push(rt_prefix)?
+        } else if segs.len == 1 {
+            lib_segs.push(*(segs.get(0) ?? return Ok(plan)))?
+        }
+        if lib_segs.len() > segs.len {
+            let (lexists, lms) = find_module(
+                env,
+                r,
+                ds,
+                a,
+                tk,
+                sp,
+                lib_segs.as_slice(),
+                Some(span),
+                Some(importer),
+            )?
+            if lexists {
+                plan.kind = PlanKind.Module
+                plan.target = lms
+                return Ok(plan)
+            }
+        }
+        if segs.len == 1 {
+            let one = *(segs.get(0) ?? return Ok(plan))
+            let twice: [_]Text = [one, one]
+            if rt_prefix.len == 0 or ds.get_text(rt_prefix) != ds.get_text(one) {
+                let (lexists, lms) = find_module(
+                    env,
+                    r,
+                    ds,
+                    a,
+                    tk,
+                    sp,
+                    &twice,
+                    Some(span),
+                    Some(importer),
+                )?
+                if lexists {
+                    plan.kind = PlanKind.Module
+                    plan.target = lms
+                    return Ok(plan)
+                }
+            }
+        }
+    }
+    if first is Some(f) {
+        package_error(env, ds, span, segs, f.path)?
+        return Ok(plan)
+    }
+    not_found_error(env, r, ds, sp, span, segs, importer)?
+    Ok(plan)
+}
+
+/// `search.package_dirs(segs, view_of(importer))`.
+pub fn importer_dirs(
+    env: &Env,
+    r: &Resolve,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    segs: []Text,
+    importer: ModId,
+    out: &mut List(Found),
+) Abort!void {
+    defer var view = List(search.ViewEntry).init(ds.alloc())
+    view_of(r, sp, importer, &mut view)?
+    package_dirs(env, ds, sp, segs, &view, out)
+}
+
+/// `import a.b.Item`: N0001 / N0101 for a missing / invisible item, N0203
+/// for a clash (D-103, D-105).
+pub fn bind_item_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let paths = a.sym_list(d.path)
+    let item_sym = *paths.get(paths.len -% 1)?
+    let item_name = a.name(item_sym)
+    let item = ds.text(item_name)?
+    let nm = import_name(a, &d)
+    let name = ds.text(nm)?
+    let nspan = import_name_span(a, &d, dspan)
+    if not check_item_name(ds, name, nspan)? { return Ok() }
+    var target_sym: ?SymId = None
+    var pending = false
+    if plan.target is Some(target) {
+        let found = r.lookup(target, item_name)
+        let sps = a.span_list(d.seg_spans)
+        let item_span = match sps.get(sps.len -% 1) {
+            Some(x) => *x,
+            None => dspan,
+        }
+        match found {
+            None => {
+                if has_macro_items(r, a, target) {
+                    pending = true
+                } else {
+                    let t = *r.module(target)?
+                    errdefer var b = List(u8).init(ds.alloc())
+                    import_text(a, &d, &mut b)?
+                    let it = ds.text(&b)?
+                    b.deinit()
+                    let mk = ds.mark()
+                    ds.push("cannot find `")?
+                    ds.push_text(item)?
+                    ds.push("` in module `")?
+                    ds.push_text(t.module_path)?
+                    ds.push("` (and there is no module `")?
+                    ds.push_text(it)?
+                    ds.push("`)")?
+                    let msg = ds.since(mk)
+                    let label = ds.text("not found in this module")?
+                    let id = ds.error("N0001", msg, Some(item_span), label)?
+                    item_help(r, a, ds, target, item_name, id)?
+                    if ds.get_text(t.module_path) == "std.crypto" and
+                        moved_crypto_module(item_name) {
+                        let h = ds.text(CRYPTO_MOVED_HELP)?
+                        ds.set_help(id, h)
+                    }
+                }
+            },
+            Some(f) => {
+                if not visible_from(r, ds, f, plan.owner) {
+                    report_private(r, ds, f, target, item_span)?
+                }
+                target_sym = Some(f)
+            },
+        }
+    }
+    let m = plan.owner
+    if r.lookup(m, nm) is Some(prev) {
+        if Some(prev) == target_sym { return Ok() }
+        let p = *r.sym(prev)?
+        let pspan = a.span(p.decl) ?? p.name_span
+        let is_import = match p.kind {
+            SymKind.Import(_) => true,
+            _ => false,
+        }
+        if is_import and pspan.start > dspan.start {
+            let key = mod_key(m, pspan.start)
+            var known = false
+            for c in r.clash_reported.as_slice() {
+                if c == key { known = true }
+            }
+            if not known {
+                r.clash_reported.push(key)?
+                conflict_error(ds, nm, pspan, dspan, "another import")?
+            }
+        } else {
+            let what: []u8 = if is_import { "another import" } else { "the declaration" }
+            return conflict_error(ds, nm, dspan, p.name_span, what)
+        }
+    }
+    if r.item_import(m, nm) is Some(first) {
+        let fx = *r.sym(first)?
+        let ft = match fx.kind {
+            SymKind.ItemImport(ii) => ii.target,
+            _ => None,
+        }
+        if ft.is_some() and ft == target_sym { return Ok() }
+        let fspan = a.span(fx.decl) ?? fx.name_span
+        return conflict_error(ds, nm, dspan, fspan, "another import")
+    }
+    let kind = SymKind.ItemImport(ItemImportSym {
+        item: item,
+        from_module: plan.target,
+        target: target_sym,
+        pending: pending
+    })
+    let s = r.add_sym(new_symbol(name, dspan, plan.decl, Some(d.head), kind))?
+    let w = r.sym_mut(s)?
+    w.module = m
+    let k = r.intern(nm)?
+    match r.item_imports.insert(mod_key(m, k), s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+/// N0001's help when `target` imports `item` instead of declaring it.
+pub fn item_help(
+    r: &Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    target: ModId,
+    item: []u8,
+    id: u32,
+) Abort!void {
+    let t = *r.module(target)?
+    let node = a.get(t.module)?
+    let items = match &node.kind {
+        Kind.Module(md) => md.items,
+        _ => return Ok(),
+    }
+    for it in a.list(items) {
+        let n = a.get(it) ?? continue
+        if &n.kind is Kind.ImportDecl(o) and not o.star and import_name(a, o) == item {
+            errdefer var b = List(u8).init(ds.alloc())
+            import_text(a, o, &mut b)?
+            let ot = ds.text(&b)?
+            b.deinit()
+            let mk = ds.mark()
+            ds.push("`")?
+            ds.push(item)?
+            ds.push("` is imported by `")?
+            ds.push_text(t.module_path)?
+            ds.push("`, not declared there: import it from where it is declared (`import ")?
+            ds.push_text(ot)?
+            ds.push("`)")?
+            let help = ds.since(mk)
+            ds.set_help(id, help)
+        }
+    }
+    Ok()
+}
+
+/// A failed non-star import still binds its name, to no module, so its
+/// uses are silently erroneous.
+pub fn bind_failed_import(
+    r: &mut Resolve,
+    a: &Ast,
+    ds: &mut Diagnostics,
+    plan: ImportPlan,
+) Abort!void {
+    let (d, dspan) = import_decl(a, plan.decl)?
+    let nm = import_name(a, &d)
+    let m = plan.owner
+    if primitive(nm).is_some() or r.lookup(m, nm).is_some() or r.item_import(m, nm).is_some() {
+        return Ok()
+    }
+    let name = ds.text(nm)?
+    let s = r.add_sym(new_symbol(name, dspan, plan.decl, Some(d.head), SymKind.Import(ImportSym {
+        target: None
+    })))?
+    let w = r.sym_mut(s)?
+    w.module = Some(m)
+    let k = r.intern(nm)?
+    if r.symbols.insert(mod_key(m, k), s) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    r.order.push(mod_key(m, s.raw()))?
+    r.imports.push(mod_key(m, s.raw()))
+}

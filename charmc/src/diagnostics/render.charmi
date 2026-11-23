@@ -1,0 +1,626 @@
+import build.mvs
+import diagnostics.Abort
+// render: rendering: the short and human forms, marks, snippets.
+import diagnostics.Diagnostic
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.NONE
+import diagnostics.Severity
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.instances.code_text
+import diagnostics.next_char
+import diagnostics.prev_char
+import std.ascii
+import std.collections.List
+import std.heap
+import std.mem
+import std.str
+import std.str.fmt_u64
+import std.str.utf8
+import support.unicode_width
+
+/// `error[L0001]`, `warning[N0205]`, or `note` for a code-less note.
+pub fn severity_tag(d: &Diagnostic, out: &mut List(u8)) Abort!void {
+    match d.severity {
+        Severity.Error => add(out, "error")?,
+        Severity.Warning => add(out, "warning")?,
+        Severity.Note => add(out, "note")?,
+    }
+    let c = code_text(&d.code)
+    if c.len == 0 { return Ok() }
+    add(out, "[")?
+    add(out, c)?
+    add(out, "]")
+}
+
+/// `PATH:LINE:COL: TAG: MESSAGE` (`<unknown>:0:0` without a span).
+pub fn render_short(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
+    let d = ds.get(id)?
+    if d.has_span {
+        add(out, ds.file_path(d.span.file))?
+        add(out, ":")?
+        let (l, c) = ds.line_col(d.span.file, d.span.start)
+        add_u64(out, l as u64)?
+        add(out, ":")?
+        add_u64(out, c as u64)?
+        add(out, ": ")?
+    } else {
+        add(out, "<unknown>:0:0: ")?
+    }
+    severity_tag(d, out)?
+    add(out, ": ")?
+    add(out, ds.get_text(d.message))?
+    add(out, "\n")
+}
+
+pub const TAB_WIDTH: u32 = 4
+
+/// Terminal columns of code point `c` in an excerpt: a tab TAB_WIDTH,
+/// combining marks 0, East Asian wide or fullwidth 2, else 1 (unicode_width.charmi's table).
+pub fn char_width(c: u32) u32 {
+    let t: [](u32, u32, u8) = &unicode_width.WIDTHS
+    var lo: usize = 0
+    var hi: usize = t.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let (a, b, w) = *(t.get(mid) ?? return 1)
+        if c < a {
+            hi = mid
+        } else if c > b {
+            lo = mid + 1
+        } else {
+            return w as u32
+        }
+    }
+    1
+}
+
+/// The display width of UTF-8 text `s` (an invalid byte counts 1).
+pub fn display_width(s: []u8) u32 {
+    var w: u32 = 0
+    var i: usize = 0
+    while i < s.len {
+        match utf8.decode(s, i) {
+            Some((c, n)) => {
+                w +%= char_width(c)
+                i +%= n
+            },
+            None => {
+                w +%= 1
+                i += 1
+            },
+        }
+    }
+    w
+}
+
+/// `s` with each tab as TAB_WIDTH spaces, into `out`.
+pub fn expand_tabs(s: []u8, out: &mut List(u8)) Abort!void {
+    for b in s {
+        if b == 9 {
+            add(out, "    ")?
+        } else {
+            let one: [_]u8 = [b]
+            add(out, &one)?
+        }
+    }
+    Ok()
+}
+
+pub fn spaces(n: u32, out: &mut List(u8)) Abort!void {
+    for i in 0..n {
+        add(out, " ")?
+    }
+    Ok()
+}
+
+pub fn digits(n: u32) u32 {
+    var d: u32 = 1
+    var x = n
+    while x >= 10 {
+        x = x / 10
+        d +%= 1
+    }
+    d
+}
+
+// The file is a package manifest (`charmi.toml`): the only source whose lines hold dependency URLs.
+pub fn is_manifest(ds: &Diagnostics, file: u32) bool {
+    match ds.file(file) {
+        Some(f) => {
+            let p = ds.get_text(f.path)
+            mem.ends_with(p, "charmi.toml")
+        },
+        None => false,
+    }
+}
+
+// One underline of a snippet: the display columns of a span on its first line.
+pub const Mark = struct {
+    line: u32,
+    col: u32,
+    width: u32,
+    primary: bool,
+    label: Text,
+}
+
+/// Skipped lines between two marked lines of a snippet that are still shown; a longer gap is `...`.
+pub const MAX_GAP_SHOWN: u32 = 2
+
+// The mark of `sp` (in display columns, so the carets line up under tabs and
+// wide characters).  The span's last character starts at the code point
+// before `end` (never `end - 1` bytes; D-621); a span over several lines is
+// marked to the end of its first.
+pub fn mark_of(ds: &Diagnostics, sp: &Span, label: Text, primary: bool) Mark {
+    let ftext = ds.file_text(sp.file)
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    let last = if sp.end > sp.start { prev_char(ftext, sp.end) } else { sp.start }
+    let last2 = if last < sp.start { sp.start } else { last }
+    let (end_line, _) = ds.line_col(sp.file, last2)
+    let lt = ds.line_text(sp.file, line)
+    let text = ds.get_text(lt)
+    // Byte offsets within the line, clamped to it (Python's slices clamp).
+    let ls = lt.start -%
+        (match ds.file(sp.file) {
+            Some(f) => f.text.start,
+            None => 0,
+        })
+    let a = clamp(sp.start, ls, lt.len)
+    let width = if end_line == line {
+        let b0 = clamp(next_char(ftext, last2), ls, lt.len)
+        let b = if b0 < a { a } else { b0 }
+        display_width(text.slice(a as usize, b as usize) ?? "")
+    } else {
+        display_width(text.slice(a as usize, text.len) ?? "")
+    }
+    Mark {
+        line: line,
+        col: display_width(text.slice(0, a as usize) ?? ""),
+        width: if width < 1 { 1u32 } else { width },
+        primary: primary,
+        label: label,
+    }
+}
+
+// `m` is drawn before `o`: by line, then column; at one column the primary
+// last, so its label is the one written on the underline.
+// The column after `m`'s last mark (both are display columns of one line).
+pub fn mark_end(m: &Mark) u32 { m.col +% m.width }
+
+pub fn mark_before(m: &Mark, o: &Mark) bool {
+    if m.line != o.line { return m.line < o.line }
+    if m.col != o.col { return m.col < o.col }
+    o.primary and not m.primary
+}
+
+// The same label on the same columns (a recursive call's frames) is drawn once.
+pub fn same_mark(ds: &Diagnostics, m: &Mark, o: &Mark) bool {
+    m.line == o.line and
+        m.col == o.col and
+        m.width == o.width and
+        m.primary == o.primary and
+        ds.text_eq(m.label, o.label)
+}
+
+pub fn add_mark(ds: &Diagnostics, marks: &mut List(Mark), m: Mark) Abort!void {
+    for o in marks.iter() {
+        if same_mark(ds, &m, o) { return Ok() }
+    }
+    var at = marks.len()
+    while at > 0 {
+        let prev = marks.get(at - 1) ?? break
+        if not mark_before(&m, prev) { break }
+        at -= 1
+    }
+    if marks.insert(at, m) is Err(_) { return Err(Abort.OutOfMemory) }
+    Ok()
+}
+
+// Pads `row` with blanks to column `col` and appends `s`; a column the row
+// already covers keeps what is there.
+pub fn put_at(row: &mut List(u8), col: u32, s: []u8) Abort!void {
+    if row.len() > col as usize { return Ok() }
+    while row.len() < col as usize { add(row, " ")? }
+    add(row, s)
+}
+
+// One `|` row of a snippet under its source line.
+pub fn emit_row(row: &List(u8), gutter: u32, out: &mut List(u8)) Abort!void {
+    spaces(gutter, out)?
+    add(out, " | ")?
+    add(out, &row)?
+    add(out, "\n")
+}
+
+// The `N | text` row of line `line`.
+pub fn source_line(
+    ds: &Diagnostics,
+    file: u32,
+    line: u32,
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    let text = ds.get_text(ds.line_text(file, line))
+    let ln = digits(line)
+    if ln < gutter { spaces(gutter - ln, out)? }
+    add_u64(out, line as u64)?
+    add(out, " | ")?
+    // A password in a URL of a manifest line is not echoed (D-2171); the mask keeps the columns of the carets.
+    defer var shown = List(u8).init(out.alloc)
+    if is_manifest(ds, file) {
+        mvs.redact_url_with(text, &mut shown, true)?
+    } else {
+        // A doc example's line as written (`/// `, not the test's blanks): same columns.
+        shown.extend_from_slice(ds.written_line(file, line) ?? text)?
+    }
+    expand_tabs(&shown, out)?
+    add(out, "\n")
+}
+
+// The rows under one source line, rustc's layout: every mark's underline on
+// one row (`^` wins where a primary and a secondary overlap), the label of
+// the mark ending the row after it, and each other label on a row of its
+// own, the rightmost first, hung from its mark by `|`.
+pub fn mark_rows(ds: &Diagnostics, marks: []Mark, gutter: u32, out: &mut List(u8)) Abort!void {
+    defer var row = List(u8).init(out.alloc)
+    var end: u32 = 0
+    for m in marks {
+        if mark_end(&m) > end { end = mark_end(&m) }
+    }
+    for c in 0..end {
+        var ch = " "
+        for m in marks {
+            if c >= m.col and c < mark_end(&m) {
+                if m.primary { ch = "^" } else if ch == " " { ch = "-" }
+            }
+        }
+        add(&mut row, ch)?
+    }
+    defer var hung = List(Mark).init(out.alloc)
+    for m in marks {
+        if m.label.len > 0 and hung.push(m) is Err(_) { return Err(Abort.OutOfMemory) }
+    }
+    if hung.get(hung.len() -% 1) is Some(last) and mark_end(last) == end {
+        add(&mut row, " ")?
+        add(&mut row, ds.get_text(last.label))?
+        let _ = hung.pop()
+    }
+    emit_row(&row, gutter, out)?
+    if hung.len() == 0 { return Ok() }
+    row.clear()
+    for m in hung.iter() { put_at(&mut row, m.col, "|")? }
+    emit_row(&row, gutter, out)?
+    var j = hung.len()
+    while j > 0 {
+        j -= 1
+        let m = hung.get(j) ?? break
+        row.clear()
+        for left in hung {
+            if left.col < m.col { put_at(&mut row, left.col, "|")? }
+        }
+        put_at(&mut row, m.col, ds.get_text(m.label))?
+        emit_row(&row, gutter, out)?
+    }
+    Ok()
+}
+
+// The lines between two marked lines: shown when at most MAX_GAP_SHOWN, else `...`.
+pub fn gap(
+    ds: &Diagnostics,
+    file: u32,
+    prev: u32,
+    next: u32,
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    // `next` > `prev`: the marked lines are distinct and sorted.
+    if next -% prev -% 1 > MAX_GAP_SHOWN { return add(out, "...\n") }
+    for k in prev +% 1..next {
+        source_line(ds, file, k, gutter, out)?
+    }
+    Ok()
+}
+
+// One excerpt of `file`: the primary mark (if any) and every label in the
+// file, in line order, each marked line once.
+pub fn snippet(
+    ds: &Diagnostics,
+    file: u32,
+    primary: ?Mark,
+    labs: &List(Label),
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    defer var marks = List(Mark).init(out.alloc)
+    if primary is Some(p) { add_mark(ds, &mut marks, p)? }
+    for lab in labs {
+        if lab.span.file == file {
+            add_mark(ds, &mut marks, mark_of(ds, &lab.span, lab.message, false))?
+        }
+    }
+    spaces(gutter, out)?
+    add(out, " |\n")?
+    let all = marks.as_slice()
+    var i: usize = 0
+    while i < all.len {
+        let line = all[i].line
+        var j = i
+        while j < all.len and all[j].line == line { j += 1 }
+        if i > 0 { gap(ds, file, all[i - 1].line, line, gutter, out)? }
+        source_line(ds, file, line, gutter, out)?
+        mark_rows(ds, all.slice(i, j) ?? break, gutter, out)?
+        i = j
+    }
+    Ok()
+}
+
+// The `-->` (primary) or `:::` (another file) line naming `sp`'s position.
+pub fn location(
+    ds: &Diagnostics,
+    arrow: []u8,
+    sp: &Span,
+    gutter: u32,
+    out: &mut List(u8),
+) Abort!void {
+    spaces(gutter, out)?
+    add(out, arrow)?
+    add(out, ds.file_path(sp.file))?
+    add(out, ":")?
+    let (l, c) = ds.line_col(sp.file, sp.start)
+    add_u64(out, l as u64)?
+    add(out, ":")?
+    add_u64(out, c as u64)?
+    add(out, "\n")
+}
+
+// No label before `labs[i]` is in its file.
+pub fn first_in_file(labs: &List(Label), i: usize) bool {
+    let file = (labs.get(i) ?? return false).span.file
+    for k in 0..i {
+        if (labs.get(k) ?? return false).span.file == file { return false }
+    }
+    true
+}
+
+/// How doctest.expand opens a doc example's test: `test "doc: NAME (line N)" {`.
+pub const DOC_TEST_OPEN: []u8 = "test \""
+
+pub const DOC_TEST_PREFIX: []u8 = "doc: "
+
+pub fn skip_blanks(s: []u8) []u8 {
+    var i: usize = 0
+    while i < s.len and (s[i] == 32 or s[i] == 9) { i +%= 1 }
+    s.slice(i, s.len) ?? ""
+}
+
+/// The `charmi test` name (`doc: area (line 12)`) of the doc example holding
+/// `sp`, read back from the rewritten text: the example's first line became
+/// `test "doc: ..." {` and its code lines lost their `///`.
+pub fn doc_example_of(ds: &Diagnostics, sp: &Span) ?[]u8 {
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    var at = line
+    while at > 0 {
+        let written = skip_blanks(ds.written_line(sp.file, at)?)
+        let now = skip_blanks(ds.get_text(ds.line_text(sp.file, at)))
+        let name = now.slice(DOC_TEST_OPEN.len, now.len) ?? ""
+        if mem.starts_with(now, DOC_TEST_OPEN) and mem.starts_with(name, DOC_TEST_PREFIX) {
+            return name.slice(0, mem.index_of(name, b'"') ?? return None)
+        }
+        // prose (still `///`), or code that is not an example's
+        if mem.starts_with(now, "///") or not mem.starts_with(written, "///") {
+            return None
+        }
+        at -= 1
+    }
+    None
+}
+
+// File offset `off` as an offset into the line starting at `ls` of length
+// `len`, clamped to [0, len].
+pub fn clamp(off: u32, ls: u32, len: u32) u32 {
+    if off < ls { return 0 }
+    if off - ls > len { return len }
+    off - ls
+}
+
+/// rustc's layout of diagnostic `id`: the tag and message, the `-->` line
+/// and one excerpt of the span and the labels in its file, a `:::` line and
+/// excerpt per other file holding labels, the notes,
+/// the help and a blank line.
+pub fn render_human(ds: &Diagnostics, id: u32, out: &mut List(u8)) Abort!void {
+    let d = ds.get(id)?
+    severity_tag(d, out)?
+    add(out, ": ")?
+    add(out, ds.get_text(d.message))?
+    add(out, "\n")?
+    errdefer var labs = List(Label).init(ds.alloc())
+    ds.labels_of(id, &mut labs)?
+    var gutter: u32 = 1
+    if d.has_span {
+        let g = digits(ds.line(&d.span))
+        if g > gutter { gutter = g }
+    }
+    for lab in labs {
+        let g = digits(ds.line(&lab.span))
+        if g > gutter { gutter = g }
+    }
+    if d.has_span {
+        location(ds, "--> ", &d.span, gutter, out)?
+        snippet(ds, d.span.file, Some(mark_of(ds, &d.span, d.label, true)), &labs, gutter, out)?
+    }
+    // Labels in another file: one `:::` excerpt per file.
+    var i: usize = 0
+    while i < labs.len() {
+        let lab = labs.get(i) ?? break
+        if not (d.has_span and lab.span.file == d.span.file) and first_in_file(&labs, i) {
+            location(ds, "::: ", &lab.span, gutter, out)?
+            snippet(ds, lab.span.file, None, &labs, gutter, out)?
+        }
+        i += 1
+    }
+    labs.deinit()
+    var k = d.notes_first
+    while k != NONE {
+        let node = ds.notes.get(k as usize) ?? break
+        spaces(gutter, out)?
+        add(out, " = note: ")?
+        add(out, ds.get_text(node.text))?
+        add(out, "\n")?
+        k = node.next
+    }
+    if d.has_span and doc_example_of(ds, &d.span) is Some(test_name) {
+        spaces(gutter, out)?
+        add(out, " = note: in the doc example `")?
+        add(out, test_name)?
+        add(out, "`\n")?
+    }
+    if d.has_help and d.help.len > 0 {
+        spaces(gutter, out)?
+        add(out, " = help: ")?
+        add(out, ds.get_text(d.help))?
+        add(out, "\n")?
+    }
+    add(out, "\n")
+}
+
+/// Appends `s` to `out`; `Internal` when out of memory.
+pub fn add(out: &mut List(u8), s: []u8) Abort!void {
+    match out.extend_from_slice(s) {
+        Ok(_) => Ok(),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+pub const DECISION_PREFIXES: [2][]u8 = ["decisions ", "decision "]
+
+// The byte of `s` at `i`; 0 past its end.
+pub fn byte_or_nul(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// Whether `s` mentions a decision (`D-` and a digit).
+pub fn has_decision_ref(s: []u8) bool {
+    var i: usize = 0
+    while i < s.len {
+        if byte_or_nul(s, i) == b'D' and
+            byte_or_nul(s, i +% 1) == b'-' and
+            ascii.is_digit(byte_or_nul(s, i +% 2)) {
+            return true
+        }
+        i +%= 1
+    }
+    false
+}
+
+// `piece` (between the `,` / `;` of a parenthesised group) is one decision
+// reference: `D-12`, `D-12a`, `decisions D-12`.
+pub fn is_decision_piece(piece: []u8) bool {
+    var p = str.trim(piece)
+    for prefix in DECISION_PREFIXES {
+        if mem.starts_with(p, prefix) { p = str.trim(p.slice(prefix.len, p.len) ?? p) }
+    }
+    if not mem.starts_with(p, "D-") { return false }
+    var k: usize = 2
+    while ascii.is_digit(byte_or_nul(p, k)) { k +%= 1 }
+    if k == 2 { return false }
+    if ascii.is_lower(byte_or_nul(p, k)) { k +%= 1 }
+    k == p.len
+}
+
+// The index of the `)` closing the `(` at `open`, if any; parentheses in
+// backticked code (`` `f(x)` ``) do not count.
+pub fn group_end(s: []u8, open: usize) ?usize {
+    var depth: usize = 0
+    var in_code = false
+    var i = open
+    while i < s.len {
+        let c = byte_or_nul(s, i)
+        if c == b'`' { in_code = not in_code }
+        if in_code {
+            i +%= 1
+            continue
+        }
+        if c == b'(' { depth +%= 1 }
+        if c == b')' {
+            depth -%= 1
+            if depth == 0 { return Some(i) }
+        }
+        i +%= 1
+    }
+    None
+}
+
+// A piece of a parenthesised group ends at `k`: a `,`, a `;` or the end.
+pub fn ends_piece(g: []u8, k: usize) bool {
+    match g.get(k) {
+        Some(c) => *c == b',' or *c == b';',
+        None => true,
+    }
+}
+
+// Appends group `g` (the text inside a pair of parentheses) to `out` without
+// its decision pieces, keeping the separators between the pieces kept.
+// Returns the number of pieces kept.
+pub fn add_group_without_decisions(g: []u8, out: &mut List(u8)) Abort!usize {
+    var kept: usize = 0
+    var from: usize = 0
+    var sep: []u8 = ""
+    var k: usize = 0
+    while k <= g.len {
+        if ends_piece(g, k) {
+            let piece = g.slice(from, k) ?? ""
+            if not is_decision_piece(piece) {
+                if kept == 0 {
+                    add(out, str.trim_start(piece))?
+                } else {
+                    add(out, sep)?
+                    add(out, piece)?
+                }
+                kept +%= 1
+            }
+            sep = g.slice(k, k +% 1) ?? ""
+            from = k +% 1
+        }
+        k +%= 1
+    }
+    Ok(kept)
+}
+
+/// Appends `s` to `out` without its decision references (`(decisions D-1)`,
+/// `; D-2` inside parentheses); the rest of the text is kept as written.
+pub fn add_without_decisions(s: []u8, out: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < s.len {
+        if byte_or_nul(s, i) == b'(' and group_end(s, i) is Some(close) {
+            let g = s.slice(i +% 1, close) ?? ""
+            if has_decision_ref(g) {
+                let before = out.len()
+                add(out, "(")?
+                if add_group_without_decisions(g, out)? > 0 {
+                    add(out, ")")?
+                } else {
+                    let e = str.trim_end(out.as_slice().slice(0, before) ?? "").len
+                    out.truncate(e)
+                }
+                i = close +% 1
+                continue
+            }
+        }
+        add(out, s.slice(i, i +% 1) ?? "")?
+        i +%= 1
+    }
+    Ok()
+}
+
+/// Appends the decimal digits of `n` to `out`.
+pub fn add_u64(out: &mut List(u8), n: u64) Abort!void {
+    var buf: [20]u8 = [0u8] ** 20
+    let d = fmt_u64(&mut buf, n)
+    add(out, d)
+}
+
+// `ds` renders (human form) exactly as `want`.
+pub fn renders_as(ds: &Diagnostics, want: []u8) Abort!bool {
+    defer var out = List(u8).init(heap.page())
+    ds.render(false, &mut out)?
+    Ok(out.as_slice() == want)
+}

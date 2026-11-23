@@ -1,0 +1,798 @@
+import backend.cabi
+import backend.codegen.CSig
+import backend.codegen.FOREIGN_STACK
+// decls: declarations: externs, the C ABI, globals and constant values.
+import backend.codegen.Gen
+import backend.codegen.bodies.const_i
+import backend.codegen.bound_i128
+import backend.codegen.by_pointer
+import backend.codegen.ext_attr
+import backend.codegen.func_of
+import backend.codegen.int_bits
+import backend.codegen.is_never
+import backend.codegen.is_novalue
+import backend.codegen.llvm_symbol
+import backend.codegen.local_name
+import backend.codegen.local_of
+import backend.codegen.normalize_int
+import backend.codegen.same_extern_signature
+import backend.codegen.static_data.static_global
+import backend.codegen.types.bound_is_zero
+import backend.codegen.types.float_const
+import backend.codegen.types.int_const
+import backend.codegen.types.mem_type
+import backend.codegen.types.niche_const
+import backend.codegen.types.push_i128
+import backend.codegen.types.ret_type
+import backend.codegen.types.vector_constant
+import backend.llvmir
+import backend.llvmir.records
+import build.targets
+import checkers.seal
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Ty
+import sema.types_variants.int_niche
+import sema.types_variants.is_niche
+import std.collections.List
+import std.str.fmt_u64
+import support.ids.TypeId
+
+pub fn declare_extern(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    eid: cir.ExternId,
+) Abort!records.Val {
+    if g.externs.get(&eid) is Some(v) {
+        return Ok(*v)
+    }
+    let ext = *c.extern_fn(eid)?
+    let sig = c_sig(g, ts, c.ty_list(ext.params), ext.ret, ext.variadic)?
+    let nm = g.m.intern(c.bytes(ext.name))?
+    if g.exports_by_symbol.get(&nm) is Some(own0) {
+        let own = *own0
+        let w = c_entry(g, c, ts, own)?
+        if g.m.value_type(w)? != sig.fnty { return Err(Abort.Internal) }
+        g.externs.insert(eid, w)?
+        return Ok(w)
+    }
+    if g.externs_by_name.get(&nm) is Some(same) {
+        let s = *same
+        let first = *g.extern_decls_by_name.get(&nm)?
+        let fe = *c.extern_fn(first)?
+        if not same_extern_signature(c, ts, &fe, &ext) { return Err(Abort.Internal) }
+        g.externs.insert(eid, s)?
+        return Ok(s)
+    }
+    if c.bytes(ext.name) == seal.POLICY_FN {
+        let f = seal_policy_fn(g, sig.fnty)?
+        g.externs.insert(eid, f)?
+        g.externs_by_name.insert(nm, f)?
+        g.extern_decls_by_name.insert(nm, eid)?
+        return Ok(f)
+    }
+    let llfn = g.m.function(sig.fnty, c.bytes(ext.name))?
+    g.m.add_fn_attr(llfn, "nounwind")?
+    if is_never(ext.ret) { g.m.add_fn_attr(llfn, "noreturn")? }
+    apply_c_attrs(g, llfn, &sig)?
+    g.externs.insert(eid, llfn)?
+    g.externs_by_name.insert(nm, llfn)?
+    g.extern_decls_by_name.insert(nm, eid)?
+    Ok(llfn)
+}
+
+/// `charmi_seal_syscalls() *u8`, which std.sys.seccomp calls for `env.seal()`'s allowlist: an internal
+/// function returning the address of `seal.encode`'s bytes (a u16 count, then each system call number;
+/// a count of 0 when the driver derived none, which std refuses).
+pub fn seal_policy_fn(g: &mut Gen, fnty: records.Ty) Abort!records.Val {
+    errdefer var data = List(u8).init(g.m.alloc)
+    data.extend_from_slice(g.m.text(g.seal_syscalls))?
+    if data.len() == 0 { data.extend_from_slice("\x00\x00")? }
+    let i8t = g.m.int(8)?
+    let arr = g.m.array(i8t, data.len() as u64)?
+    let gv = g.m.global_var(arr, "charmi:seal_syscalls")?
+    g.m.set_linkage(gv, "private")?
+    g.m.set_constant(gv, true)?
+    g.m.set_align(gv, 2)?
+    let init = g.m.const_bytes(arr, &data)?
+    data.deinit()
+    g.m.set_initializer(gv, init)?
+    let f = g.m.function(fnty, seal.POLICY_FN)?
+    g.m.set_linkage(f, "internal")?
+    g.m.add_fn_attr(f, "nounwind")?
+    let blk = g.m.append_block(f, "entry")?
+    var b = records.builder()
+    g.m.position_at_end(&mut b, blk)?
+    let _ = g.m.ret(&mut b, gv)?
+    Ok(f)
+}
+
+pub fn c_type(g: &mut Gen, ct: cabi.CType) Abort!records.Ty {
+    if ct.kind == cabi.C_INT { return g.m.int(ct.bits) }
+    if ct.kind == cabi.C_PTR { return Ok(g.ptr_type) }
+    if ct.kind == cabi.C_FLOAT { return g.m.float() }
+    if ct.kind == cabi.C_DOUBLE { return g.m.double() }
+    if ct.kind == cabi.C_V2FLOAT {
+        let f = g.m.float()?
+        return g.m.vector(f, 2)
+    }
+    let elem = c_scalar_type(g, cabi.ctype(ct.ekind, ct.ebits))?
+    if ct.kind == cabi.C_ARRAY { return g.m.array(elem, ct.count as u64) }
+    if ct.kind == cabi.C_HFA {
+        errdefer var s = List(u8).init(g.m.alloc)
+        s.extend_from_slice("charmi:hfa.")?
+        s.extend_from_slice(if ct.ekind == cabi.C_FLOAT { "float" } else { "double" })?
+        s.push(46)?
+        var buf: [20]u8 = [0u8] ** 20
+        s.extend_from_slice(fmt_u64(&mut buf, ct.count as u64))?
+        let fresh = not (g.m.has_ident(&s)?)
+        let ity = g.m.ident(&s, false)?
+        s.deinit()
+        if fresh {
+            defer var elems = List(records.Ty).init(g.m.alloc)
+            for _ in 0u32..ct.count { elems.push(elem)? }
+            g.m.set_body(ity, &elems)?
+        }
+        return Ok(ity)
+    }
+    Err(Abort.Internal)
+}
+
+// `c_type` of a scalar part (an array's / HFA's element).
+pub fn c_scalar_type(g: &mut Gen, ct: cabi.CType) Abort!records.Ty {
+    if ct.kind == cabi.C_INT { return g.m.int(ct.bits) }
+    if ct.kind == cabi.C_PTR { return Ok(g.ptr_type) }
+    if ct.kind == cabi.C_FLOAT { return g.m.float() }
+    if ct.kind == cabi.C_DOUBLE { return g.m.double() }
+    Err(Abort.Internal)
+}
+
+pub fn c_part_type(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    a: &cabi.ArgABI,
+    k: u32,
+    t: TypeId,
+) Abort!records.Ty {
+    let part = if k == 0 { a.parts[0] } else { a.parts[1] }
+    if part.kind == cabi.C_MEM { return mem_type(g, ts, t) }
+    c_type(g, part)
+}
+
+pub fn push_attr(g: &mut Gen, s: []u8) Abort!void {
+    let n = g.m.intern(s)?
+    g.attr_texts.push(n)
+}
+
+// A run of attribute texts ends with NONE.
+pub fn end_attrs(g: &mut Gen) Abort!void { Ok(g.attr_texts.push(llvmir.NONE)?) }
+
+/// The C signature (`cabi.classify`), memoized by parameter and result
+/// types and variadic-ness.
+pub fn c_sig(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    params: []TypeId,
+    ret: TypeId,
+    variadic: bool,
+) Abort!CSig {
+    errdefer var key = List(u8).init(ts.alloc)
+    var buf: [20]u8 = [0u8] ** 20
+    for p in params {
+        key.extend_from_slice(fmt_u64(&mut buf, p as u64))?
+        key.push(44)?
+    }
+    key.push(if variadic { 118u8 } else { 102u8 })?
+    key.extend_from_slice(fmt_u64(&mut buf, ret as u64))?
+    let kn = g.m.intern(&key)?
+    key.deinit()
+    if g.c_sigs.get(&kn) is Some(s) {
+        return Ok(*s)
+    }
+    let triple = g.m.triple_text()
+    errdefer var tbuf = List(u8).init(ts.alloc)
+    tbuf.extend_from_slice(triple)?
+    let abi = cabi.classify(ts, params, ret, &tbuf)?
+    tbuf.deinit()
+    let r = c_sig_in(g, ts, params, ret, variadic, &abi)
+    abi.deinit()
+    let sig = r?
+    if g.c_sigs.insert(kn, sig) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok(sig)
+}
+
+pub fn c_sig_in(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    params: []TypeId,
+    ret: TypeId,
+    variadic: bool,
+    abi: &cabi.FnABI,
+) Abort!CSig {
+    errdefer var llparams = List(records.Ty).init(ts.alloc)
+    let attrs_first = g.attr_texts.len().truncate(u32)
+    errdefer var tx = List(u8).init(ts.alloc)
+    var buf: [20]u8 = [0u8] ** 20
+    if abi.ret.kind == cabi.A_SRET {
+        llparams.push(g.ptr_type)?
+        tx.clear()
+        tx.extend_from_slice("sret(")?
+        let rt = mem_type(g, ts, ret)?
+        tx.extend_from_slice(g.m.ty_text(rt))?
+        tx.push(41)?
+        push_attr(g, &tx)?
+        tx.clear()
+        tx.extend_from_slice("align ")?
+        tx.extend_from_slice(fmt_u64(&mut buf, abi.ret.align.truncate(u64)))?
+        push_attr(g, &tx)?
+        end_attrs(g)?
+    }
+    var k: usize = 0
+    for p in params {
+        let a = *abi.params.get(k)?
+        k +%= 1
+        if a.kind == cabi.A_IGNORE { continue }
+        if a.kind == cabi.A_DIRECT {
+            llparams.push(c_part_type(g, ts, &a, 0, p)?)?
+            if a.ext == cabi.EXT_ZERO { push_attr(g, "zeroext")? }
+            if a.ext == cabi.EXT_SIGN { push_attr(g, "signext")? }
+            if a.alignstack > 0 {
+                tx.clear()
+                tx.extend_from_slice("alignstack(")?
+                tx.extend_from_slice(fmt_u64(&mut buf, a.alignstack as u64))?
+                tx.push(41)?
+                push_attr(g, &tx)?
+            }
+            end_attrs(g)?
+        } else if a.kind == cabi.A_PAIR {
+            llparams.push(c_part_type(g, ts, &a, 0, p)?)?
+            end_attrs(g)?
+            llparams.push(c_part_type(g, ts, &a, 1, p)?)?
+            end_attrs(g)?
+        } else if a.kind == cabi.A_BYVAL {
+            llparams.push(g.ptr_type)?
+            tx.clear()
+            tx.extend_from_slice("byval(")?
+            let pt = mem_type(g, ts, p)?
+            tx.extend_from_slice(g.m.ty_text(pt))?
+            tx.push(41)?
+            push_attr(g, &tx)?
+            tx.clear()
+            tx.extend_from_slice("align ")?
+            tx.extend_from_slice(fmt_u64(&mut buf, a.align.truncate(u64)))?
+            push_attr(g, &tx)?
+            end_attrs(g)?
+        } else {
+            llparams.push(g.ptr_type)?
+            end_attrs(g)?
+        }
+    }
+    tx.deinit()
+    let r = abi.ret
+    var ret_attr = cabi.EXT_NONE
+    var rty = g.m.void_ty()?
+    if r.kind == cabi.A_DIRECT {
+        if r.parts[0].kind == cabi.C_MEM {
+            rty = ret_type(g, ts, ret, false)?
+            ret_attr = r.ext
+        } else {
+            rty = c_type(g, r.parts[0])?
+        }
+    } else if r.kind == cabi.A_PAIR {
+        let a0 = c_type(g, r.parts[0])?
+        let a1 = c_type(g, r.parts[1])?
+        let two: [_]records.Ty = [a0, a1]
+        rty = g.m.struct_ty(&two, false)?
+    }
+    let fnty = g.m.func(rty, &llparams, variadic)?
+    let np = llparams.len().truncate(u32)
+    llparams.deinit()
+    let abi_first = g.abis.len().truncate(u32)
+    for a in abi.params.as_slice() { g.abis.push(a)? }
+    Ok(CSig {
+        fnty: fnty,
+        attrs_first: attrs_first,
+        nparams: np,
+        ret_attr: ret_attr,
+        abi_first: abi_first,
+        abi_n: abi.params.len().truncate(u32),
+        ret: r,
+    })
+}
+
+/// The raw attributes of LLVM parameter `k` of `sig` (`sig.arg_attrs[k]`),
+/// as Module text ids, appended to `out`.
+pub fn sig_attrs(g: &Gen, sig: &CSig, k: u32, out: &mut List(u32)) Abort!void {
+    var i = sig.attrs_first as usize
+    var seen: u32 = 0
+    while seen < k {
+        let x = *g.attr_texts.get(i)?
+        if x == llvmir.NONE { seen +%= 1 }
+        i +%= 1
+    }
+    loop {
+        let x = *g.attr_texts.get(i)?
+        if x == llvmir.NONE { break }
+        out.push(x)?
+        i +%= 1
+    }
+    Ok()
+}
+
+/// The classification of parameter `k` of `sig`.
+pub fn sig_abi(g: &Gen, sig: &CSig, k: u32) Abort!cabi.ArgABI {
+    Ok(*g.abis.get((sig.abi_first +% k) as usize)?)
+}
+
+pub fn apply_c_attrs(g: &mut Gen, llfn: records.Val, sig: &CSig) Abort!void {
+    errdefer var xs = List(u32).init(g.m.alloc)
+    for k in 0u32..sig.nparams {
+        xs.clear()
+        sig_attrs(g, sig, k, &mut xs)?
+        let a = g.m.arg(llfn, k)?
+        for x in xs.as_slice() {
+            g.m.add_arg_raw_attr(a, x)?
+        }
+    }
+    xs.deinit()
+    if sig.ret_attr == cabi.EXT_ZERO { g.m.add_ret_attr(llfn, "zeroext")? }
+    if sig.ret_attr == cabi.EXT_SIGN { g.m.add_ret_attr(llfn, "signext")? }
+    Ok()
+}
+
+/// The C-ABI entry of `fn` (D-333, D-335): `@sym` or the internal
+/// `@"charmi:c:<symbol>"`; `CEntryGen` writes its body.
+pub fn c_entry(g: &mut Gen, c: &Cir, ts: &mut types.Types, fid: cir.FnId) Abort!records.Val {
+    if g.c_entries.get(&fid) is Some(v) {
+        let hit = *v
+        return touched(g, hit)
+    }
+    let f = func_of(c, fid)?
+    errdefer var params = List(TypeId).init(ts.alloc)
+    for lid in c.params(&f) { params.push(local_of(c, &f, lid)?.ty)? }
+    let sig = c_sig(g, ts, &params, f.ret, false)?
+    params.deinit()
+    errdefer var nm = List(u8).init(ts.alloc)
+    if f.c_symbol.len == 0 {
+        nm.extend_from_slice("charmi:c:")?
+        nm.extend_from_slice(c.bytes(f.symbol))?
+    } else {
+        nm.extend_from_slice(c.bytes(f.c_symbol))?
+    }
+    let w = g.m.function(sig.fnty, &nm)?
+    nm.deinit()
+    if f.c_symbol.len == 0 { g.m.set_linkage(w, "internal")? }
+    g.m.add_fn_attr(w, "nounwind")?
+    if is_never(f.ret) { g.m.add_fn_attr(w, "noreturn")? }
+    apply_c_attrs(g, w, &sig)?
+    g.c_entries.insert(fid, w)?
+    g.c_entry_order.push(fid)?
+    Ok(w)
+}
+
+/// `@"charmi:foreign_limit"()` (D-336).
+pub fn foreign_limit(g: &mut Gen) Abort!records.Val {
+    if g.foreign_limit_fn != llvmir.NONE { return touched(g, g.foreign_limit_fn) }
+    let v = g.m.void_ty()?
+    let none: [_]records.Ty = []
+    let fty = g.m.func(v, &none, false)?
+    let f = g.m.function(fty, "charmi:foreign_limit")?
+    g.m.set_linkage(f, "internal")?
+    g.m.add_fn_attr(f, "nounwind")?
+    g.m.add_fn_attr(f, "noinline")?
+    g.foreign_limit_fn = f
+    let blk = g.m.append_block(f, "entry")?
+    var b = records.builder()
+    g.m.position_at_end(&mut b, blk)?
+    let i64t = g.m.int(64)?
+    let ss = stacksave(g)?
+    let sfty = g.m.value_type(ss)?
+    let noargs: [_]records.Val = []
+    let noraw: [_][]u8 = []
+    let spp = g.m.call(&mut b, sfty, ss, &noargs, &noraw, "")?
+    let sp = g.m.cast(&mut b, "ptrtoint", spp, i64t, "sp")?
+    let fs = g.m.const_int(i64t, FOREIGN_STACK)?
+    let cond = g.m.icmp_unsigned(&mut b, ">", sp, fs, "")?
+    let fs2 = g.m.const_int(i64t, FOREIGN_STACK)?
+    let low = g.m.binop(&mut b, "sub", sp, fs2, "", "")?
+    let one = g.m.const_int(i64t, 1)?
+    let limit = g.m.select(&mut b, cond, low, one, "")?
+    let sl = stack_limit(g)?
+    let _ = g.m.store(&mut b, limit, sl, None)?
+    let _ = g.m.ret_void(&mut b)?
+    Ok(f)
+}
+
+/// C ABI extension attributes (D-030).
+pub fn add_c_abi_attrs(
+    g: &mut Gen,
+    ts: &types.Types,
+    llfn: records.Val,
+    params: []TypeId,
+    ret: TypeId,
+) Abort!void {
+    var k: u32 = 0
+    for p in params {
+        if is_novalue(p) { continue }
+        let attr = ext_attr(ts, p)
+        if attr.len > 0 {
+            let a = g.m.arg(llfn, k)?
+            g.m.add_arg_attr(a, attr)?
+        }
+        k +%= 1
+    }
+    let attr = ext_attr(ts, ret)
+    if attr.len > 0 { g.m.add_ret_attr(llfn, attr)? }
+    Ok()
+}
+
+/// The LLVM type of a Charmi function (D-065: a leading `sret` pointer,
+/// large parameters by pointer, void/never parameters dropped; D-090).
+pub fn charmi_fn_type(
+    g: &mut Gen,
+    ts: &mut types.Types,
+    params: []TypeId,
+    ret: TypeId,
+    is_main: bool,
+) Abort!records.Ty {
+    defer var ps = List(records.Ty).init(ts.alloc)
+    let sret = by_pointer(ts, ret)?
+    if sret { ps.push(g.ptr_type)? }
+    for t in params {
+        if by_pointer(ts, t)? {
+            ps.push(g.ptr_type)?
+        } else if not is_novalue(t) {
+            ps.push(mem_type(g, ts, t)?)?
+        }
+    }
+    var rt = ret_type(g, ts, ret, is_main)?
+    if sret { rt = g.m.void_ty()? }
+    g.m.func(rt, &ps, false)
+}
+
+pub fn declare_function(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    fid: cir.FnId,
+) Abort!records.Val {
+    let f = func_of(c, fid)?
+    let is_main = c.eq(f.symbol, "main")
+    errdefer var pts = List(TypeId).init(ts.alloc)
+    for lid in c.params(&f) { pts.push(local_of(c, &f, lid)?.ty)? }
+    let sret = by_pointer(ts, f.ret)?
+    let fty = charmi_fn_type(g, ts, &pts, f.ret, is_main)?
+    let llfn = g.m.function(fty, llvm_symbol(c, &f))?
+    // FrameSizeAttributes / FeatureAttributes: the raw attributes after the
+    // keyword ones (D-130, D-325).
+    g.m.add_fn_raw_attr(llfn, "\"warn-stack-size\"=\"0\"")?
+    if f.target_features.len > 0 {
+        var extra: u64 = 0
+        for n in c.name_list(f.target_features) {
+            if targets.feature_index(g.opts.target.arch, c.bytes(n)) is Some(k) {
+                extra |= 1u64.shl_wrapping(k)
+            }
+        }
+        defer var s = List(u8).init(ts.alloc)
+        s.extend_from_slice("\"target-features\"=\"")?
+        targets.fn_features_attr(g.opts.target, extra, &mut s)?
+        s.push(34)?
+        g.m.add_fn_raw_attr(llfn, &s)?
+    }
+    if is_main or g.prog.test_main == Some(fid) {
+        g.m.set_linkage(llfn, "internal")?
+        g.m.add_fn_attr(llfn, "noinline")?
+    } else if not f.is_export or f.c_abi {
+        g.m.set_linkage(llfn, "internal")?
+    } else {
+        add_c_abi_attrs(g, ts, llfn, &pts, f.ret)?
+    }
+    pts.deinit()
+    g.m.add_fn_attr(llfn, "nounwind")?
+    if is_never(f.ret) { g.m.add_fn_attr(llfn, "noreturn")? }
+    if g.opts.size_opt { g.m.add_fn_attr(llfn, "optsize")? }
+    var k: u32 = 0
+    if sret {
+        let a0 = g.m.arg(llfn, 0)?
+        g.m.set_name(a0, "sret")?
+        k = 1
+    }
+    errdefer var nm = List(u8).init(ts.alloc)
+    for lid in c.params(&f) {
+        let loc = local_of(c, &f, lid)?
+        if is_novalue(loc.ty) { continue }
+        nm.clear()
+        nm.extend_from_slice("arg.")?
+        local_name(&mut nm, c, &loc)?
+        let a = g.m.arg(llfn, k)?
+        g.m.set_name(a, &nm)?
+        k +%= 1
+    }
+    nm.deinit()
+    g.functions.insert(fid, llfn)?
+    Ok(llfn)
+}
+
+pub fn thread_local_i64(g: &mut Gen, name: []u8) Abort!records.Val {
+    let i64t = g.m.int(64)?
+    let gv = g.m.global_var(i64t, name)?
+    g.m.set_linkage(gv, "internal")?
+    g.m.set_storage_class(
+        gv,
+        if g.opts.target.static { "thread_local(localexec)" } else { "thread_local" },
+    )?
+    let z = g.m.const_int(i64t, 0)?
+    g.m.set_initializer(gv, z)?
+    g.m.set_align(gv, 8)?
+    Ok(gv)
+}
+
+pub fn depth_global(g: &mut Gen, c: &Cir, fid: cir.FnId) Abort!records.Val {
+    if g.depth_globals.get(&fid) is Some(v) {
+        let hit = *v
+        return touched(g, hit)
+    }
+    let f = func_of(c, fid)?
+    errdefer var s = List(u8).init(g.m.alloc)
+    s.extend_from_slice("charmi:depth:")?
+    s.extend_from_slice(c.bytes(f.symbol))?
+    let gv = thread_local_i64(g, &s)?
+    s.deinit()
+    g.depth_globals.insert(fid, gv)?
+    Ok(gv)
+}
+
+/// `v`, a global or metadata node a cache of `g` gave, its use logged (`llvmir.Module.touch`).
+pub fn touched(g: &mut Gen, v: records.Val) Abort!records.Val {
+    g.m.touch(v)?
+    Ok(v)
+}
+
+pub fn stack_limit(g: &mut Gen) Abort!records.Val {
+    if g.limit_global != llvmir.NONE { return touched(g, g.limit_global) }
+    g.limit_global = thread_local_i64(g, "charmi:stack_limit")?
+    Ok(g.limit_global)
+}
+
+pub fn sym_less(c: &Cir, a: cir.FnId, b: cir.FnId) bool {
+    let fa = c.func(a)
+    let fb = c.func(b)
+    match (fa, fb) {
+        (Some(x), Some(y)) => bytes_less(c.bytes(x.symbol), c.bytes(y.symbol)),
+        _ => false,
+    }
+}
+
+pub fn bytes_less(a: []u8, b: []u8) bool {
+    var i: usize = 0
+    while i < a.len and i < b.len {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i +%= 1
+    }
+    a.len < b.len
+}
+
+/// The `@recursive` functions, by symbol (insertion sort, stable).
+pub fn recursive_functions(g: &Gen, c: &Cir, out: &mut List(cir.FnId)) Abort!void {
+    for fid in c.fn_list(g.prog.functions) {
+        if func_of(c, fid)?.max_depth > 0 {
+            out.push(fid)?
+            var i = out.len() -% 1
+            while i > 0 {
+                let a = *out.get(i -% 1)?
+                let b = *out.get(i)?
+                if not sym_less(c, b, a) { break }
+                let _ = out.swap(i -% 1, i)
+                i -%= 1
+            }
+        }
+    }
+    Ok()
+}
+
+pub fn heap_stripe_slot(g: &mut Gen) Abort!records.Val {
+    match g.m.get_global("charmi:heap_stripe")? {
+        Some(v) => Ok(v),
+        None => thread_local_i64(g, "charmi:heap_stripe"),
+    }
+}
+
+pub fn c_function(
+    g: &mut Gen,
+    name: []u8,
+    ret: records.Ty,
+    params: []records.Ty,
+) Abort!records.Val {
+    if g.m.get_global(name)? is Some(v) and g.m.is_function(v) { return Ok(v) }
+    let fty = g.m.func(ret, params, false)?
+    let f = g.m.function(fty, name)?
+    g.m.add_fn_attr(f, "nounwind")?
+    Ok(f)
+}
+
+pub fn stacksave(g: &mut Gen) Abort!records.Val {
+    if g.stacksave_fn != llvmir.NONE { return touched(g, g.stacksave_fn) }
+    {
+        let none: [_]records.Ty = []
+        let fty = g.m.func(g.ptr_type, &none, false)?
+        let f = g.m.function(fty, "llvm.stacksave.p0")?
+        g.m.add_fn_attr(f, "nounwind")?
+        g.stacksave_fn = f
+    }
+    Ok(g.stacksave_fn)
+}
+
+/// `!{iN lo, iN hi}` for loads of a `Range` type (D-123), one per type.
+pub fn range_metadata(g: &mut Gen, ts: &types.Types, t: TypeId) Abort!records.Val {
+    let Ty.Range(r) = ts.kind(t) else { return Err(Abort.Internal) }
+    let bits = int_bits(ts, r.base)?
+    let lo = bound_i128(r.lo)?
+    let hi = bound_i128(r.last)? +% 1
+    errdefer var k = List(u8).init(g.m.alloc)
+    k.extend_from_slice("range:")?
+    push_i128(&mut k, bits as i128)?
+    k.push(58)?
+    push_i128(&mut k, lo)?
+    k.push(58)?
+    push_i128(&mut k, hi)?
+    let key = g.m.intern(&k)?
+    k.deinit()
+    if g.range_mds.get(&key) is Some(v) {
+        let hit = *v
+        return touched(g, hit)
+    }
+    let llty = g.m.int(bits)?
+    let a = int_const_i128(g, llty, normalize_int(lo, bits))?
+    let b = int_const_i128(g, llty, normalize_int(hi, bits))?
+    let ops: [_]records.Val = [a, b]
+    let md = g.m.add_metadata(&ops)?
+    g.range_mds.insert(key, md)?
+    g.range_types.insert(md, t)?
+    Ok(md)
+}
+
+pub fn int_const_i128(g: &mut Gen, t: records.Ty, v: i128) Abort!records.Val {
+    if v >= -9223372036854775807 and v <= 9223372036854775807 {
+        return g.m.const_int(t, v.truncate(i64))
+    }
+    defer var s = List(u8).init(g.m.alloc)
+    push_i128(&mut s, v)?
+    g.m.const_int_text(t, &s)
+}
+
+/// `.str`, `.str.N`: a NUL-terminated private constant per distinct string.
+pub fn string_global(g: &mut Gen, data: []u8) Abort!records.Val {
+    let key = g.m.intern(data)?
+    if g.strings.get(&key) is Some(v) {
+        let hit = *v
+        return touched(g, hit)
+    }
+    errdefer var raw = List(u8).init(g.m.alloc)
+    raw.extend_from_slice(data)?
+    raw.push(0)?
+    let i8t = g.m.int(8)?
+    let arr = g.m.array(i8t, raw.len() as u64)?
+    errdefer var nm = List(u8).init(g.m.alloc)
+    nm.extend_from_slice(".str")?
+    if g.nstrings > 0 {
+        nm.push(46)?
+        var buf: [20]u8 = [0u8] ** 20
+        nm.extend_from_slice(fmt_u64(&mut buf, g.nstrings as u64))?
+    }
+    let gv = g.m.global_var(arr, &nm)?
+    nm.deinit()
+    g.m.set_linkage(gv, "private")?
+    g.m.set_unnamed_addr(gv, true)?
+    g.m.set_constant(gv, true)?
+    g.m.set_align(gv, 1)?
+    let init = g.m.const_bytes(arr, &raw)?
+    raw.deinit()
+    g.m.set_initializer(gv, init)?
+    g.strings.insert(key, gv)?
+    g.nstrings +%= 1
+    Ok(gv)
+}
+
+/// A constant as an LLVM constant (D-140 statics are 8o's static image:
+/// not ported yet).
+pub fn const_value(g: &mut Gen, c: &Cir, ts: &mut types.Types, k: cir.Const) Abort!records.Val {
+    match k.value {
+        cir.ConstValue.Bytes(t) => {
+            let gv = string_global(g, c.bytes(t))?
+            return g.m.const_ref(g.ptr_type, gv)
+        },
+        cir.ConstValue.Static(o) => {
+            let gv = static_global(g, ts, o)?
+            let r = g.m.const_ref(g.ptr_type, gv)?
+            match ts.kind(k.ty) {
+                Ty.Slice(_) => {
+                    let img = *g.imgs.get(&o)?
+                    let n: i64 = match ts.kind(img.ty) {
+                        Ty.Array(a) => a.length.bit_cast(i64),
+                        _ => 0,
+                    }
+                    let st = mem_type(g, ts, k.ty)?
+                    let nc = const_i(g, types.POINTER_BITS, n)?
+                    let two: [_]records.Val = [r, nc]
+                    return g.m.const_agg(st, &two)
+                },
+                _ => return Ok(r),
+            }
+        },
+        _ => {},
+    }
+    var ty = k.ty
+    if ty == types.BOOL {
+        let i1 = g.m.int(1)?
+        let nz = match k.value {
+            cir.ConstValue.Int(b) => not bound_is_zero(b),
+            _ => false,
+        }
+        return g.m.const_int(i1, if nz { 1 } else { 0 })
+    }
+    if ts.kind(ty) is Ty.Range(r) {
+        ty = r.base
+    }
+    match (ts.kind(ty), k.value) {
+        (Ty.Int(_), cir.ConstValue.Int(b)) => {
+            let bits = int_bits(ts, ty)?
+            let it = g.m.int(bits)?
+            return int_const(g, ts, it, b, bits)
+        },
+        (Ty.Float(_), cir.ConstValue.Float(bits)) => {
+            let ft = mem_type(g, ts, ty)?
+            return float_const(g, ft, bits)
+        },
+        (Ty.Void, _) => return g.m.const_null(g.empty_type),
+        (Ty.Never, _) => return g.m.const_null(g.empty_type),
+        (Ty.RawPtr(_), cir.ConstValue.Nothing) => return g.m.const_null(g.ptr_type),
+        (Ty.RawPtr(_), cir.ConstValue.Int(b)) => if bound_is_zero(b) {
+            return g.m.const_null(g.ptr_type)
+        },
+        (Ty.Fn(ft), cir.ConstValue.Fn(fid)) => {
+            let f = if ft.c_abi { c_entry(g, c, ts, fid)? } else { callee_fn(g, fid)? }
+            return g.m.const_ref(g.ptr_type, f)
+        },
+        (Ty.Fn(_), cir.ConstValue.Extern(eid)) => {
+            let f = declare_extern(g, c, ts, eid)?  // a C function's address (D-333)
+            return g.m.const_ref(g.ptr_type, f)
+        },
+        (Ty.Vector(_), cir.ConstValue.Vector(r)) => return vector_constant(g, c, ts, ty, r),
+        _ => {},
+    }
+    if is_niche(ts, ty) and k.value is cir.ConstValue.Nothing {
+        return g.m.const_null(g.ptr_type)
+    }
+    if int_niche(ts, ty).is_some() and k.value is cir.ConstValue.Nothing {
+        return niche_const(g, ts, ty)
+    }
+    Err(Abort.Internal)  // CodegenInternalError: unsupported constant
+}
+
+/// The LLVM function of a declared Charmi function.
+pub fn callee_fn(g: &Gen, fid: cir.FnId) Abort!records.Val {
+    Ok(*g.functions.get(&fid)?)
+}
+
+/// `fn` in `llvm.global_ctors`.
+pub fn add_constructor(g: &mut Gen, f: records.Val) Abort!void {
+    let i32t = g.m.int(32)?
+    let three: [_]records.Ty = [i32t, g.ptr_type, g.ptr_type]
+    let entry = g.m.struct_ty(&three, false)?
+    let arr = g.m.array(entry, 1)?
+    let gv = g.m.global_var(arr, "llvm.global_ctors")?
+    g.m.set_linkage(gv, "appending")?
+    let ref = g.m.const_ref(g.ptr_type, f)?
+    let prio = g.m.const_int(i32t, 65535)?
+    let nul = g.m.const_null(g.ptr_type)?
+    let es: [_]records.Val = [prio, ref, nul]
+    let e = g.m.const_struct(&es, false)?
+    let one: [_]records.Val = [e]
+    let init = g.m.const_agg(arr, &one)?
+    g.m.set_initializer(gv, init)
+}

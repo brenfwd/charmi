@@ -1,0 +1,569 @@
+// reports: destructure contracts and unconsumed-value reports.
+import checkers.linearity.Checker
+import checkers.linearity.LIVE
+import checkers.linearity.any_closure
+import checkers.linearity.describe
+import checkers.linearity.error
+import checkers.linearity.ex
+import checkers.linearity.is_simple_path
+import checkers.linearity.live_obligations
+import checkers.linearity.mark_moved
+import checkers.linearity.name_of
+import checkers.linearity.paths.Path
+import checkers.linearity.paths.empty_path
+import checkers.linearity.paths.in_payload
+import checkers.linearity.paths.path_slice
+import checkers.linearity.paths.place_name
+import checkers.linearity.paths.place_path
+import checkers.linearity.paths.release_method
+import checkers.linearity.paths.release_returns_result
+import checkers.linearity.push_type
+import checkers.linearity.span_text
+import checkers.linearity.span_text_of
+import checkers.linearity.state.States
+import checkers.linearity.state.Tracked
+import checkers.linearity.transfer.check_available
+import checkers.linearity.transfer.check_untracked_move
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Place
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.is_copyable
+import sema.types_preds.is_enum_like
+import sema.types_variants.variant_count
+import sema.types_variants.variant_payload_mk
+import std.collections.List
+
+/// An enum is destructured only as a variant whose payload is copyable or
+/// absent (D-070); else I0001.
+pub fn check_destructure_contract(
+    k: &Checker,
+    c: &Cir,
+    ts: &mut Types,
+    inst: &cir.Destructure,
+) Abort!void {
+    let f = c.func(k.fid)?
+    let ty = c.place_type(ts, f, inst.place)?
+    if in_payload(c, inst.place) { return Err(Abort.Internal) }
+    if not is_enum_like(ts, ty) { return Ok() }
+    let v = inst.variant
+    if v < 0 or (v as i64) >= (variant_count(ts, ty) as i64) { return Err(Abort.Internal) }
+    if variant_payload_mk(ts, ty, v.truncate(u32))? is Some(pt) and not is_copyable(ts, pt)? {
+        return Err(Abort.Internal)
+    }
+    Ok()
+}
+
+pub fn wild_span(c: &Cir, r: cir.Range, field: u32) ?Span {
+    for w in c.wild_list(r) {
+        if w.field == field { return Some(w.span) }
+    }
+    None
+}
+
+pub fn destructure(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    place: Place,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+) Abort!void {
+    let f = c.func(k.fid)?
+    var path = empty_path()
+    let through = place_path(c, place, &mut path)?
+    let ti0 = k.index(place.local.raw())
+    let ty = c.place_type(ts, f, place)?
+    if through {
+        if ti0 >= 0 {
+            let _ = check_available(
+                k,
+                c,
+                ts,
+                ds,
+                sts,
+                s,
+                ti0.truncate(u32),
+                &path,
+                span,
+                "used",
+                false,
+            )?
+        }
+        if not is_copyable(ts, ty)? and k.report {
+            let pn = place_name(c, ts, ds, f, place)?
+            let m = ds.mark()
+            ds.push("cannot destructure `")?
+            ds.push_text(pn)?
+            ds.push("` behind a reference")?
+            let msg = ds.since(m)
+            let lb = ds.text("value is behind a reference")?
+            var x = ex(lb)
+            x.help = Some(
+                ds.text(
+                    "destructure a borrow of the value, or move the whole value out of the reference first",
+                )?,
+            )
+            error(k, c, ds, "L0106", None, span, msg, x)?
+        }
+        return Ok()
+    }
+    if ti0 < 0 or sts.conf(s, ti0.truncate(u32)) { return Ok() }
+    let ti = ti0.truncate(u32)
+    let tr = k.tr(ti)?
+    let eff = k.effective_path(&tr, &path)
+    let k_eff = k.node_at(&tr, path_slice(&eff)).truncate(u32)
+    var list = List(u32).init(k.alloc)
+    let r = destructure_in(
+        k,
+        c,
+        ts,
+        ds,
+        sts,
+        s,
+        &tr,
+        &path,
+        &eff,
+        k_eff,
+        place,
+        span,
+        wild_spans,
+        drain_item,
+        &mut list,
+    )
+    list.deinit()
+    r
+}
+
+pub fn destructure_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    tr: &Tracked,
+    path: &Path,
+    eff: &Path,
+    k_eff: u32,
+    place: Place,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+    list: &mut List(u32),
+) Abort!void {
+    k.nodes_rel(tr, path_slice(eff), 1, list)?
+    var ok = true
+    for n in list.as_slice() {
+        if sts.st(s, tr.first +% n) != LIVE { ok = false }
+    }
+    if sts.st(s, tr.first +% k_eff) != LIVE { ok = false }
+    if not ok {
+        let _ = check_available(k, c, ts, ds, sts, s, tr.index, eff, span, "destructured", false)?
+    } else if eff.len != path.len {
+        check_untracked_move(k, c, ts, ds, tr, eff, place, span, "destructured")?
+    } else {
+        k.nodes_rel(tr, path_slice(eff), 0, list)?
+        var inner = List(u32).init(k.alloc)
+        var live = List(u32).init(k.alloc)
+        var groups = List(i64).init(k.alloc)
+        var members = List(u32).init(k.alloc)
+        let r = destructure_groups(
+            k,
+            c,
+            ts,
+            ds,
+            sts,
+            s,
+            tr,
+            eff,
+            k_eff,
+            span,
+            wild_spans,
+            drain_item,
+            list,
+            &mut inner,
+            &mut live,
+            &mut groups,
+            &mut members,
+        )
+        inner.deinit()
+        live.deinit()
+        groups.deinit()
+        members.deinit()
+        r?
+    }
+    k.nodes_rel(tr, path_slice(eff), 0, list)?
+    mark_moved(tr, sts, s, &list, span)
+    Ok()
+}
+
+pub fn destructure_groups(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    tr: &Tracked,
+    eff: &Path,
+    k_eff: u32,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+    sub: &List(u32),
+    inner: &mut List(u32),
+    live: &mut List(u32),
+    groups: &mut List(i64),
+    members: &mut List(u32),
+) Abort!void {
+    for n in sub.as_slice() {
+        if n != k_eff { inner.push(n)? }
+    }
+    live_obligations(k, sts, s, tr.index, &inner, live)?
+    // One L0004 per `_` that leaves linear parts (at the `_`), and one at
+    // the destructuring for any other parts.
+    for n in live.as_slice() {
+        var g: i64 = -1
+        let nd = k.node(tr, n)?
+        let p = k.node_path(&nd)
+        if p.len > (eff.len as usize) {
+            let fi = *p.get(eff.len as usize)?
+            if wild_span(c, wild_spans, fi).is_some() { g = fi as i64 }
+        }
+        var seen = false
+        for x in groups.as_slice() {
+            if x == g { seen = true }
+        }
+        if not seen { groups.push(g)? }
+    }
+    for g in groups.as_slice() {
+        members.clear()
+        for n in live.as_slice() {
+            var gn: i64 = -1
+            let nd = k.node(tr, n)?
+            let p = k.node_path(&nd)
+            if p.len > (eff.len as usize) {
+                let fi = *p.get(eff.len as usize)?
+                if wild_span(c, wild_spans, fi).is_some() { gn = fi as i64 }
+            }
+            if gn == g { members.push(n)? }
+        }
+        let at = if g >= 0 { wild_span(c, wild_spans, g.truncate(u32)) } else { span }
+        report_discarded_fields(k, c, ts, ds, tr, &members, at, drain_item and g == 0)?
+    }
+    Ok()
+}
+
+pub fn report_discarded_fields(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    span: ?Span,
+    loop_var: bool,
+) Abort!void {
+    if not k.report { return Ok() }
+    if loop_var {
+        var ety = k.node(tr, 0)?.shown_ty
+        if ts.kind(ety) is Ty.Tuple(e) and e.len > 0 { ety = ts.elem(e, 0) }
+        let m = ds.mark()
+        ds.push("the drained element of type `")?
+        push_type(ds, ts, ety)?
+        ds.push("` is linear and is discarded by `_`")?
+        let msg = ds.since(m)
+        var x = ex(ds.text("discarded here")?)
+        x.help = Some(ds.text("bind it to a name and consume it in the loop body")?)
+        return error(k, c, ds, "L0004", None, span, msg, x)
+    }
+    // The distinct names, in order.
+    var names = List(Text).init(k.alloc)
+    let r = discarded_names(k, ts, ds, tr, live, &mut names)
+    let n = names.len()
+    let m = ds.mark()
+    let r2 = match r {
+        Ok(_) => discarded_msg(ds, &names),
+        Err(e) => Err(e),
+    }
+    names.deinit()
+    r2?
+    let msg = ds.since(m)
+    var x = ex(ds.text("discarded here")?)
+    x.help = Some(
+        ds.text(
+            if n > 1 {
+                "bind the linear fields to a name and consume them"
+            } else {
+                "bind the linear field to a name and consume it"
+            },
+        )?,
+    )
+    error(k, c, ds, "L0004", Some(*tr), span, msg, x)
+}
+
+pub fn discarded_names(
+    k: &Checker,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    names: &mut List(Text),
+) Abort!void {
+    for n in live {
+        let nd = k.node(tr, n)?
+        let m = ds.mark()
+        if tr.named {
+            ds.push("`")?
+            ds.push(k.names.get(nd.display))?
+            ds.push("`")?
+        } else {
+            ds.push("of type `")?
+            push_type(ds, ts, nd.shown_ty)?
+            ds.push("`")?
+        }
+        let t = ds.since(m)
+        var dup = false
+        for o in names.as_slice() {
+            if ds.text_eq(o, t) { dup = true }
+        }
+        if not dup { names.push(t)? }
+    }
+    Ok()
+}
+
+pub fn discarded_msg(ds: &mut Diagnostics, names: &List(Text)) Abort!void {
+    ds.push(if names.len() > 1 { "linear fields " } else { "linear field " })?
+    var first = true
+    for t in names.as_slice() {
+        if not first { ds.push(", ")? }
+        first = false
+        ds.push_text(t)?
+    }
+    ds.push(" discarded by `_` in a destructuring pattern")
+}
+
+pub fn report_unconsumed(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    span: ?Span,
+    where_: []u8,
+    error_exit: bool,
+) Abort!void {
+    if not k.report { return Ok() }
+    let n0 = k.node(tr, 0)?
+    let disp = k.names.get(n0.display)
+    var help: ?Text = None
+    var notes: ?Text = None
+    let release: ?Text = if tr.named { release_method(ts, n0.ty) } else { None }
+    let m = ds.mark()
+    if release is Some(rm) {
+        ds.push("release ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" with `")?
+        ds.push(disp)?
+        ds.push(".")?
+        ds.push(ts.text(rm))?
+        ds.push(
+            "()` (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
+        )?
+    } else {
+        ds.push("consume ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" (pass it by value, return it, or destructure it) before this point")?
+    }
+    if tr.named and not n0.in_closure and not tr.local.topic {
+        ds.push("; or write ")?
+        let fallible = if release is Some(rm) {
+            release_returns_result(ts, n0.ty, rm)
+        } else {
+            false
+        }
+        if release is Some(rm) {
+            ds.push(if fallible { "`errdefer " } else { "`defer " })?
+            ds.push(disp)?
+            ds.push(".")?
+            ds.push(ts.text(rm))?
+            ds.push("()`")?
+        } else {
+            ds.push("`defer <a call consuming ")?
+            ds.push(disp)?
+            ds.push(">`")?
+        }
+        ds.push(
+            if tr.local.kind is cir.LocalKind.Param {
+                " at the top of the body"
+            } else {
+                " right after it is created"
+            },
+        )?
+        if release is Some(rm) and fallible {
+            // A `defer` of `close(self: Self) E!void` would drop its error (L0206).
+            ds.push(" and `")?
+            ds.push(disp)?
+            ds.push(".")?
+            ds.push(ts.text(rm))?
+            ds.push(
+                "()?` on the success path: the `errdefer` covers the error exits (decisions D-1620)",
+            )?
+        } else {
+            ds.push(": it runs at every exit where the value is still live (decisions D-1620)")?
+        }
+        if tr.local.held {
+            let _ = ds.since(m)
+            let m2 = ds.mark()
+            ds.push("`")?
+            ds.push(disp)?
+            ds.push(
+                "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so a `defer` or `errdefer` naming `",
+            )?
+            ds.push(disp)?
+            ds.push(
+                "` does not release it; evaluate the operand that can fail first (`let v = <operand>?`), then pass `",
+            )?
+            ds.push(disp)?
+            ds.push("` (decisions D-290)")?
+            help = Some(ds.since(m2))
+        }
+    }
+    if help.is_none() { help = Some(ds.since(m)) }
+    if n0.in_closure {
+        let m3 = ds.mark()
+        ds.push("call ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" before this point: a linear closure is consumed by its call (decisions D-092)")?
+        help = Some(ds.since(m3))
+    } else if tr.local.topic and span_text(ds, span) == "|>" {
+        let lhs = span_text_of(ds, tr.local.span)?
+        if is_simple_path(ds.get_text(lhs)) {
+            let m4 = ds.mark()
+            ds.push(
+                "the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, or destructure it; `",
+            )?
+            ds.push_text(lhs)?
+            ds.push("` was moved into `_`, so to only borrow it pipe a borrow, `&")?
+            ds.push_text(lhs)?
+            ds.push(" |> ...` (decisions D-133, D-134)")?
+            help = Some(ds.since(m4))
+        } else {
+            help = Some(
+                ds.text(
+                    "the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, or destructure it (decisions D-133)",
+                )?,
+            )
+        }
+    }
+    // The distinct names of the live nodes.
+    errdefer var names = List(Text).init(k.alloc)
+    let r = unconsumed_names(k, ds, tr, live, &mut names)
+    let nnames = names.len()
+    let root_live = match live.get(0) {
+        Some(l) => nnames == 1 and k.names.get(k.node(tr, *l)?.display) == k.names.get(n0.display),
+        None => false,
+    }
+    let mm = ds.mark()
+    let r2 = match r {
+        Ok(_) => {
+            match tr.local.note {
+                Some(_) => {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not fully consumed on this path")
+                },
+                None => if root_live {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not consumed on this path")
+                } else {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not fully consumed on this path")
+                },
+            }
+        },
+        Err(e) => Err(e),
+    }
+    let msg = ds.since(mm)
+    let mn = ds.mark()
+    let r3 = match r2 {
+        Ok(_) => if tr.local.note.is_none() and not root_live {
+            ds.push("still holding: ")?
+            var first = true
+            for t in names.as_slice() {
+                if not first { ds.push(", ")? }
+                first = false
+                ds.push_text(t)?
+            }
+            let ok: Abort!void = Ok()
+            ok
+        } else {
+            let ok: Abort!void = Ok()
+            ok
+        },
+        Err(e) => Err(e),
+    }
+    names.deinit()
+    r3?
+    let holding = ds.since(mn)
+    match tr.local.note {
+        Some(nt) => {
+            notes = Some(ds.text(c.bytes(nt))?)
+            help = None
+        },
+        None => if not root_live {
+            notes = Some(holding)
+            if any_closure(k, tr, live)? {
+                let m5 = ds.mark()
+                ds.push("consume ")?
+                name_of(k, ds, tr, 0)?
+                ds.push(
+                    " before this point; the linear closures in it are consumed by calling them (decisions D-092)",
+                )?
+                help = Some(ds.since(m5))
+            }
+        },
+    }
+    let ml = ds.mark()
+    name_of(k, ds, tr, 0)?
+    ds.push(" ")?
+    ds.push(where_)?
+    let label = ds.since(ml)
+    var x = ex(label)
+    x.note = notes
+    x.help = help
+    error(k, c, ds, "L0001", Some(*tr), span, msg, x)
+}
+
+pub fn unconsumed_names(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    names: &mut List(Text),
+) Abort!void {
+    for n in live {
+        let nd = k.node(tr, n)?
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("`")?
+        let t = ds.since(m)
+        var dup = false
+        for o in names.as_slice() {
+            if ds.text_eq(o, t) { dup = true }
+        }
+        if not dup { names.push(t)? }
+    }
+    Ok()
+}

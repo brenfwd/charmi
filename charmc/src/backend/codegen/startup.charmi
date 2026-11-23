@@ -1,23 +1,24 @@
 // codegen.startup: split out of codegen.charmi (pure move).
 
-import backend.codegen.Fg
 import backend.codegen.Gen
 import backend.codegen.STACK_RESERVE
 import backend.codegen.START_SYMBOL
-import backend.codegen.const_i
+import backend.codegen.bodies.Fg
+import backend.codegen.bodies.const_i
+import backend.codegen.bodies.gep
+import backend.codegen.bodies.load
+import backend.codegen.bodies.store
+import backend.codegen.decls.stack_limit
+import backend.codegen.decls.stacksave
 import backend.codegen.func_of
-import backend.codegen.gep
-import backend.codegen.load
 import backend.codegen.rstart.cpu_detect
 import backend.codegen.run
-import backend.codegen.stack_limit
-import backend.codegen.stacksave
-import backend.codegen.store
 import backend.codegen.views.binop
 import backend.codegen.views.bit_cast
 import backend.codegen.views.cast
 import backend.debuginfo
 import backend.llvmir
+import backend.llvmir.records
 import build.targets
 import diagnostics
 import diagnostics.Abort
@@ -92,14 +93,14 @@ const SLOTS: u64 = (Slot.StackLow as u64) + 1
 
 /// One entry's start context: an `alloca` of `Sg.ctx_ty` (or `start`'s
 /// argument).
-const StartCtx = struct { ptr: llvmir.Val, ty: llvmir.Ty }
+const StartCtx = struct { ptr: records.Val, ty: records.Ty }
 
 /// Where an entry finds the environment for `Slot.Envp`.
 const EnvpFrom = enum {
     /// C's `main`'s third argument.
     Arg,
     /// The global (WASI libc's `environ`), loaded.
-    Global(llvmir.Val),
+    Global(records.Val),
 }
 
 /// One LLVM function being built (D-1880): the generator, the function and
@@ -109,105 +110,127 @@ const EnvpFrom = enum {
 /// `FunctionBuilder`.
 const FnBuilder = struct {
     g: &mut Gen,
-    f: llvmir.Val,
-    b: llvmir.Builder,
+    f: records.Val,
+    b: records.Builder,
 
     /// Builds `f` from its new entry block (with -g, under the start-up's
     /// artificial subprogram: D-098).
-    fn new(g: &mut Gen, f: llvmir.Val) Abort!Self {
+    fn new(g: &mut Gen, f: records.Val) Abort!Self {
         let b = sg_builder(g, f)?
         Ok(Self { g: g, f: f, b: b })
     }
 
     /// `f`'s parameter `i`.
-    fn arg(self: &Self, i: u32) Abort!llvmir.Val { self.g.m.arg(self.f, i) }
+    fn arg(self: &Self, i: u32) Abort!records.Val { self.g.m.arg(self.f, i) }
     /// The constant `v` of `i64` / `i32`.
-    fn const_i64(self: &mut Self, v: i64) Abort!llvmir.Val { const_i(self.g, 64, v) }
-    fn const_i32(self: &mut Self, v: i64) Abort!llvmir.Val { const_i(self.g, 32, v) }
+    fn const_i64(self: &mut Self, v: i64) Abort!records.Val { const_i(self.g, 64, v) }
+    fn const_i32(self: &mut Self, v: i64) Abort!records.Val { const_i(self.g, 32, v) }
 
     /// A new block at the end of `f`.
-    fn block(self: &mut Self, name: []u8) Abort!llvmir.Val { self.g.m.append_block(self.f, name) }
+    fn block(self: &mut Self, name: []u8) Abort!records.Val { self.g.m.append_block(self.f, name) }
     /// Instructions go to the end of `blk` from here on.
-    fn at(self: &mut Self, blk: llvmir.Val) Abort!void {
+    fn at(self: &mut Self, blk: records.Val) Abort!void {
         self.g.m.position_at_end(&mut self.b, blk)
     }
 
     /// `getelementptr inbounds ty, base, idx..`.
-    fn gep(self: &mut Self, ty: llvmir.Ty, base: llvmir.Val, idx: []llvmir.Val) Abort!llvmir.Val {
+    fn gep(
+        self: &mut Self,
+        ty: records.Ty,
+        base: records.Val,
+        idx: []records.Val,
+    ) Abort!records.Val {
         self.g.m.gep(&mut self.b, ty, base, idx, true, "")
     }
     /// The null pointer.
-    fn null_ptr(self: &mut Self) Abort!llvmir.Val {
+    fn null_ptr(self: &mut Self) Abort!records.Val {
         let p = self.g.ptr_type
         self.g.m.const_null(p)
     }
 
-    fn alloca(self: &mut Self, ty: llvmir.Ty, name: []u8) Abort!llvmir.Val {
+    fn alloca(self: &mut Self, ty: records.Ty, name: []u8) Abort!records.Val {
         self.g.m.alloca(&mut self.b, ty, None, name)
     }
-    fn store(self: &mut Self, v: llvmir.Val, p: llvmir.Val) Abort!void {
+    fn store(self: &mut Self, v: records.Val, p: records.Val) Abort!void {
         let _ = self.g.m.store(&mut self.b, v, p, None)?
         Ok()
     }
     /// Stores the `i64` constant `v`.
-    fn store_i64(self: &mut Self, v: i64, p: llvmir.Val) Abort!void {
+    fn store_i64(self: &mut Self, v: i64, p: records.Val) Abort!void {
         let c = self.const_i64(v)?
         self.store(c, p)
     }
-    fn load(self: &mut Self, ty: llvmir.Ty, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    fn load(self: &mut Self, ty: records.Ty, p: records.Val, name: []u8) Abort!records.Val {
         self.g.m.load(&mut self.b, ty, p, None, name)
     }
-    fn load_i64(self: &mut Self, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    fn load_i64(self: &mut Self, p: records.Val, name: []u8) Abort!records.Val {
         ld64(self.g, &mut self.b, p, name)
     }
-    fn cast(self: &mut Self, op: []u8, v: llvmir.Val, ty: llvmir.Ty, name: []u8) Abort!llvmir.Val {
+    fn cast(
+        self: &mut Self,
+        op: []u8,
+        v: records.Val,
+        ty: records.Ty,
+        name: []u8,
+    ) Abort!records.Val {
         self.g.m.cast(&mut self.b, op, v, ty, name)
     }
-    fn sext_i64(self: &mut Self, v: llvmir.Val) Abort!llvmir.Val {
+    fn sext_i64(self: &mut Self, v: records.Val) Abort!records.Val {
         let t = self.g.m.int(64)?
         self.cast("sext", v, t, "")
     }
-    fn trunc_i32(self: &mut Self, v: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    fn trunc_i32(self: &mut Self, v: records.Val, name: []u8) Abort!records.Val {
         let t = self.g.m.int(32)?
         self.cast("trunc", v, t, name)
     }
-    fn ptr_to_i64(self: &mut Self, v: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    fn ptr_to_i64(self: &mut Self, v: records.Val, name: []u8) Abort!records.Val {
         let t = self.g.m.int(64)?
         self.cast("ptrtoint", v, t, name)
     }
-    fn i64_to_ptr(self: &mut Self, v: llvmir.Val) Abort!llvmir.Val {
+    fn i64_to_ptr(self: &mut Self, v: records.Val) Abort!records.Val {
         let t = self.g.ptr_type
         self.cast("inttoptr", v, t, "")
     }
     /// `op` (`add`, `sub`, `mul`, `and`, `or`) without flags.
-    fn binop(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    fn binop(
+        self: &mut Self,
+        op: []u8,
+        l: records.Val,
+        r: records.Val,
+        name: []u8,
+    ) Abort!records.Val {
         self.g.m.binop(&mut self.b, op, l, r, "", name)
     }
     /// `icmp` with an unsigned / a signed `op` (`==`, `<`, `>=`, ..).
-    fn icmp_u(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val) Abort!llvmir.Val {
+    fn icmp_u(self: &mut Self, op: []u8, l: records.Val, r: records.Val) Abort!records.Val {
         self.g.m.icmp_unsigned(&mut self.b, op, l, r, "")
     }
-    fn icmp_s(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val) Abort!llvmir.Val {
+    fn icmp_s(self: &mut Self, op: []u8, l: records.Val, r: records.Val) Abort!records.Val {
         self.g.m.icmp_signed(&mut self.b, op, l, r, "")
     }
     fn select(
         self: &mut Self,
-        c: llvmir.Val,
-        t: llvmir.Val,
-        e: llvmir.Val,
+        c: records.Val,
+        t: records.Val,
+        e: records.Val,
         name: []u8,
-    ) Abort!llvmir.Val {
+    ) Abort!records.Val {
         self.g.m.select(&mut self.b, c, t, e, name)
     }
-    fn branch(self: &mut Self, blk: llvmir.Val) Abort!void {
+    fn branch(self: &mut Self, blk: records.Val) Abort!void {
         let _ = self.g.m.branch(&mut self.b, blk)?
         Ok()
     }
-    fn branch_if(self: &mut Self, c: llvmir.Val, then: llvmir.Val, other: llvmir.Val) Abort!void {
+    fn branch_if(
+        self: &mut Self,
+        c: records.Val,
+        then: records.Val,
+        other: records.Val,
+    ) Abort!void {
         let _ = self.g.m.cbranch(&mut self.b, c, then, other)?
         Ok()
     }
-    fn ret(self: &mut Self, v: llvmir.Val) Abort!void {
+    fn ret(self: &mut Self, v: records.Val) Abort!void {
         let _ = self.g.m.ret(&mut self.b, v)?
         Ok()
     }
@@ -219,37 +242,37 @@ const FnBuilder = struct {
     /// A call of `callee` as the function type `callee.1` (`c_fn`'s pair).
     fn call(
         self: &mut Self,
-        callee: (llvmir.Val, llvmir.Ty),
-        args: []llvmir.Val,
+        callee: (records.Val, records.Ty),
+        args: []records.Val,
         name: []u8,
-    ) Abort!llvmir.Val {
+    ) Abort!records.Val {
         ccall(self.g, &mut self.b, callee, args, name)
     }
     /// A call of the function `f`, as its own type.
-    fn call_fn(self: &mut Self, f: llvmir.Val, args: []llvmir.Val) Abort!llvmir.Val {
+    fn call_fn(self: &mut Self, f: records.Val, args: []records.Val) Abort!records.Val {
         let t = self.g.m.value_type(f)?
         self.call((f, t), args, "")
     }
     /// The C function `name` (`c_fn`).
-    fn c_fn(self: &mut Self, name: []u8, ret: llvmir.Ty, params: []llvmir.Ty) Abort!(
-        llvmir.Val,
-        llvmir.Ty,
+    fn c_fn(self: &mut Self, name: []u8, ret: records.Ty, params: []records.Ty) Abort!(
+        records.Val,
+        records.Ty,
     ) {
         c_fn(self.g, &mut self.b, name, ret, params)
     }
 
     /// The address of `cx`'s `slot`.
-    fn slot(self: &mut Self, cx: StartCtx, slot: Slot) Abort!llvmir.Val {
+    fn slot(self: &mut Self, cx: StartCtx, slot: Slot) Abort!records.Val {
         let z = const_i(self.g, 32, 0)?
         let k = const_i(self.g, 32, slot as i64)?
-        let idx: [_]llvmir.Val = [z, k]
+        let idx: [_]records.Val = [z, k]
         if self.g.m.is_opaque(self.g.m.type_of(cx.ptr)) {
             return self.g.m.gep(&mut self.b, cx.ty, cx.ptr, &idx, true, "")
         }
         self.g.m.gep_typed(&mut self.b, cx.ptr, &idx, true, "")
     }
     /// Stores the `i64` `v` / the constant `v` in `cx`'s `slot`.
-    fn set(self: &mut Self, cx: StartCtx, slot: Slot, v: llvmir.Val) Abort!void {
+    fn set(self: &mut Self, cx: StartCtx, slot: Slot, v: records.Val) Abort!void {
         let p = self.slot(cx, slot)?
         self.store(v, p)
     }
@@ -258,20 +281,20 @@ const FnBuilder = struct {
         self.set(cx, slot, c)
     }
     /// Loads `cx`'s `slot`.
-    fn get(self: &mut Self, cx: StartCtx, slot: Slot, name: []u8) Abort!llvmir.Val {
+    fn get(self: &mut Self, cx: StartCtx, slot: Slot, name: []u8) Abort!records.Val {
         let p = self.slot(cx, slot)?
         self.load_i64(p, name)
     }
 
     /// Writes `msg` (a `message`) to stderr and returns `status`.
-    fn fail(self: &mut Self, msg: llvmir.Val, status: i64) Abort!void {
+    fn fail(self: &mut Self, msg: records.Val, status: i64) Abort!void {
         write_stderr(self.g, &mut self.b, msg)?
         self.ret_i32(status)
     }
 }
 
 /// The global `name`, declared as a `ty` when the program has none.
-fn global_or_declare(g: &mut Gen, name: []u8, ty: llvmir.Ty) Abort!llvmir.Val {
+fn global_or_declare(g: &mut Gen, name: []u8, ty: records.Ty) Abort!records.Val {
     if g.m.get_global(name)? is Some(v) { return Ok(v) }
     g.m.global_var(ty, name)
 }
@@ -281,10 +304,10 @@ fn global_or_declare(g: &mut Gen, name: []u8, ty: llvmir.Ty) Abort!llvmir.Val {
 pub fn startup_fn(
     g: &mut Gen,
     name: []u8,
-    ret: llvmir.Ty,
-    params: []llvmir.Ty,
+    ret: records.Ty,
+    params: []records.Ty,
     internal: bool,
-) Abort!llvmir.Val {
+) Abort!records.Val {
     let fty = g.m.func(ret, params, false)?
     let f = g.m.function(fty, name)?
     g.m.add_fn_raw_attr(f, "\"warn-stack-size\"=\"0\"")?
@@ -296,7 +319,7 @@ pub fn startup_fn(
 /// The start context at `ptr` with the test index 0 and the C entry's
 /// `argc`, `argv` (its arguments 0 and 1) and `envp` (D-1881): what every
 /// entry gives `start`.
-fn start_ctx(fb: &mut FnBuilder, sg: &Sg, ptr: llvmir.Val, envp: EnvpFrom) Abort!StartCtx {
+fn start_ctx(fb: &mut FnBuilder, sg: &Sg, ptr: records.Val, envp: EnvpFrom) Abort!StartCtx {
     let cx = StartCtx { ptr: ptr, ty: sg.ctx_ty }
     fb.set_i64(cx, Slot.TestIndex, 0)?
     let argc = fb.arg(0)?
@@ -325,7 +348,7 @@ fn ret_result(fb: &mut FnBuilder, cx: StartCtx) Abort!void {
 }
 
 /// The message `name`: `head`, the decimal `n`, `tail`.
-fn message_with(g: &mut Gen, name: []u8, head: []u8, n: i64, tail: []u8) Abort!llvmir.Val {
+fn message_with(g: &mut Gen, name: []u8, head: []u8, n: i64, tail: []u8) Abort!records.Val {
     defer var text = List(u8).init(g.m.alloc)
     text.extend_from_slice(head)?
     var buf: [20]u8 = [0u8] ** 20
@@ -344,18 +367,18 @@ fn thread_stack_size(main_stack: i64) i64 {
 /// program), whether `main` takes the OS arguments, the start context's
 /// and the pthread attribute's types.
 const Sg = struct {
-    charmi_main: llvmir.Val,
+    charmi_main: records.Val,
     tests: i64,
     takes_os: bool,
-    ctx_ty: llvmir.Ty,
-    attr_ty: llvmir.Ty,
+    ctx_ty: records.Ty,
+    attr_ty: records.Ty,
 }
 
 pub fn startup_gen(
     g: &mut Gen,
     c: &Cir,
     ts: &mut types.Types,
-    llfn: llvmir.Val,
+    llfn: records.Val,
     fid: cir.FnId,
     tests: u32,
 ) Abort!void {
@@ -366,7 +389,7 @@ pub fn startup_gen(
     sg_run(g, &sg)
 }
 
-fn new_sg(g: &mut Gen, charmi_main: llvmir.Val, tests: i64) Abort!Sg {
+fn new_sg(g: &mut Gen, charmi_main: records.Val, tests: i64) Abort!Sg {
     let i64t = g.m.int(64)?
     var n = g.m.arg_count(charmi_main)?
     if tests >= 0 { n -%= 1 }
@@ -389,7 +412,7 @@ fn sg_run(g: &mut Gen, sg: &Sg) Abort!void {
 /// which runs `start` directly on the module's one stack (no threads, no
 /// mmap); its lowest address is wasm-ld's `__stack_low`, and the link sizes
 /// the stack for `main_stack` (`-z stack-size`, `wasi_stack_size`).
-fn gen_main_wasi(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
+fn gen_main_wasi(g: &mut Gen, sg: &Sg, start: records.Val) Abort!void {
     let i32t = g.m.int(32)?
     let p = g.ptr_type
     let f = startup_fn(g, "__main_argc_argv", i32t, &[i32t, p], false)?
@@ -435,11 +458,11 @@ pub fn wasi_stack_size(main_stack: i64) i64 { thread_stack_size(main_stack) }
 /// program's own declaration of another type).
 fn c_fn(
     g: &mut Gen,
-    b: &mut llvmir.Builder,
+    b: &mut records.Builder,
     name: []u8,
-    ret: llvmir.Ty,
-    params: []llvmir.Ty,
-) Abort!(llvmir.Val, llvmir.Ty) {
+    ret: records.Ty,
+    params: []records.Ty,
+) Abort!(records.Val, records.Ty) {
     let fnty = g.m.func(ret, params, false)?
     match g.m.get_global(name)? {
         None => {
@@ -459,19 +482,19 @@ fn c_fn(
 
 pub fn ccall(
     g: &mut Gen,
-    b: &mut llvmir.Builder,
-    f: (llvmir.Val, llvmir.Ty),
-    args: []llvmir.Val,
+    b: &mut records.Builder,
+    f: (records.Val, records.Ty),
+    args: []records.Val,
     name: []u8,
-) Abort!llvmir.Val {
+) Abort!records.Val {
     let (v, t) = f
     let noraw: [_][]u8 = []
     g.m.call(b, t, v, args, &noraw, name)
 }
 
-fn sg_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
+fn sg_builder(g: &mut Gen, f: records.Val) Abort!records.Builder {
     let e = g.m.append_block(f, "entry")?
-    var b = llvmir.builder()
+    var b = records.builder()
     g.m.position_at_end(&mut b, e)?
     // With -g: an artificial subprogram at the Charmi `main`'s line (D-098).
     if g.has_dbg and g.startup_fn is Some(entry) {
@@ -483,14 +506,14 @@ fn sg_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
 }
 
 // cpu_detect's builder: no subprogram (charmi0 makes a plain IRBuilder).
-pub fn plain_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
+pub fn plain_builder(g: &mut Gen, f: records.Val) Abort!records.Builder {
     let e = g.m.append_block(f, "entry")?
-    var b = llvmir.builder()
+    var b = records.builder()
     g.m.position_at_end(&mut b, e)?
     Ok(b)
 }
 
-pub fn is_internal(g: &Gen, f: llvmir.Val) Abort!bool {
+pub fn is_internal(g: &Gen, f: records.Val) Abort!bool {
     let l = g.m.linkage(f)?
     Ok(l != llvmir.NONE and g.m.text(l) == "internal")
 }
@@ -524,10 +547,10 @@ pub fn term_span(t: &cir.Terminator) ?diagnostics.Span {
     }
 }
 
-pub fn i64c(g: &mut Gen, v: i64) Abort!llvmir.Val { const_i(g, 64, v) }
-fn i32c(g: &mut Gen, v: i64) Abort!llvmir.Val { const_i(g, 32, v) }
+pub fn i64c(g: &mut Gen, v: i64) Abort!records.Val { const_i(g, 64, v) }
+fn i32c(g: &mut Gen, v: i64) Abort!records.Val { const_i(g, 32, v) }
 
-fn ld64(g: &mut Gen, b: &mut llvmir.Builder, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+fn ld64(g: &mut Gen, b: &mut records.Builder, p: records.Val, name: []u8) Abort!records.Val {
     let t = g.m.int(64)?
     g.m.load(b, t, p, None, name)
 }
@@ -535,7 +558,7 @@ fn ld64(g: &mut Gen, b: &mut llvmir.Builder, p: llvmir.Val, name: []u8) Abort!ll
 /// `start(ctx)`: on the stack it runs on, checks the room left against
 /// `main_stack` (answering `STATUS_STACK_TOO_SMALL` and the deficit), else
 /// calls the Charmi `main` with what `cx` holds and answers its result.
-fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
+fn gen_start(g: &mut Gen, sg: &Sg) Abort!records.Val {
     let p = g.ptr_type
     let f = startup_fn(g, START_SYMBOL, p, &[p], true)?
     var fb = FnBuilder.new(g, f)?
@@ -567,7 +590,7 @@ fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
         let limit = fb.binop("sub", sp, main_stack, "")?
         fb.store(limit, stack_limit(fb.g)?)?
     }
-    errdefer var args = List(llvmir.Val).init(fb.g.m.alloc)
+    errdefer var args = List(records.Val).init(fb.g.m.alloc)
     if sg.tests >= 0 {
         let index = fb.get(cx, Slot.TestIndex, "")?
         args.push(fb.trunc_i32(index, "index")?)?
@@ -587,7 +610,7 @@ fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
     Ok(f)
 }
 
-fn message(g: &mut Gen, name: []u8, text: []u8) Abort!llvmir.Val {
+fn message(g: &mut Gen, name: []u8, text: []u8) Abort!records.Val {
     let i8t = g.m.int(8)?
     let arr = g.m.array(i8t, text.len as u64)?
     let msg = g.m.global_var(arr, name)?
@@ -601,21 +624,21 @@ fn message(g: &mut Gen, name: []u8, text: []u8) Abort!llvmir.Val {
 }
 
 /// `write(2, msg, len)`, unless the program defines a `write` of its own.
-fn write_stderr(g: &mut Gen, b: &mut llvmir.Builder, msg: llvmir.Val) Abort!void {
+fn write_stderr(g: &mut Gen, b: &mut records.Builder, msg: records.Val) Abort!void {
     if g.m.get_global("write")? is Some(e) and g.m.is_function(e) and g.m.has_blocks(e)? {
         return Ok()
     }
     // C's `ssize_t write(int, const void *, size_t)`: 32-bit sizes on wasm32.
     let i64t = g.m.int(if g.opts.target.arch == targets.WASM32 { 32 } else { 64 })?
     let i32t = g.m.int(32)?
-    let ps: [_]llvmir.Ty = [i32t, g.ptr_type, i64t]
+    let ps: [_]records.Ty = [i32t, g.ptr_type, i64t]
     let w = c_fn(g, b, "write", i64t, &ps)?
     let n = g.m.count(g.m.value_type(msg)?)?
     let two = i32c(g, 2)?
     let pty = g.ptr_type
     let mp = g.m.cast(b, "bitcast", msg, pty, "")?
     let nn = g.m.const_int(i64t, n.bit_cast(i64))?
-    let args: [_]llvmir.Val = [two, mp, nn]
+    let args: [_]records.Val = [two, mp, nn]
     let _ = ccall(g, b, w, &args, "")?
     Ok()
 }
@@ -709,7 +732,7 @@ fn parse_test_index(fb: &mut FnBuilder, sg: &Sg, cx: StartCtx) Abort!void {
 /// `charmi:protect_relro()`: a static executable's RELRO segment made
 /// read-only (`mprotect`, its whole pages) from the program headers at
 /// `__ehdr_start`; 0 when there is none, else `mprotect`'s result.
-fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
+fn protect_relro(g: &mut Gen) Abort!records.Val {
     let i64t = g.m.int(64)?
     let i32t = g.m.int(32)?
     let i16t = g.m.int(16)?
@@ -823,7 +846,7 @@ fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
 }
 
 /// `protect_relro`'s `word`: the `ty` at `addr + off`.
-fn word(fb: &mut FnBuilder, addr: llvmir.Val, off: i64, ty: llvmir.Ty) Abort!llvmir.Val {
+fn word(fb: &mut FnBuilder, addr: records.Val, off: i64, ty: records.Ty) Abort!records.Val {
     let o = fb.const_i64(off)?
     let s = fb.binop("add", addr, o, "")?
     let pt = fb.g.m.ptr_to(ty)?
@@ -837,7 +860,7 @@ fn word(fb: &mut FnBuilder, addr: llvmir.Val, off: i64, ty: llvmir.Ty) Abort!llv
 /// region) has room for `main_stack`, growing it by `start`'s deficit up
 /// to `START_TRIES` times; returns `main`'s result or fails with
 /// `START_FAILED`.
-fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
+fn gen_main(g: &mut Gen, sg: &Sg, start: records.Val) Abort!void {
     let i64t = g.m.int(64)?
     let i32t = g.m.int(32)?
     let p = g.ptr_type
@@ -972,7 +995,7 @@ fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
 
     // Unmap, and grow `size` by the deficit rounded up (plus slack).
     fb.at(retry)?
-    let unmap_args: [_]llvmir.Val = [base, mapped_len]
+    let unmap_args: [_]records.Val = [base, mapped_len]
     let _ = fb.call(munmap, &unmap_args, "")?
     let tried = fb.load(i32t, tries, "")?
     let one32 = fb.const_i32(1)?
