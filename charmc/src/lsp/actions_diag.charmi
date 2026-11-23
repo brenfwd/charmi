@@ -1,0 +1,792 @@
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.NONE
+// actions_diag: split from actions.charmi.
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.export
+import frontend.ast
+import frontend.ast.Kind
+import lsp.actions.AMPERSAND
+import lsp.actions.ActionKind
+import lsp.actions.Actions
+import lsp.actions.BACKQUOTE
+import lsp.actions.CARRIAGE_RETURN
+import lsp.actions.COLON
+import lsp.actions.COMMA
+import lsp.actions.DIGIT_0
+import lsp.actions.DIGIT_9
+import lsp.actions.DOT
+import lsp.actions.EQUALS
+import lsp.actions.LBRACE
+import lsp.actions.LBRACKET
+import lsp.actions.LOWER_A
+import lsp.actions.LOWER_I
+import lsp.actions.LOWER_U
+import lsp.actions.LOWER_Z
+import lsp.actions.LPAREN
+import lsp.actions.NEWLINE
+import lsp.actions.QUESTION
+import lsp.actions.RBRACE
+import lsp.actions.RBRACKET
+import lsp.actions.RPAREN
+import lsp.actions.SLASH
+import lsp.actions.SPACE
+import lsp.actions.TAB
+import lsp.actions.UNDERSCORE
+import lsp.actions.UPPER_A
+import lsp.actions.UPPER_Z
+import lsp.actions.add
+import lsp.actions.byte
+import lsp.actions.eq
+import lsp.actions.first_on_line
+import lsp.actions.indent_at
+import lsp.actions.line_start
+import lsp.actions.node_src
+import lsp.actions.u32_of
+import lsp.actions_deinit.flush_member_edits
+import lsp.actions_deinit.is_ident_path
+import lsp.actions_deinit.maybe_clone_at
+import lsp.actions_deinit.queue_type_members
+import lsp.actions_deinit.standalone_release_line
+import lsp.actions_deinit.statement_line_end
+import lsp.actions_release.members_by_kind
+import lsp.actions_release.type_node
+import lsp.analysis.Analysis
+import lsp.index
+import lsp.index.Index
+import sema.hir
+import sema.types
+import std.collections.List
+import std.mem
+import support.ids
+
+/// L0203 (D-3363): "Delete this release", the dead hand-written copy of a `defer`'s call at `sp`: its whole line
+/// when it stands alone on one, else the call.
+pub fn l0203_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    acts.begin(ActionKind.QuickFix, "Delete this release", id)?
+    if first_on_line(text, sp.start) and statement_line_end(text, sp.start) is Some(end) {
+        acts.edit(line_start(text, sp.start), end, "")?
+    } else {
+        acts.edit(sp.start, sp.end, "")?
+    }
+    Ok()
+}
+
+/// L0204 (D-3363): "Remove the defer", the `defer <call>` at the keyword `sp` that never runs: its whole line.
+pub fn l0204_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    if export.is_deferred_binding(text, sp.end) {
+        // `defer let x = e`: keep the binding, drop the keyword and the blank after it.
+        var blanks: u32 = 0
+        for c in text.slice(sp.end as usize, text.len) ?? "" {
+            if c is b' ' | b'\t' { blanks +%= 1 } else { break }
+        }
+        acts.begin(ActionKind.QuickFix, "Remove the defer, keep the binding", id)?
+        acts.edit(sp.start, sp.end +% blanks, "")?
+        return Ok()
+    }
+    if first_on_line(text, sp.start) and statement_line_end(text, sp.start) is Some(end) {
+        acts.begin(ActionKind.QuickFix, "Remove the defer", id)?
+        acts.edit(line_start(text, sp.start), end, "")?
+    }
+    Ok()
+}
+
+/// L0206: "Drop the error on purpose", `_ = ` before the deferred call at `sp` whose `E!T` a `defer` would drop
+/// silently: `defer _ = r.close()`, or `_ = r.close()` in a `defer { .. }` block.
+pub fn l0206_fix(id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    acts.begin(ActionKind.QuickFix, "Drop the error on purpose (`_ =`)", id)?
+    acts.edit(sp.start, sp.start, "_ = ")
+}
+
+/// L0206: "Use `errdefer`" when the success path already handles the error: `defer d.close()` on its own line and
+/// `d.close()?` later in the same top-level function become `errdefer d.close()` and the `?` stays.
+pub fn l0206_errdefer_fix(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    let kw = line_start(text, sp.start)
+    var at = kw as usize
+    while at < (sp.start as usize) and (byte(text, at) == SPACE or byte(text, at) == TAB) {
+        at +%= 1
+    }
+    if not eq(text.slice(at, sp.start as usize) ?? "", "defer ") { return Ok() }
+    let call = text.slice(sp.start as usize, sp.end as usize) ?? return Ok()
+    if not handled_later(text, sp.end as usize, call) { return Ok() }
+    acts.begin(ActionKind.QuickFix, "Use `errdefer` (the success path already runs `?`)", id)?
+    acts.edit(u32_of(at), u32_of(at +% 5), "errdefer")
+}
+
+/// Whether `call?` appears after `from`, as a whole name (not the tail of `xr.close()?`), before the next function
+/// (a line starting `fn ` or `pub fn ` after its indentation) or the end of a top-level declaration (`}` at column 0).
+pub fn handled_later(text: []u8, from: usize, call: []u8) bool {
+    var i = from
+    while i +% call.len < text.len {
+        if byte(text, i) == NEWLINE {
+            if byte(text, i +% 1) == RBRACE or starts_fn(text, i +% 1) { return false }
+        }
+        if mem.starts_with(text.slice(i, text.len) ?? "", call) and
+            byte(text, i +% call.len) == QUESTION and
+            not is_word_byte(byte(text, i -% 1)) and
+            byte(text, i -% 1) != DOT {
+            return true
+        }
+        i +%= 1
+    }
+    false
+}
+
+/// Whether the line at `at` declares a function: `fn ` or `pub fn ` after its indentation.
+pub fn starts_fn(text: []u8, at: usize) bool {
+    var i = at
+    while i < text.len and (byte(text, i) == SPACE or byte(text, i) == TAB) { i +%= 1 }
+    let rest = text.slice(i, text.len) ?? ""
+    mem.starts_with(rest, "fn ") or mem.starts_with(rest, "pub fn ")
+}
+
+/// Quick fix for `L0106` (release of borrowed value): "Remove release of borrowed value".
+pub fn l0106_fixes(text: []u8, id: u32, sp: Span, acts: &mut Actions) Abort!void {
+    if standalone_release_line(text, sp.start) is Some(pair) {
+        let (from, to) = pair
+        acts.begin(ActionKind.QuickFix, "Remove release of borrowed value", id)?
+        acts.edit(from, to, "")?
+    }
+    Ok()
+}
+
+/// Quick fix for `T0001` when passing a value where `&T` / `&mut T` is expected:
+/// "Borrow instead of move (`&x`)" / "(`&mut x`)".
+pub fn t0001_borrow_fix(text: []u8, id: u32, sp: Span, msg: []u8, acts: &mut Actions) Abort!void {
+    if not mem.starts_with(msg, "mismatched types: expected `&") { return Ok() }
+    if byte(text, sp.start as usize) == AMPERSAND { return Ok() }
+    let what = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    if not is_ident_path(what) { return Ok() }
+    let mut_ref = mem.starts_with(msg, "mismatched types: expected `&mut ")
+    let prefix = if mut_ref { "&mut " } else { "&" }
+    defer var title = List(u8).init(acts.buf.alloc)
+    add(&mut title, "Borrow instead of move (`")?
+    add(&mut title, prefix)?
+    add(&mut title, what)?
+    add(&mut title, "`)")?
+    acts.begin_maybe(ActionKind.QuickFix, &title, id)?
+    acts.edit(sp.start, sp.start, prefix)
+}
+
+/// T0601 / T0602 at an element of a shared slice (D-220): "Make `s` a `[]mut` slice" at the declaration sema
+/// labels.  A binding `var s = a[i..j]` slices a mutable borrow, `(&mut a)[i..j]` (and a written `[]T` becomes
+/// `[]mut T`); a parameter `s: []T` becomes `s: []mut T`.
+pub fn shared_slice_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
+    defer var labels = List(Label).init(acts.buf.alloc)
+    an.ds.labels_of(id, &mut labels)?
+    for l in labels.as_slice() {
+        if l.span.file != an.file { continue }
+        let msg = an.ds.get_text(l.message)
+        let is_param = mem.ends_with(msg, "` is a shared slice parameter")
+        if not is_param and not mem.ends_with(msg, "` is declared a shared slice here") { continue }
+        // The label covers the name (a parameter's, with its type); then the written type's `[]`, if any, and
+        // the `=` of a binding, on the declaration's line.
+        var i = l.span.start as usize
+        while is_word_byte(byte(text, i)) { i +%= 1 }
+        let name = text.slice(l.span.start as usize, i) ?? return Ok()
+        var open_type: ?usize = None
+        while i < text.len and byte(text, i) != NEWLINE and byte(text, i) != EQUALS {
+            if open_type.is_none() and
+                byte(text, i) == LBRACKET and
+                byte(text, i +% 1) == RBRACKET {
+                open_type = Some(i +% 2)
+            }
+            if is_param and (byte(text, i) == COMMA or byte(text, i) == RPAREN) { break }
+            i +%= 1
+        }
+        defer var title = List(u8).init(acts.buf.alloc)
+        add(&mut title, "Make `")?
+        add(&mut title, name)?
+        add(&mut title, "` a `[]mut` slice")?
+        let type_edit: ?u32 = match open_type {
+            Some(at) => if mem.starts_with(text.slice(at, text.len) ?? "", "mut ") {
+                None
+            } else {
+                Some(u32_of(at))
+            },
+            None => None,
+        }
+        if is_param {
+            let at = type_edit ?? return Ok()
+            acts.begin_maybe(ActionKind.QuickFix, &title, id)?
+            return acts.edit(at, at, "mut ")
+        }
+        if byte(text, i) != EQUALS { return Ok() }
+        var from = i +% 1
+        while byte(text, from) == SPACE { from +%= 1 }
+        var to = from
+        while is_word_byte(byte(text, to)) or byte(text, to) == DOT { to +%= 1 }
+        if byte(text, to) != LBRACKET or not is_ident_path(text.slice(from, to) ?? "") {
+            return Ok()
+        }
+        acts.begin_maybe(ActionKind.QuickFix, &title, id)?
+        if type_edit is Some(at) { acts.edit(at, at, "mut ")? }
+        acts.edit(u32_of(from), u32_of(from), "(&mut ")?
+        return acts.edit(u32_of(to), u32_of(to), ")")
+    }
+    Ok()
+}
+
+/// Quick fixes for `B0001`, `B0002`, `L0104` (borrow/consume conflicts): clone the value.
+pub fn borrow_conflict_fixes(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    sp: Span,
+    acts: &mut Actions,
+) Abort!void {
+    maybe_clone_at(an, text, id, sp, acts)
+}
+
+/// The `n`-th backquoted part of `msg` ("" if there is none).
+pub fn quoted(msg: []u8, n: usize) []u8 {
+    var k: usize = 0
+    var i: usize = 0
+    while i < msg.len {
+        if byte(msg, i) == BACKQUOTE {
+            var e = i +% 1
+            while e < msg.len and byte(msg, e) != BACKQUOTE { e +%= 1 }
+            if e >= msg.len { return "" }
+            if k == n { return msg.slice(i +% 1, e) ?? "" }
+            k +%= 1
+            i = e
+        }
+        i +%= 1
+    }
+    ""
+}
+
+/// The number of backquoted parts of `msg`.
+pub fn quoted_count(msg: []u8) usize {
+    var n: usize = 0
+    for c in msg { if c == BACKQUOTE { n +%= 1 } }
+    n / 2
+}
+
+/// Adds to the last action begun the edits that append `items` (list
+/// elements, each one complete: `a: 0`, `P => {}`) to the brace list whose `}`
+/// is at `close`: one per line, indented one level deeper than the `}`, when the
+/// `}` is first on its line; else on the same line, comma-separated.
+pub fn append_to_list(text: []u8, close: u32, items: [][]u8, acts: &mut Actions) Abort!void {
+    let q = last_token_end(text, close) as usize
+    let last = byte(text, q -% 1)
+    defer var put = List(u8).init(acts.buf.alloc)
+    if first_on_line(text, close) {
+        if last != LBRACE and last != COMMA { acts.edit(u32_of(q), u32_of(q), ",")? }
+        let ind = indent_at(text, close)
+        let nl = line_break(text, close)
+        for it in items {
+            add(&mut put, ind)?
+            add(&mut put, indent_unit(ind))?
+            add(&mut put, it)?
+            add(&mut put, ",")?
+            add(&mut put, nl)?
+        }
+        let ls = line_start(text, close)
+        acts.edit(ls, ls, &put)?
+    } else {
+        add(&mut put, if last == LBRACE or last == COMMA { " " } else { ", " })?
+        var first = true
+        for it in items {
+            if not first { add(&mut put, ", ")? }
+            first = false
+            add(&mut put, it)?
+        }
+        add(&mut put, " ")?
+        acts.edit(u32_of(q), close, &put)?
+    }
+    Ok()
+}
+
+/// Whether `c` can be part of an identifier or keyword.
+pub fn is_word_byte(c: u8) bool {
+    (c >= LOWER_A and c <= LOWER_Z) or
+        (c >= UPPER_A and c <= UPPER_Z) or
+        (c >= DIGIT_0 and c <= DIGIT_9) or
+        c == UNDERSCORE
+}
+
+pub fn is_blank(c: u8) bool { c == SPACE or c == TAB or c == NEWLINE or c == CARRIAGE_RETURN }
+
+/// The end of the last code before `off`: blanks and `//` comments skipped
+/// (a `//` inside a string on that line is taken for a comment: the check
+/// drops what that breaks).
+pub fn last_token_end(text: []u8, off: u32) u32 {
+    var q = off as usize
+    loop {
+        while q > 0 and is_blank(byte(text, q - 1)) { q -= 1 }
+        let ls = line_start(text, u32_of(q)) as usize
+        var c = ls
+        while c +% 1 < q and not (byte(text, c) == SLASH and byte(text, c +% 1) == SLASH) {
+            c +%= 1
+        }
+        if c +% 1 >= q { return u32_of(q) }
+        q = c
+    }
+}
+
+/// The line break before the line holding `off` (`\r\n` or `\n`); one level
+/// of indentation in the style of `indent` (a tab or four spaces).
+pub fn line_break(text: []u8, off: u32) []u8 {
+    let ls = line_start(text, off) as usize
+    if ls >= 2 and byte(text, ls - 2) == CARRIAGE_RETURN { "\r\n" } else { "\n" }
+}
+
+pub fn indent_unit(indent: []u8) []u8 {
+    for c in indent { if c == TAB { return "\t" } }
+    "    "
+}
+
+/// A value of the type written `w` that compiles wherever the type is
+/// expected: the zero of a number, `false`, `None`, `""` ("" when there is
+/// none).  The user replaces it (the fix fills in placeholders).
+pub fn zero_value(w: []u8) []u8 {
+    if w.len == 0 { return "" }
+    if byte(w, 0) == QUESTION { return "None" }
+    if eq(w, "bool") { return "false" }
+    if eq(w, "[]u8") or eq(w, "Str") { return "\"\"" }
+    if eq(w, "f32") or eq(w, "f64") { return "0.0" }
+    if eq(w, "usize") or eq(w, "isize") { return "0" }
+    let c = byte(w, 0)
+    if (c == LOWER_U or c == LOWER_I) and w.len >= 2 {
+        for d in w.slice(1, w.len) ?? "" { if d < DIGIT_0 or d > DIGIT_9 { return "" } }
+        return "0"
+    }
+    ""
+}
+
+/// The struct def named `name` (its last `.` part), the document's first.
+pub fn struct_named(ix: &Index, name: []u8) u32 {
+    var short = name
+    var i = name.len
+    while i > 0 {
+        if byte(name, i - 1) == DOT {
+            short = name.slice(i, name.len) ?? name
+            break
+        }
+        i -= 1
+    }
+    var found = NONE
+    var d: u32 = 0
+    for x in ix.defs.as_slice() {
+        if (x.kind == index.K_STRUCT or x.kind == index.K_ENUM) and eq(ix.name(d), short) {
+            if x.file == ix.file { return d }
+            if found == NONE { found = d }
+        }
+        d +%= 1
+    }
+    found
+}
+
+/// T0404 "missing fields `a`, `b` in literal of `S`": "Add the missing fields
+/// `a: 0`, `b: None`", each field's zero (none: no action).
+pub fn t0404_fix(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    msg: []u8,
+    close: u32,
+    acts: &mut Actions,
+) Abort!void {
+    if not mem.starts_with(msg, "missing field") { return Ok() }
+    let n = quoted_count(msg)
+    if n < 2 { return Ok() }
+    let ix = &an.ix
+    let st = struct_named(ix, quoted(msg, n - 1))
+    if st == NONE { return Ok() }
+    defer var fields = List(u32).init(acts.buf.alloc)
+    members_by_kind(ix, st, index.K_FIELD, &mut fields)?
+    defer var buf = List(u8).init(acts.buf.alloc)
+    defer var cuts = List(usize).init(acts.buf.alloc)
+    // In declaration order; a field whose type has no zero is left to the user.
+    for f in fields.as_slice() {
+        let name = ix.name(f)
+        var missing = false
+        var k: usize = 0
+        while k +% 1 < n {
+            if eq(quoted(msg, k), name) { missing = true }
+            k +%= 1
+        }
+        let value = match ix.def(f) { Some(x) => zero_value(node_src(an, x.type_node)), None => "" }
+        if not missing or value.len == 0 { continue }
+        add(&mut buf, name)?
+        add(&mut buf, ": ")?
+        add(&mut buf, value)?
+        cuts.push(buf.len())?
+    }
+    if cuts.len() > 0 {
+        put_items(text, close, &buf, &cuts, "Add the missing ", id, acts)?
+    }
+    Ok()
+}
+
+/// Begins a quick fix titled `prefix` + the items (`buf` cut at `cuts`) and
+/// appends them to the list closing at `close`.
+pub fn put_items(
+    text: []u8,
+    close: u32,
+    buf: []u8,
+    cuts: []usize,
+    prefix: []u8,
+    id: u32,
+    acts: &mut Actions,
+) Abort!void {
+    defer var items = List([]u8).init(acts.buf.alloc)
+    defer var title = List(u8).init(acts.buf.alloc)
+    add(&mut title, prefix)?
+    var from: usize = 0
+    for c in cuts {
+        let it = buf.slice(from, c) ?? ""
+        if from > 0 { add(&mut title, ", ")? }
+        add(&mut title, "`")?
+        add(&mut title, it)?
+        add(&mut title, "`")?
+        items.push(it)?
+        from = c
+    }
+    acts.begin_with(ActionKind.QuickFix, &title, id, true)?
+    append_to_list(text, close, &items, acts)?
+    Ok()
+}
+
+/// Whether HIR pattern `p` covers every payload of its enclosing variant (no nested literal/enum guard).
+pub fn irrefutable_sub(h: &hir.Hir, p: ?hir.PatId) bool {
+    let pid = p ?? return true
+    let hp = h.pat(pid) ?? return false
+    match &hp.kind {
+        hir.HPatKind.Wild => true,
+        hir.HPatKind.Bind(_) => true,
+        _ => false,
+    }
+}
+
+/// Appends `"<pat> => {}"` into `(buf, cuts)` when `pat` is uncovered in `match` at `start`.
+pub fn collect_all_missing_arms(
+    an: &Analysis,
+    start: u32,
+    sample_pat: []u8,
+    buf: &mut List(u8),
+    cuts: &mut List(usize),
+) Abort!void {
+    let p = &an.res.sema ?? return Ok()
+    let h = &p.hir
+    var hm_opt: ?hir.HMatch = None
+    var ei_idx: usize = 0
+    let ne = h.exprs.len()
+    while ei_idx < ne {
+        let eid = hir.ExprId.try_from(ei_idx) ?? break
+        ei_idx +%= 1
+        let ex = h.expr(eid) ?? continue
+        if (&ex.kind) is hir.HExprKind.Match(m) {
+            if m.match_span.file == an.file and m.match_span.start == start {
+                hm_opt = Some(*m)
+                break
+            }
+        }
+    }
+    let hm = hm_opt ?? return Ok()
+    let sc = h.expr(hm.scrutinee) ?? return Ok()
+    var ty = sc.ty
+    while p.ts.kind(ty) is types.Ty.Ref(rf) { ty = rf.to }
+    if p.ts.kind(ty) is types.Ty.Bool {
+        var has_false = false
+        var has_true = false
+        for aid in h.ids_of(hm.arms) {
+            let arm = h.arm(aid) ?? continue
+            for pid in h.typed_ids(hir.PatId, arm.pats) {
+                let hp = h.pat(pid) ?? continue
+                match &hp.kind {
+                    hir.HPatKind.Wild => {
+                        has_false = true
+                        has_true = true
+                    },
+                    hir.HPatKind.Bind(_) => {
+                        has_false = true
+                        has_true = true
+                    },
+                    hir.HPatKind.Lit(l) => {
+                        if l.value.mag == 0 { has_false = true } else { has_true = true }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if not has_false {
+            add(buf, "false => {}")?
+            cuts.push(buf.len())?
+        }
+        if not has_true {
+            add(buf, "true => {}")?
+            cuts.push(buf.len())?
+        }
+        return Ok()
+    }
+    let ei = p.ts.enum_of(ty) ?? return Ok()
+    let nv = ei.variants.len()
+    if nv == 0 { return Ok() }
+    defer var covered = List(bool).init(buf.alloc)
+    for _ in 0..nv { covered.push(false)? }
+    for aid in h.ids_of(hm.arms) {
+        let arm = h.arm(aid) ?? continue
+        for pid in h.typed_ids(hir.PatId, arm.pats) {
+            let hp = h.pat(pid) ?? continue
+            match &hp.kind {
+                hir.HPatKind.Variant(v) => {
+                    if v.variant >= 0 and irrefutable_sub(h, v.sub) {
+                        let vi = v.variant as usize
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                hir.HPatKind.Wild => {
+                    for vi in 0..nv {
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                hir.HPatKind.Bind(_) => {
+                    for vi in 0..nv {
+                        if covered.get_mut(vi) is Some(slot) { *slot = true }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let dotted = sample_pat.len > 0 and byte(sample_pat, 0) == DOT
+    let ename = p.ts.text(ei.name)
+    let is_builtin = not (ei.builtin is types.Builtin.NoBuiltin)
+    var vi: usize = 0
+    for v in ei.variants.as_slice() {
+        let is_cov = *(covered.get(vi) ?? &false)
+        vi +%= 1
+        if is_cov { continue }
+        if not is_builtin {
+            if dotted {
+                add(buf, ".")?
+            } else {
+                add(buf, ename)?
+                add(buf, ".")?
+            }
+        }
+        add(buf, p.ts.text(v.name))?
+        if v.payload.is_some() { add(buf, "(_)")? }
+        add(buf, " => {}")?
+        cuts.push(buf.len())?
+    }
+    Ok()
+}
+
+/// T0202 "`match` is not exhaustive: pattern `P` is not covered": "Add the arm
+/// `P => {}`", and when 2+ variants/bools are missing, "Add all missing arms".
+pub fn t0202_fix(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    start: u32,
+    msg: []u8,
+    close: u32,
+    acts: &mut Actions,
+) Abort!void {
+    if not mem.starts_with(msg, "`match` is not exhaustive") { return Ok() }
+    let pat = quoted(msg, 1)
+    if pat.len == 0 { return Ok() }
+    errdefer var arm = List(u8).init(acts.buf.alloc)
+    add(&mut arm, pat)?
+    add(&mut arm, " => {}")?
+    let cuts = [arm.len()]
+    put_items(text, close, &arm, &cuts, "Add the arm ", id, acts)?
+    arm.deinit()
+    defer var all_buf = List(u8).init(acts.buf.alloc)
+    defer var all_cuts = List(usize).init(acts.buf.alloc)
+    collect_all_missing_arms(an, start, pat, &mut all_buf, &mut all_cuts)?
+    if all_cuts.len() >= 2 {
+        errdefer var items = List([]u8).init(acts.buf.alloc)
+        var from: usize = 0
+        for c in all_cuts.as_slice() {
+            items.push(all_buf.as_slice().slice(from, c) ?? "")?
+            from = c
+        }
+        acts.begin_with(ActionKind.QuickFix, "Add all missing arms", id, true)?
+        append_to_list(text, close, &items, acts)?
+        items.deinit()
+    }
+    Ok()
+}
+
+/// The closing `}` of the `match` expression of the document that starts at
+/// `start` (NONE: none): the end of its AST node, so a `{` in the scrutinee
+/// (`match P { a: 1 }.kind() {`) is not taken for the arms'.
+pub fn match_close(an: &Analysis, text: []u8, start: u32) u32 {
+    let a = &an.res.ast
+    var i: u32 = 0
+    while i < a.len() {
+        let id = ast.NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i +%= 1
+        let n = a.get(id) ?? continue
+        if not (n.kind is Kind.Match(_)) { continue }
+        let sp = a.span(id) ?? continue
+        if sp.file == an.file and
+            sp.start == start and
+            sp.end > 0 and
+            byte(text, (sp.end - 1) as usize) == RBRACE {
+            return sp.end - 1
+        }
+    }
+    NONE
+}
+
+/// The quick fixes of item-4 diagnostic `id` (T0404, T0202) when `[lo, hi]`
+/// touches its list: the struct literal (the diagnostic's span ends at its
+/// `}`), the `match` (from the `match` keyword the span covers to its `}`).
+pub fn list_fixes(
+    an: &Analysis,
+    text: []u8,
+    id: u32,
+    lo: u32,
+    hi: u32,
+    acts: &mut Actions,
+) Abort!void {
+    let d = *(an.ds.get(id) ?? return Ok())
+    let code: []u8 = &d.code
+    let close = if eq(code, "T0202") {
+        match_close(an, text, d.span.start)
+    } else if d.span.end > 0 and byte(text, (d.span.end - 1) as usize) == RBRACE {
+        d.span.end - 1
+    } else {
+        NONE
+    }
+    if close == NONE or d.span.start > hi or close < lo { return Ok() }
+    let msg = an.ds.get_text(d.message)
+    if eq(code, "T0404") { return t0404_fix(an, text, id, msg, close, acts) }
+    t0202_fix(an, text, id, d.span.start, msg, close, acts)
+}
+
+/// The return type of the signature `fn name(..) R` ("" for none).
+pub fn return_type(sig: []u8) []u8 {
+    var i: usize = 0
+    while i < sig.len and byte(sig, i) != LPAREN { i +%= 1 }
+    var depth: usize = 0
+    while i < sig.len {
+        let c = byte(sig, i)
+        i +%= 1
+        if c == LPAREN { depth +%= 1 }
+        if c == RPAREN {
+            depth -%= 1
+            if depth == 0 { break }
+        }
+    }
+    var r = sig.slice(i, sig.len) ?? ""
+    while r.len > 0 and byte(r, 0) == SPACE { r = r.slice(1, r.len) ?? "" }
+    r
+}
+
+/// The stub of a missing member given as the T0301 note's `text`: `const N: T`
+/// becomes `const N: T = <zero>`, `fn f(..) R` gets a body returning the zero
+/// of `R` (`loop {}` where `R` has none), appended to `out`; false: the
+/// member has no stub (a constant of a type without a zero value).
+pub fn put_stub(text: []u8, out: &mut List(u8)) Abort!bool {
+    if not mem.starts_with(text, "fn ") {
+        let ty = quoted_const_type(text)
+        let z = zero_value(ty)
+        if z.len == 0 { return Ok(false) }
+        add(out, text)?
+        add(out, " = ")?
+        add(out, z)?
+        return Ok(true)
+    }
+    let r = return_type(text)
+    add(out, text)?
+    if r.len == 0 or eq(r, "void") {
+        add(out, " {}")?
+    } else if mem.ends_with(r, "!void") {
+        add(out, " { Ok() }")?
+    } else if zero_value(r).len > 0 {
+        add(out, " { ")?
+        add(out, zero_value(r))?
+        add(out, " }")?
+    } else {
+        add(out, " { loop {} }")?
+    }
+    Ok(true)
+}
+
+/// The type of the constant member `const N: T`.
+pub fn quoted_const_type(text: []u8) []u8 {
+    var t = if mem.index_of(text, COLON) is Some(i) { text[i + 1..text.len] } else { "" }
+    while t.len > 0 and t[0] == SPACE { t = t[1..t.len] }
+    t
+}
+
+/// T0301 "`T` does not satisfy the interface `I`": "Add the missing members of
+/// `I`" writes each missing member (the notes "missing method `fn ..`" /
+/// "missing constant `const ..`") into `T`'s body with a placeholder body, the
+/// signature as the interface declares it.
+pub fn t0301_fix(an: &Analysis, text: []u8, id: u32, acts: &mut Actions) Abort!void {
+    let msg = an.ds.get_text((*(an.ds.get(id) ?? return Ok())).message)
+    if quoted_count(msg) < 2 { return Ok() }
+    let ix = &an.ix
+    let st = struct_named(ix, quoted(msg, 0))
+    if st == NONE { return Ok() }
+    let x = *(ix.def(st) ?? return Ok())
+    let sp = an.res.ast.span(type_node(an, ix, st) ?? return Ok()) ?? return Ok()
+    let close = if sp.end > 0 { sp.end - 1 } else { return Ok() }
+    if sp.file != an.file or byte(text, close as usize) != RBRACE { return Ok() }
+    defer var notes = List(Text).init(acts.buf.alloc)
+    an.ds.notes_of(id, &mut notes)?
+    let ind = indent_at(text, x.start)
+    let unit = indent_unit(ind)
+    let nl = line_break(text, x.start)
+    defer var body = List(u8).init(acts.buf.alloc)
+    var n: usize = 0
+    for t in notes.as_slice() {
+        let note = an.ds.get_text(t)
+        if not mem.starts_with(note, "missing ") { continue }
+        let sig = quoted(note, 0)
+        errdefer var one = List(u8).init(acts.buf.alloc)
+        if put_stub(sig, &mut one)? {
+            add(&mut body, ind)?
+            add(&mut body, unit)?
+            add(&mut body, &one)?
+            add(&mut body, nl)?
+            n +%= 1
+        }
+        one.deinit()
+    }
+    if n > 0 {
+        errdefer var bodies = List(u8).init(acts.buf.alloc)
+        errdefer var cuts = List(usize).init(acts.buf.alloc)
+        errdefer var froms = List(u32).init(acts.buf.alloc)
+        errdefer var tos = List(u32).init(acts.buf.alloc)
+        if queue_type_members(
+            text,
+            x.start,
+            close,
+            ind,
+            body.as_slice(),
+            false,
+            &mut bodies,
+            &mut cuts,
+            &mut froms,
+            &mut tos,
+        )? {
+            errdefer var title = List(u8).init(acts.buf.alloc)
+            add(&mut title, "Add the missing members of `")?
+            add(&mut title, quoted(msg, 1))?
+            add(&mut title, "` (placeholder bodies)")?
+            acts.begin_with(ActionKind.QuickFix, &title, id, true)?
+            flush_member_edits(
+                acts,
+                bodies.as_slice(),
+                cuts.as_slice(),
+                froms.as_slice(),
+                tos.as_slice(),
+            )?
+            title.deinit()
+        }
+        bodies.deinit()
+        cuts.deinit()
+        froms.deinit()
+        tos.deinit()
+    }
+    Ok()
+}

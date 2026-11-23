@@ -1,0 +1,537 @@
+import diagnostics.Abort
+import std.collections.List
+import tools.bindgen.clang
+import tools.bindgen.clang.CXCursor
+import tools.bindgen.clang.CXType
+import tools.bindgen.strs
+import tools.bindgen.strs.S
+import tools.bindgen.walk.Const
+import tools.bindgen.walk.Field
+import tools.bindgen.walk.KNOWN_TYPEDEFS
+import tools.bindgen.walk.K_RECORD
+import tools.bindgen.walk.K_TYPEDEF
+import tools.bindgen.walk.P_ALIAS
+import tools.bindgen.walk.P_FIELD
+import tools.bindgen.walk.P_PARAM
+import tools.bindgen.walk.P_RESULT
+import tools.bindgen.walk.Param
+import tools.bindgen.walk.ST_BLOCKED
+import tools.bindgen.walk.ST_OMITTED
+import tools.bindgen.walk.ST_OPAQUE
+import tools.bindgen.walk.ST_SKIPPED
+import tools.bindgen.walk.T_PRIM
+import tools.bindgen.walk.Use
+// walk_analyze: split from walk.charmi.
+import tools.bindgen.walk.Walker
+import tools.bindgen.walk.dget
+import tools.bindgen.walk.dmut
+import tools.bindgen.walk.is_anonymous_name
+import tools.bindgen.walk.n32
+import tools.bindgen.walk.prim_index
+import tools.bindgen.walk.problem2
+import tools.bindgen.walk.problem_skip
+import tools.bindgen.walk.reach
+import tools.bindgen.walk.spelling
+import tools.bindgen.walk_types.int_name
+import tools.bindgen.walk_types.map
+import tools.bindgen.walk_types.prim_i
+
+/// True when a child's kind is one the bindings do not know.
+pub fn analyze_record(w: &mut Walker, d: u32) Abort!bool {
+    let c = dget(w, d)?.cursor
+    let is_union = c.kind == clang.CK_UNION_DECL
+    dmut(w, d)?.is_union = is_union
+    if not clang.is_definition(c) {
+        let x = dmut(w, d)?
+        x.incomplete = true
+        x.status = ST_OPAQUE
+        x.value_opaque = true
+        return Ok(false)
+    }
+    let t = clang.cursor_type(c)
+    let size = clang.size_of(t)
+    let align = clang.align_of(t)
+    let ffrom = n32(w.fields.len())?
+    {
+        let x = dmut(w, d)?
+        x.size = size
+        x.align = align
+        x.ffrom = ffrom
+        x.fto = ffrom
+    }
+    defer var kids = List(CXCursor).init(w.alloc)
+    if not clang.children(c, &mut kids) { return Err(Abort.Internal) }
+    var packed = false
+    for ch in kids {
+        if not clang.known_cursor_kind(ch.kind) {
+            return Ok(true)
+        }
+        if ch.kind == clang.CK_PACKED_ATTR { packed = true }
+    }
+    kids.deinit()
+    dmut(w, d)?.packed = packed
+    errdefer var fs = List(CXCursor).init(w.alloc)
+    if not clang.fields(t, &mut fs) { return Err(Abort.Internal) }
+    var anon: u32 = 0
+    var problem = strs.EMPTY
+    for fref in fs.iter() {
+        let f = *fref
+        var fname = spelling(w, f)?
+        let is_anon = is_anonymous_name(w.st.get(fname))
+        if is_anon {
+            let m = w.st.mark()
+            w.st.push("anon")?
+            w.st.push_u64(anon as u64)?
+            fname = w.st.since(m)
+            anon +%= 1
+        }
+        if unsafe { clang.clang_Cursor_isBitField(f) } != 0 {
+            if problem.len == 0 { problem = problem2(w, "bitfield `", fname, "`")? }
+            continue
+        }
+        let bits = unsafe { clang.clang_Cursor_getOffsetOfField(f) }
+        w.field = fname
+        let ft = clang.cursor_type(f)
+        let r = map(w, ft, P_FIELD, false, 0)?
+        w.field = strs.EMPTY
+        let ty = r ?? {
+            if problem.len == 0 {
+                let m = w.st.mark()
+                w.st.push("field `")?
+                w.st.push_s(fname)?
+                w.st.push("` has ")?
+                w.st.push_s(w.skip)?
+                problem = w.st.since(m)
+            }
+            continue
+        }
+        if bits < 0 or bits % 8 != 0 {
+            if problem.len == 0 {
+                problem = problem2(w, "field `", fname, "` is not at a byte offset")?
+            }
+            continue
+        }
+        w.fields.push(Field {
+            c_name: fname,
+            ty: ty,
+            offset: bits / 8,
+            anonymous: is_anon,
+            name: fname,
+            note: strs.EMPTY
+        })?
+        let to = n32(w.fields.len())?
+        dmut(w, d)?.fto = to
+    }
+    let nfields = fs.len()
+    let x = dget(w, d)?
+    if problem.len == 0 and x.fto == x.ffrom and nfields == 0 {
+        // GNU C's `struct e {}` (size 0): Charmi's empty struct is not
+        // FFI-safe by value (T0001), so it is opaque (D-340).
+        problem = w.st.add("an empty struct (a GNU extension) cannot be passed or held by value")?
+    }
+    if problem.len == 0 { problem = layout_problem(w, d, &fs)? }
+    fs.deinit()
+    if problem.len > 0 {
+        let y = dmut(w, d)?
+        y.status = ST_OPAQUE
+        y.value_opaque = true
+        y.problem = problem
+    }
+    Ok(false)
+}
+
+/// "" when Charmi's C layout of the fields gives clang's offsets, size and
+/// alignment; else why not.
+pub fn layout_problem(w: &mut Walker, d: u32, cfields: []CXCursor) Abort!S {
+    let x = dget(w, d)?
+    let nbound = (x.fto -% x.ffrom) as usize
+    if cfields.len != nbound { return w.st.add("a field that cannot be bound") }
+    var packed = x.packed
+    if x.is_union and packed { packed = false }
+    var cur: i64 = 0
+    var max_align: i64 = 1
+    var j: usize = 0
+    while j < cfields.len {
+        let f = *w.fields.get((x.ffrom as usize) +% j)?
+        let ft = clang.canonical(clang.cursor_type(cfields[j]))
+        let fsize = clang.size_of(ft)
+        let falign: i64 = if packed { 1 } else { clang.align_of(ft) }
+        j +%= 1
+        if fsize < 0 or falign <= 0 {
+            return problem2(w, "field `", f.c_name, "` has no size in C")
+        }
+        if falign > max_align { max_align = falign }
+        var off: i64 = 0
+        if not x.is_union {
+            let a = cur.saturating_add(falign -% 1)
+            off = (a / falign).saturating_mul(falign)
+            cur = off.saturating_add(fsize)
+        } else if fsize > cur {
+            cur = fsize
+        }
+        if off != f.offset {
+            let m = w.st.mark()
+            w.st.push("a layout Charmi cannot express (field `")?
+            w.st.push_s(f.c_name)?
+            w.st.push("` at offset ")?
+            w.st.push_i64(f.offset)?
+            w.st.push(")")?
+            return Ok(w.st.since(m))
+        }
+    }
+    let size = (cur.saturating_add(max_align -% 1) / max_align).saturating_mul(max_align)
+    if size != x.size or max_align != x.align {
+        if x.is_union and x.packed { return w.st.add("a packed union") }
+        let m = w.st.mark()
+        w.st.push("a layout Charmi cannot express (size ")?
+        w.st.push_i64(x.size)?
+        w.st.push(", alignment ")?
+        w.st.push_i64(x.align)?
+        w.st.push(")")?
+        return Ok(w.st.since(m))
+    }
+    if x.is_union { dmut(w, d)?.packed = false }
+    Ok(strs.EMPTY)
+}
+
+pub fn unsigned_kind(k: i32) bool {
+    k == clang.TK_CHAR_U or
+        k == clang.TK_UCHAR or
+        k == clang.TK_CHAR16 or
+        k == clang.TK_CHAR32 or
+        k == clang.TK_USHORT or
+        k == clang.TK_UINT or
+        k == clang.TK_ULONG or
+        k == clang.TK_ULONGLONG or
+        k == clang.TK_UINT128
+}
+
+/// True when a child's (or the underlying type's) kind is unknown.
+pub fn analyze_enum(w: &mut Walker, d: u32) Abort!bool {
+    let c = dget(w, d)?.cursor
+    if not clang.is_definition(c) {
+        let p = w.st.add("an incomplete enum")?
+        let x = dmut(w, d)?
+        x.incomplete = true
+        x.status = ST_OPAQUE
+        x.value_opaque = true
+        x.problem = p
+        return Ok(false)
+    }
+    let et = clang.canonical(clang.enum_type(c))
+    match int_name(w, et)? {
+        Some(n) => { dmut(w, d)?.enum_int = n },
+        None => {
+            let p = problem_skip(w, "its underlying type is ", "")?
+            let x = dmut(w, d)?
+            x.status = ST_SKIPPED
+            x.problem = p
+            return Ok(false)
+        },
+    }
+    defer var kids = List(CXCursor).init(w.alloc)
+    if not clang.children(c, &mut kids) { return Err(Abort.Internal) }
+    let cfrom = n32(w.consts.len())?
+    {
+        let x = dmut(w, d)?
+        x.cfrom = cfrom
+        x.cto = cfrom
+    }
+    for ch in kids.iter() {
+        if not clang.known_cursor_kind(ch.kind) {
+            return Ok(true)
+        }
+        if ch.kind != clang.CK_ENUM_CONSTANT_DECL { continue }
+        // `Cursor.enum_value`: unsigned when the enum's integer type is.
+        var ut = clang.cursor_type(*ch)
+        if not clang.known_type_kind(ut.kind) {
+            return Ok(true)
+        }
+        if ut.kind == clang.TK_ENUM and clang.declaration(ut) is Some(dc) {
+            ut = clang.enum_type(dc)
+        }
+        if not clang.known_type_kind(ut.kind) {
+            return Ok(true)
+        }
+        let unsigned = unsigned_kind(ut.kind)
+        let bits = if unsigned {
+            unsafe { clang.clang_getEnumConstantDeclUnsignedValue(*ch) }
+        } else {
+            unsafe { clang.clang_getEnumConstantDeclValue(*ch) }.bit_cast(u64)
+        }
+        let name = spelling(w, *ch)?
+        w.consts.push(Const { c_name: name, bits: bits, unsigned: unsigned, name: name })?
+        let to = n32(w.consts.len())?
+        dmut(w, d)?.cto = to
+    }
+    Ok(false)
+}
+
+pub fn known_typedef(name: []u8) ?u8 {
+    let prim = KNOWN_TYPEDEFS.get(name) ?? return None
+    Some(prim_index(prim))
+}
+
+pub fn analyze_typedef(w: &mut Walker, d: u32, mark: u32) Abort!void {
+    let x = dget(w, d)?
+    if known_typedef(w.st.get(x.c_name)) is Some(p) {
+        let t = prim_i(w, p)?
+        dmut(w, d)?.alias = t
+        return Ok()
+    }
+    let under = clang.underlying(x.cursor)
+    var u = clang.strip_attributed(under).0
+    var steps: u32 = 0
+    while u.kind == clang.TK_ELABORATED and steps < 100000 {
+        u = clang.strip_attributed(clang.named_type(u)).0
+        steps +%= 1
+    }
+    if u.kind == clang.TK_RECORD or u.kind == clang.TK_ENUM {
+        match clang.declaration(u) {
+            Some(target) => {
+                let tname = spelling(w, target)?
+                if w.st.eq(tname, x.c_name) {
+                    let key = reach(w, target)?
+                    w.uses.truncate(mark as usize)
+                    w.uses.push(Use { key: key, by_value: true })?
+                    let y = dmut(w, d)?
+                    y.status = ST_OMITTED
+                    y.alias_target = key
+                    return Ok()
+                }
+            },
+            None => return Err(Abort.Internal),
+        }
+    }
+    match map(w, under, P_ALIAS, false, 0)? {
+        Some(t) => { dmut(w, d)?.alias = t },
+        None => {
+            let p = problem_skip(w, "it names ", "")?
+            let y = dmut(w, d)?
+            y.status = ST_SKIPPED
+            y.problem = p
+        },
+    }
+    Ok()
+}
+
+pub fn analyze_func(w: &mut Walker, d: u32) Abort!void {
+    let x = dget(w, d)?
+    let c = x.cursor
+    if unsafe { clang.clang_Cursor_getStorageClass(c) } == clang.SC_STATIC {
+        let p = w.st.add("a `static` function has no symbol to link")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok()
+    }
+    if clang.is_inlined(c) {
+        let p = w.st.add("an `inline` function may have no symbol to link")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok()
+    }
+    if x.asm_label.len > 0 and not w.st.eq(x.asm_label, x.c_name) {
+        let p = problem2(
+            w,
+            "its symbol is `",
+            x.asm_label,
+            "` (an `__asm__` label), and an extern's Charmi name is its C symbol",
+        )?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+        return Ok()
+    }
+    let ft = clang.strip_attributed(clang.cursor_type(c)).0
+    errdefer var args = List(CXCursor).init(w.alloc)
+    if not clang.arguments(c, &mut args) { return Err(Abort.Internal) }
+    errdefer var names = List(S).init(w.alloc)
+    for a in args.iter() {
+        names.push(spelling(w, *a)?)?
+    }
+    args.deinit()
+    let pfrom = n32(w.params.len())?
+    {
+        let y = dmut(w, d)?
+        y.pfrom = pfrom
+        y.pto = pfrom
+    }
+    var skipped = false
+    if ft.kind == clang.TK_FUNCTIONPROTO {
+        errdefer var ats = List(CXType).init(w.alloc)
+        if not clang.arg_types(ft, &mut ats) { return Err(Abort.Internal) }
+        var j: usize = 0
+        while j < ats.len() {
+            let a = *ats.get(j)?
+            var n = match names.get(j) { Some(s) => *s, None => strs.EMPTY }
+            if n.len == 0 {
+                let m = w.st.mark()
+                w.st.push("a")?
+                w.st.push_u64(j as u64)?
+                n = w.st.since(m)
+            }
+            j +%= 1
+            match map(w, a, P_PARAM, false, 0)? {
+                Some(t) => {
+                    w.params.push(Param { c_name: n, ty: t, name: n, note: strs.EMPTY })?
+                    let to = n32(w.params.len())?
+                    dmut(w, d)?.pto = to
+                },
+                None => {
+                    skipped = true
+                    break
+                },
+            }
+        }
+        ats.deinit()
+        if not skipped { dmut(w, d)?.variadic = clang.is_variadic(ft) }
+    }
+    names.deinit()
+    if not skipped {
+        let rt0 = clang.result_type(ft)
+        match map(w, rt0, P_RESULT, false, 0)? {
+            Some(r) => {
+                let rt = *w.ty(r)?
+                if not (rt.kind == T_PRIM and rt.prim == 0) { dmut(w, d)?.result = r }
+            },
+            None => { skipped = true },
+        }
+    }
+    if skipped {
+        let p = problem_skip(w, "it uses ", "")?
+        let y = dmut(w, d)?
+        y.status = ST_SKIPPED
+        y.problem = p
+    }
+    Ok()
+}
+
+pub fn propagate(w: &mut Walker) Abort!void {
+    let n = w.decls.len()
+    // users: CSR adjacency in charmi0's order (by user, then by use).
+    defer var count = List(u32).init(w.alloc)
+    var k: usize = 0
+    while k <= n {
+        count.push(0)?
+        k +%= 1
+    }
+    for d in w.decls {
+        for u in d.ufrom..d.uto {
+            let us = *w.uses.get(u as usize)?
+            if count.get_mut((us.key as usize) +% 1) is Some(c) { *c +%= 1 }
+        }
+    }
+    k = 1
+    while k <= n {
+        let prev = *count.get(k -% 1)?
+        if count.get_mut(k) is Some(c) { *c +%= prev }
+        k +%= 1
+    }
+    errdefer var fill = List(u32).init(w.alloc)
+    fill.extend_from_slice(&count)?
+    defer var adj = List(Use).init(w.alloc)
+    let total = *count.get(n)?
+    for t in 0..total {
+        adj.push(Use { key: 0, by_value: false })?
+    }
+    var di: u32 = 0
+    while (di as usize) < n {
+        let d = *w.decls.get(di as usize)?
+        for u in d.ufrom..d.uto {
+            let us = *w.uses.get(u as usize)?
+            let slot = match fill.get_mut(us.key as usize) {
+                Some(c) => {
+                    let s = *c
+                    *c = s +% 1
+                    s
+                },
+                None => return Err(Abort.Internal),
+            }
+            match adj.get_mut(slot as usize) {
+                Some(a) => { *a = Use { key: di, by_value: us.by_value } },
+                None => return Err(Abort.Internal),
+            }
+        }
+        di +%= 1
+    }
+    fill.deinit()
+    defer var work = List(u32).init(w.alloc)
+    di = 0
+    while (di as usize) < n {
+        let d = *w.decls.get(di as usize)?
+        if d.status == ST_SKIPPED or d.status == ST_BLOCKED or d.value_opaque {
+            work.push(di)?
+        }
+        di +%= 1
+    }
+    var i: usize = 0
+    while i < work.len() {
+        let depid = *work.get(i)?
+        i +%= 1
+        let from = *count.get(depid as usize)?
+        let to = *count.get((depid as usize) +% 1)?
+        var e = from
+        while e < to {
+            let edge = *adj.get(e as usize)?
+            e +%= 1
+            let dep = dget(w, depid)?
+            let user = dget(w, edge.key)?
+            if user.status == ST_SKIPPED or user.status == ST_BLOCKED { continue }
+            let gone = dep.status == ST_SKIPPED or dep.status == ST_BLOCKED
+            if not gone and not (dep.value_opaque and edge.by_value) { continue }
+            let what = describe(w, depid)?
+            if user.kind == K_RECORD {
+                if user.value_opaque { continue }
+                let p = problem2(w, "it holds ", what, " by value")?
+                let y = dmut(w, edge.key)?
+                y.status = ST_OPAQUE
+                y.value_opaque = true
+                y.problem = p
+            } else if user.kind == K_TYPEDEF and not gone {
+                if user.value_opaque { continue }
+                dmut(w, edge.key)?.value_opaque = true
+            } else {
+                let p = if dep.status == ST_BLOCKED {
+                    problem2(w, "it uses blocked ", what, "")?
+                } else if gone {
+                    problem2(w, "it uses skipped ", what, "")?
+                } else {
+                    problem2(w, "it takes or returns ", what, " by value")?
+                }
+                let y = dmut(w, edge.key)?
+                y.status = ST_SKIPPED
+                y.problem = p
+            }
+            work.push(edge.key)?
+        }
+    }
+    Ok()
+}
+
+pub fn describe(w: &mut Walker, id: u32) Abort!S {
+    let d = dget(w, id)?
+    if d.kind == K_RECORD {
+        if d.status == ST_BLOCKED { return problem2(w, "`", d.c_name, "`") }
+        let what: []u8 = if d.is_union { "union" } else { "struct" }
+        if d.anonymous {
+            let m = w.st.mark()
+            w.st.push("an anonymous ")?
+            w.st.push(what)?
+            return Ok(w.st.since(m))
+        }
+        let m = w.st.mark()
+        w.st.push("opaque ")?
+        w.st.push(what)?
+        w.st.push(" `")?
+        w.st.push_s(d.c_name)?
+        w.st.push("`")?
+        return Ok(w.st.since(m))
+    }
+    if d.kind == K_TYPEDEF {
+        if d.value_opaque { return problem2(w, "`", d.c_name, "` (an opaque struct)") }
+        return problem2(w, "typedef `", d.c_name, "`")
+    }
+    problem2(w, "`", d.c_name, "`")
+}

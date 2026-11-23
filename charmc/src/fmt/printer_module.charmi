@@ -1,0 +1,682 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.oom
+import fmt.doc
+import fmt.printer.DEPTH
+import fmt.printer.E_PARAM
+import fmt.printer.E_VARIADIC
+import fmt.printer.K_CALL
+import fmt.printer.M_EXTERN
+import fmt.printer.blank
+import fmt.printer.block
+import fmt.printer.bug
+import fmt.printer.entries_of
+import fmt.printer.hard
+import fmt.printer.import_bound_name
+import fmt.printer.import_key
+import fmt.printer.leading
+import fmt.printer.nd
+import fmt.printer.nid
+import fmt.printer.no_entry
+import fmt.printer.push_entry
+import fmt.printer.rhs
+import fmt.printer.sp
+import fmt.printer.sp_of
+import fmt.printer.t
+import fmt.printer.tany
+import fmt.printer.tn
+import fmt.printer.trailing
+import fmt.printer.unknown
+import fmt.printer_expr.bracket_list
+import fmt.printer_expr.builtin_args
+import fmt.printer_expr.expr
+import fmt.printer_types.member_body
+// printer_module: split from printer.charmi.
+import fmt.trivia.Cursor
+import fmt.trivia.Saved
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.Sym
+import frontend.lexer
+import frontend.lexer.token_list
+import std.collections.List
+
+/// The document of module `m` (pushed).
+pub fn module(c: &mut Cursor, a: &Ast, m: NodeId) Abort!void {
+    let Kind.Module(mo) = nd(a, m)?.kind else { return Err(Abort.Internal) }
+    var first = true
+    if mo.package_ is Some(pk) {
+        leading(c, false, false)?
+        package_decl(c, a, pk)?
+        trailing(c)?
+        first = false
+    }
+    let items = a.list(mo.items)
+    var i: usize = 0
+    while i < items.len {
+        let it = items[i]
+        if is_import(a, it) {
+            var j = i
+            while j +% 1 < items.len and
+                is_import(a, nid(items, j +% 1)) and
+                contiguous(c, a, nid(items, j), nid(items, j +% 1)) {
+                j +%= 1
+            }
+            if j > i {
+                if not first {
+                    hard(c)?
+                    if c.blank_before_next() { blank(c)? }
+                }
+                let run = items.slice(i, j +% 1)?
+                import_run(c, a, run)?
+                first = false
+                i = j +% 1
+                continue
+            }
+        }
+        if not first {
+            hard(c)?
+            if c.blank_before_next() { blank(c)? }
+        }
+        leading(c, true, false)?
+        item(c, a, it)?
+        trailing(c)?
+        first = false
+        i +%= 1
+    }
+    for at in a.list(mo.attrs) {
+        if not first {
+            hard(c)?
+            if c.blank_before_next() { blank(c)? }
+        }
+        leading(c, true, false)?
+        attribute(c, a, at)?
+        trailing(c)?
+        first = false
+    }
+    leading(c, true, true)?
+    trailing(c)
+}
+
+pub fn is_import(a: &Ast, id: NodeId) bool {
+    let n = a.get(id) ?? return false
+    match n.kind {
+        Kind.ImportDecl(_) => true,
+        _ => false,
+    }
+}
+
+pub fn package_decl(c: &mut Cursor, a: &Ast, pk: ast.Range) Abort!void {
+    t(c, "package")?
+    sp(c)?
+    var k: usize = 0
+    for s in a.sym_list(pk) {
+        if k > 0 { t(c, ".")? }
+        tn(c, a, s)?
+        k +%= 1
+    }
+    Ok()
+}
+
+/// No blank line between two items (comments may be).
+pub fn contiguous(c: &Cursor, a: &Ast, x: NodeId, y: NodeId) bool {
+    let seg = c.src(sp_of(a, x).end, sp_of(a, y).start)
+    // The lines strictly between the first and the last newline.
+    var k: usize = 0
+    var first_nl = true
+    var line_blank = true
+    while k < seg.len {
+        let ch = doc.byte_at(seg, k)
+        if ch == 10 {
+            if not first_nl and line_blank { return false }
+            first_nl = false
+            line_blank = true
+        } else if ch != b' ' and ch != b'\t' and ch != b'\r' {
+            line_blank = false
+        }
+        k +%= 1
+    }
+    true
+}
+
+// A token / comment index range.
+pub const IdxRange = struct {
+    lo: u32,
+    hi: u32,
+}
+
+pub fn push_range(l: &mut List(IdxRange), r: IdxRange) Abort!void {
+    oom(l.push(r))
+}
+
+/// A run of imports, sorted (D-305): each import with its own comments and
+/// attributes is emitted from its own token range.
+pub fn import_run(c: &mut Cursor, a: &Ast, run: []NodeId) Abort!void {
+    let alloc = c.text.alloc
+    var ranges = List(IdxRange).init(alloc)
+    var cranges = List(IdxRange).init(alloc)
+    var order = List(u32).init(alloc)
+    let r = import_run_in(c, a, run, &mut ranges, &mut cranges, &mut order)
+    ranges.deinit()
+    cranges.deinit()
+    order.deinit()
+    r
+}
+
+pub fn com_start(c: &Cursor, k: u32) u32 {
+    match c.com_at(k) {
+        Some(x) => x.start,
+        None => 0,
+    }
+}
+
+pub fn tok_start(c: &Cursor, k: u32) u32 {
+    match c.tok_at(k) {
+        Some(x) => x.start,
+        None => 0,
+    }
+}
+
+pub fn import_run_in(
+    c: &mut Cursor,
+    a: &Ast,
+    run: []NodeId,
+    ranges: &mut List(IdxRange),
+    cranges: &mut List(IdxRange),
+    order: &mut List(u32),
+) Abort!void {
+    // The token index range of each import.
+    var p = c.pos
+    for it in run {
+        let lo = p
+        let end = sp_of(a, it).end
+        while p < c.tok_limit and tok_start(c, p) < end { p +%= 1 }
+        push_range(ranges, IdxRange { lo: lo, hi: p })?
+    }
+    // The comment range of each: the leading comments directly above it
+    // (the first one's after the run's last blank line only), the ones
+    // inside it and its trailing comment.
+    var q = c.cpos
+    var head_end = q
+    for k in 0..run.len {
+        let rk = *ranges.get(k)?
+        let start_off = tok_start(c, rk.lo)
+        var lo = q
+        if k == 0 {
+            var j = q
+            while j < c.com_limit and com_start(c, j) < start_off { j +%= 1 }
+            var attach = j
+            if c.newlines_at(start_off) < 2 {
+                while attach > q {
+                    let cm = c.com_at(attach -% 1) ?? break
+                    if not cm.own_line { break }
+                    attach -%= 1
+                    if cm.blank_lines_before > 0 { break }
+                }
+            } else {
+                attach = j
+            }
+            head_end = attach
+            lo = attach
+        }
+        let end_off = sp_of(a, nid(run, k)).end
+        var hi = lo
+        if k == 0 { hi = head_end }
+        while hi < c.com_limit and com_start(c, hi) < end_off { hi +%= 1 }
+        if hi < c.com_limit {
+            let ch = c.com_at(hi)?
+            if not ch.own_line {
+                var nxt = c.text_len()
+                if rk.hi < c.tok_limit { nxt = tok_start(c, rk.hi) }
+                if ch.start < nxt { hi +%= 1 }
+            }
+        }
+        push_range(cranges, IdxRange { lo: lo, hi: hi })?
+        q = hi
+    }
+    sorted_order(c, a, run, order)?
+    // The comments that stay above the run.
+    let stay = c.save()
+    c.set_com_limit(head_end)
+    leading(c, true, true)?
+    if head_end > stay.cpos {
+        hard(c)?
+        let r0 = *ranges.get(0)?
+        let first_tok = tok_start(c, r0.lo)
+        let lo0 = (*cranges.get(0)?).lo
+        if lo0 < c.com_count() and com_start(c, lo0) < first_tok {
+            let cm = c.com_at(lo0)?
+            if cm.blank_lines_before > 0 { blank(c)? }
+        } else if c.newlines_at(first_tok) >= 2 {
+            blank(c)?
+        }
+    }
+    let now = c.save()
+    c.restore(trivia_saved(now.pos, now.cpos, stay.tok_limit, stay.com_limit))
+    let last_r = *ranges.get(ranges.len() -% 1)?
+    let last_c = *cranges.get(cranges.len() -% 1)?
+    var n: u32 = 0
+    for idx in order.iter() {
+        let i = *idx as usize
+        let rr = *ranges.get(i)?
+        let cr = *cranges.get(i)?
+        let saved = c.save()
+        c.set_pos(rr.lo)
+        c.set_cpos(cr.lo)
+        c.set_tok_limit(rr.hi)
+        c.set_com_limit(cr.hi)
+        if n > 0 { hard(c)? }
+        leading(c, false, false)?
+        item(c, a, nid(run, i))?
+        trailing(c)?
+        if c.pos != rr.hi or c.cpos != cr.hi {
+            return Err(
+                bug(
+                    c,
+                    "an import's tokens or comments were not all emitted",
+                    sp_of(a, nid(run, i)).start,
+                ),
+            )
+        }
+        c.restore(saved)
+        n +%= 1
+    }
+    c.set_pos(last_r.hi)
+    c.set_cpos(last_c.hi)
+    Ok()
+}
+
+pub fn trivia_saved(pos: u32, cpos: u32, tl: u32, cl: u32) Saved {
+    Saved { pos: pos, cpos: cpos, tok_limit: tl, com_limit: cl }
+}
+
+pub fn import_of(a: &Ast, id: NodeId) Abort!ast.ImportDecl {
+    match nd(a, id)?.kind {
+        Kind.ImportDecl(x) => Ok(x),
+        _ => Err(Abort.Internal),
+    }
+}
+
+/// The emission order of a run: sorted by `import_key`, unless two imports
+/// bind the same name (then the source order, D-305).
+pub fn sorted_order(c: &Cursor, a: &Ast, run: []NodeId, out: &mut List(u32)) Abort!void {
+    let alloc = c.text.alloc
+    var keys = List(u8).init(alloc)
+    var bounds = List(u32).init(alloc)
+    let r = sorted_order_in(a, run, out, &mut keys, &mut bounds)
+    keys.deinit()
+    bounds.deinit()
+    r
+}
+
+pub fn sorted_order_in(
+    a: &Ast,
+    run: []NodeId,
+    out: &mut List(u32),
+    keys: &mut List(u8),
+    bounds: &mut List(u32),
+) Abort!void {
+    var dup = false
+    for k in 0..run.len {
+        let ik = import_of(a, nid(run, k))?
+        let nk = import_bound_name(a, &ik)
+        if nk.len > 0 {
+            for j in 0..k {
+                let ij = import_of(a, nid(run, j))?
+                if import_bound_name(a, &ij) == nk { dup = true }
+            }
+        }
+    }
+    for k in 0..run.len {
+        if out.push(u32.try_from(k) ?? 0) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    if dup { return Ok() }
+    // Each key's [start, end) in `keys`.
+    for k in 0..run.len {
+        let ik = import_of(a, nid(run, k))?
+        let s = u32.try_from(keys.len()) ?? 0
+        import_key(a, &ik, keys)?
+        let e = u32.try_from(keys.len()) ?? 0
+        let r1 = bounds.push(s)
+        let r2 = bounds.push(e)
+        if r1.is_err() or r2.is_err() { return Err(Abort.Internal) }
+    }
+    // A stable insertion sort of the indices by key.
+    let n = out.len()
+    for i in 1..n {
+        var j = i
+        while j > 0 {
+            let x = *(out.get(j -% 1) ?? break)
+            let y = *(out.get(j) ?? break)
+            if not key_less(keys, bounds, y, x) { break }
+            out.swap(j -% 1, j)
+            j -%= 1
+        }
+    }
+    Ok()
+}
+
+pub fn key_bytes(keys: &List(u8), bounds: &List(u32), i: u32) []u8 {
+    let s = *(bounds.get((i *% 2) as usize) ?? &0)
+    let e = *(bounds.get((i *% 2 +% 1) as usize) ?? &0)
+    keys.as_slice().slice(s as usize, e as usize) ?? ""
+}
+
+pub fn key_less(keys: &List(u8), bounds: &List(u32), x: u32, y: u32) bool {
+    let a = key_bytes(keys, bounds, x)
+    let b = key_bytes(keys, bounds, y)
+    var k: usize = 0
+    while k < a.len and k < b.len {
+        let p = doc.byte_at(a, k)
+        let q = doc.byte_at(b, k)
+        if p != q { return p < q }
+        k +%= 1
+    }
+    a.len < b.len
+}
+
+pub fn visibility(c: &mut Cursor, is_pub: bool, pub_package: bool) Abort!void {
+    if pub_package {
+        t(c, "pub")?
+        t(c, "(")?
+        t(c, "package")?
+        t(c, ")")?
+        return sp(c)
+    }
+    if is_pub {
+        t(c, "pub")?
+        return sp(c)
+    }
+    Ok()
+}
+
+pub fn item_attrs(c: &mut Cursor, a: &Ast, attrs: []NodeId) Abort!void {
+    for at in attrs {
+        attribute(c, a, at)?
+        trailing(c)?
+        hard(c)?
+        leading(c, false, false)?
+    }
+    Ok()
+}
+
+/// The attributes written before an item's keyword, in source order (a
+/// `@satisfies` the parser moved to the type expression of a `const`
+/// included, D-294).
+pub fn attrs_of(a: &Ast, it: NodeId, out: &mut List(NodeId)) Abort!void {
+    let n = nd(a, it)?
+    let head = ast.item_head(&n.kind)?
+    for x in a.list(head.attrs) { push_node(out, x)? }
+    if n.kind is Kind.ConstDecl(cd) and cd.value is Some(v) {
+        let vn = nd(a, v)?
+        let tattrs = match vn.kind {
+            Kind.StructType(s) => s.attrs,
+            Kind.EnumType(s) => s.attrs,
+            Kind.UnionType(s) => s.attrs,
+            _ => ast.NONE,
+        }
+        for x in a.list(tattrs) {
+            if sp_of(a, x).start < cd.name_span.start { push_node(out, x)? }
+        }
+    }
+    sort_by_start(a, out)
+    Ok()
+}
+
+pub fn push_node(l: &mut List(NodeId), x: NodeId) Abort!void {
+    oom(l.push(x))
+}
+
+/// Insertion sort by span start (members are nearly sorted).
+pub fn sort_by_start(a: &Ast, xs: &mut List(NodeId)) void {
+    let n = xs.len()
+    for k in 1..n {
+        var j = k
+        while j > 0 {
+            let x = *(xs.get(j -% 1) ?? break)
+            let y = *(xs.get(j) ?? break)
+            if sp_of(a, x).start <= sp_of(a, y).start { break }
+            xs.swap(j -% 1, j)
+            j -%= 1
+        }
+    }
+}
+
+pub fn attribute(c: &mut Cursor, a: &Ast, at: NodeId) Abort!void {
+    let n = nd(a, at)?
+    let Kind.Attribute(x) = n.kind else { return Err(Abort.Internal) }
+    attribute_name(c, a.name(x.name))?
+    if c.at("(") {
+        let ok = match c.peek(0) {
+            Some(tk) => tk.start < n.span.end,
+            None => false,
+        }
+        if ok { builtin_args(c, a, x.args, x.kwargs)? }
+    }
+    Ok()
+}
+
+// Pushes an attribute's name: `@json`, or the tokens `@json` `.` `field` of
+// a dotted annotation name (D-1760), written without spaces.
+pub fn attribute_name(c: &mut Cursor, name: []u8) Abort!void {
+    defer var w = List(u8).init(c.text.alloc)
+    var end = ast.name_part_end(name, 0)
+    if w.push(AT).is_err() or w.extend_from_slice(name.slice(0, end) ?? "").is_err() {
+        return Err(Abort.Internal)
+    }
+    t(c, &w)?
+    while end < name.len {
+        let start = end +% 1
+        end = ast.name_part_end(name, start)
+        t(c, ".")?
+        t(c, name.slice(start, end) ?? "")?
+    }
+    Ok()
+}
+
+/// The byte that starts an attribute or builtin name.
+pub const AT: u8 = 64
+
+// Pushes the token `@NAME`.
+pub fn builtin_tok(c: &mut Cursor, a: &Ast, name: Sym) Abort!void {
+    defer var w = List(u8).init(c.text.alloc)
+    let r1 = w.push(AT)
+    let r2 = w.extend_from_slice(a.name(name))
+    if r1.is_err() or r2.is_err() {
+        return Err(Abort.Internal)
+    }
+    t(c, &w)
+}
+
+@recursive(max_depth = DEPTH)
+pub fn item(c: &mut Cursor, a: &Ast, it: NodeId) Abort!void {
+    let n = nd(a, it)?
+    match n.kind {
+        Kind.MacroItem(_) => {},
+        // A test's only attribute is `@doc` (D-2610; any other is S0101).
+        _ => {
+            errdefer var attrs = List(NodeId).init(c.text.alloc)
+            let r = attrs_of(a, it, &mut attrs)
+            let r2 = if r.is_ok() { item_attrs(c, a, &attrs) } else { r }
+            attrs.deinit()
+            r2?
+        },
+    }
+    match n.kind {
+        Kind.FnDecl(f) => {
+            visibility(c, f.head.is_pub, f.head.pub_package)?
+            fn_decl(c, a, &f)
+        },
+        Kind.ConstDecl(cd) => {
+            visibility(c, cd.head.is_pub, cd.head.pub_package)?
+            const_decl(c, a, &cd)
+        },
+        Kind.ImportDecl(im) => {
+            visibility(c, im.head.is_pub, im.head.pub_package)?
+            import_decl(c, n.span)
+        },
+        Kind.ExternBlock(eb) => {
+            visibility(c, eb.head.is_pub, eb.head.pub_package)?
+            extern_block(c, a, &eb)
+        },
+        Kind.TestDecl(td) => {
+            t(c, ast.test_word(&td))?
+            sp(c)?
+            tany(c)?
+            if c.at("(") {
+                sp(c)?
+                params(c, a, td.params, false)?
+            }
+            sp(c)?
+            block(c, a, td.body, true, false)
+        },
+        Kind.ComptimeItem(ci) => {
+            visibility(c, ci.head.is_pub, ci.head.pub_package)?
+            t(c, "comptime")?
+            sp(c)?
+            block(c, a, ci.body, true, false)
+        },
+        Kind.MacroItem(mi) => {
+            item_attrs(c, a, a.list(mi.head.attrs))?
+            visibility(c, mi.head.is_pub, mi.head.pub_package)?
+            expr(c, a, mi.expr)
+        },
+        _ => Err(unknown(c, "item", &n.kind, n.span.start)),
+    }
+}
+
+pub fn fn_decl(c: &mut Cursor, a: &Ast, f: &ast.FnDecl) Abort!void {
+    if not f.is_extern and f.abi.is_some() and c.at("extern") {
+        // An item-level `extern "c" fn` (phase 6a, D-333).
+        t(c, "extern")?
+        sp(c)?
+        tany(c)?
+        sp(c)?
+    }
+    if c.at("unsafe") {
+        t(c, "unsafe")?
+        sp(c)?
+    }
+    t(c, "fn")?
+    sp(c)?
+    match f.family {
+        Some(fam) => {
+            // `fn [name in S](self, args: ..P)` (decision method-family)
+            t(c, "[")?
+            tany(c)?
+            sp(c)?
+            t(c, "in")?
+            sp(c)?
+            expr(c, a, fam.fields)?
+            t(c, "]")?
+            params(c, a, fam.written, false)?
+        },
+        None => {
+            tn(c, a, f.name)?
+            params(c, a, f.params, f.is_variadic)?
+        },
+    }
+    if f.ret is Some(r) {
+        sp(c)?
+        // `impl fn(..) R` (D-3030); in `!impl fn(..) R` the union prints its own `impl`
+        if f.ret_impl.is_some() and not (nd(a, r)?.kind is Kind.ErrorUnionType(_)) {
+            t(c, "impl")?
+            sp(c)?
+        }
+        expr(c, a, r)?
+    }
+    if f.body is Some(b) {
+        sp(c)?
+        block(c, a, b, true, false)?
+    }
+    Ok()
+}
+
+pub fn params(c: &mut Cursor, a: &Ast, ps: ast.Range, variadic: bool) Abort!void {
+    defer var entries = entries_of(c, a, ps, E_PARAM)?
+    if variadic { push_entry(&mut entries, no_entry(E_VARIADIC))? }
+    bracket_list(c, a, "(", ")", &entries, K_CALL, false, false)
+}
+
+pub fn param(c: &mut Cursor, a: &Ast, id: NodeId) Abort!void {
+    let Kind.Param(p) = nd(a, id)?.kind else { return Err(Abort.Internal) }
+    for at in a.list(p.attrs) {
+        attribute(c, a, at)?
+        sp(c)?
+    }
+    if p.is_comptime {
+        t(c, "comptime")?
+        sp(c)?
+    }
+    tn(c, a, p.name)?
+    if ast.param_type_left_out(a, &p) { return Ok({}) }
+    t(c, ":")?
+    sp(c)?
+    if p.rest { t(c, "..")? }
+    expr(c, a, p.ty)?
+    if p.default is Some(dv) {
+        // `name: []u8 = ""` (D-3061)
+        sp(c)?
+        t(c, "=")?
+        sp(c)?
+        expr(c, a, dv)?
+    }
+    Ok()
+}
+
+pub fn const_decl(c: &mut Cursor, a: &Ast, cd: &ast.ConstDecl) Abort!void {
+    t(c, "const")?
+    sp(c)?
+    tn(c, a, cd.name)?
+    if cd.ty is Some(ty) {
+        t(c, ":")?
+        sp(c)?
+        expr(c, a, ty)?
+    }
+    if cd.value is Some(v) {
+        sp(c)?
+        t(c, "=")?
+        rhs(c, a, v)?
+    }
+    Ok()
+}
+
+/// `import a.b.c [as x]`, `import a.*`, `import ./a/b`, `import ../c`: no
+/// spaces inside the path (D-298).
+pub fn import_decl(c: &mut Cursor, span: Span) Abort!void {
+    t(c, "import")?
+    sp(c)?
+    loop {
+        let tk = c.peek(0) ?? break
+        if tk.start >= span.end { break }
+        if token_list.kis(tk.kind, lexer.Kind.Kw) and c.tok_text(&tk) == "as" {
+            sp(c)?
+            t(c, "as")?
+            sp(c)?
+            continue
+        }
+        tany(c)?
+    }
+    Ok()
+}
+
+pub fn extern_block(c: &mut Cursor, a: &Ast, eb: &ast.ExternBlock) Abort!void {
+    t(c, "extern")?
+    sp(c)?
+    tany(c)?
+    sp(c)?
+    defer var members = List(NodeId).init(c.text.alloc)
+    for f in a.list(eb.fns) { push_node(&mut members, f)? }
+    member_body(c, a, &members, M_EXTERN)
+}
+
+pub fn extern_fn(c: &mut Cursor, a: &Ast, id: NodeId) Abort!void {
+    let Kind.FnDecl(f) = nd(a, id)?.kind else { return Err(Abort.Internal) }
+    item_attrs(c, a, a.list(f.head.attrs))?
+    visibility(c, f.head.is_pub, f.head.pub_package)?
+    fn_decl(c, a, &f)
+}
