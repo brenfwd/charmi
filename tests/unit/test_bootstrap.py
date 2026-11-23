@@ -292,8 +292,10 @@ class WasmRouteTests(unittest.TestCase):
         """The environment the head build gives the (fake, cached) stage-1 charmc at `level`."""
         d = tempfile.mkdtemp()
         e = dict(os.environ, CHARMI_WASM_STAGE1_CACHE=os.path.join(d, "cache"))
-        stage1 = subprocess.run(["sh", self.WASM, "--print-stage1", "--level", level], env=e, capture_output=True,
-                                text=True, timeout=60, check=True).stdout.strip()
+        printed = subprocess.run(["sh", self.WASM, "--print-stage1", "--level", level], env=e, capture_output=True,
+                                 text=True, timeout=60)
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        stage1 = printed.stdout.strip()
         os.makedirs(os.path.dirname(stage1))
         seen = os.path.join(d, "env")
         with open(stage1, "w") as f:
