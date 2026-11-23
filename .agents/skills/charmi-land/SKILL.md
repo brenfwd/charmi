@@ -26,7 +26,7 @@ description: >-
    over 150 and `CHARMI_*` names may only fall (baseline `tools/ratchet.json`; `./x ratchet --update` lowers it).  It runs `./x style-lint` too: a new
    naming or readability offender in std or charmc/src fails with its rule and fix (`--fix-script -k RULE | ./x py -c`
    fixes most); a fixed row of `tools/style-lint-baseline.tsv` is deleted with `./x style-lint --update`.
-6. Commit (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
+6. Commit without a `Claude-Session:` trailer (`./x queue add` and preflight refuse it; `Co-Authored-By` is fine) (clean tree; nothing under `scratch/` staged), then `./x rebase`, then `./x q preflight`.
 7. `git push -u origin <branch>` (retry with backoff on network errors).
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"`.  The next integration train merges it with every
    other queued lane into `origin/integ`, runs preflight, regen, the lanes' tests and the full gate, and lands the

@@ -211,6 +211,25 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.run_queue(once=True), 0)
         self.assertEqual(runs, [[["tests.unit.test_a"]], [["tests.unit.test_b"]]])
 
+    def test_add_refuses_a_lane_with_a_claude_session_trailer(self):
+        self.commit("a", "a.txt", "a\n")
+        git(self.main, "checkout", "-q", "a")
+        git(self.main, "commit", "-q", "--allow-empty", "-m", "x\n\nClaude-Session: https://claude.ai/code/s1")
+        git(self.main, "push", "-q", "-f", "origin", "a")
+        git(self.main, "checkout", "-q", "master")
+        code, out = self.add("a")
+        self.assertEqual(code, 2)
+        self.assertIn("Claude-Session trailer", out)
+        self.assertEqual(self.lanes("pending"), [])
+
+    def test_the_runners_own_commits_carry_no_session_trailer(self):
+        self.commit("a", "a.txt", "a\n")
+        self.add("a")
+        self.assertEqual(self.run_queue(once=True), 0)
+        log = git(self.main, "log", "origin/master", "--format=%B")
+        self.assertNotIn("Claude-Session", log)
+        self.assertIn("Merge", log)
+
     def test_a_refused_master_push_is_red_not_an_endless_merge_loop(self):
         hook = os.path.join(self.origin, "hooks", "pre-receive")
         with open(hook, "w", encoding="utf-8") as f:

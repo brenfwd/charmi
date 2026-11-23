@@ -24,6 +24,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I does not add the script's directory
 import lint  # noqa: E402
+import session_trailer  # noqa: E402
 from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
@@ -179,6 +180,12 @@ def run_preflight(
         )
         for p in tracked_scratch:
             print(f"  {p}", file=sys.stderr)
+        return 1
+
+    # 1a. No new commit carries a `Claude-Session:` trailer.
+    trailers = session_trailer.offending_commits(root, base or ORIGIN_TRUNK)
+    if trailers:
+        print(f"preflight: FAIL: {session_trailer.refusal(trailers)}", file=sys.stderr)
         return 1
 
     # 1b. The fast lint tests (./x lint): one FAIL line per failing check.

@@ -682,7 +682,9 @@ sha of the group).
   (`charmc/src/lexer.charmi` was always `charmc/src/frontend/lexer.charmi`), so `git log` and `git blame` follow a
   file to its beginning without `--follow`.
 
-**Pass 2, text.**  `/home/user` to `/home/user`; the three host names to `devhost`, `machost`, `armhost`; the
+**Pass 2, text.**  Every `Claude-Session:` trailer line is removed from commit messages (user rule 2026-11-23; no
+commit carries one on master from then on; `tools/session_trailer.py:strip_trailer` is the one implementation the
+rewrite script calls; `Co-Authored-By` stays).  `/home/user` to `/home/user`; the three host names to `devhost`, `machost`, `armhost`; the
 personal mail address to the noreply one (`mailmap`); the same in messages.  The patterns are those of the tip
 scrub lane (`pub-scrub`), which lands on master first, so at the tip this pass changes nothing.
 
