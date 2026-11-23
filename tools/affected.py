@@ -61,13 +61,13 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # the bootstrap scripts, the wasm route and the tools that build the static libraries.
     (BOOTSTRAP_INPUTS, ALL, "the seed, the LLVM pin or what builds charmc: everything, the bootstrap too"),
     # The rest of the test machinery: every stage but the bootstrap (it reads none of it).
-    (("x", "Makefile", "tools/*", "scripts/*", "pyproject.toml", "uv.lock", "tests/run_tests.py", "tests/jobserver.py",
-      "tests/procs.py", "tests/compiler.py", "tests/gitrepo.py"),
+    (("x", "Makefile", "tools/*", "scripts/*", "pyproject.toml", "uv.lock", "tests/run_tests.py", "tests/corpus_runner/*",
+      "tests/jobserver.py", "tests/procs.py", "tests/compiler.py", "tests/gitrepo.py"),
      CI_STAGES, "the test machinery (no bootstrap: it does not build charmc)"),
     # Documentation nobody reads, except these (grep of tests/, editors/vscode/test, tools/ for "docs"):
     (("docs/bootstrap.md",), ("corpus",), "tests/unit/test_bootstrap.py reads its fenced commands"),
     (("docs/spec/*",), ("corpus", "vscode", "performance"),
-     "tests/unit/test_phase6d.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
+     "tests/unit/test_std_thread_sync.py, editors/vscode/test (spec examples, keywords), tests/unit/test_std_perf.py"),
     (("docs/internals/*",), ("performance",), "tests/unit/test_std_perf.py's corpus"),
     (("docs/minecraft-protocol.md",), ("minecraft", "static"), "tests/minecraft/test_data.py (static runs it too)"),
     (("docs/*", "CLAUDE.md", "AGENTS.md", "README.md", ".agents/*", ".claude/*", ".gitignore"), (),
@@ -103,7 +103,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     # tests/unit.
     (("tests/unit/test_cross.py", "tests/unit/test_wasm.py"), ("corpus", "cross", "static", "performance"),
      "the cross tests (test_wasm.py's corpus runs in the cross stage, D-1947)"),
-    (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py"),
+    (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_c_malloc.py", "tests/unit/test_platform_malloc.py"),
      ("corpus", "static", "performance"), "the static stage's tests"),
     (("tests/unit/test_*.py",), ("corpus", "performance"), "a unit test module"),
     (("tests/unit/*",), ("corpus", "cross", "static", "performance"), "a unit test helper"),
@@ -112,7 +112,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
 # D-1480, D-2484: unified gate requirement (replaces unversioned gate_needed.sh).
 FULL_ONLY = (
     "ci.sh", "x", "Makefile", "tools/**", "scripts/**", "bootstrap/**", "pyproject.toml", "uv.lock",
-    "tests/run_tests.py", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
+    "tests/run_tests.py", "tests/corpus_runner/**", "tests/run_lsp.py", "tests/jobserver.py", "tests/procs.py", "tests/compiler.py",
     "tests/charmc/wasm_build.py",
 )
 
@@ -120,6 +120,7 @@ FULL_ONLY = (
 # build-cache / driver / harness paths changed; `tools/master_ci.sh` always runs full `--cache-twice` (D-2485).
 CACHE_FULL_ONLY = (
     "ci.sh", "x", "tools/**", "scripts/**", "bootstrap/**", "tests/run_tests.py",
+    "tests/corpus_runner/**",
     "tests/charmc/test_buildcache.py", "tests/charmc/test_remote_cache.py",
     "charmc/src/build/buildcache.charmi", "charmc/src/build/buildstore.charmi", "charmc/src/build/remotecache.charmi",
     "charmc/src/build/driver.charmi", "charmc/src/cli.charmi", "charmc/src/main.charmi",

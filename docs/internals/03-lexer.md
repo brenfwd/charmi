@@ -60,7 +60,7 @@ first, the order PUNCT3 / PUNCT2 / PUNCT1 gave), then numbers, strings,
 chars, `@` and `\\`; blanks are skipped with `BLANKS_RE`.  `Token` is a
 slotted dataclass (no attribute outside its fields can be set).
 `SourceFile` finds its line starts with `str.find`.  GroupMarker, D-037's
-raw-string lines and `nl_before` are unchanged; tests/unit/test_phase5i.py
+raw-string lines and `nl_before` are unchanged; tests/unit/test_compiler_perf.py
 compared every token stream of the repository with the old lexer's while
 the slice was open; the old lexer was then deleted and its streams for the
 edge texts kept as digests (`LexerTests`).

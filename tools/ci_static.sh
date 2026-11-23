@@ -13,7 +13,7 @@
 # tests/unit/test_static_pie.py's RealPieTests (ASLR, RELRO, RELA and RELR links,
 # the refused inputs), tests/unit/test_c_malloc.py's RealCMallocTests (`--c-malloc=charmi`, phase 7g,
 # D-513: the malloc contract, threads, `--leak-check=all`, some of the programs above and the
-# std.crypto programs with Charmi's allocator for C, both architectures), tests/unit/test_phase7h.py's
+# std.crypto programs with Charmi's allocator for C, both architectures), tests/unit/test_platform_malloc.py's
 # StaticTests (the process allocator from 8 threads, Scudo and `--c-malloc=charmi`, phase 7h), the header probes
 # against the install, the AArch64 std tests under qemu, `charmc test std --static` natively
 # (the crypto modules included; again with `--c-malloc=charmi`)
@@ -98,7 +98,7 @@ CHARMI_STATIC= timeout "$(scaled 3000)" uv run python -m unittest \
     tests.unit.test_static.RealLibcTests \
     tests.unit.test_static_pie.RealPieTests \
     tests.unit.test_c_malloc.RealCMallocTests \
-    tests.unit.test_phase7h.StaticTests \
+    tests.unit.test_platform_malloc.StaticTests \
     tests.unit.test_cross.ProbeTests.test_sys_constants_match_llvm_libc_headers \
     tests.unit.test_cross.StdTests.test_std_tests_run_on_aarch64_linux_static || status=1
 echo "static: charmc test std --static (x86-64, native)"

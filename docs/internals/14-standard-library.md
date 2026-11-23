@@ -174,7 +174,7 @@ examples and std's tests for whoever has one.
   `O_NONBLOCK`, glibc's `EAI_*`, `EPOLL*`, `EFD_*`, the network errnos);
   all are the same on x86-64 and aarch64 Linux.  std.net and std.event read
   them only in their OS-layer / backend functions (the D-348 seam,
-  checked by tests/unit/test_phase6c.py), which is what Phase 6h replaces
+  checked by tests/unit/test_std_net_event.py), which is what Phase 6h replaces
   for macOS (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
   `net_tok` field to `Env` and `net` to `Caps`.
 
@@ -247,7 +247,7 @@ examples and std's tests for whoever has one.
   since D-458 a parking lot of 64 POSIX mutex / condition-variable buckets
   from byte 1024 of `heap.process_state` (16 KiB), made on first use; before,
   `syscall(SYS_futex, FUTEX_*_PRIVATE)` -- the only futex users
-  (tests/unit/test_phase6d.py), and the three-state lock
+  (tests/unit/test_std_thread_sync.py), and the three-state lock
   word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
   `Channel` and the Gpa's per-heap locks (phase 7h; before, one process
   Gpa lock at byte 1016 of `heap.process_state`).

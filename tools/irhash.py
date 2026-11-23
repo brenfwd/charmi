@@ -53,8 +53,8 @@ SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cros
 # Static stage runs `charmc test std --static`, so `std/**` stays in `STATIC_SALT_GLOBS`.
 STATIC_SALT_GLOBS = SALT_GLOBS + (
     "std/**", "tests/unit/test_static.py", "tests/unit/test_static_pie.py",
-    "tests/unit/test_c_malloc.py", "tests/unit/test_phase7h.py", "tests/unit/__init__.py", "tests/minecraft/**",
-    "docs/minecraft-protocol.md", "tests/c_malloc/**", "tests/heap7h/**", "tests/run/*/**",
+    "tests/unit/test_c_malloc.py", "tests/unit/test_platform_malloc.py", "tests/unit/__init__.py", "tests/minecraft/**",
+    "docs/minecraft-protocol.md", "tests/c_malloc/**", "tests/c_malloc/**", "tests/run/*/**",
 )
 
 
