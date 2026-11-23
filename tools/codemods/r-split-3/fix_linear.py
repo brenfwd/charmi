@@ -10,7 +10,7 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-HEAD = re.compile(r"^error\[T060[12]\]: cannot (?:assign to|borrow) `([^`]+)`")
+HEAD = re.compile(r"^error\[(?:T0601|T0602)\]: cannot (?:assign to|borrow) `([^`]+)`")
 LINEAR = re.compile(r"linear type `([A-Za-z_0-9.]+)`")
 # The help names the field to widen when it is not the place's last one (`r.graph.ok`: `graph`).
 HELP = re.compile(r"declare it `pub mut ([A-Za-z_0-9]+)`")

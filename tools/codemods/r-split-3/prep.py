@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""r-split-3 prep edits that precede the batches (re-runnable after a reset to origin/master):
+"""r-split-3 prep edits that precede the batches (re-runnable after a reset to origin/<trunk>):
   ./x run -- python3 tools/codemods/r-split-3/prep.py
 renames (charmc rename) first, then hand edits, then `charmc move --batch` per TSV (see run.sh)."""
 import re, subprocess, os

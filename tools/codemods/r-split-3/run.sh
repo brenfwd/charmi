@@ -1,5 +1,5 @@
 #!/bin/bash
-# r-split-3: re-run after a reset to origin/master.  prep (renames, pub fields), one `charmc move --batch` over
+# r-split-3: re-run after a reset to origin/<trunk>.  prep (renames, pub fields), one `charmc move --batch` over
 # every plan (gen.py turns each *.plan into a TSV; the stubs it makes are the destinations), then post (name
 # clashes `charmc move` cannot resolve) and fix_private.py (fields and methods the moved code now reaches).
 #   ./x run -- bash tools/codemods/r-split-3/run.sh [PLAN...] && bash tools/codemods/r-split-3/loop.sh
