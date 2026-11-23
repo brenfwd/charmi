@@ -5,7 +5,7 @@ D-519..D-523; docs/checklists/phase7h-platform-malloc.md).
 * MallocFactTests: charmi0/cheaders.py's "malloc" fact (`free_sized` when
   <stdlib.h> declares it, `_Alignof(max_align_t)`) from probe text, and the
   host's.
-* ProcessAllocatorTests: tests/heap7h/stress.charmi (8 threads churning
+* ProcessAllocatorTests: tests/c_malloc/heap_stress.charmi (8 threads churning
   16 B .. 1 MiB blocks) built by default and with `--leak-check`; the
   default executable calls the C library's `malloc`, the checked one does
   not; a leak is exact under `--leak-check` and unreported without it.
@@ -27,7 +27,7 @@ from tests.unit.test_cross import can_run_aarch64, charmi0
 from tests.unit.test_static import CI_MODE, QUICK, real_libc, run_with_timeout
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-STRESS = os.path.join(REPO, "tests", "heap7h", "stress.charmi")
+STRESS = os.path.join(REPO, "tests", "c_malloc", "heap_stress.charmi")
 STRESS_OUT = "bad 0 live 0 counted true\n"
 
 LEAKS = """pub fn main(env: Env) !void {

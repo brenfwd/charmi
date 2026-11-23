@@ -60,7 +60,7 @@ class MapTests(unittest.TestCase):
                   "tools/vendored.py", "tools/wasm_seed.py"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
         for p in ("tools/affected.py", "tools/ci_static.sh", "tools/master_ci.sh", "tests/run_tests.py",
-                  "tests/jobserver.py", "uv.lock", "x"):
+                  "tests/corpus_runner/cli.py", "tests/jobserver.py", "uv.lock", "x"):
             self.assertEqual(self.stages(p), list(affected.CI_STAGES), p)
 
     def test_bootstrap_only_when_the_compiler_changed(self) -> None:
@@ -136,6 +136,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
                                               "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
         for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
+                  "tests/corpus_runner/cli.py",
                   "charmc/src/build/driver.charmi", "charmc/src/backend/llvm.charmi", "charmc/src/sema/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])
         # developer tooling with its own unit tests does not force the full gate; the gate's own scripts do

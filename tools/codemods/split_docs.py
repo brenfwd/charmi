@@ -30,7 +30,7 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 MAX_SLUG_WORDS = 6
 SKIP = {
     "tools/affected.py", "tests/unit/test_affected.py", "tests/unit/test_gate_tooling.py",
-    "tests/unit/test_phase6d.py", "tests/unit/test_split_docs.py", "tools/codemods/split_docs.py",
+    "tests/unit/test_std_thread_sync.py", "tests/unit/test_split_docs.py", "tools/codemods/split_docs.py",
     "editors/vscode/test/extract-spec-examples.ts", "editors/vscode/test/crosscheck.ts",
     "editors/vscode/test/unit/grammar-keywords.test.ts",
 }

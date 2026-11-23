@@ -18,7 +18,7 @@ ok minecraft
 ==== ci.sh: minecraft load (0 s, exit 0) ====
 SKIP (not affected by the change against HEAD)
 ==== ci.sh: performance (serial) (158 s, exit 1) ====
-FAIL     test_phase6d: 1 performance test (2.5s)
+FAIL     test_std_thread_sync: 1 performance test (2.5s)
 
 ci.sh stage                result  seconds
   minecraft                PASS    55
@@ -56,7 +56,7 @@ class RemoteStageTests(unittest.TestCase):
     def test_a_remote_stage_has_its_own_log_status_and_seconds(self) -> None:
         rc, log, files = self.run_stage("performance", "performance (serial)", REMOTE_OUT)
         self.assertEqual(rc, 1)
-        self.assertIn("FAIL     test_phase6d", log)
+        self.assertIn("FAIL     test_std_thread_sync", log)
         self.assertNotIn("ci.sh stage", log)  # the remote's table is not part of the stage's log
         self.assertEqual(files["performance.rsecs"], "158")
         self.assertEqual(files["performance.where"], "@mac")
