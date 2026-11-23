@@ -47,6 +47,9 @@ TARGET_SENSITIVE = (
     "charmc/src/checkers/stack.charmi", "charmc/src/backend/staticlink.charmi", "charmc/src/support/sys.charmi", "charmc/src/build/targets.charmi",
     "charmc/src/backend/codegen.charmi", "charmc/src/backend/llvmir.charmi", "charmc/src/sema/ct/**", "charmc/src/sema/declare_fns.charmi",
     "charmc/src/sema/signatures.charmi", "charmc/src/sema/intrinsics.charmi", "charmc/src/sema/reflect_body.charmi",
+    # r-split-3's modules of the files above.
+    "charmc/src/build/driver/**", "charmc/src/backend/staticlink/**", "charmc/src/backend/codegen/**",
+    "charmc/src/backend/llvmir/**",
 )
 # Cross global salt excludes `std/**` (per-target `--emit-deps` closure hashes `std` per program instead, D-2484).
 SALT_GLOBS = TARGET_SENSITIVE + ("tools/**", "tests/*.py", "tests/unit/test_cross.py", "ci.sh")
