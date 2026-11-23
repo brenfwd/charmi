@@ -62,6 +62,23 @@ import std.mem
 import std.meta.build.build
 import std.meta.text
 import std.os
+import std.pipe.checks.is_level
+import std.pipe.checks.is_scan
+import std.pipe.checks.is_dgram
+import std.pipe.checks.codec_at
+import std.pipe.checks.message_layers
+import std.pipe.checks.check_stack
+import std.pipe.checks.shifted
+import std.pipe.checks.unshifted
+import std.pipe.checks.decode_messages
+import std.pipe.checks.encode_messages
+import std.pipe.checks.proto_of
+import std.pipe.checks.codec_of
+import std.pipe.checks.framing_of
+import std.pipe.checks.prefix_max_of
+import std.pipe.checks.name_of
+import std.pipe.checks.make_layer
+import std.pipe.checks.init_problem
 import std.pipe.framers.release
 import std.pipe.framers.peek_layer
 import std.pipe.layers.NO_SPARE
@@ -72,6 +89,9 @@ import std.testing
 import std.wire
 import std.pipe.layers
 import std.pipe.framers
+import std.pipe.checks
+
+pub(package) fn check_layer(comptime T: type) void { checks.check_layer(T) }
 
 /// Where the next frame is at the front of the read-ahead: `head` bytes of
 /// framing, `body` bytes of frame, `tail` bytes of framing.
@@ -288,314 +308,6 @@ pub fn Codec(comptime proto: wire.Protocol) type { layers.Codec(proto) }
 //     pub fn encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void
 
 // -- checking a stack ------------------------------------------------------------
-
-pub(package) fn check_layer(comptime T: type) void {
-    comptime if not T.has("LEVEL") or not T.has("NAME") {
-        comptime @compile_error_at(
-            T,
-            text.fmt(
-                "`{}` is not a pipe layer: a layer declares `pub const LEVEL: pipe.Level` and `pub const NAME: []u8` (docs/std/21-stream-pipelines.md \"Stream pipelines\")",
-                T,
-            ),
-        )
-    } else if is_level(T, Level.Framer) and not T.has("FRAMING") {
-        comptime @compile_error_at(
-            T,
-            text.fmt(
-                "`{}` declares itself a framer, but a framer is `pipe.Framed(proto, framing)`, `pipe.Lines(max)`, `pipe.Delimited(delim, max)` or `pipe.Datagrams(max)`: a framer of your own declares `FRAMING` (and `SCAN` with `scan` / `check` / `TERMINATOR` / `DGRAM`, see std/pipe.charmi \"scanning framers\")",
-                T,
-            ),
-        )
-    }
-}
-
-fn level_name(comptime l: Level) []u8 {
-    comptime if l == Level.Bytes {
-        "a byte layer"
-    } else if l == Level.Framer {
-        "a framer"
-    } else {
-        "a frame layer"
-    }
-}
-
-// True when `T` is a layer at level `l` (false for a non-layer, which
-// `check_layer` reports).
-fn is_level(comptime T: type, comptime l: Level) bool {
-    comptime if T.has("LEVEL") { comptime T.LEVEL == l } else { false }
-}
-
-// True when `T` is a scanning framer (`Lines`, `Delimited`, `Datagrams`).
-fn is_scan(comptime T: type) bool {
-    comptime if T.has("SCAN") { comptime T.SCAN } else { false }
-}
-
-fn is_dgram(comptime T: type) bool {
-    comptime if T.has("DGRAM") { comptime T.DGRAM } else { false }
-}
-
-// True when `T` is a codec (a message layer that turns frames into messages).
-fn is_codec(comptime T: type) bool {
-    comptime if is_level(T, Level.Messages) { comptime T.has("CODEC") } else { false }
-}
-
-// The index of `L`'s codec (`L.fields.len`: none).
-fn codec_at(comptime L: type) usize { codec_from(L, 0) }
-
-// How many message layers sit above the codec.
-fn message_layers(comptime L: type) usize {
-    comptime if codec_at(L) < L.fields.len { L.fields.len -% codec_at(L) -% 1 } else { 0 }
-}
-
-fn codec_from(comptime L: type, comptime k: usize) usize {
-    comptime if k >= L.fields.len {
-        k
-    } else if is_codec(L.fields[k].ty) {
-        k
-    } else {
-        codec_from(L, k + 1)
-    }
-}
-
-// The index of `L`'s first framer at or after `k` (`L.fields.len`: none).
-fn framer_from(comptime L: type, comptime k: usize) usize { level_from(L, k, Level.Framer) }
-
-// The index of `L`'s first layer at `level` at or after `k` (`L.fields.len`:
-// none).
-fn level_from(comptime L: type, comptime k: usize, comptime level: Level) usize {
-    comptime if k >= L.fields.len {
-        k
-    } else if is_level(L.fields[k].ty, level) {
-        k
-    } else {
-        level_from(L, k + 1, level)
-    }
-}
-
-// Checks `L` is `Bytes* Framer Frames*` and returns the framer's index.
-fn check_stack(comptime L: type) usize {
-    comptime if L.fields.len == 0 {
-        comptime @compile_error_at(
-            L,
-            text.fmt(
-                "the stack `{}` has no layers std.pipe can see: declare them as `pub` fields, lowest first (`struct {{ pub framing: pipe.Framed(proto, framing) }}`)",
-                L,
-            ),
-        )
-    }
-    comptime for f in L.fields {
-        comptime check_layer(f.ty)
-        comptime if f.ty.linear {
-            comptime @compile_error_at(
-                f,
-                text.fmt(
-                    "layer `{}` (`{}`) is linear (it holds a key or a cipher state): put it in a `pipe.Switch({})` and switch it on with `stack.enable_key({}, key)`",
-                    (f.name, f.ty, f.ty, f.ty),
-                ),
-            )
-        }
-    }
-    comptime if framer_from(L, 0) >= L.fields.len {
-        comptime @compile_error_at(
-            L,
-            "the stack has no framer: add `pipe.Framed(proto, framing)` after the byte layers",
-        )
-    }
-    comptime if is_scan(L.fields[framer_from(L, 0)].ty) and framer_from(L, 0) > 0 {
-        comptime @compile_error_at(
-            L.fields[0],
-            text.fmt(
-                "the framer `{}` (`{}`) finds frame boundaries in the bytes the transport sent, so no byte layer (`{}`) may sit below it: frame by length (`pipe.Framed`) to put a byte layer below, or use `pipe.Datagrams` for a message transport (its frames may hold any byte)",
-                (
-                    L.fields[framer_from(L, 0)].name,
-                    L.fields[framer_from(L, 0)].ty,
-                    L.fields[0].name,
-                ),
-            ),
-        )
-    }
-    comptime check_levels(L, 0, framer_from(L, 0))
-    framer_from(L, 0)
-}
-
-// Checks layers `j..` against the framer at `framer`.
-fn check_levels(comptime L: type, comptime j: usize, comptime framer: usize) void {
-    comptime if j < L.fields.len {
-        comptime if is_level(L.fields[j].ty, Level.Framer) and j != framer {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "the stack has two framers, `{}` and `{}`: a stack cuts the stream into frames once (to change the framing mid-stream, upgrade the stack: D-1844)",
-                    (L.fields[framer].name, L.fields[j].name),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Bytes) and j > framer {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a byte layer; it must come before the framer `{}`: byte layers transform the stream, below the frames",
-                    (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Messages) and j < framer {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a message layer; it must come after the framer `{}` and the frame layers: messages are made from whole frames",
-                    (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Messages) and
-            not is_codec(L.fields[j].ty) and
-            codec_at(L) >= L.fields.len {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a message layer, but the stack has no `pipe.Codec`: message layers work on the messages a codec decodes from the frames\nhelp: add `pub codec: pipe.Codec(proto)` before it, or drop the layer and parse the frames by hand (`link.next()` gives each frame's bytes, `link.write_frame(body)` sends one)",
-                    (L.fields[j].name, L.fields[j].ty),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Messages) and
-            not is_codec(L.fields[j].ty) and
-            j < codec_at(L) {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a message layer; it must come after the codec `{}` (a message layer rewrites or watches the messages the codec makes)",
-                    (L.fields[j].name, L.fields[j].ty, L.fields[codec_at(L)].name),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Frames) and j > codec_at(L) {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a frame layer; it must come before the message layer `{}`: frame layers transform frames before they are decoded",
-                    (L.fields[j].name, L.fields[j].ty, L.fields[codec_at(L)].name),
-                ),
-            )
-        } else if is_codec(L.fields[j].ty) and j > codec_at(L) {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "the stack has two codecs, `{}` and `{}`: a frame is decoded into a message once",
-                    (L.fields[codec_at(L)].name, L.fields[j].name),
-                ),
-            )
-        } else if is_level(L.fields[j].ty, Level.Frames) and j < framer {
-            comptime @compile_error_at(
-                L.fields[j],
-                text.fmt(
-                    "layer `{}` (`{}`) is a frame layer; it must come after the framer `{}`: there are no frames below the framer",
-                    (L.fields[j].name, L.fields[j].ty, L.fields[framer].name),
-                ),
-            )
-        }
-        check_levels(L, j + 1, framer)
-    }
-}
-
-// `e` with its offset moved `base` bytes on (from a position in the buffer to
-// one in the stream).
-fn shifted(e: wire.Error, base: usize) wire.Error {
-    match e.fault() {
-        Some(f) => e.at(f.offset +% base),
-        None => e,
-    }
-}
-
-// `e` with its offset counted from `start` (a position in the output) instead of
-// from the output's first byte: an offset within the message.
-fn unshifted(e: wire.Error, start: usize) wire.Error {
-    match e.fault() {
-        Some(f) => e.at(f.offset -% start),
-        None => e,
-    }
-}
-
-// The message layers above the codec at `codec`, lowest first, over the message `m`
-// just read.
-fn decode_messages(
-    comptime L: type,
-    comptime codec: usize,
-    layers: &mut L,
-    comptime M: type,
-    m: &mut M,
-    index: u64,
-) Error!void {
-    comptime if codec + 1 < L.fields.len {
-        if (&mut @field(*layers, L.fields[codec + 1].name)).decode(M, m) is Err(e) {
-            return Err(Error.Layer(fault(name_of(L.fields[codec + 1].ty), index, e)))
-        }
-        decode_messages(L, codec + 1, layers, M, m, index)
-    } else {
-        Ok()
-    }
-}
-
-// The message layers above `codec`, highest first, over the message `m` about
-// to be written.
-fn encode_messages(
-    comptime L: type,
-    comptime codec: usize,
-    layers: &mut L,
-    comptime M: type,
-    m: &mut M,
-    index: u64,
-) Error!void {
-    encode_messages_from(L, codec, L.fields.len, layers, M, m, index)
-}
-
-fn encode_messages_from(
-    comptime L: type,
-    comptime codec: usize,
-    comptime top: usize,
-    layers: &mut L,
-    comptime M: type,
-    m: &mut M,
-    index: u64,
-) Error!void {
-    comptime if top > codec + 1 {
-        if (&mut @field(*layers, L.fields[top - 1].name)).encode(M, m) is Err(e) {
-            return Err(Error.Layer(fault(name_of(L.fields[top - 1].ty), index, e)))
-        }
-        encode_messages_from(L, codec, top - 1, layers, M, m, index)
-    } else {
-        Ok()
-    }
-}
-
-fn proto_of(comptime F: type) wire.Protocol { F.PROTO }
-
-fn codec_of(comptime C: type) wire.Protocol { C.CODEC }
-
-fn framing_of(comptime F: type) wire.Framing { F.FRAMING }
-
-fn prefix_max_of(comptime F: type) usize { F.PREFIX_MAX }
-
-fn name_of(comptime F: type) []u8 { F.NAME }
-
-// A layer made by its `init()`: a layer that needs values (a bound, a key) says so
-// with `NO_INIT`, and the stack is then made with `Stack.with`.
-fn make_layer(comptime T: type) T {
-    T.init()
-}
-
-// Why `Stack.init` cannot make layer type `T` with `init()` ("" when it can).
-fn init_problem(comptime T: type) []u8 {
-    comptime if T.has("NO_INIT") {
-        text.fmt(
-            "{}.  `Stack.init` makes layers with `init()`; build this stack with `Stack.with(alloc, layers)` or switch the layer on later",
-            T.NO_INIT,
-        )
-    } else if not T.has("init") {
-        text.fmt(
-            "`{}` has no `pub fn init() Self`: `Stack.init` makes layers with it; build this stack with `Stack.with(alloc, layers)`",
-            T,
-        )
-    } else {
-        ""
-    }
-}
 
 // -- the stack ------------------------------------------------------------------
 

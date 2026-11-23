@@ -18,7 +18,7 @@ for line in open(path).read().split("\n"):
             indent = len(b.group(1)) + 4
         elif indent is not None:
             pad = " " * indent
-            if line.startswith(pad) and not line[indent:indent + 1].isspace() and not line.startswith(pad + ("pub", "//", "@", "}", ")")):
+            if line.startswith(pad) and not line[indent:indent + 1].isspace() and not line[indent:].startswith(("pub", "//", "@", "}", ")")):
                 mm = re.match(r"((?:unsafe )?fn |const [A-Za-z_]\w*|([a-z_]\w*): )", line[indent:])
                 if mm:
                     line = pad + "pub(package) " + (mut if mm.group(2) else "") + line[indent:]
