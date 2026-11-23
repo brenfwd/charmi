@@ -131,8 +131,7 @@ result to `build/bin/charmi` and `build/bin/charmc`.
 | Changed tree                          | ~2 min                                       |
 | Unchanged tree                        | instant (cached in `~/.cache/charmi-chain/`) |
 
-To use the slower chain route that audits the build from the original Python compiler, run
-`make compiler ROUTE=chain`. See [docs/bootstrap.md](docs/bootstrap.md).
+See [docs/bootstrap.md](docs/bootstrap.md) for the stages and the seed.
 
 ### 2. Install
 
