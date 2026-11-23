@@ -38,10 +38,15 @@ import lsp.movetext.one_package
 import lsp.movetext.past_attrs
 import lsp.movetext.past_parens
 import lsp.movetext.qualifier_start
+import lsp.movetext.remove_created
 import lsp.movetext.rename_hint
 import lsp.movetext.root_of
 import lsp.movetext.rename_hint
+import lsp.movetext.Splice
+import lsp.movetext.splice_less
 import lsp.movetext.trimmed
+import lsp.movetext.Use
+import lsp.movetext.uses_in
 import lsp.movetext.vis_at
 import lsp.movetext.widen_note
 import lsp.movetext.widened
@@ -870,62 +875,52 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
     Ok(true)
 }
 
+/// A use of move `j`'s declaration at `at` (its qualifier from `q`) of `text`, inside move `holder`'s declaration.
+/// When both go to one module the qualifier goes; else a qualified use stays qualified by `j`'s destination (a bare
+/// name could be the holder's own: a wrapper of that name would call itself), and the holder imports it.
+fn use_in_moved(
+    b: &mut Batch,
+    j: u32,
+    holder: u32,
+    text: []u8,
+    q: u32,
+    at: u32,
+    s_: &mut List(u8),
+    line: &mut List(u8),
+) Abort!void {
+    let m = b.move_at(j)
+    let h = b.move_at(holder)
+    let parts = b.text(h.to_real) != b.text(m.to_real)
+    if q < at {
+        let dot = at -% 1
+        s_.clear()
+        if parts { add(s_, dest_qualifier(b, j, text.slice(q as usize, dot as usize) ?? ""))? }
+        let cut_end = if parts { dot } else { at }
+        let piece = b.keep(s_.as_slice())?
+        b.decl_edits.push(Keyed {
+            key: holder,
+            start: q -% h.from_start,
+            end: cut_end -% h.from_start,
+            text: piece
+        })?
+    }
+    if not parts { return Ok() }
+    line.clear()
+    if q < at {
+        add(line, "import ")?
+        add(line, b.text(m.to_mod))?
+        add(line, "\n")?
+    } else {
+        import_line(line, b.text(m.to_mod), b.text(m.name))?
+    }
+    b.extra_import(holder, line.as_slice())
+}
+
 /// The qualifier of a use of move `j`'s declaration at its destination, for one written `written` (`util`,
 /// `a.util`): the destination module's last segment, or its whole path for a longer one.
 fn dest_qualifier(b: &Batch, j: u32, written: []u8) []u8 {
     let to = b.text(b.move_at(j).to_mod)
     if mem.index_of(u8, written, b'.').is_none() { last_segment(to) } else { to }
-}
-
-/// A name a moved declaration uses: where, and the def it names.
-const Use = struct {
-    start: u32,
-    end: u32,
-    target: u32,
-}
-
-/// The names the declaration spanning `start..end` of `an`'s document uses (not after a `.`): its references, and
-/// the module's constants and imports it spells where the index has no reference (a constant as a `match`
-/// pattern), which would not resolve at the destination otherwise.
-fn uses_in(an: &Analysis, start: u32, end: u32, out: &mut List(Use)) Abort!void {
-    let ix = &an.ix
-    let text = an.ds.file_text(an.file)
-    for o in ix.occs.as_slice() {
-        if o.start < start or o.end > end or o.is_def { continue }
-        if o.start > 0 and byte(text, o.start as usize -% 1) == b'.' { continue }
-        out.push(Use { start: o.start, end: o.end, target: follow(ix, o.def) })?
-    }
-    var k = start as usize
-    while k < (end as usize) {
-        if not index.is_ident(byte(text, k)) {
-            k +%= 1
-            continue
-        }
-        let ws = k
-        while k < (end as usize) and index.is_ident(byte(text, k)) { k +%= 1 }
-        if (ws > 0 and byte(text, ws -% 1) == b'.') or not unresolved_pattern(ix, u32_of(ws)) {
-            continue
-        }
-        let word = text.slice(ws, k) ?? continue
-        for mm in index.module_scope(ix) {
-            let y = *(ix.def(mm) ?? continue)
-            if ix.name(mm) != word or not (y.kind == index.K_CONST or y.kind == index.K_IMPORT) {
-                continue
-            }
-            out.push(Use { start: u32_of(ws), end: u32_of(k), target: follow(ix, mm) })?
-            break
-        }
-    }
-    Ok()
-}
-
-/// The name at `off` has no reference in `ix`, or the index took it for a local (a `match` arm's constant is
-/// resolved by sema, not by the index: it looks like a new binding).
-fn unresolved_pattern(ix: &index.Index, off: u32) bool {
-    let oi = index.occurrence_at(ix, off)
-    if oi == NONE { return true }
-    let o = *(ix.occs.get(oi as usize) ?? return true)
-    match ix.def(follow(ix, o.def)) { Some(x) => index.is_local_kind(x.kind), None => true }
 }
 
 /// A move already makes the item at `at` of move `j`'s source `pub` (moves from one file share its items).
@@ -1036,44 +1031,7 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                             *x = true
                         }
                     } else {
-                        // Inside a declaration that moves too.  When both go to one module the qualifier goes;
-                        // else a qualified use stays qualified by this one's destination (a bare name could be
-                        // the holder's own: a wrapper of that name would call itself), and the holder imports it.
-                        let h = b.move_at(holder)
-                        let parts = b.text(h.to_real) != b.text(m.to_real)
-                        if q < r.start {
-                            let dot = r.start -% 1
-                            s_.clear()
-                            if parts {
-                                add(
-                                    &mut s_,
-                                    dest_qualifier(
-                                        b,
-                                        j -% 1,
-                                        text.slice(q as usize, dot as usize) ?? "",
-                                    ),
-                                )?
-                            }
-                            let cut_end = if parts { dot } else { r.start }
-                            let piece = b.keep(s_.as_slice())?
-                            b.decl_edits.push(Keyed {
-                                key: holder,
-                                start: q -% h.from_start,
-                                end: cut_end -% h.from_start,
-                                text: piece
-                            })?
-                        }
-                        if parts {
-                            line.clear()
-                            if q < r.start {
-                                add(&mut line, "import ")?
-                                add(&mut line, b.text(m.to_mod))?
-                                add(&mut line, "\n")?
-                            } else {
-                                import_line(&mut line, b.text(m.to_mod), b.text(m.name))?
-                            }
-                            b.extra_import(holder, line.as_slice())?
-                        }
+                        use_in_moved(b, j -% 1, holder, text, q, r.start, &mut s_, &mut line)?
                     }
                 },
             }
@@ -1240,15 +1198,6 @@ fn moved_text(b: &Batch, j: u32, out: &mut List(u8)) Abort!void {
     }
     Ok()
 }
-
-/// A replacement of `start..end` of a text by `text`.
-const Splice = struct {
-    start: u32,
-    end: u32,
-    text: []u8,
-}
-
-fn splice_less(a: &Splice, b: &Splice) bool { a.start < b.start }
 
 /// Opens every planned file in `p` with its edits, and at each destination the import lines its moves need and
 /// their texts at its end.
@@ -1503,16 +1452,6 @@ fn move_decls(
     }
     plan_files(env, a, &mut pl)?
     write_plan(env, a, mem.replace(&mut pl, Planner.init(alloc)), stdout, stderr)
-}
-
-/// Removes the files of `created` (one path per line).
-fn remove_created(env: &Env, created: []u8) void {
-    var k: u32 = 0
-    while (k as usize) < created.len {
-        let e = next_line(created, k)
-        let _ = env.fs().remove_file(created.slice(k as usize, (e as usize) -% 1) ?? "")
-        k = e
-    }
 }
 
 /// Emits `pl`'s plan, applies it (or prints its diff) and reports; the exit status.
