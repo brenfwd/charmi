@@ -15,6 +15,7 @@ import diagnostics.Abort
 import diagnostics.Diagnostics
 import fmt.cli
 import fmt.plugins
+import frontend.ast
 import frontend.ast.Kind
 import lsp.analysis
 import lsp.analysis.Analysis
@@ -94,10 +95,29 @@ const DeclMove = struct {
     name_end: u32,
     from_start: u32,
     from_end: u32,
-    /// The declaration's text, and where its own line starts in it (`pub ` goes there when it was private).
+    /// The declaration's text (its comments and attributes included), and where its own words start in it, past
+    /// the attributes (`pub ` goes there when it was private).
     decl: Piece,
     head: u32,
     add_pub: bool,
+    /// Its visibility words (`pub `, `pub(package) `; empty: private).
+    vis: Piece,
+    /// The source and the destination are in one package: a widened item is `pub(package)`, not `pub`.
+    pkg: bool,
+    /// A generic fn (comptime parameters): made visible, it gets the linear pre-check (D-148).
+    generic: bool,
+    /// Its `///` lines, the signature of a wrapper fn (up to the body; empty: a `const` forwarder serves) and the
+    /// wrapper's arguments: `--keep-forwarders`' forwarder.
+    doc: Piece,
+    fwd_sig: Piece,
+    fwd_args: Piece,
+    /// An item of an `extern` block: the block's opening line (`extern "c" {\n`), its start (the block's key), the
+    /// lines it spans and the number of fns it declares.  `ext_fns` 0: not in one.
+    ext_head: Piece,
+    ext_key: u32,
+    ext_start: u32,
+    ext_end: u32,
+    ext_fns: u32,
     /// Import lines the destination needs (the source's, and `import` of the source's own items it uses).
     imports: Piece,
 }
@@ -142,6 +162,8 @@ const Batch = linear struct {
     make_pub: List(Keyed),
     /// What the moves did beyond moving, one line each.
     notes: List(u8),
+    /// `--keep-forwarders`: each source keeps a forwarder, its users are not rewritten.
+    keep_fwd: bool,
 
     fn init(alloc: mem.Allocator) Batch {
         Batch {
@@ -154,6 +176,7 @@ const Batch = linear struct {
             extra_imports: List(Keyed).init(alloc),
             make_pub: List(Keyed).init(alloc),
             notes: List(u8).init(alloc),
+            keep_fwd: false,
         }
     }
 
@@ -168,6 +191,7 @@ const Batch = linear struct {
             extra_imports,
             make_pub,
             notes,
+            keep_fwd: _,
         } = self
         buf.deinit()
         moves.deinit()
@@ -285,6 +309,17 @@ const EMPTY_MOVE: DeclMove = DeclMove {
     decl: EMPTY_PIECE,
     head: 0,
     add_pub: false,
+    vis: EMPTY_PIECE,
+    pkg: false,
+    generic: false,
+    doc: EMPTY_PIECE,
+    fwd_sig: EMPTY_PIECE,
+    fwd_args: EMPTY_PIECE,
+    ext_head: EMPTY_PIECE,
+    ext_key: NONE,
+    ext_start: 0,
+    ext_end: 0,
+    ext_fns: 0,
     imports: EMPTY_PIECE,
 }
 
@@ -350,6 +385,8 @@ const Planner = linear struct {
     p: Plan,
     b: Batch,
     why: List(u8),
+    /// The destinations this command created (empty), one per line: removed unless the moves are written.
+    created: List(u8),
 
     fn init(alloc: mem.Allocator) Planner {
         Planner {
@@ -359,11 +396,13 @@ const Planner = linear struct {
             p: Plan.init(alloc),
             b: Batch.init(alloc),
             why: List(u8).init(alloc),
+            created: List(u8).init(alloc),
         }
     }
 
     fn deinit(self: Self) void {
-        let Planner { ld, alt, seen, p, b, why } = self
+        let Planner { ld, alt, seen, p, b, why, created } = self
+        created.deinit()
         ld.deinit()
         alt.deinit()
         seen.deinit()
@@ -480,8 +519,8 @@ fn next_line(text: []u8, off: u32) u32 {
 }
 
 /// Where import line `new` goes in `text`: before the first top-level import
-/// that sorts after it, else after the last one, else after the leading
-/// comment lines and `package` line.
+/// that sorts after it, else after the last one, else after the leading `//` comment lines (not a
+/// `///` doc of the first item) and `package` line.
 fn import_slot(text: []u8, new: []u8) u32 {
     var at: u32 = 0
     var past_header = false
@@ -494,10 +533,12 @@ fn import_slot(text: []u8, new: []u8) u32 {
             at = e
             past_header = true
         } else if not past_header and
-            (mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "package ")) {
+            ((mem.starts_with(u8, line, "//") and not mem.starts_with(u8, line, "///")) or
+                mem.starts_with(u8, line, "package ")) {
             at = e
         } else if line.len > 1 and not mem.starts_with(u8, line, "//") {
-            if past_header or at > 0 { break }
+            // The first item: a comment past it is no header.
+            break
         }
         k = e
     }
@@ -614,10 +655,17 @@ fn resolve_move(
     var off: u32 = NONE
     if not decl_place(env, a, pl, decl, &mut file, &mut named, &mut off)? { return Ok(false) }
     defer var to_text = List(u8).init(alloc)
+    if not env.fs().exists(dest) and mem.ends_with(u8, dest, ".charmi") {
+        // A new module: created empty to plan against, removed again unless the move is written.
+        if env.fs().write_file(dest, "") is Ok(_) {
+            add(&mut pl.created, dest)?
+            add(&mut pl.created, "\n")?
+        }
+    }
     if cli.read_file(env, dest, &mut to_text)? != 0 {
-        add(&mut pl.why, "cannot read `")?
+        add(&mut pl.why, "cannot read or create `")?
         add(&mut pl.why, dest)?
-        add(&mut pl.why, "` (the destination is an existing module file)")?
+        add(&mut pl.why, "` (the destination is a module file, its directory an existing one)")?
         return Ok(false)
     }
     if not focus(env, a, pl, file.as_slice())? {
@@ -676,8 +724,10 @@ fn resolve_move(
         add(&mut pl.why, "the destination already declares `")?
         add(&mut pl.why, nm.as_slice())?
         add(&mut pl.why, "`")?
+        rename_hint(&mut pl.why, pl.b.text(m.from_mod), nm.as_slice())?
         return Ok(false)
     }
+    m.pkg = one_package(env, pl.b.text(m.from_real), to_real.as_slice(), alloc)?
     let ix = &pl.ld.an.ix
     let tt = pl.ld.an.ds.file_text(pl.ld.an.file)
     for dm in index.module_scope(ix) {
@@ -703,7 +753,31 @@ fn plan_source(pl: &mut Planner, off: u32, m: &mut DeclMove) Abort!bool {
     let d = follow(ix, o.def)
     let x = *(ix.def(d) ?? return Ok(false))
     let nm = ix.name(d)
-    if x.parent != NONE or
+    let text = an.ds.file_text(x.file)
+    // An item of an `extern` block moves into one at the destination.
+    if x.parent != NONE and
+        x.kind == index.K_EXTERN_FN and
+        ix.def(x.parent) is Some(blk) and
+        blk.kind == index.K_EXTERN_BLOCK {
+        let open = mem.index_of(u8, text.slice(blk.start as usize, blk.end as usize) ?? "", b'{')
+            ?? 0
+        m.ext_head = pl.b.keep(
+            text.slice(
+                line_start(text, blk.start) as usize,
+                next_line(text, blk.start +% u32_of(open)) as usize,
+            )
+                ?? "",
+        )?
+        m.ext_key = blk.start
+        let (bs, be) = decl_lines(text, blk.start, blk.end)
+        m.ext_start = bs
+        m.ext_end = be
+        var fns: u32 = 0
+        for y in ix.defs.as_slice() {
+            if y.parent == x.parent and y.kind == index.K_EXTERN_FN { fns +%= 1 }
+        }
+        m.ext_fns = fns
+    } else if x.parent != NONE or
         index.is_local_kind(x.kind) or
         x.kind == index.K_IMPORT or
         x.kind == index.K_TEST or
@@ -713,7 +787,7 @@ fn plan_source(pl: &mut Planner, off: u32, m: &mut DeclMove) Abort!bool {
         add(&mut pl.why, nm)?
         add(
             &mut pl.why,
-            "` is not a declaration of its module that can move (a member, import, test or extern block)",
+            "` is not a declaration of its module that can move (a member, import or test; an extern block moves fn by fn)",
         )?
         return Ok(false)
     }
@@ -729,26 +803,183 @@ fn plan_source(pl: &mut Planner, off: u32, m: &mut DeclMove) Abort!bool {
     m.name = pl.b.keep(nm)?
     m.name_start = x.name_start
     m.name_end = x.name_end
-    let text = an.ds.file_text(x.file)
-    // The declaration's lines, with the `///` and `@attribute` lines above it.
-    var s = line_start(text, x.start)
-    while s > 0 {
-        let prev = line_start(text, s -% 1)
-        let line = indent_dropped(text.slice(prev as usize, s as usize) ?? "")
-        if not (mem.starts_with(u8, line, "///") or mem.starts_with(u8, line, "@")) { break }
-        s = prev
-    }
-    var e = next_line(text, x.end)
-    // One blank line after it goes too, so no double blank line is left.
-    if s > 0 and byte(text, s as usize -% 1) == b'\n' and byte(text, e as usize) == b'\n' {
-        e +%= 1
-    }
+    let (s, e) = decl_lines(text, x.start, x.end)
     m.from_start = s
     m.from_end = e
     m.decl = pl.b.keep(text.slice(s as usize, e as usize) ?? "")?
-    m.head = x.start -% s
-    m.add_pub = not x.is_pub
+    let head = past_attrs(text, x.start)
+    let vis = vis_at(text, head)
+    m.head = head -% s
+    m.vis = pl.b.keep(vis)?
+    m.add_pub = vis.len == 0
+    defer var doc = List(u8).init(pl.why.alloc)
+    var k = s
+    while k < head {
+        let ke = next_line(text, k)
+        let line = text.slice(k as usize, ke as usize) ?? ""
+        if mem.starts_with(u8, indent_dropped(line), "///") { add(&mut doc, line)? }
+        k = ke
+    }
+    m.doc = pl.b.keep(doc.as_slice())?
+    // A fn with comptime or default parameters is forwarded by a wrapper: a `const` cannot name it.
+    if fn_decl_at(an, x.name_start) is Some(f) {
+        let a = &an.res.ast
+        m.generic = has_param(a, &f, true)
+        if (m.generic or has_param(a, &f, false)) and
+            f.body is Some(body) and
+            a.get(body) is Some(bn) {
+            let sig_start = (head as usize) +% vis.len
+            m.fwd_sig = pl.b.keep(text.slice(sig_start, bn.span.start as usize) ?? "")?
+            defer var args = List(u8).init(pl.why.alloc)
+            for pid in a.list(f.params) {
+                let pn = *(a.get(pid) ?? continue)
+                if pn.kind is Kind.Param(q) {
+                    if args.len() > 0 { add(&mut args, ", ")? }
+                    add(
+                        &mut args,
+                        text.slice(q.name_span.start as usize, q.name_span.end as usize) ?? "",
+                    )?
+                }
+            }
+            m.fwd_args = pl.b.keep(args.as_slice())?
+        }
+    }
     Ok(true)
+}
+
+/// The lines of the declaration spanning `start..end` in `text`: with the comment and `@attribute` lines right
+/// above it (not a comment that opens the file: the module's own), and one blank line after it, so no double
+/// blank line is left.
+fn decl_lines(text: []u8, start: u32, end: u32) (u32, u32) {
+    var s = line_start(text, start)
+    while s > 0 {
+        let prev = line_start(text, s -% 1)
+        let line = indent_dropped(text.slice(prev as usize, s as usize) ?? "")
+        if not (mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "@")) { break }
+        s = prev
+    }
+    if s == 0 {
+        // The file's leading `//` comment is the module's own: it stays.
+        while s < start {
+            let line = text.slice(s as usize, text.len) ?? ""
+            if not mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "///") { break }
+            s = next_line(text, s)
+        }
+    }
+    var e = next_line(text, end)
+    if s > 0 and byte(text, s as usize -% 1) == b'\n' and byte(text, e as usize) == b'\n' {
+        e +%= 1
+    }
+    (s, e)
+}
+
+/// The first offset at or after `start` in `text` past blanks, comment lines and `@attribute`s: where the
+/// declaration's own words start.
+fn past_attrs(text: []u8, start: u32) u32 {
+    var k = start as usize
+    while k < text.len {
+        let c = byte(text, k)
+        if c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' {
+            k +%= 1
+        } else if c == b'/' and byte(text, k +% 1) == b'/' {
+            k = next_line(text, u32_of(k)) as usize
+        } else if c == b'@' {
+            k +%= 1
+            while index.is_ident(byte(text, k)) or byte(text, k) == b'.' { k +%= 1 }
+            if byte(text, k) == b'(' { k = past_parens(text, k) }
+        } else {
+            break
+        }
+    }
+    u32_of(k)
+}
+
+/// The offset past the parenthesized group that opens at `open` in `text` (strings skipped).
+fn past_parens(text: []u8, open: usize) usize {
+    var depth: u32 = 0
+    var k = open
+    while k < text.len {
+        let c = byte(text, k)
+        if c == b'"' {
+            k +%= 1
+            while k < text.len and byte(text, k) != b'"' {
+                if byte(text, k) == b'\\' { k +%= 1 }
+                k +%= 1
+            }
+        } else if c == b'(' {
+            depth +%= 1
+        } else if c == b')' {
+            depth -%= 1
+            if depth == 0 { return k +% 1 }
+        }
+        k +%= 1
+    }
+    k
+}
+
+/// The visibility words at `at` in `text` with the spaces after them (`pub `, `pub(package) `); empty: private.
+fn vis_at(text: []u8, at: u32) []u8 {
+    let rest = text.slice(at as usize, text.len) ?? ""
+    var k: usize = 0
+    if mem.starts_with(u8, rest, "pub(") {
+        k = (mem.index_of(u8, rest, b')') ?? return "") +% 1
+    } else if mem.starts_with(u8, rest, "pub ") {
+        k = 3
+    } else {
+        return ""
+    }
+    while byte(rest, k) == b' ' { k +%= 1 }
+    rest.slice(0, k) ?? ""
+}
+
+/// The visibility a private item gets when another module of its package (`pkg`) or another package needs it.
+fn widened(pkg: bool) []u8 { if pkg { "pub(package) " } else { "pub " } }
+
+/// Module files `x` and `y` are in one package (one manifest's entry module).
+fn one_package(env: &Env, x: []u8, y: []u8, alloc: mem.Allocator) Abort!bool {
+    defer var rx = List(u8).init(alloc)
+    defer var ry = List(u8).init(alloc)
+    let sx = root_of(env, x, &mut rx)?
+    let sy = root_of(env, y, &mut ry)?
+    Ok(
+        sx is driver.TestScope.Package and
+            sy is driver.TestScope.Package and
+            rx.as_slice() == ry.as_slice(),
+    )
+}
+
+/// The fn whose name starts at `name_start` among the top-level items of `an`'s document; None.
+fn fn_decl_at(an: &Analysis, name_start: u32) ?ast.FnDecl {
+    let a = &an.res.ast
+    let mn = *(a.get(an.res.module ?? return None) ?? return None)
+    let Kind.Module(md) = mn.kind else { return None }
+    for item in a.list(md.items) {
+        let n = *(a.get(item) ?? continue)
+        if n.kind is Kind.FnDecl(f) and f.name_span.start == name_start { return Some(f) }
+    }
+    None
+}
+
+/// `f` has a comptime parameter (`comptime_`), else one with a default.
+fn has_param(a: &ast.Ast, f: &ast.FnDecl, comptime_: bool) bool {
+    for pid in a.list(f.params) {
+        let pn = *(a.get(pid) ?? continue)
+        if pn.kind is Kind.Param(q) {
+            if (comptime_ and q.is_comptime) or (not comptime_ and q.default.is_some()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `: rename one first (`charmc rename MODULE.NAME NEW_NAME`)` for a refused move.
+fn rename_hint(why: &mut List(u8), module: []u8, name: []u8) Abort!void {
+    add(why, ": rename one first (`charmc rename ")?
+    add(why, module)?
+    add(why, ".")?
+    add(why, name)?
+    add(why, " NEW_NAME`), then move it")
 }
 
 /// What move `j`'s declaration names from its old module (imports, other items), from its file indexed in
@@ -774,9 +1005,7 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
     defer var to_real = List(u8).init(alloc)
     add(&mut to_real, pl.b.text(m.to_real))?
     if m.add_pub {
-        add(&mut pl.b.notes, "made `")?
-        add(&mut pl.b.notes, nm.as_slice())?
-        add(&mut pl.b.notes, "` pub: other modules use it now\n")?
+        widen_note(&mut pl.b.notes, nm.as_slice(), m.pkg, m.generic, "other modules use it now")?
     }
     defer var imports = List(u8).init(alloc)
     defer var line = List(u8).init(alloc)
@@ -809,7 +1038,8 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
                     add(&mut pl.why, used)?
                     add(&mut pl.why, "` of its module, and the destination declares another `")?
                     add(&mut pl.why, used)?
-                    add(&mut pl.why, "`: rename one first")?
+                    add(&mut pl.why, "`")?
+                    rename_hint(&mut pl.why, from_mod.as_slice(), used)?
                     return Ok(false)
                 }
             }
@@ -828,16 +1058,21 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
                 )?
             } else if own {
                 import_line(&mut line, from_mod.as_slice(), used)?
-                if not y.is_pub and not has_pub_at(&pl.b, j, y.start) {
-                    pl.b.make_pub.push(Keyed {
-                        key: j,
-                        start: y.start,
-                        end: y.start,
-                        text: EMPTY_PIECE
-                    })?
-                    add(&mut pl.b.notes, "made `")?
-                    add(&mut pl.b.notes, used)?
-                    add(&mut pl.b.notes, "` pub: the moved declaration uses it\n")?
+                let yh = past_attrs(text, y.start)
+                if vis_at(text, yh).len == 0 and not has_pub_at(&pl.b, j, yh) {
+                    let vis = pl.b.keep(widened(m.pkg))?
+                    pl.b.make_pub.push(Keyed { key: j, start: yh, end: yh, text: vis })?
+                    let generic = match fn_decl_at(an, y.name_start) {
+                        Some(f) => has_param(&an.res.ast, &f, true),
+                        None => false,
+                    }
+                    widen_note(
+                        &mut pl.b.notes,
+                        used,
+                        m.pkg,
+                        generic,
+                        "the moved declaration uses it",
+                    )?
                 }
             }
             if line.len() > 0 and
@@ -850,6 +1085,27 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
     let piece = pl.b.keep(imports.as_slice())?
     if pl.b.moves.get_mut(j as usize) is Some(mp) { mp.imports = piece }
     Ok(true)
+}
+
+/// `made `NAME` pub(package): WHY` (`pub` across packages) into `notes`, and what a generic fn made visible needs.
+fn widen_note(notes: &mut List(u8), name: []u8, pkg: bool, generic: bool, why: []u8) Abort!void {
+    add(notes, "made `")?
+    add(notes, name)?
+    add(notes, "` ")?
+    add(notes, trimmed(widened(pkg)))?
+    add(notes, ": ")?
+    add(notes, why)?
+    add(notes, "\n")?
+    if generic {
+        add(notes, "  `")?
+        add(notes, name)?
+        add(
+            notes,
+            "` is generic: a visible generic fn gets the linear pre-check (D-148); if it fails, add ",
+        )?
+        add(notes, "`comptime assert_free(T)` to it or move it along\n")?
+    }
+    Ok()
 }
 
 /// A move already makes the item at `at` of move `j`'s source `pub` (moves from one file share its items).
@@ -899,6 +1155,8 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
     }
     defer var needs = List(bool).init(alloc)
     defer var imported = List(bool).init(alloc)
+    // Moves whose qualified uses here name the destination module: `import DEST`.
+    defer var needs_module = List(bool).init(alloc)
     defer var line = List(u8).init(alloc)
     defer var s_ = List(u8).init(alloc)
     var opened = false
@@ -908,6 +1166,7 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
         j +%= 1
         needs.push(false)?
         imported.push(false)?
+        needs_module.push(false)?
         let is_from = b.text(m.from_real) == real.as_slice()
         let is_to = b.text(m.to_real) == real.as_slice()
         if is_from or is_to { opened = true }
@@ -928,7 +1187,7 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                 Some(blk) => {
                     if is_to {
                         b.file_edit(k, line_start(text, blk.start), next_line(text, blk.end), "")?
-                    } else {
+                    } else if not b.keep_fwd {
                         // `import from.mod.name` becomes `import to.mod.name`.
                         let q = qualifier_start(text, r.start)
                         let dot = r.start -% 1
@@ -948,8 +1207,28 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                     let q = qualifier_start(text, r.start)
                     let holder = b.span_at(real.as_slice(), r.start)
                     if holder == NONE {
-                        if q < r.start { b.file_edit(k, q, r.start, "")? }
-                        if not is_to {
+                        // The source's forwarder serves every other file.
+                        if b.keep_fwd and not is_to { continue }
+                        if is_to {
+                            if q < r.start { b.file_edit(k, q, r.start, "")? }
+                        } else if q < r.start {
+                            // A qualified use stays qualified, by the destination module: a bare name could clash.
+                            let dot = r.start -% 1
+                            let one_segment = mem
+                                .index_of(u8, text.slice(q as usize, dot as usize) ?? "", b'.')
+                                .is_none()
+                            s_.clear()
+                            add(
+                                &mut s_,
+                                if one_segment {
+                                    last_segment(b.text(m.to_mod))
+                                } else {
+                                    b.text(m.to_mod)
+                                },
+                            )?
+                            b.file_edit(k, q, dot, s_.as_slice())?
+                            if needs_module.get_mut((j -% 1) as usize) is Some(x) { *x = true }
+                        } else {
                             if needs.get_mut((j -% 1) as usize) is Some(x) { *x = true }
                         }
                     } else {
@@ -979,6 +1258,9 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
     while (j as usize) < b.moves.len() {
         let m = b.move_at(j)
         let need = *(needs.get(j as usize) ?? &false) and not *(imported.get(j as usize) ?? &false)
+        if *(needs_module.get(j as usize) ?? &false) {
+            add_module_import(b, k, j, text, &mut line)?
+        }
         j +%= 1
         if not need { continue }
         import_line(&mut line, b.text(m.to_mod), b.text(m.name))?
@@ -992,14 +1274,32 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
         let m = b.move_at(j)
         j +%= 1
         if b.text(m.from_real) != real.as_slice() { continue }
-        b.file_edit(k, m.from_start, m.from_end, "")?
+        s_.clear()
+        if b.keep_fwd {
+            forwarder(b, j -% 1, &mut s_)?
+            add_module_import(b, k, j -% 1, text, &mut line)?
+        }
+        if m.ext_fns == 0 {
+            b.file_edit(k, m.from_start, m.from_end, s_.as_slice())?
+        } else {
+            // An item of an `extern` block: the block goes when all its fns move; a forwarder goes after it.
+            let (first, all) = extern_block_moves(b, j -% 1)
+            if not all {
+                b.file_edit(k, m.from_start, m.from_end, "")?
+            } else if first {
+                b.file_edit(k, m.ext_start, m.ext_end, "")?
+            }
+            if s_.len() > 0 { b.file_edit(k, m.ext_end, m.ext_end, s_.as_slice())? }
+        }
         var n: usize = 0
         while n < b.make_pub.len() {
             let mp = *(b.make_pub.get(n) ?? break)
             n +%= 1
             // An item that moves too is made `pub` in its moved text.
             if mp.key == j -% 1 and b.span_at(real.as_slice(), mp.start) == NONE {
-                b.file_edit(k, mp.start, mp.start, "pub ")?
+                s_.clear()
+                add(&mut s_, b.text(mp.text))?
+                b.file_edit(k, mp.start, mp.start, s_.as_slice())?
             }
         }
     }
@@ -1011,13 +1311,81 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
     Ok()
 }
 
+/// Of the moves of items of move `j`'s `extern` block: `j` is the first, and they are all its fns.
+fn extern_block_moves(b: &Batch, j: u32) (bool, bool) {
+    let m = b.move_at(j)
+    var first = true
+    var count: u32 = 0
+    var i: u32 = 0
+    for o in b.moves.as_slice() {
+        if o.ext_fns > 0 and o.ext_key == m.ext_key and b.text(o.from_real) == b.text(m.from_real) {
+            if i < j { first = false }
+            count +%= 1
+        }
+        i +%= 1
+    }
+    (first, count == m.ext_fns)
+}
+
+/// `import DEST_MODULE\n` of move `j` into file `k` (its text `text`), unless the file or an edit has it already.
+fn add_module_import(b: &mut Batch, k: u32, j: u32, text: []u8, line: &mut List(u8)) Abort!void {
+    line.clear()
+    add(line, "import ")?
+    add(line, b.text(b.move_at(j).to_mod))?
+    add(line, "\n")?
+    if has_import_line(text, line.as_slice()) { return Ok() }
+    for e in b.file_edits.as_slice() {
+        if e.key == k and b.text(e.text) == line.as_slice() { return Ok() }
+    }
+    let at = import_slot(text, line.as_slice())
+    b.file_edit(k, at, at, line.as_slice())
+}
+
+/// `--keep-forwarders`' forwarder of move `j` into `out`: its docs and visibility, then `const NAME = DEST.NAME`, or
+/// a wrapper fn that calls `DEST.NAME` for a fn a `const` cannot name.
+fn forwarder(b: &Batch, j: u32, out: &mut List(u8)) Abort!void {
+    let m = b.move_at(j)
+    let name = b.text(m.name)
+    let stem = last_segment(b.text(m.to_mod))
+    out.clear()
+    let doc = b.text(m.doc)
+    var k: u32 = 0
+    while (k as usize) < doc.len {
+        let e = next_line(doc, k)
+        add(out, indent_dropped(doc.slice(k as usize, e as usize) ?? ""))?
+        k = e
+    }
+    add(out, b.text(m.vis))?
+    if m.fwd_sig.end > m.fwd_sig.start {
+        add(out, b.text(m.fwd_sig))?
+        add(out, "{ ")?
+        add(out, stem)?
+        add(out, ".")?
+        add(out, name)?
+        add(out, "(")?
+        add(out, b.text(m.fwd_args))?
+        add(out, ") }\n")?
+    } else {
+        add(out, "const ")?
+        add(out, name)?
+        add(out, " = ")?
+        add(out, stem)?
+        add(out, ".")?
+        add(out, name)?
+        add(out, "\n")?
+    }
+    // The blank line the removed lines took (always after an `extern` block, which it follows).
+    if m.ext_fns > 0 or mem.ends_with(u8, b.text(m.decl), "\n\n") { add(out, "\n")? }
+    Ok()
+}
+
 /// Move `j`'s text at its destination into `out`: `pub ` added when it was private, its references to other moves
 /// edited.
 fn moved_text(b: &Batch, j: u32, out: &mut List(u8)) Abort!void {
     let m = b.move_at(j)
     let decl = b.text(m.decl)
     defer var es = List(Splice).init(out.alloc)
-    if m.add_pub { es.push(Splice { start: m.head, end: m.head, text: "pub " })? }
+    if m.add_pub { es.push(Splice { start: m.head, end: m.head, text: widened(m.pkg) })? }
     for e in b.decl_edits.as_slice() {
         if e.key == j { es.push(Splice { start: e.start, end: e.end, text: b.text(e.text) })? }
     }
@@ -1064,6 +1432,7 @@ fn emit(b: &Batch, p: &mut Plan, alloc: mem.Allocator) Abort!void {
     defer var added = List(u8).init(alloc)
     defer var tail = List(u8).init(alloc)
     defer var one = List(u8).init(alloc)
+    defer var grouped = List(bool).init(alloc)
     var k: u32 = 0
     for f in b.files.as_slice() {
         let key = k
@@ -1077,6 +1446,9 @@ fn emit(b: &Batch, p: &mut Plan, alloc: mem.Allocator) Abort!void {
         }
         added.clear()
         tail.clear()
+        // The moves already in an `extern` block here.
+        grouped.clear()
+        for _ in b.moves.as_slice() { grouped.push(false)? }
         var j: u32 = 0
         for m in b.moves.as_slice() {
             let mj = j
@@ -1086,12 +1458,35 @@ fn emit(b: &Batch, p: &mut Plan, alloc: mem.Allocator) Abort!void {
             for e in b.extra_imports.as_slice() {
                 if e.key == mj { add_import_lines(b.text(e.text), text, &mut added, p)? }
             }
+            if *(grouped.get(mj as usize) ?? &false) { continue }
             if tail.len() == 0 and text.len > 0 and byte(text, text.len -% 1) != b'\n' {
                 add(&mut tail, "\n")?
             }
-            add(&mut tail, "\n")?
-            moved_text(b, mj, &mut one)?
-            add(&mut tail, one.as_slice())?
+            // A blank line between items (not at the top of a new module).
+            if text.len > 0 or tail.len() > 0 { add(&mut tail, "\n")? }
+            if m.ext_fns == 0 {
+                moved_text(b, mj, &mut one)?
+                add(&mut tail, one.as_slice())?
+                continue
+            }
+            // The items of `extern` blocks of one ABI that come here: one block.
+            add(&mut tail, b.text(m.ext_head))?
+            var i: u32 = 0
+            for o in b.moves.as_slice() {
+                let oi = i
+                i +%= 1
+                if oi < mj or
+                    o.ext_fns == 0 or
+                    b.text(o.to_real) != real or
+                    b.text(o.ext_head) != b.text(m.ext_head) {
+                    continue
+                }
+                if grouped.get_mut(oi as usize) is Some(g) { *g = true }
+                moved_text(b, oi, &mut one)?
+                while mem.ends_with(u8, one.as_slice(), "\n\n") { one.truncate(one.len() -% 1) }
+                add(&mut tail, one.as_slice())?
+            }
+            add(&mut tail, "}\n")?
         }
         if tail.len() > 0 {
             let end = u32_of(text.len)
@@ -1250,6 +1645,7 @@ fn move_decls(
     let alloc = ds.alloc()
     defer var pl = Planner.init(alloc)
     pl.p.noun = "move"
+    pl.b.keep_fwd = a.keep_forwarders
     var ok = if a.map != NONE {
         resolve_batch(env, a, &mut pl, *(argv.get(a.map as usize) ?? return Ok(2)))?
     } else {
@@ -1277,6 +1673,7 @@ fn move_decls(
         j +%= 1
     }
     if not ok {
+        remove_created(env, pl.created.as_slice())
         add(stderr, "error: ")?
         add(stderr, pl.why.as_slice())?
         add(stderr, "\nnothing was changed\n")?
@@ -1299,6 +1696,16 @@ fn move_decls(
     write_plan(env, a, mem.replace(&mut pl, Planner.init(alloc)), stdout, stderr)
 }
 
+/// Removes the files of `created` (one path per line).
+fn remove_created(env: &Env, created: []u8) void {
+    var k: u32 = 0
+    while (k as usize) < created.len {
+        let e = next_line(created, k)
+        let _ = env.fs().remove_file(created.slice(k as usize, (e as usize) -% 1) ?? "")
+        k = e
+    }
+}
+
 /// Emits `pl`'s plan, applies it (or prints its diff) and reports; the exit status.
 fn write_plan(
     env: &Env,
@@ -1307,8 +1714,9 @@ fn write_plan(
     stdout: &mut List(u8),
     stderr: &mut List(u8),
 ) Abort!u8 {
-    let Planner { ld, alt, seen, p: plan, b: batch, why } = pl
+    let Planner { ld, alt, seen, p: plan, b: batch, why, created } = pl
     let alloc = why.alloc
+    defer var made = created
     ld.deinit()
     alt.deinit()
     seen.deinit()
@@ -1318,6 +1726,7 @@ fn write_plan(
     defer var p = plan
     emit(&b, &mut p, alloc)?
     let st = refactor.apply(env, &mut p, a, None, stdout, stderr)?
+    if st != 0 or a.dry { remove_created(env, made.as_slice()) }
     if st == 0 {
         defer var verb = List(u8).init(alloc)
         if b.moves.len() == 1 {

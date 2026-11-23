@@ -333,11 +333,12 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("made `base` pub", r.stderr)
         util = self.read("src/util.charmi")
         self.assertIn("import shapes.next\n", util)
-        self.assertIn("pub fn base() i32 { 1 }", util)
+        # Within one package a widened item is `pub(package)`.
+        self.assertIn("pub(package) fn base() i32 { 1 }", util)
         self.assertNotIn("Base plus one", util)
         shapes = self.read("src/shapes.charmi")
         self.assertTrue(shapes.startswith("import util.base\n"), shapes)
-        self.assertIn("/// Base plus one.\npub fn next() i32 { base() +% 1 }\n", shapes)
+        self.assertIn("/// Base plus one.\npub(package) fn next() i32 { base() +% 1 }\n", shapes)
 
     def test_move_a_declaration_reuses_an_identical_helper_and_refuses_another(self):
         helper = "fn one() i32 { 1 }\n"
@@ -393,8 +394,9 @@ class RefactorTest(unittest.TestCase):
         self.assertNotIn("Point", util)
         shapes = self.read("src/shapes.charmi")
         self.assertTrue(shapes.startswith("import util.k\n") and shapes.count("import") == 1, shapes)
-        self.assertIn("pub fn k() i32 { 2 }", util)
-        self.assertIn("\npub fn base() i32 { 1 }\n\n/// Base plus one.\npub fn next() i32 { base() +% 1 }\n", shapes)
+        self.assertIn("pub(package) fn k() i32 { 2 }", util)
+        self.assertIn("\npub(package) fn base() i32 { 1 }\n\n/// Base plus one.\npub(package) fn next() i32 { base() +% 1 }\n",
+                      shapes)
         self.assertIn("\npub const Point = struct {", shapes)
         self.assertEqual(self.read("src/main.charmi").count("import shapes.Point\n"), 1)
 
@@ -418,12 +420,106 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("nothing was changed", r.stderr)
         self.assertEqual(self.snapshot(), before)
 
-    def test_moving_a_declaration_that_would_clash_is_undone(self):
-        # `main` calls `util.helper` and declares its own `helper`: importing the moved one clashes.
-        before = self.snapshot()
+    def test_a_qualified_use_stays_qualified(self):
+        # `main` calls `util.helper` and declares its own `helper`: a bare import of the moved one would clash, so
+        # the use is qualified by the destination module.
         r = self.run_charmc("move", "util.helper", "src/shapes.charmi")
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        main = self.read("src/main.charmi")
+        self.assertIn("shapes.helper(p.x) +% helper()", main)
+        self.assertIn("import shapes\n", main)
+        self.assertNotIn("import shapes.helper", main)
+
+    def test_a_move_to_a_missing_module_creates_it(self):
+        before = self.snapshot()
+        r = self.run_charmc("move", "--dry-run", "util.Point", "src/fresh.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.snapshot(), before)
+        r = self.run_charmc("move", "util.Point", "src/fresh.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("src/fresh.charmi"), "pub const Point = struct {\n    pub x: i32,\n    pub y: i32,\n}\n")
+        self.assertIn("import fresh.Point\n", self.read("src/main.charmi"))
+        # A refused move leaves no new file behind.
+        before = self.snapshot()
+        r = self.run_charmc("move", "util.nothing", "src/other.charmi")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_move_keeps_visibility_comments_and_attributes(self):
+        # `pub(package)` is not made `pub pub(package)`; `pub` goes after the attributes and the comment between
+        # them and the fn; the plain `//` lines right above a declaration go with it.
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\n// A plain comment about it.\n// Second line.\npub(package) fn pkg_fn() i32 { 4 }\n\n"
+                    "@doc(\"Root.\")\n// The root.\nfn root(x: f64) f64 { x }\n\n"
+                    "pub fn use_root() f64 { root(4.0) }\n")
+        self.write("moves.tsv", "util.pkg_fn\tsrc/shapes.charmi\nsrc/util.charmi:root\tsrc/shapes.charmi\n")
+        r = self.run_charmc("move", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        util = self.read("src/util.charmi")
+        self.assertNotIn("plain comment", util)
+        self.assertNotIn("The root", util)
+        shapes = self.read("src/shapes.charmi")
+        self.assertNotIn("pub pub", shapes)
+        self.assertIn("\n// A plain comment about it.\n// Second line.\npub(package) fn pkg_fn() i32 { 4 }\n", shapes)
+        self.assertIn("\n@doc(\"Root.\")\n// The root.\npub(package) fn root(x: f64) f64 { x }\n",
+                      shapes)
+
+    def test_a_files_leading_comment_stays(self):
+        self.write("src/shapes.charmi", "// shapes: areas.\npub fn area(n: i32) i32 { n *% n }\n")
+        r = self.run_charmc("move", "shapes.area", "src/util.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("src/shapes.charmi"), "// shapes: areas.\n")
+
+    def test_items_of_an_extern_block_move_into_one(self):
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write('\nextern "c" {\n    fn getpid() i32\n    fn getppid() i32\n}\n\n'
+                    "pub fn pids() i32 { unsafe { getpid() +% getppid() } }\n")
+        r = self.run_charmc("move", "src/util.charmi:getpid", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        util = self.read("src/util.charmi")
+        self.assertIn('extern "c" {\n    fn getppid() i32\n}\n', util)
+        self.assertIn("import shapes.getpid\n", util)
+        self.assertTrue(self.read("src/shapes.charmi").endswith('\nextern "c" {\n    pub(package) fn getpid() i32\n}\n'))
+        # The last fn of a block takes the block along.
+        r = self.run_charmc("move", "src/util.charmi:getppid", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("extern", self.read("src/util.charmi"))
+        self.assertEqual(self.read("src/shapes.charmi").count('extern "c" {'), 2)
+
+    def test_a_shared_generic_helper_is_widened_to_pub_package(self):
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\nfn ident(comptime T: type, x: T) T { x }\n\npub fn four() i32 { ident(i32, 4) }\n")
+        r = self.run_charmc("move", "util.four", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("made `ident` pub(package)", r.stderr)
+        self.assertIn("linear pre-check", r.stderr)
+        self.assertIn("pub(package) fn ident(comptime T: type, x: T) T { x }", self.read("src/util.charmi"))
+
+    def test_keep_forwarders_leaves_the_users_alone(self):
+        with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
+            f.write("\n/// Same.\npub fn same(comptime T: type, x: T) T { x }\n")
+        self.write("src/user.charmi", "import util.same\n\npub fn s() i32 { same(i32, 1) }\n")
+        main_before = self.read("src/main.charmi")
+        self.write("moves.tsv", "util.helper\tsrc/shapes.charmi\nutil.same\tsrc/shapes.charmi\n")
+        r = self.run_charmc("move", "--keep-forwarders", "--batch", "moves.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read("src/main.charmi"), main_before)
+        self.assertEqual(self.read("src/user.charmi"), "import util.same\n\npub fn s() i32 { same(i32, 1) }\n")
+        util = self.read("src/util.charmi")
+        self.assertTrue(util.startswith("import shapes\n"), util)
+        self.assertIn("/// Doubles a number.\npub const helper = shapes.helper\n", util)
+        self.assertIn("/// Same.\npub fn same(comptime T: type, x: T) T { shapes.same(T, x) }\n", util)
+        shapes = self.read("src/shapes.charmi")
+        self.assertIn("pub fn helper(n: i32) i32 { n *% 2 }", shapes)
+        self.assertIn("pub fn same(comptime T: type, x: T) T { x }", shapes)
+
+    def test_a_clash_suggests_the_rename(self):
+        with open(os.path.join(self.tmp, "src/shapes.charmi"), "a", encoding="utf-8") as f:
+            f.write("\npub const Point = 1\n")
+        r = self.run_charmc("move", "util.Point", "src/shapes.charmi")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the destination already declares `Point`: rename one first (`charmc rename util.Point NEW_NAME`)",
+                      r.stderr)
 
     def test_editor_rename_edits_the_package(self):
         c = LspClient()
