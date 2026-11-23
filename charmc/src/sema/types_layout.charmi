@@ -1,0 +1,487 @@
+import diagnostics.Abort
+import sema.types.BOOL
+import sema.types.Elems
+import sema.types.EnumLayout
+import sema.types.NO_LAYOUT
+import sema.types.SOME_VARIANT
+import sema.types.SizeAlign
+import sema.types.StructLayoutInfo
+import sema.types.Ty
+import sema.types.Types
+// types_layout: part of the former types split (see docs/checklists/w23-r-split-2.md).
+import sema.types.WALK_DEPTH
+import sema.types.k
+import sema.types_preds.int_info
+import sema.types_preds.is_c_fn
+import sema.types_preds.is_c_fn_option
+import sema.types_preds.is_unresolved_error_set
+import sema.types_preds.lane_bits
+import sema.types_variants.int_niche
+import sema.types_variants.tag_type_of
+import std.collections.List
+import support.ids.TypeId
+
+@recursive(max_depth = WALK_DEPTH)
+pub fn is_zero_sized(ts: &Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Void => Ok(true),
+        Ty.Never => Ok(true),
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t) ?? return Ok(true)
+            for f in st.fields.as_slice() {
+                if not is_zero_sized(ts, f.ty)? { return Ok(false) }
+            }
+            Ok(true)
+        },
+        Ty.Tuple(e) => {
+            for x in ts.elems(e) {
+                if not is_zero_sized(ts, x)? { return Ok(false) }
+            }
+            Ok(true)
+        },
+        Ty.Array(a) => Ok(a.length == 0 or is_zero_sized(ts, a.elem)?),
+        _ => Ok(false),
+    }
+}
+
+pub fn add_sat(a: i128, b: i128) i128 { a.checked_add(b) ?? SIZE_CAP }
+
+pub fn mul_sat(a: i128, b: i128) i128 { a.checked_mul(b) ?? SIZE_CAP }
+
+pub fn round_up(n: i128, align: i128) i128 {
+    if align <= 1 { return n }
+    let q = add_sat(n, align -% 1).checked_div(align) ?? 0
+    mul_sat(q, align)
+}
+
+pub fn int_align(bits: u32) i128 {
+    if bits <= 8 { return 1 }
+    if bits <= 16 { return 2 }
+    if bits <= 32 { return 4 }
+    if bits <= 64 { return 8 }
+    16
+}
+
+pub fn sa(size: i128, align: i128) SizeAlign { SizeAlign { size: size, align: align } }
+
+/// ABI alignment in bytes, or -1 without a runtime layout yet.
+pub fn align_of(ts: &mut Types, t: TypeId) Abort!i128 { Ok(layout_of(ts, t)?.align) }
+
+/// Size in bytes, or -1 without a runtime layout yet.
+pub fn size_of(ts: &mut Types, t: TypeId) Abort!i128 { Ok(layout_of(ts, t)?.size) }
+
+/// Size and alignment of `t`; structs and enums cache theirs.
+@recursive(max_depth = WALK_DEPTH)
+pub fn layout_of(ts: &mut Types, t: TypeId) Abort!SizeAlign {
+    // the error type (a sentinel outside the table) has no layout (D-342)
+    if ts.kinds.get(t).is_none() { return Ok(NO_LAYOUT) }
+    match k(ts, t) {
+        Ty.Int(_) => {
+            let bits = match int_info(ts, t) {
+                Some((b, _)) => b,
+                None => 8,
+            }
+            let a = int_align(bits)
+            Ok(sa(round_up(((bits +% 7) / 8) as i128, a), a))
+        },
+        Ty.Range(r) => layout_of(ts, r.base),
+        Ty.Bool => Ok(sa(1, 1)),
+        Ty.Float(b) => Ok(sa((b / 8) as i128, (b / 8) as i128)),
+        Ty.Ref(_) => Ok(sa(ts.ptr_bytes, ts.ptr_bytes)),
+        Ty.RawPtr(_) => Ok(sa(ts.ptr_bytes, ts.ptr_bytes)),
+        Ty.Fn(_) => Ok(sa(ts.ptr_bytes, ts.ptr_bytes)),
+        // `{ptr, usize}`: `usize` is 64 bits on every target (D-1941).
+        Ty.Slice(_) => Ok(record_layout(&[sa(ts.ptr_bytes, ts.ptr_bytes), sa(8, 8)])),
+        Ty.Dyn(_) => Ok(sa(2 *% ts.ptr_bytes, ts.ptr_bytes)),
+        Ty.Void => Ok(sa(0, 1)),
+        Ty.Never => Ok(sa(0, 1)),
+        Ty.Vector(v) => {
+            if v.elem == BOOL {
+                let n = ((v.lanes +% 7) / 8) as i128
+                return Ok(sa(n, n))
+            }
+            let n = (v.lanes as i128) *% ((lane_bits(ts, t) / 8) as i128)
+            Ok(sa(n, n))
+        },
+        Ty.LinearDyn(l) => {
+            let a = l.alloc ?? return Ok(NO_LAYOUT)
+            let al = layout_of(ts, a)?
+            let ptr = sa(ts.ptr_bytes, ts.ptr_bytes)
+            Ok(record_layout(&[ptr, al, ptr]))
+        },
+        Ty.Struct(_) => {
+            let info = struct_layout_info(ts, t)?
+            Ok(sa(info.size, info.align))
+        },
+        Ty.Tuple(e) => {
+            var parts = List(SizeAlign).init(ts.alloc)
+            let r = tuple_parts(ts, e, &mut parts)
+            let whole = record_layout(parts.as_slice())
+            parts.deinit()
+            r?
+            Ok(whole)
+        },
+        Ty.Array(a) => {
+            let el = layout_of(ts, a.elem)?
+            if el.size < 0 or el.align < 0 { return Ok(NO_LAYOUT) }
+            Ok(sa(mul_sat(a.length as i128, el.size), el.align))
+        },
+        Ty.Enum(_) => match enum_layout(ts, t)? {
+            Some(lay) => Ok(sa(lay.size, lay.align)),
+            None => Ok(NO_LAYOUT),
+        },
+        _ => Ok(NO_LAYOUT),
+    }
+}
+
+pub fn tuple_parts(ts: &mut Types, e: Elems, parts: &mut List(SizeAlign)) Abort!void {
+    var i: u32 = 0
+    while i < e.len {
+        let x = ts.elem(e, i)
+        let l = layout_of(ts, x)?
+        parts.push(l)?
+        i +%= 1
+    }
+    Ok()
+}
+
+pub fn record_layout(parts: []SizeAlign) SizeAlign {
+    var offset: i128 = 0
+    var best: i128 = 1
+    for p in parts {
+        if p.size < 0 or p.align < 0 { return NO_LAYOUT }
+        offset = add_sat(round_up(offset, p.align), p.size)
+        if p.align > best { best = p.align }
+    }
+    sa(round_up(offset, best), best)
+}
+
+/// The layout of enum `t`, or None if a payload has no layout yet (cached;
+/// None never is: an unresolved error set has none, D-124).
+pub fn enum_layout(ts: &mut Types, t: TypeId) Abort!?EnumLayout {
+    match ts.enum_of(t) {
+        Some(e) => if e.layout_known { return Ok(e.layout_cache) },
+        None => return Ok(None),
+    }
+    if is_unresolved_error_set(ts, t) { return Ok(None) }
+    let lay = compute_enum_layout(ts, t)? ?? return Ok(None)
+    let e = ts.enum_mut(t) ?? return Ok(None)
+    e.layout_cache = Some(lay)
+    e.layout_known = true
+    Ok(Some(lay))
+}
+
+pub fn compute_enum_layout(ts: &mut Types, t: TypeId) Abort!?EnumLayout {
+    let tag = tag_type_of(ts, t)
+    let tag_lay = layout_of(ts, tag)?
+    let (niche, n) = match ts.enum_of(t) {
+        Some(e) => (e.niche, u32.try_from(e.variants.len()) ?? 0),
+        None => return Ok(None),
+    }
+    if int_niche(ts, t).is_some() {
+        // `?Id`: the payload's own bytes (D-1711).
+        let p = ts.enum_payload(t, SOME_VARIANT) ?? return Ok(None)
+        let pl = layout_of(ts, p)?
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: pl.size,
+            align: pl.align
+        }))
+    }
+    if niche {
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: ts.ptr_bytes,
+            align: ts.ptr_bytes
+        }))
+    }
+    var payload_align: i128 = 1
+    var payload_size: i128 = 0
+    var i: u32 = 0
+    while i < n {
+        let p = ts.enum_payload(t, i)
+        i +%= 1
+        let pt = p ?? continue
+        let pl = layout_of(ts, pt)?
+        if pl.align < 0 or pl.size < 0 { return Ok(None) }
+        if pl.align > payload_align { payload_align = pl.align }
+        if pl.size > payload_size { payload_size = pl.size }
+    }
+    if payload_size == 0 {
+        return Ok(Some(EnumLayout {
+            tag: tag,
+            unit_bits: 0,
+            units: 0,
+            payload_offset: 0,
+            size: tag_lay.size,
+            align: tag_lay.align
+        }))
+    }
+    let units = add_sat(payload_size, payload_align -% 1).checked_div(payload_align) ?? 0
+    let offset = round_up(tag_lay.size, payload_align)
+    var align = tag_lay.align
+    if payload_align > align { align = payload_align }
+    let size = round_up(add_sat(offset, mul_sat(units, payload_align)), align)
+    Ok(Some(EnumLayout {
+        tag: tag,
+        unit_bits: mul_sat(payload_align, 8),
+        units: units,
+        payload_offset: offset,
+        size: size,
+        align: align,
+    }))
+}
+
+/// The memory order of struct layout `info` (declaration indices).
+pub fn layout_order(ts: &Types, info: &StructLayoutInfo) []u32 {
+    let a = info.order.start as usize
+    ts.u32s.as_slice().slice(a, a +% (info.order.len as usize)) ?? &[]
+}
+
+/// The offsets of struct layout `info` by declaration index (empty
+/// without a layout).
+pub fn layout_offsets(ts: &Types, info: &StructLayoutInfo) []i128 {
+    let a = info.offsets.start as usize
+    ts.offs.as_slice().slice(a, a +% (info.offsets.len as usize)) ?? &[]
+}
+
+/// The memory order, offsets, size and alignment of struct `st` (cached
+/// once computed): descending alignment, stable (D-010); declaration
+/// order for `@repr(c)`; packed and union layouts (D-331, D-332).
+pub fn struct_layout_info(ts: &mut Types, st: TypeId) Abort!StructLayoutInfo {
+    match ts.struct_of(st) {
+        Some(s) => match s.layout_info {
+            Some(i) => match ts.layouts.get(i as usize) {
+                Some(info) => return Ok(*info),
+                None => {},
+            },
+            None => {},
+        },
+        None => return Err(Abort.Internal),
+    }
+    if ts.frozen { return Err(Abort.Internal) }
+    var fields = List(SizeAlign).init(ts.alloc)
+    let r = compute_struct_layout(ts, st, &mut fields)
+    fields.deinit()
+    r
+}
+
+pub fn compute_struct_layout(
+    ts: &mut Types,
+    st: TypeId,
+    fields: &mut List(SizeAlign),
+) Abort!StructLayoutInfo {
+    let n = ts.field_count(st)
+    var i: u32 = 0
+    while i < n {
+        let f = ts.field_ty(st, i)
+        let l = layout_of(ts, f)?
+        fields.push(l)?
+        i +%= 1
+    }
+    let (is_union, packed, repr_c) = match ts.struct_of(st) {
+        Some(s) => (s.is_union, s.packed, s.repr_c),
+        None => return Err(Abort.Internal),
+    }
+    let fl = fields.as_slice()
+    let order_start = u32.try_from(ts.u32s.len())?
+    let offs_start = u32.try_from(ts.offs.len())?
+    if is_union {
+        var size: i128 = 0
+        var best: i128 = 1
+        var bad = false
+        for f in fl {
+            if f.size < 0 or f.align < 0 { bad = true }
+            if f.size > size { size = f.size }
+            if f.align > best { best = f.align }
+        }
+        push_iota(ts, n)?
+        let order = Elems { start: order_start, len: n }
+        if bad {
+            // Not cached (charmi0 returns it without storing it).
+            return Ok(StructLayoutInfo {
+                order: order,
+                offsets: Elems { start: 0, len: 0 },
+                size: -1,
+                align: -1
+            })
+        }
+        i = 0
+        while i < n {
+            ts.offs.push(0)?
+            i +%= 1
+        }
+        let info = StructLayoutInfo {
+            order: order,
+            offsets: Elems { start: offs_start, len: n },
+            size: round_up(size, best),
+            align: best
+        }
+        return store_layout(ts, st, info)
+    }
+    if packed {
+        var offset: i128 = 0
+        for f in fl {
+            if f.size < 0 or f.align < 0 {
+                ts.offs.truncate(offs_start as usize)
+                push_iota(ts, n)?
+                return Ok(StructLayoutInfo {
+                    order: Elems { start: order_start, len: n },
+                    offsets: Elems { start: 0, len: 0 },
+                    size: -1,
+                    align: -1
+                })
+            }
+            ts.offs.push(offset)?
+            offset = add_sat(offset, f.size)
+        }
+        push_iota(ts, n)?
+        let info = StructLayoutInfo {
+            order: Elems { start: order_start, len: n },
+            offsets: Elems { start: offs_start, len: n },
+            size: offset,
+            align: 1
+        }
+        return store_layout(ts, st, info)
+    }
+    if repr_c {
+        push_iota(ts, n)?
+    } else {
+        // Each distinct alignment, largest first; fields of equal
+        // alignment in declaration order.
+        var done: i128 = SIZE_CAP
+        loop {
+            var next: i128 = -2
+            for f in fl {
+                if f.align < done and f.align > next { next = f.align }
+            }
+            if next == -2 { break }
+            var j: u32 = 0
+            for f in fl {
+                if f.align == next { ts.u32s.push(j)? }
+                j +%= 1
+            }
+            done = next
+        }
+    }
+    let order = Elems { start: order_start, len: n }
+    var parts = List(SizeAlign).init(ts.alloc)
+    let r = ordered_parts(ts, order, fl, &mut parts)
+    let whole = record_layout(parts.as_slice())
+    parts.deinit()
+    r?
+    var info = StructLayoutInfo {
+        order: order,
+        offsets: Elems { start: 0, len: 0 },
+        size: whole.size,
+        align: whole.align
+    }
+    if whole.size >= 0 {
+        i = 0
+        while i < n {
+            ts.offs.push(0)?
+            i +%= 1
+        }
+        var offset: i128 = 0
+        i = 0
+        while i < n {
+            let d = match ts.u32s.get((order_start +% i) as usize) {
+                Some(x) => *x,
+                None => 0,
+            }
+            let f = fl.get(d as usize)?
+            offset = round_up(offset, f.align)
+            if ts.offs.get_mut((offs_start +% d) as usize) is Some(o) {
+                *o = offset
+            }
+            offset = add_sat(offset, f.size)
+            i +%= 1
+        }
+        info.offsets = Elems { start: offs_start, len: n }
+    }
+    store_layout(ts, st, info)
+}
+
+pub fn ordered_parts(
+    ts: &Types,
+    order: Elems,
+    fl: []SizeAlign,
+    parts: &mut List(SizeAlign),
+) Abort!void {
+    for i in 0..order.len {
+        let d = match ts.u32s.get((order.start +% i) as usize) {
+            Some(x) => *x,
+            None => 0,
+        }
+        let f = fl.get(d as usize)?
+        parts.push(*f)?
+    }
+    Ok()
+}
+
+pub fn push_iota(ts: &mut Types, n: u32) Abort!void {
+    for i in 0..n {
+        ts.u32s.push(i)?
+    }
+    Ok()
+}
+
+pub fn store_layout(ts: &mut Types, st: TypeId, info: StructLayoutInfo) Abort!StructLayoutInfo {
+    let idx = u32.try_from(ts.layouts.len())?
+    ts.layouts.push(info)?
+    if ts.struct_mut(st) is Some(s) {
+        s.layout_info = Some(idx)
+    }
+    Ok(info)
+}
+
+/// The byte offset of declaration field `index` (-1 without a layout).
+pub fn field_offset(ts: &mut Types, st: TypeId, index: u32) Abort!i128 {
+    let info = struct_layout_info(ts, st)?
+    match layout_offsets(ts, &info).get(index as usize) {
+        Some(o) => Ok(*o),
+        None => Ok(-1),
+    }
+}
+
+/// A field of a `@repr(c, packed)` struct whose type needs alignment
+/// above 1 (D-331).
+pub fn misaligned_field(ts: &mut Types, st: TypeId, index: u32) Abort!bool {
+    let packed = match ts.struct_of(st) {
+        Some(s) => s.packed,
+        None => false,
+    }
+    if not packed { return Ok(false) }
+    let f = ts.field_ty(st, index)
+    Ok(align_of(ts, f)? > 1)
+}
+
+/// Declaration indices in memory order, appended to `out`.
+pub fn struct_field_order(ts: &mut Types, st: TypeId, out: &mut List(u32)) Abort!void {
+    let info = struct_layout_info(ts, st)?
+    out.extend_from_slice(layout_order(ts, &info))
+}
+
+/// Types `@bit_cast` accepts (D-061, D-339).
+@recursive(max_depth = WALK_DEPTH)
+pub fn is_plain_data(ts: &Types, t: TypeId) Abort!bool {
+    match k(ts, t) {
+        Ty.Int(_) => return Ok(true),
+        Ty.Float(_) => return Ok(true),
+        Ty.RawPtr(_) => return Ok(true),
+        _ => {},
+    }
+    if is_c_fn(ts, t) or is_c_fn_option(ts, t) { return Ok(true) }
+    match k(ts, t) {
+        Ty.Array(a) => is_plain_data(ts, a.elem),
+        _ => Ok(false),
+    }
+}
+
+pub const SIZE_CAP: i128 = 85070591730234615865843651857942052863

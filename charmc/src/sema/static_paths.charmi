@@ -13,13 +13,28 @@ import sema.body.ScopeId
 import sema.consts
 import sema.core
 import sema.macro_util.StaticVal
+import sema.macros_parse.ast_kids
 import sema.reflect
 import sema.soft_types
 import sema.state
 import sema.state.Checker
+import sema.state_env.env_find
+import sema.state_env.hkey_find
+import sema.state_env.scope_chain
+import sema.state_env.scope_local
+import sema.state_report.error_at
+import sema.state_say.say
+import sema.state_say.say_sym
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
 import sema.type_eval
-import sema.type_eval.Entry
 import sema.type_eval.Scope
+import sema.type_eval_lookup.Entry
+import sema.type_eval_lookup.lookup_sym
+import sema.type_eval_lookup.scope_entry
 import sema.types
 import std.mem
 import support.bigint.Int
@@ -78,7 +93,7 @@ pub fn static_rooted(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!bool 
         None => return Ok(false),
     }
     if scope is Some(_) {
-        match type_eval.scope_entry(ck, scope, nm.ident, nm.hygiene)? {
+        match scope_entry(ck, scope, nm.ident, nm.hygiene)? {
             Entry.None => {},
             Entry.Value(_) => return Ok(false),
             _ => {
@@ -87,7 +102,7 @@ pub fn static_rooted(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!bool 
             },
         }
     }
-    let sym = type_eval.lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(false)
+    let sym = lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(false)
     Ok(is_plain_const(ck, sym))
 }
 
@@ -201,10 +216,10 @@ pub fn static_index(
         ck.ds.push("` of length ")?
         ck.ds.push_u64(n)?
         let msg = ck.ds.since(mk)
-        let lab = state.txt(ck, "out of range")?
+        let lab = txt(ck, "out of range")?
         let isp = type_eval.node_span(&ck.ast, x.index)
-        let help = state.txt(ck, "use an index below the length, or check the length first")?
-        state.error_at(ck, "P0001", msg, isp, lab, &[], &[], Some(help))?
+        let help = txt(ck, "use an index below the length, or check the length first")?
+        error_at(ck, "P0001", msg, isp, lab, &[], &[], Some(help))?
         return Ok(Some(StaticVal { value: base.value, ty: core.ERR, failed: true }))
     }
     let k = u64.try_from(i) ?? return Ok(None)
@@ -304,13 +319,13 @@ pub fn const_int_of(ck: &mut Checker, e0: ast.NodeId, scope: ?Scope, owner: ?Typ
         Kind.Index(_) => static_int(ck, e, scope, owner),
         Kind.Name(nm) => {
             if scope is Some(_) {
-                match type_eval.scope_entry(ck, scope, nm.ident, nm.hygiene)? {
+                match scope_entry(ck, scope, nm.ident, nm.hygiene)? {
                     Entry.None => {},
                     // TEMP(8j): an `int` ConstValue entry's value is not in `Entry` yet.
                     _ => return Ok(None),
                 }
             }
-            let sym = type_eval.lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(None)
+            let sym = lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(None)
             match ck.res.sym(sym) {
                 Some(s) => match s.kind {
                     SymKind.Const(_) => {},
@@ -321,7 +336,7 @@ pub fn const_int_of(ck: &mut Checker, e0: ast.NodeId, scope: ?Scope, owner: ?Typ
             let cv = consts.eval_const(ck, sym, n.span)?
             if cv.kind != state.CV_INT { return Ok(None) }
             match cv.value {
-                state.CtVal.V(v) => Ok(value_int(v)),
+                CtVal.V(v) => Ok(value_int(v)),
                 _ => Ok(None),
             }
         },
@@ -369,12 +384,12 @@ import std.collections.List
 
 /// The comptime `ConstValue` (not a run-time local) that `name` resolves
 /// to in `scope`, when it is found before any local of the same name.
-pub fn scope_const(ck: &mut Checker, scope: ?Scope, name: Sym, hygiene: u32) ?state.ConstValue {
-    let hk = state.hkey_find(ck, name, hygiene)
-    var chain = state.scope_chain(ck, scope ?? return None)
+pub fn scope_const(ck: &mut Checker, scope: ?Scope, name: Sym, hygiene: u32) ?ConstValue {
+    let hk = hkey_find(ck, name, hygiene)
+    var chain = scope_chain(ck, scope ?? return None)
     while chain.next(ck) is Some(sc) {
-        if state.scope_local(ck, sc, hk).is_some() { return None }
-        if state.env_find(ck, sc, hygiene as i64, ck.ast.name(name)) is Some(i) {
+        if scope_local(ck, sc, hk).is_some() { return None }
+        if env_find(ck, sc, hygiene as i64, ck.ast.name(name)) is Some(i) {
             if ck.scopes.env_entries.get(i) is Some(e) {
                 if e.runtime or e.cv.kind == state.CV_RUNTIME { return None }
                 return Some(e.cv)
@@ -396,18 +411,18 @@ pub fn static_root(ck: &mut Checker, e: ast.NodeId, scope: ?ScopeId) Abort!?Stat
         },
         None => return Ok(None),
     }
-    var cv: ?state.ConstValue = None
+    var cv: ?ConstValue = None
     if scope is Some(_) {
-        match type_eval.scope_entry(ck, scope, nm.ident, nm.hygiene)? {
-            type_eval.Entry.None => {},
-            type_eval.Entry.Value(_) => return Ok(None),
+        match scope_entry(ck, scope, nm.ident, nm.hygiene)? {
+            Entry.None => {},
+            Entry.Value(_) => return Ok(None),
             _ => {
                 cv = Some(scope_const(ck, scope, nm.ident, nm.hygiene) ?? return Ok(None))
             },
         }
     }
     let c = cv ?? {
-        let sym = type_eval.lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(None)
+        let sym = lookup_sym(ck, nm.ident, None, nm.hygiene)? ?? return Ok(None)
         match ck.res.sym(sym) {
             Some(x) => match x.kind {
                 resolve.SymKind.Const(_) => {},
@@ -422,7 +437,7 @@ pub fn static_root(ck: &mut Checker, e: ast.NodeId, scope: ?ScopeId) Abort!?Stat
         return Ok(None)
     }
     match c.value {
-        state.CtVal.V(v) => Ok(Some(StaticVal { value: v, ty: c.ty, failed: false })),
+        CtVal.V(v) => Ok(Some(StaticVal { value: v, ty: c.ty, failed: false })),
         _ => Ok(None),
     }
 }
@@ -456,17 +471,12 @@ pub fn compound_type_root(
             let cur = stack.pop() ?? break
             if ck.ast.get(cur) is Some(n) {
                 if n.kind is ast.Kind.Name(x) {
-                    if type_eval.scope_entry(
-                        ck,
-                        scope,
-                        x.ident,
-                        x.hygiene,
-                    )? is type_eval.Entry.Value(_) {
+                    if scope_entry(ck, scope, x.ident, x.hygiene)? is Entry.Value(_) {
                         return Ok(None)
                     }
                 }
             }
-            macros.ast_kids(&ck.ast, cur, &mut stack)?
+            ast_kids(&ck.ast, cur, &mut stack)?
         }
     }
     Ok(Some(sema.type_eval.eval_type(ck, sb, owner, scope)?))
@@ -544,15 +554,15 @@ pub fn static_field(
             match ck.ts.field_index(ty, name) {
                 None => {
                     if quiet { return Ok(None) }
-                    state.say(ck, "no field `")?
-                    state.say_sym(ck, f.name)?
-                    state.say(ck, "` on type `")?
-                    state.say_ty(ck, ty)?
-                    state.say(ck, "`")?
-                    let m = state.take(ck)?
-                    let l = state.txt(ck, "unknown field")?
-                    let help = state.txt(ck, "check the field name against the struct's fields")?
-                    state.error_at(ck, "N0003", m, f.name_span, l, &[], &[], Some(help))?
+                    say(ck, "no field `")?
+                    say_sym(ck, f.name)?
+                    say(ck, "` on type `")?
+                    say_ty(ck, ty)?
+                    say(ck, "`")?
+                    let m = take(ck)?
+                    let l = txt(ck, "unknown field")?
+                    let help = txt(ck, "check the field name against the struct's fields")?
+                    error_at(ck, "N0003", m, f.name_span, l, &[], &[], Some(help))?
                     return Ok(Some(StaticVal { value: v, ty: core.ERR, failed: true }))
                 },
                 Some(idx) => {

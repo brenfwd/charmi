@@ -1,0 +1,698 @@
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import sema.aggregates
+import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyPats
+import sema.body.IndexLog
+import sema.body.ReadOnlyBind
+import sema.closures
+import sema.coerce
+import sema.coerce.ExprId
+import sema.hir
+import sema.hir.HExprKind
+import sema.methods.foreign
+import sema.methods.is_static
+import sema.methods.label
+import sema.methods.local_info
+import sema.methods.local_ref
+import sema.methods.report
+import sema.methods.text_is
+import sema.paths
+// methods_recv: part of the former methods split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_kind.is_copyable
+import sema.types_kind.is_linear
+import sema.types_preds.is_option
+import sema.types_preds.is_result
+import sema.types_variants.variant_count
+import sema.types_variants.variant_payload
+import sema.vectors
+import sema.visibility
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// Receiver adjustment for `recv.method(...)` (spec 3.1); `kind` is
+/// "ref", "mut" or "value"; `sp` is the receiver expression.
+pub fn adjust_receiver(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    kind: []u8,
+    sp: Span,
+    method: Text,
+) Abort!ExprId {
+    let rt = coerce.hty(ck, recv)
+    let (r_is_ref, r_mut, r_to) = match ck.ts.kind(rt) {
+        Ty.Ref(r) => (true, r.mut_, r.to),
+        _ => (false, false, types.VOID),
+    }
+    if kind == "ref" {
+        if r_is_ref and not r_mut and r_to == st { return Ok(recv) }
+        if not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(&mut ck.ts, st)? {
+            report_linear_temp_borrow(ck, cur)?
+        }
+        let t = ck.ts.ref_to(st, false)?
+        return coerce.mk_addr_of(&mut ck.hir, t, sp, cur, false)
+    }
+    if kind == "mut" {
+        if r_is_ref and r_mut and r_to == st {
+            if hir.is_place(&ck.hir, &ck.ts, recv) and unique_reason(ck, recv)? is Some(reason) {
+                t0602_borrow(ck, bc, cur, method, sp, reason)?
+            }
+            return Ok(recv)  // lowering reborrows `&mut` places (decisions D-006)
+        }
+        if hir.is_place(&ck.hir, &ck.ts, cur) {
+            if place_mutability(ck, bc, cur)? is Some(reason) {
+                t0602_borrow(ck, bc, cur, method, sp, reason)?
+            }
+        } else if is_linear(&mut ck.ts, st)? {
+            report_linear_temp_borrow(ck, cur)?
+        }
+        let t = ck.ts.ref_to(st, true)?
+        return coerce.mk_addr_of(&mut ck.hir, t, sp, cur, true)
+    }
+    // by value: `self: Self`
+    if hir.is_place(&ck.hir, &ck.ts, cur) and not is_copyable(&mut ck.ts, st)? {
+        if coerce.path_base(&mut ck.hir, cur).is_some() {
+            let is_elem = coerce.is_index(&mut ck.hir, cur)
+            let what: []u8 = if is_elem { "element" } else { "field" }
+            if ck.ts.closure_of(st).is_some() {
+                // A closure type has no name to spell the call with (D-094).
+                say(ck, "move the ")?
+                say(ck, what)?
+                say(ck, " into a local first (`let c = ")?
+                paths.path_str(ck, cur)?
+                say(ck, "`), then call the local (decisions D-013, D-092)")?
+            } else if paths.place_through_mut_ref(ck, cur) {
+                // Behind a `&mut` the field cannot be moved out either: swap a new
+                // value in (D-026, D-1690).  Behind `&` or a raw pointer `mem.replace`
+                // does not apply (T0602, D-150).
+                say(ck, "swap it out first: `let old = mem.replace(")?
+                say_ty(ck, st)?
+                say(ck, ", &mut ")?
+                paths.path_str(ck, cur)?
+                say(ck, ", new)` (std.mem), then call `old.")?
+                say_text(ck, method)?
+                say(ck, "(..)` (decisions D-013, D-026)")?
+            } else {
+                say(ck, "move the ")?
+                say(ck, what)?
+                say(ck, " into a local first, or call `")?
+                say_ty(ck, st)?
+                say(ck, ".")?
+                say_text(ck, method)?
+                say(ck, "(...)` explicitly (decisions D-013)")?
+            }
+            let hp = take(ck)?
+            say(ck, "consuming method `")?
+            say_text(ck, method)?
+            say(ck, "` cannot be called on ")?
+            say(ck, what)?
+            say(ck, " `")?
+            paths.path_str(ck, cur)?
+            say(ck, "`")?
+            let m = take(ck)?
+            say(ck, if is_elem { "receiver is an element" } else { "receiver is a field" })?
+            let l = take(ck)?
+            report(ck, "L0106", m, sp, l, Some(hp))?
+            return Ok(cur)
+        }
+        return coerce.use_value(ck, bc, cur)
+    }
+    Ok(cur)
+}
+
+pub fn t0602_borrow(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cur: ExprId,
+    method: Text,
+    sp: Span,
+    reason: Text,
+) Abort!void {
+    // `xs[0].bump()` borrows `xs` through an implied `as_mut_slice()`:
+    // the error names the method written (D-2632).
+    let element_method = match bc.places.element_method {
+        Some(em) => if text_is(ck, method, "as_mut_slice") { Some(em) } else { None },
+        None => None,
+    }
+    let (shown, at) = element_method ?? (method, sp)
+    if bc.places.element_write and text_is(ck, method, "as_mut_slice") {
+        // `xs[0] = v`: the user wrote an element write, not a borrow.
+        say(ck, "cannot modify an element of `")?
+        paths.path_str(ck, cur)?
+        say(ck, "`")?
+    } else if closure_change(ck, cur) is Some(what) {
+        // `next()` on a `let` closure whose call takes `&mut self` (decision closure-var-capture).
+        say(ck, "cannot call `")?
+        paths.path_str(ck, cur)?
+        say(ck, "`: the call changes the closure's ")?
+        say(ck, what)?
+        say(ck, ", so `")?
+        paths.path_str(ck, cur)?
+        say(ck, "` must be mutable")?
+    } else if text_is(ck, method, "select_arm") {
+        // The call the `select` statement writes for a receive arm (decision select-runtime): name the receive.
+        say(ck, "cannot receive from `")?
+        paths.path_str(ck, cur)?
+        say(ck, "` in a `select`: a receive arm needs it mutable")?
+    } else {
+        say(ck, "cannot borrow `")?
+        paths.path_str(ck, cur)?
+        say(ck, "` as mutable for method `")?
+        say_text(ck, shown)?
+        say(ck, if element_method.is_some() { "` on its element" } else { "`" })?
+    }
+    let m = take(ck)?
+    let hp = mutability_help(ck, bc, cur)?
+    report(ck, "T0602", m, at, reason, Some(hp))
+}
+
+/// What a call of the closure `cur` changes, when its call takes `&mut self`: its `var` captures, or what its `&mut`
+/// captures point to.
+pub fn closure_change(ck: &mut Checker, cur: ExprId) ?[]u8 {
+    let t = coerce.hty(ck, cur)
+    let ci = ck.ts.closure_of(t) ?? return None
+    var writes_through = false
+    for m in ck.ts.closure_modes(ci) {
+        if m == types.CaptureMode.Var { return Some("`var` capture") }
+        if m == types.CaptureMode.Mut { writes_through = true }
+    }
+    if writes_through { Some("`&mut` capture") } else { None }
+}
+
+pub fn report_linear_temp_borrow(ck: &mut Checker, h: ExprId) Abort!void {
+    let t = coerce.hty(ck, h)
+    let sp = coerce.hspan(ck, h)
+    say(ck, "linear temporary of type `")?
+    say_ty(ck, t)?
+    say(ck, "` is discarded after this borrow")?
+    let m = take(ck)?
+    let l = label(ck, "this value is never consumed")?
+    let hp = label(ck, "bind it with `let` first so it can be consumed later (decisions D-026)")?
+    report(ck, "L0004", m, sp, l, Some(hp))
+}
+
+pub fn local_reason(ck: &mut Checker, closure: &mut BodyClosure, l: hir.LocalId) Abort!?Text {
+    let li = local_info(&mut ck.hir, l)
+    if closure.capture_locals.contains(&l) {
+        say(ck, "`")?
+        say_text(ck, li.name)?
+        say(ck, "` is captured by value, and captures are read-only")?
+        return Ok(Some(take(ck)?))
+    }
+    if li.mutable { return Ok(None) }
+    say(ck, "`")?
+    if li.is_param {
+        say_text(ck, li.name)?
+        say(ck, "` is a parameter (parameters are immutable)")?
+    } else if li.topic {
+        say(ck, "_` is the value of a pipeline, which is immutable")?
+    } else {
+        say_text(ck, li.name)?
+        say(ck, "` is not declared with `var`")?
+    }
+    Ok(Some(take(ck)?))
+}
+
+pub fn path_reason(ck: &mut Checker, h: ExprId, tail: []u8) Abort!Text {
+    say(ck, "`")?
+    paths.path_str(ck, h)?
+    say(ck, tail)?
+    take(ck)
+}
+
+/// None if the place may be assigned / mutably borrowed, else the reason.
+@recursive(max_depth = 1024)
+pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!?Text {
+    if local_ref(ck, h) is Some(l) {
+        return local_reason(ck, &mut bc.closure, l)
+    }
+    if closures.capture_field_name(ck, h) is Some(cap) {
+        say(ck, "`")?
+        say_text(ck, cap)?
+        say(ck, "` is captured by value, and captures are read-only")?
+        return Ok(Some(take(ck)?))
+    }
+    if coerce.path_base(&mut ck.hir, h) is Some(base) {
+        let bt = coerce.hty(ck, base)
+        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
+        if ck.ts.kind(bt) is Ty.Slice(s) {
+            if is_field {
+                return Ok(
+                    Some(path_reason(ck, h, "` is part of a slice, whose fields are read-only")?),
+                )
+            }
+            if s.mut_ {
+                // `[]mut T`: writable while the slice itself is reached
+                // with unique access, like a `&mut` (phase 5b).
+                if hir.is_place(&ck.hir, &ck.ts, base) {
+                    return unique_reason(ck, base)
+                }
+                return Ok(None)
+            }
+            say(ck, "`")?
+            paths.path_str(ck, h)?
+            say(ck, "` is an element of a slice `")?
+            say_ty(ck, bt)?
+            say(ck, "`, a shared borrow (decisions D-119)")?
+            return Ok(Some(take(ck)?))
+        }
+        if is_field and readonly_foreign_field(ck, h, bt)? {
+            say(ck, "`")?
+            paths.path_str(ck, h)?
+            say(ck, "` is a field of the linear type `")?
+            say_ty(ck, bt)?
+            say(ck, "`, read-only outside its module")?
+            return Ok(Some(take(ck)?))
+        }
+        if hir.is_place(&ck.hir, &ck.ts, base) { return place_mutability(ck, bc, base) }
+        return Ok(None)
+    }
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+        let bt = coerce.hty(ck, base)
+        if is_static(ck, base) {
+            // Also `v.DIMS` read through a view's table (D-205).
+            return Ok(Some(path_reason(ck, h, "` is a constant (read-only static data)")?))
+        }
+        match ck.ts.kind(bt) {
+            Ty.Ref(r) => {
+                if r.mut_ {
+                    // Writing through a `&mut` needs unique access to the
+                    // place holding it (D-014).
+                    if hir.is_place(&ck.hir, &ck.ts, base) {
+                        return unique_reason(ck, base)
+                    }
+                    return Ok(None)
+                }
+                return Ok(Some(path_reason(ck, h, "` is behind a `&` reference")?))
+            },
+            Ty.RawPtr(p) => {
+                if p.mut_ { return Ok(None) }
+                return Ok(Some(path_reason(ck, h, "` is behind a `*` (const) pointer")?))
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// A linear struct of another module: its fields can be read and borrowed
+/// there, never assigned or mutably borrowed (D-086), except `pub mut`
+/// ones (D-1690).
+pub fn foreign_linear_struct(ck: &mut Checker, t: TypeId) Abort!bool {
+    if ck.ts.struct_of(t).is_none() { return Ok(false) }
+    if not is_linear(&mut ck.ts, t)? { return Ok(false) }
+    foreign(ck, t)
+}
+
+/// A method call's receiver.  One that may be a `List` element reached by an
+/// index with an effect (`xs[xs.len() - 1]`) records its checked indexes,
+/// so that `recheck_element_receiver` checks them only once (D-2632).
+pub fn check_receiver(ck: &mut Checker, bc: &mut BodyChecker, base: NodeId) Abort!ExprId {
+    let n = ast.NodeId { i: base }
+    if vectors.readable_twice(ck, n)? or not vectors.indexed_place_path(ck, n)? {
+        return coerce.check_expr(ck, bc, base, None)
+    }
+    let saved = bc.places.index_log_mode
+    bc.places.index_log_mode = IndexLog.Record
+    let r = coerce.check_expr(ck, bc, base, None)
+    bc.places.index_log_mode = saved
+    r
+}
+
+/// `rows[i].push(x)`, `xs[xs.len() - 1].bump()`: the receiver of a `&mut
+/// self` method on a `List` element is checked again with its index
+/// marked, so the list is borrowed `as_mut_slice()` (D-2632).  Its indexes
+/// are the ones `check_receiver` checked, not checked twice; a T0602 of the
+/// implied borrow names `method`.
+pub fn recheck_element_receiver(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    base: ast.NodeId,
+    method: Text,
+    sp: Span,
+) Abort!ExprId {
+    let saved_mark = aggregates.mark_mut_index(&mut ck.ast, &mut bc.places, base)
+    let saved_mode = bc.places.index_log_mode
+    let saved_method = bc.places.element_method
+    bc.places.index_log_mode = IndexLog.Reuse
+    bc.places.element_method = Some((method, sp))
+    let again = coerce.check_expr(ck, bc, base.i, None)
+    bc.places.element_method = saved_method
+    bc.places.index_log_mode = saved_mode
+    aggregates.unmark_mut_index(&mut bc.places, saved_mark)
+    again
+}
+
+/// `h` is an element of a `List` (D-1731), or a field of one: `rows[i]`,
+/// `rows[i].inner`.
+pub fn list_element(ck: &mut Checker, h: ExprId) bool {
+    var cur = h
+    var steps: u32 = 0
+    while steps < 10000 {
+        steps +%= 1
+        let x = ck.hir.expr(cur) ?? return false
+        match x.kind {
+            HExprKind.Index(ix) => {
+                if ix.list { return true }
+                cur = ix.base
+            },
+            HExprKind.Field(f) => { cur = f.base },
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The struct field index `h` (a field access) names, if it is one.
+pub fn field_index_of(ck: &mut Checker, h: ExprId) ?u32 {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.Field(f) => Some(f.index.truncate(u32)),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// The field access `h` on a value of type `bt` names a field of a linear
+/// struct of another module that is not `pub mut` (D-086, D-1690).
+pub fn readonly_foreign_field(ck: &mut Checker, h: ExprId, bt: TypeId) Abort!bool {
+    if not foreign_linear_struct(ck, bt)? { return Ok(false) }
+    match field_index_of(ck, h) {
+        Some(i) => Ok(not visibility.field_writable(ck, bt, i)),
+        None => Ok(true),
+    }
+}
+
+/// The dereference of a `&T` or `*T` the place `h` is reached through, if
+/// any (D-014): the deref expression.
+pub fn shared_deref_of(ck: &mut Checker, h: ExprId) Abort!?ExprId {
+    var cur = h
+    while true {
+        if coerce.path_base(&mut ck.hir, cur) is Some(base) {
+            if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
+            cur = base
+            continue
+        }
+        match coerce.deref_base(&mut ck.hir, cur) {
+            Some(base) => {
+                let bt = coerce.hty(ck, base)
+                match ck.ts.kind(bt) {
+                    Ty.Ref(r) => {
+                        if r.mut_ {
+                            if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
+                            cur = base
+                            continue
+                        }
+                        return Ok(Some(cur))
+                    },
+                    Ty.RawPtr(p) => {
+                        if not p.mut_ { return Ok(Some(cur)) }
+                        return Ok(None)
+                    },
+                    _ => return Ok(None),
+                }
+            },
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+pub fn deref_base_is_raw(ck: &mut Checker, d: ExprId) bool {
+    match coerce.deref_base(&mut ck.hir, d) {
+        Some(base) => {
+            let bt = coerce.hty(ck, base)
+            match ck.ts.kind(bt) {
+                Ty.RawPtr(_) => true,
+                _ => false,
+            }
+        },
+        None => false,
+    }
+}
+
+/// None if the place `h` (which holds a `&mut`) is not reached through a
+/// shared reference or a const pointer; else the reason.
+pub fn unique_reason(ck: &mut Checker, h: ExprId) Abort!?Text {
+    if paths.slice_elem_on_path(ck, h) {
+        return Ok(
+            Some(
+                path_reason(
+                    ck,
+                    h,
+                    "` is a `&mut` inside a slice, a shared borrow (decisions D-119)",
+                )?,
+            ),
+        )
+    }
+    let d = shared_deref_of(ck, h)? ?? return Ok(None)
+    if deref_base_is_raw(ck, d) {
+        return Ok(Some(path_reason(ck, h, "` is a `&mut` behind a `*` (const) pointer")?))
+    }
+    Ok(Some(path_reason(ck, h, "` is a `&mut` behind a `&` reference")?))
+}
+
+/// The slice `h` is an element of, when it is a shared `[]T`: whatever
+/// declares it, its elements are read-only (D-220).
+pub fn shared_slice_base(ck: &mut Checker, h: ExprId) ?ExprId {
+    if coerce.field_name(&mut ck.hir, h).is_some() { return None }
+    let base = coerce.path_base(&mut ck.hir, h) ?? return None
+    let bt = coerce.hty(ck, base)
+    match ck.ts.kind(bt) {
+        Ty.Slice(s) => if s.mut_ { None } else { Some(base) },
+        _ => None,
+    }
+}
+
+/// T0601 / T0602's help for writing an element of the shared slice `base`:
+/// how to get a `[]mut T` instead (D-220).
+pub fn shared_slice_help(ck: &mut Checker, base: ExprId) Abort!Text {
+    let bt = coerce.hty(ck, base)
+    let is_param = match local_ref(ck, base) {
+        Some(l) => local_info(&mut ck.hir, l).is_param,
+        None => false,
+    }
+    say(ck, "`")?
+    paths.path_str(ck, base)?
+    say(ck, "` is a shared slice `")?
+    say_ty(ck, bt)?
+    say(ck, "`; to write its elements make it a `[]mut ")?
+    let elem = match ck.ts.kind(bt) {
+        Ty.Slice(s) => s.to,
+        _ => types.VOID,
+    }
+    say_ty(ck, elem)?
+    if is_param {
+        say(ck, "` parameter (decisions D-220)")?
+    } else {
+        say(ck, "` by slicing a mutable borrow, `(&mut a)[i..j]` (decisions D-220)")?
+    }
+    take(ck)
+}
+
+/// A secondary label at the declaration of the local shared slice whose
+/// element `h` is (T0601 / T0602): where the language server's fix makes it a
+/// `[]mut T` (D-220).
+pub fn shared_slice_decl_label(ck: &mut Checker, h: ExprId) Abort!?Label {
+    let base = shared_slice_base(ck, h) ?? return Ok(None)
+    let l = local_ref(ck, base) ?? return Ok(None)
+    let lo = *(ck.hir.local(l) ?? return Ok(None))
+    if lo.topic { return Ok(None) }
+    say(ck, "`")?
+    say_text(ck, lo.name)?
+    say(
+        ck,
+        if lo.is_param {
+            "` is a shared slice parameter"
+        } else {
+            "` is declared a shared slice here"
+        },
+    )?
+    Ok(Some(Label { span: lo.span, message: take(ck)? }))
+}
+
+/// The fix for a place `place_mutability` rejected (T0601 / T0602), matching
+/// the reason it gave.
+@recursive(max_depth = 1024)
+pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!Text {
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+        let bt = coerce.hty(ck, base)
+        let mut_ref = match ck.ts.kind(bt) {
+            Ty.Ref(r) => r.mut_,
+            _ => false,
+        }
+        if mut_ref and shared_deref_of(ck, base)? is Some(d) {
+            let dbase = coerce.deref_base(&mut ck.hir, d) ?? d
+            say(ck, "`")?
+            paths.path_str(ck, base)?
+            say(ck, "` can only be read through `")?
+            paths.path_str(ck, dbase)?
+            say(
+                ck,
+                "`: writing through a `&mut` stored behind a shared reference would alias it; pass `&mut` access instead (decisions D-014)",
+            )?
+            return take(ck)
+        }
+    }
+    if shared_slice_base(ck, h) is Some(base) { return shared_slice_help(ck, base) }
+    var cap_name = closures.capture_field_name(ck, h)
+    let lref = local_ref(ck, h)
+    if lref is Some(l) and bc.closure.capture_locals.contains(&l) {
+        cap_name = Some(local_info(&mut ck.hir, l).name)
+    }
+    if cap_name is Some(n) {
+        say(ck, "give the closure its own copy to change, `fn |var ")?
+        say_text(ck, n)?
+        say(
+            ck,
+            "| ..` (call it through a `var`), or change the caller's variable through a mutable borrow, `fn |&mut ",
+        )?
+        say_text(ck, n)?
+        say(ck, "| ..` (decisions D-091)")?
+        return take(ck)
+    }
+    if lref is Some(l) {
+        let li = local_info(&mut ck.hir, l)
+        if li.is_param {
+            say(ck, "parameters cannot be `var`: bind a mutable copy (`var ")?
+            say_text(ck, li.name)?
+            say(ck, " = ")?
+            say_text(ck, li.name)?
+            say(ck, "`), or take the parameter as `&mut ")?
+            say_ty(ck, li.ty)?
+            say(ck, "` to change the caller's value (decisions D-014)")?
+            return take(ck)
+        }
+        if li.topic {
+            return label(
+                ck,
+                "the value of a pipeline is bound like a `let`: bind it with `var v = ...` to change it, or pipe a mutable borrow (`&mut v |> ...`) to change `v` through `_` (decisions D-133)",
+            )
+        }
+        say(ck, "declare `")?
+        say_text(ck, li.name)?
+        say(ck, "` with `var` (decisions D-014)")?
+        return take(ck)
+    }
+    if coerce.path_base(&mut ck.hir, h) is Some(base) {
+        let bt = coerce.hty(ck, base)
+        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
+        let slice_base = match ck.ts.kind(bt) {
+            Ty.Slice(_) => true,
+            _ => false,
+        }
+        if is_field and slice_base {
+            return label(
+                ck,
+                "a slice's `ptr` and `len` cannot be changed; make a new slice instead (decisions D-058)",
+            )
+        }
+        if is_field and readonly_foreign_field(ck, h, bt)? {
+            if field_index_of(ck, h) is Some(i) and visibility.pub_mut_help(ck, bt, i)? is Some(t) {
+                return Ok(t)
+            }
+            say(ck, "only the module that defines `")?
+            say_ty(ck, bt)?
+            say(
+                ck,
+                "` can change its fields; call one of its `&mut self` methods instead (decisions D-086)",
+            )?
+            return take(ck)
+        }
+        if hir.is_place(&ck.hir, &ck.ts, base) { return mutability_help(ck, bc, base) }
+    }
+    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+        let bt = coerce.hty(ck, base)
+        if is_static(ck, base) {
+            let hty = coerce.hty(ck, h)
+            let is_slice = match ck.ts.kind(hty) {
+                Ty.Slice(_) => true,
+                _ => false,
+            }
+            if is_slice {
+                say(ck, "`")?
+                paths.path_str(ck, h)?
+                say(
+                    ck,
+                    "` is a constant slice of read-only static data: copy its elements into a `var` array to change them (decisions D-014, D-140, D-205)",
+                )?
+            } else {
+                say(ck, "a constant cannot be changed: copy it into a variable first (`var c = ")?
+                paths.path_str(ck, h)?
+                say(ck, "`) (decisions D-014, D-140, D-205)")?
+            }
+            return take(ck)
+        }
+        let (is_ptr, star, pointee) = match ck.ts.kind(bt) {
+            Ty.Ref(r) => (true, true, r.to),
+            Ty.RawPtr(p) => (true, false, p.pointee),
+            _ => (false, false, types.VOID),
+        }
+        if read_only_bind_help(ck, &bc.pats, base)? is Some(t) { return Ok(t) }
+        if is_ptr {
+            if hir.is_place(&ck.hir, &ck.ts, base) {
+                say(ck, "`")?
+                paths.path_str(ck, base)?
+                say(ck, "`")?
+            } else {
+                say(ck, "the reference")?
+            }
+            say(ck, " has type `")?
+            say_ty(ck, bt)?
+            say(ck, "`; writing through it needs a `")?
+            say(ck, if star { "&mut " } else { "*mut " })?
+            say_ty(ck, pointee)?
+            say(ck, "` (decisions D-014)")?
+            return take(ck)
+        }
+    }
+    label(ck, "only `var` bindings and places behind `&mut` can be changed (decisions D-014)")
+}
+
+/// The help for a write through `base`, a binding a `match &mut` made `&` because its field is read-only here
+/// (per-field binding modes, D-2740); None for another place.
+pub fn read_only_bind_help(ck: &mut Checker, pats: &BodyPats, base: ExprId) Abort!?Text {
+    let l = local_ref(ck, base) ?? return Ok(None)
+    var found: ?ReadOnlyBind = None
+    for rb in pats.read_only_binds.as_slice() { if rb.local == l { found = Some(rb) } }
+    let rb = found ?? return Ok(None)
+    let pm = visibility.pub_mut_help(ck, rb.owner, rb.field)?
+    say(ck, "`")?
+    say_text(ck, local_info(&mut ck.hir, l).name)?
+    say(ck, "` is bound `&`: it is part of a field of `")?
+    say_ty(ck, rb.owner)?
+    say(ck, "` that only its module can change (decisions D-2740); ")?
+    match pm {
+        Some(t) => say_text(ck, t)?,
+        None => say(ck, "call one of its `&mut self` methods instead (decisions D-086)")?,
+    }
+    Ok(Some(take(ck)?))
+}
+
+/// `U.try_from(x)` / `F.round_from(x)` (spec 5.2; D-072, D-269).
+/// A user enum without payloads (not `Option` / `Result`, not an error set).
+pub fn is_plain_enum(ts: &Types, tp: TypeId) bool {
+    if ts.enum_of(tp).is_none() or ts.error_set_of(tp).is_some() { return false }
+    if is_option(ts, tp) or is_result(ts, tp) { return false }
+    let n = variant_count(ts, tp)
+    for i in 0..n {
+        if variant_payload(ts, tp, i).is_some() { return false }
+    }
+    n > 0
+}

@@ -1,0 +1,159 @@
+import diagnostics.Abort
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import sema.core
+import sema.escape_attrs
+import sema.ffi
+import sema.state
+// type_eval_fn: part of the former type split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.type_eval.Scope
+import sema.type_eval.err_help
+import sema.type_eval.eval_type
+import sema.type_eval.node_span
+import sema.type_eval.txt
+import sema.type_eval.unparen
+import sema.types
+import std.collections.List
+import support.ids.TypeId
+
+/// `fn(A, B) R` (spec 3, D-090); `extern "c" fn(A, B) R` (D-333): a C
+/// function pointer whose parameters and result must be FFI-safe.
+pub fn eval_fn_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
+    let n = *ck.ast.get(e)?
+    let span = n.span
+    let ft = match &n.kind {
+        Kind.FnTypeExpr(x) => *x,
+        _ => return Err(Abort.Internal),
+    }
+    var params = List(TypeId).init(ck.alloc)
+    let r = fn_type_in(ck, ft, span, owner, scope, &mut params)
+    params.deinit()
+    r
+}
+
+pub fn fn_type_in(
+    ck: &mut Checker,
+    ft: ast.FnTypeExpr,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+    params: &mut List(TypeId),
+) Abort!TypeId {
+    // only this type's own result may be `_`, not a nested `fn` type's
+    let hole_ok = ck.v.result_hole_ok
+    ck.v.result_hole_ok = false
+    var bad = false
+    let np = ft.params.len as usize
+    var pi: usize = 0
+    while pi < np {
+        let p = match ck.ast.list(ft.params).get(pi) {
+            Some(x) => *x,
+            None => break,
+        }
+        pi += 1
+        let pt = eval_type(ck, p, owner, scope)?
+        if core.is_err(pt) { bad = true }
+        params.push(pt)?
+    }
+    var ret = types.VOID
+    if ft.ret is Some(r) {
+        ret = if left_out_result(ck, r) {
+            if hole_ok { state.result_hole(ck)? } else { report_left_out_result(ck, r)? }
+        } else {
+            eval_type(ck, r, owner, scope)?
+        }
+        if core.is_err(ret) { bad = true }
+    }
+    if bad { return Ok(core.ERR) }
+    if ft.is_extern_c {
+        var k: usize = 0
+        while k < params.len() and k < np {
+            let pt = *params.get(k)?
+            let pn = match ck.ast.list(ft.params).get(k) {
+                Some(x) => *x,
+                None => break,
+            }
+            let psp = node_span(&ck.ast, pn)
+            if not ffi.check_ffi_type(ck, pt, Some(psp), false)? {
+                bad = true
+            }
+            k += 1
+        }
+        if ft.ret is Some(r) {
+            let rsp = node_span(&ck.ast, r)
+            if not ffi.check_ffi_type(ck, ret, Some(rsp), true)? { bad = true }
+        }
+        if bad { return Ok(core.ERR) }
+        let _ = escape_attrs.fn_type_promise(ck, ft, &params)?
+        return ck.ts.fn_type(&params, ret, ft.variadic, true)
+    }
+    if ft.variadic {
+        let msg = txt(ck, "variadic function types are not supported")?
+        let help = txt(
+            ck,
+            "only C function pointers may be variadic: `extern \"c\" fn(*u8, ...) i32`",
+        )?
+        return err_help(ck, "I0002", msg, Some(span), "not supported", help)
+    }
+    let noescape = escape_attrs.fn_type_promise(ck, ft, &params)?
+    ck.ts.promised_fn_type(&params, ret, false, false, noescape)
+}
+
+/// A `fn` type's result written `_` (not a pipeline topic lent to the type, D-133).
+pub fn left_out_result(ck: &Checker, r: NodeId) bool {
+    match underscore_length(&ck.ast, unparen(&ck.ast, r)) {
+        Some(hyg) => not lent_topic(ck, hyg),
+        None => false,
+    }
+}
+
+/// I0002 at a `fn(..) _` that is not a closure bound: only a closure checked against a bound has a body to take its
+/// result from (lane closure-bound-result, D-3031).
+pub fn report_left_out_result(ck: &mut Checker, r: NodeId) Abort!TypeId {
+    let span = node_span(&ck.ast, r)
+    let msg = txt(ck, "a `fn` type's result may be left out (`_`) only in a closure bound")?
+    let help = txt(
+        ck,
+        "write the result type (`fn(u32) u32`); in `comptime F: fn(&T) _, f: F` the result is the closure's, named `F.result` in the body",
+    )?
+    err_help(ck, "I0002", msg, Some(span), "result type left out", help)
+}
+
+/// The hygiene of an array length written `_` (`[_]T`), else None.  It is the
+/// value of an enclosing pipeline when one has that hygiene (`3 |> [_]u8`,
+/// D-133); otherwise it asks for the length of the binding's array literal
+/// (`const T: [_]u8 = [1, 2]`, D-2650).
+pub fn underscore_length(ar: &Ast, e: NodeId) ?u32 {
+    let n = ar.get(e) ?? return None
+    let Kind.Name(x) = n.kind else { return None }
+    if ar.name(x.ident) != "_" { return None }
+    Some(x.hygiene)
+}
+
+/// Whether the pipeline topics lent to this type expression name `_` of
+/// hygiene `hyg` (a closure's topic too: T0107 reports it).
+pub fn lent_topic(ck: &Checker, hyg: u32) bool {
+    if ck.lent.closure_topic_on { return true }
+    for t in ck.lent.topics.as_slice() {
+        if t.hygiene == hyg { return true }
+    }
+    false
+}
+
+/// T0005: `[_]T` where no array literal gives the length (D-2650).
+pub fn inferred_length_error(
+    ck: &mut Checker,
+    sp: Span,
+    msg: []u8,
+    label: []u8,
+    help: []u8,
+) Abort!void {
+    let m = txt(ck, msg)?
+    let h = txt(ck, help)?
+    let _ = err_help(ck, "T0005", m, Some(sp), label, h)?
+    Ok()
+}

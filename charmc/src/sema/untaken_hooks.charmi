@@ -1,0 +1,1000 @@
+import diagnostics
+import diagnostics.Abort
+// untaken_hooks: part of the former untaken split (see docs/checklists/w23-r-split-2.md).
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Ast
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.body
+import sema.body.BodyChecker
+import sema.body.BodyPats
+import sema.body.BodyScopes
+import sema.body.BodyVars
+import sema.body.CtRegion
+import sema.body.ScopeId
+import sema.closures
+import sema.coerce as rc
+import sema.constrained
+import sema.consts
+import sema.control.ForKind
+import sema.control.ForMode
+import sema.control.HKind
+import sema.control.LocalId
+import sema.core
+import sema.ct.value
+import sema.ct_misc
+import sema.entry
+import sema.expr
+import sema.fnbody
+import sema.helpers
+import sema.hir
+import sema.hir.ExprId as HId
+import sema.hir.Hir
+import sema.macro_callee
+import sema.macro_check
+import sema.macro_util
+import sema.macros
+import sema.paths
+import sema.reflect as rf_mod
+import sema.state
+import sema.state.Checker
+import sema.state_env.EnvEntry
+import sema.state_env.env_define
+import sema.state_env.scope_chain
+import sema.state_report
+import sema.state_say.say_text
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.stmts.HStmtId
+import sema.templates
+import sema.trycoalesce.HPatId
+import sema.trycoalesce.Topic
+import sema.types
+import sema.types.Types
+import sema.types_preds
+import sema.types_preds.primitive
+import sema.types_walk
+import sema.untaken.CtResult
+import sema.untaken.Entry
+import sema.untaken.LocalKind
+import sema.untaken.Narrow
+import sema.untaken.Place
+import sema.untaken.SymKind
+import sema.untaken.SymRef
+import sema.untaken.UntakenResolver
+import sema.untaken.place_eq
+import sema.untaken_nodes.block
+import sema.untaken_nodes.builtin
+import sema.untaken_nodes.closure
+import sema.untaken_nodes.fn_decl
+import sema.untaken_nodes.pattern
+import sema.untaken_nodes.quote_parts
+import sema.untaken_nodes.type_branch
+import sema.visibility
+import std.collections.List
+import std.mem
+import std.mem.Allocator
+import support.ids
+import support.ids.TypeId
+
+pub fn error_count(ds: &mut Diagnostics) u32 { ds.error_count() }
+
+pub fn span_of(ck: &mut Checker, n: ast.NodeId) Span { expr.node_span(ck, n) }
+
+pub fn unparen(ck: &mut Checker, n: ast.NodeId) ast.NodeId {
+    helpers.unparen(&ck.ast, n)
+}
+
+pub fn hkind_of(ck: &mut Checker, h: HId) HKind {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.VectorOp(_) => HKind.VectorOp,
+            hir.HExprKind.IntLit(_) => HKind.IntLit,
+            hir.HExprKind.FloatLit(_) => HKind.FloatLit,
+            hir.HExprKind.BoolLit(_) => HKind.BoolLit,
+            hir.HExprKind.VoidLit => HKind.VoidLit,
+            hir.HExprKind.TypeValue(_) => HKind.TypeValue,
+            hir.HExprKind.ArrayLit(_) => HKind.ArrayLit,
+            hir.HExprKind.ArrayRepeat(_) => HKind.ArrayRepeat,
+            hir.HExprKind.Deref(_) => HKind.Deref,
+            hir.HExprKind.Static(_) => HKind.Static,
+            hir.HExprKind.LocalRef(_) => HKind.LocalRef,
+            hir.HExprKind.Block(_) => HKind.Block,
+            hir.HExprKind.If(_) => HKind.If,
+            hir.HExprKind.Match(_) => HKind.Match,
+            hir.HExprKind.Loop(_) => HKind.Loop,
+            hir.HExprKind.While(_) => HKind.While,
+            hir.HExprKind.For(_) => HKind.For,
+            hir.HExprKind.Return(_) => HKind.Return,
+            hir.HExprKind.Break(_) => HKind.Break,
+            hir.HExprKind.Continue(_) => HKind.Continue,
+            _ => HKind.Other,
+        },
+        None => HKind.Other,
+    }
+}
+
+pub fn is_never(t: TypeId) bool { core.is_never(t) }
+
+pub fn expr_to(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, t: TypeId) Abort!HId {
+    rc.expr_to(ck, bc, e.i, t)
+}
+
+pub fn err_expr(ck: &mut Checker, sp: Span) Abort!HId {
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+pub fn alloc(ds: &mut Diagnostics) Allocator { ds.alloc() }
+
+pub fn node_kind(ck: &mut Checker, n: ast.NodeId) ?ast.Kind {
+    match ck.ast.get(n) {
+        Some(x) => Some(x.kind),
+        None => None,
+    }
+}
+
+pub fn range_at(ar: &mut Ast, r: ast.Range, i: u32) ast.NodeId {
+    *(ar.list(r).get(i as usize) ?? &ast.NodeId { i: 0 })
+}
+
+pub fn block_end_span(ar: &mut Ast, n: ast.NodeId) Span {
+    match ar.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.Block(blk) => blk.end_span,
+            _ => x.span,
+        },
+        None => diagnostics_span(),
+    }
+}
+
+pub fn in_comptime(region: &mut CtRegion) bool { expr.in_comptime(region) }
+
+pub fn check_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    b: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+    test_result: ?TypeId,
+) Abort!HId { closures.check_block(ck, bc, b.i, expected, alt_opt, test_result) }
+
+pub fn sym_is(ck: &mut Checker, x: ast.Sym, s: []u8) bool {
+    ck.ast.name(x) == s
+}
+
+pub fn bool_t() TypeId { types.BOOL }
+
+pub fn entry_decl_span(ck: &mut Checker, e: Entry) ?Span {
+    match e {
+        Entry.Untaken(sp) => Some(sp),
+        Entry.UntakenL(_, sp) => Some(sp),
+        Entry.Local(l) => match ck.hir.local(l) {
+            Some(x) => Some(x.span),
+            None => None,
+        },
+        Entry.Const(c) => match ck.scopes.env_entries.get(c as usize) {
+            Some(x) => Some(x.span),
+            None => None,
+        },
+        Entry.Symbol(s) => sym_name_span(ck, s),
+        _ => None,
+    }
+}
+
+pub fn untaken_use(
+    ck: &mut Checker,
+    sp: Span,
+    target: Entry,
+    def_span: ?Span,
+    branch: Span,
+) Abort!void {
+    for k in ck.untaken.untaken_use_keys.as_slice() { if span_place_eq(k, sp) { return Ok() } }
+    ck.untaken.untaken_use_keys.push(sp)?
+    ck.untaken.untaken_uses.push(state.UntakenUse { span: sp, obj: 0, branch: branch })?
+    ck.untaken.untaken_use_branch.push(state.SpanPair { key: sp, value: branch })
+}
+
+pub fn sym_kind(ck: &mut Checker, s: SymRef) SymKind {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Import(_) => SymKind.Import,
+            resolve.SymKind.Fn(_) => SymKind.Fn,
+            resolve.SymKind.ExternFn(_) => SymKind.ExternFn,
+            resolve.SymKind.Const(_) => SymKind.Const,
+            resolve.SymKind.Error => SymKind.Error,
+            _ => SymKind.Other,
+        },
+        None => SymKind.Other,
+    }
+}
+
+pub fn sym_name_span(ck: &mut Checker, s: SymRef) ?Span {
+    match ck.res.sym(s) {
+        Some(x) => Some(x.name_span),
+        None => None,
+    }
+}
+
+pub fn self_owner(ck: &mut Checker, vars: &mut BodyVars, hyg: u32) ?TypeId {
+    macro_check.self_owner(ck, vars.owner, hyg)
+}
+
+pub fn lookup_name(ck: &mut Checker, name: ast.Sym, sp: ?Span, hyg: u32) Abort!?SymRef {
+    visibility.lookup_sym(ck, name, sp, hyg)
+}
+
+pub fn c_error(
+    ck: &mut Checker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    help: Text,
+) Abort!void {
+    let h: ?Text = if help.len == 0 { None } else { Some(help) }
+    expr.error(ck, code, msg, Some(sp), label, &expr.NO_LABELS, &expr.NO_NOTES, h)
+}
+
+pub fn c_error_note(
+    ck: &mut Checker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    note: Text,
+) Abort!void {
+    let notes = [note]
+    expr.error(ck, code, msg, Some(sp), label, &expr.NO_LABELS, notes[..], None)
+}
+
+pub fn report_once(ck: &mut Checker, code: []u8, msg: Text, sp: Span, label: Text) Abort!void {
+    let _ = state_report.report_once(ck, code, msg, sp, label)?
+    Ok()
+}
+
+pub fn untaken_builtin_name(ar: &mut Ast, name: ast.Sym) bool {
+    let n = ar.names.get(name)
+    if primitive(n).is_some() { return true }
+    for x in resolve.BUILTIN_VARIANT_NAMES { if x == n { return true } }
+    for x in rf_mod.BUILTIN_TYPE_NAMES { if x == n { return true } }
+    for x in macros.META_TYPE_NAMES { if x == n { return true } }
+    n == "Range" or n == "Vector" or n == "assert_free" or n == sema.entry.ENV_TYPE_NAME
+}
+
+pub fn scope_after_failed_macro(ck: &mut Checker, scopes: &mut BodyScopes) bool {
+    var chain = scope_chain(ck, scopes.current)
+    while chain.next(ck) is Some(sc) {
+        for f in ck.scopes.failed_scopes.as_slice() { if f == sc { return true } }
+    }
+    false
+}
+
+pub fn scalar_const(ck: &mut Checker, c: u32) bool {
+    match ck.scopes.env_entries.get(c as usize) {
+        Some(x) => scalar_kind(x.cv.kind),
+        None => false,
+    }
+}
+
+pub fn sym_scalar_const(ck: &mut Checker, s: SymRef) bool {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Const(c) => {
+                if c.value == ids.NONE { return false }
+                scalar_kind(consts.const_value_of(ck, c.value).kind)
+            },
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn import_by_path(ck: &mut Checker, segs: []ast.Sym) ?SymRef {
+    var b = List(u8).init(ck.alloc)
+    for (i, seg) in segs.enumerate() {
+        if i > 0 { let _ = b.push(46) }
+        let _ = b.extend_from_slice(ck.ast.names.get(seg))
+    }
+    let r = resolve.import_by_path(&ck.res, &ck.ds, ck.v.scope, &b)
+    b.deinit()
+    r
+}
+
+pub fn import_target(ck: &mut Checker, s: SymRef) ?ids.ModId {
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Import(i) => i.target,
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub fn module_lookup(ck: &mut Checker, m: ids.ModId, name: ast.Sym) ?SymRef {
+    ck.res.lookup(m, ck.ast.names.get(name))
+}
+
+pub fn module_path_text(ck: &mut Checker, m: ids.ModId) Abort!void {
+    let t = match ck.res.module(m) {
+        Some(x) => x.module_path,
+        None => EMPTY,
+    }
+    say_text(ck, t)
+}
+
+pub fn check_visible(ck: &mut Checker, s: SymRef, via: SymRef, sp: Span) Abort!void {
+    visibility.check_visible(ck, s, via, sp)
+}
+
+pub fn sym_is_fn_decl(ck: &mut Checker, s: SymRef) bool {
+    sym_fn_decl(ck, s).is_some()
+}
+
+pub fn const_is_type(ck: &mut Checker, c: u32) bool {
+    match ck.scopes.env_entries.get(c as usize) {
+        Some(x) => x.cv.kind == state.CV_TYPE,
+        None => false,
+    }
+}
+
+pub fn const_type_value(ck: &mut Checker, c: u32) ?TypeId {
+    match ck.scopes.env_entries.get(c as usize) {
+        Some(x) => match x.cv.value {
+            CtVal.Type(t) => Some(t),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub fn contains_param(ts: &mut Types, t: TypeId) bool {
+    match types_walk.contains_param(ts, t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+pub fn local_is_type(h: &mut Hir, l: LocalId) bool {
+    match h.local(l) {
+        Some(x) => x.ty == types.TYPE,
+        None => false,
+    }
+}
+
+pub fn const_sym_nominal(ck: &mut Checker, s: SymRef) ?TypeId {
+    ck.syms.sym_nominal.get(&s)
+}
+
+pub fn is_constructed(ts: &mut Types, t: TypeId) bool {
+    match ts.struct_of(t) {
+        Some(x) => x.constructed,
+        None => match ts.enum_of(t) {
+            Some(x) => x.constructed,
+            None => false,
+        },
+    }
+}
+
+pub fn assoc_sym(ck: &mut Checker, t: TypeId, name: ast.Sym) ?SymRef {
+    let n = ck.ast.names.get(name)
+    match ck.ts.struct_of(t) {
+        Some(x) => {
+            for a in x.assoc.as_slice() {
+                if ck.ts.text(a.name) == n { return Some(a.sym) }
+            }
+            None
+        },
+        None => match ck.ts.enum_of(t) {
+            Some(x) => {
+                for a in x.assoc.as_slice() {
+                    if ck.ts.text(a.name) == n { return Some(a.sym) }
+                }
+                None
+            },
+            None => None,
+        },
+    }
+}
+
+pub fn fn_param_is_raw_comptime(ck: &mut Checker, s: SymRef, i: u32) bool {
+    let d = sym_fn_decl(ck, s) ?? return false
+    if i >= d.params.len { return false }
+    let pn = *(ck.ast.list(d.params).get(i as usize) ?? return false)
+    match ck.ast.get(pn) {
+        Some(n) => match n.kind {
+            ast.Kind.Param(p) => p.is_comptime and macro_util.is_raw_param_type(&ck.ast, p.ty),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn fn_is_intrinsic(res: &mut Resolve, s: SymRef) bool {
+    match res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic.len != 0,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn intrinsic_returns_code(ck: &mut Checker, s: SymRef) bool {
+    let it = match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic,
+            _ => return false,
+        },
+        None => return false,
+    }
+    macro_callee.code_intrinsic(ck.ds.get_text(it))
+}
+
+pub fn fn_returns_code(ck: &mut Checker, s: SymRef) bool {
+    let d = sym_fn_decl(ck, s) ?? return false
+    macro_util.returns_code(&ck.ast, d.ret)
+}
+
+pub fn is_type_expr_node(ar: &mut Ast, n: ast.NodeId) bool {
+    match ar.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(_) => true,
+            ast.Kind.EnumType(_) => true,
+            ast.Kind.UnionType(_) => true,
+            ast.Kind.PtrType(_) => true,
+            ast.Kind.ArrayType(_) => true,
+            ast.Kind.SliceType(_) => true,
+            ast.Kind.OptionalType(_) => true,
+            ast.Kind.UnitType(u) => not ast.is_unit_value(ar, u),
+            ast.Kind.DistinctType(_) => true,
+            ast.Kind.ErrorUnionType(_) => true,
+            ast.Kind.FnTypeExpr(_) => true,
+            ast.Kind.InterfaceType(_) => true,
+            ast.Kind.DynType(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn satisfies_args(ar: &mut Ast, n: ast.NodeId, out: &mut List(ast.NodeId)) Abort!void {
+    let attrs = match ar.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(st) => st.attrs,
+            ast.Kind.EnumType(et) => et.attrs,
+            _ => return Ok(),
+        },
+        None => return Ok(),
+    }
+    var i: u32 = 0
+    while i < attrs.len {
+        let an = *(ar.list(attrs).get(i as usize) ?? break)
+        i +%= 1
+        let a = match ar.get(an) {
+            Some(x) => match x.kind {
+                ast.Kind.Attribute(a) => a,
+                _ => continue,
+            },
+            None => continue,
+        }
+        if ar.names.get(a.name) != "satisfies" { continue }
+        for x in ar.list(a.args) { out.push(x)? }
+    }
+    Ok()
+}
+
+pub fn type_decls(ar: &mut Ast, n: ast.NodeId) ast.Range {
+    match ar.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.StructType(st) => st.decls,
+            ast.Kind.EnumType(et) => et.decls,
+            ast.Kind.UnionType(ut) => ut.decls,
+            ast.Kind.InterfaceType(it) => it.decls,
+            _ => ast.NONE,
+        },
+        None => ast.NONE,
+    }
+}
+
+pub fn untaken_builtin(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { builtin(ck, bc, r, n) }
+
+pub fn untaken_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { block(ck, bc, r, n) }
+
+pub fn untaken_pattern(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+    k: LocalKind,
+) Abort!void { pattern(ck, bc, r, Some(n), k, None) }
+
+pub fn untaken_closure(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { closure(ck, bc, r, n) }
+
+pub fn untaken_quote(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { quote_parts(ck, bc, r, n) }
+
+pub fn untaken_fn_decl(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { fn_decl(ck, bc, r, n) }
+
+pub fn untaken_type_branch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    r: &mut UntakenResolver,
+    n: ast.NodeId,
+) Abort!void { type_branch(ck, bc, r, n) }
+
+pub fn diag_place(ds: &mut Diagnostics, d: u32) Place {
+    // `diag_place(d)`: the span and, in code a macro made, the token's origin.
+    let none = Place { file: ids.NONE, start: 0, end: 0, ofile: ids.NONE, ostart: 0, oend: 0 }
+    let dg = match ds.get(d) {
+        Some(x) => *x,
+        None => return none,
+    }
+    if not dg.has_span { return none }
+    let sp = dg.span
+    if sp.expansion == ids.NONE {
+        return Place {
+            file: sp.file,
+            start: sp.start,
+            end: sp.end,
+            ofile: ids.NONE,
+            ostart: 0,
+            oend: 0
+        }
+    }
+    match ds.link(sp.expansion) {
+        Some(l) => Place {
+            file: sp.file,
+            start: sp.start,
+            end: sp.end,
+            ofile: l.origin.file,
+            ostart: l.origin.start,
+            oend: l.origin.end,
+        },
+        None => Place {
+            file: sp.file,
+            start: sp.start,
+            end: sp.end,
+            ofile: ids.NONE,
+            ostart: 0,
+            oend: 0
+        },
+    }
+}
+
+pub fn diag_code_place(ds: &mut Diagnostics, d: u32) ([5]u8, Place) {
+    let code = match ds.get(d) {
+        Some(x) => x.code,
+        None => [0, 0, 0, 0, 0],
+    }
+    (code, diag_place(ds, d))
+}
+
+pub fn begin_scratch_sink(ck: &mut Checker) Abort!u32 {
+    ck.untaken.scratch_diags.clear()
+    ck.ds.suspend_limit()
+    Ok(ck.ds.len())
+}
+
+pub fn end_scratch_sink(ck: &mut Checker, saved: u32) Abort!void {
+    var i = saved
+    let n = ck.ds.len()
+    while i < n {
+        let d = ck.ds.item(i)
+        ck.untaken.scratch_diags.push(d)?
+        i += 1
+    }
+    ck.ds.truncate_items(saved)
+    ck.ds.resume_limit()
+}
+
+pub fn scratch_count(ck: &mut Checker) u32 {
+    u32.try_from(ck.untaken.scratch_diags.len()) ?? 0
+}
+
+pub fn scratch_at(ck: &mut Checker, i: u32) u32 {
+    *(ck.untaken.scratch_diags.get(i as usize) ?? return ids.NONE)
+}
+
+pub fn drop_scratch(ck: &mut Checker) void { ck.untaken.scratch_diags.clear() }
+
+pub fn diag_is_error(ds: &mut Diagnostics, d: u32) bool {
+    match ds.get(d) {
+        Some(x) => match x.severity {
+            diagnostics.Severity.Error => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn diag_has_span(ds: &mut Diagnostics, d: u32) bool {
+    match ds.get(d) {
+        Some(x) => x.has_span,
+        None => false,
+    }
+}
+
+pub fn untaken_keys_contains(ck: &mut Checker, k: ([5]u8, Place)) bool {
+    // The keys are the (code, place) of the diagnostics kept so far.
+    var i: usize = 0
+    while i < ck.untaken.untaken_errors.len() {
+        let d = ck.untaken.untaken_errors[i]
+        i += 1
+        let (code, pl) = diag_code_place(&mut ck.ds, d)
+        if mem.eql(&code, &k.0) and place_eq(&pl, &k.1) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn untaken_keys_add(k: ([5]u8, Place)) Abort!void {
+    Ok()  // the keys are read off `untaken_errors` (untaken_keys_contains)
+}
+
+pub fn untaken_errors_push(ck: &mut Checker, d: u32) Abort!void {
+    ck.untaken.untaken_errors.push(d)
+}
+
+pub fn untaken_errors_len(ck: &mut Checker) u32 {
+    u32.try_from(ck.untaken.untaken_errors.len()) ?? 0
+}
+
+pub fn untaken_error_at(ck: &mut Checker, i: u32) u32 {
+    *(ck.untaken.untaken_errors.get(i as usize) ?? return ids.NONE)
+}
+
+pub fn diag_items_len(ds: &mut Diagnostics) u32 { ds.len() }
+
+pub fn diag_item(ds: &mut Diagnostics, i: u32) u32 { ds.item(i) }
+
+pub fn reemit(ds: &mut Diagnostics, d: u32) Abort!void {
+    // `diags.error(d.code, d.message, d.span, label=.., secondary=.., notes=.., help=..)`:
+    // the diagnostic is still in the arena (ids are stable); make it live again.
+    ds.push_item(d)?
+    if ds.limit_suspended == 0 and ds.error_count() >= diagnostics.MAX_ERRORS {
+        return Err(Abort.TooManyErrors)
+    }
+    Ok()
+}
+
+pub fn checked_branches_add(ck: &mut Checker, sp: Span) Abort!void {
+    if checked_branches_contains(ck, sp) { return Ok() }
+    oom(ck.untaken.checked_branches.push(sp))
+}
+
+pub fn checked_branches_contains(ck: &mut Checker, sp: Span) bool {
+    for x in ck.untaken.checked_branches.as_slice() { if span_place_eq(x, sp) { return true } }
+    false
+}
+
+pub fn untaken_uses_len(ck: &mut Checker) u32 {
+    ck.untaken.untaken_uses.len().truncate(u32)
+}
+
+pub fn untaken_use_span(ck: &mut Checker, i: u32) Span {
+    match ck.untaken.untaken_uses.get(i as usize) {
+        Some(u) => u.span,
+        None => diagnostics_span(),
+    }
+}
+
+pub fn untaken_use_branch(ck: &mut Checker, sp: Span) ?Span {
+    for p in ck.untaken.untaken_use_branch.as_slice() {
+        if span_place_eq(p.key, sp) { return Some(p.value) }
+    }
+    None
+}
+
+pub fn narrowings(ck: &mut Checker, bc: &mut BodyChecker, cond: ast.NodeId) Abort!?Narrow {
+    defer var out = List((TypeId, TypeId)).init(ck.alloc)
+    sema.constrained.narrowings(ck, bc, cond, &mut out)?
+    if out.len() == 0 {
+        return Ok(None)
+    }
+    let start = u32.try_from(ck.ifs.narrow_runs.len())?
+    let n = u32.try_from(out.len())?
+    let r = ck.ifs.narrow_runs.extend_from_slice(&out)
+    out.deinit()
+    match r {
+        Ok(_) => Ok(Some(Narrow { start: start, len: n })),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+pub fn is_type_type(t: TypeId) bool {
+    t == types.TYPE
+}
+
+pub fn narrowed_len(pats: &mut BodyPats) u32 {
+    u32.try_from(pats.narrowed.len()) ?? 0
+}
+
+pub fn narrowed_extend(ck: &mut Checker, pats: &mut BodyPats, n: Narrow) Abort!void {
+    for k in 0..n.len {
+        if ck.ifs.narrow_runs.get((n.start +% k) as usize) is Some(p) and
+            pats.narrowed.push(*p) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    Ok()
+}
+
+pub fn narrowed_truncate(pats: &mut BodyPats, n: u32) void {
+    pats.narrowed.truncate(n as usize)
+}
+
+pub fn calls_precheck_instance(ck: &mut Checker, h: HId) bool {
+    match helpers.calls_precheck_instance(&ck.hir, h) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+pub fn finish_comptime(
+    ck: &mut Checker,
+    h: HId,
+    first: u32,
+    errors_before: u32,
+    sp: Span,
+    what: []u8,
+) Abort!CtResult {
+    let label = ck.ds.text(what)?
+    let r = helpers.finish_comptime(ck, h, first, errors_before, sp, label)?
+    let is_true = match r.value {
+        CtVal.V(sema.ct.value.Value.Bool(b)) => b,
+        _ => false,
+    }
+    Ok(CtResult {
+        ok: r.ok,
+        ty: r.ty,
+        value: r.value,
+        is_true: is_true,
+        placeholder: r.placeholder
+    })
+}
+
+pub fn bare_comptime_scalar(ts: &mut Types, t: TypeId) bool {
+    sema.ct_misc.bare_comptime_scalar(ts, t)
+}
+
+pub fn contains_comptime_only(ck: &mut Checker, t: TypeId) bool {
+    match core.contains_comptime_only(&ck.ts, t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+pub fn value_hir(ck: &mut Checker, res: CtResult, sp: Span) Abort!HId {
+    let v = match res.value {
+        CtVal.V(v) => v,
+        CtVal.Type(t) => sema.ct.value.Value.Type(t),
+        CtVal.None => return err_expr(ck, sp),
+    }
+    templates.value_hir(ck, v, res.ty, sp)
+}
+
+pub fn get_prechecking(ck: &mut Checker) u32 { ck.v.prechecking }
+
+pub fn diagnostics_span() Span { diagnostics.span(0, 0, 0) }
+
+pub fn lane_iv(v: i128) hir.IntVal {
+    if v < 0 {
+        hir.IntVal { neg: true, mag: (0 -% v).truncate(u128) }
+    } else {
+        hir.IntVal { neg: false, mag: v.truncate(u128) }
+    }
+}
+
+pub fn is_result(ts: &mut Types, t: TypeId) bool {
+    types_preds.is_result(ts, t)
+}
+
+/// Binds the constant `cv` as `name` in the body's current scope (8q's
+/// env entries of the one scope arena).
+pub fn define_scope_const(
+    ck: &mut Checker,
+    scopes: &mut BodyScopes,
+    name: ast.Sym,
+    hygiene: u32,
+    cv: ConstValue,
+) Abort!void {
+    let t = sym_text(ck, name)?
+    let sp = diagnostics.span(ids.NONE, 0, 0)
+    env_define(ck, EnvEntry {
+        scope: expr.current_scope(scopes)?,
+        name: t,
+        hygiene: hygiene as i64,
+        cv: cv,
+        runtime: false,
+        span: sp
+    })
+}
+
+/// The AST name `s` as a diagnostics text.
+pub fn sym_text(ck: &mut Checker, s: ast.Sym) Abort!Text {
+    var buf = List(u8).init(ck.alloc)
+    let r = match buf.extend_from_slice(ck.ast.name(s)) {
+        Ok(_) => ck.ds.text(&buf),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    buf.deinit()
+    r
+}
+
+pub fn topic_from_ctx(x: body.TopicCtx) Topic {
+    Topic {
+        op_span: x.op_span,
+        lhs_text: x.lhs_text,
+        hygiene: x.hygiene,
+        local: x.local,
+        literal: x.literal,
+        init: x.init,
+        uses: x.uses,
+        lhs_span: x.lhs_span,
+        defer_depth: x.defer_depth
+    }
+}
+
+pub fn fn_sym_of(res: &Resolve, f: SymRef) ?resolve.FnSym {
+    match res.sym(f) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(fs) => Some(fs),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub fn scalar_kind(k: u8) bool {
+    k == state.CV_INT or
+        k == state.CV_FLOAT or
+        k == state.CV_BOOL or
+        k == state.CV_VALUE or
+        k == state.CV_OPAQUE
+}
+
+pub fn sym_fn_decl(ck: &Checker, s: SymRef) ?ast.FnDecl {
+    let x = ck.res.sym(s)?
+    match x.kind {
+        resolve.SymKind.Fn(_) => match ck.ast.get(x.decl)?.kind {
+            ast.Kind.FnDecl(d) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `(span.file.path, span.start, span.end)` keys are equal.
+pub fn span_place_eq(a: Span, b: Span) bool {
+    a.file == b.file and a.start == b.start and a.end == b.end
+}
+
+pub fn none_span(s: Span) bool { s.file == ids.NONE }
+
+pub fn definition_body_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: ids.SymId,
+    ret: TypeId,
+    scope: ?ScopeId,
+    body: ast.NodeId,
+    is_unsafe: bool,
+) Abort!void {
+    let sc = expr.new_scope(ck, bc, scope)?
+    bc.scopes.current = sc
+    bc.ct.all = core.contains_comptime_only(&ck.ts, ret)?
+    if is_unsafe { bc.v.unsafe_depth = 1 }
+    let _ = fnbody.check_body(ck, bc, sym, body)?
+    Ok()
+}
+
+pub fn for_kind_str(k: ForKind) []u8 {
+    match k {
+        ForKind.Range => "range",
+        ForKind.Array => "array",
+        ForKind.View => "view",
+        ForKind.Mut => "mut",
+        ForKind.Tokens => "tokens",
+        ForKind.Iter => "iter",
+        ForKind.Drain => "drain",
+    }
+}
+
+pub fn for_mode_str(m: ForMode) []u8 {
+    match m {
+        ForMode.Value => "value",
+        ForMode.Ref => "ref",
+        ForMode.Mut => "mut",
+    }
+}
+
+pub fn mk_block_run(
+    h: &mut Hir,
+    t: TypeId,
+    sp: Span,
+    sts: []HStmtId,
+    tail: ?HId,
+    end: Span,
+) Abort!HId {
+    let run = h.typed_run(HStmtId, sts)?
+    let b = hir.HBlock {
+        stmts: run,
+        tail: tail,
+        end_span: end,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    h.add_expr(t, sp, hir.HExprKind.Block(b))
+}
+
+pub fn mk_pat_tuple_run(h: &mut Hir, sp: Span, t: TypeId, elems: []HPatId) Abort!HPatId {
+    let run = h.typed_run(hir.PatId, elems)?
+    h.add_pat(sp, t, hir.HPatKind.Tuple(hir.HPatTuple { elems: run, drain_item: false }))
+}
+
+pub fn mk_opaque_in(h: &mut Hir, t: TypeId, sp: Span, moves: []HId) Abort!HId {
+    let none_run = hir.NO_EXPRS
+    let mv = h.expr_run(moves)?
+    h.add_expr(t, sp, hir.HExprKind.Opaque(hir.HOpaque {
+        reads: none_run,
+        moves: mv,
+        forget: None
+    }))
+}
+
+pub fn mk_errdefer_in(
+    ck: &mut Checker,
+    sp: Span,
+    call: HId,
+    kw: Span,
+    every: bool,
+    named: &mut List(hir.ExprId),
+    seen: &mut List(hir.ExprId),
+) Abort!HStmtId {
+    paths.errdefer_named(ck, call, named, seen)?
+    let run = ck.hir.expr_run(&named)?
+    ck.hir.add_stmt(sp, hir.HStmtKind.ErrDefer(hir.HErrDefer {
+        call: call,
+        named: run,
+        kw_span: kw,
+        every_exit: every
+    }))
+}
+
+pub fn i128_bound(v: i128) types.Bound {
+    if v < 0 {
+        types.Bound { neg: true, mag: (0 -% v).truncate(u128) }
+    } else {
+        types.Bound { neg: false, mag: v.truncate(u128) }
+    }
+}

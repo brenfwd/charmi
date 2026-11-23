@@ -41,1195 +41,71 @@ import sema.macro_util
 import sema.spawn_dyn
 import sema.state
 import sema.state.Checker
-import sema.state.CtVal
-import sema.state.say
-import sema.state.say_text
-import sema.state.say_ty
-import sema.state.take
+import sema.state_env.EnvEntry
+import sema.state_env.env_constrain
+import sema.state_env.env_define_param
+import sema.state_env.env_new
+import sema.state_report.enter
+import sema.state_report.error_full
+import sema.state_report.leave
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.say_u64
+import sema.state_say.sym_text
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.state_values.display_text
+import sema.template_infer.BoundSite
+import sema.template_infer.Inferred
+import sema.template_infer.Prechecked
+import sema.template_infer.constraint_bind
+import sema.template_infer.failed_closure
+import sema.template_infer.first_arg_kind
+import sema.template_infer.gives_left_out
+import sema.template_infer.infer_type_args
+import sema.template_infer.is_closure_literal
+import sema.template_infer.left_out_constraint
+import sema.template_infer.left_out_type
+import sema.template_infer.meets_bound
+import sema.template_infer.report_bound
+import sema.template_infer.report_closure_for_bound
+import sema.template_source.Texts
+import sema.template_source.add_texts
+import sema.template_source.is_opaque
+import sema.template_source.node_span
+import sema.template_source.param_at
+import sema.template_source.plural
+import sema.template_source.put
+import sema.template_source.release_texts
+import sema.template_source.sig_part
+import sema.template_source.signature_why
+import sema.template_source.value_of
 import sema.templates
 import sema.templates.Binding
 import sema.type_eval
+import sema.type_eval_lookup.comptime_param_type
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_names.write_type
+import sema.types_preds.is_code_type
+import sema.types_walk.contains_param
+import sema.types_walk.type_parts
 import sema.untaken
+import sema.untaken_nodes.runtime_value_hir
 import sema.variants
-import sema.variants.Args
+import sema.variants_util.Args
+import sema.variants_util.arg
 import std.collections.List
 import std.mem
 import support.ids
 import support.ids.SymId
 import support.ids.TypeId
 
-/// A run-time argument checked early (a closure literal for a left-out
-/// `comptime F: type`, D-351).
-const Prechecked = struct {
-    node: ast.NodeId,
-    h: ExprId,
-}
-
-/// `t` is a closure whose signature failed (T0003, a bad parameter type): no instance is made from it, so the error
-/// does not cascade into the callee's body.
-pub fn failed_closure(ck: &Checker, t: TypeId) bool {
-    match ck.ts.closure_of(t) {
-        Some(info) => info.has_error,
-        None => false,
-    }
-}
-
-/// The type a left-out `comptime T: type` (`params[i]`) takes from its source arguments (D-1833), and the span of the
-/// argument that gave it; each source argument is checked here, once, into `prechecked`.  The first argument with a
-/// type of its own decides (an integer or float literal, or `null`, has none); a later one giving another type, an
-/// argument whose type has not the parameter's shape (`&T` given an `i32`), or only literals, is T0004 and `ERR`.
-/// A left-out comptime type parameter's binding: its index, its type (`ERR` after a T0004) and the argument that gave it.
-const Inferred = struct {
-    param: usize,
-    ty: TypeId,
-    at: Span,
-    /// A closure literal passed for a bound `comptime F: fn(..) R` (D-2690): checked when `F` is bound, against the
-    /// bound evaluated with the earlier parameters known, so `ty` is not known yet.
-    closure: ?ast.NodeId,
-}
-
-/// `params[j]` is a source of a left-out type parameter of the call.
-fn gives_left_out(ck: &Checker, params: []ast.NodeId, j: usize, inferred: []Inferred) Abort!bool {
-    defer var srcs = List(ct_for.Source).init(ck.alloc)
-    for inf in inferred {
-        ct_for.sources_of(ck, params, inf.param, &mut srcs)?
-        for src in srcs.as_slice() {
-            if src.param == j { return Ok(true) }
-        }
-    }
-    Ok(false)
-}
-
-/// The call's first argument after the `n_pre` receiver ones (whichever parameter it was mapped to).
-fn first_given(argmap: []?ast.NodeId, n_pre: usize) ?ast.NodeId {
-    for i in n_pre..argmap.len {
-        if *(argmap.get(i) ?? break) is Some(a) { return Some(a) }
-    }
-    None
-}
-
-fn inferred_at(xs: []Inferred, i: usize) ?Inferred {
-    for x in xs {
-        if x.param == i { return Some(x) }
-    }
-    None
-}
-
-/// Where a call's comptime parameter types are evaluated: the callee's module, owner and parameter scope (the earlier
-/// parameters bound), and the parameter's name.
-const BoundSite = struct {
-    module: ?ids.ModId,
-    owner: ?TypeId,
-    scope: ids.ScopeId,
-    pname: ast.Sym,
-    /// An earlier parameter of the call failed (no binding): the bound may name it.
-    earlier_failed: bool,
-}
-
-/// The type a left-out comptime parameter `params[i]` is bound to and the argument that gave it (`ERR` after an
-/// error).  For a closure bound `comptime F: fn(P1, .., Pn) R` (D-2690) the bound is evaluated here, with the earlier
-/// parameters known (`T` of `fn(&T, &T) bool`); a closure literal argument is checked against it, so its left-out
-/// parameter and result types are the bound's; any other argument's type must match the bound (T0001).
-fn left_out_type(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    site: BoundSite,
-    params: []ast.NodeId,
-    i: usize,
-    inferred: []Inferred,
-    prechecked: &mut List(Prechecked),
-) Abort!(TypeId, Span) {
-    // `infer_type_args` made an entry for every left-out parameter of a call that reaches here
-    let inf = inferred_at(inferred, i)?
-    let bnode = ct_for.closure_bound(ck, params, i) ?? return Ok((inf.ty, inf.at))
-    // After an earlier parameter's error (an uninferred `T`) the bound cannot be evaluated: nothing more is reported,
-    // and the closure is not checked (it would be T0003 for want of the bound).
-    var bty = core.ERR
-    if not site.earlier_failed {
-        let prev = state.enter(ck, site.module)
-        let r = closure_bound_type_in(ck, bnode, site.owner, Some(site.scope))
-        state.leave(ck, prev)
-        bty = r?.0
-    }
-    if core.is_err(bty) {
-        if inf.closure is Some(a) {
-            prechecked.push(Prechecked { node: a, h: expr.err_expr(&mut ck.hir, inf.at)? })?
-        }
-        return Ok((core.ERR, inf.at))
-    }
-    let t = match inf.closure {
-        Some(a) => {
-            bc.closure.bound = Some(state.sym_text(ck, site.pname)?)
-            let hr = expr.check_expr(ck, bc, a, Some(bty))
-            bc.closure.bound = None
-            let h = hr?
-            prechecked.push(Prechecked { node: a, h: h })?
-            hty(ck, h)
-        },
-        None => inf.ty,
-    }
-    if core.is_err(t) or failed_closure(ck, t) { return Ok((core.ERR, inf.at)) }
-    if not meets_bound(ck, t, bty) {
-        report_bound(ck, site.pname, t, bty, inf.at)?
-        return Ok((core.ERR, inf.at))
-    }
-    Ok((t, inf.at))
-}
-
-/// The interface a left-out `comptime S: Iface` must satisfy (None for `comptime T: type` and a closure bound).
-fn left_out_constraint(ck: &mut Checker, site: BoundSite, ty: ast.NodeId) Abort!?TypeId {
-    if site.earlier_failed { return Ok(None) }
-    let prev = state.enter(ck, site.module)
-    let r = comptime_param_type_in(ck, ty, site.owner, Some(site.scope))
-    state.leave(ck, prev)
-    Ok(r?.1)
-}
-
-/// Checks that the type `t` bound to the comptime parameter `pname` satisfies its constraint `c` (T0301 at `at`, phase 4g,
-/// spec 3.5, D-195).  None when it does not; else the constraint the binding carries: `c`, so the instance sees the
-/// interface's members (D-196), except for a generic parameter type, which has them already.
-fn constraint_bind(
-    ck: &mut Checker,
-    pats: &mut BodyPats,
-    t: TypeId,
-    c: TypeId,
-    pname: []u8,
-    at: Span,
-    inferred: bool,
-) Abort!??TypeId {
-    errdefer var wb = List(u8).init(ck.alloc)
-    if inferred {
-        // the label is "<wb> must satisfy `Iface`"
-        put(&mut wb, "`")?
-        put(&mut wb, pname)?
-        put(&mut wb, "` is inferred from this argument, `")?
-        types.write_type(&ck.ts, t, &mut wb)?
-        put(&mut wb, "`, and")?
-    } else {
-        put(&mut wb, "the argument of `")?
-        put(&mut wb, pname)?
-        put(&mut wb, "`")?
-    }
-    let proved = constrained.narrow_proves(ck, pats, t, c)?
-    let sat = proved or interfaces.require_satisfies(ck, t, c, at, &wb)?
-    wb.deinit()
-    if not sat { return Ok(None) }
-    Ok(
-        Some(
-            match ck.ts.kind(t) {
-                Ty.Param(_) => None,
-                _ => Some(c),
-            },
-        ),
-    )
-}
-
-/// `t` (a closure's or a function's type) is callable as the bound `fn(P1, .., Pn) R`: the same parameter types and
-/// result (D-2690); any result when the bound's is `_` (D-3031).
-pub fn meets_bound(ck: &Checker, t: TypeId, bound: TypeId) bool {
-    if t == bound { return true }
-    let want = match ck.ts.kind(bound) {
-        Ty.Fn(f) => f,
-        _ => return false,
-    }
-    let (ps, ret) = signature_of(&ck.ts, t) ?? return false
-    if ps.len != want.params.len { return false }
-    if ret != want.ret and not state.is_result_hole(ck, want.ret) { return false }  // `fn(..) _`: any result (D-3031)
-    for k in 0..ps.len {
-        if ck.ts.elem(ps, k) != ck.ts.elem(want.params, k) { return false }
-    }
-    true
-}
-
-/// A closure's or a (non-variadic, Charmi-ABI) function's parameter types and result: an `extern "c" fn` needs `unsafe`
-/// to call, so it never meets a bound.
-fn signature_of(ts: &Types, t: TypeId) ?(types.Elems, TypeId) {
-    if ts.closure_of(t) is Some(info) { return Some((info.params, info.ret)) }
-    match ts.kind(t) {
-        Ty.Fn(f) => if f.variadic or f.c_abi { None } else { Some((f.params, f.ret)) },
-        _ => None,
-    }
-}
-
-/// A closure's signature written as the `fn` type it would be (`fn(&u64, &u64) bool`); any other type as itself.
-pub fn shown_signature(ck: &mut Checker, t: TypeId) Abort!TypeId {
-    let (ps, ret) = signature_of(&ck.ts, t) ?? return Ok(t)
-    defer var pl = List(TypeId).init(ck.alloc)
-    for k in 0..ps.len {
-        pl.push(ck.ts.elem(ps, k))?
-    }
-    ck.ts.fn_type(&pl, ret, false, false)
-}
-
-/// T0001 at an argument whose type does not match its parameter's closure bound: "`fn(&u64, &u64) bool` does not match
-/// the bound of `F`, `fn(&u32, &u32) bool`", the closure's signature written as a `fn` type.
-fn report_bound(ck: &mut Checker, pname: ast.Sym, t: TypeId, bound: TypeId, at: Span) Abort!void {
-    let shown = shown_signature(ck, t)?
-    let name = state.sym_text(ck, pname)?
-    let is_closure = ck.ts.closure_of(t).is_some()
-    say(ck, if is_closure { "this closure's signature `" } else { "the type `" })?
-    say_ty(ck, shown)?
-    say(ck, "` does not match the bound of `")?
-    say_text(ck, name)?
-    say(ck, "`")?
-    let msg = take(ck)?
-    say(ck, "expected `")?
-    say_ty(ck, bound)?
-    say(ck, "`")?
-    let label = take(ck)?
-    say(ck, "`")?
-    say_text(ck, name)?
-    say(ck, ": ")?
-    say_ty(ck, bound)?
-    say(ck, "` takes a closure or function with exactly these parameter and result types")?
-    if is_closure {
-        say(
-            ck,
-            "; leave the closure's types out (`fn |..| (a, b) { .. }`) to take them from the bound",
-        )?
-    }
-    say(ck, " (decisions D-2690)")?
-    let help = take(ck)?
-    state.error_full(ck, "T0001", msg, Some(at), label, &[], &[], Some(help))
-}
-
-const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
-
-/// Binds every left-out comptime type parameter of a call (argument None in `argmap`) from its source arguments, into
-/// `out`; false (nothing bound, nothing reported, the source arguments not checked) when one of them has no source
-/// argument with a type of its own (`pick(None, .Fast, [])`) or a source is a type (`id(i32)`, a forgotten argument):
-/// then the call is T0101, as before D-1833.
-fn infer_type_args(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    sym: ids.SymId,
-    params: []ast.NodeId,
-    n_pre: usize,
-    argmap: []?ast.NodeId,
-    prechecked: &mut List(Prechecked),
-    out: &mut List(Inferred),
-    type_given: &mut bool,
-) Abort!bool {
-    let _ = ck.ds.enter_trial()
-    let r = infer_type_args_in(ck, bc, sym, params, n_pre, argmap, prechecked, out, type_given)
-    ck.ds.leave_trial()
-    r
-}
-
-/// `infer_type_args`, inside its speculative check (its diagnostics are taken back when the inference fails).
-fn infer_type_args_in(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    sym: ids.SymId,
-    params: []ast.NodeId,
-    n_pre: usize,
-    argmap: []?ast.NodeId,
-    prechecked: &mut List(Prechecked),
-    out: &mut List(Inferred),
-    type_given: &mut bool,
-) Abort!bool {
-    let pre_mark = prechecked.len()
-    let diag_mark = ck.ds.len()  // inside `infer_type_args`'s trial
-    if type_for_value_param(ck, bc, params, n_pre, argmap)? { return Ok(false) }
-    var i = n_pre
-    while i < argmap.len {
-        if (*(argmap.get(i) ?? break)).is_none() {
-            if bound_closure_arg(ck, params, i, argmap)? is Some(a) {
-                out.push(Inferred {
-                    param: i,
-                    ty: core.ERR,
-                    at: node_span(ck, a),
-                    closure: Some(a)
-                })?
-                i +%= 1
-                continue
-            }
-            match infer_type_arg(ck, bc, sym, params, i, n_pre, argmap, prechecked, type_given)? {
-                Some((t, at)) => out.push(Inferred { param: i, ty: t, at: at, closure: None })?,
-                None => {
-                    // undo: the arguments are checked again, against their parameters, after the T0101
-                    prechecked.truncate(pre_mark)
-                    ck.ds.undo_trial(diag_mark)
-                    out.clear()
-                    return Ok(false)
-                },
-            }
-        }
-        i +%= 1
-    }
-    Ok(true)
-}
-
-/// The closure literal passed for `params[i]`'s run-time parameter when `params[i]` is a closure bound (D-2690).
-fn bound_closure_arg(
-    ck: &Checker,
-    params: []ast.NodeId,
-    i: usize,
-    argmap: []?ast.NodeId,
-) Abort!?ast.NodeId {
-    if ct_for.closure_bound(ck, params, i).is_none() { return Ok(None) }
-    defer var srcs = List(ct_for.Source).init(ck.alloc)
-    ct_for.sources_of(ck, params, i, &mut srcs)?
-    for src in srcs.as_slice() {
-        if src.shape != ct_for.Shape.Whole or src.applied.is_some() or src.elem.is_some() {
-            continue
-        }
-        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
-        if is_closure_literal(ck, a) { return Ok(Some(a)) }
-    }
-    Ok(None)
-}
-
-pub fn is_closure_literal(ck: &Checker, a: ast.NodeId) bool {
-    match ck.ast.get(ct_for.unparen(ck, a)) {
-        Some(n) => n.kind is Kind.Closure(_),
-        None => false,
-    }
-}
-
-/// A closure literal given for a closure bound itself (`apply(fn (x) { x }, 3, f)`): the bound is left out, the closure
-/// goes to the parameter it types (D-2730).  The closure is not checked (it would be T0003 with no `fn` type expected).
-fn report_closure_for_bound(ck: &mut Checker, pname: []u8, bound: TypeId, at: Span) Abort!void {
-    say(ck, "a closure is given for the closure bound `")?
-    say(ck, pname)?
-    say(ck, "`")?
-    let msg = take(ck)?
-    say(ck, "`")?
-    say(ck, pname)?
-    say(ck, "` takes no argument")?
-    let label = take(ck)?
-    say(ck, "`")?
-    say(ck, pname)?
-    say(ck, ": ")?
-    say_ty(ck, bound)?
-    say(ck, "` is a closure bound: remove this argument; `")?
-    say(ck, pname)?
-    say(ck, "` is taken from the closure passed for the parameter of type `")?
-    say(ck, pname)?
-    say(ck, "` (decisions D-2690, D-2730)")?
-    let help = take(ck)?
-    state.error_full(ck, "T0001", msg, Some(at), label, &[], &[], Some(help))
-}
-
-/// A given argument for a comptime parameter that is not a `type` is itself a type (`g(i32, x)` for `fn g(comptime T:
-/// type, comptime n: usize, x: T)`): the call left out the wrong parameter, and is T0101 (comptime-args help), not a
-/// `T` inferred with `i32` bound to `n`.  Only a name is tried (a type spelled `[]u8` is checked later as before).
-fn type_for_value_param(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    params: []ast.NodeId,
-    n_pre: usize,
-    argmap: []?ast.NodeId,
-) Abort!bool {
-    for i in n_pre..argmap.len {
-        let p = param_at(ck, *(params.get(i) ?? break)) ?? return Ok(false)
-        if p.is_comptime and
-            not ct_for.is_omittable_type_param(ck, params, i) and
-            argmap.get(i) is Some(slot) and
-            slot.is_some() {
-            let a = (*slot) ?? break
-            if names_a_type(ck, bc, a)? { return Ok(true) }
-        }
-    }
-    Ok(false)
-}
-
-/// The argument `a` is a name of a type (`i32`, `T`): checked with its diagnostics undone.
-fn names_a_type(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!bool {
-    let is_name = match ck.ast.get(ct_for.unparen(ck, a)) {
-        Some(n) => n.kind is Kind.Name(_),
-        None => false,
-    }
-    if not is_name { return Ok(false) }
-    let mark = ck.ds.enter_trial()
-    let h = expr.check_expr(ck, bc, a, None)
-    ck.ds.leave_trial()
-    let is_type = hty(ck, h?) == types.TYPE or reported_at(&ck.ds, mark, "C0003", node_span(ck, a))
-    ck.ds.undo_trial(mark)
-    Ok(is_type)
-}
-
-/// What a T0101 call's first argument is, for the comptime-arguments help: written as a type (so the comptime arguments
-/// were written), a value (so they were left out), or not known.
-fn first_arg_kind(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    args: []ast.NodeId,
-    type_given: bool,
-) Abort!ct_misc.FirstArg {
-    if type_given { return Ok(ct_misc.FirstArg.Type) }
-    let a = *(args.get(0) ?? return Ok(ct_misc.FirstArg.Unknown))
-    if untaken.is_type_expr_node(&mut ck.ast, ct_for.unparen(ck, a)) or names_a_type(ck, bc, a)? {
-        return Ok(ct_misc.FirstArg.Type)
-    }
-    Ok(ct_misc.FirstArg.Value)
-}
-
-/// An argument whose type comes from its context, so it gives no `T`: an unsuffixed literal, `null`, `None`, `.Variant`,
-/// `Ok(..)` / `Err(..)` / `Some(..)`, an empty array.
-fn context_typed(ck: &Checker, a: ast.NodeId) bool {
-    let n = ck.ast.get(ct_for.unparen(ck, a)) ?? return false
-    match n.kind {
-        Kind.IntLit(il) => il.suffix.is_none(),  // `2u32` has a type of its own
-        Kind.FloatLit(fl) => fl.suffix.is_none(),
-        Kind.NullLit | Kind.DotName(_) => true,
-        Kind.Name(nm) => ck.ast.names.get(nm.ident) == "None",
-        Kind.ArrayLit(al) => al.elems.len == 0,
-        Kind.Call(c) => match ck.ast.get(c.callee) {
-            Some(cn) => match cn.kind {
-                Kind.Name(nm) => {
-                    let w = ck.ast.names.get(nm.ident)
-                    w == "Ok" or w == "Err" or w == "Some"
-                },
-                _ => false,
-            },
-            None => false,
-        },
-        _ => false,
-    }
-}
-
-fn infer_type_arg(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    sym: ids.SymId,
-    params: []ast.NodeId,
-    i: usize,
-    n_pre: usize,
-    argmap: []?ast.NodeId,
-    prechecked: &mut List(Prechecked),
-    type_given: &mut bool,
-) Abort!?(TypeId, Span) {
-    errdefer var srcs = List(ct_for.Source).init(ck.alloc)
-    ct_for.sources_of(ck, params, i, &mut srcs)?
-    var found: ?(TypeId, Span, ast.Param) = None
-    var literal: ?(ast.NodeId, ct_for.Shape) = None  // the first literal source: no `T` of its own
-    var result: (TypeId, Span) = (core.ERR, NO_SPAN)
-    var failed = false
-    var typed_sources: u32 = 0
-    var has_literal = false
-    for src in srcs.as_slice() {
-        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
-        if fn_source_closure(ck, src, a) { continue }
-        match source_class(ck, a)? {
-            SourceClass.Typed => { typed_sources +%= 1 },
-            SourceClass.Literal => { has_literal = true },
-            SourceClass.NoType => {},
-        }
-    }
-    if typed_sources == 0 and not has_literal {
-        srcs.deinit()
-        return Ok(None)
-    }
-    for src in srcs.as_slice() {
-        let a = (*(argmap.get(src.param) ?? continue)) ?? continue
-        if fn_source_closure(ck, src, a) { continue }
-        match source_class(ck, a)? {
-            SourceClass.NoType => continue,
-            SourceClass.Literal => {
-                if literal.is_none() { literal = Some((a, src.shape)) }
-                continue
-            },
-            SourceClass.Typed => {},
-        }
-        let q = param_at(ck, *(params.get(src.param) ?? continue)) ?? continue
-        let mark = ck.ds.len()
-        let h = found_pre(&prechecked, a) ?? {
-            let h = expr.check_expr(ck, bc, a, None)?
-            prechecked.push(Prechecked { node: a, h: h })?
-            h
-        }
-        let at = node_span(ck, a)
-        let t = hty(ck, h)
-        if t == types.TYPE or reported_at(&ck.ds, mark, "C0003", at) {
-            // the comptime argument was written and a later one is missing (`mem.eql(u8, a)`)
-            if first_given(argmap, n_pre) is Some(f) and f.eq(a) { *type_given = true }
-            srcs.deinit()
-            return Ok(None)  // a type where a value goes: a forgotten argument, T0101
-        }
-        if core.is_err(t) {
-            if q.is_comptime { note_failed_source(ck, sym, params, n_pre, mark)? }
-            failed = true
-            continue
-        }
-        if core.is_comptime_int(t) or core.is_comptime_float(t) or core.is_null(t) {
-            if literal.is_none() { literal = Some((a, src.shape)) }
-            continue
-        }
-        let got = from_source(ck, sym, t, src)? ?? {
-            report_not_shape(ck, params, i, n_pre, q, t, at, src)?
-            failed = true
-            continue
-        }
-        match found {
-            None => { found = Some((got, at, q)) },
-            Some((first, first_at, fq)) => if got != first and not failed {
-                report_conflict(ck, params, i, n_pre, (first, first_at, fq), (got, at, q))?
-                failed = true
-            },
-        }
-    }
-    srcs.deinit()
-    if failed { return Ok(Some(result)) }
-    match (found, literal) {
-        (Some((t, at, _)), _) => { result = (t, at) },
-        (None, Some((a, shape))) => report_literal_only(ck, params, i, n_pre, a, shape)?,
-        (None, None) => {},
-    }
-    Ok(Some(result))
-}
-
-/// A diagnostic with `code` on the span `at` was reported since the diagnostics numbered `mark` (C0003: the argument
-/// itself is a type passed as a value; a C0003 deeper inside it is its own error).
-fn reported_at(ds: &Diagnostics, mark: u32, code: []u8, at: Span) bool {
-    var k = mark
-    while k < ds.len() {
-        if ds.get(ds.item(k)) is Some(d) and
-            mem.eql(d.code[0..5], code) and
-            d.has_span and
-            d.span.file == at.file and
-            d.span.start == at.start and
-            d.span.end == at.end {
-            return true
-        }
-        k +%= 1
-    }
-    false
-}
-
-/// What an argument of a source parameter tells about `T`.
-const SourceClass = enum {
-    /// It has a type of its own: `T` comes from it.
-    Typed,
-    /// Its type comes from literals in it (`3`, `&[1, 2]`, `(3, 4)`, `if c { 1 } else { 2 }`): it gives no `T`, and
-    /// is checked against the `T` the other arguments gave.  A call with only such sources is T0004 (pass `T`).
-    Literal,
-    /// Its type comes from its context (`None`, `.Fast`, `Ok(1)`) or it never returns (`return`, `break`): no `T`.
-    NoType,
-}
-
-fn source_class(ck: &Checker, a: ast.NodeId) Abort!SourceClass {
-    if literal_derived(ck, a)? { return Ok(SourceClass.Literal) }
-    if context_typed(ck, a) or diverges(ck, a) { return Ok(SourceClass.NoType) }
-    Ok(SourceClass.Typed)
-}
-
-/// A closure literal for a `fn(T) R` source: it takes its parameter types from `T` (D-1831), it does not give `T`.
-fn fn_source_closure(ck: &Checker, src: ct_for.Source, a: ast.NodeId) bool {
-    src.shape == ct_for.Shape.FnParam and is_closure_literal(ck, a)
-}
-
-/// `return ..`, `break ..` or `continue`: an expression of type `never`.
-fn diverges(ck: &Checker, a: ast.NodeId) bool {
-    match ck.ast.get(ct_for.unparen(ck, a)) {
-        Some(n) => match n.kind {
-            Kind.Return(_) | Kind.Break(_) | Kind.Continue => true,
-            _ => false,
-        },
-        None => false,
-    }
-}
-
-/// An expression built from unsuffixed number literals alone (`2u32` has a type), which would default to `i32` or
-/// `f64` when checked without an expected type: a literal, its negation or address, an array or tuple of such,
-/// `if c { 1 } else { 2 }`.  A worklist of the parts still to check (safe code may not recurse).
-fn literal_derived(ck: &Checker, a: ast.NodeId) Abort!bool {
-    defer var todo = List(ast.NodeId).init(ck.alloc)
-    todo.push(a)?
-    var ok = true
-    while ok and todo.len() > 0 {
-        let id = ct_for.unparen(ck, todo.pop() ?? break)
-        let n = ck.ast.get(id) ?? {
-            ok = false
-            break
-        }
-        match n.kind {
-            Kind.IntLit(il) => if il.suffix.is_some() { ok = false },  // `2u32` has a type of its own
-            Kind.FloatLit(fl) => if fl.suffix.is_some() { ok = false },
-            Kind.Unary(u) => match u.op {
-                ast.Op.Neg | ast.Op.Ref | ast.Op.RefMut => todo.push(u.operand)?,
-                _ => { ok = false },
-            },
-            Kind.ArrayLit(al) => {
-                ok = al.elems.len > 0
-                todo.extend_from_slice(ck.ast.list(al.elems))?
-            },
-            Kind.Tuple(t) => {
-                ok = t.elems.len > 0
-                todo.extend_from_slice(ck.ast.list(t.elems))?
-            },
-            Kind.Block(b) => match b.tail {
-                Some(t) => {
-                    ok = b.stmts.len == 0
-                    todo.push(t)?
-                },
-                None => { ok = false },
-            },
-            Kind.If(f) => match f.else_ {
-                Some(e) => {
-                    todo.push(f.then)?
-                    todo.push(e)?
-                },
-                None => { ok = false },
-            },
-            _ => { ok = false },
-        }
-    }
-    Ok(ok)
-}
-
-/// `T` from an argument of type `t` for the source parameter `src`: through its shape, then, when the parameter's type
-/// applies a type constructor to `T`, out of the call that made that type.  None when `t` has not that form.
-fn from_source(ck: &mut Checker, sym: ids.SymId, t: TypeId, src: ct_for.Source) Abort!?TypeId {
-    let viewed = from_shape(&ck.ts, t, src) ?? return Ok(None)
-    let inner = match src.elem {
-        Some(k) => match ck.ts.kind(viewed) {
-            Ty.Tuple(es) => if k < es.len {
-                entry_type(&mut ck.ts, ck.ts.elem(es, k))?
-            } else {
-                return Ok(None)
-            },
-            _ => return Ok(None),
-        },
-        None => viewed,
-    }
-    match src.applied {
-        Some(ap) => applied_type(ck, sym, inner, ap),
-        None => Ok(Some(inner)),
-    }
-}
-
-/// The type a table entry's element `t` gives (`[](K, V)` given `&[("a", "x")]`): a string literal's `&[N]u8` is
-/// `[]u8`, so `V` is not `&[1]u8` when every value has one byte (staticmap-infer).
-fn entry_type(ts: &mut Types, t: TypeId) Abort!TypeId {
-    match ts.kind(t) {
-        Ty.Ref(r) => if r.mut_ {
-            Ok(t)
-        } else {
-            match ts.kind(r.to) {
-                Ty.Array(arr) => ts.slice(arr.elem, false),
-                _ => Ok(t),
-            }
-        },
-        _ => Ok(t),
-    }
-}
-
-/// Why comptime code cannot make a call of `d` when it runs (`macro_util.signature_blocker`),
-/// as "`same`'s return type names `T`"; empty when the signature is fixed.
-fn signature_why(ck: &mut Checker, d: ast.FnDecl) Abort!Text {
-    defer var why = List(u8).init(ck.alloc)
-    if not macro_util.signature_blocker(&ck.ast, &d, &mut why)? {
-        return Ok(Text { start: 0, len: 0 })
-    }
-    say(ck, "`")?
-    state.say_sym(ck, d.name)?
-    say(ck, "`'s ")?
-    say(ck, &why)?
-    take(ck)
-}
-
-/// A parameter of `sym` has the name the constructor call `call` calls: inside `sym` it denotes that parameter, not a
-/// constructor of the module.
-fn param_named_like_callee(ck: &Checker, sym: ids.SymId, call: ast.NodeId) bool {
-    let name = match ck.ast.get(call) {
-        Some(n) => match n.kind {
-            Kind.Call(c) => match ck.ast.get(c.callee) {
-                Some(cn) => match cn.kind {
-                    Kind.Name(nm) => nm.ident,
-                    _ => return false,
-                },
-                None => return false,
-            },
-            _ => return false,
-        },
-        None => return false,
-    }
-    let decl = match ck.res.sym(sym) {
-        Some(x) => x.decl,
-        None => return false,
-    }
-    let d = match ck.ast.get(decl) {
-        Some(n) => match n.kind {
-            Kind.FnDecl(fd) => fd,
-            _ => return false,
-        },
-        None => return false,
-    }
-    for pn in ck.ast.list(d.params) {
-        if param_at(ck, pn) is Some(p) and p.name.i == name.i { return true }
-    }
-    false
-}
-
-/// The instance of the constructor `want` that made `t`, None when another constructor made it.
-fn made_by_template(ck: &Checker, t: TypeId, want: ids.SymId) ?ids.SymId {
-    let first = ck.insts.made_by.get(&t)?
-    if state.fn_sema(ck, first).template == Some(want) { Some(first) } else { None }
-}
-
-/// The type argument number `ap.arg` of the constructor call that made `t`, when that constructor is the one the
-/// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`).  The call is read
-/// in the module that declares `sym`: the caller may not even import the constructor.
-fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied) Abort!?TypeId {
-    let module = match ck.res.sym(sym) {
-        Some(x) => x.module,
-        None => return Err(Abort.Internal),
-    }
-    if param_named_like_callee(ck, sym, ap.call) { return Ok(None) }  // `List` is the callee's parameter here
-    let prev = state.enter(ck, module)
-    let env = state.fn_sema(ck, sym).env
-    let ctor = type_eval.ctor_symbol(ck, ap.call, None, env)
-    state.leave(ck, prev)
-    let want = ctor? ?? return Ok(None)
-    let inst = made_by_template(ck, t, want) ?? return Ok(None)
-    // The binds are the constructor's comptime parameters only: `ap.arg` counts every parameter.
-    let decl = match ck.res.sym(want) {
-        Some(x) => x.decl,
-        None => return Ok(None),
-    }
-    let d = match ck.ast.get(decl) {
-        Some(n) => match n.kind {
-            Kind.FnDecl(fd) => fd,
-            _ => return Ok(None),
-        },
-        None => return Ok(None),
-    }
-    var ordinal: usize = 0
-    var at: usize = 0
-    var found = false
-    for pn in ck.ast.list(d.params) {
-        let cp = param_at(ck, pn) ?? return Ok(None)
-        if at == ap.arg {
-            if not cp.is_comptime { return Ok(None) }
-            found = true
-            break
-        }
-        if cp.is_comptime { ordinal +%= 1 }
-        at +%= 1
-    }
-    if not found { return Ok(None) }
-    var bi = state.inst_bind_first(ck, inst)
-    var k: usize = 0
-    while bi != ids.NONE {
-        let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
-        if k == ordinal {
-            return Ok(
-                match ib.cv.value {
-                    CtVal.Type(x) => Some(x),
-                    _ => None,
-                },
-            )
-        }
-        k +%= 1
-        bi = state.inst_bind_next(ck, bi)
-    }
-    Ok(None)
-}
-
-/// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
-fn from_shape(ts: &Types, t: TypeId, src: ct_for.Source) ?TypeId {
-    match src.shape {
-        ct_for.Shape.Whole => Some(t),
-        ct_for.Shape.Ref => match ts.kind(t) {
-            Ty.Ref(r) => Some(r.to),
-            _ => None,
-        },
-        ct_for.Shape.Slice => match ts.kind(t) {
-            Ty.Slice(sl) => Some(sl.to),
-            Ty.Ref(r) => match ts.kind(r.to) {
-                Ty.Array(arr) => Some(arr.elem),  // `&[N]T` coerces to `[]T`
-                _ => None,
-            },
-            _ => None,
-        },
-        ct_for.Shape.Ptr => match ts.kind(t) {
-            Ty.RawPtr(p) => Some(p.pointee),
-            _ => None,
-        },
-        ct_for.Shape.FnParam => match ts.kind(t) {
-            Ty.Fn(f) => if src.index < f.params.len {
-                Some(ts.elem(f.params, src.index))
-            } else {
-                None
-            },
-            _ => match ts.closure_of(t) {
-                Some(info) => if src.index < info.params.len {
-                    Some(ts.elem(info.params, src.index))
-                } else {
-                    None
-                },
-                None => None,
-            },
-        },
-    }
-}
-
-/// "pass `T` explicitly as argument N" (the comptime parameter `params[i]` after `n_pre` receiver parameters).
-/// The errors checking a comptime source argument reported (since `mark`) say that the left-out types were to come
-/// from it: "the types are inferred from this argument; or write them first: `static_map(K, V, ..)`" (staticmap-infer).
-/// Not for a run-time argument: its error is about its own expression (`println("{}", a + b)`).
-fn note_failed_source(
-    ck: &mut Checker,
-    sym: ids.SymId,
-    params: []ast.NodeId,
-    n_pre: usize,
-    mark: u32,
-) Abort!void {
-    if ck.ds.len() == mark { return Ok() }
-    let callee = match ck.res.sym(sym) {
-        Some(x) => x.name,
-        None => return Ok(),
-    }
-    say(ck, "the types are inferred from this argument; or write them first: `")?
-    say_text(ck, callee)?
-    say(ck, "(")?
-    var k = n_pre
-    while k < params.len {
-        if ct_for.is_omittable_type_param(ck, params, k) {
-            say_param_name(ck, params, k)?
-            say(ck, ", ")?
-        }
-        k +%= 1
-    }
-    say(ck, "..)`")?
-    let note = take(ck)?
-    var k = mark
-    while k < ck.ds.len() {
-        ck.ds.add_note(ck.ds.item(k), note)?
-        k +%= 1
-    }
-    Ok()
-}
-
-fn say_pass_explicitly(ck: &mut Checker, params: []ast.NodeId, i: usize, n_pre: usize) Abort!void {
-    let p = param_at(ck, *params.get(i)?)?
-    let name = state.sym_text(ck, p.name)?
-    say(ck, "pass `")?
-    say_text(ck, name)?
-    say(ck, "` explicitly as argument ")?
-    state.say_u64(ck, (i -% n_pre +% 1) as u64)
-}
-
-fn say_param_name(ck: &mut Checker, params: []ast.NodeId, i: usize) Abort!void {
-    let p = param_at(ck, *params.get(i)?)?
-    let name = state.sym_text(ck, p.name)?
-    say_text(ck, name)
-}
-
-/// T0004: two arguments give a left-out `T` different types.
-fn report_conflict(
-    ck: &mut Checker,
-    params: []ast.NodeId,
-    i: usize,
-    n_pre: usize,
-    first: (TypeId, Span, ast.Param),
-    second: (TypeId, Span, ast.Param),
-) Abort!void {
-    let (t1, at1, q1) = first
-    let (t2, at2, q2) = second
-    let n1 = state.sym_text(ck, q1.name)?
-    let n2 = state.sym_text(ck, q2.name)?
-    say(ck, "`")?
-    say_param_name(ck, params, i)?
-    say(ck, "` is `")?
-    say_ty(ck, t1)?
-    say(ck, "` from `")?
-    say_text(ck, n1)?
-    say(ck, "` but `")?
-    say_ty(ck, t2)?
-    say(ck, "` from `")?
-    say_text(ck, n2)?
-    say(ck, "`")?
-    let m = take(ck)?
-    say(ck, "gives `")?
-    say_ty(ck, t2)?
-    say(ck, "`")?
-    let l = take(ck)?
-    say(ck, "gives `")?
-    say_ty(ck, t1)?
-    say(ck, "`")?
-    let l1 = take(ck)?
-    say_pass_explicitly(ck, params, i, n_pre)?
-    say(ck, ", or convert one argument (decisions D-1833)")?
-    let hp = take(ck)?
-    let sec: [_]diagnostics.Label = [diagnostics.Label { span: at1, message: l1 }]
-    state.error_full(ck, "T0004", m, Some(at2), l, &sec, &[], Some(hp))
-}
-
-/// T0004: the argument for a parameter `x: &T` (or `[]T`, `*T`) is not a reference (slice, pointer).
-fn report_not_shape(
-    ck: &mut Checker,
-    params: []ast.NodeId,
-    i: usize,
-    n_pre: usize,
-    q: ast.Param,
-    t: TypeId,
-    at: Span,
-    src: ct_for.Source,
-) Abort!void {
-    let qn = state.sym_text(ck, q.name)?
-    say(ck, "cannot infer `")?
-    say_param_name(ck, params, i)?
-    say(ck, "`: the parameter `")?
-    say_text(ck, qn)?
-    say(ck, "` is `")?
-    let qsp = node_span(ck, q.ty)
-    state.say_source(ck, qsp)?
-    say(ck, "`, but this argument is `")?
-    say_ty(ck, t)?
-    say(ck, "`")?
-    let m = take(ck)?
-    say(ck, "`")?
-    say_ty(ck, t)?
-    say(ck, "`")?
-    let l = take(ck)?
-    if src.shape == ct_for.Shape.Slice and ck.ts.kind(t) is types.Ty.Array(_) {
-        // an array for `[]T`: a slice of it is the usual fix (`mem.eql(&a, &b)`)
-        say(ck, "an array is not a slice: pass `&")?
-        state.say_source(ck, at)?
-        say(ck, "`, or ")?
-        say_pass_explicitly(ck, params, i, n_pre)?
-        say(ck, " (decisions D-1833)")?
-    } else {
-        say_pass_explicitly(ck, params, i, n_pre)?
-        say(ck, ", or pass an argument of the parameter's form (decisions D-1833)")?
-    }
-    if src.applied.is_some() {
-        say(
-            ck,
-            "; `T` is read from a type the named type constructor made itself, not one it returns from another constructor",
-        )?
-    }
-    let hp = take(ck)?
-    state.error_full(ck, "T0004", m, Some(at), l, &[], &[], Some(hp))
-}
-
-/// T0004: only literals (no type of their own) stand where `T` would be read from.
-fn report_literal_only(
-    ck: &mut Checker,
-    params: []ast.NodeId,
-    i: usize,
-    n_pre: usize,
-    a: ast.NodeId,
-    shape: ct_for.Shape,
-) Abort!void {
-    let at = node_span(ck, a)
-    let constant = match ck.ast.get(ct_for.unparen(ck, a)) {
-        Some(n) => if n.kind is Kind.Name(nm) { Some(nm.ident) } else { None },
-        None => None,
-    }
-    say(ck, "cannot infer `")?
-    say_param_name(ck, params, i)?
-    match constant {
-        Some(c) => {
-            say(ck, "` from the constant `")?
-            let cname = state.sym_text(ck, c)?
-            say_text(ck, cname)?
-            say(ck, "`")?
-        },
-        None => say(ck, "` from a literal")?,
-    }
-    let m = take(ck)?
-    match constant {
-        Some(_) => say(ck, "a constant with no written type has no type of its own")?,
-        None => say(ck, "a literal has no type of its own")?,
-    }
-    let l = take(ck)?
-    // D-2736: a constant is given a type where it is declared; a literal for `&T` is no reference
-    match constant {
-        Some(c) => {
-            say(ck, "give the constant a type: `const ")?
-            let cname = state.sym_text(ck, c)?
-            say_text(ck, cname)?
-            say(ck, ": u32 = ..` (or `f64`), or ")?
-            say_pass_explicitly(ck, params, i, n_pre)?
-        },
-        None => if shape == ct_for.Shape.Ref and not is_reference_expr(ck, a) {
-            say(
-                ck,
-                "a literal is not a reference: bind it to a typed value and pass `&x` (`let x: u32 = 3`), or ",
-            )?
-            say_pass_explicitly(ck, params, i, n_pre)?
-        } else {
-            say_pass_explicitly(ck, params, i, n_pre)?
-            say(ck, ", or give the literal a type: `")?
-            say_literal_typed(ck, a)?
-            say(ck, "`")?
-        },
-    }
-    say(ck, " (decisions D-1833, D-2736)")?
-    let hp = take(ck)?
-    state.error_full(ck, "T0004", m, Some(at), l, &[], &[], Some(hp))
-}
-
-/// `42 as i64` (`1.5 as f64`): the literal `a` as written, given the type a number prints with by default.  In an
-/// array literal the first number is typed, which types the array: `&[1 as i64, 2, 3]`, not `&[1, 2, 3] as i64`.
-fn say_literal_typed(ck: &mut Checker, a: ast.NodeId) Abort!void {
-    let whole = node_span(ck, a)
-    let number = first_number(ck, a)
-    let number_span = node_span(ck, number)
-    let head = Span {
-        file: whole.file,
-        start: whole.start,
-        end: number_span.end,
-        expansion: whole.expansion
-    }
-    let tail = Span {
-        file: whole.file,
-        start: number_span.end,
-        end: whole.end,
-        expansion: whole.expansion
-    }
-    state.say_source(ck, head)?
-    let is_float = match ck.ast.get(number) {
-        Some(n) => n.kind is Kind.FloatLit(_),
-        None => false,
-    }
-    say(ck, if is_float { " as f64" } else { " as i64" })?
-    if tail.start < tail.end { state.say_source(ck, tail)? }
-    Ok({})
-}
-
-/// The number literal a typing `as` goes on in the literal `a`: through parentheses, `&` / `-` and an array literal's
-/// first element (`&[1, 2]` gives `1`); `a` itself when there is none.
-fn first_number(ck: &Checker, a: ast.NodeId) ast.NodeId {
-    var at = ct_for.unparen(ck, a)
-    loop {
-        let n = ck.ast.get(at) ?? return a
-        let next = match n.kind {
-            Kind.IntLit(_) | Kind.FloatLit(_) => return at,
-            Kind.Unary(u) => match u.op {
-                ast.Op.Neg | ast.Op.Ref | ast.Op.RefMut => u.operand,
-                _ => return a,
-            },
-            Kind.ArrayLit(al) => *(ck.ast.list(al.elems).get(0) ?? return a),
-            _ => return a,
-        }
-        at = ct_for.unparen(ck, next)
-    }
-}
-
-/// `a` is written `&x` / `&mut x`.
-fn is_reference_expr(ck: &Checker, a: ast.NodeId) bool {
-    match ck.ast.get(ct_for.unparen(ck, a)) {
-        Some(n) => match n.kind {
-            Kind.Unary(u) => u.op == ast.Op.Ref or u.op == ast.Op.RefMut,
-            _ => false,
-        },
-        None => false,
-    }
-}
-
-/// The per-parameter texts of the call: canonical, shown, short, link and
-/// signature parts.
-const Texts = struct {
-    canon: List(u8),
-    shown: List(u8),
-    values: List(u8),
-    links: List(u8),
-    tmp: List(u8),
-}
-
-fn put(b: &mut List(u8), s: []u8) Abort!void { Ok(b.extend_from_slice(s)?) }
-
-fn hty(ck: &Checker, h: ExprId) TypeId {
-    match ck.hir.expr(h) {
-        Some(x) => x.ty,
-        None => core.ERR,
-    }
-}
-
-fn node_span(ck: &Checker, e: ast.NodeId) Span {
-    match ck.ast.get(e) {
-        Some(n) => n.span,
-        None => state.NO_SPAN,
-    }
-}
-
-fn param_at(ck: &Checker, p: ast.NodeId) ?ast.Param {
-    let n = ck.ast.get(p)?
-    match n.kind {
-        Kind.Param(x) => Some(x),
-        _ => None,
-    }
-}
-
-fn value_of(v: CtVal) Value {
-    match v {
-        CtVal.V(x) => x,
-        CtVal.Type(t) => Value.Type(t),
-        CtVal.None => Value.Void,
-    }
-}
-
-fn is_opaque(ck: &Checker, h: ExprId) bool {
-    match ck.hir.expr(h) {
-        Some(x) => match x.kind {
-            HExprKind.Opaque(_) => true,
-            _ => false,
-        },
-        None => false,
-    }
-}
-
-fn plural(n: usize) []u8 { if n == 1 { "" } else { "s" } }
-
-/// One parameter's texts appended (`k` > 0: separators first): the
-/// canonical text of `v`, `name = shown`, the shown text and the link text.
-fn add_texts(
-    ck: &mut Checker,
-    tx: &mut Texts,
-    k: usize,
-    name: []u8,
-    v: Value,
-    ty: TypeId,
-) Abort!void {
-    if k > 0 {
-        put(&mut tx.canon, ",")?
-        put(&mut tx.shown, ", ")?
-        put(&mut tx.values, ", ")?
-        put(&mut tx.links, ",")?
-    }
-    state.canonical_text(ck, v, ty, &mut tx.canon)?
-    tx.tmp.clear()
-    state.display_text(ck, v, ty, &mut tx.tmp)?
-    let start = tx.values.len()
-    templates.clip_arg(&ck.ts, ty, &tx.tmp, &mut tx.values)?
-    put(&mut tx.shown, name)?
-    put(&mut tx.shown, " = ")?
-    tx.shown.extend_from_slice(tx.values.as_slice().slice(start, tx.values.len()) ?? "")?
-    state.link_arg_text(ck, v, ty, &mut tx.links)
-}
-
-/// `comptime NAME: TY = SHOWN` (the instance-call record's signature part);
-/// `full` the unclipped display text instead of the clipped one.
-fn sig_part(
-    ck: &mut Checker,
-    tx: &mut Texts,
-    name: []u8,
-    ty: TypeId,
-    v: Value,
-    full: bool,
-) Abort!Text {
-    defer var b = List(u8).init(ck.alloc)
-    put(&mut b, "comptime ")?
-    put(&mut b, name)?
-    put(&mut b, ": ")?
-    types.write_type(&ck.ts, ty, &mut b)?
-    put(&mut b, " = ")?
-    tx.tmp.clear()
-    state.display_text(ck, v, ty, &mut tx.tmp)?
-    if full {
-        put(&mut b, &tx.tmp)?
-    } else {
-        keys.clip_text(&mut b, &tx.tmp, keys.MAX_ARG_TEXT)?
-    }
-    ck.ds.text(&b)
-}
+pub const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
 
 /// A call of a function with `comptime` parameters (spec 6.1 rule 1;
 /// D-142, D-147, D-148).
@@ -1371,12 +247,7 @@ fn free_call(c: Call) void {
     binds.deinit()
     sigs.deinit()
     nbuf.deinit()
-    let Texts { canon, shown, values, links, tmp } = tx
-    canon.deinit()
-    shown.deinit()
-    values.deinit()
-    links.deinit()
-    tmp.deinit()
+    release_texts(tx)
 }
 
 fn template_call_from(
@@ -1403,7 +274,7 @@ fn template_call_from(
         _ => None,
     }
     let senv = state.fn_sema(ck, sym).env
-    let pscope = state.env_new(ck, senv)?
+    let pscope = env_new(ck, senv)?
     var c = Call {
         e: en,
         espan: node_span(ck, en),
@@ -1455,7 +326,7 @@ fn collect_and_call(
     c.pre.extend_from_slice(pre)?
     if receiver is Some(r) { c.args.push(r)? }
     for j in 0..c.cargs.len {
-        c.args.push(ast.NodeId { i: variants.arg(ck, c.cargs, j) })?
+        c.args.push(ast.NodeId { i: arg(ck, c.cargs, j) })?
     }
     c.params.extend_from_slice(ck.ast.list(c.d.params))?
     call_in(ck, bc, c)
@@ -1493,7 +364,7 @@ fn closure_needs_expected(ck: &Checker, a: ast.NodeId) bool {
     false
 }
 
-fn found_pre(prechecked: []Prechecked, a: ast.NodeId) ?ExprId {
+pub fn found_pre(prechecked: []Prechecked, a: ast.NodeId) ?ExprId {
     for p in prechecked {
         if p.node.i == a.i { return Some(p.h) }
     }
@@ -1509,7 +380,7 @@ fn enter_callee_scope(
     module: ?ids.ModId,
     pscope: ScopeId,
 ) Abort!ids.ModId {
-    let prev = state.enter(ck, module)
+    let prev = enter(ck, module)
     let sc = expr.new_scope(ck, bc, Some(pscope))?
     bc.scopes.current = sc
     bc.ct.floor = sc
@@ -1584,7 +455,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     }
     let ch = emit_call(ck, bc, c, inst, hparams, ret)?
     let comptime_only = state.fn_sema(ck, inst.sym).comptime_only
-    if comptime_only and not expr.in_comptime(&bc.ct) and types.is_code_type(&ck.ts, ret) {
+    if comptime_only and not expr.in_comptime(&bc.ct) and is_code_type(&ck.ts, ret) {
         macro_check.report_splice_later(ck, c.sym, c.espan)?  // spliced in 4f (D-170)
         return expr.err_expr(&mut ck.hir, c.espan)
     }
@@ -1607,20 +478,20 @@ fn report_rest_arity(ck: &mut Checker, c: &Call, total: usize) Abort!void {
     say(ck, "`")?
     say_text(ck, c.fi.qual_name)?
     say(ck, "` takes at least ")?
-    state.say_u64(ck, want as u64)?
+    say_u64(ck, want as u64)?
     say(ck, " argument")?
     say(ck, plural(want))?
     say(ck, " but ")?
-    state.say_u64(ck, given as u64)?
+    say_u64(ck, given as u64)?
     say(ck, if given == 1 { " was given" } else { " were given" })?
     let msg = take(ck)?
     say(ck, "expected at least ")?
-    state.say_u64(ck, want as u64)?
+    say_u64(ck, want as u64)?
     say(ck, " argument")?
     say(ck, plural(want))?
     let label = take(ck)?
-    let help = state.txt(ck, "pass at least the required number of arguments")?
-    state.error_full(ck, "T0101", msg, Some(c.espan), label, &[], &[], Some(help))
+    let help = txt(ck, "pass at least the required number of arguments")?
+    error_full(ck, "T0101", msg, Some(c.espan), label, &[], &[], Some(help))
 }
 
 /// Maps the comptime arguments by inference (D-351, D-1833), then with trailing defaults left out too
@@ -1670,15 +541,15 @@ fn report_arity(
     say(ck, "`")?
     say_text(ck, c.fi.qual_name)?
     say(ck, "` takes ")?
-    state.say_u64(ck, want as u64)?
+    say_u64(ck, want as u64)?
     say(ck, " argument")?
     say(ck, plural(want))?
     say(ck, " but ")?
-    state.say_u64(ck, given as u64)?
+    say_u64(ck, given as u64)?
     say(ck, if given == 1 { " was given" } else { " were given" })?
     let msg = take(ck)?
     say(ck, "expected ")?
-    state.say_u64(ck, want as u64)?
+    say_u64(ck, want as u64)?
     say(ck, " argument")?
     say(ck, plural(want))?
     let label = take(ck)?
@@ -1702,7 +573,7 @@ fn report_arity(
         }
         help = Some(take(ck)?)
     }
-    state.error_full(ck, "T0101", msg, Some(c.espan), label, &[], &[], help)?
+    error_full(ck, "T0101", msg, Some(c.espan), label, &[], &[], help)?
     variants.infer_unused_args(ck, bc, c.cargs)
 }
 
@@ -1798,9 +669,9 @@ fn bind_rest_param(
     i: usize,
     p: ast.Param,
 ) Abort!void {
-    let prev = state.enter(ck, c.x.module)
+    let prev = enter(ck, c.x.module)
     let (ety, _ec) = comptime_param_type_in(ck, p.ty, c.owner, c.pscope)?
-    state.leave(ck, prev)
+    leave(ck, prev)
     if core.is_err(ety) {
         c.ok = false
         return Ok()
@@ -1811,10 +682,10 @@ fn bind_rest_param(
         return Ok()
     }
     let rty = ck.ts.slice(ety, false)?
-    let name = state.sym_text(ck, p.name)?
+    let name = sym_text(ck, p.name)?
     c.binds.push(Binding {
         name: name,
-        cv: state.ConstValue { kind: state.CV_VALUE, ty: rty, value: CtVal.V(v) },
+        cv: ConstValue { kind: state.CV_VALUE, ty: rty, value: CtVal.V(v) },
         span: rsp,
         constraint: None
     })?
@@ -1869,8 +740,8 @@ fn bind_left_out_type(
             },
         }
     }
-    let name = state.sym_text(ck, p.name)?
-    let cv = state.ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(cty) }
+    let name = sym_text(ck, p.name)?
+    let cv = ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(cty) }
     c.binds.push(Binding { name: name, cv: cv, span: at, constraint: bcons })?
     define_last(ck, c.pscope, &c.binds)?
     add_texts(ck, &mut c.tx, c.nb, &c.nbuf, Value.Type(cty), types.TYPE)?
@@ -1911,13 +782,13 @@ fn eval_param_type(
         return Err(Abort.Internal)
     }
     let is_bound = ct_for.closure_bound(ck, &c.params, i).is_some()
-    let prev = state.enter(ck, c.x.module)
+    let prev = enter(ck, c.x.module)
     let pr = if is_bound {
         closure_bound_type_in(ck, p.ty, c.owner, c.pscope)
     } else {
         comptime_param_type_in(ck, p.ty, c.owner, c.pscope)  // `comptime W: Writer` (4g)
     }
-    state.leave(ck, prev)
+    leave(ck, prev)
     let _ = ck.insts.param_types_evaluating().remove(&key)
     let (decl_ty, cons) = pr?
     let bound_ty: ?TypeId = if is_bound and not core.is_err(decl_ty) {
@@ -1988,7 +859,7 @@ fn eval_comptime_arg(
         rc.arg_to(ck, bc, a.i, pty)
     }
     if callee is Some(prev) {
-        state.leave(ck, prev)
+        leave(ck, prev)
         bc.scopes.current = caller_scope.0
         bc.ct.floor = caller_scope.1
     }
@@ -2029,7 +900,7 @@ fn bind_comptime_arg(
             c.ok = false
             return Ok()
         }
-        if types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+        if type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
             templates.type_too_large(ck, t, asp)?  // D-153
             c.ok = false
             return Ok()
@@ -2043,9 +914,9 @@ fn bind_comptime_arg(
                 },
             }
         }
-        if types.contains_param(&ck.ts, t)? { c.opaque = true }
+        if contains_param(&ck.ts, t)? { c.opaque = true }
     }
-    let name = state.sym_text(ck, p.name)?
+    let name = sym_text(ck, p.name)?
     c.binds.push(Binding { name: name, cv: cv, span: asp, constraint: bcons })?
     define_last(ck, c.pscope, &c.binds)?
     let v = value_of(res.value)
@@ -2056,9 +927,9 @@ fn bind_comptime_arg(
     put(&mut sb, "comptime ")?
     put(&mut sb, &c.nbuf)?
     put(&mut sb, ": ")?
-    types.write_type(&ck.ts, pt.ty, &mut sb)?
+    write_type(&ck.ts, pt.ty, &mut sb)?
     put(&mut sb, " = ")?
-    state.display_text(ck, v, res.ty, &mut sb)?
+    display_text(ck, v, res.ty, &mut sb)?
     c.sigs.push(ck.ds.text(&sb)?)
 }
 
@@ -2073,8 +944,8 @@ fn bind_opaque_arg(
 ) Abort!void {
     c.opaque = true
     c.opaque_value = true
-    let name = state.sym_text(ck, p.name)?
-    let cv = state.ConstValue { kind: state.CV_OPAQUE, ty: pty, value: CtVal.None }
+    let name = sym_text(ck, p.name)?
+    let cv = ConstValue { kind: state.CV_OPAQUE, ty: pty, value: CtVal.None }
     c.binds.push(Binding { name: name, cv: cv, span: node_span(ck, a), constraint: None })?
     define_last(ck, c.pscope, &c.binds)?
     if c.nb > 0 {
@@ -2094,7 +965,7 @@ fn bind_opaque_arg(
     put(&mut sb, "comptime ")?
     put(&mut sb, &c.nbuf)?
     put(&mut sb, ": ")?
-    types.write_type(&ck.ts, pty, &mut sb)?
+    write_type(&ck.ts, pty, &mut sb)?
     put(&mut sb, " = ?")?
     c.sigs.push(ck.ds.text(&sb)?)
 }
@@ -2111,7 +982,7 @@ fn report_unknown_in_precheck(ck: &mut Checker, c: &Call) Abort!void {
     let help = ck.ds.text(
         "pass the value as a literal or a `const`, or give the function a concrete return type",
     )?
-    let er = state.error_full(ck, "C0003", msg, Some(c.espan), label, &[], &[], Some(help))
+    let er = error_full(ck, "C0003", msg, Some(c.espan), label, &[], &[], Some(help))
     ck.ds.set_artefact_depth(dd)
     er
 }
@@ -2345,7 +1216,7 @@ fn eval_comptime_only_call(
     let mut_buf = ck.ds.get_text(rw)
     defer var wb = List(u8).init(ck.alloc)
     put(&mut wb, mut_buf)?
-    untaken.runtime_value_hir(ck, pres, c.espan, &wb)
+    runtime_value_hir(ck, pres, c.espan, &wb)
 }
 
 /// The instance's parameter and return types are all known.
@@ -2385,7 +1256,7 @@ fn sig_cycle(ck: &mut Checker, sym: SymId, qual: Text, p: ast.Param, name_span: 
     say(ck, "` depends on itself")?
     let msg = take(ck)?
     say(ck, "the type of `")?
-    let pt = state.sym_text(ck, p.name)?
+    let pt = sym_text(ck, p.name)?
     say_text(ck, pt)?
     say(ck, "` needs `")?
     say_text(ck, qual)?
@@ -2396,7 +1267,7 @@ fn sig_cycle(ck: &mut Checker, sym: SymId, qual: Text, p: ast.Param, name_span: 
         "a comptime parameter's type is evaluated before the function can be called (decisions D-143)",
     )?
     let psp = node_span(ck, p.ty)
-    state.error_full(ck, "T0002", msg, Some(psp), label, &sec, &[], Some(help))
+    error_full(ck, "T0002", msg, Some(psp), label, &sec, &[], Some(help))
 }
 
 /// `scope.define(R.hkey(p.name, p.hygiene), cv)` for the binding just made
@@ -2404,8 +1275,8 @@ fn sig_cycle(ck: &mut Checker, sym: SymId, qual: Text, p: ast.Param, name_span: 
 fn define_last(ck: &mut Checker, scope: ScopeId, binds: &List(Binding)) Abort!void {
     let b = *(binds.get(binds.len() -% 1) ?? return Ok())
     if ck.ds.get_text(b.name) == "_" { return Ok() }
-    state.env_constrain(ck, scope, b.name, b.constraint)?
-    state.env_define_param(ck, state.EnvEntry {
+    env_constrain(ck, scope, b.name, b.constraint)?
+    env_define_param(ck, EnvEntry {
         scope: scope,
         name: b.name,
         hygiene: 0,
@@ -2416,19 +1287,23 @@ fn define_last(ck: &mut Checker, scope: ScopeId, binds: &List(Binding)) Abort!vo
 }
 
 /// `Checker.comptime_param_type(p.ty, sym.owner, scope)`.
-fn comptime_param_type_in(ck: &mut Checker, ty: ast.NodeId, owner: ?TypeId, scope: ?ScopeId) Abort!(
-    TypeId,
-    ?TypeId,
-) {
-    let pt = type_eval.comptime_param_type(ck, ty, owner, scope)?
+pub fn comptime_param_type_in(
+    ck: &mut Checker,
+    ty: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?ScopeId,
+) Abort!(TypeId, ?TypeId) {
+    let pt = comptime_param_type(ck, ty, owner, scope)?
     Ok((pt.ty, pt.constraint))
 }
 
 /// A closure bound's type (D-2690), whose result may be `_`: the closure's own (`fn(&mut T) _`, D-3031).
-fn closure_bound_type_in(ck: &mut Checker, ty: ast.NodeId, owner: ?TypeId, scope: ?ScopeId) Abort!(
-    TypeId,
-    ?TypeId,
-) {
+pub fn closure_bound_type_in(
+    ck: &mut Checker,
+    ty: ast.NodeId,
+    owner: ?TypeId,
+    scope: ?ScopeId,
+) Abort!(TypeId, ?TypeId) {
     ck.v.result_hole_ok = true
     let r = comptime_param_type_in(ck, ty, owner, scope)
     ck.v.result_hole_ok = false

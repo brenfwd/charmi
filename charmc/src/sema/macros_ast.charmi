@@ -1,0 +1,770 @@
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.NONE
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.NodeId
+import frontend.ast.Range
+import frontend.lexer
+import frontend.lexer.Kind
+import frontend.lexer.TokenArena
+import sema.macros.AK_BLOCK
+import sema.macros.AK_EXPR
+import sema.macros.AK_ITEM
+import sema.macros.AK_PATTERN
+import sema.macros.AK_STMT
+import sema.macros.AK_TYPE
+import sema.macros.Code
+import sema.macros.NODE_KIND_NAMES
+import sema.macros.NO_SPAN
+import sema.macros.group_tree
+import sema.macros.mtokens
+import sema.macros.name_index
+import sema.macros.new_group
+import sema.macros.put
+import sema.macros.put_u64
+import sema.macros.tok_text
+import sema.macros.tree_first_span
+import sema.macros.tree_last_span
+import sema.macros_flat.flat_at
+import sema.macros_flat.frag_slots
+import sema.macros_flat.real_span
+import sema.macros_flat.slot_tok
+import sema.macros_flat.trees_between
+import sema.macros_text.compact
+import sema.macros_text.file_name
+import sema.macros_text.group_key
+import sema.macros_text.span_key
+import sema.macros_text.text_prefix
+import sema.macros_text.tok_key
+import sema.macros_text.tokens_key
+import sema.macros_text.tokens_size
+import sema.macros_text.tree_size
+// macros_ast: part of the former macros split (see docs/checklists/w23-r-split-2.md).
+import sema.types
+import std.collections.List
+
+/// The `AstKind` name of index `k`.
+pub fn ast_kind_name(k: u8) []u8 {
+    match types.AST_KIND_NAMES.get(k as usize) { Some(s) => *s, None => "Expr" }
+}
+
+/// An `Ast(K)` value: `node` (an invisible parenthesis looked through),
+/// its `kind` (an index of types.AST_KIND_NAMES), slots [lo, hi) of
+/// fragment `frag`; `tokens` (NONE unset) the value it is exactly.
+pub const MAst = struct {
+    pub kind: u8,
+    pub node: NodeId,
+    pub frag: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub tokens: u32,
+    pub has_key: bool,
+    pub key: Text,
+}
+
+pub fn mast(kind: u8, node: NodeId, frag: u32, lo: u32, hi: u32, tokens: u32) MAst {
+    MAst {
+        kind: kind,
+        node: node,
+        frag: frag,
+        lo: lo,
+        hi: hi,
+        tokens: tokens,
+        has_key: false,
+        key: EMPTY
+    }
+}
+
+/// The tokens `a` was parsed from (memoized in `a.tokens`).
+pub fn ast_to_tokens(c: &mut Code, a: &mut MAst) Abort!u32 {
+    if a.tokens == NONE {
+        let f = *c.frags.get(a.frag as usize)?
+        a.tokens = trees_between(c, &f, a.lo, a.hi)?
+    }
+    Ok(a.tokens)
+}
+
+/// The hygiene context of the first token of `a` (the first slot that is
+/// a token, not a delimiter): what `std.meta.ident_at` copies.  None for
+/// an empty node.
+pub fn first_ctx(c: &Code, a: &MAst) ?Text {
+    let f = c.frags.get(a.frag as usize)?
+    for i in a.lo..a.hi {
+        let x = flat_at(c, f, i)?
+        if x.role == 0 and not x.tree.group { return Some(c.tok(x.tree.id)?.ctx) }
+    }
+    None
+}
+
+pub fn ast_span(c: &Code, a: &MAst) Span {
+    let f = c.frags.get(a.frag as usize) ?? return NO_SPAN
+    real_span(c, f, a.lo, a.hi) ?? match c.val(f.source) {
+        Some(v) => if v.has_span { v.span } else { NO_SPAN },
+        None => NO_SPAN,
+    }
+}
+
+/// ast.py's class name of node `n`.
+pub fn class_name(ar: &Ast, n: NodeId) []u8 {
+    let node = ar.get(n) ?? return "?"
+    match node.kind {
+        ast.Kind.Attribute(_) => "Attribute",
+        ast.Kind.KwArg(_) => "KwArg",
+        ast.Kind.Param(_) => "Param",
+        ast.Kind.FnDecl(_) => "FnDecl",
+        ast.Kind.ConstDecl(_) => "ConstDecl",
+        ast.Kind.ImportDecl(_) => "ImportDecl",
+        ast.Kind.ExternBlock(_) => "ExternBlock",
+        ast.Kind.TestDecl(_) => "TestDecl",
+        ast.Kind.ComptimeItem(_) => "ComptimeItem",
+        ast.Kind.MacroItem(_) => "MacroItem",
+        ast.Kind.Module(_) => "Module",
+        ast.Kind.IntLit(_) => "IntLit",
+        ast.Kind.FloatLit(_) => "FloatLit",
+        ast.Kind.StrLit(_) => "StrLit",
+        ast.Kind.CharLit(_) => "CharLit",
+        ast.Kind.BoolLit(_) => "BoolLit",
+        ast.Kind.NullLit => "NullLit",
+        ast.Kind.Name(_) => "Name",
+        ast.Kind.DotName(_) => "DotName",
+        ast.Kind.Field(_) => "Field",
+        ast.Kind.Index(_) => "Index",
+        ast.Kind.SliceExpr(_) => "SliceExpr",
+        ast.Kind.RawGroup(_) => "RawGroup",
+        ast.Kind.Call(_) => "Call",
+        ast.Kind.BuiltinCall(_) => "BuiltinCall",
+        ast.Kind.Unary(_) => "Unary",
+        ast.Kind.Try(_) => "Try",
+        ast.Kind.Binary(_) => "Binary",
+        ast.Kind.Cast(_) => "Cast",
+        ast.Kind.StructLit(_) => "StructLit",
+        ast.Kind.FieldInit(_) => "FieldInit",
+        ast.Kind.ArrayLit(_) => "ArrayLit",
+        ast.Kind.Tuple(_) => "Tuple",
+        ast.Kind.Paren(_) => "Paren",
+        ast.Kind.Block(_) => "Block",
+        ast.Kind.If(_) => "If",
+        ast.Kind.MatchArm(_) => "MatchArm",
+        ast.Kind.Match(_) => "Match",
+        ast.Kind.Select(_) => "Select",
+        ast.Kind.SelectArm(_) => "SelectArm",
+        ast.Kind.Is(_) => "Is",
+        ast.Kind.While(_) => "While",
+        ast.Kind.For(_) => "For",
+        ast.Kind.Loop(_) => "Loop",
+        ast.Kind.Measure(_) => "Measure",
+        ast.Kind.Break(_) => "Break",
+        ast.Kind.Continue => "Continue",
+        ast.Kind.Return(_) => "Return",
+        ast.Kind.Capture(_) => "Capture",
+        ast.Kind.Closure(_) => "Closure",
+        ast.Kind.Quote(_) => "Quote",
+        ast.Kind.QuoteTok(_) => "QuoteTok",
+        ast.Kind.QuoteGroup(_) => "QuoteGroup",
+        ast.Kind.QuoteSplice(_) => "QuoteSplice",
+        ast.Kind.QuoteRepeat(_) => "QuoteRepeat",
+        ast.Kind.FieldDecl(_) => "FieldDecl",
+        ast.Kind.StructType(_) => "StructType",
+        ast.Kind.VariantDecl(_) => "VariantDecl",
+        ast.Kind.EnumType(_) => "EnumType",
+        ast.Kind.UnionType(_) => "UnionType",
+        ast.Kind.InterfaceType(_) => "InterfaceType",
+        ast.Kind.DynType(_) => "DynType",
+        ast.Kind.DynConvert(_) => "DynConvert",
+        ast.Kind.PtrType(_) => "PtrType",
+        ast.Kind.ArrayType(_) => "ArrayType",
+        ast.Kind.SliceType(_) => "SliceType",
+        ast.Kind.OptionalType(_) => "OptionalType",
+        ast.Kind.UnitType(_) => "UnitType",
+        ast.Kind.DistinctType(_) => "DistinctType",
+        ast.Kind.ErrorUnionType(_) => "ErrorUnionType",
+        ast.Kind.FnTypeExpr(_) => "FnTypeExpr",
+        ast.Kind.Let(_) => "Let",
+        ast.Kind.Var(_) => "Var",
+        ast.Kind.Assign(_) => "Assign",
+        ast.Kind.ExprStmt(_) => "ExprStmt",
+        ast.Kind.Defer(_) => "Defer",
+        ast.Kind.ErrDefer(_) => "ErrDefer",
+        ast.Kind.ConstStmt(_) => "ConstStmt",
+        ast.Kind.WildPat => "WildPat",
+        ast.Kind.BindPat(_) => "BindPat",
+        ast.Kind.LitPat(_) => "LitPat",
+        ast.Kind.EnumPat(_) => "EnumPat",
+        ast.Kind.FieldPat(_) => "FieldPat",
+        ast.Kind.StructPat(_) => "StructPat",
+        ast.Kind.TuplePat(_) => "TuplePat",
+        ast.Kind.OrPat(_) => "OrPat",
+    }
+}
+
+/// `n`, or the operand of the invisible parenthesis it is (D-174).
+pub fn visible_node(ar: &Ast, n: NodeId) NodeId {
+    var cur = n
+    while true {
+        let node = ar.get(cur) ?? break
+        match node.kind {
+            ast.Kind.Paren(p) => {
+                if not p.invisible { break }
+                cur = p.inner
+            },
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// The `NodeKind` variant of `n`.
+pub fn node_kind_name(ar: &Ast, n: NodeId) []u8 {
+    let name = class_name(ar, n)
+    if name == "SliceExpr" { return "Slice" }
+    if name == "FnTypeExpr" { return "FnType" }
+    if name_index(&NODE_KIND_NAMES, name) < 0 { return "Name" }
+    name
+}
+
+/// The `Ast(kind)` of child `node` of `a`.
+pub fn child(ar: &Ast, c: &Code, a: &MAst, kind: u8, node: NodeId) Abort!MAst {
+    let f = c.frags.get(a.frag as usize)?
+    let sp = ar.span(node)?
+    let (lo, hi) = frag_slots(f, sp)
+    Ok(mast(kind, visible_node(ar, node), a.frag, lo, hi, NONE))
+}
+
+/// `node.children`: the sub-nodes in source order with their kinds.
+pub fn children(ar: &Ast, c: &Code, a: &MAst, out: &mut List(MAst)) Abort!void {
+    var kids = List((u8, NodeId)).init(out.alloc)
+    let r = child_nodes(ar, a.node, &mut kids)
+    var r2 = r
+    if r2.is_ok() {
+        for kn in kids.as_slice() {
+            let (k, n) = kn
+            match child(ar, c, a, k, n) {
+                Ok(m) => match out.push(m) { Ok(_) => {}, Err(_) => { r2 = Err(Abort.Internal) } },
+                Err(e) => { r2 = Err(e) },
+            }
+            if not r2.is_ok() { break }
+        }
+    }
+    kids.deinit()
+    r2
+}
+
+pub fn kid(out: &mut List((u8, NodeId)), k: u8, n: NodeId) Abort!void {
+    oom(out.push((k, n)))
+}
+
+pub fn kid_opt(out: &mut List((u8, NodeId)), k: u8, n: ?NodeId) Abort!void {
+    match n { Some(x) => kid(out, k, x), None => Ok() }
+}
+
+pub fn kids(ar: &Ast, out: &mut List((u8, NodeId)), k: u8, r: Range) Abort!void {
+    for x in ar.list(r) { kid(out, k, x)? }
+    Ok()
+}
+
+/// The (AstKind, node) children of `n` in source order.
+pub fn child_nodes(ar: &Ast, n: NodeId, out: &mut List((u8, NodeId))) Abort!void {
+    let node = *ar.get(n)?
+    match node.kind {
+        ast.Kind.Field(x) => kid(out, AK_EXPR, x.base)?,
+        ast.Kind.Index(x) => {
+            kid(out, AK_EXPR, x.base)?
+            kid(out, AK_EXPR, x.index)?
+        },
+        ast.Kind.SliceExpr(x) => {
+            kid(out, AK_EXPR, x.base)?
+            kid_opt(out, AK_EXPR, x.lo)?
+            kid_opt(out, AK_EXPR, x.hi)?
+        },
+        ast.Kind.Call(x) => {
+            kid(out, AK_EXPR, x.callee)?
+            kids(ar, out, AK_EXPR, x.args)?
+        },
+        ast.Kind.BuiltinCall(x) => {
+            kids(ar, out, AK_EXPR, x.args)?
+            for kw in ar.list(x.kwargs) {
+                if ar.get(kw)?.kind is ast.Kind.KwArg(a) {
+                    kid(out, AK_EXPR, a.value)?
+                }
+            }
+        },
+        ast.Kind.Unary(x) => kid(out, AK_EXPR, x.operand)?,
+        ast.Kind.Try(x) => kid(out, AK_EXPR, x.operand)?,
+        ast.Kind.Binary(x) => {
+            kid(out, AK_EXPR, x.lhs)?
+            kid(out, AK_EXPR, x.rhs)?
+        },
+        ast.Kind.Cast(x) => {
+            kid(out, AK_EXPR, x.expr)?
+            kid(out, AK_TYPE, x.ty)?
+        },
+        ast.Kind.StructLit(x) => {
+            kid(out, AK_TYPE, x.ty)?
+            for fi in ar.list(x.fields) {
+                if ar.get(fi)?.kind is ast.Kind.FieldInit(f) {
+                    kid(out, AK_EXPR, f.value)?
+                }
+            }
+        },
+        ast.Kind.ArrayLit(x) => kids(ar, out, AK_EXPR, x.elems)?,
+        ast.Kind.Tuple(x) => kids(ar, out, AK_EXPR, x.elems)?,
+        ast.Kind.Paren(x) => kid(out, AK_EXPR, x.inner)?,
+        ast.Kind.Block(x) => {
+            kids(ar, out, AK_STMT, x.stmts)?
+            kid_opt(out, AK_EXPR, x.tail)?
+        },
+        ast.Kind.If(x) => {
+            kid(out, AK_EXPR, x.cond)?
+            kid(out, AK_BLOCK, x.then)?
+            if x.else_ is Some(e) {
+                let is_block = match ar.get(e)?.kind {
+                    ast.Kind.Block(_) => true,
+                    _ => false,
+                }
+                kid(out, if is_block { AK_BLOCK } else { AK_EXPR }, e)?
+            }
+        },
+        ast.Kind.Match(x) => {
+            kid(out, AK_EXPR, x.scrutinee)?
+            for arm in ar.list(x.arms) {
+                if ar.get(arm)?.kind is ast.Kind.MatchArm(m) {
+                    kid(out, AK_PATTERN, m.pattern)?
+                    kid(out, AK_EXPR, m.body)?
+                }
+            }
+        },
+        ast.Kind.Select(x) => {
+            for arm in ar.list(x.arms) {
+                if ar.get(arm)?.kind is ast.Kind.SelectArm(s) {
+                    if s.pattern is Some(pat) { kid(out, AK_PATTERN, pat)? }
+                    if s.head is Some(h) { kid(out, AK_EXPR, h)? }
+                    kid(out, AK_EXPR, s.body)?
+                }
+            }
+        },
+        ast.Kind.Is(x) => {
+            kid(out, AK_EXPR, x.scrutinee)?
+            kid(out, AK_PATTERN, x.pattern)?
+        },
+        ast.Kind.While(x) => {
+            kid(out, AK_EXPR, x.cond)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.For(x) => {
+            kid(out, AK_PATTERN, x.pattern)?
+            kid(out, AK_EXPR, x.iter)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.Loop(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.Measure(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.Break(x) => kid_opt(out, AK_EXPR, x.value)?,
+        ast.Kind.Return(x) => kid_opt(out, AK_EXPR, x.value)?,
+        ast.Kind.Closure(x) => {
+            param_types(ar, out, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+            kid(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.StructType(x) => {
+            field_types(ar, out, x.fields)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.UnionType(x) => {
+            field_types(ar, out, x.fields)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.EnumType(x) => {
+            kid_opt(out, AK_TYPE, x.tag_ty)?
+            for v in ar.list(x.variants) {
+                if ar.get(v)?.kind is ast.Kind.VariantDecl(d) {
+                    kid_opt(out, AK_TYPE, d.payload)?
+                }
+            }
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.PtrType(x) => kid(out, AK_TYPE, x.pointee)?,
+        ast.Kind.ArrayType(x) => {
+            kid(out, AK_EXPR, x.length)?
+            kid(out, AK_TYPE, x.elem)?
+        },
+        ast.Kind.SliceType(x) => kid(out, AK_TYPE, x.elem)?,
+        ast.Kind.OptionalType(x) => kid(out, AK_TYPE, x.inner)?,
+        // The symbols after `in` are no names: only the number type is a child.
+        ast.Kind.UnitType(x) => kid(out, AK_TYPE, x.base)?,
+        ast.Kind.DistinctType(x) => {
+            kid_opt(out, AK_EXPR, x.niche)?
+            kid_opt(out, AK_EXPR, x.scale)?
+            kid(out, AK_TYPE, x.base)?
+        },
+        ast.Kind.DynType(x) => kid(out, AK_TYPE, x.iface)?,
+        ast.Kind.DynConvert(x) => {
+            kid(out, AK_TYPE, x.iface)?
+            kid(out, AK_EXPR, x.arg)?
+        },
+        ast.Kind.ErrorUnionType(x) => {
+            kid_opt(out, AK_TYPE, x.error)?
+            kid(out, AK_TYPE, x.ok)?
+        },
+        ast.Kind.FnTypeExpr(x) => {
+            kids(ar, out, AK_TYPE, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+        },
+        ast.Kind.Let(x) => {
+            kid(out, AK_PATTERN, x.pattern)?
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid(out, AK_EXPR, x.value)?
+            kid_opt(out, AK_PATTERN, x.else_bind)?
+            kid_opt(out, AK_BLOCK, x.else_)?
+        },
+        ast.Kind.Var(x) => {
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.Assign(x) => {
+            kid(out, AK_EXPR, x.target)?
+            kid(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.ExprStmt(x) => kid(out, AK_EXPR, x.expr)?,
+        ast.Kind.Defer(x) => {
+            let is_block = match ar.get(x.body)?.kind {
+                ast.Kind.Block(_) => true,
+                _ => false,
+            }
+            kid(out, if is_block { AK_BLOCK } else { AK_EXPR }, x.body)?
+        },
+        ast.Kind.ErrDefer(x) => kid(out, AK_EXPR, x.call)?,
+        ast.Kind.ConstStmt(x) => kid(out, AK_ITEM, x.decl)?,
+        ast.Kind.FnDecl(x) => {
+            param_types(ar, out, x.params)?
+            kid_opt(out, AK_TYPE, x.ret)?
+            kid_opt(out, AK_BLOCK, x.body)?
+        },
+        ast.Kind.ConstDecl(x) => {
+            kid_opt(out, AK_TYPE, x.ty)?
+            kid_opt(out, AK_EXPR, x.value)?
+        },
+        ast.Kind.InterfaceType(x) => {
+            kids(ar, out, AK_TYPE, x.embeds)?
+            kids(ar, out, AK_ITEM, x.decls)?
+        },
+        ast.Kind.ExternBlock(x) => kids(ar, out, AK_ITEM, x.fns)?,
+        ast.Kind.TestDecl(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.ComptimeItem(x) => kid(out, AK_BLOCK, x.body)?,
+        ast.Kind.MacroItem(x) => kid(out, AK_EXPR, x.expr)?,
+        ast.Kind.LitPat(x) => kid(out, AK_EXPR, x.value)?,
+        ast.Kind.EnumPat(x) => {
+            kid(out, AK_EXPR, x.path)?
+            kid_opt(out, AK_PATTERN, x.sub)?
+        },
+        ast.Kind.StructPat(x) => {
+            kid(out, AK_EXPR, x.path)?
+            for fp in ar.list(x.fields) {
+                if ar.get(fp)?.kind is ast.Kind.FieldPat(f) {
+                    kid(out, AK_PATTERN, f.pattern)?
+                }
+            }
+        },
+        ast.Kind.TuplePat(x) => kids(ar, out, AK_PATTERN, x.elems)?,
+        ast.Kind.OrPat(x) => kids(ar, out, AK_PATTERN, x.alts)?,
+        _ => {},
+    }
+    Ok()
+}
+
+pub fn param_types(ar: &Ast, out: &mut List((u8, NodeId)), r: Range) Abort!void {
+    for p in ar.list(r) {
+        if ar.get(p)?.kind is ast.Kind.Param(x) {
+            kid(out, AK_TYPE, x.ty)?
+        }
+    }
+    Ok()
+}
+
+pub fn field_types(ar: &Ast, out: &mut List((u8, NodeId)), r: Range) Abort!void {
+    for f in ar.list(r) {
+        if ar.get(f)?.kind is ast.Kind.FieldDecl(x) {
+            kid(out, AK_TYPE, x.ty)?
+        }
+    }
+    Ok()
+}
+
+/// The identifier token of a name expression or binding pattern.
+pub fn as_ident(ar: &Ast, c: &Code, a: &MAst) ?u32 {
+    let node = ar.get(a.node)?
+    match node.kind {
+        ast.Kind.Name(_) => {},
+        ast.Kind.BindPat(_) => {},
+        _ => return None,
+    }
+    slot_tok(c, c.frags.get(a.frag as usize)?, node.span.start)
+}
+
+pub fn is_literal_kind(k: Kind) bool {
+    lexer.kis(k, Kind.Int) or
+        lexer.kis(k, Kind.Float) or
+        lexer.kis(k, Kind.Str) or
+        lexer.kis(k, Kind.Char)
+}
+
+/// The literal token of a literal expression or pattern (D-176, D-179).
+pub fn as_lit(ds: &Diagnostics, tk: &TokenArena, ar: &Ast, c: &Code, a: &MAst) ?u32 {
+    var n = a.node
+    if ar.get(n)?.kind is ast.Kind.LitPat(p) {
+        n = p.value
+    }
+    let node = ar.get(n)?
+    let lit = match node.kind {
+        ast.Kind.IntLit(_) => true,
+        ast.Kind.FloatLit(_) => true,
+        ast.Kind.StrLit(_) => true,
+        ast.Kind.CharLit(_) => true,
+        ast.Kind.BoolLit(_) => true,
+        ast.Kind.NullLit => true,
+        _ => false,
+    }
+    if not lit { return None }
+    let m = slot_tok(c, c.frags.get(a.frag as usize)?, node.span.start)?
+    let tok = tk.get(c.tok(m)?.tok)?
+    if is_literal_kind(tok.kind) { return Some(m) }
+    let text = ds.get_text(tok.text)
+    if lexer.kis(tok.kind, Kind.Kw) and (text == "true" or text == "false" or text == "null") {
+        return Some(m)
+    }
+    None
+}
+
+/// The callee and arguments of a call; false if `a` is no call.
+pub fn as_call(ar: &Ast, c: &Code, a: &MAst, callee: &mut MAst, args: &mut List(MAst)) Abort!bool {
+    let node = *ar.get(a.node)?
+    let call = match node.kind { ast.Kind.Call(x) => x, _ => return Ok(false) }
+    for x in ar.list(call.args) {
+        if args.push(child(ar, c, a, AK_EXPR, x)?) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    *callee = child(ar, c, a, AK_EXPR, call.callee)?
+    Ok(true)
+}
+
+/// (operator token, lhs, rhs) of a binary expression.
+pub fn as_binary(ar: &Ast, c: &Code, a: &MAst) Abort!?(u32, MAst, MAst) {
+    let node = *ar.get(a.node)?
+    let b = match node.kind { ast.Kind.Binary(x) => x, _ => return Ok(None) }
+    let ops = b.op_span ?? return Ok(None)
+    let f = c.frags.get(a.frag as usize)?
+    let op = slot_tok(c, f, ops.start) ?? return Ok(None)
+    Ok(Some((op, child(ar, c, a, AK_EXPR, b.lhs)?, child(ar, c, a, AK_EXPR, b.rhs)?)))
+}
+
+/// (base, name token) of a field access.
+pub fn as_field(ar: &Ast, c: &Code, a: &MAst) Abort!?(MAst, u32) {
+    let node = *ar.get(a.node)?
+    let fl = match node.kind { ast.Kind.Field(x) => x, _ => return Ok(None) }
+    let f = c.frags.get(a.frag as usize)?
+    let name = slot_tok(c, f, fl.name_span.start) ?? return Ok(None)
+    Ok(Some((child(ar, c, a, AK_EXPR, fl.base)?, name)))
+}
+
+/// A code value as the interpreter holds one (charmi0's `object` of
+/// `canonical` / `display` / `value_size`).
+pub const CodeVal = enum {
+    Tokens(u32),
+    Tok(u32),
+    Group(u32),
+    Ast(MAst),
+    Span(Span),
+}
+
+/// The invisible group an `Ast(K)` splice inserts (D-174).
+pub fn ast_group(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    a: &mut MAst,
+    fallback: Span,
+) Abort!u32 {
+    let toks = ast_to_tokens(c, a)?
+    var first = fallback
+    var last = fallback
+    let n = c.length(toks)
+    if n > 0 {
+        first = tree_first_span(tk, c, c.tree(toks, 0)?)
+        last = tree_last_span(tk, c, c.tree(toks, n -% 1)?)
+    }
+    let kind = ds.text(ast_kind_name(a.kind))?
+    new_group(c, 3, toks, NONE, NONE, first, last, false, kind)
+}
+
+/// `tokens_size` of a code value (a token: 1).
+pub fn value_size(c: &mut Code, v: &mut CodeVal) Abort!i64 {
+    match v {
+        CodeVal.Tokens(t) => tokens_size(c, *t),
+        CodeVal.Ast(a) => {
+            let t = ast_to_tokens(c, a)?
+            tokens_size(c, t)
+        },
+        CodeVal.Group(g) => tree_size(c, group_tree(*g)),
+        _ => Ok(1),
+    }
+}
+
+/// The memoized key of an `Ast(K)`: the parsed value, kind, class, slots.
+pub fn ast_key(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    ar: &Ast,
+    c: &mut Code,
+    a: &mut MAst,
+) Abort!Text {
+    if a.has_key { return Ok(a.key) }
+    let f = *c.frags.get(a.frag as usize)?
+    let src = tokens_key(ds, tk, c, f.source)?
+    var b = List(u8).init(ds.alloc())
+    var out = List(u8).init(ds.alloc())
+    let r = ast_key_text(ds, ar, a, src, &mut b, &mut out)
+    b.deinit()
+    let t = match r { Ok(_) => ds.text(&out), Err(e) => Err(e) }
+    out.deinit()
+    a.key = t?
+    a.has_key = true
+    Ok(a.key)
+}
+
+pub fn ast_key_text(
+    ds: &Diagnostics,
+    ar: &Ast,
+    a: &MAst,
+    src: Text,
+    b: &mut List(u8),
+    out: &mut List(u8),
+) Abort!void {
+    put(b, "a")?
+    put(b, ast_kind_name(a.kind))?
+    put(b, ":")?
+    put(b, node_kind_name(ar, a.node))?
+    put(b, ":")?
+    put_u64(b, a.lo as u64)?
+    put(b, "-")?
+    put_u64(b, a.hi as u64)?
+    put(b, "<")?
+    put(b, ds.get_text(src))?
+    put(b, ">")?
+    compact(&b, out)
+}
+
+/// The canonical key text of a code value (D-177, D-179) into `out`.
+pub fn canonical(
+    ds: &mut Diagnostics,
+    tk: &TokenArena,
+    ar: &Ast,
+    c: &mut Code,
+    v: &mut CodeVal,
+    out: &mut List(u8),
+) Abort!void {
+    match v {
+        CodeVal.Tokens(t) => {
+            let k = tokens_key(ds, tk, c, *t)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Tok(m) => tok_key(ds, tk, c, *m, out),
+        CodeVal.Group(g) => {
+            let k = group_key(ds, tk, c, *g)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Ast(a) => {
+            let k = ast_key(ds, tk, ar, c, a)?
+            put(out, ds.get_text(k))
+        },
+        CodeVal.Span(s) => {
+            put(out, "s")?
+            span_key(ds, *s, out)
+        },
+    }
+}
+
+/// A code value as messages and hovers show it, cut to `limit` characters.
+pub fn display(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    v: &mut CodeVal,
+    limit: i64,
+    out: &mut List(u8),
+) Abort!void {
+    var b = List(u8).init(ds.alloc())
+    let r = display_text(ds, tk, c, v, limit, &mut b)
+    let r2 = match r { Ok(_) => cut(&b, limit, out), Err(e) => Err(e) }
+    b.deinit()
+    r2
+}
+
+pub fn display_text(
+    ds: &Diagnostics,
+    tk: &TokenArena,
+    c: &mut Code,
+    v: &mut CodeVal,
+    limit: i64,
+    b: &mut List(u8),
+) Abort!void {
+    match v {
+        CodeVal.Tokens(t) => {
+            put(b, "quote { ")?
+            text_prefix(ds, tk, c, *t, limit, b)?
+            put(b, " }")
+        },
+        CodeVal.Tok(m) => {
+            put(b, "`")?
+            put(b, tok_text(ds, tk, c, *m))?
+            put(b, "`")
+        },
+        CodeVal.Group(g) => {
+            let l = c.new_list()?
+            c.list_push(l, group_tree(*g))?
+            let t = c.add_val(mtokens(l, 0, 1, false, NO_SPAN))?
+            text_prefix(ds, tk, c, t, limit, b)
+        },
+        CodeVal.Ast(a) => {
+            put(b, "Ast(.")?
+            put(b, ast_kind_name(a.kind))?
+            put(b, ") { ")?
+            let t = ast_to_tokens(c, a)?
+            text_prefix(ds, tk, c, t, limit, b)?
+            put(b, " }")
+        },
+        CodeVal.Span(s) => {
+            put(b, file_name(ds, s.file))?
+            put(b, ":")?
+            put_u64(b, ds.line(s) as u64)?
+            put(b, ":")?
+            put_u64(b, ds.col(s) as u64)
+        },
+    }
+}
+
+/// `text` cut to `limit` characters (code points) with `...`.
+pub fn cut(text: []u8, limit: i64, out: &mut List(u8)) Abort!void {
+    var n: i64 = 0
+    var i: usize = 0
+    while i < text.len {
+        if (text[i] & 0xC0) != 0x80 { n +%= 1 }
+        i +%= 1
+    }
+    if n <= limit { return put(out, text) }
+    let keep = limit -% 3
+    var seen: i64 = 0
+    i = 0
+    while i < text.len {
+        if (text[i] & 0xC0) != 0x80 {
+            if seen == keep { break }
+            seen +%= 1
+        }
+        i +%= 1
+    }
+    put(out, text.slice(0, i) ?? "")?
+    put(out, "...")
+}

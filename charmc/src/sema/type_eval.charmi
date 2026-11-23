@@ -28,10 +28,38 @@ import sema.member_sigs
 import sema.soft_types
 import sema.state
 import sema.state.Checker
+import sema.state_report.report_once_full
+import sema.state_say.push_type
+import sema.type_eval_fn.eval_fn_type
+import sema.type_eval_fn.inferred_length_error
+import sema.type_eval_fn.lent_topic
+import sema.type_eval_fn.underscore_length
+import sema.type_eval_lookup.Entry
+import sema.type_eval_lookup.comptime_eval_int
+import sema.type_eval_lookup.comptime_eval_type
+import sema.type_eval_lookup.const_type_value
+import sema.type_eval_lookup.import_of
+import sema.type_eval_lookup.lookup_name
+import sema.type_eval_lookup.lookup_sym
+import sema.type_eval_lookup.lookup_type_name
+import sema.type_eval_lookup.module_member
+import sema.type_eval_lookup.module_member_sym
+import sema.type_eval_lookup.report_interface_as_type
+import sema.type_eval_lookup.scope_entry
+import sema.type_eval_lookup.type_code_callee
+import sema.type_eval_range.eval_range_type
+import sema.type_eval_range.eval_vector_type
+import sema.type_eval_range.index_type
+import sema.type_eval_range.push_bound
+import sema.type_eval_units.eval_unit_type
 import sema.type_path
 import sema.types
 import sema.types.Bound
 import sema.types.Ty
+import sema.types_preds.constraint_of
+import sema.types_preds.is_interface
+import sema.types_preds.primitive
+import sema.types_walk.type_parts
 import sema.unit_symbols
 import sema.visibility
 import std.collections.List
@@ -40,8 +68,8 @@ import support.ids
 import support.ids.SymId
 import support.ids.TypeId
 
-const NO_LABELS: [0]Label = []
-const NO_NOTES: [0]Text = []
+pub const NO_LABELS: [0]Label = []
+pub const NO_NOTES: [0]Text = []
 
 pub const MAX_ARG_TEXT: usize = 48
 
@@ -101,9 +129,9 @@ pub fn clip_text(text: []u8, limit: usize, out: &mut List(u8)) Abort!void {
     out.extend_from_slice("...")
 }
 
-fn txt(ck: &mut Checker, s: []u8) Abort!Text { ck.ds.text(s) }
+pub fn txt(ck: &mut Checker, s: []u8) Abort!Text { ck.ds.text(s) }
 
-fn err_plain(
+pub fn err_plain(
     ck: &mut Checker,
     code: []u8,
     msg: Text,
@@ -115,7 +143,7 @@ fn err_plain(
     Ok(core.ERR)
 }
 
-fn err_help(
+pub fn err_help(
     ck: &mut Checker,
     code: []u8,
     msg: Text,
@@ -153,7 +181,7 @@ fn source_text(ck: &mut Checker, sp: Span) Abort!Text {
     trycoalesce.source_text_of(ck, sp)
 }
 
-fn kind_name(res: &Resolve, sym: SymId) u8 {
+pub fn kind_name(res: &Resolve, sym: SymId) u8 {
     // an ambiguous name (N0204 reported): silently erroneous
     if sym == resolve.ERROR_SYM { return 3 }
     match res.sym(sym) {
@@ -225,7 +253,7 @@ pub fn symbol_type(ck: &mut Checker, sym: SymId, span: Span, text: Text) Abort!T
 
 pub fn name_exists(ck: &mut Checker, name: []u8, owner: ?TypeId, scope: ?Scope) Abort!bool {
     if user_name_exists(ck, name, owner, scope)? { return Ok(true) }
-    if types.primitive(name).is_some() { return Ok(true) }
+    if primitive(name).is_some() { return Ok(true) }
     for n in BUILTIN_TYPE_NAMES { if n == name { return Ok(true) } }
     for n in META_TYPE_NAMES { if n == name { return Ok(true) } }
     Ok(name == "Env")
@@ -322,7 +350,7 @@ pub fn is_type_like(ck: &mut Checker, e0: NodeId, owner: ?TypeId, scope: ?Scope)
     }
 }
 
-fn is_unit_op(op: Op) bool { op == Op.Mul or op == Op.Div }
+pub fn is_unit_op(op: Op) bool { op == Op.Mul or op == Op.Div }
 
 // Whether `e` is the literal `1` (the numerator of `1 / Seconds`).
 fn is_one_literal(a: &ast.Ast, e: NodeId) bool {
@@ -333,7 +361,7 @@ fn is_one_literal(a: &ast.Ast, e: NodeId) bool {
 }
 
 /// `1`, or a left-to-right product of 1s (`1 * 1`, `1 * 1 / 1`): no scale.
-fn is_one(a: &ast.Ast, e: NodeId) bool {
+pub fn is_one(a: &ast.Ast, e: NodeId) bool {
     var at = e
     loop {
         match &(*(a.get(unparen(a, at)) ?? return false)).kind {
@@ -348,7 +376,7 @@ fn is_one(a: &ast.Ast, e: NodeId) bool {
 
 // Whether `e` is a number literal (`2`, `0.5`) or a product of them written
 // left to right (`60 * 60`, `1000 / 3`).
-fn is_number(a: &ast.Ast, e: NodeId) bool {
+pub fn is_number(a: &ast.Ast, e: NodeId) bool {
     var at = e
     loop {
         match &(*(a.get(unparen(a, at)) ?? return false)).kind {
@@ -372,139 +400,10 @@ fn is_literal_number(a: &ast.Ast, e: NodeId) bool {
 
 // `A * B`, `A / B` and `1 / B` of units in a type (D-3021): the product
 // unit, or the base when the units cancel.
-fn eval_unit_type(
-    ck: &mut Checker,
-    b: ast.Binary,
-    span: Span,
-    owner: ?TypeId,
-    scope: ?Scope,
-) Abort!TypeId {
-    // `1 * U`, `U * 1`, `U / 1` are `U`: the number 1 is no scale (`1 / U` is per `U`).
-    let one_left = is_one(&ck.ast, b.lhs) and b.op == Op.Mul and not is_number(&ck.ast, b.rhs)
-    let one_right = is_one(&ck.ast, b.rhs) and not is_number(&ck.ast, b.lhs)
-    if one_left or one_right {
-        let unit_side = if one_left { b.rhs } else { b.lhs }
-        let ut = eval_type(ck, unit_side, owner, scope)?
-        if core.is_err(ut) { return Ok(core.ERR) }
-        if not ck.ts.is_unit(ut) { return not_a_unit(ck, ut, unit_side) }
-        return Ok(ut)
-    }
-    let num_left = is_number(&ck.ast, b.lhs) and not (is_one(&ck.ast, b.lhs) and b.op == Op.Div)
-    if num_left or is_number(&ck.ast, b.rhs) {
-        let unit_side = if num_left { b.rhs } else { b.lhs }
-        let ut = eval_type(ck, unit_side, owner, scope)?
-        if core.is_err(ut) { return Ok(core.ERR) }
-        if not ck.ts.is_unit(ut) { return not_a_unit(ck, ut, unit_side) }
-        return number_in_unit(ck, b, span, ut)
-    }
-    let rt = eval_type(ck, b.rhs, owner, scope)?
-    if core.is_err(rt) { return Ok(core.ERR) }
-    let lt: ?TypeId = if is_one(&ck.ast, b.lhs) {
-        None
-    } else {
-        Some(eval_type(ck, b.lhs, owner, scope)?)
-    }
-    if lt is Some(t) and core.is_err(t) { return Ok(core.ERR) }
-    let base = match ck.ts.distinct_of(rt) {
-        Some(d) => if ck.ts.is_unit(rt) { d.base } else { return not_a_unit(ck, rt, b.rhs) },
-        None => return not_a_unit(ck, rt, b.rhs),
-    }
-    let left = lt ?? base
-    // A left product that cancelled to the base (`S / S * M`) is a plain factor.
-    let cancelled = left == base and is_unit_product(&ck.ast, b.lhs)
-    if lt.is_some() and not ck.ts.is_unit(left) and not cancelled {
-        return not_a_unit(ck, left, b.lhs)
-    }
-    let left_base = match ck.ts.distinct_of(left) {
-        Some(d) => d.base,
-        None => base,  // `1 / Seconds`
-    }
-    if left_base != base {
-        state.say(ck, "units over different base types: `")?
-        state.say_ty(ck, left)?
-        state.say(ck, "` (`")?
-        state.say_ty(ck, left_base)?
-        state.say(ck, "`) and `")?
-        state.say_ty(ck, rt)?
-        state.say(ck, "` (`")?
-        state.say_ty(ck, base)?
-        state.say(ck, "`)")?
-        let msg = state.take(ck)?
-        let help = txt(ck, "declare both units over one base type, e.g. `distinct(.additive) f64`")?
-        return err_help(ck, "T1101", msg, Some(span), "a product of units needs one base", help)
-    }
-    distinct.unit_of(ck, base, left, rt, b.op == Op.Div, span)
-}
-
 // Whether `e` is a `*` or `/` (the product of units in a type).
-fn is_unit_product(a: &ast.Ast, e: NodeId) bool {
-    match &(*(a.get(unparen(a, e)) ?? return false)).kind {
-        Kind.Binary(x) => is_unit_op(x.op),
-        _ => false,
-    }
-}
-
-fn not_a_unit(ck: &mut Checker, t: TypeId, e: NodeId) Abort!TypeId {
-    state.say(ck, "`")?
-    state.say_ty(ck, t)?
-    state.say(ck, "` is not a unit of measure, so it has no `*` or `/` in a type")?
-    let msg = state.take(ck)?
-    let numeric = types.is_integer(&ck.ts, t) or types.is_float(&ck.ts, t)
-    let help = if numeric {
-        txt(
-            ck,
-            "units are `distinct(.additive)` types: `const Meters = distinct(.additive) f64`, then `Meters / Seconds`",
-        )?
-    } else {
-        // `[2]M / S` reads as `([2]M) / S`.
-        txt(
-            ck,
-            "`*` and `/` bind looser than `[N]`, `?` and `&`: parenthesise the unit, `[2](M / S)`, or name it, `const Speed = M / S`",
-        )?
-    }
-    err_help(ck, "I0002", msg, Some(node_span(&ck.ast, e)), "not a unit", help)
-}
-
 // `const A = 2 / S`, `S * 60` (T1101): a number in a unit of measure.  A
 // multiple of `S` is a unit with a `.scale` (D-3110), spelled with the
 // product as written when it is a scale's form (`k * U`, `U * k`, `U / k`).
-fn number_in_unit(ck: &mut Checker, b: ast.Binary, span: Span, unit: TypeId) Abort!TypeId {
-    defer var wb = List(u8).init(ck.alloc)
-    oom(wb.extend_from_slice(macro_check.source_text(&ck.ds, span)))?
-    let written = wb.as_slice()
-    state.say(ck, "`")?
-    state.say(ck, written)?
-    state.say(ck, "` is not a unit of measure: the unit `")?
-    state.say_ty(ck, unit)?
-    state.say(ck, "` has a number in it")?
-    let msg = state.take(ck)?
-    let base = (ck.ts.distinct_of(unit) ?? return Err(Abort.Internal)).base
-    if is_number(&ck.ast, b.lhs) and b.op == Op.Div {
-        // `k / U` is no scale's form.
-        state.say(ck, "a unit's only number is the `1` of `1 / ")?
-        state.say_ty(ck, unit)?
-        state.say(ck, "` (per `")?
-        state.say_ty(ck, unit)?
-        state.say(
-            ck,
-            "`); a multiple of a unit is a unit with a scale, `distinct(.additive, .scale = ",
-        )?
-        state.say_ty(ck, unit)?
-        state.say(ck, " * 2) ")?
-    } else {
-        state.say(
-            ck,
-            "a multiple of a unit is a unit with a scale: `distinct(.additive, .scale = ",
-        )?
-        state.say(ck, written)?
-        state.say(ck, ") ")?
-    }
-    state.say_ty(ck, base)?
-    state.say(ck, "`, converted with `.to`")?
-    let help = state.take(ck)?
-    err_help(ck, "T1101", msg, Some(span), "a number in a unit", help)
-}
-
 /// The function `e` calls when it is declared to return `type` -- a type
 /// constructor (spec 6.1, D-146) -- else None.
 pub fn ctor_symbol(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!?SymId {
@@ -663,7 +562,7 @@ pub fn index_base_value(ck: &mut Checker, e0: NodeId, scope: ?Scope) Abort!?Type
             ck.ds.push("no field `")?
             state.push_sym(ck, f.name)?
             ck.ds.push("` on type `")?
-            state.push_type(ck, bt)?
+            push_type(ck, bt)?
             ck.ds.push("`")?
             let msg = ck.ds.since(mk)
             let _ = err_plain(
@@ -755,7 +654,7 @@ pub fn type_of_type(ck: &mut Checker, e: NodeId) Abort!TypeId {
 /// Evaluate a type expression; an interface is N0005 (D-192).
 pub fn eval_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
     let t = eval_type_inner(ck, e, owner, scope)?
-    if not core.is_err(t) and types.is_interface(&ck.ts, t) {
+    if not core.is_err(t) and is_interface(&ck.ts, t) {
         let esp = node_span(&ck.ast, e)
         report_interface_as_type(ck, t, esp)?
         return Ok(core.ERR)
@@ -859,10 +758,10 @@ fn eval_optional_type(
             "use a type with values: `?i32`, not `?never`",
         )
     }
-    if types.type_parts(&ck.ts, inner, types.MAX_TYPE_PARTS)? >= types.MAX_TYPE_PARTS {
+    if type_parts(&ck.ts, inner, types.MAX_TYPE_PARTS)? >= types.MAX_TYPE_PARTS {
         let mk = ck.ds.mark()
         ck.ds.push("?")?
-        state.push_type(ck, inner)?
+        push_type(ck, inner)?
         let shown = ck.ds.since(mk)
         type_too_large_text(ck, shown, span)?
         return Ok(core.ERR)
@@ -912,11 +811,11 @@ fn eval_error_union_type(
         )
     }
     let pair = ck.ts.tuple(&[ok, er])?
-    if types.type_parts(&ck.ts, pair, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+    if type_parts(&ck.ts, pair, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
         let mk = ck.ds.mark()
-        state.push_type(ck, er)?
+        push_type(ck, er)?
         ck.ds.push("!")?
-        state.push_type(ck, ok)?
+        push_type(ck, ok)?
         let shown = ck.ds.since(mk)
         type_too_large_text(ck, shown, span)?
         return Ok(core.ERR)
@@ -1298,23 +1197,21 @@ fn eval_field_named(
         }
         return Ok(core.ERR)  // N0004 (reported), or unknown in the generic pre-check
     }
-    if ck.ts.param_of(b).is_some() and types.constraint_of(&ck.ts, b).is_some() {
+    if ck.ts.param_of(b).is_some() and constraint_of(&ck.ts, b).is_some() {
         // `W.Item` (phase 4g, D-195)
         return Ok(member_sigs.param_assoc_type(ck, b, fname, f.name_span)? ?? core.ERR)
     }
     if type_path.default_member(ck, b, fname, owner, scope, f.base)? is Some(t) {
         return Ok(t)  // the interface's default `Item` (D-197)
     }
-    if ck.v.prechecking > 0 and
-        core.is_opaque(&ck.ts, b) and
-        types.constraint_of(&ck.ts, b).is_none() {
+    if ck.v.prechecking > 0 and core.is_opaque(&ck.ts, b) and constraint_of(&ck.ts, b).is_none() {
         // `Svc.Roles` of an opaque `Svc` in the generic pre-check: an opaque type of its own, as `W.Item` (D-195)
         return type_path.item_param(ck, b, fname)
     }
     if not is_nominal(ck, b) {
         let mk = ck.ds.mark()
         ck.ds.push("associated items of `")?
-        state.push_type(ck, b)?
+        push_type(ck, b)?
         ck.ds.push("` are not supported yet")?
         let msg = ck.ds.since(mk)
         let _ = ck.ds.error_help(
@@ -1341,14 +1238,14 @@ fn eval_field_named(
             if is_variant {
                 let mk = ck.ds.mark()
                 ck.ds.push("expected a type, found the variant `")?
-                state.push_type(ck, b)?
+                push_type(ck, b)?
                 ck.ds.push(".")?
                 ck.ds.push(fname)?
                 ck.ds.push("`")?
                 let msg = ck.ds.since(mk)
                 let mh = ck.ds.mark()
                 ck.ds.push("the type is `")?
-                state.push_type(ck, b)?
+                push_type(ck, b)?
                 ck.ds.push("`")?
                 let help = ck.ds.since(mh)
                 return err_help(ck, "N0005", msg, Some(span), "not a type", help)
@@ -1357,7 +1254,7 @@ fn eval_field_named(
             ck.ds.push("no associated item named `")?
             ck.ds.push(fname)?
             ck.ds.push("` in `")?
-            state.push_type(ck, b)?
+            push_type(ck, b)?
             ck.ds.push("`")?
             let msg = ck.ds.since(mk)
             err_plain(
@@ -1379,7 +1276,7 @@ fn eval_field_named(
             }
             let mk = ck.ds.mark()
             ck.ds.push("expected a type, found `")?
-            state.push_type(ck, b)?
+            push_type(ck, b)?
             ck.ds.push(".")?
             ck.ds.push(fname)?
             ck.ds.push("`")?
@@ -1446,8 +1343,7 @@ pub fn eval_type_value(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scop
 /// `t` unless it has more than `MAX_TYPE_PARTS` parts: then C0002 and ERR
 /// (D-153).
 pub fn bounded_type(ck: &mut Checker, t: TypeId, span: Span) Abort!TypeId {
-    if core.is_err(t) or
-        types.type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? <= types.MAX_TYPE_PARTS {
+    if core.is_err(t) or type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? <= types.MAX_TYPE_PARTS {
         return Ok(t)
     }
     type_too_large(ck, t, span)?
@@ -1456,7 +1352,7 @@ pub fn bounded_type(ck: &mut Checker, t: TypeId, span: Span) Abort!TypeId {
 
 pub fn type_too_large(ck: &mut Checker, t: TypeId, span: Span) Abort!void {
     let mk = ck.ds.mark()
-    state.push_type(ck, t)?
+    push_type(ck, t)?
     let shown = ck.ds.since(mk)
     type_too_large_text(ck, shown, span)
 }
@@ -1553,7 +1449,7 @@ pub fn eval_error_set_type(
             ck,
             "declare the function using it with `!T` to infer a set that widens the instance's, or convert the error with `map_err`",
         )?
-        let _ = state.report_once_full(ck, "I0002", msg, span, label, NO_LABELS[..], Some(help))?
+        let _ = report_once_full(ck, "I0002", msg, span, label, NO_LABELS[..], Some(help))?
         return Ok(core.ERR)
     }
     if not error_set_nameable(ck, qual, span, scope)? { return Ok(core.ERR) }
@@ -1573,7 +1469,7 @@ pub fn error_set_nameable(ck: &mut Checker, qual: Text, span: Span, scope: ?Scop
             ck,
             "C code cannot know the variants or the tag of an inferred error set (they are not part of the language); extern signatures may use integers, floats, `bool` and raw pointers",
         )?
-        let _ = state.report_once_full(ck, "I0002", msg, span, label, &[], Some(help))?
+        let _ = report_once_full(ck, "I0002", msg, span, label, &[], Some(help))?
         return Ok(false)
     }
     // TEMP(8j): `self.sig_params is None`
@@ -1588,7 +1484,7 @@ pub fn error_set_nameable(ck: &mut Checker, qual: Text, span: Span, scope: ?Scop
             ck,
             "struct fields, enum payloads and constants (of a module or a type) are evaluated before any function body is checked, so they cannot use a set inferred from one: name an error enum",
         )?
-        let _ = state.report_once_full(ck, "I0002", msg, span, label, &[], Some(help))?
+        let _ = report_once_full(ck, "I0002", msg, span, label, &[], Some(help))?
         return Ok(false)
     }
     Ok(true)
@@ -1621,7 +1517,7 @@ pub fn is_vector_ctor(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope
     ctor_named(ck, e, "Vector", owner, scope)
 }
 
-fn call_args(a: &ast.Ast, e: NodeId) []NodeId {
+pub fn call_args(a: &ast.Ast, e: NodeId) []NodeId {
     match a.get(e) {
         Some(n) => match &n.kind {
             Kind.Call(c) => a.list(c.args),
@@ -1631,14 +1527,14 @@ fn call_args(a: &ast.Ast, e: NodeId) []NodeId {
     }
 }
 
-fn arg_at(ck: &Checker, e: NodeId, k: usize) NodeId {
+pub fn arg_at(ck: &Checker, e: NodeId, k: usize) NodeId {
     match call_args(&ck.ast, e).get(k) {
         Some(x) => *x,
         None => e,
     }
 }
 
-fn arity_error(
+pub fn arity_error(
     ck: &mut Checker,
     what: []u8,
     count: usize,
@@ -1653,454 +1549,6 @@ fn arity_error(
     ck.ds.push(if count == 1 { " was given" } else { " were given" })?
     let msg = ck.ds.since(mk)
     err_plain(ck, "T0101", msg, Some(span), label, help)
-}
-
-/// `Vector(N, T)` (spec 3.6; D-319): T1001 names the shape rule broken.
-pub fn eval_vector_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
-    let span = node_span(&ck.ast, e)
-    let nargs = call_args(&ck.ast, e).len
-    let a0 = arg_at(ck, e, 0)
-    let a1 = arg_at(ck, e, 1)
-    if nargs != 2 {
-        return arity_error(
-            ck,
-            "`Vector` takes 2 arguments (a lane count and a lane type)",
-            nargs,
-            span,
-            "expected `Vector(N, T)`",
-            "write both: `Vector(4, f32)`",
-        )
-    }
-    let nb = range_bound(ck, a0, owner, scope, "a `Vector` lane count")?
-    let elem = eval_type(ck, a1, owner, scope)?
-    let nv = nb ?? return Ok(core.ERR)
-    if core.is_err(elem) { return Ok(core.ERR) }
-    // lane counts past u64 are no vector shape either
-    let n: u64 = if nv.neg { 0 } else { u64.try_from(nv.mag) ?? 1000 }
-    var why = List(u8).init(ck.alloc)
-    let r = vector_check(ck, e, a0, a1, n, nv, elem, &mut why)
-    why.deinit()
-    r
-}
-
-fn vector_check(
-    ck: &mut Checker,
-    e: NodeId,
-    a0: NodeId,
-    a1: NodeId,
-    n: u64,
-    nv: Bound,
-    elem: TypeId,
-    why: &mut List(u8),
-) Abort!TypeId {
-    types.vector_shape_error(&ck.ts, n, elem, why)?
-    if why.len() == 0 {
-        let lanes = u32.try_from(n)?
-        return ck.ts.vector(lanes, elem)
-    }
-    var span = node_span(&ck.ast, a1)
-    var two = List(u8).init(ck.alloc)
-    let r = types.vector_shape_error(&ck.ts, 2, elem, &mut two)
-    let two_ok = two.len() == 0
-    two.deinit()
-    r?
-    if two_ok {
-        span = node_span(&ck.ast, a0)
-        if n >= 2 and n <= 64 and (n & (n - 1)) == 0 { span = node_span(&ck.ast, e) }
-    }
-    let mh = ck.ds.mark()
-    match ck.ts.kind(elem) {
-        Ty.Range(rt) => {
-            ck.ds.push("write `Vector(")?
-            push_bound(&mut ck.ds, nv)?
-            ck.ds.push(", ")?
-            state.push_type(ck, rt.base)?
-            ck.ds.push(")` (spec 3.6)")?
-        },
-        _ => {
-            ck.ds.push(
-                "lanes are integers of 8 to 64 bits (`usize` and `isize` too), `f32`, `f64` or `bool`; the lane count is a power of two from 2 to 64, and a vector holds at most 512 bits (spec 3.6)",
-            )?
-        },
-    }
-    let help = ck.ds.since(mh)
-    let mk = ck.ds.mark()
-    ck.ds.push("invalid vector type `Vector(")?
-    push_bound(&mut ck.ds, nv)?
-    ck.ds.push(", ")?
-    state.push_type(ck, elem)?
-    ck.ds.push(")`: ")?
-    ck.ds.push(&why)?
-    let msg = ck.ds.since(mk)
-    err_help(ck, "T1001", msg, Some(span), "not a vector shape", help)
-}
-
-fn push_bound(ds: &mut Diagnostics, b: Bound) Abort!void {
-    if b.neg and b.mag != 0 { ds.push("-")? }
-    match u64.try_from(b.mag) {
-        Some(v) => ds.push_u64(v),
-        // TEMP(8c): bigint text past 2^64
-        None => {
-            let hi = (b.mag / 10000000000000000000).truncate(u64)
-            let lo = (b.mag % 10000000000000000000).truncate(u64)
-            ds.push_u64(hi)?
-            push_padded(ds, lo)
-        },
-    }
-}
-
-fn push_padded(ds: &mut Diagnostics, v: u64) Abort!void {
-    var digits: [19]u8 = [48u8] ** 19
-    var x = v
-    var i: usize = 19
-    while i > 0 {
-        i -= 1
-        digits[i] = 48 +% (x % 10).truncate(u8)
-        x = x / 10
-    }
-    let all: []u8 = &digits
-    ds.push(all)
-}
-
-fn bound_lt(a: Bound, b: Bound) bool { types.bound_le(a, b) and not types.bound_eq(a, b) }
-
-/// `Range(T, lo, hi)` (spec 3; D-120): `T.MIN <= lo < hi <= T.MAX + 1`.
-pub fn eval_range_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
-    let span = node_span(&ck.ast, e)
-    let nargs = call_args(&ck.ast, e).len
-    let a0 = arg_at(ck, e, 0)
-    let a1 = arg_at(ck, e, 1)
-    let a2 = arg_at(ck, e, 2)
-    if nargs != 3 {
-        return arity_error(
-            ck,
-            "`Range` takes 3 arguments (a type and two bounds)",
-            nargs,
-            span,
-            "expected `Range(T, lo, hi)`",
-            "write all three: `Range(i32, 0, 10)`",
-        )
-    }
-    let base = eval_type(ck, a0, owner, scope)?
-    let lo = range_bound(ck, a1, owner, scope, "a `Range` bound")?
-    let hi = range_bound(ck, a2, owner, scope, "a `Range` bound")?
-    if core.is_err(base) { return Ok(core.ERR) }
-    let l = lo ?? return Ok(core.ERR)
-    let h = hi ?? return Ok(core.ERR)
-    if not types.is_integer(&ck.ts, base) or types.int_info(&ck.ts, base).is_none() {
-        let mk = ck.ds.mark()
-        ck.ds.push("`Range` takes an integer type, found `")?
-        state.push_type(ck, base)?
-        ck.ds.push("`")?
-        let msg = ck.ds.since(mk)
-        let help = txt(ck, "write `Range(u8, 0, 10)`")?
-        let a0sp = node_span(&ck.ast, a0)
-        return err_help(ck, "T0001", msg, Some(a0sp), "expected an integer type", help)
-    }
-    let mn = types.int_min(&ck.ts, base)
-    let mx = types.int_max(&ck.ts, base)
-    // hi - 1 (`last`); hi > lo >= MIN keeps it in range when valid
-    let empty = not bound_lt(l, h)
-    let last = bound_dec(h)
-    let out_of = bound_lt(l, mn) or bound_lt(mx, last)
-    if empty or out_of {
-        let mk = ck.ds.mark()
-        if empty {
-            ck.ds.push("`Range(")?
-        } else {
-            ck.ds.push("the bounds of `Range(")?
-        }
-        state.push_type(ck, base)?
-        ck.ds.push(", ")?
-        push_bound(&mut ck.ds, l)?
-        ck.ds.push(", ")?
-        push_bound(&mut ck.ds, h)?
-        if empty { ck.ds.push(")` has no values in `")? } else { ck.ds.push(")` exceed `")? }
-        state.push_type(ck, base)?
-        ck.ds.push("`")?
-        let msg = ck.ds.since(mk)
-        let ml = ck.ds.mark()
-        ck.ds.push("needs ")?
-        push_bound(&mut ck.ds, mn)?
-        ck.ds.push(" <= lo < hi <= ")?
-        push_bound(&mut ck.ds, bound_inc(mx))?
-        let label = ck.ds.since(ml)
-        let help = txt(
-            ck,
-            "`Range(T, lo, hi)` holds the values of `T` from `lo` up to, but not including, `hi`",
-        )?
-        let _ = ck.ds.error_full(
-            "T0401",
-            msg,
-            Some(span),
-            label,
-            NO_LABELS[..],
-            NO_NOTES[..],
-            Some(help),
-        )?
-        return Ok(core.ERR)
-    }
-    ck.ts.range(base, l, last)
-}
-
-fn bound_dec(b: Bound) Bound {
-    if b.neg { return Bound { neg: true, mag: b.mag.saturating_add(1) } }
-    if b.mag == 0 { return Bound { neg: true, mag: 1 } }
-    Bound { neg: false, mag: b.mag - 1 }
-}
-
-fn bound_inc(b: Bound) Bound {
-    if b.neg {
-        if b.mag <= 1 { return Bound { neg: false, mag: 0 } }
-        return Bound { neg: true, mag: b.mag - 1 }
-    }
-    Bound { neg: false, mag: b.mag.saturating_add(1) }
-}
-
-/// A bound of `Range(T, lo, hi)` (or a `Vector` lane count): an integer
-/// known at compile time (D-143).  None after reporting an error.
-pub fn range_bound(
-    ck: &mut Checker,
-    e: NodeId,
-    owner: ?TypeId,
-    scope: ?Scope,
-    what: []u8,
-) Abort!?Bound {
-    let sp = node_span(&ck.ast, e)
-    let doing: []u8 = if what == "a `Range` bound" {
-        "evaluating this `Range` bound"
-    } else {
-        "evaluating this `Vector` lane count"
-    }
-    let res = comptime_eval_int(ck, e, owner, scope, doing, None)? ?? return Ok(None)
-    let int_ty = res.ty == types.COMPTIME_INT or types.is_integer(&ck.ts, res.ty)
-    if res.is_int and int_ty { return Ok(Some(Bound { neg: res.neg, mag: res.mag })) }
-    if what != "a `Range` bound" {
-        let mk = ck.ds.mark()
-        ck.ds.push(what)?
-        ck.ds.push(" must be an integer known at compile time, found `")?
-        state.push_type(ck, res.ty)?
-        ck.ds.push("`")?
-        let msg = ck.ds.since(mk)
-        let help = txt(ck, "write `Vector(4, f32)` (spec 3.6)")?
-        let _ = err_help(ck, "T0001", msg, Some(sp), "expected an integer", help)?
-        return Ok(None)
-    }
-    let mk = ck.ds.mark()
-    ck.ds.push("the bounds of `Range` must be integers known at compile time, found `")?
-    state.push_type(ck, res.ty)?
-    ck.ds.push("`")?
-    let msg = ck.ds.since(mk)
-    let help = txt(ck, "write integer constants or comptime integer expressions")?
-    let _ = err_help(ck, "T0001", msg, Some(sp), "expected an integer", help)?
-    Ok(None)
-}
-
-/// `xs.Index` (spec 5.3; D-122): `Range(usize, 0, N)` for an array `[N]T`
-/// (also through references) or a vector.
-pub fn index_type(ck: &mut Checker, base: TypeId, span: Span, what: Text) Abort!TypeId {
-    var t = base
-    loop {
-        match ck.ts.kind(t) {
-            Ty.Ref(r) => { t = r.to },
-            _ => break,
-        }
-    }
-    match ck.ts.kind(t) {
-        Ty.Array(at) => {
-            if at.length == 0 {
-                let mk = ck.ds.mark()
-                ck.ds.push("`")?
-                ck.ds.push_text(what)?
-                ck.ds.push(".Index` of `")?
-                state.push_type(ck, t)?
-                ck.ds.push("` has no values")?
-                let msg = ck.ds.since(mk)
-                return err_plain(
-                    ck,
-                    "I0002",
-                    msg,
-                    Some(span),
-                    "an empty array has no index",
-                    "use a non-empty array, or avoid indexing an empty one",
-                )
-            }
-            let last = Bound { neg: false, mag: (at.length - 1) as u128 }
-            ck.ts.range(types.USIZE, Bound { neg: false, mag: 0 }, last)
-        },
-        Ty.Vector(v) => {
-            let last = Bound { neg: false, mag: (v.lanes as u128).saturating_sub(1) }
-            ck.ts.range(types.USIZE, Bound { neg: false, mag: 0 }, last)
-        },
-        Ty.Slice(_) => {
-            let mk = ck.ds.mark()
-            ck.ds.push("`")?
-            ck.ds.push_text(what)?
-            ck.ds.push(".Index` of the slice type `")?
-            state.push_type(ck, t)?
-            ck.ds.push("` is not supported")?
-            let msg = ck.ds.since(mk)
-            let help = txt(
-                ck,
-                "`xs.Index` of a slice would be a type depending on a run-time value; test the index instead (`if i < xs.len { xs[i] }`), or use `xs.get(i)`",
-            )?
-            err_help(
-                ck,
-                "I0002",
-                msg,
-                Some(span),
-                "a slice's length is only known at run time",
-                help,
-            )
-        },
-        _ => {
-            let mk = ck.ds.mark()
-            ck.ds.push("no associated item named `Index` in `")?
-            state.push_type(ck, t)?
-            ck.ds.push("`")?
-            let msg = ck.ds.since(mk)
-            let help = txt(ck, "`xs.Index` is the index type of an array `xs`")?
-            err_help(ck, "N0004", msg, Some(span), "not found", help)
-        },
-    }
-}
-
-/// `fn(A, B) R` (spec 3, D-090); `extern "c" fn(A, B) R` (D-333): a C
-/// function pointer whose parameters and result must be FFI-safe.
-pub fn eval_fn_type(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!TypeId {
-    let n = *ck.ast.get(e)?
-    let span = n.span
-    let ft = match &n.kind {
-        Kind.FnTypeExpr(x) => *x,
-        _ => return Err(Abort.Internal),
-    }
-    var params = List(TypeId).init(ck.alloc)
-    let r = fn_type_in(ck, ft, span, owner, scope, &mut params)
-    params.deinit()
-    r
-}
-
-fn fn_type_in(
-    ck: &mut Checker,
-    ft: ast.FnTypeExpr,
-    span: Span,
-    owner: ?TypeId,
-    scope: ?Scope,
-    params: &mut List(TypeId),
-) Abort!TypeId {
-    // only this type's own result may be `_`, not a nested `fn` type's
-    let hole_ok = ck.v.result_hole_ok
-    ck.v.result_hole_ok = false
-    var bad = false
-    let np = ft.params.len as usize
-    var pi: usize = 0
-    while pi < np {
-        let p = match ck.ast.list(ft.params).get(pi) {
-            Some(x) => *x,
-            None => break,
-        }
-        pi += 1
-        let pt = eval_type(ck, p, owner, scope)?
-        if core.is_err(pt) { bad = true }
-        params.push(pt)?
-    }
-    var ret = types.VOID
-    if ft.ret is Some(r) {
-        ret = if left_out_result(ck, r) {
-            if hole_ok { state.result_hole(ck)? } else { report_left_out_result(ck, r)? }
-        } else {
-            eval_type(ck, r, owner, scope)?
-        }
-        if core.is_err(ret) { bad = true }
-    }
-    if bad { return Ok(core.ERR) }
-    if ft.is_extern_c {
-        var k: usize = 0
-        while k < params.len() and k < np {
-            let pt = *params.get(k)?
-            let pn = match ck.ast.list(ft.params).get(k) {
-                Some(x) => *x,
-                None => break,
-            }
-            let psp = node_span(&ck.ast, pn)
-            if not ffi.check_ffi_type(ck, pt, Some(psp), false)? {
-                bad = true
-            }
-            k += 1
-        }
-        if ft.ret is Some(r) {
-            let rsp = node_span(&ck.ast, r)
-            if not ffi.check_ffi_type(ck, ret, Some(rsp), true)? { bad = true }
-        }
-        if bad { return Ok(core.ERR) }
-        let _ = escape_attrs.fn_type_promise(ck, ft, &params)?
-        return ck.ts.fn_type(&params, ret, ft.variadic, true)
-    }
-    if ft.variadic {
-        let msg = txt(ck, "variadic function types are not supported")?
-        let help = txt(
-            ck,
-            "only C function pointers may be variadic: `extern \"c\" fn(*u8, ...) i32`",
-        )?
-        return err_help(ck, "I0002", msg, Some(span), "not supported", help)
-    }
-    let noescape = escape_attrs.fn_type_promise(ck, ft, &params)?
-    ck.ts.promised_fn_type(&params, ret, false, false, noescape)
-}
-
-/// A `fn` type's result written `_` (not a pipeline topic lent to the type, D-133).
-fn left_out_result(ck: &Checker, r: NodeId) bool {
-    match underscore_length(&ck.ast, unparen(&ck.ast, r)) {
-        Some(hyg) => not lent_topic(ck, hyg),
-        None => false,
-    }
-}
-
-/// I0002 at a `fn(..) _` that is not a closure bound: only a closure checked against a bound has a body to take its
-/// result from (lane closure-bound-result, D-3031).
-fn report_left_out_result(ck: &mut Checker, r: NodeId) Abort!TypeId {
-    let span = node_span(&ck.ast, r)
-    let msg = txt(ck, "a `fn` type's result may be left out (`_`) only in a closure bound")?
-    let help = txt(
-        ck,
-        "write the result type (`fn(u32) u32`); in `comptime F: fn(&T) _, f: F` the result is the closure's, named `F.result` in the body",
-    )?
-    err_help(ck, "I0002", msg, Some(span), "result type left out", help)
-}
-
-/// The hygiene of an array length written `_` (`[_]T`), else None.  It is the
-/// value of an enclosing pipeline when one has that hygiene (`3 |> [_]u8`,
-/// D-133); otherwise it asks for the length of the binding's array literal
-/// (`const T: [_]u8 = [1, 2]`, D-2650).
-pub fn underscore_length(ar: &Ast, e: NodeId) ?u32 {
-    let n = ar.get(e) ?? return None
-    let Kind.Name(x) = n.kind else { return None }
-    if ar.name(x.ident) != "_" { return None }
-    Some(x.hygiene)
-}
-
-/// Whether the pipeline topics lent to this type expression name `_` of
-/// hygiene `hyg` (a closure's topic too: T0107 reports it).
-fn lent_topic(ck: &Checker, hyg: u32) bool {
-    if ck.lent.closure_topic_on { return true }
-    for t in ck.lent.topics.as_slice() {
-        if t.hygiene == hyg { return true }
-    }
-    false
-}
-
-/// T0005: `[_]T` where no array literal gives the length (D-2650).
-pub fn inferred_length_error(
-    ck: &mut Checker,
-    sp: Span,
-    msg: []u8,
-    label: []u8,
-    help: []u8,
-) Abort!void {
-    let m = txt(ck, msg)?
-    let h = txt(ck, help)?
-    let _ = err_help(ck, "T0005", m, Some(sp), label, h)?
-    Ok()
 }
 
 /// The length of `[e]T`: a `usize` known at compile time (D-143).  None
@@ -2146,7 +1594,7 @@ pub fn eval_array_length(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Sc
     }
     let mk = ck.ds.mark()
     ck.ds.push("array length must be a `usize` known at compile time, found `")?
-    state.push_type(ck, res.ty)?
+    push_type(ck, res.ty)?
     ck.ds.push("`")?
     let msg = ck.ds.since(mk)
     let _ = err_plain(
@@ -2158,287 +1606,6 @@ pub fn eval_array_length(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Sc
         "write a `usize` constant expression such as `4` or `N * 2`",
     )?
     Ok(None)
-}
-
-pub fn lookup_type_name(
-    ck: &mut Checker,
-    sym_name: ast.Sym,
-    span: Span,
-    owner: ?TypeId,
-    scope: ?Scope,
-    hyg: u32,
-) Abort!TypeId {
-    var name = List(u8).init(ck.alloc)
-    let r = match oom(name.extend_from_slice(ck.ast.name(sym_name))) {
-        Ok(_) => lookup_type_named(ck, &name, sym_name, span, owner, scope, hyg),
-        Err(x) => Err(x),
-    }
-    name.deinit()
-    r
-}
-
-fn lookup_type_named(
-    ck: &mut Checker,
-    name: []u8,
-    sym_name: ast.Sym,
-    span: Span,
-    owner: ?TypeId,
-    scope: ?Scope,
-    hyg: u32,
-) Abort!TypeId {
-    match scope_entry(ck, scope, sym_name, hyg)? {
-        Entry.None => {},
-        Entry.Value(_) => {
-            let mk = ck.ds.mark()
-            ck.ds.push("expected a type, found local variable `")?
-            ck.ds.push(name)?
-            ck.ds.push("`")?
-            let msg = ck.ds.since(mk)
-            return err_plain(
-                ck,
-                "N0005",
-                msg,
-                Some(span),
-                "not a type",
-                "name a type instead; a variable holds a value",
-            )
-        },
-        Entry.TypeConst(t) => return Ok(t),
-        Entry.ErrorConst => return Ok(core.ERR),
-        Entry.OtherConst(_) => {
-            let mk = ck.ds.mark()
-            ck.ds.push("expected a type, found constant `")?
-            ck.ds.push(name)?
-            ck.ds.push("`")?
-            let msg = ck.ds.since(mk)
-            return err_plain(
-                ck,
-                "N0005",
-                msg,
-                Some(span),
-                "not a type",
-                "name a type instead; write the constant's value as a type with `const T = i32`",
-            )
-        },
-    }
-    if name == "Self" and calls.self_owner(ck, owner, hyg)? is Some(so) {
-        return Ok(so)
-    }
-    if lookup_name(ck, name, Some(span), hyg)? is Some(sym) {
-        match kind_name(&ck.res, sym) {
-            3 => return Ok(core.ERR),
-            1 => {
-                if const_type_value(ck, sym, Some(span))? is Some(t) {
-                    return Ok(t)
-                }
-                let mk = ck.ds.mark()
-                ck.ds.push("expected a type, found constant `")?
-                ck.ds.push(name)?
-                ck.ds.push("`")?
-                let msg = ck.ds.since(mk)
-                return err_plain(
-                    ck,
-                    "N0005",
-                    msg,
-                    Some(span),
-                    "not a type",
-                    "name a type instead; write the constant's value as a type with `const T = i32`",
-                )
-            },
-            4 => return fn_not_type(ck, name, span),
-            5 => return fn_not_type(ck, name, span),
-            2 => {
-                let t = txt(ck, name)?
-                return symbol_type(ck, sym, span, t)
-            },
-            _ => {},
-        }
-    }
-    if types.primitive(name) is Some(t) {
-        return Ok(t)
-    }
-    if name == "Self" {
-        let msg = txt(ck, "`Self` is only available inside a struct or enum body")?
-        return err_plain(
-            ck,
-            "N0001",
-            msg,
-            Some(span),
-            "not inside a struct or enum",
-            "write a concrete type name; `Self` only names the enclosing type inside its `struct` or `enum`",
-        )
-    }
-    if soft_types.soft_builtin_type(ck, name, Some(span))? is Some(t) {
-        return Ok(t)
-    }
-    let mk = ck.ds.mark()
-    ck.ds.push("cannot find type `")?
-    ck.ds.push(name)?
-    ck.ds.push("` in this scope")?
-    let msg = ck.ds.since(mk)
-    if state.std_import_help(ck, name, false)? is Some(help) {
-        return err_help(ck, "N0001", msg, Some(span), "not found", help)
-    }
-    if calls.member_path_help(ck, owner, hyg, txt(ck, name)?)? is Some(help) {
-        return err_help(ck, "N0001", msg, Some(span), "not found", help)
-    }
-    err_plain(
-        ck,
-        "N0001",
-        msg,
-        Some(span),
-        "not found",
-        "check the spelling, or import it with `import std.NAME`",
-    )
-}
-
-fn fn_not_type(ck: &mut Checker, name: []u8, span: Span) Abort!TypeId {
-    let mk = ck.ds.mark()
-    ck.ds.push("expected a type, found function `")?
-    ck.ds.push(name)?
-    ck.ds.push("`")?
-    let msg = ck.ds.since(mk)
-    err_plain(
-        ck,
-        "N0005",
-        msg,
-        Some(span),
-        "not a type",
-        "name a type instead; a function is a value, not a type",
-    )
-}
-
-/// N0005: an interface in a position that needs the type of a value (D-192).
-pub fn report_interface_as_type(ck: &mut Checker, it: TypeId, span: Span) Abort!void {
-    let mk = ck.ds.mark()
-    ck.ds.push("`")?
-    state.push_type(ck, it)?
-    ck.ds.push("` is an interface, not a type")?
-    let msg = ck.ds.since(mk)
-    let label = txt(ck, "an interface is no value type")?
-    let mh = ck.ds.mark()
-    ck.ds.push("take a type that satisfies it: `comptime W: ")?
-    state.push_type(ck, it)?
-    ck.ds.push(
-        "` and a `W` (or `&mut W`) parameter, or a view of one through its function table: `dyn ",
-    )?
-    state.push_type(ck, it)?
-    ck.ds.push("` (made from `&mut x`) or `dyn &")?
-    state.push_type(ck, it)?
-    ck.ds.push("` (made from `&x`) (spec 3.5)")?
-    let help = ck.ds.since(mh)
-    let _ = state.report_once_full(ck, "N0005", msg, span, label, &[], Some(help))?
-    Ok()
-}
-
-/// Like `eval_type`, except that an interface is accepted (D-195).
-pub fn eval_constraint_type(
-    ck: &mut Checker,
-    e: NodeId,
-    owner: ?TypeId,
-    scope: ?Scope,
-) Abort!TypeId {
-    let t = eval_type_inner(ck, e, owner, scope)?
-    let esp = node_span(&ck.ast, e)
-    if not core.is_err(t) and types.is_interface(&ck.ts, t) and unbuilt_interface(ck, t, esp)? {
-        return Ok(core.ERR)
-    }
-    Ok(t)
-}
-
-/// T0002 (once per place) when `it`'s member table is still being built
-/// (D-199, D-205).
-pub fn unbuilt_interface(ck: &mut Checker, it: TypeId, span: Span) Abort!bool {
-    let built = match ck.ts.iface_of(it) {
-        Some(i) => i.built,
-        None => true,
-    }
-    if built { return Ok(false) }
-    let mk = ck.ds.mark()
-    ck.ds.push("the interface `")?
-    state.push_type(ck, it)?
-    ck.ds.push("` is used while it is being defined")?
-    let msg = ck.ds.since(mk)
-    let label = txt(ck, "its member table is still being built")?
-    let mk2 = ck.ds.mark()
-    ck.ds.push("a member signature of `")?
-    state.push_type(ck, it)?
-    ck.ds.push("` may name its view (`dyn &")?
-    state.push_type(ck, it)?
-    ck.ds.push("`), but cannot constrain a type by it or ask what satisfies it")?
-    let help = ck.ds.since(mk2)
-    errdefer var secondary = List(Label).init(ck.alloc)
-    defined_here(ck, it, &mut secondary)?
-    let r = state.report_once_full(ck, "T0002", msg, span, label, &secondary, Some(help))
-    secondary.deinit()
-    let _ = r?
-    Ok(true)
-}
-
-pub fn defined_here(ck: &mut Checker, it: TypeId, out: &mut List(Label)) Abort!void {
-    let sp = match ck.ts.iface_of(it) {
-        Some(i) => state.span_of(ck, i.span),
-        None => None,
-    }
-    match sp {
-        Some(s) => {
-            let m = txt(ck, "defined here")?
-            out.push(Label { span: s, message: m })
-        },
-        None => Ok(),
-    }
-}
-
-/// `comptime_param_type`'s answer: the parameter's type and constraint.
-pub const ParamType = struct {
-    pub ty: TypeId,
-    pub constraint: ?TypeId,
-}
-
-/// `comptime W: Writer` is a type parameter (`type`) constrained by
-/// `Writer` (D-195).
-pub fn comptime_param_type(
-    ck: &mut Checker,
-    e: NodeId,
-    owner: ?TypeId,
-    scope: ?Scope,
-) Abort!ParamType {
-    let t = eval_constraint_type(ck, e, owner, scope)?
-    if not core.is_err(t) and types.is_interface(&ck.ts, t) {
-        return Ok(ParamType { ty: types.TYPE, constraint: Some(t) })
-    }
-    Ok(ParamType { ty: t, constraint: None })
-}
-
-/// The interface a comptime parameter's annotation names when it is known
-/// at the declaration.
-pub fn declared_constraint(ck: &mut Checker, e: NodeId, owner: ?TypeId, env: ?Scope) Abort!?TypeId {
-    let u = unparen(&ck.ast, e)
-    let n = *(ck.ast.get(u) ?? return Ok(None))
-    match &n.kind {
-        Kind.Name(x) => { if ck.ast.name(x.ident) == "type" { return Ok(None) } },
-        Kind.Field(_) => {},
-        Kind.Call(_) => {},
-        _ => return Ok(None),
-    }
-    // TEMP(8s): mentions_name(u, earlier) and param_types_evaluating
-    let t = tpath.type_path(ck, u, owner, env)? ?? return Ok(None)
-    if core.is_err(t) or not types.is_interface(&ck.ts, t) { return Ok(None) }
-    if ck.ts.iface_of(t) is Some(i) and i.built { return Ok(Some(t)) }
-    Ok(None)
-}
-
-/// `code_callee(e, owner, scope)` from a type position.  TEMP(8j): a
-/// fresh body checker stands for the scope's locals (they are not
-/// reachable from a type evaluation yet).
-fn type_code_callee(ck: &mut Checker, e: NodeId, owner: ?TypeId, scope: ?Scope) Abort!?SymId {
-    var bc = BodyChecker.init(ck.alloc, None, None, owner, 0)
-    let r = macro_callee.code_callee(ck, &mut bc, e, owner, None)
-    let kept = fnbody.lend_stand_in_alias_uses(ck, &bc)
-    bc.deinit()  // before `kept?`: the stand-in is linear
-    kept?
-    let _ = scope
-    r
 }
 
 import sema.body.BodyChecker
@@ -2464,193 +1631,6 @@ import sema.type_path as tpath
 
 // ---- from sema.temp8i (8zb) ----
 
-/// sema.Checker.eval_const's type result for a `const` symbol
-/// (`cv.kind == "type"` -> Some(type), "error" -> Some(ERR)).
-pub fn const_type_value(ck: &mut Checker, sym: SymId, span: ?Span) Abort!?TypeId {
-    let sp = span ?? match ck.res.sym(sym) {
-        Some(s) => s.name_span,
-        None => return Err(Abort.Internal),
-    }
-    let cv = consts.eval_const(ck, sym, sp)?
-    if cv.kind == state.CV_ERROR { return Ok(Some(core.ERR)) }
-    if cv.kind == state.CV_TYPE and cv.value is state.CtVal.Type(t) {
-        return Ok(Some(t))
-    }
-    Ok(None)
-}
-
 /// TEMP(8j): a `LocalScope` (charmi0's `R.LocalScope`): an id of the body
 /// checker's scope arena.
 pub const Scope = ids.ScopeId
-
-/// TEMP(8j): `scope_entry(scope, name, hygiene)`'s answer.
-pub const Entry = enum {
-    None,
-    /// A run-time local or parameter (`is_value_entry`).
-    Value(TypeId),
-    /// A comptime `ConstValue` holding a type.
-    TypeConst(TypeId),
-    /// A `ConstValue` of kind "error".
-    ErrorConst,
-    /// Another comptime `ConstValue` (kind: value / runtime / opaque).
-    OtherConst(bool),
-}
-
-/// TEMP(8j/8h): sema.scope_entry.  A body's local scopes live in its
-/// BodyChecker (TEMP(8h) arena), out of reach of Checker-level code, so
-/// no local is seen here (names resolve as if unshadowed) until the
-/// scopes move into one `resolve.LocalScopes` the Checker owns.
-pub fn scope_entry(ck: &mut Checker, scope: ?Scope, name: Sym, hygiene: u32) Abort!Entry {
-    // One scope arena (the Checker's `env_parents`): a scope binds HIR
-    // locals (`scope_locals`, keyed by `hkey(name, hygiene)`) and 8q's
-    // comptime entries (`env_entries`).
-    let hk = state.hkey_find(ck, name, hygiene)
-    var chain = state.scope_chain(ck, scope)
-    while chain.next(ck) is Some(sc) {
-        if state.scope_local(ck, sc, hk) is Some(l) {
-            let ty = match ck.hir.local(l) {
-                Some(x) => x.ty,
-                None => core.ERR,
-            }
-            return Ok(Entry.Value(ty))
-        }
-        if state.env_find(ck, sc, hygiene as i64, ck.ast.name(name)) is Some(i) {
-            if ck.scopes.env_entries.get(i) is Some(e) { return Ok(env_entry_of(*e)) }
-        }
-    }
-    Ok(Entry.None)
-}
-
-/// sema.Checker.lookup_name (8h's visibility.lookup_name; None: not found).
-pub fn lookup_name(ck: &mut Checker, name: []u8, span: ?Span, hygiene: u32) Abort!?SymId {
-    let s = visibility.lookup_name(ck, name, span, hygiene)? ?? return Ok(None)
-    if span is Some(sp) { visibility.check_off_symbol(ck, s, sp)? }
-    Ok(Some(s))
-}
-
-/// `lookup_name` of an AST name.
-pub fn lookup_sym(ck: &mut Checker, name: Sym, span: ?Span, hygiene: u32) Abort!?SymId {
-    let s = visibility.lookup_sym(ck, name, span, hygiene)? ?? return Ok(None)
-    if span is Some(sp) { visibility.check_off_symbol(ck, s, sp)? }
-    Ok(Some(s))
-}
-
-/// The first name of the path `e` (`a` in `a.b.c`) is a value of `scope`.
-fn first_name_is_local(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!bool {
-    if scope.is_none() { return Ok(false) }
-    var cur = unparen(&ck.ast, e)
-    loop {
-        let n = *(ck.ast.get(cur) ?? return Ok(false))
-        match n.kind {
-            Kind.Field(f) => { cur = unparen(&ck.ast, f.base) },
-            Kind.Name(x) => return Ok(
-                scope_entry(ck, scope, x.ident, x.hygiene)? is Entry.Value(_),
-            ),
-            _ => return Ok(false),
-        }
-    }
-}
-
-/// sema.Checker.import_of (8h's visibility.import_of): None when the path's
-/// first name is a local of `scope`, which shadows an import of that name
-/// (`fn f(math: &S) { math.send(1).ok() }` with `import std.math`).
-pub fn import_of(ck: &mut Checker, e: ast.NodeId, scope: ?Scope) Abort!?SymId {
-    if first_name_is_local(ck, e, scope)? { return Ok(None) }
-    var bc = BodyChecker.init(ck.alloc, None, None, None, 0)
-    let r = visibility.import_of(ck, &mut bc, e, None)
-    let kept = fnbody.lend_stand_in_alias_uses(ck, &bc)
-    bc.deinit()  // before `kept?`: the stand-in is linear
-    kept?
-    r
-}
-
-/// sema.Checker.module_member (8h's visibility.module_member).
-pub fn module_member(ck: &mut Checker, isym: SymId, name: []u8, span: Span) Abort!?SymId {
-    visibility.module_member(ck, isym, name, span)
-}
-
-/// `module_member` of an AST name.
-pub fn module_member_sym(ck: &mut Checker, isym: SymId, name: Sym, span: Span) Abort!?SymId {
-    defer var key = List(u8).init(ck.alloc)
-    if key.extend_from_slice(ck.ast.name(name)) is Err(_) {
-        return Err(Abort.Internal)
-    }
-    module_member(ck, isym, &key, span)
-}
-
-/// sema.Checker.comptime_eval for a `type` result (None: failed).
-pub fn comptime_eval_type(
-    ck: &mut Checker,
-    e: ast.NodeId,
-    owner: ?TypeId,
-    scope: ?Scope,
-    what: []u8,
-) Abort!?TypeId {
-    let site = node_span(&ck.ast, e)
-    let label = ck.ds.text(what)?
-    let r = helpers.comptime_eval(
-        ck,
-        e,
-        Some(types.TYPE),
-        owner,
-        scope,
-        site,
-        label,
-        None,
-        scope.is_some(),
-    )?
-    if not r.ok { return Ok(None) }
-    match r.value {
-        state.CtVal.Type(t) => Ok(Some(t)),
-        _ => Ok(None),
-    }
-}
-
-/// sema.Checker.comptime_eval for an integer (None: failed).
-pub fn comptime_eval_int(
-    ck: &mut Checker,
-    e: ast.NodeId,
-    owner: ?TypeId,
-    scope: ?Scope,
-    what: []u8,
-    hint: ?TypeId,
-) Abort!?IntResult {
-    let site = node_span(&ck.ast, e)
-    let label = ck.ds.text(what)?
-    let r = helpers.comptime_eval(ck, e, None, owner, scope, site, label, hint, scope.is_some())?
-    if not r.ok { return Ok(None) }
-    let is_int = core.is_int(&ck.ts, r.ty) or core.is_comptime_int(r.ty)
-    match r.value {
-        state.CtVal.V(Value.Int(i)) => {
-            let v = ck.ct.values.ints.to_i128(i) ?? return Ok(None)
-            let neg = v < 0
-            let mag: u128 = if neg {
-                (u128.try_from(0 - (v + 1)) ?? 0) +% 1
-            } else {
-                u128.try_from(v) ?? 0
-            }
-            Ok(Some(IntResult { neg: neg, mag: mag, ty: r.ty, is_int: is_int }))
-        },
-        _ => Ok(Some(IntResult { neg: false, mag: 0, ty: r.ty, is_int: false })),
-    }
-}
-
-fn env_entry_of(e: state.EnvEntry) Entry {
-    if e.runtime or e.cv.kind == state.CV_RUNTIME { return Entry.Value(e.cv.ty) }
-    if e.cv.kind == state.CV_TYPE {
-        return match e.cv.value {
-            state.CtVal.Type(t) => Entry.TypeConst(t),
-            _ => Entry.ErrorConst,
-        }
-    }
-    if e.cv.kind == state.CV_ERROR { return Entry.ErrorConst }
-    Entry.OtherConst(e.cv.kind == state.CV_VALUE)
-}
-
-/// A comptime integer result: its value (sign, magnitude) and type.
-pub const IntResult = struct {
-    pub neg: bool,
-    pub mag: u128,
-    pub ty: TypeId,
-    pub is_int: bool,
-}

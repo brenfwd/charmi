@@ -1,0 +1,482 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import sema.body.BodyChecker
+import sema.coerce
+import sema.coerce.ExprId
+import sema.core
+import sema.expr
+import sema.hir
+import sema.layout_checks
+import sema.methods
+import sema.methods_recv.report_linear_temp_borrow
+// variants_query: part of the former variants split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_ty
+import sema.state_say.say_ty_plain
+import sema.state_say.say_variant_name
+import sema.state_say.take
+import sema.types
+import sema.types.Ty
+import sema.types_kind.is_linear
+import sema.types_preds.is_option
+import sema.types_preds.is_result
+import sema.types_variants.variant_payload_mk
+import sema.variants.ArmId
+import sema.variants.PatId
+import sema.variants.StmtId
+import sema.variants.infer_args
+import sema.variants.infer_unused_args
+import sema.variants.label
+import sema.variants.map_fn_hint
+import sema.variants.put_u32
+import sema.variants.report
+import sema.variants.targ
+import sema.variants.variant_value
+import sema.variants_convert.map_receiver_error
+import sema.variants_convert.receiver_value
+import sema.variants_util.Args
+import sema.variants_util.always_diverges
+import sema.variants_util.arg
+import sema.variants_util.call_hir1
+import sema.variants_util.callable_sig
+import sema.variants_util.extra_args_span
+import sema.variants_util.is_fn_ref
+import sema.variants_util.mk_arm
+import sema.variants_util.mk_block
+import sema.variants_util.mk_bool_lit
+import sema.variants_util.mk_index_get
+import sema.variants_util.mk_let
+import sema.variants_util.mk_local_ref
+import sema.variants_util.mk_match
+import sema.variants_util.mk_pat_bind
+import sema.variants_util.mk_pat_variant
+import sema.variants_util.mk_pat_wild
+import sema.variants_util.mk_slice_get
+import sema.variants_util.new_local
+import sema.variants_util.raw_local
+import sema.vecops
+import std.collections.List
+import support.ids.TypeId
+
+/// `o.is_some()` / `is_none()` on `?T`, `r.is_ok()` / `is_err()` on `E!T`:
+/// a by-reference `match` (nothing is consumed).
+pub fn check_variant_query(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    name_span: Span,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    var k: i64 = -1
+    if name == "is_some" or name == "is_none" {
+        if is_option(&ck.ts, st) {
+            k = if name == "is_none" {
+                types.NONE_VARIANT as i64
+            } else {
+                types.SOME_VARIANT as i64
+            }
+        }
+    } else if is_result(&ck.ts, st) {
+        k = if name == "is_err" {
+            types.ERR_VARIANT as i64
+        } else {
+            types.OK_VARIANT as i64
+        }
+    }
+    if k < 0 {
+        say(ck, "no method named `")?
+        say(ck, name)?
+        say(ck, "` on type `")?
+        say_ty_plain(ck, st)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "method not found")?
+        let st_res = is_result(&ck.ts, st)
+        let hp = label(
+            ck,
+            if st_res {
+                "`E!T` values have `is_ok()` and `is_err()`"
+            } else {
+                "`?T` values have `is_some()` and `is_none()`"
+            },
+        )?
+        report(ck, "N0004", m, name_span, l, Some(hp))?
+        infer_args(ck, bc, Some(args))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    let kk = k.truncate(u32)
+    if args.len != 0 {
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "` takes no arguments")?
+        let m = take(ck)?
+        let l = label(ck, "expected no arguments")?
+        let help = label(ck, "write the variant without arguments: `Type.Variant`")?
+        report(ck, "T0101", m, esp, l, Some(help))?
+        infer_args(ck, bc, Some(args))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    var place = cur
+    if not hir.is_place(&ck.hir, &ck.ts, cur) {
+        if is_linear(&mut ck.ts, st)? {
+            report_linear_temp_borrow(ck, cur)?
+            return expr.err_expr(&mut ck.hir, esp)
+        }
+        let csp = coerce.hspan(ck, cur)
+        let rt = ck.ts.ref_to(st, false)?
+        let a = coerce.mk_addr_of(&mut ck.hir, rt, csp, cur, false)?
+        place = coerce.mk_deref(&mut ck.hir, st, csp, a)?
+    }
+    var sub: ?PatId = None
+    if variant_payload_mk(&mut ck.ts, st, kk)? is Some(pt) {
+        sub = Some(mk_pat_wild(ck, name_span, pt)?)
+    }
+    let p1 = mk_pat_variant(ck, name_span, st, kk, sub)?
+    let t1 = mk_bool_lit(ck, esp, true)?
+    let a1 = mk_arm(&mut ck.hir, p1, t1, esp)?
+    let p2 = mk_pat_wild(ck, name_span, st)?
+    let f2 = mk_bool_lit(ck, esp, false)?
+    let a2 = mk_arm(&mut ck.hir, p2, f2, esp)?
+    let arms: [_]ArmId = [a1, a2]
+    mk_match(ck, types.BOOL, esp, place, arms[0..2], name_span, "ref")
+}
+
+pub fn t0101_count(ck: &mut Checker, name: []u8, want: u32, args: Args, sp: Span) Abort!void {
+    let plural: []u8 = if want == 1 { "" } else { "s" }
+    say(ck, "`")?
+    say(ck, name)?
+    say(ck, "` takes ")?
+    put_u32(ck, want)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    say(ck, " but ")?
+    put_u32(ck, args.len)?
+    say(ck, if args.len == 1 { " was given" } else { " were given" })?
+    let m = take(ck)?
+    say(ck, "expected ")?
+    put_u32(ck, want)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    let l = take(ck)?
+    report_arity(ck, m, l, args, want, sp)
+}
+
+/// T0101 for a call written with `args` where only the first `keep` are accepted: the label (`l`) goes on the extra
+/// arguments, or on `sp` (the whole call) when some are missing; the help says to remove or pass them.
+pub fn report_arity(
+    ck: &mut Checker,
+    m: Text,
+    l: Text,
+    args: Args,
+    keep: u32,
+    sp: Span,
+) Abort!void {
+    if args.len <= keep {
+        say(ck, "pass the missing argument")?
+        if args.len +% 1 < keep { say(ck, "s")? }
+        let h = take(ck)?
+        return report(ck, "T0101", m, sp, l, Some(h))
+    }
+    say(
+        ck,
+        if args.len - keep == 1 {
+            "remove the last argument"
+        } else {
+            "remove the extra arguments"
+        },
+    )?
+    let h = take(ck)?
+    let extra = extra_args_span(ck, args, keep, sp)
+    report(ck, "T0101", m, extra, l, Some(h))
+}
+
+/// `xs.get(i)`: `?&T`, None when `i >= xs.len`; `xs.slice(a, b)`: `?[]T`,
+/// None unless `a <= b <= xs.len` (spec 5.3).
+pub fn check_get(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    name: []u8,
+) Abort!ExprId {
+    let is_slice = name == "slice" or name == "slice_mut"
+    let want: u32 = if is_slice { 2 } else { 1 }
+    let is_mut = name == "get_mut" or name == "slice_mut"
+    if args.len != want {
+        t0101_count(ck, name, want, args, esp)?
+        infer_args(ck, bc, Some(args))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    var idxs: [_]ExprId = [0, 0]
+    var i: u32 = 0
+    while i < want {
+        let a = arg(ck, args, i)
+        let ix = coerce.index_operand(ck, bc, a, coerce.hspan(ck, recv))?
+        if i < 2 { idxs[i as usize] = ix }
+        i += 1
+    }
+    i = 0
+    while i < want {
+        if i < 2 {
+            let t = coerce.hty(ck, idxs[i as usize])
+            if core.is_err(t) { return expr.err_expr(&mut ck.hir, esp) }
+        }
+        i += 1
+    }
+    let idx = idxs[0]
+    var base = cur
+    var elem = types.VOID
+    let csp = coerce.hspan(ck, cur)
+    match ck.ts.kind(st) {
+        Ty.Slice(s) => {
+            if not (s.mut_ and hir.is_place(&ck.hir, &ck.ts, cur)) {
+                base = coerce.use_value(ck, bc, cur)?  // a `[]mut T` place is reborrowed (phase 5b)
+            }
+            elem = s.to
+        },
+        Ty.Array(a) => {
+            elem = a.elem
+            let rty = coerce.hty(ck, recv)
+            let shared_ref = match ck.ts.kind(rty) {
+                Ty.Ref(r) => not r.mut_ and r.to == st,
+                _ => false,
+            }
+            if shared_ref {
+                base = recv
+            } else {
+                if not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(&mut ck.ts, st)? {
+                    report_linear_temp_borrow(ck, cur)?
+                    return expr.err_expr(&mut ck.hir, esp)
+                }
+                let rt = ck.ts.ref_to(st, false)?
+                base = coerce.mk_addr_of(&mut ck.hir, rt, csp, cur, false)?
+            }
+        },
+        _ => return Err(Abort.Internal),
+    }
+    if is_slice {
+        let slt = ck.ts.slice(elem, is_mut)?
+        let sty = layout_checks.option_of(ck, slt)?
+        if always_diverges(ck, bc, idxs[0]) {
+            let before: [_]ExprId = [base]
+            return vecops.diverging_after(ck, (before[0..1]), (idxs[0]), esp)
+        }
+        if always_diverges(ck, bc, idxs[1]) {
+            let before: [_]ExprId = [base, idxs[0]]
+            return vecops.diverging_after(ck, (before[0..2]), (idxs[1]), esp)
+        }
+        return mk_slice_get(&mut ck.hir, sty, esp, base, idxs[0], idxs[1])
+    }
+    let rt = ck.ts.ref_to(elem, is_mut)?
+    let ty = layout_checks.option_of(ck, rt)?
+    if core.is_err(ty) { return expr.err_expr(&mut ck.hir, esp) }
+    if always_diverges(ck, bc, idx) {
+        let before: [_]ExprId = [base]
+        return vecops.diverging_after(ck, (before[0..1]), idx, esp)
+    }
+    mk_index_get(&mut ck.hir, ty, esp, base, idx)
+}
+
+/// `o.map(f)` on `?T`, `r.map(f)` / `r.map_err(f)` on `E!T` (D-095),
+/// desugared into `{ let $map_value = r; var $map_fn = f; match
+/// $map_value { .. } }`.  `f` must not be linear (L0105).
+pub fn check_map(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    esp: Span,
+    args: Args,
+    name: []u8,
+    name_span: Span,
+    cur: ExprId,
+    st: TypeId,
+) Abort!ExprId {
+    if args.len != 1 {
+        t0101_count(ck, name, 1, args, esp)?
+        infer_unused_args(ck, bc, args)?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    let csp = coerce.hspan(ck, cur)
+    let v = receiver_value(ck, bc, args, cur, st)? ?? return expr.err_expr(&mut ck.hir, esp)
+    let a0 = arg(ck, args, 0)
+    let hint = map_fn_hint(ck, bc, a0, name, st)?
+    var fh = coerce.check_expr(ck, bc, a0, hint)?
+    let fty0 = coerce.hty(ck, fh)
+    if core.is_err(fty0) { return expr.err_expr(&mut ck.hir, esp) }
+    if fty0 == types.NEVER {
+        // The receiver is evaluated first (D-095), then `f` diverges.
+        if hir.is_place(&ck.hir, &ck.ts, v) {
+            let before: [_]ExprId = [v]
+            return vecops.diverging_after(ck, (before[0..1]), fh, esp)
+        }
+        let held = new_local(ck, bc, "$map_value", st, false, csp)?
+        let pb = mk_pat_bind(ck, csp, st, held)?
+        let s = mk_let(ck, csp, pb, v)?
+        let stmts: [_]StmtId = [s]
+        return mk_block(&mut ck.hir, types.NEVER, esp, stmts[0..1], fh)
+    }
+    fh = coerce.materialize(ck, bc, fh, None)?
+    let fsp = coerce.hspan(ck, fh)
+    let fty = coerce.hty(ck, fh)
+    let (params, out_t) = callable_sig(ck, fh)? ?? {
+        say(ck, "`")?
+        say(ck, name)?
+        say(ck, "` needs a function or closure, found `")?
+        say_ty(ck, fty)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "not callable")?
+        let help = label(ck, "pass a function or closure, e.g. `opt.map(double)`")?
+        report(ck, "T0001", m, fsp, l, Some(help))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    // TEMP(8j calls): `callable_sig`'s parameter list is a tuple type here.
+    let nparams = match ck.ts.kind(params) {
+        Ty.Tuple(el) => el.len,
+        _ => 0,
+    }
+    let prun = match ck.ts.kind(params) {
+        Ty.Tuple(el) => el,
+        _ => types.Elems { start: 0, len: 0 },
+    }
+    for i in 0..nparams {
+        let pt = ck.ts.elem(prun, i)
+        if core.is_err(pt) {
+            return expr.err_expr(&mut ck.hir, esp)  // reported where the callable was written
+        }
+    }
+    if core.is_err(out_t) { return expr.err_expr(&mut ck.hir, esp) }
+    if map_receiver_error(ck, fh, name)? { return expr.err_expr(&mut ck.hir, esp) }
+    var hit_k = types.SOME_VARIANT
+    if is_result(&ck.ts, st) {
+        hit_k = if name == "map_err" { types.ERR_VARIANT } else { types.OK_VARIANT }
+    }
+    let in_t = (variant_payload_mk(&mut ck.ts, st, hit_k)?)?
+    if nparams != 1 {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` must take 1 argument, but it takes ")?
+        put_u32(ck, nparams)?
+        let m = take(ck)?
+        say(ck, "called with the `")?
+        say_variant_name(ck, st, hit_k)?
+        say(ck, "` payload")?
+        let l = take(ck)?
+        let help = label(ck, "use a function with exactly one parameter, e.g. `fn(x: u32) u32`")?
+        report(ck, "T0101", m, fsp, l, Some(help))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    let p0 = ck.ts.elem(prun, 0)
+    let probe_local = raw_local(ck, "$probe", in_t, false, fsp)?
+    let probe = mk_local_ref(ck, in_t, fsp, probe_local)?
+    if not coerce.coerces_to(ck, bc, probe, p0)? {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` takes `")?
+        say_ty(ck, p0)?
+        say(ck, "`, but the `")?
+        say_variant_name(ck, st, hit_k)?
+        say(ck, "` payload of `")?
+        say_ty(ck, st)?
+        say(ck, "` is `")?
+        say_ty(ck, in_t)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected a function taking `")?
+        say_ty(ck, in_t)?
+        say(ck, "`")?
+        let l = take(ck)?
+        let help = label(ck, "use a function whose parameter has that type")?
+        report(ck, "T0001", m, fsp, l, Some(help))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    if is_linear(&mut ck.ts, fty)? {
+        say(ck, "linear closure passed to `")?
+        say(ck, name)?
+        say(ck, "`, which calls it only if the value is `")?
+        say_variant_name(ck, st, hit_k)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "a linear closure must be called exactly once")?
+        say(ck, "`")?
+        say(ck, name)?
+        say(
+            ck,
+            "` may not call it (no implicit drops), so it needs a non-linear closure or `fn`; `match` on the value and call the closure in every arm instead (decisions D-092, D-095)",
+        )?
+        let hp = take(ck)?
+        report(ck, "L0105", m, fsp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    if out_t == types.NEVER {
+        say(ck, "the function passed to `")?
+        say(ck, name)?
+        say(ck, "` returns `never`")?
+        let m = take(ck)?
+        let l = label(ck, "returns `never`")?
+        let hp = label(ck, "`match` on the value instead")?
+        report(ck, "I0002", m, fsp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, esp)
+    }
+    var new_ty = types.VOID
+    if is_option(&ck.ts, st) {
+        new_ty = layout_checks.option_of(ck, out_t)?
+    } else if name == "map" {
+        let e1 = targ(ck, st, 1)
+        new_ty = layout_checks.result_of(ck, out_t, e1)?
+    } else {
+        let o0 = targ(ck, st, 0)
+        new_ty = layout_checks.result_of(ck, o0, out_t)?
+    }
+    let span = esp
+    defer var stmts = List(StmtId).init(ck.alloc)
+    let recv_local = new_local(ck, bc, "$map_value", st, false, csp)?
+    let rpb = mk_pat_bind(ck, csp, st, recv_local)?
+    let s0 = mk_let(ck, csp, rpb, v)?
+    stmts.push(s0)?
+    var target = fh
+    if not is_fn_ref(&mut ck.hir, fh) {
+        // `var`: a closure whose call takes `&mut self` is borrowed mutably.
+        let f_local = new_local(ck, bc, "$map_fn", fty, true, fsp)?
+        let fpb = mk_pat_bind(ck, fsp, fty, f_local)?
+        let fv = coerce.use_value(ck, bc, fh)?
+        let s1 = mk_let(ck, fsp, fpb, fv)?
+        stmts.push(s1)?
+        target = mk_local_ref(ck, fty, fsp, f_local)?
+    }
+    let hit_local = new_local(ck, bc, "$map_in", in_t, false, span)?
+    let hit_ref = mk_local_ref(ck, in_t, span, hit_local)?
+    let called = call_hir1(ck, bc, target, hit_ref, span, fsp)?
+    let hpb = mk_pat_bind(ck, span, in_t, hit_local)?
+    let hit_pat = mk_pat_variant(ck, span, st, hit_k, Some(hpb))?
+    let hv = variant_value(ck, new_ty, hit_k, Some(called), span)?
+    let arm1 = mk_arm(&mut ck.hir, hit_pat, hv, span)?
+    let other_k = 1 -% hit_k
+    var other_pat: PatId = 0
+    var other_val: ExprId = 0
+    match variant_payload_mk(&mut ck.ts, st, other_k)? {
+        Some(other_t) => {
+            let other_local = new_local(ck, bc, "$map_other", other_t, false, span)?
+            let opb = mk_pat_bind(ck, span, other_t, other_local)?
+            other_pat = mk_pat_variant(ck, span, st, other_k, Some(opb))?
+            let oref = mk_local_ref(ck, other_t, span, other_local)?
+            other_val = variant_value(ck, new_ty, other_k, Some(oref), span)?
+        },
+        None => {
+            other_pat = mk_pat_variant(ck, span, st, other_k, None)?
+            other_val = variant_value(ck, new_ty, other_k, None, span)?
+        },
+    }
+    let arm2 = mk_arm(&mut ck.hir, other_pat, other_val, span)?
+    let arms: [_]ArmId = [arm1, arm2]
+    let scrut = mk_local_ref(ck, st, span, recv_local)?
+    let m = mk_match(ck, new_ty, span, scrut, arms[0..2], name_span, "")?
+    mk_block(&mut ck.hir, new_ty, span, &stmts, m)
+}

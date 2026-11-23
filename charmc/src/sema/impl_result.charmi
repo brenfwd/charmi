@@ -20,14 +20,24 @@ import sema.fnbody
 import sema.hir.ExprId
 import sema.state
 import sema.state.Checker
-import sema.state.say
-import sema.state.say_text
-import sema.state.say_ty
-import sema.state.take
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
 import sema.template_call
+import sema.template_infer.failed_closure
+import sema.template_infer.is_closure_literal
+import sema.template_infer.meets_bound
+import sema.template_infer.shown_signature
 import sema.types
 import sema.types.Ty
+import sema.types_preds.is_result
+import sema.types_variants.make_result
+import sema.types_variants.retarget_result_ok
 import sema.variants
+import sema.variants_util.Args
+import sema.variants_util.arg
 import support.ids
 import support.ids.NodeId
 import support.ids.SymId
@@ -39,7 +49,7 @@ import support.ids.TypeId
 /// `fn` type or the function has no body; the result is then an error.
 pub fn declare(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, ret: TypeId, at: Span) Abort!TypeId {
     if core.is_err(ret) { return Ok(ret) }
-    let in_union = types.is_result(&ck.ts, ret)
+    let in_union = is_result(&ck.ts, ret)
     let payload = if in_union { ck.ts.enum_payload(ret, types.OK_VARIANT) ?? ret } else { ret }
     let is_fn = match ck.ts.kind(payload) {
         Ty.Fn(f) => not f.c_abi and not f.variadic,
@@ -58,7 +68,7 @@ pub fn declare(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, ret: TypeId, at: Sp
         )?
         say(ck, "the type itself (decisions D-3030)")?
         let help = take(ck)?
-        let _ = state.error_full(ck, "I0002", msg, Some(at), label, &[], &[], Some(help))?
+        let _ = error_full(ck, "I0002", msg, Some(at), label, &[], &[], Some(help))?
         return Ok(core.ERR)
     }
     if d.body is None {
@@ -71,7 +81,7 @@ pub fn declare(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, ret: TypeId, at: Sp
             "write the result's type; an `interface` method returns `dyn` / `linear dyn` views (decisions D-3030)",
         )?
         let help = take(ck)?
-        let _ = state.error_full(ck, "I0002", msg, Some(at), label, &[], &[], Some(help))?
+        let _ = error_full(ck, "I0002", msg, Some(at), label, &[], &[], Some(help))?
         return Ok(core.ERR)
     }
     var fs = state.fn_sema(ck, sym)
@@ -80,7 +90,7 @@ pub fn declare(ck: &mut Checker, sym: SymId, d: &ast.FnDecl, ret: TypeId, at: Sp
     state.set_fn_sema(ck, sym, fs)?
     if not in_union { return Ok(ret) }
     let err = ck.ts.enum_payload(ret, types.ERR_VARIANT) ?? return Err(Abort.Internal)
-    let own_result = types.make_result(&mut ck.ts, payload, err)?
+    let own_result = make_result(&mut ck.ts, payload, err)?
     ck.syms.enums.push(own_result)?
     Ok(own_result)
 }
@@ -118,7 +128,7 @@ pub fn ensure_known(ck: &mut Checker, sym: SymId, span: ?Span) Abort!bool {
     say(ck, "in its body (decisions D-3030)")?
     let help = take(ck)?
     let sec = [Label { span: name_span, message: defined }]
-    let _ = state.error_full(ck, "T0002", msg, Some(sp), label, sec[..], &[], Some(help))?
+    let _ = error_full(ck, "T0002", msg, Some(sp), label, sec[..], &[], Some(help))?
     Ok(false)
 }
 
@@ -149,12 +159,12 @@ pub fn result_value(
         if body.i != b { return Ok(None) }  // a nested block's tail
     }
     let ret = coerce.hfn_ret(ck, bc) ?? return Err(Abort.Internal)
-    if types.is_result(&ck.ts, ret) { return ok_value(ck, bc, sym, bound, ret, node) }
+    if is_result(&ck.ts, ret) { return ok_value(ck, bc, sym, bound, ret, node) }
     let at = coerce.node_span(ck, node)
     // A closure literal takes its shape from the bound; any other value (a call, a name, an `if` whose branches return
     // one closure) is checked for its own type, which the bound check below then judges: as an expected type, the
     // `fn` bound would make each branch a refused coercion of a capturing closure to a `fn` value.
-    let lit = template_call.is_closure_literal(ck, ast.NodeId { i: node })
+    let lit = is_closure_literal(ck, ast.NodeId { i: node })
     var expect: ?TypeId = if lit { Some(bound) } else { None }
     if fs.impl_fixed and not lit { expect = coerce.hfn_ret(ck, bc) }  // later values: the result already set
     let h0 = coerce.check_expr(ck, bc, node, expect)?
@@ -181,9 +191,9 @@ pub fn result_value(
 /// diagnostic when it is not callable as `bound`.
 fn learn(ck: &mut Checker, sym: SymId, t: TypeId, bound: TypeId, at: Span) Abort!TypeId {
     var res = t
-    if core.is_err(t) or template_call.failed_closure(ck, t) {
+    if core.is_err(t) or failed_closure(ck, t) {
         res = core.ERR
-    } else if not template_call.meets_bound(ck, t, bound) {
+    } else if not meets_bound(ck, t, bound) {
         report_mismatch(ck, sym, t, bound, at)?
         res = core.ERR
     }
@@ -220,10 +230,10 @@ pub fn own_ok_ctor(
     ck: &mut Checker,
     bc: &mut BodyChecker,
     expected: TypeId,
-    a: variants.Args,
+    a: Args,
     whole: Span,
 ) Abort!?ExprId {
-    if a.len != 1 or not types.is_result(&ck.ts, expected) { return Ok(None) }
+    if a.len != 1 or not is_result(&ck.ts, expected) { return Ok(None) }
     let sym = bc.v.sym ?? return Ok(None)
     let bound = state.fn_sema(ck, sym).impl_bound ?? return Ok(None)
     let own = match ck.res.sym(sym) {
@@ -244,12 +254,12 @@ fn ok_payload(
     sym: SymId,
     bound: TypeId,
     ret: TypeId,
-    a: variants.Args,
+    a: Args,
     whole: Span,
 ) Abort!ExprId {
-    let arg = variants.arg(ck, a, 0)
+    let arg = arg(ck, a, 0)
     let at = coerce.node_span(ck, arg)
-    let lit = template_call.is_closure_literal(ck, ast.NodeId { i: arg })
+    let lit = is_closure_literal(ck, ast.NodeId { i: arg })
     let ok = ck.ts.enum_payload(ret, types.OK_VARIANT) ?? return Err(Abort.Internal)
     let fixed_before = state.fn_sema(ck, sym).impl_fixed
     var expect: ?TypeId = if lit { Some(bound) } else { None }
@@ -272,7 +282,7 @@ fn ok_payload(
         if bc.v.hfn is Some(o) and ck.hir.func_mut(o) is Some(hf) { hf.ret = res }
         return expr.err_expr(&mut ck.hir, whole)
     }
-    types.retarget_result_ok(&mut ck.ts, ret, res)?
+    retarget_result_ok(&mut ck.ts, ret, res)?
     let err = ck.ts.enum_payload(ret, types.ERR_VARIANT) ?? return Err(Abort.Internal)
     if ck.syms.result_memo.get(&(res, err)).is_none() {
         if ck.syms.result_memo.insert((res, err), ret).is_err() { return Err(Abort.Internal) }
@@ -286,7 +296,7 @@ const OK_CTOR: u32 = 2
 
 /// T0001: the returned value's type is not callable as the bound.
 fn report_mismatch(ck: &mut Checker, sym: SymId, t: TypeId, bound: TypeId, at: Span) Abort!void {
-    let shown = template_call.shown_signature(ck, t)?
+    let shown = shown_signature(ck, t)?
     let qual = fn_name(&ck.res, sym)
     let is_closure = ck.ts.closure_of(t).is_some()
     say(ck, if is_closure { "this closure's signature `" } else { "the type `" })?
@@ -312,7 +322,7 @@ fn report_mismatch(ck: &mut Checker, sym: SymId, t: TypeId, bound: TypeId, at: S
     }
     say(ck, " (decisions D-3030)")?
     let help = take(ck)?
-    state.error_full(ck, "T0001", msg, Some(at), label, &[], &[], Some(help))
+    error_full(ck, "T0001", msg, Some(at), label, &[], &[], Some(help))
 }
 
 /// T0001: a second closure literal returned; every closure literal has its own type.
@@ -336,7 +346,7 @@ fn report_second(ck: &mut Checker, sym: SymId, at: Span, first: Span) Abort!void
     )?
     let help = take(ck)?
     let sec = [Label { span: first, message: first_l }]
-    state.error_full(ck, "T0001", msg, Some(at), label, sec[..], &[], Some(help))
+    error_full(ck, "T0001", msg, Some(at), label, sec[..], &[], Some(help))
 }
 
 fn fn_name(res: &Resolve, sym: SymId) diagnostics.Text {

@@ -1,0 +1,325 @@
+import diagnostics.Abort
+import diagnostics.Text
+import frontend.ast
+import frontend.resolve.SymKind
+import sema.body.ScopeId
+import sema.ct.value.Value
+import sema.error_sets
+// templates_nominal: part of the former templates split (see docs/checklists/w23-r-split-2.md).
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExprKind
+import sema.state
+import sema.state.Checker
+import sema.state_env.assoc_first
+import sema.state_env.assoc_next
+import sema.state_env.env_new
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.state_report.enter
+import sema.state_report.leave
+import sema.state_values.CtVal
+import sema.state_values.MemoArgSpan
+import sema.templates.NOMINAL_ENUM
+import sema.templates.NOMINAL_INTERFACE
+import sema.templates.create_interface
+import sema.templates.create_nominal
+import sema.templates.env_define_const
+import sema.templates.env_define_runtime
+import sema.templates.intern
+import sema.templates.put
+import sema.templates.put_place_base
+import sema.templates.put_text
+import sema.templates.put_u
+import sema.templates.scope_holds_param
+import sema.templates.text_of
+import sema.templates.type_expr_kind
+import sema.templates.type_expr_module
+import sema.templates_memo.frozen_const
+import sema.templates_memo.memo_rec
+import sema.templates_memo.set_memo_rec
+import sema.templates_notes.spelling_suffix
+import sema.types
+import sema.types.Ty
+import sema.types_walk.contains_param
+import std.collections.List
+import std.collections.Set
+import std.mem
+import support.ids.NONE
+import support.ids.SymId
+import support.ids.TypeId
+
+/// A comptime local bound for `make_nominal`: the local and its value.
+pub const LocalValue = struct {
+    pub local: hir.LocalId,
+    pub v: Value,
+}
+
+/// Evaluates a `struct` / `enum` / `interface` expression (D-145, D-146):
+/// a new nominal type each time.  Its body sees the static scope where it
+/// is written plus the values of the comptime locals there (`binds`; a
+/// local without one is "runtime", C0003 where used).  In a memoized call
+/// (`entry`, `NONE`: none) the first type made is named like the call
+/// (`Pair(i32, u8)`) and is the call's result under construction; others
+/// get `.struct#k` / `.enum#k`.
+pub fn make_nominal(ck: &mut Checker, e: ExprId, binds: []LocalValue, entry: u32) Abort!?TypeId {
+    let (te, span) = match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.TypeExpr(t) => (t, x.span),
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let env = env_new(ck, if te.scope.kind == 0 { None } else { ScopeId.try_from(te.scope.i) })?
+    errdefer var locals = List(hir.LocalId).init(ck.alloc)
+    for l in ck.hir.typed_ids(hir.LocalId, te.locals) { locals.push(l)? }
+    for l in locals.as_slice() {
+        let lx = *ck.hir.local(l)?
+        env_define_runtime(ck, env, lx.name, lx.hygiene, lx.ty, lx.span)?  // its scope key (D-185)
+    }
+    for lv in binds {
+        let lx = *ck.hir.local(lv.local)?
+        let cv = frozen_const(ck, lv.v, lx.ty, span)?
+        env_define_const(ck, env, lx.name, lx.hygiene, cv)?
+    }
+    locals.deinit()
+    let kind = type_expr_kind(&ck.ast, te.node)
+    let kind_name: []u8 = if kind == NOMINAL_ENUM {
+        "enum"
+    } else if kind == NOMINAL_INTERFACE {
+        "interface"
+    } else {
+        "struct"
+    }
+    var part_of = entry
+    var is_anon = false
+    errdefer var b = List(u8).init(ck.alloc)
+    if entry != NONE {
+        // The k-th type a call made (counting those its instance's check
+        // made first) is `F(u8).struct#k`, except the one its result
+        // expression makes -- the first one when the body has none --,
+        // which is named after the call and is its type under
+        // construction (D-146 (a), (d)).
+        var r = memo_rec(ck, entry)?
+        r.made +%= 1
+        set_memo_rec(ck, entry, r)
+        put_text(&ck.ds, &mut b, r.display)?
+        if not (r.partial.is_none() and (te.result or not r.has_result)) {
+            put(&mut b, ".")?
+            put(&mut b, kind_name)?
+            put(&mut b, "#")?
+            put_u(&mut b, r.made as u64)?
+            part_of = NONE
+        } else if r.has_anon {
+            is_anon = true
+        }
+    } else {
+        is_anon = true
+        put(&mut b, "{")?
+        put(&mut b, kind_name)?
+        put(&mut b, "@")?
+        put_place_base(&ck.ds, &mut b, span)?
+        put(&mut b, "}")?
+        if ck.esets.checking_fns.last() is Some(cs) {
+            let csym = *cs
+            var fs = state.fn_sema(ck, csym)
+            if fs.memoized and fs.template.is_some() and fs.short_text.len != 0 {
+                // A constant of a type constructor's body (D-146 (a)).
+                fs.types_made +%= 1
+                state.set_fn_sema(ck, csym, fs)?
+                is_anon = false
+                b.clear()
+                put_text(&ck.ds, &mut b, fs.short_text)?
+                put(&mut b, ".")?
+                put(&mut b, kind_name)?
+                put(&mut b, "#")?
+                put_u(&mut b, fs.types_made as u64)?
+            }
+        }
+    }
+    let name = text_of(ck, &b)?
+    b.deinit()
+    var precheck_only = false
+    for lv in binds {
+        if lv.v is Value.Type(t) and contains_param(&ck.ts, t)? { precheck_only = true }
+    }
+    if scope_holds_param(ck, env)? { precheck_only = true }
+    let module = type_expr_module(te.module)?
+    let prev = enter(ck, Some(module))
+    if kind == NOMINAL_INTERFACE {
+        let it = create_interface(ck, te, name, module, env, span, part_of)
+        leave(ck, prev)
+        let ty = it? ?? return Ok(None)
+        if is_anon { let _ = ck.insts.anon_named.insert(ty)? }
+        return Ok(Some(ty))
+    }
+    let made = create_nominal(
+        ck,
+        te,
+        kind == NOMINAL_ENUM,
+        name,
+        module,
+        env,
+        span,
+        part_of,
+        precheck_only,
+    )
+    leave(ck, prev)
+    let t = made? ?? return Ok(None)
+    if is_anon { let _ = ck.insts.anon_named.insert(t)? }
+    ck.insts.constructed.push(t)?
+    if entry != NONE {
+        let r = memo_rec(ck, entry)?
+        if r.span is Some(sp) {
+            if ck.insts.made_at.insert(t, sp) is Err(_) {
+                return Err(Abort.Internal)
+            }
+            defer var spans = List(MemoArgSpan).init(ck.alloc)
+            spans.extend_from_slice(&ck.insts.memo_arg_spans)?
+            defer var nb = List(u8).init(ck.alloc)
+            for a in spans.as_slice() {
+                if a.entry == entry {
+                    nb.clear()
+                    put_text(&ck.ds, &mut nb, a.name)?
+                    let nid = intern(&mut ck.ast, &nb)?
+                    let key = (t, nid.i)
+                    if ck.insts.made_arg_spans.insert(key, a.span) is Err(_) {
+                        return Err(Abort.Internal)
+                    }
+                }
+            }
+        }
+    }
+    if ck.v.sizes_checked and not precheck_only {
+        ck.insts.pending_types.push(t)?
+        if ck.v.memo_depth == 0 { error_sets.check_pending_types(ck)? }
+    }
+    Ok(Some(t))
+}
+
+pub fn has_anon_marker(s: []u8) bool {
+    for m in ["{struct@", "{enum@", "{interface@"] {
+        if mem.index_of_slice(u8, s, m).is_some() { return true }
+    }
+    false
+}
+
+pub fn push_elems(ts: &types.Types, e: types.Elems, work: &mut List(TypeId)) Abort!void {
+    var i: u32 = 0
+    while i < e.len {
+        work.push(ts.elem(e, i))?
+        i +%= 1
+    }
+    Ok()
+}
+
+pub fn type_has_anon(ck: &Checker, t: TypeId) Abort!bool {
+    if ck.insts.anon_named.len() == 0 { return Ok(false) }
+    defer var work = List(TypeId).init(ck.alloc)
+    defer var seen = Set(TypeId).init(ck.alloc)
+    work.push(t)?
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        if ck.insts.anon_named.contains(&cur) { return Ok(true) }
+        if not seen.insert(cur)? { continue }
+        match ck.ts.kind(cur) {
+            Ty.Ref(p) => work.push(p.to)?,
+            Ty.RawPtr(p) => work.push(p.pointee)?,
+            Ty.Slice(p) => work.push(p.to)?,
+            Ty.Array(a) => work.push(a.elem)?,
+            Ty.Vector(v) => work.push(v.elem)?,
+            Ty.Range(r) => work.push(r.base)?,
+            Ty.Tuple(e) => push_elems(&ck.ts, e, &mut work)?,
+            Ty.Fn(f) => {
+                push_elems(&ck.ts, f.params, &mut work)?
+                work.push(f.ret)?
+            },
+            Ty.Dyn(p) => work.push(p.to)?,
+            Ty.LinearDyn(l) => work.push(l.iface)?,
+            Ty.Erased(i) => work.push(i)?,
+            Ty.Enum(_) => {
+                if ck.ts.enum_of(cur) is Some(en) and en.args.len > 0 {
+                    push_elems(&ck.ts, en.args, &mut work)?
+                }
+            },
+            _ => {},
+        }
+    }
+    Ok(false)
+}
+
+pub fn memo_has_anon(ck: &Checker, sym: SymId, args: []Value, disp: []u8) Abort!bool {
+    if has_anon_marker(disp) { return Ok(true) }
+    if ck.insts.anon_named.len() == 0 { return Ok(false) }
+    var bi = inst_bind_first(ck, sym)
+    while bi != NONE {
+        let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
+        bi = inst_bind_next(ck, bi)
+        if ib.cv.kind == state.CV_TYPE and ib.cv.value is CtVal.Type(t) {
+            if type_has_anon(ck, t)? { return Ok(true) }
+        }
+    }
+    for a in args {
+        if a is Value.Type(t) and type_has_anon(ck, t)? { return Ok(true) }
+    }
+    Ok(false)
+}
+
+pub fn rename_assoc_qual_names(ck: &mut Checker, owner: TypeId, qual_name: Text) Abort!void {
+    defer var syms = List(SymId).init(ck.alloc)
+    var ai = assoc_first(ck, owner)
+    while ai != NONE {
+        let entry = *(ck.syms.struct_assoc_order.get(ai as usize) ?? break)
+        ai = assoc_next(ck, ai)
+        syms.push(entry.sym)?
+    }
+    defer var b = List(u8).init(ck.alloc)
+    for sym in syms.as_slice() {
+        let member_name = match ck.res.sym(sym) {
+            Some(s) => s.name,
+            None => continue,
+        }
+        b.clear()
+        put_text(&ck.ds, &mut b, qual_name)?
+        put(&mut b, ".")?
+        put_text(&ck.ds, &mut b, member_name)?
+        let qual = text_of(ck, &b)?
+        if ck.res.sym_mut(sym) is Some(s) {
+            if &mut s.kind is SymKind.Fn(f) {
+                f.qual_name = qual
+            } else if &mut s.kind is SymKind.Const(c) {
+                c.qual_name = qual
+            }
+        }
+    }
+    Ok()
+}
+
+/// If `t` is an anonymous nominal type (`{struct@...}`) or a type constructed
+/// from one (`rpc.Service(struct { ... })`), the first `const` binding it
+/// gives it its nominal name `qual_name` (and updates its associated items).
+/// Already-named constructed types (`Pair(i32, u8)`, `rpc.Client(Kv)`) are
+/// untouched (D-146 (a)).
+pub fn name_anon_const(ck: &mut Checker, t: TypeId, qual_name: Text) Abort!void {
+    if not ck.insts.anon_named.contains(&t) { return Ok() }
+    let _ = ck.insts.anon_named.remove(&t)
+    ck.ts.set_nominal_name(t, ck.ds.get_text(qual_name))?
+    rename_assoc_qual_names(ck, t, qual_name)
+}
+
+/// Names an anonymous or anonymous-derived nominal type bound by a local
+/// `const Name = ...` in a function body, disambiguating distinct types that
+/// share `name` with `#k`.
+pub fn name_anon_local(ck: &mut Checker, t: TypeId, name: ast.Sym) Abort!void {
+    if not ck.insts.anon_named.contains(&t) { return Ok() }
+    defer var b = List(u8).init(ck.alloc)
+    put(&mut b, ck.ast.names.get(name))?
+    let disp_id = intern(&mut ck.ast, &b)?
+    defer var k = List(u8).init(ck.alloc)
+    put(&mut k, "local_ty#")?
+    put_u(&mut k, t as u64)?
+    let key = intern(&mut ck.ast, &k)?
+    spelling_suffix(ck, true, disp_id, key, &mut b)?
+    let qual = text_of(ck, &b)?
+    name_anon_const(ck, t, qual)
+}

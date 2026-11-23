@@ -1,0 +1,232 @@
+import diagnostics.Abort
+import sema.types.Bound
+import sema.types.Builtin
+import sema.types.ERR_VARIANT
+import sema.types.NONE_VARIANT
+import sema.types.OK_VARIANT
+import sema.types.SOME_VARIANT
+import sema.types.Ty
+// types_variants: part of the former types split (see docs/checklists/w23-r-split-2.md).
+import sema.types.Types
+import sema.types.U16
+import sema.types.U32
+import sema.types.U8
+import sema.types.k
+import sema.types_names.option_name
+import sema.types_names.result_name
+import sema.types_preds.is_c_fn
+import std.collections.List
+import support.ids.TypeId
+
+pub fn variant_count(ts: &Types, t: TypeId) u32 {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.enum_variant_count(t),
+        Ty.RawPtr(p) => if p.nullable { 2 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The name of variant `k` of `t` (an enum, or `?*T`'s Some / None).
+pub fn variant_name(ts: &Types, t: TypeId, kk: u32) []u8 {
+    match ts.enum_of(t) {
+        Some(e) => match e.variants.get(kk as usize) {
+            Some(v) => ts.text(v.name),
+            None => "",
+        },
+        None => if kk == SOME_VARIANT { "Some" } else { "None" },
+    }
+}
+
+/// The payload of variant `k` of `t` (None for a unit variant); `?*T`'s
+/// `Some` holds the non-null `*T`.
+pub fn variant_payload(ts: &Types, t: TypeId, kk: u32) ?TypeId {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.enum_payload(t, kk),
+        _ => None,
+    }
+}
+
+/// `variant_payload` for `?*T` too (it makes the non-null `*T`).
+pub fn variant_payload_mk(ts: &mut Types, t: TypeId, kk: u32) Abort!?TypeId {
+    match k(ts, t) {
+        Ty.Enum(_) => Ok(ts.enum_payload(t, kk)),
+        Ty.RawPtr(p) => {
+            if p.nullable and kk == SOME_VARIANT {
+                return Ok(Some(ts.raw_ptr(p.pointee, p.mut_, false)?))
+            }
+            Ok(None)
+        },
+        _ => Ok(None),
+    }
+}
+
+pub fn variant_index_of(ts: &Types, t: TypeId, name: []u8) ?u32 {
+    match k(ts, t) {
+        Ty.Enum(_) => ts.variant_index(t, name),
+        Ty.RawPtr(p) => {
+            if not p.nullable { return None }
+            if name == "Some" { return Some(SOME_VARIANT) }
+            if name == "None" { return Some(NONE_VARIANT) }
+            None
+        },
+        _ => None,
+    }
+}
+
+/// `d` as a `Bound`.
+pub fn discr_bound(d: i128) Bound {
+    if d < 0 { return Bound { neg: true, mag: (0 -% (d +% 1)).truncate(u128) +% 1 } }
+    Bound { neg: false, mag: d.truncate(u128) }
+}
+
+/// What `e as uN` gives for variant `kk` of enum `t` (D-1671).
+pub fn variant_discr(ts: &Types, t: TypeId, kk: u32) i128 {
+    match ts.enum_of(t) {
+        Some(e) => match e.variants.get(kk as usize) {
+            Some(v) => v.discr,
+            None => kk as i128,
+        },
+        None => kk as i128,
+    }
+}
+
+/// True when some variant of `t` has a discriminant other than its index.
+pub fn has_discriminants(ts: &Types, t: TypeId) bool {
+    match ts.enum_of(t) {
+        Some(e) => {
+            for i in 0..e.variants.len() {
+                let v = &e.variants[i]
+                if v.discr != i as i128 { return true }
+            }
+            false
+        },
+        None => false,
+    }
+}
+
+/// An `@repr(c)` enum (D-3093): its memory holds the discriminant.
+pub fn is_repr_c_enum(ts: &Types, t: TypeId) bool {
+    match ts.enum_of(t) {
+        Some(e) => e.repr_c,
+        None => false,
+    }
+}
+
+/// The tag stored for variant `kk` of enum `t`: its discriminant in an
+/// `@repr(c)` enum, else its index (D-1671, D-3093).
+pub fn stored_tag(ts: &Types, t: TypeId, kk: u32) i128 {
+    if is_repr_c_enum(ts, t) { variant_discr(ts, t, kk) } else { kk as i128 }
+}
+
+/// The integer type of `t`'s discriminant.
+pub fn tag_type_of(ts: &Types, t: TypeId) TypeId {
+    match ts.enum_of(t) {
+        Some(e) => e.tag_type ?? U8,
+        None => U8,
+    }
+}
+
+/// Laid out as one pointer, null = the second variant (`None`).
+pub fn is_niche(ts: &Types, t: TypeId) bool {
+    match k(ts, t) {
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => e.niche,
+            None => false,
+        },
+        Ty.RawPtr(p) => p.nullable,
+        _ => false,
+    }
+}
+
+/// The payload value that stands for `None` when `t` is `?Id` of a
+/// `distinct(.niche = N)` type (D-1711): `t` is laid out as the payload.
+pub fn int_niche(ts: &Types, t: TypeId) ?Bound {
+    match k(ts, t) {
+        Ty.Enum(_) => match ts.enum_of(t) {
+            Some(e) => e.niche_value,
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn default_tag_type(n_variants: u64) TypeId {
+    if n_variants <= 256 { return U8 }
+    if n_variants <= 65536 { return U16 }
+    U32
+}
+
+/// A new `Option(payload)` instance (sema memoizes them per program).
+pub fn make_option(ts: &mut Types, payload: TypeId) Abort!TypeId {
+    var name = List(u8).init(ts.alloc)
+    let r = option_name(ts, payload, &mut name)
+    let n = match r {
+        Ok(_) => ts.name(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let t = ts.new_enum_text(n?)?
+    let args = ts.push_elems(&[payload])?
+    let niche = match k(ts, payload) {
+        Ty.Ref(_) => true,
+        _ => is_c_fn(ts, payload),
+    }
+    let niche_value = match ts.distinct_of(payload) {
+        Some(d) => d.niche,
+        None => None,
+    }
+    let e = ts.enum_mut(t)?
+    e.builtin = Builtin.Option
+    e.args = args
+    e.tag_type = Some(U8)
+    e.niche = niche
+    e.niche_value = niche_value
+    e.kind_complete = true
+    ts.add_variant(t, "Some", Some(payload), None)?
+    ts.add_variant(t, "None", None, None)?
+    Ok(t)
+}
+
+/// Points `Result` instance `t` at success type `ok` instead (`E!impl fn(..) R`: the instance is made with the `fn` type
+/// and takes the closure's type once the body returns one, D-3030).  `t` must be its function's own instance, not one
+/// the memo hands out, and nothing may have used its layout.
+pub fn retarget_result_ok(ts: &mut Types, t: TypeId, ok: TypeId) Abort!void {
+    let err = ts.enum_payload(t, ERR_VARIANT) ?? return Err(Abort.Internal)
+    var name = List(u8).init(ts.alloc)
+    let r = result_name(ts, ok, err, &mut name)
+    let n = match r {
+        Ok(_) => ts.name(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let text = n?
+    let args = ts.push_elems(&[ok, err])?
+    ts.set_variant_payload(t, OK_VARIANT, Some(ok))?
+    let e = ts.enum_mut(t)?
+    e.name = text
+    e.args = args
+    e.layout_cache = None
+    e.layout_known = false
+    Ok()
+}
+
+/// A new `Result(ok, err)` instance (`err!ok`).
+pub fn make_result(ts: &mut Types, ok: TypeId, err: TypeId) Abort!TypeId {
+    var name = List(u8).init(ts.alloc)
+    let r = result_name(ts, ok, err, &mut name)
+    let n = match r {
+        Ok(_) => ts.name(name.as_slice()),
+        Err(e) => Err(e),
+    }
+    name.deinit()
+    let t = ts.new_enum_text(n?)?
+    let args = ts.push_elems(&[ok, err])?
+    let e = ts.enum_mut(t)?
+    e.builtin = Builtin.Result
+    e.args = args
+    e.tag_type = Some(U8)
+    e.kind_complete = true
+    ts.add_variant(t, "Ok", Some(ok), None)?
+    ts.add_variant(t, "Err", Some(err), None)?
+    Ok(t)
+}

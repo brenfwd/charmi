@@ -1,0 +1,408 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import frontend.ast.Kind
+import frontend.lexer
+import sema.core
+import sema.ct.eval.MEMO_DONE
+import sema.ct.eval.MEMO_FAILED
+import sema.ct.eval.MEMO_RUNNING
+import sema.ct.eval.MemoHit
+import sema.ct.value.Value
+import sema.error_sets
+import sema.generics
+import sema.hir
+import sema.hir.FnId
+import sema.interfaces
+import sema.state
+import sema.state.Checker
+import sema.state.SpanText
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.state_values.MemoRec
+import sema.state_values.canonical_text
+import sema.state_values.display_text
+import sema.state_values.freeze_value
+import sema.state_values.write_int
+import sema.templates.MAX_INSTANCE_DEPTH
+import sema.templates.copy_arg_spans
+import sema.templates.decl_params
+import sema.templates.fn_params
+import sema.templates.fn_sym
+import sema.templates.intern
+import sema.templates.local_ty
+import sema.templates.param_at
+import sema.templates.put
+import sema.templates.put_text
+import sema.templates.put_type
+import sema.templates.put_u
+import sema.templates.text_of
+import sema.templates.type_too_large
+import sema.templates_nominal.memo_has_anon
+import sema.templates_notes.clip_arg
+import sema.templates_notes.depth_error
+import sema.templates_notes.instance_note
+import sema.templates_notes.spelling_suffix
+import sema.types
+import sema.types_walk.type_parts
+import std.collections.List
+import support.ids.NONE
+import support.ids.SymId
+// templates_memo: part of the former templates split (see docs/checklists/w23-r-split-2.md).
+import support.ids.TypeId
+
+/// `result_const(CtResult(True, ty, v))` with `is_param`: the constant a
+/// frozen comptime argument binds.
+pub fn result_const(ty: TypeId, v: Value) ConstValue {
+    match v {
+        Value.Type(t) => ConstValue { kind: state.CV_TYPE, ty: types.TYPE, value: CtVal.Type(t) },
+        Value.Bool(_) => ConstValue { kind: state.CV_BOOL, ty: ty, value: CtVal.V(v) },
+        Value.Int(_) => ConstValue { kind: state.CV_INT, ty: ty, value: CtVal.V(v) },
+        Value.Float(_) => ConstValue { kind: state.CV_FLOAT, ty: ty, value: CtVal.V(v) },
+        _ => ConstValue { kind: state.CV_VALUE, ty: ty, value: CtVal.V(v) },
+    }
+}
+
+/// The memo entry of a comptime call of `f` with `args` (made if new);
+/// `entry == NONE` after C0002 (too deep a chain of type constructors).
+pub fn memo_entry(ck: &mut Checker, f: FnId, args: []Value, span: Span) Abort!MemoHit {
+    let none = MemoHit {
+        entry: NONE,
+        state: MEMO_FAILED,
+        value: Value.Uninit,
+        partial: None,
+        started: false,
+        display: EMPTY,
+    }
+    let sym = ck.syms.hfn_syms.get(&f)?
+    defer var key = List(u8).init(ck.alloc)
+    let params_len = fn_params(&ck.hir, f).len as usize
+    var i: usize = 0
+    while i < params_len and i < args.len {
+        let a = *(args.get(i) ?? break)
+        if a is Value.Type(t) and
+            type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+            key.deinit()
+            type_too_large(ck, t, span)?  // D-153
+            return Ok(none)
+        }
+        let pl = ck.hir.typed_at(hir.LocalId, fn_params(&ck.hir, f), i) ?? break
+        let pty = local_ty(ck, pl)
+        if i > 0 { put(&mut key, ",")? }
+        canonical_text(ck, a, pty, &mut key)?
+        i +%= 1
+    }
+    errdefer var mk = List(u8).init(ck.alloc)
+    put(&mut mk, "#")?
+    put_u(&mut mk, f as u64)?
+    put(&mut mk, "|")?
+    put(&mut mk, &key)?
+    let mk_id = intern(&mut ck.ast, &mk)?
+    mk.deinit()
+    if ck.insts.memo.get(&mk_id) is Some(e) {
+        return Ok(hit_of(ck, e))
+    }
+    errdefer var disp = List(u8).init(ck.alloc)
+    memo_display(ck, sym, f, args, &mut disp)?
+    if ck.insts.instantiating.len() >= MAX_INSTANCE_DEPTH {
+        let d = text_of(ck, &disp)?
+        disp.deinit()
+        key.deinit()
+        depth_error(ck, d, span)?
+        return Ok(none)
+    }
+    errdefer var nk = List(u8).init(ck.alloc)
+    let fsym = match ck.hir.func(f) {
+        Some(fx) => fx.symbol,
+        None => EMPTY,
+    }
+    put_text(&ck.ds, &mut nk, fsym)?
+    put(&mut nk, "(")?
+    put(&mut nk, &key)?
+    put(&mut nk, ")")?
+    key.deinit()
+    let name_key = intern(&mut ck.ast, &nk)?
+    nk.deinit()
+    let disp_id = intern(&mut ck.ast, &disp)?
+    let has_anon = memo_has_anon(ck, sym, args, &disp)?
+    spelling_suffix(ck, true, disp_id, name_key, &mut disp)?
+    let display = text_of(ck, &disp)?
+    disp.deinit()
+    let fs = state.fn_sema(ck, sym)
+    let pre = generics.precheck_only_fn(ck, sym)?
+    let text = if fs.instance_text.len == 0 { display } else { fs.instance_text }
+    let note = instance_note(ck, text, Some(span))?  // for the errors of its evaluation (D-150)
+    let id = u32.try_from(ck.insts.memo_recs.len())?
+    ck.insts.memo_recs.push(MemoRec {
+        sym: sym,
+        state: MEMO_RUNNING,
+        value: Value.Uninit,
+        partial: None,
+        display: display,
+        span: Some(span),
+        made: fs.types_made,
+        started: false,
+        precheck_only: pre,
+        saved_precheck: -1,
+        note: note,
+        first_diag: 0,
+        has_result: fs.result_expr,
+        has_anon: has_anon,
+    })?
+    copy_arg_spans(ck, sym, id)?  // where its type arguments are written (T0304, D-149)
+    if ck.insts.memo.insert(mk_id, id) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok(hit_of(ck, id))
+}
+
+pub fn hit_of(ck: &Checker, e: u32) MemoHit {
+    match ck.insts.memo_recs.get(e as usize) {
+        Some(r) => MemoHit {
+            entry: e,
+            state: r.state,
+            value: r.value,
+            partial: r.partial,
+            started: r.started,
+            display: r.display,
+        },
+        None => MemoHit {
+            entry: NONE,
+            state: MEMO_FAILED,
+            value: Value.Uninit,
+            partial: None,
+            started: false,
+            display: EMPTY,
+        },
+    }
+}
+
+pub fn memo_rec(ck: &Checker, e: u32) Abort!MemoRec {
+    match ck.insts.memo_recs.get(e as usize) {
+        Some(r) => Ok(*r),
+        None => Err(Abort.Internal),
+    }
+}
+
+pub fn set_memo_rec(ck: &mut Checker, e: u32, r: MemoRec) void {
+    if ck.insts.memo_recs.get_mut(e as usize) is Some(x) {
+        *x = r
+    }
+}
+
+/// How the types a memoized call makes are named: the call, with its
+/// arguments as values (`Pair(i32, u8)`, `Vec(u8, 4)`; D-146 (a));
+/// appended to `out`.
+pub fn memo_display(
+    ck: &mut Checker,
+    sym: SymId,
+    f: FnId,
+    args: []Value,
+    out: &mut List(u8),
+) Abort!void {
+    defer var tmp = List(u8).init(ck.alloc)
+    let fs = state.fn_sema(ck, sym)
+    let decl = match ck.res.sym(sym) {
+        Some(x) => x.decl,
+        None => return Err(Abort.Internal),
+    }
+    let is_fn_decl = match ck.ast.get(decl) {
+        Some(n) => match n.kind {
+            Kind.FnDecl(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    let params_len = fn_params(&ck.hir, f).len as usize
+    var nparts: usize = 0
+    defer var parts = List(u8).init(ck.alloc)
+    var name = match fn_sym(ck, sym) {
+        Some(x) => x.qual_name,
+        None => EMPTY,
+    }
+    if fs.template is Some(tmpl) and is_fn_decl {
+        name = match fn_sym(ck, tmpl) {
+            Some(x) => x.qual_name,
+            None => name,
+        }
+        defer var binds = List(ConstValue).init(ck.alloc)
+        var bi = inst_bind_first(ck, sym)
+        while bi != NONE {
+            let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
+            bi = inst_bind_next(ck, bi)
+            binds.push(ib.cv)?
+        }
+        var k: usize = 0
+        var r: usize = 0
+        let n = decl_params(&ck.ast, decl).len
+        var pi: usize = 0
+        while pi < n {
+            let pn = *(decl_params(&ck.ast, decl).get(pi) ?? break)
+            pi +%= 1
+            let p = param_at(ck, pn)?
+            if p.is_comptime {
+                if k < binds.len() {
+                    let cv = *(binds.get(k) ?? break)
+                    tmp.clear()
+                    const_display(ck, cv, &mut tmp)?
+                    if nparts > 0 { put(&mut parts, ", ")? }
+                    clip_arg(&ck.ts, cv.ty, &tmp, &mut parts)?
+                    nparts +%= 1
+                }
+                k +%= 1
+            } else {
+                if r < args.len and r < params_len {
+                    let pl = ck.hir.typed_at(hir.LocalId, fn_params(&ck.hir, f), r) ?? break
+                    let a = *(args.get(r) ?? break)
+                    tmp.clear()
+                    let lt = local_ty(ck, pl)
+                    display_text(ck, a, lt, &mut tmp)?
+                    if nparts > 0 { put(&mut parts, ", ")? }
+                    clip_arg(&ck.ts, lt, &tmp, &mut parts)?
+                    nparts +%= 1
+                }
+                r +%= 1
+            }
+        }
+    } else {
+        var i: usize = 0
+        while i < args.len and i < params_len {
+            let pl = ck.hir.typed_at(hir.LocalId, fn_params(&ck.hir, f), i) ?? break
+            let a = *(args.get(i) ?? break)
+            tmp.clear()
+            let lt = local_ty(ck, pl)
+            display_text(ck, a, lt, &mut tmp)?
+            if nparts > 0 { put(&mut parts, ", ")? }
+            clip_arg(&ck.ts, lt, &tmp, &mut parts)?
+            nparts +%= 1
+            i +%= 1
+        }
+    }
+    put_text(&ck.ds, out, name)?
+    put(out, "(")?
+    put(out, &parts)?
+    put(out, ")")?
+    Ok()
+}
+
+/// A constant as an instance's name shows it; appended to `out`.
+pub fn const_display(ck: &mut Checker, cv: ConstValue, out: &mut List(u8)) Abort!void {
+    match cv.value {
+        CtVal.Type(t) => {
+            if cv.kind == state.CV_TYPE { return put_type(ck, out, t) }
+        },
+        CtVal.V(v) => {
+            if cv.kind == state.CV_INT and v is Value.Int(i) {
+                return write_int(ck, i, out)
+            }
+            if cv.kind == state.CV_BOOL and v is Value.Bool(x) {
+                return put(out, if x { "true" } else { "false" })
+            }
+            if cv.kind == state.CV_FLOAT and v is Value.Float(x) {
+                return lexer_float_repr(x, out)
+            }
+            if cv.kind == state.CV_VALUE { return display_text(ck, v, cv.ty, out) }
+        },
+        CtVal.None => {},
+    }
+    put(out, "?")
+}
+
+pub fn lexer_float_repr(x: f64, out: &mut List(u8)) Abort!void { lexer.float_repr(x, out) }
+
+pub fn memo_start(ck: &mut Checker, entry: u32) Abort!void {
+    var r = memo_rec(ck, entry)?
+    r.started = true
+    let sp = r.span?
+    ck.insts.instantiating.push(SpanText { span: sp, text: r.display })?
+    let depth = ck.v.memo_depth +% 1
+    ck.v.memo_depth = depth
+    r.saved_precheck = -1
+    if ck.v.prechecking > 0 and not r.precheck_only {
+        // A real type constructor's evaluation (D-148).
+        r.saved_precheck = interfaces.begin_real(ck) as i64
+    }
+    r.first_diag = ck.ds.len()
+    set_memo_rec(ck, entry, r)
+    Ok()
+}
+
+/// Remembers the type constructor instance whose call returned `t` (comptime `T` from `List(T)`, D-1833): the first
+/// one, which is the constructor that made the type; a constructor returning another's type (`Wrap(T)` returning
+/// `List(T)`) is not a source (its `T` cannot be read back from `List(u32)`).
+pub fn record_made_by(ck: &mut Checker, t: TypeId, ctor: SymId) Abort!void {
+    if ck.insts.made_by.get(&t).is_none() and ck.insts.made_by.insert(t, ctor) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok()
+}
+
+/// The memoized call ended with `v` (None: it failed, reported).  The value
+/// is frozen so every later call shares it; false if that failed.
+pub fn memo_finish(ck: &mut Checker, entry: u32, v: ?Value, ret: TypeId) Abort!bool {
+    var r = memo_rec(ck, entry)?
+    var ok = v.is_some()
+    if v is Some(x) {
+        let sp = r.span?
+        errdefer var b = List(u8).init(ck.alloc)
+        put(&mut b, "the result of `")?
+        put_text(&ck.ds, &mut b, r.display)?
+        put(&mut b, "`")?
+        let label = text_of(ck, &b)?
+        b.deinit()
+        match freeze_value(ck, x, ret, sp, label)? {
+            Some(frozen) => { r.value = frozen },
+            None => { ok = false },
+        }
+    }
+    r.state = if ok { MEMO_DONE } else { MEMO_FAILED }
+    if ok and r.value is Value.Type(made) { record_made_by(ck, made, r.sym)? }
+    if r.started {
+        if not r.precheck_only and r.note.len != 0 {
+            // The errors of the constructor's evaluation (its `struct`'s
+            // fields, ...) are an instance's (D-150).
+            let notes = [r.note]
+            diagnostics.note_instance_errors(&mut ck.ds, r.first_diag, &notes)?
+        }
+        if r.saved_precheck >= 0 {
+            interfaces.end_real(ck, r.saved_precheck.truncate(u32))
+            r.saved_precheck = -1
+        }
+        set_memo_rec(ck, entry, r)
+        let _ = ck.insts.instantiating.pop()
+        let depth = ck.v.memo_depth -% 1
+        ck.v.memo_depth = depth
+        if ck.v.memo_depth == 0 { error_sets.check_pending_types(ck)? }
+        return Ok(ok)
+    }
+    set_memo_rec(ck, entry, r)
+    Ok(ok)
+}
+
+/// A comptime local's value as a constant of a constructed type's body
+/// (D-146).
+pub fn frozen_const(ck: &mut Checker, v: Value, ty: TypeId, site: Span) Abort!ConstValue {
+    match v {
+        Value.Type(t) => return Ok(ConstValue {
+            kind: state.CV_TYPE,
+            ty: types.TYPE,
+            value: CtVal.Type(t)
+        }),
+        Value.Bool(_) => return Ok(ConstValue {
+            kind: state.CV_BOOL,
+            ty: types.BOOL,
+            value: CtVal.V(v)
+        }),
+        Value.Int(_) => return Ok(ConstValue { kind: state.CV_INT, ty: ty, value: CtVal.V(v) }),
+        Value.Float(_) => return Ok(ConstValue { kind: state.CV_FLOAT, ty: ty, value: CtVal.V(v) }),
+        _ => {},
+    }
+    let label = ck.ds.text("a local of the type constructor, used by the type it makes")?
+    match freeze_value(ck, v, ty, site, label)? {
+        Some(frozen) => Ok(ConstValue { kind: state.CV_VALUE, ty: ty, value: CtVal.V(frozen) }),
+        None => Ok(ConstValue { kind: state.CV_ERROR, ty: core.ERR, value: CtVal.None }),
+    }
+}

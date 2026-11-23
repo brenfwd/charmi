@@ -510,7 +510,7 @@ class FieldListTests(unittest.TestCase):
         for record, fn in RECORDS.items():
             m = re.search(r"\npub const " + record + r" = linear struct \{\n(.*?)\n\n", types_src, re.S)
             self.assertIsNotNone(m, record)
-            fields = re.findall(r"^    pub (\w+):", m.group(1), re.M)
+            fields = re.findall(r"^    pub (?:mut )?(\w+):", m.group(1), re.M)
             self.assertTrue(fields, record)
             body = re.search(r"\nfn " + fn + r"\(.*?\n}\n", key_src, re.S)
             self.assertIsNotNone(body, fn)

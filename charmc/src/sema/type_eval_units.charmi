@@ -1,0 +1,153 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.ast.Op
+import sema.core
+import sema.distinct
+import sema.macro_check
+import sema.state
+// type_eval_units: part of the former type split (see docs/checklists/w23-r-split-2.md).
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.type_eval.Scope
+import sema.type_eval.err_help
+import sema.type_eval.eval_type
+import sema.type_eval.is_number
+import sema.type_eval.is_one
+import sema.type_eval.is_unit_op
+import sema.type_eval.node_span
+import sema.type_eval.txt
+import sema.type_eval.unparen
+import sema.types
+import sema.types_preds.is_float
+import sema.types_preds.is_integer
+import std.collections.List
+import support.ids.TypeId
+
+pub fn eval_unit_type(
+    ck: &mut Checker,
+    b: ast.Binary,
+    span: Span,
+    owner: ?TypeId,
+    scope: ?Scope,
+) Abort!TypeId {
+    // `1 * U`, `U * 1`, `U / 1` are `U`: the number 1 is no scale (`1 / U` is per `U`).
+    let one_left = is_one(&ck.ast, b.lhs) and b.op == Op.Mul and not is_number(&ck.ast, b.rhs)
+    let one_right = is_one(&ck.ast, b.rhs) and not is_number(&ck.ast, b.lhs)
+    if one_left or one_right {
+        let unit_side = if one_left { b.rhs } else { b.lhs }
+        let ut = eval_type(ck, unit_side, owner, scope)?
+        if core.is_err(ut) { return Ok(core.ERR) }
+        if not ck.ts.is_unit(ut) { return not_a_unit(ck, ut, unit_side) }
+        return Ok(ut)
+    }
+    let num_left = is_number(&ck.ast, b.lhs) and not (is_one(&ck.ast, b.lhs) and b.op == Op.Div)
+    if num_left or is_number(&ck.ast, b.rhs) {
+        let unit_side = if num_left { b.rhs } else { b.lhs }
+        let ut = eval_type(ck, unit_side, owner, scope)?
+        if core.is_err(ut) { return Ok(core.ERR) }
+        if not ck.ts.is_unit(ut) { return not_a_unit(ck, ut, unit_side) }
+        return number_in_unit(ck, b, span, ut)
+    }
+    let rt = eval_type(ck, b.rhs, owner, scope)?
+    if core.is_err(rt) { return Ok(core.ERR) }
+    let lt: ?TypeId = if is_one(&ck.ast, b.lhs) {
+        None
+    } else {
+        Some(eval_type(ck, b.lhs, owner, scope)?)
+    }
+    if lt is Some(t) and core.is_err(t) { return Ok(core.ERR) }
+    let base = match ck.ts.distinct_of(rt) {
+        Some(d) => if ck.ts.is_unit(rt) { d.base } else { return not_a_unit(ck, rt, b.rhs) },
+        None => return not_a_unit(ck, rt, b.rhs),
+    }
+    let left = lt ?? base
+    // A left product that cancelled to the base (`S / S * M`) is a plain factor.
+    let cancelled = left == base and is_unit_product(&ck.ast, b.lhs)
+    if lt.is_some() and not ck.ts.is_unit(left) and not cancelled {
+        return not_a_unit(ck, left, b.lhs)
+    }
+    let left_base = match ck.ts.distinct_of(left) {
+        Some(d) => d.base,
+        None => base,  // `1 / Seconds`
+    }
+    if left_base != base {
+        say(ck, "units over different base types: `")?
+        say_ty(ck, left)?
+        say(ck, "` (`")?
+        say_ty(ck, left_base)?
+        say(ck, "`) and `")?
+        say_ty(ck, rt)?
+        say(ck, "` (`")?
+        say_ty(ck, base)?
+        say(ck, "`)")?
+        let msg = take(ck)?
+        let help = txt(ck, "declare both units over one base type, e.g. `distinct(.additive) f64`")?
+        return err_help(ck, "T1101", msg, Some(span), "a product of units needs one base", help)
+    }
+    distinct.unit_of(ck, base, left, rt, b.op == Op.Div, span)
+}
+
+pub fn is_unit_product(a: &ast.Ast, e: NodeId) bool {
+    match &(*(a.get(unparen(a, e)) ?? return false)).kind {
+        Kind.Binary(x) => is_unit_op(x.op),
+        _ => false,
+    }
+}
+
+pub fn not_a_unit(ck: &mut Checker, t: TypeId, e: NodeId) Abort!TypeId {
+    say(ck, "`")?
+    say_ty(ck, t)?
+    say(ck, "` is not a unit of measure, so it has no `*` or `/` in a type")?
+    let msg = take(ck)?
+    let numeric = is_integer(&ck.ts, t) or is_float(&ck.ts, t)
+    let help = if numeric {
+        txt(
+            ck,
+            "units are `distinct(.additive)` types: `const Meters = distinct(.additive) f64`, then `Meters / Seconds`",
+        )?
+    } else {
+        // `[2]M / S` reads as `([2]M) / S`.
+        txt(
+            ck,
+            "`*` and `/` bind looser than `[N]`, `?` and `&`: parenthesise the unit, `[2](M / S)`, or name it, `const Speed = M / S`",
+        )?
+    }
+    err_help(ck, "I0002", msg, Some(node_span(&ck.ast, e)), "not a unit", help)
+}
+
+pub fn number_in_unit(ck: &mut Checker, b: ast.Binary, span: Span, unit: TypeId) Abort!TypeId {
+    defer var wb = List(u8).init(ck.alloc)
+    oom(wb.extend_from_slice(macro_check.source_text(&ck.ds, span)))?
+    let written = wb.as_slice()
+    say(ck, "`")?
+    say(ck, written)?
+    say(ck, "` is not a unit of measure: the unit `")?
+    say_ty(ck, unit)?
+    say(ck, "` has a number in it")?
+    let msg = take(ck)?
+    let base = (ck.ts.distinct_of(unit) ?? return Err(Abort.Internal)).base
+    if is_number(&ck.ast, b.lhs) and b.op == Op.Div {
+        // `k / U` is no scale's form.
+        say(ck, "a unit's only number is the `1` of `1 / ")?
+        say_ty(ck, unit)?
+        say(ck, "` (per `")?
+        say_ty(ck, unit)?
+        say(ck, "`); a multiple of a unit is a unit with a scale, `distinct(.additive, .scale = ")?
+        say_ty(ck, unit)?
+        say(ck, " * 2) ")?
+    } else {
+        say(ck, "a multiple of a unit is a unit with a scale: `distinct(.additive, .scale = ")?
+        say(ck, written)?
+        say(ck, ") ")?
+    }
+    say_ty(ck, base)?
+    say(ck, "`, converted with `.to`")?
+    let help = take(ck)?
+    err_help(ck, "T1101", msg, Some(span), "a number in a unit", help)
+}

@@ -54,32 +54,82 @@ import sema.macro_callee
 import sema.macro_check
 import sema.macro_util
 import sema.macros
+import sema.macros_parse.Parsed
+import sema.macros_parse.parse_tokens
+import sema.macros_raw.strip_link
 import sema.methods
+import sema.methods_recv.adjust_receiver
+import sema.methods_recv.place_mutability
+import sema.methods_special.opaque_call
 import sema.paths
 import sema.reflect_body
+import sema.reflect_runtime.check_runtime_intrinsic
+import sema.reflect_runtime.check_typed_intrinsic
 import sema.signatures
 import sema.soft_types
 import sema.state
 import sema.state.Checker
-import sema.state.error_at
-import sema.state.say
-import sema.state.say_text
-import sema.state.say_ty_plain
-import sema.state.take
+import sema.state_env.env_find
+import sema.state_env.hkey_find
+import sema.state_env.hkey_sym
+import sema.state_env.scope_chain
+import sema.state_env.scope_local
+import sema.state_env.scope_special
+import sema.state_report.error_at
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_source
+import sema.state_say.say_sym
+import sema.state_say.say_text
+import sema.state_say.say_ty_plain
+import sema.state_say.std_import_help_text
+import sema.state_say.sym_text
+import sema.state_say.take
+import sema.state_say.txt
+import sema.state_values.ct_to_hir
+import sema.state_values.static_slice
 import sema.static_paths
 import sema.stmts
+import sema.stmts_defer.report_linear_mentions
 import sema.strs
 import sema.trycoalesce
+import sema.trycoalesce_pipe.enclosing_topic
+import sema.trycoalesce_pipe.topic_ref
 import sema.type_eval
 import sema.type_eval.Scope
+import sema.type_eval_range.eval_range_type
+import sema.type_eval_range.eval_vector_type
 import sema.type_expr
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.is_linear
+import sema.types_names.write_type
+import sema.types_preds.ast_type
+import sema.types_preds.is_c_fn
+import sema.types_preds.is_c_fn_option
+import sema.types_preds.is_code_type
+import sema.types_preds.is_float
+import sema.types_preds.is_integer
+import sema.types_preds.is_meta
+import sema.types_preds.is_option
+import sema.types_preds.is_unresolved_error_set
+import sema.types_preds.primitive
 import sema.untaken
+import sema.untaken_hooks.diag_items_len
+import sema.untaken_hooks.error_count
+import sema.untaken_hooks.finish_comptime
+import sema.untaken_nodes.runtime_value_hir
 import sema.variants
-import sema.variants.Args
 import sema.variants.LocalId
+import sema.variants_dot.check_dot_variant
+import sema.variants_dot.is_error_name
+import sema.variants_query.report_arity
+import sema.variants_util.Args
+import sema.variants_util.arg
+import sema.variants_util.err_type
+import sema.variants_util.extra_args_span
+import sema.variants_util.node_span
 import sema.views
 import sema.visibility
 import std.collections.List
@@ -221,7 +271,7 @@ pub fn check_intrinsic_call(
         return ct_string_call(ck, bc, e, sym, pre, hfn)
     }
     if not expr.in_comptime(&bc.ct) {
-        if types.is_code_type(&ck.ts, fi.ret) {
+        if is_code_type(&ck.ts, fi.ret) {
             macro_check.report_splice_later(ck, sym, c.span)?
         } else {
             say(ck, "`")?
@@ -260,7 +310,7 @@ fn meta_call(
     var ok = true
     var i = pre.len.truncate(u32)
     for k in 0..c.args.len {
-        let a = variants.arg(ck, c.args, k)
+        let a = arg(ck, c.args, k)
         let (pt, _) = hfn_param(&mut ck.hir, hfn, i)
         var h: ExprId = 0
         if pt == types.ANY_VALUE and is_fmt {
@@ -277,9 +327,9 @@ fn meta_call(
             if core.is_err(t) {
                 ok = false
             } else {
-                let lit_ok = types.is_integer(&ck.ts, t) or
+                let lit_ok = is_integer(&ck.ts, t) or
                     t == types.COMPTIME_INT or
-                    types.is_float(&ck.ts, t) or
+                    is_float(&ck.ts, t) or
                     t == types.COMPTIME_FLOAT or
                     t == types.BOOL or
                     match ck.ts.kind(t) {
@@ -318,7 +368,7 @@ fn meta_call(
     var ret = fi.ret
     if declare_fns.is_annotation_intrinsic(intrinsic_name(ck, sym)) and c.args.len > 0 {
         // `?A` for the annotation type `A`, the last argument (D-1760).
-        let last = variants.arg(ck, c.args, c.args.len - 1)
+        let last = arg(ck, c.args, c.args.len - 1)
         let ann = fnbody.eval_type(ck, bc, ast.NodeId { i: last })?
         if core.is_err(ann) { return expr.err_expr(&mut ck.hir, c.span) }
         ret = layout_checks.option_of(ck, ann)?
@@ -351,15 +401,15 @@ fn ct_string_call(
 ) Abort!ExprId {
     let sp = call_info(&mut ck.ast, e).span
     let saved = ct_for.enter_ct_region(ck, bc)?
-    let first = untaken.diag_items_len(&mut ck.ds)
-    let errors_before = untaken.error_count(&mut ck.ds)
+    let first = diag_items_len(&mut ck.ds)
+    let errors_before = error_count(&mut ck.ds)
     let is_fmt = intrinsic_name(ck, sym) == "meta.fmt"
     let h = meta_call(ck, bc, e, sym, pre, hfn, is_fmt)
     ct_for.leave_ct_region(bc, saved)?
     let call = h?
-    let res = untaken.finish_comptime(ck, call, first, errors_before, sp, "evaluating this call")?
+    let res = finish_comptime(ck, call, first, errors_before, sp, "evaluating this call")?
     if not res.ok { return expr.err_expr(&mut ck.hir, sp) }
-    untaken.runtime_value_hir(ck, res, sp, "the value of this call")
+    runtime_value_hir(ck, res, sp, "the value of this call")
 }
 
 // sema.BodyChecker.check_type_expr is sema/type_expr.charmi's
@@ -435,7 +485,7 @@ pub fn check_name(
     hygiene: u32,
     sp: Span,
 ) Abort!ExprId {
-    if tc_is_underscore(&mut ck.ds, name) { return trycoalesce.topic_ref(ck, bc, sp, hygiene) }
+    if tc_is_underscore(&mut ck.ds, name) { return topic_ref(ck, bc, sp, hygiene) }
     match name_entry(ck, &mut bc.scopes, name, hygiene) {
         NameEntry.Local(l) => {
             if runtime_local(ck, bc, name, hygiene) {
@@ -502,7 +552,7 @@ pub fn check_name(
         )
     }
     if help.is_none() {
-        help = state.std_import_help_text(ck, name, true)?
+        help = std_import_help_text(ck, name, true)?
     }
     if help.is_none() and made_by_fmt(&ck.ds, sp) { help = fmt_width_help(ck, name)? }
     if help.is_none() { help = own_path_help(ck, sp)? }
@@ -531,12 +581,12 @@ pub fn check_name(
 /// N0001's "did you mean `count`?": the local, parameter or item of this module nearest to the unknown value `name`.
 fn did_you_mean_value(ck: &mut Checker, scopes: &mut BodyScopes, name: Text) Abort!?Text {
     defer var names = List(u8).init(ck.alloc)
-    var chain = state.scope_chain(ck, scopes.current)
+    var chain = scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
         var k: usize = 0
         while k < ck.scopes.scope_locals.slot_count() {
             if ck.scopes.scope_locals.slot(k) is Some((key, _)) and (key >> 32) == (sc as u64) {
-                let local = state.hkey_sym(ck, NameId.from((key & 0xffffffff).truncate(u32)))
+                let local = hkey_sym(ck, NameId.from((key & 0xffffffff).truncate(u32)))
                 add_candidate(&mut names, ck.ast.names.get(local))?
             }
             k +%= 1
@@ -681,7 +731,7 @@ pub fn check_field(
     if import_of(ck, bc, base_e, e)? is Some(isym) {
         let msym = module_member(ck, isym, name, name_span)?
             ?? return expr.err_expr(&mut ck.hir, sp)
-        state.say_source(ck, sp)?
+        say_source(ck, sp)?
         let text = take(ck)?
         return symbol_value(ck, bc, msym, sp, text)
     }
@@ -691,7 +741,7 @@ pub fn check_field(
     if bty == types.NEVER {
         return Ok(base)  // `(return 1).0` diverges at its base (D-063)
     }
-    if not hir.is_place(&ck.hir, &ck.ts, base) and types.is_linear(&mut ck.ts, bty)? {
+    if not hir.is_place(&ck.hir, &ck.ts, base) and is_linear(&mut ck.ts, bty)? {
         let bsp = coerce.hspan(ck, base)
         say(ck, "linear temporary of type `")?
         say_ty_plain(ck, bty)?
@@ -714,7 +764,7 @@ pub fn check_field(
     if constrained_misuse_text(ck, st, fwhat, name_span)? {
         return expr.err_expr(&mut ck.hir, sp)  // fields are no interface members (D-196)
     }
-    if types.is_meta(&ck.ts, st) {
+    if is_meta(&ck.ts, st) {
         return macro_body.check_meta_field(ck, bc, ast.NodeId { i: e }, cur, st)  // phase 4e (D-173, D-176)
     }
     if ck.ts.closure_of(st).is_some() {
@@ -746,7 +796,7 @@ pub fn check_field(
                 var hint: ?Text = None
                 if methods.assoc_get(ck, st, name).is_some() {
                     if paren_callee {
-                        let bsp = variants.node_span(ck, base_e)
+                        let bsp = node_span(ck, base_e)
                         let long = coerce.source_text_long(&mut ck.ds, bsp)
                         say(ck, "`")?
                         say_text(ck, name)?
@@ -805,9 +855,9 @@ pub fn check_field(
         hint = Some(
             label(ck, "dereference the raw pointer explicitly inside `unsafe`: `(*p).field`")?,
         )
-    } else if types.is_option(&ck.ts, bty) {
+    } else if is_option(&ck.ts, bty) {
         // `arena.get(id).field` (D-2715): the option must be unwrapped before the field access.
-        let bsp = variants.node_span(ck, base_e)
+        let bsp = node_span(ck, base_e)
         let long = coerce.source_text_long(&mut ck.ds, bsp)
         say(ck, "the value may be `None`: unwrap it first, `if ")?
         say_base(ck, bsp, long)?
@@ -845,7 +895,7 @@ fn say_base_dot(ck: &mut Checker, bsp: Span, long: bool, name: Text) Abort!void 
 
 /// The base expression's text, or `x` when it is long.
 fn say_base(ck: &mut Checker, bsp: Span, long: bool) Abort!void {
-    if long { say(ck, "x") } else { state.say_source(ck, bsp) }
+    if long { say(ck, "x") } else { say_source(ck, bsp) }
 }
 
 /// `base<op>.name` (`x` for a long base): `op` is `?` for an unwrapped option, or empty.
@@ -941,7 +991,7 @@ pub fn array_field(
             report(ck, "T0006", m, sp, l, Some(hp))?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        let mut_ = methods.place_mutability(ck, bc, cur)?.is_none()
+        let mut_ = place_mutability(ck, bc, cur)?.is_none()
         let pt = ck.ts.raw_ptr(elem, mut_, false)?
         return mk_raw_addr(&mut ck.hir, pt, sp, cur)
     }
@@ -1017,12 +1067,12 @@ pub fn check_call(
     let callee = coerce.unparen(ck, c.callee)
     match callee_kind(ck, callee) {
         Callee.DotName(name) => {
-            let dsp = variants.node_span(ck, callee)
-            return variants.check_dot_variant(ck, bc, name, Some(c.args), c.span, dsp, expected)
+            let dsp = node_span(ck, callee)
+            return check_dot_variant(ck, bc, name, Some(c.args), c.span, dsp, expected)
         },
         Callee.Field => {
             let (base, name, _, csp, _) = field_info(ck, callee)
-            if variants.is_error_name(ck, &mut bc.scopes, base)? {
+            if is_error_name(ck, &mut bc.scopes, base)? {
                 say(ck, "`error.")?
                 say_text(ck, name)?
                 say(ck, "` has no payload and cannot be called")?
@@ -1044,7 +1094,7 @@ pub fn check_call(
     note_pending_call(ck, bc, e, expected)
     match callee_kind(ck, callee) {
         Callee.Name(name, hyg) => {
-            let nsp = variants.node_span(ck, callee)
+            let nsp = node_span(ck, callee)
             if tc_is_underscore(&mut ck.ds, name) {
                 // `x |> _(1)`: the topic is called (D-133).
                 let h = check_name(ck, bc, name, hyg, nsp)?
@@ -1159,7 +1209,7 @@ pub fn check_module_call(
         SymKind.ExternFn => return finish_extern_call(ck, bc, e, msym),
         _ => {},
     }
-    state.say_source(ck, csp)?
+    say_source(ck, csp)?
     let text = take(ck)?
     let h = symbol_value(ck, bc, msym, csp, text)?
     // A constant of a function type (`pub const sha256 = hash.sha256`) is called through its value.
@@ -1398,7 +1448,7 @@ pub fn callee_name(ck: &mut Checker, e: NodeId) Abort!Text {
     let c = call_info(&mut ck.ast, e)
     // TEMP(8j): charmi0's limit here is 40 bytes; `source_text_long` is 30.
     if coerce.source_text_long(&mut ck.ds, c.callee_span) { return label(ck, "this function") }
-    state.say_source(ck, c.callee_span)?
+    say_source(ck, c.callee_span)?
     take(ck)
 }
 
@@ -1421,7 +1471,7 @@ pub fn call_self_only(
     let self_kind = fi.self_kind ?? return Ok(None)
     if fi.nparams != 1 { return Ok(None) }
     let method = ck.ds.text(name)?
-    let receiver = methods.adjust_receiver(ck, bc, recv, cur, st, kind_text(self_kind), sp, method)?
+    let receiver = adjust_receiver(ck, bc, recv, cur, st, kind_text(self_kind), sp, method)?
     let args: [_]ExprId = [receiver]
     Ok(Some(mk_call(&mut ck.hir, fi.ret, sp, hfn, &args)?))
 }
@@ -1449,7 +1499,7 @@ pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) 
         if f.c_abi {
             // A C function pointer (spec 7.1, 7.2; phase 6a, D-333).
             say(ck, "call through the C function pointer `")?
-            state.say_source(ck, c.callee_span)?
+            say_source(ck, c.callee_span)?
             say(ck, "`")?
             let what = take(ck)?
             require_unsafe(ck, &mut bc.v, what, c.span)?
@@ -1474,22 +1524,13 @@ pub fn call_value(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, h: ExprId) 
         visibility.check_assoc_visible(ck, st, asym, c.callee_span)?
         let k = fn_info(ck, asym).self_kind ?? 0
         let call = label(ck, "call")?
-        let receiver = methods.adjust_receiver(
-            ck,
-            bc,
-            h,
-            cur,
-            st,
-            kind_text(k),
-            c.callee_span,
-            call,
-        )?
+        let receiver = adjust_receiver(ck, bc, h, cur, st, kind_text(k), c.callee_span, call)?
         let pre: [_]ExprId = [receiver]
         return finish_fn_call(ck, bc, e, asym, pre[0..1])
     }
     if core.is_opaque(&ck.ts, st) {
         // `f(x)` with `f: &F` in the pre-check: as `f.call(x)` (D-148).
-        return methods.opaque_call(ck, bc, c.args, c.span, cur)
+        return opaque_call(ck, bc, c.args, c.span, cur)
     }
     not_callable(ck, bc, e, h)
 }
@@ -1577,7 +1618,7 @@ pub fn call_hir(
         elems_of(&mut ck.ts, params, &mut ps)?
         if k != 3 {
             let cl = label(ck, "call")?
-            let receiver = methods.adjust_receiver(ck, bc, f, cur, st, kind_text(k), fspan, cl)?
+            let receiver = adjust_receiver(ck, bc, f, cur, st, kind_text(k), fspan, cl)?
             out.push(receiver)?
         }
         coerce_args(ck, bc, args, &ps, &mut out)?
@@ -1593,16 +1634,7 @@ pub fn call_hir(
         ps.push(pt)?
     }
     let cl = label(ck, "call")?
-    let receiver = methods.adjust_receiver(
-        ck,
-        bc,
-        f,
-        cur,
-        st,
-        kind_text(fi.self_kind ?? 0),
-        fspan,
-        cl,
-    )?
+    let receiver = adjust_receiver(ck, bc, f, cur, st, kind_text(fi.self_kind ?? 0), fspan, cl)?
     out.push(receiver)?
     coerce_args(ck, bc, args, &ps, &mut out)?
     mk_call(&mut ck.hir, fi.ret, sp, hfn, &out)
@@ -1654,7 +1686,7 @@ fn t0101(
     say(ck, " argument")?
     say(ck, plural)?
     let l = take(ck)?
-    variants.report_arity(ck, m, l, args, keep, sp)
+    report_arity(ck, m, l, args, keep, sp)
 }
 
 /// The arguments of a call against `params`; `variadic`: a C `...` tail.
@@ -1699,7 +1731,7 @@ pub fn check_args(
     for p in pre { out.push(p)? }
     var i = npre
     for k in 0..c.args.len {
-        let a = variants.arg(ck, c.args, k)
+        let a = arg(ck, c.args, k)
         var h: ExprId = 0
         match params.get(i as usize) {
             Some(pt) => {
@@ -1810,7 +1842,7 @@ fn arity_error(
             ck,
             "T0101",
             m,
-            variants.extra_args_span(ck, args, sub_or_zero(n, npre), sp),
+            extra_args_span(ck, args, sub_or_zero(n, npre), sp),
             l,
             Some(h),
         )
@@ -1838,7 +1870,7 @@ pub fn say_defaults(ck: &mut Checker, sym: SymId, first: u32, n: u32) Abort!void
         if i != first { say(ck, ", ")? }
         let p = consts.param_decl(ck, sym, i) ?? return Err(Abort.Internal)
         say(ck, "`")?
-        state.say_sym(ck, p.name)?
+        say_sym(ck, p.name)?
         say(ck, " = ")?
         if p.default is Some(dn) { paths.say_src(ck, expr.node_span(ck, ast.NodeId { i: dn.i }))? }
         say(ck, "`")?
@@ -1855,9 +1887,9 @@ fn help_code_arg(ck: &mut Checker, first: u32, a: NodeId, pt: TypeId) Abort!void
     let id = ck.ds.item(first)
     let d = ck.ds.get(id) ?? return Ok()
     if d.code != diagnostics.code_of("T0001") or d.has_help { return Ok() }
-    let sp = variants.node_span(ck, a)
+    let sp = node_span(ck, a)
     say(ck, "a fixed code parameter takes its code as a brace argument: `{ ")?
-    state.say_source(ck, sp)?
+    say_source(ck, sp)?
     say(ck, " }` (a variadic `..Ast(.Expr)` tail takes plain expressions; spec 6.4)")?
     let hp = take(ck)?
     ck.ds.set_help(id, hp)
@@ -1896,7 +1928,7 @@ pub fn check_rest_args(
     var i = npre
     var k: u32 = 0
     while k < c.args.len and i < n_fixed {
-        let a = variants.arg(ck, c.args, k)
+        let a = arg(ck, c.args, k)
         if is_raw_group(&mut ck.ast, a) { set_raw_param(&mut bc.v, name, EMPTY) }
         let pt = params.get(i as usize)?
         let h = coerce.arg_to(ck, bc, a, *pt)?
@@ -1926,9 +1958,9 @@ pub fn rest_call_ok(ck: &mut Checker, e: NodeId, sym: SymId) Abort!bool {
     if fi.rest_error { return Ok(false) }
     let c = call_info(&mut ck.ast, e)
     if c.trailing_group and c.args.len > 0 {
-        let last = variants.arg(ck, c.args, c.args.len - 1)
+        let last = arg(ck, c.args, c.args.len - 1)
         mark_last_read(ck, last)
-        let lsp = variants.node_span(ck, last)
+        let lsp = node_span(ck, last)
         say(ck, "`")?
         say_text(ck, fi.qual_name)?
         say(ck, "` takes a variadic parameter, so its call cannot have a trailing brace argument")?
@@ -1958,7 +1990,7 @@ pub fn rest_value(
     match rest_slice(ck, bc, e, first, sym, elem)? {
         Some((v, span)) => {
             let st = ck.ts.slice(elem, false)?
-            state.ct_to_hir(ck, v, st, span, false)
+            ct_to_hir(ck, v, st, span, false)
         },
         None => expr.err_expr(&mut ck.hir, c.span),
     }
@@ -1978,11 +2010,11 @@ pub fn rest_slice(
     var ok = true
     var span = c.span
     if first < c.args.len {
-        let a0 = variants.arg(ck, c.args, first)
-        let a1 = variants.arg(ck, c.args, c.args.len - 1)
-        let s0 = variants.node_span(ck, a0)
-        let s1 = variants.node_span(ck, a1)
-        span = macros.join_spans(macros.strip_link(s0), macros.strip_link(s1))
+        let a0 = arg(ck, c.args, first)
+        let a1 = arg(ck, c.args, c.args.len - 1)
+        let s0 = node_span(ck, a0)
+        let s1 = node_span(ck, a1)
+        span = macros.join_spans(strip_link(s0), strip_link(s1))
     }
     let ast_kind: ?u32 = match ck.ts.kind(elem) {
         Ty.Ast(i) => Some(i),
@@ -1990,8 +2022,8 @@ pub fn rest_slice(
     }
     defer var vals = List(Value).init(ck.alloc)
     for k in first..c.args.len {
-        let a = variants.arg(ck, c.args, k)
-        let asp = variants.node_span(ck, a)
+        let a = arg(ck, c.args, k)
+        let asp = node_span(ck, a)
         let (_, _, _, ar) = ck.code_parts()
         macro_util.mark_groups_read(ar, ast.NodeId { i: a })?
         let toks = macro_check.arg_code(ck, ast.NodeId { i: e }, k, ctx)?
@@ -2003,8 +2035,8 @@ pub fn rest_slice(
             Some(ki) => {
                 let kind = u8.try_from(ki)?
                 let (ds, tkn, code, _) = ck.code_parts()
-                match macros.parse_tokens(ds, tkn, code, toks, kind, asp, false, asp)? {
-                    macros.Parsed.Fail(f) => {
+                match parse_tokens(ds, tkn, code, toks, kind, asp, false, asp)? {
+                    Parsed.Fail(f) => {
                         say(ck, "invalid `Expr` argument: ")?
                         say_text(ck, f.message)?
                         let m = take(ck)?
@@ -2022,10 +2054,10 @@ pub fn rest_slice(
                             "each argument of a variadic `..Ast(.Expr)` parameter is one expression (spec 6.4)",
                         )?
                         let sec = Label { span: asp, message: sm }
-                        state.error_full(ck, "M0001", m, Some(f.span), l, &[sec], &[], Some(hp))?
+                        error_full(ck, "M0001", m, Some(f.span), l, &[sec], &[], Some(hp))?
                         ok = false
                     },
-                    macros.Parsed.Ok(x) => {
+                    Parsed.Ok(x) => {
                         let id = ck.ct.code.add_ast(x)?
                         vals.push(Value.Code(hir.Opaque { kind: OPQ_AST, i: id }))?
                     },
@@ -2036,7 +2068,7 @@ pub fn rest_slice(
     if not ok {
         return Ok(None)
     }
-    let r = state.static_slice(ck, elem, &vals)
+    let r = static_slice(ck, elem, &vals)
     Ok(Some((r?, span)))
 }
 
@@ -2044,7 +2076,7 @@ pub fn rest_slice(
 fn receiver_code(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, sym: SymId) Abort!ExprId {
     let c = call_info(&mut ck.ast, e)
     let (base, _, _, _, _) = field_info(ck, coerce.unparen(ck, c.callee))
-    let asp = macros.strip_link(variants.node_span(ck, base))
+    let asp = strip_link(node_span(ck, base))
     let ctx = macro_body.raw_ctx(ck, bc)
     var toks = macro_check.receiver_code(ck, ast.NodeId { i: e }, ctx)?
     if ck.mac.borrowed_receivers.get(&e) is Some(true) {
@@ -2053,16 +2085,16 @@ fn receiver_code(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, sym: SymId) 
     }
     if macro_check.self_param(ck, sym) is Some(macro_check.SelfCode.Tokens) {
         let v = Value.Code(hir.Opaque { kind: OPQ_TOKENS, i: toks })
-        return state.ct_to_hir(ck, v, types.TOKENS, asp, false)
+        return ct_to_hir(ck, v, types.TOKENS, asp, false)
     }
-    let expr_t = types.ast_type("Expr") ?? return Err(Abort.Internal)
+    let expr_t = ast_type("Expr") ?? return Err(Abort.Internal)
     let Ty.Ast(ki) = ck.ts.kind(expr_t) else { return Err(Abort.Internal) }
     let (ds, tkn, code, _) = ck.code_parts()
-    match macros.parse_tokens(ds, tkn, code, toks, u8.try_from(ki)?, asp, false, asp)? {
-        macros.Parsed.Fail(_) => expr.err_expr(&mut ck.hir, asp),  // unreachable: it was checked as an expression
-        macros.Parsed.Ok(x) => {
+    match parse_tokens(ds, tkn, code, toks, u8.try_from(ki)?, asp, false, asp)? {
+        Parsed.Fail(_) => expr.err_expr(&mut ck.hir, asp),  // unreachable: it was checked as an expression
+        Parsed.Ok(x) => {
             let id = ck.ct.code.add_ast(x)?
-            state.ct_to_hir(ck, Value.Code(hir.Opaque { kind: OPQ_AST, i: id }), expr_t, asp, false)
+            ct_to_hir(ck, Value.Code(hir.Opaque { kind: OPQ_AST, i: id }), expr_t, asp, false)
         },
     }
 }
@@ -2097,7 +2129,7 @@ fn sym_qual_name(res: &Resolve, sym: SymId) Text {
 
 pub fn check_variadic_arg(ck: &mut Checker, h: ExprId) Abort!void {
     let t = coerce.hty(ck, h)
-    if core.is_err(t) or types.is_integer(&ck.ts, t) { return Ok() }
+    if core.is_err(t) or is_integer(&ck.ts, t) { return Ok() }
     match ck.ts.kind(t) {
         Ty.RawPtr(_) => return Ok(),
         Ty.Float(_) => return Ok(),
@@ -2197,9 +2229,9 @@ pub fn finish_fn_call(
     if not ensure_signature_sets(ck, sym, c.span, pending)? {
         // T0903: the arguments are checked for their own errors, against no
         // type (D-124).
-        let et = variants.err_type(ck)
+        let et = err_type(ck)
         for k in 0..c.args.len {
-            let a = variants.arg(ck, c.args, k)
+            let a = arg(ck, c.args, k)
             let _ = coerce.expr_to(ck, bc, a, et)?
         }
         return expr.err_expr(&mut ck.hir, c.span)
@@ -2317,7 +2349,7 @@ pub fn comptime_only_call(
         args.deinit()
         return expr.err_expr(&mut ck.hir, c.span)
     }
-    if types.is_code_type(&ck.ts, fi.ret) {
+    if is_code_type(&ck.ts, fi.ret) {
         // A macro reached through method-call syntax: only `m(..)`,
         // `module.m(..)` and `Type.m(..)` calls are spliced (D-182).
         args.deinit()
@@ -2331,7 +2363,7 @@ pub fn comptime_only_call(
     what.extend_from_slice("evaluating this call of the comptime-only `")?
     what.extend_from_slice(ck.ds.get_text(fi.qual_name))?
     what.extend_from_slice("`")?
-    let res = untaken.finish_comptime(ck, call, first, errors_before, c.span, &what)?
+    let res = finish_comptime(ck, call, first, errors_before, c.span, &what)?
     what.clear()
     if not res.ok {
         return expr.err_expr(&mut ck.hir, c.span)
@@ -2339,7 +2371,7 @@ pub fn comptime_only_call(
     what.extend_from_slice("the result of `")?
     what.extend_from_slice(ck.ds.get_text(fi.qual_name))?
     what.extend_from_slice("`")?
-    untaken.runtime_value_hir(ck, res, c.span, &what)
+    runtime_value_hir(ck, res, c.span, &what)
 }
 
 pub fn finish_extern_call(
@@ -2705,7 +2737,7 @@ pub fn report_dropped_mentions(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId
     let kw = *(bc.exits.defer_kws.get(bc.exits.defer_kws.len() -% 1) ?? return Ok())
     var seen = stmts.SpanSet.init(ck.alloc)
     let dd = bc.exits.defer_depth
-    let r = sema.stmts.report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
+    let r = report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
     seen.deinit()
     r
 }
@@ -2810,14 +2842,14 @@ pub fn callee_kind(ck: &mut Checker, n: NodeId) Callee {
     }
     match node.kind {
         ast.Kind.DotName(d) => match d.ident {
-            Some(s) => match state.sym_text(ck, s) {
+            Some(s) => match sym_text(ck, s) {
                 Ok(t) => Callee.DotName(t),
                 Err(_) => Callee.Other,
             },
             None => Callee.Other,
         },
         ast.Kind.Field(_) => Callee.Field,
-        ast.Kind.Name(nm) => match state.sym_text(ck, nm.ident) {
+        ast.Kind.Name(nm) => match sym_text(ck, nm.ident) {
             Ok(t) => Callee.Name(t, nm.hygiene),
             Err(_) => Callee.Other,
         },
@@ -2833,7 +2865,7 @@ pub fn field_info(ck: &mut Checker, n: NodeId) (NodeId, Text, Span, Span, bool) 
     }
     match node.kind {
         ast.Kind.Field(f) => {
-            let t = match state.sym_text(ck, f.name) {
+            let t = match sym_text(ck, f.name) {
                 Ok(x) => x,
                 Err(_) => EMPTY,
             }
@@ -2860,7 +2892,7 @@ pub fn call_prologue(
     let n = ast.NodeId { i: e }
     let msym = macro_body.code_callee(ck, bc, n)? ?? return Ok(None)
     let outer = ck.v.piped_macro
-    if trycoalesce.enclosing_topic(&mut bc.closure) is Some(t) {
+    if enclosing_topic(&mut bc.closure) is Some(t) {
         let call = ck.ast.span(n) ?? z()
         ck.v.piped_macro = Some(state.PipedMacro { call, op_span: t.op_span, lhs_text: t.lhs_text })
     }
@@ -2909,9 +2941,9 @@ pub fn name_call_special(
     if not is_ctor { return Ok(None) }
     if not expr.in_comptime(&bc.ct) { return Ok(Some(type_expr.runtime_type_expr(ck, n)?)) }
     let t = if kind == 1 {
-        type_eval.eval_range_type(ck, n, owner, scope)?
+        eval_range_type(ck, n, owner, scope)?
     } else if kind == 2 {
-        type_eval.eval_vector_type(ck, n, owner, scope)?
+        eval_vector_type(ck, n, owner, scope)?
     } else {
         soft_types.eval_ast_type(ck, n, owner, scope)?
     }
@@ -3068,20 +3100,20 @@ pub fn name_entry(ck: &mut Checker, scopes: &mut BodyScopes, name: Text, hygiene
     // (parameters, binds, constants) of one scope chain.
     let bytes = ck.ds.get_text(name)
     let sym = ck.ast.names.find(bytes) ?? return NameEntry.None
-    let hk = state.hkey_find(ck, sym, hygiene)
-    var chain = state.scope_chain(ck, scopes.current)
+    let hk = hkey_find(ck, sym, hygiene)
+    var chain = scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
-        if state.scope_local(ck, sc, hk) is Some(l) {
+        if scope_local(ck, sc, hk) is Some(l) {
             return NameEntry.Local(l)
         }
-        if state.scope_special(ck, sc, sym, hygiene) is Some(sp) {
+        if scope_special(ck, sc, sym, hygiene) is Some(sp) {
             return if sp.capture {
                 NameEntry.Capture(sp.idx)
             } else {
                 NameEntry.Uncaptured(sp.idx)
             }
         }
-        if state.env_find(ck, sc, hygiene as i64, bytes) is Some(i) {
+        if env_find(ck, sc, hygiene as i64, bytes) is Some(i) {
             return NameEntry.Const(i.truncate(u32))
         }
     }
@@ -3090,7 +3122,7 @@ pub fn name_entry(ck: &mut Checker, scopes: &mut BodyScopes, name: Text, hygiene
 
 pub fn runtime_local(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) bool {
     let sym = ck.ast.names.find(ck.ds.get_text(name)) ?? return false
-    let hk = state.hkey_find(ck, sym, hygiene) ?? return false
+    let hk = hkey_find(ck, sym, hygiene) ?? return false
     expr.runtime_local(ck, bc, hk)
 }
 pub fn report_runtime_value(
@@ -3213,7 +3245,7 @@ fn name_type_value_with(
             return Ok(Some(literals.type_value(ck, &mut bc.ct, so, sp, "`Self`")?))
         }
     }
-    if types.primitive(name) is Some(t) {
+    if primitive(name) is Some(t) {
         return Ok(Some(literals.type_value(ck, &mut bc.ct, t, sp, &wb)?))
     }
     if soft_types.soft_builtin_type(ck, name, Some(sp))? is Some(t) {  // `TypeKind`, `Field`, ...
@@ -3240,7 +3272,7 @@ pub fn ensure_error_sets(ck: &mut Checker, t: TypeId, sp: Span, allow_pending: b
     sema.error_sets.collect_sets(ck, t, &mut sets)?
     var resolved = true
     for st in sets.as_slice() {
-        if types.is_unresolved_error_set(&ck.ts, st) { resolved = false }
+        if is_unresolved_error_set(&ck.ts, st) { resolved = false }
     }
     Ok((ok, resolved))
 }
@@ -3278,8 +3310,8 @@ pub fn intrinsic_dispatch(
     let name = ck.ds.get_text(it)
     let typed = reflect_body.is_typed_intrinsic(name)
     let runtime = reflect_body.is_runtime_intrinsic(name)
-    if typed { return Ok(Some(reflect_body.check_typed_intrinsic(ck, bc, e, sym, pre)?)) }  // phase 5.3
-    if runtime { return Ok(Some(reflect_body.check_runtime_intrinsic(ck, bc, e, sym, pre)?)) }
+    if typed { return Ok(Some(check_typed_intrinsic(ck, bc, e, sym, pre)?)) }  // phase 5.3
+    if runtime { return Ok(Some(check_runtime_intrinsic(ck, bc, e, sym, pre)?)) }
     Ok(None)
 }
 // From check_intrinsic_call's tail (sema.py:14306).
@@ -3381,26 +3413,26 @@ pub fn callee_features_body(
         var fk: u32 = 0
         while fk < 32 and ((fbits >> (fk as u64)) & 1) == 0 { fk +%= 1 }
         let fname = ct_for.feature_name(ck, need, FOREIGN_BIT +% fk)?
-        state.say(ck, "`")?
-        state.say_text(ck, qual)?
-        state.say(ck, "` needs the target feature `")?
-        state.say_text(ck, fname)?
-        state.say(ck, "`, which the ")?
-        state.say(ck, targets.arch_text(arch))?
-        state.say(ck, " target does not have")?
-        let msg = state.take(ck)?
-        state.say(ck, "`")?
-        state.say_text(ck, fname)?
-        state.say(ck, "` belongs to another architecture")?
-        let lab = state.take(ck)?
-        state.say(ck, if value { "make the fn value" } else { "call it" })?
-        state.say(ck, " under `comptime if target.has_feature(\"")?
-        state.say_text(ck, fname)?
-        state.say(ck, "\")`, or under `if arch.cpu_has(\"")?
-        state.say_text(ck, fname)?
-        state.say(ck, "\")`, whose body is not compiled for this architecture (spec 3.6)")?
-        let help = state.take(ck)?
-        state.error_full(
+        say(ck, "`")?
+        say_text(ck, qual)?
+        say(ck, "` needs the target feature `")?
+        say_text(ck, fname)?
+        say(ck, "`, which the ")?
+        say(ck, targets.arch_text(arch))?
+        say(ck, " target does not have")?
+        let msg = take(ck)?
+        say(ck, "`")?
+        say_text(ck, fname)?
+        say(ck, "` belongs to another architecture")?
+        let lab = take(ck)?
+        say(ck, if value { "make the fn value" } else { "call it" })?
+        say(ck, " under `comptime if target.has_feature(\"")?
+        say_text(ck, fname)?
+        say(ck, "\")`, or under `if arch.cpu_has(\"")?
+        say_text(ck, fname)?
+        say(ck, "\")`, whose body is not compiled for this architecture (spec 3.6)")?
+        let help = take(ck)?
+        error_full(
             ck,
             "T1006",
             msg,
@@ -3419,13 +3451,13 @@ pub fn callee_features_body(
         errdefer var shown = List([]u8).init(ck.alloc)
         targets.feature_names(arch, targets.minimal(arch, all), &mut shown)?
         let first = *shown.get(0)?
-        state.say(ck, "turning `")?
-        state.say_text(ck, qual)?
-        state.say(ck, "` (compiled with the target feature `")?
-        state.say(ck, first)?
-        state.say(ck, "`) into a fn value")?
+        say(ck, "turning `")?
+        say_text(ck, qual)?
+        say(ck, "` (compiled with the target feature `")?
+        say(ck, first)?
+        say(ck, "`) into a fn value")?
         shown.deinit()
-        let what = state.take(ck)?
+        let what = take(ck)?
         require_unsafe(ck, &mut bc.v, what, sp)?
         return Ok(true)
     }
@@ -3437,28 +3469,28 @@ pub fn callee_features_body(
     targets.feature_names(arch, targets.minimal(arch, missing), &mut names)?  // `ssse3`, not `sse3, ssse3`
     let first = *names.get(0)?
     if is_intrinsic {
-        state.say(ck, "`")?
-        state.say_text(ck, qual)?
-        state.say(ck, "` needs the target feature")?
-        if names.len() > 1 { state.say(ck, "s")? }
-        state.say(ck, " `")?
+        say(ck, "`")?
+        say_text(ck, qual)?
+        say(ck, "` needs the target feature")?
+        if names.len() > 1 { say(ck, "s")? }
+        say(ck, " `")?
         for i in 0..names.len() {
-            if i > 0 { state.say(ck, "`, `")? }
-            state.say(ck, *names.get(i)?)?
+            if i > 0 { say(ck, "`, `")? }
+            say(ck, *names.get(i)?)?
         }
-        state.say(ck, "`, which this code is not compiled with")?
-        let msg = state.take(ck)?
-        let lab = state.txt(ck, "missing target feature")?
-        state.say(ck, "compile the calling function with `@target_features(\"")?
-        state.say(ck, first)?
-        state.say(ck, "\")` (and call it after `arch.cpu_has(\"")?
-        state.say(ck, first)?
-        state.say(ck, "\")`), or build with `--cpu` / `--target-features +")?
-        state.say(ck, first)?
-        state.say(ck, "` (spec 3.6)")?
-        let help = state.take(ck)?
+        say(ck, "`, which this code is not compiled with")?
+        let msg = take(ck)?
+        let lab = txt(ck, "missing target feature")?
+        say(ck, "compile the calling function with `@target_features(\"")?
+        say(ck, first)?
+        say(ck, "\")` (and call it after `arch.cpu_has(\"")?
+        say(ck, first)?
+        say(ck, "\")`), or build with `--cpu` / `--target-features +")?
+        say(ck, first)?
+        say(ck, "` (spec 3.6)")?
+        let help = take(ck)?
         names.deinit()
-        state.error_full(
+        error_full(
             ck,
             "T1006",
             msg,
@@ -3470,13 +3502,13 @@ pub fn callee_features_body(
         )?
         return Ok(false)
     }
-    state.say(ck, "calling `")?
-    state.say_text(ck, qual)?
-    state.say(ck, "`, compiled with the target feature `")?
-    state.say(ck, first)?
-    state.say(ck, "`, from code without it")?
+    say(ck, "calling `")?
+    say_text(ck, qual)?
+    say(ck, "`, compiled with the target feature `")?
+    say(ck, first)?
+    say(ck, "`, from code without it")?
     names.deinit()
-    let what = state.take(ck)?
+    let what = take(ck)?
     require_unsafe(ck, &mut bc.v, what, sp)?
     Ok(true)
 }
@@ -3507,7 +3539,7 @@ pub fn sym_tf_foreign(ck: &mut Checker, vars: &mut BodyVars) bool {
 
 /// TEMP(8f): `T.is_c_fn(t) or T.is_c_fn_option(t)`.
 pub fn is_c_fn_like(ts: &mut Types, t: TypeId) bool {
-    types.is_c_fn(ts, t) or types.is_c_fn_option(ts, t)
+    is_c_fn(ts, t) or is_c_fn_option(ts, t)
 }
 
 /// TEMP(8t): `self.check_view_const(e, cur, st)` and the `linear dyn`
@@ -3546,30 +3578,30 @@ pub fn field_special(
             if not found {
                 errdefer var m = List(u8).init(ck.alloc)
                 m.extend_from_slice("a `")?
-                types.write_type(&ck.ts, st, &mut m)?
+                write_type(&ck.ts, st, &mut m)?
                 m.extend_from_slice("` has no fields: `")?
                 m.extend_from_slice(&nb)?
                 m.extend_from_slice("` is no member of `")?
-                types.write_type(&ck.ts, ld.iface, &mut m)?
+                write_type(&ck.ts, ld.iface, &mut m)?
                 m.extend_from_slice("`")?
                 let msg = ck.ds.text(&m)?
                 m.clear()
                 m.extend_from_slice("a `")?
-                types.write_type(&ck.ts, st, &mut m)?
+                write_type(&ck.ts, st, &mut m)?
                 m.extend_from_slice("` erases its value: call `")?
-                types.write_type(&ck.ts, ld.iface, &mut m)?
+                write_type(&ck.ts, ld.iface, &mut m)?
                 m.extend_from_slice("`'s methods or read its constants (decisions D-235)")?
                 let help = ck.ds.text(&m)?
                 m.deinit()
                 nb.deinit()
                 let lab = ck.ds.text("no such field")?
-                state.error_full(ck, "T0007", msg, Some(f.name_span), lab, &[], &[], Some(help))?
+                error_full(ck, "T0007", msg, Some(f.name_span), lab, &[], &[], Some(help))?
                 return Ok(Some(expr.err_expr(&mut ck.hir, fsp)?))
             }
             let bsp = expr.node_span(ck, f.base)
             let nm = ck.ds.text(&nb)?
             nb.deinit()
-            let ref0 = sema.methods.adjust_receiver(ck, bc, base, cur, st, "ref", bsp, nm)?
+            let ref0 = adjust_receiver(ck, bc, base, cur, st, "ref", bsp, nm)?
             let dt = ck.ts.dyn_type(ld.iface, false)?
             let view0 = ck.hir.add_expr(dt, bsp, HExprKind.MakeView(hir.HMakeView {
                 ref_: ref0,
@@ -3599,7 +3631,7 @@ pub fn line_start_help(ck: &mut Checker, e: NodeId, hint: ?Text) Abort!?Text {
         None => return Ok(hint),
     }
     if not f.line_start { return Ok(hint) }
-    let nm = state.sym_text(ck, f.name)?
+    let nm = sym_text(ck, f.name)?
     let mk = ck.ds.mark()
     ck.ds.push("`.")?
     ck.ds.push_text(nm)?

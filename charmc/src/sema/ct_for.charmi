@@ -50,6 +50,7 @@ import sema.hir.Hir
 import sema.linear_dyn
 import sema.literals
 import sema.macros
+import sema.macros_parse.ast_kids
 import sema.matching
 import sema.ops
 import sema.pat_support
@@ -57,20 +58,45 @@ import sema.paths
 import sema.pattern
 import sema.state
 import sema.state.Checker
-import sema.state.ConstValue
-import sema.state.CtVal
 import sema.state.SpanText
+import sema.state_env.env_find
+import sema.state_env.hkey_find
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.state_env.scope_chain
+import sema.state_env.scope_local
+import sema.state_report.enter
+import sema.state_report.error_full
+import sema.state_report.leave
+import sema.state_say.txt
+import sema.state_values.ConstValue
+import sema.state_values.CtVal
+import sema.state_values.display_text
+import sema.state_values.int_from_i128
+import sema.state_values.iter_elems
+import sema.state_values.mk_raw_ptr
+import sema.state_values.mk_slice
+import sema.state_values.mk_tuple
+import sema.state_values.slice_bytes
+import sema.state_values.write_int
 import sema.static_paths
 import sema.templates
 import sema.trycoalesce
 import sema.type_eval
+import sema.type_eval_lookup
 import sema.type_path as tpath
 import sema.types
 import sema.types.Ty
 import sema.types.Types
+import sema.types_kind.is_linear
+import sema.types_names.write_type
+import sema.types_preds.is_closed_param
+import sema.types_walk.contains_param
 import sema.untaken
 import sema.untaken.Entry
-import sema.untaken.define_scope_const
+import sema.untaken_comptime.resolve_untaken
+import sema.untaken_hooks.block_end_span
+import sema.untaken_hooks.define_scope_const
 import sema.vectors
 import std.collections.List
 import std.mem
@@ -106,7 +132,7 @@ fn put_type(ck: &Checker, b: &mut List(u8), t: TypeId) Abort!void {
     if core.sentinel_text(t) is Some(x) {
         return put(b, x)
     }
-    types.write_type(&ck.ts, t, b)
+    write_type(&ck.ts, t, b)
 }
 
 fn text_of(ck: &mut Checker, b: &List(u8)) Abort!Text { ck.ds.text(&b) }
@@ -114,7 +140,7 @@ fn text_of(ck: &mut Checker, b: &List(u8)) Abort!Text { ck.ds.text(&b) }
 fn err(ck: &mut Checker, code: []u8, msg: Text, sp: Span, label: []u8, help: []u8) Abort!void {
     let l = ck.ds.text(label)?
     let h: ?Text = if help.len == 0 { None } else { Some(ck.ds.text(help)?) }
-    state.error_full(ck, code, msg, Some(sp), l, &[], &[], h)
+    error_full(ck, code, msg, Some(sp), l, &[], &[], h)
 }
 
 pub fn unparen(ck: &Checker, e: NodeId) NodeId {
@@ -584,7 +610,7 @@ pub fn mentions_local(ck: &mut Checker, scopes: &mut BodyScopes, e: NodeId) Abor
             continue
         }
         if control.is_expr_node(&mut ck.ast, cur) {
-            macros.ast_kids(&ck.ast, cur, &mut stack)?
+            ast_kids(&ck.ast, cur, &mut stack)?
         }
     }
     Ok(found)
@@ -643,11 +669,11 @@ pub fn dyn_template_call(
     var linear_runtime = false
     for (k, a) in args.as_slice().enumerate() {
         let p = param_at(ck, *params.get(k)?)?
-        let prev = state.enter(ck, x.module)
+        let prev = enter(ck, x.module)
         // A constrained parameter is a type (`comptime T: Id`); the
         // interpreter's request checks satisfaction (phase 4g, D-199).
         let (pty, cons) = comptime_param_type(ck, p.ty, owner)?
-        state.leave(ck, prev)
+        leave(ck, prev)
         let psp = span_of(&ck.ast, p.ty)
         let usable = if p.is_comptime {
             templates.check_comptime_param_type(ck, pty, psp)?
@@ -669,7 +695,7 @@ pub fn dyn_template_call(
             hargs.push(h)?
             ptys.push(pty.raw())?
         } else {
-            if types.is_linear(&mut ck.ts, pty)? { linear_runtime = true }
+            if is_linear(&mut ck.ts, pty)? { linear_runtime = true }
             hruntime.push(h)?
         }
     }
@@ -677,7 +703,7 @@ pub fn dyn_template_call(
     if bad or core.is_err(ret) {
         return Ok(Some(expr.err_expr(&mut ck.hir, espan)?))
     }
-    if types.is_linear(&mut ck.ts, ret)? or linear_runtime {
+    if is_linear(&mut ck.ts, ret)? or linear_runtime {
         // Comptime code makes no linear value (C0001); the checkers see this call only as its
         // arguments' uses, so a linear value through it stays an eager call (its C0003).
         return Ok(None)
@@ -698,9 +724,9 @@ pub fn dyn_template_call(
 /// (`void` when it has none).
 fn result_type(ck: &mut Checker, ret: ?NodeId, module: ?ids.ModId, owner: ?TypeId) Abort!TypeId {
     let r = ret ?? return Ok(types.VOID)
-    let prev = state.enter(ck, module)
+    let prev = enter(ck, module)
     let (t, _cons) = comptime_param_type(ck, r, owner)?
-    state.leave(ck, prev)
+    leave(ck, prev)
     Ok(t)
 }
 
@@ -749,7 +775,7 @@ pub fn check_assert_free(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abor
     let ht = hty(ck, h)
     if core.is_err(ht) or core.is_never(ht) { return Ok(h) }
     if is_opaque_h(ck, h) { return void_lit(&mut ck.hir, espan) }
-    if hkind(ck, h) is Some(HExprKind.TypeValue(tv)) and types.contains_param(&ck.ts, tv.value)? {
+    if hkind(ck, h) is Some(HExprKind.TypeValue(tv)) and contains_param(&ck.ts, tv.value)? {
         // The pre-check's opaque `T`: a leading call exempts it,
         // any other one exempts nothing and never fails (D-149).
         return void_lit(&mut ck.hir, espan)
@@ -771,10 +797,10 @@ pub fn type_arg_site(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) Abor
     if not scope_type_param(ck, bc, name) { return Ok(None) }
     let sym = bc.v.sym ?? return Ok(None)
     let text = ck.ast.names.get(name)
-    var bi = state.inst_bind_first(ck, sym)
+    var bi = inst_bind_first(ck, sym)
     while bi != NONE {
         let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
-        bi = state.inst_bind_next(ck, bi)
+        bi = inst_bind_next(ck, bi)
         if ib.span.file != NONE and ck.ds.get_text(ib.name) == text {
             return Ok(Some(ib.span))
         }
@@ -844,7 +870,7 @@ pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, pname: ?ast.S
             let help = text_of(ck, &b)?
             b.deinit()
             let label = ck.ds.text("expected a type")?
-            state.error_full(ck, "T0001", msg, Some(asp), label, &[], &[], Some(help))?
+            error_full(ck, "T0001", msg, Some(asp), label, &[], &[], Some(help))?
         },
     }
     expr.err_expr(&mut ck.hir, asp)
@@ -897,7 +923,7 @@ pub fn precheck_opaque(ck: &Checker, bc: &BodyChecker, t: TypeId) bool {
     while ck.ts.kind(u) is Ty.Ref(p) { u = p.to }
     // A constrained parameter has exactly its interface's members (D-196): its misuse is a real error.
     // An item of an unconstrained parameter (`Svc.Roles`, `SV.Binding.Def`) is as open as the parameter.
-    core.is_opaque(&ck.ts, u) and not types.is_closed_param(&ck.ts, u)
+    core.is_opaque(&ck.ts, u) and not is_closed_param(&ck.ts, u)
 }
 
 /// `Svc.Roles` as the argument of a `comptime R: type` in a generic's pre-check: the opaque item type of the
@@ -934,7 +960,7 @@ fn opaque_item_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId) Abort!?Typ
 /// (`precheck_opaque`, decision precheck-opaque-patterns): a linear opaque item `T.{part}` of a linear type parameter `T`, so it must be
 /// consumed as `T` must; a free unknown inside a free or borrowed value.
 pub fn opaque_part(ck: &mut Checker, t: TypeId) Abort!TypeId {
-    if ck.ts.kind(t) is Ty.Param(_) and types.is_linear(&mut ck.ts, t)? {
+    if ck.ts.kind(t) is Ty.Param(_) and is_linear(&mut ck.ts, t)? {
         return tpath.item_param(ck, t, "{part}")
     }
     Ok(types.ANY_FREE)
@@ -1063,7 +1089,7 @@ pub fn comptime_bytes(
     let saved = enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
-    let st = state.mk_slice(&mut ck.ts, types.U8, false)?
+    let st = mk_slice(&mut ck.ts, types.U8, false)?
     let h = rc.expr_to(ck, bc, a.i, st)?
     leave_ct_region(bc, saved)?
     if core.is_err(hty(ck, h)) { return Ok(false) }
@@ -1077,7 +1103,7 @@ pub fn comptime_bytes(
     let res = helpers.finish_comptime(ck, h, first, errors_before, asp, label)?
     if not res.ok { return Ok(false) }
     match res.value {
-        CtVal.V(Value.Slice(sl)) => state.slice_bytes(ck, sl, out),
+        CtVal.V(Value.Slice(sl)) => slice_bytes(ck, sl, out),
         _ => Ok(false),
     }
 }
@@ -1208,7 +1234,7 @@ pub fn comptime_iterable(
                 let label = text_of(ck, &b)?
                 b.deinit()
                 let help = ck.ds.text("write `.enumerate()` with empty parentheses")?
-                state.error_full(ck, "T0101", msg, Some(n.span), label, &[], &[], Some(help))?
+                error_full(ck, "T0101", msg, Some(n.span), label, &[], &[], Some(help))?
                 return Ok(Iterable {
                     status: ITER_ERROR,
                     ty: core.ERR,
@@ -1282,7 +1308,7 @@ pub fn comptime_iterable(
                 h = expr.err_expr(&mut ck.hir, rspan)?
             } else {
                 let pair = [ty, ty]
-                let tt = state.mk_tuple(&mut ck.ts, &pair)?
+                let tt = mk_tuple(&mut ck.ts, &pair)?
                 let elems2 = [lo, hi]
                 let run = ck.hir.expr_run(&elems2)?
                 h = ck.hir.add_expr(tt, rspan, HExprKind.TupleLit(hir.HTupleLit { elems: run }))?
@@ -1347,7 +1373,7 @@ pub fn comptime_iterable(
             _ => return Err(Abort.Internal),
         }
         errdefer var pair = List(Value).init(ck.alloc)
-        if not state.iter_elems(ck, v, &mut pair)? or pair.len() != 2 { return Err(Abort.Internal) }
+        if not iter_elems(ck, v, &mut pair)? or pair.len() != 2 { return Err(Abort.Internal) }
         let lo_v = match *pair.get(0)? {
             Value.Int(i) => i.to_i64()?,
             _ => return Err(Abort.Internal),
@@ -1365,11 +1391,11 @@ pub fn comptime_iterable(
         }
     } else {
         elem = elem_of ?? core.ERR
-        if not state.iter_elems(ck, v, elems)? { return Err(Abort.Internal) }
+        if not iter_elems(ck, v, elems)? { return Err(Abort.Internal) }
     }
     if is_enum {
         let pair = [types.USIZE, elem]
-        let tt = state.mk_tuple(&mut ck.ts, &pair)?
+        let tt = mk_tuple(&mut ck.ts, &pair)?
         return Ok(Iterable { status: ITER_OK, ty: tt, is_enum: true })
     }
     Ok(Iterable { status: ITER_OK, ty: elem, is_enum: false })
@@ -1505,7 +1531,7 @@ pub fn ct_value_text(
     if v is Value.Agg(a) {
         if is_reflect_record(ck, ty) and ck.ct.values.elem(a, 0) is Value.Slice(sl) {
             let mark = out.len()
-            if state.slice_bytes(ck, sl, out)? { return Ok() }
+            if slice_bytes(ck, sl, out)? { return Ok() }
             out.truncate(mark)
         }
         if ck.ts.kind(ty) is Ty.Tuple(e) and ck.ct.values.agg_of(a).len == e.len {
@@ -1522,7 +1548,7 @@ pub fn ct_value_text(
         }
     }
     defer var tmp = List(u8).init(ck.alloc)
-    state.display_text(ck, v, ty, &mut tmp)?
+    display_text(ck, v, ty, &mut tmp)?
     keys.clip_text(out, &tmp, 40)?
     Ok()
 }
@@ -1680,7 +1706,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
         let help = text_of(ck, &b)?
         b.deinit()
         name.deinit()
-        state.error_full(ck, "T0101", msg, Some(espan), label, &[], &[], Some(help))?
+        error_full(ck, "T0101", msg, Some(espan), label, &[], &[], Some(help))?
         infer_non_types(ck, bc, bcall.args)?
         return expr.err_expr(&mut ck.hir, espan)
     }
@@ -1713,7 +1739,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
         let elem = fnbody.eval_type(ck, bc, a0)?
         let n = rc.expr_to(ck, bc, a1.i, types.USIZE)?
         if core.is_err(elem) or core.is_err(hty(ck, n)) { return expr.err_expr(&mut ck.hir, espan) }
-        let pt = state.mk_raw_ptr(&mut ck.ts, elem, true, false)?
+        let pt = mk_raw_ptr(&mut ck.ts, elem, true, false)?
         let args = [n]
         return mk_builtin(ck, pt, espan, "comptime_alloc", &args, Some(elem), None)
     }
@@ -1765,7 +1791,7 @@ pub fn check_comptime_builtin(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId)
     let a1 = *ck.ast.list(bcall.args).get(1)?
     let n = rc.expr_to(ck, bc, a1.i, types.USIZE)?
     if core.is_err(hty(ck, n)) { return expr.err_expr(&mut ck.hir, espan) }
-    let st = state.mk_slice(&mut ck.ts, pointee, false)?
+    let st = mk_slice(&mut ck.ts, pointee, false)?
     let args = [p, n]
     mk_builtin(ck, st, espan, "comptime_slice", &args, None, None)
 }
@@ -1782,7 +1808,7 @@ fn quota_out_of_range(ck: &mut Checker, v: Int, sp: Span) Abort!bool {
     if ok { return Ok(false) }
     errdefer var b = List(u8).init(ck.alloc)
     put(&mut b, "the eval quota ")?
-    state.write_int(ck, v, &mut b)?
+    write_int(ck, v, &mut b)?
     put(&mut b, " is outside [0, 18446744073709551615]")?
     let msg = text_of(ck, &b)?
     b.deinit()
@@ -1866,7 +1892,7 @@ pub fn check_set_eval_quota(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) A
 
 fn helpers_int_of(ck: &mut Checker, iv: hir.IntVal) Abort!Int {
     let v: i128 = if iv.neg { 0i128 -% iv.mag.truncate(i128) } else { iv.mag.truncate(i128) }
-    state.int_from_i128(ck, v)
+    int_from_i128(ck, v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,7 +1993,7 @@ pub fn table_features_ok(
                 put(&mut b, "\")` (spec 3.6)")?
                 let help = text_of(ck, &b)?
                 b.deinit()
-                state.error_full(ck, "T1006", msg, Some(span), label, &[], &[], Some(help))?
+                error_full(ck, "T1006", msg, Some(span), label, &[], &[], Some(help))?
                 result = false
                 done = true
                 break
@@ -2126,8 +2152,8 @@ fn unroll(
         }
         // Its body is still name-resolved once, the pattern's names bound
         // untyped (phase 4i, D-208).
-        untaken.resolve_untaken(ck, bc, fr.body, Some(fr.pattern), false)?
-        let end = untaken.block_end_span(&mut ck.ast, fr.body)
+        resolve_untaken(ck, bc, fr.body, Some(fr.pattern), false)?
+        let end = block_end_span(&mut ck.ast, fr.body)
         return trycoalesce.mk_block(&mut ck.hir, types.VOID, e_span, None, None, end)
     }
     if it.status != ITER_OK { return expr.err_expr(&mut ck.hir, e_span) }
@@ -2136,7 +2162,7 @@ fn unroll(
     }
     if elems.len == 0 {
         // No iteration checks the body: it is name-resolved once (D-208).
-        untaken.resolve_untaken(ck, bc, fr.body, Some(fr.pattern), false)?
+        resolve_untaken(ck, bc, fr.body, Some(fr.pattern), false)?
     }
     // The pattern's bindings (D-161).
     errdefer var binds = List((Span, TypeId)).init(ck.alloc)
@@ -2272,7 +2298,7 @@ pub fn comptime_param_type(ck: &mut Checker, ty: ast.NodeId, owner: ?TypeId) Abo
     TypeId,
     ?TypeId,
 ) {
-    let pt = type_eval.comptime_param_type(ck, ty, owner, None)?
+    let pt = type_eval_lookup.comptime_param_type(ck, ty, owner, None)?
     Ok((pt.ty, pt.constraint))
 }
 
@@ -2291,13 +2317,13 @@ pub fn is_type_like(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool 
 // the enclosing body (TEMP: captures are not told apart).
 pub fn scope_entry(ck: &mut Checker, scopes: &mut BodyScopes, name: ast.Sym, hyg: u32) ?Entry {
     let bytes = ck.ast.names.get(name)
-    let hk = state.hkey_find(ck, name, hyg)
-    var chain = state.scope_chain(ck, scopes.current)
+    let hk = hkey_find(ck, name, hyg)
+    var chain = scope_chain(ck, scopes.current)
     while chain.next(ck) is Some(sc) {
-        if state.scope_local(ck, sc, hk) is Some(l) {
+        if scope_local(ck, sc, hk) is Some(l) {
             return Some(Entry.Local(l))
         }
-        if state.env_find(ck, sc, hyg as i64, bytes) is Some(i) {
+        if env_find(ck, sc, hyg as i64, bytes) is Some(i) {
             return Some(Entry.Const(i.truncate(u32)))
         }
     }
@@ -2355,7 +2381,7 @@ pub fn define_ct_const(
     scopes: &mut BodyScopes,
     name: ast.Sym,
     hygiene: u32,
-    cv: state.ConstValue,
+    cv: ConstValue,
 ) Abort!void {
     define_scope_const(ck, scopes, name, hygiene, cv)
 }
@@ -2438,7 +2464,7 @@ pub fn feature_name(ck: &mut Checker, set: u64, k: u32) Abort!Text {
     } else {
         ""
     }
-    state.txt(ck, name)
+    txt(ck, name)
 }
 
 // TEMP(8q): 8j's `require_unsafe(what, span)`.
