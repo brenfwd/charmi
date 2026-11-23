@@ -1,0 +1,385 @@
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import sema.ct.eval.Active
+// eval_call: split from eval.charmi.
+import sema.ct.eval.Cx
+import sema.ct.eval.FLOW_NONE
+import sema.ct.eval.FLOW_RETURN
+import sema.ct.eval.Frame
+import sema.ct.eval.Lent
+import sema.ct.eval.MAX_CALL_DEPTH
+import sema.ct.eval.MEMO_DONE
+import sema.ct.eval.MEMO_FAILED
+import sema.ct.eval.NO_LABELS
+import sema.ct.eval.abort
+import sema.ct.eval.eval
+import sema.ct.eval.eval_list
+import sema.ct.eval.expr
+import sema.ct.eval.fail
+import sema.ct.eval.fail1
+import sema.ct.eval.flowing
+import sema.ct.eval.frame_count
+import sema.ct.eval.local
+import sema.ct.eval.push_i64
+import sema.ct.eval.run_local
+import sema.ct.eval.tick
+import sema.ct.eval_mem.kill_objects
+import sema.ct.eval_mem.linear_value
+import sema.ct.eval_mem.new_object
+import sema.ct.eval_mem.quoted_name
+import sema.ct.eval_mem.set_local
+import sema.ct.eval_stmt.block_value
+import sema.ct.value.Value
+import sema.hir
+import sema.hir.FnId
+import sema.hir.HExpr
+import sema.hir.HExprKind
+import sema.types
+import std.collections.List
+import support.ids.NONE
+import support.ids.TypeId
+
+pub fn func(cx: &Cx, f: FnId) Abort!hir.HFunction {
+    match cx.h.fns.get(f) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// C0001 for a call of an extern at compile time.
+pub fn extern_call(cx: &mut Cx, x: hir.ExternId, sp: Span, c_fn: bool) Abort!Value {
+    let name = match cx.h.externs.get(x) {
+        Some(ex) => ex.name,
+        None => EMPTY,
+    }
+    let m = cx.ds.mark()
+    cx.ds.push(
+        if c_fn {
+            "compile-time code cannot call the C function `"
+        } else {
+            "compile-time code cannot call the extern function `"
+        },
+    )?
+    cx.ds.push_text(name)?
+    cx.ds.push("`")?
+    let message = cx.ds.since(m)
+    if c_fn {
+        let help = cx.ds.text(
+            "C functions exist only at run time; call it from run-time code, or give the function a path for compile time with `if @in_comptime() { pure Charmi } else { C call }` (decisions D-333, D-339, in-comptime)",
+        )?
+        return fail1(cx, "C0001", message, Some(sp), "a C function", Some(help))
+    }
+    let help = cx.ds.text(
+        "comptime code may not perform I/O or call `extern` functions; only an untaken branch may contain such a call: give the function a path for compile time with `if @in_comptime() { pure Charmi } else { extern call }` (spec 6.1, decisions D-136, in-comptime)",
+    )?
+    fail1(cx, "C0001", message, Some(sp), "extern call at compile time", Some(help))
+}
+
+pub fn ev_call(cx: &mut Cx, x: &HExpr, c: hir.HCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, c.args, &mut args)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    let r = match c.func {
+        hir.Callee.Extern(ex) => extern_call(cx, ex, x.span, false),
+        hir.Callee.Fn(f) => call_function(cx, f, &args, x.span),
+    }
+    r
+}
+
+pub fn ev_call_indirect(cx: &mut Cx, x: &HExpr, c: hir.HCallIndirect) Abort!Value {
+    let f = eval(cx, c.callee)?
+    if flowing(cx) { return Ok(Value.Void) }
+    defer var args = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, c.args, &mut args)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    let r = match f {
+        Value.Fn(fid) => call_function(cx, fid, &args, x.span),
+        Value.Extern(xid) => call_extern(cx, xid, x.span),
+        _ => Err(Abort.Internal),
+    }
+    r
+}
+
+pub fn active_count(cx: &Cx, f: FnId) u32 {
+    for b in cx.ev.active.as_slice() { if b.f == f { return b.depth } }
+    0
+}
+
+pub fn active_add(cx: &mut Cx, f: FnId, d: u32, up: bool) Abort!void {
+    var i: usize = 0
+    while i < cx.ev.active.len() {
+        if cx.ev.active.get_mut(i) is Some(b) and b.f == f {
+            b.depth = if up { b.depth +% d } else { b.depth -% d }
+            return Ok()
+        }
+        i +%= 1
+    }
+    cx.ev.active.push(Active { f: f, depth: d })
+}
+
+/// `ev_call_indirect` of a C function's address: C0001.
+pub fn call_extern(cx: &mut Cx, xid: hir.ExternId, span: Span) Abort!Value {
+    let name = cx.h.ext(xid)?.name
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time code cannot call the C function `")?
+    cx.ds.push_text(name)?
+    cx.ds.push("`")?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text(
+        "C functions exist only at run time; call it from run-time code (decisions D-333, D-339)",
+    )?
+    fail1(cx, "C0001", message, Some(span), "a C function", Some(help))
+}
+
+pub fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
+    let fun = func(cx, f)?
+    var entry: u32 = NONE
+    if cx.host.memoized(f) {
+        // A function returning `type` (D-146): one evaluation per argument
+        // tuple; a hit costs no quota.
+        let hit = cx.host.memo_entry(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            f,
+            args,
+            span,
+        )?
+        if hit.entry == NONE { return Ok(abort(cx)) }
+        if hit.state == MEMO_DONE {
+            // The memo's frozen value is never written: callers share it.
+            cx.ev.vals.share(hit.value)?
+            return Ok(hit.value)
+        }
+        if hit.state == MEMO_FAILED { return Ok(abort(cx)) }
+        if hit.partial is Some(t) {
+            return Ok(Value.Type(t))
+        }
+        if hit.started {
+            let m = cx.ds.mark()
+            cx.ds.push("`")?
+            cx.ds.push_text(hit.display)?
+            cx.ds.push("` depends on itself before it has made its type")?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text(
+                "a type constructor may name its own result only inside the `struct` / `enum` it returns, behind a pointer (`next: ?*Node(T)`; decisions D-146)",
+            )?
+            return fail1(
+                cx,
+                "T0002",
+                message,
+                Some(span),
+                "cyclic type constructor call",
+                Some(help),
+            )
+        }
+        entry = hit.entry
+    }
+    if not tick(cx, Some(span))? {
+        if entry != NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        }
+        return Ok(Value.Void)
+    }
+    if fun.max_depth > 0 {
+        let live = active_count(cx, f) as i64
+        if live >= fun.max_depth { return stack_exhausted(cx, fun, span) }
+    }
+    if frame_count(cx) > MAX_CALL_DEPTH {
+        let m = cx.ds.mark()
+        cx.ds.push("compile-time calls nest deeper than ")?
+        push_i64(cx, MAX_CALL_DEPTH as i64)?
+        cx.ds.push(" frames")?
+        let message = cx.ds.since(m)
+        let n = cx.ds.mark()
+        cx.ds.push("compile-time recursion is bounded by a call depth of ")?
+        push_i64(cx, MAX_CALL_DEPTH as i64)?
+        cx.ds.push(
+            " frames and the eval quota; a function only compile-time code calls is not part of the run-time call graph, so P0201 does not reject its recursion (spec 5.5, 6.1)",
+        )?
+        let note = cx.ds.since(n)
+        let help = cx.ds.text(
+            "comptime recursion is bounded by the call depth and the quota (decisions D-141, D-207)",
+        )?
+        let label = cx.ds.text("too deep")?
+        let notes = [note]
+        return fail(cx, "C0002", message, Some(span), label, &notes, Some(help), NO_LABELS, true)
+    }
+    let lm = cx.ds.mark()
+    cx.ds.push("`")?
+    cx.ds.push_text(fun.name)?
+    cx.ds.push("` returns a linear value")?
+    let what = cx.ds.since(lm)
+    if linear_value(cx, fun.ret, Some(span), what)? { return Ok(Value.Void) }
+    let body = cx.host.comptime_body(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        f,
+        span,
+    )? ?? {
+        if entry != NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        }
+        return Ok(abort(cx))
+    }
+    if fun.max_depth > 0 { active_add(cx, f, 1, true)? }
+    let fr = Frame {
+        func: Some(f),
+        call_span: Some(span),
+        bind_base: u32.try_from(cx.ev.binds.len()) ?? 0,
+        obj_base: u32.try_from(cx.ev.objs.len()) ?? 0,
+        defer_base: u32.try_from(cx.ev.defers.len()) ?? 0,
+        memo: entry,
+    }
+    if entry != NONE {
+        cx.host.memo_start(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            entry,
+        )?
+    }
+    cx.ev.frames.push(fr)?
+    var i: u32 = 0
+    while i < fun.params.len and (i as usize) < args.len {
+        let p = run_local(cx, fun.params, i)?
+        let loc = local(cx, p)?
+        let name = quoted_name(cx, loc.name)?
+        let a = *(args.get(i as usize) ?? break)
+        let o = new_object(cx, loc.ty, a, name, Some(span))? ?? break
+        set_local(cx, p, o)?
+        i +%= 1
+    }
+    var v = Value.Void
+    if cx.ev.flow == FLOW_NONE {
+        let bx = expr(cx, body)?
+        v = match bx.kind {
+            HExprKind.Block(b) => block_value(cx, b, true)?,
+            _ => eval(cx, body)?,
+        }
+    }
+    _ = cx.ev.frames.pop()
+    kill_objects(cx, fr.obj_base)
+    cx.ev.binds.truncate(fr.bind_base as usize)
+    if fun.max_depth > 0 { active_add(cx, f, 1, false)? }
+    if cx.ev.flow == FLOW_RETURN {
+        v = cx.ev.flow_value
+        cx.ev.flow = FLOW_NONE
+        cx.ev.flow_value = Value.Void
+    }
+    if entry != NONE {
+        if cx.ev.flow != FLOW_NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        } else if not cx.host.memo_finish(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            entry,
+            Some(v),
+            fun.ret,
+        )? {
+            return Ok(abort(cx))
+        }
+    }
+    Ok(v)
+}
+
+/// `Err(error.StackExhausted)` of `fun`'s result type (D-128, D-129).
+pub fn stack_exhausted(cx: &mut Cx, fun: hir.HFunction, span: Span) Abort!Value {
+    let ret = fun.ret
+    let err_ty = cx.ts.enum_payload(ret, types.ERR_VARIANT)?
+    let name = cx.ds.text("StackExhausted")?
+    let k = set_variant(cx, err_ty, name, Some(span))?
+    if k < 0 { return Ok(Value.Void) }
+    let inner = cx.ev.vals.enum_(err_ty, k, Value.Uninit)?
+    cx.ev.vals.enum_(ret, types.ERR_VARIANT as i64, inner)
+}
+
+pub fn set_variant(cx: &mut Cx, ty: TypeId, name: Text, span: ?Span) Abort!i64 {
+    let k = cx.host.comptime_set_variant(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        ty,
+        name,
+        span,
+    )?
+    if k < 0 { _ = abort(cx) }
+    Ok(k)
+}

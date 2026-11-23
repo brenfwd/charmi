@@ -25,14 +25,26 @@ import sema.body.BodyVars
 import sema.calls
 import sema.closures
 import sema.coerce as rc
+import sema.coerce_borrow.decay
 import sema.consts
 import sema.control
-import sema.control.HKind
 import sema.control.LocalId
+import sema.control_support.HKind
+import sema.control_support.err_type
+import sema.control_support.get_ct_floor
+import sema.control_support.get_errdefer_kw
+import sema.control_support.has_hfn
+import sema.control_support.has_or_pattern
+import sema.control_support.is_builtin_enum
+import sema.control_support.is_enum
+import sema.control_support.loops_len
+import sema.control_support.never_t
+import sema.control_support.void_t
 import sema.core
 import sema.ct.keys
 import sema.ct.value
 import sema.ct_for
+import sema.ct_for_support.is_type_like
 import sema.error_sets
 import sema.expr
 import sema.fnbody
@@ -40,6 +52,7 @@ import sema.helpers
 import sema.hir
 import sema.hir.ExprId as HId
 import sema.hir.Hir
+import sema.hir_walk.is_place
 import sema.hirq
 import sema.layout_checks
 import sema.macro_body
@@ -200,7 +213,7 @@ pub fn is_nominal(ck: &mut Checker, t: ?TypeId) bool {
 /// `E!T`): the only types that can be view types (`types.is_view`).
 pub fn is_user_nominal(ck: &mut Checker, t: TypeId) bool {
     if is_struct(&mut ck.ts, t) { return not is_closure(&mut ck.ts, t) }
-    control.is_enum(ck, t) and not control.is_builtin_enum(ck, t)
+    is_enum(ck, t) and not is_builtin_enum(ck, t)
 }
 
 /// Check one statement of a block, appending its HIR; a macro call in
@@ -291,10 +304,10 @@ pub fn test_tail(
     if tail_node is Some(t) {
         let h = test_value(ck, bc, t, result)?
         let h8_19 = trycoalesce.hty_of(ck, h)
-        if core.is_never(h8_19) { return Ok((Some(h), control.never_t())) }
+        if core.is_never(h8_19) { return Ok((Some(h), never_t())) }
         return Ok((Some(h), result))
     }
-    if div { return Ok((None, control.never_t())) }
+    if div { return Ok((None, never_t())) }
     let end = untaken.block_end_span(&mut ck.ast, b)
     let v = mk_void_lit(&mut ck.hir, end)?
     let ok = mk_ok(&mut ck.hir, result, end, v)?
@@ -378,9 +391,9 @@ pub fn check_defer(
     let saved_base = bc.exits.defer_loop_base
     let kw = core.kw_span(s_span, 5)
     bc.exits.defer_depth +%= 1
-    bc.exits.defer_loop_base = control.loops_len(&mut bc.exits)
+    bc.exits.defer_loop_base = loops_len(&mut bc.exits)
     push_defer_kw(&mut bc.exits, kw)?
-    let h8_20 = Some(control.void_t())
+    let h8_20 = Some(void_t())
     let body = closures.check_block(ck, bc, d.body.i, h8_20, None, None)?
     pop_defer_kw(&mut bc.exits)
     bc.exits.defer_depth -%= 1
@@ -583,12 +596,11 @@ pub fn check_deferred_call(
     let kw = core.kw_span(s_span, if every { 5 } else { 8 })
     let kwt: []u8 = if every { "`defer`" } else { "`errdefer`" }
     let inner = helpers.unparen(&ck.ast, call)
-    if (bc.exits.defer_depth > 0 and not every) or
-        control.get_errdefer_kw(&mut bc.exits).is_some() {
+    if (bc.exits.defer_depth > 0 and not every) or get_errdefer_kw(&mut bc.exits).is_some() {
         let mk = vectors.buf_mark(ck)
         state.say(ck, kwt)?
         state.say(ck, " inside ")?
-        let h8_21: []u8 = if control.get_errdefer_kw(&mut bc.exits).is_none() {
+        let h8_21: []u8 = if get_errdefer_kw(&mut bc.exits).is_none() {
             "a `defer` block"
         } else if bc.exits.errdefer_is_defer {
             "the call of a `defer`"
@@ -632,8 +644,7 @@ pub fn check_deferred_call(
         vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
-    if not every and
-        (control.get_ct_floor(&mut bc.ct).is_some() or not control.has_hfn(&mut bc.v)) {
+    if not every and (get_ct_floor(&mut bc.ct).is_some() or not has_hfn(&mut bc.v)) {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "`errdefer` in a `comptime` block")?
         let msg = vectors.buf_take_from(ck, mk)
@@ -651,7 +662,7 @@ pub fn check_deferred_call(
         vectors.expr_infer(ck, bc, call)?
         return Ok()
     }
-    let ret = if every { control.void_t() } else { trycoalesce.hfn_ret(ck, bc) }
+    let ret = if every { void_t() } else { trycoalesce.hfn_ret(ck, bc) }
     if not every and
         not core.is_err(ret) and
         not types.is_result(&ck.ts, ret) and
@@ -746,7 +757,7 @@ pub fn check_deferred_call(
     let saved_base = bc.exits.errdefer_loop_base
     set_errdefer_kw(&mut bc.exits, Some(kw))
     bc.exits.errdefer_is_defer = every
-    bc.exits.errdefer_loop_base = control.loops_len(&mut bc.exits)
+    bc.exits.errdefer_loop_base = loops_len(&mut bc.exits)
     var h = matching.check_expr(ck, bc, call, None)?
     h = rc.use_value(ck, bc, h)?
     h = rc.materialize(ck, bc, h, None)?
@@ -902,7 +913,7 @@ pub fn report_linear_mention(ck: &mut Checker, h: HId, defer_kw: Span) Abort!voi
         state.say(ck, "the linear value `")?
         local_name(ck, h)?
         state.say(ck, "`")?
-    } else if hir.is_place(&ck.hir, &ck.ts, h) and not place_root_value(ck, h) {
+    } else if is_place(&ck.hir, &ck.ts, h) and not place_root_value(ck, h) {
         state.say(ck, "the linear value `")?
         paths.path_str(ck, h)?  // `h.inner`, `(*p).t`
         state.say(ck, "`")?
@@ -973,7 +984,7 @@ pub fn check_stmt(
         Some(Kind.ExprStmt(es)) => {
             var h: HId = 0
             if is_blocklike(ck, es.expr) {
-                let h8_26 = Some(control.void_t())
+                let h8_26 = Some(void_t())
                 h = matching.check_expr(ck, bc, es.expr, h8_26)?
             } else {
                 h = matching.check_expr(ck, bc, es.expr, None)?
@@ -1071,7 +1082,7 @@ pub fn check_local_const(
         }
         return Ok()
     }
-    if ct_for.is_type_like(ck, bc, init) {
+    if is_type_like(ck, bc, init) {
         let t = eval_type_inner(ck, bc, init)?  // an interface too (phase 4g)
         if core.is_err(t) {
             define_const_error(ck, &mut bc.scopes, decl.name, decl.hygiene)?
@@ -1102,7 +1113,7 @@ pub fn let_init(
     let h8_28 = trycoalesce.hty_of(ck, init)
     if core.is_never(h8_28) {
         // decisions D-027: a diverging initializer binds a void local.
-        let h8_29 = control.void_t()
+        let h8_29 = void_t()
         let h8_30 = hspan(ck, init)
         init = mk_coerce(ck, h8_29, h8_30, init, "never")?
     }
@@ -1124,7 +1135,7 @@ pub fn check_let(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, l: ast.L
         names.deinit()
         return r
     }
-    if control.has_or_pattern(&mut ck.ast, l.pattern) {
+    if has_or_pattern(&mut ck.ast, l.pattern) {
         let mk = vectors.buf_mark(ck)
         state.say(ck, "`|` patterns in `let` are not supported yet")?
         let msg = vectors.buf_take_from(ck, mk)
@@ -1483,7 +1494,7 @@ pub fn never_pattern_type(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId)
             if type_path(ck, bc, sp.path)? is Some(st) and is_struct(&mut ck.ts, st) {
                 return Ok(st)
             }
-            return Ok(control.err_type(ck))
+            return Ok(err_type(ck))
         },
         _ => {},
     }
@@ -1496,28 +1507,28 @@ pub fn never_pattern_type(ck: &mut Checker, bc: &mut BodyChecker, p: ast.NodeId)
         match untaken.node_kind(ck, path) {
             Some(Kind.Field(f)) => {
                 // reports nothing; check_pattern does
-                if type_path(ck, bc, f.base)? is Some(et) and control.is_enum(ck, et) {
+                if type_path(ck, bc, f.base)? is Some(et) and is_enum(ck, et) {
                     return Ok(et)
                 }
-                return Ok(control.err_type(ck))
+                return Ok(err_type(ck))
             },
             Some(Kind.Name(n)) => {
                 if builtin_variant(&mut ck.ast, n.ident) is Some((is_option, is_ok)) {
-                    var inner = control.void_t()
+                    var inner = void_t()
                     if ep.sub is Some(sub) {
                         inner = never_pattern_type(ck, bc, sub)?
                     }
                     if is_option { return Ok(layout_checks.option_of(ck, inner)?) }
-                    let h8_36 = control.void_t()
+                    let h8_36 = void_t()
                     if is_ok { return Ok(layout_checks.result_of(ck, inner, h8_36)?) }
-                    let h8_37 = control.void_t()
+                    let h8_37 = void_t()
                     return Ok(layout_checks.result_of(ck, h8_37, inner)?)
                 }
             },
             _ => {},
         }
     }
-    Ok(control.never_t())
+    Ok(never_t())
 }
 
 pub fn check_var(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, v: ast.Var) Abort!HStmtId {
@@ -1531,7 +1542,7 @@ pub fn check_var(ck: &mut Checker, bc: &mut BodyChecker, s: ast.NodeId, v: ast.V
     if ann.is_none() {
         // A `var` changes: without an annotation it holds the integer of
         // a `Range` initializer, not the `Range` (decisions D-120).
-        init = rc.decay(ck, init)?
+        init = decay(ck, init)?
     }
     var ty = trycoalesce.hty_of(ck, init)
     match ann {

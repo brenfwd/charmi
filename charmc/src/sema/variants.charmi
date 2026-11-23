@@ -21,15 +21,35 @@ import sema.body.BodyScopes
 import sema.body.BodyVars
 import sema.body.CtRegion
 import sema.calls
+import sema.calls_info.fn_info
 import sema.closure_try
 import sema.closures
+import sema.closures_sets.ctor_closure
+import sema.closures_sets.set_ctor_body
+import sema.closures_support.mk_expr_stmt
 import sema.coerce
 import sema.coerce.ExprId
+import sema.coerce_borrow.index_operand
+import sema.coerce_borrow.operand_value
+import sema.coerce_borrow.shared_reborrow
+import sema.coerce_support.mk_make_enum
+import sema.coerce_support.mk_null_lit
+import sema.coerce_support.source_text_long
 import sema.constrained
 import sema.consts
 import sema.control
+import sema.control_support.ForMode
+import sema.control_support.assoc_fn
+import sema.control_support.define_hidden_as
+import sema.control_support.mk_ast_hidden_call
+import sema.control_support.push_scope
 import sema.core
 import sema.ct_for
+import sema.ct_for_opaque.opaque_op
+import sema.ct_for_opaque.precheck_opaque
+import sema.ct_for_support.is_type_like
+import sema.ct_for_support.is_type_syntax
+import sema.ct_for_support.type_path_opt
 import sema.embed_tests
 import sema.enum_literal
 import sema.expr
@@ -37,6 +57,7 @@ import sema.fnbody
 import sema.helpers
 import sema.hir
 import sema.hir.Hir
+import sema.hir_walk.is_place
 import sema.impl_result
 import sema.layout_checks
 import sema.literals
@@ -349,7 +370,7 @@ pub fn make_variant(
 /// enum that does not lift is T0001 with the `@from` help (D-1650).
 fn err_payload(ck: &mut Checker, bc: &mut BodyChecker, a0: NodeId, p: TypeId) Abort!ExprId {
     var h = coerce.check_expr(ck, bc, a0, Some(p))?
-    if not coerce.shared_reborrow(ck, h, p) { h = coerce.use_value(ck, bc, h)? }
+    if not shared_reborrow(ck, h, p) { h = coerce.use_value(ck, bc, h)? }
     let src = coerce.hty(ck, h)
     if src == p or core.is_err(src) { return Ok(h) }
     let sp = coerce.hspan(ck, h)
@@ -398,12 +419,12 @@ pub fn lift_value(ck: &mut Checker, owner: TypeId, l: types.Lift, x: ExprId, sp:
         check_lift_visible(ck, p, w, sp)?
         used = types.variant_payload(&ck.ts, p, w).is_some()
         let pl: ?ExprId = if used { Some(x) } else { None }
-        inner = Some(coerce.mk_make_enum(ck, p, sp, w, pl)?)
+        inner = Some(mk_make_enum(ck, p, sp, w, pl)?)
     } else if types.variant_payload(&ck.ts, owner, l.variant).is_some() {
         inner = Some(x)
         used = true
     }
-    Ok((coerce.mk_make_enum(ck, owner, sp, l.variant, inner)?, used))
+    Ok((mk_make_enum(ck, owner, sp, l.variant, inner)?, used))
 }
 
 /// The function type a constructor passed to `map` / `map_err` is checked
@@ -551,17 +572,17 @@ pub fn ctor_value(
     say(ck, CTOR_VALUE_SUFFIX)?
     let tname = take(ck)?
     defer var refs = List(ExprId).init(ck.alloc)
-    let (v, cfn) = closures.ctor_closure(ck, vars, &ptys, ret, sp, tname, &mut refs)?
+    let (v, cfn) = ctor_closure(ck, vars, &ptys, ret, sp, tname, &mut refs)?
     let payload = if spread {
         mk_tuple_lit(&mut ck.hir, p, sp, &refs)?
     } else {
         *refs.get(0)?
     }
     var val = variant_value(ck, et, k, Some(payload), sp)?
-    if ret != et { val = coerce.mk_make_enum(ck, ret, sp, types.SOME_VARIANT, Some(val))? }
+    if ret != et { val = mk_make_enum(ck, ret, sp, types.SOME_VARIANT, Some(val))? }
     let nostmts: [_]StmtId = []
     let body = mk_block(&mut ck.hir, ret, sp, nostmts[0..0], val)?
-    closures.set_ctor_body(&mut ck.hir, cfn, body)?
+    set_ctor_body(&mut ck.hir, cfn, body)?
     Ok(v)
 }
 
@@ -588,11 +609,11 @@ pub fn variant_value(
 ) Abort!ExprId {
     if ck.ts.kind(et) is Ty.RawPtr(_) {
         return match payload {
-            None => coerce.mk_null_lit(ck, et, sp),
+            None => mk_null_lit(ck, et, sp),
             Some(p) => coerce.mk_coerce(ck, et, sp, p, "ptr", false),
         }
     }
-    coerce.mk_make_enum(ck, et, sp, k, payload)
+    mk_make_enum(ck, et, sp, k, payload)
 }
 
 /// The type a built-in variant builds from the expected type: the expected
@@ -850,7 +871,7 @@ pub fn deferred_payload(
             return Ok(Some(ck.hir.add_expr(types.VOID, sp, hir.HExprKind.VoidLit)?))
         } else {
             let a0 = arg(ck, a, 0)
-            return Ok(Some(coerce.operand_value(ck, bc, a0, None)?))
+            return Ok(Some(operand_value(ck, bc, a0, None)?))
         },
         None => Ok(None),
     }
@@ -988,7 +1009,7 @@ pub fn check_error_name(
             report(ck, "T0101", m, sp, l, Some(hp))?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        return coerce.mk_make_enum(ck, x, sp, k, None)
+        return mk_make_enum(ck, x, sp, k, None)
     }
     if expected.is_some() and macro_util.is_error_enum(&ck.ts, Some(x)) {
         say(ck, "mismatched types: expected `")?
@@ -1436,9 +1457,9 @@ fn assoc_value_in(
             report(ck, "N0004", m, name_span, l, Some(hp))?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        if ct_for.precheck_opaque(ck, bc, tp) {
+        if precheck_opaque(ck, bc, tp) {
             let none: [_]ExprId = []
-            return ct_for.opaque_op(ck, sp, &none, &none, None)  // `Svc.Roles` of an opaque `Svc`
+            return opaque_op(ck, sp, &none, &none, None)  // `Svc.Roles` of an opaque `Svc`
         }
         say(ck, "associated items of `")?
         say_ty(ck, tp)?
@@ -1626,7 +1647,7 @@ pub fn check_variant_query(
         return expr.err_expr(&mut ck.hir, esp)
     }
     var place = cur
-    if not hir.is_place(&ck.hir, &ck.ts, cur) {
+    if not is_place(&ck.hir, &ck.ts, cur) {
         if types.is_linear(&mut ck.ts, st)? {
             methods.report_linear_temp_borrow(ck, cur)?
             return expr.err_expr(&mut ck.hir, esp)
@@ -1723,7 +1744,7 @@ pub fn check_get(
     var i: u32 = 0
     while i < want {
         let a = arg(ck, args, i)
-        let ix = coerce.index_operand(ck, bc, a, coerce.hspan(ck, recv))?
+        let ix = index_operand(ck, bc, a, coerce.hspan(ck, recv))?
         if i < 2 { idxs[i as usize] = ix }
         i += 1
     }
@@ -1741,7 +1762,7 @@ pub fn check_get(
     let csp = coerce.hspan(ck, cur)
     match ck.ts.kind(st) {
         Ty.Slice(s) => {
-            if not (s.mut_ and hir.is_place(&ck.hir, &ck.ts, cur)) {
+            if not (s.mut_ and is_place(&ck.hir, &ck.ts, cur)) {
                 base = coerce.use_value(ck, bc, cur)?  // a `[]mut T` place is reborrowed (phase 5b)
             }
             elem = s.to
@@ -1756,7 +1777,7 @@ pub fn check_get(
             if shared_ref {
                 base = recv
             } else {
-                if not hir.is_place(&ck.hir, &ck.ts, cur) and types.is_linear(&mut ck.ts, st)? {
+                if not is_place(&ck.hir, &ck.ts, cur) and types.is_linear(&mut ck.ts, st)? {
                     methods.report_linear_temp_borrow(ck, cur)?
                     return expr.err_expr(&mut ck.hir, esp)
                 }
@@ -1816,7 +1837,7 @@ pub fn check_map(
     if core.is_err(fty0) { return expr.err_expr(&mut ck.hir, esp) }
     if fty0 == types.NEVER {
         // The receiver is evaluated first (D-095), then `f` diverges.
-        if hir.is_place(&ck.hir, &ck.ts, v) {
+        if is_place(&ck.hir, &ck.ts, v) {
             let before: [_]ExprId = [v]
             return vecops.diverging_after(ck, (before[0..1]), fh, esp)
         }
@@ -1995,14 +2016,14 @@ fn receiver_value(
     cur: ExprId,
     st: TypeId,
 ) Abort!?ExprId {
-    if hir.is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
+    if is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
         if not coerce.check_move_out(ck, bc, cur, true)? {
             infer_unused_args(ck, bc, args)?
             return Ok(None)
         }
         return Ok(Some(cur))
     }
-    if hir.is_place(&ck.hir, &ck.ts, cur) { return Ok(Some(cur)) }
+    if is_place(&ck.hir, &ck.ts, cur) { return Ok(Some(cur)) }
     Ok(Some(coerce.use_value(ck, bc, cur)?))
 }
 
@@ -2381,7 +2402,7 @@ fn check_hand_back(
     let eref = mk_local_ref(ck, err_t, esp, err_local)?
     let err_v = variant_value(ck, new_ty, types.ERR_VARIANT, Some(eref), esp)?
     defer var arm_stmts = List(StmtId).init(ck.alloc)
-    if release is Some(r) { arm_stmts.push(closures.mk_expr_stmt(ck, esp, r)?)? }
+    if release is Some(r) { arm_stmts.push(mk_expr_stmt(ck, esp, r)?)? }
     let body = mk_block(&mut ck.hir, new_ty, esp, &arm_stmts, err_v)?
     convert_match_with(
         ck,
@@ -2408,7 +2429,7 @@ fn dispose_call(
     back_t: TypeId,
     back_local: LocalId,
 ) Abort!?ExprId {
-    if control.assoc_fn(ck, back_t, "deinit").is_none() {
+    if assoc_fn(ck, back_t, "deinit").is_none() {
         say(ck, "`or_dispose()` calls `deinit()` on the handed-back `")?
         say_ty(ck, back_t)?
         say(ck, "`, which has no `deinit` method")?
@@ -2425,9 +2446,9 @@ fn dispose_call(
         return Ok(None)
     }
     let saved = bc.scopes.current
-    control.push_scope(ck, bc)?
-    control.define_hidden_as(ck, bc, HAND_BACK_HIDDEN, back_local)?
-    let call = control.mk_ast_hidden_call(&mut ck.ast, HAND_BACK_HIDDEN, "deinit", esp)?
+    push_scope(ck, bc)?
+    define_hidden_as(ck, bc, HAND_BACK_HIDDEN, back_local)?
+    let call = mk_ast_hidden_call(&mut ck.ast, HAND_BACK_HIDDEN, "deinit", esp)?
     let h = coerce.check_expr(ck, bc, call.i, None)
     bc.scopes.current = saved
     let called = h?
@@ -2589,7 +2610,7 @@ fn check_as_ref(
     st: TypeId,
 ) Abort!ExprId {
     let csp = coerce.hspan(ck, cur)
-    if not hir.is_place(&ck.hir, &ck.ts, cur) {
+    if not is_place(&ck.hir, &ck.ts, cur) {
         say(ck, "`")?
         say(ck, name)?
         say(ck, "()` borrows its receiver, but this option is a temporary")?
@@ -2775,7 +2796,7 @@ pub fn map_receiver_error(ck: &mut Checker, fh: ExprId, name: []u8) Abort!bool {
         if k == "mut" { kind = 2 }
     }
     let what: []u8 = if is_closure { "closure" } else { "value" }
-    let long = coerce.source_text_long(&mut ck.ds, fsp)  // TEMP(8j): charmi0's limit here is 40, not 30
+    let long = source_text_long(&mut ck.ds, fsp)  // TEMP(8j): charmi0's limit here is 40, not 30
     if kind == 1 and not types.is_copyable(&mut ck.ts, t)? {
         let lin = types.is_linear(&mut ck.ts, t)?
         let lin_word: []u8 = if lin { "linear " } else { "" }
@@ -2914,8 +2935,8 @@ pub fn is_name(ar: &mut Ast, n: NodeId, ident: []u8) bool {
 /// `self.c.is_type_like(a, owner, scope)`.
 pub fn is_type_arg(ck: &mut Checker, bc: &mut BodyChecker, n: NodeId) Abort!bool {
     let a = ast.NodeId { i: n }
-    if ct_for.type_path_opt(ck, bc, a)?.is_some() { return Ok(true) }
-    Ok(ct_for.is_type_syntax(ck, a) or ct_for.is_type_like(ck, bc, a))
+    if type_path_opt(ck, bc, a)?.is_some() { return Ok(true) }
+    Ok(is_type_syntax(ck, a) or is_type_like(ck, bc, a))
 }
 
 /// TEMP(8h): `needs_expected_type(a)`.
@@ -3129,7 +3150,7 @@ pub fn call_hir1(
 /// TEMP(8j calls): `self.call_method_of(t)`'s `self_kind`, if any.
 pub fn call_method_self_kind(ck: &mut Checker, t: TypeId) Abort!?[]u8 {
     let asym = calls.call_method_of(ck, t)? ?? return Ok(None)
-    let k = calls.fn_info(ck, asym).self_kind ?? 0
+    let k = fn_info(ck, asym).self_kind ?? 0
     if k == 0 { return Ok(Some("value")) }
     if k == 2 { return Ok(Some("mut")) }
     Ok(Some("ref"))
@@ -3148,9 +3169,9 @@ pub fn check_variant_pat_dot(
     let ast.Kind.EnumPat(ep) = n.kind else { return Err(Abort.Internal) }
     let pn = *ck.ast.get(ep.path)?
     let ast.Kind.Field(f) = pn.kind else { return Err(Abort.Internal) }
-    var m = control.ForMode.Value
-    if mode == "ref" { m = control.ForMode.Ref }
-    if mode == "mut" { m = control.ForMode.Mut }
+    var m = ForMode.Value
+    if mode == "ref" { m = ForMode.Ref }
+    if mode == "mut" { m = ForMode.Mut }
     pattern.check_variant_pat(
         ck,
         bc,

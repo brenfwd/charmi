@@ -1,0 +1,510 @@
+import build.features
+import diagnostics
+import diagnostics.Abort
+// calls_names: split from calls.charmi.
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import sema.body.BodyChecker
+import sema.body.BodyScopes
+import sema.body.CtRegion
+import sema.body.NameId
+import sema.calls.SymKind
+import sema.calls.elems_of
+import sema.calls.fn_value
+import sema.calls.label
+import sema.calls.lookup_name
+import sema.calls.report
+import sema.calls.self_owner
+import sema.calls_info.const_value_expr
+import sema.calls_info.extern_info
+import sema.calls_info.mk_extern_ref
+import sema.calls_info.sig_param_span
+import sema.calls_info.sym_kind
+import sema.calls_info.z
+import sema.closures
+import sema.closures_diag.report_uncaptured
+import sema.coerce.ExprId
+import sema.core
+import sema.expr
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.literals
+import sema.macro_check
+import sema.soft_types
+import sema.state
+import sema.state.Checker
+import sema.state.say
+import sema.state.say_text
+import sema.state.take
+import sema.trycoalesce
+import sema.types
+import sema.types.Ty
+import sema.variants.LocalId
+import std.collections.List
+import std.mem
+import support.ids
+import support.ids.SymId
+import support.ids.TypeId
+
+pub fn names_own_path(ds: &Diagnostics, path: Text, sp: Span) bool {
+    let own = ds.pool.get(path)
+    let start = sp.start as usize
+    let written = ds.file_text(sp.file).slice(start, start +% own.len +% 1) ?? return false
+    written.slice(0, own.len) == Some(own) and *(written.get(own.len) ?? return false) == b'.'
+}
+
+/// N0001's help when `name` is an associated item of the enclosing struct or
+/// enum: its members are not in scope unqualified (D-023), so the fix is
+/// `Self.name`.  The language server's quick fix keys on "write `Self.".
+pub fn member_path_help(ck: &mut Checker, owner: ?TypeId, hygiene: u32, name: Text) Abort!?Text {
+    let so = self_owner(ck, owner, hygiene)? ?? return Ok(None)
+    if macro_check.assoc_lookup(&ck.ts, so, ck.ds.get_text(name)).is_none() {
+        if not has_field_named(ck, so, name) { return Ok(None) }
+        say(ck, "`")?
+        say_text(ck, name)?
+        say(ck, "` is a field of the enclosing type: write `self.")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        return Ok(Some(take(ck)?))
+    }
+    say(ck, "`")?
+    say_text(ck, name)?
+    say(
+        ck,
+        "` is a member of the enclosing type, and members are not in scope unqualified: write `Self.",
+    )?
+    say_text(ck, name)?
+    say(ck, "`")?
+    Ok(Some(take(ck)?))
+}
+
+/// Whether the struct `t` has a field `name`.
+pub fn has_field_named(ck: &Checker, t: TypeId, name: Text) bool {
+    let st = ck.ts.struct_of(t) ?? return false
+    for f in st.fields.as_slice() {
+        if ck.ts.text(f.name) == ck.ds.get_text(name) { return true }
+    }
+    false
+}
+
+pub fn own_path_help(ck: &mut Checker, sp: Span) Abort!?Text {
+    let path = match ck.res.module(ck.v.module) {
+        Some(m) => m.module_path,
+        None => return Ok(None),
+    }
+    if not names_own_path(&ck.ds, path, sp) { return Ok(None) }
+    say(ck, "`")?
+    say_text(ck, path)?
+    say(ck, "` is this module: name its items without the path (`")?
+    say_text(ck, path)?
+    say(ck, ".item` is `item`)")?
+    Ok(Some(take(ck)?))
+}
+
+pub fn check_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    hygiene: u32,
+    sp: Span,
+) Abort!ExprId {
+    if tc_is_underscore(&mut ck.ds, name) { return trycoalesce.topic_ref(ck, bc, sp, hygiene) }
+    match name_entry(ck, &mut bc.scopes, name, hygiene) {
+        NameEntry.Local(l) => {
+            if runtime_local(ck, bc, name, hygiene) {
+                let ls = local_span(&mut ck.hir, l)
+                say(ck, "`")?
+                say_text(ck, name)?
+                say(ck, "`")?
+                let n = take(ck)?
+                report_runtime_value(ck, &mut bc.ct, n, Some(ls), sp)?
+                return expr.err_expr(&mut ck.hir, sp)
+            }
+            return local_ref_expr(&mut ck.hir, l, sp)
+        },
+        NameEntry.Capture(c) => {
+            if runtime_local(ck, bc, name, hygiene) {
+                // A capture is a run-time value of the closure (D-139).
+                let ds = capture_decl_span(ck, c)
+                say(ck, "the capture `")?
+                say_text(ck, name)?
+                say(ck, "`")?
+                let n = take(ck)?
+                report_runtime_value(ck, &mut bc.ct, n, ds, sp)?
+                return expr.err_expr(&mut ck.hir, sp)
+            }
+            return closures.capture_expr(ck, c, sp)
+        },
+        NameEntry.Uncaptured(u) => {
+            report_uncaptured(ck, u, sp)?
+            return expr.err_expr(&mut ck.hir, sp)
+        },
+        NameEntry.Const(c) => return const_entry_expr(ck, &mut bc.ct, c, sp, name),
+        NameEntry.None => {},
+    }
+    // `Self`, then an item, then a primitive or soft built-in type.
+    if lookup_name(ck, name, sp, hygiene)? is Some(sym) {
+        return symbol_value(ck, bc, sym, sp, name)
+    }
+    if name_type_value(ck, bc, name, sp, hygiene)? is Some(h) {
+        return Ok(h)
+    }
+    if sig_param_span(ck, &mut bc.v, name) is Some(ps) {
+        // A type in a signature naming an earlier (run-time) parameter
+        // (D-139, D-144).
+        say(ck, "the parameter `")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let n = take(ck)?
+        report_runtime_value(ck, &mut bc.ct, n, Some(ps), sp)?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    say(ck, "cannot find value `")?
+    say_text(ck, name)?
+    say(ck, "` in this scope")?
+    let m = take(ck)?
+    let l = label(ck, "not found")?
+    // A fully qualified `std.collections.List` without an import (spec 7.6).
+    var help: ?Text = None
+    if ck.ds.pool.get(name) == "std" {
+        help = Some(
+            label(
+                ck,
+                "`std` is a package, not a value: import the module (`import std.collections`, then `collections.List`) or the item (`import std.collections.List`, then `List`) (spec 7.6)",
+            )?,
+        )
+    }
+    if help.is_none() {
+        help = state.std_import_help_text(ck, name, true)?
+    }
+    if help.is_none() and made_by_fmt(&ck.ds, sp) { help = fmt_width_help(ck, name)? }
+    if help.is_none() { help = own_path_help(ck, sp)? }
+    if help.is_none() { help = member_path_help(ck, bc.v.owner, hygiene, name)? }
+    if help.is_none() {
+        help = hidden_name_help(
+            ck,
+            bc.pats.let_else_hidden.as_slice(),
+            name,
+            "` is bound by the `let .. else` pattern only when it matches, so its `else` block cannot use it; name the value that did not match with `else |other| { .. }`",
+        )?
+    }
+    if help.is_none() {
+        help = hidden_name_help(
+            ck,
+            bc.pats.is_test_hidden.as_slice(),
+            name,
+            "` is bound by the `is` pattern only in the then-branch, where the test matched, so the `else` branch cannot use it; to use the value on both paths, `match` on it",
+        )?
+    }
+    if help.is_none() { help = did_you_mean_value(ck, &mut bc.scopes, name)? }
+    report(ck, "N0001", m, sp, l, help)?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+/// N0001's "did you mean `count`?": the local, parameter or item of this module nearest to the unknown value `name`.
+pub fn did_you_mean_value(ck: &mut Checker, scopes: &mut BodyScopes, name: Text) Abort!?Text {
+    defer var names = List(u8).init(ck.alloc)
+    var chain = state.scope_chain(ck, scopes.current)
+    while chain.next(ck) is Some(sc) {
+        var k: usize = 0
+        while k < ck.scopes.scope_locals.slot_count() {
+            if ck.scopes.scope_locals.slot(k) is Some((key, _)) and (key >> 32) == (sc as u64) {
+                let local = state.hkey_sym(ck, NameId.from((key & 0xffffffff).truncate(u32)))
+                add_candidate(&mut names, ck.ast.names.get(local))?
+            }
+            k +%= 1
+        }
+    }
+    defer var items = List(SymId).init(ck.alloc)
+    ck.res.order_of(ck.v.module, &mut items)?
+    for item in items.as_slice() {
+        if ck.res.sym(item) is Some(x) { add_candidate(&mut names, ck.ds.get_text(x.name))? }
+    }
+    let near = features.closest(ck.alloc, &names, ck.ds.get_text(name))? ?? return Ok(None)
+    say(ck, "did you mean `")?
+    say(ck, near)?
+    say(ck, "`?")?
+    Ok(Some(take(ck)?))
+}
+
+/// `name` joined to the `,`-separated `names` (a name the user could not have typed is left out).
+pub fn add_candidate(names: &mut List(u8), name: []u8) Abort!void {
+    if name.len == 0 or name[0] == b'_' { return Ok() }
+    if names.len() > 0 { names.push(b',')? }
+    names.extend_from_slice(name)?
+    Ok()
+}
+
+/// `sp` is code the `std.str.fmt` macro made (also inside `io.println`): the names it makes itself are the run-time
+/// widths `name$` of its format string.
+pub fn made_by_fmt(ds: &Diagnostics, sp: Span) bool {
+    if sp.expansion == diagnostics.NONE { return false }
+    match ds.link(sp.expansion) {
+        Some(l) => ds.pool.get(l.macro) == "std.str.fmt",
+        None => false,
+    }
+}
+
+/// N0001's help for a run-time width `{:>w$}` naming no variable (11s review, D-1785).
+pub fn fmt_width_help(ck: &mut Checker, name: Text) Abort!?Text {
+    say(ck, "the format string's width `")?
+    say_text(ck, name)?
+    say(ck, "$` reads a `usize` variable `")?
+    say_text(ck, name)?
+    say(ck, "` at run time: declare it before the call (`let ")?
+    say_text(ck, name)?
+    say(ck, ": usize = 8`), or write the width as a number (`{:>8}`) (decisions D-1785)")?
+    Ok(Some(take(ck)?))
+}
+
+/// The N0001 help "`name` <why>" when `name` is one of `hidden` (a pattern's names, out of scope here).
+pub fn hidden_name_help(ck: &mut Checker, hidden: []ast.Sym, name: Text, why: []u8) Abort!?Text {
+    for nid in hidden {
+        if mem.eql(ck.ast.name(nid), ck.ds.pool.get(name)) {
+            say(ck, "`")?
+            say_text(ck, name)?
+            say(ck, why)?
+            return Ok(Some(take(ck)?))
+        }
+    }
+    Ok(None)
+}
+
+pub fn tc_is_underscore(ds: &mut Diagnostics, t: Text) bool {
+    t.len == 1 and match ds.pool.get(t).get(0) {
+        Some(c) => *c == 95,
+        None => false,
+    }
+}
+
+/// A module-level symbol used as a value (`MAX`, `util.MAX`).
+pub fn symbol_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: SymId,
+    sp: Span,
+    text: Text,
+) Abort!ExprId {
+    match sym_kind(ck, sym) {
+        SymKind.Const => const_value_expr(ck, &mut bc.ct, sym, sp, text),
+        SymKind.Fn => fn_value(ck, bc, sym, sp, text),
+        SymKind.ExternFn => {
+            // Its address: an `extern "c" fn` value (phase 6a, D-333).
+            match extern_info(ck, sym)? {
+                Some((hext, params, ret, variadic, _, bad)) => {
+                    if bad { return expr.err_expr(&mut ck.hir, sp) }
+                    let ps = match ck.ts.kind(params) {
+                        Ty.Tuple(el) => el,
+                        _ => types.Elems { start: 0, len: 0 },
+                    }
+                    errdefer var pl = List(TypeId).init(ck.alloc)
+                    elems_of(&mut ck.ts, ps, &mut pl)?
+                    let ft = ck.ts.fn_type(&pl, ret, variadic, true)?
+                    pl.deinit()
+                    mk_extern_ref(&mut ck.hir, ft, sp, hext)
+                },
+                None => expr.err_expr(&mut ck.hir, sp),
+            }
+        },
+        SymKind.Import => {
+            say(ck, "expected a value, found module `")?
+            say_text(ck, text)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "a module")?
+            say(ck, "name an item of the module: `")?
+            say_text(ck, text)?
+            say(ck, ".name` (decisions D-086)")?
+            let hp = take(ck)?
+            report(ck, "N0007", m, sp, l, Some(hp))?
+            expr.err_expr(&mut ck.hir, sp)
+        },
+        SymKind.Other => expr.err_expr(&mut ck.hir, sp),
+    }
+}
+
+/// TEMP(8h): `scope_entry(self.scope, name, hygiene)`: a local, a capture,
+/// an uncaptured name, a constant or nothing.
+pub const NameEntry = enum { Local(LocalId), Capture(u32), Uncaptured(u32), Const(u32), None }
+
+pub fn quoted_list(ck: &mut Checker, name: []u8) Abort!List(u8) {
+    defer var wb = List(u8).init(ck.alloc)
+    if wb.push(96) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if wb.extend_from_slice(name) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if wb.push(96) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok(wb)
+}
+
+pub fn name_entry(ck: &mut Checker, scopes: &mut BodyScopes, name: Text, hygiene: u32) NameEntry {
+    // Locals, closure captures / uncaptured names and comptime entries
+    // (parameters, binds, constants) of one scope chain.
+    let bytes = ck.ds.get_text(name)
+    let sym = ck.ast.names.find(bytes) ?? return NameEntry.None
+    let hk = state.hkey_find(ck, sym, hygiene)
+    var chain = state.scope_chain(ck, scopes.current)
+    while chain.next(ck) is Some(sc) {
+        if state.scope_local(ck, sc, hk) is Some(l) {
+            return NameEntry.Local(l)
+        }
+        if state.scope_special(ck, sc, sym, hygiene) is Some(sp) {
+            return if sp.capture {
+                NameEntry.Capture(sp.idx)
+            } else {
+                NameEntry.Uncaptured(sp.idx)
+            }
+        }
+        if state.env_find(ck, sc, hygiene as i64, bytes) is Some(i) {
+            return NameEntry.Const(i.truncate(u32))
+        }
+    }
+    NameEntry.None
+}
+
+pub fn runtime_local(ck: &mut Checker, bc: &mut BodyChecker, name: Text, hygiene: u32) bool {
+    let sym = ck.ast.names.find(ck.ds.get_text(name)) ?? return false
+    let hk = state.hkey_find(ck, sym, hygiene) ?? return false
+    expr.runtime_local(ck, bc, hk)
+}
+
+pub fn report_runtime_value(
+    ck: &mut Checker,
+    region: &mut CtRegion,
+    name: Text,
+    decl: ?Span,
+    sp: Span,
+) Abort!void {
+    defer var nb = List(u8).init(ck.alloc)
+    if nb.extend_from_slice(ck.ds.get_text(name)) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    expr.report_runtime_value(ck, region, &nb, decl, sp, None)
+}
+
+pub fn local_ref_expr(h: &mut Hir, l: LocalId, sp: Span) Abort!ExprId {
+    let t = match h.local(l) {
+        Some(lo) => lo.ty,
+        None => core.ERR,
+    }
+    h.add_expr(t, sp, HExprKind.LocalRef(hir.HLocalRef { local: l }))
+}
+
+pub fn local_span(h: &mut Hir, l: LocalId) Span {
+    match h.local(l) {
+        Some(lo) => lo.span,
+        None => z(),
+    }
+}
+
+pub fn capture_decl_span(ck: &mut Checker, c: u32) ?Span {
+    let r = ck.scopes.cap_recs.get(c as usize) ?? return None
+    if r.decl_span.file == ids.NONE { None } else { Some(r.decl_span) }
+}
+
+pub fn const_entry_expr(
+    ck: &mut Checker,
+    region: &mut CtRegion,
+    c: u32,
+    sp: Span,
+    name: Text,
+) Abort!ExprId {
+    let en = *ck.scopes.env_entries.get(c as usize)?
+    defer var nb = List(u8).init(ck.alloc)
+    if nb.extend_from_slice(ck.ds.get_text(name)) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    var r: Abort!ExprId = Err(Abort.CompileError)  // always set below
+    if en.runtime or en.cv.kind == state.CV_RUNTIME {
+        // A local of a type constructor's body without a compile-time value
+        // (D-146).
+        match quoted_list(ck, &nb) {
+            Ok(wb) => {
+                let rr = expr.report_runtime_value(
+                    ck,
+                    region,
+                    wb.as_slice(),
+                    Some(en.span),
+                    sp,
+                    None,
+                )
+                wb.deinit()
+                r = match rr {
+                    Ok(_) => expr.err_expr(&mut ck.hir, sp),
+                    Err(e2) => Err(e2),
+                }
+            },
+            Err(e3) => { r = Err(e3) },
+        }
+    } else {
+        r = literals.const_to_expr(ck, region, en.cv, sp, &nb)
+    }
+    r
+}
+
+pub fn name_type_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    sp: Span,
+    hygiene: u32,
+) Abort!?ExprId {
+    var nb = List(u8).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => name_type_value_in(ck, bc, &nb, sp, hygiene),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    nb.deinit()
+    r
+}
+
+pub fn name_type_value_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    sp: Span,
+    hygiene: u32,
+) Abort!?ExprId {
+    var wb = List(u8).init(ck.alloc)
+    let r = match wb.push(96) {
+        Ok(_) => name_type_value_with(ck, bc, name, sp, hygiene, &mut wb),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    wb.deinit()
+    r
+}
+
+pub fn name_type_value_with(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: []u8,
+    sp: Span,
+    hygiene: u32,
+    wb: &mut List(u8),
+) Abort!?ExprId {
+    if wb.extend_from_slice(name) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if wb.push(96) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    if name == "Self" {
+        if self_owner(ck, bc.v.owner, hygiene)? is Some(so) {
+            return Ok(Some(literals.type_value(ck, &mut bc.ct, so, sp, "`Self`")?))
+        }
+    }
+    if types.primitive(name) is Some(t) {
+        return Ok(Some(literals.type_value(ck, &mut bc.ct, t, sp, &wb)?))
+    }
+    if soft_types.soft_builtin_type(ck, name, Some(sp))? is Some(t) {  // `TypeKind`, `Field`, ...
+        return Ok(Some(literals.type_value(ck, &mut bc.ct, t, sp, &wb)?))
+    }
+    Ok(None)
+}

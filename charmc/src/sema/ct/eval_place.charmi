@@ -1,0 +1,115 @@
+import diagnostics.Abort
+import diagnostics.Span
+// eval_place: split from eval.charmi.
+import sema.ct.eval.Cx
+import sema.ct.eval.expr
+import sema.ct.eval.flowing
+import sema.ct.eval.push_i64
+import sema.ct.eval.run_expr
+import sema.ct.eval.safety
+import sema.ct.eval_mem.dead_message
+import sema.ct.eval_mem.peek
+import sema.ct.value.ObjId
+import sema.ct.value.Path
+import sema.ct.value.ROOT
+import sema.ct.value.VPtr
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.hir
+
+/// Remembers the source of each element of the array literal that made
+/// object `o` (`Values.elem_spans`), for `@compile_error_at(&xs[i], ..)`.
+pub fn note_elem_spans(cx: &mut Cx, o: ObjId, elems: hir.ExprRun) Abort!void {
+    var k: u32 = 0
+    while k < elems.len {
+        let sp = expr(cx, run_expr(cx, elems, k)?)?.span
+        cx.ev.vals.set_elem_span(o, k as i64, sp)?
+        k +%= 1
+    }
+    Ok()
+}
+
+pub fn plural(n: i64) []u8 { if n == 1 or n == -1 { "" } else { "s" } }
+
+/// The place a raw pointer dereference reaches (C0004 for null, dead, freed
+/// or out-of-object pointers).
+pub fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
+    let Some(o) = p.obj else {
+        let m = cx.ds.text("this dereferences a null pointer")?
+        _ = safety(cx, m, span, "null pointer", None)?
+        return Ok(None)
+    }
+    let r = cx.ev.vals.obj(o)
+    if not r.alive {
+        let m = dead_message(cx, o)?
+        _ = safety(cx, m, span, "dangling pointer", None)?
+        return Ok(None)
+    }
+    if p.single {
+        if p.index != 0 {
+            let m = cx.ds.mark()
+            cx.ds.push("this raw pointer is ")?
+            push_i64(cx, p.index)?
+            cx.ds.push(" element")?
+            cx.ds.push(plural(p.index))?
+            cx.ds.push(" away from ")?
+            cx.ds.push_text(r.name)?
+            cx.ds.push(", outside it")?
+            let message = cx.ds.since(m)
+            _ = safety(cx, message, span, "out of its object", None)?
+            return Ok(None)
+        }
+        return Ok(Some((o, p.path)))
+    }
+    let target = peek(cx, o, p.path, span)?
+    if flowing(cx) { return Ok(None) }
+    let n: i64 = match target {
+        Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
+        _ => 0,
+    }
+    if p.index < 0 or p.index >= n {
+        let m = cx.ds.mark()
+        cx.ds.push("this raw pointer points to element ")?
+        push_i64(cx, p.index)?
+        cx.ds.push(" of ")?
+        cx.ds.push_text(r.name)?
+        cx.ds.push(", which has ")?
+        push_i64(cx, n)?
+        cx.ds.push(" element")?
+        cx.ds.push(plural(n))?
+        let message = cx.ds.since(m)
+        _ = safety(cx, message, span, "out of its object", None)?
+        return Ok(None)
+    }
+    let p2 = cx.ev.vals.path_add(p.path, p.index)?
+    Ok(Some((o, p2)))
+}
+
+/// A `&[N]T` / `[]T` value as a slice.
+pub fn slice_of(cx: &mut Cx, v: Value) VSlice {
+    match v {
+        Value.Slice(s) => s,
+        Value.Ref(r) => {
+            let o = cx.ev.vals.obj(r.obj)
+            var n: i64 = 0
+            if o.has_data and r.path.len == 0 {
+                n = o.data_len as i64
+            } else {
+                var t = o.value
+                for i in 0..r.path.len {
+                    let s = cx.ev.vals.step(r.path, i)
+                    match t {
+                        Value.Agg(a) => { t = cx.ev.vals.elem(a, s) },
+                        Value.Enum(en) => { t = cx.ev.vals.enum_of(en).payload },
+                        _ => {},
+                    }
+                }
+                if t is Value.Agg(a) {
+                    n = cx.ev.vals.agg_of(a).len as i64
+                }
+            }
+            VSlice { obj: r.obj, path: r.path, start: 0, length: n }
+        },
+        _ => VSlice { obj: None, path: ROOT, start: 0, length: 0 },
+    }
+}

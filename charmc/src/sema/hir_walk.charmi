@@ -1,0 +1,482 @@
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import sema.hir.ExprId
+import sema.hir.ExprRun
+import sema.hir.FnId
+import sema.hir.HExprKind
+import sema.hir.HPatKind
+import sema.hir.HProgram
+import sema.hir.HQuotePart
+import sema.hir.HStmtKind
+// hir_walk: split from hir.charmi.
+import sema.hir.Hir
+import sema.hir.IdRun
+import sema.hir.OriginId
+import sema.hir.PatId
+import sema.hir.StmtId
+import sema.hir.UnsafeSite
+import sema.types
+import std.collections.List
+
+/// A local sema made for a desugaring (`$map_value`, `$ok`, ...): its
+/// name starts with `$`, which no source name can.
+pub fn is_internal_local(name: []u8) bool {
+    match name.get(0) {
+        Some(c) => *c == 36,
+        None => false,
+    }
+}
+
+/// Whether `e` is a place: a local, a dereference (not `p.read()`), an
+/// element of a slice, or a field / element of a place.
+pub fn is_place(h: &Hir, ts: &types.Types, e: ExprId) bool {
+    var cur = e
+    loop {
+        let x = h.expr(cur) ?? return false
+        match &x.kind {
+            HExprKind.LocalRef(_) => return true,
+            HExprKind.Deref(d) => return not d.raw_owned,
+            HExprKind.Index(ix) => {
+                // Memory the slice borrows, like `*r` (decisions D-119).
+                if is_slice_type(h, ts, ix.base) { return true }
+                cur = ix.base
+            },
+            HExprKind.Field(f) => { cur = f.base },
+            _ => return false,
+        }
+    }
+}
+
+pub fn is_slice_type(h: &Hir, ts: &types.Types, e: ExprId) bool {
+    let x = h.expr(e) ?? return false
+    match ts.kind(x.ty) {
+        types.Ty.Slice(_) => true,
+        _ => false,
+    }
+}
+
+/// Appends `e` to `out`.
+pub fn put(out: &mut List(ExprId), e: ExprId) Abort!void { Ok(out.push(e)?) }
+
+/// Appends `e` to `out` when present.
+pub fn put_opt(out: &mut List(ExprId), e: ?ExprId) Abort!void {
+    match e {
+        Some(x) => put(out, x),
+        None => Ok(),
+    }
+}
+
+/// Appends the ids of run `r` to `out`.
+pub fn put_run(h: &Hir, out: &mut List(ExprId), r: ExprRun) Abort!void {
+    out.extend_from_slice(h.exprs_of(r))
+}
+
+/// Appends the expressions statement `s` evaluates (a `defer` body
+/// counts: it runs at the scope's exits).
+pub fn stmt_children(h: &Hir, s: StmtId, out: &mut List(ExprId)) Abort!void {
+    let x = h.stmt(s)?
+    match &x.kind {
+        HStmtKind.Let(l) => {
+            put(out, l.init)?
+            pat_children(h, l.pattern, out)
+        },
+        HStmtKind.Assign(a) => {
+            put(out, a.place)?
+            put(out, a.value)
+        },
+        HStmtKind.ExprStmt(e) => put(out, e.expr),
+        HStmtKind.Defer(d) => put(out, d.body),
+        HStmtKind.ErrDefer(d) => put(out, d.call),
+    }
+}
+
+/// Appends the expressions inside pattern `p` that run on the matched value: each view pattern's `call`
+/// (`HPatView`).  A literal pattern's value is a constant, not run.
+pub fn pat_children(h: &Hir, p: PatId, out: &mut List(ExprId)) Abort!void {
+    defer var todo = List(PatId).init(h.alloc)
+    todo.push(p)?
+    while todo.pop() is Some(cur) {
+        match &h.pat(cur)?.kind {
+            HPatKind.View(v) => {
+                put(out, v.call)?
+                todo.push(v.sub)?
+            },
+            HPatKind.Variant(v) => if v.sub is Some(s) { todo.push(s)? },
+            HPatKind.Tuple(t) => for s in h.typed_ids(PatId, t.elems) { todo.push(s)? },
+            HPatKind.Struct(s) => for f in h.typed_ids(PatId, s.fields) { todo.push(f)? },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+/// Appends the expressions of a `quote` template, in order: each splice,
+/// and each repetition's drivers before its parts.  A work stack of the
+/// part runs still to visit, no recursion.
+pub fn quote_children(h: &Hir, parts: IdRun, out: &mut List(ExprId)) Abort!void {
+    // (run, next index) pairs.
+    defer var stack = List(IdRun).init(h.alloc)
+    stack.push(parts)?
+    loop {
+        let top = stack.pop() ?? break
+        if top.len == 0 { continue }
+        // The first part of `top` now, the rest later.
+        stack.push(IdRun { start: top.start +% 1, len: top.len - 1 })?
+        let q = h.ids.get(top.start as usize)?
+        let p = h.qpart(*q)?
+        match p {
+            HQuotePart.Splice(s) => put(out, s.expr)?,
+            HQuotePart.Group(g) => stack.push(g.parts)?,
+            HQuotePart.Repeat(rp) => {
+                put_run(h, out, rp.drivers)?
+                stack.push(rp.parts)?
+            },
+            HQuotePart.Tok(_) => {},
+        }
+    }
+    Ok()
+}
+
+/// Appends the direct sub-expressions of `e` (statements of a block
+/// expanded with `stmt_children`), in hir.py's order (it decides the order
+/// of diagnostics).  Leaves append nothing.
+pub fn expr_children(h: &Hir, e: ExprId, out: &mut List(ExprId)) Abort!void {
+    let x = h.expr(e)?
+    match &x.kind {
+        HExprKind.Field(f) => put(out, f.base),
+        HExprKind.Deref(d) => put(out, d.base),
+        HExprKind.Index(i) => {
+            put(out, i.base)?
+            put(out, i.index)
+        },
+        HExprKind.AddrOf(a) => put(out, a.place),
+        HExprKind.RawAddr(a) => put(out, a.place),
+        HExprKind.MakeSlice(m) => put(out, m.ptr),
+        HExprKind.Subslice(s) => {
+            put(out, s.base)?
+            put_opt(out, s.lo)?
+            put_opt(out, s.hi)
+        },
+        HExprKind.TupleLit(t) => put_run(h, out, t.elems),
+        HExprKind.ArrayLit(a) => put_run(h, out, a.elems),
+        HExprKind.ArrayRepeat(a) => put(out, a.base),
+        HExprKind.BitCast(b) => put(out, b.expr),
+        HExprKind.Call(c) => put_run(h, out, c.args),
+        HExprKind.CallIndirect(c) => {
+            put(out, c.callee)?
+            put_run(h, out, c.args)
+        },
+        HExprKind.Binary(b) => {
+            put(out, b.lhs)?
+            put(out, b.rhs)
+        },
+        HExprKind.Unary(u) => put(out, u.operand),
+        HExprKind.Cast(c) => put(out, c.expr),
+        HExprKind.Coerce(c) => put(out, c.expr),
+        HExprKind.MakeView(m) => put(out, m.ref_),
+        HExprKind.CallView(c) => {
+            put(out, c.view)?
+            put_run(h, out, c.args)
+        },
+        HExprKind.ViewConst(v) => put(out, v.view),
+        HExprKind.Upcast(u) => put(out, u.view),
+        HExprKind.StructLit(s) => put_run(h, out, s.fields),
+        HExprKind.MakeEnum(m) => put_opt(out, m.payload),
+        HExprKind.ErrWiden(w) => put(out, w.expr),
+        HExprKind.Match(m) => {
+            put(out, m.scrutinee)?
+            for a in h.ids_of(m.arms) {
+                let arm = h.arm(a)?
+                for p in h.typed_ids(PatId, arm.pats) { pat_children(h, p, out)? }
+                put(out, arm.body)?
+            }
+            Ok()
+        },
+        HExprKind.IndexGet(i) => {
+            put(out, i.base)?
+            put(out, i.index)
+        },
+        HExprKind.SliceGet(s) => {
+            put(out, s.base)?
+            put(out, s.lo)?
+            put(out, s.hi)
+        },
+        HExprKind.IntConvert(c) => put(out, c.expr),
+        HExprKind.NumConvert(c) => put(out, c.expr),
+        HExprKind.CheckedArith(c) => {
+            put(out, c.lhs)?
+            put(out, c.rhs)
+        },
+        HExprKind.VectorOp(v) => put_run(h, out, v.args),
+        HExprKind.IntrinsicCall(c) => put_run(h, out, c.args),
+        HExprKind.IntOp(o) => put_run(h, out, o.args),
+        HExprKind.ComptimeBuiltin(b) => put_run(h, out, b.args),
+        HExprKind.TypeOp(t) => {
+            put_run(h, out, t.operands)?
+            put_opt(out, t.length)
+        },
+        HExprKind.DynCall(d) => {
+            put_run(h, out, d.args)?
+            put_run(h, out, d.runtime)
+        },
+        HExprKind.Reflect(r) => {
+            put(out, r.operand)?
+            put_opt(out, r.arg)
+        },
+        HExprKind.Unrolled(u) => put_run(h, out, u.blocks),
+        HExprKind.Meta(m) => put_run(h, out, m.args),
+        HExprKind.Quote(q) => quote_children(h, q.parts, out),
+        HExprKind.Opaque(o) => {
+            put_run(h, out, o.reads)?
+            put_run(h, out, o.moves)
+        },
+        HExprKind.Block(b) => {
+            for s in h.typed_ids(StmtId, b.stmts) {
+                stmt_children(h, s, out)?
+            }
+            put_opt(out, b.tail)
+        },
+        HExprKind.If(i) => {
+            put(out, i.cond)?
+            put(out, i.then)?
+            put_opt(out, i.else_)
+        },
+        HExprKind.Loop(l) => put(out, l.body),
+        HExprKind.While(w) => {
+            put(out, w.cond)?
+            put(out, w.body)
+        },
+        HExprKind.For(f) => {
+            put_opt(out, f.iterable)?
+            put_opt(out, f.lo)?
+            put_opt(out, f.hi)?
+            put_opt(out, f.step)?
+            pat_children(h, f.pattern, out)?
+            if f.index_pat is Some(ip) { pat_children(h, ip, out)? }
+            put(out, f.body)
+        },
+        HExprKind.Break(b) => put_opt(out, b.value),
+        HExprKind.Return(r) => put_opt(out, r.value),
+        _ => Ok(),
+    }
+}
+
+/// What makes two sightings one `unsafe` site (hir.unsafe_site_key): the
+/// kind, the file, the range, and the macro-made origin (the macro and the
+/// call it expanded at).
+pub const SiteKey = struct {
+    pub block: bool,
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub has_origin: bool,
+    pub macro: Text,
+    pub def_start: u32,
+    pub call_start: u32,
+}
+
+pub fn unsafe_site_key(h: &Hir, pool: &Pool, block: bool, span: Span, origin: ?OriginId) SiteKey {
+    let o = match origin {
+        Some(id) => h.origin(id),
+        None => None,
+    }
+    match o {
+        Some(m) => SiteKey {
+            block: block,
+            file: span.file,
+            start: span.start,
+            end: span.end,
+            has_origin: true,
+            macro: m.macro,
+            def_start: m.def_span.start,
+            call_start: m.call.start,
+        },
+        None => {
+            let _ = pool
+            SiteKey {
+                block: block,
+                file: span.file,
+                start: span.start,
+                end: span.end,
+                has_origin: false,
+                macro: EMPTY,
+                def_start: 0,
+                call_start: 0,
+            }
+        },
+    }
+}
+
+pub fn same_key(pool: &Pool, a: &SiteKey, b: &SiteKey) bool {
+    a.block == b.block and
+        a.file == b.file and
+        a.start == b.start and
+        a.end == b.end and
+        a.has_origin == b.has_origin and
+        a.def_start == b.def_start and
+        a.call_start == b.call_start and
+        pool.get(a.macro) == pool.get(b.macro)
+}
+
+pub fn find_key(pool: &Pool, keys: &List(SiteKey), k: &SiteKey) ?usize {
+    var i: usize = 0
+    for x in keys.as_slice() {
+        if same_key(pool, &x, k) { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+/// One sighting of an `unsafe` keyword in a function.
+pub const Found = struct {
+    block: bool,
+    span: Span,
+    origin: ?OriginId,
+}
+
+/// Every `unsafe` block and `unsafe fn` of `prog`, once each: those of the
+/// run-time functions in program order (each function's blocks in source
+/// order), then those only a pre-check saw, then those only comptime-only
+/// functions hold, then the macro-made blocks of constants.  `UnsafeSite.kind`
+/// is "block" / "fn" in the pool.
+pub fn unsafe_sites(
+    h: &Hir,
+    pool: &mut Pool,
+    prog: &HProgram,
+    out: &mut List(UnsafeSite),
+) Abort!void {
+    defer var keys = List(SiteKey).init(h.alloc)
+    defer var seen = List(u64).init(h.alloc)
+    defer var found = List(Found).init(h.alloc)
+    defer var in_fn = List(u32).init(h.alloc)
+    sites_inner(h, pool, prog, out, &mut keys, &mut seen, &mut found, &mut in_fn)
+}
+
+pub fn sites_inner(
+    h: &Hir,
+    pool: &mut Pool,
+    prog: &HProgram,
+    out: &mut List(UnsafeSite),
+    keys: &mut List(SiteKey),
+    seen: &mut List(u64),
+    found: &mut List(Found),
+    in_fn: &mut List(u32),
+) Abort!void {
+    let block_text = pool.text("block")?
+    let fn_text = pool.text("fn")?
+    // how: 0 run, 1 pre, 2 comptime
+    for how in 0u8..3 {
+        let fns = if how == 0 {
+            prog.functions
+        } else if how == 1 {
+            prog.prechecks
+        } else {
+            prog.comptime_fns
+        }
+        for f in h.typed_ids(FnId, fns) {
+            let func = h.func(f)?
+            found.clear()
+            if func.is_unsafe and func.closure_of.is_none() {
+                let sp = func.name_span ?? func.span
+                found.push(Found { block: false, span: sp, origin: func.macro_origin })?
+            }
+            for b in h.exprs_of(func.unsafe_blocks) {
+                let blk = h.expr(b)?
+                let origin = match &blk.kind {
+                    HExprKind.Block(x) => x.macro_origin,
+                    _ => None,
+                }
+                found.push(Found { block: true, span: blk.span, origin: origin })?
+            }
+            in_fn.clear()
+            defer var fk = List(SiteKey).init(h.alloc)
+            for x in found.as_slice() {
+                let key = unsafe_site_key(h, pool, x.block, x.span, x.origin)
+                // in_fn[key] += 1
+                let n = match find_key(pool, &fk, &key) {
+                    Some(j) => {
+                        let c = in_fn.get_mut(j)?
+                        *c +%= 1
+                        *c
+                    },
+                    None => {
+                        fk.push(key)?
+                        in_fn.push(1)?
+                        1
+                    },
+                }
+                let si = find_key(pool, keys, &key) ?? {
+                    keys.push(key)?
+                    out.push(UnsafeSite {
+                        kind: if x.block { block_text } else { fn_text },
+                        span: x.span,
+                        function: func.name,
+                        origin: x.origin,
+                        instances: 0,
+                        comptime_: how == 2,
+                        copies: 1,
+                    })?
+                    keys.len() -% 1
+                }
+                let site = out.get_mut(si)?
+                if how != 2 { site.comptime_ = false }
+                if (n as i64) > site.copies { site.copies = n as i64 }
+                if how == 0 {
+                    // seen_in[key]: (site index << 32) | function id.
+                    let tag = ((si as u64) << 32) | (f as u64)
+                    var known = false
+                    for s in seen.as_slice() {
+                        if s == tag { known = true }
+                    }
+                    if not known {
+                        seen.push(tag)?
+                        site.instances +%= 1
+                    }
+                }
+            }
+        }
+    }
+    defer var in_const = List(u32).init(h.alloc)
+    defer var ck = List(SiteKey).init(h.alloc)
+    for b in h.exprs_of(prog.const_unsafe_blocks) {
+        let blk = h.expr(b)?
+        let origin = match &blk.kind {
+            HExprKind.Block(x) => x.macro_origin,
+            _ => None,
+        }
+        let oid = origin ?? continue
+        let o = h.origin(oid)?
+        let key = unsafe_site_key(h, pool, true, blk.span, origin)
+        let n = match find_key(pool, &ck, &key) {
+            Some(j) => {
+                let c = in_const.get_mut(j)?
+                *c +%= 1
+                *c
+            },
+            None => {
+                ck.push(key)?
+                in_const.push(1)?
+                1
+            },
+        }
+        let si = find_key(pool, keys, &key) ?? {
+            keys.push(key)?
+            out.push(UnsafeSite {
+                kind: block_text,
+                span: blk.span,
+                function: o.macro,
+                origin: origin,
+                instances: 0,
+                comptime_: true,
+                copies: 1,
+            })?
+            keys.len() -% 1
+        }
+        let site = out.get_mut(si)?
+        if (n as i64) > site.copies { site.copies = n as i64 }
+    }
+    Ok()
+}

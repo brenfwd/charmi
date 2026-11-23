@@ -27,12 +27,30 @@ import sema.body.IndexLog
 import sema.body.ReadOnlyBind
 import sema.builtins
 import sema.calls
+import sema.calls_fields.line_start_help
+import sema.calls_names.add_candidate
 import sema.closures
 import sema.coerce
 import sema.coerce.ExprId
+import sema.coerce_borrow.arg_to
+import sema.coerce_borrow.decay
+import sema.coerce_borrow.operand_value
+import sema.coerce_support.deref_base
+import sema.coerce_support.field_name
+import sema.coerce_support.is_index
+import sema.coerce_support.mk_block_then
+import sema.coerce_support.mk_err_widen
+import sema.coerce_support.mk_float_lit
+import sema.coerce_support.mk_int_lit
+import sema.coerce_support.mk_make_enum
+import sema.coerce_support.path_base
 import sema.constrained
 import sema.core
 import sema.ct_for
+import sema.ct_for_opaque.opaque_conversion
+import sema.ct_for_opaque.opaque_op
+import sema.ct_for_opaque.opaque_operand
+import sema.ct_for_opaque.precheck_opaque
 import sema.defaults
 import sema.distinct
 import sema.error_sets
@@ -43,6 +61,7 @@ import sema.helpers
 import sema.hir
 import sema.hir.HExprKind
 import sema.hir.Hir
+import sema.hir_walk.is_place
 import sema.layout_checks
 import sema.macro_body
 import sema.macro_check
@@ -180,7 +199,7 @@ pub fn check_assoc_call(
             Some(None) => return give_up(ck, bc, c.args, c.span),
             None => {},
         }
-        if ct_for.precheck_opaque(ck, bc, tp) {
+        if precheck_opaque(ck, bc, tp) {
             let none: [_]ExprId = []
             return opaque_call_on(ck, bc, c.args, c.span, &none, None)  // `Id.try_from(n)` of an opaque `Id`
         }
@@ -476,7 +495,7 @@ fn method_call_on(
     if bound_call(ck, bc, e, &c, recv)? is Some(h) { return Ok(h) }
     var cur = calls.auto_deref(ck, recv)?
     let cty = coerce.hty(ck, cur)
-    if ck.ts.kind(cty) is Ty.Range(_) { cur = coerce.decay(ck, cur)? }  // integer methods on a `Range`
+    if ck.ts.kind(cty) is Ty.Range(_) { cur = decay(ck, cur)? }  // integer methods on a `Range`
     let st = coerce.hty(ck, cur)
     if distinct.check_method_call(ck, bc, e, cur, st)? is Some(h) { return Ok(h) }  // `n.raw()`, D-1703
     if method_call_special(ck, bc, e, recv, cur, st)? is Some(h) {
@@ -521,7 +540,7 @@ fn method_call_on(
     }
     if is_slice and (text_is(ck, c.name, "get_mut") or text_is(ck, c.name, "slice_mut")) {
         if not slice_mut { return get_mut_on_shared_slice(ck, bc, &c, rty, elem) }
-        if hir.is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
+        if is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
             return get_mut_not_unique(ck, bc, &c, cur, reason)
         }
         return variants.check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
@@ -802,7 +821,7 @@ fn report_no_builtin_method(
     let m = take(ck)?
     let l = label(ck, "method not found")?
     // `.V(..)` on a new line
-    let full_help = calls.line_start_help(ck, c.callee, help)?
+    let full_help = line_start_help(ck, c.callee, help)?
     report(ck, "N0004", m, c.name_span, l, full_help)?
     Ok(None)
 }
@@ -891,7 +910,7 @@ fn covering_enum_call(
     let klen = copy_bytes(kind_t, &mut kbuf)
     let kind = kbuf.slice(0, klen)?
     check_assoc_visibility(ck, &mut bc.scopes, src, a.sym, c.name, c.name_span)?
-    let conv = coerce.mk_err_widen(&mut ck.hir, src, c.base_span, cur)?
+    let conv = mk_err_widen(&mut ck.hir, src, c.base_span, cur)?
     let receiver = adjust_receiver(ck, bc, conv, conv, src, kind, c.base_span, c.name)?
     let pre: [_]ExprId = [receiver]
     Ok(Some(calls.finish_fn_call(ck, bc, e, a.sym, (pre[0..1]))?))
@@ -1024,7 +1043,7 @@ fn report_no_method(
         let m = take(ck)?
         let l = label(ck, "method not found")?
         // `.V(..)` on a new line
-        let full_help = calls.line_start_help(ck, c.callee, help)?
+        let full_help = line_start_help(ck, c.callee, help)?
         report(ck, "N0004", m, c.name_span, l, full_help)?
     }
     Ok()
@@ -1246,7 +1265,7 @@ pub fn adjust_receiver(
     }
     if kind == "ref" {
         if r_is_ref and not r_mut and r_to == st { return Ok(recv) }
-        if not hir.is_place(&ck.hir, &ck.ts, cur) and types.is_linear(&mut ck.ts, st)? {
+        if not is_place(&ck.hir, &ck.ts, cur) and types.is_linear(&mut ck.ts, st)? {
             report_linear_temp_borrow(ck, cur)?
         }
         let t = ck.ts.ref_to(st, false)?
@@ -1254,12 +1273,12 @@ pub fn adjust_receiver(
     }
     if kind == "mut" {
         if r_is_ref and r_mut and r_to == st {
-            if hir.is_place(&ck.hir, &ck.ts, recv) and unique_reason(ck, recv)? is Some(reason) {
+            if is_place(&ck.hir, &ck.ts, recv) and unique_reason(ck, recv)? is Some(reason) {
                 t0602_borrow(ck, bc, cur, method, sp, reason)?
             }
             return Ok(recv)  // lowering reborrows `&mut` places (decisions D-006)
         }
-        if hir.is_place(&ck.hir, &ck.ts, cur) {
+        if is_place(&ck.hir, &ck.ts, cur) {
             if place_mutability(ck, bc, cur)? is Some(reason) {
                 t0602_borrow(ck, bc, cur, method, sp, reason)?
             }
@@ -1270,9 +1289,9 @@ pub fn adjust_receiver(
         return coerce.mk_addr_of(&mut ck.hir, t, sp, cur, true)
     }
     // by value: `self: Self`
-    if hir.is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
-        if coerce.path_base(&mut ck.hir, cur).is_some() {
-            let is_elem = coerce.is_index(&mut ck.hir, cur)
+    if is_place(&ck.hir, &ck.ts, cur) and not types.is_copyable(&mut ck.ts, st)? {
+        if path_base(&mut ck.hir, cur).is_some() {
+            let is_elem = is_index(&mut ck.hir, cur)
             let what: []u8 = if is_elem { "element" } else { "field" }
             if ck.ts.closure_of(st).is_some() {
                 // A closure type has no name to spell the call with (D-094).
@@ -1432,9 +1451,9 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
         say(ck, "` is captured by value, and captures are read-only")?
         return Ok(Some(take(ck)?))
     }
-    if coerce.path_base(&mut ck.hir, h) is Some(base) {
+    if path_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
-        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
+        let is_field = field_name(&mut ck.hir, h).is_some()
         if ck.ts.kind(bt) is Ty.Slice(s) {
             if is_field {
                 return Ok(
@@ -1444,7 +1463,7 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
             if s.mut_ {
                 // `[]mut T`: writable while the slice itself is reached
                 // with unique access, like a `&mut` (phase 5b).
-                if hir.is_place(&ck.hir, &ck.ts, base) {
+                if is_place(&ck.hir, &ck.ts, base) {
                     return unique_reason(ck, base)
                 }
                 return Ok(None)
@@ -1464,10 +1483,10 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
             say(ck, "`, read-only outside its module")?
             return Ok(Some(take(ck)?))
         }
-        if hir.is_place(&ck.hir, &ck.ts, base) { return place_mutability(ck, bc, base) }
+        if is_place(&ck.hir, &ck.ts, base) { return place_mutability(ck, bc, base) }
         return Ok(None)
     }
-    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+    if deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         if is_static(ck, base) {
             // Also `v.DIMS` read through a view's table (D-205).
@@ -1478,7 +1497,7 @@ pub fn place_mutability(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort
                 if r.mut_ {
                     // Writing through a `&mut` needs unique access to the
                     // place holding it (D-014).
-                    if hir.is_place(&ck.hir, &ck.ts, base) {
+                    if is_place(&ck.hir, &ck.ts, base) {
                         return unique_reason(ck, base)
                     }
                     return Ok(None)
@@ -1589,18 +1608,18 @@ pub fn readonly_foreign_field(ck: &mut Checker, h: ExprId, bt: TypeId) Abort!boo
 pub fn shared_deref_of(ck: &mut Checker, h: ExprId) Abort!?ExprId {
     var cur = h
     while true {
-        if coerce.path_base(&mut ck.hir, cur) is Some(base) {
-            if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
+        if path_base(&mut ck.hir, cur) is Some(base) {
+            if not is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
             cur = base
             continue
         }
-        match coerce.deref_base(&mut ck.hir, cur) {
+        match deref_base(&mut ck.hir, cur) {
             Some(base) => {
                 let bt = coerce.hty(ck, base)
                 match ck.ts.kind(bt) {
                     Ty.Ref(r) => {
                         if r.mut_ {
-                            if not hir.is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
+                            if not is_place(&ck.hir, &ck.ts, base) { return Ok(None) }
                             cur = base
                             continue
                         }
@@ -1620,7 +1639,7 @@ pub fn shared_deref_of(ck: &mut Checker, h: ExprId) Abort!?ExprId {
 }
 
 fn deref_base_is_raw(ck: &mut Checker, d: ExprId) bool {
-    match coerce.deref_base(&mut ck.hir, d) {
+    match deref_base(&mut ck.hir, d) {
         Some(base) => {
             let bt = coerce.hty(ck, base)
             match ck.ts.kind(bt) {
@@ -1656,8 +1675,8 @@ pub fn unique_reason(ck: &mut Checker, h: ExprId) Abort!?Text {
 /// The slice `h` is an element of, when it is a shared `[]T`: whatever
 /// declares it, its elements are read-only (D-220).
 fn shared_slice_base(ck: &mut Checker, h: ExprId) ?ExprId {
-    if coerce.field_name(&mut ck.hir, h).is_some() { return None }
-    let base = coerce.path_base(&mut ck.hir, h) ?? return None
+    if field_name(&mut ck.hir, h).is_some() { return None }
+    let base = path_base(&mut ck.hir, h) ?? return None
     let bt = coerce.hty(ck, base)
     match ck.ts.kind(bt) {
         Ty.Slice(s) => if s.mut_ { None } else { Some(base) },
@@ -1716,14 +1735,14 @@ pub fn shared_slice_decl_label(ck: &mut Checker, h: ExprId) Abort!?Label {
 /// the reason it gave.
 @recursive(max_depth = 1024)
 pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!Text {
-    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+    if deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         let mut_ref = match ck.ts.kind(bt) {
             Ty.Ref(r) => r.mut_,
             _ => false,
         }
         if mut_ref and shared_deref_of(ck, base)? is Some(d) {
-            let dbase = coerce.deref_base(&mut ck.hir, d) ?? d
+            let dbase = deref_base(&mut ck.hir, d) ?? d
             say(ck, "`")?
             paths.path_str(ck, base)?
             say(ck, "` can only be read through `")?
@@ -1775,9 +1794,9 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         say(ck, "` with `var` (decisions D-014)")?
         return take(ck)
     }
-    if coerce.path_base(&mut ck.hir, h) is Some(base) {
+    if path_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
-        let is_field = coerce.field_name(&mut ck.hir, h).is_some()
+        let is_field = field_name(&mut ck.hir, h).is_some()
         let slice_base = match ck.ts.kind(bt) {
             Ty.Slice(_) => true,
             _ => false,
@@ -1800,9 +1819,9 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
             )?
             return take(ck)
         }
-        if hir.is_place(&ck.hir, &ck.ts, base) { return mutability_help(ck, bc, base) }
+        if is_place(&ck.hir, &ck.ts, base) { return mutability_help(ck, bc, base) }
     }
-    if coerce.deref_base(&mut ck.hir, h) is Some(base) {
+    if deref_base(&mut ck.hir, h) is Some(base) {
         let bt = coerce.hty(ck, base)
         if is_static(ck, base) {
             let hty = coerce.hty(ck, h)
@@ -1831,7 +1850,7 @@ pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!
         }
         if read_only_bind_help(ck, &bc.pats, base)? is Some(t) { return Ok(t) }
         if is_ptr {
-            if hir.is_place(&ck.hir, &ck.ts, base) {
+            if is_place(&ck.hir, &ck.ts, base) {
                 say(ck, "`")?
                 paths.path_str(ck, base)?
                 say(ck, "`")?
@@ -1900,7 +1919,7 @@ fn check_enum_try_from(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, tp: Ty
     }
     let a0 = variants.arg(ck, c.args, 0)
     let tag_ty = types.tag_type_of(&ck.ts, tp)
-    var h = coerce.operand_value(ck, bc, a0, Some(tag_ty))?
+    var h = operand_value(ck, bc, a0, Some(tag_ty))?
     var ht = coerce.hty(ck, h)
     if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     if distinct.refuse_secret(ck, ht, distinct.SecretUse.Cast, c.span)? {
@@ -1982,7 +2001,7 @@ pub fn check_try_from(
         return expr.err_expr(&mut ck.hir, c.span)
     }
     let a0 = variants.arg(ck, c.args, 0)
-    var h = coerce.operand_value(ck, bc, a0, None)?
+    var h = operand_value(ck, bc, a0, None)?
     var ht = coerce.hty(ck, h)
     if core.is_err(ht) { return expr.err_expr(&mut ck.hir, c.span) }
     if distinct.refuse_secret(ck, ht, distinct.SecretUse.Cast, c.span)? {
@@ -1995,7 +2014,7 @@ pub fn check_try_from(
             let iv = iv_int(ck, v)?
             if round {
                 let f = fold.int_to_float(ck.ints(), iv, tbits)?
-                return coerce.mk_float_lit(&mut ck.hir, tp, c.span, f)
+                return mk_float_lit(&mut ck.hir, tp, c.span, f)
             }
             // A constant: exactly representable or not, known now.
             let opt0 = layout_checks.option_of(ck, tp)?
@@ -2003,10 +2022,10 @@ pub fn check_try_from(
             let dst = fold.NumTy { float: true, bits: tbits, signed: true }
             match fold.num_try_from(ck.ints(), fold.Num.I(iv), src, dst)? {
                 Some(fold.Num.F(r0)) => {
-                    let fl = coerce.mk_float_lit(&mut ck.hir, tp, c.span, r0)?
-                    return coerce.mk_make_enum(ck, opt0, c.span, types.SOME_VARIANT, Some(fl))
+                    let fl = mk_float_lit(&mut ck.hir, tp, c.span, r0)?
+                    return mk_make_enum(ck, opt0, c.span, types.SOME_VARIANT, Some(fl))
                 },
-                _ => return coerce.mk_make_enum(ck, opt0, c.span, types.NONE_VARIANT, None),
+                _ => return mk_make_enum(ck, opt0, c.span, types.NONE_VARIANT, None),
             }
         }
         if ht == types.COMPTIME_FLOAT {
@@ -2044,12 +2063,12 @@ pub fn check_try_from(
         (ht == types.COMPTIME_INT or is_int_t(&mut ck.ts, ht)) {
         let b = types.Bound { neg: v.neg, mag: v.mag }
         if types.int_contains(&ck.ts, tp, b) and not distinct.is_niche_value(&ck.ts, tp, b) {
-            let lit = coerce.mk_int_lit(&mut ck.hir, tp, c.span, v, false)?
-            return coerce.mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
+            let lit = mk_int_lit(&mut ck.hir, tp, c.span, v, false)?
+            return mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
         }
-        return coerce.mk_make_enum(ck, opt, c.span, types.NONE_VARIANT, None)
+        return mk_make_enum(ck, opt, c.span, types.NONE_VARIANT, None)
     }
-    if ct_for.precheck_opaque(ck, bc, ht) { return ct_for.opaque_conversion(ck, c.span, h) }  // `u128.try_from(x)`, `x: T`
+    if precheck_opaque(ck, bc, ht) { return opaque_conversion(ck, c.span, h) }  // `u128.try_from(x)`, `x: T`
     if not is_int_t(&mut ck.ts, ht) {
         let hsp = coerce.hspan(ck, h)
         say(ck, "`")?
@@ -2236,7 +2255,7 @@ pub fn check_int_method(
             let iv = iv_int(ck, v)?
             let w = fold.wrap_int(ck.ints(), iv, bits, signed)?
             let wv = (int_iv(ck, w)?)?
-            return coerce.mk_int_lit(&mut ck.hir, target, c.span, wv, false)
+            return mk_int_lit(&mut ck.hir, target, c.span, wv, false)
         }
         if coerce.hty(ck, recv) == target { return Ok(recv) }
         return mk_int_convert(ck, target, c.span, "truncate", recv)
@@ -2255,7 +2274,7 @@ pub fn check_int_method(
     var lhs = coerce.use_value(ck, bc, cur)?
     var rhs: ExprId = 0
     if coerce.hty(ck, lhs) == types.COMPTIME_INT {
-        rhs = coerce.operand_value(ck, bc, a0, None)?
+        rhs = operand_value(ck, bc, a0, None)?
         let rt = coerce.hty(ck, rhs)
         if core.is_err(rt) { return expr.err_expr(&mut ck.hir, c.span) }
         if is_int_t(&mut ck.ts, rt) {
@@ -2319,11 +2338,11 @@ pub fn check_int_method(
                 ck.ct.values.ints.eq(b, minus_one)
             if in_range and not rem_ovf {
                 let xv = (int_iv(ck, x)?)?
-                let lit = coerce.mk_int_lit(&mut ck.hir, lt, c.span, xv, false)?
-                return coerce.mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
+                let lit = mk_int_lit(&mut ck.hir, lt, c.span, xv, false)?
+                return mk_make_enum(ck, opt, c.span, types.SOME_VARIANT, Some(lit))
             }
         }
-        return coerce.mk_make_enum(ck, opt, c.span, types.NONE_VARIANT, None)
+        return mk_make_enum(ck, opt, c.span, types.NONE_VARIANT, None)
     }
     let opt_t = state.txt(ck, op)?
     ck.hir.add_expr(opt, c.span, HExprKind.CheckedArith(hir.HCheckedArith {
@@ -2369,7 +2388,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
         let a = variants.arg(ck, c.args, k)
         let lt = coerce.hty(ck, lhs)
         let hint: ?TypeId = if is_int_t(&mut ck.ts, lt) { Some(lt) } else { None }
-        let h = coerce.operand_value(ck, bc, a, hint)?
+        let h = operand_value(ck, bc, a, hint)?
         let ht = coerce.hty(ck, h)
         if core.is_err(ht) {
             return expr.err_expr(&mut ck.hir, c.span)
@@ -2438,7 +2457,7 @@ pub fn check_int_op(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, cur: Expr
         let ns = nb.slice(0, nlen)?
         let r = fold.fold_int_op(ck.ints(), ns, &consts, bits, signed)?
         let rv = (int_iv(ck, r)?)?
-        return coerce.mk_int_lit(&mut ck.hir, ty, c.span, rv, false)
+        return mk_int_lit(&mut ck.hir, ty, c.span, rv, false)
     }
     consts.deinit()
     let run = ck.hir.expr_run(&out)?
@@ -2483,7 +2502,7 @@ pub fn check_wrapping_shift(
 ) Abort!ExprId {
     let c = mcall(ck, e)
     let a0 = variants.arg(ck, c.args, 0)
-    var amount = coerce.operand_value(ck, bc, a0, None)?
+    var amount = operand_value(ck, bc, a0, None)?
     var lhs = lhs0
     let l_t = coerce.hty(ck, lhs)
     let a_t = coerce.hty(ck, amount)
@@ -2513,7 +2532,7 @@ pub fn check_wrapping_shift(
     if at == types.NEVER {
         let lsp = coerce.hspan(ck, lhs)
         let _ = lsp
-        return coerce.mk_block_then(&mut ck.hir, types.NEVER, c.span, lhs, amount)
+        return mk_block_then(&mut ck.hir, types.NEVER, c.span, lhs, amount)
     }
     if not (is_int_t(&mut ck.ts, at) or at == types.COMPTIME_INT) {
         let asp = coerce.hspan(ck, amount)
@@ -2541,10 +2560,10 @@ pub fn check_wrapping_shift(
                 ck.ints().shr(li, k)?
             }
             let rv = (int_iv(ck, r)?)?
-            return coerce.mk_int_lit(&mut ck.hir, lt, c.span, rv, false)
+            return mk_int_lit(&mut ck.hir, lt, c.span, rv, false)
         }
         let asp = coerce.hspan(ck, amount)
-        amount = coerce.mk_int_lit(&mut ck.hir, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
+        amount = mk_int_lit(&mut ck.hir, lt, asp, hir.IntVal { neg: false, mag: kk }, false)?
     }
     let two: [_]ExprId = [lhs, amount]
     let run = ck.hir.expr_run(two[0..2])?
@@ -3181,10 +3200,10 @@ pub fn opaque_call_on(
     var i: u32 = 0
     while i < args.len {
         let a = variants.arg(ck, args, i)
-        moves.push(ct_for.opaque_operand(ck, bc, ast.NodeId { i: a })?)?
+        moves.push(opaque_operand(ck, bc, ast.NodeId { i: a })?)?
         i +%= 1
     }
-    ct_for.opaque_op(ck, sp, operands, &moves, forget)
+    opaque_op(ck, sp, operands, &moves, forget)
 }
 
 pub fn default_method_call(
@@ -3268,12 +3287,12 @@ fn did_you_mean_method(ck: &mut Checker, st: TypeId, name: Text, use_span: Span)
     }
     for a in assoc {
         if not method_family.is_hidden(ck.ts.text(a.name)) {
-            calls.add_candidate(&mut names, ck.ts.text(a.name))?
+            add_candidate(&mut names, ck.ts.text(a.name))?
         }
     }
     defer var family = List(Text).init(ck.alloc)  // `fn [name in S]`'s methods (decision method-family)
     method_family.member_names(ck, st, use_span, &mut family)?
-    for f in family.as_slice() { calls.add_candidate(&mut names, ck.ts.text(f))? }
+    for f in family.as_slice() { add_candidate(&mut names, ck.ts.text(f))? }
     let want = ck.ds.get_text(name)
     var near: ?[]u8 = None
     if METHOD_SYNONYMS.get(want) is Some(ours) and features.has_item(&names, ours) {
@@ -3514,7 +3533,7 @@ fn vector_method_named(
             let slt = ck.ts.slice(elem, true)?
             let a0 = variants.arg(ck, c.args, 0)
             let a1 = variants.arg(ck, c.args, 1)
-            let xs = coerce.arg_to(ck, bc, a0, slt)?
+            let xs = arg_to(ck, bc, a0, slt)?
             let at = coerce.expr_to(ck, bc, a1, types.USIZE)?
             if core.is_err(hty_of(ck, xs)) or core.is_err(hty_of(ck, at)) {
                 return expr.err_expr(&mut ck.hir, sp)

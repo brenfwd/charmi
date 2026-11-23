@@ -1,0 +1,563 @@
+import build.targets
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.body.BodyChecker
+import sema.body.BodyVars
+import sema.body.CtRegion
+import sema.calls.FOREIGN_BIT
+import sema.calls.SymKind
+import sema.calls.require_unsafe
+import sema.coerce.ExprId
+import sema.consts
+import sema.core
+import sema.ct_for_features.feature_name
+import sema.declare_fns
+// calls_info: split from calls.charmi.
+import sema.error_sets
+import sema.expr
+import sema.fnbody
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.hir_util
+import sema.literals
+import sema.macro_body
+import sema.signatures
+import sema.state
+import sema.state.Checker
+import sema.stmts
+import sema.types
+import sema.types.Types
+import std.collections.List
+import support.ids
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// A call of (or a fn value made from) `sym` from code compiled with this
+/// function's features (spec 3.6; D-325, D-329).  False after T1006.
+pub fn callee_features_ok(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: SymId,
+    sp: Span,
+    is_intrinsic: bool,
+    value: bool,
+) Abort!bool {
+    callee_features_body(ck, bc, sym, sp, is_intrinsic, value)
+}
+
+/// Checking a function (or a closure in one) that names another
+/// architecture's feature: it is never emitted (D-325).
+pub fn in_foreign_code(ck: &mut Checker, vars: &mut BodyVars) bool {
+    if hfn_foreign_target(&mut ck.hir, vars) { return true }
+    sym_tf_foreign(ck, vars)
+}
+
+pub fn z() Span { Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE } }
+
+/// TEMP(8g): `R.FnSymbol`'s fields 8j reads, flattened.
+pub const FnInfo = struct {
+    pub qual_name: Text,
+    pub is_template: bool,
+    pub comptime_only: bool,
+    pub macro_params: bool,
+    pub intrinsic: bool,
+    /// `sym.hfn` (an HIR function id) once declared.
+    pub hfn: ?hir.FnId,
+    pub decl_unsafe: bool,
+    pub is_main: bool,
+    pub c_abi: bool,
+    pub ret: TypeId,
+    pub rest_error: bool,
+    /// The declaration's variadic code parameter (`rest_index`), or None.
+    pub rest: ?u32,
+    pub nparams: u32,
+    /// 0 value, 1 ref, 2 mut.
+    pub self_kind: ?u32,
+}
+
+pub fn sym_kind(ck: &mut Checker, sym: SymId) SymKind {
+    match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => SymKind.Fn,
+            resolve.SymKind.ExternFn(_) => SymKind.ExternFn,
+            resolve.SymKind.Const(_) => SymKind.Const,
+            resolve.SymKind.Import(_) => SymKind.Import,
+            _ => SymKind.Other,
+        },
+        None => SymKind.Other,
+    }
+}
+
+pub fn fn_info(ck: &mut Checker, sym: SymId) FnInfo {
+    let none = FnInfo {
+        qual_name: Text { start: 0, len: 0 },
+        is_template: false,
+        comptime_only: false,
+        macro_params: false,
+        intrinsic: false,
+        hfn: None,
+        decl_unsafe: false,
+        is_main: false,
+        c_abi: false,
+        ret: 0,
+        rest_error: false,
+        rest: None,
+        nparams: 0,
+        self_kind: None,
+    }
+    let x = match ck.res.sym(sym) {
+        Some(x) => *x,
+        None => return none,
+    }
+    let resolve.SymKind.Fn(f) = x.kind else { return none }
+    let fs = state.fn_sema(ck, sym)
+    var fi = none
+    fi.qual_name = f.qual_name
+    fi.is_template = fs.is_template or state.fsema(ck, sym).is_template
+    fi.comptime_only = fs.comptime_only or f.comptime_only
+    fi.macro_params = fs.macro_params or f.macro_params
+    fi.intrinsic = f.intrinsic.len != 0 or fs.intrinsic.len != 0
+    fi.rest_error = fs.rest_error
+    if f.self_kind == 3 { fi.self_kind = Some(0) }
+    if f.self_kind == 1 { fi.self_kind = Some(1) }
+    if f.self_kind == 2 { fi.self_kind = Some(2) }
+    if ck.ast.get(x.decl) is Some(n) and n.kind is ast.Kind.FnDecl(d) {
+        // C's malloc family (std.heap.cexport) frees and resizes any pointer it is given, so
+        // Charmi code calls it as it calls an extern (D-3496).
+        fi.decl_unsafe = d.is_unsafe or signatures.is_c_malloc_export(ck, sym)
+        var i: u32 = 0
+        for pid in ck.ast.list(d.params) {
+            if ck.ast.get(pid) is Some(pn) {
+                if pn.kind is ast.Kind.Param(p) {
+                    if p.rest and fi.rest.is_none() {
+                        fi.rest = Some(i)
+                    }
+                }
+            }
+            i +%= 1
+        }
+    }
+    if ck.hir.fn_of(f.hfn) is Some(h) {
+        fi.hfn = f.hfn
+        fi.ret = h.ret
+        fi.c_abi = h.c_abi
+        fi.nparams = h.params.len
+        fi.is_main = ck.v.main == f.hfn
+    }
+    fi
+}
+
+/// TEMP(8g): parameter `k` of HIR function `hfn`: its type and name.
+pub fn hfn_param(h: &mut Hir, hfn: hir.FnId, k: u32) (TypeId, Text) {
+    let ps = match h.func(hfn) {
+        Some(f) => f.params,
+        None => return (core.ERR, EMPTY),
+    }
+    let l = h.typed_at(hir.LocalId, ps, k as usize) ?? return (core.ERR, EMPTY)
+    match h.local(l) {
+        Some(lo) => (lo.ty, lo.name),
+        None => (core.ERR, EMPTY),
+    }
+}
+
+/// TEMP(8i): `sym.lazy` and friends, for `use_fn` (D-146): queue `sym`'s
+/// body if it is a lazy member not queued yet (the conditions of
+/// `Checker.use_fn` are read here).
+/// `(sym.lazy, sym.lazy_queued, sym.is_template, sym.owner.precheck_only)`.
+pub fn lazy_state(ck: &mut Checker, sym: SymId) (bool, bool, bool, bool) {
+    let fs = state.fn_sema(ck, sym)
+    let owner: ?TypeId = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.owner,
+            _ => None,
+        },
+        None => None,
+    }
+    var pre = false
+    if owner is Some(own) {
+        match ck.ts.struct_of(own) {
+            Some(st) => { pre = st.precheck_only },
+            None => match ck.ts.enum_of(own) {
+                Some(en) => { pre = en.precheck_only },
+                None => {},
+            },
+        }
+    }
+    (fs.lazy, fs.lazy_queued, fs.is_template, pre)
+}
+
+/// `sym.lazy_queued = True; sym.first_use = span; self.lazy_fns.append(sym)`
+/// (TEMP: `first_use_notes` are not kept).
+pub fn queue_lazy(ck: &mut Checker, sym: SymId, sp: ?Span) Abort!void {
+    var fs = state.fn_sema(ck, sym)
+    fs.lazy_queued = true
+    if sp is Some(x) {
+        fs.first_use = x
+    }
+    state.set_fn_sema(ck, sym, fs)?
+    oom(ck.insts.lazy_fns.push(sym))
+}
+
+pub fn prechecking(ck: &mut Checker) bool { ck.v.prechecking > 0 }
+
+pub fn lazy_count(ck: &mut Checker) u32 { ck.insts.lazy_fns.len().truncate(u32) }
+
+pub fn lazy_at(ck: &mut Checker, i: u32) ?SymId {
+    match ck.insts.lazy_fns.get(i as usize) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+}
+
+/// TEMP(8g): `R.ExternFnSymbol`: `declare_extern` on demand, then its
+/// `hext`: (HIR extern id, params as a tuple type, ret, variadic, name,
+/// has a signature error).
+pub fn extern_info(ck: &mut Checker, sym: SymId) Abort!?(
+    hir.ExternId,
+    TypeId,
+    TypeId,
+    bool,
+    Text,
+    bool,
+) {
+    fnbody.declare_extern(ck, sym)?
+    let hext = match ck.res.sym(sym) {
+        Some(x) => match &x.kind {
+            resolve.SymKind.ExternFn(e) => e.hext,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    let Some(hext) = hir.ExternId.try_from(hext) else { return Ok(None) }
+    let x = *ck.hir.ext(hext)?
+    defer var ps = List(TypeId).init(ck.alloc)
+    for t in ck.hir.ids_of(x.params) { ps.push(TypeId.try_from(t) ?? return Ok(None))? }
+    let bad = hir_util.extern_signature_error(&ck.hir, &x)
+    let tt = ck.ts.tuple(&ps)
+    Ok(Some((hext, tt?, x.ret, x.variadic, x.name, bad)))
+}
+
+/// TEMP(8i): `self.c.eval_const(sym, span)` then `const_to_expr(v, span, text)`.
+pub fn const_value_expr(
+    ck: &mut Checker,
+    region: &mut CtRegion,
+    sym: SymId,
+    sp: Span,
+    text: Text,
+) Abort!ExprId {
+    let cv = consts.eval_const(ck, sym, sp)?
+    defer var nb = List(u8).init(ck.alloc)
+    if nb.extend_from_slice(ck.ds.get_text(text)) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    literals.const_to_expr(ck, region, cv, sp, &nb)
+}
+
+pub fn mk_extern_ref(h: &mut Hir, ty: TypeId, sp: Span, hext: hir.ExternId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.ExternRef(hir.HExternRef { ext: hext }))
+}
+
+pub fn mk_call(h: &mut Hir, ty: TypeId, sp: Span, hfn: hir.FnId, args: []ExprId) Abort!ExprId {
+    let r = h.expr_run(args)?
+    h.add_expr(ty, sp, HExprKind.Call(hir.HCall { func: hir.Callee.Fn(hfn), args: r }))
+}
+
+pub fn mk_call_extern(
+    h: &mut Hir,
+    ty: TypeId,
+    sp: Span,
+    hext: hir.ExternId,
+    args: []ExprId,
+) Abort!ExprId {
+    let r = h.expr_run(args)?
+    h.add_expr(ty, sp, HExprKind.Call(hir.HCall { func: hir.Callee.Extern(hext), args: r }))
+}
+
+pub fn mk_call_indirect(h: &mut Hir, ty: TypeId, sp: Span, f: ExprId, args: []ExprId) Abort!ExprId {
+    let r = h.expr_run(args)?
+    h.add_expr(ty, sp, HExprKind.CallIndirect(hir.HCallIndirect { callee: f, args: r }))
+}
+
+pub fn mk_raw_addr(h: &mut Hir, ty: TypeId, sp: Span, place: ExprId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.RawAddr(hir.HRawAddr { place: place }))
+}
+
+pub fn mk_usize_lit(h: &mut Hir, sp: Span, v: u64) Abort!ExprId {
+    let iv = hir.IntVal { neg: false, mag: v as u128 }
+    h.add_expr(types.USIZE, sp, HExprKind.IntLit(hir.HIntLit { value: iv, is_char: false }))
+}
+
+pub fn mk_keep_then(
+    ck: &mut Checker,
+    ty: TypeId,
+    sp: Span,
+    root: ExprId,
+    tail: ExprId,
+) Abort!ExprId {
+    let rsp = match ck.hir.expr(root) {
+        Some(h) => h.span,
+        None => sp,
+    }
+    let s = ck.hir.add_stmt(rsp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: root }))?
+    let r = ck.hir.typed_run(hir.StmtId, &[s])?
+    let blk = hir.HBlock {
+        stmts: r,
+        tail: Some(tail),
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    ck.hir.add_expr(ty, sp, HExprKind.Block(blk))
+}
+
+pub fn is_literal(ck: &mut Checker, h: ExprId) bool {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.IntLit(_) => true,
+            HExprKind.BoolLit(_) => true,
+            HExprKind.StrLit(_) => true,
+            HExprKind.VoidLit => true,
+            HExprKind.FloatLit(_) => true,
+            HExprKind.NullLit => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+pub fn report_dropped_mentions(ck: &mut Checker, bc: &mut BodyChecker, h: ExprId) Abort!void {
+    // L0201 for an expression a constant fold drops inside a `defer` body (D-082)
+    if bc.exits.defer_depth == 0 or bc.exits.defer_kws.len() == 0 { return Ok() }
+    let kw = *(bc.exits.defer_kws.get(bc.exits.defer_kws.len() -% 1) ?? return Ok())
+    var seen = stmts.SpanSet.init(ck.alloc)
+    let dd = bc.exits.defer_depth
+    let r = sema.stmts.report_linear_mentions(ck, bc, h, kw, &mut seen, dd)
+    seen.deinit()
+    r
+}
+
+/// A type in a signature naming an earlier (run-time) parameter: that
+/// parameter's span (`fn f(n: usize, a: [n]u8)`, D-139, D-144).
+pub fn sig_param_span(ck: &mut Checker, vars: &mut BodyVars, name: Text) ?Span {
+    if vars.hfn is Some(_) or not ck.v.sig_spans_on { return None }
+    let sym = ck.ast.names.find(ck.ds.get_text(name)) ?? return None
+    ck.scopes.sig_param_spans.get(&sym)
+}
+
+/// TEMP(8i): `self.c.ensure_error_sets(t, span, allow_pending)` and whether
+/// every set in `t` is resolved; `sym.sets_ready`.
+pub fn ensure_error_sets(ck: &mut Checker, t: TypeId, sp: Span, allow_pending: bool) Abort!(
+    bool,
+    bool,
+) {
+    let ok = sema.error_sets.ensure_error_sets(ck, t, Some(sp), allow_pending)?
+    defer var sets = List(TypeId).init(ck.alloc)
+    sema.error_sets.collect_sets(ck, t, &mut sets)?
+    var resolved = true
+    for st in sets.as_slice() {
+        if types.is_unresolved_error_set(&ck.ts, st) { resolved = false }
+    }
+    Ok((ok, resolved))
+}
+
+pub fn sets_ready(ck: &mut Checker, sym: SymId) bool {
+    state.fn_sema(ck, sym).sets_ready
+}
+
+pub fn set_sets_ready(ck: &mut Checker, sym: SymId) void {
+    var fs = state.fn_sema(ck, sym)
+    fs.sets_ready = true
+    let _ = state.set_fn_sema(ck, sym, fs)
+}
+
+/// `last_read(a)`: a trailing raw group is read.
+pub fn mark_last_read(ck: &mut Checker, a: NodeId) void {
+    macro_body.set_read(ck, ast.NodeId { i: a })
+}
+
+/// The target-feature part of `callee_features_ok`: a callee with features
+/// this code lacks needs `unsafe` (spec 3.6), an intrinsic needs them (T1006),
+/// and a callee of another architecture is T1006 outside a constant-false
+/// `cpu_has` branch (D-325, D-329).  False after T1006.
+pub fn callee_features_body(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    sym: SymId,
+    sp: Span,
+    is_intrinsic: bool,
+    value: bool,
+) Abort!bool {
+    let need = fn_target_features(ck, sym)?
+    if need == 0 { return Ok(true) }
+    let arch = ck.v.target.arch
+    let fs = state.fn_sema(ck, sym)
+    let tmpl_foreign = match fs.template {
+        Some(t) => state.fn_sema(ck, t).tf_foreign,
+        None => false,
+    }
+    let foreign = fs.tf_foreign or tmpl_foreign
+    let qual = fn_qual(&ck.res, sym)
+    if foreign {
+        if bc.v.dead_foreign > 0 { return Ok(true) }  // in an `if cpu_has(..)` of that architecture: never lowered
+        if not value and sema.expr.in_comptime(&bc.ct) { return Ok(true) }  // the interpreter has no CPU
+        if in_foreign_code(ck, &mut bc.v) { return Ok(true) }
+        let fbits = need >> (FOREIGN_BIT as u64)
+        var fk: u32 = 0
+        while fk < 32 and ((fbits >> (fk as u64)) & 1) == 0 { fk +%= 1 }
+        let fname = feature_name(ck, need, FOREIGN_BIT +% fk)?
+        state.say(ck, "`")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` needs the target feature `")?
+        state.say_text(ck, fname)?
+        state.say(ck, "`, which the ")?
+        state.say(ck, targets.arch_text(arch))?
+        state.say(ck, " target does not have")?
+        let msg = state.take(ck)?
+        state.say(ck, "`")?
+        state.say_text(ck, fname)?
+        state.say(ck, "` belongs to another architecture")?
+        let lab = state.take(ck)?
+        state.say(ck, if value { "make the fn value" } else { "call it" })?
+        state.say(ck, " under `comptime if target.has_feature(\"")?
+        state.say_text(ck, fname)?
+        state.say(ck, "\")`, or under `if arch.cpu_has(\"")?
+        state.say_text(ck, fname)?
+        state.say(ck, "\")`, whose body is not compiled for this architecture (spec 3.6)")?
+        let help = state.take(ck)?
+        state.error_full(
+            ck,
+            "T1006",
+            msg,
+            Some(sp),
+            lab,
+            &sema.expr.NO_LABELS,
+            &sema.expr.NO_NOTES,
+            Some(help),
+        )?
+        return Ok(false)
+    }
+    let all = targets.closure(arch, need & 0xffffffff)
+    if value {
+        // Unconditional (spec 3.6; D-329): the value can reach code without
+        // the features, also from a body that has them.
+        errdefer var shown = List([]u8).init(ck.alloc)
+        targets.feature_names(arch, targets.minimal(arch, all), &mut shown)?
+        let first = *shown.get(0)?
+        state.say(ck, "turning `")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` (compiled with the target feature `")?
+        state.say(ck, first)?
+        state.say(ck, "`) into a fn value")?
+        shown.deinit()
+        let what = state.take(ck)?
+        require_unsafe(ck, &mut bc.v, what, sp)?
+        return Ok(true)
+    }
+    var have = ck.v.target.features
+    if bc.v.sym is Some(bsym) { have |= declare_fns.fn_extra_mask(ck, bsym)? }
+    let missing = all & (have ^ 0xffffffffffffffff)
+    if missing == 0 or sema.expr.in_comptime(&bc.ct) { return Ok(true) }
+    errdefer var names = List([]u8).init(ck.alloc)
+    targets.feature_names(arch, targets.minimal(arch, missing), &mut names)?  // `ssse3`, not `sse3, ssse3`
+    let first = *names.get(0)?
+    if is_intrinsic {
+        state.say(ck, "`")?
+        state.say_text(ck, qual)?
+        state.say(ck, "` needs the target feature")?
+        if names.len() > 1 { state.say(ck, "s")? }
+        state.say(ck, " `")?
+        for i in 0..names.len() {
+            if i > 0 { state.say(ck, "`, `")? }
+            state.say(ck, *names.get(i)?)?
+        }
+        state.say(ck, "`, which this code is not compiled with")?
+        let msg = state.take(ck)?
+        let lab = state.txt(ck, "missing target feature")?
+        state.say(ck, "compile the calling function with `@target_features(\"")?
+        state.say(ck, first)?
+        state.say(ck, "\")` (and call it after `arch.cpu_has(\"")?
+        state.say(ck, first)?
+        state.say(ck, "\")`), or build with `--cpu` / `--target-features +")?
+        state.say(ck, first)?
+        state.say(ck, "` (spec 3.6)")?
+        let help = state.take(ck)?
+        names.deinit()
+        state.error_full(
+            ck,
+            "T1006",
+            msg,
+            Some(sp),
+            lab,
+            &sema.expr.NO_LABELS,
+            &sema.expr.NO_NOTES,
+            Some(help),
+        )?
+        return Ok(false)
+    }
+    state.say(ck, "calling `")?
+    state.say_text(ck, qual)?
+    state.say(ck, "`, compiled with the target feature `")?
+    state.say(ck, first)?
+    state.say(ck, "`, from code without it")?
+    names.deinit()
+    let what = state.take(ck)?
+    require_unsafe(ck, &mut bc.v, what, sp)?
+    Ok(true)
+}
+
+pub fn fn_qual(res: &Resolve, sym: SymId) Text {
+    match res.sym(sym) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(f) => f.qual_name,
+            _ => x.name,
+        },
+        None => EMPTY,
+    }
+}
+
+/// TEMP(8h): `self.hfn.foreign_target`; `self.sym` has foreign target
+/// features.
+pub fn hfn_foreign_target(h: &mut Hir, vars: &mut BodyVars) bool {
+    match h.fn_of(vars.hfn) {
+        Some(f) => f.foreign_target,
+        None => false,
+    }
+}
+
+pub fn sym_tf_foreign(ck: &mut Checker, vars: &mut BodyVars) bool {
+    let bsym = vars.sym ?? return false
+    state.fn_sema(ck, bsym).tf_foreign
+}
+
+/// TEMP(8f): `T.is_c_fn(t) or T.is_c_fn_option(t)`.
+pub fn is_c_fn_like(ts: &mut Types, t: TypeId) bool {
+    types.is_c_fn(ts, t) or types.is_c_fn_option(ts, t)
+}
+
+pub fn fn_target_features(ck: &mut Checker, sym: ids.SymId) Abort!u64 {
+    let (start, len) = declare_fns.fn_target_features(ck, sym)?
+    let arch = ck.v.target.arch
+    let other: u8 = if arch == targets.X86_64 { targets.AARCH64 } else { targets.X86_64 }
+    var m: u64 = 0
+    for i in 0..len {
+        let t = *ck.target.tf_pool.get((start +% i) as usize)?
+        let nm = ck.ds.pool.get(t)
+        match targets.feature_index(arch, nm) {
+            Some(k) => { m |= (1 as u64).shl_wrapping(k) },
+            None => match targets.feature_index(other, nm) {
+                Some(k) => { m |= (1 as u64).shl_wrapping(FOREIGN_BIT +% k) },
+                None => {},
+            },
+        }
+    }
+    Ok(m)
+}

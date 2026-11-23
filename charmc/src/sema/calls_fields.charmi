@@ -1,0 +1,572 @@
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import sema.aggregates
+import sema.body.BodyChecker
+import sema.body.BodyPlaces
+import sema.calls.NO_ROOT
+import sema.calls.auto_deref
+import sema.calls.body_env
+import sema.calls.call_self_only
+import sema.calls.compound_type_base
+import sema.calls.constrained_misuse_text
+import sema.calls.field_prologue
+import sema.calls.import_of
+import sema.calls.label
+import sema.calls.module_member
+import sema.calls.place_root_value
+import sema.calls.put_u32
+import sema.calls.report
+import sema.calls.require_unsafe
+import sema.calls.type_path
+import sema.calls_info.is_literal
+import sema.calls_info.mk_keep_then
+import sema.calls_info.mk_raw_addr
+import sema.calls_info.mk_usize_lit
+import sema.calls_info.report_dropped_mentions
+import sema.calls_info.z
+import sema.calls_names.symbol_value
+import sema.coerce
+import sema.coerce.ExprId
+import sema.coerce_support.source_text_long
+import sema.core
+import sema.ct_for
+import sema.ct_for_opaque.opaque_of
+import sema.ct_for_opaque.precheck_opaque
+import sema.expr
+import sema.fnbody
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir_walk.is_place
+import sema.linear_dyn
+import sema.macro_body
+import sema.methods
+import sema.reflect_body
+import sema.state
+// calls_fields: split from calls.charmi.
+import sema.state.Checker
+import sema.state.say
+import sema.state.say_text
+import sema.state.say_ty_plain
+import sema.state.take
+import sema.static_paths
+import sema.type_eval
+import sema.type_expr
+import sema.types
+import sema.types.Ty
+import sema.variants
+import sema.visibility
+import std.collections.List
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// `base.name` as a value; `paren_callee`: it is the callee `(s.f)(x)`.
+pub fn check_field(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    paren_callee: bool,
+) Abort!ExprId {
+    let (base_e, name, name_span, sp, line_start) = field_info(ck, e)
+    if field_prologue(ck, bc, e)? is Some(h) { return Ok(h) }  // `f.Error`, compound types, `static_path`
+    if type_path(ck, bc, base_e)? is Some(tp) {
+        return variants.check_assoc_value(ck, bc, tp, e)
+    }
+    if field_static(ck, bc, e)? is Some(h) { return Ok(h) }  // compound types, `static_path`
+    if import_of(ck, bc, base_e, e)? is Some(isym) {
+        let msym = module_member(ck, isym, name, name_span)?
+            ?? return expr.err_expr(&mut ck.hir, sp)
+        state.say_source(ck, sp)?
+        let text = take(ck)?
+        return symbol_value(ck, bc, msym, sp, text)
+    }
+    let base = coerce.check_expr(ck, bc, base_e, None)?
+    let bty = coerce.hty(ck, base)
+    if core.is_err(bty) { return expr.err_expr(&mut ck.hir, sp) }
+    if bty == types.NEVER {
+        return Ok(base)  // `(return 1).0` diverges at its base (D-063)
+    }
+    if not is_place(&ck.hir, &ck.ts, base) and types.is_linear(&mut ck.ts, bty)? {
+        let bsp = coerce.hspan(ck, base)
+        say(ck, "linear temporary of type `")?
+        say_ty_plain(ck, bty)?
+        say(ck, "` is discarded after reading `")?
+        say_text(ck, name)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "this value is never consumed")?
+        let hp = label(ck, "bind it with `let` first")?
+        report(ck, "L0004", m, bsp, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    let cur = auto_deref(ck, base)?
+    let st = coerce.hty(ck, cur)
+    if field_special(ck, bc, e, base, cur, st)? is Some(h) { return Ok(h) }  // views, `linear dyn`, opaque, meta
+    say(ck, "the field `")?
+    say_text(ck, name)?
+    say(ck, "`")?
+    let fwhat = take(ck)?
+    if constrained_misuse_text(ck, st, fwhat, name_span)? {
+        return expr.err_expr(&mut ck.hir, sp)  // fields are no interface members (D-196)
+    }
+    if types.is_meta(&ck.ts, st) {
+        return macro_body.check_meta_field(ck, bc, ast.NodeId { i: e }, cur, st)  // phase 4e (D-173, D-176)
+    }
+    if ck.ts.closure_of(st).is_some() {
+        say(ck, "no field `")?
+        say_text(ck, name)?
+        say(ck, "` on closure type `")?
+        say_ty_plain(ck, st)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = label(ck, "unknown field")?
+        let hp = label(ck, "a closure's captures are private to its body; call it with `c(...)`")?
+        report(ck, "N0003", m, name_span, l, Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    match ck.ts.kind(st) {
+        Ty.Struct(_) => {
+            say_text(ck, name)?
+            let nm = take(ck)?
+            let idx = ck.ts.field_index(st, ck.ds.pool.get(nm))
+            // `xs.len` reads `xs.len()` where no visible field `len` exists (D-1828).
+            let len_field_visible = match idx {
+                Some(k) => methods.field_visible(ck, st, k)?,
+                None => false,
+            }
+            if not len_field_visible and ck.ds.pool.get(nm) == "len" {
+                if call_self_only(ck, bc, base, cur, st, "len", sp)? is Some(h) { return Ok(h) }
+            }
+            let k = idx ?? {
+                var hint: ?Text = None
+                if methods.assoc_get(ck, st, name).is_some() {
+                    if paren_callee {
+                        let bsp = variants.node_span(ck, base_e)
+                        let long = source_text_long(&mut ck.ds, bsp)
+                        say(ck, "`")?
+                        say_text(ck, name)?
+                        say(ck, "` is a method, not a field: call it as `")?
+                        say_base_dot(ck, bsp, long, name)?
+                        say(ck, "(...)`, without parentheses around `")?
+                        say_base_dot(ck, bsp, long, name)?
+                        say(ck, "`")?
+                    } else {
+                        say(ck, "`")?
+                        say_text(ck, name)?
+                        say(ck, "` is an associated function; call it with `(...)`")?
+                    }
+                    hint = Some(take(ck)?)
+                }
+                say(ck, "no field `")?
+                say_text(ck, name)?
+                say(ck, "` on type `")?
+                say_ty_plain(ck, st)?
+                say(ck, "`")?
+                let m = take(ck)?
+                let l = label(ck, "unknown field")?
+                let help = line_start_help(ck, e, hint)?
+                report(ck, "N0003", m, name_span, l, help)?
+                return expr.err_expr(&mut ck.hir, sp)
+            }
+            if not methods.field_visible(ck, st, k)? {
+                let writes = aggregates.on_mut_place(&mut ck.ast, &bc.places, e)
+                visibility.report_private_field_use(ck, st, k, name_span, writes)?
+                return expr.err_expr(&mut ck.hir, sp)
+            }
+            let fty = ck.ts.field_ty(st, k)
+            let is_union = match ck.ts.struct_of(st) {
+                Some(s) => s.is_union,
+                None => false,
+            }
+            if is_union and not is_union_write_target(&mut bc.places, e) {
+                // Spec 7.1: reading an untagged union is unsafe.
+                say(ck, "reading the union member `")?
+                say_text(ck, name)?
+                say(ck, "`")?
+                let what = take(ck)?
+                require_unsafe(ck, &mut bc.v, what, name_span)?
+            }
+            return methods.mk_field_k(&mut ck.hir, fty, sp, cur, k, name)
+        },
+        Ty.Tuple(_) => return tuple_field(ck, cur, st, e),
+        Ty.Array(_) => return array_field(ck, bc, cur, st, e),
+        Ty.Slice(_) => return slice_field(ck, cur, st, e),
+        _ => {},
+    }
+    if core.is_err(st) { return expr.err_expr(&mut ck.hir, sp) }
+    if precheck_opaque(ck, bc, st) { return opaque_of(ck, sp, cur) }  // `s.field` on an opaque `S`
+    var hint: ?Text = None
+    if ck.ts.kind(st) is Ty.RawPtr(_) {
+        hint = Some(
+            label(ck, "dereference the raw pointer explicitly inside `unsafe`: `(*p).field`")?,
+        )
+    } else if types.is_option(&ck.ts, bty) {
+        // `arena.get(id).field` (D-2715): the option must be unwrapped before the field access.
+        let bsp = variants.node_span(ck, base_e)
+        let long = source_text_long(&mut ck.ds, bsp)
+        say(ck, "the value may be `None`: unwrap it first, `if ")?
+        say_base(ck, bsp, long)?
+        say(ck, " is Some(n) { n.")?
+        say_text(ck, name)?
+        say(ck, " } else { .. }`, `(")?
+        say_base(ck, bsp, long)?
+        say(ck, " ?? return ..).")?
+        say_text(ck, name)?
+        say(ck, "`, or `")?
+        say_base_dot_unwrapped(ck, bsp, long, name, "?")?
+        say(
+            ck,
+            "` where `?` can pass `None` on (a `?T` function, or an error set with a `@from(None)` variant)",
+        )?
+        hint = Some(take(ck)?)
+    }
+    let at = if line_start { name_span } else { sp }
+    say(ck, "type `")?
+    say_ty_plain(ck, bty)?
+    say(ck, "` has no fields")?
+    let m = take(ck)?
+    say(ck, "no field `")?
+    say_text(ck, name)?
+    say(ck, "`")?
+    let l = take(ck)?
+    let help = line_start_help(ck, e, hint)?
+    report(ck, "T0007", m, at, l, help)?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+pub fn say_base_dot(ck: &mut Checker, bsp: Span, long: bool, name: Text) Abort!void {
+    say_base_dot_unwrapped(ck, bsp, long, name, "")
+}
+
+/// The base expression's text, or `x` when it is long.
+pub fn say_base(ck: &mut Checker, bsp: Span, long: bool) Abort!void {
+    if long { say(ck, "x") } else { state.say_source(ck, bsp) }
+}
+
+/// `base<op>.name` (`x` for a long base): `op` is `?` for an unwrapped option, or empty.
+pub fn say_base_dot_unwrapped(
+    ck: &mut Checker,
+    bsp: Span,
+    long: bool,
+    name: Text,
+    op: []u8,
+) Abort!void {
+    say_base(ck, bsp, long)?
+    say(ck, op)?
+    say(ck, ".")?
+    say_text(ck, name)
+}
+
+/// `t.0`, `t.1`, ... (D-059).
+pub fn tuple_field(ck: &mut Checker, cur: ExprId, tt: TypeId, e: NodeId) Abort!ExprId {
+    let (_, name, name_span, sp, _) = field_info(ck, e)
+    let Ty.Tuple(el) = ck.ts.kind(tt) else { return Err(Abort.Internal) }
+    var idx: ?u32 = None
+    if methods.text_digits(&mut ck.ds, name) is Some(v) {
+        let leading_zero = name.len > 1 and match ck.ds.pool.get(name).get(0) {
+            Some(c) => *c == 48,
+            None => false,
+        }
+        if not leading_zero and v < el.len as u64 { idx = Some(v.truncate(u32)) }
+    }
+    match idx {
+        Some(k) => {
+            let et = ck.ts.elem(el, k)
+            methods.mk_field_k(&mut ck.hir, et, sp, cur, k, name)
+        },
+        None => {
+            say(ck, "the fields of a ")?
+            put_u32(ck, el.len)?
+            say(ck, "-tuple are `.0` to `.")?
+            if el.len == 0 { say(ck, "-1")? } else { put_u32(ck, el.len - 1)? }
+            say(ck, "`")?
+            let hint = take(ck)?
+            say(ck, "no field `")?
+            say_text(ck, name)?
+            say(ck, "` on tuple type `")?
+            say_ty_plain(ck, tt)?
+            say(ck, "`")?
+            let m = take(ck)?
+            let l = label(ck, "unknown field")?
+            let help = line_start_help(ck, e, Some(hint))?
+            report(ck, "N0003", m, name_span, l, help)?
+            expr.err_expr(&mut ck.hir, sp)
+        },
+    }
+}
+
+/// `xs.len` (a compile-time constant) and `xs.ptr` (D-057, D-060).
+pub fn array_field(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cur: ExprId,
+    at: TypeId,
+    e: NodeId,
+) Abort!ExprId {
+    let (_, name, name_span, sp, _) = field_info(ck, e)
+    let (elem, length) = match ck.ts.kind(at) {
+        Ty.Array(a) => (a.elem, a.length),
+        _ => return Err(Abort.Internal),
+    }
+    if methods.text_is(ck, name, "len") {
+        let lit = mk_usize_lit(&mut ck.hir, sp, length)?
+        var root: ?ExprId = Some(cur)
+        if is_place(&ck.hir, &ck.ts, cur) { root = place_root_value(ck, cur) }
+        let r = match root {
+            Some(r) => if is_literal(ck, r) { NO_ROOT } else { Some(r) },
+            None => None,
+        }
+        match r {
+            None => {
+                // `ts.len` still names `ts` (L0201 in a `defer`, D-082).
+                report_dropped_mentions(ck, bc, cur)?
+                return Ok(lit)
+            },
+            Some(r) => {
+                // Keep the side effects of the array expression (`f().len`).
+                return mk_keep_then(ck, types.USIZE, sp, r, lit)
+            },
+        }
+    }
+    if methods.text_is(ck, name, "ptr") {
+        if not is_place(&ck.hir, &ck.ts, cur) {
+            let m = label(ck, "`.ptr` needs an array stored in a variable")?
+            let l = label(ck, "this array is a temporary")?
+            let hp = label(ck, "bind it with `let` first")?
+            report(ck, "T0006", m, sp, l, Some(hp))?
+            return expr.err_expr(&mut ck.hir, sp)
+        }
+        let mut_ = methods.place_mutability(ck, bc, cur)?.is_none()
+        let pt = ck.ts.raw_ptr(elem, mut_, false)?
+        return mk_raw_addr(&mut ck.hir, pt, sp, cur)
+    }
+    say(ck, "no field `")?
+    say_text(ck, name)?
+    say(ck, "` on array type `")?
+    say_ty_plain(ck, at)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = label(ck, "unknown field")?
+    let hint = label(ck, "arrays have `.len` and `.ptr`; index elements with `xs[i]`")?
+    let help = line_start_help(ck, e, Some(hint))?
+    report(ck, "N0003", m, name_span, l, help)?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+/// `s.len` and `s.ptr` of a slice (D-058).
+pub fn slice_field(ck: &mut Checker, cur: ExprId, st: TypeId, e: NodeId) Abort!ExprId {
+    let (_, name, name_span, sp, _) = field_info(ck, e)
+    let (elem, smut) = match ck.ts.kind(st) {
+        Ty.Slice(s) => (s.to, s.mut_),
+        _ => return Err(Abort.Internal),
+    }
+    if methods.text_is(ck, name, "len") {
+        return methods.mk_field_k(&mut ck.hir, types.USIZE, sp, cur, 1, name)
+    }
+    if methods.text_is(ck, name, "ptr") {
+        let pt = ck.ts.raw_ptr(elem, smut, false)?
+        return methods.mk_field_k(&mut ck.hir, pt, sp, cur, 0, name)
+    }
+    say(ck, "no field `")?
+    say_text(ck, name)?
+    say(ck, "` on slice type `")?
+    say_ty_plain(ck, st)?
+    say(ck, "`")?
+    let m = take(ck)?
+    let l = label(ck, "unknown field")?
+    let hint = label(ck, "slices have `.len` and `.ptr`")?
+    let help = line_start_help(ck, e, Some(hint))?
+    report(ck, "N0003", m, name_span, l, help)?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+/// Whether the base of the call's field path is a type or a module, so the call is no method call.
+pub fn not_method_path(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    base: NodeId,
+    callee: NodeId,
+) Abort!bool {
+    if type_path(ck, bc, base)?.is_some() or compound_type_base(ck, bc, base)? { return Ok(true) }
+    Ok(import_of(ck, bc, base, callee)?.is_some())
+}
+
+/// TEMP(8e): an `ast.Field`'s parts: base, name, name span, span, line_start.
+pub fn field_info(ck: &mut Checker, n: NodeId) (NodeId, Text, Span, Span, bool) {
+    let node = match ck.ast.get(ast.NodeId { i: n }) {
+        Some(x) => *x,
+        None => return (0, EMPTY, z(), z(), false),
+    }
+    match node.kind {
+        ast.Kind.Field(f) => {
+            let t = match state.sym_text(ck, f.name) {
+                Ok(x) => x,
+                Err(_) => EMPTY,
+            }
+            (f.base.i, t, f.name_span, node.span, f.line_start)
+        },
+        _ => (0, EMPTY, z(), z(), false),
+    }
+}
+
+/// "`" + source_text(sp) + "`".
+pub fn quoted_source(ds: &Diagnostics, sp: Span, out: &mut List(u8)) Abort!void {
+    let text = ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    let r1 = out.push(96)
+    let r2 = out.extend_from_slice(src)
+    let r3 = out.push(96)
+    if r1.is_err() or r2.is_err() or r3.is_err() { return Err(Abort.Internal) }
+    Ok()
+}
+
+/// `check_field` after `type_path(e.base)`: a compound type's reflection
+/// members (`([4]u8).size`, D-154), then a path over data known when the
+/// code is checked (`f.name` of a `comptime for` element, `T.fields.len`).
+pub fn field_static(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId) Abort!?ExprId {
+    let n = ast.NodeId { i: e }
+    let (f, sp) = match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.Field(f) => (f, x.span),
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    let scope = body_env(ck, bc)
+    let base_e = type_eval.unparen(&ck.ast, f.base)
+    let simple = match ck.ast.get(base_e) {
+        Some(x) => match x.kind {
+            ast.Kind.Name(_) => true,
+            ast.Kind.Field(_) => true,
+            ast.Kind.Call(_) => true,
+            _ => false,
+        },
+        None => true,
+    }
+    if not simple and type_eval.is_type_like(ck, base_e, bc.v.owner, scope)? {
+        if expr.in_comptime(&bc.ct) and type_expr.names_ct_local(ck, bc, base_e)? {
+            let th = type_expr.check_type_expr(ck, bc, base_e)?
+            return Ok(Some(reflect_body.reflect_value_member(ck, bc, th, e)?))
+        }
+        let bt = fnbody.eval_type(ck, bc, base_e)?
+        if core.is_err(bt) { return Ok(Some(expr.err_expr(&mut ck.hir, sp)?)) }
+        return Ok(Some(variants.check_assoc_value(ck, bc, bt, e)?))
+    }
+    let pre = bc.v.precheck
+    match static_paths.static_path(ck, n, bc.v.owner, scope, false, pre)? {
+        Some(sv) => {
+            if sv.failed { return Ok(Some(expr.err_expr(&mut ck.hir, sp)?)) }
+            defer var w = List(u8).init(ck.alloc)
+            quoted_source(&ck.ds, sp, &mut w)?
+            let r = ct_for.static_hir(ck, &mut bc.ct, sv.value, sv.ty, sp, &w)
+            Ok(Some(r?))
+        },
+        None => Ok(None),
+    }
+}
+
+/// TEMP(8t): `self.check_view_const(e, cur, st)` and the `linear dyn`
+/// constant read; `self.opaque_op` (8s); `self.check_meta_field` (8r);
+/// `self.reflect_value_member` (8o).  Some if `st` is such a type.
+pub fn field_special(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    base: ExprId,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let bty = match ck.hir.expr(base) { Some(x) => x.ty, None => return Ok(None) }
+    if bty == types.TYPE {
+        // a type comptime code computes (D-154)
+        return Ok(Some(reflect_body.reflect_value_member(ck, bc, base, e)?))
+    }
+    match ck.ts.kind(st) {
+        types.Ty.Dyn(_) => {
+            // a constant through a view (phase 4h, D-201)
+            return Ok(Some(reflect_body.check_view_const(ck, &mut bc.ct, e, cur, st)?))
+        },
+        types.Ty.LinearDyn(ld) => {
+            let (f, fsp) = match ck.ast.get(ast.NodeId { i: e }) {
+                Some(x) => match x.kind {
+                    ast.Kind.Field(f) => (f, x.span),
+                    _ => return Ok(None),
+                },
+                None => return Ok(None),
+            }
+            let info = linear_dyn.view_layout(ck, ld.iface)?
+            errdefer var nb = List(u8).init(ck.alloc)
+            nb.extend_from_slice(ck.ast.names.get(f.name))?
+            let found = linear_dyn.view_member(ck, info, &nb).is_some()
+            if not found {
+                errdefer var m = List(u8).init(ck.alloc)
+                m.extend_from_slice("a `")?
+                types.write_type(&ck.ts, st, &mut m)?
+                m.extend_from_slice("` has no fields: `")?
+                m.extend_from_slice(&nb)?
+                m.extend_from_slice("` is no member of `")?
+                types.write_type(&ck.ts, ld.iface, &mut m)?
+                m.extend_from_slice("`")?
+                let msg = ck.ds.text(&m)?
+                m.clear()
+                m.extend_from_slice("a `")?
+                types.write_type(&ck.ts, st, &mut m)?
+                m.extend_from_slice("` erases its value: call `")?
+                types.write_type(&ck.ts, ld.iface, &mut m)?
+                m.extend_from_slice("`'s methods or read its constants (decisions D-235)")?
+                let help = ck.ds.text(&m)?
+                m.deinit()
+                nb.deinit()
+                let lab = ck.ds.text("no such field")?
+                state.error_full(ck, "T0007", msg, Some(f.name_span), lab, &[], &[], Some(help))?
+                return Ok(Some(expr.err_expr(&mut ck.hir, fsp)?))
+            }
+            let bsp = expr.node_span(ck, f.base)
+            let nm = ck.ds.text(&nb)?
+            nb.deinit()
+            let ref0 = sema.methods.adjust_receiver(ck, bc, base, cur, st, "ref", bsp, nm)?
+            let dt = ck.ts.dyn_type(ld.iface, false)?
+            let view0 = ck.hir.add_expr(dt, bsp, HExprKind.MakeView(hir.HMakeView {
+                ref_: ref0,
+                table: None,
+                view_kind: hir.ViewKind.LinearDynView
+            }))?
+            return Ok(Some(reflect_body.check_view_const(ck, &mut bc.ct, e, view0, dt)?))
+        },
+        _ => {},
+    }
+    Ok(None)
+}
+
+/// TEMP(8h): `self.union_write_target is e`.
+pub fn is_union_write_target(places: &mut BodyPlaces, e: NodeId) bool {
+    places.union_write_target == Some(e)
+}
+
+/// `line_start_help(e, default)`: a `.Name` that began a line continued
+/// the expression before it (D-002, D-067).
+pub fn line_start_help(ck: &mut Checker, e: NodeId, hint: ?Text) Abort!?Text {
+    let f = match ck.ast.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Field(f) => f,
+            _ => return Ok(hint),
+        },
+        None => return Ok(hint),
+    }
+    if not f.line_start { return Ok(hint) }
+    let nm = state.sym_text(ck, f.name)?
+    let mk = ck.ds.mark()
+    ck.ds.push("`.")?
+    ck.ds.push_text(nm)?
+    ck.ds.push(
+        "` at the start of a line continues the expression before it (decisions D-002); to start with an enum variant write `Type.",
+    )?
+    ck.ds.push_text(nm)?
+    ck.ds.push("` or `(.")?
+    ck.ds.push_text(nm)?
+    ck.ds.push(")` (decisions D-067)")?
+    Ok(Some(ck.ds.since(mk)))
+}

@@ -1,0 +1,1084 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.Op
+import sema.aggregates
+import sema.body.BodyChecker
+import sema.body.loop_ctx
+import sema.calls
+import sema.casts
+import sema.closures
+import sema.coerce as rc
+import sema.control.LocalId
+import sema.control.diverging_for2
+import sema.control.error
+import sema.control.hk
+import sema.control.is_field_named
+import sema.control.mk_addr_of
+import sema.control.mk_deref
+import sema.control.tuple_elem
+import sema.control.txt
+import sema.control_support.FOR_HIDDEN
+import sema.control_support.ForKind
+import sema.control_support.ForMode
+import sema.control_support.ForShape
+import sema.control_support.HKind
+import sema.control_support.Proto
+import sema.control_support.ProtoKind
+import sema.control_support.assoc_fn
+import sema.control_support.block_defers_len
+import sema.control_support.closed_or_self
+import sema.control_support.define_hidden
+import sema.control_support.err_type
+import sema.control_support.fn_has_hfn
+import sema.control_support.fn_param_count
+import sema.control_support.fn_ret
+import sema.control_support.fn_self_is_mut
+import sema.control_support.fn_self_is_value
+import sema.control_support.for_shape
+import sema.control_support.has_or_pattern
+import sema.control_support.is_builtin_enum
+import sema.control_support.is_enum
+import sema.control_support.mk_arm
+import sema.control_support.mk_ast_hidden_call
+import sema.control_support.mk_ast_hidden_next_call
+import sema.control_support.mk_block2
+import sema.control_support.mk_block_n
+import sema.control_support.mk_bool_lit
+import sema.control_support.mk_break
+import sema.control_support.mk_for
+import sema.control_support.mk_pat_tuple2
+import sema.control_support.mk_pat_wild_err
+import sema.control_support.mk_while
+import sema.control_support.mut_ref_pointee
+import sema.control_support.never_t
+import sema.control_support.pop_loop
+import sema.control_support.proto
+import sema.control_support.push_arm
+import sema.control_support.push_scope
+import sema.control_support.push_stmt
+import sema.control_support.ref_pointee
+import sema.control_support.set_for_close
+import sema.control_support.set_for_hidden
+import sema.control_support.set_for_pattern
+import sema.control_support.set_for_step
+import sema.control_support.set_for_via
+import sema.control_support.set_loop_body
+import sema.control_support.slice_type
+import sema.control_support.token_tree_t
+import sema.control_support.tuple_len
+import sema.control_support.usize_t
+import sema.control_support.variant_payload_at
+import sema.control_support.void_t
+import sema.core
+import sema.ct_for
+import sema.ct_for_opaque.opaque_conversion
+import sema.ct_for_opaque.opaque_of
+import sema.ct_for_opaque.opaque_part
+// control_for: split from control.charmi.
+import sema.ct_for_opaque.precheck_opaque
+import sema.expr
+import sema.helpers
+import sema.hir
+import sema.hir.ExprId as HId
+import sema.hir_walk.is_place
+import sema.linear_dyn
+import sema.matching
+import sema.methods
+import sema.paths
+import sema.pattern
+import sema.signatures
+import sema.state
+import sema.state.Checker
+import sema.stmts
+import sema.stmts.HStmtId
+import sema.trycoalesce
+import sema.trycoalesce.HPatId
+import sema.types
+import sema.types.Ty
+import sema.untaken
+import sema.vecops
+import sema.vectors
+import std.collections.List
+import support.ids.TypeId
+
+/// `for x in xs` / `for (i, x) in xs.enumerate()` over an array, a slice,
+/// `&[N]T` or `&mut [N]T` (D-080), tokens, or the `for` protocols (D-244).
+pub fn check_for_each(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    it: ast.NodeId,
+    kw: Span,
+) Abort!HId {
+    var is_enumerate = false
+    var src = it
+    match untaken.node_kind(ck, it) {
+        Some(Kind.Unary(u)) => {
+            let is_ref = match u.op {
+                Op.Ref => true,
+                Op.RefMut => true,
+                _ => false,
+            }
+            if is_ref {
+                let inner = helpers.unparen(&ck.ast, u.operand)
+                if untaken.node_kind(ck, inner) is Some(Kind.Call(c)) {
+                    let callee0 = helpers.unparen(&ck.ast, c.callee)
+                    if is_field_named(ck, callee0, "enumerate") is Some(fl) {
+                        return ref_enumerate_error(ck, bc, e, f, u.op, fl, c)
+                    }
+                }
+            }
+        },
+        Some(Kind.Call(c)) => {
+            let callee = helpers.unparen(&ck.ast, c.callee)
+            if is_field_named(ck, callee, "enumerate") is Some(fl) {
+                is_enumerate = true
+                src = fl.base
+                if c.args.len != 0 {
+                    let msg = txt(ck, "`enumerate()` takes no arguments")?
+                    let mk2 = vectors.buf_mark(ck)
+                    vecops.say_i128(ck, c.args.len as i128)?
+                    state.say(
+                        ck,
+                        (if c.args.len == 1 { " argument given" } else { " arguments given" }),
+                    )?
+                    let label = vectors.buf_take_from(ck, mk2)
+                    let h8_102 = expr.node_span(ck, it)
+                    let help = txt(ck, "call it without arguments: `xs.enumerate()`")?
+                    error(ck, "T0101", msg, h8_102, label, help)?
+                    linear_dyn.infer_unused_args(ck, bc, it)?
+                }
+            }
+        },
+        _ => {},
+    }
+    var h = matching.check_expr(ck, bc, src, None)?
+    var src_ty = trycoalesce.hty_of(ck, h)
+    if casts.ref_(&mut ck.ts, src_ty) is Some((to, _)) { src_ty = to }  // `xs: &List(T)`
+    let list_path = shared_ref_operand(ck, src) ?? src  // `for x in &xs`
+    var via: []u8 = ""
+    if aggregates.is_std_list(ck, src_ty) and aggregates.is_simple_path(ck, list_path)? {
+        via = "as_slice"
+        // `for x in xs` and `xs.enumerate()` on a `List` iterate its slice
+        // (D-1732, D-2761).
+        let call = aggregates.list_slice_call(ck, list_path, false)?
+        h = matching.check_expr(ck, bc, call, None)?
+    } else if into_iter_method(ck, src_ty, src)? is Some(mut_) {
+        // `for x in v` over a type with no `next` but an `iter()` iterates
+        // `v.iter()`; `&mut v` iterates `v.iter_mut()` (decisions for-into-iter).
+        // The call takes the receiver already checked, so `v` is checked once.
+        via = iter_method_name(mut_)
+        let call = aggregates.method_call0(ck, src, via)?
+        h = methods.call_on_checked(ck, bc, call, h)?
+    }
+    let h8_103 = trycoalesce.hty_of(ck, h)
+    let h8_104 = trycoalesce.hty_of(ck, h)
+    if not core.is_err(h8_103) and not core.is_never(h8_104) {
+        h = rc.materialize(ck, bc, h, None)?
+    }
+    let ty = trycoalesce.hty_of(ck, h)
+    if core.is_err(ty) { return failed_for(ck, bc, e, f) }
+    if stmts.always_diverges(ck, bc, h)? { return diverging_for2(ck, bc, e, f, h, None) }
+    let h8_105 = stmts.hspan(ck, h)
+    if vecops.vector_not_iterable(ck, h, "iterate over", h8_105)? {
+        return failed_for(ck, bc, e, f)  // T1004 (spec 3.6)
+    }
+    var kind = ForKind.Array
+    var elem = err_type(ck)
+    var mode = ForMode.Value
+    let hsp = stmts.hspan(ck, h)
+    match for_shape(&mut ck.ts, ty) {
+        ForShape.Array(el) => {
+            kind = ForKind.Array
+            elem = el
+            // By value: a non-copyable array is moved into the loop.
+            h = rc.use_value(ck, bc, h)?
+        },
+        ForShape.RefArray(el, mut_, pointee) => {
+            elem = el
+            if mut_ {
+                kind = ForKind.Mut
+                mode = ForMode.Mut
+                if is_place(&ck.hir, &ck.ts, h) {
+                    // A `&mut` place is reborrowed for the loop (D-006), so
+                    // it stays usable afterwards; that needs unique access
+                    // to the place holding it (D-014).
+                    if methods.unique_reason(ck, h)? is Some(reason) {
+                        let mk = vectors.buf_mark(ck)
+                        state.say(ck, "cannot iterate mutably through `")?
+                        paths.path_str(ck, h)?
+                        state.say(ck, "`")?
+                        let msg = vectors.buf_take_from(ck, mk)
+                        let d = mk_deref(ck, pointee, hsp, h)?
+                        let help = methods.mutability_help(ck, bc, d)?
+                        error(ck, "T0602", msg, hsp, reason, help)?
+                    }
+                    let d2 = mk_deref(ck, pointee, hsp, h)?
+                    h = mk_addr_of(ck, ty, hsp, d2, true)?
+                }
+            } else {
+                kind = ForKind.View
+                if not trycoalesce.is_copyable(&mut ck.ts, elem) { mode = ForMode.Ref }
+            }
+        },
+        ForShape.Slice(el, mut_) => {
+            kind = ForKind.View
+            elem = el
+            if not trycoalesce.is_copyable(&mut ck.ts, elem) { mode = ForMode.Ref }
+            if mut_ {
+                // A `[]mut T` is read through a shared reborrow, so it stays
+                // usable (phase 5b).
+                let st = slice_type(&mut ck.ts, el, false)?
+                h = rc.coerce(ck, bc, h, Some(st))?
+            }
+        },
+        ForShape.Tokens => {
+            // The token trees, one `TokenTree` per iteration (phase 4e,
+            // D-173); each iteration counts against the eval quota.
+            kind = ForKind.Tokens
+            elem = token_tree_t(ck)?
+            h = rc.use_value(ck, bc, h)?
+        },
+        ForShape.Other => {
+            if precheck_opaque(ck, bc, ty) { return opaque_for(ck, bc, e, f, h, ty) }
+            if check_for_protocol(ck, bc, e, f, kw, h, ty, is_enumerate)? is Some(p) {
+                set_for_via(ck, p, if via.len > 0 { via } else { "next" })?
+                return Ok(p)
+            }
+            let ct = closed_or_self(&mut ck.ts, ty)
+            let mk0 = vectors.buf_mark(ck)
+            state.say(ck, "iterating over a value of type `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`")?
+            let what0 = vectors.buf_take_from(ck, mk0)
+            if calls.constrained_misuse_text(ck, ct, what0, hsp)? {
+                return failed_for(ck, bc, e, f)  // phase 4g (D-199)
+            }
+            if iter_without_iter_mut(ck, ty) {
+                return iter_mut_missing(ck, bc, e, f, ty, src, hsp)
+            }
+            let mk = vectors.buf_mark(ck)
+            state.say(ck, "cannot iterate ")?
+            state.say(ck, (if is_enumerate { "`enumerate()` on" } else { "over" }))?
+            state.say(ck, " a value of type `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "`")?
+            let msg = vectors.buf_take_from(ck, mk)
+            let label = txt(ck, "not an array, slice or range")?
+            let mk3 = vectors.buf_mark(ck)
+            state.say(
+                ck,
+                "a `for` loop iterates over an integer range `a..b`, an array `[N]T` (by value), ",
+            )?
+            state.say(
+                ck,
+                "a slice `[]T`, a `List` named by a path (`for x in xs`), `&xs` / `&mut xs` of an array, a value with an `iter()` method (`iter_mut()` for `&mut v`), an iterator (a type with `next(self: ",
+            )?
+            state.say(
+                ck,
+                "&mut Self) ?X`, or `&mut it`), or a drain (`next(self: Self)` returning an enum ",
+            )?
+            state.say(ck, "`Item(X, Self)` / `Done(D)`) (decisions D-079, D-080, D-244)")?
+            let help = vectors.buf_take_from(ck, mk3)
+            error(ck, "T0001", msg, hsp, label, help)?
+            return failed_for(ck, bc, e, f)
+        },
+    }
+    if f.try_kw is Some(tk) { try_not_fallible(ck, tk, "an array, slice or list")? }
+    let node = finish_for(
+        ck,
+        bc,
+        e,
+        f,
+        kw,
+        kind,
+        Some(h),
+        None,
+        None,
+        elem,
+        mode,
+        is_enumerate,
+        None,
+    )?
+    set_for_via(ck, node, via)?
+    Ok(node)
+}
+
+/// The operand of `&x` (a shared borrow), or None.
+pub fn shared_ref_operand(ck: &mut Checker, n: ast.NodeId) ?ast.NodeId {
+    match ref_operand(ck, n) {
+        Some((x, false)) => Some(x),
+        _ => None,
+    }
+}
+
+/// The operand of `&x` or `&mut x`, and whether the borrow is `&mut`.
+pub fn ref_operand(ck: &mut Checker, n: ast.NodeId) ?(ast.NodeId, bool) {
+    let Some(Kind.Unary(u)) = untaken.node_kind(ck, n) else { return None }
+    let mut_ = match u.op {
+        Op.Ref => false,
+        Op.RefMut => true,
+        _ => return None,
+    }
+    Some((helpers.unparen(&ck.ast, u.operand), mut_))
+}
+
+/// The method a `for` loop calls to iterate `src` of (pointee) type `t`:
+/// `iter` (or `iter_mut` for `&mut v`) when `t` is a struct or enum with no
+/// `next` of its own and that method takes only `self`, as Rust's
+/// `IntoIterator` and Swift's `Sequence` (decisions for-into-iter).
+/// Some(true) means `iter_mut`.
+pub fn into_iter_method(ck: &mut Checker, t: TypeId, src: ast.NodeId) Abort!?bool {
+    if not (stmts.is_struct(&mut ck.ts, t) or (is_enum(ck, t) and not is_builtin_enum(ck, t))) {
+        return Ok(None)
+    }
+    if assoc_fn(ck, t, "next").is_some() { return Ok(None) }
+    let mut_ = match ref_operand(ck, src) {
+        Some((_, m)) => m,
+        None => false,
+    }
+    let asym = assoc_fn(ck, t, iter_method_name(mut_)) ?? return Ok(None)
+    if not signatures.ensure_declared(ck, asym, None)? or not fn_has_hfn(&mut ck.res, asym) {
+        return Ok(None)
+    }
+    if fn_param_count(ck, asym) != 1 { return Ok(None) }
+    Ok(Some(mut_))
+}
+
+/// `&mut V` where `V` has an `iter()` but no `iter_mut()` (nor `next`).
+pub fn iter_without_iter_mut(ck: &mut Checker, ty: TypeId) bool {
+    let v = mut_ref_pointee(&mut ck.ts, ty) ?? return false
+    assoc_fn(ck, v, "iter").is_some() and
+        assoc_fn(ck, v, "iter_mut").is_none() and
+        assoc_fn(ck, v, "next").is_none()
+}
+
+/// T0001 for `for x in &mut v` when `v`'s type iterates only by `iter()`.
+pub fn iter_mut_missing(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    ty: TypeId,
+    src: ast.NodeId,
+    sp: Span,
+) Abort!HId {
+    let v = mut_ref_pointee(&mut ck.ts, ty) ?? ty
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "cannot iterate mutably over `")?
+    state.say_ty(ck, v)?
+    state.say(ck, "`: `")?
+    state.say_ty(ck, v)?
+    state.say(ck, "` has `iter()` but no `iter_mut()`")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "`&mut` asks for `iter_mut()`")?
+    let mk2 = vectors.buf_mark(ck)
+    state.say(ck, "drop the `&mut` to read the elements through `iter()`")?
+    if ref_operand(ck, src) is Some((x, _)) {
+        state.say(ck, ": `for x in ")?
+        let xsp = expr.node_span(ck, x)
+        paths.say_src(ck, xsp)?
+        state.say(ck, "`")?
+    }
+    state.say(ck, ", or give the type an `iter_mut(self: &mut Self)` (decisions for-into-iter)")?
+    let help = vectors.buf_take_from(ck, mk2)
+    error(ck, "T0001", msg, sp, label, help)?
+    failed_for(ck, bc, e, f)
+}
+
+/// `iter_mut` for a `for` over `&mut v`, else `iter`.
+pub fn iter_method_name(mut_: bool) []u8 { if mut_ { "iter_mut" } else { "iter" } }
+
+/// The `for` protocol of an iterable of type `ty` (phase 5d, D-244):
+/// (kind, X, ret, base); None without a `next`.
+pub fn for_protocol_kind(ck: &mut Checker, ty: TypeId) Abort!?Proto {
+    var base = ty
+    var via_ref = false
+    if mut_ref_pointee(&mut ck.ts, ty) is Some(p) {
+        base = p
+        via_ref = true
+    }
+    if not (stmts.is_struct(&mut ck.ts, base) or
+        (is_enum(ck, base) and not is_builtin_enum(ck, base))) {
+        return Ok(None)
+    }
+    let asym = assoc_fn(ck, base, "next") ?? return Ok(None)
+    let err = err_type(ck)
+    if not signatures.ensure_declared(ck, asym, None)? or not fn_has_hfn(&mut ck.res, asym) {
+        return Ok(Some(proto(ProtoKind.Bad, err, err, base)))
+    }
+    let ret = fn_ret(ck, asym)
+    let nparams = fn_param_count(ck, asym)
+    if fn_self_is_mut(&mut ck.res, asym) and
+        nparams == 1 and
+        types.is_option(&ck.ts, ret) and
+        is_enum(ck, ret) {
+        if variant_payload_at(&mut ck.ts, ret, 0) is Some(payload) {
+            return Ok(Some(proto(ProtoKind.Iter, payload, ret, base)))
+        }
+    }
+    if fn_self_is_mut(&mut ck.res, asym) and nparams == 1 and types.is_result(&ck.ts, ret) {
+        // `fn next(self: &mut Self) E!?X`: iterated by `for try` (D-3348 follow-up);
+        // `ret` becomes the `?X` that `try` leaves.
+        if fallible_next_option(ck, ret) is Some(opt) and
+            variant_payload_at(&mut ck.ts, opt, 0) is Some(payload) {
+            return Ok(Some(proto(ProtoKind.TryIter, payload, opt, base)))
+        }
+    }
+    if fn_self_is_value(&mut ck.res, asym) and
+        not via_ref and
+        nparams == 1 and
+        is_enum(ck, ret) and
+        not is_builtin_enum(ck, ret) and
+        types.variant_count(&ck.ts, ret) == 2 {
+        if (ck.ts.variant_index(ret, "Item"), ck.ts.variant_index(ret, "Done")) is (
+            Some(ii),
+            Some(di),
+        ) {
+            let item = variant_payload_at(&mut ck.ts, ret, ii)
+            let done = variant_payload_at(&mut ck.ts, ret, di)
+            if (item, done) is (Some(it), Some(_)) and
+                (tuple_len(ck, it) ?? 0) == 2 and
+                tuple_elem(&mut ck.ts, it, 1) == base {
+                return Ok(Some(proto(ProtoKind.Drain, tuple_elem(&mut ck.ts, it, 0), ret, base)))
+            }
+        }
+    }
+    Ok(Some(proto(ProtoKind.Bad, err, ret, base)))
+}
+
+/// The `?X` of a `next` that returns `E!?X`, or None.
+pub fn fallible_next_option(ck: &mut Checker, ret: TypeId) ?TypeId {
+    let oi = ck.ts.variant_index(ret, "Ok")?
+    let opt = variant_payload_at(&mut ck.ts, ret, oi)?
+    if types.is_option(&ck.ts, opt) and is_enum(ck, opt) { Some(opt) } else { None }
+}
+
+/// T0001 for `for try` over something whose iteration cannot fail; the loop is
+/// still checked as a plain `for`.
+pub fn try_not_fallible(ck: &mut Checker, try_kw: Span, what: []u8) Abort!void {
+    let mk = vectors.buf_mark(ck)
+    state.say(ck, "`for try` over ")?
+    state.say(ck, what)?
+    state.say(ck, ", which cannot fail")?
+    let msg = vectors.buf_take_from(ck, mk)
+    let label = txt(ck, "nothing to propagate")?
+    let help = txt(
+        ck,
+        "remove `try`; `for try x in it` is for an iterator whose `next` returns `E!?X`",
+    )?
+    error(ck, "T0001", msg, try_kw, label, help)
+}
+
+/// The method a `for` over the linear iterator `base` by value calls at every
+/// exit: `close(self: Self) void`, else `deinit(self: Self) void`; None when
+/// it has neither (decisions for-linear-consume).
+pub const Closer = enum {
+    Close,
+    Deinit,
+
+    fn method(self: Self) []u8 {
+        match self {
+            .Close => "close",
+            .Deinit => "deinit",
+        }
+    }
+}
+
+pub fn closer_method(ck: &mut Checker, base: TypeId) Abort!?Closer {
+    if is_closer(ck, base, "close")? { return Ok(Some(.Close)) }
+    if is_closer(ck, base, "deinit")? { return Ok(Some(.Deinit)) }
+    Ok(None)
+}
+
+pub fn is_closer(ck: &mut Checker, base: TypeId, name: []u8) Abort!bool {
+    let sym = assoc_fn(ck, base, name) ?? return Ok(false)
+    if not signatures.ensure_declared(ck, sym, None)? or not fn_has_hfn(&mut ck.res, sym) {
+        return Ok(false)
+    }
+    Ok(
+        fn_self_is_value(&mut ck.res, sym) and
+            fn_param_count(ck, sym) == 1 and
+            fn_ret(ck, sym) == void_t(),
+    )
+}
+
+pub fn proto_help(ck: &mut Checker) Abort!Text {
+    let mk = vectors.buf_mark(ck)
+    state.say(
+        ck,
+        "an iterator declares `fn next(self: &mut Self) ?X` (iterate it by value or as `&mut it`); a ",
+    )?
+    state.say(
+        ck,
+        "drain declares `fn next(self: Self) Step` with `Step = enum { Item(X, Self), Done(D) }` ",
+    )?
+    state.say(ck, "(decisions D-244)")?
+    Ok(vectors.buf_take_from(ck, mk))
+}
+
+/// `for x in it` over an iterator or a drain (phase 5d, decisions D-244);
+/// None when `ty` has no `next` (the caller reports T0001).
+pub fn check_for_protocol(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    kw: Span,
+    h0: HId,
+    ty: TypeId,
+    is_enumerate: bool,
+) Abort!?HId {
+    var h = h0
+    let pr = for_protocol_kind(ck, ty)? ?? return Ok(None)
+    let hsp = stmts.hspan(ck, h)
+    let kind = pr.kind
+    let elem = pr.elem
+    let ret = pr.ret
+    let base = pr.base
+    if kind is ProtoKind.Bad {
+        let mk = vectors.buf_mark(ck)
+        state.say(ck, "cannot iterate over a value of type `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "`: its `next` fits no `for` protocol")?
+        let msg = vectors.buf_take_from(ck, mk)
+        let label = txt(ck, "`next` has the wrong signature")?
+        let help = proto_help(ck)?
+        error(ck, "T0001", msg, hsp, label, help)?
+        return Ok(Some(failed_for(ck, bc, e, f)?))
+    }
+    let is_fallible = kind is ProtoKind.TryIter
+    if is_fallible and f.try_kw.is_none() {
+        let mk = vectors.buf_mark(ck)
+        state.say(ck, "cannot iterate over `")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "` without `try`: its `next` returns `")?
+        if assoc_fn(ck, base, "next") is Some(nx) { state.say_ty(ck, fn_ret(ck, nx))? }
+        state.say(ck, "`")?
+        let msg = vectors.buf_take_from(ck, mk)
+        let label = txt(ck, "`next` can fail")?
+        let help = txt(
+            ck,
+            "write `for try x in it` to propagate the error like `?`, or handle it in a `while it.next()? is Some(x)` loop",
+        )?
+        error(ck, "T0001", msg, hsp, label, help)?
+        return Ok(Some(failed_for(ck, bc, e, f)?))
+    }
+    if not is_fallible and f.try_kw is Some(tk) {
+        let what = if kind is ProtoKind.Drain {
+            "a drain"
+        } else {
+            "an iterator whose `next` returns an option"
+        }
+        try_not_fallible(ck, tk, what)?
+    }
+    if is_enumerate {
+        let mk = vectors.buf_mark(ck)
+        state.say(ck, "`enumerate()` on an iterator (`")?
+        state.say_ty(ck, ty)?
+        state.say(ck, "`) is not supported in v1")?
+        let msg = vectors.buf_take_from(ck, mk)
+        let label = txt(ck, "an iterator, not an array or slice")?
+        let mk3 = vectors.buf_mark(ck)
+        state.say(
+            ck,
+            "count the elements yourself: `var i: usize = 0` before the loop, `i += 1` in it ",
+        )?
+        state.say(ck, "(decisions D-244)")?
+        let help = vectors.buf_take_from(ck, mk3)
+        error(ck, "T0001", msg, hsp, label, help)?
+        return Ok(Some(failed_for(ck, bc, e, f)?))
+    }
+    let is_iter = match kind {
+        ProtoKind.Iter | ProtoKind.TryIter => true,
+        _ => false,
+    }
+    let is_ref = ref_pointee(ck, ty).is_some()
+    // A linear iterator by value is consumed by the loop, which calls its
+    // `close` (or `deinit`) at every exit (decisions for-linear-consume).
+    var closer: ?Closer = None
+    if is_iter and not is_ref and vectors.is_linear(ck, ty) {
+        closer = closer_method(ck, base)?
+        if closer.is_none() {
+            let mk = vectors.buf_mark(ck)
+            state.say(ck, "cannot iterate over the linear iterator `")?
+            state.say_ty(ck, ty)?
+            state.say(ck, "` by value: ")?
+            if assoc_fn(ck, base, "close").is_some() or assoc_fn(ck, base, "deinit").is_some() {
+                state.say(
+                    ck,
+                    "its `close` / `deinit` does not take just `self: Self` and return `void`",
+                )?
+            } else {
+                state.say(ck, "it has no `close(self: Self) void` or `deinit(self: Self) void`")?
+            }
+            let msg = vectors.buf_take_from(ck, mk)
+            let label = txt(ck, "a linear iterator would be dropped by the loop")?
+            let help = txt(
+                ck,
+                "iterate `&mut it` and consume it after the loop, or give the type a `close(self: Self) void` so `for x in it` closes it at every exit (decisions for-linear-consume)",
+            )?
+            error(ck, "T0001", msg, hsp, label, help)?
+            return Ok(Some(failed_for(ck, bc, e, f)?))
+        }
+    }
+    if is_ref and is_place(&ck.hir, &ck.ts, h) {
+        // A `&mut it` place is reborrowed for the loop, so it stays usable
+        // afterwards (as for `&mut [N]T`, D-080).
+        let pointee = ref_pointee(ck, ty)?
+        if methods.unique_reason(ck, h)? is Some(reason) {
+            let mk = vectors.buf_mark(ck)
+            state.say(ck, "cannot iterate mutably through `")?
+            paths.path_str(ck, h)?
+            state.say(ck, "`")?
+            let msg = vectors.buf_take_from(ck, mk)
+            let d = mk_deref(ck, pointee, hsp, h)?
+            let help = methods.mutability_help(ck, bc, d)?
+            error(ck, "T0602", msg, hsp, reason, help)?
+        }
+        let d2 = mk_deref(ck, pointee, hsp, h)?
+        h = mk_addr_of(ck, ty, hsp, d2, true)?
+    } else {
+        h = rc.use_value(ck, bc, h)?
+    }
+    var loop_ty = void_t()
+    var done_ty = void_t()
+    let is_drain = not is_iter
+    if is_drain {
+        let di = ck.ts.variant_index(ret, "Done")?
+        let dp = variant_payload_at(&mut ck.ts, ret, di)?
+        done_ty = dp
+        loop_ty = dp
+    }
+    let e_span = expr.node_span(ck, e)
+    let body_span = expr.node_span(ck, f.body)
+    let body_end = untaken.block_end_span(&mut ck.ast, f.body)
+    let p_span = expr.node_span(ck, f.pattern)
+    let h8_106 = void_t()
+    let empty = trycoalesce.mk_block(&mut ck.hir, h8_106, body_span, None, None, body_end)?
+    let wild = mk_pat_wild_err(&mut ck.hir, p_span)?
+    let fk = if is_iter { ForKind.Iter } else { ForKind.Drain }
+    let node = mk_for(
+        ck,
+        loop_ty,
+        e_span,
+        fk,
+        Some(h),
+        None,
+        None,
+        elem,
+        wild,
+        ForMode.Value,
+        empty,
+        kw,
+        None,
+    )?
+    let saved_scope = bc.scopes.current
+    push_scope(ck, bc)?
+    let hidden = trycoalesce.new_local(ck, bc, FOR_HIDDEN, ty, true, hsp)?
+    define_hidden(ck, bc, hidden)?
+    var call = mk_ast_hidden_next_call(&mut ck.ast, hsp)?
+    if is_fallible and f.try_kw is Some(tk) {
+        // `for try`: each step is `try it.next()`, so an `Err` returns from the
+        // function as `?` does (defers, errdefers and `@from` lifts included).
+        call = ck.ast.add(tk, ast.Kind.Unary(ast.Unary { op: Op.TryOp, operand: call }))?
+    }
+    let scrut = matching.check_expr(ck, bc, call, None)?
+    let h8_107 = trycoalesce.hty_of(ck, scrut)
+    if core.is_err(h8_107) {
+        bc.scopes.current = saved_scope
+        return Ok(Some(failed_for(ck, bc, e, f)?))
+    }
+    push_scope(ck, bc)?
+    let p = f.pattern
+    var pat = mk_pat_wild_err(&mut ck.hir, p_span)?
+    if has_or_pattern(&mut ck.ast, p) {
+        let msg = txt(ck, "`|` patterns in `for` are not supported yet")?
+        let label = txt(ck, "not supported yet")?
+        let help = txt(ck, "match on the element in the loop body (decisions D-068)")?
+        error(ck, "I0002", msg, p_span, label, help)?
+        pattern.bind_error_names(ck, bc, p)?
+    } else {
+        let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+        pat = pattern.check_pat(ck, bc, p, elem, ForMode.Value)?
+        let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+        stmts.check_irrefutable(ck, p, pat, elem, "`for`")?
+    }
+    set_for_pattern(&mut ck.hir, node, pat, None)
+    let h8_108 = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
+    bc.exits.loops.push(h8_108)?
+    let h8_109 = Some(void_t())
+    let body = closures.check_block(ck, bc, f.body.i, h8_109, None, None)?
+    _ = pop_loop(&mut bc.exits)
+    let sp = e_span
+    var arms = List(trycoalesce.Arm).init(ck.ds.alloc())
+    let r = protocol_arms(
+        ck,
+        bc,
+        &mut arms,
+        is_iter,
+        ret,
+        base,
+        ty,
+        done_ty,
+        p_span,
+        pat,
+        body,
+        node,
+        sp,
+        hsp,
+        hidden,
+        body_span,
+        body_end,
+        scrut,
+        kw,
+    )
+    arms.deinit()
+    r?
+    set_for_hidden(&mut ck.hir, node, hidden)
+    if closer is Some(name) {
+        // `defer hidden.close()` in the hidden scope: lowering runs it at
+        // every exit of the loop, as it runs a written `defer`.
+        let call = mk_ast_hidden_call(&mut ck.ast, FOR_HIDDEN, name.method(), hsp)?
+        let close_call = matching.check_expr(ck, bc, call, None)?
+        let vt = void_t()
+        let close_block = trycoalesce.mk_block(&mut ck.hir, vt, hsp, None, Some(close_call), hsp)?
+        let st = stmts.mk_defer(&mut ck.hir, hsp, close_block)?
+        set_for_close(&mut ck.hir, node, st)
+    }
+    bc.scopes.current = saved_scope
+    Ok(Some(node))
+}
+
+pub fn protocol_arms(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    arms: &mut List(trycoalesce.Arm),
+    is_iter: bool,
+    ret: TypeId,
+    base: TypeId,
+    ty: TypeId,
+    done_ty: TypeId,
+    p_span: Span,
+    pat: HPatId,
+    body: HId,
+    node: HId,
+    sp: Span,
+    hsp: Span,
+    hidden: LocalId,
+    body_span: Span,
+    body_end: Span,
+    scrut: HId,
+    kw: Span,
+) Abort!void {
+    if is_iter {
+        let some = ck.ts.variant_index(ret, "Some")?
+        let none = ck.ts.variant_index(ret, "None")?
+        let p1 = trycoalesce.mk_pat_variant(ck, p_span, ret, some, Some(pat))?
+        push_arm(arms, mk_arm(p1, body, sp))?
+        let p2 = trycoalesce.mk_pat_variant(ck, sp, ret, none, None)?
+        let brk = mk_break(&mut ck.hir, sp, None, node)?
+        push_arm(arms, mk_arm(p2, brk, sp))?
+    } else {
+        let ii = ck.ts.variant_index(ret, "Item")?
+        let di2 = ck.ts.variant_index(ret, "Done")?
+        let item_ty = variant_payload_at(&mut ck.ts, ret, ii)?
+        let rest = trycoalesce.new_local(ck, bc, "rest of the drain", base, false, hsp)?
+        let rb = trycoalesce.mk_pat_bind(ck, hsp, base, rest)?
+        let sub = mk_pat_tuple2(&mut ck.hir, p_span, item_ty, pat, rb)?
+        let lhs = trycoalesce.mk_local_ref(ck, ty, hsp, hidden)?
+        let rhs = trycoalesce.mk_local_ref(ck, base, hsp, rest)?
+        let renew = vectors.mk_assign(&mut ck.hir, hsp, lhs, rhs, false)?
+        let bst = stmts.mk_expr_stmt(ck, body_span, body)?
+        let h8_110 = void_t()
+        let round_body = mk_block2(&mut ck.hir, h8_110, body_span, renew, bst, body_end)?
+        let p1 = trycoalesce.mk_pat_variant(ck, p_span, ret, ii, Some(sub))?
+        push_arm(arms, mk_arm(p1, round_body, sp))?
+        let done = trycoalesce.new_local(ck, bc, "drain result", done_ty, false, hsp)?
+        let db = trycoalesce.mk_pat_bind(ck, sp, done_ty, done)?
+        let p2 = trycoalesce.mk_pat_variant(ck, sp, ret, di2, Some(db))?
+        let dr = trycoalesce.mk_local_ref(ck, done_ty, sp, done)?
+        let brk = mk_break(&mut ck.hir, sp, Some(dr), node)?
+        push_arm(arms, mk_arm(p2, brk, sp))?
+    }
+    let h8_111 = void_t()
+    let m = trycoalesce.mk_match(ck, h8_111, sp, scrut, &arms, kw)?
+    set_for_step(&mut ck.hir, node, m)
+    Ok()
+}
+
+/// `for (i, x) in &xs.enumerate()`: postfix binds tighter than `&`, so this
+/// borrows the result of `xs.enumerate()` (D-080).
+pub fn ref_enumerate_error(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    op: Op,
+    callee: ast.Field,
+    call: ast.Call,
+) Abort!HId {
+    let base = matching.check_expr(ck, bc, callee.base, None)?
+    trycoalesce.infer_args(ck, bc, Some(call.args))?
+    let bty = trycoalesce.hty_of(ck, base)
+    if not core.is_err(bty) {
+        let is_mut = match op {
+            Op.RefMut => true,
+            _ => false,
+        }
+        let amp: []u8 = if is_mut { "&mut " } else { "&" }
+        let ops: []u8 = if is_mut { "&mut" } else { "&" }
+        let mk0 = vectors.buf_mark(ck)
+        if hk(ck, base, HKind.LocalRef) {
+            stmts.local_name(ck, base)?
+        } else {
+            state.say(ck, "xs")?
+        }
+        let xs = vectors.buf_take_from(ck, mk0)
+        let mk = vectors.buf_mark(ck)
+        state.say(ck, "no method named `enumerate` on type `")?
+        state.say_ty_plain(ck, bty)?
+        state.say(ck, "`")?
+        let msg = vectors.buf_take_from(ck, mk)
+        let label = txt(ck, "method not found")?
+        let mk3 = vectors.buf_mark(ck)
+        state.say(ck, "`")?
+        state.say(ck, amp)?
+        trycoalesce.push_text(ck, xs)?
+        state.say(ck, ".enumerate()` means `")?
+        state.say(ck, amp)?
+        state.say(ck, "(")?
+        trycoalesce.push_text(ck, xs)?
+        state.say(ck, ".enumerate())`, since method calls bind tighter than `")?
+        state.say(ck, ops)?
+        state.say(ck, "`; write `(")?
+        state.say(ck, amp)?
+        trycoalesce.push_text(ck, xs)?
+        state.say(ck, ").enumerate()` to enumerate through a reference, or `")?
+        trycoalesce.push_text(ck, xs)?
+        state.say(ck, ".enumerate()` (decisions D-080)")?
+        let help = vectors.buf_take_from(ck, mk3)
+        error(ck, "N0004", msg, callee.name_span, label, help)?
+    }
+    failed_for(ck, bc, e, f)
+}
+
+/// The iterable is erroneous: still check the body (with error-typed
+/// bindings, so nothing cascades).
+/// A `for` over a type parameter's opaque value `h` of type `ty` in a generic's pre-check (decision precheck-opaque-patterns):
+/// `{ ?(h); while ? { let NAMES = ?; BODY } }`.  The value is consumed (borrowed when `ty` is a reference) and
+/// the pattern's names are opaque parts (`ct_for.opaque_part`), so the body's linearity is checked too.
+pub fn opaque_for(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    h: HId,
+    ty: TypeId,
+) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    let hsp = stmts.hspan(ck, h)
+    let by_ref = ck.ts.kind(ty) is Ty.Ref(_)
+    let taken = if by_ref {
+        opaque_of(ck, hsp, h)?
+    } else {
+        opaque_conversion(ck, hsp, h)?
+    }
+    let st = ck.hir.add_stmt(hsp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: taken }))?
+    let part = opaque_part(ck, ty)?
+    let saved_scope = bc.scopes.current
+    push_scope(ck, bc)?
+    let first_local = bc.scopes.fn_locals.len()
+    pattern.bind_names_as(ck, bc, f.pattern, part)?
+    let cond = trycoalesce.mk_opaque(ck, types.BOOL, e_span, None)?
+    let node = mk_while(&mut ck.hir, e_span, cond, core.kw_span(e_span, 3))?
+    let lc = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
+    bc.exits.loops.push(lc)?
+    let body = closures.check_block(ck, bc, f.body.i, Some(void_t()), None, None)?
+    _ = pop_loop(&mut bc.exits)
+    let body = matching.bind_opaque_locals(ck, bc, first_local, body, part)?
+    bc.scopes.current = saved_scope
+    set_loop_body(&mut ck.hir, node, body)
+    trycoalesce.mk_block(&mut ck.hir, types.VOID, e_span, Some(st), Some(node), e_span)
+}
+
+pub fn failed_for(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, f: ast.For) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    let saved_scope = bc.scopes.current
+    push_scope(ck, bc)?
+    pattern.bind_error_names(ck, bc, f.pattern)?
+    let fl = mk_bool_lit(ck, e_span, false)?
+    let node = mk_while(&mut ck.hir, e_span, fl, core.kw_span(e_span, 3))?
+    let h8_112 = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
+    bc.exits.loops.push(h8_112)?
+    let h8_113 = Some(void_t())
+    _ = closures.check_block(ck, bc, f.body.i, h8_113, None, None)?
+    _ = pop_loop(&mut bc.exits)
+    bc.scopes.current = saved_scope
+    expr.err_expr(&mut ck.hir, e_span)
+}
+
+/// The iterable (or a bound) always diverges: the `for` evaluates its head
+/// and diverges (D-063); the body is still checked, never lowered.
+pub fn diverging_for(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    exprs: []HId,
+) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    var sts = List(HStmtId).init(ck.ds.alloc())
+    let r = diverging_for_in(ck, bc, e_span, f, exprs, &mut sts)
+    sts.deinit()
+    r
+}
+
+pub fn diverging_for_in(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e_span: Span,
+    f: ast.For,
+    exprs: []HId,
+    sts: &mut List(HStmtId),
+) Abort!HId {
+    for i in 0..exprs.len {
+        var x = exprs[i]
+        let h8_114 = trycoalesce.hty_of(ck, x)
+        let h8_115 = trycoalesce.hty_of(ck, x)
+        if not core.is_err(h8_114) and not core.is_never(h8_115) {
+            x = rc.materialize(ck, bc, x, None)?
+        }
+        let h8_116 = stmts.hspan(ck, x)
+        let st = stmts.mk_expr_stmt(ck, h8_116, x)?
+        push_stmt(sts, st)?
+        if stmts.always_diverges(ck, bc, x)? { break }
+    }
+    let saved_scope = bc.scopes.current
+    push_scope(ck, bc)?
+    // No element exists: the bindings have the pattern's shape of `never`s,
+    // like `let (a, b) = return 1` (D-063).
+    let p = f.pattern
+    if has_or_pattern(&mut ck.ast, p) {
+        pattern.bind_error_names(ck, bc, p)?
+    } else {
+        let pty = stmts.never_pattern_type(ck, bc, p)?
+        let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+        _ = pattern.check_pat(ck, bc, p, pty, ForMode.Value)?
+        let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+    }
+    let fl = mk_bool_lit(ck, e_span, false)?
+    let node = mk_while(&mut ck.hir, e_span, fl, core.kw_span(e_span, 3))?
+    let h8_117 = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
+    bc.exits.loops.push(h8_117)?
+    let h8_118 = Some(void_t())
+    _ = closures.check_block(ck, bc, f.body.i, h8_118, None, None)?
+    _ = pop_loop(&mut bc.exits)
+    bc.scopes.current = saved_scope
+    let h8_119 = never_t()
+    mk_block_n(&mut ck.hir, h8_119, e_span, &sts, None, e_span)
+}
+
+/// Bind the loop pattern (per iteration, like a `let`) and check the body
+/// in a new scope with the loop as `break`/`continue` target.
+pub fn finish_for(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    f: ast.For,
+    kw: Span,
+    kind: ForKind,
+    iterable: ?HId,
+    lo: ?HId,
+    hi: ?HId,
+    elem: TypeId,
+    mode: ForMode,
+    is_enumerate: bool,
+    var_ty: ?TypeId,
+) Abort!HId {
+    let e_span = expr.node_span(ck, e)
+    let wild0 = mk_pat_wild_err(&mut ck.hir, e_span)?
+    let h8_120 = void_t()
+    let empty = trycoalesce.mk_block(&mut ck.hir, h8_120, e_span, None, None, e_span)?
+    let h8_3 = void_t()
+    let node = mk_for(
+        ck,
+        h8_3,
+        e_span,
+        kind,
+        iterable,
+        lo,
+        hi,
+        elem,
+        wild0,
+        mode,
+        empty,
+        kw,
+        var_ty,
+    )?
+    let pat_ty = var_ty ?? elem
+    let saved_scope = bc.scopes.current
+    push_scope(ck, bc)?
+    let p = f.pattern
+    let p_span = expr.node_span(ck, p)
+    var pat = mk_pat_wild_err(&mut ck.hir, p_span)?
+    var index_pat: ?HPatId = None
+    if has_or_pattern(&mut ck.ast, p) {
+        let msg = txt(ck, "`|` patterns in `for` are not supported yet")?
+        let label = txt(ck, "not supported yet")?
+        let help = txt(ck, "match on the element in the loop body (decisions D-068)")?
+        error(ck, "I0002", msg, p_span, label, help)?
+        pattern.bind_error_names(ck, bc, p)?
+    } else if is_enumerate {
+        let pair = match untaken.node_kind(ck, p) {
+            Some(Kind.TuplePat(tp)) => if tp.elems.len == 2 { Some(tp) } else { None },
+            _ => None,
+        }
+        match pair {
+            Some(tp) => {
+                let p0 = untaken.range_at(&mut ck.ast, tp.elems, 0)
+                let p1 = untaken.range_at(&mut ck.ast, tp.elems, 1)
+                let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+                let h8_121 = usize_t()
+                let ip = pattern.check_pat(ck, bc, p0, h8_121, ForMode.Value)?
+                pat = pattern.check_pat(ck, bc, p1, elem, mode)?
+                let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+                let ut = usize_t()
+                stmts.check_irrefutable(ck, p0, ip, ut, "`for`")?
+                stmts.check_irrefutable(ck, p1, pat, elem, "`for`")?
+                index_pat = Some(ip)
+            },
+            None => {
+                let msg = txt(
+                    ck,
+                    "the pattern of a `for` loop over `enumerate()` must be a pair `(i, x)`",
+                )?
+                let label = txt(ck, "expected `(index, element)`")?
+                let help = txt(
+                    ck,
+                    "write `for (i, x) in xs.enumerate()`; `i` is the `usize` index (decisions D-080)",
+                )?
+                error(ck, "T0201", msg, p_span, label, help)?
+                pattern.bind_error_names(ck, bc, p)?
+            },
+        }
+    } else {
+        let saved = pattern.begin_pattern(ck, &mut bc.pats, None)?
+        pat = pattern.check_pat(ck, bc, p, pat_ty, mode)?
+        let _ = pattern.end_pattern(ck, &mut bc.pats, saved)?
+        stmts.check_irrefutable(ck, p, pat, pat_ty, "`for`")?
+    }
+    set_for_pattern(&mut ck.hir, node, pat, index_pat)
+    let h8_122 = loop_ctx(node, false, None, block_defers_len(&mut bc.exits))
+    bc.exits.loops.push(h8_122)?
+    let h8_123 = Some(void_t())
+    let body = closures.check_block(ck, bc, f.body.i, h8_123, None, None)?
+    _ = pop_loop(&mut bc.exits)
+    bc.scopes.current = saved_scope
+    set_loop_body(&mut ck.hir, node, body)
+    Ok(node)
+}

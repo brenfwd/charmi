@@ -1,0 +1,229 @@
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import sema.closures_sets.fitted_fn
+import sema.closures_sets.set_fit
+import sema.coerce.ExprId
+import sema.coerce.help_text
+import sema.coerce.hspan
+import sema.coerce.mk_coerce
+import sema.coerce.mk_fn_ref
+import sema.coerce_support.field_span
+import sema.coerce_support.is_empty_struct_lit
+import sema.coerce_support.mk_block_then
+import sema.coerce_support.say_hkey_name
+import sema.hir
+import sema.hir.HExprKind
+// coerce_fn: split from coerce.charmi.
+import sema.state.Checker
+import sema.state.error_at
+import sema.state.say
+import sema.state.say_ty
+import sema.state.take
+import sema.types
+import sema.types.Ty
+import sema.variants
+import std.collections.List
+import support.ids.TypeId
+
+/// A function named directly (`HFnRef`): its body is visible, so the borrow
+/// stage can check it against a `fn` type's `@noescape` promises (D-1721).
+pub fn named_fn(ck: &mut Checker, h: ExprId) ?hir.FnId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            HExprKind.FnRef(r) => Some(r.func),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// `fn` type `src` coerces to `target`, which differs at most in its
+/// `@noescape` promises (D-1721): a function named directly coerces to any
+/// promise (the borrow stage checks its body, B0103); any other `fn` value
+/// only drops promises, never adds one.
+pub fn fn_promise_coerces(ck: &mut Checker, h: ExprId, src: TypeId, target: TypeId) Abort!bool {
+    let (s, t) = match (ck.ts.kind(src), ck.ts.kind(target)) {
+        (Ty.Fn(s), Ty.Fn(t)) => (s, t),
+        _ => return Ok(false),
+    }
+    if s.noescape == t.noescape { return Ok(false) }
+    if ck.ts.unpromised(src)? != ck.ts.unpromised(target)? { return Ok(false) }
+    Ok(named_fn(ck, h).is_some() or t.noescape & ~s.noescape == 0)
+}
+
+/// The `fn` value `h` as the promised type `target` (`fn_promise_coerces`):
+/// a function named directly is referred to again with the promised type
+/// (the borrow stage finds the promise there); another value is cast.
+pub fn fn_to_promised(ck: &mut Checker, h: ExprId, target: TypeId) Abort!ExprId {
+    let sp = hspan(ck, h)
+    match named_fn(ck, h) {
+        Some(f) => mk_fn_ref(ck, target, sp, f),
+        None => mk_coerce(ck, target, sp, h, "ptr", false),
+    }
+}
+
+/// `T.FnType(info.params, info.ret, False)`.
+pub fn closure_sig(ck: &mut Checker, params: types.Elems, ret: TypeId) Abort!TypeId {
+    defer var ps = List(TypeId).init(ck.alloc)
+    var k: u32 = 0
+    while k < params.len {
+        let p = ck.ts.elem(params, k)
+        ps.push(p)?
+        k += 1
+    }
+    ck.ts.fn_type(&ps, ret, false, false)
+}
+
+/// Spec 3.3: a closure without captures coerces to a `fn` type with its
+/// signature: the value is its call function (decisions D-091); L0105 for a
+/// linear closure used as a `fn` value (D-092).
+pub fn closure_to_fn(ck: &mut Checker, h: ExprId, st: TypeId, target: TypeId) Abort!ExprId {
+    let sp = hspan(ck, h)
+    let (has_error, self_none, params, ret, call, ms, ml) = match ck.ts.closure_of(st) {
+        Some(info) => (
+            info.has_error,
+            match info.self_kind {
+                types.SelfKind.NoSelf => true,
+                _ => false,
+            },
+            info.params,
+            info.ret,
+            info.call,
+            info.modes_start,
+            info.modes_len,
+        ),
+        None => return Ok(h),
+    }
+    if has_error {
+        return Ok(h)  // its failed capture or signature type was reported
+    }
+    let sig = closure_sig(ck, params, ret)?
+    let c_abi = match ck.ts.kind(target) {
+        Ty.Fn(f) => f.c_abi,
+        _ => false,
+    }
+    if c_abi {
+        // A closure is a Charmi value with the Charmi convention (phase 6a,
+        // D-333): C calls item-level `extern "c" fn`s only.
+        say(ck, "mismatched types: expected the C function pointer `")?
+        say_ty(ck, target)?
+        say(ck, "`, found closure `")?
+        say_ty(ck, st)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `")?
+        say_ty(ck, target)?
+        say(ck, "`")?
+        let l = take(ck)?
+        let help = help_text(
+            ck,
+            "C calls a function with the C convention: declare one at module level, `extern \"c\" fn name(..) R { .. }`, and pass `name` (it cannot capture; pass state through a `*u8` context argument; decisions D-333)",
+        )?
+        error_at(ck, "T0001", m, sp, l, &[], &[], help)?
+        return Ok(h)
+    }
+    if self_none {
+        let bare = ck.ts.unpromised(target)?
+        if sig != bare and set_fit(&mut ck.ts, st, target) is Some(fit) {
+            // a `!T` closure as a `fn(..) E!T` (D-1832)
+            let f = fitted_fn(ck, fit, target, sp)? ?? return Ok(h)
+            let r = mk_fn_ref(ck, target, sp, f)?
+            if is_empty_struct_lit(&mut ck.hir, h) { return Ok(r) }
+            return mk_block_then(&mut ck.hir, target, sp, h, r)
+        }
+        if sig != bare {
+            say(ck, "mismatched types: expected `")?
+            say_ty(ck, target)?
+            if variants.is_ctor_value(&mut ck.ts, st) {
+                say(ck, "`, found ")?  // "`CE.W` as a function"
+                say_ty(ck, st)?
+                say(ck, ", of type `")?
+            } else {
+                say(ck, "`, found closure `")?
+                say_ty(ck, st)?
+                say(ck, "` of type `")?
+            }
+            say_ty(ck, sig)?
+            say(ck, "`")?
+            let m = take(ck)?
+            say(ck, "expected `")?
+            say_ty(ck, target)?
+            say(ck, "`")?
+            let l = take(ck)?
+            let help = help_text(
+                ck,
+                "make the function's parameter and return types match the expected `fn` type exactly",
+            )?
+            error_at(ck, "T0001", m, sp, l, &[], &[], help)?
+            return Ok(h)
+        }
+        let c = hir.FnId.try_from(call?)?
+        let r = mk_fn_ref(ck, target, sp, c)?
+        if is_empty_struct_lit(&mut ck.hir, h) { return Ok(r) }
+        // The closure expression is still evaluated, then the value is the
+        // call function (D-091, D-096).
+        return mk_block_then(&mut ck.hir, target, sp, h, r)
+    }
+    var i: u32 = 0
+    let nf = ck.ts.field_count(st)
+    while i < nf {
+        let fty = ck.ts.field_ty(st, i)
+        let is_move = i < ml and match ck.ts.modes.get((ms +% i) as usize) {
+            Some(m) => match *m {
+                types.CaptureMode.Move => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if is_move and types.is_linear(&mut ck.ts, fty)? {
+            let fname = match ck.ts.struct_of(st) {
+                Some(s) => match s.fields.get(i as usize) {
+                    Some(f) => f.name,
+                    None => EMPTY,
+                },
+                None => EMPTY,
+            }
+            var sec: [_]Label = [Label { span: sp, message: EMPTY }]
+            var nsec: usize = 0
+            if field_span(ck, st, i) is Some(fs) {
+                say(ck, "captures the linear value `")?
+                say_hkey_name(ck, fname)?
+                say(ck, "` by move")?
+                sec[0] = Label { span: fs, message: take(ck)? }
+                nsec = 1
+            }
+            say(ck, "linear value `")?
+            say_hkey_name(ck, fname)?
+            say(ck, "` captured by a closure that is used as a non-linear `")?
+            say_ty(ck, target)?
+            say(ck, "` value")?
+            let m = take(ck)?
+            say(ck, "a linear closure cannot become a `fn` value")?
+            let l = take(ck)?
+            let help = help_text(
+                ck,
+                "a `fn` value may be called any number of times (or never), but the linear capture must be consumed exactly once; call the closure directly instead",
+            )?
+            error_at(ck, "L0105", m, sp, l, sec[0..nsec], &[], help)?
+            return Ok(h)
+        }
+        i += 1
+    }
+    say(ck, "mismatched types: expected `")?
+    say_ty(ck, target)?
+    say(ck, "`, found closure `")?
+    say_ty(ck, st)?
+    say(ck, "` with captures")?
+    let m = take(ck)?
+    say(ck, "expected `")?
+    say_ty(ck, target)?
+    say(ck, "`")?
+    let l = take(ck)?
+    let help = help_text(
+        ck,
+        "only closures without captures coerce to `fn` types (spec 3.3); return a capturing closure with the result type `impl fn(..) R`, pass one to a closure bound `comptime F: fn(..) R, f: F`, or keep it in a binding without a `fn` type annotation (`let c = ..`)",
+    )?
+    error_at(ck, "T0001", m, sp, l, &[], &[], help)?
+    Ok(h)
+}

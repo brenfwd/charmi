@@ -16,10 +16,14 @@ import sema.body.BodyPlaces
 import sema.body.BodyScopes
 import sema.builtins
 import sema.calls
+import sema.calls_fields.quoted_source
 import sema.casts
 import sema.closures
 import sema.coerce as rc
+import sema.coerce_borrow.index_operand
+import sema.coerce_borrow.operand_value
 import sema.control
+import sema.control_support.check_comptime_if
 import sema.core
 import sema.core.is_comptime_float
 import sema.core.is_comptime_int
@@ -27,6 +31,10 @@ import sema.core.is_err
 import sema.core.is_never
 import sema.ct.value as ct_value
 import sema.ct_for
+import sema.ct_for_opaque.opaque_op
+import sema.ct_for_opaque.opaque_operand
+import sema.ct_for_opaque.precheck_opaque
+import sema.ct_for_support.is_type_like
 import sema.expr
 import sema.fnbody
 import sema.helpers
@@ -34,6 +42,7 @@ import sema.hir
 import sema.hir.ExprId as HId
 import sema.hir.HExprKind
 import sema.hir.Hir
+import sema.hir_walk.is_place
 import sema.items
 import sema.layout_checks
 import sema.matching
@@ -85,7 +94,7 @@ pub fn check_tuple(
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
     let n = tup.elems.len
-    if expr.in_comptime(&bc.ct) and n > 0 and ct_for.is_type_like(ck, bc, e) {
+    if expr.in_comptime(&bc.ct) and n > 0 and is_type_like(ck, bc, e) {
         // `(A, B)` in comptime code: a tuple type (D-145).
         let ty = fnbody.eval_type(ck, bc, e)?
         if is_err(ty) { return expr.err_expr(&mut ck.hir, sp) }
@@ -196,7 +205,7 @@ pub fn check_array_lit(
         if names_variant(ck, el) {
             checked.push(None)?
         } else {
-            let h = rc.operand_value(ck, bc, el.i, None)?
+            let h = operand_value(ck, bc, el.i, None)?
             let ht = ty(ck, h)
             if hint.is_none() and
                 not is_err(ht) and
@@ -218,7 +227,7 @@ pub fn check_array_lit(
         let h = (*(checked.get(i as usize) ?? break)) ?? if unknown_enum {
             expr.err_expr(&mut ck.hir, expr.node_span(ck, el))?
         } else {
-            let v = rc.operand_value(ck, bc, el.i, hint)?
+            let v = operand_value(ck, bc, el.i, hint)?
             unknown_enum = hint.is_none() and is_err(ty(ck, v))
             v
         }
@@ -423,7 +432,7 @@ pub fn const_usize(ck: &mut Checker, bc: &mut BodyChecker, e: ast.NodeId, what: 
     let saved = expr.enter_ct_region(ck, bc)?
     let first = ck.ds.len()
     let errors_before = ck.ds.error_count()
-    let h = rc.operand_value(ck, bc, e.i, Some(types.USIZE))?
+    let h = operand_value(ck, bc, e.i, Some(types.USIZE))?
     expr.leave_ct_region(bc, saved)
     state.say(ck, "evaluating this ")?
     state.say(ck, what)?
@@ -587,7 +596,7 @@ pub fn check_index(
         // code is checked (phase 4c, D-154).
         if sv.failed { return expr.err_expr(&mut ck.hir, sp) }
         defer var w = List(u8).init(ck.alloc)
-        calls.quoted_source(&ck.ds, sp, &mut w)?
+        quoted_source(&ck.ds, sp, &mut w)?
         let r = ct_for.static_hir(ck, &mut bc.ct, sv.value, sv.ty, sp, &w)
         return r
     }
@@ -622,8 +631,8 @@ pub fn check_index(
     if is_std_list(ck, bt) { return check_list_index(ck, bc, ix, want_mut, sp) }
     let is_arr = array(&mut ck.ts, bt).is_some()
     if is_arr or slice(&mut ck.ts, bt).is_some() {
-        if not (is_arr and not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt)) {
-            let idx0 = rc.index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
+        if not (is_arr and not is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt)) {
+            let idx0 = index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
             if is_err(ty(ck, idx0)) { return expr.err_expr(&mut ck.hir, sp) }
             if stmts.always_diverges(ck, bc, idx0)? {
                 let before = [cur]
@@ -825,7 +834,7 @@ pub fn finish_index(
 ) Abort!HId {
     let sp = expr.node_span(ck, e)
     if array(&mut ck.ts, bt) is Some((elem, length)) {
-        if not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt) {
+        if not is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt) {
             state.say(ck, "linear temporary of type `")?
             state.say_ty(ck, bt)?
             state.say(ck, "` is discarded after reading one element")?
@@ -836,7 +845,7 @@ pub fn finish_index(
             vectors.expr_infer(ck, bc, ix.index)?
             return expr.err_expr(&mut ck.hir, sp)
         }
-        let idx = idx0 ?? rc.index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
+        let idx = idx0 ?? index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
         if is_err(ty(ck, idx)) { return expr.err_expr(&mut ck.hir, sp) }
         if casts.int_lit(ck, idx) is Some(v) and v >= (length as i128) {
             state.say(ck, "index ")?
@@ -860,19 +869,19 @@ pub fn finish_index(
         return mk_index(&mut ck.hir, elem, sp, cur, idx, false)
     }
     if slice(&mut ck.ts, bt) is Some((elem, _)) {
-        let idx = idx0 ?? rc.index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
+        let idx = idx0 ?? index_operand(ck, bc, ix.index.i, expr.node_span(ck, ix.base))?
         if is_err(ty(ck, idx)) { return expr.err_expr(&mut ck.hir, sp) }
         return mk_index(&mut ck.hir, elem, sp, cur, idx, false)  // proven on CIR (P0001, D-119)
     }
-    if ct_for.precheck_opaque(ck, bc, bt) {
+    if precheck_opaque(ck, bc, bt) {
         // `T.fields[i]` of an opaque `T`
         let idx = match idx0 {
             Some(x) => x,
-            None => ct_for.opaque_operand(ck, bc, ix.index)?,
+            None => opaque_operand(ck, bc, ix.index)?,
         }
         let both: [_]HId = [cur, idx]
         let none: [_]HId = []
-        return ct_for.opaque_op(ck, sp, both[0..2], &none, None)
+        return opaque_op(ck, sp, both[0..2], &none, None)
     }
     vectors.expr_infer(ck, bc, ix.index)?
     let base_ty = ty(ck, base)
@@ -922,10 +931,10 @@ pub fn check_slice(
     var lo: ?HId = None
     var hi: ?HId = None
     if se.lo is Some(x) {
-        lo = Some(rc.index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
+        lo = Some(index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
     }
     if se.hi is Some(x) {
-        hi = Some(rc.index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
+        hi = Some(index_operand(ck, bc, x.i, expr.node_span(ck, se.base))?)
     }
     let bty = ty(ck, base)
     if is_err(bty) or opt_err(ck, lo) or opt_err(ck, hi) { return expr.err_expr(&mut ck.hir, sp) }
@@ -975,7 +984,7 @@ pub fn check_slice(
     // Slicing a mutable borrow, `(&mut a)[i..j]`, is a `[]mut T` over it (D-220).
     let through_mut = is_mut_borrow(ck, base)
     let sty = slice_of(&mut ck.ts, elem, through_mut)?
-    if not hir.is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt) {
+    if not is_place(&ck.hir, &ck.ts, cur) and is_linear(ck, bt) {
         report_linear_temp_borrow(ck, cur)?
         return expr.err_expr(&mut ck.hir, sp)
     }
@@ -1069,7 +1078,7 @@ pub fn check_alt(
         Some(Kind.If(i)) => {
             // Only the taken branch of a `comptime if` exists (D-155, D-161).
             if i.is_comptime {
-                return control.check_comptime_if(ck, bc, inner, Some(payload), Some(opt))
+                return check_comptime_if(ck, bc, inner, Some(payload), Some(opt))
             }
             if i.else_.is_some() {
                 return stmts.check_if(ck, bc, inner, Some(payload), Some(opt), None)

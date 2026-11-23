@@ -18,14 +18,31 @@ import sema.body.BodyChecker
 import sema.body.BodyPats
 import sema.body.ScopeId
 import sema.calls
+import sema.calls_args.rest_call_ok
+import sema.calls_args.rest_slice
+import sema.calls_args.say_defaults
+import sema.calls_info.FnInfo
+import sema.calls_info.callee_features_ok
+import sema.calls_info.fn_info
 import sema.coerce
 import sema.coerce as rc
+import sema.coerce_borrow.arg_to
 import sema.constrained
 import sema.consts
 import sema.core
 import sema.ct.keys
 import sema.ct.value.Value
 import sema.ct_for
+import sema.ct_for_features.inherit_features
+import sema.ct_for_infer.Applied
+import sema.ct_for_infer.Shape
+import sema.ct_for_infer.closure_bound
+import sema.ct_for_infer.inferred_type_args
+import sema.ct_for_infer.is_omittable_type_param
+import sema.ct_for_infer.sources_of
+import sema.ct_for_infer.trailing_defaults_of
+import sema.ct_for_infer.type_arg
+import sema.ct_for_opaque.opaque_operand
 import sema.ct_misc
 import sema.error_sets
 import sema.expr
@@ -95,7 +112,7 @@ const Inferred = struct {
 fn gives_left_out(ck: &Checker, params: []ast.NodeId, j: usize, inferred: []Inferred) Abort!bool {
     defer var srcs = List(ct_for.Source).init(ck.alloc)
     for inf in inferred {
-        ct_for.sources_of(ck, params, inf.param, &mut srcs)?
+        sources_of(ck, params, inf.param, &mut srcs)?
         for src in srcs.as_slice() {
             if src.param == j { return Ok(true) }
         }
@@ -144,7 +161,7 @@ fn left_out_type(
 ) Abort!(TypeId, Span) {
     // `infer_type_args` made an entry for every left-out parameter of a call that reaches here
     let inf = inferred_at(inferred, i)?
-    let bnode = ct_for.closure_bound(ck, params, i) ?? return Ok((inf.ty, inf.at))
+    let bnode = closure_bound(ck, params, i) ?? return Ok((inf.ty, inf.at))
     // After an earlier parameter's error (an uninferred `T`) the bound cannot be evaluated: nothing more is reported,
     // and the closure is not checked (it would be T0003 for want of the bound).
     var bty = core.ERR
@@ -370,11 +387,11 @@ fn bound_closure_arg(
     i: usize,
     argmap: []?ast.NodeId,
 ) Abort!?ast.NodeId {
-    if ct_for.closure_bound(ck, params, i).is_none() { return Ok(None) }
+    if closure_bound(ck, params, i).is_none() { return Ok(None) }
     defer var srcs = List(ct_for.Source).init(ck.alloc)
-    ct_for.sources_of(ck, params, i, &mut srcs)?
+    sources_of(ck, params, i, &mut srcs)?
     for src in srcs.as_slice() {
-        if src.shape != ct_for.Shape.Whole or src.applied.is_some() or src.elem.is_some() {
+        if src.shape != Shape.Whole or src.applied.is_some() or src.elem.is_some() {
             continue
         }
         let a = (*(argmap.get(src.param) ?? continue)) ?? continue
@@ -427,7 +444,7 @@ fn type_for_value_param(
     for i in n_pre..argmap.len {
         let p = param_at(ck, *(params.get(i) ?? break)) ?? return Ok(false)
         if p.is_comptime and
-            not ct_for.is_omittable_type_param(ck, params, i) and
+            not is_omittable_type_param(ck, params, i) and
             argmap.get(i) is Some(slot) and
             slot.is_some() {
             let a = (*slot) ?? break
@@ -504,9 +521,9 @@ fn infer_type_arg(
     type_given: &mut bool,
 ) Abort!?(TypeId, Span) {
     errdefer var srcs = List(ct_for.Source).init(ck.alloc)
-    ct_for.sources_of(ck, params, i, &mut srcs)?
+    sources_of(ck, params, i, &mut srcs)?
     var found: ?(TypeId, Span, ast.Param) = None
-    var literal: ?(ast.NodeId, ct_for.Shape) = None  // the first literal source: no `T` of its own
+    var literal: ?(ast.NodeId, Shape) = None  // the first literal source: no `T` of its own
     var result: (TypeId, Span) = (core.ERR, NO_SPAN)
     var failed = false
     var typed_sources: u32 = 0
@@ -619,7 +636,7 @@ fn source_class(ck: &Checker, a: ast.NodeId) Abort!SourceClass {
 
 /// A closure literal for a `fn(T) R` source: it takes its parameter types from `T` (D-1831), it does not give `T`.
 fn fn_source_closure(ck: &Checker, src: ct_for.Source, a: ast.NodeId) bool {
-    src.shape == ct_for.Shape.FnParam and is_closure_literal(ck, a)
+    src.shape == Shape.FnParam and is_closure_literal(ck, a)
 }
 
 /// `return ..`, `break ..` or `continue`: an expression of type `never`.
@@ -774,7 +791,7 @@ fn made_by_template(ck: &Checker, t: TypeId, want: ids.SymId) ?ids.SymId {
 /// The type argument number `ap.arg` of the constructor call that made `t`, when that constructor is the one the
 /// call `ap.call` in `sym`'s parameter list names (`xs: &mut List(T)` given a `List(u32)`: `u32`).  The call is read
 /// in the module that declares `sym`: the caller may not even import the constructor.
-fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied) Abort!?TypeId {
+fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: Applied) Abort!?TypeId {
     let module = match ck.res.sym(sym) {
         Some(x) => x.module,
         None => return Err(Abort.Internal),
@@ -833,12 +850,12 @@ fn applied_type(ck: &mut Checker, sym: ids.SymId, t: TypeId, ap: ct_for.Applied)
 /// `T` from an argument of type `t` for a parameter whose type names `T` in `shape`, None when `t` has not that shape.
 fn from_shape(ts: &Types, t: TypeId, src: ct_for.Source) ?TypeId {
     match src.shape {
-        ct_for.Shape.Whole => Some(t),
-        ct_for.Shape.Ref => match ts.kind(t) {
+        Shape.Whole => Some(t),
+        Shape.Ref => match ts.kind(t) {
             Ty.Ref(r) => Some(r.to),
             _ => None,
         },
-        ct_for.Shape.Slice => match ts.kind(t) {
+        Shape.Slice => match ts.kind(t) {
             Ty.Slice(sl) => Some(sl.to),
             Ty.Ref(r) => match ts.kind(r.to) {
                 Ty.Array(arr) => Some(arr.elem),  // `&[N]T` coerces to `[]T`
@@ -846,11 +863,11 @@ fn from_shape(ts: &Types, t: TypeId, src: ct_for.Source) ?TypeId {
             },
             _ => None,
         },
-        ct_for.Shape.Ptr => match ts.kind(t) {
+        Shape.Ptr => match ts.kind(t) {
             Ty.RawPtr(p) => Some(p.pointee),
             _ => None,
         },
-        ct_for.Shape.FnParam => match ts.kind(t) {
+        Shape.FnParam => match ts.kind(t) {
             Ty.Fn(f) => if src.index < f.params.len {
                 Some(ts.elem(f.params, src.index))
             } else {
@@ -889,7 +906,7 @@ fn note_failed_source(
     say(ck, "(")?
     var k = n_pre
     while k < params.len {
-        if ct_for.is_omittable_type_param(ck, params, k) {
+        if is_omittable_type_param(ck, params, k) {
             say_param_name(ck, params, k)?
             say(ck, ", ")?
         }
@@ -987,7 +1004,7 @@ fn report_not_shape(
     say_ty(ck, t)?
     say(ck, "`")?
     let l = take(ck)?
-    if src.shape == ct_for.Shape.Slice and ck.ts.kind(t) is types.Ty.Array(_) {
+    if src.shape == Shape.Slice and ck.ts.kind(t) is types.Ty.Array(_) {
         // an array for `[]T`: a slice of it is the usual fix (`mem.eql(&a, &b)`)
         say(ck, "an array is not a slice: pass `&")?
         state.say_source(ck, at)?
@@ -1015,7 +1032,7 @@ fn report_literal_only(
     i: usize,
     n_pre: usize,
     a: ast.NodeId,
-    shape: ct_for.Shape,
+    shape: Shape,
 ) Abort!void {
     let at = node_span(ck, a)
     let constant = match ck.ast.get(ct_for.unparen(ck, a)) {
@@ -1048,7 +1065,7 @@ fn report_literal_only(
             say(ck, ": u32 = ..` (or `f64`), or ")?
             say_pass_explicitly(ck, params, i, n_pre)?
         },
-        None => if shape == ct_for.Shape.Ref and not is_reference_expr(ck, a) {
+        None => if shape == Shape.Ref and not is_reference_expr(ck, a) {
             say(
                 ck,
                 "a literal is not a reference: bind it to a typed value and pass `&x` (`let x: u32 = 3`), or ",
@@ -1298,7 +1315,7 @@ const Call = struct {
     sym: SymId,
     x: resolve.Symbol,
     d: ast.FnDecl,
-    fi: calls.FnInfo,
+    fi: FnInfo,
     cargs: Args,
     /// the operands the caller already evaluated (a method call's receiver)
     pre: List(ExprId),
@@ -1396,7 +1413,7 @@ fn template_call_from(
         },
         None => return Err(Abort.Internal),
     }
-    let fi = calls.fn_info(ck, sym)
+    let fi = fn_info(ck, sym)
     let call = calls.call_info(&mut ck.ast, e)
     let owner: ?TypeId = match x.kind {
         SymKind.Fn(f) => f.owner,
@@ -1522,7 +1539,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     var total = c.pre.len() +% c.args.len()
     let np = c.params.len()
     let has_rest = calls.rest_index(ck, c.sym).is_some()
-    if has_rest and not calls.rest_call_ok(ck, c.e.i, c.sym)? {
+    if has_rest and not rest_call_ok(ck, c.e.i, c.sym)? {
         return expr.err_expr(&mut ck.hir, c.espan)
     }
     if has_rest and total +% 1 < np {
@@ -1563,7 +1580,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     if c.opaque and bc.v.precheck and not ret_type {
         if precheck_opaque_call(ck, bc, c, display, short)? is Some(o) { return Ok(o) }
     }
-    if not calls.callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
+    if not callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
         return fail_call(ck, bc, c)  // T1006 (phase 5.3)
     }
     let inst = instantiate_callee(ck, bc, c, display, short)? ?? return fail_call(ck, bc, c)
@@ -1572,7 +1589,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     if not calls.ensure_signature_sets(ck, inst.sym, c.espan, is_pending)? {
         for a in c.runtime.as_slice() {
             if found_pre(&c.prechecked, a).is_none() {
-                let _ = rc.arg_to(ck, bc, a.i, core.ERR)?
+                let _ = arg_to(ck, bc, a.i, core.ERR)?
             }
         }
         return expr.err_expr(&mut ck.hir, c.espan)
@@ -1628,9 +1645,9 @@ fn report_rest_arity(ck: &mut Checker, c: &Call, total: usize) Abort!void {
 /// and `c.type_given`.
 fn infer_comptime_args(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!void {
     var dropped: usize = 0
-    let droppable = ct_for.trailing_defaults_of(ck, c.d)
+    let droppable = trailing_defaults_of(ck, c.d)
     while not c.mapped and dropped <= droppable {
-        c.mapped = ct_for.inferred_type_args(
+        c.mapped = inferred_type_args(
             ck,
             c.d,
             c.pre.len(),
@@ -1698,7 +1715,7 @@ fn report_arity(
         say(ck, &hb)?
         if has_defaults {
             if wrote { say(ck, "; ")? }
-            calls.say_defaults(ck, c.sym, defaults_from.truncate(u32), np.truncate(u32))?
+            say_defaults(ck, c.sym, defaults_from.truncate(u32), np.truncate(u32))?
         }
         help = Some(take(ck)?)
     }
@@ -1806,7 +1823,7 @@ fn bind_rest_param(
         return Ok()
     }
     let first = u32.try_from(i -% c.pre.len())?
-    let (v, rsp) = calls.rest_slice(ck, bc, c.e.i, first, c.sym, ety)? ?? {
+    let (v, rsp) = rest_slice(ck, bc, c.e.i, first, c.sym, ety)? ?? {
         c.ok = false
         return Ok()
     }
@@ -1856,7 +1873,7 @@ fn bind_left_out_type(
     // `comptime S: Source` left out (lane infer-type-args): the inferred type must satisfy `Source`.
     // (a closure bound is a `fn` type, no interface: checked by `left_out_type`)
     var lcons: ?TypeId = None
-    if ct_for.closure_bound(ck, &c.params, i).is_none() {
+    if closure_bound(ck, &c.params, i).is_none() {
         lcons = left_out_constraint(ck, bound, p.ty)?
     }
     var bcons: ?TypeId = None
@@ -1910,7 +1927,7 @@ fn eval_param_type(
     if ck.insts.param_types_evaluating().insert(key) is Err(_) {
         return Err(Abort.Internal)
     }
-    let is_bound = ct_for.closure_bound(ck, &c.params, i).is_some()
+    let is_bound = closure_bound(ck, &c.params, i).is_some()
     let prev = state.enter(ck, c.x.module)
     let pr = if is_bound {
         closure_bound_type_in(ck, p.ty, c.owner, c.pscope)
@@ -1983,9 +2000,9 @@ fn eval_comptime_arg(
         None
     }
     let hr = if pty == types.TYPE {
-        ct_for.type_arg(ck, bc, a, Some(p.name))
+        type_arg(ck, bc, a, Some(p.name))
     } else {
-        rc.arg_to(ck, bc, a.i, pty)
+        arg_to(ck, bc, a.i, pty)
     }
     if callee is Some(prev) {
         state.leave(ck, prev)
@@ -2212,7 +2229,7 @@ fn precheck_opaque_call(
                 let u = coerce.use_value(ck, bc, ph)?
                 moves.push(coerce.materialize(ck, bc, u, None)?)?
             },
-            None => moves.push(ct_for.opaque_operand(ck, bc, a)?)?,
+            None => moves.push(opaque_operand(ck, bc, a)?)?,
         }
     }
     let mr = ck.hir.expr_run(&moves)?
@@ -2235,7 +2252,7 @@ fn instantiate_callee(
     short: Text,
 ) Abort!?Instance {
     defer var feats = List(u8).init(ck.alloc)
-    ct_for.inherit_features(ck, &mut bc.v, &mut feats)?
+    inherit_features(ck, &mut bc.v, &mut feats)?
     let ir = templates.instantiate(
         ck,
         c.sym,
@@ -2288,7 +2305,7 @@ fn emit_call(
                 let u = coerce.use_value(ck, bc, ph)?
                 coerce.coerce(ck, bc, u, Some(t))?
             },
-            (None, Some(t)) => rc.arg_to(ck, bc, a.i, t)?,
+            (None, Some(t)) => arg_to(ck, bc, a.i, t)?,
             _ => rc.expr_infer(ck, bc, a.i)?,
         }
         hargs.push(h)?
