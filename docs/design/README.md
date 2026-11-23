@@ -21,9 +21,13 @@ in place when a rule changes; it is not appended to.
 | 14 | Fibers | `fibers.md` |
 | 15 | Formatter | `formatter.md` |
 | 16 | Language server | `language-server.md` |
-| 21 | Allocators | `allocators.md` |
-| 22 | Interfaces | `interfaces.md` |
-| 23 | Patterns | `patterns.md` |
-| 24 | Lints and fmt plugins | `lints.md` |
+| 17 | Allocators | `allocators.md` |
+| 18 | Interfaces | `interfaces.md` |
+| 19 | Channels and select | `channels-and-select.md` |
+| 20 | Testing | `testing.md` |
+| 21 | Patterns | `patterns.md` |
+| 22 | Lints and fmt plugins | `lints.md` |
+| 23 | Fixes and `charmi fix` | `fixes.md` |
+| 24 | Diagnostics | `diagnostics.md` |
 
-Topics 17-20 are added by their own lanes.
+Each lane adds its own files; the index lists them all.
