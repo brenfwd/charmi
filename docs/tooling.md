@@ -423,6 +423,7 @@ charmi rename --map tools/std-renames.tsv        # many at once: TARGET<TAB>NEW,
 charmi move src/lexer.charmi src/front/lexer.charmi
 charmi move src/util.charmi:next src/shapes.charmi   # a declaration to another module
 charmi move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line
+charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preserving split: users untouched
 ```
 
 - **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
@@ -450,10 +451,20 @@ charmi move --batch moves.tsv                         # many at once: DECL<TAB>D
   front.lexer.Token`); when the last segment changes, the uses of the name a plain import binds are renamed too.
   A relative import of the module is refused.
 - **`move DECL DEST.charmi`** (DECL as `rename` takes it: `charmi move src/util.charmi:next src/shapes.charmi`) cuts
-  the declaration with its `///` and `@attribute` lines, appends it to DEST (`pub` added when it was private), and
-  gives DEST the source's imports it uses and an `import` of each source item it uses (made `pub`, reported).  Each
-  reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` loses its
-  qualifier and the file gets `import dest.next`.  Markdown blocks are not edited by a declaration move.
+  the declaration with the comment (`///` and `//`) and `@attribute` lines right above it (not the file's leading
+  comment), appends it to DEST (`pub(package)` added after its attributes when it was private; `pub` when DEST is in
+  another package), and gives DEST the source's imports it uses and an `import` of each source item it uses (made
+  `pub(package)` likewise, reported; a generic fn made visible gets the generic linear pre-check, and the report
+  says so).  A fn of an `extern` block goes into an `extern` block of the same ABI at DEST (one per ABI and DEST);
+  the source's block goes when its last fn does.  A name DEST declares already refuses the move and names the
+  `charmi rename` that clears it.  Each
+  reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` becomes
+  `dest.next` (a full path `a.util.next` becomes `a.dest.next`) and the file gets `import a.dest`, so no bare
+  name can clash; a bare use gets `import a.dest.next`.  A DEST that does not exist is created (and removed again
+  on a dry run or a refusal).  Markdown blocks are not edited by a declaration move.
+- **`--keep-forwarders`** (a declaration move, or a batch): the source keeps `const NAME = dest.NAME` (with its
+  docs and visibility; a fn with comptime or default parameters gets a wrapper fn that calls `dest.NAME`) and an
+  `import dest`, and no user is rewritten: the split of a std module that keeps its API.
 - **`move --batch FILE`**: each line `DECL<TAB>DEST.charmi` (`#` comments), planned together against the files as
   they are and verified once.  Declarations that move together keep working: a moved one that uses another is
   given an import of it only when they go to different modules, and a reference inside a moved text is edited
