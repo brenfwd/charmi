@@ -8,7 +8,7 @@ KIT=tools/codemods/r-split-1
 python3 $KIT/stubs.py
 for tsv in $KIT/*.tsv; do
   echo "== $tsv"
-  "$CC" move --no-verify "$@" --batch "$tsv" charmc/src
+  "$CC" move --no-verify "$@" --batch "$tsv" charmc/src charmc/tests
 done
 python3 $KIT/fixup.py
 python3 $KIT/baseline.py
