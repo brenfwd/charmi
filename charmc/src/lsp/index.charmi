@@ -1395,6 +1395,10 @@ fn external(ix: &mut Index, an: &Analysis, kind: u8, name: []u8, sp: Span, node:
     }
     ix.exts.push(d)?
     declare_ctor_type(ix, an, node, d, name, sp)?
+    // `pub const Ring = seq.Ring`: an alias of another module's def.
+    if node_of(&an.res.ast, node) is Some(n) and &n.kind is Kind.ConstDecl(c) {
+        declare_forwarder(ix, an, d, sp.file, opt(c.value))?
+    }
     // A type of another module: its members, for completion and member access.
     if node_of(&an.res.ast, node) is Some(n) and &n.kind is Kind.ConstDecl(c) {
         let v = unparen(&an.res.ast, opt(c.value))
@@ -1435,6 +1439,7 @@ fn declare_ctor_type(
         Kind.StructType(_) => K_STRUCT,
         Kind.EnumType(_) => K_ENUM,
         Kind.UnionType(_) => K_UNION,
+        Kind.Call(c) => return declare_forwarder(ix, an, d, sp.file, c.callee.i.raw()),
         _ => return Ok(),
     }
     // Zero-width at the constructor's name: inside the constructor def, named like it.
@@ -1443,6 +1448,51 @@ fn declare_ctor_type(
     ix.exts.push(ad)?
     declare_ext_body(ix, an, v, ad)?
     Ok()
+}
+
+/// A type constructor that forwards (`pub fn Deque(comptime T: type) type { seq.Deque(T) }`): `d` takes the
+/// constructor `callee` names (in the module of file `file`) as its `target`, so that `constructed_def` finds the
+/// type's members, and with them the defs a rename of a member must reach, through the forwarder.
+fn declare_forwarder(ix: &mut Index, an: &Analysis, d: u32, file: u32, callee: u32) Abort!void {
+    let target = forwarded_def(ix, an, file, callee)?
+    if target == NONE or target == d { return Ok() }
+    if ix.defs.get_mut(d as usize) is Some(x) { x.target = target }
+    Ok()
+}
+
+/// The def that the name `e` (`Deque`, `seq.Deque`) in the module of file `file` stands for (NONE: not a plain
+/// name, or unresolved).
+fn forwarded_def(ix: &mut Index, an: &Analysis, file: u32, e: u32) Abort!u32 {
+    let cn = *(node_of(&an.res.ast, unparen(&an.res.ast, e)) ?? return Ok(NONE))
+    let sid: SymId = match module_of_file(an, file) {
+        Some(m) => match cn.kind {
+            Kind.Name(nm) => an.res.scope.lookup(m, sym_name(an, nm.ident)) ?? return Ok(NONE),
+            // `seq.Deque(T)`: the constructor through a module import.
+            Kind.Field(fl) => {
+                let bn = *(node_of(&an.res.ast, unparen(&an.res.ast, fl.base.i.raw()))
+                    ?? return Ok(NONE))
+                let Kind.Name(base) = bn.kind else { return Ok(NONE) }
+                let bsid = an.res.scope.lookup(m, sym_name(an, base.ident)) ?? return Ok(NONE)
+                let bs = *(an.res.scope.sym(bsid) ?? return Ok(NONE))
+                let resolve.SymKind.Import(im) = bs.kind else { return Ok(NONE) }
+                an.res.scope.lookup(im.target ?? return Ok(NONE), sym_name(an, fl.name))
+                    ?? return Ok(NONE)
+            },
+            _ => return Ok(NONE),
+        },
+        None => return Ok(NONE),
+    }
+    symbol_def(ix, an, sid, 0)
+}
+
+/// The module whose source file is `file`.
+fn module_of_file(an: &Analysis, file: u32) ?ModId {
+    for (m, ms) in an.res.scope.mods {
+        if span_of(&an.res.ast, ms.module.i.raw()) is Some(x) {
+            if x.file == file { return Some(m) }
+        }
+    }
+    None
 }
 
 /// The expression a type constructor's body `body` ends with: its tail (`{ struct { .. } }`), or the value of its
@@ -1833,6 +1883,8 @@ pub fn as_type_def(ix: &Index, an: &Analysis, d: u32, depth: u32) Abort!u32 {
     if x.constraint != NONE { return Ok(x.constraint) }
     if (x.kind == K_CONST or x.kind == K_ASSOC_CONST or x.kind == K_LOCAL_CONST) and
         x.init_node != NONE {
+        // An alias of another module's type (`declare_forwarder`).
+        if x.target != NONE and x.target != d { return as_type_def(ix, an, x.target, depth +% 1) }
         return type_def_of_expr(ix, an, x.init_node, depth +% 1)
     }
     Ok(NONE)
@@ -3672,11 +3724,17 @@ fn named_type_def(
 
 /// The type def type constructor `f` makes (`List` in `List(T).init`): its first `struct` / `union`
 /// expression, else its first `enum`; NONE if `f` is no function.
+@recursive(max_depth = 8)
 pub fn constructed_def(ix: &Index, f: u32) Abort!u32 {
     if f == NONE or kind_of_def(ix, f) != K_FN { return Ok(NONE) }
     let a = anon_def_in(ix, f, K_FN, false)?
     if a != NONE { return Ok(a) }
-    anon_def_in(ix, f, K_FN, true)
+    let e = anon_def_in(ix, f, K_FN, true)?
+    if e != NONE { return Ok(e) }
+    // A forwarder (`declare_forwarder`): the constructor it calls.
+    let fx = *(ix.defs.get(f as usize) ?? return Ok(NONE))
+    if fx.target != NONE and fx.target != f { return constructed_def(ix, fx.target) }
+    Ok(NONE)
 }
 
 /// The type def of the first `struct` / `union` (or `enum`) expression inside fn def `f`.
