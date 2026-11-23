@@ -10,6 +10,26 @@ for _ in range(8):
         f = mod.replace(".", "/") + ".charmi"
         if os.path.exists(f):
             want.setdefault(f, set()).add(typ)
+    for mod, fn in set(re.findall(r"`(std(?:\.\w+)+?)\.(\w+)` fails the linear pre-check", out)):
+        f = mod.replace(".", "/") + ".charmi"
+        if os.path.exists(f):
+            subprocess.run(["python3", f"{D}/shim.py", f, fn])
+            print("shim", f, fn)
+            want.setdefault(f, set())
+    for mod, typ in re.findall(r"cannot destructure linear type `(std(?:\.\w+)+?)\.([A-Z]\w*)", out):
+        f = mod.replace(".", "/") + ".charmi"
+        if os.path.exists(f):
+            L = open(f).read().split("\n")
+            for i, l in enumerate(L):
+                if re.match(rf"(?:pub(?:\(package\))? )?(?:const|fn) {typ}\b", l):
+                    for j in range(i, min(i + 4, len(L))):
+                        if "destructure" not in L[j] and re.search(r"\blinear (struct|enum)\b", L[j]):
+                            L[j] = re.sub(r"\blinear (struct|enum)\b", r"pub(package) destructure linear \1", L[j], count=1)
+                            want.setdefault(f, set())
+                            print("destructure", f, typ)
+                            break
+                    break
+            open(f, "w").write("\n".join(L))
     if not want:
         break
     for f, ts in want.items():

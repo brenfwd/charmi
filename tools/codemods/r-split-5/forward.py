@@ -38,7 +38,7 @@ for name in names:
     docs = [l for l in lines[j:i] if l.startswith("///")]
     if re.match(r"pub(?:\(package\))? (?:unsafe )?fn ", first):
         sig, k = first, i
-        while not sig.rstrip().endswith("{"):
+        while sig.count("(") > sig.count(")") or "{" not in sig[sig.rfind(")"):]:
             k += 1
             sig += " " + lines[k].strip()
         m = re.match(r"pub(?:\(package\))? (?:unsafe )?fn (\w+)\(", sig)
@@ -46,7 +46,7 @@ for name in names:
         while depth:
             depth += {"(": 1, ")": -1}.get(sig[close], 0)
             close += 1
-        ret_text = sig[close:].strip()[:-1].strip()  # drop the trailing `{`
+        ret_text = sig[close:sig.index("{", close)].strip()
         params = split_params(sig[m.end():close - 1].rstrip().rstrip(",").strip())
         args = [re.sub(r"^comptime\s+", "", q).split(":")[0].strip() for q in params]
         call = f"{alias}.{name}({', '.join(args)})"
