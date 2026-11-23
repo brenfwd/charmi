@@ -30,7 +30,7 @@ EXPLAIN_DIR = os.path.join(ROOT, "charmc", "explain")
 TIMEOUT = 120.0
 PARTS = ["Example", "Fix", "Spec"]
 HEADING = re.compile(r"# ([A-Z]\d{4}): ([a-z0-9-]+)\n")
-CHARMI_BLOCK = re.compile(r"```charmi\n(.*?)```", re.DOTALL)
+CODE_BLOCK = re.compile(r"```charmi\n(.*?)```", re.DOTALL)
 REPORTED_CODE = re.compile(r"(?:error|warning)\[([A-Z]\d{4})\]")
 # A sample with an explanation: its code, its name, and its pre-w23 code.
 SAMPLE = ("T0001", "type-mismatch", "T001")
@@ -53,7 +53,7 @@ def parts(text: str) -> dict[str, str]:
 
 
 def one_block(case: unittest.TestCase, code: str, part: str, text: str) -> str:
-    blocks = CHARMI_BLOCK.findall(text)
+    blocks = CODE_BLOCK.findall(text)
     case.assertEqual(len(blocks), 1, f"{code}.md: `## {part}` needs exactly one ```charmi block")
     return blocks[0]
 
