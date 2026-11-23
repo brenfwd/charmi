@@ -1,0 +1,597 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.body.BodyChecker
+import sema.calls.call_info
+import sema.calls.clear_raw_param
+import sema.calls.give_up
+import sema.calls.is_raw_group
+import sema.calls.label
+import sema.calls.param_name
+import sema.calls.put_u32
+import sema.calls.report
+import sema.calls.set_raw_param
+import sema.calls.sub_or_zero
+import sema.calls.take_count_receiver
+import sema.calls_fields.field_info
+import sema.calls_info.fn_info
+import sema.calls_info.hfn_param
+import sema.calls_info.is_c_fn_like
+import sema.calls_info.mark_last_read
+import sema.coerce
+import sema.coerce.ExprId
+// calls_args: split from calls.charmi.
+import sema.coerce_borrow
+import sema.consts
+import sema.core
+import sema.ct.eval.quotes.OPQ_AST
+import sema.ct.eval.quotes.OPQ_TOKENS
+import sema.ct.value.Value
+import sema.expr
+import sema.hir
+import sema.macro_body
+import sema.macro_check
+import sema.macro_util
+import sema.macros
+import sema.macros_parse.Parsed
+import sema.macros_parse.parse_tokens
+import sema.macros_raw.strip_link
+import sema.paths
+import sema.state.Checker
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_source
+import sema.state_say.say_sym
+import sema.state_say.say_text
+import sema.state_say.say_ty_plain
+import sema.state_say.take
+import sema.state_values.ct_to_hir
+import sema.state_values.static_slice
+import sema.types
+import sema.types.Ty
+import sema.types_preds.ast_type
+import sema.types_preds.is_integer
+import sema.variants_query.report_arity
+import sema.variants_util.Args
+import sema.variants_util.arg
+import sema.variants_util.extra_args_span
+import sema.variants_util.node_span
+import std.collections.List
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+pub fn coerce_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    args: []ExprId,
+    params: []TypeId,
+    out: &mut List(ExprId),
+) Abort!void {
+    for i in 0..args.len {
+        let a = args.get(i) ?? break
+        let p = params.get(i) ?? break
+        let h = coerce.coerce(ck, bc, *a, Some(*p))?
+        out.push(h)?
+    }
+    Ok()
+}
+
+/// T0101 `` `name` takes {at_least}{want} argument{plural} but {given}
+/// {was|were} given ``.
+pub fn t0101(
+    ck: &mut Checker,
+    name: Text,
+    at_least: []u8,
+    want: u32,
+    given: u32,
+    args: Args,
+    keep: u32,
+    sp: Span,
+) Abort!void {
+    let plural: []u8 = if want == 1 { "" } else { "s" }
+    say(ck, "`")?
+    say_text(ck, name)?
+    say(ck, "` takes ")?
+    say(ck, at_least)?
+    put_u32(ck, want)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    say(ck, " but ")?
+    put_u32(ck, given)?
+    say(ck, if given == 1 { " was given" } else { " were given" })?
+    let m = take(ck)?
+    say(ck, "expected ")?
+    say(ck, at_least)?
+    put_u32(ck, want)?
+    say(ck, " argument")?
+    say(ck, plural)?
+    let l = take(ck)?
+    report_arity(ck, m, l, args, keep, sp)
+}
+
+/// The arguments of a call against `params`; `variadic`: a C `...` tail.
+/// (The variadic code parameter is `check_rest_args`.)  `pfn`: the HIR
+/// function whose parameter names an M0001 of a code argument quotes.
+pub fn check_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    name: Text,
+    params: []TypeId,
+    variadic: bool,
+    pre: []ExprId,
+    pfn: ?hir.FnId,
+    out: &mut List(ExprId),
+) Abort!void {
+    let c = call_info(&mut ck.ast, e)
+    let n_fixed = params.len.truncate(u32)
+    let npre = pre.len.truncate(u32)
+    let total = npre +% c.args.len
+    let count_receiver = take_count_receiver(&mut bc.v)  // not for the calls inside the arguments
+    if (not variadic and total != n_fixed) or (variadic and total < n_fixed) {
+        // Counts exclude a method-call receiver (`pre`), but not the one an
+        // explicit `I.m(x, ..)` passes (D-199).
+        var want = n_fixed -% npre
+        var given = total -% npre
+        if count_receiver {
+            want = n_fixed
+            given = total
+        }
+        t0101(
+            ck,
+            name,
+            if variadic { "at least " } else { "" },
+            want,
+            given,
+            c.args,
+            n_fixed -% npre,
+            c.span,
+        )?
+    }
+    for p in pre { out.push(p)? }
+    var i = npre
+    for k in 0..c.args.len {
+        let a = arg(ck, c.args, k)
+        var h: ExprId = 0
+        match params.get(i as usize) {
+            Some(pt) => {
+                if is_raw_group(&mut ck.ast, a) and param_name(&ck.hir, pfn, i) is Some(pn) {
+                    set_raw_param(&mut bc.v, name, pn)
+                }
+                let first = ck.ds.len()
+                h = coerce_borrow.arg_to(ck, bc, a, *pt)?
+                clear_raw_param(&mut bc.v)
+                help_code_arg(ck, first, a, *pt)?
+            },
+            None => {
+                h = coerce.expr_infer(ck, bc, a)?
+                if variadic {
+                    h = coerce_borrow.decay(ck, h)?  // a `Range` value is passed as its integer (D-120)
+                    check_variadic_arg(ck, h)?
+                }
+            },
+        }
+        out.push(h)?
+        i +%= 1
+    }
+    Ok()
+}
+
+/// `check_args` for a call of the declared function `sym` (`hfn`): the
+/// trailing arguments the call leaves out get their parameters' defaults
+/// (`name: T = value`, D-3061).  False when an argument without a default is
+/// missing (T0101, reported here with the defaults in its help).
+pub fn check_fn_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    name: Text,
+    params: []TypeId,
+    pre: []ExprId,
+    hfn: hir.FnId,
+    out: &mut List(ExprId),
+) Abort!bool {
+    let c = call_info(&mut ck.ast, e)
+    let n = params.len.truncate(u32)
+    let given = pre.len.truncate(u32) +% c.args.len
+    let first = consts.first_param_default(ck, sym, n)
+    if given > n and first < n {
+        arity_error(ck, sym, hfn, name, first, n, given, pre.len.truncate(u32), c.args, c.span)?
+        _ = give_up(ck, bc, c.args, c.span)?  // the arguments are checked for their own errors
+        return Ok(false)
+    }
+    if given == n or first == n {
+        check_args(ck, bc, e, name, params, false, pre, Some(hfn), out)?
+        return Ok(true)
+    }
+    let passed = params.slice(0, given as usize) ?? params
+    if given < first {
+        arity_error(ck, sym, hfn, name, first, n, given, pre.len.truncate(u32), c.args, c.span)?
+        // The arguments written are still checked for their own errors.
+        check_args(ck, bc, e, name, passed, false, pre, Some(hfn), out)?
+        return Ok(false)
+    }
+    check_args(ck, bc, e, name, passed, false, pre, Some(hfn), out)?
+    consts.push_param_defaults(ck, &mut bc.ct, sym, params, given, n, c.span, out)?
+    Ok(true)
+}
+
+/// T0101 for a call of a function with parameter defaults (D-3061) and too
+/// few or too many arguments: "`f` takes 2 to 4 arguments but 1 was given";
+/// too few: the missing parameter in the label and the defaults
+/// (`name = value`) in the help.
+pub fn arity_error(
+    ck: &mut Checker,
+    sym: SymId,
+    hfn: hir.FnId,
+    name: Text,
+    first: u32,
+    n: u32,
+    given: u32,
+    npre: u32,
+    args: Args,
+    sp: Span,
+) Abort!void {
+    say(ck, "`")?
+    say_text(ck, name)?
+    say(ck, "` takes ")?
+    put_u32(ck, first -% npre)?
+    say(ck, " to ")?
+    put_u32(ck, n -% npre)?
+    say(ck, " arguments but ")?
+    put_u32(ck, given -% npre)?
+    say(ck, if given -% npre == 1 { " was given" } else { " were given" })?
+    let m = take(ck)?
+    if given > n {
+        say(ck, "expected at most ")?
+        put_u32(ck, n -% npre)?
+        say(ck, " arguments")?
+        let l = take(ck)?
+        let extra = given -% n
+        if extra == 1 {
+            say(ck, "remove the last argument")?
+        } else {
+            say(ck, "remove the last ")?
+            put_u32(ck, extra)?
+            say(ck, " arguments")?
+        }
+        say(ck, " (decisions D-3061)")?
+        let h = take(ck)?
+        return report(
+            ck,
+            "T0101",
+            m,
+            extra_args_span(ck, args, sub_or_zero(n, npre), sp),
+            l,
+            Some(h),
+        )
+    }
+    let (_, missing) = hfn_param(&mut ck.hir, hfn, given)
+    say(ck, "missing `")?
+    say_text(ck, missing)?
+    say(ck, "`")?
+    let l = take(ck)?
+    say(ck, "pass `")?
+    say_text(ck, missing)?
+    say(ck, "`")?
+    if first -% given > 1 { say(ck, " and the arguments after it")? }
+    say(ck, "; ")?
+    say_defaults(ck, sym, first, n)?
+    let h = take(ck)?
+    report(ck, "T0101", m, sp, l, Some(h))
+}
+
+/// Says "these have defaults: `b = 3`, `c = \"x\"` (decisions D-3061)" for
+/// the parameters `first..n` of `sym`'s declaration, in a T0101 help.
+pub fn say_defaults(ck: &mut Checker, sym: SymId, first: u32, n: u32) Abort!void {
+    say(ck, "these have defaults: ")?
+    for i in first..n {
+        if i != first { say(ck, ", ")? }
+        let p = consts.param_decl(ck, sym, i) ?? return Err(Abort.Internal)
+        say(ck, "`")?
+        say_sym(ck, p.name)?
+        say(ck, " = ")?
+        if p.default is Some(dn) { paths.say_src(ck, expr.node_span(ck, ast.NodeId { i: dn.i }))? }
+        say(ck, "`")?
+    }
+    say(ck, " (decisions D-3061)")
+}
+
+/// The help of the T0001 `coerce.arg_to` reported first (`first`, the number of live diagnostics before it) for the plain expression `a` given to
+/// a fixed code parameter of type `pt` (`l.expect_eq(1)` for `comptime want: Ast(.Expr)`): pass the code as a brace
+/// argument (spec 6.4).
+pub fn help_code_arg(ck: &mut Checker, first: u32, a: NodeId, pt: TypeId) Abort!void {
+    if pt != types.TOKENS and not (ck.ts.kind(pt) is Ty.Ast(_)) { return Ok() }
+    if first >= ck.ds.len() { return Ok() }
+    let id = ck.ds.item(first)
+    let d = ck.ds.get(id) ?? return Ok()
+    if d.code != diagnostics.code_of("T0001") or d.has_help { return Ok() }
+    let sp = node_span(ck, a)
+    say(ck, "a fixed code parameter takes its code as a brace argument: `{ ")?
+    say_source(ck, sp)?
+    say(ck, " }` (a variadic `..Ast(.Expr)` tail takes plain expressions; spec 6.4)")?
+    let hp = take(ck)?
+    ck.ds.set_help(id, hp)
+    Ok()
+}
+
+/// `check_args` of a macro whose last parameter is variadic (D-292): the
+/// fixed ones, then one `[]Ast(.Expr)` / `[]Tokens` value of the rest.
+pub fn check_rest_args(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    name: Text,
+    params: []TypeId,
+    pre: []ExprId,
+    sym: SymId,
+    out: &mut List(ExprId),
+) Abort!void {
+    let c = call_info(&mut ck.ast, e)
+    let n_fixed = (params.len.truncate(u32)) -% 1
+    let npre = pre.len.truncate(u32)
+    let total = npre +% c.args.len
+    if total < n_fixed {
+        t0101(
+            ck,
+            name,
+            "at least ",
+            n_fixed -% npre,
+            total -% npre,
+            c.args,
+            n_fixed -% npre,
+            c.span,
+        )?
+    }
+    for p in pre { out.push(p)? }
+    var i = npre
+    var k: u32 = 0
+    while k < c.args.len and i < n_fixed {
+        let a = arg(ck, c.args, k)
+        if is_raw_group(&mut ck.ast, a) { set_raw_param(&mut bc.v, name, EMPTY) }
+        let pt = params.get(i as usize)?
+        let h = coerce_borrow.arg_to(ck, bc, a, *pt)?
+        clear_raw_param(&mut bc.v)
+        out.push(h)?
+        i += 1
+        k += 1
+    }
+    let last = params.get(params.len -% 1)?
+    match ck.ts.kind(*last) {
+        Ty.Slice(s) => {
+            let rv = rest_value(ck, bc, e, k, sym, s.to)?
+            out.push(rv)?
+        },
+        _ => {
+            let er = expr.err_expr(&mut ck.hir, c.span)?
+            out.push(er)?
+        },
+    }
+    Ok()
+}
+
+/// A call of a macro with a variadic parameter: M0006 for a trailing brace
+/// argument (spec 6.4; D-292).
+pub fn rest_call_ok(ck: &mut Checker, e: NodeId, sym: SymId) Abort!bool {
+    let fi = fn_info(ck, sym)
+    if fi.rest_error { return Ok(false) }
+    let c = call_info(&mut ck.ast, e)
+    if c.trailing_group and c.args.len > 0 {
+        let last = arg(ck, c.args, c.args.len - 1)
+        mark_last_read(ck, last)
+        let lsp = node_span(ck, last)
+        say(ck, "`")?
+        say_text(ck, fi.qual_name)?
+        say(ck, "` takes a variadic parameter, so its call cannot have a trailing brace argument")?
+        let m = take(ck)?
+        let l = label(ck, "a trailing brace argument")?
+        let hp = label(ck, "pass the block inside the parentheses: `m(a, { .. })` (spec 6.4)")?
+        report(ck, "M0006", m, lsp, l, Some(hp))?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+/// The value of the variadic code parameter (spec 6.4; D-292): the
+/// arguments from `first` on, each as the code it is written as -- its
+/// tokens with the caller's hygiene context, `Tokens` as they are,
+/// `Ast(.Expr)` parsed (M0001 if it is no expression) -- never evaluated; a
+/// frozen `[]Tokens` / `[]Ast(.Expr)` over static data.
+pub fn rest_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    first: u32,
+    sym: SymId,
+    elem: TypeId,
+) Abort!ExprId {
+    let c = call_info(&mut ck.ast, e)
+    match rest_slice(ck, bc, e, first, sym, elem)? {
+        Some((v, span)) => {
+            let st = ck.ts.slice(elem, false)?
+            ct_to_hir(ck, v, st, span, false)
+        },
+        None => expr.err_expr(&mut ck.hir, c.span),
+    }
+}
+
+/// `rest_value`'s frozen slice and its span (None: an error was reported).
+pub fn rest_slice(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    first: u32,
+    sym: SymId,
+    elem: TypeId,
+) Abort!?(Value, Span) {
+    let c = call_info(&mut ck.ast, e)
+    let ctx = macro_body.raw_ctx(ck, bc)
+    var ok = true
+    var span = c.span
+    if first < c.args.len {
+        let a0 = arg(ck, c.args, first)
+        let a1 = arg(ck, c.args, c.args.len - 1)
+        let s0 = node_span(ck, a0)
+        let s1 = node_span(ck, a1)
+        span = macros.join_spans(strip_link(s0), strip_link(s1))
+    }
+    let ast_kind: ?u32 = match ck.ts.kind(elem) {
+        Ty.Ast(i) => Some(i),
+        _ => None,
+    }
+    defer var vals = List(Value).init(ck.alloc)
+    for k in first..c.args.len {
+        let a = arg(ck, c.args, k)
+        let asp = node_span(ck, a)
+        let (_, _, _, ar) = ck.code_parts()
+        macro_util.mark_groups_read(ar, ast.NodeId { i: a })?
+        let toks = macro_check.arg_code(ck, ast.NodeId { i: e }, k, ctx)?
+        match ast_kind {
+            None => vals.push(Value.Code(hir.Opaque {
+                kind: OPQ_TOKENS,
+                i: toks
+            }))?,
+            Some(ki) => {
+                let kind = u8.try_from(ki)?
+                let (ds, tkn, code, _) = ck.code_parts()
+                match parse_tokens(ds, tkn, code, toks, kind, asp, false, asp)? {
+                    Parsed.Fail(f) => {
+                        say(ck, "invalid `Expr` argument: ")?
+                        say_text(ck, f.message)?
+                        let m = take(ck)?
+                        let l = label(ck, "here")?
+                        say(ck, "for the variadic parameter `")?
+                        let pn = rest_param_name(ck, sym)
+                        say_text(ck, pn)?
+                        say(ck, "` of `")?
+                        let qn = sym_qual_name(&ck.res, sym)
+                        say_text(ck, qn)?
+                        say(ck, "`")?
+                        let sm = take(ck)?
+                        let hp = label(
+                            ck,
+                            "each argument of a variadic `..Ast(.Expr)` parameter is one expression (spec 6.4)",
+                        )?
+                        let sec = Label { span: asp, message: sm }
+                        error_full(ck, "M0001", m, Some(f.span), l, &[sec], &[], Some(hp))?
+                        ok = false
+                    },
+                    Parsed.Ok(x) => {
+                        let id = ck.ct.code.add_ast(x)?
+                        vals.push(Value.Code(hir.Opaque { kind: OPQ_AST, i: id }))?
+                    },
+                }
+            },
+        }
+    }
+    if not ok {
+        return Ok(None)
+    }
+    let r = static_slice(ck, elem, &vals)
+    Ok(Some((r?, span)))
+}
+
+/// The receiver `x` of `x.m(..)`, the call `e` of the method macro `sym`, as the code value `self` takes (D-3060).
+pub fn receiver_code(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+) Abort!ExprId {
+    let c = call_info(&mut ck.ast, e)
+    let (base, _, _, _, _) = field_info(ck, coerce.unparen(ck, c.callee))
+    let asp = strip_link(node_span(ck, base))
+    let ctx = macro_body.raw_ctx(ck, bc)
+    var toks = macro_check.receiver_code(ck, ast.NodeId { i: e }, ctx)?
+    if ck.mac.borrowed_receivers.get(&e) is Some(true) {
+        let (ds, tkn, code, _) = ck.code_parts()
+        toks = macros.borrowed_mut(ds, tkn, code, toks, asp, ctx)?  // an interface macro's receiver (D-3062)
+    }
+    if macro_check.self_param(ck, sym) is Some(macro_check.SelfCode.Tokens) {
+        let v = Value.Code(hir.Opaque { kind: OPQ_TOKENS, i: toks })
+        return ct_to_hir(ck, v, types.TOKENS, asp, false)
+    }
+    let expr_t = ast_type("Expr") ?? return Err(Abort.Internal)
+    let Ty.Ast(ki) = ck.ts.kind(expr_t) else { return Err(Abort.Internal) }
+    let (ds, tkn, code, _) = ck.code_parts()
+    match parse_tokens(ds, tkn, code, toks, u8.try_from(ki)?, asp, false, asp)? {
+        Parsed.Fail(_) => expr.err_expr(&mut ck.hir, asp),  // unreachable: it was checked as an expression
+        Parsed.Ok(x) => {
+            let id = ck.ct.code.add_ast(x)?
+            ct_to_hir(ck, Value.Code(hir.Opaque { kind: OPQ_AST, i: id }), expr_t, asp, false)
+        },
+    }
+}
+
+/// The name of `sym`'s last (variadic) parameter.
+pub fn rest_param_name(ck: &Checker, sym: SymId) Text {
+    let hfn = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.hfn,
+            _ => return EMPTY,
+        },
+        None => return EMPTY,
+    }
+    let f = ck.hir.fn_of(hfn) ?? return EMPTY
+    if f.params.len == 0 { return EMPTY }
+    let l = ck.hir.typed_at(hir.LocalId, f.params, (f.params.len - 1) as usize) ?? return EMPTY
+    match ck.hir.local(l) {
+        Some(x) => x.name,
+        None => EMPTY,
+    }
+}
+
+pub fn sym_qual_name(res: &Resolve, sym: SymId) Text {
+    match res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.qual_name,
+            _ => EMPTY,
+        },
+        None => EMPTY,
+    }
+}
+
+pub fn check_variadic_arg(ck: &mut Checker, h: ExprId) Abort!void {
+    let t = coerce.hty(ck, h)
+    if core.is_err(t) or is_integer(&ck.ts, t) { return Ok() }
+    match ck.ts.kind(t) {
+        Ty.RawPtr(_) => return Ok(),
+        Ty.Float(_) => return Ok(),
+        _ => {},
+    }
+    if is_c_fn_like(&mut ck.ts, t) {
+        return Ok()  // a C function pointer: pointer-sized, no promotion (D-339)
+    }
+    let ref_array = match ck.ts.kind(t) {
+        Ty.Ref(r) => match ck.ts.kind(r.to) {
+            Ty.Array(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    let hp = if ref_array {
+        label(ck, "pass a C string as `s.ptr` (decisions D-055)")?
+    } else if t == types.BOOL {
+        label(ck, "convert it: `b as i32` (decisions D-028, D-062)")?
+    } else {
+        label(
+            ck,
+            "variadic arguments may be integers, floats, raw pointers or C function pointers (decisions D-028, D-339)",
+        )?
+    }
+    let sp = coerce.hspan(ck, h)
+    say(ck, "type `")?
+    say_ty_plain(ck, t)?
+    say(ck, "` cannot be passed as a variadic argument")?
+    let m = take(ck)?
+    let l = label(ck, "not allowed in `...`")?
+    report(ck, "T0001", m, sp, l, Some(hp))
+}

@@ -1,0 +1,648 @@
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import frontend.lexer
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.body.BodyChecker
+import sema.body.BodyClosure
+import sema.body.BodyVars
+import sema.closures
+import sema.coerce.ExprId
+import sema.coerce.IntVal
+import sema.coerce.contains
+import sema.coerce.hspan
+import sema.coerce.int_lit
+import sema.coerce.node_span
+import sema.fnbody
+import sema.helpers
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.iface_build
+import sema.methods_recv
+import sema.paths
+import sema.scopes.RangeVar
+// coerce_support: split from coerce.charmi.
+import sema.state.Checker
+import sema.state_say.package_label
+import sema.state_say.say
+import sema.state_say.say_source
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.span_of
+import sema.state_say.take
+import sema.state_say.txt
+import sema.trycoalesce_pipe
+import sema.trycoalesce_pipe.topic_of
+import sema.types
+import sema.types_names.put_bound
+import sema.views
+import sema.visibility
+import std.collections.List
+import support.ids
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// TEMP(8j): `h` is an `HCoerce` of kind `kind`: its operand.
+pub fn coerce_of_kind(ck: &mut Checker, e: ExprId, kind: []u8) ?ExprId {
+    let c = match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.Coerce(c) => c,
+            _ => return None,
+        },
+        None => return None,
+    }
+    let k = ck.ds.pool.get(c.kind)
+    if k.len != kind.len { return None }
+    for i in 0..k.len {
+        let a = k.get(i) ?? return None
+        let b2 = kind.get(i) ?? return None
+        if *a != *b2 { return None }
+    }
+    Some(c.expr)
+}
+
+/// TEMP(8j): `h` is an `HStructLit` without fields.
+pub fn is_empty_struct_lit(h: &mut Hir, e: ExprId) bool {
+    match h.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.StructLit(s) => s.fields.len == 0,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// TEMP(8j): `h` is an `HField` or `HIndex`: its base.
+pub fn path_base(h: &mut Hir, e: ExprId) ?ExprId {
+    match h.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.Field(f) => Some(f.base),
+            HExprKind.Index(i) => Some(i.base),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8j): `h` is an `HField`: its name.
+pub fn field_name(h: &mut Hir, e: ExprId) ?Text {
+    match h.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.Field(f) => Some(f.name),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8j): `h` is an `HIndex`.
+pub fn is_index(h: &mut Hir, e: ExprId) bool {
+    match h.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.Index(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// TEMP(8j): `h` is an `HDeref`: its operand.
+pub fn deref_base(h: &mut Hir, e: ExprId) ?ExprId {
+    match h.expr(e) {
+        Some(x) => match x.kind {
+            HExprKind.Deref(d) => Some(d.base),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8j): `hir.HOpaque(ty, span, [], [e], None)`.
+pub fn mk_opaque(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    let reads = h.expr_run(&[])?
+    let one: [_]hir.ExprId = [e]
+    let moves = h.expr_run(one[0..1])?
+    h.add_expr(ty, sp, HExprKind.Opaque(hir.HOpaque {
+        reads: reads,
+        moves: moves,
+        forget: None
+    }))
+}
+
+/// TEMP(8j): `hir.HMakeEnum(ty, span, variant, payload)`.
+pub fn mk_make_enum(
+    ck: &mut Checker,
+    ty: TypeId,
+    sp: Span,
+    variant: u32,
+    payload: ?ExprId,
+) Abort!ExprId {
+    ck.hir.add_expr(ty, sp, HExprKind.MakeEnum(hir.HMakeEnum {
+        variant: variant as i64,
+        payload: payload
+    }))
+}
+
+/// TEMP(8j): `hir.HIntLit(ty, span, value, is_char)`.
+pub fn mk_int_lit(h: &mut Hir, ty: TypeId, sp: Span, v: IntVal, is_char: bool) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.IntLit(hir.HIntLit { value: v, is_char: is_char }))
+}
+
+/// TEMP(8j): `hir.HFloatLit(ty, span, value)`.
+pub fn mk_float_lit(h: &mut Hir, ty: TypeId, sp: Span, v: f64) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.FloatLit(hir.HFloatLit { value: v }))
+}
+
+/// TEMP(8j): `hir.HNullLit(ty, span)`.
+pub fn mk_null_lit(ck: &mut Checker, ty: TypeId, sp: Span) Abort!ExprId {
+    ck.hir.add_expr(ty, sp, HExprKind.NullLit)
+}
+
+/// TEMP(8j): `hir.HMakeSlice(ty, span, ref, 0, length)`.
+pub fn mk_make_slice(ck: &mut Checker, ty: TypeId, sp: Span, r: ExprId, length: u64) Abort!ExprId {
+    let n = i64.try_from(length)?
+    ck.hir.add_expr(ty, sp, HExprKind.MakeSlice(hir.HMakeSlice { ptr: r, start: 0, length: n }))
+}
+
+/// TEMP(8j): `hir.HBlock(ty, span, [HExprStmt(span, e)], tail, span, False)`.
+pub fn mk_block_then(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId, tail: ExprId) Abort!ExprId {
+    let s = h.add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: e }))?
+    mk_block_of(h, ty, sp, &[s], tail)
+}
+
+/// `hir.HBlock(ty, span, stmts, tail, span, False)`.
+pub fn mk_block_of(
+    h: &mut Hir,
+    ty: TypeId,
+    sp: Span,
+    stmts: []hir.StmtId,
+    tail: ExprId,
+) Abort!ExprId {
+    let r = h.typed_run(hir.StmtId, stmts)?
+    let blk = hir.HBlock {
+        stmts: r,
+        tail: Some(tail),
+        end_span: sp,
+        is_unsafe: false,
+        macro_origin: None
+    }
+    h.add_expr(ty, sp, HExprKind.Block(blk))
+}
+
+/// TEMP(8j): `hir.HErrWiden(ty, span, e)`.
+pub fn mk_err_widen(h: &mut Hir, ty: TypeId, sp: Span, e: ExprId) Abort!ExprId {
+    h.add_expr(ty, sp, HExprKind.ErrWiden(hir.HErrWiden { expr: e }))
+}
+
+/// TEMP(8h): `self.hfn.ret` if a function is being checked.
+pub fn hfn_ret(ck: &mut Checker, bc: &mut BodyChecker) ?TypeId {
+    if bc.v.hfn is None { return None }
+    match ck.hir.fn_of(bc.v.hfn) {
+        Some(f) => Some(f.ret),
+        None => None,
+    }
+}
+
+/// TEMP(8h): `self.sym.error_set` (None without `self.sym`).
+pub fn sym_error_set(res: &mut Resolve, vars: &mut BodyVars) ?TypeId {
+    let bsym = vars.sym ?? return None
+    let x = res.sym(bsym) ?? return None
+    match x.kind {
+        resolve.SymKind.Fn(f) => f.error_set,
+        _ => None,
+    }
+}
+
+/// TEMP(8h): `self.closure_struct is not None`.
+pub fn in_closure(closure: &mut BodyClosure) bool { closure.struct_ty.is_some() }
+
+/// TEMP(8h): pushes `self.c.type_topics` onto `self.topics` and sets
+/// `bc.closure.topic` (see_type_topics' body).
+pub fn take_type_topics(ck: &mut Checker, closure: &mut BodyClosure) Abort!void {
+    for t in ck.lent.topics.as_slice() {
+        if closure.topics.push(t) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    closure.topic_on = ck.lent.closure_topic_on
+    closure.topic = ck.lent.closure_topic
+    Ok()
+}
+
+/// TEMP(8h): `self.c.lowerable = False`.
+pub fn set_not_lowerable(ck: &mut Checker) void { ck.v.lowerable = false }
+
+/// `char_lit_help(h, target)` as a pool text when `h` is a char / byte
+/// literal (`HIntLit.is_char`), else None.  The message buffer is kept.
+pub fn char_lit_help(ck: &mut Checker, e: ExprId, target: TypeId) Abort!?Text {
+    let (v, is_char) = int_lit(ck, e) ?? return Ok(None)
+    if not is_char { return Ok(None) }
+    let lit_ty = match ck.hir.expr(e) {
+        Some(x) => x.ty,
+        None => return Ok(None),
+    }
+    errdefer var saved = List(u8).init(ck.alloc)
+    saved.extend_from_slice(&ck.reports.buf)?
+    ck.reports.buf.clear()
+    let value = u32.try_from(v.mag) ?? 0
+    let r = match helpers.char_lit_help(ck, lit_ty, value, target) {
+        Ok(_) => take(ck),
+        Err(x) => Err(x),
+    }
+    ck.reports.buf.clear()
+    let back = ck.reports.buf.extend_from_slice(&saved)
+    saved.deinit()
+    back?
+    Ok(Some(r?))
+}
+
+/// TEMP(8h): appends `str(v)` of an integer value.
+pub fn say_int(ck: &mut Checker, v: IntVal) Abort!void {
+    put_bound(&mut ck.reports.buf, types.Bound { neg: v.neg, mag: v.mag })
+}
+
+/// TEMP(8h): `source_text(span)` has a newline or is longer than 30 bytes.
+pub fn source_text_long(ds: &mut Diagnostics, sp: Span) bool {
+    let text = ds.file_text(sp.file)
+    let src = text.slice(sp.start as usize, sp.end as usize) ?? ""
+    if src.len > 30 { return true }
+    for c in src {
+        if c == 10 { return true }
+    }
+    false
+}
+
+/// TEMP(8h): appends `R.hkey_name(name)` of a struct field name.
+pub fn say_hkey_name(ck: &mut Checker, name: Text) Abort!void {
+    defer var nb = List(u8).init(ck.alloc)
+    if nb.extend_from_slice(resolve.hkey_name(ck.ts.text(name))) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    say(ck, &nb)
+}
+
+/// TEMP(8i): `self.closed_mismatch(h, target)` (8s).
+pub fn closed_mismatch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ExprId,
+    target: TypeId,
+) Abort!bool { fnbody.closed_mismatch(ck, bc, e, target) }
+
+/// TEMP(8i): `self.owns(t)`.
+pub fn owns(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) Abort!bool {
+    Ok(fnbody.owns(ck, bc, t))
+}
+
+/// TEMP(8i): appends `self.owner_where(t)`.
+pub fn say_owner_where(ck: &mut Checker, t: TypeId) Abort!void {
+    if fnbody.owner_where(ck, t).len == 11 { return say(ck, "its package") }
+    say(ck, "its defining module")
+}
+
+/// Appends `defining_module_help(t, PRE + t + POST)`: the operation names the type.
+pub fn say_defining_module_help_of(ck: &mut Checker, t: TypeId, pre: []u8, post: []u8) Abort!void {
+    say(ck, pre)?
+    say_ty(ck, t)?
+    say(ck, post)?
+    let w = take(ck)?
+    errdefer var wb = List(u8).init(ck.alloc)
+    wb.extend_from_slice(ck.ds.get_text(w))?
+    let h = fnbody.defining_module_help(ck, t, &wb)?
+    wb.deinit()
+    say_text(ck, h)
+}
+
+/// TEMP(8h): `self.c.variants_visible(t)`.
+pub fn variants_visible(ck: &mut Checker, t: TypeId) Abort!bool {
+    Ok(visibility.variants_visible(ck, t))
+}
+
+/// TEMP(8h): appends `R.package_label(module)` of a type's module, or
+/// returns false when the type has no `ModuleScope`.
+pub fn say_package_label(ck: &mut Checker, t: TypeId) Abort!bool {
+    let m = type_module(ck, t) ?? return Ok(false)
+    let l = package_label(ck, m)?
+    say_text(ck, l)?
+    Ok(true)
+}
+
+pub fn type_module(ck: &Checker, t: TypeId) ?ids.ModId {
+    if ck.ts.struct_of(t) is Some(x) {
+        return x.module
+    }
+    match ck.ts.enum_of(t) {
+        Some(x) => x.module,
+        None => None,
+    }
+}
+
+/// TEMP(8h): appends the type's `module.path`, or returns false.
+pub fn say_module_path(ck: &mut Checker, t: TypeId) Abort!bool {
+    let m = type_module(ck, t) ?? return Ok(false)
+    let ms = *(ck.res.module(m) ?? return Ok(false))
+    say_text(ck, ms.path)?
+    Ok(true)
+}
+
+/// TEMP(8h): the span of a nominal type's declaration.
+pub fn type_span(ck: &mut Checker, t: TypeId) ?Span {
+    if ck.ts.struct_of(t) is Some(st) {
+        return span_of(ck, st.span)
+    }
+    match ck.ts.enum_of(t) {
+        Some(en) => span_of(ck, en.span),
+        None => None,
+    }
+}
+
+/// TEMP(8h): the span of field `k` of struct `t`.
+pub fn field_span(ck: &mut Checker, t: TypeId, k: u32) ?Span {
+    match ck.ts.struct_of(t) {
+        Some(st) => match st.fields.get(k as usize) {
+            Some(f) => span_of(ck, f.span),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// `self.c.embed_path(src, it) is not None`.
+pub fn has_embed_path(ck: &mut Checker, src: TypeId, it: TypeId) Abort!bool {
+    var path = List(u32).init(ck.alloc)
+    let r = iface_build.embed_path(ck, src, it, &mut path)
+    path.deinit()
+    r
+}
+
+/// TEMP(8j methods): `self.mutability_help(h)` as a pool text.
+pub fn mutability_help(ck: &mut Checker, bc: &mut BodyChecker, e: ExprId) Abort!?Text {
+    Ok(Some(methods_recv.mutability_help(ck, bc, e)?))
+}
+
+/// `self.view_operand(h, mut, what)` (views.charmi).
+pub fn view_operand(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ExprId,
+    mut_: bool,
+    what: []u8,
+) Abort!ExprId {
+    let w = txt(ck, what)?
+    views.view_operand(ck, bc, e, mut_, w, None)
+}
+
+/// TEMP(8j closures): `capture_field_name(h) is not None`.
+pub fn is_capture_field(ck: &mut Checker, e: ExprId) bool {
+    closures.capture_field_name(ck, e).is_some()
+}
+
+/// `check_borrow`'s `lit_topic`: the topic `_` (an `ast.Name`) refers to
+/// when that topic's value is a literal (its index in `bc.closure.topics`).
+pub fn literal_topic_of(ar: &mut Ast, closure: &mut BodyClosure, operand: NodeId) ?u32 {
+    let n = *(ar.get(ast.NodeId { i: operand }) ?? return None)
+    match n.kind {
+        ast.Kind.Name(nm) => {
+            if ar.name(nm.ident) != "_" { return None }
+            let k = topic_of(closure, nm.hygiene) ?? return None
+            let t = closure.topics.get(k as usize) ?? return None
+            if t.literal is None { return None }
+            Some(k)
+        },
+        _ => None,
+    }
+}
+
+/// TEMP(8k): `self.literal_topic_place(topic, span, hint)`.
+pub fn literal_topic_place(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    topic: u32,
+    operand: NodeId,
+    hint: ?TypeId,
+) Abort!ExprId {
+    let sp = node_span(ck, operand)
+    trycoalesce_pipe.literal_topic_place(ck, bc, topic, sp, hint)
+}
+
+/// `h` is `HVectorOp('extract')` and the unparenthesized operand is an
+/// `ast.Index` (check_borrow's T1009).
+pub fn is_lane_extract(ck: &mut Checker, e: ExprId, operand: NodeId) bool {
+    let is_index = match ck.ast.get(ast.NodeId { i: operand }) {
+        Some(n) => match n.kind {
+            ast.Kind.Index(_) => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if not is_index { return false }
+    match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            hir.HExprKind.VectorOp(v) => ck.ds.get_text(v.op) == "extract",
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// `h` is an `HMetaValue`, or an `HMeta` with a field op (D-173).
+pub fn is_meta_value(ck: &mut Checker, e: ExprId) bool {
+    match ck.hir.expr(e) {
+        Some(x) => match x.kind {
+            hir.HExprKind.MetaValue(_) => true,
+            hir.HExprKind.Meta(m) => paths.is_meta_field_op(ck.ds.get_text(m.op)),
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The help on a T0001 or T0006 where `h`, a `for` loop variable counting over two untyped literals (or arithmetic on
+/// one, `i + 1`), meets the integer type `target`: why the loop gave it its type, and the fix (decision ergo-infer).
+/// None for any other value.
+pub fn literal_range_help(ck: &mut Checker, h: ExprId, target: TypeId) Abort!?Text {
+    let (name, v) = range_var(ck, h)? ?? return Ok(None)
+    if not v.literal { return Ok(None) }
+    say(ck, "`")?
+    say_text(ck, name)?
+    if v.indexed {
+        say(
+            ck,
+            "` is a `usize` because the loop body indexes with it (its bounds are untyped literals); convert it: `",
+        )?
+        say_text(ck, name)?
+        say(ck, ".truncate(")?
+        say_ty(ck, target)?
+        say(ck, ")` (decision ergo-infer)")?
+    } else {
+        say(
+            ck,
+            "` is an `i32`, the default type of its untyped bounds; give a bound the type you need: `for ",
+        )?
+        say_text(ck, name)?
+        say(ck, " in ")?
+        say_typed_range(ck, v, target)?
+        say(ck, "` (decisions D-003, ergo-infer)")?
+    }
+    Ok(Some(take(ck)?))
+}
+
+/// The loop's bounds `lo..hi` with one of them suffixed by `t` (`0usize..5`, `0..5usize`), or `0usize..hi` when
+/// neither is a plain literal (`0..N`, `A..B` of comptime constants).
+pub fn say_typed_range(ck: &mut Checker, v: RangeVar, t: TypeId) Abort!void {
+    let lo_plain = is_plain_literal(&mut ck.ds, v.lo)
+    let hi_plain = not lo_plain and is_plain_literal(&mut ck.ds, v.hi)
+    if lo_plain or not hi_plain {
+        if lo_plain { say_source(ck, v.lo)? } else { say(ck, "0")? }
+        say_ty(ck, t)?
+        say(ck, "..")?
+        say_source(ck, v.hi)?
+    } else {
+        say_source(ck, v.lo)?
+        say(ck, "..")?
+        say_source(ck, v.hi)?
+        say_ty(ck, t)?
+    }
+    Ok()
+}
+
+/// The source at `sp` is a decimal literal a type suffix can follow (`5`, `1_000`).
+pub fn is_plain_literal(ds: &mut Diagnostics, sp: Span) bool {
+    let src = span_source(ds, sp)
+    if src.len == 0 { return false }
+    for c in src {
+        if not lexer.is_digit(c) and c != b'_' { return false }
+    }
+    true
+}
+
+/// The longest name or field path a help repeats (`xs.len`); a longer one reads better as `<value>.len`.
+pub const MAX_HELP_PATH_LEN: usize = 30
+
+/// The source at `sp` is a short name or field path (`xs`, `self.rows`) that `.len` can follow in a help.
+pub fn is_plain_path(ds: &mut Diagnostics, sp: Span) bool {
+    let src = span_source(ds, sp)
+    if src.len == 0 or src.len > MAX_HELP_PATH_LEN { return false }
+    for c in src {
+        if not lexer.is_ident_char(c) and c != b'.' { return false }
+    }
+    true
+}
+
+/// The source text at `sp` (empty when the span is out of its file).
+pub fn span_source(ds: &mut Diagnostics, sp: Span) []u8 {
+    let text = ds.file_text(sp.file)
+    text.slice(sp.start as usize, sp.end as usize) ?? ""
+}
+
+/// The help on a T0001 where the index `h` has the integer type `ty`, not `usize` (decision range-index-help): for a
+/// `for` loop variable, why it has its type and the loop that counts in `usize` over `container`, the indexed value;
+/// for another local, where to type it; else the conversion.
+pub fn index_help(ck: &mut Checker, h: ExprId, ty: TypeId, container: Span) Abort!Text {
+    if literal_range_help(ck, h, types.USIZE)? is Some(t) { return Ok(t) }  // `xs.get(i)` over `0..5`
+    let sp = hspan(ck, h)
+    if range_var(ck, h)? is Some((name, v)) {
+        say(ck, "`")?
+        say_text(ck, name)?
+        say(ck, "` is `")?
+        say_ty(ck, ty)?
+        say(ck, "` like its bounds `")?
+        say_source(ck, v.lo)?
+        say(ck, "..")?
+        say_source(ck, v.hi)?
+        say(ck, "`; make its bounds `usize`")?
+        if is_plain_literal(&mut ck.ds, v.lo) {
+            say(ck, " (`for ")?
+            say_text(ck, name)?
+            say(ck, " in ")?
+            say_source(ck, v.lo)?
+            say(ck, "..")?
+            if is_plain_path(&mut ck.ds, container) {
+                say_source(ck, container)?
+            } else {
+                say(ck, "xs")?
+            }
+            say(ck, ".len`)")?
+        }
+        say(ck, ", or convert the index: `")?
+    } else if local_ref_name(ck, h) is Some(name) {
+        say(ck, "`")?
+        say_text(ck, name)?
+        say(ck, "` is `")?
+        say_ty(ck, ty)?
+        say(ck, "`; declare it a `usize` (`")?
+        say_text(ck, name)?
+        say(ck, ": usize`), or convert the index: `")?
+    } else {
+        say(ck, "convert it: `")?
+    }
+    say_as_usize(ck, sp)?
+    say(ck, "` (decisions D-020, range-index-help)")?
+    take(ck)
+}
+
+/// `e as usize` for the source at `sp`, parenthesized when it is more than one token (`(i + 1) as usize`).
+pub fn say_as_usize(ck: &mut Checker, sp: Span) Abort!void {
+    let src = span_source(&mut ck.ds, sp)
+    var spaced = false
+    for c in src {
+        if c == 32 { spaced = true }
+    }
+    if spaced { say(ck, "(")? }
+    say_source(ck, sp)?
+    if spaced { say(ck, ")")? }
+    say(ck, " as usize")
+}
+
+/// The name of the local `h` reads, if it is a plain local reference.
+pub fn local_ref_name(ck: &mut Checker, h: ExprId) ?Text {
+    var cur = h
+    loop {
+        let kind = match ck.hir.expr(cur) { Some(x) => x.kind, None => return None }
+        match kind {
+            HExprKind.LocalRef(r) => return match ck.hir.local(r.local) {
+                Some(l) => Some(l.name),
+                None => None,
+            },
+            HExprKind.Coerce(c) => { cur = c.expr },  // a `Range(i32, 1, 5)` local read as `i32`
+            _ => return None,
+        }
+    }
+}
+
+/// The `for` range loop variable `h` reads, directly or as an operand of arithmetic (`i + 1`), with its name
+/// (`Scopes.range_vars`).
+pub fn range_var(ck: &mut Checker, h: ExprId) Abort!?(Text, RangeVar) {
+    defer var work = List(ExprId).init(ck.alloc)
+    work.push(h)?
+    while work.pop() is Some(cur) {
+        let kind = match ck.hir.expr(cur) { Some(x) => x.kind, None => continue }
+        match kind {
+            HExprKind.LocalRef(r) => {
+                let (name, at) = match ck.hir.local(r.local) {
+                    Some(l) => (l.name, l.span),
+                    None => continue,
+                }
+                for v in ck.scopes.range_vars.as_slice() {
+                    if contains(&v.binding, &at) { return Ok(Some((name, v))) }
+                }
+            },
+            HExprKind.Binary(b) => {
+                work.push(b.rhs)?
+                work.push(b.lhs)?
+            },
+            HExprKind.CheckedArith(b) => {
+                work.push(b.rhs)?
+                work.push(b.lhs)?
+            },
+            HExprKind.Coerce(c) => work.push(c.expr)?,  // `Range(usize, 0, 5)` read as `usize`
+            _ => {},
+        }
+    }
+    Ok(None)
+}

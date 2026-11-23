@@ -1,0 +1,308 @@
+import diagnostics.Abort
+import diagnostics.Span
+import sema.body.BodyChecker
+import sema.body.BodyPlaces
+import sema.body.IndexLog
+import sema.coerce.ExprId
+import sema.coerce.check_expr
+import sema.coerce.coerce
+import sema.coerce.hspan
+import sema.coerce.hty
+import sema.coerce.mk_addr_of
+import sema.coerce.mk_coerce
+import sema.coerce.mk_deref
+import sema.coerce.use_value
+import sema.coerce_support.closed_mismatch
+import sema.coerce_support.coerce_of_kind
+import sema.coerce_support.index_help
+import sema.coerce_support.mutability_help
+import sema.coerce_support.view_operand
+import sema.core
+import sema.ct.freeze
+import sema.ct.value.ObjId
+import sema.distinct
+import sema.expr
+import sema.fnbody
+import sema.helpers
+import sema.hir
+import sema.hir.HExprKind
+// coerce_borrow: split from coerce.charmi.
+import sema.hir_walk
+import sema.methods_recv.unique_reason
+import sema.paths
+import sema.state.Checker
+import sema.state_report.error_at
+import sema.state_say.say
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.state_values.CtVal
+import sema.state_values.const_object
+import sema.state_values.freeze_value
+import sema.types
+import sema.types.Ty
+import sema.types_kind.is_linear
+import sema.types_walk.holds_interior
+import sema.views
+import std.collections.List
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// Check `e` as a by-value operand; constants stay `comptime_int`; a
+/// `Range` value is used as its `T` (`decay`).
+pub fn operand_value(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    hint: ?TypeId,
+) Abort!ExprId {
+    let h = check_expr(ck, bc, e, hint)?
+    let h = use_value(ck, bc, h)?
+    decay(ck, h)
+}
+
+/// A `Range(T, lo, hi)` value used as an integer: the coercion to `T`
+/// (spec 3.4; phase 3b, decisions D-120).
+pub fn decay(ck: &mut Checker, h: ExprId) Abort!ExprId {
+    let ty = hty(ck, h)
+    let base = match ck.ts.kind(ty) {
+        Ty.Range(r) => r.base,
+        _ => return Ok(h),
+    }
+    if coerce_of_kind(ck, h, "range") is Some(inner) and hty(ck, inner) == base {
+        return Ok(inner)  // `T -> Range -> T`
+    }
+    let sp = hspan(ck, h)
+    mk_coerce(ck, base, sp, h, "range", false)
+}
+
+/// A call argument for a parameter of type `ty`: like `expr_to`, except
+/// that a `&mut T` place passed for a `&mut T` parameter is reborrowed
+/// (D-006), and must be reached uniquely (T0602, D-014).
+pub fn arg_to(ck: &mut Checker, bc: &mut BodyChecker, e: NodeId, ty: TypeId) Abort!ExprId {
+    var h = check_expr(ck, bc, e, Some(ty))?
+    let src = hty(ck, h)
+    let sp = hspan(ck, h)
+    let place = hir_walk.is_place(&ck.hir, &ck.ts, h)
+    match (ck.ts.kind(src), ck.ts.kind(ty)) {
+        (Ty.Ref(s), Ty.Ref(t)) => if place and s.mut_ and t.mut_ {
+            if unique_reason(ck, h)? is Some(reason) {
+                say(ck, "cannot reborrow `")?
+                paths.path_str(ck, h)?
+                say(ck, "` for this `&mut` argument")?
+                let m = take(ck)?
+                let d = mk_deref(&mut ck.hir, s.to, sp, h)?
+                let help = mutability_help(ck, bc, d)?
+                error_at(ck, "T0602", m, sp, reason, &[], &[], help)?
+            }
+            return coerce(ck, bc, h, Some(ty))
+        },
+        (Ty.Dyn(s), Ty.Dyn(t)) => if place and s.mut_ and t.mut_ and s.to == t.to {
+            // A mutable view passed for a `dyn I` parameter is reborrowed
+            // like a `&mut` (D-006), so it stays usable (D-201).
+            return view_operand(ck, bc, h, true, "this argument")
+        },
+        _ => {},
+    }
+    if views.arg_view(ck, bc, e, h, ty)? is Some(view) { return Ok(view) }  // `&mut x` for `dyn I`
+    if not shared_reborrow(ck, h, ty) { h = use_value(ck, bc, h)? }
+    coerce(ck, bc, h, Some(ty))
+}
+
+/// True if `coerce(h, ty)` makes a shared reborrow of the `&mut` place `h`
+/// (D-027, D-058): the `&mut` is not moved, so it stays usable.
+pub fn shared_reborrow(ck: &mut Checker, h: ExprId, ty: TypeId) bool {
+    let src = hty(ck, h)
+    let place = hir_walk.is_place(&ck.hir, &ck.ts, h)
+    match (ck.ts.kind(src), ck.ts.kind(ty)) {
+        (Ty.Dyn(s), Ty.Dyn(t)) => if place and s.mut_ and not t.mut_ and s.to == t.to {
+            return true  // `dyn I` -> `dyn &I` (phase 4h, decisions D-200)
+        },
+        (Ty.Slice(s), Ty.Slice(t)) => if place and s.mut_ {
+            return s.to == t.to  // `[]mut T` reborrowed (phase 5b)
+        },
+        _ => {},
+    }
+    let (pointee, smut) = match ck.ts.kind(src) {
+        Ty.Ref(s) => (s.to, s.mut_),
+        _ => return false,
+    }
+    if not place or not smut { return false }
+    match ck.ts.kind(ty) {
+        Ty.Ref(t) => not t.mut_ and pointee == t.to,
+        Ty.Slice(t) => match ck.ts.kind(pointee) {
+            Ty.Array(a) => not t.mut_ and a.elem == t.to,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `&h` (of type `rt`): the address of one read-only static holding `h`'s value when `h` is a
+/// constant expression (rvalue static promotion, decision const-ref-promotion), else a borrow of `h`.
+pub fn addr_or_promoted(
+    ck: &mut Checker,
+    rt: TypeId,
+    sp: Span,
+    h: ExprId,
+    mut_: bool,
+) Abort!ExprId {
+    if not mut_ and
+        not hir_walk.is_place(&ck.hir, &ck.ts, h) and
+        promote_const_ref(ck, rt, sp, h)? is Some(st) {
+        return Ok(st)
+    }
+    mk_addr_of(&mut ck.hir, rt, sp, h, mut_)
+}
+
+/// Rvalue static promotion (decision const-ref-promotion): `&e` of a constant expression `e` (literals, constants, and
+/// tuples, arrays, structs, enum cases and coercions of those) is the address of one read-only
+/// static holding `e`'s value, so the reference lives as long as the program:
+/// `fn name(k: usize) &[]u8 { TAB.get(k) ?? &"" }`.  None when `e` is not constant, its type is
+/// linear or has interior mutability, or it is not evaluated here (a definition check).
+pub fn promote_const_ref(ck: &mut Checker, rt: TypeId, sp: Span, h: ExprId) Abort!?ExprId {
+    if ck.v.defn_checks > 0 or ck.v.prechecking > 0 { return Ok(None) }
+    if not is_const_tree(ck, h)? { return Ok(None) }
+    let ty = hty(ck, h)
+    if is_linear(&mut ck.ts, ty)? or holds_interior(&ck.ts, ty)? { return Ok(None) }
+    let v = match helpers.literal_value(ck, h)? {
+        CtVal.V(v) => v,
+        CtVal.None => {
+            let label = ck.ds.text("this constant is promoted to a static")?
+            let Some(CtVal.V(v)) = fnbody.run_comptime(ck, h, sp, label)? else {
+                return Ok(None)
+            }
+            freeze_value(ck, v, ty, sp, label)? ?? return Ok(None)
+        },
+        _ => return Ok(None),
+    }
+    let obj = const_object(ck, ty, v)?
+    note_promoted_elem_spans(ck, obj, h)?
+    let st = ck.hir.add_expr(rt, sp, HExprKind.Static(hir.HStatic { obj: freeze.mo(obj) }))?
+    Ok(Some(st))
+}
+
+/// A promoted array literal's elements keep their source in the static
+/// object, as `sema.ct.eval.place` records for a temporary:
+/// `@compile_error_at(&xs[i], ..)` on `f(&[1, 2, 1])` reports at the element.
+pub fn note_promoted_elem_spans(ck: &mut Checker, obj: ObjId, h: ExprId) Abort!void {
+    let x = ck.hir.expr(h) ?? return Ok()
+    let HExprKind.ArrayLit(lit) = x.kind else { return Ok() }
+    for k in 0..lit.elems.len {
+        let e = ck.hir.exprs_of(lit.elems).get(k as usize) ?? return Err(Abort.Internal)
+        let sp = hspan(ck, *e)
+        ck.ct.values.set_elem_span(obj, k as i64, sp)?
+    }
+    Ok()
+}
+
+/// True when `h` is a constant expression `promote_const_ref` may promote: a literal, a
+/// constant's static data, or a tuple, array, struct (without interior mutability), enum case,
+/// slice or coercion whose parts are all constant.
+pub fn is_const_tree(ck: &mut Checker, h: ExprId) Abort!bool {
+    defer var todo = List(ExprId).init(ck.alloc)
+    todo.push(h)?
+    while todo.pop() is Some(e) {
+        if not is_const_node(ck, e) { return Ok(false) }
+        hir_walk.expr_children(&ck.hir, e, &mut todo)?
+    }
+    Ok(true)
+}
+
+/// True when `e` itself (not its parts) may be part of a constant expression (`is_const_tree`).
+pub fn is_const_node(ck: &Checker, e: ExprId) bool {
+    let x = ck.hir.expr(e) ?? return false
+    match x.kind {
+        HExprKind.IntLit(_) => true,
+        HExprKind.FloatLit(_) => true,
+        HExprKind.BoolLit(_) => true,
+        HExprKind.NullLit => true,
+        HExprKind.VoidLit => true,
+        HExprKind.StrLit(_) => true,
+        HExprKind.Static(_) => true,
+        HExprKind.Deref(d) => {
+            let b = ck.hir.expr(d.base) ?? return false
+            b.kind is HExprKind.Static(_)
+        },
+        HExprKind.StructLit(_) => match ck.ts.struct_of(x.ty) {
+            Some(s) => not s.interior,
+            None => true,
+        },
+        HExprKind.TupleLit(_) => true,
+        HExprKind.ArrayLit(_) => true,
+        HExprKind.ArrayRepeat(_) => true,
+        HExprKind.MakeEnum(_) => true,
+        HExprKind.MakeSlice(_) => true,
+        HExprKind.Coerce(_) => true,
+        _ => false,
+    }
+}
+
+/// An index or slice bound of the value at `container`: a `usize` (a constant stays an `HIntLit`).
+pub fn index_operand(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    container: Span,
+) Abort!ExprId {
+    match bc.places.index_log_mode {
+        IndexLog.Off => check_index_operand(ck, bc, e, container),
+        IndexLog.Record => {
+            let h = check_index_operand(ck, bc, e, container)?
+            bc.places.index_log.push((e, h))?
+            Ok(h)
+        },
+        IndexLog.Reuse => match logged_index(&bc.places, e) {
+            Some(h) => Ok(h),
+            None => check_index_operand(ck, bc, e, container),
+        },
+    }
+}
+
+/// The index checked for node `e` while `index_log_mode` was `Record`
+/// (the receiver's first check, D-2632).
+pub fn logged_index(places: &BodyPlaces, e: NodeId) ?ExprId {
+    var i = places.index_log.len()
+    while i > 0 {
+        i -= 1
+        let (n, h) = *(places.index_log.get(i) ?? return None)
+        if n == e { return Some(h) }
+    }
+    None
+}
+
+pub fn check_index_operand(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    container: Span,
+) Abort!ExprId {
+    let h = operand_value(ck, bc, e, Some(types.USIZE))?
+    let ty = hty(ck, h)
+    let sp = hspan(ck, h)
+    if core.is_err(ty) { return Ok(h) }
+    if ty == types.COMPTIME_INT { return coerce(ck, bc, h, Some(types.USIZE)) }
+    if ty == types.NEVER { return mk_coerce(ck, types.USIZE, sp, h, "never", false) }
+    if distinct.refuse_secret(ck, ty, distinct.SecretUse.Index, sp)? {
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    if ty != types.USIZE {
+        if closed_mismatch(ck, bc, h, types.USIZE)? {
+            return expr.err_expr(&mut ck.hir, sp)  // phase 4g (D-199)
+        }
+        say(ck, "mismatched types: an index must be `usize`, found `")?
+        say_ty(ck, ty)?
+        say(ck, "`")?
+        let m = take(ck)?
+        say(ck, "expected `usize`")?
+        let l = take(ck)?
+        let hp = index_help(ck, h, ty, container)?
+        error_at(ck, "T0001", m, sp, l, &[], &[], Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    Ok(h)
+}
+
+pub fn is_linear_of(ck: &mut Checker, h: ExprId) Abort!bool {
+    let t = hty(ck, h)
+    is_linear(&mut ck.ts, t)
+}

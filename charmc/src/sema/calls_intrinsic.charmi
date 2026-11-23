@@ -1,0 +1,325 @@
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.resolve
+import sema.body.BodyChecker
+import sema.body.BodyVars
+import sema.build
+import sema.calls.call_info
+import sema.calls.give_up
+import sema.calls.label
+import sema.calls.report
+import sema.calls.sub_or_zero
+import sema.calls_args.t0101
+import sema.calls_info.fn_info
+import sema.calls_info.hfn_param
+import sema.coerce
+import sema.coerce.ExprId
+import sema.coerce_borrow
+import sema.core
+import sema.ct_for
+import sema.ct_for_support
+import sema.declare_fns
+import sema.expr
+import sema.fnbody
+import sema.hir
+import sema.hir.HExprKind
+import sema.layout_checks
+// calls_intrinsic: split from calls.charmi.
+import sema.macro_body
+import sema.macro_check
+import sema.reflect_body
+import sema.reflect_runtime.check_runtime_intrinsic
+import sema.reflect_runtime.check_typed_intrinsic
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty_plain
+import sema.state_say.take
+import sema.types
+import sema.types.Ty
+import sema.types_preds.is_code_type
+import sema.types_preds.is_float
+import sema.types_preds.is_integer
+import sema.untaken_hooks.diag_items_len
+import sema.untaken_hooks.error_count
+import sema.untaken_hooks.finish_comptime
+import sema.untaken_nodes.runtime_value_hir
+import sema.variants_util.arg
+import std.collections.List
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// A call of a std intrinsic (D-173): `hir.HMeta`, evaluated by the
+/// interpreter; C0003 in run-time code.
+pub fn check_intrinsic_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!ExprId {
+    let c = call_info(&mut ck.ast, e)
+    let fi = fn_info(ck, sym)
+    let hfn = fi.hfn ?? return give_up(ck, bc, c.args, c.span)
+    if intrinsic_name(ck, sym) == "meta.build" and pre.len == 0 {
+        return build.check_build(ck, bc, e)  // the reflective constructor (D-1760)
+    }
+    if intrinsic_name(ck, sym) == "meta.build_variant" and pre.len == 0 {
+        return build.check_build_variant(ck, bc, e)  // the reflective variant constructor (D-2778)
+    }
+    if intrinsic_dispatch(ck, bc, e, sym, pre)? is Some(h) { return Ok(h) }  // typed / run-time intrinsics
+    let given = (pre.len.truncate(u32)) +% c.args.len
+    let want = fi.nparams
+    if given != want {
+        t0101(
+            ck,
+            fi.qual_name,
+            "",
+            want,
+            given,
+            c.args,
+            sub_or_zero(want, pre.len.truncate(u32)),
+            c.span,
+        )?
+        return give_up(ck, bc, c.args, c.span)
+    }
+    let is_fmt = intrinsic_name(ck, sym) == "meta.fmt"
+    if not expr.in_comptime(&bc.ct) and
+        declare_fns.is_ct_string_intrinsic(intrinsic_name(ck, sym)) {
+        return ct_string_call(ck, bc, e, sym, pre, hfn)
+    }
+    if not expr.in_comptime(&bc.ct) {
+        if is_code_type(&ck.ts, fi.ret) {
+            macro_check.report_splice_later(ck, sym, c.span)?
+        } else {
+            say(ck, "`")?
+            say_text(ck, fi.qual_name)?
+            say(ck, "` makes a `")?
+            say_ty_plain(ck, fi.ret)?
+            say(ck, "`, which exists only at compile time")?
+            let m = take(ck)?
+            let l = label(ck, "used in run-time code")?
+            let hp = label(
+                ck,
+                "call it from a macro or other comptime code (spec 6.4, decisions D-185)",
+            )?
+            report(ck, "C0003", m, c.span, l, Some(hp))?
+        }
+        return give_up(ck, bc, c.args, c.span)
+    }
+    meta_call(ck, bc, e, sym, pre, hfn, is_fmt)
+}
+
+/// The `hir.HMeta` of an intrinsic call `e` in comptime code, its
+/// arguments checked against the declaration `hfn`.
+pub fn meta_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+    hfn: hir.FnId,
+    is_fmt: bool,
+) Abort!ExprId {
+    let c = call_info(&mut ck.ast, e)
+    let fi = fn_info(ck, sym)
+    defer var args = List(ExprId).init(ck.alloc)
+    for p in pre { args.push(p)? }
+    var ok = true
+    var i = pre.len.truncate(u32)
+    for k in 0..c.args.len {
+        let a = arg(ck, c.args, k)
+        let (pt, _) = hfn_param(&mut ck.hir, hfn, i)
+        var h: ExprId = 0
+        if pt == types.ANY_VALUE and is_fmt {
+            // Any comptime value; the interpreter says which it cannot show.
+            h = coerce_borrow.operand_value(ck, bc, a, None)?
+            if core.is_err(coerce.hty(ck, h)) {
+                ok = false
+            } else {
+                h = coerce.use_value(ck, bc, h)?
+            }
+        } else if pt == types.ANY_VALUE {
+            h = coerce_borrow.operand_value(ck, bc, a, None)?
+            let t = coerce.hty(ck, h)
+            if core.is_err(t) {
+                ok = false
+            } else {
+                let lit_ok = is_integer(&ck.ts, t) or
+                    t == types.COMPTIME_INT or
+                    is_float(&ck.ts, t) or
+                    t == types.COMPTIME_FLOAT or
+                    t == types.BOOL or
+                    match ck.ts.kind(t) {
+                        Ty.Range(_) => true,
+                        _ => false,
+                    } or
+                    core.is_byte_string(&ck.ts, t)
+                if not lit_ok {
+                    say(ck, "`")?
+                    say_text(ck, fi.qual_name)?
+                    say(ck, "` cannot make a literal from a value of type `")?
+                    say_ty_plain(ck, t)?
+                    say(ck, "`")?
+                    let m = take(ck)?
+                    let l = label(ck, "not an integer, float, `bool` or string")?
+                    let hp = label(
+                        ck,
+                        "`std.meta.lit(v)` makes one literal token from an integer, a float, a `bool` or a `[]u8` (decisions D-173)",
+                    )?
+                    report(ck, "M0004", m, c.span, l, Some(hp))?
+                    ok = false
+                }
+                h = coerce.use_value(ck, bc, h)?
+            }
+        } else {
+            h = coerce.expr_to(ck, bc, a, pt)?
+            let t = coerce.hty(ck, h)
+            if core.is_err(t) { ok = false }
+        }
+        args.push(h)?
+        i +%= 1
+    }
+    if not ok {
+        return expr.err_expr(&mut ck.hir, c.span)
+    }
+    var ret = fi.ret
+    if declare_fns.is_annotation_intrinsic(intrinsic_name(ck, sym)) and c.args.len > 0 {
+        // `?A` for the annotation type `A`, the last argument (D-1760).
+        let last = arg(ck, c.args, c.args.len - 1)
+        let ann = fnbody.eval_type(ck, bc, ast.NodeId { i: last })?
+        if core.is_err(ann) { return expr.err_expr(&mut ck.hir, c.span) }
+        ret = layout_checks.option_of(ck, ann)?
+    }
+    mk_meta(ck, &mut bc.v, ret, c.span, sym, &args)
+}
+
+/// The std intrinsic `sym` stands for (`meta.lit`, ..), "" for none.
+pub fn intrinsic_name(ck: &mut Checker, sym: SymId) []u8 {
+    match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => ck.ds.get_text(f.intrinsic),
+            _ => "",
+        },
+        None => "",
+    }
+}
+
+/// A comptime-string intrinsic's call in run-time code: checked as a
+/// comptime region (its arguments must be comptime values, C0003
+/// otherwise), evaluated once and replaced by the frozen string, as
+/// `comptime { call }` would be (D-1751).
+pub fn ct_string_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+    hfn: hir.FnId,
+) Abort!ExprId {
+    let sp = call_info(&mut ck.ast, e).span
+    let saved = ct_for_support.enter_ct_region(ck, bc)?
+    let first = diag_items_len(&mut ck.ds)
+    let errors_before = error_count(&mut ck.ds)
+    let is_fmt = intrinsic_name(ck, sym) == "meta.fmt"
+    let h = meta_call(ck, bc, e, sym, pre, hfn, is_fmt)
+    ct_for_support.leave_ct_region(bc, saved)?
+    let call = h?
+    let res = finish_comptime(ck, call, first, errors_before, sp, "evaluating this call")?
+    if not res.ok { return expr.err_expr(&mut ck.hir, sp) }
+    runtime_value_hir(ck, res, sp, "the value of this call")
+}
+
+/// A Charmi function named without a call is a `fn` value (D-090); not an
+/// `unsafe fn`, a comptime one, or `main`.
+/// Appends a closure that calls the intrinsic `text` with its own types, as
+/// `fn (x: f64) f64 { float.sqrt(x) }` (a closure with no expected `fn` type needs them).
+pub fn say_intrinsic_wrapper(
+    ck: &mut Checker,
+    hfn: hir.FnId,
+    nparams: u32,
+    ret: TypeId,
+    text: Text,
+) Abort!void {
+    say(ck, "fn (")?
+    for k in 0..nparams {
+        if k > 0 { say(ck, ", ")? }
+        say(ck, wrapper_param(k, nparams))?
+        say(ck, ": ")?
+        let (pt, _) = hfn_param(&mut ck.hir, hfn, k)
+        say_ty_plain(ck, pt)?
+    }
+    say(ck, ") ")?
+    say_ty_plain(ck, ret)?
+    say(ck, " { ")?
+    say_text(ck, text)?
+    say(ck, "(")?
+    for k in 0..nparams {
+        if k > 0 { say(ck, ", ")? }
+        say(ck, wrapper_param(k, nparams))?
+    }
+    say(ck, ") }")
+}
+
+// `x` for a single parameter, else `a`, `b`, .. (`p` past the fourth).
+pub fn wrapper_param(k: u32, nparams: u32) []u8 {
+    if nparams == 1 { return "x" }
+    match k {
+        0 => "a",
+        1 => "b",
+        2 => "c",
+        3 => "d",
+        _ => "p",
+    }
+}
+
+/// `check_intrinsic_call`'s typed / run-time intrinsics (sema.py
+/// ~14258-14261): Some for a `TYPED_INTRINSICS` / `RUNTIME_INTRINSICS`
+/// name.  TEMP(8r): the `HMeta` below (`mk_meta`).
+pub fn intrinsic_dispatch(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    sym: SymId,
+    pre: []ExprId,
+) Abort!?ExprId {
+    let it = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic,
+            _ => return Ok(None),
+        },
+        None => return Ok(None),
+    }
+    let name = ck.ds.get_text(it)
+    let typed = reflect_body.is_typed_intrinsic(name)
+    let runtime = reflect_body.is_runtime_intrinsic(name)
+    if typed { return Ok(Some(check_typed_intrinsic(ck, bc, e, sym, pre)?)) }  // phase 5.3
+    if runtime { return Ok(Some(check_runtime_intrinsic(ck, bc, e, sym, pre)?)) }
+    Ok(None)
+}
+
+// From check_intrinsic_call's tail (sema.py:14306).
+/// `hir.HMeta(hfn.ret, e.span, sym.intrinsic, args, "", self.hygiene_ctx())`.
+pub fn mk_meta(
+    ck: &mut Checker,
+    vars: &mut BodyVars,
+    ty: TypeId,
+    sp: Span,
+    sym: SymId,
+    args: []ExprId,
+) Abort!ExprId {
+    let op = match ck.res.sym(sym) {
+        Some(s) => match s.kind {
+            resolve.SymKind.Fn(f) => f.intrinsic,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    let ctx = sema.macro_body.hygiene_ctx(ck, vars)
+    let run = ck.hir.expr_run(args)?
+    ck.hir.add_expr(ty, sp, HExprKind.Meta(hir.HMeta { op: op, args: run, kind: EMPTY, ctx: ctx }))
+}

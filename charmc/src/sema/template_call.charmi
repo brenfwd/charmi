@@ -18,14 +18,20 @@ import sema.body.BodyChecker
 import sema.body.BodyPats
 import sema.body.ScopeId
 import sema.calls
+import sema.calls_args
+import sema.calls_info
 import sema.coerce
 import sema.coerce as rc
+import sema.coerce_borrow
 import sema.constrained
 import sema.consts
 import sema.core
 import sema.ct.keys
 import sema.ct.value.Value
 import sema.ct_for
+import sema.ct_for_features
+import sema.ct_for_infer
+import sema.ct_for_opaque
 import sema.ct_misc
 import sema.error_sets
 import sema.expr
@@ -174,7 +180,7 @@ const Call = struct {
     sym: SymId,
     x: resolve.Symbol,
     d: ast.FnDecl,
-    fi: calls.FnInfo,
+    fi: calls_info.FnInfo,
     cargs: Args,
     /// the operands the caller already evaluated (a method call's receiver)
     pre: List(ExprId),
@@ -267,7 +273,7 @@ fn template_call_from(
         },
         None => return Err(Abort.Internal),
     }
-    let fi = calls.fn_info(ck, sym)
+    let fi = calls_info.fn_info(ck, sym)
     let call = calls.call_info(&mut ck.ast, e)
     let owner: ?TypeId = match x.kind {
         SymKind.Fn(f) => f.owner,
@@ -393,7 +399,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     var total = c.pre.len() +% c.args.len()
     let np = c.params.len()
     let has_rest = calls.rest_index(ck, c.sym).is_some()
-    if has_rest and not calls.rest_call_ok(ck, c.e.i, c.sym)? {
+    if has_rest and not calls_args.rest_call_ok(ck, c.e.i, c.sym)? {
         return expr.err_expr(&mut ck.hir, c.espan)
     }
     if has_rest and total +% 1 < np {
@@ -434,7 +440,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     if c.opaque and bc.v.precheck and not ret_type {
         if precheck_opaque_call(ck, bc, c, display, short)? is Some(o) { return Ok(o) }
     }
-    if not calls.callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
+    if not calls_info.callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
         return fail_call(ck, bc, c)  // T1006 (phase 5.3)
     }
     let inst = instantiate_callee(ck, bc, c, display, short)? ?? return fail_call(ck, bc, c)
@@ -443,7 +449,7 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     if not calls.ensure_signature_sets(ck, inst.sym, c.espan, is_pending)? {
         for a in c.runtime.as_slice() {
             if found_pre(&c.prechecked, a).is_none() {
-                let _ = rc.arg_to(ck, bc, a.i, core.ERR)?
+                let _ = coerce_borrow.arg_to(ck, bc, a.i, core.ERR)?
             }
         }
         return expr.err_expr(&mut ck.hir, c.espan)
@@ -499,9 +505,9 @@ fn report_rest_arity(ck: &mut Checker, c: &Call, total: usize) Abort!void {
 /// and `c.type_given`.
 fn infer_comptime_args(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!void {
     var dropped: usize = 0
-    let droppable = ct_for.trailing_defaults_of(ck, c.d)
+    let droppable = ct_for_infer.trailing_defaults_of(ck, c.d)
     while not c.mapped and dropped <= droppable {
-        c.mapped = ct_for.inferred_type_args(
+        c.mapped = ct_for_infer.inferred_type_args(
             ck,
             c.d,
             c.pre.len(),
@@ -569,7 +575,7 @@ fn report_arity(
         say(ck, &hb)?
         if has_defaults {
             if wrote { say(ck, "; ")? }
-            calls.say_defaults(ck, c.sym, defaults_from.truncate(u32), np.truncate(u32))?
+            calls_args.say_defaults(ck, c.sym, defaults_from.truncate(u32), np.truncate(u32))?
         }
         help = Some(take(ck)?)
     }
@@ -677,7 +683,7 @@ fn bind_rest_param(
         return Ok()
     }
     let first = u32.try_from(i -% c.pre.len())?
-    let (v, rsp) = calls.rest_slice(ck, bc, c.e.i, first, c.sym, ety)? ?? {
+    let (v, rsp) = calls_args.rest_slice(ck, bc, c.e.i, first, c.sym, ety)? ?? {
         c.ok = false
         return Ok()
     }
@@ -727,7 +733,7 @@ fn bind_left_out_type(
     // `comptime S: Source` left out (lane infer-type-args): the inferred type must satisfy `Source`.
     // (a closure bound is a `fn` type, no interface: checked by `left_out_type`)
     var lcons: ?TypeId = None
-    if ct_for.closure_bound(ck, &c.params, i).is_none() {
+    if ct_for_infer.closure_bound(ck, &c.params, i).is_none() {
         lcons = left_out_constraint(ck, bound, p.ty)?
     }
     var bcons: ?TypeId = None
@@ -781,7 +787,7 @@ fn eval_param_type(
     if ck.insts.param_types_evaluating().insert(key) is Err(_) {
         return Err(Abort.Internal)
     }
-    let is_bound = ct_for.closure_bound(ck, &c.params, i).is_some()
+    let is_bound = ct_for_infer.closure_bound(ck, &c.params, i).is_some()
     let prev = enter(ck, c.x.module)
     let pr = if is_bound {
         closure_bound_type_in(ck, p.ty, c.owner, c.pscope)
@@ -854,9 +860,9 @@ fn eval_comptime_arg(
         None
     }
     let hr = if pty == types.TYPE {
-        ct_for.type_arg(ck, bc, a, Some(p.name))
+        ct_for_infer.type_arg(ck, bc, a, Some(p.name))
     } else {
-        rc.arg_to(ck, bc, a.i, pty)
+        coerce_borrow.arg_to(ck, bc, a.i, pty)
     }
     if callee is Some(prev) {
         leave(ck, prev)
@@ -1083,7 +1089,7 @@ fn precheck_opaque_call(
                 let u = coerce.use_value(ck, bc, ph)?
                 moves.push(coerce.materialize(ck, bc, u, None)?)?
             },
-            None => moves.push(ct_for.opaque_operand(ck, bc, a)?)?,
+            None => moves.push(ct_for_opaque.opaque_operand(ck, bc, a)?)?,
         }
     }
     let mr = ck.hir.expr_run(&moves)?
@@ -1106,7 +1112,7 @@ fn instantiate_callee(
     short: Text,
 ) Abort!?Instance {
     defer var feats = List(u8).init(ck.alloc)
-    ct_for.inherit_features(ck, &mut bc.v, &mut feats)?
+    ct_for_features.inherit_features(ck, &mut bc.v, &mut feats)?
     let ir = templates.instantiate(
         ck,
         c.sym,
@@ -1159,7 +1165,7 @@ fn emit_call(
                 let u = coerce.use_value(ck, bc, ph)?
                 coerce.coerce(ck, bc, u, Some(t))?
             },
-            (None, Some(t)) => rc.arg_to(ck, bc, a.i, t)?,
+            (None, Some(t)) => coerce_borrow.arg_to(ck, bc, a.i, t)?,
             _ => rc.expr_infer(ck, bc, a.i)?,
         }
         hargs.push(h)?

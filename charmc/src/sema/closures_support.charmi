@@ -1,0 +1,556 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import sema.body.BodyChecker
+import sema.body.BodyVars
+import sema.body.CtRegion
+import sema.body.ScopeId
+// closures_support: split from closures.charmi.
+import sema.calls
+import sema.calls_args
+import sema.calls_names
+import sema.coerce
+import sema.coerce.ExprId
+import sema.ct_for
+import sema.ct_for_support
+import sema.expr
+import sema.hir
+import sema.hir.Hir
+import sema.macro_body
+import sema.macro_check
+import sema.methods_recv.adjust_receiver
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.sym_text
+import sema.stmts
+import sema.untaken_comptime
+import sema.variants.LocalId
+import sema.variants.StmtId
+import sema.variants_util.Args
+import sema.visibility
+import std.collections.List
+import support.ids
+import support.ids.NodeId
+import support.ids.TypeId
+
+/// TEMP(8h): a local-scope entry: what `R.LocalScope.names` maps to.
+pub const Entry = enum {
+    Local(LocalId),
+    Capture(u32),
+    Uncaptured(u32),
+    ConstValue(u32),
+    Other,
+}
+
+/// `Capture.mode` of a `|var c|` capture: by value, and the closure may change its copy (decision closure-var-capture).
+pub const CAP_VAR: u32 = 3
+
+/// Whether a capture mode stores the value itself (`|c|`, `|var c|`), not a borrow.
+pub fn by_value(mode: u32) bool { mode == 0 or mode == CAP_VAR }
+
+/// TEMP(8e): an `ast.Capture`: name, hygiene, mode (0 move, 1 ref, 2
+/// mut, `CAP_VAR`) and span.
+pub const Capture = struct {
+    pub name: Text,
+    pub hygiene: u32,
+    pub mode: u32,
+    pub span: Span,
+    /// The AST name.
+    pub sym: ast.Sym,
+}
+
+/// TEMP(8e): an `ast.Closure`'s parts.
+pub fn closure_captures(ar: &mut Ast, e: NodeId) Args {
+    match ar.get(ast.NodeId { i: e }) {
+        Some(n) => match n.kind {
+            ast.Kind.Closure(c) => Args { start: c.captures.start, len: c.captures.len },
+            _ => Args { start: 0, len: 0 },
+        },
+        None => Args { start: 0, len: 0 },
+    }
+}
+
+pub fn capture_at(ck: &mut Checker, caps: Args, i: u32) Abort!Capture {
+    let r = ast.Range { start: caps.start, len: caps.len }
+    let node = *ck.ast.list(r).get(i as usize)?
+    let n = ck.ast.get(node)?
+    let ast.Kind.Capture(c) = n.kind else { return Err(Abort.Internal) }
+    let sp = n.span
+    let mode: u32 = match c.mode {
+        ast.CaptureMode.Move => 0,
+        ast.CaptureMode.Ref => 1,
+        ast.CaptureMode.Mut => 2,
+        ast.CaptureMode.Var => CAP_VAR,
+    }
+    let name = sym_text(ck, c.name)?
+    Ok(Capture { name: name, hygiene: c.hygiene, mode: mode, span: sp, sym: c.name })
+}
+
+pub fn zspan() Span { Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE } }
+
+/// TEMP(8h): `self.c.lookup_name(name, None, hygiene) is None`.
+pub fn item_unbound(ck: &mut Checker, name: Text, hygiene: u32) Abort!bool {
+    var nb = List(u8).init(ck.alloc)
+    let r = match nb.extend_from_slice(ck.ds.get_text(name)) {
+        Ok(_) => visibility.lookup_name(ck, &nb, None, hygiene),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+    nb.deinit()
+    Ok(r?.is_none())
+}
+
+/// TEMP(8j calls): `self.check_name(ast.Name(span, name, hygiene))`.
+pub fn check_name_at(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    hygiene: u32,
+    sp: Span,
+) Abort!ExprId {
+    sema.calls_names.check_name(ck, bc, name, hygiene, sp)
+}
+
+/// TEMP(8j coerce): `check_borrow` of a synthesized `&name` / `&mut name`.
+pub fn borrow_name(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    name: Text,
+    hygiene: u32,
+    name_span: Span,
+    sp: Span,
+    mut_: bool,
+) Abort!ExprId {
+    // `check_borrow(ast.Unary(span, op, ast.Name(name_span, name, hygiene)), mut, None)`
+    errdefer var nb = List(u8).init(ck.alloc)
+    nb.extend_from_slice(ck.ds.get_text(name))?
+    let sym = ck.ast.intern(&nb)?
+    nb.deinit()
+    let operand = ck.ast.add(name_span, ast.Kind.Name(ast.Name { ident: sym, hygiene: hygiene }))?
+    sema.coerce.check_borrow(ck, bc, operand.i, sp, mut_, None)
+}
+
+/// TEMP(8i): `self.runtime_type(t, span, what, True)` reporting a capture.
+pub fn runtime_type_capture(
+    ck: &mut Checker,
+    region: &mut CtRegion,
+    t: TypeId,
+    sp: Span,
+    name: Text,
+) Abort!void {
+    defer var w = List(u8).init(ck.alloc)
+    w.extend_from_slice("the capture `")?
+    w.extend_from_slice(ck.ds.get_text(name))?
+    w.extend_from_slice("`")?
+    let _ = expr.runtime_type(ck, region, t, sp, &w, true)?
+    Ok()
+}
+
+/// TEMP(8g): `hir.HStructLit(st, span, st, values)`.
+pub fn mk_struct_lit(ck: &mut Checker, st: TypeId, sp: Span, values: []ExprId) Abort!ExprId {
+    let r = ck.hir.expr_run(values)?
+    ck.hir.add_expr(st, sp, hir.HExprKind.StructLit(hir.HStructLit {
+        struct_: st,
+        fields: r,
+        union_member: -1
+    }))
+}
+
+/// TEMP(8g): `hir.HField(ty, span, base, index, name)`.
+pub fn mk_field(
+    h: &mut Hir,
+    ty: TypeId,
+    sp: Span,
+    base: ExprId,
+    index: u32,
+    name: Text,
+) Abort!ExprId {
+    h.add_expr(ty, sp, hir.HExprKind.Field(hir.HField {
+        base: base,
+        index: index as i64,
+        name: name
+    }))
+}
+
+/// TEMP(8g): `hir.HCall(ty, span, fn, args)` of a closure's call function.
+pub fn mk_call_fn(h: &mut Hir, ty: TypeId, sp: Span, cfn: hir.FnId, args: []ExprId) Abort!ExprId {
+    let r = h.expr_run(args)?
+    h.add_expr(ty, sp, hir.HExprKind.Call(hir.HCall { func: hir.Callee.Fn(cfn), args: r }))
+}
+
+/// TEMP(8g): a `HLocal`'s type.
+pub fn local_ty(ck: &mut Checker, l: LocalId) TypeId {
+    match ck.hir.local(l) {
+        Some(x) => x.ty,
+        None => 0,
+    }
+}
+
+/// TEMP(8g): the type of the first parameter of HIR function `cfn`.
+pub fn fn_param0_ty(h: &mut Hir, cfn: hir.FnId) TypeId {
+    let ps = match h.func(cfn) {
+        Some(f) => f.params,
+        None => return 0,
+    }
+    let l = h.typed_at(hir.LocalId, ps, 0) ?? return 0
+    match h.local(l) {
+        Some(x) => x.ty,
+        None => 0,
+    }
+}
+
+/// TEMP(8h): a `CaptureEntry` record (sema.py 581) by index.
+pub const CaptureInfo = struct {
+    pub name: Text,
+    pub mode: u32,
+    pub index: u32,
+    pub ty: TypeId,
+    pub self_local: ?LocalId,
+    pub local: ?LocalId,
+}
+
+/// TEMP(8h): the `CaptureEntry` / `Uncaptured` records of the state.
+pub fn capture_info(ck: &mut Checker, id: u32) CaptureInfo {
+    match ck.scopes.cap_recs.get(id as usize) {
+        Some(r) => CaptureInfo {
+            name: r.name,
+            mode: r.mode as u32,
+            index: r.index,
+            ty: r.ty,
+            self_local: r.self_local,
+            local: r.local
+        },
+        None => CaptureInfo {
+            name: Text { start: 0, len: 0 },
+            mode: 0,
+            index: 0,
+            ty: 0,
+            self_local: None,
+            local: None
+        },
+    }
+}
+
+pub fn uncaptured_info(ck: &mut Checker, id: u32) (Text, ?Span) {
+    match ck.scopes.uncap_recs.get(id as usize) {
+        Some(r) => (r.name, if r.decl_span.file == ids.NONE { None } else { Some(r.decl_span) }),
+        None => (Text { start: 0, len: 0 }, None),
+    }
+}
+
+/// TEMP(8e): an `ast.Block`'s parts.
+pub const BlockParts = struct {
+    pub is_comptime: bool,
+    pub is_unsafe: bool,
+    pub stmts: Args,
+    pub tail: ?NodeId,
+    pub span: Span,
+    pub end_span: Span,
+}
+
+pub fn block_parts(ar: &mut Ast, blk: NodeId) BlockParts {
+    match ar.get(ast.NodeId { i: blk }) {
+        Some(n) => match n.kind {
+            ast.Kind.Block(b) => return BlockParts {
+                is_comptime: b.is_comptime,
+                is_unsafe: b.is_unsafe,
+                stmts: Args { start: b.stmts.start, len: b.stmts.len },
+                tail: match b.tail {
+                    Some(t) => Some(t.i),
+                    None => None,
+                },
+                span: n.span,
+                end_span: b.end_span,
+            },
+            _ => {},
+        },
+        None => {},
+    }
+    BlockParts {
+        is_comptime: false,
+        is_unsafe: false,
+        stmts: Args { start: 0, len: 0 },
+        tail: None,
+        span: zspan(),
+        end_span: zspan()
+    }
+}
+
+/// TEMP(8r): `self.check_comptime_block(ck, bc, expected, alt_opt)` as a block.
+pub fn check_comptime_block(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    blk: NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!ExprId {
+    untaken_comptime.check_comptime_block(ck, bc, ast.NodeId { i: blk }, expected, alt_opt)
+}
+
+/// TEMP(8h): push / pop a child `R.LocalScope`, `unsafe_depth`,
+/// `block_defers`.
+pub fn enter_block(ck: &mut Checker, bc: &mut BodyChecker, is_unsafe: bool) Abort!?ScopeId {
+    let saved = bc.scopes.current
+    let s = expr.new_scope(ck, bc, saved)?
+    bc.scopes.current = s
+    if is_unsafe { bc.v.unsafe_depth +%= 1 }
+    // `block_defers.append(None)` (a span of file NONE stands for None)
+    let none = diagnostics.span(ids.NONE, 0, 0)
+    if bc.exits.block_defers.push(none) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    Ok(saved)
+}
+
+pub fn leave_block(bc: &mut BodyChecker, saved: ?ScopeId, is_unsafe: bool) void {
+    let _ = bc.exits.block_defers.pop()
+    bc.scopes.current = saved
+    if is_unsafe and bc.v.unsafe_depth > 0 { bc.v.unsafe_depth -%= 1 }
+}
+
+/// TEMP(8h): `self.ct_stopped`.
+pub fn ct_stopped(vars: &mut BodyVars) bool { vars.ct_stopped }
+
+/// Whether the statement just checked is a block or `comptime for` that certainly returns (a bare
+/// `return` statement is not: code after it is still checked).
+pub fn certain_return(ck: &Checker, stmts: &List(StmtId)) bool {
+    if stmts.len() == 0 { return false }
+    let sid = stmts.get(stmts.len() - 1) ?? return false
+    let st = ck.hir.stmt(*sid) ?? return false
+    if &st.kind is hir.HStmtKind.ExprStmt(es) {
+        let x = ck.hir.expr(es.expr) ?? return false
+        return not (&x.kind is hir.HExprKind.Return(_)) and
+            ct_for_support.always_returns(ck, es.expr)
+    }
+    false
+}
+
+/// TEMP(8l): `self.block_stmt(s, stmts)` (true if it diverges).
+pub fn block_stmt(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    s: NodeId,
+    out: &mut List(StmtId),
+) Abort!bool { stmts.block_stmt(ck, bc, ast.NodeId { i: s }, out) }
+
+/// `self.macro_call(node)` then `self.expand_here(call, "Stmts")` (8r's
+/// sema.macro_body): None if `node` is no macro call; Some(None) if the
+/// expansion is no block.
+pub fn expand_tail(ck: &mut Checker, bc: &mut BodyChecker, node: NodeId) Abort!??NodeId {
+    let call = macro_body.macro_call(ck, bc, ast.NodeId { i: node })? ?? return Ok(None)
+    let n = macro_body.expand_here(ck, bc, call, "Stmts")? ?? return Ok(Some(None))
+    match ck.ast.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.Block(_) => Ok(Some(Some(n.i))),
+            _ => Ok(Some(None)),
+        },
+        None => Ok(Some(None)),
+    }
+}
+
+/// TEMP(8l): `self.test_tail(...)`.
+pub fn test_tail(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tail: ?NodeId,
+    result: TypeId,
+    out: &mut List(StmtId),
+    div: bool,
+    blk: NodeId,
+) Abort!(?ExprId, TypeId) {
+    let tn: ?ast.NodeId = match tail {
+        Some(t) => Some(ast.NodeId { i: t }),
+        None => None,
+    }
+    stmts.test_tail(ck, bc, tn, result, div, ast.NodeId { i: blk })
+}
+
+/// TEMP(8l): `self.is_blocklike(node)`.
+pub fn is_blocklike(ck: &mut Checker, n: NodeId) bool {
+    stmts.is_blocklike(ck, ast.NodeId { i: n })
+}
+
+/// TEMP(8g): `hir.HExprStmt(span, h)`.
+pub fn mk_expr_stmt(ck: &mut Checker, sp: Span, h: ExprId) Abort!StmtId {
+    ck.hir.add_stmt(sp, hir.HStmtKind.ExprStmt(hir.HExprStmt { expr: h }))
+}
+
+/// TEMP(8g): `hir.HBlock(ty, span, stmts, tail, end_span, unsafe)` plus the
+/// `unsafe` bookkeeping (`macro_origin`, `unsafe_blocks` / `const_unsafe`).
+pub fn mk_block_full(
+    ck: &mut Checker,
+    vars: &mut BodyVars,
+    ty: TypeId,
+    sp: Span,
+    stmts: []StmtId,
+    tail: ?ExprId,
+    end: Span,
+    is_unsafe: bool,
+    blk: NodeId,
+) Abort!ExprId {
+    let run = ck.hir.typed_run(StmtId, stmts)?
+    // For `charmi audit` (phase 4f, D-188): the macro whose `quote` made
+    // the `unsafe` keyword, if one did.
+    var origin: ?hir.OriginId = None
+    if is_unsafe {
+        let (exp, kw) = match ck.ast.get(ast.NodeId { i: blk }) {
+            Some(n) => match n.kind {
+                ast.Kind.Block(b) => (b.macro_origin, b.macro_keyword),
+                _ => (0, None),
+            },
+            None => (0, None),
+        }
+        if macro_check.macro_origin(ck, exp, kw) is Some(o) {
+            origin = Some(ck.hir.add_origin(o)?)
+        }
+    }
+    let b = hir.HBlock {
+        stmts: run,
+        tail: tail,
+        end_span: end,
+        is_unsafe: is_unsafe,
+        macro_origin: origin
+    }
+    let h = ck.hir.add_expr(ty, sp, hir.HExprKind.Block(b))?
+    if is_unsafe {
+        if vars.hfn is Some(hf) {
+            ck.ctr.fn_unsafe.push((hf, h))?
+        } else if origin.is_some() {
+            ck.ctr.const_unsafe.push(h)?
+        }
+    }
+    Ok(h)
+}
+
+/// TEMP(8d): a span's file path, line and column (`span.file.path`,
+/// `span.line`, `span.col`).
+pub fn say_span_file_base(ck: &mut Checker, sp: Span) Abort!void {
+    let path = match ck.ds.file(sp.file) {
+        Some(f) => f.path,
+        None => return Ok(),
+    }
+    defer var b = List(u8).init(ck.alloc)
+    b.extend_from_slice(ck.ds.get_text(path))?
+    let bs = b.as_slice()
+    var k = bs.len
+    while k > 0 and bs[k -% 1] != 47 and bs[k -% 1] != 92 { k -%= 1 }
+    let base = bs.slice(k, bs.len) ?? bs
+    say(ck, base)?
+    Ok()
+}
+
+/// TEMP(8e): `ast_children`'s per-kind child list.
+pub fn ast_child_list(ar: &mut Ast, e: NodeId, out: &mut List(NodeId)) Abort!void {
+    let n = match ar.get(ast.NodeId { i: e }) {
+        Some(x) => *x,
+        None => return Ok(),
+    }
+    match n.kind {
+        ast.Kind.Paren(x) => kid(out, x.inner)?,
+        ast.Kind.Field(x) => kid(out, x.base)?,
+        ast.Kind.Index(x) => {
+            kid(out, x.base)?
+            kid(out, x.index)?
+        },
+        ast.Kind.Call(x) => {
+            kid(out, x.callee)?
+            for a in ar.list(x.args) { kid(out, a)? }
+        },
+        ast.Kind.Unary(x) => kid(out, x.operand)?,
+        ast.Kind.Binary(x) => {
+            kid(out, x.lhs)?
+            kid(out, x.rhs)?
+        },
+        ast.Kind.Cast(x) => kid(out, x.expr)?,
+        ast.Kind.StructLit(x) => {
+            for fi in ar.list(x.fields) {
+                if ar.get(fi) is Some(fnode) and fnode.kind is ast.Kind.FieldInit(f) {
+                    kid(out, f.value)?
+                }
+            }
+        },
+        ast.Kind.ArrayLit(x) => { for el in ar.list(x.elems) { kid(out, el)? } },
+        ast.Kind.Tuple(x) => { for el in ar.list(x.elems) { kid(out, el)? } },
+        ast.Kind.ArrayType(x) => {
+            kid(out, x.length)?
+            kid(out, x.elem)?
+        },
+        ast.Kind.SliceType(x) => kid(out, x.elem)?,
+        ast.Kind.OptionalType(x) => kid(out, x.inner)?,
+        ast.Kind.DistinctType(x) => {
+            kid(out, x.base)?
+            if x.niche is Some(n) { kid(out, n)? }
+            if x.scale is Some(s) { kid(out, s)? }
+        },
+        ast.Kind.DynType(x) => kid(out, x.iface)?,
+        ast.Kind.DynConvert(x) => {
+            kid(out, x.iface)?
+            kid(out, x.arg)?
+        },
+        ast.Kind.ErrorUnionType(x) => {
+            kid(out, x.ok)?
+            if x.error is Some(er) { kid(out, er)? }
+        },
+        ast.Kind.PtrType(x) => kid(out, x.pointee)?,
+        ast.Kind.FnTypeExpr(x) => {
+            for pe in ar.list(x.params) { kid(out, pe)? }
+            if x.ret is Some(r) { kid(out, r)? }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+pub fn kid(out: &mut List(NodeId), n: ast.NodeId) Abort!void { Ok(out.push(n.i)?) }
+
+pub fn local_ref_of(ck: &mut Checker, h: ExprId) ?LocalId {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.LocalRef(r) => Some(r.local),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// TEMP(8j methods): `self.adjust_receiver(recv, cur, st, kind, span, "call")`.
+pub fn adjust_receiver_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    kind: u32,
+    sp: Span,
+) Abort!ExprId {
+    let k: []u8 = if kind == 2 { "mut" } else if kind == 3 { "value" } else { "ref" }
+    let nm = ck.ds.text("call")?
+    adjust_receiver(ck, bc, recv, cur, st, k, sp, nm)
+}
+
+/// TEMP(8j calls): `self.check_args(e, self.callee_name(e), params, False,
+/// pre)`.
+pub fn check_args_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    params: []TypeId,
+    pre: []ExprId,
+    out: &mut List(ExprId),
+) Abort!void {
+    let name = sema.calls.callee_name(ck, e)?
+    sema.calls_args.check_args(ck, bc, e, name, params, false, pre, None, out)
+}
+
+/// TEMP(8e): an `ast.Call`'s span.
+pub fn call_span(ck: &mut Checker, e: NodeId) Span {
+    sema.expr.node_span(ck, ast.NodeId { i: e })
+}
+
+/// TEMP(8g): pool text `t` is `_`.
+pub fn text_is_underscore(ds: &mut Diagnostics, t: Text) bool {
+    ds.get_text(t) == "_"
+}

@@ -1,0 +1,754 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.body
+import sema.body.BodyChecker
+import sema.body.BodyExits
+import sema.body.BodyVars
+import sema.body.CtRegion
+import sema.body.LoopCtx
+import sema.body.ScopeId
+import sema.control.LocalId
+import sema.control.error
+import sema.core
+import sema.ct_for.scope_entry
+import sema.expr
+import sema.hir
+import sema.hir.ExprId as HId
+import sema.hir.Hir
+import sema.linear_dyn
+import sema.macro_body
+import sema.macro_check
+import sema.pat_support
+import sema.pattern_or
+import sema.state.Checker
+import sema.stmts.HStmtId
+import sema.trycoalesce.Arm
+// control_support: split from control.charmi.
+import sema.trycoalesce.HPatId
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import sema.types_variants.variant_payload_mk
+import sema.types_walk.contains_closed_param
+import sema.untaken.Entry
+import sema.untaken_comptime
+import sema.untaken_hooks.fn_sym_of
+import sema.untaken_hooks.for_kind_str
+import sema.untaken_hooks.for_mode_str
+import sema.untaken_hooks.i128_bound
+import sema.untaken_hooks.mk_block_run
+import sema.untaken_hooks.none_span
+import std.collections.List
+import support.ids
+import support.ids.SymId
+import support.ids.TypeId
+
+// TEMP(8l): 8g's `HExprKind` tag, only the kinds 8l tests with isinstance.
+pub const HKind = enum {
+    VectorOp,
+    IntLit,
+    FloatLit,
+    BoolLit,
+    VoidLit,
+    TypeValue,
+    ArrayLit,
+    ArrayRepeat,
+    Deref,
+    Static,
+    LocalRef,
+    Block,
+    If,
+    Match,
+    Loop,
+    While,
+    For,
+    Return,
+    Break,
+    Continue,
+    Other,
+}
+
+pub fn mk_arm(p: HPatId, b: HId, sp: Span) Arm { Arm { pat: p, body: b, span: sp } }
+
+pub fn push_arm(arms: &mut List(Arm), a: Arm) Abort!void {
+    oom(arms.push(a))
+}
+
+// TEMP(8l): `hir.HFor.kind` ("range", "array", "view", "mut", "tokens", "iter", "drain").
+pub const ForKind = enum { Range, Array, View, Mut, Tokens, Iter, Drain }
+
+// TEMP(8l): `hir.HFor.mode` / a pattern binding mode ("value", "ref", "mut").
+pub const ForMode = enum { Value, Ref, Mut }
+
+// TEMP(8l): what `check_for_each` iterates (array, `&[N]T` / `&mut [N]T`
+// with its pointee, slice, `Tokens`, other).
+pub const ForShape = enum {
+    Array(TypeId),
+    RefArray(TypeId, bool, TypeId),
+    Slice(TypeId, bool),
+    Tokens,
+    Other,
+}
+
+// TEMP(8l): `for_protocol_kind`'s kind string.
+pub const ProtoKind = enum { Iter, TryIter, Drain, Bad }
+
+pub const Proto = struct {
+    pub kind: ProtoKind,
+    pub elem: TypeId,
+    pub ret: TypeId,
+    pub base: TypeId,
+}
+
+pub fn proto(k: ProtoKind, elem: TypeId, ret: TypeId, base: TypeId) Proto {
+    Proto { kind: k, elem: elem, ret: ret, base: base }
+}
+
+pub const FOR_HIDDEN: []u8 = "for iterator"
+
+pub fn push_node(xs: &mut List(ast.NodeId), n: ast.NodeId) Abort!void {
+    oom(xs.push(n))
+}
+
+pub fn push_hid(xs: &mut List(HId), n: HId) Abort!void {
+    oom(xs.push(n))
+}
+
+pub fn push_stmt(xs: &mut List(HStmtId), n: HStmtId) Abort!void {
+    oom(xs.push(n))
+}
+
+// TEMP(8l): int_value (8l's stand-in; the owning slice replaces it)
+pub fn int_value(ck: &mut Checker, h: HId) i128 {
+    match ck.hir.expr(h) {
+        Some(x) => match x.kind {
+            hir.HExprKind.IntLit(l) => {
+                let m = l.value.mag.truncate(i128)
+                if l.value.neg { 0 -% m } else { m }
+            },
+            _ => 0,
+        },
+        None => 0,
+    }
+}
+
+// is_enum (implemented: a type query)
+pub fn is_enum(ck: &mut Checker, t: TypeId) bool {
+    ck.ts.enum_of(t).is_some()
+}
+
+// TEMP(8l): is_builtin_enum (8l's stand-in; the owning slice replaces it)
+pub fn is_builtin_enum(ck: &mut Checker, t: TypeId) bool {
+    match ck.ts.enum_of(t) {
+        Some(e) => match e.builtin {
+            types.Builtin.NoBuiltin => false,
+            _ => true,
+        },
+        None => false,
+    }
+}
+
+// TEMP(8l): void_t (delegates to the real code)
+pub fn void_t() TypeId { types.VOID }
+
+// TEMP(8l): never_t (delegates to the real code)
+pub fn never_t() TypeId { types.NEVER }
+
+// TEMP(8l): err_type (delegates to the real code)
+pub fn err_type(ck: &mut Checker) TypeId { core.ERR }
+
+// TEMP(8l): loops_len (delegates to the real code)
+pub fn loops_len(exits: &mut BodyExits) u32 { u32.try_from(exits.loops.len()) ?? 0 }
+
+// TEMP(8l): has_hfn (8l's stand-in; the owning slice replaces it)
+pub fn has_hfn(vars: &mut BodyVars) bool { vars.hfn is Some(_) }
+
+// TEMP(8l): has_or_pattern (8l's stand-in; the owning slice replaces it)
+pub fn has_or_pattern(ar: &mut Ast, p: ast.NodeId) bool {
+    match pattern_or.has_or_pattern(ar, p) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): mk_return (8l's stand-in; the owning slice replaces it)
+pub fn mk_return(h: &mut Hir, sp: Span, v: ?HId, from_try: bool) Abort!HId {
+    let r = hir.HReturn { value: v, error_exit: from_try }
+    h.add_expr(types.NEVER, sp, hir.HExprKind.Return(r))
+}
+
+// mk_if: the `hir.HIf(...)` constructor
+pub fn mk_if(
+    h: &mut Hir,
+    t: TypeId,
+    sp: Span,
+    cond: HId,
+    then: HId,
+    els: ?HId,
+    kw: Span,
+) Abort!HId {
+    let i = hir.HIf { cond: cond, then: then, else_: els, if_span: kw, dead_then: false }
+    h.add_expr(t, sp, hir.HExprKind.If(i))
+}
+
+// TEMP(8l): set_ty (8l's stand-in; the owning slice replaces it)
+pub fn set_ty(ck: &mut Checker, h: HId, t: TypeId) void {
+    if ck.hir.expr_mut(h) is Some(x) {
+        x.ty = t
+    }
+}
+
+// ref_pointee (implemented: a type query)
+pub fn ref_pointee(ck: &mut Checker, t: TypeId) ?TypeId {
+    match ck.ts.kind(t) {
+        Ty.Ref(r) => Some(r.to),
+        _ => None,
+    }
+}
+
+// mut_ref_pointee (implemented: a type query)
+pub fn mut_ref_pointee(ts: &mut Types, t: TypeId) ?TypeId {
+    match ts.kind(t) {
+        Ty.Ref(r) => if r.mut_ { Some(r.to) } else { None },
+        _ => None,
+    }
+}
+
+/// `n` is the call `@in_comptime()` (decision in-comptime).
+pub fn is_in_comptime_call(ar: &Ast, n: ast.NodeId) bool {
+    let Some(x) = ar.get(n) else { return false }
+    let Kind.BuiltinCall(b) = x.kind else { return false }
+    ar.names.get(b.name) == hir.IN_COMPTIME
+}
+
+/// C0009: `comptime if @in_comptime()` is evaluated at compile time, so it is
+/// always true and the run-time path is never compiled.
+pub fn comptime_in_comptime(ck: &mut Checker, cond: ast.NodeId) Abort!HId {
+    let sp = expr.node_span(ck, cond)
+    let m = ck.ds.text("`comptime if @in_comptime()` is always true")?
+    let l = ck.ds.text("evaluated at compile time, so always `true`")?
+    let hp = ck.ds.text(
+        "drop `comptime`: `if @in_comptime() { .. } else { .. }` takes the first branch while the compiler evaluates the code and the second in the program (decision in-comptime)",
+    )?
+    error(ck, "C0009", m, sp, l, hp)?
+    expr.err_expr(&mut ck.hir, sp)
+}
+
+// TEMP(8l): check_comptime_if (delegates to the real code)
+pub fn check_comptime_if(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: ast.NodeId,
+    expected: ?TypeId,
+    alt_opt: ?TypeId,
+) Abort!HId {
+    let i = match ck.ast.get(e) {
+        Some(x) => match x.kind {
+            ast.Kind.If(i) => i,
+            _ => return Err(Abort.Internal),
+        },
+        None => return Err(Abort.Internal),
+    }
+    untaken_comptime.check_comptime_if(ck, bc, e, i, expected, alt_opt)
+}
+
+// `any(ff is cond for ff in self.foreign_false)` (D-325).
+pub fn is_foreign_false(bc: &mut BodyChecker, h: HId) bool {
+    for ff in bc.foreign_false.as_slice() {
+        if ff == h { return true }
+    }
+    false
+}
+
+// TEMP(8l): set_dead_then (8l's stand-in; the owning slice replaces it)
+pub fn set_dead_then(ck: &mut Checker, h: HId) void {
+    if ck.hir.expr_mut(h) is Some(x) and &mut x.kind is hir.HExprKind.If(i) {
+        i.dead_then = true
+    }
+}
+
+// TEMP(8l): mk_while (8l's stand-in; the owning slice replaces it)
+pub fn mk_while(h: &mut Hir, sp: Span, cond: HId, kw: Span) Abort!HId {
+    // the body is set later (`set_loop_body`); 0 stands in until then
+    let w = hir.HWhile { cond: cond, body: 0, kw_span: kw }
+    h.add_expr(types.VOID, sp, hir.HExprKind.While(w))
+}
+
+// TEMP(8l): mk_loop (8l's stand-in; the owning slice replaces it)
+pub fn mk_loop(h: &mut Hir, sp: Span, kw: Span) Abort!HId {
+    let l = hir.HLoop { body: 0, kw_span: kw }
+    h.add_expr(types.NEVER, sp, hir.HExprKind.Loop(l))
+}
+
+// TEMP(8l): mk_for (8l's stand-in; the owning slice replaces it)
+pub fn mk_for(
+    ck: &mut Checker,
+    t: TypeId,
+    sp: Span,
+    kind: ForKind,
+    it: ?HId,
+    lo: ?HId,
+    hi: ?HId,
+    elem: TypeId,
+    pat: HPatId,
+    mode: ForMode,
+    body: HId,
+    kw: Span,
+    var_ty: ?TypeId,
+) Abort!HId {
+    let kk = ck.ds.text(for_kind_str(kind))?
+    let mm = ck.ds.text(for_mode_str(mode))?
+    let no_via = ck.ds.text("")?
+    let f = hir.HFor {
+        kind: kk,
+        iterable: it,
+        lo: lo,
+        hi: hi,
+        elem: elem,
+        pattern: pat,
+        index_pat: None,
+        mode: mm,
+        body: body,
+        kw_span: kw,
+        var_ty: var_ty,
+        hidden: None,
+        step: None,
+        close: None,
+        via: no_via,
+    }
+    ck.hir.add_expr(t, sp, hir.HExprKind.For(f))
+}
+
+// TEMP(8l): set_for_pattern (8l's stand-in; the owning slice replaces it)
+pub fn set_for_pattern(h: &mut Hir, f: HId, pat: HPatId, index_pat: ?HPatId) void {
+    if h.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
+        n.pattern = pat
+        n.index_pat = index_pat
+    }
+}
+
+// TEMP(8l): set_for_step (8l's stand-in; the owning slice replaces it)
+/// Records the method `for` loop `f` calls on its operand (`HFor.via`).
+pub fn set_for_via(ck: &mut Checker, f: HId, method: []u8) Abort!void {
+    let t = ck.ds.text(method)?
+    if ck.hir.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) { n.via = t }
+    Ok()
+}
+
+pub fn set_for_step(h: &mut Hir, f: HId, step: HId) void {
+    if h.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
+        n.step = Some(step)
+    }
+}
+
+/// The `defer` that closes a consumed linear iterator (decisions for-linear-consume).
+pub fn set_for_close(h: &mut Hir, f: HId, st: HStmtId) void {
+    if h.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
+        n.close = Some(st)
+    }
+}
+
+// TEMP(8l): set_for_hidden (8l's stand-in; the owning slice replaces it)
+pub fn set_for_hidden(h: &mut Hir, f: HId, l: LocalId) void {
+    if h.expr_mut(f) is Some(x) and &mut x.kind is hir.HExprKind.For(n) {
+        n.hidden = Some(l)
+    }
+}
+
+// TEMP(8l): set_loop_body (8l's stand-in; the owning slice replaces it)
+pub fn set_loop_body(h: &mut Hir, n: HId, body: HId) void {
+    if h.expr_mut(n) is Some(x) {
+        match &mut x.kind {
+            hir.HExprKind.Loop(l) => { l.body = body },
+            hir.HExprKind.While(w) => { w.body = body },
+            hir.HExprKind.For(f) => { f.body = body },
+            _ => {},
+        }
+    }
+}
+
+// TEMP(8l): mk_break (8l's stand-in; the owning slice replaces it)
+pub fn mk_break(h: &mut Hir, sp: Span, v: ?HId, target: HId) Abort!HId {
+    h.add_expr(types.NEVER, sp, hir.HExprKind.Break(hir.HBreak { value: v, target: target }))
+}
+
+// TEMP(8l): mk_continue (8l's stand-in; the owning slice replaces it)
+pub fn mk_continue(h: &mut Hir, sp: Span, target: HId) Abort!HId {
+    h.add_expr(types.NEVER, sp, hir.HExprKind.Continue(hir.HContinue { target: target }))
+}
+
+// TEMP(8l): mk_bool_lit (8l's stand-in; the owning slice replaces it)
+pub fn mk_bool_lit(ck: &mut Checker, sp: Span, v: bool) Abort!HId {
+    ck.hir.add_expr(types.BOOL, sp, hir.HExprKind.BoolLit(hir.HBoolLit { value: v }))
+}
+
+// TEMP(8l): mk_block2 (8l's stand-in; the owning slice replaces it)
+pub fn mk_block2(h: &mut Hir, t: TypeId, sp: Span, a: HStmtId, b: HStmtId, end: Span) Abort!HId {
+    mk_block_run(h, t, sp, &[a, b], None, end)
+}
+
+// TEMP(8l): mk_block_n (8l's stand-in; the owning slice replaces it)
+pub fn mk_block_n(
+    h: &mut Hir,
+    t: TypeId,
+    sp: Span,
+    sts: []HStmtId,
+    tail: ?HId,
+    end: Span,
+) Abort!HId {
+    mk_block_run(h, t, sp, sts, tail, end)
+}
+
+// TEMP(8l): mk_pat_wild_err (8l's stand-in; the owning slice replaces it)
+pub fn mk_pat_wild_err(h: &mut Hir, sp: Span) Abort!HPatId {
+    h.add_pat(sp, core.ERR, hir.HPatKind.Wild)
+}
+
+// TEMP(8l): mk_pat_tuple2 (8l's stand-in; the owning slice replaces it)
+/// A drain `for`'s `(element, rest)` payload pattern (`drain_item`: its
+/// `_` is the loop variable, D-246).
+pub fn mk_pat_tuple2(h: &mut Hir, sp: Span, t: TypeId, a: HPatId, b: HPatId) Abort!HPatId {
+    let run = h.typed_run(hir.PatId, &[a, b])?
+    h.add_pat(sp, t, hir.HPatKind.Tuple(hir.HPatTuple { elems: run, drain_item: true }))
+}
+
+// TEMP(8l): pop_loop (delegates to the real code)
+pub fn pop_loop(exits: &mut BodyExits) ?LoopCtx { exits.loops.pop() }
+
+// TEMP(8l): loop_top (delegates to the real code)
+pub fn loop_top(exits: &mut BodyExits) ?LoopCtx {
+    match exits.loops.get(exits.loops.len() -% 1) {
+        Some(x) => Some(*x),
+        None => None,
+    }
+}
+
+// TEMP(8l): set_loop_top (8l's stand-in; the owning slice replaces it)
+pub fn set_loop_top(exits: &mut BodyExits, c: LoopCtx) void {
+    let n = exits.loops.len()
+    if n == 0 { return }
+    if exits.loops.get_mut(n -% 1) is Some(x) {
+        *x = c
+    }
+}
+
+// TEMP(8l): block_defers_len (delegates to the real code)
+pub fn block_defers_len(exits: &mut BodyExits) u32 {
+    u32.try_from(exits.block_defers.len()) ?? 0
+}
+
+// TEMP(8l): block_defer_at (8l's stand-in; the owning slice replaces it)
+pub fn block_defer_at(exits: &mut BodyExits, i: u32) ?Span {
+    match exits.block_defers.get(i as usize) {
+        Some(x) => if x.file == ids.NONE { None } else { Some(*x) },
+        None => None,
+    }
+}
+
+// TEMP(8l): names_fn_param (8l's stand-in; the owning slice replaces it)
+// `isinstance(entry, hir.HLocal) and entry.is_param and entry in self.hfn.params`
+pub fn names_fn_param(ck: &mut Checker, bc: &mut BodyChecker, s: ast.Sym, hygiene: u32) bool {
+    let Some(Entry.Local(l)) = scope_entry(ck, &mut bc.scopes, s, hygiene) else { return false }
+    let is_param = match ck.hir.local(l) { Some(x) => x.is_param, None => false }
+    if not is_param { return false }
+    let ps = match ck.hir.fn_of(bc.v.hfn) { Some(f) => f.params, None => return false }
+    for p in ck.hir.typed_ids(LocalId, ps) {
+        if p == l { return true }
+    }
+    false
+}
+
+// is_expr_node: `isinstance(n, ast.Expr)`.
+pub fn is_expr_node(ar: &mut Ast, n: ast.NodeId) bool {
+    match ar.get(n) {
+        Some(x) => match x.kind {
+            ast.Kind.IntLit(_) => true,
+            ast.Kind.FloatLit(_) => true,
+            ast.Kind.StrLit(_) => true,
+            ast.Kind.CharLit(_) => true,
+            ast.Kind.BoolLit(_) => true,
+            ast.Kind.Name(_) => true,
+            ast.Kind.DotName(_) => true,
+            ast.Kind.Field(_) => true,
+            ast.Kind.Index(_) => true,
+            ast.Kind.SliceExpr(_) => true,
+            ast.Kind.RawGroup(_) => true,
+            ast.Kind.Call(_) => true,
+            ast.Kind.BuiltinCall(_) => true,
+            ast.Kind.Unary(_) => true,
+            ast.Kind.Try(_) => true,
+            ast.Kind.Binary(_) => true,
+            ast.Kind.Cast(_) => true,
+            ast.Kind.StructLit(_) => true,
+            ast.Kind.ArrayLit(_) => true,
+            ast.Kind.Tuple(_) => true,
+            ast.Kind.Paren(_) => true,
+            ast.Kind.Block(_) => true,
+            ast.Kind.If(_) => true,
+            ast.Kind.Match(_) => true,
+            ast.Kind.Select(_) => true,
+            ast.Kind.While(_) => true,
+            ast.Kind.Measure(_) => true,
+            ast.Kind.For(_) => true,
+            ast.Kind.Loop(_) => true,
+            ast.Kind.Break(_) => true,
+            ast.Kind.Return(_) => true,
+            ast.Kind.Closure(_) => true,
+            ast.Kind.Quote(_) => true,
+            ast.Kind.StructType(_) => true,
+            ast.Kind.EnumType(_) => true,
+            ast.Kind.UnionType(_) => true,
+            ast.Kind.InterfaceType(_) => true,
+            ast.Kind.DynType(_) => true,
+            ast.Kind.DynConvert(_) => true,
+            ast.Kind.PtrType(_) => true,
+            ast.Kind.ArrayType(_) => true,
+            ast.Kind.SliceType(_) => true,
+            ast.Kind.OptionalType(_) => true,
+            ast.Kind.DistinctType(_) => true,
+            ast.Kind.ErrorUnionType(_) => true,
+            ast.Kind.FnTypeExpr(_) => true,
+            ast.Kind.NullLit => true,
+            ast.Kind.Continue => true,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// TEMP(8l): i32_t (delegates to the real code)
+pub fn i32_t() TypeId { types.I32 }
+
+// TEMP(8l): usize_t (delegates to the real code)
+pub fn usize_t() TypeId { types.USIZE }
+
+// `T.RangeType(t, lo, hi)` (a `for` over constant bounds): `last = hi - 1`.
+pub fn range_type(ts: &mut Types, t: TypeId, lo: i128, hi: i128) Abort!TypeId {
+    // `T.RangeType(t, lo, hi)`: `last = hi - 1`
+    ts.range(t, i128_bound(lo), i128_bound(hi -% 1))
+}
+
+// TEMP(8l): for_shape (8l's stand-in; the owning slice replaces it)
+pub fn for_shape(ts: &mut Types, t: TypeId) ForShape {
+    match ts.kind(t) {
+        types.Ty.Array(a) => return ForShape.Array(a.elem),
+        types.Ty.Ref(r) => {
+            if ts.kind(r.to) is types.Ty.Array(a) {
+                return ForShape.RefArray(a.elem, r.mut_, r.to)
+            }
+        },
+        types.Ty.Slice(sl) => return ForShape.Slice(sl.to, sl.mut_),
+        _ => {},
+    }
+    if t == types.TOKENS { return ForShape.Tokens }
+    ForShape.Other
+}
+
+// TEMP(8l): slice_type (8l's stand-in; the owning slice replaces it)
+pub fn slice_type(ts: &mut Types, el: TypeId, mut_: bool) Abort!TypeId {
+    ts.slice(el, mut_)
+}
+
+// TEMP(8l): token_tree_t (8l's stand-in; the owning slice replaces it)
+pub fn token_tree_t(ck: &mut Checker) Abort!TypeId {
+    let m = macro_body.meta(ck)?
+    Ok(m.token_tree)
+}
+
+// TEMP(8l): closed_or_self (8l's stand-in; the owning slice replaces it)
+pub fn closed_or_self(ts: &mut Types, t: TypeId) TypeId {
+    let has = match contains_closed_param(ts, t) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+    if not has { return t }
+    match linear_dyn.closed_part(ts, t) {
+        Ok(Some(c)) => c,
+        _ => t,
+    }
+}
+
+// TEMP(8l): assoc_fn (8l's stand-in; the owning slice replaces it)
+pub fn assoc_fn(ck: &mut Checker, t: TypeId, name: []u8) ?SymId {
+    let s = macro_check.assoc_lookup(&ck.ts, t, name) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+// TEMP(8l): fn_has_hfn (8l's stand-in; the owning slice replaces it)
+pub fn fn_has_hfn(res: &mut Resolve, f: SymId) bool {
+    match fn_sym_of(res, f) {
+        Some(fs) => fs.hfn is Some(_),
+        None => false,
+    }
+}
+
+// TEMP(8l): fn_ret (8l's stand-in; the owning slice replaces it)
+pub fn fn_ret(ck: &mut Checker, f: SymId) TypeId {
+    let fs = fn_sym_of(&ck.res, f) ?? return core.ERR
+    match ck.hir.fn_of(fs.hfn) {
+        Some(h) => h.ret,
+        None => core.ERR,
+    }
+}
+
+// TEMP(8l): fn_param_count (8l's stand-in; the owning slice replaces it)
+pub fn fn_param_count(ck: &mut Checker, f: SymId) u32 {
+    let fs = fn_sym_of(&ck.res, f) ?? return 0
+    match ck.hir.fn_of(fs.hfn) {
+        Some(h) => h.params.len,
+        None => 0,
+    }
+}
+
+// TEMP(8l): fn_self_is_mut (8l's stand-in; the owning slice replaces it)
+pub fn fn_self_is_mut(res: &mut Resolve, f: SymId) bool {
+    match fn_sym_of(res, f) {
+        Some(fs) => fs.self_kind == 2,
+        None => false,
+    }
+}
+
+// TEMP(8l): fn_self_is_value (8l's stand-in; the owning slice replaces it)
+pub fn fn_self_is_value(res: &mut Resolve, f: SymId) bool {
+    match fn_sym_of(res, f) {
+        Some(fs) => fs.self_kind == 3,
+        None => false,
+    }
+}
+
+// `T.variant_payload(t, i)` (the non-null `*T` of `?*T`'s `Some`).
+pub fn variant_payload_at(ts: &mut Types, t: TypeId, i: u32) ?TypeId {
+    match variant_payload_mk(ts, t, i) {
+        Ok(x) => x,
+        Err(_) => None,
+    }
+}
+
+// tuple_len (implemented: a type query)
+pub fn tuple_len(ck: &mut Checker, t: TypeId) ?u32 {
+    match ck.ts.kind(t) {
+        Ty.Tuple(e) => Some(e.len),
+        _ => None,
+    }
+}
+
+// TEMP(8l): push_scope (8l's stand-in; the owning slice replaces it)
+pub fn push_scope(ck: &mut Checker, bc: &mut BodyChecker) Abort!void {
+    let _ = pat_support.push_scope(ck, bc)?
+    Ok()
+}
+
+// TEMP(8l): define_hidden (8l's stand-in; the owning slice replaces it)
+pub fn define_hidden(ck: &mut Checker, bc: &mut BodyChecker, l: LocalId) Abort!void {
+    define_hidden_as(ck, bc, FOR_HIDDEN, l)
+}
+
+/// Binds the name `hidden` (one a user cannot write) to `l` in the current scope.
+pub fn define_hidden_as(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    hidden: []u8,
+    l: LocalId,
+) Abort!void {
+    let hid = ck.ast.intern(hidden)?
+    pat_support.scope_define(ck, bc, hid, 0, l)
+}
+
+// TEMP(8l): mk_ast_hidden_next_call (8l's stand-in; the owning slice replaces it)
+pub fn mk_ast_hidden_next_call(ar: &mut Ast, sp: Span) Abort!ast.NodeId {
+    mk_ast_hidden_call(ar, FOR_HIDDEN, "next", sp)
+}
+
+/// The AST of `hidden.method()`, for a desugaring that calls a method by name
+/// on a value bound with `define_hidden_as` (the `for` loop's `next`,
+/// `or_dispose`'s `deinit`).
+pub fn mk_ast_hidden_call(ar: &mut Ast, hidden: []u8, method: []u8, sp: Span) Abort!ast.NodeId {
+    let hid = ar.intern(hidden)?
+    let nxt = ar.intern(method)?
+    let nm = ar.add(sp, ast.Kind.Name(ast.Name { ident: hid, hygiene: 0 }))?
+    let fld = ar.add(sp, ast.Kind.Field(ast.Field {
+        base: nm,
+        name: nxt,
+        name_span: sp,
+        line_start: false
+    }))?
+    ar.add(sp, ast.Kind.Call(ast.Call {
+        callee: fld,
+        args: ast.NONE,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))
+}
+
+// TEMP(8l): is_drain_for (8l's stand-in; the owning slice replaces it)
+pub fn is_drain_for(ck: &mut Checker, n: HId) bool {
+    match ck.hir.expr(n) {
+        Some(x) => match x.kind {
+            hir.HExprKind.For(f) => ck.ds.get_text(f.kind) == "drain",
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+// TEMP(8l): for_iterable_span (8l's stand-in; the owning slice replaces it)
+pub fn for_iterable_span(h: &mut Hir, n: HId) ?Span {
+    match h.expr(n) {
+        Some(x) => match x.kind {
+            hir.HExprKind.For(f) => match f.iterable {
+                Some(it) => match h.expr(it) {
+                    Some(y) => Some(y.span),
+                    None => None,
+                },
+                None => None,
+            },
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+pub fn error_note(
+    ck: &mut Checker,
+    code: []u8,
+    msg: Text,
+    sp: Span,
+    label: Text,
+    sec: ?Span,
+    sec_msg: Text,
+    note: Text,
+) Abort!void {
+    let notes = [note]
+    match sec {
+        Some(ss) => {
+            let labels = [diagnostics.Label { span: ss, message: sec_msg }]
+            expr.error(ck, code, msg, Some(sp), label, labels[..], notes[..], None)
+        },
+        None => expr.error(ck, code, msg, Some(sp), label, &expr.NO_LABELS, notes[..], None),
+    }
+}
+
+pub fn get_errdefer_kw(exits: &mut BodyExits) ?Span {
+    if none_span(exits.errdefer_kw) { None } else { Some(exits.errdefer_kw) }
+}
+
+pub fn get_ct_floor(region: &mut CtRegion) ?ScopeId {
+    region.floor
+}

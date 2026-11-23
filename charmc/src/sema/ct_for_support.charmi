@@ -1,0 +1,199 @@
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.resolve
+import sema.body.BodyChecker
+import sema.body.BodyScopes
+import sema.body.CtRegion
+import sema.body.ScopeId
+import sema.calls
+import sema.expr
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.ExprId as HId
+import sema.hir.HExprKind
+import sema.hir_walk
+import sema.linear_dyn
+import sema.literals
+// ct_for_support: split from ct_for.charmi.
+import sema.paths
+import sema.pattern
+import sema.state
+import sema.state.Checker
+import sema.state_values.ConstValue
+import sema.static_paths
+import sema.type_eval
+import sema.type_eval_lookup
+import sema.type_path as tpath
+import sema.untaken_hooks.define_scope_const
+import std.collections.List
+import support.ids
+import support.ids.TypeId
+
+// 8j's `BodyChecker.type_value`.
+pub fn type_value(ck: &mut Checker, region: &mut CtRegion, t: TypeId, span: Span) Abort!ExprId {
+    literals.type_value(ck, region, t, span, "a type")
+}
+
+// 8i's `comptime_param_type(p.ty, owner, scope)`: the parameter's
+// type and its constraint.
+pub fn comptime_param_type(ck: &mut Checker, ty: ast.NodeId, owner: ?TypeId) Abort!(
+    TypeId,
+    ?TypeId,
+) {
+    let pt = type_eval_lookup.comptime_param_type(ck, ty, owner, None)?
+    Ok((pt.ty, pt.constraint))
+}
+
+// TEMP(8l): is_type_like (delegates to the real code)
+pub fn is_type_like(ck: &mut Checker, bc: &mut BodyChecker, n: ast.NodeId) bool {
+    let env_ = calls.body_env(ck, bc)
+    match type_eval.is_type_like(ck, n, bc.v.owner, env_) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// TEMP(8l): enter_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn enter_ct_region(ck: &mut Checker, bc: &mut BodyChecker) Abort!u32 {
+    let saved = expr.enter_ct_region(ck, bc)?
+    let h = u32.try_from(bc.ct_saved.len())?
+    match bc.ct_saved.push(saved) {
+        Ok(_) => Ok(h),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+// TEMP(8l): leave_ct_region (8l's stand-in; the owning slice replaces it)
+pub fn leave_ct_region(bc: &mut BodyChecker, saved: u32) Abort!void {
+    let sv = *bc.ct_saved.get(saved as usize)?
+    bc.ct_saved.truncate(saved as usize)
+    expr.leave_ct_region(bc, sv)
+    Ok()
+}
+
+// TEMP(8l): select_region (8l's stand-in; the owning slice replaces it)
+pub fn select_region(bc: &mut BodyChecker, saved: u32, what: []u8) Abort!void {
+    let sv = *bc.ct_saved.get(saved as usize)?
+    // 1: a `comptime if` condition, 2: a `comptime for` iterable
+    let w: u8 = if what == "`comptime if` condition" { 1 } else { 2 }
+    expr.select_region(&mut bc.ct, sv, w)
+    Ok()
+}
+
+// TEMP(8l): has_opaque (delegates to the real code)
+pub fn has_opaque(ck: &mut Checker, h: HId) bool {
+    match linear_dyn.has_opaque(&ck.hir, h) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+// `isinstance(self.scope.lookup(name), R.ConstValue)` with `is_param` and
+// kind "type".
+pub fn scope_type_param(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) bool {
+    let env_ = calls.body_env(ck, bc)
+    if not pattern.scope_param(ck, env_, name, 0) { return false }
+    match static_paths.scope_const(ck, env_, name, 0) {
+        Some(cv) => cv.kind == state.CV_TYPE,
+        None => false,
+    }
+}
+
+pub fn define_ct_const(
+    ck: &mut Checker,
+    scopes: &mut BodyScopes,
+    name: ast.Sym,
+    hygiene: u32,
+    cv: ConstValue,
+) Abort!void {
+    define_scope_const(ck, scopes, name, hygiene, cv)
+}
+
+// TEMP(8q): `self.type_path(a) is not None`.
+pub fn type_path_opt(ck: &mut Checker, bc: &mut BodyChecker, a: ast.NodeId) Abort!?TypeId {
+    let sc: ?ScopeId = calls.body_env(ck, bc)
+    tpath.type_path(ck, a, bc.v.owner, sc)
+}
+
+// TEMP(8q): `is_type_syntax(a)`.
+pub fn is_type_syntax(ck: &mut Checker, a: ast.NodeId) bool {
+    sema.paths.is_type_syntax(ck, a)
+}
+
+// TEMP(8q): `literal_bytes(h)` appended to `out` (false: none).
+pub fn literal_bytes(ck: &mut Checker, h: HId, out: &mut List(u8)) Abort!bool {
+    let lb = sema.linear_dyn.literal_bytes(&ck.hir, h) ?? return Ok(false)
+    let all = ck.ds.get_text(lb.text)
+    let b = all.slice(lb.start as usize, (lb.start +% lb.len) as usize) ?? return Ok(false)
+    match out.extend_from_slice(b) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(Abort.OutOfMemory),
+    }
+}
+
+pub fn is_reflect_record(ck: &mut Checker, ty: TypeId) bool {
+    if ck.v.reflect_b != 1 { return false }
+    ty == ck.ct.rb.field or ty == ck.ct.rb.variant or ty == ck.ct.rb.decl
+}
+
+// `concrete.assoc.get(name)` when it is a fn symbol.
+pub fn assoc_fn_sym(ck: &mut Checker, concrete: TypeId, name: Text) ?ids.SymId {
+    let s = type_eval.assoc_get(ck, concrete, ck.ds.get_text(name)) ?? return None
+    match ck.res.sym(s) {
+        Some(x) => match x.kind {
+            resolve.SymKind.Fn(_) => Some(s),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+// `self.target.arch` (targets.X86_64 / AARCH64).
+pub fn target_arch(ck: &mut Checker) u8 { ck.v.target.arch }
+
+/// Whether evaluating `e` certainly runs a `return`: the `return` itself, a block that has one among
+/// its statements, or a `comptime for` with an iteration that does, unless a `break` or `continue` can
+/// leave the loop first.  Anything conditional (`if`, `match`, loops, calls) is not certain.
+pub fn always_returns(ck: &Checker, e: ExprId) bool {
+    defer var todo = List(ExprId).init(ck.alloc)
+    if todo.push(e) is Err(_) { return false }
+    while todo.len() > 0 {
+        let cur = todo.pop() ?? break
+        let x = ck.hir.expr(cur) ?? continue
+        match &x.kind {
+            HExprKind.Return(_) => return true,
+            HExprKind.Block(b) => {
+                for s in ck.hir.typed_ids(hir.StmtId, b.stmts) {
+                    if ck.hir.stmt(s) is Some(st) and &st.kind is hir.HStmtKind.ExprStmt(es) {
+                        if todo.push(es.expr) is Err(_) { return false }
+                    }
+                }
+                if b.tail is Some(t) and todo.push(t) is Err(_) { return false }
+            },
+            HExprKind.Unrolled(u) => if not leaves_loop(ck, cur, u.blocks) {
+                if todo.extend_from_slice(ck.hir.exprs_of(u.blocks)) is Err(_) { return false }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether a `break` or `continue` of the unrolled loop `node` occurs in its iteration blocks `blocks`.
+pub fn leaves_loop(ck: &Checker, node: ExprId, blocks: hir.ExprRun) bool {
+    defer var todo = List(ExprId).init(ck.alloc)
+    if todo.extend_from_slice(ck.hir.exprs_of(blocks)) is Err(_) { return true }
+    while todo.len() > 0 {
+        let cur = todo.pop() ?? break
+        let x = ck.hir.expr(cur) ?? continue
+        match &x.kind {
+            HExprKind.Break(b) => if b.target == node { return true },
+            HExprKind.Continue(c) => if c.target == node { return true },
+            _ => {},
+        }
+        if hir_walk.expr_children(&ck.hir, cur, &mut todo) is Err(_) { return true }
+    }
+    false
+}

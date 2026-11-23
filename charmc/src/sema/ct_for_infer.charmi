@@ -1,0 +1,426 @@
+import diagnostics.Abort
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Kind
+// ct_for_infer: split from ct_for.charmi.
+import frontend.ast.NodeId
+import frontend.resolve.SymKind
+import sema.body.BodyChecker
+import sema.core
+import sema.ct_for.Source
+import sema.ct_for.err
+import sema.ct_for.hty
+import sema.ct_for.is_opaque_h
+import sema.ct_for.name_of
+import sema.ct_for.param_at
+import sema.ct_for.put
+import sema.ct_for.put_type
+import sema.ct_for.rest_index
+import sema.ct_for.span_of
+import sema.ct_for.text_of
+import sema.ct_for.tuple_elem
+import sema.ct_for.unparen
+import sema.ct_for_opaque.opaque_item_arg
+import sema.ct_for_support.scope_type_param
+import sema.ct_for_support.type_value
+import sema.expr
+import sema.hir.ExprId
+import sema.matching
+import sema.state
+import sema.state.Checker
+import sema.state_env.inst_bind_first
+import sema.state_env.inst_bind_next
+import sema.state_report.error_full
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import support.ids.NONE
+import support.ids.TypeId
+
+/// How a run-time parameter's type names a comptime type parameter `T` that a call may leave out (D-351, D-1833):
+/// `T` itself, `&T` / `&mut T`, `[]T` / `[]mut T`, or `*T` / `*mut T`.  The argument's type gives `T` by the same shape.
+/// `FnParam`: `T` is a parameter of a `fn(..)` type (`f: fn(T) R`), the source's `index`-th (D-2736).
+pub const Shape = enum { Whole, Ref, Slice, Ptr, FnParam }
+
+/// A type constructor applied to `T` inside a parameter type: `List(T)`, `Map(K, T)`.  The argument's type must be an
+/// instance that constructor made, and `T` is that call's argument number `arg` (D-1833).
+pub const Applied = struct {
+    /// The `Call` node of the constructor call in the parameter's type.
+    pub call: NodeId,
+    pub arg: usize,
+}
+
+/// How a parameter type names `T`: through `shape`, directly or as an argument of a type constructor call.
+pub const Naming = struct {
+    shape: Shape,
+    applied: ?Applied,
+    index: u32,
+    elem: ?u32,
+}
+
+/// `e` is a call one of whose arguments is exactly the name `name`: which argument.
+pub fn applied_arg(ck: &Checker, e: NodeId, name: ast.Sym) ?Applied {
+    let n = ck.ast.get(unparen(ck, e))?
+    let c = match n.kind {
+        Kind.Call(c) => c,
+        _ => return None,
+    }
+    var k: usize = 0
+    for a in ck.ast.list(c.args) {
+        if name_of(ck, a) is Some(s) and s.i == name.i {
+            return Some(Applied { call: unparen(ck, e), arg: k })
+        }
+        k +%= 1
+    }
+    None
+}
+
+/// How the type expression `ty` names the type parameter `name`, None when it does not in one of the `Shape`s.
+pub fn shape_of(ck: &Checker, ty: NodeId, name: ast.Sym) ?Naming {
+    if name_of(ck, ty) is Some(s) and s.i == name.i {
+        return Some(Naming { shape: Shape.Whole, applied: None, index: 0, elem: None })
+    }
+    if applied_arg(ck, ty, name) is Some(ap) {
+        return Some(Naming { shape: Shape.Whole, applied: Some(ap), index: 0, elem: None })
+    }
+    if tuple_elem(ck, ty, name) is Some(k) {
+        return Some(Naming { shape: Shape.Whole, applied: None, index: 0, elem: Some(k) })
+    }
+    let n = ck.ast.get(unparen(ck, ty))?
+    let (inner, shape) = match n.kind {
+        Kind.Unary(u) => match u.op {
+            ast.Op.Ref | ast.Op.RefMut => (u.operand, Shape.Ref),
+            ast.Op.Deref => (u.operand, Shape.Ptr),  // `*T` in a type
+            _ => return None,
+        },
+        Kind.SliceType(st) => (st.elem, Shape.Slice),
+        Kind.PtrType(pt) => (pt.pointee, Shape.Ptr),
+        Kind.FnTypeExpr(ft) => return fn_param_naming(ck, ck.ast.list(ft.params), name),
+        _ => return None,
+    }
+    if name_of(ck, inner) is Some(s) {
+        return if s.i == name.i {
+            Some(Naming { shape: shape, applied: None, index: 0, elem: None })
+        } else {
+            None
+        }
+    }
+    if tuple_elem(ck, inner, name) is Some(k) {
+        return Some(Naming { shape: shape, applied: None, index: 0, elem: Some(k) })
+    }
+    Some(Naming {
+        shape: shape,
+        applied: Some(applied_arg(ck, inner, name)?),
+        index: 0,
+        elem: None
+    })
+}
+
+/// The first parameter of a `fn(..)` type that is `name` itself (`fn(T) R`, D-2736).
+pub fn fn_param_naming(ck: &Checker, ps: []NodeId, name: ast.Sym) ?Naming {
+    var k: u32 = 0
+    for p in ps {
+        if name_of(ck, p) is Some(s) and s.i == name.i {
+            return Some(Naming { shape: Shape.FnParam, applied: None, index: k, elem: None })
+        }
+        k +%= 1
+    }
+    None
+}
+
+/// The parameters after `i` whose types name the comptime parameter `params[i]` in a `Shape`, into `out`.
+pub fn sources_of(ck: &Checker, params: []NodeId, i: usize, out: &mut List(Source)) Abort!void {
+    out.clear()
+    let name = match params.get(i) {
+        Some(pn) => (param_at(ck, *pn) ?? return Ok()).name,
+        None => return Ok(),
+    }
+    for j in i +% 1..params.len {
+        let q = param_at(ck, *(params.get(j) ?? break))
+        // A comptime value gives `T` too (`comptime entries: [](K, V)`, staticmap-infer), but not as a `fn` type's
+        // parameter: there it is a closure bound or a comptime function.
+        if q is Some(x) and
+            shape_of(ck, x.ty, name) is Some(nm) and
+            (not x.is_comptime or nm.shape != Shape.FnParam) {
+            out.push(Source {
+                param: j,
+                shape: nm.shape,
+                applied: nm.applied,
+                index: nm.index,
+                elem: nm.elem
+            })?
+        }
+    }
+    Ok()
+}
+
+pub fn has_source(ck: &Checker, params: []NodeId, i: usize, direct_only: bool) Abort!bool {
+    defer var srcs = List(Source).init(ck.alloc)
+    sources_of(ck, params, i, &mut srcs)?
+    var found = false
+    for s in srcs.as_slice() {
+        if not direct_only or s.applied.is_none() { found = true }
+    }
+    Ok(found)
+}
+
+/// D-351, D-1833: a `comptime T: type` parameter that a later run-time parameter's type names in a `Shape` may be left
+/// out of a call: a call leaves out all such parameters or none.  The argument of each parameter (None for a receiver
+/// or a left-out `T`) into `out`; false when the call leaves out nothing (or something else: T0101 as before).
+/// `dropped`: how many trailing parameters with defaults (D-3061) the call also leaves out (at most
+/// `trailing_defaults(d)`); their arguments are not in `out`, which is then shorter than the parameters.
+pub fn inferred_type_args(
+    ck: &mut Checker,
+    d: ast.FnDecl,
+    n_pre: usize,
+    args: []NodeId,
+    dropped: usize,
+    out: &mut List(?NodeId),
+) Abort!bool {
+    defer var params = List(NodeId).init(ck.alloc)
+    params.extend_from_slice(ck.ast.list(d.params))?
+    if dropped > trailing_defaults(ck, &params) { return Ok(false) }
+    inferred_type_args_in(ck, &params, n_pre, args, dropped, out)
+}
+
+/// The number of trailing parameters of `d` with defaults (`name: T = value`, D-3061).
+pub fn trailing_defaults_of(ck: &Checker, d: ast.FnDecl) usize {
+    trailing_defaults(ck, ck.ast.list(d.params))
+}
+
+pub fn trailing_defaults(ck: &Checker, params: []NodeId) usize {
+    var n: usize = 0
+    while n < params.len and has_default(ck, params, params.len -% n -% 1) { n +%= 1 }
+    n
+}
+
+/// D-2690: `comptime F: fn(P1, .., Pn) R` where a later run-time parameter's type is exactly `F` (`f: F`) is a bound, not
+/// a comptime `fn` value: `F` is a type (a closure's or a `fn`'s) callable as `fn(P1, .., Pn) R`, and a closure literal
+/// passed for `f` takes its parameter and result types from it.  The bound's type expression, None for any other
+/// parameter (`comptime f: fn(u32) u32` with no `f: F` after it keeps its meaning, a comptime function).
+pub fn closure_bound(ck: &Checker, params: []NodeId, i: usize) ?NodeId {
+    let p = param_at(ck, *params.get(i)?)?
+    if not p.is_comptime { return None }
+    let n = ck.ast.get(unparen(ck, p.ty))?
+    if not (n.kind is Kind.FnTypeExpr(_)) { return None }
+    for j in i +% 1..params.len {
+        let q = param_at(ck, *(params.get(j) ?? break))
+        if q is Some(x) and not x.is_comptime and name_of(ck, x.ty) is Some(s) and s.i == p.name.i {
+            return Some(p.ty)
+        }
+    }
+    None
+}
+
+/// A comptime parameter a call may leave out when a later argument gives it: `comptime T: type`, or a closure bound
+/// (D-2690).
+pub fn is_omittable_type_param(ck: &Checker, params: []NodeId, i: usize) bool {
+    match params.get(i) {
+        Some(pn) => match param_at(ck, *pn) {
+            Some(p) => is_type_param(ck, p) or
+                closure_bound(ck, params, i).is_some() or
+                constrained_type_param(ck, params, i, p),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// `params[i]` is `comptime S: Iface` (an interface constraint, D-195) that a later run-time parameter has as its type,
+/// directly or behind `&`, `[]` or `*` (`src: &S`): such a parameter is a type, so it is left out as `comptime T: type`
+/// is (D-1833; lane infer-type-args).  A type constructor's argument (`v: &Vec(u8, n)`) does not count: there the
+/// parameter may be a value (`comptime n: usize`).
+pub fn constrained_type_param(
+    ck: &Checker,
+    params: []NodeId,
+    i: usize,
+    p: ast.Param,
+) bool {
+    if not p.is_comptime or closure_bound(ck, params, i).is_some() { return false }
+    for j in i +% 1..params.len {
+        if param_at(ck, *(params.get(j) ?? break)) is Some(q) and
+            not q.is_comptime and
+            shape_of(ck, q.ty, p.name) is Some(nm) and
+            nm.applied.is_none() and
+            nm.shape != Shape.FnParam {
+            return true
+        }
+    }
+    false
+}
+
+/// `comptime T: type`.
+pub fn is_type_param(ck: &Checker, p: ast.Param) bool {
+    if not p.is_comptime { return false }
+    match name_of(ck, p.ty) {
+        Some(s) => ck.ast.names.get(s) == "type",
+        None => false,
+    }
+}
+
+pub fn inferred_type_args_in(
+    ck: &mut Checker,
+    params: []NodeId,
+    n_pre: usize,
+    args: []NodeId,
+    dropped: usize,
+    out: &mut List(?NodeId),
+) Abort!bool {
+    if rest_index(ck, params) >= 0 { return Ok(false) }
+    let kept = params.slice(0, params.len -% dropped) ?? return Ok(false)
+    map_type_args(ck, kept, n_pre, args, out)
+}
+
+/// `params[i]` has a default (`name: T = value`, D-3061).
+pub fn has_default(ck: &Checker, params: []NodeId, i: usize) bool {
+    match params.get(i) {
+        Some(pn) => match param_at(ck, *pn) {
+            Some(p) => p.default.is_some(),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// `inferred_type_args_in` for a call that passes an argument for each of `params` but the comptime type parameters.
+pub fn map_type_args(
+    ck: &mut Checker,
+    params: []NodeId,
+    n_pre: usize,
+    args: []NodeId,
+    out: &mut List(?NodeId),
+) Abort!bool {
+    let total = n_pre +% args.len
+    if params.len <= total { return Ok(false) }
+    let missing = params.len -% total
+    defer var omit = List(usize).init(ck.alloc)
+    // A parameter named as the type itself (`f: F`, `&T`) is a candidate for being left out before one that is named only
+    // as a type constructor's argument (`m: &Mutex(T)`): `with_lock(u32, m, f)` leaves out `F`, not `T`.
+    var direct_only = true
+    while true {
+        omit.clear()
+        var j = n_pre
+        while j < params.len {
+            if is_omittable_type_param(ck, params, j) and has_source(ck, params, j, direct_only)? {
+                omit.push(j)?
+            }
+            j +%= 1
+        }
+        if omit.len() == missing or not direct_only { break }
+        direct_only = false
+    }
+    if omit.len() != missing {
+        // The type parameters written and only the closure bounds left out (D-2690): `fold(u32, 0, fn |k| (a) {..})`
+        // for `fn fold(comptime A: type, init: A, comptime F: fn(A) A, f: F)`.
+        omit.clear()
+        var j = n_pre
+        while j < params.len {
+            if closure_bound(ck, params, j).is_some() { omit.push(j)? }
+            j +%= 1
+        }
+    }
+    if omit.len() != missing {
+        return Ok(false)
+    }
+    out.clear()
+    var k: usize = 0
+    for i in 0..params.len {
+        var omitted = false
+        for o in omit.as_slice() {
+            if o == i { omitted = true }
+        }
+        if i < n_pre or omitted {
+            out.push(None)?
+        } else {
+            out.push(Some(*args.get(k)?))?
+            k +%= 1
+        }
+    }
+    Ok(true)
+}
+
+/// Where the type parameter `name` -- if that is what `name` means here --
+/// got its argument: the instance's first call, or for a member of a
+/// constructed type the constructor's call (D-149).
+pub fn type_arg_site(ck: &mut Checker, bc: &mut BodyChecker, name: ast.Sym) Abort!?Span {
+    if not scope_type_param(ck, bc, name) { return Ok(None) }
+    let sym = bc.v.sym ?? return Ok(None)
+    let text = ck.ast.names.get(name)
+    var bi = inst_bind_first(ck, sym)
+    while bi != NONE {
+        let ib = *(ck.insts.inst_binds.get(bi as usize) ?? break)
+        bi = inst_bind_next(ck, bi)
+        if ib.span.file != NONE and ck.ds.get_text(ib.name) == text {
+            return Ok(Some(ib.span))
+        }
+    }
+    let fs = state.fn_sema(ck, sym)
+    let owner: ?TypeId = match ck.res.sym(sym) {
+        Some(x) => match x.kind {
+            SymKind.Fn(f) => f.owner,
+            _ => None,
+        },
+        None => None,
+    }
+    if fs.lazy and owner is Some(own) {
+        let nominal = match ck.ts.kind(own) {
+            Ty.Struct(_) => true,
+            Ty.Enum(_) => true,
+            _ => false,
+        }
+        if nominal {
+            let key = (own, name.i)
+            if ck.insts.made_arg_spans.get(&key) is Some(sp) {
+                return Ok(Some(sp))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The argument of `comptime {pname}: type` (`pname` None for
+/// `assert_free`): a type (phase 4b, D-145); anything else is T0001
+/// "expected a type".
+pub fn type_arg(ck: &mut Checker, bc: &mut BodyChecker, a: NodeId, pname: ?ast.Sym) Abort!ExprId {
+    if opaque_item_arg(ck, bc, a)? is Some(t) {
+        return type_value(ck, &mut bc.ct, t, span_of(&ck.ast, a))
+    }
+    let h = matching.check_expr(ck, bc, a, Some(types.TYPE))?
+    let ht = hty(ck, h)
+    if core.is_err(ht) or ht == types.TYPE or is_opaque_h(ck, h) { return Ok(h) }
+    if core.is_never(ht) { return Ok(h) }
+    let asp = span_of(&ck.ast, a)
+    errdefer var b = List(u8).init(ck.alloc)
+    match pname {
+        None => {
+            put(&mut b, "expected a type: `assert_free` takes a type, found a value of type `")?
+            put_type(ck, &mut b, ht)?
+            put(&mut b, "`")?
+            let msg = text_of(ck, &b)?
+            b.deinit()
+            err(ck, "T0001", msg, asp, "expected a type", "write `comptime assert_free(T)`")?
+        },
+        Some(pn) => {
+            put(&mut b, "expected a type for the comptime parameter `")?
+            put(&mut b, ck.ast.names.get(pn))?
+            put(&mut b, "`, found a value of type `")?
+            put_type(ck, &mut b, ht)?
+            put(&mut b, "`")?
+            let msg = text_of(ck, &b)?
+            b.clear()
+            put(&mut b, "`")?
+            put(&mut b, ck.ast.names.get(pn))?
+            put(&mut b, "` is `comptime ")?
+            put(&mut b, ck.ast.names.get(pn))?
+            put(
+                &mut b,
+                ": type`: pass a type such as `i32` (comptime arguments are always explicit, decisions D-145, D-151)",
+            )?
+            let help = text_of(ck, &b)?
+            b.deinit()
+            let label = ck.ds.text("expected a type")?
+            error_full(ck, "T0001", msg, Some(asp), label, &[], &[], Some(help))?
+        },
+    }
+    expr.err_expr(&mut ck.hir, asp)
+}

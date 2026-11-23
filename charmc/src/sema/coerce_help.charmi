@@ -1,0 +1,374 @@
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import sema.body.BodyChecker
+import sema.coerce.ExprId
+import sema.coerce.called_closure
+import sema.coerce.container_slice_help
+import sema.coerce.contains
+import sema.coerce.help_text
+import sema.coerce.hspan
+import sema.coerce.int_lit
+import sema.coerce.int_mismatch_help
+import sema.coerce.is_int
+import sema.coerce.ref_to
+import sema.coerce.targ
+import sema.coerce_support.char_lit_help
+import sema.coerce_support.has_embed_path
+import sema.coerce_support.literal_range_help
+import sema.coerce_support.source_text_long
+import sema.coerce_support.span_source
+import sema.core
+import sema.distinct
+import sema.macro_util
+import sema.methods
+import sema.paths
+// coerce_help: split from coerce.charmi.
+import sema.state.Checker
+import sema.state_report.buf_clear
+import sema.state_report.buf_halves_equal
+import sema.state_report.error_at
+import sema.state_say.say
+import sema.state_say.say_source
+import sema.state_say.say_ts_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.strs
+import sema.trycoalesce
+import sema.types
+import sema.types.Ty
+import sema.types_preds.is_error_set
+import sema.types_preds.is_result
+import sema.views
+import support.ids.TypeId
+
+/// The help for a mismatch involving a result or an error set (D-124, D-1650, D-2770, D-3031).
+pub fn result_mismatch_help(
+    ck: &mut Checker,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+) Abort!?Text {
+    var help: ?Text = None
+    let tres = is_result(&ck.ts, target)
+    let sres = is_result(&ck.ts, src)
+    let t1 = if tres { targ(ck, target, 1) } else { types.VOID }
+    if tres and src == types.VOID and targ(ck, target, 0) == types.VOID {
+        help = void_into_result_help(ck, sp)?
+    } else if is_error_set(&ck.ts, target) or (tres and is_error_set(&ck.ts, t1)) {
+        help = help_text(
+            ck,
+            "errors widen into an inferred error set only inside the `!T` function it is inferred for (with `?`, `Err(e)` or by returning the result); elsewhere it is a fixed enum (decisions D-124)",
+        )?
+    } else if not tres and ck.ts.lift_of(target, Some(src)) is Some(l) {
+        say(ck, "wrap it: `")?
+        trycoalesce.say_user_ty(ck, target)?
+        say(ck, ".")?
+        if ck.ts.enum_of(target) is Some(e) and e.variants.get(l.variant as usize) is Some(v) {
+            let nm = v.name
+            say_ts_text(ck, nm)?
+        }
+        say(
+            ck,
+            "(..)`; `@from` lifts only on `?`, `Err(..)` and whole results (decisions D-1650, D-2770)",
+        )?
+        help = Some(take(ck)?)
+    } else if tres and sres and targ(ck, src, 0) == targ(ck, target, 0) {
+        let s1 = targ(ck, src, 1)
+        if macro_util.is_error_enum(&ck.ts, Some(s1)) and
+            trycoalesce.markable_enum(&mut ck.ts, t1) {
+            // a whole result lifts through `@from` (D-2770)
+            trycoalesce.say_from_help(ck, t1, s1)?
+            help = Some(take(ck)?)
+        } else if macro_util.is_error_enum(&ck.ts, Some(s1)) {
+            help = help_text(
+                ck,
+                "an explicit error type takes only its own errors: declare the function with `!T` to infer an error set, or convert with `map_err` (decisions D-124)",
+            )?
+        }
+    }
+    Ok(help)
+}
+
+/// The help for a mismatch between two kinds of type: what converts, or what to write instead.
+pub fn kind_mismatch_help(
+    ck: &mut Checker,
+    h: ExprId,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+) Abort!?Text {
+    var help: ?Text = None
+    let is_char = match int_lit(ck, h) {
+        Some((_, c)) => c,
+        None => false,
+    }
+    let sk = ck.ts.kind(src)
+    let tk = ck.ts.kind(target)
+    if is_char and is_int(ck, target) {
+        help = char_lit_help(ck, h, target)?
+    } else {
+        match (sk, tk) {
+            (Ty.Ref(s), Ty.RawPtr(t)) => match ck.ts.kind(s.to) {
+                Ty.Array(arr) => if arr.elem == t.pointee {
+                    help = help_text(
+                        ck,
+                        "a string or array reference is not a raw pointer: pass `s.ptr` (decisions D-055)",
+                    )?
+                },
+                _ => {
+                    say(ck, "convert explicitly: `x as ")?
+                    say_ty(ck, target)?
+                    say(ck, "` (decisions D-060)")?
+                    help = Some(take(ck)?)
+                },
+            },
+            (Ty.RawPtr(s), Ty.RawPtr(_)) => if s.nullable {
+                help = help_text(
+                    ck,
+                    "a `?*T` may be null: get the pointer with `match p { Some(q) => ..., None => ... }` (decisions D-060, D-067)",
+                )?
+            },
+            (_, Ty.Dyn(_)) => { help = view_mismatch_help(ck, h, src, target)? },
+            (Ty.Ref(s), Ty.Slice(t)) => { help = container_slice_help(ck, s, t)? },
+            (Ty.Array(a), Ty.Slice(s)) => if a.elem == s.to {
+                help = help_text(
+                    ck,
+                    "a slice is a view of an array: borrow the array, `&[a, b]` (`&xs` for a named one) (spec 3, compound types)",
+                )?
+            },
+            (Ty.Fn(s), Ty.Fn(t)) => if t.c_abi != s.c_abi {
+                if t.c_abi {
+                    help = help_text(
+                        ck,
+                        "a Charmi `fn` value has the Charmi convention: C can only call a function declared `extern \"c\" fn name(..) R { .. }` or an extern (decisions D-090, D-333)",
+                    )?
+                } else {
+                    help = help_text(
+                        ck,
+                        "a C function pointer is called only inside `unsafe`, so it is no safe `fn` value: wrap the call in a Charmi function and pass that (decisions D-333)",
+                    )?
+                }
+            } else if t.noescape & ~s.noescape != 0 {
+                help = help_text(
+                    ck,
+                    "a `fn` value may keep its arguments, and nothing here shows that it does not: name the function itself (`f`, checked against the promise), or drop `@noescape` from the type (spec 4.4, decisions D-1721)",
+                )?
+            },
+            _ => { help = result_mismatch_help(ck, src, target, sp)? },
+        }
+    }
+    Ok(help)
+}
+
+/// The help for a type mismatch: the kind-specific one, else the first that applies of the contextual ones.
+pub fn mismatch_help(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: ExprId,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+) Abort!?Text {
+    var help = kind_mismatch_help(ck, h, src, target, sp)?
+    if help.is_none() { help = distinct.mismatch_help(ck, src, target)? }  // D-1703
+    if help.is_none() and bc.results.check is Some(rs) and rs.same(&sp) and not core.is_void(src) {
+        help = Some(fixed_result_help(ck, src, target)?)  // D-3031
+    }
+    if help.is_none() and
+        src == types.VOID and
+        ck.v.void_result_closure is Some(vs) and
+        contains(&sp, &vs) {
+        help = help_text(
+            ck,
+            "the closure passed here returns `void`: its bound `fn(..) _` takes the result from the closure's body, which ends without a value; end the body with the value to return (decisions D-3031)",
+        )?
+    }
+    if help.is_none() and src == types.VOID and called_closure(ck, h) {
+        help = help_text(
+            ck,
+            "the closure called here returns `void`: with no written result and no expected `fn` type, a closure returns what its body ends with, and this body ends without a value; end it with the value to return, or write the result type: `fn (x: i32) i32 { x }` (decisions D-1831, ergo-infer)",
+        )?
+    }
+    if help.is_none() and ck.ts.closure_of(src).is_some() and ck.ts.closure_of(target).is_some() {
+        help = help_text(
+            ck,
+            "each closure literal has a type of its own, even with the same signature: give the value a `fn(..) R` type to hold either, or give each closure parameter its own bound (decisions D-1830, D-2733)",
+        )?
+    }
+    if help.is_none() and is_int(ck, target) { help = strs.char_for_string_help(ck, h, target)? }  // D-1825
+    if help.is_none() and is_int(ck, target) { help = literal_range_help(ck, h, target)? }  // decision ergo-infer
+    if help.is_none() and ref_to(&mut ck.ts, src) == Some(target) {
+        // `MAP.get(&k)` where `get` takes `k: K` (StaticMap, D-3010 review).
+        help = help_text(
+            ck,
+            "this takes the value, not a reference to it: drop the `&` of `&x`, or read through a reference `r` with `*r`",
+        )?
+    }
+    if help.is_none() { help = int_mismatch_help(ck, src, target)? }  // last: the specific helps above win
+    Ok(help)
+}
+
+/// T0001 for `src` found where `target` is expected, with `help`; two types spelled alike are told apart (D-170, D-179).
+pub fn report_type_mismatch(
+    ck: &mut Checker,
+    src: TypeId,
+    target: TypeId,
+    sp: Span,
+    help: ?Text,
+) Abort!void {
+    say_ty(ck, target)?
+    let mid = ck.reports.buf.len()
+    say_ty(ck, src)?
+    let same = buf_halves_equal(ck, mid)
+    buf_clear(ck)
+    var notes: [_]Text = [EMPTY]
+    var nn: usize = 0
+    if same {
+        say(ck, "expected ")?
+        paths.type_origin(ck, target)?
+        say(ck, ", found ")?
+        paths.type_origin(ck, src)?
+        notes[0] = take(ck)?
+        nn = 1
+    }
+    // a `Range(i32, 0, 4)` loop variable meeting another integer type mismatches in its base: say `i32` (the range's
+    // bounds are not what is wrong, decision range-index-help)
+    let shown = match ck.ts.kind(src) {
+        Ty.Range(r) => if is_int(ck, target) { r.base } else { src },
+        _ => src,
+    }
+    say(ck, "mismatched types: expected `")?
+    say_ty(ck, target)?
+    say(ck, "`, found `")?
+    say_ty(ck, shown)?
+    say(ck, "`")?
+    let m = take(ck)?
+    say(ck, "expected `")?
+    say_ty(ck, target)?
+    say(ck, "`")?
+    let l = take(ck)?
+    error_at(ck, "T0001", m, sp, l, &[], notes[0..nn], help)
+}
+
+/// T0001 help for a `void` where an `E!void` is expected (11w unit 2 review): a tail `x?` has already taken the
+/// result apart, so the call itself (its `E!void`) or `Ok()` ends the body.
+pub fn void_into_result_help(ck: &mut Checker, sp: Span) Abort!?Text {
+    if try_operand(&ck.ds, sp) is Some(call) {
+        say(ck, "`")?
+        say_source(ck, sp)?
+        say(ck, "` is `void` once `?` has taken out the error: end with the call itself, `")?
+        say_source(ck, call)?
+        say(ck, "`, whose result is the function's, or add `Ok()` after it (decisions D-124)")?
+    } else {
+        say(
+            ck,
+            "end the body with `Ok()` (or with a call returning the same result) (decisions D-124)",
+        )?
+    }
+    Ok(Some(take(ck)?))
+}
+
+/// The span of `x` when the expression at `sp` is written `x?`.
+pub fn try_operand(ds: &Diagnostics, sp: Span) ?Span {
+    if sp.end <= sp.start { return None }
+    let last = sp.end - 1
+    let text = ds.file_text(sp.file)
+    let is_try = if text.get(last as usize) is Some(c) { *c == b'?' } else { false }
+    if last == sp.start or not is_try { return None }
+    var call = sp
+    call.end = last
+    Some(call)
+}
+
+/// The help of a value that does not match a closure result fixed by the closure's first `return` (D-3031).
+pub fn fixed_result_help(ck: &mut Checker, src: TypeId, target: TypeId) Abort!Text {
+    say(ck, "this closure's result is `")?
+    say_ty(ck, target)?
+    say(
+        ck,
+        "`, the type of its first `return` value (an untyped literal there takes its default type): convert ",
+    )?
+    say(ck, "this value with `as`, or give that first value the type you want: `return v as ")?
+    say_ty(ck, src)?
+    say(ck, "` (decisions D-3031)")?
+    take(ck)
+}
+
+pub fn view_mismatch_help(ck: &mut Checker, h: ExprId, src: TypeId, target: TypeId) Abort!?Text {
+    let sp = hspan(ck, h)
+    let long = source_text_long(&mut ck.ds, sp)
+    let (it, tmut) = match ck.ts.kind(target) {
+        Ty.Dyn(t) => (t.to, t.mut_),
+        _ => return Ok(None),
+    }
+    match ck.ts.kind(src) {
+        Ty.Ref(s) => match ck.ts.kind(s.to) {
+            Ty.Dyn(_) => {},
+            Ty.Ref(_) => {
+                say(ck, "pass the reference itself: `")?
+                if long { say(ck, "x")? } else { say_borrowed(ck, sp)? }
+                say(
+                    ck,
+                    "` (a call makes a reference into the `dyn` view, decisions dyn-arg-views)",
+                )?
+                return Ok(Some(take(ck)?))
+            },
+            _ => {
+                if tmut and not s.mut_ {
+                    say(ck, "a `dyn ")?
+                    say_ty(ck, it)?
+                    say(ck, "` may call `&mut Self` methods: pass `&mut ")?
+                    if long { say(ck, "x")? } else { say_borrowed(ck, sp)? }
+                    say(ck, "`, or declare the parameter `dyn &")?
+                    say_ty(ck, it)?
+                    say(ck, "` if it calls only `&Self` methods (decisions D-200, dyn-arg-views)")?
+                    return Ok(Some(take(ck)?))
+                }
+                say(ck, "a view is made implicitly only for a call argument: write `dyn ")?
+                say_ty(ck, it)?
+                say(ck, "(")?
+                if long { say(ck, "x")? } else { say_source(ck, sp)? }
+                say(ck, ")` (spec 3.5 \"Implicit views\")")?
+                return Ok(Some(take(ck)?))
+            },
+        },
+        Ty.Dyn(s) => {
+            if s.to == it and not s.mut_ and tmut {
+                say(
+                    ck,
+                    "a view made from `&x` calls only `&Self` methods: declare the parameter `dyn &",
+                )?
+                say_ty(ck, it)?
+                say(
+                    ck,
+                    "` if it calls no `&mut Self` method, or make the view from `&mut x` (decisions D-200)",
+                )?
+                return Ok(Some(take(ck)?))
+            }
+            if has_embed_path(ck, s.to, it)? {
+                if s.mut_ or not tmut {
+                    say(ck, "upcast it explicitly: `dyn ")?
+                    say_ty(ck, it)?
+                    say(ck, "(")?
+                    if long { say(ck, "x")? } else { say_source(ck, sp)? }
+                    say(ck, ")` (spec 3.5 \"Upcasts\")")?
+                    return Ok(Some(take(ck)?))
+                }
+            }
+        },
+        _ => {},
+    }
+    Ok(None)
+}
+
+/// Says the source at `sp` without a leading `&` (the `x` of `&x`).
+pub fn say_borrowed(ck: &mut Checker, sp: Span) Abort!void {
+    let text = span_source(&mut ck.ds, sp)
+    let amp = text.len > 0 and text[0] == b'&'
+    var rest = sp
+    if amp { rest.start = sp.start +% 1 }
+    say_source(ck, rest)
+}
