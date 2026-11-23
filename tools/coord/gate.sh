@@ -134,8 +134,8 @@ if printf '%s\n' "$changed" | grep -qx bootstrap/charmc.wasm.txt; then
         echo "GATE REFUSED: charmc/ or std/ changed between the wasm seed's commit $mc and the seed refresh $sc:"
         git diff --stat "$mc" "$sc^" -- charmc std | tail -5; exit 3
     fi
-    if [ -n "$mtree" ] && [ -f scripts/chain_hash.py ]; then
-        expect_tree=$(python3 -I scripts/chain_hash.py --tree "$sc^")
+    if [ -n "$mtree" ] && [ -f tools/chain_hash.py ]; then
+        expect_tree=$(python3 -I tools/chain_hash.py --tree "$sc^")
         if [ "$mtree" != "$expect_tree" ]; then
             echo "GATE REFUSED: bootstrap/charmc.wasm.txt tree $mtree != $sc^ tree $expect_tree"; exit 3
         fi
@@ -147,7 +147,7 @@ fi
 need_bs=1
 [ -z "$(printf '%s\n' "$changed" | grep -E '^(charmc|std|bootstrap|scripts)/')" ] && need_bs=0
 aff=""
-grep -q -e '--affected' ci.sh && grep -q -e '--stage2-only' scripts/bootstrap.sh && aff=" --affected"
+grep -q -e '--affected' ci.sh && grep -q -e '--stage2-only' bootstrap/verify.sh && aff=" --affected"
 [ -n "$aff" ] && need_bs=1
 npf=""
 grep -q -e '--no-preflight' ci.sh && npf=" --no-preflight"

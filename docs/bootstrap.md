@@ -28,15 +28,17 @@ output no longer depends on which compiler produced the compiler (decisions D-13
 
 ```
 uv sync
-scripts/bootstrap.sh --level O0
+./x bootstrap
+./x bootstrap --verify --level O0
 ./ci.sh --bootstrap
 ```
 
-The first command installs the test drivers' dependencies.  The second builds the three stages and compares stages 2 and 3
-with `cmp`.  The third does the same at -O2 (the level of the tests' HEAD charmc, D-1872) and then runs tests/run,
+The first command installs the test drivers' dependencies.  The second fetches the seed and builds HEAD's `charmc`
+(`build/bin/charmc`; one command, cached).  The third builds the three stages and compares stages 2 and 3
+with `cmp`.  The fourth does the same at -O2 (the level of the tests' HEAD charmc, D-1872) and then runs tests/run,
 tests/reject and tests/test under the stage-2 `charmc`.
 
-`scripts/bootstrap.sh` takes stage 1 from the wasm seed (`tests/charmc/wasm_build.py`, "The tests' charmc"
+`bootstrap/verify.sh` takes stage 1 from the wasm seed (`tests/charmc/wasm_build.py`, "The tests' charmc"
 below), then stages 2 and 3 into `build/bootstrap/stage2` and
 `build/bootstrap/stage3`, and compares them with `cmp`. It exits 0 only when they are identical. Options:
 
@@ -81,7 +83,7 @@ itself is future work (docs/future.md).
 
 ## When they differ
 
-`scripts/bootstrap.sh` prints the first differing byte and whether the pre-optimization IR (`charmc.ll`, written by
+`bootstrap/verify.sh` prints the first differing byte and whether the pre-optimization IR (`charmc.ll`, written by
 the same run) differs. If the IR differs, the difference is in the front end or the IR builder: diff the two
 `charmc.ll` files and find the first differing function. If the IR is identical, it is in code generation or the
 link.
@@ -159,7 +161,7 @@ minutes; with stage 1 cached it is about 5 minutes (stages 2 and 3 only: 114 and
 `uv run python tests/charmc/wasm_build.py` (ci.sh's `charmc-build` stage) runs `bootstrap/wasm_bootstrap.sh
 --stop-after head --out build/wasm-head`: the cached stage 1 builds this tree's charmc at -O2 (with charmc's build
 cache), and the result is kept in `~/.cache/charmi-chain/wasm-head/<key>/charmc` (the directory keeps its historical
-name; `$CHARMI_WASM_HEAD`; the key is `scripts/chain_hash.py`'s `wasm_head_hash`: charmc/, std/, the level and the
+name; `$CHARMI_WASM_HEAD`; the key is `tools/chain_hash.py`'s `wasm_head_hash`: charmc/, std/, the level and the
 seed's manifest), shared by every checkout on the host.  `tests/compiler.py` names the same file; `$CHARMC`
 overrides it.  Cold (no stage 1 for this seed and host yet) it takes the
 interpreted stage 0 plus stage 1 plus one build; warm, one build of HEAD, or nothing when another checkout built

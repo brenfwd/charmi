@@ -15,8 +15,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def _chain_hash():  # scripts/chain_hash.py, which is not a package
-    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+def _chain_hash():  # tools/chain_hash.py, which is not a package
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
     import chain_hash  # noqa: E402
     return chain_hash
 

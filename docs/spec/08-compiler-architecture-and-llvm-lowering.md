@@ -63,7 +63,7 @@ charmi/
   std/                # standard library in Charmi
   tools/              # llvm_libc_build.py (the LLVM-libc cache for --static), awslc_build.py (libcrypto.a for it), llvm_libc_probe.py, ci_static.sh, target_smoke.sh,
                       # staticlink.py / cheaders.py (their ELF / archive / C header readers), bootstrap_diff.py (where two bootstrap stages differ)
-  scripts/bootstrap.sh  # stages 1-3 of the bootstrap (8.6)
+  bootstrap/verify.sh  # stages 1-3 of the bootstrap (8.6)
   rt/                 # tiny C shim only if needed (entry point, syscalls), later replaced
   tests/
     run/              # *.charmi with // expect-output: blocks

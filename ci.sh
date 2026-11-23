@@ -125,7 +125,7 @@ export PATH
 # The tier options (--quick, --charmc-only, --charmc-full, --bootstrap,
 # --affected [BASE], --no-preflight, --cache-smoke) are taken from any
 # position; every other argument passes through, in order, to tests/run_tests.py
-# (or, under --bootstrap, to scripts/bootstrap.sh).
+# (or, under --bootstrap, to bootstrap/verify.sh).
 quick=""; charmc_only=""; charmc_full=""; bootstrap=""; affected=""; affected_base=""; smoke=""; only=""
 no_preflight=""; cache_smoke=""; sample_seed=""
 remote=${CHARMI_CI_REMOTE:-}
@@ -165,7 +165,7 @@ done
 # tools/affected.py maps the changed paths (against BASE, default the
 # merge-base with origin/<trunk>; committed, uncommitted and untracked) to
 # stages, conservatively: a path it does not know, and any change to ci.sh,
-# tools/, scripts/ or the test harness, runs everything.  The cross and static
+# tools/ or the test harness, runs everything.  The cross and static
 # stages narrow further by the IR-hash oracle (tools/irhash.py): with the keys
 # of a post-push master run of BASE (or an ancestor) in
 # ${CHARMI_IRHASH_DIR:-~/.cache/charmi-ci/irhash}/<sha>.json, a cross item whose
@@ -230,7 +230,7 @@ want() {
 
 # `--bootstrap` (phase 8z item 9, decisions D-1363): the self-hosting
 # bootstrap at -O2, the level of the HEAD charmc that the tests use
-# (D-1872; scripts/bootstrap.sh: stage 1 is the wasm route's HEAD charmc,
+# (D-1872; bootstrap/verify.sh: stage 1 is the wasm route's HEAD charmc,
 # D-1951, built from the checked-in wasm seed's cached stage 1; stages 2 and 3 built
 # by charmc, which must be byte-identical, binaries and IR), then the corpus
 # (tests/run, tests/reject, tests/test) under the stage-2 charmc, whose
@@ -259,7 +259,7 @@ if [ -n "$bootstrap" ]; then
     cat build/wasm-head.log
     head_cc=$(sed -n 's/^wasm: HEAD charmc //p' build/wasm-head.log | tail -1)
     if [ "$brc" -eq 0 ] && [ -n "$head_cc" ]; then
-        sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
+        sh bootstrap/verify.sh --level O2 --stage1 "$head_cc" $stage2_only "$@"
         brc=$?
         if [ "$brc" -eq 0 ] && ! cmp -s "$head_cc" build/bootstrap/stage2/charmc; then
             # The wasm route's HEAD charmc is HEAD's source compiled by the seed's codegen, stage 2
@@ -273,7 +273,7 @@ if [ -n "$bootstrap" ]; then
                 "refresh the seed (skill charmi-seed)"
             if [ -n "$stage2_only" ]; then
                 stage2_only=""
-                sh scripts/bootstrap.sh --level O2 --stage1 "$head_cc" "$@"
+                sh bootstrap/verify.sh --level O2 --stage1 "$head_cc" "$@"
                 brc=$?
             fi
         fi
@@ -295,8 +295,8 @@ if [ -n "$bootstrap" ]; then
     echo
     cat build/bootstrap/report.txt 2>/dev/null
     if [ -n "$charmc_full" ] && [ "$brc" -eq 0 ]; then
-        sh scripts/bootstrap.sh --level O0 --stage1 "$head_cc" --out build/bootstrap-O0 "$@" || brc=$?
-        sh scripts/bootstrap.sh --level O0 -g --stage1 "$head_cc" --out build/bootstrap-g "$@" || brc=$?
+        sh bootstrap/verify.sh --level O0 --stage1 "$head_cc" --out build/bootstrap-O0 "$@" || brc=$?
+        sh bootstrap/verify.sh --level O0 -g --stage1 "$head_cc" --out build/bootstrap-g "$@" || brc=$?
         cat build/bootstrap-O0/report.txt build/bootstrap-g/report.txt 2>/dev/null
     fi
     if [ "$brc" -eq 0 ] && [ "$crc" = 0 ]; then

@@ -201,7 +201,7 @@ def clear_licenses() -> None:
 
 def stage(packs: list[str]) -> int:
     """Copies the packs into charmc/embedded-vendored and writes MANIFEST.txt, the hashes of what is embedded
-    (scripts/chain_hash.py keys the release build on it)."""
+    (tools/chain_hash.py keys the release build on it)."""
     clear()
     stage_licenses()
     pack_std(STD_STAGE_DIR)

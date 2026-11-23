@@ -67,7 +67,7 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
 
     # Check if exact current tree's wasm-head binary is already built
     try:
-        sys.path.insert(0, os.path.join(root, "scripts"))
+        sys.path.insert(0, os.path.join(root, "tools"))
         import chain_hash  # noqa: E402
         wh = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
         cache_base = os.environ.get("CHARMI_WASM_HEAD", "") or os.path.join(
@@ -122,7 +122,7 @@ def exact_wasm_head_cached(root: str) -> bool:
 
     Only the wasm-head build counts here (build/dev/charmc counts as current for fmt, not for seed compatibility)."""
     try:
-        sys.path.insert(0, os.path.join(root, "scripts"))
+        sys.path.insert(0, os.path.join(root, "tools"))
         import chain_hash  # noqa: E402
         head_hash = chain_hash.wasm_head_hash(chain_hash.HEAD_LEVEL, root)
     except Exception:  # noqa: BLE001

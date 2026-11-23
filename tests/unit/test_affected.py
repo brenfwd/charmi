@@ -55,7 +55,7 @@ class MapTests(unittest.TestCase):
         self.assertEqual(self.stages("tests/data/x.bin"), list(affected.ALL))
 
     def test_machinery_runs_everything(self) -> None:
-        for p in ("ci.sh", "scripts/bootstrap.sh", "bootstrap/wasm.c", "tests/charmc/wasm_build.py",
+        for p in ("ci.sh", "bootstrap/verify.sh", "bootstrap/wasm.c", "tests/charmc/wasm_build.py",
                   "bootstrap/charmc.wasm.txt", "third_party/deps.toml", "tools/llvm_static_build.py",
                   "tools/vendored.py", "tools/wasm_seed.py"):
             self.assertEqual(self.stages(p), list(affected.ALL), p)
@@ -135,7 +135,7 @@ class MapTests(unittest.TestCase):
     def test_gate_choice(self) -> None:
         self.assertEqual(affected.needs_full(["charmc/src/sema/expr.charmi", "std/fs.charmi", "tests/run/x.charmi",
                                               "docs/a.md", "examples/minecraft/src/main.charmi"]), [])
-        for p in ("ci.sh", "tools/affected.py", "scripts/bootstrap.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
+        for p in ("ci.sh", "tools/affected.py", "bootstrap/verify.sh", "bootstrap/charmc.wasm.txt", "tests/run_tests.py",
                   "tests/corpus_runner/cli.py",
                   "charmc/src/build/driver.charmi", "charmc/src/backend/llvm.charmi", "charmc/src/sema/ct/eval.charmi"):
             self.assertEqual(affected.needs_full([p]), [p])

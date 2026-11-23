@@ -17,7 +17,7 @@ class VendoredFirstTest(unittest.TestCase):
         text = read("ci.sh")
         at = text.index(VENDORED)
         self.assertLess(at, text.index("\nwant() {"))
-        self.assertLess(at, text.index("sh scripts/bootstrap.sh"))
+        self.assertLess(at, text.index("sh bootstrap/verify.sh"))
 
     def test_master_ci_runs_vendored_before_ci_sh(self):
         text = read("tools/master_ci.sh")

@@ -25,7 +25,7 @@ The pre-push gate (D-1479, D-1480): `gatepush.sh` picks it from the paths (`tool
 --affected` (stage 2 must equal the wasm route's HEAD charmc: self-hosting is never skipped) and `./ci.sh --smoke
 --affected` (the quick tier, `fmt --check`, charmc's goldens, the VS Code snapshots, and the lane's own tests named
 in `GATE_TESTS="tests.unit.test_x NAME ..."`).  `gate.sh full` (`./ci.sh --affected` beside `./ci.sh --bootstrap
---affected`) is required for ci.sh, tools/, scripts/, bootstrap/ (seed links), the test harness and charmc's target,
+--affected`) is required for ci.sh, tools/, bootstrap/ (seed links), the test harness and charmc's target,
 link and backend files.  `tools/affected.py` maps the changed paths to the stages that can see them (`--explain`
 says why; a path it does not know runs everything) and the others print `SKIP (not affected)`; the cross and static
 stages are narrowed by the IR-hash oracle (`tools/irhash.py`).  The full tier runs on every new origin/<trunk>
