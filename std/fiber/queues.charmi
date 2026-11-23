@@ -1,0 +1,413 @@
+// std.fiber.queue
+import std.fiber.State
+import std.fiber.Fiber
+import std.fiber.QUEUED
+import std.fiber.store
+import std.fiber.addr
+import std.fiber.load
+import std.fiber.NO_SLOT
+import std.fiber.FD_HASH
+import std.event.Interest
+import std.fiber.IO_SLOTS_PER_FIBER
+import std.fiber.IoEntry
+import std.fiber.NO_FD
+import std.io.IoError
+import std.sys
+import std.fiber.waits.Fd
+import std.fiber.WAIT_IO
+import std.fiber.WAIT_SELECT
+import std.event
+import std.fiber.WAKE_TOKEN
+import std.mem.AllocError
+
+pub(package) unsafe fn enqueue(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; the ring has `cap >= live` slots and
+    // holds each live fiber at most once.
+    unsafe {
+        (*f).wait = QUEUED
+        let cap = (*st).cap
+        if cap == 0 { return }
+        let at = ((*st).head +% (*st).queued) % cap.max(1)
+        store((*st).queue +% at *% 8, addr(@bit_cast(*mut u8, f)))
+        (*st).queued = (*st).queued +% 1
+    }
+}
+
+pub(package) unsafe fn waiters_add(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; every listed record is a live fiber's.
+    unsafe {
+        if (*f).listed { return }
+        let first = (*st).inbox_waiters
+        (*f).prev = 0
+        (*f).next = first
+        if first != 0 { (*@bit_cast(*mut Fiber, first)).prev = addr(@bit_cast(*mut u8, f)) }
+        (*st).inbox_waiters = addr(@bit_cast(*mut u8, f))
+        (*f).listed = true
+    }
+}
+
+pub(package) unsafe fn waiters_remove(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; every listed record is a live fiber's.
+    unsafe {
+        if not (*f).listed { return }
+        let p = (*f).prev
+        let n = (*f).next
+        if p == 0 {
+            (*st).inbox_waiters = n
+        } else {
+            (*@bit_cast(*mut Fiber, p)).next = n
+        }
+        if n != 0 { (*@bit_cast(*mut Fiber, n)).prev = p }
+        (*f).prev = 0
+        (*f).next = 0
+        (*f).listed = false
+    }
+}
+
+pub(package) unsafe fn dequeue(st: *mut State) usize {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let cap = (*st).cap
+        if (*st).queued == 0 or cap == 0 { return 0 }
+        if (*st).seeded and (*st).queued > 1 {
+            // A seeded draw among the queued fibers moves to the front
+            let k = (*st).pick.below((*st).queued as u64) as usize
+            let at = ((*st).head +% k) % cap
+            let front = load((*st).queue +% (*st).head *% 8)
+            store((*st).queue +% (*st).head *% 8, load((*st).queue +% at *% 8))
+            store((*st).queue +% at *% 8, front)
+        }
+        let f = load((*st).queue +% (*st).head *% 8)
+        (*st).head = ((*st).head +% 1) % cap.max(1)
+        (*st).queued = (*st).queued -% 1
+        f
+    }
+}
+
+unsafe fn earlier(a: usize, b: usize) bool {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let fa = @bit_cast(*mut Fiber, a)
+        let fb = @bit_cast(*mut Fiber, b)
+        if (*fa).deadline != (*fb).deadline { return (*fa).deadline < (*fb).deadline }
+        (*fa).seq < (*fb).seq
+    }
+}
+
+unsafe fn heap_swap(st: *mut State, i: usize, j: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let base = (*st).timers
+        let a = load(base +% i *% 8)
+        let b = load(base +% j *% 8)
+        store(base +% i *% 8, b)
+        store(base +% j *% 8, a)
+        (*@bit_cast(*mut Fiber, a)).slot = j
+        (*@bit_cast(*mut Fiber, b)).slot = i
+    }
+}
+
+unsafe fn sift_up(st: *mut State, i: usize) void {
+    var k = i
+    // SAFETY: the caller's guarantee; parents are below `k`.
+    unsafe {
+        while k > 0 {
+            let parent = (k -% 1) / 2
+            let base = (*st).timers
+            if not earlier(load(base +% k *% 8), load(base +% parent *% 8)) { return }
+            heap_swap(st, k, parent)
+            k = parent
+        }
+    }
+}
+
+unsafe fn sift_down(st: *mut State, i: usize) void {
+    var k = i
+    // SAFETY: the caller's guarantee; children are checked against the count.
+    unsafe {
+        loop {
+            let n = (*st).ntimers
+            let base = (*st).timers
+            let l = k *% 2 +% 1
+            if l >= n { return }
+            var best = l
+            let r = l +% 1
+            if r < n and earlier(load(base +% r *% 8), load(base +% l *% 8)) { best = r }
+            if not earlier(load(base +% best *% 8), load(base +% k *% 8)) { return }
+            heap_swap(st, k, best)
+            k = best
+        }
+    }
+}
+
+pub(package) unsafe fn timer_add(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee; the heap has room for every live fiber.
+    unsafe {
+        let n = (*st).ntimers
+        if n >= (*st).cap { return }
+        store((*st).timers +% n *% 8, addr(@bit_cast(*mut u8, f)))
+        (*f).slot = n
+        (*st).ntimers = n +% 1
+        sift_up(st, n)
+    }
+}
+
+pub(package) unsafe fn timer_remove(st: *mut State, f: *mut Fiber) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let i = (*f).slot
+        let n = (*st).ntimers
+        if i == NO_SLOT or i >= n { return }
+        let last = n -% 1
+        if i != last { heap_swap(st, i, last) }
+        (*st).ntimers = last
+        (*f).slot = NO_SLOT
+        if i < last {
+            sift_down(st, i)
+            sift_up(st, i)
+        }
+    }
+}
+
+fn io_hash(fd: i32, mask: usize) usize {
+    ((usize.try_from(fd) ?? 0) *% FD_HASH) & mask
+}
+
+fn io_interest(has_read: bool, has_write: bool) Interest {
+    if has_read and has_write {
+        Interest.READABLE.add(Interest.WRITABLE)
+    } else if has_read {
+        Interest.READABLE
+    } else {
+        Interest.WRITABLE
+    }
+}
+
+// The slot mask of the waiter table of `cap` fibers; None before the first spawn (no table).
+fn io_mask(cap: usize) ?usize {
+    if cap == 0 { None } else { Some(cap *% IO_SLOTS_PER_FIBER -% 1) }
+}
+
+pub(package) unsafe fn io_slot(table: usize, i: usize) *mut IoEntry {
+    // SAFETY: the caller's guarantee.
+    unsafe { @bit_cast(*mut IoEntry, table +% i *% IoEntry.size) }
+}
+
+pub(package) unsafe fn io_insert_rehash(table: usize, mask: usize, entry: IoEntry) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var i = io_hash(entry.fd, mask)
+        loop {
+            let e = io_slot(table, i)
+            if (*e).reader == 0 and (*e).writer == 0 {
+                (*e).reader = entry.reader
+                (*e).writer = entry.writer
+                (*e).fd = entry.fd
+                return
+            }
+            i = (i +% 1) & mask
+        }
+    }
+}
+
+pub(package) unsafe fn io_table_find(table: usize, mask: usize, fd: i32) (usize, bool) {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var i = io_hash(fd, mask)
+        loop {
+            let e = io_slot(table, i)
+            if (*e).reader == 0 and (*e).writer == 0 { return (i, false) }
+            if (*e).fd == fd { return (i, true) }
+            i = (i +% 1) & mask
+        }
+    }
+}
+
+pub(package) unsafe fn io_table_remove(table: usize, mask: usize, slot: usize) void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        var hole = slot
+        var cur = (hole +% 1) & mask
+        loop {
+            let e = io_slot(table, cur)
+            if (*e).reader == 0 and (*e).writer == 0 {
+                let h = io_slot(table, hole)
+                (*h).reader = 0
+                (*h).writer = 0
+                (*h).fd = NO_FD
+                return
+            }
+            let ideal = io_hash((*e).fd, mask)
+            if ((hole -% ideal) & mask) < ((cur -% ideal) & mask) {
+                let h = io_slot(table, hole)
+                (*h).reader = (*e).reader
+                (*h).writer = (*e).writer
+                (*h).fd = (*e).fd
+                hole = cur
+            }
+            cur = (cur +% 1) & mask
+        }
+    }
+}
+
+pub(package) unsafe fn io_register(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber) IoError!void {
+    let ufd = u64.try_from(fd) ?? return Err(IoError.Os(sys.EBADF))
+    let want_r = interest.is_readable()
+    let want_w = interest.is_writable()
+    if not want_r and not want_w { return Ok() }
+    // SAFETY: the caller's guarantee; `cap >= live >= 1`, so `io_waiters` has
+    // `cap * 2` slots (power of 2) and load factor <= 0.5.
+    unsafe {
+        let Some(mask) = io_mask((*st).cap) else { return Err(IoError.Os(sys.ENOMEM)) }
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        let e = io_slot((*st).io_waiters, slot)
+        let src = Fd { fd: fd }
+        let token = ufd +% 1
+        let f_addr = addr(@bit_cast(*mut u8, f))
+        if found {
+            if (want_r and (*e).reader != 0) or (want_w and (*e).writer != 0) {
+                return Err(IoError.Os(sys.EEXIST))
+            }
+            let new_r = if want_r { f_addr } else { (*e).reader }
+            let new_w = if want_w { f_addr } else { (*e).writer }
+            (*st).poller.reregister(&src, token, io_interest(new_r != 0, new_w != 0))?
+            (*e).reader = new_r
+            (*e).writer = new_w
+            return Ok()
+        }
+        (*st).poller.register(&src, token, interest)?
+        (*e).fd = fd
+        (*e).reader = if want_r { f_addr } else { 0 }
+        (*e).writer = if want_w { f_addr } else { 0 }
+        Ok()
+    }
+}
+
+pub(package) unsafe fn io_unregister(st: *mut State, fd: i32, interest: Interest, f: *mut Fiber) IoError!void {
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let Some(mask) = io_mask((*st).cap) else { return Ok() }
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        if not found { return Ok() }
+        let e = io_slot((*st).io_waiters, slot)
+        let f_addr = addr(@bit_cast(*mut u8, f))
+        if interest.is_readable() and (*e).reader == f_addr { (*e).reader = 0 }
+        if interest.is_writable() and (*e).writer == f_addr { (*e).writer = 0 }
+        let has_r = (*e).reader != 0
+        let has_w = (*e).writer != 0
+        let src = Fd { fd: fd }
+        if not has_r and not has_w {
+            io_table_remove((*st).io_waiters, mask, slot)
+            return (*st).poller.deregister(&src)
+        }
+        let ufd = u64.try_from(fd) ?? return Err(IoError.Os(sys.EBADF))
+        (*st).poller.reregister(&src, ufd +% 1, io_interest(has_r, has_w))
+    }
+}
+
+unsafe fn wake_io_fiber(st: *mut State, f_addr: usize) void {
+    if f_addr == 0 { return }
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let wf = @bit_cast(*mut Fiber, f_addr)
+        if (*wf).wait == WAIT_IO {
+            timer_remove(st, wf)
+            enqueue(st, wf)
+        } else if (*wf).wait == WAIT_SELECT {
+            (*wf).woke_io = true
+            waiters_remove(st, wf)
+            timer_remove(st, wf)
+            enqueue(st, wf)
+        }
+    }
+}
+
+pub(package) unsafe fn io_wake(st: *mut State, ev: event.Event) void {
+    if ev.token == WAKE_TOKEN { return }
+    let Some(fd) = i32.try_from(ev.token -% 1) else { return }
+    // SAFETY: the caller's guarantee.
+    unsafe {
+        let Some(mask) = io_mask((*st).cap) else { return }
+        let (slot, found) = io_table_find((*st).io_waiters, mask, fd)
+        if not found { return }
+        let e = io_slot((*st).io_waiters, slot)
+        let reader = (*e).reader
+        let writer = (*e).writer
+        let wake_read = ev.readable or ev.error or (ev.hup and not ev.writable)
+        let wake_write = ev.writable or ev.error or (ev.hup and not ev.readable)
+        if wake_read { wake_io_fiber(st, reader) }
+        if wake_write { wake_io_fiber(st, writer) }
+    }
+}
+
+pub(package) unsafe fn reserve(st: *mut State) AllocError!void {
+    // SAFETY: the caller's guarantee; the old arrays are copied in order and
+    // freed through the allocator they came from.
+    unsafe {
+        let need = (*st).live.checked_add(1) ?? return Err(AllocError.OutOfMemory)
+        let cap = (*st).cap
+        if need <= cap { return Ok() }
+        var ncap = cap.saturating_mul(2)
+        if ncap < 16 { ncap = 16 }
+        let nhcap = ncap.checked_mul(IO_SLOTS_PER_FIBER) ?? return Err(AllocError.OutOfMemory)
+        let alloc = (*st).alloc
+        let q = alloc.alloc(usize, ncap)?
+        let t = match alloc.alloc(usize, ncap) {
+            Ok(t) => t,
+            Err(e) => {
+                alloc.free(usize, q, ncap)
+                return Err(e)
+            },
+        }
+        let io = match alloc.alloc(IoEntry, nhcap) {
+            Ok(io) => io,
+            Err(e) => {
+                alloc.free(usize, q, ncap)
+                alloc.free(usize, t, ncap)
+                return Err(e)
+            },
+        }
+        let qa = addr(@bit_cast(*mut u8, q))
+        let ta = addr(@bit_cast(*mut u8, t))
+        let ioa = addr(@bit_cast(*mut u8, io))
+        var i: usize = 0
+        while i < (*st).queued {
+            store(qa +% i *% 8, load((*st).queue +% (((*st).head +% i) % cap.max(1)) *% 8))
+            i +%= 1
+        }
+        i = 0
+        while i < (*st).ntimers {
+            store(ta +% i *% 8, load((*st).timers +% i *% 8))
+            i +%= 1
+        }
+        i = 0
+        while i < nhcap {
+            let e = io_slot(ioa, i)
+            (*e).reader = 0
+            (*e).writer = 0
+            (*e).fd = NO_FD
+            i +%= 1
+        }
+        if cap > 0 {
+            let old_hcap = cap *% IO_SLOTS_PER_FIBER
+            let nmask = nhcap -% 1
+            i = 0
+            while i < old_hcap {
+                let old_e = io_slot((*st).io_waiters, i)
+                if (*old_e).reader != 0 or (*old_e).writer != 0 {
+                    io_insert_rehash(ioa, nmask, *old_e)
+                }
+                i +%= 1
+            }
+            alloc.free(usize, @bit_cast(*mut usize, (*st).queue), cap)
+            alloc.free(usize, @bit_cast(*mut usize, (*st).timers), cap)
+            alloc.free(IoEntry, @bit_cast(*mut IoEntry, (*st).io_waiters), old_hcap)
+        }
+        (*st).queue = qa
+        (*st).timers = ta
+        (*st).io_waiters = ioa
+        (*st).head = 0
+        (*st).cap = ncap
+        Ok()
+    }
+}
