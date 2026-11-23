@@ -1,0 +1,651 @@
+// std.testing.fuzz_ru
+import std.testing.getenv
+import std.testing.TestError
+import std.testing.Text
+import std.testing.DESC_CAP
+import std.testing.Failure
+import std.testing.KIND_FAIL
+import std.target
+import std.testing.FuzzTimespec
+import std.testing.clock_gettime
+import std.testing.opendir
+import std.testing.closedir
+import std.testing.mkdir
+import std.testing.fopen
+import std.testing.fwrite
+import std.testing.fclose
+import std.testing.fread
+import std.testing.fuzz_gen.FuzzState
+import std.testing.readdir
+import std.testing.fuzz_gen.fz
+import std.testing.Fuzz
+import std.testing.fuzz_gen.fuzz_addr
+import std.testing.fuzz_gen.Shrunk
+import std.testing.fuzz_gen.fuzz_desc
+import std.testing.fuzz_gen.fuzz_shrink
+import std.testing.push_u128
+import std.testing.emit
+import std.testing.FUZZ_DEFAULT_CASES
+import std.heap
+import std.testing.fail
+import std.testing.fuzz_gen.FuzzBlock
+import std.testing.Rng
+import std.testing.fuzz_gen.FuzzSpan
+import std.testing.fuzz_atomic_store
+import std.testing.fuzz_sigint_word
+import std.testing.signal
+import std.testing.fuzz_on_sigint
+import std.testing.fuzz_atomic_load
+import std.testing.push_hex
+
+// `CHARMI_FUZZ_SEED` / `CHARMI_FUZZ_CASES`: decimal or `0x` hexadecimal.  The status is 0 when the variable
+// is unset, 1 with a value, 2 when it is not a number that fits a `u64`.
+fn fuzz_env(name: []u8) (u8, u64) {
+    // SAFETY: `name` ends in a NUL byte; `getenv` returns a NUL-terminated string or null, read
+    // here byte by byte up to the NUL or 40 bytes.
+    let p = unsafe { getenv(name.ptr) } ?? return (0, 0)
+    var v: u64 = 0
+    var base: u64 = 10
+    var n: usize = 0
+    var any = false
+    while n < 40 {
+        // SAFETY: `p` is NUL-terminated and `n` has passed no NUL yet.
+        let c = unsafe { p.add(n).read() }
+        n += 1
+        if c == 0 { break }
+        if n == 2 and (c == 120 or c == 88) and v == 0 and any {
+            base = 16
+            any = false
+            continue
+        }
+        var d: u64 = 99
+        if c >= 48 and c <= 57 { d = (c - 48) as u64 }
+        if c >= 97 and c <= 102 { d = (c - 87) as u64 }
+        if c >= 65 and c <= 70 { d = (c - 55) as u64 }
+        if d >= base { return (2, 0) }
+        let next = v *% base +% d
+        if next / base != v { return (2, 0) }
+        v = next
+        any = true
+    }
+    if any and n < 40 { (1, v) } else { (2, 0) }
+}
+
+// A failure for an unusable `CHARMI_FUZZ_*` value.
+fn fuzz_env_error(name: []u8, what: []u8) TestError {
+    var d = Text.new(DESC_CAP)
+    d.push_all(name)
+    d.push_all(what)
+    d.finish()
+    let none = Text.new(0)
+    TestError.TestFailed(Failure {
+        kind: KIND_FAIL,
+        message: Text.new(0),
+        expected: none,
+        actual: none,
+        desc: d
+    })
+}
+
+// The default seed of a fuzz block: FNV-1a of its name, so a run is the same in CI and locally.
+fn fuzz_seed(name: []u8) u64 {
+    var h: u64 = 0xCBF29CE484222325
+    for b in name {
+        h = (h ^ (b as u64)) *% 0x100000001B3
+    }
+    h
+}
+
+fn fuzz_str_env(name: *u8, out: &mut [512]u8) usize {
+    // SAFETY: `name` is a NUL-terminated C string; `getenv` returns null or a NUL-terminated string.
+    let p = unsafe { getenv(name) } ?? return 0
+    var i: usize = 0
+    while i < 511 {
+        // SAFETY: `p` is non-null and NUL-terminated, and the loop breaks at the first 0 byte.
+        let c = unsafe { *p.add(i) }
+        if c == 0 { break }
+        out[i] = c
+        i += 1
+    }
+    out[i] = 0
+    i
+}
+
+fn fuzz_now_ns() u64 {
+    comptime if target.is_linux() or target.is_macos() {
+        var ts = FuzzTimespec { tv_sec: 0, tv_nsec: 0 }
+        let clk: i32 = if target.is_macos() { 6 } else { 1 }
+        // SAFETY: `ts` is a valid stack `FuzzTimespec` out-parameter for `clock_gettime`.
+        if unsafe { clock_gettime(clk, &mut ts as *mut FuzzTimespec) } == 0 {
+            let s = u64.try_from(ts.tv_sec) ?? 0
+            let ns = u64.try_from(ts.tv_nsec) ?? 0
+            return s.saturating_mul(1000000000).saturating_add(ns)
+        }
+    }
+    0
+}
+
+fn fuzz_corpus_base(buf: &mut [512]u8) (usize, bool) {
+    let n = fuzz_str_env("CHARMI_FUZZ_CORPUS\x00".ptr, buf)
+    if n > 0 { return (n, true) }
+    let def = "fuzz/corpus"
+    var i: usize = 0
+    while i < def.len {
+        buf[i] = def[i]
+        i += 1
+    }
+    buf[i] = 0
+    (def.len, false)
+}
+
+fn fuzz_dir_exists(path_z: *u8) bool {
+    comptime if target.is_linux() or target.is_macos() {
+        // SAFETY: `path_z` is NUL-terminated; any non-null `DIR*` from `opendir` is closed below.
+        if unsafe { opendir(path_z) } is Some(d) {
+            // SAFETY: `d` is the open `DIR*` just returned by `opendir`.
+            let _ = unsafe { closedir(d) }
+            return true
+        }
+    }
+    false
+}
+
+fn fuzz_should_save(explicit: bool, base_z: *u8) bool {
+    var val: [512]u8 = [0u8] ** 512
+    let n = fuzz_str_env("CHARMI_FUZZ_SAVE\x00".ptr, &mut val)
+    if n == 1 and val[0] == 48 { return false }
+    if n == 1 and val[0] == 49 { return true }
+    if explicit { return true }
+    fuzz_dir_exists(base_z)
+}
+
+fn fuzz_safe_name(name: []u8, buf: &mut [128]u8) usize {
+    var n: usize = 0
+    for c in name {
+        if n >= 96 { break }
+        let ok = (c >= 48 and c <= 57) or
+            (c >= 65 and c <= 90) or
+            (c >= 97 and c <= 122) or
+            c == 45 or
+            c == 46 or
+            c == 95
+        buf[n] = if ok { c } else { 95 }
+        n += 1
+    }
+    if n == 0 {
+        let def = "fuzz"
+        for (i, c) in def.enumerate() { buf[i] = c }
+        return def.len
+    }
+    n
+}
+
+fn fuzz_corpus_dir_path(base: []u8, name: []u8, out: &mut [768]u8) usize {
+    var sbuf: [128]u8 = [0u8] ** 128
+    let sn = fuzz_safe_name(name, &mut sbuf)
+    var k: usize = 0
+    for c in base {
+        if k >= 600 { break }
+        out[k] = c
+        k += 1
+    }
+    if k > 0 and out[k -% 1] != 47 {
+        out[k] = 47
+        k += 1
+    }
+    var i: usize = 0
+    while i < sn and i < 128 and k < 740 {
+        out[k] = sbuf[i]
+        k += 1
+        i += 1
+    }
+    out[k] = 0
+    k
+}
+
+fn fuzz_mkdir_p(path: []u8) void {
+    comptime if target.is_linux() or target.is_macos() {
+        var tmp: [768]u8 = [0u8] ** 768
+        var i: usize = 0
+        while i < path.len and i < 766 {
+            let c = path[i]
+            tmp[i] = c
+            if c == 47 and i > 0 {
+                tmp[i] = 0
+                // SAFETY: `tmp` is NUL-terminated at `tmp[i]` before calling `mkdir`.
+                let _ = unsafe { mkdir(&tmp[0] as *u8, 493) }
+                tmp[i] = 47
+            }
+            i += 1
+        }
+        tmp[i] = 0
+        // SAFETY: `tmp` is NUL-terminated at `tmp[i]` before calling `mkdir`.
+        let _ = unsafe { mkdir(&tmp[0] as *u8, 493) }
+    }
+}
+
+fn fuzz_put_u32_le(dst: *mut u8, v: u32) void {
+    var x = v
+    for i in 0usize..4 {
+        // SAFETY: caller provides a writable 4-byte buffer at `dst`.
+        unsafe { *dst.add(i) = (x & 255).truncate(u8) }
+        x = x >> 8
+    }
+}
+
+fn fuzz_put_u64_le(dst: *mut u8, v: u64) void {
+    var x = v
+    for i in 0usize..8 {
+        // SAFETY: caller provides a writable 8-byte buffer at `dst`.
+        unsafe { *dst.add(i) = (x & 255).truncate(u8) }
+        x = x >> 8
+    }
+}
+
+fn fuzz_get_u32_le(src: *u8) u32 {
+    var v: u32 = 0
+    var i: usize = 4
+    while i > 0 {
+        i -= 1
+        // SAFETY: caller provides a readable 4-byte buffer at `src`.
+        let b = unsafe { *src.add(i) } as u32
+        v = (v << 8) | b
+    }
+    v
+}
+
+fn fuzz_get_u64_le(src: *u8) u64 {
+    var v: u64 = 0
+    var i: usize = 8
+    while i > 0 {
+        i -= 1
+        // SAFETY: caller provides a readable 8-byte buffer at `src`.
+        let b = unsafe { *src.add(i) } as u64
+        v = (v << 8) | b
+    }
+    v
+}
+
+fn fuzz_hash_draws(draws: &[2048]u64, len: usize) u64 {
+    var h: u64 = 14695981039346656037
+    var i: usize = 0
+    while i < len and i < 2048 {
+        var v = draws[i]
+        for b in 0usize..8 {
+            h = (h ^ (v & 255)) *% 1099511628211
+            v = v >> 8
+        }
+        i += 1
+    }
+    h
+}
+
+fn fuzz_corpus_save(base: []u8, name: []u8, draws: &[2048]u64, len: usize) void {
+    comptime if target.is_linux() or target.is_macos() {
+        var dir: [768]u8 = [0u8] ** 768
+        let dn = fuzz_corpus_dir_path(base, name, &mut dir)
+        let dir_sl: []u8 = &dir
+        fuzz_mkdir_p(dir_sl.slice(0, dn) ?? "")
+        var fpath: [800]u8 = [0u8] ** 800
+        var k: usize = 0
+        while k < dn and k < 750 {
+            fpath[k] = dir[k]
+            k += 1
+        }
+        fpath[k] = 47
+        k += 1
+        var hx = fuzz_hash_draws(draws, len)
+        let hex = "0123456789abcdef"
+        var d: usize = 16
+        while d > 0 {
+            d -= 1
+            let nib = (hx & 15).truncate(usize)
+            let idx = k + d
+            if idx < 800 { fpath[idx] = hex[nib] }
+            hx = hx >> 4
+        }
+        k += 16
+        let suf = ".bin"
+        for c in suf {
+            if k < 799 {
+                fpath[k] = c
+                k += 1
+            }
+        }
+        if k < 800 { fpath[k] = 0 } else { fpath[799] = 0 }
+        // SAFETY: `fpath` and `"wb"` are NUL-terminated; `fp` is closed below.
+        let fp = unsafe { fopen(&fpath[0] as *u8, "wb\x00".ptr) } ?? return
+        var hdr: [12]u8 = [0u8] ** 12
+        let magic = "CHRMFUZ1"
+        for (i, c) in magic.enumerate() { hdr[i] = c }
+        let n = if len < 2048 { len } else { 2048 }
+        fuzz_put_u32_le(&mut hdr[8] as *mut u8, n.truncate(u32))
+        // SAFETY: `hdr` has 12 bytes and `fp` is an open `FILE*`.
+        let _ = unsafe { fwrite(&hdr[0] as *u8, 1, 12, fp) }
+        var i: usize = 0
+        var rec: [8]u8 = [0u8] ** 8
+        while i < n {
+            fuzz_put_u64_le(&mut rec[0] as *mut u8, draws[i])
+            // SAFETY: `rec` has 8 bytes and `fp` is an open `FILE*`.
+            let _ = unsafe { fwrite(&rec[0] as *u8, 1, 8, fp) }
+            i += 1
+        }
+        // SAFETY: `fp` is the `FILE*` opened above.
+        let _ = unsafe { fclose(fp) }
+    }
+}
+
+fn fuzz_ends_bin(p: *u8) (usize, bool) {
+    var n: usize = 0
+    while n < 255 {
+        // SAFETY: `p` points to a NUL-terminated `d_name` entry inside a live `dirent`.
+        let c = unsafe { *p.add(n) }
+        if c == 0 { break }
+        n += 1
+    }
+    // SAFETY: `n >= 4` guarantees `n -% 4 .. n -% 1` lie within the scanned bytes of `p`.
+    let is_bin = n >= 4 and
+        unsafe { *p.add(n -% 4) } == 46 and
+        unsafe { *p.add(n -% 3) } == 98 and
+        unsafe { *p.add(n -% 2) } == 105 and
+        unsafe { *p.add(n -% 1) } == 110
+    (n, is_bin)
+}
+
+fn fuzz_load_corpus_file(path_z: *u8, draws: &mut [2048]u64) ?usize {
+    comptime if target.is_linux() or target.is_macos() {
+        // SAFETY: `path_z` and `"rb"` are NUL-terminated; `fp` is closed on every exit below.
+        let fp = unsafe { fopen(path_z, "rb\x00".ptr) } ?? return None
+        var hdr: [12]u8 = [0u8] ** 12
+        // SAFETY: `hdr` has 12 writable bytes and `fp` is an open `FILE*`.
+        let got = unsafe { fread(&mut hdr[0] as *mut u8, 1, 12, fp) }
+        if got != 12 {
+            // SAFETY: `fp` was opened above.
+            let _ = unsafe { fclose(fp) }
+            return None
+        }
+        let magic = "CHRMFUZ1"
+        var m_ok = true
+        for (i, c) in magic.enumerate() {
+            if hdr[i] != c { m_ok = false }
+        }
+        if not m_ok {
+            // SAFETY: `fp` was opened above.
+            let _ = unsafe { fclose(fp) }
+            return None
+        }
+        let n = fuzz_get_u32_le(&hdr[8] as *u8) as usize
+        if n > 2048 {
+            // SAFETY: `fp` was opened above.
+            let _ = unsafe { fclose(fp) }
+            return None
+        }
+        var i: usize = 0
+        var rec: [8]u8 = [0u8] ** 8
+        while i < n {
+            // SAFETY: `rec` has 8 writable bytes and `fp` is an open `FILE*`.
+            if unsafe { fread(&mut rec[0] as *mut u8, 1, 8, fp) } != 8 {
+                // SAFETY: `fp` was opened above.
+                let _ = unsafe { fclose(fp) }
+                return None
+            }
+            draws[i] = fuzz_get_u64_le(&rec[0] as *u8)
+            i += 1
+        }
+        // SAFETY: `fp` was opened above.
+        let _ = unsafe { fclose(fp) }
+        return Some(n)
+    }
+    None
+}
+
+fn fuzz_corpus_replay(
+    comptime P: type,
+    st: *mut FuzzState,
+    name: []u8,
+    seed: u64,
+    base: []u8,
+    prop: P,
+    ran: &mut u64,
+) TestError!u64 {
+    var count: u64 = 0
+    comptime if target.is_linux() or target.is_macos() {
+        var dir: [768]u8 = [0u8] ** 768
+        let dn = fuzz_corpus_dir_path(base, name, &mut dir)
+        // SAFETY: `dir` is NUL-terminated; any non-null `DIR*` is closed on every exit below.
+        let d = unsafe { opendir(&dir[0] as *u8) } ?? return Ok(0)
+        let name_off: usize = if target.is_macos() { 21 } else { 19 }
+        while true {
+            // SAFETY: `d` is an open `DIR*` and `readdir` returns null or a valid `dirent*`.
+            let ent = unsafe { readdir(d) } ?? break
+            // SAFETY: `d_name` starts at `name_off` in Linux/macOS `struct dirent`.
+            let np = unsafe { ent.add(name_off) }
+            let (fnlen, is_bin) = fuzz_ends_bin(np)
+            if not is_bin or fnlen == 0 or dn >= 768 or fnlen >= 256 or dn + fnlen + 2 >= 1024 {
+                continue
+            }
+            var fpath: [1024]u8 = [0u8] ** 1024
+            var k: usize = 0
+            while k < dn and k < 768 {
+                fpath[k] = dir[k]
+                k += 1
+            }
+            if k < 1023 {
+                fpath[k] = 47
+                k += 1
+            }
+            var j: usize = 0
+            while j < fnlen and k < 1023 {
+                // SAFETY: `j < fnlen` stays within the NUL-terminated `d_name` scanned by `fuzz_ends_bin`.
+                fpath[k] = unsafe { *np.add(j) }
+                k += 1
+                j += 1
+            }
+            if k < 1024 { fpath[k] = 0 } else { fpath[1023] = 0 }
+            var cand: [2048]u64 = [0u64] ** 2048
+            if fuzz_load_corpus_file(&fpath[0] as *u8, &mut cand) is Some(clen) {
+                count +%= 1
+                *ran +%= 1
+                fz(st).draws = cand
+                fz(st).len = clen
+                fz(st).begin(true)
+                var f = Fuzz { addr: fuzz_addr(st) }
+                if prop(&mut f) is Err(e) {
+                    // SAFETY: `d` is the open `DIR*` from `opendir` above.
+                    let _ = unsafe { closedir(d) }
+                    let rl = fz(st).len
+                    let rp = fz(st).pos
+                    var s = Shrunk {
+                        best: fz(st).draws,
+                        len: if rl < rp { rl } else { rp },
+                        cand: [0u64] ** 2048,
+                        log: fz(st).log,
+                        desc: fuzz_desc(@type_of(e), e),
+                        runs: 0,
+                        spans: fz(st).spans,
+                        nspans: fz(st).nspans,
+                    }
+                    fuzz_shrink(P, st, &mut s, prop)
+                    return Err(fuzz_failure(name, seed, &s))
+                }
+            }
+        }
+        // SAFETY: `d` is the open `DIR*` from `opendir` above.
+        let _ = unsafe { closedir(d) }
+    }
+    Ok(count)
+}
+
+fn fuzz_emit_stats(ran: u64, start_ns: u64, corpus: u64) void {
+    var val: [512]u8 = [0u8] ** 512
+    let n = fuzz_str_env("CHARMI_FUZZ_STATS\x00".ptr, &mut val)
+    if n != 1 or val[0] != 49 { return }
+    let end_ns = fuzz_now_ns()
+    let ms = if end_ns > start_ns { (end_ns -% start_ns) / 1000000 } else { 0 }
+    var msg = Text.new(DESC_CAP)
+    msg.push_all("fuzz ")
+    push_u128(&mut msg, ran as u128)
+    msg.push(32)
+    push_u128(&mut msg, ms as u128)
+    msg.push(32)
+    push_u128(&mut msg, corpus as u128)
+    msg.push(10)
+    emit(msg.view())
+}
+
+/// Runs the case generator of a `fuzz` block: 256 cases (`charmi test --fuzz-cases N`) from a
+/// seed derived from `name` (`--seed S` for another), shrinking the first failure.  The body
+/// `prop` draws its inputs from the `Fuzz` it is given.
+pub(package) fn fuzz_run(comptime P: type, name: []u8, prop: P) TestError!void {
+    comptime assert_free(P)
+    let seed_env = fuzz_env("CHARMI_FUZZ_SEED\x00")
+    if seed_env.0 == 2 {
+        return Err(
+            fuzz_env_error(
+                "CHARMI_FUZZ_SEED",
+                " is not a number: write decimal or 0x followed by hexadecimal digits (at most 64 bits)",
+            ),
+        )
+    }
+    let cases_env = fuzz_env("CHARMI_FUZZ_CASES\x00")
+    if cases_env.0 == 2 or (cases_env.0 == 1 and cases_env.1 == 0) {
+        return Err(
+            fuzz_env_error("CHARMI_FUZZ_CASES", " must be a whole number of cases, at least 1"),
+        )
+    }
+    let time_env = fuzz_env("CHARMI_FUZZ_TIME_MS\x00")
+    if time_env.0 == 2 {
+        return Err(fuzz_env_error("CHARMI_FUZZ_TIME_MS", " must be a whole number of milliseconds"))
+    }
+    let seed = if seed_env.0 == 1 { seed_env.1 } else { fuzz_seed(name) }
+    let time_ms = if time_env.0 == 1 { time_env.1 } else { 0 }
+    let cases = if cases_env.0 == 1 {
+        cases_env.1
+    } else if time_ms > 0 {
+        18446744073709551615
+    } else {
+        FUZZ_DEFAULT_CASES
+    }
+    // heap.page(): the fuzz harness keeps its case lists in raw page blocks behind a `*mut FuzzState` (no allocator field to read)
+    let page = heap.page()
+    let st = match page.alloc(FuzzState, 1) {
+        Ok(q) => q,
+        Err(_) => return Err(fail("fuzz: out of memory")),
+    }
+    let none = FuzzBlock { addr: 0, bytes: 0, align: 1 }
+    // SAFETY: `st` is a block for one `FuzzState`, written whole before any read.
+    unsafe {
+        *st = FuzzState {
+            draws: [0u64] ** 2048,
+            len: 0,
+            pos: 0,
+            replay: false,
+            rng: Rng.seeded(0),
+            blocks: [none] ** 256,
+            nblocks: 0,
+            spans: [FuzzSpan { len_at: 0, from: 0, to: 0 }] ** 256,
+            nspans: 0,
+            depth: 0,
+            log: Text.new(DESC_CAP),
+        }
+    }
+    let r = fuzz_cases(P, st, name, seed, cases, time_ms, prop)
+    fz(st).release()
+    // SAFETY: `st` came from `page.alloc(FuzzState, 1)` and is not used again.
+    unsafe { page.free(FuzzState, st, 1) }
+    r
+}
+
+fn fuzz_cases(
+    comptime P: type,
+    st: *mut FuzzState,
+    name: []u8,
+    seed: u64,
+    cases: u64,
+    time_ms: u64,
+    prop: P,
+) TestError!void {
+    // SAFETY: `fuzz_sigint_word()` points to byte 1000 of the process state.
+    unsafe { fuzz_atomic_store(u32, fuzz_sigint_word(), 0, 0) }
+    var stats_v: [512]u8 = [0u8] ** 512
+    let sn = fuzz_str_env("CHARMI_FUZZ_STATS\x00".ptr, &mut stats_v)
+    if sn == 1 and stats_v[0] == 49 {
+        comptime if target.is_linux() or target.is_macos() {
+            // SAFETY: installs async-signal-safe `fuzz_on_sigint` handler for SIGINT (2).
+            let _ = unsafe { signal(2, Some(fuzz_on_sigint)) }
+        }
+    }
+    var base_buf: [512]u8 = [0u8] ** 512
+    let (blen, explicit_corpus) = fuzz_corpus_base(&mut base_buf)
+    let base_sl: []u8 = &base_buf
+    let base = base_sl.slice(0, blen) ?? "fuzz/corpus"
+    let save_on = fuzz_should_save(explicit_corpus, &base_buf[0] as *u8)
+    let start_ns = fuzz_now_ns()
+    let deadline_ns = if time_ms > 0 and start_ns > 0 {
+        start_ns.saturating_add(time_ms.saturating_mul(1000000))
+    } else {
+        0
+    }
+    var ran: u64 = 0
+    let corpus_n = match fuzz_corpus_replay(P, st, name, seed, base, prop, &mut ran) {
+        Ok(cnt) => cnt,
+        Err(e) => {
+            fuzz_emit_stats(ran, start_ns, 0)
+            return Err(e)
+        },
+    }
+    for c in 0..cases {
+        // SAFETY: `fuzz_sigint_word()` points to byte 1000 of the static process state.
+        if unsafe { fuzz_atomic_load(u32, fuzz_sigint_word(), 0) } != 0 { break }
+        if deadline_ns > 0 and c > 0 and fuzz_now_ns() >= deadline_ns { break }
+        ran +%= 1
+        fz(st).start(seed, c)
+        var f = Fuzz { addr: fuzz_addr(st) }
+        if prop(&mut f) is Err(e) {
+            let rl = fz(st).len
+            let rp = fz(st).pos
+            var s = Shrunk {
+                best: fz(st).draws,
+                len: if rl < rp { rl } else { rp },
+                cand: [0u64] ** 2048,
+                log: fz(st).log,
+                desc: fuzz_desc(@type_of(e), e),
+                runs: 0,
+                spans: fz(st).spans,
+                nspans: fz(st).nspans,
+            }
+            fuzz_shrink(P, st, &mut s, prop)
+            var saved_cnt = corpus_n
+            if save_on {
+                fuzz_corpus_save(base, name, &s.best, s.len)
+                saved_cnt +%= 1
+            }
+            fuzz_emit_stats(ran, start_ns, saved_cnt)
+            return Err(fuzz_failure(name, seed, &s))
+        }
+    }
+    fuzz_emit_stats(ran, start_ns, corpus_n)
+    Ok()
+}
+
+// `fuzz "name" failed with xs = [0, 255], n = 1 (--seed 0x..): the body's failure`.
+fn fuzz_failure(name: []u8, seed: u64, s: &Shrunk) TestError {
+    var d = Text.new(DESC_CAP)
+    d.push_all("fuzz \"")
+    d.push_all(name)
+    d.push_all("\" failed with ")
+    d.push_all(s.log.view())
+    d.push_all(" (reproduce: CHARMI_FUZZ_SEED=0x")
+    push_hex(&mut d, seed as u128, 1)
+    d.push_all("): ")
+    d.push_all(s.desc.view())
+    d.finish()
+    let none = Text.new(0)
+    TestError.TestFailed(Failure {
+        kind: KIND_FAIL,
+        message: Text.new(0),
+        expected: none,
+        actual: none,
+        desc: d
+    })
+}
