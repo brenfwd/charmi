@@ -22,7 +22,7 @@ Loading Charmi code at run time from a shared object built by Charmi (user 2026-
   loading one is `unsafe`, and `charmc audit` lists plugin loads.
 - Considered and not chosen: third-party loaders that bridge to the system `ld.so` from a static binary (for example
   detour, Cosmopolitan's `cosmo_dlopen`), FreeBSD's `rtld-elf` or bionic's linker (each is tied to its own libc), static
-  glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected, D-448).
+  glibc's `dlopen` (needs the exact glibc at run time; static glibc is rejected).
 
 ## Library metadata for prebuilt libraries (`.charmi.meta`)
 
@@ -50,7 +50,7 @@ is a compile error in release, a run-time `None` in live mode).  Revisit after p
 
 ## A mimalloc-style correctness allocator (user 2026-11-07: future, after the bootstrap; no full port)
 
-Evolve std's correctness allocator (the Gpa behind `--leak-check` and `--c-malloc=charmi`, D-228, 7h's D-519..D-523)
+Evolve std's correctness allocator (the Gpa behind `--leak-check` and `--c-malloc=charmi`, 7h's D-519)
 toward mimalloc's design rather than porting mimalloc: free lists sharded per page, a separate free list for blocks
 freed by other threads (returned to the owning heap later), pages per size class inside larger segments, empty pages
 returned to the OS (`madvise`), a cache of large mappings, and branch hints / inlining control on the fast path.
@@ -74,7 +74,7 @@ the future mimalloc-style one), so they are just three pre-made instances of it:
 - `--leak-check` wraps whatever allocator is chosen (counting layer) instead of replacing it, so a user allocator
   still gets leak reports;
 - checked like the built-ins: thread-safety required (`Sync`), stack bound (P0202) of its methods within what a C
-  caller leaves (D-336), no allocation from inside itself;
+  caller leaves, no allocation from inside itself;
 - follows CLAUDE.md's ergonomics gate (before/after: swapping in an arena-per-request or a bump allocator for a
   short-lived tool should be one line).
 
@@ -100,7 +100,7 @@ Compatibility kept now: docs/checklists/phase8-plan.md "Wasm seed compatibility"
 
 ## Registry, publishing and signing (user 2026-11-07, 2026-11-11: future work)
 
-**Status (user decision 2026-11-11, D-2004).**  Phase 12's v0 is Go-style: dependencies are git repositories (or
+**Status (user decision 2026-11-11).**  Phase 12's v0 is Go-style: dependencies are git repositories (or
 paths), versions are semver git tags, minimal version selection picks one version per package, `charmi.lock` pins
 commit and content hash, `charmi vendor` copies everything into the tree, private repositories use git's own
 authentication, and there is no registry and no server (docs/checklists/phase12-build-tool.md, slices 12c and 12g).
@@ -114,15 +114,15 @@ workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 - **`charmi publish` / `install`.**  Publishing from a clean checkout after `charmi test`; the compiler's public-API
   diff refusing a breaking change under a minor version bump; `install` / `uninstall` of a package's binaries.
 - **Identity beyond the repository URL.**  In v0 a package's identity is its repository URL, mapped mechanically to
-  the reverse-DNS convention (`github.com/foo/bar` is `com.github.foo.bar`, D-2004); a registry adds `[package] id`
+  the reverse-DNS convention (`github.com/foo/bar` is `com.github.foo.bar`); a registry adds `[package] id`
   ownership: namespace verification for a domain (`charmi namespace verify com.foo`, a DNS TXT record) and
-  `io.github.<user>.*` through the GitHub account (D-2002, D-2003).
+  `io.github.<user>.*` through the GitHub account.
 - **A checksum database or module proxy** (Go's sum.golang.org / proxy.golang.org): v0 trusts on first use
   knowingly (a warning when a tag's content differs from a hash seen before); a transparency-backed checksum
   database makes the first use trustworthy too.
 - **Side-by-side major versions** (Go's `/vN` module paths): v0 allows one major version of a package per build and
   names who wants which when two are asked for.
-- **Installing a toolchain.**  The toolchain pin (12n, D-2098) only notices a different compiler.  Fetching the pinned
+- **Installing a toolchain.**  The toolchain pin (12n) only notices a different compiler.  Fetching the pinned
   one (a release tag's binary, checked against the pin's hash; Go's `toolchain` download, rustup, bazelisk) belongs
   with releases and the registry-free fetch of a tag; semver or edition labels join the same `toolchain` key then.
 - **Supply-chain checks.**  `audit` flagging dependencies that use `unsafe`, `extern` or `@link` (it already lists the
@@ -130,13 +130,13 @@ workspaces and features (12e, 12f).  This entry keeps what comes after v0:
 - **Prebuilt packages**, through `.charmi.meta` (above).
 
 Constraints to keep: builds stay offline and reproducible from `charmi.lock` and the cache; a dependency still cannot
-see the root's modules or its other dependencies; ad hoc projects need no id, key or account (D-2003).  Compare Cargo
+see the root's modules or its other dependencies; ad hoc projects need no id, key or account.  Compare Cargo
 (crates.io), Go modules (the proxy and the checksum database), Zig's `build.zig.zon` (URL + hash, no registry),
 SwiftPM, Maven Central (namespace verification).
 
 ### Package and binary signing without a CA (user 2026-11-11: future work)
 
-Packages are identified by reverse-DNS ids (`com.foo.example`, Phase 12).  Signing should prove "whoever controlled
+Packages are identified by reverse-DNS ids (`com.foo.example`).  Signing should prove "whoever controlled
 foo.com at the time of publishing signed this", with no certificate authority, and keep proving it after the domain
 lapses or changes hands.  Sketch (Sigstore-like transparency, with DNS instead of a CA as the identity root):
 
@@ -186,7 +186,7 @@ service with witnesses from day one (stronger, more to operate).
 ## An HTML documentation generator (user 2026-11-10: future work)
 
 Planned as Phase 12 slice 12k (`charmi doc`, local HTML; docs/checklists/phase12-build-tool.md), 2026-11-11.  Unit 1
-landed the site and doc examples as tests (docs/checklists/phase12k-doc.md, D-2082, D-2083); what follows is the
+landed the site and doc examples as tests (docs/checklists/phase12k-doc.md); what follows is the
 whole plan, its remaining parts are units 2 and 3 there.
 
 `///` doc comments attach to items (spec 2) and the language server shows them on hover, but nothing renders them as
@@ -210,18 +210,18 @@ top of the compiler's own parse and type information) should produce a static HT
   then be generated from the source instead of written by hand.
 
 Prerequisites: the doc comments are kept in the AST (the formatter already preserves them), and the slice that adds
-field and item annotations (Phase 11q) decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
+field and item annotations decides how a doc comment is attached to reflected items. `rustdoc`, `godoc`,
 `zig autodoc` and `odin doc` are the models; the design note should say what each does for examples and cross-links.
 
 ## Remote execution and a build daemon (user 2026-11-11: future work)
 
 Phase 12 gives monorepos a remote *cache* (slice 12l: content-addressed entries any machine with the same inputs can
-use, D-2005).  After it: **remote execution** in the style of Bazel's Remote Execution API (REAPI): a compile's
+use).  After it: **remote execution** in the style of Bazel's Remote Execution API (REAPI): a compile's
 inputs (its input log, 12a) are already an exact action description, so a worker pool could run compiles near the
 cache; and a **shared build daemon** that keeps the parsed and checked std (12b) and the workspace's module graph in
 memory across commands and editors (the language server is a first user).  Both stay opt-in and invisible to a
 single-package project.
-12l's remote entries (`<URL>/<ns>/<key>`, D-2090) are the cache such a worker pool would read and write; a REAPI
+12l's remote entries (`<URL>/<ns>/<key>`) are the cache such a worker pool would read and write; a REAPI
 gRPC cache is deferred with it.
 
 

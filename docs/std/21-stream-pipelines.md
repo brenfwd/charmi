@@ -1,9 +1,9 @@
-## Stream pipelines: `std.pipe` (phase 11y)
+## Stream pipelines: `std.pipe`
 
 A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,
 **one framer** cuts it into frames, **frame layers** (compression, a checksum, an AEAD record) transform whole
 frames.  Declare the stack once, as a struct whose `pub` fields are the layers; reading and writing both come from
-it (decisions D-1840..D-1845):
+it:
 
 ```
 import std.collections.List
@@ -91,7 +91,7 @@ from the socket.  Enabling a byte layer while a frame is partly read is `Error.N
 tells).  On the write side every `write_frame` is encoded completely before it returns, so a switch applies from
 the next frame written.
 
-**Other framers (D-2192).**  `pipe.Framed(proto, framing)` cuts by a length prefix; three more cut by looking at the
+**Other framers.**  `pipe.Framed(proto, framing)` cuts by a length prefix; three more cut by looking at the
 bytes, and each is the stack's first layer (finding a boundary needs the bytes as the transport sent them, so a byte
 layer below one is a compile error):
 
@@ -166,7 +166,7 @@ and are a compile error without one ("the stack has no `pipe.Codec`").  `Lines +
 whose bytes the codec decodes as a packet, for a protocol whose packets are text-safe (a hex or base64 body, say); it does not
 parse "GET key" into a struct.  A binary protocol in a stack with `Framed` or a scanning framer plus `Codec` gets messages.
 
-**Upgrading (D-2192).**  A protocol that changes framing mid-stream (HTTP to WebSocket, a text handshake to binary
+**Upgrading.**  A protocol that changes framing mid-stream (HTTP to WebSocket, a text handshake to binary
 frames) ends one stack and starts another: after the last frame of the old protocol, `old.upgrade_to(New, &mut new)?`
 moves the bytes the transport already delivered but `old` has not cut (the first frames of the new protocol often come
 in the same read as the request that asked for it) and the output not yet sent (the `101` response) into `new`, in
@@ -280,7 +280,7 @@ into directly and `link.commit(n)` keeps the `n` bytes that arrived (no copy, fo
 a written packet is encoded straight into the output; with some, into the frame buffer they transform.  Offsets in
 framer errors count stream bytes, not the buffer's.  `Secret.expose`, `ct.eq`, `Aes128Cfb8` constructors, `Aead.init`, and `Aead.open` / `open_in_place` carry `@audited` so `charmc audit std` lists them.
 
-**Encryption** (`import std.pipe.cipher`, D-1891; a module of its own; its ciphers are std's own, D-3044, so it builds
+**Encryption** (`import std.pipe.cipher`; a module of its own; its ciphers are std's own, so it builds
 for WASI too).  Its layers hold an expanded key per direction, so they are linear: put them in a
 `pipe.Switch` and switch them on with `link.enable_key(T, key)?`, which takes a `crypto.Secret` (consumed: the stack
 wipes it once both directions are made, so one key is not enabled twice by accident).

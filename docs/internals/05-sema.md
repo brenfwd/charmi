@@ -1,6 +1,6 @@
 ## Sema (resolve + sema)
 
-* **Source roots and the search path** (`project.py`, phase 2.1, D-100,
+* **Source roots and the search path** (`project.py`,
   D-101).  `find_manifest` walks up from a directory to the nearest
   `charmi.toml`; `read_manifest` reads it with `tomllib` into a `Manifest`
   (`name`, `version`, `main`, `roots`, `path_entries`; K0001 for bad
@@ -18,8 +18,8 @@
   (for N0202 / N0201 helps); `entry_module_file` the file of `[package]
   main` (or a message naming the files that do not exist),
   `entry_module_help` / `entry_module_span` its N0201's help and location
-  in `charmi.toml`; `is_file_name` checks `[package] name` (K0001, D-109).
-* **Packages and dependencies** (phase 7a, D-424..D-428; `deps.py`).
+  in `charmi.toml`; `is_file_name` checks `[package] name` (K0001).
+* **Packages and dependencies** (`deps.py`).
   `read_manifest` also reads `[dependencies]` / `[dev-dependencies]`
   into `DepSpec`s (`Manifest.dependencies`, `dev_dependencies`; K0001 for
   unknown keys, wrong types, `path`+`git`, a bad ref, URL or key).
@@ -62,7 +62,7 @@
   `unsafe_tree_path` (a top-level `.charmi-pkg` is reserved), cache
   `OSError`s are `CacheError`, refused trees `TreeRefused` (both K0201).
   Builds rehash a cached package (`content_matches`, memoized per process
-  by `stat_signature`); `extract` replaces a copy that fails it (D-429).
+  by `stat_signature`); `extract` replaces a copy that fails it.
   A file of `tests/` checked alone gets the `tests` root
   (`project.add_tests_root_for_file`).  The driver takes the
   view at its call sites: `sema.embed_boundary` (a dependency's own
@@ -71,7 +71,7 @@
   file, no warnings), `link_args_of`, `build_inputs`, `test_roots`
   (never `dep`), `debuginfo.file_node` (`<dep>/name/...` directories).
 * **Resolve** builds the module graph and one scope per module (phases
-  2d, 2.1; D-085, D-103, D-109): `setup_entry` gives the entry its module
+  2d, 2.1): `setup_entry` gives the entry its module
   path (`locate`; else, in a package directory, that package plus its
   stem; else its stem); then breadth first, per module:
   `check_package_decl` (N0202) and `plan_import` per `import` (an
@@ -100,29 +100,29 @@
   module, else its module path, or the `sub/util` / `./util` fallback when
   the nested items of another module's top-level `const` would print like
   it -- the entry's `const sub` for `sub.util`, module `a`'s `const b` for
-  `a.b`; D-100, D-109), `link_prefix`
+  `a.b`), `link_prefix`
   (`util:`; link names are `charmi.` + link prefix + qualified name,
   `resolve.link_name`), `imports` and `graph` (`ModuleGraph`: `search`,
   `modules`, `by_module_path`, `by_real_path`, `entry_main`).  Every
   `Symbol` has `module` (its `ModuleScope`), `is_pub` and `pub_package`.
   `lookup_unqualified(ms, name)` is the Java lookup of D-105 (declarations
   and module imports, then single items, then on-demand candidates, which
-  never supply a built-in type or variant name: `is_builtin_name`, D-109);
+  never supply a built-in type or variant name: `is_builtin_name`);
   `visible_from(sym, ms)` / `same_package` the visibility of D-086 /
   D-104.  Local scopes are handled in sema while walking bodies
   (shadowing allowed for `let`).
-* Phase-2d sema (D-085..D-087): one `Checker` checks every module of the
+* Phase-2d sema: one `Checker` checks every module of the
   graph in phases (all constants, then T0502/T0504, then all signatures, then
   all bodies).  `Checker.scope` is the *current module*; `eval_const`,
   `declare_fn`, `declare_extern` and `check_fn_body` switch to the symbol's
   module (`enter`/`leave`).  Every unqualified module-level name goes
-  through `Checker.lookup_name(name, span)` (phase 2.1, D-105:
+  through `Checker.lookup_name(name, span)` (phase 2.1:
   `resolve.lookup_unqualified`; N0204 once per use of an ambiguous
   on-demand name, which is then an `ErrorSymbol` that every site treats
   as already reported, like a failed single-item import; as the base of a
   path, `import_of` treats it as an unresolved import, so `util.T` is
   silently ERR; a bare pattern whose ambiguous candidates include a
-  constant is N0204, `BodyChecker.pattern_name_is_error`, D-109).
+  constant is N0204, `BodyChecker.pattern_name_is_error`).
   `import_of(e)` recognizes a module path (`util`, `m.sub` through a `pub
   import`, a module supplied by `import pkg.*`), `module_member` looks an
   item up in
@@ -149,38 +149,38 @@
   (`check_variant_visible`).  Externs of
   different modules naming one C function must have identical signatures,
   raw pointers of any pointee agreeing (`check_extern_names`,
-  `types.same_c_abi_type`: F0105; an extern `main` is N0002; D-089, D-375).  L0103 (D-087,
+  `types.same_c_abi_type`: F0105; an extern `main` is N0002).  L0103 (D-087,
   D-104): `BodyChecker.owns(t)` is "the current module defines `t`, or `t`
   is `pub destructure`, or `t` is `pub(package) destructure` and the
   current module is in its package" (`types.StructType/EnumType.module`
   is the defining `ModuleScope`).  Only the entry module's `main` is
-  checked as `main`, and only if `graph.entry_main` (D-107); a
-  single-item import binding `main` in the entry module is T0501 (D-109).
+  checked as `main`, and only if `graph.entry_main`; a
+  single-item import binding `main` in the entry module is T0501.
   An executable built from an entry module without `main` is T0501 too,
-  reported by the driver (`report_no_main`, D-219); `check` and `test`
+  reported by the driver (`report_no_main`); `check` and `test`
   accept such a module.
 * Type expressions are evaluated by a small type evaluator: primitive names
   (all integer widths, `f32`/`f64`; `comptime_int` / `comptime_float`
-  only where comptime code may hold them, phase 4a, D-137),
+  only where comptime code may hold them),
   `const X = struct {...}` bindings, `Self`, `&T`, `&mut T`, `*T`,
-  `*mut T`, `?*T` / `?*mut T` (D-060), `[N]T` with a `usize` `N` known at
-  compile time (`Checker.comptime_eval`, phase 4a, D-143), `[]T` (D-058), tuples
-  `(A, B)` (D-059), `const E = enum {...}` bindings, `?T` and `E!T`
-  (memoized built-in Option/Result instances, D-067); later phases add the
+  `*mut T`, `?*T` / `?*mut T`, `[N]T` with a `usize` `N` known at
+  compile time (`Checker.comptime_eval`), `[]T`, tuples
+  `(A, B)`, `const E = enum {...}` bindings, `?T` and `E!T`
+  (memoized built-in Option/Result instances); later phases add the
   rest.
 * Phase-2a HIR (see `hir.py`): `HFloatLit`, `HNullLit`, `HTupleLit`,
   `HArrayLit`, `HArrayRepeat`, `HIndex` (constant index only), `HMakeSlice`
   (`&[N]T -> []T` and `xs[a..b]`), `HRawAddr` (`.ptr` of an array),
   `HBitCast`, `HPatTuple`, `HCoerce(kind="ptr")` for raw-pointer weakening,
   binops `fadd fsub fmul fdiv ptr_add ptr_sub`, unop `fneg`. String
-  literals are `&[N]u8` (D-055). Tuple fields and slice halves are
+  literals are `&[N]u8`. Tuple fields and slice halves are
   `HField`. `HIntLit.is_char` marks char/byte literals: typed `u32`/`u8`
   constants with no implicit conversion, which `as` converts when the value
-  fits (D-062). `.ptr` is safe (D-060); a `never` base, index, bound or
-  operand makes its expression `never` (D-063), possibly as an `HBlock`
+  fits. `.ptr` is safe; a `never` base, index, bound or
+  operand makes its expression `never`, possibly as an `HBlock`
   that first evaluates the operands before it. `ast.FloatLit.text` keeps a
-  float literal's digits so `f32` literals round once (D-056).
-* Phase-2b HIR (decisions D-067..D-072): `HMakeEnum` (variants, also
+  float literal's digits so `f32` literals round once.
+* Phase-2b HIR: `HMakeEnum` (variants, also
   spec 3.4's `T` to `?T`), `HMatch` / `HMatchArm` (or-free alternatives,
   `ref_mode` "" / "ref" / "mut"), patterns `HPatLit` / `HPatVariant`,
   `HIndexGet` (`xs.get(i)`), `HSliceGet` (`xs.slice(a, b)`),
@@ -191,31 +191,31 @@
   `is_enum_like` helpers treat it as `Option(*T)`.  Exhaustiveness and
   reachability (T0202, T0203, refutable `let`) come from `patterns.py`, a
   usefulness check over a pattern matrix that returns a witness pattern
-  (`missing_pattern`, inhabited values only, D-073) and decides the
+  (`missing_pattern`, inhabited values only) and decides the
   reachability of all alternatives in one batched pass
-  (`unreachable_alternatives` / `seq_useful`, D-074); `check_exhaustive`
+  (`unreachable_alternatives` / `seq_useful`); `check_exhaustive`
   groups the result per arm.  A pattern sema reported an error in (an
   `ERR`-typed part, also a binding named like a variant) skips both checks.
   Calls that fail (unknown callee, erroneous receiver, missing method)
   still check their arguments, except ones naming a type
   (`infer_unused_args`): an error never cascades.
-* Phase-2c HIR (decisions D-079..D-081): `HFor` (`kind` "range" with
+* Phase-2c HIR: `HFor` (`kind` "range" with
   `lo`/`hi`, "array" by value, "view" over `[]T` / `&[N]T`, "mut" over
   `&mut [N]T`; `elem` is the element type, `mode` the pattern's binding
   mode "value" / "ref" / "mut", `index_pat` the `usize` index pattern of
   `xs.enumerate()`; a `&mut [N]T` place iterable is wrapped in an explicit
   reborrow `HAddrOf(HDeref(r), mut)`); the statement `HDefer(body)`.  A
   `for` whose iterable or bound always diverges becomes an `HBlock` that
-  only evaluates the head (D-063).  Sema reports L0201 (linear values in a
+  only evaluates the head.  Sema reports L0201 (linear values in a
   defer body; places behind a reference are not mentions, a folded
-  `ts.len` is reported when it is folded, D-082), T0803 (control flow out
+  `ts.len` is reported when it is folded), T0803 (control flow out
   of one) and T0804 (a `break` / `continue` inside a defer body leaving a
   block with a pending nested defer: `BodyChecker.block_defers` holds the
   latest `defer` per open block, `LoopCtx.block_base` the blocks a jump
-  leaves, D-082).  `hir.expr_children` / `hir.stmt_children` enumerate
+  leaves).  `hir.expr_children` / `hir.stmt_children` enumerate
   sub-expressions for HIR walks (lowering's `_may_exit`, sema's L0201
   walk).
-* Phase-2e HIR (decisions D-090..D-095): `fn(A, B) R` evaluates to
+* Phase-2e HIR: `fn(A, B) R` evaluates to
   `types.FnType` (`Checker.eval_fn_type`); a function named without a call
   is `HFnRef` (`BodyChecker.fn_value`; not externs, `unsafe fn`s or
   `main`); calling a non-function value goes through `call_value`: a `fn`
@@ -242,23 +242,23 @@
   signature failed to check (no cascading T0001).  A call or `fn` coercion
   of a closure without captures evaluates the closure expression (an
   `HExprStmt` reading the place) before the `HCall` / `HFnRef`, unless it
-  is the literal itself (D-096).  `(s.f)(x)` -- a parenthesized field
+  is the literal itself.  `(s.f)(x)` -- a parenthesized field
   callee -- reads the field (`check_field`) and calls the value.
   Value-entry checks in name lookups use `is_value_entry` (locals,
   captures, uncaptured locals).
-* Phase 2f (D-097): struct fields and user enum payloads may hold
+* Struct fields and user enum payloads may hold
   references (view types, `types.is_view` / `contains_view`); T0503 is only
   a `never` field.  Sema needs nothing else: auto-deref, method calls and
-  `&mut` uniqueness (D-014) work through reference fields as through any
+  `&mut` uniqueness work through reference fields as through any
   reference, and a view holding a `&mut` is affine.  Every coercion site
   that checks a by-value use first (a block's tail, a `match` arm, a `let`
   with an expected type, besides `expr_to`) goes through `use_value_as`,
   which leaves a `&mut` place that `coerce` reborrows shared unmoved
-  (D-096, D-099).
-* Phase 2.2 (D-111): `opt ?? alt` (`BodyChecker.check_coalesce`) is
+ .
+* `opt ?? alt` (`BodyChecker.check_coalesce`) is
   desugared into `match opt { Some($some) => $some, None => alt }`, an
   `HMatch` whose `match_span` is the `??` token (so lowering's join, and
-  L0002, are there), like `?` (D-071).  Neither operand sees the `??`'s own
+  L0002, are there), like `?`.  Neither operand sees the `??`'s own
   expected type, so an annotation never changes what it computes.  The left
   operand must be a `?T` (also `?*T`; T0901 otherwise,
   `report_coalesce_operand`; an untyped `None` / `null` / `.V` there is T0002,
@@ -278,7 +278,7 @@
   non-copyable left place is moved out (`check_move_out`, L0106 / L0103).  A
   failed or diverging left operand still checks the right-hand side
   (`check_unreached_alt`: no T0002 for an untyped `None` there).
-* Phase 2.3 (D-133): `lhs |> rhs` (`BodyChecker.check_pipeline`) checks
+* `lhs |> rhs` (`BodyChecker.check_pipeline`) checks
   `lhs` with no expected type and binds it like a call argument
   (`pipe_operand`: a `&mut` place reborrowed as `HAddrOf(HDeref(place),
   mut=True)`, T0602 when not unique; anything else `use_value` +
@@ -294,12 +294,12 @@
   borrow `&_` / `&mut _` of a literal topic (`check_borrow`) makes the
   hidden local after all (`literal_topic_place`: typed by the expected
   pointee, its `HLet` first in the block), and a place-shaped `rhs` or a
-  made local turns the result into the block (never a place, D-134).
+  made local turns the result into the block (never a place).
   Array lengths and `Range` bounds in a type written in a right-hand side
   see its topics: `eval_type` / `type_path` lend `topics` /
   `closure_topic` to the checker (`lend_type_topics`), whose constant
   checkers for a body's types take them (`see_type_topics`; a literal
-  folds, another topic is I0002, D-134).  `_` in an
+  folds, another topic is I0002).  `_` in an
   expression is never looked up: `check_name` (and `check_call` for a
   callee `_`) go to `topic_ref` -- the innermost `TopicCtx` (an
   `HLocalRef`, a literal copy, or an error expression after a failed /
@@ -313,39 +313,39 @@
   is T0601 about the topic; `place_mutability` / `mutability_help` explain
   that the topic is immutable.  Parameters named `_` (functions, closures)
   and `var _` are not defined in the scope and never clash (N0002); an item
-  named `_` is N0008 and `Checker.lookup_name("_")` is None (D-134).  The
+  named `_` is N0008 and `Checker.lookup_name("_")` is None.  The
   L0201 walk skips the `HLocalRef`s of topics made in the `defer` body
   (`topic_depth` at least the body's depth: their left operand is
-  reported), not those of a pipeline around the `defer` (D-134).
+  reported), not those of a pipeline around the `defer`.
 * A `while` condition is checked with `while_cond_base` = the number of
   enclosing loops, so a `break` / `continue` in it that is not inside a
-  loop of its own is T0805 (D-112); the `while`'s `LoopCtx` is pushed only
+  loop of its own is T0805; the `while`'s `LoopCtx` is pushed only
   for the body.
-* Call arguments go through `arg_to` (D-006, D-096): a place holding a
+* Call arguments go through `arg_to`: a place holding a
   `&mut T` passed for a `&mut T` parameter is left as the place (lowering
   reborrows it), with T0602 when it is reached through a shared reference
   (`unique_reason`); `expr_to` (every coercion site) skips the move-out
   check for a `&mut` place that `coerce` reborrows shared
-  (`shared_reborrow`: `&mut T` to `&T`, `&mut [N]T` to `[]T`, D-027).
+  (`shared_reborrow`: `&mut T` to `&T`, `&mut [N]T` to `[]T`).
 * Desugaring locals (`$map_value`, `$map_fn`, `$ok`, ...) have names
   starting with `$` (`hir.is_internal_local`); no message may show them.
 * Output is `hir.HProgram` (see `hir.py`, which documents the invariants;
   `literal_topics` lists the constant pipeline topics for the language
-  server, D-134).
+  server).
   Sema is responsible for: types of every expression, literal ranges (T0401),
-  type sizes (T0504, D-066), mutability (T0601/T0602, including `&mut`s held
-  behind a `&`, D-014), method resolution and receiver adjustment, auto-deref
+  type sizes (T0504), mutability (T0601/T0602, including `&mut`s held
+  behind a `&`), method resolution and receiver adjustment, auto-deref
   for field access, unsafe checking (F0001), constant folding and the
   arithmetic obligations no range can discharge (P0102 for a constant zero
   divisor, P0103 for constant `MIN / -1`, P0104 for a constant shift amount
   outside `[0, bits)`; decisions D-114 -- the range analysis on CIR
-  handles every other P0101-P0104), constant-index proofs (P0001, D-057),
+  handles every other P0101-P0104), constant-index proofs (P0001),
   L0103 and L0106.  Phase 3a: an arithmetic `HBinary` keeps its `op_span`,
   and one from a compound assignment the operator written (`compound`)
   and the help line naming `v = v +% a` (`help`); `saturating_*`,
   `shl_wrapping` / `shr_wrapping`, `min` / `max` / `clamp` are
-  `hir.HIntOp` (D-116); a shift amount may have any integer type (D-115).
-* Phase 3b (D-119..D-122): `Range(T, lo, hi)` in a type position is
+  `hir.HIntOp`; a shift amount may have any integer type.
+* `Range(T, lo, hi)` in a type position is
   `Checker.eval_range_type` (`is_range_ctor`: no declaration named `Range`
   shadows it; bounds by `range_bound`, a const-mode `BodyChecker`), giving
   `types.RangeType`; `X.Index` is `Checker.index_type` for an array local,
@@ -370,7 +370,7 @@
   `place_mutability` / `unique_reason`), `simple_place` accepts a local
   index for `op=`.  `check_for_range` gives constant-bound counters the
   type `Range(T, lo, hi)` (`HFor.var_ty`).
-* Phase 3c (D-124): inferred error sets.  `declare_fn_in_module` gives a
+* Inferred error sets.  `declare_fn_in_module` gives a
   `!T` return type `Result(T, f.Error)` (`inferred_result_type`); the set
   is `Checker.get_error_set(sym)` -- an `EnumType` with `error_set` =
   `types.ErrorSetInfo` (owner `FnSymbol`, `sources`, `resolved`,
@@ -415,7 +415,7 @@
   cascade); `as` of a set is T0402.  Messages print a set with its
   variants (`types.error_set_text`); `short_type_name` / `variant_display`
   use its name (`parse.Error`).
-* Phase 3d (D-128, D-130): `check_attrs(attrs, allowed)` leaves the
+* `check_attrs(attrs, allowed)` leaves the
   attributes an item may carry to it (`item_attr_kinds`: `@recursive` on a
   function with a body, `@stack_hint` on an extern fn).  `declare_fn_in_module`
   reads `@recursive(max_depth = N)` (`recursive_attr`: the argument is a
@@ -431,14 +431,14 @@
   nothing more; a `max_depth` that failed so counts as 1, so the call graph
   sees a breaker (no cascading P0201).  `HFunction.name_span` is the declared
   name.
-* Phase 4a (comptime, D-135..D-143; `charmi0/comptime.py`, spec 8.1 step 4,
+* Phase 4a (comptime; `charmi0/comptime.py`, spec 8.1 step 4,
   8.4).  **The interpreter** (`comptime.Evaluator`) walks sema's typed HIR
   with an explicit frame stack (`Frame`: bound locals, a stack of live
   objects and pending `defer`s); control flow and failures are
   `Evaluator.flow` values (`FLOW_*`), dispatch is `expr_table` /
   `binop_table` / `meta_table` (the module-level `EXPR_TABLE` /
   `BINOP_TABLE` / `META_TABLE` of unbound methods, called `f(self, ..)`,
-  built once rather than per evaluation, D-253); every `hir` class is evaluated (`EVALUATED_STMTS`,
+  built once rather than per evaluation); every `hir` class is evaluated (`EVALUATED_STMTS`,
   `EVALUATED_PATTERNS`) or is C0003.  **Values**: Python ints (every
   integer width, `Range`, `comptime_int`), floats, bools, `VOID`, `VAgg`,
   `VEnum`, `VFn`, and handles `VRef` / `VSlice` / `VPtr` into
@@ -447,7 +447,7 @@
   `comptime.Memory` counts live cells (bound `MAX_CELLS`) and is the
   comptime allocator (`alloc` / `free`) under `@comptime_alloc` /
   `@comptime_free` / `@comptime_slice` (`hir.HComptimeBuiltin`, only in
-  comptime code, D-138).  Every obligation the CIR checkers prove at run
+  comptime code).  Every obligation the CIR checkers prove at run
   time is checked on the values (C0004), an extern call or a linear value
   is C0001, the quota (`DEFAULT_QUOTA` back edges and calls, and copying or
   creating aggregates at `WORK_CELLS` work per unit, `charge` / `work_of`;
@@ -455,7 +455,7 @@
   (`MAX_EVAL_DEPTH`) and the memory bound (frames, the heap and held
   temporaries, `hold`) are C0002; a `@recursive(max_depth = N)` function's
   (N+1)-th live activation returns `Err(error.StackExhausted)`
-  (`Evaluator.active`) (D-139, D-141, D-144).  f32 values keep their exact
+  (`Evaluator.active`).  f32 values keep their exact
   bits, NaN payloads included (`f32_from_bits` / `f32_bits`).  The fold helpers (`wrap_int`, `fold_int_op`,
   `fold_float`, ...) live in comptime.py; sema imports them.
   **Entry points**: `Checker.comptime_eval(expr, expected, owner, scope,
@@ -463,7 +463,7 @@
   `ct_floor` is its root scope, then `finish_comptime` evaluates it (a
   literal needs no interpreter; errors -- or only no-panic obligations,
   placeholder 0 -- skip evaluation) and freezes the value
-  (`comptime.Freezer`, D-140) into a `CtResult`; regions of a body
+  (`comptime.Freezer`) into a `CtResult`; regions of a body
   (`BodyChecker.enter_ct_region` / `leave_ct_region`: `comptime { }`,
   local constants, repeat counts, comptime arguments, run-time calls of
   comptime-only functions, `@set_eval_quota`) call `finish_comptime`
@@ -477,7 +477,7 @@
   `HDeref(HStatic(&T))` over one static object per constant).  A comptime
   block's value becomes run-time HIR through `Checker.value_hir`
   (`comptime.to_hir`; I0002 for a reference to static data holding a `fn`
-  value, D-140).
+  value).
   **Comptime-only functions** (`FnSymbol.comptime_only`: the result type
   holds a comptime-only type, `contains_comptime_only`) are checked with
   `BodyChecker.ct_all` and never lowered for codegen; **templates** (`FnSymbol.is_template`: comptime parameters)
@@ -490,7 +490,7 @@
   `body_state`, `Checker.ensure_declared`).  `Checker.evaluations` lists
   every top-level evaluation's site (tests), `HProgram.instance_calls` the
   instance signature of each call (the language server).
-  **Linearity and borrows of comptime code** (D-144):
+  **Linearity and borrows of comptime code**:
   `Checker.check_comptime_code(hfn, frozen_result)` lowers a comptime-only
   function's body (after `check_fn_body`; errors set `body_errors`) or a
   top-level evaluation (`comptime_unit`: a parameterless `<comptime>`
@@ -501,7 +501,7 @@
   code `sema.borrow_free_comptime` / `borrow_free_fn` show cannot break
   either rule (literals, static data, local and field reads, arithmetic,
   constructors, calls, `quote`, blocks of `let x = e`; every type
-  copyable, no address taken), which is not lowered at all (D-253).  **Run-time
+  copyable, no address taken), which is not lowered at all.  **Run-time
   values of comptime-only types**: `BodyChecker.runtime_value_hir` (a
   run-time call of a comptime-only function, a `comptime` block) and
   `const_to_expr` report C0003 for a type that holds a comptime-only type
@@ -514,7 +514,7 @@
   `Checker.sig_param_spans` (beside `sig_params`, None outside a signature
   and while a constant is evaluated) gives C0003 for an earlier run-time
   parameter in a signature's type.
-* Phase 4b (generics; D-145..D-152).  **Types as values**: a type in
+* Generics.  **Types as values**: a type in
   comptime code is `hir.HTypeValue` (`BodyChecker.type_value`,
   `check_type_expr`, the `&T` / tuple / `Range` cases of `check_unary`,
   `check_tuple`, `check_call`), a `struct` / `enum` expression
@@ -546,7 +546,7 @@
   (`FnSymbol.lazy`, `env`) are declared on first lookup and queued by
   `use_fn` (calls, `fn` values) into `lazy_fns`, checked after the bodies
   (`check_lazy_fns`) and emitted in that order; not those of a
-  pre-check-only type.  **Pre-check functions** (D-148):
+  pre-check-only type.  **Pre-check functions**:
   `run_prechecks` -> `precheck_fn` / `precheck_constructor` ->
   `precheck_body` binds each type parameter to a `types.ParamType`
   (`precheck_binds`, `leading_assert_free`), checks the signature and body
@@ -561,7 +561,7 @@
   `instance_chain_notes`) and `note_instance` (`note_instance_errors`).
   `HProgram.structs` / `enums` leave out pre-check-only and comptime-only
   types; `HProgram.prechecks`, `constructed`, `type_calls` are new.
-* Phase 4b review (D-153).  **Pre-check context**: `begin_precheck` /
+* Phase 4b review.  **Pre-check context**: `begin_precheck` /
   `end_precheck` raise `Diagnostics.precheck_depth`, so what is reported
   then is `Diagnostic.precheck` (what `precheck_errors` maps or drops);
   real work the pre-check causes runs between `begin_real` / `end_real`
@@ -590,7 +590,7 @@
   running; `ast_children` / `mentions_local` find comptime locals in
   arguments.  `HProgram.member_uses` (constants of constructed types) is
   new, for tools.
-* Phase 4c (reflection and the comptime constructs; D-154..D-160).
+* Reflection and the comptime constructs.
   **Reflection** (`charmi0/reflect.py`: pure functions over `types.Type` --
   `kind_name`, `layout_problem`, the row builders and `cached_list`, which
   keeps one frozen list per type and visibility class in
@@ -621,8 +621,8 @@
   `void` block); in the pre-check an unknown condition checks both branches
   into an `HIf` on an `HOpaque` (`check_unknown_if`, `ct_unknown`); a call of
   a generic with the pre-check's opaque `T` (`comptime if mem.disposable(T)`)
-  is unknown too (`calls_precheck_instance`, D-279).
-  **Untaken branches** (phase 4i, D-208): `check_comptime_if` hands the
+  is unknown too (`calls_precheck_instance`).
+  **Untaken branches**: `check_comptime_if` hands the
   untaken branch to `BodyChecker.resolve_untaken` -- also, in the
   pre-check, both branches of an unknown condition, and a `comptime for`
   body no iteration checks (an empty iterable, or one the pre-check skips),
@@ -644,7 +644,7 @@
   block's `UntakenScope.macro_made` is set, and in such a block, or below
   a checked block whose statement macro failed to expand
   (`resolve.LocalScope.macro_failed`, set by `BodyChecker.block_stmt`), a
-  name the walk cannot find is no N0001 (`after_macro`; D-209).  The codes
+  name the walk cannot find is no N0001 (`after_macro`).  The codes
   follow the taken branch's: N0006 for `!a`, T0201 for a bare enum-pattern
   name, N0005 for a comptime local type named in its own initializer
   (bound "pending" by `type_local`) and for a constant whose value is no
@@ -676,7 +676,7 @@
   `precheck_body` turns into "report nothing, check nothing on CIR"),
   `comptime_bytes` (a comptime-known `[]u8`).  For tools:
   `HProgram.reflect_uses`, `this_uses`, `compile_errors`.
-* Phase 4c review (D-161).  `Checker.reflect` answers `linear` / `view` of
+* Phase 4c review.  `Checker.reflect` answers `linear` / `view` of
   a type being defined only when final (`reflect.defining_part`, else
   T0002), and reports T0504 (`report_too_large`) for a type larger than
   `isize.MAX`; `method_names` decides `Decl.is_method`, and
@@ -700,14 +700,14 @@
   `comptime_local` name a comptime local in a `comptime if` condition or
   `comptime for` iterable (C0003).  `HUnrolled.bindings` carries the loop
   pattern's names and types for tools.
-* Phase 4d (`@embed_file`, D-162..D-166, D-169; `charmi0/embed.py`).
+* `@embed_file`; `charmi0/embed.py`.
   `BodyChecker.check_embed_file` (dispatched by `check_builtin_call`; T0101
   for another number of arguments or a keyword argument, C0201 for a
   non-literal argument, `embed_arg_text`) hands the literal to
   `Checker.embed`: `module_of_file` finds the module whose source contains
   the literal (its span's file), `embed.resolve_path` applies the path
   rules against that module's real directory and its boundary
-  (`Checker.embed_boundary`, an `embed.Boundary`; phase 4i, D-206): for a
+  (`Checker.embed_boundary`, an `embed.Boundary`): for a
   module of the package -- its source root (`ModuleScope.root`: an own,
   `[source] path` or `-I` root) lies inside the directory holding
   `charmi.toml` (`SearchPath.manifest.dir`), or it is an entry file
@@ -738,8 +738,8 @@
   attempted` lists every real path asked for (also failed ones and links
   leading out of the root); `embed.FileCache` lets the language server
   keep bytes across sessions.
-* Phase 4e (`Tokens`, `Ast(K)`, `quote`; D-170..D-179; `charmi0/macros.py`).
-  **Code values in the interpreter** (D-174, D-177, D-179): `macros.MTok` /
+* Phase 4e (`Tokens`, `Ast(K)`, `quote`; `charmi0/macros.py`).
+  **Code values in the interpreter**: `macros.MTok` /
   `MGroup` / `MTokens` / `MAst`; `macros.canonical` (instance keys, through
   `comptime.canonical_text`) covers everything observable -- kind, text,
   `escaped`, `nl_before`, hygiene context and span of each token, the
@@ -790,7 +790,7 @@
   std declaration whose calls are `HMeta` named after it; `anytype`
   parameters are `types.ANY_VALUE`; `check_intrinsic_sig` compares the
   declaration with `INTRINSIC_SIGS` (T0001, then `body_errors`).  **Review
-  rules (D-179)**: in the body of a comptime-only function that is no
+  rules**: in the body of a comptime-only function that is no
   template instance (`BodyChecker.late_ct`) `@compile_error` becomes an
   `HComptimeBuiltin` with its message as an argument, reported by the
   interpreter, and `plain_select` checks a `comptime if` / `for` naming a
@@ -800,16 +800,16 @@
   check is an `HOpaque` of its type (`const_value_hir`); `note_soft_shadows`
   notes an on-demand import that has an item named like a built-in of
   macros; `type_origin` tells apart two types spelled alike in T0001.  **Full module paths**: `import_of`
-  falls back to `full_path_import` (`resolve.import_by_path`, D-178).
+  falls back to `full_path_import` (`resolve.import_by_path`).
   Constants and comptime parameters of code types reach comptime code as
   `hir.HMetaValue` (`comptime.to_hir`).  `HProgram.comptime_fns` lists the
   comptime-only functions with a body and the instances of comptime-only
-  templates, for tools (D-179).
-* Phase 4g (interfaces; D-191..D-199).  **Interface values**:
+  templates, for tools.
+* Interfaces.  **Interface values**:
   `Checker.create_interface` (from `compute_const`, `make_nominal`) makes a
   `types.InterfaceType` -- nominal, a `type` value of kind `Interface`,
   with `module`, `env`, `exported` / `package_exported` -- binds the
-  constant's value to it first (phase 4h review, D-205: its own member
+  constant's value to it first (phase 4h review: its own member
   signatures may name its view), evaluates its
   embeddings (`eval_type_inner`, which returns
   interfaces; N0005 for a non-interface, T0002 "embeds itself" for an
@@ -853,7 +853,7 @@
   an interface made by a pre-check (`InterfaceType.precheck_only`) has no
   defaults checked of its own; `FnSymbol.late_constraint` (`comptime S:
   Sink(T)`) asks `definition_check_fn` to evaluate the constraint.  **Full
-  checks** (D-199): when every comptime parameter is a constrained type
+  checks**: when every comptime parameter is a constrained type
   (`all_params_constrained`, the binds of `definition_check_fn`, always for
   a default method of a real interface), `precheck_errors(.., full=True)`
   keeps every error the check finds as a real one, except the artefacts
@@ -879,7 +879,7 @@
   `comptime if` checks both branches (`check_unknown_if`).  A member
   signature that needs a per-type value with an opaque `Self` (`[Self.N]u8`)
   is no error at the interface (`member_sig` -> `sig_unknown`,
-  `sig_known_per_type`).  **Bindings** (D-199): each constrained use a
+  `sig_known_per_type`).  **Bindings**: each constrained use a
   definition check resolves is recorded in `Checker.member_bindings` under
   (the generic or default template -- `binding_key`, 0 for a constructor's
   members --, the use's AST node) as a `MemberBinding` (member, the
@@ -903,10 +903,10 @@
   "satisfies" for a computed type, `reflect_dynamic`); `Checker.reflect`
   answers only `name` / `kind_of` for an interface.  For tools:
   `Checker.iface_uses` (member uses).
-* Phase 4h (`dyn I` views; D-200..D-205).  **Types**: `ast.DynType` in a
+* `dyn I` views.  **Types**: `ast.DynType` in a
   type position is `types.DynType(I, mut)` (`Checker.dyn_iface`: the
   interface via `eval_type_inner` -- one still being built is fine, so a
-  member signature may name its own interface's view, D-205: `create_
+  member signature may name its own interface's view: `create_
   interface` binds the constant's value before its members are built, as
   `create_struct` does; `eval_constraint_type`, `require_satisfies` and
   `reflect_dynamic` report T0002 through `unbuilt_interface` for a
@@ -918,15 +918,15 @@
   view mismatches are T0001 with `view_mismatch_help`.  **Conversions**:
   `BodyChecker.check_dyn_convert` -> `make_view` (`&T` / `&mut T`, also
   `&V` for a view type `V` that satisfies `I`, an all-default interface:
-  a view of the view, D-205; T0301 through `require_satisfies` unless `T`
+  a view of the view; T0301 through `require_satisfies` unless `T`
   is itself an unconstrained type parameter -- a type built from
-  parameters, `Wrap(T)`, is checked at the definition, D-205; a `&mut`
+  parameters, `Wrap(T)`, is checked at the definition; a `&mut`
   place is reborrowed, T0602 when not unique; `hir.HMakeView` with the
   table `Checker.vtable_for` made, None in a pre-check or definition
   check) or `check_upcast` (`Checker.embed_path`, linear: a failed
   interface is not searched twice; `hir.HUpcast`), `report_dyn_arg` for
   anything else (T0001; the help names an upcast only when one exists).  A
-  diverging argument makes `HCoerce(dyn I, "never")` (D-205).
+  diverging argument makes `HCoerce(dyn I, "never")`.
   **Calls and constants**: `check_method_call` / `check_field` send a
   view-typed receiver (after auto-deref) to `check_view_call` ->
   `hir.HCallView` (the slot, the member's parameter types and result with
@@ -935,7 +935,7 @@
   `check_view_const` -> `hir.HViewConst` (wrapped in `HDeref` for a
   constant whose slot points to static data); `report_t0303`; C0003 in
   comptime code.  `arg_to` reborrows a mutable view place passed for a
-  mutable view parameter (D-006).  **Tables**: `Checker.view_layout(I)`
+  mutable view parameter.  **Tables**: `Checker.view_layout(I)`
   (memoized `ViewInfo`: a `ViewMember` per member -- signature, slot,
   reason -- and the `types.ViewLayout` it stores on the interface),
   `vtable_for(T, I, span)` (memoized per (interface, type key); embedded
@@ -947,11 +947,11 @@
   view_types` (the borrow checker's pointee types of a view) once every
   slot is filled (`HVTable.complete`); a table whose making failed after
   an error that does not stop lowering (a default's L0006 or folded
-  P-code) stays incomplete and out of the list (D-205).  For tools:
+  P-code) stays incomplete and out of the list.  For tools:
   `Checker.view_uses` (`HProgram.view_uses`: each conversion with its
   concrete type and what it borrows, each member used through a view with
   its signature).
-* Phase 5a (`test` blocks; D-210..D-215).  **Which tests**: `sema.check(..,
+* `test` blocks.  **Which tests**: `sema.check(..,
   tests=TestMode(roots, runner))`; `Checker.test_root_order` sorts the
   roots by module path (`test_module_label`), and `collect_tests` (step 3,
   after the module fns) makes one `resolve.FnSymbol` per `ast.TestDecl`
@@ -969,7 +969,7 @@
   `HMakeEnum(Ok, {})` after it; a tail coercing to the result: returned;
   else T0001; a block, an `if` with `else` or a `match` tail passes the
   result on, `check_if` / `check_else` / `check_match(.., test_result=..)`,
-  so each branch is a test tail of its own, D-219).  **After the
+  so each branch is a test tail of its own).  **After the
   bodies**: `check_test_sets` reports X0003 for a resolved set holding a
   linear payload other than std.testing's `TestFailed(Failure)`
   (`testing_module` finds std.testing by module path or by the standard
@@ -981,7 +981,7 @@
   binds a `$failure` local handed to `runner_fail`, the others call
   `runner_error` with the variant's name, `runner_call`) -- and a last
   arm giving 2; it is appended to `functions` and set as
-  `HProgram.test_main`.  **Reflection** (D-214): `Checker.reflect` answers
+  `HProgram.test_main`.  **Reflection**: `Checker.reflect` answers
   `child` (`CT.VType` of `reflect.child_type`), `MIN` / `MAX` / `BITS`
   (`comptime_int`, `reflect.int_member`) and `signed` (`bool`), N0004 where
   `reflect.applies` says so; `eval_type_inner` / `type_path` take `T.child`
@@ -990,7 +990,7 @@
   checkpoint 1 simply check every function in the file (phase 2d: in every
   module of the program).
 
-### Mutable slices and run-time intrinsics (phase 5b, D-220, D-222)
+### Mutable slices and run-time intrinsics
 
 * `[]mut T` is `types.SliceType(elem, mut=True)`: affine (`contains_mut_ref`).
   `coerce` makes `&mut [N]T -> []mut T` (an `HMakeSlice` over a mutable
@@ -1008,9 +1008,9 @@
   (F0001 for the unsafe ones) and makes an `hir.HIntrinsicCall(name, args,
   type_arg)`.  Their symbols are not lowered (`check` skips them when it
   collects the program's functions).  Phase 6f adds the safe
-  `crypto.secure_zero(buf: []mut u8) void` (std.crypto.ct, D-370).
+  `crypto.secure_zero(buf: []mut u8) void` (std.crypto.ct).
 
-### Phase 5g: numeric members, conversions and math intrinsics (D-267..D-271)
+### numeric members, conversions and math intrinsics
 
 * **Reflection members.**  `reflect.MEMBERS` gained `INF`, `NAN`, `EPSILON`
   and `MIN_POSITIVE` (`FLOAT_ONLY_MEMBERS`); `MAX` is shared with the
@@ -1046,7 +1046,7 @@
   interpreter evaluates them (`comptime.ev_intrinsic_call` ->
   `charmi0/mathfold.py`).
 
-### Phase 5.3: vectors and target features (D-319..D-328)
+### vectors and target features
 
 * **Types.**  `types.VectorType(lanes, elem)` (frozen, structural; `is_vector`,
   `vector_shape_error(n, elem)` -> the T1001 rule text or "", `lane_bits`) with
@@ -1071,11 +1071,11 @@
   `FnSymbol.tf_names`, `tf_foreign`); `fn_extra_features` is what codegen
   adds.  `BodyChecker.features` is the set the body is compiled with,
   `callee_features_ok` the call rule (F0001 / T1006; a fn value always needs
-  `unsafe`, D-329), `table_features_ok` the same for the methods a `dyn` /
+  `unsafe`), `table_features_ok` the same for the methods a `dyn` /
   `linear dyn` conversion puts in a function table, `Checker.foreign_value_ok`
   (from `value_hir`) T1006 for a comptime value holding a function never
   emitted (`comptime.foreign_fn_in`), `inherit_features` the set a generic
-  instance made here inherits (closures do not: they are fn values, D-329;
+  instance made here inherits (closures do not: they are fn values;
   `check_main` refuses the attribute on `main`, T0703)
   (`FnSymbol.inherited_features`; `instantiate(.., features)` keys and
   suffixes the instance `.tf.<minimal set>`).  `dead_foreign` counts the
@@ -1089,7 +1089,7 @@
   the built-in `TargetArch` / `TargetOs`; a run-time `cpu_has` is
   `HIntrinsicCall("arch.cpu_has", [feature index])`.
 
-### Phase 6a: FFI in sema (D-330..D-338)
+### FFI in sema
 
 * **Types.** `types.StructType` gains `repr_c`, `packed` and `is_union`; `struct_layout_info` lays out C structs
   in declaration order (packed: alignment 1, no padding), unions with every member at 0, and records `offsets`
@@ -1112,13 +1112,13 @@
   program already uses (charmi0/csyms.py `reserved_reason(name, link_libs, host)`: fixed lists of the start-up's
   C functions and LLVM libcalls, C's `__x` / `_X` names, and on a Linux host the defined dynamic symbols of
   `libc`, `libm`, `libpthread` and each `@link` library, read by a small ELF64 reader from the file
-  `cc -print-file-name=libX.so` finds, linker scripts followed; cached per process; D-339).  Naming an extern
+  `cc -print-file-name=libX.so` finds, linker scripts followed; cached per process).  Naming an extern
   function as a value is `HExternRef`; naming a C-ABI function gives a `FnType` with `c_abi`.  Calls through a C fn
-  value require `unsafe` (F0001) and promote variadic arguments (D-009).
-* **Comptime.** `comptime.ev_extern_ref` gives a `VFn` holding the `HExtern` (a link-time constant, turned back into an `HExternRef` by `to_hir`); calling it at comptime (`ev_call_indirect`) and a union literal / member read are C0001 (D-339); `field_offsets` reports the C
+  value require `unsafe` (F0001) and promote variadic arguments.
+* **Comptime.** `comptime.ev_extern_ref` gives a `VFn` holding the `HExtern` (a link-time constant, turned back into an `HExternRef` by `to_hir`); calling it at comptime (`ev_call_indirect`) and a union literal / member read are C0001; `field_offsets` reports the C
   offsets for `repr_c` / packed / union structs.  `reflect.kind_name` gives `Union`.
 
-### Phase 5c: `linear dyn I` (D-235..D-238)
+### `linear dyn I`
 
 * `types.LinearDynType(iface, alloc)`: compared by interface only;
   `alloc` is std.mem's `Allocator` struct, which every type walk treats
@@ -1129,8 +1129,8 @@
   N0201 through `ldyn_alloc`), `Checker.box_elem(t)` (`T` of a
   `Box(T)` made in std.mem), `Checker.ldyn_alloc(span)` (std.mem's
   `Allocator`), `Checker.hides_ref(t)` (the boxed-`T` reference rule:
-  `Allocator`, `Box(U)` and `linear dyn` fields are allowed, D-240).
-* Borrow checker (D-240): `reaches_raw_ptr`, `ref_pointees` and
+  `Allocator`, `Box(U)` and `linear dyn` fields are allowed).
+* Borrow checker: `reaches_raw_ptr`, `ref_pointees` and
   `writable_pointees` treat a `LinearDynType` as a raw pointer to
   `{erased I}` plus its `Allocator`, so call results and call stores keep
   the loans it was built from, like `Box(T)`.
@@ -1149,7 +1149,7 @@
   Box(T).from_raw(p, alloc) }.unbox().member(args)`), listed in
   `HProgram.functions`.  `HProgram.ldyn_uses` / `iface_uses` are for tools.
 
-### Phase 5e: `@type_of` (D-249; 5e's `.{...}`, D-248, was removed in 5.1c, D-293)
+### `@type_of` (5e's `.{...}`, was removed in 5.1c)
 
 * `sema.UNSUPPORTED_EXPRS` is empty.
 * `@type_of(e)` (`KNOWN_BUILTINS`): `BodyChecker.unevaluated_type` checks
@@ -1160,7 +1160,7 @@
   run-time code; in a type expression `Checker.eval_type_inner` calls
   `type_of_type`, which needs `Checker.type_of_body`, set by
   `BodyChecker.eval_type` while it lends its scope.
-* `@field(x, name)`, `@tag_of(r)`, `@payload_of(r, i)` (D-250):
+* `@field(x, name)`, `@tag_of(r)`, `@payload_of(r, i)`:
   `check_field_builtin` evaluates `name` (`comptime_bytes`) and checks a
   fresh `ast.Field`; `check_variant_builtin` builds a by-reference
   `HMatch` (one arm per variant returning its index, or variant `i`
@@ -1170,11 +1170,11 @@
   "type_of") of each `@type_of(e)`; the language server shows them on
   hover, and a macro-made `@type_of(args)` (fmt's) gives a `fmt` call's
   argument types.
-* Link names (D-252): `resolve.link_safe` / `comptime.link_spelling`
+* Link names: `resolve.link_safe` / `comptime.link_spelling`
   write control characters of an instance's arguments as `\xNN`, so every
   LLVM symbol is one line in LLVM's frame-size report (P0202).
 
-### Phase 5.1c: `@satisfies` and variadic macro parameters (D-292..D-294)
+### `@satisfies` and variadic macro parameters
 
 * `ast.Param.rest` (`comptime args: ..T`, `ty` the element type);
   `resolve.FnSymbol.rest_error` after an M0006 (`Checker.check_rest_params`).
@@ -1185,11 +1185,11 @@
   trees of an expansion's call (`ast.Call.code_frag` / `arg_slots`, set by
   `macros.Remapper.node`) or the file's tokens lexed again
   (`Checker.file_tokens`, `sema.tokens_within`), with `nl_before` cleared
-  outside braces (`sema.paren_level_layout`, D-318: the argument reads as
+  outside braces (`sema.paren_level_layout`: the argument reads as
   the call's `( )` read it), read with `macros.raw_trees`
   in the caller's context --, parsed with `macros.parse_tokens` for
   `Ast(.Expr)`, frozen into a static `VSlice` (`HMetaValue`).
-  `mark_groups_read` marks the raw groups inside as read (D-190).
+  `mark_groups_read` marks the raw groups inside as read.
 * `@satisfies`: `Parser.parse_const_decl` moves the item form onto a
   `struct` / `enum` / `union` value's `attrs`; `check_attrs(.., type_expr)`
   checks the form (`satisfies_attr_form`, T0704); `create_struct` /
@@ -1204,7 +1204,7 @@
   reports through `report_unsatisfied` (T0301) and records
   `declared_failed`; it runs as real work (`begin_real`), never as a
   generic pre-check's, and records each (type, interface) listing in
-  `satisfies_listed` (a second listing, in any attribute, is T0704; D-295).
+  `satisfies_listed` (a second listing, in any attribute, is T0704).
   `macros.parse_tokens` nests raw groups again (`lexer.nest_groups`) like
   `parse_code`, so a trailing-group macro call parses as one `Expr`
   argument; `check_unread_groups` reads a variadic parameter's unread
@@ -1215,9 +1215,9 @@
   on a type's hover (`features.satisfies_names`).
 * `borrow_free_comptime` accepts `hir.HQuoteRepeat` over copyable element
   locals and `hir.HIf`, so `fmt`'s instance per call stays on the fast path
-  (D-293).
+ .
 
-### Phase 5d: `for` over iterators and drains (D-244), `T.copyable`
+### `for` over iterators and drains, `T.copyable`
 
 * `BodyChecker.check_for_each` tries `check_for_protocol` (via
   `for_protocol_kind`) before T0001: a type (or `&mut` place, reborrowed)

@@ -1,4 +1,4 @@
-## Math and hashing (phase 5g)
+## Math and hashing
 
 `import std.math` gives total integer helpers (`math.checked_pow(u8, 2, 8)` is
 `None`, `math.isqrt(u64, x)`, `math.gcd`, `math.div_floor`, `math.rotl`,

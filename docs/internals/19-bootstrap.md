@@ -1,4 +1,4 @@
-## Bootstrap (phase 8z; D-1361, D-1363..D-1365; user guide: docs/bootstrap.md)
+## Bootstrap (user guide: docs/bootstrap.md)
 
 * Stages. Stage 1 is HEAD's charmc built from the wasm seed (`tests/charmc/wasm_build.py`, `build/wasm-bin/<hash>/charmc`, -O2 since D-1872). Stage 2
   is charmc built by stage 1, stage 3 charmc built by stage 2, both by `scripts/bootstrap.sh` into
@@ -17,7 +17,7 @@
 * Diagnosis. `tools/bootstrap_diff.py STAGE_A STAGE_B` prints the first differing pre-opt IR function with
   context, the first differing executable offset and its section, a build-id note, and `/tmp/` or checkout-path
   strings.
-* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal; D-1872), then tests/run, tests/reject and tests/test under the stage-2 charmc
-  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt` (D-1374), which only
+* CI. `./ci.sh --bootstrap`: the -O2 pair (the level of the chain's HEAD charmc, which stage 2 must equal), then tests/run, tests/reject and tests/test under the stage-2 charmc
+  (`tests/charmc/bootstrap_corpus.py`; failures must equal `tests/known_failures.txt`, which only
   shrinks). `./ci.sh --bootstrap --charmc-full` adds the -O0 and -O0 -g pairs.
 

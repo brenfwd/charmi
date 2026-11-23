@@ -1,4 +1,4 @@
-## Static builds (phase 7d)
+## Static builds
 
 `charmc build --static` (or `[build] static = true`, or `--target
 x86_64-unknown-linux-llvm`) makes a static executable linked against
@@ -13,7 +13,7 @@ ones a build needs into that cache on first use (decision embed-vendored), so it
 builder, clang or network.  `std.target.is_static()` is a compile-time
 `bool` (`comptime if target.is_static()` folds).
 
-A static executable is a static-PIE (phase 7f, decisions D-501..D-506): position
+A static executable is a static-PIE: position
 independent, with no program interpreter and no shared library, so the kernel loads
 it at a random address (ASLR) and an entry charmc adds applies its relocations before
 LLVM-libc's start-up; its RELRO segment is made read-only before `main`.  `--no-pie`
@@ -29,13 +29,13 @@ code paths.  std calls the C and POSIX interfaces first -- POSIX `stat` / `fstat
 makes a descriptor close-on-exec atomically (`pipe2`, `accept4`, `SOCK_CLOEXEC`) or is
 the event loop's backend (epoll, `eventfd`); it makes no raw system call (decisions
 D-458).  The LLVM-libc that `tools/llvm_libc_build.py` builds is a pinned commit of LLVM's
-main branch (decisions D-500) with the patch series `third_party/patches/llvm-libc/` (D-456, D-458;
+main branch with the patch series `third_party/patches/llvm-libc/` (D-458;
 its README gives each patch's standard and upstream readiness), which adds what main still
 lacks: `stat` on x86-64 (a configuration fix), `clock_nanosleep`, `posix_spawnp` with
 `posix_spawnattr_*` and POSIX.1-2024's `posix_spawn_file_actions_addchdir` (a failed
 `execve`, `chdir` or file action is an `Err` of the spawn), and `getaddrinfo` /
 `freeaddrinfo`.  What differs between C libraries is
-read from the target's C headers by the compiler, never written in std (D-457, D-458):
+read from the target's C headers by the compiler, never written in std:
 `errno` is the function `<errno.h>` expands it to (`__llvm_libc_errno` here,
 `__errno_location` with glibc, `__error` on macOS); the `addchdir` file action is the
 standard one where `<spawn.h>` declares it, else `_np` (glibc, macOS); `struct stat`'s
@@ -65,9 +65,9 @@ limit is exact everywhere.  So files, pipes, sockets,
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
   checked against the aws-lc entry's `libcrypto.a`; objects given with `--link-arg` are
   linked as they are and their undefined symbols are checked too.  An aws-lc directory of another architecture,
-  or a damaged `libcrypto.a`, is a F0202 naming it (D-460).
+  or a damaged `libcrypto.a`, is a F0202 naming it.
 
-### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
+### C's `malloc` in static builds
 
 Since phase 7h `env.allocator()` itself is the C library's `malloc` (unless
 `--leak-check`), so it is served by whatever `--c-malloc` chooses; `heap.page()`,
@@ -92,7 +92,7 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   with a cache of 32 freed mappings, a 64-byte header with a magic, freed blocks
   poisoned) over its own zero-initialised state, so C blocks are counted apart
   (`env.c_alloc_stats()`) and a bad C pointer cannot reach Charmi's heap.  It is a
-  debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
+  debugging mode: Scudo stays the default.  Without `--leak-check`, Charmi's own
   `env.allocator()` blocks go through `malloc` too and so land here as well (counted
   in `c_alloc_stats()`).  Static builds only: a dynamic build keeps the platform's
   `malloc`, and `charmi` there is F0104.
@@ -112,7 +112,7 @@ What the functions do (as Scudo, except where marked):
 | `valloc(n)` / `pvalloc(n)` | page-aligned (`pvalloc` rounds up to whole pages) |
 | `malloc_usable_size(p)` | the size asked (0 for NULL) |
 | `free(NULL)` | nothing |
-| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults, D-2901) |
+| `free(p)` twice, or a pointer this heap does not own | counted in `c_alloc_stats().bad_frees`, ignored (best effort: the header's magic is read; a block whose slab was given back to the OS faults) |
 
 **Threads.** Every call takes the lock of one of 16 heaps (a thread's own, chosen round
 robin at its first call; a block is freed into the heap it came from; a waiter parks
@@ -126,7 +126,7 @@ was 0.8 s against 0.07 s, 2.8 s with 7g's single lock).  **Not async-signal-safe
 signal handler that calls `malloc` while the interrupted code holds the lock deadlocks
 (true of `malloc` in every C library).  **fork**: atfork handlers (registered at the
 first allocation) take every lock before a `fork` and release them in both processes,
-so a child of a multi-threaded process can call `malloc` before `exec` (D-2905).
+so a child of a multi-threaded process can call `malloc` before `exec`.
 
 **Leaks.** `--leak-check` checks the process allocator (then the correctness allocator) only; `--leak-check=all` (`[build]
 leak_check = "all"`, needs `charmi`) also fails with `error: N C allocations (B bytes)

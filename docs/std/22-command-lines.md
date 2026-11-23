@@ -1,7 +1,7 @@
-## Command lines: `std.cli` (phase 11u, D-1800..D-1812)
+## Command lines: `std.cli`
 
 A program's options are a plain struct; `cli.parse` reads them from the command line, prints `--help`, and reports
-errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), read it with `.get()`, a borrow of the `Parsed` (a view read from it cannot outlive `deinit`); options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation, D-1760) adds what the field's name
+errors in the user's terms.  It returns a `cli.Parsed(T)`: linear, `deinit` frees what the options hold (a list's slice, the `--config` text), read it with `.get()`, a borrow of the `Parsed` (a view read from it cannot outlive `deinit`); options that hold none are `cli.parse(T, &env).into_plain()` (a compile error otherwise).  `@cli.arg(..)` (the struct `std.cli.arg`, an annotation) adds what the field's name
 and type cannot say:
 
 ```charmi
@@ -64,12 +64,12 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   @cli.arg("More output (repeat for more)", count, short = 'v') pub verbose: u8,   // -vv: 2
   ```
 * **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.  An enum option whose variants have `///` docs lists them under the text, one `- debug: Verbose output`
-  row per variant (D-3073); without variant docs the help ends `[possible values: debug, info]`.
+  row per variant; without variant docs the help ends `[possible values: debug, info]`.
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
-  `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C0005 at the field, D-3071), `missing = "default"` (the value of an option given
+  `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C0005 at the field), `missing = "default"` (the value of an option given
   bare, as the last word or before another option: argparse's `nargs="?"`; `--next` is `--next default`, `--next cur` and `--next=cur` give a value; the help
   shows `--next [<NEXT>]`; a single-valued option only, else C0005; std-gaps-2), `value_name = "N"` (the help's
-  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
+  `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below), `count` (above).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
 * **Where a value comes from**: the command line, then `env`, then `default`, then `None` for a `?T` and `false` for
@@ -110,7 +110,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   struct { .. }`); a program composes it with `@cli.arg(flatten = true, prefix = "log") pub log: log.LogFlags` and passes
   `cfg.log` to the library.  Its options are `--log-level`, .. (without `prefix`, `--level`), listed under the group's
   own heading in `--help` (the group type's `@cli.arg("..")` text, else its name).  Groups nest.
-* **Qualified names** (D-1808): every option also answers to `--<struct>.<option>`, the declaring struct's name as
+* **Qualified names**: every option also answers to `--<struct>.<option>`, the declaring struct's name as
   reflection gives it (`--LogFlags.level`, `--mylib.log.Flags.level` for a library's) plus its long name, whatever
   `prefix` its group has, `_` or `-` alike (`--LogFlags.log_file`); a switch's negation is `--LogFlags.no-verbose`.
   `--help` heads each group's options with it, except for a struct flattened twice under two prefixes, whose qualified
@@ -147,21 +147,21 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   ```
 * `cli.write_help(T, prog, w)` and `cli.write_usage(T, prog, w)` write the help and the usage line;
   `cli.write_completions(T, prog, cli.Shell.Fish, w)` (also `.Bash`, `.Zsh`) a completion script: options with their
-  help, short forms and enum values, subcommands (nested ones too) and their options, and `--no-x` for a switch that is on by default (D-3075); a program name that needs it is quoted (D-3072).  A program offers it as it likes, e.g. a
+  help, short forms and enum values, subcommands (nested ones too) and their options, and `--no-x` for a switch that is on by default; a program name that needs it is quoted.  A program offers it as it likes, e.g. a
   `Completions(CompletionsArgs)` command whose struct has `@cli.arg(positional) pub shell: cli.Shell`.
   `cli.write_man(T, prog, w)` writes a troff man page (section 1: NAME, SYNOPSIS, OPTIONS by group, COMMANDS).
-* A duration that is well formed but longer than `time.Duration` holds (`99999999999999999999d`) says so (D-3070).
+* A duration that is well formed but longer than `time.Duration` holds (`99999999999999999999d`) says so.
 * Small print: a `Range(T, lo, hi)` excludes `hi` (`Range(u16, 1, 65536)` is `1..65535` in messages); a word
   starting with `-` is an option (a negative positional number needs `--` first; an option's value may be `-5`);
   `bool` values are `true`/`false`/`1`/`0`/`yes`/`no`; an empty value is an error except for text.
 * Values borrow the argument words: a `[]u8` field is a view of argv (alive for the whole program) or of the
   `Argv` given to `try_parse`.  Only a list's slice is allocated (above).
-* **Sizes, paths and your own value types** (D-1811): `cli.ByteSize` reads `512`, `64k`, `2MiB`, `10MB` (a letter or
+* **Sizes, paths and your own value types**: `cli.ByteSize` reads `512`, `64k`, `2MiB`, `10MB` (a letter or
   `KiB` spelling is a power of 1024, `kB` / `MB` with a `B` and no `i` a power of 1000, case is ignored; `.bytes` is a
   `u64`), `cli.Path` any non-empty text (`.text`).  A struct or enum with `pub fn cli_parse(text: []u8) ?Self` is a
   value type too; `pub const CLI_EXPECTED: []u8` is what an error says ("must be a colour: red, green, blue or
   #rrggbb"; default "is not a valid `Color`") and `pub const CLI_VALUE_NAME: []u8` the help's `<COLOR>`.
-* **Config files and `--print-config`** (D-1811): `@cli.arg(config = true)` on the program's struct adds `--config FILE`
+* **Config files and `--print-config`**: `@cli.arg(config = true)` on the program's struct adds `--config FILE`
   (TOML, read by `cli.parse`) and `--print-config`.  Layering is flag > env > config file > default.  Keys are the
   option as written without its dashes (`port`, `log-file` for `--log-file`); `[table]` headers and dotted keys work
   through `std.toml` (`toml.get(text, "log.level")`), which reads scalars only (bare words, numbers, quoted strings
@@ -172,7 +172,7 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   not read with `[invalid: ..]`, and a subcommand's option reads the same flat key as a
   top-level one (`[table]` keys for groups and commands are not read).  An unreadable
   file is "error: cannot read the config file `x`", status 2.
-* **`parse_all`** (D-1812): `@cli.arg("..", all = true)` on a struct makes each field of a group type an option group
+* **`parse_all`**: `@cli.arg("..", all = true)` on a struct makes each field of a group type an option group
   without `@cli.arg(flatten = true)`; `cli.parse_all(App, &env)` is `parse` for it.  The groups are listed as fields: Charmi
   has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
 * A list option in `--print-config` is `tag = [a, b]  (flag)`, a count `verbose = 2  (flag)`.

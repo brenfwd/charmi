@@ -1,7 +1,7 @@
-## Compression (phase 6e)
+## Compression
 
 `std.compress` reads and writes DEFLATE data in the zlib and gzip formats
-(decisions D-361..D-367).  It is written in safe Charmi -- no C library --
+(decisions D-361).  It is written in safe Charmi -- no C library --
 so decoding hostile input cannot crash, and the bytes are the same on every
 platform.
 
@@ -46,7 +46,7 @@ zlib.decompress(z.as_slice(), &mut back, data.len)?  // at most data.len bytes o
   and an error is final.  The reader reads `inner` to its end: a zlib
   stream must end there (more bytes are `Os(EINVAL)`), a gzip decoder
   (`inflate.Inflater.init_format(alloc, inflate.Format.Gzip)?`) reads every
-  member, and a raw decoder stops at the stream's end (D-367).
+  member, and a raw decoder stops at the stream's end.
   Read a `ZlibReader` with `io.read_to_end(zlib.ZlibReader, &mut r, &mut
   out)` rather than through a `dyn io.Reader`, which the recursion check
   refuses (P0201).

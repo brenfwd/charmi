@@ -1,7 +1,7 @@
 # Bootstrapping charmc
 
 Charmi's compiler is `charmc` (Charmi, `charmc/`), self-hosted (spec §8.6).  Its one seed is the checked-in wasm
-seed, `bootstrap/charmc.wasm.gz` ("The wasm seed" below; D-3353).  This page says how to get from a clean checkout to
+seed, `bootstrap/charmc.wasm.gz` ("The wasm seed" below).  This page says how to get from a clean checkout to
 a `charmc` that built itself, and how to check that the result is a fixed point.
 
 ## Why a seed
@@ -9,7 +9,7 @@ a `charmc` that built itself, and how to check that the result is a fixed point.
 A compiler written in its own language needs an existing compiler to build its first binary.  The wasm seed's stage 1
 builds `charmc` once.  From then on `charmc` builds itself: stage 2 is `charmc` built by HEAD's charmc, stage 3 is
 `charmc` built by stage 2.  If the compiler is deterministic and correct, stage 2 and stage 3 are byte-identical: the
-output no longer depends on which compiler produced the compiler (decisions D-1361).
+output no longer depends on which compiler produced the compiler.
 
 ## Prerequisites
 
@@ -33,7 +33,7 @@ scripts/bootstrap.sh --level O0
 ```
 
 The first command installs the test drivers' dependencies.  The second builds the three stages and compares stages 2 and 3
-with `cmp`.  The third does the same at -O2 (the level of the tests' HEAD charmc, D-1872) and then runs tests/run,
+with `cmp`.  The third does the same at -O2 (the level of the tests' HEAD charmc) and then runs tests/run,
 tests/reject and tests/test under the stage-2 `charmc`.
 
 `scripts/bootstrap.sh` takes stage 1 from the wasm seed (`tests/charmc/wasm_build.py`, "The tests' charmc"
@@ -54,8 +54,8 @@ cap, timeout, crash) and is reported as such; check `~/.local/state/charmi-rss-g
 ## Using the compiler
 
 `uv run python tests/charmc/wasm_build.py` links `build/bin/charmi` and `build/bin/charmc`
-to HEAD's binary (one program under both names, D-2018); put the directory on `PATH` once and use the language's
-name from then on (D-2023):
+to HEAD's binary (one program under both names); put the directory on `PATH` once and use the language's
+name from then on:
 
 ```
 export PATH=$PWD/build/bin:$PATH           # before: CHARMC=$(uv run python tests/compiler.py)
@@ -66,7 +66,7 @@ charmi test && charmi build -O2            # before: $CHARMC test src/main.charm
 The binary finds the standard library through the link (its real path has `std/` above it), so neither `--stdlib`
 nor `CHARMI_STDLIB` is needed.
 
-A project that pins its compiler (`charmi toolchain pin`, `toolchain = "HASH"` in its charmi.toml, D-2098) says which
+A project that pins its compiler (`charmi toolchain pin`, `toolchain = "HASH"` in its charmi.toml) says which
 build it wants by the 12 hex digits `charmi --version` prints after `charmc`.  Today the way to get that build is to
 check out the commit of this repository it was built from and run the command above; installing a toolchain by
 itself is future work (docs/future.md).
@@ -90,7 +90,7 @@ link.
 
 The gates and the tests take HEAD's charmc from the wasm seed ("The wasm seed" below): its stage 1 is the seed's
 commit as a native compiler, and that builds HEAD.  So `charmc/` and `std/` use only what the wasm seed's commit
-accepts (D-1953).  Before they first use a construct it cannot compile (new syntax, a new builtin, a std API its std
+accepts.  Before they first use a construct it cannot compile (new syntax, a new builtin, a std API its std
 lacks), refresh the seed ("Refreshing the seed" below).  The feature lands in two phases:
 
 1. Phase A adds the construct to charmc (and std) without using it in `charmc/` or `std/`; it lands on master.
@@ -104,8 +104,8 @@ lacks), refresh the seed ("Refreshing the seed" below).  The feature lands in tw
 `std/` with the seed's stage 1, so a missing refresh is found on the commit that needs it.
 ## The wasm seed
 
-The only seed (D-3353): a WebAssembly build of charmc and a small C interpreter, so the path from source
-to HEAD's charmc needs nothing but a C compiler, clang and LLVM (decisions D-1948..D-1950, D-1952).
+The only seed: a WebAssembly build of charmc and a small C interpreter, so the path from source
+to HEAD's charmc needs nothing but a C compiler, clang and LLVM.
 
 ```
 sh bootstrap/wasm_bootstrap.sh                      # the interpreter runs the seed (the trust root)
@@ -133,7 +133,7 @@ The steps, all under `build/wasm-bootstrap/` (`--out DIR`):
    `struct stat`, `free_sized`) with `$CC`, and pass them as `$CHARMI_C_FACTS`.
 3. Stage 0: build `bootstrap/wasm.c` (one C99 file, the interpreter) with `$CC`; the seed, under it (or wasmtime),
    compiles its own source (`charmc/` and `std/` at the manifest's `commit`, taken with `git archive`) for the host
-   triple to LLVM IR (`--emit-llvm-raw=PATH --stop-after=irbuild`; the seed has no LLVM, D-1949).
+   triple to LLVM IR (`--emit-llvm-raw=PATH --stop-after=irbuild`; the seed has no LLVM).
 4. Stage 1: clang compiles the IR (`-O1`) and links it with LLVM: the seed's commit as a native charmc.  Stages 0
    and 1 depend only on the seed, the host's C facts and LLVM, so stage 1 is cached under that key in
    `~/.cache/charmi-chain/wasm-stage1/<key>/charmc` (`$CHARMI_WASM_STAGE1_CACHE`; `--no-cache` rebuilds it).
@@ -152,7 +152,7 @@ Wall time on the 16-core development host (2026-11-11, seed of 1c6d0a11, -O2): s
 bootstrap/wasm.c (the high end with other builds running; 2.9 GB peak RSS), 16 s under wasmtime; stage 1
 (clang -O1 and the LLVM link) 65-147 s; stages 2 and 3 about 150 s each.  The whole interpreted route took 14.5
 minutes; with stage 1 cached it is about 5 minutes (stages 2 and 3 only: 114 and 195 s).  The seed of 16989ce1
-(D-1953, load 9-11): stage 0 302 s, stage 1 84 s, head 148 s (no links): 9 minutes cold for `tests/charmc/wasm_build.py`.
+(load 9-11): stage 0 302 s, stage 1 84 s, head 148 s (no links): 9 minutes cold for `tests/charmc/wasm_build.py`.
 
 ### The tests' charmc
 
@@ -176,8 +176,8 @@ deterministic (`--twice` builds twice and compares), and `git checkout COMMIT &&
 
 Stage 1 is the seed's commit, so the seed has to compile only its own source; what must keep working is stage 1
 building HEAD, which the rule above guarantees: `charmc/` and `std/` use only what the seed's commit accepts, and a
-new construct refreshes the seed (D-1953).  The seed must fit wasm32's 4 GiB while it compiles itself: until D-1964
-it did not (docs/backlog.md "wasmswitch").  The seed of 16989ce1 (D-1953) compiles itself in 2,835 MiB of linear
+new construct refreshes the seed.  The seed must fit wasm32's 4 GiB while it compiles itself: until D-1964
+it did not (docs/backlog.md "wasmswitch").  The seed of 16989ce1 compiles itself in 2,835 MiB of linear
 memory (576 MiB of it stack; the allocator's peak 1,748 MiB, at the end of `lower`): 1.2 GiB to spare.  Refresh it
 from master (phase A's commit `A`, "The rule" above; `./x seed-step` runs the steps below):
 
@@ -193,7 +193,7 @@ git add bootstrap/charmc.wasm.txt third_party/deps.toml && git commit -m "wasm s
 ```
 
 Merge the branch `--no-ff` (never squash, never rebase the seed commit away from `A`).  Cut it only from a green
-commit (master-ci's `green` tag, D-1480).
+commit (master-ci's `green` tag).
 
 The manifest names the commit the seed was built from; it must stay in master's history (stage 0 takes that commit's
 source with `git archive`), so commit the seed on top of it, with no change under `charmc/` or `std/`.  tests/unit/test_wasm.py's SeedTests (`./ci.sh`'s `cross` stage) check the
@@ -205,7 +205,7 @@ manifest, that the seed builds and runs a small program and checks its own commi
 Until 2026-11-16 a second, Python-rooted path also built HEAD's charmc: the deleted Python compiler `charmi0` (the
 annotated tag `charmi0-seed-1`) built its tree's charmc, and each tag of `bootstrap/chain.txt` (`charmc-seed-2` ..
 `charmc-seed-N`) built the next, up to the wasm seed's commit; master-ci compared the result with the wasm route's
-once a day.  That audit chain is retired (D-3353): the wasm seed is the only seed.  The tags are kept in git as
+once a day.  That audit chain is retired: the wasm seed is the only seed.  The tags are kept in git as
 history (never delete or move them), but nothing builds or checks them any more.
 ## Packagers
 

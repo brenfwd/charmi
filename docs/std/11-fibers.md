@@ -1,7 +1,7 @@
-## Fibers (phase 6i)
+## Fibers
 
 `import std.fiber` runs many blocking-style tasks on one OS thread, with no
-async and no coloured functions; decisions D-391..D-400 give the details.
+async and no coloured functions; decisions D-391 give the details.
 
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
   per thread at a time: a second is `InitError.Nested`).
@@ -49,7 +49,7 @@ async and no coloured functions; decisions D-391..D-400 give the details.
   fiber until a value arrives (`let (tx, var rx) = inbox.split()` takes both).  `fiber.select(S, &src, T, &mut rx)?` waits
   on a socket and an inbox at once: `.Message(x)` (a waiting value wins),
   `.Readable` (read the source now) or `.Closed` (sealed and empty) -- no
-  timeout to poll (decisions D-2950).  From a fiber to a thread, send on a
+  timeout to poll.  From a fiber to a thread, send on a
   `sync.Channel` with `fiber.send(T, &sender, x)`, which parks while it is
   full.  `fiber.lock(T, &mutex)` takes a `Mutex` by yielding until it is
   free.

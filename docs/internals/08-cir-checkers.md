@@ -1,6 +1,6 @@
 ## CIR checkers
 
-Phase 5.1 (D-290): linearity.py runs first and owns the `errdefer`
+Linearity.py runs first and owns the `errdefer`
 markers.  At `ErrDeferBegin` (`errdefer_begin`) it reads the states of the
 copy's `places`: every obligation node `LIVE` (or no place) -- the copy
 runs; none -- it is disarmed (`FnState.skipping` = its id, part of the
@@ -23,7 +23,7 @@ call or literal it is an operand of is still built (`take(a, step()?)`);
 L0001 at an error exit for such a holder explains that an `errdefer`
 naming the local does not cover it.
 
-Phase 4h (D-202, D-203): views need almost nothing new.  linearity.py:
+Views need almost nothing new.  linearity.py:
 a mutable view is affine (`contains_mut_ref`), so a moved one used again
 is L0101; `MakeView` / `Upcast` use their operand, `ViewConst` reads its
 place; a view call's view is its first argument.  borrow.py: `MakeView`
@@ -45,18 +45,18 @@ address-taken.
 blocks. State per *tracked* local (linear or affine type) and, for struct
 and tuple locals, per field path, and for arrays of non-copyable values
 (up to `types.MAX_TRACKED_ARRAY_LEN` elements) per element (`ProjIndex` is a
-path element like `ProjField`, D-057): `Uninit`, `Live`, `Moved`,
+path element like `ProjField`): `Uninit`, `Live`, `Moved`,
 `Partial(moved paths)`.
 Opaque nodes (arrays of more than `MAX_TRACKED_ARRAY_LEN` non-copyable
 elements, nesting deeper than `linearity.MAX_NODE_DEPTH`) have no child
 nodes: assigning a strict part needs the node `Live` (L0101) and changes no
 status (L0003 for a linear part); moving a strict part of one holding
-linear values is I0102 (D-064).
+linear values is I0102.
 `Destructure` reports the live linear parts it would drop grouped by the
 `_` that left them (`wild_spans`), else at its own span; with
 `drain_item` (a drain `for`'s hidden `Item(x, rest)`, from
 `HPatTuple.drain_item`) a `_` loop variable is reported as the drained
-element (D-246).
+element.
 Join of differing states: L0102 at loop headers (back edge disagrees with
 entry), L0002 elsewhere (at `merge_span`); after reporting, the joined state is
 an error-suppressing `Conflict`. `Moved` and `Uninit` join silently. A Move of
@@ -64,37 +64,37 @@ a non-Live place: L0101. Assign to a Live linear place: L0003 (an Assign
 directly after `StorageLive` is initialization). StorageDead of a (partly)
 Live linear local: L0001. `Discard`/`Destructure` of linear Live parts: L0004.
 Affine locals (`&mut T`) get L0101 on use-after-move but no L0001/L0002/L0102/L0003.
-Enums are leaf nodes (D-070): a payload place `e.<k>` is part of `e`'s node
+Enums are leaf nodes: a payload place `e.<k>` is part of `e`'s node
 (reads need it live; moving a non-copyable payload out consumes `e`);
 `Destructure(e, variant=k)` consumes an enum whose variant `k` has a
 copyable or no payload, anything else is a contract violation (I0001);
 `Discriminant(e)` is a read.
-`TakeElem(a, i)` (a by-value `for` loop, D-080) needs the holder `a` live
+`TakeElem(a, i)` (a by-value `for` loop) needs the holder `a` live
 and changes no state; `IterEnd(a)` marks it consumed with no L0004.
-A `Call` reads its `callee` operand (an indirect call, D-090); the first
+A `Call` reads its `callee` operand (an indirect call); the first
 argument of a call to a `callable_once` function (a linear closure's call)
-that is no longer live is L0105 instead of L0101 (D-092).  `place_name`
+that is no longer live is L0105 instead of L0101.  `place_name`
 renders `(*self).x` / `*(*self).x` in a closure's call function as the
 capture `x` (`closure_capture`).  The nodes inside a closure value (its
 hidden captures) are shown as the closure (`Node.display` / `shown_ty` of
 the closure, `Node.in_closure`): L0001 / L0002 / L0102 / L0004 name `c`, never
-`c.t`, and their help says to call it (D-096).  L0001
+`c.t`, and their help says to call it.  L0001
 for a holder with a `Local.note` reports that note instead of the
 still-holding list (which elements remain is only known at run time); L0001
 for a pipeline's topic (`Local.topic`) at its `|>` says that the right-hand
-side must consume `_` (D-133), and to pipe a borrow `&t |> ...` when the
+side must consume `_`, and to pipe a borrow `&t |> ...` when the
 left operand was the place `t`; an L0101 whose "consumed here" is a topic's
 left operand (`_FnChecker.topic_spans`) says the value was moved into the
-pipeline (D-134).
+pipeline.
 
-Phase 4b (D-148, D-150, D-153): `check_program` first checks
+`check_program` first checks
 `cir.Program.prechecks` in pre-check mode (`Diagnostics.precheck_depth`):
 every L-code is one L0006 (`precheck_errors`), everything else is dropped;
 then the functions, adding an instance's `instance_notes` to the errors
 found in it (`note_instance_errors`, also in ranges.py).
 `cir.Forget(place)` (pre-check functions only) puts the local into the
 error-suppressing conflict state; the borrow checker ignores it.  Phase 4c
-(D-156, D-161): an error linearity.py, borrow.py or ranges.py reports in a
+(D-161): an error linearity.py, borrow.py or ranges.py reports in a
 block with `iterations` (an unrolled `comptime for`) is reported once per
 (code, span, message) of the function, with one note per label, "in the
 `comptime for` iteration `f = x`" (`diagnostics.iteration_notes`, the
@@ -102,10 +102,10 @@ checker's `cur_block` and `unrolled_seen`; an L0101 there is never L0102).  In a
 `Assign` marked `raw` (`p.read()` / `p.write(x)`), a place whose last
 dereference is of a raw pointer (`linearity.in_raw_memory`) is memory the
 pointer owns: moving a linear value out of it is no L0106 and assigning one
-into it no L0003 (D-150, D-153); `*p` and `*p = x` keep both.
+into it no L0003; `*p` and `*p = x` keep both.
 
 Both checkers also run, from sema, on comptime code lowered by
-`lower.lower_for_checks` (`check_function(fn, diags)` per function, D-144);
+`lower.lower_for_checks` (`check_function(fn, diags)` per function);
 such a function is never codegen'd.  For a top-level evaluation
 (`Function.frozen_result`) the borrow checker reports no B0102 (its result
 is frozen, so it may borrow the frame) and no B0101 at the `StorageDead` of
@@ -128,15 +128,15 @@ overlapping places of the same base local:
 Accesses *through* a reference (places with `ProjDeref` based on the
 reference local) are not accesses of the borrowed local.
 `MakeSlice` holds the loans of its pointer operand (a slice borrows like
-the reference it was made from, D-058); `RawAddr` (`.ptr` of an array) and
+the reference it was made from); `RawAddr` (`.ptr` of an array) and
 casts to raw pointers create or keep no loan and are checked as reads.
 `MakeEnum` holds its payload's loans, `IndexRef` (`xs.get(i)`, `for`
 loops) those of its pointer, `Discriminant` is a read; `TakeElem` is a
 read (a move for non-copyable elements) of the holder and its result holds
 the holder's loans; `IterEnd` is no access; a payload place `e.<k>` overlaps `e`
 (prefix rule) and the binding `Ref`s of a by-reference `match` are ordinary
-loans (D-069).
-References that may leave the function (decisions D-047, D-097): each
+loans.
+References that may leave the function: each
 reference-carrying parameter holds its own pseudo-loan EXTERNAL
 (`Loan.param`); storing through a reference that holds one puts the
 stored loans into always-live outside memory (SINK); a call
@@ -147,7 +147,7 @@ outside memory too if a pointee type reachable in the argument could hold
 one (raw pointers count as references to memory of their pointee type
 here, even behind a shared reference, so `slot.put(&x)` for `Slot { p:
 *mut &i32 }` makes `slot` borrow `x`; a value owning such memory carries
-its loans, `carries_loans`, D-099) -- except the argument's own pointee when it always points into the
+its loans, `carries_loans`) -- except the argument's own pointee when it always points into the
 frame (`local_ref`: a reference local, not a parameter, whose every
 definition is `&mut x` of a place not behind a deref, a borrow through one
 deref of another such local, or a copy of one, and which is never mutably
@@ -155,7 +155,7 @@ borrowed itself: a closure receiver, `let r = &mut add`, its reborrows,
 `map`'s `$map_fn`); a loan on
 a temporary still held by the outside memory at a `Return` is B0101
 there.  A call's result holds only the argument loans its type allows
-(`call_result_loans`, D-097, D-099): arguments a reference in the result
+(`call_result_loans`): arguments a reference in the result
 could be derived from (compatible pointee types, or the argument reaches a
 raw pointer: it may own memory of any type), and of their loans those
 `value_loans` keeps: the EXTERNAL ones, those on a place the result could
@@ -165,23 +165,23 @@ to a reference copied out of memory behind a reference (`copy (*hr).r`,
 `operand_loans`): it holds the loans stored there, not the container's.
 A sealed view's pointees stop at its erased pointee; a kept loan on a place
 that may hold an allocator object also keeps that place's local's loans
-(transitively, D-246).  The overlap tests (`compatible`, `can_point_into`,
+(transitively).  The overlap tests (`compatible`, `can_point_into`,
 `types_overlap`) match a pointee that is part of the memory, or one that
 encloses it (`encloses`) -- except an allocator object, the erased pointee
 of a sealed view, which encloses nothing: a view of one is made only from a
 reference to the whole object, so a `[]u8` is never an `Allocator`'s
-source and a `List(u8)` copied from it borrows only the allocator (D-419).
-Final owner rules (D-233, D-279): a std owner's raw
+source and a `List(u8)` copied from it borrows only the allocator.
+Final owner rules: a std owner's raw
 pointer field counts as its pointee stored inline (`owned_field`), the
 pointer of a `linear dyn I` as the erased value of `I` stored inline
-(`_reaches`, `ref_pointees` and `has_component` agree, D-281: a reference into
+(`_reaches`, `ref_pointees` and `has_component` agree: a reference into
 the box -- the erased value or any part of it, `&u32` into a `Step` -- keeps a
 loan on the `linear dyn` place or on any holder of it, while the box is no
 pointee of its own, so a drained element keeps nothing), and a std struct declaring `SEALED_FIELDS` (`Allocator`) has no
 components but itself in `has_component` -- which is why `Allocator.depth` can
 be a `u8` -- and a raw pointer to one owns no memory a stored reference could
-point into (`reaches_open_raw`, D-400); one declaring `INTERIOR_MUT` is
-writable behind a shared reference (`interior_mut`, D-400).  A B0001 / B0101 / B0102 inside a std function instance gets the
+point into (`reaches_open_raw`); one declaring `INTERIOR_MUT` is
+writable behind a shared reference (`interior_mut`).  A B0001 / B0101 / B0102 inside a std function instance gets the
 `note_stored_reference` note naming a user type and field that keep a
 reference (its walk keeps a visited set keyed by type uid).
 The type walks (`ref_pointees`, `has_component`, `reaches_mut_ref`,
@@ -194,7 +194,7 @@ view type the EXTERNAL loans of all `return`s together must be one
 parameter's (B0102 at the first `return` in source order that adds a
 second one).  `collect_returned` gathers, before the check pass, the frame
 loans any return may hold, so their local's StorageDead does not report
-them again as B0101, and that first `return` (D-099).  One conflict
+them again as B0101, and that first `return`.  One conflict
 (B0001 / B0002 / L0104) is reported per place and source position.  An indirect
 call's `callee` is a read.  A two-phase receiver loan
 (decisions D-048) conflicts only with moves until the call that consumes its
@@ -203,7 +203,7 @@ The instruction that creates a loan and the instruction that last uses it do
 not conflict with themselves.  A `Ref(mut)` that conflicts with the loan it
 created itself in an earlier loop iteration is reported as "borrowed again"
 with the live named local holding that loan and the assignment that stored
-it there (found by replaying the may-hold transfer from the fixpoint, D-083).
+it there (found by replaying the may-hold transfer from the fixpoint).
 A block's entry state keeps only the holders live at its entry (and SINK;
 the borrow checker's `liveness` runs before the may-hold fixpoint): a dead local's loans
 are never read again before it is redefined, so the states stay as small
@@ -211,11 +211,11 @@ as the live references (phase 3b: every runtime index borrows its array,
 D-119).
 Places are named by `linearity.place_name`; `*tmp` of a temporary with a
 `Local.referent` renders as the referent, and a field or element through
-references is written with auto-deref (`r.x`, not `(*r).x`, D-097;
-`rr.a[1]` through two, D-099).  A closure's receiver parameter is named
+references is written with auto-deref (`r.x`, not `(*r).x`;
+`rr.a[1]` through two).  A closure's receiver parameter is named
 by its captures in B0102 (`param_text`).
 
-**ranges.py** (spec 5.2, 8.1 step 6; decisions D-113, D-114, D-118, phase 3a):
+**ranges.py** (spec 5.2, 8.1 step 6):
 an intraprocedural interval analysis per function and the no-panic
 arithmetic obligations.  State per program point: an interval per tracked
 place (`State.vals`: local -> projection key -> `(lo, hi)`; integers,
@@ -230,7 +230,7 @@ its class; tuple and struct fields built from places are members too; a
 class whose root is reassigned or dies takes a new root).  A `Branch`
 assumes its edge's facts (a contradiction makes the edge dead; an empty
 meet on a variant payload is no contradiction, it means "the enum holds
-another variant", D-118), and a comparison narrows every member of its
+another variant"), and a comparison narrows every member of its
 operands' classes.  Assignment kills a place's facts and its parts'; a `&mut`
 borrow (`Ref` mut, a mutable `IndexRef`) kills the borrowed place, a call
 kills the places of the two-phase `&mut` temporaries it receives; raw
@@ -244,7 +244,7 @@ back-edge changes, then widening to the type bounds); a loop is narrowed
 as soon as none of its blocks is queued, before its exits flow on; a final
 pass transfers every block once and reports.  States are pruned to the
 successor's live locals on every edge (`liveness`, `dying`); the per-local
-maps are copy-on-write (`State.owned`).  Cost (D-118): states with the
+maps are copy-on-write (`State.owned`).  Cost: states with the
 same `State.anchor` descend from one state and record what changed since
 in `vdirty` / `pdirty` / `sdirty`, so their join (`join_near`), widening,
 narrowing and comparison visit only that; `FunctionRanges.mentions` /
@@ -260,9 +260,9 @@ amount is outside `[0, bits)`, each at `OpSite.span` with a note giving the
 intervals and a help (`OpSite.help` for a compound assignment), once per
 (code, span) (a `defer` body is lowered at each exit).  A proven integer
 `add` / `sub` / `mul` / negation or in-range shift gets `Assign.proven`
-(codegen: `nsw` / `nuw`, no mask; D-117), also for operations without a
+(codegen: `nsw` / `nuw`, no mask), also for operations without a
 site.  Blocks no feasible edge reaches are not checked.
-Phase 3b (D-119..D-121): a `Range(T, lo, hi)` place has the bounds `[lo,
+A `Range(T, lo, hi)` place has the bounds `[lo,
 hi - 1]` (`type_bounds`).  **Relational facts**: the key `p.key +
 (REL_MARK, t.local) + t.key` under `p`'s local holds the interval of `t -
 p` (`rel_key`, `rel_target`; `bounds` of such a key is the difference of
@@ -284,10 +284,10 @@ the intervals, a difference between copies of both sides (`class_of`,
 `rel_between`), then one difference through a third place bounded by its
 interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 `MakeSlice` (also without a site) gets `Assign.proven` (codegen:
-`inbounds`, D-123).
+`inbounds`).
 
-**callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8; decisions D-127,
-D-130, phase 3d; run-time roots and reachability, phase 4i, D-207):
+**callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8,
+D-130; run-time roots and reachability):
 `run_time_roots(prog)` lists the functions run time starts from, in
 program order: `main` and every `@export` function (`Function.is_export`),
 and -- only in a program without `main` (`charmc check` of a library, the
@@ -296,14 +296,14 @@ function or method the program declares: lowering sets it for no generic
 instance, member of a constructed type or closure, which are reached
 through their callers) and every function a `pub` constant's value holds
 (`Program.pub_const_fns`, lowered from `HProgram.pub_const_fns`, which
-sema collects from the frozen values, `sema.const_fns`; D-209); phase
+sema collects from the frozen values, `sema.const_fns`); phase
 5a's test entries -- every checked test (`Function.test_name`) and the
-runner `Program.test_main` -- are roots too (D-211, D-212, D-215), and
+runner `Program.test_main` -- are roots too, and
 phase 6's thread entries will join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
 `VTable.reachable` to the closure of the roots: a reachable function
 reaches every `Call.func`, every function a `Const` in it holds (an
 address taken counts as reachable without a visible call; frozen static
-data holds no function values, D-140), and the tables of its `MakeView`s
+data holds no function values), and the tables of its `MakeView`s
 with their `embeds` (`reach_table`: their methods and the functions their
 constants hold).  `build(prog)` marks reachability, then makes a
 `CallGraph` of the reachable functions only: `functions` in program
@@ -345,7 +345,7 @@ showing at most `MAX_PATH_STEPS` steps (`shown_steps`: the first ones, a
 count of those left out, the last `PATH_TAIL_STEPS`); P0201 caps its cycle
 the same way.
 
-### FFI in the checkers (phase 6a, D-331..D-336)
+### FFI in the checkers
 
 * borrow: a place through a union member conflicts with the whole union (`union_alias`); `packed_field_on` finds
   a packed field on a projection chain and `check_packed_ref` reports T0603 where a `Ref` / raw address of it is
@@ -356,7 +356,7 @@ the same way.
   `C_ENTRY_FRAME`) to every extern call outside the C entries, and the driver's stack stage checks each reachable
   `c_abi` function against `FOREIGN_STACK` (P0202).
 
-### Vectors in the checkers (phase 5.3, D-319, D-326)
+### Vectors in the checkers
 
 linearity, borrow and callgraph treat `cir.VectorOp` as `cir.Intrinsic`
 (operands are reads).  ranges.py gives vector values no interval and checks
@@ -364,7 +364,7 @@ two obligations in `check_vector_op`: P0001 for a lane index (`BoundsSite`)
 and P0104 for a scalar shift amount (`OpSite`).  linearity's terminator check
 accepts an `Unreachable` with `hint` (the `unsafe` `hint.unreachable`).
 
-### Phase 5f in the borrow checker (D-264)
+### Phase 5f in the borrow checker
 
 `BorrowChecker.call_stores` stores a loan of a place that owns raw memory
 into a reference-holding target only when an argument carrying the loan
@@ -388,7 +388,7 @@ stored behind the view only if one of `ref_params` can point into its place
 `work(&mut f, w)` with `w: dyn io.Writer` leaves `f: File` unborrowed even
 when some Writer implementer holds a `&mut File`.
 
-### Phase 5b in the checkers (D-220, D-222, D-229)
+### Phase 5b in the checkers
 
 * `cir.projected_type` of `ProjDeref` on a slice is its element type, so a
   loan `Ref(*s)` on a slice place conflicts with any later use of `s`
@@ -398,30 +398,30 @@ when some Writer implementer holds a `&mut File`.
   `mem.leak` consumes its operand); the borrow checker checks them as
   reads / moves and gives the result no loans; the range analysis treats it
   as an opaque value.
-* Borrow `call_stores` uses `writable_pointees` (D-229): memory behind only
+* Borrow `call_stores` uses `writable_pointees`: memory behind only
   shared references / views is no store target.
-* Sealed views (D-232): `types.ViewLayout.accepts_refs` (set by
+* Sealed views: `types.ViewLayout.accepts_refs` (set by
   `sema.view_layout`) is False when no view-callable method takes a
   reference-holding parameter or returns a reference / a pointer to
   reference-holding memory (`types.exposes_ref_memory`).  For such a `dyn`
   (`dyn &RawAllocator`) `borrow.sealed_view` holds: `writable_pointees`,
   `ref_pointees(store=True)` / `can_point_into(store=True)` (store targets)
   and `_reaches` (raw / `&mut` reach) do not look behind it.
-* Std owners (D-233): `types.StructType.owner` is set by sema for a
+* Std owners: `types.StructType.owner` is set by sema for a
   `linear struct` in a std module declaring `OWNS_POINTEE` (`Box(T)`);
   `borrow.owned_field` makes each raw pointer field count as its pointee
   stored inline in `ref_pointees`, `writable_pointees`, `has_component`
   and `_reaches`.
-* The single-parameter view rule (D-231) ignored linear by-value
+* The single-parameter view rule ignored linear by-value
   parameters (`collect_returned`); the rule is gone (decisions
   view-many-params).
 * Ranges (review fix): `FunctionRanges.reborrowed` maps a temporary
   assigned `&mut *s` of a slice to `s`, and `length_of` reads `s.len` for
   it, so `s[a..s.len]` of a `[]mut` is proven like a `[]T`'s.
-* `types.MAX_OBJECT_SIZE` is 2^61 - 1 (D-234): LLVM counts type sizes in
+* `types.MAX_OBJECT_SIZE` is 2^61 - 1: LLVM counts type sizes in
   bits in 64 bits.
 
-### Phase 5i: worklists, one copy per visit, kind caches (D-283, D-284)
+### worklists, one copy per visit, kind caches
 
 The dataflow fixpoints run over a worklist, `linearity.RoundQueue`: a heap
 of (round, position) pairs over the blocks' positions in the visiting
@@ -445,12 +445,12 @@ block on the profile sample: linearity 2.18 -> 1.15, borrow may-hold
 2.08 -> 1.05, borrow liveness 2.37 -> 1.15, range liveness 2.15 -> 1.10.
 Loops still cost a second visit of what their back edges change (eight
 nested loops: about one more visit per enclosing loop whose state
-changes, D-283).
+changes).
 
 `linearity._FnChecker.transfer_block` transfers the state it is given in
 place: every caller passes a fresh one from `block_in` (`join` copies
 for one edge, builds a new state for several, `init.copy()` for none), so
-one `FnState.copy` is made per visit.  The copy is copy-on-write (D-288):
+one `FnState.copy` is made per visit.  The copy is copy-on-write:
 it shares the per-local rows (`status[ti]`, `moved_at[ti]`), `owned[ti]`
 says whether a row is the state's own, and `own(ti)` copies a shared row
 before the first write -- the only writers are `set_conflict`, `reset`,
@@ -459,7 +459,7 @@ before the first write -- the only writers are `set_conflict`, `reset`,
 and none is in conflict.  `Tracked`'s path queries are memoized per path
 (their lists are shared and read only).
 
-Borrow (D-288): liveness uses each block's composed `(gen, kill)`
+Borrow: liveness uses each block's composed `(gen, kill)`
 (`block_gen_kill`) and the instructions' memoized uses / defs
 (`block_ud`, also read by the check pass).  The type queries (`pointees`,
 `compatible`, `reaches_raw`, `may_own`, `holds_raw_ref_memory`,
@@ -468,7 +468,7 @@ Borrow (D-288): liveness uses each block's composed `(gen, kill)`
 of a `check_program`: they depend on types only, and types are final after
 sema.
 
-Ranges (D-288): `FunctionRanges.run` has no separate check pass any more.
+Ranges: `FunctionRanges.run` has no separate check pass any more.
 Every transfer of the worklist runs with `checking` on and records, in the
 block's `pending` list, the `Assign.proven` values (`set_proven`) and the
 `report` / `report_at` calls it would make, replacing what the block's

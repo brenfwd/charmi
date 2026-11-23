@@ -1,4 +1,4 @@
-## Standard library (phase 5b, D-222)
+## Standard library
 
 * **Layout.** `std/` is a source root (`project.make_search_path` appends
   `SourceRoot(stdlib, ["std"], "std")`; default `<repo>/std` from
@@ -7,7 +7,7 @@
   `dispose`, `RawAllocator`, `Allocator`, `Box(T)`), `std.heap` (`page()`,
   `Arena`, `FixedBuffer`, `Gpa`, the process allocator) and `std.sys` (Linux
   `mmap` / `munmap` / `getpagesize`, all `pub(package)`).  Phase 5f
-  (D-255..D-260) adds `std.env` (`Env`, `Caps`, the start-up's `from_os`
+  adds `std.env` (`Env`, `Caps`, the start-up's `from_os`
   / `start_ok` / `start_err`), `std.io`'s concrete streams (`StdioToken`,
   `Stdin` / `Stdout` / `Stderr`, `BufWriter`, `BufReader`, `copy`,
   `read_to_end`, `ErrorKind`), `std.fs` (`Fs`, `File`, `Dir`, `DirEntry`,
@@ -20,18 +20,18 @@
   not import std.io).
 * **Owners and `?`.** Phase 5f split code that holds handles or
   containers into an owner, which created and released them, and a
-  worker, which borrowed them and used `?` (D-071).  Phase 5.1's
-  `errdefer` (D-290) removed those splits from std and the examples: an
+  worker, which borrowed them and used `?`.  Phase 5.1's
+  `errdefer` removed those splits from std and the examples: an
   owner declares `errdefer v.release()` after making `v` and uses `?`;
   `main` is `errdefer env.finish()`, `run(&env)?`, `env.finish()`.  The
   user-facing guide is docs/std/index.md.
 
-### std on Linux and macOS (phase 5f, D-256; phase 6h, D-383..D-388)
+### std on Linux and macOS
 
 std's OS layer is three modules: std/sys.charmi (`std.sys`, the facade every
 other std module imports), std/sys/linux.charmi (`std.sys.linux`) and
 std/sys/macos.charmi (`std.sys.macos`).  Both per-OS modules always exist and
-type-check on every host (D-208); the facade declares what the two share and
+type-check on every host; the facade declares what the two share and
 selects the rest with `match target.os { .Macos => macos.X, .Linux =>
 linux.X, .Windows => linux.X }`, which folds, so only the taken arm is
 lowered and an extern of the other OS is never a symbol of the object.
@@ -44,9 +44,9 @@ D-256's list, resolved:
 | --- | --- | --- |
 | errno | `__errno_location()` | `__error()` |
 | `O_*`, errno above 34, `CLOCK_MONOTONIC`, `_SC_*`, socket constants, `EAI_*` | generic / asm-generic values | BSD values (probed against the SDK headers) |
-| metadata | POSIX `stat` / `fstat`, offsets from the headers (`sys.c_layout`, D-458; glibc x86-64 mode 24, mtime 88 / 96; LLVM-libc 16, 72 / 80) | `stat` / `fstat`, offsets from the headers (mode 4, mtime 48 / 56, size 96) |
+| metadata | POSIX `stat` / `fstat`, offsets from the headers (`sys.c_layout`; glibc x86-64 mode 24, mtime 88 / 96; LLVM-libc 16, 72 / 80) | `stat` / `fstat`, offsets from the headers (mode 4, mtime 48 / 56, size 96) |
 | `struct dirent` | `d_type` 18, `d_name` 19 | `d_namlen` 18, `d_type` 20, `d_name` 21 |
-| close-on-exec pipe | `pipe2(O_CLOEXEC)` | `pipe` + `fcntl(FD_CLOEXEC)` under std.sys's descriptor lock, which spawns hold too; no `POSIX_SPAWN_CLOEXEC_DEFAULT` or `addinherit_np` (D-458) |
+| close-on-exec pipe | `pipe2(O_CLOEXEC)` | `pipe` + `fcntl(FD_CLOEXEC)` under std.sys's descriptor lock, which spawns hold too; no `POSIX_SPAWN_CLOEXEC_DEFAULT` or `addinherit_np` |
 | accepted socket | `accept4(SOCK_CLOEXEC)` (never inherits `O_NONBLOCK`) | `poll` outside the descriptor lock, then `accept` + `fcntl` close-on-exec and `O_NONBLOCK` cleared under it (BSD copies it from the listener) |
 | sleep | `clock_nanosleep` (relative; absolute for `sleep_until`) | `nanosleep`; `sleep_until` recomputes what is left from the clock |
 | `File.sync` | `fsync` | `fcntl(F_FULLFSYNC)`, else `fsync` |
@@ -55,7 +55,7 @@ D-256's list, resolved:
 | SIGPIPE | `MSG_NOSIGNAL` on every send | `SO_NOSIGPIPE` on every socket, send flags 0 |
 | sockets | `SOCK_CLOEXEC` / `SOCK_NONBLOCK`, `accept4` | `socket` / `accept` + `fcntl`; `sin_len` before a one-byte family; `addrinfo`'s `ai_canonname` before `ai_addr` |
 | anonymous pages | `MAP_ANONYMOUS` = 32 | `MAP_ANON` = 0x1000 |
-| futex pair | std.sys's parking lot (`pthread_mutex_*`, `pthread_cond_*`, D-458) | `__ulock_wait2` / `__ulock_wake` |
+| futex pair | std.sys's parking lot (`pthread_mutex_*`, `pthread_cond_*`) | `__ulock_wait2` / `__ulock_wake` |
 | event loop | epoll + eventfd | kqueue + `EVFILT_USER` (`KEvent`, 32 bytes) |
 | OS random bytes | `getrandom` | `getentropy` (256 bytes per call) |
 | page size | 4 KiB (x86-64), up to 64 KiB (aarch64) | 16 KiB |
@@ -68,7 +68,7 @@ signature in both modules: `errno`, `set_errno`, `futex_wait`, `futex_wake`,
 `sockaddr_family`, `stat_raw`, `full_sync`, `sleep_rel`, `sleep_until`,
 `random_bytes`, `spawn_flags`.
 
-**Verification (D-386).**  Every check runs on the x86-64 Linux host:
+**Verification.**  Every check runs on the x86-64 Linux host:
 tests/unit/test_cross.py (IR facts, object symbols, executable headers,
 `_Static_assert` probes of every std.sys constant and hand-built layout
 against each triple's C headers via `zig cc -c`, `@repr(c)` layouts against
@@ -93,15 +93,15 @@ examples and std's tests for whoever has one.
   `test` blocks (tests/unit/test_std_tests.py), run by `charmc test std`.
 * **Allocators** call their backing inside `unsafe { }` (a view call is a
   callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
-  Stack bound of a chain (D-280): the call cycle counts once
+  Stack bound of a chain: the call cycle counts once
   (`unchecked_depths`), so 14 activations of a layer's deepest chain
   (`Allocator.bytes` + `Arena.alloc_bytes`, or + `Gpa.alloc_bytes` +
   `gpa_alloc`: 288 B at -O0, 56 B at -O2) are unchecked and stay under
   4 KiB (tests/unit/test_phase5h.py).
-  `Allocator.of` is `unsafe` (D-230); std's own depth-0 allocators use the
+  `Allocator.of` is `unsafe`; std's own depth-0 allocators use the
   `pub(package)` `Allocator.trusted`.
 
-* **Containers** (phase 5d, D-241..D-243): `std.collections` (List,
+* **Containers**: `std.collections` (List,
   Deque, Slab, PriorityQueue, Map, Set).  Each `X(T)` constructor returns a
   `linear struct` with private fields, the read-only `pub alloc:
   Allocator` stored at `init(alloc)` / `with_capacity(alloc, n)` (no other
@@ -121,11 +121,11 @@ examples and std's tests for whoever has one.
   `less_than`); Map / Set hash with `hash_key` / `keys_equal` (`Hashable`
   or the built-in key kinds).  Copy-only methods are guarded on
   `T.copyable`.
-* **Hashing** (phase 5d, D-242): `std.hash.fxhash` (`std/hash/fxhash.charmi`):
+* **Hashing**: `std.hash.fxhash` (`std/hash/fxhash.charmi`):
   `FxHasher` (`init`, `update`, `update_u64`, `finish`) and `fxhash`, the
   first file of 5g's `std.hash`.
 
-### std.math and std.hash (phase 5g, D-267..D-277)
+### std.math and std.hash
 
 * `std/math.charmi` (integer helpers, `Unsigned` / `Signed`, `min` / `max` /
   `clamp`, rotations, counts, byte swaps, byte order, the float constants),
@@ -134,7 +134,7 @@ examples and std's tests for whoever has one.
   the package-private `std/math/libm.charmi` (`@link("m")` and the `extern
   "c"` block).  `std/hash.charmi` re-exports `std/hash/{hasher, fxhash, siphash,
   crc32, sha1, sha256, md5}.charmi` with type aliases (`Hasher` lives in
-  `std/hash/hasher.charmi` since 5.1c, D-294) and defines `to_hex`.  All of std.hash is pure safe Charmi (grep-tested); only the
+  `std/hash/hasher.charmi` since 5.1c) and defines `to_hex`.  All of std.hash is pure safe Charmi (grep-tested); only the
   libm wrappers contain `unsafe`, each with a `// SAFETY:` comment.
 * Compile-time costs: the first use of `std.math` / `std.hash` adds under 3 s
   to `check`; the CRC table is built once (a constant global); a `const`
@@ -145,13 +145,13 @@ examples and std's tests for whoever has one.
   `math_intrinsic` (5g); at comptime the interpreter evaluates the math names
   (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C0003 for the others.
 
-### std.net and std.event (phase 6c, D-343..D-348)
+### std.net and std.event
 
 * `std/netcap.charmi` (module `std.netcap`): the `Net` capability token
   alone, with its `pub(package)` `make_net` / `retire_net` (std.env's,
   like `fs.Fs`).  std.env imports this module, not std.net, so a program
   that takes `Env` but never imports std.net or std.event does not
-  type-check them (D-349); diagnostics and hovers name the type
+  type-check them; diagnostics and hovers name the type
   `std.netcap.Net`.
 * `std/net.charmi` (module `std.net`): the alias `Net = netcap.Net`, the address types and their
   parser (`Cursor`) and printer (`Text`, a 64-byte buffer), then the "OS
@@ -178,7 +178,7 @@ examples and std's tests for whoever has one.
   for macOS (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
   `net_tok` field to `Env` and `net` to `Caps`.
 
-### std.thread, std.sync and `Send` / `Sync` (phase 6d, D-350..D-360)
+### std.thread, std.sync and `Send` / `Sync`
 
 * **Send / Sync** (`types.is_send` / `is_sync`, `send_sync_problem` for the
   reason): a walk over the parts with a visited set keyed by (uid, query)
@@ -196,24 +196,24 @@ examples and std's tests for whoever has one.
   untainted "yes" is final (the conditions are monotone); then, with no
   type being defined (or before sema returns the HIR), the rest all said
   "yes" assuming one another and become "yes" -- the greatest fixpoint
-  (D-359), so the CIR checkers never see "pending".  `send_problem`
+ , so the CIR checkers never see "pending".  `send_problem`
   answers "no" for a query outside a condition that still rests on a
   pending one (`taint_out[1]`).  `strict` (the borrow
   checker, through parameters) does not trust an override on a type that
   holds a reference.  Reflection: `T.send`, `T.sync`, `T.result`
   (`reflect.result_type`; a type in type position, like `T.child`).
 * **Spawn checks**: `check_template_call` binds a left-out `comptime F:
-  type` to a closure literal's type (`closure_type_args`, D-351); for a std
+  type` to a closure literal's type (`closure_type_args`); for a std
   function marked `@thread_spawn[(scoped)]` (`spawn_attr`),
   `check_spawn_closure` reports C0005 at the closure (no parameters, `Send`
-  captures, a `Send` result holding no reference and not `never`, D-360)
+  captures, a `Send` result holding no reference and not `never`)
   and appends
   `(stack_size, closure span)` to the closure's call
   `HFunction.thread_entries` -> `cir.Function.thread_entries`.
   `HFunction.thread_spawn` / `cir.Function.thread_spawn` mark the spawn
   functions themselves; for "thread" the borrow checker's
   `check_spawn_loans` refuses a closure argument holding any loan (C0005
-  at the call naming the borrowed place, D-360: a container from
+  at the call naming the borrowed place: a container from
   `heap.page()` holds none); for "scoped" its
   `check_thread_loans` checks the owner of every loan the closure argument
   holds (`Sync` for a shared loan, `Send` for a mutable one; an EXTERNAL
@@ -223,7 +223,7 @@ examples and std's tests for whoever has one.
   value holds one, a call or assignment storing a loan into its owner
   (`check_thread_inflow`, replayed on a copy of the state with the owners
   emptied) must store only loans a scoped closure could hold, else C0005 at
-  the first such instruction per loan (`report_inflows`, D-410).
+  the first such instruction per loan (`report_inflows`).
 * **The trampoline and P0202**: std.thread's one `@thread_start extern "c"
   fn thread_main` is a C entry (D-336: it sets the thread's `@recursive`
   limit via `charmi:foreign_limit`) that calls `Start.run(packet)` through
@@ -233,7 +233,7 @@ examples and std's tests for whoever has one.
   the closure's deepest path + `THREAD_ENTRY_FRAME` + `LEAF_RESERVE` +
   `thread_body_frames` (the trampoline's frame and that of the
   `Packet(F).run` calling the closure, which holds the closure and its
-  result, D-360) must fit `stack_size`; closures with entries are
+  result) must fit `stack_size`; closures with entries are
   run-time roots.
 * **Atomics**: `atomic.*` run-time intrinsics (`RUNTIME_INTRINSICS`, comptime
   `order` / `fail` operands checked by `comptime_u8` into `HIntLit`s, so the
@@ -249,21 +249,21 @@ examples and std's tests for whoever has one.
   `syscall(SYS_futex, FUTEX_*_PRIVATE)` -- the only futex users
   (tests/unit/test_phase6d.py), and the three-state lock
   word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
-  `Channel` and the Gpa's per-heap locks (phase 7h; before, one process
+  `Channel` and the Gpa's per-heap locks (before, one process
   Gpa lock at byte 1016 of `heap.process_state`).
-  Phase 6h replaces the two bodies for macOS (D-356).
+  Phase 6h replaces the two bodies for macOS.
 * **Handles**: a `JoinHandle(R)` / `ScopedHandle(R)` is `{ tid, start: *mut
-  Start, result: usize }` (the slot's address, D-360); `Start` (in the packet) holds the `run`
+  Start, result: usize }` (the slot's address); `Start` (in the packet) holds the `run`
   pointer, the packet address, the `Allocator`, size and alignment.
   Because the handle reaches raw memory holding a reference, the borrow
-  checker gives a spawn's result every loan of its arguments (D-099); the
+  checker gives a spawn's result every loan of its arguments; the
   spawn functions launder the packet address through a `usize` so their
   own returns hold no loan (B0102).  `collections.drain_take_raw` lets a
   drain hand out such elements without keeping the container borrowed.
 
-### std.fiber: the switch, the stacks and the loop (phase 6i, D-391..D-400)
+### std.fiber: the switch, the stacks and the loop
 
-* **The switch** (the only compiler piece, D-391): run-time intrinsics
+* **The switch** (the only compiler piece): run-time intrinsics
   `fiber.switch(from, to)` (unsafe) and `fiber.tls_slot()` in
   `sema.RUNTIME_INTRINSICS` -> `cir.Intrinsic` -> `FunctionGen.fiber_switch`
   / `ModuleGen.fiber_slot`.  A switch site loads `charmi:stack_limit` and
@@ -279,7 +279,7 @@ examples and std's tests for whoever has one.
   `charmi:fiber_entry(ctx)`, which clears `fresh`, sets the limit, zeroes
   the counts and calls `ctx.run(ctx.arg)`, a `never` function).
   `charmi:fiber_slot` is one internal thread-local word.
-* **Stacks and P0202** (D-393): a fiber's mapping is a guard page
+* **Stacks and P0202**: a fiber's mapping is a guard page
   (`sys.protect_none`), `stack_size - FIBER_RESERVE` of stack (the region
   P0202 checks; its bottom is the `@recursive` limit), and the 16 KiB
   reserve holding the fiber's record.  `@thread_spawn(fiber, stack_size,
@@ -297,7 +297,7 @@ examples and std's tests for whoever has one.
   and the P0202 path notes them (`switch_note`).  std's I/O externs carry
   `@stack_hint(2048)` and the driver links Linux programs with `-z now`,
   so no lazy binding runs on a fiber's stack.
-* **Borrows** (D-394): `Scheduler.state` and `JoinHandle.header` are raw
+* **Borrows**: `Scheduler.state` and `JoinHandle.header` are raw
   pointers to `Anchor { pin: &Pin }`: reference-holding memory, so the
   results of `init` and `spawn` carry every loan of their arguments, but of
   a type no caller reference fits, so no call stores a loan there.
@@ -309,8 +309,8 @@ examples and std's tests for whoever has one.
   `StorageDead`, which would fold those loans into the receiver's
   pseudo-loan); `check_fiber_store` reports B0101 when such a loan reaches
   SINK.  `Anchor` (and std.thread's `Start`) declare `SEALED_FIELDS`, so
-  `reaches_open_raw` skips them in D-240's target rule (D-400).
-* **Handles stored whole** (D-400): `call_stores` collects the arguments
+  `reaches_open_raw` skips them in D-240's target rule.
+* **Handles stored whole**: `call_stores` collects the arguments
   whose loans their types cannot place (`opaque_args`: a value reaching a
   raw pointer to reference-holding memory, not itself a reference) and
   stores all of an argument's loans into a holder whose memory can contain
@@ -321,7 +321,7 @@ examples and std's tests for whoever has one.
   (`writable_pointees`, `interior_mut`), and a shared loan of one is a
   store target when the argument reaches it, or memory inside it
   (`reaches_inside`: a guard's value), that way; such a target receives
-  the other arguments' loans, not those of the argument's own path (D-410).
+  the other arguments' loans, not those of the argument's own path.
 * **The loop** (std/fiber.charmi `drive`, on the stack of `run`'s caller):
   run the fibers queued at the start of the round (`resume`: switch from
   the loop's `main` context to the fiber's; after the switch back release
@@ -336,9 +336,9 @@ examples and std's tests for whoever has one.
   slot per live fiber, reserved at spawn (`reserve`).  An off-fiber `join`
   drives until its packet's header says done; `close` drives until no
   fiber is live.  At compile time a fiber intrinsic is C0003 at the call
-  into std.fiber (`comptime.fail_fiber`, D-398).
+  into std.fiber (`comptime.fail_fiber`).
 
-### std.compress (phase 6e, D-361..D-367)
+### std.compress
 
 Pure, safe Charmi (no `extern`, no `unsafe`; a grep test): std/compress.charmi
 (module `std.compress`, `pub import`s and aliases) over
@@ -387,7 +387,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   length limit; `cl_runs` for the code-length RLE) and sends the smallest.
   Room for all the output a call can cause is reserved in `out` first
   (`reserve_for`), so the bit writer never fails.
-* **Made in place (slice 6.1a, D-408).**  Both states are boxed with
+* **Made in place (slice 6.1a).**  Both states are boxed with
   `mem.Box(T).new_zeroed(alloc)` (`pub(package)`; C0005 unless `T` is plain
   data -- booleans, integers, floats, arrays and structs of them -- so zero
   bytes are a valid `T`, and std.compress stays free of `unsafe`), then the few non-zero fields
@@ -404,15 +404,15 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `feed_until` and serves `read` from a pending `List(u8)`; after `Done`
   it checks what follows by the decoder's `format()` (zlib: nothing; gzip:
   more members or zero padding; raw: stop), and a decoding error clears
-  `pending` and is kept in `failed` for every later `read` (D-367);
+  `pending` and is kept in `failed` for every later `read`;
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
-  `Deflater` by value (B0102's single-parameter rule, D-366; lifted by decisions view-many-params).
+  `Deflater` by value (B0102's single-parameter rule; lifted by decisions view-many-params).
 
-### std.json (phase 6g, D-376..D-381)
+### std.json
 
-* **Files.** std/json.charmi (the model and the parser, D-376, D-377), std/json/write.charmi (the writer,
-  `stringify`, `ListWriter`, D-378), std/json/derive.charmi (reflection-derived encode and decode, D-379).
+* **Files.** std/json.charmi (the model and the parser), std/json/write.charmi (the writer,
+  `stringify`, `ListWriter`), std/json/derive.charmi (reflection-derived encode and decode).
   The facade `std.json` `pub import`s `write` and `derive` and declares `encode` (a thin generic) and `decode` (a
   macro).  No `extern`, and `unsafe` only in derive's comptime string building (`cat`, three lines) and one `leak`
   in `drop` that is unreachable in a program that compiles.
@@ -423,7 +423,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   Number 2]`.  Strings are appended to `bytes` unescaped (one `extend_from_slice` per run of ordinary bytes, escapes
   one `put` each); numbers' source text too.  `JsonRef.at(i)` walks `next` links, `get(key)` walks the members.
 * **Parser state machine.** `Parser { pos, tok, opts, nodes, bytes, stack: List(Frame { node, obj }) }` (no slice of the
-  input: it is a parameter `t` of every method, so `Parser` is not a view, D-376).  `run` is one loop over two
+  input: it is a parameter `t` of every method, so `Parser` is not a view).  `run` is one loop over two
   states: *value* (skip whitespace; `{` / `[` call `open` -- depth check, node, frame, `pos+1` -- then either close at
   once for `{}` / `[]` or read the first key / element; `"` `string`; `t f n` `literal`; `-` or a digit `number`;
   else `UnexpectedByte`) and *after a value* (empty stack: only whitespace may remain, else `TrailingData`; a `,`
@@ -443,13 +443,13 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `gen_struct` / `gen_tuple` / `gen_enum` (`gen_fields`), which expand per instance inside the generic function: the
   macro runs with `T` bound, builds `Tokens` with `quote` / `concat` / `meta.ident("T")` (the generic function's own
   names, so hygiene lets the expansion see them) / `meta.gensym("g")` (one local per field) and the literal.
-  `decode` is a macro too so that the one `Dec` parameter is made at the call site (B0102, D-379).
-* **Borrow-checker interactions found on the way** (decisions D-376, D-378, D-379): a function returning an owner built
+  `decode` is a macro too so that the one `Dec` parameter is made at the call site (B0102).
+* **Borrow-checker interactions found on the way**: a function returning an owner built
   from a call with two loan-carrying arguments is B0102, a type holding a `&mut List(u8)` that satisfies `io.Writer`
   makes the program-wide `dyn io.Writer` analysis too coarse for std.compress, and a writer that outlives an
   `errdefer`/`?` on the list it borrows is L0104 (so the tests write through an owning `ListWriter`).
 
-### std.crypto (phase 6f, D-368..D-374)
+### std.crypto
 
 std/crypto.charmi (module `std.crypto`: `pub import`s of `aes`, `ct`,
 `random`, `rsa` and aliases of their main types) over
@@ -475,7 +475,7 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
 * **Handles.** Each cipher / key is a `linear struct` whose private field
   is the OpenSSL object's address as a `usize` (`ctx_at` / `key_at` turn
   it into a pointer at each `unsafe` call): a raw-pointer field would make
-  every constructor's result keep its arguments' loans (D-240, D-371).
+  every constructor's result keep its arguments' loans.
   Constructors `errdefer x.deinit()` once the value exists; `deinit`
   destructures and frees (`EVP_CIPHER_CTX_free` / `EVP_PKEY_free`).
 * **AES.** `aes.stream` feeds `EVP_CipherUpdate` in calls of at most
@@ -603,37 +603,37 @@ from the `[llvm]` tree (`source = "llvm"`) by a hook script (`build = "cmake-run
 LLVM-libc's series is `third_party/patches/llvm-libc/` (its README: what each patch adds, upstream status).
 
 
-### std.llvm: the LLVM-C API for the self-hosted compiler (phase 8a, D-470..D-480)
+### std.llvm: the LLVM-C API for the self-hosted compiler
 
 * **Modules.**  `std.llvm` (std/llvm.charmi: `init`, `set_fatal_hook`; `pub import`s the three below) and the
   package std/llvm/: `std.llvm.c` (raw bindings, generated, `pub(package)`), `std.llvm.heavy` (hand-declared
-  calls with `@stack_hint(2097152)`, D-476), `std.llvm.ir` (`Context`, `MemoryBuffer`, `Module`, `Builder`, the
+  calls with `@stack_hint(2097152)`), `std.llvm.ir` (`Context`, `MemoryBuffer`, `Module`, `Builder`, the
   free views `Type` / `Function` / `Value` / `Block`, `parse_ir`, `LlvmError`), `std.llvm.target`
   (`TargetMachine`, `OptLevel`, `emit` -> `Emitted`, `host_cpu`, `default_triple`) and `std.llvm.passes`
   (`PassBuilderOptions`, `pipeline`, `run`, `run_passes`).
 * **Ownership and disposers.**  Every owner is linear, `DISPOSABLE`, released by `deinit`; `Module` and `Builder`
-  are linear views of `&Context`.  Handles are stored as `usize` addresses (D-371, D-474).  LLVM strings are copied
+  are linear views of `&Context`.  Handles are stored as `usize` addresses.  LLVM strings are copied
   into `str.String` and freed at once with their own disposer (`LLVMDisposeMessage`, `LLVMDisposeErrorMessage`,
   `LLVMDisposeMemoryBuffer`; the table at the top of ir.charmi).  Error text goes to the caller's `&mut String`,
   except `parse_ir`'s, which the context keeps (`take_message`).
 * **The handler.**  Each context's boxed `Sink` receives LLVM's diagnostics (`diag_handler`, a C entry) as raw
   records in a buffer of C's `realloc` (no `Allocator` is called from the C entry, so no program allocator counts
-  toward its 64 KiB, D-480); `target.emit` drains it with the context's allocator: remarks dropped, frame-size
-  warnings into `frames` (`ir.frame_report` = charmi0's FRAME_SIZE_RE), the rest as lines (D-475).
-* **No crash from safe code** (D-480).  `emit` and `run_passes` verify the module first (`VerifyFailed`), since
+  toward its 64 KiB); `target.emit` drains it with the context's allocator: remarks dropped, frame-size
+  warnings into `frames` (`ir.frame_report` = charmi0's FRAME_SIZE_RE), the rest as lines.
+* **No crash from safe code**.  `emit` and `run_passes` verify the module first (`VerifyFailed`), since
   LLVM's code generator and passes assume valid IR; `Module.set_data_layout` checks the string with LLVM's IR
   parser (`target datalayout = "..."` in a scratch module) before `LLVMSetDataLayout`, which aborts on a bad one;
   `MemoryBuffer` hands out no view of its bytes (`to_list` copies).  LLVM's fatal-error path ends the process
   with `abort()` (SIGABRT), after the hook.
 * **init.**  Once per process under std.heap's `llvm_init_words` lock: X86 + AArch64 initializers, the options
-  `-no-x86-call-frame-opt -vectorize-slp=false`, the default fatal handler (D-472, D-477).
-* **Linking.**  No `@link`: `tools/llvm_config.py --link static|dynamic` prints the `--link-arg=` words (D-473).
+  `-no-x86-call-frame-opt -vectorize-slp=false`, the default fatal handler.
+* **Linking.**  No `@link`: `tools/llvm_config.py --link static|dynamic` prints the `--link-arg=` words.
   `charmc test std` leaves std.llvm out (`testrun.without_std_llvm`); its tests are the package tests/llvm and
-  tests/unit/test_std_llvm.py, run by ci.sh's `llvm` stage (tools/ci_llvm.sh, D-479).
+  tests/unit/test_std_llvm.py, run by ci.sh's `llvm` stage (tools/ci_llvm.sh).
 * **Regeneration.**  `tools/gen_std_llvm.sh [OUT]` rewrites std/llvm/c.charmi from std/llvm/llvm_c.h and the pinned
   LLVM's headers; `RegenTests` fails when the file is stale.
 
-### std.simd, std.arch, std.target, std.hint (phase 5.3, D-324..D-328)
+### std.simd, std.arch, std.target, std.hint
 
 std/target.charmi (`arch`, `os`, `cpu`, `has_feature`, ...), std/arch.charmi
 (`cpu_has`; `pub import`s `arch.x86` and `arch.aarch64`, whose intrinsics
@@ -646,7 +646,7 @@ with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
 `shuffle`, `overflows`, `div_ok`, `try_lane`, `pshufb`, `tbl1`,
 `crc_step`), which reuses mathfold.py's scalar rules.
 
-### std.str (phase 5e, D-247)
+### std.str
 
 * `std/str.charmi` (`std.str`: `Str`, `String`, `StrBuf(N)`, `CharError`,
   the iterators, `fmt`, `Format` and the forwarders), `std/str/utf8.charmi`
@@ -657,7 +657,7 @@ with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
   path that sets them validates (`from_utf8`, `from_list`, `lit` at
   compile time) or appends whole encoded scalars / other `Str`s.
 * No P-obligations and no `extern`; `unsafe` only for fmt's comptime cell
-  writes (the float bit casts are the safe `x.bit_cast(U)`, D-268): every byte is read through `.get(i) ??`
+  writes (the float bit casts are the safe `x.bit_cast(U)`): every byte is read through `.get(i) ??`
   / `.slice(a, b) ??`, divisors are proven nonzero by an explicit range
   test, wrapping operators carry a comment proving their bound, and
   `String` grows through `List(u8)`'s API (tests/unit/test_std_str.py
@@ -666,13 +666,13 @@ with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
   is the probe loop comparing with `String.eql_str`), guarded by
   `K != str.String` (C0005); `Map.take_slot` moves an entry out of a found
   slot, so `Set.remove` / `remove_str` return a key that borrows nothing
-  of the lookup key (D-252).
-* Floats (D-251): `std/str/num.charmi`'s `Decimal` (an exact
+  of the lookup key.
+* Floats: `std/str/num.charmi`'s `Decimal` (an exact
   800-digit decimal; shifts by powers of two, half-even rounding,
   `round_shortest`) formats, and `std/str/parse.charmi`'s `parse_bits` /
   `float_bits` parse with it; the only run-time `unsafe` of std/str are the
   float bit casts there.  std.testing renders floats with `std.str.num`.
-* `fmt` (D-252, D-253, D-293): the macro (std/str.charmi; `comptime args:
+* `fmt`: the macro (std/str.charmi; `comptime args:
   ..Ast(.Expr)`, three statements, as it is instantiated per call) quotes
   `{ let args = TUP  comptime if not format.check(F, @type_of(args)) {
   @compile_error(format.why(..)) }  format.Formatted(F,
@@ -695,7 +695,7 @@ with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
   serves `write_to`, `len` and padding, and `StringSink` (a `&mut String`,
   no `Writer`) for `append_to` / `to_string`, whose user `format`
   arguments write to a `dyn io.Writer` over `FmtSink`, which reaches the
-  string only through the sealed `dyn Appender` (D-254); `Formatted.text()` (comptime-only)
+  string only through the sealed `dyn Appender`; `Formatted.text()` (comptime-only)
   runs them with `Counter` and `CtText` (a `@comptime_alloc` block), as
   no `dyn` view exists at compile time.  Every `comptime if` there that
   returns has an `else` (code after a taken branch is still checked for

@@ -11,18 +11,18 @@
   ```
   The expected stdout is the `//` lines following `// expect-output:` up to
   the first line that is not a `//` comment or is another directive (such as
-  the `// expect-exit:` above; decisions D-032), each with the leading `// `
+  the `// expect-exit:` above), each with the leading `// `
   (or `//` for empty lines) removed, joined with `\n`, plus a final newline.
   A file with no `expect-output` block expects empty stdout.
-  Phase 5f (D-263) adds `// run-args: a b c` (the program's arguments),
+  Phase 5f adds `// run-args: a b c` (the program's arguments),
   a `// run-stdin:` block (its standard input; /dev/null without one),
   repeatable `// run-env: KEY=VALUE` lines and an `// expect-stderr:`
   block (matched exactly when present).
-  Phase 6a (D-338) adds repeatable `// c-source: FILE.c` lines: the harness
+  Phase 6a adds repeatable `// c-source: FILE.c` lines: the harness
   compiles each file beside the test with `cc -c -fPIC` at the variant's `-O`
   level (and `-g`) into the build directory and links the object through
   `--link-arg` (`Expectations.c_sources`, `c_objects`).
-  Phase 6b (D-341) adds repeatable `// c-bindgen: HEADER [FLAGS...] -o
+  Phase 6b adds repeatable `// c-bindgen: HEADER [FLAGS...] -o
   MODULE.charmi` lines (run, reject and `tests/test` cases): the harness runs
   `charmc bindgen` first (`bindgen_modules`; HEADER relative to the test
   unless absolute), writes MODULE (a relative module path, `c/zlib.charmi`)
@@ -37,7 +37,7 @@
   Offending lines should also carry a trailing marker comment `// <- L0001` so
   humans can see them; the harness cross-checks that every marker line is in
   the expected set (and vice versa) and flags mismatches as test bugs.
-* Package tests (decisions D-088, D-108): a directory below `tests/run`
+* Package tests: a directory below `tests/run`
   or `tests/reject` containing `charmi.toml` is one test, a package; the
   harness runs the compiler in that directory without FILE (so it builds
   the package's entry module, `src/main.charmi` or `[package] main`),
@@ -46,7 +46,7 @@
   is a single-file test only if it has an `// expect-*` directive: a file
   without one is a helper module that tests import, e.g.
   `tests/run/shared/answer.charmi`, unless it declares `pub fn main(`,
-  which is a TEST BUG; D-089).  Directives go in the entry module's file;
+  which is a TEST BUG).  Directives go in the entry module's file;
   an error in another file of the test is expected with
   ```
   // expect-error: L0103 at line 5 in src/util.charmi
@@ -59,18 +59,18 @@
   src/util.charmi, src/geo.charmi, src/lib/shapes.charmi, src/clib.charmi),
   `tests/run/pkg_imports/` (every import form), `tests/run/pkg_entry_main/`
   (`main = "app.cli"`, two roots), `tests/run/pkg_search_path/` (`[source]
-  path`, N0205), `tests/run/pkg_overlap_roots/` (overlapping roots, D-109).
-* Files that tests embed with `@embed_file` (phase 4d, D-168) sit next to
+  path`, N0205), `tests/run/pkg_overlap_roots/` (overlapping roots).
+* Files that tests embed with `@embed_file` sit next to
   them -- `tests/run/embed_data/`, `tests/reject/embed_data/`, a package
   test's `src/data/` -- inside the test's source root; only `.charmi`
   files are tests or modules.  Files a test must not commit (symbolic
   links, FIFOs, unreadable or huge files) are made by
   `tests/unit/test_embed.py` in temporary directories.
-* `// expect-error: CODE at fn NAME in <std>/FILE` (phase 4e, D-178; also in
+* `// expect-error: CODE at fn NAME in <std>/FILE` (also in
   single-file tests) expects an error in a file of the repository's
   standard library, e.g. `std.meta.assert(false)`'s C0005 at the
   `@compile_error` of std/meta.charmi: `C0005 at fn assert in
-  <std>/meta.charmi`; std files carry no markers.  The anchor (D-1482) is
+  <std>/meta.charmi`; std files carry no markers.  The anchor is
   the function whose body reports it, not its line, so an edit above it in
   std moves no test: the harness maps a reported std line to the chain of
   functions (and named types) around it, `Box.new` for `fn new` in the
@@ -89,14 +89,14 @@
   built with `--error-format=short`); warning lines carry `// <- N0205`
   markers like errors.
 * `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests,
-  D-1601; `CODE at fn NAME in <std>/FILE: TEXT` for std, D-1482): the wording.  After the case passes, one more `charmc check` (or
+  D-1601; `CODE at fn NAME in <std>/FILE: TEXT` for std): the wording.  After the case passes, one more `charmc check` (or
   `build`, for a backend error) prints the human format, and TEXT must be a
   substring of the diagnostic with that code at that line (message, label,
   note or help).  Several per case; each needs a matching expect-error or
   expect-warning.  Later slices test their error texts this way
   (tests/reject/t0202_non_exhaustive.charmi, t0905_beside_errors.charmi).
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
-  `tests/unit/test_trap_audit.py` is the trap audit (D-125): it compiles
+  `tests/unit/test_trap_audit.py` is the trap audit: it compiles
   every `tests/run` program and example in-process and fails on any
   `llvm.trap` / `llvm.debugtrap` / `llvm.ubsantrap`, or an `unreachable`
   that is neither directly after a `noreturn` call nor in a block without
@@ -104,12 +104,12 @@
 
 `run_tests.py` uses `charmc check --error-format=short` for reject
 tests -- `build` to a temporary executable for one expecting a code of
-`BACKEND_CODES` (P0202, reported after codegen; D-131) -- and `build` +
+`BACKEND_CODES` (P0202, reported after codegen) -- and `build` +
 executing the binary for run tests, runs tests in
 parallel, prints a summary, and exits non-zero on any failure. Options:
 `-k SUBSTR` to filter, `-v` for details, `--unit` to also run unit tests,
 `--variants "-O2;-Os;-g"` to build every run test once per set of extra
-build flags, each of which must print the expected output (D-098).
+build flags, each of which must print the expected output.
 `--also-variants "-O2;-Os;-g"` to build every run/test case with those
 flag sets too, from the front end of its default build, reported as a
 second list with its own count (what a separate `-k run/ -k test/
@@ -193,7 +193,7 @@ assertions in the unit and LSP tests measure CPU time (`time.process_time`,
 `os.times` for children, `LspClient.server_cpu_time` for the server), never
 wall-clock time, so the parallel run does not make them flaky.
 
-Phase 5a (D-217):
+Phase 5a:
 
 * `tests/test/**/*.charmi` (and package directories under `tests/test`,
   directives in `src/main.charmi`) -- `test` blocks: run with `charmc
@@ -212,7 +212,7 @@ Phase 5a (D-217):
 * `tests/unit/test_trap_audit.py` also audits the test executables of the
   `tests/test` corpus and of `charmc test std`.
 
-Phase 7b (D-430..D-438): `tests/unit/test_audit.py` -- the goldens of
+`tests/unit/test_audit.py` -- the goldens of
 `tests/audit/<case>/` (`cmd` = the command-line arguments, optional `exit`,
 `audit.json` and `audit.txt`, the case's absolute path removed;
 `CHARMI_AUDIT_REGEN=1 uv run python -m unittest tests.unit.test_audit`
@@ -228,7 +228,7 @@ std's SAFETY comments with `audit std`; `examples/packages/audit_demo` has
 `audit.expected.txt` (examples/check.py); tests/lsp/test_features.py
 `UnsafeAuditFeatureTest` covers the lens and the hover.
 
-Phase 7a (D-424..D-428): `tests/unit/test_deps.py` holds the K0001 / K0101 / K0201
+`tests/unit/test_deps.py` holds the K0001 / K0101 / K0201
 cases (manifest, lock, resolution, views, collisions, interactions, scaling)
 and the git tests, which build bare repositories offline with
 `tests/gitrepo.py` (`make_bare_repo`, `Repo`, `rmtree_force`: `file://` URLs,
@@ -239,7 +239,7 @@ path dependencies in a subdirectory with their own `charmi.toml`
 `n0102` / `n0201` / `l0001` `dep_*` reject packages); tests/lsp/test_packages.py's
 `DependencyPackageTest` covers the language server.
 
-### charmc's dumps and goldens (phase 8b, D-482..D-490; M4, D-1475/D-1476)
+### charmc's dumps and goldens (M4)
 
 charmc (charmc/, the compiler in Charmi; conventions in charmc/CONVENTIONS.md) was compared with charmi0 case by case
 by a differential harness (`tests/charmc/harness.py`, the reference runs, the parity and divergence ratchets,
@@ -274,7 +274,7 @@ the output.  `tests/charmc/wasm_build.py` builds HEAD's charmc from the wasm see
   / ` implicit` for the test runner's extra files and std.testing; `test
   --dump-modules` shows the test executable's graph. Paths are `$STD/...`
   below the standard library and `$ROOT/...` below the working directory
-  (`resolve.dump_path`). `--dump-hir` (phase 8g, D-680) runs through sema
+  (`resolve.dump_path`). `--dump-hir` runs through sema
   and prints `hir.format_program`: one pretty-printed list per top-level
   entry in `HProgram` order (functions, externs, structs, main, link_libs,
   enums, prechecks, vtables, tests, ...); a node is `(Kind@line:col TYPE

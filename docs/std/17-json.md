@@ -1,6 +1,6 @@
-## JSON (phase 6g)
+## JSON
 
-`std.json` (decisions D-376..D-381) is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
+`std.json` is RFC 8259: a flat `Document` you read by reference, a streaming `Writer`, and
 encoding and decoding derived from types by reflection.  Everything allocating takes its allocator once and keeps it
 in a read-only `pub alloc` field; every failure is a value.
 
@@ -36,7 +36,7 @@ doc.deinit()                                                       // after the 
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
-* **Renaming and skipping fields** (D-1760).  The annotation `json.field` (`name: ?[]u8`, `skip: bool`) on a struct
+* **Renaming and skipping fields**.  The annotation `json.field` (`name: ?[]u8`, `skip: bool`) on a struct
   field: `@json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool` writes and reads the key
   `enforcesSecureChat` (the field's own name is then an unknown key); `@json.field(skip = true)` leaves the field out
   of the JSON, and decoding gives it `None` (a `?T` field) or `false` (a `bool`); a skipped field of any other type is

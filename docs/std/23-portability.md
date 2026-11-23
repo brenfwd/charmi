@@ -1,4 +1,4 @@
-## Portability (phase 6h)
+## Portability
 
 std is one API on its three targets: x86-64 Linux, aarch64 Linux and aarch64
 macOS (11 or later).  `std.fs`, `std.io`, `std.process`, `std.time`, `std.net`,
@@ -35,5 +35,5 @@ charmc test std --target aarch64-apple-darwin --no-run   # build std's tests for
 
 macOS builds are checked here at the IR, object and link level and against the
 SDK's headers, but have not yet run on a Mac: `tools/target_smoke.sh` runs the
-test corpus, the examples and std's tests natively (decisions D-386).
+test corpus, the examples and std's tests natively.
 

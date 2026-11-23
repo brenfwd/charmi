@@ -282,7 +282,7 @@ charmc adds a case the Minecraft study did not have: a **catch-all variant**.  `
 `Internal @from(AllocError, None)`.
 
 Proposal #9: `?` applied to a `?T` inside a function returning `E!U` is accepted when `E` has exactly one variant
-marked `@from(None)`; `None` becomes that variant.  Without the marker it stays T0001 (D-071), so a plain error enum
+marked `@from(None)`; `None` becomes that variant.  Without the marker it stays T0001, so a plain error enum
 does not silently gain a "missing" case.  `xs.get(i)?`, `u32.try_from(n)?` and `c.func(fid)?` then read like their
 success path.  How others spell it: Rust `.ok_or(E::Internal)?` (or anyhow's `.context(..)?`), Swift `guard let x =
 o else { throw .internal }`, Zig `o orelse return error.Internal` (today's Charmi spelling, minus 6 characters), F#
@@ -340,15 +340,15 @@ length switch plus `memcmp` (what Rust and Swift do; Zig has no string switch an
 `std.meta.stringToEnum` or `ComptimeStringMap`, F# matches strings natively).  Exhaustiveness needs a `_` arm.
 Cost: low-medium (pattern typing, lowering, the reflected-`match` in macros).  Priority: high together with #4.
 
-### 3.5 Field writes and accessors on linear structs (NEW #13; D-086)
+### 3.5 Field writes and accessors on linear structs (NEW #13)
 
-A linear struct's fields are read-only outside its module even when `pub` (D-086; probe m1: `s.count = 3` is T0601,
+A linear struct's fields are read-only outside its module even when `pub` (probe m1: `s.count = 3` is T0601,
 `s.names.push(1)` is T0602).  Every shared state struct in charmc is linear (it owns `List`s), so every module that
 mutates state goes through accessors:
 
 ```
 // sema/state.charmi:1752-1758 (and sema/body.charmi:344-348): 125 accessors of this shape across charmc
-    // Accessors (D-700): `&mut` to each field.
+    // Accessors: `&mut` to each field.
     pub fn v(self: &mut Self) &mut Vars { &mut self.v }
     pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
     pub fn ts(self: &mut Self) &mut Types { &mut self.ts }
@@ -405,7 +405,7 @@ Probe p4b shows the reason in eight lines: a `Lexer { src: []u8, pos: usize }` w
 `tmp.deinit()`), although `bump` only reads `name.len`.  So charmc interns every string (`Text { start, len }`, 1,873
 uses, plus `ds.get_text(..)` to read one back) even where a slice of the source would do.
 
-No new proposal: this is #6a (`@noescape`, D-420), and charmc is its strongest evidence.  Raise it to high: it shapes
+No new proposal: this is #6a (`@noescape`), and charmc is its strongest evidence.  Raise it to high: it shapes
 the data model of any program with a lexer/parser/state struct.  Rust needs lifetimes for the same thing
 (`struct Lexer<'a>`); Zig and Swift do not check it.
 
@@ -457,7 +457,7 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
 * **#8e allocation plumbing, with a performance note.**  759 scratch containers in charmc are made on `heap.page()`
   (`var path = List(u8).init(heap.page())`, deps.charmi:4073, cheaders.charmi:1288 ...): whole OS pages for a few
   bytes, outside the leak checker's view.  395 of the 759 are in functions that receive a context or an allocator
-  parameter (`ck`, `ds`, `alloc`, `self`, ...).  It is the visible cost of "no global allocator" (D-224, kept): where reaching the allocator takes more
+  parameter (`ck`, `ds`, `alloc`, `self`, ...).  It is the visible cost of "no global allocator" (kept): where reaching the allocator takes more
   than a word, people reach for a global one.  #8e's `List(u8).init_in(ctx)` / `xs.new_like()` sugar gets a real
   motivating count; separately, the cleanup should replace them (appendix A).
 
@@ -568,7 +568,7 @@ in 3.1 splits the files at `fn` lines and counts `NAME.deinit()` per name).
 | p3 | `defer x.deinit()`: S0001; `defer { xs.deinit() }`: L0201; `takes(&[])`: T0002 |
 | p4b | a struct holding `[]u8` + `fn bump(self: &mut Self, name: []u8)`: B0002 / L0104 on the argument's owner |
 | p5 | `fmt(".. {} ..", ts.show(exp), n, plural(n)).append_to(&mut s)` with a context-carrying `Format` type compiles; an unannotated `if n == 1 { "" } else { "s" }` is T0001 |
-| p6 | `xs.get(i)?` in an `Abort!u32` function: T0001 (D-071) |
+| p6 | `xs.get(i)?` in an `Abort!u32` function: T0001 |
 | p7 | `Map((u32, u32), bool)`: C0005 with "declare fn hash" advice |
 | p8 | a parser view struct with a `&mut List` field: compiles and runs |
 | p9 | `while i < xs.len() { .. i += 1 }`: accepted (no P0101) |
@@ -577,7 +577,7 @@ in 3.1 splits the files at `fn` lines and counts `NAME.deinit()` per name).
 | p13 | `let w: []u8 = if ..` with string literals, and `for i in 0..s.len { s[i] }`: run (exit 4) |
 | p14 | `r.map_err(CE.Proto)`: T0101; `enum(u8) { A = 1 }`: S0001 |
 | p15 | `ck.ds().add(ck.ts.name())` through a `&mut self` accessor: B0001; `ck.ds.add(ck.ts.name())`: compiles |
-| m1 | a linear struct's `pub` field written from another module: T0601 / T0602 (D-086) |
+| m1 | a linear struct's `pub` field written from another module: T0601 / T0602 |
 
 ---
 

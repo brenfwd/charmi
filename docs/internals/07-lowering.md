@@ -8,18 +8,18 @@
   By-value use of a place: `Copy` if `types.is_copyable(ty)` else `Move`.
 * `&mut T` used as a call argument where the parameter is `&mut T`, and the
   argument is a place holding a `&mut`: lowered as a reborrow
-  `tmp = Ref(place.deref(), mut=True)` and `Move(tmp)` (decisions D-006).
+  `tmp = Ref(place.deref(), mut=True)` and `Move(tmp)`.
 * Method-call receivers: sema gives `HAddrOf(receiver)` (or the `&mut`
   place itself, reborrowed per D-006). Lowering evaluates and borrows the
   receiver first, left to right, as a two-phase `Ref` (`two_phase=True`
   when mutable) that the borrow checker activates at the call (decisions
-  D-007, D-048).
+  D-007).
 * `if`/`match`/`and`/`or` join blocks get `merge_span`; loop headers get
   `loop_span`; the exit block of a `loop` with breaks gets `merge_span = loop
-  keyword`.  `??` needs nothing of its own: its `HMatch` (D-111) lowers to
+  keyword`.  `??` needs nothing of its own: its `HMatch` lowers to
   the discriminant test, the `Some` binding (a move of a non-copyable
   payload), the right-hand side on the `None` edge only, and the join with
-  `merge_span` = the `??` token.  A pipeline (D-133) needs nothing either:
+  `merge_span` = the `??` token.  A pipeline needs nothing either:
   its `HBlock` declares the hidden `_` like any `let` in a block (the CIR
   local is a user local named `_` with `Local.topic`), and ends it at the
   `|>` (`end_span`), where L0001 / B0101 for the topic are reported.
@@ -34,14 +34,14 @@
 * `HExprStmt(e)`: lower `e`; if it produced a value operand, `Discard(op)`.
 * `HLet(HPatTuple)` lowers like a struct pattern (`lower_destructure`:
   bind/recurse per element, then `Destructure`).
-* Phase 2a: `HTupleLit`/`HArrayLit` -> `MakeAggregate` (operands evaluated
+* `HTupleLit`/`HArrayLit` -> `MakeAggregate` (operands evaluated
   like struct-literal fields), `HArrayRepeat` -> `RepeatArray`, `HIndex`
   -> a `ProjIndex(i)` place (or a temporary + projection for a value
   base), `HMakeSlice` -> `MakeSlice(ptr, start, len)` over the reference
   operand, `HRawAddr` -> `RawAddr(place)`, `HBitCast` -> `BitCast`,
   `HCoerce("ptr")` -> `Cast`. Tuple `==`/`!=` is expanded into per-element
-  `BinOp`s joined by `and`/`or` (D-059); CIR `BinOp` never sees a tuple.
-* Phase 2b (D-068, D-070): `HMakeEnum` -> `MakeEnum`.  `HMatch` lowers the
+  `BinOp`s joined by `and`/`or`; CIR `BinOp` never sees a tuple.
+* `HMakeEnum` -> `MakeEnum`.  `HMatch` lowers the
   scrutinee once (a place by value or by reference, or a temporary), then
   per or-free alternative a chain of tests (`Discriminant` + `eq`, `eq` for
   literals, branching to the next alternative) and the binding code
@@ -55,7 +55,7 @@
   scrutinee carry its span.  `HIndexGet` / `HSliceGet` / `HIntConvert` /
   `HCheckedArith` become explicit range tests around `IndexRef` /
   `MakeSlice` / `Cast` / `OverflowOp`, joined into an option temporary.
-  Phase 3a (D-114, D-116): an integer `+ - * / % << >>` or negation from
+  Phase 3a: an integer `+ - * / % << >>` or negation from
   the source carries a `cir.OpSite` (`lower.op_site`: the operator token,
   the operator as written -- `+=` for a compound assignment -- and sema's
   help), its no-panic obligation for the range analysis; operations
@@ -65,7 +65,7 @@
   shift an `and` with `bits - 1` then the shift, `min` / `max` / `clamp`
   comparisons selecting into a temporary (`select_by`).
   `let` patterns go through the same `bind_pattern` (no tests).
-* Phase 3b (D-119, D-120, D-122): `lower_place(e, mut)` -- an element that
+* `lower_place(e, mut)` -- an element that
   is not a static constant one (`_static_index`) is `element_place`: the
   index first, then the slice (`ptr`) or a borrow of the array
   (`array_ref`: `&mut` when `mut`, or the element reference of an outer
@@ -81,24 +81,24 @@
   (with a site when `checked`); a `Range` loop variable is bound by a
   `Cast` of the counter; literal patterns on a `Range` place compare its
   base integer.
-* Phase 3c (D-124): `hir.HErrWiden` is `lower_match(widen_match(e))`: a
+* `hir.HErrWiden` is `lower_match(widen_match(e))`: a
   by-value `HMatch` built on the fly (fresh `$payload` / `$ok` / `$err`
   HIR locals) with one arm per variant of the source error type, each
   rebuilding the set's variant of the same name (`set_variant`) with the
   payload moved; `Result(T, E)` into `Result(T, S)` matches `Ok` / `Err`
   and widens the error; a source without variants has no arm (the empty
-  match: an infinite loop, D-051).  `hir.HErrorName` is a `MakeEnum` of the
+  match: an infinite loop).  `hir.HErrorName` is a `MakeEnum` of the
   variant `set_variant(ty, name)`.
-* Phase 4a (D-140): `hir.HStatic` (read-only static data computed at
+* `hir.HStatic` (read-only static data computed at
   compile time, ``ty`` `&T` or `[]T`) lowers to `cir.Const(obj, ty)` whose
   value is the frozen `comptime.MemObject`; an aggregate constant used at
   run time is the place `HDeref(HStatic(&T))`, lowered through a
   temporary holding the pointer like any dereference; a frozen `[]T` is
-  `HMakeSlice(HStatic(&[N]T), start, len)` (constant bounds, D-144).  A
+  `HMakeSlice(HStatic(&[N]T), start, len)` (constant bounds).  A
   run-time `@set_eval_quota` (`hir.HComptimeBuiltin`) lowers to nothing;
   the allocator builtins never reach `lower_program` (C0003 outside comptime
   code).
-* Phase 4a (D-144): `lower_for_checks(hf, frozen_result)` lowers comptime
+* `lower_for_checks(hf, frozen_result)` lowers comptime
   code for the linearity and borrow checkers only (`ProgramContext.
   check_only`): a callee outside the program is a signature-only stub
   (`new_function_builder`), an allocator builtin uses its arguments and
@@ -112,7 +112,7 @@
   matches contain), not the program's (`widen_all`, which `lower_program`
   keeps): one comptime body per `comptime` expression and comptime-only
   function made that quadratic (examples/minecraft on std.wire: 3.7 GB).
-* Phase 4b (D-145, D-147, D-148): `hir.HTypeValue` / `HTypeExpr` lower to
+* `hir.HTypeValue` / `HTypeExpr` lower to
   an opaque `Const` of type `type` (comptime code, `check_only`, only);
   `hir.HOpaque` (pre-check functions only) to a `Call` of a fresh stub whose
   arguments are a shared `Ref` of each read place and each moved value,
@@ -125,28 +125,28 @@
   `type` `Const`; `p.read()` (`HDeref.raw_owned`, no place) is one `Assign`
   marked `raw` moving the pointee into a temporary (`lower_raw_read`), and
   `p.write(x)` (`HAssign.raw_owned`) one `Assign` marked `raw` into `*p`.
-* Phase 4c (D-156, D-157, D-159): `hir.HUnrolled` is `lower_unrolled`: its
+* `hir.HUnrolled` is `lower_unrolled`: its
   blocks one after the other, no back edge and no loop header; block `k`'s
   `continue` target is the start of block `k + 1` (past the last: the exit),
   `break` goes to the exit (`merge_span` = the `comptime for` keywords);
   each iteration starts in a block of its own and every block lowered for
   it gets its label in `cir.BasicBlock.iterations` (after the labels of
-  loops nested in it; D-161).  `hir.HReflect` (comptime code, `check_only`)
+  loops nested in it).  `hir.HReflect` (comptime code, `check_only`)
   uses its operands and is an opaque value; `HComptimeBuiltin`
   "compile_error" (only in check-only CIR: a pre-check function, its
   closures, comptime code) and "compile_error_at" (comptime code, after
-  using its operands; phase 4f, D-188) end their path with
+  using its operands) end their path with
   `cir.Unreachable(span, compile_error=True)`, which
   `linearity.check_terminators` accepts like one after a never-returning
-  call (D-161).
-* Phase 4e (D-172..D-174): `hir.HQuote` / `HMeta` / `HMetaValue` (comptime
+  call.
+* `hir.HQuote` / `HMeta` / `HMetaValue` (comptime
   code, `check_only`, only) are uses of their operands and an opaque value
   (`lower_quote`, `lower_quote_parts`: a repetition uses its drivers, binds
   its element locals to opaque values in a scope of its own around its
   parts); a `push` receiver is a `&mut` borrow, so the borrow checker sees
   it.  `HFor` kind "tokens" uses its iterable and loops over an opaque
   length, binding each element to an opaque `TokenTree`.
-* Phase 3d (D-127, D-129): `FunctionLowerer.unsafe_depth` counts the
+* `FunctionLowerer.unsafe_depth` counts the
   `unsafe { }` blocks around the code being lowered (a deferred block is
   lowered with the depth where it was written, `ScopeEntry.unsafe_depth`;
   the call function of a closure written in `unsafe` code,
@@ -163,7 +163,7 @@
   (field index -> the `_`'s span), so a linear part left to `_` is L0004 at
   that `_`, once per arm, while the other reads and moves of a match
   scrutinee keep the scrutinee's span.
-* Phase 2c (D-079, D-080): `HFor` evaluates the iterable (or both
+* `HFor` evaluates the iterable (or both
   bounds, left to right) once, inside a hidden scope pushed around the
   loop; a `usize` counter temporary (the range type for ranges) is tested
   in the header (`loop_span` = `for` keyword) against the length (`N`, the
@@ -181,8 +181,8 @@
   counter)`, using `bind_pattern` in the HIR `mode`.  The exit block has
   `merge_span` = `for` keyword.  The hidden reference of a view or `&mut`
   loop gets `Local.referent` (the source-like name of its referent, `xs` /
-  `*r`) from the `Ref` that made it, for diagnostics (D-083).
-* Phase 2c (D-081): lowering scopes are lists of `ScopeEntry` (a local or
+  `*r`) from the `Ref` that made it, for diagnostics.
+* Lowering scopes are lists of `ScopeEntry` (a local or
   an `HDefer`) in declaration order; `HDefer` only appends its entry.
   `exit_scopes` walks each exited scope backwards emitting `StorageDead`
   for locals and lowering a fresh copy of each deferred block
@@ -192,8 +192,8 @@
   order.  Sema's T0803 guarantees a deferred block ends where it began, and
   T0804 that a nested defer inside a deferred block is only lowered at the
   normal end of its block, so the copies cost at most (exits x pending
-  defers) source-sized blocks, never exponential in the nesting (D-082).
-* Phase 5.1 (D-290): an `HErrDefer` appends a `ScopeEntry` with
+  defers) source-sized blocks, never exponential in the nesting.
+* An `HErrDefer` appends a `ScopeEntry` with
   `errdefer` set.  `exit_scopes(depth, span, error_exit)` lowers it only
   at an error exit (`lower_return` passes `HReturn.error_exit`, which sema
   sets on D-071's `?` / `try` returns, `return Err(..)` and `return None`
@@ -208,7 +208,7 @@
   paths and ask for the same locals in the same order, so the locals grow
   with the errdefers, not with the copies.  The `StorageDead`s of an error
   exit carry `error_exit` (the L0001 help suggests `errdefer`).
-* Phase 2e (D-090, D-092): `HFnRef` is `Const(<cir.Function>, FnType)`;
+* `HFnRef` is `Const(<cir.Function>, FnType)`;
   `HCallIndirect` evaluates the callee then the arguments (`lower_args`,
   so a callee place is copied into a temporary first) into a `Call` with
   `func` None and `callee` set.  Closures need nothing special: the literal
@@ -221,8 +221,8 @@
   checkers call it a temporary), or, when a `let` moves a user local (or a
   field of one) into it, takes that local's name and declaration span
   (`name_internal_local`, as `hold_in_scope` does for call arguments,
-  D-049, D-095).
-* Phase 4h (D-202): `ProgramContext.vtable` makes one `cir.VTable` per
+  D-049).
+* `ProgramContext.vtable` makes one `cir.VTable` per
   `hir.HVTable` (in `HProgram.vtables` order, before the functions are
   lowered; `table_const` turns each constant into a `cir.Const`).
   `HMakeView` is `lower_make_view` (the reference through `lower_args`, so
@@ -247,13 +247,13 @@
   `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
   protocol that every lowered function is run through.
 
-### FFI (phase 6a, D-332, D-333)
+### FFI
 
 `HFunction.c_abi` / `c_symbol` are copied to `cir.Function`.  `HExternRef` lowers to `Const(ExternFn)`.  A union
 literal is `cir.MakeStruct` with one operand and `union_member` (the member's index; -1 for a struct); a union
 member place is an ordinary `Field` projection (codegen bitcasts the base pointer).
 
-### Vectors (phase 5.3, D-319)
+### Vectors
 
 `lower_vector` turns an `HVectorOp` into `cir.VectorOp(op, ty, args, extra,
 site)` (an `Rvalue` beside `Intrinsic`; the checkers treat both alike).  The
@@ -266,7 +266,7 @@ the `?V` (`option_result`), `get` tests the index.  A lane write is
 `Function.target_features` / `foreign_target` are copied from the
 `HFunction`.
 
-### Run-time intrinsics and slice reborrows (phase 5b, D-220, D-222)
+### Run-time intrinsics and slice reborrows
 
 * `HIntrinsicCall` lowers its arguments like call arguments (`lower_args`)
   and emits one `cir.Intrinsic(name, ty, args, type_arg)` into a temporary;
@@ -277,7 +277,7 @@ the `?V` (`option_result`), `get` tests the index.  A lane write is
   `Ref(*s)` typed as a slice -- mutable when the use is.  `slice_shared`
   is `Ref(*s)` typed `[]T`.
 
-### Numeric conversions (phase 5g, D-269)
+### Numeric conversions
 
 * `HNumConvert` "round_from" is one `cir.Cast` (`sitofp` / `uitofp` /
   `fptrunc` / `fpext`).  "try_from" is explicit control flow
@@ -292,7 +292,7 @@ the `?V` (`option_result`), `get` tests the index.  A lane write is
   `Cast`, so the result has its type's bounds.
 * `x.bit_cast(U)` lowers as `@bit_cast` (`cir.BitCast`).
 
-### `linear dyn` (phase 5c, D-237)
+### `linear dyn`
 
 * `HMakeLinearDyn` -> `cir.MakeLinearDyn(box, table, ty)`;
   `HLinearDynView` -> `cir.LinearDynView(&ld, None, ty)` (both subclasses
@@ -303,7 +303,7 @@ the `?V` (`option_result`), `get` tests the index.  A lane write is
   edge from a consuming call to every reachable table's entry in that
   slot, and a reachable table reaches its entries.
 
-### `for` protocols (phase 5d, D-244)
+### `for` protocols
 
 * `lower_for_protocol`: a hidden scope holds `HFor.hidden` (bound from the
   iterable; its CIR local is named "the iterator" / "the drain", the drain

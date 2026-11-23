@@ -4,9 +4,9 @@
 charmc build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: phase 7c (D-440..), build/run/check/test
 charmc run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 charmc check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
-charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a (D-216, D-219); --target / --no-run phase 6h (D-387)
-charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2 (D-309); see "Formatter"
-charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b (D-430..D-438); see "Audit"
+charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a; --target / --no-run phase 6h
+charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2; see "Formatter"
+charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b; see "Audit"
 charmc cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
 ```
 
@@ -20,9 +20,9 @@ does the same) makes the process neither read nor write the cache
 `parse_args` (it takes no build flags); `__main__` imports `driver` and
 `cir` -- and so codegen and llvmlite -- only inside the functions that
 compile (`compile_with`, `build_front`, `cmd_build_variants`, `cmd_run`), so
-`charmc fmt` starts without them (D-309).
+`charmc fmt` starts without them.
 
-`bench` (phase 12i, D-2069..D-2071) is `test` with `Options.bench`: the parser makes a `bench "x" { .. }` a
+`bench` is `test` with `Options.bench`: the parser makes a `bench "x" { .. }` a
 `TestDecl` with `is_bench` and `measure { .. }` an `ast.Measure` (S0102 for none or two); `sema.tests.collect_mods`
 keeps only the benches in bench mode and skips them in test mode; `control.check_measure` checks the block as
 `while std.bench.measure_next() { .. }` (`tests.measure_next_call`; the driver loads std.bench implicitly).
@@ -46,7 +46,7 @@ there in the child, stdout / stderr captured; `verdict_of` reads the
 record: `ok`, `fail <description>`, `error NAME`; a signal or an exit
 without a record fails; a process still running after `--timeout SECS`,
 default `__main__.DEFAULT_TEST_TIMEOUT` = 60, 0 for none, is killed and
-fails, D-219) and prints the report (`test <module>: "<name>"
+fails) and prints the report (`test <module>: "<name>"
 ... ok|FAILED`, the failures' descriptions and captured output, `test
 result: ...`; `write_failures`, `write_summary`).  Exit status 0 when every
 selected test passed, 1 for a failure or compile errors, 2 for usage /
@@ -55,7 +55,7 @@ without FILE those of the package's loaded own-root modules); `build` /
 `run` do not.
 
 FILE is the entry module of a program; the modules it imports are found
-on its search path (spec 7.6; D-100): the source roots of the package
+on its search path (spec 7.6): the source roots of the package
 enclosing FILE (the `charmi.toml` at or above its directory, `[source]
 roots`, default `src`; without one, FILE's directory), the `[source] path`
 entries, the `-I DIR` / `--path DIR` roots (`driver.Options.search_paths`,
@@ -63,28 +63,28 @@ repeatable), and the standard library, `--stdlib DIR`
 (`driver.Options.stdlib`, default `<repo>/std`,
 `project.default_stdlib`), as package `std`.  Without FILE, the package
 around the working directory is built from its entry module (`[package]
-main`, default `main`; `__main__.find_package_entry`, D-107), the manifest
+main`, default `main`; `__main__.find_package_entry`), the manifest
 passed on as `driver.Options.manifest`; the default executable is named
 after `[package] name`.  A `-I` / `--path` / `--stdlib` that is not a
 directory is a usage error (`__main__.check_search_dirs`), and `link`
 reports an output path that is a directory as F0201 before running the
-linker (an output starting with `-` is passed as `./-x`; D-109).  `-g` adds DWARF debug information at any
+linker (an output starting with `-` is passed as `./-x`).  `-g` adds DWARF debug information at any
 optimization level; it is off by default (`-g0` turns it off again;
-`check` rejects it; D-098).  The driver's first stage, `project`, builds
+`check` rejects it).  The driver's first stage, `project`, builds
 the search path (`res.search`; a K0001 stops there); the `parse` stage
 parses the entry file; the `resolve` stage reads and parses the imported
 ones, so their syntax errors stop the pipeline after resolve.
 `driver.Options.entry_main` False checks the entry as a library module
-(its `main` is not checked; the language server, D-107).  After the CIR
+(its `main` is not checked; the language server).  After the CIR
 checkers (`callgraph` last, P0201) the back end runs `codegen` (which first
 chooses the main thread's stack, `choose_main_stack`: `--main-stack SIZE` =
 `driver.Options.main_stack`, else `[package] main-stack` of the program's
 `charmi.toml` = `project.Manifest.main_stack`, else 8 MiB; sizes by
-`project.parse_size`, D-131) and the `stack` stage (P0202 for
+`project.parse_size`) and the `stack` stage (P0202 for
 `program_entry`, `main`, with `Result.frame_sizes`; `Result.stack_bound`);
 no executable is linked when it fails.
 
-`--emit-deps PATH` / `--emit-deps=PATH` (phase 4d, D-166;
+`--emit-deps PATH` / `--emit-deps=PATH` (phase 4d;
 `driver.Options.emit_deps_path`) makes `compile_file` write a Make-style
 depfile once the compile succeeded (`driver.write_depfile`, atomically
 through `embed.write_atomic`; F0201 when it cannot be written; nothing when
@@ -95,20 +95,20 @@ file of `scope.graph.modules` (std included), the `charmi.toml` and every
 file of `HProgram.embedded_files`, as printed, sorted, deduplicated, with
 `\ ` / `\<TAB>` for a space / tab, `\#` for `#`, `\:` for `:` and `$$`
 for `$` (`embed.make_escape`); a path with a newline or carriage return is
-F0201 and nothing is written (`embed.depfile_problem`, D-169).  Paths are
+F0201 and nothing is written (`embed.depfile_problem`).  Paths are
 written back as their bytes (surrogate escapes).  It needs a single FILE
 and is a usage error with `run`.  `driver.Options.embed_cache` (an
 `embed.FileCache`) is passed to the sema stage's `embed.EmbedSession`
 (`Result.embeds`).
 
 Several FILEs (`run tests/run/*.charmi`, spec 10) are processed one after
-another, each under a `==> FILE <==` line on stdout (decisions D-046).
+another, each under a `==> FILE <==` line on stdout.
 
 Exit status: 0 success; 1 compile errors (diagnostics on stderr); 2 usage /
 internal errors. Linking: `cc` (clang preferred: use `$CC`, else `clang` if on
 PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 
-### `main(env: Env)`, the start-up and the leak checks (phase 5f, D-255, D-262)
+### `main(env: Env)`, the start-up and the leak checks
 
 * **`main` forms.** D-016's `pub fn main() i32` / `void` keep their
   start-up (the user's `main` has link name `main`).  `pub fn main(env:
@@ -132,11 +132,11 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   `sema.check(..., leak_check)`, which bakes it into the `start_ok` call:
   after `Ok` the process allocator must have no live allocation, else
   `error: N allocations (B bytes) still live at exit` and status 1.  Phase
-  7h (D-519): sema also folds the typed intrinsic `heap.leak_checked` to
+  7h: sema also folds the typed intrinsic `heap.leak_checked` to
   that setting (`True` or `"all"` is true), so std.heap's
   `ProcessAllocator` compiles to the platform `malloc` path or to the
   process Gpa, never both; the setting is already in the build-cache key.
-* **The platform allocator** (phase 7h, D-519, D-520): `heap.c_free(p, n)`
+* **The platform allocator**: `heap.c_free(p, n)`
   is a codegen call of `free_sized` or `free` (`ModuleGen.c_free_fn`, through
   `declare_extern`, so it shares std's own `free` extern and cexport's
   `@export("free")`), `heap.c_max_align()` a constant, both from
@@ -146,7 +146,7 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   is a thread-local word (`charmi:heap_stripe`) holding the thread's stripe
   (1 + a round-robin index) for the counters and the Gpa's heaps.  Layout of
   `heap.process_state` (16 KiB): std.os.signal's self-pipe and busy words at
-  992/996 (D-2641), std.testing's fuzz SIGINT words at 1000/1004, std.llvm's words at 1008/1012, std.sys's
+  992/996, std.testing's fuzz SIGINT words at 1000/1004, std.llvm's words at 1008/1012, std.sys's
   descriptor lock at 1020, the parking lot from 1024, the next stripe at
   10176, 16 counter stripes of 64 bytes at 10240, the reported peak at
   11264, the process Gpa from 11392.  `heap.c_state` is 4096 bytes.
@@ -158,7 +158,7 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   blocks after a passing test; `testrun.verdict_of` reports `leaked N
   allocations (B bytes)`.
 
-### Linking and `--emit-obj` (phase 6a, D-337, D-338)
+### Linking and `--emit-obj`
 
 `Options.link_args` (`--link-arg FLAG`, repeatable; `--link-arg=FLAG` in a `--variants` set, `Variant.link_args`)
 and `[build] link_args` (`project.read_build_table`; `driver.manifest_link_args`) are joined by `link_args_of` --
@@ -166,7 +166,7 @@ manifest first -- and passed to `cc` after the objects and before the `-l` libra
 first-seen order).  `Options.emit_obj_path` (`--emit-obj PATH`) adds the "object" stage (`write_object`): the
 module's object, with the start-up only when the program has `main`; given alone, no executable is linked.
 
-### Static executables (phase 7d, D-447..D-457)
+### Static executables
 
 charmi0/staticlink.py (stdlib only) is the shared module: the LLVM-libc directory (`find_libc`: `--llvm-libc` /
 `[build] llvm-libc`, `$CHARMI_LLVM_LIBC`, else the newest complete entry of `cache_root()` for the architecture (charmc:
@@ -182,31 +182,31 @@ none and, on Linux, `-llvm`; `-musl` is F0204 with the help "use `--static`") is
 `Options.target_info` / `target_triple` (F0202 for macOS and Windows).  The build-cache keys include `static`
 (`buildcache.target_parts`, `OPTION_KEYED`); `llvm_libc` reaches only the link, which a hit repeats.
 
-No import check runs after `resolve` any more (phase 7d's `check_static_imports` is gone, D-459): `std.crypto` is available
+No import check runs after `resolve` any more (phase 7d's `check_static_imports` is gone): `std.crypto` is available
 in static builds.  The link stage first reports F0202 for the `@link` libraries a static build refuses
 (`refused_static_libs`: `dl`, `ssl`), resolves the libc directory (F0202 "no LLVM-libc for ..." with the build
 command; F0202 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), drops `crypto` from the
 libraries when the object and the link arguments need nothing LLVM-libc lacks (`driver.unused_crypto`: an imported but unused
-`std.crypto.aes`, D-460; a `-lcrypto` link argument always stays), resolves the OpenSSL
+`std.crypto.aes`; a `-lcrypto` link argument always stays), resolves the OpenSSL
 directory when the program links `crypto` (`driver.static_openssl`, `staticlink.find_openssl`: `--openssl` /
 `[build] openssl`, `$CHARMI_OPENSSL`, else the newest complete `openssl-*-<arch>-*` entry whose `VERSION` says it was built against
 the libc recipe in use; F0202 "no OpenSSL for ..." with the build command; F0202 "cannot be used for <triple>" when
 `staticlink.check_openssl_archive` finds `lib/libcrypto.a` no ELF archive with symbols or built for another architecture, by
-the members' `e_machine`, D-460), runs
+the members' `e_machine`), runs
 `check_static_symbols` (every undefined symbol of the object and of the `--link-arg` objects/archives
 that no `libc.a`, builtins or object defines is F0202 at its `extern` declaration, with `staticlink.REPLACEMENTS`'
 help; `libcrypto.a` is one of those archives; the span comes from `Result.extern_spans`, kept in the build cache, and is used
 only for a name the program's own object needs, so a same-named `extern` elsewhere is never blamed for an archive's need; a
 name the object needs that the cache's OpenSSL entry defines gets the help to put it in an `@link("crypto")` block,
-`driver.libcrypto_names`, D-460) and calls
+`driver.libcrypto_names`) and calls
 `link(.., libc_dir, openssl_dir)`, i.e.
 `driver.static_link`: `CC [--target=T] -static -nostdlib -nostartfiles -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib
 -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o` (the archives by path: `zig cc` reads `-lc` as its own libc;
-`-static` alone gives `ET_EXEC`, D-455; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is F0202; a failed cross link gets
+`-static` alone gives `ET_EXEC`; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is F0202; a failed cross link gets
 `cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
 unknown architecture is F0202 in `settle_static`.  `charmc test std --static` runs every std module, the crypto ones included.
 
-**Static-PIE (phase 7f, D-501..D-506).**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
+**Static-PIE.**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
 `settle_static`) chooses the link only: it is in `buildcache.OPTION_EXCLUDED`, since the object is the same for both kinds.
 Every object is PIC (`create_target_machine`: `reloc="pic"`, amending D-454), and a static build's thread-locals
 (`ModuleGen.thread_local_i64`: `charmi:depth:*`, `charmi:stack_limit`, `charmi:fiber_slot`) are
@@ -233,9 +233,9 @@ before it (in LLVM-libc's `_start`), with RELRO still writable.  `staticlink.elf
 `position_dependent_relocations` are the reader `tools/llvm_libc_probe.py --pic DIR` uses (0 non-PIC members in libc.a,
 libm.a, the builtins, the crt files and libcrypto.a on both architectures).
 
-tools/openssl_build.py (D-459; stdlib + `staticlink`) builds the OpenSSL entry: it extracts the pinned tarball under
+tools/openssl_build.py (stdlib + `staticlink`) builds the OpenSSL entry: it extracts the pinned tarball under
 `<cache>/src/`, runs `perl Configure` (`-nostdinc`, the clang resource headers and the libc entry's headers, nothing else:
-no shim; what LLVM-libc 22.1.2 lacked the pinned main commit has, D-460, D-500)
+no shim; what LLVM-libc 22.1.2 lacked the pinned main commit has)
 out of tree with the option table `OPTIONS` (one comment per option), then `make build_generated` and `make libcrypto.a` (two
 runs: one `make` with both targets compiled the asn1 files before the generated headers existed), audits the archive
 (`archive_audit`: what it needs and does not define, minus `libc.a`, `libm.a` and the builtins, must be empty; the list is the
@@ -243,18 +243,18 @@ entry's `UNDEFINED` file), checks `configuration.h` seeds from `getrandom` only 
 `lib/libcrypto.a`, `include/openssl/`, `LICENSE.txt`, `VERSION`, `UNDEFINED`, `COMPLETE` (last).  The recipe hash covers the version, the
 tarball sha256, the architecture, the option table, `clang --version` and the libc recipe; not
 `--jobs` or the cache location, and the libc include path is relative to the build directory, so the archive's
-bytes do not either (D-460); `<cache>/.<entry>.lock` (`flock`) makes a second build of one entry wait.  tests/unit/test_openssl.py tests it with fake `perl` / `make` / `clang` scripts and a fake
+bytes do not either; `<cache>/.<entry>.lock` (`flock`) makes a second build of one entry wait.  tests/unit/test_openssl.py tests it with fake `perl` / `make` / `clang` scripts and a fake
 tarball; its `RealOpensslTests` need the built entries.
 
 `std.target.is_static()` is the typed intrinsic `target.is_static` (`sema.TYPED_INTRINSICS`, an `HBoolLit`).  std has no
-static-only C paths: the LLVM-libc cache entry is built with third_party/patches/llvm-libc (D-456), so the start-up, std.sys
+static-only C paths: the LLVM-libc cache entry is built with third_party/patches/llvm-libc, so the start-up, std.sys
 and std.net call the same functions as a glibc build.  A static object is compiled with the `static` relocation model
-(`create_target_machine`, D-454): local-exec thread-locals, no `__tls_get_addr`.
+(`create_target_machine`): local-exec thread-locals, no `__tls_get_addr`.
 tools/llvm_libc_probe.py `--program OBJ --entrypoints tests/data/llvm_libc_entrypoints/<arch>.txt` is the per-program
 coverage check (`test_static.ProgramCoverageTests` adds the entrypoint lines of the patch series to the upstream lists;
 compiler-rt builtins are counted apart).
 
-`errno` (D-457): std.sys.errno_slot declares the run-time intrinsic `sys.errno_location` (`fn _() *mut i32`,
+`errno`: std.sys.errno_slot declares the run-time intrinsic `sys.errno_location` (`fn _() *mut i32`,
 `sema.RUNTIME_INTRINSICS`), the only way std reads or sets `errno`.  Codegen (`ModuleGen.errno_location`) declares and
 calls `ptr NAME()`, NAME from `codegen.Options.c_fact("errno")`, which the driver sets to `driver.c_fact_for`:
 charmi0/cheaders.py (stdlib only) preprocesses `#include <errno.h>` plus a marker and `errno` with the target's headers
@@ -268,7 +268,7 @@ per compile (`driver.static_libc`, kept in `Options` for the same `Diagnostics`)
 reported once, at code generation.  The call graph counts the intrinsic as an extern call of `callgraph.ERRNO_STACK`
 (2048) bytes (`callgraph.ERRNO_FN`).
 
-The same machinery gives two more facts (D-458), each its own `cheaders.answer` kind and cache file:
+The same machinery gives two more facts, each its own `cheaders.answer` kind and cache file:
 `sys.spawn_addchdir` (`unsafe fn(fa: *mut u8, path: *u8) i32`, declared in std/sys.charmi as
 `posix_spawn_file_actions_addchdir`) is lowered by `ModuleGen.spawn_chdir` to a call of the file action the
 preprocessed `<spawn.h>` declares (`spawn_chdir_of_text`: the POSIX.1-2024 name, else `_np`; the call graph counts
@@ -284,11 +284,11 @@ tools/llvm_libc_probe.py lists what static builds need (std's `extern "c"` block
 `COMPILER_EMITTED`, and for an entry directory its `errno` function) and compares it with an archive or an upstream
 `entrypoints.txt`; tools/llvm_libc_build.py builds the cache (the pristine tree copied to `src/x-patched-<hash>` and
 the patch series applied with `git apply`, its contents in the recipe hash; two `runtimes` builds: libc with scudo as
-its `malloc`, then the compiler-rt builtins against the libc's headers; zig's lld and kernel headers; D-455, D-456;
+its `malloc`, then the compiler-rt builtins against the libc's headers; zig's lld and kernel headers;
 `--source DIR` builds a developer's tree incrementally into `<version>-<arch>-dev`); tools/ci_static.sh is ci.sh's `static` stage; tests/unit/test_static.py (fake libc directories made with clang,
 a `$CC` script that records its arguments) and the cache-gated RealLibcTests are the tests.
 
-### `--c-malloc=charmi` (phase 7g, D-507..D-513)
+### `--c-malloc=charmi`
 
 `Options.c_malloc` / `Manifest.c_malloc` ("scudo" | "charmi", settled in `driver.settle_static` after
 `settle_target`; F0104 for `charmi` without a static target and for `--leak-check=all` without `charmi`).
@@ -304,7 +304,7 @@ and, at byte 1016, the lock.  Scudo stays in the one LLVM-libc entry; the link i
 `driver.duplicate_malloc` turns the linker's duplicate-definition message into the F0201 help.  `--leak-check=all`
 makes sema's `build_env_start` call std.env's `start_ok_all` (`env_start_all`) instead of `start_ok(true)`.
 
-### `charmc bindgen` (phase 6b, D-340, D-341)
+### `charmc bindgen`
 
 `charmi0/bindgen/` turns a C header into a Charmi module through libclang; it shares no stage with the compiler
 (it imports only `targets`, `diagnostics`, `lexer` / `resolve` for the reserved names, and `fmt`).  The command
@@ -335,9 +335,9 @@ Pipeline (`bindgen.generate`):
    `reach`es every record, enum and typedef it names and records the uses (`Use(key, by_value)`); nothing
    recurses over declarations, so self-referential records, cycles, chains and repeated inclusion are linear.
    Records: fields from `Type.get_fields()` (C11 anonymous members included, named `anonN`), offsets from
-   `get_field_offsetof`, `layout_problem` recomputes Charmi's C layout (D-330/D-332) and compares it with
+   `get_field_offsetof`, `layout_problem` recomputes Charmi's C layout and compares it with
    clang's size, alignment and offsets.  `propagate()` is a second worklist over the reverse use edges
-   (skipped / blocked / `value_opaque`, D-340).  `eval_macros` builds the second translation unit
+   (skipped / blocked / `value_opaque`).  `eval_macros` builds the second translation unit
    (`__charmi_bindgen_macros.c`, unsaved, beside the header, the header through `-include`; a `sizeof` per macro
    tells an embedded NUL) and keeps integer, float and narrow string results; `dynamic_use` (a worklist over
    `macro_defs`, every macro of the TU) skips macros reaching `__FILE__`, `__LINE__`, `__DATE__`, ....
@@ -369,7 +369,7 @@ bindgen_pkg, bindgen_regress, tests/test/bindgen_tests), the rejects c0005_bindg
 p0001_bindgen_const_len, n0001_bindgen_skipped, and tests/lsp `BindgenFeatureTest`; the review regressions are the
 golden tests/bindgen/regressions.h and `ReviewTests`.
 
-### The build target (phase 5.3, D-324)
+### The build target
 
 charmi0/targets.py: `FEATURES` / `IMPLIES` / `CPUS` per architecture,
 `resolve_target(triple, cpu, features) -> TargetInfo` (`TargetError` on a bad
@@ -378,14 +378,14 @@ name), `closure`, `minimal`, `implied_by`, `known_anywhere`, `arch_knows`,
 `native_cpu` (the only LLVM use).  `__main__.resolve_target_args` reads
 `--target` / `--cpu` / `--target-features` (usage error, exit 2);
 `driver.Options(target_info=)` carries the result and `Options.target()`
-resolves the default lazily.  Phase 6h (D-383): `parse_triple` (never raises;
+resolves the default lazily.  Phase 6h: `parse_triple` (never raises;
 "" for an unknown arch / OS), `target_supported` over `SUPPORTED`,
 `llvm_triple` (a darwin triple becomes `arm64-apple-macosx11.0.0`, used by
 `codegen.target_triple`), `MACOS_MIN`; the linker gets
 `-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as F0201
 and passes it to `sema.check`; `codegen_options` passes it to `codegen.Options.target`.  testrun.py passes it through to the test build.
 
-Phase 12j (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`, D-2430..D-2432):
+Phase 12j (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`):
 `charmi target list|add|remove` queries and manages cached LLVM-libc / OpenSSL (`tools/llvm_libc_build.py`,
 `tools/openssl_build.py`) and WASI SDK (`tools/wasi_sdk.py`) installs; cross builds auto-install missing
 runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`F0203`).
@@ -396,17 +396,17 @@ merged by `driver.settle_target`, `driver.package_link_args_for`, `csources.mani
 `std.testing.fuzz_sigint_*`, shrunk counterexample persistence (`CHRMFUZ1` files in `fuzz/corpus/<target>/<hash>.bin`),
 and replay-before-PRNG execution.
 
-### F0204 (phase 5b)
+### F0204
 
 After `resolve`, `driver.check_std_target` reports F0204 when the module
 graph holds `std.sys` and `targets.target_supported(--target or host
 triple)` is false: the supported (arch, OS) pairs are `targets.SUPPORTED`
-(x86-64 and aarch64 Linux, aarch64 macOS; phase 6h, D-383).  The note names
+(x86-64 and aarch64 Linux, aarch64 macOS).  The note names
 `targets.SUPPORTED_TRIPLES`.  `targets.parse_triple` never raises (an
 unknown arch or OS is ""); `std.target`'s `os` / `arch` of such a target is
 F0204 at the use.
 
-### The remote build cache (phase 12l, D-2090..D-2093)
+### The remote build cache
 
 charmc/src/build/remotecache.charmi.  `buildcache.load` asks the remote after a local miss (`remotecache.fetch`), checks
 the bytes with `buildcache.open_entry` (the same check as a local entry: header, namespace, format, key, sha256) and
@@ -419,7 +419,7 @@ use the network.  `validate` runs before a compile (cli.run_args) and again at e
 from any path is never contacted.  HTTP is one `curl -q --globoff` per request: credentials on its stdin (`-H @-`),
 the body on its stdout with the status appended (`-w "\n%{http_code}"`), killed past the 256 MiB cap.  Per-command
 counts (failures, hits, misses, bytes down / up) are `<cache>/remote-state` (`PID` and five numbers), which turns
-the remote off after two failures and feeds `charmi cache stats`.  Unit 2 (D-2130..D-2132): the line is `PID COUNTS...
+the remote off after two failures and feeds `charmi cache stats`.  Unit 2: the line is `PID COUNTS...
 NONCE`, the nonce being `Settings.nonce` (the clock's nanoseconds, made once in cli.run_args), so a command that
 reuses a pid does not inherit the failure count of the last.  Every remote hit is appended to `<cache>/remote-hits`
 (`cmd TAB CWD TAB ARGS...` once per command, `hit TAB NS TAB KEY` per entry; a `build` or `check` command only is
@@ -432,39 +432,39 @@ charmi.toml, so its bytes depend on how deep the checkout is.  `build --variants
 `--cache-twice` builds one case in 16 (`--cache-twice-remote N`) also with a writer and a reader of a `file://`
 remote, each with an empty local cache.
 
-Unit 3 (D-2255, D-2256): `remotecache.upload` only appends to `<cache>/remote-pending/<pid>-<nonce>`;
+Unit 3: `remotecache.upload` only appends to `<cache>/remote-pending/<pid>-<nonce>`;
 `buildcache.flush_uploads` (end of `driver.compile_file_tests` and of `build --variants`) sends the journal side by
 side (one `curl --parallel --parallel-immediate`; a `file://` remote entry by entry).  `buildcache.prefetch` fetches
 the `build` entry's two keys together (`remotecache.fetch_many`, downloads land in `<cache>/remote-tmp`).
-Unit 4 (D-2440): `driver.stage_link` runs `buildcache.begin_uploads` (`remotecache.flush_begin`) before linking and
+Unit 4: `driver.stage_link` runs `buildcache.begin_uploads` (`remotecache.flush_begin`) before linking and
 `buildcache.end_uploads` (`remotecache.flush_end`) after, so `obj` and `check` entries upload in the background while
 the linker runs; the `build` entry stored after `stage_link` uploads in `buildcache.flush_uploads`.
 
-### Phase times and the build cache (phase 5i, D-282, D-286; phase 7c, D-440)
+### Phase times and the build cache
 
 `CHARMI_PHASE_TIMES=<file>` (charmc/src/build/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`
 reads it (`start_phases`; unset: no timers at all), `driver.run_stage` times each pipeline stage as `stage_<name>`
 (`phases.begin` / `end`, exclusive: a nested stage pauses its parent) and the compile appends one JSON line,
 `{"argv", "counters", "stages"}`, keys sorted.  The times are seconds of the monotonic clock (wall time, not CPU: std
-has no CPU clock, D-1040), so time a loaded host's runs with `/usr/bin/time` too.  Stages: `imports` (always 0.0),
+has no CPU clock), so time a loaded host's runs with `/usr/bin/time` too.  Stages: `imports` (always 0.0),
 `stage_project`, `stage_parse` (lexing and parsing every source file, whichever stage reached it: the entry file
 in its own stage, the modules an import reaches during `stage_resolve`, whose time `driver.phase_end` moves to
-`stage_parse`, D-2010), `stage_resolve` (name resolution only), `stage_sema`, `stage_lower`, `stage_linearity`,
+`stage_parse`), `stage_resolve` (name resolution only), `stage_sema`, `stage_lower`, `stage_linearity`,
 `stage_borrow`, `stage_ranges`, `stage_callgraph`, then for a build `stage_codegen`, `stage_stack`, `stage_object`,
 `stage_link`.  `counters` (`diagnostics.COUNTER_NAMES`, slots `BUILD_HITS` ... `PARSED_FILES`): the build cache's
-`build_hits`, `build_misses`, `obj_hits` and `obj_misses` (D-2000) and `parsed_files`, the files lexed and parsed
+`build_hits`, `build_misses`, `obj_hits` and `obj_misses` and `parsed_files`, the files lexed and parsed
 (none on a `build` hit); a counter that is 0 is left out.  charmi0's other counters (the checkers' fixpoint visits,
-D-288) have no `phases.count` call in charmc.  A self-check of charmc (D-1870, 2026-11-11):
+D-288) have no `phases.count` call in charmc.  A self-check of charmc (2026-11-11):
 
 ```
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
 ```
 
-**Stack** (D-3230).  `CHARMI_STACK_REPORT=1` prints the program entry's static stack bound (P0202) on stderr: every
+**Stack**.  `CHARMI_STACK_REPORT=1` prints the program entry's static stack bound (P0202) on stderr: every
 note of its deepest path, none left out (each recursion's pieces: `max_depth` times the deepest path back into the
 recursion, per `@recursive` function), then the 60 largest frames.  The wasm seed's bound is held under tests/unit/test_wasm.py's `STACK_BUDGET`.
 
-**Memory** (D-1964).  `CHARMI_MEM_STATS=1` prints `charmc mem: STAGE live N MiB, peak N MiB` on stderr after each
+**Memory**.  `CHARMI_MEM_STATS=1` prints `charmc mem: STAGE live N MiB, peak N MiB` on stderr after each
 stage (the process allocator's counters; the wasm seed prints them too).  A compile that goes past the checkers frees
 the front end once `lower` has made the CIR (`driver.release_front_end`: the syntax trees, the tokens and the HIR's
 bodies; not for check-only compiles, which the language server reads afterwards), then gives the CIR's instruction
@@ -475,7 +475,7 @@ writes the IR as it is made (`llvmir.Module.write_spilling`).  Compiling charmc 
 The equivalence oracle of a performance change: every corpus file's `check` output and every buildable one's
 `--emit-llvm` sha256, before and after (D-1870 lists the files), plus the bootstrap's stage 2 == stage 3.
 
-**Profiling charmc** (D-1871).  charmc's functions carry neither frame pointers nor unwind tables (`nounwind`, no
+**Profiling charmc**.  charmc's functions carry neither frame pointers nor unwind tables (`nounwind`, no
 `uwtable`), so `perf record -g` and `--call-graph dwarf` stop at the first charmc frame and show self time only.  For
 call graphs build a profiling copy from charmc's own IR: `charmc build src/main.charmi -O0 --emit-llvm=c.ll ...`, add
 `"frame-pointer"="all" uwtable` to the function attribute groups (`sed -E '/^attributes #[0-9]+ = \{ (noreturn
@@ -487,8 +487,8 @@ code as an -O0 build, slightly slower.  The chain's HEAD charmc is -O2 since D-1
 still names functions (symbols are kept) but folds inlined callees into their callers; profile the frame-pointer
 copy to see where -O0-level code spends its time, and compare against the -O2 binary for what users pay.
 
-**Build cache** (charmc, phase 12a, D-2000; relocatable entries 12a2, D-2006; spec 8.7; the `ast` and `check` namespaces and the checked std of
-charmi0's phase 7c, D-440..D-446, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
+**Build cache** (charmc; relocatable entries 12a2; spec 8.7; the `ast` and `check` namespaces and the checked std of
+charmi0's phase 7c, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
 Below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`; `charmc/` before D-2023): `obj/` and `build/`, `compiler/` (the memoized
 identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
 `std-ast/` are counted and cleaned only.
@@ -523,7 +523,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   (`inputs.replay`: every question asked again, any other answer is a miss), loads the `obj` entry when an output
   is wanted (one without the module text is a miss under `--emit-llvm`), imports the diagnostics
   (`import_from`) and finishes (`driver.finish_cached`: `--emit-llvm`, `--emit-obj`, the link, `--emit-deps`).
-* **Relocation** (phase 12a2, D-2006).  `buildstore.anchors_of` finds the anchors (`P` package root, `W` repository,
+* **Relocation**.  `buildstore.anchors_of` finds the anchors (`P` package root, `W` repository,
   `S` std, `C` package cache, `H` `$HOME`; lower case: the real path when it differs); `buildcache.tokenize` /
   `expand` turn an anchor directory that starts a path into byte 1 and the letter and back (a 1 of the text is
   doubled); `mentions` finds an anchor directory anywhere.  The key words, the stored log (`relocate_log`, after
