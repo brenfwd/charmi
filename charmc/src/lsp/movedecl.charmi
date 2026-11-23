@@ -37,7 +37,9 @@ import lsp.movetext.next_line
 import lsp.movetext.one_package
 import lsp.movetext.past_attrs
 import lsp.movetext.past_parens
+import lsp.movetext.path_imports
 import lsp.movetext.qualifier_start
+import lsp.movetext.rebased_path
 import lsp.movetext.remove_created
 import lsp.movetext.rename_hint
 import lsp.movetext.root_of
@@ -80,6 +82,10 @@ fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
 fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
 
 fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
+
+/// The builtin calls whose path is relative to the file that spells them.
+const EMBED_FILE_CALL: []u8 = "@embed_file(\""
+const EMBED_DIR_CALL: []u8 = "@embed_dir(\""
 
 /// `charmc move`: a declaration (FILE:NAME or MODULE.NAME), or a batch file's, here; a module file in
 /// `refactor.move_main`.
@@ -870,9 +876,104 @@ fn plan_uses(pl: &mut Planner, j: u32) Abort!bool {
             }
         }
     }
+    // Moved text keeps its spelling: a path written in full needs its module's import, an embed path its file.
+    path_imports(text, x.start, x.end, to_text.as_slice(), pl.b.text(m.to_mod), &mut imports)?
+    plan_embeds(&mut pl.b, alloc, j, text, x.start, x.end)?
     let piece = pl.b.keep(imports.as_slice())?
     if pl.b.moves.get_mut(j as usize) is Some(mp) { mp.imports = piece }
     Ok(true)
+}
+
+/// The `@embed_file("p")` and `@embed_dir("p")` paths in `start..end` of `text`, move `j`'s declaration, are
+/// relative to its old file: each is written again relative to the destination.
+fn plan_embeds(
+    b: &mut Batch,
+    alloc: mem.Allocator,
+    j: u32,
+    text: []u8,
+    start: u32,
+    end: u32,
+) Abort!void {
+    let m = b.move_at(j)
+    defer var from_real = List(u8).init(alloc)
+    defer var to_real = List(u8).init(alloc)
+    defer var fresh = List(u8).init(alloc)
+    add(&mut from_real, b.text(m.from_real))?
+    add(&mut to_real, b.text(m.to_real))?
+    for call in [EMBED_FILE_CALL, EMBED_DIR_CALL] {
+        var k = start as usize
+        while k < (end as usize) {
+            let hay = text.slice(k, end as usize) ?? break
+            let ps = k +% (mem.index_of_slice(u8, hay, call) ?? break) +% call.len
+            let pe = ps +% (mem.index_of(u8, text.slice(ps, end as usize) ?? "", b'"') ?? 0)
+            k = pe
+            let path = text.slice(ps, pe) ?? ""
+            if mem.index_of(u8, path, b'\\').is_some() { continue }
+            if rebased_path(from_real.as_slice(), to_real.as_slice(), path, &mut fresh)? {
+                let piece = b.keep(fresh.as_slice())?
+                b.decl_edits.push(Keyed {
+                    key: j,
+                    start: u32_of(ps) -% m.from_start,
+                    end: u32_of(pe) -% m.from_start,
+                    text: piece
+                })?
+            }
+        }
+    }
+    Ok()
+}
+
+/// A qualified use at `at` of a declaration moved to `to_mod` is written `QUAL.name`, `QUAL` the module's last
+/// segment: it reads another thing when the file binds that name where the use is: a local of the enclosing fn, an
+/// item of the file, or an import of another module.  The module name is the move's to choose.
+fn qualifier_shadowed(an: &Analysis, qual: []u8, to_mod: []u8, at: u32) bool {
+    let ix = &an.ix
+    let text = an.ds.file_text(an.file)
+    for d in 0..ix.defs.len() {
+        let id = u32_of(d)
+        let y = *(ix.def(id) ?? continue)
+        if y.file != ix.file or ix.name(id) != qual { continue }
+        if index.is_local_kind(y.kind) {
+            for r in ix.fn_ranges.as_slice() {
+                if r.start <= y.name_start and
+                    y.name_end <= r.end and
+                    r.start <= at and
+                    at < r.end {
+                    return true
+                }
+            }
+        } else if y.kind == index.K_IMPORT {
+            let line = text.slice(
+                line_start(text, y.start) as usize,
+                next_line(text, y.start) as usize,
+            )
+                ?? ""
+            if line.slice(0, 7) != Some("import ") or line.slice(7, line.len -% 1) != Some(to_mod) {
+                return true
+            }
+        } else if y.parent == NONE and y.kind != index.K_MODULE {
+            return true
+        }
+    }
+    false
+}
+
+/// The first segment of move `j`'s qualifier for a use written `written` at `at`, when `an`'s file binds it there.
+fn clashing_qualifier(b: &Batch, an: &Analysis, j: u32, written: []u8, at: u32) ?[]u8 {
+    let qual = dest_qualifier(b, j, written)
+    let first = qual.slice(0, mem.index_of(u8, qual, b'.') ?? qual.len) ?? qual
+    if qualifier_shadowed(an, first, b.text(b.move_at(j).to_mod), at) { Some(first) } else { None }
+}
+
+/// Says in `why` that module name `qual` of move `j` is bound in `file` where it would be used qualified.
+fn say_shadowed(why: &mut List(u8), qual: []u8, file: []u8) Abort!void {
+    add(why, "the destination module name `")?
+    add(why, qual)?
+    add(why, "` is also a local, an item or an import of `")?
+    add(why, file)?
+    add(why, "`, where the moved declaration is used as `")?
+    add(why, qual)?
+    add(why, ".NAME`: choose another module name for the destination")
 }
 
 /// A use of move `j`'s declaration at `at` (its qualifier from `q`) of `text`, inside move `holder`'s declaration.
@@ -936,7 +1037,7 @@ fn has_pub_at(b: &Batch, j: u32, at: u32) bool {
 /// other reference is reached through an import of the destination (an import of the declaration is rewritten),
 /// and a reference inside a declaration that moves is edited in its moved text.  The destinations' additions are
 /// `emit`'s.
-fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!void {
+fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!bool {
     let alloc = why.alloc
     let f = b.file_at(k)
     defer var real = List(u8).init(alloc)
@@ -1016,6 +1117,11 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                         } else if q < r.start {
                             // A qualified use stays qualified, by the destination module: a bare name could clash.
                             let dot = r.start -% 1
+                            let written = text.slice(q as usize, dot as usize) ?? ""
+                            if clashing_qualifier(b, an, j -% 1, written, r.start) is Some(qual) {
+                                say_shadowed(why, qual, b.text(f.real))?
+                                return Ok(false)
+                            }
                             s_.clear()
                             add(
                                 &mut s_,
@@ -1031,13 +1137,21 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
                             *x = true
                         }
                     } else {
+                        let qualified_apart = q < r.start and
+                            b.text(b.move_at(holder).to_real) != b.text(m.to_real)
+                        let written = text.slice(q as usize, (r.start -% 1) as usize) ?? ""
+                        if qualified_apart and
+                            clashing_qualifier(b, an, j -% 1, written, r.start) is Some(qual) {
+                            say_shadowed(why, qual, b.text(f.real))?
+                            return Ok(false)
+                        }
                         use_in_moved(b, j -% 1, holder, text, q, r.start, &mut s_, &mut line)?
                     }
                 },
             }
         }
     }
-    if not opened { return Ok() }
+    if not opened { return Ok(true) }
     j = 0
     while (j as usize) < b.moves.len() {
         let m = b.move_at(j)
@@ -1059,7 +1173,7 @@ fn plan_file(b: &mut Batch, an: &Analysis, k: u32, why: &mut List(u8)) Abort!voi
         fm.text = t
         fm.opened = true
     }
-    Ok()
+    Ok(true)
 }
 
 /// The source edits of the moves from file `k` (real path `real`, text `text`): each declaration goes (its
@@ -1308,7 +1422,7 @@ fn candidates(env: &Env, pl: &mut Planner, mods: &cli.Files, home: []u8) Abort!v
 }
 
 /// Plans every candidate file, one package at a time.
-fn plan_files(env: &Env, a: &Args, pl: &mut Planner) Abort!void {
+fn plan_files(env: &Env, a: &Args, pl: &mut Planner) Abort!bool {
     let alloc = pl.why.alloc
     defer var path = List(u8).init(alloc)
     defer var real = List(u8).init(alloc)
@@ -1333,10 +1447,10 @@ fn plan_files(env: &Env, a: &Args, pl: &mut Planner) Abort!void {
             if pl.b.files.get_mut(gi as usize) is Some(gm) { gm.done = true }
             let mid = pl.ld.find(real.as_slice()) ?? continue
             if not analysis.index_module(&mut pl.ld.an, mid)? { continue }
-            plan_file(&mut pl.b, &pl.ld.an, gi, &mut pl.why)?
+            if not plan_file(&mut pl.b, &pl.ld.an, gi, &mut pl.why)? { return Ok(false) }
         }
     }
-    Ok()
+    Ok(true)
 }
 
 /// The rows of batch file `path` (DECL, a tab or spaces, DEST.charmi; `#` comments) resolved into `pl.b`; false
@@ -1390,6 +1504,15 @@ fn resolve_batch(env: &Env, a: &Args, pl: &mut Planner, path: []u8) Abort!bool {
     Ok(not bad)
 }
 
+/// A refused move: its reason in `pl.why`, the files it created removed, nothing else written.
+fn refuse(env: &Env, pl: &mut Planner, stderr: &mut List(u8)) Abort!u8 {
+    remove_created(env, pl.created.as_slice())
+    add(stderr, "error: ")?
+    add(stderr, pl.why.as_slice())?
+    add(stderr, "\nnothing was changed\n")?
+    Ok(1)
+}
+
 /// `charmc move DECL DEST` (the declaration `DECL` names, as `charmc rename`'s TARGET, to module file `DEST`) or
 /// `charmc move --batch FILE` (each line's).
 fn move_decls(
@@ -1430,13 +1553,7 @@ fn move_decls(
         }
         j +%= 1
     }
-    if not ok {
-        remove_created(env, pl.created.as_slice())
-        add(stderr, "error: ")?
-        add(stderr, pl.why.as_slice())?
-        add(stderr, "\nnothing was changed\n")?
-        return Ok(1)
-    }
+    if not ok { return refuse(env, &mut pl, stderr) }
     {
         // The package of the first source: its files are candidates by the moved names alone.
         defer var home = List(u8).init(alloc)
@@ -1450,7 +1567,7 @@ fn move_decls(
         refactor.collect(env, ds, argv, a, &mut mods, &mut docs)?
         candidates(env, &mut pl, &mods, home.as_slice())?
     }
-    plan_files(env, a, &mut pl)?
+    if not plan_files(env, a, &mut pl)? { return refuse(env, &mut pl, stderr) }
     write_plan(env, a, mem.replace(&mut pl, Planner.init(alloc)), stdout, stderr)
 }
 

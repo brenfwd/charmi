@@ -98,6 +98,17 @@ class CheckedHereTests(unittest.TestCase):
         f = sl.Finding("a2-count-operand", CHARMC, 1, "count")
         self.assertFalse(sl.in_scope(f))
 
+    def test_a_pub_package_declaration_is_read_and_is_not_public_api(self) -> None:
+        # `charmc move` writes `pub(package) ` when it widens: the declaration reader must see the item (a
+        # type's methods stay owned by it) and not count it as public API.
+        src = "pub(package) const P = struct {\n    pub fn new_like(o: &Self) Self { *o }\n}\n"
+        self.assertEqual(rules_of(STD, src), [])
+        self.assertEqual(rules_of(STD, src.replace("pub(package) ", "pub ")), [("c1-new-prefix", "P.new_like")])
+        twin = '@intrinsic("{}")\npub(package) unsafe fn {}(comptime T: type, p: *mut T, v: T,\n    comptime order: u8) T\n'
+        self.assertEqual(rules_of(STD, twin.format("a", "swap_a") + twin.format("b", "swap_b")), [])
+        fn = sl.Source(STD, "pub(package) fn f(n: i32) i32 { n }\n")
+        self.assertEqual([(f.name, f.public) for f in fn.fns], [("f", False)])
+
     def test_kept_not_words_are_not_findings(self) -> None:
         self.assertEqual(rules_of(STD, "pub const E = enum { NotFound, NotConnected, NotDirectory }\n"), [])
 
