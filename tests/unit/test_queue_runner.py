@@ -85,6 +85,9 @@ class FakeSteps:
     def keep_red_logs(self, sha):
         self.kept.append(sha)
 
+    def archive_eviction(self, lane):
+        return f"/logs/evicted/{lane}"
+
     @contextlib.contextmanager
     def probe_logs(self):
         self.probe_count += 1
@@ -694,6 +697,44 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertNotIn("probe-2/train-full-gate.out", why)  # green: not shown
         steps.begin()
         self.assertEqual(os.listdir(steps.log_dir), [])
+
+    def test_an_evictions_logs_survive_the_next_train(self):
+        """The next train starts at once after an eviction; its begin() deleted the only evidence (r-codes,
+        2026-11-23)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(os.environ, {"CHARMI_CPU_WEIGHT": "1", "CHARMI_IO_WEIGHT": "1"}):
+            steps = qr.Steps(tmp.name)
+        steps.log_dir = os.path.join(tmp.name, "logs")
+        for attempt in ("first", "second"):  # a lane evicted again: only its latest eviction is kept
+            steps.begin()
+            steps.write_stage_log("full gate", False, f"{attempt} failure")
+            steps.keep_red_logs("abc1234")
+            with steps.probe_logs():
+                steps.write_stage_log("full gate", False, "probe failure")
+            kept = steps.archive_eviction("lane")
+        steps.begin()
+        self.assertEqual(kept, os.path.join(steps.log_dir, "evicted", "lane"))
+        self.assertEqual(sorted(os.listdir(kept)), ["probe-1", "red-abc1234"])
+        with open(os.path.join(kept, "red-abc1234", "train-full-gate.out"), encoding="utf-8") as f:
+            self.assertIn("second failure", f.read())
+
+    def test_the_evidence_is_the_verdict_not_gits_warnings_on_stderr(self):
+        """stderr is interleaved with stdout, and the evidence skips git's warnings: the rename-limit warning was
+        the whole EVICTED line of r-codes (2026-11-23)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(os.environ, {"CHARMI_CPU_WEIGHT": "1", "CHARMI_IO_WEIGHT": "1"}):
+            steps = qr.Steps(tmp.name)
+        steps.log_dir = os.path.join(tmp.name, "logs")
+        script = ("echo 'warning: exhaustive rename detection was skipped due to too many files.' >&2; "
+                  "echo '  charmc  FAIL'; echo 'VERIFY full=1 bootstrap=0 1200 s'; "
+                  "echo 'warning: you may want to set your diff.renameLimit variable' >&2; exit 1")
+        ok, out = steps.sh("full gate", "sh", "-c", script)
+        self.assertFalse(ok)
+        self.assertLess(out.index("rename detection"), out.index("VERIFY"))  # in order, not stderr last
+        self.assertEqual(qr.failure_lines(out), "charmc  FAIL | VERIFY full=1 bootstrap=0 1200 s")
+        self.assertEqual(qr.failure_lines("warning: x\nlast line\nwarning: y\n"), "last line")
 
 
 class EditAndServiceTest(unittest.TestCase):

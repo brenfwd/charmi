@@ -30,7 +30,7 @@ is merged into integ and only the spot checks run again before the push.
 State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, landed/, removed/ hold
 one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|CONFLICT' --since <last event's timestamp>` wakes on the
 next one), `lock` makes the runner single.  The runner works in its own worktree ($CHARMI_SOURCE_ROOT/charmi-queue),
-and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`).  `add` installs and starts the user service
+and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`), an evicted lane's in its evicted/LANE (named by the EVICTED line).  `add` installs and starts the user service
 charmi-queue.service (Restart=on-failure, no idle exit; `./x queue restart | status`); `edit LANE --tests` changes a
 queued lane's tests, re-read at each use.  A bare `run` exits after IDLE_SECONDS without work.  Standard library only.
 """
@@ -69,6 +69,7 @@ PUSH_POLL = 30  # seconds between looks at origin/integ while a red train waits 
 GATE_CPU_WEIGHT = "10000"
 GATE_IO_WEIGHT = "10000"
 GATED_KEEP = 40  # gated-tree records kept for master-ci
+EVICTED_DIR = "evicted"  # under the gate log directory: one subdirectory per evicted lane, kept across trains
 GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 
 
@@ -472,9 +473,11 @@ class Steps:
         """Run one stage; its output goes to log_dir/train-STAGE.out (unless the caller writes it), with a
         `GATE FAILED` line when it is red."""
         try:
-            done = subprocess.run(list(argv), cwd=self.worktree, capture_output=True, text=True, timeout=timeout,
-                                  env={**os.environ, **(env or {})}, check=False)
-            ok, out = done.returncode == 0, done.stdout + done.stderr
+            # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
+            # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
+            done = subprocess.run(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, timeout=timeout, env={**os.environ, **(env or {})}, check=False)
+            ok, out = done.returncode == 0, done.stdout
         except subprocess.TimeoutExpired:
             ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
         if write_log:
@@ -492,8 +495,11 @@ class Steps:
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
             with contextlib.suppress(OSError):
                 os.remove(path)
-        for path in glob.glob(os.path.join(self.log_dir, "red-*")) + glob.glob(os.path.join(self.log_dir, "probe-*")):
+        for path in self.bisect_logs():
             shutil.rmtree(path, ignore_errors=True)
+
+    def bisect_logs(self) -> list[str]:
+        return glob.glob(os.path.join(self.log_dir, "red-*")) + glob.glob(os.path.join(self.log_dir, "probe-*"))
 
     def keep_red_logs(self, sha: str) -> None:
         """The logs of the red stage move to log_dir/red-SHA before the eviction bisect probes (`./x why queue`
@@ -502,6 +508,17 @@ class Steps:
         os.makedirs(keep, exist_ok=True)
         for path in glob.glob(os.path.join(self.log_dir, "*.out")) + glob.glob(os.path.join(self.log_dir, "*.log")):
             shutil.move(path, os.path.join(keep, os.path.basename(path)))
+
+    def archive_eviction(self, lane: str) -> str:
+        """After an eviction: the red stage's and the probes' logs move to log_dir/evicted/LANE (the lane's previous
+        ones go), which begin() leaves alone: the next train starts at once and used to delete the only evidence
+        (r-codes, 2026-11-23).  The directory, for `./x why`."""
+        keep = os.path.join(self.log_dir, EVICTED_DIR, lane)
+        shutil.rmtree(keep, ignore_errors=True)
+        os.makedirs(keep)
+        for path in self.bisect_logs():
+            shutil.move(path, os.path.join(keep, os.path.basename(path)))
+        return keep
 
     @contextlib.contextmanager
     def probe_logs(self):
@@ -611,6 +628,19 @@ def ensure_worktree(main: str) -> str:
 
 def last_lines(text: str, n: int = 6) -> str:
     return " | ".join(line.strip() for line in text.strip().splitlines()[-n:])[:600]
+
+
+# The lines of a red stage's output that say what failed: the gate's verdict, ci.sh's failed stage rows, test failures.
+FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|error)\b)")
+GIT_WARNING = re.compile(r"^(warning|hint): ")
+
+
+def failure_lines(text: str, n: int = 6) -> str:
+    """The evidence of a RED or EVICTED line: the output's failure lines (the last n), else its last lines; never
+    git's warnings (`warning: exhaustive rename detection was skipped`), which say nothing about the failure."""
+    lines = [line for line in text.strip().splitlines() if not GIT_WARNING.match(line.strip())]
+    failing = [line for line in lines if FAILURE_LINE.match(line.strip())]
+    return last_lines("\n".join(failing or lines), n)
 
 
 def short(worktree: str) -> str:
@@ -889,8 +919,9 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
         return False
     culprit, partner, evidence = found
     pair = f"(red only together with {partner.lane}) " if partner else ""
-    log(f"EVICTED {culprit.lane} {stage} {pair}{last_lines(evidence)} (back to pending, held until origin/{culprit.lane} "
-        f"moves; its author or a fixer fixes it)")
+    logs = steps.archive_eviction(culprit.lane)
+    log(f"EVICTED {culprit.lane} {stage} {pair}{failure_lines(evidence)} (logs: ./x why {logs}; back to pending, held "
+        f"until origin/{culprit.lane} moves; its author or a fixer fixes it)")
     culprit.move("pending", evicted_at=rev(worktree, culprit.ref), evicted_stage=stage)
     train.remove(culprit)
     merge_train(worktree, train)
@@ -935,7 +966,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 return
             continue
         else:
-            log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {last_lines(out)}; "
+            log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
         await_fix(worktree, steps)
     head = short(worktree)
