@@ -14,7 +14,7 @@ See spec 7.6 for syntax; this document is why it looks the way it does.
   it is used.
 - **Search order.**  The package's own source roots, then `[source] path` entries, then `-I` roots, then the
   dependencies' roots, then `std`.  No environment variable adds to the path.  A file reached through overlapping
-  roots is still one module, and a file under std's root is always its `std.*` module whatever other roots contain it.
+  roots is still one module, and a file under std's directory counts as std for `pub(package)` however it is reached.
 - **Visibility has three levels.**  Private to the module (default), `pub(package)` (every module in the same
   directory, taken literally: two files are one package iff they share a directory), and `pub`.  Packages do not nest:
   `net.http` sees nothing `pub(package)` of `net`.  The standard library is one package for `pub(package)`.  Linear
@@ -28,40 +28,41 @@ See spec 7.6 for syntax; this document is why it looks the way it does.
 - **Dependencies** are listed in `[dependencies]` by path or git, with a registry form `"ID@VERSION"`.  The key is the
   short local name used in code (`import http.client`); the package's identity is a reverse-DNS id
   (`org.charmi.http`), spellable in an import too (`import com.baz.util.flags`).  A package sees its own roots, its
-  direct dependencies and `std`; `[dev-dependencies]` are visible only under `tests/`.  A dependency's `import util`
-  is its module `util.charmi`, not an error about packages.
-- **Collisions are errors, not precedence.**  A dependency whose name equals a local top-level module, or whose root
-  overlaps another root, is reported (`K0101`); a local module that shadows a dependency's id is `N0205` with a help to
-  import through the key.
+  direct dependencies and `std`; `[dev-dependencies]` are visible only under `tests/`.  `import util` of a dependency
+  `util` whose root holds `util.charmi` is that module, not "`util` is a package" (`N0201`).
+- **Dependency collisions are errors, not precedence.**  A dependency whose name equals a top-level module of another
+  root, or whose root overlaps another root, is `K0101`.  The one precedence left is warned: a local module that
+  shadows a dependency's reverse-DNS id wins with `N0205`, whose help imports through the key.
 - **The lock records the choice.**  Versions are selected by minimal version selection over semver tags, pinned
   `rev`/`tag`/`branch` dependencies included.  `charmi.lock` keeps what was chosen, so a new upstream tag never moves a
   build; `charmi update` moves it, never across a major version; `--locked` refuses a build that would change it.  A
   tag that moved upstream is `K0204`: the locked commit stays.  A build checks the locked content hash.
-- **Dependencies are fetched without running anything**: git runs with a sanitised environment, an extraction takes
-  raw blobs (no filters, hooks, symlinks or submodules), and a shared cache is never evicted by a build.
-- **`@embed_file` is confined to its package directory**, and the same boundary applies to a dependency's own files
-  and to the C sources of a package.
+- **Dependencies are fetched without running anything**: git runs with `GIT_*` removed and no system or global
+  config, an extraction reads raw blobs (no checkout, no `.gitattributes` filters; symlinks and submodules refused),
+  and the package cache is never evicted.
+- **`@embed_file` is confined to its package directory** (a dependency's to its own checkout), and `c_sources` paths
+  must stay inside the package (`K0004`).
 
 ## Why
 
 **Absolute imports from a tree** are the Java rule, chosen over Rust's `mod` declarations and Python's relative
 imports because the path of a module is derivable from its file name alone: a tool (formatter, language server, `grep`)
 needs no parse to map a name to a file, and moving a file is the same edit as renaming its module.  The removed forms
-(`./util`, `mod.charmi`) each created a second spelling of one module and a display-name collision problem.
+(`./util`, a directory's `mod.charmi`) each gave one module a second spelling.
 
-**Cycles are allowed** because phased checking makes them free, and forbidding them forces artificial "types"
-modules that split a design for the compiler's convenience.  The remaining errors are the ones that are cycles in
-meaning: a constant defined by itself and a type containing itself by value.
+**Cycles are allowed** (as in Zig) because checking every module in phases needs no extra rule for them.  The
+remaining errors are the ones that are cycles in meaning:
+a constant defined by itself and a type containing itself by value.
 
 **`pub(package)` by directory, literally**, because the directory is the unit people already reason about, and it
-needs no declaration: a vendored copy of a root cannot reach into internals simply by being placed beside it.  Making
-std one package lets its subpackages share internal helpers (a token that only std can mint) without making them
-public and forgeable.
+needs no declaration: a package split over two roots (`src/net/`, `vendor/net/`) is two packages, so a vendored root
+cannot reach into internals by mirroring a directory path.  Making std one package lets its subpackages share
+internal helpers (a token that only std can mint) without making them public and forgeable.
 
-**Reverse-DNS ids with short local names** separate two jobs.  Identity must be globally unique and verifiable at
-publish (a domain or a hosted namespace); code needs short, local, renameable names.  Go's import-path-as-identity
-makes every import a URL; Rust's flat crate names make renaming awkward and claim names first-come.  The key is the
-name in code, so two dependencies that clash are fixed by renaming a key.
+**Reverse-DNS ids with short local names** separate two jobs.  Identity must be globally unique from the first
+release and verifiable at publish (a DNS record for a domain, the account for a hosted namespace such as
+`io.github.*`, as on Maven Central); code needs short, local, renameable names (Go-style).  The key is the name in
+code, so two dependencies that clash are fixed by renaming a key.
 
 **A library's `import NAME` is its module `NAME`** (Rust's `use util;`, Swift's `import Util`).  The alternative, a
 special file such as `lib.charmi`, makes a file name carry meaning that has to be learned.
@@ -71,30 +72,26 @@ what was picked, and an explicit command is the only thing that moves it.  Trust
 hash enforced on every build.
 
 **No search path in the environment**, because it makes a build depend on something invisible in the repository.
-(The package cache's directory is the one location setting, and it is harmless because every file read from it is
-hashed against the lock.)
+(The cache directory is the exception, and harmless: package-cache files are hashed against the lock, and the build
+cache never changes a result.)
 
-**Packages confine their files** so that a dependency cannot read the root's secrets with `@embed_file("../..")`, and
-so that the build cache's inputs are inside directories it can anchor (see build-cache.md).
+**Packages confine their files** so that a dependency's `@embed_file` reads its own checkout, never the root's
+files.
 
 ## Alternatives rejected
 
 - **Declared module trees** (`mod foo;`): a second place the structure lives, and a file that exists but is not
   declared is silently ignored.
 - **Relative imports**: two spellings per module, and a move changes importers.
-- **A separate name for the package and its import prefix**: one name that is three things (registry id, directory,
-  prefix) was avoided by splitting identity from local name, not by adding another name.
+- **Flat registry names**: not globally unique from the first release; ids with local keys replace them.
 - **First root wins for dependency name collisions**: a dependency silently shadowed by a local file.
-- **Nested packages for `pub(package)`**: visibility that depends on directory depth is hard to read in a diff.
-- **A special `import @com.baz.util`** form for ids: one more spelling to learn; the normal form plus the `N0205`
-  shadowing rule covers it.
-- **`update` rewriting the manifest** (Go's `get -u`): the manifest would change under the user's hands.  The lock is
-  already the place that says what was built.
+- **A special `import @com.baz.util`** form for ids: it cannot clash, but is one more spelling to learn; the normal
+  form plus the `N0205` shadowing rule covers it.
+- **`update` rewriting the manifest** (Go's `get -u`): the manifest would change under the user's hands.  The lock
+  is already the place that says what was built.
 
 ## What would change the answer
 
 - A registry whose ids cannot be verified at publish would need a different identity story.
 - If directory-literal `pub(package)` forces packages too coarse for large monorepos, a second visibility level (a
   named group) would be added, not nesting.
-- If forbidden-by-default cycles in constants cause real friction, the evaluation order would have to be specified
-  rather than detected.

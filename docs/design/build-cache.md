@@ -11,7 +11,8 @@ with the same status, writes the same files and prints the same output as the sa
   comptime and lowering are not cached: their results depend on the whole program.
 - **Keys are inputs.**  A key holds the compiler's identity (the hash of the executable, which links its LLVM), the
   optimisation level, `-g`, the target triple, CPU and features, the option values, the standard library and package
-  cache locations, and what is being made.  An `obj` key is the hash of the IR itself.  A `check` key is a
+  cache locations, and what is being made.  An `obj` key is the IR's hash plus what LLVM's output depends on (level,
+  `-g`, target, CPU, compiler).  A `check` key is a
   fingerprint of everything that checker can read for that function.
 - **The input log.**  A `build` entry also holds every question the front end asked of the file system and its
   answer: does this file exist, what are the directory's names, what is the hash of these bytes, what do the `@link`
@@ -19,7 +20,7 @@ with the same status, writes the same files and prints the same output as the sa
   file that would shadow or satisfy an import is a miss.  A compile that ran `git` or saw a file change while it ran
   stores nothing.
 - **Entries are relocatable.**  No key, log or entry holds an absolute path, a user name, a host name or `$HOME`.
-  Paths under the package root, the repository, std, the package cache and the home directory are replaced by anchor
+  Paths under the package root, the repository, std, the package and library caches and `$HOME` are replaced by anchor
   tokens and expanded at replay.  A compile whose output still contains an anchor directory (debug info, a path a
   macro read) is pinned to those anchors and misses elsewhere.
 - **Entries are immutable and whole.**  Written to a temporary file and renamed, with a header naming namespace,
@@ -44,10 +45,10 @@ trades exactness for speed was refused, and each namespace had to be able to pro
 reviewer's hunt for stale hits (search roots, symlinks, embedded files, manifests, dependencies, linked-library
 symbols, C header facts, `--cpu native`) found gaps, each fixed with a test.
 
-**An input log, not a manifest of files.**  Cargo trusts mtimes and the compiler's dep-info; Zig's manifests hash
-input files.  Charmi's compiler has no global state, so each compile can record every question it asks, including
-negative ones.  That makes the cache exact for imports that do not exist yet, directory listings and embedded
-files, which a list of read files cannot express.
+**An input log, not a manifest of files.**  Cargo fingerprints the inputs rustc reports in its dep-info; Zig's
+manifests hash input files.  Charmi's compiler has no global state, so each compile can record every question it
+asks, including negative ones.  That makes the cache exact for imports that do not exist yet, directory listings
+and embedded files, which a list of read files cannot express.
 
 **The cache is the compiler's, so the key is the compiler.**  Identifying the toolchain by the hash of the executable
 (LLVM linked statically) means two builds of the compiler never share a result, and an `obj` entry, which is linked
@@ -72,8 +73,8 @@ WebDAV or a bucket behind a gateway is a server.
 
 ## Alternatives rejected
 
-- **mtime-based invalidation**: fails with checkouts, copies and clock skew, and cannot express a probe of a missing
-  file.
+- **A list of the files read** (Cargo's dep-info fingerprints, Zig's manifests): cannot express a probe of a missing
+  file or a directory listing.
 - **Caching the checkers with a partial fingerprint**: a stale-result risk; the first version declined to cache them
   until a fingerprint covered everything the checkers read, using the serialization of the checked function and shadows
   of each reachable type, so a new field is covered automatically.
@@ -82,9 +83,9 @@ WebDAV or a bucket behind a gateway is a server.
 - **`http` to private networks**: anyone on the network could serve objects.
 - **Cache entries that hold secrets or the URL**: a URL with credentials is refused, and the token is a header read
   from the environment or a file, never stored.
-- **A per-file compiler cache with an in-process daemon**: out of scope; remote execution and a shared daemon are
-  tracked as future work.
-- **Global locks on the package cache**: fetches use atomic renames, so a concurrent fetch wins harmlessly.
+- **A gRPC remote-execution (REAPI) cache**: deferred, with remote execution and a build daemon, to future work.
+- **Hashing the C compiler into the key** (100+ MB on a fresh cache): what the compile learned from the C toolchain
+  is a log question asked again on a hit, so the tool is keyed by real path and size only.
 
 ## What would change the answer
 
@@ -92,4 +93,5 @@ WebDAV or a bucket behind a gateway is a server.
   largest remaining cost and would warrant a new namespace under the same invariant.
 - If anchors cannot cover a class of path (an output that must embed a build directory), pinning stays; if that class
   is common, a way to declare a path stable would be added rather than weakening exactness.
-- A hosted cache with authenticated writers would add authenticity beyond the hash; the entry format would not change.
+- A need for remote readers to check who wrote an entry would add authenticity (signatures) beyond the hash, which
+  today proves only integrity.

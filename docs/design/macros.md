@@ -32,9 +32,9 @@ a function in a position that expects code is expanded in place, and the result 
   expansion of `m`".  `@compile_error_at(span, msg)` stops the expansion at a token, node, field row, type or element.
   `@caller_span()` names the call that reached a library function, and a `@compile_error` raised inside std reports at
   the user's innermost call into std.
-- **Limits.**  Expansion depth is 128 (`M0003`) and shares the comptime quota.  Walking code is charged per token
-  before it runs, so a tree that shares its groups cannot evade the quota.  Two calls whose code differs in any
-  observable way (spans and line breaks included) are two instances.
+- **Limits.**  Expansion nests at most 128 deep (the 129th level is `M0003`) and shares the comptime quota.
+  Walking code is charged per token before it runs, so a tree that shares its groups cannot evade the quota.  Two
+  calls whose code differs in any observable way (spans and line breaks included) are two instances.
 - **Module-level macros** run first, per module in import order, before constants, signatures and bodies.  They
   cannot generate imports (those are resolved before macros run) and a non-macro call at module level is an error.
 
@@ -51,8 +51,9 @@ resolution, whether a brace group is a block or a token tree means ordinary code
 DSL (`html() { <div>..</div> }`) can use tokens no Charmi expression accepts.
 
 **Checking the macro at its definition** is what separates this design from C++ templates and from Rust's
-declarative macros, where a macro is only checked when expanded.  The cost is that a macro cannot be generic over
-arbitrary signatures; a function that takes code and ordinary parameters is a template and is checked per instance.
+declarative macros, where a macro is only checked when expanded.  The cost is that no type in a macro's signature
+may name one of its parameters; a function that takes code and other comptime parameters is a template, checked at
+its definition with the code unknown and then per instance.
 
 **Expanded code gets no special rights** because macros are a common way to smuggle unsafety or to bypass
 visibility.  The expansion goes through every check the handwritten equivalent does, so the safety story needs no
@@ -65,8 +66,9 @@ for the library author.
 
 **Method macros** exist because the most common macro use is a formatted write, `out.println("x = {}", x)`.  Rust
 needs the writer as the first macro argument (`writeln!(out, ..)`), Zig needs a tuple (`out.print("x = {}\n", .{x})`),
-Swift has no checked format.  Spelling a macro like a method means the type's reader sees what it offers, with no
-`macro` keyword or attribute.  The receiver is passed as code so the macro decides how often it is evaluated.
+Swift uses string interpolation, not a checked format.  Spelling a macro like a method means the type's reader sees
+what it offers, with no `macro` keyword or attribute.  The receiver is passed as code so the macro decides how
+often it is evaluated.
 
 ## Alternatives rejected
 
@@ -81,8 +83,8 @@ Swift has no checked format.  Spelling a macro like a method means the type's re
   are not in scope unqualified in any struct, because that would make every name lookup a member lookup and let a
   member shadow a module item silently.  The fix is in the error, not the rule: the help says "write `Self.make`", and
   the language server offers it as a quick fix.
-- **Method macros as plain methods of a trait** (Rust's provided `write_fmt`): the format could not be checked at
-  compile time without a macro anyway.
+- **Macros that are never methods** (Rust's `write!(w, ..)` over the provided trait method `write_fmt`): the writer
+  becomes the macro's first argument instead of the receiver every other method has.
 - **A paren-less `x.m { .. }` that also matches struct literals everywhere**: a struct-literal-shaped body still parses
   as a literal first; sema reads it as a call only when the path's root is a local value, since a value is never a
   type.  A `{` after a non-macro method is its own error (`M0007`) with the fix, never a silent block.
@@ -94,5 +96,5 @@ Swift has no checked format.  Spelling a macro like a method means the type's re
   a looser `quote`.
 - Evidence that definition-time checking blocks real macros that need to inspect a type argument's shape before they
   can typecheck: the template route (check per instance) already exists, so this would widen it, not drop the rule.
-- Macro expansion becoming the compile-time bottleneck: instance keys that include spans cost cache hits, and a
-  coarser key for macros that never read spans would be a possible optimization.
+- Macro expansion becoming the compile-time bottleneck: keys that include spans make every call site its own
+  instance, and a coarser key for macros that never read spans would be a possible optimization.
