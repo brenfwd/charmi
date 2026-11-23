@@ -21,7 +21,7 @@ def local_modules() -> dict[str, str]:
     """Module name -> path, for the script modules other files import by name."""
     mods: dict[str, str] = {}
     for d in MODULE_DIRS:
-        for name in os.listdir(os.path.join(REPO, d)):
+        for name in os.listdir(os.path.join(REPO, d)) if os.path.isdir(os.path.join(REPO, d)) else []:  # scripts/ may be absent
             if name.endswith(".py"):
                 mods[name[:-3]] = os.path.join(REPO, d, name)
     return mods
