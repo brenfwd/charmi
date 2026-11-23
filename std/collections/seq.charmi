@@ -1,0 +1,820 @@
+import std.collections.base.AllocError
+import std.collections.base.Allocator
+import std.collections.base.Buf
+import std.collections.base.DrainOf
+import std.collections.base.EmptyOf
+import std.collections.base.OOM
+import std.collections.base.StepOf
+import std.collections.base.elem_message
+import std.collections.base.grown
+// std.collections.seq
+import std.collections.base.run_time_elem
+import std.collections.less_than
+import std.collections.orderable
+import std.mem
+
+/// A double-ended queue: a ring buffer whose capacity is a power of two.
+pub(package) fn Deque(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return @send(T.send) linear struct {
+        buf: Buf(T),
+        head: usize,
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = DequeIter(T)
+        pub const IterMut = DequeIterMut(T)
+        pub const Drain = DrainOf(Deque(T), T)
+        pub const Step = StepOf(Deque(T), T)
+        pub const Empty = EmptyOf(Deque(T))
+
+        /// An empty deque over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self { buf: Buf(T).empty(), head: 0, len: 0, alloc: alloc }
+        }
+
+        /// An empty deque on the allocator `self` was made with (`self.alloc`);
+        /// allocates nothing.  `xs.new_like()` is `Deque(T).init(xs.alloc)`.
+        pub fn new_like(self: &Self) Self { Self.init(self.alloc) }
+
+        /// An empty deque with room for `n` elements (rounded up to a
+        /// power of two; one allocation).
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var c: usize = 0
+            if n > 0 { c = grown(0, n) ?? return Err(OOM) }
+            let b = Buf(T).with_cap(alloc, c)?
+            Ok(Self { buf: b, head: 0, len: 0, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.buf.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        // The slot of logical index `i` (`cap` is a power of two, or
+        // `usize.MAX` for a zero-sized `T`, whose slots all coincide).
+        fn slot(self: &Self, i: usize) usize {
+            if T.size == 0 { return 0 }
+            (self.head +% i) & (self.buf.cap -% 1)
+        }
+
+        /// Room for `n` more elements; on `Err` nothing changed.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            if need <= self.buf.cap { return Ok() }
+            let c = grown(self.buf.cap, need) ?? return Err(OOM)
+            let fresh = Buf(T).with_cap(self.alloc, c)?
+            if T.size > 0 and self.len > 0 {
+                // The elements move as bytes, in the two runs of the ring
+                // (`head..cap`, then `0..`): no element is read as a `T`,
+                // so the fresh block holds no loan of the old one even
+                // when a `T` carries loans through a raw pointer (a fiber
+                // handle, 6i review #2).
+                var first = self.buf.cap -% self.head  // head < cap
+                if self.len < first { first = self.len }
+                // SAFETY: logical slots `0..len` hold the elements: `first`
+                // of them at `head..`, the rest at `0..`; they move to the
+                // slots `0..len < c` of the fresh block (distinct blocks).
+                unsafe {
+                    mem.copy_raw(
+                        u8,
+                        @bit_cast(*mut u8, fresh.at(0)),
+                        @bit_cast(*u8, self.buf.at(self.head)),
+                        first *% T.size,  // within the block
+                    )
+                    if first < self.len {
+                        mem.copy_raw(
+                            u8,
+                            @bit_cast(*mut u8, fresh.at(first)),
+                            @bit_cast(*u8, self.buf.at(0)),
+                            (self.len -% first) *% T.size,  // first < len
+                        )
+                    }
+                }
+            }
+            let old = mem.replace(&mut self.buf, fresh)
+            old.free(self.alloc)
+            self.head = 0
+            Ok()
+        }
+
+        /// Appends `x` at the back; on failure `x` comes back.
+        pub fn try_push_back(self: &mut Self, x: T) (AllocError, T)!void {
+            if self.reserve(1) is Err(e) {
+                return Err((e, x))
+            }
+            let s = self.slot(self.len)
+            // SAFETY: `len < cap`: slot `s` is free.
+            unsafe { self.buf.at(s).write(x) }
+            self.len +%= 1  // len < cap
+            Ok()
+        }
+
+        /// Prepends `x` at the front; on failure `x` comes back.
+        pub fn try_push_front(self: &mut Self, x: T) (AllocError, T)!void {
+            if self.reserve(1) is Err(e) {
+                return Err((e, x))
+            }
+            if T.size != 0 { self.head = (self.head +% self.buf.cap -% 1) & (self.buf.cap -% 1) }
+            let s = self.slot(0)
+            // SAFETY: `len < cap`: the slot before the old front is free.
+            unsafe { self.buf.at(s).write(x) }
+            self.len +%= 1  // len < cap
+            Ok()
+        }
+
+        /// Appends `x` at the back; on failure `x` is destroyed.
+        pub fn push_back(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Deque.push_back() cannot destroy a T it fails to store; use try_push_back(), which hands it back",
+                )
+            }
+            match self.try_push_back(x) {
+                Ok(_) => Ok(),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Prepends `x` at the front; on failure `x` is destroyed.
+        pub fn push_front(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Deque.push_front() cannot destroy a T it fails to store; use try_push_front(), which hands it back",
+                )
+            }
+            match self.try_push_front(x) {
+                Ok(_) => Ok(),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// Removes and returns the front element.
+        pub fn pop_front(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let s = self.slot(0)
+            self.head = self.slot(1)
+            self.len = n - 1
+            // SAFETY: slot `s` held the front element, now moved out.
+            Some(unsafe { self.buf.at(s).read() })
+        }
+
+        /// Removes and returns the back element.
+        pub fn pop_back(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let s = self.slot(n - 1)
+            self.len = n - 1
+            // SAFETY: slot `s` held the back element, now moved out.
+            Some(unsafe { self.buf.at(s).read() })
+        }
+
+        /// The element `i` places from the front.
+        pub fn get(self: &Self, i: usize) ?&T {
+            if i >= self.len { return None }
+            // SAFETY: `i < len`: the slot holds an element.
+            Some(unsafe { &*self.buf.at(self.slot(i)) })
+        }
+
+        /// The element `i` places from the front, mutably.
+        pub fn get_mut(self: &mut Self, i: usize) ?&mut T {
+            if i >= self.len { return None }
+            let s = self.slot(i)
+            // SAFETY: `i < len`, reached only through this `&mut`.
+            Some(unsafe { &mut *self.buf.at(s) })
+        }
+
+        pub fn front(self: &Self) ?&T { self.get(0) }
+        pub fn front_mut(self: &mut Self) ?&mut T { self.get_mut(0) }
+
+        pub fn back(self: &Self) ?&T {
+            if self.len == 0 { return None }
+            self.get(self.len - 1)
+        }
+
+        pub fn back_mut(self: &mut Self) ?&mut T {
+            let n = self.len
+            if n == 0 { return None }
+            self.get_mut(n - 1)
+        }
+
+        /// Removes every element (disposing each, front to back).
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Deque.clear() would discard linear elements; pop_front() them or drain() the deque",
+                )
+            }
+            loop {
+                match self.pop_front() {
+                    Some(x) => mem.dispose(x),
+                    None => return,
+                }
+            }
+        }
+
+        /// Disposes every element, then frees the block.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Deque.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the deque, then free_empty() the marker it ends with",
+                )
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        pub(package) fn release(self: Self) void {
+            let Self { buf, head: _, len: _, alloc } = self
+            buf.free(alloc)
+        }
+
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let x = self.pop_front() ?? return None
+            Some((x, at))
+        }
+
+        /// Consumes the deque: every element front to back, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Deque(T), T) {
+            DrainOf(Deque(T), T) { c: self, at: 0 }
+        }
+
+        /// Hands every element to `f` (front to back).
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Deque(T)) {
+            const S = StepOf(Deque(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        pub fn iter(self: &Self) DequeIter(T) { DequeIter(T) { q: self, i: 0 } }
+        pub fn iter_mut(self: &mut Self) DequeIterMut(T) { DequeIterMut(T) { q: self, i: 0 } }
+    }
+}
+
+fn DequeIter(comptime T: type) type {
+    return struct {
+        q: &Deque(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            // SAFETY: logical index `i < len` holds an element.
+            Some(unsafe { &*self.q.buf.at(self.q.slot(i)) })
+        }
+    }
+}
+
+fn DequeIterMut(comptime T: type) type {
+    return struct {
+        q: &mut Deque(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&mut T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            let s = self.q.slot(i)
+            // SAFETY: logical index `i < len`; each slot is handed out once.
+            Some(unsafe { &mut *self.q.buf.at(s) })
+        }
+    }
+}
+
+/// `Slab(T).Key`: a slot index and the generation it was handed out at.
+pub(package) fn SlabKey(comptime T: type) type {
+    return struct {
+        pub index: u32,
+        pub gen: u32,
+    }
+}
+
+/// Stable keys for values (spec 7.5: "replaces `Rc` graphs").  A removed
+/// slot is reused with a new generation, so a stale key finds `None`.
+pub(package) fn Slab(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    return @send(T.send) linear struct {
+        vals: Buf(T),
+        pub(package) gens: Buf(u32),
+        links: Buf(u32),
+        slots: usize,
+        cap: usize,
+        free: u32,
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Key = SlabKey(T)
+        pub const Iter = SlabIter(T)
+        pub const IterMut = SlabIterMut(T)
+        pub const Drain = DrainOf(Slab(T), (SlabKey(T), T))
+        pub const Step = StepOf(Slab(T), (SlabKey(T), T))
+        pub const Empty = EmptyOf(Slab(T))
+
+        /// An empty slab over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self {
+                vals: Buf(T).empty(),
+                gens: Buf(u32).empty(),
+                links: Buf(u32).empty(),
+                slots: 0,
+                cap: 0,
+                free: FREE_END,
+                len: 0,
+                alloc: alloc,
+            }
+        }
+
+        /// An empty slab on the allocator `self` was made with (`self.alloc`);
+        /// allocates nothing.  `xs.new_like()` is `Slab(T).init(xs.alloc)`.
+        pub fn new_like(self: &Self) Self { Self.init(self.alloc) }
+
+        /// An empty slab with room for `n` values.
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var s = Self.init(alloc)
+            match s.reserve(n) {
+                Ok(_) => Ok(s),
+                Err(e) => {
+                    s.release()
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        /// Room for `n` more values without growing.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.slots.checked_add(n) ?? return Err(OOM)
+            if need <= self.cap { return Ok() }
+            if need > MAX_SLOTS { return Err(OOM) }
+            var c = grown(self.cap, need) ?? return Err(OOM)
+            if c > MAX_SLOTS { c = MAX_SLOTS }
+            let a = self.alloc
+            let k = self.slots
+            // Each block grows on its own; `cap` moves only once all three
+            // did (a block left larger on `Err` is harmless).
+            if self.vals.cap < c { self.vals.resize(a, k, c)? }
+            if self.gens.cap < c { self.gens.resize(a, k, c)? }
+            if self.links.cap < c { self.links.resize(a, k, c)? }
+            self.cap = c
+            Ok()
+        }
+
+        fn gen(self: &Self, i: usize) u32 {
+            // SAFETY: `i < slots`: the slot's generation is initialized.
+            unsafe { *self.gens.at(i) }
+        }
+
+        fn link(self: &Self, i: usize) u32 {
+            // SAFETY: `i < slots`: the slot's link is initialized.
+            unsafe { *self.links.at(i) }
+        }
+
+        fn set_link(self: &mut Self, i: usize, v: u32) void {
+            // SAFETY: `i < slots <= cap`.
+            unsafe { self.links.at(i).write(v) }
+        }
+
+        // The slot of `k`, when it is occupied at `k.gen`.
+        fn find(self: &Self, k: SlabKey(T)) ?usize {
+            let i = k.index as usize
+            if i >= self.slots { return None }
+            if self.link(i) != OCCUPIED or self.gen(i) != k.gen { return None }
+            Some(i)
+        }
+
+        /// Stores `x` and returns its key; on failure `x` comes back.
+        pub fn try_insert(self: &mut Self, x: T) (AllocError, T)!SlabKey(T) {
+            var i: usize = 0
+            if self.free != FREE_END {
+                i = self.free as usize
+                self.free = self.link(i)
+            } else {
+                if self.reserve(1) is Err(e) {
+                    return Err((e, x))
+                }
+                i = self.slots
+                // SAFETY: `slots < cap` after `reserve(1)`.
+                unsafe { self.gens.at(i).write(0) }
+                self.slots = i +% 1  // < cap <= MAX_SLOTS
+            }
+            self.set_link(i, OCCUPIED)
+            // SAFETY: slot `i` is free (from the free list, or fresh).
+            unsafe { self.vals.at(i).write(x) }
+            self.len +%= 1  // len <= slots
+            Ok(SlabKey(T) { index: i.truncate(u32), gen: self.gen(i) })  // i < MAX_SLOTS
+        }
+
+        /// Stores `x` and returns its key; on failure `x` is destroyed.
+        pub fn insert(self: &mut Self, x: T) AllocError!SlabKey(T) {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Slab.insert() cannot destroy a T it fails to store; use try_insert(), which hands it back",
+                )
+            }
+            match self.try_insert(x) {
+                Ok(k) => Ok(k),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// The value under `k`.
+        pub fn get(self: &Self, k: SlabKey(T)) ?&T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under `k`, mutably.
+        pub fn get_mut(self: &mut Self, k: SlabKey(T)) ?&mut T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when `k` names a value.
+        pub fn contains(self: &Self, k: SlabKey(T)) bool { self.find(k).is_some() }
+
+        // Frees slot `i` (its value moved out): a new generation, or
+        // retirement when the generation would wrap.
+        fn vacate(self: &mut Self, i: usize) void {
+            let g = self.gen(i)
+            if g == u32.MAX {
+                self.set_link(i, RETIRED)
+            } else {
+                // SAFETY: `i < slots`.
+                unsafe { self.gens.at(i).write(g + 1) }
+                self.set_link(i, self.free)
+                self.free = i.truncate(u32)  // i < MAX_SLOTS
+            }
+            self.len -%= 1  // the slot was occupied: len >= 1
+        }
+
+        /// Removes and returns the value under `k`.
+        pub fn remove(self: &mut Self, k: SlabKey(T)) ?T {
+            let i = self.find(k) ?? return None
+            // SAFETY: slot `i` is occupied; its value moves out once.
+            let x = unsafe { self.vals.at(i).read() }
+            self.vacate(i)
+            Some(x)
+        }
+
+        /// Removes every value (disposing each); keys stay stale.
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Slab.clear() would discard linear elements; remove() them or drain() the slab",
+                )
+            }
+            for i in 0..self.slots {
+                if self.link(i) == OCCUPIED {
+                    // SAFETY: slot `i` is occupied.
+                    mem.dispose(unsafe { self.vals.at(i).read() })
+                    self.vacate(i)
+                }
+            }
+        }
+
+        /// Disposes every value, then frees the blocks.
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Slab.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the slab, then free_empty() the marker it ends with",
+                )
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        pub(package) fn release(self: Self) void {
+            let Self { vals, gens, links, slots: _, cap: _, free: _, len: _, alloc } = self
+            vals.free(alloc)
+            gens.free(alloc)
+            links.free(alloc)
+        }
+
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?((SlabKey(T), T), usize) {
+            var i = at
+            while i < self.slots {
+                if self.link(i) == OCCUPIED {
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.gen(i) }
+                    // SAFETY: slot `i` is occupied; its value moves out once.
+                    let x = unsafe { self.vals.at(i).read() }
+                    self.vacate(i)
+                    return Some(((k, x), i +% 1))  // i < slots
+                }
+                i +%= 1  // i < slots
+            }
+            None
+        }
+
+        /// Consumes the slab: every `(key, value)` in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Slab(T), (SlabKey(T), T)) {
+            DrainOf(Slab(T), (SlabKey(T), T)) { c: self, at: 0 }
+        }
+
+        /// Hands every value to `f` (slot order).
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Slab(T)) {
+            const S = StepOf(Slab(T), (SlabKey(T), T))
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(kx, rest) => {
+                        let (_, x) = kx
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        pub fn iter(self: &Self) SlabIter(T) { SlabIter(T) { s: self, i: 0 } }
+        pub fn iter_mut(self: &mut Self) SlabIterMut(T) { SlabIterMut(T) { s: self, i: 0 } }
+    }
+}
+
+fn SlabIter(comptime T: type) type {
+    return struct {
+        s: &Slab(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(SlabKey(T), &T) {
+            var i = self.i
+            while i < self.s.slots {
+                if self.s.link(i) == OCCUPIED {
+                    self.i = i +% 1  // i < slots
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.s.gen(i) }
+                    // SAFETY: slot `i` is occupied.
+                    return Some((k, unsafe { &*self.s.vals.at(i) }))
+                }
+                i +%= 1  // i < slots
+            }
+            self.i = i
+            None
+        }
+    }
+}
+
+fn SlabIterMut(comptime T: type) type {
+    return struct {
+        s: &mut Slab(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(SlabKey(T), &mut T) {
+            var i = self.i
+            while i < self.s.slots {
+                if self.s.link(i) == OCCUPIED {
+                    self.i = i +% 1  // i < slots
+                    let k = SlabKey(T) { index: i.truncate(u32), gen: self.s.gen(i) }
+                    // SAFETY: slot `i` is occupied; each slot is handed out once.
+                    return Some((k, unsafe { &mut *self.s.vals.at(i) }))
+                }
+                i +%= 1  // i < slots
+            }
+            self.i = i
+            None
+        }
+    }
+}
+
+/// A binary min-heap: `pop` returns the smallest element first, in the
+/// order of `Ordered.less` (or `<` for integers, `bool` and `Range`s).
+pub(package) fn PriorityQueue(comptime T: type) type {
+    comptime if not run_time_elem(T) { @compile_error(comptime { elem_message(T) }) }
+    comptime if not orderable(T) {
+        @compile_error(
+            "PriorityQueue(T) needs an ordered T: implement std.collections.Ordered (fn less(self: &Self, other: &Self) bool); floats are not ordered (NaN)",
+        )
+    }
+    return @send(T.send) linear struct {
+        buf: Buf(T),
+        len: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = HeapIter(T)
+        pub const Drain = DrainOf(PriorityQueue(T), T)
+        pub const Step = StepOf(PriorityQueue(T), T)
+        pub const Empty = EmptyOf(PriorityQueue(T))
+
+        pub fn init(alloc: Allocator) Self { Self { buf: Buf(T).empty(), len: 0, alloc: alloc } }
+
+        /// An empty queue on the allocator `self` was made with (`self.alloc`);
+        /// allocates nothing.  `xs.new_like()` is `PriorityQueue(T).init(xs.alloc)`.
+        pub fn new_like(self: &Self) Self { Self.init(self.alloc) }
+
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            let b = Buf(T).with_cap(alloc, n)?
+            Ok(Self { buf: b, len: 0, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        pub fn capacity(self: &Self) usize { self.buf.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            if need <= self.buf.cap { return Ok() }
+            let c = grown(self.buf.cap, need) ?? return Err(OOM)
+            let a = self.alloc
+            self.buf.resize(a, self.len, c)
+        }
+
+        // True when slot `i` comes before slot `j` (both hold elements).
+        fn before(self: &Self, i: usize, j: usize) bool {
+            // SAFETY: the caller passes `i, j < len`.
+            unsafe { less_than(T, &*self.buf.at(i), &*self.buf.at(j)) }
+        }
+
+        fn exchange(self: &mut Self, i: usize, j: usize) void {
+            if i == j { return }
+            // SAFETY: the caller passes distinct `i, j < len`.
+            unsafe { mem.swap(&mut *self.buf.at(i), &mut *self.buf.at(j)) }
+        }
+
+        /// Adds `x`; on failure `x` comes back.
+        pub fn try_push(self: &mut Self, x: T) (AllocError, T)!void {
+            if self.reserve(1) is Err(e) {
+                return Err((e, x))
+            }
+            var i = self.len
+            // SAFETY: `len < cap` after `reserve(1)`.
+            unsafe { self.buf.at(i).write(x) }
+            self.len = i +% 1  // len < cap
+            // Sift up: at most log2(len) rounds.
+            while i > 0 {
+                let parent = (i - 1) / 2
+                if not self.before(i, parent) { break }
+                self.exchange(i, parent)
+                i = parent
+            }
+            Ok()
+        }
+
+        /// Adds `x`; on failure `x` is destroyed.
+        pub fn push(self: &mut Self, x: T) AllocError!void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "PriorityQueue.push() cannot destroy a T it fails to store; use try_push(), which hands it back",
+                )
+            }
+            match self.try_push(x) {
+                Ok(_) => Ok(),
+                Err((e, back)) => {
+                    mem.dispose(back)
+                    Err(e)
+                },
+            }
+        }
+
+        /// The smallest element.
+        pub fn peek(self: &Self) ?&T {
+            if self.len == 0 { return None }
+            // SAFETY: slot 0 holds the smallest element.
+            Some(unsafe { &*self.buf.at(0) })
+        }
+
+        /// Removes and returns the smallest element.
+        pub fn pop(self: &mut Self) ?T {
+            let n = self.len
+            if n == 0 { return None }
+            let last = n - 1
+            self.exchange(0, last)
+            // SAFETY: slot `last` holds an element, now moved out.
+            let x = unsafe { self.buf.at(last).read() }
+            self.len = last
+            // Sift down: at most log2(len) rounds.
+            var i: usize = 0
+            loop {
+                let l = i.checked_mul(2) ?? break
+                let left = l.checked_add(1) ?? break
+                if left >= last { break }
+                var c = left
+                let right = left +% 1  // left < last
+                if right < last and self.before(right, left) { c = right }
+                if not self.before(c, i) { break }
+                self.exchange(i, c)
+                i = c
+            }
+            Some(x)
+        }
+
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "PriorityQueue.clear() would discard linear elements; pop() them or drain() the queue",
+                )
+            }
+            loop {
+                let n = self.len
+                if n == 0 { return }
+                self.len = n - 1
+                // SAFETY: slot `n - 1` holds an element, now moved out.
+                mem.dispose(unsafe { self.buf.at(n - 1).read() })
+            }
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "PriorityQueue.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the queue, then free_empty() the marker it ends with",
+                )
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        pub(package) fn release(self: Self) void {
+            let Self { buf, len: _, alloc } = self
+            buf.free(alloc)
+        }
+
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let x = self.pop() ?? return None
+            Some((x, at))
+        }
+
+        /// Consumes the queue: every element smallest first, then `Empty`.
+        pub fn drain(self: Self) DrainOf(PriorityQueue(T), T) {
+            DrainOf(PriorityQueue(T), T) { c: self, at: 0 }
+        }
+
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(PriorityQueue(T)) {
+            const S = StepOf(PriorityQueue(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows the elements in heap order (not sorted).
+        pub fn iter(self: &Self) HeapIter(T) { HeapIter(T) { q: self, i: 0 } }
+    }
+}
+
+fn HeapIter(comptime T: type) type {
+    return struct {
+        q: &PriorityQueue(T),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&T {
+            let i = self.i
+            if i >= self.q.len { return None }
+            self.i = i + 1
+            // SAFETY: `i < len`: slot `i` holds an element.
+            Some(unsafe { &*self.q.buf.at(i) })
+        }
+    }
+}
+
+// `links[i]` of an occupied slot, of a retired one, and the end of the
+// free list.
+const OCCUPIED: u32 = 0xFFFFFFFF
+
+const RETIRED: u32 = 0xFFFFFFFE
+
+const FREE_END: u32 = 0xFFFFFFFD
+
+// The most slots a Slab holds (the link values above are reserved).
+const MAX_SLOTS: usize = 0xFFFFFFFD

@@ -1,0 +1,1181 @@
+import std.collections.base.AllocError
+import std.collections.base.Allocator
+import std.collections.base.Buf
+import std.collections.base.DrainOf
+import std.collections.base.EmptyOf
+import std.collections.base.OOM
+import std.collections.base.StepOf
+import std.collections.base.elem_message
+import std.collections.base.is_bytes
+import std.collections.base.reject_key
+import std.collections.base.run_time_elem
+import std.collections.hash_key
+// std.collections.map
+import std.collections.hashable
+import std.collections.keys_equal
+import std.collections.less_than
+import std.collections.orderable
+import std.math
+import std.mem
+import std.meta.text
+import std.str
+
+// Control bytes: a full slot holds the 7-bit tag H2 (0..0x7f).
+const CTRL_EMPTY: u8 = 0x80
+
+const CTRL_DELETED: u8 = 0xfe
+
+const LSB: u64 = 0x0101010101010101
+
+const MSB: u64 = 0x8080808080808080
+
+// A group of 8 control bytes, all empty.
+const GROUP_EMPTY: u64 = 0x8080808080808080
+
+// The high bit of every byte of `w` equal to `b` (a false positive can
+// only follow a true match; keys are compared anyway).
+fn match_byte(w: u64, b: u8) u64 {
+    let x = w ^ (LSB *% (b as u64))
+    (x -% LSB) & ~x & MSB
+}
+
+// The high bit of every empty byte (0x80: bit 7 set, bit 6 clear).
+fn match_empty(w: u64) u64 { w & ~(w.shl_wrapping(1)) & MSB }
+
+// The high bit of every empty or deleted byte.
+fn match_free(w: u64) u64 { w & MSB }
+
+// The index (0..8) of the lowest byte whose high bit is set in `m != 0`.
+fn lowest(m: u64) usize {
+    for k in 0usize..8 {
+        if m.shr_wrapping((k *% 8 +% 7).truncate(u32)) & 1 != 0 { return k }
+    }
+    0
+}
+
+/// A hash map (Swiss table: one control byte per slot, 8-slot groups,
+/// power-of-two capacity, at most 7/8 full counting tombstones).  `K` is
+/// `Hashable`, an integer, `bool`, a `Range`, `[]u8` or an array of keys.
+/// Iteration order is unspecified but deterministic.
+pub(package) fn Map(comptime K: type, comptime V: type) type {
+    comptime if not hashable(K) { reject_key(K) }
+    comptime if not run_time_elem(V) { @compile_error(comptime { elem_message(V) }) }
+    return @send(K.send and V.send) linear struct {
+        ctrl: Buf(u64),
+        keys: Buf(K),
+        vals: Buf(V),
+        cap: usize,
+        len: usize,
+        tombs: usize,
+        pub alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+
+        pub const DISPOSABLE: bool = mem.disposable(K) and mem.disposable(V)
+        pub const Iter = MapIter(K, V)
+        pub const IterMut = MapIterMut(K, V)
+        pub const Keys = MapKeys(K, V)
+        pub const Values = MapValues(K, V)
+        pub const ValuesMut = MapValuesMut(K, V)
+        pub const Drain = DrainOf(Map(K, V), (K, V))
+        pub const Step = StepOf(Map(K, V), (K, V))
+        pub const Empty = EmptyOf(Map(K, V))
+
+        /// An empty map over `alloc`; allocates nothing.
+        pub fn init(alloc: Allocator) Self {
+            Self {
+                ctrl: Buf(u64).empty(),
+                keys: Buf(K).empty(),
+                vals: Buf(V).empty(),
+                cap: 0,
+                len: 0,
+                tombs: 0,
+                alloc: alloc,
+            }
+        }
+
+        /// An empty map on the allocator `self` was made with (`self.alloc`);
+        /// allocates nothing.  `xs.new_like()` is `Map(K, V).init(xs.alloc)`.
+        pub fn new_like(self: &Self) Self { Self.init(self.alloc) }
+
+        /// An empty map with room for `n` entries.
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            var m = Self.init(alloc)
+            match m.reserve(n) {
+                Ok(_) => Ok(m),
+                Err(e) => {
+                    m.release()
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.len }
+        /// The number of slots (entries fit up to 7/8 of it).
+        pub fn capacity(self: &Self) usize { self.cap }
+        pub fn is_empty(self: &Self) bool { self.len == 0 }
+
+        fn group(self: &Self, g: usize) u64 {
+            // SAFETY: the caller passes `g < cap / 8`.
+            unsafe { *self.ctrl.at(g) }
+        }
+
+        fn ctrl_of(self: &Self, i: usize) u8 {
+            let w = self.group(i >> 3)
+            w.shr_wrapping(((i & 7) *% 8).truncate(u32)).truncate(u8)
+        }
+
+        fn set_ctrl(self: &mut Self, i: usize, b: u8) void {
+            let sh = ((i & 7) *% 8).truncate(u32)
+            let ff: u64 = 0xff
+            let p = self.ctrl.at(i >> 3)
+            // SAFETY: `i < cap`: group `i / 8` exists.
+            unsafe {
+                let w = *p
+                p.write((w & ~(ff.shl_wrapping(sh))) | (b as u64).shl_wrapping(sh))
+            }
+        }
+
+        fn full(self: &Self, i: usize) bool { self.ctrl_of(i) < 0x80 }
+
+        // The slot holding `k` (hash `h`).
+        fn find(self: &Self, k: &K, h: u64) ?usize {
+            if self.cap == 0 { return None }
+            let groups = self.cap >> 3
+            let mask = groups -% 1  // groups >= 1
+            let tag = (h & 0x7f).truncate(u8)
+            var g = h.shr_wrapping(7).truncate(usize) & mask
+            var stride: usize = 0
+            while stride < groups {
+                let w = self.group(g)
+                var m = match_byte(w, tag)
+                while m != 0 {
+                    let i = (g *% 8) +% lowest(m)  // < cap
+                    // SAFETY: a matching control byte marks a full slot.
+                    if self.ctrl_of(i) == tag and keys_equal(K, unsafe { &*self.keys.at(i) }, k) {
+                        return Some(i)
+                    }
+                    m &= m -% 1
+                }
+                if match_empty(w) != 0 { return None }
+                stride +%= 1  // < groups
+                g = (g +% stride) & mask
+            }
+            None
+        }
+
+        // `find` for a borrowed `str.Str` key (K = `str.String` only).
+        fn find_str(self: &Self, k: str.Str, h: u64) ?usize {
+            comptime if K != str.String {
+                return None
+            } else {
+                if self.cap == 0 { return None }
+                let groups = self.cap >> 3
+                let mask = groups -% 1  // groups >= 1
+                let tag = (h & 0x7f).truncate(u8)
+                var g = h.shr_wrapping(7).truncate(usize) & mask
+                var stride: usize = 0
+                while stride < groups {
+                    let w = self.group(g)
+                    var m = match_byte(w, tag)
+                    while m != 0 {
+                        let i = (g *% 8) +% lowest(m)  // < cap
+                        // SAFETY: a matching control byte marks a full slot.
+                        if self.ctrl_of(i) == tag and unsafe { &*self.keys.at(i) }.eql_str(k) {
+                            return Some(i)
+                        }
+                        m &= m -% 1
+                    }
+                    if match_empty(w) != 0 { return None }
+                    stride +%= 1  // < groups
+                    g = (g +% stride) & mask
+                }
+                None
+            }
+        }
+
+        // A free slot for hash `h` (one exists: the load stays below 1).
+        fn free_slot(self: &Self, h: u64) usize {
+            let groups = self.cap >> 3
+            let mask = groups -% 1
+            var g = h.shr_wrapping(7).truncate(usize) & mask
+            var stride: usize = 0
+            while stride < groups {
+                let m = match_free(self.group(g))
+                if m != 0 { return (g *% 8) +% lowest(m) }
+                stride +%= 1
+                g = (g +% stride) & mask
+            }
+            0
+        }
+
+        // Moves every entry into a fresh table of `new_cap` slots (a power
+        // of two, at least 8).  On `Err` nothing changed.
+        fn rebuild(self: &mut Self, new_cap: usize) AllocError!void {
+            let a = self.alloc
+            let groups = new_cap >> 3
+            var ctrl = Buf(u64).with_cap(a, groups)?
+            let keys = match Buf(K).with_cap(a, new_cap) {
+                Ok(b) => b,
+                Err(e) => {
+                    ctrl.free(a)
+                    return Err(e)
+                },
+            }
+            let vals = match Buf(V).with_cap(a, new_cap) {
+                Ok(b) => b,
+                Err(e) => {
+                    ctrl.free(a)
+                    keys.free(a)
+                    return Err(e)
+                },
+            }
+            for g in 0..groups {
+                // SAFETY: `g < groups`, the new control block's length.
+                unsafe { ctrl.at(g).write(GROUP_EMPTY) }
+            }
+            var fresh = Self {
+                ctrl: ctrl,
+                keys: keys,
+                vals: vals,
+                cap: new_cap,
+                len: 0,
+                tombs: 0,
+                alloc: a,
+            }
+            for i in 0..self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move once.
+                    let k = unsafe { self.keys.at(i).read() }
+                    let v = unsafe { self.vals.at(i).read() }
+                    let h = hash_key(K, &k)
+                    let j = fresh.free_slot(h)
+                    fresh.set_ctrl(j, (h & 0x7f).truncate(u8))
+                    // SAFETY: slot `j` of the fresh table is free.
+                    unsafe {
+                        fresh.keys.at(j).write(k)
+                        fresh.vals.at(j).write(v)
+                    }
+                    fresh.len +%= 1  // <= old len
+                }
+            }
+            let old = mem.replace(self, fresh)
+            old.release()
+            Ok()
+        }
+
+        // The slot count for `n` entries at 7/8 load: a power of two >= 8.
+        fn slots_for(n: usize) ?usize {
+            var c: usize = 8
+            while c / 8 * 7 < n {
+                c = c.checked_mul(2) ?? return None
+            }
+            Some(c)
+        }
+
+        /// Room for `n` more entries without rehashing.  A table full of
+        /// tombstones is rebuilt at the same size.
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void {
+            if n == 0 { return Ok() }
+            let need = self.len.checked_add(n) ?? return Err(OOM)
+            let used = self.len.checked_add(self.tombs) ?? return Err(OOM)
+            let used_after = used.checked_add(n) ?? return Err(OOM)
+            if used_after <= self.cap / 8 * 7 { return Ok() }
+            var target = Self.slots_for(need) ?? return Err(OOM)
+            if target <= self.cap {
+                // Tombstones filled it: the same size only while at most
+                // half the load is live, else the next size, so a rebuild
+                // frees room for many inserts (decisions D-242).
+                target = self.cap
+                if need > self.cap / 8 * 7 / 2 {
+                    target = self.cap.checked_mul(2) ?? return Err(OOM)
+                }
+            }
+            if not Buf(K).fits(target) or not Buf(V).fits(target) { return Err(OOM) }
+            self.rebuild(target)
+        }
+
+        // Ensures capacity for one new entry (no-op when a slot or tombstone
+        // is already free).
+        fn ensure_slot(self: &mut Self, h: u64) AllocError!void {
+            if self.cap == 0 or self.ctrl_of(self.free_slot(h)) != CTRL_DELETED {
+                self.reserve(1)?
+            }
+            Ok()
+        }
+
+        // Writes `k` and `v` into a free slot for hash `h` (caller ensured
+        // capacity via `ensure_slot`); returns the slot index.
+        fn write_new(self: &mut Self, h: u64, k: K, v: V) usize {
+            let i = self.free_slot(h)
+            if self.ctrl_of(i) == CTRL_DELETED { self.tombs -%= 1 }  // a tombstone counted
+            self.set_ctrl(i, (h & 0x7f).truncate(u8))
+            // SAFETY: slot `i` is free.
+            unsafe {
+                self.keys.at(i).write(k)
+                self.vals.at(i).write(v)
+            }
+            self.len +%= 1  // < cap
+            i
+        }
+
+        /// The value under `k`.
+        /// Lends the value under `k`.  (`StaticMap.get` copies instead: its
+        /// keys and values are comptime data, nothing to borrow.)
+        pub fn get(self: &Self, k: &K) ?&V {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            // SAFETY: slot `i` is full.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under `k`, mutably.
+        pub fn get_mut(self: &mut Self, k: &K) ?&mut V {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            // SAFETY: slot `i` is full, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when `k` has a value.
+        pub fn contains(self: &Self, k: &K) bool { self.find(k, hash_key(K, k)).is_some() }
+
+        /// A copy of the value under `k`, or `default` when there is none (a copyable `V`).
+        pub fn get_or(self: &Self, k: &K, default: V) V {
+            comptime assert_free(V)
+            match self.get(k) {
+                Some(v) => *v,
+                None => default,
+            }
+        }
+
+        /// Stores `v` under `k`.  A key already present keeps the stored
+        /// key, and `(k, old value)` come back in `Ok(Some(..))`; on
+        /// failure `k` and `v` come back with the error.
+        pub fn try_insert(self: &mut Self, k: K, v: V) (AllocError, K, V)!?(K, V) {
+            let h = hash_key(K, &k)
+            if self.find(&k, h) is Some(i) {
+                // SAFETY: slot `i` is full.
+                let old = mem.replace(unsafe { &mut *self.vals.at(i) }, v)
+                return Ok(Some((k, old)))
+            }
+            if self.ensure_slot(h) is Err(e) { return Err((e, k, v)) }
+            let _ = self.write_new(h, k, v)
+            Ok(None)
+        }
+
+        /// Stores `v` under `k` and returns the old value; a key already
+        /// present keeps the stored key and `k` is disposed; on failure
+        /// `k` and `v` are disposed.
+        pub fn insert(self: &mut Self, k: K, v: V) AllocError!?V {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error(
+                    "Map.insert() cannot destroy a key or value it fails to store; use try_insert(), which hands them back",
+                )
+            }
+            let h = hash_key(K, &k)
+            if self.find(&k, h) is Some(i) {
+                mem.dispose(k)
+                // SAFETY: slot `i` is full.
+                return Ok(Some(mem.replace(unsafe { &mut *self.vals.at(i) }, v)))
+            }
+            if self.ensure_slot(h) is Err(e) {
+                mem.dispose(k)
+                mem.dispose(v)
+                return Err(e)
+            }
+            let _ = self.write_new(h, k, v)
+            Ok(None)
+        }
+
+        /// Removes the entry under `k` and returns its value (the stored key
+        /// is disposed); `remove` keeps the key too.
+        pub fn take(self: &mut Self, k: &K) ?V {
+            comptime if not mem.disposable(K) {
+                @compile_error(
+                    "Map.take() would discard a linear key; use remove(), which returns it",
+                )
+            }
+            let (key, v) = self.remove(k) ?? return None
+            mem.dispose(key)
+            Some(v)
+        }
+
+        /// As `entry`, but the default is `make()`, called only when `k` is
+        /// absent (so a costly or linear default is not built, then
+        /// disposed): `m.entry_with(id, fn () List(u32) { List(u32).init(a) })?`.
+        /// `k` is disposed when it is present, or on failure.
+        pub fn entry_with(self: &mut Self, k: K, comptime F: type, make: F) AllocError!&mut V {
+            comptime if not mem.disposable(K) {
+                @compile_error(
+                    "Map.entry_with() cannot destroy a key it does not store; use get_mut() and try_insert()",
+                )
+            }
+            let h = hash_key(K, &k)
+            var slot: usize = 0
+            match self.find(&k, h) {
+                Some(i) => {
+                    mem.dispose(k)
+                    slot = i
+                },
+                None => {
+                    if self.ensure_slot(h) is Err(e) {
+                        mem.dispose(k)
+                        return Err(e)
+                    }
+                    slot = self.write_new(h, k, make())
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
+        }
+
+        /// The value under `k`, inserting `default` when `k` is absent
+        /// (`k` and `default` are disposed when it is present, or on
+        /// failure).
+        pub fn entry(self: &mut Self, k: K, default: V) AllocError!&mut V {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error(
+                    "Map.entry() cannot destroy a key or value it does not store; use get_mut() and try_insert()",
+                )
+            }
+            let h = hash_key(K, &k)
+            var slot: usize = 0
+            match self.find(&k, h) {
+                Some(i) => {
+                    mem.dispose(k)
+                    mem.dispose(default)
+                    slot = i
+                },
+                None => {
+                    if self.ensure_slot(h) is Err(e) {
+                        mem.dispose(k)
+                        mem.dispose(default)
+                        return Err(e)
+                    }
+                    slot = self.write_new(h, k, default)
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
+        }
+
+        /// The value under the borrowed key `k` (K = `str.String` only).
+        pub fn get_str(self: &Self, k: str.Str) ?&V {
+            comptime if K != str.String { @compile_error("Map.get_str() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            // SAFETY: slot `i` is full.
+            Some(unsafe { &*self.vals.at(i) })
+        }
+
+        /// The value under the borrowed key `k`, mutably (K = `str.String`).
+        pub fn get_str_mut(self: &mut Self, k: str.Str) ?&mut V {
+            comptime if K != str.String { @compile_error("Map.get_str_mut() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            // SAFETY: slot `i` is full, reached only through this `&mut`.
+            Some(unsafe { &mut *self.vals.at(i) })
+        }
+
+        /// True when the borrowed key `k` has a value (K = `str.String`).
+        pub fn contains_str(self: &Self, k: str.Str) bool {
+            comptime if K != str.String {
+                @compile_error("Map.contains_str() needs K = str.String")
+            }
+            self.find_str(k, hash_key(str.Str, &k)).is_some()
+        }
+
+        /// Removes the entry under the borrowed key `k`; the stored key
+        /// comes back with the value (K = `str.String`).
+        pub fn remove_str(self: &mut Self, k: str.Str) ?(K, V) {
+            comptime if K != str.String { @compile_error("Map.remove_str() needs K = str.String") }
+            let i = self.find_str(k, hash_key(str.Str, &k)) ?? return None
+            Some(self.take_slot(i))
+        }
+
+        // Moves the key and value out of the full slot `i` (a result that
+        // borrows nothing of a lookup key, for `Set.remove_str`).
+        fn take_slot(self: &mut Self, i: usize) (K, V) {
+            // SAFETY: slot `i` is full; key and value move out once.
+            let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
+            self.vacate(i)
+            if self.len == 0 { self.reset_ctrl() }
+            out
+        }
+
+        /// The value under the borrowed key `k`, inserting `default` under
+        /// a new `String.from(self.alloc, k)` only when `k` is absent
+        /// (K = `str.String`, V free: a present key drops `default`).
+        pub fn entry_str(self: &mut Self, k: str.Str, default: V) AllocError!&mut V {
+            comptime if K != str.String { @compile_error("Map.entry_str() needs K = str.String") }
+            comptime if V.linear {
+                @compile_error(
+                    "Map.entry_str() drops `default` when the key is present; V must not be linear",
+                )
+            }
+            let h = hash_key(str.Str, &k)
+            var slot: usize = 0
+            match self.find_str(k, h) {
+                Some(i) => { slot = i },
+                None => {
+                    self.ensure_slot(h)?
+                    let key = str.String.from(self.alloc, k)?
+                    slot = self.write_new(h, key, default)
+                },
+            }
+            // SAFETY: slot `slot` is full, reached only through this `&mut`.
+            Ok(unsafe { &mut *self.vals.at(slot) })
+        }
+
+        // Empties slot `i` (its key and value moved out).
+        fn vacate(self: &mut Self, i: usize) void {
+            self.set_ctrl(i, CTRL_DELETED)
+            self.tombs +%= 1  // tombs + len <= cap
+            self.len -%= 1  // the slot was full
+        }
+
+        /// Removes and returns the entry under `k`.
+        pub fn remove(self: &mut Self, k: &K) ?(K, V) {
+            let i = self.find(k, hash_key(K, k)) ?? return None
+            Some(self.take_slot(i))
+        }
+
+        // Marks every slot empty (no entry is left).
+        fn reset_ctrl(self: &mut Self) void {
+            for g in 0..(self.cap >> 3) {
+                // SAFETY: `g < cap / 8`.
+                unsafe { self.ctrl.at(g).write(GROUP_EMPTY) }
+            }
+            self.tombs = 0
+        }
+
+        /// Removes every entry (disposing each key and value).
+        pub fn clear(self: &mut Self) void {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error(
+                    "Map.clear() would discard linear keys or values; remove() them or drain() the map",
+                )
+            }
+            for i in 0..self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move out once.
+                    mem.dispose(unsafe { self.keys.at(i).read() })
+                    mem.dispose(unsafe { self.vals.at(i).read() })
+                }
+            }
+            self.len = 0
+            self.reset_ctrl()
+        }
+
+        /// Disposes every key and value, then frees the table.
+        pub fn deinit(self: Self) void {
+            comptime if not (mem.disposable(K) and mem.disposable(V)) {
+                @compile_error(
+                    "Map.deinit() would discard linear keys or values; give them deinit(self: Self) void and DISPOSABLE = true, or drain() the map, then free_empty() the marker it ends with",
+                )
+            }
+            var me = self
+            me.clear()
+            me.release()
+        }
+
+        pub(package) fn release(self: Self) void {
+            let Self { ctrl, keys, vals, cap: _, len: _, tombs: _, alloc } = self
+            ctrl.free(alloc)
+            keys.free(alloc)
+            vals.free(alloc)
+        }
+
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?((K, V), usize) {
+            var i = at
+            while i < self.cap {
+                if self.full(i) {
+                    // SAFETY: slot `i` is full; key and value move out once.
+                    let out = unsafe { (self.keys.at(i).read(), self.vals.at(i).read()) }
+                    self.vacate(i)
+                    return Some((out, i +% 1))  // i < cap
+                }
+                i +%= 1  // i < cap
+            }
+            None
+        }
+
+        /// Consumes the map: every `(key, value)` in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Map(K, V), (K, V)) {
+            DrainOf(Map(K, V), (K, V)) { c: self, at: 0 }
+        }
+
+        pub fn drain_each(self: Self, f: fn((K, V)) void) EmptyOf(Map(K, V)) {
+            const S = StepOf(Map(K, V), (K, V))
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows every entry.
+        pub fn iter(self: &Self) MapIter(K, V) { MapIter(K, V) { m: self, i: 0 } }
+        /// Borrows every entry, the values mutably.
+        pub fn iter_mut(self: &mut Self) MapIterMut(K, V) { MapIterMut(K, V) { m: self, i: 0 } }
+        /// Borrows every key.
+        pub fn keys(self: &Self) MapKeys(K, V) { MapKeys(K, V) { m: self, i: 0 } }
+        /// Borrows every value.
+        pub fn values(self: &Self) MapValues(K, V) { MapValues(K, V) { m: self, i: 0 } }
+        /// Borrows every value mutably.
+        pub fn values_mut(self: &mut Self) MapValuesMut(K, V) {
+            MapValuesMut(K, V) { m: self, i: 0 }
+        }
+
+        // The next full slot at or after `from`.
+        fn next_full(self: &Self, from: usize) ?usize {
+            var i = from
+            while i < self.cap {
+                if self.full(i) { return Some(i) }
+                i +%= 1  // i < cap
+            }
+            None
+        }
+    }
+}
+
+fn MapIter(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(&K, &V) {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { (&*self.m.keys.at(s), &*self.m.vals.at(s)) })
+        }
+    }
+}
+
+fn MapIterMut(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &mut Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(&K, &mut V) {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full; each slot is handed out once.
+            Some(unsafe { (&*self.m.keys.at(s), &mut *self.m.vals.at(s)) })
+        }
+    }
+}
+
+fn MapKeys(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&K {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { &*self.m.keys.at(s) })
+        }
+    }
+}
+
+fn MapValues(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&V {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full.
+            Some(unsafe { &*self.m.vals.at(s) })
+        }
+    }
+}
+
+fn MapValuesMut(comptime K: type, comptime V: type) type {
+    return struct {
+        m: &mut Map(K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?&mut V {
+            let s = self.m.next_full(self.i) ?? return None
+            self.i = s +% 1  // s < cap
+            // SAFETY: slot `s` is full; each slot is handed out once.
+            Some(unsafe { &mut *self.m.vals.at(s) })
+        }
+    }
+}
+
+/// A hash set: a `Map(T, void)`.
+pub(package) fn Set(comptime T: type) type {
+    comptime if not hashable(T) { reject_key(T) }
+    return @send(T.send) linear struct {
+        m: Map(T, void),
+        pub alloc: Allocator,
+
+        const Self = @This()
+
+        pub const DISPOSABLE: bool = mem.disposable(T)
+        pub const Iter = MapKeys(T, void)
+        pub const Drain = DrainOf(Set(T), T)
+        pub const Step = StepOf(Set(T), T)
+        pub const Empty = EmptyOf(Set(T))
+
+        pub fn init(alloc: Allocator) Self { Self { m: Map(T, void).init(alloc), alloc: alloc } }
+
+        /// An empty set on the allocator `self` was made with (`self.alloc`);
+        /// allocates nothing.  `xs.new_like()` is `Set(T).init(xs.alloc)`.
+        pub fn new_like(self: &Self) Self { Self.init(self.alloc) }
+
+        pub fn with_capacity(alloc: Allocator, n: usize) AllocError!Self {
+            let m = Map(T, void).with_capacity(alloc, n)?
+            Ok(Self { m: m, alloc: alloc })
+        }
+
+        pub fn len(self: &Self) usize { self.m.len }
+        pub fn capacity(self: &Self) usize { self.m.cap }
+        pub fn is_empty(self: &Self) bool { self.m.len == 0 }
+        pub fn reserve(self: &mut Self, n: usize) AllocError!void { self.m.reserve(n) }
+        pub fn contains(self: &Self, x: &T) bool { self.m.contains(x) }
+
+        /// Adds `x`; an element already present hands `x` back in
+        /// `Ok(Some(x))`, a failure with the error.
+        pub fn try_insert(self: &mut Self, x: T) (AllocError, T)!?T {
+            match self.m.try_insert(x, {}) {
+                Ok(Some(kv)) => {
+                    let (k, _) = kv
+                    Ok(Some(k))
+                },
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    let (err, k, _) = e
+                    Err((err, k))
+                },
+            }
+        }
+
+        /// Adds `x`: true when it was new; false (with `x` disposed) when
+        /// it was present; on failure `x` is disposed.
+        pub fn insert(self: &mut Self, x: T) AllocError!bool {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Set.insert() cannot destroy a T it does not store; use try_insert(), which hands it back",
+                )
+            }
+            match self.try_insert(x) {
+                Ok(Some(back)) => {
+                    mem.dispose(back)
+                    Ok(false)
+                },
+                Ok(None) => Ok(true),
+                Err(e) => {
+                    let (err, back) = e
+                    mem.dispose(back)
+                    Err(err)
+                },
+            }
+        }
+
+        /// True when the borrowed `k` is in the set (T = `str.String`).
+        pub fn contains_str(self: &Self, k: str.Str) bool {
+            comptime if T != str.String {
+                @compile_error("Set.contains_str() needs T = str.String")
+            }
+            self.m.contains_str(k)
+        }
+
+        /// Removes and returns the element equal to the borrowed `k`
+        /// (T = `str.String`).
+        pub fn remove_str(self: &mut Self, k: str.Str) ?T {
+            comptime if T != str.String { @compile_error("Set.remove_str() needs T = str.String") }
+            let i = self.m.find_str(k, hash_key(str.Str, &k)) ?? return None
+            let (key, _) = self.m.take_slot(i)
+            Some(key)
+        }
+
+        /// Removes and returns the element equal to `x`.
+        pub fn remove(self: &mut Self, x: &T) ?T {
+            let i = self.m.find(x, hash_key(T, x)) ?? return None
+            let (k, _) = self.m.take_slot(i)
+            Some(k)
+        }
+
+        /// True when every element of this set is in `other`.
+        pub fn is_subset(self: &Self, other: &Self) bool {
+            for x in self {
+                if not other.contains(x) { return false }
+            }
+            true
+        }
+
+        /// True when no element is in both sets.
+        pub fn is_disjoint(self: &Self, other: &Self) bool {
+            for x in self {
+                if other.contains(x) { return false }
+            }
+            true
+        }
+
+        /// The union (`union` is a keyword): a new set (on this set's
+        /// allocator) of the elements in either set.  T must be copyable.
+        pub fn merged(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len() +% other.len())?  // sizes of live sets: no wrap
+            var r = out.fill(self, self, None)
+            if r is Ok(_) { r = out.fill(other, other, None) }
+            out.finished(r)
+        }
+
+        /// A new set of the elements in both sets (the intersection; as `merged`).
+        pub fn common(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len())?
+            let r = out.fill(self, other, Some(true))
+            out.finished(r)
+        }
+
+        /// A new set of the elements of this set that are not in `other`
+        /// (the difference; as `merged`).
+        pub fn without(self: &Self, other: &Self) AllocError!Self {
+            var out = Self.with_capacity(self.alloc, self.len())?
+            let r = out.fill(self, other, Some(false))
+            out.finished(r)
+        }
+
+        // Copies the elements `x` of `src` with `other.contains(x) == only`
+        // (every element when `only` is None) into this set.
+        fn fill(self: &mut Self, src: &Self, other: &Self, only: ?bool) AllocError!void {
+            comptime if not T.copyable {
+                @compile_error(
+                    "merged(), common() and without() copy their elements; T must be copyable (T.copyable)",
+                )
+            }
+            for x in src {
+                if only is Some(want) and other.contains(x) != want { continue }
+                let _ = self.insert(*x)?
+            }
+            Ok()
+        }
+
+        // `self` when `r` is Ok; otherwise frees it and passes the error on.
+        fn finished(self: Self, r: AllocError!void) AllocError!Self {
+            match r {
+                Ok(_) => Ok(self),
+                Err(e) => {
+                    self.deinit()
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn clear(self: &mut Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Set.clear() would discard linear elements; remove() them or drain() the set",
+                )
+            }
+            self.m.clear()
+        }
+
+        pub fn deinit(self: Self) void {
+            comptime if not mem.disposable(T) {
+                @compile_error(
+                    "Set.deinit() would discard linear elements; give the element type deinit(self: Self) void and DISPOSABLE = true, or drain() the set, then free_empty() the marker it ends with",
+                )
+            }
+            let Self { m, alloc: _ } = self
+            m.deinit()
+        }
+
+        pub(package) fn release(self: Self) void {
+            let Self { m, alloc: _ } = self
+            m.release()
+        }
+
+        pub(package) fn drain_take(self: &mut Self, at: usize) ?(T, usize) {
+            let kva = self.m.drain_take(at) ?? return None
+            let (kv, next) = kva
+            let (k, _) = kv
+            Some((k, next))
+        }
+
+        /// Consumes the set: every element in slot order, then `Empty`.
+        pub fn drain(self: Self) DrainOf(Set(T), T) { DrainOf(Set(T), T) { c: self, at: 0 } }
+
+        pub fn drain_each(self: Self, f: fn(T) void) EmptyOf(Set(T)) {
+            const S = StepOf(Set(T), T)
+            var d = self.drain()
+            loop {
+                match d.next() {
+                    S.Item(x, rest) => {
+                        f(x)
+                        d = rest
+                    },
+                    S.Done(e) => return e,
+                }
+            }
+        }
+
+        /// Borrows every element.
+        pub fn iter(self: &Self) MapKeys(T, void) { self.m.keys() }
+    }
+}
+
+/// A read-only map whose entries are fixed when the program is compiled:
+/// `init` runs at compile time on a literal and the table becomes static
+/// data, so it needs no allocator, has nothing to release and works in a
+/// module-level `const`, freestanding and on wasm.
+///
+///     const MIME = static_map(&[("html", "text/html"), ("css", "text/css")])
+///     let mime = MIME.get(ext) ?? "application/octet-stream"
+///
+/// `static_map` takes `K` and `V` from the entries: string literals are
+/// `[]u8`, an integer literal is `i32` unless suffixed (`80u16`).  Name
+/// other types first: `static_map([]u8, u16, &[("http", 80)])` (or
+/// `StaticMap([]u8, u16).init(&[..])`).  An enum key is written `.Green`
+/// once another entry names the enum (`(Light.Red, 30), (.Green, 0)`) or
+/// when `K` is written.  A key given twice is a compile error at its second
+/// entry.  Ordered keys (`orderable(K)`:
+/// integers, `[]u8`, enums, tuples of them) are kept sorted and found by
+/// binary search above `STATIC_MAP_LINEAR_MAX` entries; other keys (a
+/// `Hashable` struct) by a linear scan.  An `Ordered` key's `less` must
+/// agree with its equality (equal keys neither less than the other, and
+/// keys neither less than the other equal): lookups and the repeated-key
+/// check rely on it.  `get`, `contains`, `iter` and
+/// `len` are `Map`'s, but take and return keys and values by value (they
+/// are static data); `iter` yields the entries in key order.
+pub(package) fn StaticMap(comptime K: type, comptime V: type) type {
+    comptime if not hashable(K) { reject_key(K) }
+    return struct {
+        es: [](K, V),
+
+        const Self = @This()
+        pub const Iter = StaticMapIter(K, V)
+
+        /// The map of `entries`, built at compile time; a key given twice
+        /// is a compile error naming both entries.
+        pub fn init(comptime entries: [](K, V)) Self {
+            comptime if entries.len == 0 {
+                Self { es: entries }
+            } else {
+                comptime {
+                    // Sorted through a permutation of positions: swapping
+                    // the entries themselves would move borrowed data.
+                    var order = [0usize] ** entries.len
+                    for i in 0..entries.len { order[i] = i }
+                    if orderable(K) { sort_order(K, V, entries, &mut order) }
+                    var es = [entries[0]] ** entries.len
+                    for i in 0..entries.len {
+                        if entries.get(order[i]) is Some(e) { es[i] = *e }
+                    }
+                    if repeated_key(K, V, entries, &es) is Some((first, second)) {
+                        // C011 at the second entry (at the `init` call
+                        // when the entries are not a literal); the key is
+                        // shown when `std.meta.text.fmt` can show a `K`.
+                        @compile_error_at(
+                            &entries[second],
+                            comptime if is_bytes(K) {
+                                text.fmt(
+                                    "StaticMap: the key \"{}\" is given twice (entries {} and {}, counting from 0); remove one of them",
+                                    (entries[first].0, first, second),
+                                )
+                            } else if K.kind_of == .Int or K.kind_of == .Enum {
+                                text.fmt(
+                                    "StaticMap: the key {} is given twice (entries {} and {}, counting from 0); remove one of them",
+                                    (entries[first].0, first, second),
+                                )
+                            } else {
+                                text.fmt(
+                                    "StaticMap: entries {} and {} have the same key (counting from 0); remove one of them",
+                                    (first, second),
+                                )
+                            },
+                        )
+                    }
+                    Self { es: &es }
+                }
+            }
+        }
+
+        pub fn len(self: &Self) usize { self.es.len }
+        pub fn is_empty(self: &Self) bool { self.es.len == 0 }
+
+        /// The value of key `k`, if the map has it.  Keys and values are
+        /// static data, so both pass by value: `CODES.get("S001") ?? ""`
+        /// (`Map.get` borrows: `&K` in, `?&V` out).
+        pub fn get(self: &Self, k: K) ?V {
+            comptime assert_free(K)
+            comptime assert_free(V)
+            let e = self.find(&k) ?? return None
+            Some(e.1)
+        }
+
+        /// The stored key equal to `k` and its value, if the map has it: the
+        /// key is the table's (static data), not `k`.
+        pub fn get_key_value(self: &Self, k: K) ?(K, V) {
+            comptime assert_free(K)
+            comptime assert_free(V)
+            let e = self.find(&k) ?? return None
+            Some(*e)
+        }
+
+        /// True if `k` is a key of the map.
+        pub fn contains(self: &Self, k: K) bool {
+            comptime assert_free(K)
+            self.find(&k).is_some()
+        }
+
+        /// The entries as `(K, V)`, in key order for ordered keys (else in
+        /// the order `init` was given them).
+        pub fn iter(self: &Self) StaticMapIter(K, V) { StaticMapIter(K, V) { es: self.es, i: 0 } }
+
+        fn find(self: &Self, @noescape k: &K) ?&(K, V) {
+            comptime if orderable(K) {
+                if self.es.len > STATIC_MAP_LINEAR_MAX { return self.search(k) }
+            }
+            for i in 0..self.es.len {
+                if keys_equal(K, &self.es[i].0, k) { return Some(&self.es[i]) }
+            }
+            None
+        }
+
+        // Binary search of the sorted entries (`orderable(K)`).
+        fn search(self: &Self, @noescape k: &K) ?&(K, V) {
+            var lo: usize = 0
+            var hi = self.es.len
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let e = self.es.get(mid) ?? return None
+                if less_than(K, &e.0, k) { lo = mid + 1 } else { hi = mid }
+            }
+            let e = self.es.get(lo) ?? return None
+            if keys_equal(K, &e.0, k) { Some(e) } else { None }
+        }
+    }
+}
+
+/// The most entries a `StaticMap` finds by a linear scan; a larger table of
+/// ordered keys is binary-searched.  Measured with the `StaticMap` benches
+/// below (D-3010).
+pub(package) const STATIC_MAP_LINEAR_MAX: usize = 16
+
+/// `StaticMap(K, V).init(entries)` with `K` and `V` taken from the entries:
+/// `static_map(&[("http", 80), ("https", 443)])` is a
+/// `StaticMap([]u8, i32)`; `static_map([]u8, u16, &[("http", 80)])` names
+/// them, as does a suffixed literal (`("http", 80u16)`).
+pub(package) fn static_map(
+    comptime K: type,
+    comptime V: type,
+    comptime entries: [](K, V),
+) StaticMap(K, V) {
+    StaticMap(K, V).init(entries)
+}
+
+fn StaticMapIter(comptime K: type, comptime V: type) type {
+    return struct {
+        es: [](K, V),
+        i: usize,
+
+        pub fn next(self: &mut Self) ?(K, V) {
+            let e = self.es.get(self.i) ?? return None
+            self.i += 1
+            Some(*e)
+        }
+    }
+}
+
+// Heapsort of the positions `order` by the keys of `entries`: no
+// allocation, run by `StaticMap.init` at compile time.  Not stable; the keys
+// are unique once `repeated_key` passes.
+fn sort_order(comptime K: type, comptime V: type, entries: [](K, V), order: []mut usize) void {
+    var start = order.len / 2
+    while start > 0 {
+        start -= 1
+        sift_order(K, V, entries, order, start, order.len)
+    }
+    var end = order.len
+    while end > 1 {
+        end -= 1
+        swap_order(order, 0, end)
+        sift_order(K, V, entries, order, 0, end)
+    }
+}
+
+// Moves position `root` down the max-heap `order[..end]` to its place.
+fn sift_order(
+    comptime K: type,
+    comptime V: type,
+    entries: [](K, V),
+    order: []mut usize,
+    root: usize,
+    end: usize,
+) void {
+    var r = root
+    loop {
+        let child = (r *% 2) +% 1  // r < end <= order.len, at most isize.MAX
+        if child >= end { return }
+        var big = child
+        if child + 1 < end and order_less(K, V, entries, order, child, child + 1) {
+            big = child + 1
+        }
+        if not order_less(K, V, entries, order, r, big) { return }
+        swap_order(order, r, big)
+        r = big
+    }
+}
+
+// The key at `order[i]` sorts before the key at `order[j]`.
+fn order_less(
+    comptime K: type,
+    comptime V: type,
+    entries: [](K, V),
+    order: []usize,
+    i: usize,
+    j: usize,
+) bool {
+    let a = entries.get(*(order.get(i) ?? return false)) ?? return false
+    let b = entries.get(*(order.get(j) ?? return false)) ?? return false
+    less_than(K, &a.0, &b.0)
+}
+
+fn swap_order(order: []mut usize, i: usize, j: usize) void {
+    if i < order.len and j < order.len {
+        let t = order[i]
+        order[i] = order[j]
+        order[j] = t
+    }
+}
+
+// The first two positions in `entries` (as written) of a key given twice,
+// if one is.  `es` is the table as stored: sorted when `orderable(K)`, so a
+// repeat is the next entry.
+fn repeated_key(comptime K: type, comptime V: type, entries: [](K, V), es: [](K, V)) ?(
+    usize,
+    usize,
+) {
+    for i in 0..es.len {
+        let last = if orderable(K) { math.min(i + 2, es.len) } else { es.len }
+        for j in i + 1..last {
+            if j < es.len and keys_equal(K, &es[i].0, &es[j].0) {
+                return positions_of(K, V, entries, &es[i].0)
+            }
+        }
+    }
+    None
+}
+
+// The first two positions of key `k` in `entries`.
+fn positions_of(comptime K: type, comptime V: type, entries: [](K, V), k: &K) ?(usize, usize) {
+    var first: ?usize = None
+    for i in 0..entries.len {
+        if keys_equal(K, &entries[i].0, k) {
+            if first is Some(f) { return Some((f, i)) }
+            first = Some(i)
+        }
+    }
+    None
+}
