@@ -517,6 +517,7 @@ class Stage1SeedTests(unittest.TestCase):
                 mock.patch.object(preflight, "find_stage1_compiler", return_value="/x/stage1/charmc"), \
                 mock.patch.object(preflight, "exact_wasm_head_cached", return_value=False), \
                 mock.patch.object(preflight, "check_scratch_tracked", return_value=[]), \
+                mock.patch.object(preflight.session_trailer, "offending_commits", return_value=[]), \
                 mock.patch.object(preflight, "changed_files", return_value=["std/x.charmi"]), \
                 mock.patch.object(preflight.subprocess, "run",
                                   side_effect=lambda cmd, **kw: calls.append(cmd) or mock.Mock(returncode=1)), \

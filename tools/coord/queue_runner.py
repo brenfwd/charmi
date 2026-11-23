@@ -56,6 +56,7 @@ sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import merge_queue
+import session_trailer
 
 IDLE_SECONDS = 1800
 MAX_TRAIN = 8  # lanes in one train; the oldest first, the rest wait for the next train
@@ -298,6 +299,10 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
+    trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
+    if trailers:
+        print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
+        return 2
     clashes = report_clashes(lane, tip)
     if args.smoke and not run_smoke(lane, tip, args.tests):
         return 1
