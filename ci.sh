@@ -390,8 +390,25 @@ descendants() {
         descendants "$c"
     done
 }
+# unfinished_report: on an interrupt (the gate's `timeout` sends TERM), name each
+# stage still running, with the end of its log and its processes, before the
+# logs are removed: otherwise a hung stage leaves no trace (queue train
+# ffe52282e, 2026-11-23: an hour idle, then full=124 and nothing to read).
+unfinished_report() {
+    for name in $stages; do
+        [ ! -s "$logs/$name.rc" ] || continue
+        echo "==== ci.sh: UNFINISHED $(cat "$logs/$name.label" 2>/dev/null) (stopped; the end of its log) ===="
+        tail -n 40 "$logs/$name.log" 2>/dev/null
+        eval "pid=\${pid_$name:-}"
+        [ -n "$pid" ] || continue
+        # shellcheck disable=SC2046
+        ps -o pid=,stat=,etime=,time=,rss=,wchan:20=,args= -p "$(echo "$pid" $(descendants "$pid") | tr ' ' ',')" \
+            2>/dev/null | cut -c1-240
+    done
+}
 stop_all() {
     trap '' INT TERM
+    unfinished_report
     if [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" = "$$" ]; then
         kill -TERM 0 2>/dev/null
     else

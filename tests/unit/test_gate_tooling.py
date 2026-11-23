@@ -105,6 +105,47 @@ class PerfRetryTests(unittest.TestCase):
         self.assertNotIn("PERF WARN", text)
 
 
+def shell_function(text: str, name: str) -> str:
+    """The text of the top-level shell function NAME in TEXT, from `NAME() {` to its closing `}` line."""
+    start = text.index(f"\n{name}() {{\n") + 1
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+class UnfinishedStageReportTests(unittest.TestCase):
+    """A gate that times out names its hung stages (queue train ffe52282e, 2026-11-23: full=124 and no trace)."""
+
+    def test_gate_signals_ci_sh_alone(self) -> None:
+        with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('timeout --foreground -k 120 "$tmo" $main', text)
+
+    def test_stop_all_reports_running_stages_with_their_processes(self) -> None:
+        with open(os.path.join(ROOT, "ci.sh"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("unfinished_report", shell_function(text, "stop_all"))
+        functions = shell_function(text, "descendants") + shell_function(text, "unfinished_report")
+        with tempfile.TemporaryDirectory() as logs:
+            for name, label, rc in (("done", "finished stage", "0"), ("hung", "hung stage", "")):
+                with open(os.path.join(logs, f"{name}.label"), "w", encoding="utf-8") as f:
+                    f.write(label + "\n")
+                with open(os.path.join(logs, f"{name}.log"), "w", encoding="utf-8") as f:
+                    f.write(f"last line of {name}\n")
+                if rc:
+                    with open(os.path.join(logs, f"{name}.rc"), "w", encoding="utf-8") as f:
+                        f.write(rc + "\n")
+            # The hung stage is a subshell blocked on a pipe that never gets a byte.
+            script = functions + (
+                f'logs={logs}\nstages=" done hung"\nmkfifo "$logs/never"\n'
+                '( exec 3<>"$logs/never"; read -r _ <&3 ) &\npid_hung=$!\n'
+                'unfinished_report\nkill "$pid_hung"\n'
+            )
+            out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=60).stdout
+        self.assertIn("==== ci.sh: UNFINISHED hung stage", out)
+        self.assertIn("last line of hung", out)
+        self.assertNotIn("finished stage", out)
+        self.assertRegex(out, r"(?m)^\s*\d+ S")  # the stage's process: its pid, its state, the rest of its ps row
+
+
 class CleanWaveSafetyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

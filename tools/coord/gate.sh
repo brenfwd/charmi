@@ -207,8 +207,10 @@ else
     true &
 fi
 bpid=$!
+# --foreground: the TERM goes to ci.sh alone, which names its unfinished stages and their processes (ci.sh
+# unfinished_report) before it stops them; signalled together, they were gone before ci.sh could look.
 # shellcheck disable=SC2086
-$SCOPE timeout "$tmo" $main > "$L/g-main.log" 2>&1
+$SCOPE timeout --foreground -k 120 "$tmo" $main > "$L/g-main.log" 2>&1
 a=$?
 wait "$bpid"
 b=$?
