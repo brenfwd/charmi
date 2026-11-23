@@ -205,10 +205,10 @@ class ServerTests(unittest.TestCase):
     def test_sym_sigs_lists_what_the_body_references(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = nav.main("sym", ["is_comptime_only", "charmc/src/sema/types.charmi", "--sigs"])
+            code = nav.main("sym", ["is_comptime_only", "charmc/src/sema/types_preds.charmi", "--sigs"])
         self.assertEqual(code, 0)
         self.assertIn("-- signatures of what the body references:", out.getvalue())
-        self.assertRegex(out.getvalue(), r"fn k\(ts: &Types, t: .*\) Ty\tcharmc/src/sema/types.charmi:\d+")
+        self.assertRegex(out.getvalue(), r"fn k\(ts: &.*Types, t: .*\) \?.*Ty\tcharmc/src/sema/core.charmi:\d+")
 
     def test_sig_of_an_unknown_name(self):
         code, out = run("sig", "no_such_function_anywhere_zz", "std/ascii.charmi")
