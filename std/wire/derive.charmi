@@ -1,0 +1,599 @@
+// std.wire.deriv
+import std.wire.Protocol
+import std.wire.In
+import std.wire.Ctx
+import std.wire.Error
+import std.wire.linear_problem
+import std.wire.check_struct
+import std.wire.is_recursive
+import std.meta.build.build
+import std.wire.field_path
+import std.wire.present_if
+import std.wire.is_option
+import std.wire.field
+import std.wire.is_linked
+import std.wire.read_linked
+import std.wire.sized_by
+import std.wire.tagged_by
+import std.wire.counted_by
+import std.wire.versions
+import std.wire.since
+import std.wire.until
+import std.wire.size_source
+import std.wire.tag_source
+import std.wire.Out
+import std.wire.size_source_of
+import std.wire.write_field
+import std.wire.derives
+import std.wire.derived_value
+import std.wire.holds_other
+import std.wire.has_tag
+import std.wire.invalid_because
+import std.wire.out_of_range
+import std.wire.width
+import std.wire.signed_int
+import std.wire.write_linked
+import std.wire.patch_size
+import std.meta.annotation
+import std.wire.size_plus
+import std.wire.Versions
+import std.wire.read_field
+import std.wire.option_inner
+import std.wire.conditional
+import std.wire.fault
+import std.wire.bits
+import std.wire.missing
+import std.wire.sign_extend
+import std.wire.from_bits
+import std.wire.to_bits
+import std.wire.is_int
+import std.wire.is_plain_enum
+
+pub(package) fn read_struct(
+    comptime proto: Protocol,
+    comptime P: type,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!P {
+    comptime if linear_problem(P).len > 0 { comptime @compile_error_at(P, linear_problem(P)) }
+    comptime check_struct(P, path)
+    // A recursive type is `check_struct`'s error; its fields are not
+    // instantiated, which would only reach the instantiation limit.
+    comptime if is_recursive(P) {
+        Err(Error.OutOfMemory)
+    } else {
+        read_fields(proto, P, data, r, cx, path)
+    }
+}
+
+fn read_fields(
+    comptime proto: Protocol,
+    comptime P: type,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!P {
+    // For each `@wire.present_if` field (by its own index): whether its flag is set, once the flag is read.
+    var flags: [P.fields.len]i64 = [0i64] ** P.fields.len
+    // For each `@wire.sized_by` / `@wire.counted_by` field its size or count, and for each `@wire.tagged_by` field
+    // its tag (by its own index), once the field holding it is read.
+    var lens: [P.fields.len]i64 = [0i64] ** P.fields.len
+    var tags: [P.fields.len]i64 = [0i64] ** P.fields.len
+    Ok(build(P, fn (comptime f) {
+        let v = comptime if bit_slot(P, f.name).is_some() {
+            read_bits(
+                f.ty,
+                comptime bit_slot(P, f.name) ?? NO_SLOT,
+                data,
+                r,
+                comptime field_path(path, f.name),
+            )?
+        } else if f.annotation(present_if).is_some() and is_option(f.ty) {
+            read_present(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                flags[comptime field_index(P, f.name) ?? 0] != 0,
+                data,
+                r,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if is_linked(P, f.name) {
+            read_linked(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime f.annotation(sized_by),
+                comptime f.annotation(tagged_by).is_some(),
+                comptime f.annotation(counted_by).is_some(),
+                lens[comptime field_index(P, f.name) ?? 0],
+                tags[comptime field_index(P, f.name) ?? 0],
+                data,
+                r,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else {
+            read_member(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime versions(f.annotation(since), f.annotation(until)),
+                data,
+                r,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        }
+        // Each field that is `@wire.present_if` this one (or a field of it) learns its flag.
+        comptime for g in P.fields {
+            comptime if flag_root(g.annotation(present_if)) == f.name {
+                flags[comptime field_index(P, g.name)
+                    ?? 0] = flag_value_at(f.ty, &v, comptime flag_tail(g.annotation(present_if)))
+            }
+            // Each field sized, counted or tagged by this one learns its size, count or tag.
+            comptime if size_source(g.annotation(sized_by), g.annotation(counted_by)) == f.name {
+                lens[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
+            }
+            comptime if tag_source(g.annotation(tagged_by)) == f.name {
+                tags[comptime field_index(P, g.name) ?? 0] = flag_value(f.ty, &v)
+            }
+        }
+        v
+    }))
+}
+
+pub(package) fn write_struct(
+    comptime proto: Protocol,
+    comptime P: type,
+    p: &P,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    comptime check_struct(P, path)
+    // (A recursive type is `check_struct`'s error, as in `read_struct`.)
+    comptime if is_recursive(P) {
+        Ok()
+    } else {
+        write_fields(proto, P, p, out, cx, path)
+    }
+}
+
+fn write_fields(
+    comptime proto: Protocol,
+    comptime P: type,
+    p: &P,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    // Where each `@wire.sized_by` source was written, to patch once its field's size is known.
+    var marks: [P.fields.len]usize = [0usize] ** P.fields.len
+    comptime for f in P.fields {
+        comptime if size_source_of(P, f.name).is_some() {
+            // A placeholder of the source's width now, the size once its field is written.
+            marks[comptime field_index(P, f.name) ?? 0] = out.mark()
+            write_field(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if derives(P, f.name) {
+            // A count or tag: from the field that depends on it, not from the struct.
+            let n = derived_value(P, f.ty, comptime f.name, p)
+            comptime for g in P.fields {
+                comptime if tag_source(g.annotation(tagged_by)) == f.name {
+                    if holds_other(g.ty, &@field(*p, g.name)) and has_tag(g.ty, n) {
+                        return Err(invalid_because(
+                            out.mark(),
+                            n,
+                            "an `@wire.otherwise` tag that another variant has: store that variant instead",
+                        ).under(comptime field_path(path, f.name)))
+                    }
+                }
+            }
+            let v = f.ty.try_from(n)
+                ?? return Err(
+                    out_of_range(
+                        comptime field_path(path, f.name),
+                        out.mark(),
+                        n,
+                        width(f.ty),
+                        signed_int(f.ty),
+                    ),
+                )
+            write_field(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                &v,
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else if is_linked(P, f.name) {
+            let start = out.mark()
+            write_linked(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime f.annotation(tagged_by).is_some(),
+                comptime f.annotation(counted_by).is_some(),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+            comptime if f.annotation(sized_by).is_some() {
+                patch_size(
+                    proto,
+                    comptime member_type(P, size_source(f.annotation(sized_by), None)),
+                    comptime annotation.of_field(
+                        P,
+                        size_source(f.annotation(sized_by), None),
+                        field,
+                    ),
+                    out,
+                    marks[comptime field_index(P, size_source(f.annotation(sized_by), None)) ?? 0],
+                    out.mark() -% start +% (comptime size_plus(f.annotation(sized_by))),
+                    comptime field_path(path, size_source(f.annotation(sized_by), None)),
+                )?
+            }
+        } else if bit_slot(P, f.name).is_some() {
+            write_bits(
+                f.ty,
+                comptime bit_slot(P, f.name) ?? NO_SLOT,
+                &@field(*p, f.name),
+                out,
+                comptime field_path(path, f.name),
+            )?
+        } else if f.annotation(present_if).is_some() and is_option(f.ty) {
+            let root = &@field(*p, comptime flag_root(f.annotation(present_if)))
+            write_present(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                flag_value_at(
+                    comptime holder_type(P, flag_name(f.annotation(present_if))),
+                    root,
+                    comptime flag_tail(f.annotation(present_if)),
+                ) !=
+                    0,
+                comptime flag_name(f.annotation(present_if)),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        } else {
+            write_member(
+                proto,
+                f.ty,
+                comptime f.annotation(field),
+                comptime versions(f.annotation(since), f.annotation(until)),
+                &@field(*p, f.name),
+                out,
+                cx,
+                comptime field_path(path, f.name),
+            )?
+        }
+    }
+    Ok()
+}
+
+// A struct field: a versioned `?T` is present (with no presence byte)
+// exactly in its version range.
+fn read_member(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    comptime v: Versions,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!T {
+    // (A versioned field that is not `?T` is `check_struct`'s error.)
+    comptime if v.given() and is_option(T) {
+        read_present(proto, T, a, v.has(cx.version), data, r, cx, path)
+    } else {
+        read_field(proto, T, a, data, r, cx, path)
+    }
+}
+
+// A `?T` field with no presence byte: `T` when `present`, else `None`.
+fn read_present(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    present: bool,
+    data: []u8,
+    r: &mut In,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!T {
+    if not present { return Ok(None) }
+    Ok(Some(read_field(proto, option_inner(T), a, data, r, cx, path)?))
+}
+
+fn write_member(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    comptime v: Versions,
+    x: &T,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    // (A versioned field that is not `?T` is `check_struct`'s error.)
+    comptime if v.given() and is_option(T) {
+        write_present(proto, T, a, v.has(cx.version), "", x, out, cx, path)
+    } else {
+        write_field(proto, T, a, x, out, cx, path)
+    }
+}
+
+// A `?T` field with no presence byte: its value when `present` (`None`
+// there is `Missing`), nothing when not.  `flag` is the `@wire.present_if`
+// flag ("" for a versioned field): a value with the flag clear is `Unexpected`,
+// where a versioned field's value outside its versions is dropped.
+fn write_present(
+    comptime proto: Protocol,
+    comptime T: type,
+    comptime a: ?field,
+    present: bool,
+    comptime flag: []u8,
+    x: &T,
+    out: &mut Out,
+    cx: Ctx,
+    comptime path: []u8,
+) Error!void {
+    if not present {
+        comptime if flag.len > 0 {
+            if (@payload_of(x, 0)).is_some() {
+                return Err(Error.Unexpected(conditional(path, out.mark(), flag)))
+            }
+        }
+        return Ok()
+    }
+    let inner = @payload_of(x, 0)
+        ?? return Err(
+            Error.Missing(
+                comptime if flag.len > 0 {
+                    conditional(path, out.mark(), flag)
+                } else {
+                    fault(path, out.mark(), cx.version, 0)
+                },
+            ),
+        )
+    write_field(proto, option_inner(T), a, inner, out, cx, path)
+}
+
+// Where a `@wire.bits` field sits in its run of consecutive bit fields.
+pub(package) const BitSlot = struct {
+    // The field's bits, and its first bit counted from the run's first
+    // (the most significant bit of the run's first byte).
+    width: usize,
+    offset: usize,
+    // The run's bits (a multiple of 8, `check_struct` says).
+    run: usize,
+}
+
+pub(package) const NO_SLOT: BitSlot = BitSlot { width: 0, offset: 0, run: 0 }
+
+// The slot of `P`'s field `name`, or None when it is not a bit field.
+pub(package) fn bit_slot(comptime P: type, comptime name: []u8) ?BitSlot {
+    var offset: usize = 0
+    var found = false
+    var mine = NO_SLOT
+    comptime for f in P.fields {
+        match f.annotation(bits) {
+            Some(b) => {
+                if f.name == name {
+                    found = true
+                    mine = BitSlot { width: b.width, offset: offset, run: 0 }
+                }
+                offset +%= b.width
+            },
+            None => {
+                if found {
+                    return Some(BitSlot { width: mine.width, offset: mine.offset, run: offset })
+                }
+                offset = 0
+            },
+        }
+    }
+    if found { return Some(BitSlot { width: mine.width, offset: mine.offset, run: offset }) }
+    None
+}
+
+// The run's first and last bytes that the slot's bits touch.
+fn slot_lo(comptime s: BitSlot) usize { s.offset / 8 }
+
+fn slot_hi(comptime s: BitSlot) usize { (s.offset +% s.width -% 1) / 8 }
+
+// How far the slot's bits sit above the least significant bit of its bytes.
+fn slot_shift(comptime s: BitSlot) u64 {
+    ((slot_hi(s) -% slot_lo(s) +% 1) *% 8 -% s.offset % 8 -% s.width) as u64
+}
+
+// The low `width` bits set.
+fn low_mask(comptime width: usize) u64 {
+    comptime if width >= 64 { u64.MAX } else { (1u64 << (width as u64)) -% 1 }
+}
+
+// A bit field: the bytes of its run stay unread until its last field.
+fn read_bits(
+    comptime T: type,
+    comptime s: BitSlot,
+    data: []u8,
+    r: &mut In,
+    comptime path: []u8,
+) Error!T {
+    let run_bytes = comptime s.run / 8
+    if run_bytes > r.remaining(data) {
+        return Err(Error.Truncated(fault(path, data.len, missing(run_bytes, r.remaining(data)), 0)))
+    }
+    var raw: u64 = 0
+    for k in (comptime slot_lo(s))..(comptime slot_hi(s) +% 1) {
+        raw = raw.shl_wrapping(8) | (*(data.get(r.pos +% k) ?? break) as u64)
+    }
+    let at = r.pos
+    let v = raw.shr_wrapping(comptime slot_shift(s)) & (comptime low_mask(s.width))
+    comptime if s.offset +% s.width == s.run { r.pos +%= run_bytes }
+    comptime if T == bool {
+        Ok(v == 1)
+    } else if T.kind_of == TypeKind.Enum {
+        // An `enum(i8)` value -1 in 4 bits is 0xf: a miss tries the sign-extended value too.
+        let back = sign_extend(v.bit_cast(i64), s.width as u64)
+        Ok(
+            T.try_from(v.bit_cast(i64))
+                ?? T.try_from(back)
+                ?? return Err(Error.BadEnum(fault(path, at, v.bit_cast(i64), 0))),
+        )
+    } else if signed_int(T) {
+        Ok(from_bits(T, sign_extend(v.bit_cast(i64), s.width as u64).bit_cast(u64)))
+    } else {
+        Ok(from_bits(T, v))
+    }
+}
+
+// A bit field: its run's first field writes the run's zero bytes, and each
+// field sets its bits in them.
+fn write_bits(
+    comptime T: type,
+    comptime s: BitSlot,
+    v: &T,
+    out: &mut Out,
+    comptime path: []u8,
+) Error!void {
+    let run_bytes = comptime s.run / 8
+    comptime if s.offset == 0 {
+        for _ in 0..run_bytes { out.byte(0)? }
+    }
+    let n: i64 = comptime if T == bool {
+        if *v { 1 } else { 0 }
+    } else if T.kind_of == TypeKind.Enum {
+        *v as i64
+    } else {
+        to_bits(T, *v).bit_cast(i64)
+    }
+    // A signed field keeps its sign in `width` bits; any other its value.
+    let value = comptime if signed_int(T) {
+        sign_extend(n, width(T))
+    } else {
+        n
+    }
+    let unsigned_fits = value.bit_cast(u64) & (comptime low_mask(s.width)) == value.bit_cast(u64)
+    let signed_fits = sign_extend(value, s.width as u64) == value
+    // An enum's discriminant may be negative (`enum(i8)`): either reading fits.
+    let fits = comptime if signed_int(T) {
+        signed_fits
+    } else if T.kind_of == TypeKind.Enum {
+        unsigned_fits or signed_fits
+    } else {
+        unsigned_fits
+    }
+    if not fits {
+        return Err(out_of_range(path, out.mark(), value, s.width as u64, comptime signed_int(T)))
+    }
+    let placed = (value.bit_cast(u64) & (comptime low_mask(s.width))).shl_wrapping(
+        comptime slot_shift(s),
+    )
+    let span = comptime slot_hi(s) -% slot_lo(s) +% 1
+    let buf = out.written_mut(out.mark() -% run_bytes)
+    for k in 0..span {
+        let i = (comptime slot_lo(s)) +% k
+        let b = placed.shr_wrapping(((span -% 1 -% k) *% 8) as u64).truncate(u8)
+        let old = *(buf.get(i) ?? break)
+        buf[i] = old | b
+    }
+    Ok()
+}
+
+pub(package) fn field_index(comptime P: type, comptime name: []u8) ?usize {
+    var i: usize = 0
+    comptime for f in P.fields {
+        if f.name == name { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+// The text of a `@wire.present_if`: "mask", or "header.qos" (the field `qos` of the earlier struct field `header`).
+pub(package) fn flag_name(comptime c: ?present_if) []u8 {
+    match c { Some(x) => x.field, None => "" }
+}
+
+// The byte of `flag` that ends the field's name: its first '.'.
+fn dot_at(comptime flag: []u8) ?usize {
+    for k in 0..flag.len {
+        if *(flag.get(k) ?? break) == b'.' { return Some(k) }
+    }
+    None
+}
+
+// The field of the struct that holds the flag ("header"), and the field inside it ("qos"; "" when the flag is
+// the field itself).
+pub(package) fn root_of(comptime flag: []u8) []u8 {
+    match dot_at(flag) { Some(k) => flag.slice(0, k) ?? flag, None => flag }
+}
+
+pub(package) fn tail_of(comptime flag: []u8) []u8 {
+    match dot_at(flag) { Some(k) => flag.slice(k +% 1, flag.len) ?? "", None => "" }
+}
+
+fn flag_root(comptime c: ?present_if) []u8 { root_of(flag_name(c)) }
+
+fn flag_tail(comptime c: ?present_if) []u8 { tail_of(flag_name(c)) }
+
+// The type of the field `flag` starts with (a `bool`, an integer, or the struct that holds the flag).
+pub(package) fn holder_type(comptime P: type, comptime flag: []u8) type { member_type(P, root_of(flag)) }
+
+// The type of the flag itself.
+pub(package) fn flag_type(comptime P: type, comptime flag: []u8) type {
+    comptime if tail_of(flag).len > 0 {
+        member_type(holder_type(P, flag), tail_of(flag))
+    } else {
+        holder_type(P, flag)
+    }
+}
+
+// The type of `T`'s field `name` (a struct holding a flag).
+pub(package) fn member_type(comptime T: type, comptime name: []u8) type {
+    T.fields[field_index(T, name) ?? 0].ty
+}
+
+// The value of the flag `tail` inside `x` (`x` itself when `tail` is empty).
+fn flag_value_at(comptime T: type, x: &T, comptime tail: []u8) i64 {
+    comptime if tail.len == 0 {
+        flag_value(T, x)
+    } else {
+        flag_value(member_type(T, tail), &@field(*x, tail))
+    }
+}
+
+// A flag's value: nonzero means "present".
+pub(package) fn flag_value(comptime T: type, x: &T) i64 {
+    comptime if T == bool {
+        if *x { 1 } else { 0 }
+    } else if T.kind_of == TypeKind.Enum or signed_int(T) {
+        // Sign-extended: a signed size, count or tag below zero stays below zero.
+        *x as i64
+    } else {
+        to_bits(T, *x).bit_cast(i64)
+    }
+}
+
+// A `bool`, integer or plain enum: what a bit field and a flag can be.
+pub(package) fn is_flag_type(comptime T: type) bool { T == bool or is_int(T) or is_plain_enum(T) }
