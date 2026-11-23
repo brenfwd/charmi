@@ -12,8 +12,8 @@ import os
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MODULE_DIRS = ["tools", "scripts"]
-CALLER_DIRS = ["tools", "scripts", "editors", "tests", "bootstrap"]
+MODULE_DIRS = ["tools"]  # scripts/ was folded into tools/ and bootstrap/ (boot-2)
+CALLER_DIRS = ["tools", "editors", "tests", "bootstrap"]
 SKIP_DIRS = {"node_modules", "build", ".git", "dist", "__pycache__"}
 
 
