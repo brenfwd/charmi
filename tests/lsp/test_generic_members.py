@@ -41,7 +41,15 @@ fn total(xs: &List(u16), m: &Map(u32, u8), d: &Deque(u8), p: Pair(u8)) usize {
 pub fn main() i32 { 0 }
 """
 
+# `List` is declared in std/collections.charmi; `Deque` and `Map` in its parts (the std split).
 COLLECTIONS = os.path.join("std", "collections.charmi")
+SEQ = os.path.join("std", "collections", "seq.charmi")
+MAP = os.path.join("std", "collections", "map.charmi")
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 
 class GenericMembersTest(unittest.TestCase):
@@ -51,8 +59,6 @@ class GenericMembersTest(unittest.TestCase):
         cls.c.initialize()
         cls.uri = uri_for("generic_members.charmi")
         cls.diags = cls.c.open(cls.uri, PROGRAM)
-        with open(COLLECTIONS, encoding="utf-8") as f:
-            cls.std = f.read()
 
     @classmethod
     def tearDownClass(cls):
@@ -63,12 +69,12 @@ class GenericMembersTest(unittest.TestCase):
         line, ch = find(PROGRAM, needle, 0, delta)
         return self.c.request("textDocument/definition", self.c.pos(self.uri, line, ch))
 
-    def assert_std(self, needle, delta, target, nth=0):
-        """Definition on needle+delta opens std/collections.charmi at the nth `target`."""
+    def assert_std(self, needle, delta, target, nth=0, path=COLLECTIONS):
+        """Definition on needle+delta opens std file `path` at the nth `target`."""
         r = self.definition(needle, delta)
         self.assertEqual(len(r or []), 1, r)
-        self.assertTrue(r[0]["uri"].endswith("/" + COLLECTIONS.replace(os.sep, "/")), r)
-        line, _ = find(self.std, target, nth)
+        self.assertTrue(r[0]["uri"].endswith("/" + path.replace(os.sep, "/")), r)
+        line, _ = find(read(path), target, nth)
         self.assertEqual(r[0]["range"]["start"]["line"], line, r)
 
     def assert_local(self, needle, delta, target):
@@ -85,20 +91,13 @@ class GenericMembersTest(unittest.TestCase):
         self.assert_std("xs.as_slice", 3, "pub fn as_slice(self: &Self) []T {")
 
     def test_list_map_deque_len(self):
-        # `List`'s `len` comes first in the file, then `Deque`'s, then `Map`'s.
-        lens = [i for i in range(len(self.std)) if self.std.startswith("pub fn len(self: &Self) usize", i)]
-        got = {}
-        for recv in ("xs", "d", "m"):
-            r = self.definition(f"{recv}.len()", len(recv) + 1)
-            self.assertEqual(len(r or []), 1, (recv, r))
-            got[recv] = r[0]["range"]["start"]["line"]
-        self.assertEqual(len(set(got.values())), 3, got)
-        self.assertLess(got["xs"], got["d"])
-        self.assertLess(got["d"], got["m"])
-        self.assertIn(got["m"], [self.std.count("\n", 0, i) for i in lens])
+        # Each receiver's `len` is the first one in the file that declares its type constructor.
+        for recv, path in (("xs", COLLECTIONS), ("d", SEQ), ("m", MAP)):
+            with self.subTest(recv):
+                self.assert_std(f"{recv}.len()", len(recv) + 1, "pub fn len(self: &Self) usize", path=path)
 
     def test_map_method(self):
-        self.assert_std("m.contains", 2, "pub fn contains(self: &Self, k: &K) bool")
+        self.assert_std("m.contains", 2, "pub fn contains(self: &Self, k: &K) bool", path=MAP)
 
     def test_for_on_list(self):
         self.assert_std("for w in", 0, "pub fn as_slice(self: &Self) []T {")

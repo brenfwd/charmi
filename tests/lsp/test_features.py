@@ -2350,7 +2350,7 @@ pub fn main() void {
             rel = call.get("relatedInformation", [])
             gen = [r for r in rel if r["message"].startswith("reported by `@compile_error` in `std.pipe.Pass")]
             self.assertEqual(len(gen), 1, rel)
-            self.assertTrue(gen[0]["location"]["uri"].endswith("std/pipe.charmi"), gen[0])
+            self.assertTrue(gen[0]["location"]["uri"].endswith("std/pipe/layers.charmi"), gen[0])
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
 
@@ -2710,7 +2710,7 @@ class CryptoFeatureTest(unittest.TestCase):
 
     def test_hover(self):
         h = self.hover("env.random()", 5)
-        self.assertIn("pub fn random(self: &std.env.Env) &std.crypto.random.Random", h)
+        self.assertIn("pub fn random(self: &std.env.Env) &std.crypto.Random", h)
         self.assertIn("secure-random capability", h)
         h = self.hover("crypto.ct.eq", 10)
         self.assertIn("fn eq(a: []u8, b: []u8) bool", h)
