@@ -63,7 +63,7 @@ fn kind_name(k: ErrorKind) []u8 {
         ErrorKind.DirectoryNotEmpty => "DirectoryNotEmpty",
         ErrorKind.NameTooLong => "NameTooLong",
         ErrorKind.InvalidInput => "InvalidInput",
-        ErrorKind.InvalidUtf8 => "InvalidUtf8",
+        ErrorKind.InvalidData => "InvalidData",
         ErrorKind.NoSpace => "NoSpace",
         ErrorKind.TooManyOpenFiles => "TooManyOpenFiles",
         ErrorKind.ReadOnlyFilesystem => "ReadOnlyFilesystem",

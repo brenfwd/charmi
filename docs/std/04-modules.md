@@ -5,7 +5,7 @@
   OS); an error from `std.fs`, `std.net` or `std.process` on a named path, address or program is
   `IoError.Op(OpError)` and `{}` prints `open "config.toml": no such file or directory (ENOENT)` (`e.target()`,
   `e.errno()`; `e.at(op, path)` attaches the same context in a library of your own); `Short` is a broken
-  `read`/`write` count, `WriteZero` a writer that took nothing, `InvalidUtf8` bytes that are not UTF-8 written to a
+  `read`/`write` count, `WriteZero` a writer that took nothing, `InvalidData` bytes that are not UTF-8 written to a
   text sink and `OutOfMemory` an in-memory sink that could not grow; `BufWriter(W, N)` (linear: `close` flushes),
   `BufReader(R, N)` with `read_until` and `read_line` (blocking, so it
 also reads a pipe or file stdin that epoll rejects; `\n` / `\r\n` dropped;
