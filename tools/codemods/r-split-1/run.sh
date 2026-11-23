@@ -12,3 +12,4 @@ for tsv in $KIT/*.tsv; do
 done
 python3 $KIT/fixup.py
 python3 $KIT/baseline.py
+./x fmt $(git diff --name-only HEAD -- "*.charmi"; git ls-files --others --exclude-standard -- "*.charmi")
