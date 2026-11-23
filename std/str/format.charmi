@@ -27,6 +27,7 @@
 
 import std.ascii
 import std.collections.List
+import std.heap
 import std.io
 import std.mem
 import std.meta
@@ -690,10 +691,10 @@ const CtText = struct {
     cap: usize,
     len: usize,
 
-    /// The sink protocol: `buf` into the block, `Short` past its end.
+    /// The sink protocol: `buf` into the block, `WriteZero` past its end.
     pub fn write_all(self: &mut Self, buf: []u8) io.IoError!void {
         for b in buf {
-            if self.len >= self.cap { return Err(io.IoError.Short) }
+            if self.len >= self.cap { return Err(io.IoError.WriteZero) }
             unsafe { *self.p.add(self.len) = b }  // SAFETY: `len < cap`, the cells of `p`'s block
             self.len +%= 1
         }
@@ -702,8 +703,8 @@ const CtText = struct {
 }
 
 // The sink of `append_to` / `to_string`: std's writers hand it whole
-// UTF-8 text, which it appends to the `String` (`Short` when growing
-// fails).  It is a sink (`W`) of its own, not a `dyn io.Writer`, so no
+// UTF-8 text, which it appends to the `String` (`OutOfMemory` when
+// growing fails).  It is a sink (`W`) of its own, not a `dyn io.Writer`, so no
 // writer view that can reach a `String` exists.
 const StringSink = @satisfies(Appender) struct {
     s: &mut String,
@@ -737,27 +738,26 @@ const FmtSink = @satisfies(io.Writer) struct {
     pend: [4]u8,
     np: usize,
 
-    /// `io.Writer`: all of `buf` (`Short` for bytes that are not UTF-8 or
-    /// when growing fails).
+    /// `io.Writer`: all of `buf` (`InvalidData` for bytes that are not
+    /// UTF-8, `OutOfMemory` when growing fails).
     pub fn write(self: &mut Self, buf: []u8) io.IoError!usize {
-        var i: usize = 0
-        while i < buf.len {
+        for b in buf {
+            // `np < 4`: a held-back sequence is a proper prefix of a scalar.
             let k = self.np
-            if k >= 4 { return Err(io.IoError.Short) }
-            self.pend[k] = *(buf.get(i) ?? return Err(io.IoError.Short))
+            if k >= 4 { return Err(io.IoError.InvalidData) }
+            self.pend[k] = b
             self.np = k +% 1
-            i +%= 1
             let all: []u8 = &self.pend
-            let have = all.slice(0, self.np) ?? return Err(io.IoError.Short)
+            let have = all.slice(0, self.np) ?? return Err(io.IoError.InvalidData)
             match utf8.decode(have, 0) {
                 Some((c, n)) => {
                     if n == have.len {
-                        if not self.a.push_scalar(c) { return Err(io.IoError.Short) }
+                        if not self.a.push_scalar(c) { return Err(io.IoError.OutOfMemory) }
                         self.np = 0
                     }
                 },
                 None => {
-                    if not partial(have) { return Err(io.IoError.Short) }
+                    if not partial(have) { return Err(io.IoError.InvalidData) }
                 },
             }
         }
@@ -768,13 +768,13 @@ const FmtSink = @satisfies(io.Writer) struct {
     pub fn flush(self: &mut Self) io.IoError!void { Ok() }
 }
 
-// Appends the UTF-8 bytes `b` to `s`; `Short` when they are not UTF-8 or
-// growing fails.
+// Appends the UTF-8 bytes `b` to `s`; `InvalidData` when they are not
+// UTF-8, `OutOfMemory` when growing fails.
 fn push(s: &mut String, b: []u8) io.IoError!void {
-    let Ok(text) = Str.from_utf8(b) else { return Err(io.IoError.Short) }
+    let Ok(text) = Str.from_utf8(b) else { return Err(io.IoError.InvalidData) }
     match s.push_str(text) {
         Ok(_) => Ok(),
-        Err(_) => Err(io.IoError.Short),
+        Err(_) => Err(io.IoError.OutOfMemory),
     }
 }
 
@@ -880,7 +880,7 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
 }
 
 // The sink of `append_to_bytes`: bytes to the end of a `List(u8)`
-// (`Short` when growing fails).  Like `StringSink` it is a sink (`W`),
+// (`OutOfMemory` when growing fails).  Like `StringSink` it is a sink (`W`),
 // not a `dyn io.Writer`, and a `format` method reaches it through a
 // `FmtSink` over `dyn Appender`, so no reference a writer is handed can be
 // taken to land in the list.
@@ -891,7 +891,7 @@ const BytesSink = @satisfies(Appender) struct {
     pub fn write_all(self: &mut Self, buf: []u8) io.IoError!void {
         match self.out.extend_from_slice(buf) {
             Ok(_) => Ok(),
-            Err(_) => Err(io.IoError.Short),
+            Err(_) => Err(io.IoError.OutOfMemory),
         }
     }
 
@@ -1172,7 +1172,7 @@ fn write_plain(
             // method leaves incomplete is an error.
             var f = FmtSink { a: dyn Appender(w), pend: [0u8] ** 4, np: 0 }
             let r = x.format(&mut f)
-            if f.np != 0 { return Err(io.IoError.Short) }
+            if f.np != 0 { return Err(io.IoError.InvalidData) }
             r
         } else if T.has("ARGS") {
             write_shaped(T.ARGS, T.SHAPE, &x.args, T.TEXTS, W, w)
@@ -1561,4 +1561,28 @@ test "text at compile time" {
     testing.expect(t == "a7b  true")?
     testing.expect(comptime { check("{} {:x}", (u8, i64)) })?
     testing.expect(not comptime { check("{:x}", (f64,)) })?
+}
+
+test "text sinks: bytes that are not UTF-8 are InvalidData" (alloc: mem.Allocator) {
+    defer var s = String.init(alloc)
+    testing.expect(push(&mut s, &[0xff]) is Err(.InvalidData))?
+    var sink = StringSink { s: &mut s }
+    var f = FmtSink { a: dyn Appender(&mut sink), pend: [0u8] ** 4, np: 0 }
+    testing.expect(f.write(&[0x61, 0xff]) is Err(.InvalidData))?
+    testing.expect(s.as_bytes() == "a")?
+}
+
+test "text sinks: a failed growth is OutOfMemory" {
+    // A buffer too short for the allocator's header fails every request.
+    var none = [0u8] ** 8
+    let fixed = heap.FixedBuffer.init(&mut none)
+    let a = fixed.allocator()
+    defer var s = String.init(a)
+    testing.expect(push(&mut s, "a") is Err(.OutOfMemory))?
+    var sink = StringSink { s: &mut s }
+    var f = FmtSink { a: dyn Appender(&mut sink), pend: [0u8] ** 4, np: 0 }
+    testing.expect(f.write("a") is Err(.OutOfMemory))?
+    defer var out = List(u8).init(a)
+    var bytes = BytesSink { out: &mut out }
+    testing.expect(bytes.write_all("a") is Err(.OutOfMemory))?
 }
