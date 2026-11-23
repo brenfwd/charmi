@@ -32,8 +32,9 @@ PARTS = ["Example", "Fix", "Spec"]
 HEADING = re.compile(r"# ([A-Z]\d{4}): ([a-z0-9-]+)\n")
 CODE_BLOCK = re.compile(r"```charmi\n(.*?)```", re.DOTALL)
 REPORTED_CODE = re.compile(r"(?:error|warning)\[([A-Z]\d{4})\]")
-# A sample with an explanation: its code, its name, and its pre-w23 code.
-SAMPLE = ("T0001", "type-mismatch", "T001")
+LEGACY = os.path.join(ROOT, "charmc", "src", "legacy_codes.charmi")
+# A sample with an explanation, and its name.
+SAMPLE = ("T0001", "type-mismatch")
 
 
 def explanations() -> dict[str, str]:
@@ -44,6 +45,14 @@ def explanations() -> dict[str, str]:
             with open(os.path.join(EXPLAIN_DIR, name), encoding="utf-8") as f:
                 out[name[: -len(".md")]] = f.read()
     return out
+
+
+def old_code_of(code: str) -> str:
+    """The pre-w23 code that became `code` (legacy_codes.charmi; written out, it would trip the old-code lint)."""
+    with open(LEGACY, encoding="utf-8") as f:
+        m = re.search(r'\("([A-Z]\d{3})", "' + code + r'"\)', f.read())
+    assert m, f"no old code for {code}"
+    return m.group(1)
 
 
 def parts(text: str) -> dict[str, str]:
@@ -124,7 +133,8 @@ class CompilerTests(unittest.TestCase):
         self.assertIn(f"= for more: charmi explain {code}\n", r.stdout + r.stderr)
 
     def test_code_name_and_old_code_print_the_record(self) -> None:
-        code, name, old = SAMPLE
+        code, name = SAMPLE
+        old = old_code_of(code)
         by_code = self.charmc("explain", code)
         self.assertEqual(by_code.returncode, 0, by_code.stderr)
         self.assertIn(f"{code} {name} (error, types)\n", by_code.stdout)
