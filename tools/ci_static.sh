@@ -1,20 +1,20 @@
 #!/bin/sh
-# ci.sh's `static` stage (phase 7d, decisions D-453; phase 7e, D-459): static
+# ci.sh's `static` stage: static
 # executables against LLVM-libc, and std.crypto against aws-lc built from source
 # for it.  The LLVM-libc build (tools/llvm_libc_build.py with the
-# patch series third_party/patches/llvm-libc, D-456; about 100 s and 5.9 GB
+# patch series third_party/patches/llvm-libc,; about 100 s and 5.9 GB
 # peak for both architectures) and the aws-lc build (tools/awslc_build.py,
 # libcrypto.a for both architectures; needs cmake and ninja) fill the cache; both are NOT part of the default run.  With
 # the caches this stage runs tests/unit/test_static.py's RealLibcTests (hello,
 # threads, fibers, sockets, name resolution, spawn, files, epoll and deep
 # recursion on x86-64 and, under qemu, AArch64; each checked to be a real static
-# executable: static-PIE by default, phase 7f, D-503; a `--no-pie` subset keeps
+# executable: static-PIE by default,; a `--no-pie` subset keeps
 # 7d's ET_EXEC),
 # tests/unit/test_static_pie.py's RealPieTests (ASLR, RELRO, RELA and RELR links,
-# the refused inputs), tests/unit/test_c_malloc.py's RealCMallocTests (`--c-malloc=charmi`, phase 7g,
-# D-513: the malloc contract, threads, `--leak-check=all`, some of the programs above and the
+# the refused inputs), tests/unit/test_c_malloc.py's RealCMallocTests (`--c-malloc=charmi`,
+# the malloc contract, threads, `--leak-check=all`, some of the programs above and the
 # std.crypto programs with Charmi's allocator for C, both architectures), tests/unit/test_platform_malloc.py's
-# StaticTests (the process allocator from 8 threads, Scudo and `--c-malloc=charmi`, phase 7h), the header probes
+# StaticTests (the process allocator from 8 threads, Scudo and `--c-malloc=charmi`), the header probes
 # against the install, the AArch64 std tests under qemu, `charmc test std --static` natively
 # (the crypto modules included; again with `--c-malloc=charmi`)
 # and examples/minecraft's server and bots built `--static`.  Without the caches
@@ -24,9 +24,9 @@
 # memory-capped scope like all of ci.sh; the builds use `-j $CHARMI_CI_JOBS`.
 set -eu
 cd "$(dirname "$0")/.." || exit 2
-# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1; D-1478)
+# scaled N: a wall-clock hang timeout of N seconds times CHARMI_TIMEOUT_SCALE (at least 1)
 scaled() { awk -v s="${CHARMI_TIMEOUT_SCALE:-1}" -v n="$1" 'BEGIN { if (s + 0 < 1) s = 1; print int(n * s) }'; }
-# charmc is the compiler (D-1374): ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
+# charmc is the compiler: ci.sh's $CHARMC, else the bootstrap chain's HEAD charmc.
 cc=${CHARMC:-$(python3 -I -c 'import sys; sys.path.insert(0, "tests"); import compiler; print(compiler.charmc_binary())')}
 
 have_libc() {
