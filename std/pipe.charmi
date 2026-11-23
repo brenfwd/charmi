@@ -62,6 +62,8 @@ import std.mem
 import std.meta.build.build
 import std.meta.text
 import std.os
+import std.pipe.framers.release
+import std.pipe.framers.peek_layer
 import std.pipe.layers.NO_SPARE
 import std.pipe.layers.fault
 import std.pipe.layers.too_large
@@ -69,6 +71,146 @@ import std.str.fmt
 import std.testing
 import std.wire
 import std.pipe.layers
+import std.pipe.framers
+
+/// Where the next frame is at the front of the read-ahead: `head` bytes of
+/// framing, `body` bytes of frame, `tail` bytes of framing.
+pub const Found = framers.Found
+
+/// What a scanning framer remembers between calls for the frame it has not finished finding (`scan`'s
+/// `resume`): the stack zeroes it whenever a frame is cut, so a framer that keeps nothing ignores it.  The meaning
+/// of the two words is the framer's.
+pub const Resume = framers.Resume
+
+/// `Resume.body_max` when `limit_bodies` was not called.
+pub const NO_BODY_LIMIT: usize = framers.NO_BODY_LIMIT
+
+/// How many bytes the internal record of a datagram starts with (its length,
+/// little endian).
+pub const DGRAM_HEAD: usize = framers.DGRAM_HEAD
+
+/// Frames end with the bytes `delim` (a zero-byte-terminated record
+/// `Delimited("\0", 4096)`, a blank-line-terminated block): the frame is what
+/// comes before it, at most `max` bytes (`Error.Layer` with `TooLarge` when the
+/// delimiter does not come within `max`), and writing a body that holds the
+/// delimiter is `Reject.Delimiter`.  No byte layer may sit below it.
+pub fn Delimited(comptime delim: []u8, comptime max: usize) type { framers.Delimited(delim, max) }
+
+/// Text lines: a frame ends at `\n`; a `\r` just before it is not part of
+/// the frame (so `\n` and `\r\n` both end a line); a frame is written with
+/// `\r\n`.  At most `max` bytes per line.  Writing a body with a `\n` in it, or
+/// ending in `\r`, is `Reject.Delimiter`.  No byte layer may sit below it.
+pub fn Lines(comptime max: usize) type { framers.Lines(max) }
+
+/// Each datagram of the transport is one frame (UDP, a message queue): the stack
+/// takes them with `feed_datagram` and hands the encoded ones out with
+/// `next_datagram`, at most `max` bytes each; the rest of the layers are the
+/// same as over a stream.  No byte layer may sit below it.  (Inside the
+/// read-ahead a datagram is kept with a 4-byte length, `DGRAM_HEAD`.)
+pub fn Datagrams(comptime max: usize) type { framers.Datagrams(max) }
+
+/// MQTT packets (a type/flags byte, then a remaining length of 1..4 bytes, 7
+/// bits each): a frame is the whole packet, header included, at most `max`
+/// bytes; a declared length over the bound is `TooLarge` as soon as the header
+/// is in, and a length that does not end in 4 bytes is `Malformed` (the fifth
+/// byte).  A scanning framer: no byte layer may sit below it.  The framer
+/// interface is documented at the top of this file; this one is a user-level
+/// `scan` of 15 lines that std ships.
+pub fn Mqtt(comptime max: usize) type { framers.Mqtt(max) }
+
+/// WebSocket frames (RFC 6455 5.2: flags and opcode, the mask bit and a 7-bit
+/// length, a 16- or 64-bit extended length for 126 / 127, a 4-byte mask key
+/// when masked): a frame is the whole wire frame, header included, at most
+/// `max` bytes; a declared size over the bound is `TooLarge` as soon as the
+/// header is in; a header RFC 6455 forbids (a length not in its shortest form or with the top bit set, a
+/// fragmented or over-long control frame) is `Malformed` as soon as it is in.  Unmasking, reassembly and what a
+/// control frame means stay with the caller.  A scanning framer: no byte layer may sit below it (TLS is the
+/// transport's).
+pub fn WebSocket(comptime max: usize) type { framers.WebSocket(max) }
+
+/// HTTP/1.1 messages (RFC 9112), requests or responses: a frame is the whole message, header block (up to the
+/// blank line) and body, at most `max` bytes.  The body is `Content-Length` bytes (none without the header; the
+/// name is matched ignoring case, and duplicates must agree), or the chunks of `Transfer-Encoding: chunked`
+/// through the empty line that ends the trailers (chunk extensions and trailers are cut with the frame, not
+/// interpreted).  A header block or a chunked message over `max`, or a declared length that takes the message over
+/// it, is `TooLarge` (a `Content-Length` and each chunk size as soon as it is in, before the bytes arrive; also a
+/// `Content-Length` over `Stack.limit_bodies`); a bad
+/// or conflicting `Content-Length`, a header line without a colon, a `Transfer-Encoding` that is not `chunked` or
+/// that comes with a `Content-Length`, a bad chunk-size line or a chunk without its CRLF is `Malformed` (the
+/// offset).  Parsing the frame (method, status, headers, decoding the chunks) stays with the caller.  Each line of a
+/// chunked message is parsed once however the bytes arrive (`Resume`).  A scanning framer: no byte layer may sit
+/// below it (TLS is the transport's).
+pub fn Http(comptime max: usize) type { framers.Http(max) }
+
+pub(package) fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Framing) usize { framers.prefix_max(proto, f) }
+
+/// A layer slot that starts off (the identity) and is switched on mid-stream
+/// with a value of `L` (`stack.enable(l)`, or `stack.enable_key(L, key)` for a
+/// keyed layer of std.pipe.cipher), and off again (`stack.disable(L)`).  `L` is
+/// a byte or frame layer; a linear `L` (a cipher) is released when it is
+/// switched off or replaced and when the stack is.
+pub fn Switch(comptime L: type) type { framers.Switch(L) }
+
+/// The compression level `Zlib` and `Deflate` encode at (zlib's fast level, what
+/// Minecraft's server uses: D-1849).
+pub const COMPRESS_LEVEL: u8 = framers.COMPRESS_LEVEL
+
+/// Per-frame zlib compression in Minecraft's data-length format (D-1849),
+/// a frame layer:
+///
+///     [data length: VarInt][zlib stream]     the frame inflates to `data length` bytes
+///     [0][bytes]                             a frame below `threshold`, not compressed
+///
+/// Writing compresses a frame of at least `threshold` bytes and leaves a
+/// smaller one as it is (behind a 0).  Reading checks the declared size against
+/// `threshold` (below it is `TooSmall`) and `inflate_max` (over it is `TooLarge`,
+/// before inflating), and inflates at most the declared size, so a zlib bomb costs
+/// at most `inflate_max` bytes; an inflated size other than the declared one is
+/// `Mismatch`.  There is no default `inflate_max`: decompression needs a bound.
+///
+///     pub z: pipe.Switch(pipe.Zlib)              // off until `enable(pipe.Zlib.new(256, 8 * MiB))`
+pub const Zlib = framers.Zlib
+
+/// Per-frame raw DEFLATE (RFC 1951, no header, no length: what WebSocket's
+/// permessage-deflate sends), a frame layer.  Reading inflates at most
+/// `inflate_max` bytes (`TooLarge` at `inflate_max` + 1: a bomb costs no more
+/// than the bound); writing refuses a frame over it.
+pub const Deflate = framers.Deflate
+
+/// Appends a 4-byte big-endian CRC-32/ISO-HDLC trailer (`std.hash.crc32`) to
+/// each frame on write and checks and strips it on read.  A frame shorter than
+/// 4 bytes is `Reject.TooSmall`; a bad checksum is `Reject.Invalid` with the
+/// received and the computed value.
+pub const Crc32 = framers.Crc32
+
+/// Shows every message, read and written, to a sink `S`: `S` has
+/// `pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`, called with
+/// `"read"` or `"write"`, the message's number in that direction and its debug text
+/// (`Chat { text: "hi" }`, cut at `TAP_LINE` bytes: a tap never allocates).  The
+/// sink is a plain value (copied per direction): a file descriptor, a counter, a
+/// ring of recent lines.  `Tap(S).init()` uses `S.init()`; `Tap(S).to(sink)`.
+pub fn Tap(comptime S: type) type { framers.Tap(S) }
+
+/// The longest message text a `Tap` passes on.
+pub const TAP_LINE: usize = framers.TAP_LINE
+
+/// A `Tap` sink that prints each message to standard error, one line:
+/// `read 3 Chat { text: "hi" }`.  A failed write to stderr is ignored (a
+/// tap must not fail the stream).
+///
+///     pub tap: pipe.Tap(pipe.TapStderr),
+pub const TapStderr = framers.TapStderr
+
+/// Rewrites the messages of the type `E` (a dispatch enum or a packet): `on_read`
+/// is called with each `E` read, `on_write` with each `E` written; other message
+/// types pass.  Each takes `&mut E` and returns `Ok()` or a `Reject` (a message
+/// the layer refuses).  Protocol-version translation and packet rewriting:
+///
+///     pipe.Translate(In).new(
+///         fn (m) { if m is In.Chat(c) { c.text = c.text.upper() }; Ok() },
+///         fn (m) { Ok() },
+///     )
+pub fn Translate(comptime E: type) type { framers.Translate(E) }
 
 /// Where a layer sits.  A stack is `Bytes* Framer Frames*` (D-1840).
 pub const Level = layers.Level
@@ -133,1271 +275,6 @@ pub fn Codec(comptime proto: wire.Protocol) type { layers.Codec(proto) }
 // first layer: finding a boundary needs the bytes as the transport sent them.  A complete
 // example (MQTT: a type byte and a varint length, `head: 0`) is tests/run/pipe_scan_mqtt.
 
-/// Where the next frame is at the front of the read-ahead: `head` bytes of
-/// framing, `body` bytes of frame, `tail` bytes of framing.
-pub const Found = struct {
-    pub head: usize,
-    pub body: usize,
-    pub tail: usize,
-}
-
-/// What a scanning framer remembers between calls for the frame it has not finished finding (`scan`'s
-/// `resume`): the stack zeroes it whenever a frame is cut, so a framer that keeps nothing ignores it.  The meaning
-/// of the two words is the framer's.
-pub const Resume = struct {
-    pub state: usize,
-    pub pos: usize,
-    /// Set by the stack before each call (`Stack.limit_bodies`): the most a frame's declared body may be, for a framer
-    /// that knows its body from the header (`Http`: a `Content-Length` over it is `TooLarge` from the head, whatever
-    /// `limit` allows for the whole frame).  `NO_BODY_LIMIT` = none.
-    pub body_max: usize,
-}
-
-/// `Resume.body_max` when `limit_bodies` was not called.
-pub const NO_BODY_LIMIT: usize = 0xFFFFFFFFFFFFFFFF
-
-/// How many bytes the internal record of a datagram starts with (its length,
-/// little endian).
-pub const DGRAM_HEAD: usize = 4
-
-const SCAN_PROTO = wire.Protocol {
-    endian: .Big,
-    varint: wire.VarKind.LEB,
-    bools: .Strict,
-    prefix: .Varint,
-    max_len: 65535,
-}
-
-fn scan_framing(comptime max: usize) wire.Framing {
-    wire.Framing { prefix: .Varint, max_bytes: Some(5), min: 0, max: max }
-}
-
-// The first place `needle` is in `data`.
-fn find(data: []u8, needle: []u8) ?usize {
-    var work: u64 = 0
-    find_from(data, needle, 0, &mut work)
-}
-
-// `find` starting at `from` (the bytes before it are known not to hold the start of
-// `needle`); `work` counts the positions compared.
-fn find_from(data: []u8, needle: []u8, from: usize, work: &mut u64) ?usize {
-    if needle.len == 0 or data.len < needle.len { return None }
-    let last = data.len -% needle.len
-    var i: usize = from
-    while i <= last {
-        let w = data.slice(i, i +% needle.len) ?? return None
-        *work +%= 1
-        if w == needle { return Some(i) }
-        i +%= 1
-    }
-    None
-}
-
-// Where a rescan of `data` may resume, `skip` bytes of which were scanned without
-// finding `needle` (a match may start up to `needle.len - 1` bytes before the end).
-fn resume_at(skip: usize, needle: []u8) usize {
-    if skip >= needle.len { skip -% (needle.len -% 1) } else { 0 }
-}
-
-// `data[i]`, 0 past the end.
-fn byte_at(data: []u8, i: usize) u8 {
-    match data.get(i) {
-        Some(b) => *b,
-        None => 0,
-    }
-}
-
-// `scan` for a delimiter: the bytes before the first `delim`, at most `max`.
-fn scan_delim(data: []u8, delim: []u8, max: usize, skip: usize, work: &mut u64) Reject!?Found {
-    match find_from(data, delim, resume_at(skip, delim), work) {
-        Some(i) => {
-            if i > max { return Err(too_large(i, max)) }
-            Ok(Some(Found { head: 0, body: i, tail: delim.len }))
-        },
-        None => {
-            // No terminator in the first `max + delim.len` bytes: the body is over `max`.
-            if data.len >= max +% delim.len { return Err(too_large(data.len, max)) }
-            Ok(None)
-        },
-    }
-}
-
-// `check` for a delimiter: a body within `max` that does not hold `delim`.
-fn check_delim(body: []u8, delim: []u8, max: usize) Reject!void {
-    if body.len > max { return Err(too_large(body.len, max)) }
-    if find(body, delim) is Some(i) { return Err(Reject.Delimiter(i as u64)) }
-    // The reader searches the body and the terminator together: a tail of the
-    // body that starts the delimiter and finishes it with the terminator's own
-    // first bytes (`"\n\n"` after a body ending in `"\n"`) would end the frame early.
-    var m: usize = 1
-    while m < delim.len and m <= body.len {
-        let tail = body.slice(body.len -% m, body.len) ?? ""
-        let head = delim.slice(0, m) ?? ""
-        let rest = delim.slice(m, delim.len) ?? ""
-        let again = delim.slice(0, delim.len -% m) ?? ""
-        if tail == head and rest == again { return Err(Reject.Delimiter((body.len -% m) as u64)) }
-        m +%= 1
-    }
-    Ok()
-}
-
-/// Frames end with the bytes `delim` (a zero-byte-terminated record
-/// `Delimited("\0", 4096)`, a blank-line-terminated block): the frame is what
-/// comes before it, at most `max` bytes (`Error.Layer` with `TooLarge` when the
-/// delimiter does not come within `max`), and writing a body that holds the
-/// delimiter is `Reject.Delimiter`.  No byte layer may sit below it.
-pub fn Delimited(comptime delim: []u8, comptime max: usize) type {
-    comptime if delim.len == 0 {
-        @compile_error("`pipe.Delimited` needs a delimiter of at least one byte")
-    }
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "delimited"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = false
-        pub const TERMINATOR: []u8 = delim
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = delim.len
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            scan_delim(data, delim, limit, skip, work)
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void { check_delim(body, delim, limit) }
-    }
-}
-
-/// Text lines: a frame ends at `\n`; a `\r` just before it is not part of
-/// the frame (so `\n` and `\r\n` both end a line); a frame is written with
-/// `\r\n`.  At most `max` bytes per line.  Writing a body with a `\n` in it, or
-/// ending in `\r`, is `Reject.Delimiter`.  No byte layer may sit below it.
-pub fn Lines(comptime max: usize) type {
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "lines"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = false
-        pub const TERMINATOR: []u8 = "\r\n"
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = 2
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            let lf = find_from(data, "\n", skip, work) ?? {
-                // No LF in the first `max + 2` bytes (the line, its CR and its LF): over `max`.
-                if data.len >= limit +% 2 { return Err(too_large(data.len, limit)) }
-                return Ok(None)
-            }
-            let cr = lf > 0 and byte_at(data, lf -% 1) == 13
-            let body = if cr { lf -% 1 } else { lf }
-            if body > limit { return Err(too_large(body, limit)) }
-            Ok(Some(Found { head: 0, body: body, tail: lf +% 1 -% body }))
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void {
-            check_delim(body, "\n", limit)?
-            if body.len > 0 and byte_at(body, body.len -% 1) == 13 {
-                return Err(Reject.Delimiter((body.len -% 1) as u64))
-            }
-            Ok()
-        }
-    }
-}
-
-/// Each datagram of the transport is one frame (UDP, a message queue): the stack
-/// takes them with `feed_datagram` and hands the encoded ones out with
-/// `next_datagram`, at most `max` bytes each; the rest of the layers are the
-/// same as over a stream.  No byte layer may sit below it.  (Inside the
-/// read-ahead a datagram is kept with a 4-byte length, `DGRAM_HEAD`.)
-pub fn Datagrams(comptime max: usize) type {
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "datagrams"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = true
-        pub const TERMINATOR: []u8 = ""
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = DGRAM_HEAD
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            if data.len < DGRAM_HEAD { return Ok(None) }
-            let n = record_len(data)
-            if n > limit { return Err(too_large(n, limit)) }
-            if data.len < DGRAM_HEAD +% n { return Ok(None) }
-            Ok(Some(Found { head: DGRAM_HEAD, body: n, tail: 0 }))
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void {
-            if body.len > limit { return Err(too_large(body.len, limit)) }
-            Ok()
-        }
-    }
-}
-
-// A frame that is the whole packet (header included, `total` bytes), `None` until all of it is in.
-fn whole_packet(data: []u8, total: usize, limit: usize) Reject!?Found {
-    if total > limit { return Err(too_large(total, limit)) }
-    if data.len < total { return Ok(None) }
-    Ok(Some(Found { head: 0, body: total, tail: 0 }))
-}
-
-// The checks of `write_frame` for a framer whose frames are whole packets.
-fn check_packet(body: []u8, limit: usize) Reject!void {
-    if body.len > limit { return Err(too_large(body.len, limit)) }
-    Ok()
-}
-
-/// MQTT packets (a type/flags byte, then a remaining length of 1..4 bytes, 7
-/// bits each): a frame is the whole packet, header included, at most `max`
-/// bytes; a declared length over the bound is `TooLarge` as soon as the header
-/// is in, and a length that does not end in 4 bytes is `Malformed` (the fifth
-/// byte).  A scanning framer: no byte layer may sit below it.  The framer
-/// interface is documented at the top of this file; this one is a user-level
-/// `scan` of 15 lines that std ships.
-pub fn Mqtt(comptime max: usize) type {
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "mqtt"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = false
-        pub const TERMINATOR: []u8 = ""
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = 5
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            var len: usize = 0
-            var mul: usize = 1
-            var i: usize = 1
-            while i < 5 {
-                if i >= data.len { return Ok(None) }
-                let b = data[i] as usize
-                len +%= (b & 127) *% mul
-                mul *%= 128
-                i += 1
-                if b & 128 == 0 { return whole_packet(data, i +% len, limit) }
-            }
-            Err(Reject.malformed(byte_at(data, 4) as i64))
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void { check_packet(body, limit) }
-    }
-}
-
-/// A WebSocket header's second byte: the mask bit, and the 7-bit length (RFC 6455 5.2).
-const WS_MASK_BIT: u8 = 128
-const WS_LEN_MASK: u8 = 127
-/// The 7-bit length values that announce a 16-bit / 64-bit extended length.
-const WS_LEN_16BIT: usize = 126
-const WS_LEN_64BIT: usize = 127
-/// Header bytes: flags and the length byte, plus the extended length.
-const WS_BASE_HEADER: usize = 2
-const WS_HEADER_16BIT: usize = 4
-const WS_HEADER_64BIT: usize = 10
-const WS_MASK_KEY_LEN: usize = 4
-/// The smallest payload that needs the 16-bit / 64-bit form (a shorter one is not in its shortest form).
-const WS_MIN_16BIT_LEN: usize = 126
-const WS_MIN_64BIT_LEN: usize = 65536
-/// A length of 2^56 or more is over any `max`: it saturates instead of wrapping.
-const WS_LEN_SATURATE: usize = 1usize << 56
-/// The top bit of a 64-bit extended length (it must be clear).
-const WS_LEN64_TOP_BIT: u8 = 128
-/// First byte: the FIN flag, and the opcode bit that marks a control frame (opcodes 8..15).
-const WS_FIN_BIT: u8 = 128
-const WS_CONTROL_BIT: u8 = 8
-/// Longest control-frame payload.
-const WS_MAX_CONTROL_PAYLOAD: usize = 125
-
-/// The header length for a frame whose 7-bit length is `short`.
-fn ws_header_len(short: usize) usize {
-    if short == WS_LEN_16BIT { return WS_HEADER_16BIT }
-    if short == WS_LEN_64BIT { return WS_HEADER_64BIT }
-    WS_BASE_HEADER
-}
-
-/// The payload length from a complete header of `head` bytes; a 64-bit form with its top bit set is malformed.
-fn ws_payload_len(data: []u8, short: usize, head: usize, limit: usize, max: usize) Reject!usize {
-    if short < WS_LEN_16BIT { return Ok(short) }
-    if short == WS_LEN_64BIT and byte_at(data, WS_BASE_HEADER) & WS_LEN64_TOP_BIT != 0 {
-        return Err(Reject.malformed(2))
-    }
-    var len: usize = 0
-    for i in WS_BASE_HEADER..head {
-        if len >= WS_LEN_SATURATE { return Err(too_large(max +% 1, limit)) }
-        len = (len << 8) | (byte_at(data, i) as usize)
-    }
-    Ok(len)
-}
-
-/// Refuses from the header, not after the payload: a length not in its shortest form (RFC 6455 5.2), or a control
-/// frame that is fragmented or over 125 bytes.
-fn ws_validate_header(data: []u8, short: usize, len: usize) Reject!void {
-    if (short == WS_LEN_16BIT and len < WS_MIN_16BIT_LEN) or
-        (short == WS_LEN_64BIT and len < WS_MIN_64BIT_LEN) {
-        return Err(Reject.malformed(1))
-    }
-    let first = byte_at(data, 0)
-    if first & WS_CONTROL_BIT != 0 and (first & WS_FIN_BIT == 0 or len > WS_MAX_CONTROL_PAYLOAD) {
-        return Err(Reject.malformed(0))
-    }
-    Ok({})
-}
-
-/// WebSocket frames (RFC 6455 5.2: flags and opcode, the mask bit and a 7-bit
-/// length, a 16- or 64-bit extended length for 126 / 127, a 4-byte mask key
-/// when masked): a frame is the whole wire frame, header included, at most
-/// `max` bytes; a declared size over the bound is `TooLarge` as soon as the
-/// header is in; a header RFC 6455 forbids (a length not in its shortest form or with the top bit set, a
-/// fragmented or over-long control frame) is `Malformed` as soon as it is in.  Unmasking, reassembly and what a
-/// control frame means stay with the caller.  A scanning framer: no byte layer may sit below it (TLS is the
-/// transport's).
-pub fn WebSocket(comptime max: usize) type {
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "websocket"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = false
-        pub const TERMINATOR: []u8 = ""
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = 14
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            if data.len < 2 { return Ok(None) }
-            let masked: usize = if data[1] & WS_MASK_BIT != 0 { WS_MASK_KEY_LEN } else { 0 }
-            let short = (data[1] & WS_LEN_MASK) as usize
-            let head = ws_header_len(short)
-            if data.len < head { return Ok(None) }
-            let len = ws_payload_len(data, short, head, limit, max)?
-            ws_validate_header(data, short, len)?
-            if len > limit { return Err(too_large(len, limit)) }
-            whole_packet(data, head +% masked +% len, limit)
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void { check_packet(body, limit) }
-    }
-}
-
-// `name` is the header `want` (lower case), ignoring case.
-fn header_is(name: []u8, want: []u8) bool {
-    if name.len != want.len { return false }
-    for k in 0..name.len {
-        if ascii.to_lower(byte_at(name, k)) != byte_at(want, k) { return false }
-    }
-    true
-}
-
-// `v` without the spaces and tabs around it.
-fn trim_ows(v: []u8) []u8 {
-    var a: usize = 0
-    var b = v.len
-    while a < b and (byte_at(v, a) == 32 or byte_at(v, a) == 9) { a += 1 }
-    while b > a and (byte_at(v, b -% 1) == 32 or byte_at(v, b -% 1) == 9) { b -= 1 }
-    v.slice(a, b) ?? ""
-}
-
-// A `Content-Length` value (optional spaces and tabs around 1..18 digits), `None` when it is anything else.
-fn content_length_value(v: []u8) ?u64 {
-    let text = trim_ows(v)
-    if text.len == 0 { return None }
-    var n: u64 = 0
-    var significant: usize = 0      // digits after the leading zeros: at most 18, so no overflow
-    for c in text {
-        if c < 48 or c > 57 { return None }
-        if n != 0 or c != 48 { significant +%= 1 }
-        if significant > 18 { return None }
-        n = n *% 10 +% ((c - 48) as u64)
-    }
-    Some(n)
-}
-
-// `name` is a non-empty run of RFC 9110 token characters.
-fn is_token(name: []u8) bool {
-    if name.len == 0 { return false }
-    for c in name {
-        let ok = (c >= 48 and c <= 57) or
-            (c >= 65 and c <= 90) or
-            (c >= 97 and c <= 122) or
-            c == 33 or
-            c == 35 or
-            c == 36 or
-            c == 37 or
-            c == 38 or
-            c == 39 or
-            c == 42 or
-            c == 43 or
-            c == 45 or
-            c == 46 or
-            c == 94 or
-            c == 95 or
-            c == 96 or
-            c == 124 or
-            c == 126
-        if not ok { return false }
-    }
-    true
-}
-
-// How a message's body is framed: `Length(n)` bytes (0 without a `Content-Length`), or in chunks.
-const HttpBody = enum { Length(u64), Chunked }
-
-// The body framing a header block (its request or status line and the header lines, each ending CRLF) declares.
-// A bad or conflicting `Content-Length`, a line without a colon, a `Transfer-Encoding` that is not exactly `chunked`
-// or one next to a `Content-Length` (request smuggling, RFC 9112 6.1) is `Malformed` with the offset of the line.
-fn http_body(head: []u8) Reject!HttpBody {
-    var len: ?u64 = None
-    var chunked = false
-    var pos: usize = 0
-    while true {
-        let rest = head.slice(pos, head.len) ?? break
-        let eol = find(rest, "\r\n") ?? break
-        let line = rest.slice(0, eol) ?? break
-        if pos > 0 {
-            let at = pos.truncate(i64)
-            let colon = find(line, ":") ?? return Err(Reject.malformed(at))
-            let name = line.slice(0, colon) ?? break
-            // A field name is a token: no space before the colon, no folded line (RFC 9112 5.1, 5.2).
-            if not is_token(name) { return Err(Reject.malformed(at)) }
-            let value = line.slice(colon +% 1, line.len) ?? break
-            if header_is(name, "transfer-encoding") {
-                if not header_is(trim_ows(value), "chunked") or chunked {
-                    return Err(Reject.malformed(at))
-                }
-                chunked = true
-            }
-            if header_is(name, "content-length") {
-                let n = content_length_value(value) ?? return Err(Reject.malformed(at))
-                if len is Some(prev) and prev != n { return Err(Reject.malformed(at)) }
-                len = Some(n)
-            }
-        }
-        pos = pos +% eol +% 2
-    }
-    if chunked {
-        if len.is_some() { return Err(Reject.malformed(0)) }
-        return Ok(HttpBody.Chunked)
-    }
-    Ok(HttpBody.Length(len ?? 0))
-}
-
-// The first line end of the header block in `data[from..to]` that is not a CRLF (a lone LF, or a CR without its LF),
-// the offset of it: such a message is refused, not read leniently (it is the usual request-smuggling lever).
-fn bare_line_end(data: []u8, from: usize, to: usize, work: &mut u64) ?usize {
-    for i in from..to {
-        *work +%= 1
-        let c = byte_at(data, i)
-        if c == 10 and (i == 0 or byte_at(data, i -% 1) != 13) { return Some(i) }
-        if c == 13 and i +% 1 < data.len and byte_at(data, i +% 1) != 10 { return Some(i) }
-    }
-    None
-}
-
-// Where `scan` of `Http` is: `Resume.state`.
-const HTTP_HEAD: usize = 0      // looking for the blank line (`skip` resumes it)
-const HTTP_LENGTH: usize = 1    // a `Content-Length` body: `pos` is the end of the message
-const HTTP_CHUNK_LINE: usize = 2   // chunked: `pos` is where the next chunk-size line starts
-const HTTP_CHUNK_DATA: usize = 3   // chunked: `pos` is the end of the chunk's data and its CRLF
-const HTTP_TRAILERS: usize = 4  // chunked: `pos` is where the next trailer line (or the final empty line) starts
-
-// A chunk-size line (the hex size and any extensions) is at most this many bytes, as in the HTTP demo.
-const HTTP_CHUNK_LINE_MAX: usize = 64
-
-// The size a chunk-size line starts with: 1..15 hex digits, then `;extensions` or nothing.
-fn chunk_size(line: []u8) ?u64 {
-    var n: u64 = 0
-    var digits: usize = 0
-    var significant: usize = 0      // digits after the leading zeros: at most 15, so no overflow
-    for c in line {
-        if c == 59 { break }
-        let d: u64 = if c >= 48 and c <= 57 {
-            (c - 48) as u64
-        } else if c >= 97 and c <= 102 {
-            (c - 87) as u64
-        } else if c >= 65 and c <= 70 {
-            (c - 55) as u64
-        } else {
-            return None
-        }
-        if n != 0 or d != 0 { significant +%= 1 }
-        if significant > 15 { return None }
-        n = (n << 4) | d
-        digits +%= 1
-    }
-    if digits == 0 { return None }
-    Some(n)
-}
-
-// One step of a chunked body from `resume`: `Ok(true)` when the message is whole (its end is `resume.pos`), `Ok(false)`
-// when the bytes run out first.  Each line it finishes moves `resume`, so a message arriving in pieces is parsed once.
-fn http_chunks(data: []u8, limit: usize, work: &mut u64, resume: &mut Resume) Reject!bool {
-    while true {
-        let pos = resume.pos
-        if resume.state == HTTP_CHUNK_DATA {
-            if data.len < pos { return Ok(false) }
-            if byte_at(data, pos -% 2) != 13 or byte_at(data, pos -% 1) != 10 {
-                return Err(Reject.malformed(pos.truncate(i64)))
-            }
-            resume.state = HTTP_CHUNK_LINE
-            continue
-        }
-        let rest = data.slice(pos, data.len) ?? return Ok(false)
-        // The longest line this state reads: a chunk-size line, or a trailer line of any length up to `limit`.
-        let reach = if resume.state == HTTP_CHUNK_LINE { HTTP_CHUNK_LINE_MAX } else { limit }
-        let eol = find_from(rest, "\r\n", 0, work) ?? {
-            // A chunk-size line that long is not one; a trailer line past the bound is the message over it.
-            if resume.state == HTTP_CHUNK_LINE and rest.len >= reach +% 2 {
-                return Err(Reject.malformed(pos.truncate(i64)))
-            }
-            if pos +% rest.len > limit { return Err(too_large(pos +% rest.len, limit)) }
-            return Ok(false)
-        }
-        if eol > reach { return Err(Reject.malformed(pos.truncate(i64))) }
-        let next = pos +% eol +% 2
-        if next > limit { return Err(too_large(next, limit)) }
-        if resume.state == HTTP_TRAILERS {
-            resume.pos = next
-            if eol == 0 { return Ok(true) }
-            continue
-        }
-        let wide = chunk_size(rest.slice(0, eol) ?? "")
-            ?? return Err(Reject.malformed(pos.truncate(i64)))
-        // (Compared before the cast: a 32-bit `usize` must not wrap a 60-bit size into a small one.)
-        if wide > limit as u64 { return Err(too_large(limit +% 1, limit)) }
-        let size = wide as usize
-        if size == 0 {
-            resume.state = HTTP_TRAILERS
-            resume.pos = next
-            continue
-        }
-        let end = next +% size +% 2
-        if size > limit or end > limit {
-            return Err(too_large(if size > limit { size } else { end }, limit))
-        }
-        resume.state = HTTP_CHUNK_DATA
-        resume.pos = end
-    }
-    Ok(false)
-}
-
-/// HTTP/1.1 messages (RFC 9112), requests or responses: a frame is the whole message, header block (up to the
-/// blank line) and body, at most `max` bytes.  The body is `Content-Length` bytes (none without the header; the
-/// name is matched ignoring case, and duplicates must agree), or the chunks of `Transfer-Encoding: chunked`
-/// through the empty line that ends the trailers (chunk extensions and trailers are cut with the frame, not
-/// interpreted).  A header block or a chunked message over `max`, or a declared length that takes the message over
-/// it, is `TooLarge` (a `Content-Length` and each chunk size as soon as it is in, before the bytes arrive; also a
-/// `Content-Length` over `Stack.limit_bodies`); a bad
-/// or conflicting `Content-Length`, a header line without a colon, a `Transfer-Encoding` that is not `chunked` or
-/// that comes with a `Content-Length`, a bad chunk-size line or a chunk without its CRLF is `Malformed` (the
-/// offset).  Parsing the frame (method, status, headers, decoding the chunks) stays with the caller.  Each line of a
-/// chunked message is parsed once however the bytes arrive (`Resume`).  A scanning framer: no byte layer may sit
-/// below it (TLS is the transport's).
-pub fn Http(comptime max: usize) type {
-    struct {
-        pub const LEVEL: Level = Level.Framer
-        pub const NAME: []u8 = "http"
-        pub const SCAN: bool = true
-        pub const DGRAM: bool = false
-        pub const TERMINATOR: []u8 = ""
-        pub const PROTO: wire.Protocol = SCAN_PROTO
-        pub const FRAMING: wire.Framing = scan_framing(max)
-        pub const PREFIX_MAX: usize = 4
-
-        pub fn init() Self { Self {} }
-
-        pub fn scan(
-            data: []u8,
-            limit: usize,
-            skip: usize,
-            work: &mut u64,
-            resume: &mut Resume,
-        ) Reject!?Found {
-            if resume.state == HTTP_HEAD {
-                let from = resume_at(skip, "\r\n\r\n")
-                let found = find_from(data, "\r\n\r\n", from, work)
-                let seen = match found { Some(i) => i +% 4, None => data.len }
-                if bare_line_end(data, from, seen, work) is Some(at) {
-                    return Err(Reject.malformed(at.truncate(i64)))
-                }
-                let end = found ?? {
-                    // No blank line in the first `max + 4` bytes: the header block is over `max`.
-                    if data.len >= limit +% 4 { return Err(too_large(data.len, limit)) }
-                    return Ok(None)
-                }
-                let head = end +% 4
-                match http_body(data.slice(0, end +% 2) ?? return Ok(None))? {
-                    HttpBody.Length(n) => {
-                        // At most 18 digits: no overflow; a length over any `max` is over this one.
-                        if n > limit as u64 { return Err(too_large(limit +% 1, limit)) }
-                        // Over the caller's body limit: refused now, before a byte of the body is read.
-                        if n > resume.body_max as u64 {
-                            return Err(too_large(n as usize, resume.body_max))
-                        }
-                        resume.state = HTTP_LENGTH
-                        resume.pos = head +% (n as usize)
-                    },
-                    HttpBody.Chunked => {
-                        resume.state = HTTP_CHUNK_LINE
-                        resume.pos = head
-                    },
-                }
-            }
-            if resume.state == HTTP_LENGTH { return whole_packet(data, resume.pos, limit) }
-            if http_chunks(data, limit, work, resume)? {
-                return Ok(Some(Found { head: 0, body: resume.pos, tail: 0 }))
-            }
-            Ok(None)
-        }
-
-        pub fn check(body: []u8, limit: usize) Reject!void { check_packet(body, limit) }
-    }
-}
-
-// The length a datagram record starts with.
-fn record_len(data: []u8) usize {
-    var n: usize = 0
-    var k: usize = DGRAM_HEAD
-    while k > 0 {
-        k -%= 1
-        n = (n << 8) | ((*(data.get(k) ?? break)) as usize)
-    }
-    n
-}
-
-pub(package) fn prefix_max(comptime proto: wire.Protocol, comptime f: wire.Framing) usize {
-    comptime if f.prefix == wire.Prefix.Varint {
-        f.max_bytes ?? 5
-    } else if f.prefix == wire.Prefix.U8 {
-        1
-    } else if f.prefix == wire.Prefix.U16 {
-        2
-    } else {
-        4
-    }
-}
-
-/// A layer slot that starts off (the identity) and is switched on mid-stream
-/// with a value of `L` (`stack.enable(l)`, or `stack.enable_key(L, key)` for a
-/// keyed layer of std.pipe.cipher), and off again (`stack.disable(L)`).  `L` is
-/// a byte or frame layer; a linear `L` (a cipher) is released when it is
-/// switched off or replaced and when the stack is.
-pub fn Switch(comptime L: type) type {
-    comptime check_layer(L)
-    comptime if L.LEVEL == Level.Framer {
-        @compile_error(
-            text.fmt(
-                "`pipe.Switch({})` switches a framer: replacing the framer is a protocol upgrade (a later unit, D-1844)",
-                L,
-            ),
-        )
-    }
-    comptime if L.linear { return Owned(L) }
-    struct {
-        pub const LEVEL: Level = L.LEVEL
-        pub const NAME: []u8 = L.NAME
-        pub const INNER: type = L
-        pub on: ?L,
-
-        /// The slot, off.
-        pub fn init() Self { Self { on: None } }
-
-        /// Whether the layer is on.
-        pub fn is_on(self: &Self) bool { self.on is Some(_) }
-
-        pub fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match &mut self.on {
-                Some(l) => l.decode_in_place(buf),
-                None => Ok(),
-            }
-        }
-
-        pub fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match &mut self.on {
-                Some(l) => l.encode_in_place(buf),
-                None => Ok(),
-            }
-        }
-
-        pub fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match &mut self.on {
-                Some(l) => peek_layer(L, l, buf),
-                None => Ok(),
-            }
-        }
-
-        pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-            match &mut self.on {
-                Some(l) => l.decode(frame),
-                None => Ok(),
-            }
-        }
-
-        pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-            match &mut self.on {
-                Some(l) => l.encode(frame),
-                None => Ok(),
-            }
-        }
-
-        // Puts `l` in the slot (None: off), releasing the state the layer there
-        // kept (`Zlib`'s decoder); `l` starts without state of its own (it may be
-        // a copy of another slot's layer).
-        fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
-            self.clear(alloc)
-            self.on = l
-            self.forget()
-            Ok()
-        }
-
-        fn clear(self: &mut Self, alloc: mem.Allocator) void {
-            if (&mut self.on) is Some(l) { drop_layer(L, l, alloc) }
-            self.on = None
-        }
-
-        fn forget(self: &mut Self) void {
-            if (&mut self.on) is Some(l) { forget_layer(L, l) }
-        }
-
-        // `Stack.rekey`: the layer's `rekey()`; false when it is off.
-        fn rekey_now(self: &mut Self) bool {
-            match &mut self.on {
-                Some(l) => {
-                    comptime if L.has("rekey") { l.rekey() }
-                    true
-                },
-                None => false,
-            }
-        }
-    }
-}
-
-// The `Switch` of a linear layer (a cipher): the layer lives in a block of the
-// stack's allocator and the slot keeps its address.  The slot itself is a free
-// value, so a stack's layers stay a plain struct that std.pipe may update
-// (fields of a linear struct are read-only outside its module, D-086); its
-// methods are private, so only the stack reaches the layer, and the stack
-// releases it (`clear`) when it is switched off or replaced and in `deinit`.
-// The block comes from the stack's allocator, which the stack passes in (a
-// slot holding the allocator would make every stack a view).
-// A copy of a slot (of `stack.reading`) can do nothing (D-1891).
-fn Owned(comptime L: type) type {
-    struct {
-        pub const LEVEL: Level = L.LEVEL
-        pub const NAME: []u8 = L.NAME
-        pub const INNER: type = L
-        // The layer (none: off), in a block of the stack's allocator.
-        held: Held(L),
-
-        /// The slot, off.
-        pub fn init() Self { Self { held: Held(L).none() } }
-
-        /// Whether the layer is on.
-        pub fn is_on(self: &Self) bool { self.held.is_some() }
-
-        fn at(self: &mut Self) ?&mut L { self.held.at() }
-
-        fn decode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match self.at() {
-                Some(l) => l.decode_in_place(buf),
-                None => Ok(),
-            }
-        }
-
-        fn encode_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match self.at() {
-                Some(l) => l.encode_in_place(buf),
-                None => Ok(),
-            }
-        }
-
-        fn peek_in_place(self: &mut Self, buf: []mut u8) Reject!void {
-            match self.at() {
-                Some(l) => peek_layer(L, l, buf),
-                None => Ok(),
-            }
-        }
-
-        fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-            match self.at() {
-                Some(l) => l.decode(frame),
-                None => Ok(),
-            }
-        }
-
-        fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-            match self.at() {
-                Some(l) => l.encode(frame),
-                None => Ok(),
-            }
-        }
-
-        // Puts `l` in the slot (None: off), releasing what was there.
-        fn put(self: &mut Self, l: ?L, alloc: mem.Allocator) Error!void {
-            match l {
-                Some(x) => self.held.put(x, alloc),
-                None => {
-                    self.held.clear(alloc)
-                    Ok()
-                },
-            }
-        }
-
-        // A slot given to `Stack.with` / `with_each` (a copy of another stack's
-        // layers) owns nothing.
-        fn forget(self: &mut Self) void { self.held.forget() }
-
-        // `Stack.rekey`: the layer's `rekey()`; false when it is off.
-        fn rekey_now(self: &mut Self) bool {
-            match self.at() {
-                Some(l) => {
-                    comptime if L.has("rekey") { l.rekey() }
-                    true
-                },
-                None => false,
-            }
-        }
-
-        fn clear(self: &mut Self, alloc: mem.Allocator) void { self.held.clear(alloc) }
-    }
-}
-
-// A linear `T` in a block of an allocator, kept by the block's address (0: none),
-// so the struct holding it stays a free value that std.pipe may update (fields
-// of a linear struct are read-only outside its module, D-086).  Its methods are
-// private: only the stack's own layers reach the value, a copy is `forget`-ed
-// before use (D-1891), and the stack releases it (`clear`) with the allocator
-// `put` was given (the stack's).
-fn Held(comptime T: type) type {
-    struct {
-        h: usize,
-
-        fn none() Self { Self { h: 0 } }
-
-        fn is_some(self: &Self) bool { self.h != 0 }
-
-        fn at(self: &mut Self) ?&mut T {
-            if self.h == 0 { return None }
-            // SAFETY: a nonzero `h` is the block `put` filled with a `T`, freed
-            // only by `clear`, which zeroes `h`; only the stack's own layers
-            // reach it (the methods are private to std.pipe).
-            Some(unsafe { &mut *@bit_cast(*mut T, self.h) })
-        }
-
-        // Holds `x`, releasing what was held.  The new block is made first, so
-        // on `OutOfMemory` (`x` released) the value held is as it was.
-        fn put(self: &mut Self, x: T, alloc: mem.Allocator) Error!void {
-            match alloc.create(T) {
-                Ok(p) => {
-                    self.clear(alloc)
-                    // SAFETY: `p` is a fresh block for one `T`.
-                    unsafe { p.write(x) }
-                    // SAFETY: reading a pointer's bits.
-                    self.h = unsafe { @bit_cast(usize, p) }
-                    Ok()
-                },
-                Err(_) => {
-                    x.deinit()
-                    Err(Error.OutOfMemory)
-                },
-            }
-        }
-
-        // Forgets the address without releasing it (a copy owns nothing).
-        fn forget(self: &mut Self) void { self.h = 0 }
-
-        // Releases the value (its `deinit`) and frees its block.
-        fn clear(self: &mut Self, alloc: mem.Allocator) void {
-            if self.h == 0 { return }
-            // SAFETY: an integer-to-pointer cast of the block `put` made.
-            let p = unsafe { @bit_cast(*mut T, self.h) }
-            self.h = 0
-            // SAFETY: the block holds a `T`, read once; then it is freed through
-            // the allocator it came from, and `h` no longer names it.
-            let x = unsafe { p.read() }
-            // SAFETY: the block is `T.size` bytes, no longer read; the wipe takes
-            // the key copies a cipher layer holds off the freed heap.
-            unsafe { ct.zero(mem.from_raw_parts_mut(u8, @bit_cast(*mut u8, p), T.size)) }
-            unsafe { alloc.destroy(T, p) }
-            x.deinit()
-        }
-    }
-}
-
-// True when `T` is the `Switch` of a linear layer.
-fn is_owned(comptime T: type) bool {
-    comptime if T.has("INNER") { comptime T.INNER.linear } else { false }
-}
-
-// Releases a layer value: a linear layer by its `deinit`, a free one is
-// dropped.
-fn release(comptime L: type, l: ?L) void {
-    if l is Some(x) {
-        comptime if L.linear { x.deinit() }
-    }
-}
-
-// The byte layer `layer` over `buf` without advancing it: its `peek_in_place`
-// when it has one (a linear layer must), else through a copy.
-fn peek_layer(comptime T: type, layer: &mut T, buf: []mut u8) Reject!void {
-    comptime if T.has("peek_in_place") or is_owned(T) {
-        layer.peek_in_place(buf)
-    } else if T.linear {
-        @compile_error(
-            text.fmt(
-                "byte layer `{}` is linear, so the framer cannot read a prefix through a copy of it: give it `pub fn peek_in_place(self: &mut Self, buf: []mut u8) pipe.Reject!void` (decoding without advancing)",
-                T,
-            ),
-        )
-    } else {
-        var copy = *layer
-        copy.decode_in_place(buf)
-    }
-}
-
-/// The compression level `Zlib` and `Deflate` encode at (zlib's fast level, what
-/// Minecraft's server uses: D-1849).
-pub const COMPRESS_LEVEL: u8 = 1
-
-// The data-length prefix of Minecraft's compressed format: a VarInt.
-const LENGTH_PROTO = wire.Protocol {
-    endian: .Big,
-    varint: wire.VarKind.LEB_LENIENT,
-    bools: .Strict,
-    prefix: .Varint,
-    max_len: 32767,
-}
-
-/// Per-frame zlib compression in Minecraft's data-length format (D-1849),
-/// a frame layer:
-///
-///     [data length: VarInt][zlib stream]     the frame inflates to `data length` bytes
-///     [0][bytes]                             a frame below `threshold`, not compressed
-///
-/// Writing compresses a frame of at least `threshold` bytes and leaves a
-/// smaller one as it is (behind a 0).  Reading checks the declared size against
-/// `threshold` (below it is `TooSmall`) and `inflate_max` (over it is `TooLarge`,
-/// before inflating), and inflates at most the declared size, so a zlib bomb costs
-/// at most `inflate_max` bytes; an inflated size other than the declared one is
-/// `Mismatch`.  There is no default `inflate_max`: decompression needs a bound.
-///
-///     pub z: pipe.Switch(pipe.Zlib)              // off until `enable(pipe.Zlib.new(256, 8 * MiB))`
-pub const Zlib = struct {
-    pub const LEVEL: Level = Level.Frames
-    pub const NAME: []u8 = "zlib"
-    pub const NO_INIT: []u8 =
-        "`pipe.Zlib` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Zlib { threshold: 256, inflate_max: 8 * MiB }`, or put the layer in a `pipe.Switch(pipe.Zlib)` and `enable` it"
-    /// Frames of at least this many bytes are compressed.
-    pub threshold: usize,
-    /// The most a frame may inflate to (and be written as).
-    pub inflate_max: usize,
-    /// The compression level frames are written at (0-9, default `COMPRESS_LEVEL`).
-    pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
-    /// The stack's: leave it out.  The reading direction's decoder, made on the
-    /// first compressed frame and reset for each (PP2); `pub` only so a
-    /// literal may leave it out, and nothing outside std.pipe can use it.
-    pub inf: Held(inflate.Inflater) = NO_DECODER,
-
-    /// Compression above `threshold` bytes, inflating to at most
-    /// `inflate_max`, at `COMPRESS_LEVEL`: `pipe.Zlib.new(256, 8 * MiB)`.
-    pub fn new(threshold: usize, inflate_max: usize) Self {
-        Zlib { threshold: threshold, inflate_max: inflate_max, level: COMPRESS_LEVEL }
-    }
-
-    /// The same layer writing at `level` (0 stores, 1 fastest, 9 smallest):
-    /// `pipe.Zlib.new(256, 8 * MiB).at(6)`.
-    pub fn at(self: Self, level: Range(u8, 0, 10)) Self {
-        Zlib { threshold: self.threshold, inflate_max: self.inflate_max, level: level }
-    }
-
-    fn forget_state(self: &mut Self) void { self.inf.forget() }
-
-    fn drop_state(self: &mut Self, alloc: mem.Allocator) void { self.inf.clear(alloc) }
-
-    // Private, as the decoder it keeps is the stack's: a copy of the layer
-    // (`link.reading.z`) cannot reach it.
-    fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        var r = wire.In { pos: 0 }
-        let body = frame.as_slice()
-        let declared = r.varint("data length", body, i32, LENGTH_PROTO.varint).map_err(Reject.Wire)?
-        if declared < 0 {
-            return Err(Reject.malformed(declared as i64))
-        }
-        let size = (declared as i64).bit_cast(u64) as usize
-        if size > self.inflate_max { return Err(too_large(size, self.inflate_max)) }
-        if size == 0 {
-            // Not compressed: the rest is the frame.
-            shift_down(frame.as_mut_slice(), r.pos)
-            frame.truncate(frame.len() -% r.pos)
-            if frame.len() > self.inflate_max {
-                return Err(too_large(frame.len(), self.inflate_max))
-            }
-            return Ok()
-        }
-        if size < self.threshold {
-            return Err(Reject.TooSmall(Floor { value: size as u64, min: self.threshold as u64 }))
-        }
-        let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Zlib)?
-        var out = frame.new_like()
-        let result = inflate_exact(d, r.rest(body), &mut out, size)
-        match result {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
-        }
-    }
-
-    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        let n = frame.len()
-        if n > self.inflate_max { return Err(too_large(n, self.inflate_max)) }
-        // (An empty frame is never compressed: threshold 0 would write a zlib
-        // stream behind data length 0, which reads back as raw bytes.)
-        if n < self.threshold or n == 0 {
-            match frame.insert(0, 0) {
-                Ok(_) => return Ok(),
-                Err(_) => return Err(Reject.OutOfMemory),
-            }
-        }
-        var out = frame.new_like()
-        let r = compress_into(&mut out, &frame, self.level)
-        match r {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
-        }
-    }
-}
-
-// `out` = the VarInt length of `data`, then its zlib stream.
-fn compress_into(out: &mut List(u8), data: []u8, level: Range(u8, 0, 10)) Reject!void {
-    var rest = data.len
-    loop {
-        let low = (rest & 0x7F).truncate(u8)
-        rest = rest >> 7
-        if rest == 0 {
-            out.push(low)?
-            break
-        }
-        out.push(low | 0x80)?
-    }
-    zlib.compress(out.alloc, data, level, out)?
-    Ok()
-}
-
-// No decoder yet: `Zlib` and `Deflate` make theirs on the first frame they read.
-const NO_DECODER = Held(inflate.Inflater) { h: 0 }
-
-// The layer's decoder in `held`, made from `alloc` (the stack's, whose frames
-// are inflated) the first time: one per direction, as the stack keeps a layer
-// value per direction, released with the stack (`drop_state`).
-fn inflater(
-    held: &mut Held(inflate.Inflater),
-    alloc: mem.Allocator,
-    format: inflate.Format,
-) Reject!&mut inflate.Inflater {
-    if not held.is_some() {
-        match inflate.Inflater.init_format(alloc, format) {
-            Ok(d) => {
-                if held.put(d, alloc) is Err(_) { return Err(Reject.OutOfMemory) }
-            },
-            Err(_) => return Err(Reject.OutOfMemory),
-        }
-    }
-    held.at().ok_or(Reject.OutOfMemory)
-}
-
-// The zlib stream `data` inflated by `d` into `out`, which must come to exactly
-// `size` bytes: never more is produced (the decoder stops at `size` + 1).
-fn inflate_exact(
-    d: &mut inflate.Inflater,
-    data: []u8,
-    out: &mut List(u8),
-    size: usize,
-) Reject!void {
-    if zlib.decompress_with(d, data, out, size) is Err(e) { return Err(Reject.Inflate(e)) }
-    if out.len() != size {
-        return Err(Reject.Mismatch(Expect { value: out.len() as u64, expected: size as u64 }))
-    }
-    Ok()
-}
-
-/// Per-frame raw DEFLATE (RFC 1951, no header, no length: what WebSocket's
-/// permessage-deflate sends), a frame layer.  Reading inflates at most
-/// `inflate_max` bytes (`TooLarge` at `inflate_max` + 1: a bomb costs no more
-/// than the bound); writing refuses a frame over it.
-pub const Deflate = struct {
-    pub const LEVEL: Level = Level.Frames
-    pub const NAME: []u8 = "deflate"
-    pub const NO_INIT: []u8 =
-        "`pipe.Deflate` needs `inflate_max`: decompression without a bound is a decompression bomb; give it a value: `Link.with(alloc, layers)` with `pipe.Deflate { inflate_max: 1 * MiB }`, or put the layer in a `pipe.Switch(pipe.Deflate)` and `enable` it"
-    /// The most a frame may inflate to (and be written as).
-    pub inflate_max: usize,
-    /// The compression level frames are written at (0-9: `COMPRESS_LEVEL`
-    /// until `at`).
-    pub level: Range(u8, 0, 10) = COMPRESS_LEVEL,
-    /// The stack's: leave it out (as `Zlib.inf`).
-    pub inf: Held(inflate.Inflater) = NO_DECODER,
-
-    /// Inflating to at most `inflate_max`, at `COMPRESS_LEVEL`:
-    /// `pipe.Deflate.new(1 * MiB)`.
-    pub fn new(inflate_max: usize) Self {
-        Deflate { inflate_max: inflate_max, level: COMPRESS_LEVEL }
-    }
-
-    /// The same layer writing at `level` (0 stores, 1 fastest, 9 smallest).
-    pub fn at(self: Self, level: Range(u8, 0, 10)) Self {
-        Deflate { inflate_max: self.inflate_max, level: level }
-    }
-
-    fn forget_state(self: &mut Self) void { self.inf.forget() }
-
-    fn drop_state(self: &mut Self, alloc: mem.Allocator) void { self.inf.clear(alloc) }
-
-    // Private, as `Zlib.decode`.
-    fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        let d = inflater(&mut self.inf, frame.alloc, inflate.Format.Raw)?
-        var out = frame.new_like()
-        let r = inflate_raw(d, &frame, &mut out, self.inflate_max)
-        match r {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(e)
-            },
-        }
-    }
-
-    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        if frame.len() > self.inflate_max { return Err(too_large(frame.len(), self.inflate_max)) }
-        var out = frame.new_like()
-        match deflate.compress(frame.alloc, &frame, self.level, &mut out) {
-            Ok(_) => {
-                mem.swap(frame, &mut out)
-                out.deinit()
-                Ok()
-            },
-            Err(e) => {
-                out.deinit()
-                Err(Reject.OutOfMemory)
-            },
-        }
-    }
-}
-
-// The raw deflate stream `data` (all of it) inflated by `d` into `out`, at most
-// `max` bytes.
-fn inflate_raw(d: &mut inflate.Inflater, data: []u8, out: &mut List(u8), max: usize) Reject!void {
-    match d.decompress(data, out, max) {
-        Ok(used) => {
-            if used != data.len {
-                return Err(Reject.Inflate(inflate.InflateError.BadHeader))
-            }
-            Ok()
-        },
-        Err(inflate.InflateError.LimitExceeded) => Err(too_large(max +% 1, max)),
-        Err(e) => Err(Reject.Inflate(e)),
-    }
-}
-
-/// Appends a 4-byte big-endian CRC-32/ISO-HDLC trailer (`std.hash.crc32`) to
-/// each frame on write and checks and strips it on read.  A frame shorter than
-/// 4 bytes is `Reject.TooSmall`; a bad checksum is `Reject.Invalid` with the
-/// received and the computed value.
-pub const Crc32 = struct {
-    pub const LEVEL: Level = Level.Frames
-    pub const NAME: []u8 = "crc32"
-
-    /// A CRC-32 frame layer.
-    pub fn init() Crc32 { Crc32 {} }
-
-    /// Checks and strips the 4-byte CRC-32 trailer.
-    pub fn decode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        let n = frame.len()
-        if n < 4 {
-            return Err(Reject.TooSmall(Floor { value: n as u64, min: 4 }))
-        }
-        let body_len = n -% 4
-        let raw = frame.as_slice()
-        let got: u32 = ((raw[body_len] as u32) << 24) |
-            ((raw[body_len +% 1] as u32) << 16) |
-            ((raw[body_len +% 2] as u32) << 8) |
-            (raw[body_len +% 3] as u32)
-        let expected = crc32.crc32(raw[0..body_len])
-        if got != expected {
-            return Err(Reject.invalid(got as u64, expected as u64))
-        }
-        frame.truncate(body_len)
-        Ok()
-    }
-
-    /// Appends the 4-byte big-endian CRC-32 trailer.
-    pub fn encode(self: &mut Self, frame: &mut List(u8)) Reject!void {
-        let sum = crc32.crc32(&frame)
-        frame.reserve(4)?
-        frame.push(((sum >> 24) & 0xFF).truncate(u8))?
-        frame.push(((sum >> 16) & 0xFF).truncate(u8))?
-        frame.push(((sum >> 8) & 0xFF).truncate(u8))?
-        frame.push((sum & 0xFF).truncate(u8))?
-        Ok()
-    }
-}
-
 // -- message layers --------------------------------------------------------------
 //
 // A message layer sits above the codec and sees each message the application
@@ -1410,123 +287,9 @@ pub const Crc32 = struct {
 //     pub fn decode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void
 //     pub fn encode(self: &mut Self, comptime M: type, m: &mut M) pipe.Reject!void
 
-/// Shows every message, read and written, to a sink `S`: `S` has
-/// `pub fn line(self: &mut S, dir: []u8, n: u64, text: []u8) void`, called with
-/// `"read"` or `"write"`, the message's number in that direction and its debug text
-/// (`Chat { text: "hi" }`, cut at `TAP_LINE` bytes: a tap never allocates).  The
-/// sink is a plain value (copied per direction): a file descriptor, a counter, a
-/// ring of recent lines.  `Tap(S).init()` uses `S.init()`; `Tap(S).to(sink)`.
-pub fn Tap(comptime S: type) type {
-    struct {
-        pub const LEVEL: Level = Level.Messages
-        pub const NAME: []u8 = "tap"
-        pub sink: S,
-        seen: u64,
-
-        pub fn init() Self { Self { sink: S.init(), seen: 0 } }
-
-        pub fn to(sink: S) Self { Self { sink: sink, seen: 0 } }
-
-        pub fn decode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
-            self.show("read", M, m)
-            Ok()
-        }
-
-        pub fn encode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
-            self.show("write", M, m)
-            Ok()
-        }
-
-        fn show(self: &mut Self, comptime dir: []u8, comptime M: type, m: &M) void {
-            let n = self.seen
-            self.seen = n +% 1
-            var line = TapLine { buf: [0u8] ** TAP_LINE, len: 0 }
-            let _ = line.print("{:?}", *m)
-            self.sink.line(dir, n, line.text())
-        }
-    }
-}
-
-/// The longest message text a `Tap` passes on.
-pub const TAP_LINE: usize = 256
-
-// A writer into a fixed buffer, dropping what does not fit.
-const TapLine = @satisfies(io.Writer) struct {
-    buf: [TAP_LINE]u8,
-    len: usize,
-
-    pub fn write(self: &mut Self, b: []u8) io.IoError!usize {
-        for x in b {
-            if self.len < TAP_LINE {
-                self.buf[self.len] = x
-                self.len += 1
-            }
-        }
-        Ok(b.len)
-    }
-
-    pub fn flush(self: &mut Self) io.IoError!void { Ok() }
-
-    fn text(self: &Self) []u8 { self.buf.slice(0, self.len) ?? "" }
-}
-
-/// A `Tap` sink that prints each message to standard error, one line:
-/// `read 3 Chat { text: "hi" }`.  A failed write to stderr is ignored (a
-/// tap must not fail the stream).
-///
-///     pub tap: pipe.Tap(pipe.TapStderr),
-pub const TapStderr = struct {
-    pub fn init() Self { Self {} }
-
-    pub fn line(self: &mut Self, dir: []u8, n: u64, text: []u8) void {
-        var buf = TapLine { buf: [0u8] ** TAP_LINE, len: 0 }
-        let _ = buf.print("{} {} {}\n", dir, n, text)
-        // A line cut at `TAP_LINE` still ends in a newline.
-        if buf.len == TAP_LINE { buf.buf[TAP_LINE - 1] = 10 }
-        let _ = os.write_fd(2, buf.text())
-    }
-}
-
-/// Rewrites the messages of the type `E` (a dispatch enum or a packet): `on_read`
-/// is called with each `E` read, `on_write` with each `E` written; other message
-/// types pass.  Each takes `&mut E` and returns `Ok()` or a `Reject` (a message
-/// the layer refuses).  Protocol-version translation and packet rewriting:
-///
-///     pipe.Translate(In).new(
-///         fn (m) { if m is In.Chat(c) { c.text = c.text.upper() }; Ok() },
-///         fn (m) { Ok() },
-///     )
-pub fn Translate(comptime E: type) type {
-    struct {
-        pub const LEVEL: Level = Level.Messages
-        pub const NAME: []u8 = "translate"
-        on_read: fn(&mut E) Reject!void,
-        on_write: fn(&mut E) Reject!void,
-
-        /// Rewrites nothing.
-        pub fn init() Self { Self { on_read: keep(E), on_write: keep(E) } }
-
-        pub fn new(on_read: fn(&mut E) Reject!void, on_write: fn(&mut E) Reject!void) Self {
-            Self { on_read: on_read, on_write: on_write }
-        }
-
-        pub fn decode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
-            comptime if M == E { (self.on_read)(m) } else { Ok() }
-        }
-
-        pub fn encode(self: &mut Self, comptime M: type, m: &mut M) Reject!void {
-            comptime if M == E { (self.on_write)(m) } else { Ok() }
-        }
-    }
-}
-
-fn keep(comptime E: type) fn(&mut E) Reject!void {
-    fn (m: &mut E) Reject!void { Ok() }
-}
-
 // -- checking a stack ------------------------------------------------------------
 
-fn check_layer(comptime T: type) void {
+pub(package) fn check_layer(comptime T: type) void {
     comptime if not T.has("LEVEL") or not T.has("NAME") {
         comptime @compile_error_at(
             T,
@@ -2915,7 +1678,7 @@ fn clear_switches(comptime L: type, layers: &mut L, alloc: mem.Allocator) void {
 
 // State a layer keeps in the stack's allocator: a `Switch` slot's layer, or a
 // layer's own (`drop_state`: `Zlib` and `Deflate` keep their decoder).
-fn forget_layer(comptime T: type, l: &mut T) void {
+pub(package) fn forget_layer(comptime T: type, l: &mut T) void {
     comptime if T.has("INNER") {
         l.forget()
     } else if T.has("drop_state") {
@@ -2923,7 +1686,7 @@ fn forget_layer(comptime T: type, l: &mut T) void {
     }
 }
 
-fn drop_layer(comptime T: type, l: &mut T, alloc: mem.Allocator) void {
+pub(package) fn drop_layer(comptime T: type, l: &mut T, alloc: mem.Allocator) void {
     comptime if T.has("INNER") {
         l.clear(alloc)
     } else if T.has("drop_state") {
@@ -2932,7 +1695,7 @@ fn drop_layer(comptime T: type, l: &mut T, alloc: mem.Allocator) void {
 }
 
 // Moves `buf[from..]` to the front.
-fn shift_down(buf: []mut u8, from: usize) void {
+pub(package) fn shift_down(buf: []mut u8, from: usize) void {
     var i: usize = 0
     for k in from..buf.len {
         let b = buf[k]
