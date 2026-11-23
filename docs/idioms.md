@@ -136,7 +136,7 @@ fallback; arena accessors returning `E!&T` that exist only to hold that fallback
 *Write:* mark the error enum's internal-error variant `@from(None)` once, and write `?` on the `?T` lookup (D-1660):
 
 ```charmi
-// before: charmc/src/borrow_fn.charmi:4172
+// before: charmc/src/checkers/borrow_fn.charmi:4172
 let f = *(c.func(fid) ?? return Err(Abort.Internal))
 
 // before: an accessor written only to hold the fallback
@@ -184,7 +184,7 @@ other branch (`else { x.deinit() }`): the checker reports the join (L003), it ad
 for cleanup that must not run on success (a rollback):
 
 ```charmi
-// before: charmc/src/cheaders.charmi:330-346 (`shown` is released on four exits: lines 279, 332, 339, 345)
+// before: charmc/src/build/cheaders.charmi:330-346 (`shown` is released on four exits: lines 279, 332, 339, 345)
         if no_arg_call(text, toks, lo +% 3, hi) {
             name.extend_from_slice(tok(text, toks, lo +% 1))?
             shown.deinit()
@@ -258,7 +258,7 @@ where absence is a bug, never to give `None` a meaning the caller should see (`?
 *Look for:* `Some(v) => v, None => <value>` (209 in charmc).
 
 ```charmi
-// before: charmc/src/astprint.charmi:1071
+// before: charmc/src/frontend/astprint.charmi:1071
 let k = match nkids.last() {
     Some(c) => *c,
     None => 0,
@@ -280,7 +280,7 @@ diverging expression).
 *Look for:* `Some(x) => x, None => return ..` / `break` / `continue` (93 in charmc).
 
 ```charmi
-// before: charmc/src/audit.charmi:762
+// before: charmc/src/tools/audit.charmi:762
 let r = match m {
     Some(x) => x,
     None => return add(out, "null"),
@@ -297,7 +297,7 @@ For any other pattern (a variant, a `Result`, a tuple of options) use `let PAT =
 `?? return` stays the spelling for a plain option, `let .. else` replaces the `match` whose other arm leaves.
 
 ```charmi
-// before: charmc/src/lower.charmi:810
+// before: charmc/src/middle/lower.charmi:810
 let b = match x.kind {
     HExprKind.Binary(b) => b,
     _ => return Ok(None),
@@ -324,13 +324,13 @@ linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.clo
 
 ### O3. Flatten nested matches: patterns nest
 
-*Look for:* a `match` inside a `Some(..)` arm with `None => {}` on both levels (charmc/src/borrow_fn.charmi:2200,
+*Look for:* a `match` inside a `Some(..)` arm with `None => {}` on both levels (charmc/src/checkers/borrow_fn.charmi:2200,
 driver.charmi:235, 755, 779, cli.charmi:1111).
 
 *Write:* one `match` with a nested pattern, or a tuple scrutinee with or-patterns.  Struct patterns may omit fields.
 
 ```charmi
-// before: charmc/src/borrow_fn.charmi:2200
+// before: charmc/src/checkers/borrow_fn.charmi:2200
 match l {
     Some(x) => match x.span {
         Some(s) => oom(secondary.push(Label { span: s, message: loan_label }))?,
@@ -505,7 +505,7 @@ end a borrow of `self`.
 borrows all of it; then find first with a `&self` helper, mutate after.
 
 ```charmi
-// before: charmc/src/ast.charmi:1229
+// before: charmc/src/frontend/ast.charmi:1229
 let m = mark as usize
 var k = m
 while k < self.scratch.len() {
@@ -522,7 +522,7 @@ let tail = self.scratch.as_slice().slice(mark, self.scratch.len()) ?? return Err
 self.ids.extend_from_slice(tail).map_err(oom)?
 self.scratch.truncate(mark)
 
-// before: charmc/src/phases.charmi:146 (a get, then a get_mut of the same index, inside an index loop)
+// before: charmc/src/build/phases.charmi:146 (a get, then a get_mut of the same index, inside an index loop)
 // after: find with &self, then mutate
 fn find_time(self: &Self, name: u32) ?usize {
     for (i, s) in self.times.as_slice().enumerate() {
@@ -624,7 +624,7 @@ chains, comments listing the codes (`// 0 lt, 1 le, 2 eq, 3 ne`, ranges_fn.charm
 1 on, 2 all", sema/run.charmi:694).
 
 ```charmi
-// before: charmc/src/cabi.charmi:29-80 (the `// only ..` comments are added here)
+// before: charmc/src/backend/cabi.charmi:29-80 (the `// only ..` comments are added here)
 pub const C_INT: u8 = 0
 pub const C_PTR: u8 = 1
 ...
@@ -744,7 +744,7 @@ fallback); a forgotten `None` arm is a compile error.
 mints the id, `get(id)` needs no `as usize`, and passing a `TypeId` where a `FnId` is expected is a type error.
 
 ```charmi
-// before (charmc/src/cir.charmi:851, ast.charmi:1266)
+// before (charmc/src/middle/cir.charmi:851, ast.charmi:1266)
 pub const FnId = u32
 pub fn func(self: &Self, f: FnId) ?&Function { self.functions.get(f as usize) }
 let id = u32.try_from(self.functions.len()) ?? return Err(Abort.Internal)
@@ -758,7 +758,7 @@ let id = self.functions.push(f)?          // the accessor is gone: `c.functions.
 
 Keep ids comparison-only (a niche type has no arithmetic, T059); when an id must be computed, compute on
 `id.raw()` and come back with `FnId.try_from(x)`.  charmc migrated its compiler ids to
-`distinct(.niche = u32.MAX) u32` in `charmc/src/ids.charmi` (11l, D-1714).
+`distinct(.niche = u32.MAX) u32` in `charmc/src/support/ids.charmi` (11l, D-1714).
 
 ### D6. Carry bounds in `Range` types instead of re-checking
 
@@ -962,7 +962,7 @@ codes ("kind 40, 91 or 123", lexer.charmi:443): 318 `.push(<number>)` and about 
 ASCII code in charmc; `split(44)` in std/str.charmi:703.
 
 ```charmi
-// before: charmc/src/csyms.charmi:109-111
+// before: charmc/src/checkers/csyms.charmi:109-111
 if name.len >= 2 and *(name.get(0) ?? return false) == 95 {
     let c = *(name.get(1) ?? return false)
     return c == 95 or (c >= 65 and c <= 90)
@@ -980,7 +980,7 @@ early proves `name[0]` and `name[1]`: no `get(..) ?? return false` is needed.
 ### S3. Use std's text functions
 
 *Look for:* hand-written trims, prefix tests, splits, searches and character classes.
-charmc/src/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
+charmc/src/checkers/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
 
 *Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of` on slices, and `==` for equality
 (`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on

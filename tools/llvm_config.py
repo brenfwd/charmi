@@ -58,13 +58,13 @@ COMPONENTS = [
     "webassemblycodegen", "webassemblydesc", "webassemblyinfo",
 ]
 
-# libclang (`charmc bindgen`, charmc/src/bindgen/clang.charmi) is linked statically: a static executable has no
+# libclang (`charmc bindgen`, charmc/src/tools/bindgen/clang.charmi) is linked statically: a static executable has no
 # `dlopen` (D-3396).  Its archives are the entry's `libclang*.a`, grouped (they reference each other), over every
 # LLVM component (clang's front end reaches far beyond std.llvm's).  The linker takes only the members referenced.
 CLANG_ARCHIVES = "libclang*.a"
 CLANG_COMPONENTS = ["all"]
 
-# lld in process (charmc/src/lld.charmi): the entry's lld archives behind a C shim (charmc/native/lld_shim.cpp),
+# lld in process (charmc/src/backend/lld.charmi): the entry's lld archives behind a C shim (charmc/native/lld_shim.cpp),
 # compiled here against the entry's headers and libc++ over LLVM-libc, as the entry's own C++ is.
 LLD_ARCHIVES = ("liblldELF.a", "liblldMachO.a", "liblldWasm.a", "liblldCommon.a")
 LLD_SHIM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "charmc", "native",

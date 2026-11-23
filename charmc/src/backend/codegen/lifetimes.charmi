@@ -1,0 +1,408 @@
+// codegen.lifetimes: `llvm.lifetime.start` / `llvm.lifetime.end` for block-scoped locals
+// (docs/decisions/unassigned/lifetime-markers.md).  Lowering brackets every scoped local with `storage_live` and
+// `storage_dead` on each exit path (`lower.exit_scopes`: fallthrough, break, continue, return, `?`, after the scope's
+// defers).  At -O2 codegen turns those into lifetime markers, so LLVM's stack colouring can give locals of disjoint
+// scopes one slot.  A marker is a promise LLVM acts on, so a local is marked only when the CIR shows it is safe:
+// - it is not a parameter, has a slot and a `storage_live`;
+// - every instruction that names it runs where it is live on every path (after a `storage_live`, before a
+//   `storage_dead`), and no `storage_live` of it runs where it may still be live;
+// - its address does not leave the borrow checker's sight: no raw address of it, and it is not borrowed in a function
+//   that casts to a raw pointer.  A reference that outlives the scope is a borrow error, so the other references end inside it.
+// When unsure the local keeps its slot for the whole function, as before.
+
+import backend.codegen.is_novalue
+import checkers.ranges.inst_uses_defs
+import checkers.ranges.operand_local
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Inst
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import support.ids.TypeId
+
+const NONE: u32 = 0xFFFF_FFFF
+const WORD_BITS: u32 = 64
+
+fn word_of(i: u32) usize { (i / WORD_BITS) as usize }
+
+fn bit_of(i: u32) u64 { 1u64 << ((i % WORD_BITS) as u64) }
+
+fn has(set: []u64, i: u32) bool { (*(set.get(word_of(i)) ?? return false) & bit_of(i)) != 0 }
+
+fn put(set: &mut List(u64), i: u32, on: bool) Abort!void {
+    let w = set.get_mut(word_of(i))?
+    *w = if on { *w | bit_of(i) } else { *w & ~bit_of(i) }
+    Ok()
+}
+
+/// `marked[l]`: local `l` of `f` gets lifetime markers at its `storage_live` / `storage_dead` (over blocks `reach`).
+pub fn marked_locals(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    reach: []cir.BlockId,
+    marked: &mut List(bool),
+) Abort!void {
+    marked.clear()
+    for _ in 0u32..f.locals.len { marked.push(false)? }
+    defer var escaped = List(bool).init(marked.alloc)
+    escaping_locals(c, ts, f, reach, &mut escaped)?
+    // `slot[l]`: the bit of a candidate local, NONE for the others.
+    defer var slot = List(u32).init(marked.alloc)
+    for _ in 0u32..f.locals.len { slot.push(NONE)? }
+    defer var tracked = List(u32).init(marked.alloc)
+    for bid in reach {
+        let bb = *c.block(f, bid)?
+        for ins in c.inst_list(&bb) {
+            let Inst.StorageLive(s) = ins else { continue }
+            let l = s.local as u32
+            if *slot.get(l as usize)? != NONE or *escaped.get(l as usize)? { continue }
+            let loc = c.local(f, s.local) ?? return Err(Abort.Internal)
+            if loc.kind is cir.LocalKind.Param or is_novalue(loc.ty) { continue }
+            *slot.get_mut(l as usize)? = u32.try_from(tracked.len())?
+            tracked.push(l)?
+        }
+    }
+    let n = u32.try_from(tracked.len())?
+    if n == 0 { return Ok() }
+    defer var bad = List(bool).init(marked.alloc)
+    for _ in 0u32..n { bad.push(false)? }
+    check_lives(c, f, reach, &slot, n, &mut bad)?
+    for k in 0u32..n {
+        if not *bad.get(k as usize)? { *marked.get_mut(*tracked.get(k as usize)? as usize)? = true }
+    }
+    Ok()
+}
+
+/// `escaped[l]`: a raw address of local `l` is taken, or `l` is borrowed in a function that casts anything to a raw
+/// pointer (a reference can reach that cast through copies, fields or `IndexRef`, so every borrowed local counts).
+fn escaping_locals(
+    c: &Cir,
+    ts: &mut Types,
+    f: &cir.Function,
+    reach: []cir.BlockId,
+    escaped: &mut List(bool),
+) Abort!void {
+    escaped.clear()
+    defer var borrowed = List(bool).init(escaped.alloc)
+    for _ in 0u32..f.locals.len {
+        escaped.push(false)?
+        borrowed.push(false)?
+    }
+    var casts_to_pointer = false
+    for bid in reach {
+        let bb = *c.block(f, bid)?
+        for ins in c.inst_list(&bb) {
+            let Inst.Assign(a) = ins else { continue }
+            match a.value {
+                Rvalue.RawAddr(r) => { *escaped.get_mut(r.place.local as usize)? = true },
+                Rvalue.Ref(r) => { *borrowed.get_mut(r.place.local as usize)? = true },
+                Rvalue.Cast(x) => if is_raw_pointer(ts, x.to_ty) { casts_to_pointer = true },
+                Rvalue.BitCast(x) => if is_raw_pointer(ts, x.to_ty) { casts_to_pointer = true },
+                _ => {},
+            }
+        }
+    }
+    if not casts_to_pointer { return Ok() }
+    for l in 0usize..borrowed.len() {
+        if *borrowed.get(l)? { *escaped.get_mut(l)? = true }
+    }
+    Ok()
+}
+
+fn is_raw_pointer(ts: &Types, t: TypeId) bool { ts.kind(t) is Ty.RawPtr(_) }
+
+/// `bad[k]`: tracked local `k` (`slot[l] == k`) is named where it may be dead, or started where it may be live.
+/// Two forward analyses over the blocks: `must` (live on every path; meet: intersection) and `may` (live on some
+/// path; meet: union).  The entry block starts with nothing live.
+fn check_lives(
+    c: &Cir,
+    f: &cir.Function,
+    reach: []cir.BlockId,
+    slot: []u32,
+    n: u32,
+    bad: &mut List(bool),
+) Abort!void {
+    let words = (n / WORD_BITS +% 1) as usize
+    let blocks = f.blocks.len as usize
+    defer var must_in = List(u64).init(bad.alloc)
+    defer var may_in = List(u64).init(bad.alloc)
+    defer var seen = List(bool).init(bad.alloc)
+    for _ in 0usize..(blocks *% words) {
+        must_in.push(0)?
+        may_in.push(0)?
+    }
+    for _ in 0usize..blocks { seen.push(false)? }
+    if blocks == 0 { return Ok() }
+    *seen.get_mut(0)? = true
+    defer var must = List(u64).init(bad.alloc)
+    defer var may = List(u64).init(bad.alloc)
+    for _ in 0usize..words {
+        must.push(0)?
+        may.push(0)?
+    }
+    defer var uses = List(i64).init(bad.alloc)
+    var changed = true
+    while changed {
+        changed = false
+        for bid in reach {
+            let b = bid as u32
+            if not *seen.get(b as usize)? { continue }
+            load_in(&must_in, &may_in, b, words, &mut must, &mut may)?
+            let bb = *c.block(f, bid)?
+            for ins in c.inst_list(&bb) { step(&ins, slot, &mut must, &mut may)? }
+            let (cnt, x, y) = cir.successors(&bb.term)
+            if cnt >= 1 {
+                if merge_into(&mut must_in, &mut may_in, &mut seen, x as u32, words, &must, &may)? {
+                    changed = true
+                }
+            }
+            if cnt == 2 {
+                if merge_into(&mut must_in, &mut may_in, &mut seen, y as u32, words, &must, &may)? {
+                    changed = true
+                }
+            }
+        }
+    }
+    // The fixed point reached, one more pass names the violations.
+    for bid in reach {
+        let b = bid as u32
+        if not *seen.get(b as usize)? { continue }
+        load_in(&must_in, &may_in, b, words, &mut must, &mut may)?
+        let bb = *c.block(f, bid)?
+        for ins in c.inst_list(&bb) {
+            flag_inst(c, &ins, slot, &must, &may, &mut uses, bad)?
+            step(&ins, slot, &mut must, &mut may)?
+        }
+        uses.clear()
+        term_uses(&bb.term, &mut uses)?
+        flag_uses(&uses, slot, &must, bad)?
+    }
+    Ok()
+}
+
+fn load_in(
+    must_in: &List(u64),
+    may_in: &List(u64),
+    b: u32,
+    words: usize,
+    must: &mut List(u64),
+    may: &mut List(u64),
+) Abort!void {
+    for w in 0usize..words {
+        let at = (b as usize) *% words +% w
+        *must.get_mut(w)? = *must_in.get(at)?
+        *may.get_mut(w)? = *may_in.get(at)?
+    }
+    Ok()
+}
+
+/// Meets a block's out sets into successor `b`'s in sets (the first edge copies them): whether they changed.
+fn merge_into(
+    must_in: &mut List(u64),
+    may_in: &mut List(u64),
+    seen: &mut List(bool),
+    b: u32,
+    words: usize,
+    must: &List(u64),
+    may: &List(u64),
+) Abort!bool {
+    let first = not *seen.get(b as usize)?
+    *seen.get_mut(b as usize)? = true
+    var changed = first
+    for w in 0usize..words {
+        let at = (b as usize) *% words +% w
+        let mi = must_in.get_mut(at)?
+        let new_must = if first { *must.get(w)? } else { *mi & *must.get(w)? }
+        if new_must != *mi { changed = true }
+        *mi = new_must
+        let ai = may_in.get_mut(at)?
+        let new_may = if first { *may.get(w)? } else { *ai | *may.get(w)? }
+        if new_may != *ai { changed = true }
+        *ai = new_may
+    }
+    Ok(changed)
+}
+
+/// One instruction's effect on the live sets.
+fn step(ins: &Inst, slot: []u32, must: &mut List(u64), may: &mut List(u64)) Abort!void {
+    let (l, live) = match *ins {
+        Inst.StorageLive(s) => (s.local, true),
+        Inst.StorageDead(s) => (s.local, false),
+        _ => return Ok(),
+    }
+    let k = *slot.get(l as usize)?
+    if k == NONE { return Ok() }
+    put(must, k, live)?
+    put(may, k, live)
+}
+
+/// Flags the tracked locals `ins` names where they may be dead, or starts where they may be live.
+fn flag_inst(
+    c: &Cir,
+    ins: &Inst,
+    slot: []u32,
+    must: []u64,
+    may: []u64,
+    uses: &mut List(i64),
+    bad: &mut List(bool),
+) Abort!void {
+    match *ins {
+        Inst.StorageLive(s) => {
+            let k = *slot.get(s.local as usize)?
+            if k != NONE and has(may, k) { *bad.get_mut(k as usize)? = true }
+            Ok()
+        },
+        Inst.StorageDead(_) => Ok(),
+        _ => {
+            uses.clear()
+            let def = inst_uses_defs(c, ins, uses)?
+            if def >= 0 { uses.push(def)? }
+            flag_uses(&uses, slot, must, bad)
+        },
+    }
+}
+
+fn flag_uses(uses: []i64, slot: []u32, must: []u64, bad: &mut List(bool)) Abort!void {
+    for u in uses {
+        if u < 0 { continue }
+        let k = *slot.get(u as usize)?
+        if k != NONE and not has(must, k) { *bad.get_mut(k as usize)? = true }
+    }
+    Ok()
+}
+
+fn term_uses(t: &?Terminator, uses: &mut List(i64)) Abort!void {
+    match *t {
+        Some(Terminator.Branch(b)) => uses.push(operand_local(b.cond))?,
+        Some(Terminator.Return(r)) => if r.value is Some(v) { uses.push(operand_local(v))? },
+        _ => {},
+    }
+    Ok()
+}
+
+// Lowering temps have no `storage_live` / `storage_dead`.  A temp that one block defines and uses, and that nothing
+// borrows, lives from the instruction that defines it to its last use there: it is bracketed with markers around
+// those instructions (`temp_spans`).
+
+/// `ok[l]`: local `l` is a lowering temp named in exactly one block, by its instructions only (not the terminator),
+/// never borrowed, its address never taken, and without storage markers.
+pub fn block_temps(
+    c: &Cir,
+    f: &cir.Function,
+    reach: []cir.BlockId,
+    ok: &mut List(bool),
+) Abort!void {
+    ok.clear()
+    // `home[l]`: the one block that names temp `l`, NONE before any, MANY once a second one does.
+    defer var home = List(u32).init(ok.alloc)
+    for k in 0u32..f.locals.len {
+        let loc = c.local(f, cir.LocalId.try_from(k)?) ?? return Err(Abort.Internal)
+        ok.push(loc.kind is cir.LocalKind.Temp and not is_novalue(loc.ty))?
+        home.push(NONE)?
+    }
+    defer var uses = List(i64).init(ok.alloc)
+    for bid in reach {
+        let b = bid as u32
+        let bb = *c.block(f, bid)?
+        for ins in c.inst_list(&bb) {
+            uses.clear()
+            match ins {
+                Inst.StorageLive(s) => uses.push(s.local as i64)?,
+                Inst.StorageDead(s) => uses.push(s.local as i64)?,
+                Inst.Assign(a) => match a.value {
+                    Rvalue.Ref(r) => uses.push(r.place.local as i64)?,
+                    Rvalue.RawAddr(r) => uses.push(r.place.local as i64)?,
+                    _ => {},
+                },
+                _ => {},
+            }
+            for u in uses.as_slice() { *ok.get_mut(usize.try_from(u)?)? = false }
+            uses.clear()
+            let def = inst_uses_defs(c, &ins, &mut uses)?
+            if def >= 0 { uses.push(def)? }
+            for u in uses.as_slice() {
+                if u < 0 { continue }
+                let h = home.get_mut(u as usize)?
+                if *h == NONE {
+                    *h = b
+                } else if *h != b {
+                    *ok.get_mut(u as usize)? = false
+                }
+            }
+        }
+        uses.clear()
+        term_uses(&bb.term, &mut uses)?
+        for u in uses.as_slice() {
+            if u >= 0 { *ok.get_mut(u as usize)? = false }
+        }
+    }
+    Ok()
+}
+
+/// A temp's span in one block: markers before instruction `first` and after instruction `last`.
+pub const TempSpan = struct {
+    pub local: u32,
+    pub first: usize,
+    pub mut last: usize,
+}
+
+/// The spans of the `block_temps` that block `insts` names, each opened by an instruction that defines the temp
+/// whole without reading it (a temp read before that has no value to keep).
+pub fn temp_spans(c: &Cir, insts: []Inst, ok: []bool, spans: &mut List(TempSpan)) Abort!void {
+    spans.clear()
+    defer var uses = List(i64).init(spans.alloc)
+    // Indices into `spans` of temps whose first mention was not a definition: never marked.
+    defer var dropped = List(u32).init(spans.alloc)
+    var i: usize = 0
+    for ins in insts {
+        uses.clear()
+        let def = inst_uses_defs(c, &ins, &mut uses)?
+        if def >= 0 and *(ok.get(def as usize) ?? return Err(Abort.Internal)) {
+            mention(spans, u32.try_from(def)?, i, not reads(&uses, def), &mut dropped)?
+        }
+        for u in uses.as_slice() {
+            if u >= 0 and *(ok.get(u as usize) ?? return Err(Abort.Internal)) {
+                mention(spans, u32.try_from(u)?, i, false, &mut dropped)?
+            }
+        }
+        i +%= 1
+    }
+    var k = spans.len()
+    while k > 0 {
+        k -= 1
+        let s = *spans.get(k)?
+        if dropped.contains(&s.local) { let _ = spans.remove(k) }
+    }
+    Ok()
+}
+
+fn reads(uses: []i64, l: i64) bool {
+    for u in uses {
+        if u == l { return true }
+    }
+    false
+}
+
+fn mention(
+    spans: &mut List(TempSpan),
+    l: u32,
+    i: usize,
+    defines: bool,
+    dropped: &mut List(u32),
+) Abort!void {
+    for k in 0usize..spans.len() {
+        let s = spans.get_mut(k)?
+        if s.local == l {
+            s.last = i
+            return Ok()
+        }
+    }
+    if not defines and not dropped.contains(&l) { dropped.push(l)? }
+    spans.push(TempSpan { local: l, first: i, last: i })?
+    Ok()
+}

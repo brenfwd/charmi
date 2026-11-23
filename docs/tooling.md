@@ -235,7 +235,7 @@ named and the run stops.  A rewrite that would drop a comment inside its match i
 Files named on the command line without any of the rules' required words are neither analyzed nor parsed (the
 prefilter).  Decision `fx-typed`.
 
-The engine is `charmc/src/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
+The engine is `charmc/src/tools/fix/typed.charmi`; the driver is `charmc/src/lsp/fixcmd.charmi`:
 
 | API | What it does |
 |---|---|

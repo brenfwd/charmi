@@ -1,0 +1,3967 @@
+// hir: the typed, desugared HIR (charmi0/hir.py; spec 8.1 step 4) -- the
+// output of sema, the input of lowering -- and its dump (`check
+// --dump-hir`, hir.format_program).
+//
+// Data model (decisions D-681; charmc/CONVENTIONS.md): every node lives in
+// one arena (`Hir`) addressed by u32 ids.  An expression is a header (`ty`,
+// `span`) plus `HExprKind`, one variant per hir.py class with the same field
+// names (a keyword gets a trailing `_`: `struct_`, `mut_`, `ref_`,
+// `comptime_`); statements, patterns, match arms, quote parts, locals,
+// functions, externs, tables and macro origins likewise.  A list field is
+// an `IdRun` (a run of `Hir.ids`) or a `TextRun` (of `Hir.texts`).  The
+// subclasses `HMakeLinearDyn` / `HLinearDynView` of `HMakeView` are its
+// `view_kind`.  What later slices own -- comptime objects, AST nodes,
+// scopes, symbols, macro tokens -- is an `Opaque` id of their arena.
+// `HProgram` keeps every field but the language server's tool lists
+// (D-681 lists them).
+
+import std.collections.Arena
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.str.num
+import std.str.utf8
+import std.testing
+
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import sema.types
+import support.ids.TypeId
+
+// TEMP(8c): the HIR's integer values are 8c's big integers.
+/// An integer value (`HIntLit`, `HPatLit`): sign and magnitude.
+/// An integer literal too big for `IntVal` (`Hir.big_lits`).
+pub const BigLit = struct {
+    pub e: ExprId,
+    pub digits: Text,
+}
+
+pub const IntVal = struct {
+    pub neg: bool,
+    pub mag: u128,
+}
+
+/// An expression of the `Hir` arena.
+pub const ExprId = distinct(.niche) u32
+
+/// A statement of the `Hir` arena.
+pub const StmtId = distinct(.niche) u32
+
+/// A pattern of the `Hir` arena.
+pub const PatId = distinct(.niche) u32
+
+/// A local (`HLocal`) of the `Hir` arena; `HLocal.id` stays sema's
+/// per-function number.
+pub const LocalId = distinct(.niche) u32
+
+/// A function instance (`HFunction`) of the `Hir` arena.
+pub const FnId = distinct(.niche) u32
+
+/// An extern (`HExtern`) of the `Hir` arena.
+pub const ExternId = distinct(.niche) u32
+
+/// A function table (`HVTable`) of the `Hir` arena.
+pub const VTableId = distinct(.niche) u32
+
+/// A macro origin (`MacroOrigin`) of the `Hir` arena.
+pub const OriginId = distinct(.niche) u32
+
+/// An object of a later slice's arena the HIR only refers to: a comptime
+/// `MemObject` / value, an AST node, a scope, a symbol, a macro token, an
+/// interface type.  `kind` says which (`OPAQUE_*`), `i` is its id there.
+pub const Opaque = struct {
+    pub kind: u8,
+    pub i: u32,
+}
+
+/// No object (hir.py's None of an `object` field).
+pub const NO_OPAQUE: Opaque = Opaque { kind: 0, i: 0 }
+
+/// A run of `len` ids from `Hir.ids[start]` (a list field of ids).
+pub const IdRun = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// A run of `len` expressions from `Hir.eids[start]` (a list field of expressions): the expressions
+/// are kept apart from the other ids so that a run reads as a `[]ExprId`.
+pub const ExprRun = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// A run of `len` texts from `Hir.texts[start]` (a list field of strings).
+pub const TextRun = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+const NO_U32: [0]u32 = [0u32] ** 0
+const NO_EXPR_IDS: [0]ExprId = []
+
+const NO_TEXT: [0]Text = [EMPTY] ** 0
+
+/// The empty run.
+pub const NO_IDS: IdRun = IdRun { start: 0, len: 0 }
+
+pub const NO_EXPRS: ExprRun = ExprRun { start: 0, len: 0 }
+
+/// The empty text run.
+pub const NO_TEXTS: TextRun = TextRun { start: 0, len: 0 }
+
+/// `HCall.func`: an `HFunction` or an `HExtern`.
+pub const Callee = enum { Fn(FnId), Extern(ExternId) }
+
+/// Which class of hir.py an `HMakeView` is (D-681): `HMakeView` itself,
+/// `HMakeLinearDyn` or `HLinearDynView`.
+pub const ViewKind = enum { View, LinearDyn, LinearDynView }
+
+/// An element of `HUnrolled.bindings` (in `Hir.span_types`).
+pub const SpanType = struct {
+    pub span: Span,
+    pub ty: TypeId,
+}
+
+/// An element of `HFunction.thread_entries` (in `Hir.thread_entries`):
+/// the stack size, the spawn call and the spawn's kind.
+pub const ThreadEntry = struct {
+    pub stack: u64,
+    pub call: Span,
+    pub kind: Text,
+    /// The function it starts (a closure's call function).
+    pub func: FnId,
+}
+
+/// `HVectorOp.extra`: nothing, the lane indices of "shuffle" / "swizzle"
+/// (a run of `Hir.ids`), the lane literals of "const" (a run of `Hir.ids` holding `ExprId`s, `typed_ids`), or the
+/// frozen `comptime.VVector` of "const".
+pub const VectorExtra = enum { None, Lanes(IdRun), Const(Opaque) }
+
+/// An element of `HProgram.embedded_files` (in `Hir.embedded`): printed
+/// path, real path, size.
+pub const EmbeddedFile = struct {
+    pub path: Text,
+    pub real: Text,
+    pub size: u64,
+}
+
+/// An element of `HProgram.link_uses` / `exports` (a span and a text) and
+/// of `send_overrides` (with `extra`), in `Hir.span_texts`.
+pub const SpanText = struct {
+    pub span: Span,
+    pub text: Text,
+    pub extra: Text,
+}
+
+pub const HIntLit = struct {
+    pub value: IntVal,
+    pub is_char: bool,
+}
+
+pub const HFloatLit = struct {
+    pub value: f64,
+}
+
+pub const HBoolLit = struct {
+    pub value: bool,
+}
+
+pub const HStrLit = struct {
+    pub value: Text,
+    pub origin: Text,
+    pub shared: TextRun,
+}
+
+pub const HLocalRef = struct {
+    pub local: LocalId,
+}
+
+pub const HFnRef = struct {
+    pub func: FnId,
+}
+
+pub const HExternRef = struct {
+    pub ext: ExternId,
+}
+
+pub const HField = struct {
+    pub base: ExprId,
+    pub index: i64,
+    pub name: Text,
+}
+
+pub const HIndex = struct {
+    pub base: ExprId,
+    pub index: ExprId,
+    pub reported: bool,
+    /// `base` is a `List`'s `as_slice()` / `as_mut_slice()` call (D-1731):
+    /// a written element's index with an effect is evaluated before the
+    /// list is borrowed (D-2631).
+    pub list: bool,
+}
+
+pub const HDeref = struct {
+    pub base: ExprId,
+    pub raw_owned: bool,
+}
+
+pub const HAddrOf = struct {
+    pub place: ExprId,
+    pub mut_: bool,
+}
+
+pub const HRawAddr = struct {
+    pub place: ExprId,
+}
+
+pub const HMakeSlice = struct {
+    pub ptr: ExprId,
+    pub start: i64,
+    pub length: i64,
+}
+
+pub const HSubslice = struct {
+    pub base: ExprId,
+    pub lo: ?ExprId,
+    pub hi: ?ExprId,
+}
+
+pub const HTupleLit = struct {
+    pub elems: ExprRun,
+}
+
+pub const HArrayLit = struct {
+    pub elems: ExprRun,
+}
+
+pub const HArrayRepeat = struct {
+    pub base: ExprId,
+    pub count: i64,
+}
+
+pub const HBitCast = struct {
+    pub expr: ExprId,
+}
+
+pub const HStatic = struct {
+    pub obj: Opaque,
+}
+
+/// The name of `@in_comptime()`'s builtin node (decision in-comptime): the
+/// interpreter answers `true`, lowering for the program `false`.
+pub const IN_COMPTIME: []u8 = "in_comptime"
+
+pub const HComptimeBuiltin = struct {
+    pub name: Text,
+    pub args: ExprRun,
+    pub type_arg: ?TypeId,
+    pub at: ?Span,
+}
+
+pub const HTypeValue = struct {
+    pub value: TypeId,
+}
+
+pub const HTypeExpr = struct {
+    pub node: Opaque,
+    pub scope: Opaque,
+    pub module: Opaque,
+    pub owner: ?TypeId,
+    pub locals: IdRun,
+    pub exported: bool,
+    pub package_exported: bool,
+    pub result: bool,
+}
+
+pub const HTypeOp = struct {
+    pub op: Text,
+    pub operands: ExprRun,
+    pub length: ?ExprId,
+    pub mut_: bool,
+}
+
+/// A call in comptime code whose instance is chosen when the code runs (D-153, D-3015; decision comptime-lazy-instances): `args` are
+/// the comptime arguments (types `param_types`), `runtime` the run-time ones, each in parameter order.
+pub const HDynCall = struct {
+    pub template: Opaque,
+    pub args: ExprRun,
+    pub param_types: IdRun,
+    pub runtime: ExprRun,
+}
+
+pub const HReflect = struct {
+    pub member: Text,
+    pub operand: ExprId,
+    pub arg: ?ExprId,
+    pub module: Opaque,
+}
+
+pub const HQuote = struct {
+    pub parts: IdRun,
+}
+
+pub const HMeta = struct {
+    pub op: Text,
+    pub args: ExprRun,
+    pub kind: Text,
+    pub ctx: Text,
+}
+
+pub const HIntrinsicCall = struct {
+    pub name: Text,
+    pub args: ExprRun,
+    pub type_arg: ?TypeId,
+}
+
+pub const HVectorOp = struct {
+    pub op: Text,
+    pub args: ExprRun,
+    pub extra: VectorExtra,
+    pub site: ?Span,
+}
+
+pub const HMetaValue = struct {
+    pub value: Opaque,
+}
+
+pub const HOpaque = struct {
+    pub reads: ExprRun,
+    pub moves: ExprRun,
+    pub forget: ?ExprId,
+}
+
+pub const HMakeEnum = struct {
+    pub variant: i64,
+    pub payload: ?ExprId,
+}
+
+pub const HErrWiden = struct {
+    pub expr: ExprId,
+}
+
+pub const HErrorName = struct {
+    pub name: Text,
+}
+
+pub const HMatch = struct {
+    pub scrutinee: ExprId,
+    pub arms: IdRun,
+    pub match_span: Span,
+    pub ref_mode: Text,
+}
+
+pub const HIndexGet = struct {
+    pub base: ExprId,
+    pub index: ExprId,
+}
+
+pub const HSliceGet = struct {
+    pub base: ExprId,
+    pub lo: ExprId,
+    pub hi: ExprId,
+}
+
+pub const HIntConvert = struct {
+    pub kind: Text,
+    pub expr: ExprId,
+}
+
+pub const HNumConvert = struct {
+    pub kind: Text,
+    pub expr: ExprId,
+}
+
+pub const HCheckedArith = struct {
+    pub op: Text,
+    pub lhs: ExprId,
+    pub rhs: ExprId,
+}
+
+pub const HIntOp = struct {
+    pub op: Text,
+    pub args: ExprRun,
+}
+
+pub const HCall = struct {
+    pub func: Callee,
+    pub args: ExprRun,
+}
+
+pub const HCallIndirect = struct {
+    pub callee: ExprId,
+    pub args: ExprRun,
+}
+
+pub const HBinary = struct {
+    pub op: Text,
+    pub lhs: ExprId,
+    pub rhs: ExprId,
+    pub op_span: ?Span,
+    pub compound: Text,
+    pub help: Text,
+}
+
+pub const HUnary = struct {
+    pub op: Text,
+    pub operand: ExprId,
+}
+
+pub const HCast = struct {
+    pub expr: ExprId,
+}
+
+pub const HCoerce = struct {
+    pub expr: ExprId,
+    pub kind: Text,
+    pub checked: bool,
+}
+
+pub const HMakeView = struct {
+    pub ref_: ExprId,
+    pub table: ?VTableId,
+    pub view_kind: ViewKind,
+}
+
+pub const HCallView = struct {
+    pub view: ExprId,
+    pub slot: i64,
+    pub args: ExprRun,
+    pub iface: TypeId,
+    pub name: Text,
+    pub mut_: bool,
+    pub params: IdRun,
+    pub is_unsafe: bool,
+    pub consumes: bool,
+}
+
+pub const HViewConst = struct {
+    pub view: ExprId,
+    pub index: i64,
+    pub name: Text,
+}
+
+pub const HUpcast = struct {
+    pub view: ExprId,
+    pub path: IdRun,
+}
+
+pub const HStructLit = struct {
+    pub struct_: TypeId,
+    pub fields: ExprRun,
+    pub union_member: i64,
+}
+
+pub const HBlock = struct {
+    pub stmts: IdRun,
+    pub tail: ?ExprId,
+    pub end_span: Span,
+    pub is_unsafe: bool,
+    pub macro_origin: ?OriginId,
+}
+
+pub const HIf = struct {
+    pub cond: ExprId,
+    pub then: ExprId,
+    pub else_: ?ExprId,
+    pub if_span: Span,
+    pub dead_then: bool,
+}
+
+pub const HLoop = struct {
+    pub body: ExprId,
+    pub kw_span: Span,
+}
+
+pub const HWhile = struct {
+    pub cond: ExprId,
+    pub body: ExprId,
+    pub kw_span: Span,
+}
+
+pub const HFor = struct {
+    pub kind: Text,
+    pub iterable: ?ExprId,
+    pub lo: ?ExprId,
+    pub hi: ?ExprId,
+    pub elem: TypeId,
+    pub pattern: PatId,
+    pub index_pat: ?PatId,
+    pub mode: Text,
+    pub body: ExprId,
+    pub kw_span: Span,
+    pub var_ty: ?TypeId,
+    pub hidden: ?LocalId,
+    pub step: ?ExprId,
+    /// A linear iterator iterated by value (`for v in rx`): the `defer` of
+    /// `hidden.close()` / `hidden.deinit()` that every exit of the loop runs
+    /// (decisions for-linear-consume).
+    pub close: ?StmtId,
+    /// The method the loop calls on its operand, for the language server:
+    /// `iter` / `iter_mut` (`for x in v` / `&mut v`, decisions for-into-iter),
+    /// `as_slice` (a `List`), `next` (an iterator or a drain); empty otherwise.
+    pub via: Text,
+}
+
+pub const HUnrolled = struct {
+    pub blocks: ExprRun,
+    pub kw_span: Span,
+    pub labels: TextRun,
+    pub bindings: IdRun,
+}
+
+pub const HBreak = struct {
+    pub value: ?ExprId,
+    pub target: ExprId,
+}
+
+pub const HContinue = struct {
+    pub target: ExprId,
+}
+
+pub const HReturn = struct {
+    pub value: ?ExprId,
+    pub error_exit: bool,
+}
+
+/// The kind of an expression: one variant per hir.py `HExpr` class.
+pub const HExprKind = enum {
+    IntLit(HIntLit),
+    FloatLit(HFloatLit),
+    NullLit,
+    BoolLit(HBoolLit),
+    StrLit(HStrLit),
+    VoidLit,
+    LocalRef(HLocalRef),
+    FnRef(HFnRef),
+    ExternRef(HExternRef),
+    Field(HField),
+    Index(HIndex),
+    Deref(HDeref),
+    AddrOf(HAddrOf),
+    RawAddr(HRawAddr),
+    MakeSlice(HMakeSlice),
+    Subslice(HSubslice),
+    TupleLit(HTupleLit),
+    ArrayLit(HArrayLit),
+    ArrayRepeat(HArrayRepeat),
+    BitCast(HBitCast),
+    Static(HStatic),
+    ComptimeBuiltin(HComptimeBuiltin),
+    TypeValue(HTypeValue),
+    TypeExpr(HTypeExpr),
+    TypeOp(HTypeOp),
+    DynCall(HDynCall),
+    Reflect(HReflect),
+    Quote(HQuote),
+    Meta(HMeta),
+    IntrinsicCall(HIntrinsicCall),
+    VectorOp(HVectorOp),
+    MetaValue(HMetaValue),
+    Opaque(HOpaque),
+    MakeEnum(HMakeEnum),
+    ErrWiden(HErrWiden),
+    ErrorName(HErrorName),
+    Match(HMatch),
+    IndexGet(HIndexGet),
+    SliceGet(HSliceGet),
+    IntConvert(HIntConvert),
+    NumConvert(HNumConvert),
+    CheckedArith(HCheckedArith),
+    IntOp(HIntOp),
+    Call(HCall),
+    CallIndirect(HCallIndirect),
+    Binary(HBinary),
+    Unary(HUnary),
+    Cast(HCast),
+    Coerce(HCoerce),
+    MakeView(HMakeView),
+    CallView(HCallView),
+    ViewConst(HViewConst),
+    Upcast(HUpcast),
+    StructLit(HStructLit),
+    Block(HBlock),
+    If(HIf),
+    Loop(HLoop),
+    While(HWhile),
+    For(HFor),
+    Unrolled(HUnrolled),
+    Break(HBreak),
+    Continue(HContinue),
+    Return(HReturn),
+}
+
+/// An expression: its type, its span and what it is.
+pub const HExpr = struct {
+    pub ty: TypeId,
+    pub span: Span,
+    pub kind: HExprKind,
+}
+
+pub const HLet = struct {
+    pub pattern: PatId,
+    pub init: ExprId,
+}
+
+pub const HAssign = struct {
+    pub place: ExprId,
+    pub value: ExprId,
+    pub compound: bool,
+    pub raw_owned: bool,
+}
+
+pub const HExprStmt = struct {
+    pub expr: ExprId,
+}
+
+pub const HDefer = struct {
+    pub body: ExprId,
+}
+
+/// `errdefer <call>`, or `defer <call>` (`every_exit`: its copies run at
+/// every exit of the scope, not only at error exits; D-1620).
+pub const HErrDefer = struct {
+    pub call: ExprId,
+    pub named: ExprRun,
+    pub kw_span: Span,
+    pub every_exit: bool,
+}
+
+/// The kind of a statement.
+pub const HStmtKind = enum {
+    Let(HLet),
+    Assign(HAssign),
+    ExprStmt(HExprStmt),
+    Defer(HDefer),
+    ErrDefer(HErrDefer),
+}
+
+/// A statement of a block.
+pub const HStmt = struct {
+    pub span: Span,
+    pub kind: HStmtKind,
+}
+
+pub const HPatBind = struct {
+    pub local: LocalId,
+}
+
+pub const HPatLit = struct {
+    pub value: IntVal,
+}
+
+/// A string-literal pattern (D-1680): `value` is the literal (an `HStrLit`
+/// of type `&[N]u8`), `key` the interned bytes (equal strings, equal keys)
+/// that exhaustiveness compares.
+pub const HPatStr = struct {
+    pub value: ExprId,
+    pub key: u32,
+}
+
+pub const HPatVariant = struct {
+    pub variant: i64,
+    pub sub: ?PatId,
+}
+
+pub const HPatTuple = struct {
+    pub elems: IdRun,
+    pub drain_item: bool,
+}
+
+pub const HPatStruct = struct {
+    pub struct_: TypeId,
+    pub fields: IdRun,
+}
+
+/// A view pattern (D-3288): `sub` tests `call`'s result, not the scrutinee.  `local` is a hidden local that
+/// holds a shared reference to the scrutinee while `call` (an expression reading `local`, e.g.
+/// `(*local).as_bytes()`) runs.  The checker builds it for a string literal against a `String`
+/// (`Some("x")` on a `?String`); exhaustiveness sees through it to `sub`.
+pub const HPatView = struct {
+    pub local: LocalId,
+    pub call: ExprId,
+    pub sub: PatId,
+}
+
+/// The kind of a pattern.
+pub const HPatKind = enum {
+    Bind(HPatBind),
+    Lit(HPatLit),
+    Str(HPatStr),
+    Variant(HPatVariant),
+    Wild,
+    Tuple(HPatTuple),
+    Struct(HPatStruct),
+    View(HPatView),
+}
+
+/// A pattern (or-free: sema expands `p | q` into `HMatchArm.pats`).
+pub const HPattern = struct {
+    pub span: Span,
+    pub ty: TypeId,
+    pub kind: HPatKind,
+}
+
+pub const HMatchArm = struct {
+    pub pats: IdRun,
+    pub body: ExprId,
+    pub span: Span,
+}
+
+pub const HQuoteTok = struct {
+    pub tok: Opaque,
+}
+
+pub const HQuoteGroup = struct {
+    pub delim: Text,
+    pub parts: IdRun,
+    pub open_tok: Opaque,
+    pub close_tok: Opaque,
+}
+
+pub const HQuoteSplice = struct {
+    pub expr: ExprId,
+    pub kind: Text,
+    pub span: Span,
+    pub nl_before: bool,
+}
+
+pub const HQuoteRepeat = struct {
+    pub parts: IdRun,
+    pub drivers: ExprRun,
+    pub elems: IdRun,
+    pub open_span: Span,
+    pub close_span: Span,
+}
+
+/// A part of a `quote` template (hir.py's four quote classes).
+pub const HQuotePart = enum {
+    Tok(HQuoteTok),
+    Group(HQuoteGroup),
+    Splice(HQuoteSplice),
+    Repeat(HQuoteRepeat),
+}
+
+pub const HLocal = struct {
+    pub name: Text,
+    pub ty: TypeId,
+    pub mutable: bool,
+    pub span: Span,
+    pub is_param: bool,
+    pub id: i64,
+    pub topic: bool,
+    pub hygiene: i64,
+}
+
+pub const HExtern = struct {
+    pub name: Text,
+    pub params: IdRun,
+    pub ret: TypeId,
+    pub variadic: bool,
+    pub span: Span,
+    pub abi: Text,
+    pub stack_hint: i64,
+    /// Bit `i`: parameter `i` is declared `@noescape`: a trusted promise that
+    /// the C function does not keep the pointer beyond the call (D-1722).
+    pub noescape: u64,
+}
+
+pub const MacroOrigin = struct {
+    pub macro: Text,
+    pub def_span: Span,
+    pub call: Span,
+    pub keyword: ?Span,
+}
+
+pub const HFunction = struct {
+    pub name: Text,
+    pub symbol: Text,
+    pub params: IdRun,
+    pub ret: TypeId,
+    pub body: ?ExprId,
+    pub span: Span,
+    pub is_unsafe: bool,
+    pub is_pub: bool,
+    pub is_export: bool,
+    pub c_abi: bool,
+    pub c_symbol: Text,
+    pub owner: ?TypeId,
+    pub locals: IdRun,
+    pub closure_of: ?TypeId,
+    pub max_depth: i64,
+    pub recursive_span: ?Span,
+    pub name_span: ?Span,
+    pub unsafe_context: bool,
+    pub instance_text: Text,
+    pub instance_short: Text,
+    pub precheck: bool,
+    pub precheck_params: TextRun,
+    pub instance_notes: TextRun,
+    /// An instance of library code: the user's code that made it, where its
+    /// borrow and linearity errors are reported (D-2622).
+    pub user_site: ?Span,
+    pub unavailable_linear: bool,
+    pub defn_partial: bool,
+    pub macro_origin: ?OriginId,
+    pub unsafe_blocks: ExprRun,
+    pub test_name: Text,
+    pub thread_spawn: Text,
+    pub thread_start: bool,
+    /// `@result_below(s)` (D-1734): 1 + the run-time parameter whose length the `Some` payload of the result stays below; 0 without it.
+    pub result_below: u32,
+    pub thread_entries: IdRun,
+    /// Bit `i`: run-time parameter `i` is declared `@noescape` (a checked
+    /// promise, B005) or `@escapes` (kept, whatever the body does) (D-1721).
+    pub noescape: u64,
+    pub escapes: u64,
+    pub target_features: TextRun,
+    pub foreign_target: bool,
+    /// Its body (or a body checked while checking it) reported an error other
+    /// than a no-panic obligation: lowering skips it (FF3).
+    pub body_errors: bool,
+    /// Made inside a body check of its own that reported no error and typed
+    /// every part (an instance and its closures): the errors of the body
+    /// whose check made it first do not keep it from lowering (FF3).  The
+    /// instance is shared, so which body made it first must not matter.
+    pub clean_body: bool,
+}
+
+pub const HTest = struct {
+    pub name: Text,
+    pub module: Text,
+    pub function: FnId,
+    pub span: Span,
+    /// A `bench` block (D-2069).
+    pub is_bench: bool,
+    pub is_fuzz: bool,
+}
+
+/// A `bench` block `charmi test` left out (D-2701): not compiled, only counted, so a run with no
+/// tests can name `charmi bench`.
+pub const HSkippedBench = struct {
+    pub name: Text,
+    pub module: Text,
+}
+
+pub const HVTable = struct {
+    pub concrete: TypeId,
+    pub iface: TypeId,
+    pub name: Text,
+    pub methods: IdRun,
+    pub method_names: TextRun,
+    pub consts: ExprRun,
+    pub const_names: TextRun,
+    pub embeds: IdRun,
+    pub complete: bool,
+    pub consumers: IdRun,
+    pub consumer_names: TextRun,
+    pub has_consumers: bool,
+}
+
+pub const UnsafeSite = struct {
+    pub kind: Text,
+    pub span: Span,
+    pub function: Text,
+    pub origin: ?OriginId,
+    pub instances: i64,
+    pub comptime_: bool,
+    pub copies: i64,
+}
+
+pub const HProgram = struct {
+    pub functions: IdRun,
+    pub externs: IdRun,
+    pub structs: IdRun,
+    pub main: ?FnId,
+    pub link_libs: TextRun,
+    pub enums: IdRun,
+    pub lowerable: bool,
+    pub prechecks: IdRun,
+    pub constructed: IdRun,
+    pub embedded_files: IdRun,
+    pub comptime_fns: IdRun,
+    pub const_unsafe_blocks: ExprRun,
+    pub vtables: IdRun,
+    pub pub_const_fns: IdRun,
+    pub tests: IdRun,
+    pub test_main: ?FnId,
+    pub link_uses: IdRun,
+    pub send_overrides: IdRun,
+    pub exports: IdRun,
+    /// The exports the driver checks against the C symbols (D-339).
+    pub reserved_exports: IdRun,
+    /// The `@audited(reason)` functions (D-2190): (span of the name, name, reason as `extra`).
+    pub audited: IdRun,
+    /// Every error sema reported was inside a function body (`HFunction.body_errors`
+    /// marks those bodies): the other functions can be lowered for the range
+    /// checks (FF3).
+    pub errors_in_bodies_only: bool,
+}
+
+/// The arena of a compile's HIR (D-681): one list per node kind, plus the
+/// runs of ids and texts the list fields are.  Its texts are ids of the
+/// compile's `diag.Pool`.
+pub const Hir = linear struct {
+    pub alloc: Allocator,
+    pub exprs: Arena(HExpr, ExprId),
+    pub stmts: Arena(HStmt, StmtId),
+    pub pats: Arena(HPattern, PatId),
+    pub arms: List(HMatchArm),
+    pub qparts: List(HQuotePart),
+    pub locals: Arena(HLocal, LocalId),
+    pub fns: Arena(HFunction, FnId),
+    pub externs: Arena(HExtern, ExternId),
+    pub vtables: Arena(HVTable, VTableId),
+    pub origins: Arena(MacroOrigin, OriginId),
+    pub tests: List(HTest),
+    pub skipped_benches: List(HSkippedBench),
+    pub ids: List(u32),
+    pub eids: List(ExprId),
+    pub texts: List(Text),
+    pub span_types: List(SpanType),
+    pub thread_entries: List(ThreadEntry),
+    pub embedded: List(EmbeddedFile),
+    pub span_texts: List(SpanText),
+    /// The decimal digits of an integer literal too big for `IntVal` (a
+    /// comptime_int of any size, D-025, D-601); its `HIntLit` holds 0.
+    pub big_lits: List(BigLit),
+    /// The ids of the `ErrWiden` expressions, in order (D-1871): what
+    /// `lower.widen_all` visits instead of every expression.
+    pub widens: List(ExprId),
+
+    pub fn init(alloc: Allocator) Hir {
+        Hir {
+            alloc: alloc,
+            exprs: Arena(HExpr, ExprId).init(alloc),
+            stmts: Arena(HStmt, StmtId).init(alloc),
+            pats: Arena(HPattern, PatId).init(alloc),
+            arms: List(HMatchArm).init(alloc),
+            qparts: List(HQuotePart).init(alloc),
+            locals: Arena(HLocal, LocalId).init(alloc),
+            fns: Arena(HFunction, FnId).init(alloc),
+            externs: Arena(HExtern, ExternId).init(alloc),
+            vtables: Arena(HVTable, VTableId).init(alloc),
+            origins: Arena(MacroOrigin, OriginId).init(alloc),
+            tests: List(HTest).init(alloc),
+            skipped_benches: List(HSkippedBench).init(alloc),
+            ids: List(u32).init(alloc),
+            eids: List(ExprId).init(alloc),
+            texts: List(Text).init(alloc),
+            span_types: List(SpanType).init(alloc),
+            thread_entries: List(ThreadEntry).init(alloc),
+            embedded: List(EmbeddedFile).init(alloc),
+            span_texts: List(SpanText).init(alloc),
+            big_lits: List(BigLit).init(alloc),
+            widens: List(ExprId).init(alloc),
+        }
+    }
+
+    /// Frees the bodies -- expressions, statements, patterns, match arms, quote parts, locals and
+    /// the spans' types -- once lowering has made the CIR, which is all the back end reads
+    /// (D-1964).  The functions, tests, embedded files and texts stay.
+    pub fn release_bodies(self: &mut Self) void {
+        let a = self.alloc
+        mem.replace(&mut self.exprs, Arena(HExpr, ExprId).init(a)).deinit()
+        mem.replace(&mut self.stmts, Arena(HStmt, StmtId).init(a)).deinit()
+        mem.replace(&mut self.pats, Arena(HPattern, PatId).init(a)).deinit()
+        mem.replace(&mut self.arms, List(HMatchArm).init(a)).deinit()
+        mem.replace(&mut self.qparts, List(HQuotePart).init(a)).deinit()
+        mem
+            .replace(Arena(HLocal, LocalId), &mut self.locals, Arena(HLocal, LocalId).init(a))
+            .deinit()
+        mem.replace(&mut self.span_types, List(SpanType).init(a)).deinit()
+    }
+
+    pub fn deinit(self: Self) void {
+        let Hir {
+            alloc: _,
+            exprs,
+            stmts,
+            pats,
+            arms,
+            qparts,
+            locals,
+            fns,
+            externs,
+            vtables,
+            origins,
+            tests,
+            skipped_benches,
+            ids,
+            eids,
+            texts,
+            span_types,
+            thread_entries,
+            embedded,
+            span_texts,
+            big_lits,
+            widens,
+        } = self
+        exprs.deinit()
+        stmts.deinit()
+        pats.deinit()
+        arms.deinit()
+        qparts.deinit()
+        locals.deinit()
+        fns.deinit()
+        externs.deinit()
+        vtables.deinit()
+        origins.deinit()
+        tests.deinit()
+        skipped_benches.deinit()
+        ids.deinit()
+        eids.deinit()
+        texts.deinit()
+        span_types.deinit()
+        thread_entries.deinit()
+        embedded.deinit()
+        span_texts.deinit()
+        big_lits.deinit()
+        widens.deinit()
+    }
+
+    /// Records the digits of big integer literal `e`.
+    pub fn add_big_lit(self: &mut Self, e: ExprId, digits: Text) Abort!void {
+        self.big_lits.push(BigLit { e: e, digits: digits })
+    }
+
+    /// The digits of `e` if it is a big integer literal.
+    pub fn big_lit(self: &Self, e: ExprId) ?Text {
+        for b in self.big_lits.as_slice() {
+            if b.e == e { return Some(b.digits) }
+        }
+        None
+    }
+
+    /// Adds an expression.
+    pub fn add_expr(self: &mut Self, ty: TypeId, span: Span, kind: HExprKind) Abort!ExprId {
+        let widen = match kind {
+            HExprKind.ErrWiden(_) => true,
+            _ => false,
+        }
+        let i = self.exprs.push(HExpr { ty: ty, span: span, kind: kind })?
+        if widen { self.widens.push(i)? }
+        Ok(i)
+    }
+
+    /// Adds a statement.
+    pub fn add_stmt(self: &mut Self, span: Span, kind: HStmtKind) Abort!StmtId {
+        self.stmts.push(HStmt { span: span, kind: kind })
+    }
+
+    /// Adds a pattern.
+    pub fn add_pat(self: &mut Self, span: Span, ty: TypeId, kind: HPatKind) Abort!PatId {
+        self.pats.push(HPattern { span: span, ty: ty, kind: kind })
+    }
+
+    /// Adds a match arm; its id goes into an `HMatch.arms` run.
+    pub fn add_arm(self: &mut Self, arm: HMatchArm) Abort!u32 {
+        let i = next_id(self.arms.len())?
+        self.arms.push(arm)?
+        Ok(i)
+    }
+
+    /// Adds a quote part; its id goes into a `parts` run.
+    pub fn add_qpart(self: &mut Self, p: HQuotePart) Abort!u32 {
+        let i = next_id(self.qparts.len())?
+        self.qparts.push(p)?
+        Ok(i)
+    }
+
+    /// Adds a local.
+    pub fn add_local(self: &mut Self, l: HLocal) Abort!LocalId {
+        self.locals.push(l)
+    }
+
+    /// Adds a function instance.
+    pub fn add_fn(self: &mut Self, f: HFunction) Abort!FnId {
+        self.fns.push(f)
+    }
+
+    /// Adds an extern.
+    pub fn add_extern(self: &mut Self, x: HExtern) Abort!ExternId {
+        self.externs.push(x)
+    }
+
+    /// Adds a function table.
+    pub fn add_vtable(self: &mut Self, t: HVTable) Abort!VTableId {
+        self.vtables.push(t)
+    }
+
+    /// Adds a macro origin.
+    pub fn add_origin(self: &mut Self, o: MacroOrigin) Abort!OriginId {
+        self.origins.push(o)
+    }
+
+    /// Records a `bench` block `charmi test` left out (D-2701).
+    pub fn add_skipped_bench(self: &mut Self, b: HSkippedBench) Abort!void {
+        self.skipped_benches.push(b)?
+        Ok()
+    }
+
+    /// Adds a test; its id goes into `HProgram.tests`.
+    pub fn add_test(self: &mut Self, t: HTest) Abort!u32 {
+        let i = next_id(self.tests.len())?
+        self.tests.push(t)?
+        Ok(i)
+    }
+
+    /// `xs` as a run of ids.
+    pub fn run(self: &mut Self, xs: []u32) Abort!IdRun {
+        let start = next_id(self.ids.len())?
+        let n = u32.try_from(xs.len)?
+        self.ids.extend_from_slice(xs)?
+        Ok(IdRun { start: start, len: n })
+    }
+
+    /// `xs` as a run of expressions.
+    pub fn expr_run(self: &mut Self, xs: []ExprId) Abort!ExprRun {
+        let start = next_id(self.eids.len())?
+        let n = u32.try_from(xs.len)?
+        self.eids.extend_from_slice(xs)?
+        Ok(ExprRun { start: start, len: n })
+    }
+
+    /// The expressions of run `r` (empty for a run that is not in the arena).
+    pub fn exprs_of(self: &Self, r: ExprRun) []ExprId {
+        let a = r.start as usize
+        self.eids.as_slice().slice(a, a + (r.len as usize)) ?? &NO_EXPR_IDS
+    }
+
+    /// `xs` as a run of texts.
+    pub fn text_run(self: &mut Self, xs: []Text) Abort!TextRun {
+        let start = next_id(self.texts.len())?
+        let n = u32.try_from(xs.len)?
+        self.texts.extend_from_slice(xs)?
+        Ok(TextRun { start: start, len: n })
+    }
+
+    /// The ids of run `r` (empty for a run that is not in the arena).
+    pub fn ids_of(self: &Self, r: IdRun) []u32 {
+        let a = r.start as usize
+        self.ids.as_slice().slice(a, a + (r.len as usize)) ?? &NO_U32
+    }
+
+    /// Run `r` of the shared id pool read as `Id`s (`StmtId`, ...): the pool stores every id type as `u32`.
+    pub fn typed_ids(self: &Self, comptime Id: type, r: IdRun) RunIds(Id) {
+        RunIds(Id) { xs: self.ids_of(r), i: 0 }
+    }
+
+    /// Entry `i` of run `r` as an `Id` (None: out of the run).
+    pub fn typed_at(self: &Self, comptime Id: type, r: IdRun, i: usize) ?Id {
+        Id.try_from(*(self.ids_of(r).get(i) ?? return None))
+    }
+
+    /// `xs` (typed ids) as a run of the shared id pool.
+    pub fn typed_run(self: &mut Self, comptime Id: type, xs: []Id) Abort!IdRun {
+        let start = next_id(self.ids.len())?
+        let n = u32.try_from(xs.len)?
+        for x in xs { self.ids.push(x as u32)? }
+        Ok(IdRun { start: start, len: n })
+    }
+
+    /// The texts of run `r`.
+    pub fn texts_of(self: &Self, r: TextRun) []Text {
+        let a = r.start as usize
+        self.texts.as_slice().slice(a, a + (r.len as usize)) ?? &NO_TEXT
+    }
+
+    /// Adds an `HUnrolled.bindings` element; its id goes into the run.
+    pub fn add_span_type(self: &mut Self, x: SpanType) Abort!u32 {
+        let i = next_id(self.span_types.len())?
+        self.span_types.push(x)?
+        Ok(i)
+    }
+
+    /// Adds an `HFunction.thread_entries` element.
+    pub fn add_thread_entry(self: &mut Self, x: ThreadEntry) Abort!u32 {
+        let i = next_id(self.thread_entries.len())?
+        self.thread_entries.push(x)?
+        Ok(i)
+    }
+
+    /// Adds an `HProgram.embedded_files` element.
+    pub fn add_embedded(self: &mut Self, x: EmbeddedFile) Abort!u32 {
+        let i = next_id(self.embedded.len())?
+        self.embedded.push(x)?
+        Ok(i)
+    }
+
+    /// Adds an `HProgram.link_uses` / `send_overrides` / `exports` element.
+    pub fn add_span_text(self: &mut Self, x: SpanText) Abort!u32 {
+        let i = next_id(self.span_texts.len())?
+        self.span_texts.push(x)?
+        Ok(i)
+    }
+
+    pub fn expr(self: &Self, e: ExprId) ?&HExpr { self.exprs.get(e) }
+
+    /// The expression `e`, to fill in later (sema makes a loop before the
+    /// `break`s naming it).
+    pub fn expr_mut(self: &mut Self, e: ExprId) ?&mut HExpr { self.exprs.get_mut(e) }
+
+    pub fn local_mut(self: &mut Self, l: LocalId) ?&mut HLocal { self.locals.get_mut(l) }
+
+    pub fn func_mut(self: &mut Self, f: FnId) ?&mut HFunction { self.fns.get_mut(f) }
+
+    pub fn vtable_mut(self: &mut Self, t: VTableId) ?&mut HVTable {
+        self.vtables.get_mut(t)
+    }
+
+    pub fn stmt(self: &Self, s: StmtId) ?&HStmt { self.stmts.get(s) }
+
+    pub fn pat(self: &Self, p: PatId) ?&HPattern { self.pats.get(p) }
+
+    pub fn arm(self: &Self, a: u32) ?&HMatchArm { self.arms.get(a as usize) }
+
+    pub fn qpart(self: &Self, q: u32) ?&HQuotePart { self.qparts.get(q as usize) }
+
+    pub fn local(self: &Self, l: LocalId) ?&HLocal { self.locals.get(l) }
+
+    pub fn func(self: &Self, f: FnId) ?&HFunction { self.fns.get(f) }
+
+    /// Function `f` when there is one (a body outside any function has none).
+    pub fn fn_of(self: &Self, f: ?FnId) ?&HFunction {
+        match f {
+            Some(x) => self.fns.get(x),
+            None => None,
+        }
+    }
+
+    pub fn ext(self: &Self, x: ExternId) ?&HExtern { self.externs.get(x) }
+
+    pub fn vtable(self: &Self, t: VTableId) ?&HVTable { self.vtables.get(t) }
+
+    pub fn origin(self: &Self, o: OriginId) ?&MacroOrigin { self.origins.get(o) }
+
+    pub fn test(self: &Self, t: u32) ?&HTest { self.tests.get(t as usize) }
+}
+
+/// The id the next element of a list of `n` gets (`Internal` past u32).
+/// `Hir.typed_ids`' iterator: the ids of a run as `Id`s.
+pub fn RunIds(comptime Id: type) type {
+    struct {
+        xs: []u32,
+        i: usize,
+
+        pub fn next(self: &mut Self) ?Id {
+            let x = *(self.xs.get(self.i) ?? return None)
+            self.i +%= 1
+            Id.try_from(x)  // every pooled id was minted by its arena, so never the niche
+        }
+    }
+}
+
+fn next_id(n: usize) Abort!u32 {
+    match u32.try_from(n) {
+        Some(i) => Ok(i),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// An `HFunction` with hir.py's defaults for every defaulted field.
+pub fn new_function(name: Text, symbol: Text, params: IdRun, ret: TypeId, span: Span) HFunction {
+    HFunction {
+        name: name,
+        symbol: symbol,
+        params: params,
+        ret: ret,
+        body: None,
+        span: span,
+        is_unsafe: false,
+        is_pub: false,
+        is_export: false,
+        c_abi: false,
+        c_symbol: EMPTY,
+        owner: None,
+        locals: NO_IDS,
+        closure_of: None,
+        max_depth: 0,
+        recursive_span: None,
+        name_span: None,
+        unsafe_context: false,
+        instance_text: EMPTY,
+        instance_short: EMPTY,
+        precheck: false,
+        precheck_params: NO_TEXTS,
+        instance_notes: NO_TEXTS,
+        user_site: None,
+        unavailable_linear: false,
+        defn_partial: false,
+        macro_origin: None,
+        unsafe_blocks: NO_EXPRS,
+        test_name: EMPTY,
+        thread_spawn: EMPTY,
+        thread_start: false,
+        result_below: 0,
+        thread_entries: NO_IDS,
+        noescape: 0,
+        escapes: 0,
+        target_features: NO_TEXTS,
+        foreign_target: false,
+        body_errors: false,
+        clean_body: false,
+    }
+}
+
+/// An `HLocal` with hir.py's defaults (`id` -1 until sema numbers it).
+pub fn new_local(name: Text, ty: TypeId, mutable: bool, span: Span) HLocal {
+    HLocal {
+        name: name,
+        ty: ty,
+        mutable: mutable,
+        span: span,
+        is_param: false,
+        id: -1,
+        topic: false,
+        hygiene: 0,
+    }
+}
+
+/// An empty `HProgram` (hir.py's defaults).
+pub fn new_program() HProgram {
+    HProgram {
+        functions: NO_IDS,
+        externs: NO_IDS,
+        structs: NO_IDS,
+        main: None,
+        link_libs: NO_TEXTS,
+        enums: NO_IDS,
+        lowerable: true,
+        prechecks: NO_IDS,
+        constructed: NO_IDS,
+        embedded_files: NO_IDS,
+        comptime_fns: NO_IDS,
+        const_unsafe_blocks: NO_EXPRS,
+        vtables: NO_IDS,
+        pub_const_fns: NO_IDS,
+        tests: NO_IDS,
+        test_main: None,
+        link_uses: NO_IDS,
+        send_overrides: NO_IDS,
+        exports: NO_IDS,
+        reserved_exports: NO_IDS,
+        audited: NO_IDS,
+        errors_in_bodies_only: true,
+    }
+}
+
+/// A local sema made for a desugaring (`$map_value`, `$ok`, ...): its
+/// name starts with `$`, which no source name can.
+pub fn is_internal_local(name: []u8) bool {
+    match name.get(0) {
+        Some(c) => *c == 36,
+        None => false,
+    }
+}
+
+/// Whether `e` is a place: a local, a dereference (not `p.read()`), an
+/// element of a slice, or a field / element of a place.
+pub fn is_place(h: &Hir, ts: &types.Types, e: ExprId) bool {
+    var cur = e
+    loop {
+        let x = h.expr(cur) ?? return false
+        match &x.kind {
+            HExprKind.LocalRef(_) => return true,
+            HExprKind.Deref(d) => return not d.raw_owned,
+            HExprKind.Index(ix) => {
+                // Memory the slice borrows, like `*r` (decisions D-119).
+                if is_slice_type(h, ts, ix.base) { return true }
+                cur = ix.base
+            },
+            HExprKind.Field(f) => { cur = f.base },
+            _ => return false,
+        }
+    }
+}
+
+// `isinstance(e.base.ty, SliceType)`.
+fn is_slice_type(h: &Hir, ts: &types.Types, e: ExprId) bool {
+    let x = h.expr(e) ?? return false
+    match ts.kind(x.ty) {
+        types.Ty.Slice(_) => true,
+        _ => false,
+    }
+}
+
+/// Appends `e` to `out`.
+fn put(out: &mut List(ExprId), e: ExprId) Abort!void { Ok(out.push(e)?) }
+
+/// Appends `e` to `out` when present.
+fn put_opt(out: &mut List(ExprId), e: ?ExprId) Abort!void {
+    match e {
+        Some(x) => put(out, x),
+        None => Ok(),
+    }
+}
+
+/// Appends the ids of run `r` to `out`.
+fn put_run(h: &Hir, out: &mut List(ExprId), r: ExprRun) Abort!void {
+    out.extend_from_slice(h.exprs_of(r))
+}
+
+/// Appends the expressions statement `s` evaluates (a `defer` body
+/// counts: it runs at the scope's exits).
+pub fn stmt_children(h: &Hir, s: StmtId, out: &mut List(ExprId)) Abort!void {
+    let x = h.stmt(s)?
+    match &x.kind {
+        HStmtKind.Let(l) => {
+            put(out, l.init)?
+            pat_children(h, l.pattern, out)
+        },
+        HStmtKind.Assign(a) => {
+            put(out, a.place)?
+            put(out, a.value)
+        },
+        HStmtKind.ExprStmt(e) => put(out, e.expr),
+        HStmtKind.Defer(d) => put(out, d.body),
+        HStmtKind.ErrDefer(d) => put(out, d.call),
+    }
+}
+
+/// Appends the expressions inside pattern `p` that run on the matched value: each view pattern's `call`
+/// (`HPatView`).  A literal pattern's value is a constant, not run.
+pub fn pat_children(h: &Hir, p: PatId, out: &mut List(ExprId)) Abort!void {
+    defer var todo = List(PatId).init(h.alloc)
+    todo.push(p)?
+    while todo.pop() is Some(cur) {
+        match &h.pat(cur)?.kind {
+            HPatKind.View(v) => {
+                put(out, v.call)?
+                todo.push(v.sub)?
+            },
+            HPatKind.Variant(v) => if v.sub is Some(s) { todo.push(s)? },
+            HPatKind.Tuple(t) => for s in h.typed_ids(PatId, t.elems) { todo.push(s)? },
+            HPatKind.Struct(s) => for f in h.typed_ids(PatId, s.fields) { todo.push(f)? },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+/// Appends the expressions of a `quote` template, in order: each splice,
+/// and each repetition's drivers before its parts.  A work stack of the
+/// part runs still to visit, no recursion.
+pub fn quote_children(h: &Hir, parts: IdRun, out: &mut List(ExprId)) Abort!void {
+    // (run, next index) pairs.
+    defer var stack = List(IdRun).init(h.alloc)
+    stack.push(parts)?
+    loop {
+        let top = stack.pop() ?? break
+        if top.len == 0 { continue }
+        // The first part of `top` now, the rest later.
+        stack.push(IdRun { start: top.start +% 1, len: top.len - 1 })?
+        let q = h.ids.get(top.start as usize)?
+        let p = h.qpart(*q)?
+        match p {
+            HQuotePart.Splice(s) => put(out, s.expr)?,
+            HQuotePart.Group(g) => stack.push(g.parts)?,
+            HQuotePart.Repeat(rp) => {
+                put_run(h, out, rp.drivers)?
+                stack.push(rp.parts)?
+            },
+            HQuotePart.Tok(_) => {},
+        }
+    }
+    Ok()
+}
+
+/// Appends the direct sub-expressions of `e` (statements of a block
+/// expanded with `stmt_children`), in hir.py's order (it decides the order
+/// of diagnostics).  Leaves append nothing.
+pub fn expr_children(h: &Hir, e: ExprId, out: &mut List(ExprId)) Abort!void {
+    let x = h.expr(e)?
+    match &x.kind {
+        HExprKind.Field(f) => put(out, f.base),
+        HExprKind.Deref(d) => put(out, d.base),
+        HExprKind.Index(i) => {
+            put(out, i.base)?
+            put(out, i.index)
+        },
+        HExprKind.AddrOf(a) => put(out, a.place),
+        HExprKind.RawAddr(a) => put(out, a.place),
+        HExprKind.MakeSlice(m) => put(out, m.ptr),
+        HExprKind.Subslice(s) => {
+            put(out, s.base)?
+            put_opt(out, s.lo)?
+            put_opt(out, s.hi)
+        },
+        HExprKind.TupleLit(t) => put_run(h, out, t.elems),
+        HExprKind.ArrayLit(a) => put_run(h, out, a.elems),
+        HExprKind.ArrayRepeat(a) => put(out, a.base),
+        HExprKind.BitCast(b) => put(out, b.expr),
+        HExprKind.Call(c) => put_run(h, out, c.args),
+        HExprKind.CallIndirect(c) => {
+            put(out, c.callee)?
+            put_run(h, out, c.args)
+        },
+        HExprKind.Binary(b) => {
+            put(out, b.lhs)?
+            put(out, b.rhs)
+        },
+        HExprKind.Unary(u) => put(out, u.operand),
+        HExprKind.Cast(c) => put(out, c.expr),
+        HExprKind.Coerce(c) => put(out, c.expr),
+        HExprKind.MakeView(m) => put(out, m.ref_),
+        HExprKind.CallView(c) => {
+            put(out, c.view)?
+            put_run(h, out, c.args)
+        },
+        HExprKind.ViewConst(v) => put(out, v.view),
+        HExprKind.Upcast(u) => put(out, u.view),
+        HExprKind.StructLit(s) => put_run(h, out, s.fields),
+        HExprKind.MakeEnum(m) => put_opt(out, m.payload),
+        HExprKind.ErrWiden(w) => put(out, w.expr),
+        HExprKind.Match(m) => {
+            put(out, m.scrutinee)?
+            for a in h.ids_of(m.arms) {
+                let arm = h.arm(a)?
+                for p in h.typed_ids(PatId, arm.pats) { pat_children(h, p, out)? }
+                put(out, arm.body)?
+            }
+            Ok()
+        },
+        HExprKind.IndexGet(i) => {
+            put(out, i.base)?
+            put(out, i.index)
+        },
+        HExprKind.SliceGet(s) => {
+            put(out, s.base)?
+            put(out, s.lo)?
+            put(out, s.hi)
+        },
+        HExprKind.IntConvert(c) => put(out, c.expr),
+        HExprKind.NumConvert(c) => put(out, c.expr),
+        HExprKind.CheckedArith(c) => {
+            put(out, c.lhs)?
+            put(out, c.rhs)
+        },
+        HExprKind.VectorOp(v) => put_run(h, out, v.args),
+        HExprKind.IntrinsicCall(c) => put_run(h, out, c.args),
+        HExprKind.IntOp(o) => put_run(h, out, o.args),
+        HExprKind.ComptimeBuiltin(b) => put_run(h, out, b.args),
+        HExprKind.TypeOp(t) => {
+            put_run(h, out, t.operands)?
+            put_opt(out, t.length)
+        },
+        HExprKind.DynCall(d) => {
+            put_run(h, out, d.args)?
+            put_run(h, out, d.runtime)
+        },
+        HExprKind.Reflect(r) => {
+            put(out, r.operand)?
+            put_opt(out, r.arg)
+        },
+        HExprKind.Unrolled(u) => put_run(h, out, u.blocks),
+        HExprKind.Meta(m) => put_run(h, out, m.args),
+        HExprKind.Quote(q) => quote_children(h, q.parts, out),
+        HExprKind.Opaque(o) => {
+            put_run(h, out, o.reads)?
+            put_run(h, out, o.moves)
+        },
+        HExprKind.Block(b) => {
+            for s in h.typed_ids(StmtId, b.stmts) {
+                stmt_children(h, s, out)?
+            }
+            put_opt(out, b.tail)
+        },
+        HExprKind.If(i) => {
+            put(out, i.cond)?
+            put(out, i.then)?
+            put_opt(out, i.else_)
+        },
+        HExprKind.Loop(l) => put(out, l.body),
+        HExprKind.While(w) => {
+            put(out, w.cond)?
+            put(out, w.body)
+        },
+        HExprKind.For(f) => {
+            put_opt(out, f.iterable)?
+            put_opt(out, f.lo)?
+            put_opt(out, f.hi)?
+            put_opt(out, f.step)?
+            pat_children(h, f.pattern, out)?
+            if f.index_pat is Some(ip) { pat_children(h, ip, out)? }
+            put(out, f.body)
+        },
+        HExprKind.Break(b) => put_opt(out, b.value),
+        HExprKind.Return(r) => put_opt(out, r.value),
+        _ => Ok(),
+    }
+}
+
+/// What makes two sightings one `unsafe` site (hir.unsafe_site_key): the
+/// kind, the file, the range, and the macro-made origin (the macro and the
+/// call it expanded at).
+pub const SiteKey = struct {
+    pub block: bool,
+    pub file: u32,
+    pub start: u32,
+    pub end: u32,
+    pub has_origin: bool,
+    pub macro: Text,
+    pub def_start: u32,
+    pub call_start: u32,
+}
+
+pub fn unsafe_site_key(h: &Hir, pool: &Pool, block: bool, span: Span, origin: ?OriginId) SiteKey {
+    let o = match origin {
+        Some(id) => h.origin(id),
+        None => None,
+    }
+    match o {
+        Some(m) => SiteKey {
+            block: block,
+            file: span.file,
+            start: span.start,
+            end: span.end,
+            has_origin: true,
+            macro: m.macro,
+            def_start: m.def_span.start,
+            call_start: m.call.start,
+        },
+        None => {
+            let _ = pool
+            SiteKey {
+                block: block,
+                file: span.file,
+                start: span.start,
+                end: span.end,
+                has_origin: false,
+                macro: EMPTY,
+                def_start: 0,
+                call_start: 0,
+            }
+        },
+    }
+}
+
+fn same_key(pool: &Pool, a: &SiteKey, b: &SiteKey) bool {
+    a.block == b.block and
+        a.file == b.file and
+        a.start == b.start and
+        a.end == b.end and
+        a.has_origin == b.has_origin and
+        a.def_start == b.def_start and
+        a.call_start == b.call_start and
+        pool.get(a.macro) == pool.get(b.macro)
+}
+
+// TEMP(8c): a linear search; 8c's ordered map replaces it.
+fn find_key(pool: &Pool, keys: &List(SiteKey), k: &SiteKey) ?usize {
+    var i: usize = 0
+    for x in keys.as_slice() {
+        if same_key(pool, &x, k) { return Some(i) }
+        i +%= 1
+    }
+    None
+}
+
+/// One sighting of an `unsafe` keyword in a function.
+const Found = struct {
+    block: bool,
+    span: Span,
+    origin: ?OriginId,
+}
+
+/// Every `unsafe` block and `unsafe fn` of `prog`, once each: those of the
+/// run-time functions in program order (each function's blocks in source
+/// order), then those only a pre-check saw, then those only comptime-only
+/// functions hold, then the macro-made blocks of constants.  `UnsafeSite.kind`
+/// is "block" / "fn" in the pool.
+pub fn unsafe_sites(
+    h: &Hir,
+    pool: &mut Pool,
+    prog: &HProgram,
+    out: &mut List(UnsafeSite),
+) Abort!void {
+    defer var keys = List(SiteKey).init(h.alloc)
+    defer var seen = List(u64).init(h.alloc)
+    defer var found = List(Found).init(h.alloc)
+    defer var in_fn = List(u32).init(h.alloc)
+    sites_inner(h, pool, prog, out, &mut keys, &mut seen, &mut found, &mut in_fn)
+}
+
+fn sites_inner(
+    h: &Hir,
+    pool: &mut Pool,
+    prog: &HProgram,
+    out: &mut List(UnsafeSite),
+    keys: &mut List(SiteKey),
+    seen: &mut List(u64),
+    found: &mut List(Found),
+    in_fn: &mut List(u32),
+) Abort!void {
+    let block_text = pool.text("block")?
+    let fn_text = pool.text("fn")?
+    // how: 0 run, 1 pre, 2 comptime
+    for how in 0u8..3 {
+        let fns = if how == 0 {
+            prog.functions
+        } else if how == 1 {
+            prog.prechecks
+        } else {
+            prog.comptime_fns
+        }
+        for f in h.typed_ids(FnId, fns) {
+            let func = h.func(f)?
+            found.clear()
+            if func.is_unsafe and func.closure_of.is_none() {
+                let sp = func.name_span ?? func.span
+                found.push(Found { block: false, span: sp, origin: func.macro_origin })?
+            }
+            for b in h.exprs_of(func.unsafe_blocks) {
+                let blk = h.expr(b)?
+                let origin = match &blk.kind {
+                    HExprKind.Block(x) => x.macro_origin,
+                    _ => None,
+                }
+                found.push(Found { block: true, span: blk.span, origin: origin })?
+            }
+            in_fn.clear()
+            defer var fk = List(SiteKey).init(h.alloc)
+            for x in found.as_slice() {
+                let key = unsafe_site_key(h, pool, x.block, x.span, x.origin)
+                // in_fn[key] += 1
+                let n = match find_key(pool, &fk, &key) {
+                    Some(j) => {
+                        let c = in_fn.get_mut(j)?
+                        *c +%= 1
+                        *c
+                    },
+                    None => {
+                        fk.push(key)?
+                        in_fn.push(1)?
+                        1
+                    },
+                }
+                let si = find_key(pool, keys, &key) ?? {
+                    keys.push(key)?
+                    out.push(UnsafeSite {
+                        kind: if x.block { block_text } else { fn_text },
+                        span: x.span,
+                        function: func.name,
+                        origin: x.origin,
+                        instances: 0,
+                        comptime_: how == 2,
+                        copies: 1,
+                    })?
+                    keys.len() -% 1
+                }
+                let site = out.get_mut(si)?
+                if how != 2 { site.comptime_ = false }
+                if (n as i64) > site.copies { site.copies = n as i64 }
+                if how == 0 {
+                    // seen_in[key]: (site index << 32) | function id.
+                    let tag = ((si as u64) << 32) | (f as u64)
+                    var known = false
+                    for s in seen.as_slice() {
+                        if s == tag { known = true }
+                    }
+                    if not known {
+                        seen.push(tag)?
+                        site.instances +%= 1
+                    }
+                }
+            }
+        }
+    }
+    defer var in_const = List(u32).init(h.alloc)
+    defer var ck = List(SiteKey).init(h.alloc)
+    for b in h.exprs_of(prog.const_unsafe_blocks) {
+        let blk = h.expr(b)?
+        let origin = match &blk.kind {
+            HExprKind.Block(x) => x.macro_origin,
+            _ => None,
+        }
+        let oid = origin ?? continue
+        let o = h.origin(oid)?
+        let key = unsafe_site_key(h, pool, true, blk.span, origin)
+        let n = match find_key(pool, &ck, &key) {
+            Some(j) => {
+                let c = in_const.get_mut(j)?
+                *c +%= 1
+                *c
+            },
+            None => {
+                ck.push(key)?
+                in_const.push(1)?
+                1
+            },
+        }
+        let si = find_key(pool, keys, &key) ?? {
+            keys.push(key)?
+            out.push(UnsafeSite {
+                kind: block_text,
+                span: blk.span,
+                function: o.macro,
+                origin: origin,
+                instances: 0,
+                comptime_: true,
+                copies: 1,
+            })?
+            keys.len() -% 1
+        }
+        let site = out.get_mut(si)?
+        if (n as i64) > site.copies { site.copies = n as i64 }
+    }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// The HIR dump (`check --dump-hir`, hir.format_program; D-680)
+
+/// The column `format_pretty` breaks lists at.
+pub const HIR_DUMP_WIDTH: u32 = 100
+
+/// What the dump needs from the rest of the compile: the text of each type
+/// and where each source line starts.
+// TEMP(8f): `types` stands in for 8f's type printer (`str(ty)`).
+// TEMP(8d): `line_starts` / `files` stand in for 8d's `SourceFile.line_col`
+// (columns count bytes here, characters there).
+pub const DumpView = linear struct {
+    /// The text of type `i`, by `TypeId`.
+    pub types: List(Text),
+    /// The byte offsets where lines start, every file's in turn.
+    pub line_starts: List(u32),
+    /// File `f`'s run of `line_starts`.
+    pub files: List(IdRun),
+
+    pub fn init(alloc: Allocator) DumpView {
+        DumpView {
+            types: List(Text).init(alloc),
+            line_starts: List(u32).init(alloc),
+            files: List(IdRun).init(alloc),
+        }
+    }
+
+    /// Adds the text of the next type.
+    pub fn add_type(self: &mut Self, t: Text) Abort!void { Ok(self.types.push(t)?) }
+
+    /// Adds a file whose lines start at `starts`.
+    pub fn add_file(self: &mut Self, starts: []u32) Abort!void {
+        let a = next_id(self.line_starts.len())?
+        let n = next_id(starts.len)?
+        self.line_starts.extend_from_slice(starts)?
+        self.files.push(IdRun { start: a, len: n })
+    }
+
+    pub fn deinit(self: Self) void {
+        let DumpView { types, line_starts, files } = self
+        types.deinit()
+        line_starts.deinit()
+        files.deinit()
+    }
+}
+
+/// The class names of `Opaque` objects, by `Opaque.kind` (`#Class` in the
+/// dump; hir.py prints `type(v).__name__`).  Later slices add theirs.
+pub const OPAQUE_CLASSES: [_][]u8 = [
+    "",
+    "MemObject",
+    "StructType",
+    "EnumType",
+    "Scope",
+    "ModuleScope",
+    "FnSymbol",
+    "MTok",
+    "Token",
+    "MGroup",
+    "MTokens",
+    "MAst",
+    "VVector",
+    "MSpan",
+]
+
+/// A node of a dump tree: an atom (`len` bytes of `Tree.bytes` from
+/// `start`) or a list (`len` ids of `Tree.kids` from `start`); `width` is
+/// its one-line length in characters.
+const TNode = struct {
+    atom: bool,
+    start: u32,
+    len: u32,
+    width: u32,
+}
+
+/// A node `hir_tree` has not expanded yet (hir.HirPending): which HIR node
+/// fills tree node `node`.
+const Pend = struct {
+    node: u32,
+    what: PendKind,
+}
+
+const PendKind = enum {
+    Expr(ExprId),
+    Stmt(StmtId),
+    Pat(PatId),
+    Arm(u32),
+    QPart(u32),
+    Origin(OriginId),
+    LocalFull(LocalId),
+    Func(FnId),
+}
+
+/// One dump tree being built (hir.py's nested lists): nodes in an arena,
+/// the lists still open, the pending nodes.
+pub const Tree = linear struct {
+    alloc: Allocator,
+    nodes: List(TNode),
+    kids: List(u32),
+    bytes: List(u8),
+    open_nodes: List(u32),
+    marks: List(u32),
+    open_kids: List(u32),
+    work: List(Pend),
+
+    pub fn init(alloc: Allocator) Tree {
+        Tree {
+            alloc: alloc,
+            nodes: List(TNode).init(alloc),
+            kids: List(u32).init(alloc),
+            bytes: List(u8).init(alloc),
+            open_nodes: List(u32).init(alloc),
+            marks: List(u32).init(alloc),
+            open_kids: List(u32).init(alloc),
+            work: List(Pend).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Tree { alloc: _, nodes, kids, bytes, open_nodes, marks, open_kids, work } = self
+        nodes.deinit()
+        kids.deinit()
+        bytes.deinit()
+        open_nodes.deinit()
+        marks.deinit()
+        open_kids.deinit()
+        work.deinit()
+    }
+
+    fn clear(self: &mut Self) void {
+        self.nodes.clear()
+        self.kids.clear()
+        self.bytes.clear()
+        self.open_nodes.clear()
+        self.marks.clear()
+        self.open_kids.clear()
+        self.work.clear()
+    }
+
+    /// A new node, a child of the innermost open list (if any).
+    fn new_node(self: &mut Self, n: TNode) Abort!u32 {
+        let id = next_id(self.nodes.len())?
+        self.nodes.push(n)?
+        if self.open_nodes.len() > 0 { self.open_kids.push(id)? }
+        Ok(id)
+    }
+
+    /// Opens a new list (a child of the current one).
+    pub fn open(self: &mut Self) Abort!void {
+        let id = self.new_node(TNode { atom: false, start: 0, len: 0, width: 0 })?
+        self.open_at(id)
+    }
+
+    /// Starts filling the list node `id` (a pending node).
+    fn open_at(self: &mut Self, id: u32) Abort!void {
+        let m = next_id(self.open_kids.len())?
+        self.marks.push(m)?
+        self.open_nodes.push(id)
+    }
+
+    /// Closes the innermost open list.
+    pub fn close(self: &mut Self) Abort!void {
+        let id = self.open_nodes.pop()?
+        let m = self.marks.pop()?
+        let start = next_id(self.kids.len())?
+        let all = self.open_kids.as_slice()
+        let mine = all.slice(m as usize, all.len)?
+        let n = next_id(mine.len)?
+        self.kids.extend_from_slice(mine)?
+        self.open_kids.truncate(m as usize)
+        let node = self.nodes.get_mut(id as usize)?
+        node.start = start
+        node.len = n
+        Ok()
+    }
+
+    /// The bytes of the atom being written start here.
+    fn atom_mark(self: &Self) u32 { u32.try_from(self.bytes.len()) ?? 0 }
+
+    /// Ends the atom whose bytes start at `m`.
+    fn atom_end(self: &mut Self, m: u32) Abort!void {
+        let end = next_id(self.bytes.len())?
+        let all = self.bytes.as_slice()
+        let b = all.slice(m as usize, all.len)?
+        let w = chars(b)
+        let _ = self.new_node(TNode { atom: true, start: m, len: end -% m, width: w })?
+        Ok()
+    }
+
+    /// Appends bytes to the atom being written.
+    fn add(self: &mut Self, s: []u8) Abort!void { Ok(self.bytes.extend_from_slice(s)?) }
+
+    /// An atom of the bytes `s`.
+    pub fn atom_str(self: &mut Self, s: []u8) Abort!void {
+        let m = self.atom_mark()
+        self.add(s)?
+        self.atom_end(m)
+    }
+
+    /// A pending child.
+    fn pending(self: &mut Self, what: PendKind) Abort!void {
+        let id = self.new_node(TNode { atom: false, start: 0, len: 0, width: 0 })?
+        self.work.push(Pend { node: id, what: what })
+    }
+}
+
+/// The characters of UTF-8 `b` (Python's `len` of the text).
+fn chars(b: []u8) u32 {
+    var n: u32 = 0
+    for c in b {
+        if c < 128 or c >= 192 { n +%= 1 }
+    }
+    n
+}
+
+/// Appends the decimal digits of `n`.
+fn add_u128(t: &mut Tree, n: u128) Abort!void {
+    var buf: [40]u8 = [0u8] ** 40
+    var i: usize = 40
+    var x = n
+    loop {
+        if i == 0 { break }
+        i -= 1
+        let d = (x % 10).truncate(u8)
+        buf[i] = 48 +% d
+        x = x / 10
+        if x == 0 { break }
+    }
+    let all: []u8 = &buf
+    t.add(all.slice(i, 40) ?? "")
+}
+
+/// Appends the decimal digits of `n`.
+fn add_i64(t: &mut Tree, n: i64) Abort!void {
+    if n < 0 {
+        t.add("-")?
+        let m = (0i128 - (n as i128)).truncate(u128)
+        return add_u128(t, m)
+    }
+    add_u128(t, n.truncate(u128))
+}
+
+// TEMP(8d): lexer.dump_str (JSON) and lexer.dump_bytes are 8d's.
+const HEX: []u8 = "0123456789abcdef"
+
+fn add_json(t: &mut Tree, s: []u8) Abort!void {
+    t.add("\"")?
+    for c in s {
+        if c == 34 {
+            t.add("\\\"")?
+        } else if c == 92 {
+            t.add("\\\\")?
+        } else if c == 10 {
+            t.add("\\n")?
+        } else if c == 13 {
+            t.add("\\r")?
+        } else if c == 9 {
+            t.add("\\t")?
+        } else if c == 8 {
+            t.add("\\b")?
+        } else if c == 12 {
+            t.add("\\f")?
+        } else if c < 32 {
+            t.add("\\u00")?
+            add_hex(t, c)?
+        } else {
+            let one: [_]u8 = [c]
+            t.add(&one)?
+        }
+    }
+    t.add("\"")
+}
+
+fn add_hex(t: &mut Tree, c: u8) Abort!void {
+    let hi = HEX.get((c >> 4) as usize)?
+    let lo = HEX.get((c & 15) as usize)?
+    let two: [_]u8 = [*hi, *lo]
+    t.add(&two)
+}
+
+fn utf8_ok(s: []u8) bool {
+    match utf8.validate(s) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+fn add_bytes(t: &mut Tree, s: []u8) Abort!void {
+    if utf8_ok(s) { return add_json(t, s) }
+    t.add("b\"")?
+    for c in s {
+        if c == 34 {
+            t.add("\\\"")?
+        } else if c == 92 {
+            t.add("\\\\")?
+        } else if c == 10 {
+            t.add("\\n")?
+        } else if c == 13 {
+            t.add("\\r")?
+        } else if c == 9 {
+            t.add("\\t")?
+        } else if c >= 32 and c < 127 {
+            let one: [_]u8 = [c]
+            t.add(&one)?
+        } else {
+            t.add("\\x")?
+            add_hex(t, c)?
+        }
+    }
+    t.add("\"")
+}
+
+/// `LINE:COL` of `sp` (hir.hir_span).
+fn add_span(w: &DumpView, t: &mut Tree, sp: Span) Abort!void {
+    let r = w.files.get(sp.file as usize)?
+    let all = w.line_starts.as_slice()
+    let starts = all.slice(r.start as usize, (r.start as usize) + (r.len as usize))
+        ?? return Err(Abort.Internal)
+    // The last line starting at or before `sp.start`.
+    var lo: usize = 0
+    var hi: usize = starts.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let s = starts.get(mid)?
+        if *s <= sp.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return Err(Abort.Internal) }
+    let first = starts.get(lo - 1)?
+    add_u128(t, lo as u128)?
+    t.add(":")?
+    add_u128(t, ((sp.start -% *first) as u128) + 1)
+}
+
+fn type_text(w: &DumpView, pool: &Pool, ty: TypeId) []u8 {
+    match w.types.get(ty as usize) {
+        Some(x) => pool.get(*x),
+        None => "?",
+    }
+}
+
+// The value printers of hir.hir_atom, one per field kind.
+
+fn dump_expr(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, e: ExprId) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    t.pending(PendKind.Expr(e))
+}
+
+fn dump_opt_expr(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, e: ?ExprId) Abort!void {
+    match e {
+        Some(x) => dump_expr(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_exprs(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: ExprRun) Abort!void {
+    t.open()?
+    for e in h.exprs_of(r) { dump_expr(h, w, pool, t, e)? }
+    t.close()
+}
+
+fn dump_pat(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, p: PatId) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    t.pending(PendKind.Pat(p))
+}
+
+fn dump_opt_pat(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, p: ?PatId) Abort!void {
+    match p {
+        Some(x) => dump_pat(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_pats(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for p in h.typed_ids(PatId, r) { dump_pat(h, w, pool, t, p)? }
+    t.close()
+}
+
+fn dump_arms(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    let _ = w
+    let _ = pool
+    t.open()?
+    for a in h.ids_of(r) { t.pending(PendKind.Arm(a))? }
+    t.close()
+}
+
+fn dump_stmts(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    let _ = w
+    let _ = pool
+    t.open()?
+    for s in h.typed_ids(StmtId, r) { t.pending(PendKind.Stmt(s))? }
+    t.close()
+}
+
+fn dump_qparts(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    let _ = w
+    let _ = pool
+    t.open()?
+    for q in h.ids_of(r) { t.pending(PendKind.QPart(q))? }
+    t.close()
+}
+
+/// `name#id` of a local.
+fn dump_local(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, l: LocalId) Abort!void {
+    let _ = w
+    let x = h.local(l)?
+    let m = t.atom_mark()
+    t.add(pool.get(x.name))?
+    t.add("#")?
+    add_i64(t, x.id)?
+    t.atom_end(m)
+}
+
+fn dump_opt_local(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, l: ?LocalId) Abort!void {
+    match l {
+        Some(x) => dump_local(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_locals(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for l in h.typed_ids(LocalId, r) { dump_local(h, w, pool, t, l)? }
+    t.close()
+}
+
+/// A function's `locals`, each in full (hir.hir_tree of an `HLocal`).
+fn dump_locals_full(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    let _ = w
+    let _ = pool
+    for l in h.typed_ids(LocalId, r) { t.pending(PendKind.LocalFull(l))? }
+    Ok()
+}
+
+fn dump_fn(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, f: FnId) Abort!void {
+    let _ = w
+    let x = h.func(f)?
+    let m = t.atom_mark()
+    t.add("fn:")?
+    t.add(pool.get(x.name))?
+    t.atom_end(m)
+}
+
+fn dump_extern(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: ExternId) Abort!void {
+    let _ = w
+    let e = h.ext(x)?
+    let m = t.atom_mark()
+    t.add("extern:")?
+    t.add(pool.get(e.name))?
+    t.atom_end(m)
+}
+
+fn dump_callee(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, c: Callee) Abort!void {
+    match c {
+        Callee.Fn(f) => dump_fn(h, w, pool, t, f),
+        Callee.Extern(x) => dump_extern(h, w, pool, t, x),
+    }
+}
+
+fn dump_vtable(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, v: VTableId) Abort!void {
+    let _ = w
+    let x = h.vtable(v)?
+    let m = t.atom_mark()
+    t.add("vtable:")?
+    t.add(pool.get(x.name))?
+    t.atom_end(m)
+}
+
+fn dump_opt_vtable(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, v: ?VTableId) Abort!void {
+    match v {
+        Some(x) => dump_vtable(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_type(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, ty: TypeId) Abort!void {
+    let _ = h
+    t.atom_str(type_text(w, pool, ty))
+}
+
+fn dump_opt_type(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, ty: ?TypeId) Abort!void {
+    match ty {
+        Some(x) => dump_type(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_types(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for ty in h.typed_ids(TypeId, r) { dump_type(h, w, pool, t, ty)? }
+    t.close()
+}
+
+fn dump_span(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, sp: Span) Abort!void {
+    let _ = h
+    let _ = pool
+    let m = t.atom_mark()
+    add_span(w, t, sp)?
+    t.atom_end(m)
+}
+
+fn dump_opt_span(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, sp: ?Span) Abort!void {
+    match sp {
+        Some(x) => dump_span(h, w, pool, t, x),
+        None => t.atom_str("_"),
+    }
+}
+
+fn dump_str(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, s: Text) Abort!void {
+    let _ = h
+    let _ = w
+    let m = t.atom_mark()
+    add_json(t, pool.get(s))?
+    t.atom_end(m)
+}
+
+fn dump_bytes(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, s: Text) Abort!void {
+    let _ = h
+    let _ = w
+    let m = t.atom_mark()
+    add_bytes(t, pool.get(s))?
+    t.atom_end(m)
+}
+
+fn dump_strs(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: TextRun) Abort!void {
+    t.open()?
+    for s in h.texts_of(r) { dump_str(h, w, pool, t, s)? }
+    t.close()
+}
+
+fn dump_bool(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, b: bool) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    t.atom_str(if b { "true" } else { "false" })
+}
+
+fn dump_int(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, n: i64) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    let m = t.atom_mark()
+    add_i64(t, n)?
+    t.atom_end(m)
+}
+
+fn dump_u64(t: &mut Tree, n: u64) Abort!void {
+    let m = t.atom_mark()
+    add_u128(t, n as u128)?
+    t.atom_end(m)
+}
+
+fn dump_ints(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for n in h.ids_of(r) { dump_int(h, w, pool, t, n as i64)? }
+    t.close()
+}
+
+fn dump_intval(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, v: IntVal) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    let m = t.atom_mark()
+    if v.neg and v.mag != 0 { t.add("-")? }
+    add_u128(t, v.mag)?
+    t.atom_end(m)
+}
+
+// TEMP(8c): float.__repr__ is 8c's shortest repr; std's fmt_f64 differs
+// in spelling (exponents, `.0`).
+fn dump_float(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: f64) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    var buf: [num.F64_BUF]u8 = [0u8] ** num.F64_BUF
+    let s = num.fmt_f64(&mut buf, x)
+    t.atom_str(s)
+}
+
+fn dump_opaque(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, o: Opaque) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    if o.kind == 0 { return t.atom_str("_") }
+    let name = OPAQUE_CLASSES.get(o.kind as usize)?
+    let m = t.atom_mark()
+    t.add("#")?
+    t.add(*name)?
+    t.atom_end(m)
+}
+
+fn is_no_extra(x: VectorExtra) bool {
+    x is VectorExtra.None
+}
+
+fn dump_vector_extra(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: VectorExtra) Abort!void {
+    match x {
+        VectorExtra.None => t.atom_str("_"),
+        VectorExtra.Lanes(r) => dump_ints(h, w, pool, t, r),
+        VectorExtra.Const(o) => dump_opaque(h, w, pool, t, o),
+    }
+}
+
+fn dump_opt_origin(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, o: ?OriginId) Abort!void {
+    let _ = h
+    let _ = w
+    let _ = pool
+    match o {
+        Some(x) => t.pending(PendKind.Origin(x)),
+        None => t.atom_str("_"),
+    }
+}
+
+/// `Kind@LINE:COL` of an expression printed elsewhere (hir.hir_head).
+fn dump_ref_expr(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, e: ExprId) Abort!void {
+    let _ = pool
+    let x = h.expr(e)?
+    let m = t.atom_mark()
+    t.add(expr_class(&x.kind))?
+    t.add("@")?
+    add_span(w, t, x.span)?
+    t.atom_end(m)
+}
+
+fn dump_ref_exprs(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: ExprRun) Abort!void {
+    t.open()?
+    for e in h.exprs_of(r) { dump_ref_expr(h, w, pool, t, e)? }
+    t.close()
+}
+
+/// `HUnrolled.bindings`: `(LINE:COL TYPE)` pairs.
+fn dump_bindings(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for i in h.ids_of(r) {
+        let b = h.span_types.get(i as usize)?
+        t.open()?
+        dump_span(h, w, pool, t, b.span)?
+        dump_type(h, w, pool, t, b.ty)?
+        t.close()?
+    }
+    t.close()
+}
+
+/// `HFunction.thread_entries`: `(STACK LINE:COL "kind")` triples.
+fn dump_thread_entries(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, r: IdRun) Abort!void {
+    t.open()?
+    for i in h.ids_of(r) {
+        let e = h.thread_entries.get(i as usize)?
+        t.open()?
+        dump_u64(t, e.stack)?
+        dump_span(h, w, pool, t, e.call)?
+        dump_str(h, w, pool, t, e.kind)?
+        t.close()?
+    }
+    t.close()
+}
+
+/// The class name of an expression without its `H` (hir.hir_head).
+pub fn expr_class(k: &HExprKind) []u8 {
+    match k {
+        HExprKind.MakeView(v) => match v.view_kind {
+            ViewKind.View => "MakeView",
+            ViewKind.LinearDyn => "MakeLinearDyn",
+            ViewKind.LinearDynView => "LinearDynView",
+        },
+        _ => expr_variant_name(k),
+    }
+}
+
+/// `Kind@LINE:COL` opening a node.
+fn head(w: &DumpView, t: &mut Tree, name: []u8, sp: Span) Abort!void {
+    let m = t.atom_mark()
+    t.add(name)?
+    t.add("@")?
+    add_span(w, t, sp)?
+    t.atom_end(m)
+}
+
+/// Fills pending node `p` (a list) with its HIR node's tree.
+fn hir_tree(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, p: Pend) Abort!void {
+    t.open_at(p.node)?
+    match p.what {
+        PendKind.LocalFull(l) => {
+            let x = h.local(l)?
+            let m = t.atom_mark()
+            t.add("local ")?
+            t.add(pool.get(x.name))?
+            t.add("#")?
+            add_i64(t, x.id)?
+            t.atom_end(m)?
+            dump_type(h, w, pool, t, x.ty)?
+            if x.mutable { t.atom_str("mut")? }
+            if x.is_param { t.atom_str("param")? }
+            if x.topic { t.atom_str("topic")? }
+            if x.hygiene != 0 {
+                let m2 = t.atom_mark()
+                t.add("hygiene=")?
+                add_i64(t, x.hygiene)?
+                t.atom_end(m2)?
+            }
+        },
+        PendKind.Expr(e) => {
+            let x = h.expr(e)?
+            head(w, t, expr_class(&x.kind), x.span)?
+            dump_type(h, w, pool, t, x.ty)?
+            expr_fields(h, w, pool, t, x)?
+        },
+        PendKind.Stmt(s) => {
+            let x = h.stmt(s)?
+            head(w, t, stmt_variant_name(&x.kind), x.span)?
+            stmt_fields(h, w, pool, t, x)?
+        },
+        PendKind.Pat(q) => {
+            let x = h.pat(q)?
+            head(w, t, pat_variant_name(&x.kind), x.span)?
+            dump_type(h, w, pool, t, x.ty)?
+            pat_fields(h, w, pool, t, x)?
+        },
+        PendKind.Arm(a) => {
+            let x = h.arm(a)?
+            head(w, t, "MatchArm", x.span)?
+            fields_HMatchArm(h, w, pool, t, x)?
+        },
+        PendKind.QPart(q) => {
+            let x = h.qpart(q)?
+            match x {
+                HQuotePart.Tok(k) => {
+                    t.atom_str("QuoteTok")?
+                    fields_HQuoteTok(h, w, pool, t, k)?
+                },
+                HQuotePart.Group(g) => {
+                    t.atom_str("QuoteGroup")?
+                    fields_HQuoteGroup(h, w, pool, t, g)?
+                },
+                HQuotePart.Splice(s) => {
+                    head(w, t, "QuoteSplice", s.span)?
+                    fields_HQuoteSplice(h, w, pool, t, s)?
+                },
+                HQuotePart.Repeat(r) => {
+                    t.atom_str("QuoteRepeat")?
+                    fields_HQuoteRepeat(h, w, pool, t, r)?
+                },
+            }
+        },
+        PendKind.Origin(o) => {
+            let x = h.origin(o)?
+            t.atom_str("MacroOrigin")?
+            fields_MacroOrigin(h, w, pool, t, x)?
+        },
+        PendKind.Func(f) => {
+            let x = h.func(f)?
+            t.atom_str("fn")?
+            dump_str(h, w, pool, t, x.name)?
+            fields_HFunction(h, w, pool, t, x)?
+        },
+    }
+    t.close()
+}
+
+/// Expands every pending node of `t` (a work list, no recursion).
+fn hir_expand(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree) Abort!void {
+    loop {
+        let p = t.work.pop() ?? break
+        hir_tree(h, w, pool, t, p)?
+    }
+    Ok()
+}
+
+/// A top-level entry `(NAME "text")`.
+fn named_text(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, name: []u8, s: Text) Abort!void {
+    t.open()?
+    t.atom_str(name)?
+    dump_str(h, w, pool, t, s)?
+    t.close()
+}
+
+/// Builds the top-level entries of the dump, in `HProgram` order, each
+/// printed by `emit` as soon as it is built.
+fn program_trees(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    prog: &HProgram,
+    t: &mut Tree,
+    out: &mut List(u8),
+) Abort!void {
+    for f in h.typed_ids(FnId, prog.functions) {
+        t.clear()
+        t.pending(PendKind.Func(f))?
+        emit(h, w, pool, t, out)?
+    }
+    for x in h.ids_of(prog.externs) {
+        let e = h.ext(ExternId.try_from(x)?)?
+        t.clear()
+        t.open()?
+        t.atom_str("extern")?
+        dump_str(h, w, pool, t, e.name)?
+        dump_types(h, w, pool, t, e.params)?
+        dump_type(h, w, pool, t, e.ret)?
+        if e.variadic { t.atom_str("variadic")? }
+        if pool.get(e.abi) != "c" {
+            named_text(h, w, pool, t, "abi", e.abi)?
+        }
+        if e.stack_hint != -1 {
+            t.open()?
+            t.atom_str("stack_hint")?
+            dump_int(h, w, pool, t, e.stack_hint)?
+            t.close()?
+        }
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for s in h.typed_ids(TypeId, prog.structs) {
+        t.clear()
+        t.open()?
+        t.atom_str("struct")?
+        dump_type(h, w, pool, t, s)?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    if prog.main is Some(f) {
+        let x = h.func(f)?
+        t.clear()
+        named_text(h, w, pool, t, "main", x.name)?
+        emit(h, w, pool, t, out)?
+    }
+    if prog.link_libs.len > 0 {
+        t.clear()
+        t.open()?
+        t.atom_str("link_libs")?
+        for s in h.texts_of(prog.link_libs) { dump_str(h, w, pool, t, s)? }
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for e in h.typed_ids(TypeId, prog.enums) {
+        t.clear()
+        t.open()?
+        t.atom_str("enum")?
+        dump_type(h, w, pool, t, e)?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    if not prog.lowerable {
+        t.clear()
+        t.open()?
+        t.atom_str("lowerable")?
+        t.atom_str("false")?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for f in h.typed_ids(FnId, prog.prechecks) {
+        t.clear()
+        t.open()?
+        t.atom_str("precheck")?
+        t.pending(PendKind.Func(f))?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for v in h.ids_of(prog.vtables) {
+        let vt = h.vtable(VTableId.try_from(v)?)?
+        t.clear()
+        t.open()?
+        t.atom_str("vtable")?
+        dump_str(h, w, pool, t, vt.name)?
+        dump_type(h, w, pool, t, vt.concrete)?
+        t.open()?
+        t.atom_str("methods")?
+        for f in h.typed_ids(FnId, vt.methods) { dump_fn(h, w, pool, t, f)? }
+        t.close()?
+        t.open()?
+        t.atom_str("method_names")?
+        for s in h.texts_of(vt.method_names) { dump_str(h, w, pool, t, s)? }
+        t.close()?
+        t.open()?
+        t.atom_str("consts")?
+        for c in h.exprs_of(vt.consts) { dump_expr(h, w, pool, t, c)? }
+        t.close()?
+        t.open()?
+        t.atom_str("const_names")?
+        for s in h.texts_of(vt.const_names) { dump_str(h, w, pool, t, s)? }
+        t.close()?
+        t.open()?
+        t.atom_str("embeds")?
+        for e in h.ids_of(vt.embeds) { dump_vtable(h, w, pool, t, VTableId.try_from(e)?)? }
+        t.close()?
+        if vt.has_consumers {
+            t.open()?
+            t.atom_str("consumers")?
+            for f in h.typed_ids(FnId, vt.consumers) { dump_fn(h, w, pool, t, f)? }
+            t.close()?
+            t.open()?
+            t.atom_str("consumer_names")?
+            for s in h.texts_of(vt.consumer_names) { dump_str(h, w, pool, t, s)? }
+            t.close()?
+        }
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for i in h.ids_of(prog.tests) {
+        let ts = h.test(i)?
+        t.clear()
+        t.open()?
+        t.atom_str("test")?
+        dump_str(h, w, pool, t, ts.name)?
+        dump_str(h, w, pool, t, ts.module)?
+        dump_fn(h, w, pool, t, ts.function)?
+        dump_span(h, w, pool, t, ts.span)?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    if prog.test_main is Some(f) {
+        let x = h.func(f)?
+        t.clear()
+        named_text(h, w, pool, t, "test_main", x.name)?
+        emit(h, w, pool, t, out)?
+    }
+    for f in h.typed_ids(FnId, prog.pub_const_fns) {
+        let x = h.func(f)?
+        t.clear()
+        named_text(h, w, pool, t, "pub_const_fn", x.name)?
+        emit(h, w, pool, t, out)?
+    }
+    for i in h.ids_of(prog.embedded_files) {
+        let e = h.embedded.get(i as usize)?
+        t.clear()
+        t.open()?
+        t.atom_str("embedded_file")?
+        dump_str(h, w, pool, t, e.path)?
+        dump_u64(t, e.size)?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    for b in h.exprs_of(prog.const_unsafe_blocks) {
+        t.clear()
+        t.open()?
+        t.atom_str("const_unsafe_block")?
+        dump_ref_expr(h, w, pool, t, b)?
+        t.close()?
+        emit(h, w, pool, t, out)?
+    }
+    Ok()
+}
+
+/// Expands, measures and prints the tree in `t` (node 0) and a newline.
+fn emit(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, out: &mut List(u8)) Abort!void {
+    hir_expand(h, w, pool, t)?
+    measure(t)?
+    format_pretty(t, 0, HIR_DUMP_WIDTH, out)?
+    out.push(10)
+}
+
+// TEMP(8e): parser.FlatTree / format_flat / format_pretty are 8e's; this
+// is a port of the same algorithms over `Tree`, replaced by 8e's.
+
+/// Sets every list's `width` (2 + its children's + the spaces between),
+/// children before parents (an explicit post-order stack).
+fn measure(t: &mut Tree) Abort!void {
+    if t.nodes.len() == 0 { return Ok() }
+    // (node, children visited) pairs.
+    defer var stack = List(u64).init(t.alloc)
+    stack.push(0)?
+    loop {
+        let top = stack.pop() ?? break
+        let n = (top >> 32).truncate(u32)
+        let done = top & 1
+        let node = *t.nodes.get(n as usize)?
+        if node.atom { continue }
+        if done == 0 {
+            stack.push(((n as u64) << 32) | 1)?
+            for k in kids_of(t, node) { stack.push((k as u64) << 32)? }
+            continue
+        }
+        var wd: u32 = 2
+        for k in kids_of(t, node) {
+            let c = t.nodes.get(k as usize)?
+            wd +%= c.width
+        }
+        if node.len > 1 { wd +%= node.len - 1 }
+        let m = t.nodes.get_mut(n as usize)?
+        m.width = wd
+    }
+    Ok()
+}
+
+fn kids_of(t: &Tree, n: TNode) []u32 {
+    let a = n.start as usize
+    t.kids.as_slice().slice(a, a + (n.len as usize)) ?? &NO_U32
+}
+
+/// Appends node `k`'s one-line spelling (FlatTree.flat).
+fn flat(t: &Tree, k: u32, out: &mut List(u8), stack: &mut List(u64)) Abort!void {
+    stack.push((k as u64) << 32)?
+    loop {
+        let top = stack.pop() ?? break
+        let n = (top >> 32).truncate(u32)
+        let pos = (top & 4294967295).truncate(u32)
+        let node = *t.nodes.get(n as usize)?
+        if node.atom {
+            let a = node.start as usize
+            let b = t.bytes.as_slice().slice(a, a + (node.len as usize))
+                ?? return Err(Abort.Internal)
+            out.extend_from_slice(b)?
+            continue
+        }
+        if pos == 0 { out.push(40)? }
+        if pos >= node.len {
+            out.push(41)?
+            continue
+        }
+        if pos > 0 { out.push(32)? }
+        stack.push(((n as u64) << 32) | ((pos +% 1) as u64))?
+        let kid = kids_of(t, node).get(pos as usize)?
+        stack.push((*kid as u64) << 32)?
+    }
+    Ok()
+}
+
+/// A pretty-printer step: node, indent, position (-1: not begun).
+const PStep = struct {
+    n: u32,
+    ind: u32,
+    pos: i64,
+}
+
+/// parser.format_pretty: a list that fits in `width` columns from `indent`
+/// on one line, else its first child after the `(` and each other on a
+/// line of its own, indented two more.
+fn format_pretty(t: &Tree, indent: u32, width: u32, out: &mut List(u8)) Abort!void {
+    defer var stack = List(PStep).init(t.alloc)
+    defer var fstack = List(u64).init(t.alloc)
+    pretty_walk(t, indent, width, out, &mut stack, &mut fstack)
+}
+
+fn pretty_walk(
+    t: &Tree,
+    indent: u32,
+    width: u32,
+    out: &mut List(u8),
+    stack: &mut List(PStep),
+    fstack: &mut List(u64),
+) Abort!void {
+    stack.push(PStep { n: 0, ind: indent, pos: -1 })?
+    loop {
+        let s = stack.pop() ?? break
+        let node = *t.nodes.get(s.n as usize)?
+        var pos = s.pos
+        if pos < 0 {
+            if node.atom or (s.ind as u64) + (node.width as u64) <= (width as u64) {
+                flat(t, s.n, out, fstack)?
+                continue
+            }
+            out.push(40)?
+            pos = 0
+        }
+        if pos >= (node.len as i64) {
+            out.push(41)?
+            continue
+        }
+        stack.push(PStep { n: s.n, ind: s.ind, pos: pos + 1 })?
+        let kid = *kids_of(t, node).get(pos.truncate(usize))?
+        if pos == 0 {
+            stack.push(PStep { n: kid, ind: s.ind +% 1, pos: -1 })?
+        } else {
+            out.push(10)?
+            for i in 0..s.ind +% 2 {
+                out.push(32)?
+            }
+            stack.push(PStep { n: kid, ind: s.ind +% 2, pos: -1 })?
+        }
+    }
+    Ok()
+}
+
+/// `check --dump-hir`: one pretty-printed S-expression per top-level entry
+/// of `prog` (`program_trees`), appended to `out`; docs/internals/index.md has
+/// the format.
+pub fn format_program(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    prog: &HProgram,
+    out: &mut List(u8),
+) Abort!void {
+    defer var t = Tree.init(h.alloc)
+    program_trees(h, w, pool, prog, &mut t, out)
+}
+
+// BEGIN field printers (plain source; they were once generated).
+/// The class name of an expression without its `H` (hir.hir_head).
+fn expr_variant_name(k: &HExprKind) []u8 {
+    match k {
+        HExprKind.IntLit(_) => "IntLit",
+        HExprKind.FloatLit(_) => "FloatLit",
+        HExprKind.NullLit => "NullLit",
+        HExprKind.BoolLit(_) => "BoolLit",
+        HExprKind.StrLit(_) => "StrLit",
+        HExprKind.VoidLit => "VoidLit",
+        HExprKind.LocalRef(_) => "LocalRef",
+        HExprKind.FnRef(_) => "FnRef",
+        HExprKind.ExternRef(_) => "ExternRef",
+        HExprKind.Field(_) => "Field",
+        HExprKind.Index(_) => "Index",
+        HExprKind.Deref(_) => "Deref",
+        HExprKind.AddrOf(_) => "AddrOf",
+        HExprKind.RawAddr(_) => "RawAddr",
+        HExprKind.MakeSlice(_) => "MakeSlice",
+        HExprKind.Subslice(_) => "Subslice",
+        HExprKind.TupleLit(_) => "TupleLit",
+        HExprKind.ArrayLit(_) => "ArrayLit",
+        HExprKind.ArrayRepeat(_) => "ArrayRepeat",
+        HExprKind.BitCast(_) => "BitCast",
+        HExprKind.Static(_) => "Static",
+        HExprKind.ComptimeBuiltin(_) => "ComptimeBuiltin",
+        HExprKind.TypeValue(_) => "TypeValue",
+        HExprKind.TypeExpr(_) => "TypeExpr",
+        HExprKind.TypeOp(_) => "TypeOp",
+        HExprKind.DynCall(_) => "DynCall",
+        HExprKind.Reflect(_) => "Reflect",
+        HExprKind.Quote(_) => "Quote",
+        HExprKind.Meta(_) => "Meta",
+        HExprKind.IntrinsicCall(_) => "IntrinsicCall",
+        HExprKind.VectorOp(_) => "VectorOp",
+        HExprKind.MetaValue(_) => "MetaValue",
+        HExprKind.Opaque(_) => "Opaque",
+        HExprKind.MakeEnum(_) => "MakeEnum",
+        HExprKind.ErrWiden(_) => "ErrWiden",
+        HExprKind.ErrorName(_) => "ErrorName",
+        HExprKind.Match(_) => "Match",
+        HExprKind.IndexGet(_) => "IndexGet",
+        HExprKind.SliceGet(_) => "SliceGet",
+        HExprKind.IntConvert(_) => "IntConvert",
+        HExprKind.NumConvert(_) => "NumConvert",
+        HExprKind.CheckedArith(_) => "CheckedArith",
+        HExprKind.IntOp(_) => "IntOp",
+        HExprKind.Call(_) => "Call",
+        HExprKind.CallIndirect(_) => "CallIndirect",
+        HExprKind.Binary(_) => "Binary",
+        HExprKind.Unary(_) => "Unary",
+        HExprKind.Cast(_) => "Cast",
+        HExprKind.Coerce(_) => "Coerce",
+        HExprKind.MakeView(_) => "MakeView",
+        HExprKind.CallView(_) => "CallView",
+        HExprKind.ViewConst(_) => "ViewConst",
+        HExprKind.Upcast(_) => "Upcast",
+        HExprKind.StructLit(_) => "StructLit",
+        HExprKind.Block(_) => "Block",
+        HExprKind.If(_) => "If",
+        HExprKind.Loop(_) => "Loop",
+        HExprKind.While(_) => "While",
+        HExprKind.For(_) => "For",
+        HExprKind.Unrolled(_) => "Unrolled",
+        HExprKind.Break(_) => "Break",
+        HExprKind.Continue(_) => "Continue",
+        HExprKind.Return(_) => "Return",
+    }
+}
+
+/// The class name of a statement without its `H`.
+fn stmt_variant_name(k: &HStmtKind) []u8 {
+    match k {
+        HStmtKind.Let(_) => "Let",
+        HStmtKind.Assign(_) => "Assign",
+        HStmtKind.ExprStmt(_) => "ExprStmt",
+        HStmtKind.Defer(_) => "Defer",
+        HStmtKind.ErrDefer(_) => "ErrDefer",
+    }
+}
+
+/// The class name of a pattern without its `H`.
+fn pat_variant_name(k: &HPatKind) []u8 {
+    match k {
+        HPatKind.Bind(_) => "PatBind",
+        HPatKind.Lit(_) => "PatLit",
+        HPatKind.Str(_) => "PatStr",
+        HPatKind.Variant(_) => "PatVariant",
+        HPatKind.Wild => "PatWild",
+        HPatKind.Tuple(_) => "PatTuple",
+        HPatKind.Struct(_) => "PatStruct",
+        HPatKind.View(_) => "PatView",
+    }
+}
+
+// The fields of an expression.
+fn expr_fields(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: &HExpr) Abort!void {
+    match &x.kind {
+        HExprKind.IntLit(n) => {
+            dump_intval(h, w, pool, t, n.value)?
+            if n.is_char {
+                t.open()?
+                t.atom_str("is_char")?
+                dump_bool(h, w, pool, t, n.is_char)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.FloatLit(n) => {
+            dump_float(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HExprKind.NullLit => Ok(),
+        HExprKind.BoolLit(n) => {
+            dump_bool(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HExprKind.StrLit(n) => {
+            dump_bytes(h, w, pool, t, n.value)?
+            if n.origin.len > 0 {
+                t.open()?
+                t.atom_str("origin")?
+                dump_str(h, w, pool, t, n.origin)?
+                t.close()?
+            }
+            if n.shared.len > 0 {
+                t.open()?
+                t.atom_str("shared")?
+                dump_strs(h, w, pool, t, n.shared)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.VoidLit => Ok(),
+        HExprKind.LocalRef(n) => {
+            dump_local(h, w, pool, t, n.local)?
+            Ok()
+        },
+        HExprKind.FnRef(n) => {
+            dump_fn(h, w, pool, t, n.func)?
+            Ok()
+        },
+        HExprKind.ExternRef(n) => {
+            dump_extern(h, w, pool, t, n.ext)?
+            Ok()
+        },
+        HExprKind.Field(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_int(h, w, pool, t, n.index)?
+            dump_str(h, w, pool, t, n.name)?
+            Ok()
+        },
+        HExprKind.Index(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_expr(h, w, pool, t, n.index)?
+            if n.reported {
+                t.open()?
+                t.atom_str("reported")?
+                dump_bool(h, w, pool, t, n.reported)?
+                t.close()?
+            }
+            if n.list {
+                t.open()?
+                t.atom_str("list")?
+                dump_bool(h, w, pool, t, n.list)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Deref(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            if n.raw_owned {
+                t.open()?
+                t.atom_str("raw_owned")?
+                dump_bool(h, w, pool, t, n.raw_owned)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.AddrOf(n) => {
+            dump_expr(h, w, pool, t, n.place)?
+            dump_bool(h, w, pool, t, n.mut_)?
+            Ok()
+        },
+        HExprKind.RawAddr(n) => {
+            dump_expr(h, w, pool, t, n.place)?
+            Ok()
+        },
+        HExprKind.MakeSlice(n) => {
+            dump_expr(h, w, pool, t, n.ptr)?
+            dump_int(h, w, pool, t, n.start)?
+            dump_int(h, w, pool, t, n.length)?
+            Ok()
+        },
+        HExprKind.Subslice(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_opt_expr(h, w, pool, t, n.lo)?
+            dump_opt_expr(h, w, pool, t, n.hi)?
+            Ok()
+        },
+        HExprKind.TupleLit(n) => {
+            dump_exprs(h, w, pool, t, n.elems)?
+            Ok()
+        },
+        HExprKind.ArrayLit(n) => {
+            dump_exprs(h, w, pool, t, n.elems)?
+            Ok()
+        },
+        HExprKind.ArrayRepeat(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_int(h, w, pool, t, n.count)?
+            Ok()
+        },
+        HExprKind.BitCast(n) => {
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HExprKind.Static(n) => {
+            dump_opaque(h, w, pool, t, n.obj)?
+            Ok()
+        },
+        HExprKind.ComptimeBuiltin(n) => {
+            dump_str(h, w, pool, t, n.name)?
+            dump_exprs(h, w, pool, t, n.args)?
+            if n.type_arg.is_some() {
+                t.open()?
+                t.atom_str("type_arg")?
+                dump_opt_type(h, w, pool, t, n.type_arg)?
+                t.close()?
+            }
+            if n.at.is_some() {
+                t.open()?
+                t.atom_str("at")?
+                dump_opt_span(h, w, pool, t, n.at)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.TypeValue(n) => {
+            dump_type(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HExprKind.TypeExpr(n) => {
+            dump_opaque(h, w, pool, t, n.node)?
+            dump_opaque(h, w, pool, t, n.scope)?
+            dump_opaque(h, w, pool, t, n.module)?
+            if n.owner.is_some() {
+                t.open()?
+                t.atom_str("owner")?
+                dump_opt_type(h, w, pool, t, n.owner)?
+                t.close()?
+            }
+            if n.locals.len > 0 {
+                t.open()?
+                t.atom_str("locals")?
+                dump_locals(h, w, pool, t, n.locals)?
+                t.close()?
+            }
+            if n.exported {
+                t.open()?
+                t.atom_str("exported")?
+                dump_bool(h, w, pool, t, n.exported)?
+                t.close()?
+            }
+            if n.package_exported {
+                t.open()?
+                t.atom_str("package_exported")?
+                dump_bool(h, w, pool, t, n.package_exported)?
+                t.close()?
+            }
+            if n.result {
+                t.open()?
+                t.atom_str("result")?
+                dump_bool(h, w, pool, t, n.result)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.TypeOp(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            if n.operands.len > 0 {
+                t.open()?
+                t.atom_str("operands")?
+                dump_exprs(h, w, pool, t, n.operands)?
+                t.close()?
+            }
+            if n.length.is_some() {
+                t.open()?
+                t.atom_str("length")?
+                dump_opt_expr(h, w, pool, t, n.length)?
+                t.close()?
+            }
+            if n.mut_ {
+                t.open()?
+                t.atom_str("mut")?
+                dump_bool(h, w, pool, t, n.mut_)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.DynCall(n) => {
+            dump_opaque(h, w, pool, t, n.template)?
+            if n.args.len > 0 {
+                t.open()?
+                t.atom_str("args")?
+                dump_exprs(h, w, pool, t, n.args)?
+                t.close()?
+            }
+            if n.param_types.len > 0 {
+                t.open()?
+                t.atom_str("param_types")?
+                dump_types(h, w, pool, t, n.param_types)?
+                t.close()?
+            }
+            if n.runtime.len > 0 {
+                t.open()?
+                t.atom_str("runtime")?
+                dump_exprs(h, w, pool, t, n.runtime)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Reflect(n) => {
+            dump_str(h, w, pool, t, n.member)?
+            dump_expr(h, w, pool, t, n.operand)?
+            if n.arg.is_some() {
+                t.open()?
+                t.atom_str("arg")?
+                dump_opt_expr(h, w, pool, t, n.arg)?
+                t.close()?
+            }
+            if n.module.kind != 0 {
+                t.open()?
+                t.atom_str("module")?
+                dump_opaque(h, w, pool, t, n.module)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Quote(n) => {
+            dump_qparts(h, w, pool, t, n.parts)?
+            Ok()
+        },
+        HExprKind.Meta(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_exprs(h, w, pool, t, n.args)?
+            if n.kind.len > 0 {
+                t.open()?
+                t.atom_str("kind")?
+                dump_str(h, w, pool, t, n.kind)?
+                t.close()?
+            }
+            if n.ctx.len > 0 {
+                t.open()?
+                t.atom_str("ctx")?
+                dump_str(h, w, pool, t, n.ctx)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.IntrinsicCall(n) => {
+            dump_str(h, w, pool, t, n.name)?
+            dump_exprs(h, w, pool, t, n.args)?
+            if n.type_arg.is_some() {
+                t.open()?
+                t.atom_str("type_arg")?
+                dump_opt_type(h, w, pool, t, n.type_arg)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.VectorOp(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_exprs(h, w, pool, t, n.args)?
+            if not is_no_extra(n.extra) {
+                t.open()?
+                t.atom_str("extra")?
+                dump_vector_extra(h, w, pool, t, n.extra)?
+                t.close()?
+            }
+            if n.site.is_some() {
+                t.open()?
+                t.atom_str("site")?
+                dump_opt_span(h, w, pool, t, n.site)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.MetaValue(n) => {
+            dump_opaque(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HExprKind.Opaque(n) => {
+            if n.reads.len > 0 {
+                t.open()?
+                t.atom_str("reads")?
+                dump_exprs(h, w, pool, t, n.reads)?
+                t.close()?
+            }
+            if n.moves.len > 0 {
+                t.open()?
+                t.atom_str("moves")?
+                dump_exprs(h, w, pool, t, n.moves)?
+                t.close()?
+            }
+            if n.forget.is_some() {
+                t.open()?
+                t.atom_str("forget")?
+                dump_opt_expr(h, w, pool, t, n.forget)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.MakeEnum(n) => {
+            dump_int(h, w, pool, t, n.variant)?
+            dump_opt_expr(h, w, pool, t, n.payload)?
+            Ok()
+        },
+        HExprKind.ErrWiden(n) => {
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HExprKind.ErrorName(n) => {
+            dump_str(h, w, pool, t, n.name)?
+            Ok()
+        },
+        HExprKind.Match(n) => {
+            dump_expr(h, w, pool, t, n.scrutinee)?
+            dump_arms(h, w, pool, t, n.arms)?
+            dump_span(h, w, pool, t, n.match_span)?
+            if n.ref_mode.len > 0 {
+                t.open()?
+                t.atom_str("ref_mode")?
+                dump_str(h, w, pool, t, n.ref_mode)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.IndexGet(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_expr(h, w, pool, t, n.index)?
+            Ok()
+        },
+        HExprKind.SliceGet(n) => {
+            dump_expr(h, w, pool, t, n.base)?
+            dump_expr(h, w, pool, t, n.lo)?
+            dump_expr(h, w, pool, t, n.hi)?
+            Ok()
+        },
+        HExprKind.IntConvert(n) => {
+            dump_str(h, w, pool, t, n.kind)?
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HExprKind.NumConvert(n) => {
+            dump_str(h, w, pool, t, n.kind)?
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HExprKind.CheckedArith(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_expr(h, w, pool, t, n.lhs)?
+            dump_expr(h, w, pool, t, n.rhs)?
+            Ok()
+        },
+        HExprKind.IntOp(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_exprs(h, w, pool, t, n.args)?
+            Ok()
+        },
+        HExprKind.Call(n) => {
+            dump_callee(h, w, pool, t, n.func)?
+            dump_exprs(h, w, pool, t, n.args)?
+            Ok()
+        },
+        HExprKind.CallIndirect(n) => {
+            dump_expr(h, w, pool, t, n.callee)?
+            dump_exprs(h, w, pool, t, n.args)?
+            Ok()
+        },
+        HExprKind.Binary(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_expr(h, w, pool, t, n.lhs)?
+            dump_expr(h, w, pool, t, n.rhs)?
+            if n.op_span.is_some() {
+                t.open()?
+                t.atom_str("op_span")?
+                dump_opt_span(h, w, pool, t, n.op_span)?
+                t.close()?
+            }
+            if n.compound.len > 0 {
+                t.open()?
+                t.atom_str("compound")?
+                dump_str(h, w, pool, t, n.compound)?
+                t.close()?
+            }
+            if n.help.len > 0 {
+                t.open()?
+                t.atom_str("help")?
+                dump_str(h, w, pool, t, n.help)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Unary(n) => {
+            dump_str(h, w, pool, t, n.op)?
+            dump_expr(h, w, pool, t, n.operand)?
+            Ok()
+        },
+        HExprKind.Cast(n) => {
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HExprKind.Coerce(n) => {
+            dump_expr(h, w, pool, t, n.expr)?
+            dump_str(h, w, pool, t, n.kind)?
+            if n.checked {
+                t.open()?
+                t.atom_str("checked")?
+                dump_bool(h, w, pool, t, n.checked)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.MakeView(n) => {
+            dump_expr(h, w, pool, t, n.ref_)?
+            dump_opt_vtable(h, w, pool, t, n.table)?
+            Ok()
+        },
+        HExprKind.CallView(n) => {
+            dump_expr(h, w, pool, t, n.view)?
+            dump_int(h, w, pool, t, n.slot)?
+            dump_exprs(h, w, pool, t, n.args)?
+            dump_type(h, w, pool, t, n.iface)?
+            dump_str(h, w, pool, t, n.name)?
+            dump_bool(h, w, pool, t, n.mut_)?
+            if n.params.len > 0 {
+                t.open()?
+                t.atom_str("params")?
+                dump_types(h, w, pool, t, n.params)?
+                t.close()?
+            }
+            if n.is_unsafe {
+                t.open()?
+                t.atom_str("is_unsafe")?
+                dump_bool(h, w, pool, t, n.is_unsafe)?
+                t.close()?
+            }
+            if n.consumes {
+                t.open()?
+                t.atom_str("consumes")?
+                dump_bool(h, w, pool, t, n.consumes)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.ViewConst(n) => {
+            dump_expr(h, w, pool, t, n.view)?
+            dump_int(h, w, pool, t, n.index)?
+            dump_str(h, w, pool, t, n.name)?
+            Ok()
+        },
+        HExprKind.Upcast(n) => {
+            dump_expr(h, w, pool, t, n.view)?
+            if n.path.len > 0 {
+                t.open()?
+                t.atom_str("path")?
+                dump_ints(h, w, pool, t, n.path)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.StructLit(n) => {
+            dump_type(h, w, pool, t, n.struct_)?
+            dump_exprs(h, w, pool, t, n.fields)?
+            if n.union_member != -1 {
+                t.open()?
+                t.atom_str("union_member")?
+                dump_int(h, w, pool, t, n.union_member)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Block(n) => {
+            dump_stmts(h, w, pool, t, n.stmts)?
+            dump_opt_expr(h, w, pool, t, n.tail)?
+            dump_span(h, w, pool, t, n.end_span)?
+            if n.is_unsafe {
+                t.open()?
+                t.atom_str("is_unsafe")?
+                dump_bool(h, w, pool, t, n.is_unsafe)?
+                t.close()?
+            }
+            if n.macro_origin.is_some() {
+                t.open()?
+                t.atom_str("macro_origin")?
+                dump_opt_origin(h, w, pool, t, n.macro_origin)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.If(n) => {
+            dump_expr(h, w, pool, t, n.cond)?
+            dump_expr(h, w, pool, t, n.then)?
+            dump_opt_expr(h, w, pool, t, n.else_)?
+            dump_span(h, w, pool, t, n.if_span)?
+            if n.dead_then {
+                t.open()?
+                t.atom_str("dead_then")?
+                dump_bool(h, w, pool, t, n.dead_then)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Loop(n) => {
+            dump_expr(h, w, pool, t, n.body)?
+            dump_span(h, w, pool, t, n.kw_span)?
+            Ok()
+        },
+        HExprKind.While(n) => {
+            dump_expr(h, w, pool, t, n.cond)?
+            dump_expr(h, w, pool, t, n.body)?
+            dump_span(h, w, pool, t, n.kw_span)?
+            Ok()
+        },
+        HExprKind.For(n) => {
+            dump_str(h, w, pool, t, n.kind)?
+            dump_opt_expr(h, w, pool, t, n.iterable)?
+            dump_opt_expr(h, w, pool, t, n.lo)?
+            dump_opt_expr(h, w, pool, t, n.hi)?
+            dump_type(h, w, pool, t, n.elem)?
+            dump_pat(h, w, pool, t, n.pattern)?
+            dump_opt_pat(h, w, pool, t, n.index_pat)?
+            dump_str(h, w, pool, t, n.mode)?
+            dump_expr(h, w, pool, t, n.body)?
+            dump_span(h, w, pool, t, n.kw_span)?
+            if n.var_ty.is_some() {
+                t.open()?
+                t.atom_str("var_ty")?
+                dump_opt_type(h, w, pool, t, n.var_ty)?
+                t.close()?
+            }
+            if n.hidden.is_some() {
+                t.open()?
+                t.atom_str("hidden")?
+                dump_opt_local(h, w, pool, t, n.hidden)?
+                t.close()?
+            }
+            if pool.get(n.via).len > 0 {
+                t.open()?
+                t.atom_str("via")?
+                dump_str(h, w, pool, t, n.via)?
+                t.close()?
+            }
+            if n.step.is_some() {
+                t.open()?
+                t.atom_str("step")?
+                dump_opt_expr(h, w, pool, t, n.step)?
+                t.close()?
+            }
+            if n.close is Some(cs) {
+                t.open()?
+                t.atom_str("close")?
+                t.pending(PendKind.Stmt(cs))?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Unrolled(n) => {
+            dump_exprs(h, w, pool, t, n.blocks)?
+            dump_span(h, w, pool, t, n.kw_span)?
+            if n.labels.len > 0 {
+                t.open()?
+                t.atom_str("labels")?
+                dump_strs(h, w, pool, t, n.labels)?
+                t.close()?
+            }
+            if n.bindings.len > 0 {
+                t.open()?
+                t.atom_str("bindings")?
+                dump_bindings(h, w, pool, t, n.bindings)?
+                t.close()?
+            }
+            Ok()
+        },
+        HExprKind.Break(n) => {
+            dump_opt_expr(h, w, pool, t, n.value)?
+            dump_ref_expr(h, w, pool, t, n.target)?
+            Ok()
+        },
+        HExprKind.Continue(n) => {
+            dump_ref_expr(h, w, pool, t, n.target)?
+            Ok()
+        },
+        HExprKind.Return(n) => {
+            dump_opt_expr(h, w, pool, t, n.value)?
+            if n.error_exit {
+                t.open()?
+                t.atom_str("error_exit")?
+                dump_bool(h, w, pool, t, n.error_exit)?
+                t.close()?
+            }
+            Ok()
+        },
+    }
+}
+
+// The fields of a statement (hir.hir_fields_tree).
+fn stmt_fields(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: &HStmt) Abort!void {
+    match &x.kind {
+        HStmtKind.Let(n) => {
+            dump_pat(h, w, pool, t, n.pattern)?
+            dump_expr(h, w, pool, t, n.init)?
+            Ok()
+        },
+        HStmtKind.Assign(n) => {
+            dump_expr(h, w, pool, t, n.place)?
+            dump_expr(h, w, pool, t, n.value)?
+            if n.compound {
+                t.open()?
+                t.atom_str("compound")?
+                dump_bool(h, w, pool, t, n.compound)?
+                t.close()?
+            }
+            if n.raw_owned {
+                t.open()?
+                t.atom_str("raw_owned")?
+                dump_bool(h, w, pool, t, n.raw_owned)?
+                t.close()?
+            }
+            Ok()
+        },
+        HStmtKind.ExprStmt(n) => {
+            dump_expr(h, w, pool, t, n.expr)?
+            Ok()
+        },
+        HStmtKind.Defer(n) => {
+            dump_expr(h, w, pool, t, n.body)?
+            Ok()
+        },
+        HStmtKind.ErrDefer(n) => {
+            dump_expr(h, w, pool, t, n.call)?
+            dump_exprs(h, w, pool, t, n.named)?
+            dump_span(h, w, pool, t, n.kw_span)?
+            dump_bool(h, w, pool, t, n.every_exit)?
+            Ok()
+        },
+    }
+}
+
+// The fields of a pattern (hir.hir_fields_tree).
+fn pat_fields(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, x: &HPattern) Abort!void {
+    match &x.kind {
+        HPatKind.Bind(n) => {
+            dump_local(h, w, pool, t, n.local)?
+            Ok()
+        },
+        HPatKind.Lit(n) => {
+            dump_intval(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HPatKind.Str(n) => {
+            dump_expr(h, w, pool, t, n.value)?
+            Ok()
+        },
+        HPatKind.Variant(n) => {
+            dump_int(h, w, pool, t, n.variant)?
+            dump_opt_pat(h, w, pool, t, n.sub)?
+            Ok()
+        },
+        HPatKind.Wild => Ok(),
+        HPatKind.Tuple(n) => {
+            dump_pats(h, w, pool, t, n.elems)?
+            if n.drain_item {
+                t.open()?
+                t.atom_str("drain_item")?
+                dump_bool(h, w, pool, t, n.drain_item)?
+                t.close()?
+            }
+            Ok()
+        },
+        HPatKind.Struct(n) => {
+            dump_type(h, w, pool, t, n.struct_)?
+            dump_pats(h, w, pool, t, n.fields)?
+            Ok()
+        },
+        HPatKind.View(n) => {
+            dump_local(h, w, pool, t, n.local)?
+            dump_expr(h, w, pool, t, n.call)?
+            dump_opt_pat(h, w, pool, t, Some(n.sub))?
+            Ok()
+        },
+    }
+}
+
+// The fields of HMatchArm (hir.hir_fields_tree).
+fn fields_HMatchArm(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, arm: &HMatchArm) Abort!void {
+    dump_pats(h, w, pool, t, arm.pats)?
+    dump_expr(h, w, pool, t, arm.body)?
+    Ok()
+}
+
+// The fields of HQuoteTok (hir.hir_fields_tree).
+fn fields_HQuoteTok(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, q: &HQuoteTok) Abort!void {
+    dump_opaque(h, w, pool, t, q.tok)?
+    Ok()
+}
+
+// The fields of HQuoteGroup (hir.hir_fields_tree).
+fn fields_HQuoteGroup(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    t: &mut Tree,
+    q: &HQuoteGroup,
+) Abort!void {
+    dump_str(h, w, pool, t, q.delim)?
+    dump_qparts(h, w, pool, t, q.parts)?
+    dump_opaque(h, w, pool, t, q.open_tok)?
+    dump_opaque(h, w, pool, t, q.close_tok)?
+    Ok()
+}
+
+// The fields of HQuoteSplice (hir.hir_fields_tree).
+fn fields_HQuoteSplice(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    t: &mut Tree,
+    q: &HQuoteSplice,
+) Abort!void {
+    dump_expr(h, w, pool, t, q.expr)?
+    dump_str(h, w, pool, t, q.kind)?
+    if q.nl_before {
+        t.open()?
+        t.atom_str("nl_before")?
+        dump_bool(h, w, pool, t, q.nl_before)?
+        t.close()?
+    }
+    Ok()
+}
+
+// The fields of HQuoteRepeat (hir.hir_fields_tree).
+fn fields_HQuoteRepeat(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    t: &mut Tree,
+    q: &HQuoteRepeat,
+) Abort!void {
+    dump_qparts(h, w, pool, t, q.parts)?
+    dump_exprs(h, w, pool, t, q.drivers)?
+    dump_locals(h, w, pool, t, q.elems)?
+    dump_span(h, w, pool, t, q.open_span)?
+    dump_span(h, w, pool, t, q.close_span)?
+    Ok()
+}
+
+// The fields of MacroOrigin (hir.hir_fields_tree).
+fn fields_MacroOrigin(
+    h: &Hir,
+    w: &DumpView,
+    pool: &Pool,
+    t: &mut Tree,
+    o: &MacroOrigin,
+) Abort!void {
+    dump_str(h, w, pool, t, o.macro)?
+    dump_span(h, w, pool, t, o.def_span)?
+    dump_span(h, w, pool, t, o.call)?
+    if o.keyword.is_some() {
+        t.open()?
+        t.atom_str("keyword")?
+        dump_opt_span(h, w, pool, t, o.keyword)?
+        t.close()?
+    }
+    Ok()
+}
+
+// The fields of HFunction (hir.hir_fields_tree).
+fn fields_HFunction(h: &Hir, w: &DumpView, pool: &Pool, t: &mut Tree, f: &HFunction) Abort!void {
+    dump_str(h, w, pool, t, f.symbol)?
+    dump_locals(h, w, pool, t, f.params)?
+    dump_type(h, w, pool, t, f.ret)?
+    dump_opt_expr(h, w, pool, t, f.body)?
+    if f.is_unsafe {
+        t.open()?
+        t.atom_str("is_unsafe")?
+        dump_bool(h, w, pool, t, f.is_unsafe)?
+        t.close()?
+    }
+    if f.is_pub {
+        t.open()?
+        t.atom_str("is_pub")?
+        dump_bool(h, w, pool, t, f.is_pub)?
+        t.close()?
+    }
+    if f.is_export {
+        t.open()?
+        t.atom_str("is_export")?
+        dump_bool(h, w, pool, t, f.is_export)?
+        t.close()?
+    }
+    if f.c_abi {
+        t.open()?
+        t.atom_str("c_abi")?
+        dump_bool(h, w, pool, t, f.c_abi)?
+        t.close()?
+    }
+    if f.c_symbol.len > 0 {
+        t.open()?
+        t.atom_str("c_symbol")?
+        dump_str(h, w, pool, t, f.c_symbol)?
+        t.close()?
+    }
+    if f.owner.is_some() {
+        t.open()?
+        t.atom_str("owner")?
+        dump_opt_type(h, w, pool, t, f.owner)?
+        t.close()?
+    }
+    if f.locals.len > 0 {
+        t.open()?
+        t.atom_str("locals")?
+        dump_locals_full(h, w, pool, t, f.locals)?
+        t.close()?
+    }
+    if f.closure_of.is_some() {
+        t.open()?
+        t.atom_str("closure_of")?
+        dump_opt_type(h, w, pool, t, f.closure_of)?
+        t.close()?
+    }
+    if f.max_depth != 0 {
+        t.open()?
+        t.atom_str("max_depth")?
+        dump_int(h, w, pool, t, f.max_depth)?
+        t.close()?
+    }
+    if f.recursive_span.is_some() {
+        t.open()?
+        t.atom_str("recursive_span")?
+        dump_opt_span(h, w, pool, t, f.recursive_span)?
+        t.close()?
+    }
+    if f.name_span.is_some() {
+        t.open()?
+        t.atom_str("name_span")?
+        dump_opt_span(h, w, pool, t, f.name_span)?
+        t.close()?
+    }
+    if f.unsafe_context {
+        t.open()?
+        t.atom_str("unsafe_context")?
+        dump_bool(h, w, pool, t, f.unsafe_context)?
+        t.close()?
+    }
+    if f.instance_text.len > 0 {
+        t.open()?
+        t.atom_str("instance_text")?
+        dump_str(h, w, pool, t, f.instance_text)?
+        t.close()?
+    }
+    if f.instance_short.len > 0 {
+        t.open()?
+        t.atom_str("instance_short")?
+        dump_str(h, w, pool, t, f.instance_short)?
+        t.close()?
+    }
+    if f.precheck {
+        t.open()?
+        t.atom_str("precheck")?
+        dump_bool(h, w, pool, t, f.precheck)?
+        t.close()?
+    }
+    if f.precheck_params.len > 0 {
+        t.open()?
+        t.atom_str("precheck_params")?
+        dump_strs(h, w, pool, t, f.precheck_params)?
+        t.close()?
+    }
+    if f.instance_notes.len > 0 {
+        t.open()?
+        t.atom_str("instance_notes")?
+        dump_strs(h, w, pool, t, f.instance_notes)?
+        t.close()?
+    }
+    if f.unavailable_linear {
+        t.open()?
+        t.atom_str("unavailable_linear")?
+        dump_bool(h, w, pool, t, f.unavailable_linear)?
+        t.close()?
+    }
+    if f.defn_partial {
+        t.open()?
+        t.atom_str("defn_partial")?
+        dump_bool(h, w, pool, t, f.defn_partial)?
+        t.close()?
+    }
+    if f.macro_origin.is_some() {
+        t.open()?
+        t.atom_str("macro_origin")?
+        dump_opt_origin(h, w, pool, t, f.macro_origin)?
+        t.close()?
+    }
+    if f.unsafe_blocks.len > 0 {
+        t.open()?
+        t.atom_str("unsafe_blocks")?
+        dump_ref_exprs(h, w, pool, t, f.unsafe_blocks)?
+        t.close()?
+    }
+    if f.test_name.len > 0 {
+        t.open()?
+        t.atom_str("test_name")?
+        dump_str(h, w, pool, t, f.test_name)?
+        t.close()?
+    }
+    if f.thread_spawn.len > 0 {
+        t.open()?
+        t.atom_str("thread_spawn")?
+        dump_str(h, w, pool, t, f.thread_spawn)?
+        t.close()?
+    }
+    if f.result_below > 0 {
+        t.open()?
+        t.atom_str("result_below")?
+        dump_int(h, w, pool, t, f.result_below as i64)?
+        t.close()?
+    }
+    if f.thread_start {
+        t.open()?
+        t.atom_str("thread_start")?
+        dump_bool(h, w, pool, t, f.thread_start)?
+        t.close()?
+    }
+    if f.thread_entries.len > 0 {
+        t.open()?
+        t.atom_str("thread_entries")?
+        dump_thread_entries(h, w, pool, t, f.thread_entries)?
+        t.close()?
+    }
+    if f.target_features.len > 0 {
+        t.open()?
+        t.atom_str("target_features")?
+        dump_strs(h, w, pool, t, f.target_features)?
+        t.close()?
+    }
+    if f.foreign_target {
+        t.open()?
+        t.atom_str("foreign_target")?
+        dump_bool(h, w, pool, t, f.foreign_target)?
+        t.close()?
+    }
+    Ok()
+}
+
+// END field printers
+
+test "hir ids carry the niche: ?ExprId is 4 bytes" {
+    testing.expect((?ExprId).size == 4 and (?StmtId).size == 4 and (?PatId).size == 4)?
+    testing.expect((?LocalId).size == 4 and (?FnId).size == 4 and (?OriginId).size == 4)?
+    testing.expect(ExprId.niche == Some(u32.MAX))?
+}

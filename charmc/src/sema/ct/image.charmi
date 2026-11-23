@@ -1,0 +1,217 @@
+// ct.image: static objects as codegen lays them out (phase 8q; charmi0
+// comptime.py 4233-4326): little-endian bytes, zero padding, and pointer
+// relocations (offset, target object).
+
+import diagnostics.Abort
+import diagnostics.oom
+import sema.ct.canon
+import sema.ct.memory
+import sema.ct.memory.Target
+import sema.ct.value
+import sema.ct.value.ObjId
+import sema.ct.value.Value
+import sema.ct.value.Values
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import support.fbits
+import support.ids.TypeId
+
+/// A pointer at `off` of the image to the first byte of `target`.
+pub const Reloc = struct {
+    pub off: i128,
+    pub target: Target,
+}
+
+fn set_le(buf: &mut List(u8), off: i128, v: u128, n: i128) void {
+    for k in 0..n {
+        let sh = u32.try_from(k *% 8) ?? 0
+        let b = if sh < 128 { (v >> sh).truncate(u8) } else { 0u8 }
+        if usize.try_from(off +% k) is Some(i) and buf.get_mut(i) is Some(c) {
+            *c = b
+        }
+    }
+}
+
+/// The bytes of static object `o` (into `buf`) and its relocations.
+pub fn static_image(
+    vs: &mut Values,
+    ts: &mut Types,
+    o: ObjId,
+    buf: &mut List(u8),
+    relocs: &mut List(Reloc),
+) Abort!void {
+    let r = vs.obj(o)
+    var size = types.size_of(ts, r.ty)?
+    if size < 0 { size = 0 }
+    for k in 0..size {
+        buf.push(0)?
+    }
+    if r.has_data {
+        var i: u32 = 0
+        while i < r.data_len {
+            let b = vs.data_byte(&r, i as i64) ?? 0
+            set_le(buf, i as i128, b as u128, 1)
+            i +%= 1
+        }
+        return Ok()
+    }
+    write_image(vs, ts, buf, relocs, 0, r.value, r.ty)
+}
+
+@recursive(max_depth = 4096)
+pub fn write_image(
+    vs: &mut Values,
+    ts: &mut Types,
+    buf: &mut List(u8),
+    relocs: &mut List(Reloc),
+    off: i128,
+    v: Value,
+    ty0: TypeId,
+) Abort!void {
+    var ty = ty0
+    if ts.kind(ty) is Ty.Range(r) {
+        ty = r.base
+    }
+    match ts.kind(ty) {
+        Ty.Int(_) => {
+            let size = types.size_of(ts, ty)?
+            let n: u128 = match v {
+                Value.Int(i) => vs.ints.bits128(i) ?? 0,
+                _ => 0,
+            }
+            set_le(buf, off, n, size)
+        },
+        Ty.Bool => {
+            let b: u128 = match v {
+                Value.Bool(true) => 1,
+                _ => 0,
+            }
+            set_le(buf, off, b, 1)
+        },
+        Ty.Float(bits) => {
+            let f = match v {
+                Value.Float(f) => f,
+                _ => 0.0,
+            }
+            if bits == 32 {
+                set_le(buf, off, fbits.f32_bits(f) as u128, 4)
+            } else {
+                set_le(buf, off, fbits.f64_bits(f) as u128, 8)
+            }
+        },
+        Ty.Ref(_) => match v {
+            Value.Ref(r) => relocs.push(Reloc {
+                off: off,
+                target: memory.pointer_target(vs, r.obj)
+            })?,
+            _ => {},
+        },
+        Ty.Slice(_) => match v {
+            Value.Slice(s) => {
+                if s.obj is Some(o) and (s.length > 0 or vs.obj(o).has_data) {
+                    relocs.push(Reloc {
+                        off: off,
+                        target: memory.pointer_target(vs, o)
+                    })?
+                }
+                let len = u64.try_from(s.length) ?? 0
+                set_le(buf, off +% 8, len as u128, 8)
+            },
+            _ => {},
+        },
+        Ty.RawPtr(_) => {},
+        Ty.Vector(_) => {
+            defer var data = buf.new_like()
+            memory.value_bytes(vs, ts, v, ty, &mut data)?
+            var i: usize = 0
+            for b in data.as_slice() {
+                set_le(buf, off +% (i as i128), b as u128, 1)
+                i +%= 1
+            }
+        },
+        Ty.Array(a) => match v {
+            Value.Agg(id) => {
+                let stride = types.size_of(ts, a.elem)?
+                let r = vs.agg_of(id)
+                for k in 0..r.len {
+                    let x = vs.elem(id, k as i64)
+                    write_image(vs, ts, buf, relocs, off +% (k as i128) *% stride, x, a.elem)?
+                }
+            },
+            _ => {},
+        },
+        Ty.Struct(_) => write_fields(vs, ts, buf, relocs, off, v, ty)?,
+        Ty.Tuple(_) => write_fields(vs, ts, buf, relocs, off, v, ty)?,
+        Ty.Enum(_) => match v {
+            Value.Enum(id) => {
+                let e = vs.enum_of(id)
+                let kk = u32.try_from(e.variant) ?? 0
+                let niche = match ts.enum_of(ty) {
+                    Some(info) => info.niche,
+                    None => false,
+                }
+                if niche {
+                    if kk == types.SOME_VARIANT and types.variant_payload(ts, ty, kk) is Some(pt) {
+                        write_image(vs, ts, buf, relocs, off, e.payload, pt)?
+                    }
+                    return Ok()
+                }
+                if types.int_niche(ts, ty) is Some(n) {
+                    // `?Id` (D-1711): the payload, or the niche value for `None`.
+                    let pt = types.variant_payload(ts, ty, types.SOME_VARIANT)
+                        ?? return Err(Abort.Internal)
+                    if kk == types.SOME_VARIANT {
+                        return write_image(vs, ts, buf, relocs, off, e.payload, pt)
+                    }
+                    let bits: u128 = if n.neg { 0 -% n.mag } else { n.mag }
+                    set_le(buf, off, bits, types.size_of(ts, pt)?)
+                    return Ok()
+                }
+                let lay = types.enum_layout(ts, ty)? ?? return Err(Abort.Internal)
+                let tsize = types.size_of(ts, lay.tag)?
+                set_le(buf, off, types.stored_tag(ts, ty, kk).bit_cast(u128), tsize)
+                match (types.variant_payload(ts, ty, kk), e.payload) {
+                    (None, _) => {},
+                    (Some(_), Value.Uninit) => {},
+                    (Some(pt), pv) => write_image(
+                        vs,
+                        ts,
+                        buf,
+                        relocs,
+                        off +% lay.payload_offset,
+                        pv,
+                        pt,
+                    )?,
+                }
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+@recursive(max_depth = 4096)
+fn write_fields(
+    vs: &mut Values,
+    ts: &mut Types,
+    buf: &mut List(u8),
+    relocs: &mut List(Reloc),
+    off: i128,
+    v: Value,
+    ty: TypeId,
+) Abort!void {
+    let Value.Agg(id) = v else { return Ok() }
+    defer var offs = List(i128).init(buf.alloc)
+    memory.field_offsets(ts, ty, &mut offs)?
+    let r = vs.agg_of(id)
+    for i in 0..r.len {
+        let fo = *(offs.get(i as usize) ?? break)
+        let x = vs.elem(id, i as i64)
+        let et = canon.elem_type(ts, ty, i)
+        write_image(vs, ts, buf, relocs, off +% fo, x, et)?
+    }
+    Ok()
+}

@@ -1,0 +1,4880 @@
+// linearity: the linearity checker over CIR (phase 8n; a port of
+// charmi0/linearity.py, whose module docstring states the model: L001-L006,
+// L009, L011, L012, D003).
+//
+// Port notes (scratch/HANDOFF-8n.md, checklist item 2):
+// - States live in one flat `States` store: slot `b` is block `b`'s
+//   out-state, then `init`, `work` and `tmp`.  charmi0's copy-on-write rows
+//   (D-288) are a speed-up only: a join of rows that are all equal gives the
+//   same row and moved-at spans as charmi0's shared-row shortcut, so the
+//   states (and so the diagnostics) are the same.
+// - Tracked's path memos (D-288) are not kept: the queries scan the
+//   local's nodes.
+// - The round-robin `sweep`, `check_against_sweep` and
+//   `CHARMI_DATAFLOW_CHECK` are not ported (item 7 replaces them).
+
+// (Not ported: the cross-check mode above.)
+
+import build.checkcache
+import build.checkkey
+import checkers.checkthreads
+import checkers.dataflow
+import checkers.dataflow.RoundQueue
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Label
+import diagnostics.Pool
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.lexer
+import middle.cir
+import middle.cir.BasicBlock
+import middle.cir.Cir
+import middle.cir.Function
+import middle.cir.Inst
+import middle.cir.Operand
+import middle.cir.Place
+import middle.cir.Proj
+import middle.cir.Rvalue
+import middle.cir.Terminator
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.testing
+import support.ids.TypeId
+
+pub const UNINIT: u8 = 0
+pub const LIVE: u8 = 1
+pub const MOVED: u8 = 2
+
+pub const MAX_NODE_DEPTH: u32 = 64
+
+pub const MAX_ROUNDS: u64 = 10000
+
+// The longest place path (field / element indices before a deref) the
+// checker handles; a longer one is I001.
+const MAX_PATH: u32 = 160
+
+/// A field / element index path (charmi0's `tuple[int, ...]`).
+pub const Path = struct {
+    pub xs: [160]u32,
+    pub len: u32,
+}
+
+fn empty_path() Path { Path { xs: [0u32] ** 160, len: 0 } }
+
+fn path_slice(p: &Path) []u32 { p.xs.slice(0, p.len as usize) ?? &[] }
+
+fn path_push(p: &mut Path, x: u32) Abort!void {
+    if p.len >= MAX_PATH { return Err(Abort.Internal) }
+    let i = p.len as usize
+    if i < 160 { p.xs[i] = x }
+    p.len +%= 1
+    Ok()
+}
+
+/// Path `a` is a prefix of (or equal to) path `b`.
+pub fn is_prefix(a: []u32, b: []u32) bool {
+    if a.len > b.len { return false }
+    for i in 0..a.len {
+        let x = a.get(i) ?? return false
+        let y = b.get(i) ?? return false
+        if *x != *y { return false }
+    }
+    true
+}
+
+fn path_eq(a: []u32, b: []u32) bool { a.len == b.len and is_prefix(a, b) }
+
+/// The field / element-index path of `place` up to its first deref or
+/// enum payload projection, and whether the place goes through a deref.
+pub fn place_path(c: &Cir, place: Place, out: &mut Path) Abort!bool {
+    out.len = 0
+    let ps = c.proj_list(place)
+    for i in 0..ps.len {
+        let p = *ps.get(i)?
+        match p {
+            Proj.Deref => return Ok(true),
+            Proj.Variant(_) => {
+                for j in i +% 1..ps.len {
+                    if *ps.get(j)? is Proj.Deref {
+                        return Ok(true)
+                    }
+                }
+                return Ok(false)
+            },
+            Proj.Field(f) => path_push(out, f.index)?,
+            Proj.Index(x) => path_push(out, x.index)?,
+        }
+    }
+    Ok(false)
+}
+
+/// The last dereference on `place`'s path is of a raw pointer (D-150).
+pub fn in_raw_memory(c: &Cir, ts: &mut Types, f: &Function, place: Place) Abort!bool {
+    let loc = c.local(f, place.local)?
+    var ty = loc.ty
+    var raw = false
+    for p in c.proj_list(place) {
+        if p is Proj.Deref {
+            raw = match ts.kind(ty) {
+                Ty.RawPtr(_) => true,
+                _ => false,
+            }
+        }
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    Ok(raw)
+}
+
+/// `place` reaches into an enum payload before any deref.
+pub fn in_payload(c: &Cir, place: Place) bool {
+    for p in c.proj_list(place) {
+        match p {
+            Proj.Deref => return false,
+            Proj.Variant(_) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+// -- place names --------------------------------------------------------------
+
+/// (capture field index, captured by borrow) if `place` starts with
+/// `(*self).<capture>` where `self` is a closure call's receiver.
+pub fn closure_capture(c: &Cir, ts: &Types, f: &Function, place: Place) ?(TypeId, u32, bool) {
+    let params = c.params(f)
+    let p0id = *(params.get(0) ?? return None)
+    if place.local.raw() != p0id or place.proj.len < 2 { return None }
+    let loc = c.local(f, place.local) ?? return None
+    let st = match ts.kind(loc.ty) {
+        Ty.Ref(r) => r.to,
+        _ => return None,
+    }
+    let ci = ts.closure_of(st) ?? return None
+    let ps = c.proj_list(place)
+    match *(ps.get(0) ?? return None) {
+        Proj.Deref => {},
+        _ => return None,
+    }
+    let idx = match *(ps.get(1) ?? return None) {
+        Proj.Field(fl) => fl.index,
+        _ => return None,
+    }
+    if idx >= ts.field_count(st) { return None }
+    let modes = ts.closure_modes(ci)
+    let borrow = match modes.get(idx as usize) {
+        Some(m) => match *m {
+            types.CaptureMode.Move => false,
+            _ => true,
+        },
+        None => false,
+    }
+    Some((st, idx, borrow))
+}
+
+/// The projections of `place` from `k` on are more derefs of references
+/// followed by a field or element.
+pub fn auto_derefs(c: &Cir, ts: &mut Types, ty0: TypeId, place: Place, k0: usize) Abort!bool {
+    let ps = c.proj_list(place)
+    var ty = ty0
+    var k = k0
+    while k < ps.len {
+        let p = *ps.get(k)?
+        match p {
+            Proj.Deref => {},
+            _ => break,
+        }
+        match ts.kind(ty) {
+            Ty.Ref(_) => {},
+            _ => return Ok(false),
+        }
+        ty = cir.projected_type(ts, ty, p)?
+        k +%= 1
+    }
+    match ps.get(k) {
+        Some(p) => match *p {
+            Proj.Field(_) => Ok(true),
+            Proj.Index(_) => Ok(true),
+            _ => Ok(false),
+        },
+        None => Ok(false),
+    }
+}
+
+fn starts_with_star(s: []u8) bool {
+    match s.get(0) {
+        Some(b) => *b == b'*',
+        None => false,
+    }
+}
+
+/// The source-like rendering of a place (`t`, `s.a`, `*r`, `(*r).f`) as a
+/// text of `ds`'s pool.
+pub fn place_name(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    f: &Function,
+    place: Place,
+) Abort!Text {
+    var s = List(u8).init(ds.alloc())
+    let r = place_name_in(c, ts, f, place, &mut s)
+    let out = match r {
+        Ok(_) => ds.text(&s),
+        Err(e) => Err(e),
+    }
+    s.deinit()
+    out
+}
+
+fn put(s: &mut List(u8), b: []u8) Abort!void { Ok(s.extend_from_slice(b)?) }
+
+fn put_u32(s: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    var i: usize = 10
+    var x = n
+    while true {
+        i -%= 1
+        if i < 10 { buf[i] = b'0' +% (x % 10).truncate(u8) }
+        x = x / 10
+        if x == 0 or i == 0 { break }
+    }
+    put(s, buf.slice(i, 10) ?? &[])
+}
+
+fn place_name_in(c: &Cir, ts: &mut Types, f: &Function, place: Place, s: &mut List(u8)) Abort!void {
+    let loc = *c.local(f, place.local)?
+    let named = match loc.kind {
+        cir.LocalKind.Temp => false,
+        _ => loc.name.is_some(),
+    }
+    match loc.name {
+        Some(n) => if named { put(s, c.bytes(n))? } else { put(s, "temporary")? },
+        None => put(s, "temporary")?,
+    }
+    var simple = true
+    var start: usize = 0
+    let ps = c.proj_list(place)
+    let first_deref = match ps.get(0) {
+        Some(p) => match *p {
+            Proj.Deref => true,
+            _ => false,
+        },
+        None => false,
+    }
+    if loc.referent is Some(rt) and first_deref {
+        s.clear()
+        put(s, c.bytes(rt))?
+        simple = not starts_with_star(c.bytes(rt))
+        start = 1
+    }
+    if closure_capture(c, ts, f, place) is Some((st, idx, borrow)) {
+        s.clear()
+        let nm = match ts.struct_of(st) {
+            Some(si) => match si.fields.get(idx as usize) {
+                Some(fl) => fl.name,
+                None => diagnostics.EMPTY,
+            },
+            None => diagnostics.EMPTY,
+        }
+        put(s, ts.text(nm))?
+        start = 2
+        if borrow and ps.len > 2 and ps.get(2) is Some(p) and *p is Proj.Deref {
+            start = 3
+        }
+    }
+    var ty = loc.ty
+    for j in 0..start {
+        let p = *ps.get(j)?
+        ty = cir.projected_type(ts, ty, p)?
+    }
+    var k = start
+    while k < ps.len {
+        let p = *ps.get(k)?
+        k +%= 1
+        let pty = ty
+        ty = cir.projected_type(ts, ty, p)?
+        match p {
+            Proj.Deref => {
+                let is_ref = match ts.kind(pty) {
+                    Ty.Ref(_) => true,
+                    _ => false,
+                }
+                if is_ref and auto_derefs(c, ts, ty, place, k)? { continue }
+                let mut_slice = s.as_slice()
+                var tmp = s.new_like()
+                let r = tmp.extend_from_slice(mut_slice)
+                s.clear()
+                let r2 = s.push(42)
+                let r3 = s.extend_from_slice(&tmp)
+                tmp.deinit()
+                r?
+                r2?
+                r3?
+                simple = false
+            },
+            _ => {
+                if not simple {
+                    var tmp = s.new_like()
+                    let r = tmp.extend_from_slice(&s)
+                    s.clear()
+                    let r2 = s.push(40)
+                    let r3 = s.extend_from_slice(&tmp)
+                    let r4 = s.push(41)
+                    tmp.deinit()
+                    r?
+                    r2?
+                    r3?
+                    r4?
+                    simple = true
+                }
+                match p {
+                    Proj.Index(x) => {
+                        put(s, "[")?
+                        put_u32(s, x.index)?
+                        put(s, "]")?
+                    },
+                    Proj.Field(fl) => {
+                        put(s, ".")?
+                        if fl.name.len > 0 {
+                            put(s, c.bytes(fl.name))?
+                        } else {
+                            put_u32(s, fl.index)?
+                        }
+                    },
+                    Proj.Variant(v) => {
+                        put(s, ".")?
+                        if v.name.len > 0 { put(s, c.bytes(v.name))? } else { put_u32(s, v.index)? }
+                    },
+                    Proj.Deref => {},
+                }
+            },
+        }
+    }
+    Ok()
+}
+
+// -- CFG helpers ------------------------------------------------------------------
+
+/// The span an instruction carries.
+pub fn inst_span(i: &Inst) ?Span {
+    match *i {
+        Inst.Assign(a) => a.span,
+        Inst.Call(x) => x.span,
+        Inst.StorageLive(x) => x.span,
+        Inst.StorageDead(x) => x.span,
+        Inst.Discard(x) => x.span,
+        Inst.Destructure(x) => x.span,
+        Inst.IterEnd(x) => x.span,
+        Inst.Forget(x) => x.span,
+        Inst.ErrDeferBegin(x) => x.span,
+        Inst.ErrDeferEnd(x) => x.span,
+    }
+}
+
+/// The span a terminator carries.
+pub fn term_span(t: &Terminator) ?Span {
+    match *t {
+        Terminator.Goto(g) => g.span,
+        Terminator.Branch(b) => b.span,
+        Terminator.Return(r) => r.span,
+        Terminator.Unreachable(u) => u.span,
+    }
+}
+
+pub fn fallback_span(c: &Cir, f: &Function, block: ?&BasicBlock) ?Span {
+    if block is Some(b) {
+        for i in c.inst_list(b) {
+            if inst_span(&i) is Some(s) {
+                return Some(s)
+            }
+        }
+        if b.term is Some(t) and term_span(&t) is Some(s) {
+            return Some(s)
+        }
+    }
+    match f.end_span {
+        Some(s) => Some(s),
+        None => f.span,
+    }
+}
+
+/// Reachable blocks are terminated, and `Unreachable` only follows a call
+/// to a never-returning function (I001 otherwise: a contract violation).
+pub fn check_terminators(c: &Cir, ts: &mut Types, f: &Function, order: []cir.BlockId) Abort!void {
+    for bid in order {
+        let b = c.block(f, bid)?
+        let t = b.term?
+        if t is Terminator.Unreachable(u) {
+            var ok = u.compile_error or u.hint
+            let insts = c.inst_list(b)
+            if insts.len > 0 and
+                insts.get(insts.len -% 1) is Some(last) and
+                *last is Inst.Call(call) and
+                cir.call_ret(c, ts, f, &call)? == types.NEVER {
+                ok = true
+            }
+            if not ok { return Err(Abort.Internal) }
+        }
+    }
+    Ok()
+}
+
+/// `reverse_postorder(fn)` over 8m's CIR: the reachable block ids.
+pub fn block_order(
+    c: &Cir,
+    f: &Function,
+    alloc: Allocator,
+    out: &mut List(cir.BlockId),
+) Abort!void {
+    defer var starts = List(u32).init(alloc)
+    defer var succs = List(u32).init(alloc)
+    defer var order = List(u32).init(alloc)  // `dataflow` numbers nodes with plain `u32`s
+    block_order_in(c, f, alloc, &mut starts, &mut succs, &mut order)?
+    out.clear()
+    for b in order.as_slice() {
+        out.push(cir.BlockId.try_from(b)?)?
+    }
+    Ok()
+}
+
+fn block_order_in(
+    c: &Cir,
+    f: &Function,
+    alloc: Allocator,
+    starts: &mut List(u32),
+    succs: &mut List(u32),
+    out: &mut List(u32),
+) Abort!void {
+    for b in cir.block_ids(f) {
+        starts.push(u32.try_from(succs.len())?)?
+        let bb = c.block(f, b)?
+        let (n, x, y) = cir.successors(&bb.term)
+        if n >= 1 { succs.push(x as u32)? }
+        if n >= 2 { succs.push(y as u32)? }
+    }
+    starts.push(u32.try_from(succs.len())?)?
+    if f.blocks.len == 0 { return Ok() }
+    let cfg = dataflow.Cfg { entry: 0, starts: starts.as_slice(), succs: succs.as_slice() }
+    dataflow.reverse_postorder(alloc, &cfg, out)
+}
+
+// -- tracked locals and their type trees --------------------------------------------
+
+/// A linear type that releases itself with `deinit(self)` (D-252).
+pub fn disposable(ts: &Types, t: TypeId) bool {
+    var has_d = false
+    var has_i = false
+    match ts.struct_of(t) {
+        Some(s) => {
+            for a in s.assoc.as_slice() {
+                if ts.text(a.name) == "DISPOSABLE" { has_d = true }
+                if ts.text(a.name) == "deinit" { has_i = true }
+            }
+        },
+        None => match ts.enum_of(t) {
+            Some(e) => {
+                for a in e.assoc.as_slice() {
+                    if ts.text(a.name) == "DISPOSABLE" { has_d = true }
+                    if ts.text(a.name) == "deinit" { has_i = true }
+                }
+            },
+            None => {},
+        },
+    }
+    has_d and has_i
+}
+
+/// Whether release method `name` of `t` returns an `E!T` (`close(self: Self) E!void`): a
+/// `defer` of it would drop that error (T076), so the help says `errdefer` plus the call with `?` on the success path.
+fn release_returns_result(ts: &Types, t: TypeId, name: Text) bool {
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => (ts.enum_of(t) ?? return false).assoc.as_slice(),
+    }
+    for a in assoc {
+        if ts.text(a.name) == ts.text(name) { return a.release is types.SelfRelease.ReturnsResult }
+    }
+    false
+}
+
+/// The method that releases a value of type `t` (the L001 help, D-2711): the `@release` method, else `deinit` for
+/// a disposable type, else the first `fn name(self: Self)` method returning `void`, else the first returning a value.
+fn release_method(ts: &Types, t: TypeId) ?Text {
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => (ts.enum_of(t) ?? return None).assoc.as_slice(),
+    }
+    if types.marked_release(assoc) is Some(m) { return Some(m) }
+    let want_deinit = disposable(ts, t)
+    var by_value: ?Text = None
+    for a in assoc {
+        if want_deinit {
+            if ts.text(a.name) == "deinit" { return Some(a.name) }
+            continue
+        }
+        match a.release {
+            types.SelfRelease.ReturnsVoid | types.SelfRelease.Marked => return Some(a.name),
+            types.SelfRelease.ReturnsValue |
+                types.SelfRelease.ReturnsResult => if by_value.is_none() {
+                by_value = Some(a.name)
+            },
+            types.SelfRelease.No => {},
+        }
+    }
+    by_value
+}
+
+/// One node of a tracked local's type tree (`path` a run of
+/// `Checker.paths`, `display` a text of `Checker.names`).
+pub const Node = struct {
+    pub path_start: u32,
+    pub path_len: u32,
+    pub ty: TypeId,
+    pub obligation: bool,
+    pub display: Text,
+    pub in_closure: bool,
+    pub shown_ty: TypeId,
+}
+
+/// A local of linear or affine type; its nodes are
+/// `Checker.nodes[first .. first + count]` in preorder.
+pub const Tracked = struct {
+    pub index: u32,
+    pub local: cir.Local,
+    pub linear_: bool,
+    pub named: bool,
+    pub first: u32,
+    pub count: u32,
+}
+
+/// The preorder type tree of `ty` appended to `k.nodes`; `shown` is set
+/// below a closure value.  Depth 0..64: `@recursive(max_depth = 66)`.
+@recursive(max_depth = 66)
+fn build_nodes(
+    k: &mut Checker,
+    ts: &mut Types,
+    ty: TypeId,
+    path: &mut Path,
+    display: Text,
+    depth: u32,
+    shown: ?TypeId,
+) Abort!void {
+    let in_closure = shown.is_some() or ts.closure_of(ty).is_some()
+    let shown_ty = shown ?? ty
+    let deep = depth >= MAX_NODE_DEPTH
+    match ts.kind(ty) {
+        Ty.Struct(_) => if not deep {
+            let declared = match ts.struct_of(ty) {
+                Some(s) => s.declared_linear,
+                None => false,
+            }
+            k.add_node(path, ty, declared, display, in_closure, shown_ty)?
+            var inner = shown
+            if inner.is_none() and ts.closure_of(ty).is_some() { inner = Some(ty) }
+            let n = ts.field_count(ty)
+            for i in 0..n {
+                let fty = ts.field_ty(ty, i)
+                let sub = if inner.is_some() {
+                    display
+                } else {
+                    let fname = match ts.struct_of(ty) {
+                        Some(s) => match s.fields.get(i as usize) {
+                            Some(fl) => fl.name,
+                            None => diagnostics.EMPTY,
+                        },
+                        None => diagnostics.EMPTY,
+                    }
+                    k.sub_name(display, ".", ts.text(fname), 0, false)?
+                }
+                path_push(path, i)?
+                build_nodes(k, ts, fty, path, sub, depth +% 1, inner)?
+                path.len -%= 1
+            }
+            return Ok()
+        },
+        Ty.Tuple(e) => if not deep {
+            k.add_node(path, ty, false, display, in_closure, shown_ty)?
+            for i in 0..e.len {
+                let et = ts.elem(e, i)
+                let sub = if shown.is_some() {
+                    display
+                } else {
+                    k.sub_name(display, ".", "", i, true)?
+                }
+                path_push(path, i)?
+                build_nodes(k, ts, et, path, sub, depth +% 1, shown)?
+                path.len -%= 1
+            }
+            return Ok()
+        },
+        Ty.Array(a) => if not deep and
+            a.length <= types.MAX_TRACKED_ARRAY_LEN and
+            not types.is_copyable(ts, a.elem)? {
+            k.add_node(path, ty, false, display, in_closure, shown_ty)?
+            var i: u32 = 0
+            while (i as u64) < a.length {
+                let sub = if shown.is_some() {
+                    display
+                } else {
+                    k.sub_name(display, "[", "]", i, true)?
+                }
+                path_push(path, i)?
+                build_nodes(k, ts, a.elem, path, sub, depth +% 1, shown)?
+                path.len -%= 1
+                i +%= 1
+            }
+            return Ok()
+        },
+        _ => {},
+    }
+    let lin = types.is_linear(ts, ty)?
+    k.add_node(path, ty, lin, display, in_closure, shown_ty)
+}
+
+// -- dataflow states -----------------------------------------------------------------
+
+/// Columns per `Chunk`.
+const CHUNK: u32 = 64
+
+/// `CHUNK` columns of one state: a status per column and a moved-at span
+/// per node column (a conflict column's span is unused).
+const Chunk = struct {
+    st: [64]u8,
+    at: [64]?Span,
+}
+
+fn blank_chunk() Chunk {
+    let none: ?Span = None
+    Chunk { st: [UNINIT] ** 64, at: [none] ** 64 }
+}
+
+/// Whether two moved-at spans are the same in every field (a write of the
+/// same span is skipped and copies no chunk).
+fn same_span(a: ?Span, b: ?Span) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.file == y.file and
+            x.start == y.start and
+            x.end == y.end and
+            x.expansion == y.expansion,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Every state of one function's check, in slots: per slot, a status and a
+/// moved-at span per node (all tracked locals' nodes in order), a conflict
+/// flag per tracked local, the `errdefer` copy being skipped (-1: none)
+/// and whether the slot holds a state (an out-state computed yet).
+///
+/// A slot's columns (its nodes, then a conflict flag per tracked local) are
+/// cut into chunks of `CHUNK` that slots share and copy on their first
+/// write (charmi0's copy-on-write rows, D-288, per chunk): a copy shares
+/// every chunk and a block's transfer copies the few chunks it changes, so
+/// memory grows with blocks x chunk ids plus the chunks that differ, not
+/// with blocks x nodes (the dense table took 4.6 GB on `charmc test std`).
+pub const States = linear struct {
+    pub nodes: u32,
+    pub tracked: u32,
+    /// Chunks per slot.
+    per: u32,
+    /// Slot `s`'s chunk ids: `rows[s * per ..][..per]`.
+    rows: List(u32),
+    chunks: List(Chunk),
+    /// How many rows name each chunk; a chunk at 0 is in `free`.
+    refs: List(u32),
+    free: List(u32),
+    skipping: List(i64),
+    has: List(bool),
+    /// A chunk copy could not allocate (the setters return nothing):
+    /// `check_alloc` reports it.
+    failed: bool,
+
+    pub fn init(alloc: Allocator, slots: u32, nodes: u32, tracked: u32) Abort!States {
+        var s = States {
+            nodes: nodes,
+            tracked: tracked,
+            per: 0,
+            rows: List(u32).init(alloc),
+            chunks: List(Chunk).init(alloc),
+            refs: List(u32).init(alloc),
+            free: List(u32).init(alloc),
+            skipping: List(i64).init(alloc),
+            has: List(bool).init(alloc),
+            failed: false,
+        }
+        match s.fill(slots) {
+            Ok(_) => Ok(s),
+            Err(e) => {
+                s.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// Every slot names one blank chunk per `CHUNK` columns.
+    fn fill(self: &mut Self, slots: u32) Abort!void {
+        let cols = (self.nodes as usize).checked_add(self.tracked as usize)
+            ?? return Err(Abort.Internal)
+        self.per = u32.try_from((cols +% (CHUNK as usize) -% 1) / (CHUNK as usize))?
+        let total = (slots as usize).checked_mul(self.per as usize) ?? return Err(Abort.Internal)
+        self.chunks.push(blank_chunk())?
+        self.refs.push(u32.try_from(total)?)?
+        // One allocation per list (D-1871), not a doubling per push.
+        self.rows.reserve(total)?
+        self.skipping.reserve(slots as usize)?
+        self.has.reserve(slots as usize)?
+        for i in 0..total {
+            self.rows.push(0)?
+        }
+        for k in 0..slots {
+            self.skipping.push(-1)?
+            self.has.push(false)?
+        }
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let States {
+            nodes: _,
+            tracked: _,
+            per: _,
+            rows,
+            chunks,
+            refs,
+            free,
+            skipping,
+            has,
+            failed: _,
+        } = self
+        rows.deinit()
+        chunks.deinit()
+        refs.deinit()
+        free.deinit()
+        skipping.deinit()
+        has.deinit()
+    }
+
+    /// `Err` when a chunk copy could not allocate.
+    pub fn check_alloc(self: &Self) Abort!void {
+        if self.failed { return Err(Abort.Internal) }
+        Ok()
+    }
+
+    /// The index in `rows` of slot `slot`'s chunk for column `col`.
+    fn row(self: &Self, slot: u32, col: u32) usize {
+        (slot as usize) *% (self.per as usize) +% ((col / CHUNK) as usize)
+    }
+
+    fn chunk(self: &Self, slot: u32, col: u32) ?&Chunk {
+        let id = *(self.rows.get(self.row(slot, col)) ?? return None)
+        self.chunks.get(id as usize)
+    }
+
+    fn col_st(self: &Self, slot: u32, col: u32) u8 {
+        let c = self.chunk(slot, col) ?? return MOVED
+        c.st[(col % CHUNK) as usize]
+    }
+
+    fn col_at(self: &Self, slot: u32, col: u32) ?Span {
+        let c = self.chunk(slot, col) ?? return None
+        c.at[(col % CHUNK) as usize]
+    }
+
+    /// A new chunk holding `c`, named by one row (`None`: out of memory).
+    fn add_chunk(self: &mut Self, c: Chunk) ?u32 {
+        if self.free.pop() is Some(id) {
+            if self.chunks.get_mut(id as usize) is Some(x) { *x = c }
+            if self.refs.get_mut(id as usize) is Some(x) { *x = 1 }
+            return Some(id)
+        }
+        let id = u32.try_from(self.chunks.len()) ?? {
+            self.failed = true
+            return None
+        }
+        if self.chunks.push(c) is Err(_) or self.refs.push(1) is Err(_) {
+            self.failed = true
+            return None
+        }
+        Some(id)
+    }
+
+    fn retain(self: &mut Self, id: u32) void {
+        if self.refs.get_mut(id as usize) is Some(x) { *x +%= 1 }
+    }
+
+    /// One row less names chunk `id`; unnamed, it is reused.
+    fn release(self: &mut Self, id: u32) void {
+        var left: u32 = 1
+        if self.refs.get_mut(id as usize) is Some(x) {
+            if *x > 0 { *x -= 1 }
+            left = *x
+        }
+        if left == 0 and self.free.push(id) is Err(_) { self.failed = true }
+    }
+
+    /// Slot `slot`'s chunk for column `col`, copied first when another
+    /// slot shares it.
+    fn own(self: &mut Self, slot: u32, col: u32) ?&mut Chunk {
+        let r = self.row(slot, col)
+        let id = *(self.rows.get(r) ?? return None)
+        if *(self.refs.get(id as usize) ?? return None) <= 1 {
+            return self.chunks.get_mut(id as usize)
+        }
+        let copy = *(self.chunks.get(id as usize) ?? return None)
+        let fresh = self.add_chunk(copy) ?? return None
+        self.release(id)
+        if self.rows.get_mut(r) is Some(x) { *x = fresh }
+        self.chunks.get_mut(fresh as usize)
+    }
+
+    fn put_st(self: &mut Self, slot: u32, col: u32, v: u8) void {
+        if self.col_st(slot, col) == v { return }
+        if self.own(slot, col) is Some(c) { c.st[(col % CHUNK) as usize] = v }
+    }
+
+    pub fn st(self: &Self, slot: u32, node: u32) u8 {
+        if node >= self.nodes { return MOVED }
+        self.col_st(slot, node)
+    }
+
+    pub fn set_st(self: &mut Self, slot: u32, node: u32, v: u8) void {
+        if node < self.nodes { self.put_st(slot, node, v) }
+    }
+
+    pub fn at(self: &Self, slot: u32, node: u32) ?Span {
+        if node >= self.nodes { return None }
+        self.col_at(slot, node)
+    }
+
+    pub fn set_at(self: &mut Self, slot: u32, node: u32, v: ?Span) void {
+        if node >= self.nodes or same_span(self.col_at(slot, node), v) { return }
+        if self.own(slot, node) is Some(c) { c.at[(node % CHUNK) as usize] = v }
+    }
+
+    pub fn conf(self: &Self, slot: u32, t: u32) bool {
+        t < self.tracked and self.col_st(slot, self.nodes +% t) != 0
+    }
+
+    pub fn set_conf(self: &mut Self, slot: u32, t: u32, v: bool) void {
+        if t < self.tracked { self.put_st(slot, self.nodes +% t, if v { 1 } else { 0 }) }
+    }
+
+    pub fn skip(self: &Self, slot: u32) i64 { *(self.skipping.get(slot as usize) ?? return -1) }
+
+    pub fn set_skip(self: &mut Self, slot: u32, v: i64) void {
+        if self.skipping.get_mut(slot as usize) is Some(x) {
+            *x = v
+        }
+    }
+
+    pub fn holds(self: &Self, slot: u32) bool { *(self.has.get(slot as usize) ?? return false) }
+
+    pub fn set_holds(self: &mut Self, slot: u32, v: bool) void {
+        if self.has.get_mut(slot as usize) is Some(x) {
+            *x = v
+        }
+    }
+
+    /// Slot `to` becomes a copy of slot `from` (it shares `from`'s chunks).
+    pub fn copy(self: &mut Self, from: u32, to: u32) void {
+        let per = self.per as usize
+        for j in 0..per {
+            let r = (to as usize) *% per +% j
+            let a = *(self.rows.get((from as usize) *% per +% j) ?? break)
+            let b = *(self.rows.get(r) ?? break)
+            if a != b {
+                self.retain(a)
+                self.release(b)
+                if self.rows.get_mut(r) is Some(x) { *x = a }
+            }
+        }
+        let s = self.skip(from)
+        self.set_skip(to, s)
+        self.set_holds(to, true)
+    }
+
+    /// The lattice parts of the slots are equal (moved-at spans ignored).
+    pub fn equals(self: &Self, a: u32, b: u32) bool {
+        let per = self.per as usize
+        for j in 0..per {
+            let x = *(self.rows.get((a as usize) *% per +% j) ?? return false)
+            let y = *(self.rows.get((b as usize) *% per +% j) ?? return false)
+            if x != y {
+                let cx = self.chunks.get(x as usize) ?? return false
+                let cy = self.chunks.get(y as usize) ?? return false
+                if not mem.eql(cx.st.slice(0, 64) ?? &[], cy.st.slice(0, 64) ?? &[]) {
+                    return false
+                }
+            }
+        }
+        self.skip(a) == self.skip(b)
+    }
+}
+
+// -- text helpers ----------------------------------------------------------------------
+
+/// `span_text` copied into a text of `ds`'s pool.
+fn span_text_of(ds: &mut Diagnostics, span: ?Span) Abort!Text {
+    var b = List(u8).init(ds.alloc())
+    let r = b.extend_from_slice(span_text(ds, span))
+    let t = match r {
+        Ok(_) => ds.text(&b),
+        Err(_) => Err(Abort.Internal),
+    }
+    b.deinit()
+    t
+}
+
+/// The source text of `span` ("" without one).
+pub fn span_text(ds: &Diagnostics, span: ?Span) []u8 {
+    let s = span ?? return ""
+    let t = ds.file_text(s.file)
+    t.slice(s.start as usize, s.end as usize) ?? ""
+}
+
+fn is_digit(b: u8) bool { b >= b'0' and b <= b'9' }
+
+fn is_alnum(b: u8) bool {
+    is_digit(b) or (b >= b'A' and b <= b'Z') or (b >= b'a' and b <= b'z') or b >= 128
+}
+
+/// `t` or `s.inner.t`, short and on one line.
+pub fn is_simple_path(text: []u8) bool {
+    if text.len == 0 or text.len > 40 { return false }
+    match text.get(0) {
+        Some(b) => if is_digit(*b) { return false },
+        None => return false,
+    }
+    var after_dot = true
+    for ch in text {
+        if ch == b'.' {
+            if after_dot { return false }
+            after_dot = true
+        } else if is_alnum(ch) or ch == b'_' {
+            after_dot = false
+        } else {
+            return false
+        }
+    }
+    not after_dot
+}
+
+fn span_eq(a: ?Span, b: ?Span) bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x.same(&y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// -- the checker -------------------------------------------------------------------
+
+const ReportKey = struct {
+    code: [4]u8,
+    local: i64,
+    span: ?Span,
+    /// The diagnostic reported (`diagnostics.NONE`: none, its `comptime for` iteration was reported already).
+    diag: u32,
+}
+
+/// A later exit where a local an L001 was reported for is still live: one L001 per value names these in a note
+/// (D-2710).
+const FoldedExit = struct {
+    local: i64,
+    span: Span,
+}
+
+/// A local that a `defer <call>` names (`range`: its keyword through the end of its call); the L003
+/// help at a one-branch hand-off names the call (D-2712).
+const DeferName = struct {
+    local: cir.LocalId,
+    range: Span,
+    /// The exit this copy of the `defer` runs at.
+    exit: Span,
+    /// Whether the deferred call has a value (it is discarded): a hand-written copy of it may be a block's value,
+    /// so W010 leaves it alone.
+    valued: bool,
+}
+
+/// The label of each folded exit on the first L001 (`lsp.actions` reads it).
+pub const FOLDED_EXIT_LABEL: []u8 = "also still live here"
+
+/// The primary label of an L001 moved to the earliest of the exits where the value is still live (D-2710).
+const FIRST_EXIT_LABEL: []u8 = "still live here, the first of its exits"
+
+/// One copy of an `errdefer` / `defer <call>` (`id`) and whether it runs.  The copies of one `defer` share `kw`.
+const ErrRun = struct {
+    id: u32,
+    runs: bool,
+    /// The `defer` keyword of a `defer <call>` copy (`None`: an `errdefer`, or a replayed check).
+    kw: ?Span,
+    /// Where the value of a disarmed copy was handed off (`None`: the copy runs, or it is an L012 mix).
+    handoff: ?Span,
+    /// The value handed off at `handoff`.
+    handed: Named,
+}
+
+/// A copy that runs, as a replayed check records it (no W011 data: a function with a warning is not cached).
+fn ran_copy(id: u32) ErrRun {
+    ErrRun { id: id, runs: true, kw: None, handoff: None, handed: Named { ti: 0, node: 0 } }
+}
+
+/// One function's check.  It holds no reference (charmc/CONVENTIONS.md):
+/// the CIR, types and diagnostics are passed to each function.
+pub const Checker = linear struct {
+    pub fid: cir.FnId,
+    pub alloc: Allocator,
+    pub report: bool,
+    pub raw_assign: bool,
+    /// The block being transferred (`cir.NONE`: none).
+    pub cur_block: ?cir.BlockId,
+    reported: List(ReportKey),
+    folded_exits: List(FoldedExit),
+    pub tracked: List(Tracked),
+    pub nodes: List(Node),
+    pub paths: List(u32),
+    pub names: Pool,
+    /// Local id -> tracked index (-1: untracked).
+    index_of: List(i64),
+    pub errdefer_runs: List(ErrRun),
+    /// Block id -> the error exit its `errdefer` copy is lowered at.
+    copy_exit: List(?Span),
+    /// Block id -> the copy there is of a `defer <call>` (D-1620).
+    copy_every: List(bool),
+    /// The source of each `defer <call>` with copies here: its keyword
+    /// through the end of its call (the L004 help, D-1620).
+    defer_ranges: List(Span),
+    defer_names: List(DeferName),
+    /// The hand-written releases reported as W010 (their start).
+    dead_releases: List(Span),
+    topic_spans: List(Span),
+    /// The iterables of `for` loops that consume a linear iterator (the
+    /// L002 help, decisions for-linear-consume).
+    for_consume_spans: List(Span),
+    /// The `comptime for` errors reported already (D-161).
+    unrolled_seen: List(diagnostics.IterKey),
+
+    pub fn init(alloc: Allocator, fid: cir.FnId) Checker {
+        Checker {
+            fid: fid,
+            alloc: alloc,
+            report: false,
+            raw_assign: false,
+            cur_block: None,
+            reported: List(ReportKey).init(alloc),
+            folded_exits: List(FoldedExit).init(alloc),
+            tracked: List(Tracked).init(alloc),
+            nodes: List(Node).init(alloc),
+            paths: List(u32).init(alloc),
+            names: Pool.init(alloc),
+            index_of: List(i64).init(alloc),
+            errdefer_runs: List(ErrRun).init(alloc),
+            copy_exit: List(?Span).init(alloc),
+            copy_every: List(bool).init(alloc),
+            defer_ranges: List(Span).init(alloc),
+            defer_names: List(DeferName).init(alloc),
+            dead_releases: List(Span).init(alloc),
+            topic_spans: List(Span).init(alloc),
+            for_consume_spans: List(Span).init(alloc),
+            unrolled_seen: List(diagnostics.IterKey).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Checker {
+            fid: _,
+            alloc: _,
+            report: _,
+            raw_assign: _,
+            cur_block: _,
+            reported,
+            folded_exits,
+            tracked,
+            nodes,
+            paths,
+            names,
+            index_of,
+            errdefer_runs,
+            copy_exit,
+            copy_every,
+            defer_ranges,
+            defer_names,
+            dead_releases,
+            topic_spans,
+            for_consume_spans,
+            unrolled_seen,
+        } = self
+        reported.deinit()
+        folded_exits.deinit()
+        tracked.deinit()
+        nodes.deinit()
+        paths.deinit()
+        names.deinit()
+        index_of.deinit()
+        errdefer_runs.deinit()
+        copy_exit.deinit()
+        copy_every.deinit()
+        defer_ranges.deinit()
+        defer_names.deinit()
+        dead_releases.deinit()
+        topic_spans.deinit()
+        for_consume_spans.deinit()
+        unrolled_seen.deinit()
+    }
+
+    /// A node (`Node.__init__`): `in_closure` and `shown_ty` come from
+    /// `build_nodes`.
+    fn add_node(
+        self: &mut Self,
+        path: &Path,
+        ty: TypeId,
+        obligation: bool,
+        display: Text,
+        in_closure: bool,
+        shown_ty: TypeId,
+    ) Abort!void {
+        let start = u32.try_from(self.paths.len())?
+        self.paths.extend_from_slice(path_slice(path))?
+        Ok(self.nodes.push(Node {
+                path_start: start,
+                path_len: path.len,
+                ty: ty,
+                obligation: obligation,
+                display: display,
+                in_closure: in_closure,
+                shown_ty: shown_ty,
+            })?)
+    }
+
+    // `display` + `sep` + (`text`, or `n` with `num`) (+ "]" after "[").
+    fn sub_name(
+        self: &mut Self,
+        display: Text,
+        sep: []u8,
+        text: []u8,
+        n: u32,
+        num: bool,
+    ) Abort!Text {
+        var s = List(u8).init(self.alloc)
+        let r = sub_name_in(&self.names, display, sep, text, n, num, &mut s)
+        let t = match r {
+            Ok(_) => self.names.text(&s),
+            Err(e) => Err(e),
+        }
+        s.deinit()
+        t
+    }
+
+    fn tr(self: &Self, ti: u32) Abort!Tracked {
+        Ok(*self.tracked.get(ti as usize)?)
+    }
+
+    fn node(self: &Self, tr: &Tracked, k: u32) Abort!Node {
+        Ok(*self.nodes.get((tr.first +% k) as usize)?)
+    }
+
+    fn node_path(self: &Self, n: &Node) []u32 {
+        let a = n.path_start as usize
+        self.paths.as_slice().slice(a, a +% (n.path_len as usize)) ?? &[]
+    }
+
+    fn index(self: &Self, local: u32) i64 { *(self.index_of.get(local as usize) ?? return -1) }
+
+    fn node_at(self: &Self, tr: &Tracked, path: []u32) i64 {
+        for k in 0..tr.count {
+            if self.nodes.get((tr.first +% k) as usize) is Some(n) and
+                path_eq(self.node_path(n), path) {
+                return k as i64
+            }
+        }
+        -1
+    }
+
+    fn effective_path(self: &Self, tr: &Tracked, path: &Path) Path {
+        var p = *path
+        while p.len > 0 and self.node_at(tr, path_slice(&p)) < 0 { p.len -%= 1 }
+        p
+    }
+
+    /// The nodes of `tr` related to `path` (0: subtree, 1: strict
+    /// ancestors, 2: overlapping) into `out`.
+    fn nodes_rel(self: &Self, tr: &Tracked, path: []u32, rel: u8, out: &mut List(u32)) Abort!void {
+        out.clear()
+        out.reserve(tr.count as usize)?  // one allocation (D-1871)
+        for k in 0..tr.count {
+            let n = self.nodes.get((tr.first +% k) as usize)?
+            let np = self.node_path(n)
+            let hit = match rel {
+                0 => is_prefix(path, np),
+                1 => np.len < path.len and is_prefix(np, path),
+                _ => is_prefix(path, np) or is_prefix(np, path),
+            }
+            if hit { out.push(k)? }
+        }
+        Ok()
+    }
+}
+
+fn sub_name_in(
+    names: &Pool,
+    display: Text,
+    sep: []u8,
+    text: []u8,
+    n: u32,
+    num: bool,
+    s: &mut List(u8),
+) Abort!void {
+    put(s, names.get(display))?
+    put(s, sep)?
+    if num {
+        put_u32(s, n)?
+        if sep == "[" { put(s, "]")? }
+    } else {
+        put(s, text)?
+    }
+    Ok()
+}
+
+/// The slots of the extra states after the blocks' out-states.
+const S_INIT: u32 = 0
+const S_WORK: u32 = 1
+const S_TMP: u32 = 2
+
+fn slot(nb: u32, which: u32) u32 { nb +% which }
+
+/// The per-run context: the store and the block count.
+pub const Run = linear struct {
+    pub states: States,
+    pub nb: u32,
+
+    pub fn deinit(self: Self) void {
+        let Run { states, nb: _ } = self
+        states.deinit()
+    }
+}
+
+/// The length of the keyword `defer`.
+const DEFER_KW_LEN: u32 = 5
+
+/// The `defer` keyword of the source range `r` of a `defer <call>`.
+fn defer_kw_span(r: Span) Span {
+    var kw = r
+    kw.end = r.start +% DEFER_KW_LEN
+    kw
+}
+
+/// The secondary label at a `defer` keyword: its call runs at the scope's exits, not where the error is.
+fn defer_exits_label(ds: &mut Diagnostics, r: Span) Abort!Label {
+    Ok(Label { span: defer_kw_span(r), message: ds.text("this `defer` runs only at the exits")? })
+}
+
+/// The call of the `defer <call>` at `r` (`key.deinit()`), for a help; `None` when it spans lines.
+fn deferred_call_text(ds: &mut Diagnostics, r: Span) Abort!?Text {
+    let all = span_text_of(ds, Some(r))?
+    let src = ds.get_text(all)
+    var from = DEFER_KW_LEN
+    while from < all.len and
+        (*(src.get(from as usize) ?? &0) == b' ' or *(src.get(from as usize) ?? &0) == b'\t') {
+        from +%= 1
+    }
+    for b in src { if b == 10 { return Ok(None) } }
+    if from >= all.len { return Ok(None) }
+    Ok(Some(Text { start: all.start +% from, len: all.len -% from }))
+}
+
+/// The `defer <call>` that names `local` (its keyword through the end of its call), if any.
+fn defer_naming(k: &Checker, local: cir.LocalId) ?Span {
+    for d in k.defer_names.as_slice() {
+        if d.local == local { return Some(d.range) }
+    }
+    None
+}
+
+/// The `defer <call>` naming `local` that is pending at `at`: it comes before `at` in the source and one of its exits
+/// comes after it (not a later `defer`, nor one in a scope that ended before `at`).
+fn pending_defer_naming(k: &Checker, local: cir.LocalId, at: Span) ?Span {
+    for d in k.defer_names.as_slice() {
+        if d.local == local and
+            d.range.file == at.file and
+            d.range.end <= at.start and
+            d.exit.file == at.file and
+            d.exit.start >= at.end {
+            return Some(d.range)
+        }
+    }
+    None
+}
+
+/// Whether the source at `at` (where a value was consumed) is the deferred call `call` itself, `l.deinit()` written
+/// by hand next to `defer l.deinit()`: the `defer` already releases it, so the hand-written release is the mistake.
+fn is_deferred_call_at(ds: &mut Diagnostics, at: ?Span, call: ?Text) Abort!bool {
+    let sp = at ?? return Ok(false)
+    let want = call ?? return Ok(false)
+    var head = sp
+    head.end = sp.start +% want.len
+    let got = span_text_of(ds, Some(head))?
+    Ok(got.len == want.len and mem.eql(ds.get_text(got), ds.get_text(want)))
+}
+
+/// Pushes the help for a hand-written release `call` of `tr`'s node `n` that a `defer` makes redundant.
+fn push_delete_hand_release(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    n: u32,
+    call: Text,
+) Abort!void {
+    ds.push("the `defer` already releases ")?
+    name_of(k, ds, tr, n)?
+    ds.push(" at every exit: delete the explicit `")?
+    ds.push_text(call)?
+    ds.push("` here (decisions D-1620)")
+}
+
+/// Whether the blocks from `region` to `after` (a `defer`'s copy) discard the deferred call's value.
+fn region_discards(c: &Cir, f: &cir.Function, region: cir.BlockId, after: cir.BlockId) bool {
+    for m in cir.blocks_between(region, after) {
+        let rb = c.block(f, m) ?? continue
+        for x in c.inst_list(rb) {
+            if x is Inst.Discard(d) and d.errdefer_ { return true }
+        }
+    }
+    false
+}
+
+/// Whether the blocks from `region` to `after` (a `defer`'s copy) move `local` into a call or an assignment.
+fn region_moves_local(
+    c: &Cir,
+    f: &cir.Function,
+    region: cir.BlockId,
+    after: cir.BlockId,
+    local: cir.LocalId,
+) bool {
+    for m in cir.blocks_between(region, after) {
+        let rb = c.block(f, m) ?? continue
+        for x in c.inst_list(rb) {
+            match x {
+                Inst.Call(call) => {
+                    for op in c.op_list(call.args) {
+                        if op_place(op) is Some((p, true)) and p.local == local { return true }
+                    }
+                },
+                Inst.Assign(a) => {
+                    if a.value is Rvalue.Use(u) and
+                        op_place(u.operand) is Some((p, true)) and
+                        p.local == local {
+                        return true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Builds the tracked locals and the `errdefer` / pipeline tables.
+pub fn setup(k: &mut Checker, c: &Cir, ts: &mut Types) Abort!void {
+    let f = c.func(k.fid)?
+    for _ in cir.block_ids(f) {
+        k.copy_exit.push(None)?
+        k.copy_every.push(false)?
+    }
+    for b in cir.block_ids(f) {
+        let bb = c.block(f, b)?
+        for inst in c.inst_list(bb) {
+            if inst is Inst.ErrDeferBegin(e) and
+                e.exit_span is Some(x) and
+                e.region is Some(region) and
+                e.after is Some(after) {
+                for j in cir.blocks_between(region, after) {
+                    if k.copy_exit.get_mut(j as usize) is Some(s) {
+                        *s = Some(x)
+                    }
+                    if k.copy_every.get_mut(j as usize) is Some(v) {
+                        *v = e.every_exit
+                    }
+                }
+                if e.every_exit and e.span is Some(kw) {
+                    var r = kw
+                    for m in cir.blocks_between(region, after) {
+                        if c.block(f, m) is Some(rb) {
+                            for x in c.inst_list(rb) {
+                                if inst_span(&x) is Some(sp) and
+                                    sp.file == r.file and
+                                    sp.end > r.end {
+                                    r.end = sp.end
+                                }
+                            }
+                        }
+                    }
+                    k.defer_ranges.push(r)?
+                    let valued = region_discards(c, f, region, after)
+                    for pl in c.place_list(e.places) {
+                        // only a `defer` that hands the value on releases it; one that borrows it does not
+                        if region_moves_local(c, f, region, after, pl.local) {
+                            k.defer_names.push(DeferName {
+                                local: pl.local,
+                                range: r,
+                                exit: x,
+                                valued: valued
+                            })?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var i: u32 = 0
+    while i < f.locals.len {
+        k.index_of.push(-1)?
+        i +%= 1
+    }
+    i = 0
+    while i < f.locals.len {
+        let loc = *c.local(f, cir.LocalId.try_from(i)?)?
+        if loc.topic and loc.span is Some(s) {
+            k.topic_spans.push(s)?
+        }
+        let lin = types.is_linear(ts, loc.ty)?
+        if lin and
+            loc.name is Some(nm) and
+            mem.eql(c.bytes(nm), cir.FOR_ITERATOR_NAME) and
+            loc.span is Some(s) {
+            k.for_consume_spans.push(s)?
+        }
+        if lin or types.is_affine(ts, loc.ty)? {
+            let index = u32.try_from(k.tracked.len())?
+            let named = match loc.kind {
+                cir.LocalKind.Temp => false,
+                _ => loc.name.is_some(),
+            }
+            let root = if named {
+                match loc.name {
+                    Some(n) => k.names.text(c.bytes(n))?,
+                    None => k.names.text("_")?,
+                }
+            } else {
+                k.names.text("_")?
+            }
+            let first = u32.try_from(k.nodes.len())?
+            var path = empty_path()
+            build_nodes(k, ts, loc.ty, &mut path, root, 0, None)?
+            let count = u32.try_from(k.nodes.len())? -% first
+            k.tracked.push(Tracked {
+                index: index,
+                local: loc,
+                linear_: lin,
+                named: named,
+                first: first,
+                count: count,
+            })?
+            if k.index_of.get_mut(i as usize) is Some(x) {
+                *x = index as i64
+            }
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+fn initial_state(k: &Checker, sts: &mut States, s: u32) void {
+    for tr in k.tracked.as_slice() {
+        let v = match tr.local.kind {
+            cir.LocalKind.Param => LIVE,
+            _ => UNINIT,
+        }
+        for j in 0..tr.count {
+            sts.set_st(s, tr.first +% j, v)
+            sts.set_at(s, tr.first +% j, None)
+        }
+        sts.set_conf(s, tr.index, false)
+    }
+    sts.set_skip(s, -1)
+    sts.set_holds(s, true)
+}
+
+fn set_conflict(k: &Checker, sts: &mut States, s: u32, ti: u32) Abort!void {
+    let tr = k.tr(ti)?
+    sts.set_conf(s, ti, true)
+    for j in 0..tr.count {
+        sts.set_st(s, tr.first +% j, MOVED)
+    }
+    Ok()
+}
+
+fn reset(k: &Checker, sts: &mut States, s: u32, ti: u32, value: u8) Abort!void {
+    let tr = k.tr(ti)?
+    sts.set_conf(s, ti, false)
+    for j in 0..tr.count {
+        sts.set_st(s, tr.first +% j, value)
+        sts.set_at(s, tr.first +% j, None)
+    }
+    Ok()
+}
+
+fn set_nodes(tr: &Tracked, sts: &mut States, s: u32, nodes: []u32, value: u8) void {
+    for n in nodes {
+        sts.set_st(s, tr.first +% n, value)
+        sts.set_at(s, tr.first +% n, None)
+    }
+}
+
+/// `nodes` were consumed by the use at `span`.
+fn mark_moved(tr: &Tracked, sts: &mut States, s: u32, nodes: []u32, span: ?Span) void {
+    for n in nodes {
+        sts.set_st(s, tr.first +% n, MOVED)
+        sts.set_at(s, tr.first +% n, span)
+    }
+}
+
+/// The "consumed here" label at the use that consumed node `n`.
+fn consumed_label(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    sts: &States,
+    s: u32,
+    n: u32,
+) Abort!?Label {
+    let span = sts.at(s, tr.first +% n) ?? return Ok(None)
+    let m = ds.mark()
+    if tr.named {
+        let nd = k.node(tr, n)?
+        ds.push("`")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("` consumed here")?
+    } else {
+        ds.push("consumed here")?
+    }
+    Ok(Some(Label { span: span, message: ds.since(m) }))
+}
+
+/// The shallowest LIVE obligation nodes among `nodes`, into `out`.
+fn live_obligations(
+    k: &Checker,
+    sts: &States,
+    s: u32,
+    ti: u32,
+    nodes: []u32,
+    out: &mut List(u32),
+) Abort!void {
+    out.clear()
+    let tr = k.tr(ti)?
+    for n in nodes {
+        let nd = k.node(&tr, n)?
+        if not nd.obligation or sts.st(s, tr.first +% n) != LIVE { continue }
+        var covered = false
+        for j in out.as_slice() {
+            let nj = k.node(&tr, j)?
+            if is_prefix(k.node_path(&nj), k.node_path(&nd)) { covered = true }
+        }
+        if not covered { out.push(n)? }
+    }
+    Ok()
+}
+
+fn push_type(ds: &mut Diagnostics, ts: &Types, t: TypeId) Abort!void {
+    var s = List(u8).init(ds.alloc())
+    let r = types.write_type(ts, t, &mut s)
+    let r2 = match r {
+        Ok(_) => ds.push(&s),
+        Err(e) => Err(e),
+    }
+    s.deinit()
+    r2
+}
+
+/// Pushes ``linear value `t.a``` / ``value `r``` / ``linear temporary of
+/// type `T``` onto `ds`'s pool.
+fn describe(k: &Checker, ts: &mut Types, ds: &mut Diagnostics, tr: &Tracked, n: u32) Abort!void {
+    let nd = k.node(tr, n)?
+    let lin = types.is_linear(ts, nd.shown_ty)?
+    if tr.named {
+        ds.push(if lin { "linear value" } else { "value" })?
+        ds.push(" `")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("`")
+    } else {
+        ds.push(if lin { "linear temporary" } else { "temporary" })?
+        ds.push(" of type `")?
+        push_type(ds, ts, nd.shown_ty)?
+        ds.push("`")
+    }
+}
+
+fn any_closure(k: &Checker, tr: &Tracked, nodes: []u32) Abort!bool {
+    for n in nodes {
+        if k.node(tr, n)?.in_closure { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// Pushes ``` `t.a` ``` or "the temporary".
+fn name_of(k: &Checker, ds: &mut Diagnostics, tr: &Tracked, n: u32) Abort!void {
+    if tr.named {
+        let nd = k.node(tr, n)?
+        ds.push("`")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("`")
+    } else {
+        ds.push("the temporary")
+    }
+}
+
+/// What `error` reports beyond its code, message and span.
+const Extra = struct {
+    label: Text,
+    help: ?Text,
+    note: ?Text,
+    note2: ?Text,
+    extra: ?Label,
+    always: bool,
+}
+
+fn ex(label: Text) Extra {
+    Extra { label: label, help: None, note: None, note2: None, extra: None, always: false }
+}
+
+/// Whether an error would be reported now (charmi0 builds the message
+/// and then drops it; charmc does not build it).
+fn reporting(k: &Checker, always: bool) bool { k.report or always }
+
+/// Report unless this is a non-reporting fixpoint round (join errors pass
+/// `always`); each (code, local, span) at most once.
+fn error(
+    k: &mut Checker,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    tr: ?Tracked,
+    span0: ?Span,
+    message: Text,
+    x: Extra,
+) Abort!void {
+    if not k.report and not x.always { return Ok() }
+    let f = c.func(k.fid)?
+    let span = if span0.is_some() { span0 } else { fallback_span(c, f, None) }
+    let local_id: i64 = match tr {
+        Some(t) => t.local.id as i64,
+        None => -1,
+    }
+    var key = ReportKey {
+        code: diagnostics.code_of(code),
+        local: local_id,
+        span: span,
+        diag: diagnostics.NONE
+    }
+    for r in k.reported.as_slice() {
+        if &r.code == &key.code and r.local == key.local and span_eq(r.span, key.span) {
+            return Ok()
+        }
+    }
+    if code == "L001" and local_id >= 0 and span is Some(sp) {
+        for r in k.reported.as_slice() {
+            if &r.code == &key.code and r.local == local_id and r.diag != diagnostics.NONE {
+                return fold_exit(k, FoldedExit { local: local_id, span: sp })
+            }
+        }
+    }
+    defer var more = List(Text).init(k.alloc)
+    if k.cur_block is Some(cb) and c.block(f, cb) is Some(b) {
+        errdefer var its = List(Text).init(k.alloc)
+        for t in c.name_list(b.iterations) {
+            let it = ds.text(c.bytes(t))?
+            its.push(it)?
+        }
+        let ok = diagnostics.iteration_notes(
+            ds,
+            &mut k.unrolled_seen,
+            its.as_slice(),
+            code,
+            span,
+            message,
+            &mut more,
+        )?
+        its.deinit()
+        if not ok {
+            k.reported.push(key)?
+            return Ok()  // reported for an earlier `comptime for` iteration (D-161)
+        }
+    }
+    var secondary = List(Label).init(k.alloc)
+    var notes = List(Text).init(k.alloc)
+    let r = error_in(
+        k,
+        c,
+        ds,
+        code,
+        tr,
+        span,
+        message,
+        x,
+        &mut secondary,
+        &mut notes,
+        more.as_slice(),
+    )
+    secondary.deinit()
+    notes.deinit()
+    key.diag = r?
+    k.reported.push(key)
+}
+
+/// Records a later exit of a local an L001 was reported for, once (two nodes of one local leak at one exit).
+fn fold_exit(k: &mut Checker, fx: FoldedExit) Abort!void {
+    for o in k.folded_exits.as_slice() {
+        if o.local == fx.local and o.span.same(&fx.span) { return Ok() }
+    }
+    k.folded_exits.push(fx)
+}
+
+/// Adds to each L001 the other exits where its value is still live (D-2710): one forgotten release is one error,
+/// not one per `?`.  Each exit is a label (the LSP's `errdefer` quick fix reads them); a note counts them.
+fn note_folded_exits(k: &Checker, ds: &mut Diagnostics) Abort!void {
+    for r in k.reported.as_slice() {
+        if r.diag == diagnostics.NONE or r.local < 0 or &r.code != &diagnostics.code_of("L001") {
+            continue
+        }
+        var count: u32 = 0
+        var first: ?Span = None
+        for fx in k.folded_exits.as_slice() {
+            if fx.local != r.local { continue }
+            count +%= 1
+            let primary = first ?? (ds.get(r.diag) ?? continue).span
+            if fx.span.file == primary.file and fx.span.start < primary.start {
+                first = Some(fx.span)
+            }
+        }
+        if count == 0 { continue }
+        if first is Some(sp) {
+            // The primary is the earliest exit (block order reports a later one first); the reported exit is
+            // labelled as the other ones are.
+            let was = (ds.get(r.diag) ?? continue).span
+            ds.add_secondary(r.diag, was, ds.text(FOLDED_EXIT_LABEL)?)?
+            ds.set_span(r.diag, sp)
+            ds.set_label(r.diag, ds.text(FIRST_EXIT_LABEL)?)
+        }
+        for fx in k.folded_exits.as_slice() {
+            let is_primary = match first { Some(sp) => fx.span.same(&sp), None => false }
+            if fx.local != r.local or is_primary { continue }
+            ds.add_secondary(r.diag, fx.span, ds.text(FOLDED_EXIT_LABEL)?)?
+        }
+        let m = ds.mark()
+        ds.push("it is also still live at ")?
+        ds.push_u64(count as u64)?
+        ds.push(if count == 1 { " other exit" } else { " other exits" })?
+        ds.push(", labelled: one release before them, or one `defer`, covers all of them")?
+        ds.add_note(r.diag, ds.since(m))?
+    }
+    Ok()
+}
+
+fn error_in(
+    k: &mut Checker,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    code: []u8,
+    tr: ?Tracked,
+    span: ?Span,
+    message: Text,
+    x: Extra,
+    secondary: &mut List(Label),
+    notes: &mut List(Text),
+    more: []Text,
+) Abort!u32 {
+    if tr is Some(t) and t.local.span is Some(ls) {
+        let m = ds.mark()
+        if t.named {
+            ds.push("`")?
+            match t.local.name {
+                Some(n) => ds.push(c.bytes(n))?,
+                None => ds.push("None")?,
+            }
+            ds.push("` created here")?
+        } else {
+            ds.push("temporary created here")?
+        }
+        secondary.push(Label { span: ls, message: ds.since(m) })?
+    }
+    if x.extra is Some(e) {
+        secondary.push(e)?
+    }
+    if k.cur_block is Some(cb) {
+        if k.copy_exit.get(cb as usize) is Some(ce) {
+            if (*ce) is Some(exit) {
+                if not span_eq(Some(exit), span) {
+                    let every = *(k.copy_every.get(cb as usize) ?? &false)
+                    let t = ds.text(
+                        if every {
+                            "the `defer` runs at this exit"
+                        } else {
+                            "the `errdefer` runs at this error exit"
+                        },
+                    )?
+                    secondary.push(Label { span: exit, message: t })?
+                }
+            }
+        }
+    }
+    if x.note is Some(n) {
+        notes.push(n)?
+    }
+    if x.note2 is Some(n) {
+        notes.push(n)?
+    }
+    notes.extend_from_slice(more)?
+    ds.error_full(code, message, span, x.label, &secondary, &notes, x.help)
+}
+
+fn txt(ds: &mut Diagnostics, s: []u8) Abort!Text { ds.text(s) }
+
+/// Every node overlapping `path` must be LIVE; else L002 (L009 for a
+/// linear closure called twice, D-092).  True if the place is usable.
+fn check_available(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    ti: u32,
+    path: &Path,
+    span: ?Span,
+    verb: []u8,
+    closure_call: bool,
+) Abort!bool {
+    if sts.conf(s, ti) { return Ok(true) }
+    let tr = k.tr(ti)?
+    let eff = k.effective_path(&tr, path)
+    var over = List(u32).init(k.alloc)
+    let r = k.nodes_rel(&tr, path_slice(&eff), 2, &mut over)
+    var bad: i64 = -1
+    for n in over.as_slice() {
+        if sts.st(s, tr.first +% n) != LIVE {
+            bad = n as i64
+            break
+        }
+    }
+    over.deinit()
+    r?
+    if bad < 0 { return Ok(true) }
+    if not k.report { return Ok(false) }
+    let badn = bad.truncate(u32)
+    let k_eff = k.node_at(&tr, path_slice(&eff)).truncate(u32)
+    let bad_node = k.node(&tr, badn)?
+    let row_bad = sts.st(s, tr.first +% badn)
+    let m = ds.mark()
+    describe(k, ts, ds, &tr, k_eff)?
+    ds.push(" is ")?
+    ds.push(verb)?
+    let lm = if row_bad == UNINIT {
+        ds.push(" before it is initialized")?
+        let msg = ds.since(m)
+        (msg, ds.text("used here before initialization")?)
+    } else if bad_node.path_len > eff.len {
+        ds.push(" after being partly consumed")?
+        let msg = ds.since(m)
+        let m2 = ds.mark()
+        if tr.named {
+            ds.push("`")?
+            ds.push(k.names.get(bad_node.display))?
+            ds.push("` was consumed earlier")?
+        } else {
+            ds.push("part of it was consumed earlier")?
+        }
+        (msg, ds.since(m2))
+    } else {
+        let ln = tr.linear_ or types.is_linear(ts, k.node(&tr, k_eff)?.ty)?
+        ds.push(if ln { " after being consumed" } else { " after being moved" })?
+        let msg = ds.since(m)
+        (msg, ds.text("used here after the move")?)
+    }
+    let (msg, label) = lm
+    var extra: ?Label = None
+    if row_bad == MOVED {
+        extra = consumed_label(k, ds, &tr, sts, s, badn)?
+        if closure_call and bad_node.path_len <= eff.len {
+            let m3 = ds.mark()
+            ds.push("linear closure ")?
+            name_of(k, ds, &tr, k_eff)?
+            ds.push(" is called after it was consumed")?
+            let msg9 = ds.since(m3)
+            var x = ex(ds.text("called again here")?)
+            x.extra = extra
+            x.help = Some(
+                ds.text(
+                    "a closure that captures a linear value by move is linear: its call consumes it, so it can be called only once (spec 3.3; decisions D-092)",
+                )?,
+            )
+            error(k, c, ds, "L009", Some(tr), span, msg9, x)?
+            return Ok(false)
+        }
+    }
+    var help: ?Text = None
+    let moved = if row_bad == MOVED { sts.at(s, tr.first +% badn) } else { None }
+    if moved is Some(mv) and span_in(&k.for_consume_spans, mv) {
+        let what = span_text_of(ds, Some(mv))?
+        let m8 = ds.mark()
+        name_of(k, ds, &tr, k_eff)?
+        push_consumed_at(ds, moved)?
+        ds.push(
+            " by the `for` loop, which closes it at every exit; to use it after the loop, iterate `&mut ",
+        )?
+        ds.push_text(what)?
+        ds.push("` and close it yourself (decisions for-linear-consume)")?
+        help = Some(ds.since(m8))
+    }
+    if help.is_none() and moved is Some(mv) {
+        if span_in(&k.topic_spans, mv) {
+            let what_t = span_text_of(ds, Some(mv))?
+            let m4 = ds.mark()
+            ds.push("`")?
+            ds.push_text(what_t)?
+            ds.push(
+                "` was moved into the `_` of a pipeline (the left operand of `|>` is taken by value); to keep using `",
+            )?
+            ds.push_text(what_t)?
+            ds.push("`, pipe a borrow, `&")?
+            ds.push_text(what_t)?
+            ds.push(" |> ...`, when the right-hand side only reads it (decisions D-133, D-134)")?
+            help = Some(ds.since(m4))
+        }
+    }
+    if help.is_none() and row_bad == MOVED and k_eff == 0 and span is Some(at) {
+        // `defer x.deinit()` and a leftover `x.deinit()` by hand, then a use (lane defer-linear review).
+        if pending_defer_naming(k, tr.local.id, at) is Some(r) {
+            let call = deferred_call_text(ds, r)?
+            if is_deferred_call_at(ds, moved, call)? and call is Some(text) {
+                let m7 = ds.mark()
+                push_delete_hand_release(k, ds, &tr, k_eff, text)?
+                help = Some(ds.since(m7))
+            }
+        }
+    }
+    if help.is_none() and row_bad == MOVED and disposable(ts, k.node(&tr, k_eff)?.ty) {
+        let m5 = ds.mark()
+        name_of(k, ds, &tr, k_eff)?
+        ds.push(
+            " was consumed (e.g. released by `deinit()`): use it before that point, or `clone()` it first",
+        )?
+        help = Some(ds.since(m5))
+    }
+    if help.is_none() and row_bad == MOVED {
+        let m6 = ds.mark()
+        name_of(k, ds, &tr, k_eff)?
+        push_consumed_at(ds, moved)?
+        ds.push(
+            ": use it before that point, or pass a borrow `&` of it when the call only reads it",
+        )?
+        help = Some(ds.since(m6))
+    }
+    var x = ex(label)
+    x.extra = extra
+    x.help = help
+    error(k, c, ds, "L002", Some(tr), span, msg, x)?
+    Ok(false)
+}
+
+fn op_place(op: Operand) ?(Place, bool) {
+    match op {
+        Operand.Copy(p) => Some((p, false)),
+        Operand.Move(p) => Some((p, true)),
+        Operand.Const(_) => None,
+    }
+}
+
+/// A by-value use; true if a tracked, available value was used directly.
+fn use_operand(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    op: Operand,
+    span: ?Span,
+    closure_call: bool,
+) Abort!bool {
+    let (place, is_move) = op_place(op) ?? return Ok(false)
+    let f = c.func(k.fid)?
+    let ty = c.place_type(ts, f, place)?
+    let copyable = types.is_copyable(ts, ty)?
+    if not is_move and not copyable { return Err(Abort.Internal) }
+    var path = empty_path()
+    let through = place_path(c, place, &mut path)?
+    let ti0 = k.index(place.local.raw())
+    if through {
+        if ti0 >= 0 {
+            let _ = check_available(
+                k,
+                c,
+                ts,
+                ds,
+                sts,
+                s,
+                ti0.truncate(u32),
+                &path,
+                span,
+                "used",
+                false,
+            )?
+        }
+        if is_move and not copyable and not (k.raw_assign and in_raw_memory(c, ts, f, place)?) {
+            if k.report {
+                let pn = place_name(c, ts, ds, f, place)?
+                let m = ds.mark()
+                ds.push("cannot move `")?
+                ds.push_text(pn)?
+                ds.push("` out from behind a reference")?
+                let msg = ds.since(m)
+                var x = ex(ds.text("value is behind a reference")?)
+                x.help = Some(
+                    ds.text(
+                        "only whole locals and temporaries can be moved; borrow the value instead",
+                    )?,
+                )
+                error(k, c, ds, "L011", None, span, msg, x)?
+            }
+        }
+        return Ok(false)
+    }
+    if ti0 < 0 { return Ok(false) }
+    let ti = ti0.truncate(u32)
+    let ok = check_available(k, c, ts, ds, sts, s, ti, &path, span, "used", closure_call)?
+    if is_move and not copyable and not sts.conf(s, ti) {
+        let tr = k.tr(ti)?
+        let eff = k.effective_path(&tr, &path)
+        if eff.len != path.len {
+            check_untracked_move(k, c, ts, ds, &tr, &eff, place, span, "moved")?
+        }
+        var sub = List(u32).init(k.alloc)
+        let r = k.nodes_rel(&tr, path_slice(&eff), 0, &mut sub)
+        if r is Ok(_) {
+            mark_moved(&tr, sts, s, &sub, span)
+        }
+        sub.deinit()
+        r?
+    }
+    Ok(ok and not sts.conf(s, ti))
+}
+
+/// A strict part of an opaque node moved out: D003 if the node holds
+/// linear values (D-057, D-064).
+fn check_untracked_move(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    eff: &Path,
+    place: Place,
+    span: ?Span,
+    verb: []u8,
+) Abort!void {
+    let n = k.node_at(tr, path_slice(eff)).truncate(u32)
+    if not types.is_linear(ts, k.node(tr, n)?.ty)? { return Ok() }
+    if not k.report { return Ok() }
+    let f = c.func(k.fid)?
+    let pn = place_name(c, ts, ds, f, place)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(pn)?
+    ds.push("` cannot be ")?
+    ds.push(verb)?
+    ds.push(" on its own: the linearity checker tracks ")?
+    name_of(k, ds, tr, n)?
+    ds.push(" only as a whole")?
+    let msg = ds.since(m)
+    var x = ex(ds.text("part moved out here")?)
+    let m2 = ds.mark()
+    ds.push("the parts of arrays of more than ")?
+    ds.push_u64(types.MAX_TRACKED_ARRAY_LEN)?
+    ds.push(" non-copyable elements and of values nested more than ")?
+    ds.push_u64(MAX_NODE_DEPTH as u64)?
+    ds.push(
+        " levels deep are not tracked one by one (decisions D-057, D-064); move the whole value instead",
+    )?
+    x.help = Some(ds.since(m2))
+    error(k, c, ds, "D003", Some(*tr), span, msg, x)
+}
+
+fn use_borrow(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    place: Place,
+    span: ?Span,
+    verb: []u8,
+) Abort!void {
+    var path = empty_path()
+    let _ = place_path(c, place, &mut path)?
+    let ti = k.index(place.local.raw())
+    if ti >= 0 {
+        let _ = check_available(k, c, ts, ds, sts, s, ti.truncate(u32), &path, span, verb, false)?
+    }
+    Ok()
+}
+
+fn uo(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    op: Operand,
+    span: ?Span,
+) Abort!void {
+    let _ = use_operand(k, c, ts, ds, sts, s, op, span, false)?
+    Ok()
+}
+
+fn uos(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    r: cir.Range,
+    span: ?Span,
+) Abort!void {
+    var i: u32 = 0
+    while i < r.len {
+        let op = *c.op_list(r).get(i as usize)?
+        uo(k, c, ts, ds, sts, s, op, span)?
+        i +%= 1
+    }
+    Ok()
+}
+
+fn use_rvalue(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    rv: &Rvalue,
+    span: ?Span,
+) Abort!void {
+    match *rv {
+        Rvalue.Use(u) => uo(k, c, ts, ds, sts, s, u.operand, span),
+        Rvalue.Ref(r) => use_borrow(k, c, ts, ds, sts, s, r.place, span, "borrowed"),
+        Rvalue.BinOp(b) => {
+            uo(k, c, ts, ds, sts, s, b.lhs, span)?
+            uo(k, c, ts, ds, sts, s, b.rhs, span)
+        },
+        Rvalue.UnOp(u) => uo(k, c, ts, ds, sts, s, u.operand, span),
+        Rvalue.Cast(x) => uo(k, c, ts, ds, sts, s, x.operand, span),
+        Rvalue.MakeStruct(m) => uos(k, c, ts, ds, sts, s, m.fields, span),
+        Rvalue.MakeAggregate(m) => uos(k, c, ts, ds, sts, s, m.fields, span),
+        Rvalue.RepeatArray(r) => uo(k, c, ts, ds, sts, s, r.operand, span),
+        Rvalue.MakeSlice(m) => {
+            uo(k, c, ts, ds, sts, s, m.ptr, span)?
+            uo(k, c, ts, ds, sts, s, m.start, span)?
+            uo(k, c, ts, ds, sts, s, m.len, span)?
+            match m.end {
+                Some(e) => uo(k, c, ts, ds, sts, s, e, span),
+                None => Ok(),
+            }
+        },
+        Rvalue.RawAddr(r) => use_borrow(k, c, ts, ds, sts, s, r.place, span, "borrowed"),
+        Rvalue.BitCast(b) => uo(k, c, ts, ds, sts, s, b.operand, span),
+        Rvalue.MakeEnum(m) => match m.payload {
+            Some(p) => uo(k, c, ts, ds, sts, s, p, span),
+            None => Ok(),
+        },
+        Rvalue.Discriminant(d) => use_borrow(k, c, ts, ds, sts, s, d.place, span, "matched"),
+        Rvalue.IndexRef(x) => {
+            uo(k, c, ts, ds, sts, s, x.ptr, span)?
+            uo(k, c, ts, ds, sts, s, x.index, span)
+        },
+        Rvalue.OverflowOp(o) => {
+            uo(k, c, ts, ds, sts, s, o.lhs, span)?
+            uo(k, c, ts, ds, sts, s, o.rhs, span)
+        },
+        Rvalue.TakeElem(t) => {
+            use_borrow(k, c, ts, ds, sts, s, t.place, span, "used")?
+            uo(k, c, ts, ds, sts, s, t.index, span)
+        },
+        Rvalue.EnterRecursion(_) => Ok(),
+        Rvalue.MakeView(m) => uo(k, c, ts, ds, sts, s, m.ref_, span),
+        Rvalue.ViewConst(v) => use_borrow(k, c, ts, ds, sts, s, v.place, span, "used"),
+        Rvalue.Upcast(u) => uo(k, c, ts, ds, sts, s, u.operand, span),
+        Rvalue.Intrinsic(i) => uos(k, c, ts, ds, sts, s, i.args, span),
+        Rvalue.VectorOp(v) => uos(k, c, ts, ds, sts, s, v.args, span),
+    }
+}
+
+/// " was consumed on line N" (the line of the move `mv`; "at the earlier use shown above" without one).
+/// Whether `sp` is one of `spans` (same start and end).
+fn span_in(spans: []Span, sp: Span) bool {
+    for t in spans {
+        if t.start == sp.start and t.end == sp.end { return true }
+    }
+    false
+}
+
+fn push_consumed_at(ds: &mut Diagnostics, mv: ?Span) Abort!void {
+    match mv {
+        Some(sp) => {
+            let (line, _) = ds.line_col(sp.file, sp.start)
+            ds.push(" was consumed on line ")?
+            ds.push_u64(line as u64)
+        },
+        None => ds.push(" was consumed at the earlier use shown above"),
+    }
+}
+
+/// The help of L002 for an assignment to a part of a value that holds nothing (state `v`): the move that emptied
+/// it, and how to make it whole again.
+fn part_assign_help(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    sts: &States,
+    s: u32,
+    n: u32,
+    v: u8,
+) Abort!Text {
+    let m = ds.mark()
+    if v == UNINIT {
+        ds.push("initialize ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" as a whole before assigning to one of its parts")?
+        return Ok(ds.since(m))
+    }
+    name_of(k, ds, tr, n)?
+    push_consumed_at(ds, sts.at(s, tr.first +% n))?
+    ds.push(": assign a whole new value to it first, then assign the part")?
+    Ok(ds.since(m))
+}
+
+fn holds_no_value(k: &Checker, ds: &mut Diagnostics, tr: &Tracked, anc: &Node) Abort!Text {
+    if tr.named {
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(k.names.get(anc.display))?
+        ds.push("` holds no value here")?
+        Ok(ds.since(m))
+    } else {
+        ds.text("the value holds nothing here")
+    }
+}
+
+fn part_msg(
+    k: &Checker,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    n: u32,
+    uninit: bool,
+) Abort!Text {
+    let m = ds.mark()
+    ds.push("assignment to a part of ")?
+    describe(k, ts, ds, tr, n)?
+    ds.push(if uninit { " before it is initialized" } else { " after it was consumed" })?
+    Ok(ds.since(m))
+}
+
+fn assign_place(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    dest: Place,
+    span: ?Span,
+) Abort!void {
+    if in_payload(c, dest) { return Err(Abort.Internal) }
+    let f = c.func(k.fid)?
+    var path = empty_path()
+    let through = place_path(c, dest, &mut path)?
+    let ti0 = k.index(dest.local.raw())
+    if through {
+        if ti0 >= 0 {
+            let _ = check_available(
+                k,
+                c,
+                ts,
+                ds,
+                sts,
+                s,
+                ti0.truncate(u32),
+                &path,
+                span,
+                "used",
+                false,
+            )?
+        }
+        let ty = c.place_type(ts, f, dest)?
+        if types.is_linear(ts, ty)? and
+            not (k.raw_assign and in_raw_memory(c, ts, f, dest)?) and
+            k.report {
+            let m = ds.mark()
+            ds.push(
+                "assignment through a reference overwrites an unconsumed linear value of type `",
+            )?
+            push_type(ds, ts, ty)?
+            ds.push("`")?
+            let msg = ds.since(m)
+            var x = ex(ds.text("the old value would be dropped here")?)
+            x.help = Some(ds.text("use a function that swaps or returns the old value instead")?)
+            error(k, c, ds, "L005", None, span, msg, x)?
+        }
+        return Ok()
+    }
+    if ti0 < 0 { return Ok() }
+    let ti = ti0.truncate(u32)
+    let tr = k.tr(ti)?
+    if path.len == 0 and sts.conf(s, ti) { return reset(k, sts, s, ti, LIVE) }
+    if sts.conf(s, ti) { return Ok() }
+    let eff = k.effective_path(&tr, &path)
+    if eff.len != path.len {
+        return assign_untracked_part(k, c, ts, ds, sts, s, &tr, &eff, dest, span)
+    }
+    var anc = List(u32).init(k.alloc)
+    let r = assign_place_in(k, c, ts, ds, sts, s, &tr, &eff, span, &mut anc)
+    anc.deinit()
+    r
+}
+
+fn assign_place_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    tr: &Tracked,
+    eff: &Path,
+    span: ?Span,
+    list: &mut List(u32),
+) Abort!void {
+    k.nodes_rel(tr, path_slice(eff), 1, list)?
+    for n in list.as_slice() {
+        let v = sts.st(s, tr.first +% n)
+        if v != LIVE {
+            if k.report {
+                let msg = part_msg(k, ts, ds, tr, n, v == UNINIT)?
+                let label = holds_no_value(k, ds, tr, &k.node(tr, n)?)?
+                var x = ex(label)
+                x.help = Some(part_assign_help(k, ds, tr, sts, s, n, v)?)
+                error(k, c, ds, "L002", Some(*tr), span, msg, x)?
+            }
+            break
+        }
+    }
+    k.nodes_rel(tr, path_slice(eff), 0, list)?
+    var live = List(u32).init(k.alloc)
+    let r = live_obligations(k, sts, s, tr.index, &list, &mut live)
+    let first = live.get(0)
+    let first_live = match first {
+        Some(x) => Some(*x),
+        None => None,
+    }
+    live.deinit()
+    r?
+    if first_live is Some(n) and k.report {
+        // A `defer` naming the whole value releases it only at the exits (lane defer-linear): name its call.
+        let naming_defer: ?Span = if n == 0 and span is Some(at) {
+            pending_defer_naming(k, tr.local.id, at)
+        } else {
+            None
+        }
+        let deferred_call: ?Text = match naming_defer {
+            Some(r) => deferred_call_text(ds, r)?,
+            None => None,
+        }
+        let m = ds.mark()
+        ds.push("assignment overwrites ")?
+        describe(k, ts, ds, tr, n)?
+        ds.push(", which has not been consumed")?
+        let msg = ds.since(m)
+        var x = ex(ds.text("old value would be dropped here")?)
+        let m2 = ds.mark()
+        if deferred_call is Some(call) {
+            ds.push("the `defer` releases ")?
+            name_of(k, ds, tr, n)?
+            ds.push(
+                " only at the exits, not before an assignment: release the old value first with `",
+            )?
+            ds.push_text(call)?
+            ds.push("` (decisions D-1620)")?
+        } else {
+            ds.push("consume ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" before assigning a new value")?
+        }
+        x.help = Some(ds.since(m2))
+        if naming_defer is Some(r) { x.extra = Some(defer_exits_label(ds, r)?) }
+        error(k, c, ds, "L005", Some(*tr), span, msg, x)?
+    }
+    set_nodes(tr, sts, s, &list, LIVE)
+    Ok()
+}
+
+/// Assignment to a strict part of an opaque node (D-064).
+fn assign_untracked_part(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    tr: &Tracked,
+    eff: &Path,
+    dest: Place,
+    span: ?Span,
+) Abort!void {
+    let k_eff = k.node_at(tr, path_slice(eff)).truncate(u32)
+    var chain = List(u32).init(k.alloc)
+    let r = k.nodes_rel(tr, path_slice(eff), 1, &mut chain)
+    let r2 = chain.push(k_eff)
+    var bad: i64 = -1
+    for n in chain.as_slice() {
+        if sts.st(s, tr.first +% n) != LIVE {
+            bad = n as i64
+            break
+        }
+    }
+    chain.deinit()
+    r?
+    r2?
+    if bad >= 0 {
+        if not k.report { return Ok() }
+        let n = bad.truncate(u32)
+        let v = sts.st(s, tr.first +% n)
+        let msg = part_msg(k, ts, ds, tr, n, v == UNINIT)?
+        let label = holds_no_value(k, ds, tr, &k.node(tr, n)?)?
+        var x = ex(label)
+        if v == MOVED { x.extra = consumed_label(k, ds, tr, sts, s, n)? }
+        x.help = Some(part_assign_help(k, ds, tr, sts, s, n, v)?)
+        return error(k, c, ds, "L002", Some(*tr), span, msg, x)
+    }
+    let f = c.func(k.fid)?
+    let ty = c.place_type(ts, f, dest)?
+    if types.is_linear(ts, ty)? and k.report {
+        let pn = place_name(c, ts, ds, f, dest)?
+        let m = ds.mark()
+        ds.push("assignment overwrites `")?
+        ds.push_text(pn)?
+        ds.push("`, a linear part of ")?
+        describe(k, ts, ds, tr, k_eff)?
+        ds.push(" that has not been consumed")?
+        let msg = ds.since(m)
+        var x = ex(ds.text("old value would be dropped here")?)
+        let m2 = ds.mark()
+        ds.push("consume `")?
+        ds.push_text(pn)?
+        ds.push("` before assigning a new value")?
+        x.help = Some(ds.since(m2))
+        error(k, c, ds, "L005", Some(*tr), span, msg, x)?
+    }
+    Ok()
+}
+
+fn subtree_live(k: &Checker, sts: &States, s: u32, tr: &Tracked, out: &mut List(u32)) Abort!void {
+    var sub = List(u32).init(k.alloc)
+    let r = k.nodes_rel(tr, &[], 0, &mut sub)
+    let r2 = match r {
+        Ok(_) => live_obligations(k, sts, s, tr.index, &sub, out),
+        Err(e) => Err(e),
+    }
+    sub.deinit()
+    r2
+}
+
+fn transfer_inst(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    inst: &Inst,
+) Abort!void {
+    let span = inst_span(inst)
+    match *inst {
+        Inst.Assign(a) => {
+            k.raw_assign = a.raw
+            use_rvalue(k, c, ts, ds, sts, s, &a.value, span)?
+            assign_place(k, c, ts, ds, sts, s, a.dest, span)?
+            k.raw_assign = false
+        },
+        Inst.Call(call) => {
+            let once = match call.callee {
+                cir.Callee.Fn(fid) => match c.func(fid) {
+                    Some(g) => g.callable_once,
+                    None => false,
+                },
+                _ => false,
+            }
+            for i in 0..call.args.len {
+                let op = *c.op_list(call.args).get(i as usize)?
+                let _ = use_operand(k, c, ts, ds, sts, s, op, span, once and i == 0)?
+            }
+            if call.callee is cir.Callee.Indirect(op) {
+                uo(k, c, ts, ds, sts, s, op, span)?
+            }
+            if call.dest is Some(d) {
+                assign_place(k, c, ts, ds, sts, s, d, span)?
+            }
+        },
+        Inst.StorageLive(x) => {
+            let ti0 = k.index(x.local.raw())
+            if ti0 >= 0 {
+                let ti = ti0.truncate(u32)
+                let tr = k.tr(ti)?
+                if not sts.conf(s, ti) {
+                    var live = List(u32).init(k.alloc)
+                    let r = subtree_live(k, sts, s, &tr, &mut live)
+                    let first = match live.get(0) {
+                        Some(n) => Some(*n),
+                        None => None,
+                    }
+                    live.deinit()
+                    r?
+                    if first is Some(n) and k.report {
+                        let m = ds.mark()
+                        describe(k, ts, ds, &tr, n)?
+                        ds.push(" is not consumed before its storage is reused")?
+                        let msg = ds.since(m)
+                        let lb = ds.text("storage reused here")?
+                        var x = ex(lb)
+                        x.help = Some(
+                            ds.text(
+                                "consume the value (move it or call its consuming method) before the loop repeats or the scope ends",
+                            )?,
+                        )
+                        error(k, c, ds, "L001", Some(tr), span, msg, x)?
+                    }
+                }
+                reset(k, sts, s, ti, UNINIT)?
+            }
+        },
+        Inst.StorageDead(x) => {
+            let ti0 = k.index(x.local.raw())
+            if ti0 >= 0 {
+                let ti = ti0.truncate(u32)
+                let tr = k.tr(ti)?
+                if not sts.conf(s, ti) {
+                    var live = List(u32).init(k.alloc)
+                    let r = subtree_live(k, sts, s, &tr, &mut live)
+                    let r2 = match r {
+                        Ok(_) => if live.len() > 0 and k.report {
+                            report_unconsumed(
+                                k,
+                                c,
+                                ts,
+                                ds,
+                                &tr,
+                                live.as_slice(),
+                                span,
+                                "goes out of scope here",
+                                x.error_exit,
+                            )
+                        } else {
+                            Ok()
+                        },
+                        Err(e) => Err(e),
+                    }
+                    live.deinit()
+                    r2?
+                }
+                reset(k, sts, s, ti, UNINIT)?
+            }
+        },
+        Inst.Discard(d) => {
+            let (place, _) = op_place(d.operand) ?? return Ok()
+            let f = c.func(k.fid)?
+            let ty = c.place_type(ts, f, place)?
+            var path = empty_path()
+            let through = place_path(c, place, &mut path)?
+            let ti0 = k.index(place.local.raw())
+            let usable = use_operand(k, c, ts, ds, sts, s, d.operand, span, false)?
+            if usable and
+                types.is_linear(ts, ty)? and
+                not through and
+                not d.errdefer_ and
+                k.report {
+                let tr = k.tr(ti0.truncate(u32))?
+                let eff = k.effective_path(&tr, &path)
+                let n = k.node_at(&tr, path_slice(&eff)).truncate(u32)
+                let m = ds.mark()
+                if k.node(&tr, n)?.in_closure {
+                    ds.push("a linear closure must be consumed by calling it (decisions D-092)")?
+                } else if disposable(ts, ty) {
+                    ds.push("linear values must be consumed: release ")?
+                    name_of(k, ds, &tr, n)?
+                    ds.push(
+                        " with `deinit()` (e.g. `let s = ...` then `s.deinit()`), or pass, return or destructure it",
+                    )?
+                } else {
+                    ds.push("linear values must be consumed: pass, return, or destructure ")?
+                    name_of(k, ds, &tr, n)?
+                }
+                let help = ds.since(m)
+                let m2 = ds.mark()
+                describe(k, ts, ds, &tr, n)?
+                ds.push(" is discarded")?
+                let msg = ds.since(m2)
+                var x = ex(ds.text("value discarded here")?)
+                x.help = Some(help)
+                error(k, c, ds, "L006", Some(tr), span, msg, x)?
+            }
+        },
+        Inst.Destructure(d) => {
+            check_destructure_contract(k, c, ts, &d)?
+            destructure(k, c, ts, ds, sts, s, d.place, span, d.wild_spans, d.drain_item)?
+        },
+        Inst.IterEnd(x) => {
+            if x.place.proj.len != 0 { return Err(Abort.Internal) }
+            let ti0 = k.index(x.place.local.raw())
+            if ti0 >= 0 and not sts.conf(s, ti0.truncate(u32)) {
+                let tr = k.tr(ti0.truncate(u32))?
+                var sub = List(u32).init(k.alloc)
+                let r = k.nodes_rel(&tr, &[], 0, &mut sub)
+                if r is Ok(_) {
+                    mark_moved(&tr, sts, s, &sub, span)
+                }
+                sub.deinit()
+                r?
+            }
+        },
+        Inst.Forget(x) => {
+            let ti0 = k.index(x.place.local.raw())
+            if ti0 >= 0 { set_conflict(k, sts, s, ti0.truncate(u32))? }
+        },
+        Inst.ErrDeferBegin(e) => errdefer_begin(k, c, ts, ds, sts, s, &e)?,
+        Inst.ErrDeferEnd(_) => {},
+    }
+    Ok()
+}
+
+/// A place an `errdefer` names: (tracked index, node).
+const Named = struct {
+    ti: u32,
+    node: u32,
+}
+
+/// Decide one copy of an `errdefer` call (D-290): it runs, is disarmed,
+/// or is L012 (a mix).
+fn errdefer_begin(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    inst: &cir.ErrDeferBegin,
+) Abort!void {
+    var live_names = List(Named).init(k.alloc)
+    var dead_names = List(Named).init(k.alloc)
+    var partial = List(Named).init(k.alloc)
+    var mixed = List(Named).init(k.alloc)
+    var scratch = List(u32).init(k.alloc)
+    let r = errdefer_begin_in(
+        k,
+        c,
+        ts,
+        ds,
+        sts,
+        s,
+        inst,
+        &mut live_names,
+        &mut dead_names,
+        &mut partial,
+        &mut mixed,
+        &mut scratch,
+    )
+    live_names.deinit()
+    dead_names.deinit()
+    partial.deinit()
+    mixed.deinit()
+    scratch.deinit()
+    r
+}
+
+fn errdefer_begin_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    inst: &cir.ErrDeferBegin,
+    live_names: &mut List(Named),
+    dead_names: &mut List(Named),
+    partial: &mut List(Named),
+    mixed: &mut List(Named),
+    scratch: &mut List(u32),
+) Abort!void {
+    var any_live = false
+    var any_dead = false
+    var conflict = false
+    for p in c.place_list(inst.places) {
+        let ti0 = k.index(p.local.raw())
+        if ti0 < 0 { continue }
+        let ti = ti0.truncate(u32)
+        if sts.conf(s, ti) {
+            conflict = true
+            continue
+        }
+        let tr = k.tr(ti)?
+        var path = empty_path()
+        if place_path(c, p, &mut path)? { continue }
+        let eff = k.effective_path(&tr, &path)
+        k.nodes_rel(&tr, path_slice(&eff), 1, scratch)?
+        var anc_live = true
+        for n in scratch.as_slice() {
+            if sts.st(s, tr.first +% n) != LIVE { anc_live = false }
+        }
+        k.nodes_rel(&tr, path_slice(&eff), 0, scratch)?
+        var n_live: u32 = 0
+        var n_dead: u32 = 0
+        var dead_node: i64 = -1
+        for n in scratch.as_slice() {
+            if not k.node(&tr, n)?.obligation { continue }
+            if sts.st(s, tr.first +% n) == LIVE and anc_live {
+                n_live +%= 1
+            } else {
+                n_dead +%= 1
+                if dead_node < 0 { dead_node = n as i64 }
+            }
+        }
+        let name = Named { ti: ti, node: k.node_at(&tr, path_slice(&eff)).truncate(u32) }
+        if n_live > 0 and n_dead == 0 {
+            any_live = true
+            live_names.push(name)?
+        } else if n_live == 0 {
+            any_dead = true
+            dead_names.push(name)?
+            if dead_node >= 0 { mixed.push(Named { ti: ti, node: dead_node.truncate(u32) })? }
+        } else {
+            any_live = true
+            any_dead = true
+            partial.push(name)?
+            mixed.push(Named { ti: ti, node: dead_node.truncate(u32) })?
+        }
+    }
+    let runs = not conflict and not any_dead
+    if any_live and any_dead and not conflict {
+        report_errdefer_mix(k, c, ds, sts, s, inst, live_names, dead_names, partial, mixed)?
+    }
+    if (any_live and any_dead) or conflict {
+        for p in c.place_list(inst.places) {
+            let ti0 = k.index(p.local.raw())
+            if ti0 >= 0 { set_conflict(k, sts, s, ti0.truncate(u32))? }
+        }
+    }
+    if k.report {
+        var copy = ErrRun {
+            id: inst.id,
+            runs: runs,
+            kw: if inst.every_exit { inst.span } else { None },
+            handoff: None,
+            handed: Named { ti: 0, node: 0 },
+        }
+        if inst.every_exit and
+            not runs and
+            not conflict and
+            not any_live and
+            dead_names.get(0) is Some(d) {
+            copy.handoff = sts.at(s, k.tr(d.ti)?.first +% d.node)
+            copy.handed = *d
+            warn_dead_releases(k, ds, sts, s, inst, &dead_names)?
+        }
+        var found = false
+        var j: usize = 0
+        while j < k.errdefer_runs.len() {
+            if k.errdefer_runs.get_mut(j) is Some(e) and e.id == inst.id {
+                *e = copy
+                found = true
+            }
+            j +%= 1
+        }
+        if not found { k.errdefer_runs.push(copy)? }
+    }
+    if not runs { sts.set_skip(s, inst.id as i64) }
+    Ok()
+}
+
+/// Whether `sp` was written by the user, not made by a macro (W010 and W011 leave macro-made code alone).
+fn written(sp: Span) bool { sp.expansion == diagnostics.NONE }
+
+/// W010 (decisions D-3363): at a disarmed copy of a `defer <call>`, a value it names was released by a hand-written
+/// copy of the same call, and nothing but other such releases and a plain tail (`Ok()`, `Ok(x)`, `x`, a `return` of
+/// one) comes between that release and this exit.  The `defer` would have released it here: the explicit call is
+/// dead.  A release followed by other code (a reassignment, a long-running section) is left alone.
+fn warn_dead_releases(
+    k: &mut Checker,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    inst: &cir.ErrDeferBegin,
+    dead: []Named,
+) Abort!void {
+    let kw = inst.span ?? return Ok()
+    let exit = inst.exit_span ?? return Ok()
+    if not written(kw) or not written(exit) { return Ok() }
+    for d in dead {
+        let tr = k.tr(d.ti)?
+        if d.node != 0 { continue }
+        let mv = sts.at(s, tr.first) ?? continue
+        if not written(mv) or mv.file != exit.file or has_span(&k.dead_releases, mv) {
+            continue
+        }
+        let copied = defer_of_copy(k, tr.local.id, kw) ?? continue
+        if copied.valued { continue }
+        let call = deferred_call_text(ds, copied.range)? ?? continue
+        if not is_deferred_call_at(ds, Some(mv), Some(call))? { continue }
+        if not only_exit_follows(k, ds, mv.start +% call.len, exit)? { continue }
+        k.dead_releases.push(mv)?
+        var at = mv
+        at.end = mv.start +% call.len
+        if ds.has_warning_at("W010", at) { continue }
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push_text(call)?
+        ds.push("` is dead: the `defer` releases ")?
+        name_of(k, ds, &tr, 0)?
+        ds.push(" at this exit anyway")?
+        let msg = ds.since(m)
+        let id = ds.open_warning(
+            "W010",
+            msg,
+            Some(at),
+            ds.text("a hand-written copy of the deferred call")?,
+        )?
+        ds.add_secondary(
+            id,
+            defer_kw_span(copied.range),
+            ds.text("this `defer` already releases it")?,
+        )?
+        let mh = ds.mark()
+        ds.push("the `defer` already releases ")?
+        name_of(k, ds, &tr, 0)?
+        ds.push(" at every exit: delete this call (decisions D-3363)")?
+        ds.set_help(id, ds.since(mh))
+        ds.close(id)?
+    }
+    Ok()
+}
+
+/// The `defer <call>` naming `local` whose copies share the keyword `kw`.
+fn defer_of_copy(k: &Checker, local: cir.LocalId, kw: Span) ?DeferName {
+    for d in k.defer_names.as_slice() {
+        if d.local == local and d.range.file == kw.file and d.range.start == kw.start {
+            return Some(d)
+        }
+    }
+    None
+}
+
+/// Whether, from byte `from` (the end of a hand-written release) to the exit `exit`, the source holds only blanks,
+/// comments, hand-written copies of deferred calls and a plain tail: nothing that runs between the release and the
+/// exit.  The exit is a `return` (its own text is part of the tail) or a block's `}`; at an error exit of a `?` the
+/// code after it runs on success, so the release is not dead.
+fn only_exit_follows(k: &Checker, ds: &mut Diagnostics, from: u32, exit: Span) Abort!bool {
+    let exit_t = span_text_of(ds, Some(exit))?
+    let exit_text = ds.get_text(exit_t)
+    var gap = exit
+    gap.start = from
+    if mem.starts_with(u8, exit_text, "return") {
+        gap.end = exit.end
+    } else if mem.starts_with(u8, exit_text, "}") {
+        gap.end = exit.start
+    } else {
+        return Ok(false)
+    }
+    if gap.end < gap.start { return Ok(false) }
+    defer var calls = List(Text).init(k.alloc)
+    deferred_calls(k, ds, &mut calls)?
+    let gap_text = span_text_of(ds, Some(gap))?
+    Ok(plain_tail(ds.get_text(gap_text), ds, &calls))
+}
+
+/// The call of each `defer <call>` here, on one line.
+fn deferred_calls(k: &Checker, ds: &mut Diagnostics, out: &mut List(Text)) Abort!void {
+    for d in k.defer_names.as_slice() {
+        if deferred_call_text(ds, d.range)? is Some(t) { out.push(t)? }
+    }
+    Ok()
+}
+
+/// W010's tail: `src` is blanks, `;`, comments and the calls `calls`, then optionally `return`, then nothing, `()`,
+/// a name, or `Ok` / `Err` / `Some` of nothing or a name.
+fn plain_tail(src: []u8, ds: &Diagnostics, calls: []Text) bool {
+    var i = skip_blank(src, 0)
+    var more = true
+    while more {
+        more = false
+        for t in calls {
+            let want = ds.get_text(t)
+            if word_at(src, i, want) {
+                i = skip_blank(src, i +% want.len)
+                more = true
+            }
+        }
+    }
+    if word_at(src, i, "return") { i = skip_blank(src, i +% "return".len) }
+    let name_end = skip_name(src, i)
+    let head = src.slice(i, name_end) ?? return false
+    i = skip_blank(src, name_end)
+    if src.get(i) is Some(b) and *b == b'(' {
+        // `(`: `()`, or a wrapper's payload
+        if head.len > 0 and
+            not (mem.eql(u8, head, "Ok") or mem.eql(u8, head, "Err") or mem.eql(u8, head, "Some")) {
+            return false
+        }
+        i = skip_blank(src, skip_name(src, skip_blank(src, i +% 1)))
+        if src.get(i) is Some(c) and *c == b')' {
+            i = skip_blank(src, i +% 1)
+        } else {
+            return false
+        }
+    }
+    i >= src.len
+}
+
+/// Whether `src` holds `want` at `i`, not followed by a name byte.
+fn word_at(src: []u8, i: usize, want: []u8) bool {
+    let got = src.slice(i, i +% want.len) ?? return false
+    mem.eql(u8, got, want) and not lexer.is_ident_char(*(src.get(i +% want.len) ?? &0))
+}
+
+/// The first byte at or after `i` that is not a blank, `;` or part of a `//` comment.
+fn skip_blank(src: []u8, from: usize) usize {
+    var i = from
+    while src.get(i) is Some(b) {
+        if *b == b' ' or *b == b'\t' or *b == b'\n' or *b == b'\r' or *b == b';' {
+            i +%= 1
+        } else if *b == b'/' and *(src.get(i +% 1) ?? &0) == b'/' {
+            while src.get(i) is Some(c) and *c != b'\n' { i +%= 1 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// The end of the name (letters, digits, `_`) starting at `i` (`i` when there is none).
+fn skip_name(src: []u8, from: usize) usize {
+    var i = from
+    while src.get(i) is Some(b) and lexer.is_ident_char(*b) { i +%= 1 }
+    i
+}
+
+/// W011 (decisions D-3363): every copy of a `defer <call>` was disarmed because its value was handed off before each
+/// exit, so the `defer` never runs.  Not when one of the hand-offs is a W010 release (deleting that is the fix).
+fn warn_dead_defers(k: &mut Checker, ds: &mut Diagnostics) Abort!void {
+    let runs = k.errdefer_runs.as_slice()
+    var i: usize = 0
+    while i < runs.len {
+        let e = runs[i]
+        i +%= 1
+        let kw = e.kw ?? continue
+        if e.handoff.is_none() or
+            not written(kw) or
+            copy_of(runs[0..i -% 1], kw) or
+            not all_handed_off(k, runs, kw) {
+            continue
+        }
+        let first = first_handoff(runs, kw) ?? continue
+        if ds.has_warning_at("W011", defer_kw_span(kw)) { continue }
+        let tr = k.tr(e.handed.ti)?
+        let m = ds.mark()
+        ds.push("this `defer` never runs: ")?
+        name_of(k, ds, &tr, e.handed.node)?
+        ds.push(" is consumed before every exit")?
+        let msg = ds.since(m)
+        let id = ds.open_warning(
+            "W011",
+            msg,
+            Some(defer_kw_span(kw)),
+            ds.text("skipped at every exit")?,
+        )?
+        var seen = List(Span).init(k.alloc)
+        let r = label_handoffs(ds, id, runs, kw, &mut seen)
+        seen.deinit()
+        r?
+        let mh = ds.mark()
+        name_of(k, ds, &tr, e.handed.node)?
+        ds.push(" is consumed")?
+        push_on_line(ds, first)?
+        let kw_span = defer_kw_span(kw)
+        if diagnostics.is_deferred_binding(ds.file_text(kw_span.file), kw_span.end) {
+            ds.push(
+                " before every exit, so the `defer` has nothing left to release: bind with a plain `let` / `var` (decisions D-3363, D-defer-let)",
+            )?
+        } else {
+            ds.push(
+                " before every exit, so the `defer` has nothing left to release: delete the `defer` (decisions D-3363)",
+            )?
+        }
+        ds.set_help(id, ds.since(mh))
+        if consumed_by_fallible_call(ds, first) {
+            let mn = ds.mark()
+            ds.push("the callee owns ")?
+            name_of(k, ds, &tr, e.handed.node)?
+            ds.push(
+                " on its error path too: a std store such as `push` or `insert` disposes of it when it cannot store it, and a `try_` form hands it back in the error (decisions D-241)",
+            )?
+            ds.add_note(id, ds.since(mn))?
+        }
+        ds.close(id)?
+    }
+    Ok()
+}
+
+/// Whether the value consumed at `arg` is an argument of a call that a `?` follows (`xs.push(b)?`,
+/// `m.insert(k, f(b))?`, `xs.try_push(b).or_dispose()?`).
+fn consumed_by_fallible_call(ds: &Diagnostics, arg: Span) bool {
+    fallible_call_takes(ds.file_text(arg.file), arg.start as usize, arg.end as usize)
+}
+
+fn is_blank(b: u8) bool { b == b' ' or b == b'\n' or b == b'\t' or b == b'\r' }
+
+/// The longest scan `fallible_call_takes` makes past the argument (a call's remaining arguments and its chain).
+const FALLIBLE_SCAN_MAX: usize = 400
+
+/// The text rule behind `consumed_by_fallible_call`, for `text[start..end]`: the byte before it (blanks skipped)
+/// is a `(` or `,`, so it is an argument, and scanning on from its end, the `)` that closes the call around it
+/// -- or the last call of a method chain on that call (`.or_dispose()`) -- is followed by `?`.  Strings, byte
+/// literals and `//` comments are skipped; a `}` or `]` closing around the argument (a literal), a `;`, an operator
+/// after the call (`f(b) + g()?`), or a line that ends the expression says no.
+fn fallible_call_takes(text: []u8, start: usize, end: usize) bool {
+    var j = if start <= text.len { start } else { text.len }
+    while j > 0 and is_blank(text[j -% 1]) { j -%= 1 }
+    if j == 0 { return false }
+    let before = text[j -% 1]
+    if before != b'(' and before != b',' { return false }
+    let rest = text.slice(end, text.len) ?? return false
+    var depth: usize = 0  // brackets opened since the argument's level
+    var closed = false  // the call around the argument has closed
+    var chain = false  // since it closed, only `.name(..)` followed
+    var last: u8 = 0  // the last non-blank byte: a line ending in `,` or `(` continues the call
+    var i: usize = 0
+    while i < rest.len and i < FALLIBLE_SCAN_MAX {
+        let b = rest[i]
+        i +%= 1
+        let next_is_try = i < rest.len and rest[i] == b'?'
+        if b == b'"' or b == b'\'' {
+            while i < rest.len and rest[i] != b {
+                if rest[i] == b'\\' { i +%= 1 }
+                i +%= 1
+            }
+            i +%= 1
+        } else if b == b'/' and rest.get(i) is Some(q) and *q == b'/' {
+            while i < rest.len and rest[i] != b'\n' { i +%= 1 }
+            continue
+        } else if b == b'(' or b == b'[' or b == b'{' {
+            depth +%= 1
+        } else if b == b')' {
+            if depth == 0 {
+                // The call around the argument (or one around that) closes.
+                if next_is_try { return true }
+                closed = true
+                chain = true
+            } else {
+                depth -%= 1
+                if depth == 0 and closed and chain and next_is_try { return true }
+            }
+        } else if b == b']' or b == b'}' {
+            if depth == 0 { return false }
+            depth -%= 1
+        } else if b == b';' {
+            return false
+        } else if b == b'\n' {
+            if depth == 0 and last != b',' and last != b'(' and not next_starts_with_dot(rest, i) {
+                return false
+            }
+        } else if depth == 0 and
+            closed and
+            not is_blank(b) and
+            b != b'.' and
+            b != b'_' and
+            not is_alnum(b) {
+            chain = false
+        }
+        if not is_blank(b) { last = b }
+    }
+    false
+}
+
+/// Whether the next non-blank byte of `s` from `i` is a `.` (a method chain continued on the next line).
+fn next_starts_with_dot(s: []u8, i: usize) bool {
+    var j = i
+    while j < s.len and is_blank(s[j]) { j +%= 1 }
+    j < s.len and s[j] == b'.'
+}
+
+// Whether `b` in `src` (its first occurrence) is taken by a call that a `?` follows.
+fn takes(src: []u8) bool {
+    var at: usize = 0
+    while at < src.len and src[at] != b'b' { at +%= 1 }
+    fallible_call_takes(src, at, at +% 1)
+}
+
+test "W011's note: a value passed to a call that a `?` follows" {
+    testing.expect(takes("xs.push(b)?\n"))?
+    testing.expect(takes("m.insert(k, f(b))?\n"))?
+    testing.expect(takes("xs.try_push(b).or_dispose()?\n"))?
+    testing.expect(takes("xs.try_push(b)\n    .or_dispose()?\n"))?
+    testing.expect(takes("xs.push(\n    b,\n)?\n"))?
+    testing.expect(takes("put(b, \")\")?\n"))?
+    testing.expect(not takes("return Ok(b)\n"))?
+    testing.expect(not takes("let s = S { x: b }\nf(s)?\n"))?
+    testing.expect(not takes("f(b) + g()?\n"))?
+    testing.expect(not takes("foo(b, g()?)\n"))?
+    testing.expect(not takes(" b.close()?\n"))?
+    testing.expect(not takes("f(b) // g()?\n"))?
+}
+
+/// A "consumed here" label at each distinct hand-off of the copies of the `defer` at `kw`.
+fn label_handoffs(
+    ds: &mut Diagnostics,
+    id: u32,
+    runs: []ErrRun,
+    kw: Span,
+    seen: &mut List(Span),
+) Abort!void {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) and o.handoff is Some(h) {
+            if has_span(&seen, h) { continue }
+            seen.push(h)?
+            ds.add_secondary(id, h, ds.text("consumed here")?)?
+        }
+    }
+    Ok()
+}
+
+/// Whether one of `runs` is a copy of the `defer` at `kw`.
+fn copy_of(runs: []ErrRun, kw: Span) bool {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) { return true }
+    }
+    false
+}
+
+/// The earliest hand-off (in the source) of the copies of the `defer` at `kw`.
+fn first_handoff(runs: []ErrRun, kw: Span) ?Span {
+    var best: ?Span = None
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) and o.handoff is Some(h) {
+            if best is Some(b) and b.start <= h.start { continue }
+            best = Some(h)
+        }
+    }
+    best
+}
+
+/// Whether every copy of the `defer` at `kw` is disarmed by a hand-off that is not a W010 release.
+fn all_handed_off(k: &Checker, runs: []ErrRun, kw: Span) bool {
+    for o in runs {
+        if o.kw is Some(ok) and ok.same(&kw) {
+            if o.runs { return false }
+            let h = o.handoff ?? return false
+            if has_span(&k.dead_releases, h) { return false }
+        }
+    }
+    true
+}
+
+fn has_span(xs: []Span, sp: Span) bool {
+    for x in xs {
+        if x.same(&sp) { return true }
+    }
+    false
+}
+
+/// " on line N" (the line of `sp`).
+fn push_on_line(ds: &mut Diagnostics, sp: Span) Abort!void {
+    let (line, _) = ds.line_col(sp.file, sp.start)
+    ds.push(" on line ")?
+    ds.push_u64(line as u64)
+}
+
+fn push_names(k: &Checker, ds: &mut Diagnostics, xs: []Named) Abort!void {
+    var first = true
+    for x in xs {
+        if not first { ds.push(", ")? }
+        first = false
+        let tr = k.tr(x.ti)?
+        let nd = k.node(&tr, x.node)?
+        ds.push("`")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("`")?
+    }
+    Ok()
+}
+
+/// L012 at the error exit (D-290).
+fn report_errdefer_mix(
+    k: &mut Checker,
+    c: &Cir,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    inst: &cir.ErrDeferBegin,
+    live_names: &List(Named),
+    dead_names: &List(Named),
+    partial: &List(Named),
+    mixed: &List(Named),
+) Abort!void {
+    if not k.report { return Ok() }
+    let span = inst.exit_span
+    let which: i64 = match inst.span {
+        Some(sp) => -2 - (sp.start as i64),
+        None => -1,
+    }
+    let key = ReportKey {
+        code: diagnostics.code_of("L012"),
+        local: which,
+        span: span,
+        diag: diagnostics.NONE
+    }
+    for r in k.reported.as_slice() {
+        if &r.code == &key.code and r.local == key.local and span_eq(r.span, key.span) {
+            return Ok()
+        }
+    }
+    k.reported.push(key)?
+    let kw: []u8 = if inst.every_exit { "`defer` names " } else { "`errdefer` names " }
+    let ex: []u8 = if inst.every_exit { " before this exit" } else { " before this error exit" }
+    var extra: ?Label = None
+    if mixed.get(0) is Some(x) {
+        let tr = k.tr(x.ti)?
+        extra = consumed_label(k, ds, &tr, sts, s, x.node)?
+    }
+    // Consumed by another `defer <call>` (a later one runs first at the same exit), not by the code before
+    // the exit: say so (11c review).
+    var by_defer = false
+    if extra is Some(e) and inst.span is Some(own) {
+        for r in k.defer_ranges.as_slice() {
+            if r.file == e.span.file and
+                r.start <= e.span.start and
+                e.span.end <= r.end and
+                r.start != own.start {
+                by_defer = true
+            }
+        }
+    }
+    let m = ds.mark()
+    if dead_names.len() > 0 {
+        ds.push(kw)?
+        push_names(k, ds, &dead_names)?
+        if by_defer {
+            ds.push(", consumed by another `defer`")?
+        } else {
+            ds.push(", consumed")?
+            ds.push(ex)?
+        }
+        let nrest = live_names.len() +% partial.len()
+        if nrest >= 1 {
+            ds.push(", and ")?
+            push_names(k, ds, &live_names)?
+            if live_names.len() > 0 and partial.len() > 0 { ds.push(", ")? }
+            push_names(k, ds, &partial)?
+            ds.push(if nrest == 1 { ", which is not" } else { ", which are not" })?
+        }
+    } else if partial.len() == 1 and live_names.len() == 0 {
+        ds.push(kw)?
+        push_names(k, ds, &partial)?
+        ds.push(", which is consumed only in part")?
+        ds.push(ex)?
+    } else {
+        ds.push(kw)?
+        push_names(k, ds, &partial)?
+        ds.push(", consumed only in part")?
+        ds.push(ex)?
+        ds.push(", and ")?
+        push_names(k, ds, &live_names)?
+        ds.push(", which is not")?
+    }
+    let msg = ds.since(m)
+    errdefer var labels = List(Label).init(k.alloc)
+    if inst.span is Some(sp) {
+        let t = ds.text(if inst.every_exit { "in this `defer`" } else { "in this `errdefer`" })?
+        labels.push(Label { span: sp, message: t })?
+    }
+    if extra is Some(e) {
+        labels.push(e)?
+    }
+    let label = ds.text(if inst.every_exit { "exit here" } else { "error exit here" })?
+    let help = ds.text(
+        if by_defer {
+            "the `defer`s of a scope run in reverse order at each exit, so a later `defer` consumed a value this one names; give each value its own `defer` (decisions D-1620)"
+        } else if inst.every_exit {
+            "a `defer` runs or is skipped as a whole at each exit: consume the remaining values explicitly before this exit, or give each value its own `defer` (decisions D-1620)"
+        } else {
+            "an `errdefer` runs or is skipped as a whole: consume the remaining values explicitly before this exit, or give each value its own `errdefer` (decisions D-290)"
+        },
+    )?
+    let r = ds.error_full("L012", msg, span, label, &labels, &[], Some(help))
+    labels.deinit()
+    let _ = r?
+    Ok()
+}
+
+/// An enum is destructured only as a variant whose payload is copyable or
+/// absent (D-070); else I001.
+fn check_destructure_contract(
+    k: &Checker,
+    c: &Cir,
+    ts: &mut Types,
+    inst: &cir.Destructure,
+) Abort!void {
+    let f = c.func(k.fid)?
+    let ty = c.place_type(ts, f, inst.place)?
+    if in_payload(c, inst.place) { return Err(Abort.Internal) }
+    if not types.is_enum_like(ts, ty) { return Ok() }
+    let v = inst.variant
+    if v < 0 or (v as i64) >= (types.variant_count(ts, ty) as i64) { return Err(Abort.Internal) }
+    if types.variant_payload_mk(ts, ty, v.truncate(u32))? is Some(pt) and
+        not types.is_copyable(ts, pt)? {
+        return Err(Abort.Internal)
+    }
+    Ok()
+}
+
+fn wild_span(c: &Cir, r: cir.Range, field: u32) ?Span {
+    for w in c.wild_list(r) {
+        if w.field == field { return Some(w.span) }
+    }
+    None
+}
+
+fn destructure(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    place: Place,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+) Abort!void {
+    let f = c.func(k.fid)?
+    var path = empty_path()
+    let through = place_path(c, place, &mut path)?
+    let ti0 = k.index(place.local.raw())
+    let ty = c.place_type(ts, f, place)?
+    if through {
+        if ti0 >= 0 {
+            let _ = check_available(
+                k,
+                c,
+                ts,
+                ds,
+                sts,
+                s,
+                ti0.truncate(u32),
+                &path,
+                span,
+                "used",
+                false,
+            )?
+        }
+        if not types.is_copyable(ts, ty)? and k.report {
+            let pn = place_name(c, ts, ds, f, place)?
+            let m = ds.mark()
+            ds.push("cannot destructure `")?
+            ds.push_text(pn)?
+            ds.push("` behind a reference")?
+            let msg = ds.since(m)
+            let lb = ds.text("value is behind a reference")?
+            var x = ex(lb)
+            x.help = Some(
+                ds.text(
+                    "destructure a borrow of the value, or move the whole value out of the reference first",
+                )?,
+            )
+            error(k, c, ds, "L011", None, span, msg, x)?
+        }
+        return Ok()
+    }
+    if ti0 < 0 or sts.conf(s, ti0.truncate(u32)) { return Ok() }
+    let ti = ti0.truncate(u32)
+    let tr = k.tr(ti)?
+    let eff = k.effective_path(&tr, &path)
+    let k_eff = k.node_at(&tr, path_slice(&eff)).truncate(u32)
+    var list = List(u32).init(k.alloc)
+    let r = destructure_in(
+        k,
+        c,
+        ts,
+        ds,
+        sts,
+        s,
+        &tr,
+        &path,
+        &eff,
+        k_eff,
+        place,
+        span,
+        wild_spans,
+        drain_item,
+        &mut list,
+    )
+    list.deinit()
+    r
+}
+
+fn destructure_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    tr: &Tracked,
+    path: &Path,
+    eff: &Path,
+    k_eff: u32,
+    place: Place,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+    list: &mut List(u32),
+) Abort!void {
+    k.nodes_rel(tr, path_slice(eff), 1, list)?
+    var ok = true
+    for n in list.as_slice() {
+        if sts.st(s, tr.first +% n) != LIVE { ok = false }
+    }
+    if sts.st(s, tr.first +% k_eff) != LIVE { ok = false }
+    if not ok {
+        let _ = check_available(k, c, ts, ds, sts, s, tr.index, eff, span, "destructured", false)?
+    } else if eff.len != path.len {
+        check_untracked_move(k, c, ts, ds, tr, eff, place, span, "destructured")?
+    } else {
+        k.nodes_rel(tr, path_slice(eff), 0, list)?
+        var inner = List(u32).init(k.alloc)
+        var live = List(u32).init(k.alloc)
+        var groups = List(i64).init(k.alloc)
+        var members = List(u32).init(k.alloc)
+        let r = destructure_groups(
+            k,
+            c,
+            ts,
+            ds,
+            sts,
+            s,
+            tr,
+            eff,
+            k_eff,
+            span,
+            wild_spans,
+            drain_item,
+            list,
+            &mut inner,
+            &mut live,
+            &mut groups,
+            &mut members,
+        )
+        inner.deinit()
+        live.deinit()
+        groups.deinit()
+        members.deinit()
+        r?
+    }
+    k.nodes_rel(tr, path_slice(eff), 0, list)?
+    mark_moved(tr, sts, s, &list, span)
+    Ok()
+}
+
+fn destructure_groups(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    tr: &Tracked,
+    eff: &Path,
+    k_eff: u32,
+    span: ?Span,
+    wild_spans: cir.Range,
+    drain_item: bool,
+    sub: &List(u32),
+    inner: &mut List(u32),
+    live: &mut List(u32),
+    groups: &mut List(i64),
+    members: &mut List(u32),
+) Abort!void {
+    for n in sub.as_slice() {
+        if n != k_eff { inner.push(n)? }
+    }
+    live_obligations(k, sts, s, tr.index, &inner, live)?
+    // One L006 per `_` that leaves linear parts (at the `_`), and one at
+    // the destructuring for any other parts.
+    for n in live.as_slice() {
+        var g: i64 = -1
+        let nd = k.node(tr, n)?
+        let p = k.node_path(&nd)
+        if p.len > (eff.len as usize) {
+            let fi = *p.get(eff.len as usize)?
+            if wild_span(c, wild_spans, fi).is_some() { g = fi as i64 }
+        }
+        var seen = false
+        for x in groups.as_slice() {
+            if x == g { seen = true }
+        }
+        if not seen { groups.push(g)? }
+    }
+    for g in groups.as_slice() {
+        members.clear()
+        for n in live.as_slice() {
+            var gn: i64 = -1
+            let nd = k.node(tr, n)?
+            let p = k.node_path(&nd)
+            if p.len > (eff.len as usize) {
+                let fi = *p.get(eff.len as usize)?
+                if wild_span(c, wild_spans, fi).is_some() { gn = fi as i64 }
+            }
+            if gn == g { members.push(n)? }
+        }
+        let at = if g >= 0 { wild_span(c, wild_spans, g.truncate(u32)) } else { span }
+        report_discarded_fields(k, c, ts, ds, tr, &members, at, drain_item and g == 0)?
+    }
+    Ok()
+}
+
+fn report_discarded_fields(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    span: ?Span,
+    loop_var: bool,
+) Abort!void {
+    if not k.report { return Ok() }
+    if loop_var {
+        var ety = k.node(tr, 0)?.shown_ty
+        if ts.kind(ety) is Ty.Tuple(e) and e.len > 0 { ety = ts.elem(e, 0) }
+        let m = ds.mark()
+        ds.push("the drained element of type `")?
+        push_type(ds, ts, ety)?
+        ds.push("` is linear and is discarded by `_`")?
+        let msg = ds.since(m)
+        var x = ex(ds.text("discarded here")?)
+        x.help = Some(ds.text("bind it to a name and consume it in the loop body")?)
+        return error(k, c, ds, "L006", None, span, msg, x)
+    }
+    // The distinct names, in order.
+    var names = List(Text).init(k.alloc)
+    let r = discarded_names(k, ts, ds, tr, live, &mut names)
+    let n = names.len()
+    let m = ds.mark()
+    let r2 = match r {
+        Ok(_) => discarded_msg(ds, &names),
+        Err(e) => Err(e),
+    }
+    names.deinit()
+    r2?
+    let msg = ds.since(m)
+    var x = ex(ds.text("discarded here")?)
+    x.help = Some(
+        ds.text(
+            if n > 1 {
+                "bind the linear fields to a name and consume them"
+            } else {
+                "bind the linear field to a name and consume it"
+            },
+        )?,
+    )
+    error(k, c, ds, "L006", Some(*tr), span, msg, x)
+}
+
+fn discarded_names(
+    k: &Checker,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    names: &mut List(Text),
+) Abort!void {
+    for n in live {
+        let nd = k.node(tr, n)?
+        let m = ds.mark()
+        if tr.named {
+            ds.push("`")?
+            ds.push(k.names.get(nd.display))?
+            ds.push("`")?
+        } else {
+            ds.push("of type `")?
+            push_type(ds, ts, nd.shown_ty)?
+            ds.push("`")?
+        }
+        let t = ds.since(m)
+        var dup = false
+        for o in names.as_slice() {
+            if ds.text_eq(o, t) { dup = true }
+        }
+        if not dup { names.push(t)? }
+    }
+    Ok()
+}
+
+fn discarded_msg(ds: &mut Diagnostics, names: &List(Text)) Abort!void {
+    ds.push(if names.len() > 1 { "linear fields " } else { "linear field " })?
+    var first = true
+    for t in names.as_slice() {
+        if not first { ds.push(", ")? }
+        first = false
+        ds.push_text(t)?
+    }
+    ds.push(" discarded by `_` in a destructuring pattern")
+}
+
+fn report_unconsumed(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    span: ?Span,
+    where_: []u8,
+    error_exit: bool,
+) Abort!void {
+    if not k.report { return Ok() }
+    let n0 = k.node(tr, 0)?
+    let disp = k.names.get(n0.display)
+    var help: ?Text = None
+    var notes: ?Text = None
+    let release: ?Text = if tr.named { release_method(ts, n0.ty) } else { None }
+    let m = ds.mark()
+    if release is Some(rm) {
+        ds.push("release ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" with `")?
+        ds.push(disp)?
+        ds.push(".")?
+        ds.push(ts.text(rm))?
+        ds.push(
+            "()` (or consume it otherwise: pass it by value, return it, or destructure it) before this point",
+        )?
+    } else {
+        ds.push("consume ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" (pass it by value, return it, or destructure it) before this point")?
+    }
+    if tr.named and not n0.in_closure and not tr.local.topic {
+        ds.push("; or write ")?
+        let fallible = if release is Some(rm) {
+            release_returns_result(ts, n0.ty, rm)
+        } else {
+            false
+        }
+        if release is Some(rm) {
+            ds.push(if fallible { "`errdefer " } else { "`defer " })?
+            ds.push(disp)?
+            ds.push(".")?
+            ds.push(ts.text(rm))?
+            ds.push("()`")?
+        } else {
+            ds.push("`defer <a call consuming ")?
+            ds.push(disp)?
+            ds.push(">`")?
+        }
+        ds.push(
+            if tr.local.kind is cir.LocalKind.Param {
+                " at the top of the body"
+            } else {
+                " right after it is created"
+            },
+        )?
+        if release is Some(rm) and fallible {
+            // A `defer` of `close(self: Self) E!void` would drop its error (T076).
+            ds.push(" and `")?
+            ds.push(disp)?
+            ds.push(".")?
+            ds.push(ts.text(rm))?
+            ds.push(
+                "()?` on the success path: the `errdefer` covers the error exits (decisions D-1620)",
+            )?
+        } else {
+            ds.push(": it runs at every exit where the value is still live (decisions D-1620)")?
+        }
+        if tr.local.held {
+            let _ = ds.since(m)
+            let m2 = ds.mark()
+            ds.push("`")?
+            ds.push(disp)?
+            ds.push(
+                "` was already moved into an operand of a call or literal that is still being built when this exit leaves, so a `defer` or `errdefer` naming `",
+            )?
+            ds.push(disp)?
+            ds.push(
+                "` does not release it; evaluate the operand that can fail first (`let v = <operand>?`), then pass `",
+            )?
+            ds.push(disp)?
+            ds.push("` (decisions D-290)")?
+            help = Some(ds.since(m2))
+        }
+    }
+    if help.is_none() { help = Some(ds.since(m)) }
+    if n0.in_closure {
+        let m3 = ds.mark()
+        ds.push("call ")?
+        name_of(k, ds, tr, 0)?
+        ds.push(" before this point: a linear closure is consumed by its call (decisions D-092)")?
+        help = Some(ds.since(m3))
+    } else if tr.local.topic and span_text(ds, span) == "|>" {
+        let lhs = span_text_of(ds, tr.local.span)?
+        if is_simple_path(ds.get_text(lhs)) {
+            let m4 = ds.mark()
+            ds.push(
+                "the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, or destructure it; `",
+            )?
+            ds.push_text(lhs)?
+            ds.push("` was moved into `_`, so to only borrow it pipe a borrow, `&")?
+            ds.push_text(lhs)?
+            ds.push(" |> ...` (decisions D-133, D-134)")?
+            help = Some(ds.since(m4))
+        } else {
+            help = Some(
+                ds.text(
+                    "the right-hand side of this `|>` must consume `_`: pass it by value (`f(_)`), return it, or destructure it (decisions D-133)",
+                )?,
+            )
+        }
+    }
+    // The distinct names of the live nodes.
+    errdefer var names = List(Text).init(k.alloc)
+    let r = unconsumed_names(k, ds, tr, live, &mut names)
+    let nnames = names.len()
+    let root_live = match live.get(0) {
+        Some(l) => nnames == 1 and k.names.get(k.node(tr, *l)?.display) == k.names.get(n0.display),
+        None => false,
+    }
+    let mm = ds.mark()
+    let r2 = match r {
+        Ok(_) => {
+            match tr.local.note {
+                Some(_) => {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not fully consumed on this path")
+                },
+                None => if root_live {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not consumed on this path")
+                } else {
+                    describe(k, ts, ds, tr, 0)?
+                    ds.push(" is not fully consumed on this path")
+                },
+            }
+        },
+        Err(e) => Err(e),
+    }
+    let msg = ds.since(mm)
+    let mn = ds.mark()
+    let r3 = match r2 {
+        Ok(_) => if tr.local.note.is_none() and not root_live {
+            ds.push("still holding: ")?
+            var first = true
+            for t in names.as_slice() {
+                if not first { ds.push(", ")? }
+                first = false
+                ds.push_text(t)?
+            }
+            let ok: Abort!void = Ok()
+            ok
+        } else {
+            let ok: Abort!void = Ok()
+            ok
+        },
+        Err(e) => Err(e),
+    }
+    names.deinit()
+    r3?
+    let holding = ds.since(mn)
+    match tr.local.note {
+        Some(nt) => {
+            notes = Some(ds.text(c.bytes(nt))?)
+            help = None
+        },
+        None => if not root_live {
+            notes = Some(holding)
+            if any_closure(k, tr, live)? {
+                let m5 = ds.mark()
+                ds.push("consume ")?
+                name_of(k, ds, tr, 0)?
+                ds.push(
+                    " before this point; the linear closures in it are consumed by calling them (decisions D-092)",
+                )?
+                help = Some(ds.since(m5))
+            }
+        },
+    }
+    let ml = ds.mark()
+    name_of(k, ds, tr, 0)?
+    ds.push(" ")?
+    ds.push(where_)?
+    let label = ds.since(ml)
+    var x = ex(label)
+    x.note = notes
+    x.help = help
+    error(k, c, ds, "L001", Some(*tr), span, msg, x)
+}
+
+fn unconsumed_names(
+    k: &Checker,
+    ds: &mut Diagnostics,
+    tr: &Tracked,
+    live: []u32,
+    names: &mut List(Text),
+) Abort!void {
+    for n in live {
+        let nd = k.node(tr, n)?
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(k.names.get(nd.display))?
+        ds.push("`")?
+        let t = ds.since(m)
+        var dup = false
+        for o in names.as_slice() {
+            if ds.text_eq(o, t) { dup = true }
+        }
+        if not dup { names.push(t)? }
+    }
+    Ok()
+}
+
+fn transfer_term(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    bid: cir.BlockId,
+) Abort!void {
+    let f = c.func(k.fid)?
+    let b = c.block(f, bid)?
+    let t = b.term?
+    match t {
+        Terminator.Goto(_) => Ok(),
+        Terminator.Branch(br) => uo(k, c, ts, ds, sts, s, br.cond, br.span),
+        Terminator.Return(ret) => {
+            let span = if ret.span.is_some() { ret.span } else { fallback_span(c, f, Some(b)) }
+            if ret.value is Some(v) {
+                uo(k, c, ts, ds, sts, s, v, span)?
+            }
+            var live = List(u32).init(k.alloc)
+            let r = return_live(k, c, ts, ds, sts, s, span, &mut live)
+            live.deinit()
+            r
+        },
+        Terminator.Unreachable(_) => Ok(),
+    }
+}
+
+fn return_live(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    s: u32,
+    span: ?Span,
+    live: &mut List(u32),
+) Abort!void {
+    var ti: u32 = 0
+    let n = u32.try_from(k.tracked.len())?
+    while ti < n {
+        if not sts.conf(s, ti) {
+            let tr = k.tr(ti)?
+            subtree_live(k, sts, s, &tr, live)?
+            if live.len() > 0 and k.report {
+                report_unconsumed(
+                    k,
+                    c,
+                    ts,
+                    ds,
+                    &tr,
+                    live.as_slice(),
+                    span,
+                    "is still live when the function returns",
+                    false,
+                )?
+            }
+        }
+        ti +%= 1
+    }
+    Ok()
+}
+
+/// Transfers block `bid` on slot `s` in place.
+fn transfer_block(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    s: u32,
+    bid: cir.BlockId,
+) Abort!void {
+    k.cur_block = Some(bid)
+    let f = c.func(k.fid)?
+    let b = c.block(f, bid)?
+    for inst in c.inst_list(b) {
+        if sts.skip(s) >= 0 {
+            if inst is Inst.ErrDeferEnd(e) and (e.id as i64) == sts.skip(s) { sts.set_skip(s, -1) }
+            continue
+        }
+        transfer_inst(k, c, ts, ds, sts, s, &inst)?
+    }
+    if sts.skip(s) < 0 { transfer_term(k, c, ts, ds, sts, s, bid)? }
+    Ok()
+}
+
+/// An incoming edge of a join: the state's slot and whether it is a loop
+/// back edge.
+const Edge = struct {
+    slot: u32,
+    back: bool,
+}
+
+/// Joins the incoming states of block `bid` into slot `out`.
+fn join(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    bid: cir.BlockId,
+    incoming: []Edge,
+    out: u32,
+) Abort!void {
+    let e0 = *incoming.get(0)?
+    sts.copy(e0.slot, out)
+    if incoming.len == 1 { return Ok() }
+    for e in incoming {
+        if sts.skip(e.slot) != sts.skip(out) { sts.set_skip(out, -1) }
+    }
+    let nt = u32.try_from(k.tracked.len())?
+    var ti: u32 = 0
+    while ti < nt {
+        let tr = k.tr(ti)?
+        var any_conflict = false
+        for e in incoming {
+            if sts.conf(e.slot, ti) { any_conflict = true }
+        }
+        if any_conflict {
+            set_conflict(k, sts, out, ti)?
+            ti +%= 1
+            continue
+        }
+        var disagree: i64 = -1
+        var n: u32 = 0
+        while n < tr.count {
+            let idx = tr.first +% n
+            let first = sts.st(e0.slot, idx)
+            var same = true
+            var any_live = false
+            var any_dead = false
+            var moved_at: ?Span = None
+            for e in incoming {
+                let v = sts.st(e.slot, idx)
+                if v != first { same = false }
+                if v == LIVE {
+                    any_live = true
+                } else {
+                    any_dead = true
+                    if moved_at.is_none() { moved_at = sts.at(e.slot, idx) }
+                }
+            }
+            let merged = if same {
+                first
+            } else {
+                if k.node(&tr, n)?.obligation and any_live and any_dead and disagree < 0 {
+                    disagree = n as i64
+                }
+                MOVED
+            }
+            sts.set_st(out, idx, merged)
+            sts.set_at(out, idx, if merged == MOVED { moved_at } else { None })
+            n +%= 1
+        }
+        if disagree >= 0 {
+            report_join(k, c, ts, ds, sts, bid, &tr, disagree.truncate(u32), incoming)?
+            set_conflict(k, sts, out, ti)?
+        } else {
+            sts.set_conf(out, ti, false)
+        }
+        ti +%= 1
+    }
+    Ok()
+}
+
+fn report_join(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &States,
+    bid: cir.BlockId,
+    tr: &Tracked,
+    n: u32,
+    incoming: []Edge,
+) Abort!void {
+    let f = c.func(k.fid)?
+    let b = *c.block(f, bid)?
+    let in_closure = k.node(tr, n)?.in_closure
+    if b.loop_span is Some(ls) {
+        var entry_live = false
+        var back_dead = false
+        for e in incoming {
+            let v = sts.st(e.slot, tr.first +% n)
+            if e.back and v != LIVE { back_dead = true }
+            if not e.back and v == LIVE { entry_live = true }
+        }
+        // A `defer` in the body consumed it at the end of an iteration (D-1620).
+        var by_defer: ?Span = None
+        if entry_live and back_dead and not in_closure {
+            for e in incoming {
+                if not e.back { continue }
+                if sts.at(e.slot, tr.first +% n) is Some(at) {
+                    for r in k.defer_ranges.as_slice() {
+                        if r.file == at.file and r.start <= at.start and at.end <= r.end {
+                            by_defer = Some(defer_kw_span(r))
+                        }
+                    }
+                }
+            }
+        }
+        let m = ds.mark()
+        if entry_live and back_dead {
+            ds.push("loop consumes ")?
+            describe(k, ts, ds, tr, n)?
+            if in_closure {
+                ds.push(", which is defined outside the loop, on every iteration")?
+            } else {
+                ds.push(
+                    ", which is defined outside the loop, without re-initializing it before the next iteration",
+                )?
+            }
+        } else {
+            describe(k, ts, ds, tr, n)?
+            ds.push(" is not in the same state at the start of every loop iteration")?
+        }
+        let msg = ds.since(m)
+        let m2 = ds.mark()
+        if in_closure {
+            ds.push("a linear closure can be called only once (decisions D-092): call ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" after the loop, or make it inside the loop body")?
+        } else if by_defer.is_some() {
+            ds.push("a `defer` in a loop body runs at the end of every iteration: declare ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" inside the loop, or move the `defer` out of it (decisions D-1620)")?
+        } else {
+            ds.push("re-initialize ")?
+            name_of(k, ds, tr, n)?
+            ds.push(" before the loop repeats, or consume it after the loop")?
+        }
+        let help = ds.since(m2)
+        var x = ex(ds.text("next iteration starts here")?)
+        x.help = Some(help)
+        x.always = true
+        if by_defer is Some(kw) {
+            let t = ds.text("this `defer` consumes it at the end of every iteration")?
+            x.extra = Some(Label { span: kw, message: t })
+        }
+        return error(k, c, ds, "L004", Some(*tr), Some(ls), msg, x)
+    }
+    let span = if b.merge_span.is_some() { b.merge_span } else { fallback_span(c, f, Some(&b)) }
+    var extra: ?Label = None
+    var consumed_at: ?Span = None
+    for e in incoming {
+        if sts.st(e.slot, tr.first +% n) != LIVE and extra.is_none() {
+            extra = consumed_label(k, ds, tr, sts, e.slot, n)?
+            consumed_at = sts.at(e.slot, tr.first +% n)
+        }
+    }
+    let naming_defer: ?Span = if in_closure or n != 0 { None } else { defer_naming(k, tr.local.id) }
+    // The deferred call's text, `key.deinit()` of `defer key.deinit()` (before the help's mark: it is pooled too).
+    let deferred_call: ?Text = match naming_defer {
+        Some(r) => deferred_call_text(ds, r)?,
+        None => None,
+    }
+    let hand_release = is_deferred_call_at(ds, consumed_at, deferred_call)?
+    let m = ds.mark()
+    if in_closure {
+        ds.push("call ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" on every path, or on none of them (decisions D-092)")?
+    } else if hand_release and deferred_call is Some(call) {
+        // The one branch releases it by hand with the deferred call itself (lane defer-linear review).
+        push_delete_hand_release(k, ds, tr, n, call)?
+    } else if deferred_call is Some(after_kw) {
+        // A one-branch hand-off of a value a `defer` releases (11c review): the `defer` runs only at exits, so
+        // the branch that keeps the value must release it itself.
+        ds.push("the `defer` releases ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" only at the exits, not where the paths join: release it with `")?
+        ds.push_text(after_kw)?
+        ds.push("` on the path that does not hand it off (`else { ")?
+        ds.push_text(after_kw)?
+        ds.push(
+            " }` when the hand-off is in the `then` branch), or consume it on every path (decisions D-1620)",
+        )?
+    } else {
+        ds.push("consume ")?
+        name_of(k, ds, tr, n)?
+        ds.push(" on every path, or on none of them")?
+    }
+    let help = ds.since(m)
+    let m2 = ds.mark()
+    describe(k, ts, ds, tr, n)?
+    ds.push(" is consumed on some paths but not on others")?
+    let msg = ds.since(m2)
+    var x = ex(ds.text("paths join here")?)
+    x.help = Some(help)
+    x.always = true
+    x.extra = extra
+    if naming_defer is Some(r) and x.extra.is_none() {
+        x.extra = Some(defer_exits_label(ds, r)?)
+    }
+    error(k, c, ds, "L003", Some(*tr), span, msg, x)
+}
+
+/// The function's block order and predecessor table.
+const Cfg = linear struct {
+    order: List(cir.BlockId),
+    /// Block id -> position in `order` (`cir.NONE`: unreachable).
+    rpo: List(u32),
+    /// Predecessors of block b: `preds[pstart[b] .. pstart[b + 1]]`.
+    pstart: List(u32),
+    preds: List(cir.BlockId),
+
+    fn deinit(self: Self) void {
+        let Cfg { order, rpo, pstart, preds } = self
+        order.deinit()
+        rpo.deinit()
+        pstart.deinit()
+        preds.deinit()
+    }
+}
+
+fn make_cfg(c: &Cir, f: &Function, alloc: Allocator, g: &mut Cfg) Abort!void {
+    block_order(c, f, alloc, &mut g.order)?
+    for _ in cir.block_ids(f) { g.rpo.push(cir.NONE)? }
+    var i: u32 = 0
+    for x in g.order.as_slice() {
+        if g.rpo.get_mut(x as usize) is Some(r) {
+            *r = i
+        }
+        i +%= 1
+    }
+    var pairs = List((cir.BlockId, cir.BlockId)).init(alloc)
+    let r = cir.predecessors(c, f, &mut pairs)
+    if r.is_ok() {
+        for b in cir.block_ids(f) {
+            let _ = g.pstart.push(u32.try_from(g.preds.len()) ?? 0)
+            for (blk, p) in pairs.as_slice() {
+                if blk == b { let _ = g.preds.push(p) }
+            }
+        }
+        let _ = g.pstart.push(u32.try_from(g.preds.len()) ?? 0)
+    }
+    pairs.deinit()
+    r
+}
+
+fn preds_of(g: &Cfg, b: cir.BlockId) []cir.BlockId {
+    let s = *(g.pstart.get(b as usize) ?? return &[])
+    let e = *(g.pstart.get(((b as u32) +% 1) as usize) ?? return &[])
+    g.preds.as_slice().slice(s as usize, e as usize) ?? &[]
+}
+
+/// The state slot of block `b`: slots `0 .. nb` are the blocks' out-states (then S_INIT, S_WORK, S_TMP).
+fn bslot(b: cir.BlockId) u32 { b as u32 }
+
+fn rpo_of(g: &Cfg, b: cir.BlockId) u32 { *(g.rpo.get(b as usize) ?? return cir.NONE) }
+
+/// The in-state of block `b` into slot `out`.
+fn block_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    g: &Cfg,
+    nb: u32,
+    b: cir.BlockId,
+    out: u32,
+) Abort!void {
+    var edges = List(Edge).init(k.alloc)
+    let r = block_in_in(k, c, ts, ds, sts, g, nb, b, out, &mut edges)
+    edges.deinit()
+    r
+}
+
+fn block_in_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    g: &Cfg,
+    nb: u32,
+    b: cir.BlockId,
+    out: u32,
+    edges: &mut List(Edge),
+) Abort!void {
+    if b == 0 { edges.push(Edge { slot: slot(nb, S_INIT), back: false })? }
+    for p in preds_of(g, b) {
+        if not sts.holds(bslot(p)) { continue }
+        edges.push(Edge { slot: bslot(p), back: rpo_of(g, p) >= rpo_of(g, b) })?
+    }
+    if edges.len() == 0 {
+        sts.copy(slot(nb, S_INIT), out)
+        return Ok()
+    }
+    join(k, c, ts, ds, sts, b, &edges, out)
+}
+
+/// The out-state of every block (worklist, `RoundQueue`).
+fn fixpoint(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    g: &Cfg,
+    nb: u32,
+) Abort!void {
+    let n = u32.try_from(g.order.len())?
+    var q = RoundQueue.init(k.alloc, n)?
+    let r = fixpoint_in(k, c, ts, ds, sts, g, nb, &mut q)
+    // TEMP(8n): phases counters `linearity_visits` / `linearity_blocks` (item 7).
+    q.deinit()
+    r
+}
+
+fn fixpoint_in(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    sts: &mut States,
+    g: &Cfg,
+    nb: u32,
+    q: &mut RoundQueue,
+) Abort!void {
+    let limit = MAX_ROUNDS *% (g.order.len() as u64)
+    let work = slot(nb, S_WORK)
+    let f = c.func(k.fid)?
+    while true {
+        let pos = q.pop() ?? break
+        if q.visits > limit { return Err(Abort.Internal) }
+        let b = *g.order.get(pos as usize)?
+        block_in(k, c, ts, ds, sts, g, nb, b, work)?
+        transfer_block(k, c, ts, ds, sts, work, b)?
+        if not sts.holds(bslot(b)) or not sts.equals(bslot(b), work) {
+            sts.copy(work, bslot(b))
+            let bb = c.block(f, b)?
+            let (cnt, x, y) = cir.successors(&bb.term)
+            if cnt >= 1 { q.push(rpo_of(g, x))? }
+            if cnt >= 2 { q.push(rpo_of(g, y))? }
+        }
+    }
+    Ok()
+}
+
+fn run(k: &mut Checker, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    var g = Cfg {
+        order: List(cir.BlockId).init(k.alloc),
+        rpo: List(u32).init(k.alloc),
+        pstart: List(u32).init(k.alloc),
+        preds: List(cir.BlockId).init(k.alloc),
+    }
+    let r = run_cfg(k, c, ts, ds, &mut g)
+    g.deinit()
+    r
+}
+
+fn run_cfg(k: &mut Checker, c: &Cir, ts: &mut Types, ds: &mut Diagnostics, g: &mut Cfg) Abort!void {
+    let f = c.func(k.fid)?
+    make_cfg(c, f, k.alloc, g)?
+    check_terminators(c, ts, f, &g.order)?
+    let nb = f.blocks.len
+    let nn = u32.try_from(k.nodes.len())?
+    let nt = u32.try_from(k.tracked.len())?
+    var sts = States.init(k.alloc, nb +% 3, nn, nt)?
+    let r = run_states(k, c, ts, ds, g, &mut sts, nb)
+    sts.deinit()
+    r
+}
+
+fn run_states(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    g: &Cfg,
+    sts: &mut States,
+    nb: u32,
+) Abort!void {
+    initial_state(k, sts, slot(nb, S_INIT))
+    k.report = false
+    fixpoint(k, c, ts, ds, sts, g, nb)?
+    sts.check_alloc()?
+    k.report = true
+    let tmp = slot(nb, S_TMP)
+    for b in g.order.as_slice() {
+        k.cur_block = Some(b)
+        block_in(k, c, ts, ds, sts, g, nb, b, tmp)?
+        transfer_block(k, c, ts, ds, sts, tmp, b)?
+    }
+    sts.check_alloc()?
+    note_folded_exits(k, ds)
+}
+
+/// Deletes the disarmed `errdefer` copies and drops every marker (D-290).
+pub fn finish_errdefers(c: &mut Cir, fid: cir.FnId, runs: []ErrRun) Abort!void {
+    let f = *c.func(fid)?
+    var kept = List(Inst).init(c.insts.alloc)
+    var dead = List(cir.BlockId).init(c.insts.alloc)
+    let r = finish_in(c, &f, runs, &mut kept, &mut dead)
+    kept.deinit()
+    dead.deinit()
+    r
+}
+
+fn set_block_code(c: &mut Cir, index: usize, insts: []Inst, term: ?Terminator) Abort!void {
+    c.set_block_code(index, insts, term)
+}
+
+fn runs_of(runs: []ErrRun, id: u32) bool {
+    for e in runs {
+        if e.id == id { return e.runs }
+    }
+    false
+}
+
+fn finish_in(
+    c: &mut Cir,
+    f: &Function,
+    runs: []ErrRun,
+    kept: &mut List(Inst),
+    dead: &mut List(cir.BlockId),
+) Abort!void {
+    var b: u32 = 0
+    while b < f.blocks.len {
+        let bi = (f.blocks.start +% b) as usize
+        let bb = *c.blocks.get(bi)?
+        var has = false
+        for inst in c.inst_list(&bb) {
+            match inst {
+                Inst.ErrDeferBegin(_) => { has = true },
+                Inst.ErrDeferEnd(_) => { has = true },
+                _ => {},
+            }
+        }
+        if not has {
+            b +%= 1
+            continue
+        }
+        kept.clear()
+        dead.clear()
+        var term = bb.term
+        for inst in c.inst_list(&bb) {
+            match inst {
+                Inst.ErrDeferBegin(e) => {
+                    if not runs_of(runs, e.id) and
+                        e.region is Some(region) and
+                        e.after is Some(after) {
+                        term = Some(Terminator.Goto(cir.Goto { target: after, span: e.span }))
+                        for j in cir.blocks_between(region, after) { dead.push(j)? }
+                    }
+                },
+                Inst.ErrDeferEnd(_) => {},
+                _ => kept.push(inst)?,
+            }
+        }
+        for j in dead.as_slice() {
+            let un = Some(Terminator.Unreachable(cir.Unreachable {
+                span: None,
+                compile_error: false,
+                hint: false
+            }))
+            set_block_code(c, (f.blocks.start +% (j as u32)) as usize, &[], un)?
+        }
+        set_block_code(c, bi, &kept, term)?
+        b +%= 1
+    }
+    Ok()
+}
+
+/// Checks function `fid`; the ids of the `errdefer` markers that run are
+/// appended to `ran` (sorted), and the disarmed copies are deleted.
+pub fn check_function(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    ran: &mut List(u32),
+) Abort!void {
+    var k = Checker.init(ds.alloc(), fid)
+    let r = check_with(&mut k, c, ts, ds, ran)
+    k.deinit()
+    r
+}
+
+fn check_with(
+    k: &mut Checker,
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ran: &mut List(u32),
+) Abort!void {
+    analyse(k, c, ts, ds, ran)?
+    finish_errdefers(c, k.fid, &k.errdefer_runs)
+}
+
+/// The check of `k.fid` without the errdefer rewrite, which writes `c`: its
+/// diagnostics, and the ids of the markers that run appended to `ran`, sorted.
+fn analyse(
+    k: &mut Checker,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    ran: &mut List(u32),
+) Abort!void {
+    setup(k, c, ts)?
+    let errors_before = ds.error_count()
+    run(k, c, ts, ds)?
+    // an L-error here (a use after a hand-written release, say) already names the fix
+    if ds.error_count() == errors_before { warn_dead_defers(k, ds)? }
+    for e in k.errdefer_runs.as_slice() {
+        if e.runs { ran.push(e.id)? }
+    }
+    // `out.sort()`: insertion sort (few markers per function).
+    var i: usize = 1
+    while i < ran.len() {
+        var j = i
+        while j > 0 {
+            let a = *(ran.get(j -% 1) ?? break)
+            let b = *(ran.get(j) ?? break)
+            if a <= b { break }
+            if ran.get_mut(j -% 1) is Some(x) {
+                *x = b
+            }
+            if ran.get_mut(j) is Some(x) {
+                *x = a
+            }
+            j -%= 1
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+/// Function `fid` checked, or its `check` record replayed (checkcache):
+/// the record is the sorted `ran` list, whose errdefer rewrite is re-done.
+pub fn check_cached(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+) Abort!void {
+    var ran = List(u32).init(ds.alloc())
+    var key = List(u8).init(ds.alloc())
+    var entry = List(u8).init(ds.alloc())
+    var payload = List(u8).init(ds.alloc())
+    let r = check_or_replay(c, ts, ds, fid, cache, &mut ran, &mut key, &mut entry, &mut payload)
+    ran.deinit()
+    key.deinit()
+    entry.deinit()
+    payload.deinit()
+    r
+}
+
+fn check_or_replay(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+    ran: &mut List(u32),
+    key: &mut List(u8),
+    entry: &mut List(u8),
+    payload: &mut List(u8),
+) Abort!void {
+    let p = checkcache.probe(cache, c, ts, ds, fid, checkkey.Checker.Linearity, "", key, entry)?
+    if checkcache.replay(cache, &p) and checkcache.get_u32s(&entry, ran)? {
+        replay_ran(c, fid, &ran)?
+        return checkcache.keep_hit(cache, &key, &entry)
+    }
+    ran.clear()
+    check_function(c, ts, ds, fid, ran)?
+    checkcache.put_u32s(payload, &ran)?
+    checkcache.keep(
+        cache,
+        c,
+        ds,
+        fid,
+        checkkey.Checker.Linearity,
+        &p,
+        key.as_slice(),
+        entry.as_slice(),
+        payload.as_slice(),
+    )
+}
+
+/// `finish_errdefers` with the markers `ran` lists as running (a replayed
+/// check: the markers not listed are disarmed, as `runs_of` reads them).
+fn replay_errdefers(c: &mut Cir, fid: cir.FnId, ran: []u32, runs: &mut List(ErrRun)) Abort!void {
+    for id in ran { runs.push(ran_copy(id))? }
+    finish_errdefers(c, fid, &runs)
+}
+
+// The pre-check's linearity errors as C003 (D-148), the instance notes (D-150).
+fn precheck_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.precheck_errors_of(c, ds, first, f)
+}
+
+fn note_instance_errors(c: &Cir, ds: &mut Diagnostics, first: u32, f: &Function) Abort!void {
+    cir.note_instance_errors_of(c, ds, first, f)
+}
+
+/// The pre-check functions first, then every function: on `th`'s
+/// worker threads (decision stack-plan-and-threaded-checkers), with the
+/// diagnostics and the CIR of a serial check.
+pub fn check_program(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
+) Abort!void {
+    for i in 0..prog.prechecks.len {
+        let fid = *c.fn_list(prog.prechecks).get(i as usize)?
+        let first = ds.len()
+        ds.suspend_limit()
+        ds.precheck_step(true)
+        let r = check_cached(c, ts, ds, fid, cache)
+        ds.precheck_step(false)
+        let f = *c.func(fid)?
+        precheck_errors(c, ds, first, &f)?
+        let rl = ds.resume_limit()
+        r?
+        rl?
+    }
+    var pr = ProgramRun {
+        probes: checkcache.Probes.init(ds.alloc()),
+        lanes: List(Lane).init(ds.alloc()),
+        slots: List(checkthreads.Slot).init(ds.alloc()),
+    }
+    let r = check_functions(c, ts, ds, prog, cache, th, &mut pr)
+    pr.deinit()
+    r
+}
+
+/// The generated test runner (`charmi:test_main`) moves each test's result
+/// into a runner call and has no `errdefer`: nothing to check or finish.
+/// Its blocks and its tracked nodes both grow with the test count, so its
+/// dense state table is quadratic (whole std, 491 tests: 4.3 GB of this
+/// stage's peak).
+fn skipped(prog: &cir.Program, fid: cir.FnId) bool {
+    if prog.test_main is Some(tm) { tm == fid } else { false }
+}
+
+/// The functions' check in three passes, as ranges_fn's: every function's
+/// probe; the functions no record replays analysed on worker threads (on a
+/// copy of the sink, `Diagnostics.reading_copy`; `Types` frozen); then, in
+/// program order, each one's record replayed, its worker's clean outcome
+/// applied (the errdefer rewrite, which writes the CIR) or, for one whose
+/// worker saw a diagnostic or an abort, a serial check with the real sink.
+fn check_functions(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    probe_all(c, ts, ds, prog, cache, pr)?
+    check_on_threads(c, ts, ds, prog, cache, th, pr)?
+    defer var ran = List(u32).init(ds.alloc())
+    for i in 0..prog.functions.len {
+        let fid = *c.fn_list(prog.functions).get(i as usize)?
+        if skipped(prog, fid) { continue }
+        let first = ds.len()
+        ran.clear()
+        finish_one(c, ts, ds, fid, cache, pr, i, &mut ran)?
+        let f = *c.func(fid)?
+        if f.instance_notes.len > 0 { note_instance_errors(c, ds, first, &f)? }
+    }
+    Ok()
+}
+
+/// The state of `check_functions`'s passes.
+const ProgramRun = linear struct {
+    /// Each function's `check` probe, by position in `prog.functions` (a
+    /// skipped one's is not keyed).
+    probes: checkcache.Probes,
+    /// The workers' lanes (`check_on_threads`).
+    lanes: List(Lane),
+    /// Each function's lane and position in it (`NO_SLOT`: checked serially).
+    slots: List(checkthreads.Slot),
+
+    fn deinit(self: Self) void {
+        let ProgramRun { probes, lanes, slots } = self
+        probes.deinit()
+        let e = for l in lanes.drain() { l.deinit() }
+        e.free_empty()
+        slots.deinit()
+    }
+}
+
+/// One worker's functions and what it found (`run_lane`).
+const Lane = linear struct {
+    /// The program, read-only while the workers run: a `Cir`, a frozen
+    /// `Types` and the sink whose sources the worker copies
+    /// (`checkthreads.addr_of`).
+    c: usize,
+    ts: usize,
+    ds: usize,
+    fids: List(cir.FnId),
+    /// One per function of `fids` analysed (fewer if the worker stopped early).
+    outcomes: List(Outcome),
+    /// The errdefer markers that run, of the clean outcomes.
+    ran: List(u32),
+
+    fn deinit(self: Self) void {
+        let Lane { c: _, ts: _, ds: _, fids, outcomes, ran } = self
+        fids.deinit()
+        outcomes.deinit()
+        ran.deinit()
+    }
+}
+
+/// What a worker found for one function.
+const Outcome = struct {
+    /// Analysed without a diagnostic and without an abort: the markers that
+    /// run are `Lane.ran[from..to]`.  Otherwise it is checked again serially.
+    clean: bool,
+    from: u32,
+    to: u32,
+}
+
+/// Every function's `check` probe, in program order, before any is checked.
+fn probe_all(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    prog: &cir.Program,
+    cache: &mut checkcache.Session,
+    pr: &mut ProgramRun,
+) Abort!void {
+    defer var key = List(u8).init(ds.alloc())
+    defer var entry = List(u8).init(ds.alloc())
+    let none = checkcache.Probe.none(ds)
+    for fid in c.fn_list(prog.functions) {
+        key.clear()
+        entry.clear()
+        let p = if skipped(prog, fid) {
+            none
+        } else {
+            checkcache.probe(
+                cache,
+                c,
+                ts,
+                ds,
+                fid,
+                checkkey.Checker.Linearity,
+                "",
+                &mut key,
+                &mut entry,
+            )?
+        }
+        pr.probes.push(p, &key, &entry)?
+        pr.slots.push(checkthreads.NO_SLOT)?
+    }
+    Ok()
+}
+
+/// The functions no record replays, analysed on `th`'s workers, function
+/// `k` of them on lane `k % lanes`.
+fn check_on_threads(
+    c: &Cir,
+    ts: &mut Types,
+    ds: &Diagnostics,
+    prog: &cir.Program,
+    cache: &checkcache.Session,
+    th: checkthreads.Threads,
+    pr: &mut ProgramRun,
+) Abort!void {
+    let Some(run_all) = th.run_all else { return Ok() }
+    let n = checkthreads.lane_count(th, pr.probes.misses(cache))
+    if n < 2 { return Ok() }
+    pr.lanes.reserve(n)?
+    while pr.lanes.len() < n {
+        // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+        let alloc = heap.page()
+        let lane = Lane {
+            c: checkthreads.addr_of(Cir, c),
+            ts: checkthreads.addr_of(Types, ts),
+            ds: checkthreads.addr_of(Diagnostics, ds),
+            fids: List(cir.FnId).init(alloc),
+            outcomes: List(Outcome).init(alloc),
+            ran: List(u32).init(alloc),
+        }
+        if pr.lanes.try_push(lane) is Err((_, back)) {
+            back.deinit()
+            return Err(Abort.OutOfMemory)
+        }
+    }
+    var k: usize = 0
+    var i: usize = 0
+    for fid in c.fn_list(prog.functions) {
+        let slot = pr.slots.get_mut(i)?
+        let replayed = pr.probes.replays(cache, i)
+        i +%= 1
+        if replayed or skipped(prog, fid) { continue }
+        *slot = checkthreads.slot_of(k, n)
+        pr.lanes.get_mut(slot.lane as usize)?.fids.push(fid)?
+        k +%= 1
+    }
+    defer var boxes = List(usize).init(ds.alloc())
+    for l in pr.lanes.iter() { boxes.push(checkthreads.addr_of(Lane, l))? }
+    checkthreads.run_frozen(run_all, run_lane, &mut boxes, ts)
+    Ok()
+}
+
+/// A worker: analyses its lane's functions with a copy of the sink's sources
+/// (a diagnostic goes nowhere: the function is checked again serially).
+fn run_lane(addr: usize) usize {
+    // SAFETY: `check_on_threads` passes each lane to one worker and keeps it
+    // alive until every worker is done.
+    let lane = unsafe { checkthreads.mut_at(Lane, addr) }
+    // SAFETY: the program and the sink are not written while the workers run
+    // (`Cir` and `Diagnostics` are only read; `Types` is frozen, so its `&mut`
+    // methods fail instead of writing).
+    let c = unsafe { checkthreads.ref_at(Cir, lane.c) }
+    let ts = unsafe { checkthreads.mut_at(Types, lane.ts) }
+    let base = unsafe { checkthreads.ref_at(Diagnostics, lane.ds) }
+    // heap.page(): worker-thread code: the allocator must be thread-safe and outlive the job, so it is the page allocator (codemod exclusion)
+    let Ok(gpa) = heap.Gpa.init(heap.page()) else { return addr }
+    if base.reading_copy(gpa.allocator()) is Ok(d) {
+        var scratch = d
+        analyse_lane(c, ts, &mut scratch, lane)
+        scratch.deinit()
+    }
+    // A leak only wastes the worker's memory, which this returns anyway.
+    let _ = gpa.deinit()
+    addr
+}
+
+fn analyse_lane(c: &Cir, ts: &mut Types, scratch: &mut Diagnostics, lane: &mut Lane) void {
+    var ran = List(u32).init(scratch.alloc())
+    for fid in lane.fids.iter() {
+        ran.clear()
+        let before = scratch.len()
+        var k = Checker.init(scratch.alloc(), *fid)
+        let analysed = analyse(&mut k, c, ts, scratch, &mut ran).is_ok()
+        k.deinit()
+        let from = lane.ran.len().truncate(u32)
+        let clean = analysed and
+            scratch.len() == before and
+            lane.ran.extend_from_slice(&ran).is_ok()
+        if lane.outcomes
+            .push(Outcome { clean: clean, from: from, to: lane.ran.len().truncate(u32) })
+            .is_err() {
+            break
+        }
+    }
+    ran.deinit()
+}
+
+/// Function `fid` (position `i`) in program order: its record replayed, its
+/// worker's clean outcome applied, or else checked here; then its record kept.
+fn finish_one(
+    c: &mut Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    fid: cir.FnId,
+    cache: &mut checkcache.Session,
+    pr: &ProgramRun,
+    i: u32,
+    ran: &mut List(u32),
+) Abort!void {
+    let (probed, key, entry) = pr.probes.get(i as usize)?
+    if checkcache.replay(cache, &probed) and checkcache.get_u32s(entry, ran)? {
+        replay_ran(c, fid, &ran)?
+        return checkcache.keep_hit(cache, key, entry)
+    }
+    ran.clear()
+    // As if probed now: `keep` stores the record only if this check reports nothing.
+    let p = checkcache.restamp(&probed, ds)
+    if clean_outcome(pr, i) is Some((lane, o)) {
+        ran.extend_from_slice(lane.ran.as_slice().slice(o.from as usize, o.to as usize)?)?
+        replay_ran(c, fid, &ran)?
+    } else {
+        if on_worker(pr, i) { ds.count(diagnostics.CHECK_REDONE) }
+        check_function(c, ts, ds, fid, ran)?
+    }
+    defer var payload = List(u8).init(ds.alloc())
+    checkcache.put_u32s(&mut payload, &ran)?
+    checkcache.keep(
+        cache,
+        c,
+        ds,
+        fid,
+        checkkey.Checker.Linearity,
+        &p,
+        key,
+        entry,
+        payload.as_slice(),
+    )
+}
+
+/// The errdefer rewrite of `fid` with the markers `ran` lists as running.
+fn replay_ran(c: &mut Cir, fid: cir.FnId, ran: []u32) Abort!void {
+    var runs = List(ErrRun).init(c.insts.alloc)
+    let r = replay_errdefers(c, fid, ran, &mut runs)
+    runs.deinit()
+    r
+}
+
+/// Whether a worker checked function `i`.
+fn on_worker(pr: &ProgramRun, i: u32) bool {
+    if pr.slots.get(i as usize) is Some(s) { s.on_worker() } else { false }
+}
+
+/// The worker's outcome for function `i` when it was clean.
+fn clean_outcome(pr: &ProgramRun, i: u32) ?(&Lane, Outcome) {
+    let s = *pr.slots.get(i as usize)?
+    if not s.on_worker() { return None }
+    let lane = pr.lanes.get(s.lane as usize)?
+    let o = *lane.outcomes.get(s.at as usize)?
+    if o.clean { Some((lane, o)) } else { None }
+}

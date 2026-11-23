@@ -7,33 +7,18 @@
 // `defining_module_help` / `check_fn_body` / `mark_result` /
 // `closed_mismatch`.
 
-import ast
-import ast.Ast
-import ast.Kind
-import ct.eval
-import ct.freeze
-import ct.memory
-import ct.value
 import diagnostics
 import diagnostics.Abort
 import diagnostics.Label
 import diagnostics.Span
 import diagnostics.Text
 import diagnostics.oom
-import hir
-import hir.ExprId
-import hir.FnId
-import hir.HExprKind
-import hir.Hir
-import ids
-import ids.ModId
-import ids.NodeId
-import ids.SymId
-import ids.TypeId
-import lexer
-import macros
-import resolve
-import resolve.SymKind
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.lexer
+import frontend.resolve
+import frontend.resolve.SymKind
 import sema.body.BodyChecker
 import sema.body.BodyClosure
 import sema.body.BodyScopes
@@ -45,6 +30,10 @@ import sema.coerce
 import sema.comptime_check
 import sema.constrained
 import sema.core
+import sema.ct.eval
+import sema.ct.freeze
+import sema.ct.memory
+import sema.ct.value
 import sema.declare_fns
 import sema.defaults
 import sema.error_sets
@@ -53,10 +42,16 @@ import sema.ffi
 import sema.generics
 import sema.generics.Bind
 import sema.helpers
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.FnId
+import sema.hir.HExprKind
+import sema.hir.Hir
 import sema.interfaces
 import sema.linear_dyn
 import sema.macro_callee
 import sema.macro_util
+import sema.macros
 import sema.pat_support
 import sema.satisfies_attr
 import sema.send
@@ -72,12 +67,17 @@ import sema.templates
 import sema.trycoalesce
 import sema.type_eval
 import sema.type_path as tpath
+import sema.types
+import sema.types.Ty
 import sema.untaken
 import sema.visibility
 import std.collections.List
 import std.mem
-import types
-import types.Ty
+import support.ids
+import support.ids.ModId
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
 
 const NO_LABELS: [0]Label = []
 const NO_NOTES: [0]Text = []
@@ -1164,11 +1164,11 @@ pub fn memo_hit(ck: &mut Checker, h: ExprId) Abort!?state.CtVal {
 
 /// One top-level evaluation of `h` by the interpreter: its value, or None
 /// after an error (reported).  The checker's arenas are moved into the
-/// evaluation for its duration (`ct.eval.Lent`, D-1260), its comptime
+/// evaluation for its duration (`sema.ct.eval.Lent`, D-1260), its comptime
 /// values (`cvals`) becoming the evaluator's.
 pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!?state.CtVal {
     let qs = ck.v.quota_state
-    var quota = ct.eval.DEFAULT_QUOTA
+    var quota = sema.ct.eval.DEFAULT_QUOTA
     // A generator's compile (phase 12h, D-2267): its manifest's `limit_steps` bounds the sum of all its
     // evaluations, a macro expansion's too (D-2310).  Standard library modules are excluded so
     // platform `comptime if` guards in `std` neither consume nor trip the generator's budget.
@@ -1180,7 +1180,7 @@ pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!
         // A macro call being expanded: the quota its root expansion shares
         // (phase 4f, decisions D-186).
         let q = *ck.mac.expansions.quotas.get(qs as usize)?
-        quota = i64.try_from(q.quota) ?? ct.eval.DEFAULT_QUOTA
+        quota = i64.try_from(q.quota) ?? sema.ct.eval.DEFAULT_QUOTA
         branches = i64.try_from(q.branches) ?? 0
         if use_gen_quota and quota > gen_left +% branches {
             quota = if gen_left > 0 { gen_left +% branches } else { branches }
@@ -1243,7 +1243,7 @@ pub fn run_comptime(ck: &mut Checker, h: ExprId, site: Span, label: Text) Abort!
 /// counted once per level of the comptime recursion in the wasm seed's stack
 /// bound (P007), stays small (it held 10 KiB of these, D-3230).
 const RunParts = linear struct {
-    ev: ct.eval.Evaluator,
+    ev: sema.ct.eval.Evaluator,
     hir: hir.Hir,
     ts: types.Types,
     ds: diagnostics.Diagnostics,
@@ -1266,7 +1266,14 @@ fn new_run_parts(ck: &Checker, site: Span, label: Text, quota: i64, branches: i6
     }
     // SAFETY: `p` is a fresh block for one `RunParts`; each field is written once.
     unsafe {
-        init_evaluator_at(&mut (*p).ev as *mut ct.eval.Evaluator, a, site, label, quota, branches)
+        init_evaluator_at(
+            &mut (*p).ev as *mut sema.ct.eval.Evaluator,
+            a,
+            site,
+            label,
+            quota,
+            branches,
+        )
         init_at(hir.Hir, &mut (*p).hir as *mut hir.Hir, a)
         init_types_at(&mut (*p).ts as *mut types.Types, a)
         init_at(diagnostics.Diagnostics, &mut (*p).ds as *mut diagnostics.Diagnostics, a)
@@ -1292,14 +1299,14 @@ unsafe fn init_types_at(dst: *mut types.Types, alloc: mem.Allocator) void {
 /// Writes an evaluator with the run's quota to the unwritten `dst`.
 // SAFETY: `dst` is a field of a fresh block, not yet written
 unsafe fn init_evaluator_at(
-    dst: *mut ct.eval.Evaluator,
+    dst: *mut sema.ct.eval.Evaluator,
     alloc: mem.Allocator,
     site: Span,
     label: Text,
     quota: i64,
     branches: i64,
 ) void {
-    var ev = ct.eval.Evaluator.init(alloc, site, label)
+    var ev = sema.ct.eval.Evaluator.init(alloc, site, label)
     ev.set_quota(quota, branches)
     dst.write(ev)
 }
@@ -1326,7 +1333,7 @@ fn free_run_parts(b: mem.Box(RunParts)) void {
     // block is freed through the allocator it came from.
     unsafe {
         let (p, a) = b.into_raw()
-        deinit_at(ct.eval.Evaluator, &mut (*p).ev as *mut ct.eval.Evaluator)
+        deinit_at(sema.ct.eval.Evaluator, &mut (*p).ev as *mut sema.ct.eval.Evaluator)
         deinit_at(ast.Ast, &mut (*p).ast as *mut ast.Ast)
         deinit_at(lexer.TokenArena, &mut (*p).tk as *mut lexer.TokenArena)
         deinit_at(macros.Code, &mut (*p).code as *mut macros.Code)
@@ -1345,7 +1352,7 @@ unsafe fn deinit_at(comptime T: type, p: *mut T) void { p.read().deinit() }
 /// checker as the host.
 fn run_in(
     ck: &mut Checker,
-    ev: &mut ct.eval.Evaluator,
+    ev: &mut sema.ct.eval.Evaluator,
     h_a: &mut hir.Hir,
     ts_a: &mut types.Types,
     ds_a: &mut diagnostics.Diagnostics,
@@ -1353,10 +1360,10 @@ fn run_in(
     tk_a: &mut lexer.TokenArena,
     ast_a: &mut ast.Ast,
     h: ExprId,
-) Abort!?ct.value.Value {
-    var cx = ct.eval.Cx {
+) Abort!?sema.ct.value.Value {
+    var cx = sema.ct.eval.Cx {
         ev: ev,
-        host: dyn ct.eval.Host(ck),
+        host: dyn sema.ct.eval.Host(ck),
         h: h_a,
         ts: ts_a,
         ds: ds_a,
@@ -1364,7 +1371,7 @@ fn run_in(
         tk: tk_a,
         ar: ast_a,
     }
-    ct.eval.run(&mut cx, h)
+    sema.ct.eval.run(&mut cx, h)
 }
 
 /// An evaluation failed: when only no-panic obligations were reported, the
@@ -1429,7 +1436,7 @@ fn eval_item_in(ck: &mut Checker, bc: &mut BodyChecker, body: ast.NodeId, span: 
 pub fn const_value_hir(ck: &mut Checker, cv: state.ConstValue, span: Span) Abort!ExprId {
     let v = match cv.value {
         state.CtVal.V(v) => v,
-        state.CtVal.Type(t) => ct.value.Value.Type(t),
+        state.CtVal.Type(t) => sema.ct.value.Value.Type(t),
         state.CtVal.None => {
             if ck.v.defn_checks > 0 {
                 // A code parameter of a template's definition check: not
@@ -1441,11 +1448,12 @@ pub fn const_value_hir(ck: &mut Checker, cv: state.ConstValue, span: Span) Abort
             return Err(Abort.Internal)
         },
     }
-    if ct.memory.is_aggregate(&ck.ts, cv.ty) and not ct.freeze.has_fn_value(&ck.ct.values, v)? {
+    if sema.ct.memory.is_aggregate(&ck.ts, cv.ty) and
+        not sema.ct.freeze.has_fn_value(&ck.ct.values, v)? {
         let obj = state.const_object(ck, cv.ty, v)?
         let rt = ck.ts.ref_to(cv.ty, false)?
         let st = ck.hir.add_expr(rt, span, HExprKind.Static(hir.HStatic {
-            obj: ct.freeze.mo(obj),
+            obj: sema.ct.freeze.mo(obj),
         }))?
         return ck.hir.add_expr(cv.ty, span, HExprKind.Deref(hir.HDeref {
             base: st,

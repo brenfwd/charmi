@@ -1,0 +1,1643 @@
+// reflect: type reflection (charmi0's reflect.py, phase 8r; spec 3.2;
+// decisions D-154, D-161, D-250).
+//
+// Pure functions over `types.Types`: the members a type value answers at
+// compile time and the soft built-in types their values have (`TypeKind`,
+// `Field`, `Variant`, `Decl`, `TargetArch`, `TargetOs`).  Sema
+// (`Checker.reflect`) decides where a member applies and turns a result
+// into HIR; the evaluator asks sema for a type known only at comptime.
+//
+// The lists (`T.fields` / `T.variants` / `T.decls`) are frozen comptime
+// values built once per (member, type, view) and kept in
+// `Builtins.cache` (an ordered map; charmi0 keeps nominal types' lists on
+// the type and tuples' in `Builtins.structural` -- one map here, keyed by
+// the type's arena id: 8f interns structural types, so a tuple's id is its
+// structural key; D-901).  The walks `_layout_problem` / `_defining_part`
+// are explicit work stacks in charmi0's visiting order.
+
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Text
+import diagnostics.oom
+import frontend.resolve
+import frontend.resolve.Resolve
+import sema.ct.memory
+import sema.ct.memory.Origins
+import sema.ct.value
+import sema.ct.value.ROOT
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.ct.value.Values
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.collections.Set
+import std.heap
+import std.mem
+import std.str.num
+import std.testing
+import support.ids.SymId
+import support.ids.TypeId
+import support.omap.OrderedMap
+
+pub const MEMBERS: [_][]u8 = [
+    "linear",
+    "view",
+    "size",
+    "align",
+    "name",
+    "kind_of",
+    "fields",
+    "variants",
+    "decls",
+    "has",
+    "child",
+    "MIN",
+    "MAX",
+    "BITS",
+    "signed",
+    "copyable",
+    "INF",
+    "NAN",
+    "EPSILON",
+    "MIN_POSITIVE",
+    "lanes",
+    "send",
+    "sync",
+    "result",
+    "niche",
+    "private_fields",
+    "unit",
+    "params",
+]
+
+pub const SPEC_MEMBERS: [_][]u8 = [
+    "linear",
+    "view",
+    "size",
+    "align",
+    "name",
+    "kind_of",
+    "fields",
+    "variants",
+    "decls",
+    "has",
+]
+
+pub const INT_MEMBERS: [_][]u8 = ["MIN", "MAX", "BITS", "signed", "niche"]
+
+pub const FLOAT_MEMBERS: [_][]u8 = ["INF", "NAN", "EPSILON", "MAX", "MIN_POSITIVE"]
+
+pub const FLOAT_ONLY_MEMBERS: [_][]u8 = ["INF", "NAN", "EPSILON", "MIN_POSITIVE"]
+
+pub const VECTOR_MEMBERS: [_][]u8 = ["lanes"]
+
+/// What each member gives, in MEMBERS order.
+pub const MEMBER_TYPES: [_][]u8 = [
+    "bool",
+    "bool",
+    "usize",
+    "usize",
+    "[]u8",
+    "TypeKind",
+    "[]Field",
+    "[]Variant",
+    "[]Decl",
+    "fn([]u8) bool",
+    "type",
+    "comptime_int",
+    "comptime_int",
+    "comptime_int",
+    "bool",
+    "bool",
+    "float",
+    "float",
+    "float",
+    "float",
+    "usize",
+    "bool",
+    "bool",
+    "type",
+    "?B",
+    "usize",
+    "[]u8",
+    "type",
+]
+
+/// One line per member for hovers and completion, in MEMBERS order.
+pub const MEMBER_DOCS: [_][]u8 = [
+    "the type must be consumed exactly once (spec 3, 4)",
+    "the type holds a reference: a view type (spec 4.4)",
+    "the size in bytes",
+    "the alignment in bytes",
+    "the type's name as diagnostics print it",
+    "which kind of type it is (`TypeKind`)",
+    "the fields of a struct or tuple, in declaration order",
+    "the variants of an enum, in declaration order",
+    "the associated functions and constants",
+    "whether `T.name` or `x.name` resolves",
+    "the element of an array or slice, the target of a reference or raw pointer, the integer type of a `Range`, the lane type of a vector",
+    "the smallest value of an integer type (`lo` of a `Range`)",
+    "the largest value of an integer type (`hi - 1` of a `Range`)",
+    "the width of an integer type in bits",
+    "whether an integer type is signed",
+    "whether a by-value use copies the value: free and holding no `&mut` (phase 5d)",
+    "positive infinity of a float type (phase 5g)",
+    "a quiet NaN of a float type (phase 5g)",
+    "the gap between 1.0 and the next float of a float type (phase 5g)",
+    "the smallest positive normal value of a float type (phase 5g)",
+    "the number of lanes of a `Vector(N, T)` (phase 5.3)",
+    "whether values may move to another thread: no raw pointer, `dyn` view or `@not_send` part; `&T` needs `T.sync` (spec 7.4, phase 6d)",
+    "whether `&T` may be shared between threads: every part `Sync`, no interior mutability and no `@not_sync` part, or a std sync type (spec 7.4, phase 6d)",
+    "the return type of a closure or `fn` type (phase 6d)",
+    "the base value `?T` stores as `None`: `Some(N)` of the base integer type `B` for `distinct(.niche = N) B`, else `None` (D-2840)",
+    "the number of fields of a struct that `T.fields` does not show here (not `pub` from another module, or a closure's captures); 0 for a tuple (D-2841)",
+    "the unit of measure as diagnostics spell it, \"\" for a type that is no unit (D-3111)",
+    "the parameter types of a closure or `fn` type, as a tuple type: `fn(u32, []u8) bool` gives `(u32, []u8)` (decision fn-type-reflection)",
+]
+
+pub const TYPE_KIND_NAMES: [_][]u8 = [
+    "Bool",
+    "Int",
+    "Float",
+    "Void",
+    "Never",
+    "Type",
+    "ComptimeInt",
+    "ComptimeFloat",
+    "Range",
+    "Pointer",
+    "Ref",
+    "Slice",
+    "Array",
+    "Tuple",
+    "Struct",
+    "Enum",
+    "Union",
+    "Fn",
+    "Code",
+    "Interface",
+    "Dyn",
+    "LinearDyn",
+    "Vector",
+]
+
+pub const NUMERIC_KINDS: [_][]u8 = ["Int", "Float", "ComptimeInt", "ComptimeFloat", "Range"]
+
+pub const BUILTIN_TYPE_NAMES: [_][]u8 = [
+    "TypeKind",
+    "Field",
+    "Variant",
+    "Decl",
+    "EnumLiteral",
+    "TargetArch",
+    "TargetOs",
+]
+
+pub const TARGET_ARCH_NAMES: [_][]u8 = ["X86_64", "Aarch64", "Wasm32"]
+
+pub const TARGET_OS_NAMES: [_][]u8 = ["Linux", "Macos", "Windows", "Wasi"]
+
+/// A function instance unrolls at most this many `comptime for` iterations
+/// in all (D003 beyond; D-156).
+pub const MAX_UNROLLED: u32 = 16384
+
+pub const INT_TYPE_MEMBERS: [_][]u8 = ["try_from"]
+
+pub const INT_VALUE_MEMBERS: [_][]u8 = [
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "truncate",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "shl_wrapping",
+    "shr_wrapping",
+    "min",
+    "max",
+    "clamp",
+]
+
+pub const OPTION_MEMBERS: [_][]u8 = [
+    "is_some",
+    "is_none",
+    "map",
+    "ok_or",
+    "ok_or_else",
+    "as_ref",
+    "as_mut",
+    "consume",
+]
+
+pub const RESULT_MEMBERS: [_][]u8 = [
+    "is_ok",
+    "is_err",
+    "map",
+    "map_err",
+    "ok",
+    "err",
+    "or_dispose",
+    "or_else_back",
+]
+
+pub const POINTER_MEMBERS: [_][]u8 = ["add", "sub", "read", "write"]
+
+pub const SEQUENCE_MEMBERS: [_][]u8 = ["len", "ptr", "get", "slice"]
+
+pub const VECTOR_TYPE_MEMBERS: [_][]u8 = [
+    "splat",
+    "from_array",
+    "load",
+    "load_unchecked",
+    "try_from",
+    "Index",
+]
+
+pub const VECTOR_VALUE_MEMBERS: [_][]u8 = [
+    "to_array",
+    "get",
+    "shuffle",
+    "swizzle",
+    "store",
+    "store_unchecked",
+    "bit_cast",
+]
+
+pub const VECTOR_INT_MEMBERS: [_][]u8 = [
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "shl_wrapping",
+    "shr_wrapping",
+    "min",
+    "max",
+    "clamp",
+    "count_ones",
+    "leading_zeros",
+    "trailing_zeros",
+    "byte_swap",
+    "reverse_bits",
+    "reduce_add_wrapping",
+    "reduce_mul_wrapping",
+    "reduce_min",
+    "reduce_max",
+    "reduce_and",
+    "reduce_or",
+    "reduce_xor",
+    "truncate",
+]
+
+pub const VECTOR_FLOAT_MEMBERS: [_][]u8 = [
+    "sqrt",
+    "floor",
+    "ceil",
+    "trunc",
+    "round",
+    "round_even",
+    "abs",
+    "copysign",
+    "minimum",
+    "maximum",
+    "fma",
+    "reduce_add",
+    "reduce_mul",
+    "reduce_minimum",
+    "reduce_maximum",
+]
+
+pub const VECTOR_MASK_MEMBERS: [_][]u8 = [
+    "select",
+    "all",
+    "any",
+    "count",
+    "to_bits",
+    "reduce_and",
+    "reduce_or",
+    "reduce_xor",
+]
+
+/// A visibility class (charmi0's view strings).
+pub const View = enum { All, Package, Public }
+
+/// The view's name ("all", "package", "public").
+pub fn view_name(v: View) []u8 {
+    match v {
+        View.All => "all",
+        View.Package => "package",
+        View.Public => "public",
+    }
+}
+
+fn in_names(names: [][]u8, s: []u8) bool {
+    for n in names { if n == s { return true } }
+    false
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// `T.result`: the return type of a closure literal's type or a fn type.
+pub fn result_type(ts: &Types, t: TypeId) ?TypeId {
+    if types.closure_info(ts, t) is Some(info) {
+        return Some(info.ret)
+    }
+    match ts.kind(t) {
+        Ty.Fn(f) => Some(f.ret),
+        _ => None,
+    }
+}
+
+/// `T.params`: the parameter types of a closure or `fn` type as a tuple
+/// type (`fn(u32, []u8) bool` gives `(u32, []u8)`; decision fn-type-reflection).
+pub fn params_type(ts: &mut Types, t: TypeId) Abort!?TypeId {
+    let ps = if types.closure_info(ts, t) is Some(info) {
+        info.params
+    } else {
+        match ts.kind(t) {
+            Ty.Fn(f) => f.params,
+            _ => return Ok(None),
+        }
+    }
+    defer var elems = List(TypeId).init(ts.alloc)
+    elems.extend_from_slice(ts.elems(ps))?
+    Ok(Some(ts.tuple(&elems)?))
+}
+
+/// `T.child` (D-214).
+pub fn child_type(ts: &Types, t: TypeId) ?TypeId {
+    match ts.kind(t) {
+        Ty.Array(a) => Some(a.elem),
+        Ty.Slice(p) => Some(p.to),
+        Ty.Ref(p) => Some(p.to),
+        Ty.RawPtr(p) => Some(p.pointee),
+        Ty.Range(r) => Some(r.base),
+        Ty.Vector(v) => Some(v.elem),
+        _ => None,
+    }
+}
+
+/// `f32.INF` / `NAN` / `EPSILON` / `MAX` / `MIN_POSITIVE` (D-267).
+pub fn float_member(ts: &Types, member: []u8, t: TypeId) ?f64 {
+    let bits = match ts.kind(t) { Ty.Float(b) => b, _ => return None }
+    let is32 = bits == 32 or t == types.F32
+    match member {
+        "INF" => return Some(1.0 / 0.0),
+        "NAN" => return Some(0.0 / 0.0),
+        "EPSILON" => {
+            return Some(if is32 { 1.1920928955078125e-07 } else { 2.220446049250313e-16 })
+        },
+        "MAX" => {
+            return Some(if is32 { 3.4028234663852886e+38 } else { 1.7976931348623157e308 })
+        },
+        "MIN_POSITIVE" => {
+            return Some(if is32 { 1.1754943508222875e-38 } else { 2.2250738585072014e-308 })
+        },
+        _ => {},
+    }
+    None
+}
+
+/// The answer of `int_member`: a bound (`MIN` / `MAX` / `BITS`) or a bool.
+pub const IntAnswer = enum {
+    Num(types.Bound),
+    Flag(bool),
+}
+
+/// `T.MIN` / `T.MAX` / `T.BITS` / `T.signed` of an integer or `Range` type.
+pub fn int_member(ts: &Types, member: []u8, t: TypeId) ?IntAnswer {
+    var base = t
+    var lo = types.Bound { neg: false, mag: 0 }
+    var hi = lo
+    match ts.kind(t) {
+        Ty.Int(_) => {
+            lo = types.int_min(ts, t)
+            hi = types.int_max(ts, t)
+            // A distinct type's bounds are values of it: past its niche (D-2842).
+            if niche_of(ts, t) is Some(n) {
+                if same_bound(lo, n) { lo = step_bound(lo, true) }
+                if same_bound(hi, n) { hi = step_bound(hi, false) }
+            }
+        },
+        Ty.Range(r) => {
+            base = r.base
+            lo = r.lo
+            hi = r.last
+        },
+        _ => return None,
+    }
+    let (bits, signed) = types.int_info(ts, base)?
+    match member {
+        "MIN" => return Some(IntAnswer.Num(lo)),
+        "MAX" => return Some(IntAnswer.Num(hi)),
+        "BITS" => {
+            return Some(IntAnswer.Num(types.Bound { neg: false, mag: bits as u128 }))
+        },
+        _ => {},
+    }
+    Some(IntAnswer.Flag(signed))
+}
+
+/// `.niche = N` of a distinct integer type `t` (D-1710), None for any other type.
+pub fn niche_of(ts: &Types, t: TypeId) ?types.Bound {
+    let d = ts.distinct_of(t) ?? return None
+    d.niche
+}
+
+fn same_bound(a: types.Bound, b: types.Bound) bool {
+    a.mag == b.mag and (a.neg == b.neg or a.mag == 0)
+}
+
+/// `b + 1` (`up`) or `b - 1`.
+fn step_bound(b: types.Bound, up: bool) types.Bound {
+    if b.mag == 0 { return types.Bound { neg: not up, mag: 1 } }
+    if b.neg == up { return types.Bound { neg: b.neg, mag: b.mag -% 1 } }
+    types.Bound { neg: b.neg, mag: b.mag +% 1 }
+}
+
+/// The `TypeKind` variant of `t` ("" for a type parameter: unknown).
+pub fn kind_name(ts: &Types, t: TypeId) []u8 {
+    match ts.kind(t) {
+        Ty.Bool => "Bool",
+        Ty.Int(_) => "Int",
+        Ty.Float(_) => "Float",
+        Ty.Void => "Void",
+        Ty.Never => "Never",
+        Ty.TypeT => "Type",
+        Ty.ComptimeInt => "ComptimeInt",
+        Ty.ComptimeFloat => "ComptimeFloat",
+        Ty.Range(_) => "Range",
+        Ty.RawPtr(_) => "Pointer",
+        Ty.Ref(_) => "Ref",
+        Ty.Slice(_) => "Slice",
+        Ty.Array(_) => "Array",
+        Ty.Tuple(_) => "Tuple",
+        Ty.Struct(_) => {
+            match ts.struct_of(t) {
+                Some(st) => if st.is_union { "Union" } else { "Struct" },
+                None => "Struct",
+            }
+        },
+        Ty.Enum(_) => "Enum",
+        Ty.Fn(_) => "Fn",
+        Ty.Meta(_) => "Code",
+        Ty.Ast(_) => "Code",
+        Ty.Interface(_) => "Interface",
+        Ty.LinearDyn(_) => "LinearDyn",
+        Ty.Dyn(_) => "Dyn",
+        Ty.Vector(_) => "Vector",
+        _ => "",
+    }
+}
+
+pub fn kind_index(name: []u8) i64 {
+    var i: i64 = 0
+    for n in &TYPE_KIND_NAMES {
+        if n == name { return i }
+        i +%= 1
+    }
+    -1
+}
+
+pub fn is_numeric_kind(k: i64) bool {
+    if k < 0 { return false }
+    match TYPE_KIND_NAMES.get(usize.try_from(k) ?? 99) {
+        Some(n) => in_names(&NUMERIC_KINDS, *n),
+        None => false,
+    }
+}
+
+/// A cache key: (member index of MEMBERS, view, type).
+pub fn cache_key(member: u8, view: u8, ty: TypeId) (u8, u8, TypeId) {
+    (member, view, ty)
+}
+
+/// The soft built-in types of one program (D-154) and the frozen lists.
+pub const Builtins = linear struct {
+    pub type_kind: TypeId,
+    pub field: TypeId,
+    pub variant: TypeId,
+    pub decl: TypeId,
+    /// `.Writer` written where no enum type is known yet (an annotation's argument): its name and token
+    pub enum_literal: TypeId,
+    pub target_arch: TypeId,
+    pub target_os: TypeId,
+    pub cache: OrderedMap((u8, u8, TypeId), VSlice),
+
+    /// The type ids of `o` (one set of built-in types per program).
+    pub fn copy_ids(self: &mut Self, o: &Builtins) void {
+        self.type_kind = o.type_kind
+        self.field = o.field
+        self.variant = o.variant
+        self.decl = o.decl
+        self.enum_literal = o.enum_literal
+        self.target_arch = o.target_arch
+        self.target_os = o.target_os
+    }
+
+    pub fn deinit(self: Self) void {
+        let Builtins {
+            type_kind: _,
+            field: _,
+            variant: _,
+            decl: _,
+            enum_literal: _,
+            target_arch: _,
+            target_os: _,
+            cache,
+        } = self
+        cache.deinit()
+    }
+}
+
+/// The columns of a `T.fields` row (D-1760: `owner` is the type the row
+/// was read from, so `f.annotation(A)` can find the field's annotations;
+/// D-1807: `doc` is the field's `///` text, "" without one; `is_pub` is true
+/// for a `pub` field and for a tuple element, false for a field only the
+/// declaring module (or package) can see; `param_names` are the names a
+/// field declared `fn(key: []u8) V` gives its parameters, empty otherwise:
+/// they belong to the declaration, not the type, decisions fn-param-names).
+/// `EnumLiteral` rows: the variant name and the `.Name` token's span.
+pub const ENUM_LITERAL_FIELDS: [_][]u8 = ["name", "at"]
+pub const ENUM_LITERAL_NAME: i64 = 0
+pub const ENUM_LITERAL_AT: i64 = 1
+
+const FIELD_FIELDS: [_][]u8 = ["name", "ty", "offset", "owner", "doc", "is_pub", "param_names"]
+/// Values per row of `T.fields`, one per FIELD_FIELDS column.
+const FIELD_ROW_WIDTH: usize = 7
+/// The FIELD_FIELDS columns read by the compiler (`f.annotation(A)`).
+pub const FIELD_COL_NAME: i64 = 0
+pub const FIELD_COL_OWNER: i64 = 3
+/// The columns of a `T.variants` row (D-2620: `owner` is the enum the row
+/// was read from, so `@compile_error_at(v, msg)` can find the variant;
+/// D-3073: `doc` is the variant's `///` text, "" without one).
+const VARIANT_FIELDS: [_][]u8 = ["name", "payload", "has_payload", "tag", "owner", "doc"]
+/// Values per row of `T.variants`, one per VARIANT_FIELDS column.
+const VARIANT_ROW_WIDTH: usize = 6
+/// The VARIANT_FIELDS columns read by the compiler.
+pub const VARIANT_COL_NAME: i64 = 0
+pub const VARIANT_COL_TAG: i64 = 3
+pub const VARIANT_COL_OWNER: i64 = 4
+/// The columns of a `T.decls` row: `ty` is a function's type (a method's
+/// includes its `self` parameter), `void` for a constant or a function with
+/// no run-time type (generic, comptime-only, an intrinsic).
+/// `param_names` are a function's parameter names, aligned with `ty.params`
+/// (decisions fn-param-names).
+const DECL_FIELDS: [_][]u8 = ["name", "is_fn", "is_method", "ty", "param_names"]
+/// Values per row of `T.decls`, one per DECL_FIELDS column.
+const DECL_ROW_WIDTH: usize = 5
+
+pub fn builtins(ts: &mut Types) Abort!Builtins {
+    let tk = ts.new_enum("TypeKind")?
+    ts.set_builtin_flags(tk, false)?
+    ts.set_tag_type(tk, types.U8)?
+    for v in &TYPE_KIND_NAMES { ts.add_variant(tk, v, None, None)? }
+    let name_ty = ts.slice(types.U8, false)?
+    let names_ty = ts.slice(name_ty, false)?
+    let field = builtin_struct(ts, "Field", &FIELD_FIELDS, &[
+        name_ty,
+        types.TYPE,
+        types.USIZE,
+        types.TYPE,
+        name_ty,
+        types.BOOL,
+        names_ty,
+    ])?
+    let variant = builtin_struct(ts, "Variant", &VARIANT_FIELDS, &[
+        name_ty,
+        types.TYPE,
+        types.BOOL,
+        types.USIZE,
+        types.TYPE,
+        name_ty,
+    ])?
+    let decl = builtin_struct(ts, "Decl", &DECL_FIELDS, &[
+        name_ty,
+        types.BOOL,
+        types.BOOL,
+        types.TYPE,
+        names_ty,
+    ])?
+    let enum_literal = builtin_struct(ts, "EnumLiteral", &ENUM_LITERAL_FIELDS, &[
+        name_ty,
+        types.SPAN,
+    ])?
+    let target_arch = builtin_enum(ts, "TargetArch", &TARGET_ARCH_NAMES)?
+    let target_os = builtin_enum(ts, "TargetOs", &TARGET_OS_NAMES)?
+    Ok(Builtins {
+        type_kind: tk,
+        field: field,
+        variant: variant,
+        decl: decl,
+        enum_literal: enum_literal,
+        target_arch: target_arch,
+        target_os: target_os,
+        cache: OrderedMap((u8, u8, TypeId), VSlice).init(ts.alloc),
+    })
+}
+
+pub fn by_name(b: &Builtins, name: []u8) ?TypeId {
+    match name {
+        "TypeKind" => return Some(b.type_kind),
+        "Field" => return Some(b.field),
+        "Variant" => return Some(b.variant),
+        "Decl" => return Some(b.decl),
+        "EnumLiteral" => return Some(b.enum_literal),
+        "TargetArch" => return Some(b.target_arch),
+        "TargetOs" => return Some(b.target_os),
+        _ => {},
+    }
+    None
+}
+
+pub fn builtin_enum(ts: &mut Types, name: []u8, variants: [][]u8) Abort!TypeId {
+    let t = ts.new_enum(name)?
+    ts.set_builtin_flags(t, false)?
+    ts.set_tag_type(t, types.U8)?
+    for v in variants { ts.add_variant(t, v, None, None)? }
+    ts.set_kind_complete(t)?
+    Ok(t)
+}
+
+/// A built-in reflection struct: every field `pub`, comptime-only.
+pub fn builtin_struct(ts: &mut Types, name: []u8, names: [][]u8, tys: []TypeId) Abort!TypeId {
+    let t = ts.new_struct(name)?
+    var i: usize = 0
+    for fname in names {
+        ts.add_field(t, fname, *tys.get(i)?, None, true, false, false)?
+        i +%= 1
+    }
+    ts.set_builtin_flags(t, true)?
+    Ok(t)
+}
+
+// -- values -------------------------------------------------------------------
+
+/// A `[]u8` value over `text` (static data).
+pub fn name_value(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    text: []u8,
+) Abort!Value {
+    let o = memory.string_object(ds, vs, og, ts, text, None)?
+    let n = i64.try_from(text.len)?
+    Ok(Value.Slice(VSlice { obj: o, path: ROOT, start: 0, length: n }))
+}
+
+/// A frozen `[]elem` over one read-only static `[N]elem` array of `rows`
+/// (each `width` values).
+pub fn list_value(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    ts: &mut Types,
+    elem: TypeId,
+    rows: []Value,
+    width: usize,
+) Abort!VSlice {
+    let n: usize = if width == 0 { 0 } else { rows.len / width }
+    let aty = ts.array(elem, u64.try_from(n) ?? 0)?
+    var elems = List(Value).init(ts.alloc)
+    var r: Abort!void = Ok()
+    var i: usize = 0
+    while i < n and r.is_ok() {
+        let row = rows.slice(i *% width, (i +% 1) *% width) ?? rows
+        match vs.agg(elem, row) {
+            Ok(v) => { r = oom(elems.push(v)) },
+            Err(e) => { r = Err(e) },
+        }
+        i +%= 1
+    }
+    let arr = match r { Ok(_) => vs.agg(aty, &elems), Err(e) => Err(e) }
+    elems.deinit()
+    let obj = memory.static_object(ds, vs, aty, arr?)?
+    Ok(VSlice { obj: obj, path: ROOT, start: 0, length: i64.try_from(n) ?? 0 })
+}
+
+pub fn kind_value(vs: &mut Values, ts: &Types, b: &Builtins, t: TypeId) Abort!Value {
+    vs.enum_(b.type_kind, kind_index(kind_name(ts, t)), Value.Uninit)
+}
+
+pub fn field_visible(f: &types.StructField, view: View) bool {
+    match view {
+        View.All => true,
+        View.Package => f.is_pub or f.pub_package,
+        View.Public => f.is_pub,
+    }
+}
+
+/// The fields of `t` that `T.fields` does not show from `view`: a struct's
+/// fields the view cannot see, or all of a closure's captures (D-2841).
+pub fn hidden_field_count(ts: &Types, t: TypeId, view: View) usize {
+    let st = ts.struct_of(t) ?? return 0
+    let no_closure = st.closure.is_none()
+    var n: usize = 0
+    for f in st.fields.as_slice() {
+        if not (no_closure and field_visible(&f, view)) { n +%= 1 }
+    }
+    n
+}
+
+pub fn symbol_visible(rs: &Resolve, sym: SymId, view: View) bool {
+    let s = rs.sym(sym) ?? return false
+    match view {
+        View.All => true,
+        View.Package => s.is_pub or s.pub_package,
+        View.Public => s.is_pub,
+    }
+}
+
+pub fn has_layout(ts: &Types, t: TypeId) Abort!bool {
+    var defining = Set(TypeId).init(ts.alloc)
+    let r = layout_problem(ts, t, &defining)
+    defining.deinit()
+    Ok(r?.len == 0)
+}
+
+/// Why `t` has no layout now: "" (it has one), "defining", "recursive",
+/// "comptime", "opaque" or "unresolved".
+pub fn layout_problem(ts: &Types, t: TypeId, defining: &Set(TypeId)) Abort![]u8 {
+    var on_path = Set(TypeId).init(ts.alloc)
+    var done = Set(TypeId).init(ts.alloc)
+    var st = List(LayoutFrame).init(ts.alloc)
+    let r = layout_walk(ts, t, defining, &mut on_path, &mut done, &mut st)
+    on_path.deinit()
+    done.deinit()
+    st.deinit()
+    r
+}
+
+/// A frame of `_layout_problem`: nominal type `t` (NONE: a plain list
+/// walk) at part `k` of its parts.
+const LayoutFrame = struct {
+    t: TypeId,
+    k: u32,
+}
+
+/// The parts of `t` that `_layout_problem` walks into (array element,
+/// tuple elements, fields, payloads), into `out`.
+fn layout_parts(ts: &Types, t: TypeId, out: &mut List(TypeId)) Abort!void {
+    out.clear()
+    match ts.kind(t) {
+        Ty.Array(a) => out.push(a.elem)?,
+        Ty.Tuple(e) => { for x in ts.elems(e) { out.push(x)? } },
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t)?
+            for f in st.fields.as_slice() { out.push(f.ty)? }
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t)?
+            for v in e.variants.as_slice() {
+                if v.payload is Some(p) { out.push(p)? }
+            }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+/// What `_layout_problem` says of `t` before walking into it: Some(answer)
+/// when settled at once, None when its parts must be walked (a nominal
+/// type is then on the path).
+fn layout_head(
+    ts: &Types,
+    t: TypeId,
+    defining: &Set(TypeId),
+    on_path: &Set(TypeId),
+    done: &Set(TypeId),
+) ?[]u8 {
+    match ts.kind(t) {
+        Ty.Param(_) => return Some("opaque"),
+        Ty.AnyFree => return Some("opaque"),
+        _ => {},
+    }
+    if types.is_comptime_only(ts, t) { return Some("comptime") }
+    match ts.kind(t) {
+        Ty.Ref(_) => Some(""),
+        Ty.RawPtr(_) => Some(""),
+        Ty.Slice(_) => Some(""),
+        Ty.Fn(_) => Some(""),
+        Ty.Array(_) => None,
+        Ty.Tuple(_) => None,
+        Ty.Struct(_) => {
+            if done.contains(&t) { return Some("") }
+            if on_path.contains(&t) { return Some("recursive") }
+            if defining.contains(&t) { return Some("defining") }
+            let st = ts.struct_of(t)?
+            if st.precheck_only { return Some("opaque") }
+            if st.comptime_only { return Some("comptime") }
+            None
+        },
+        Ty.Enum(_) => {
+            if done.contains(&t) { return Some("") }
+            if on_path.contains(&t) { return Some("recursive") }
+            if defining.contains(&t) { return Some("defining") }
+            let e = ts.enum_of(t)?
+            if e.precheck_only { return Some("opaque") }
+            if e.comptime_only { return Some("comptime") }
+            if ts.error_set_of(t) is Some(es) and not es.resolved { return None }
+            None
+        },
+        _ => Some(""),
+    }
+}
+
+fn is_nominal(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Struct(_) => true,
+        Ty.Enum(_) => true,
+        _ => false,
+    }
+}
+
+fn unresolved_set(ts: &Types, t: TypeId) bool {
+    match ts.kind(t) {
+        Ty.Enum(_) => match ts.error_set_of(t) { Some(es) => not es.resolved, None => false },
+        _ => false,
+    }
+}
+
+/// The walk of `layout_problem` (explicit stack, charmi0's order: a frame
+/// per type being walked; parts in declaration order; the first problem
+/// found ends every frame above it).
+fn layout_walk(
+    ts: &Types,
+    root: TypeId,
+    defining: &Set(TypeId),
+    on_path: &mut Set(TypeId),
+    done: &mut Set(TypeId),
+    st: &mut List(LayoutFrame),
+) Abort![]u8 {
+    if layout_head(ts, root, defining, on_path, done) is Some(a) {
+        return Ok(a)
+    }
+    var parts = List(TypeId).init(ts.alloc)
+    let r = layout_loop(ts, root, defining, on_path, done, st, &mut parts)
+    parts.deinit()
+    r
+}
+
+fn layout_loop(
+    ts: &Types,
+    root: TypeId,
+    defining: &Set(TypeId),
+    on_path: &mut Set(TypeId),
+    done: &mut Set(TypeId),
+    st: &mut List(LayoutFrame),
+    parts: &mut List(TypeId),
+) Abort![]u8 {
+    enter(ts, root, on_path, st)?
+    var answer: []u8 = ""
+    while true {
+        let f = *(st.last() ?? break)
+        if answer.len > 0 {
+            // unwind: every frame above the problem ends with it
+            let _ = st.pop()
+            if is_nominal(ts, f.t) { let _ = on_path.remove(&f.t) }
+            continue
+        }
+        if f.k == 0 and unresolved_set(ts, f.t) {
+            answer = "unresolved"
+            continue
+        }
+        layout_parts(ts, f.t, parts)?
+        if f.k >= (u32.try_from(parts.len()) ?? 0) {
+            let _ = st.pop()
+            if is_nominal(ts, f.t) {
+                let _ = on_path.remove(&f.t)
+                if done.insert(f.t) is Err(_) { return Err(Abort.OutOfMemory) }
+            }
+            continue
+        }
+        let part = *parts.get(f.k as usize)?
+        if st.get_mut(st.len() -% 1) is Some(m) { m.k = f.k +% 1 }
+        match layout_head(ts, part, defining, on_path, done) {
+            Some(a) => { if a.len > 0 { answer = a } },
+            None => enter(ts, part, on_path, st)?,
+        }
+    }
+    Ok(answer)
+}
+
+fn enter(
+    ts: &Types,
+    t: TypeId,
+    on_path: &mut Set(TypeId),
+    st: &mut List(LayoutFrame),
+) std.mem.AllocError!void {
+    if is_nominal(ts, t) { let _ = on_path.insert(t)? }
+    st.push(LayoutFrame { t: t, k: 0 })
+}
+
+/// The struct or enum still being defined whose missing parts could change
+/// `member`'s answer for `t` (D-154, D-161), or None.
+pub fn defining_part(ts: &Types, t: TypeId, defining: &Set(TypeId), member: []u8) Abort!?TypeId {
+    var seen = Set(TypeId).init(ts.alloc)
+    var work = List(TypeId).init(ts.alloc)
+    let r = defining_walk(ts, t, defining, member, &mut seen, &mut work)
+    seen.deinit()
+    work.deinit()
+    r
+}
+
+/// The walk of `defining_part`: depth first in declaration order (a work
+/// stack holding the parts still to visit, pushed in reverse).
+fn defining_walk(
+    ts: &Types,
+    root: TypeId,
+    defining: &Set(TypeId),
+    member: []u8,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+) Abort!?TypeId {
+    work.push(root)?
+    var parts = List(TypeId).init(ts.alloc)
+    let r = defining_loop(ts, defining, member, seen, work, &mut parts)
+    parts.deinit()
+    r
+}
+
+fn defining_loop(
+    ts: &Types,
+    defining: &Set(TypeId),
+    member: []u8,
+    seen: &mut Set(TypeId),
+    work: &mut List(TypeId),
+    parts: &mut List(TypeId),
+) Abort!?TypeId {
+    while true {
+        let t = work.pop() ?? break
+        match ts.kind(t) {
+            Ty.Array(a) => {
+                if member == "linear" and a.length == 0 { continue }
+            },
+            Ty.Tuple(_) => {},
+            Ty.Struct(_) => {
+                if defining.contains(&t) { return Ok(Some(t)) }
+                if seen.contains(&t) { continue }
+                if seen.insert(t) is Err(_) { return Err(Abort.OutOfMemory) }
+            },
+            Ty.Enum(_) => {
+                if defining.contains(&t) { return Ok(Some(t)) }
+                if seen.contains(&t) { continue }
+                if seen.insert(t) is Err(_) { return Err(Abort.OutOfMemory) }
+            },
+            _ => continue,
+        }
+        layout_parts(ts, t, parts)?
+        var k = parts.len()
+        while k > 0 {
+            k -%= 1
+            work.push(*parts.get(k)?)?
+        }
+    }
+    Ok(None)
+}
+
+/// The rows of `T.fields` (name, type, byte offset, owner, doc, is_pub) appended to
+/// `out`, FIELD_ROW_WIDTH values a row.
+pub fn field_rows(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    t: TypeId,
+    view: View,
+    out: &mut List(Value),
+) Abort!void {
+    var names = List(u8).init(ts.alloc)
+    var ends = List(usize).init(ts.alloc)
+    var tys = List(TypeId).init(ts.alloc)
+    var shown = List(bool).init(ts.alloc)
+    var offs = List(i128).init(ts.alloc)
+    var docs = List(?Text).init(ts.alloc)
+    var pubs = List(bool).init(ts.alloc)
+    var params = List(?Text).init(ts.alloc)
+    let r = field_rows_in(
+        ds,
+        vs,
+        og,
+        ts,
+        t,
+        view,
+        out,
+        &mut names,
+        &mut ends,
+        &mut tys,
+        &mut shown,
+        &mut offs,
+        &mut docs,
+        &mut pubs,
+        &mut params,
+    )
+    params.deinit()
+    pubs.deinit()
+    docs.deinit()
+    names.deinit()
+    ends.deinit()
+    tys.deinit()
+    shown.deinit()
+    offs.deinit()
+    r
+}
+
+fn field_rows_in(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    t: TypeId,
+    view: View,
+    out: &mut List(Value),
+    names: &mut List(u8),
+    ends: &mut List(usize),
+    tys: &mut List(TypeId),
+    shown: &mut List(bool),
+    offs: &mut List(i128),
+    docs: &mut List(?Text),
+    pubs: &mut List(bool),
+    params: &mut List(?Text),
+) Abort!void {
+    match ts.kind(t) {
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t)?
+            let no_closure = st.closure.is_none()
+            for f in st.fields.as_slice() {
+                put(names, ts.text(f.name))?
+                ends.push(names.len())?
+                tys.push(f.ty)?
+                shown.push(no_closure and field_visible(&f, view))?
+                docs.push(f.doc)?
+                pubs.push(f.is_pub)?
+                params.push(f.param_names)?
+            }
+        },
+        Ty.Tuple(e) => {
+            var i: u64 = 0
+            for x in ts.elems(e) {
+                var buf: [20]u8 = [0u8] ** 20
+                put(names, num.fmt_u64(&mut buf, i))?
+                ends.push(names.len())?
+                tys.push(x)?
+                shown.push(true)?
+                docs.push(None)?
+                pubs.push(true)?
+                params.push(None)?
+                i +%= 1
+            }
+        },
+        _ => {},
+    }
+    if has_layout(ts, t)? {
+        memory.field_offsets(ts, t, offs)?
+    }
+    var start: usize = 0
+    for i in 0..ends.len() {
+        let end = *ends.get(i)?
+        if *(shown.get(i) ?? &false) {
+            let name = names.as_slice().slice(start, end) ?? ""
+            let nv = name_value(ds, vs, og, ts, name)?
+            out.push(nv)?
+            out.push(Value.Type(*tys.get(i)?))?
+            let off = *(offs.get(i) ?? &0i128)
+            out.push(vs.int(off)?)?
+            out.push(Value.Type(t))?
+            let doc: ?Text = match docs.get(i) {
+                Some(d) => *d,
+                None => None,
+            }
+            out.push(doc_value(ds, vs, og, ts, doc)?)?
+            out.push(Value.Bool(*(pubs.get(i) ?? &true)))?
+            defer var joined = List(u8).init(ts.alloc)
+            if params.get(i) is Some(p) and *p is Some(j) { joined.extend_from_slice(ts.text(j))? }
+            out.push(param_names_value(ds, vs, og, ts, &joined)?)?
+        }
+        start = end
+    }
+    Ok()
+}
+
+/// A field's `doc` column: its `///` text, or "" (D-1807).
+/// A row's `param_names`: the `,`-joined names `joined` as a `[][]u8`.
+fn param_names_value(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    joined: []u8,
+) Abort!Value {
+    defer var text = List(u8).init(ts.alloc)
+    text.extend_from_slice(joined)?
+    defer var names = List(Value).init(ts.alloc)
+    var start: usize = 0
+    var i: usize = 0
+    while text.len() > 0 and i <= text.len() {
+        if i == text.len() or *text.get(i)? == 44 {
+            let name = text.as_slice().slice(start, i) ?? ""
+            names.push(name_value(ds, vs, og, ts, name)?)?
+            start = i +% 1
+        }
+        i +%= 1
+    }
+    let name_ty = ts.slice(types.U8, false)?
+    memory.static_slice(ds, vs, ts, name_ty, &names)
+}
+
+fn doc_value(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    doc: ?Text,
+) Abort!Value {
+    let Some(d) = doc else { return name_value(ds, vs, og, ts, "") }
+    defer var b = List(u8).init(ts.alloc)
+    b.extend_from_slice(ts.text(d))?
+    name_value(ds, vs, og, ts, &b)
+}
+
+/// The rows of `T.variants` (name, payload type, has payload, tag, owner, doc),
+/// VARIANT_ROW_WIDTH values a row.
+pub fn variant_rows(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    t: TypeId,
+    out: &mut List(Value),
+) Abort!void {
+    let n = match ts.enum_of(t) { Some(e) => e.variants.len(), None => 0 }
+    for k in 0..n {
+        let v = *ts.enum_of(t)?.variants.get(k)?
+        var name = List(u8).init(ts.alloc)
+        let pr = put(&mut name, ts.text(v.name))
+        let nv = match pr { Ok(_) => name_value(ds, vs, og, ts, &name), Err(e) => Err(e) }
+        name.deinit()
+        out.push(nv?)?
+        out.push(Value.Type(v.payload ?? types.VOID))?
+        out.push(Value.Bool(v.payload.is_some()))?
+        out.push(vs.int(k as i128)?)?
+        out.push(Value.Type(t))?
+        out.push(doc_value(ds, vs, og, ts, v.doc)?)?
+    }
+    Ok()
+}
+
+/// The rows of `T.decls` (DECL_FIELDS), DECL_ROW_WIDTH values a row;
+/// `methods` the names of the fns callable with method syntax, `decl_tys`
+/// each associated item's `ty` in `assoc_of` order.
+pub fn decl_rows(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    rs: &Resolve,
+    t: TypeId,
+    view: View,
+    methods: [][]u8,
+    decl_tys: []TypeId,
+    decl_params: [][]u8,
+    out: &mut List(Value),
+) Abort!void {
+    var assoc = List(types.Assoc).init(ts.alloc)
+    let r = decl_rows_in(
+        ds,
+        vs,
+        og,
+        ts,
+        rs,
+        t,
+        view,
+        methods,
+        decl_tys,
+        decl_params,
+        out,
+        &mut assoc,
+    )
+    assoc.deinit()
+    r
+}
+
+fn decl_rows_in(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    rs: &Resolve,
+    t: TypeId,
+    view: View,
+    methods: [][]u8,
+    decl_tys: []TypeId,
+    decl_params: [][]u8,
+    out: &mut List(Value),
+    assoc: &mut List(types.Assoc),
+) Abort!void {
+    assoc_of(ts, t, assoc)?
+    var k: usize = 0
+    for a in assoc.as_slice() {
+        let ty = *(decl_tys.get(k) ?? &types.VOID)
+        let params: []u8 = match decl_params.get(k) { Some(p) => *p, None => "" }
+        k +%= 1
+        if not symbol_visible(rs, a.sym, view) { continue }
+        let s = rs.sym(a.sym)?
+        let is_fn = match s.kind { resolve.SymKind.Fn(_) => true, _ => false }
+        var name = List(u8).init(ts.alloc)
+        let pr = put(&mut name, ts.text(a.name))
+        let is_method = is_fn and in_names(methods, &name)
+        let nv = match pr { Ok(_) => name_value(ds, vs, og, ts, &name), Err(e) => Err(e) }
+        name.deinit()
+        out.push(nv?)?
+        out.push(Value.Bool(is_fn))?
+        out.push(Value.Bool(is_method))?
+        out.push(Value.Type(ty))?
+        out.push(param_names_value(ds, vs, og, ts, params)?)?
+    }
+    Ok()
+}
+
+/// The associated items of struct or enum `t`, in declaration order.
+pub fn assoc_of(ts: &Types, t: TypeId, out: &mut List(types.Assoc)) Abort!void {
+    out.clear()
+    match ts.struct_of(t) {
+        Some(st) => { for a in st.assoc.as_slice() { out.push(a)? } },
+        None => {
+            if ts.enum_of(t) is Some(e) {
+                for a in e.assoc.as_slice() { out.push(a)? }
+            }
+        },
+    }
+    Ok()
+}
+
+fn push_names(out: &mut List([]u8), names: [][]u8) Abort!void {
+    for n in names { out.push(n)? }
+    Ok()
+}
+
+/// The value methods of vector type `t` (spec 3.6), appended to `out`.
+pub fn vector_value_members(ts: &Types, t: TypeId, out: &mut List([]u8)) Abort!void {
+    push_names(out, &VECTOR_VALUE_MEMBERS)?
+    let elem = match ts.kind(t) { Ty.Vector(v) => v.elem, _ => return Ok() }
+    match ts.kind(elem) {
+        Ty.Int(_) => push_names(out, &VECTOR_INT_MEMBERS),
+        Ty.Float(_) => push_names(out, &VECTOR_FLOAT_MEMBERS),
+        _ => push_names(out, &VECTOR_MASK_MEMBERS),
+    }
+}
+
+/// The built-in members of `t`, appended to `out`.
+pub fn builtin_member_names(ts: &Types, b: &Builtins, t: TypeId, out: &mut List([]u8)) Abort!void {
+    let kd = ts.kind(t)
+    if kd is Ty.Int(_) { push_names(out, &INT_TYPE_MEMBERS)? }
+    match kd {
+        Ty.Int(_) => push_names(out, &INT_VALUE_MEMBERS)?,
+        Ty.ComptimeInt => push_names(out, &INT_VALUE_MEMBERS)?,
+        Ty.Range(_) => push_names(out, &INT_VALUE_MEMBERS)?,
+        _ => {},
+    }
+    if ts.enum_of(t) is Some(e) {
+        match e.builtin {
+            types.Builtin.Option => push_names(out, &OPTION_MEMBERS)?,
+            types.Builtin.Result => push_names(out, &RESULT_MEMBERS)?,
+            _ => {},
+        }
+    }
+    if t == b.type_kind { out.push("is_numeric")? }
+    match kd {
+        Ty.RawPtr(p) => {
+            push_names(out, &POINTER_MEMBERS)?
+            if p.nullable {
+                out.push("is_some")?
+                out.push("is_none")?
+            }
+        },
+        Ty.Array(_) => push_names(out, &SEQUENCE_MEMBERS)?,
+        Ty.Slice(_) => push_names(out, &SEQUENCE_MEMBERS)?,
+        _ => {},
+    }
+    match kd {
+        Ty.Array(a) => { if a.length > 0 { out.push("Index")? } },
+        Ty.Struct(_) => {
+            if ts.struct_of(t) is Some(st) and st.closure.is_some() { out.push("call")? }
+        },
+        Ty.Vector(_) => {
+            push_names(out, &VECTOR_TYPE_MEMBERS)?
+            vector_value_members(ts, t, out)?
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+/// What `T.has(name)` is true for; names are appended to `out` as texts of
+/// `buf` split at `ends` (a field or assoc name is no static string).
+pub fn member_names(
+    ts: &Types,
+    rs: &Resolve,
+    b: &Builtins,
+    t: TypeId,
+    view: View,
+    buf: &mut List(u8),
+    ends: &mut List(usize),
+) Abort!void {
+    match ts.kind(t) {
+        Ty.Struct(_) => {
+            let st = ts.struct_of(t)?
+            if st.closure.is_none() {
+                for f in st.fields.as_slice() {
+                    if field_visible(&f, view) { name_into(buf, ends, ts.text(f.name))? }
+                }
+            }
+            for a in st.assoc.as_slice() {
+                if symbol_visible(rs, a.sym, view) { name_into(buf, ends, ts.text(a.name))? }
+            }
+        },
+        Ty.Enum(_) => {
+            let e = ts.enum_of(t)?
+            for v in e.variants.as_slice() { name_into(buf, ends, ts.text(v.name))? }
+            for a in e.assoc.as_slice() {
+                if symbol_visible(rs, a.sym, view) { name_into(buf, ends, ts.text(a.name))? }
+            }
+        },
+        Ty.Tuple(el) => {
+            var i: u64 = 0
+            for _ in ts.elems(el) {
+                var nb: [20]u8 = [0u8] ** 20
+                name_into(buf, ends, num.fmt_u64(&mut nb, i))?
+                i +%= 1
+            }
+        },
+        _ => {},
+    }
+    var bl = List([]u8).init(ts.alloc)
+    let r = builtin_member_names(ts, b, t, &mut bl)
+    var r2 = r
+    if r2.is_ok() {
+        for n in bl.as_slice() {
+            if r2.is_ok() { r2 = name_into(buf, ends, n) }
+        }
+    }
+    bl.deinit()
+    r2
+}
+
+fn name_into(buf: &mut List(u8), ends: &mut List(usize), s: []u8) Abort!void {
+    put(buf, s)?
+    ends.push(buf.len())
+}
+
+/// Index of `member` in MEMBERS.
+pub fn member_index(member: []u8) u8 {
+    var i: u8 = 0
+    for m in &MEMBERS {
+        if m == member { return i }
+        i +%= 1
+    }
+    255
+}
+
+/// `T.fields` / `T.variants` / `T.decls` of `t` seen from `view`, built once
+/// (D-154).  `methods` / `decl_tys`: for `decls`, the fns that are methods
+/// and each item's `ty` (`decl_rows`).
+pub fn cached_list(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    rs: &Resolve,
+    b: &mut Builtins,
+    member: []u8,
+    t: TypeId,
+    view: View,
+    methods: [][]u8,
+    decl_tys: []TypeId,
+    decl_params: [][]u8,
+) Abort!VSlice {
+    let key = cache_key(member_index(member), view as u8, t)
+    if b.cache.get(&key) is Some(v) {
+        return Ok(v)
+    }
+    var rows = List(Value).init(ts.alloc)
+    let r = cached_rows(
+        ds,
+        vs,
+        og,
+        ts,
+        rs,
+        b,
+        member,
+        t,
+        view,
+        methods,
+        decl_tys,
+        decl_params,
+        &mut rows,
+    )
+    let value = match r {
+        Ok((elem, width)) => list_value(ds, vs, ts, elem, &rows, width),
+        Err(e) => Err(e),
+    }
+    rows.deinit()
+    let v = value?
+    if b.cache.insert(key, v) is Err(_) { return Err(Abort.OutOfMemory) }
+    Ok(v)
+}
+
+fn cached_rows(
+    ds: &mut Diagnostics,
+    vs: &mut Values,
+    og: &mut Origins,
+    ts: &mut Types,
+    rs: &Resolve,
+    b: &Builtins,
+    member: []u8,
+    t: TypeId,
+    view: View,
+    methods: [][]u8,
+    decl_tys: []TypeId,
+    decl_params: [][]u8,
+    rows: &mut List(Value),
+) Abort!(TypeId, usize) {
+    if member == "fields" {
+        field_rows(ds, vs, og, ts, t, view, rows)?
+        return Ok((b.field, FIELD_ROW_WIDTH))
+    }
+    if member == "variants" {
+        variant_rows(ds, vs, og, ts, t, rows)?
+        return Ok((b.variant, VARIANT_ROW_WIDTH))
+    }
+    decl_rows(ds, vs, og, ts, rs, t, view, methods, decl_tys, decl_params, rows)?
+    Ok((b.decl, DECL_ROW_WIDTH))
+}
+
+fn type_text(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void { types.write_type(ts, t, out) }
+
+/// Empty `out` if `member` applies to `t`, else the help naming what does
+/// (N004, D-154).
+pub fn applies(ts: &Types, member: []u8, t: TypeId, out: &mut List(u8)) Abort!void {
+    out.clear()
+    let kd = ts.kind(t)
+    let is_float = match kd { Ty.Float(_) => true, _ => false }
+    let is_struct = match kd { Ty.Struct(_) => true, _ => false }
+    let is_enum = match kd { Ty.Enum(_) => true, _ => false }
+    let is_tuple = match kd { Ty.Tuple(_) => true, _ => false }
+    match member {
+        "child" => {
+            if child_type(ts, t).is_some() { return Ok() }
+            put(
+                out,
+                "`child` is the element of an array or slice, the target of a reference or raw pointer, the integer type of a `Range` or the lane type of a vector; `",
+            )?
+            return is_kind_tail(ts, t, out)
+        },
+        "result" | "params" => {
+            if result_type(ts, t).is_some() { return Ok() }
+            if member == "result" {
+                put(out, "`result` is the return type of a closure or `fn` type; `")?
+            } else {
+                put(out, "`params` is the parameter types of a closure or `fn` type; `")?
+            }
+            return is_kind_tail(ts, t, out)
+        },
+        "lanes" => {
+            if kd is Ty.Vector(_) { return Ok() }
+            put(out, "`lanes` applies to vector types `Vector(N, T)`; `")?
+            return is_kind_tail(ts, t, out)
+        },
+        _ => {},
+    }
+    if in_names(&FLOAT_ONLY_MEMBERS, member) {
+        if is_float { return Ok() }
+        put(out, "`")?
+        put(out, member)?
+        put(out, "` applies to `f32` and `f64`; `")?
+        return is_kind_tail(ts, t, out)
+    }
+    if in_names(&INT_MEMBERS, member) {
+        match kd {
+            Ty.Int(_) => return Ok(),
+            Ty.Range(_) => return Ok(),
+            _ => {},
+        }
+        if is_float and member == "MAX" { return Ok() }
+        put(out, "`")?
+        put(out, member)?
+        if is_float {
+            return put(
+                out,
+                "` applies to integer types; a float type has `INF`, `NAN`, `EPSILON`, `MAX` and `MIN_POSITIVE`",
+            )
+        }
+        put(out, "` applies to integer types and `Range` types; `")?
+        return is_kind_tail(ts, t, out)
+    }
+    match member {
+        "fields" | "private_fields" => {
+            if is_struct or is_tuple { return Ok() }
+            if is_enum {
+                put(out, "`")?
+                type_text(ts, t, out)?
+                put(out, "` is an enum: its variants are `")?
+                type_text(ts, t, out)?
+                return put(out, ".variants`")
+            }
+            put(out, "only structs and tuples have fields; `")?
+            return is_kind_tail(ts, t, out)
+        },
+        "variants" => {
+            if is_enum { return Ok() }
+            if is_struct or is_tuple {
+                put(out, "`")?
+                type_text(ts, t, out)?
+                put(out, "` is not an enum: its fields are `")?
+                type_text(ts, t, out)?
+                return put(out, ".fields`")
+            }
+            put(out, "only enums (also `?T` and `E!T`) have variants; `")?
+            return is_kind_tail(ts, t, out)
+        },
+        "decls" => {
+            if is_struct or is_enum { return Ok() }
+            put(out, "only structs and enums declare associated items; `")?
+            return is_kind_tail(ts, t, out)
+        },
+        "size" | "align" => {
+            let nominal_ct = match ts.struct_of(t) {
+                Some(st) => st.comptime_only,
+                None => match ts.enum_of(t) { Some(e) => e.comptime_only, None => false },
+            }
+            if types.is_comptime_only(ts, t) or nominal_ct {
+                put(out, "`")?
+                type_text(ts, t, out)?
+                put(out, "` exists only at compile time, so it has no size or alignment; `")?
+                type_text(ts, t, out)?
+                put(out, ".name`, `")?
+                type_text(ts, t, out)?
+                put(out, ".kind_of` and `")?
+                type_text(ts, t, out)?
+                return put(out, ".linear` apply")
+            }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+/// "`T` is <article_kind>" after an opening backquote already written.
+fn is_kind_tail(ts: &Types, t: TypeId, out: &mut List(u8)) Abort!void {
+    type_text(ts, t, out)?
+    put(out, "` is ")?
+    put(out, article_kind(ts, t))
+}
+
+pub fn article_kind(ts: &Types, t: TypeId) []u8 {
+    let k = kind_name(ts, t)
+    if k.len == 0 { return "a type parameter" }
+    match k {
+        "Bool" => return "a `bool`",
+        "Int" => return "an integer type",
+        "Float" => return "a float type",
+        "Void" => return "`void`",
+        "Never" => return "`never`",
+        "Type" => return "`type`",
+        "ComptimeInt" => return "`comptime_int`",
+        "ComptimeFloat" => return "`comptime_float`",
+        "Range" => return "a `Range` type",
+        "Pointer" => return "a raw pointer type",
+        "Ref" => return "a reference type",
+        "Slice" => return "a slice type",
+        "Array" => return "an array type (it has `.len`)",
+        "Fn" => return "a function type",
+        "Vector" => return "a vector type",
+        "Struct" => return "a struct type",
+        "Enum" => return "an enum type",
+        "Tuple" => return "a tuple type",
+        _ => {},
+    }
+    "a type"
+}
+
+test "kind names and numeric kinds" {
+    testing.expect(kind_index("Vector") == 22 and kind_index("Nope") == -1)?
+    testing.expect(is_numeric_kind(1) and is_numeric_kind(8) and not is_numeric_kind(0))?
+}
+
+test "the named Field row columns match FIELD_FIELDS" {
+    testing.expect(FIELD_FIELDS.len == FIELD_ROW_WIDTH)?
+    testing.expect(FIELD_FIELDS[FIELD_COL_NAME.truncate(usize)] == "name")?
+    testing.expect(FIELD_FIELDS[FIELD_COL_OWNER.truncate(usize)] == "owner")?
+}
+
+test "the named Variant row columns match VARIANT_FIELDS" {
+    testing.expect(VARIANT_FIELDS.len == VARIANT_ROW_WIDTH)?
+    testing.expect(VARIANT_FIELDS[VARIANT_COL_NAME.truncate(usize)] == "name")?
+    testing.expect(VARIANT_FIELDS[VARIANT_COL_OWNER.truncate(usize)] == "owner")?
+}

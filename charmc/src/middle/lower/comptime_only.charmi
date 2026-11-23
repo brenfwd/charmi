@@ -1,0 +1,230 @@
+// lower.comptime_only: split out of lower.charmi (pure move).
+
+import diagnostics.Abort
+import diagnostics.Pool
+import middle.cir
+import middle.cir.Cir
+import middle.cir.FunctionBuilder
+import middle.cir.Operand
+import middle.cir.Place
+import middle.lower.Fl
+import middle.lower.LOWER_ERROR
+import middle.lower.NONE
+import middle.lower.bind_local
+import middle.lower.calls.callee
+import middle.lower.deep_eq.pop_scope
+import middle.lower.discard_if_value
+import middle.lower.emit
+import middle.lower.exit_scopes
+import middle.lower.hx
+import middle.lower.loops.open_scope
+import middle.lower.lower_operand
+import middle.lower.lower_place
+import middle.lower.new_function
+import middle.lower.new_temp
+import middle.lower.no_value
+import middle.lower.nothing
+import middle.lower.op_ty
+import middle.lower.ref_into_temp
+import middle.lower.rvalue_to_temp
+import middle.lower.stabilize
+import middle.lower.start_dead_block
+import middle.lower.terminate
+import middle.lower.use_of
+import middle.lower.use_place
+import sema.hir
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.types
+import sema.types.Types
+import std.collections.List
+import support.ids
+
+// ---------------------------------------------------------------------------
+// Comptime-only and pre-check-only expressions
+
+/// `quote { ... }` (comptime code only, D-172).
+@recursive(max_depth = 1024)
+pub fn lower_quote(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+    let x = hx(h, e)?
+    let HExprKind.Quote(q) = x.kind else { return Err(LOWER_ERROR) }
+    lower_quote_parts(fl, h, hp, ts, c, q.parts)?
+    let k = nothing(c, x.ty)?
+    rvalue_to_temp(fl, c, ts, use_of(k), x.ty, Some(x.span))
+}
+
+@recursive(max_depth = 1024)
+pub fn lower_quote_parts(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    parts: hir.IdRun,
+) Abort!void {
+    for pid in h.ids_of(parts) {
+        let p = *h.qparts.get(pid as usize)?
+        match p {
+            hir.HQuotePart.Splice(s) => {
+                let v = lower_operand(fl, h, hp, ts, c, s.expr)?
+                let sp = (hx(h, s.expr)?).span
+                discard_if_value(fl, c, ts, v, Some(sp))?
+            },
+            hir.HQuotePart.Group(g) => lower_quote_parts(fl, h, hp, ts, c, g.parts)?,
+            hir.HQuotePart.Repeat(r) => {
+                for d in h.exprs_of(r.drivers) {
+                    let v = lower_operand(fl, h, hp, ts, c, d)?
+                    let sp = (hx(h, d)?).span
+                    discard_if_value(fl, c, ts, v, Some(sp))?
+                }
+                let lvl = open_scope(fl)
+                for el in h.typed_ids(hir.LocalId, r.elems) {
+                    let lt = h.local(el)?.ty
+                    let k = nothing(c, lt)?
+                    bind_local(
+                        fl,
+                        h,
+                        hp,
+                        ts,
+                        c,
+                        el,
+                        use_of(k),
+                        Some(r.open_span),
+                        Some(r.open_span),
+                    )?
+                }
+                lower_quote_parts(fl, h, hp, ts, c, r.parts)?
+                exit_scopes(fl, h, hp, ts, c, lvl, Some(r.close_span), false)?
+                pop_scope(fl)
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+/// What the generic pre-check cannot type (D-148): a call of a stub, then
+/// a `Forget` of the receiver.
+@recursive(max_depth = 1024)
+pub fn lower_opaque(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+    let x = hx(h, e)?
+    let HExprKind.Opaque(o) = x.kind else { return Err(LOWER_ERROR) }
+    errdefer var ops = List(Operand).init(h.alloc)
+    for r in h.exprs_of(o.reads) {
+        let rs = (hx(h, r)?).span
+        if hir.is_place(h, ts, r) {
+            let p = lower_place(fl, h, hp, ts, c, r, false)?
+            ops.push(ref_into_temp(fl, c, ts, p, false, None, Some(rs), false)?)?
+        } else {
+            let v = lower_operand(fl, h, hp, ts, c, r)?
+            ops.push(stabilize(fl, c, ts, v, Some(rs))?)?
+        }
+    }
+    for m in h.exprs_of(o.moves) {
+        let ms = (hx(h, m)?).span
+        let v = lower_operand(fl, h, hp, ts, c, m)?
+        ops.push(stabilize(fl, c, ts, v, Some(ms))?)?
+    }
+    // An error expression's value is never used: the pre-check only follows its operands' moves.
+    let ty = if x.ty == types.SEMA_ERROR { types.VOID } else { x.ty }
+    let nm = c.add_text("<opaque>")?
+    let sid = c.declare(cir.new_function(nm, nm, ty, Some(x.span)))?
+    errdefer var stub = FunctionBuilder.init(h.alloc, sid)?
+    for op in ops.as_slice() {
+        let t = op_ty(fl, c, ts, op)?
+        let _ = stub.new_local(t, cir.LocalKind.Param, None, None, false)?
+    }
+    let _ = stub.finish(c)?
+    var dest: ?Place = None
+    if not no_value(ts, ty) {
+        dest = Some(cir.local_place(cir.LocalId.try_from(new_temp(fl, c, ty, Some(x.span))?)?))
+    }
+    let args = c.add_ops(&ops)?
+    ops.deinit()
+    let in_unsafe = fl.unsafe_depth > 0
+    emit(fl, cir.Inst.Call(cir.Call {
+        dest: dest,
+        callee: cir.Callee.Fn(sid),
+        args: args,
+        span: Some(x.span),
+        in_unsafe: in_unsafe
+    }))?
+    if o.forget is Some(fe) and hir.is_place(h, ts, fe) {
+        let fp = lower_place(fl, h, hp, ts, c, fe, false)?
+        if not c.has_deref(fp) {
+            emit(fl, cir.Inst.Forget(cir.Forget {
+                place: cir.local_place(fp.local),
+                span: Some(x.span)
+            }))?
+        }
+    }
+    if ty == types.NEVER {
+        terminate(fl, cir.Terminator.Unreachable(cir.Unreachable {
+            span: Some(x.span),
+            compile_error: false,
+            hint: false
+        }))?
+        start_dead_block(fl)?
+        return nothing(c, types.NEVER)
+    }
+    match dest {
+        None => nothing(c, types.VOID),
+        Some(d) => use_place(fl, c, ts, d),
+    }
+}
+
+/// `@set_eval_quota` is a no-op; `@in_comptime()` is `false` in the program; the comptime allocator builtins and
+/// `@compile_error(_at)` occur only in code lowered for the checkers.
+@recursive(max_depth = 1024)
+pub fn lower_comptime_builtin(
+    fl: &mut Fl,
+    h: &Hir,
+    hp: &Pool,
+    ts: &mut Types,
+    c: &mut Cir,
+    e: hir.ExprId,
+) Abort!Operand {
+    let x = hx(h, e)?
+    let HExprKind.ComptimeBuiltin(b) = x.kind else { return Err(LOWER_ERROR) }
+    let name = hp.get(b.name)
+    if name == "set_eval_quota" or name == "compile_warning" { return nothing(c, types.VOID) }
+    // the program's answer (decision in-comptime)
+    if name == hir.IN_COMPTIME { return c.const_op(cir.ConstValue.Bool(false), types.BOOL) }
+    let ends = name == "compile_error"
+    if not fl.ctx.check_only { return Err(LOWER_ERROR) }
+    if not ends {
+        for a in h.exprs_of(b.args) {
+            let v = lower_operand(fl, h, hp, ts, c, a)?
+            let sp = (hx(h, a)?).span
+            discard_if_value(fl, c, ts, v, Some(sp))?
+        }
+    }
+    if ends or name == "compile_error_at" {
+        terminate(fl, cir.Terminator.Unreachable(cir.Unreachable {
+            span: Some(x.span),
+            compile_error: true,
+            hint: false
+        }))?
+        start_dead_block(fl)?
+        return nothing(c, types.NEVER)
+    }
+    if no_value(ts, x.ty) { return nothing(c, types.VOID) }
+    let k = nothing(c, x.ty)?
+    rvalue_to_temp(fl, c, ts, use_of(k), x.ty, Some(x.span))
+}

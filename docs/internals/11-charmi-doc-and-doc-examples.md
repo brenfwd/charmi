@@ -1,6 +1,6 @@
 ## charmi doc and doc examples
 
-`charmi doc` (charmc/src/docgen.charmi, D-2082) lexes and parses each module of the package and of std (driver.read_source
+`charmi doc` (charmc/src/tools/docgen.charmi, D-2082) lexes and parses each module of the package and of std (driver.read_source
 and driver.parse_into; no sema), walks the module's items and the members of types (also the type a `fn ... type`
 returns), and copies names, signatures (source text up to the body, dedented), `///` texts (fields and variants:
 scraped from the lines above, as the language server does) and line numbers into one byte pool (`Site`).  Only

@@ -9,10 +9,12 @@ charmi0, since deleted).
 
 ## Layout
 
-- `charmc/charmi.toml`, `charmc/src/`: one module per charmi0 module
-  (`lexer.charmi` for lexer.py), sema split over `src/sema/*.charmi`. `main`
-  starts the pipeline thread; `cli` is `__main__`; `driver`, `diag`
-  (diagnostics) grow into their charmi0 counterparts.
+- `charmc/charmi.toml`, `charmc/src/`: one directory per stage, imported by path (`import sema.types`):
+  `frontend/` (lexer, parser, ast, resolve), `sema/` (the checker, hir, types, macros, `ct/` the comptime
+  interpreter), `middle/` (lower, cir), `checkers/` (linearity, borrow, ranges, ...), `backend/` (codegen, LLVM IR),
+  `build/` (driver, packages, build cache), `tools/` (audit, bindgen, doc, fix, ...), `fmt/`, `lsp/`, `support/`.
+  `main` starts the pipeline thread; `cli` is `__main__`; `diagnostics` and `codes` stay at the root.  The old flat
+  paths map to these in `tools/codemods/layout_moves.tsv`.
 - The `// port: QUALNAME`, `// port-partial:` and `// from:` markers, and
   tests/charmc/port_map.txt and check_port.py that checked them, went with
   charmi0; new code carries none. `driver.not_ported` (I002) remains for

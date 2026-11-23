@@ -549,7 +549,7 @@ A release charmc carries the cache entries above for every target (x86_64-linux,
 wasm32-wasi): `tools/embed_vendored.py pack OUT` packs the entries `make vendored-all` built (LLVM-libc, aws-lc, SQLite,
 libc++, zlib/zstd; not charmc's own LLVM, the wasi-sdk or the seed) into `OUT/<target>/<entry>.cvp.<NNN>`, one zlib
 stream per entry cut into 15 MiB chunks (`@embed_dir`'s 16 MiB file and 64 MiB call limits); `stage PACK...` copies
-packs into `charmc/embedded-vendored/<target>/`, which `charmc/src/vendored_embed.charmi` embeds with one `@embed_dir`
+packs into `charmc/embedded-vendored/<target>/`, which `charmc/src/build/vendored_embed.charmi` embeds with one `@embed_dir`
 each, and writes `MANIFEST.txt`, which keys the head build (scripts/chain_hash.py).  A dev build embeds the empty
 directories.  When `staticlink.entries` finds no complete entry of a kind for an architecture, or `find_vendored` none
 built against the LLVM-libc in use, the embedded ones are extracted into the cache as the builders write theirs
@@ -576,7 +576,7 @@ way; aws-lc (cmake) and libc++ keep their builders.
    `./x deps bind NAME` writes `std/<std>.charmi` with `charmc bindgen` over `headers` (`@link("<lib>")`).
    tests/unit/test_vendored_libs.py checks every entry: the bindings exist and link their archive, and only the
    `confine` directories import them.
-3. **Register and wrap it.**  Add one row to `VENDORED` in charmc/src/staticlink.charmi (`lib`, `prefix: "NAME-"`,
+3. **Register and wrap it.**  Add one row to `VENDORED` in charmc/src/backend/staticlink.charmi (`lib`, `prefix: "NAME-"`,
    `builder: "tools/cdep_build.py NAME"`), so charmc finds the entry, adds its `lib` directory to the link and
    names the build command in its D012; then write the safe API over the raw module (std.crypto.hash over
    `std.blake2_raw`) with known-answer tests.

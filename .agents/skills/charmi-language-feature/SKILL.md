@@ -47,8 +47,8 @@ The slice's checklist (`docs/checklists/<slice>.md`) must show each of:
 
 | Layer | Where |
 |---|---|
-| Syntax | `charmc/src/lexer*`, `parser`, `ast`; formatter `charmc/src/fmt/`; `tests/fmt/` |
-| Meaning | `resolve`, `sema/`, `hir`, `types`; lowering `lower`, `cir`; checkers `linearity`, `borrow`, `ranges` |
+| Syntax | `charmc/src/frontend/` (`lexer`, `parser`, `ast`); formatter `charmc/src/fmt/`; `tests/fmt/` |
+| Meaning | `frontend/resolve`, `sema/` (`hir`, `types`); lowering `middle/`; checkers `checkers/` (`linearity`, `borrow`, `ranges`) |
 | Errors | a new code needs its entry in the error-code tables (`./x doc internals "Error codes"`) and a `tests/reject/` case |
 | Editor | `charmc/src/lsp/` (hover, completion, actions), `tests/lsp/`, VS Code snapshots (`./x regen`) |
 | Docs | `docs/spec/`, `docs/by-example/`, a decision (`./x decision new <slug> "Title"`) |

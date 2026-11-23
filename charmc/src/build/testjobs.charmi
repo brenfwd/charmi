@@ -1,0 +1,255 @@
+// `charmi test|build|check --jobs N` across a workspace's members (phase 12i unit 3, D-2073; phase 12m
+// unit 2, D-2180; pool and jobserver D-2450): every member's command runs as a child process of this executable (`-p NAME`, from the parent's directory, so its paths read as a
+// serial run's), at most N at once, its stdout and stderr captured in files; the caller prints them in member order, so the output
+// does not depend on which member finished first.
+
+import build.driver
+import diagnostics.Abort
+import std.collections.List
+import std.env.Env
+import std.heap
+import std.mem
+import std.process
+import std.process.Command
+import std.testing
+import support.sys
+import tools.testrun
+
+// `sh -c SCRIPT sh EXE JOBS KEEP TMP CMD FLAGS...` (the member goes right after CMD, before any `--`): the members' names are the lines of `TMP/names`;
+// member `i` leaves `TMP/i.out`, `TMP/i.err` and `TMP/i.st` (its exit status).  A pool with a jobserver
+// (D-2450): the FIFO `TMP/js` holds JOBS one-byte tokens (`\n`, so `read -r` and make's protocol agree); a
+// member takes one before it starts and puts it back when done, and the children see
+// `MAKEFLAGS=-jJOBS --jobserver-auth=fifo:TMP/js` (GNU make 4.4), so a nested C compile shares the budget.
+// KEEP is 1 for `--keep-going`; otherwise a failure touches `TMP/stop` before its token goes back, and no
+// member starts after it (checked before and after taking a token); the members never started leave no
+// `.st` (`ran` says so).  No timing decides anything.
+const SCRIPT: []u8 =
+    \\exe=$1; jobs=$2; keep=$3; tmp=$4; cmd=$5; shift 5
+    \\js=$tmp/js
+    \\mkfifo "$js" || exit 1
+    \\exec 3<>"$js"
+    \\n=0; while [ "$n" -lt "$jobs" ]; do echo; n=$((n+1)); done >&3
+    \\MAKEFLAGS="-j$jobs --jobserver-auth=fifo:$js"; export MAKEFLAGS
+    \\i=0
+    \\while IFS= read -r d; do
+    \\  [ -e "$tmp/stop" ] && break
+    \\  read -r t <&3
+    \\  if [ -e "$tmp/stop" ]; then echo >&3; break; fi
+    \\  ( ( exec "$exe" "$cmd" -p "$d" "$@" ) >"$tmp/$i.out" 2>"$tmp/$i.err" </dev/null 3>&-
+    \\    st=$?; echo $st >"$tmp/$i.st"
+    \\    [ "$st" != 0 ] && [ "$keep" != 1 ] && : >"$tmp/stop"
+    \\    echo >&3 ) &
+    \\  i=$((i+1))
+    \\done <"$tmp/names"
+    \\wait
+    \\exec 3>&-
+    \\rm -f "$js" "$tmp/stop"
+
+/// The words of a member's `charmi test` command line, from the parent's: `argv[0]` (the command) and
+/// every other flag, minus the ones that select members or set the job count.  Each word ends in NUL.
+pub fn child_flags(argv: &List([]u8), words: &mut List(u8)) Abort!void {
+    var i: usize = 0
+    while i < argv.len() {
+        let x = argv[i]
+        i += 1
+        if i > 1 and takes_value(x) {
+            i +%= 1
+            continue
+        }
+        if i > 1 and is_dropped(x) { continue }
+        put(words, x)?
+        words.push(0)?
+    }
+    Ok()
+}
+
+fn takes_value(x: []u8) bool {
+    x == "-p" or x == "--package" or x == "--exclude" or x == "--jobs" or x == "-j"
+}
+
+fn is_dropped(x: []u8) bool {
+    x == "--workspace" or
+        x == "--affected" or
+        x == "--keep-going" or
+        mem.starts_with(x, "--affected=") or
+        mem.starts_with(x, "--package=") or
+        mem.starts_with(x, "--exclude=") or
+        mem.starts_with(x, "--jobs=")
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// The path of `TMP/<i><ext>`.
+pub fn member_file(tmp: []u8, i: usize, ext: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    put(out, tmp)?
+    put(out, "/")?
+    testrun.add_dec(out, i as u64)?
+    put(out, ext)
+}
+
+/// Runs `charmi <flags> -p NAME` for each of `names`, from the working directory, `jobs` at a time, with
+/// the captures in `tmp`.  False when the helper shell cannot start.
+pub fn run(
+    env: &Env,
+    flags: []u8,
+    names: [][]u8,
+    jobs: u32,
+    keep_going: bool,
+    tmp: []u8,
+) Abort!bool {
+    defer var list = List(u8).init(env.allocator())
+    for d in names {
+        put(&mut list, d)?
+        list.push(10)?
+    }
+    defer var path = List(u8).init(env.allocator())
+    put(&mut path, tmp)?
+    put(&mut path, "/names")?
+    if env.fs().write_file(&path, &list).is_err() { return Ok(false) }
+    defer var words = List(u8).init(env.allocator())
+    let shell: [_][]u8 = ["/bin/sh", "-c", SCRIPT, "sh"]
+    for w in &shell {
+        put(&mut words, w)?
+        words.push(0)?
+    }
+    if not sys.exe_path_into(&mut words) { return Ok(false) }
+    // A rebuilt charmc: /proc/self/exe reads `PATH (deleted)`; the new file is at PATH.
+    if mem.ends_with(words.as_slice(), " (deleted)") { words.truncate(words.len() -% 10) }
+    words.push(0)?
+    testrun.add_dec(&mut words, jobs as u64)?
+    words.push(0)?
+    put(&mut words, if keep_going { "1" } else { "0" })?
+    words.push(0)?
+    put(&mut words, tmp)?
+    words.push(0)?
+    put(&mut words, flags)?
+    defer var argv = List([]u8).init(env.allocator())
+    driver.split_words(&words, &mut argv)?
+    let c = Command.new(&argv)
+    match env.spawner().spawn(env.allocator(), &c) {
+        Ok(child) => {
+            _ = child.wait()
+            Ok(true)
+        },
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether member `i` was started (it left a status).
+pub fn ran(env: &Env, tmp: []u8, i: usize) bool {
+    defer var p = List(u8).init(env.allocator())
+    if member_file(tmp, i, ".st", &mut p).is_err() { return false }
+    driver.is_file(env, &p)
+}
+
+/// The worker count `-j auto` / `CHARMI_JOBS=auto` picks: the online CPUs, but no more than the available
+/// memory holds at `mb_per_job` each (a compile takes 1.4 to 2.9 GB, CLAUDE.md); at least 1.  Where
+/// /proc is missing (macOS) there is no count, and the answer is 1.
+pub fn auto_jobs(env: &Env, mb_per_job: u64) u32 {
+    defer var text = List(u8).init(env.allocator())
+    var cpus: u32 = 0
+    if env.fs().read_into("/proc/cpuinfo", &mut text).is_ok() {
+        cpus = count_lines_with(&text, "processor")
+    }
+    text.clear()
+    var by_memory: u64 = 0
+    var known = false
+    if env.fs().read_into("/proc/meminfo", &mut text).is_ok() {
+        known = true
+        by_memory = meminfo_kb(&text, "MemAvailable:") /
+            1024 /
+            (if mb_per_job == 0 { 1 } else { mb_per_job })
+    }
+    var n = cpus
+    let held = by_memory.truncate(u32)
+    if known and held < n { n = held }
+    if n < 1 { 1 } else { n }
+}
+
+// The lines of `text` that start with `key`.
+fn count_lines_with(text: []u8, key: []u8) u32 {
+    var n: u32 = 0
+    var at: usize = 0
+    while at < text.len {
+        let rest = text.slice(at, text.len) ?? break
+        if mem.starts_with(rest, key) { n +%= 1 }
+        var e = at
+        while e < text.len and text[e] != 10 { e += 1 }
+        at = e +% 1
+    }
+    n
+}
+
+// The number after `key` on its line of /proc/meminfo (kB), 0 when there is none.
+fn meminfo_kb(text: []u8, key: []u8) u64 {
+    var at: usize = 0
+    while at < text.len {
+        let rest = text.slice(at, text.len) ?? break
+        if mem.starts_with(rest, key) {
+            var i = key.len
+            while i < rest.len and rest[i] == 32 { i += 1 }
+            var n: u64 = 0
+            while i < rest.len and rest[i] >= 48 and rest[i] <= 57 {
+                n = n *% 10 +% ((rest[i] -% 48) as u64)
+                i += 1
+            }
+            return n
+        }
+        var e = at
+        while e < text.len and text[e] != 10 { e += 1 }
+        at = e +% 1
+    }
+    0
+}
+
+/// The member's recorded exit status (2 when none was written).
+pub fn status_of(env: &Env, tmp: []u8, i: usize) u8 {
+    defer var p = List(u8).init(env.allocator())
+    defer var text = List(u8).init(env.allocator())
+    if member_file(tmp, i, ".st", &mut p).is_err() { return 2 }
+    if env.fs().read_into(&p, &mut text).is_err() { return 2 }
+    var n: u32 = 0
+    var seen = false
+    for b in text.as_slice() {
+        if b < 48 or b > 57 { break }
+        n = n *% 10 +% ((b -% 48) as u32)
+        seen = true
+    }
+    if not seen { return 2 }
+    if n > 255 { 1 } else { n.truncate(u8) }
+}
+
+test "child flags drop the member selection and the job count" {
+    defer var argv = List([]u8).init(heap.page())
+    let given: [_][]u8 = [
+        "test",
+        "--filter",
+        "x",
+        "-p",
+        "a",
+        "--workspace",
+        "--jobs",
+        "3",
+        "--exclude=b",
+        "--seed",
+        "7",
+    ]
+    for w in &given {
+        argv.push(w)?
+    }
+    defer var words = List(u8).init(heap.page())
+    child_flags(&argv, &mut words)?
+    defer var got = List([]u8).init(heap.page())
+    driver.split_words(&words, &mut got)?
+    let want: [_][]u8 = ["test", "--filter", "x", "--seed", "7"]
+    testing.expect(got.as_slice() == &want)?
+}
+
+test "auto_jobs reads the cpu and memory counts" {
+    let cpu = "processor\t: 0\nmodel name\t: x\n\nprocessor\t: 1\n"
+    testing.expect(count_lines_with(cpu, "processor") == 2)?
+    let mi = "MemTotal:       16000000 kB\nMemAvailable:    6291456 kB\n"
+    testing.expect(meminfo_kb(mi, "MemAvailable:") == 6291456)?
+    testing.expect(meminfo_kb(mi, "SwapFree:") == 0)?
+}

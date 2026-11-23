@@ -29,7 +29,7 @@ from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
-SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/lexer", "charmc/src/parser", "charmc/src/ast", "charmc/src/fmt")
+SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/frontend/lexer", "charmc/src/frontend/parser", "charmc/src/frontend/ast", "charmc/src/fmt")
 
 
 def _git(*args: str, root: str = ROOT) -> subprocess.CompletedProcess[str]:

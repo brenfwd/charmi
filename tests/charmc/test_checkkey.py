@@ -1,4 +1,4 @@
-"""The per-function `check` fingerprint (phase 12b part C1, D-2010): charmc/src/checkkey.charmi.
+"""The per-function `check` fingerprint (phase 12b part C1, D-2010): charmc/src/build/checkkey.charmi.
 
 `CHARMI_CHECK_KEYS=FILE` makes a compile append one line `CHECKER SYMBOL KEY` per function and checker
 (linearity, borrow, ranges), the key taken right before that checker runs (`-`: the function cannot be
@@ -502,9 +502,9 @@ class FieldListTests(unittest.TestCase):
 
     def test_every_field_is_keyed_or_named(self) -> None:
         src = os.path.join(ROOT, "charmc", "src")
-        with open(os.path.join(src, "types.charmi")) as f:
+        with open(os.path.join(src, "sema", "types.charmi")) as f:
             types_src = f.read()
-        with open(os.path.join(src, "checkkey.charmi")) as f:
+        with open(os.path.join(src, "build", "checkkey.charmi")) as f:
             key_src = f.read()
         header = key_src.split("\nimport ", 1)[0]
         for record, fn in RECORDS.items():
@@ -525,8 +525,8 @@ class FieldListTests(unittest.TestCase):
         # destructured that way, so a new field is a compile error in the walk (or a failure here).
         src = os.path.join(ROOT, "charmc", "src")
         structs: dict[str, list[str]] = {}
-        for mod in ("cir", "types"):
-            with open(os.path.join(src, mod + ".charmi")) as f:
+        for mod, stage in (("cir", "middle"), ("types", "sema")):
+            with open(os.path.join(src, stage, mod + ".charmi")) as f:
                 text = f.read()
             lines = text.split("\n")
             for i, line in enumerate(lines):
@@ -538,7 +538,7 @@ class FieldListTests(unittest.TestCase):
                 else:
                     body = lines[i + 1:lines.index("}", i)]
                 structs[f"{mod}.{m.group(1)}"] = [f for b in body for f in re.findall(r"^\s*pub (\w+):", b)]
-        with open(os.path.join(src, "checkkey.charmi")) as f:
+        with open(os.path.join(src, "build", "checkkey.charmi")) as f:
             key_src = re.sub(r"//[^\n]*", "", f.read())
         seen = set()
         for m in re.finditer(r"\blet (?:(cir|types)\.)?([A-Z]\w*) \{(.*?)\} = ", key_src, re.S):

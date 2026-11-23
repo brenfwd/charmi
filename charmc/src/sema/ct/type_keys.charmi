@@ -1,0 +1,180 @@
+// ct.type_keys: instance keys of types (phase 8q item 3; charmi0
+// comptime.py 4329-4441).  Kept out of ct.keys until 8f's types module
+// builds (it imports `diag`); main does not import this module yet.
+
+import diagnostics.Abort
+import diagnostics.oom
+import sema.ct.keys
+import sema.types
+import sema.types.Builtin
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.collections.Map
+import std.mem.Allocator
+import support.ids.TypeId
+
+/// Identity numbers for nominal types in instance keys (D-147): one per
+/// program, in order of first use; keyed by the nominal type's id.
+pub const TypeKeys = linear struct {
+    serials: Map(TypeId, u32),
+
+    pub fn init(alloc: Allocator) TypeKeys {
+        TypeKeys { serials: Map(TypeId, u32).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let TypeKeys { serials } = self
+        serials.deinit()
+    }
+
+    pub fn serial(self: &mut Self, uid: TypeId) Abort!u32 {
+        if self.serials.get(&uid) is Some(s) {
+            return Ok(*s)
+        }
+        let s = u32.try_from(self.serials.len()) ?? 0
+        match self.serials.insert(uid, s) {
+            Ok(_) => Ok(s),
+            Err(_) => Err(Abort.OutOfMemory),
+        }
+    }
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void {
+    oom(out.extend_from_slice(s))
+}
+
+fn put_n(out: &mut List(u8), n: u64) Abort!void {
+    types.put_bound(out, types.Bound { neg: false, mag: n as u128 })
+}
+
+/// A text equal for two types exactly when they are equal: structural
+/// types by their parts, nominal ones by an identity number (D-147).
+pub fn type_key(out: &mut List(u8), ts: &Types, t: TypeId, keys: &mut TypeKeys) Abort!void {
+    type_key_into(out, ts, t, keys)
+}
+
+@recursive(max_depth = 4096)
+pub fn type_key_into(out: &mut List(u8), ts: &Types, t: TypeId, keys: &mut TypeKeys) Abort!void {
+    if ts.is_distinct(t) {
+        // Nominal (D-1700): two `distinct u32` are different instances.
+        put(out, "%")?
+        return put_n(out, keys.serial(t)? as u64)
+    }
+    match ts.kind(t) {
+        Ty.Enum(_) => {
+            if ts.enum_of(t) is Some(info) {
+                let n = info.args.len
+                let opt = match info.builtin { Builtin.Option => true, _ => false }
+                let res = match info.builtin { Builtin.Result => true, _ => false }
+                if opt and n == 1 {
+                    let a0 = ts.elem(info.args, 0)
+                    put(out, "?(")?
+                    type_key_into(out, ts, a0, keys)?
+                    return put(out, ")")
+                }
+                if res and n == 2 {
+                    let a0 = ts.elem(info.args, 0)
+                    let a1 = ts.elem(info.args, 1)
+                    put(out, "(")?
+                    type_key_into(out, ts, a1, keys)?
+                    put(out, ")!(")?
+                    type_key_into(out, ts, a0, keys)?
+                    return put(out, ")")
+                }
+            }
+            put(out, "%")?
+            put_n(out, keys.serial(t)? as u64)
+        },
+        Ty.Struct(_) => {
+            put(out, "%")?
+            put_n(out, keys.serial(t)? as u64)
+        },
+        Ty.Param(_) => {
+            put(out, "%")?
+            put_n(out, keys.serial(t)? as u64)
+        },
+        Ty.Interface(_) => {
+            put(out, "%")?
+            put_n(out, keys.serial(t)? as u64)
+        },
+        Ty.Range(r) => {
+            put(out, "Range(")?
+            types.write_type(ts, r.base, out)?
+            put(out, ",")?
+            types.put_bound(out, r.lo)?
+            put(out, ",")?
+            types.put_bound_plus_one(out, r.last)?
+            put(out, ")")
+        },
+        Ty.LinearDyn(d) => {
+            put(out, "ldyn(")?
+            type_key_into(out, ts, d.iface, keys)?
+            put(out, ")")
+        },
+        Ty.Dyn(p) => {
+            put(out, if p.mut_ { "dyn(" } else { "dyn&(" })?
+            type_key_into(out, ts, p.to, keys)?
+            put(out, ")")
+        },
+        Ty.Ref(p) => {
+            put(out, if p.mut_ { "&mut(" } else { "&(" })?
+            type_key_into(out, ts, p.to, keys)?
+            put(out, ")")
+        },
+        Ty.RawPtr(p) => {
+            if p.nullable { put(out, "?")? }
+            put(out, if p.mut_ { "*mut(" } else { "*(" })?
+            type_key_into(out, ts, p.pointee, keys)?
+            put(out, ")")
+        },
+        Ty.Slice(p) => {
+            put(out, if p.mut_ { "[]mut(" } else { "[](" })?
+            type_key_into(out, ts, p.to, keys)?
+            put(out, ")")
+        },
+        Ty.Array(a) => {
+            put(out, "[")?
+            put_n(out, a.length)?
+            put(out, "](")?
+            type_key_into(out, ts, a.elem, keys)?
+            put(out, ")")
+        },
+        Ty.Tuple(e) => {
+            put(out, "(")?
+            var i: u32 = 0
+            while i < e.len {
+                if i > 0 { put(out, ",")? }
+                type_key_into(out, ts, ts.elem(e, i), keys)?
+                i +%= 1
+            }
+            put(out, ",)")
+        },
+        Ty.Fn(f) => {
+            put(out, "fn(")?
+            for i in 0..f.params.len {
+                if i > 0 { put(out, ",")? }
+                type_key_into(out, ts, ts.elem(f.params, i), keys)?
+            }
+            put(out, ")(")?
+            type_key_into(out, ts, f.ret, keys)?
+            put(out, ")")
+        },
+        _ => types.write_type(ts, t, out),
+    }
+}
+
+/// A type as link names spell it (D-147): its display text without spaces.
+pub fn type_link_text(out: &mut List(u8), ts: &Types, t: TypeId) Abort!void {
+    var tmp = out.new_like()
+    let r = types.write_type(ts, t, &mut tmp)
+    let r2: Abort!void = match r {
+        Ok(_) => match keys.link_spelling(out, &tmp) {
+            Ok(_) => Ok(),
+            Err(_) => Err(Abort.Internal),
+        },
+        Err(e) => Err(e),
+    }
+    tmp.deinit()
+    r2
+}

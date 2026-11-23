@@ -1,0 +1,3063 @@
+// ct.eval: the comptime interpreter's evaluator core (charmi0/comptime.py
+// `Evaluator`, spec 6, 6.1, 8.1 step 4; phase 8p, checklist
+// docs/checklists/archive/phase8p-comptime-eval.md).
+//
+// charmi0's `Evaluator` class becomes the state struct `Evaluator` plus
+// free functions over a `Cx` (the evaluator, the HIR, the types and the
+// diagnostics; charmc/CONVENTIONS.md "Structure").  `eval` is a `match`
+// over the HIR kinds in place of `EXPR_TABLE`.  Control flow and failures
+// are `Evaluator.flow` (`FLOW_*`) exactly as in charmi0; the Charmi error
+// `Abort` only carries what charmi0 raises (TooManyErrors, out of memory,
+// the `@recursive` depth of `eval`).
+//
+// charmi0's per-frame lists (`Frame.locals`, `.objects`, `.defers`) are
+// stacks shared by every frame here, each frame remembering its bases.
+
+import build.driver
+import diagnostics.Abort
+import diagnostics.CT_COPIES
+import diagnostics.Diagnostics
+import diagnostics.EMPTY
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import diagnostics.oom
+import frontend.ast.Ast
+import frontend.lexer.TokenArena
+import sema.ct.eval.allocator.alloc
+import sema.ct.eval.allocator.arg
+import sema.ct.eval.allocator.ev_bit_cast
+import sema.ct.eval.allocator.ev_builtin
+import sema.ct.eval.allocator.ev_num_convert
+import sema.ct.eval.intrinsics.ev_intrinsic_call
+import sema.ct.eval.intrinsics.ev_vector_op
+import sema.ct.eval.operators.binop
+import sema.ct.eval.operators.ev_binary
+import sema.ct.eval.operators.ev_cast
+import sema.ct.eval.operators.ev_checked_arith
+import sema.ct.eval.operators.ev_coerce
+import sema.ct.eval.operators.ev_index_get
+import sema.ct.eval.operators.ev_int_convert
+import sema.ct.eval.operators.ev_int_op
+import sema.ct.eval.operators.ev_slice_get
+import sema.ct.eval.operators.ev_unary
+import sema.ct.eval.operators.values_equal
+import sema.ct.eval.quotes.ev_meta
+import sema.ct.eval.quotes.ev_meta_value
+import sema.ct.eval.quotes.ev_quote
+import sema.ct.eval.quotes.for_tokens
+import sema.ct.eval.quotes.tokens_id
+import sema.ct.keys
+import sema.ct.memory
+import sema.ct.value
+import sema.ct.value.MemObject
+import sema.ct.value.Memory
+import sema.ct.value.ObjId
+import sema.ct.value.Path
+import sema.ct.value.ROOT
+import sema.ct.value.VPtr
+import sema.ct.value.VRef
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.ct.value.Values
+import sema.fold
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.FnId
+import sema.hir.HExpr
+import sema.hir.HExprKind
+import sema.hir.Hir
+import sema.hir.IdRun
+import sema.hir.LocalId
+import sema.hir.Opaque
+import sema.hir.StmtId
+import sema.macros.Code
+import sema.reflect
+import sema.types
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.Allocator
+import std.target
+import support.bigint.Int
+import support.ids.NONE
+import support.ids.SpanId
+import support.ids.TypeId
+
+// ct.eval: the comptime interpreter's evaluator core (charmi0/comptime.py
+// `Evaluator`, spec 6, 6.1, 8.1 step 4; phase 8p, checklist
+// docs/checklists/archive/phase8p-comptime-eval.md).
+//
+// charmi0's `Evaluator` class becomes the state struct `Evaluator` plus
+// free functions over a `Cx` (the evaluator, the HIR, the types and the
+// diagnostics; charmc/CONVENTIONS.md "Structure").  `eval` is a `match`
+// over the HIR kinds in place of `EXPR_TABLE`.  Control flow and failures
+// are `Evaluator.flow` (`FLOW_*`) exactly as in charmi0; the Charmi error
+// `Abort` only carries what charmi0 raises (TooManyErrors, out of memory,
+// the `@recursive` depth of `eval`).
+//
+// charmi0's per-frame lists (`Frame.locals`, `.objects`, `.defers`) are
+// stacks shared by every frame here, each frame remembering its bases.
+
+pub const DEFAULT_QUOTA: i64 = 1000000
+pub const MAX_CELLS: i64 = 16777216
+pub const MAX_CALL_DEPTH: u32 = 1000
+pub const MAX_FRAME_LABELS: u32 = 10
+pub const MAX_INT_BITS: u64 = 65536
+pub const WORK_CELLS: i64 = 64
+/// The deepest comptime evaluation (C002), and the `max_depth` of the
+/// evaluator's recursive functions.  The wasm seed (wasm32, D-1949) keeps its
+/// stack in linear memory beside its heap, in a 4 GiB address space: there the
+/// bound is 4096 (charmc's own build needs a few dozen).
+pub const MAX_EVAL_DEPTH: u32 = match target.arch {
+    .Wasm32 => 4096,
+    _ => 100000,
+}
+/// The `max_depth` of value comparison and pattern matching (4096 on wasm32).
+pub const MAX_MATCH_DEPTH: u32 = match target.arch {
+    .Wasm32 => 4096,
+    _ => 10000,
+}
+
+pub const FLOW_NONE: u8 = 0
+pub const FLOW_BREAK: u8 = 1
+pub const FLOW_CONTINUE: u8 = 2
+pub const FLOW_RETURN: u8 = 3
+pub const FLOW_ABORT: u8 = 4
+
+/// One comptime call (`func` NONE: the top-level evaluation).  Its locals,
+/// objects and defers are the entries of the evaluator's stacks from its
+/// bases on.
+pub const Frame = struct {
+    /// None: a `comptime` block's frame.
+    pub mut func: ?FnId,
+    pub mut call_span: ?Span,
+    pub mut bind_base: u32,
+    pub mut obj_base: u32,
+    pub mut defer_base: u32,
+    /// The memo entry of the call (NONE: none; 8q's MemoEntry ids).
+    pub mut memo: u32,
+}
+
+/// A bound local of a frame (charmi0's `Frame.locals` entry).
+pub const Binding = struct {
+    pub mut local: LocalId,
+    pub mut obj: ObjId,
+}
+
+/// A `@recursive(max_depth)` function's live calls (`Ev.active`).
+pub const Active = struct {
+    pub mut f: FnId,
+    pub mut depth: u32,
+}
+
+/// A comptime local and its current value (`ev_type_expr`'s binds).
+pub const LocalValue = struct {
+    pub mut local: LocalId,
+    pub mut value: Value,
+}
+
+/// A pending `defer` body or call (`is_err` false) or `errdefer` call.
+pub const Defer = struct {
+    pub mut id: ExprId,
+    pub mut is_err: bool,
+}
+
+/// One top-level evaluation (spec 6.1): quota, memory bound, frames.
+pub const Evaluator = linear struct {
+    pub mut site: Span,
+    pub mut site_label: Text,
+    pub mut quota: i64,
+    pub mut branches: i64,
+    pub mut work: i64,
+    pub mut depth: u32,
+    pub mut memory: Memory,
+    pub mut vals: Values,
+    pub mut frames: List(Frame),
+    pub mut binds: List(Binding),
+    pub mut objs: List(ObjId),
+    pub mut defers: List(Defer),
+    /// Live activations of each `@recursive` function: (fn, count).
+    pub mut active: List(Active),
+    pub mut flow: u8,
+    pub mut flow_target: ?ExprId,
+    pub mut flow_value: Value,
+    pub mut flow_error: bool,
+    pub mut scratch: List(u8),
+    /// A `comptime` block in a function body is being evaluated: a `return`
+    /// that reaches the top ends the evaluation with its value (`returned`;
+    /// `returned_error` when it is an error exit) instead of failing.
+    pub mut return_ok: bool,
+    pub mut returned: bool,
+    pub mut returned_error: bool,
+
+    pub fn init(alloc: Allocator, site: Span, site_label: Text) Evaluator {
+        Evaluator {
+            site: site,
+            site_label: site_label,
+            quota: DEFAULT_QUOTA,
+            branches: 0,
+            work: 0,
+            depth: 0,
+            memory: Memory { cells: 0, limit: MAX_CELLS },
+            vals: Values.init(alloc),
+            frames: List(Frame).init(alloc),
+            binds: List(Binding).init(alloc),
+            objs: List(ObjId).init(alloc),
+            defers: List(Defer).init(alloc),
+            active: List(Active).init(alloc),
+            flow: FLOW_NONE,
+            flow_target: None,
+            flow_value: Value.Void,
+            flow_error: false,
+            scratch: List(u8).init(alloc),
+            return_ok: false,
+            returned: false,
+            returned_error: false,
+        }
+    }
+
+    /// Sets the quota and branch count (a macro expansion's shared quota,
+    /// `sema.fnbody.run_comptime`, D-186).
+    pub fn set_quota(self: &mut Self, quota: i64, branches: i64) void {
+        self.quota = quota
+        self.branches = branches
+    }
+
+    /// The evaluator's comptime values (`run_comptime` swaps the checker's
+    /// in, D-1260).
+
+    pub fn deinit(self: Self) void {
+        let Evaluator {
+            site: _,
+            site_label: _,
+            quota: _,
+            branches: _,
+            work: _,
+            depth: _,
+            memory: _,
+            vals,
+            frames,
+            binds,
+            objs,
+            defers,
+            active,
+            flow: _,
+            flow_target: _,
+            flow_value: _,
+            flow_error: _,
+            scratch,
+        } = self
+        vals.deinit()
+        frames.deinit()
+        binds.deinit()
+        objs.deinit()
+        defers.deinit()
+        active.deinit()
+        scratch.deinit()
+    }
+}
+
+pub const MEMO_RUNNING: u8 = 0
+pub const MEMO_DONE: u8 = 1
+pub const MEMO_FAILED: u8 = 2
+
+/// What `Host.memo_entry` found (charmi0's MemoEntry fields the call reads).
+pub const MemoHit = struct {
+    /// The entry's id (NONE: none; the call aborts, reported).
+    pub mut entry: u32,
+    pub mut state: u8,
+    pub mut value: Value,
+    pub mut partial: ?TypeId,
+    pub mut started: bool,
+    pub mut display: Text,
+}
+
+/// The compile's arenas an evaluation works on (`Cx`'s), lent back to sema
+/// for each `Host` call (D-1260): while an evaluation runs, the checker's
+/// own HIR, types, diagnostics, code values, tokens, AST and comptime
+/// values are moved into the evaluation (`sema.fnbody.run_comptime`), and
+/// a host method swaps them back in for its duration, so sema and the
+/// evaluator never hold the same arena at once.
+pub const Lent = struct {
+    pub mut h: &mut Hir,
+    pub mut ts: &mut Types,
+    pub mut ds: &mut Diagnostics,
+    pub mut code: &mut Code,
+    pub mut tk: &mut TokenArena,
+    pub mut ar: &mut Ast,
+    pub mut vals: &mut Values,
+}
+
+/// What the evaluator asks sema (charmi0's `Evaluator.host`, the
+/// `Checker`): function bodies, inferred error-set variants, memoized calls.
+/// Every method gets the evaluation's arenas (`Lent`) to lend back.
+pub const Host = interface {
+    /// `Checker.comptime_body`: the checked body of `f` (None: reported).
+    fn comptime_body(self: &mut Self, a: &mut Lent, f: FnId, span: Span) Abort!?ExprId
+    /// `Checker.comptime_set_variant`: variant `name` of the inferred set
+    /// `ty` (-1: reported).
+    fn comptime_set_variant(
+        self: &mut Self,
+        a: &mut Lent,
+        ty: TypeId,
+        name: Text,
+        span: ?Span,
+    ) Abort!i64
+    /// `Checker.memoized`.
+    fn memoized(self: &mut Self, f: FnId) bool
+    /// `Checker.memo_entry`.
+    fn memo_entry(self: &mut Self, a: &mut Lent, f: FnId, args: []Value, span: Span) Abort!MemoHit
+    /// `Checker.memo_start`.
+    fn memo_start(self: &mut Self, a: &mut Lent, entry: u32) Abort!void
+    /// `Checker.memo_finish` (`v` None: the call failed).
+    fn memo_finish(self: &mut Self, a: &mut Lent, entry: u32, v: ?Value, ret: TypeId) Abort!bool
+    /// `Checker.option_of`: `?t`.
+    fn option_of(self: &mut Self, a: &mut Lent, t: TypeId) Abort!TypeId
+    /// `Checker.result_of`: `err!ok`.
+    fn result_of(self: &mut Self, a: &mut Lent, ok: TypeId, err: TypeId) Abort!TypeId
+    /// `Checker.dyn_instance` (D-153): the instance of type constructor
+    /// `template` for the comptime `args` (None: reported).
+    fn dyn_instance(
+        self: &mut Self,
+        a: &mut Lent,
+        template: Opaque,
+        args: []Value,
+        param_types: IdRun,
+        span: Span,
+    ) Abort!?FnId
+    /// `Checker.annotation` (D-1760): the annotation of type `ann` on the
+    /// type `owner` (`field` empty) or on its field `field`; None if none.
+    fn annotation(self: &mut Self, owner: TypeId, field: []u8, ann: TypeId) ?Value
+    /// `Checker.span_of_id`: the span of a type's or field's `SpanId`.
+    fn decl_span(self: &Self, id: ?SpanId) ?Span
+    /// `Checker.instance_name`: the innermost instance being checked.
+    fn instance_name(self: &Self) ?Text
+    /// `Checker.reflect_dynamic` (D-154): reflection member `member` of `ty`
+    /// (None: reported).
+    fn reflect_dynamic(
+        self: &mut Self,
+        a: &mut Lent,
+        member: Text,
+        ty: TypeId,
+        arg: ?Value,
+        module: Opaque,
+        span: Span,
+    ) Abort!?Value
+    /// `Checker.make_nominal` (D-145, D-146): a new nominal type for the
+    /// `HTypeExpr` `e`, its body seeing `binds` (None: reported).
+    fn make_nominal(
+        self: &mut Self,
+        a: &mut Lent,
+        e: ExprId,
+        binds: []LocalValue,
+        memo: u32,
+    ) Abort!?TypeId
+    /// `Checker.ident_ctx` (8q): the hygiene context of the expansion.
+    fn ident_ctx(self: &mut Self, a: &mut Lent) Abort!Text
+    /// `Checker.gensym_ctx` (8q): a fresh context for `text`.
+    fn gensym_ctx(self: &mut Self, a: &mut Lent, text: []u8, span: Span) Abort!Text
+    /// `Checker.type_ctx`: a fresh context in which `text` names the type `t`
+    /// (a spliced `$T`).
+    fn type_ctx(self: &mut Self, a: &mut Lent, t: TypeId, text: []u8, span: Span) Abort!Text
+}
+
+/// What every evaluation step works on: the evaluator, sema (`host`) and
+/// the compile's HIR, types and diagnostics (lent to the evaluation, see
+/// `Lent`).
+pub const Cx = struct {
+    pub mut ev: &mut Evaluator,
+    pub mut host: dyn Host,
+    pub mut h: &mut Hir,
+    pub mut ts: &mut Types,
+    pub mut ds: &mut Diagnostics,
+    /// Code values (8q's quotes and meta; macros.charmi).
+    pub mut code: &mut Code,
+    pub mut tk: &mut TokenArena,
+    pub mut ar: &mut Ast,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+
+pub fn expr(cx: &Cx, e: ExprId) Abort!HExpr {
+    match cx.h.exprs.get(e) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+pub fn run_id(cx: &Cx, r: IdRun, k: u32) u32 {
+    *(cx.h.ids.get((r.start +% k) as usize) ?? return NONE)
+}
+
+/// Entry `k` of expression run `r` (`Internal` out of the run).
+pub fn run_expr(cx: &Cx, r: hir.ExprRun, k: u32) Abort!hir.ExprId {
+    match cx.h.exprs_of(r).get(k as usize) {
+        Some(e) => Ok(*e),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// Entry `k` of run `r` as a local (`Internal` out of the run).
+pub fn run_local(cx: &Cx, r: IdRun, k: u32) Abort!LocalId {
+    Ok(LocalId.try_from(run_id(cx, r, k))?)
+}
+
+/// Pushes `source_text(span, fallback)` to the pool.
+pub fn push_source(cx: &mut Cx, span: Span, fallback: []u8) Abort!void {
+    cx.ev.scratch.clear()
+    for c in source_text(cx.ds, Some(span), fallback) { cx.ev.scratch.push(c)? }
+    cx.ds.push(&cx.ev.scratch)
+}
+
+pub fn flowing(cx: &Cx) bool { cx.ev.flow != FLOW_NONE }
+
+pub fn msg(cx: &mut Cx, parts: [][]u8) Abort!Text {
+    let m = cx.ds.mark()
+    for p in parts { cx.ds.push(p)? }
+    Ok(cx.ds.since(m))
+}
+
+pub fn push_i64(cx: &mut Cx, n: i64) Abort!void {
+    if n < 0 {
+        cx.ds.push("-")?
+        cx.ds.push_u64(u64.try_from(0 -% n) ?? 9223372036854775808)?
+    } else {
+        cx.ds.push_u64(u64.try_from(n) ?? 0)?
+    }
+    Ok()
+}
+
+pub fn push_type(cx: &mut Cx, t: TypeId) Abort!void {
+    cx.ev.scratch.clear()
+    types.write_type(cx.ts, t, &mut cx.ev.scratch)?
+    cx.ds.push(&cx.ev.scratch)?
+    Ok()
+}
+
+pub fn push_int(cx: &mut Cx, v: Int) Abort!void {
+    cx.ev.scratch.clear()
+    if cx.ev.vals.ints.write_dec(&mut cx.ev.scratch, v) is Err(_) {
+        return Err(Abort.Internal)
+    }
+    cx.ds.push(&cx.ev.scratch)?
+    Ok()
+}
+
+pub fn int_of(v: Value) Int {
+    match v {
+        Value.Int(i) => i,
+        _ => Int.of(0),
+    }
+}
+
+pub fn bool_of(v: Value) bool {
+    match v {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+pub fn bound_int(cx: &mut Cx, b: types.Bound) Abort!Int {
+    let Ok(m) = cx.ev.vals.ints.from_u128(b.mag) else { return Err(Abort.Internal) }
+    if not b.neg { return Ok(m) }
+    match cx.ev.vals.ints.neg(m) {
+        Ok(i) => Ok(i),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+fn frame_count(cx: &Cx) u32 { u32.try_from(cx.ev.frames.len()) ?? 0 }
+
+pub const NO_TEXTS: []Text = &[]
+pub const NO_LABELS: []Label = &[]
+
+const TOP: Frame = Frame {
+    func: None,
+    call_span: None,
+    bind_base: 0,
+    obj_base: 0,
+    defer_base: 0,
+    memo: NONE
+}
+
+fn top_frame(cx: &Cx) Frame {
+    let n = cx.ev.frames.len()
+    if n == 0 { return TOP }
+    *(cx.ev.frames.get(n -% 1) ?? return TOP)
+}
+
+/// The source text of `span` for a message (`fallback` when it is long or
+/// spans lines).
+pub fn source_text(ds: &Diagnostics, span: ?Span, fallback: []u8) []u8 {
+    let s = span ?? return fallback
+    let text = ds.file_text(s.file)
+    let start = s.start as usize
+    let end = s.end as usize
+    let t = text.slice(start, end) ?? return fallback
+    if t.len == 0 or t.len > 40 { return fallback }
+    for c in t { if c == b'\n' { return fallback } }
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+/// Reports `code` with the comptime frame labels and stops the evaluation
+/// (`FLOW_ABORT`).  Returns `Void`.
+pub fn fail(
+    cx: &mut Cx,
+    code: []u8,
+    message: Text,
+    span: ?Span,
+    label: Text,
+    notes: []Text,
+    help: ?Text,
+    secondary: []Label,
+    site_label: bool,
+) Abort!Value {
+    if cx.ev.flow == FLOW_ABORT { return Ok(Value.Void) }
+    let alloc = cx.ds.alloc()
+    errdefer var sec = List(Label).init(alloc)
+    errdefer var nts = List(Text).init(alloc)
+    for l in secondary { sec.push(l)? }
+    for n in notes { nts.push(n)? }
+    // The comptime call sites, innermost first; one at the site is covered
+    // by the site's own label.
+    var calls: u32 = 0
+    var i = cx.ev.frames.len()
+    while i > 0 {
+        i -%= 1
+        let f = *(cx.ev.frames.get(i) ?? break)
+        if f.call_span is Some(cs) and not cs.same(&cx.ev.site) {
+            if calls < MAX_FRAME_LABELS {
+                let t = cx.ds.text("in this call, evaluated at compile time")?
+                sec.push(Label { span: cs, message: t })?
+            }
+            calls +%= 1
+        }
+    }
+    if calls > MAX_FRAME_LABELS {
+        let more = calls -% MAX_FRAME_LABELS
+        let m = cx.ds.mark()
+        cx.ds.push("... ")?
+        cx.ds.push_u64(more as u64)?
+        cx.ds.push(if more == 1 { " more frame" } else { " more frames" })?
+        nts.push(cx.ds.since(m))?
+    }
+    if site_label or calls > 0 {
+        sec.push(Label { span: cx.ev.site, message: cx.ev.site_label })?
+    }
+    cx.ev.flow = FLOW_ABORT
+    let r = cx.ds.error_full(code, message, span, label, &sec, &nts, help)
+    sec.deinit()
+    nts.deinit()
+    _ = r?
+    Ok(Value.Void)
+}
+
+/// `fail` with a primary label and an optional help only.
+pub fn fail1(
+    cx: &mut Cx,
+    code: []u8,
+    message: Text,
+    span: ?Span,
+    label: []u8,
+    help: ?Text,
+) Abort!Value {
+    let l = cx.ds.text(label)?
+    fail(cx, code, message, span, l, NO_TEXTS, help, NO_LABELS, true)
+}
+
+/// Stops silently: the reason was reported elsewhere.
+pub fn abort(cx: &mut Cx) Value {
+    cx.ev.flow = FLOW_ABORT
+    Value.Void
+}
+
+pub fn safety(cx: &mut Cx, message: Text, span: ?Span, label: []u8, help: ?Text) Abort!Value {
+    fail1(cx, "C009", message, span, label, help)
+}
+
+/// "cannot be evaluated" C008 with a fixed message.
+pub fn not_evaluable(cx: &mut Cx, message: []u8, span: ?Span, label: []u8) Abort!Value {
+    let m = cx.ds.text(message)?
+    let h = cx.ds.text(
+        "compile-time code can only use constant data; move this to run time or make its inputs `const`",
+    )?
+    fail1(cx, "C008", m, span, label, Some(h))
+}
+
+/// I002 for an HIR kind a later slice evaluates (`qualname` the charmi0
+/// method), then a silent abort.
+pub fn later(cx: &mut Cx, qualname: []u8) Abort!Value {
+    driver.not_ported(cx.ds, qualname)?
+    Ok(abort(cx))
+}
+
+// ---------------------------------------------------------------------------
+// Quota and memory (decisions D-141)
+
+/// One backward branch or call; false after C002.
+pub fn tick(cx: &mut Cx, span: ?Span) Abort!bool {
+    cx.ev.branches +%= 1
+    if cx.ev.branches <= cx.ev.quota { return Ok(true) }
+    over_quota(cx, span)
+}
+
+/// C002 for the quota (always false).
+pub fn over_quota(cx: &mut Cx, span: ?Span) Abort!bool {
+    let q = cx.ev.quota
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time evaluation exceeded its quota of ")?
+    push_i64(cx, q)?
+    cx.ds.push(" backward branches and calls")?
+    let message = cx.ds.since(m)
+    let h = cx.ds.mark()
+    cx.ds.push("raise it with `@set_eval_quota(n)` in the evaluation (the current quota is ")?
+    push_i64(cx, q)?
+    cx.ds.push(
+        "); every back edge of a `while`, `loop` or `for`, every `continue` and every call counts 1, and so does copying or creating ",
+    )?
+    push_i64(cx, WORK_CELLS)?
+    cx.ds.push(" scalar values or one aggregate value (decisions D-141, D-144)")?
+    let help = cx.ds.since(h)
+    _ = fail1(cx, "C002", message, span, "the quota ran out here", Some(help))?
+    Ok(false)
+}
+
+fn sat_add(a: i64, b: i64) i64 { a.saturating_add(b) }
+
+pub fn sat_mul(a: i64, b: i64) i64 { a.saturating_mul(b) }
+
+/// The work of copying or creating a value of `ty`, in cells.
+// TEMP(8p): no memo (charmi0's `work_memo`); a recursive type (T019) stops
+// at depth 64 with WORK_CELLS.
+pub fn work_of(cx: &mut Cx, ty: TypeId) Abort!i64 { work_in(cx.ts, ty, 0) }
+
+@recursive(max_depth = 100)
+fn work_in(ts: &Types, ty: TypeId, d: u32) Abort!i64 {
+    if d > 64 { return Ok(WORK_CELLS) }
+    let d1 = d +% 1
+    match ts.kind(ty) {
+        Ty.Array(a) => {
+            let len = i64.try_from(a.length) ?? i64.MAX
+            if is_aggregate(ts, a.elem) {
+                Ok(sat_add(WORK_CELLS, sat_mul(len, work_in(ts, a.elem, d1)?)))
+            } else {
+                Ok(sat_add(WORK_CELLS, len))
+            }
+        },
+        Ty.Struct(_) => {
+            var w = WORK_CELLS
+            let n = ts.field_count(ty)
+            for i in 0..n {
+                w = sat_add(w, work_in(ts, ts.field_ty(ty, i), d1)?)
+            }
+            Ok(w)
+        },
+        Ty.Tuple(el) => {
+            var w = WORK_CELLS
+            var i: u32 = 0
+            while i < el.len {
+                w = sat_add(w, work_in(ts, ts.elem(el, i), d1)?)
+                i +%= 1
+            }
+            Ok(w)
+        },
+        Ty.Enum(_) => {
+            var best: i64 = 0
+            let n = ts.enum_variant_count(ty)
+            for i in 0..n {
+                if ts.enum_payload(ty, i) is Some(p) {
+                    let pw = work_in(ts, p, d1)?
+                    if pw > best { best = pw }
+                }
+            }
+            Ok(sat_add(WORK_CELLS, best))
+        },
+        _ => Ok(1),
+    }
+}
+
+fn is_aggregate(ts: &Types, t: TypeId) bool { memory.is_aggregate(ts, t) }
+
+/// Bulk work: `cells` of work costs one quota unit per WORK_CELLS; false
+/// after C002.
+pub fn charge(cx: &mut Cx, cells: i64, span: ?Span) Abort!bool {
+    cx.ev.work = sat_add(cx.ev.work, cells)
+    if cx.ev.work < WORK_CELLS { return Ok(true) }
+    let units = cx.ev.work / WORK_CELLS
+    cx.ev.work = cx.ev.work % WORK_CELLS
+    cx.ev.branches = sat_add(cx.ev.branches, units)
+    if cx.ev.branches <= cx.ev.quota { return Ok(true) }
+    over_quota(cx, span)
+}
+
+/// `v` as a value its reader holds: charmi0's `copy_value(v)`, charged as
+/// that copy's bulk work, but shared copy on write (`Values.share`, D-2980):
+/// the first write through either holder copies what it writes.
+pub fn read_shared(cx: &mut Cx, v: Value, span: ?Span) Abort!Value {
+    let ty = match v {
+        Value.Agg(a) => cx.ev.vals.agg_of(a).ty,
+        Value.Enum(e) => cx.ev.vals.enum_of(e).ty,
+        _ => return Ok(v),
+    }
+    let w = work_of(cx, ty)?
+    _ = charge(cx, w, span)?
+    cx.ev.vals.share(v)?
+    Ok(v)
+}
+
+/// Counts a copy-on-write un-share (`CT_COPIES`).
+fn count_copy(cx: &mut Cx, copied: bool) void {
+    if copied { cx.ds.count(CT_COPIES) }
+}
+
+/// Counts a temporary value of `ty` toward the memory bound: the cells
+/// added, or -1 after C002.
+pub fn hold(cx: &mut Cx, ty: TypeId, span: ?Span) Abort!i64 {
+    match cx.ts.kind(ty) {
+        Ty.Int(_) => return Ok(0),
+        Ty.Bool => return Ok(0),
+        Ty.Range(_) => return Ok(0),
+        _ => {},
+    }
+    let n = cells_of(cx, ty)?
+    if n <= 1 { return Ok(0) }
+    if not reserve(cx, n, span)? { return Ok(-1) }
+    cx.ev.memory.cells +%= n
+    Ok(n)
+}
+
+pub fn unhold(cx: &mut Cx, n: i64) void { cx.ev.memory.cells -%= n }
+
+// TEMP(8p): no memo (charmi0's `cells_memo`); depth-capped as `work_of`.
+pub fn cells_of(cx: &mut Cx, ty: TypeId) Abort!i64 { cells_in(cx.ts, ty, 0) }
+
+@recursive(max_depth = 100)
+fn cells_in(ts: &Types, ty: TypeId, d: u32) Abort!i64 {
+    if d > 64 { return Ok(1) }
+    let d1 = d +% 1
+    match ts.kind(ty) {
+        Ty.Array(a) => {
+            let len = i64.try_from(a.length) ?? i64.MAX
+            let c = cells_in(ts, a.elem, d1)?
+            Ok(sat_mul(len, if c < 1 { 1 } else { c }))
+        },
+        Ty.Struct(_) => {
+            var n: i64 = 0
+            let k = ts.field_count(ty)
+            for i in 0..k {
+                n = sat_add(n, cells_in(ts, ts.field_ty(ty, i), d1)?)
+            }
+            Ok(n)
+        },
+        Ty.Tuple(el) => {
+            var n: i64 = 0
+            var i: u32 = 0
+            while i < el.len {
+                n = sat_add(n, cells_in(ts, ts.elem(el, i), d1)?)
+                i +%= 1
+            }
+            Ok(n)
+        },
+        Ty.Vector(v) => Ok(v.lanes as i64),
+        Ty.Enum(_) => {
+            var best: i64 = 0
+            let n = ts.enum_variant_count(ty)
+            for i in 0..n {
+                if ts.enum_payload(ty, i) is Some(p) {
+                    let pc = cells_in(ts, p, d1)?
+                    if pc > best { best = pc }
+                }
+            }
+            Ok(sat_add(1, best))
+        },
+        Ty.Void => Ok(0),
+        _ => Ok(1),
+    }
+}
+
+/// Room for `n` more cells; false after C002.
+pub fn reserve(cx: &mut Cx, n: i64, span: ?Span) Abort!bool {
+    if cx.ev.memory.fits(n) { return Ok(true) }
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time evaluation exceeds the memory bound of ")?
+    push_i64(cx, MAX_CELLS)?
+    cx.ds.push(" value cells")?
+    let message = cx.ds.since(m)
+    let l = cx.ds.mark()
+    cx.ds.push("needs ")?
+    push_i64(cx, n)?
+    cx.ds.push(" more cells here")?
+    let label = cx.ds.since(l)
+    let h = cx.ds.mark()
+    cx.ds.push(
+        "frames, temporaries and the comptime heap of one top-level evaluation hold at most ",
+    )?
+    push_i64(cx, MAX_CELLS)?
+    cx.ds.push(" scalar values (decisions D-141)")?
+    let help = cx.ds.since(h)
+    _ = fail(cx, "C002", message, span, label, NO_TEXTS, Some(help), NO_LABELS, true)?
+    Ok(false)
+}
+
+pub fn big_int(cx: &mut Cx, v: Int, span: ?Span) Abort!bool {
+    if cx.ev.vals.ints.bit_length(v) <= MAX_INT_BITS { return Ok(true) }
+    let m = cx.ds.mark()
+    cx.ds.push("a `comptime_int` value exceeds the compiler's limit of ")?
+    push_i64(cx, 65536)?
+    cx.ds.push(" bits")?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text("comptime integers are exact but bounded (decisions D-141)")?
+    _ = fail1(cx, "C002", message, span, "this value is too large", Some(help))?
+    Ok(false)
+}
+
+pub fn is_linear(cx: &mut Cx, ty: TypeId) Abort!bool { types.is_linear(cx.ts, ty) }
+
+/// C001 when `ty` is linear; true after reporting.
+pub fn linear_value(cx: &mut Cx, ty: TypeId, span: ?Span, what: Text) Abort!bool {
+    if not is_linear(cx, ty)? { return Ok(false) }
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time code cannot create a value of the linear type `")?
+    push_type(cx, ty)?
+    cx.ds.push("`")?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text(
+        "a linear value must be consumed exactly once at run time; comptime code may not create one (spec 6.1, decisions D-136)",
+    )?
+    _ = fail(cx, "C001", message, span, what, NO_TEXTS, Some(help), NO_LABELS, true)?
+    Ok(true)
+}
+
+fn linear_value_s(cx: &mut Cx, ty: TypeId, span: ?Span, what: []u8) Abort!bool {
+    let w = cx.ds.text(what)?
+    linear_value(cx, ty, span, w)
+}
+
+// ---------------------------------------------------------------------------
+// Objects
+
+/// A frame object in the innermost block, or None after C002.
+pub fn new_object(cx: &mut Cx, ty: TypeId, v: Value, name: Text, span: ?Span) Abort!?ObjId {
+    let n = cells_of(cx, ty)?
+    if not reserve(cx, n, span)? { return Ok(None) }
+    // Memory.frame_object
+    let o = cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_FRAME,
+        ty: ty,
+        value: v,
+        has_data: false,
+        data_start: 0,
+        data_len: 0,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: n,
+    })?
+    cx.ev.memory.cells +%= n
+    cx.ev.objs.push(o)?
+    Ok(Some(o))
+}
+
+pub fn release(cx: &mut Cx, o: ObjId) void { memory.release(&mut cx.ev.memory, &mut cx.ev.vals, o) }
+
+/// Kills the objects of the stack from `base` on and drops them.
+pub fn kill_objects(cx: &mut Cx, base: u32) void {
+    var i = cx.ev.objs.len()
+    while i > base as usize {
+        i -%= 1
+        let o = *(cx.ev.objs.get(i) ?? break)
+        release(cx, o)
+    }
+    cx.ev.objs.truncate(base as usize)
+}
+
+fn local(cx: &Cx, l: LocalId) Abort!hir.HLocal {
+    match cx.h.locals.get(l) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+fn quoted_name(cx: &mut Cx, name: Text) Abort!Text {
+    let m = cx.ds.mark()
+    cx.ds.push("`")?
+    cx.ds.push_text(name)?
+    cx.ds.push("`")?
+    Ok(cx.ds.since(m))
+}
+
+pub fn bind(cx: &mut Cx, l: LocalId, v: Value, span: ?Span) Abort!bool {
+    let loc = local(cx, l)?
+    let name = quoted_name(cx, loc.name)?
+    let o = new_object(cx, loc.ty, v, name, span)? ?? return Ok(false)
+    cx.ev.vals.own(o, v)
+    set_local(cx, l, o)?
+    Ok(true)
+}
+
+fn set_local(cx: &mut Cx, l: LocalId, o: ObjId) Abort!void {
+    let base = top_frame(cx).bind_base as usize
+    var i = cx.ev.binds.len()
+    while i > base {
+        i -%= 1
+        if cx.ev.binds.get_mut(i) is Some(b) and b.local == l {
+            b.obj = o
+            return Ok()
+        }
+    }
+    cx.ev.binds.push(Binding { local: l, obj: o })
+}
+
+pub fn get_local(cx: &Cx, l: LocalId) ?ObjId {
+    let base = top_frame(cx).bind_base as usize
+    var i = cx.ev.binds.len()
+    while i > base {
+        i -%= 1
+        let b = *(cx.ev.binds.get(i) ?? return None)
+        if b.local == l { return Some(b.obj) }
+    }
+    None
+}
+
+pub fn string_obj(cx: &mut Cx, data: Text) Abort!ObjId {
+    let start = u32.try_from(cx.ev.vals.bytes.len())?
+    var k: u32 = 0
+    while k < data.len {
+        let b = *(cx.ds.get_text(data).get(k as usize) ?? break)
+        cx.ev.vals.push_byte(b)?
+        k +%= 1
+    }
+    let ty = cx.ts.array(types.U8, data.len as u64)?
+    let name = cx.ds.text("a string literal")?
+    cx.ev.vals.add_object(MemObject {
+        kind: value.KIND_STATIC,
+        ty: ty,
+        value: Value.Uninit,
+        has_data: true,
+        data_start: start,
+        data_len: data.len,
+        alive: true,
+        freed: false,
+        name: name,
+        cells: 0,
+    })
+}
+
+pub fn lookup_local(cx: &mut Cx, l: LocalId, span: Span) Abort!?ObjId {
+    if get_local(cx, l) is Some(o) {
+        return Ok(Some(o))
+    }
+    let loc = local(cx, l)?
+    let lm = cx.ds.mark()
+    cx.ds.push("`")?
+    cx.ds.push_text(loc.name)?
+    cx.ds.push("` declared here")?
+    let lab = cx.ds.since(lm)
+    let sec = [Label { span: loc.span, message: lab }]
+    let m = cx.ds.mark()
+    cx.ds.push("`")?
+    cx.ds.push_text(loc.name)?
+    cx.ds.push("` is a run-time value; it is not known at compile time")?
+    let message = cx.ds.since(m)
+    let label = cx.ds.text("not known at compile time")?
+    let help = cx.ds.text(
+        "compile-time code can use constants, comptime parameters and its own locals (decisions D-139)",
+    )?
+    _ = fail(cx, "C008", message, Some(span), label, NO_TEXTS, Some(help), &sec, true)?
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Reading and writing places
+
+pub fn dead_message(cx: &mut Cx, o: ObjId) Abort!Text {
+    let r = cx.ev.vals.obj(o)
+    let m = cx.ds.mark()
+    cx.ds.push("this uses ")?
+    cx.ds.push_text(r.name)?
+    if r.freed {
+        cx.ds.push(" after `@comptime_free`")?
+    } else {
+        cx.ds.push(", which no longer exists (its block or call ended)")?
+    }
+    Ok(cx.ds.since(m))
+}
+
+pub fn check_alive(cx: &mut Cx, o: ObjId, span: ?Span) Abort!bool {
+    if cx.ev.vals.obj(o).alive { return Ok(true) }
+    let m = dead_message(cx, o)?
+    _ = safety(cx, m, span, "dangling reference", None)?
+    Ok(false)
+}
+
+/// The stored value at `path` (not copied; `Uninit` after C009).
+pub fn peek(cx: &mut Cx, o: ObjId, path: Path, span: ?Span) Abort!Value {
+    let r = cx.ev.vals.obj(o)
+    if r.has_data {
+        if path.len == 0 {
+            let out = cx.ev.vals.agg_fill(r.ty, r.data_len, Value.Uninit)?
+            let Value.Agg(a) = out else { return Err(Abort.Internal) }
+            var i: u32 = 0
+            while i < r.data_len {
+                let b = cx.ev.vals.data_byte(&r, i as i64) ?? 0
+                cx.ev.vals.set_elem(a, i as i64, Value.Int(Int.of(b as i64)))
+                i +%= 1
+            }
+            return Ok(out)
+        }
+        let k = cx.ev.vals.step(path, 0)
+        return Ok(
+            match cx.ev.vals.data_byte(&r, k) {
+                Some(b) => Value.Int(Int.of(b as i64)),
+                None => Value.Uninit,
+            },
+        )
+    }
+    var v = r.value
+    var i: u32 = 0
+    while i < path.len {
+        let s = cx.ev.vals.step(path, i)
+        match v {
+            Value.Uninit => break,
+            Value.Agg(a) => { v = cx.ev.vals.elem(a, s) },
+            Value.Enum(e) => { v = cx.ev.vals.enum_of(e).payload },
+            Value.Slice(sl) => {
+                if s == 0 {
+                    v = Value.Ptr(VPtr {
+                        obj: sl.obj,
+                        path: sl.path,
+                        index: sl.start,
+                        single: false
+                    })
+                } else {
+                    v = Value.Int(Int.of(sl.length))
+                }
+            },
+            _ => {},
+        }
+        i +%= 1
+    }
+    match v {
+        Value.Uninit => {
+            let m = cx.ds.mark()
+            cx.ds.push("this reads an uninitialized cell of ")?
+            cx.ds.push_text(r.name)?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text(
+                "write every cell of a `@comptime_alloc` block before reading it (decisions D-138)",
+            )?
+            _ = safety(cx, message, span, "uninitialized", Some(help))?
+            Ok(Value.Uninit)
+        },
+        _ => Ok(v),
+    }
+}
+
+pub fn read(cx: &mut Cx, o: ObjId, path: Path, span: ?Span) Abort!Value {
+    let v = peek(cx, o, path, span)?
+    read_shared(cx, v, span)
+}
+
+pub fn write(cx: &mut Cx, o: ObjId, path: Path, v: Value, span: ?Span) Abort!void {
+    let r = cx.ev.vals.obj(o)
+    if r.kind == value.KIND_STATIC {
+        let m = cx.ds.text("this writes to read-only static data")?
+        _ = safety(cx, m, span, "read-only memory", None)?
+        return Ok()
+    }
+    if path.len == 0 {
+        if cx.ev.vals.obj_mut(o) is Some(x) {
+            x.value = v
+        }
+        return Ok()
+    }
+    // Copy on write: each shared value on the path is copied (one level)
+    // before it is written or walked through.
+    let root = cx.ev.vals.unshare_root(o)?
+    count_copy(cx, root.copied)
+    var parent = root.value
+    var i: u32 = 0
+    while i +% 1 < path.len {
+        let s = cx.ev.vals.step(path, i)
+        if parent is Value.Uninit { break }
+        let next = cx.ev.vals.unshare_step(parent, s)?
+        count_copy(cx, next.copied)
+        parent = next.value
+        i +%= 1
+    }
+    let last = cx.ev.vals.step(path, path.len -% 1)
+    match parent {
+        Value.Agg(a) => {
+            cx.ev.vals.set_elem(a, last, v)
+            Ok()
+        },
+        Value.Enum(e) => {
+            cx.ev.vals.set_payload(e, v)
+            Ok()
+        },
+        Value.Uninit => {
+            let m = cx.ds.mark()
+            cx.ds.push("this writes part of an uninitialized cell of ")?
+            cx.ds.push_text(r.name)?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text("write the whole cell first (decisions D-138)")?
+            _ = safety(cx, message, span, "uninitialized", Some(help))?
+            Ok()
+        },
+        _ => {
+            _ = not_evaluable(
+                cx,
+                "this place cannot be written at compile time",
+                span,
+                "not writable here",
+            )?
+            Ok()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integer helpers (8q's fold helpers; TEMP(8p) local copies over bigint)
+
+fn zi(r: mem.AllocError!Int) Abort!Int { Ok(r?) }
+
+fn zo(r: mem.AllocError!?Int) Abort!?Int {
+    match r {
+        Ok(v) => Ok(v),
+        Err(_) => Err(Abort.Internal),
+    }
+}
+
+pub fn icmp(cx: &mut Cx, a: Int, b: Int) i32 { cx.ev.vals.ints.cmp(a, b) }
+
+/// `ty.min` / `ty.max` of an integer type (or a Range's base) as `Int`s.
+pub fn int_limits(cx: &mut Cx, ty: TypeId) Abort!(Int, Int) {
+    let bl = types.int_min(cx.ts, ty)
+    let bh = types.int_max(cx.ts, ty)
+    let lo = bound_int(cx, bl)?
+    let hi = bound_int(cx, bh)?
+    Ok((lo, hi))
+}
+
+pub fn int_contains(cx: &mut Cx, ty: TypeId, v: Int) Abort!bool {
+    let (lo, hi) = int_limits(cx, ty)?
+    Ok(icmp(cx, v, lo) >= 0 and icmp(cx, v, hi) <= 0)
+}
+
+/// `fold.wrap_int` for integer type `ty` (unchanged when not an integer).
+pub fn wrap_int(cx: &mut Cx, v: Int, ty: TypeId) Abort!Int {
+    let (bits, signed) = types.int_info(cx.ts, ty) ?? return Ok(v)
+    fold.wrap_int(&mut cx.ev.vals.ints, v, bits, signed)
+}
+
+/// The integer type of `ty` (a Range's base).
+pub fn int_base_of(cx: &Cx, ty: TypeId) TypeId { types.int_base(cx.ts, ty) ?? ty }
+
+// ---------------------------------------------------------------------------
+// Evaluation
+
+/// The value of `e`; charmi0's order: an unevaluable kind is C008 before
+/// the MAX_EVAL_DEPTH C002.
+@recursive(max_depth = MAX_EVAL_DEPTH)
+pub fn eval(cx: &mut Cx, e: ExprId) Abort!Value {
+    let x = expr(cx, e)?
+    if not evaluable(&x.kind) {
+        let m = cx.ds.mark()
+        cx.ds.push("`")?
+        push_source(cx, x.span, "this expression")?
+        cx.ds.push("` cannot be evaluated at compile time")?
+        let message = cx.ds.since(m)
+        return fail1(cx, "C008", message, Some(x.span), "not evaluable at compile time", None)
+    }
+    if cx.ev.depth >= MAX_EVAL_DEPTH {
+        let m = cx.ds.mark()
+        cx.ds.push("compile-time evaluation nests deeper than ")?
+        push_i64(cx, MAX_EVAL_DEPTH as i64)?
+        cx.ds.push(" levels")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "the expressions open in all comptime calls together are bounded; recurse less deeply or loop instead (decisions D-141)",
+        )?
+        return fail1(cx, "C002", message, Some(x.span), "too deeply nested", Some(help))
+    }
+    cx.ev.depth +%= 1
+    let v = dispatch(cx, e, &x)
+    cx.ev.depth -%= 1
+    v
+}
+
+/// The kinds `EXPR_TABLE` has (every one: `HNullLit` .. `HVectorOp`).
+fn evaluable(k: &HExprKind) bool { true }
+
+// EXPR_TABLE
+fn dispatch(cx: &mut Cx, e: ExprId, x: &HExpr) Abort!Value {
+    let sp = x.span
+    match x.kind {
+        HExprKind.IntLit(n) => match cx.h.big_lit(e) {
+            Some(d) => ev_big_lit(cx, d),
+            None => ev_int_lit(cx, n.value),
+        },
+        HExprKind.FloatLit(f) => Ok(Value.Float(f.value)),
+        HExprKind.BoolLit(b) => Ok(Value.Bool(b.value)),
+        HExprKind.NullLit => Ok(value.NULL_PTR),
+        HExprKind.StrLit(s) => {
+            let o = string_obj(cx, s.value)?
+            Ok(Value.Ref(VRef { obj: o, path: ROOT, mut_: false }))
+        },
+        HExprKind.VoidLit => Ok(Value.Void),
+        HExprKind.LocalRef(l) => ev_local_ref(cx, l.local, sp),
+        HExprKind.FnRef(f) => Ok(Value.Fn(f.func)),
+        HExprKind.ExternRef(f) => Ok(Value.Extern(f.ext)),
+        HExprKind.Field(f) => ev_field(cx, e, x, f),
+        HExprKind.Index(i) => ev_index(cx, e, x, i),
+        HExprKind.Deref(_) => ev_deref(cx, e, sp),
+        HExprKind.AddrOf(a) => {
+            let (o, p) = place(cx, a.place)? ?? return Ok(Value.Void)
+            Ok(Value.Ref(VRef { obj: o, path: p, mut_: a.mut_ }))
+        },
+        HExprKind.RawAddr(a) => {
+            let (o, p) = place(cx, a.place)? ?? return Ok(Value.Void)
+            Ok(Value.Ptr(VPtr { obj: o, path: p, index: 0, single: false }))
+        },
+        HExprKind.MakeSlice(m) => ev_make_slice(cx, m),
+        HExprKind.Subslice(s) => ev_subslice(cx, x, s),
+        HExprKind.TupleLit(t) => ev_lit_agg(cx, x, t.elems, "a linear tuple is created here"),
+        HExprKind.ArrayLit(t) => ev_lit_agg(cx, x, t.elems, "a linear array is created here"),
+        HExprKind.ArrayRepeat(r) => ev_array_repeat(cx, x, r),
+        HExprKind.BitCast(bc) => ev_bit_cast(cx, x, bc),
+        HExprKind.MakeEnum(m) => ev_make_enum(cx, x, m),
+        HExprKind.ErrWiden(w) => ev_err_widen(cx, x, w),
+        HExprKind.ErrorName(n) => ev_error_name(cx, x, n),
+        HExprKind.Match(m) => ev_match(cx, x, m),
+        HExprKind.IndexGet(g) => ev_index_get(cx, x, g),
+        HExprKind.SliceGet(g) => ev_slice_get(cx, x, g),
+        HExprKind.IntConvert(c) => ev_int_convert(cx, x, c),
+        HExprKind.NumConvert(c) => ev_num_convert(cx, x, c),
+        HExprKind.CheckedArith(c) => ev_checked_arith(cx, x, c),
+        HExprKind.IntOp(o) => ev_int_op(cx, x, o),
+        HExprKind.Call(c) => ev_call(cx, x, c),
+        HExprKind.CallIndirect(c) => ev_call_indirect(cx, x, c),
+        HExprKind.Binary(b) => ev_binary(cx, x, b),
+        HExprKind.Unary(u) => ev_unary(cx, x, u),
+        HExprKind.Cast(c) => ev_cast(cx, x, c),
+        HExprKind.Coerce(c) => ev_coerce(cx, x, c),
+        HExprKind.StructLit(s) => ev_struct_lit(cx, x, s),
+        HExprKind.Block(b) => block_value(cx, b, true),
+        HExprKind.If(i) => ev_if(cx, i),
+        HExprKind.Loop(l) => ev_loop(cx, e, l),
+        HExprKind.While(w) => ev_while(cx, e, w),
+        HExprKind.For(f) => ev_for(cx, e, f),
+        HExprKind.Break(b) => {
+            var v = Value.Void
+            if b.value is Some(bv) {
+                v = eval(cx, bv)?
+                if flowing(cx) { return Ok(Value.Void) }
+            }
+            cx.ev.flow = FLOW_BREAK
+            cx.ev.flow_target = Some(b.target)
+            cx.ev.flow_value = v
+            Ok(Value.Void)
+        },
+        HExprKind.Continue(c) => {
+            cx.ev.flow = FLOW_CONTINUE
+            cx.ev.flow_target = Some(c.target)
+            Ok(Value.Void)
+        },
+        HExprKind.Return(r) => {
+            var v = Value.Void
+            if r.value is Some(rv) {
+                v = eval(cx, rv)?
+                if flowing(cx) { return Ok(Value.Void) }
+            }
+            cx.ev.flow = FLOW_RETURN
+            cx.ev.flow_value = v
+            cx.ev.flow_error = r.error_exit
+            Ok(Value.Void)
+        },
+        HExprKind.Static(st) => ev_static(cx, x, st),
+        HExprKind.ComptimeBuiltin(b) => ev_builtin(cx, x, b),
+        HExprKind.TypeValue(t) => Ok(Value.Type(t.value)),
+        HExprKind.TypeExpr(t) => ev_type_expr(cx, e, t),
+        HExprKind.TypeOp(t) => ev_type_op(cx, x, t),
+        HExprKind.DynCall(d) => ev_dyn_call(cx, x, d),
+        HExprKind.Opaque(_) => not_evaluable(
+            cx,
+            "a value of an opaque type parameter cannot be evaluated at compile time",
+            Some(sp),
+            "not known in the generic pre-check",
+        ),
+        HExprKind.MakeView(_) => ev_view(cx, sp),
+        HExprKind.CallView(_) => ev_view(cx, sp),
+        HExprKind.ViewConst(_) => ev_view(cx, sp),
+        HExprKind.Upcast(_) => ev_view(cx, sp),
+        HExprKind.Reflect(r) => ev_reflect(cx, x, r),
+        HExprKind.Unrolled(u) => ev_unrolled(cx, e, u),
+        HExprKind.Quote(q) => ev_quote(cx, x, q),
+        HExprKind.Meta(m) => ev_meta(cx, x, m),
+        HExprKind.MetaValue(m) => Ok(ev_meta_value(m)),
+        HExprKind.IntrinsicCall(c) => ev_intrinsic_call(cx, x, c),
+        HExprKind.VectorOp(o) => ev_vector_op(cx, x, o),
+    }
+}
+
+/// An integer literal of more than 128 bits (`Hir.big_lits`; D-601).
+fn ev_big_lit(cx: &mut Cx, d: Text) Abort!Value {
+    var b = List(u8).init(cx.ds.alloc())
+    let r = oom(b.extend_from_slice(cx.ds.get_text(d)))
+    var v: ?Int = None
+    if r.is_ok() {
+        v = match cx.ev.vals.ints.parse_literal(&b) {
+            Ok(x) => x,
+            Err(_) => None,
+        }
+    }
+    b.deinit()
+    r?
+    Ok(Value.Int(v?))
+}
+
+fn ev_int_lit(cx: &mut Cx, v: hir.IntVal) Abort!Value {
+    // TEMP(8g): the HIR's IntVal becomes 8c's Int.
+    let m = cx.ev.vals.ints.from_u128(v.mag)?
+    if not v.neg { return Ok(Value.Int(m)) }
+    Ok(Value.Int(cx.ev.vals.ints.neg(m)?))
+}
+
+/// A type expression naming a comptime local, built now (decisions D-153):
+/// `[n]t`, `[]t`, `?t`, `E!t`, `*mut t`, `fn(A) R`; no bigger than
+/// `types.MAX_TYPE_PARTS`.
+fn ev_type_op(cx: &mut Cx, x: &HExpr, o: hir.HTypeOp) Abort!Value {
+    var parts = List(TypeId).init(cx.ds.alloc())
+    let r = type_op_parts(cx, x, o, &mut parts)
+    parts.deinit()
+    r
+}
+
+/// `HTypeOp.op` as a number: array 0, slice 1, ptr 2, fn 3, option 4,
+/// result 5 (else 6).
+fn type_op_kind(op: []u8) u8 {
+    match op {
+        "array" => return 0,
+        "slice" => return 1,
+        "ptr" => return 2,
+        "fn" => return 3,
+        "option" => return 4,
+        "result" => return 5,
+        _ => {},
+    }
+    6
+}
+
+fn type_op_parts(cx: &mut Cx, x: &HExpr, o: hir.HTypeOp, parts: &mut List(TypeId)) Abort!Value {
+    for k in 0..o.operands.len {
+        let oe = run_expr(cx, o.operands, k)?
+        let v = eval(cx, oe)?
+        if flowing(cx) { return Ok(Value.Void) }
+        match v {
+            Value.Type(t) => parts.push(t)?,
+            _ => return Err(Abort.Internal),
+        }
+    }
+    let ps = parts.as_slice()
+    let first = *ps.get(0)?
+    let opk = type_op_kind(cx.ds.get_text(o.op))
+    var t: ?TypeId = None
+    if opk == 0 {
+        let le = o.length?
+        let n = eval(cx, le)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let len = match n {
+            Value.Int(i) => u64.try_from(i.to_i64()?) ?? return Err(Abort.Internal),
+            _ => return Err(Abort.Internal),
+        }
+        t = Some(cx.ts.array(first, len)?)
+    } else if opk == 1 {
+        t = Some(cx.ts.slice(first, false)?)
+    } else if opk == 2 {
+        t = Some(cx.ts.raw_ptr(first, o.mut_, false)?)
+    } else if opk == 3 {
+        let np = ps.len -% 1
+        let params = ps.slice(0, np)?
+        let ret = *ps.get(np)?
+        t = Some(cx.ts.fn_type(params, ret, false, false)?)
+    } else if opk == 4 or opk == 5 {
+        for p in ps {
+            if p == types.NEVER {
+                let m = cx.ds.mark()
+                cx.ds.push(
+                    if opk == 4 {
+                        "cannot make `?never`"
+                    } else {
+                        "cannot make `an error union of never`"
+                    },
+                )?
+                let message = cx.ds.since(m)
+                let help = cx.ds.text("use a type that has values, such as `?u32`")?
+                return fail1(
+                    cx,
+                    "C009",
+                    message,
+                    Some(x.span),
+                    "no value of type `never` exists",
+                    Some(help),
+                )
+            }
+        }
+        if opk == 4 {
+            t = Some(
+                cx.host.option_of(
+                    &mut Lent {
+                        h: &mut *cx.h,
+                        ts: &mut *cx.ts,
+                        ds: &mut *cx.ds,
+                        code: &mut *cx.code,
+                        tk: &mut *cx.tk,
+                        ar: &mut *cx.ar,
+                        vals: &mut cx.ev.vals
+                    },
+                    first,
+                )?,
+            )
+        } else {
+            let second = *ps.get(1)?
+            t = Some(
+                cx.host.result_of(
+                    &mut Lent {
+                        h: &mut *cx.h,
+                        ts: &mut *cx.ts,
+                        ds: &mut *cx.ds,
+                        code: &mut *cx.code,
+                        tk: &mut *cx.tk,
+                        ar: &mut *cx.ar,
+                        vals: &mut cx.ev.vals
+                    },
+                    first,
+                    second,
+                )?,
+            )
+        }
+    }
+    let t = t?
+    if types.type_parts(cx.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
+        cx.ev.scratch.clear()
+        types.write_type(cx.ts, t, &mut cx.ev.scratch)?
+        var clipped = List(u8).init(cx.ds.alloc())
+        let cr = keys.clip_text(&mut clipped, &cx.ev.scratch, keys.MAX_ARG_TEXT)
+        let m = cx.ds.mark()
+        let pr = cx.ds.push("the type `")
+        let pr2 = cx.ds.push(&clipped)
+        clipped.deinit()
+        if cr is Err(_) {
+            return Err(Abort.Internal)
+        }
+        pr?
+        pr2?
+        cx.ds.push("` has more than ")?
+        cx.ds.push_u64(types.MAX_TYPE_PARTS as u64)?
+        cx.ds.push(" parts")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "a type may have at most that many parts counted as a tree, so that compile time stays bounded (decisions D-153)",
+        )?
+        return fail1(cx, "C002", message, Some(x.span), "too large a type", Some(help))
+    }
+    Ok(Value.Type(t))
+}
+
+/// A type constructor called with comptime arguments this code computed
+/// (decisions D-153): the host makes (or finds) the instance for their
+/// values, then it is called like any memoized call.
+fn ev_dyn_call(cx: &mut Cx, x: &HExpr, d: hir.HDynCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, d.args, &mut args)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    // The run-time arguments (decision comptime-lazy-instances) are evaluated before the instance is made.
+    defer var runtime = List(Value).init(cx.ds.alloc())
+    if not eval_list(cx, d.runtime, &mut runtime)? {
+        return Ok(Value.Void)
+    }
+    let r = cx.host.dyn_instance(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        d.template,
+        args.as_slice(),
+        d.param_types,
+        x.span,
+    )
+    args.deinit()
+    let f = r? ?? return Ok(abort(cx))  // None: reported
+    call_function(cx, f, &runtime, x.span)
+}
+
+/// A reflection member of a type this code computed (phase 4c, decisions
+/// D-154): sema answers it (`Checker.reflect_dynamic`).
+fn ev_reflect(cx: &mut Cx, x: &HExpr, r: hir.HReflect) Abort!Value {
+    let t = eval(cx, r.operand)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let Value.Type(ty) = t else { return Err(Abort.Internal) }
+    var arg: ?Value = None
+    if r.arg is Some(a) {
+        let v = eval(cx, a)?
+        if flowing(cx) { return Ok(Value.Void) }
+        arg = Some(v)
+    }
+    match cx.host.reflect_dynamic(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        r.member,
+        ty,
+        arg,
+        r.module,
+        x.span,
+    )? {
+        Some(v) => Ok(v),
+        None => Ok(abort(cx)),  // reported
+    }
+}
+
+/// A `struct` / `enum` expression (decisions D-145, D-146): each evaluation
+/// makes a new nominal type (sema's `make_nominal`), its body seeing the
+/// values the visible comptime locals have now; in a memoized call (a type
+/// constructor), named like the call.
+fn ev_type_expr(cx: &mut Cx, e: ExprId, t: hir.HTypeExpr) Abort!Value {
+    var binds = List(LocalValue).init(cx.ds.alloc())
+    let r = type_expr_binds(cx, e, t, &mut binds)
+    binds.deinit()
+    r
+}
+
+fn type_expr_binds(
+    cx: &mut Cx,
+    e: ExprId,
+    t: hir.HTypeExpr,
+    binds: &mut List(LocalValue),
+) Abort!Value {
+    var k: u32 = 0
+    while k < t.locals.len {
+        let l = run_local(cx, t.locals, k)?
+        k +%= 1
+        let o = get_local(cx, l) ?? continue
+        if not cx.ev.vals.obj(o).alive { continue }
+        let v = memory.peek_quiet(&mut cx.ev.vals, o, ROOT)?
+        if v is Value.Uninit {
+            continue
+        }
+        binds.push(LocalValue { local: l, value: v })?
+    }
+    let entry = top_frame(cx).memo
+    match cx.host.make_nominal(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        e,
+        binds.as_slice(),
+        entry,
+    )? {
+        Some(ty) => Ok(Value.Type(ty)),
+        None => Ok(abort(cx)),
+    }
+}
+
+/// A frozen constant: a slice over, or a reference to, its static object
+/// (`HStatic.obj` is the object's id).
+fn ev_static(cx: &mut Cx, x: &HExpr, st: hir.HStatic) Abort!Value {
+    let o = ObjId.try_from(st.obj.i)?
+    if is_slice_ty(cx, x.ty) {
+        let n: i64 = match cx.ts.kind(cx.ev.vals.obj(o).ty) {
+            Ty.Array(a) => i64.try_from(a.length) ?? 0,
+            _ => 0,
+        }
+        return Ok(Value.Slice(VSlice { obj: Some(o), path: ROOT, start: 0, length: n }))
+    }
+    Ok(Value.Ref(VRef { obj: o, path: ROOT, mut_: false }))
+}
+
+fn ev_view(cx: &mut Cx, sp: Span) Abort!Value {
+    not_evaluable(
+        cx,
+        "a `dyn` view cannot be made or used at compile time",
+        Some(sp),
+        "not evaluable at compile time",
+    )
+}
+
+fn ev_local_ref(cx: &mut Cx, l: LocalId, sp: Span) Abort!Value {
+    let o = lookup_local(cx, l, sp)? ?? return Ok(Value.Void)
+    let v = cx.ev.vals.obj(o).value
+    read_shared(cx, v, Some(sp))
+}
+
+fn is_slice_ty(cx: &Cx, t: TypeId) bool {
+    cx.ts.kind(t) is Ty.Slice(_)
+}
+
+fn ev_field(cx: &mut Cx, e: ExprId, x: &HExpr, f: hir.HField) Abort!Value {
+    if hir.is_place(cx.h, cx.ts, e) {
+        let (o, p) = place(cx, e)? ?? return Ok(Value.Void)
+        return read(cx, o, p, Some(x.span))
+    }
+    let v = eval(cx, f.base)?
+    if flowing(cx) { return Ok(Value.Void) }
+    match v {
+        Value.Slice(s) => {
+            if f.index == 0 {
+                return Ok(Value.Ptr(VPtr {
+                    obj: s.obj,
+                    path: s.path,
+                    index: s.start,
+                    single: false
+                }))
+            }
+            Ok(Value.Int(Int.of(s.length)))
+        },
+        Value.Agg(a) => Ok(cx.ev.vals.elem(a, f.index)),
+        _ => not_evaluable(
+            cx,
+            "this field cannot be read at compile time",
+            Some(x.span),
+            "not evaluable",
+        ),
+    }
+}
+
+fn ev_index(cx: &mut Cx, e: ExprId, x: &HExpr, ix: hir.HIndex) Abort!Value {
+    if hir.is_place(cx.h, cx.ts, e) {
+        let (o, p) = place(cx, e)? ?? return Ok(Value.Void)
+        return read(cx, o, p, Some(x.span))
+    }
+    let v = eval(cx, ix.base)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let i = eval(cx, ix.index)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let Value.Agg(a) = v else { return Err(Abort.Internal) }
+    let n = cx.ev.vals.agg_of(a).len as i64
+    let bt = expr(cx, ix.base)?.ty
+    let isp = expr(cx, ix.index)?.span
+    let k = index_ok(cx, int_of(i), n, bt, Some(isp))? ?? return Ok(Value.Void)
+    Ok(cx.ev.vals.elem(a, k))
+}
+
+/// The index when `0 <= i < n`, else C009 and None.
+pub fn index_ok(cx: &mut Cx, i: Int, n: i64, ty: TypeId, span: ?Span) Abort!?i64 {
+    if i.to_i64() is Some(k) and k >= 0 and k < n { return Ok(Some(k)) }
+    let m = cx.ds.mark()
+    cx.ds.push("index ")?
+    push_int(cx, i)?
+    cx.ds.push(" is out of bounds for `")?
+    push_type(cx, ty)?
+    cx.ds.push("` (length ")?
+    push_i64(cx, n)?
+    cx.ds.push(")")?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text("test the index first (`if i < xs.len`), or use `xs.get(i)` (spec 5.3)")?
+    _ = safety(cx, message, span, "index out of bounds", Some(help))?
+    Ok(None)
+}
+
+fn ev_deref(cx: &mut Cx, e: ExprId, sp: Span) Abort!Value {
+    let (o, p) = place(cx, e)? ?? return Ok(Value.Void)
+    read(cx, o, p, Some(sp))
+}
+
+/// The location (object, path) of a place expression (a value is put in a
+/// temporary object); None after a failure.
+@recursive(max_depth = 4096)
+pub fn place(cx: &mut Cx, e: ExprId) Abort!?(ObjId, Path) {
+    let x = expr(cx, e)?
+    match x.kind {
+        HExprKind.LocalRef(l) => {
+            let o = lookup_local(cx, l.local, x.span)? ?? return Ok(None)
+            return Ok(Some((o, ROOT)))
+        },
+        HExprKind.Field(f) => {
+            if hir.is_place(cx.h, cx.ts, f.base) {
+                let (o, p) = place(cx, f.base)? ?? return Ok(None)
+                let p2 = cx.ev.vals.path_add(p, f.index)?
+                return Ok(Some((o, p2)))
+            }
+        },
+        HExprKind.Index(ix) => {
+            let base = expr(cx, ix.base)?
+            let isp = expr(cx, ix.index)?.span
+            if is_slice_ty(cx, base.ty) {
+                let s = eval(cx, ix.base)?
+                if flowing(cx) { return Ok(None) }
+                let i = eval(cx, ix.index)?
+                if flowing(cx) { return Ok(None) }
+                let Value.Slice(sl) = s else { return Err(Abort.Internal) }
+                let k = index_ok(cx, int_of(i), sl.length, base.ty, Some(isp))? ?? return Ok(None)
+                let o = sl.obj?
+                if not check_alive(cx, o, Some(x.span))? { return Ok(None) }
+                let p2 = cx.ev.vals.path_add(sl.path, sl.start +% k)?
+                return Ok(Some((o, p2)))
+            }
+            if hir.is_place(cx.h, cx.ts, ix.base) {
+                let (o, p) = place(cx, ix.base)? ?? return Ok(None)
+                let i = eval(cx, ix.index)?
+                if flowing(cx) { return Ok(None) }
+                let n = match cx.ts.kind(base.ty) {
+                    Ty.Array(a) => i64.try_from(a.length) ?? i64.MAX,
+                    _ => return Err(Abort.Internal),
+                }
+                let k = index_ok(cx, int_of(i), n, base.ty, Some(isp))? ?? return Ok(None)
+                let p2 = cx.ev.vals.path_add(p, k)?
+                return Ok(Some((o, p2)))
+            }
+        },
+        HExprKind.Deref(d) => {
+            let p = eval(cx, d.base)?
+            if flowing(cx) { return Ok(None) }
+            match p {
+                Value.Ref(r) => {
+                    if not check_alive(cx, r.obj, Some(x.span))? { return Ok(None) }
+                    return Ok(Some((r.obj, r.path)))
+                },
+                Value.Ptr(q) => return ptr_place(cx, q, Some(x.span)),
+                _ => {
+                    _ = not_evaluable(
+                        cx,
+                        "this dereference cannot be evaluated at compile time",
+                        Some(x.span),
+                        "not evaluable",
+                    )?
+                    return Ok(None)
+                },
+            }
+        },
+        _ => {},
+    }
+    let v = eval(cx, e)?
+    if flowing(cx) { return Ok(None) }
+    let name = cx.ds.text("a temporary")?
+    let o = new_object(cx, x.ty, v, name, Some(x.span))? ?? return Ok(None)
+    if x.kind is HExprKind.ArrayLit(lit) { note_elem_spans(cx, o, lit.elems)? }
+    Ok(Some((o, ROOT)))
+}
+
+/// Remembers the source of each element of the array literal that made
+/// object `o` (`Values.elem_spans`), for `@compile_error_at(&xs[i], ..)`.
+fn note_elem_spans(cx: &mut Cx, o: ObjId, elems: hir.ExprRun) Abort!void {
+    var k: u32 = 0
+    while k < elems.len {
+        let sp = expr(cx, run_expr(cx, elems, k)?)?.span
+        cx.ev.vals.set_elem_span(o, k as i64, sp)?
+        k +%= 1
+    }
+    Ok()
+}
+
+pub fn plural(n: i64) []u8 { if n == 1 or n == -1 { "" } else { "s" } }
+
+/// The place a raw pointer dereference reaches (C009 for null, dead, freed
+/// or out-of-object pointers).
+pub fn ptr_place(cx: &mut Cx, p: VPtr, span: ?Span) Abort!?(ObjId, Path) {
+    let Some(o) = p.obj else {
+        let m = cx.ds.text("this dereferences a null pointer")?
+        _ = safety(cx, m, span, "null pointer", None)?
+        return Ok(None)
+    }
+    let r = cx.ev.vals.obj(o)
+    if not r.alive {
+        let m = dead_message(cx, o)?
+        _ = safety(cx, m, span, "dangling pointer", None)?
+        return Ok(None)
+    }
+    if p.single {
+        if p.index != 0 {
+            let m = cx.ds.mark()
+            cx.ds.push("this raw pointer is ")?
+            push_i64(cx, p.index)?
+            cx.ds.push(" element")?
+            cx.ds.push(plural(p.index))?
+            cx.ds.push(" away from ")?
+            cx.ds.push_text(r.name)?
+            cx.ds.push(", outside it")?
+            let message = cx.ds.since(m)
+            _ = safety(cx, message, span, "out of its object", None)?
+            return Ok(None)
+        }
+        return Ok(Some((o, p.path)))
+    }
+    let target = peek(cx, o, p.path, span)?
+    if flowing(cx) { return Ok(None) }
+    let n: i64 = match target {
+        Value.Agg(a) => cx.ev.vals.agg_of(a).len as i64,
+        _ => 0,
+    }
+    if p.index < 0 or p.index >= n {
+        let m = cx.ds.mark()
+        cx.ds.push("this raw pointer points to element ")?
+        push_i64(cx, p.index)?
+        cx.ds.push(" of ")?
+        cx.ds.push_text(r.name)?
+        cx.ds.push(", which has ")?
+        push_i64(cx, n)?
+        cx.ds.push(" element")?
+        cx.ds.push(plural(n))?
+        let message = cx.ds.since(m)
+        _ = safety(cx, message, span, "out of its object", None)?
+        return Ok(None)
+    }
+    let p2 = cx.ev.vals.path_add(p.path, p.index)?
+    Ok(Some((o, p2)))
+}
+
+/// A `&[N]T` / `[]T` value as a slice.
+pub fn slice_of(cx: &mut Cx, v: Value) VSlice {
+    match v {
+        Value.Slice(s) => s,
+        Value.Ref(r) => {
+            let o = cx.ev.vals.obj(r.obj)
+            var n: i64 = 0
+            if o.has_data and r.path.len == 0 {
+                n = o.data_len as i64
+            } else {
+                var t = o.value
+                for i in 0..r.path.len {
+                    let s = cx.ev.vals.step(r.path, i)
+                    match t {
+                        Value.Agg(a) => { t = cx.ev.vals.elem(a, s) },
+                        Value.Enum(en) => { t = cx.ev.vals.enum_of(en).payload },
+                        _ => {},
+                    }
+                }
+                if t is Value.Agg(a) {
+                    n = cx.ev.vals.agg_of(a).len as i64
+                }
+            }
+            VSlice { obj: r.obj, path: r.path, start: 0, length: n }
+        },
+        _ => VSlice { obj: None, path: ROOT, start: 0, length: 0 },
+    }
+}
+
+fn ev_make_slice(cx: &mut Cx, m: hir.HMakeSlice) Abort!Value {
+    let p = eval(cx, m.ptr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    match p {
+        Value.Slice(s) => Ok(Value.Slice(VSlice {
+            obj: s.obj,
+            path: s.path,
+            start: s.start +% m.start,
+            length: m.length
+        })),
+        Value.Ref(r) => Ok(Value.Slice(VSlice {
+            obj: r.obj,
+            path: r.path,
+            start: m.start,
+            length: m.length
+        })),
+        _ => Err(Abort.Internal),
+    }
+}
+
+fn ev_subslice(cx: &mut Cx, x: &HExpr, ss: hir.HSubslice) Abort!Value {
+    let b = eval(cx, ss.base)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let s = slice_of(cx, b)
+    var lo = Int.of(0)
+    var hi = Int.of(s.length)
+    if ss.lo is Some(l) {
+        lo = int_of(eval(cx, l)?)
+        if flowing(cx) { return Ok(Value.Void) }
+    }
+    if ss.hi is Some(h) {
+        hi = int_of(eval(cx, h)?)
+        if flowing(cx) { return Ok(Value.Void) }
+    }
+    let len = Int.of(s.length)
+    if icmp(cx, lo, hi) > 0 or icmp(cx, hi, len) > 0 {
+        let m = cx.ds.mark()
+        cx.ds.push("slice bounds ")?
+        push_int(cx, lo)?
+        cx.ds.push("..")?
+        push_int(cx, hi)?
+        cx.ds.push(" are out of range: ")?
+        if icmp(cx, lo, hi) <= 0 {
+            cx.ds.push("the end ")?
+            push_int(cx, hi)?
+            cx.ds.push(" is past the length ")?
+            push_i64(cx, s.length)?
+        } else {
+            cx.ds.push("the start ")?
+            push_int(cx, lo)?
+            cx.ds.push(" is after the end ")?
+            push_int(cx, hi)?
+        }
+        let message = cx.ds.since(m)
+        let help = cx.ds.text("test the bounds first, or use `xs.slice(a, b)` (spec 5.3)")?
+        return safety(cx, message, Some(x.span), "slice out of range", Some(help))
+    }
+    let l = lo.to_i64() ?? 0
+    let h = hi.to_i64() ?? 0
+    Ok(Value.Slice(VSlice { obj: s.obj, path: s.path, start: s.start +% l, length: h -% l }))
+}
+
+/// Evaluates the run `exprs` left to right into `out`, each value counted
+/// toward the memory bound while the later ones are evaluated; false after
+/// a failure or a jump.
+fn eval_list(cx: &mut Cx, exprs: hir.ExprRun, out: &mut List(Value)) Abort!bool {
+    var held: i64 = 0
+    let n = exprs.len
+    var k: u32 = 0
+    while k < n {
+        let xe = run_expr(cx, exprs, k)?
+        let v = eval(cx, xe)?
+        if flowing(cx) {
+            unhold(cx, held)
+            return Ok(false)
+        }
+        out.push(v)?
+        k +%= 1
+        if k < n {
+            let xx = expr(cx, xe)?
+            let h = hold(cx, xx.ty, Some(xx.span))?
+            if h < 0 {
+                unhold(cx, held)
+                return Ok(false)
+            }
+            held +%= h
+        }
+    }
+    unhold(cx, held)
+    Ok(true)
+}
+
+/// `eval_list` into a new aggregate of `ty` (Void after a failure).
+fn list_agg(cx: &mut Cx, ty: TypeId, exprs: hir.ExprRun) Abort!Value {
+    defer var out = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, exprs, &mut out)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    cx.ev.vals.agg(ty, &out)
+}
+
+fn ev_lit_agg(cx: &mut Cx, x: &HExpr, elems: hir.ExprRun, what: []u8) Abort!Value {
+    if linear_value_s(cx, x.ty, Some(x.span), what)? { return Ok(Value.Void) }
+    let c = cells_of(cx, x.ty)?
+    if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
+    list_agg(cx, x.ty, elems)
+}
+
+fn ev_array_repeat(cx: &mut Cx, x: &HExpr, r: hir.HArrayRepeat) Abort!Value {
+    let c = cells_of(cx, x.ty)?
+    if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
+    let b = eval(cx, r.base)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let Value.Agg(ba) = b else { return Err(Abort.Internal) }
+    let w = work_of(cx, x.ty)?
+    if not charge(cx, w, Some(x.span))? { return Ok(Value.Void) }
+    let bl = cx.ev.vals.agg_of(ba).len
+    let count = u32.try_from(r.count) ?? 0
+    let total = bl.saturating_mul(count)
+    let out = cx.ev.vals.agg_fill(x.ty, total, Value.Uninit)?
+    let Value.Agg(oa) = out else { return Err(Abort.Internal) }
+    // Every repetition holds the base's elements: aggregates among them are
+    // shared copy on write (D-2980).
+    var k: u32 = 0
+    var j: u32 = 0
+    while k < count {
+        for i in 0..bl {
+            let v = cx.ev.vals.elem(ba, i as i64)
+            cx.ev.vals.share(v)?
+            cx.ev.vals.set_elem(oa, j as i64, v)
+            j +%= 1
+        }
+        k +%= 1
+    }
+    Ok(out)
+}
+
+fn ev_struct_lit(cx: &mut Cx, x: &HExpr, s: hir.HStructLit) Abort!Value {
+    if s.union_member >= 0 {
+        let m = cx.ds.mark()
+        cx.ds.push("compile-time code cannot create a value of the union `")?
+        push_type(cx, s.struct_)?
+        cx.ds.push("`")?
+        let message = cx.ds.since(m)
+        let help = cx.ds.text(
+            "reading a union member is `unsafe` (spec 7.1), which compile-time code cannot check; build the union at run time (decisions D-332)",
+        )?
+        return fail1(cx, "C001", message, Some(x.span), "a union value", Some(help))
+    }
+    let closure = match cx.ts.closure_of(s.struct_) {
+        Some(_) => true,
+        None => false,
+    }
+    let what: []u8 = if closure {
+        "a linear closure is created here"
+    } else {
+        "a linear struct is created here"
+    }
+    if linear_value_s(cx, x.ty, Some(x.span), what)? { return Ok(Value.Void) }
+    let c = cells_of(cx, x.ty)?
+    if not reserve(cx, c, Some(x.span))? { return Ok(Value.Void) }
+    list_agg(cx, x.ty, s.fields)
+}
+
+fn ev_make_enum(cx: &mut Cx, x: &HExpr, m: hir.HMakeEnum) Abort!Value {
+    if linear_value_s(cx, x.ty, Some(x.span), "a linear enum value is created here")? {
+        return Ok(Value.Void)
+    }
+    var payload = Value.Uninit
+    if m.payload is Some(p) {
+        payload = eval(cx, p)?
+        if flowing(cx) { return Ok(Value.Void) }
+    }
+    cx.ev.vals.enum_(x.ty, m.variant, payload)
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+pub fn func(cx: &Cx, f: FnId) Abort!hir.HFunction {
+    match cx.h.fns.get(f) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+/// C001 for a call of an extern at compile time.
+fn extern_call(cx: &mut Cx, x: hir.ExternId, sp: Span, c_fn: bool) Abort!Value {
+    let name = match cx.h.externs.get(x) {
+        Some(ex) => ex.name,
+        None => EMPTY,
+    }
+    let m = cx.ds.mark()
+    cx.ds.push(
+        if c_fn {
+            "compile-time code cannot call the C function `"
+        } else {
+            "compile-time code cannot call the extern function `"
+        },
+    )?
+    cx.ds.push_text(name)?
+    cx.ds.push("`")?
+    let message = cx.ds.since(m)
+    if c_fn {
+        let help = cx.ds.text(
+            "C functions exist only at run time; call it from run-time code, or give the function a path for compile time with `if @in_comptime() { pure Charmi } else { C call }` (decisions D-333, D-339, in-comptime)",
+        )?
+        return fail1(cx, "C001", message, Some(sp), "a C function", Some(help))
+    }
+    let help = cx.ds.text(
+        "comptime code may not perform I/O or call `extern` functions; only an untaken branch may contain such a call: give the function a path for compile time with `if @in_comptime() { pure Charmi } else { extern call }` (spec 6.1, decisions D-136, in-comptime)",
+    )?
+    fail1(cx, "C001", message, Some(sp), "extern call at compile time", Some(help))
+}
+
+fn ev_call(cx: &mut Cx, x: &HExpr, c: hir.HCall) Abort!Value {
+    defer var args = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, c.args, &mut args)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    let r = match c.func {
+        hir.Callee.Extern(ex) => extern_call(cx, ex, x.span, false),
+        hir.Callee.Fn(f) => call_function(cx, f, &args, x.span),
+    }
+    r
+}
+
+fn ev_call_indirect(cx: &mut Cx, x: &HExpr, c: hir.HCallIndirect) Abort!Value {
+    let f = eval(cx, c.callee)?
+    if flowing(cx) { return Ok(Value.Void) }
+    defer var args = List(Value).init(cx.ds.alloc())
+    let ok = eval_list(cx, c.args, &mut args)?
+    if not ok {
+        return Ok(Value.Void)
+    }
+    let r = match f {
+        Value.Fn(fid) => call_function(cx, fid, &args, x.span),
+        Value.Extern(xid) => call_extern(cx, xid, x.span),
+        _ => Err(Abort.Internal),
+    }
+    r
+}
+
+fn active_count(cx: &Cx, f: FnId) u32 {
+    for b in cx.ev.active.as_slice() { if b.f == f { return b.depth } }
+    0
+}
+
+fn active_add(cx: &mut Cx, f: FnId, d: u32, up: bool) Abort!void {
+    var i: usize = 0
+    while i < cx.ev.active.len() {
+        if cx.ev.active.get_mut(i) is Some(b) and b.f == f {
+            b.depth = if up { b.depth +% d } else { b.depth -% d }
+            return Ok()
+        }
+        i +%= 1
+    }
+    cx.ev.active.push(Active { f: f, depth: d })
+}
+
+/// `ev_call_indirect` of a C function's address: C001.
+fn call_extern(cx: &mut Cx, xid: hir.ExternId, span: Span) Abort!Value {
+    let name = cx.h.ext(xid)?.name
+    let m = cx.ds.mark()
+    cx.ds.push("compile-time code cannot call the C function `")?
+    cx.ds.push_text(name)?
+    cx.ds.push("`")?
+    let message = cx.ds.since(m)
+    let help = cx.ds.text(
+        "C functions exist only at run time; call it from run-time code (decisions D-333, D-339)",
+    )?
+    fail1(cx, "C001", message, Some(span), "a C function", Some(help))
+}
+
+fn call_function(cx: &mut Cx, f: FnId, args: []Value, span: Span) Abort!Value {
+    let fun = func(cx, f)?
+    var entry: u32 = NONE
+    if cx.host.memoized(f) {
+        // A function returning `type` (D-146): one evaluation per argument
+        // tuple; a hit costs no quota.
+        let hit = cx.host.memo_entry(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            f,
+            args,
+            span,
+        )?
+        if hit.entry == NONE { return Ok(abort(cx)) }
+        if hit.state == MEMO_DONE {
+            // The memo's frozen value is never written: callers share it.
+            cx.ev.vals.share(hit.value)?
+            return Ok(hit.value)
+        }
+        if hit.state == MEMO_FAILED { return Ok(abort(cx)) }
+        if hit.partial is Some(t) {
+            return Ok(Value.Type(t))
+        }
+        if hit.started {
+            let m = cx.ds.mark()
+            cx.ds.push("`")?
+            cx.ds.push_text(hit.display)?
+            cx.ds.push("` depends on itself before it has made its type")?
+            let message = cx.ds.since(m)
+            let help = cx.ds.text(
+                "a type constructor may name its own result only inside the `struct` / `enum` it returns, behind a pointer (`next: ?*Node(T)`; decisions D-146)",
+            )?
+            return fail1(
+                cx,
+                "T018",
+                message,
+                Some(span),
+                "cyclic type constructor call",
+                Some(help),
+            )
+        }
+        entry = hit.entry
+    }
+    if not tick(cx, Some(span))? {
+        if entry != NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        }
+        return Ok(Value.Void)
+    }
+    if fun.max_depth > 0 {
+        let live = active_count(cx, f) as i64
+        if live >= fun.max_depth { return stack_exhausted(cx, fun, span) }
+    }
+    if frame_count(cx) > MAX_CALL_DEPTH {
+        let m = cx.ds.mark()
+        cx.ds.push("compile-time calls nest deeper than ")?
+        push_i64(cx, MAX_CALL_DEPTH as i64)?
+        cx.ds.push(" frames")?
+        let message = cx.ds.since(m)
+        let n = cx.ds.mark()
+        cx.ds.push("compile-time recursion is bounded by a call depth of ")?
+        push_i64(cx, MAX_CALL_DEPTH as i64)?
+        cx.ds.push(
+            " frames and the eval quota; a function only compile-time code calls is not part of the run-time call graph, so P006 does not reject its recursion (spec 5.5, 6.1)",
+        )?
+        let note = cx.ds.since(n)
+        let help = cx.ds.text(
+            "comptime recursion is bounded by the call depth and the quota (decisions D-141, D-207)",
+        )?
+        let label = cx.ds.text("too deep")?
+        let notes = [note]
+        return fail(cx, "C002", message, Some(span), label, &notes, Some(help), NO_LABELS, true)
+    }
+    let lm = cx.ds.mark()
+    cx.ds.push("`")?
+    cx.ds.push_text(fun.name)?
+    cx.ds.push("` returns a linear value")?
+    let what = cx.ds.since(lm)
+    if linear_value(cx, fun.ret, Some(span), what)? { return Ok(Value.Void) }
+    let body = cx.host.comptime_body(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        f,
+        span,
+    )? ?? {
+        if entry != NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        }
+        return Ok(abort(cx))
+    }
+    if fun.max_depth > 0 { active_add(cx, f, 1, true)? }
+    let fr = Frame {
+        func: Some(f),
+        call_span: Some(span),
+        bind_base: u32.try_from(cx.ev.binds.len()) ?? 0,
+        obj_base: u32.try_from(cx.ev.objs.len()) ?? 0,
+        defer_base: u32.try_from(cx.ev.defers.len()) ?? 0,
+        memo: entry,
+    }
+    if entry != NONE {
+        cx.host.memo_start(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            entry,
+        )?
+    }
+    cx.ev.frames.push(fr)?
+    var i: u32 = 0
+    while i < fun.params.len and (i as usize) < args.len {
+        let p = run_local(cx, fun.params, i)?
+        let loc = local(cx, p)?
+        let name = quoted_name(cx, loc.name)?
+        let a = *(args.get(i as usize) ?? break)
+        let o = new_object(cx, loc.ty, a, name, Some(span))? ?? break
+        set_local(cx, p, o)?
+        i +%= 1
+    }
+    var v = Value.Void
+    if cx.ev.flow == FLOW_NONE {
+        let bx = expr(cx, body)?
+        v = match bx.kind {
+            HExprKind.Block(b) => block_value(cx, b, true)?,
+            _ => eval(cx, body)?,
+        }
+    }
+    _ = cx.ev.frames.pop()
+    kill_objects(cx, fr.obj_base)
+    cx.ev.binds.truncate(fr.bind_base as usize)
+    if fun.max_depth > 0 { active_add(cx, f, 1, false)? }
+    if cx.ev.flow == FLOW_RETURN {
+        v = cx.ev.flow_value
+        cx.ev.flow = FLOW_NONE
+        cx.ev.flow_value = Value.Void
+    }
+    if entry != NONE {
+        if cx.ev.flow != FLOW_NONE {
+            _ = cx.host.memo_finish(
+                &mut Lent {
+                    h: &mut *cx.h,
+                    ts: &mut *cx.ts,
+                    ds: &mut *cx.ds,
+                    code: &mut *cx.code,
+                    tk: &mut *cx.tk,
+                    ar: &mut *cx.ar,
+                    vals: &mut cx.ev.vals
+                },
+                entry,
+                None,
+                fun.ret,
+            )?
+        } else if not cx.host.memo_finish(
+            &mut Lent {
+                h: &mut *cx.h,
+                ts: &mut *cx.ts,
+                ds: &mut *cx.ds,
+                code: &mut *cx.code,
+                tk: &mut *cx.tk,
+                ar: &mut *cx.ar,
+                vals: &mut cx.ev.vals
+            },
+            entry,
+            Some(v),
+            fun.ret,
+        )? {
+            return Ok(abort(cx))
+        }
+    }
+    Ok(v)
+}
+
+/// `Err(error.StackExhausted)` of `fun`'s result type (D-128, D-129).
+fn stack_exhausted(cx: &mut Cx, fun: hir.HFunction, span: Span) Abort!Value {
+    let ret = fun.ret
+    let err_ty = cx.ts.enum_payload(ret, types.ERR_VARIANT)?
+    let name = cx.ds.text("StackExhausted")?
+    let k = set_variant(cx, err_ty, name, Some(span))?
+    if k < 0 { return Ok(Value.Void) }
+    let inner = cx.ev.vals.enum_(err_ty, k, Value.Uninit)?
+    cx.ev.vals.enum_(ret, types.ERR_VARIANT as i64, inner)
+}
+
+fn set_variant(cx: &mut Cx, ty: TypeId, name: Text, span: ?Span) Abort!i64 {
+    let k = cx.host.comptime_set_variant(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        ty,
+        name,
+        span,
+    )?
+    if k < 0 { _ = abort(cx) }
+    Ok(k)
+}
+
+/// An error value of a user enum or another set as a variant of the
+/// inferred set `target` (D-124).
+pub fn widen(cx: &mut Cx, v: Value, target: TypeId, span: ?Span) Abort!Value {
+    let r = match v {
+        Value.Enum(e) => cx.ev.vals.enum_of(e),
+        _ => return Err(Abort.Internal),
+    }
+    let k = u32.try_from(r.variant) ?? 0
+    let vn = types.variant_name(cx.ts, r.ty, k)
+    // through `target`'s `@from` whose source has the variant (D-1832 point 7); by name below
+    if cx.ts.widen_target(target, vn, cx.ts.enum_payload(r.ty, k)) is types.WidenTarget.Lifted(
+        fit
+    ) {
+        let l = fit.lift?
+        let src = l.src?
+        let lifted = cx.ev.vals.enum_(src, fit.src_variant as i64, r.payload)?
+        let outer = if cx.ts.enum_payload(target, l.variant).is_some() {
+            lifted
+        } else {
+            Value.Uninit
+        }
+        return cx.ev.vals.enum_(target, l.variant as i64, outer)
+    }
+    cx.ev.scratch.clear()
+    for c in vn { cx.ev.scratch.push(c)? }
+    let name = cx.ds.text(&cx.ev.scratch)?
+    let k = set_variant(cx, target, name, span)?
+    if k < 0 { return Ok(Value.Void) }
+    cx.ev.vals.enum_(target, k, r.payload)
+}
+
+fn ev_err_widen(cx: &mut Cx, x: &HExpr, w: hir.HErrWiden) Abort!Value {
+    let v = eval(cx, w.expr)?
+    if flowing(cx) { return Ok(Value.Void) }
+    let ty = x.ty
+    if types.is_result(cx.ts, ty) {
+        let r = match v {
+            Value.Enum(e) => cx.ev.vals.enum_of(e),
+            _ => return Err(Abort.Internal),
+        }
+        if r.variant == types.OK_VARIANT as i64 {
+            return cx.ev.vals.enum_(ty, types.OK_VARIANT as i64, r.payload)
+        }
+        let et = cx.ts.enum_payload(ty, types.ERR_VARIANT)?
+        let inner = widen(cx, r.payload, et, Some(x.span))?
+        if flowing(cx) { return Ok(Value.Void) }
+        return cx.ev.vals.enum_(ty, types.ERR_VARIANT as i64, inner)
+    }
+    widen(cx, v, ty, Some(x.span))
+}
+
+fn ev_error_name(cx: &mut Cx, x: &HExpr, n: hir.HErrorName) Abort!Value {
+    let k = set_variant(cx, x.ty, n.name, Some(x.span))?
+    if k < 0 { return Ok(Value.Void) }
+    cx.ev.vals.enum_(x.ty, k, Value.Uninit)
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and control flow
+
+fn stmt(cx: &Cx, s: StmtId) Abort!hir.HStmt {
+    match cx.h.stmts.get(s) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+pub fn lens(cx: &Cx) (u32, u32) {
+    (u32.try_from(cx.ev.objs.len()) ?? 0, u32.try_from(cx.ev.defers.len()) ?? 0)
+}
+
+/// The value of a block: statements, tail, then its pending defers;
+/// `kill`: its objects die at its end (D-140).
+@recursive(max_depth = MAX_EVAL_DEPTH)
+pub fn block_value(cx: &mut Cx, b: hir.HBlock, kill: bool) Abort!Value {
+    let (base_o, base_d) = lens(cx)
+    var v = Value.Void
+    for k in 0..b.stmts.len {
+        let s = StmtId.try_from(run_id(cx, b.stmts, k))?
+        exec_stmt(cx, s)?
+        if flowing(cx) { break }
+    }
+    if cx.ev.flow == FLOW_NONE and b.tail is Some(t) {
+        v = eval(cx, t)?
+    }
+    let (no, nd) = lens(cx)
+    if nd > base_d { run_defers(cx, base_d)? }
+    if kill and no > base_o { kill_objects(cx, base_o) }
+    Ok(v)
+}
+
+@recursive(max_depth = MAX_EVAL_DEPTH)
+pub fn ev_block_id(cx: &mut Cx, e: ExprId) Abort!Value {
+    let x = expr(cx, e)?
+    match x.kind {
+        HExprKind.Block(b) => block_value(cx, b, true),
+        _ => eval(cx, e),
+    }
+}
+
+/// Runs the pending defers above `base`, innermost first (not after a
+/// failure; an `errdefer` only at an error exit, D-290).
+@recursive(max_depth = 4096)
+fn run_defers(cx: &mut Cx, base: u32) Abort!void {
+    while cx.ev.defers.len() > base as usize {
+        let d = cx.ev.defers.pop() ?? break
+        if cx.ev.flow == FLOW_ABORT { continue }
+        if d.is_err and (cx.ev.flow != FLOW_RETURN or not cx.ev.flow_error) { continue }
+        let saved_flow = cx.ev.flow
+        let saved_target = cx.ev.flow_target
+        let saved_value = cx.ev.flow_value
+        let saved_error = cx.ev.flow_error
+        cx.ev.flow = FLOW_NONE
+        _ = ev_block_id(cx, d.id)?
+        if cx.ev.flow != FLOW_ABORT {
+            cx.ev.flow = saved_flow
+            cx.ev.flow_target = saved_target
+            cx.ev.flow_value = saved_value
+            cx.ev.flow_error = saved_error
+        }
+    }
+    Ok()
+}
+
+/// Ends a scope that is not a block (a `match` arm, a loop iteration).
+pub fn leave(cx: &mut Cx, base_o: u32, base_d: u32) Abort!void {
+    let (no, nd) = lens(cx)
+    if nd > base_d { run_defers(cx, base_d)? }
+    if no > base_o { kill_objects(cx, base_o) }
+    Ok()
+}
+
+fn pat(cx: &Cx, p: hir.PatId) Abort!hir.HPattern {
+    match cx.h.pats.get(p) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+fn exec_stmt(cx: &mut Cx, s: StmtId) Abort!void {
+    let st = stmt(cx, s)?
+    match st.kind {
+        hir.HStmtKind.Assign(a) => exec_assign(cx, st.span, a),
+        hir.HStmtKind.Let(l) => {
+            let v = eval(cx, l.init)?
+            if flowing(cx) { return Ok() }
+            let p = pat(cx, l.pattern)?
+            match p.kind {
+                hir.HPatKind.Bind(b) => {
+                    _ = bind(cx, b.local, v, Some(p.span))?
+                    Ok()
+                },
+                _ => bind_value(cx, l.pattern, v, Some(st.span)),
+            }
+        },
+        hir.HStmtKind.ExprStmt(x) => {
+            _ = eval(cx, x.expr)?
+            Ok()
+        },
+        hir.HStmtKind.Defer(d) => Ok(cx.ev.defers.push(Defer { id: d.body, is_err: false })?),
+        // `defer <call>` runs at every exit (D-1620).  Compile-time code holds
+        // no linear value (C001), so no copy here is ever disarmed.
+        hir.HStmtKind.ErrDefer(d) => Ok(cx.ev.defers.push(Defer {
+                id: d.call,
+                is_err: not d.every_exit
+            })?),
+    }
+}
+
+fn exec_assign(cx: &mut Cx, sp: Span, a: hir.HAssign) Abort!void {
+    let vx = expr(cx, a.value)?
+    let px = expr(cx, a.place)?
+    if a.compound and vx.kind is HExprKind.Binary(bin) {
+        // `place op= v`: `v` first, then the read and the write (D-050).
+        let b = eval(cx, bin.rhs)?
+        if flowing(cx) { return Ok() }
+        if px.kind is HExprKind.LocalRef(l) and get_local(cx, l.local) is Some(o) {
+            let cur = cx.ev.vals.obj(o).value
+            let r = binop(cx, &vx, bin, cur, b)?
+            if cx.ev.flow == FLOW_NONE and cx.ev.vals.obj_mut(o) is Some(m) {
+                m.value = r
+            }
+            return Ok()
+        }
+        let (o, p) = place(cx, a.place)? ?? return Ok()
+        let cur = read(cx, o, p, Some(px.span))?
+        if flowing(cx) { return Ok() }
+        let r = binop(cx, &vx, bin, cur, b)?
+        if flowing(cx) { return Ok() }
+        return write(cx, o, p, r, Some(sp))
+    }
+    let v = eval(cx, a.value)?
+    if flowing(cx) { return Ok() }
+    if px.kind is HExprKind.LocalRef(l) and get_local(cx, l.local) is Some(o) {
+        if cx.ev.vals.obj_mut(o) is Some(m) {
+            m.value = v
+        }
+        return Ok()
+    }
+    let (o, p) = place(cx, a.place)? ?? return Ok()
+    write(cx, o, p, v, Some(sp))
+}
+
+fn sub_pats(p: &hir.HPattern) ?IdRun {
+    match p.kind {
+        hir.HPatKind.Tuple(t) => Some(t.elems),
+        hir.HPatKind.Struct(s) => Some(s.fields),
+        _ => None,
+    }
+}
+
+/// An irrefutable `let` pattern over the value `v`.
+@recursive(max_depth = 4096)
+pub fn bind_value(cx: &mut Cx, pid: hir.PatId, v: Value, span: ?Span) Abort!void {
+    let p = pat(cx, pid)?
+    match p.kind {
+        hir.HPatKind.Bind(b) => {
+            _ = bind(cx, b.local, v, Some(p.span))?
+            return Ok()
+        },
+        hir.HPatKind.Wild => return Ok(),
+        _ => {},
+    }
+    if sub_pats(&p) is Some(subs) {
+        let Value.Agg(a) = v else { return Err(Abort.Internal) }
+        var i: u32 = 0
+        while i < subs.len {
+            let e = cx.ev.vals.elem(a, i as i64)
+            let rid = hir.PatId.try_from(run_id(cx, subs, i))?
+            bind_value(cx, rid, e, span)?
+            if flowing(cx) { return Ok() }
+            i +%= 1
+        }
+        return Ok()
+    }
+    let name = cx.ds.text("a temporary")?
+    let o = new_object(cx, p.ty, v, name, span)? ?? return Ok()
+    defer var binds = List(Binding2).init(cx.ds.alloc())
+    let r = match_pat(cx, pid, o, ROOT, MODE_VALUE, &mut binds)
+    let ok = r?
+    if not ok {
+        binds.deinit()
+        if cx.ev.flow == FLOW_NONE {
+            _ = not_evaluable(
+                cx,
+                "this pattern does not match at compile time",
+                Some(p.span),
+                "no match",
+            )?
+        }
+        return Ok()
+    }
+    bind_all(cx, &binds, span)
+}
+
+/// A binding collected by `match_pat`.
+pub const Binding2 = struct {
+    pub mut local: LocalId,
+    pub mut value: Value,
+}
+
+const MODE_VALUE: u8 = 0
+const MODE_REF: u8 = 1
+const MODE_MUT: u8 = 2
+
+fn bind_all(cx: &mut Cx, binds: []Binding2, span: ?Span) Abort!void {
+    for b in binds { if not bind(cx, b.local, b.value, span)? { return Ok() } }
+    Ok()
+}
+
+/// Tests `pid` against the place `path` in `o`, collecting the bindings.
+@recursive(max_depth = MAX_MATCH_DEPTH)
+fn match_pat(
+    cx: &mut Cx,
+    pid: hir.PatId,
+    o: ObjId,
+    path: Path,
+    mode: u8,
+    binds: &mut List(Binding2),
+) Abort!bool {
+    let p = pat(cx, pid)?
+    match p.kind {
+        hir.HPatKind.Wild => Ok(true),
+        hir.HPatKind.Bind(b) => {
+            if mode == MODE_VALUE {
+                let v = read(cx, o, path, Some(p.span))?
+                if flowing(cx) { return Ok(false) }
+                binds.push(Binding2 { local: b.local, value: v })?
+            } else {
+                let r = VRef { obj: o, path: path, mut_: mode == MODE_MUT }
+                binds.push(Binding2 { local: b.local, value: Value.Ref(r) })?
+            }
+            Ok(true)
+        },
+        hir.HPatKind.Lit(l) => {
+            let v = peek(cx, o, path, Some(p.span))?
+            if flowing(cx) { return Ok(false) }
+            let want = ev_int_lit(cx, l.value)?
+            let iv = match v {
+                Value.Bool(b) => Int.of(if b { 1 } else { 0 }),
+                Value.Int(i) => i,
+                _ => return Ok(false),
+            }
+            Ok(icmp(cx, iv, int_of(want)) == 0)
+        },
+        hir.HPatKind.Str(sp) => {
+            // byte equality (D-1680); an array is compared through a reference
+            let v = if cx.ts.kind(p.ty) is Ty.Array(_) {
+                Value.Ref(VRef { obj: o, path: path, mut_: false })
+            } else {
+                peek(cx, o, path, Some(p.span))?
+            }
+            if flowing(cx) { return Ok(false) }
+            let want = eval(cx, sp.value)?
+            if flowing(cx) { return Ok(false) }
+            values_equal(cx, v, want, p.ty)
+        },
+        hir.HPatKind.View(view) => {
+            // `view.sub` against `view.call` with its local referring to this place (D-3288)
+            let here = Value.Ref(VRef { obj: o, path: path, mut_: false })
+            if not bind(cx, view.local, here, Some(p.span))? { return Ok(false) }
+            let got = eval(cx, view.call)?
+            if flowing(cx) { return Ok(false) }
+            let name = cx.ds.text("a temporary")?
+            let sub_ty = pat(cx, view.sub)?.ty
+            let t = new_object(cx, sub_ty, got, name, Some(p.span))? ?? return Ok(false)
+            match_pat(cx, view.sub, t, ROOT, MODE_VALUE, binds)
+        },
+        hir.HPatKind.Variant(pv) => {
+            let v = peek(cx, o, path, Some(p.span))?
+            if flowing(cx) { return Ok(false) }
+            var k: i64 = 0
+            var sub_path = path
+            match v {
+                Value.Ptr(q) => {
+                    k = if q.obj == None {
+                        types.NONE_VARIANT as i64
+                    } else {
+                        types.SOME_VARIANT as i64
+                    }
+                },
+                Value.Enum(e) => {
+                    k = cx.ev.vals.enum_of(e).variant
+                    sub_path = cx.ev.vals.path_add(path, value.PAYLOAD)?
+                },
+                _ => return Err(Abort.Internal),
+            }
+            if k != pv.variant { return Ok(false) }
+            match pv.sub {
+                None => Ok(true),
+                Some(s) => match_pat(cx, s, o, sub_path, mode, binds),
+            }
+        },
+        _ => {
+            let subs = sub_pats(&p)?
+            var i: u32 = 0
+            while i < subs.len {
+                let p2 = cx.ev.vals.path_add(path, i as i64)?
+                let rid = hir.PatId.try_from(run_id(cx, subs, i))?
+                if not match_pat(cx, rid, o, p2, mode, binds)? { return Ok(false) }
+                i +%= 1
+            }
+            Ok(true)
+        },
+    }
+}
+
+fn arm(cx: &Cx, a: u32) Abort!hir.HMatchArm {
+    match cx.h.arms.get(a as usize) {
+        Some(x) => Ok(*x),
+        None => Err(Abort.Internal),
+    }
+}
+
+fn ev_match(cx: &mut Cx, x: &HExpr, m: hir.HMatch) Abort!Value {
+    let (base_o, base_d) = lens(cx)
+    let rm = cx.ds.get_text(m.ref_mode)
+    let mode = match rm {
+        "ref" => MODE_REF,
+        "mut" => MODE_MUT,
+        _ => MODE_VALUE,
+    }
+    let (o, path) = if rm.len == 0 and not hir.is_place(cx.h, cx.ts, m.scrutinee) {
+        let v = eval(cx, m.scrutinee)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let st = expr(cx, m.scrutinee)?.ty
+        let name = cx.ds.text("a temporary")?
+        let o = new_object(cx, st, v, name, Some(x.span))? ?? return Ok(Value.Void)
+        (o, ROOT)
+    } else {
+        place(cx, m.scrutinee)? ?? return Ok(Value.Void)
+    }
+    for ai in 0..m.arms.len {
+        let a = arm(cx, run_id(cx, m.arms, ai))?
+        for pi in 0..a.pats.len {
+            let rid = hir.PatId.try_from(run_id(cx, a.pats, pi))?
+            var binds = List(Binding2).init(cx.ds.alloc())
+            let hit = match match_pat(cx, rid, o, path, mode, &mut binds) {
+                Ok(b) => b,
+                Err(e) => {
+                    binds.deinit()
+                    return Err(e)
+                },
+            }
+            if hit {
+                let r = bind_all(cx, &binds, Some(a.span))
+                binds.deinit()
+                r?
+                var v2 = Value.Void
+                if cx.ev.flow == FLOW_NONE { v2 = eval(cx, a.body)? }
+                leave(cx, base_o, base_d)?
+                return Ok(v2)
+            }
+            binds.deinit()
+            if flowing(cx) { return Ok(Value.Void) }
+        }
+    }
+    not_evaluable(
+        cx,
+        "no `match` arm matches at compile time",
+        Some(m.match_span),
+        "no arm matches",
+    )
+}
+
+fn ev_if(cx: &mut Cx, i: hir.HIf) Abort!Value {
+    if is_opaque(cx, i.cond)? {
+        // A condition of the generic pre-check's opaque type parameters (`comptime if not hashable(K) {
+        // reject_key(K) }`) is taken as false: making the pre-check's type takes the guard's fall-through, so
+        // the type exists and its methods are pre-checked (they were skipped).
+        return match i.else_ {
+            Some(e) => eval(cx, e),
+            None => Ok(Value.Void),
+        }
+    }
+    let c = eval(cx, i.cond)?
+    if flowing(cx) { return Ok(Value.Void) }
+    if bool_of(c) { return ev_block_id(cx, i.then) }
+    match i.else_ {
+        Some(e) => eval(cx, e),
+        None => Ok(Value.Void),
+    }
+}
+
+/// `e` is a value the generic pre-check cannot know (`sema.untaken.check_unknown_if`'s condition).
+fn is_opaque(cx: &Cx, e: ExprId) Abort!bool {
+    Ok(expr(cx, e)?.kind is HExprKind.Opaque(_))
+}
+
+/// After a loop body: 0 go on, 1 leave the loop, 2 propagate.
+pub fn loop_flow(cx: &mut Cx, e: ExprId) u8 {
+    if cx.ev.flow == FLOW_NONE { return 0 }
+    if cx.ev.flow == FLOW_CONTINUE and cx.ev.flow_target == Some(e) {
+        cx.ev.flow = FLOW_NONE
+        return 0
+    }
+    if cx.ev.flow == FLOW_BREAK and cx.ev.flow_target == Some(e) {
+        cx.ev.flow = FLOW_NONE
+        return 1
+    }
+    2
+}
+
+fn ev_loop(cx: &mut Cx, e: ExprId, l: hir.HLoop) Abort!Value {
+    loop {
+        _ = ev_block_id(cx, l.body)?
+        if flowing(cx) {
+            let k = loop_flow(cx, e)
+            if k == 1 {
+                let v = cx.ev.flow_value
+                cx.ev.flow_value = Value.Void
+                return Ok(v)
+            }
+            if k == 2 { return Ok(Value.Void) }
+        }
+        cx.ev.branches +%= 1
+        if cx.ev.branches > cx.ev.quota and not tick(cx, Some(l.kw_span))? { return Ok(Value.Void) }
+    }
+}
+
+fn ev_while(cx: &mut Cx, e: ExprId, w: hir.HWhile) Abort!Value {
+    loop {
+        let c = eval(cx, w.cond)?
+        if flowing(cx) { return Ok(Value.Void) }
+        if not bool_of(c) { return Ok(Value.Void) }
+        _ = ev_block_id(cx, w.body)?
+        if flowing(cx) {
+            let k = loop_flow(cx, e)
+            if k == 1 {
+                cx.ev.flow_value = Value.Void
+                return Ok(Value.Void)
+            }
+            if k == 2 { return Ok(Value.Void) }
+        }
+        cx.ev.branches +%= 1
+        if cx.ev.branches > cx.ev.quota and not tick(cx, Some(w.kw_span))? { return Ok(Value.Void) }
+    }
+}
+
+fn ev_for(cx: &mut Cx, e: ExprId, f: hir.HFor) Abort!Value {
+    let (base_o0, base_d) = lens(cx)
+    let kt = cx.ds.get_text(f.kind)
+    if kt == "range" {
+        let lo_e = f.lo?
+        let hi_e = f.hi?
+        let lo = eval(cx, lo_e)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let hi = eval(cx, hi_e)?
+        if flowing(cx) { return Ok(Value.Void) }
+        let (Value.Int(lv), Value.Int(hv)) = (lo, hi) else { return Err(Abort.Internal) }
+        var i = lv
+        while cx.ev.vals.ints.cmp(i, hv) < 0 {
+            bind_value(cx, f.pattern, Value.Int(i), Some(f.kw_span))?
+            if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
+            leave(cx, base_o0, base_d)?
+            if flowing(cx) {
+                let k = loop_flow(cx, e)
+                if k == 1 { break }
+                if k == 2 { return Ok(Value.Void) }
+            }
+            i = match cx.ev.vals.ints.add(i, Int.of(1)) {
+                Ok(v) => v,
+                Err(_) => return Err(Abort.Internal),
+            }
+            if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
+        }
+        cx.ev.flow_value = Value.Void
+        return Ok(Value.Void)
+    }
+    let iterable = f.iterable?
+    if kt is "iter" | "drain" {
+        // Phase 5d (decisions D-244): iterator protocols run only at run time.
+        let message = cx.ds.text("a `for` over an iterator or a drain cannot run in comptime code")?
+        let what = cx.ds.text("cannot be evaluated here")?
+        let help = cx.ds.text("loop with `while` and call `next()` yourself (decisions D-244)")?
+        return fail(
+            cx,
+            "C001",
+            message,
+            Some(f.kw_span),
+            what,
+            NO_TEXTS,
+            Some(help),
+            NO_LABELS,
+            true,
+        )
+    }
+    let k_tokens = kt == "tokens"
+    let k_array = kt == "array"
+    let it = eval(cx, iterable)?
+    if flowing(cx) { return Ok(Value.Void) }
+    if k_tokens {
+        let tv = eval(cx, iterable)?
+        if flowing(cx) { return Ok(Value.Void) }
+        return for_tokens(cx, e, f, tokens_id(tv)?)
+    }
+    var holder: ?ObjId = None
+    var sl = VSlice { obj: None, path: ROOT, start: 0, length: 0 }
+    var n: i64 = 0
+    if k_array {
+        let a = match it { Value.Agg(x) => x, _ => return Err(Abort.Internal) }
+        let ity = expr(cx, iterable)?.ty
+        let name = cx.ds.text("the iterated array")?
+        holder = new_object(cx, ity, it, name, Some(f.kw_span))? ?? return Ok(Value.Void)
+        n = cx.ev.vals.agg_of(a).len as i64
+    } else {
+        sl = slice_of(cx, it)
+        n = sl.length
+    }
+    let (base_o, _) = lens(cx)
+    let rm = cx.ds.get_text(f.mode)
+    let mode = match rm {
+        "ref" => MODE_REF,
+        "mut" => MODE_MUT,
+        _ => MODE_VALUE,
+    }
+    var k: i64 = 0
+    while k < n {
+        if f.index_pat is Some(ip) {
+            let kv = cx.ev.vals.int(k as i128)?
+            bind_value(cx, ip, kv, Some(f.kw_span))?
+        }
+        if not flowing(cx) {
+            if holder is Some(h) {
+                let p = cx.ev.vals.path(&[k])?
+                let v = read(cx, h, p, Some(f.kw_span))?
+                bind_value(cx, f.pattern, v, Some(f.kw_span))?
+            } else if check_alive(cx, sl.obj?, Some(f.kw_span))? {
+                var binds = List(Binding2).init(cx.ds.alloc())
+                let r = for_elem(cx, f, sl, k, mode, &mut binds)
+                binds.deinit()
+                r?
+            }
+        }
+        if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
+        leave(cx, base_o, base_d)?
+        if flowing(cx) {
+            let r = loop_flow(cx, e)
+            if r == 1 { break }
+            if r == 2 {
+                if holder != None { kill_objects(cx, base_o -% 1) }
+                return Ok(Value.Void)
+            }
+        }
+        k +%= 1
+        if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
+    }
+    if holder != None { kill_objects(cx, base_o -% 1) }
+    cx.ev.flow_value = Value.Void
+    Ok(Value.Void)
+}
+
+fn for_elem(
+    cx: &mut Cx,
+    f: hir.HFor,
+    sl: VSlice,
+    k: i64,
+    mode: u8,
+    binds: &mut List(Binding2),
+) Abort!void {
+    let p = cx.ev.vals.path_add(sl.path, sl.start +% k)?
+    if match_pat(cx, f.pattern, sl.obj?, p, mode, binds)? {
+        bind_all(cx, &binds, Some(f.kw_span))?
+    }
+    Ok()
+}
+
+fn ev_unrolled(cx: &mut Cx, e: ExprId, u: hir.HUnrolled) Abort!Value {
+    for k in 0..u.blocks.len {
+        let rid = run_expr(cx, u.blocks, k)?
+        _ = ev_block_id(cx, rid)?
+        if flowing(cx) {
+            let r = loop_flow(cx, e)
+            if r == 1 {
+                cx.ev.flow_value = Value.Void
+                return Ok(Value.Void)
+            }
+            if r == 2 { return Ok(Value.Void) }
+        }
+    }
+    Ok(Value.Void)
+}
+
+/// The value of `e`, or None after a failure (reported).
+pub fn run(cx: &mut Cx, e: ExprId) Abort!?Value {
+    cx.ev.frames.push(TOP)?
+    let x = expr(cx, e)?
+    let r = match x.kind {
+        HExprKind.Block(b) => block_value(cx, b, false),
+        _ => eval(cx, e),
+    }
+    let v = match r {
+        Ok(v) => v,
+        Err(Abort.StackExhausted) => return Err(Abort.StackExhausted),
+        Err(err) => return Err(err),
+    }
+    _ = cx.ev.frames.pop()
+    if cx.ev.flow == FLOW_ABORT { return Ok(None) }
+    if cx.ev.flow == FLOW_RETURN and cx.ev.return_ok {
+        // `return` in a `comptime` block: the function returns this value
+        // at run time (the block becomes `return <value>`).
+        cx.ev.flow = FLOW_NONE
+        cx.ev.returned = true
+        cx.ev.returned_error = cx.ev.flow_error
+        return Ok(Some(cx.ev.flow_value))
+    }
+    if cx.ev.flow != FLOW_NONE {
+        cx.ev.flow = FLOW_NONE
+        _ = not_evaluable(
+            cx,
+            "control flow leaves the compile-time evaluation",
+            Some(x.span),
+            "cannot be evaluated here",
+        )?
+        return Ok(None)
+    }
+    Ok(Some(v))
+}

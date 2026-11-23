@@ -1,0 +1,431 @@
+// borrow_fn.returns: returned-borrow, fiber and self-store checks (split out of borrow_fn.charmi; pure move).
+
+import checkers.borrow.LoanId
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.NONE
+import checkers.borrow_fn.SINK_HOLDER
+import checkers.borrow_fn.block_of
+import checkers.borrow_fn.escape.holds_in
+import checkers.borrow_fn.held
+import checkers.borrow_fn.holds.carries_loans
+import checkers.borrow_fn.holds.transfer_holds
+import checkers.borrow_fn.liveness.error
+import checkers.borrow_fn.liveness.first_report
+import checkers.borrow_fn.liveness.local_name
+import checkers.borrow_fn.liveness.pname
+import checkers.borrow_fn.liveness.push_type
+import checkers.borrow_fn.liveness.quoted
+import checkers.borrow_fn.loan
+import checkers.borrow_fn.local_of
+import checkers.borrow_fn.operand_loans
+import checkers.borrow_fn.otype
+import checkers.borrow_fn.sadd
+import checkers.borrow_fn.sadd_loan
+import checkers.borrow_fn.shas
+import checkers.borrow_fn.shas_loan
+import checkers.linearity
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Inst
+import middle.cir.LocalKind
+import middle.cir.Operand
+import middle.cir.Proj
+import middle.cir.Terminator
+import sema.types.Ty
+import sema.types.Types
+import std.collections.List
+
+/// The loans among `loans` on this frame's own storage.
+fn frame_loans(k: &Fc, c: &Cir, loans: []LoanId, out: &mut List(LoanId)) Abort!void {
+    for lid in loans {
+        let l = loan(k, lid)?
+        if l.external() or c.has_deref(l.place) { continue }
+        out.push(lid)?
+    }
+    Ok()
+}
+
+/// Fill `returned_bad` (D-097, D-144, D-231) and check fiber results (D-394).
+pub fn collect_returned(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) Abort!void {
+    if k.f.frozen_result { return Ok() }
+    let recv = fiber_receiver(k, c, ts)?
+    defer var h = List(u64).init(k.alloc)
+    defer var hl = List(LoanId).init(k.alloc)
+    defer var bad = List(LoanId).init(k.alloc)
+    var oi: usize = 0
+    while oi < k.order.len() {
+        let bid = k.order[oi]
+        oi +%= 1
+        let bb = block_of(k, c, bid)?
+        let (v, tspan) = match bb.term {
+            Some(Terminator.Return(r)) => match r.value {
+                Some(v) => (v, r.span),
+                None => continue,
+            },
+            _ => continue,
+        }
+        let vty = otype(k, c, ts, v)?
+        if not carries_loans(k, ts, vty)? { continue }
+        holds_in(k, c, bid, &mut h)?
+        var i: u32 = 0
+        for inst in c.inst_list(&bb) {
+            let skip = match inst {
+                Inst.StorageDead(sd) => recv != NONE and sd.local.raw() == recv,
+                _ => false,
+            }
+            if not skip { transfer_holds(k, c, ts, &mut h, bid, i, &inst)? }
+            i +%= 1
+        }
+        hl.clear()
+        operand_loans(k, c, ts, &h, v, &mut hl)?
+        bad.clear()
+        frame_loans(k, c, &hl, &mut bad)?
+        for lid in bad.as_slice() { sadd_loan(&mut k.returned_bad, lid)? }
+        let span = if tspan.is_some() { tspan } else { linearity.fallback_span(c, &k.f, Some(&bb)) }
+        if bad.len() == 0 { check_fiber_result(k, c, ts, ds, &hl, span)? }
+    }
+    Ok()
+}
+
+/// B004 (D-394): a fiber's result may not borrow its closure's captures.
+fn check_fiber_result(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    hl: []LoanId,
+    span: ?Span,
+) Abort!void {
+    let recv = fiber_receiver(k, c, ts)?
+    if recv == NONE or span.is_none() { return Ok() }
+    var own: ?LoanId = None
+    for lid in hl {
+        if capture_storage_loan(k, c, ts, lid)? {
+            own = Some(lid)
+            break
+        }
+    }
+    let Some(own_lid) = own else { return Ok() }
+    if not first_report(k, "B004", recv as i64, span)? { return Ok() }
+    let cn = pname(k, c, ts, ds, loan(k, own_lid)?.place)?
+    let msg = ds.text("a fiber's result may not borrow its closure's captures")?
+    let m = ds.mark()
+    ds.push("the returned `")?
+    push_type(ds, ts, k.f.ret)?
+    ds.push("` may borrow the closure's capture `")?
+    ds.push_text(cn)?
+    ds.push("`")?
+    let label = ds.since(m)
+    let note = ds.text(
+        "the closure and its captures live on the fiber's stack, which is reused once the fiber ends (spec 7.4; decisions D-394)",
+    )?
+    let help = ds.text("return an owned value, or join what borrows the captures inside the fiber")?
+    let notes = [note]
+    let _ = ds.error_full("B004", msg, span, label, &[], &notes, Some(help))?
+    Ok()
+}
+
+/// The hidden receiver (`&Self`) of a fiber entry's call function (phase
+/// 6i, D-394), or NONE.
+pub fn fiber_receiver(k: &Fc, c: &Cir, ts: &Types) Abort!u32 {
+    let f = *c.func(k.fid)?
+    var fiber = false
+    for ti in c.u32_list(f.thread_entries) {
+        if c.threads.get(ti as usize) is Some(te) and te.fiber { fiber = true }
+    }
+    if not fiber or f.params.len == 0 { return Ok(NONE) }
+    let recv = *(c.u32_list(f.params).get(0) ?? return Ok(NONE))
+    let l = *(c.local(&f, cir.LocalId.try_from(recv)?) ?? return Ok(NONE))
+    match ts.kind(l.ty) {
+        Ty.Ref(_) => Ok(recv),
+        _ => Ok(NONE),
+    }
+}
+
+/// Loan `lid` is on the closure's own storage in a fiber entry (D-400).
+fn capture_storage_loan(k: &Fc, c: &Cir, ts: &Types, lid: LoanId) Abort!bool {
+    let recv = fiber_receiver(k, c, ts)?
+    let l = loan(k, lid)?
+    if recv == NONE or l.external() or l.place.local.raw() != recv { return Ok(false) }
+    let proj = c.proj_list(l.place)
+    match proj.get(0) {
+        Some(x) => match *x {
+            Proj.Deref => {},
+            _ => return Ok(false),
+        },
+        None => return Ok(false),
+    }
+    for i in 1..proj.len {
+        if proj.get(i) is Some(x) and *x is Proj.Deref {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+/// B003 (D-400): a fiber may not store a borrow of its closure's captures
+/// outside it.
+pub fn check_fiber_store(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    span: ?Span,
+) Abort!void {
+    if span.is_none() { return Ok() }
+    defer var sink = List(LoanId).init(k.alloc)
+    held(h, SINK_HOLDER, &mut sink)?
+    for lid in sink.as_slice() {
+        if shas_loan(&k.fiber_stored, lid) or not capture_storage_loan(k, c, ts, lid)? {
+            continue
+        }
+        sadd_loan(&mut k.fiber_stored, lid)?
+        let l = loan(k, lid)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        let msg = ds.text("a fiber may not store a borrow of its closure's captures outside it")?
+        let m = ds.mark()
+        ds.push("a borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` is stored in memory that outlives the fiber here")?
+        let label = ds.since(m)
+        let m2 = ds.mark()
+        ds.push("borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` created here")?
+        let ll = ds.since(m2)
+        let note = ds.text(
+            "the closure and its captures live on the fiber's stack, which is reused once the fiber ends (spec 7.4; decisions D-400)",
+        )?
+        let help = ds.text(
+            "capture a reference to data outside the fiber instead, or join what borrows the capture inside the fiber",
+        )?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        break
+    }
+    Ok()
+}
+
+/// B003 for each loan the instruction just stored into the memory it
+/// borrows (`note_self_store`, D-2140).
+pub fn check_self_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    span: ?Span,
+) Abort!void {
+    var i: usize = 0
+    while i < k.self_stores.len() {
+        let lid = k.self_stores[i]
+        i +%= 1
+        if shas_loan(&k.self_reported, lid) { continue }
+        sadd_loan(&mut k.self_reported, lid)?
+        let l = loan(k, lid)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        let owner = local_name(k, c, ds, l.place.local, "the reference")?
+        let m = ds.mark()
+        ds.push("a reference into `")?
+        ds.push_text(pn)?
+        ds.push("` cannot be stored in the value it points into")?
+        let msg = ds.since(m)
+        let m1 = ds.mark()
+        ds.push("stored behind `")?
+        ds.push_text(owner)?
+        ds.push("` here")?
+        let label = ds.since(m1)
+        let m2 = ds.mark()
+        ds.push("borrow of `")?
+        ds.push_text(pn)?
+        ds.push("` created here")?
+        let ll = ds.since(m2)
+        let note = ds.text(
+            "the value would refer to itself: once its owner moves it, the reference points to the old place (decisions D-2140)",
+        )?
+        let help = ds.text(
+            "store a position (an index or offset into the field) instead of a reference, or keep the data outside the struct",
+        )?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+    }
+    Ok()
+}
+
+/// B004 (spec 4.4, D-097): a returned value may hold only borrows derived
+/// from a parameter (from any number of them: decisions view-many-params).
+pub fn check_returned_borrows(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    v: Operand,
+    span0: ?Span,
+) Abort!void {
+    if k.f.frozen_result { return Ok() }
+    let vty = otype(k, c, ts, v)?
+    if not carries_loans(k, ts, vty)? { return Ok() }
+    defer var hl = List(LoanId).init(k.alloc)
+    operand_loans(k, c, ts, h, v, &mut hl)?
+    defer var bad = List(LoanId).init(k.alloc)
+    frame_loans(k, c, &hl, &mut bad)?
+    if bad.len() > 0 {
+        let l = loan(k, *bad.get(0)?)?
+        let loc = local_of(k, c, l.place.local)?
+        let pn = pname(k, c, ts, ds, l.place)?
+        var what = quoted(ds, pn)?
+        let lname = match loc.name {
+            Some(n) => ds.text(c.bytes(n))?,
+            None => ds.text("None")?,
+        }
+        let m = ds.mark()
+        match loc.kind {
+            LocalKind.Temp => {
+                ds.push(
+                    "the temporary lives in this function's frame, which ends when it returns; a shared borrow of a constant (`&5`, `&\"\"`, `&CONST`) is promoted to a static that outlives it, but not `&mut` or a computed value (`&(n + 1)`): declare a `const` to return it",
+                )?
+            },
+            LocalKind.Param => {
+                ds.push("`")?
+                ds.push_text(lname)?
+                ds.push(
+                    "` is a parameter: its value is a copy in this function's frame, which ends when it returns",
+                )?
+            },
+            LocalKind.User => {
+                ds.push("`")?
+                ds.push_text(lname)?
+                ds.push("` is a local of this function: it dies when the function returns")?
+            },
+        }
+        let note = ds.since(m)
+        if loc.kind is LocalKind.Temp {
+            what = ds.text("a temporary")?
+        }
+        // A returned closure (`impl fn(..)`, D-3030) that captured a local by reference says so.
+        let is_closure = ts.closure_of(vty).is_some()
+        let msg = if is_closure {
+            ds.text("the returned closure borrows a local of this function")?
+        } else {
+            ds.text("returned reference is not derived from a parameter")?
+        }
+        let m2 = ds.mark()
+        ds.push("the returned value may borrow ")?
+        ds.push_text(what)?
+        let label = ds.since(m2)
+        let m3 = ds.mark()
+        ds.push("borrows ")?
+        ds.push_text(what)?
+        ds.push(", dropped at the end of the function")?
+        let ll = ds.since(m3)
+        let help = if is_closure {
+            ds.text(
+                "capture the value itself (`fn |x| ..`, a copy or a move into the closure), or a reference the caller passed in; a closure cannot keep this function's locals alive after it returns (decisions D-3030)",
+            )?
+        } else {
+            let m4 = ds.mark()
+            ds.push("return the value itself, or an owned copy of what it views in ")?
+            ds.push_text(what)?
+            ds.push(" (a `String`, a `List`), or a reference derived from a reference parameter")?
+            ds.since(m4)
+        }
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B004",
+            l.place.local as i64,
+            span0,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        return Ok()
+    }
+    Ok()
+}
+
+/// B003 at a `return`: a temporary whose reference was stored outside the
+/// function (SINK, D-047).
+pub fn check_escaping_temps(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    h: []u64,
+    span: ?Span,
+) Abort!void {
+    defer var sink = List(LoanId).init(k.alloc)
+    held(h, SINK_HOLDER, &mut sink)?
+    for lid in sink.as_slice() {
+        let l = loan(k, lid)?
+        if l.external() or c.has_deref(l.place) or shas_loan(&k.returned_bad, lid) {
+            continue
+        }
+        let temp = match local_of(k, c, l.place.local)?.kind {
+            LocalKind.Temp => true,
+            _ => false,
+        }
+        if not temp { continue }
+        let msg = ds.text("temporary value does not live long enough")?
+        let label = ds.text(
+            "the function returns here while a reference to the temporary is still in use",
+        )?
+        let ll = ds.text("temporary borrowed here")?
+        let note = ds.text(
+            "the temporary lives in this function's frame, which ends when it returns",
+        )?
+        let help = ds.text("return the value itself, or store it in memory the caller owns")?
+        let notes = [note]
+        error(
+            k,
+            c,
+            ds,
+            "B003",
+            l.place.local as i64,
+            span,
+            msg,
+            label,
+            Some(l),
+            ll,
+            &notes,
+            Some(help),
+        )?
+        break
+    }
+    Ok()
+}

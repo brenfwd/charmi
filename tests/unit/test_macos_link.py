@@ -46,7 +46,7 @@ def dylibs(path: str) -> list[str]:
 @unittest.skipUnless(sys.platform == "darwin", "macOS only")
 class MacOSCFactsTests(unittest.TestCase):
     def test_fixed_layout_matches_the_sdk(self) -> None:
-        with open(os.path.join(ROOT, "charmc", "src", "targets.charmi"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "charmc", "src", "build", "targets.charmi"), encoding="utf-8") as f:
             m = re.search(r"MACOS_AARCH64_C_LAYOUT: \[_\]i64 = \[([0-9, ]+)\]", f.read())
         self.assertIsNotNone(m)
         want = [int(v) for v in m.group(1).split(",")]

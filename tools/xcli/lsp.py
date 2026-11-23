@@ -227,7 +227,7 @@ class Target:
     def __init__(self, spec: str):
         parts = spec.split(":")
         if len(parts) < 2 or not parts[1].isdigit():
-            sys.exit(f"x hover/def: expected FILE:LINE[:WORD] (e.g. charmc/src/types.charmi:2114:is_integer), got {spec}")
+            sys.exit(f"x hover/def: expected FILE:LINE[:WORD] (e.g. charmc/src/sema/types.charmi:2114:is_integer), got {spec}")
         self.path = os.path.abspath(resolve(parts[0]))
         self.line = int(parts[1])
         lines = read_lines(self.path)

@@ -1,0 +1,1637 @@
+// sema.ct.eval.quotes: split out of eval.charmi (pure move).
+
+import diagnostics.Abort
+import diagnostics.EMPTY
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast.Ast
+import frontend.lexer
+import sema.ct.canon
+import sema.ct.eval.Cx
+import sema.ct.eval.Lent
+import sema.ct.eval.NO_LABELS
+import sema.ct.eval.abort
+import sema.ct.eval.allocator.alloc
+import sema.ct.eval.allocator.slice_bytes
+import sema.ct.eval.bind
+import sema.ct.eval.bind_value
+import sema.ct.eval.charge
+import sema.ct.eval.check_alive
+import sema.ct.eval.ev_block_id
+import sema.ct.eval.eval
+import sema.ct.eval.expr
+import sema.ct.eval.fail
+import sema.ct.eval.fail1
+import sema.ct.eval.flowing
+import sema.ct.eval.get_local
+import sema.ct.eval.intrinsics.arg_values
+import sema.ct.eval.intrinsics.msg3
+import sema.ct.eval.intrinsics.name_in
+import sema.ct.eval.intrinsics.name_of
+import sema.ct.eval.intrinsics.none_of
+import sema.ct.eval.intrinsics.nstr
+import sema.ct.eval.intrinsics.some_of
+import sema.ct.eval.intrinsics.starts
+import sema.ct.eval.intrinsics.val_at
+import sema.ct.eval.leave
+import sema.ct.eval.lens
+import sema.ct.eval.loop_flow
+import sema.ct.eval.msg
+import sema.ct.eval.new_object
+import sema.ct.eval.plural
+import sema.ct.eval.push_i64
+import sema.ct.eval.read
+import sema.ct.eval.run_expr
+import sema.ct.eval.run_id
+import sema.ct.eval.run_local
+import sema.ct.eval.sat_mul
+import sema.ct.eval.slice_of
+import sema.ct.eval.string_obj
+import sema.ct.eval.tick
+import sema.ct.eval.write
+import sema.ct.memory
+import sema.ct.value
+import sema.ct.value.ObjId
+import sema.ct.value.ROOT
+import sema.ct.value.VSlice
+import sema.ct.value.Value
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExpr
+import sema.hir.IdRun
+import sema.hir.LocalId
+import sema.hir.Opaque
+import sema.macros
+import sema.macros.Code
+import sema.macros.CodeVal
+import sema.macros.Tree
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import support.bigint.Int
+import support.ids.TypeId
+import support.pyfloat
+import support.pyfmt
+
+// ---------------------------------------------------------------------------
+// Quotes and code values (phase 8q item 2; comptime.py 2935-3424, META_TABLE)
+//
+// A code value is `Value.Code(Opaque { kind, i })`: kind OPQ_TOKENS (an
+// `MTokens` id of `cx.code`), OPQ_TOK (an `MTok` id), OPQ_GROUP (an `MGroup`
+// id), OPQ_AST (an index of `Code.asts`), OPQ_SPAN (an index of
+// `Code.spans`).
+
+pub const OPQ_TOKENS: u8 = 1
+pub const OPQ_TOK: u8 = 2
+pub const OPQ_GROUP: u8 = 3
+pub const OPQ_AST: u8 = 4
+pub const OPQ_SPAN: u8 = 5
+
+pub const TOKEN_CELLS: i64 = 16
+
+fn opq(kind: u8, i: u32) Value { Value.Code(hir.Opaque { kind: kind, i: i }) }
+
+/// The code value `v` as macros' `CodeVal`.
+pub fn code_val(cx: &Cx, v: Value) Abort!CodeVal {
+    let Value.Code(o) = v else { return Err(Abort.Internal) }
+    if o.kind == OPQ_TOKENS { return Ok(CodeVal.Tokens(o.i)) }
+    if o.kind == OPQ_TOK { return Ok(CodeVal.Tok(o.i)) }
+    if o.kind == OPQ_GROUP { return Ok(CodeVal.Group(o.i)) }
+    if o.kind == OPQ_AST {
+        return Ok(CodeVal.Ast(*cx.code.asts.get(o.i as usize)?))
+    }
+    if o.kind == OPQ_SPAN {
+        return Ok(CodeVal.Span(*cx.code.spans.get(o.i as usize)?))
+    }
+    Err(Abort.Internal)
+}
+
+fn ast_value(cx: &mut Cx, a: macros.MAst) Abort!Value {
+    Ok(opq(OPQ_AST, cx.code.add_ast(a)?))
+}
+
+pub fn span_value(cx: &mut Cx, sp: Span) Abort!Value {
+    Ok(opq(OPQ_SPAN, cx.code.add_span(sp)?))
+}
+
+fn tree_of(v: Value) Abort!Tree {
+    match v {
+        Value.Code(o) => {
+            if o.kind == OPQ_TOK { return Ok(macros.tok_tree(o.i)) }
+            if o.kind == OPQ_GROUP { return Ok(macros.group_tree(o.i)) }
+            Err(Abort.Internal)
+        },
+        _ => Err(Abort.Internal),
+    }
+}
+
+fn tree_code(t: Tree) Value { if t.group { opq(OPQ_GROUP, t.id) } else { opq(OPQ_TOK, t.id) } }
+
+pub fn tokens_id(v: Value) Abort!u32 {
+    match v {
+        Value.Code(o) => if o.kind == OPQ_TOKENS { Ok(o.i) } else { Err(Abort.Internal) },
+        _ => Err(Abort.Internal),
+    }
+}
+
+fn mast_of(cx: &Cx, v: Value) Abort!macros.MAst {
+    match code_val(cx, v)? {
+        CodeVal.Ast(a) => Ok(a),
+        _ => Err(Abort.Internal),
+    }
+}
+
+pub fn ev_meta_value(m: hir.HMetaValue) Value { Value.Code(m.value) }
+
+fn qpart(cx: &Cx, i: u32) Abort!hir.HQuotePart {
+    match cx.h.qparts.get(i as usize) {
+        Some(p) => Ok(*p),
+        None => Err(Abort.Internal),
+    }
+}
+
+pub fn ev_quote(cx: &mut Cx, x: &HExpr, q: hir.HQuote) Abort!Value {
+    let out = cx.code.new_list()?
+    if not emit_parts(cx, q.parts, out, x.span)? { return Ok(Value.Void) }
+    let v = macros.tokens_of_list(cx.code, out, true, x.span)?
+    Ok(opq(OPQ_TOKENS, v))
+}
+
+@recursive(max_depth = 4096)
+fn emit_parts(cx: &mut Cx, parts: IdRun, out: u32, span: Span) Abort!bool {
+    _ = charge(cx, parts.len as i64, Some(span))?
+    var k: u32 = 0
+    while k < parts.len {
+        let pid = run_id(cx, parts, k)
+        match qpart(cx, pid)? {
+            hir.HQuotePart.Tok(t) => cx.code.list_push(out, macros.tok_tree(t.tok.i))?,
+            hir.HQuotePart.Group(g) => {
+                let inner = cx.code.new_list()?
+                if not emit_parts(cx, g.parts, inner, span)? { return Ok(false) }
+                let ot = *cx.tk.get(g.open_tok.i)?
+                let ct = *cx.tk.get(g.close_tok.i)?
+                let toks = macros.tokens_of_list(cx.code, inner, true, ot.span)?
+                let dn = name_of(cx, g.delim)
+                let delim = macros.name_index(&macros.DELIM_NAMES, nstr(&dn))
+                let d = u8.try_from(delim) ?? 3
+                let gid = macros.new_group(
+                    cx.code,
+                    d,
+                    toks,
+                    g.open_tok.i,
+                    g.close_tok.i,
+                    ot.span,
+                    ct.span,
+                    ot.nl_before,
+                    EMPTY,
+                )?
+                cx.code.list_push(out, macros.group_tree(gid))?
+            },
+            hir.HQuotePart.Splice(sp) => {
+                let v = eval(cx, sp.expr)?
+                if flowing(cx) { return Ok(false) }
+                splice_into(cx, out, v, sp)?
+            },
+            hir.HQuotePart.Repeat(r) => {
+                if not emit_repeat(cx, r, out, span)? { return Ok(false) }
+            },
+        }
+        if flowing(cx) { return Ok(false) }
+        k +%= 1
+    }
+    Ok(true)
+}
+
+fn splice_into(cx: &mut Cx, out: u32, v: Value, p: hir.HQuoteSplice) Abort!void {
+    let first = cx.code.list_len(out)
+    let kn = name_of(cx, p.kind)
+    let kind = nstr(&kn)
+    match kind {
+        "tokens" => {
+            let t = tokens_id(v)?
+            let n = cx.code.length(t)
+            _ = charge(cx, n as i64, Some(p.span))?
+            for k in 0..n {
+                let tr = cx.code.tree(t, k)?
+                cx.code.list_push(out, tr)?
+            }
+        },
+        "tree" => {
+            let pay = match v {
+                Value.Enum(e) => cx.ev.vals.enum_of(e).payload,
+                _ => return Err(Abort.Internal),
+            }
+            cx.code.list_push(out, tree_of(pay)?)?
+        },
+        "type" => {
+            let Value.Type(t) = v else { return Err(Abort.Internal) }
+            cx.code.list_push(out, type_tree(cx, t, p.span)?)?
+        },
+        "ast" => {
+            var a = mast_of(cx, v)?
+            let g = macros.ast_group(cx.ds, cx.tk, cx.code, &mut a, p.span)?
+            let t = macros.with_nl(cx.tk, cx.code, macros.group_tree(g), p.nl_before)?
+            cx.code.list_push(out, t)?
+            return Ok()
+        },
+        _ => {
+            cx.code.list_push(out, tree_of(v)?)?
+        },
+    }
+    if cx.code.list_len(out) > first {
+        let t0 = cx.code.list_at(out, first)?
+        let t1 = macros.with_nl(cx.tk, cx.code, t0, p.nl_before)?
+        cx.code.list_set(out, first, t1)?
+    }
+    Ok()
+}
+
+/// The identifier a spliced type `$T` becomes (gap 3): the type's name as
+/// its text, in a context in which it names exactly `t`.
+fn type_tree(cx: &mut Cx, t: TypeId, span: Span) Abort!Tree {
+    defer var b = List(u8).init(cx.ds.alloc())
+    if not type_name(cx, span, t, &mut b)? { b.extend_from_slice("type")? }
+    let ctx = cx.host.type_ctx(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        t,
+        b.as_slice(),
+        span,
+    )?
+    let text = cx.ds.text(&b)?
+    let id = cx.tk.add(lexer.token(lexer.Kind.Ident, 0, text, span, lexer.Value.None, false))?
+    Ok(macros.tok_tree(macros.new_tok(cx.code, id, ctx)?))
+}
+
+fn local_name(cx: &Cx, l: LocalId) Text {
+    match cx.h.locals.get(l) {
+        Some(x) => x.name,
+        None => EMPTY,
+    }
+}
+
+@recursive(max_depth = 4096)
+fn emit_repeat(cx: &mut Cx, p: hir.HQuoteRepeat, out: u32, span: Span) Abort!bool {
+    defer var seqs = List(VSlice).init(cx.ds.alloc())
+    repeat_in(cx, p, out, span, &mut seqs)
+}
+
+@recursive(max_depth = 4096)
+fn repeat_in(
+    cx: &mut Cx,
+    p: hir.HQuoteRepeat,
+    out: u32,
+    span: Span,
+    seqs: &mut List(VSlice),
+) Abort!bool {
+    for k in 0..p.drivers.len {
+        let d = run_expr(cx, p.drivers, k)?
+        let v = eval(cx, d)?
+        if flowing(cx) { return Ok(false) }
+        match v {
+            Value.Agg(a) => {
+                let dx = expr(cx, d)?
+                let name = cx.ds.text("the repeated array")?
+                let holder = new_object(cx, dx.ty, v, name, Some(p.open_span))? ?? return Ok(false)
+                let n = cx.ev.vals.agg_of(a).len
+                seqs.push(VSlice { obj: holder, path: ROOT, start: 0, length: n as i64 })?
+            },
+            _ => {
+                let s = slice_of(cx, v)
+                seqs.push(s)?
+            },
+        }
+    }
+    let n = seqs.get(0)?.length
+    for j in 1..seqs.len() {
+        let sj = *seqs.get(j)?
+        if sj.length != n {
+            let a = local_name(cx, run_local(cx, p.elems, 0)?)
+            let b = local_name(cx, run_local(cx, p.elems, u32.try_from(j) ?? 0)?)
+            let m = cx.ds.text("the slices of this repetition have different lengths")?
+            let l = cx.ds.text("repeats over all of them at once")?
+            let mk = cx.ds.mark()
+            cx.ds.push("`")?
+            cx.ds.push_text(a)?
+            cx.ds.push("` has ")?
+            push_i64(cx, n)?
+            cx.ds.push(" element")?
+            cx.ds.push(plural(n))?
+            cx.ds.push(", `")?
+            cx.ds.push_text(b)?
+            cx.ds.push("` has ")?
+            push_i64(cx, sj.length)?
+            let note = cx.ds.since(mk)
+            let h = cx.ds.text(
+                "every comptime slice a `$( ... )*` names is iterated in step; give them one length, or repeat over one of them (decisions D-172)",
+            )?
+            let notes = [note]
+            _ = fail(cx, "M004", m, Some(p.open_span), l, &notes, Some(h), NO_LABELS, true)?
+            return Ok(false)
+        }
+    }
+    if n == 0 { return Ok(true) }
+    defer var objs = List(ObjId).init(cx.ds.alloc())
+    for q in 0..seqs.len() {
+        let sq = *seqs.get(q)?
+        let el = run_local(cx, p.elems, u32.try_from(q) ?? 0)?
+        if not check_alive(cx, sq.obj?, Some(p.open_span))? or
+            not bind(cx, el, Value.Void, Some(p.open_span))? {
+            return Ok(false)
+        }
+        objs.push(get_local(cx, el)?)?
+    }
+    let (base_o, base_d) = lens(cx)
+    var i: i64 = 0
+    while i < n {
+        for q2 in 0..seqs.len() {
+            let sl = *seqs.get(q2)?
+            let path = cx.ev.vals.path_add(sl.path, sl.start +% i)?
+            let val = read(cx, sl.obj?, path, Some(p.open_span))?
+            if flowing(cx) {
+                return Ok(false)
+            }
+            let o = *objs.get(q2)?
+            if cx.ev.vals.obj_mut(o) is Some(mo) {
+                mo.value = val
+            }
+        }
+        let ok = emit_parts(cx, p.parts, out, span)?
+        leave(cx, base_o, base_d)?
+        if not ok or flowing(cx) {
+            return Ok(false)
+        }
+        i +%= 1
+        if not tick(cx, Some(p.close_span))? {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+pub fn ev_meta(cx: &mut Cx, x: &HExpr, m: hir.HMeta) Abort!Value {
+    var vals = List(Value).init(cx.ds.alloc())
+    let ok = arg_values(cx, m.args, &mut vals)
+    let r = match ok {
+        Ok(true) => meta_dispatch(cx, x, m, &vals),
+        Ok(false) => Ok(Value.Void),
+        Err(e) => Err(e),
+    }
+    vals.deinit()
+    r
+}
+
+fn meta_dispatch(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    let opn = name_of(cx, m.op)
+    let op = nstr(&opn)
+    match op {
+        "tokens.len" => return meta_tokens_len(cx, vals),
+        "tokens.get" => return meta_tokens_get(cx, x, vals),
+        "tokens.slice" => return meta_tokens_slice(cx, x, vals),
+        "tokens.concat" => return meta_tokens_concat(cx, x, vals),
+        "tokens.push" => return meta_tokens_push(cx, x, vals),
+        "tokens.span" => return meta_tokens_span(cx, x, vals),
+        "tokens.parse" => return meta_tokens_parse(cx, x, m, vals),
+        "tokens.to_text" | "token.to_text" | "group.to_text" | "ast.to_text" => {
+            return meta_to_text(cx, x, vals)
+        },
+        _ => {},
+    }
+    if starts(op, "token.") { return meta_token_member(cx, x, op, vals) }
+    if starts(op, "group.") { return meta_group_member(cx, x, op, vals) }
+    if starts(op, "span.") { return meta_span_member(cx, op, vals) }
+    if starts(op, "ast.") { return meta_ast_member(cx, x, op, vals) }
+    match op {
+        "meta.lit" => return meta_lit(cx, x, m, vals),
+        "meta.ast.lit" => return meta_ast_lit(cx, x, m, vals),
+        "meta.ast.binary" => return meta_ast_binary(cx, x, m, vals),
+        "meta.ast.field" => return meta_ast_field(cx, x, m, vals),
+        "meta.ident" => return meta_ident(cx, x, vals),
+        "meta.ident_at" => return meta_ident_at(cx, x, vals),
+        "meta.gensym" => return meta_gensym(cx, x, vals),
+        "meta.concat" => return meta_concat(cx, x, vals),
+        "meta.fmt" => return meta_fmt(cx, x, m, vals),
+        "meta.name" => return meta_name(cx, x, vals),
+        "meta.annotation.of_type" => return meta_annotation(cx, x, vals, false),
+        "meta.annotation.of_field" => return meta_annotation(cx, x, vals, true),
+        _ => {},
+    }
+    let msg_t = msg3(cx, "`", op, "` cannot be evaluated at compile time")?
+    fail1(cx, "C008", msg_t, Some(x.span), "unknown operation", None)
+}
+
+fn meta_tokens_len(cx: &mut Cx, vals: []Value) Abort!Value {
+    let t = tokens_id(val_at(vals, 0))?
+    cx.ev.vals.int(cx.code.length(t) as i128)
+}
+
+fn enum_arg(cx: &Cx, ty: TypeId, k: u32) TypeId {
+    match cx.ts.enum_of(ty) {
+        Some(e) => if k < e.args.len { cx.ts.elem(e.args, k) } else { types.VOID },
+        None => types.VOID,
+    }
+}
+
+fn tree_value(cx: &mut Cx, tt: TypeId, t: Tree) Abort!Value {
+    cx.ev.vals.enum_(tt, if t.group { 1 } else { 0 }, tree_code(t))
+}
+
+fn int_arg(v: Value) ?i64 {
+    match v {
+        Value.Int(i) => i.to_i64(),
+        _ => None,
+    }
+}
+
+fn meta_tokens_get(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let t = tokens_id(val_at(vals, 0))?
+    let i = int_arg(val_at(vals, 1)) ?? -1
+    let n = cx.code.length(t) as i64
+    if i >= 0 and i < n {
+        let tr = cx.code.tree(t, u32.try_from(i) ?? 0)?
+        let tt = enum_arg(cx, x.ty, 0)
+        let tv = tree_value(cx, tt, tr)?
+        return some_of(cx, x.ty, tv)
+    }
+    none_of(cx, x.ty)
+}
+
+fn meta_tokens_slice(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let t = tokens_id(val_at(vals, 0))?
+    let a = int_arg(val_at(vals, 1)) ?? -1
+    let b = int_arg(val_at(vals, 2)) ?? -1
+    let n = cx.code.length(t) as i64
+    if 0 <= a and a <= b and b <= n {
+        let s = macros.sliced(cx.code, t, u32.try_from(a) ?? 0, u32.try_from(b) ?? 0, true, x.span)?
+        return some_of(cx, x.ty, opq(OPQ_TOKENS, s))
+    }
+    none_of(cx, x.ty)
+}
+
+fn meta_tokens_concat(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let a = tokens_id(val_at(vals, 0))?
+    let b = tokens_id(val_at(vals, 1))?
+    let cost = macros.concat_cost(cx.code, a, b) as i64
+    if not charge(cx, cost, Some(x.span))? { return Ok(Value.Void) }
+    let r = macros.concat(cx.code, a, b)?
+    if cx.code.length(r) == 0 {
+        let none: [_]Tree = []
+        return Ok(opq(OPQ_TOKENS, macros.tokens_of(cx.code, &none, true, x.span)?))
+    }
+    Ok(opq(OPQ_TOKENS, r))
+}
+
+fn meta_tokens_push(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let Value.Ref(r) = val_at(vals, 0) else { return Err(Abort.Internal) }
+    let pay = match val_at(vals, 1) {
+        Value.Enum(e) => cx.ev.vals.enum_of(e).payload,
+        _ => return Err(Abort.Internal),
+    }
+    if not check_alive(cx, r.obj, Some(x.span))? { return Ok(Value.Void) }
+    let cur = read(cx, r.obj, r.path, Some(x.span))?
+    if flowing(cx) { return Ok(Value.Void) }
+    let t = tokens_id(cur)?
+    let nv = macros.appended(cx.code, t, tree_of(pay)?)?
+    write(cx, r.obj, r.path, opq(OPQ_TOKENS, nv), Some(x.span))?
+    Ok(Value.Void)
+}
+
+fn meta_tokens_span(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let t = tokens_id(val_at(vals, 0))?
+    let sp = macros.tokens_span(cx.tk, cx.code, t, x.span)
+    span_value(cx, sp)
+}
+
+fn charge_walk(cx: &mut Cx, v: Value, span: Span) Abort!bool {
+    var cv = code_val(cx, v)?
+    let n = macros.value_size(cx.code, &mut cv)?
+    charge(cx, sat_mul(n, TOKEN_CELLS), Some(span))
+}
+
+fn bytes_val(cx: &mut Cx, data: []u8) Abort!Value {
+    let t = cx.ds.text(data)?
+    let o = string_obj(cx, t)?
+    Ok(Value.Slice(VSlice { obj: o, path: ROOT, start: 0, length: i64.try_from(data.len) ?? 0 }))
+}
+
+fn ast_kind_of(cx: &Cx, kind: Text) u8 {
+    let kn = name_of(cx, kind)
+    let i = macros.name_index(&types.AST_KIND_NAMES, nstr(&kn))
+    u8.try_from(i) ?? 0
+}
+
+fn meta_tokens_parse(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    let v = val_at(vals, 0)
+    let t = tokens_id(v)?
+    if not charge_walk(cx, v, x.span)? { return Ok(Value.Void) }
+    let kind = ast_kind_of(cx, m.kind)
+    match macros.parse_tokens(cx.ds, cx.tk, cx.code, t, kind, x.span, false, x.span)? {
+        macros.Parsed.Ok(a) => {
+            let av = ast_value(cx, a)?
+            cx.ev.vals.enum_(x.ty, types.OK_VARIANT as i64, av)
+        },
+        macros.Parsed.Fail(f) => {
+            let pe = enum_arg(cx, x.ty, 1)
+            let sv = span_value(cx, f.span)?
+            errdefer var mb = List(u8).init(cx.ds.alloc())
+            mb.extend_from_slice(cx.ds.get_text(f.message))?
+            let mv = bytes_val(cx, &mb)?
+            mb.deinit()
+            let elems = [sv, mv]
+            let agg = cx.ev.vals.agg(pe, &elems)?
+            cx.ev.vals.enum_(x.ty, types.ERR_VARIANT as i64, agg)
+        },
+    }
+}
+
+fn meta_to_text(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let v = val_at(vals, 0)
+    if not charge_walk(cx, v, x.span)? { return Ok(Value.Void) }
+    defer var text = List(u8).init(cx.ds.alloc())
+    match code_val(cx, v)? {
+        CodeVal.Tokens(t) => macros.to_text(cx.ds, cx.tk, cx.code, t, &mut text)?,
+        CodeVal.Ast(a) => {
+            var a2 = a
+            let t = macros.ast_to_tokens(cx.code, &mut a2)?
+            macros.to_text(cx.ds, cx.tk, cx.code, t, &mut text)?
+        },
+        CodeVal.Tok(i) => macros.tree_text(cx.ds, cx.tk, cx.code, macros.tok_tree(i), &mut text)?,
+        CodeVal.Group(i) => macros.tree_text(
+            cx.ds,
+            cx.tk,
+            cx.code,
+            macros.group_tree(i),
+            &mut text,
+        )?,
+        CodeVal.Span(_) => {},
+    }
+    let n = i64.try_from(text.len()) ?? 0
+    if not charge(cx, n, Some(x.span))? {
+        return Ok(Value.Void)
+    }
+    bytes_val(cx, &text)
+}
+
+fn meta_token_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
+    let CodeVal.Tok(mid) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
+    let tok = macros.lex_tok(cx.tk, cx.code, mid)?
+    match op {
+        "token.kind" => {
+            let kname = macros.lexer_kind_name(tok.kind)
+            let i = macros.name_index(&macros.TOKEN_KIND_NAMES, kname)
+            return cx.ev.vals.enum_(x.ty, i, Value.Uninit)
+        },
+        "token.text" => {
+            defer var b = List(u8).init(cx.ds.alloc())
+            b.extend_from_slice(cx.ds.get_text(tok.text))?
+            let r = bytes_val(cx, &b)
+            return r
+        },
+        "token.span" => return span_value(cx, tok.span),
+        _ => {},
+    }
+    Ok(Value.Bool(tok.escaped))
+}
+
+fn meta_group_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
+    let CodeVal.Group(gid) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
+    let g = *cx.code.group(gid)?
+    if op == "group.delim" { return cx.ev.vals.enum_(x.ty, g.delim as i64, Value.Uninit) }
+    if op == "group.tokens" { return Ok(opq(OPQ_TOKENS, g.tokens)) }
+    let gs = macros.group_span(cx.code, gid)
+    span_value(cx, gs)
+}
+
+fn meta_span_member(cx: &mut Cx, op: []u8, vals: []Value) Abort!Value {
+    let CodeVal.Span(sp) = code_val(cx, val_at(vals, 0))? else { return Err(Abort.Internal) }
+    let (line, col) = cx.ds.line_col(sp.file, sp.start)
+    if op == "span.line" { return cx.ev.vals.int(line as i128) }
+    if op == "span.col" { return cx.ev.vals.int(col as i128) }
+    defer var b = List(u8).init(cx.ds.alloc())
+    b.extend_from_slice(macros.file_name(cx.ds, sp.file))?
+    bytes_val(cx, &b)
+}
+
+fn mtok_value(cx: &mut Cx, x: &HExpr, t: ?u32) Abort!Value {
+    match t {
+        Some(i) => some_of(cx, x.ty, opq(OPQ_TOK, i)),
+        None => none_of(cx, x.ty),
+    }
+}
+
+fn meta_ast_member(cx: &mut Cx, x: &HExpr, op: []u8, vals: []Value) Abort!Value {
+    var a = mast_of(cx, val_at(vals, 0))?
+    match op {
+        "ast.kind_of" => {
+            let kname = macros.node_kind_name(&cx.code.frag_ast, a.node)
+            let i = macros.name_index(&macros.NODE_KIND_NAMES, kname)
+            return cx.ev.vals.enum_(x.ty, i, Value.Uninit)
+        },
+        "ast.span" => {
+            let asp = macros.ast_span(cx.code, &a)
+            return span_value(cx, asp)
+        },
+        "ast.children" => {
+            let ac = match cx.ts.kind(x.ty) {
+                Ty.Slice(p) => p.to,
+                _ => return Err(Abort.Internal),
+            }
+            defer var kids = List(macros.MAst).init(cx.ds.alloc())
+            macros.children(&cx.code.frag_ast, cx.code, &a, &mut kids)?
+            let n = i64.try_from(kids.len()) ?? 0
+            if not charge(cx, sat_mul(n, TOKEN_CELLS), Some(x.span))? {
+                return Ok(Value.Void)
+            }
+            defer var values = List(Value).init(cx.ds.alloc())
+            for c in kids.as_slice() {
+                let av = ast_value(cx, c)?
+                let ev = cx.ev.vals.enum_(ac, c.kind as i64, av)?
+                values.push(ev)?
+            }
+            kids.deinit()
+            let r = memory.static_slice(cx.ds, &mut cx.ev.vals, cx.ts, ac, &values)
+            return r
+        },
+        "ast.to_tokens" => {
+            return Ok(opq(OPQ_TOKENS, macros.ast_to_tokens(cx.code, &mut a)?))
+        },
+        "ast.as_ident" => {
+            let t = macros.as_ident(&cx.code.frag_ast, cx.code, &a)
+            return mtok_value(cx, x, t)
+        },
+        "ast.as_lit" => {
+            let t = macros.as_lit(cx.ds, cx.tk, &cx.code.frag_ast, cx.code, &a)
+            return mtok_value(cx, x, t)
+        },
+        _ => {},
+    }
+    let node_ty = enum_arg(cx, x.ty, 0)
+    if op == "ast.as_call" {
+        var callee = a
+        defer var args = List(macros.MAst).init(cx.ds.alloc())
+        if not macros.as_call(&cx.code.frag_ast, cx.code, &a, &mut callee, &mut args)? {
+            return none_of(cx, x.ty)
+        }
+        let args_ty = cx.ts.field_ty(node_ty, 1)
+        let elem = match cx.ts.kind(args_ty) {
+            Ty.Slice(p) => p.to,
+            _ => types.VOID,
+        }
+        errdefer var vs = List(Value).init(cx.ds.alloc())
+        for c in args.as_slice() { vs.push(ast_value(cx, c)?)? }
+        args.deinit()
+        let sl = memory.static_slice(cx.ds, &mut cx.ev.vals, cx.ts, elem, &vs)?
+        vs.deinit()
+        let cv = ast_value(cx, callee)?
+        let fields = [cv, sl]
+        let agg = cx.ev.vals.agg(node_ty, &fields)?
+        return some_of(cx, x.ty, agg)
+    }
+    if op == "ast.as_binary" {
+        return match macros.as_binary(&cx.code.frag_ast, cx.code, &a)? {
+            Some((o, l, r)) => {
+                let lv = ast_value(cx, l)?
+                let rv = ast_value(cx, r)?
+                let fields = [opq(OPQ_TOK, o), lv, rv]
+                let agg = cx.ev.vals.agg(node_ty, &fields)?
+                some_of(cx, x.ty, agg)
+            },
+            None => none_of(cx, x.ty),
+        }
+    }
+    match macros.as_field(&cx.code.frag_ast, cx.code, &a)? {
+        Some((b, n)) => {
+            let bv = ast_value(cx, b)?
+            let fields = [bv, opq(OPQ_TOK, n)]
+            let agg = cx.ev.vals.agg(node_ty, &fields)?
+            some_of(cx, x.ty, agg)
+        },
+        None => none_of(cx, x.ty),
+    }
+}
+
+/// The bytes of a `[]u8` / `&[N]u8` argument (false: not bytes).
+pub fn arg_bytes(cx: &mut Cx, v: Value, out: &mut List(u8)) Abort!bool {
+    let s = match v {
+        Value.Slice(s) => s,
+        Value.Ref(_) => slice_of(cx, v),
+        _ => return Ok(false),
+    }
+    canon.slice_bytes(&mut cx.ev.vals, s, out)
+}
+
+// -- comptime strings (std.meta.concat / fmt / name, D-1751) ------------------
+
+/// `text` as a new comptime `[]u8`, charged to the evaluation's memory.
+fn ct_string(cx: &mut Cx, x: &HExpr, text: []u8) Abort!Value {
+    if not charge(cx, i64.try_from(text.len) ?? 0, Some(x.span))? { return Ok(Value.Void) }
+    bytes_val(cx, text)
+}
+
+/// `std.meta.concat(a, b)`: `a` then `b`.
+fn meta_concat(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    defer var out = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut out)?
+    _ = arg_bytes(cx, val_at(vals, 1), &mut out)?
+    ct_string(cx, x, &out)
+}
+
+/// `std.meta.name(T)`: `T.name`, which a member of `T` named `name`
+/// cannot hide (D-1752).
+fn meta_name(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    let Value.Type(ty) = val_at(vals, 0) else { return Err(Abort.Internal) }
+    defer var out = List(u8).init(cx.ds.alloc())
+    if not type_name(cx, x.span, ty, &mut out)? { return Ok(abort(cx)) }
+    ct_string(cx, x, &out)
+}
+
+/// T062 for reading the annotation `ann` that is not marked `@annotation`:
+/// an unrelated struct would read `None` everywhere (D-3016).
+fn unmarked_annotation(cx: &mut Cx, x: &HExpr, ann: TypeId) Abort!Value {
+    defer var tn = List(u8).init(cx.ds.alloc())
+    if not type_name(cx, x.span, ann, &mut tn)? { return Ok(abort(cx)) }
+    let msg = msg3(
+        cx,
+        "`",
+        tn.as_slice(),
+        "` is not an annotation type: it is not marked `@annotation`",
+    )?
+    defer var hb = List(u8).init(cx.ds.alloc())
+    hb.extend_from_slice("pass the annotation type written `@name(..)` on the field, or mark `")?
+    hb.extend_from_slice(&tn)?
+    hb.extend_from_slice("` with `@annotation` (decisions D-3016)")?
+    let help = cx.ds.text(&hb)?
+    fail1(cx, "T062", msg, Some(x.span), "not an annotation type", Some(help))
+}
+
+/// `std.meta.annotation.of_type(T, A)` / `.of_field(T, name, A)`
+/// (D-1760): the `A` written on `T` or on its field `name`, as `?A`.
+fn meta_annotation(cx: &mut Cx, x: &HExpr, vals: []Value, on_field: bool) Abort!Value {
+    let Value.Type(owner) = val_at(vals, 0) else { return Err(Abort.Internal) }
+    defer var field = List(u8).init(cx.ds.alloc())
+    var ann_at: usize = 1
+    if on_field {
+        if not arg_bytes(cx, val_at(vals, 1), &mut field)? { return Ok(abort(cx)) }
+        ann_at = 2
+    }
+    let Value.Type(ann) = val_at(vals, ann_at) else { return Err(Abort.Internal) }
+    if not cx.ts.is_annotation_type(ann) { return unmarked_annotation(cx, x, ann) }
+    if on_field and not has_field(cx, owner, &field) {
+        // A misspelled name would read as "no annotation" (N003, D-1760).
+        defer var tn = List(u8).init(cx.ds.alloc())
+        if not type_name(cx, x.span, owner, &mut tn)? { return Ok(abort(cx)) }
+        let is_enum = cx.ts.enum_of(owner).is_some()
+        tn.extend_from_slice(if is_enum { "` has no variant `" } else { "` has no field `" })?
+        tn.extend_from_slice(&field)?
+        let msg = msg3(cx, "`", &tn, "`")?
+        let help = cx.ds.text(
+            "pass a name from `T.fields` (`T.variants` for an enum), or read a row's annotation with `f.annotation(A)` (decisions D-1760, D-3311)",
+        )?
+        let label = if is_enum { "no such variant" } else { "no such field" }
+        return fail1(cx, "N003", msg, Some(x.span), label, Some(help))
+    }
+    match cx.host.annotation(owner, &field, ann) {
+        Some(v) => some_of(cx, x.ty, v),
+        None => none_of(cx, x.ty),
+    }
+}
+
+/// `owner` is a struct with a field named `name`, an enum with a variant
+/// named `name` (D-3311), or a tuple.
+fn has_field(cx: &Cx, owner: TypeId, name: []u8) bool {
+    if cx.ts.enum_of(owner).is_some() { return cx.ts.variant_index(owner, name).is_some() }
+    match cx.ts.struct_of(owner) {
+        Some(st) => {
+            for f in st.fields.as_slice() {
+                if cx.ts.text(f.name) == name { return true }
+            }
+            false
+        },
+        // A tuple's rows are named `0`, `1`, ..: they carry no annotations.
+        None => cx.ts.kind(owner) is Ty.Tuple(_),
+    }
+}
+
+/// Appends the reflected name of `ty` (`T.name`) to `out`; false when
+/// reflection reported an error.
+fn type_name(cx: &mut Cx, span: Span, ty: TypeId, out: &mut List(u8)) Abort!bool {
+    let member = cx.ds.text("name")?
+    let found = cx.host.reflect_dynamic(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        member,
+        ty,
+        None,
+        hir.NO_OPAQUE,
+        span,
+    )?
+    match found {
+        Some(v) => arg_bytes(cx, v, out),
+        None => Ok(false),
+    }
+}
+
+/// `std.meta.text.fmt(f, args)`: `f` with each `{}` replaced by the next value of
+/// `args` (a tuple, or one value), `{{` / `}}` by a brace.  A value shows as
+/// its bytes (`[]u8`), in decimal (integers), `true` / `false`, or its name
+/// (a `type`); anything else, a count mismatch or another `{..}` is C012.
+fn meta_fmt(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    defer var f = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut f)?
+    let args = val_at(vals, 1)
+    // A tuple's own type: the static one can be wider in comptime-only code.
+    let args_ty = match args {
+        Value.Agg(a) => cx.ev.vals.agg_of(a).ty,
+        _ => expr(cx, run_expr(cx, m.args, 1)?)?.ty,
+    }
+    // `(T,)` / `(u8, u16)` of types is a tuple type: its elements are the values.
+    let types_tuple: ?types.Elems = match args {
+        Value.Type(t) => match cx.ts.kind(t) {
+            Ty.Tuple(e) => Some(e),
+            _ => None,
+        },
+        _ => None,
+    }
+    let n_args: u32 = match types_tuple {
+        Some(e) => e.len,
+        None => match cx.ts.kind(args_ty) {
+            Ty.Tuple(e) => e.len,
+            Ty.Void => 0,
+            _ => 1,
+        },
+    }
+    defer var out = List(u8).init(cx.ds.alloc())
+    var next: u32 = 0
+    var i: usize = 0
+    while i < f.len() {
+        let c = *(f.get(i) ?? break)
+        let d = match f.get(i +% 1) {
+            Some(b) => *b,
+            None => 0,
+        }
+        if (c == b'{' and d == b'{') or (c == b'}' and d == b'}') {
+            out.push(c)?
+            i +%= 2
+        } else if c == b'{' and (d == b'}' or d == b':') {
+            // `{}` or `{:spec}` (D-3012): the spec runs to the next `}`.
+            let close = if d == b'}' {
+                i +% 1
+            } else {
+                index_from(&f, i +% 2, b'}') ?? f.len()
+            }
+            if close >= f.len() {
+                return fmt_brace_error(cx, format_span(cx, x, m, f.len(), i, i +% 1)?, "{")
+            }
+            var spec = NO_SPEC
+            let hole = part(&f, i, close +% 1)
+            let hole_span = format_span(cx, x, m, f.len(), i, close +% 1)?
+            if parse_spec(part(&f, i +% 2, close), &mut spec) is Some(why) {
+                return fmt_spec_error(cx, hole_span, hole, why)
+            }
+            if next >= n_args { return fmt_count_error(cx, x, &f, n_args) }
+            let (ety, v) = match types_tuple {
+                Some(e) => (types.TYPE, Value.Type(cx.ts.elem(e, next))),
+                None => fmt_arg(cx, args_ty, args, next),
+            }
+            if not show_spec(cx, x, ety, v, spec, &mut out)? {
+                if flowing(cx) { return Ok(Value.Void) }
+                let numeric_only = spec.base != 10 or spec.plus or spec.zero
+                if numeric_only and not (v is Value.Int(_)) {
+                    return fmt_number_spec_error(cx, hole_span, hole, ety)
+                }
+                return fmt_value_error(cx, value_span(cx, x, m, next, n_args)?, ety)
+            }
+            next +%= 1
+            i = close +% 1
+        } else if c == b'{' or c == b'}' {
+            let at = format_span(cx, x, m, f.len(), i, i +% 1)?
+            return fmt_brace_error(cx, at, if c == b'{' { "{" } else { "}" })
+        } else {
+            out.push(c)?
+            i +%= 1
+        }
+    }
+    if next != n_args { return fmt_count_error(cx, x, &f, n_args) }
+    ct_string(cx, x, &out)
+}
+
+/// A lone `{` or `}` in a `text.fmt` format: C012.
+/// The bytes `from..to` of a `text.fmt` format inside its string literal; the whole call when the format is not a
+/// literal or its source spelling differs from its bytes (an escape, a raw string), so offsets do not line up.
+/// Whether `inner` lies inside `outer` (the same file).
+fn within(inner: Span, outer: Span) bool {
+    inner.file == outer.file and
+        inner.start >= outer.start and
+        inner.end <= outer.end and
+        inner.start < inner.end
+}
+
+fn format_span(cx: &Cx, x: &HExpr, m: hir.HMeta, f_len: usize, from: usize, to: usize) Abort!Span {
+    var lit = expr(cx, run_expr(cx, m.args, 0)?)?
+    // A literal reaches `[]u8` through a coercion of its `&[N]u8` (or the slice made of it).
+    loop {
+        lit = match lit.kind {
+            hir.HExprKind.Coerce(c) => expr(cx, c.expr)?,
+            hir.HExprKind.MakeSlice(ms) => expr(cx, ms.ptr)?,
+            hir.HExprKind.AddrOf(a) => expr(cx, a.place)?,
+            _ => break,
+        }
+    }
+    let plain = lit.kind is hir.HExprKind.StrLit(_) and
+        (lit.span.end -% lit.span.start) as usize == f_len +% 2
+    // A `const F = ".."` or a literal with an escape: the format argument as written, else the call.
+    if not plain { return Ok(if within(lit.span, x.span) { lit.span } else { x.span }) }
+    let open = lit.span.start +% 1  // after the opening `"`
+    var at = lit.span
+    at.start = open +% from.truncate(u32)
+    at.end = open +% to.truncate(u32)
+    Ok(at)
+}
+
+/// Value `k` of a `text.fmt` call: its element when the values are a tuple literal, the values argument when it is a
+/// single value, the whole call otherwise.
+fn value_span(cx: &Cx, x: &HExpr, m: hir.HMeta, k: u32, n_args: u32) Abort!Span {
+    var vals = expr(cx, run_expr(cx, m.args, 1)?)?
+    if vals.kind is hir.HExprKind.Coerce(c) { vals = expr(cx, c.expr)? }
+    match vals.kind {
+        hir.HExprKind.TupleLit(t) => Ok(expr(cx, run_expr(cx, t.elems, k)?)?.span),
+        _ => Ok(if n_args == 1 { vals.span } else { x.span }),
+    }
+}
+
+fn fmt_brace_error(cx: &mut Cx, at: Span, brace: []u8) Abort!Value {
+    let mt = msg3(cx, "`std.meta.text.fmt`: a lone `", brace, "` in the format")?
+    let h = cx.ds.text(
+        "a placeholder is `{}` or `{:spec}` (the next value); write `{{` or `}}` for a brace (decisions D-1751)",
+    )?
+    fail1(cx, "C012", mt, Some(at), "in this format", Some(h))
+}
+
+/// A `text.fmt` placeholder spec it cannot use (`why`): C012 at the placeholder.
+fn fmt_spec_error(cx: &mut Cx, at: Span, hole: []u8, why: []u8) Abort!Value {
+    let mk = cx.ds.mark()
+    cx.ds.push("`std.meta.text.fmt`: the placeholder `")?
+    cx.ds.push(hole)?
+    cx.ds.push("` cannot be used: ")?
+    cx.ds.push(why)?
+    let mt = cx.ds.since(mk)
+    let h = cx.ds.text(
+        "a spec is `{:[[fill]<|>|^][+][0][width][x|X|b|o]}`, width at most 255, as run-time `fmt` writes it (decisions D-3012)",
+    )?
+    fail1(cx, "C012", mt, Some(at), "this placeholder", Some(h))
+}
+
+/// A number-only spec (`x X o b`, `+`, `0`) on a value of type `ty` that is not an integer: C012.
+fn fmt_number_spec_error(cx: &mut Cx, at: Span, hole: []u8, ty: TypeId) Abort!Value {
+    defer var t = List(u8).init(cx.ds.alloc())
+    t.extend_from_slice("it needs an integer, found `")?
+    types.write_type(cx.ts, ty, &mut t)?
+    t.extend_from_slice("`")?
+    fmt_spec_error(cx, at, hole, &t)
+}
+
+/// A `text.fmt` placeholder's spec (D-3012): the integer and text subset of run-time `fmt`'s grammar.
+const FmtSpec = struct {
+    /// The fill character's UTF-8 bytes (a space by default).
+    fill: []u8,
+    /// `ALIGN_*`: `NONE` takes the value's own side (numbers right, the rest left).
+    align: u8,
+    plus: bool,
+    zero: bool,
+    width: usize,
+    /// 10, or 16 / 8 / 2 for `x` `X` / `o` / `b`.
+    base: u32,
+    upper: bool,
+}
+
+const ALIGN_NONE: u8 = 0
+const ALIGN_LEFT: u8 = 1
+const ALIGN_RIGHT: u8 = 2
+const ALIGN_CENTER: u8 = 3
+const MAX_WIDTH: usize = 255
+
+const UNKNOWN_SPEC: []u8 = "it is not a spec `text.fmt` knows"
+
+fn align_of(c: u8) u8 {
+    match c {
+        b'<' => ALIGN_LEFT,
+        b'>' => ALIGN_RIGHT,
+        b'^' => ALIGN_CENTER,
+        _ => ALIGN_NONE,
+    }
+}
+
+/// The length of the UTF-8 sequence that starts with `c` (1 for a stray byte).
+fn utf8_len(c: u8) usize {
+    if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 }
+}
+
+/// The code points of `s` (its bytes that do not continue a sequence).
+fn code_points(s: []u8) usize {
+    var n: usize = 0
+    for b in s {
+        if (b & 0xC0) != 0x80 { n +%= 1 }
+    }
+    n
+}
+
+fn index_from(s: []u8, from: usize, c: u8) ?usize {
+    for i in from..s.len {
+        if *(s.get(i) ?? return None) == c { return Some(i) }
+    }
+    None
+}
+
+/// The spec of `{}`.
+const NO_SPEC = FmtSpec {
+    fill: " ",
+    align: ALIGN_NONE,
+    plus: false,
+    zero: false,
+    width: 0,
+    base: 10,
+    upper: false
+}
+
+fn byte_at(s: []u8, i: usize) u8 { *(s.get(i) ?? return 0) }
+
+/// `s[a .. b]`, empty when out of range.
+fn part(s: []u8, a: usize, b: usize) []u8 { s.slice(a, b) ?? "" }
+
+/// Parses the spec after `{:` into `r`; else says why it cannot be used.
+fn parse_spec(s: []u8, r: &mut FmtSpec) ?[]u8 {
+    var i: usize = 0
+    if s.len == 0 { return None }
+    let first = byte_at(s, 0)
+    let n = utf8_len(first)
+    if n < s.len and align_of(byte_at(s, n)) != ALIGN_NONE {
+        r.fill = part(s, 0, n)
+        r.align = align_of(byte_at(s, n))
+        i = n +% 1
+    } else if align_of(first) != ALIGN_NONE {
+        r.align = align_of(first)
+        i = 1
+    }
+    if s.get(i) is Some(c) and *c == b'+' {
+        r.plus = true
+        i +%= 1
+    }
+    if s.get(i) is Some(c) and *c == b'0' {
+        r.zero = true
+        i +%= 1
+    }
+    while s.get(i) is Some(c) and *c >= b'0' and *c <= b'9' {
+        r.width = r.width *% 10 +% (*c - b'0') as usize
+        if r.width > MAX_WIDTH { return Some("the width is more than 255") }
+        i +%= 1
+    }
+    let Some(t) = s.get(i) else { return None }
+    match *t {
+        b'x' => { r.base = 16 },
+        b'X' => {
+            r.base = 16
+            r.upper = true
+        },
+        b'o' => { r.base = 8 },
+        b'b' => { r.base = 2 },
+        b'.' => return Some("`text.fmt` shows no fractions, so it has no precision"),
+        b'$' => return Some("a run-time width `name$` is not known at compile time"),
+        _ => return Some(UNKNOWN_SPEC),
+    }
+    if i +% 1 < s.len { return Some(UNKNOWN_SPEC) }
+    None
+}
+
+/// Appends `v` as `show_value` does, shaped by `spec`; false for a value it cannot show (a base other than 10 needs
+/// an integer).
+fn show_spec(
+    cx: &mut Cx,
+    x: &HExpr,
+    ty: TypeId,
+    v: Value,
+    spec: FmtSpec,
+    out: &mut List(u8),
+) Abort!bool {
+    defer var body = List(u8).init(cx.ds.alloc())
+    let is_int = v is Value.Int(_)
+    match v {
+        Value.Int(iv) => {
+            let z = &mut cx.ev.vals.ints
+            if spec.plus and z.cmp(iv, Int.of(0)) >= 0 { body.push(b'+')? }
+            pyfmt.fmt_int(&mut body, z, iv, spec.base, spec.upper, 0, false)?
+        },
+        _ => {
+            if spec.base != 10 or spec.plus or spec.zero { return Ok(false) }  // `x X o b + 0`: numbers only
+            if not show_value(cx, x, ty, v, &mut body)? { return Ok(false) }
+        },
+    }
+    let b = body.as_slice()
+    let cps = code_points(b)
+    let pad = if spec.width > cps { spec.width - cps } else { 0 }
+    if spec.zero and is_int {  // `0` pads after the sign whatever the align, as run-time `fmt`
+        let sign: usize = if b.len > 0 and (b[0] == b'-' or b[0] == b'+') { 1 } else { 0 }
+        out.extend_from_slice(part(b, 0, sign))?
+        push_n(out, "0", pad)?
+        out.extend_from_slice(part(b, sign, b.len))?
+        return Ok(true)
+    }
+    let align = if spec.align != ALIGN_NONE {
+        spec.align
+    } else if is_int {
+        ALIGN_RIGHT
+    } else {
+        ALIGN_LEFT
+    }
+    let before = match align {
+        ALIGN_RIGHT => pad,
+        ALIGN_CENTER => pad / 2,
+        _ => 0,
+    }
+    push_n(out, spec.fill, before)?
+    out.extend_from_slice(b)?
+    push_n(out, spec.fill, pad -% before)?
+    Ok(true)
+}
+
+fn push_n(out: &mut List(u8), s: []u8, n: usize) Abort!void {
+    for k in 0..n {
+        out.extend_from_slice(s)?
+    }
+    Ok()
+}
+
+/// The type and value of argument `k` of `meta.fmt`'s `args`.
+fn fmt_arg(cx: &mut Cx, args_ty: TypeId, args: Value, k: u32) (TypeId, Value) {
+    match cx.ts.kind(args_ty) {
+        Ty.Tuple(e) => {
+            let v = match args {
+                Value.Agg(a) => cx.ev.vals.elem(a, k as i64),
+                _ => Value.Uninit,
+            }
+            (cx.ts.elem(e, k), v)
+        },
+        _ => (args_ty, args),
+    }
+}
+
+/// Appends `v` (of type `ty`) as `meta.fmt` shows it; false for a value it
+/// cannot show (or a failed reflection).
+fn show_value(cx: &mut Cx, x: &HExpr, ty: TypeId, v: Value, out: &mut List(u8)) Abort!bool {
+    match v {
+        Value.Bool(b) => {
+            out.extend_from_slice(if b { "true" } else { "false" })?
+            Ok(true)
+        },
+        Value.Int(iv) => {
+            let z = &mut cx.ev.vals.ints
+            if z.cmp(iv, Int.of(0)) < 0 {
+                out.push(b'-')?
+                let mag = z.neg(iv)?
+                z.write_dec(out, mag)?
+            } else {
+                z.write_dec(out, iv)?
+            }
+            Ok(true)
+        },
+        Value.Type(t) => type_name(cx, x.span, t, out),
+        Value.Enum(id) => {
+            // A unit variant as it is written in a pattern: `.Red` (D-3012).
+            let ev = cx.ev.vals.enum_of(id)
+            if not (ev.payload is Value.Uninit) { return Ok(false) }
+            out.push(b'.')?
+            out.extend_from_slice(types.variant_name(cx.ts, ev.ty, u32.try_from(ev.variant) ?? 0))?
+            Ok(true)
+        },
+        _ => {
+            if not core_is_byte_string(cx, ty) { return Ok(false) }
+            arg_bytes(cx, v, out)
+        },
+    }
+}
+
+fn core_is_byte_string(cx: &Cx, ty: TypeId) bool {
+    match cx.ts.kind(ty) {
+        Ty.Slice(p) => p.to == types.U8,
+        Ty.Ref(p) => match cx.ts.kind(p.to) {
+            Ty.Array(a) => a.elem == types.U8,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn fmt_count_error(cx: &mut Cx, x: &HExpr, f: []u8, n_args: u32) Abort!Value {
+    let holes = count_holes(f)
+    let mk = cx.ds.mark()
+    cx.ds.push("`std.meta.text.fmt`: the format has ")?
+    push_count(cx, holes, "placeholder `{}`", "placeholders `{}`")?
+    cx.ds.push(" but ")?
+    push_count(cx, n_args, "value was", "values were")?
+    cx.ds.push(" given")?
+    let mt = cx.ds.since(mk)
+    let h = cx.ds.text(
+        "pass one value per `{}`, several as a tuple: `text.fmt(\"{}.{}\", (a, b))` (decisions D-1751)",
+    )?
+    fail1(cx, "C012", mt, Some(x.span), "in this call", Some(h))
+}
+
+/// The `{}` / `{:spec}` placeholders of a `meta.fmt` format (`{{` / `}}` are braces).
+fn count_holes(f: []u8) u32 {
+    var n: u32 = 0
+    var i: usize = 0
+    while i +% 1 < f.len {
+        let c = *(f.get(i) ?? break)
+        let d = *(f.get(i +% 1) ?? break)
+        if c == b'{' and d == b':' {
+            n +%= 1  // `{:spec}`
+            i = (index_from(f, i, b'}') ?? f.len) +% 1
+            continue
+        }
+        if c == b'{' and d == b'}' { n +%= 1 }
+        let pair = (c == b'{' and (d == b'{' or d == b'}')) or (c == b'}' and d == b'}')
+        i +%= (if pair { 2 } else { 1 })
+    }
+    n
+}
+
+fn push_count(cx: &mut Cx, n: u32, one: []u8, many: []u8) Abort!void {
+    defer var digits = List(u8).init(cx.ds.alloc())
+    cx.ev.vals.ints.write_dec(&mut digits, Int.of(n as i64))?
+    cx.ds.push(&digits)?
+    cx.ds.push(" ")?
+    cx.ds.push(if n == 1 { one } else { many })?
+    Ok()
+}
+
+fn fmt_value_error(cx: &mut Cx, at: Span, ty: TypeId) Abort!Value {
+    defer var t = List(u8).init(cx.ds.alloc())
+    types.write_type(cx.ts, ty, &mut t)?
+    let mt = msg3(cx, "`std.meta.text.fmt` cannot show a value of type `", &t, "`")?
+    let h = cx.ds.text(
+        "`text.fmt` shows a `[]u8`, an integer, a `bool` or a `type` (its name); show other values with `std.str.fmt` at run time (decisions D-1751)",
+    )?
+    fail1(cx, "C012", mt, Some(at), "this value has no comptime text", Some(h))
+}
+
+fn meta_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    let v = val_at(vals, 0)
+    let a0 = expr(cx, run_expr(cx, m.args, 0)?)?
+    let ty = a0.ty
+    errdefer var why = List(u8).init(cx.ds.alloc())
+    var tree: ?Tree = None
+    match cx.ts.kind(ty) {
+        Ty.Bool => {
+            tree = Some(
+                macros.tok_tree(
+                    macros.lit_bool(cx.ds, cx.tk, cx.code, is_true_v(v), x.span, m.ctx)?,
+                ),
+            )
+        },
+        Ty.Int(_) => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
+        Ty.Range(_) => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
+        Ty.ComptimeInt => { tree = Some(lit_int_tree(cx, x, m, v, ty)?) },
+        Ty.Float(bits) => {
+            let f = match v {
+                Value.Float(f) => f,
+                _ => 0.0,
+            }
+            errdefer var suf = List(u8).init(cx.ds.alloc())
+            types.write_type(cx.ts, ty, &mut suf)?
+            tree = macros.lit_float(cx.ds, cx.tk, cx.code, f, bits, &suf, x.span, m.ctx)?
+            suf.deinit()
+            match tree {
+                None => float_why(cx, f, &mut why)?,
+                Some(_) => {},
+            }
+        },
+        Ty.ComptimeFloat => {
+            let f = match v {
+                Value.Float(f) => f,
+                _ => 0.0,
+            }
+            tree = macros.lit_float(cx.ds, cx.tk, cx.code, f, 64, "", x.span, m.ctx)?
+            match tree {
+                None => float_why(cx, f, &mut why)?,
+                Some(_) => {},
+            }
+        },
+        _ => {
+            defer var data = List(u8).init(cx.ds.alloc())
+            if arg_bytes(cx, v, &mut data)? {
+                match macros.lit_str(cx.ds, cx.tk, cx.code, &data, x.span, m.ctx)? {
+                    Some(t) => { tree = Some(macros.tok_tree(t)) },
+                    None => why.extend_from_slice(
+                        "the bytes are not valid UTF-8, so they have no string literal",
+                    )?,
+                }
+            } else {
+                why.extend_from_slice("a value of type `")?
+                types.write_type(cx.ts, ty, &mut why)?
+                why.extend_from_slice("` has no literal")?
+            }
+        },
+    }
+    let t = tree ?? {
+        let mt = msg3(cx, "`std.meta.lit` cannot make a literal: ", &why, "")?
+        why.deinit()
+        let h = cx.ds.text(
+            "`std.meta.lit(v)` makes one literal token from an integer, a finite float, a `bool` or a UTF-8 `[]u8` (decisions D-173)",
+        )?
+        return fail1(cx, "M004", mt, Some(x.span), "no literal for this value", Some(h))
+    }
+    why.deinit()
+    let one = [t]
+    Ok(opq(OPQ_TOKENS, macros.tokens_of(cx.code, &one, true, x.span)?))
+}
+
+fn is_true_v(v: Value) bool {
+    match v {
+        Value.Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn float_why(cx: &mut Cx, f: f64, why: &mut List(u8)) Abort!void {
+    why.extend_from_slice("the float ")?
+    pyfloat.repr(why, f)?
+    why.extend_from_slice(" has no literal (it is not finite)")
+}
+
+fn lit_int_tree(cx: &mut Cx, x: &HExpr, m: hir.HMeta, v: Value, ty: TypeId) Abort!Tree {
+    let Value.Int(iv) = v else { return Err(Abort.Internal) }
+    defer var mag = List(u8).init(cx.ds.alloc())
+    let z = &mut cx.ev.vals.ints
+    let neg = z.cmp(iv, Int.of(0)) < 0
+    let absv = if neg { z.neg(iv)? } else { iv }
+    cx.ev.vals.ints.write_dec(&mut mag, absv)?
+    defer var suf = List(u8).init(cx.ds.alloc())
+    match cx.ts.kind(ty) {
+        Ty.Int(_) => types.write_type(cx.ts, ty, &mut suf)?,
+        Ty.Range(r) => types.write_type(cx.ts, r.base, &mut suf)?,
+        _ => {},
+    }
+    let t = macros.lit_int(
+        cx.ds,
+        cx.tk,
+        cx.code,
+        mag.as_slice(),
+        neg,
+        suf.as_slice(),
+        x.span,
+        m.ctx,
+    )?
+    Ok(t)
+}
+
+/// The identifier `std.meta.ident` / `gensym` takes, into `out` (false
+/// after M004).
+fn ident_name(cx: &mut Cx, x: &HExpr, what: []u8, text: []u8) Abort!bool {
+    var ok = text.len > 0 and not name_in(text, &lexer.KEYWORDS) and lexer.is_ident_start(text[0])
+    for c in text {
+        if not lexer.is_ident_char(c) { ok = false }
+    }
+    if not ok {
+        let mk = cx.ds.mark()
+        cx.ds.push("`std.meta.")?
+        cx.ds.push(what)?
+        cx.ds.push("` needs an identifier, not `")?
+        cx.ds.push(text)?
+        cx.ds.push("`")?
+        let m = cx.ds.since(mk)
+        let h = cx.ds.text(
+            "an identifier is `[A-Za-z_][A-Za-z0-9_]*` and no keyword (spec 2, decisions D-185)",
+        )?
+        _ = fail1(cx, "M004", m, Some(x.span), "not an identifier", Some(h))?
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+fn ident_tok(cx: &mut Cx, x: &HExpr, text: []u8, ctx: Text) Abort!Value {
+    let t = cx.ds.text(text)?
+    let id = cx.tk.add(lexer.token(lexer.Kind.Ident, 0, t, x.span, lexer.Value.None, false))?
+    Ok(opq(OPQ_TOK, macros.new_tok(cx.code, id, ctx)?))
+}
+
+fn meta_ident(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    defer var b = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut b)?
+    if not ident_name(cx, x, "ident", &b)? {
+        return Ok(Value.Void)
+    }
+    let ctx = cx.host.ident_ctx(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+    )?
+    ident_tok(cx, x, &b, ctx)
+}
+
+/// `std.meta.ident_at(name, like)`: the identifier `name` with the hygiene
+/// context of `like`'s first token (D-2140).  An `Ast` with no token (an
+/// empty one) gives the call's own context, as `ident`.
+fn meta_ident_at(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    defer var b = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut b)?
+    if not ident_name(cx, x, "ident_at", &b)? {
+        return Ok(Value.Void)
+    }
+    let like = mast_of(cx, val_at(vals, 1))?
+    match macros.first_ctx(cx.code, &like) {
+        Some(ctx) => ident_tok(cx, x, &b, ctx),
+        None => meta_ident(cx, x, vals),
+    }
+}
+
+fn meta_gensym(cx: &mut Cx, x: &HExpr, vals: []Value) Abort!Value {
+    defer var b = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut b)?
+    if not ident_name(cx, x, "gensym", &b)? {
+        return Ok(Value.Void)
+    }
+    let ctx = cx.host.gensym_ctx(
+        &mut Lent {
+            h: &mut *cx.h,
+            ts: &mut *cx.ts,
+            ds: &mut *cx.ds,
+            code: &mut *cx.code,
+            tk: &mut *cx.tk,
+            ar: &mut *cx.ar,
+            vals: &mut cx.ev.vals
+        },
+        b.as_slice(),
+        x.span,
+    )?
+    ident_tok(cx, x, &b, ctx)
+}
+
+fn parsed_expr(cx: &mut Cx, x: &HExpr, t: u32) Abort!Value {
+    if not charge_walk(cx, opq(OPQ_TOKENS, t), x.span)? { return Ok(Value.Void) }
+    match macros.parse_tokens(cx.ds, cx.tk, cx.code, t, macros.AK_EXPR, x.span, false, x.span)? {
+        macros.Parsed.Ok(a) => ast_value(cx, a),
+        macros.Parsed.Fail(f) => {
+            errdefer var mb = List(u8).init(cx.ds.alloc())
+            mb.extend_from_slice(cx.ds.get_text(f.message))?
+            let m = msg3(cx, "the code built here does not parse: ", &mb, "")?
+            mb.deinit()
+            fail1(cx, "M004", m, Some(x.span), "built here", None)
+        },
+    }
+}
+
+fn meta_ast_lit(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    let t = meta_lit(cx, x, m, vals)?
+    if flowing(cx) { return Ok(Value.Void) }
+    parsed_expr(cx, x, tokens_id(t)?)
+}
+
+fn meta_ast_binary(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    defer var data = List(u8).init(cx.ds.alloc())
+    _ = arg_bytes(cx, val_at(vals, 0), &mut data)?
+    if not name_in(&data, &macros.BINARY_OPS) {
+        errdefer var esc = List(u8).init(cx.ds.alloc())
+        _ = macros.escape_str(&data, &mut esc)?
+        if esc.len() == 0 { esc.push(63)? }
+        let mk = cx.ds.mark()
+        cx.ds.push("`")?
+        cx.ds.push(&esc)?
+        cx.ds.push("` is not a binary operator")?
+        let msg_t = cx.ds.since(mk)
+        esc.deinit()
+        let hk = cx.ds.mark()
+        cx.ds.push("the binary operators are")?
+        for o in &macros.BINARY_OPS {
+            cx.ds.push(" `")?
+            cx.ds.push(o)?
+            cx.ds.push("`")?
+        }
+        cx.ds.push(" (spec 2; decisions D-176)")?
+        let h = cx.ds.since(hk)
+        return fail1(cx, "M004", msg_t, Some(x.span), "expected a binary operator", Some(h))
+    }
+    var l = mast_of(cx, val_at(vals, 1))?
+    var r = mast_of(cx, val_at(vals, 2))?
+    let text = data.as_slice()
+    let is_kw = text == "and" or text == "or"
+    let tt = cx.ds.text(text)?
+    let sym = if is_kw { 0u8 } else { lexer.punct_sym(text) }
+    let kind = if is_kw { lexer.Kind.Kw } else { lexer.Kind.Punct }
+    data.deinit()
+    let tok = macros.lit_token(
+        cx.tk,
+        cx.code,
+        kind,
+        sym,
+        tt,
+        lexer.Value.None,
+        x.span,
+        m.ctx,
+        EMPTY,
+    )?
+    let lg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut l, x.span)?
+    let rg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut r, x.span)?
+    let trees = [macros.group_tree(lg), macros.tok_tree(tok), macros.group_tree(rg)]
+    let t = macros.tokens_of(cx.code, &trees, true, x.span)?
+    parsed_expr(cx, x, t)
+}
+
+fn meta_ast_field(cx: &mut Cx, x: &HExpr, m: hir.HMeta, vals: []Value) Abort!Value {
+    var base = mast_of(cx, val_at(vals, 0))?
+    let CodeVal.Tok(nid) = code_val(cx, val_at(vals, 1))? else { return Err(Abort.Internal) }
+    let tok = macros.lex_tok(cx.tk, cx.code, nid)?
+    errdefer var tb = List(u8).init(cx.ds.alloc())
+    tb.extend_from_slice(cx.ds.get_text(tok.text))?
+    let is_int = match tok.kind {
+        lexer.Kind.Int => true,
+        _ => false,
+    }
+    let is_ident = match tok.kind {
+        lexer.Kind.Ident => true,
+        _ => false,
+    }
+    var plain_index = is_int and tb.len() > 0
+    for ch in tb.as_slice() {
+        if ch < 48 or ch > 57 { plain_index = false }
+    }
+    if not is_ident and not plain_index {
+        let mt = msg3(cx, "`", &tb, "` is not a field name")?
+        tb.deinit()
+        let h = cx.ds.text(
+            "`std.meta.ast.field(base, name)` takes an identifier token (`quote { name }`) or a decimal tuple index such as `0` (decisions D-176, D-179)",
+        )?
+        return fail1(
+            cx,
+            "M004",
+            mt,
+            Some(x.span),
+            "expected an identifier or a tuple index",
+            Some(h),
+        )
+    }
+    tb.deinit()
+    let dt = cx.ds.text(".")?
+    let dot = macros.lit_token(
+        cx.tk,
+        cx.code,
+        lexer.Kind.Punct,
+        lexer.punct_sym("."),
+        dt,
+        lexer.Value.None,
+        x.span,
+        m.ctx,
+        EMPTY,
+    )?
+    let bg = macros.ast_group(cx.ds, cx.tk, cx.code, &mut base, x.span)?
+    let nt = macros.with_nl(cx.tk, cx.code, macros.tok_tree(nid), false)?
+    let trees = [macros.group_tree(bg), macros.tok_tree(dot), nt]
+    let t = macros.tokens_of(cx.code, &trees, true, x.span)?
+    parsed_expr(cx, x, t)
+}
+
+pub fn for_tokens(cx: &mut Cx, e: ExprId, f: hir.HFor, it: u32) Abort!Value {
+    let (base_o, base_d) = lens(cx)
+    let n = cx.code.length(it)
+    var k: u32 = 0
+    while k < n {
+        if f.index_pat is Some(ip) {
+            let kv = cx.ev.vals.int(k as i128)?
+            bind_value(cx, ip, kv, Some(f.kw_span))?
+        }
+        if not flowing(cx) {
+            let tr = cx.code.tree(it, k)?
+            let tv = tree_value(cx, f.elem, tr)?
+            bind_value(cx, f.pattern, tv, Some(f.kw_span))?
+        }
+        if not flowing(cx) { _ = ev_block_id(cx, f.body)? }
+        leave(cx, base_o, base_d)?
+        if flowing(cx) {
+            let r = loop_flow(cx, e)
+            if r == 1 { break }
+            if r == 2 { return Ok(Value.Void) }
+        }
+        k +%= 1
+        if not tick(cx, Some(f.kw_span))? { return Ok(Value.Void) }
+    }
+    cx.ev.flow_value = Value.Void
+    Ok(Value.Void)
+}

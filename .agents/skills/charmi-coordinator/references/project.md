@@ -8,9 +8,10 @@ linear `Env` value. The compiler `charmc` is written in Charmi and is self-hosti
 The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, target, cache ...).
 
 ## Repo map
-- `charmc/src/` — the compiler (~234 files): lexer/parser, `sema/`, `borrow*` (linearity/escape), `cir`/`lower/`,
-  codegen, `ct/` (comptime), `macros`, `lsp/` (language server), driver/build cache/packages (`deps`, `mvs`,
-  `workspace`, `affected`, `remotecache`), `codes.charmi` (error-code table).
+- `charmc/src/` — the compiler (~234 files) by stage: `frontend/` (lexer, parser, resolve), `sema/` (incl. `ct/`
+  comptime), `middle/` (cir, lower), `checkers/` (linearity, borrow, ranges), `backend/` (codegen, llvmir),
+  `build/` (driver, packages, build cache, `deps`, `mvs`, `workspace`, `affected`), `tools/` (audit, bindgen, docgen,
+  fix, package commands), `lsp/`, `fmt/`, `support/`, `codes.charmi` (error-code table).
 - `std/` — standard library (io, collections, json, crypto, compress, pipe, testing, build ...).
 - `bootstrap/` — the trust root: `charmc.wasm.gz` seed + `charmc.wasm.txt` manifest (seed commit), `wasm.c`
   interpreter.  The only seed (D-3353); the old `charmi0-seed-1` / `charmc-seed-N` tags are history.

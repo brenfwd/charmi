@@ -1,0 +1,789 @@
+// fix.typed: `charmi fix`'s typed rewriting, verified, with per-site rollback (docs/proposals/w23-sprint.md
+// section 8, "Target state: `charmi fix`" #1 and #2; decision decision `fx-typed` (docs/decisions/unassigned/fx-typed.md)).
+//
+// The rules are the fmt plugins' (`fmt.plugins`, `std.syntax.Rule`): this module adds no matcher, it runs
+// `plugins.findings` with sema's facts and applies what it finds.
+//
+// * `collect` analyzes each root of a `Plan` once, as the language server does (`lsp.analysis`), and runs the
+//   rules over the files of the root's package with sema's types and callees (`fmt.lint.collect_files`), so
+//   `.Call`, `.MethodOn` and `.MatchOn` are exact.  Each `.Rewrite` finding with a replacement is a `Site`.  A
+//   root that does not type-check is matched file-local, as `charmc fmt` does (`Plan.typed` is false).
+// * `verify` applies the sites and analyzes the roots again.  A rewrite that adds an error is undone at that
+//   site only: `settle` bisects the sites (in file order, so a half is a run of neighbouring sites) and rolls
+//   back exactly the ones that do not check, each with the compiler's first message.
+// * `Plan.render` is a file's text with its kept sites applied; `notes` lists what was not applied.
+// * `fix_point` repeats `collect` and `verify` until a pass keeps nothing (at most `fixpoint.MAX_PASSES`): a
+//   pass keeps the outer one of overlapping finds (as `charmc fmt`), so the inner ones are rewritten by the next
+//   pass; a file that comes back to an earlier text is a cycle, named by its rules.  `charmi fix` (lsp.fixcmd)
+//   is the driver; its `--verify=parse` runs each file alone instead (fmt.fixpoint).
+
+import build.inputs
+import build.project
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Severity
+import fmt.cli
+import fmt.fixpoint
+import fmt.lint
+import fmt.plugins
+import fmt.plugins.Str
+import lsp.analysis
+import lsp.analysis.Analysis
+import std.collections.List
+import std.env.Env
+import std.mem
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
+
+/// A file of a `Plan`: its path as the analysis named it, the text it read, and its text now, the kept sites of
+/// the passes before applied (sites' offsets are into it).
+pub const File = struct {
+    path: Str,
+    first: Str,
+    text: Str,
+    /// The last pass (`Plan.pass`) that matched it.
+    pass: u32,
+}
+
+// A text file `file` had before a pass (cycle detection).
+const Past = struct { file: u32, text: Str }
+
+/// One rewrite: rule `rule` (an index of the `plugins.Set`'s rules) replaces bytes `start..end` of file `file`
+/// (an index of `Plan`'s files).
+pub const Site = struct {
+    pub file: u32,
+    pub rule: u32,
+    pub start: u32,
+    pub end: u32,
+    /// Where it is reported, from 1 (bytes).
+    pub line: u32,
+    pub col: u32,
+    replacement: Str,
+    /// Applied by `render`; false while `verify` tries without it, and after it rolled it back.
+    pub kept: bool,
+    /// Why `verify` rolled it back: the first error it adds (empty while kept).
+    why: Str,
+}
+
+/// The rewrites of one `charmi fix` run: the roots analyzed, the files their rules matched in, and the sites.
+pub const Plan = linear struct {
+    roots: List(Str),
+    /// The errors of each root before any rewrite: `verify` accepts no more than these.
+    baseline: List(u32),
+    files: List(File),
+    /// The last pass's sites.
+    pub sites: List(Site),
+    texts: List(u8),
+    /// The rewrites the passes applied, by rule index.
+    pub applied: List(u32),
+    history: List(Past),
+    /// The last pass's refused finds (a comment would be lost), and a cycle or pass-limit note.
+    notes: List(u8),
+    /// The words a file needs for some rule to apply (`fixpoint.wanted`).
+    words: List(u8),
+    /// The pass `collect` matches, from 1.
+    pass: u32,
+    /// Every root type-checked, so every rule matched with sema's facts.
+    pub typed: bool,
+    /// The counted work (`charmi fix --stats`).
+    pub stats: fixpoint.Stats,
+
+    pub fn init(alloc: mem.Allocator) Plan {
+        Plan {
+            roots: List(Str).init(alloc),
+            baseline: List(u32).init(alloc),
+            files: List(File).init(alloc),
+            sites: List(Site).init(alloc),
+            texts: List(u8).init(alloc),
+            applied: List(u32).init(alloc),
+            history: List(Past).init(alloc),
+            notes: List(u8).init(alloc),
+            words: List(u8).init(alloc),
+            pass: 0,
+            typed: true,
+            stats: fixpoint.Stats {},
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Plan {
+            roots,
+            baseline,
+            files,
+            sites,
+            texts,
+            applied,
+            history,
+            notes,
+            words,
+            pass: _,
+            typed: _,
+            stats: _,
+        } = self
+        roots.deinit()
+        baseline.deinit()
+        files.deinit()
+        sites.deinit()
+        texts.deinit()
+        applied.deinit()
+        history.deinit()
+        notes.deinit()
+        words.deinit()
+    }
+
+    /// Analyzes `path` (a program's or a package's entry module, or any module) in `collect` and `verify`.
+    pub fn add_root(self: &mut Self, path: []u8) Abort!void {
+        let s = self.keep(path)?
+        Ok(self.roots.push(s)?)
+    }
+
+    pub fn file_count(self: &Self) usize { self.files.len() }
+
+    pub fn root_count(self: &Self) usize { self.roots.len() }
+
+    pub fn root(self: &Self, k: usize) []u8 {
+        match self.roots.get(k) {
+            Some(r) => self.text_of(*r),
+            None => "",
+        }
+    }
+
+    pub fn path(self: &Self, file: usize) []u8 {
+        match self.files.get(file) {
+            Some(f) => self.text_of(f.path),
+            None => "",
+        }
+    }
+
+    /// File `file`'s text as the first `collect` read it.
+    pub fn original(self: &Self, file: usize) []u8 {
+        match self.files.get(file) {
+            Some(f) => self.text_of(f.first),
+            None => "",
+        }
+    }
+
+    // File `file`'s text after the passes before (the last pass's sites are offsets into it).
+    fn current(self: &Self, file: usize) []u8 {
+        match self.files.get(file) {
+            Some(f) => self.text_of(f.text),
+            None => "",
+        }
+    }
+
+    /// The index of the file whose real path is `real`, if any (`charmi fix` pairs its inputs so).
+    pub fn file_at_real(self: &Self, real: []u8) Abort!?usize {
+        defer var line = List(u8).init(self.texts.alloc)
+        var k: usize = 0
+        while k < self.files.len() {
+            real_of(self.path(k), &mut line)?
+            if line.as_slice() == real { return Ok(Some(k)) }
+            k +%= 1
+        }
+        Ok(None)
+    }
+
+    pub fn replacement(self: &Self, s: &Site) []u8 { self.text_of(s.replacement) }
+
+    /// The first error the rolled-back site `s` adds, `PATH:LINE:COL: CODE message` ("" while kept).
+    pub fn why(self: &Self, s: &Site) []u8 { self.text_of(s.why) }
+
+    /// File `file`'s text with the passes' rewrites and its kept sites applied into `out` (cleared first); false
+    /// when that is the text it read.
+    pub fn render(self: &Self, file: usize, out: &mut List(u8)) Abort!bool {
+        out.clear()
+        let text = self.current(file)
+        var last: u32 = 0
+        var any = false
+        for s in self.sites {
+            if s.file as usize != file or not s.kept { continue }
+            add(out, text.slice(last as usize, s.start as usize) ?? "")?
+            add(out, self.replacement(&s))?
+            last = s.end
+            any = true
+        }
+        add(out, text.slice(last as usize, text.len) ?? "")?
+        Ok(any or text != self.original(file))
+    }
+
+    /// The last pass's kept sites, and those `verify` rolled back.
+    pub fn kept_count(self: &Self) u32 {
+        var n: u32 = 0
+        for s in self.sites { if s.kept { n +%= 1 } }
+        n
+    }
+
+    pub fn skipped_count(self: &Self) u32 {
+        let total = u32.try_from(self.sites.len()) ?? 0
+        total -% self.kept_count()
+    }
+
+    fn keep(self: &mut Self, s: []u8) Abort!Str {
+        let start = u32_of(self.texts.len())?
+        add(&mut self.texts, s)?
+        Ok(Str { start: start, len: u32_of(s.len)? })
+    }
+
+    fn text_of(self: &Self, s: Str) []u8 {
+        self.texts.as_slice().slice(s.start as usize, (s.start +% s.len) as usize) ?? ""
+    }
+
+    fn file_of(self: &Self, path: []u8) ?usize {
+        var k: usize = 0
+        while self.files.get(k) is Some(f) {
+            if self.text_of(f.path) == path { return Some(k) }
+            k +%= 1
+        }
+        None
+    }
+}
+
+/// Whether some rule of `set` rewrites: a plugin's `.Rewrite` rule, or any rule `--rule` named (`set.only`).
+/// The built-in rules are `charmc fmt`'s unless named.
+pub fn rewrites(set: &plugins.Set) bool {
+    for r in set.rules {
+        if applies(set, &r) and r.level == plugins.Level.Rewrite { return true }
+    }
+    false
+}
+
+fn applies(set: &plugins.Set, r: &plugins.Rule) bool { set.only or r.group.is_none() }
+
+/// The next pass of `plan`: analyzes each root (the passes before applied) and collects the sites of `set`'s
+/// `.Rewrite` rules in the root's package (std and dependencies left out): of the files of `only` alone (real
+/// paths compared) unless it is empty.  A file two roots reach is matched once.  `set` was `plugins.start`ed when
+/// its rules have code; their failures go to `problems`.
+pub fn collect(
+    env: &Env,
+    set: &mut plugins.Set,
+    only: [][]u8,
+    plan: &mut Plan,
+    problems: &mut List(u8),
+) Abort!void {
+    let alloc = plan.texts.alloc
+    plan.pass +%= 1
+    plan.baseline.clear()
+    plan.sites.clear()
+    plan.notes.clear()
+    if plan.pass == 1 { plugins.required_words(set, &mut plan.words)? }
+    defer var wanted = List(u8).init(alloc)
+    for p in only { add_real(p, &mut wanted)? }
+    var k: usize = 0
+    while k < plan.roots.len() {
+        let root = *(plan.roots.get(k) ?? break)
+        k +%= 1
+        defer var rpath = List(u8).init(alloc)
+        add(&mut rpath, plan.text_of(root))?
+        defer var an = Analysis.init(alloc)
+        overlay(plan, &mut an)?
+        defer var first = List(u8).init(alloc)
+        let errors = analyze_root(env, plan, rpath.as_slice(), &mut an, &mut first)?
+        plan.baseline.push(errors)?
+        if errors > 0 { plan.typed = false }
+        collect_root(set, &an, errors == 0, wanted.as_slice(), plan, problems)?
+    }
+    Ok()
+}
+
+// The sites of root analysis `an` (`typed`: its facts are sema's) into `plan`.
+fn collect_root(
+    set: &mut plugins.Set,
+    an: &Analysis,
+    typed: bool,
+    wanted: []u8,
+    plan: &mut Plan,
+    problems: &mut List(u8),
+) Abort!void {
+    let alloc = plan.texts.alloc
+    defer var files = List(u32).init(alloc)
+    defer var real = List(u8).init(alloc)
+    for (_, ms) in an.res.scope.mods {
+        if ms.under_std or ms.in_dep { continue }
+        let sp = an.res.ast.span(ms.module) ?? continue
+        if mem.index_of(u32, files.as_slice(), sp.file).is_some() { continue }
+        let p = an.ds.file_path(sp.file)
+        if plan.file_of(p) is Some(f) and (plan.files.get(f) ?? continue).pass == plan.pass {
+            continue
+        }
+        if wanted.len > 0 {
+            real_of(p, &mut real)?
+            if not has_line(wanted, real.as_slice()) { continue }
+        }
+        files.push(sp.file)?
+    }
+    var facts = List(plugins.Facts).init(alloc)
+    let r = if typed {
+        lint.collect_files(&an.res, &an.ds, files.as_slice(), &mut facts)
+    } else {
+        Ok()
+    }
+    let found = match r {
+        Ok(_) => sites_of(set, &an.ds, files.as_slice(), facts.as_slice(), plan, problems),
+        Err(e) => Err(e),
+    }
+    let empty = for f in facts.drain() { f.deinit() }
+    empty.free_empty()
+    found
+}
+
+// The rewrite sites of each file of `files` (source ids of `ds`; `facts` in the same order, or none) into `plan`.
+fn sites_of(
+    set: &mut plugins.Set,
+    ds: &Diagnostics,
+    files: []u32,
+    facts: []plugins.Facts,
+    plan: &mut Plan,
+    problems: &mut List(u8),
+) Abort!void {
+    defer var fs = plugins.Findings.init(plan.texts.alloc)
+    var k: usize = 0
+    for id in files {
+        let known = facts.get(k)
+        k +%= 1
+        let path = ds.file_path(id)
+        let text = ds.file_text(id)
+        if not fixpoint.wanted(text, plan.words.as_slice()) {
+            if plan.pass == 1 { plan.stats.prefiltered +%= 1 }
+            continue
+        }
+        fs.clear()
+        plan.stats.parses +%= 1
+        if not plugins.findings(plan.texts.alloc, set, path, text, known, &mut fs, problems)? {
+            continue
+        }
+        let file = file_for(plan, path, text)?
+        // Overlapping finds: the outer one is applied (`findings` lists it first), as `charmc fmt` does; the
+        // next pass rewrites the inner one.
+        var last: u32 = 0
+        for x in fs.items {
+            if x.level != plugins.Level.Rewrite or not x.rewritten or x.start < last { continue }
+            let r = set.rules.get(x.rule as usize) ?? continue
+            if not applies(set, r) { continue }
+            if x.drops_comment {
+                site_note(plan, path, x.line, x.col, set.text(r.name))?
+                add(&mut plan.notes, "the rewrite would drop a comment inside the match\n")?
+                continue
+            }
+            let rep = plan.keep(fs.rewrite_of(&x))?
+            let none = Str { start: 0, len: 0 }
+            plan.sites.push(Site {
+                file: file,
+                rule: x.rule,
+                start: x.start,
+                end: x.end,
+                line: x.line,
+                col: x.col,
+                replacement: rep,
+                kept: true,
+                why: none,
+            })?
+            last = x.end
+        }
+    }
+    Ok()
+}
+
+/// Checks `plan`'s rewrites: each root is analyzed again with every kept site applied, and a site that adds an
+/// error (more than the root's baseline) is rolled back, alone; its `why` is the compiler's first message.  One
+/// analysis per root when every site checks; about 2 log2(n) more per site that does not.
+pub fn verify(env: &Env, plan: &mut Plan) Abort!void {
+    defer var all = List(u32).init(plan.texts.alloc)
+    var i: usize = 0
+    while plan.sites.get_mut(i) is Some(s) {
+        s.kept = false
+        all.push(u32_of(i)?)?
+        i +%= 1
+    }
+    settle(env, plan, all.as_slice())
+}
+
+// A run `lo..hi` of `verify`'s site indices.
+const Run = struct { lo: usize, hi: usize }
+
+// Adds the sites `all` to the kept ones, which check: those that check stay, the others are rolled back.  A run
+// is tried all at once first, then each half (a site alone that does not check is a culprit); the first half is
+// settled before the second, so each try adds to kept sites that check.
+fn settle(env: &Env, plan: &mut Plan, all: []u32) Abort!void {
+    let alloc = plan.texts.alloc
+    defer var work = List(Run).init(alloc)
+    defer var first = List(u8).init(alloc)
+    work.push(Run { lo: 0, hi: all.len })?
+    while work.pop() is Some(run) {
+        let part = all.slice(run.lo, run.hi) ?? return Err(Abort.Internal)
+        if part.len == 0 { continue }
+        set_kept(plan, part, true)
+        if checks(env, plan, &mut first)? { continue }
+        set_kept(plan, part, false)
+        if part.len == 1 {
+            let why = plan.keep(first.as_slice())?
+            if plan.sites.get_mut(part[0] as usize) is Some(s) { s.why = why }
+            continue
+        }
+        let mid = run.lo +% part.len / 2
+        work.push(Run { lo: mid, hi: run.hi })?
+        work.push(Run { lo: run.lo, hi: mid })?
+    }
+    Ok()
+}
+
+fn set_kept(plan: &mut Plan, part: []u32, kept: bool) void {
+    for k in part {
+        if plan.sites.get_mut(k as usize) is Some(s) { s.kept = kept }
+    }
+}
+
+// Whether every root of `plan`, its kept sites applied, has no more errors than before; else the first error
+// of the root that has more into `first`.
+fn checks(env: &Env, plan: &mut Plan, first: &mut List(u8)) Abort!bool {
+    let alloc = plan.texts.alloc
+    var k: usize = 0
+    while k < plan.roots.len() {
+        let root = *(plan.roots.get(k) ?? break)
+        let before = *(plan.baseline.get(k) ?? &0)
+        k +%= 1
+        defer var rpath = List(u8).init(alloc)
+        add(&mut rpath, plan.text_of(root))?
+        defer var an = Analysis.init(alloc)
+        overlay(plan, &mut an)?
+        first.clear()
+        if analyze_root(env, plan, rpath.as_slice(), &mut an, first)? > before { return Ok(false) }
+    }
+    first.clear()
+    Ok(true)
+}
+
+// Each file of `plan` whose text is not the one on disk, as an overlay of `an`.
+fn overlay(plan: &Plan, an: &mut Analysis) Abort!void {
+    defer var text = List(u8).init(plan.texts.alloc)
+    var f: usize = 0
+    while f < plan.file_count() {
+        if plan.render(f, &mut text)? { analysis.add_overlay(an, plan.path(f), text.as_slice())? }
+        f +%= 1
+    }
+    Ok()
+}
+
+// The index of `plan`'s file `path` (whose text now is `text`), added when new; matched in this pass.
+fn file_for(plan: &mut Plan, path: []u8, text: []u8) Abort!u32 {
+    if plan.file_of(path).is_none() {
+        let t = plan.keep(text)?
+        plan.files.push(File { path: plan.keep(path)?, first: t, text: t, pass: 0 })?
+    }
+    let k = plan.file_of(path) ?? return Err(Abort.Internal)
+    if plan.files.get_mut(k) is Some(f) { f.pass = plan.pass }
+    u32_of(k)
+}
+
+// `PATH:LINE:COL: skipped `RULE`: ` into `plan.notes`.
+fn site_note(plan: &mut Plan, path: []u8, line: u32, col: u32, rule: []u8) Abort!void {
+    let out = &mut plan.notes
+    add(out, path)?
+    add(out, ":")?
+    add_dec(out, line)?
+    add(out, ":")?
+    add_dec(out, col)?
+    add(out, ": skipped `")?
+    add(out, rule)?
+    add(out, "`: ")
+}
+
+// Analyzes root `path` in `an` (its overlays added): the number of errors it publishes, and the first one into
+// `first`.  A root that cannot be read has one error.
+fn analyze_root(
+    env: &Env,
+    plan: &mut Plan,
+    path: []u8,
+    an: &mut Analysis,
+    first: &mut List(u8),
+) Abort!u32 {
+    defer var text = List(u8).init(plan.texts.alloc)
+    // The root's own rewrites, else the file on disk.
+    let rendered = match plan.file_of(path) {
+        Some(f) => plan.render(f, &mut text)?,
+        None => false,
+    }
+    if not rendered and cli.read_file(env, path, &mut text)? != 0 {
+        add(first, path)?
+        add(first, ": cannot read the file")?
+        return Ok(1)
+    }
+    plan.stats.analyses +%= 1
+    analysis.analyze(env, an, path, text.as_slice(), None)?
+    errors_of(an, first)
+}
+
+/// The errors `an` publishes; the first as `PATH:LINE:COL: CODE message` into `first` (`charmc rename` verifies
+/// with it too, lsp.refactor).
+pub fn errors_of(an: &Analysis, first: &mut List(u8)) Abort!u32 {
+    let n = an.ds.len()
+    let upto = if an.upto != 0xffffffff and u32_of(an.upto)? < n { u32_of(an.upto)? } else { n }
+    var errors: u32 = 0
+    var i: u32 = 0
+    while i < upto {
+        let id = an.ds.item(i)
+        i +%= 1
+        let d = *(an.ds.get(id) ?? continue)
+        if not (d.severity is Severity.Error) { continue }
+        errors +%= 1
+        if errors > 1 { continue }
+        if d.has_span {
+            add(first, an.ds.file_path(d.span.file))?
+            let (line, col) = line_col(an.ds.file_text(d.span.file), d.span.start)
+            add(first, ":")?
+            add_dec(first, line)?
+            add(first, ":")?
+            add_dec(first, col)?
+            add(first, ": ")?
+        }
+        add(first, d.code.slice(0, d.code.len) ?? "")?
+        add(first, " ")?
+        add(first, an.ds.get_text(d.message))?
+    }
+    Ok(errors)
+}
+
+// The line and column (from 1, bytes) of offset `at` of `text`.
+fn line_col(text: []u8, at: u32) (u32, u32) {
+    var line: u32 = 1
+    var col: u32 = 1
+    for (i, b) in text.enumerate() {
+        if i >= at as usize { break }
+        if b == b'\n' {
+            line +%= 1
+            col = 1
+        } else {
+            col +%= 1
+        }
+    }
+    (line, col)
+}
+
+fn add_dec(out: &mut List(u8), n: u32) Abort!void {
+    var buf: [10]u8 = [0u8] ** 10
+    add(out, cli.dec(&mut buf, n))
+}
+
+// The real path of `p` (else `p`) and a newline into `out`.
+fn add_real(p: []u8, out: &mut List(u8)) Abort!void {
+    defer var real = List(u8).init(out.alloc)
+    real_of(p, &mut real)?
+    add(out, real.as_slice())?
+    add(out, "\n")
+}
+
+/// The real path of `p` (else `p`) into `out` (cleared first).
+pub fn real_of(p: []u8, out: &mut List(u8)) Abort!void {
+    out.clear()
+    if inputs.realpath_now(p, out) { return Ok() }
+    out.clear()
+    add(out, p)
+}
+
+// Whether `lines` (newline-terminated) has the line `s`.
+fn has_line(lines: []u8, s: []u8) bool {
+    var rest = lines
+    while mem.index_of(u8, rest, b'\n') is Some(nl) {
+        if (rest.slice(0, nl) ?? "") == s { return true }
+        rest = rest.slice(nl +% 1, rest.len) ?? ""
+    }
+    false
+}
+
+/// The roots for the files `paths`: the entry module of each one's package (a file in no package, or of a package
+/// with no entry module, is its own root), each once.
+pub fn add_roots(env: &Env, ds: &mut Diagnostics, paths: [][]u8, plan: &mut Plan) Abort!void {
+    let alloc = ds.alloc()
+    defer var manifests = List(u8).init(alloc)
+    defer var real = List(u8).init(alloc)
+    for p in paths {
+        let mt = project.find_manifest(env, ds, plugins.dirname(p))?
+        let key = match mt {
+            Some(t) => ds.get_text(t),
+            None => p,
+        }
+        real.clear()
+        add_real(key, &mut real)?
+        let line = real.as_slice().slice(0, real.len() -% 1) ?? ""
+        if has_line(manifests.as_slice(), line) { continue }
+        add(&mut manifests, real.as_slice())?
+        defer var entry = List(u8).init(alloc)
+        if mt.is_none() or not entry_of(env, alloc, p, &mut entry)? { add(&mut entry, p)? }
+        plan.add_root(entry.as_slice())?
+    }
+    Ok()
+}
+
+// The entry module of the package of file `path` into `out` (the analysis's project step); false when it has
+// none.
+fn entry_of(env: &Env, alloc: mem.Allocator, path: []u8, out: &mut List(u8)) Abort!bool {
+    defer var an = Analysis.init(alloc)
+    analysis.begin(&mut an, path, "")?
+    analysis.step(env, &mut an, path, None)?
+    analysis.entry_module(env, &mut an, out)
+}
+
+/// Applies the kept sites of the last pass: each file's text becomes its rendering, and the rewrites count in
+/// `plan.applied`; the rolled-back sites stay (`notes` lists them).  True when a file came back to a text it had
+/// before a pass: rules undo each other (named in `plan`'s notes).
+fn commit(plan: &mut Plan, set: &plugins.Set) Abort!bool {
+    let alloc = plan.texts.alloc
+    for s in plan.sites {
+        if not s.kept { continue }
+        while plan.applied.len() <= s.rule as usize { plan.applied.push(0)? }
+        if plan.applied.get_mut(s.rule as usize) is Some(n) { *n +%= 1 }
+        plan.stats.rewrites +%= 1
+    }
+    defer var text = List(u8).init(alloc)
+    var cycled = false
+    var f: usize = 0
+    while f < plan.file_count() {
+        let before = (plan.files.get(f) ?? break).text
+        let _ = plan.render(f, &mut text)?
+        if text.as_slice() != plan.text_of(before) {
+            let file = u32_of(f)?
+            if not cycled and had_text(plan, file, text.as_slice()) {
+                cycled = true
+                cycle_note(plan, set, file)?
+            }
+            plan.history.push(Past { file: file, text: before })?
+            let now = plan.keep(text.as_slice())?
+            if plan.files.get_mut(f) is Some(x) { x.text = now }
+        }
+        f +%= 1
+    }
+    var k: usize = 0
+    while k < plan.sites.len() {
+        if (plan.sites.get(k) ?? break).kept {
+            let _ = plan.sites.remove(k)
+        } else {
+            k +%= 1
+        }
+    }
+    Ok(cycled)
+}
+
+// Whether file `file` of `plan` had the text `t` before some pass.
+fn had_text(plan: &Plan, file: u32, t: []u8) bool {
+    for p in plan.history {
+        if p.file == file and plan.text_of(p.text) == t { return true }
+    }
+    false
+}
+
+// The note for file `file` coming back to an earlier text: the rules of its kept sites.
+fn cycle_note(plan: &mut Plan, set: &plugins.Set, file: u32) Abort!void {
+    defer var names = List(u8).init(plan.texts.alloc)
+    for s in plan.sites {
+        if s.file != file or not s.kept { continue }
+        let r = set.rules.get(s.rule as usize) ?? continue
+        defer var quoted = List(u8).init(plan.texts.alloc)
+        add(&mut quoted, "`")?
+        add(&mut quoted, set.text(r.name))?
+        add(&mut quoted, "`")?
+        if mem.index_of_slice(u8, names.as_slice(), quoted.as_slice()).is_some() { continue }
+        if names.len() > 0 { add(&mut names, ", ")? }
+        add(&mut names, quoted.as_slice())?
+    }
+    let path = plan.path(file as usize)
+    defer var line = List(u8).init(plan.texts.alloc)
+    add(&mut line, path)?
+    add(&mut line, ": warning: rules undo each other (")?
+    add(&mut line, names.as_slice())?
+    add(&mut line, "): the file came back to an earlier text; stopped there\n")?
+    add(&mut plan.notes, line.as_slice())
+}
+
+/// `plan`'s roots fixed to a fixed point: `collect` and `verify` again until a pass keeps nothing, a file comes
+/// back to an earlier text, or `fixpoint.MAX_PASSES` passes applied something.  With `typed_only` (`--typed`), a
+/// program that does not type-check stops it before any rewrite: false.
+pub fn fix_point(
+    env: &Env,
+    set: &mut plugins.Set,
+    only: [][]u8,
+    typed_only: bool,
+    plan: &mut Plan,
+    problems: &mut List(u8),
+) Abort!bool {
+    loop {
+        collect(env, set, only, plan, problems)?
+        if typed_only and not plan.typed { return Ok(false) }
+        if plan.sites.len() == 0 { break }
+        if plan.stats.passes == fixpoint.MAX_PASSES {
+            plan.sites.clear()
+            add(&mut plan.notes, "note: still changing after ")?
+            add_dec(&mut plan.notes, fixpoint.MAX_PASSES)?
+            add(
+                &mut plan.notes,
+                " passes; run `charmi fix` again or look for rules that feed each other\n",
+            )?
+            break
+        }
+        verify(env, plan)?
+        if plan.kept_count() == 0 { break }
+        plan.stats.passes +%= 1
+        if commit(plan, set)? {
+            plan.stats.cycles +%= 1
+            break
+        }
+    }
+    plan.stats.rolled_back = plan.skipped_count()
+    Ok(true)
+}
+
+/// `charmi fix`'s typed fixed point over `files` (read by the caller; `given`: named on the command line, so only
+/// they are rewritten, and those without the rules' words are not analyzed; else the packages around them) into
+/// `plan`.  False when `typed_only` and the program does not type-check.
+pub fn fix_inputs(
+    env: &Env,
+    ds: &mut Diagnostics,
+    set: &mut plugins.Set,
+    files: []fixpoint.Input,
+    given: bool,
+    typed_only: bool,
+    plan: &mut Plan,
+    problems: &mut List(u8),
+) Abort!bool {
+    let alloc = ds.alloc()
+    defer var words = List(u8).init(alloc)
+    plugins.required_words(set, &mut words)?
+    defer var roots = List([]u8).init(alloc)
+    for f in files {
+        if given and not fixpoint.wanted(f.text, words.as_slice()) {
+            plan.stats.prefiltered +%= 1
+        } else {
+            roots.push(f.path)?
+        }
+    }
+    plan.stats.files = u32_of(files.len)?
+    add_roots(env, ds, roots.as_slice(), plan)?
+    let none: [_][]u8 = []
+    fix_point(env, set, if given { roots.as_slice() } else { &none }, typed_only, plan, problems)
+}
+
+/// What the last pass did not apply, into `out`: a note when the program does not type-check, each site
+/// `verify` rolled back with the compiler's first message, each find refused, a cycle or the pass limit.
+pub fn notes(plan: &Plan, set: &plugins.Set, out: &mut List(u8)) Abort!void {
+    if not plan.typed and (plan.stats.rewrites > 0 or plan.sites.len() > 0) {
+        add(
+            out,
+            "note: the program does not type-check: the rules matched each file alone, as `charmc fmt` does\n  help: fix the errors first, or pass `--typed` to stop instead\n",
+        )?
+    }
+    for s in plan.sites {
+        if s.kept { continue }
+        add(out, plan.path(s.file as usize))?
+        add(out, ":")?
+        add_dec(out, s.line)?
+        add(out, ":")?
+        add_dec(out, s.col)?
+        add(out, ": skipped `")?
+        if set.rules.get(s.rule as usize) is Some(rule) { add(out, set.text(rule.name))? }
+        add(out, "`: the result would not type-check; rolled back: ")?
+        add(out, plan.why(&s))?
+        add(out, "\n")?
+    }
+    add(out, plan.notes.as_slice())
+}

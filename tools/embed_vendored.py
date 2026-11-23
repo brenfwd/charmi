@@ -37,13 +37,13 @@ CHUNK = 15 * 1024 * 1024  # under charmc's embed.EMBED_LIMIT (16 MiB a file)
 DIR_LIMIT = 64 * 1024 * 1024  # embed_dir_check.DIR_LIMIT
 COMPLETE = "COMPLETE"
 STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-vendored")
-LICENSES_DIR = os.path.join(ROOT, "charmc", "embedded-licenses")  # `charmc --licenses` (charmc/src/licenses.charmi)
+LICENSES_DIR = os.path.join(ROOT, "charmc", "embedded-licenses")  # `charmc --licenses` (charmc/src/tools/licenses.charmi)
 LICENSE_FILES = ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt")
 KEEP = ".keep"
 STD_SRC = os.path.join(ROOT, "std")
 STD_STAGE_DIR = os.path.join(ROOT, "charmc", "embedded-std")  # `std.cvp.000`: charmc extracts it (vendored_embed.std_dir)
 STD_ENTRY = "std"
-# The targets charmc embeds, one `@embed_dir` each (charmc/src/vendored_embed.charmi PACKS).
+# The targets charmc embeds, one `@embed_dir` each (charmc/src/build/vendored_embed.charmi PACKS).
 PACK_TARGETS = ("x86_64-linux", "aarch64-linux", "aarch64-macos", "wasm32-wasi")
 # The builders whose entries a program's link reads; charmc's own LLVM, the wasi-sdk and the seed are not embedded.
 EMBEDDED_TOOLS = ("llvm_libc_build.py", "awslc_build.py", "cdep_build.py", "libcxx_build.py")

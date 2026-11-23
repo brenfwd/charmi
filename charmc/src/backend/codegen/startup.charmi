@@ -1,0 +1,1009 @@
+// codegen.startup: split out of codegen.charmi (pure move).
+
+import backend.codegen.Fg
+import backend.codegen.Gen
+import backend.codegen.STACK_RESERVE
+import backend.codegen.START_SYMBOL
+import backend.codegen.const_i
+import backend.codegen.func_of
+import backend.codegen.gep
+import backend.codegen.load
+import backend.codegen.rstart.cpu_detect
+import backend.codegen.run
+import backend.codegen.stack_limit
+import backend.codegen.stacksave
+import backend.codegen.store
+import backend.codegen.views.binop
+import backend.codegen.views.bit_cast
+import backend.codegen.views.cast
+import backend.debuginfo
+import backend.llvmir
+import build.targets
+import diagnostics
+import diagnostics.Abort
+import middle.cir
+import middle.cir.Cir
+import sema.types
+import sema.types.Ty
+import std.collections.List
+import std.str.fmt_u64
+
+// ---------------------------------------------------------------------------
+// The start-up (D-132, D-458)
+
+const STACK_ROUND: i64 = 64 * 1024
+const THREAD_SLACK: i64 = 64 * 1024
+const START_TRIES: i64 = 3
+const START_FAILED: i64 = 71
+const TEST_USAGE: i64 = 2
+const ATTR_WORDS: u64 = 16
+const SIGPIPE: i64 = 13
+const MAP_PRIVATE: i64 = 2
+const MAP_ANONYMOUS_LINUX: i64 = 0x20
+const MAP_ANON_DARWIN: i64 = 0x1000
+const PROT_NONE: i64 = 0
+const PROT_READ: i64 = 1
+const PROT_READ_WRITE: i64 = 3
+const AT_PAGESZ: i64 = 6
+const PT_LOAD: i64 = 1
+const PT_GNU_RELRO: i64 = 0x6474E552
+// The ELF64 header's `e_phoff` and `e_phnum`; a program header's size and
+// its `p_type`, `p_offset`, `p_vaddr`, `p_memsz`.
+const E_PHOFF: i64 = 32
+const E_PHNUM: i64 = 56
+const PHDR_SIZE: i64 = 56
+const P_TYPE: i64 = 0
+const P_OFFSET: i64 = 8
+const P_VADDR: i64 = 16
+const P_MEMSZ: i64 = 40
+/// The page size when `getauxval(AT_PAGESZ)` gives none.
+const DEFAULT_PAGE: i64 = 4096
+const ASCII_ZERO: i64 = 48
+
+const STATUS_RAN: i64 = 0
+const STATUS_STACK_TOO_SMALL: i64 = 1
+const STATUS_NOT_RUN: i64 = 2
+
+/// The start context (`Sg.ctx_ty`: a word per slot, on the entry's stack)
+/// that the entry (`main`, WASI's `__main_argc_argv`) fills and passes to
+/// `start`, which answers in it (D-132, D-1881).  `Sg.ctx_ty` takes its
+/// length from here.
+pub const Slot = enum(u8) {
+    /// `start`'s answer when the stack was too small: the bytes missing.
+    Deficit,
+    /// `STATUS_RAN`, `STATUS_STACK_TOO_SMALL` or `STATUS_NOT_RUN`.
+    Status,
+    /// `main`'s result, sign-extended.
+    Result,
+    /// The test runner's test index (0 in a program).
+    TestIndex,
+    /// The C `main`'s `argc`, sign-extended.
+    Argc,
+    /// `argv` and `envp`, as addresses.
+    Argv,
+    Envp,
+    /// The lowest address of the stack `start` runs on.  Stays last:
+    /// `SLOTS` counts up to it.
+    StackLow,
+}
+
+/// The number of `Slot`s: the start context's length.
+const SLOTS: u64 = (Slot.StackLow as u64) + 1
+
+/// One entry's start context: an `alloca` of `Sg.ctx_ty` (or `start`'s
+/// argument).
+const StartCtx = struct { ptr: llvmir.Val, ty: llvmir.Ty }
+
+/// Where an entry finds the environment for `Slot.Envp`.
+const EnvpFrom = enum {
+    /// C's `main`'s third argument.
+    Arg,
+    /// The global (WASI libc's `environ`), loaded.
+    Global(llvmir.Val),
+}
+
+/// One LLVM function being built (D-1880): the generator, the function and
+/// the block that instructions go to.  Each method emits one instruction
+/// (the one it is named after) at the end of the current block, or makes a
+/// constant; like rustc's `Builder` (`bx.store(..)`) and Cranelift's
+/// `FunctionBuilder`.
+const FnBuilder = struct {
+    g: &mut Gen,
+    f: llvmir.Val,
+    b: llvmir.Builder,
+
+    /// Builds `f` from its new entry block (with -g, under the start-up's
+    /// artificial subprogram: D-098).
+    fn new(g: &mut Gen, f: llvmir.Val) Abort!Self {
+        let b = sg_builder(g, f)?
+        Ok(Self { g: g, f: f, b: b })
+    }
+
+    /// `f`'s parameter `i`.
+    fn arg(self: &Self, i: u32) Abort!llvmir.Val { self.g.m.arg(self.f, i) }
+    /// The constant `v` of `i64` / `i32`.
+    fn const_i64(self: &mut Self, v: i64) Abort!llvmir.Val { const_i(self.g, 64, v) }
+    fn const_i32(self: &mut Self, v: i64) Abort!llvmir.Val { const_i(self.g, 32, v) }
+
+    /// A new block at the end of `f`.
+    fn block(self: &mut Self, name: []u8) Abort!llvmir.Val { self.g.m.append_block(self.f, name) }
+    /// Instructions go to the end of `blk` from here on.
+    fn at(self: &mut Self, blk: llvmir.Val) Abort!void {
+        self.g.m.position_at_end(&mut self.b, blk)
+    }
+
+    /// `getelementptr inbounds ty, base, idx..`.
+    fn gep(self: &mut Self, ty: llvmir.Ty, base: llvmir.Val, idx: []llvmir.Val) Abort!llvmir.Val {
+        self.g.m.gep(&mut self.b, ty, base, idx, true, "")
+    }
+    /// The null pointer.
+    fn null_ptr(self: &mut Self) Abort!llvmir.Val {
+        let p = self.g.ptr_type
+        self.g.m.const_null(p)
+    }
+
+    fn alloca(self: &mut Self, ty: llvmir.Ty, name: []u8) Abort!llvmir.Val {
+        self.g.m.alloca(&mut self.b, ty, None, name)
+    }
+    fn store(self: &mut Self, v: llvmir.Val, p: llvmir.Val) Abort!void {
+        let _ = self.g.m.store(&mut self.b, v, p, None)?
+        Ok()
+    }
+    /// Stores the `i64` constant `v`.
+    fn store_i64(self: &mut Self, v: i64, p: llvmir.Val) Abort!void {
+        let c = self.const_i64(v)?
+        self.store(c, p)
+    }
+    fn load(self: &mut Self, ty: llvmir.Ty, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+        self.g.m.load(&mut self.b, ty, p, None, name)
+    }
+    fn load_i64(self: &mut Self, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+        ld64(self.g, &mut self.b, p, name)
+    }
+    fn cast(self: &mut Self, op: []u8, v: llvmir.Val, ty: llvmir.Ty, name: []u8) Abort!llvmir.Val {
+        self.g.m.cast(&mut self.b, op, v, ty, name)
+    }
+    fn sext_i64(self: &mut Self, v: llvmir.Val) Abort!llvmir.Val {
+        let t = self.g.m.int(64)?
+        self.cast("sext", v, t, "")
+    }
+    fn trunc_i32(self: &mut Self, v: llvmir.Val, name: []u8) Abort!llvmir.Val {
+        let t = self.g.m.int(32)?
+        self.cast("trunc", v, t, name)
+    }
+    fn ptr_to_i64(self: &mut Self, v: llvmir.Val, name: []u8) Abort!llvmir.Val {
+        let t = self.g.m.int(64)?
+        self.cast("ptrtoint", v, t, name)
+    }
+    fn i64_to_ptr(self: &mut Self, v: llvmir.Val) Abort!llvmir.Val {
+        let t = self.g.ptr_type
+        self.cast("inttoptr", v, t, "")
+    }
+    /// `op` (`add`, `sub`, `mul`, `and`, `or`) without flags.
+    fn binop(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val, name: []u8) Abort!llvmir.Val {
+        self.g.m.binop(&mut self.b, op, l, r, "", name)
+    }
+    /// `icmp` with an unsigned / a signed `op` (`==`, `<`, `>=`, ..).
+    fn icmp_u(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val) Abort!llvmir.Val {
+        self.g.m.icmp_unsigned(&mut self.b, op, l, r, "")
+    }
+    fn icmp_s(self: &mut Self, op: []u8, l: llvmir.Val, r: llvmir.Val) Abort!llvmir.Val {
+        self.g.m.icmp_signed(&mut self.b, op, l, r, "")
+    }
+    fn select(
+        self: &mut Self,
+        c: llvmir.Val,
+        t: llvmir.Val,
+        e: llvmir.Val,
+        name: []u8,
+    ) Abort!llvmir.Val {
+        self.g.m.select(&mut self.b, c, t, e, name)
+    }
+    fn branch(self: &mut Self, blk: llvmir.Val) Abort!void {
+        let _ = self.g.m.branch(&mut self.b, blk)?
+        Ok()
+    }
+    fn branch_if(self: &mut Self, c: llvmir.Val, then: llvmir.Val, other: llvmir.Val) Abort!void {
+        let _ = self.g.m.cbranch(&mut self.b, c, then, other)?
+        Ok()
+    }
+    fn ret(self: &mut Self, v: llvmir.Val) Abort!void {
+        let _ = self.g.m.ret(&mut self.b, v)?
+        Ok()
+    }
+    /// Returns the `i32` constant `v`.
+    fn ret_i32(self: &mut Self, v: i64) Abort!void {
+        let c = self.const_i32(v)?
+        self.ret(c)
+    }
+    /// A call of `callee` as the function type `callee.1` (`c_fn`'s pair).
+    fn call(
+        self: &mut Self,
+        callee: (llvmir.Val, llvmir.Ty),
+        args: []llvmir.Val,
+        name: []u8,
+    ) Abort!llvmir.Val {
+        ccall(self.g, &mut self.b, callee, args, name)
+    }
+    /// A call of the function `f`, as its own type.
+    fn call_fn(self: &mut Self, f: llvmir.Val, args: []llvmir.Val) Abort!llvmir.Val {
+        let t = self.g.m.value_type(f)?
+        self.call((f, t), args, "")
+    }
+    /// The C function `name` (`c_fn`).
+    fn c_fn(self: &mut Self, name: []u8, ret: llvmir.Ty, params: []llvmir.Ty) Abort!(
+        llvmir.Val,
+        llvmir.Ty,
+    ) {
+        c_fn(self.g, &mut self.b, name, ret, params)
+    }
+
+    /// The address of `cx`'s `slot`.
+    fn slot(self: &mut Self, cx: StartCtx, slot: Slot) Abort!llvmir.Val {
+        let z = const_i(self.g, 32, 0)?
+        let k = const_i(self.g, 32, slot as i64)?
+        let idx: [_]llvmir.Val = [z, k]
+        if self.g.m.is_opaque(self.g.m.type_of(cx.ptr)) {
+            return self.g.m.gep(&mut self.b, cx.ty, cx.ptr, &idx, true, "")
+        }
+        self.g.m.gep_typed(&mut self.b, cx.ptr, &idx, true, "")
+    }
+    /// Stores the `i64` `v` / the constant `v` in `cx`'s `slot`.
+    fn set(self: &mut Self, cx: StartCtx, slot: Slot, v: llvmir.Val) Abort!void {
+        let p = self.slot(cx, slot)?
+        self.store(v, p)
+    }
+    fn set_i64(self: &mut Self, cx: StartCtx, slot: Slot, v: i64) Abort!void {
+        let c = self.const_i64(v)?
+        self.set(cx, slot, c)
+    }
+    /// Loads `cx`'s `slot`.
+    fn get(self: &mut Self, cx: StartCtx, slot: Slot, name: []u8) Abort!llvmir.Val {
+        let p = self.slot(cx, slot)?
+        self.load_i64(p, name)
+    }
+
+    /// Writes `msg` (a `message`) to stderr and returns `status`.
+    fn fail(self: &mut Self, msg: llvmir.Val, status: i64) Abort!void {
+        write_stderr(self.g, &mut self.b, msg)?
+        self.ret_i32(status)
+    }
+}
+
+/// The global `name`, declared as a `ty` when the program has none.
+fn global_or_declare(g: &mut Gen, name: []u8, ty: llvmir.Ty) Abort!llvmir.Val {
+    if g.m.get_global(name)? is Some(v) { return Ok(v) }
+    g.m.global_var(ty, name)
+}
+
+/// A start-up function `name` of the C type `ret(params)`: nounwind, its
+/// frame not counted against a stack-size warning.
+pub fn startup_fn(
+    g: &mut Gen,
+    name: []u8,
+    ret: llvmir.Ty,
+    params: []llvmir.Ty,
+    internal: bool,
+) Abort!llvmir.Val {
+    let fty = g.m.func(ret, params, false)?
+    let f = g.m.function(fty, name)?
+    g.m.add_fn_raw_attr(f, "\"warn-stack-size\"=\"0\"")?
+    if internal { g.m.set_linkage(f, "internal")? }
+    g.m.add_fn_attr(f, "nounwind")?
+    Ok(f)
+}
+
+/// The start context at `ptr` with the test index 0 and the C entry's
+/// `argc`, `argv` (its arguments 0 and 1) and `envp` (D-1881): what every
+/// entry gives `start`.
+fn start_ctx(fb: &mut FnBuilder, sg: &Sg, ptr: llvmir.Val, envp: EnvpFrom) Abort!StartCtx {
+    let cx = StartCtx { ptr: ptr, ty: sg.ctx_ty }
+    fb.set_i64(cx, Slot.TestIndex, 0)?
+    let argc = fb.arg(0)?
+    let argc64 = fb.sext_i64(argc)?
+    fb.set(cx, Slot.Argc, argc64)?
+    let argv = fb.arg(1)?
+    let argv64 = fb.ptr_to_i64(argv, "")?
+    fb.set(cx, Slot.Argv, argv64)?
+    let env = match envp {
+        EnvpFrom.Arg => fb.arg(2)?,
+        EnvpFrom.Global(gv) => {
+            let p = fb.g.ptr_type
+            fb.load(p, gv, "envp")?
+        },
+    }
+    let env64 = fb.ptr_to_i64(env, "")?
+    fb.set(cx, Slot.Envp, env64)?
+    Ok(cx)
+}
+
+/// Returns `main`'s result from `cx` (its `Slot.Result`, as C's `int`).
+fn ret_result(fb: &mut FnBuilder, cx: StartCtx) Abort!void {
+    let r = fb.get(cx, Slot.Result, "")?
+    let r32 = fb.trunc_i32(r, "")?
+    fb.ret(r32)
+}
+
+/// The message `name`: `head`, the decimal `n`, `tail`.
+fn message_with(g: &mut Gen, name: []u8, head: []u8, n: i64, tail: []u8) Abort!llvmir.Val {
+    defer var text = List(u8).init(g.m.alloc)
+    text.extend_from_slice(head)?
+    var buf: [20]u8 = [0u8] ** 20
+    text.extend_from_slice(fmt_u64(&mut buf, n.bit_cast(u64)))?
+    text.extend_from_slice(tail)?
+    let msg = message(g, name, &text)?
+    Ok(msg)
+}
+
+fn thread_stack_size(main_stack: i64) i64 {
+    let n = main_stack +% STACK_RESERVE +% THREAD_SLACK
+    (n +% STACK_ROUND -% 1) / STACK_ROUND *% STACK_ROUND
+}
+
+/// The start-up's state: the Charmi `main`, the test count (-1 in a
+/// program), whether `main` takes the OS arguments, the start context's
+/// and the pthread attribute's types.
+const Sg = struct {
+    charmi_main: llvmir.Val,
+    tests: i64,
+    takes_os: bool,
+    ctx_ty: llvmir.Ty,
+    attr_ty: llvmir.Ty,
+}
+
+pub fn startup_gen(
+    g: &mut Gen,
+    c: &Cir,
+    ts: &mut types.Types,
+    llfn: llvmir.Val,
+    fid: cir.FnId,
+    tests: u32,
+) Abort!void {
+    // `tests` >= 0 only for the test runner (`run` passes `test_count`).
+    let t: i64 = if g.prog.test_main == Some(fid) { tests as i64 } else { -1 }
+    g.startup_fn = Some(func_of(c, fid)?)
+    let sg = new_sg(g, llfn, t)?
+    sg_run(g, &sg)
+}
+
+fn new_sg(g: &mut Gen, charmi_main: llvmir.Val, tests: i64) Abort!Sg {
+    let i64t = g.m.int(64)?
+    var n = g.m.arg_count(charmi_main)?
+    if tests >= 0 { n -%= 1 }
+    Ok(Sg {
+        charmi_main: charmi_main,
+        tests: tests,
+        takes_os: n == 3,
+        ctx_ty: g.m.array(i64t, SLOTS)?,
+        attr_ty: g.m.array(i64t, ATTR_WORDS)?,
+    })
+}
+
+fn sg_run(g: &mut Gen, sg: &Sg) Abort!void {
+    let start = gen_start(g, sg)?
+    if g.opts.target.arch == targets.WASM32 { return gen_main_wasi(g, sg, start) }
+    gen_main(g, sg, start)
+}
+
+/// WASI's entry (D-1944): wasi-libc's `_start` calls `__main_argc_argv`,
+/// which runs `start` directly on the module's one stack (no threads, no
+/// mmap); its lowest address is wasm-ld's `__stack_low`, and the link sizes
+/// the stack for `main_stack` (`-z stack-size`, `wasi_stack_size`).
+fn gen_main_wasi(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
+    let i32t = g.m.int(32)?
+    let p = g.ptr_type
+    let f = startup_fn(g, "__main_argc_argv", i32t, &[i32t, p], false)?
+    var fb = FnBuilder.new(g, f)?
+    let ctx = fb.alloca(sg.ctx_ty, "ctx")?
+    // wasi-libc fills `environ` when a program names it.
+    let environ = global_or_declare(fb.g, "environ", p)?
+    let cx = start_ctx(&mut fb, sg, ctx, EnvpFrom.Global(environ))?
+    if sg.tests >= 0 { parse_test_index(&mut fb, sg, cx)? }
+    fb.set_i64(cx, Slot.Deficit, 0)?
+    fb.set_i64(cx, Slot.Status, STATUS_NOT_RUN)?
+    let i8t = fb.g.m.int(8)?
+    let bytes = fb.g.m.array(i8t, 0)?
+    let stack_low = global_or_declare(fb.g, "__stack_low", bytes)?
+    let lo = fb.ptr_to_i64(stack_low, "lo")?
+    fb.set(cx, Slot.StackLow, lo)?
+    let ctxp = fb.cast("bitcast", ctx, p, "")?
+    let _ = fb.call_fn(start, &[ctxp])?
+    let status = fb.get(cx, Slot.Status, "")?
+    let done = fb.block("done")?
+    let fail = fb.block("fail")?
+    let ran = fb.const_i64(STATUS_RAN)?
+    let c = fb.icmp_u("==", status, ran)?
+    fb.branch_if(c, done, fail)?
+    fb.at(done)?
+    ret_result(&mut fb, cx)?
+    fb.at(fail)?
+    let msg = message_with(
+        fb.g,
+        "charmi:start_failed",
+        "charmi: cannot start: main needs a stack of ",
+        wasi_stack_size(fb.g.opts.main_stack),
+        " bytes; the module was linked with a smaller one\n",
+    )?
+    fb.fail(msg, START_FAILED)
+}
+
+/// The stack a wasm32 module is linked with for `main_stack` (D-1944):
+/// `thread_stack_size`'s rounding, the wasm page (64 KiB) a multiple.
+pub fn wasi_stack_size(main_stack: i64) i64 { thread_stack_size(main_stack) }
+
+/// The C function `name` with this type, declared once (a cast of the
+/// program's own declaration of another type).
+fn c_fn(
+    g: &mut Gen,
+    b: &mut llvmir.Builder,
+    name: []u8,
+    ret: llvmir.Ty,
+    params: []llvmir.Ty,
+) Abort!(llvmir.Val, llvmir.Ty) {
+    let fnty = g.m.func(ret, params, false)?
+    match g.m.get_global(name)? {
+        None => {
+            let f = g.m.function(fnty, name)?
+            g.m.add_fn_attr(f, "nounwind")?
+            Ok((f, fnty))
+        },
+        Some(e) => {
+            if g.m.is_function(e) and g.m.same_type(g.m.value_type(e)?, fnty) {
+                return Ok((e, fnty))
+            }
+            let pt = g.m.ptr_to(fnty)?
+            Ok((g.m.cast(b, "bitcast", e, pt, "")?, fnty))
+        },
+    }
+}
+
+pub fn ccall(
+    g: &mut Gen,
+    b: &mut llvmir.Builder,
+    f: (llvmir.Val, llvmir.Ty),
+    args: []llvmir.Val,
+    name: []u8,
+) Abort!llvmir.Val {
+    let (v, t) = f
+    let noraw: [_][]u8 = []
+    g.m.call(b, t, v, args, &noraw, name)
+}
+
+fn sg_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
+    let e = g.m.append_block(f, "entry")?
+    var b = llvmir.builder()
+    g.m.position_at_end(&mut b, e)?
+    // With -g: an artificial subprogram at the Charmi `main`'s line (D-098).
+    if g.has_dbg and g.startup_fn is Some(entry) {
+        let internal = is_internal(g, f)?
+        let sub = debuginfo.startup_subprogram(&mut g.dbg, &mut g.m, &g.src, f, &entry, internal)?
+        b.dbg = sub.entry_loc
+    }
+    Ok(b)
+}
+
+// cpu_detect's builder: no subprogram (charmi0 makes a plain IRBuilder).
+pub fn plain_builder(g: &mut Gen, f: llvmir.Val) Abort!llvmir.Builder {
+    let e = g.m.append_block(f, "entry")?
+    var b = llvmir.builder()
+    g.m.position_at_end(&mut b, e)?
+    Ok(b)
+}
+
+pub fn is_internal(g: &Gen, f: llvmir.Val) Abort!bool {
+    let l = g.m.linkage(f)?
+    Ok(l != llvmir.NONE and g.m.text(l) == "internal")
+}
+
+pub fn set_location(g: &mut Gen, fg: &mut Fg, span: ?diagnostics.Span) Abort!void {
+    if not g.has_dbg { return Ok() }
+    debuginfo.set_location(&mut g.dbg, &mut g.m, &g.src, fg.sub, &mut fg.b, span)
+}
+
+pub fn inst_span(i: &cir.Inst) ?diagnostics.Span {
+    match *i {
+        cir.Inst.Assign(x) => x.span,
+        cir.Inst.Call(x) => x.span,
+        cir.Inst.StorageLive(x) => x.span,
+        cir.Inst.StorageDead(x) => x.span,
+        cir.Inst.Discard(x) => x.span,
+        cir.Inst.Destructure(x) => x.span,
+        cir.Inst.IterEnd(x) => x.span,
+        cir.Inst.Forget(x) => x.span,
+        cir.Inst.ErrDeferBegin(x) => x.span,
+        cir.Inst.ErrDeferEnd(x) => x.span,
+    }
+}
+
+pub fn term_span(t: &cir.Terminator) ?diagnostics.Span {
+    match *t {
+        cir.Terminator.Goto(x) => x.span,
+        cir.Terminator.Branch(x) => x.span,
+        cir.Terminator.Return(x) => x.span,
+        cir.Terminator.Unreachable(x) => x.span,
+    }
+}
+
+pub fn i64c(g: &mut Gen, v: i64) Abort!llvmir.Val { const_i(g, 64, v) }
+fn i32c(g: &mut Gen, v: i64) Abort!llvmir.Val { const_i(g, 32, v) }
+
+fn ld64(g: &mut Gen, b: &mut llvmir.Builder, p: llvmir.Val, name: []u8) Abort!llvmir.Val {
+    let t = g.m.int(64)?
+    g.m.load(b, t, p, None, name)
+}
+
+/// `start(ctx)`: on the stack it runs on, checks the room left against
+/// `main_stack` (answering `STATUS_STACK_TOO_SMALL` and the deficit), else
+/// calls the Charmi `main` with what `cx` holds and answers its result.
+fn gen_start(g: &mut Gen, sg: &Sg) Abort!llvmir.Val {
+    let p = g.ptr_type
+    let f = startup_fn(g, START_SYMBOL, p, &[p], true)?
+    var fb = FnBuilder.new(g, f)?
+    let cx = StartCtx { ptr: fb.arg(0)?, ty: sg.ctx_ty }
+    let sp_ptr = fb.call_fn(stacksave(fb.g)?, &[])?
+    let sp = fb.ptr_to_i64(sp_ptr, "sp")?
+    let nul = fb.null_ptr()?
+    let lo = fb.get(cx, Slot.StackLow, "lo")?
+    let need = fb.g.opts.main_stack +% STACK_RESERVE
+    let above = fb.icmp_u(">", sp, lo)?
+    let diff = fb.binop("sub", sp, lo, "")?
+    let zero = fb.const_i64(0)?
+    let room = fb.select(above, diff, zero, "room")?
+    let need_c = fb.const_i64(need)?
+    let enough = fb.icmp_u(">=", room, need_c)?
+    let run = fb.block("run")?
+    let small = fb.block("too_small")?
+    fb.branch_if(enough, run, small)?
+
+    fb.at(small)?
+    let deficit = fb.binop("sub", need_c, room, "")?
+    fb.set(cx, Slot.Deficit, deficit)?
+    fb.set_i64(cx, Slot.Status, STATUS_STACK_TOO_SMALL)?
+    fb.ret(nul)?
+
+    fb.at(run)?
+    if fb.g.has_recursive {
+        let main_stack = fb.const_i64(fb.g.opts.main_stack)?
+        let limit = fb.binop("sub", sp, main_stack, "")?
+        fb.store(limit, stack_limit(fb.g)?)?
+    }
+    errdefer var args = List(llvmir.Val).init(fb.g.m.alloc)
+    if sg.tests >= 0 {
+        let index = fb.get(cx, Slot.TestIndex, "")?
+        args.push(fb.trunc_i32(index, "index")?)?
+    }
+    if sg.takes_os {
+        let argc = fb.get(cx, Slot.Argc, "")?
+        args.push(fb.trunc_i32(argc, "argc")?)?
+        args.push(fb.get(cx, Slot.Argv, "")?)?
+        args.push(fb.get(cx, Slot.Envp, "")?)?
+    }
+    let r = fb.call_fn(sg.charmi_main, &args)?
+    args.deinit()
+    let result = fb.sext_i64(r)?
+    fb.set(cx, Slot.Result, result)?
+    fb.set_i64(cx, Slot.Status, STATUS_RAN)?
+    fb.ret(nul)?
+    Ok(f)
+}
+
+fn message(g: &mut Gen, name: []u8, text: []u8) Abort!llvmir.Val {
+    let i8t = g.m.int(8)?
+    let arr = g.m.array(i8t, text.len as u64)?
+    let msg = g.m.global_var(arr, name)?
+    g.m.set_linkage(msg, "private")?
+    g.m.set_unnamed_addr(msg, true)?
+    g.m.set_constant(msg, true)?
+    g.m.set_align(msg, 1)?
+    let init = g.m.const_bytes(arr, text)?
+    g.m.set_initializer(msg, init)?
+    Ok(msg)
+}
+
+/// `write(2, msg, len)`, unless the program defines a `write` of its own.
+fn write_stderr(g: &mut Gen, b: &mut llvmir.Builder, msg: llvmir.Val) Abort!void {
+    if g.m.get_global("write")? is Some(e) and g.m.is_function(e) and g.m.has_blocks(e)? {
+        return Ok()
+    }
+    // C's `ssize_t write(int, const void *, size_t)`: 32-bit sizes on wasm32.
+    let i64t = g.m.int(if g.opts.target.arch == targets.WASM32 { 32 } else { 64 })?
+    let i32t = g.m.int(32)?
+    let ps: [_]llvmir.Ty = [i32t, g.ptr_type, i64t]
+    let w = c_fn(g, b, "write", i64t, &ps)?
+    let n = g.m.count(g.m.value_type(msg)?)?
+    let two = i32c(g, 2)?
+    let pty = g.ptr_type
+    let mp = g.m.cast(b, "bitcast", msg, pty, "")?
+    let nn = g.m.const_int(i64t, n.bit_cast(i64))?
+    let args: [_]llvmir.Val = [two, mp, nn]
+    let _ = ccall(g, b, w, &args, "")?
+    Ok()
+}
+
+/// The test runner's entry: its one argument, the decimal index of the test
+/// to run (below `sg.tests`), into `cx`'s `Slot.TestIndex`; else the usage
+/// on stderr and `TEST_USAGE`.
+fn parse_test_index(fb: &mut FnBuilder, sg: &Sg, cx: StartCtx) Abort!void {
+    let argc = fb.arg(0)?
+    let argv = fb.arg(1)?
+    let i8t = fb.g.m.int(8)?
+    let i64t = fb.g.m.int(64)?
+    let p = fb.g.ptr_type
+    let usage = fb.block("usage")?
+    let have = fb.block("have_arg")?
+    let two = fb.const_i32(2)?
+    let one_arg = fb.icmp_s("==", argc, two)?
+    fb.branch_if(one_arg, have, usage)?
+
+    fb.at(have)?
+    let one = fb.const_i64(1)?
+    let argv1 = fb.gep(p, argv, &[one])?
+    let arg = fb.load(p, argv1, "")?
+    let pos = fb.alloca(i64t, "pos")?
+    let val = fb.alloca(i64t, "value")?
+    fb.store_i64(0, pos)?
+    fb.store_i64(0, val)?
+    let digit = fb.block("digit")?
+    fb.branch(digit)?
+
+    fb.at(digit)?
+    let at = fb.load_i64(pos, "")?
+    let chp = fb.gep(i8t, arg, &[at])?
+    let ch = fb.load(i8t, chp, "")?
+    let end = fb.block("arg_end")?
+    let more = fb.block("not_end")?
+    let nul_char = fb.g.m.const_int(i8t, 0)?
+    let is_nul = fb.icmp_u("==", ch, nul_char)?
+    fb.branch_if(is_nul, end, more)?
+
+    fb.at(more)?
+    let ch64 = fb.cast("zext", ch, i64t, "")?
+    let zero_char = fb.const_i64(ASCII_ZERO)?
+    let d = fb.binop("sub", ch64, zero_char, "")?
+    let is_digit = fb.block("is_digit")?
+    let ten = fb.const_i64(10)?
+    let below_ten = fb.icmp_u("<", d, ten)?
+    fb.branch_if(below_ten, is_digit, usage)?
+
+    fb.at(is_digit)?
+    let so_far = fb.load_i64(val, "")?
+    let shifted = fb.binop("mul", so_far, ten, "")?
+    let v = fb.binop("add", shifted, d, "")?
+    fb.store(v, val)?
+    let next = fb.binop("add", at, one, "")?
+    fb.store(next, pos)?
+    let count = fb.const_i64(if sg.tests > 0 { sg.tests } else { 0 })?
+    let in_range = fb.icmp_u("<", v, count)?
+    fb.branch_if(in_range, digit, usage)?
+
+    fb.at(end)?
+    let good = fb.block("index_ok")?
+    let len = fb.load_i64(pos, "")?
+    let zero = fb.const_i64(0)?
+    let some = fb.icmp_u(">", len, zero)?
+    fb.branch_if(some, good, usage)?
+
+    fb.at(usage)?
+    let msg = if sg.tests <= 0 {
+        message(
+            fb.g,
+            "charmi:test_usage",
+            "usage: this test executable has no tests; run it with `charmi test`\n",
+        )?
+    } else {
+        message_with(
+            fb.g,
+            "charmi:test_usage",
+            "usage: a test executable takes one argument, the index of the test to run (0 to ",
+            sg.tests -% 1,
+            "); run it with `charmi test`\n",
+        )?
+    }
+    fb.fail(msg, TEST_USAGE)?
+
+    fb.at(good)?
+    let index = fb.load_i64(val, "")?
+    fb.set(cx, Slot.TestIndex, index)
+}
+
+/// `charmi:protect_relro()`: a static executable's RELRO segment made
+/// read-only (`mprotect`, its whole pages) from the program headers at
+/// `__ehdr_start`; 0 when there is none, else `mprotect`'s result.
+fn protect_relro(g: &mut Gen) Abort!llvmir.Val {
+    let i64t = g.m.int(64)?
+    let i32t = g.m.int(32)?
+    let i16t = g.m.int(16)?
+    let fty = g.m.func(i32t, &[], false)?
+    let f = g.m.function(fty, "charmi:protect_relro")?
+    g.m.set_linkage(f, "internal")?
+    g.m.add_fn_attr(f, "nounwind")?
+    var fb = FnBuilder.new(g, f)?
+    let ehdr_gv = fb.g.m.get_global("__ehdr_start")? ?? {
+        let i8t = fb.g.m.int(8)?
+        let bytes = fb.g.m.array(i8t, 0)?
+        let e = fb.g.m.global_var(bytes, "__ehdr_start")?
+        fb.g.m.set_storage_class(e, "hidden")?
+        e
+    }
+    let getauxval = fb.c_fn("getauxval", i64t, &[i64t])?
+    let mprotect = fb.c_fn("mprotect", i32t, &[fb.g.ptr_type, i64t, i32t])?
+    let ehdr = fb.ptr_to_i64(ehdr_gv, "ehdr")?
+    let phoff = word(&mut fb, ehdr, E_PHOFF, i64t)?
+    let phdrs = fb.binop("add", ehdr, phoff, "phdrs")?
+    let phnum16 = word(&mut fb, ehdr, E_PHNUM, i16t)?
+    let phnum = fb.cast("zext", phnum16, i64t, "phnum")?
+    let i = fb.alloca(i64t, "i")?
+    let load_v = fb.alloca(i64t, "load_vaddr")?
+    let rv = fb.alloca(i64t, "relro_vaddr")?
+    let rs = fb.alloca(i64t, "relro_size")?
+    fb.store_i64(0, i)?
+    fb.store_i64(-1, load_v)?
+    fb.store_i64(0, rv)?
+    fb.store_i64(0, rs)?
+    let lp = fb.block("phdr")?
+    let body = fb.block("phdr_body")?
+    let after = fb.block("phdr_done")?
+    fb.branch(lp)?
+    fb.at(lp)?
+    let k = fb.load_i64(i, "")?
+    let more = fb.icmp_u("<", k, phnum)?
+    fb.branch_if(more, body, after)?
+
+    // Program header `k`: the first PT_LOAD at offset 0 gives
+    // the load address, PT_GNU_RELRO the segment.
+    fb.at(body)?
+    let phdr_size = fb.const_i64(PHDR_SIZE)?
+    let k_off = fb.binop("mul", k, phdr_size, "")?
+    let ph = fb.binop("add", phdrs, k_off, "")?
+    let p_type = word(&mut fb, ph, P_TYPE, i32t)?
+    let p_offset = word(&mut fb, ph, P_OFFSET, i64t)?
+    let p_vaddr = word(&mut fb, ph, P_VADDR, i64t)?
+    let p_memsz = word(&mut fb, ph, P_MEMSZ, i64t)?
+    let pt_load = fb.const_i32(PT_LOAD)?
+    let is_load = fb.icmp_u("==", p_type, pt_load)?
+    let zero = fb.const_i64(0)?
+    let at_zero = fb.icmp_u("==", p_offset, zero)?
+    var first = fb.binop("and", is_load, at_zero, "")?
+    let lv_now = fb.load_i64(load_v, "")?
+    let unset = fb.const_i64(-1)?
+    let lv_unset = fb.icmp_s("==", lv_now, unset)?
+    first = fb.binop("and", first, lv_unset, "")?
+    let lv_again = fb.load_i64(load_v, "")?
+    let lv_new = fb.select(first, p_vaddr, lv_again, "")?
+    fb.store(lv_new, load_v)?
+    let pt_relro = fb.const_i32(PT_GNU_RELRO)?
+    let relro = fb.icmp_u("==", p_type, pt_relro)?
+    let rv_now = fb.load_i64(rv, "")?
+    let rv_new = fb.select(relro, p_vaddr, rv_now, "")?
+    fb.store(rv_new, rv)?
+    let rs_now = fb.load_i64(rs, "")?
+    let rs_new = fb.select(relro, p_memsz, rs_now, "")?
+    fb.store(rs_new, rs)?
+    let one = fb.const_i64(1)?
+    let k1 = fb.binop("add", k, one, "")?
+    fb.store(k1, i)?
+    fb.branch(lp)?
+
+    fb.at(after)?
+    let lv = fb.load_i64(load_v, "")?
+    let size = fb.load_i64(rs, "")?
+    let nb = fb.block("none")?
+    let found = fb.block("found")?
+    let no_load = fb.icmp_s("==", lv, unset)?
+    let no_relro = fb.icmp_u("==", size, zero)?
+    let missing = fb.binop("or", no_load, no_relro, "")?
+    fb.branch_if(missing, nb, found)?
+    fb.at(nb)?
+    fb.ret_i32(0)?
+
+    // Its whole pages: [start rounded up, end rounded down).
+    fb.at(found)?
+    let bias = fb.binop("sub", ehdr, lv, "")?
+    let rvl = fb.load_i64(rv, "")?
+    let start = fb.binop("add", bias, rvl, "relro_start")?
+    let end = fb.binop("add", start, size, "relro_end")?
+    let at_pagesz = fb.const_i64(AT_PAGESZ)?
+    var page = fb.call(getauxval, &[at_pagesz], "page")?
+    let no_page = fb.icmp_u("==", page, zero)?
+    let page_4k = fb.const_i64(DEFAULT_PAGE)?
+    page = fb.select(no_page, page_4k, page, "")?
+    let mask = fb.binop("sub", zero, page, "")?
+    let lo = fb.binop("and", start, mask, "")?
+    let hi = fb.binop("and", end, mask, "")?
+    let whole = fb.block("whole_pages")?
+    let some = fb.icmp_u(">", hi, lo)?
+    fb.branch_if(some, whole, nb)?
+    fb.at(whole)?
+    let lo_ptr = fb.i64_to_ptr(lo)?
+    let len = fb.binop("sub", hi, lo, "")?
+    let prot_read = fb.const_i32(PROT_READ)?
+    let rc = fb.call(mprotect, &[lo_ptr, len, prot_read], "")?
+    fb.ret(rc)?
+    Ok(f)
+}
+
+/// `protect_relro`'s `word`: the `ty` at `addr + off`.
+fn word(fb: &mut FnBuilder, addr: llvmir.Val, off: i64, ty: llvmir.Ty) Abort!llvmir.Val {
+    let o = fb.const_i64(off)?
+    let s = fb.binop("add", addr, o, "")?
+    let pt = fb.g.m.ptr_to(ty)?
+    let p = fb.cast("inttoptr", s, pt, "")?
+    fb.load(ty, p, "")
+}
+
+/// C's `main` (Linux, macOS, static): makes the RELRO segment read-only
+/// (static builds) and detects the CPU's features when the program asks;
+/// then runs `start` on a thread whose stack (mmap'd, under a guard
+/// region) has room for `main_stack`, growing it by `start`'s deficit up
+/// to `START_TRIES` times; returns `main`'s result or fails with
+/// `START_FAILED`.
+fn gen_main(g: &mut Gen, sg: &Sg, start: llvmir.Val) Abort!void {
+    let i64t = g.m.int(64)?
+    let i32t = g.m.int(32)?
+    let p = g.ptr_type
+    let f = startup_fn(g, "main", i32t, &[i32t, p, p], false)?
+    var fb = FnBuilder.new(g, f)?
+    if fb.g.opts.target.static {
+        let rc = fb.call_fn(protect_relro(fb.g)?, &[])?
+        let ok = fb.block("relro_ok")?
+        let bad = fb.block("relro_failed")?
+        let zero = fb.const_i32(0)?
+        let protected = fb.icmp_s("==", rc, zero)?
+        fb.branch_if(protected, ok, bad)?
+        fb.at(bad)?
+        let msg = message(
+            fb.g,
+            "charmi:relro_failed",
+            "charmi: cannot start: cannot make the RELRO segment read-only\n",
+        )?
+        fb.fail(msg, START_FAILED)?
+        fb.at(ok)?
+    }
+    if fb.g.m.get_global(".charmi.cpu_features")?.is_some() {
+        let _ = fb.call_fn(cpu_detect(fb.g)?, &[])?
+    }
+    let attr_a = fb.alloca(sg.attr_ty, "attr")?
+    let attr = fb.cast("bitcast", attr_a, p, "")?
+    let tid = fb.alloca(i64t, "thread")?
+    let ctx = fb.alloca(sg.ctx_ty, "ctx")?
+    let size = fb.alloca(i64t, "size")?
+    let tries = fb.alloca(i32t, "tries")?
+    let cx = start_ctx(&mut fb, sg, ctx, EnvpFrom.Arg)?
+    if sg.takes_os or sg.tests >= 0 {
+        let signal = fb.c_fn("signal", p, &[i32t, p])?
+        let sigpipe = fb.const_i32(SIGPIPE)?
+        let one = fb.const_i64(1)?
+        let ignore = fb.g.m.const_cast("inttoptr", one, p)?  // SIG_IGN
+        let _ = fb.call(signal, &[sigpipe, ignore], "")?
+    }
+    if sg.tests >= 0 { parse_test_index(&mut fb, sg, cx)? }
+    fb.store_i64(thread_stack_size(fb.g.opts.main_stack), size)?
+    let zero32 = fb.const_i32(0)?
+    fb.store(zero32, tries)?
+    let darwin = fb.g.opts.target.os == 1  // targets.OS_VARIANTS: "Macos"
+    let anon = if darwin { MAP_ANON_DARWIN } else { MAP_ANONYMOUS_LINUX }
+    let mmap = fb.c_fn("mmap", p, &[p, i64t, i32t, i32t, i32t, i64t])?
+    let munmap = fb.c_fn("munmap", i32t, &[p, i64t])?
+    let mprotect = fb.c_fn("mprotect", i32t, &[p, i64t, i32t])?
+    let attr_destroy = fb.c_fn("pthread_attr_destroy", i32t, &[p])?
+    let attr_init = fb.c_fn("pthread_attr_init", i32t, &[p])?
+    let attr_setstack = fb.c_fn("pthread_attr_setstack", i32t, &[p, p, i64t])?
+    let pthread_create = fb.c_fn("pthread_create", i32t, &[p, p, p, p])?
+    let pthread_join = fb.c_fn("pthread_join", i32t, &[i64t, p])?
+    let try_ = fb.block("try")?
+    fb.branch(try_)?
+    let fail = fb.block("fail")?
+    let unmap_fail = fb.block("unmap_fail")?
+
+    // Map `size` bytes and a guard region below them.
+    fb.at(try_)?
+    fb.set_i64(cx, Slot.Deficit, 0)?
+    fb.set_i64(cx, Slot.Status, STATUS_NOT_RUN)?
+    let total = fb.load_i64(size, "total")?
+    let guard = fb.const_i64(STACK_ROUND)?
+    let mapped_len = fb.binop("add", total, guard, "mapped_len")?
+    let nul = fb.null_ptr()?
+    let prot_none = fb.const_i32(PROT_NONE)?
+    let flags = fb.const_i32(MAP_PRIVATE | anon)?
+    let no_fd = fb.const_i32(-1)?
+    let offset = fb.const_i64(0)?
+    let base = fb.call(mmap, &[nul, mapped_len, prot_none, flags, no_fd, offset], "")?
+    let base_bits = fb.ptr_to_i64(base, "base")?
+    let mapped = fb.block("mapped")?
+    let map_failed = fb.const_i64(-1)?  // MAP_FAILED
+    let failed = fb.icmp_s("==", base_bits, map_failed)?
+    fb.branch_if(failed, fail, mapped)?
+
+    // The stack above the guard, readable and writable.
+    fb.at(mapped)?
+    let lo_bits = fb.binop("add", base_bits, guard, "lo")?
+    let lo = fb.i64_to_ptr(lo_bits)?
+    let prot_rw = fb.const_i32(PROT_READ_WRITE)?
+    let rc = fb.call(mprotect, &[lo, total, prot_rw], "")?
+    let protected = fb.block("protected")?
+    let rw = fb.icmp_s("==", rc, zero32)?
+    fb.branch_if(rw, protected, unmap_fail)?
+
+    fb.at(protected)?
+    fb.set(cx, Slot.StackLow, lo_bits)?
+    let _ = fb.call(attr_init, &[attr], "")?
+    let rc_stack = fb.call(attr_setstack, &[attr, lo, total], "")?
+    let create = fb.block("create")?
+    let bad_attr = fb.block("bad_attr")?
+    let stack_set = fb.icmp_s("==", rc_stack, zero32)?
+    fb.branch_if(stack_set, create, bad_attr)?
+
+    fb.at(bad_attr)?
+    let _ = fb.call(attr_destroy, &[attr], "")?
+    fb.branch(unmap_fail)?
+
+    fb.at(create)?
+    let tidp = fb.cast("bitcast", tid, p, "")?
+    let ctxp = fb.cast("bitcast", ctx, p, "")?
+    let rc_create = fb.call(pthread_create, &[tidp, attr, start, ctxp], "")?
+    let _ = fb.call(attr_destroy, &[attr], "")?
+    let join = fb.block("join")?
+    let created = fb.icmp_s("==", rc_create, zero32)?
+    fb.branch_if(created, join, unmap_fail)?
+
+    fb.at(join)?
+    let thread = fb.load_i64(tid, "")?
+    let rc_join = fb.call(pthread_join, &[thread, nul], "")?
+    let joined = fb.block("joined")?
+    let was_joined = fb.icmp_s("==", rc_join, zero32)?
+    fb.branch_if(was_joined, joined, fail)?
+
+    // `start`'s answer: ran, or the stack was too small (retry), or neither.
+    fb.at(joined)?
+    let status = fb.get(cx, Slot.Status, "")?
+    let done = fb.block("done")?
+    let retry = fb.block("retry")?
+    let not_done = fb.block("not_done")?
+    let ran = fb.const_i64(STATUS_RAN)?
+    let did_run = fb.icmp_u("==", status, ran)?
+    fb.branch_if(did_run, done, not_done)?
+    fb.at(not_done)?
+    let too_small = fb.const_i64(STATUS_STACK_TOO_SMALL)?
+    let was_small = fb.icmp_u("==", status, too_small)?
+    fb.branch_if(was_small, retry, unmap_fail)?
+
+    fb.at(done)?
+    ret_result(&mut fb, cx)?
+
+    // Unmap, and grow `size` by the deficit rounded up (plus slack).
+    fb.at(retry)?
+    let unmap_args: [_]llvmir.Val = [base, mapped_len]
+    let _ = fb.call(munmap, &unmap_args, "")?
+    let tried = fb.load(i32t, tries, "")?
+    let one32 = fb.const_i32(1)?
+    let tried1 = fb.binop("add", tried, one32, "")?
+    fb.store(tried1, tries)?
+    let grow = fb.block("grow")?
+    let max_tries = fb.const_i32(START_TRIES)?
+    let may_retry = fb.icmp_s("<", tried1, max_tries)?
+    fb.branch_if(may_retry, grow, fail)?
+    fb.at(grow)?
+    let deficit = fb.get(cx, Slot.Deficit, "")?
+    let round_up = fb.const_i64(STACK_ROUND -% 1 +% THREAD_SLACK)?
+    let padded = fb.binop("add", deficit, round_up, "")?
+    let round_mask = fb.const_i64(0 -% STACK_ROUND)?
+    let extra = fb.binop("and", padded, round_mask, "")?
+    let old_size = fb.load_i64(size, "")?
+    let new_size = fb.binop("add", old_size, extra, "")?
+    fb.store(new_size, size)?
+    fb.branch(try_)?
+
+    fb.at(unmap_fail)?
+    let _ = fb.call(munmap, &unmap_args, "")?
+    fb.branch(fail)?
+
+    fb.at(fail)?
+    let msg = message_with(
+        fb.g,
+        "charmi:start_failed",
+        "charmi: cannot start the main thread: no thread with a stack of ",
+        thread_stack_size(fb.g.opts.main_stack),
+        " bytes\n",
+    )?
+    fb.fail(msg, START_FAILED)
+}

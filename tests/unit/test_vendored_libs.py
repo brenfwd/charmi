@@ -31,7 +31,7 @@ for p in (ROOT, os.path.join(ROOT, "tools")):
 import cdep_build  # noqa: E402
 import deps  # noqa: E402
 
-STATICLINK = os.path.join(ROOT, "charmc", "src", "staticlink.charmi")
+STATICLINK = os.path.join(ROOT, "charmc", "src", "backend", "staticlink.charmi")
 
 
 def raw_import(module: str) -> re.Pattern[str]:

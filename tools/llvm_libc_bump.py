@@ -22,7 +22,7 @@ LLVM-libc is built from LLVM's main branch, pinned to one commit
 checks a built LLVM-libc (``LIBC_DIR/lib/libc.a``) after a bump: the C
 functions Scudo's wrappers define must be exactly the malloc family
 std.heap.cexport exports (``C_MALLOC_FAMILY`` in tools/staticlink.py and
-charmc/src/driver.charmi).  A wrapper Scudo gained would be linked beside
+charmc/src/build/driver.charmi).  A wrapper Scudo gained would be linked beside
 Charmi's allocator under ``--c-malloc=charmi`` (D-511); one it lost is an
 export nothing replaces (decisions D-2906).
 
@@ -155,7 +155,7 @@ def malloc_family_drift(libc_dir: str) -> list[str]:
         return ["no " + staticlink.MALLOC_MEMBER + " in " + os.path.join(libc_dir, "lib", "libc.a")]
     want = set(staticlink.C_MALLOC_FAMILY)
     out = ["Scudo defines `" + n + "`: add it to std/heap/cexport.charmi and C_MALLOC_FAMILY "
-           "(tools/staticlink.py, charmc/src/driver.charmi)" for n in sorted(got - want)]
+           "(tools/staticlink.py, charmc/src/build/driver.charmi)" for n in sorted(got - want)]
     out += ["Scudo no longer defines `" + n + "`: drop it from std/heap/cexport.charmi and C_MALLOC_FAMILY"
             for n in sorted(want - got)]
     return out

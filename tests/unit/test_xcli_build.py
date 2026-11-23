@@ -153,14 +153,14 @@ class TestRoutingTests(unittest.TestCase):
 
 class CharmcModuleTestsTests(unittest.TestCase):
     def test_charmc_source_files_run_their_in_file_tests_with_the_llvm_words(self):
-        self.assertTrue(build.is_charmc_module_tests(["charmc/src/lexer.charmi", "charmc/src/parser.charmi"]))
+        self.assertTrue(build.is_charmc_module_tests(["charmc/src/frontend/lexer.charmi", "charmc/src/frontend/parser.charmi"]))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
-            self.assertEqual(build.cmd_test(["charmc/src/lexer.charmi"]), 0)
-        self.assertEqual(out.getvalue().strip(), "charmc test charmc/src/lexer.charmi <llvm link words>")
+            self.assertEqual(build.cmd_test(["charmc/src/frontend/lexer.charmi"]), 0)
+        self.assertEqual(out.getvalue().strip(), "charmc test charmc/src/frontend/lexer.charmi <llvm link words>")
 
     def test_other_arguments_keep_their_routing(self):
-        for argv in ([], ["std/list.charmi"], ["charmc/src/lexer.charmi", "-k"], ["test_xcli_build"]):
+        for argv in ([], ["std/list.charmi"], ["charmc/src/frontend/lexer.charmi", "-k"], ["test_xcli_build"]):
             self.assertFalse(build.is_charmc_module_tests(argv))
 
 
@@ -190,13 +190,13 @@ class StdModuleTestsTests(unittest.TestCase):
         run.assert_called_once_with(["/fake/charmc", "test", "std/str.charmi"])
 
     def test_other_arguments_are_not_std_modules(self):
-        for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/lexer.charmi"]):
+        for argv in ([], ["std"], ["test_xcli_build"], ["std.str", "-k"], ["charmc/src/frontend/lexer.charmi"]):
             self.assertFalse(build.is_std_module_tests(argv))
 
 
 class MixedTargetsTests(unittest.TestCase):
     """Any mix of target kinds in one `./x test`: grouped by kind, one runner each, one summary."""
-    MIX = ["std.crypto.aes_core", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi", "-k", "abi_spilled"]
+    MIX = ["std.crypto.aes_core", "tests.unit.test_xcli_build", "charmc/src/frontend/lexer.charmi", "-k", "abi_spilled"]
 
     def test_arguments_are_grouped_by_kind_in_order(self):
         self.assertEqual(build.split_test_targets(["std.str", "tests.unit.test_a", "charmc/src/x.charmi",
@@ -229,11 +229,11 @@ class MixedTargetsTests(unittest.TestCase):
                   "test/doc_examples.charmi")
         with unittest.mock.patch.object(build, "corpus_test_names", return_value=corpus):
             groups = build.split_test_targets(["-k", "iface_method_macro", "-k", "method_macro",
-                                               "tests.unit.test_by_example", "std.compress", "charmc/src/shards.charmi",
+                                               "tests.unit.test_by_example", "std.compress", "charmc/src/backend/shards.charmi",
                                                "pipe_", "examples"])
             self.assertEqual(build.unmatched_targets(groups), [])
         self.assertEqual(groups, {"unittest": ["tests.unit.test_by_example"], "std": ["std.compress"],
-                                  "charmc": ["charmc/src/shards.charmi"],
+                                  "charmc": ["charmc/src/backend/shards.charmi"],
                                   "corpus": ["-k", "pipe_", "-k", "examples", "-k", "iface_method_macro",
                                              "-k", "method_macro"]})
 
@@ -259,10 +259,10 @@ class MixedTargetsTests(unittest.TestCase):
     def test_dry_run_prints_one_line_per_group(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), unittest.mock.patch.dict(os.environ, {"CHARMI_X_DRY_RUN": "1"}):
-            self.assertEqual(build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi"]), 0)
+            self.assertEqual(build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/frontend/lexer.charmi"]), 0)
         self.assertEqual(out.getvalue().splitlines(),
                          ["charmc test std/str.charmi", "unittest tests.unit.test_xcli_build",
-                          "charmc test charmc/src/lexer.charmi <llvm link words>"])
+                          "charmc test charmc/src/frontend/lexer.charmi <llvm link words>"])
 
     def run_mixed(self, codes: list[int]):
         out = io.StringIO()
@@ -272,7 +272,7 @@ class MixedTargetsTests(unittest.TestCase):
                 unittest.mock.patch.object(build, "llvm_link_words", return_value=["--link-arg=x"]), \
                 unittest.mock.patch.dict(os.environ, {"CHARMC": "/fake/charmc"}), \
                 unittest.mock.patch.object(build.subprocess, "run", side_effect=results) as run:
-            code = build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/lexer.charmi"])
+            code = build.cmd_test(["std.str", "tests.unit.test_xcli_build", "charmc/src/frontend/lexer.charmi"])
         return code, out.getvalue().strip(), run
 
     def test_every_group_runs_and_the_summary_says_how_each_went(self):
@@ -281,7 +281,7 @@ class MixedTargetsTests(unittest.TestCase):
         self.assertEqual(summary, "x test: std passed, unittest passed, charmc passed")
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands[0], ["/fake/charmc", "test", "std/str.charmi"])
-        self.assertEqual(commands[2], ["/fake/charmc", "test", "charmc/src/lexer.charmi", "--link-arg=x"])
+        self.assertEqual(commands[2], ["/fake/charmc", "test", "charmc/src/frontend/lexer.charmi", "--link-arg=x"])
 
     def test_one_failed_group_fails_the_run_without_stopping_the_others(self):
         code, summary, run = self.run_mixed([0, 1, 0])
