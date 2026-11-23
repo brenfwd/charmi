@@ -177,18 +177,87 @@ class RefactorTest(unittest.TestCase):
         self.assertIn("{ util.double(n) }", self.read("README.md"))
 
     def test_a_reference_the_index_misses_is_caught_by_the_check(self):
-        # The index does not link `Bag(i32).size()` to the generic's member, and `use_bag` plans no edit: its
-        # analysis is verified all the same, and the rename is refused.
-        with open(os.path.join(self.tmp, "src/bag.charmi"), "w", encoding="utf-8") as f:
-            f.write("pub fn Bag(comptime T: type) type {\n    struct {\n        pub fn size() i32 { 1 }\n    }\n}\n")
-        with open(os.path.join(self.tmp, "src/use_bag.charmi"), "w", encoding="utf-8") as f:
-            f.write("import bag\n\npub fn n() i32 { bag.Bag(i32).size() }\n")
+        # The index does not link `count` in the template of macro `sized` (tokens until it expands), and
+        # `use_bag` (spelling `count`, a local) plans no edit: its analysis is verified all the same, and the
+        # rename is refused.
+        self.write("src/bag.charmi", """\
+            pub fn Bag(comptime T: type) type {
+                struct {
+                    pub fn count() i32 { 1 }
+                }
+            }
+
+            pub fn sized() Tokens { quote { Bag(i32).count() } }
+            """)
+        self.write("src/use_bag.charmi", "import bag\n\npub fn n() i32 {\n    let count = bag.sized()\n    count\n}\n")
         before = self.snapshot()
         r = self.run_charmc("rename", "src/bag.charmi:3:16", "len")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("the rename adds an error: ", r.stderr)
         self.assertIn("use_bag.charmi", r.stderr)
         self.assertEqual(self.snapshot(), before)
+
+    def write(self, rel: str, text: str) -> None:
+        with open(os.path.join(self.tmp, rel), "w", encoding="utf-8") as f:
+            f.write(textwrap.dedent(text))
+
+    def test_members_of_a_constructed_type_are_renamed_by_name(self):
+        # `Bag.make` names a member of the type `Bag(T)` makes; its references go through instances.
+        self.write("src/bag.charmi", """\
+            import std.mem.Allocator
+            import std.collections.List
+
+            pub fn Bag(comptime T: type) type {
+                return struct {
+                    items: List(T),
+
+                    pub fn make(alloc: Allocator) Self { Self { items: List(T).init(alloc) } }
+
+                    pub fn make_like(self: &Self) Self { Self.make(self.items.alloc) }
+
+                    pub fn size(self: &Self) usize { self.items.len() }
+
+                    pub fn deinit(self: Self) void {
+                        let Self { items } = self
+                        items.deinit()
+                    }
+                }
+            }
+            """)
+        self.write("src/bagged.charmi", """\
+            import std.mem.Allocator
+            import bag
+            import bag.Bag
+
+            fn fill(b: &Bag(u8)) usize { b.size() +% bag.Bag(u16).make(b.items.alloc).size() }
+
+            pub fn run(alloc: Allocator) usize {
+                let b = Bag(u8).make(alloc)
+                let c = b.make_like()
+                let n = fill(&b) +% c.size()
+                b.deinit()
+                c.deinit()
+                n
+            }
+            """)
+        self.write("renames.tsv", "bag\tBag.make\tBag.init\trename\nbag\tBag.size\tBag.count\trename\n")
+        r = self.run_charmc("rename", "--map", "renames.tsv")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("{ Self.init(self.items.alloc) }", self.read("src/bag.charmi"))
+        bagged = self.read("src/bagged.charmi")
+        self.assertIn("{ b.count() +% bag.Bag(u16).init(b.items.alloc).count() }", bagged)
+        self.assertIn("let b = Bag(u8).init(alloc)", bagged)
+        self.assertIn("fill(&b) +% c.count()", bagged)
+
+    def test_a_type_renamed_past_its_self_and_a_qualified_importer(self):
+        # `Self` stays; a file that names `util.Point` only through its module may have its own `Spot`.
+        self.write("src/util.charmi", textwrap.dedent(FILES["src/util.charmi"]).replace(
+            "    pub y: i32,\n", "    pub y: i32,\n\n    pub fn origin() Self { Self { x: 0, y: 0 } }\n"))
+        self.write("src/alias.charmi", "import util\n\npub const Spot = util.Point\n")
+        r = self.run_charmc("rename", "util.Point", "Spot")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pub fn origin() Self { Self { x: 0, y: 0 } }", self.read("src/util.charmi"))
+        self.assertIn("pub const Spot = util.Spot", self.read("src/alias.charmi"))
 
     def test_a_map_with_a_bad_line_changes_nothing(self):
         with open(os.path.join(self.tmp, "renames.tsv"), "w", encoding="utf-8") as f:
@@ -311,6 +380,63 @@ class RefactorTest(unittest.TestCase):
             self.assertEqual([e["newText"] for e in changes[uri]], ["double"])
         finally:
             self.assertEqual(c.shutdown_and_exit(), 0)
+
+    def test_variants_named_with_a_leading_dot(self):
+        # `.Timeout` names a variant of the enum sema infers, `Failed.Timeout` the variant of the inferred error
+        # set that came from `Wait`: the rename edits them, references list them.
+        text = textwrap.dedent("""\
+            pub const Wait = enum { Ready, Timeout }
+
+            fn code(w: Wait) u32 {
+                match w {
+                    .Ready => 0,
+                    .Timeout => 2,
+                }
+            }
+
+            pub fn late(r: Wait!u32) u32 {
+                match r {
+                    Ok(_) => code(.Timeout),
+                    Err(e) => code(e),
+                }
+            }
+
+            fn wait_once(n: u32) !u32 {
+                if n == 0 { return Err(Wait.Timeout) }
+                Ok(n)
+            }
+
+            pub fn timed_out(n: u32) bool {
+                match wait_once(n) {
+                    Ok(_) => false,
+                    Err(e) => {
+                        const Failed = wait_once.Error
+                        match e {
+                            Failed.Ready => false,
+                            Failed.Timeout => true,
+                        }
+                    },
+                }
+            }
+            """)
+        self.write("src/wait.charmi", text)
+        c = LspClient()
+        c.initialize()
+        try:
+            uri = uri_of(os.path.join(self.tmp, "src/wait.charmi"))
+            c.open(uri, text)
+            refs = c.request("textDocument/references", {
+                "textDocument": {"uri": uri}, "position": offset_to_pos(text, text.index("Timeout")),
+                "context": {"includeDeclaration": True}})
+            self.assertEqual(len(refs), 5, refs)
+        finally:
+            self.assertEqual(c.shutdown_and_exit(), 0)
+        r = self.run_charmc("rename", "src/wait.charmi:Wait.Timeout", "TimedOut")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        renamed = self.read("src/wait.charmi")
+        self.assertIn(".TimedOut => 2,", renamed)
+        self.assertIn("code(.TimedOut)", renamed)
+        self.assertIn("Failed.TimedOut => true,", renamed)
 
 
 if __name__ == "__main__":

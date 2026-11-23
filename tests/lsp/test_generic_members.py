@@ -23,14 +23,18 @@ fn Pair(comptime T: type) type {
         a: T,
         b: T,
         pub fn sum(self: &Self) T { self.a +% self.b }
+        pub fn of(x: T) Self { Self { a: x, b: x } }
     }
 }
+
+fn twin(comptime T: type, x: T) Pair(T) { Pair(T).of(x) }
 
 fn total(xs: &List(u16), m: &Map(u32, u8), d: &Deque(u8), p: Pair(u8)) usize {
     let s = xs.as_slice()
     var t: usize = s.len +% xs.len() +% m.len() +% d.len()
     if m.contains(&1) { t = t +% 1 }
     for w in xs { t = t +% (w as usize) }
+    t = t +% (twin(u8, 2).sum() as usize) +% (Pair(u8).of(3).sum() as usize)
     t +% (p.sum() as usize) +% (p.a as usize)
 }
 
@@ -107,7 +111,15 @@ class GenericMembersTest(unittest.TestCase):
         line, ch = find(PROGRAM, "sum(self")
         refs = self.c.request("textDocument/references", {**self.c.pos(self.uri, line, ch),
                                                           "context": {"includeDeclaration": True}})
-        self.assertEqual(len(refs), 2, refs)
+        self.assertEqual(len(refs), 4, refs)
+
+    def test_references_through_a_generic_result(self):
+        # `of`, a member of the type `Pair` makes, named on its instances (`Pair(T).of`, `Pair(u8).of`); the
+        # test above counts `sum` on a generic function's result (`twin(u8, 2).sum()`) too.
+        line, ch = find(PROGRAM, "of(x: T)")
+        refs = self.c.request("textDocument/references", {**self.c.pos(self.uri, line, ch),
+                                                          "context": {"includeDeclaration": True}})
+        self.assertEqual(len(refs), 3, refs)
 
     def test_completion_on_instance(self):
         line, ch = find(PROGRAM, "xs.as_slice", 0, 3)
