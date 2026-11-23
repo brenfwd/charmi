@@ -376,19 +376,24 @@ class RefactorTest(unittest.TestCase):
         # behind, imports `next` from its new module.
         with open(os.path.join(self.tmp, "src/util.charmi"), "a", encoding="utf-8") as f:
             f.write("\nfn base() i32 { 1 }\n\n/// Base plus one.\nfn next() i32 { base() +% 1 }\n\n"
-                    "pub fn use_next() i32 { next() }\n")
+                    "pub fn use_next() i32 { next() }\n\nfn k() i32 { 2 }\n\npub fn two() i32 { k() }\n\n"
+                    "pub fn three() i32 { k() +% 1 }\n")
+        # `two` and `three` both use the private `k`: it is made `pub` once.
         self.write("moves.tsv", "# DECL\tDEST\nsrc/util.charmi:base\tsrc/shapes.charmi\n"
-                   "src/util.charmi:next\tsrc/shapes.charmi\nutil.Point  src/shapes.charmi\n")
+                   "src/util.charmi:next\tsrc/shapes.charmi\nutil.Point  src/shapes.charmi\n"
+                   "util.two\tsrc/shapes.charmi\nutil.three\tsrc/shapes.charmi\n")
         r = self.run_charmc("move", "--batch", "moves.tsv")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("move 3 declarations: ", r.stderr)
+        self.assertIn("move 5 declarations: ", r.stderr)
+        self.assertEqual(r.stderr.count("made `k` pub"), 1)
         self.assertIn("(2 analyses), the edited modules check as before", r.stderr)
         util = self.read("src/util.charmi")
         self.assertIn("import shapes.next\n", util)
         self.assertNotIn("base", util)
         self.assertNotIn("Point", util)
         shapes = self.read("src/shapes.charmi")
-        self.assertNotIn("import", shapes)
+        self.assertTrue(shapes.startswith("import util.k\n") and shapes.count("import") == 1, shapes)
+        self.assertIn("pub fn k() i32 { 2 }", util)
         self.assertIn("\npub fn base() i32 { 1 }\n\n/// Base plus one.\npub fn next() i32 { base() +% 1 }\n", shapes)
         self.assertIn("\npub const Point = struct {", shapes)
         self.assertEqual(self.read("src/main.charmi").count("import shapes.Point\n"), 1)
