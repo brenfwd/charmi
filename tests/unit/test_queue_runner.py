@@ -5,6 +5,8 @@ Real git repositories in a temporary directory; the stages are stand-ins that lo
 is a function the fake wait runs."""
 
 import contextlib
+import datetime
+import hashlib
 import importlib.util
 import io
 import json
@@ -102,6 +104,9 @@ class FakeSteps:
 
     def publish(self):
         self.calls.append("publish")
+
+    def candidate_seed(self):
+        self.calls.append("candidate_seed")
 
 
 class TrainTest(unittest.TestCase):
@@ -270,7 +275,7 @@ class TrainTest(unittest.TestCase):
         for lane in "de":
             self.add(lane)
         self.assertEqual(self.run_queue(once=True), 0)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "publish", "candidate_seed"])
         # a's plain target runs whole; each lane's -k filters apply only to its own targets (one run for all applied
         # b's `-k x` to a's test_a too).
         self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
@@ -308,7 +313,7 @@ class TrainTest(unittest.TestCase):
         self.steps.calls, self.steps.fixes = [], [self.fixer(merge="b")]
         self.run_queue(once=True)  # a new runner resumes the train on origin/integ and goes on waiting
         self.assertIn(" RESUMED train a b c ", self.events())
-        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.steps.calls, ["wait", "preflight", "regen", "spot", "gate", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b", "c"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -321,7 +326,7 @@ class TrainTest(unittest.TestCase):
         self.steps.fixes = [self.fixer(touch="other.txt"), self.fixer(merge="b")]
         self.run_queue(once=True)
         self.assertIn(" CONFLICT b: not merged into origin/integ (a fixer merges origin/b into origin/integ", self.events())
-        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.steps.calls, ["begin", "wait", "wait", "preflight", "regen", "spot", "gate", "publish", "candidate_seed"])
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertEqual(self.master_text("base.txt"), "b's version")
 
@@ -347,7 +352,7 @@ class TrainTest(unittest.TestCase):
         self.steps.fixes = [self.fixer("gate-bad")]
         self.run_queue(once=True)
         self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "wait",
-                                            "preflight", "regen", "spot", "gate", "publish"])
+                                            "preflight", "regen", "spot", "gate", "publish", "candidate_seed"])
         self.assertRegex(self.events(), r" RED full gate at [0-9a-f]{7,} \(\./x why queue\): VERIFY full=1 bootstrap=0"
                                         r" \| FAIL: test_x; a fixer pushes the fix to origin/integ")
         self.assertIn(" PUSHED origin/integ ", self.events())
@@ -465,7 +470,7 @@ class TrainTest(unittest.TestCase):
             return gate()
         self.steps.gate = gate_then_master_moves
         self.run_queue(once=True)
-        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "spot", "publish"])
+        self.assertEqual(self.steps.calls, ["begin", "preflight", "regen", "spot", "gate", "spot", "publish", "candidate_seed"])
         self.assertIn(" MASTER moved: merging origin/master into integ", self.events())
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
         self.assertEqual(self.lanes("landed"), ["a"])
@@ -527,7 +532,7 @@ class TrainTest(unittest.TestCase):
         self.steps.calls, self.steps.gate = [], gate_merging_master
         self.run_queue(once=True)
         self.assertIn(" RESUMED train a ", self.events())
-        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "gate", "publish"])
+        self.assertEqual(self.steps.calls, ["preflight", "regen", "spot", "gate", "publish", "candidate_seed"])
         self.assertEqual(self.events().count(" PUSHED origin/integ "), 0)
         self.assertEqual(self.lanes("landed"), ["a"])
         self.assertTrue({"a.txt", "m.txt"} <= set(self.master_files()))
@@ -809,6 +814,101 @@ class SpotRunsTest(unittest.TestCase):
                                                          "test test tests.unit.test_ok -k y", "test tests.unit.test_ok"])
         self.assertFalse(ok)
         self.assertIn("$ ./x test test tests.unit.test_ok -k y", out)
+
+
+class CandidateSeedTest(unittest.TestCase):
+    """A candidate seed built after a landing is named by its source tree hash, pinned by the next train only once it
+    is uploaded, and old untagged seed releases expire.  The build is a fake: files in the candidate directory."""
+
+    SEED = b"fake wasm seed"
+    DEPS = ('[seed]\nversion = "c76668b7"\nurl = "https://example.invalid/releases/download/seed-c76668b7/charmc.wasm.gz"\n'
+            'sha256 = "' + "0" * 64 + '"\nunpack = false\n')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = os.path.realpath(tmp.name)
+        self.repo = os.path.join(self.top, "repo")
+        os.makedirs(os.path.join(self.repo, "third_party"))
+        os.makedirs(os.path.join(self.repo, "bootstrap"))
+        with open(os.path.join(self.repo, "third_party", "deps.toml"), "w", encoding="utf-8") as f:
+            f.write(self.DEPS)
+        with open(os.path.join(self.repo, "bootstrap", "charmc.wasm.txt"), "w", encoding="utf-8") as f:
+            f.write("tree old\n")
+        git(self.top, "init", "-q", self.repo)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        for patch in (mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": os.path.join(self.top, "queue")}),
+                      mock.patch.object(qr.seed_step.deps, "adopt")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.makedirs(os.path.join(self.top, "queue"))
+        self.dir = qr.candidate_dir()
+
+    def leave_candidate(self, uploaded, key="abcdef012345"):
+        with open(os.path.join(self.dir, "charmc.wasm.gz"), "wb") as f:
+            f.write(self.SEED)
+        with open(os.path.join(self.dir, "charmc.wasm.txt"), "w", encoding="utf-8") as f:
+            f.write(f"tree {key}ffff\n")
+        record = {"key": key, "commit": "c" * 40, "tree": key + "ffff", "uploaded": uploaded,
+                  "sha256": hashlib.sha256(self.SEED).hexdigest()}
+        with open(os.path.join(self.dir, qr.seed_step.CANDIDATE_FILE), "w", encoding="utf-8") as f:
+            json.dump(record, f)
+
+    def pin(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            qr.pin_candidate_seed(self.repo)
+
+    def deps_text(self):
+        with open(os.path.join(self.repo, "third_party", "deps.toml"), encoding="utf-8") as f:
+            return f.read()
+
+    def test_seeds_are_named_by_the_source_tree_hash(self):
+        self.assertEqual(qr.seed_step.seed_key("0123456789abcdef0123"), "0123456789ab")
+        self.assertEqual(qr.seed_step.release_tag("0123456789ab"), "seed-0123456789ab")
+
+    def test_an_uploaded_candidate_is_pinned_in_a_commit(self):
+        self.leave_candidate(uploaded=True)
+        self.pin()
+        text = self.deps_text()
+        self.assertIn("seed-abcdef012345/charmc.wasm.gz", text)
+        self.assertIn(hashlib.sha256(self.SEED).hexdigest(), text)
+        self.assertIn("pin candidate seed abcdef012345", git(self.repo, "log", "-1", "--format=%s"))
+        with open(os.path.join(self.repo, "bootstrap", "charmc.wasm.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "tree abcdef012345ffff\n")
+        self.pin()  # already the pin: no second commit
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "2")
+
+    def test_a_candidate_that_was_not_uploaded_is_not_pinned(self):
+        self.leave_candidate(uploaded=False)
+        self.pin()
+        self.assertEqual(self.deps_text(), self.DEPS)
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
+
+    def test_no_candidate_pins_nothing(self):
+        self.pin()
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD"), "1")
+
+    def test_a_corrupt_seed_file_is_not_pinned(self):
+        self.leave_candidate(uploaded=True)
+        with open(os.path.join(self.dir, "charmc.wasm.gz"), "wb") as f:
+            f.write(b"truncated")
+        self.pin()
+        self.assertEqual(self.deps_text(), self.DEPS)
+
+    def test_upload_is_off_unless_the_flag_file_exists(self):
+        self.assertNotIn("--upload", qr.candidate_seed_args("c" * 40))
+        open(os.path.join(qr.queue_dir(), qr.SEED_UPLOAD_FLAG), "w").close()
+        self.assertIn("--upload", qr.candidate_seed_args("c" * 40))
+        self.assertIn(self.dir, qr.candidate_seed_args("c" * 40))
+
+    def test_untagged_seeds_expire_after_90_days_and_the_pin_and_tagged_releases_stay(self):
+        now = datetime.datetime(2027, 3, 1, tzinfo=datetime.timezone.utc)
+        releases = [{"tagName": "seed-old1", "createdAt": "2026-11-01T00:00:00Z"},
+                    {"tagName": "seed-pinned", "createdAt": "2026-11-01T00:00:00Z"},
+                    {"tagName": "seed-new", "createdAt": "2027-02-20T00:00:00Z"},
+                    {"tagName": "v0.1.0", "createdAt": "2026-10-01T00:00:00Z"}]
+        self.assertEqual(qr.seed_step.expired_seeds(releases, "seed-pinned", now), ["seed-old1"])
 
 
 class PublishTest(unittest.TestCase):
