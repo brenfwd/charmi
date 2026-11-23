@@ -33,7 +33,8 @@ def dir_pairs(files: list[tuple[str, str]]) -> dict[str, str]:
             tail = old[len(d) + 1:]
             dirs.setdefault(d, set()).add(new[: -len(tail) - 1] if new.endswith("/" + tail) else "")
             d = os.path.dirname(d)
-    return {d: next(iter(n)) for d, n in dirs.items() if len(n) == 1 and next(iter(n)) not in ("", d)}
+    # only a directory that is gone (every file moved out) is a directory move
+    return {d: next(iter(n)) for d, n in dirs.items() if len(n) == 1 and next(iter(n)) not in ("", d) and not os.path.exists(d)}
 
 
 def rewrite_texts(tsv: str) -> int:
@@ -81,7 +82,8 @@ def rewrite_imports(tsv: str, moved_now: set[str]) -> int:
     pairs = read_pairs(tsv)
     mods = {module_of(o): module_of(n) for o, n in pairs}
     new_paths = {n for _, n in pairs}
-    known = set(mods)  # every module that existed before the moves: `backend.modules` is not `backend`'s item
+    new_modules = {module_of(n) for n in new_paths}
+    known = set(mods) | {module_of(n) for _, n in pairs}  # `backend.modules` is not `backend`'s item; a NEW path is final
     for root, _, names in os.walk("charmc/src"):
         known |= {module_of(os.path.join(root, f)) for f in names if f.endswith(".charmi") and os.path.join(root, f) not in new_paths}
     dotted = {m: n for m, n in mods.items() if "." in m}  # `ct.eval.X` spells the full path: `sema.ct.eval.X`
@@ -100,7 +102,7 @@ def rewrite_imports(tsv: str, moved_now: set[str]) -> int:
                 for i in range(len(segs), 0, -1):
                     old = ".".join(segs[:i])
                     if old in known:
-                        if old not in mods:
+                        if old not in mods or old in new_modules:
                             break
                         new = mods[old] + "".join("." + s for s in segs[i:])
                         alias = m.group(4) or ""

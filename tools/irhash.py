@@ -42,8 +42,8 @@ CROSS_TRIPLES = ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-llvm", "aar
 
 # Globs: `**` crosses `/`, `*` does not (glob_re).
 TARGET_SENSITIVE = (
-    "charmc/charmi.toml", "charmc/src/backend/llvm.charmi", "charmc/src/middle/cabi.charmi", "charmc/src/build/cheaders.charmi",
-    "charmc/src/backend/csyms.charmi", "charmc/src/backend/debuginfo.charmi", "charmc/src/build/driver.charmi", "charmc/src/sema/fold.charmi",
+    "charmc/charmi.toml", "charmc/src/backend/llvm.charmi", "charmc/src/backend/cabi.charmi", "charmc/src/build/cheaders.charmi",
+    "charmc/src/checkers/csyms.charmi", "charmc/src/backend/debuginfo.charmi", "charmc/src/build/driver.charmi", "charmc/src/sema/fold.charmi",
     "charmc/src/checkers/stack.charmi", "charmc/src/backend/staticlink.charmi", "charmc/src/support/sys.charmi", "charmc/src/build/targets.charmi",
     "charmc/src/backend/codegen.charmi", "charmc/src/backend/llvmir.charmi", "charmc/src/sema/ct/**", "charmc/src/sema/declare_fns.charmi",
     "charmc/src/sema/signatures.charmi", "charmc/src/sema/intrinsics.charmi", "charmc/src/sema/reflect_body.charmi",

@@ -244,7 +244,7 @@ seed bit for bit).  Cost: **M**.  Depends on: section 9 (the rewrite needs step 
   `fmt/diff.charmi:54`, `fmt/doc.charmi:646`); hex helpers 14 times (`buildcache.charmi:418`, `ct/keys.charmi:19`,
   `embed.charmi:105`, `lexer.charmi:1923`, `project.charmi:744`, `staticlink.charmi:625`, ...); path join 3 times
   (`cheaders.charmi:1022`, `fastcheck.charmi:308`, `inputs.charmi:452`); 7 string-escape routines; a 1,605-line
-  `charmc/src/build/toml.charmi` beside a 175-line `std/toml.charmi`; per-feature JSON writers in `audit`, `cli`,
+  `charmc/src/support/toml.charmi` beside a 175-line `std/toml.charmi`; per-feature JSON writers in `audit`, `cli`,
   `phases`, `lsp/actions` and a separate `hir.charmi:2039` `add_json`.
 - **History in the code**: 618 `TEMP(8x)` markers (`TEMP(8l)` 252, `TEMP(8h)` 66, `TEMP(8j)` 47; for example
   `driver.charmi:4242`); 620 "phase N" lines in 253 charmc and std files; 177 in std comments

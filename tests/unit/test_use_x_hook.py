@@ -24,7 +24,7 @@ class UseXTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.top = os.path.realpath(tmp.name)
         self.repo = os.path.join(self.top, "repo")
-        for folder in ("charmc/src", "docs/checklists", "build"):
+        for folder in ("charmc/src/sema", "docs/checklists", "build"):
             os.makedirs(os.path.join(self.repo, folder))
         for rel in ("charmc/src/sema/types.charmi", "docs/spec.md", "docs/checklists/w1.md", "build/out.log"):
             with open(os.path.join(self.repo, rel), "w", encoding="utf-8") as f:

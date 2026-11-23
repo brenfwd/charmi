@@ -624,7 +624,7 @@ chains, comments listing the codes (`// 0 lt, 1 le, 2 eq, 3 ne`, ranges_fn.charm
 1 on, 2 all", sema/run.charmi:694).
 
 ```charmi
-// before: charmc/src/middle/cabi.charmi:29-80 (the `// only ..` comments are added here)
+// before: charmc/src/backend/cabi.charmi:29-80 (the `// only ..` comments are added here)
 pub const C_INT: u8 = 0
 pub const C_PTR: u8 = 1
 ...
@@ -962,7 +962,7 @@ codes ("kind 40, 91 or 123", lexer.charmi:443): 318 `.push(<number>)` and about 
 ASCII code in charmc; `split(44)` in std/str.charmi:703.
 
 ```charmi
-// before: charmc/src/backend/csyms.charmi:109-111
+// before: charmc/src/checkers/csyms.charmi:109-111
 if name.len >= 2 and *(name.get(0) ?? return false) == 95 {
     let c = *(name.get(1) ?? return false)
     return c == 95 or (c >= 65 and c <= 90)
@@ -980,7 +980,7 @@ early proves `name[0]` and `name[1]`: no `get(..) ?? return false` is needed.
 ### S3. Use std's text functions
 
 *Look for:* hand-written trims, prefix tests, splits, searches and character classes.
-charmc/src/backend/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
+charmc/src/checkers/csyms.charmi:321-334 (`strip` and `sp`) is `std.str.trim`, byte for byte.
 
 *Write:* `str.trim(b)` on bytes; `mem.starts_with`, `mem.ends_with`, `mem.index_of` on slices, and `==` for equality
 (`s == "fn"`, D-1670; not `mem.eql(u8, s, "fn")`); on
