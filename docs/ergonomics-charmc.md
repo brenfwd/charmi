@@ -65,8 +65,8 @@ the parameter (T0002, p3); a tuple or struct as a `Map` key (C0005, p7); `List` 
 `< xs.len()` fact reaching `xs.as_slice()[i]` (P0001, p12); a variant constructor as a function value
 (`.map_err(CE.Proto)` is T0101, p14); explicit discriminants `enum(u8) { A = 1 }` (S0001, p14).
 
-Discoverability findings (std has it, charmc re-implemented it): `std.mem.compare` vs `less_bytes` (project.charmi:1610,
-resolve.charmi); `std.str.fmt_u64` / `fmt_int` vs about 30 hand-written decimal formatters (`put_u32`,
+Discoverability findings (std has it, charmc re-implemented it): `std.mem.compare` vs `less_bytes` (build/project.charmi:1610,
+frontend/resolve.charmi); `std.str.fmt_u64` / `fmt_int` vs about 30 hand-written decimal formatters (`put_u32`,
 `push_u64`, `push_i128` x2, `put_int` ...; e.g. sema/methods.charmi:85-96); `List.sort_unstable_by` is used 1 time,
 `support/sort.charmi` and three `sort_texts` copies exist because `sort_by` cannot take a context (section 3.10).
 
@@ -78,8 +78,8 @@ resolve.charmi); `std.str.fmt_u64` / `fmt_int` vs about 30 hand-written decimal 
 
 charmc has the Minecraft study's pattern at 12x the scale: 3,539 bare release lines (`b.deinit()` 117, `out.deinit()`
 95, `names.deinit()` 73 ...), 1,667 `errdefer`s, and a per-function histogram of how often one value is released by
-hand: 1,120 functions once, 185 twice, 54 three times, 10 four times, 16 five or more (deps.charmi:4269 `main` 10
-times, backend.charmi:414 `emit_parsed` 10, sema/generics.charmi:577 `precheck_constructor` 8,
+hand: 1,120 functions once, 185 twice, 54 three times, 10 four times, 16 five or more (build/deps.charmi:4269 `main` 10
+times, backend/llvm.charmi:414 `emit_parsed` 10, sema/generics.charmi:577 `precheck_constructor` 8,
 sema/aggregates.charmi:153 `check_array_lit` 8).  CONVENTIONS.md turns the workaround into a rule: *"A helper that
 returns early splits into an outer function that owns the value and an inner one that uses it."*
 
@@ -205,7 +205,7 @@ check).  Priority: highest, unchanged.
         if Some(t) = b.tail { return expr.node_span(ck, t) }
         ...
 
-// before: lower.charmi:1526-1529 and 6219-6222
+// before: middle/lower.charmi:1526-1529 and 6219-6222
     let (elem, bmut) = match ts.kind(bt) {
         Ty.Slice(s) => (s.to, s.mut_),
         _ => return Ok(false),
@@ -218,7 +218,7 @@ check).  Priority: highest, unchanged.
     let Ty.Slice(s) = ts.kind(bt) else { return Ok(false) }
     let (Some(a), Some(b)) = (ts.enum_of(src), ts.enum_of(dst)) else { return Ok(NONE) }
 
-// before: audit.charmi:987, reflect.charmi:1072, sema/methods.charmi:98-103
+// before: tools/audit.charmi:987, sema/reflect.charmi:1072, sema/methods.charmi:98-103
     let kw = match tok.kind { lexer.Kind.Kw => true, _ => false }
     let is_fn = match s.kind { resolve.SymKind.Fn(_) => true, _ => false }
     fn is_int_t(ck: &mut Checker, bc: &mut BodyChecker, t: TypeId) bool {
@@ -247,8 +247,8 @@ charmc's error type is one flat enum, `Abort = enum { TooManyErrors, CompileErro
 `Abort.Internal` at the call."*  The result:
 
 * 2,713 `oom(..)` calls through 43 module-private copies of the same adapter (`fn oom(r: mem.AllocError!void)
-  Abort!void { match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) } }` in cabi.charmi:387, cli.charmi:1657,
-  backend.charmi:34, dataflow.charmi:18 ..., plus payload-typed twins `oomz` for `AllocError!Int`, `oomv`, `al(T, ..)`).
+  Abort!void { match r { Ok(_) => Ok({}), Err(_) => Err(Abort.Internal) } }` in backend/cabi.charmi:387, cli.charmi:1657,
+  backend/llvm.charmi:34, checkers/dataflow.charmi:18 ..., plus payload-typed twins `oomz` for `AllocError!Int`, `oomv`, `al(T, ..)`).
   Today's best (idioms.md) is one `fn oom(_: AllocError) Abort { .Internal }` and `.map_err(oom)?`: better, but
   still a suffix on every allocating call.
 * 1,629 `?? return Err(Abort.Internal)`, 104 `?? return Err(LOWER_ERROR)`, 40 `?? return Err(PErr.Internal)`:
@@ -256,7 +256,7 @@ charmc's error type is one flat enum, `Abort = enum { TooManyErrors, CompileErro
   `ast.span` 20 ...), 194 on `u32.try_from(xs.len())`, 41 on `.slice(a, b)`.
 
 ```
-// before: linearity.charmi:510-518
+// before: checkers/linearity.charmi:510-518
     var b: u32 = 0
     while b < f.blocks.len {
         oom(starts.push(u32.try_from(succs.len()) ?? return Err(Abort.Internal)))?
@@ -296,19 +296,19 @@ Related library item: lazy `opt.ok_or(e)` (std #1) gives Rust's spelling for enu
 ### 3.4 Equality and string patterns (backlog #4; NEW #11)
 
 ```
-// before: deps.charmi:1876-1878
+// before: build/deps.charmi:1876-1878
 fn kind_is(a: toml.Kind, b: toml.Kind) bool { (a as u8) == (b as u8) }
 fn matches_int(k: toml.Kind) bool { kind_is(k, toml.Kind.Int) }
 // after (#4)
     k == .Int
 
-// before: deps.charmi:1803-1811 (TOML keys; a fresh TOML reader writes the same)
+// before: build/deps.charmi:1803-1811 (TOML keys; a fresh TOML reader writes the same)
             } else if eq(key, "version") or
                 eq(key, "source") or
                 eq(key, "rev") or
                 ...
                 eq(key, "name") {
-// before: codegen.charmi:3469-3480
+// before: backend/codegen.charmi:3469-3480
     if mem.eql(u8, op, "fadd") or mem.eql(u8, op, "fsub") or mem.eql(u8, op, "fmul") or mem.eql(u8, op, "fdiv") {
         return g.m.binop(&mut fg.b, op, lhs, rhs, "", "")
     }
@@ -329,7 +329,7 @@ fn matches_int(k: toml.Kind) bool { kind_is(k, toml.Kind.Int) }
 The TOML key chain, CLI flags, keyword and attribute names are not: real programs dispatch on strings.)
 
 Counts: 1,036 `mem.eql(u8, ..)` (std 54), 720 against a literal; 45 chains of 4+ literal comparisons (299 lines;
-parser.charmi:104 has 23, ct/eval.charmi:5687 17, reflect.charmi:1408 15, macros.charmi:3695 14); 251 integer tag
+frontend/parser.charmi:104 has 23, sema/ct/eval.charmi:5687 17, sema/reflect.charmi:1408 15, sema/macros.charmi:3695 14); 251 integer tag
 constants (`const X: u32 = 3`), which is what code writes when an enum cannot be compared; 10 `(a as uN) == (b as uN)`
 casts.  Probe p2: `o == Op.Add`, `x == Some(3)` and `s == "fn"` are all T0006, and `match s { "fn" => .. }` is I0002
 "string literal patterns are not supported yet".
@@ -376,14 +376,14 @@ charmc keeps everything in arenas addressed by `u32` ids (CONVENTIONS.md "Memory
 right for a compiler in any language (rustc does the same), and it is forced in Charmi anyway, because a struct cannot
 hold references into a growing `List` (no lifetimes).  But each id costs ceremony at three places:
 
-* **Minting**: 278 `u32.try_from(xs.len()) ?? return Err(Abort.Internal)` (ast.charmi:1266, cir.charmi:1100,
-  resolve.charmi:2307 ...).
-* **Using**: 590 `.get(id as usize)` and 143 `.get_mut(id as usize)` (cir.charmi:851 `pub fn func(self: &Self, f:
+* **Minting**: 278 `u32.try_from(xs.len()) ?? return Err(Abort.Internal)` (frontend/ast.charmi:1266, middle/cir.charmi:1100,
+  frontend/resolve.charmi:2307 ...).
+* **Using**: 590 `.get(id as usize)` and 143 `.get_mut(id as usize)` (middle/cir.charmi:851 `pub fn func(self: &Self, f:
   FnId) ?&Function { self.functions.get(f as usize) }`), each followed by a never-taken fallback (3.3).
 * **Absence**: 1,439 `NONE` (`ids.NONE: u32 = 4294967295`, 567 `== NONE` tests) "where an optional would not fit a
-  plain-data record" (ids.charmi:23), i.e. to keep records 4 bytes per id and comparable with `==` (no `==` on `?T`,
+  plain-data record" (support/ids.charmi:23), i.e. to keep records 4 bytes per id and comparable with `==` (no `==` on `?T`,
   #4).
-* **Confusion**: all ids are the same type (ids.charmi:1-27: `TypeId`, `ModId`, `SymId`, `NodeId` are `u32` aliases,
+* **Confusion**: all ids are the same type (support/ids.charmi:1-27: `TypeId`, `ModId`, `SymId`, `NodeId` are `u32` aliases,
   D-660 "Charmi has no newtype"), so passing a `NodeId` where a `TypeId` is expected type-checks.
 
 Proposal #12 (one design, on top of the user-approved `distinct` types, backlog "Distinct numeric types"):
@@ -436,18 +436,18 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
 
 * **std #9 composite map keys.**  `Map((u32, u32), V)` is C0005 "declare `fn hash(self: &Self) u64` and `fn eql`"
   (probe p7), advice that cannot be followed for a tuple, and the error points into std/collections.charmi.  charmc
-  packs keys by hand 87 times (`(holder << 32) | place_ty`, borrow.charmi:905-919 `TypeMemos`, 77 `Map(u64, ..)`).
+  packs keys by hand 87 times (`(holder << 32) | place_ty`, checkers/borrow.charmi:905-919 `TypeMemos`, 77 `Map(u64, ..)`).
   std's `key_kind` already derives hashing for ints, bools, byte slices and arrays by reflection; extend it to tuples,
   plain-data structs and payload-free enums whose parts are keys, and fix the message for types that cannot declare
   methods.  Rust `#[derive(Hash, Eq)]`, Swift synthesized `Hashable`, Zig `AutoHashMap` (structural).
 * **std #10 sorting with context.**  `List.sort_by(less: fn(&T, &T) bool)` takes a plain function, so a comparison that
   needs a context (keys in a text pool) cannot use it.  charmc wrote support/sort.charmi `sort_ctx(T, C, xs, ctx,
-  less)` plus three copies of an insertion sort `sort_texts` (project.charmi:1594, resolve.charmi:2339,
-  deps.charmi:748) and a byte compare `less_bytes` that duplicates `std.mem.compare`.  std already takes capturing
+  less)` plus three copies of an insertion sort `sort_texts` (build/project.charmi:1594, frontend/resolve.charmi:2339,
+  build/deps.charmi:748) and a byte compare `less_bytes` that duplicates `std.mem.compare`.  std already takes capturing
   closures elsewhere with an inferred `comptime F: type` (`thread.spawn`, `Scope.spawn`); give `sort_by` and a new
   `sort_by_key` the same signature.  Rust `sort_by_key(|x| ..)`, Swift `sort(by:)`, Zig `std.sort.block(T, xs, ctx,
   lessThan)`.
-* **std #11 variant names.**  260 match arms map a variant to its own name (`Ty.Bool => "Bool",`, reflect.charmi:426
+* **std #11 variant names.**  260 match arms map a variant to its own name (`Ty.Bool => "Bool",`, sema/reflect.charmi:426
   ...; 148 `*_name` functions).  A five-line `meta.tag_name(E, &e)` over `E.variants` and `@tag_of` works today
   (probe p11); put it in `std.meta` (Zig `@tagName`, Rust `strum`/`Debug`, Swift `String(describing:)`).
 * **std #12 formatting into bytes.**  `fmt(..)` appends only to `String` (`append_to(&mut String)`) or a `dyn
@@ -455,7 +455,7 @@ as every other literal already does.  Rust infers `&[]` the same way; Swift `[]`
   (or make `List(u8)` an `io.Writer`), and runtime widths (`{:>w$}`; idioms.md F9: llvmir's `push_hex_width` pads by
   hand).  The ~30 hand-written decimal formatters in charmc should use `std.str.fmt_u64` / `fmt_int` today.
 * **#8e allocation plumbing, with a performance note.**  759 scratch containers in charmc are made on `heap.page()`
-  (`var path = List(u8).init(heap.page())`, deps.charmi:4073, cheaders.charmi:1288 ...): whole OS pages for a few
+  (`var path = List(u8).init(heap.page())`, build/deps.charmi:4073, build/cheaders.charmi:1288 ...): whole OS pages for a few
   bytes, outside the leak checker's view.  395 of the 759 are in functions that receive a context or an allocator
   parameter (`ck`, `ds`, `alloc`, `self`, ...).  It is the visible cost of "no global allocator" (kept): where reaching the allocator takes more
   than a word, people reach for a global one.  #8e's `List(u8).init_in(ctx)` / `xs.new_like()` sugar gets a real
@@ -516,7 +516,7 @@ Fresh code by a Charmi expert would not do these; docs/idioms.md gives the repla
 | `.get(i) ?? return Err(Abort.Internal)` repeated per call site of an arena | 733 | one `Abort!&T` accessor per arena (`ast.node(id)?`) |
 | hand-written sorts and byte compares | 11 sort fns, `less_bytes` | `sort_unstable_by` where no context is needed; `mem.compare` |
 | hand-written decimal formatting | ~30 fns | `std.str.fmt_u64` / `fmt_int` |
-| move-in / move-out `mem.replace` dances around the parser (driver.charmi:357-365, macros.charmi:3261-3269) | 55 | a parser view struct holding `&mut Ast`, `&mut Diagnostics` (probe p8) |
+| move-in / move-out `mem.replace` dances around the parser (build/driver.charmi:357-365, sema/macros.charmi:3261-3269) | 55 | a parser view struct holding `&mut Ast`, `&mut Diagnostics` (probe p8) |
 | scratch containers on `heap.page()` | 759 | the context's allocator |
 | `TEMP(..)` shims and `pending`/`h8_NN` temporaries from the slice-by-slice port | 844 `TEMP(`, 276 `h8_NN` | being removed by phase 8zb |
 | Python-dict reproduction (`OrderedMap` / `OrderedSet` keyed by `Text`, insertion order for byte-identical output) | 228 | keep while charmi0 parity is required (CONVENTIONS "Structure") |

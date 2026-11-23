@@ -1,0 +1,382 @@
+import diagnostics.Abort
+import fmt.plugins.Level
+import fmt.plugins.NO_NODE
+import fmt.plugins.Rule
+import fmt.plugins.Set
+// plugins_ask: split from plugins.charmi.
+import fmt.plugins.Tree
+import fmt.plugins.add
+import fmt.plugins.add_u32
+import fmt.plugins.parent
+import fmt.plugins.text_at
+import fmt.plugins_match.Hit
+import fmt.plugins_match.is_module_path
+import fmt.plugins_match.literal_kind
+import fmt.plugins_match.method_of
+import fmt.plugins_match.node_at
+import fmt.plugins_match.same
+import fmt.plugins_match.span_of
+import fmt.plugins_report.Notes
+import fmt.plugins_report.position
+import fmt.runner
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.parser
+import std.collections.List
+import std.syntax
+
+// A node inside another, for the trees sent: `(parent, start, node)`.
+pub const Pair = struct { parent: u32, start: u32, node: u32 }
+
+pub fn pair_before(x: &Pair, y: &Pair) bool {
+    if x.parent != y.parent { return x.parent < y.parent }
+    if x.start != y.start { return x.start < y.start }
+    x.node < y.node
+}
+
+// Every node with its parent, sorted by parent then position (`kids_of`).
+pub fn kid_pairs(t: &Tree, out: &mut List(Pair)) Abort!void {
+    var i: u32 = 0
+    for p in t.parents.iter() {
+        if *p != NO_NODE {
+            if node_at(i) is Some(id) {
+                out.push(Pair { parent: *p, start: span_of(&t.a, id).start, node: i })?
+            }
+        }
+        i +%= 1
+    }
+    out.sort_by(pair_before)?
+    Ok()
+}
+
+// The nodes directly inside `parent`, in source order, into `out`.
+pub fn kids_of(pairs: []Pair, parent: u32, out: &mut List(u32)) Abort!void {
+    var lo: usize = 0
+    var hi = pairs.len
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2
+        if (pairs.get(mid) ?? return Ok()).parent < parent { lo = mid +% 1 } else { hi = mid }
+    }
+    while pairs.get(lo) is Some(pr) {
+        if pr.parent != parent { break }
+        out.push(pr.node)?
+        lo +%= 1
+    }
+    Ok()
+}
+
+// How node `id` is sent: its kind, its name (into `names`) and its kids (into
+// `kids`); the result's second half is where a call's arguments start among
+// the kids (0: not a call).
+pub fn wire_node(
+    t: &Tree,
+    imps: []u8,
+    text: []u8,
+    pairs: []Pair,
+    id: NodeId,
+    names: &mut List(u8),
+    kids: &mut List(u32),
+) Abort!(syntax.Kind, u32) {
+    let a = &t.a
+    let n = a.get(id) ?? return Ok((syntax.Kind.Other, 0))
+    if literal_kind(&n.kind) is Some(lk) {
+        add(names, lk)?
+        return Ok((syntax.Kind.Literal, 0))
+    }
+    let kind = match n.kind {
+        Kind.Call(c) => {
+            let k = match method_of(t, imps, &c)? {
+                Some(m) => {
+                    let (name, base) = m
+                    add(names, a.name(name))?
+                    kids.push(base.i as u32)?
+                    syntax.Kind.Method
+                },
+                None => {
+                    add(names, text_at(text, span_of(a, c.callee)))?
+                    kids.push(c.callee.i as u32)?
+                    syntax.Kind.Call
+                },
+            }
+            for arg in a.list(c.args) { kids.push(arg.i as u32)? }
+            return Ok((k, 1))
+        },
+        Kind.Field(f) => {
+            if is_module_path(t, imps, id)? {
+                add(names, text_at(text, n.span))?
+                return Ok((syntax.Kind.Name, 0))
+            }
+            add(names, a.name(f.name))?
+            kids.push(f.base.i as u32)?
+            return Ok((syntax.Kind.Field, 0))
+        },
+        Kind.Name(nm) => {
+            add(names, a.name(nm.ident))?
+            return Ok((syntax.Kind.Name, 0))
+        },
+        Kind.StructLit(s) => {
+            add(names, text_at(text, span_of(a, s.ty)))?
+            syntax.Kind.StructLit
+        },
+        Kind.FnDecl(d) => {
+            add(names, a.name(d.name))?
+            syntax.Kind.Fn
+        },
+        Kind.Match(_) => syntax.Kind.Match,
+        Kind.For(_) => syntax.Kind.For,
+        Kind.If(_) => syntax.Kind.If,
+        Kind.Block(_) => syntax.Kind.Block,
+        Kind.Unary(_) | Kind.Binary(_) | Kind.Try(_) | Kind.Cast(_) => syntax.Kind.Op,
+        _ => syntax.Kind.Other,
+    }
+    kids_of(pairs, id.i as u32, kids)?
+    Ok((kind, 0))
+}
+
+// One node of a tree being sent: `up` is its parent's slot, `size` its subtree's nodes.
+pub const Sent = struct {
+    node: u32,
+    kind: syntax.Kind,
+    name_start: u32,
+    name_len: u32,
+    kids: u32,
+    first_arg: u32,
+    size: u32,
+    up: u32,
+}
+
+pub fn u32_of(n: usize) Abort!u32 { Ok(u32.try_from(n) ?? return Err(Abort.Internal)) }
+
+pub fn names_rule(rules: []u32, rule: u32) bool {
+    for k in rules {
+        if k == rule { return true }
+    }
+    false
+}
+
+// What the plugins' program is asked about a match of `r`: its `where`, and its `fix` when it rewrites (`WIRE_WHERE`,
+// `WIRE_FIX`); 0 when nothing (no code, or `allow`ed: an `allow`ed rule matches nothing).
+pub fn asks(r: &Rule) u8 {
+    if r.level == Level.Allow { return 0 }
+    let fix = if r.level == Level.Rewrite { syntax.WIRE_FIX } else { 0 }
+    r.code & (syntax.WIRE_WHERE | fix)
+}
+
+// The node the tree sent about the match `id` starts at: the outermost function around it, else its top-level item
+// (`Node.parent` reaches up to it).
+pub fn sent_top(t: &Tree, id: NodeId) NodeId {
+    var cur = id
+    var outer_fn: ?NodeId = if is_fn(t, id) { Some(id) } else { None }
+    while parent(t, cur) is Some(up) {
+        // `up` is the module, which holds the top-level items.
+        if parent(t, up).is_none() { break }
+        cur = up
+        if is_fn(t, cur) { outer_fn = Some(cur) }
+    }
+    outer_fn ?? cur
+}
+
+pub fn is_fn(t: &Tree, id: NodeId) bool {
+    match t.a.get(id) {
+        Some(n) => n.kind is Kind.FnDecl(_),
+        None => false,
+    }
+}
+
+// The request about finding `f` of rule `r` (std.syntax "the wire"): what to run, the file, the code around the match
+// (`sent_top`) and its tree in source order, each node with its kids right after it and its parent.  False when the
+// walk from the top did not reach the match (nothing to ask about).
+pub fn request(
+    t: &Tree,
+    imps: []u8,
+    path: []u8,
+    text: []u8,
+    pairs: []Pair,
+    f: &Hit,
+    r: &Rule,
+    ask: u8,
+    out: &mut List(u8),
+) Abort!bool {
+    defer var order = List(Sent).init(out.alloc)
+    defer var names = List(u8).init(out.alloc)
+    defer var stack = List((u32, u32)).init(out.alloc)
+    defer var kids = List(u32).init(out.alloc)
+    let top = sent_top(t, f.node)
+    let around = span_of(&t.a, top)
+    var match_slot: ?u32 = None
+    stack.push((top.i as u32, NO_NODE))?
+    while stack.pop() is Some(next) {
+        let (ni, up) = next
+        let id = node_at(ni) ?? continue
+        kids.clear()
+        let ns = names.len()
+        let (kind, first) = wire_node(t, imps, text, pairs, id, &mut names, &mut kids)?
+        let slot = u32_of(order.len())?
+        if ni == f.node.i as u32 { match_slot = Some(slot) }
+        order.push(Sent {
+            node: ni,
+            kind: kind,
+            name_start: u32_of(ns)?,
+            name_len: u32_of(names.len() -% ns)?,
+            kids: u32_of(kids.len())?,
+            first_arg: first,
+            size: 1,
+            up: up,
+        })?
+        // The first kid on top, so that it comes next.
+        var k = kids.len()
+        while k > 0 {
+            k -%= 1
+            stack.push((*(kids.get(k) ?? continue), slot))?
+        }
+    }
+    var i = order.len()
+    while i > 0 {
+        i -%= 1
+        let s = *(order.get(i) ?? continue)
+        if order.get_mut(s.up as usize) is Some(p) { p.size +%= s.size }
+    }
+    out.clear()
+    out.push(syntax.WIRE_ASK)?
+    runner.put_u32(out, r.plugin)?
+    runner.put_u32(out, r.index)?
+    out.push(ask)?
+    runner.put_bytes(out, path)?
+    runner.put_bytes(out, text.slice(around.start as usize, around.end as usize) ?? "")?
+    runner.put_bytes(out, &names)?
+    runner.put_u32(out, match_slot ?? return Ok(false))?
+    runner.put_u32(out, u32_of(order.len())?)?
+    for s in order {
+        let sp = span_of(&t.a, node_at(s.node) ?? continue)
+        let start = sp.start.max(around.start).min(around.end)
+        let end = sp.end.max(start).min(around.end)
+        out.push(syntax.wire_kind(s.kind))?
+        // `NO_NODE` is std.syntax's "no parent" too.
+        for v in &[
+            start -% around.start,
+            end -% around.start,
+            s.name_start,
+            s.name_len,
+            t.line(start),
+            t.col(start),
+            s.kids,
+            s.first_arg,
+            s.size,
+            s.up,
+        ] {
+            runner.put_u32(out, v)?
+        }
+    }
+    Ok(true)
+}
+
+// Asks the plugins' program about the findings whose rules have code: marks those its `where` refuses `dropped`,
+// keeps its `fix` replacements in `fixes`.  True after a message that the program crashed or did not answer: it is
+// stopped, and the findings of rules with code are dropped from then on.
+pub fn ask_code(
+    set: &mut Set,
+    t: &Tree,
+    imps: []u8,
+    path: []u8,
+    text: []u8,
+    found: []mut Hit,
+    fixes: &mut List(u8),
+    notes: &mut Notes,
+) Abort!bool {
+    defer var pairs = List(Pair).init(fixes.alloc)
+    var paired = false
+    defer var req = List(u8).init(fixes.alloc)
+    defer var reply = List(u8).init(fixes.alloc)
+    defer var why = List(u8).init(fixes.alloc)
+    var failed = false
+    // This file is among the skipped ones (`Set.note_skipped`), or failed itself.
+    var counted = false
+    var i: usize = 0
+    while i < found.len {
+        let fi = i
+        i +%= 1
+        let f = *(found.get(fi) ?? continue)
+        // A node the parser made twice is asked about once (`run` reports it once).
+        if fi > 0 {
+            let p = *(found.get(fi -% 1) ?? continue)
+            if same(&p, &f) {
+                if found.get_mut(fi) is Some(m) {
+                    m.dropped = p.dropped
+                    m.fixed = p.fixed
+                    m.fix_start = p.fix_start
+                    m.fix_end = p.fix_end
+                }
+                continue
+            }
+        }
+        let r = *(set.rules.get(f.rule as usize) ?? continue)
+        let ask = asks(&r)
+        if ask == 0 { continue }
+        if not set.host.running() {
+            if found.get_mut(fi) is Some(m) { m.dropped = true }
+            if set.code_failed {
+                set.note_skipped(path, f.rule, not counted)?
+                counted = true
+            }
+            continue
+        }
+        if not paired {
+            kid_pairs(t, &mut pairs)?
+            paired = true
+        }
+        if not request(t, imps, path, text, &pairs, &f, &r, ask, &mut req)? {
+            if found.get_mut(fi) is Some(m) { m.dropped = true }
+            continue
+        }
+        why.clear()
+        var asked = set.host.ask(&req, &mut reply, &mut why)?
+        let verdict = *(reply.get(0) ?? &255u8)
+        let body = reply.as_slice().slice(5, reply.len()) ?? ""
+        let fixed_ok = verdict == syntax.WIRE_FIXED and
+            runner.le_u32(reply.as_slice().slice(1, 5) ?? "") as usize == body.len
+        if asked == runner.Asked.Answered and
+            verdict != syntax.WIRE_NO and
+            verdict != syntax.WIRE_YES and
+            not fixed_ok {
+            set.host.stop(true, &mut why)?
+            why.clear()
+            add(&mut why, "it answered something that is not an answer")?
+            asked = runner.Asked.Crashed
+        }
+        let m = found.get_mut(fi) ?? continue
+        if asked != runner.Asked.Answered {
+            m.dropped = true
+            failed = true
+            set.code_failed = true
+            counted = true
+            let out = notes.open()
+            position(out, t, path, f.at)?
+            add(out, ": error[")?
+            add(out, set.text(r.name))?
+            if asked == runner.Asked.TimedOut {
+                add(out, "]: the plugin's code did not answer about this match within ")?
+                add_u32(out, u32.try_from(set.host.timeout()) ?? u32.MAX)?
+                add(
+                    out,
+                    " s\n  help: `CHARMI_FMT_PLUGIN_TIMEOUT=SECONDS` changes the limit (0: none); the rules with code are skipped for the rest of the run\n",
+                )?
+            } else {
+                add(out, "]: the plugin's code failed on this match: ")?
+                add(out, &why)?
+                add(
+                    out,
+                    "\n  help: its own message, if any, is above; the rules with code are skipped for the rest of the run\n",
+                )?
+            }
+            notes.close(f.at)?
+        } else if verdict == syntax.WIRE_NO {
+            m.dropped = true
+        } else if verdict == syntax.WIRE_FIXED {
+            m.fixed = true
+            m.fix_start = u32_of(fixes.len())?
+            add(fixes, body)?
+            m.fix_end = u32_of(fixes.len())?
+        }
+    }
+    Ok(failed)
+}

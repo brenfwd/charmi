@@ -385,13 +385,13 @@ resolves the default lazily.  `parse_triple` (never raises;
 `-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as F0201
 and passes it to `sema.check`; `codegen_options` passes it to `codegen.Options.target`.  testrun.py passes it through to the test build.
 
-The target, project, C-source and test-run commands (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`):
+The target, project, C-source and test-run commands (`tools/targetcmd.charmi`, `build/project.charmi`, `build/csources.charmi`, `tools/testrun.charmi`):
 `charmi target list|add|remove` queries and manages cached LLVM-libc / OpenSSL (`tools/llvm_libc_build.py`,
 `tools/openssl_build.py`) and WASI SDK (`tools/wasi_sdk.py`) installs; cross builds auto-install missing
 runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`F0203`).
 `project.Manifest.targets` holds `[targets."TRIPLE"]` (`c_flags`, `link_args`, `static`, `runner`),
 merged by `driver.settle_target`, `driver.package_link_args_for`, `csources.manifest_words_for`, and `cli.charmi` /
-`testrun.charmi` (wrapping test/fuzz/bench/run processes via `runner` or `qemu-<arch>`).
+`tools/testrun.charmi` (wrapping test/fuzz/bench/run processes via `runner` or `qemu-<arch>`).
 `charmi fuzz` runs N worker processes (`-j N`) with deterministic per-worker seeds, Ctrl-C stopping via
 `std.testing.fuzz_sigint_*`, shrunk counterexample persistence (`CHRMFUZ1` files in `fuzz/corpus/<target>/<hash>.bin`),
 and replay-before-PRNG execution.
@@ -496,7 +496,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
 * **Store** (charmc/src/build/buildcache.charmi).  An entry is `<ns>/<key[:2]>/<key>.entry`: `charmc-cache NUL ns NUL
   format NUL key NUL`, the payload's sha256 (hex) and a NUL, then the payload (little-endian records, `w_*` / `Rd`).
   `key_of(ns, compiler, parts)` is the sha256 of the namespace, its format word, `compiler_id` (the sha256 of
-  `/proc/self/exe`, memoized in `compiler/<digest of path, device, inode, size, mtime, ctime>`; sys.charmi
+  `/proc/self/exe`, memoized in `compiler/<digest of path, device, inode, size, mtime, ctime>`; support/sys.charmi
   `stat_ids` knows `struct stat` on Linux x86-64 / AArch64 and macOS AArch64, elsewhere there is no cache) and the
   parts.  `load` is a miss for a missing, short, misfiled, other-format or corrupt (sha256) entry, and refreshes the
   mtime of a hit once an hour; `store` writes `<entry>.tmp-<pid>` and renames.  Directories are 0700 (`usable`: an

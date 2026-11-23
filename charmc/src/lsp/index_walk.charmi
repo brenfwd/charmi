@@ -1,0 +1,1025 @@
+import diagnostics.Abort
+// index_walk: split from index.charmi.
+import diagnostics.NONE
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.Op
+import frontend.resolve
+import lsp.analysis.Analysis
+import lsp.index.BuiltinRec
+import lsp.index.FnRange
+import lsp.index.Index
+import lsp.index.J_CONST
+import lsp.index.J_FN
+import lsp.index.J_TEST
+import lsp.index.J_TYPE
+import lsp.index.Job
+import lsp.index.K_ASSOC_CONST
+import lsp.index.K_ASSOC_FN
+import lsp.index.K_BINDING
+import lsp.index.K_ENUM
+import lsp.index.K_FIELD
+import lsp.index.K_INTERFACE
+import lsp.index.K_LET
+import lsp.index.K_LOCAL_CONST
+import lsp.index.K_METHOD
+import lsp.index.K_PARAM
+import lsp.index.K_STRUCT
+import lsp.index.K_UNION
+import lsp.index.K_VAR
+import lsp.index.OpRec
+import lsp.index.TopicRef
+import lsp.index.add_occ
+import lsp.index.byte
+import lsp.index.init_def
+import lsp.index.key_of
+import lsp.index.node_of
+import lsp.index.opt
+import lsp.index.own
+import lsp.index.scope_lookup
+import lsp.index.span_of
+import lsp.index_declare.LATE_CALL
+import lsp.index_declare.declare_fields
+import lsp.index_declare.member_lookup
+import lsp.index_declare.mk
+import lsp.index_declare.module_of_expr
+import lsp.index_declare.register
+import lsp.index_declare.set_owner
+import lsp.index_declare.set_type
+import lsp.index_declare.set_vis
+import lsp.index_declare.sym_name
+import lsp.index_declare.symbol_def
+import lsp.index_declare.unparen
+import lsp.index_declare.walk_closure_body
+import lsp.index_link.note_for
+import lsp.index_resolve.kind_of_def
+import lsp.index_resolve.lookup_scope
+import lsp.index_resolve.member_of
+import lsp.index_resolve.resolve_name
+import lsp.index_resolve.type_def_of_expr
+import sema.types
+import std.collections.List
+import support.ids.ModId
+import support.ids.SymId
+
+/// Offset of `word` as a whole identifier in text[s, e) (the first when
+/// not `last`), NONE if absent.
+pub fn find_word(text: []u8, word: []u8, s: u32, e: u32, last: bool) u32 {
+    var best = NONE
+    var i = s as usize
+    let end = if (e as usize) < text.len { e as usize } else { text.len }
+    while i < end {
+        let c = byte(text, i)
+        if is_ident_start(c) {
+            var j = i
+            while j < end and is_ident(byte(text, j)) { j +%= 1 }
+            if (text.slice(i, j) ?? "") == word {
+                if not last { return u32.try_from(i) ?? NONE }
+                best = u32.try_from(i) ?? NONE
+            }
+            i = j
+        } else {
+            i +%= 1
+        }
+    }
+    best
+}
+
+pub fn is_ident_start(c: u8) bool { (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 }
+
+pub fn is_ident(c: u8) bool { is_ident_start(c) or (c >= 48 and c <= 57) }
+
+pub fn ref(ix: &mut Index, s: Span, d: u32, field: bool) Abort!void {
+    if d == NONE or not own(ix, s) { return Ok() }
+    add_occ(ix, s.start, s.end, d, false, field)
+}
+
+pub fn bind_one(
+    ix: &mut Index,
+    an: &Analysis,
+    kind: u8,
+    nm: []u8,
+    sp: Span,
+    node: u32,
+    from: u32,
+    to: u32,
+    whole: ?Span,
+) Abort!u32 {
+    let d = mk(ix, an, kind, nm, sp, node, NONE, whole, false)?
+    if d == NONE { return Ok(NONE) }
+    set_vis(ix, d, from, to)
+    let o = ix.owner
+    set_owner(ix, d, o)
+    ix.scope.push(d)?
+    Ok(d)
+}
+
+@recursive(max_depth = 2000)
+pub fn walk_fn(ix: &mut Index, an: &Analysis, node: u32, d: u32, owner: u32) Abort!void {
+    let n = *(node_of(&an.res.ast, node) ?? return Ok())
+    let f = match n.kind { Kind.FnDecl(f) => f, _ => return Ok() }
+    let mark = ix.scope.len()
+    let saved = ix.owner
+    let saved_fn = ix.cur_fn
+    ix.owner = owner
+    if d != NONE { ix.cur_fn = d }
+    walk_attrs(ix, an, f.head.attrs)?
+    let body = opt(f.body)
+    var from = n.span.end
+    var to = n.span.end
+    if span_of(&an.res.ast, body) is Some(bs) {
+        from = bs.start
+        to = bs.end
+    }
+    if f.family is Some(fam) { walk_expr(ix, an, fam.fields.i.raw())? }  // the `S` of `fn [name in S]`
+    walk_params(ix, an, f.params, from, to, owner)?
+    walk_expr(ix, an, opt(f.ret))?
+    if body != NONE {
+        if own(ix, n.span) {
+            ix.fn_ranges.push(FnRange {
+                start: n.span.start,
+                end: to,
+                fn_def: d,
+                owner: owner
+            })?
+        }
+        walk_expr(ix, an, body)?
+    }
+    ix.scope.truncate(mark)
+    ix.owner = saved
+    ix.cur_fn = saved_fn
+    Ok()
+}
+
+pub fn walk_params(
+    ix: &mut Index,
+    an: &Analysis,
+    params: ast.Range,
+    from: u32,
+    to: u32,
+    owner: u32,
+) Abort!void {
+    for p in an.res.ast.list(params) {
+        let pn = *(an.res.ast.get(p) ?? continue)
+        if pn.kind is Kind.Param(pp) {
+            // a closure parameter written without a type (D-1831) has no type expression to show
+            let ty_written = not ast.param_type_left_out(&an.res.ast, &pp)
+            if ty_written { walk_expr(ix, an, pp.ty.i.raw())? }
+            walk_expr(ix, an, opt(pp.default))?  // `= value` (D-3061)
+            let nm = sym_name(an, pp.name)
+            if nm == "_" { continue }
+            let pd = mk(ix, an, K_PARAM, nm, pp.name_span, p.i.raw(), NONE, Some(pn.span), false)?
+            if pd == NONE { continue }
+            if ty_written { set_type(ix, pd, pp.ty.i.raw(), NONE) }
+            set_owner(ix, pd, owner)
+            set_vis(ix, pd, from, to)
+            if pp.is_comptime {
+                let cd = type_def_of_expr(ix, an, pp.ty.i.raw(), 0)?
+                let is_type = match node_of(&an.res.ast, unparen(&an.res.ast, pp.ty.i.raw())) {
+                    Some(tn) => match &tn.kind {
+                        Kind.Name(tnm) => sym_name(an, tnm.ident) == "type",
+                        _ => false,
+                    },
+                    None => false,
+                }
+                let is_iface = cd != NONE and kind_of_def(ix, cd) == K_INTERFACE
+                if ix.defs.get_mut(pd as usize) is Some(x) {
+                    if is_iface { x.constraint = cd }
+                    x.type_param = is_type
+                }
+            }
+            ix.scope.push(pd)?
+        }
+    }
+    Ok()
+}
+
+/// A user annotation names its struct type (D-1760): hover and go-to-definition on `json` of `@json`, and on each
+/// part of a dotted name (`@json.field`: `json` the module, `field` its struct type).  `sp` is the attribute's span,
+/// from its `@`; the parts are written without spaces, so each part's span is its offset in `nm`.
+pub fn ref_annotation_name(ix: &mut Index, an: &Analysis, nm: []u8, sp: Span) Abort!void {
+    var module: ?ModId = None
+    var prev = NONE
+    var start: usize = 0
+    loop {
+        let end = ast.name_part_end(nm, start)
+        let part = nm.slice(start, end) ?? return Ok()
+        var d = NONE
+        var next_module: ?ModId = None
+        if start == 0 {
+            d = resolve_name(ix, an, part)?
+            if lookup_scope(ix, part) == NONE and ix.module is Some(im) {
+                next_module = import_target(an, scope_lookup(an, im, part))
+            }
+        } else if module is Some(m) {
+            let sid = an.res.scope.lookup(m, part)
+            if sid is Some(x) { d = symbol_def(ix, an, x, 0)? }
+            next_module = import_target(an, sid)
+        } else if prev != NONE {
+            d = member_lookup(ix, prev, part, 0)
+        }
+        if d == NONE { return Ok() }
+        ref(ix, ast.attr_part_span(sp, start, end), d, false)?
+        if end >= nm.len { return Ok() }
+        module = next_module
+        prev = d
+        start = end +% 1
+    }
+    Ok()
+}
+
+/// The module the symbol `sid` imports, or None.
+pub fn import_target(an: &Analysis, sid: ?SymId) ?ModId {
+    let id = sid ?? return None
+    let sym = *(an.res.scope.sym(id) ?? return None)
+    match sym.kind {
+        resolve.SymKind.Import(im) => im.target,
+        _ => None,
+    }
+}
+
+pub fn walk_attrs(ix: &mut Index, an: &Analysis, attrs: ast.Range) Abort!void {
+    for a in an.res.ast.list(attrs) {
+        let n = *(an.res.ast.get(a) ?? continue)
+        if n.kind is Kind.Attribute(at) {
+            let nm = sym_name(an, at.name)
+            if not ast.is_known_attr(nm) { ref_annotation_name(ix, an, nm, n.span)? }
+            for x in an.res.ast.list(at.args) { walk_expr(ix, an, x.i.raw())? }
+            for k in an.res.ast.list(at.kwargs) {
+                if an.res.ast.get(k) is Some(kn) and &kn.kind is Kind.KwArg(kw) {
+                    walk_expr(ix, an, kw.value.i.raw())?
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+pub fn walk_list(ix: &mut Index, an: &Analysis, r: ast.Range) Abort!void {
+    for x in an.res.ast.list(r) { walk_expr(ix, an, x.i.raw())? }
+    Ok()
+}
+
+/// The condition of an `if` / `while`: the names an `e is PAT` conjunct binds are visible after it, to the end
+/// of the branch it guards (D-1630).
+@recursive(max_depth = 4096)
+pub fn walk_cond(ix: &mut Index, an: &Analysis, c: u32, end: u32) Abort!void {
+    let n = *(node_of(&an.res.ast, c) ?? return Ok())
+    match n.kind {
+        Kind.Binary(b) => if is_and(b.op) {
+            walk_cond(ix, an, b.lhs.i.raw(), end)?
+            return walk_cond(ix, an, b.rhs.i.raw(), end)
+        },
+        Kind.Is(x) => {
+            note_is(ix, x.op_span)?
+            walk_expr(ix, an, x.scrutinee.i.raw())?
+            let ps = span_of(&an.res.ast, x.pattern.i.raw()) ?? n.span
+            return bind_pattern(ix, an, x.pattern.i.raw(), ps.end, end, K_BINDING)
+        },
+        _ => {},
+    }
+    walk_expr(ix, an, c)
+}
+
+pub fn note_is(ix: &mut Index, sp: Span) Abort!void {
+    if not own(ix, sp) { return Ok() }
+    ix.is_ops.push(sp.start)?
+    ix.is_ops.push(sp.end)
+}
+
+/// The `select` keyword at the start of `sp`, and `biased` after it.
+pub fn note_select_keywords(ix: &mut Index, an: &Analysis, sp: Span, biased: bool) Abort!void {
+    let select_len: u32 = 6
+    var kw = sp
+    kw.end = sp.start +% select_len
+    note_is(ix, kw)?
+    if not biased { return Ok() }
+    let text = an.ds.file_text(ix.file)
+    var i = kw.end
+    while text.get(i as usize) is Some(c) and (*c == 32 or *c == 9) { i +%= 1 }
+    var b = sp
+    b.start = i
+    b.end = i +% 6
+    note_is(ix, b)
+}
+
+pub fn is_and(op: Op) bool { op == Op.And }
+
+@recursive(max_depth = 2000)
+pub fn walk_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!void {
+    let n = *(node_of(&an.res.ast, e) ?? return Ok())
+    match n.kind {
+        Kind.RawGroup(g) => walk_expr(ix, an, opt(g.block))?,
+        Kind.Name(nm) => {
+            let s = sym_name(an, nm.ident)
+            if s != "_" {
+                let d = resolve_name(ix, an, s)?
+                ref(ix, n.span, d, false)?
+            } else if ix.pipe != NONE and own(ix, n.span) {
+                ix.topics.push(TopicRef { start: n.span.start, end: n.span.end, op: ix.pipe })?
+            }
+        },
+        Kind.Field(f) => {
+            let call = ix.callee == e
+            walk_expr(ix, an, f.base.i.raw())?
+            let nm = sym_name(an, f.name)
+            if module_of_expr(ix, an, f.base.i.raw())? is Some(m) {
+                if an.res.scope.lookup(m, nm) is Some(sid) {
+                    let d = symbol_def(ix, an, sid, 0)?
+                    ref(ix, f.name_span, d, false)?
+                }
+            } else {
+                let d = member_of(ix, an, f.base.i.raw(), nm, call)?
+                if d == NONE and own(ix, f.name_span) {
+                    // Retried once sema's types are linked (`link_hir`).
+                    ix.late.push(if call { e | LATE_CALL } else { e })?
+                } else {
+                    ref(ix, f.name_span, d, false)?
+                }
+            }
+        },
+        Kind.Call(c) => {
+            ix.callee = unparen(&an.res.ast, c.callee.i.raw())
+            walk_expr(ix, an, c.callee.i.raw())?
+            walk_list(ix, an, c.args)?
+        },
+        Kind.BuiltinCall(b) => {
+            if own(ix, n.span) {
+                let ne = n.span.start +% 1 +% (u32.try_from(sym_name(an, b.name).len) ?? 0)
+                ix.builtins.push(BuiltinRec {
+                    start: n.span.start,
+                    end: n.span.end,
+                    name_end: ne,
+                    node: e
+                })?
+            }
+            walk_list(ix, an, b.args)?
+            for k in an.res.ast.list(b.kwargs) {
+                if an.res.ast.get(k) is Some(kn) and &kn.kind is Kind.KwArg(kw) {
+                    walk_expr(ix, an, kw.value.i.raw())?
+                }
+            }
+        },
+        Kind.StructLit(s) => {
+            walk_expr(ix, an, s.ty.i.raw())?
+            let sdef = type_def_of_expr(ix, an, s.ty.i.raw(), 0)?
+            for fi in an.res.ast.list(s.fields) {
+                let fin = *(an.res.ast.get(fi) ?? continue)
+                if fin.kind is Kind.FieldInit(init) {
+                    walk_expr(ix, an, init.value.i.raw())?
+                    if sdef != NONE {
+                        let fd = member_lookup(ix, sdef, sym_name(an, init.name), 0)
+                        if fd != NONE and kind_of_def(ix, fd) == K_FIELD {
+                            let shorthand = match span_of(&an.res.ast, init.value.i.raw()) {
+                                Some(vs) => vs.start == init.name_span.start and
+                                    vs.end == init.name_span.end,
+                                None => false,
+                            }
+                            ref(ix, init.name_span, fd, shorthand)?
+                        }
+                    }
+                }
+            }
+            walk_expr(ix, an, opt(s.raw))?
+        },
+        Kind.Block(b) => {
+            let mark = ix.scope.len()
+            for st in an.res.ast.list(b.stmts) { walk_stmt(ix, an, st.i.raw(), n.span.end)? }
+            walk_expr(ix, an, opt(b.tail))?
+            ix.scope.truncate(mark)
+        },
+        Kind.If(i) => {
+            let mark = ix.scope.len()
+            let then_end = (span_of(&an.res.ast, i.then.i.raw()) ?? n.span).end
+            walk_cond(ix, an, i.cond.i.raw(), then_end)?
+            walk_expr(ix, an, i.then.i.raw())?
+            ix.scope.truncate(mark)
+            walk_expr(ix, an, opt(i.else_))?
+            if i.is_comptime {
+                // The branches, for `in_untaken` (one is not type-checked).
+                if span_of(&an.res.ast, i.then.i.raw()) is Some(sp) and own(ix, sp) {
+                    ix.ct_branches.push(key_of(sp.start, sp.end))?
+                }
+                if span_of(&an.res.ast, opt(i.else_)) is Some(sp) and own(ix, sp) {
+                    ix.ct_branches.push(key_of(sp.start, sp.end))?
+                }
+            }
+        },
+        Kind.While(w) => {
+            let mark = ix.scope.len()
+            let body_end = (span_of(&an.res.ast, w.body.i.raw()) ?? n.span).end
+            walk_cond(ix, an, w.cond.i.raw(), body_end)?
+            walk_expr(ix, an, w.body.i.raw())?
+            ix.scope.truncate(mark)
+        },
+        Kind.Is(x) => {
+            // The boolean form binds nothing (T0204): only its names are indexed.
+            note_is(ix, x.op_span)?
+            walk_expr(ix, an, x.scrutinee.i.raw())?
+            let ps = span_of(&an.res.ast, x.pattern.i.raw()) ?? n.span
+            let mark = ix.scope.len()
+            bind_pattern(ix, an, x.pattern.i.raw(), ps.end, ps.end, K_BINDING)?
+            ix.scope.truncate(mark)
+        },
+        Kind.For(f) => {
+            note_for(ix, an, n.span, f)?
+            walk_expr(ix, an, f.iter.i.raw())?
+            let mark = ix.scope.len()
+            let ps = span_of(&an.res.ast, f.pattern.i.raw()) ?? n.span
+            bind_pattern(ix, an, f.pattern.i.raw(), ps.end, n.span.end, K_BINDING)?
+            walk_expr(ix, an, f.body.i.raw())?
+            ix.scope.truncate(mark)
+        },
+        Kind.Match(m) => {
+            walk_expr(ix, an, m.scrutinee.i.raw())?
+            for arm in an.res.ast.list(m.arms) {
+                let an_ = *(an.res.ast.get(arm) ?? continue)
+                if an_.kind is Kind.MatchArm(ma) {
+                    let mark = ix.scope.len()
+                    let ps = span_of(&an.res.ast, ma.pattern.i.raw()) ?? an_.span
+                    bind_pattern(ix, an, ma.pattern.i.raw(), ps.end, an_.span.end, K_BINDING)?
+                    walk_expr(ix, an, ma.body.i.raw())?
+                    ix.scope.truncate(mark)
+                }
+            }
+        },
+        Kind.Select(s) => {
+            note_select_keywords(ix, an, n.span, s.biased)?
+            for arm in an.res.ast.list(s.arms) {
+                let an_ = *(an.res.ast.get(arm) ?? continue)
+                let Kind.SelectArm(sa) = an_.kind else { continue }
+                if sa.head is Some(h) { walk_expr(ix, an, h.i.raw())? }
+                let mark = ix.scope.len()
+                if sa.pattern is Some(pat) {
+                    let ps = span_of(&an.res.ast, pat.i.raw()) ?? an_.span
+                    bind_pattern(ix, an, pat.i.raw(), ps.end, an_.span.end, K_BINDING)?
+                }
+                walk_expr(ix, an, sa.body.i.raw())?
+                ix.scope.truncate(mark)
+            }
+        },
+        Kind.Closure(c) => {
+            let text = an.ds.file_text(ix.file)
+            for cap in an.res.ast.list(c.captures) {
+                let cn = *(an.res.ast.get(cap) ?? continue)
+                if cn.kind is Kind.Capture(cp) {
+                    let s = sym_name(an, cp.name)
+                    if s == "_" { continue }
+                    let d = resolve_name(ix, an, s)?
+                    if d != NONE and own(ix, cn.span) {
+                        let pos = find_word(text, s, cn.span.start, cn.span.end, true)
+                        if pos != NONE {
+                            add_occ(ix, pos, pos +% (u32.try_from(s.len) ?? 0), d, false, false)?
+                        }
+                    }
+                }
+            }
+            let mark = ix.scope.len()
+            let bs = span_of(&an.res.ast, c.body.i.raw()) ?? n.span
+            let o = ix.owner
+            // `_` in a closure body is no topic (T0107, D-133).
+            let saved_pipe = ix.pipe
+            ix.pipe = NONE
+            let r = walk_closure_body(ix, an, c.params, c.ret, c.body.i.raw(), bs, o)
+            ix.pipe = saved_pipe
+            r?
+            ix.scope.truncate(mark)
+        },
+        Kind.StructType(s) => {
+            let k = if s.is_union { K_UNION } else { K_STRUCT }
+            walk_anon_type(ix, an, e, k, s.fields, ast.NONE, s.decls, s.attrs)?
+        },
+        Kind.EnumType(en) => {
+            walk_expr(ix, an, opt(en.tag_ty))?
+            walk_anon_type(ix, an, e, K_ENUM, ast.NONE, en.variants, en.decls, en.attrs)?
+        },
+        Kind.UnionType(u) => walk_anon_type(
+            ix,
+            an,
+            e,
+            K_UNION,
+            u.fields,
+            ast.NONE,
+            u.decls,
+            u.attrs,
+        )?,
+        Kind.FnDecl(_) => {
+            let o = ix.owner
+            walk_fn(ix, an, e, NONE, o)?
+        },
+        Kind.Unary(u) => walk_expr(ix, an, u.operand.i.raw())?,
+        Kind.Try(t) => walk_expr(ix, an, t.operand.i.raw())?,
+        Kind.Binary(b) => {
+            walk_expr(ix, an, b.lhs.i.raw())?
+            var op = NONE
+            let is_pipe = match b.op { Op.Pipe => true, _ => false }
+            let is_def = match b.op { Op.Default => true, _ => false }
+            if (is_def or is_pipe) and b.op_span is Some(os) and own(ix, os) and own(ix, n.span) {
+                var lx = unparen(&an.res.ast, b.lhs.i.raw())
+                if node_of(&an.res.ast, lx) is Some(ln) {
+                    if (&ln.kind) is Kind.Unary(u) {
+                        if u.op is Op.Neg { lx = unparen(&an.res.ast, u.operand.i.raw()) }
+                    }
+                }
+                let lit = match node_of(&an.res.ast, lx) {
+                    Some(ln) => match &ln.kind {
+                        Kind.IntLit(_) => true,
+                        Kind.FloatLit(_) => true,
+                        Kind.CharLit(_) => true,
+                        Kind.BoolLit(_) => true,
+                        _ => false,
+                    },
+                    None => false,
+                }
+                let ls = span_of(&an.res.ast, b.lhs.i.raw()) ?? n.span
+                let rs = span_of(&an.res.ast, b.rhs.i.raw()) ?? n.span
+                op = u32.try_from(ix.ops.len())?
+                ix.ops.push(OpRec {
+                    pipe: is_pipe,
+                    start: os.start,
+                    end: os.end,
+                    lhs_s: ls.start,
+                    lhs_e: ls.end,
+                    rhs_s: rs.start,
+                    rhs_e: rs.end,
+                    s: n.span.start,
+                    e: n.span.end,
+                    lit: lit,
+                })?
+            }
+            if is_pipe {
+                let outer = ix.pipe
+                ix.pipe = op
+                let r = walk_expr(ix, an, b.rhs.i.raw())
+                ix.pipe = outer
+                r?
+            } else {
+                walk_expr(ix, an, b.rhs.i.raw())?
+            }
+        },
+        Kind.Cast(c) => {
+            walk_expr(ix, an, c.expr.i.raw())?
+            walk_expr(ix, an, c.ty.i.raw())?
+        },
+        Kind.Index(x) => {
+            walk_expr(ix, an, x.base.i.raw())?
+            walk_expr(ix, an, x.index.i.raw())?
+        },
+        Kind.SliceExpr(x) => {
+            walk_expr(ix, an, x.base.i.raw())?
+            walk_expr(ix, an, opt(x.lo))?
+            walk_expr(ix, an, opt(x.hi))?
+        },
+        Kind.ArrayLit(x) => walk_list(ix, an, x.elems)?,
+        Kind.Tuple(x) => walk_list(ix, an, x.elems)?,
+        Kind.Paren(p) => walk_expr(ix, an, p.inner.i.raw())?,
+        Kind.Loop(l) => walk_expr(ix, an, l.body.i.raw())?,
+        Kind.Measure(l) => walk_expr(ix, an, l.body.i.raw())?,
+        Kind.Break(b) => walk_expr(ix, an, opt(b.value))?,
+        Kind.Return(r) => walk_expr(ix, an, opt(r.value))?,
+        Kind.Quote(q) => walk_quote(ix, an, q.parts)?,
+        Kind.DynType(d) => walk_expr(ix, an, d.iface.i.raw())?,
+        Kind.DynConvert(d) => {
+            walk_expr(ix, an, d.iface.i.raw())?
+            walk_expr(ix, an, d.arg.i.raw())?
+        },
+        Kind.PtrType(p) => walk_expr(ix, an, p.pointee.i.raw())?,
+        Kind.ArrayType(a) => {
+            walk_expr(ix, an, a.length.i.raw())?
+            walk_expr(ix, an, a.elem.i.raw())?
+        },
+        Kind.SliceType(s) => walk_expr(ix, an, s.elem.i.raw())?,
+        Kind.OptionalType(o) => walk_expr(ix, an, o.inner.i.raw())?,
+        Kind.UnitType(u) => walk_expr(ix, an, u.base.i.raw())?,
+        Kind.DistinctType(d) => {
+            walk_expr(ix, an, opt(d.niche))?
+            walk_expr(ix, an, opt(d.scale))?
+            walk_expr(ix, an, d.base.i.raw())?
+        },
+        Kind.ErrorUnionType(u) => {
+            walk_expr(ix, an, opt(u.error))?
+            walk_expr(ix, an, u.ok.i.raw())?
+        },
+        Kind.FnTypeExpr(f) => {
+            walk_list(ix, an, f.params)?
+            walk_expr(ix, an, opt(f.ret))?
+        },
+        Kind.Param(p) => {
+            walk_expr(ix, an, p.ty.i.raw())?
+            walk_expr(ix, an, opt(p.default))?
+        },
+        Kind.InterfaceType(it) => {
+            walk_list(ix, an, it.embeds)?
+            walk_anon_type(ix, an, e, 0, ast.NONE, ast.NONE, it.decls, it.attrs)?
+        },
+        Kind.Let(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.Var(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.Assign(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.ExprStmt(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.Defer(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.ErrDefer(_) => walk_stmt(ix, an, e, n.span.end)?,
+        Kind.ConstStmt(_) => walk_stmt(ix, an, e, n.span.end)?,
+        _ => {},
+    }
+    Ok()
+}
+
+@recursive(max_depth = 2000)
+pub fn walk_quote(ix: &mut Index, an: &Analysis, parts: ast.Range) Abort!void {
+    for p in an.res.ast.list(parts) {
+        let pn = *(an.res.ast.get(p) ?? continue)
+        match pn.kind {
+            Kind.QuoteSplice(s) => walk_expr(ix, an, s.expr.i.raw())?,
+            Kind.QuoteGroup(g) => walk_quote(ix, an, g.parts)?,
+            Kind.QuoteRepeat(r) => walk_quote(ix, an, r.parts)?,
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+// An anonymous type expression (a type constructor's result, D-146): a type
+// def of its own (found by the expression's start, `anon`) whose fields,
+// variants, assoc consts and fns are members, so `List(u8).push(..)` and
+// `self.len` resolve; its body sees the constructor's parameters (`T`), so
+// its fns are walked here, not as pending jobs.
+pub fn walk_anon_type(
+    ix: &mut Index,
+    an: &Analysis,
+    e: u32,
+    kind: u8,
+    fields: ast.Range,
+    variants: ast.Range,
+    decls: ast.Range,
+    attrs: ast.Range,
+) Abort!void {
+    walk_attrs(ix, an, attrs)?
+    var td = NONE
+    if span_of(&an.res.ast, e) is Some(sp) and kind != 0 and own(ix, sp) {
+        // Named after the fn around it (a copy: the pool may move while the def is added).
+        errdefer var nmb = List(u8).init(ix.pool.alloc)
+        if ix.cur_fn != NONE {
+            nmb.extend_from_slice(ix.name(ix.cur_fn))?
+        } else {
+            nmb.extend_from_slice(
+                if kind == K_ENUM {
+                    "enum"
+                } else if kind == K_UNION {
+                    "union"
+                } else {
+                    "struct"
+                },
+            )?
+        }
+        let fl = ix.file
+        td = init_def(ix, kind, nmb.as_slice(), fl, sp.start, sp.start)?
+        nmb.deinit()
+        if ix.defs.get_mut(td as usize) is Some(x) {
+            x.node = e
+            x.start = sp.start
+            x.end = sp.end
+        }
+        if ix.anon.insert(sp.start, td) is Err(_) {
+            return Err(Abort.Internal)
+        }
+        declare_fields(ix, an, fields, variants, td)?
+    }
+    for f in an.res.ast.list(fields) {
+        if an.res.ast.get(f) is Some(fnode) and &fnode.kind is Kind.FieldDecl(fd) {
+            walk_attrs(ix, an, fd.attrs)?
+            walk_expr(ix, an, fd.ty.i.raw())?
+            walk_expr(ix, an, opt(fd.default))?  // `= value` (D-3265)
+        }
+    }
+    for v in an.res.ast.list(variants) {
+        if an.res.ast.get(v) is Some(vnode) and &vnode.kind is Kind.VariantDecl(vd) {
+            walk_attrs(ix, an, vd.attrs)?  // annotations on a variant (D-3311)
+            walk_expr(ix, an, opt(vd.payload))?
+        }
+    }
+    let o = if td != NONE { td } else { ix.owner }
+    for d in an.res.ast.list(decls) {
+        let dn = *(an.res.ast.get(d) ?? continue)
+        match dn.kind {
+            Kind.FnDecl(fd) => {
+                var md = NONE
+                if td != NONE {
+                    var k = K_ASSOC_FN
+                    let ps = an.res.ast.list(fd.params)
+                    if ps.len > 0 {
+                        if an.res.ast.get(ps[0]) is Some(p) {
+                            if (&p.kind) is Kind.Param(pp) {
+                                if sym_name(an, pp.name) == "self" {
+                                    k = K_METHOD
+                                }
+                            }
+                        }
+                    }
+                    md = mk(
+                        ix,
+                        an,
+                        k,
+                        sym_name(an, fd.name),
+                        fd.name_span,
+                        d.i.raw(),
+                        NONE,
+                        Some(dn.span),
+                        false,
+                    )?
+                    if md != NONE {
+                        set_owner(ix, md, td)
+                        set_type(ix, md, opt(fd.ret), NONE)
+                        register(ix, md, td, false)?
+                    }
+                }
+                walk_fn(ix, an, d.i.raw(), md, o)?
+            },
+            Kind.ConstDecl(c) => {
+                if td != NONE {
+                    let cd = mk(
+                        ix,
+                        an,
+                        K_ASSOC_CONST,
+                        sym_name(an, c.name),
+                        c.name_span,
+                        d.i.raw(),
+                        NONE,
+                        Some(dn.span),
+                        false,
+                    )?
+                    if cd != NONE {
+                        set_owner(ix, cd, td)
+                        set_type(ix, cd, opt(c.ty), opt(c.value))
+                        register(ix, cd, td, false)?
+                    }
+                }
+                walk_expr(ix, an, opt(c.ty))?
+                walk_expr(ix, an, opt(c.value))?
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+@recursive(max_depth = 2000)
+/// The operand of a `defer` / `errdefer`: a call, a block, or the binding of `defer let x = e`.
+pub fn walk_deferred(ix: &mut Index, an: &Analysis, d: u32, block_end: u32) Abort!void {
+    match (node_of(&an.res.ast, d) ?? return Ok()).kind {
+        Kind.Let(_) | Kind.Var(_) => walk_stmt(ix, an, d, block_end),
+        _ => walk_expr(ix, an, d),
+    }
+}
+
+pub fn walk_stmt(ix: &mut Index, an: &Analysis, s: u32, block_end: u32) Abort!void {
+    let n = *(node_of(&an.res.ast, s) ?? return Ok())
+    match n.kind {
+        Kind.Let(l) => {
+            walk_expr(ix, an, opt(l.ty))?
+            walk_expr(ix, an, l.value.i.raw())?
+            if l.else_ is Some(eb) {
+                // `let P = e else |v| { .. }` (D-1640): `v` lives in the block, `P`'s names after the statement.
+                let ebs = *(an.res.ast.get(eb) ?? return Ok())
+                if l.else_bind is Some(bp) {
+                    bind_pattern(ix, an, bp.i.raw(), ebs.span.start, ebs.span.end, K_BINDING)?
+                }
+                walk_expr(ix, an, eb.i.raw())?
+                return bind_pattern(ix, an, l.pattern.i.raw(), n.span.end, block_end, K_BINDING)
+            }
+            let pn = *(an.res.ast.get(l.pattern) ?? return Ok())
+            match pn.kind {
+                Kind.BindPat(b) => {
+                    let nm = sym_name(an, b.name)
+                    if nm != "_" {
+                        let d = bind_one(
+                            ix,
+                            an,
+                            K_LET,
+                            nm,
+                            pn.span,
+                            l.pattern.i.raw(),
+                            n.span.end,
+                            block_end,
+                            Some(n.span),
+                        )?
+                        if d != NONE { set_type(ix, d, opt(l.ty), l.value.i.raw()) }
+                    }
+                },
+                _ => bind_pattern(ix, an, l.pattern.i.raw(), n.span.end, block_end, K_BINDING)?,
+            }
+        },
+        Kind.Var(v) => {
+            walk_expr(ix, an, opt(v.ty))?
+            walk_expr(ix, an, v.value.i.raw())?
+            let nm = sym_name(an, v.name)
+            if nm == "_" { return Ok() }
+            let d = bind_one(
+                ix,
+                an,
+                K_VAR,
+                nm,
+                v.name_span,
+                s,
+                n.span.end,
+                block_end,
+                Some(n.span),
+            )?
+            if d != NONE {
+                set_type(ix, d, opt(v.ty), v.value.i.raw())
+                if ix.defs.get_mut(d as usize) is Some(x) { x.mutable = true }
+            }
+        },
+        Kind.ConstStmt(cs) => {
+            let cn = *(an.res.ast.get(cs.decl) ?? return Ok())
+            if cn.kind is Kind.ConstDecl(c) {
+                walk_expr(ix, an, opt(c.ty))?
+                walk_expr(ix, an, opt(c.value))?
+                let d = bind_one(
+                    ix,
+                    an,
+                    K_LOCAL_CONST,
+                    sym_name(an, c.name),
+                    c.name_span,
+                    cs.decl.i.raw(),
+                    n.span.end,
+                    block_end,
+                    Some(cn.span),
+                )?
+                if d != NONE { set_type(ix, d, opt(c.ty), opt(c.value)) }
+            }
+        },
+        Kind.Assign(a) => {
+            let t = unparen(&an.res.ast, a.target.i.raw())
+            let tn = node_of(&an.res.ast, t)
+            let discard = match tn {
+                Some(x) => match &x.kind {
+                    Kind.Name(nm) => sym_name(an, nm.ident) == "_",
+                    _ => false,
+                },
+                None => false,
+            }
+            if not discard { walk_expr(ix, an, a.target.i.raw())? }
+            walk_expr(ix, an, a.value.i.raw())?
+            if tn is Some(x) {
+                if (&x.kind) is Kind.Name(_) {
+                    if own(ix, x.span) {
+                        if ix.occ_at.get(&(x.span.start, x.span.end)) is Some(i) and
+                            ix.occs.get_mut(i as usize) is Some(o) {
+                            o.write = true
+                        }
+                    }
+                }
+            }
+        },
+        Kind.ExprStmt(x) => walk_expr(ix, an, x.expr.i.raw())?,
+        // `defer let x = e`: `x` lives to the end of the enclosing block (D-defer-let).
+        Kind.Defer(d) => walk_deferred(ix, an, d.body.i.raw(), block_end)?,
+        Kind.ErrDefer(d) => walk_deferred(ix, an, d.call.i.raw(), block_end)?,
+        Kind.FnDecl(_) => {
+            let o = ix.owner
+            walk_fn(ix, an, s, NONE, o)?
+        },
+        _ => walk_expr(ix, an, s)?,
+    }
+    Ok()
+}
+
+@recursive(max_depth = 2000)
+pub fn bind_pattern(
+    ix: &mut Index,
+    an: &Analysis,
+    p: u32,
+    from: u32,
+    to: u32,
+    kind: u8,
+) Abort!void {
+    let n = *(node_of(&an.res.ast, p) ?? return Ok())
+    match n.kind {
+        Kind.BindPat(b) => {
+            let nm = sym_name(an, b.name)
+            if nm == "_" { return Ok() }
+            // A name bound by an earlier alternative of an or-pattern.
+            let prev = lookup_scope(ix, nm)
+            if prev != NONE and
+                ix.defs.get(prev as usize) is Some(x) and
+                x.vis_from == from and
+                x.vis_to == to and
+                x.kind == kind {
+                return ref(ix, n.span, prev, false)
+            }
+            let _ = bind_one(ix, an, kind, nm, n.span, p, from, to, Some(n.span))?
+        },
+        Kind.LitPat(l) => walk_expr(ix, an, l.value.i.raw())?,
+        Kind.EnumPat(ep) => {
+            walk_expr(ix, an, ep.path.i.raw())?
+            if ep.sub is Some(s) { bind_pattern(ix, an, s.i.raw(), from, to, kind)? }
+        },
+        Kind.StructPat(sp) => {
+            walk_expr(ix, an, sp.path.i.raw())?
+            let sdef = type_def_of_expr(ix, an, sp.path.i.raw(), 0)?
+            for f in an.res.ast.list(sp.fields) {
+                let fnode = *(an.res.ast.get(f) ?? continue)
+                if fnode.kind is Kind.FieldPat(fp) {
+                    if sdef != NONE {
+                        let fd = member_lookup(ix, sdef, sym_name(an, fp.name), 0)
+                        if fd != NONE and kind_of_def(ix, fd) == K_FIELD {
+                            let short = match span_of(&an.res.ast, fp.pattern.i.raw()) {
+                                Some(ps) => ps.start == fp.name_span.start and
+                                    ps.end == fp.name_span.end,
+                                None => false,
+                            }
+                            ref(ix, fp.name_span, fd, short)?
+                        }
+                    }
+                    bind_pattern(ix, an, fp.pattern.i.raw(), from, to, kind)?
+                }
+            }
+        },
+        Kind.TuplePat(t) => {
+            for x in an.res.ast.list(t.elems) { bind_pattern(ix, an, x.i.raw(), from, to, kind)? }
+        },
+        Kind.OrPat(o) => {
+            for x in an.res.ast.list(o.alts) { bind_pattern(ix, an, x.i.raw(), from, to, kind)? }
+        },
+        Kind.WildPat => {},
+        _ => walk_expr(ix, an, p)?,
+    }
+    Ok()
+}
+
+pub fn run_job(ix: &mut Index, an: &Analysis, j: Job) Abort!void {
+    let saved = ix.owner
+    ix.owner = j.owner
+    let mark = ix.scope.len()
+    if j.kind == J_FN {
+        walk_fn(ix, an, j.node, j.def, j.owner)?
+    } else if j.kind == J_CONST {
+        if node_of(&an.res.ast, j.node) is Some(n) and &n.kind is Kind.ConstDecl(c) {
+            walk_attrs(ix, an, c.head.attrs)?
+            walk_expr(ix, an, opt(c.ty))?
+            walk_expr(ix, an, opt(c.value))?
+        }
+    } else if j.kind == J_TYPE {
+        let n = *(node_of(&an.res.ast, j.node) ?? return Ok())
+        let (fields, variants, attrs, tag, embeds) = match n.kind {
+            Kind.StructType(s) => (s.fields, ast.NONE, s.attrs, NONE, ast.NONE),
+            Kind.EnumType(e) => (ast.NONE, e.variants, e.attrs, opt(e.tag_ty), ast.NONE),
+            Kind.UnionType(u) => (u.fields, ast.NONE, u.attrs, NONE, ast.NONE),
+            Kind.InterfaceType(i) => (ast.NONE, ast.NONE, i.attrs, NONE, i.embeds),
+            _ => (ast.NONE, ast.NONE, ast.NONE, NONE, ast.NONE),
+        }
+        walk_attrs(ix, an, attrs)?
+        walk_list(ix, an, embeds)?
+        // An embedded interface: its members are this interface's too (phase 4g).
+        for em in an.res.ast.list(embeds) {
+            let ed = type_def_of_expr(ix, an, em.i.raw(), 0)?
+            if ed != NONE and ed != j.def and kind_of_def(ix, ed) == K_INTERFACE {
+                ix.embeds.push(j.def)?
+                ix.embeds.push(ed)?
+            }
+        }
+        for f in an.res.ast.list(fields) {
+            if an.res.ast.get(f) is Some(fnode) and &fnode.kind is Kind.FieldDecl(fd) {
+                walk_attrs(ix, an, fd.attrs)?
+                walk_expr(ix, an, fd.ty.i.raw())?
+                walk_expr(ix, an, opt(fd.default))?  // `= value` (D-3265)
+            }
+        }
+        for v in an.res.ast.list(variants) {
+            if an.res.ast.get(v) is Some(vnode) and &vnode.kind is Kind.VariantDecl(vd) {
+                walk_attrs(ix, an, vd.attrs)?  // annotations on a variant (D-3311)
+                walk_expr(ix, an, opt(vd.payload))?
+            }
+        }
+        walk_expr(ix, an, tag)?
+    } else if j.kind == J_TEST {
+        let n = *(node_of(&an.res.ast, j.node) ?? return Ok())
+        if n.kind is Kind.TestDecl(t) {
+            let bs = span_of(&an.res.ast, t.body.i.raw()) ?? n.span
+            walk_params(ix, an, t.params, bs.start, bs.end, j.owner)?
+            if own(ix, bs) {
+                ix.fn_ranges.push(FnRange {
+                    start: bs.start,
+                    end: bs.end,
+                    fn_def: j.def,
+                    owner: j.owner
+                })?
+            }
+            walk_expr(ix, an, t.body.i.raw())?
+        }
+    } else {
+        if span_of(&an.res.ast, j.node) is Some(bs) and own(ix, bs) {
+            ix.fn_ranges.push(FnRange {
+                start: bs.start,
+                end: bs.end,
+                fn_def: j.def,
+                owner: j.owner
+            })?
+        }
+        walk_expr(ix, an, j.node)?
+    }
+    ix.scope.truncate(mark)
+    ix.owner = saved
+    Ok()
+}

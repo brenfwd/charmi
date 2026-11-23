@@ -1,0 +1,657 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.NONE
+import diagnostics.Span
+import diagnostics.export
+import frontend.ast
+import frontend.ast.Kind
+import frontend.ast.Op
+import lsp.analysis.Analysis
+import lsp.index.ErrDeferRec
+import lsp.index.ForRec
+import lsp.index.Index
+import lsp.index.K_ENUM
+import lsp.index.K_EXTERN_FN
+import lsp.index.K_FIELD
+import lsp.index.K_FN
+import lsp.index.K_STRUCT
+import lsp.index.K_TEST
+import lsp.index.K_UNION
+import lsp.index.K_VARIANT
+import lsp.index.Occ
+import lsp.index.SpanTy
+import lsp.index.TL_BODY_INSTANCE
+import lsp.index.TL_INSTANCE_OF
+import lsp.index.ToolRec
+import lsp.index.add
+import lsp.index.add_occ
+import lsp.index.byte
+import lsp.index.is_fn_kind
+import lsp.index.is_local_kind
+import lsp.index.is_type_kind
+import lsp.index.node_of
+import lsp.index.own
+import lsp.index.span_of
+import lsp.index.tool_text
+import lsp.index.type_of_coal
+import lsp.index_declare.member_lookup
+import lsp.index_declare.symbol_def
+import lsp.index_declare.unparen
+import lsp.index_marks.link_unrolled
+import lsp.index_resolve.def_at_span
+import lsp.index_resolve.kind_of_def
+import lsp.index_resolve.member_of
+import lsp.index_walk.is_ident
+import sema.hir
+// index_link: split from index.charmi.
+import sema.run
+import sema.types
+import std.collections.List
+import support.ids.ModId
+import support.ids.TypeId
+import support.omap.OrderedMap
+
+/// The HIR functions of the external fn defs (their signatures print sema's types).
+pub fn link_ext_fns(ix: &mut Index, an: &Analysis) Abort!void {
+    let p = &an.res.sema ?? return Ok()
+    // The external fn defs by (file, name start).
+    defer var by = OrderedMap((u32, u32), u32).init(ix.pool.alloc)
+    for d in ix.exts.as_slice() {
+        if ix.defs.get(d as usize) is Some(x) and
+            (is_fn_kind(x.kind) or x.kind == K_TEST) and
+            x.hfunc is None and
+            by.insert((x.file, x.name_start), d) is Err(_) {
+            return Err(Abort.Internal)
+        }
+    }
+    for (fi, f) in p.hir.fns {
+        if f.name_span is Some(ns) and not own(ix, ns) and f.instance_text.len == 0 {
+            if by.get(&(ns.file, ns.start)) is Some(d) {
+                if ix.defs.get_mut(d as usize) is Some(x) {
+                    if x.name_end == ns.end and x.hfunc is None {
+                        x.hfunc = Some(fi)
+                        x.hir_ty = Some(f.ret)
+                    }
+                }
+            }
+        }
+    }
+    Ok()
+}
+
+/// Records `for` loop `f` at `sp` (`ForRec`); `link_hir` adds sema's view.
+pub fn note_for(ix: &mut Index, an: &Analysis, sp: Span, f: ast.For) Abort!void {
+    if not own(ix, sp) { return Ok() }
+    let a = &an.res.ast
+    let ps = span_of(a, f.pattern.i.raw()) ?? return Ok()
+    let src = unparen(a, f.iter.i.raw())
+    let ss = span_of(a, f.iter.i.raw()) ?? return Ok()
+    var recv = src
+    var implicit = true
+    if node_of(a, src) is Some(sn) {
+        match &sn.kind {
+            Kind.Unary(u) => match u.op {
+                Op.Ref | Op.RefMut => { recv = unparen(a, u.operand.i.raw()) },
+                _ => {},
+            },
+            Kind.Call(_) => { implicit = false },
+            _ => {},
+        }
+    }
+    let rs = span_of(a, recv) ?? ss
+    let (in_s, in_e) = in_keyword(an.ds.file_text(ix.file), ps.end, ss.start)
+    ix.fors.push(ForRec {
+        start: sp.start,
+        end: sp.end,
+        kw_s: NONE,
+        kw_e: NONE,
+        in_s: in_s,
+        in_e: in_e,
+        pat_s: ps.start,
+        pat_e: ps.end,
+        src_s: ss.start,
+        src_e: ss.end,
+        recv_s: rs.start,
+        recv_e: rs.end,
+        recv: recv,
+        implicit: implicit,
+        elem: None,
+        via: diagnostics.EMPTY,
+        def: NONE,
+    })
+}
+
+/// The span of the `in` keyword between offsets `from` and `to` of `text`
+/// (NONE, NONE: none).
+pub fn in_keyword(text: []u8, from: u32, to: u32) (u32, u32) {
+    var i = from
+    while i +% 2 <= to {
+        let before_ok = i == 0 or not is_ident(*(text.get(i as usize -% 1) ?? &0))
+        if before_ok and
+            (text.slice(i as usize, i as usize +% 2) ?? "") == "in" and
+            not is_ident(*(text.get(i as usize +% 2) ?? &0)) {
+            return (i, i +% 2)
+        }
+        i +%= 1
+    }
+    (NONE, NONE)
+}
+
+/// sema's view of the `for` loop at `sp` (`ForRec`): its keyword, element
+/// type and the method it calls on its operand.
+pub fn link_for(ix: &mut Index, an: &Analysis, sp: Span, hf: &hir.HFor) Abort!void {
+    let via = an.ds.get_text(hf.via)
+    let t = if via.len > 0 { ix.pool.text(via)? } else { diagnostics.EMPTY }
+    for r in &mut ix.fors {
+        if r.start == sp.start and r.end == sp.end {
+            r.kw_s = hf.kw_span.start
+            r.kw_e = hf.kw_span.end
+            r.elem = Some(hf.var_ty ?? hf.elem)
+            r.via = t
+        }
+    }
+    Ok()
+}
+
+/// The def of each `for` loop's method (`ForRec.def`), once the expression
+/// types are known.
+pub fn link_for_methods(ix: &mut Index, an: &Analysis) Abort!void {
+    var i: usize = 0
+    while i < ix.fors.len() {
+        let r = *ix.fors.get(i)?
+        i +%= 1
+        let via = tool_text(ix, r.via)
+        if via.len == 0 { continue }
+        let d = member_of(ix, an, r.recv, via, true)?
+        if ix.fors.get_mut(i -% 1) is Some(x) { x.def = d }
+    }
+    Ok()
+}
+
+/// The `for` loop whose `for` or `in` keyword is at `off` (NONE: none).
+pub fn for_at(ix: &Index, off: u32) u32 {
+    var i: u32 = 0
+    for r in ix.fors.as_slice() {
+        let on_for = r.kw_s != NONE and r.kw_s <= off and off <= r.kw_e
+        let on_in = r.in_s != NONE and r.in_s <= off and off <= r.in_e
+        if on_for or on_in { return i }
+        i +%= 1
+    }
+    NONE
+}
+
+pub fn link_hir(ix: &mut Index, an: &Analysis) Abort!void {
+    let p = &an.res.sema ?? return Ok()
+    ix.has_hir = true
+    // (def << 32 | type): each local's distinct types, one per unrolled iteration (D-161).
+    errdefer var iters = List(u64).init(ix.pool.alloc)
+    for l in p.hir.locals.as_slice() {
+        if not own(ix, l.span) { continue }
+        let d = def_at_span(ix, l.span.start, l.span.end)
+        if d == NONE { continue }
+        if ix.defs.get_mut(d as usize) is Some(x) and is_local_kind(x.kind) {
+            if x.hir_ty.is_none() { x.hir_ty = Some(l.ty) }
+            let key = ((d as u64) << 32) | (l.ty.raw() as u64)
+            var known = false
+            for k in iters.as_slice() { if k == key { known = true } }
+            if not known { iters.push(key)? }
+        }
+    }
+    link_unrolled(ix, an, p, iters.as_slice())?
+    iters.deinit()
+    for (fi, f) in p.hir.fns {
+        if f.name_span is Some(ns) and own(ix, ns) and f.instance_text.len == 0 {
+            var d = def_at_span(ix, ns.start, ns.end)
+            if d == NONE {
+                // A test: its def spans `test "name"`, sema's function the name.
+                var k: u32 = 0
+                for y in ix.defs.as_slice() {
+                    if y.kind == K_TEST and
+                        y.file == ix.file and
+                        y.name_start <= ns.start and
+                        ns.end <= y.name_end {
+                        d = k
+                    }
+                    k +%= 1
+                }
+            }
+            if d != NONE and
+                ix.defs.get_mut(d as usize) is Some(x) and
+                (is_fn_kind(x.kind) or x.kind == K_TEST) and
+                x.hfunc is None {
+                x.hfunc = Some(fi)
+                x.hir_ty = Some(f.ret)
+            }
+        }
+    }
+    // The extern fns: sema's parameter and return types (bindgen's aliases resolved).
+    var ei: u32 = 0
+    for e in p.hir.externs.as_slice() {
+        if own(ix, e.span) {
+            var k: u32 = 0
+            var hit = NONE
+            for y in ix.defs.as_slice() {
+                if y.kind == K_EXTERN_FN and y.node != NONE and y.hext == NONE {
+                    if node_of(&an.res.ast, y.node) is Some(nd) {
+                        if nd.span.file == e.span.file and nd.span.start == e.span.start {
+                            hit = k
+                        }
+                    }
+                }
+                k +%= 1
+            }
+            if ix.defs.get_mut(hit as usize) is Some(x) {
+                x.hext = ei
+                x.hir_ty = Some(e.ret)
+            }
+        }
+        ei +%= 1
+    }
+    // The instances of each generic and the instance whose body the hovers
+    // show (charmi0's `instances_of`, `body_instance`; D-1469): prechecks
+    // first, then the functions, one body per declaration.
+    var pass: u32 = 0
+    errdefer var chosen = List(u32).init(ix.pool.alloc)
+    while pass < 2 {
+        for f in p.hir.fns.as_slice() {
+            if (pass == 0) != f.precheck { continue }
+            let ns = f.name_span ?? continue
+            if not own(ix, ns) { continue }
+            let d = def_at_span(ix, ns.start, ns.end)
+            if d == NONE { continue }
+            var tx = if f.instance_short.len > 0 {
+                an.ds.get_text(f.instance_short)
+            } else {
+                an.ds.get_text(f.instance_text)
+            }
+            if tx.len == 0 {
+                // A member of a constructed type: `Box(u8).get` (D-153).
+                if f.owner is Some(ot) {
+                    if p.ts.struct_of(ot) is Some(st) {
+                        if st.constructed and not st.precheck_only {
+                            tx = an.ds.get_text(f.name)
+                        }
+                    }
+                }
+            }
+            if pass == 1 and tx.len > 0 {
+                let t = ix.pool.text(tx)?
+                ix.tools.push(ToolRec {
+                    kind: TL_INSTANCE_OF,
+                    start: d,
+                    end: d,
+                    a: t,
+                    b: diagnostics.EMPTY,
+                    c: diagnostics.EMPTY,
+                    flag: false,
+                })?
+            }
+            var seen = false
+            for c in chosen.as_slice() { if c == d { seen = true } }
+            if seen { continue }
+            chosen.push(d)?
+            if tx.len > 0 and not f.precheck {
+                let t = ix.pool.text(tx)?
+                ix.tools.push(ToolRec {
+                    kind: TL_BODY_INSTANCE,
+                    start: d,
+                    end: d,
+                    a: t,
+                    b: diagnostics.EMPTY,
+                    c: diagnostics.EMPTY,
+                    flag: false,
+                })?
+            }
+        }
+        pass +%= 1
+    }
+    chosen.deinit()
+    // The struct / enum defs of the values sema typed (std types included).
+    var di: usize = 0
+    while di < ix.defs.len() {
+        let x = *ix.defs.get(di)?
+        if x.hir_ty is Some(hty) and not is_type_kind(x.kind) and not is_fn_kind(x.kind) {
+            let td = hir_type_def(ix, an, &p.ts, hty)?
+            if ix.defs.get_mut(di) is Some(y) { y.ty_def = td }
+        }
+        di += 1
+    }
+    errdefer var nm = List(u8).init(ix.pool.alloc)
+    errdefer var seen = List(u8).init(ix.pool.alloc)
+    for st in p.hir.stmts.as_slice() {
+        if st.kind is hir.HStmtKind.ErrDefer(ed) {
+            if not own(ix, ed.kw_span) { continue }
+            nm.clear()
+            seen.clear()
+            for h in p.hir.exprs_of(ed.named) {
+                let sp = match p.hir.exprs.get(h) {
+                    Some(x) => x.span,
+                    None => continue,
+                }
+                if not own(ix, sp) { continue }
+                let t = an.ds.file_text(sp.file).slice(sp.start as usize, sp.end as usize)
+                    ?? continue
+                // seen: "\n"-separated names already listed
+                var dup = false
+                var a: usize = 0
+                var k: usize = 0
+                let sv = seen.as_slice()
+                while k < sv.len {
+                    if sv[k] == 10 {
+                        if (sv.slice(a, k) ?? "") == t { dup = true }
+                        a = k +% 1
+                    }
+                    k +%= 1
+                }
+                if dup { continue }
+                add(&mut seen, t)?
+                add(&mut seen, "\n")?
+                let sep: []u8 = if nm.len() > 0 { ", `" } else { "`" }
+                add(&mut nm, sep)?
+                add(&mut nm, t)?
+                add(&mut nm, "`")?
+            }
+            let names = if nm.len() > 0 {
+                ix.pool.text(nm.as_slice())?
+            } else {
+                diagnostics.EMPTY
+            }
+            ix.errdefers.push(ErrDeferRec {
+                start: ed.kw_span.start,
+                end: ed.kw_span.end,
+                names: names,
+                every: ed.every_exit,
+                binding: export.is_deferred_binding(an.ds.file_text(ix.file), ed.kw_span.end),
+            })?
+        }
+    }
+    nm.deinit()
+    seen.deinit()
+    for e in p.hir.exprs.as_slice() {
+        if &e.kind is hir.HExprKind.For(hf) and own(ix, e.span) { link_for(ix, an, e.span, hf)? }
+        if &e.kind is hir.HExprKind.Match(m) {
+            let ms = m.match_span
+            let txt = an.ds.file_text(ix.file).slice(ms.start as usize, ms.end as usize) ?? ""
+            let arms = p.hir.ids_of(m.arms)
+            if own(ix, ms) and
+                txt == "??" and
+                arms.len == 2 and
+                type_of_coal(ix, ms.start) == NONE {
+                let lt = match p.hir.expr(m.scrutinee) { Some(x) => Some(x.ty), None => None }
+                let a1 = match arms.get(1) { Some(a) => *a, None => NONE }
+                let rt = match p.hir.arm(a1) {
+                    Some(a) => match p.hir.expr(a.body) { Some(x) => Some(x.ty), None => None },
+                    None => None,
+                }
+                for t in [lt, rt, Some(e.ty)] {
+                    ix.coal.push(SpanTy {
+                        start: ms.start,
+                        end: ms.end,
+                        ty: t,
+                        lin: false,
+                        td: NONE
+                    })?
+                }
+            }
+            if own(ix, ms) and (txt == "?" or txt == "try") and arms.len == 2 {
+                // `e?`: the operand, then the `Err` value the second arm returns (D-1650).
+                let lt = match p.hir.expr(m.scrutinee) { Some(x) => Some(x.ty), None => None }
+                let a1 = match arms.get(1) { Some(a) => *a, None => NONE }
+                var rt: ?TypeId = None
+                if p.hir.arm(a1) is Some(a) and
+                    p.hir.expr(a.body) is Some(b) and
+                    &b.kind is hir.HExprKind.Return(r) and
+                    r.value is Some(rv) and
+                    p.hir.expr(rv) is Some(x) {
+                    rt = Some(x.ty)
+                }
+                for t in [lt, rt] {
+                    ix.tries.push(SpanTy {
+                        start: ms.start,
+                        end: ms.end,
+                        ty: t,
+                        lin: false,
+                        td: NONE
+                    })?
+                }
+            }
+        }
+        if not own(ix, e.span) or e.span.end <= e.span.start { continue }
+        ix.expr_types.push(SpanTy {
+            start: e.span.start,
+            end: e.span.end,
+            ty: Some(e.ty),
+            lin: false,
+            td: NONE,
+        })?
+    }
+    var ei: usize = 0
+    while ei < ix.expr_types.len() {
+        let t = match ix.expr_types.get(ei) { Some(x) => x.ty, None => None }
+        let td = if t is Some(ty) { hir_type_def(ix, an, &p.ts, ty)? } else { NONE }
+        if ix.expr_types.get_mut(ei) is Some(x) { x.td = td }
+        ei += 1
+    }
+    link_members(ix, an, &p.ts)?
+    link_dot_variants(ix, an, p)?
+    link_for_methods(ix, an)
+}
+
+/// The variant each `.Name` names (`.Timeout => 2`, `Err(.Closed)`), and each `Set.Name` of an inferred
+/// error set (`Fs.read_file.Error.Short`): the enum is the type sema inferred, which the AST walk cannot know.
+pub fn link_dot_variants(ix: &mut Index, an: &Analysis, p: &sema.run.Program) Abort!void {
+    for e in p.hir.exprs.as_slice() {
+        if (&e.kind) is hir.HExprKind.MakeEnum(_) { link_dot_variant(ix, an, &p.ts, e.span, e.ty)? }
+    }
+    for q in p.hir.pats.as_slice() {
+        if (&q.kind) is hir.HPatKind.Variant(_) { link_dot_variant(ix, an, &p.ts, q.span, q.ty)? }
+    }
+    Ok()
+}
+
+pub fn link_dot_variant(
+    ix: &mut Index,
+    an: &Analysis,
+    ts: &types.Types,
+    sp: Span,
+    t: TypeId,
+) Abort!void {
+    if not own(ix, sp) { return Ok() }
+    let text = an.ds.file_text(ix.file)
+    // The name: the last segment of the path the span starts with (`.A`, `Set.A(x)`).
+    var start = sp.start
+    var end = sp.start
+    while end < sp.end {
+        let c = byte(text, end as usize)
+        if c == b'.' {
+            start = end +% 1
+        } else if not is_ident(c) {
+            break
+        }
+        end +%= 1
+    }
+    if end == start or def_at_span(ix, start, end) != NONE { return Ok() }
+    let nm = text.slice(start as usize, end as usize) ?? ""
+    let vd = variant_def(ix, an, ts, t, nm, 0)?
+    if vd != NONE { add_occ(ix, start, end, vd, false, false)? }
+    Ok()
+}
+
+/// The def of variant `nm` of enum `t`; of an inferred error set, the variant of the source error type
+/// it came from (`IoError.Short` for `Fs.read_file.Error.Short`).
+@recursive(max_depth = 10)
+pub fn variant_def(
+    ix: &mut Index,
+    an: &Analysis,
+    ts: &types.Types,
+    t: TypeId,
+    nm: []u8,
+    depth: u32,
+) Abort!u32 {
+    if depth > 8 { return Ok(NONE) }
+    let en = ts.enum_of(t) ?? return Ok(NONE)
+    if en.error_set is Some(k) {
+        let set = ts.error_sets.get(k as usize) ?? return Ok(NONE)
+        for src in set.sources.as_slice() {
+            let st = src.ty ?? continue
+            let d = variant_def(ix, an, ts, st, nm, depth +% 1)?
+            if d != NONE { return Ok(d) }
+        }
+        return Ok(NONE)
+    }
+    let td = hir_type_def(ix, an, ts, t)?
+    if td == NONE { return Ok(NONE) }
+    let vd = member_lookup(ix, td, nm, 0)
+    Ok(if vd != NONE and kind_of_def(ix, vd) == K_VARIANT { vd } else { NONE })
+}
+
+/// The field and variant defs' types, from sema's structs and enums (charmi0's
+/// `HirLinker.link_type`: the first type made by a type constructor types its
+/// members, D-153).
+pub fn link_members(ix: &mut Index, an: &Analysis, ts: &types.Types) Abort!void {
+    var si: usize = 0
+    while si < ts.structs.len() {
+        let st = &ts.structs[si]
+        si +%= 1
+        if st.module != ix.module { continue }
+        let d = named_type_def(ix, an, ts, st.name, st.module, false)?
+        if d == NONE { continue }
+        for f in st.fields.as_slice() {
+            let fd = member_lookup(ix, d, ts.text(f.name), 0)
+            if fd == NONE or kind_of_def(ix, fd) != K_FIELD { continue }
+            if ix.defs.get_mut(fd as usize) is Some(x) and x.hir_ty.is_none() {
+                x.hir_ty = Some(f.ty)
+            }
+        }
+    }
+    var ei: usize = 0
+    while ei < ts.enums.len() {
+        let en = &ts.enums[ei]
+        ei +%= 1
+        if en.module != ix.module { continue }
+        let d = named_type_def(ix, an, ts, en.name, en.module, true)?
+        if d == NONE { continue }
+        for v in en.variants.as_slice() {
+            let vd = member_lookup(ix, d, ts.text(v.name), 0)
+            if vd == NONE or kind_of_def(ix, vd) != K_VARIANT { continue }
+            if v.payload is Some(pt) and
+                ix.defs.get_mut(vd as usize) is Some(x) and
+                x.hir_ty.is_none() {
+                x.hir_ty = Some(pt)
+            }
+        }
+    }
+    Ok()
+}
+
+/// The def of HIR type `t`'s struct or enum (through references), found by
+/// its module and its name (an instance's name without its arguments).
+pub fn hir_type_def(ix: &mut Index, an: &Analysis, ts: &types.Types, t0: TypeId) Abort!u32 {
+    if ix.tdc.get(&t0.raw()) is Some(d) { return Ok(d) }
+    let d = hir_type_def_of(ix, an, ts, t0)?
+    if ix.tdc.insert(t0.raw(), d) is Err(_) { return Err(Abort.OutOfMemory) }
+    Ok(d)
+}
+
+pub fn hir_type_def_of(ix: &mut Index, an: &Analysis, ts: &types.Types, t0: TypeId) Abort!u32 {
+    var t = t0
+    for hops in 0..8 {
+        match ts.kind(t) {
+            types.Ty.Ref(r) => { t = r.to },
+            types.Ty.Dyn(r) => { t = r.to },
+            types.Ty.LinearDyn(l) => { t = l.iface },
+            _ => break,
+        }
+    }
+    let (name, m) = match ts.struct_of(t) {
+        Some(si) => (si.name, si.module),
+        None => match ts.enum_of(t) {
+            Some(ei) => (ei.name, ei.module),
+            None => match ts.iface_of(t) {
+                Some(ii) => (ii.name, ii.module),
+                None => return Ok(NONE),
+            },
+        },
+    }
+    named_type_def(ix, an, ts, name, m, ts.enum_of(t).is_some())
+}
+
+/// The def of the struct or enum named `name` (as `Types.text` holds it) of module `m`.
+pub fn named_type_def(
+    ix: &mut Index,
+    an: &Analysis,
+    ts: &types.Types,
+    name: diagnostics.Text,
+    m: ?ModId,
+    is_enum: bool,
+) Abort!u32 {
+    let mid = m ?? return Ok(NONE)
+    // The declared name: without a module prefix (`std.env.Env`) or an instance's arguments.
+    let full = ts.text(name)
+    var k: usize = 0
+    var b: usize = 0
+    while k < full.len and byte(full, k) != b'(' {
+        if byte(full, k) == b'.' { b = k + 1 }
+        k += 1
+    }
+    let nm = full.slice(b, k) ?? full
+    let sid = an.res.scope.lookup(mid, nm) ?? return Ok(NONE)
+    let d = symbol_def(ix, an, sid, 0)?
+    if k < full.len and d != NONE {
+        // A type a type constructor made (`Box(u8)`): the type def of the `struct`
+        // expression inside the constructor `Box` (D-146), the first of its kind.
+        return anon_def_in(ix, d, kind_of_def(ix, d), is_enum)
+    }
+    Ok(d)
+}
+
+/// The type def type constructor `f` makes (`List` in `List(T).init`): its first `struct` / `union`
+/// expression, else its first `enum`; NONE if `f` is no function.
+pub fn constructed_def(ix: &Index, f: u32) Abort!u32 {
+    if f == NONE or kind_of_def(ix, f) != K_FN { return Ok(NONE) }
+    let a = anon_def_in(ix, f, K_FN, false)?
+    if a != NONE { return Ok(a) }
+    anon_def_in(ix, f, K_FN, true)
+}
+
+/// The type def of the first `struct` / `union` (or `enum`) expression inside fn def `f`.
+pub fn anon_def_in(ix: &Index, f: u32, fk: u8, is_enum: bool) Abort!u32 {
+    if fk != K_FN { return Ok(NONE) }
+    let fx = *(ix.defs.get(f as usize) ?? return Ok(NONE))
+    var i: u32 = 0
+    for x in ix.defs.as_slice() {
+        let want = if is_enum { x.kind == K_ENUM } else { x.kind == K_STRUCT or x.kind == K_UNION }
+        if want and
+            x.file == fx.file and
+            x.name_start == x.name_end and
+            x.start >= fx.start and
+            x.end <= fx.end {
+            return Ok(i)
+        }
+        i +%= 1
+    }
+    Ok(NONE)
+}
+
+/// The occurrence under `off` (inside, or touching its end): inside
+/// before touching, "name" before "field", the shortest; NONE if none.
+/// Another def's occurrence has occurrence `k`'s span (the shorthand `P { x }`:
+/// one span names a field and a local).
+pub fn shares_span(os: []Occ, k: usize, d: u32) bool {
+    let r = *(os.get(k) ?? return false)
+    var q = k
+    while q > 0 {
+        q -%= 1
+        let y = *(os.get(q) ?? break)
+        if y.start != r.start or y.end != r.end { break }
+        if y.def != d { return true }
+    }
+    q = k +% 1
+    while q < os.len {
+        let y = *(os.get(q) ?? break)
+        if y.start != r.start or y.end != r.end { break }
+        if y.def != d { return true }
+        q +%= 1
+    }
+    false
+}

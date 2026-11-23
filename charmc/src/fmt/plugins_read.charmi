@@ -1,0 +1,1089 @@
+import build.features
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import fmt
+import fmt.pattern
+import fmt.plugins.DASH
+import fmt.plugins.DOLLAR
+import fmt.plugins.Example
+import fmt.plugins.Level
+import fmt.plugins.Matcher
+import fmt.plugins.NEWLINE
+import fmt.plugins.NO_TEXT
+import fmt.plugins.On
+import fmt.plugins.Rule
+import fmt.plugins.Set
+import fmt.plugins.Str
+import fmt.plugins.Tree
+import fmt.plugins.TypedHole
+import fmt.plugins.add
+import fmt.plugins.add_u32
+import fmt.plugins.index_of
+import fmt.plugins.is_digit
+import fmt.plugins.is_ident_byte
+import fmt.plugins_load.code_value
+import fmt.plugins_match.Trait
+import fmt.plugins_match.has_trait
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.lexer.token_list.TokenArena
+// plugins_read: split from plugins.charmi.
+import std.collections.List
+import std.mem
+import std.syntax
+
+/// The fields of `std.syntax.Rule`, for the message about an unknown one.
+pub const RULE_FIELDS: []u8 =
+    "name, on, action, message, help, rewrite, args, skip_tests, where, fix, examples"
+
+// `path:LINE:COL: error: msg` (a plugin's own mistake) into `err`.
+pub fn bad(err: &mut List(u8), t: &Tree, path: []u8, at: u32, msg: []u8, help: []u8) Abort!void {
+    add(err, path)?
+    add(err, ":")?
+    add_u32(err, t.line(at))?
+    add(err, ":")?
+    add_u32(err, t.col(at))?
+    add(err, ": error: ")?
+    add(err, msg)?
+    add(err, "\n")?
+    if help.len > 0 {
+        add(err, "  help: ")?
+        add(err, help)?
+        add(err, "\n")?
+    }
+    Ok()
+}
+
+pub fn start_of(t: &Tree, id: NodeId) u32 {
+    match t.a.span(id) {
+        Some(s) => s.start,
+        None => 0,
+    }
+}
+
+// The name of an enum shorthand `.X` or a path `E.X`.
+pub fn tag_of(a: &Ast, id: NodeId) ?[]u8 {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.DotName(d) => match d.ident {
+            Some(s) => Some(a.name(s)),
+            None => None,
+        },
+        Kind.Field(f) => Some(a.name(f.name)),
+        _ => None,
+    }
+}
+
+pub fn str_lit(a: &Ast, id: NodeId) ?[]u8 {
+    let n = a.get(id) ?? return None
+    match n.kind {
+        Kind.StrLit(s) => Some(a.bytes(s.value)),
+        _ => None,
+    }
+}
+
+// The largest `args` a rule may name (a call has far fewer arguments).
+pub const MAX_ARGS: u32 = 255
+
+// An integer literal up to `MAX_ARGS`, or `Some(` one `)`.
+pub fn int_lit(a: &Ast, id: NodeId) ?u32 {
+    let n = a.get(id) ?? return None
+    let lit = match n.kind {
+        Kind.IntLit(x) => x,
+        Kind.Call(c) => {
+            if c.args.len != 1 { return None }
+            let callee = a.get(c.callee) ?? return None
+            let is_some = match callee.kind {
+                Kind.Name(nm) => a.name(nm.ident) == "Some",
+                _ => false,
+            }
+            if not is_some { return None }
+            let inner = a.get(*(a.list(c.args).get(0) ?? return None)) ?? return None
+            match inner.kind {
+                Kind.IntLit(x) => x,
+                _ => return None,
+            }
+        },
+        _ => return None,
+    }
+    var v: u32 = 0
+    for b in a.bytes(lit.value.digits) {
+        if b == b'_' { continue }  // `1_0`
+        if not is_digit(b) { return None }
+        v = v *% 10 +% (b -% 48) as u32
+        if v > MAX_ARGS { return None }
+    }
+    Some(v)
+}
+
+pub fn copy(alloc: mem.Allocator, s: []u8) Abort!List(u8) {
+    errdefer var l = List(u8).init(alloc)
+    add(&mut l, s)?
+    Ok(l)
+}
+
+pub const LITERALS: [6][]u8 = ["Int", "Float", "Str", "Char", "Bool", "Null"]
+
+pub fn is_literal_kind(s: []u8) bool {
+    for k in LITERALS { if k == s { return true } }
+    false
+}
+
+pub const LOOPS: [4][]u8 = ["Any", "Range", "Index", "Each"]
+
+pub fn is_loop_shape(s: []u8) bool {
+    for k in LOOPS { if k == s { return true } }
+    false
+}
+
+/// The matchers of `std.syntax.Match`, for "did you mean".
+pub const MATCHERS: []u8 =
+    "Call, Method, MethodOn, Literal, Import, StructLit, Field, MatchOn, For, Attr, Fn, InTest, All, Any, Not, Inside, Code, Has, HasParent, HasAncestor, Bind"
+
+pub const MATCHER_HELP: []u8 =
+    "write e.g. `.Code(\"$xs.size()\")`, `.Call(\"std.heap.page\")`, `.Method(\"unwrap\")`, `.MethodOn(\"Option\", \"unwrap\")`, `.StructLit(\"Point\")`, `.For(.Index)`, `.InTest`, `.All(&[..])`, `.Not(&..)` (docs/tooling.md \"fmt plugins\")"
+
+// The matcher named `tag` that takes one string.
+pub fn string_matcher(tag: []u8) ?On {
+    if tag == "Call" { return Some(On.Call) }
+    if tag == "Method" { return Some(On.Method) }
+    if tag == "Import" { return Some(On.Import) }
+    if tag == "StructLit" { return Some(On.StructLit) }
+    if tag == "Field" { return Some(On.Field) }
+    if tag == "MatchOn" { return Some(On.MatchOn) }
+    if tag == "Attr" { return Some(On.Attr) }
+    if tag == "Fn" { return Some(On.Fn) }
+    None
+}
+
+// Whether `tag` names a matcher that takes arguments.
+pub fn takes_args(tag: []u8) bool {
+    if string_matcher(tag).is_some() { return true }
+    for x in [
+        "MethodOn",
+        "Literal",
+        "For",
+        "All",
+        "Any",
+        "Not",
+        "Inside",
+        "Code",
+        "Has",
+        "HasParent",
+        "HasAncestor",
+        "Bind",
+    ] {
+        if tag == x { return true }
+    }
+    false
+}
+
+// The matcher that takes a reference to one matcher, by its name.
+pub fn wrapper(tag: []u8) ?On {
+    if tag == "Not" { return Some(On.Not) }
+    if tag == "Inside" or tag == "HasAncestor" { return Some(On.Inside) }
+    if tag == "Has" { return Some(On.Has) }
+    if tag == "HasParent" { return Some(On.HasParent) }
+    None
+}
+
+// What is wrong with the `.Code` pattern `pat`, if anything.
+pub fn code_problem(alloc: mem.Allocator, pat: []u8) Abort!?[]u8 {
+    defer var src = List(u8).init(alloc)
+    defer var typed = List(pattern.Typed).init(alloc)
+    if pattern.source_of(pat, &mut src, &mut typed)? is Some(problem) {
+        return Ok(Some(problem.message()))
+    }
+    defer var ds = Diagnostics.init(alloc)
+    defer var a = Ast.init(alloc)
+    defer var tk = TokenArena.init(alloc)
+    defer var roots = List(NodeId).init(alloc)
+    if not pattern.parse_into(&mut ds, &mut a, &mut tk, &src, &mut roots)? {
+        return Ok(
+            Some(
+                "this pattern is not Charmi code (an expression, statements or a declaration, with holes)",
+            ),
+        )
+    }
+    Ok(
+        match pattern.shape_problem(&a, &roots) {
+            Some(p) => Some(p.message()),
+            None => None,
+        },
+    )
+}
+
+/// Adds the one-off rewrite `PATTERN => REPLACEMENT` (`charmi fix -e`) to
+/// `set` as the rule `e`, a `.Code` matcher; false after a message in `err`.
+pub fn add_expr(set: &mut Set, expr: []u8, err: &mut List(u8)) Abort!bool {
+    let alloc = set.texts.alloc
+    let arrow = index_of(expr, 0, " => ") ?? {
+        add(
+            err,
+            "error: `-e` takes `PATTERN => REPLACEMENT`, e.g. `-e '$xs.size() => $xs.len()'`\n",
+        )?
+        return Ok(false)
+    }
+    let pat = expr.slice(0, arrow) ?? ""
+    let tmpl = expr.slice(arrow +% 4, expr.len) ?? ""
+    let problem = match code_problem(alloc, pat)? {
+        Some(p) => Some(p),
+        None => match template_problem(tmpl) {
+            Some((msg, _)) => Some(msg),
+            None => None,
+        },
+    }
+    if problem is Some(msg) {
+        add(err, "error: -e: ")?
+        add(err, msg)?
+        add(err, "\n  help: ")?
+        add(err, pattern.HELP)?
+        add(err, "\n")?
+        return Ok(false)
+    }
+    let what = set.keep(pat)?
+    let blank = Matcher { on: On.Code, what: what, method: NO_TEXT, first: 0, count: 0 }
+    let mi = set.add_matcher(blank, &[])?
+    add_typed(set, mi, pat)?
+    let r = Rule {
+        name: set.keep("e")?,
+        m: mi,
+        level: Level.Rewrite,
+        message: set.keep(expr)?,
+        help: NO_TEXT,
+        rewrite: set.keep(tmpl)?,
+        args: None,
+        skip_tests: false,
+        code: 0,
+        plugin: 0,
+        index: 0,
+        group: None,
+    }
+    defer var names = List(u8).init(alloc)
+    if unbound_hole(set, &r, &mut names)? is Some(name) {
+        add(err, "error: -e: the replacement uses `$")?
+        add(err, name)?
+        add(err, "`, and the pattern has no hole of that name\n")?
+        return Ok(false)
+    }
+    set.rules.push(r)?
+    set.only = true
+    Ok(true)
+}
+
+// Keeps the typed holes of the `.Code` matcher `mi`.
+pub fn add_typed(set: &mut Set, mi: u32, pat: []u8) Abort!void {
+    defer var src = List(u8).init(set.texts.alloc)
+    defer var typed = List(pattern.Typed).init(set.texts.alloc)
+    let _ = pattern.source_of(pat, &mut src, &mut typed)?
+    for h in typed {
+        let name = pat.slice(h.name_start as usize, (h.name_start +% h.name_len) as usize) ?? ""
+        let ty = pat.slice(h.ty_start as usize, (h.ty_start +% h.ty_len) as usize) ?? ""
+        let hole = set.keep(name)?
+        let kept = set.keep(ty)?
+        set.typed.push(TypedHole { m: mi, hole: hole, ty: kept })?
+    }
+    Ok()
+}
+
+// `&x` is `x`: combinators take their operands by reference.
+pub fn deref(a: &Ast, id: NodeId) NodeId {
+    match a.get(id) {
+        Some(n) => match n.kind {
+            Kind.Unary(u) => if u.op == ast.Op.Ref { u.operand } else { id },
+            _ => id,
+        },
+        None => id,
+    }
+}
+
+// `did you mean \`.X\`?  ` into `out` for the choice (of `choices`,
+// comma-separated) nearest `got`, if any is near.
+pub fn maybe_meant(alloc: mem.Allocator, choices: []u8, got: []u8, out: &mut List(u8)) Abort!void {
+    if features.closest(alloc, choices, got)? is Some(near) {
+        add(out, "did you mean `.")?
+        add(out, near)?
+        add(out, "`?  ")?
+    }
+    Ok()
+}
+
+// `unknown matcher \`.X\`` with the nearest matcher's name as help.
+pub fn unknown_matcher(
+    alloc: mem.Allocator,
+    t: &Tree,
+    path: []u8,
+    at: u32,
+    tag: []u8,
+    err: &mut List(u8),
+) Abort!void {
+    defer var m = List(u8).init(alloc)
+    add(&mut m, "unknown matcher `.")?
+    add(&mut m, tag)?
+    add(&mut m, "`")?
+    defer var h = List(u8).init(alloc)
+    maybe_meant(alloc, MATCHERS, tag, &mut h)?
+    add(&mut h, MATCHER_HELP)?
+    bad(err, t, path, at, &m, &h)
+}
+
+// A string argument of a matcher, kept; None after a message.
+pub fn read_name(t: &Tree, path: []u8, arg: NodeId, set: &mut Set, err: &mut List(u8)) Abort!?Str {
+    match str_lit(&t.a, arg) {
+        Some(s) => {
+            if s.len == 0 {
+                bad(err, t, path, start_of(t, arg), "a matcher's name is empty", MATCHER_HELP)?
+                return Ok(None)
+            }
+            Ok(Some(set.keep(s)?))
+        },
+        None => {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                "a matcher's argument must be a string literal",
+                MATCHER_HELP,
+            )?
+            Ok(None)
+        },
+    }
+}
+
+// The matcher written at `v` (an `on:` value or a combinator's operand) into
+// `set.matchers`: its index, or None after a message.
+@recursive(max_depth = 64)
+pub fn read_on(
+    alloc: mem.Allocator,
+    t: &Tree,
+    path: []u8,
+    v: NodeId,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!?u32 {
+    let a = &t.a
+    let blank = Matcher { on: On.InTest, what: NO_TEXT, method: NO_TEXT, first: 0, count: 0 }
+    let n = a.get(v) ?? return Err(Abort.Internal)
+    let c = match n.kind {
+        Kind.Call(c) => c,
+        Kind.DotName(_) | Kind.Field(_) => {
+            let tag = tag_of(a, v) ?? ""
+            if tag == "InTest" { return Ok(Some(set.add_matcher(blank, &[])?)) }
+            if takes_args(tag) {
+                bad(err, t, path, n.span.start, "this matcher takes an argument", MATCHER_HELP)?
+            } else {
+                unknown_matcher(alloc, t, path, n.span.start, tag, err)?
+            }
+            return Ok(None)
+        },
+        _ => {
+            bad(err, t, path, n.span.start, "`on` must be a matcher", MATCHER_HELP)?
+            return Ok(None)
+        },
+    }
+    let tag = tag_of(a, c.callee) ?? ""
+    let args = a.list(c.args)
+    let arg = *(args.get(0) ?? &v)
+    let want: usize = if tag == "MethodOn" or tag == "Bind" {
+        2
+    } else if tag == "InTest" {
+        0
+    } else {
+        1
+    }
+    if args.len != want {
+        if not takes_args(tag) and tag != "InTest" {
+            unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
+        } else {
+            bad(
+                err,
+                t,
+                path,
+                n.span.start,
+                if tag == "Bind" {
+                    "`.Bind` takes a name and a reference to a matcher, `.Bind(\"call\", &.Method(\"unwrap\"))`"
+                } else if want == 2 {
+                    "`.MethodOn` takes the receiver's type and the method's name, `.MethodOn(\"Option\", \"unwrap\")`"
+                } else if want == 0 {
+                    "`.InTest` takes no argument"
+                } else {
+                    "this matcher takes one argument"
+                },
+                MATCHER_HELP,
+            )?
+        }
+        return Ok(None)
+    }
+    var m = blank
+    if string_matcher(tag) is Some(on) {
+        m.on = on
+        m.what = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "Code" {
+        let what = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        let pat = set.text(what)
+        if code_problem(alloc, pat)? is Some(problem) {
+            bad(err, t, path, start_of(t, arg), problem, pattern.HELP)?
+            return Ok(None)
+        }
+        m.on = On.Code
+        m.what = what
+        let mi = set.add_matcher(m, &[])?
+        defer var copy = List(u8).init(alloc)
+        add(&mut copy, set.text(what))?
+        add_typed(set, mi, &copy)?
+        return Ok(Some(mi))
+    }
+    if tag == "Bind" {
+        let name = read_name(t, path, arg, set, err)? ?? return Ok(None)
+        let inner = *(args.get(1) ?? &v)
+        if not is_hole_name(set.text(name)) or deref(a, inner).i == inner.i {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                "`.Bind` takes a name (letters, digits, `_`) and a reference to a matcher",
+                "e.g. `.Bind(\"call\", &.Method(\"unwrap\"))`, then `$call` in `rewrite`",
+            )?
+            return Ok(None)
+        }
+        let k = read_on(alloc, t, path, deref(a, inner), set, err)? ?? return Ok(None)
+        m.on = On.Bind
+        m.what = name
+        return Ok(Some(set.add_matcher(m, &[k])?))
+    }
+    if tag == "MethodOn" {
+        m.on = On.MethodOn
+        let ty = read_name(t, path, arg, set, err)?
+        let name = read_name(t, path, *(args.get(1) ?? &v), set, err)?
+        m.what = ty ?? return Ok(None)
+        m.method = name ?? return Ok(None)
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "Literal" or tag == "For" {
+        let k = tag_of(a, arg) ?? ""
+        let lit = tag == "Literal"
+        if (lit and not is_literal_kind(k)) or (not lit and not is_loop_shape(k)) {
+            defer var h = List(u8).init(alloc)
+            maybe_meant(
+                alloc,
+                if lit { "Int, Float, Str, Char, Bool, Null" } else { "Any, Range, Index, Each" },
+                k,
+                &mut h,
+            )?
+            add(
+                &mut h,
+                if lit {
+                    "one of `.Int`, `.Float`, `.Str`, `.Char`, `.Bool`, `.Null`"
+                } else {
+                    "one of `.Any`, `.Range` (`for i in a..b`), `.Index` (`for i in 0..xs.len`), `.Each` (`for x in xs`)"
+                },
+            )?
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                if lit { "`.Literal` takes a literal kind" } else { "`.For` takes a loop shape" },
+                h.as_slice(),
+            )?
+            return Ok(None)
+        }
+        m.on = if lit { On.Literal } else { On.For }
+        m.what = set.keep(k)?
+        return Ok(Some(set.add_matcher(m, &[])?))
+    }
+    if tag == "All" or tag == "Any" {
+        let example = "e.g. `.All(&[.Method(\"unwrap\"), .Not(&.InTest)])`"
+        let list = deref(a, arg)
+        let elems = match a.get(list) {
+            Some(ln) => match ln.kind {
+                Kind.ArrayLit(l) => Some(a.list(l.elems)),
+                _ => None,
+            },
+            None => None,
+        }
+        let msg = match elems {
+            Some(es) => if es.len == 0 {
+                "`.All` and `.Any` need at least one matcher"
+            } else if list.i == arg.i {
+                "`.All` and `.Any` take a reference to the list, `&[..]`"
+            } else {
+                ""
+            },
+            None => "`.All` and `.Any` take a list of matchers, `&[..]`",
+        }
+        if msg.len > 0 {
+            bad(err, t, path, start_of(t, arg), msg, example)?
+            return Ok(None)
+        }
+        defer var ops = List(u32).init(alloc)
+        var ok = true
+        for e in elems ?? &[] {
+            match read_on(alloc, t, path, e, set, err)? {
+                Some(k) => ops.push(k)?,
+                None => { ok = false },
+            }
+        }
+        if not ok { return Ok(None) }
+        m.on = if tag == "All" { On.All } else { On.Any }
+        return Ok(Some(set.add_matcher(m, &ops)?))
+    }
+    if wrapper(tag) is Some(on) {
+        if deref(a, arg).i == arg.i {
+            defer var msg = List(u8).init(alloc)
+            add(&mut msg, "`.")?
+            add(&mut msg, tag)?
+            add(&mut msg, "` takes a reference to a matcher, `.")?
+            add(&mut msg, tag)?
+            add(&mut msg, "(&..)`")?
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, arg),
+                msg.as_slice(),
+                "e.g. `.Not(&.InTest)`, `.Inside(&.Fn(\"main\"))`, `.Has(&.Method(\"unwrap\"))`",
+            )?
+            return Ok(None)
+        }
+        let k = read_on(alloc, t, path, deref(a, arg), set, err)? ?? return Ok(None)
+        m.on = on
+        return Ok(Some(set.add_matcher(m, &[k])?))
+    }
+    unknown_matcher(alloc, t, path, start_of(t, c.callee), tag, err)?
+    Ok(None)
+}
+
+// One `Rule { ... }` literal into `set`; false after a message.
+// `("a", "b")` is its two strings.
+pub fn str_pair(a: &Ast, id: NodeId) ?([]u8, []u8) {
+    let n = a.get(id) ?? return None
+    let pair = match n.kind {
+        Kind.Tuple(l) => a.list(l.elems),
+        _ => return None,
+    }
+    if pair.len != 2 { return None }
+    let first = str_lit(a, *(pair.get(0) ?? return None)) ?? return None
+    let second = str_lit(a, *(pair.get(1) ?? return None)) ?? return None
+    Some((first, second))
+}
+
+// `examples: &[("before", "after"), ..]` into `set.examples` (the rule's name is filled in by `read_rule`);
+// false after a message in `err`.
+pub fn read_examples(
+    t: &Tree,
+    path: []u8,
+    v: NodeId,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!bool {
+    let a = &t.a
+    let at = start_of(t, v)
+    let elems = match a.get(deref(a, v)) {
+        Some(n) => match n.kind {
+            Kind.ArrayLit(l) => a.list(l.elems),
+            _ => &[],
+        },
+        None => &[],
+    }
+    var ok = true
+    for e in elems {
+        let (before, after) = str_pair(a, e) ?? {
+            bad(
+                err,
+                t,
+                path,
+                start_of(t, e),
+                "an example is a pair of string literals",
+                "e.g. `examples: &[(\"fn f() void { return }\", \"fn f() void {}\")]`: whole programs, before and after",
+            )?
+            ok = false
+            continue
+        }
+        set.examples.push(Example {
+            rule: NO_TEXT,
+            before: set.keep(before)?,
+            after: set.keep(after)?
+        })?
+    }
+    if elems.len == 0 and ok {
+        bad(
+            err,
+            t,
+            path,
+            at,
+            "`examples` is a list of pairs: `&[(\"before\", \"after\"), ..]`",
+            "",
+        )?
+        ok = false
+    }
+    Ok(ok)
+}
+
+pub fn read_rule(
+    alloc: mem.Allocator,
+    t: &Tree,
+    path: []u8,
+    id: NodeId,
+    index: u32,
+    set: &mut Set,
+    err: &mut List(u8),
+) Abort!bool {
+    let a = &t.a
+    let n = a.get(id) ?? return Err(Abort.Internal)
+    let fields = match n.kind {
+        Kind.StructLit(s) => a.list(s.fields),
+        _ => {
+            bad(
+                err,
+                t,
+                path,
+                n.span.start,
+                "each rule must be a `Rule { ... }` literal",
+                "plugins are read as constant data: a `const` or a function call is not followed, so write the rule itself here",
+            )?
+            return Ok(false)
+        },
+    }
+    var r = Rule {
+        name: NO_TEXT,
+        m: 0,
+        level: Level.Lint,
+        message: NO_TEXT,
+        help: NO_TEXT,
+        rewrite: NO_TEXT,
+        args: None,
+        skip_tests: false,
+        code: 0,
+        plugin: 0,
+        index: index,
+        group: None,
+    }
+    var ok = true
+    let first_example = set.examples.len()
+    var fix_at: u32 = 0
+    var has_on = false
+    var has_action = false
+    var on_at: u32 = 0
+    var args_at: u32 = 0
+    defer var seen = List([]u8).init(alloc)
+    for f in fields {
+        let fi = match a.get(f) {
+            Some(x) => match x.kind {
+                Kind.FieldInit(fi) => fi,
+                _ => continue,
+            },
+            None => continue,
+        }
+        let key = a.name(fi.name)
+        let v = fi.value
+        let at = start_of(t, v)
+        var twice = false
+        for k in seen.iter() {
+            if *k == key { twice = true }
+        }
+        if twice {
+            bad(err, t, path, start_of(t, f), "this field is given twice", "keep one of them")?
+            ok = false
+            continue
+        }
+        seen.push(key)?
+        if key == "name" or key == "message" or key == "help" or key == "rewrite" {
+            let s = str_lit(a, v) ?? {
+                bad(
+                    err,
+                    t,
+                    path,
+                    at,
+                    "this field must be a string literal",
+                    "plugins are read as constant data: write the text itself (a `const` or `++` is not followed)",
+                )?
+                ok = false
+                continue
+            }
+            let problem = if key == "name" {
+                name_problem(s)
+            } else if key == "rewrite" {
+                template_problem(s)
+            } else {
+                None
+            }
+            if problem is Some(pr) {
+                let (msg, help) = pr
+                bad(err, t, path, at, msg, help)?
+                ok = false
+                continue
+            }
+            let kept = set.keep(s)?
+            if key == "name" {
+                r.name = kept
+            } else if key == "message" {
+                r.message = kept
+            } else if key == "help" {
+                r.help = kept
+            } else {
+                r.rewrite = kept
+            }
+        } else if key == "on" {
+            has_on = true
+            on_at = at
+            match read_on(alloc, t, path, v, set, err)? {
+                Some(k) => { r.m = k },
+                None => { ok = false },
+            }
+        } else if key == "action" {
+            has_action = true
+            let tag = tag_of(a, v) ?? ""
+            if tag == "Lint" {
+                r.level = Level.Lint
+            } else if tag == "Forbid" {
+                r.level = Level.Forbid
+            } else if tag == "Rewrite" {
+                r.level = Level.Rewrite
+            } else {
+                defer var h = List(u8).init(alloc)
+                // clippy's and rustc's names for the levels
+                if tag == "Warn" or tag == "Warning" {
+                    add(&mut h, "did you mean `.Lint`?  ")?
+                } else if tag == "Deny" or tag == "Error" {
+                    add(&mut h, "did you mean `.Forbid`?  ")?
+                } else {
+                    maybe_meant(alloc, "Lint, Forbid, Rewrite", tag, &mut h)?
+                }
+                add(&mut h, "one of `.Lint` (a warning), `.Forbid` (an error), `.Rewrite`")?
+                bad(err, t, path, at, "unknown action", &h)?
+                ok = false
+            }
+        } else if key == "args" {
+            args_at = at
+            let none = match tag_of(a, v) {
+                Some(s) => s == "None",
+                None => false,
+            }
+            let is_name_none = match a.get(v) {
+                Some(x) => match x.kind {
+                    Kind.Name(nm) => a.name(nm.ident) == "None",
+                    _ => false,
+                },
+                None => false,
+            }
+            if not none and not is_name_none {
+                match int_lit(a, v) {
+                    Some(k) => { r.args = Some(k) },
+                    None => {
+                        bad(
+                            err,
+                            t,
+                            path,
+                            at,
+                            "`args` must be an integer literal",
+                            "e.g. `args: 2`",
+                        )?
+                        ok = false
+                    },
+                }
+            }
+        } else if key == "where" or key == "fix" {
+            let bit = if key == "where" { syntax.WIRE_WHERE } else { syntax.WIRE_FIX }
+            match code_value(a, v) {
+                Some(true) => {
+                    r.code |= bit
+                    if key == "fix" { fix_at = start_of(t, f) }
+                },
+                Some(false) => {},
+                None => {
+                    bad(
+                        err,
+                        t,
+                        path,
+                        at,
+                        if key == "where" {
+                            "`where` must be a function or a closure"
+                        } else {
+                            "`fix` must be a function or a closure"
+                        },
+                        if key == "where" {
+                            "e.g. `where: fn (n) { n.arg_count() == 2 }` (`n` is a `std.syntax.Node`)"
+                        } else {
+                            "e.g. `fix: fn (n, out) { out.add(n.recv().text) }` (`out` is a `std.syntax.Text`)"
+                        },
+                    )?
+                    ok = false
+                },
+            }
+        } else if key == "examples" {
+            if not read_examples(t, path, v, set, err)? { ok = false }
+        } else if key == "skip_tests" {
+            if a.get(v) is Some(x) {
+                match x.kind {
+                    Kind.BoolLit(b) => { r.skip_tests = b.value },
+                    _ => {
+                        bad(err, t, path, at, "`skip_tests` must be `true` or `false`", "")?
+                        ok = false
+                    },
+                }
+            }
+        } else {
+            defer var m = List(u8).init(alloc)
+            add(&mut m, "`Rule` has no field `")?
+            add(&mut m, key)?
+            add(&mut m, "`")?
+            defer var h = List(u8).init(alloc)
+            add(&mut h, "its fields: ")?
+            add(&mut h, RULE_FIELDS)?
+            bad(err, t, path, start_of(t, f), &m, &h)?
+            ok = false
+        }
+    }
+    var e = first_example
+    while e < set.examples.len() {
+        if set.examples.get_mut(e) is Some(ex) { ex.rule = r.name }
+        e +%= 1
+    }
+    if ok and (r.name.len == 0 or not has_on or not has_action or r.message.len == 0) {
+        bad(
+            err,
+            t,
+            path,
+            n.span.start,
+            "a rule needs `name`, `on`, `action` and `message`",
+            "e.g. `Rule { name: \"no-unwrap\", on: .Method(\"unwrap\"), action: .Lint, message: \"`unwrap` panics\" }`",
+        )?
+        ok = false
+    }
+    if ok and not has_trait(set, r.m, Trait.Anchored)? {
+        bad(
+            err,
+            t,
+            path,
+            on_at,
+            "this matcher matches every node: `.Not`, `.Inside` and `.InTest` only narrow a matcher of the code",
+            "combine it with one in `.All`, e.g. `.All(&[.Method(\"unwrap\"), .Not(&.InTest)])`",
+        )?
+        ok = false
+    }
+    if ok and r.args.is_some() and not has_trait(set, r.m, Trait.CallsOnly)? {
+        bad(
+            err,
+            t,
+            path,
+            args_at,
+            "`args` counts a call's arguments, and this matcher matches more than calls",
+            "use `args` with `.Call`, `.Method` or `.MethodOn` (or an `.All` holding one)",
+        )?
+        ok = false
+    }
+    let has_fix = r.code & syntax.WIRE_FIX != 0
+    if ok and r.level == Level.Rewrite and r.rewrite.len == 0 and not has_fix {
+        bad(
+            err,
+            t,
+            path,
+            n.span.start,
+            "a `.Rewrite` rule needs `rewrite`, its replacement, or `fix`, code that writes it",
+            "e.g. `rewrite: \"$1.println($2)\"` (`$0` the match, `$1`.. the arguments, `$recv` the receiver)",
+        )?
+        ok = false
+    }
+    if ok and has_fix and r.level != Level.Rewrite {
+        bad(
+            err,
+            t,
+            path,
+            fix_at,
+            "`fix` writes a replacement, and this rule does not rewrite",
+            "make its action `.Rewrite`, or use `where` to choose the matches it reports",
+        )?
+        ok = false
+    }
+    if ok and has_fix and r.rewrite.len > 0 {
+        bad(
+            err,
+            t,
+            path,
+            fix_at,
+            "this rule has both `rewrite` and `fix`",
+            "keep one: `rewrite` for a template, `fix` for code",
+        )?
+        ok = false
+    }
+    if ok and r.rewrite.len > 0 {
+        defer var names = List(u8).init(alloc)
+        if unbound_hole(set, &r, &mut names)? is Some(name) {
+            defer var msg = List(u8).init(alloc)
+            add(&mut msg, "this `rewrite` uses `$")?
+            add(&mut msg, name)?
+            add(&mut msg, "`, and its matcher binds no hole of that name")?
+            defer var help = List(u8).init(alloc)
+            if names.len() == 0 {
+                add(&mut help, "holes come from `.Code(\"$x.size()\")` and `.Bind(\"x\", &..)`")?
+            } else {
+                add(&mut help, "its holes:")?
+                var start: usize = 0
+                for (k, b) in names.as_slice().enumerate() {
+                    if b != NEWLINE { continue }
+                    add(&mut help, " `$")?
+                    add(&mut help, names.as_slice().slice(start, k) ?? "")?
+                    add(&mut help, "`")?
+                    start = k +% 1
+                }
+            }
+            bad(err, t, path, n.span.start, &msg, &help)?
+            ok = false
+        }
+    }
+    if ok and
+        set.find(set.text(r.name)) is Some(j) and
+        set.rules.get(j) is Some(old) and
+        old.group.is_some() {
+        // A plugin's rule takes the place of the built-in rule of its name.
+        if set.rules.get_mut(j) is Some(slot) { *slot = r }
+        return Ok(true)
+    }
+    if ok and set.find(set.text(r.name)).is_some() {
+        bad(
+            err,
+            t,
+            path,
+            n.span.start,
+            "two rules have this name",
+            "rule names are what `[fmt.rules]` and `// fmt-allow:` refer to: rename one",
+        )?
+        ok = false
+    }
+    if ok { set.rules.push(r)? }
+    Ok(ok)
+}
+
+// Why `s` is not a rule name (kebab-case: `a-z`, `0-9`, `-`): a message and
+// its help, or None.
+pub fn name_problem(s: []u8) ?([]u8, []u8) {
+    let help = "rule names are kebab-case (`a-z`, `0-9` and `-`), e.g. `no-page-alloc`"
+    if s.len == 0 { return Some(("a rule's name is empty", help)) }
+    for b in s {
+        if not (is_digit(b) or (b >= b'a' and b <= b'z') or b == DASH) {
+            return Some(("a rule's name is not kebab-case", help))
+        }
+    }
+    None
+}
+
+// Why the `rewrite` template `s` cannot be filled in: a message and its help,
+// or None.  `$1`..`$9` are single digits; `$args` and `$recv` end at a byte
+// that cannot continue a name.
+// A hole's name: letters, digits and `_`, not first a digit.
+pub fn is_hole_name(s: []u8) bool {
+    if s.len == 0 or is_digit(s[0]) { return false }
+    for b in s {
+        if not is_ident_byte(b) { return false }
+    }
+    true
+}
+
+// The hole `$name` or `$..name` at `s[i]` (a `$`): its name and its end.
+pub fn hole_at(s: []u8, i: usize) ?([]u8, usize) {
+    let rest = s.slice(i, s.len) ?? return None
+    let start = if mem.starts_with(rest, "$..") { i +% 3 } else { i +% 1 }
+    var end = start
+    while end < s.len and is_ident_byte(s[end]) { end +%= 1 }
+    let name = s.slice(start, end) ?? return None
+    if not is_hole_name(name) { return None }
+    Some((name, end))
+}
+
+// The names of the holes matcher `mi` binds, each followed by `\n`.
+@recursive(max_depth = 64)
+pub fn hole_names(set: &Set, mi: u32, out: &mut List(u8)) Abort!void {
+    let m = set.matchers.get(mi as usize) ?? return Ok()
+    let what = set.text(m.what)
+    if m.on == On.Bind {
+        add(out, what)?
+        add(out, "\n")?
+    }
+    if m.on == On.Code {
+        var i: usize = 0
+        while i < what.len {
+            if what[i] == DOLLAR and hole_at(what, i) is Some((name, end)) {
+                add(out, name)?
+                add(out, "\n")?
+                i = end
+            } else {
+                i +%= 1
+            }
+        }
+    }
+    var k: u32 = 0
+    while k < m.count {
+        hole_names(set, set.operand(m, k), out)?
+        k +%= 1
+    }
+    Ok()
+}
+
+// The first hole of rule `r`'s `rewrite` that its matcher does not bind.
+pub fn unbound_hole(set: &Set, r: &Rule, names: &mut List(u8)) Abort!?[]u8 {
+    hole_names(set, r.m, names)?
+    let tmpl = set.text(r.rewrite)
+    var i: usize = 0
+    while i < tmpl.len {
+        if tmpl[i] != DOLLAR {
+            i +%= 1
+            continue
+        }
+        if *(tmpl.get(i +% 1) ?? &0u8) == DOLLAR {
+            i +%= 2
+            continue
+        }
+        let (name, end) = hole_at(tmpl, i) ?? {
+            i +%= 1
+            continue
+        }
+        i = end
+        if name == "args" or name == "recv" { continue }
+        defer var line = List(u8).init(names.alloc)
+        add(&mut line, "\n")?
+        add(&mut line, name)?
+        add(&mut line, "\n")?
+        defer var all = List(u8).init(names.alloc)
+        add(&mut all, "\n")?
+        add(&mut all, &names)?
+        if index_of(&all, 0, &line).is_none() { return Ok(Some(name)) }
+    }
+    Ok(None)
+}
+
+pub fn template_problem(s: []u8) ?([]u8, []u8) {
+    let help =
+        "`$0` the match, `$1`..`$9` the arguments, `$args` all of them, `$recv` the receiver, `$name` a hole of `.Code` or `.Bind`, `$$` a `$`"
+    var i: usize = 0
+    while i < s.len {
+        if s[i] != DOLLAR {
+            i +%= 1
+            continue
+        }
+        let rest = s.slice(i, s.len) ?? ""
+        let next = *(s.get(i +% 1) ?? &0u8)
+        var len: usize = 0
+        if next == DOLLAR {
+            len = 2
+        } else if is_digit(next) {
+            if is_digit(*(s.get(i +% 2) ?? &0u8)) {
+                return Some(("a `rewrite` names an argument past `$9`", help))
+            }
+            len = 2
+        } else if hole_at(s, i) is Some((_, end)) {
+            // `$name`, `$..name`: a hole, checked against the matcher by `unbound_hole`.
+            len = end -% i
+        } else {
+            return Some(("a `rewrite` has an unknown `$` placeholder", help))
+        }
+        i +%= len
+    }
+    None
+}

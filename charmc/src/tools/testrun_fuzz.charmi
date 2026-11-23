@@ -1,0 +1,677 @@
+import build.driver
+import build.driver.link
+import build.driver.path_ops
+import build.events
+import build.project.root_search
+import build.remotecache
+import diagnostics.Abort
+import diagnostics.Diagnostics
+// testrun_fuzz: split from testrun.charmi.
+import std.collections.List
+import std.mem
+import std.process
+import std.process.Command
+import std.process.Waited
+import std.sim
+import std.testing
+import std.time.Duration
+import support.sys
+import tools.benchrun
+import tools.testrun.DEFAULT_TIMEOUT
+import tools.testrun.Failure
+import tools.testrun.TargetScope
+import tools.testrun.add
+import tools.testrun.add_dec
+import tools.testrun.add_label
+import tools.testrun.build_exec_words
+import tools.testrun.flush_live
+import tools.testrun.new_result
+import tools.testrun.selected
+import tools.testrun.status_code
+import tools.testrun.verdict_of
+import tools.testrun.write_failures
+import tools.testrun_select.Target
+import tools.testrun_variants.TestArgs
+
+/// The name of a test run's private working directory inside its temp directory `tmp`.
+pub const SCRATCH_DIR = "/work"
+
+/// Give the child `c` (a test binary, run by `runner` unless that is None) its own working
+/// directory and TMPDIR, `{tmp}/work`, created here and removed with `tmp`: `tmp` is unique to
+/// one `charmc test` run, so concurrent runs (the `-O0` and `-O2` variants of one module in the
+/// same checkout) never share a relative path or a temporary file.  A WASI runner keeps the
+/// directory it preopens: only its TMPDIR changes.  `scratch` holds the path's bytes.
+pub fn isolate_child(
+    env: &Env,
+    tmp: []u8,
+    extra_env: []u8,
+    runner: ?[]u8,
+    scratch: &mut List(u8),
+    envb: &mut List(u8),
+    envv: &mut List([]u8),
+    c: &mut Command,
+) Abort!void {
+    add(scratch, tmp)?
+    add(scratch, SCRATCH_DIR)?
+    scratch.push(0)?
+    let dir = scratch.as_slice().slice(0, scratch.len -% 1) ?? ""
+    _ = env.fs().create_dir(dir)
+    apply_child_env(env, extra_env, dir, envb, envv)?
+    c.env = Some(envv.as_slice())
+    if runner.is_none() { c.cwd = Some(dir) }
+    Ok()
+}
+
+pub fn apply_child_env(
+    env: &Env,
+    extra_env: []u8,
+    scratch: []u8,
+    envb: &mut List(u8),
+    envv: &mut List([]u8),
+) Abort!void {
+    add(envb, "TMPDIR=")?
+    add(envb, scratch)?
+    envb.push(0)?
+    // Put CLI-supplied overrides first and copy inherited env vars (minus overrides and remote
+    // cache credentials) so glibc `getenv` sees the CLI values even if ambient env vars are set.
+    envb.extend_from_slice(extra_env)?
+    var it = env.vars()
+    loop {
+        let (k, v) = it.next() ?? break
+        // The simulation seed comes from --sim only: an ambient one would seed a plain run's schedulers
+        if remotecache.is_credential_var(k) or k == "TMPDIR" or k == sim.SEED_VAR { continue }
+        if k == "CHARMI_FUZZ_CASES" or
+            k == "CHARMI_FUZZ_TIME_MS" or
+            k == "CHARMI_FUZZ_SEED" or
+            k == "CHARMI_FUZZ_CORPUS" or
+            k == "CHARMI_FUZZ_STATS" {
+            if mem.index_of(extra_env, 61).is_some() {
+                // Keep ambient CHARMI_FUZZ_* only if extra_env does not define that key.
+                var has = false
+                var p: usize = 0
+                while p < extra_env.len {
+                    let end = match mem.index_of(extra_env.slice(p, extra_env.len) ?? "", 0) {
+                        Some(off) => p +% off,
+                        None => extra_env.len,
+                    }
+                    let item = extra_env.slice(p, end) ?? ""
+                    if mem.starts_with(item, k) and item.get(k.len) is Some(eq) and *eq == 61 {
+                        has = true
+                        break
+                    }
+                    p = end +% 1
+                }
+                if has { continue }
+            }
+        }
+        add(envb, k)?
+        add(envb, "=")?
+        add(envb, v)?
+        envb.push(0)?
+    }
+    link.split_words(envb.as_slice(), envv)?
+    Ok()
+}
+
+pub fn push_kv_word(out: &mut List(u8), k: []u8, v: []u8) Abort!void {
+    add(out, k)?
+    add(out, "=")?
+    add(out, v)?
+    out.push(0)?
+    Ok()
+}
+
+pub fn push_kv_u64(out: &mut List(u8), k: []u8, v: u64) Abort!void {
+    add(out, k)?
+    add(out, "=")?
+    add_dec(out, v)?
+    out.push(0)?
+    Ok()
+}
+
+pub fn push_kv_hex(out: &mut List(u8), k: []u8, v: u64) Abort!void {
+    add(out, k)?
+    add(out, "=")?
+    add_hex(out, v)?
+    out.push(0)?
+    Ok()
+}
+
+// `v` as `0x` and upper-case hexadecimal digits, without leading zeros.
+pub fn add_hex(out: &mut List(u8), v: u64) Abort!void {
+    add(out, "0x")?
+    let hex = "0123456789ABCDEF"
+    var buf: [16]u8 = [0u8] ** 16
+    var x = v
+    var i: usize = 16
+    while i > 0 {
+        i -= 1
+        buf[i] = hex[(x & 15).truncate(usize)]
+        x = x >> 4
+    }
+    var start: usize = 0
+    while start < 15 and buf[start] == 48 { start += 1 }
+    let sl: []u8 = &buf
+    add(out, sl.slice(start, 16) ?? "0")
+}
+
+pub fn build_fuzz_env_words(
+    args: &TestArgs,
+    seed_override: ?u64,
+    stats: bool,
+    out: &mut List(u8),
+) Abort!void {
+    if args.fuzz_cases > 0 {
+        push_kv_u64(out, "CHARMI_FUZZ_CASES", args.fuzz_cases)?
+    } else if args.fuzz and args.fuzz_time_ms == 0 {
+        push_kv_u64(out, "CHARMI_FUZZ_CASES", 18446744073709551615)?
+    }
+    if args.fuzz_time_ms > 0 {
+        push_kv_u64(out, "CHARMI_FUZZ_TIME_MS", args.fuzz_time_ms)?
+    }
+    if seed_override is Some(s) {
+        push_kv_hex(out, "CHARMI_FUZZ_SEED", s)?
+    } else if args.fuzz_seed is Some(s) {
+        push_kv_word(out, "CHARMI_FUZZ_SEED", s)?
+    }
+    if args.fuzz_corpus is Some(c) {
+        push_kv_word(out, "CHARMI_FUZZ_CORPUS", c)?
+    }
+    if stats {
+        push_kv_word(out, "CHARMI_FUZZ_STATS", "1")?
+    }
+    Ok()
+}
+
+pub fn auto_corpus_dir(
+    env: &Env,
+    t: &Target,
+    path: []u8,
+    always: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    defer var dir = out.new_like()
+    add(&mut dir, path)?
+    path_ops.dirname(&mut dir)
+    if dir.len() == 0 { add(&mut dir, ".")? }
+    defer var pre = Diagnostics.init(out.alloc)
+    if root_search.find_manifest(env, &mut pre, dir.as_slice())? is Some(m) {
+        dir.clear()
+        add(&mut dir, pre.get_text(m))?
+        path_ops.dirname(&mut dir)
+    }
+    out.clear()
+    // Absolute: the test binary runs in its private scratch directory, not the caller's.
+    if dir.len() == 0 or dir.as_slice()[0] != 47 {
+        if env.current_dir(out.alloc).ok() is Some(here_buf) {
+            defer var here = here_buf
+            add(out, here.as_slice())?
+            add(out, "/")?
+        }
+    }
+    if dir.len() > 0 and dir.as_slice() != "." {
+        add(out, dir.as_slice())?
+        add(out, "/")?
+    }
+    add(out, "fuzz/corpus")?
+    let pkg_scope = match t.scope { TargetScope.Package => true, _ => false }
+    Ok(always or pkg_scope or path_ops.is_dir(env, out.as_slice()))
+}
+
+pub fn fnv1a_hash(s: []u8) u64 {
+    var h: u64 = 14695981039346656037
+    for c in s { h = (h ^ (c as u64)) *% 1099511628211 }
+    h
+}
+
+pub fn parse_seed_u64(s: []u8) ?u64 {
+    if s.len == 0 { return None }
+    if s.len > 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+        var v: u64 = 0
+        for k in 2..s.len {
+            let c = s[k]
+            let d: u64 = if c >= 48 and c <= 57 {
+                (c - 48) as u64
+            } else if c >= 97 and c <= 102 {
+                (c - 87) as u64
+            } else if c >= 65 and c <= 70 {
+                (c - 55) as u64
+            } else {
+                return None
+            }
+            if v > 0xfffffffffffffff { return None }
+            v = (v << 4) | d
+        }
+        return Some(v)
+    }
+    var v: u64 = 0
+    for c in s {
+        if c < 48 or c > 57 { return None }
+        let d = (c - 48) as u64
+        v = v.checked_mul(10)?.checked_add(d)?
+    }
+    Some(v)
+}
+
+pub fn parse_fuzz_stats(records: []u8) (u64, u64, u64) {
+    var cases: u64 = 0
+    var ms: u64 = 0
+    var corpus: u64 = 0
+    var rest = records
+    while rest.len > 0 {
+        let end = match mem.index_of(rest, 10) {
+            Some(k) => k +% 1,
+            None => rest.len,
+        }
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end, rest.len) ?? ""
+        if not mem.starts_with(line, "fuzz ") { continue }
+        var p: usize = 5
+        var vals: [_]u64 = [0, 0, 0]
+        var idx: usize = 0
+        while idx < 3 and p < line.len {
+            while p < line.len and line[p] == 32 { p += 1 }
+            var v: u64 = 0
+            var any = false
+            while p < line.len and line[p] >= 48 and line[p] <= 57 {
+                v = v.saturating_mul(10).saturating_add((line[p] -% 48) as u64)
+                any = true
+                p += 1
+            }
+            if any { vals[idx] = v }
+            idx += 1
+        }
+        cases = cases.saturating_add(vals[0])
+        if vals[1] > ms { ms = vals[1] }
+        if vals[2] > corpus { corpus = vals[2] }
+    }
+    (cases, ms, corpus)
+}
+
+pub const FuzzWorker = linear struct {
+    child: ?process.Child,
+    pid: i32,
+    pv: List(u8),
+    po: List(u8),
+    pe: List(u8),
+    finished: bool,
+    status: i64,
+    timed_out: bool,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Self { child, pid: _, pv, po, pe, finished: _, status: _, timed_out: _ } = self
+        if child is Some(c) {
+            var ch = c
+            _ = ch.kill()
+            _ = ch.wait()
+        }
+        pv.deinit()
+        po.deinit()
+        pe.deinit()
+    }
+}
+
+pub fn init_fuzz_path(into: &mut List(u8), tmp: []u8, wid: usize, ext: []u8) Abort!void {
+    add(into, tmp)?
+    add(into, "/fz-")?
+    add_dec(into, wid as u64)?
+    add(into, ext)
+}
+
+pub fn spawn_fuzz_worker(
+    env: &Env,
+    alloc: mem.Allocator,
+    exe: []u8,
+    index: u64,
+    tmp: []u8,
+    wid: usize,
+    extra_env: []u8,
+    runner: ?[]u8,
+) Abort!FuzzWorker {
+    errdefer var pv = List(u8).init(alloc)
+    errdefer var po = List(u8).init(alloc)
+    errdefer var pe = List(u8).init(alloc)
+    init_fuzz_path(&mut pv, tmp, wid, ".v")?
+    init_fuzz_path(&mut po, tmp, wid, ".o")?
+    init_fuzz_path(&mut pe, tmp, wid, ".e")?
+    defer var idx_s = List(u8).init(alloc)
+    add_dec(&mut idx_s, index)?
+    defer var words = List(u8).init(alloc)
+    build_exec_words(
+        pv.as_slice(),
+        po.as_slice(),
+        pe.as_slice(),
+        None,
+        runner,
+        exe,
+        idx_s.as_slice(),
+        &mut words,
+    )?
+    defer var argv = List([]u8).init(alloc)
+    link.split_words(words.as_slice(), &mut argv)?
+    defer var scratch = List(u8).init(alloc)
+    var c = Command.new(argv.as_slice())
+    defer var envb = List(u8).init(alloc)
+    defer var envv = List([]u8).init(alloc)
+    isolate_child(env, tmp, extra_env, runner, &mut scratch, &mut envb, &mut envv, &mut c)?
+    let (ch, pid, finished, status): (?process.Child, i32, bool, i64) = match env
+        .spawner()
+        .spawn(alloc, &c) {
+        Ok(cproc) => {
+            let p = i32.try_from(cproc.pid()) ?? 0
+            (Some(cproc), p, false, 0)
+        },
+        Err(_) => (None, 0, true, 1),
+    }
+    Ok(FuzzWorker {
+        child: ch,
+        pid: pid,
+        pv: pv,
+        po: po,
+        pe: pe,
+        finished: finished,
+        status: status,
+        timed_out: false,
+    })
+}
+
+pub fn fuzz_rate(cases: u64, ms: u64) u64 {
+    if ms == 0 { return cases }
+    ((cases as u128) * 1000 / (ms as u128)).truncate(u64)
+}
+
+pub fn add_secs_ms(out: &mut List(u8), ms: u64) Abort!void {
+    add_dec(out, ms / 1000)?
+    add(out, ".")?
+    let rem = ms % 1000
+    if rem < 100 { add(out, "0")? }
+    if rem < 10 { add(out, "0")? }
+    add_dec(out, rem)?
+    add(out, "s")
+}
+
+/// The seconds a `charmi fuzz` run may take before its workers are stopped (0: no limit; D-2553):
+/// `timeout` (`--timeout`) when given, else `DEFAULT_TIMEOUT`, after the `--time` budget
+/// (`fuzz_time_ms`, rounded up to whole seconds) when there is one.
+pub fn fuzz_timeout(timeout: ?u32, fuzz_time_ms: u64) u32 {
+    if timeout is Some(t) { return t }
+    if fuzz_time_ms == 0 { return DEFAULT_TIMEOUT }
+    let budget = u32.try_from(fuzz_time_ms / 1000 +% 1) ?? 0xffffffff
+    budget.saturating_add(DEFAULT_TIMEOUT)
+}
+
+pub fn run_fuzz(
+    env: &Env,
+    args: &TestArgs,
+    exe: []u8,
+    tmp: []u8,
+    tests: &List(driver.TestEntry),
+    ds: &Diagnostics,
+    stdout: &mut List(u8),
+    stderr: &mut List(u8),
+    text: &mut List(u8),
+    failures: &mut List(Failure),
+) Abort!u8 {
+    let alloc = text.alloc
+    testing.fuzz_sigint_watch()
+    var ran: usize = 0
+    var filtered: u64 = 0
+    var k: usize = 0
+    while k < tests.len() {
+        let te = tests[k]
+        let idx = k as u64
+        k += 1
+        if not te.is_fuzz { continue }
+        let module = ds.get_text(te.module)
+        let name = ds.get_text(te.name)
+        if not selected(module, name, args.filters, args.exact)? {
+            filtered +%= 1
+            continue
+        }
+        if testing.fuzz_sigint_hit() { break }
+        ran +%= 1
+        let l_from = text.len()
+        add_label(text, module, name)?
+        let l_to = text.len()
+        var wn: usize = if args.fuzz_jobs > 1 { args.fuzz_jobs as usize } else { 1 }
+        if args.fuzz_cases > 0 and (wn as u64) > args.fuzz_cases {
+            wn = args.fuzz_cases as usize
+        }
+        if wn == 0 { wn = 1 }
+        let base_seed: u64 = match args.fuzz_seed {
+            Some(s) => parse_seed_u64(s) ?? fnv1a_hash(name),
+            None => fnv1a_hash(name),
+        }
+        errdefer var workers = List(FuzzWorker).init(alloc)
+        let t0 = env.clock().now()
+        for w in 0..wn {
+            var wargs = *args
+            if args.fuzz_cases > 0 {
+                let q = args.fuzz_cases / (wn as u64)
+                let rem = args.fuzz_cases % (wn as u64)
+                wargs.fuzz_cases = q +% (if (w as u64) < rem { 1 } else { 0 })
+            }
+            defer var wenv = List(u8).init(alloc)
+            let seed_ov: ?u64 = if wn > 1 {
+                Some(base_seed +% (w as u64) *% 0x9e3779b97f4a7c15)
+            } else {
+                None
+            }
+            build_fuzz_env_words(&wargs, seed_ov, true, &mut wenv)?
+            if workers.try_push(
+                spawn_fuzz_worker(env, alloc, exe, idx, tmp, w, wenv.as_slice(), args.runner)?,
+            ) is Err((_, wk)) {
+                wk.deinit()
+                return Err(Abort.Internal)
+            }
+        }
+        let eff_timeout = fuzz_timeout(args.timeout, args.fuzz_time_ms)
+        let limit = Duration.from_secs(eff_timeout as u64)
+        var sent_stop = false
+        loop {
+            var alive: usize = 0
+            if not sent_stop and testing.fuzz_sigint_hit() {
+                sent_stop = true
+                for worker in workers {
+                    if not worker.finished and worker.pid > 0 {
+                        sys.signal_pid(worker.pid, 2)
+                    }
+                }
+            }
+            var wi: usize = 0
+            while wi < workers.len() {
+                if not workers[wi].finished {
+                    let ch_opt = mem.replace(&mut workers[wi].child, None)
+                    if ch_opt is Some(ch) {
+                        match ch.try_wait() {
+                            Ok(Waited.Exited(st)) => {
+                                workers[wi].status = status_code(Ok(st))
+                                workers[wi].finished = true
+                                if workers[wi].status != 0 and not sent_stop {
+                                    sent_stop = true
+                                    for (wj, worker) in workers.enumerate() {
+                                        if wj != wi and not worker.finished and worker.pid > 0 {
+                                            sys.signal_pid(worker.pid, 2)
+                                        }
+                                    }
+                                }
+                            },
+                            Ok(Waited.Running(ch2)) => {
+                                if mem.replace(&mut workers[wi].child, Some(ch2)) is Some(old) {
+                                    var oc = old
+                                    _ = oc.kill()
+                                    _ = oc.wait()
+                                }
+                                alive +%= 1
+                            },
+                            Err(_) => {
+                                workers[wi].status = 1
+                                workers[wi].finished = true
+                            },
+                        }
+                    } else {
+                        workers[wi].finished = true
+                    }
+                }
+                wi += 1
+            }
+            if alive == 0 { break }
+            if eff_timeout > 0 {
+                let late = match env.clock().now().since(t0) {
+                    Some(d) => d.as_nanos() >= limit.as_nanos(),
+                    None => false,
+                }
+                if late {
+                    var wj: usize = 0
+                    while wj < workers.len() {
+                        if not workers[wj].finished {
+                            workers[wj].timed_out = true
+                            let ch_opt = mem.replace(&mut workers[wj].child, None)
+                            if ch_opt is Some(c) {
+                                var ch = c
+                                _ = ch.kill()
+                                workers[wj].status = status_code(ch.wait())
+                            }
+                            workers[wj].finished = true
+                        }
+                        wj += 1
+                    }
+                    break
+                }
+            }
+            env.clock().sleep(Duration.from_millis(5))
+        }
+        let wall_ms = u64.try_from(env.clock().now().saturating_since(t0).as_nanos() / 1000000) ?? 0
+        var total_cases: u64 = 0
+        var max_ms: u64 = wall_ms
+        var max_corpus: u64 = 0
+        var any_fail = false
+        var first_fail = new_result(true)
+        while workers.len() > 0 {
+            let wk = workers.pop()?
+            let FuzzWorker { child, pid: _, pv, po, pe, finished: _, status, timed_out } = wk
+            defer pv.deinit()
+            defer po.deinit()
+            defer pe.deinit()
+            if child is Some(c) { _ = c.wait() }
+            defer var rec = List(u8).init(alloc)
+            _ = env.fs().read_into(pv.as_slice(), &mut rec)
+            defer var verdict = List(u8).init(alloc)
+            defer var fstats = List(u8).init(alloc)
+            benchrun.split_record(rec.as_slice(), &mut verdict, &mut fstats)?
+            let (wc, wms, wcorp) = parse_fuzz_stats(fstats.as_slice())
+            total_cases = total_cases.saturating_add(wc)
+            if wms > max_ms { max_ms = wms }
+            if wcorp > max_corpus { max_corpus = wcorp }
+            var wr = new_result(true)
+            wr.o_from = text.len()
+            _ = env.fs().read_into(po.as_slice(), text)
+            wr.o_to = text.len()
+            wr.e_from = text.len()
+            _ = env.fs().read_into(pe.as_slice(), text)
+            wr.e_to = text.len()
+            wr.v_from = text.len()
+            if timed_out {
+                add(text, "timed out: still running after ")?
+                add_dec(text, eff_timeout as u64)?
+                add(text, " s (`--timeout SECS`)")?
+                wr.passed = false
+            } else {
+                wr.passed = verdict_of(status, verdict.as_slice(), text)?
+            }
+            wr.v_to = text.len()
+            if not wr.passed and not any_fail {
+                any_fail = true
+                first_fail = wr
+            }
+            _ = env.fs().remove_file(pv.as_slice())
+            _ = env.fs().remove_file(po.as_slice())
+            _ = env.fs().remove_file(pe.as_slice())
+        }
+        workers.deinit()
+        let rate = fuzz_rate(total_cases, max_ms)
+        let label = text.as_slice().slice(l_from, l_to) ?? ""
+        if args.json {
+            add(stdout, "{\"type\":\"fuzz\",\"name\":")?
+            events.put_string(label, stdout)?
+            add(stdout, ",\"result\":\"")?
+            add(stdout, if any_fail { "failed" } else { "ok" })?
+            add(stdout, "\",\"cases\":")?
+            add_dec(stdout, total_cases)?
+            add(stdout, ",\"time\":")?
+            let ns = env.clock().now().saturating_since(t0).as_nanos()
+            let us = u64.try_from(ns / 1000) ?? 0
+            add_dec(stdout, us / 1000000)?
+            add(stdout, ".")?
+            let frac = us % 1000000
+            var sc: u64 = 100000
+            while sc > 0 {
+                add_dec(stdout, (frac / sc) % 10)?
+                sc = sc / 10
+            }
+            add(stdout, ",\"cases_per_sec\":")?
+            add_dec(stdout, rate)?
+            add(stdout, ",\"corpus\":")?
+            add_dec(stdout, max_corpus)?
+            if any_fail {
+                add(stdout, ",\"error\":")?
+                events.put_string(
+                    text.as_slice().slice(first_fail.v_from, first_fail.v_to) ?? "",
+                    stdout,
+                )?
+                add(stdout, ",\"stdout\":")?
+                events.put_string(
+                    text.as_slice().slice(first_fail.o_from, first_fail.o_to) ?? "",
+                    stdout,
+                )?
+                add(stdout, ",\"stderr\":")?
+                events.put_string(
+                    text.as_slice().slice(first_fail.e_from, first_fail.e_to) ?? "",
+                    stdout,
+                )?
+            }
+            add(stdout, "}\n")?
+        } else {
+            add(stdout, "fuzz ")?
+            add(stdout, label)?
+            add(stdout, if any_fail { " ... FAILED (" } else { " ... ok (" })?
+            add_dec(stdout, total_cases)?
+            add(stdout, " cases in ")?
+            add_secs_ms(stdout, max_ms)?
+            add(stdout, ", ")?
+            add_dec(stdout, rate)?
+            add(stdout, " cases/s, corpus ")?
+            add_dec(stdout, max_corpus)?
+            add(stdout, ")\n")?
+        }
+        if any_fail {
+            failures.push(Failure { l_from: l_from, l_to: l_to, r: first_fail })?
+            if args.fail_fast { break }
+        }
+        flush_live(env, args, stdout, stderr)
+    }
+    testing.fuzz_sigint_unwatch()
+    if not args.json {
+        write_failures(stdout, text.as_slice(), failures.as_slice())?
+        if ran == 0 and filtered == 0 {
+            add(stdout, "no `fuzz` targets to run\n")?
+        } else if ran == 0 {
+            add(stdout, "no fuzz target matched the filter (")?
+            add_dec(stdout, filtered)?
+            add(stdout, " filtered out; `charmi fuzz --list` names them)\n")?
+        } else {
+            add(stdout, "\nfuzz result: ")?
+            add(stdout, if failures.len() > 0 { "FAILED. " } else { "ok. " })?
+            add_dec(stdout, ran as u64)?
+            add(stdout, if ran == 1 { " target run; " } else { " targets run; " })?
+            add_dec(stdout, failures.len() as u64)?
+            add(stdout, " failed; ")?
+            add_dec(stdout, filtered)?
+            add(stdout, " filtered out\n")?
+        }
+    }
+    flush_live(env, args, stdout, stderr)
+    Ok(if failures.len() > 0 { 1 } else { 0 })
+}

@@ -11,7 +11,7 @@ site is written to target/doc.  Doc examples: when a test runner is compiled, dr
 doctest.rewrite on the text before parsing, mark the file (`mark_doc_file`), and the parser lifts a `test` found in
 a member list of a marked file to module level (`lift_doc_test`).  The rewrite keeps every line and column.
 
-Features: features.charmi.  project.read_doc hands `[features]` to features.read_features_table
+Features: build/features.charmi.  project.read_doc hands `[features]` to features.read_features_table
 (`Manifest.features`, one `FeatureSpec` per entry, its items `,`-joined in one pool text) and a dependency entry's
 `optional` / `features` / `default-features` to read_dep_feature_key (`DepSpec`); features.check_features then checks
 the manifest (K0002: unknown items, `dep:` rules, cycles; K0107). driver.stage_project calls features.resolve after the
@@ -22,7 +22,7 @@ nothing changes (Cargo's union), written to `PackageInfo.features_on` / `feature
 call's file (module -> root -> package, as `@embed_file` does) and folds to a `bool` literal or reports K0002.
 buildstore.build_key adds the canonical selection (features.canonical: sorted, deduplicated) and the two flags.
 
-`charmi watch` is watch.charmi, dispatched from cli.run before the compiler's commands.  It
+`charmi watch` is tools/watch.charmi, dispatched from cli.run before the compiler's commands.  It
 spawns this executable again (sys.exe_path_into) with CMD and its arguments, and polls the root (the manifest's
 directory made absolute, so a removed package is a failed `stat`): watch.fingerprint walks it with sys.list_dir and
 sys.stat_ids (lstat) and folds path, inode, size and mtime into an order-independent sum (`ignored` names the
