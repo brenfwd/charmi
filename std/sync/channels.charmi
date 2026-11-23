@@ -2,6 +2,9 @@ import std.collections.seq.Deque
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.sync.Consumer
+import std.sync.Receiver
+import std.sync.Sender
 import std.sync.Waiter
 import std.sync.wait.NEVER
 import std.sync.wait.NOW
@@ -14,7 +17,7 @@ import std.time.Duration
 import std.time.Instant
 
 /// Why a send failed; the value comes back with it (4.7).
-pub(package) const SendError = enum {
+pub const SendError = enum {
     /// The channel was sealed or its receiver closed.
     Closed,
     /// The channel is full (`try_send`; a rendezvous: no receiver waits).
@@ -26,7 +29,7 @@ pub(package) const SendError = enum {
 }
 
 /// Why a receive failed.
-pub(package) const RecvError = enum {
+pub const RecvError = enum {
     /// The channel was sealed and is empty: no value will come.
     Closed,
     /// The channel is empty now (`try_recv`).
@@ -74,7 +77,7 @@ const CONSUMERS = Readers.Consumers
 /// pending and later send hands its value back with `Closed`.  `deinit()`
 /// disposes the values left (disposable `T`), else `drain()` hands them
 /// out.  `Send` / `Sync` iff `T` is `Send`.
-pub(package) fn Channel(comptime T: type) type {
+pub fn Channel(comptime T: type) type {
     @send(T.send) @sync(T.send) linear struct {
         lock: u32,
         sealed: bool,
@@ -573,7 +576,7 @@ const SEL_MASK_ARMS: u32 = 64
 /// which arm to try next; the arms' own count means "none: the `else` or
 /// timer arm now".  Timers run on the clock the code waits by (a fiber's
 /// scheduler clock, a test's manual clock included).
-pub(package) const Select = struct {
+pub const Select = struct {
     // The waiter that waits; the arm waiters point to it.
     leader: Waiter,
     arms: u32,
@@ -759,7 +762,7 @@ fn pick_bit(mask: u64, n: u64) u32 {
 /// writes these calls): the channel, evaluated once, and the waiter its
 /// select lists on it.  It holds the channel by address, so the arms'
 /// bodies may use (or close) the handle it came from.
-pub(package) fn SelectArm(comptime T: type) type {
+pub fn SelectArm(comptime T: type) type {
     struct {
         // The channel (0: a closed receiving view).
         ch: usize,
@@ -770,7 +773,7 @@ pub(package) fn SelectArm(comptime T: type) type {
 
         const Self = @This()
 
-        fn of(ch: ?&Channel(T)) Self {
+        pub(package) fn of(ch: ?&Channel(T)) Self {
             let a = match ch {
                 // SAFETY: an address only; `chan` turns it back while the channel lives.
                 Some(c) => unsafe { @bit_cast(usize, c as *Channel(T)) },
@@ -853,143 +856,9 @@ pub(package) fn SelectArm(comptime T: type) type {
 
 // The receiving methods every receiving view shares, on its channel (None:
 // a closed view).
-fn recv_on(comptime T: type, ch: ?&Channel(T), deadline: u64) RecvError!T {
+pub(package) fn recv_on(comptime T: type, ch: ?&Channel(T), deadline: u64) RecvError!T {
     match ch {
         Some(c) => c.recv_by(deadline),
         None => Err(RecvError.Closed),
-    }
-}
-
-/// A sending end of a `Channel(T)`: a free, copyable view.
-pub(package) fn Sender(comptime T: type) type {
-    struct {
-        ch: &Channel(T),
-
-        const Self = @This()
-
-        /// Sends `x`, waiting while the channel is full (a fiber parks, a
-        /// thread blocks); `x` comes back with `Closed` once the channel is
-        /// sealed or its receiver closed.
-        pub fn send(self: &Self, x: T) (SendError, T)!void { self.ch.send_by(x, NEVER) }
-
-        /// Sends `x` if there is room now (`Full` otherwise).
-        pub fn try_send(self: &Self, x: T) (SendError, T)!void { self.ch.send_by(x, NOW) }
-
-        /// Sends `x`, waiting at most `d` for room (`Timeout` then).
-        pub fn send_timeout(self: &Self, x: T, d: Duration) (SendError, T)!void {
-            self.ch.send_by(x, after(d))
-        }
-
-        /// Sends `x`, waiting for room until `at` (`Timeout` then): one
-        /// deadline for a whole loop of sends.
-        pub fn send_until(self: &Self, x: T, at: Instant) (SendError, T)!void {
-            self.ch.send_by(x, deadline_at(at))
-        }
-
-        /// Ends sending (as `Channel.seal`).
-        pub fn seal(self: &Self) void { self.ch.seal() }
-
-        /// A `select`'s arm on this sender (the compiler writes the call).
-        pub fn select_arm(self: &Self) SelectArm(T) { SelectArm(T).of(Some(self.ch)) }
-    }
-}
-
-/// The receiving end of a `Channel(T)`: linear, one per channel.
-pub(package) fn Receiver(comptime T: type) type {
-    linear struct {
-        ch: &Channel(T),
-        // False for the closed receiver of a second `split()`.
-        live: bool,
-
-        const Self = @This()
-
-        /// The next value, waiting for one (a fiber parks, a thread
-        /// blocks); `Closed` once the channel is sealed and empty.
-        pub fn recv(self: &mut Self) RecvError!T { recv_on(T, self.source(), NEVER) }
-
-        /// The next value if one is waiting (`Empty` otherwise).
-        pub fn try_recv(self: &mut Self) RecvError!T { recv_on(T, self.source(), NOW) }
-
-        /// The next value, waiting at most `d` (`Timeout` then).
-        pub fn recv_timeout(self: &mut Self, d: Duration) RecvError!T {
-            recv_on(T, self.source(), after(d))
-        }
-
-        /// The next value, waiting until `at` (`Timeout` then): a loop keeps
-        /// one deadline instead of recomputing what is left of it.
-        pub fn recv_until(self: &mut Self, at: Instant) RecvError!T {
-            recv_on(T, self.source(), deadline_at(at))
-        }
-
-        /// The next value for a `for` loop, waiting as `recv` does; `None`
-        /// once the channel is sealed and empty.  The receiver is iterated
-        /// as `&mut rx` (D-244), so it is still closed after the loop:
-        /// `for v in &mut rx { sum += v }` then `rx.close()`.
-        pub fn next(self: &mut Self) ?T { self.recv().ok() }
-
-        /// Ends sending (as `Channel.seal`).
-        pub fn seal(self: &Self) void { self.ch.seal() }
-
-        /// A `select`'s arm on this receiver (the compiler writes the call).
-        pub fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
-
-        /// The channel, while this receiver is live (std.fiber's `select`).
-        pub(package) fn source(self: &Self) ?&Channel(T) {
-            if self.live { return Some(self.ch) }
-            None
-        }
-
-        /// Ends receiving: every later send hands its value back.  `void`:
-        /// nothing here can fail (the `IoError!void` closes are for OS
-        /// resources, see `mem.Deinit`).
-        @release
-        pub fn close(self: Self) void {
-            let Self { ch, live } = self
-            if live { ch.close_receiving() }
-        }
-    }
-}
-
-/// A receiving view of a channel shared by a pool (`ch.consumer()`,
-/// `rx.consumer()`): free and copyable; each value goes to exactly one
-/// consumer.  `for job in c { .. }` ends once the channel is sealed and
-/// empty.
-pub(package) fn Consumer(comptime T: type) type {
-    struct {
-        ch: &Channel(T),
-        // False for the closed view of a channel whose receiver was taken.
-        live: bool,
-
-        const Self = @This()
-
-        /// The next value, waiting for one; `Closed` once the channel is
-        /// sealed and empty.
-        pub fn recv(self: &Self) RecvError!T { recv_on(T, self.source(), NEVER) }
-
-        /// The next value if one is waiting (`Empty` otherwise).
-        pub fn try_recv(self: &Self) RecvError!T { recv_on(T, self.source(), NOW) }
-
-        /// The next value, waiting at most `d` (`Timeout` then).
-        pub fn recv_timeout(self: &Self, d: Duration) RecvError!T {
-            recv_on(T, self.source(), after(d))
-        }
-
-        /// The next value, waiting until `at` (`Timeout` then).
-        pub fn recv_until(self: &Self, at: Instant) RecvError!T {
-            recv_on(T, self.source(), deadline_at(at))
-        }
-
-        /// The next value for a `for` loop; `None` once the channel is
-        /// sealed and empty.
-        pub fn next(self: &mut Self) ?T { self.recv().ok() }
-
-        /// The channel, while this view is live (std.fiber's `select_consumer`).
-        pub(package) fn source(self: &Self) ?&Channel(T) {
-            if self.live { return Some(self.ch) }
-            None
-        }
-
-        /// A `select`'s arm on this consumer (the compiler writes the call).
-        pub fn select_arm(self: &mut Self) SelectArm(T) { SelectArm(T).of(self.source()) }
     }
 }

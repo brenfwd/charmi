@@ -52,6 +52,7 @@ import std.fiber.queues.io_slot
 import std.fiber.queues.io_table_find
 import std.fiber.queues.io_table_remove
 import std.fiber.queues.io_wake
+import std.fiber.queues.reserve
 import std.fiber.queues.timer_add
 import std.fiber.queues.timer_remove
 import std.fiber.queues.waiters_add
@@ -59,7 +60,7 @@ import std.fiber.queues.waiters_remove
 import std.fiber.stacks
 import std.fiber.stacks.finish
 import std.fiber.stacks.resume
-import std.fiber.stacks.spawn_in
+import std.fiber.stacks.take_stack
 import std.fiber.waits
 import std.heap
 import std.io
@@ -97,7 +98,7 @@ pub fn wait_readable(comptime S: Source, src: &S) IoError!void { waits.wait_read
 
 /// Waits until `src` is readable or `t` has passed (`Err(WouldBlock)`
 /// then), as `wait_readable`: on a fiber the deadline is on the
-/// scheduler's clock, off the fibers `poll(2)` waits at most `t` (D-410).
+/// scheduler's clock, off the fibers `poll(2)` waits at most `t`.
 pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
     waits.wait_readable_timeout(S, src, t)
 }
@@ -151,8 +152,7 @@ pub fn Selected(comptime T: type) type { waits.Selected(T) }
 
 /// Waits until `rx`'s channel has a value or `src` is readable, whichever
 /// comes first, parking the fiber on the scheduler's poller and the
-/// channel's waiter list at once (Go's `select` on a channel and a read;
-/// decisions D-2950).  A waiting value wins: the channel is looked at first,
+/// channel's waiter list at once (Go's `select` on a channel and a read).  A waiting value wins: the channel is looked at first,
 /// on entry and after each wake-up, so a busy socket never starves it (a
 /// value that arrives in the same wake-up as the data waits for the next
 /// call).  `Message` takes the value out; `Readable` reads nothing (read
@@ -205,7 +205,7 @@ pub fn lock(comptime T: type, m: &Mutex(T)) MutexGuard(T) { waits.lock(T, m) }
 /// Runs `f` on `m`'s value with the lock taken as `lock` takes it (other
 /// fibers run while it waits), unlocks, and returns `f`'s result:
 /// `fiber.with_lock(u32, &m, fn (c) { *c = *c +% 1 })`.  As
-/// `Mutex.with`, `f` may capture and its result holds no reference (D-1772).
+/// `Mutex.with`, `f` may capture and its result holds no reference.
 pub fn with_lock(comptime T: type, m: &Mutex(T), comptime F: fn(&mut T) _, f: F) F.result {
     waits.with_lock(T, m, F, f)
 }
@@ -582,6 +582,71 @@ pub(package) fn current_fiber() ?(*mut State, *mut Fiber) {
 // SAFETY: `st` is live
 // Makes room for one more fiber in the run queue, timer heap, and I/O waiter table.
 // SAFETY: `st` is live and the loop is not between a dequeue and a resume
+// Starts a fiber of `st` running `f` from a packet of `alloc` (here, not in `stacks`: a generic over a
+// possibly linear `F` is only pre-checked when it is `pub`/`pub(package)`).
+// SAFETY: `st` is this thread's live scheduler
+unsafe fn spawn_in(comptime F: type, st: *mut State, alloc: Allocator, stack_size: usize, f: F) (
+    SpawnError,
+    F,
+)!JoinHandle(F.result) {
+    // SAFETY: the caller's guarantee.
+    match unsafe { reserve(st) } {
+        Ok(_) => {},
+        Err(_) => return Err((SpawnError.OutOfMemory, f)),
+    }
+    let Ok(p) = alloc.create(Packet(F)) else { return Err((SpawnError.OutOfMemory, f)) }
+    let stack = round_stack(stack_size)
+    // SAFETY: the caller's guarantee.
+    let rec = unsafe { take_stack(st, stack) }
+    if rec == 0 {
+        // SAFETY: `p` is the fresh, unwritten packet block.
+        unsafe { alloc.destroy(Packet(F), p) }
+        return Err((SpawnError.OutOfMemory, f))
+    }
+    // SAFETY: `p` is a fresh packet block and `rec` the record of an
+    // unused stack mapping; the fiber starts at the top of its stack
+    // region, below the reserve, with the region's bottom as its limit.
+    unsafe {
+        let praw = @bit_cast(*mut u8, p)
+        let hdr = Header {
+            done: false,
+            joiner: 0,
+            sched: st,
+            alloc: alloc,
+            packet: praw,
+            size: Packet(F).size,
+            align: Packet(F).align
+        }
+        p.write(Packet(F) { header: hdr, f: f, result: mem.uninit(F.result) })
+        let fib = @bit_cast(*mut Fiber, rec)
+        let page = sys.page_size()
+        (*fib).ctx = Context {
+            sp: rec,
+            fresh: 1,
+            run: Packet(F).run,
+            arg: @bit_cast(*mut u8, rec),
+            limit: (*fib).map +% page
+        }
+        (*fib).sched = st
+        (*fib).header = &mut (*p).header as *mut Header
+        (*fib).seq = (*st).seq
+        (*st).seq = (*st).seq +% 1
+        (*fib).timed_out = false
+        (*fib).slot = NO_SLOT
+        (*fib).deadline = 0
+        (*fib).next = 0
+        (*fib).prev = 0
+        (*fib).listed = false
+        (*fib).woke_io = false
+        (*st).live = (*st).live +% 1
+        enqueue(st, fib)
+        Ok(JoinHandle(F.result) {
+            header: @bit_cast(*mut Anchor, &mut (*p).header as *mut Header),
+            result: @bit_cast(usize, &mut (*p).result as *mut F.result)
+        })
+    }
+}
+
 // -- stacks --------------------------------------------------------------------------
 
 // `stack_size` rounded up to whole pages.

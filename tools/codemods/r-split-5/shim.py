@@ -1,5 +1,5 @@
 """Usage: shim.py FILE NAME... -- a `pub(package) fn NAME` that fails the linear pre-check in a sibling module
-(the pre-check skips private fns, charmc/src D-279): rename its body to private `NAME_unchecked` and make NAME a
+(the pre-check skips private fns): rename its body to private `NAME_unchecked` and make NAME a
 `pub(package)` one-line wrapper over it."""
 import re, sys
 
@@ -36,7 +36,7 @@ for name in names:
     L[i] = L[i].replace(f"pub(package) {unsafe}fn {name}(", f"{unsafe}fn {name}_unchecked(", 1)
     call = f"{name}_unchecked({args})"
     body = f"unsafe {{ {call} }}" if unsafe else call
-    wrapper = [f"// A face for sibling modules: the pre-check skips the private `{name}_unchecked` (D-279).",
+    wrapper = [f"// A face for sibling modules: the pre-check skips the private `{name}_unchecked`.",
                f"pub(package) {unsafe}fn {name}({', '.join(params)}) {ret} {{ {body} }}", ""]
     L[j:j] = wrapper
 open(path, "w").write("\n".join(L))
