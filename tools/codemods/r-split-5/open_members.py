@@ -11,8 +11,8 @@ for line in open(path).read().split("\n"):
     if re.match(r"\S", line):
         m = re.match(r"(?:pub(?:\(package\))? )?(?:const|fn) (\w+)\b", line)
         inside, indent = bool(m and m.group(1) in names), None
-        if inside and (b := BODY.match(line)):
-            indent = len(b.group(1)) + 4
+        if inside and re.search(r"\b(?:struct|enum|union)\b[^{]*\{\s*$", line):
+            indent = 4  # `const X = struct {` at column 0
     elif inside:
         if indent is None and (b := BODY.match(line)):
             indent = len(b.group(1)) + 4
