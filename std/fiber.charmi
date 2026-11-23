@@ -45,18 +45,22 @@
 
 import std.event
 import std.event.Source
-import std.fiber.queues.enqueue
-import std.fiber.queues.waiters_add
-import std.fiber.queues.waiters_remove
 import std.fiber.queues.dequeue
-import std.fiber.queues.timer_add
-import std.fiber.queues.timer_remove
-import std.fiber.queues.io_slot
+import std.fiber.queues.enqueue
 import std.fiber.queues.io_insert_rehash
+import std.fiber.queues.io_slot
 import std.fiber.queues.io_table_find
 import std.fiber.queues.io_table_remove
 import std.fiber.queues.io_wake
-import std.fiber.queues.reserve
+import std.fiber.queues.timer_add
+import std.fiber.queues.timer_remove
+import std.fiber.queues.waiters_add
+import std.fiber.queues.waiters_remove
+import std.fiber.stacks
+import std.fiber.stacks.finish
+import std.fiber.stacks.resume
+import std.fiber.stacks.spawn_in
+import std.fiber.waits
 import std.heap
 import std.io
 import std.io.IoError
@@ -77,7 +81,11 @@ import std.thread.Task
 import std.time
 import std.time.Duration
 import std.time.Instant
-import std.fiber.waits
+
+// SAFETY: forwards the caller's guarantee.
+pub(package) unsafe fn park(st: *mut State, fib: *mut Fiber) void {
+    unsafe { stacks.park(st, fib) }
+}
 
 /// Waits until `src` is readable: on a fiber it parks on the scheduler's
 /// poller; off the fibers it blocks in `poll(2)`.  At most one fiber may wait
@@ -90,7 +98,9 @@ pub fn wait_readable(comptime S: Source, src: &S) IoError!void { waits.wait_read
 /// Waits until `src` is readable or `t` has passed (`Err(WouldBlock)`
 /// then), as `wait_readable`: on a fiber the deadline is on the
 /// scheduler's clock, off the fibers `poll(2)` waits at most `t` (D-410).
-pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void { waits.wait_readable_timeout(S, src, t) }
+pub fn wait_readable_timeout(comptime S: Source, src: &S, t: Duration) IoError!void {
+    waits.wait_readable_timeout(S, src, t)
+}
 
 /// Waits until `src` is writable (as `wait_readable`: at most one concurrent
 /// write waiter per descriptor, `AlreadyExists` for a second; a concurrent
@@ -107,7 +117,9 @@ pub const Conn = waits.Conn
 pub const Listener = waits.Listener
 
 /// Connects to `addr`, parking until the connection is made.
-pub fn connect(net_cap: &net.Net, addr_to: net.SocketAddr) IoError!Conn { waits.connect(net_cap, addr_to) }
+pub fn connect(net_cap: &net.Net, addr_to: net.SocketAddr) IoError!Conn {
+    waits.connect(net_cap, addr_to)
+}
 
 /// Connects to `addr`, parking at most `t` for the connection (on the
 /// scheduler's clock, also off the fibers on a thread that has a scheduler,
@@ -117,7 +129,9 @@ pub fn connect(net_cap: &net.Net, addr_to: net.SocketAddr) IoError!Conn { waits.
 /// it the attempt is abandoned with `Err(IoError.WouldBlock)`, as a `Conn`
 /// read timeout is, instead of the kernel's minutes-long SYN retries.  The
 /// `Conn` has no read or write timeout yet (`set_timeout`).
-pub fn connect_timeout(net_cap: &net.Net, addr_to: net.SocketAddr, t: Duration) IoError!Conn { waits.connect_timeout(net_cap, addr_to, t) }
+pub fn connect_timeout(net_cap: &net.Net, addr_to: net.SocketAddr, t: Duration) IoError!Conn {
+    waits.connect_timeout(net_cap, addr_to, t)
+}
 
 /// A queue other threads and fibers send to and a fiber receives from: now
 /// simply a `sync.Channel(T)`, which parks a waiting fiber itself (one
@@ -149,17 +163,34 @@ pub fn Selected(comptime T: type) type { waits.Selected(T) }
 /// message from a fiber that `sleep`s (tests/run/fiber_select.charmi shows
 /// a whole program), or `select_timeout`.  The `select` statement (slices
 /// 3-4 of the channels design) replaces it.
-pub fn select(comptime S: Source, src: &S, comptime T: type, rx: &mut sync.Receiver(T)) IoError!Selected(T) { waits.select(S, src, T, rx) }
+pub fn select(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut sync.Receiver(T),
+) IoError!Selected(T) { waits.select(S, src, T, rx) }
 
 /// As `select`, waiting at most `t`: `Err(WouldBlock)` when neither the
 /// inbox nor `src` is ready by then.
-pub fn select_timeout(comptime S: Source, src: &S, comptime T: type, rx: &mut sync.Receiver(T), t: Duration) IoError!Selected(T) { waits.select_timeout(S, src, T, rx, t) }
+pub fn select_timeout(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    rx: &mut sync.Receiver(T),
+    t: Duration,
+) IoError!Selected(T) { waits.select_timeout(S, src, T, rx, t) }
 
 /// As `select_timeout` (no timeout when `t` is None), on a `Consumer` view:
 /// any number of fibers can wait on one channel this way, and sealing it
 /// wakes every one of them with `Closed`, a broadcast stop (std.http's
 /// shutdown).  A value goes to one of them.
-pub fn select_consumer(comptime S: Source, src: &S, comptime T: type, c: &sync.Consumer(T), t: ?Duration) IoError!Selected(T) { waits.select_consumer(S, src, T, c, t) }
+pub fn select_consumer(
+    comptime S: Source,
+    src: &S,
+    comptime T: type,
+    c: &sync.Consumer(T),
+    t: ?Duration,
+) IoError!Selected(T) { waits.select_consumer(S, src, T, c, t) }
 
 /// Sends `x` on a channel from a fiber or a thread: `s.send(x)`, which
 /// parks a fiber while the channel is full (no polling).  Kept for code
@@ -175,7 +206,9 @@ pub fn lock(comptime T: type, m: &Mutex(T)) MutexGuard(T) { waits.lock(T, m) }
 /// fibers run while it waits), unlocks, and returns `f`'s result:
 /// `fiber.with_lock(u32, &m, fn (c) { *c = *c +% 1 })`.  As
 /// `Mutex.with`, `f` may capture and its result holds no reference (D-1772).
-pub fn with_lock(comptime T: type, m: &Mutex(T), comptime F: fn(&mut T) _, f: F) F.result { waits.with_lock(T, m, F, f) }
+pub fn with_lock(comptime T: type, m: &Mutex(T), comptime F: fn(&mut T) _, f: F) F.result {
+    waits.with_lock(T, m, F, f)
+}
 
 // -- the switch (the compiler's part, D-391) ---------------------------------------
 
@@ -186,7 +219,7 @@ pub fn with_lock(comptime T: type, m: &Mutex(T), comptime F: fn(&mut T) _, f: F)
 // SAFETY: `from` and `to` are `Context`s; `to` is fresh or was saved by a
 // switch whose stack is still mapped; this thread runs no other stack
 @intrinsic("fiber.switch")
-unsafe fn switch(from: *mut u8, to: *mut u8) void
+pub(package) unsafe fn switch(from: *mut u8, to: *mut u8) void
 
 // The address of one thread-local word, 0 at thread start: the scheduler
 // of this thread (D-394).
@@ -197,12 +230,12 @@ fn tls_slot() *mut usize
 // the saved stack pointer (for a fresh context the top of its stack),
 // `fresh` (non-zero until it first runs), what it runs, and the stack's
 // `@recursive` limit.
-const Context = @repr(c) struct {
-    sp: usize,
-    fresh: usize,
-    run: fn(*mut u8) never,
-    arg: *mut u8,
-    limit: usize,
+pub(package) const Context = @repr(c) struct {
+    pub(package) mut sp: usize,
+    pub(package) mut fresh: usize,
+    pub(package) mut run: fn(*mut u8) never,
+    pub(package) mut arg: *mut u8,
+    pub(package) mut limit: usize,
 }
 
 // The `run` of a context that is never entered fresh (the loop's own).
@@ -217,13 +250,13 @@ fn blank_context() Context {
 // -- sizes ----------------------------------------------------------------------------
 
 // The top of each stack mapping (D-393): the fiber's record.
-const FIBER_RESERVE: usize = 16384
-// The stack sizes `spawn` takes (C0005 outside them at the call).
+pub(package) const FIBER_RESERVE: usize = 16384
+// The stack sizes `spawn` takes (C011 outside them at the call).
 const MIN_STACK: usize = 32768
 const MAX_STACK: usize = 1073741824
 // Freed stacks kept per size, and the sizes kept.
-const CACHE_PER_SIZE: usize = 64
-const CACHE_SIZES: usize = 8
+pub(package) const CACHE_PER_SIZE: usize = 64
+pub(package) const CACHE_SIZES: usize = 8
 // The waker's token: fiber records are never at address 0.
 pub(package) const WAKE_TOKEN: u64 = 0
 // No deadline (std.sync's `NEVER`).
@@ -232,14 +265,14 @@ const NO_DEADLINE: u64 = 18446744073709551615
 pub(package) const NO_SLOT: usize = 18446744073709551615
 
 // What a fiber is doing.
-const RUNNING: u8 = 0
+pub(package) const RUNNING: u8 = 0
 pub(package) const QUEUED: u8 = 1
 pub(package) const WAIT_IO: u8 = 2
 const WAIT_TIMER: u8 = 3
 const WAIT_JOIN: u8 = 4
 // Parked on a channel (std.sync's `Parker.park`), with or without a timer.
 const WAIT_CHANNEL: u8 = 5
-const DONE: u8 = 6
+pub(package) const DONE: u8 = 6
 // Waiting in `select`: for its descriptor or its inbox, whichever is first.
 pub(package) const WAIT_SELECT: u8 = 7
 
@@ -293,30 +326,30 @@ pub(package) const Fiber = struct {
 
 // What a `JoinHandle` reads: in the packet, which outlives the fiber's
 // stack until `join`.
-const Header = struct {
-    done: bool,
+pub(package) const Header = struct {
+    pub(package) mut done: bool,
     // The fiber waiting in `join` (0: none).
-    joiner: usize,
-    sched: *mut State,
+    pub(package) mut joiner: usize,
+    pub(package) mut sched: *mut State,
     // How to free the packet.
-    alloc: Allocator,
-    packet: *mut u8,
-    size: usize,
-    align: usize,
+    pub(package) mut alloc: Allocator,
+    pub(package) mut packet: *mut u8,
+    pub(package) mut size: usize,
+    pub(package) mut align: usize,
 }
 
 // The closure, then its result, of one fiber.
-fn Packet(comptime F: type) type {
+pub(package) fn Packet(comptime F: type) type {
     linear struct {
-        header: Header,
-        f: F,
-        result: F.result,
+        pub(package) mut header: Header,
+        pub(package) mut f: F,
+        pub(package) mut result: F.result,
 
         const Self = @This()
 
         // The fiber's body, on its own stack: take the closure, run it,
         // store the result, end the fiber.
-        fn run(raw: *mut u8) never {
+        pub(package) fn run(raw: *mut u8) never {
             // SAFETY: `raw` is the fiber's record (`spawn_in`), whose packet
             // holds the closure `spawn_in` wrote; it is read exactly once,
             // here, and the result slot written exactly once.
@@ -344,9 +377,9 @@ fn Packet(comptime F: type) type {
 
 // A stack size kept in the cache, with its freed stacks.
 const CacheEntry = struct {
-    stack: usize,
-    head: usize,
-    count: usize,
+    pub(package) mut stack: usize,
+    pub(package) mut head: usize,
+    pub(package) mut count: usize,
 }
 
 // Active I/O waiters for one descriptor in the scheduler's open-addressed
@@ -372,7 +405,7 @@ pub(package) const FD_HASH: usize = 2654435761
 // `SEALED_FIELDS`: nothing points into an `Anchor`, so a scheduler or a
 // handle owns no memory a stored reference could point into (D-400).
 const Pin = struct { unused: u8 }
-const Anchor = struct {
+pub(package) const Anchor = struct {
     pin: &Pin,
 
     const SEALED_FIELDS: bool = true
@@ -552,7 +585,7 @@ pub(package) fn current_fiber() ?(*mut State, *mut Fiber) {
 // -- stacks --------------------------------------------------------------------------
 
 // `stack_size` rounded up to whole pages.
-fn round_stack(stack_size: usize) usize {
+pub(package) fn round_stack(stack_size: usize) usize {
     let page = sys.page_size()
     var n = stack_size
     if n < MIN_STACK { n = MIN_STACK }
@@ -565,207 +598,20 @@ fn round_stack(stack_size: usize) usize {
 // A mapping for a stack of `stack` bytes: from the cache, or new (a guard
 // page below the stack); the address of its record, or 0.
 // SAFETY: `st` is live
-unsafe fn take_stack(st: *mut State, stack: usize) usize {
-    // SAFETY: the caller's guarantee; a cached mapping is one this
-    // scheduler made for this size and no fiber uses.
-    unsafe {
-        var i: usize = 0
-        while i < CACHE_SIZES {
-            let e = &mut (*st).cache[i]
-            if e.stack == stack and e.head != 0 {
-                let f = e.head
-                e.head = (*@bit_cast(*mut Fiber, f)).next
-                e.count -%= 1
-                return f
-            }
-            i +%= 1
-        }
-    }
-    let page = sys.page_size()
-    let len = stack.checked_add(page) ?? return 0
-    let p = sys.map_pages(len) ?? return 0
-    // SAFETY: `p` is the fresh mapping of `len` bytes; its first page
-    // becomes the guard page.
-    if not unsafe { sys.protect_none(p, page) } {
-        // SAFETY: the mapping just made, unused.
-        unsafe { sys.unmap_pages(p, len) }
-        return 0
-    }
-    let base = addr(p)
-    let rec = base +% len -% FIBER_RESERVE
-    // SAFETY: the record lies in the reserve at the top of the new
-    // mapping, aligned to 16.
-    unsafe {
-        let f = @bit_cast(*mut Fiber, rec)
-        (*f).map = base
-        (*f).map_len = len
-        (*f).stack = stack
-        (*f).next = 0
-    }
-    rec
-}
-
 // Keeps the stack of the ended fiber `rec` for reuse, or unmaps it.
 // SAFETY: `st` is live; no stack runs on `rec`'s mapping
-unsafe fn give_stack(st: *mut State, rec: usize) void {
-    // SAFETY: the caller's guarantee.
-    unsafe {
-        let f = @bit_cast(*mut Fiber, rec)
-        let stack = (*f).stack
-        var free_at = CACHE_SIZES
-        var i: usize = 0
-        while i < CACHE_SIZES {
-            let e = &mut (*st).cache[i]
-            if e.stack == stack {
-                if e.count >= CACHE_PER_SIZE { break }
-                (*f).next = e.head
-                e.head = rec
-                e.count +%= 1
-                return
-            }
-            if e.stack == 0 and free_at == CACHE_SIZES { free_at = i }
-            i +%= 1
-        }
-        if i == CACHE_SIZES and free_at < CACHE_SIZES {
-            let e = &mut (*st).cache[free_at]
-            e.stack = stack
-            (*f).next = 0
-            e.head = rec
-            e.count = 1
-            return
-        }
-        sys.unmap_pages(@bit_cast(*mut u8, (*f).map), (*f).map_len)
-    }
-}
-
 // -- spawning --------------------------------------------------------------------------
 
 // Starts a fiber of `st` running `f` from a packet of `alloc`.
 // SAFETY: `st` is this thread's live scheduler
-unsafe fn spawn_in(comptime F: type, st: *mut State, alloc: Allocator, stack_size: usize, f: F) (
-    SpawnError,
-    F,
-)!JoinHandle(F.result) {
-    // SAFETY: the caller's guarantee.
-    match unsafe { reserve(st) } {
-        Ok(_) => {},
-        Err(_) => return Err((SpawnError.OutOfMemory, f)),
-    }
-    let Ok(p) = alloc.create(Packet(F)) else { return Err((SpawnError.OutOfMemory, f)) }
-    let stack = round_stack(stack_size)
-    // SAFETY: the caller's guarantee.
-    let rec = unsafe { take_stack(st, stack) }
-    if rec == 0 {
-        // SAFETY: `p` is the fresh, unwritten packet block.
-        unsafe { alloc.destroy(Packet(F), p) }
-        return Err((SpawnError.OutOfMemory, f))
-    }
-    // SAFETY: `p` is a fresh packet block and `rec` the record of an
-    // unused stack mapping; the fiber starts at the top of its stack
-    // region, below the reserve, with the region's bottom as its limit.
-    unsafe {
-        let praw = @bit_cast(*mut u8, p)
-        let hdr = Header {
-            done: false,
-            joiner: 0,
-            sched: st,
-            alloc: alloc,
-            packet: praw,
-            size: Packet(F).size,
-            align: Packet(F).align
-        }
-        p.write(Packet(F) { header: hdr, f: f, result: mem.uninit(F.result) })
-        let fib = @bit_cast(*mut Fiber, rec)
-        let page = sys.page_size()
-        (*fib).ctx = Context {
-            sp: rec,
-            fresh: 1,
-            run: Packet(F).run,
-            arg: @bit_cast(*mut u8, rec),
-            limit: (*fib).map +% page
-        }
-        (*fib).sched = st
-        (*fib).header = &mut (*p).header as *mut Header
-        (*fib).seq = (*st).seq
-        (*st).seq = (*st).seq +% 1
-        (*fib).timed_out = false
-        (*fib).slot = NO_SLOT
-        (*fib).deadline = 0
-        (*fib).next = 0
-        (*fib).prev = 0
-        (*fib).listed = false
-        (*fib).woke_io = false
-        (*st).live = (*st).live +% 1
-        enqueue(st, fib)
-        Ok(JoinHandle(F.result) {
-            header: @bit_cast(*mut Anchor, &mut (*p).header as *mut Header),
-            result: @bit_cast(usize, &mut (*p).result as *mut F.result)
-        })
-    }
-}
-
 // Ends the fiber `fib`: its joiner wakes, and the loop releases its stack.
 // SAFETY: `fib` is the running fiber, its result written
-unsafe fn finish(fib: *mut Fiber) never {
-    // SAFETY: the caller's guarantee; after the switch this stack is never
-    // resumed (the loop releases it).
-    unsafe {
-        let st = (*fib).sched
-        let h = (*fib).header
-        (*h).done = true
-        let j = (*h).joiner
-        if j != 0 {
-            (*h).joiner = 0
-            enqueue(st, @bit_cast(*mut Fiber, j))
-        }
-        (*fib).wait = DONE
-        (*st).live = (*st).live -% 1
-        (*st).finished = addr(@bit_cast(*mut u8, fib))
-        loop {
-            switch(
-                @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
-                @bit_cast(*mut u8, &mut (*st).main as *mut Context),
-            )
-        }
-    }
-}
-
 // Parks the running fiber `fib` until something enqueues it.
 // SAFETY: `fib` is the running fiber of `st`, its wait recorded
-pub(package) unsafe fn park(st: *mut State, fib: *mut Fiber) void {
-    // SAFETY: the caller's guarantee.
-    unsafe {
-        switch(
-            @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
-            @bit_cast(*mut u8, &mut (*st).main as *mut Context),
-        )
-    }
-}
-
 // -- the loop ----------------------------------------------------------------------------
 
 // Runs the queued fiber `f` until it parks or ends.
 // SAFETY: `st` is live and the loop runs (no fiber is current)
-unsafe fn resume(st: *mut State, f: usize) void {
-    // SAFETY: the caller's guarantee; an ended fiber's stack is no longer in
-    // use once the switch back returns.
-    unsafe {
-        let fib = @bit_cast(*mut Fiber, f)
-        (*fib).wait = RUNNING
-        (*st).current = f
-        switch(
-            @bit_cast(*mut u8, &mut (*st).main as *mut Context),
-            @bit_cast(*mut u8, &mut (*fib).ctx as *mut Context),
-        )
-        (*st).current = 0
-        let done = (*st).finished
-        if done != 0 {
-            (*st).finished = 0
-            give_stack(st, done)
-        }
-    }
-}
-
 // The loop: runs fibers until `until` (a packet header, 0: none) is done or
 // no fiber is left.
 // SAFETY: `st` is this thread's live scheduler and no fiber is current
@@ -1045,10 +891,10 @@ pub fn JoinHandle(comptime R: type) type {
         // The packet's `Header`, as an `Anchor` (D-394): the handle holds
         // every loan of the spawn's arguments (D-099), and `join` stores
         // none of them anywhere.
-        header: *mut Anchor,
+        pub(package) header: *mut Anchor,
         // The result slot's address (an address, not a `*mut R`, like
         // std.thread's handles).
-        result: usize,
+        pub(package) result: usize,
 
         const Self = @This()
 

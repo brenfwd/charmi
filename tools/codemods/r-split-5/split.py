@@ -82,7 +82,8 @@ for _ in range(12):
         break
 print("remaining:"); print("\n".join(sorted({l for l in r.stdout.splitlines() if " is private" not in l or True})[:30]))
 touched = run(["git", "diff", "--name-only", "--", "std"]).stdout.split()
-other = [f for f in touched if f not in [parent] + dests]
+sibling_dir = parent[:-len('.charmi')] + '/'
+other = [f for f in touched if f not in [parent] + dests and not f.startswith(sibling_dir)]
 if other:
     run(["git", "checkout", "--"] + other)
     print("reverted users (the parent's forwarders keep their names working):", other)
