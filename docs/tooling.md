@@ -454,7 +454,7 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   the declaration with the comment (`///` and `//`) and `@attribute` lines right above it (not the file's leading
   comment), appends it to DEST (`pub(package)` added after its attributes when it was private; `pub` when DEST is in
   another package), and gives DEST the source's imports it uses and an `import` of each source item it uses (made
-  `pub(package)` likewise, reported; a generic fn made visible gets the linear pre-check, D-148, and the report
+  `pub(package)` likewise, reported; a generic fn made visible gets the generic linear pre-check, and the report
   says so).  A fn of an `extern` block goes into an `extern` block of the same ABI at DEST (one per ABI and DEST);
   the source's block goes when its last fn does.  A name DEST declares already refuses the move and names the
   `charmi rename` that clears it.  Each

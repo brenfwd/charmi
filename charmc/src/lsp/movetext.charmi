@@ -1,0 +1,330 @@
+// lsp.movetext: the text helpers of `charmc move DECL` (`lsp.movedecl`): lines, import slots, a declaration's
+// lines with its comments and attributes, its visibility words, and the messages a move prints.
+
+import build.driver
+import diagnostics.Abort
+import frontend.ast
+import frontend.ast.Kind
+import lsp.analysis.Analysis
+import lsp.index
+import lsp.refactor.Plan
+import lsp.refactor.indent_dropped
+import lsp.refindex.real_of
+import std.collections.List
+import std.env.Env
+import std.mem
+import tools.fix.typed
+
+const NONE: u32 = 0xffffffff
+
+fn add(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+fn byte(b: []u8, i: usize) u8 { *(b.get(i) ?? &0) }
+
+fn u32_of(n: usize) u32 { u32.try_from(n) ?? NONE }
+
+/// `line` is one of the lines of `lines`.
+pub fn has_line(lines: []u8, line: []u8) bool {
+    var k: u32 = 0
+    while (k as usize) < lines.len {
+        let e = next_line(lines, k)
+        if (lines.slice(k as usize, (e as usize) -% 1) ?? "") == line { return true }
+        k = e
+    }
+    false
+}
+
+/// The start of the line holding `off`.
+pub fn line_start(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k > 0 and byte(text, k -% 1) != b'\n' { k -%= 1 }
+    u32_of(k)
+}
+
+/// The start of the line after the one holding `off` (the text's end on the last line).
+pub fn next_line(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k < text.len and byte(text, k) != b'\n' { k +%= 1 }
+    u32_of(if k < text.len { k +% 1 } else { k })
+}
+
+/// Where import line `new` goes in `text`: before the first top-level import
+/// that sorts after it, else after the last one, else after the leading `//` comment lines (not a
+/// `///` doc of the first item) and `package` line.
+pub fn import_slot(text: []u8, new: []u8) u32 {
+    var at: u32 = 0
+    var past_header = false
+    var k: u32 = 0
+    while (k as usize) < text.len {
+        let e = next_line(text, k)
+        let line = text.slice(k as usize, e as usize) ?? ""
+        if mem.starts_with(u8, line, "import ") {
+            if mem.compare(u8, line, new) is mem.Order.Greater { return k }
+            at = e
+            past_header = true
+        } else if not past_header and
+            ((mem.starts_with(u8, line, "//") and not mem.starts_with(u8, line, "///")) or
+                mem.starts_with(u8, line, "package ")) {
+            at = e
+        } else if line.len > 1 and not mem.starts_with(u8, line, "//") {
+            // The first item: a comment past it is no header.
+            break
+        }
+        k = e
+    }
+    at
+}
+
+/// `text` has the import line `line` (its text, `\n` included).
+pub fn has_import_line(text: []u8, line: []u8) bool {
+    var k: u32 = 0
+    while (k as usize) < text.len {
+        let e = next_line(text, k)
+        if (text.slice(k as usize, e as usize) ?? "") == line { return true }
+        k = e
+    }
+    false
+}
+
+/// `import MODULE.NAME\n` into `out`.
+pub fn import_line(out: &mut List(u8), module: []u8, name: []u8) Abort!void {
+    out.clear()
+    add(out, "import ")?
+    add(out, module)?
+    add(out, ".")?
+    add(out, name)?
+    add(out, "\n")
+}
+
+/// The lines of the declaration spanning `start..end` in `text`: with the comment and `@attribute` lines right
+/// above it (not a comment that opens the file: the module's own), and one blank line after it, so no double
+/// blank line is left.
+pub fn decl_lines(text: []u8, start: u32, end: u32) (u32, u32) {
+    var s = line_start(text, start)
+    while s > 0 {
+        let prev = line_start(text, s -% 1)
+        let line = indent_dropped(text.slice(prev as usize, s as usize) ?? "")
+        if not (mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "@")) { break }
+        s = prev
+    }
+    if s == 0 {
+        // The file's leading `//` comment is the module's own: it stays.
+        while s < start {
+            let line = text.slice(s as usize, text.len) ?? ""
+            if not mem.starts_with(u8, line, "//") or mem.starts_with(u8, line, "///") { break }
+            s = next_line(text, s)
+        }
+    }
+    var e = next_line(text, end)
+    if s > 0 and byte(text, s as usize -% 1) == b'\n' and byte(text, e as usize) == b'\n' {
+        e +%= 1
+    }
+    (s, e)
+}
+
+/// The first offset at or after `start` in `text` past blanks, comment lines and `@attribute`s: where the
+/// declaration's own words start.
+pub fn past_attrs(text: []u8, start: u32) u32 {
+    var k = start as usize
+    while k < text.len {
+        let c = byte(text, k)
+        if c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' {
+            k +%= 1
+        } else if c == b'/' and byte(text, k +% 1) == b'/' {
+            k = next_line(text, u32_of(k)) as usize
+        } else if c == b'@' {
+            k +%= 1
+            while index.is_ident(byte(text, k)) or byte(text, k) == b'.' { k +%= 1 }
+            if byte(text, k) == b'(' { k = past_parens(text, k) }
+        } else {
+            break
+        }
+    }
+    u32_of(k)
+}
+
+/// The offset past the parenthesized group that opens at `open` in `text` (strings skipped).
+pub fn past_parens(text: []u8, open: usize) usize {
+    var depth: u32 = 0
+    var k = open
+    while k < text.len {
+        let c = byte(text, k)
+        if c == b'"' {
+            k +%= 1
+            while k < text.len and byte(text, k) != b'"' {
+                if byte(text, k) == b'\\' { k +%= 1 }
+                k +%= 1
+            }
+        } else if c == b'(' {
+            depth +%= 1
+        } else if c == b')' {
+            depth -%= 1
+            if depth == 0 { return k +% 1 }
+        }
+        k +%= 1
+    }
+    k
+}
+
+/// The visibility words at `at` in `text` with the spaces after them (`pub `, `pub(package) `); empty: private.
+pub fn vis_at(text: []u8, at: u32) []u8 {
+    let rest = text.slice(at as usize, text.len) ?? ""
+    var k: usize = 0
+    if mem.starts_with(u8, rest, "pub(") {
+        k = (mem.index_of(u8, rest, b')') ?? return "") +% 1
+    } else if mem.starts_with(u8, rest, "pub ") {
+        k = 3
+    } else {
+        return ""
+    }
+    while byte(rest, k) == b' ' { k +%= 1 }
+    rest.slice(0, k) ?? ""
+}
+
+/// The visibility a private item gets when another module of its package (`pkg`) or another package needs it.
+pub fn widened(pkg: bool) []u8 { if pkg { "pub(package) " } else { "pub " } }
+
+/// The fn whose name starts at `name_start` among the top-level items of `an`'s document; None.
+pub fn fn_decl_at(an: &Analysis, name_start: u32) ?ast.FnDecl {
+    let a = &an.res.ast
+    let mn = *(a.get(an.res.module ?? return None) ?? return None)
+    let Kind.Module(md) = mn.kind else { return None }
+    for item in a.list(md.items) {
+        let n = *(a.get(item) ?? continue)
+        if n.kind is Kind.FnDecl(f) and f.name_span.start == name_start { return Some(f) }
+    }
+    None
+}
+
+/// `f` has a comptime parameter (`comptime_`), else one with a default.
+pub fn has_param(a: &ast.Ast, f: &ast.FnDecl, comptime_: bool) bool {
+    for pid in a.list(f.params) {
+        let pn = *(a.get(pid) ?? continue)
+        if pn.kind is Kind.Param(q) {
+            if (comptime_ and q.is_comptime) or (not comptime_ and q.default.is_some()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `: rename one first (`charmc rename MODULE.NAME NEW_NAME`)` for a refused move.
+pub fn rename_hint(why: &mut List(u8), module: []u8, name: []u8) Abort!void {
+    add(why, ": rename one first (`charmc rename ")?
+    add(why, module)?
+    add(why, ".")?
+    add(why, name)?
+    add(why, " NEW_NAME`), then move it")
+}
+
+/// `made `NAME` pub(package): WHY` (`pub` across packages) into `notes`, and what a generic fn made visible needs.
+pub fn widen_note(
+    notes: &mut List(u8),
+    name: []u8,
+    pkg: bool,
+    generic: bool,
+    why: []u8,
+) Abort!void {
+    add(notes, "made `")?
+    add(notes, name)?
+    add(notes, "` ")?
+    add(notes, trimmed(widened(pkg)))?
+    add(notes, ": ")?
+    add(notes, why)?
+    add(notes, "\n")?
+    if generic {
+        add(notes, "  `")?
+        add(notes, name)?
+        add(
+            notes,
+            "` is generic: a visible generic fn gets the linear pre-check; if it fails, add ",
+        )?
+        add(notes, "`comptime assert_free(T)` to it or move it along\n")?
+    }
+    Ok()
+}
+
+/// The start of the qualifier chain (`a.b.`) right before `off` in `text`
+/// (`off` itself without one).
+pub fn qualifier_start(text: []u8, off: u32) u32 {
+    var k = off as usize
+    while k > 0 and byte(text, k -% 1) == b'.' {
+        var j = k -% 1
+        while j > 0 and index.is_ident(byte(text, j -% 1)) { j -%= 1 }
+        if j == k -% 1 { break }
+        k = j
+    }
+    u32_of(k)
+}
+
+/// `s` without the spaces, tabs and carriage returns around it.
+pub fn trimmed(s: []u8) []u8 {
+    var a: usize = 0
+    var e = s.len
+    while a < e and (byte(s, a) == b' ' or byte(s, a) == b'\t' or byte(s, a) == b'\r') { a +%= 1 }
+    while e > a and
+        (byte(s, e -% 1) == b' ' or byte(s, e -% 1) == b'\t' or byte(s, e -% 1) == b'\r') {
+        e -%= 1
+    }
+    s.slice(a, e) ?? ""
+}
+
+/// The root that analyzes `path` into `root`: its package's entry module (scope Package), or the file alone.
+/// (`typed.add_roots`' answer for one file.)
+pub fn root_of(env: &Env, path: []u8, root: &mut List(u8)) Abort!driver.TestScope {
+    defer var dir = List(u8).init(root.alloc)
+    if byte(path, 0) == b'/' { add(&mut dir, path)? } else { real_of(path, &mut dir)? }
+    driver.dirname(&mut dir)
+    root.clear()
+    if not driver.find_manifest(env, &mut dir) {
+        add(root, path)?
+        return Ok(driver.TestScope.File)
+    }
+    if not typed.entry_of(env, root.alloc, path, root)? {
+        root.clear()
+        add(root, path)?
+    }
+    Ok(driver.TestScope.Package)
+}
+
+/// The module path of module file `path` of `an` into `out`.
+pub fn module_path_of(an: &Analysis, real: []u8, out: &mut List(u8)) Abort!bool {
+    defer var r = List(u8).init(out.alloc)
+    for ms in an.res.scope.mods.as_slice() {
+        real_of(an.ds.get_text(ms.path), &mut r)?
+        if r.as_slice() != real { continue }
+        out.clear()
+        add(out, an.ds.get_text(ms.module_path))?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// Module files `x` and `y` are in one package (one manifest's entry module).
+pub fn one_package(env: &Env, x: []u8, y: []u8, alloc: mem.Allocator) Abort!bool {
+    defer var rx = List(u8).init(alloc)
+    defer var ry = List(u8).init(alloc)
+    let sx = root_of(env, x, &mut rx)?
+    let sy = root_of(env, y, &mut ry)?
+    Ok(
+        sx is driver.TestScope.Package and
+            sy is driver.TestScope.Package and
+            rx.as_slice() == ry.as_slice(),
+    )
+}
+
+/// Each of `lines` the file (`text`) has not and `added` has not into `p` where it sorts.
+pub fn add_import_lines(lines: []u8, text: []u8, added: &mut List(u8), p: &mut Plan) Abort!void {
+    var k: u32 = 0
+    while (k as usize) < lines.len {
+        let e = next_line(lines, k)
+        let one = lines.slice(k as usize, e as usize) ?? ""
+        k = e
+        if has_import_line(text, one) or has_import_line(added.as_slice(), one) { continue }
+        add(added, one)?
+        let at = import_slot(text, one)
+        p.edit(at, at, one)?
+    }
+    Ok()
+}
