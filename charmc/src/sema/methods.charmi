@@ -57,8 +57,8 @@ import sema.methods_prim.check_int_op
 import sema.methods_prim.check_ptr_method
 import sema.methods_prim.check_try_from
 import sema.methods_prim.check_vector_method
-import sema.methods_prim.copy_bytes
-import sema.methods_prim.copy_name
+import sema.methods_prim.copy_name_t
+import sema.methods_prim.copy_self_kind
 import sema.methods_recv.adjust_receiver
 import sema.methods_recv.check_receiver
 import sema.methods_recv.is_plain_enum
@@ -498,6 +498,9 @@ pub fn call_on_checked(
     method_call_on(ck, bc, e.i, None, recv)
 }
 
+/// Check the method call `e` on the checked receiver `recv`, in order: a diverging or bound receiver, the
+/// receiver kind's own calls, the built-in methods of integers, variants, closures, arrays and slices, and last a
+/// method declared on a nominal type.
 fn method_call_on(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -513,33 +516,13 @@ fn method_call_on(
         return Ok(recv)  // the receiver diverges (D-063)
     }
     if bound_call(ck, bc, e, &c, recv)? is Some(h) { return Ok(h) }
-    var cur = calls.auto_deref(ck, recv)?
-    let cty = coerce.hty(ck, cur)
-    if ck.ts.kind(cty) is Ty.Range(_) { cur = coerce_borrow.decay(ck, cur)? }  // integer methods on a `Range`
+    let cur = method_receiver(ck, recv)?
     let st = coerce.hty(ck, cur)
-    if distinct.check_method_call(ck, bc, e, cur, st)? is Some(h) { return Ok(h) }  // `n.raw()`, D-1703
-    if method_call_special(ck, bc, e, recv, cur, st)? is Some(h) {
-        return Ok(h)
-    }
-    match ck.ts.kind(st) {
-        Ty.Dyn(_) => return views.check_view_call(ck, bc, e, cur, st),  // phase 4h, D-201
-        Ty.LinearDyn(_) => return views.check_ldyn_call(ck, bc, e, recv, cur, st),  // phase 5c, D-238
-        Ty.Vector(_) => return check_vector_method(ck, bc, e, cur, st),  // spec 3.6
-        _ => {},
-    }
-    if receiver_type_call(ck, bc, e, &c, recv, cur, st, rty)? is Some(h) { return Ok(h) }
-    let intish = is_int_t(&mut ck.ts, st) or st == types.COMPTIME_INT
-    if intish and (is_checked_method(ck, c.name) or text_is(ck, c.name, "truncate")) {
-        return check_int_method(ck, bc, e, cur)
-    }
-    if intish and is_int_op_method(ck, c.name) { return check_int_op(ck, bc, e, cur) }
+    if receiver_kind_call(ck, bc, e, &c, recv, cur, st, rty)? is Some(h) { return Ok(h) }
+    if int_method_call(ck, bc, e, &c, cur, st)? is Some(h) { return Ok(h) }
     let builtin = is_builtin_enum(ck, st)
-    let is_query = text_is(ck, c.name, "is_some") or
-        text_is(ck, c.name, "is_none") or
-        text_is(ck, c.name, "is_ok") or
-        text_is(ck, c.name, "is_err")
-    var nbuf: [32]u8 = [0u8] ** 32
-    let nlen = copy_name(&mut ck.ds, c.name, &mut nbuf)
+    let is_query = is_variant_query(ck, c.name)
+    let (nbuf, nlen) = copy_name_t(&mut ck.ds, c.name)
     let nm_b = nbuf.slice(0, nlen)?
     say_text(ck, c.name)?
     let nm = take(ck)?
@@ -550,26 +533,134 @@ fn method_call_on(
     if is_closure and text_is(ck, c.name, "call") {
         return closures.call_closure(ck, bc, e, recv, cur, st, c.base_span)
     }
-    let (is_arr, is_slice, slice_mut, elem) = match ck.ts.kind(st) {
-        Ty.Array(a) => (true, false, false, a.elem),
-        Ty.Slice(s) => (false, true, s.mut_, s.to),
-        _ => (false, false, false, types.VOID),
-    }
-    if (is_arr or is_slice) and (text_is(ck, c.name, "get") or text_is(ck, c.name, "slice")) {
-        return check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
-    }
-    if is_slice and (text_is(ck, c.name, "get_mut") or text_is(ck, c.name, "slice_mut")) {
-        if not slice_mut { return get_mut_on_shared_slice(ck, bc, &c, rty, elem) }
-        if hir_walk.is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
-            return get_mut_not_unique(ck, bc, &c, cur, reason)
-        }
-        return check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)
-    }
+    let seq = seq_shape(ck, st)
+    if seq_get_call(ck, bc, &c, recv, cur, st, rty, seq, nm_b)? is Some(h) { return Ok(h) }
     if tuple_field_call(ck, bc, e, &c, cur, st)? is Some(h) { return Ok(h) }
     if not is_nominal(ck, st) {
-        return non_nominal_method(ck, bc, e, &c, recv, cur, st, rty, elem, is_arr, is_slice)
+        return non_nominal_method(
+            ck,
+            bc,
+            e,
+            &c,
+            recv,
+            cur,
+            st,
+            rty,
+            seq.elem,
+            seq.is_arr,
+            seq.is_slice,
+        )
     }
-    if covering_enum_call(ck, bc, e, &c, cur, st)? is Some(h) { return Ok(h) }
+    declared_method_call(ck, bc, e, &c, recv, cur, st, rty, is_closure, nm)
+}
+
+/// The receiver a method sees: `recv` auto-dereferenced, and a `Range` decayed to its integers.
+fn method_receiver(ck: &mut Checker, recv: ExprId) Abort!ExprId {
+    let cur = calls.auto_deref(ck, recv)?
+    let cty = coerce.hty(ck, cur)
+    if ck.ts.kind(cty) is Ty.Range(_) { return coerce_borrow.decay(ck, cur) }  // integer methods on a `Range`
+    Ok(cur)
+}
+
+/// The calls a receiver's kind owns: `distinct` types (`n.raw()`, D-1703), the special receivers, `dyn` views
+/// (D-201), linear `dyn` views (D-238), vectors (spec 3.6), and calls on a type used as a receiver.
+fn receiver_kind_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    rty: TypeId,
+) Abort!?ExprId {
+    if distinct.check_method_call(ck, bc, e, cur, st)? is Some(h) { return Ok(Some(h)) }
+    if method_call_special(ck, bc, e, recv, cur, st)? is Some(h) { return Ok(Some(h)) }
+    match ck.ts.kind(st) {
+        Ty.Dyn(_) => return Ok(Some(views.check_view_call(ck, bc, e, cur, st)?)),
+        Ty.LinearDyn(_) => return Ok(Some(views.check_ldyn_call(ck, bc, e, recv, cur, st)?)),
+        Ty.Vector(_) => return Ok(Some(check_vector_method(ck, bc, e, cur, st)?)),
+        _ => {},
+    }
+    receiver_type_call(ck, bc, e, c, recv, cur, st, rty)
+}
+
+/// An integer's `checked_*`, `truncate` and wrapping / saturating / ordering methods.
+fn int_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    cur: ExprId,
+    st: TypeId,
+) Abort!?ExprId {
+    let intish = is_int_t(&mut ck.ts, st) or st == types.COMPTIME_INT
+    if not intish { return Ok(None) }
+    if is_checked_method(ck, c.name) or text_is(ck, c.name, "truncate") {
+        return Ok(Some(check_int_method(ck, bc, e, cur)?))
+    }
+    if is_int_op_method(ck, c.name) { return Ok(Some(check_int_op(ck, bc, e, cur)?)) }
+    Ok(None)
+}
+
+/// What the methods of an array or slice receiver need (all false and `void` for other receivers).
+const SeqShape = struct {
+    is_arr: bool,
+    is_slice: bool,
+    /// A `[]mut T`.
+    slice_mut: bool,
+    elem: TypeId,
+}
+
+fn seq_shape(ck: &mut Checker, st: TypeId) SeqShape {
+    match ck.ts.kind(st) {
+        Ty.Array(a) => SeqShape { is_arr: true, is_slice: false, slice_mut: false, elem: a.elem },
+        Ty.Slice(s) => SeqShape { is_arr: false, is_slice: true, slice_mut: s.mut_, elem: s.to },
+        _ => SeqShape { is_arr: false, is_slice: false, slice_mut: false, elem: types.VOID },
+    }
+}
+
+/// `get` / `slice` on an array or slice; `get_mut` / `slice_mut` on a slice, which must be a unique `[]mut T`.
+fn seq_get_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    c: &MCall,
+    recv: ExprId,
+    cur: ExprId,
+    st: TypeId,
+    rty: TypeId,
+    seq: SeqShape,
+    nm_b: []u8,
+) Abort!?ExprId {
+    if (seq.is_arr or seq.is_slice) and
+        (text_is(ck, c.name, "get") or text_is(ck, c.name, "slice")) {
+        return Ok(Some(check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)?))
+    }
+    let get_mut = text_is(ck, c.name, "get_mut") or text_is(ck, c.name, "slice_mut")
+    if not seq.is_slice or not get_mut { return Ok(None) }
+    if not seq.slice_mut { return Ok(Some(get_mut_on_shared_slice(ck, bc, c, rty, seq.elem)?)) }
+    if hir_walk.is_place(&ck.hir, &ck.ts, cur) and unique_reason(ck, cur)? is Some(reason) {
+        return Ok(Some(get_mut_not_unique(ck, bc, c, cur, reason)?))
+    }
+    Ok(Some(check_get(ck, bc, c.span, c.args, recv, cur, st, nm_b)?))
+}
+
+/// A method declared on the nominal type `st` (or its interfaces' defaults, or a callable field), with the
+/// receiver adjusted to the method's `self` kind; a diagnostic when there is none.
+fn declared_method_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    e: NodeId,
+    c: &MCall,
+    recv: ExprId,
+    cur_: ExprId,
+    st: TypeId,
+    rty: TypeId,
+    is_closure: bool,
+    nm: Text,
+) Abort!ExprId {
+    var cur = cur_
+    if covering_enum_call(ck, bc, e, c, cur, st)? is Some(h) { return Ok(h) }
     let asym = assoc_get(ck, st, c.name)
     if asym.is_none() {
         if default_method_call(ck, bc, e, recv, cur, st)? is Some(h) { return Ok(h) }  // the interface's defaults
@@ -579,23 +670,22 @@ fn method_call_on(
         None => None,
     }
     let sym = fn_sym ?? {
-        if callable_field_call(ck, bc, e, &c, cur, st, is_closure, nm)? is Some(h) {
+        if callable_field_call(ck, bc, e, c, cur, st, is_closure, nm)? is Some(h) {
             return Ok(h)
         }
-        report_no_method(ck, bc, &c, st, rty, is_closure, asym.is_some(), nm)?
+        report_no_method(ck, bc, c, st, rty, is_closure, asym.is_some(), nm)?
         return give_up(ck, bc, c.args, c.span)
     }
     check_assoc_visibility(ck, &mut bc.scopes, st, sym, c.name, c.name_span)?
     let kind_t = match ensure_declared_self_kind(ck, sym, c.span)? {
         None => return give_up(ck, bc, c.args, c.span),
         Some(None) => {
-            report_not_a_method(ck, &c, st, sym)?
+            report_not_a_method(ck, c, st, sym)?
             return give_up(ck, bc, c.args, c.span)
         },
         Some(Some(k)) => k,
     }
-    var kbuf: [8]u8 = [0u8] ** 8
-    let klen = copy_bytes(kind_t, &mut kbuf)
+    let (kbuf, klen) = copy_self_kind(kind_t)
     let kind = kbuf.slice(0, klen)?
     var mrecv = recv
     let base = ast.NodeId { i: c.base }
@@ -1148,6 +1238,13 @@ pub fn is_checked_method(ck: &mut Checker, name: Text) bool {
         text_is(ck, name, "checked_mul") or
         text_is(ck, name, "checked_div") or
         text_is(ck, name, "checked_rem")
+}
+/// `is_some` / `is_none` / `is_ok` / `is_err`: a query on `?T` or `E!T`.
+fn is_variant_query(ck: &mut Checker, name: Text) bool {
+    text_is(ck, name, "is_some") or
+        text_is(ck, name, "is_none") or
+        text_is(ck, name, "is_ok") or
+        text_is(ck, name, "is_err")
 }
 pub fn is_int_op_method(ck: &mut Checker, name: Text) bool {
     text_is(ck, name, "saturating_add") or
