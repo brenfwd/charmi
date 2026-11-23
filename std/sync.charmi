@@ -19,10 +19,38 @@ import std.heap
 import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.sync.wait.NEVER
+import std.sync.wait.NOW
+import std.sync.wait.after
+import std.sync.wait.deadline_at
+import std.sync.wait.WaitList
 import std.sys
 import std.testing
 import std.time.Duration
 import std.time.Instant
+import std.sync.wait
+
+/// How a fiber scheduler parks and wakes its fibers.  std.fiber fills one
+/// in per scheduler and keeps its address in the thread's scheduler word,
+/// so a channel parks the fiber that waits on it (other fibers run) and
+/// blocks a thread that is not a fiber, without std.sync knowing std.fiber.
+pub(package) const Parker = wait.Parker
+
+/// One thread or fiber waiting on a channel: a record on the waiting stack,
+/// linked into the channel's list of receivers or senders under the
+/// channel's lock.  A waker unlinks it and wakes it under that lock, and the
+/// waiter takes the lock again before its frame ends, so no record is woken
+/// after its stack is gone.  A waiter always tries its operation again
+/// after it wakes, before it looks at its deadline, so a wake-up is never
+/// lost to a timeout.
+///
+/// A `select` statement lists one waiter per channel arm (`SelectArm`),
+/// each pointing at its `Select`'s leader waiter (`group`).  Waking an arm
+/// waiter first chooses its arm on the leader (`chosen`, one compare-and-
+/// swap): the first arm to fire wins, and a waker that finds another arm
+/// already chosen skips that waiter and wakes the next one in its list, so
+/// a wake-up is never spent on a select that does not take it.
+pub(package) const Waiter = wait.Waiter
 
 // -- orderings and fences ---------------------------------------------------------
 
@@ -733,290 +761,6 @@ pub fn Shared(comptime T: type) type {
 }
 
 // -- waiting: threads and fibers ------------------------------------------------------
-
-// No deadline: nanoseconds no clock reaches.
-const NEVER: u64 = 18446744073709551615
-// The deadline of `try_send` / `try_recv`: do not wait at all.
-const NOW: u64 = 0
-
-// The thread-local word std.fiber keeps its scheduler in (D-394): 0, or the
-// address of the scheduler's `Parker`.
-@intrinsic("fiber.tls_slot")
-fn tls_slot() *mut usize
-
-/// How a fiber scheduler parks and wakes its fibers.  std.fiber fills one
-/// in per scheduler and keeps its address in the thread's scheduler word,
-/// so a channel parks the fiber that waits on it (other fibers run) and
-/// blocks a thread that is not a fiber, without std.sync knowing std.fiber.
-pub(package) const Parker = struct {
-    /// The scheduler's state, passed back to each function.
-    pub sched: usize,
-    /// True while one of the scheduler's fibers runs (false on the loop's
-    /// own stack, which blocks like any thread).
-    pub on_fiber: fn(usize) bool,
-    /// Parks the running fiber until the scheduler is woken or `deadline`
-    /// (ns on its clock; `NEVER`: none) passes.
-    pub park: fn(usize, u64) void,
-    /// Wakes the scheduler, from any thread: its parked channel waiters
-    /// look again.
-    pub wake: fn(usize) void,
-    /// Now on the scheduler's clock, in nanoseconds.
-    pub now: fn(usize) u64,
-}
-
-// The parker of the fiber running on this thread (0 off the fibers).
-fn current_parker() usize {
-    // SAFETY: the word is this thread's own; a set word holds a live
-    // scheduler's `Parker` (std.fiber sets it at `Scheduler.init` and clears
-    // it in `close` before freeing the scheduler).
-    unsafe {
-        let a = tls_slot().read()
-        if a == 0 { return 0 }
-        let p = @bit_cast(*mut Parker, a)
-        let on_fiber = (*p).on_fiber
-        if on_fiber((*p).sched) { return a }
-    }
-    0
-}
-
-// The monotonic clock in nanoseconds.
-fn mono_ns() u64 {
-    let (s, ns) = sys.clock_now(sys.CLOCK_MONOTONIC)
-    let su = u64.try_from(s) ?? 0
-    su.saturating_mul(1000000000).saturating_add(u64.try_from(ns) ?? 0)
-}
-
-// Now on the clock the code running here waits by: its scheduler's for a
-// fiber (a test's manual clock included, D-2120), else the monotonic clock.
-fn clock_ns() u64 { Waiter.here().now() }
-
-// The deadline `d` from now on that clock.
-fn after(d: Duration) u64 {
-    let n = u64.try_from(d.as_nanos()) ?? NEVER
-    clock_ns().saturating_add(n).min(NEVER - 1)
-}
-
-// The deadline of `at` (an `Instant` of the clock the code waits by); at
-// least 1, so it never reads as `NOW`.
-fn deadline_at(at: Instant) u64 { at.nanos().max(1).min(NEVER - 1) }
-
-/// One thread or fiber waiting on a channel: a record on the waiting stack,
-/// linked into the channel's list of receivers or senders under the
-/// channel's lock.  A waker unlinks it and wakes it under that lock, and the
-/// waiter takes the lock again before its frame ends, so no record is woken
-/// after its stack is gone.  A waiter always tries its operation again
-/// after it wakes, before it looks at its deadline, so a wake-up is never
-/// lost to a timeout.
-///
-/// A `select` statement lists one waiter per channel arm (`SelectArm`),
-/// each pointing at its `Select`'s leader waiter (`group`).  Waking an arm
-/// waiter first chooses its arm on the leader (`chosen`, one compare-and-
-/// swap): the first arm to fire wins, and a waker that finds another arm
-/// already chosen skips that waiter and wakes the next one in its list, so
-/// a wake-up is never spent on a select that does not take it.
-pub(package) const Waiter = struct {
-    // `woken` and `chosen` are stored through `&Self` (decision const-interior-mut).
-    const INTERIOR_MUT: bool = true
-
-    next: usize,
-    prev: usize,
-    listed: bool,
-    // A thread waiter's futex word: 0 while it waits, 1 once woken.
-    woken: u32,
-    // The scheduler's `Parker` of a fiber waiter (0: a thread).
-    parker: usize,
-    // A select arm's leader waiter (0: a waiter on its own).
-    group: usize,
-    // The arm this waiter stands for in its select.
-    arm: u32,
-    // A leader's chosen arm plus one (0: none yet); only atomically.
-    chosen: u32,
-    // A select arm's channel lock word and the list it was put in, so its
-    // select takes it out without knowing the element type.
-    lock_at: usize,
-    list_at: usize,
-    // The next arm waiter of the same select (a leader: the first).
-    link: usize,
-
-    /// A waiter for the code running here: this fiber, or this thread.
-    pub fn here() Waiter {
-        Waiter {
-            next: 0,
-            prev: 0,
-            listed: false,
-            woken: 0,
-            parker: current_parker(),
-            group: 0,
-            arm: 0,
-            chosen: 0,
-            lock_at: 0,
-            list_at: 0,
-            link: 0,
-        }
-    }
-
-    fn chosen_word(self: &Self) *mut u32 {
-        // SAFETY: the chosen word, used only atomically while arms are listed.
-        unsafe { @bit_cast(*mut u32, &self.chosen as *u32) }
-    }
-
-    // A leader's chosen arm plus one (0: none yet).
-    fn chosen_arm(self: &Self) u32 {
-        // SAFETY: as in `chosen_word`.
-        unsafe { sys.atomic_load(u32, self.chosen_word(), 1) }
-    }
-
-    // Chooses `arm` on a leader unless an arm was chosen already.
-    fn choose(self: &Self, arm: u32) bool {
-        // SAFETY: as in `chosen_word`.
-        unsafe { sys.atomic_cmpxchg(u32, self.chosen_word(), 0, arm +% 1, 3, 1) == 0 }
-    }
-
-    // Wakes it, or its select for this arm: false when the select already
-    // chose another arm (the caller holds the lock of its list).
-    fn claim(self: &Self) bool {
-        if self.group == 0 {
-            self.notify()
-            return true
-        }
-        // SAFETY: a listed arm's select lives until it takes its arms out,
-        // under the lock the caller holds.
-        unsafe {
-            let g = @bit_cast(*mut Waiter, self.group)
-            if not (*g).choose(self.arm) { return false }
-            (*g).notify()
-        }
-        true
-    }
-
-    /// Now on the waiter's clock, in nanoseconds.
-    pub fn now(self: &Self) u64 {
-        if self.parker == 0 { return mono_ns() }
-        // SAFETY: a fiber waiter's scheduler lives while its fiber runs.
-        unsafe {
-            let p = @bit_cast(*mut Parker, self.parker)
-            let now = (*p).now
-            now((*p).sched)
-        }
-    }
-
-    fn word(self: &Self) *mut u32 {
-        // SAFETY: the futex word, used only atomically once listed.
-        unsafe { @bit_cast(*mut u32, &self.woken as *u32) }
-    }
-
-    // Wakes it; the caller holds the lock of the list it was taken from.
-    fn notify(self: &Self) void {
-        // SAFETY: the waiter is live (it takes that lock before it returns);
-        // its scheduler lives while its fiber is parked.
-        unsafe {
-            sys.atomic_store(u32, self.word(), 1, 2)
-            if self.parker == 0 {
-                sys.futex_wake(self.word(), 1)
-            } else {
-                let p = @bit_cast(*mut Parker, self.parker)
-                let wake = (*p).wake
-                wake((*p).sched)
-            }
-        }
-    }
-
-    // Waits until woken or `deadline` passes; it may return early (a fiber
-    // resumed for another channel), so the caller looks again.
-    fn block(self: &mut Self, deadline: u64) void {
-        if self.parker != 0 {
-            // SAFETY: as in `now`.
-            unsafe {
-                let p = @bit_cast(*mut Parker, self.parker)
-                let park = (*p).park
-                park((*p).sched, deadline)
-            }
-            return
-        }
-        loop {
-            // SAFETY: this waiter's own futex word.
-            if unsafe { sys.atomic_load(u32, self.word(), 1) } != 0 { return }
-            var wait: i64 = 0 - 1
-            if deadline != NEVER {
-                let now = mono_ns()
-                if now >= deadline { return }
-                wait = i64.try_from(deadline -% now) ?? i64.MAX
-            }
-            // SAFETY: as above; a stale wake-up only makes it look again.
-            let _ = unsafe { sys.futex_wait(self.word(), 0, wait) }
-        }
-    }
-}
-
-// A FIFO of waiters (addresses of `Waiter` records), changed only under its
-// channel's lock.
-const WaitList = struct {
-    head: usize,
-    tail: usize,
-
-    fn empty() WaitList { WaitList { head: 0, tail: 0 } }
-
-    fn is_empty(self: &Self) bool { self.head == 0 }
-
-    // Lists `w` at the back, waiting.
-    // SAFETY: under the list's lock; `w` lives until it is removed
-    unsafe fn push(self: &mut Self, w: *mut Waiter) void {
-        // SAFETY: the caller's guarantee; every listed record is live.
-        unsafe {
-            let a = @bit_cast(usize, w)
-            (*w).woken = 0
-            (*w).next = 0
-            (*w).prev = self.tail
-            if self.tail == 0 {
-                self.head = a
-            } else {
-                (*@bit_cast(*mut Waiter, self.tail)).next = a
-            }
-            self.tail = a
-            (*w).listed = true
-        }
-    }
-
-    // Takes `w` out, if it is listed.
-    // SAFETY: under the list's lock; `w` is live and listed here if at all
-    unsafe fn remove(self: &mut Self, w: *mut Waiter) void {
-        // SAFETY: the caller's guarantee; every listed record is live.
-        unsafe {
-            if not (*w).listed { return }
-            let p = (*w).prev
-            let n = (*w).next
-            if p == 0 { self.head = n } else { (*@bit_cast(*mut Waiter, p)).next = n }
-            if n == 0 { self.tail = p } else { (*@bit_cast(*mut Waiter, n)).prev = p }
-            (*w).next = 0
-            (*w).prev = 0
-            (*w).listed = false
-        }
-    }
-
-    // Wakes the first waiter that takes the wake-up (a select that chose
-    // another arm does not: it is taken out and skipped); false: none did.
-    // SAFETY: under the list's lock
-    unsafe fn wake_one(self: &mut Self) bool {
-        // SAFETY: the caller's guarantee; a listed record is live.
-        unsafe {
-            while self.head != 0 {
-                let w = @bit_cast(*mut Waiter, self.head)
-                self.remove(w)
-                if (*w).claim() { return true }
-            }
-        }
-        false
-    }
-
-    // Wakes every waiter.
-    // SAFETY: under the list's lock
-    unsafe fn wake_all(self: &mut Self) void {
-        // SAFETY: the caller's guarantee.
-        unsafe {
-            while self.wake_one() {}
-        }
-    }
-}
 
 // -- Channel(T) -----------------------------------------------------------------------
 
