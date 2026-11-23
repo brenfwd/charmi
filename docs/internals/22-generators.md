@@ -1,4 +1,4 @@
-## Generators (phase 12h unit 2)
+## Generators
 
 `project.read_generators` reads `[[build.generate]]` into `Manifest.generators` (`Generator`, its globs in
 `generator_inputs`).  `generate.run_all` is called by `driver.stage_project` after the features resolve: per

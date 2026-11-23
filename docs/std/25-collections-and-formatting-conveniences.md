@@ -20,6 +20,5 @@ let shown = meta.tag_name(Shape, &shape)                           // "Circle"
 ```
 
 `fmt(..).append_to_bytes(&mut list)` appends to a `List(u8)` (one growth; unchanged on `Err`); a width `name$` is a
-run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C0005 with the fix (D-1784,
-D-1785).
+run-time `usize` variable of the caller (`{:0w$x}`, `{:^w$}`), a non-`usize` one is C0005 with the fix.
 

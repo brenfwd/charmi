@@ -36,8 +36,7 @@ false at the end with nothing appended: one `var line` before the loop,
   `std.meta.ast` builds `Ast(.Expr)` nodes.  A macro documents what it emits
   with the attribute `///` is sugar for: `let d = meta.lit(text)`, then
   `quote { @doc($d) pub const $n = .. }`; a field's doc reads back
-  as `f.doc` on a `T.fields` row (in a `comptime for`).  `std.meta.text` (phase 11p,
-  D-1751): `concat(a, b)`, `fmt("{} at {}", (F, path))` and
+  as `f.doc` on a `T.fields` row (in a `comptime for`).  `std.meta.text`: `concat(a, b)`, `fmt("{} at {}", (F, path))` and
   `name(T)` build `[]u8`s at compile time (no `@comptime_alloc`, no
   `unsafe`); a call runs at compile time wherever it is written.  `fmt`
   shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
@@ -189,7 +188,7 @@ too (`String.init(alloc)`; `String.new` is the old name).
 * **`Map.get(&k) ?&V` lends; `StaticMap.get(k) ?V` copies**: a `StaticMap` holds comptime data, nothing to borrow.
 * **Verbs:** `push` adds at an end (`List`, `PriorityQueue`, `Arena`, `Deque.push_back`/`push_front`), `insert`
   places by index or key (`List.insert(i, x)`, `Map.insert(k, v)` returns the displaced value, `Slab.insert(x)` the
-  new key).  The verbs follow what happens, so they stay (decision: keep; D-3352 item 6): a rename would
+  new key).  The verbs follow what happens, so they stay (decision: keep): a rename would
   break every caller for little gain.
 * **Sorted lists:** `dedup` (also `dedup_by`, `dedup_by_key`) drops each element equal to its predecessor, disposing
   it; `binary_search` (also `_by`, `_by_key`) answers `Found(i)` or `Insert(i)`, the index that keeps the list
@@ -301,8 +300,7 @@ allocators `mem.RawAllocator`s; `str.Str` / `String` a `Format`,
 `fmt("{} ({} bytes)", name, n)`.
 
 The byte buffers these interfaces lend are borrowed for the call only: `io.Writer.write` / `write_all`,
-`io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4,
-D-1722), so `w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
+`io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4), so `w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
 implementation that keeps the buffer is B0103 (copy what you need to keep, e.g. `List(u8).from_slice`).  The
 `std.sys` byte pointers handed to `read` / `write` / `pread` / `pwrite` / `send` / `recv` carry the same promise.
 

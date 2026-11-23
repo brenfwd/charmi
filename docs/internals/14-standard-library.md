@@ -6,8 +6,8 @@
   (4e), `std.testing` (5a), `std.mem` (helpers, `Deinit` / `disposable` /
   `dispose`, `RawAllocator`, `Allocator`, `Box(T)`), `std.heap` (`page()`,
   `Arena`, `FixedBuffer`, `Gpa`, the process allocator) and `std.sys` (Linux
-  `mmap` / `munmap` / `getpagesize`, all `pub(package)`).  Phase 5f
-  adds `std.env` (`Env`, `Caps`, the start-up's `from_os`
+  `mmap` / `munmap` / `getpagesize`, all `pub(package)`).  Also
+  `std.env` (`Env`, `Caps`, the start-up's `from_os`
   / `start_ok` / `start_err`), `std.io`'s concrete streams (`StdioToken`,
   `Stdin` / `Stdout` / `Stderr`, `BufWriter`, `BufReader`, `copy`,
   `read_to_end`, `ErrorKind`), `std.fs` (`Fs`, `File`, `Dir`, `DirEntry`,
@@ -18,10 +18,9 @@
   (libc declarations, Linux constants, `exit_now`) and `std.os` (the
   `IoError`-reporting wrappers, kept out of std.sys so that std.heap does
   not import std.io).
-* **Owners and `?`.** Phase 5f split code that holds handles or
-  containers into an owner, which created and released them, and a
-  worker, which borrowed them and used `?`.  Phase 5.1's
-  `errdefer` removed those splits from std and the examples: an
+* **Owners and `?`.** Code that holds handles or
+  containers needs no split into an owner (which creates and releases them) and a
+  worker (which borrows them and uses `?`): `errdefer` removed those splits from std and the examples; an
   owner declares `errdefer v.release()` after making `v` and uses `?`;
   `main` is `errdefer env.finish()`, `run(&env)?`, `env.finish()`.  The
   user-facing guide is docs/std/index.md.
@@ -38,7 +37,7 @@ lowered and an extern of the other OS is never a symbol of the object.
 Windows (and x86-64 macOS) is F0204 whenever std.sys is in the module graph.
 Only std.event imports the per-OS modules itself (its two backends).
 
-D-256's list, resolved:
+Per-OS facts, resolved:
 
 | Fact | Linux (`std.sys.linux`) | macOS (`std.sys.macos`) |
 | --- | --- | --- |
@@ -92,7 +91,7 @@ examples and std's tests for whoever has one.
   std/sys.charmi's `extern` block; no module-level `var`; every module has
   `test` blocks (tests/unit/test_std_tests.py), run by `charmc test std`.
 * **Allocators** call their backing inside `unsafe { }` (a view call is a
-  callee of every `alloc_bytes`, D-224 (f)); the depth bound is 15 layers.
+  callee of every `alloc_bytes`); the depth bound is 15 layers.
   Stack bound of a chain: the call cycle counts once
   (`unchecked_depths`), so 14 activations of a layer's deepest chain
   (`Allocator.bytes` + `Arena.alloc_bytes`, or + `Gpa.alloc_bytes` +
@@ -105,9 +104,9 @@ examples and std's tests for whoever has one.
   Deque, Slab, PriorityQueue, Map, Set).  Each `X(T)` constructor returns a
   `linear struct` with private fields, the read-only `pub alloc:
   Allocator` stored at `init(alloc)` / `with_capacity(alloc, n)` (no other
-  method takes one), `pub const DISPOSABLE = mem.disposable(T)` and D-233's
+  method takes one), `pub const DISPOSABLE = mem.disposable(T)` and the
   `OWNS_POINTEE`; storage is the `pub(package)` `Buf(T)` (`ptr`, `cap`;
-  `resize` / `free` take the allocator), shared with 5e's `String`.
+  `resize` / `free` take the allocator), shared with `String`.
   Ownership pairs: a plain form guarded by `comptime if not
   mem.disposable(T) { @compile_error(..) }` that disposes what it cannot
   store, and a `try_` form handing it back.  `clear` / `truncate` /
@@ -173,9 +172,9 @@ examples and std's tests for whoever has one.
   `SOL_SOCKET` options, `MSG_NOSIGNAL`, `F_GETFL` / `F_SETFL` /
   `O_NONBLOCK`, glibc's `EAI_*`, `EPOLL*`, `EFD_*`, the network errnos);
   all are the same on x86-64 and aarch64 Linux.  std.net and std.event read
-  them only in their OS-layer / backend functions (the D-348 seam,
-  checked by tests/unit/test_phase6c.py), which is what Phase 6h replaces
-  for macOS (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
+  them only in their OS-layer / backend functions (the seam checked by
+  tests/unit/test_phase6c.py), which the macOS build replaces
+  (`sin_len`, `SO_NOSIGPIPE`, kqueue).  `env.net()` adds the
   `net_tok` field to `Env` and `net` to `Caps`.
 
 ### std.thread, std.sync and `Send` / `Sync`
@@ -184,7 +183,7 @@ examples and std's tests for whoever has one.
   reason): a walk over the parts with a visited set keyed by (uid, query)
   -- a nominal reached again or still being defined counts as `Send` --
   cached per nominal in `kind_cache` ("send" / "sync") when untainted
-  (D-284's rule), depth-limited by `MAX_SEND_DEPTH`.  Raw pointers, `dyn`
+  (per nominal), depth-limited by `MAX_SEND_DEPTH`.  Raw pointers, `dyn`
   views and `ParamType`s are neither; `&T` / `[]T` ask `T.sync`, `&mut T`
   / `[]mut T` ask `T.send`; a linear type is `Sync` only by an override.
   `StructType` / `EnumType` carry `not_send` and the std overrides
@@ -225,7 +224,7 @@ examples and std's tests for whoever has one.
   emptied) must store only loans a scoped closure could hold, else C0005 at
   the first such instruction per loan (`report_inflows`).
 * **The trampoline and P0202**: std.thread's one `@thread_start extern "c"
-  fn thread_main` is a C entry (D-336: it sets the thread's `@recursive`
+  fn thread_main` is a C entry (it sets the thread's `@recursive`
   limit via `charmi:foreign_limit`) that calls `Start.run(packet)` through
   a `fn` pointer.  `thread_start` exempts it from the driver's 64 KiB
   C-caller check and from `callgraph.c_entry_extra`.  The driver checks
@@ -244,14 +243,14 @@ examples and std's tests for whoever has one.
   `fence` (none for Relaxed); `bool` through its byte.  The interpreter
   (`Evaluator.ev_atomic`) performs them on the cell a `VPtr` reaches.
 * **The futex layer** (std.sys): `futex_wait` / `futex_wake` -- on Linux
-  since D-458 a parking lot of 64 POSIX mutex / condition-variable buckets
+  a parking lot of 64 POSIX mutex / condition-variable buckets
   from byte 1024 of `heap.process_state` (16 KiB), made on first use; before,
   `syscall(SYS_futex, FUTEX_*_PRIVATE)` -- the only futex users
   (tests/unit/test_phase6d.py), and the three-state lock
   word `lock_word` / `try_lock_word` / `unlock_word` used by `Mutex`,
   `Channel` and the Gpa's per-heap locks (before, one process
   Gpa lock at byte 1016 of `heap.process_state`).
-  Phase 6h replaces the two bodies for macOS.
+  The macOS build replaces the two bodies.
 * **Handles**: a `JoinHandle(R)` / `ScopedHandle(R)` is `{ tid, start: *mut
   Start, result: usize }` (the slot's address); `Start` (in the packet) holds the `run`
   pointer, the packet address, the `Allocator`, size and alignment.
@@ -309,7 +308,7 @@ examples and std's tests for whoever has one.
   `StorageDead`, which would fold those loans into the receiver's
   pseudo-loan); `check_fiber_store` reports B0101 when such a loan reaches
   SINK.  `Anchor` (and std.thread's `Start`) declare `SEALED_FIELDS`, so
-  `reaches_open_raw` skips them in D-240's target rule.
+  `reaches_open_raw` skips them in the target rule.
 * **Handles stored whole**: `call_stores` collects the arguments
   whose loans their types cannot place (`opaque_args`: a value reaching a
   raw pointer to reference-holding memory, not itself a reference) and
@@ -387,7 +386,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   length limit; `cl_runs` for the code-length RLE) and sends the smallest.
   Room for all the output a call can cause is reserved in `out` first
   (`reserve_for`), so the bit writer never fails.
-* **Made in place (slice 6.1a).**  Both states are boxed with
+* **Made in place.**  Both states are boxed with
   `mem.Box(T).new_zeroed(alloc)` (`pub(package)`; C0005 unless `T` is plain
   data -- booleans, integers, floats, arrays and structs of them -- so zero
   bytes are a valid `T`, and std.compress stays free of `unsafe`), then the few non-zero fields
@@ -469,7 +468,7 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
   tests/unit/test_std_crypto.py.
 * **Visibility.** std.crypto is a subpackage, so it reaches std.sys /
   std.os, and std.env reaches `random.make_random` / `retire_random`,
-  through D-368's rule that all std modules are one package for
+  through the rule that all std modules are one package for
   `pub(package)` (`resolve.same_package` / `is_std_module`; N0101 / N0102
   name the package `std`).
 * **Handles.** Each cipher / key is a `linear struct` whose private field

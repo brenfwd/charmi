@@ -27,7 +27,7 @@ extern "c" {
 - Variadic C functions: `fn printf(fmt: *u8, ...) i32` callable only in `unsafe`.
 - The linker is invoked by the driver: system `cc` (clang preferred) with collected `@link` libraries and `--link-arg` flags.
 - **Static only** (docs/decisions/unassigned/dlopen.md): Charmi never links a shared library besides the platform's C library (glibc in a dynamic Linux build until static becomes the only Linux build; macOS: libSystem only).  `@link(lib)` names a part of the C library (`c`, `m`, `pthread`, `rt`, `util`: nothing more is linked) or a vendored dependency (`crypto`, `ssl`, `sqlite3`: its static archive); any other library in a dynamic build is `F0202` ("would link the system's shared library"), help: build with `--static` and give its static archive (`--link-arg -LDIR`), or vendor it.  A static build takes `-lNAME` from archives only; `dl` (`dlopen`, `dlsym`) is `F0202` everywhere: plugins are linked at build time or run as processes (std.rpc).
-- A `charmi bindgen header.h` tool (Roadmap phase 6) generates `extern` blocks from C headers via libclang, which charmc links statically.
+- A `charmi bindgen header.h` tool generates `extern` blocks from C headers via libclang, which charmc links statically.
 
 ### 7.3 Modules and packages
 

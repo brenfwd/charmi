@@ -10,7 +10,7 @@ source text
   parser.parse_fragment(src, tokens, kind, diags) -> ast.Node | None
       # exactly one `AstKind` `kind` ("Expr", "Stmt", "Block", "Item",
       # "Type", "Pattern") from a token list ending in `eof`, every token
-      # consumed (phase 4e: `Tokens.parse(K)` through
+      # consumed (`Tokens.parse(K)` through
       # macros.parse_tokens, which flattens a `Tokens` value into virtual
       # slots and maps the first diagnostic back to a `ParseError`); phase
       # 4f's splice positions add "Stmts" (block contents: an ast.Block
@@ -36,8 +36,7 @@ source text
       # resolves every inferred error set `f.Error`; evaluates
       # comptime code with comptime.Evaluator over its HIR,
       # after checking its linearity and borrows on CIR lowered for the
-      # checkers only (lower.lower_for_checks, linearity/borrow.check_function,
-      # D-144)
+      # checkers only (lower.lower_for_checks, linearity/borrow.check_function)
       # instances of generics, memoized type
       # constructors, members of constructed types checked once used
       # (lazy), and the pre-check functions of `pub` generics
@@ -104,8 +103,8 @@ continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
 four CIR checkers (linearity, borrow, ranges, callgraph) always all run once lowering
 succeeded. Lowering only runs if sema reported no errors other than the
-no-panic obligations P0101-P0001 it finds while folding constants (decisions
-D-044) and L0006 for a pre-check function:
+no-panic obligations P0101-P0001 it finds while folding constants)
+and L0006 for a pre-check function:
 `driver.OBLIGATION_CODES`, shared with the language
 server), and `hir.HProgram.lowerable` is set: sema clears it when it left
 an error to one of those P005s (a linear element moved out of, or
@@ -118,8 +117,7 @@ language server stop before codegen, so they never report P0202.
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
 Internal failures (Python exceptions inside a stage) are reported as `I0001`
 with the traceback in a note, never as a crash. Nesting deeper than the driver's
-recursion budget (a `RecursionError`) is `I0102`, an implementation limit
-(decisions D-045).  While `compile_file` runs it also raises the cyclic
+recursion budget (a `RecursionError`) is `I0102`, an implementation limit.  While `compile_file` runs it also raises the cyclic
 garbage collector's generation-0 threshold to `driver.GC_THRESHOLD`
 (`tune_collector`; the old thresholds are restored afterwards): the
 compiler's objects live for the whole run, and Python's default made the

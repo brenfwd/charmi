@@ -14,15 +14,15 @@
   the `// expect-exit:` above), each with the leading `// `
   (or `//` for empty lines) removed, joined with `\n`, plus a final newline.
   A file with no `expect-output` block expects empty stdout.
-  Phase 5f adds `// run-args: a b c` (the program's arguments),
+  `// run-args: a b c` (the program's arguments),
   a `// run-stdin:` block (its standard input; /dev/null without one),
   repeatable `// run-env: KEY=VALUE` lines and an `// expect-stderr:`
   block (matched exactly when present).
-  Phase 6a adds repeatable `// c-source: FILE.c` lines: the harness
+  Repeatable `// c-source: FILE.c` lines: the harness
   compiles each file beside the test with `cc -c -fPIC` at the variant's `-O`
   level (and `-g`) into the build directory and links the object through
   `--link-arg` (`Expectations.c_sources`, `c_objects`).
-  Phase 6b adds repeatable `// c-bindgen: HEADER [FLAGS...] -o
+  Repeatable `// c-bindgen: HEADER [FLAGS...] -o
   MODULE.charmi` lines (run, reject and `tests/test` cases): the harness runs
   `charmc bindgen` first (`bindgen_modules`; HEADER relative to the test
   unless absolute), writes MODULE (a relative module path, `c/zlib.charmi`)
@@ -84,16 +84,16 @@
   branch that adds pinned std lines, `uv run python
   tests/anchor_std_expectations.py --base MERGE_BASE` rewrites them (with
   the std they were written against) and `--check` lists them.
-* `// expect-warning: N0205 at line 4 [in FILE]` (run and reject tests,
-  D-106): the reported warnings must equal the expected set (run tests are
+* `// expect-warning: N0205 at line 4 [in FILE]` (run and reject tests):
+  the reported warnings must equal the expected set (run tests are
   built with `--error-format=short`); warning lines carry `// <- N0205`
   markers like errors.
-* `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests,
-  D-1601; `CODE at fn NAME in <std>/FILE: TEXT` for std): the wording.  After the case passes, one more `charmc check` (or
+* `// expect-message: CODE at line N [in FILE]: TEXT` (run and reject tests;
+  `CODE at fn NAME in <std>/FILE: TEXT` for std): the wording.  After the case passes, one more `charmc check` (or
   `build`, for a backend error) prints the human format, and TEXT must be a
   substring of the diagnostic with that code at that line (message, label,
   note or help).  Several per case; each needs a matching expect-error or
-  expect-warning.  Later slices test their error texts this way
+  expect-warning.  Tests check their error texts this way
   (tests/reject/t0202_non_exhaustive.charmi, t0905_beside_errors.charmi).
 * `tests/unit/test_*.py` -- `unittest` modules for individual stages.
   `tests/unit/test_trap_audit.py` is the trap audit: it compiles
@@ -193,7 +193,7 @@ assertions in the unit and LSP tests measure CPU time (`time.process_time`,
 `os.times` for children, `LspClient.server_cpu_time` for the server), never
 wall-clock time, so the parallel run does not make them flaky.
 
-Phase 5a:
+Test blocks and the std test policy:
 
 * `tests/test/**/*.charmi` (and package directories under `tests/test`,
   directives in `src/main.charmi`) -- `test` blocks: run with `charmc

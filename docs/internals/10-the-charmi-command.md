@@ -8,7 +8,7 @@ and `build|run|check|test` through parse_args).  usage.charmi holds the texts: O
 (BUILD_USAGE, RUN_USAGE, CHECK_USAGE, TEST_USAGE; usage_of / usage_line); a usage error prints the error and
 cli.usage_hint (the usage line and ``run `charmi help CMD` ``).  A package's build passes a `Unit` (name, version,
 `target/` path) down run_file / cmd_build / cmd_run / cmd_check to compile_with, which writes the status lines
-(D-2023: `Compiling` when the `build_hits` counter did not move, `Finished`; only when cli.shows_status: not
+(`Compiling` when the `build_hits` counter did not move, `Finished`; only when cli.shows_status: not
 `-q` or `--json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
 events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
 `finished`) on stdout instead of rendering.  The caches are below `$XDG_CACHE_HOME/charmi` (buildcache.root_dir;

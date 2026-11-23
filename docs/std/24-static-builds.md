@@ -27,10 +27,8 @@ Static builds call the C library as dynamic builds do: std has no static-only
 code paths.  std calls the C and POSIX interfaces first -- POSIX `stat` / `fstat`,
 `posix_spawnp`, `pthread_cond_*`, `clock_gettime` -- and a Linux extension only where it
 makes a descriptor close-on-exec atomically (`pipe2`, `accept4`, `SOCK_CLOEXEC`) or is
-the event loop's backend (epoll, `eventfd`); it makes no raw system call (decisions
-D-458).  The LLVM-libc that `tools/llvm_libc_build.py` builds is a pinned commit of LLVM's
-main branch with the patch series `third_party/patches/llvm-libc/` (D-458;
-its README gives each patch's standard and upstream readiness), which adds what main still
+the event loop's backend (epoll, `eventfd`); it makes no raw system call).  The LLVM-libc that `tools/llvm_libc_build.py` builds is a pinned commit of LLVM's
+main branch with the patch series `third_party/patches/llvm-libc/` (its README gives each patch's standard and upstream readiness), which adds what main still
 lacks: `stat` on x86-64 (a configuration fix), `clock_nanosleep`, `posix_spawnp` with
 `posix_spawnattr_*` and POSIX.1-2024's `posix_spawn_file_actions_addchdir` (a failed
 `execve`, `chdir` or file action is an `Err` of the spawn), and `getaddrinfo` /
@@ -69,7 +67,7 @@ limit is exact everywhere.  So files, pipes, sockets,
 
 ### C's `malloc` in static builds
 
-Since phase 7h `env.allocator()` itself is the C library's `malloc` (unless
+`env.allocator()` itself is the C library's `malloc` (unless
 `--leak-check`), so it is served by whatever `--c-malloc` chooses; `heap.page()`,
 `Arena`, `FixedBuffer` and explicit `Gpa`s map pages themselves.  C code calls it too:
 LLVM-libc's own internals (stdio's buffers, `opendir`, `strdup`, `getaddrinfo`,
@@ -120,7 +118,7 @@ through std.sys's parking lot, `pthread_mutex` / `pthread_cond`, which allocate
 nothing), so calls from any thread -- C's own, OpenSSL's, LLVM-libc's TSS destructors
 at thread exit -- are safe, and the first call from any thread at any time works (no
 set-up).  An exported entry needs at most 7.7 KB of stack (the compiler's bound).
-On the 8-thread mixed stress test it is about Scudo's speed since wave 21 (D-2900: the
+On the 8-thread mixed stress test it is about Scudo's speed since wave 21 (the
 classes up to 256 KiB cut its system calls from 12,832 to 225 at 20,000 rounds; it
 was 0.8 s against 0.07 s, 2.8 s with 7g's single lock).  **Not async-signal-safe**: a
 signal handler that calls `malloc` while the interrupted code holds the lock deadlocks

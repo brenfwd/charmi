@@ -93,8 +93,7 @@ every L-code is one L0006 (`precheck_errors`), everything else is dropped;
 then the functions, adding an instance's `instance_notes` to the errors
 found in it (`note_instance_errors`, also in ranges.py).
 `cir.Forget(place)` (pre-check functions only) puts the local into the
-error-suppressing conflict state; the borrow checker ignores it.  Phase 4c
-(D-161): an error linearity.py, borrow.py or ranges.py reports in a
+error-suppressing conflict state; the borrow checker ignores it.  An error linearity.py, borrow.py or ranges.py reports in a
 block with `iterations` (an unrolled `comptime for`) is reported once per
 (code, span, message) of the function, with one note per label, "in the
 `comptime for` iteration `f = x`" (`diagnostics.iteration_notes`, the
@@ -141,7 +140,7 @@ reference-carrying parameter holds its own pseudo-loan EXTERNAL
 (`Loan.param`); storing through a reference that holds one puts the
 stored loans into always-live outside memory (SINK); a call
 may store argument loans through any `&mut` reachable from an argument, at
-any depth (`call_stores`, refined by D-093): every loan the argument holds
+any depth (`call_stores`): every loan the argument holds
 whose place could hold a reference to a stored loan's place receives it,
 outside memory too if a pointee type reachable in the argument could hold
 one (raw pointers count as references to memory of their pointee type
@@ -197,7 +196,7 @@ loans any return may hold, so their local's StorageDead does not report
 them again as B0101, and that first `return`.  One conflict
 (B0001 / B0002 / L0104) is reported per place and source position.  An indirect
 call's `callee` is a read.  A two-phase receiver loan
-(decisions D-048) conflicts only with moves until the call that consumes its
+conflicts only with moves until the call that consumes its
 temporary, where it is checked like a fresh `&mut`.
 The instruction that creates a loan and the instruction that last uses it do
 not conflict with themselves.  A `Ref(mut)` that conflicts with the loan it
@@ -207,8 +206,7 @@ it there (found by replaying the may-hold transfer from the fixpoint).
 A block's entry state keeps only the holders live at its entry (and SINK;
 the borrow checker's `liveness` runs before the may-hold fixpoint): a dead local's loans
 are never read again before it is redefined, so the states stay as small
-as the live references (phase 3b: every runtime index borrows its array,
-D-119).
+as the live references (every runtime index borrows its array).
 Places are named by `linearity.place_name`; `*tmp` of a temporary with a
 `Local.referent` renders as the referent, and a field or element through
 references is written with auto-deref (`r.x`, not `(*r).x`;
@@ -286,8 +284,8 @@ interval (`rel_facts_of`).  Every proven `IndexRef`, `TakeElem` and
 `MakeSlice` (also without a site) gets `Assign.proven` (codegen:
 `inbounds`).
 
-**callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8,
-D-130; run-time roots and reachability):
+**callgraph.py** (spec 5.5, 7.1, 8.1 steps 6 and 8;
+run-time roots and reachability):
 `run_time_roots(prog)` lists the functions run time starts from, in
 program order: `main` and every `@export` function (`Function.is_export`),
 and -- only in a program without `main` (`charmc check` of a library, the
@@ -299,7 +297,7 @@ through their callers) and every function a `pub` constant's value holds
 sema collects from the frozen values, `sema.const_fns`); phase
 5a's test entries -- every checked test (`Function.test_name`) and the
 runner `Program.test_main` -- are roots too, and
-phase 6's thread entries will join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
+thread entries join it.  `mark_reachable(prog, roots)` sets `Function.reachable` /
 `VTable.reachable` to the closure of the roots: a reachable function
 reaches every `Call.func`, every function a `Const` in it holds (an
 address taken counts as reachable without a visible call; frozen static
@@ -364,23 +362,23 @@ two obligations in `check_vector_op`: P0001 for a lane index (`BoundsSite`)
 and P0104 for a scalar shift amount (`OpSite`).  linearity's terminator check
 accepts an `Unreachable` with `hint` (the `unsafe` `hint.unreachable`).
 
-### Phase 5f in the borrow checker
+### Raw memory and `dyn` targets in the borrow checker
 
 `BorrowChecker.call_stores` stores a loan of a place that owns raw memory
 into a reference-holding target only when an argument carrying the loan
 reaches raw memory itself or the target can point into a type reachable
 through such an argument (`carriers_may_point`).
 
-D-265: a target held through a `dyn I` argument receives a store only if
+A target held through a `dyn I` argument receives a store only if
 `borrow.view_may_store` -- the target's type can hold a reference to a type
 reachable in a parameter of one of I's view-callable methods
 (`types.ViewLayout.ref_params`, recorded by `sema.view_layout` with
 `ref_returns` for a method returning reference-holding memory).  So
 `worker(&gpa, w)` with `w = dyn io.Writer(&mut stdout)` leaves `gpa`
 unborrowed.  The "target can point into the stored place" test of a
-mutable target uses `any_can_point` (D-245's place-inside-a-local rule).
+mutable target uses `any_can_point` (the place-inside-a-local rule).
 
-D-266: for a `dyn I` argument the same filter applies to outside memory
+For a `dyn I` argument the same filter applies to outside memory
 (EXTERNAL targets: the holder types are narrowed by `view_may_store`), and
 the stored loans are narrowed by `borrow.view_may_receive` -- a loan is
 stored behind the view only if one of `ref_params` can point into its place
@@ -388,7 +386,7 @@ stored behind the view only if one of `ref_params` can point into its place
 `work(&mut f, w)` with `w: dyn io.Writer` leaves `f: File` unborrowed even
 when some Writer implementer holds a `&mut File`.
 
-### Phase 5b in the checkers
+### Slices and reborrows in the checkers
 
 * `cir.projected_type` of `ProjDeref` on a slice is its element type, so a
   loan `Ref(*s)` on a slice place conflicts with any later use of `s`
@@ -475,7 +473,7 @@ block's `pending` list, the `Assign.proven` values (`set_proven`) and the
 previous transfer recorded, with the entry state it started from
 (`checked_from`).  After the worklist the blocks are walked in reverse
 postorder and each list is applied in order (`apply_checks`: the
-`reported` dedup and D-161's iteration notes run there, as before).  A
+`reported` dedup and the iteration notes run there, as before).  A
 block's last transfer starts from its final entry state, so this is what a
 check pass would do; a block whose final state is another object is
 transferred again (`ranges_rechecks`, 0 on the corpus).  The worklist itself

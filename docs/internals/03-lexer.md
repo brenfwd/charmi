@@ -1,7 +1,6 @@
 ## Lexer
 
-`lex(src, diags, trivia=None)`; with a `lexer.TriviaSink` (the formatter,
-phase 5.2) the comments (`lexer.Trivia`: kind, exact text, span,
+`lex(src, diags, trivia=None)`; with a `lexer.TriviaSink` (the formatter) the comments (`lexer.Trivia`: kind, exact text, span,
 `own_line`, `blank_lines_before`) and the newline count before each token
 are kept too, the tokens unchanged.
 
@@ -48,7 +47,7 @@ are kept too, the tokens unchanged.
   the exact source slice.  `invisible` marks a
   parenthesis made up by a fragment parse for an invisible group; `lex`
   never sets it, and the parser copies it into `ast.Paren.invisible`.
-  Lexer details: decisions D-037; `??` is one
+  `??` is one
   token (longest match, so `x??` is never two `?`), and
   so is `|>` (closure capture bars are unaffected).
   `interface` (4g) and `dyn` (4h) are reserved keywords.
@@ -59,7 +58,7 @@ punctuation that can start with the character (`PUNCT_BY_FIRST`, longest
 first, the order PUNCT3 / PUNCT2 / PUNCT1 gave), then numbers, strings,
 chars, `@` and `\\`; blanks are skipped with `BLANKS_RE`.  `Token` is a
 slotted dataclass (no attribute outside its fields can be set).
-`SourceFile` finds its line starts with `str.find`.  GroupMarker, D-037's
+`SourceFile` finds its line starts with `str.find`.  GroupMarker, the
 raw-string lines and `nl_before` are unchanged; tests/unit/test_phase5i.py
 compared every token stream of the repository with the old lexer's while
 the slice was open; the old lexer was then deleted and its streams for the

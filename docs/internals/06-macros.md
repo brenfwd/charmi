@@ -1,4 +1,4 @@
-## Macros (phase 4f: raw arguments, splicing, hygiene)
+## Macros (raw arguments, splicing, hygiene)
 
 * **Raw arguments** (`sema.BodyChecker.check_raw_group`): an
   `ast.RawGroup` checked against a `comptime Tokens` parameter is an
@@ -85,7 +85,7 @@
   macro whose `quote` wrote the `unsafe` keyword (by the token's context,
   so one an outer macro passed through an inner one is the outer's) --,
   `HFunction.unsafe_blocks`, and `hir.unsafe_sites(prog)` -- the input of
-  Phase 7's `charmi audit`.
+  `charmi audit`.
 * **Tools**: `HProgram.expansions` (call, callee, signature,
   text) and `raw_token_args` for the language server.
 

@@ -1,13 +1,13 @@
 ## Driver and CLI
 
 ```
-charmc build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: phase 7c (D-440..), build/run/check/test
+charmc build [FILE...] [-o OUT] [-O0|-O2|-Os] [-g|-g0] [--emit-llvm[=PATH]] [--emit-deps PATH] [--target TRIPLE] [--main-stack SIZE] [--leak-check] [--error-format=human|short] [--stdlib DIR] [-I DIR]... [--no-cache]   # --no-cache: build/run/check/test
 charmc run [FILE...] [build flags] [-- program args]   # build to a temp dir, exec, forward exit status
 charmc check [FILE...] [--dump-cir] [--emit-deps PATH] [--error-format=...] [--stdlib DIR] [-I DIR]...  # front end + CIR checks, no codegen
-charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]   # phase 5a; --target / --no-run phase 6h
-charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # phase 5.2; see "Formatter"
-charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # phase 7b; see "Audit"
-charmc cache dir|stats|clean   # phase 7c (D-440..); see "Phase times and the build cache"
+charmc test [FILE...|DIR] [--filter TEXT]... [--exact] [--timeout SECS] [--no-run] [build flags but -o]
+charmc fmt [--check] [--error-format=human|short] [FILE|DIR|-]...   # see "Formatter"
+charmc audit [FILE|DIR|std] [--format=human|json] [--target TRIPLE] [--deny-unsafe] [--require-safety] [--no-tests] [--include-std] [--stdlib DIR] [-I DIR]... [--link-arg FLAG]...   # see "Audit"
+charmc cache dir|stats|clean   # see "Phase times and the build cache"
 ```
 
 `cache` is dispatched like `fmt`, before `parse_args`, to
@@ -84,8 +84,8 @@ chooses the main thread's stack, `choose_main_stack`: `--main-stack SIZE` =
 `program_entry`, `main`, with `Result.frame_sizes`; `Result.stack_bound`);
 no executable is linked when it fails.
 
-`--emit-deps PATH` / `--emit-deps=PATH` (phase 4d;
-`driver.Options.emit_deps_path`) makes `compile_file` write a Make-style
+`--emit-deps PATH` / `--emit-deps=PATH`
+(`driver.Options.emit_deps_path`) makes `compile_file` write a Make-style
 depfile once the compile succeeded (`driver.write_depfile`, atomically
 through `embed.write_atomic`; F0201 when it cannot be written; nothing when
 the compile failed): `TARGET: DEP...` from `embed.depfile_text` -- the
@@ -110,7 +110,7 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 
 ### `main(env: Env)`, the start-up and the leak checks
 
-* **`main` forms.** D-016's `pub fn main() i32` / `void` keep their
+* **`main` forms.** The `pub fn main() i32` / `void` keep their
   start-up (the user's `main` has link name `main`).  `pub fn main(env:
   Env) R` (`R` = `void`, `!void`, `E!void`) is an ordinary function:
   `Checker.build_env_start` generates HIR `charmi:env_start(argc: i32,
@@ -182,7 +182,7 @@ none and, on Linux, `-llvm`; `-musl` is F0204 with the help "use `--static`") is
 `Options.target_info` / `target_triple` (F0202 for macOS and Windows).  The build-cache keys include `static`
 (`buildcache.target_parts`, `OPTION_KEYED`); `llvm_libc` reaches only the link, which a hit repeats.
 
-No import check runs after `resolve` any more (phase 7d's `check_static_imports` is gone): `std.crypto` is available
+No import check runs after `resolve` any more (`check_static_imports` is gone): `std.crypto` is available
 in static builds.  The link stage first reports F0202 for the `@link` libraries a static build refuses
 (`refused_static_libs`: `dl`, `ssl`), resolves the libc directory (F0202 "no LLVM-libc for ..." with the build
 command; F0202 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), drops `crypto` from the
@@ -208,7 +208,7 @@ unknown architecture is F0202 in `settle_static`.  `charmc test std --static` ru
 
 **Static-PIE.**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
 `settle_static`) chooses the link only: it is in `buildcache.OPTION_EXCLUDED`, since the object is the same for both kinds.
-Every object is PIC (`create_target_machine`: `reloc="pic"`, amending D-454), and a static build's thread-locals
+Every object is PIC (`create_target_machine`: `reloc="pic"`), and a static build's thread-locals
 (`ModuleGen.thread_local_i64`: `charmi:depth:*`, `charmi:stack_limit`, `charmi:fiber_slot`) are
 `thread_local(localexec)`, so the object has `R_X86_64_TPOFF32` / `R_AARCH64_TLSLE_*` only and never calls
 `__tls_get_addr`; a dynamic build keeps general-dynamic.  The static-PIE link is `CC [--target=T] -static-pie -nostdlib
@@ -219,7 +219,7 @@ as a non-PIE link); `rstart.o` is `codegen.self_relocation_object(triple)`, writ
 `self_relocation_ir` is plain IR: `charmi:self_relocate` walks `_DYNAMIC` (`DT_RELA`/`DT_RELASZ`, `DT_RELR`/`DT_RELRSZ`)
 relative to `__ehdr_start` -- both `external hidden`, NOT weak: a weak one is loaded from the GOT, which is not yet
 relocated -- applies `RELATIVE` entries and RELR words, skips `NONE`, and calls `charmi:rstart_fail` (machine code in
-`.text` like the fiber switch: `write(2, ..)` and `exit_group(127)`, D-391's reason) for anything else;
+`.text` like the fiber switch: `write(2, ..)` and `exit_group(127)`) for anything else;
 `__charmi_rstart` (`"stackrealign"` on x86-64: the ELF entry has `rsp` 16-aligned and no return address) calls it and
 `musttail`-calls `_start`, which finds `argc` where the kernel left it.  The object has only PC-relative and branch
 relocations.  After the link, `staticlink.check_static_pie` (stdlib ELF reader) requires `ET_DYN`, no `PT_INTERP`, a
@@ -356,7 +356,7 @@ Pipeline (`bindgen.generate`):
    block of `comptime if T.size != N { @compile_error(..) }` lines), `@link`, and one extern block.  The text
    is then formatted with `fmt.format_source`; output is written atomically (`write_atomic`) or to stdout.
 
-Mapping table and skip reasons: D-340.  Skip reasons in the output: `long double`, `_Complex`, `__int128`,
+Skip reasons in the output: `long double`, `_Complex`, `__int128`,
 `wchar_t`, a C type the bindings do not know (`_Float16`), an `__asm__` label, a name that is not a Charmi
 identifier (for a function), an empty struct or incomplete enum (opaque), a macro using `__FILE__` / `__LINE__` /
 ..., a wide or NUL-holding string macro, non-UTF-8 tokens, a flexible / zero-length / unknown-length array, a bitfield, a field not at a byte offset, a layout
@@ -378,14 +378,14 @@ name), `closure`, `minimal`, `implied_by`, `known_anywhere`, `arch_knows`,
 `native_cpu` (the only LLVM use).  `__main__.resolve_target_args` reads
 `--target` / `--cpu` / `--target-features` (usage error, exit 2);
 `driver.Options(target_info=)` carries the result and `Options.target()`
-resolves the default lazily.  Phase 6h: `parse_triple` (never raises;
+resolves the default lazily.  `parse_triple` (never raises;
 "" for an unknown arch / OS), `target_supported` over `SUPPORTED`,
 `llvm_triple` (a darwin triple becomes `arm64-apple-macosx11.0.0`, used by
 `codegen.target_triple`), `MACOS_MIN`; the linker gets
 `-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as F0201
 and passes it to `sema.check`; `codegen_options` passes it to `codegen.Options.target`.  testrun.py passes it through to the test build.
 
-Phase 12j (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`):
+The target, project, C-source and test-run commands (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`):
 `charmi target list|add|remove` queries and manages cached LLVM-libc / OpenSSL (`tools/llvm_libc_build.py`,
 `tools/openssl_build.py`) and WASI SDK (`tools/wasi_sdk.py`) installs; cross builds auto-install missing
 runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`F0203`).
@@ -442,7 +442,7 @@ the linker runs; the `build` entry stored after `stage_link` uploads in `buildca
 
 ### Phase times and the build cache
 
-`CHARMI_PHASE_TIMES=<file>` (charmc/src/build/phases.charmi, wired into the driver by D-1870): `driver.compile_file_tests`
+`CHARMI_PHASE_TIMES=<file>` (charmc/src/build/phases.charmi, wired into the driver): `driver.compile_file_tests`
 reads it (`start_phases`; unset: no timers at all), `driver.run_stage` times each pipeline stage as `stage_<name>`
 (`phases.begin` / `end`, exclusive: a nested stage pauses its parent) and the compile appends one JSON line,
 `{"argv", "counters", "stages"}`, keys sorted.  The times are seconds of the monotonic clock (wall time, not CPU: std
@@ -453,8 +453,8 @@ in its own stage, the modules an import reaches during `stage_resolve`, whose ti
 `stage_borrow`, `stage_ranges`, `stage_callgraph`, then for a build `stage_codegen`, `stage_stack`, `stage_object`,
 `stage_link`.  `counters` (`diagnostics.COUNTER_NAMES`, slots `BUILD_HITS` ... `PARSED_FILES`): the build cache's
 `build_hits`, `build_misses`, `obj_hits` and `obj_misses` and `parsed_files`, the files lexed and parsed
-(none on a `build` hit); a counter that is 0 is left out.  charmi0's other counters (the checkers' fixpoint visits,
-D-288) have no `phases.count` call in charmc.  A self-check of charmc (2026-11-11):
+(none on a `build` hit); a counter that is 0 is left out.  charmi0's other counters (the checkers' fixpoint visits)
+have no `phases.count` call in charmc.  A self-check of charmc (2026-11-11):
 
 ```
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
@@ -473,7 +473,7 @@ writes the IR as it is made (`llvmir.Module.write_spilling`).  Compiling charmc 
 (about 1.75 GiB allocated).
 
 The equivalence oracle of a performance change: every corpus file's `check` output and every buildable one's
-`--emit-llvm` sha256, before and after (D-1870 lists the files), plus the bootstrap's stage 2 == stage 3.
+`--emit-llvm` sha256, before and after, plus the bootstrap's stage 2 == stage 3.
 
 **Profiling charmc**.  charmc's functions carry neither frame pointers nor unwind tables (`nounwind`, no
 `uwtable`), so `perf record -g` and `--call-graph dwarf` stop at the first charmc frame and show self time only.  For
@@ -483,13 +483,13 @@ call graphs build a profiling copy from charmc's own IR: `charmc build src/main.
 pinned LLVM's `llc -O0 -filetype=obj --relocation-model=static` and link as `driver.link_in` does (`clang c.o -o
 charmc-fp -pthread -Wl,-z,now -no-pie` plus the chain's `--link-arg` words without the prefix).  Then `perf record
 -F 499 -g charmc-fp check ...` gives full stacks (a self-check: about 50,000 samples, 18 MB).  The copy runs the same
-code as an -O0 build, slightly slower.  The chain's HEAD charmc is -O2 since D-1872: a plain `perf record` of it
+code as an -O0 build, slightly slower.  The chain's HEAD charmc is -O2: a plain `perf record` of it
 still names functions (symbols are kept) but folds inlined callees into their callers; profile the frame-pointer
 copy to see where -O0-level code spends its time, and compare against the -O2 binary for what users pay.
 
 **Build cache** (charmc; relocatable entries 12a2; spec 8.7; the `ast` and `check` namespaces and the checked std of
-charmi0's phase 7c, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
-Below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`; `charmc/` before D-2023): `obj/` and `build/`, `compiler/` (the memoized
+charmi0's, are 12b's: `git show charmi0-seed-1:charmi0/buildcache.py`, `checkcache.py`).
+Below `$XDG_CACHE_HOME/charmi/` (default `~/.cache/charmi/`; `charmc/` earlier): `obj/` and `build/`, `compiler/` (the memoized
 identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never touched); `ast/`, `check/` and
 `std-ast/` are counted and cleaned only.
 
@@ -541,7 +541,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   cheaders' cache (`cheaders/<sha>.json`) keys a fact by the command, the C compiler's include-path variables and the
   stamps of the user's include directories (`search_inputs`), so a header created where the compiler looks first is
   a new key.
-* **Counters.**  `CHARMI_PHASE_TIMES=FILE`: each compile's line (D-1870's stage times; `driver.flush_phases`) also
+* **Counters.**  `CHARMI_PHASE_TIMES=FILE`: each compile's line (the stage times; `driver.flush_phases`) also
   counts `build_hits`, `build_misses`, `obj_hits` and `obj_misses` (`InputLog.counts`); a command whose compiles
   wrote no line through its own `Diagnostics` (`test`, `build --variants`) ends with a line of the sums
   (phases.write_counters).  tests/unit/

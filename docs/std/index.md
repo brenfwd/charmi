@@ -1,8 +1,7 @@
 # The Charmi standard library: a user's guide
 
 The language is specified in docs/spec/index.md; this guide shows how the
-standard library's I/O modules fit together.  Decisions D-255 in
-docs/decisions.md give the details.
+standard library's I/O modules fit together.
 
 <!-- split-docs:toc -->
 ## Chapters

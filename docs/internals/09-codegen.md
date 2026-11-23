@@ -8,7 +8,7 @@
   root reaches, has no symbol in `--emit-llvm` or the object, and the trap
   audit covers exactly what is emitted.  `--dump-cir` still prints every
   lowered function and function table, an unreachable one after a `; not
-  reachable at run time` line (`cir.format_program`; tables: D-209).
+  reachable at run time` line (`cir.format_program`).
 * Every local is an `alloca` in the entry block; run `mem2reg`/`sroa` (new
   pass manager) at all levels but `-O0 -g`, which runs no pass so every
   statement keeps its line-table row; `-O2` runs the full O2 pipeline, `-Os` the
@@ -63,7 +63,7 @@
   (`cir.Assign.proven`), else they are plain; a shift amount is brought to
   the shifted value's width and masked to `bits - 1` unless proven in
   range; divisions never get `exact`; no `llvm.assume`.
-  Phase 3b: GEPs are `inbounds` for constant array elements and
+  GEPs are `inbounds` for constant array elements and
   for `IndexRef` / `TakeElem` / `MakeSlice` the range analysis proved
   (`elem_gep(..., inbounds)`); loads of a `Range(T, lo, hi)` place carry
   `!range !{T lo, T hi}` (`load_place`, `ModuleGen.range_metadata`; none
@@ -86,8 +86,7 @@
 * Static data: a `cir.Const` whose value is a
   `comptime.MemObject` is a pointer to `ModuleGen.static_global(obj)` --
   `.static.N` in order of first use, private, constant, *not*
-  `unnamed_addr` (each has its own address at every optimization level,
-  D-144),
+  `unnamed_addr` (each has its own address at every optimization level),
   aligned like `obj.ty`, its initializer `comptime.static_image(obj)`: the
   bytes of the value in the type's layout (little endian, zero padding) as
   `[size x i8]`, or a packed struct of byte runs and `ptr` relocations (to
@@ -174,7 +173,7 @@
 * `codegen.Options`: `opt_level` (0 or 2, also "s"), `target_triple`
   (default host; only little-endian targets with 64-bit pointers, else
   F0201), `emit_llvm_path`, `debug` (`-g`),
-  `main_stack` (bytes), `target` (phase 5.3: the
+  `main_stack` (bytes), `target` (the
   build's `targets.TargetInfo`; `create_target_machine` passes its
   `llvm_cpu` / `llvm_features`; None is the generic CPU).
 * Float constants: a NaN is written as the hex of the double that holds it
@@ -206,7 +205,7 @@
 `mem.set` `llvm.memset`; `heap.process_state` stores the address of the
 module's `.charmi.process_state` global (`PROCESS_STATE_SIZE` = 1024 bytes,
 zero-initialized, internal, aligned to 16).  A slice reborrow `Ref(*s)` is a
-copy of the slice (`view_of_deref`).  Phase 6f's `crypto.secure_zero`
+copy of the slice (`view_of_deref`).  `crypto.secure_zero`
 (operand a `[]mut u8` slice) is `llvm.memset(ptr, 0, len,
 isvolatile = true)`, which dead-store elimination keeps.
 
@@ -235,8 +234,7 @@ a float-to-integer `Cast` (only lowered after a range test).
   (raw `byval(T)`, `sret(T)`, `align N`, `alignstack(8)`; `apply_c_attrs`).  Extern declarations
   (`declare_extern`), calls to externs and through C pointers (`FunctionGen.c_call`: arguments and results coerced
   through scratch slots, `bytes_slot`, `value_address`) use it.  A slot is `coerce_bytes(size, abi)` bytes: the
-  value's size or its ABI parts', at least 16, rounded to 16 (an AArch64 HFA of four `f64` needs 32,
-  D-386 -- the 16-byte slots lost its last members).
+  value's size or its ABI parts', at least 16, rounded to 16 (an AArch64 HFA of four `f64` needs 32).
 * C entries: `ModuleGen.c_entry(fn)` declares the wrapper -- `@sym` (external) for an export, internal
   `@"charmi:c:<name>"` for a callback -- and `CEntryGen` fills it: `charmi:foreign_limit` when the program has
   `@recursive` functions, rebuild the Charmi arguments, call the internal Charmi function, return the C way.  A

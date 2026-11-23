@@ -225,5 +225,5 @@ const Handshake = packet {
 }
 ```
 
-**Implementation notes (from `charmi0`, kept by `charmc`):** the lexer emits `Group` tokens only for brace groups in argument position (after `(` or `,` in a call, or directly after a call's `)`); everywhere else braces are parsed normally. The parser stores such arguments as `RawGroup(tokens, span)`; the checker converts them per the table above once the callee's signature is known. The comptime interpreter needs `Tokens`, `Ast`, and `quote` as built-in value kinds. Macros are Roadmap phase 4.
+**Implementation notes (from `charmi0`, kept by `charmc`):** the lexer emits `Group` tokens only for brace groups in argument position (after `(` or `,` in a call, or directly after a call's `)`); everywhere else braces are parsed normally. The parser stores such arguments as `RawGroup(tokens, span)`; the checker converts them per the table above once the callee's signature is known. The comptime interpreter needs `Tokens`, `Ast`, and `quote` as built-in value kinds.
 

@@ -72,7 +72,7 @@ compiler's stages; a library should not copy that shape.
 
 *Look for:* `match r { Ok(_) => {}, Err(_) => return Err(X) }`, `Err(e) => return Err(ConnError.Io(e))`, and
 per-module adapter functions whose only job is to wrap one error into another (`fn oom(r: AllocError!void)
-Abort!void`, `fn proto(e: ProtoError) ConnError { .Proto(e) }`; before phase 11f charmc had 27 `fn oom*` adapters
+Abort!void`, `fn proto(e: ProtoError) ConnError { .Proto(e) }`; before `@from` charmc had 27 `fn oom*` adapters
 and 3,124 `oom(..)` calls).
 
 *Write:* mark the wrapping variant `@from` (rule E1); then `?` and `Err(e)` lift the lower error, and the adapter
@@ -171,7 +171,7 @@ sites read as the data access they are.
 ### E5. `defer x.deinit()` right after acquiring; `errdefer` only when success must not release
 
 *Look for:* the same `x.deinit()` written before several `return`s or `continue`s (265 charmc functions released a
-value on two or more exits before phase 11c); cleanup cascades where each early return repeats the previous one's
+value on two or more exits before `errdefer`); cleanup cascades where each early return repeats the previous one's
 releases plus one; an `errdefer x.deinit()` paired with a tail `x.deinit()`; a function split into an owner and a
 worker only so that the worker can return early.
 
@@ -415,7 +415,7 @@ match &mut self.dec {
 }
 ```
 
-Since D-1630 the empty-armed `match` is an `if` with an `is` test; a chain flattens the nesting (O3):
+The empty-armed `match` is an `if` with an `is` test; a chain flattens the nesting (O3):
 
 ```charmi
 // before
@@ -446,7 +446,7 @@ a free struct holding a raw handle (`fd: i32`) that must be closed.
 handle, a lock guard, an unanswered request (`linear struct { id: u32 }`, spec 4.5).  Plain data (ids, spans,
 numbers, views) stays free.  A linear type that std containers may destroy declares `pub const DISPOSABLE = true`
 with `deinit(self: Self) void` (spec 4.8).  The canonical `deinit` is the one the language server generates
-(D-1861: "Generate `deinit`"): one `let T { a, b: _, c } = self` (free and `&` fields bound to `_`), then the linear
+("Generate `deinit`"): one `let T { a, b: _, c } = self` (free and `&` fields bound to `_`), then the linear
 fields released in reverse declaration order, so a field added later fails to compile until it is released.
 
 *Why:* linearity is a promise to the reader that the value must be handed on or released; on plain data it is
@@ -539,7 +539,7 @@ fn add_time(self: &mut Self, name: u32, secs: f64) Abort!void {
 }
 ```
 
-*Sub-struct pattern (D-1740: disjoint-field receivers `self: &mut Self.{a, b}` were measured and rejected):* when a
+*Sub-struct pattern (disjoint-field receivers `self: &mut Self.{a, b}` were measured and rejected):* when a
 method must hold a borrow of one field (`for p in self.players.as_slice()`) while calling a `&mut self` helper that
 touches others, move the fields the helper uses into their own struct and call it through that field.  A method call
 on `self.outbox` borrows only `outbox`:
@@ -571,8 +571,7 @@ reference or slice) are for short-lived helpers: a formatter (`TyName`, S1), an 
 (`Reader.of(buf.as_slice())`), `Str`.
 
 *Why:* ids survive pushes to their arena and cost four bytes; a view cannot be returned unless it borrows from
-one parameter (B0102).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body
-(D-1720), so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
+one parameter (B0102).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body, so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
 `@noescape` promises do the same (`io.Writer.write`, `io.Reader.read`).  Use a view when the data
 lives no longer than the struct; ids when it outlives the call that made it.
 
@@ -585,7 +584,7 @@ csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
 are extending (std containers keep it in a read-only `pub alloc` field; `xs.new_like()` is an empty container of
 `xs`'s type on it).  `main` gets it from `env.allocator()` (the platform's malloc, or the checking Gpa under
 `--leak-check`).  Use an `Arena` only for a batch of allocations freed together (a per-request or per-function
-scratch arena that is `reset`), never as the allocator of a whole long run (D-1360: charmc's one arena per compile
+scratch arena that is `reset`), never as the allocator of a whole long run (charmc's one arena per compile
 kept every regrown list and scratch buffer until exit, 6.1 GB peak; the process allocator gives 1.27 GB).
 
 ```charmi
@@ -672,8 +671,7 @@ const CType = enum {
 *Why:* each kind carries exactly its data (no `count` on an `Int`), a new kind is a compile error at every `match`
 that forgot it (T0202), and the codes no longer need comments.
 
-A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`,
-D-1680), not a table of names searched with `mem.eql`.
+A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`), not a table of names searched with `mem.eql`.
 
 *Wire codes:* see D2 for kinds that are also wire numbers.
 
@@ -1221,8 +1219,7 @@ A program's own options are such a struct too: `std.cli` reads it from the comma
 accessor next to a read through the field (`bc.v().dead_foreign = bc.v.dead_foreign +% 1`).
 
 *Write:* fields of a linear struct are read-only outside the module.  When other modules may change a field
-freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `pub mut` and let them use the field
-(D-1690); keep a method when a change must keep an invariant (`list.push`, `ds.report(..)` rather than
+freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `pub mut` and let them use the field; keep a method when a change must keep an invariant (`list.push`, `ds.report(..)` rather than
 `ds.errors.push(..)`), and keep the field plain `pub` (or private) then.
 
 ```charmi

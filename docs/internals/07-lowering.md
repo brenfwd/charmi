@@ -10,10 +10,9 @@
   argument is a place holding a `&mut`: lowered as a reborrow
   `tmp = Ref(place.deref(), mut=True)` and `Move(tmp)`.
 * Method-call receivers: sema gives `HAddrOf(receiver)` (or the `&mut`
-  place itself, reborrowed per D-006). Lowering evaluates and borrows the
+  place itself, reborrowed). Lowering evaluates and borrows the
   receiver first, left to right, as a two-phase `Ref` (`two_phase=True`
-  when mutable) that the borrow checker activates at the call (decisions
-  D-007).
+  when mutable) that the borrow checker activates at the call.
 * `if`/`match`/`and`/`or` join blocks get `merge_span`; loop headers get
   `loop_span`; the exit block of a `loop` with breaks gets `merge_span = loop
   keyword`.  `??` needs nothing of its own: its `HMatch` lowers to
@@ -55,7 +54,7 @@
   scrutinee carry its span.  `HIndexGet` / `HSliceGet` / `HIntConvert` /
   `HCheckedArith` become explicit range tests around `IndexRef` /
   `MakeSlice` / `Cast` / `OverflowOp`, joined into an option temporary.
-  Phase 3a: an integer `+ - * / % << >>` or negation from
+  An integer `+ - * / % << >>` or negation from
   the source carries a `cir.OpSite` (`lower.op_site`: the operator token,
   the operator as written -- `+=` for a compound assignment -- and sema's
   help), its no-panic obligation for the range analysis; operations
@@ -120,7 +119,7 @@
   `lower_program` lowers `HProgram.prechecks` with `lower_for_checks` into
   `cir.Program.prechecks` and checks that every link name is unique
   (`check_link_names`, I0001); `cir.Function.instance_notes` /
-  `debug_name` come from the `HFunction`.  D-153: `hir.HTypeOp` /
+  `debug_name` come from the `HFunction`.  `hir.HTypeOp` /
   `HDynCall` (comptime code only) use their operands and are an opaque
   `type` `Const`; `p.read()` (`HDeref.raw_owned`, no place) is one `Assign`
   marked `raw` moving the pointee into a temporary (`lower_raw_read`), and
@@ -196,7 +195,7 @@
 * An `HErrDefer` appends a `ScopeEntry` with
   `errdefer` set.  `exit_scopes(depth, span, error_exit)` lowers it only
   at an error exit (`lower_return` passes `HReturn.error_exit`, which sema
-  sets on D-071's `?` / `try` returns, `return Err(..)` and `return None`
+  sets on `?` / `try` returns, `return Err(..)` and `return None`
   of a `?T` function), in the same backwards walk as the defers
   (`lower_errdeferred`): `ErrDeferBegin(id, places)` (the `named` places
   lowered) ends the current block with a `Goto` to a fresh block, the
@@ -220,8 +219,7 @@
   (`hir.is_internal_local`) becomes a `"user"` local without a name (the
   checkers call it a temporary), or, when a `let` moves a user local (or a
   field of one) into it, takes that local's name and declaration span
-  (`name_internal_local`, as `hold_in_scope` does for call arguments,
-  D-049).
+  (`name_internal_local`, as `hold_in_scope` does for call arguments).
 * `ProgramContext.vtable` makes one `cir.VTable` per
   `hir.HVTable` (in `HProgram.vtables` order, before the functions are
   lowered; `table_const` turns each constant into a `cir.Const`).
@@ -229,7 +227,7 @@
   a `&mut` place is reborrowed, then `MakeView(ref, table, ty)`; the table
   is None for an incomplete `HVTable` only when `ProgramContext.
   errors_reported`, the program then being checked but never compiled,
-  D-205, else LowerError);
+  else LowerError);
   `HCallView` is `lower_call_view`: `view_value` reborrows a mutable view
   place as `Ref(*w, mut)` into a view-typed temporary (a two-phase receiver
   for a `&mut Self` method; `ref_into_temp` accepts a view type), copies a
@@ -243,7 +241,7 @@
   with no predecessors (dropped from `reachable_blocks`).
 * Evaluation order, temporaries and the remaining details (receiver
   detection, scoped holders for pending linear temporaries, `and`/`or`
-  merge span from `HBinary.op_span`): decisions D-043.
+  merge span from `HBinary.op_span`).
   `tests/unit/test_lower.py` has an invariant checker (`Verifier`) for the
   protocol that every lowered function is run through.
 

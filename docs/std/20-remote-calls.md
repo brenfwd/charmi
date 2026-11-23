@@ -1,6 +1,6 @@
 ## Remote calls: `std.rpc` (slices R1, P1, A1)
 
-A service is declared once, as a struct of function types; the server's dispatcher, the typed client call, the wire envelope and the access policy are derived from it by comptime reflection (as `std.wire` derives codecs).  R1 ships the in-process transport (every call is still encoded to bytes and decoded: the codec, limits and policy are exercised exactly as a network would); P1 adds the byte-stream transports (TCP, unix sockets) under a pipe stack and the `Security` seam; A1 adds mTLS with a generated per-user dev CA (the default); R2 adds deadlines and cancellation; streams are a later slice of D-3397.
+A service is declared once, as a struct of function types; the server's dispatcher, the typed client call, the wire envelope and the access policy are derived from it by comptime reflection (as `std.wire` derives codecs).  R1 ships the in-process transport (every call is still encoded to bytes and decoded: the codec, limits and policy are exercised exactly as a network would); P1 adds the byte-stream transports (TCP, unix sockets) under a pipe stack and the `Security` seam; A1 adds mTLS with a generated per-user dev CA (the default); R2 adds deadlines and cancellation; streams come later.
 
 ```
 import std.rpc

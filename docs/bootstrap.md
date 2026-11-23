@@ -14,7 +14,7 @@ output no longer depends on which compiler produced the compiler.
 ## Prerequisites
 
 * Python 3.12 and [uv](https://docs.astral.sh/uv/) for the test drivers.
-* LLVM 22.1 with its static component libraries, found by `tools/llvm_config.py` (D-470: `CHARMI_LLVM_CONFIG`,
+* LLVM 22.1 with its static component libraries, found by `tools/llvm_config.py` (`CHARMI_LLVM_CONFIG`,
   `llvm-config-22` on PATH, or `~/.local/opt/llvm-22`).  The reference host uses upstream 22.1.0.
   `CHARMI_LLVM_FALLBACK=21` takes 21.1.8 instead.  `charmc` links LLVM statically through the `--link-arg` words
   printed by `tools/llvm_config.py --link static`.
@@ -114,8 +114,8 @@ sh bootstrap/wasm_bootstrap.sh --runtime wasmtime   # the same with wasmtime, wh
 
 It needs a C compiler (`$CC`, default `cc`), `sh`, `gzip`, `git`, clang (`$CLANG`, default the one beside
 llvm-config) and LLVM 22's static libraries (`$LLVM_CONFIG`).  Run it in a memory-capped scope (CLAUDE.md): stage 0
-takes about 3 GB.  The seed's linear memory must stay inside wasm32's 4 GiB: a seed of charmc after D-1964 compiles
-itself in 2,831 MiB of it (576 MiB of stack), one of 1c6d0a11..ab1036a1 in up to 3,627 MiB (before D-1964 the
+takes about 3 GB.  The seed's linear memory must stay inside wasm32's 4 GiB: a seed of charmc from the wasmswitch change on compiles
+itself in 2,831 MiB of it (576 MiB of stack), one of 1c6d0a11..ab1036a1 in up to 3,627 MiB (before it the
 seed could not be refreshed past 1c6d0a11).  `CHARMI_MEM_STATS=1` (`--env` for the interpreter) shows the
 allocator's peak per stage.
 
@@ -176,7 +176,7 @@ deterministic (`--twice` builds twice and compares), and `git checkout COMMIT &&
 
 Stage 1 is the seed's commit, so the seed has to compile only its own source; what must keep working is stage 1
 building HEAD, which the rule above guarantees: `charmc/` and `std/` use only what the seed's commit accepts, and a
-new construct refreshes the seed.  The seed must fit wasm32's 4 GiB while it compiles itself: until D-1964
+new construct refreshes the seed.  The seed must fit wasm32's 4 GiB while it compiles itself: until the wasmswitch change
 it did not (docs/backlog.md "wasmswitch").  The seed of 16989ce1 compiles itself in 2,835 MiB of linear
 memory (576 MiB of it stack; the allocator's peak 1,748 MiB, at the end of `lower`): 1.2 GiB to spare.  Refresh it
 from master (phase A's commit `A`, "The rule" above; `./x seed-step` runs the steps below):
@@ -215,5 +215,5 @@ stage 3 still holds within that build, since both stages link the same LLVM.
 
 ## Measurements
 
-See D-1361 for the first fixed point (2026-11-08), D-1363 to D-1365 for the -O2, -g, moved-checkout and
+The first fixed point (2026-11-08) and the -O2, -g, moved-checkout and
 repeated runs and their wall times and memory.

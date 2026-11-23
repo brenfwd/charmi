@@ -1,7 +1,6 @@
 ## Sema (resolve + sema)
 
-* **Source roots and the search path** (`project.py`,
-  D-101).  `find_manifest` walks up from a directory to the nearest
+* **Source roots and the search path** (`project.py`).  `find_manifest` walks up from a directory to the nearest
   `charmi.toml`; `read_manifest` reads it with `tomllib` into a `Manifest`
   (`name`, `version`, `main`, `roots`, `path_entries`; K0001 for bad
   values, a note for ignored keys); `make_search_path` builds the
@@ -105,19 +104,17 @@
   `resolve.link_name`), `imports` and `graph` (`ModuleGraph`: `search`,
   `modules`, `by_module_path`, `by_real_path`, `entry_main`).  Every
   `Symbol` has `module` (its `ModuleScope`), `is_pub` and `pub_package`.
-  `lookup_unqualified(ms, name)` is the Java lookup of D-105 (declarations
+  `lookup_unqualified(ms, name)` is the Java lookup (declarations
   and module imports, then single items, then on-demand candidates, which
   never supply a built-in type or variant name: `is_builtin_name`);
-  `visible_from(sym, ms)` / `same_package` the visibility of D-086 /
-  D-104.  Local scopes are handled in sema while walking bodies
+  `visible_from(sym, ms)` / `same_package` the visibility rules.  Local scopes are handled in sema while walking bodies
   (shadowing allowed for `let`).
 * Phase-2d sema: one `Checker` checks every module of the
   graph in phases (all constants, then T0502/T0504, then all signatures, then
   all bodies).  `Checker.scope` is the *current module*; `eval_const`,
   `declare_fn`, `declare_extern` and `check_fn_body` switch to the symbol's
   module (`enter`/`leave`).  Every unqualified module-level name goes
-  through `Checker.lookup_name(name, span)` (phase 2.1:
-  `resolve.lookup_unqualified`; N0204 once per use of an ambiguous
+  through `Checker.lookup_name(name, span)` (`resolve.lookup_unqualified`; N0204 once per use of an ambiguous
   on-demand name, which is then an `ErrorSymbol` that every site treats
   as already reported, like a failed single-item import; as the base of a
   path, `import_of` treats it as an unresolved import, so `util.T` is
@@ -129,11 +126,10 @@
   it (N0001, N0101), and every name position handles `util.x`: values and
   calls (`symbol_value`, `check_module_call`), types (`type_path`,
   `eval_type`, `symbol_type`; a module as a type or value is N0007),
-  constant patterns (`check_module_const_pat`).  Visibility (D-086,
-  D-104): `visible(sym)` (`resolve.visible_from`: `pub`, or
+  constant patterns (`check_module_const_pat`).  Visibility: `visible(sym)` (`resolve.visible_from`: `pub`, or
   `pub(package)` in the same package directory -- `resolve.same_package`;
-  every standard-library module is one package, `resolve.is_std_module`,
-  D-368), `check_assoc_visible`
+  every standard-library module is one package, `resolve.is_std_module`),
+  `check_assoc_visible`
   (associated items, methods),
   `field_visible` (N0102 for field reads, patterns, struct literals with
   a private field, or a literal of a field-less struct of another
@@ -149,8 +145,7 @@
   (`check_variant_visible`).  Externs of
   different modules naming one C function must have identical signatures,
   raw pointers of any pointee agreeing (`check_extern_names`,
-  `types.same_c_abi_type`: F0105; an extern `main` is N0002).  L0103 (D-087,
-  D-104): `BodyChecker.owns(t)` is "the current module defines `t`, or `t`
+  `types.same_c_abi_type`: F0105; an extern `main` is N0002).  L0103: `BodyChecker.owns(t)` is "the current module defines `t`, or `t`
   is `pub destructure`, or `t` is `pub(package) destructure` and the
   current module is in its package" (`types.StructType/EnumType.module`
   is the defining `ModuleScope`).  Only the entry module's `main` is
@@ -338,9 +333,9 @@
   for field access, unsafe checking (F0001), constant folding and the
   arithmetic obligations no range can discharge (P0102 for a constant zero
   divisor, P0103 for constant `MIN / -1`, P0104 for a constant shift amount
-  outside `[0, bits)`; decisions D-114 -- the range analysis on CIR
+  outside `[0, bits)`; the range analysis on CIR
   handles every other P0101-P0104), constant-index proofs (P0001),
-  L0103 and L0106.  Phase 3a: an arithmetic `HBinary` keeps its `op_span`,
+  L0103 and L0106.  An arithmetic `HBinary` keeps its `op_span`,
   and one from a compound assignment the operator written (`compound`)
   and the help line naming `v = v +% a` (`help`); `saturating_*`,
   `shl_wrapping` / `shr_wrapping`, `min` / `max` / `clamp` are
@@ -431,7 +426,7 @@
   nothing more; a `max_depth` that failed so counts as 1, so the call graph
   sees a breaker (no cascading P0201).  `HFunction.name_span` is the declared
   name.
-* Phase 4a (comptime; `charmi0/comptime.py`, spec 8.1 step 4,
+* Comptime (`charmi0/comptime.py`, spec 8.1 step 4,
   8.4).  **The interpreter** (`comptime.Evaluator`) walks sema's typed HIR
   with an explicit frame stack (`Frame`: bound locals, a stack of live
   objects and pending `defer`s); control flow and failures are
@@ -469,8 +464,8 @@
   comptime-only functions, `@set_eval_quota`) call `finish_comptime`
   directly.  `Checker.comptime_body` / `comptime_set_variant` are the
   interpreter's host interface (bodies checked on demand, T0002 for one
-  being checked; phase 4b adds `memoized` / `memo_entry` / `memo_start` /
-  `memo_finish` / `make_nominal`, and D-153 `option_of` / `result_of` for
+  being checked; also `memoized` / `memo_entry` / `memo_start` /
+  `memo_finish` / `make_nominal`, and `option_of` / `result_of` for
   `HTypeOp` and `dyn_instance` for `HDynCall`).  A constant's value is a `resolve.ConstValue` (kind
   "value" for aggregates, references, slices, `fn` values;
   `Checker.const_value_hir` makes an aggregate's uses the place
@@ -561,7 +556,7 @@
   `instance_chain_notes`) and `note_instance` (`note_instance_errors`).
   `HProgram.structs` / `enums` leave out pre-check-only and comptime-only
   types; `HProgram.prechecks`, `constructed`, `type_calls` are new.
-* Phase 4b review.  **Pre-check context**: `begin_precheck` /
+* **Pre-check context**: `begin_precheck` /
   `end_precheck` raise `Diagnostics.precheck_depth`, so what is reported
   then is `Diagnostic.precheck` (what `precheck_errors` maps or drops);
   real work the pre-check causes runs between `begin_real` / `end_real`
@@ -631,7 +626,7 @@
   branch's own bindings on top of `BodyChecker.scope`): names in value
   and type positions (`value_name`, `type_name`, `untaken_builtin_name`),
   module paths and the item at their end (`path`, `module_path`, with
-  `Checker.check_visible`; D-178's fully qualified paths by
+  `Checker.check_visible`; fully qualified paths by
   `resolve.import_by_path`), builtins, `Self` / `@This()`, macro callees
   (a struct-literal-shaped macro call keeps its group: `macro_struct_lit`,
   with `callee_target` / `member_target` finding the function a callee
@@ -648,8 +643,8 @@
   follow the taken branch's: N0006 for `!a`, T0201 for a bare enum-pattern
   name, N0005 for a comptime local type named in its own initializer
   (bound "pending" by `type_local`) and for a constant whose value is no
-  type (`scalar_const_kind`; a module-level one by the value phase 2
-  computed).  `Checker.resolve_untaken`
+  type (`scalar_const_kind`; a module-level one by the value the resolve
+  phase computed).  `Checker.resolve_untaken`
   points `Checker.diags` at a scratch sink for the walk and keeps its
   errors once per (code, place) of the program (`untaken_errors`,
   `diag_place`), so no pre-check drops them and no instance or iteration
@@ -676,7 +671,7 @@
   `precheck_body` turns into "report nothing, check nothing on CIR"),
   `comptime_bytes` (a comptime-known `[]u8`).  For tools:
   `HProgram.reflect_uses`, `this_uses`, `compile_errors`.
-* Phase 4c review.  `Checker.reflect` answers `linear` / `view` of
+* `Checker.reflect` answers `linear` / `view` of
   a type being defined only when final (`reflect.defining_part`, else
   T0002), and reports T0504 (`report_too_large`) for a type larger than
   `isize.MAX`; `method_names` decides `Decl.is_method`, and
@@ -714,7 +709,7 @@
   outside every root inside it -- the package directory or the module's
   own root (`embed.package_boundary`); otherwise its source root alone
   (`embed.root_boundary`: no `charmi.toml`, a root outside the package or
-  below a nested `charmi.toml` -- `embed.nested_manifest`, D-209 -- the
+  below a nested `charmi.toml` -- `embed.nested_manifest` -- the
   `std` root; an entry file outside every root: its real directory).  A
   module whose real path is outside its boundary embeds nothing; one in
   `EmbedSession.unsaved`, an editor buffer without a file, neither; and
@@ -738,7 +733,7 @@
   attempted` lists every real path asked for (also failed ones and links
   leading out of the root); `embed.FileCache` lets the language server
   keep bytes across sessions.
-* Phase 4e (`Tokens`, `Ast(K)`, `quote`; `charmi0/macros.py`).
+* Macros (`Tokens`, `Ast(K)`, `quote`; `charmi0/macros.py`).
   **Code values in the interpreter**: `macros.MTok` /
   `MGroup` / `MTokens` / `MAst`; `macros.canonical` (instance keys, through
   `comptime.canonical_text`) covers everything observable -- kind, text,
@@ -809,7 +804,7 @@
   `Checker.create_interface` (from `compute_const`, `make_nominal`) makes a
   `types.InterfaceType` -- nominal, a `type` value of kind `Interface`,
   with `module`, `env`, `exported` / `package_exported` -- binds the
-  constant's value to it first (phase 4h review: its own member
+  constant's value to it first (its own member
   signatures may name its view), evaluates its
   embeddings (`eval_type_inner`, which returns
   interfaces; N0005 for a non-interface, T0002 "embeds itself" for an
@@ -987,7 +982,7 @@
   `reflect.applies` says so; `eval_type_inner` / `type_path` take `T.child`
   as a type; a constrained parameter has only `reflect.SPEC_MEMBERS`.
 * Functions are checked lazily from `main` and `pub` items (spec 8.1); in
-  checkpoint 1 simply check every function in the file (phase 2d: in every
+  checkpoint 1 simply check every function in the file (in every
   module of the program).
 
 ### Mutable slices and run-time intrinsics
@@ -1007,8 +1002,8 @@
   `check_runtime_intrinsic` checks each call against the fixed signature
   (F0001 for the unsafe ones) and makes an `hir.HIntrinsicCall(name, args,
   type_arg)`.  Their symbols are not lowered (`check` skips them when it
-  collects the program's functions).  Phase 6f adds the safe
-  `crypto.secure_zero(buf: []mut u8) void` (std.crypto.ct).
+  collects the program's functions).  The safe
+  `crypto.secure_zero(buf: []mut u8) void` (std.crypto.ct) is one.
 
 ### numeric members, conversions and math intrinsics
 

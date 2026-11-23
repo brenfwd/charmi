@@ -70,6 +70,6 @@ float sum: 0.875
   rejected, as it is for integers whose overflow cannot be ruled out ([no-panic arithmetic](14-no-panic-arithmetic.md)).
 - Comparisons give a mask: `count()`, `all()`, `any()` and `select(a, b)`.
 - `simd.sum` on floats gives the same result on every CPU and optimization level, so tests can compare it.
-- `import std.target` and `@target_features("avx2")` select wider vectors; see [`std.md`](../std/09-vectors-and-simd.md#vectors-and-simd-phase-53).
+- `import std.target` and `@target_features("avx2")` select wider vectors; see [`std.md`](../std/09-vectors-and-simd.md#vectors-and-simd).
 
 Previous: [Compression](41-compression.md) | [Index](README.md) | Next: [Event loop](43-event-loop.md)

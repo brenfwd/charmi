@@ -1,4 +1,4 @@
-## Stream pipelines: `std.pipe`
+## Stream pipelines: `std.pipe` (phase 11y)
 
 A connection is a stack of layers, lowest first: **byte layers** (a stream cipher) transform the byte stream,
 **one framer** cuts it into frames, **frame layers** (compression, a checksum, an AEAD record) transform whole

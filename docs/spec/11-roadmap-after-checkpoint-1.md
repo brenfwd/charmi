@@ -181,7 +181,7 @@ Moved on 2026-11-01: the Minecraft server that was planned here as a benchmark w
 - [ ] Windows target, WebAssembly target.
 - [x] Getting-started documentation (`docs/getting-started.md`) and removal of stale `docs/llm.md` (user decision `cce61cd3`): concise "Charmi for Rust developers" mapping moved into `docs/getting-started.md` (11v), with runnable examples checked by CI.
 - [ ] Language reference and tutorial.
-- [x] Port the language server and formatter to `charmc` (tooling lane 2026-11-09: `charmc fmt` D-1410, `charmc lsp` D-1450..; docs/lsp.md, editors/vscode starts `charmc lsp`).
+- [x] Port the language server and formatter to `charmc` (tooling lane 2026-11-09: `charmc fmt`, `charmc lsp`; docs/lsp.md, editors/vscode starts `charmc lsp`).
 
 ### Ergonomics
 
@@ -214,7 +214,7 @@ Starts when the feature freeze ends, after the post-bootstrap cleanup. It fixes 
 - [x] 11y. Stream pipelines (`std.pipe`): byte, frame and message layers composed in typed order (ciphers, framing, compression, translation), switched on mid-stream at a packet boundary, bounded and secure by default.
 - [x] 11z. Network demos on `std.wire` and `std.pipe`: minimal HTTP/1.1, WebSocket and DNS servers and a port of the protobuf example, proving the two modules fit protocols other than Minecraft's.
 - [x] 11aa. Language-server quick fixes and code generation (`docs/checklists/phase11aa-lsp-fixes-codegen.md`): structured diagnostic fixes (`--error-format=json`), `charmc fix` / `charmi fix` (`--dry-run`) across files, packages and workspaces, linearity and borrow quick fixes (`defer`, `errdefer`, release before exit, `?T`, tuple patterns, duplicate/borrowed release removal, borrow/clone), recursive and fallible `Generate deinit` (`std.meta.release_fields`, containers, enums with tuple payloads), interface/match/struct/import/wire/format/hash generators, Phase 11 idiom refactors (`if .. is`, `let .. else`, `?` with `@from`, `==`), and changed-range formatting.
-- [x] 11ab. charmc code generation that reads like what it generates: a function builder, named slots, shared entry code (`D-1880`).
+- [x] 11ab. charmc code generation that reads like what it generates: a function builder, named slots, shared entry code.
 
 ### The build tool
 
@@ -223,7 +223,7 @@ A first-party build tool as pleasant as Cargo (user request 2026-11-10; an indep
 - [x] 12a. Build cache I: the `obj` and `build` namespaces of 8.7 in `charmc` (whole compiles and objects reused while every input is unchanged), `charmc cache dir|stats|clean`, `--no-cache`, the size limit, and CI judging every test case twice.
 - [x] 12a2. Relocatable cache entries: no absolute path, user name or `$HOME` in keys and input logs; two checkouts of a package, or a copied cache, share entries (a compile whose output names its directory stays its own) (8.7).
 - [x] 12b. Build cache II: parsed files, a checked-std cache and the per-function checker entries, for a sub-second `check` after an edit.
-- [x] 12c. The `charmi` command (charmc's binary under the language's name): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md); part 2 `add` / `remove` / `tree` / `update` / `clean`; part 3 status lines, `--json` (build, check, run, `--version`), `build/bin/charmi` on PATH, `~/.cache/charmi`, per-command usage (`tree --json` D-2026; the gate open).
+- [x] 12c. The `charmi` command (charmc's binary under the language's name): `--version`, `new`, `init`, `help`, `target/<profile>/`, `[package] edition` (part 1); `clean`, `add`, `remove`, `tree`, editing `charmi.toml` with its formatting kept, Cargo-like status lines, `--json` (docs/checklists/phase12c-charmi-command.md); part 2 `add` / `remove` / `tree` / `update` / `clean`; part 3 status lines, `--json` (build, check, run, `--version`), `build/bin/charmi` on PATH, `~/.cache/charmi`, per-command usage (`tree --json`; the gate open).
 - [x] 12d. Profiles (`[profile.dev]`, `[profile.release]`, custom ones with `inherits`, `--release`, `--profile`, `-O1`, `-O3`) instead of flags (docs/checklists/phase12d-profiles.md).
 - [x] 12e. Workspaces: several packages with one lock, one cache and one build directory.
 - [x] 12f. Features, optional dependencies and `std.build` (the manifest's features, profile, target and options at comptime: comptime is the build script).

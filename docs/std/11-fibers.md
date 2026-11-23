@@ -1,7 +1,7 @@
 ## Fibers
 
 `import std.fiber` runs many blocking-style tasks on one OS thread, with no
-async and no coloured functions; decisions D-391 give the details.
+async and no coloured functions.
 
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
   per thread at a time: a second is `InitError.Nested`).
@@ -60,6 +60,6 @@ and may share anything by plain borrows.  A blocking call in a fiber --
 `Mutex.lock`, `Channel.recv`, a thread `join`, `Clock.sleep` -- blocks its
 whole thread, every fiber included.  Use one thread per CPU-heavy job and
 fibers for many connections; the two mix through `Inbox` and `Channel`
-(Phase 6.1's server: a tick thread and a scheduler thread under a
+(the Minecraft server: a tick thread and a scheduler thread under a
 `thread.Scope`).  See examples/44_fibers.charmi.
 

@@ -1,7 +1,6 @@
 ## Compression
 
-`std.compress` reads and writes DEFLATE data in the zlib and gzip formats
-(decisions D-361).  It is written in safe Charmi -- no C library --
+`std.compress` reads and writes DEFLATE data in the zlib and gzip formats.  It is written in safe Charmi -- no C library --
 so decoding hostile input cannot crash, and the bytes are the same on every
 platform.
 

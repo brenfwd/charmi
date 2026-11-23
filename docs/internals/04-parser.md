@@ -15,7 +15,7 @@ value starting with `{`: the `{` is the body (`while o ?? break {`).
 expression, `E!T` is `ErrorUnionType`.
 
 Newline rules (the grammar is newline-insensitive, but a few tokens are
-ambiguous at the start of a line, see decisions D-002): a `(` or `[` with
+ambiguous at the start of a line): a `(` or `[` with
 `nl_before` does not continue the previous expression as a call/index, a
 `{` with `nl_before` does not start a struct literal, and a `-`, `*`, `&`
 with `nl_before` starts a new statement rather than continuing a binary
@@ -54,7 +54,7 @@ whole call argument (`,` / `)` after it) is `take_raw_group` ->
 `silent_begin` / `silent_end`, a scratch sink -- and that parse's errors);
 a same-line group after a call, a name or a path (`parse_group_after`, not
 in `no_struct` heads or type positions) is a struct literal with `raw` set
-when it has the D-039 shape and parses as one, else a call
+when it has that shape and parses as one, else a call
 (`trailing_group`, `paren_less`) whose last argument is the group
 (`struct_errors` keeps the failed struct-literal parse's diagnostics).
 `pub` before a module-level macro call is S0101.  `parse_fragment`'s
