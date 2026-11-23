@@ -1,7 +1,7 @@
 # Fixes and `charmi fix`
 
-Code: `charmc/src/lsp/actions.charmi` (compiler fixes), `charmc/src/fix/typed.charmi` (typed rewrites of fmt plugin
-rules), `charmc/src/events.charmi` (`--error-format=json`).
+Code: `charmc/src/lsp/actions.charmi` (compiler fixes), `charmc/src/tools/fix/typed.charmi` (typed rewrites of fmt
+plugin rules), `charmc/src/build/events.charmi` (`--error-format=json`).
 
 ## The rule
 
@@ -28,26 +28,26 @@ rules), `charmc/src/events.charmi` (`--error-format=json`).
 - **Typed rewrites.**  `charmi fix` also runs the `.Rewrite` rules of fmt plugins (and a built-in rule only when named
   by `--rule builtin:NAME`) with sema's facts, through the same matchers as `charmc fmt`, `charmc check` and the
   editor.  It analyses one root per package entry module and takes sites only from the root package, never std or
-  dependencies.  A root with errors is matched file-local with a note, and `--typed` then stops with exit 1.
+  dependencies.  A root with errors is matched file-local with a note; with `--typed` it stops with exit 1 and writes nothing.
 - **Verify and roll back.**  Starting from no site applied, sites are added a run at a time; a run that adds an error is
   split in halves, and a single site that adds an error is rolled back with the compiler's first message (`skipped K of
   N: would not type-check`).  The outer finding wins over an overlapping inner one.
 - **Code patterns** are written as code with holes (`$x`, `$x: T`, `$..xs`), parsed into the arena of the file they
-  match against, and matched by the formatter's equivalence walk in a pattern mode.  A run name appears once per list;
+  match against, and matched by the formatter's equivalence walk in a pattern mode.  One run per list, each run name once;
   a statement sequence is matched shortest first, and the engine refuses a gap that assigns or re-declares a name bound
   by another hole.
 
 ## Why
 
-- **Help and fix together** so a diagnostic's advice is never prose a person must retype; the safety level keeps
-  batch tools to the cases with one obvious answer.  Compared: rustc's `Applicability` and rust-analyzer assists are the
-  model.
+- **Safety levels** keep batch tools to the cases with one obvious answer.  Compared: rustc's `Applicability` (the same
+  three levels, names kept so `cargo fix` users read them at once) and rust-analyzer assists are the model; rustc's
+  machine-applicable suggestions are trusted, not re-checked, and a wrong one breaks a `cargo fix` run.
 - **Computed on request** so a compile pays nothing, the check cache's format is unchanged, and the fix sees the same
   facts the help was written from.
 - **One definition** because `charmc fix` once counted every fix of a diagnostic and checked without the fixed
-  message, which disagreed with the editor.
-- **One matcher for fmt, check, the editor and `fix`**: no fork of the rule language, and fx-typed supplies exact types.
-- **Bisection over a whole-file check** keeps cost at one analysis per root when all sites check and about 2 log2(N)
+  message.
+- **One matcher for fmt, check, the editor and `fix`**: no fork of the rule language, and sema's facts supply exact types.
+- **Bisection** keeps cost at one analysis per root when all sites check and about 2 log2(N)
   more per culprit.
 - **A pattern is a parsed tree compared by `equiv`**, not a second comparison, so names compare by symbol and a
   repeated hole compares its two codes by the same walk.

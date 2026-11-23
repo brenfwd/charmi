@@ -15,7 +15,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   name, a doc comment, a split, an owner); then `help` says what to write.  A rule matches only shapes whose fix keeps
   the meaning and is idempotent.  A fix whose replaced span holds a comment the replacement does not repeat is
   reported without the fix.
-- **Rules read the syntax tree only**, so `fmt` and `check` agree and the rules run without sema.
+- **Built-in rules read the syntax tree only**, so `fmt` and `check` agree and the rules run without sema.
   `charmc check` runs them also on a program with errors, with the config of the entry file's own package.
 - **fmt plugins** are Charmi modules holding `pub const rules = [Rule { ... }]` of `std.syntax.Rule`: a matcher
   (`.Call("std.heap.page")`, `.Method("unwrap")`, `.Literal(.Null)`, `.Import(..)`, `.Fn(NAME)`), narrowing fields and
@@ -23,7 +23,10 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   the match, `$1`..`$9` arguments, `$args`, `$recv`).  charmc reads `rules` as constant data; a field that is computed is
   an error naming it.  A rule may add `where: fn(...)`; only plugins using it are built (cached by the build cache) and
   run as a child process over a versioned `std.syntax` tree.
-- Matching is syntactic and import-aware: `heap.page()` under `import std.heap` matches `std.heap.page`.
+- Plugin matching is one syntactic, import-aware walk: `heap.page()` under `import std.heap` matches `std.heap.page`.
+  In `charmc check` and the editor, sema's facts (each expression's type, each call's callee) decide `.Call`,
+  `.MethodOn` and `.MatchOn` where they speak; `charmc fmt` stays syntactic, since it must work on code that does
+  not compile.
 - **Configuration** is `[fmt] plugins = [..]` and `[fmt.rules] NAME = "allow" | "lint" | "forbid"`, overriding the
   rule's own action.  **Suppression** is `// fmt-allow: NAME` at the end of the line or alone above it (above an item,
   for all of it); an unknown name is a warning.
@@ -42,7 +45,7 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
   strength, so only plugins that use one pay for it.
 - **`std.syntax` is stable; charmc's `ast` is never exposed.**  clippy and dylint compile lints against rustc's unstable
   internal AST, a build per toolchain.
-- **Per-rule fixes in the editor** make the findings cheap to act on: clippy's model with every finding fixable.
+- **Per-rule fixes**: clippy's model (groups, `--fix`), with every finding fixable from the editor.
 - **Plugin rules and the script split** because matchers see one match at a time and no matcher sees an enum variant,
   a binding, a name prefix, a type's other methods or another function's body.  New matchers were not added, since a
   plugin naming a matcher an older charmc does not know fails to load under every cached compiler until the next one
@@ -59,10 +62,12 @@ Code: `charmc/src/fmt/builtin.charmi` (built-in rules), `std.syntax` (plugin API
 
 - **A plugin as a comptime evaluator over a reflected AST**, or a plugin compiled to an executable for every rule:
   see constant data above.
+- **Matching HIR instead of syntax**: it loses positions, `fmt-allow` lines and the rewrite templates' arguments;
+  sema contributes facts to the syntactic walk instead.
 
 ## What would change the answer
 
-- Speculative: type-aware predicates (receiver type, resolved callee) need sema and would move a rule out of the syntax-only
-  tier.
+- Speculative: a built-in rule that needs types (a receiver's type, a resolved callee) would need sema and move out
+  of the syntax-only tier.
 
 See also: `formatter.md`, `language-server.md`, `build-cache.md`.

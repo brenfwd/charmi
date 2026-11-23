@@ -50,10 +50,10 @@ desugaring of `is`.
   of writes.
 - **`else |other|` narrows rather than binds the payload.**  Binding the payload when one variant is left (Zig's
   `catch |e|`) would change what `other` means by the number of variants; `let .Err(e) = other` says it in one line.
-  Rust's and Swift's `let .. else` cannot name the other value at all; Kotlin and TypeScript narrow by flow typing,
+  Rust's `let .. else` and Swift's `guard case` cannot name the other value at all; Kotlin and TypeScript narrow by flow typing,
   which this matches for the one place it matters.
-- **Strings.**  `match s { "fn" => .. }` replaces 720 `mem.eql(u8, x, "lit")` calls and 45 if-chains of four or more
-  literal compares.  A string constant is a `[5]u8`, so a literal whose length differs from a `[N]u8` scrutinee's `N`
+- **Strings.**  charmc had 720 `mem.eql(u8, x, "lit")` calls and 45 if-chains of four or more literal compares, which
+  `match s { "fn" => .. }` spells directly.  A string constant is a `[5]u8`, so a literal whose length differs from a `[N]u8` scrutinee's `N`
   is not reported: `match MODE { "debug" => .., "release" => .., _ => .. }` stays legal.  `Str` was first matched
   through `s.bytes()` and then directly, on the review's evidence.  Literals are UTF-8 source text: `\x` escapes stop
   at 0x7f, so a raw byte of 0x80 or more is matched with integer patterns on the elements.  There are no `name @ "x"`
@@ -61,13 +61,13 @@ desugaring of `is`.
 
 ## Alternatives rejected
 
-- **A `@lang("str")` marker on `Str`** so that patterns see through it, as the first answer: superseded by a `Str`
-  struct pattern over the byte pattern.
+- **A `@lang("str")` marker on `Str`** so that patterns see through it.  Not taken: `Str` was first matched through
+  `s.bytes()`, and is now matched by a `Str` struct pattern over the byte pattern.
 - **`!is`.**  One more operator; the parentheses are the price.
 
 ## What would change the answer
 
-- Speculative: if migration shows many `String` scrutinees, matching them directly (rewriting the scrutinee to
-  `as_str()` changes the type other arms bind today) would be revisited.
+- A type other than `String` that needs a view pattern would reopen user-written view patterns (only string
+  literals make views today).
 
 See also: `ownership-and-linearity.md` (`L0005`, consuming tests), `errors.md`, `borrowing.md`.
