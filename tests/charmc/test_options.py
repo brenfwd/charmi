@@ -120,7 +120,7 @@ class ErrorTests(OptionTest):
     def test_undeclared_option_in_code(self) -> None:
         pkg = self.app(main=APP_MAIN.replace('"max_players"', '"max_playes"'))
         self.assertEqual(self.check_err(pkg),
-                         "error[D023]: option `max_playes` is not declared in charmi.toml\n"
+                         "error[K0003]: option `max_playes` is not declared in charmi.toml\n"
                          " --> src/main.charmi:6:40\n"
                          "  |\n"
                          '6 |     out.println(u32, build.option(u32, "max_playes"))?\n'
@@ -132,13 +132,13 @@ class ErrorTests(OptionTest):
     def test_no_options_table(self) -> None:
         pkg = self.app('[package]\nname = "app"\n')
         err = self.check_err(pkg)
-        self.assertIn("error[D023]: option `max_players` is not declared in charmi.toml\n", err)
+        self.assertIn("error[K0003]: option `max_players` is not declared in charmi.toml\n", err)
         self.assertIn("= help: add it under [options], e.g. `[options]` then `max_players = 0`\n", err)
 
     def test_wrong_type(self) -> None:
         pkg = self.app(main=APP_MAIN.replace('build.option(bool, "verbose")', 'build.option(u32, "verbose")'))
         err = self.check_err(pkg)
-        self.assertIn("error[D023]: option `verbose` is a boolean in charmi.toml, but it is read as `u32`\n", err)
+        self.assertIn("error[K0003]: option `verbose` is a boolean in charmi.toml, but it is read as `u32`\n", err)
         self.assertIn("^^^ not the option's type\n", err)
         self.assertIn("= help: read it as `bool`, or change its default under [options]\n", err)
 
@@ -153,19 +153,19 @@ class ErrorTests(OptionTest):
                        .replace("println(u32", "println(u8"))
         self.assertIn("option `max_players` is 20", self.run_ok(pkg, "--option", "max_players=20") and "option `max_players` is 20")
         err = self.check_err(pkg, "--option", "max_players=300")
-        self.assertIn("error[D023]: option `max_players` is 300, which does not fit `u8`\n", err)
+        self.assertIn("error[K0003]: option `max_players` is 300, which does not fit `u8`\n", err)
         self.assertIn("= help: read it as a wider integer type, or change its default under `[options]` (or `--option`)\n", err)
 
     def test_unknown_option_on_the_command_line(self) -> None:
         pkg = self.app()
         err = self.check_err(pkg, "--option", "max_playes=3")
-        self.assertIn("error[D023]: package `app` has no option `max_playes`\n", err)
+        self.assertIn("error[K0003]: package `app` has no option `max_playes`\n", err)
         self.assertIn("= help: did you mean `max_players`?  options are: max_players, verbose, motd\n", err)
 
     def test_bad_value_on_the_command_line(self) -> None:
         pkg = self.app()
         err = self.check_err(pkg, "--option", "max_players=lots")
-        self.assertIn("error[D023]: `--option max_players=lots`: `max_players` is an integer, not `lots`\n", err)
+        self.assertIn("error[K0003]: `--option max_players=lots`: `max_players` is an integer, not `lots`\n", err)
         self.assertIn("= help: write a whole number, e.g. `--option max_players=32`\n", err)
         err = self.check_err(pkg, "--option", "verbose=yes")
         self.assertIn("`verbose` is a boolean, not `yes`\n", err)
@@ -173,16 +173,16 @@ class ErrorTests(OptionTest):
 
     def test_option_without_a_value(self) -> None:
         err = self.check_err(self.app(), "--option", "max_players")
-        self.assertIn("error[D023]: `--option max_players` needs a value\n", err)
+        self.assertIn("error[K0003]: `--option max_players` needs a value\n", err)
         self.assertIn("= help: write `--option NAME=VALUE`, e.g. `--option max_players=50`\n", err)
 
     def test_unknown_package(self) -> None:
         err = self.check_err(self.app(), "--option", "nope/max_players=1")
-        self.assertIn("error[D023]: `--option nope/max_players=1`: there is no package `nope` in this build\n", err)
+        self.assertIn("error[K0003]: `--option nope/max_players=1`: there is no package `nope` in this build\n", err)
 
     def test_manifest_values(self) -> None:
         err = self.check_err(self.app(APP_TOML + "ratio = 1.5\n"))
-        self.assertIn("error[D004]: `options.ratio` in `", err)
+        self.assertIn("error[K0001]: `options.ratio` in `", err)
         self.assertIn("must be `true`/`false`, a whole number or a one-line string\n", err)
         err = self.check_err(self.app(APP_TOML + "1x = 1\n".replace("1x", '"1x"')))
         self.assertIn("is not a name\n", err)
@@ -236,7 +236,7 @@ class WorkspaceTests(OptionTest):
         # a name no selected member declares is an error, with the options of all of them
         r = self.charmi_std("check", "--workspace", "--option", "max_playes=7", cwd=self.work)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D023]: no selected package has the option `max_playes`\n", r.stderr)
+        self.assertIn("error[K0003]: no selected package has the option `max_playes`\n", r.stderr)
         self.assertIn("= help: did you mean `max_players`?  options are: max_players, verbose, motd\n", r.stderr)
         r = self.charmi_std("check", "-p", "b", "--option", "max_players=7", cwd=self.work)
         self.assertEqual(r.returncode, 1, r.stderr)
@@ -263,7 +263,7 @@ class LspProfileTests(unittest.TestCase):
             c.initialize()
             uri = uri_of(path)
             diags = c.open(uri, main)
-            self.assertEqual([d.get("code") for d in diags], ["T001"])
+            self.assertEqual([d.get("code") for d in diags], ["T0001"])
         finally:
             c.shutdown_and_exit()
             shutil.rmtree(tmp, ignore_errors=True)
@@ -281,7 +281,7 @@ class DependencyTests(OptionTest):
         self.assertEqual(self.run_ok(pkg), "false\n20\n")
         self.assertEqual(self.run_ok(pkg, "--option", "util/loud=true"), "true\n20\n")
         err = self.check_err(pkg, "--option", "loud=true")
-        self.assertIn("error[D023]: package `app` has no option `loud`\n", err)
+        self.assertIn("error[K0003]: package `app` has no option `loud`\n", err)
 
 
 if __name__ == "__main__":

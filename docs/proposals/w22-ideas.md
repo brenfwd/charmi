@@ -371,7 +371,7 @@ let row = TABLE.get(nibble(b) as usize) ?? TABLE[0]      // never taken
 
 ```charmi
 fn nibble(b: u8) u8 ensures result < 16 { b >> 4 }
-let row = TABLE[nibble(b)]                               // P005 is gone: the fact crosses the call
+let row = TABLE[nibble(b)]                               // P0001 is gone: the fact crosses the call
 ```
 
 **In charmc.**  `ensures EXPR` is checked when the function is checked, by the cheapest of three provers, each of
@@ -393,7 +393,7 @@ versions of this (nginx's binary upgrade, HAProxy's seamless reload, Envoy's hot
 hand-written descriptor passing per project.  Erlang has hot code loading; Rust, Go, Swift and Zig have nothing.
 
 Linearity makes the hard part checkable: a server's live state is a set of linear values, and "every one is either
-handed to the successor or closed" is exactly an L001 obligation.
+handed to the successor or closed" is exactly an L0001 obligation.
 
 **After:**
 

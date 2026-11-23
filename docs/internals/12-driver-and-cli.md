@@ -23,7 +23,7 @@ compile (`compile_with`, `build_front`, `cmd_build_variants`, `cmd_run`), so
 `charmc fmt` starts without them (D-309).
 
 `bench` (phase 12i, D-2069..D-2071) is `test` with `Options.bench`: the parser makes a `bench "x" { .. }` a
-`TestDecl` with `is_bench` and `measure { .. }` an `ast.Measure` (S010 for none or two); `sema.tests.collect_mods`
+`TestDecl` with `is_bench` and `measure { .. }` an `ast.Measure` (S0102 for none or two); `sema.tests.collect_mods`
 keeps only the benches in bench mode and skips them in test mode; `control.check_measure` checks the block as
 `while std.bench.measure_next() { .. }` (`tests.measure_next_call`; the driver loads std.bench implicitly).
 `testrun.run_benches` runs each with `CHARMI_BENCH="BUDGET_NS SAMPLES"` (`run_one_in`), splits the `sample` records
@@ -67,27 +67,27 @@ main`, default `main`; `__main__.find_package_entry`, D-107), the manifest
 passed on as `driver.Options.manifest`; the default executable is named
 after `[package] name`.  A `-I` / `--path` / `--stdlib` that is not a
 directory is a usage error (`__main__.check_search_dirs`), and `link`
-reports an output path that is a directory as D002 before running the
+reports an output path that is a directory as F0201 before running the
 linker (an output starting with `-` is passed as `./-x`; D-109).  `-g` adds DWARF debug information at any
 optimization level; it is off by default (`-g0` turns it off again;
 `check` rejects it; D-098).  The driver's first stage, `project`, builds
-the search path (`res.search`; a D004 stops there); the `parse` stage
+the search path (`res.search`; a K0001 stops there); the `parse` stage
 parses the entry file; the `resolve` stage reads and parses the imported
 ones, so their syntax errors stop the pipeline after resolve.
 `driver.Options.entry_main` False checks the entry as a library module
 (its `main` is not checked; the language server, D-107).  After the CIR
-checkers (`callgraph` last, P006) the back end runs `codegen` (which first
+checkers (`callgraph` last, P0201) the back end runs `codegen` (which first
 chooses the main thread's stack, `choose_main_stack`: `--main-stack SIZE` =
 `driver.Options.main_stack`, else `[package] main-stack` of the program's
 `charmi.toml` = `project.Manifest.main_stack`, else 8 MiB; sizes by
-`project.parse_size`, D-131) and the `stack` stage (P007 for
+`project.parse_size`, D-131) and the `stack` stage (P0202 for
 `program_entry`, `main`, with `Result.frame_sizes`; `Result.stack_bound`);
 no executable is linked when it fails.
 
 `--emit-deps PATH` / `--emit-deps=PATH` (phase 4d, D-166;
 `driver.Options.emit_deps_path`) makes `compile_file` write a Make-style
 depfile once the compile succeeded (`driver.write_depfile`, atomically
-through `embed.write_atomic`; D002 when it cannot be written; nothing when
+through `embed.write_atomic`; F0201 when it cannot be written; nothing when
 the compile failed): `TARGET: DEP...` from `embed.depfile_text` -- the
 target is `Options.output` (`-o`, or the default executable), for `check`
 the entry FILE; the dependencies (`driver.build_inputs`) are every module
@@ -95,7 +95,7 @@ file of `scope.graph.modules` (std included), the `charmi.toml` and every
 file of `HProgram.embedded_files`, as printed, sorted, deduplicated, with
 `\ ` / `\<TAB>` for a space / tab, `\#` for `#`, `\:` for `:` and `$$`
 for `$` (`embed.make_escape`); a path with a newline or carriage return is
-D002 and nothing is written (`embed.depfile_problem`, D-169).  Paths are
+F0201 and nothing is written (`embed.depfile_problem`, D-169).  Paths are
 written back as their bytes (surrogate escapes).  It needs a single FILE
 and is a usage error with `run`.  `driver.Options.embed_cache` (an
 `embed.FileCache`) is passed to the sema stage's `embed.EmbedSession`
@@ -142,7 +142,7 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
   `@export("free")`), `heap.c_max_align()` a constant, both from
   `cheaders.malloc_facts` (kind "malloc": <stdlib.h>'s declarations and
   `_Alignof(max_align_t)` compiled to assembly, `MALLOC_PROBE`; cached like
-  the other facts, CACHE_VERSION 4; D013 when unknown).  `heap.tls_stripe`
+  the other facts, CACHE_VERSION 4; F0103 when unknown).  `heap.tls_stripe`
   is a thread-local word (`charmi:heap_stripe`) holding the thread's stripe
   (1 + a round-robin index) for the counters and the Gpa's heaps.  Layout of
   `heap.process_state` (16 KiB): std.os.signal's self-pipe and busy words at
@@ -153,7 +153,7 @@ PATH, else `cc`) with `-no-pie` not required; pass collected `@link` libs.
 * **Tests.** `test "t" (env: Env, alloc: Allocator)`: `charmi:test_main`
   takes `(index, argc, argv, envp)`; `Checker.test_args` builds `from_os(..)`
   for an `Env` parameter and `heap.process()` for an `Allocator`
-  (`test_param_kinds`; T037 otherwise).  std.testing's `runner_pass`
+  (`test_param_kinds`; X0002 otherwise).  std.testing's `runner_pass`
   writes `leak N B` instead of `ok` when the process allocator has live
   blocks after a passing test; `testrun.verdict_of` reports `leaked N
   allocations (B bytes)`.
@@ -176,25 +176,25 @@ layout is `lib/{libc.a,libm.a,crt1.o,crti.o,crtn.o,libclang_rt.builtins-<arch>.a
 `COMPLETE`), `static_link_command`, `link_flags` (the `@link` libraries a static build maps to nothing or refuses),
 the ELF `.symtab` and `ar` readers (`elf_symbols`, `ar_members`, `archive_symbols`) and `missing_symbols`.
 `targets.TargetInfo.static` (`make_static`: the triple's environment becomes `llvm`, `target_supported` accepts `-gnu`,
-none and, on Linux, `-llvm`; `-musl` is D005 with the help "use `--static`") is set by `driver.settle_static`, which
+none and, on Linux, `-llvm`; `-musl` is F0204 with the help "use `--static`") is set by `driver.settle_static`, which
 `compile_file`, `compile_front` and `cached_variant` call before anything reads the target: it combines `--static` /
 `--no-static`, `[build] static` (`project.Manifest.static`, `llvm_libc`) and an `-llvm` `--target`, and rewrites
-`Options.target_info` / `target_triple` (D012 for macOS and Windows).  The build-cache keys include `static`
+`Options.target_info` / `target_triple` (F0202 for macOS and Windows).  The build-cache keys include `static`
 (`buildcache.target_parts`, `OPTION_KEYED`); `llvm_libc` reaches only the link, which a hit repeats.
 
 No import check runs after `resolve` any more (phase 7d's `check_static_imports` is gone, D-459): `std.crypto` is available
-in static builds.  The link stage first reports D012 for the `@link` libraries a static build refuses
-(`refused_static_libs`: `dl`, `ssl`), resolves the libc directory (D012 "no LLVM-libc for ..." with the build
-command; D012 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), drops `crypto` from the
+in static builds.  The link stage first reports F0202 for the `@link` libraries a static build refuses
+(`refused_static_libs`: `dl`, `ssl`), resolves the libc directory (F0202 "no LLVM-libc for ..." with the build
+command; F0202 "cannot be used" when `staticlink.check_archives` finds `libc.a` or the builtins unreadable), drops `crypto` from the
 libraries when the object and the link arguments need nothing LLVM-libc lacks (`driver.unused_crypto`: an imported but unused
 `std.crypto.aes`, D-460; a `-lcrypto` link argument always stays), resolves the OpenSSL
 directory when the program links `crypto` (`driver.static_openssl`, `staticlink.find_openssl`: `--openssl` /
 `[build] openssl`, `$CHARMI_OPENSSL`, else the newest complete `openssl-*-<arch>-*` entry whose `VERSION` says it was built against
-the libc recipe in use; D012 "no OpenSSL for ..." with the build command; D012 "cannot be used for <triple>" when
+the libc recipe in use; F0202 "no OpenSSL for ..." with the build command; F0202 "cannot be used for <triple>" when
 `staticlink.check_openssl_archive` finds `lib/libcrypto.a` no ELF archive with symbols or built for another architecture, by
 the members' `e_machine`, D-460), runs
 `check_static_symbols` (every undefined symbol of the object and of the `--link-arg` objects/archives
-that no `libc.a`, builtins or object defines is D012 at its `extern` declaration, with `staticlink.REPLACEMENTS`'
+that no `libc.a`, builtins or object defines is F0202 at its `extern` declaration, with `staticlink.REPLACEMENTS`'
 help; `libcrypto.a` is one of those archives; the span comes from `Result.extern_spans`, kept in the build cache, and is used
 only for a name the program's own object needs, so a same-named `extern` elsewhere is never blamed for an archive's need; a
 name the object needs that the cache's OpenSSL entry defines gets the help to put it in an `@link("crypto")` block,
@@ -202,9 +202,9 @@ name the object needs that the cache's OpenSSL entry defines gets the help to pu
 `link(.., libc_dir, openssl_dir)`, i.e.
 `driver.static_link`: `CC [--target=T] -static -nostdlib -nostartfiles -o OUT crt1.o crti.o OBJ LINK_ARGS [-LSSL/lib] -LDIR/lib
 -lLIB.. DIR/lib/libc.a DIR/lib/libm.a BUILTINS crtn.o` (the archives by path: `zig cc` reads `-lc` as its own libc;
-`-static` alone gives `ET_EXEC`, D-455; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is D012; a failed cross link gets
+`-static` alone gives `ET_EXEC`, D-455; `-lcrypto`, only when the program's libs hold `crypto`, stands before libc.a).  A `$CC` that is not clang is F0202; a failed cross link gets
 `cross_link_hint`'s `zig cc -target <arch>-linux-none`.  `--target` with the `llvm` environment on another OS or an
-unknown architecture is D012 in `settle_static`.  `charmc test std --static` runs every std module, the crypto ones included.
+unknown architecture is F0202 in `settle_static`.  `charmc test std --static` runs every std module, the crypto ones included.
 
 **Static-PIE (phase 7f, D-501..D-506).**  `Options.pie` (`--pie` / `--no-pie`, else `[build] pie`, else on; settled in
 `settle_static`) chooses the link only: it is in `buildcache.OPTION_EXCLUDED`, since the object is the same for both kinds.
@@ -223,9 +223,9 @@ relocated -- applies `RELATIVE` entries and RELR words, skips `NONE`, and calls 
 `__charmi_rstart` (`"stackrealign"` on x86-64: the ELF entry has `rsp` 16-aligned and no return address) calls it and
 `musttail`-calls `_start`, which finds `argc` where the kernel left it.  The object has only PC-relative and branch
 relocations.  After the link, `staticlink.check_static_pie` (stdlib ELF reader) requires `ET_DYN`, no `PT_INTERP`, a
-`PT_DYNAMIC` with no `DT_NEEDED` / `DT_TEXTREL`, and only `RELATIVE` / `NONE` in `DT_RELA` and `DT_JMPREL`, else D012
+`PT_DYNAMIC` with no `DT_NEEDED` / `DT_TEXTREL`, and only `RELATIVE` / `NONE` in `DT_RELA` and `DT_JMPREL`, else F0202
 "the static-pie executable needs the relocation `R_..`" (the output is removed; help "build with `--no-pie`").  A
-link that fails with the linker's "recompile with -fPIE" gets D002's help to rebuild that input with `-fPIE`.  RELRO:
+link that fails with the linker's "recompile with -fPIE" gets F0201's help to rebuild that input with `-fPIE`.  RELRO:
 `StartupGen.protect_relro` (static builds, both kinds) reads the program headers at `__ehdr_start + e_phoff` (GNU ld's
 static-PIE has no `PT_PHDR`), takes the load bias from the `PT_LOAD` at file offset 0 and `mprotect`s the whole pages
 of `PT_GNU_RELRO` `PROT_READ`; a failure is the start-up failure line and status 71.  `.init_array` callbacks run
@@ -262,9 +262,9 @@ charmi0/cheaders.py (stdlib only) preprocesses `#include <errno.h>` plus a marke
 `-nostdinc`; otherwise the link's C compiler with `--target=`, then `zig cc -target` as the fallback for a cross target
 whose headers the compiler lacks) and parses the expansion (`errno_function_of_tokens`: `(*NAME())` under parentheses,
 casts, attributes, `__extension__`).  The answer is cached in `<build cache>/cheaders/<sha>.json` with the size and
-mtime of every header the line markers name and of the compiler executable.  D013 when no command gives an answer
+mtime of every header the line markers name and of the compiler executable.  F0103 when no command gives an answer
 (codegen gets the placeholder `charmi.errno.unresolved`; the compile fails).  A static build's libc is resolved once
-per compile (`driver.static_libc`, kept in `Options` for the same `Diagnostics`), so D012 for a missing libc is
+per compile (`driver.static_libc`, kept in `Options` for the same `Diagnostics`), so F0202 for a missing libc is
 reported once, at code generation.  The call graph counts the intrinsic as an extern call of `callgraph.ERRNO_STACK`
 (2048) bytes (`callgraph.ERRNO_FN`).
 
@@ -277,7 +277,7 @@ constant `@".charmi.c_layout"` (`ModuleGen.c_layout_global`, `codegen.C_LAYOUT_F
 `st_mode`, `st_size`, `st_mtim.tv_sec`, `.tv_nsec`, the sizes of `pthread_mutex_t`, `pthread_cond_t`).  The layout
 comes from compiling `cheaders.LAYOUT_PROBE` to assembly (`compiled_asm`: the preprocessor command with `-S -o FILE`)
 and reading the array back (`layout_of_asm`: `.quad` / `.xword` / `.8byte` after the label, `_`-prefixed on
-Mach-O); `layout_problem` refuses what std's 256-byte buffer and 64-byte parking-lot halves cannot hold.  D013 is
+Mach-O); `layout_problem` refuses what std's 256-byte buffer and 64-byte parking-lot halves cannot hold.  F0103 is
 reported once per compile (`driver.C_FACT_WHAT` names the first fact that failed).
 
 tools/llvm_libc_probe.py lists what static builds need (std's `extern "c"` blocks, `staticlink.STARTUP_C_FUNCTIONS`,
@@ -291,17 +291,17 @@ a `$CC` script that records its arguments) and the cache-gated RealLibcTests are
 ### `--c-malloc=charmi` (phase 7g, D-507..D-513)
 
 `Options.c_malloc` / `Manifest.c_malloc` ("scudo" | "charmi", settled in `driver.settle_static` after
-`settle_target`; D014 for `charmi` without a static target and for `--leak-check=all` without `charmi`).
+`settle_target`; F0104 for `charmi` without a static target and for `--leak-check=all` without `charmi`).
 `driver.uses_c_malloc` adds `std.heap.cexport` to the `resolve` stage's implicit modules (the language server's
 `lsp/analysis.c_malloc_charmi` likewise); `testrun.std_target(tests_only=True)` leaves the file out.  cexport's
-`@export`s are exempt from N002's extern and C-library checks (`sema.is_c_malloc_export`, `check_c_malloc_extern`:
-T026 for an `extern` of a family name with another C signature), and `ModuleGen.declare_extern` returns the export's
+`@export`s are exempt from N0002's extern and C-library checks (`sema.is_c_malloc_export`, `check_c_malloc_extern`:
+F0105 for an `extern` of a family name with another C signature), and `ModuleGen.declare_extern` returns the export's
 C entry (`exports_by_symbol`) for such an extern.  std.heap.cmalloc's state is the intrinsic `heap.c_state`
 (`ModuleGen.c_state_global`, `C_STATE_SIZE` = 1024 bytes, `.charmi.c_state`, emitted on first use): a `GpaState`
 and, at byte 1016, the lock.  Scudo stays in the one LLVM-libc entry; the link is unchanged (the object precedes
 `libc.a`); `driver.check_c_malloc_family` runs `staticlink.c_malloc_missing` (the WEAK C names of `libc.a`'s
 `MALLOC_MEMBER`, `wrappers_c.cpp.o`, read by `libc_malloc_family` / `weak_definitions`) before the link, and
-`driver.duplicate_malloc` turns the linker's duplicate-definition message into the D002 help.  `--leak-check=all`
+`driver.duplicate_malloc` turns the linker's duplicate-definition message into the F0201 help.  `--leak-check=all`
 makes sema's `build_env_start` call std.env's `start_ok_all` (`env_start_all`) instead of `start_ok(true)`.
 
 ### `charmc bindgen` (phase 6b, D-340, D-341)
@@ -323,10 +323,10 @@ Pipeline (`bindgen.generate`):
    `clang_Cursor_isMacroFunctionLike`, `clang_Type_getNullability` / `clang_Type_getModifiedType`
    (`strip_attributed`), and `arg_types` / `kind_id` / `known_kind`, which read type kinds without the bindings'
    `TypeKind.from_id` (it raises ValueError for attributed types and `_Float16`; an unknown kind is a skip, and
-   `Walker.analyze` turns any ValueError left into a skip, never I001).
+   `Walker.analyze` turns any ValueError left into a skip, never I0001).
 2. **`walk.py`** -- `Walker.parse()` (`-x c -std=gnu17`, `-target`, the include arguments, `--clang-arg`s;
    `PARSE_DETAILED_PROCESSING_RECORD` for macros, `CXTranslationUnit_IncludeAttributedTypes` for `_Nonnull`);
-   errors become `ClangError`s -> D007.  `run()` walks the
+   errors become `ClangError`s -> F0101.  `run()` walks the
    translation unit's top-level cursors once, in order: roots (`in_scope`: HEADER's own declarations, or with
    `--allow` a full match of the C name, the header path or its base name) are `reach`ed -- a `Decl` keyed by
    USR (location for the rare cursor without one) put on a FIFO worklist once (`decls` is the visited map);
@@ -365,8 +365,8 @@ a function-like macro, a macro that is not an integer, float or string constant,
 renamed from, and the uses of any of these (by value for an opaque record).  Tests: tests/unit/test_bindgen.py
 (goldens in tests/bindgen for x86-64 and aarch64, each `charmc check`ed for its target; committed bindings
 current; CLI; robustness and @performance scaling), the `c-bindgen` run tests (bindgen_clib, bindgen_zlib,
-bindgen_pkg, bindgen_regress, tests/test/bindgen_tests), the rejects c011_bindgen_layout, n007_bindgen_not_pub,
-p005_bindgen_const_len, n001_bindgen_skipped, and tests/lsp `BindgenFeatureTest`; the review regressions are the
+bindgen_pkg, bindgen_regress, tests/test/bindgen_tests), the rejects c0005_bindgen_layout, n0101_bindgen_not_pub,
+p0001_bindgen_const_len, n0001_bindgen_skipped, and tests/lsp `BindgenFeatureTest`; the review regressions are the
 golden tests/bindgen/regressions.h and `ReviewTests`.
 
 ### The build target (phase 5.3, D-324)
@@ -382,13 +382,13 @@ resolves the default lazily.  Phase 6h (D-383): `parse_triple` (never raises;
 "" for an unknown arch / OS), `target_supported` over `SUPPORTED`,
 `llvm_triple` (a darwin triple becomes `arm64-apple-macosx11.0.0`, used by
 `codegen.target_triple`), `MACOS_MIN`; the linker gets
-`-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as D002
+`-mmacosx-version-min=11.0` for darwin; the sema stage reports a `TargetError` as F0201
 and passes it to `sema.check`; `codegen_options` passes it to `codegen.Options.target`.  testrun.py passes it through to the test build.
 
 Phase 12j (`targetcmd.charmi`, `project.charmi`, `csources.charmi`, `testrun.charmi`, D-2430..D-2432):
 `charmi target list|add|remove` queries and manages cached LLVM-libc / OpenSSL (`tools/llvm_libc_build.py`,
 `tools/openssl_build.py`) and WASI SDK (`tools/wasi_sdk.py`) installs; cross builds auto-install missing
-runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`D028`).
+runtimes in `driver.find_static_libc` / `driver.wasi_link` unless `CHARMI_NO_AUTO_TARGET=1` (`F0203`).
 `project.Manifest.targets` holds `[targets."TRIPLE"]` (`c_flags`, `link_args`, `static`, `runner`),
 merged by `driver.settle_target`, `driver.package_link_args_for`, `csources.manifest_words_for`, and `cli.charmi` /
 `testrun.charmi` (wrapping test/fuzz/bench/run processes via `runner` or `qemu-<arch>`).
@@ -396,15 +396,15 @@ merged by `driver.settle_target`, `driver.package_link_args_for`, `csources.mani
 `std.testing.fuzz_sigint_*`, shrunk counterexample persistence (`CHRMFUZ1` files in `fuzz/corpus/<target>/<hash>.bin`),
 and replay-before-PRNG execution.
 
-### D005 (phase 5b)
+### F0204 (phase 5b)
 
-After `resolve`, `driver.check_std_target` reports D005 when the module
+After `resolve`, `driver.check_std_target` reports F0204 when the module
 graph holds `std.sys` and `targets.target_supported(--target or host
 triple)` is false: the supported (arch, OS) pairs are `targets.SUPPORTED`
 (x86-64 and aarch64 Linux, aarch64 macOS; phase 6h, D-383).  The note names
 `targets.SUPPORTED_TRIPLES`.  `targets.parse_triple` never raises (an
 unknown arch or OS is ""); `std.target`'s `os` / `arch` of such a target is
-D005 at the use.
+F0204 at the use.
 
 ### The remote build cache (phase 12l, D-2090..D-2093)
 
@@ -460,7 +460,7 @@ D-288) have no `phases.count` call in charmc.  A self-check of charmc (D-1870, 2
 cd charmc && CHARMI_PHASE_TIMES=/tmp/pt.jsonl charmc check src/main.charmi
 ```
 
-**Stack** (D-3230).  `CHARMI_STACK_REPORT=1` prints the program entry's static stack bound (P007) on stderr: every
+**Stack** (D-3230).  `CHARMI_STACK_REPORT=1` prints the program entry's static stack bound (P0202) on stderr: every
 note of its deepest path, none left out (each recursion's pieces: `max_depth` times the deepest path back into the
 recursion, per `@recursive` function), then the 60 largest frames.  The wasm seed's bound is held under tests/unit/test_wasm.py's `STACK_BUDGET`.
 
@@ -508,7 +508,7 @@ identity), `cheaders/` (the C header facts), `pkg/` (the package cache, never to
   this process's id, under `.evict-lock` (created exclusively; stale after 10 minutes), `evict` removes the oldest
   entries of `ast`..`build` to 75 %.
 * **`obj`** (driver.stage_codegen): key = the IR text, triple, CPU, features, `-O`, `-g`, whether the IR is wanted
-  (`--emit-llvm`); payload = the frame sizes (P007), the object and the module text when wanted.
+  (`--emit-llvm`); payload = the frame sizes (P0202), the object and the module text when wanted.
 * **`build`** (charmc/src/build/buildstore.charmi; driver.compile_cached for every compile without a dump; not `--static`,
   not `--variants`): `build_key` = the entry path as given, the working directory, the front end's and the back end's
   flags (`--target`, `--cpu` and for `native` the host's CPU and features, `--target-features`, `--stdlib` and std's
@@ -557,5 +557,5 @@ The driver imports `codegen` (and llvmlite) only in the build paths
 (`do_stage("codegen")`, `Options.codegen_options`): `check`, the reject
 path and the language server never load LLVM.  `CodegenError` lives in
 diagnostics.py, the default main stack is `callgraph.DEFAULT_MAIN_STACK`,
-and D005's host check asks LLVM for its triple only off Linux.
+and F0204's host check asks LLVM for its triple only off Linux.
 

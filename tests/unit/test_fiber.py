@@ -8,7 +8,7 @@
   `charmi:stack_limit` and every `charmi:depth:<sym>` across each switch,
   and its fresh-stack entry zeroes the counts; programs are linked with
   every symbol bound at load (`-z now`).
-* StackTests: the switch's fixed frame cost is on P007's path (a note),
+* StackTests: the switch's fixed frame cost is on P0202's path (a note),
   and std's I/O calls carry the small measured `@stack_hint`s.
 * StressTests (performance): 1,000 fibers x 100 yields and 200 loopback
   connections at -O2 in under 5 s each, with no descriptor or mapping
@@ -217,12 +217,12 @@ pub fn main(env: Env) !void {
                 f.write(prog)
             r = charmi0(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(r.returncode, 1)
-            self.assertIn("error[P007]: the stack of this fiber", r.stderr)
+            self.assertIn("error[P0202]: the stack of this fiber", r.stderr)
             self.assertIn("switches fibers: 256 bytes of saved registers", r.stderr)
 
 
     def test_closure_parameters_named_for_fibers(self):
-        # Phase 6i review #7: the C011 for a fiber closure with parameters
+        # Phase 6i review #7: the C0005 for a fiber closure with parameters
         # speaks of fibers, not threads.
         prog = """\
 import std.fiber.Scheduler
@@ -249,7 +249,7 @@ pub fn main(env: Env) !void {
                 f.write(prog)
             r = charmi0(["check", src])
             self.assertEqual(r.returncode, 1)
-            self.assertIn("error[C011]: a fiber's closure takes no parameters, but this one takes 1", r.stderr)
+            self.assertIn("error[C0005]: a fiber's closure takes no parameters, but this one takes 1", r.stderr)
             self.assertIn("capture what the fiber needs instead", r.stderr)
             self.assertNotIn("thread", r.stderr)
 

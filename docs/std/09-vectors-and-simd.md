@@ -6,7 +6,7 @@ that give masks (`(a == b).all()`, `m.count()`, `m.select(a, b)`), `shuffle`
 / `swizzle` with constant indices, reductions and the lifted math as methods
 (`v.sqrt()`, `v.min(w)`, `v.reduce_add()`).  Integer lanes use the wrapping
 operators `+% -% *%`, `saturating_*` or `checked_*` (`?V`): plain `+` on
-integer lanes is `P001`.  A loop over a slice reads one vector at a time with
+integer lanes is `P0101`.  A loop over a slice reads one vector at a time with
 `V.load(xs, at) ?? break` (`None` past the end) and finishes the tail with
 scalars; `v.store(out, at)` returns `false` rather than writing past the end.
 

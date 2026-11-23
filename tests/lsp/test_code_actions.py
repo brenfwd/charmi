@@ -1,8 +1,8 @@
 """The language server's code actions (phase 11aa, decisions D-1860..D-1862), end to end
-over JSON-RPC: an L001 offers "Add `defer x.<release>()`" right after the binding (the
+over JSON-RPC: an L0001 offers "Add `defer x.<release>()`" right after the binding (the
 release method chosen from the type, `deinit` first); a linear struct without a release
 method offers "Generate `deinit`" (its linear fields released in reverse declaration
-order, `?T` when present, free fields skipped), also as the L001 fix of a value of that
+order, `?T` when present, free fields skipped), also as the L0001 fix of a value of that
 type; every action is checked by re-analysing the edited document and is not offered
 when the result would not compile.  Each "after" text is opened again and must have no
 error the "before" text did not have."""
@@ -114,11 +114,11 @@ class CodeActionTest(unittest.TestCase):
         diags = self.c.open(uri_for(f"code_actions_after_{self.n}.charmi"), text)
         return text, [d.get("code") for d in diags if d.get("severity") == 1]
 
-    def l001_lines(self) -> list:
-        return sorted(d["range"]["start"]["line"] for d in self.diags if d.get("code") == "L001")
+    def l0001_lines(self) -> list:
+        return sorted(d["range"]["start"]["line"] for d in self.diags if d.get("code") == "L0001")
 
-    def test_before_has_four_l001(self):
-        self.assertEqual(len(self.l001_lines()), 4)
+    def test_before_has_four_l0001(self):
+        self.assertEqual(len(self.l0001_lines()), 4)
 
     def test_release_before_a_one_line_return(self):
         acts = self.actions_at("return 0", 2)
@@ -127,14 +127,14 @@ class CodeActionTest(unittest.TestCase):
         act = acts[titles.index("Release `b` before this `return`")]
         text, errors = self.after(act)
         self.assertIn("    if stop {\n        b.deinit()\n        return 0\n    }\n", text)
-        self.assertEqual(errors.count("L001"), 3)
+        self.assertEqual(errors.count("L0001"), 3)
 
     def test_add_defer_for_a_parameter(self):
         acts = self.actions_at("fn take(b", 8)
         self.assertEqual(self.titles(acts), ["Add `defer b.deinit()`"])
         text, errors = self.after(acts[0])
         self.assertIn("fn take(b: Buf, n: u32) u32 {\n    defer b.deinit()\n    n +% 1", text)
-        self.assertEqual(errors.count("L001"), 3)
+        self.assertEqual(errors.count("L0001"), 3)
 
     def test_add_defer_with_the_types_release_method(self):
         acts = self.actions_at("    n\n}\n\nfn early", 6)
@@ -142,10 +142,10 @@ class CodeActionTest(unittest.TestCase):
         a = acts[0]
         self.assertEqual(a["kind"], "quickfix")
         self.assertTrue(a.get("isPreferred"))
-        self.assertEqual(a["diagnostics"][0]["code"], "L001")
+        self.assertEqual(a["diagnostics"][0]["code"], "L0001")
         text, errors = self.after(a)
         self.assertIn("    let c = open(fd)\n    defer c.close()\n    let n = 1u32\n", text)
-        self.assertEqual(errors.count("L001"), 3)  # the other two remain
+        self.assertEqual(errors.count("L0001"), 3)  # the other two remain
 
     def test_the_fix_is_offered_on_the_binding_too(self):
         self.assertEqual(self.titles(self.actions_at("let c = open")), ["Add `defer c.close()`"])
@@ -155,9 +155,9 @@ class CodeActionTest(unittest.TestCase):
         self.assertEqual(self.titles(acts), ["Add `defer b.deinit()`", "Release `b` before this `return`"])
         text, errors = self.after(acts[0])
         self.assertIn("    let b = Buf { n: 1 }\n    defer b.deinit()\n", text)
-        self.assertEqual(errors.count("L001"), 3)
+        self.assertEqual(errors.count("L0001"), 3)
 
-    def test_l001_on_a_type_without_release_generates_deinit(self):
+    def test_l0001_on_a_type_without_release_generates_deinit(self):
         acts = self.actions_at("let s = Session")
         self.assertEqual(self.titles(acts),
                          ["Generate `deinit` for `Session` and add `defer s.deinit()`"])
@@ -171,7 +171,7 @@ class CodeActionTest(unittest.TestCase):
             "    }\n}\n", text)
         self.assertIn("    let s = Session { id: 1, conn: open(fd), buf: None, name: name }\n"
                       "    defer s.deinit()\n", text)
-        self.assertEqual(errors.count("L001"), 3)
+        self.assertEqual(errors.count("L0001"), 3)
 
     def test_generate_deinit_on_the_declaration(self):
         acts = self.actions_at("const Session", 6)
@@ -179,7 +179,7 @@ class CodeActionTest(unittest.TestCase):
         self.assertEqual(acts[0]["kind"], "refactor.rewrite")
         self.assertNotIn("diagnostics", acts[0])
         _, errors = self.after(acts[0])
-        self.assertEqual(errors.count("L001"), 4)
+        self.assertEqual(errors.count("L0001"), 4)
 
     def test_no_generator_where_a_release_exists(self):
         self.assertEqual(self.actions_at("const Buf", 6), [])
@@ -242,7 +242,7 @@ class CodeActionTest(unittest.TestCase):
             "}\n"
             "pub fn main() void {}\n"
         )
-        # `defer f.close()` would drop `close()`'s error (T076): the success path closes with `?` instead.
+        # `defer f.close()` would drop `close()`'s error (L0206): the success path closes with `?` instead.
         self.assertNotIn("Add `defer f.close()`", self.titles_at(src, "return Ok()"))
         text_ret, _ = self.check_doc_fix(src, "return Ok()", "Release `f` before this `return`", expect_clean=False)
         self.assertIn("    f.close()?\n    return Ok()\n", text_ret)
@@ -285,7 +285,7 @@ class CodeActionTest(unittest.TestCase):
             "pub fn main() void {}\n"
         )
         text, errs = self.check_doc_fix(src, "let (a, b)", "Add `defer a.deinit()`", expect_clean=False)
-        self.assertEqual(errs, ["L001"])
+        self.assertEqual(errs, ["L0001"])
         text2, _ = self.check_doc_fix(text, "b) = pair()", "Add `defer b.deinit()`")
         self.assertIn("defer a.deinit()", text2)
         self.assertIn("defer b.deinit()", text2)
@@ -338,7 +338,7 @@ class CodeActionTest(unittest.TestCase):
         self.assertEqual(after2.count("b.deinit()"), 0)
 
     def test_borrow_and_clone_quick_fixes(self):
-        src_t001 = (
+        src_t0001 = (
             "const Buf = linear struct {\n"
             "    n: u32,\n"
             "    pub fn deinit(self: Self) void { let Buf { n: _ } = self }\n"
@@ -352,7 +352,7 @@ class CodeActionTest(unittest.TestCase):
             "}\n"
             "pub fn main() void {}\n"
         )
-        t1, _ = self.check_doc_fix(src_t001, "read_b(b)", "Borrow instead of move (`&b`)", delta=7)
+        t1, _ = self.check_doc_fix(src_t0001, "read_b(b)", "Borrow instead of move (`&b`)", delta=7)
         self.assertIn("read_b(&b)", t1)
 
         src_clone = (
@@ -384,7 +384,7 @@ class CodeActionTest(unittest.TestCase):
         self.assertIn("take(b.clone())", t3)
 
     def test_shared_slice_write_quick_fix(self):
-        # T005 / T006 at an element of a shared slice: the fix makes the declaration a `[]mut T` (D-220).
+        # T0601 / T0602 at an element of a shared slice: the fix makes the declaration a `[]mut T` (D-220).
         src = (
             "fn f() i32 {\n"
             "    var b = [1, 2, 3]\n"

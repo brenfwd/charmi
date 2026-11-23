@@ -21,7 +21,7 @@ port = "u16"
 
 - **When it is checked.**  Wherever std.wire derives the type's codec (`encode`, `decode`, `read`, dispatch).
 - **Compatible:** renaming a field in place (std.wire carries no names); appending a `@wire.since(v)` `?T` field.
-- **A compile error at the field** (C011 with the fix as `help`): retyping a field or changing any of its wire
+- **A compile error at the field** (C0005 with the fix as `help`): retyping a field or changing any of its wire
   annotations (`@wire.field` kind and parameters, `since`, `until`, `present_if`, `bits`, `sized_by`, `counted_by`,
   `tagged_by`), changing a nested struct or enum it holds (their fields, variants, discriminants and `@wire.when`
   tags are part of the shape), moving it, appending a field every message must carry (also a `present_if` one:

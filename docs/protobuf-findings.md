@@ -12,10 +12,10 @@ Ranked by cost to the user of generated code first, then to the author of the ru
 
 ## 1. What hurts users of generated code
 
-### F1. `decode(alloc, data)` cannot be written: B004 (→ 11m `@noescape`)
+### F1. `decode(alloc, data)` cannot be written: B0102 (→ 11m `@noescape`)
 
 A decoded message owns copies of everything, but the borrow checker cannot see that: a function returning a view
-(every message holds `List`s, which hold an `Allocator`) built from two view parameters is B004.
+(every message holds `List`s, which hold an `Allocator`) built from two view parameters is B0102.
 
 ```charmi
 // wanted
@@ -28,14 +28,14 @@ The same rule rules out `encode(self: &Self, alloc) List(u8)`; `encode()` alloca
 allocator (`self.unknown.alloc`) instead.  With 11m, `pub fn decode(alloc: Allocator, @noescape data: []u8)` is
 the natural signature, but only if std's copying functions (`String.push_str`, `List.extend_from_slice`,
 `Str.from_utf8` result use) also mark their slice parameters `@noescape`: the callee rule would otherwise see
-`set_string(&mut m.name, r.text(key)?)` as storing a loan on `data` into the result (B005).  Note for 11m: list
+`set_string(&mut m.name, r.text(key)?)` as storing a loan on `data` into the result (B0103).  Note for 11m: list
 those std signatures in its migration.  At call sites the loans are already filtered correctly (the demo frees
 `bytes` before using the decoded message, and frees a message before using its encoding, with no error).
 
 ### F2. Every field of a message needs a generated setter (→ 11j `pub mut`)
 
 Messages are linear (they own strings and lists), and fields of a linear struct are read-only outside its module
-(D-086, T006 "read-only outside its module").  So the generator writes `set_x` / `clear_x` / `x_mut()` for every
+(D-086, T0602 "read-only outside its module").  So the generator writes `set_x` / `clear_x` / `x_mut()` for every
 field: 356 of the 2,348 generated lines, and the user's code reads like a Java bean:
 
 ```charmi
@@ -57,7 +57,7 @@ useful (or `p.home.replace(Some(addr))` returning the old one).
 
 ### F3. No field defaults: a message literal must list every field
 
-Charmi has no field defaults and no `..base` (llm.md §4), so `Person { name: .., id: 1 }` is T008 unless every
+Charmi has no field defaults and no `..base` (llm.md §4), so `Person { name: .., id: 1 }` is T0404 unless every
 field, `unknown` included, is written.  Users go through `init(alloc)` and setters (F2).  A struct-update form
 (`Person { id: 1, ..Person.init(a) }`) or `= default` on fields would give the literal back; not in any planned
 slice: proposed for 11q (annotations already put per-field data on fields) or a small 11b-style item.
@@ -83,9 +83,9 @@ let back = AddressBook.decode(wire.Input { data: bytes.as_slice(), alloc: a })?
 defer back.deinit()
 ```
 
-### F5. Two fallible linear temporaries in one call leak the first (L001)
+### F5. Two fallible linear temporaries in one call leak the first (L0001)
 
-`m.metadata_mut().insert(String.lit(a, "server")?, String.lit(a, "charmi")?)?` is L001: if the second `?` exits,
+`m.metadata_mut().insert(String.lit(a, "server")?, String.lit(a, "charmi")?)?` is L0001: if the second `?` exits,
 the first `String` is live.  It must be split into `let` + `errdefer` + `let` (samples.charmi `response`).  The
 diagnostic is right; the fix is ceremony.  An expression-level rule (temporaries of a call are released when a later
 argument's `?` exits, when they are disposable) would remove it; record under 11c.
@@ -96,9 +96,9 @@ Setters take `Str` (UTF-8 checked), so a literal is `Str.lit("Alice")`; a `Strin
 empty one `String.new(a)`, but an empty list is `List(u8).init(a)` (one constructor name across std, 11r).  A
 string literal coercing to `Str` where `Str` is expected would make `p.set_name("Alice")` work.
 
-### F7. Errors cannot name the field with a string (B004), nor be annotated at `?` (→ 11f, 11m)
+### F7. Errors cannot name the field with a string (B0102), nor be annotated at `?` (→ 11f, 11m)
 
-A `DecodeError` carrying `[]u8` field names is a view, and then `decode` returning it is B004 (same as F1).  The path
+A `DecodeError` carrying `[]u8` field names is a view, and then `decode` returning it is B0102 (same as F1).  The path
 (`tutorial.AddressBook.people.phones.number`) is therefore copied into a fixed 120-byte buffer inside the error.
 Adding the name as the error propagates needs `?` with context; today the generated code records it from an
 `errdefer` into the reader (`errdefer r.blame(field, Person.field_name(field))`) and the top-level `decode` attaches
@@ -107,11 +107,11 @@ rule; with `'static` string slices (literals) exempt from view rules it would be
 
 ## 2. What hurts the runtime and generator author
 
-### F8. The B001 cascade shapes the whole decoder (→ 11m)
+### F8. The B0001 cascade shapes the whole decoder (→ 11m)
 
 A call passing `&mut reader` (a struct holding the input slice) together with any other `&mut` (the message being
 filled) makes the checker assume the callee may store loans of one into the other; the second loop iteration is
-then B001 ("borrowed again here, in a later iteration").  So the natural API is impossible:
+then B0001 ("borrowed again here, in a later iteration").  So the natural API is impossible:
 
 ```charmi
 // wanted (the runtime's first version)
@@ -137,7 +137,7 @@ header).  charmc's CONVENTIONS.md rule ("no slices in structs a `&mut` method re
 ### F9. A borrow-checker false positive: `[]u8` and `[N]u8` in one struct (compiler bug, fixed)
 
 A struct holding both a slice and a byte array made every `u8` its `&mut self` methods return count as a loan on
-`*self` (B001 at the next call); `[N]u64` did not.  The runtime worked around it by storing the error location's path
+`*self` (B0001 at the next call); `[N]u64` did not.  The runtime worked around it by storing the error location's path
 as `[15]u64` words with shift helpers.  Fixed on master by the bugfix lane (D-1960: calls no longer park the
 receiver's own loan in external memory; regression test tests/run/borrow_slice_and_byte_fields.charmi); the
 workaround can now become a plain `[N]u8`.
@@ -145,8 +145,8 @@ workaround can now become a plain `[N]u8`.
 ### F10. Recursive linear types cannot be released or merged in safe code
 
 A message that contains itself (`Tree { children: List(Tree), left: ?Box(Tree) }`) has a recursive `deinit` and
-`merge_from`.  Safe code may not recurse without `@recursive(max_depth = N)` (P006), which needs an error-union
-result and no linear parameters (T032); `deinit(self: Self) void` has neither.  The generated code wraps the
+`merge_from`.  Safe code may not recurse without `@recursive(max_depth = N)` (P0201), which needs an error-union
+result and no linear parameters (T0707); `deinit(self: Self) void` has neither.  The generated code wraps the
 releases of recursive messages in `unsafe { }` with a SAFETY comment (alltypes.charmi `Tree`); `charmc audit` lists
 them.  `decode` and `write` are fine (`@recursive(max_depth = 128)`, their errors have `StackExhausted`).  Options:
 let `@recursive` take a fallback for void functions (a worklist std provides, `mem.dispose_deep`), or let a
@@ -156,36 +156,36 @@ note in 11c (destructors) or 11p.
 ### F11. Interfaces cannot declare constructors; constrained generics fail on `List(M)` (→ 11p)
 
 The runtime's generic helpers take any generated message `M` (`Msg(M)` map codec, `merge_message(M, ..)`).
-`const Message = interface { fn init(alloc: Allocator) Self .. }` is C005 ("needs a receiver"), and with the
-interface minus `init`, `comptime M: Message` then `List(M)` in a signature is C008 ("a value of an opaque type
+`const Message = interface { fn init(alloc: Allocator) Self .. }` is T0301 ("needs a receiver"), and with the
+interface minus `init`, `comptime M: Message` then `List(M)` in a signature is C0003 ("a value of an opaque type
 parameter cannot be evaluated at compile time": `List`'s own comptime check runs in the generic pre-check).  So the
 helpers take `comptime M: type` (duck typed), and the pre-check of an unconstrained `pub` generic treats passing
-`r` to `v.merge(r)` as a move (C003, L002): it needs an explicit reborrow `v.merge(&mut *r)`.  Both are 11p items:
+`r` to `v.merge(r)` as a move (L0006, L0101): it needs an explicit reborrow `v.merge(&mut *r)`.  Both are 11p items:
 static members in interfaces, and pre-checks that let a std type constructor run on an interface-constrained
 parameter.
 
 ### F12. Disposal of composite values (→ 11r)
 
-`mem.dispose` works on a disposable `T` but not on `?T` or on a tuple of disposables (C011 for `(String, i32)`, from
+`mem.dispose` works on a disposable `T` but not on `?T` or on a tuple of disposables (C0005 for `(String, i32)`, from
 `Map.try_insert`'s returned pair), so the runtime has `wire.drop(T, ?T)`, `wire.clear`, and unpacks pairs by hand.
 11r's "`mem.dispose` on `?T`" covers half; tuples should follow.
 
 ### F13. Smaller frictions
 
 * The newline rule bit three times: a tail `.Invalid(p, l)` or `.Plain` after a statement line parses as a method
-  call on the previous line's value (T014 / "no method named `Invalid` on type `void`"); the T014 help is good, the
-  N004 variant of it is not (says nothing about the newline rule).  Fix: give N004 the same help when the receiver
+  call on the previous line's value (T0007 / "no method named `Invalid` on type `void`"); the T0007 help is good, the
+  N0004 variant of it is not (says nothing about the newline rule).  Fix: give N0004 the same help when the receiver
   is the previous statement's value.
-* `is` cannot bind under `not` or `or` (T052): `not (f.oneof is Some(x) and x == o)` became a helper `member_of`.
-* `["errors.DecodeError", "wire"]` is T001 without a `[3][]u8` annotation (llm.md §11, known); `for k in &TAKEN`
-  yields `[]u8`, not `&[]u8` (a `*k` is T007).
+* `is` cannot bind under `not` or `or` (T0204): `not (f.oneof is Some(x) and x == o)` became a helper `member_of`.
+* `["errors.DecodeError", "wire"]` is T0001 without a `[3][]u8` annotation (llm.md §11, known); `for k in &TAKEN`
+  yields `[]u8`, not `&[]u8` (a `*k` is T0006).
 * Index proofs: `if i == n or text[i] == b'\n'` inside `for i in 0..(n +% 1)` and `j = i +% 1; if j < len { b[j] }`
-  patterns are not tracked (11n); `for i in 0u32..n` with a run-time `n` gives `i * 8` P001, fixed by making `n` a
+  patterns are not tracked (11n); `for i in 0u32..n` with a run-time `n` gives `i * 8` P0101, fixed by making `n` a
   `Range(u32, 1, 9)`.
 * `testing.fail(..)` is a `TestError`, not an `E!T`: `return Err(testing.fail(..))` (a `testing.fail_now(..)?`
   returning `TestError!never` would read better).
 * `io.read_to_end(io.Stdin, &mut sin, &mut input)`: the type argument repeats what `&mut sin` says (no inference,
-  T002).
+  T0101).
 * `map_err` adapters per error pair: `schema.oom`, `wire.oom`, `eoom`, `decode_failed`, `encode_failed` (11f
   lifting).
 * The generator cannot run `charmc fmt` as a library, so generated files end with `// fmt: ignore-file` instead of

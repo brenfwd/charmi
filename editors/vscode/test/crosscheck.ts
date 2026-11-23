@@ -11,7 +11,7 @@
 // family (keyword -> keyword/storage/constant.language, int -> integer
 // constant, string -> string, ...), text between lexer tokens must be
 // whitespace or a comment (`///` but not `////` a documentation comment), and
-// nothing may be scoped `invalid.*`. Files the lexer rejects (S002-S006) are
+// nothing may be scoped `invalid.*`. Files the lexer rejects (S0003-S0006) are
 // skipped: those are covered by the invalid-token unit test instead.
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -237,7 +237,7 @@ async function main(): Promise<number> {
   let failures = 0;
   for (const f of files) {
     const lex = lexed[f];
-    const lexErrors = lex.errors.filter((e) => /^S00[2-6]$|^S011$/.test(e.code));
+    const lexErrors = lex.errors.filter((e) => /^S000[2-7]$/.test(e.code));
     if (lexErrors.length > 0) {
       skipped++;
       continue;

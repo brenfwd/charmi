@@ -35,7 +35,7 @@ type-check on every host (D-208); the facade declares what the two share and
 selects the rest with `match target.os { .Macos => macos.X, .Linux =>
 linux.X, .Windows => linux.X }`, which folds, so only the taken arm is
 lowered and an extern of the other OS is never a symbol of the object.
-Windows (and x86-64 macOS) is D005 whenever std.sys is in the module graph.
+Windows (and x86-64 macOS) is F0204 whenever std.sys is in the module graph.
 Only std.event imports the per-OS modules itself (its two backends).
 
 D-256's list, resolved:
@@ -143,7 +143,7 @@ examples and std's tests for whoever has one.
   on a body-less `fn`) -> `declare_runtime_intrinsic` -> a call becomes
   `HIntrinsicCall` -> `cir.Intrinsic` -> `FnCodegen.intrinsic` (5b) or
   `math_intrinsic` (5g); at comptime the interpreter evaluates the math names
-  (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C008 for the others.
+  (`comptime.MF_INT_NAMES`, `MF_FLOAT_NAMES`) and raises C0003 for the others.
 
 ### std.net and std.event (phase 6c, D-343..D-348)
 
@@ -205,14 +205,14 @@ examples and std's tests for whoever has one.
 * **Spawn checks**: `check_template_call` binds a left-out `comptime F:
   type` to a closure literal's type (`closure_type_args`, D-351); for a std
   function marked `@thread_spawn[(scoped)]` (`spawn_attr`),
-  `check_spawn_closure` reports C011 at the closure (no parameters, `Send`
+  `check_spawn_closure` reports C0005 at the closure (no parameters, `Send`
   captures, a `Send` result holding no reference and not `never`, D-360)
   and appends
   `(stack_size, closure span)` to the closure's call
   `HFunction.thread_entries` -> `cir.Function.thread_entries`.
   `HFunction.thread_spawn` / `cir.Function.thread_spawn` mark the spawn
   functions themselves; for "thread" the borrow checker's
-  `check_spawn_loans` refuses a closure argument holding any loan (C011
+  `check_spawn_loans` refuses a closure argument holding any loan (C0005
   at the call naming the borrowed place, D-360: a container from
   `heap.page()` holds none); for "scoped" its
   `check_thread_loans` checks the owner of every loan the closure argument
@@ -222,9 +222,9 @@ examples and std's tests for whoever has one.
   collected before the check pass (`collect_thread_loans`); while a live
   value holds one, a call or assignment storing a loan into its owner
   (`check_thread_inflow`, replayed on a copy of the state with the owners
-  emptied) must store only loans a scoped closure could hold, else C011 at
+  emptied) must store only loans a scoped closure could hold, else C0005 at
   the first such instruction per loan (`report_inflows`, D-410).
-* **The trampoline and P007**: std.thread's one `@thread_start extern "c"
+* **The trampoline and P0202**: std.thread's one `@thread_start extern "c"
   fn thread_main` is a C entry (D-336: it sets the thread's `@recursive`
   limit via `charmi:foreign_limit`) that calls `Start.run(packet)` through
   a `fn` pointer.  `thread_start` exempts it from the driver's 64 KiB
@@ -258,7 +258,7 @@ examples and std's tests for whoever has one.
   Because the handle reaches raw memory holding a reference, the borrow
   checker gives a spawn's result every loan of its arguments (D-099); the
   spawn functions launder the packet address through a `usize` so their
-  own returns hold no loan (B004).  `collections.drain_take_raw` lets a
+  own returns hold no loan (B0102).  `collections.drain_take_raw` lets a
   drain hand out such elements without keeping the container borrowed.
 
 ### std.fiber: the switch, the stacks and the loop (phase 6i, D-391..D-400)
@@ -279,13 +279,13 @@ examples and std's tests for whoever has one.
   `charmi:fiber_entry(ctx)`, which clears `fresh`, sets the limit, zeroes
   the counts and calls `ctx.run(ctx.arg)`, a `never` function).
   `charmi:fiber_slot` is one internal thread-local word.
-* **Stacks and P007** (D-393): a fiber's mapping is a guard page
+* **Stacks and P0202** (D-393): a fiber's mapping is a guard page
   (`sys.protect_none`), `stack_size - FIBER_RESERVE` of stack (the region
-  P007 checks; its bottom is the `@recursive` limit), and the 16 KiB
+  P0202 checks; its bottom is the `@recursive` limit), and the 16 KiB
   reserve holding the fiber's record.  `@thread_spawn(fiber, stack_size,
   f)` (`sema.spawn_attr_form`, shared with std.thread's
   `@thread_spawn(thread|scoped, stack_size, f)`) makes
-  `check_spawn_closure` -> `check_fiber_closure` check the closure (C011:
+  `check_spawn_closure` -> `check_fiber_closure` check the closure (C0005:
   no parameters, a stack size in [32 KiB, 1 GiB], a result holding no
   reference and not `never`) and append `(size, span, "fiber")` to the
   closure's `thread_entries`; the driver's `stack` stage calls
@@ -294,7 +294,7 @@ examples and std's tests for whoever has one.
   `FIBER_ENTRY_FRAME` + `LEAF_RESERVE` against `stack_size -
   FIBER_RESERVE`.  `CallGraph.switches` marks the functions with a
   `fiber.switch`; `StackBounds.frame` adds `FIBER_SWITCH_FRAME` to theirs
-  and the P007 path notes them (`switch_note`).  std's I/O externs carry
+  and the P0202 path notes them (`switch_note`).  std's I/O externs carry
   `@stack_hint(2048)` and the driver links Linux programs with `-z now`,
   so no lazy binding runs on a fiber's stack.
 * **Borrows** (D-394): `Scheduler.state` and `JoinHandle.header` are raw
@@ -304,10 +304,10 @@ examples and std's tests for whoever has one.
   `borrow.collect_returned` did not count a by-value closure parameter as
   a source of the single-parameter view rule (gone since decisions
   view-many-params), and `check_fiber_result`
-  reports B004 when a fiber entry's call function returns a value holding
+  reports B0102 when a fiber entry's call function returns a value holding
   a loan on its captures' own storage (replayed without the receiver's
   `StorageDead`, which would fold those loans into the receiver's
-  pseudo-loan); `check_fiber_store` reports B003 when such a loan reaches
+  pseudo-loan); `check_fiber_store` reports B0101 when such a loan reaches
   SINK.  `Anchor` (and std.thread's `Start`) declare `SEALED_FIELDS`, so
   `reaches_open_raw` skips them in D-240's target rule (D-400).
 * **Handles stored whole** (D-400): `call_stores` collects the arguments
@@ -335,7 +335,7 @@ examples and std's tests for whoever has one.
   wait and switch to `main`; the run-queue ring and the timer heap have a
   slot per live fiber, reserved at spawn (`reserve`).  An off-fiber `join`
   drives until its packet's header says done; `close` drives until no
-  fiber is live.  At compile time a fiber intrinsic is C008 at the call
+  fiber is live.  At compile time a fiber intrinsic is C0003 at the call
   into std.fiber (`comptime.fail_fiber`, D-398).
 
 ### std.compress (phase 6e, D-361..D-367)
@@ -343,7 +343,7 @@ examples and std's tests for whoever has one.
 Pure, safe Charmi (no `extern`, no `unsafe`; a grep test): std/compress.charmi
 (module `std.compress`, `pub import`s and aliases) over
 std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
-(P006 is never needed) and every index is masked (`& WMASK`, `& WIN_MASK`,
+(P0201 is never needed) and every index is masked (`& WMASK`, `& WIN_MASK`,
 `% 288`) or tested, so no proof needs `unsafe`.
 
 * **Inflate state.** `Inflater` holds a `mem.Box(State)`: the 32 KiB window
@@ -388,14 +388,14 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   Room for all the output a call can cause is reserved in `out` first
   (`reserve_for`), so the bit writer never fails.
 * **Made in place (slice 6.1a, D-408).**  Both states are boxed with
-  `mem.Box(T).new_zeroed(alloc)` (`pub(package)`; C011 unless `T` is plain
+  `mem.Box(T).new_zeroed(alloc)` (`pub(package)`; C0005 unless `T` is plain
   data -- booleans, integers, floats, arrays and structs of them -- so zero
   bytes are a valid `T`, and std.compress stays free of `unsafe`), then the few non-zero fields
   are set (`fresh` / `fresh_state` stay as the reference the tests compare
   with).  `Box.deinit` of a free `T` frees the block without moving the
   value out (`unbox`).  So neither the 340 KiB encoder nor the 38 KiB
   decoder is ever a stack value, and a 64 KiB fiber can compress
-  (P007 bounded `zlib.compress` at about 1 MiB before;
+  (P0202 bounded `zlib.compress` at about 1 MiB before;
   tests/run/compress_in_fiber.charmi).
 * **Containers.** zlib and gzip framing live in the inflater's `HEADER` /
   `TRAILER` modes (so `ZlibReader` streams them) and in
@@ -407,7 +407,7 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
   `pending` and is kept in `failed` for every later `read` (D-367);
   `zlib.ZlibWriter` stages a `Deflater`'s output and writes it to the inner
   writer after each call.  The constructors take the `Inflater` /
-  `Deflater` by value (B004's single-parameter rule, D-366; lifted by decisions view-many-params).
+  `Deflater` by value (B0102's single-parameter rule, D-366; lifted by decisions view-many-params).
 
 ### std.json (phase 6g, D-376..D-381)
 
@@ -438,16 +438,16 @@ std/compress/{inflate,deflate,zlib,gzip,adler32}.charmi.  Nothing recurses
 * **Derive generator.** `encode_at(T, x, w, path, seen)`: a `comptime if` chain on `T.kind_of` (helpers `is_bytes`,
   `is_option`, `is_list`, `is_text`, `is_text_map` recognise `[]u8`, `?T`, `List`, `Str` / `String` and `Map` by name
   or type); `path` and `seen` are comptime `[]u8` built with `cat` (`@comptime_alloc`).  `seen` is `"|A|B|"`, the names
-  of the types on the current path: a struct or enum already in it is C011 "recursive type".  `Dec.at(T, id, path,
+  of the types on the current path: a struct or enum already in it is C0005 "recursive type".  `Dec.at(T, id, path,
   seen, owned)` is the decoder's equivalent; for a struct, tuple or enum with payloads it calls the macros
   `gen_struct` / `gen_tuple` / `gen_enum` (`gen_fields`), which expand per instance inside the generic function: the
   macro runs with `T` bound, builds `Tokens` with `quote` / `concat` / `meta.ident("T")` (the generic function's own
   names, so hygiene lets the expansion see them) / `meta.gensym("g")` (one local per field) and the literal.
-  `decode` is a macro too so that the one `Dec` parameter is made at the call site (B004, D-379).
+  `decode` is a macro too so that the one `Dec` parameter is made at the call site (B0102, D-379).
 * **Borrow-checker interactions found on the way** (decisions D-376, D-378, D-379): a function returning an owner built
-  from a call with two loan-carrying arguments is B004, a type holding a `&mut List(u8)` that satisfies `io.Writer`
+  from a call with two loan-carrying arguments is B0102, a type holding a `&mut List(u8)` that satisfies `io.Writer`
   makes the program-wide `dyn io.Writer` analysis too coarse for std.compress, and a writer that outlives an
-  `errdefer`/`?` on the list it borrows is L008 (so the tests write through an owning `ListWriter`).
+  `errdefer`/`?` on the list it borrows is L0104 (so the tests write through an owning `ListWriter`).
 
 ### std.crypto (phase 6f, D-368..D-374)
 
@@ -470,7 +470,7 @@ std/crypto/{random,ct,aes,rsa,openssl}.charmi.  Nothing recurses.
 * **Visibility.** std.crypto is a subpackage, so it reaches std.sys /
   std.os, and std.env reaches `random.make_random` / `retire_random`,
   through D-368's rule that all std modules are one package for
-  `pub(package)` (`resolve.same_package` / `is_std_module`; N007 / N008
+  `pub(package)` (`resolve.same_package` / `is_std_module`; N0101 / N0102
   name the package `std`).
 * **Handles.** Each cipher / key is a `linear struct` whose private field
   is the OpenSSL object's address as a `usize` (`ctx_at` / `key_at` turn
@@ -537,7 +537,7 @@ LLVM-libc entries do, `<cache>` = `$CHARMI_LLVM_LIBC_CACHE`, else `$XDG_CACHE_HO
 `<prefix>-<version>-<target>-<recipe>` (`staticlink.VENDORED`: `awslc-`, `sqlite-`, `blake2-`).  `<target>` is the architecture
 of a `--static` link, whose entry must be built against the LLVM-libc in use (its `VERSION` names that recipe), or
 `host` for a dynamic link on the host (`charmc run`, `charmc test`).  charmc adds `-L<entry>/lib` ahead of the system
-directories, so `-lsqlite3` / `-lcrypto` take the static archive and the binary has no `NEEDED` entry for it.  A missing entry is D012 with the one command that builds
+directories, so `-lsqlite3` / `-lcrypto` take the static archive and the binary has no `NEEDED` entry for it.  A missing entry is F0202 with the one command that builds
 it, e.g. `./x run -- uv run python tools/cdep_build.py sqlite --arch aarch64` or `tools/awslc_build.py --host`.  charmc
 does not build it on demand: aws-lc needs cmake, ninja, the network once and minutes of CPU, which a compile must
 not start unasked (the builders take the entry's lock, so concurrent builds are safe).  Cross builds work wherever
@@ -578,7 +578,7 @@ way; aws-lc (cmake) and libc++ keep their builders.
    `confine` directories import them.
 3. **Register and wrap it.**  Add one row to `VENDORED` in charmc/src/backend/staticlink.charmi (`lib`, `prefix: "NAME-"`,
    `builder: "tools/cdep_build.py NAME"`), so charmc finds the entry, adds its `lib` directory to the link and
-   names the build command in its D012; then write the safe API over the raw module (std.crypto.hash over
+   names the build command in its F0202; then write the safe API over the raw module (std.crypto.hash over
    `std.blake2_raw`) with known-answer tests.
 
 #### Patching a vendored library
@@ -664,7 +664,7 @@ with bit-packed masks) and charmi0/simdfold.py (`lane_op`, `reduce`,
   greps for `extern`, `printf`, `@bit_cast` and `unsafe`).
 * `Map` / `Set` borrowed-key methods live in std/collections (`find_str`
   is the probe loop comparing with `String.eql_str`), guarded by
-  `K != str.String` (C011); `Map.take_slot` moves an entry out of a found
+  `K != str.String` (C0005); `Map.take_slot` moves an entry out of a found
   slot, so `Set.remove` / `remove_str` return a key that borrows nothing
   of the lookup key (D-252).
 * Floats (D-251): `std/str/num.charmi`'s `Decimal` (an exact

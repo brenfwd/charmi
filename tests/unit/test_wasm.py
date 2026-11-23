@@ -13,7 +13,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 * FactsTests: std/sys/wasi.charmi's constants and charmc's fixed WASI C facts
   (D-1945) are the SDK's headers' values.
 * BuildTests: a hello world with arguments, the environment and a file runs;
-  calling into std.thread for wasm is D005 at the call, importing it alone is not; a `usize` crosses the C
+  calling into std.thread for wasm is F0204 at the call, importing it alone is not; a `usize` crosses the C
   boundary as `size_t` (saturated); the module needs nothing but WASI.
 * InterpTests: bootstrap/wasm.c builds warning-free and runs a small Charmi
   program like wasmtime does (D-1948).
@@ -22,12 +22,12 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
   `tools/wasm_seed.py --check` reproduces it while charmc/ and std/ are the
   seed's commit's; HEAD's seed entry point type-checks for wasm32-wasi (D-3220).
 * SeedStackTests (the `cross` stage): the static stack bound of charmc's wasm
-  entry point (P007) stays within STACK_BUDGET (D-3230).
+  entry point (P0202) stays within STACK_BUDGET (D-3230).
 * WasmCorpusTests (the `cross` stage; the unit stage skips it with
   CHARMI_CROSS=skip): every tests/run program that does not keep itself off
   wasm (`// run-hosts:` without `wasm32` / `wasi`, D-1947) builds for
   wasm32-wasi and runs with the expected output and exit status; a program
-  that reaches a module WASI cannot back (D005) is skipped.
+  that reaches a module WASI cannot back (F0204) is skipped.
 """
 
 from __future__ import annotations
@@ -140,7 +140,7 @@ class TripleTests(unittest.TestCase):
             self.assertFalse(targets.target_supported(text), text)
 
     def test_unsupported_wasm_triple_suggests_wasm32_wasi(self):
-        # D005 for a wasm triple std does not support, with a did-you-mean (refused before any link: no SDK).
+        # F0204 for a wasm triple std does not support, with a did-you-mean (refused before any link: no SDK).
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "m.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -149,7 +149,7 @@ class TripleTests(unittest.TestCase):
                 r = charmc(["build", src, "--target", text, "-o", os.path.join(tmp, "m")], cwd=tmp)
                 out = r.stdout + r.stderr
                 self.assertNotEqual(r.returncode, 0, out)
-                self.assertIn("D005", out)
+                self.assertIn("F0204", out)
                 self.assertIn(f"the standard library does not support the target `{text}`", out)
                 self.assertIn("did you mean `--target wasm32-wasi`? (WASI preview 1)", out)
 
@@ -314,7 +314,7 @@ import std.thread
 pub fn main() void {}
 """
 
-# std.thread reached at run time: D005 at the call (D-3094).
+# std.thread reached at run time: F0204 at the call (D-3094).
 AEAD_CIPHERS = """\
 import std.collections.List
 import std.crypto.aead
@@ -410,10 +410,10 @@ class BuildTests(unittest.TestCase):
             self.assertIn('"fails" ... FAILED', out)
             self.assertIn("1 passed; 1 failed", out)
 
-    def test_threads_reached_are_d005_at_the_call(self):
-        # D005 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
+    def test_threads_reached_are_f0204_at_the_call(self):
+        # F0204 only when a refused module's function is reached at run time, at the call (D-3094).  No SDK: the
         # call graph runs before code generation.  `build` frees the syntax trees the module spans live in before
-        # the call graph (D-1964), which once made it miss every D005 and fail at link time instead.
+        # the call graph (D-1964), which once made it miss every F0204 and fail at link time instead.
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -423,13 +423,13 @@ class BuildTests(unittest.TestCase):
                     r = charmc(args[:1] + [src, "--target", TRIPLE, "--error-format=short"] + args[1:], cwd=tmp)
                     out = r.stdout + r.stderr
                     self.assertNotEqual(r.returncode, 0, out)
-                    self.assertIn("D005", out)
+                    self.assertIn("F0204", out)
                     self.assertIn("`std.thread` is not available on `wasm32-wasi`", out)
                     self.assertIn("t.charmi:3:20:", out)
-                    self.assertEqual(out.count("D005"), 1, out)
+                    self.assertEqual(out.count("F0204"), 1, out)
 
-    def test_threads_reached_are_d005_in_a_build_too(self):
-        # A build frees the syntax trees before the call graph's check: the D005 must survive that (it did not,
+    def test_threads_reached_are_f0204_in_a_build_too(self):
+        # A build frees the syntax trees before the call graph's check: the F0204 must survive that (it did not,
         # so a build trapped at run time where `check` refused it).
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "t.charmi")
@@ -471,8 +471,8 @@ class BuildTests(unittest.TestCase):
             p = run_module(wasm, [], tmp)
             self.assertEqual(p.stdout, "sealed and opened: true true\n", p.stdout + p.stderr)
 
-    def test_threads_address_taken_is_d005_where_taken(self):
-        # A refused function reached only by its address (no call edge) is D005 where the address is taken.
+    def test_threads_address_taken_is_f0204_where_taken(self):
+        # A refused function reached only by its address (no call edge) is F0204 where the address is taken.
         src_text = ("import std.thread\n\nfn pick() fn() usize { thread.available_parallelism }\n\n"
                     "pub fn main() void {\n    let _ = pick()\n}\n")
         with tempfile.TemporaryDirectory() as tmp:
@@ -498,7 +498,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
-CORPUS_SKIP_RE = re.compile(r"\bD005\b")
+CORPUS_SKIP_RE = re.compile(r"\bF0204\b")
 
 
 class InterpTests(unittest.TestCase):
@@ -623,7 +623,7 @@ class SeedTests(unittest.TestCase):
 
     def test_head_entry_point_checks_for_wasm(self):
         # What tools/wasm_seed.py builds, check-only: charmc's wasm entry point and every module it imports must be
-        # available on wasm32-wasi (D-3220: `watch` imported std.fiber through cli, D005, and only a seed refresh saw
+        # available on wasm32-wasi (D-3220: `watch` imported std.fiber through cli, F0204, and only a seed refresh saw
         # it).  About 10 s, no SDK.
         r = charmc(["check", "src/main_wasm.charmi", "--target", TRIPLE, "--error-format=short"],
                    cwd=os.path.join(REPO, "charmc"))
@@ -734,7 +734,7 @@ class SeedTests(unittest.TestCase):
         self.assertIn("reproduced bit for bit", p.stdout)
 
 
-# The stack charmc's wasm entry point may need (P007's static bound, D-3230): the seed is linked with
+# The stack charmc's wasm entry point may need (P0202's static bound, D-3230): the seed is linked with
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
 # bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
 # in one component, each counted at its own max_depth) and 298 MiB after D-3294 (the checker's tree recursions share a
@@ -756,7 +756,7 @@ class SeedStackTests(unittest.TestCase):
 
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_wasm_entry_stack_fits_the_budget(self):
-        # A count, not a time: P007's bound of `charmi:env_start` against STACK_BUDGET.  The bound needs LLVM's frame
+        # A count, not a time: P0202's bound of `charmi:env_start` against STACK_BUDGET.  The bound needs LLVM's frame
         # sizes, so this is the seed's whole -O2 build (about 6 min, 3 GB): the cross stage, not the unit stage.
         need_sdk(self)
         sys.path.insert(0, os.path.join(REPO, "tools"))
@@ -767,7 +767,7 @@ class SeedStackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             r = charmc(flags + ["-o", os.path.join(tmp, "charmc.wasm")], cwd=os.path.join(REPO, "charmc"), env=env,
                        timeout=1800)
-        self.assertNotIn("P007", r.stdout + r.stderr, r.stderr[-6000:])
+        self.assertNotIn("P0202", r.stdout + r.stderr, r.stderr[-6000:])
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
         self.assertIn("stack report: `charmi:env_start` may need", r.stderr)
 
@@ -847,7 +847,7 @@ class WasmCorpusTests(unittest.TestCase):
             results = list(zip(items, pool.map(corpus_one, items)))
         skipped = [os.path.basename(p) for p, (s, _) in results if s == "skip"]
         if skipped:
-            print(f"wasm corpus: {len(skipped)} programs reach a module WASI cannot back (D005): "
+            print(f"wasm corpus: {len(skipped)} programs reach a module WASI cannot back (F0204): "
                   + ", ".join(skipped), file=sys.stderr)
         for path, (status, detail) in results:
             with self.subTest(program=os.path.relpath(path, REPO)):

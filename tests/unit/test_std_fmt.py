@@ -3,7 +3,7 @@
 * The expansion text of `fmt("{} {}", a, b,)` (each argument evaluated
   once into a hygienic tuple `(a, b,)`), and of a call with no arguments
   (`{}`); decisions D-293.
-* Every misuse is C011 at the caller's `fmt(...)` call -- line and column
+* Every misuse is C0005 at the caller's `fmt(...)` call -- line and column
   of the call, a `fmt:` message naming the placeholder, its column and the
   argument type -- with a label at std.str's expansion.
 * Memoization: one `Formatted` type per format string and argument types.

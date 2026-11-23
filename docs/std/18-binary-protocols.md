@@ -90,7 +90,7 @@ A `[]u8` field must say which (`.Str`, `.Bytes` or `.Rest`); a `max` it leaves o
 other field type (an enum with payloads, a pointer), a parameter a kind does not take (`max` on an integer, `unit` on
 `.Bytes`, `item` outside `.List`, `max_bytes` on a fixed-width field), `@wire.since` on a field that is not `?T`, `.Rest`
 before the last field (also a struct ending in `.Rest`) and a linear field are compile errors naming the field path
-(one C011 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
+(one C0005 each; `@wire.since` / `@wire.until` on a non-`?T`, `.Rest` not last, and `dispatch` errors point at the user's field or packet, while field-kind errors still point inside `std/wire.charmi` with the instance note at the user's call: docs/backlog.md
 "std.wire follow-ups").
 
 **Bit fields** (D-2780).  `@wire.bits(n)` on consecutive integer, `bool` (`n` = 1) or plain-enum fields packs them

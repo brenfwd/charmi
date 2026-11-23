@@ -68,9 +68,9 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual(lspq.referenced_names(body, "walk"), ["Node", "u32", "bool", "visit", "finish"])
 
     def test_diagnostic_line_is_path_line_code_message(self):
-        diagnostic = {"range": {"start": {"line": 1, "character": 4}}, "code": "T001", "message": "mismatched\nhelp: x"}
-        self.assertEqual(lspq.diagnostic_line("/repo", "/repo/a/b.charmi", diagnostic), "a/b.charmi:2 T001 mismatched")
-        self.assertEqual(lspq.diagnostic_line("/repo", "/tmp/c.charmi", diagnostic), "/tmp/c.charmi:2 T001 mismatched")
+        diagnostic = {"range": {"start": {"line": 1, "character": 4}}, "code": "T0001", "message": "mismatched\nhelp: x"}
+        self.assertEqual(lspq.diagnostic_line("/repo", "/repo/a/b.charmi", diagnostic), "a/b.charmi:2 T0001 mismatched")
+        self.assertEqual(lspq.diagnostic_line("/repo", "/tmp/c.charmi", diagnostic), "/tmp/c.charmi:2 T0001 mismatched")
 
 
 class FakeServer:
@@ -128,7 +128,7 @@ class CheckOutcomeTests(unittest.TestCase):
         self.assertEqual(lines[-1], lspq.FILE_LOCAL_NOTE)
 
     def test_diagnostics_are_exit_1(self):
-        diagnostic = {"range": {"start": {"line": 0, "character": 0}}, "code": "T001", "message": "bad"}
+        diagnostic = {"range": {"start": {"line": 0, "character": 0}}, "code": "T0001", "message": "bad"}
         self.assertEqual(self.check(FakeServer(0.5, [diagnostic]))[0], 1)
 
     def test_no_compiler_is_not_checked(self):
@@ -195,7 +195,7 @@ class ServerTests(unittest.TestCase):
                 f.write('fn main() {\n    let x: i32 = "a"\n}\n')
             code, out = self.check(bad)
         self.assertEqual(code, 1)
-        self.assertIn(f"{bad}:2 T001 mismatched types", out)
+        self.assertIn(f"{bad}:2 T0001 mismatched types", out)
         self.assertEqual(out.splitlines()[-1], "file-local; ./x check before committing")
 
     def test_check_files_accepts_a_clean_file(self):

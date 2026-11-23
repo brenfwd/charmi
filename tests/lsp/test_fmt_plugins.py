@@ -266,14 +266,14 @@ class FmtPluginsLspTest(unittest.TestCase):
 
     def test_each_finding_is_shown_once_with_sema_types(self) -> None:
         # The editor matches with sema's facts as `charmc check` does (a call's result is an option), and shows each
-        # finding once: `charmc check`'s W009/D030 are not published beside the server's own `charmi-fmt` ones.
+        # finding once: `charmc check`'s X0102/X0101 are not published beside the server's own `charmi-fmt` ones.
         with open(os.path.join(self.pkg, "rules.charmi"), "w", encoding="utf-8") as f:
             f.write('import std.syntax.Rule\n\npub const rules = [\n    Rule { name: "opt", on: .MethodOn("Option", '
                     '"is_some"), action: .Lint, message: "is_some on an option" },\n]\n')
         src = "fn maybe() ?i32 { Some(1) }\n\npub fn main() void {\n    let a = maybe().is_some()\n}\n"
         diags = self.open(self.server(), src)
         self.assertEqual(summary(diags), [("opt", 2, 3, 20)])
-        self.assertEqual([d for d in diags if d.get("code") in ("W009", "D030")], [])
+        self.assertEqual([d for d in diags if d.get("code") in ("X0102", "X0101")], [])
 
     def test_turned_off(self) -> None:
         diags = self.open(self.server({"fmtPlugins": False}))

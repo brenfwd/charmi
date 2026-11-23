@@ -33,8 +33,8 @@ with workspace_patterns, match the package's path with member_matches / glob_seg
 inputs.isfile / read_text so the build cache's input log sees them).  project.lock_dir (workspace ?? dir) is where
 deps.charmi reads and writes `charmi.lock` (lockdir; path sources relative to it; keep_other_entries keeps the other
 members' entries), where cli.target_path puts `target/`, and what driver.build_inputs and the language server list.
-workspace.charmi turns a start directory into a `Workspace` (load: the root, the members in order, `here`; D004 /
-D008 for bad members; a package on its own is a workspace of one) and answers `find`, `unknown_package` and
+workspace.charmi turns a start directory into a `Workspace` (load: the root, the members in order, `here`; K0001 /
+K0101 for bad members; a package on its own is a workspace of one) and answers `find`, `unknown_package` and
 `is_program`.  cli.run_members (build / run / check / test without FILE) keeps today's path (one_member on ".")
 unless `-p` / `--workspace` / `--exclude` were given or it runs at a virtual root, then runs run_package (start
 directory = the member's) or cmd_test (the member's directory as `test DIR`) per member on diagnostics of its own,

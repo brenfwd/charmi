@@ -32,7 +32,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = os.path.join(ROOT, "bootstrap", "charmc.wasm.gz")
 MANIFEST = os.path.join(ROOT, "bootstrap", "charmc.wasm.txt")
-# 448 MiB of stack: the measured P007 bound is 298 MiB (D-3294; tests/unit/test_wasm.py's STACK_BUDGET
+# 448 MiB of stack: the measured P0202 bound is 298 MiB (D-3294; tests/unit/test_wasm.py's STACK_BUDGET
 # is 310M) plus 138 MiB of headroom.  The rest of the 4 GiB address space (the runner's max-memory-size)
 # is heap: compiling charmc takes about 2.4 GiB, so 3.5 GiB is enough.
 FLAGS = ["build", "src/main_wasm.charmi", "--target", "wasm32-wasi", "-O2", "--main-stack", "448M",

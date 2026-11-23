@@ -102,7 +102,7 @@ class FixCommandTest(unittest.TestCase):
         self.assertIn("        let Pair { a, b } = self\n        b.close()\n        a.close()\n", text)
         self.assertIn("    let t = Two { n: 1 }\n}", text)  # two release methods: a choice, not applied
         check = run("check", self.path)
-        self.assertEqual(check.stderr.count("error[L001]"), 1, check.stderr)
+        self.assertEqual(check.stderr.count("error[L0001]"), 1, check.stderr)
         self.assertIn("`t`", check.stderr)
 
     def test_usage(self):

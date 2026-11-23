@@ -363,7 +363,7 @@ class LanguageServerTests(PyTestCase):
         main, util = self.package()
         code, text = self.run_py(f'sub("{util}", "n > 0", "n")', check=True)
         self.assertEqual(code, 1, text)
-        self.assertIn("util.charmi:2 T001", text)
+        self.assertIn("util.charmi:2 T0001", text)
         self.assertEqual(self.run_py(f'sub("{util}", "    n\\n", "    n > 0\\n")', check=True)[0], 0)
 
 

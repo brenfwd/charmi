@@ -1,6 +1,6 @@
 """The language server and phase 11i's string patterns (decisions D-1680), end to end over JSON-RPC: a program that
 matches byte slices reports no error; hover on a string pattern shows the literal's type; a match without `_` and a
-pattern on a `u32` report T022 / T016 as diagnostics."""
+pattern on a `u32` report T0202 / T0201 as diagnostics."""
 
 from __future__ import annotations
 
@@ -71,9 +71,9 @@ class StringPatternFeatureTest(unittest.TestCase):
 
     def test_errors_are_diagnostics(self):
         codes = sorted(d.get("code") for d in self.broken)
-        self.assertEqual(codes, ["T016", "T022"], self.broken)
-        t022 = next(d for d in self.broken if d.get("code") == "T022")
-        self.assertIn("add `_ => ..`", t022["message"])
+        self.assertEqual(codes, ["T0201", "T0202"], self.broken)
+        t0202 = next(d for d in self.broken if d.get("code") == "T0202")
+        self.assertIn("add `_ => ..`", t0202["message"])
 
 
 if __name__ == "__main__":

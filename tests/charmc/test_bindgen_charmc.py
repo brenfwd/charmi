@@ -240,13 +240,13 @@ class CliTests(Tmp):
         p = run_cli(["bindgen", h, "-o", out, "--error-format=short"])
         self.assertEqual(p.returncode, 1)
         self.assertIn("bad.h:2:", p.stderr)
-        self.assertIn("error[D007]", p.stderr)
+        self.assertIn("error[F0101]", p.stderr)
         self.assertFalse(os.path.exists(out))
 
     def test_missing_header_and_usage(self):
         p = run_cli(["bindgen", os.path.join(self.tmp, "none.h")])
         self.assertEqual(p.returncode, 1)
-        self.assertIn("error[D001]", p.stderr)
+        self.assertIn("error[K0301]", p.stderr)
         self.assertEqual(run_cli(["bindgen"]).returncode, 2)
         self.assertEqual(run_cli(["bindgen", "a.h", "--allow", "("]).returncode, 2)
         self.assertIn("`--allow (` is not a valid regular expression: missing ), unterminated subpattern at position 0",
@@ -430,7 +430,7 @@ class ReviewTests(Tmp):
         for bad in ('"', "z;x", "-lz", "a b", "", "z)"):
             p = run_cli(["bindgen", "a.h", "--link", bad])
             self.assertEqual(p.returncode, 2, bad)
-            self.assertNotIn("I001", p.stderr)
+            self.assertNotIn("I0001", p.stderr)
         h = self.header("ok.h", b"int f(int);\n")
         for good in ("z", "stdc++", "gtk-3", "ssl.3"):
             text, _ = gen(h, ["--link", good])

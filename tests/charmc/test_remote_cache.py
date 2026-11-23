@@ -729,23 +729,23 @@ class Settings(RemoteCase):
         p = self.run_on(self.b, self.xb, {}, ["build", "src/main.charmi", "-o", "out/app", "--no-remote-cache"])
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
 
-    def test_credential_in_the_manifest_is_d004(self) -> None:
+    def test_credential_in_the_manifest_is_k0001(self) -> None:
         self.set_manifest(self.b, 'remote = "https://cache.example.com/c"\ntoken = "s3cr3t"\n')
         p = self.run_on(self.b, self.xb)
         err = p.stderr.decode()
         self.assertEqual(p.returncode, 1, err)
-        self.assertIn("error[D004]: `cache.token` in `charmi.toml` would put a credential in charmi.toml, which is "
+        self.assertIn("error[K0001]: `cache.token` in `charmi.toml` would put a credential in charmi.toml, which is "
                       "committed", err)
         self.assertIn("= help: set CHARMI_REMOTE_CACHE_TOKEN (a bearer token) or CHARMI_REMOTE_CACHE_HEADERS (a "
                       "header file) in the environment: a CI secret, or your shell profile", err)
         self.assertNotIn("s3cr3t", err.replace('token = "s3cr3t"', ""))
 
-    def test_plain_http_in_the_manifest_is_d004(self) -> None:
+    def test_plain_http_in_the_manifest_is_k0001(self) -> None:
         self.set_manifest(self.b, 'remote = "http://cache.example.com/c"\n')
         p = self.run_on(self.b, self.xb)
         err = p.stderr.decode()
         self.assertEqual(p.returncode, 1, err)
-        self.assertIn("error[D004]: `cache.remote` in `charmi.toml` uses plain http to `cache.example.com`, which is "
+        self.assertIn("error[K0001]: `cache.remote` in `charmi.toml` uses plain http to `cache.example.com`, which is "
                       "not this machine", err)
         self.assertIn("= help: use https://cache.example.com/c", err)
 

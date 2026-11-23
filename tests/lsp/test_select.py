@@ -1,6 +1,6 @@
 """The language server and the `select` statement (decision select-syntax-a): `select` and `biased` are `keyword`
 semantic tokens (contextual: a variable named `select` is not), hover on a receive arm's binding shows the
-channel's element type, definition on its use goes to the binding, and a missing `closed()` arm is the T071
+channel's element type, definition on its use goes to the binding, and a missing `closed()` arm is the T0807
 `charmc check` reports."""
 
 from __future__ import annotations
@@ -100,9 +100,9 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(len(r), 1, r)
         self.assertEqual(r[0]["range"]["start"], {"line": line, "character": ch})
 
-    def test_missing_closed_arm_is_t071(self):
+    def test_missing_closed_arm_is_t0807(self):
         diags = self.c.open(uri_for("bad.charmi"), BAD)
-        self.assertIn("T071", [d.get("code") for d in diags])
+        self.assertIn("T0807", [d.get("code") for d in diags])
 
 
 if __name__ == "__main__":

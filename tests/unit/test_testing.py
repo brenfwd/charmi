@@ -159,7 +159,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = run_cli(["check", path, "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[N001]", proc.stderr)
+        self.assertIn("error[N0001]", proc.stderr)
         proc = run_cli(["test", path, "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stdout, "")
@@ -185,7 +185,7 @@ class CliTests(unittest.TestCase):
         bad = self.write("filters_bad.charmi", PROTOCOL + 'test "bad" { let x: u32 = nope }\n')
         proc = run_cli(["test", bad, "--filter", "passes", "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[N001]", proc.stderr)
+        self.assertIn("error[N0001]", proc.stderr)
 
     def test_report_and_capture(self):
         path = self.write("report.charmi", PROTOCOL)
@@ -292,7 +292,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("usage:", proc.stderr)
 
     def test_build_without_main(self):
-        """Review 5a #4: `build` / `run` of a module without `main` is T013
+        """Review 5a #4: `build` / `run` of a module without `main` is T0501
         (at the first test, naming `charmc test`), not a linker error;
         `check` and `test` accept it (D-219)."""
         path = self.write("only.charmi", 'import std.testing\n\ntest "t" { testing.expect(true)? }\n')
@@ -300,29 +300,29 @@ class CliTests(unittest.TestCase):
                      ["run", path, "--error-format=short"]):
             proc = run_cli(argv)
             self.assertEqual(proc.returncode, 1, argv)
-            self.assertIn(f"{path}:3:1: error[T013]: the entry module has no `main` function", proc.stderr)
-            self.assertNotIn("D002", proc.stderr)
+            self.assertIn(f"{path}:3:1: error[T0501]: the entry module has no `main` function", proc.stderr)
+            self.assertNotIn("F0201", proc.stderr)
         self.assertEqual(run_cli(["check", path]).returncode, 0)
         self.assertEqual(run_cli(["test", path]).returncode, 0)
         lib = self.write("lib.charmi", "fn f() u32 { 1 }\n")
         proc = run_cli(["build", lib, "-o", os.path.join(self.tmp, "lib"), "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn(f"{lib}:1:1: error[T013]", proc.stderr)
+        self.assertIn(f"{lib}:1:1: error[T0501]", proc.stderr)
 
     def test_a_library_main_in_a_package_is_not_checked(self):
         """`charmc test FILE` of a package module that is not its entry: its `main`
-        is a plain function, not the program's (D-107); a file in no package keeps T013."""
+        is a plain function, not the program's (D-107); a file in no package keeps T0501."""
         self.write("pkg/charmi.toml", '[package]\nname = "pkg"\n')
         self.write("pkg/src/main.charmi", "pub fn main() void {}\n")
         tool = self.write("pkg/src/tool.charmi",
                          'import std.testing\n\npub fn main(argv: [][]u8) u8 { 0 }\n\ntest "t" { testing.expect(true)? }\n')
         proc = run_cli(["test", tool])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertNotIn("T013", proc.stderr)
+        self.assertNotIn("T0501", proc.stderr)
         alone = self.write("alone.charmi", 'pub fn main(argv: [][]u8) u8 { 0 }\n')
         proc = run_cli(["test", alone, "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[T013]", proc.stderr)
+        self.assertIn("error[T0501]", proc.stderr)
 
     def test_timeout(self):
         """Review 5a #3: a test still running after `--timeout SECS` is

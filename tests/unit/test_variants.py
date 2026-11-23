@@ -93,7 +93,7 @@ class VariantsCliTests(unittest.TestCase):
         self.compare("build", p, ["", "-O2"])
 
     def test_build_stack_bound_differs_by_level(self):
-        # P007 (the stack bound, checked after codegen) depends on the frame
+        # P0202 (the stack bound, checked after codegen) depends on the frame
         # sizes LLVM lays out, so it is reported per set.
         p = self.write("s.charmi", "fn big() u8 {\n    var a = [0u8] ** 9000000\n    a[0] = 1\n    a[0]\n}\n"
                                    "pub fn main() i32 {\n    let x = big()\n    0\n}\n")

@@ -66,14 +66,14 @@ let greeting: []u8 = build.option([]u8, "motd")         // a string
 ```
 
 - `std.build.profile()` answers `Profile.Debug` (`-O0`), `Profile.Release` (`-O1` to `-O3`) or `Profile.Size` (`-Os`).
-- Mistakes are errors that say what to do. A name the manifest lacks is `D023`, with the nearest name:
+- Mistakes are errors that say what to do. A name the manifest lacks is `K0003`, with the nearest name:
 
 ```text
-error[D023]: package `server` has no option `max_playes`
+error[K0003]: package `server` has no option `max_playes`
   = help: did you mean `max_players`?  options are: max_players, verbose, motd
 ```
 
-  A value of the wrong type is `D023` too: ``error[D023]: `--option verbose=maybe`: `verbose` is a boolean, not `maybe` ``.
+  A value of the wrong type is `K0003` too: ``error[K0003]: `--option verbose=maybe`: `verbose` is a boolean, not `maybe` ``.
 - The build cache includes the `--option` values, so changing one rebuilds, and an unchanged build is still a hit.
 - Options are not features: features only add up across packages, an option has one value per package per build.
 

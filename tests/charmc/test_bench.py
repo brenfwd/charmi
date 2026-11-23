@@ -164,10 +164,10 @@ class TestBench(unittest.TestCase):
                     'bench "two" {\n    measure {}\n    measure {}\n}\n')
         r = self.run_cmd("check", "m.charmi", cwd=d)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[S010]: bench `none` has no `measure { .. }` block\n", r.stderr)
+        self.assertIn("error[S0102]: bench `none` has no `measure { .. }` block\n", r.stderr)
         self.assertIn("nothing here is measured", r.stderr)
         self.assertIn("= help: put the code to time in `measure { .. }` inside the bench; the code before it is setup and runs once (decisions D-2069)", r.stderr)
-        self.assertIn("error[S010]: a bench has one `measure { .. }` block\n", r.stderr)
+        self.assertIn("error[S0102]: a bench has one `measure { .. }` block\n", r.stderr)
         self.assertIn("= help: split it into two `bench` blocks, one per thing to time (decisions D-2069)", r.stderr)
         with open(f, "w", encoding="utf-8") as h:
             h.write('pub fn main() void {\n    bench "x" {}\n}\n')
@@ -217,7 +217,7 @@ class TestBench(unittest.TestCase):
         with open(os.path.join(d, "m.charmi"), "w", encoding="utf-8") as h:
             h.write("pub fn main() void {\n    measure { let x = 1 }\n}\n")
         r = self.run_cmd("check", "m.charmi", cwd=d)
-        self.assertIn("error[S010]: `measure { .. }` is the measured block of a `bench`\n", r.stderr)
+        self.assertIn("error[S0102]: `measure { .. }` is the measured block of a `bench`\n", r.stderr)
 
     def test_no_benches(self) -> None:
         d = os.path.join(self.tmp, "none")

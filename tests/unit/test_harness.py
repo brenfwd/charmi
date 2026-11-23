@@ -72,7 +72,7 @@ class RunDirectiveTests(unittest.TestCase):
         self.assertIn("unknown directive `run-frob`", exp.problems[-1])
 
     def test_reject_test_cannot_have_run_directives(self):
-        exp = rt.parse_expectations("// run-args: a\n// expect-error: L001 at line 3\nx // <- L001\n")
+        exp = rt.parse_expectations("// run-args: a\n// expect-error: L0001 at line 3\nx // <- L0001\n")
         problems = rt.lint_expectations("reject", exp, 3)
         self.assertTrue(any("run-*" in p for p in problems), problems)
 
@@ -160,24 +160,24 @@ class ParseDirectiveTests(unittest.TestCase):
 
     def test_expect_errors(self):
         exp = rt.parse_expectations(
-            "// expect-error: L001 at line 12\n//expect-error:  B002  at line 3 \n"
+            "// expect-error: L0001 at line 12\n//expect-error:  B0002  at line 3 \n"
         )
-        self.assertEqual(exp.errors, [("L001", 12), ("B002", 3)])
+        self.assertEqual(exp.errors, [("L0001", 12), ("B0002", 3)])
         self.assertEqual(exp.problems, [])
 
     def test_duplicate_error_is_a_problem(self):
         exp = rt.parse_expectations(
-            "// expect-error: L001 at line 2\n// expect-error: L001 at line 2\n"
+            "// expect-error: L0001 at line 2\n// expect-error: L0001 at line 2\n"
         )
-        self.assertEqual(exp.errors, [("L001", 2)])
+        self.assertEqual(exp.errors, [("L0001", 2)])
         self.assertEqual(len(exp.problems), 1)
 
     def test_malformed_error(self):
         for bad in (
-            "// expect-error: L001 line 3\n",
-            "// expect-error: l001 at line 3\n",
-            "// expect-error: L001 at line\n",
-            "// expect-error: L0011 at line 3\n",
+            "// expect-error: L0001 line 3\n",
+            "// expect-error: l0001 at line 3\n",
+            "// expect-error: L0001 at line\n",
+            "// expect-error: L00011 at line 3\n",
         ):
             exp = rt.parse_expectations(bad)
             self.assertEqual(exp.errors, [], bad)
@@ -189,7 +189,7 @@ class ParseDirectiveTests(unittest.TestCase):
         self.assertIn("unknown directive `expect-stdout`", exp.problems[0])
 
     def test_directive_must_start_the_line(self):
-        exp = rt.parse_expectations("let x = 1 // expect-error: L001 at line 1\n")
+        exp = rt.parse_expectations("let x = 1 // expect-error: L0001 at line 1\n")
         self.assertEqual(exp.errors, [])
         self.assertEqual(exp.problems, [])
 
@@ -263,52 +263,52 @@ class StdAnchorTests(unittest.TestCase):
         return next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
 
     def test_parse_anchor(self):
-        exp = rt.parse_expectations("// expect-error: C011 at fn Box.new in <std>/mem.charmi\n"
-                                    "// expect-message: C011 at fn Box.new in <std>/mem.charmi: cannot destroy\n")
+        exp = rt.parse_expectations("// expect-error: C0005 at fn Box.new in <std>/mem.charmi\n"
+                                    "// expect-message: C0005 at fn Box.new in <std>/mem.charmi: cannot destroy\n")
         self.assertEqual(exp.problems, [])
-        self.assertEqual(exp.other_errors, [("<std>/mem.charmi", "C011", "Box.new")])
-        self.assertEqual(exp.messages, [("<std>/mem.charmi", "C011", "Box.new", "cannot destroy")])
+        self.assertEqual(exp.other_errors, [("<std>/mem.charmi", "C0005", "Box.new")])
+        self.assertEqual(exp.messages, [("<std>/mem.charmi", "C0005", "Box.new", "cannot destroy")])
 
     def test_pinned_std_line_in_a_function_is_a_test_bug(self):
-        exp = rt.parse_expectations(f"// expect-error: C011 at line {self.box_new_line()} in <std>/mem.charmi\n")
+        exp = rt.parse_expectations(f"// expect-error: C0005 at line {self.box_new_line()} in <std>/mem.charmi\n")
         self.assertEqual(len(exp.problems), 1)
-        self.assertIn("`C011 at fn Box.new in <std>/mem.charmi`", exp.problems[0])
+        self.assertIn("`C0005 at fn Box.new in <std>/mem.charmi`", exp.problems[0])
 
     def test_bad_anchors(self):
-        for bad, why in (("// expect-error: C011 at fn no_such_fn in <std>/mem.charmi\n", "no function"),
-                         ("// expect-error: C011 at fn new in <std>/mem.charmi\n", "names several functions"),
-                         ("// expect-error: C011 at fn new\n", "malformed"),
-                         ("// expect-error: C011 at fn f in <std>/no_such_file.charmi\n", "no such file")):
+        for bad, why in (("// expect-error: C0005 at fn no_such_fn in <std>/mem.charmi\n", "no function"),
+                         ("// expect-error: C0005 at fn new in <std>/mem.charmi\n", "names several functions"),
+                         ("// expect-error: C0005 at fn new\n", "malformed"),
+                         ("// expect-error: C0005 at fn f in <std>/no_such_file.charmi\n", "no such file")):
             exp = rt.parse_expectations(bad)
             self.assertEqual(len(exp.problems), 1, bad)
             self.assertIn(why, exp.problems[0], bad)
 
     def test_reported_std_lines_are_anchored(self):
         n = self.box_new_line()
-        diags = rt.parse_short_diagnostics(f"{rt.STD_DIR}/mem.charmi:{n}:5: error[C011]: x\n"
-                                           "t.charmi:3:1: error[L001]: y\n")
+        diags = rt.parse_short_diagnostics(f"{rt.STD_DIR}/mem.charmi:{n}:5: error[C0005]: x\n"
+                                           "t.charmi:3:1: error[L0001]: y\n")
         tests = os.path.join(rt.ROOT, "tests")
         self.assertEqual(rt.error_triples(diags, tests, tests),
-                         {("<std>/mem.charmi", "C011", "Box.new"), ("t.charmi", "L001", 3)})
-        self.assertEqual(rt.describe_error("<std>/mem.charmi", "C011", "Box.new", "t.charmi"),
-                         "C011 at fn Box.new in <std>/mem.charmi")
+                         {("<std>/mem.charmi", "C0005", "Box.new"), ("t.charmi", "L0001", 3)})
+        self.assertEqual(rt.describe_error("<std>/mem.charmi", "C0005", "Box.new", "t.charmi"),
+                         "C0005 at fn Box.new in <std>/mem.charmi")
 
 
 class MarkerTests(unittest.TestCase):
     def test_markers(self):
         src = textwrap.dedent(
             """\
-            // expect-error: L001 at line 3
+            // expect-error: L0001 at line 3
             fn f() {
-                if flag { return 0 }   // <- L001
-                x = 1 // <-L005, B002 (two errors here)
-                y = 2 // <- L002 then text with T001 inside
+                if flag { return 0 }   // <- L0001
+                x = 1 // <-L0003, B0002 (two errors here)
+                y = 2 // <- L0101 then text with T0001 inside
             }
             """
         )
         exp = rt.parse_expectations(src)
         self.assertEqual(
-            exp.markers, [("L001", 3), ("L005", 4), ("B002", 4), ("L002", 5)]
+            exp.markers, [("L0001", 3), ("L0003", 4), ("B0002", 4), ("L0101", 5)]
         )
         self.assertEqual(exp.problems, [])
 
@@ -318,25 +318,25 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(len(exp.problems), 1)
 
     def test_lint_reject_ok(self):
-        exp = rt.parse_expectations("// expect-error: L002 at line 2\nuse(t) // <- L002\n")
+        exp = rt.parse_expectations("// expect-error: L0101 at line 2\nuse(t) // <- L0101\n")
         self.assertEqual(rt.lint_expectations("reject", exp, 3), [])
 
     def test_lint_reject_missing_marker(self):
-        exp = rt.parse_expectations("// expect-error: L002 at line 2\nuse(t)\n")
+        exp = rt.parse_expectations("// expect-error: L0101 at line 2\nuse(t)\n")
         problems = rt.lint_expectations("reject", exp, 3)
         self.assertEqual(len(problems), 1)
-        self.assertIn("no `// <- L002` marker", problems[0])
+        self.assertIn("no `// <- L0101` marker", problems[0])
 
     def test_lint_reject_extra_marker(self):
         exp = rt.parse_expectations(
-            "// expect-error: L002 at line 2\nuse(t) // <- L002\nx // <- L001\n"
+            "// expect-error: L0101 at line 2\nuse(t) // <- L0101\nx // <- L0001\n"
         )
         problems = rt.lint_expectations("reject", exp, 4)
         self.assertEqual(len(problems), 1)
-        self.assertIn("marker `// <- L001` on line 3", problems[0])
+        self.assertIn("marker `// <- L0001` on line 3", problems[0])
 
     def test_lint_reject_wrong_line(self):
-        exp = rt.parse_expectations("// expect-error: L002 at line 3\nuse(t) // <- L002\n\n")
+        exp = rt.parse_expectations("// expect-error: L0101 at line 3\nuse(t) // <- L0101\n\n")
         self.assertEqual(len(rt.lint_expectations("reject", exp, 4)), 2)
 
     def test_lint_reject_without_errors(self):
@@ -344,12 +344,12 @@ class MarkerTests(unittest.TestCase):
         self.assertEqual(len(rt.lint_expectations("reject", exp, 2)), 1)
 
     def test_lint_reject_line_out_of_range(self):
-        exp = rt.parse_expectations("// expect-error: T001 at line 99\n")
+        exp = rt.parse_expectations("// expect-error: T0001 at line 99\n")
         problems = rt.lint_expectations("reject", exp, 2)
         self.assertTrue(any("out of range" in p for p in problems))
 
     def test_lint_run_with_markers(self):
-        exp = rt.parse_expectations("// expect-output:\n// x\n\ny // <- L001\n")
+        exp = rt.parse_expectations("// expect-output:\n// x\n\ny // <- L0001\n")
         self.assertEqual(len(rt.lint_expectations("run", exp, 5)), 1)
 
     def test_lint_run_ok(self):
@@ -360,16 +360,16 @@ class MarkerTests(unittest.TestCase):
 class DiagnosticParsingTests(unittest.TestCase):
     def test_parse_short(self):
         text = (
-            "tests/reject/a.charmi:9:15: error[L001]: linear value `t` is not consumed\n"
+            "tests/reject/a.charmi:9:15: error[L0001]: linear value `t` is not consumed\n"
             "some unrelated line\n"
-            "C:\\weird:path.charmi:3:1: warning[T001]: something: with colons\n"
-            "<unknown>:0:0: error[I001]: internal compiler error\n"
+            "C:\\weird:path.charmi:3:1: warning[T0001]: something: with colons\n"
+            "<unknown>:0:0: error[I0001]: internal compiler error\n"
         )
         diags = rt.parse_short_diagnostics(text)
         self.assertEqual(len(diags), 3)
         self.assertEqual(diags[0].path, "tests/reject/a.charmi")
         self.assertEqual((diags[0].line, diags[0].col), (9, 15))
-        self.assertEqual(diags[0].code, "L001")
+        self.assertEqual(diags[0].code, "L0001")
         self.assertEqual(diags[0].message, "linear value `t` is not consumed")
         self.assertEqual(diags[1].path, "C:\\weird:path.charmi")
         self.assertEqual(diags[1].severity, "warning")
@@ -378,52 +378,52 @@ class DiagnosticParsingTests(unittest.TestCase):
 
     def test_error_pairs_ignore_warnings_and_dedupe(self):
         text = (
-            "f.charmi:3:1: error[L001]: a\n"
-            "f.charmi:3:9: error[L001]: b\n"
-            "f.charmi:4:1: warning[T001]: c\n"
-            "f.charmi:5:2: error[B002]: d\n"
+            "f.charmi:3:1: error[L0001]: a\n"
+            "f.charmi:3:9: error[L0001]: b\n"
+            "f.charmi:4:1: warning[T0001]: c\n"
+            "f.charmi:5:2: error[B0002]: d\n"
         )
         pairs = rt.error_pairs(rt.parse_short_diagnostics(text))
-        self.assertEqual(pairs, {("L001", 3), ("B002", 5)})
+        self.assertEqual(pairs, {("L0001", 3), ("B0002", 5)})
 
 
     def test_compare_reject(self):
-        exp = {("a.charmi", "L001", 3)}
-        self.assertEqual(rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 1, "", "a.charmi"), [])
-        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3), ("a.charmi", "L003", 2)}, 1, "", "a.charmi")
+        exp = {("a.charmi", "L0001", 3)}
+        self.assertEqual(rt.compare_reject(exp, {("a.charmi", "L0001", 3)}, 1, "", "a.charmi"), [])
+        msgs = rt.compare_reject(exp, {("a.charmi", "L0001", 3), ("a.charmi", "L0002", 2)}, 1, "", "a.charmi")
         self.assertTrue(any(m.startswith("unexpected:") for m in msgs))
         msgs = rt.compare_reject(exp, set(), 1, "", "a.charmi")
         self.assertTrue(any(m.startswith("missing:") for m in msgs))
-        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 0, "", "a.charmi")
+        msgs = rt.compare_reject(exp, {("a.charmi", "L0001", 3)}, 0, "", "a.charmi")
         self.assertEqual(len(msgs), 1)
         self.assertIn("accepted", msgs[0])
-        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3)}, 1, "Traceback (most recent call last):\n",
+        msgs = rt.compare_reject(exp, {("a.charmi", "L0001", 3)}, 1, "Traceback (most recent call last):\n",
                                  "a.charmi")
         self.assertEqual(len(msgs), 1)
         self.assertIn("crashed", msgs[0])
-        # An I001 diagnostic carries its traceback in a note: not a crash, but
-        # the unexpected I001 itself fails the test.
-        i001 = "x:1:1: error[I001]: boom\nTraceback (most recent call last):\n"
-        self.assertFalse(rt.looks_like_crash(i001))
-        msgs = rt.compare_reject(exp, {("a.charmi", "L001", 3), ("a.charmi", "I001", 1)}, 2, i001, "a.charmi")
-        self.assertTrue(any(m.startswith("unexpected: I001") for m in msgs))
+        # An I0001 diagnostic carries its traceback in a note: not a crash, but
+        # the unexpected I0001 itself fails the test.
+        i0001 = "x:1:1: error[I0001]: boom\nTraceback (most recent call last):\n"
+        self.assertFalse(rt.looks_like_crash(i0001))
+        msgs = rt.compare_reject(exp, {("a.charmi", "L0001", 3), ("a.charmi", "I0001", 1)}, 2, i0001, "a.charmi")
+        self.assertTrue(any(m.startswith("unexpected: I0001") for m in msgs))
         # The same code and line in another file is a different error.
-        msgs = rt.compare_reject(exp, {("util.charmi", "L001", 3)}, 1, "", "a.charmi")
-        self.assertIn("missing:    L001 at line 3", msgs)
-        self.assertIn("unexpected: L001 at line 3 in util.charmi", msgs)
+        msgs = rt.compare_reject(exp, {("util.charmi", "L0001", 3)}, 1, "", "a.charmi")
+        self.assertIn("missing:    L0001 at line 3", msgs)
+        self.assertIn("unexpected: L0001 at line 3 in util.charmi", msgs)
 
     def test_error_triples_relative_to_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             text = (
-                os.path.join(tmp, "main.charmi") + ":3:1: error[L001]: a\n"
-                + os.path.join(tmp, "lib", "util.charmi") + ":5:2: error[N007]: b\n"
-                + "<unknown>:0:0: error[I001]: c\n"
+                os.path.join(tmp, "main.charmi") + ":3:1: error[L0001]: a\n"
+                + os.path.join(tmp, "lib", "util.charmi") + ":5:2: error[N0101]: b\n"
+                + "<unknown>:0:0: error[I0001]: c\n"
             )
             got = rt.error_triples(rt.parse_short_diagnostics(text), tmp)
-            self.assertEqual(got, {("main.charmi", "L001", 3), ("lib/util.charmi", "N007", 5),
-                                   ("<unknown>", "I001", 0)})
+            self.assertEqual(got, {("main.charmi", "L0001", 3), ("lib/util.charmi", "N0101", 5),
+                                   ("<unknown>", "I0001", 0)})
             self.assertEqual(rt.format_errors(got, "main.charmi"),
-                             "L001 at line 3, I001 at line 0 in <unknown>, N007 at line 5 in lib/util.charmi")
+                             "L0001 at line 3, I0001 at line 0 in <unknown>, N0101 at line 5 in lib/util.charmi")
 
     def test_output_diff(self):
         d = rt.output_diff("a\nb\n", "a\nc\n")
@@ -443,7 +443,7 @@ class DiscoveryTests(unittest.TestCase):
             write(os.path.join(tmp, "run", "b.charmi"), "// expect-exit: 0\n")
             write(os.path.join(tmp, "run", "sub", "a.charmi"), "// expect-output:\n// hi\n")
             write(os.path.join(tmp, "run", "notes.txt"), "")
-            write(os.path.join(tmp, "reject", "deep", "er", "c.charmi"), "// expect-error: T001 at line 2\n")
+            write(os.path.join(tmp, "reject", "deep", "er", "c.charmi"), "// expect-error: T0001 at line 2\n")
             write(os.path.join(tmp, "unit", "x.charmi"), "// expect-exit: 0\n")
             cases = rt.discover(tmp)
             names = [c.name for c in cases]
@@ -548,7 +548,7 @@ def build_one(flags, out):
         if line.startswith("// fake-compile-error") and (
                 not line.startswith("// fake-compile-error-if: ")
                 or line[len("// fake-compile-error-if: "):].strip() in flags):
-            return 1, err + path + ":1:1: error[S001]: fake\\n"
+            return 1, err + path + ":1:1: error[S0001]: fake\\n"
         if line.startswith("// fake-warn: "):
             parts = line[len("// fake-warn: "):].split()
             where = path if len(parts) < 3 else os.path.join(base, parts[2])
@@ -628,15 +628,15 @@ class FakeCompilerTests(unittest.TestCase):
         """D-1482: an error in a std function matches `at fn NAME` wherever the function's line is."""
         lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
         n = next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
-        c = self.case("reject", "std.charmi", "// expect-error: C011 at fn Box.new in <std>/mem.charmi\n"
-                      f"// fake-diag: {n} C011 {rt.STD_DIR}/mem.charmi\n")
+        c = self.case("reject", "std.charmi", "// expect-error: C0005 at fn Box.new in <std>/mem.charmi\n"
+                      f"// fake-diag: {n} C0005 {rt.STD_DIR}/mem.charmi\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
-        c = self.case("reject", "other.charmi", "// expect-error: C011 at fn Box.try_new in <std>/mem.charmi\n"
-                      f"// fake-diag: {n} C011 {rt.STD_DIR}/mem.charmi\n")
+        c = self.case("reject", "other.charmi", "// expect-error: C0005 at fn Box.try_new in <std>/mem.charmi\n"
+                      f"// fake-diag: {n} C0005 {rt.STD_DIR}/mem.charmi\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("missing:    C011 at fn Box.try_new in <std>/mem.charmi", r.detail)
+        self.assertIn("missing:    C0005 at fn Box.try_new in <std>/mem.charmi", r.detail)
 
     def test_run_pass(self):
         c = self.case(
@@ -668,7 +668,7 @@ class FakeCompilerTests(unittest.TestCase):
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
         self.assertIn("compile failed", r.detail)
-        self.assertIn("error[S001]", r.detail)
+        self.assertIn("error[S0001]", r.detail)
 
     def test_run_timeout(self):
         self.opts.run_timeout = 1.0
@@ -681,7 +681,7 @@ class FakeCompilerTests(unittest.TestCase):
         c = self.case(
             "reject",
             "ok.charmi",
-            "// expect-error: L001 at line 3\n// fake-diag: 3 L001\nx // <- L001\n",
+            "// expect-error: L0001 at line 3\n// fake-diag: 3 L0001\nx // <- L0001\n",
         )
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
@@ -690,22 +690,22 @@ class FakeCompilerTests(unittest.TestCase):
         c = self.case(
             "reject",
             "extra.charmi",
-            "// expect-error: L001 at line 4\n// fake-diag: 4 L001\n"
-            "// fake-diag: 2 L003\nx // <- L001\n",
+            "// expect-error: L0001 at line 4\n// fake-diag: 4 L0001\n"
+            "// fake-diag: 2 L0002\nx // <- L0001\n",
         )
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("unexpected: L003 at line 2", r.detail)
+        self.assertIn("unexpected: L0002 at line 2", r.detail)
 
     def test_reject_accepted(self):
-        c = self.case("reject", "acc.charmi", "// expect-error: L001 at line 2\nx // <- L001\n")
+        c = self.case("reject", "acc.charmi", "// expect-error: L0001 at line 2\nx // <- L0001\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
         self.assertIn("accepted the program", r.detail)
 
     def test_reject_marker_mismatch_is_test_bug(self):
         c = self.case(
-            "reject", "bug.charmi", "// expect-error: L001 at line 3\n// fake-diag: 3 L001\nx\n"
+            "reject", "bug.charmi", "// expect-error: L0001 at line 3\n// fake-diag: 3 L0001\nx\n"
         )
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.TEST_BUG)
@@ -724,9 +724,9 @@ class FakeCompilerTests(unittest.TestCase):
 
     def test_multi_file_reject_pass(self):
         c = self.multi_case("reject", "mods", {
-            "main.charmi": "// expect-error: L001 at line 4\n// expect-error: N007 at line 2 in src/lib/u.charmi\n"
-                           "// fake-diag: 4 L001\nx // <- L001\n// fake-diag: 2 N007 src/lib/u.charmi\n",
-            "src/lib/u.charmi": "fn f() {}\ny // <- N007\n",
+            "main.charmi": "// expect-error: L0001 at line 4\n// expect-error: N0101 at line 2 in src/lib/u.charmi\n"
+                           "// fake-diag: 4 L0001\nx // <- L0001\n// fake-diag: 2 N0101 src/lib/u.charmi\n",
+            "src/lib/u.charmi": "fn f() {}\ny // <- N0101\n",
         })
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
@@ -734,56 +734,56 @@ class FakeCompilerTests(unittest.TestCase):
 
     def test_multi_file_reject_wrong_file(self):
         c = self.multi_case("reject", "wrong", {
-            "main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n// fake-diag: 2 N007\n",
-            "src/u.charmi": "fn f() {}\ny // <- N007\n",
+            "main.charmi": "// expect-error: N0101 at line 2 in src/u.charmi\n// fake-diag: 2 N0101\n",
+            "src/u.charmi": "fn f() {}\ny // <- N0101\n",
         })
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("missing:    N007 at line 2 in src/u.charmi", r.detail)
-        self.assertIn("unexpected: N007 at line 2\n", r.detail + "\n")
+        self.assertIn("missing:    N0101 at line 2 in src/u.charmi", r.detail)
+        self.assertIn("unexpected: N0101 at line 2\n", r.detail + "\n")
 
     def test_warnings_are_compared(self):
         # expect-warning (D-106): reject and run tests compare the set of
         # warnings, with markers like errors; warnings never fail a run test.
         ok = self.multi_case("reject", "warn", {
-            "main.charmi": "// expect-error: L001 at line 5\n// expect-warning: N013 at line 6\n"
-                           "// expect-warning: N013 at line 1 in src/u.charmi\n// fake-diag: 5 L001\n"
-                           "x // <- L001\ny // <- N013\n// fake-warn: 6 N013\n// fake-warn: 1 N013 src/u.charmi\n",
-            "src/u.charmi": "a // <- N013\n",
+            "main.charmi": "// expect-error: L0001 at line 5\n// expect-warning: N0205 at line 6\n"
+                           "// expect-warning: N0205 at line 1 in src/u.charmi\n// fake-diag: 5 L0001\n"
+                           "x // <- L0001\ny // <- N0205\n// fake-warn: 6 N0205\n// fake-warn: 1 N0205 src/u.charmi\n",
+            "src/u.charmi": "a // <- N0205\n",
         })
         r = rt.run_case(ok, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
         missing = self.multi_case("reject", "nowarn", {
-            "main.charmi": "// expect-error: L001 at line 4\n// expect-warning: N013 at line 5\n// fake-diag: 4 L001\n"
-                           "x // <- L001\ny // <- N013\n",
+            "main.charmi": "// expect-error: L0001 at line 4\n// expect-warning: N0205 at line 5\n// fake-diag: 4 L0001\n"
+                           "x // <- L0001\ny // <- N0205\n",
         })
         r = rt.run_case(missing, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("expected warnings: N013 at line 5", r.detail)
+        self.assertIn("expected warnings: N0205 at line 5", r.detail)
         run = self.multi_case("run", "warnrun", {
-            "main.charmi": "// expect-output:\n// hi\n// expect-warning: N013 at line 5\n\nx // <- N013\n"
-                           "// fake-stdout: hi\n// fake-warn: 5 N013\n",
+            "main.charmi": "// expect-output:\n// hi\n// expect-warning: N0205 at line 5\n\nx // <- N0205\n"
+                           "// fake-stdout: hi\n// fake-warn: 5 N0205\n",
         })
         r = rt.run_case(run, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
-        extra = self.case("run", "extra_warn.charmi", "// expect-exit: 0\n// fake-warn: 1 N013\n")
+        extra = self.case("run", "extra_warn.charmi", "// expect-exit: 0\n// fake-warn: 1 N0205\n")
         r = rt.run_case(extra, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("reported warnings: N013 at line 1", r.detail)
+        self.assertIn("reported warnings: N0205 at line 1", r.detail)
 
     def test_multi_file_lint(self):
         # Markers in modules must match `in FILE` expectations; directives
         # belong in the entry module; `in FILE` must name a file of the test.
         bad = [
-            {"main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n", "src/u.charmi": "a\nb\n"},
-            {"main.charmi": "// expect-error: N007 at line 1\nx // <- N007\n", "src/u.charmi": "a // <- N007\n"},
-            {"main.charmi": "// expect-error: N007 at line 2\nx // <- N007\n",
-             "src/u.charmi": "// expect-error: N007 at line 1\n"},
-            {"main.charmi": "// expect-error: N007 at line 2 in src/v.charmi\nx\n", "src/u.charmi": ""},
-            {"main.charmi": "// expect-error: N007 at line 9 in src/u.charmi\n", "src/u.charmi": "// <- N007\n"},
-            {"main.charmi": "// expect-error: N007 at line 2\nx // <- N007\n",
-             "src/u.charmi": "// expect-warning: N013 at line 1\n"},
-            {"main.charmi": "// expect-error: N007 at line 3\n// expect-warning: N007 at line 3\nx // <- N007\n"},
+            {"main.charmi": "// expect-error: N0101 at line 2 in src/u.charmi\n", "src/u.charmi": "a\nb\n"},
+            {"main.charmi": "// expect-error: N0101 at line 1\nx // <- N0101\n", "src/u.charmi": "a // <- N0101\n"},
+            {"main.charmi": "// expect-error: N0101 at line 2\nx // <- N0101\n",
+             "src/u.charmi": "// expect-error: N0101 at line 1\n"},
+            {"main.charmi": "// expect-error: N0101 at line 2 in src/v.charmi\nx\n", "src/u.charmi": ""},
+            {"main.charmi": "// expect-error: N0101 at line 9 in src/u.charmi\n", "src/u.charmi": "// <- N0101\n"},
+            {"main.charmi": "// expect-error: N0101 at line 2\nx // <- N0101\n",
+             "src/u.charmi": "// expect-warning: N0205 at line 1\n"},
+            {"main.charmi": "// expect-error: N0101 at line 3\n// expect-warning: N0101 at line 3\nx // <- N0101\n"},
         ]
         i = 0
         for files in bad:
@@ -792,18 +792,18 @@ class FakeCompilerTests(unittest.TestCase):
             self.assertNotEqual(spec.problems, [], files)
             i += 1
         ok = self.multi_case("reject", "ok", {
-            "main.charmi": "// expect-error: N007 at line 2 in src/u.charmi\n",
-            "src/u.charmi": "a\nb // <- N007\n"})
+            "main.charmi": "// expect-error: N0101 at line 2 in src/u.charmi\n",
+            "src/u.charmi": "a\nb // <- N0101\n"})
         spec = rt.load_case(ok)
         self.assertEqual(spec.problems, [])
-        self.assertEqual(spec.expected, {("src/u.charmi", "N007", 2)})
-        run = self.multi_case("run", "r", {"main.charmi": "// expect-output:\n", "src/u.charmi": "a // <- L001\n"})
+        self.assertEqual(spec.expected, {("src/u.charmi", "N0101", 2)})
+        run = self.multi_case("run", "r", {"main.charmi": "// expect-output:\n", "src/u.charmi": "a // <- L0001\n"})
         self.assertNotEqual(rt.load_case(run).problems, [])
         nofile = self.multi_case("run", "noentry", {"src/other.charmi": "// expect-exit: 0\n"})
         self.assertEqual(rt.run_case(nofile, self.opts).status, rt.TEST_BUG)
 
     def test_single_file_in_file_is_a_test_bug(self):
-        c = self.case("reject", "single.charmi", "// expect-error: L001 at line 2 in x.charmi\n")
+        c = self.case("reject", "single.charmi", "// expect-error: L0001 at line 2 in x.charmi\n")
         self.assertEqual(rt.run_case(c, self.opts).status, rt.TEST_BUG)
 
     def test_multi_file_run_pass(self):
@@ -837,7 +837,7 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertEqual(r.status, rt.FAIL)
         self.assertIn("with build flags `-O2`", r.detail)
         self.assertIn("compile failed", r.detail)
-        self.assertIn("error[S001]", r.detail)
+        self.assertIn("error[S0001]", r.detail)
         self.assertIn("$ ", r.detail)
         self.assertIn(" -O2", r.detail)
 
@@ -851,7 +851,7 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertIsNotNone(more)
         self.assertEqual(more.status, rt.FAIL)
         self.assertIn("with build flags `-g`", more.detail)
-        rej = self.case("reject", "r.charmi", "// expect-error: L001 at line 3\n// fake-diag: 3 L001\nx // <- L001\n")
+        rej = self.case("reject", "r.charmi", "// expect-error: L0001 at line 3\n// fake-diag: 3 L0001\nx // <- L0001\n")
         main, more = rt.run_case_also(rej, self.opts)
         self.assertEqual(main.status, rt.PASS, main.detail)
         self.assertIsNone(more)
@@ -859,7 +859,7 @@ class FakeCompilerTests(unittest.TestCase):
     def test_lint_only_skips_compiler(self):
         self.opts.compiler = ["/nonexistent/compiler"]
         self.opts.lint_only = True
-        c = self.case("reject", "l.charmi", "// expect-error: L001 at line 2\nx // <- L001\n")
+        c = self.case("reject", "l.charmi", "// expect-error: L0001 at line 2\nx // <- L0001\n")
         self.assertEqual(rt.run_case(c, self.opts).status, rt.PASS)
 
 
@@ -959,34 +959,34 @@ class ExpectMessageTests(unittest.TestCase):
     """Phase 11a (D-1601): `// expect-message: CODE at line N [in FILE]: TEXT`."""
 
     HUMAN = (
-        "warning[W001]: the `E!u32` result is never used\n"
+        "warning[T0905]: the `E!u32` result is never used\n"
         "  --> /r/t.charmi:3:5\n"
         "   = help: handle it with `?` or `match`\n"
         "\n"
-        "error[T022]: `match` is not exhaustive: pattern `A` is not covered\n"
+        "error[T0202]: `match` is not exhaustive: pattern `A` is not covered\n"
         "  --> /r/u.charmi:7:5\n"
         "   = help: add an arm for `A`\n"
     )
 
     def test_parse(self) -> None:
         exp = rt.parse_expectations(
-            "// expect-message: T022 at line 7: add an arm: or more\n"
-            "// expect-message: T022 at line 7 in u.charmi: pattern `A`\n"
-            "// expect-message: T022 at line 7\n")
-        self.assertEqual(exp.messages, [(None, "T022", 7, "add an arm: or more"), ("u.charmi", "T022", 7, "pattern `A`")])
+            "// expect-message: T0202 at line 7: add an arm: or more\n"
+            "// expect-message: T0202 at line 7 in u.charmi: pattern `A`\n"
+            "// expect-message: T0202 at line 7\n")
+        self.assertEqual(exp.messages, [(None, "T0202", 7, "add an arm: or more"), ("u.charmi", "T0202", 7, "pattern `A`")])
         self.assertEqual(len(exp.problems), 1)
 
     def test_human_blocks(self) -> None:
         diags = rt.parse_human_diagnostics(self.HUMAN)
-        self.assertEqual([(d.severity, d.code, d.line) for d in diags], [("warning", "W001", 3), ("error", "T022", 7)])
+        self.assertEqual([(d.severity, d.code, d.line) for d in diags], [("warning", "T0905", 3), ("error", "T0202", 7)])
         self.assertIn("help: add an arm", diags[1].text)
         self.assertNotIn("add an arm", diags[0].text)
 
     def test_message_problems(self) -> None:
         case = rt.TestCase("reject", "/r/t.charmi", "/r")
         spec = rt.CaseSpec(rt.Expectations())
-        spec.exp.messages = [(None, "W001", 3, "handle it with `?`"), ("u.charmi", "T022", 7, "add an arm for `A`"),
-                             ("u.charmi", "T022", 7, "no such text"), (None, "T001", 1, "x")]
+        spec.exp.messages = [(None, "T0905", 3, "handle it with `?`"), ("u.charmi", "T0202", 7, "add an arm for `A`"),
+                             ("u.charmi", "T0202", 7, "no such text"), (None, "T0001", 1, "x")]
         problems = rt.message_problems(case, spec, self.HUMAN)
         self.assertEqual(len(problems), 2)
         self.assertIn("`no such text` is not in the diagnostic", problems[0])

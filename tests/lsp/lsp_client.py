@@ -421,7 +421,7 @@ def charmc_check(path: str, cwd: str | None = None, timeout: float = 300) -> lis
 
 def check_code(d: dict) -> str | None:
     """The code of the published diagnostic `d` as `charmc check` gives it: a fmt finding (source
-    `charmi-fmt`, the rule's name as its code) is W009, or D030 when it is an error."""
+    `charmi-fmt`, the rule's name as its code) is X0102, or X0101 when it is an error."""
     if d.get("source") != "charmi-fmt":
         return d.get("code")
-    return "D030" if d.get("severity") == 1 else "W009"
+    return "X0101" if d.get("severity") == 1 else "X0102"

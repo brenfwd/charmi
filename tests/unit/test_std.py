@@ -7,7 +7,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
   `extern` declarations (and Phase 5f's std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
-* D005 for an unsupported `--target` with std.sys in the module graph;
+* F0204 for an unsupported `--target` with std.sys in the module graph;
 * the mmap constants are the same in the IR for x86-64 and aarch64 Linux;
 * `import std.heap` keeps `charmc check` of a hello world fast;
 * `--emit-llvm` of a std.heap program is byte-identical under two hash seeds.
@@ -61,7 +61,7 @@ class StdRulesTests(unittest.TestCase):
         # three lines before it, or the comment block above; also the `unsafe`
         # a macro's `quote` writes.
         r = charmi0(["audit", "std", "--format=json"])
-        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("I0001", r.stderr)
         doc = json.loads(r.stdout)
         missing = [f"{os.path.relpath(v['file'], REPO)}:{v['line']}" for v in doc["violations"]]
         self.assertEqual(missing, [], "`unsafe` without a `// SAFETY:` comment (spec 7.1)")
@@ -97,16 +97,16 @@ class StdCompileTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_d005_for_darwin(self):
+    def test_f0204_for_darwin(self):
         # Phase 6h (D-383): aarch64 macOS is supported; x86-64 macOS and
-        # Windows stay D005 (driver-level, no span).
+        # Windows stay F0204 (driver-level, no span).
         obj = os.path.join(self.tmp.name, "x.o")
         r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
             r = charmi0(["build", self.src, "--target", triple, "--emit-obj", obj])
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("error[D005]", r.stderr)
+            self.assertIn("error[F0204]", r.stderr)
 
     def test_same_constants_on_aarch64(self):
         ll = []

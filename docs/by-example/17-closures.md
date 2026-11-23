@@ -116,7 +116,7 @@ first: 14, big: true
   It is not a `fn` value: `let f: fn(i32) i32 = make_adder(5)` is an error; `let f = make_adder(5)` keeps its type.
 - A fallible function writes `!impl fn(i32) i32` (or `Fail!impl fn(i32) i32`) and returns `Ok(fn |n| (x) { .. })`; the caller
   writes `let f = make_adder(5)?`.  As a parameter type use a bound, `comptime F: fn(i32) i32, f: F`.
-  A returned closure cannot borrow the function's locals (`fn |&mut count|` is B004): capture values.
+  A returned closure cannot borrow the function's locals (`fn |&mut count|` is B0102): capture values.
 - A `var` capture is the closure's own copy, which its body may change, and the change is kept from one call to the
   next: `make_counter` above counts its calls.  The variable it was copied from is not changed (it may be a
   `let`).  Calling it changes the closure, so it is a `var` (or passed as `&mut`); a linear `var` capture makes the

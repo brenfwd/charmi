@@ -41,7 +41,7 @@ false at the end with nothing appended: one `var line` before the loop,
   `name(T)` build `[]u8`s at compile time (no `@comptime_alloc`, no
   `unsafe`); a call runs at compile time wherever it is written.  `fmt`
   shows `[]u8`, integers, `bool` and types (by name), takes a tuple or one
-  value, and `{{` / `}}` are braces; anything else is C012 at the call.
+  value, and `{{` / `}}` are braces; anything else is C0101 at the call.
   `name(T)` is `T.name` that a member of `T` named `name` cannot hide.
   `std.meta.annotation` (phase 11q, D-1760): `of_type(T, A) ?A` and
   `of_field(T, "field", A) ?A` read the user annotations written on a
@@ -49,7 +49,7 @@ false at the end with nothing appended: one `var line` before the loop,
   value of the library's struct type `json`), at compile time; on a
   `T.fields` row, `f.annotation(A)` is the same read.  `std.meta.build`
   (D-1760): `build(P, fn (comptime f) { r.read(f.ty)? })` is the struct
-  literal of `P` with the closure's body checked per field (C013 when
+  literal of `P` with the closure's body checked per field (C0102 when
   misused); generic decoders and defaults need no `quote` macro.
 * `std.wire` (phase 11q, D-1761, D-1762, D-1766): binary protocols derived
   from structs: `Protocol`, `VarKind`, the `@wire.field(..)` annotation,
@@ -121,9 +121,9 @@ let digit = parse_digit(c).ok() ?? 0         // drops the error
 let key = self.key.as_ref() ?? return        // ?&Key: borrows the field, works for a linear Key
 ```
 
-`ok_or`'s error is evaluated first and must be free (T001 for a linear one:
+`ok_or`'s error is evaluated first and must be free (T0001 for a linear one:
 use `match`); `ok_or_else(fn () { .. })` builds it only for `None`; `ok()` /
-`err()` drop the other side, which must be free (L006).  The `.Name` / closure
+`err()` drop the other side, which must be free (L0004).  The `.Name` / closure
 hint comes from the enclosing function's declared `E!T`; in a `!T` function
 (or a `let`) name the type: `ok_or(RegError.BadName)`,
 `ok_or_else(fn () RegError { .BadName })`.
@@ -132,7 +132,7 @@ A `try_` method (`try_push`, `try_send`, `try_insert`) hands its argument back
 with the error, as `(E, T)!R` (spec 4.7).  The plain form (`push`, `insert`,
 `push_back`, `Map.entry`) takes the element on every path and disposes of it
 when it cannot store it, so `xs.push(b)?` neither leaks nor needs a `defer`
-for `b` (a `defer b.deinit()` before it never runs: `W011`).  A plain form
+for `b` (a `defer b.deinit()` before it never runs: `L0204`).  A plain form
 over a linear `T` that is not disposable is a compile error naming the `try_`
 form.  When the caller only wants the value
 released, `or_dispose()` calls its `deinit()` and keeps the error
@@ -148,10 +148,10 @@ let _ = keep.try_push(h).or_else_back(fn (back) { back.join() })
 self.key.consume(fn (k) { k.deinit() })       // `fn (k)`: the type comes from `?Key`
 ```
 
-`or_dispose` needs `deinit(self: Self) void` on a linear `T` (N004 otherwise:
+`or_dispose` needs `deinit(self: Self) void` on a linear `T` (N0004 otherwise:
 use `or_else_back`); a free `T` is dropped.  The closures of `consume` and
-`or_else_back` return `void`, are called at most once (L009 for a linear one)
-and take the value by value, so their body consumes it (L001 otherwise).
+`or_else_back` return `void`, are called at most once (L0105 for a linear one)
+and take the value by value, so their body consumes it (L0001 otherwise).
 
 ### Collections (phase 11r, D-1773)
 
@@ -212,7 +212,7 @@ let both = a.common(b)?                                   // Set: `a.merged(b)` 
 A read-only map whose entries are a literal: `init` runs at compile time,
 sorts the entries and emits them as static data, so there is no allocator,
 nothing to release, and it works in a module-level `const`, freestanding and
-on wasm.  A key given twice is a compile error (C011 at the `init` call,
+on wasm.  A key given twice is a compile error (C0005 at the `init` call,
 naming the key and both entries).
 
 ```charmi
@@ -238,7 +238,7 @@ fn content_type(path: []u8) []u8 {
 
 `get(k) ?V`, `contains(k)`, `get_key_value(k) ?(K, V)` (the stored key),
 `iter()` (entries as `(K, V)`, in key order), `len()`, `is_empty()`.  Unlike
-`Map`, keys and values pass by value: they are static data, so `CODES.get("S001")`
+`Map`, keys and values pass by value: they are static data, so `CODES.get("S0001")`
 needs no `&`.  Keys are those of `Map`; ordered ones (integers, `[]u8`,
 payload-free enums, tuples of them) are binary-searched above
 `STATIC_MAP_LINEAR_MAX` (16) entries and scanned below it; a `Hashable`
@@ -303,6 +303,6 @@ allocators `mem.RawAllocator`s; `str.Str` / `String` a `Format`,
 The byte buffers these interfaces lend are borrowed for the call only: `io.Writer.write` / `write_all`,
 `io.Reader.read` / `read_exact` and `hash.Hasher.update` promise `@noescape` on their buffer (spec 4.4, D-1721,
 D-1722), so `w.write_all(stage.as_slice())?; stage.clear()` through a `dyn io.Writer` compiles, and an
-implementation that keeps the buffer is B005 (copy what you need to keep, e.g. `List(u8).from_slice`).  The
+implementation that keeps the buffer is B0103 (copy what you need to keep, e.g. `List(u8).from_slice`).  The
 `std.sys` byte pointers handed to `read` / `write` / `pread` / `pwrite` / `send` / `recv` carry the same promise.
 

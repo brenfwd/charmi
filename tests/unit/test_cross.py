@@ -14,14 +14,14 @@ reason.  Nothing here runs macOS code: that needs a Mac
 
 * TripleTests: the triple parser (3- and 4-part triples, unknown vendors,
   garbage) never raises; the LLVM triple of a darwin target is
-  `arm64-apple-macosx11.0.0`; `target_supported`; D005 for x86-64 macOS and
+  `arm64-apple-macosx11.0.0`; `target_supported`; F0204 for x86-64 macOS and
   Windows (driver-level, no span) and for garbage; `test --target` needs
   `--no-run` unless the OS is the host's.
 * IrTests (per triple, `--emit-llvm`): the triple and data layout
   (`i128:128`, Mach-O mangling), the per-OS symbols and constants (the
   `open` flags of `File.create`, `__error` vs `__errno_location`), the
   `var_arg` call of a variadic extern on Apple arm64, DWARF in a Mach-O
-  object, P007's frame sizes read from each target's object, and that an
+  object, P0202's frame sizes read from each target's object, and that an
   extern of the other OS that nothing calls is no symbol of the object.
 * HeaderTests: the linked executable's ELF / Mach-O header (format and
   machine), for each triple.
@@ -34,7 +34,7 @@ reason.  Nothing here runs macOS code: that needs a Mac
   builds and links std's tests (against stubs of the libraries std `@link`s); the aarch64
   Linux std tests run under qemu (only the aws-lc ones fail, against the
   stub); no std file assumes a 4096-byte page.
-* InteractionTests: a handle leaked on one OS's path is L001 under that
+* InteractionTests: a handle leaked on one OS's path is L0001 under that
   `--target` only; a borrow conflict through a `dyn io.Writer` over a
   `File` is the same error for every target; the interactions run test
   checks for all three.
@@ -257,7 +257,7 @@ class TripleTests(unittest.TestCase):
         self.assertEqual(targets.llvm_triple("x86_64-unknown-linux-gnu"), "x86_64-unknown-linux-gnu")
         self.assertEqual(targets.MACOS_MIN, "11.0")
 
-    def test_d005_names_the_supported_list(self):
+    def test_f0204_names_the_supported_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
@@ -266,16 +266,16 @@ class TripleTests(unittest.TestCase):
                            "aarch64-apple-ios"):
                 r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D005]: the standard library does not support the target `" + triple + "`",
+                self.assertIn("error[F0204]: the standard library does not support the target `" + triple + "`",
                               r.stderr)
                 self.assertIn("`aarch64-apple-darwin`", r.stderr)
                 self.assertNotIn("-->", r.stderr)  # driver-level: no span
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
-            # An unknown name: one D028 at the driver level (fix19c C5, D-2552).
+            # An unknown name: one F0203 at the driver level (fix19c C5, D-2552).
             r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)  # a usage error (D-324)
-            self.assertIn("error[D028]: unknown target triple `garbage`", r.stderr)
+            self.assertIn("error[F0203]: unknown target triple `garbage`", r.stderr)
             self.assertNotIn("-->", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
 
@@ -287,7 +287,7 @@ class TripleTests(unittest.TestCase):
                 f.write("pub fn main() void {}\n")
             r = charmi0(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)
-            self.assertIn("error[D028]: unknown target triple `aarch64-linx`", r.stderr)
+            self.assertIn("error[F0203]: unknown target triple `aarch64-linx`", r.stderr)
             self.assertIn("= help: did you mean `aarch64-linux`?  known aliases: aarch64-linux, x86_64-linux, "
                           "aarch64-macos, wasm32-wasi; supported triples: x86_64-unknown-linux-gnu, "
                           "aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-llvm, "
@@ -299,7 +299,7 @@ class TripleTests(unittest.TestCase):
             self.assertNotIn("did you mean", r.stderr)
 
     def test_riscv64_is_a_known_unsupported_target(self):
-        # phase12j item 17's `riscv64-unknown-linux-llvm` -> D012 (fix19c C5): a known architecture name
+        # phase12j item 17's `riscv64-unknown-linux-llvm` -> F0202 (fix19c C5): a known architecture name
         # charmc has no backend for is not "unknown".
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
@@ -310,10 +310,10 @@ class TripleTests(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertNotIn("unknown target triple", r.stderr)
             self.assertEqual(r.stderr.count("error["), 1, r.stderr)
-            self.assertIn("error[D012]", r.stderr)
+            self.assertIn("error[F0202]", r.stderr)
 
     def test_triple_is_stripped_once(self):
-        # 6h review: surrounding whitespace is stripped before D005, LLVM
+        # 6h review: surrounding whitespace is stripped before F0204, LLVM
         # and the linker see the triple (one spelling everywhere).
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "p.charmi")
@@ -336,8 +336,8 @@ class TripleTests(unittest.TestCase):
                 r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("Traceback", r.stderr)
-                self.assertNotIn("I001", r.stderr)
-                self.assertRegex(r.stderr, r"error\[D0(02|05|28)\]")
+                self.assertNotIn("I0001", r.stderr)
+                self.assertRegex(r.stderr, r"error\[F0(201|203|204)\]")
 
     def test_test_target_flags(self):
         foreign = "x86_64-linux" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
@@ -916,13 +916,13 @@ class InteractionTests(unittest.TestCase):
 
     def test_branch_leak_per_target(self):
         path = os.path.join(REPO, "tests", "reject", "target_os_branch_leak.charmi")
-        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L001", 23)])
-        self.assertEqual(self.errors(path, "aarch64-unknown-linux-llvm"), [("L001", 23)])
-        self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L001", 34)])
+        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L0001", 23)])
+        self.assertEqual(self.errors(path, "aarch64-unknown-linux-llvm"), [("L0001", 23)])
+        self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [("L0001", 34)])
 
     def test_example_leak_only_on_linux(self):
         path = os.path.join(REPO, "examples", "rejected", "target_branch_leak.charmi")
-        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L001", 19)])
+        self.assertEqual(self.errors(path, "x86_64-unknown-linux-llvm"), [("L0001", 19)])
         self.assertEqual(self.errors(path, "aarch64-apple-darwin"), [])
 
     def test_borrows_through_dyn_are_the_same(self):

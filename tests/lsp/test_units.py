@@ -120,7 +120,7 @@ class PositionTest(ServerTest):
         rng = {"start": offset_to_pos(text, at), "end": offset_to_pos(text, at + 1)}
         self.c.change(d.uri, 2, [{"range": rng, "text": "c"}])
         diags = self.c.diagnostics_for(d.uri, 2)
-        self.assertEqual([(x["code"], x["range"]["start"]["line"]) for x in diags], [("N001", 2)], diags)
+        self.assertEqual([(x["code"], x["range"]["start"]["line"]) for x in diags], [("N0001", 2)], diags)
         self.c.change(d.uri, 3, [{"text": "pub fn other() i32 { 0 }\n"}])
         self.c.diagnostics_for(d.uri, 3)
         self.assertEqual([s["name"] for s in d.symbols()], ["other"])
@@ -149,7 +149,7 @@ class PositionTest(ServerTest):
             shutil.rmtree(tmp, ignore_errors=True)
         # A document that is not a file keeps its URI.
         diags = self.c.open("untitled:Untitled-1", "pub fn main() i32 { nope }\n")
-        self.assertEqual([x["code"] for x in diags], ["N001"])
+        self.assertEqual([x["code"] for x in diags], ["N0001"])
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +198,7 @@ def corpus() -> list[str]:
     files = sorted(glob.glob(os.path.join(ROOT, "tests", "run", "**", "*.charmi"), recursive=True))
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "reject", "**", "*.charmi"), recursive=True))
     files += sorted(glob.glob(os.path.join(ROOT, "tests", "test", "**", "*.charmi"), recursive=True))
-    # files only: tests/reject/n009_module_is_dir has a directory named `data.charmi`
+    # files only: tests/reject/n0201_module_is_dir has a directory named `data.charmi`
     return [f for f in files if os.path.isfile(f)]
 
 
@@ -247,14 +247,14 @@ def corpus_file_results(path: str) -> tuple[object, object]:
                             x["range"]["start"]["character"] + 1))
         got.sort()
         # `charmc check FILE` makes FILE the entry; the server checks `main`
-        # only in the package's entry module (D-1472), so T013 is not expected
+        # only in the package's entry module (D-1472), so T0501 is not expected
         # of a package's other modules.
         entry = is_entry_module(path)
         # A fmt finding of another module is published when that module is open: only this file's are compared.
         want = sorted((os.path.realpath(os.path.join(ROOT, p)), code, line, col)
                       for (p, line, col, sev, code, _msg) in charmc_check(path)
-                      if sev in ("error", "warning") and (entry or code != "T013")
-                      and (code not in ("W009", "D030") or os.path.realpath(os.path.join(ROOT, p)) == real))
+                      if sev in ("error", "warning") and (entry or code != "T0501")
+                      and (code not in ("X0102", "X0101") or os.path.realpath(os.path.join(ROOT, p)) == real))
         results.append((got, want))
     except Exception as exc:
         results.append(exc)
@@ -355,10 +355,10 @@ class PipelineTest(ServerTest):
         text = "pub fn main() i32 {\n" + "".join(f"    nope{i} +% 1\n" for i in range(80)) + "    0\n}\n"
         d = self.doc(text)
         self.assertEqual(len(d.diagnostics), MAX_ERRORS)
-        self.assertTrue(all(x["code"] == "N001" for x in d.diagnostics))
+        self.assertTrue(all(x["code"] == "N0001" for x in d.diagnostics))
 
     def test_range_analysis_is_the_third_cir_checker(self):
-        # Phase 3a (decisions D-113, D-114): P001 comes from the range
+        # Phase 3a (decisions D-113, D-114): P0101 comes from the range
         # analysis on CIR, next to a linearity error, and only for what it
         # cannot prove (`b + 1` after `b < 10` is fine).
         text = ("const T = linear struct { id: u32 }\n"
@@ -369,26 +369,26 @@ class PipelineTest(ServerTest):
                 "}\n"
                 "pub fn main() i32 { 0 }\n")
         d = self.doc(text)
-        # One L001 per value (diag-linear, D-2710); its primary span is the earliest exit where `t` is live
+        # One L0001 per value (diag-linear, D-2710); its primary span is the earliest exit where `t` is live
         # (diag-misc): the early `return` on line 4, not the tail on line 6.
-        self.assertEqual(sorted(d.codes()), [("L001", 4), ("P001", 5)])
+        self.assertEqual(sorted(d.codes()), [("L0001", 4), ("P0101", 5)])
         # (the order of the stages run, `a.stages_run`, has no protocol
         # equivalent: the fault injection below shows `ranges` runs.)
 
-    def test_constant_oob_move_publishes_p005_only(self):
+    def test_constant_oob_move_publishes_p0001_only(self):
         # Phase 3b (decisions D-119): a linear element moved out at a
-        # constant index past the end is P005 alone; the HIR is not
+        # constant index past the end is P0001 alone; the HIR is not
         # lowerable, so the CIR checkers do not run (like the driver).
         # (`"lower" not in a.stages_run` has no protocol equivalent.)
         text = ("const Fd = linear struct { n: i32 }\n"
                 "fn a(xs: [3]Fd) Fd { xs[5] }\n"
                 "pub fn main() i32 { 0 }\n")
-        self.assertEqual(self.doc(text).codes(), [("P005", 2)])
+        self.assertEqual(self.doc(text).codes(), [("P0001", 2)])
 
     def test_recursion_is_the_fourth_cir_checker(self):
-        # Phase 3d (decisions D-127): P006 comes from the call graph after
+        # Phase 3d (decisions D-127): P0201 comes from the call graph after
         # the other CIR checkers, as in `charmc check`; recursion through
-        # an `@recursive` function is accepted, and P007 (after codegen) is
+        # an `@recursive` function is accepted, and P0202 (after codegen) is
         # never published.
         text = ("fn f(n: u32) u32 {\n"
                 "    if n == 0 { return 0 }\n"
@@ -405,11 +405,11 @@ class PipelineTest(ServerTest):
                 "    f(3) +% 1\n"
                 "    0\n"
                 "}\n")
-        self.assertEqual(self.doc(text).codes(), [("P006", 3)])
+        self.assertEqual(self.doc(text).codes(), [("P0201", 3)])
 
 
 class FaultInjectionTest(unittest.TestCase):
-    """A failure of the compiler inside a stage is an I001 diagnostic naming
+    """A failure of the compiler inside a stage is an I0001 diagnostic naming
     the stage, and the server keeps answering (CHARMI_LSP_INJECT_FAULT)."""
 
     def fault(self, stage: str) -> None:
@@ -418,7 +418,7 @@ class FaultInjectionTest(unittest.TestCase):
             c.initialize()
             text = "pub fn main() i32 { 0 }\n"
             d = Doc(c, f"fault_{stage}.charmi", text)
-            self.assertEqual([x["code"] for x in d.diagnostics], ["I001"], d.diagnostics)
+            self.assertEqual([x["code"] for x in d.diagnostics], ["I0001"], d.diagnostics)
             self.assertIn(f"stage `{stage}`", d.diagnostics[0]["message"])
             if stage == "lower":
                 # The HIR before the failing stage still serves hovers.
@@ -429,7 +429,7 @@ class FaultInjectionTest(unittest.TestCase):
         finally:
             c.close()
 
-    def test_stray_stage_exception_is_i001(self):
+    def test_stray_stage_exception_is_i0001(self):
         self.fault("lower")
 
     def test_ranges_stage(self):
@@ -716,7 +716,7 @@ class PipeOperatorTest(ServerTest):
     def test_underscore_outside_a_pipeline_is_not_a_topic(self):
         text = "fn f(_: u32) u32 {\n    let k = fn || () u32 { 1 }\n    k() |> fn || () u32 { _ }() +% _\n}\n"
         d = self.doc(text, "q")
-        # the `_` in the closure body is T035, not a topic; the last one is
+        # the `_` in the closure body is T0107, not a topic; the last one is
         inner = text.index("{ _ }") + 2
         last = text.rindex("_")
         self.assertFalse(is_topic_hover(d.hover(inner)))
@@ -853,8 +853,8 @@ class GenericsTest(ServerTest):
         text = (GENERICS.replace("pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    y\n}",
                                  "pub fn keep(comptime T: type, x: T) T {\n    let y = x\n    x\n}"))
         d = self.doc(text, "g2")
-        # `x` used after the move (L002) and `y` not consumed (L001), each a C003.
-        self.assertEqual([x["code"] for x in d.diagnostics], ["C003", "C003"])
+        # `x` used after the move (L0101) and `y` not consumed (L0001), each a L0006.
+        self.assertEqual([x["code"] for x in d.diagnostics], ["L0006", "L0006"])
         tmp = tempfile.mkdtemp(prefix="charmi-lsp-g2-")
         path = os.path.join(tmp, "g2.charmi")
         try:

@@ -76,7 +76,7 @@ class ComptimeFeatureTest(unittest.TestCase):
         return hover_text(self.c.request("textDocument/hover", self.c.pos(self.uri, line, ch)))
 
     def test_only_the_unsafe_bit_cast_is_reported(self):
-        self.assertEqual([d["code"] for d in self.diags], ["U001"])
+        self.assertEqual([d["code"] for d in self.diags], ["F0001"])
 
     def test_hover_shows_evaluated_values(self):
         self.assertIn("const TABLE: [256]u32 = [0, 1996959894, 3993919788, 2567524794, ...]", self.hover("TABLE"))
@@ -121,7 +121,7 @@ class ComptimeDiagnosticsTest(unittest.TestCase):
         try:
             uri = uri_for("comptime_errors.charmi")
             diags = c.open(uri, ERRORS)
-            self.assertEqual([d["code"] for d in diags], ["C009"])
+            self.assertEqual([d["code"] for d in diags], ["C0004"])
             d = diags[0]
             self.assertEqual(d["range"]["start"]["line"], 2)
             msgs = [r["message"] for r in d["relatedInformation"]]
@@ -168,7 +168,7 @@ class CrossModuleAnchorTest(unittest.TestCase):
         c.initialize()
         try:
             diags = c.open(uri_of(os.path.join(tmp, "src/main.charmi")), texts["src/main.charmi"])
-            self.assertEqual([d["code"] for d in diags], ["C009"])
+            self.assertEqual([d["code"] for d in diags], ["C0004"])
             d = diags[0]
             line, ch = find(texts["src/main.charmi"], "util.total(5)")
             self.assertEqual(d["range"]["start"], {"line": line, "character": ch})
@@ -263,7 +263,7 @@ class UntakenComptimeTest(unittest.TestCase):
         got = sorted((d["code"], d["range"]["start"]["line"], d["range"]["start"]["character"]) for d in self.diags)
         tl, tch = find(UNTAKEN, "typo_in_loop")
         wl, wch = find(UNTAKEN, "no_such_width")
-        self.assertEqual(got, sorted([("N001", tl, tch), ("N001", wl, wch)]))
+        self.assertEqual(got, sorted([("N0001", tl, tch), ("N0001", wl, wch)]))
         for d in self.diags:
             self.assertNotIn("relatedInformation", d)  # no instance or iteration notes with locations
 

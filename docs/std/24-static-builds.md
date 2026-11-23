@@ -4,7 +4,7 @@
 x86_64-unknown-linux-llvm`) makes a static executable linked against
 LLVM-libc built in full-build mode -- the only static libc charmc supports: there is no
 musl target and `--static` never means static glibc.  It is for x86-64 and
-AArch64 Linux; macOS has no static executables (D012).  `tools/llvm_libc_build.py`
+AArch64 Linux; macOS has no static executables (F0202).  `tools/llvm_libc_build.py`
 builds LLVM-libc once into the cache (`$XDG_CACHE_HOME/charmc/llvm-libc`; about
 two minutes, `uv run`, no sudo); `--llvm-libc DIR`, `[build] llvm-libc` or
 `$CHARMI_LLVM_LIBC` name another install.  `tools/awslc_build.py` builds the aws-lc
@@ -19,7 +19,7 @@ it at a random address (ASLR) and an entry charmc adds applies its relocations b
 LLVM-libc's start-up; its RELRO segment is made read-only before `main`.  `--no-pie`
 (or `[build] pie = false`) makes the non-PIE executable at a fixed address instead.  A
 `--link-arg` object that is not position-independent fails the link (rebuild it with
-`-fPIE`, or use `--no-pie`), and so does one that needs an `ifunc` (D012).  The
+`-fPIE`, or use `--no-pie`), and so does one that needs an `ifunc` (F0202).  The
 AArch64 tests run under qemu-user, which chooses the load address itself: ASLR is
 checked on x86-64 natively; std has no `is_pie()` (nothing depends on it).
 
@@ -56,16 +56,16 @@ limit is exact everywhere.  So files, pipes, sockets,
 * **aws-lc is built from source for LLVM-libc.**  A distribution's `libcrypto.a` is built for glibc, so
   `tools/awslc_build.py` compiles aws-lc (pinned, sha256-checked) against the LLVM-libc entry's headers into
   `awslc-<version>-<arch>-<recipe>` in the cache; charmc links it into a program that imports `std.awslc` or
-  `std.crypto` or has an `@link("crypto")`.  Only `libcrypto` is built.  A missing entry is D012 with the build command
+  `std.crypto` or has an `@link("crypto")`.  Only `libcrypto` is built.  A missing entry is F0202 with the build command
   (it needs cmake, ninja and, once, the network).
 * C code linked in (`--link-arg`) sees LLVM-libc, not glibc: its headers are `<install>/include`, and
   `fflush(NULL)` crashes there (flush the stream itself).
 * A C function the program declares that LLVM-libc lacks (`dlopen`, `gethostbyname`) is
-  D012 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
+  F0202 at compile time, naming the declaration, not a linker error.  `@link("dl")` and
   `@link("ssl")` are refused the same way; a user's own `extern` against `@link("crypto")` is
   checked against the aws-lc entry's `libcrypto.a`; objects given with `--link-arg` are
   linked as they are and their undefined symbols are checked too.  An aws-lc directory of another architecture,
-  or a damaged `libcrypto.a`, is a D012 naming it (D-460).
+  or a damaged `libcrypto.a`, is a F0202 naming it (D-460).
 
 ### C's `malloc` in static builds (phase 7g, decisions D-507..D-513)
 
@@ -95,7 +95,7 @@ bindgen'd libraries).  `--c-malloc` chooses what serves them:
   debugging mode (D-523): Scudo stays the default.  Without `--leak-check`, Charmi's own
   `env.allocator()` blocks go through `malloc` too and so land here as well (counted
   in `c_alloc_stats()`).  Static builds only: a dynamic build keeps the platform's
-  `malloc`, and `charmi` there is D014.
+  `malloc`, and `charmi` there is F0104.
 
 What the functions do (as Scudo, except where marked):
 
@@ -135,7 +135,7 @@ process-lifetime state on purpose: OpenSSL's tables are live at that point (7,35
 blocks, 485 KB in a crypto program), so `=all` is for programs whose C code frees
 everything.
 
-A C input that defines `malloc` itself collides with the export: the link fails (D002,
+A C input that defines `malloc` itself collides with the export: the link fails (F0201,
 help: drop the C definition or use `--c-malloc=scudo`).  With `scudo` such a definition
 wins over Scudo's weak one, as before.
 

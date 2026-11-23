@@ -98,7 +98,7 @@ class InProcessLldTests(unittest.TestCase):
             try:
                 exe = self.build(program, ["--target", target])
             except AssertionError as e:
-                if "D012" in str(e) or "no LLVM-libc" in str(e):
+                if "F0202" in str(e) or "no LLVM-libc" in str(e):
                     self.skipTest(f"no {target} LLVM-libc entry: {e}")
                 raise
             if runner is None:

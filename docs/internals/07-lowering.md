@@ -2,7 +2,7 @@
 
 * One `cir.Function` per `hir.HFunction`, same `symbol`.
 * Locals: params (`kind="param"`), user bindings (`"user"`), temps (`"temp"`).
-  Diagnostic-only fields: `Local.note` (an extra L001 note) and
+  Diagnostic-only fields: `Local.note` (an extra L0001 note) and
   `Local.referent` (what a hidden reference temporary points to).
 * Expression lowering yields an `Operand` (or a `Place` for place expressions).
   By-value use of a place: `Copy` if `types.is_copyable(ty)` else `Move`.
@@ -22,7 +22,7 @@
   `merge_span` = the `??` token.  A pipeline (D-133) needs nothing either:
   its `HBlock` declares the hidden `_` like any `let` in a block (the CIR
   local is a user local named `_` with `Local.topic`), and ends it at the
-  `|>` (`end_span`), where L001 / B003 for the topic are reported.
+  `|>` (`end_span`), where L0001 / B0101 for the topic are reported.
 * Scope exit protocol: see `cir.py` module docstring (StorageLive/Dead,
   Discard, Destructure). Early exits emit StorageDead for all locals of all
   scopes being exited, innermost first, with the exiting expression's span,
@@ -50,7 +50,7 @@
   the last arm is not tested (exhaustive).  By value, a non-copyable
   payload is moved out whole (`Move(e.<k>)`, consuming `e`), an enum
   variant with a copyable or no payload is consumed by `Destructure(e,
-  variant=k)`, a linear value under `_` is `Discard`ed (L006); by
+  variant=k)`, a linear value under `_` is `Discard`ed (L0004); by
   reference, bindings are `Ref`s.  Test and binding reads of the
   scrutinee carry its span.  `HIndexGet` / `HSliceGet` / `HIntConvert` /
   `HCheckedArith` become explicit range tests around `IndexRef` /
@@ -70,7 +70,7 @@
   index first, then the slice (`ptr`) or a borrow of the array
   (`array_ref`: `&mut` when `mut`, or the element reference of an outer
   index itself), an `IndexRef` with a `cir.BoundsSite` (none when sema
-  reported P005), and the place `*r`.  `mut` is set for assignment targets,
+  reported P0001), and the place `*r`.  `mut` is set for assignment targets,
   `&mut` borrows, reborrowed `&mut` arguments, `*mut` raw addresses and
   `mut` matches, and passes through a `&mut` dereference.  Values read
   through an element reference are copied into a temporary at once
@@ -96,7 +96,7 @@
   temporary holding the pointer like any dereference; a frozen `[]T` is
   `HMakeSlice(HStatic(&[N]T), start, len)` (constant bounds, D-144).  A
   run-time `@set_eval_quota` (`hir.HComptimeBuiltin`) lowers to nothing;
-  the allocator builtins never reach `lower_program` (C008 outside comptime
+  the allocator builtins never reach `lower_program` (C0003 outside comptime
   code).
 * Phase 4a (D-144): `lower_for_checks(hf, frozen_result)` lowers comptime
   code for the linearity and borrow checkers only (`ProgramContext.
@@ -107,7 +107,7 @@
   `@recursive` prologue is emitted.  With `frozen_result` (a top-level
   evaluation) the function's `frozen_result` is set and the locals of its
   outermost block are recorded in `frozen_locals` (their `StorageDead`s are
-  still emitted, for L001).  It builds the `match` of only the body's own
+  still emitted, for L0001).  It builds the `match` of only the body's own
   `HErrWiden`s (`widen_body`: those under the body, then those the built
   matches contain), not the program's (`widen_all`, which `lower_program`
   keeps): one comptime body per `comptime` expression and comptime-only
@@ -119,7 +119,7 @@
   then a `cir.Forget` of the receiver place (`lower_opaque`).
   `lower_program` lowers `HProgram.prechecks` with `lower_for_checks` into
   `cir.Program.prechecks` and checks that every link name is unique
-  (`check_link_names`, I001); `cir.Function.instance_notes` /
+  (`check_link_names`, I0001); `cir.Function.instance_notes` /
   `debug_name` come from the `HFunction`.  D-153: `hir.HTypeOp` /
   `HDynCall` (comptime code only) use their operands and are an opaque
   `type` `Const`; `p.read()` (`HDeref.raw_owned`, no place) is one `Assign`
@@ -158,9 +158,9 @@
   variant by name, `set_variant`), ends the parameters' storage and returns
   it.  `ExternFn.stack_hint` / `span` come from the `HExtern`.  A function's
   address (`HFnRef`) is a `Const` whose `span` is the reference's (where
-  P006 says the address is taken).
+  P0201 says the address is taken).
 * Struct and tuple patterns record each `_` part in `Destructure.wild_spans`
-  (field index -> the `_`'s span), so a linear part left to `_` is L006 at
+  (field index -> the `_`'s span), so a linear part left to `_` is L0004 at
   that `_`, once per arm, while the other reads and moves of a match
   scrutinee keep the scrutinee's span.
 * Phase 2c (D-079, D-080): `HFor` evaluates the iterable (or both
@@ -174,7 +174,7 @@
   body block.  Elements: ranges bind the counter; by-value arrays take
   `TakeElem(holder, counter)` -- a copyable array is copied into a
   temporary holder, a non-copyable one is moved into a scoped `kind="user"`
-  holder named after the source (with a `Local.note` for L001) that the
+  holder named after the source (with a `Local.note` for L0001) that the
   normal exit (the header test failing) ends with `IterEnd` before its
   StorageDead; views bind through `IndexRef(&T, src, counter)`, `&mut`
   loops through `IndexRef(&mut T, <fresh reborrow of the hidden &mut>,
@@ -189,8 +189,8 @@
   (`lower_deferred`), so every exit -- block end (after the tail value is
   stabilized), `return` (after its value), `break`, `continue`, `?` -- has
   the defers' code inline, innermost scope first, reverse declaration
-  order.  Sema's T024 guarantees a deferred block ends where it began, and
-  T025 that a nested defer inside a deferred block is only lowered at the
+  order.  Sema's T0803 guarantees a deferred block ends where it began, and
+  T0804 that a nested defer inside a deferred block is only lowered at the
   normal end of its block, so the copies cost at most (exits x pending
   defers) source-sized blocks, never exponential in the nesting (D-082).
 * Phase 5.1 (D-290): an `HErrDefer` appends a `ScopeEntry` with
@@ -207,7 +207,7 @@
   made (`errdefer_pools`, `pooled_local`): the copies are on disjoint
   paths and ask for the same locals in the same order, so the locals grow
   with the errdefers, not with the copies.  The `StorageDead`s of an error
-  exit carry `error_exit` (the L001 help suggests `errdefer`).
+  exit carry `error_exit` (the L0001 help suggests `errdefer`).
 * Phase 2e (D-090, D-092): `HFnRef` is `Const(<cir.Function>, FnType)`;
   `HCallIndirect` evaluates the callee then the arguments (`lower_args`,
   so a callee place is copied into a temporary first) into a `Call` with
@@ -216,7 +216,7 @@
   ordinary function.  The call function of a linear closure is marked
   `Function.callable_once`; a call of it whose receiver is a place passes
   `Move(place)` directly in the `Call` (after the other arguments), so a
-  second call is L009 at that call.  A desugaring local
+  second call is L0105 at that call.  A desugaring local
   (`hir.is_internal_local`) becomes a `"user"` local without a name (the
   checkers call it a temporary), or, when a `let` moves a user local (or a
   field of one) into it, takes that local's name and declaration span
@@ -309,7 +309,7 @@ the `?V` (`option_result`), `get` tests the index.  A lane write is
   iterable; its CIR local is named "the iterator" / "the drain", the drain
   with a `note` naming `pop` / `remove` and `drain_each`); the header block
   (`loop_span`, the `continue` target) lowers `HFor.step`, then jumps back.
-  `break` / `return` / `?` exit the hidden scope (L001 for a live drain);
+  `break` / `return` / `?` exit the hidden scope (L0001 for a live drain);
   the drain's `Done` arm breaks with the loop's value into the result
   temporary.
 

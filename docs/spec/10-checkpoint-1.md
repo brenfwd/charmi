@@ -23,9 +23,9 @@ Checkpoint 1 is done when `charmc run tests/run/*.charmi` compiles each program 
 - [x] Lower typed AST to CIR (8.2) with explicit `move`/`copy`/`borrow` operands.
 - [x] CIR printer (`charmc check --dump-cir`) for debugging and tests.
 - [x] Kind computation: struct is linear if declared or has a linear field.
-- [x] Linearity checker (4.3) emitting `L001`–`L008` (closures and `defer` come later).
-- [x] Minimal borrow checker: `B001`, `B002` for locals within one function.
-- [x] Destructuring restriction `L007` (single-file: only within the struct's own methods).
+- [x] Linearity checker (4.3) emitting `L0001`–`L0104` (closures and `defer` come later).
+- [x] Minimal borrow checker: `B0001`, `B0002` for locals within one function.
+- [x] Destructuring restriction `L0103` (single-file: only within the struct's own methods).
 
 ### Back end
 
@@ -37,6 +37,6 @@ Checkpoint 1 is done when `charmc run tests/run/*.charmi` compiles each program 
 ### Tests (minimum)
 
 - [x] `run/hello.charmi` (via `puts`), `run/fib_iter.charmi`, `run/structs.charmi`, `run/methods.charmi`, `run/linear_ok.charmi` (9.2 accepted part), `run/wrapping.charmi`.
-- [x] `reject/` cases for each of `L001` (early return, missing else branch, end of scope), `L002`, `L003`, `L004`, `L005`, `L006`, `L007`, `L008`, `B001`, `B002`, plus parse errors and type mismatches.
+- [x] `reject/` cases for each of `L0001` (early return, missing else branch, end of scope), `L0101`, `L0002`, `L0102`, `L0003`, `L0004`, `L0103`, `L0104`, `B0001`, `B0002`, plus parse errors and type mismatches.
 - [x] CI script runs the full suite; all green.
 

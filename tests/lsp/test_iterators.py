@@ -1,7 +1,7 @@
 """The language server and phase 5d's `for` protocols (decisions D-244):
 hover on the loop variable of an `"iter"` / `"drain"` `for` shows the
 element type `next()` yields, definition on it goes to its binding, and a
-mistyped `next` is the T001 `charmc check` reports."""
+mistyped `next` is the T0001 `charmc check` reports."""
 
 from __future__ import annotations
 
@@ -88,11 +88,11 @@ class IteratorForTest(unittest.TestCase):
         dl, dc = find(PROGRAM, "cnt in")
         self.assertEqual(r[0]["range"]["start"], {"line": dl, "character": dc})
 
-    def test_mistyped_next_is_t001(self):
+    def test_mistyped_next_is_t0001(self):
         uri = uri_for("odd.charmi")
         diags = self.c.open(uri, BAD)
         codes = [d.get("code") for d in diags]
-        self.assertIn("T001", codes)
+        self.assertIn("T0001", codes)
 
 
 if __name__ == "__main__":

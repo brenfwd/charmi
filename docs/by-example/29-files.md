@@ -61,7 +61,7 @@ missing.txt: not found
 ```
 
 - `File.open`, `File.create` and `File.open_with(fs, path, opts)` return a `File` that must be closed.
-- `close()` can fail, so `defer f.close()` is an error (`T076`: the error would be lost).  Close on the success path
+- `close()` can fail, so `defer f.close()` is an error (`L0206`: the error would be lost).  Close on the success path
   with `f.close()?` and add `errdefer f.close()` for the early exits; `defer _ = f.close()` drops the error on purpose.
 - Test what went wrong with `e.kind().is(ErrorKind.NotFound)`.
 - `io.BufWriter` and `io.BufReader` add buffering; `fs.path` joins and splits paths; `Dir` lists a directory.

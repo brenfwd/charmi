@@ -119,7 +119,7 @@ def performance_ids(suite: unittest.TestSuite) -> list[str]:
 # A test over the whole corpus (every program, or every file).
 def charmc_only(path: str) -> bool:
     """A `// expect-compiler: charmc` case (D-1366): the corpus-wide unit tests skip it, as ci.sh's fmt --check
-    does (tests/reject/s009_nesting_limit.charmi nests past the seed's recursion limit)."""
+    does (tests/reject/i0102_nesting_limit.charmi nests past the seed's recursion limit)."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         return "\n// expect-compiler: charmc" in "\n" + fh.read()
 

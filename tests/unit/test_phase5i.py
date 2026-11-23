@@ -76,7 +76,7 @@ class WorklistTests(unittest.TestCase):
         for path, get in each_result(dataflow_check, names):
             with self.subTest(path=path):
                 rc, out = get()
-                self.assertNotIn("I001", out)
+                self.assertNotIn("I0001", out)
                 self.assertNotIn("disagree", out)
                 self.assertIn(rc, (0, 1), out)
 

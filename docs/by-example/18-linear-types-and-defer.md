@@ -71,27 +71,27 @@ second call failed: true
 - `defer x.close()` right after creating `x` runs at every exit of the block where `x` is still live. Where `x` was
   handed on (`Ok(c)` in `dial`) or consumed by hand, it does not run, so one `defer` is right on every path: no
   release on the success path, no double close. A leftover `x.close()` written by hand right before the exit is legal
-  but dead (it only disarms the `defer`): warning `W010` says to delete it.  A `defer` whose value is handed off
-  before every exit never runs: warning `W011` labels each hand-off.  That includes `defer b.deinit()` before
+  but dead (it only disarms the `defer`): warning `L0203` says to delete it.  A `defer` whose value is handed off
+  before every exit never runs: warning `L0204` labels each hand-off.  That includes `defer b.deinit()` before
   `xs.push(b)?`: `push` takes `b` on every path (it disposes of `b` when it cannot store it; `try_push` hands it back instead).
-- `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to release: `T075`): `defer let buf = List(u8).init(a)` is
+- `defer let x = e` binds an owned linear value `x` and defers its release in one line (a plain value has nothing to release: `L0205`): `defer let buf = List(u8).init(a)` is
   `let buf = ..` followed by `defer buf.deinit()`. The release is the type's `@release` method, else `deinit`; a
   type whose release is named otherwise marks it, `@release pub fn close(self: Self) void { .. }`. Every rule above
   holds: it is skipped where `buf` was handed on or released by hand. `errdefer let x = e` releases only at error
   exits.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
-- Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L005`): release the
+- Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L0003`): release the
   old value first, `buf.deinit()` then `buf = List(u8).init(a)`; the `defer` then releases the new value. Consuming
-  a value on one branch only is an error too (`L003`): the `defer` adds no hidden flag, so hand it off on every
+  a value on one branch only is an error too (`L0002`): the `defer` adds no hidden flag, so hand it off on every
   branch or on none (when the one branch only releases it by hand, delete that release: the `defer` does it).
 - A linear iterator that has `close(self: Self)` (or else `deinit(self: Self)`), such as a channel's `Receiver`, is
   consumed by `for v in rx { total += v }`: the loop closes it at every exit (its end, `break`, `return`, `?`), so
-  there is nothing to release after it.  Using `rx` after the loop is `L002`; to keep it, iterate `&mut rx` and close
+  there is nothing to release after it.  Using `rx` after the loop is `L0101`; to keep it, iterate `&mut rx` and close
   it yourself.
 - `errdefer` runs only when the function returns an error. Use it for work that must be undone only on failure
   (rolling back a partial write), and for a release that can fail (`File.close`): a `defer` must not drop an `E!T`
-  (`T076`), so close by hand with `f.close()?` on the success path and `errdefer f.close()` covers the `?`s.
+  (`L0206`), so close by hand with `f.close()?` on the success path and `errdefer f.close()` covers the `?`s.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.
 - Collections, `String`, `File`, sockets and `Env` itself are linear. Plain values (numbers, slices, references)
   are free and need nothing.

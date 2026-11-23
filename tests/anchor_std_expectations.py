@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rewrite pinned std lines in test expectations to std function anchors (D-1482).
 
-`// expect-error: C011 at line 484 in <std>/mem.charmi` becomes `// expect-error: C011 at fn Box.new in
+`// expect-error: C0005 at line 484 in <std>/mem.charmi` becomes `// expect-error: C0005 at fn Box.new in
 <std>/mem.charmi` (also expect-warning and expect-message), for every test below tests/ and examples/.
 The harness rejects a pinned std line inside a function (TEST BUG), so run this after merging a branch
 that adds such tests:
@@ -29,7 +29,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import run_tests  # noqa: E402
 
-PINNED_RE = re.compile(r"^(\s*//\s*expect-(?:error|warning|message)\s*:\s*[A-Z][0-9]{3}\s+)at\s+line\s+([0-9]+)"
+PINNED_RE = re.compile(r"^(\s*//\s*expect-(?:error|warning|message)\s*:\s*[A-Z][0-9]{4}\s+)at\s+line\s+([0-9]+)"
                        r"(\s+in\s+(<std>/[^\s:]+))")
 
 

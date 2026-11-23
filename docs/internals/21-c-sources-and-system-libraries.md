@@ -1,6 +1,6 @@
 ## C sources and system libraries (phase 12h unit 1, D-2058..D-2065)
 
-`project.read_c_key` reads `[build] c_sources | c_include | c_flags` into `Manifest` (`system_libs` was removed for static linking: `project.removed_system_libs` reports D004) (`c_flag_ok` is the
+`project.read_c_key` reads `[build] c_sources | c_include | c_flags` into `Manifest` (`system_libs` was removed for static linking: `project.removed_system_libs` reports K0001) (`c_flag_ok` is the
 checked flag list).  `csources.manifest_words` appends marker words (first byte 1) to a package's link arguments
 (`driver.package_link_args_of`), only when the package has `c_sources`; the `build` entry stores and
 replays them like any link argument.  `driver.stage_link` sees `csources.has_native`, makes a temp directory and calls

@@ -189,7 +189,7 @@ class InfiniteDelayTest(ServerCase):
         self.c.open(uri, "pub fn main() i32 { 0 }\n")
         self.c.change(uri, 2, [{"text": "pub fn main() i32 { nope }\n"}])
         diags = self.c.diagnostics_for(uri, 2)  # default 200 ms debounce; only a hang reaches the timeout
-        self.assertEqual([d["code"] for d in diags], ["N001"])
+        self.assertEqual([d["code"] for d in diags], ["N0001"])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
 
@@ -375,8 +375,8 @@ class RenameScalingTest(unittest.TestCase):
 
 class DeepNestingTest(unittest.TestCase):
     def test_index_handles_operator_chains_the_compiler_accepts(self):
-        # charmc's parser nests each fold one level and stops at 256 (S009,
-        # D-1466): 200 terms are accepted; 2,000 are S009, never I001.
+        # charmc's parser nests each fold one level and stops at 256 (I0102,
+        # D-1466): 200 terms are accepted; 2,000 are I0102, never I0001.
         n = 200
         text = ("const P = struct { a: i32, b: i32 }\n"
                 "fn main() i32 {\n"
@@ -389,7 +389,7 @@ class DeepNestingTest(unittest.TestCase):
         try:
             c.initialize()
             d = Doc(c, "chain.charmi", text)
-            self.assertEqual([x["code"] for x in d.diagnostics], ["T013"])  # main is not pub
+            self.assertEqual([x["code"] for x in d.diagnostics], ["T0501"])  # main is not pub
             decl = text.index("after =")
             self.assertEqual(d.definition(text.index("after }")), [(d.uri, decl, decl + 5)])
             self.assertIn("let after: i32", d.hover(text.index("after }"))[0])
@@ -401,13 +401,13 @@ class DeepNestingTest(unittest.TestCase):
             p = Doc(c, "chain2.charmi", probe)
             self.assertIn("after", [i["label"] for i in p.completion(probe.index("aft }") + 3)])
             deep = text.replace(" and ".join(["true"] * n), " and ".join(["true"] * 2000))
-            self.assertEqual([x["code"] for x in Doc(c, "chain3.charmi", deep).diagnostics], ["S009"])
+            self.assertEqual([x["code"] for x in Doc(c, "chain3.charmi", deep).diagnostics], ["I0102"])
             self.assertEqual(c.shutdown_and_exit(), 0)
         finally:
             c.close()
 
-    def test_d003_keeps_only_the_innermost_frames(self):
-        """A RecursionError ~100000 frames deep is D003 with a short note and
+    def test_i0102_keeps_only_the_innermost_frames(self):
+        """A RecursionError ~100000 frames deep is I0102 with a short note and
         a short log entry, quickly (formatting the whole traceback took
         ~12 s and 16 MB)."""
         c = LspClient(env={FAULT_ENV: "resolve:recursion"})
@@ -417,7 +417,7 @@ class DeepNestingTest(unittest.TestCase):
             t0 = c.server_cpu_time()
             diags = c.open(uri, "pub fn main() i32 { 0 }\n")
             self.assertLess(c.server_cpu_time() - t0, 10.0)
-            self.assertEqual([d["code"] for d in diags], ["D003"])
+            self.assertEqual([d["code"] for d in diags], ["I0102"])
             self.assertLess(len(diags[0]["message"]), 10000)
             c.sync()
             logs = [n["params"]["message"] for n in c.notifications if n.get("method") == "window/logMessage"]
@@ -434,7 +434,7 @@ class UntakenTypingTest(ServerCase):
     """Phase 4i (decisions D-208): an untaken `comptime if` branch is
     name-resolved, so every prefix of one being typed -- unfinished
     expressions, a half-written `match`, a closure, a `quote`, a nested
-    `comptime for` -- is analyzed without a crash (no I001) or a hang, and
+    `comptime for` -- is analyzed without a crash (no I0001) or a hang, and
     the server answers hovers throughout."""
 
     FULL = """\
@@ -464,12 +464,12 @@ pub fn main() i32 { f(u8, 1).truncate(i32) }
             text = self.FULL[:cut] + "\n}\npub fn main() i32 { f(u8, 1).truncate(i32) }\n"
             self.c.change(uri, version, [{"text": text}])
             diags = self.c.diagnostics_for(uri, version)
-            self.assertNotIn("I001", [d["code"] for d in diags], text)
+            self.assertNotIn("I0001", [d["code"] for d in diags], text)
             cut += 7
         version += 1
         self.c.change(uri, version, [{"text": self.FULL}])
         diags = self.c.diagnostics_for(uri, version)
-        self.assertEqual(sorted(d["code"] for d in diags), ["N001", "N001"], diags)
+        self.assertEqual(sorted(d["code"] for d in diags), ["N0001", "N0001"], diags)
         self.assertLess(self.c.server_cpu_time() - t0, 120.0)
         line, ch = find(self.FULL, "missing")
         self.assertIsNone(self.c.request("textDocument/hover", self.c.pos(uri, line, ch)))
@@ -551,14 +551,14 @@ class RenameSafetyTest(unittest.TestCase):
 
 class ComptimeLoopTest(ServerCase):
     """Phase 4a (decisions D-141): an endless comptime loop in a document is
-    a C002 at its keyword after the eval quota, not a hung server."""
+    a C0002 at its keyword after the eval quota, not a hung server."""
 
-    def test_infinite_comptime_loop_publishes_c002_and_the_server_answers(self):
+    def test_infinite_comptime_loop_publishes_c0002_and_the_server_answers(self):
         text = ("const SPIN: u32 = {\n    while true { }\n    0\n}\n\n"
                 "fn helper(n: u32) u32 { n }\n\npub fn main() i32 { 0 }\n")
         uri = uri_for("comptime_spin.charmi")
         diags = self.c.open(uri, text)
-        self.assertEqual([d["code"] for d in diags], ["C002"])
+        self.assertEqual([d["code"] for d in diags], ["C0002"])
         self.assertEqual(diags[0]["range"]["start"]["line"], 1)
         line, ch = find(text, "helper(n")
         r = self.c.request("textDocument/hover", self.c.pos(uri, line, ch))
@@ -570,7 +570,7 @@ class ComptimeLoopTest(ServerCase):
 class EmbedRobustnessTest(ServerCase):
     """Phase 4d (decisions D-167): `@embed_file` of a FIFO (with no writer),
     a directory, an unreadable file and one over the size limit publishes
-    C004 / D003 at the literal -- the server neither blocks nor crashes and
+    C0201 / I0102 at the literal -- the server neither blocks nor crashes and
     keeps answering."""
 
     def setUp(self):
@@ -591,20 +591,20 @@ class EmbedRobustnessTest(ServerCase):
         if hasattr(os, "mkfifo"):
             os.mkfifo(os.path.join(self.tmp, "pipe"))
             lines.append('const A = @embed_file("pipe")')
-            expected.append(("C004", "not a regular file"))  # charmc's wording (D-1471)
+            expected.append(("C0201", "not a regular file"))  # charmc's wording (D-1471)
         os.makedirs(os.path.join(self.tmp, "dir"))
         lines.append('const B = @embed_file("dir")')
-        expected.append(("C004", "directory"))
+        expected.append(("C0201", "directory"))
         if os.geteuid() != 0:
             with open(os.path.join(self.tmp, "secret.txt"), "w") as f:
                 f.write("x")
             os.chmod(os.path.join(self.tmp, "secret.txt"), 0)
             lines.append('const C = @embed_file("secret.txt")')
-            expected.append(("C004", "permission denied"))
+            expected.append(("C0201", "permission denied"))
         with open(os.path.join(self.tmp, "huge.bin"), "wb") as f:
             f.truncate(16 * 1024 * 1024 + 1)
         lines.append('const D = @embed_file("huge.bin")')
-        expected.append(("D003", "16 MiB"))
+        expected.append(("I0102", "16 MiB"))
         text = "\n".join(lines) + "\n\npub fn main() i32 { 0 }\n"
         path = os.path.join(self.tmp, "main.charmi")
         with open(path, "w") as f:
@@ -661,7 +661,7 @@ class EmbedCacheTest(unittest.TestCase):
             c.close()
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_cached_file_that_became_unreadable_is_c004(self):
+    def test_cached_file_that_became_unreadable_is_c0201(self):
         # Review 4d #4 (D-169): the cache saves the reading, not the open:
         # after `chmod 000` the editor reports what `charmc check` does.
         if os.geteuid() == 0:
@@ -682,7 +682,7 @@ class EmbedCacheTest(unittest.TestCase):
             diags = c.diagnostics_for(uri, 2)
             # The message is `charmc check`'s, with its label and note (D-1471).
             self.assertEqual([(d["code"], d["message"].split("\n")[0]) for d in diags],
-                             [("C004", f"cannot embed `{data}`: permission denied")])
+                             [("C0201", f"cannot embed `{data}`: permission denied")])
             os.chmod(data, 0o600)
             c.change(uri, 3, [{"text": text}])
             self.assertEqual(c.diagnostics_for(uri, 3), [])
@@ -706,7 +706,7 @@ class EmbedCacheTest(unittest.TestCase):
             text = 'const D = @embed_file("here.txt")\n\npub fn main() i32 { D.len.truncate(i32) }\n'
             diags = c.open("untitled:Untitled-1", text)
             self.assertEqual([(d["code"], d["range"]["start"]) for d in diags],
-                             [("C004", {"line": 0, "character": 22})], diags)
+                             [("C0201", {"line": 0, "character": 22})], diags)
             self.assertIn("`untitled:Untitled-1`: it is not saved to a file", diags[0]["message"])
             h = c.request("textDocument/hover", {"textDocument": {"uri": "untitled:Untitled-1"},
                                                  "position": {"line": 0, "character": 12}})

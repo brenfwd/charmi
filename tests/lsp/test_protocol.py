@@ -185,7 +185,7 @@ class ProtocolTest(unittest.TestCase):
         self.c = LspClient(argv=server_argv() + ["--stdio"], cwd=tempfile.gettempdir())
         self.c.initialize()
         diags = self.c.open(uri_for("launch.charmi"), "pub fn main() i32 { nope }\n")
-        self.assertEqual([d["code"] for d in diags], ["N001"])
+        self.assertEqual([d["code"] for d in diags], ["N0001"])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
 
     def test_exits_when_client_process_dies(self):
@@ -215,7 +215,7 @@ class ProtocolTest(unittest.TestCase):
         self.c.initialize()
         uri = uri_for("close.charmi")
         diags = self.c.open(uri, "pub fn main() i32 { nope }\n")
-        self.assertEqual([d["code"] for d in diags], ["N001"])
+        self.assertEqual([d["code"] for d in diags], ["N0001"])
         self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         self.assertEqual(self.c.diagnostics_for(uri), [])
         self.assertEqual(self.c.shutdown_and_exit(), 0)
@@ -226,7 +226,7 @@ class ProtocolTest(unittest.TestCase):
         self.c.initialize()
         uri = uri_for("only.charmi")
         diags = self.c.open(uri, "// expect-compiler: charmc\npub fn main() i32 { nope }\n")
-        self.assertEqual([d.get("code") for d in diags], ["N001"])
+        self.assertEqual([d.get("code") for d in diags], ["N0001"])
         self.assertEqual(diags[0]["source"], "charmc")
         diags = self.c.open(uri_for("plain.charmi"), "pub fn main() i32 { 0 }\n")
         self.assertEqual(diags, [])

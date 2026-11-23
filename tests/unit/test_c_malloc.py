@@ -4,10 +4,10 @@ static build (decisions D-507..D-513; spec 8.3; docs/checklists/phase7g-c-alloca
 Without a built LLVM-libc:
 
 * InterfaceTests: the flag (both spellings) and `[build] c-malloc`, the flag
-  wins, bad values (usage error, D004), D014 for a dynamic build and for
+  wins, bad values (usage error, K0001), F0104 for a dynamic build and for
   `--leak-check=all` without `charmi`, `--target ...-llvm` implies static,
   the object defines the whole family exactly when `charmi`, an `extern` of
-  a malloc-family name calls the export (and T026 for a different
+  a malloc-family name calls the export (and F0105 for a different
   signature), the build-cache key, `charmc test std` leaves the exporting
   module out.
 * LinkTests: the link command is the same for both values (fake `$CC`), the
@@ -120,17 +120,17 @@ class InterfaceTests(unittest.TestCase):
               'leak_check = "some"\n')
         r = charmi0(["check"], cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("error[D004]: `build.c-malloc`", r.stderr)
+        self.assertIn("error[K0001]: `build.c-malloc`", r.stderr)
         self.assertIn('write `c-malloc = "scudo"` or `c-malloc = "charmi"`', r.stderr)
-        self.assertIn("error[D004]: `build.leak_check`", r.stderr)
+        self.assertIn("error[K0001]: `build.leak_check`", r.stderr)
 
-    def test_charmi_in_a_dynamic_build_is_d014(self):
+    def test_charmi_in_a_dynamic_build_is_f0104(self):
         # Linux builds are always static, so only macOS is a dynamic build
         for extra in (["--target", "aarch64-apple-darwin", "--c-malloc=charmi"],):
             with self.subTest(extra=extra):
                 _, r = self.obj(extra)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D014]: the Charmi allocator for C code (`--c-malloc=charmi`) needs a static build",
+                self.assertIn("error[F0104]: the Charmi allocator for C code (`--c-malloc=charmi`) needs a static build",
                               r.stderr)
                 self.assertIn("build with `--static`", r.stderr)
 
@@ -141,13 +141,13 @@ class InterfaceTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 _, r = self.obj(extra)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D014]: `--leak-check=all` needs `--c-malloc=charmi`", r.stderr)
+                self.assertIn("error[F0104]: `--leak-check=all` needs `--c-malloc=charmi`", r.stderr)
         o, r = self.obj(["--static", "--c-malloc=charmi", "--leak-check=all"])
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
     @linux_host
-    def test_extern_with_another_c_signature_is_t026(self):
+    def test_extern_with_another_c_signature_is_f0105(self):
         src = write(os.path.join(self.d, "t.charmi"), """extern "c" {
     @stack_hint(512)
     fn malloc(n: u32) ?*mut u8
@@ -156,19 +156,19 @@ pub fn main() void { let _ = unsafe { malloc(8) } }
 """)
         _, r = self.obj(["--static", "--c-malloc=charmi"], src)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[T026]: conflicting declarations of extern fn `malloc`", r.stderr)
+        self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
         _, r = self.obj(["--static"], src)
         self.assertEqual(r.returncode, 0, r.stderr)
 
     @linux_host
-    def test_an_own_export_of_malloc_is_still_n002(self):
+    def test_an_own_export_of_malloc_is_still_n0002(self):
         src = write(os.path.join(self.d, "x.charmi"), """@export("malloc")
 pub fn my_malloc(n: usize) ?*mut u8 { None }
 pub fn main() void {}
 """)
         _, r = self.obj(["--static", "--c-malloc=charmi"], src)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[N002]", r.stderr)  # the C library's symbol, cexport's export or not
+        self.assertIn("error[N0002]", r.stderr)  # the C library's symbol, cexport's export or not
         self.assertIn("`malloc`", r.stderr)
 
 
@@ -388,7 +388,7 @@ fork: child malloc=1
         src = write(os.path.join(self.d, "p.charmi"), "pub fn main() void {}\n")
         r = charmi0(["build", src, "--static", "--c-malloc=charmi", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D002]: linking failed", r.stderr)
+        self.assertIn("error[F0201]: linking failed", r.stderr)
         self.assertIn("`--c-malloc=charmi` already defines the malloc family (`malloc`); drop the C definition or "
                       "use `--c-malloc=scudo`", r.stderr)
         r = charmi0(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])

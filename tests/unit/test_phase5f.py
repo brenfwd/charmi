@@ -6,11 +6,11 @@
   kind with the process still running, a closed stdout is an error value
   (never a SIGPIPE death), and descriptors and children are not leaked.
 * LeakCheckTests: `--leak-check` and `[build] leak_check` (the flag wins).
-* TargetTests: D005 for an x86-64 macOS / Windows `--target` with std.fs
+* TargetTests: F0204 for an x86-64 macOS / Windows `--target` with std.fs
   (aarch64 macOS builds, phase 6h), and the 5f
   constants and `statx` offsets in the IR are the same for x86-64 and
   aarch64 Linux.
-* CodeTests: T037 is registered, `Env` is a soft built-in name.
+* CodeTests: X0002 is registered, `Env` is a soft built-in name.
 """
 
 from __future__ import annotations
@@ -404,7 +404,7 @@ class LeakCheckTests(unittest.TestCase):
                 f.write("pub fn main() void {}\n")
             r = charmi0(["check", "--error-format=short"], cwd=tmp)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("D004", r.stderr)
+            self.assertIn("K0001", r.stderr)
             self.assertIn("build.leak_check", r.stderr)
 
 
@@ -438,16 +438,16 @@ class TargetTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_d005_for_darwin(self):
+    def test_f0204_for_darwin(self):
         # Phase 6h (D-383): `aarch64-apple-darwin` builds std.fs; x86-64
-        # macOS and Windows stay D005.
+        # macOS and Windows stay F0204.
         obj = os.path.join(self.tmp.name, "x.o")
         r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
             r = charmi0(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("error[D005]", r.stderr)
+            self.assertIn("error[F0204]", r.stderr)
 
     def test_same_constants_on_aarch64(self):
         # The open flags and the stat calls are the same in the IR for both

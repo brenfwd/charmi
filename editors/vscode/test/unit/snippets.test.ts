@@ -125,11 +125,11 @@ describe("snippets", () => {
       stderr += r.stderr;
     }
     const r = { stderr };
-    const diags = r.stderr.split("\n").filter((l) => /: (error|warning)\[[A-Z]\d{3}\]/.test(l));
+    const diags = r.stderr.split("\n").filter((l) => /: (error|warning)\[[A-Z]\d{4}\]/.test(l));
     const problems: string[] = [];
     for (const f of files) {
       const mine = diags.filter((l) => l.startsWith(f.file + ":"));
-      const bad = f.full ? mine : mine.filter((l) => /\[S\d{3}\]/.test(l));
+      const bad = f.full ? mine : mine.filter((l) => /\[S\d{4}\]/.test(l));
       if (bad.length > 0) problems.push(`${f.name}:\n${fs.readFileSync(f.file, "utf8")}\n${bad.join("\n")}`);
     }
     expect(problems).toEqual([]);

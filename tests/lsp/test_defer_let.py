@@ -106,7 +106,7 @@ pub fn main() void {
 
 
 class DeadDeferLetTest(Shared, unittest.TestCase):
-    """W011 on a `defer let` whose value is handed on: the help and the quick fix keep the binding."""
+    """L0204 on a `defer let` whose value is handed on: the help and the quick fix keep the binding."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -117,16 +117,16 @@ class DeadDeferLetTest(Shared, unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.client.shutdown_and_exit()
 
-    def w011(self) -> dict:
-        found = [d for d in self.doc.diagnostics if d.get("code") == "W011"]
+    def l0204(self) -> dict:
+        found = [d for d in self.doc.diagnostics if d.get("code") == "L0204"]
         self.assertEqual(len(found), 1, self.doc.diagnostics)
         return found[0]
 
     def test_help_says_bind_with_let(self):
-        self.assertIn("bind with a plain `let`", self.w011()["message"])
+        self.assertIn("bind with a plain `let`", self.l0204()["message"])
 
     def test_quick_fix_keeps_the_binding(self):
-        d = self.w011()
+        d = self.l0204()
         acts = self.client.request("textDocument/codeAction", {
             "textDocument": {"uri": self.doc.uri}, "range": d["range"],
             "context": {"diagnostics": [d]}})

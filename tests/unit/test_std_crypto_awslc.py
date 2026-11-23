@@ -31,7 +31,7 @@ FILES = ["std/crypto/mac.charmi", "std/crypto/kdf.charmi", "std/crypto/password.
 class StdCryptoAwslcTests(unittest.TestCase):
     def test_the_test_blocks_pass_against_aws_lc(self):
         # No flags: charmc links the host aws-lc entry itself (docs/internals/14-standard-library.md "Vendored dependencies");
-        # a missing entry is a D012 that names the build command, so a failure, never a skip.
+        # a missing entry is a F0202 that names the build command, so a failure, never a skip.
         cmd = compiler.command() + ["test"] + [os.path.join(ROOT, f) for f in FILES]
         cmd += ["--stdlib", os.path.join(ROOT, "std"), "--timeout", "120"]
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800, cwd=ROOT)

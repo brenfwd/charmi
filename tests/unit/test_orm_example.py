@@ -1,7 +1,7 @@
 """examples/orm: SQL written in a query is checked against the schema when the program compiles.
 
 Each case is a small package depending on examples/orm/orm whose one query is wrong; `charmc check` must reject
-it with C011 at the SQL token that is wrong (file:line:col) and the message, help included
+it with C0005 at the SQL token that is wrong (file:line:col) and the message, help included
 (examples/orm/README.md, docs/decisions/unassigned/sql-comptime-example.md).
 """
 
@@ -296,7 +296,7 @@ class QueryErrorTests(unittest.TestCase):
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[C011]: a table has one primary key, and `a` is already it", proc.stderr)
+        self.assertIn("error[C0005]: a table has one primary key, and `a` is already it", proc.stderr)
 
     def test_the_query_runs_and_reads_the_right_rows(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
@@ -320,7 +320,7 @@ class QueryErrorTests(unittest.TestCase):
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[C011]: too many tables for this example (at most 16)", proc.stderr)
+        self.assertIn("error[C0005]: too many tables for this example (at most 16)", proc.stderr)
 
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
@@ -350,7 +350,7 @@ class QueryErrorTests(unittest.TestCase):
                 proc = check(query)
                 self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 message, _, help_line = message.partition("\n  help: ")
-                self.assertIn("error[C011]: " + message + "\n", proc.stderr)
+                self.assertIn("error[C0005]: " + message + "\n", proc.stderr)
                 if help_line:
                     self.assertIn("= help: " + help_line + "\n", proc.stderr)
                 col = len(QUERY_PREFIX) + query.index(token) + 1
@@ -359,7 +359,7 @@ class QueryErrorTests(unittest.TestCase):
     def test_a_parameter_of_the_wrong_type_is_an_error_at_it(self) -> None:
         proc = check("SELECT name FROM users WHERE age > $wide")
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[T001]: mismatched types: expected `i32`, found `u64`", proc.stderr)
+        self.assertIn("error[T0001]: mismatched types: expected `i32`, found `u64`", proc.stderr)
         col = len(QUERY_PREFIX) + len("SELECT name FROM users WHERE age > $") + 1
         self.assertIn(f"--> src/main.charmi:{QUERY_LINE}:{col}\n", proc.stderr)
 

@@ -87,7 +87,7 @@ http: not a number
   turns an `AllocError` into `Proto(ProtoError.OutOfMemory)` (D-2773).
 - A hand-back error `(E, T)` gives an argument back with the error (`try_push`, `tx.send`).  When `T` is
   free, `?` drops it and propagates `E` by the rules above: `tx.send(v)?` in a `!T` function or one whose enum
-  marks `@from(SendError)`.  A linear `T` must be taken back (`L006`): `.or_dispose()?` calls its `deinit`,
+  marks `@from(SendError)`.  A linear `T` must be taken back (`L0004`): `.or_dispose()?` calls its `deinit`,
   `.or_else_back(f)?` hands it to `f`, or `match r { .., Err((e, back)) => .. }`.
 - Unmarked variants are converted by hand. `.map_err(ConnError.Proto)` works because a payload variant is a
   function from its payload to the enum.

@@ -214,7 +214,7 @@ class WarmTests(unittest.TestCase):
         lab.write({"pkg/src/util.charmi": "pub fn twice(x: i32) i32 { x * 2 }\n"})
         cold, off = lab.same(self)
         self.assertEqual(cold.rc, 1)
-        self.assertIn("P001", cold.err.replace("[", " ").replace("]", " ") or cold.err)
+        self.assertIn("P0101", cold.err.replace("[", " ").replace("]", " ") or cold.err)
         warm = lab.build()
         self.assertEqual(hits(warm), (1, 0))
         self.assertEqual(warm.key(), off.key())
@@ -224,7 +224,7 @@ class WarmTests(unittest.TestCase):
         lab.write({"pkg/src2/util.charmi": "pub fn twice(x: i32) i32 { x *% 3 }\n",
                    "pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\n[source]\nroots = ["src", "src2"]\n'})
         first = lab.build()
-        self.assertIn("N013", first.err)
+        self.assertIn("N0205", first.err)
         warm = lab.build()
         self.assertEqual(hits(warm), (1, 0))
         self.assertEqual(warm.key(), first.key())
@@ -307,7 +307,7 @@ class InvalidationTests(unittest.TestCase):
         os.unlink(lab.path("pkg/data/blob.txt"))
         first, _ = lab.same(self)
         self.assertEqual(first.rc, 1)
-        self.assertIn("C004", first.err)
+        self.assertIn("C0201", first.err)
         again = lab.build()
         self.assertEqual(hits(again), (1, 0))  # a cached error
         lab.write({"pkg/data/blob.txt": "hello blob\n"})
@@ -318,14 +318,14 @@ class InvalidationTests(unittest.TestCase):
     def test_charmi_toml(self) -> None:
         lab = Lab(self)
         lab.build()
-        # `main-stack` is part of the P007 check of this build.
+        # `main-stack` is part of the P0202 check of this build.
         lab.write({"pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\nmain-stack = "16K"\n'})
         warm, _ = lab.same(self)
         self.assertEqual(hits(warm), (0, 1))
         lab.write({"pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\nmain-stack = "40"\n'})
         small, _ = lab.same(self)
         self.assertEqual(small.rc, 1)
-        self.assertIn("P007", small.err)
+        self.assertIn("P0202", small.err)
 
     def test_a_lock_created_later_is_listed_by_emit_deps(self) -> None:
         lab = Lab(self)
@@ -407,17 +407,17 @@ class InvalidationTests(unittest.TestCase):
         lab.write({"pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\n[source]\nroots = ["src", "src2"]\n'})
         lab.build()
         self.assertEqual(hits(lab.build()), (1, 0))
-        # A module with the same path in the first root now shadows nothing... a new one in `src2` is shadowed (N013).
+        # A module with the same path in the first root now shadows nothing... a new one in `src2` is shadowed (N0205).
         lab.write({"pkg/src2/util.charmi": "pub fn twice(x: i32) i32 { x *% 9 }\n"})
         shadowed, _ = lab.same(self)
         self.assertEqual(hits(shadowed), (0, 1))
-        self.assertIn("N013", shadowed.err)
+        self.assertIn("N0205", shadowed.err)
         self.assertEqual(shadowed.program, "0\n" + EXPECT)
         # Deleting the first one lets the second win.
         os.unlink(lab.path("pkg/src/util.charmi"))
         moved, _ = lab.same(self)
         self.assertEqual(moved.program, "0\n189 7 104 11 42\n")
-        self.assertNotIn("N013", moved.err)
+        self.assertNotIn("N0205", moved.err)
         # Deleting both is an error.
         os.unlink(lab.path("pkg/src2/util.charmi"))
         gone, _ = lab.same(self)
@@ -516,7 +516,7 @@ class AnnotationCacheTests(unittest.TestCase):
         lab.write({"pkg/src/tag.charmi": self.TAG.replace("@annotation\n", "")})
         warm, _ = lab.same(self)
         self.assertEqual(warm.rc, 1)
-        self.assertIn("T062", warm.err)
+        self.assertIn("T0701", warm.err)
 
 
 class ObjectTests(unittest.TestCase):
@@ -540,17 +540,17 @@ class ObjectTests(unittest.TestCase):
         self.assertEqual(second.count("obj_misses"), 1)
 
     def test_frame_sizes_and_stack_check_survive_a_hit(self) -> None:
-        # P007 is judged from the frame sizes LLVM reported: a hit that served the object but lost them would not report it.
+        # P0202 is judged from the frame sizes LLVM reported: a hit that served the object but lost them would not report it.
         lab = Lab(self)
         lab.write({"pkg/charmi.toml": '[package]\nname = "inc"\nversion = "0.1.0"\nmain-stack = "40"\n'})
         cold, _ = lab.same(self)
         self.assertEqual(cold.rc, 1)
-        self.assertIn("P007", cold.err)
+        self.assertIn("P0202", cold.err)
         # Make the front end miss but keep the object: a comment edit.
         lab.write({"pkg/src/util.charmi": "// c\npub fn twice(x: i32) i32 { x *% 2 }\n"})
         warm, _ = lab.same(self)
         self.assertEqual(warm.rc, 1)
-        self.assertIn("P007", warm.err)
+        self.assertIn("P0202", warm.err)
 
     @have_cc
     def test_emit_obj_and_link_args_only_relink(self) -> None:
@@ -598,7 +598,7 @@ class CharmiTomlLinkTests(unittest.TestCase):
 
 
 class InteractionTests(unittest.TestCase):
-    # ld64 does not reject an @export that a linked dylib also defines (N002 is a GNU ld duplicate-symbol finding).
+    # ld64 does not reject an @export that a linked dylib also defines (N0002 is a GNU ld duplicate-symbol finding).
     @unittest.skipIf(sys.platform == "darwin", "the fake library is a GNU ld duplicate-symbol scenario")
     @have_cc
     def test_link_archive_gains_a_symbol_so_an_export_fails_the_link(self) -> None:
@@ -626,7 +626,7 @@ class InteractionTests(unittest.TestCase):
         make_lib("int brand_new_symbol(void) { return 1; }\n")
         warm, _ = lab.same(self, env=env)
         self.assertEqual(warm.rc, 1)
-        self.assertIn("D002", warm.err)  # the duplicate is the linker's now: archives are not scanned for N002
+        self.assertIn("F0201", warm.err)  # the duplicate is the linker's now: archives are not scanned for N0002
         self.assertEqual(hits(warm), (1, 0))  # the compile is reused; only the link sees the new archive
         make_lib("")
         back, _ = lab.same(self, env=env)
@@ -634,7 +634,7 @@ class InteractionTests(unittest.TestCase):
 
     def test_fmt_moving_a_dependency_lines(self) -> None:
         lab = Lab(self)
-        lab.write({"pkg/src/util.charmi": "// c\n\n\n\n\npub fn twice(x:i32)i32{x*2}\n"})  # unformatted, and P001 in it
+        lab.write({"pkg/src/util.charmi": "// c\n\n\n\n\npub fn twice(x:i32)i32{x*2}\n"})  # unformatted, and P0101 in it
         before, _ = lab.same(self)
         self.assertEqual(before.rc, 1)
         self.assertIn("util.charmi:6:", before.err)
@@ -737,7 +737,7 @@ class InteractionTests(unittest.TestCase):
         w2 = lab.charmi(["build", "--variants", "-O0;-O2", "-o", out2, "--error-format=short"])
         self.assertEqual((w2.count("obj_hits"), w2.count("obj_misses")), (2, 0))
         for k in range(2):
-            self.assertIn("N013", slurp(os.path.join(out2, f"{k}.stderr")))
+            self.assertIn("N0205", slurp(os.path.join(out2, f"{k}.stderr")))
             self.assertEqual(slurp(os.path.join(out1, f"{k}.stderr")), slurp(os.path.join(out2, f"{k}.stderr")))
         self.assertEqual(w1.rc, w2.rc)
 
@@ -774,7 +774,7 @@ class InteractionTests(unittest.TestCase):
         after = lab.build(cwd=app)
         self.assertEqual((after.rc, after.program), (0, "0\n10\n"), after.err)
         self.assertEqual(hits(after), (0, 1))
-        # A corrupted checkout (a file of the cache edited) is D009, never a stale hit.
+        # A corrupted checkout (a file of the cache edited) is K0201, never a stale hit.
         found = 0
         for dirpath, _dirs, names in os.walk(os.path.join(lab.xdg, "charmi", "pkg")):
             if "g.charmi" in names:
@@ -787,7 +787,7 @@ class InteractionTests(unittest.TestCase):
         self.assertGreater(found, 0)
         bad, _ = lab.same(self, cwd=app)
         self.assertEqual(bad.rc, 1)
-        self.assertIn("D009", bad.err)
+        self.assertIn("K0201", bad.err)
 
     def test_package_with_path_dependency_edited(self) -> None:
         lab = Lab(self, None)
@@ -807,7 +807,7 @@ class InteractionTests(unittest.TestCase):
         lab.write({"util2/charmi.toml": '[package]\nname = "util3"\nversion = "1.0.0"\n'})
         c, _ = lab.same(self, cwd=app)
         self.assertEqual(c.rc, 1)
-        self.assertIn("D008", c.err)
+        self.assertIn("K0101", c.err)
 
     def test_probes_of_absent_files(self) -> None:
         # A candidate that did not exist when the import was resolved: it appears in an earlier `-I` root.
@@ -822,7 +822,7 @@ class InteractionTests(unittest.TestCase):
         later, _ = lab.same(self, flags)
         self.assertEqual(hits(later), (0, 1))
         self.assertEqual(later.program, "0\n147 7 104 11 42\n")
-        self.assertIn("N013", later.err)
+        self.assertIn("N0205", later.err)
 
     def test_unrelated_vendored_entry_does_not_invalidate_build_cache(self) -> None:
         # Adding or updating an unused vendored library (sqlite, aws-lc, ...) in the shared
@@ -1039,13 +1039,13 @@ class FuzzTests(unittest.TestCase):
 
 
 # Corpus programs that exercise what the checkers change and report: errdefer rewrites (linearity), proven
-# operations (ranges), views and dyn (borrow), generics with pre-checks (C003), instance notes, `comptime for`
+# operations (ranges), views and dyn (borrow), generics with pre-checks (L0006), instance notes, `comptime for`
 # iteration notes, macro-made code and test blocks.
 CHECK_CORPUS = [
     "tests/run/errdefer_exits.charmi", "tests/run/errdefer_std.charmi", "tests/run/for_ranges.charmi",
     "tests/run/dyn_views.charmi", "tests/run/linear_dyn_views.charmi", "tests/run/comptime_for.charmi",
     "tests/run/macro_hygiene.charmi", "tests/run/macro_linear_depth.charmi",
-    "tests/reject/c003_precheck.charmi", "tests/reject/c003_constrained.charmi",
+    "tests/reject/l0006_precheck.charmi", "tests/reject/l0006_constrained.charmi",
     "tests/reject/bp_errdefer_copies.charmi", "examples/12_closures.charmi", "examples/14_error_sets.charmi",
     "examples/18_generics.charmi", "examples/23_dyn_views.charmi", "examples/24_testing.charmi",
     "examples/27_collections.charmi", "tests/run/fiber_order.charmi",
@@ -1112,20 +1112,20 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab = Lab(self, files)
         first, _ = lab.same(self)
         self.assertEqual(first.rc, 0)
-        # Only res.charmi changes: `use_it`'s text is the same, its local's type is now linear (L001).
+        # Only res.charmi changes: `use_it`'s text is the same, its local's type is now linear (L0001).
         lab.write({"pkg/src/res.charmi": "pub const R = linear struct { pub v: i32 }\n"
                                          "pub fn make() R { R { v: 1 } }\n"})
         warm, _ = lab.same(self, env=self.ONLY)
         self.assertEqual(warm.rc, 1)
-        self.assertIn("L001", warm.err)
+        self.assertIn("L0001", warm.err)
         self.assertIn("user.charmi", warm.err)
 
     @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (D-2010 "Part C2", docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
-        # Instance notes (D-150), pre-check C003 (D-148), `comptime for` iterations (D-161): the second compile
+        # Instance notes (D-150), pre-check L0006 (D-148), `comptime for` iterations (D-161): the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
         lab = Lab(self, None)
-        for rel in ("tests/reject/c003_precheck.charmi", "tests/reject/bp_errdefer_copies.charmi"):
+        for rel in ("tests/reject/l0006_precheck.charmi", "tests/reject/bp_errdefer_copies.charmi"):
             src = os.path.join(ROOT, rel)
             first = lab.charmi(["check", "--error-format=short", src], cwd=ROOT, env=self.ONLY)
             second = lab.charmi(["check", "--error-format=short", src], cwd=ROOT, env=self.ONLY)

@@ -86,7 +86,7 @@ class CliTests(CodegenTestCase):
         self.assertIn("==> tests/run/hello.charmi <==\nHello, Charmi!\n", proc.stdout)
         proc = run_cli(["check", bad, "tests/run/hello.charmi", "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[N001]", proc.stderr)
+        self.assertIn("error[N0001]", proc.stderr)
         self.assertIn("==> tests/run/hello.charmi <==", proc.stdout)
 
     def test_cli_exit_codes(self):
@@ -110,11 +110,11 @@ class CliTests(CodegenTestCase):
         proc = run_cli(["check", missing, "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stdout, "")
-        self.assertIn("error[D001]", proc.stderr)
+        self.assertIn("error[K0301]", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
         proc = run_cli(["build", missing])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[D001]: cannot read input file", proc.stderr)
+        self.assertIn("error[K0301]: cannot read input file", proc.stderr)
         self.assertIn("aborting due to 1 previous error", proc.stderr)
 
 
@@ -164,10 +164,10 @@ class SmokeTests(CodegenTestCase):
         proc = run_cli(["build", "tests/run/hello.charmi", "--target=aarch64-unknown-linux-llvm",
                         "-o", out, "--emit-llvm=" + ll, "--error-format=short"])
         # Linking needs an aarch64 sysroot, which the host may lack: either it
-        # links, or it fails cleanly with D002.
+        # links, or it fails cleanly with F0201.
         if proc.returncode != 0:
             self.assertEqual(proc.returncode, 1)
-            self.assertIn("error[D002]", proc.stderr)
+            self.assertIn("error[F0201]", proc.stderr)
         with open(ll, encoding="utf-8") as f:
             self.assertIn('target triple = "aarch64-unknown-linux-llvm"', f.read())
 
@@ -188,15 +188,15 @@ class MemoryTests(CodegenTestCase):
         with open(whole, "rb") as a, open(spilled, "rb") as b:
             self.assertEqual(a.read(), b.read())
 
-    def test_spilled_ir_unwritable_path_is_d001(self):
+    def test_spilled_ir_unwritable_path_is_k0301(self):
         bad = os.path.join(self.tmp, "no-such-dir", "x.ll")
         proc = run_cli(["build", "tests/run/hello.charmi", "-o", os.path.join(self.tmp, "unused"),
                         "--emit-llvm-raw=" + bad, "--stop-after=irbuild", "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[D001]: cannot write `" + bad + "`", proc.stderr)
+        self.assertIn("error[K0301]: cannot write `" + bad + "`", proc.stderr)
 
     def test_tests_and_no_main_after_the_front_end_is_freed(self):
-        # `collect_tests` reads the HIR's tests and T013 the syntax trees after lowering.
+        # `collect_tests` reads the HIR's tests and T0501 the syntax trees after lowering.
         src = os.path.join(self.tmp, "t.charmi")
         with open(src, "w", encoding="utf-8") as f:
             f.write('test "one" {\n}\n\ntest "two" {\n}\n')
@@ -205,7 +205,7 @@ class MemoryTests(CodegenTestCase):
         self.assertIn("2 passed", proc.stdout + proc.stderr)
         proc = run_cli(["build", src, "-o", os.path.join(self.tmp, "t"), "--error-format=short"])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("error[T013]", proc.stderr)
+        self.assertIn("error[T0501]", proc.stderr)
 
     def test_mem_stats_lines(self):
         # No build cache: a hit replays the compile and runs no stage.

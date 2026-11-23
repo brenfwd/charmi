@@ -318,7 +318,7 @@ ones; `pub` does not count, aliases stay. An import's own comments, `///`
 docs and attributes move with it. Runs are never merged or split, and a run
 in which two imports bind the same name keeps its order. Sorting is safe: a
 module's meaning never depends on its import order (spec 7.6's conflict
-rules, N011 / N012).
+rules, N0203 / N0204).
 
 ```charmi before
 import std.io

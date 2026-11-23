@@ -78,7 +78,7 @@ COMPILER_EMITTED = (
 )
 
 # `@link` libraries a static build maps to nothing (LLVM-libc has them all
-# in libc.a), and the ones it refuses with D012 and the reason.
+# in libc.a), and the ones it refuses with F0202 and the reason.
 LIBS_IN_LIBC = ("c", "m", "pthread", "rt", "util")
 LIBS_REFUSED = {
     "dl": "`dlopen` needs a dynamic loader, which static executables do not have",
@@ -798,7 +798,7 @@ LINKER_SYMBOLS = frozenset((
     "_DYNAMIC", "__global_pointer$", "_TLS_MODULE_BASE_", "__tls_get_addr",
 ))
 
-# What a missing function is replaced by, for the D012 help (decisions D-450).
+# What a missing function is replaced by, for the F0202 help (decisions D-450).
 REPLACEMENTS = {
     "dlopen": "static executables have no dynamic loader; link the code in, or build without `--static`",
     "dlsym": "static executables have no dynamic loader; link the code in, or build without `--static`",

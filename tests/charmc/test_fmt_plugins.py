@@ -709,11 +709,11 @@ class SemaTests(Tmp):
     def test_check_matches_any_receiver_and_resolves_callees_across_modules(self) -> None:
         r = check(["src/main.charmi"], self.package())
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertEqual(r.stderr.count("warning[W009]: is_some on an option"), 2, r.stderr)
+        self.assertEqual(r.stderr.count("warning[X0102]: is_some on an option"), 2, r.stderr)
         self.assertIn("src/main.charmi:4:26", r.stderr)
         self.assertIn("src/main.charmi:6:17", r.stderr)
         self.assertNotIn("src/main.charmi:7:", r.stderr)  # `Thing.is_some` is not an option's
-        self.assertIn("error[D030]: no go", r.stderr)
+        self.assertIn("error[X0101]: no go", r.stderr)
         self.assertIn("src/main.charmi:8:13", r.stderr)
         self.assertIn("help: call stop", r.stderr)
         self.assertIn("fmt plugin rule `no-go`", r.stderr)
@@ -723,8 +723,8 @@ class SemaTests(Tmp):
         self.write("pkg/src/main.charmi", MAIN.replace("let b = t.v.is_some()", "let b = t.v.is_some()  // fmt-allow: opt-unwrap"))
         r = check(["src/main.charmi"], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stderr.count("warning[W009]"), 1, r.stderr)
-        self.assertNotIn("D030", r.stderr)
+        self.assertEqual(r.stderr.count("warning[X0102]"), 1, r.stderr)
+        self.assertNotIn("X0101", r.stderr)
 
     def test_fmt_stays_syntactic(self) -> None:
         # Without sema the receivers' types are unknown and `t.go()` is no call of `util.Thing.go`.
@@ -737,7 +737,7 @@ class SemaTests(Tmp):
         self.write("pkg/charmi.toml", '[package]\nname = "p"\n')
         r = check(["src/main.charmi"], pkg)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("W009", r.stderr)
+        self.assertNotIn("X0102", r.stderr)
 
 
 class EditorParityTests(Tmp):
@@ -907,7 +907,7 @@ class CodeTests(Tmp):
     def test_a_standard_library_found_from_the_working_directory_builds_the_program(self) -> None:
         # A charmc with no std above its executable (a cached compiler) finds std from the working directory; the
         # program's build runs in the cache directory, so it is handed that std, absolute (lane style-lint: the
-        # build failed with N009 "cannot find module `std.syntax`").
+        # build failed with N0201 "cannot find module `std.syntax`").
         bin_dir = tempfile.mkdtemp(prefix="charmc-bin-")  # not below the `std` of the working directory
         self.addCleanup(shutil.rmtree, bin_dir, True)
         exe = os.path.join(bin_dir, "charmc")

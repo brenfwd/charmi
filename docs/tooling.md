@@ -194,7 +194,7 @@ sema resolved (an import, an alias or a method call: `.Call("util.Thing.go")` ma
 as sema names it, in full (`util.Thing`) or by its last segment; `?T` is `Option`.  Findings are diagnostics:
 
 ```
-warning[W009]: is_some on an option
+warning[X0102]: is_some on an option
  --> src/main.charmi:4:26
   |
 4 |     let a = util.maybe().is_some()
@@ -202,7 +202,7 @@ warning[W009]: is_some on an option
   = note: fmt plugin rule `opt-some`; `// fmt-allow: opt-some` silences it here, `[fmt.rules] opt-some = "allow"` everywhere
 ```
 
-a `.Lint` is warning W009, a `.Forbid` error D030 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
+a `.Lint` is warning X0102, a `.Forbid` error X0101 (exit 1); `[fmt.rules]` and `// fmt-allow:` apply as in `charmc
 fmt`.  `.Rewrite` rules are left to `charmc fmt` and `charmi fix` (below).  Every file of the package is checked (not the standard library
 or dependencies).  Where sema has no answer for an expression (an intrinsic, code it rewrote, a type with no declaration such as a
 slice), the `charmc fmt` rules above apply.  Tools read the same findings from `fmt.plugins.findings` (the language server).
@@ -214,7 +214,7 @@ check` matches its lints, then checks the result.  A rewrite that would not type
 only** (the sites of every file are bisected together, one analysis per program and step) and listed:
 
 ```
-src/main.charmi:6:18: skipped `list-len`: the result would not type-check; rolled back: src/main.charmi:6:18: T001 mismatched types: expected `i32`, found `u32`
+src/main.charmi:6:18: skipped `list-len`: the result would not type-check; rolled back: src/main.charmi:6:18: T0001 mismatched types: expected `i32`, found `u32`
 charmi fix: 411 rewrites in 12 of 40 files (list-len 411); skipped 1 site (listed above)
 ```
 
@@ -339,7 +339,7 @@ them as they report a plugin's rules, and `[fmt.rules]` and `// fmt-allow:` turn
 package (a lone file, the compiler's test corpus) is not linted.  They read the syntax only, so `charmc fmt` and
 `charmc check` find the same things.
 
-They come in clippy's groups.  `correctness`, `style` and `complexity` are on (a warning each, W009 under
+They come in clippy's groups.  `correctness`, `style` and `complexity` are on (a warning each, X0102 under
 `charmc check`); `pedantic` and `restriction` are opt-in:
 
 ```
@@ -397,9 +397,9 @@ evaluates its bound once; nothing whose rewrite would drop a comment.  The rules
 decision only a person can make (a name, a doc comment, where to split, who owns the work, a new parameter);
 their help says what to do.
 
-Not rules, because the compiler already warns: an unused `E!T` (W001), a local shadowing an import (W002), a
-variant constructor named alone (W008), a `defer` that never runs (W011); and a narrowing `as` is an error
-(T012).  A `defer x.close()` whose `close` returns `E!T` drops the error silently; no rule reports it yet, since
+Not rules, because the compiler already warns: an unused `E!T` (T0905), a local shadowing an import (N0009), a
+variant constructor named alone (T0108), a `defer` that never runs (L0204); and a narrowing `as` is an error
+(T0402).  A `defer x.close()` whose `close` returns `E!T` drops the error silently; no rule reports it yet, since
 a linear `x` has no way to drop the error on purpose inside `defer` (the backlog's entry).
 
 ### Writing rules
@@ -480,7 +480,7 @@ truncation.  Each input runs against four oracles:
 
 | Oracle | Holds when |
 |---|---|
-| `check` | `charmc check` and `charmc fmt -` exit 0 or 1: no internal error (I001, exit 2), no signal, no timeout |
+| `check` | `charmc check` and `charmc fmt -` exit 0 or 1: no internal error (I0001, exit 2), no signal, no timeout |
 | `idem` | on an input `fmt` accepts, `fmt(fmt(x)) == fmt(x)` |
 | `same` | `fmt`'s output still parses and checks with the same diagnostic codes as the input |
 | `lsp` | `charmc lsp --stdio` publishes diagnostics for the opened input and answers `textDocument/documentSymbol` |
@@ -501,3 +501,12 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
+
+## charmi explain
+
+`charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
+type-mismatch`.  A code is a letter (the checker that reports it) and four digits (block, number); every code has a
+kebab-case name.  The three-digit codes of releases before the w23 renumbering still answer, with a note
+naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes after one release.
+`tools/codemods/renumber_codes.py` applies `tools/codes/mapping.tsv` to the tree; `--check` (run by
+`tests/unit/test_renumber_codes.py`) refuses an old-style code anywhere new.

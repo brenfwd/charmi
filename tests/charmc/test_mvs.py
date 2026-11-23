@@ -151,7 +151,7 @@ class SelectionTests(MvsCase):
         app2 = self.app({"http": self.req("http", "v1.1.0")}, "app2")
         r = self.charmi("fetch", cwd=app2)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D017]: no tag of", r.stderr)
+        self.assertIn("error[K0103]: no tag of", r.stderr)
         self.assertIn("v1.0.0, v1.1.0-rc1", r.stderr)
 
     def test_the_result_does_not_depend_on_the_order_of_the_manifests(self) -> None:
@@ -207,7 +207,7 @@ class DiagnosticsTests(MvsCase):
         app = self.app({"http": self.req("http", "v1.4.0"), "client": self.req("client", "v1.0.0")})
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D016]: two major versions of", r.stderr)
+        self.assertIn("error[K0102]: two major versions of", r.stderr)
         self.assertIn("`app -> http` needs v1.4.0", r.stderr)
         self.assertIn("`app -> client -> http` needs v2.0.0", r.stderr)
         self.assertIn("a build uses one major version of a repository", r.stderr)
@@ -218,7 +218,7 @@ class DiagnosticsTests(MvsCase):
         app = self.app({"http": self.req("http", "v1.9")})
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D017]: no tag of", r.stderr)
+        self.assertIn("error[K0103]: no tag of", r.stderr)
         self.assertIn("satisfies `v1.9`", r.stderr)
         self.assertIn("the repository has: v1.0.0, v1.1.0", r.stderr)
         self.assertIn("charmi.toml:", r.stderr)  # the span is the entry
@@ -240,7 +240,7 @@ class DiagnosticsTests(MvsCase):
             app = self.app({"http": text})
             r = self.charmi("check", cwd=app)
             self.assertEqual(r.returncode, 1, text)
-            self.assertIn("error[D004]", r.stderr, text)
+            self.assertIn("error[K0001]", r.stderr, text)
             self.assertIn(why, r.stderr, text)
 
     def test_an_unreachable_repository_names_git_not_a_hang(self) -> None:
@@ -258,7 +258,7 @@ class LockTests(MvsCase):
         app = self.app({"http": self.req("http", "v1.0")})
         r = self.charmi("fetch", "--locked", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D018]: `charmi.lock` is out of date", r.stderr)
+        self.assertIn("error[K0202]: `charmi.lock` is out of date", r.stderr)
         self.assertIn("Adding http v1.0.0", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
         self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
@@ -408,7 +408,7 @@ class LockTests(MvsCase):
         repo.push()
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning[W005]: tag v1.0.0 of", r.stderr)
+        self.assertIn("warning[K0204]: tag v1.0.0 of", r.stderr)
         self.assertIn(f"now points at {new[:7]}, but `charmi.lock` has {old[:7]} (the tag was moved)", r.stderr)
         self.assertIn("the build keeps the locked commit", r.stderr)
         with open(os.path.join(app, "charmi.lock"), encoding="utf-8") as f:
@@ -461,7 +461,7 @@ class LockTests(MvsCase):
             f.write(f'[package]\nname = "app"\n\n[dependencies]\nhttp = "{self.req("http", "v1.1")}"\n')
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D018]: `charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
+        self.assertIn("error[K0202]: `charmi.lock` records v1.0.0, older than `v1.1`", r.stderr)
         self.assertIn("run `charmi fetch`", r.stderr)
 
 
@@ -508,10 +508,10 @@ class ReviewFixTests(MvsCase):
         app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.1.0-rc1")})
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D020]", r.stderr)
+        self.assertIn("error[K0104]", r.stderr)
         self.assertIn("is required as the pre-release v1.1.0-rc1 and as v1.2.0", r.stderr)
         self.assertIn("`app -> lib` needs exactly v1.1.0-rc1", r.stderr)
-        self.assertNotIn("D018", r.stderr)
+        self.assertNotIn("K0202", r.stderr)
 
     def test_a_pre_release_requirement_above_a_release_one_does_not_leak(self) -> None:
         self.package("lib", {"v1.2.0": {}, "v1.2.3-rc1": {}})
@@ -519,7 +519,7 @@ class ReviewFixTests(MvsCase):
         app = self.app({"a": self.req("a", "v1.0"), "lib": self.req("lib", "v1.2.3-rc1")})
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D020]", r.stderr)
+        self.assertIn("error[K0104]", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(app, "charmi.lock")))
 
     def test_the_lock_of_another_repository_is_not_a_floor(self) -> None:
@@ -557,7 +557,7 @@ class ReviewFixTests(MvsCase):
         app = self.app({"lib": self.req("lib", "v01.0")})
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("error[K0001]", r.stderr)
         app2 = self.app({"lib": self.req("lib", "v1.0")}, "app2")
         r = self.charmi("fetch", cwd=app2)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -570,10 +570,10 @@ class ReviewFixTests(MvsCase):
         repo.push()
         app = self.app({"lib": self.req("lib", "v1.0.1")})
         r = self.charmi("fetch", cwd=app)
-        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("I0001", r.stderr)
         self.assertNotIn("internal compiler error", r.stderr)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D004]", r.stderr)
+        self.assertIn("error[K0001]", r.stderr)
         self.assertIn("nested too deeply", r.stderr)
 
     def test_an_oversized_manifest_is_refused(self) -> None:
@@ -644,7 +644,7 @@ class ReviewFixTests(MvsCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(self.lock_tags(app_rev)["http"], "v1.2.0")
 
-        # Conflicting major behind a pinned dependency still triggers D016.
+        # Conflicting major behind a pinned dependency still triggers K0102.
         app_bad = self.app({"http": self.req("http", "v2.0.0")}, "app_bad")
         self.remotes["http"].commit({"charmi.toml": '[package]\nname = "http"\nversion = "2.0.0"\n',
                                      "src/http.charmi": 'pub fn version() []u8 { "v2.0.0" }\n'},
@@ -658,7 +658,7 @@ class ReviewFixTests(MvsCase):
             )
         r3 = self.charmi("fetch", cwd=app_bad)
         self.assertEqual(r3.returncode, 1)
-        self.assertIn("error[D016]", r3.stderr)
+        self.assertIn("error[K0102]", r3.stderr)
         self.assertIn("two major versions of", r3.stderr)
 
     def test_a_stale_lock_says_what_it_has(self) -> None:
@@ -696,7 +696,7 @@ class ReviewFixTests(MvsCase):
     def test_an_unreachable_repository_puts_the_first_git_line_in_the_message(self) -> None:
         app = self.app({"http": "file://" + os.path.join(self.tmp, "nowhere.git") + "@v1.0"})
         r = self.charmi("fetch", cwd=app)
-        first = [l for l in r.stderr.splitlines() if l.startswith("error[D009]")][0]
+        first = [l for l in r.stderr.splitlines() if l.startswith("error[K0201]")][0]
         self.assertNotIn(" / ", first)
 
     def test_add_says_when_it_replaces_an_entry(self) -> None:
@@ -730,7 +730,7 @@ class HostPolicyTests(MvsCase):
         app = self.chain()
         r = self.charmi("fetch", cwd=app, allow_file=False, extra_env={"CHARMI_ALLOW_HOSTS": ""})
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D022]", r.stderr)
+        self.assertIn("error[K0105]", r.stderr)
         self.assertIn("`app -> a -> lib` asks for `file://", r.stderr)
         self.assertIn("a repository on this machine or a private network (`file`)", r.stderr)
         self.assertIn("--allow-host file", r.stderr)
@@ -752,7 +752,7 @@ class HostPolicyTests(MvsCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.charmi("fetch", "--allow-host=other", cwd=app, allow_file=False)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D022]", r.stderr)
+        self.assertIn("error[K0105]", r.stderr)
 
     def test_a_pinned_dependency_of_a_dependency_is_checked_too(self) -> None:
         # `a`'s manifest names `lib` in the table form (a tag): the same policy
@@ -765,7 +765,7 @@ class HostPolicyTests(MvsCase):
         app = self.app({"a": self.req("a", "v1.0.0")})
         r = self.charmi("fetch", cwd=app, allow_file=False)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D022]", r.stderr)
+        self.assertIn("error[K0105]", r.stderr)
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
 
@@ -783,7 +783,7 @@ class HostPolicyTests(MvsCase):
                 app = self.app({name: self.req(name, "v1.0.0")}, name="app" + name)
                 r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_ALLOW_HOSTS": "file"})
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D022]", r.stderr)
+                self.assertIn("error[K0105]", r.stderr)
                 self.assertIn(f"(`{host}`)", r.stderr)
 
     def test_a_pinned_dependency_with_an_unsafe_url_is_never_fetched(self) -> None:
@@ -801,7 +801,7 @@ class HostPolicyTests(MvsCase):
                 app = self.app({name: self.req(name, "v1.0.0")}, name="app" + name)
                 r = self.charmi("fetch", cwd=app, extra_env={"CHARMI_ALLOW_HOSTS": "file"})
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("error[D004]", r.stderr)
+                self.assertIn("error[K0001]", r.stderr)
                 self.assertFalse(os.path.exists(canary))
 
 
@@ -1005,7 +1005,7 @@ class WorkspaceSeedTests(MvsCase):
         root = self.workspace({"http": self.req("http", "v1.0")}, {"http": self.req("http", "v2.0")})
         r = self.charmi("fetch", cwd=os.path.join(root, "a"))
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("error[D016]", r.stderr)
+        self.assertIn("error[K0102]", r.stderr)
         self.assertIn("`b -> http` needs v2.0", r.stderr)
 
     def test_the_lock_is_the_exact_union_of_the_members(self) -> None:
@@ -1037,7 +1037,7 @@ class WorkspaceSeedTests(MvsCase):
 @unittest.skipUnless(gitrepo.HAVE_GIT, "git is not installed")
 class Phase12gFeatureTests(MvsCase):
     """Tests for vendor, tree --why/--outdated --check/--verbose, lock v2/--locked,
-    D026 branch warning, CHARMI_GIT_PROTOCOL, and [workspace] fetch-limit."""
+    K0106 branch warning, CHARMI_GIT_PROTOCOL, and [workspace] fetch-limit."""
 
     def test_vendor_builds_offline_detects_corruption_and_ignores_stale_vendor(self) -> None:
         self.package("lib", {"v1.0.0": {}, "v1.1.0": {}})
@@ -1069,13 +1069,13 @@ class Phase12gFeatureTests(MvsCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Vendored 1 package", r.stderr)
 
-        # Hand-editing a vendored file reports D009 vendor corrupted.
+        # Hand-editing a vendored file reports K0201 vendor corrupted.
         vlib = os.path.join(app, "vendor", "lib", "src", "lib.charmi")
         with open(vlib, "a", encoding="utf-8") as f:
             f.write("\n// tampered\n")
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D009]", r.stderr)
+        self.assertIn("error[K0201]", r.stderr)
         self.assertIn("vendor corrupted", r.stderr)
 
         # Running fetch + vendor restores the corrupted vendored file.
@@ -1092,12 +1092,12 @@ class Phase12gFeatureTests(MvsCase):
         r = self.charmi("run", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-        # Deleting a vendored directory when charmi-vendor.txt still expects it reports D009 missing vendored package.
+        # Deleting a vendored directory when charmi-vendor.txt still expects it reports K0201 missing vendored package.
         self.assertEqual(self.charmi("vendor", cwd=app).returncode, 0)
         gitrepo.rmtree_force(os.path.join(app, "vendor", "lib"))
         r = self.charmi("check", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D009]", r.stderr)
+        self.assertIn("error[K0201]", r.stderr)
         self.assertIn("missing vendored package", r.stderr)
 
         # Custom target directory + stale package cleanup on removal.
@@ -1159,7 +1159,7 @@ class Phase12gFeatureTests(MvsCase):
             for args in (("vendor", "--offline", "--locked"), ("check",)):
                 r = self.charmi(*args, cwd=app)
                 self.assertEqual(r.returncode, 1, (bad, args, r.stderr))
-                self.assertIn("error[D009]", r.stderr)
+                self.assertIn("error[K0201]", r.stderr)
                 self.assertIn(f"has the name `{bad}`, which is not a package name", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.work, "escaped")))
         self.assertTrue(os.path.isdir(os.path.join(app, "vendor", "lib")))
@@ -1241,7 +1241,7 @@ class Phase12gFeatureTests(MvsCase):
 
     def test_tree_why_never_sees_a_dependency_cycle(self) -> None:
         # fix19c C9: `why_dfs` memoizes packages with no path to the target, which is only sound on a DAG.
-        # Resolution rejects a cycle (D008) before `tree --why` runs, so the memo cannot under-report.
+        # Resolution rejects a cycle (K0101) before `tree --why` runs, so the memo cannot under-report.
         root = os.path.join(self.work, "cycle")
 
         def pkg(name: str, deps: list[str]) -> None:
@@ -1293,7 +1293,7 @@ class Phase12gFeatureTests(MvsCase):
         for sub in ("build", "check", "test", "run", "tree"):
             r = self.charmi(sub, "--locked", cwd=app)
             self.assertEqual(r.returncode, 1, f"{sub} --locked should fail: {r.stderr}")
-            self.assertIn("D018", r.stderr)
+            self.assertIn("K0202", r.stderr)
 
         r = self.charmi("fetch", cwd=app)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1326,9 +1326,9 @@ class Phase12gFeatureTests(MvsCase):
             )
         r = self.charmi("tree", "--locked", cwd=app)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("D018", r.stderr)
+        self.assertIn("K0202", r.stderr)
 
-    def test_branch_warning_d026_on_library_only(self) -> None:
+    def test_branch_warning_k0106_on_library_only(self) -> None:
         self.package("leaf", {"v1.0.0": {}})
         leaf_url = self.remotes["leaf"].url
         lib = gitrepo.Repo(self.repos, "mid")
@@ -1343,7 +1343,7 @@ class Phase12gFeatureTests(MvsCase):
         lib.push()
         self.remotes["mid"] = lib
 
-        # Root's direct branch dep emits no D026 warning.
+        # Root's direct branch dep emits no K0106 warning.
         app_direct = os.path.join(self.work, "app_direct")
         os.makedirs(os.path.join(app_direct, "src"), exist_ok=True)
         with open(os.path.join(app_direct, "charmi.toml"), "w", encoding="utf-8") as f:
@@ -1352,13 +1352,13 @@ class Phase12gFeatureTests(MvsCase):
             f.write("pub fn main() i32 { 0 }\n")
         rd = self.charmi("fetch", cwd=app_direct)
         self.assertEqual(rd.returncode, 0, rd.stderr)
-        self.assertNotIn("D026", rd.stderr)
+        self.assertNotIn("K0106", rd.stderr)
 
-        # Library's branch dep warns with D026 while still succeeding.
+        # Library's branch dep warns with K0106 while still succeeding.
         app = self.app({"mid": f"{lib.url}@v1.0.0"})
         rl = self.charmi("fetch", cwd=app)
         self.assertEqual(rl.returncode, 0, rl.stderr)
-        self.assertIn("warning[D026]", rl.stderr)
+        self.assertIn("warning[K0106]", rl.stderr)
 
     def test_git_protocol_env_rewrites_https_fetch_url(self) -> None:
         log = os.path.join(self.tmp, "git_args.log")
@@ -1422,7 +1422,7 @@ class Phase12gFeatureTests(MvsCase):
             f.write('[workspace]\nfetch-limit = -1\n\n[package]\nname = "ws_limit"\n')
         r_bad = self.charmi("check", cwd=ws)
         self.assertEqual(r_bad.returncode, 1)
-        self.assertIn("error[D004]", r_bad.stderr)
+        self.assertIn("error[K0001]", r_bad.stderr)
 
     def _git_rewrite_path(self, mapping: dict[str, str]) -> str:
         real_git = shutil.which("git")
@@ -1481,7 +1481,7 @@ class Phase12gFeatureTests(MvsCase):
         self.assertEqual(r_var.returncode, 0, r_var.stderr)
         self.assertEqual(self.lock_tags(app_var), {"http": "v1.2.0"})
 
-        # Conflicting majors across two local names diagnose D016.
+        # Conflicting majors across two local names diagnose K0102.
         repo.commit(
             {"charmi.toml": '[package]\nname = "http"\nversion = "2.0.0"\n',
              "src/http.charmi": 'pub fn version() []u8 { "v2.0.0" }\n'},
@@ -1492,10 +1492,10 @@ class Phase12gFeatureTests(MvsCase):
         app_bad = self.app({"http": f"{repo.url}@v1.0.0", "web": f"{repo.url}@v2.0.0"}, "dual_bad")
         r_bad = self.charmi("fetch", cwd=app_bad)
         self.assertEqual(r_bad.returncode, 1)
-        self.assertIn("error[D016]", r_bad.stderr)
+        self.assertIn("error[K0102]", r_bad.stderr)
         self.assertIn("two major versions of", r_bad.stderr)
 
-    def test_import_by_reverse_dns_id_and_n013_shadowing(self) -> None:
+    def test_import_by_reverse_dns_id_and_n0205_shadowing(self) -> None:
         repo = gitrepo.Repo(self.repos, "foo_http")
         repo.commit(
             {
@@ -1529,10 +1529,10 @@ class Phase12gFeatureTests(MvsCase):
         self.assertEqual(rf.returncode, 0, rf.stderr)
         rr = self.charmi("run", cwd=app, path_dir=path_dir, extra_env=env)
         self.assertEqual(rr.returncode, 0, rr.stderr)
-        self.assertNotIn("N013", rr.stderr)
+        self.assertNotIn("N0205", rr.stderr)
         self.assertEqual(rr.stdout.strip().splitlines(), ["hello-id", "hello-id"])
 
-        # 2. Local module `src/com.charmi` shadows the first segment (`com`): local wins + warning[N013].
+        # 2. Local module `src/com.charmi` shadows the first segment (`com`): local wins + warning[N0205].
         with open(os.path.join(app, "src", "com.charmi"), "w", encoding="utf-8") as f:
             f.write('pub fn local() []u8 { "local-com" }\n')
         with open(os.path.join(app, "src", "main.charmi"), "w", encoding="utf-8") as f:
@@ -1550,12 +1550,12 @@ class Phase12gFeatureTests(MvsCase):
             )
         rs = self.charmi("run", cwd=app, path_dir=path_dir, extra_env=env)
         self.assertEqual(rs.returncode, 0, rs.stderr)
-        self.assertIn("warning[N013]", rs.stderr)
+        self.assertIn("warning[N0205]", rs.stderr)
         self.assertIn("com.github.foo.http", rs.stderr)
         self.assertIn("= help:", rs.stderr)
         self.assertEqual(rs.stdout.strip().splitlines(), ["local-com", "hello-id"])
 
-        # 3. Full local path `src/com/github/foo/http/client.charmi` also wins + emits warning[N013].
+        # 3. Full local path `src/com/github/foo/http/client.charmi` also wins + emits warning[N0205].
         app_full = self.app({"http": f"{gh_url}@v1.0.0"}, "rdns_full")
         os.makedirs(os.path.join(app_full, "src", "com", "github", "foo", "http"), exist_ok=True)
         with open(os.path.join(app_full, "src", "com", "github", "foo", "http", "client.charmi"), "w", encoding="utf-8") as f:
@@ -1574,11 +1574,11 @@ class Phase12gFeatureTests(MvsCase):
         self.assertEqual(self.charmi("fetch", cwd=app_full, path_dir=path_dir, extra_env=env).returncode, 0)
         rf2 = self.charmi("run", cwd=app_full, path_dir=path_dir, extra_env=env)
         self.assertEqual(rf2.returncode, 0, rf2.stderr)
-        self.assertIn("warning[N013]", rf2.stderr)
+        self.assertIn("warning[N0205]", rf2.stderr)
         self.assertIn("com.github.foo.http", rf2.stderr)
         self.assertEqual(rf2.stdout.strip(), "local-full")
 
-    def test_package_id_mismatch_warns_d027_and_audit_allow_unsafe_by_id(self) -> None:
+    def test_package_id_mismatch_warns_k0005_and_audit_allow_unsafe_by_id(self) -> None:
         repo = gitrepo.Repo(self.repos, "fork_http")
         repo.commit(
             {
@@ -1610,14 +1610,14 @@ class Phase12gFeatureTests(MvsCase):
 
         rc = self.charmi("check", cwd=app, path_dir=path_dir, extra_env=env)
         self.assertEqual(rc.returncode, 0, rc.stderr)
-        self.assertIn("warning[D027]", rc.stderr)
+        self.assertIn("warning[K0005]", rc.stderr)
         self.assertIn("com.github.upstream.http", rc.stderr)
         self.assertIn("com.github.fork.http", rc.stderr)
 
         # Without allow_unsafe, `audit --deny-unsafe` fails.
         ra_fail = self.charmi("audit", "--deny-unsafe", cwd=app)
         self.assertEqual(ra_fail.returncode, 1, ra_fail.stderr)
-        self.assertIn("D010", ra_fail.stdout + ra_fail.stderr)
+        self.assertIn("F0002", ra_fail.stdout + ra_fail.stderr)
 
         # Both the derived reverse-DNS id and `[package] id` (or `id.*`, or short name) satisfy `[audit] allow_unsafe`.
         for allow_entry in (

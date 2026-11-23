@@ -74,9 +74,9 @@ hello, world; hello, stranger; 2 calls
   checked as the family's body with the comptime string `name = "hello"` and `args = ("world",)`.
 - `args: ..P` collects the call's arguments into a tuple of type `P`; `P` usually depends on `name` (here the
   field's `fn` type's `params`), so each argument is checked as in a hand-written call: `client.hello(3)` is
-  `T001` at the `3`, `client.hello()` is `T002` at `hello` ("`hello` takes 1 argument but 0 were given").
+  `T0001` at the `3`, `client.hello()` is `T0101` at `hello` ("`hello` takes 1 argument but 0 were given").
 - `@call(x, name, args)` calls `x`'s method `name` with the tuple's elements: forwarding needs no per-method code.
-- A name that is no field of `S` is `N004`, and its "did you mean" knows the family's names.
+- A name that is no field of `S` is `N0004`, and its "did you mean" knows the family's names.
 - The type's own methods win over the family's; a type has at most one family.
 - `S` is evaluated where the type is made, so a generic type's comptime parameters (`Client(Greeter)`) work.
   The editor completes and hovers the family's methods when `S` is a named struct.

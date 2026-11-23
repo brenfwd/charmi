@@ -51,7 +51,7 @@ seal: x86_64-linux, env.seal() is reached
   before enforcing it.
 - Rung 1's allowlist is the whole program's: calling `env.seal()` first or last gives the same one, and the report's
   `warning:` line names risky calls (`openat`, `connect`, `execve`, ...) the program still reaches somewhere.
-- A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is D032.
+- A sealing program that reaches a hand-written `extern "c"` function charmc has no system call entry for is F0205.
 - Rung 1 allows the whole program's reachable set; narrowing to what is reachable after the `seal()` call, Landlock
   path rules and `@seal.forbid(.Exec)` are later rungs (decision sealed-binaries).
 

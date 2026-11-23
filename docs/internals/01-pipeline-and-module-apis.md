@@ -21,7 +21,7 @@ source text
       # scope.graph.modules lists them all, entry first (phase 2d); search
       # defaults to search_path_for_file(module.path, [], stdlib)
       # phase 5a (D-215, D-216): extra -- files loaded as modules too
-      # (`charmc test` of a package or of std; N013 at the first line of a
+      # (`charmc test` of a package or of std; N0205 at the first line of a
       # shadowed one); implicit -- module paths loaded when they exist
       # (std.testing for the test runner)
   sema.check(module: ast.Module, scope, diags, embeds=None, tests=None, leak_check=False,
@@ -45,7 +45,7 @@ source text
       # phase 4c (D-154..D-160): type reflection through reflect.py
       # (pure functions over types.Type, lists cached on the types),
       # `comptime if` (only the taken branch is checked), `comptime for`
-      # (unrolled into hir.HUnrolled), `@compile_error` (C011), `@This()`
+      # (unrolled into hir.HUnrolled), `@compile_error` (C0005), `@This()`
       # phase 4d (D-162..D-166): `@embed_file` through embed.py -- embeds:
       # the embed.EmbedSession that reads each file once (default: a new
       # one; the driver and the language server pass theirs)
@@ -63,13 +63,13 @@ source text
       # comptime code for the two checkers (never codegen'd; phase 4a, D-144)
   lower.lower_program(prog: hir.HProgram, diags) -> cir.Program
       # also cir.Program.prechecks (lower_for_checks each) and the link-name
-      # check (I001, D-147)
+      # check (I0001, D-147)
   linearity.check_program(prog: cir.Program, diags) -> None
-      # prechecks first: L-codes -> C003, the rest dropped (D-148, D-153);
+      # prechecks first: L-codes -> L0006, the rest dropped (D-148, D-153);
       # then the functions (instance notes added, D-150)
   borrow.check_program(prog: cir.Program, diags) -> None      # likewise
-  ranges.check_program(prog: cir.Program, diags) -> None   # P001-P005, P008; marks proven ops (phase 3a, 3b)
-  callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P006 (phase 3d, D-127)
+  ranges.check_program(prog: cir.Program, diags) -> None   # P0101-P0001, P0002; marks proven ops (phase 3a, 3b)
+  callgraph.check_program(prog: cir.Program, diags) -> callgraph.CallGraph   # P0201 (phase 3d, D-127)
       # over the functions reachable from callgraph.run_time_roots(prog);
       # marks cir.Function.reachable / cir.VTable.reachable (phase 4i, D-207)
   codegen.generate(prog: cir.Program, opts: codegen.Options) -> str   # LLVM IR text
@@ -79,7 +79,7 @@ source text
       # frames: dict filled with the frame size LLVM laid out per LLVM name (D-130);
       # codegen.charmi_frames(frames) gives them by CIR symbol (D-132)
   callgraph.check_stack_bounds(graph, frames, entry, limit, limit_how, diags) -> int
-      # P007 for the entry point `main`; returns its stack bound (phase 3d, D-130)
+      # P0202 for the entry point `main`; returns its stack bound (phase 3d, D-130)
   driver.compile_file(path, opts, diags) -> driver.Result             # orchestrates all
       # then writes opts.emit_deps_path when the compile succeeded (D-166)
       # opts.tests / test_runner / test_scope / test_files: which tests are
@@ -94,7 +94,7 @@ A *program* is the entry file plus every module its imports reach (spec
 7.6, decisions D-085, D-100, D-103); from sema on it is one unit (one
 `HProgram`, one `cir.Program`, one object file).  Every `Span` points into
 the `SourceFile` of its own module, so diagnostics carry the right file
-path.  Warnings (N013, M005, W001, W002, W003, `diagnostics.WARNING_CODES`, D-106) go through
+path.  Warnings (N0205, M0005, T0905, N0009, C0006, `diagnostics.WARNING_CODES`, D-106) go through
 `Diagnostics.warning`, never count as errors and never stop a stage;
 code-less notes (`Diagnostics.note`, an ignored `charmi.toml` key) neither.
 
@@ -104,21 +104,21 @@ continues after a bad expression by typing it as an error type that never
 cascades). The driver stops after a stage that reported errors, except that the
 four CIR checkers (linearity, borrow, ranges, callgraph) always all run once lowering
 succeeded. Lowering only runs if sema reported no errors other than the
-no-panic obligations P001-P005 it finds while folding constants (decisions
-D-044, D-114, D-119) and C003 for a pre-check function (D-148):
+no-panic obligations P0101-P0001 it finds while folding constants (decisions
+D-044, D-114, D-119) and L0006 for a pre-check function (D-148):
 `driver.OBLIGATION_CODES`, shared with the language
 server), and `hir.HProgram.lowerable` is set: sema clears it when it left
 an error to one of those P005s (a linear element moved out of, or
 overwritten at, a constant index past an array's end, D-119). No code is
 generated for a program with errors.  After codegen the `stack` stage checks
-the stack bound of `main` (P007) from the frame sizes LLVM reported while
+the stack bound of `main` (P0202) from the frame sizes LLVM reported while
 emitting the object, at every optimization level; `charmc check` and the
-language server stop before codegen, so they never report P007 (D-130).
+language server stop before codegen, so they never report P0202 (D-130).
 
 `diagnostics.TooManyErrors` (50 errors) aborts the compile; the driver catches it.
-Internal failures (Python exceptions inside a stage) are reported as `I001`
+Internal failures (Python exceptions inside a stage) are reported as `I0001`
 with the traceback in a note, never as a crash. Nesting deeper than the driver's
-recursion budget (a `RecursionError`) is `D003`, an implementation limit
+recursion budget (a `RecursionError`) is `I0102`, an implementation limit
 (decisions D-045).  While `compile_file` runs it also raises the cyclic
 garbage collector's generation-0 threshold to `driver.GC_THRESHOLD`
 (`tune_collector`; the old thresholds are restored afterwards): the

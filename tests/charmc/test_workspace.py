@@ -346,7 +346,7 @@ class ErrorTests(WorkspaceTest):
         self.write("charmi.toml", '[workspace]\nmembers = ["app"]\n')
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D008]: workspace member `app` does not exist", r.stderr)
+        self.assertIn("error[K0101]: workspace member `app` does not exist", r.stderr)
         self.assertIn("= help: make it a package (`charmi new app`), or remove it from `[workspace] members`"
                       " in `charmi.toml`", r.stderr)
         # WK6 (g): the error points at the `members` key
@@ -358,12 +358,12 @@ class ErrorTests(WorkspaceTest):
         self.write("b/charmi.toml", '[package]\nname = "x"\n')
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D004]: two workspace members are named `x`: `a` and `b`", r.stderr)
+        self.assertIn("error[K0001]: two workspace members are named `x`: `a` and `b`", r.stderr)
         self.assertRegex(r.stderr, r"--> charmi\.toml:2:1\n")
         self.write("charmi.toml", '[workspace]\nmembers = ["a", "a"]\n')
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D004]: `a` is listed twice in `[workspace] members`", r.stderr)
+        self.assertIn("error[K0001]: `a` is listed twice in `[workspace] members`", r.stderr)
 
     def test_nested_workspace_and_no_name(self) -> None:
         self.write("charmi.toml", '[workspace]\nmembers = ["a", "b"]\n')
@@ -371,9 +371,9 @@ class ErrorTests(WorkspaceTest):
         self.write("b/charmi.toml", '[package]\nversion = "1.0.0"\n')
         r = self.charmi("build")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("error[D004]: workspace member `a` is a workspace root itself", r.stderr)
+        self.assertIn("error[K0001]: workspace member `a` is a workspace root itself", r.stderr)
         self.assertIn("a member cannot be a workspace root", r.stderr)
-        self.assertIn("error[D008]: workspace member `b` has no `[package] name`", r.stderr)
+        self.assertIn("error[K0101]: workspace member `b` has no `[package] name`", r.stderr)
 
     def test_bad_members_value(self) -> None:
         self.write("charmi.toml", '[workspace]\nmembers = "crates"\n')

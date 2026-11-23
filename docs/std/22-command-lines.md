@@ -53,11 +53,11 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   The help shows `[ops]...` in the usage, `<ops>...` under Arguments and `--header <HEADER>...  [repeatable]`;
   zsh completion marks a list option repeatable (`'*--header'`) and completes operands as files.  Options may come
   between operands (`client 7001 put a -v 1`); after `--` every word is an operand (`client 7001 -- get -1`).  A second
-  positional list, a positional after one, or a positional list beside a subcommand is C011 at the field, saying
+  positional list, a positional after one, or a positional list beside a subcommand is C0005 at the field, saying
   which.  The slice is allocated on the process allocator and lives as long as the program (its words are views
   of argv, as above).
 * **Counts**: `@cli.arg(count)` on an integer field counts a repeated switch: `-vvv`, `-v -v -v` and `--verbose
-  --verbose --verbose` are all 3; 0 when not given.  `count` on a field that is not an integer is C011, pointing at a
+  --verbose --verbose` are all 3; 0 when not given.  `count` on a field that is not an integer is C0005, pointing at a
   list `[]T` to collect values instead.
 
   ```charmi
@@ -66,9 +66,9 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
 * **Help text**: a field's `///` doc comment, or `@cli.arg("..")`'s text, which wins over it.  An enum option whose variants have `///` docs lists them under the text, one `- debug: Verbose output`
   row per variant (D-3073); without variant docs the help ends `[possible values: debug, info]`.
 * **`@cli.arg` parts** (all optional; one unnamed argument is the help text): `short = 'p'`, `long = "name"`,
-  `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C011 at the field, D-3071), `missing = "default"` (the value of an option given
+  `env = "VAR"`, `default = "8080"` (written as on the command line, parsed like it; a default that does not read is C0005 at the field, D-3071), `missing = "default"` (the value of an option given
   bare, as the last word or before another option: argparse's `nargs="?"`; `--next` is `--next default`, `--next cur` and `--next=cur` give a value; the help
-  shows `--next [<NEXT>]`; a single-valued option only, else C011; std-gaps-2), `value_name = "N"` (the help's
+  shows `--next [<NEXT>]`; a single-valued option only, else C0005; std-gaps-2), `value_name = "N"` (the help's
   `<N>`), `positional` (positional, in field order; a bare name among the arguments is a `bool` part set to true, so `positional` means the same, D-3074), `flatten = true` with an optional `prefix = "log"` (a
   library's option group, below), `subcommand = true` (below), `count` (above).  `@cli.arg("..")` on the struct type is the program's (or
   subcommand's) description in `--help`.
@@ -116,15 +116,15 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   `--help` heads each group's options with it, except for a struct flattened twice under two prefixes, whose qualified
   names are one spelling for two options: its headings name the prefix (`Log (as `--a-<option>`)`), and an
   ambiguous `--Log.verbose` suggests `--a-verbose` or `--b-verbose`.  A `long` name or `prefix` holds only letters,
-  digits, `-` and `_` (C011 otherwise: `.` belongs to qualified names, and `:` or spaces break completion scripts).
-* **Names are never picked silently**: when two option groups declare one name, the bare name is ambiguous: a W003
+  digits, `-` and `_` (C0005 otherwise: `.` belongs to qualified names, and `:` or spaces break completion scripts).
+* **Names are never picked silently**: when two option groups declare one name, the bare name is ambiguous: a C0006
   warning at the `cli.parse` call names both qualified spellings, and on the command line `--verbose` is "error:
   `--verbose` is ambiguous: did you mean `--Config.verbose` or `--LogFlags.verbose`?" while each qualified spelling
   works.  Two options no spelling tells apart (two fields of one struct with one name, a switch `x` and a field
   `no_x`, whose `--no-x` is the switch's, one group flattened twice without a `prefix`) and one short form twice are
-  C011 at compile time, naming the option.  `--help` and `-h` are
-  the built-in help: a field named `help` or with `short = 'h'` is C011 too.  A field type `cli.parse` cannot read
-  (a struct that is not flattened, `?[]T`, ..) is C011 naming `Struct.field: Type` and the supported types.
+  C0005 at compile time, naming the option.  `--help` and `-h` are
+  the built-in help: a field named `help` or with `short = 'h'` is C0005 too.  A field type `cli.parse` cannot read
+  (a struct that is not flattened, `?[]T`, ..) is C0005 naming `Struct.field: Type` and the supported types.
 * **Errors** are values: `cli.try_parse(T, &argv, alloc)` with `argv: cli.Argv` (`words: [][]u8`, `words[0]` the program's
   name; `env: [][]u8` of `NAME=value` entries) returns `cli.Error!cli.Parsed(T)`.  `e.kind` is a `cli.Kind` (`Help`, `Unknown`, `MissingValue`,
   `Required`, `BadValue`, `UnknownCommand`, `MissingCommand`, `Unexpected`, `PrintConfig`, `Ambiguous`, `OutOfMemory`), `e.write_to(w)` prints one line in the

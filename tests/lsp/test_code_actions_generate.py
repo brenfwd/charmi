@@ -1,6 +1,6 @@
-"""The language server's item-4 quick fixes (phase 11aa, decision D-1864): T008 (a struct
+"""The language server's item-4 quick fixes (phase 11aa, decision D-1864): T0404 (a struct
 literal without some fields) offers "Add the missing `a: 0`, `b: None`" (each field's zero
-value: the user replaces it); T022 (a `match` that misses a pattern) offers "Add the arm
+value: the user replaces it); T0202 (a `match` that misses a pattern) offers "Add the arm
 `P => {}`" for the pattern the diagnostic names.  Like every action they are checked by
 re-analysing the edited document (D-1862): no new error, and fewer errors."""
 
@@ -145,7 +145,7 @@ class GenerateTest(unittest.TestCase):
         return sorted(d.get("code") for d in self.diags if d.get("severity") == 1)
 
     def test_before(self):
-        self.assertEqual(self.codes(), ["T008"] * 6 + ["T022"] * 4)
+        self.assertEqual(self.codes(), ["T0202"] * 4 + ["T0404"] * 6)
 
     def test_missing_fields_one_line(self):
         acts = self.actions_at("Point { x: 0 }", 3)
@@ -154,7 +154,7 @@ class GenerateTest(unittest.TestCase):
         self.assertFalse(acts[0].get("isPreferred"))  # placeholders: never applied silently
         text, errors = self.after(acts[0])
         self.assertIn("    Point { x: 0, y: 0, label: None, on: false }\n", text)
-        self.assertEqual(sorted(errors), ["T008"] * 5 + ["T022"] * 4)
+        self.assertEqual(sorted(errors), ["T0202"] * 4 + ["T0404"] * 5)
 
     def test_missing_fields_multi_line(self):
         acts = self.actions_at("        y: 2\n    }", 4)
@@ -186,7 +186,7 @@ class GenerateTest(unittest.TestCase):
         self.assertIn("        y: 2, // the height\n        label: None,\n        on: false,\n    }\n", text)
 
     def test_literal_in_scrutinee(self):
-        acts = self.actions_at("match mk(Point", 2)  # no `if .. is` refactor beside a T022
+        acts = self.actions_at("match mk(Point", 2)  # no `if .. is` refactor beside a T0202
         self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Green => {}`"])
         text, _ = self.after(acts[0])
         self.assertIn("        Color.Blue => {},\n        Color.Green => {},\n    }\n", text)
@@ -201,14 +201,14 @@ class GenerateTest(unittest.TestCase):
             "        Color.Red => {},\n        Color.Green => {},\n        Color.Blue => {},\n    }\n",
             all_text,
         )
-        self.assertEqual(all_errors.count("T022"), 3)  # only the other three incomplete matches stay
+        self.assertEqual(all_errors.count("T0202"), 3)  # only the other three incomplete matches stay
 
     def test_missing_arm(self):
         acts = self.actions_at("Color.Green => {},\n    }")
         self.assertEqual([a["title"] for a in acts], ["Add the arm `Color.Blue => {}`"])
         text, errors = self.after(acts[0])
         self.assertIn("        Color.Green => {},\n        Color.Blue => {},\n    }\n", text)
-        self.assertEqual(errors.count("T022"), 3)
+        self.assertEqual(errors.count("T0202"), 3)
 
     def test_missing_arm_with_value_not_offered(self):
         # An empty arm in a `match` that yields a `u32` would not compile: the check drops it.
@@ -238,7 +238,7 @@ class GenerateTest(unittest.TestCase):
         self.assertTrue(after.startswith(
             "import std.collections.List\nimport std.collections.Map\nimport std.mem\n"), after)
         diags = self.c.open(uri_for("code_actions_generate_import_after.charmi"), after)
-        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["N001"])  # `nowhere` stays
+        self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["N0001"])  # `nowhere` stays
         # A name no loaded module exports: nothing to import.
         pos = offset_to_pos(text, text.index("nowhere") + 1)
         acts = self.c.request("textDocument/codeAction", {
@@ -246,7 +246,7 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(acts, [])
 
     def test_member_used_unqualified_gets_self(self):
-        # A struct's member named without `Self.` (D-023): N001's help and the quick fix write `Self.make`
+        # A struct's member named without `Self.` (D-023): N0001's help and the quick fix write `Self.make`
         # (lane macro-ergo).
         text = ("const Q = struct {\n    fn make() i32 { 7 }\n    pub fn run() i32 { make() }\n}\n\n"
                 "pub fn main() i32 { Q.run() }\n")

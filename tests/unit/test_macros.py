@@ -1,6 +1,6 @@
 """Unit tests for phase 4f: raw brace arguments, splicing and hygiene (spec
 6.4; decisions D-180..D-189): the conversion of a raw group to `Tokens` /
-`Ast(K)` (``macros.raw_trees``), M001's spans, the hygiene contexts of an
+`Ast(K)` (``macros.raw_trees``), M0001's spans, the hygiene contexts of an
 expansion (``stamp``, ``resolve.hkey``, ``std.meta.ident`` / ``gensym``),
 the spans of expanded code (``diagnostics.Span.expansion``), the `unsafe`
 sites for `charmi audit` (``hir.unsafe_sites``), determinism and the
@@ -27,7 +27,7 @@ class SpanTests(unittest.TestCase):
 
 
     def test_help_texts_do_not_quote_the_call_for_macro_made_code(self):
-        # P001 comes from range analysis: run the whole front end.
+        # P0101 comes from range analysis: run the whole front end.
         tmp = tempfile.mkdtemp(prefix="charmi0-macros-")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "t.charmi")
@@ -42,7 +42,7 @@ pub fn main() i32 {
 """)
         r = subprocess.run([*compiler.command(), "check", path], cwd=ROOT, capture_output=True,
                            text=True)
-        self.assertIn("error[P001]", r.stderr)
+        self.assertIn("error[P0101]", r.stderr)
         self.assertIn("help: write `i +%= 1` (wraps on overflow)", r.stderr)
 
 

@@ -60,29 +60,29 @@ class SymlinkTests(EmbedDirCase):
         proc = self.build_run(COUNT % "")
         self.assertEqual(proc.stdout, "a.txt 1\nalias.txt 1\nlinked/b.txt 2\n")
 
-    def test_a_link_out_of_the_package_is_c004(self):
+    def test_a_link_out_of_the_package_is_c0201(self):
         self.write("outside/x.txt", "X")
         self.write("pkg/src/t/a.txt", "A")
         os.symlink("../../../outside", self.path("pkg/src/t/out"))
         proc = self.check(COUNT % "", sub="pkg")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("error[C004]", proc.stderr)
+        self.assertIn("error[C0201]", proc.stderr)
         self.assertIn("leads outside the package", proc.stderr)
         self.assertIn("through a symbolic link", proc.stderr)
 
-    def test_a_dangling_link_is_c004(self):
+    def test_a_dangling_link_is_c0201(self):
         self.write("src/t/a.txt", "A")
         os.symlink("nowhere", self.path("src/t/dangling"))
         proc = self.check(COUNT % "")
-        self.assertIn("error[C004]", proc.stderr)
+        self.assertIn("error[C0201]", proc.stderr)
         self.assertIn("cannot embed `src/t/dangling`: no such file", proc.stderr)
 
-    def test_a_loop_is_c004(self):
+    def test_a_loop_is_c0201(self):
         self.write("src/t/a.txt", "A")
         self.write("src/t/sub/b.txt", "B")
         os.symlink("..", self.path("src/t/sub/up"))
         proc = self.check(COUNT % "")
-        self.assertIn("error[C004]", proc.stderr)
+        self.assertIn("error[C0201]", proc.stderr)
         self.assertIn("a symbolic link to a directory above it (a loop)", proc.stderr)
 
     def test_hidden_links_are_not_followed(self):
@@ -116,10 +116,10 @@ class OptionTests(EmbedDirCase):
         proc = self.build_run(COUNT % ', include = ["**/*.{html,css}"], exclude = ["css/b*"]')
         self.assertEqual(proc.stdout, "css/a.css 1\nindex.html 3\n")
 
-    def test_an_include_matching_nothing_is_c004(self):
+    def test_an_include_matching_nothing_is_c0201(self):
         self.tree()
         proc = self.check(COUNT % ', include = ["*.htm"]')
-        self.assertIn("error[C004]", proc.stderr)
+        self.assertIn("error[C0201]", proc.stderr)
         self.assertIn("the `include` pattern `*.htm` matches no file in", proc.stderr)
         self.assertIn("`**/*.html` files at any depth", proc.stderr)
 
@@ -145,16 +145,16 @@ class LimitTests(EmbedDirCase):
             with open(p, "r+b") as f:
                 f.truncate(n * 1024 * 1024)
         proc = self.check(COUNT % "")
-        self.assertIn("error[D003]", proc.stderr)
+        self.assertIn("error[I0102]", proc.stderr)
         self.assertIn("together, more than charmc embeds in one directory, at most 64 MiB", proc.stderr)
         self.assertIn("`f1.bin` (30 MiB)", proc.stderr)
 
-    def test_one_file_over_16_mib_is_d003(self):
+    def test_one_file_over_16_mib_is_i0102(self):
         self.write("src/t/big.bin", b"")
         with open(self.path("src/t/big.bin"), "r+b") as f:
             f.truncate(17 * 1024 * 1024)
         proc = self.check(COUNT % "")
-        self.assertIn("error[D003]", proc.stderr)
+        self.assertIn("error[I0102]", proc.stderr)
         self.assertIn("big.bin", proc.stderr)
 
 

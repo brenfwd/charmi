@@ -1,7 +1,7 @@
 ## Strings and printing (phase 11w, D-1820..D-1825)
 
 `[]u8` is bytes, `Str` a free view of valid UTF-8, `String` the linear owner.  A string literal (or `@embed_file`)
-is a `Str` where one is expected, checked at compile time (T063); run-time bytes go through `Str.from_utf8(b)?`.
+is a `Str` where one is expected, checked at compile time (T0403); run-time bytes go through `Str.from_utf8(b)?`.
 `==` compares a `Str` or `String` by its bytes, also inside tuples, arrays and options (`pair == ("x", 1)`,
 `maybe == Some("yes")`); string patterns match a `Str` and a `String` (`match owned { "GET" => .. }`; a binding arm
 binds the `Str` view; inside another value, a `String` is compared with `==`).
@@ -30,7 +30,7 @@ Output another program reads keeps `out.println(..)?` (decision ergo-audit-m).
 `{}` of an enum whose variants all have a `///` doc prints the variant's doc (its lines joined by a space): an
 error enum's messages are written once, next to the variants (Rust's thiserror `#[error("..")]`).
 `meta.tag_name(E, &e)` is the variant's name, `meta.tag_doc(E, &e)` its doc (`import std.meta`).  An
-undocumented variant is named by C011: ``variant `B` has no `///` doc``.
+undocumented variant is named by C0005: ``variant `B` has no `///` doc``.
 
 ```charmi
 /// What ended the net thread badly.

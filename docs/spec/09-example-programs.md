@@ -43,14 +43,14 @@ fn ok() u32 {
 
 fn leaks(flag: bool) u32 {
     let t = Ticket.new(7)
-    if flag { return 0 }               // error L001: `t` not consumed on this path
+    if flag { return 0 }               // error L0001: `t` not consumed on this path
     t.redeem()
 }
 
 fn twice() u32 {
     let t = Ticket.new(7)
     let a = t.redeem()
-    a + t.redeem()                     // error L002: `t` used after move
+    a + t.redeem()                     // error L0101: `t` used after move
 }
 ```
 
@@ -72,7 +72,7 @@ fn third(xs: []u8) ?u8 {
 }
 
 fn bad(xs: []u8, i: usize) u8 {
-    xs[i]                               // error P005: index not proven in range
+    xs[i]                               // error P0001: index not proven in range
 }
 ```
 

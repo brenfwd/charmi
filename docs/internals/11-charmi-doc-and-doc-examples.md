@@ -14,12 +14,12 @@ a member list of a marked file to module level (`lift_doc_test`).  The rewrite k
 Features (D-2042..D-2046): features.charmi.  project.read_doc hands `[features]` to features.read_features_table
 (`Manifest.features`, one `FeatureSpec` per entry, its items `,`-joined in one pool text) and a dependency entry's
 `optional` / `features` / `default-features` to read_dep_feature_key (`DepSpec`); features.check_features then checks
-the manifest (D015: unknown items, `dep:` rules, cycles; W004). driver.stage_project calls features.resolve after the
+the manifest (K0002: unknown items, `dep:` rules, cycles; K0107). driver.stage_project calls features.resolve after the
 search path is built: a work list over the packages from the root (`--features` / `--no-default-features` /
 `--all-features` as `features.Selection`), the requests of every built package to its dependencies repeated until
 nothing changes (Cargo's union), written to `PackageInfo.features_on` / `features_declared`.  sema copies them into
 `state.EmbedPkg` (embed_check.set_search_path); reflect_body's `build.feature` finds the calling package through the
-call's file (module -> root -> package, as `@embed_file` does) and folds to a `bool` literal or reports D015.
+call's file (module -> root -> package, as `@embed_file` does) and folds to a `bool` literal or reports K0002.
 buildstore.build_key adds the canonical selection (features.canonical: sorted, deduplicated) and the two flags.
 
 `charmi watch` (D-2067, D-2068) is watch.charmi, dispatched from cli.run before the compiler's commands.  It

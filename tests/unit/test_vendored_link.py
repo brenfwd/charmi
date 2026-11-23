@@ -3,7 +3,7 @@
 tests/vendored/main.charmi imports std.db.sqlite (SQLite) and std.awslc / std.crypto (aws-lc).  charmc finds
 their static archives in the LLVM-libc cache itself: a `--static` build for x86_64 and for aarch64 runs (aarch64
 under qemu-aarch64 when present) and has no NEEDED entry; a dynamic build needs neither libsqlite3 nor libcrypto.
-A missing LLVM-libc or vendored archive is charmc's D012 naming the build command: a failure, never a skip.
+A missing LLVM-libc or vendored archive is charmc's F0202 naming the build command: a failure, never a skip.
 (The `host` entries serve a dynamic link, which only macOS has: Linux builds are static.)
 """
 
@@ -122,19 +122,19 @@ class VendoredLinkTests(unittest.TestCase):
     def test_a_missing_libc_names_the_command_that_builds_it(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
             out = self.build_in_cache(cache)
-            self.assertIn("error[D012]: no LLVM-libc for `x86_64-unknown-linux-llvm`", out)
+            self.assertIn("error[F0202]: no LLVM-libc for `x86_64-unknown-linux-llvm`", out)
             self.assertIn("uv run python tools/llvm_libc_build.py", out)
 
     def test_a_missing_archive_names_the_arch_and_builder(self):
         with tempfile.TemporaryDirectory(prefix="charmi-vendored-") as cache:
             self.link_libc_entries(cache)
             out = self.build_in_cache(cache)
-            self.assertRegex(out, r"error\[D012\]: no vendored `lib(sqlite3|crypto)\.a` for `x86_64`")
+            self.assertRegex(out, r"error\[F0202\]: no vendored `lib(sqlite3|crypto)\.a` for `x86_64`")
             self.assertRegex(out, r"uv run python tools/(sqlite|awslc)_build\.py --arch x86_64")
 
     def test_a_newer_libc_built_alone_does_not_hide_the_one_aws_lc_was_built_against(self):
         # Another checkout's LLVM-libc recipe (a patch it adds) leaves a newer entry with no aws-lc beside it: charmc
-        # keeps the entry aws-lc was built against instead of failing with D012 (the static-only-3 train).
+        # keeps the entry aws-lc was built against instead of failing with F0202 (the static-only-3 train).
         libc, awslc = libc_with_awslc("x86_64")
         if libc is None or awslc is None:
             self.skipTest("no aws-lc entry built against an LLVM-libc for x86_64")

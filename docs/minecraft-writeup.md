@@ -107,42 +107,42 @@ were logged as they happened (19 in about 3,000 new lines, and one more the full
 
 | Slice | Code | Cause | Fix |
 | --- | --- | --- | --- |
-| 6.1a | B003 | a local `Gpa` lent beside the `InboxSender` into main's inbox: a `String` made from it could be sent into the inbox, which outlives it (D-401) | allocate from the process allocator |
-| 6.1a | B004 | `fn decode(payload, alloc) P`: a value that views one parameter and holds strings of the other (D-402) | the allocator travels inside the one `Reader` parameter |
-| 6.1a | T015 | a method named `send` hides the reflection member `T.send` (D-404) | `send_packet` |
-| 6.1a | L001 | spec 9.6's `cipher: _` destructure drops a linear cipher (D-404; the spec now frees it) | destructure every field |
-| 6.1a | B004 | `fn parse_reply(alloc, text) Profile`: an owner built from a borrowed document keeps its loans (D-407) | `profile_of(&doc, &mut p)` fills a caller's value |
-| 6.1a | B001 | a slice field in the NBT parser tied its loans to the lists on every call (D-406) | the input travels as an argument |
-| 6.1a | P007 | `Deflater.init` built a 340 KiB state on the stack (D-408) | std's `Box.new_zeroed` |
-| 6.1a | C003 | `comptime W: Sink` pre-checks the generic with opaque linear field types (D-403) | `W` is a plain `type` |
-| 6.1b | L008 | the queued payloads moved out from under a `MutexGuard` kept the guard borrowed (D-415, before D-419) | a byte-by-byte copy, then `extend_from_slice` after D-419 |
-| 6.1b | B004 | the queues' `Mutex` in `Wait`: the session check's `Profile` "may borrow from `alloc` and `w`" (D-415) | a `KickTable` holding no allocation |
-| 6.1b | B001 | the `Mutex` in `Connection`: every `&mut List` argument of a method could be stored there (D-415) | kept out of `Connection` |
-| 6.1b | B004 | `fn copy(alloc, text) List(u8)`: the allocator object "enclosed" the text (D-419) | a compiler fix (allocator objects enclose nothing) |
-| 6.1b | L001 | a tuple `(ConnId, List(u8))` is not disposable, so its `List` cannot `deinit` (D-415) | a linear struct `Out` with a `deinit` |
-| 6.1c | N011 | `import std.io` and a helper `fn io(..)` in the same module | renamed the helper |
-| 6.1c | T007 | `for b in &ARRAY` yields the elements by value; `Some(*b)` | `Some(b)` |
-| 6.1c | T001 | `opt ?? Err(e)` in an `E!T` function (`??` wants the payload type) | a `match` |
-| 6.1c | T012 x4 | `usize as i32`, `usize as u32`, `u64 as f64`, `i64 as f64` | `truncate`; `u32 as f64`; `float.floor` |
-| 6.1c | N004 | `slice_mut` on a `[4096]u8` array | `let whole: []mut u8 = &mut buf` first |
-| 6.1c | B004 | `World.on_disk(alloc, disk)`: "may borrow from `alloc` and `disk`" | `use_disk(&mut self, ..)` |
-| 6.1c | L008 + B003 x5 | a `String` name passed to `nbt.Writer.string` through a `&mut Writer` parameter: the writer holds a `&mut List(u8)` and is taken to keep the slice | the names became `const`s in mc.version (backlog) |
-| 6.1c | B003 | `doc.name_of(&p)` of a local `Node` outlived `p` | computed inside the arm where `p` lives |
-| 6.1c | B004 | `fn chunk_of_doc(doc, x, z, alloc) Chunk`: "may borrow from `doc` and `alloc`" | `fill_chunk(&doc, x, z, &mut chunk)` (the D-407 shape again) |
-| 6.1c | P001 | `which[slot] - 1` not proven free of overflow (the slot is non-zero there, by the `if`) | `-%` |
-| 6.1c | L001 | a test's `doc` not freed on a `?` exit | `errdefer doc.deinit()` |
-| 6.1c | B001 x6 | `World` held `?Disk { fs, dir: []u8, out }`: every `&mut self` method of `Game` taking a slice or a reference (the broadcast's `copy_to(t, bytes)` in a loop, ...) could store it in the slice field | the directory is the world's own `List(u8)` (backlog, repro) |
-| 6.1c | L006 | the fatal path discarded the tick thread's spawn hand-back with `Err(_)` | call the handed-back closure |
-| 6.1c | T001 | `&[0x18, 1, 2, 3]` is a `&[4]i32`, not a `[]u8` | `0x18u8` |
-| 6.1c | L001 x3 | an early `return Ok(false)` in a test helper holding three lists | a flag, one exit |
-| 6.1c | L001 | `report(..)?` in a loop while the bots' results list was live | the result discarded with `let _` (it only prints) |
-| 6.1c | B003 x4 | the run test saved a world whose map and regions came from the `Gpa` with a `FixedBuffer` allocator: a half-done save would have stored the buffer's lists in the map | a scratch world made from the one buffer (a real bug the checker caught) |
-| 6.1c | P007 | probing the bot's stack with an early build | 128 KiB per bot |
-| 6.1c | P007 | the full ./ci.sh's -O0 build of the bots: 192,848 bytes needed; `BotConn`'s inline 16 KiB read buffer was copied through the frames of `connect` (81 KiB) and `status_ping` (98 KiB) | the buffer from the allocator (a `List(u8)` freed by `disconnect`): 30,144 bytes at -O0, 23,840 at -O2 |
+| 6.1a | B0101 | a local `Gpa` lent beside the `InboxSender` into main's inbox: a `String` made from it could be sent into the inbox, which outlives it (D-401) | allocate from the process allocator |
+| 6.1a | B0102 | `fn decode(payload, alloc) P`: a value that views one parameter and holds strings of the other (D-402) | the allocator travels inside the one `Reader` parameter |
+| 6.1a | I0002 | a method named `send` hides the reflection member `T.send` (D-404) | `send_packet` |
+| 6.1a | L0001 | spec 9.6's `cipher: _` destructure drops a linear cipher (D-404; the spec now frees it) | destructure every field |
+| 6.1a | B0102 | `fn parse_reply(alloc, text) Profile`: an owner built from a borrowed document keeps its loans (D-407) | `profile_of(&doc, &mut p)` fills a caller's value |
+| 6.1a | B0001 | a slice field in the NBT parser tied its loans to the lists on every call (D-406) | the input travels as an argument |
+| 6.1a | P0202 | `Deflater.init` built a 340 KiB state on the stack (D-408) | std's `Box.new_zeroed` |
+| 6.1a | L0006 | `comptime W: Sink` pre-checks the generic with opaque linear field types (D-403) | `W` is a plain `type` |
+| 6.1b | L0104 | the queued payloads moved out from under a `MutexGuard` kept the guard borrowed (D-415, before D-419) | a byte-by-byte copy, then `extend_from_slice` after D-419 |
+| 6.1b | B0102 | the queues' `Mutex` in `Wait`: the session check's `Profile` "may borrow from `alloc` and `w`" (D-415) | a `KickTable` holding no allocation |
+| 6.1b | B0001 | the `Mutex` in `Connection`: every `&mut List` argument of a method could be stored there (D-415) | kept out of `Connection` |
+| 6.1b | B0102 | `fn copy(alloc, text) List(u8)`: the allocator object "enclosed" the text (D-419) | a compiler fix (allocator objects enclose nothing) |
+| 6.1b | L0001 | a tuple `(ConnId, List(u8))` is not disposable, so its `List` cannot `deinit` (D-415) | a linear struct `Out` with a `deinit` |
+| 6.1c | N0203 | `import std.io` and a helper `fn io(..)` in the same module | renamed the helper |
+| 6.1c | T0006 | `for b in &ARRAY` yields the elements by value; `Some(*b)` | `Some(b)` |
+| 6.1c | T0001 | `opt ?? Err(e)` in an `E!T` function (`??` wants the payload type) | a `match` |
+| 6.1c | T0402 x4 | `usize as i32`, `usize as u32`, `u64 as f64`, `i64 as f64` | `truncate`; `u32 as f64`; `float.floor` |
+| 6.1c | N0004 | `slice_mut` on a `[4096]u8` array | `let whole: []mut u8 = &mut buf` first |
+| 6.1c | B0102 | `World.on_disk(alloc, disk)`: "may borrow from `alloc` and `disk`" | `use_disk(&mut self, ..)` |
+| 6.1c | L0104 + B0101 x5 | a `String` name passed to `nbt.Writer.string` through a `&mut Writer` parameter: the writer holds a `&mut List(u8)` and is taken to keep the slice | the names became `const`s in mc.version (backlog) |
+| 6.1c | B0101 | `doc.name_of(&p)` of a local `Node` outlived `p` | computed inside the arm where `p` lives |
+| 6.1c | B0102 | `fn chunk_of_doc(doc, x, z, alloc) Chunk`: "may borrow from `doc` and `alloc`" | `fill_chunk(&doc, x, z, &mut chunk)` (the D-407 shape again) |
+| 6.1c | P0101 | `which[slot] - 1` not proven free of overflow (the slot is non-zero there, by the `if`) | `-%` |
+| 6.1c | L0001 | a test's `doc` not freed on a `?` exit | `errdefer doc.deinit()` |
+| 6.1c | B0001 x6 | `World` held `?Disk { fs, dir: []u8, out }`: every `&mut self` method of `Game` taking a slice or a reference (the broadcast's `copy_to(t, bytes)` in a loop, ...) could store it in the slice field | the directory is the world's own `List(u8)` (backlog, repro) |
+| 6.1c | L0004 | the fatal path discarded the tick thread's spawn hand-back with `Err(_)` | call the handed-back closure |
+| 6.1c | T0001 | `&[0x18, 1, 2, 3]` is a `&[4]i32`, not a `[]u8` | `0x18u8` |
+| 6.1c | L0001 x3 | an early `return Ok(false)` in a test helper holding three lists | a flag, one exit |
+| 6.1c | L0001 | `report(..)?` in a loop while the bots' results list was live | the result discarded with `let _` (it only prints) |
+| 6.1c | B0101 x4 | the run test saved a world whose map and regions came from the `Gpa` with a `FixedBuffer` allocator: a half-done save would have stored the buffer's lists in the map | a scratch world made from the one buffer (a real bug the checker caught) |
+| 6.1c | P0202 | probing the bot's stack with an early build | 128 KiB per bot |
+| 6.1c | P0202 | the full ./ci.sh's -O0 build of the bots: 192,848 bytes needed; `BotConn`'s inline 16 KiB read buffer was copied through the frames of `connect` (81 KiB) and `status_ping` (98 KiB) | the buffer from the allocator (a `List(u8)` freed by `disconnect`): 30,144 bytes at -O0, 23,840 at -O2 |
 
-Most fixes took a minute; three cost real time: the B001 cascade (the message points at six unrelated methods, not
-at the field that caused it), the `Writer.string` L008 (the checker's reason for thinking a copying method keeps its
-argument is invisible), and the B004 constructor shape, met for the third time.
+Most fixes took a minute; three cost real time: the B0001 cascade (the message points at six unrelated methods, not
+at the field that caused it), the `Writer.string` L0104 (the checker's reason for thinking a copying method keeps its
+argument is invisible), and the B0102 constructor shape, met for the third time.
 
 ## Where linearity and no-panic helped
 
@@ -165,21 +165,21 @@ fn session(n: &net.Net, opts: &Options, clock: &Clock, name: []u8, rng: &mut Rng
     c.disconnect()
 ```
 
-Without the `errdefer` the first `?` is L001 (examples/rejected/mc_dropped_botconn.charmi; the same holds in a
-match arm, a generic instance, a taken `comptime if` and a macro-made `?`, tests/reject/l001_botconn_error_path.charmi).
+Without the `errdefer` the first `?` is L0001 (examples/rejected/mc_dropped_botconn.charmi; the same holds in a
+match arm, a generic instance, a taken `comptime if` and a macro-made `?`, tests/reject/l0001_botconn_error_path.charmi).
 The load test confirms what the compiler promised: after 10 bots for 20 s, `fibers 2 live, connections 0 open`, the
 descriptor count back to its start, no leak line from either `--leak-check` binary; the hour-long soak the same (100 connections opened and
 disconnected, both exit 0, no leak line).
 
 **Bugs caught.**
 * *A half-done save into the wrong allocator* (6.1c, run test): saving the main world with a `FixedBuffer`
-  allocator to test the out-of-memory path is B003 -- if the save succeeded for one region before failing, the map
+  allocator to test the out-of-memory path is B0101 -- if the save succeeded for one region before failing, the map
   would hold a list from the buffer, which dies first.  That was a real bug in the test's first version.
 * *Buffers on error paths* (6.1c): `save_region` holds four buffers and returns from five places; each buffer has
   its `errdefer` right after it is made.  A test that parsed a document and then failed a `?` without one, and a test
-  helper returning early with three lists, were L001 at once.
+  helper returning early with three lists, were L0001 at once.
 * *Views crossing threads* (6.1b, D-418): a chat message decoded as a view of the fiber's payload buffer put into a
-  `ToTick` message is B003 where the buffer dies (examples/rejected/mc_view_escape.charmi); the server copies it.
+  `ToTick` message is B0101 where the buffer dies (examples/rejected/mc_view_escape.charmi); the server copies it.
 * *A local allocator lent to a thread* (6.1a, D-401) and *stores into memory a scoped thread borrows* (6.1a review,
   D-410, a soundness hole in 6d found by this application) -- both found by writing the server.
 
@@ -205,13 +205,13 @@ packer.
 
 ## Where they hurt
 
-* **Owner / worker splits and the B004 constructor.**  A function that builds an owner from a borrowed input and an
-  allocator cannot return it (B004: "may borrow from `doc` and `alloc`").  Met three times (6.1a's `Profile`, the
+* **Owner / worker splits and the B0102 constructor.**  A function that builds an owner from a borrowed input and an
+  allocator cannot return it (B0102: "may borrow from `doc` and `alloc`").  Met three times (6.1a's `Profile`, the
   `Reader`, 6.1c's `Chunk`); each time the fix is to fill a caller's value through `&mut`.  It works but reads
   backwards, and it is the most common design-bending error of the application (backlog; proposal 1).
 * **Copying methods taken to keep their arguments.**  `nbt.Writer.string(name, s)` copies `s` into the writer's
-  list, but a writer holding `&mut List(u8)` is assumed to keep it (L008 / B003): block names had to become
-  constants.  `copy_to(t, bytes)` copies `bytes`, but once `Game` held any `[]u8` field every such method was B001.
+  list, but a writer holding `&mut List(u8)` is assumed to keep it (L0104 / B0101): block names had to become
+  constants.  `copy_to(t, bytes)` copies `bytes`, but once `Game` held any `[]u8` field every such method was B0001.
   Both are D-099's call model (a callee may store any loan anywhere its types allow); the fix in the code is to own
   the bytes (`List(u8)`) instead of holding a slice (backlog, two repros; proposal 1).
 * **Hand-backs.**  Every `try_push` / `try_send` / `spawn` of a linear value returns it on failure, and each site
@@ -235,10 +235,10 @@ packer.
   what changed since the last autosave.
 * **camelCase JSON names.**  std.json encodes a struct by its field names, so the status struct has a field named
   `enforcesSecureChat` (D-409; backlog; proposal 4).
-* **Reflection names shadowed.**  A method `send` hides `T.send` (T015, D-404): the connection's method is
+* **Reflection names shadowed.**  A method `send` hides `T.send` (I0002, D-404): the connection's method is
   `send_packet`, `InboxSender(T).send` has the same clash (backlog; proposal 5).
 * **Spec 9.6's `cipher: _`** (6.1a): the spec's own example dropped a linear cipher with `_`; it is fixed in the spec
-  (the fragment now frees it), and L001 caught it at once in the server.
+  (the fragment now frees it), and L0001 caught it at once in the server.
 * **`unsafe` for compile-time strings.**  Joining two strings at compile time takes `@comptime_alloc` and a raw
   pointer write; that is 2 of the application's 3 `unsafe` (backlog; proposal 6).
 * **Compile time.**  mc.version parses data/registries.json at compile time (about 2.5 s of every build, check and
@@ -259,7 +259,7 @@ per bot in a `thread.Scope`, blocking sockets with a 10 ms read timeout.  Same p
   container rule for handles; a `Slab(Connection)` keyed per descriptor).  The fiber version is 1,404 lines of
   mc.net.server; an estimate of the state machine is half again as much and much harder to check by reading.  This
   is where fibers clearly won.
-* **Stacks and P007.**  P007 sizes every stack at compile time.  Connection fibers need 89,632 bytes at -O0 and
+* **Stacks and P0202.**  P0202 sizes every stack at compile time.  Connection fibers need 89,632 bytes at -O0 and
   83,872 at -O2 (D-415), the acceptor 91,840 and 84,792, the net thread 115,880 and 91,968, the tick thread 67,352
   and 41,080 (-O0 and -O2, measured again with the Anvil code); a bot thread 30,144 and 23,840 once its 16 KiB read
   buffer moved to the allocator (inline, the -O0 frames copied it to 192,848 bytes).  So fibers get 128 KiB, bots
@@ -326,7 +326,7 @@ per bot in a `thread.Scope`, blocking sockets with a 10 ms read timeout.  Same p
   reset, which the server's next read sees as `ECONNRESET`.  Both paths disconnect the same way.
 
 The soak's binaries were built before round 1 moved the bots' 16 KiB read buffer to the allocator (see
-"Stacks and P007" in [Fibers against the bots' threads](#fibers-against-the-bots-threads)); the change does not touch the protocol, and test_load passes with it.
+"Stacks and P0202" in [Fibers against the bots' threads](#fibers-against-the-bots-threads)); the change does not touch the protocol, and test_load passes with it.
 A 5-bot, 70 s trial of the script before it ended OK too: 2,460 ticks, no overrun, 0 too-slow kicks, equal
 connection counters, `fibers 2 live, connections 0 open` after the bots left.
 
@@ -338,8 +338,8 @@ Proposed spec changes, quoted; none is applied (spec 11 Phase 6.1 item 9).  Ever
 1. **Spec 4.4, a parameter that is only read.**  *"A reference or slice parameter may be declared `@noescape` (a
    function's body is checked to store no loan of it in another argument, a result or a global); a call then passes
    no loan from that argument anywhere.  std marks the copying methods so: `List.extend_from_slice`,
-   `List.from_slice`, `String.push_str`, `io.Writer.write` and those built on them."*  It would remove the B001
-   cascade of a slice field, the `Writer.string` L008, and most owner / worker splits (B004 of `fn of(doc,
+   `List.from_slice`, `String.push_str`, `io.Writer.write` and those built on them."*  It would remove the B0001
+   cascade of a slice field, the `Writer.string` L0104, and most owner / worker splits (B0102 of `fn of(doc,
    alloc) Owner` where the owner copies from `doc`).
 2. **Spec 7.4, waiting on two sources.**  *"`fiber.wait_any(sources, timeout)` parks the running fiber until one of
    the given `event.Source`s or `Inbox`es is ready or the timeout passes, and returns which."*  A connection fiber

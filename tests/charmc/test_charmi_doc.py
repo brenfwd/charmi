@@ -200,7 +200,7 @@ class DocTest(unittest.TestCase):
     def test_unresolved_link_warns(self) -> None:
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("warning[W006]: unresolved link to `nowhere`", r.stderr)
+        self.assertIn("warning[X0201]: unresolved link to `nowhere`", r.stderr)
         # once per name in a comment, at the link's line and column in the comment (the renderer's excerpt)
         self.assertEqual(r.stderr.count("unresolved link to `nowhere`"), 1, r.stderr)
         line = next(i for i, t in enumerate(GEO.splitlines(), 1) if "[`nowhere`]" in t)
@@ -219,12 +219,12 @@ class DocTest(unittest.TestCase):
             f.write("\n/// Shows a fence.\n///\n/// ````text\n/// ```\n/// inner\n/// ````\n/// after\npub fn fenced() void {}\n")
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("W007", r.stderr)
+        self.assertNotIn("X0202", r.stderr)
         g = self.page("m", "geo.html")
         self.assertIn("<pre><code>```\ninner\n</code></pre>\n<p>after</p>", g)
 
     def test_unclosed_fence_warns_at_its_line(self) -> None:
-        """W007 points at the fence that is never closed, in a module doc and in an item's doc."""
+        """X0202 points at the fence that is never closed, in a module doc and in an item's doc."""
         path = os.path.join(self.pkg, "src", "geo.charmi")
         with open(path) as f:
             text = f.read()
@@ -233,7 +233,7 @@ class DocTest(unittest.TestCase):
             f.write("\n/// Text.\n///\n/// ```text\n/// shown\npub fn unclosed() void {}\n")
         r = self.charmi("doc")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stderr.count("warning[W007]: a fenced code block in this doc comment is never closed"), 2, r.stderr)
+        self.assertEqual(r.stderr.count("warning[X0202]: a fenced code block in this doc comment is never closed"), 2, r.stderr)
         self.assertIn("--> src/geo.charmi:4:1\n", r.stderr)
         self.assertIn("4 | // ~~~\n", r.stderr)
         with open(path) as f:

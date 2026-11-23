@@ -212,9 +212,9 @@ class LinkTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_unwritable_tmpdir_is_d002_never_i001(self):
+    def test_unwritable_tmpdir_is_f0201_never_i0001(self):
         # A `$TMPDIR` that cannot hold the link / run / test directory (full, read-only or gone: here missing)
-        # is D002 naming the directory and the OS error, never I001 (the gate saw I001 on a full /tmp).
+        # is F0201 naming the directory and the OS error, never I0001 (the gate saw I0001 on a full /tmp).
         tmp = tempfile.mkdtemp()
         try:
             path = os.path.join(tmp, "p.charmi")
@@ -226,8 +226,8 @@ class LinkTests(unittest.TestCase):
                 r = subprocess.run([*compiler.command(), *cmd], stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True, env=env, timeout=300)
                 self.assertNotEqual(r.returncode, 0, cmd[0])
-                self.assertNotIn("I001", r.stderr, cmd[0])
-                self.assertIn("D002", r.stderr, cmd[0])
+                self.assertNotIn("I0001", r.stderr, cmd[0])
+                self.assertIn("F0201", r.stderr, cmd[0])
                 self.assertIn("cannot create a temporary directory", r.stderr, cmd[0])
                 self.assertIn(gone, r.stderr, cmd[0])
                 self.assertIn("[Errno 2]", r.stderr, cmd[0])

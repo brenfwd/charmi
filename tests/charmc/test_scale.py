@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests.charmc.test_affected import AffectedTest  # noqa: E402
 
-N = 12  # members of the generated workspace; the library packages chain: p000 <- p001 <- ...
+N = 12  # members of the generated workspace; the library packages chain: p000 <- p0101 <- ...
 GOOD = "pub fn main() void {}\n"
 BAD = "pub fn main() void { let x: u8 = true }\n"
 # passes only under `MAKEFLAGS=-jN --jobserver-auth=fifo:PATH` (the `fifo:` style, GNU make 4.4)
@@ -64,7 +64,7 @@ class ParallelTests(ScaleTest):
                              (0, serial.stdout, serial.stderr), jobs)
 
     def assert_stopped_after_prefix(self, stderr: str, prefix: int) -> None:
-        errs = stderr.count("error[T001]")
+        errs = stderr.count("error[T0001]")
         self.assertGreaterEqual(errs, 1, stderr)
         self.assertLessEqual(errs, prefix, stderr)
         m = re.search(r"note: stopped after a failure; (\d+) packages? not checked \(", stderr)
@@ -78,7 +78,7 @@ class ParallelTests(ScaleTest):
         serial = self.charmi("check")
         self.assertEqual(serial.returncode, 1)
         self.assertIn("note: stopped after a failure; 10 packages not checked "
-                      "(p002, p003, p004, p005, p006, and 5 more)\n"
+                      "(p0102, p0103, p0104, p0001, p0201, and 5 more)\n"
                       "  = help: `--keep-going` finishes the rest\n", serial.stderr)
         self.break_member(0)  # both tokens fail: nothing else starts, whatever order they end in
         par = self.charmi("check", "-j", "2")
@@ -89,16 +89,16 @@ class ParallelTests(ScaleTest):
         kept = self.charmi("check", "-j", "3", "--keep-going")
         self.assertEqual(kept.returncode, 1)
         self.assertNotIn("stopped after", kept.stderr)
-        self.assertEqual(kept.stderr.count("error[T001]"), 2, kept.stderr)
+        self.assertEqual(kept.stderr.count("error[T0001]"), 2, kept.stderr)
         self.assertEqual(kept.stderr, self.charmi("check", "--keep-going").stderr)
 
     def test_every_child_that_ran_prints_before_the_stop_note(self) -> None:
         self.make_workspace()
-        for i in range(4):  # every token fails: only p000..p003 can run, all their output shows
+        for i in range(4):  # every token fails: only p000..p0103 can run, all their output shows
             self.break_member(i)
         r = self.charmi("check", "-j", "4")
         self.assert_stopped_after_prefix(r.stderr, 4)
-        self.assertLess(r.stderr.rindex("error[T001]"), r.stderr.index("note: stopped"))
+        self.assertLess(r.stderr.rindex("error[T0001]"), r.stderr.index("note: stopped"))
 
     def test_jobs_from_the_environment_and_auto(self) -> None:
         self.make_workspace()
@@ -106,7 +106,7 @@ class ParallelTests(ScaleTest):
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "bogus"}):  # serial
             r = self.charmi("check")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("(p004, p005, p006, p007, p008, and 3 more)", r.stderr)
+        self.assertIn("(p0104, p0001, p0201, p0202, p0002, and 3 more)", r.stderr)
         for i in range(3):  # under a pool of 4 only all-four-failing pins down what ran
             self.break_member(i)
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "4"}):
@@ -117,16 +117,16 @@ class ParallelTests(ScaleTest):
             self.write(f"pkgs/p{i:03d}/src/main.charmi", GOOD)
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "auto"}):  # as many as this machine holds
             r = self.charmi("check")
-        self.assertEqual((r.returncode, r.stderr.count("error[T001]")), (1, 1), r.stderr)
+        self.assertEqual((r.returncode, r.stderr.count("error[T0001]")), (1, 1), r.stderr)
         r = self.charmi("check", "-j", "auto", "--keep-going")
-        self.assertEqual(r.stderr.count("error[T001]"), 1, r.stderr)
+        self.assertEqual(r.stderr.count("error[T0001]"), 1, r.stderr)
 
     def test_pool_output_is_in_member_order(self) -> None:
         self.make_workspace()
         for i in (2, 7, 11):
             self.break_member(i)
         serial = self.charmi("check", "--keep-going")
-        self.assertEqual(serial.stderr.count("error[T001]"), 3, serial.stderr)
+        self.assertEqual(serial.stderr.count("error[T0001]"), 3, serial.stderr)
         runs = [self.charmi("check", "-j", "8", "--keep-going") for _ in range(2)]
         with mock.patch.dict(os.environ, {"CHARMI_JOBS": "8"}):
             runs.append(self.charmi("check", "--keep-going"))
@@ -160,12 +160,12 @@ class ParallelTests(ScaleTest):
         self.git("init", "-q", "-b", "main")
         self.write(".gitignore", "/target/\n/charmi.lock\n")
         self.commit("init")
-        self.write("pkgs/p004/src/main.charmi", BAD)  # the leaf p005 depends on p004
+        self.write("pkgs/p0104/src/main.charmi", BAD)  # the leaf p0001 depends on p0104
         r = self.charmi("check", "--affected", "-j", "2")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("Affected: 2 of 6 packages (p004, p005)\n", r.stderr)
-        self.assertEqual(r.stderr.count("error[T001]"), 1, r.stderr)
-        self.assertNotIn("stopped after", r.stderr)  # p005 shared p004's batch
+        self.assertIn("Affected: 2 of 6 packages (p0104, p0001)\n", r.stderr)
+        self.assertEqual(r.stderr.count("error[T0001]"), 1, r.stderr)
+        self.assertNotIn("stopped after", r.stderr)  # p0001 shared p0104's batch
 
     def test_build_takes_jobs(self) -> None:
         self.make_workspace(3)
@@ -230,15 +230,15 @@ class ManifestReadTests(ScaleTest):
         for i in range(N):
             self.assertEqual(sum(p.endswith(f"p{i:03d}/charmi.toml") for p in warm), 0, (i, warm))
         # editing one member manifest re-reads only that member
-        self.write("pkgs/p003/charmi.toml", '[package]\nname = "p003"\nversion = "0.2.0"\n')
+        self.write("pkgs/p0103/charmi.toml", '[package]\nname = "p0103"\nversion = "0.2.0"\n')
         edited = self.opened_manifests("query", "members")
-        self.assertEqual(sum(p.endswith("p003/charmi.toml") for p in edited), 1, edited)
-        self.assertEqual(sum(p.endswith("p007/charmi.toml") for p in edited), 0, edited)
+        self.assertEqual(sum(p.endswith("p0103/charmi.toml") for p in edited), 1, edited)
+        self.assertEqual(sum(p.endswith("p0202/charmi.toml") for p in edited), 0, edited)
 
     def test_dash_p_reads_no_member_sources(self) -> None:
         self.make_workspace()
-        reads = self.opened_manifests("check", "-p", "p003")
-        # p003 depends on p002 -> p001 -> p000, so it reads only that chain and zero unrelated members.
+        reads = self.opened_manifests("check", "-p", "p0103")
+        # p0103 depends on p0102 -> p0101 -> p000, so it reads only that chain and zero unrelated members.
         self.assertLessEqual(len(reads), 16, reads)
         for i in range(4, N):
             self.assertEqual(sum(f"p{i:03d}" in p and "charmi.toml" in p for p in reads), 0, (i, reads))
@@ -264,11 +264,11 @@ class FastCheckTests(ScaleTest):
         # Warm root check with -j 4 spawns no children and opens no member .charmi sources.
         par_opens = self.opened_all("check", "-j", "4")
         self.assertEqual([p for p in par_opens if "pkgs/" in p and p.endswith(".charmi")], [], par_opens)
-        # Editing p001 re-checks p001 (+ dependents p002, p003) without reopening p000 sources.
-        self.write("pkgs/p001/src/main.charmi", GOOD + "\n// edit\n")
+        # Editing p0101 re-checks p0101 (+ dependents p0102, p0103) without reopening p000 sources.
+        self.write("pkgs/p0101/src/main.charmi", GOOD + "\n// edit\n")
         edit_opens = self.opened_all("check")
         self.assertEqual([p for p in edit_opens if "p000/" in p and p.endswith(".charmi")], [], edit_opens)
-        self.assertTrue(any("p001/" in p and p.endswith(".charmi") for p in edit_opens), edit_opens)
+        self.assertTrue(any("p0101/" in p and p.endswith(".charmi") for p in edit_opens), edit_opens)
 
     def test_fast_check_composes_with_affected_and_invalidates_cleanly(self) -> None:
         self.make_workspace(5)
@@ -276,11 +276,11 @@ class FastCheckTests(ScaleTest):
         self.write(".gitignore", "/target/\n/charmi.lock\n")
         self.commit("init")
         self.assertEqual(self.charmi("check").returncode, 0)
-        self.write("pkgs/p003/src/main.charmi", GOOD + "\n// edit\n")
+        self.write("pkgs/p0103/src/main.charmi", GOOD + "\n// edit\n")
         r = self.charmi("check", "--affected")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Affected: 2 of 5 packages (p003, p004)\n", r.stderr)
-        # Second `--affected` check sees clean fastcheck entries for p003 & p004.
+        self.assertIn("Affected: 2 of 5 packages (p0103, p0104)\n", r.stderr)
+        # Second `--affected` check sees clean fastcheck entries for p0103 & p0104.
         aff_opens = self.opened_all("check", "--affected")
         self.assertEqual([p for p in aff_opens if "pkgs/" in p and p.endswith(".charmi")], [], aff_opens)
         # Invalidates after `cache clean`.
@@ -296,10 +296,10 @@ class FastCheckTests(ScaleTest):
         )
         r1 = self.charmi("check")
         self.assertEqual(r1.returncode, 0)
-        self.assertIn("warning[W001]", r1.stderr)
+        self.assertIn("warning[T0905]", r1.stderr)
         r2 = self.charmi("check")
         self.assertEqual(r2.returncode, 0)
-        self.assertIn("warning[W001]", r2.stderr)
+        self.assertIn("warning[T0905]", r2.stderr)
 
     def test_a_save_during_the_check_is_not_cached_as_clean(self) -> None:
         # fix19c C1 (D-2550): the seam CHARMI_TEST_FASTCHECK_EDIT appends a syntax error to a source

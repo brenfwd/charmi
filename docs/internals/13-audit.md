@@ -13,11 +13,11 @@ or the word `std`, which is `testrun.std_target`: `test_scope == "std"`,
 every std module loaded, `drop_file_root`), and compiled by
 `driver.compile_file` with `Options.front_only` (D-432): project, parse,
 resolve, sema, and then stop -- no lowering, no checkers, no `main` needed
-(so no T013), `tests=True` unless `--no-tests` (the `test` blocks are checked
+(so no T0501), `tests=True` unless `--no-tests` (the `test` blocks are checked
 as `charmc check` does; `test_runner` is off, so `std.testing` is not loaded
 for the runner and the std counts do not depend on it; `--no-tests` also drops
 the files of `tests/` from the loaded set).  A compile error is printed as
-usual, the exit status is 1 (2 for I001) and `--format=json` still writes a
+usual, the exit status is 1 (2 for I0001) and `--format=json` still writes a
 complete document: `{"version": 1, "ok": false, "groups": [], "sites": [],
 "ffi": [], "violations": []}`.  The HIR is never cached (the AST cache
 holds parser output only); if a later slice caches sema, its entry must carry
@@ -75,7 +75,7 @@ and is not audited.
 build, with version, source, locked commit and hash from `PackageInfo`) and
 `std`, in that order; counts of blocks, fns, macro-made, unchecked, externs,
 links, exports, overrides, link args and missing SAFETY.  A shadowed module
-(N013) is not loaded, so not audited.  Sites and FFI entries sort by (group,
+(N0205) is not loaded, so not audited.  Sites and FFI entries sort by (group,
 file, line, column, kind, name); everything is built from lists and dicts in
 insertion order, so the output does not depend on `PYTHONHASHSEED`.
 
@@ -87,12 +87,12 @@ text scan `tests/unit/test_std.py` used to apply).  The keyword is the
 `unsafe` token, for a macro-made site the one in the `quote`.
 
 *Policy* (`apply_policy`): `[audit] allow_unsafe` of the root's
-`charmi.toml` (`project.read_audit_table`; D004 for an unknown key or a bad
+`charmi.toml` (`project.read_audit_table`; K0001 for an unknown key or a bad
 value; default `["std"]`; a dependency's table is ignored); an entry is a
 dependency name (`std` included), a module path or `prefix.*`
 (`entry_allows`).  `--deny-unsafe`: a site whose group / module the list does
-not allow is D010; `--require-safety` (the default when the subject is `std`)
-makes a site with no SAFETY comment D011.  Both are reported in the
+not allow is F0002; `--require-safety` (the default when the subject is `std`)
+makes a site with no SAFETY comment F0003.  Both are reported in the
 document's `violations` (code, file, line, column, message, group, module,
 function) and in the human output after the table; there is no stderr
 diagnostic and `run_tests.py` has no audit cases (tests/unit/test_audit.py

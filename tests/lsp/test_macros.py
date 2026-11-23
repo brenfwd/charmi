@@ -94,10 +94,10 @@ class MacroFeatureTest(unittest.TestCase):
 
     def test_errors_in_and_of_macros_with_related_information(self):
         codes = sorted(d["code"] for d in self.bad_diags)
-        self.assertEqual(codes, ["M001", "N001"])
-        n001 = [d for d in self.bad_diags if d["code"] == "N001"][0]
-        self.assertEqual(n001["range"]["start"]["line"], 5)  # at the call, `let b = leaky()`
-        rel = n001.get("relatedInformation", [])
+        self.assertEqual(codes, ["M0001", "N0001"])
+        n0001 = [d for d in self.bad_diags if d["code"] == "N0001"][0]
+        self.assertEqual(n0001["range"]["start"]["line"], 5)  # at the call, `let b = leaky()`
+        rel = n0001.get("relatedInformation", [])
         self.assertTrue(any("`leaky` made this code" in r["message"] for r in rel), rel)
         self.assertTrue(any(r["location"]["range"]["start"]["line"] == 1 for r in rel), rel)
 
@@ -207,7 +207,7 @@ class MacroIndexTest(unittest.TestCase):
     def test_index_survives_mutated_macro_files(self):
         # (charmi0's `idx.errors` has no protocol equivalent: the server
         # must answer documentSymbol and semantic tokens for every mutant,
-        # with no I001 and no error log.)
+        # with no I0001 and no error log.)
         rng = random.Random(4242)
         files = macro_corpus()
         self.assertTrue(files)
@@ -227,7 +227,7 @@ class MacroIndexTest(unittest.TestCase):
                     else:
                         self.c.change(uri, version, [{"text": mutated}])
                         diags = self.c.diagnostics_for(uri, version)
-                    self.assertNotIn("I001", [d.get("code") for d in diags])
+                    self.assertNotIn("I0001", [d.get("code") for d in diags])
                     self.c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
                     self.c.request("textDocument/semanticTokens/full", {"textDocument": {"uri": uri}})
             self.c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})

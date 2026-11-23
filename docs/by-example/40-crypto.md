@@ -126,6 +126,6 @@ given key bits: 1024
 - Every operation fails with the one `std.crypto.error.CryptoError`, so a function mixing AEAD and RSA returns a
   single error set.
 - PEM text goes in a `\\` multiline string, as `PUBLIC_PEM` above. Such a string ends at its last line, so the
-  constant has no trailing `;` (Charmi has no semicolons: `let x = 1;` is error S001).
+  constant has no trailing `;` (Charmi has no semicolons: `let x = 1;` is error S0001).
 
 Previous: [Hashing](39-hashing.md) | [Index](README.md) | Next: [Compression](41-compression.md)

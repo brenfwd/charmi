@@ -109,7 +109,7 @@ class CaseTests(Tmp):
         for k, c in enumerate(cases):
             write(os.path.join(self.dir, f"c{k:04}.charmi"), c["in"])
         r = run(["."], self.dir, timeout=900)
-        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("I0001", r.stderr)
         fails = []
         for k, c in enumerate(cases):
             name = f"c{k:04}.charmi"
@@ -311,7 +311,7 @@ class CliTests(Tmp):
                         "fn f() void { g(" + "h(" * n + "1" + ")" * n + ") }\n"):
                 r = run(["-"], self.dir, src)
                 self.assertIn(r.returncode, (0, 1), (n, r.stderr))
-                # Past 256 levels the parser reports S009 (a syntax error), never a formatter bug.
+                # Past 256 levels the parser reports I0102 (a syntax error), never a formatter bug.
                 self.assertNotIn("formatter bug", r.stderr)
 
     def test_param_escape_attrs(self) -> None:
@@ -335,7 +335,7 @@ class PerfTests(unittest.TestCase):
         # is not asserted here: the timeout only stops a hang.)
         r = run(["--check", os.path.join(ROOT, "charmc", "src"), os.path.join(ROOT, "std")], ROOT, timeout=600)
         self.assertIn(r.returncode, (0, 1), r.stderr)
-        self.assertNotIn("I001", r.stderr)
+        self.assertNotIn("I0001", r.stderr)
 
 
 if __name__ == "__main__":

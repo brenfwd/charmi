@@ -149,7 +149,7 @@ class TreeTests(unittest.TestCase):
         os.makedirs(os.path.join(self.root, "tools", "lint-plugin"))
         self.write("tools/lint-plugin/rules.charmi", "pub const rules = []\n")
         cc = os.path.join(self.root, "fake-charmc")
-        self.write("fake-charmc", "#!/bin/sh\necho \"error[D012]: no LLVM-libc\" >&2\nexit 2\n")
+        self.write("fake-charmc", "#!/bin/sh\necho \"error[F0202]: no LLVM-libc\" >&2\nexit 2\n")
         os.chmod(cc, 0o755)
         self.assertEqual(sl.run(self.root, quiet=True, cc=cc), 1)
 

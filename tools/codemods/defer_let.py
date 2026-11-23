@@ -5,7 +5,7 @@
 `defer let x = e` is `let x = e` then `defer x.r()` with `r` the type's `@release` method, else `deinit`.  The codemod
 is syntactic, so the rewrite is exact only where `r` is `m`: for `deinit`, a type with no `@release`; for `close`,
 `unlock`, `finish`, a type whose `@release` is that method (phase B marked 34 such std types, none with a `deinit`).
-A `close`/`unlock`/`finish` of a type with neither `@release` nor `deinit` fails to type-check (T075); one of a type
+A `close`/`unlock`/`finish` of a type with neither `@release` nor `deinit` fails to type-check (L0205); one of a type
 that also has `deinit` would silently call `deinit`: run it only where no such type is bound (the phase B audit found
 Sha3, Hmac, pipe.Stack and cipher.Handshake, with `deinit` and `finish`, and no converted `finish`).
 Only a one-line binding of one name is converted (a line that ends the statement: the next line is the release);

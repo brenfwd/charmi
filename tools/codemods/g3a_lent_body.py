@@ -3,7 +3,7 @@
 * What a body lends to type evaluation (which takes no `BodyChecker`) is one owner, `ck.lent` (`sema.body.LentBody`):
   `ck.mac.type_topics` -> `ck.lent.topics`, `ck.v.type_closure_topic_on` -> `ck.lent.closure_topic_on`,
   `ck.v.type_closure_topic` -> `ck.lent.closure_topic`, `ck.v.type_of_body` -> `ck.lent.next_id`.
-* W002's records are the body's own: `ck.alias_shadows` / `ck.alias_uses` -> `bc.alias_shadows` / `bc.alias_uses`.
+* N0009's records are the body's own: `ck.alias_shadows` / `ck.alias_uses` -> `bc.alias_shadows` / `bc.alias_uses`.
 
 Only the uses are rewritten; the declarations, signatures (a `bc` parameter where one is needed) and the lend /
 return code are edited by hand.  Re-runnable (a second run changes nothing), so it can be run again after a merge

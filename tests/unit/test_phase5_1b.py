@@ -1,11 +1,11 @@
-"""Unit tests for phase 5.1b: warning W001, a free `E!T` discarded in
+"""Unit tests for phase 5.1b: warning T0905, a free `E!T` discarded in
 statement position (spec 5.1 and 8.5; decisions D-291).
 
 Where it is (and is not) reported, deduplication by span (generic instances,
 a `defer` body's exits, comptime unrolling), the exemptions (`_ = e`,
 `let _ = e`, `?T`, a linear `E!T`, an `errdefer` call), and the scaling of a
 deeply nested `if`.  Also a sweep: no std module, test block or example
-reports W001.
+reports T0905.
 """
 
 from __future__ import annotations
@@ -58,18 +58,18 @@ def run_charmi(args: list[str]) -> tuple[int, str]:
 
 
 class SweepTests(unittest.TestCase):
-    def test_std_and_its_tests_have_no_w001(self):
+    def test_std_and_its_tests_have_no_t0905(self):
         code, out = run_charmi(["test", "std", "--filter", "no such test anywhere"])
         self.assertEqual(code, 0, out)
-        self.assertNotIn("W001", out)
+        self.assertNotIn("T0905", out)
 
-    def test_examples_have_no_w001(self):
+    def test_examples_have_no_t0905(self):
         files = sorted(glob.glob(os.path.join(ROOT, "examples", "*.charmi")))
         code, out = run_charmi(["check"] + files)
         self.assertEqual(code, 0, out[-2000:])
-        self.assertNotIn("W001", out)
+        self.assertNotIn("T0905", out)
         code, out = run_charmi(["test"] + files + ["--filter", "no such test anywhere"])
-        self.assertNotIn("W001", out)
+        self.assertNotIn("T0905", out)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ pub const ConnError = enum {
 
 *Why:* the error type is the documentation of what can go wrong, and `match` on it is checked for exhaustiveness.
 charmc's `Abort { TooManyErrors, CompileError, StackExhausted, @from(mem.AllocError) Internal }` is deliberately
-coarse (a stage stops or not; out of memory is reported as I001, charmc/CONVENTIONS.md) and is fine for a
+coarse (a stage stops or not; out of memory is reported as I0001, charmc/CONVENTIONS.md) and is fine for a
 compiler's stages; a library should not copy that shape.
 
 ### E2. Let `?` lift errors (`@from`); convert the rest with `.map_err(E.V)?`
@@ -114,7 +114,7 @@ pub const Abort = enum { TooManyErrors, CompileError, StackExhausted, @from(mem.
 *Why:* the conversion is one fact about the error type ("an `IoError` is a `ConnError.Io`"), so it is written once,
 on the type, and every call site reads like its success path.  The lift is visible in the signature's enum; hover
 on a `?` names it ("lifts `IoError` into `ConnError.Io`").  A hand-back error `(AllocError, T)!R` never lifts (it
-would drop `T`: L006): handle it with `match` or `if r is Err((e, back))`.  A value that stores the result instead of
+would drop `T`: L0004): handle it with `match` or `if r is Err((e, back))`.  A value that stores the result instead of
 returning it (`let r = oom(xs.push(x))`, cleanup after) keeps the one shared adapter `diagnostics.oom`.
 
 ### E3. Propagate with `?`
@@ -124,7 +124,7 @@ returning it (`let r = oom(xs.push(x))`, cleanup after) keeps the one shared ada
 
 *Write:* `let v = f()?`.  `try f()` is the same operator; std and the examples use the postfix form.
 
-*Why:* `?` is checked like a `return` (a live linear value there is L001), so it is not less safe than the `match`,
+*Why:* `?` is checked like a `return` (a live linear value there is L0001), so it is not less safe than the `match`,
 and it keeps the happy path in one column.
 
 ### E4. Absence that is a bug: mark `Internal` with `@from(None)`, then `?`
@@ -180,7 +180,7 @@ worker only so that the worker can return early.
 struct, consumed by `x.close()?`), so it is also right for a value the function returns.  In a loop body it runs
 at each iteration's end.  A deferred call's result is dropped, so where a `close()` error matters, close explicitly
 on the success path (`f.close()?` disarms the defer).  A value handed on in one branch only needs its release in the
-other branch (`else { x.deinit() }`): the checker reports the join (L003), it adds no run-time flag.  Keep `errdefer`
+other branch (`else { x.deinit() }`): the checker reports the join (L0002), it adds no run-time flag.  Keep `errdefer`
 for cleanup that must not run on success (a rollback):
 
 ```charmi
@@ -223,7 +223,7 @@ fn with_last(xs: &List(u32), x: u32) AllocError!List(u32) {
 The model: examples/minecraft/bot/src/bot/client.charmi (`status_ping`: one `defer` per value, every step `?`).
 
 *Why:* each release written once, next to the acquisition, is a release that cannot be forgotten on a path added
-later; the checker proves the rest (L001, L012: a `defer` whose values are consumed on some paths to an exit and
+later; the checker proves the rest (L0001, L0202: a `defer` whose values are consumed on some paths to an exit and
 not on others is an error, not a silent double release).
 
 ### E6. Never drop an error silently
@@ -243,7 +243,7 @@ that every failure is visible at its source.
 `E!T` with a single variant meaning "not found".
 
 *Write:* lookups and parsers of optional things return `?T` (`List.get`, `Map.get`, `str.parse_int`); operations
-that can fail for reasons return `E!T`.  `??` works only on `?T` (T028 on `E!T`), which keeps the two apart.
+that can fail for reasons return `E!T`.  `??` works only on `?T` (T0901 on `E!T`), which keeps the two apart.
 `?` on a `?T` in an `E!T` function is the one bridge, and only through a variant marked `@from(None)` (E4): use it
 where absence is a bug, never to give `None` a meaning the caller should see (`?? return Err(.NotFound)` names it).
 
@@ -316,8 +316,8 @@ let start = match login_in(pid, buf)? {
 let LoginIn.Start(start) = login_in(pid, buf)? else { return Err(ConnError.Proto(ProtoError.OutOfRange)) }
 ```
 
-The `else` block must leave (`return`, `break`, `continue`; T053).  On a linear enum whose other variant carries a
-linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L014 otherwise);
+The `else` block must leave (`return`, `break`, `continue`; T0205).  On a linear enum whose other variant carries a
+linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.close()  return }` (L0005 otherwise);
 `other` is the whole value, so this reads best when the enum has a consuming method (`close`, `deinit`).
 
 *Why:* the main path stays unindented; the exit is visible at the end of the line.
@@ -431,7 +431,7 @@ if l is Some(x) and x.span is Some(s) { oom(secondary.push(Label { span: s, mess
 ```
 
 Do not emulate a binding test with `if x.is_some() { let d = x ?? .. }` (two tests of one fact) or a helper per call site.
-Keep `match` when both arms do work or when a variant must be handled explicitly (a linear payload, L014).
+Keep `match` when both arms do work or when a variant must be handled explicitly (a linear payload, L0005).
 
 ---
 
@@ -571,7 +571,7 @@ reference or slice) are for short-lived helpers: a formatter (`TyName`, S1), an 
 (`Reader.of(buf.as_slice())`), `Str`.
 
 *Why:* ids survive pushes to their arena and cost four bytes; a view cannot be returned unless it borrows from
-one parameter (B004).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body
+one parameter (B0102).  A struct that a `&mut` method receives may hold slices: the compiler summarises each body
 (D-1720), so an argument the method only reads is borrowed for the call only, and through a `dyn` the interface's
 `@noescape` promises do the same (`io.Writer.write`, `io.Reader.read`, D-1721, D-1722).  Use a view when the data
 lives no longer than the struct; ids when it outlives the call that made it.
@@ -670,7 +670,7 @@ const CType = enum {
 ```
 
 *Why:* each kind carries exactly its data (no `count` on an `Int`), a new kind is a compile error at every `match`
-that forgot it (T022), and the codes no longer need comments.
+that forgot it (T0202), and the codes no longer need comments.
 
 A kind read from text is one `match` on the bytes into the enum (`"add" => Op.Add, .., _ => return None`,
 D-1680), not a table of names searched with `mem.eql`.
@@ -756,7 +756,7 @@ functions: Arena(Function, FnId),
 let id = self.functions.push(f)?          // the accessor is gone: `c.functions.get(fid)?`
 ```
 
-Keep ids comparison-only (a niche type has no arithmetic, T059); when an id must be computed, compute on
+Keep ids comparison-only (a niche type has no arithmetic, T1103); when an id must be computed, compute on
 `id.raw()` and come back with `FnId.try_from(x)`.  charmc migrated its compiler ids to
 `distinct(.niche = u32.MAX) u32` in `charmc/src/support/ids.charmi` (11l, D-1714).
 
@@ -909,7 +909,7 @@ let hit = memo.get(&(ty, field))
 ```
 
 A struct key needs its fields `pub` and no padding between them (std sees only `pub` fields and checks they fill the
-struct; C011 says so otherwise): order the fields widest first, or use a tuple.  Floats are not keys (key by
+struct; C0005 says so otherwise): order the fields widest first, or use a tuple.  Floats are not keys (key by
 `to_bits()`); enums with payloads implement `Hashable`.
 
 ---
@@ -1040,7 +1040,7 @@ one instantiation.
 if` per type.
 
 *Write:* a plain function; generalise when the second caller appears.  Type arguments are explicit at every call
-(T002), so an unneeded generic also costs every caller a type argument.
+(T0101), so an unneeded generic also costs every caller a type argument.
 
 ### G3. Declare what a type satisfies
 
@@ -1137,7 +1137,7 @@ helpers (write `A == B`, `T.kind_of == .K` in the `comptime if`), and `unsafe { 
 *Look for:* `pub` on items no other module uses: 1,394 of charmc's 4,451 `pub fn` names appear in no other file.
 
 *Write:* no modifier unless another module needs it; `pub(package)` for what a package's own modules share; `pub`
-for the package's API.  Fields likewise (they are private without `pub`, N008).
+for the package's API.  Fields likewise (they are private without `pub`, N0102).
 
 *Why:* a private function can be changed or deleted by reading one file.
 
@@ -1154,7 +1154,7 @@ module does several jobs; split it along the imports.
 
 *Write:* `import std.collections.List` for a type used often, `import std.mem` for a module whose several items you
 use qualified (`mem.eql`, `mem.Allocator`); `import x as y` only to resolve a clash.  Only imported names are in
-scope (N001), so the import list is the module's dependency list: keep it accurate.
+scope (N0001), so the import list is the module's dependency list: keep it accurate.
 
 ---
 
@@ -1171,7 +1171,7 @@ is none) or for `heap.page()` (L6).
 
 *Write:* `main(env: Env)` (or one owner function) takes what is needed from `env` (`env.allocator()`,
 `env.stdout()`, `env.fs()`) and passes those to workers as parameters (`alloc: Allocator`, `w: dyn io.Writer`,
-`fs: &Fs`).  Call `env.finish()` after their last use (L008 otherwise).
+`fs: &Fs`).  Call `env.finish()` after their last use (L0104 otherwise).
 
 *Why:* a function's parameters say what it can do (files? output? memory?), and tests can pass their own.
 
@@ -1230,7 +1230,7 @@ freely (a context's `ds: Diagnostics`, a counter, a scratch list), declare it `p
     pub ds: Diagnostics,
     pub fn ds(self: &mut Self) &mut Diagnostics { &mut self.ds }
     if dead { bc.v().dead_foreign = bc.v.dead_foreign +% 1 }
-    ck.ds().add(name)                  // `ck.ds().add(ck.ts.name(t))` would be B001: the accessor borrows all of `ck`
+    ck.ds().add(name)                  // `ck.ds().add(ck.ts.name(t))` would be B0001: the accessor borrows all of `ck`
 
 // after
     pub mut ds: Diagnostics,
@@ -1333,7 +1333,7 @@ from an `Arena`, D5) does not, as long as `c` is not modified while `f` is in us
 
 *Write:* `@recursive(max_depth = N)` with an `N` the input can actually reach and an error for deeper input, or an
 explicit work stack (charmc/CONVENTIONS.md).  A large `max_depth` multiplies the frame size into the stack bound
-(P007): charmc's 100,000-deep `ct.eval` is why its pipeline thread has an 8 GiB stack (8zb item 7).
+(P0202): charmc's 100,000-deep `ct.eval` is why its pipeline thread has an 8 GiB stack (8zb item 7).
 
 ### P5. Free as you go in long runs
 
@@ -1410,7 +1410,7 @@ only for loop indexes and the parameters of tiny closures.
 | I4 | std bulk operations; deterministic order | |
 | I5 | `sort_by_key`, `sort_by_ctx` | |
 | I6 | tuple / struct / enum keys | |
-| S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C011` span (D-1827); `out.println` method |
+| S1 | `fmt` + `format` views, not append chains | `io.println` format-arg `C0005` span (D-1827); `out.println` method |
 | S2 | `b'x'` / `'x'`, never numeric codes | |
 | S3 | std text functions | |
 | S4 | `String` owns, `[]u8`/`Str` borrow | |

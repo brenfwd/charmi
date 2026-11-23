@@ -201,7 +201,7 @@ class ReviewFindingsTest(unittest.TestCase):
 
     def test_no_generated_deinit_beside_a_fallible_release(self):
         self.assertEqual(self.titles_at("const F", 6), [])
-        # a fallible close is not deferred (T076: a defer must not drop an error): no "Add `defer f.close()`" either
+        # a fallible close is not deferred (L0206: a defer must not drop an error): no "Add `defer f.close()`" either
         self.assertEqual(self.titles_at("let f = F"), [])
 
     def test_deinit_only_and_after_the_comment(self):
@@ -265,7 +265,7 @@ class ReviewFindingsTest(unittest.TestCase):
         diags = self.c.open(uri_for("code_actions_deinit_oneline2_after.charmi"), after)
         self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], [])
 
-    def test_generate_deinit_offered_when_c011_masked_l001(self):
+    def test_generate_deinit_offered_when_c0005_masked_l0001(self):
         src = (
             "import std.collections.List\n"
             "import std.collections.Map\n"
@@ -295,7 +295,7 @@ class ReviewFindingsTest(unittest.TestCase):
         chosen = [a for a in acts if a["title"] == "Generate `deinit` for `Ledger`, `Buf` and `Entry`"][0]
         after_gen = apply_edits(src, chosen["edit"]["changes"][uri])
         self.assertIn("pub const DISPOSABLE = true", after_gen)
-        # Remaining error is now L001 on `ldg`; applying `Add defer ldg.deinit()` clears all errors.
+        # Remaining error is now L0001 on `ldg`; applying `Add defer ldg.deinit()` clears all errors.
         u2 = uri_for("code_actions_deinit_unmask_2.charmi")
         self.c.open(u2, after_gen)
         p2 = offset_to_pos(after_gen, after_gen.index("var ldg") + 4)

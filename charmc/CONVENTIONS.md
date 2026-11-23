@@ -17,7 +17,7 @@ charmi0, since deleted).
   paths map to these in `tools/codemods/layout_moves.tsv`.
 - The `// port: QUALNAME`, `// port-partial:` and `// from:` markers, and
   tests/charmc/port_map.txt and check_port.py that checked them, went with
-  charmi0; new code carries none. `driver.not_ported` (I002) remains for
+  charmi0; new code carries none. `driver.not_ported` (I0002) remains for
   a construct that charmc does not handle yet.
 
 ## Memory: arenas and ids
@@ -51,10 +51,10 @@ charmi0, since deleted).
     `TooManyErrors`, spec 8.5); the driver stops the stage and renders.
   - `CompileError`: errors were reported; the caller stops.
   - `StackExhausted`: a `@recursive(max_depth = N)` function ran out
-    (spec 5.5); reported as D003 with driver.py's text ("the program nests
+    (spec 5.5); reported as I0102 with driver.py's text ("the program nests
     too deeply for charmc (stage `S`)").
   - `Internal`: a bug or a failure of charmc (out of memory included):
-    I001 "internal compiler error in stage `S` while compiling `PATH`" with
+    I0001 "internal compiler error in stage `S` while compiling `PATH`" with
     the qualname of the function (8m's `LowerError` is one).
 - Out of memory is never a crash: an `AllocError` becomes `Abort.Internal`
   at the call (`match ... { Err(_) => return Err(Abort.Internal) }`).

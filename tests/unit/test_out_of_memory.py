@@ -1,10 +1,10 @@
-"""Running out of memory is D031 (exit status 3), never I001 (an internal compiler error).
+"""Running out of memory is I0101 (exit status 3), never I0001 (an internal compiler error).
 
 The child compiler runs under a small RLIMIT_DATA (not RLIMIT_AS: a static charmc's Scudo allocator reserves
 about 180 GiB of address space up front and aborts when an address-space cap refuses it): the pipeline thread's 8 GiB stack reservation (charmc/src/main.charmi,
 PIPELINE_STACK) must still fit, so the limits are measured from that reservation.  A limit below it fails to start the
-compiler thread; a limit a little above it leaves too little for a compile of a large source (and if the baseline differs, the thread fails to start: still D031).  Either way the output
-is D031 and never I001.  No timing is asserted; each child has a timeout that only stops a hang.
+compiler thread; a limit a little above it leaves too little for a compile of a large source (and if the baseline differs, the thread fails to start: still I0101).  Either way the output
+is I0101 and never I0001.  No timing is asserted; each child has a timeout that only stops a hang.
 """
 
 from __future__ import annotations
@@ -46,16 +46,16 @@ class OutOfMemoryTests(unittest.TestCase):
                                   preexec_fn=limited(STACK_MIB + margin_mib))
 
     def assert_out_of_memory(self, proc: subprocess.CompletedProcess) -> None:
-        self.assertNotIn("I001", proc.stderr)
+        self.assertNotIn("I0001", proc.stderr)
         self.assertNotIn("internal compiler error", proc.stderr)
-        self.assertIn("error[D031]", proc.stderr)
+        self.assertIn("error[I0101]", proc.stderr)
         self.assertIn("the compiler needs more memory", proc.stderr)
         self.assertEqual(proc.returncode, 3, proc.stderr)
 
-    def test_no_room_for_the_compiler_thread_is_d031(self):
+    def test_no_room_for_the_compiler_thread_is_i0101(self):
         self.assert_out_of_memory(self.check("pub fn main() i32 { 0 }\n", margin_mib=100))
 
-    def test_a_large_source_in_a_small_address_space_is_d031(self):
+    def test_a_large_source_in_a_small_address_space_is_i0101(self):
         body = "".join(f"    let a{i}: i32 = {i}\n" for i in range(LINES))
         self.assert_out_of_memory(self.check("pub fn main() i32 {\n" + body + "    0\n}\n", margin_mib=510))
 

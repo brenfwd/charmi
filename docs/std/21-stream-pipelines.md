@@ -56,7 +56,7 @@ returns the next whole frame, decoded by every layer, or None when more input is
 `link.finish()?` reports a frame cut short ("framing: the stream ends inside frame 1"); `a.drain_to(&mut b)?`
 moves `a`'s output into `b`'s read-ahead (two stacks in one process; `b` may be a different stack type: a Client and a
 Server with different layers link up).  A frame is a view that lives until the next call on the stack, so an echo or relay
-copies it before writing (`write_frame(f)` straight from `next` is B001: the frame borrows the stack that `write_frame`
+copies it before writing (`write_frame(f)` straight from `next` is B0001: the frame borrows the stack that `write_frame`
 needs mutably):
 
 ```
@@ -264,7 +264,7 @@ with `S.init()`), and a layer of your own declares `LEVEL = .Messages`, a `NAME`
 naming the layer and the frame ("quota: frame 4: size 3 exceeds max 2") and the stream reads on.  A layer sees the type the
 application asks for: with `link.read(In)` (the dispatch enum) a `Translate(Chat)` or an `if M == Chat` never fires,
 use `Translate(In)` and `match` inside.  `decode` is generic, so test the type with `comptime if M == In { .. }` (a plain
-`if` is checked for every `M`: T014).  Strings are views of the frame: rewrite by assigning a new slice
+`if` is checked for every `M`: T0007).  Strings are views of the frame: rewrite by assigning a new slice
 (`c.text = "[redacted]"`), not by writing into it.  Tap sinks and counters are plain copyable values (no `List`, no
 `dyn`, no stdout): read them from `link.reading.tap.sink` (messages read) and `link.writing.tap.sink` (written).
 Print a `TapStderr` sink (`pub tap: pipe.Tap(pipe.TapStderr)`) to see every message on standard error.

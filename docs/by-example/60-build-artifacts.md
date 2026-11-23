@@ -64,11 +64,11 @@ dist/share/zsh/site-functions/_greet
 - Mistakes are compile errors at the call. A path must be relative, of `/`-separated names:
 
 ```text
-error[D033]: `../etc/passwd` is not an artifact path: it has a `.` or `..` name (an artifact stays inside the artifacts directory)
+error[K0205]: `../etc/passwd` is not an artifact path: it has a `.` or `..` name (an artifact stays inside the artifacts directory)
   = help: write a relative path of `/`-separated names, e.g. `build.emit("share/man/man1/app.1", page)`; ...
 ```
 
   Two different files at one path, or a path that is also a directory of another artifact (`doc/a` and `doc/a/b`),
-  are `D033` too, with a label at the first `emit`. The same bytes twice are one artifact.
+  are `K0205` too, with a label at the first `emit`. The same bytes twice are one artifact.
 
 Previous: [Deterministic simulation](59-deterministic-simulation.md) | [Index](README.md)

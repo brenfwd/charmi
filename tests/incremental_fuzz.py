@@ -69,7 +69,7 @@ def render(st: dict) -> dict[str, str]:
            "    pub fn close(self: Self) void {\n        let Handle { id } = self\n    }\n}\n")
     main = MAIN
     if not st["linear_ok"]:
-        main = main.replace("    h.close()\n", "")  # a handle that leaks: L001 in main
+        main = main.replace("    h.close()\n", "")  # a handle that leaks: L0001 in main
     if st["syntax_error"]:
         consts += "pub const BAD = = 1\n"
     test = (f"import std.testing\nimport consts\n\ntest \"k\" {{\n    testing.expect(consts.K == {st['k'] if st['test_ok'] else st['k'] + 1})\n}}\n")

@@ -38,7 +38,7 @@ examples/protobuf/
    )
    ```
 
-   Schema errors are reported at compile time via `@compile_error` as `file:line:col: error: ...` (`C011`).
+   Schema errors are reported at compile time via `@compile_error` as `file:line:col: error: ...` (`C0005`).
 4. Use the generated types and wire codecs directly:
 
    ```charmi
@@ -108,7 +108,7 @@ not merged; `json_name` and other options are parsed and ignored.
   round trips of every field shape, merging, unknown fields and values, malformed input, the depth limit);
   `examples/check.py` runs both and checks the demo's output at every optimisation level.
 * `tests/unit/test_protobuf_example.py`: verifies `demo/src/pb/*.charmi` are thin `proto.schema` macro invocations with
-  zero duplicate struct/enum/fn definitions, verifies compile-time `C011` diagnostics for invalid `.proto` inputs, and
+  zero duplicate struct/enum/fn definitions, verifies compile-time `C0005` diagnostics for invalid `.proto` inputs, and
   checks interop with Google's Python runtime (`protobuf-interop` dependency group; `protoc` from `grpcio-tools`):
   the demo's samples parse in Python, Python's messages (fixed and random) survive a Charmi decode and encode byte for
   byte (by value when they hold maps), unknown fields survive, deep nesting is refused, and 300 mutated encodings are

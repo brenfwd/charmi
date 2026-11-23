@@ -39,9 +39,9 @@ class UnclosedBraceTest(unittest.TestCase):
 
     def test_one_diagnostic_for_the_unclosed_brace(self):
         doc = Doc(self.c, "unclosed.charmi", UNCLOSED)
-        parse = [d for d in doc.diagnostics if d.get("code") == "S005"]
-        self.assertEqual([(d["code"], d["range"]["start"]["line"] + 1) for d in parse], [("S005", 2)])
-        self.assertNotIn("S008", [d.get("code") for d in doc.diagnostics])
+        parse = [d for d in doc.diagnostics if d.get("code") == "S0002"]
+        self.assertEqual([(d["code"], d["range"]["start"]["line"] + 1) for d in parse], [("S0002", 2)])
+        self.assertNotIn("S0101", [d.get("code") for d in doc.diagnostics])
         message = parse[0]["message"].splitlines()
         self.assertEqual(message[0], "unclosed `{` opened at 2:14")
         self.assertIn("help: add the missing `}`; the `}` on line 5 closes this block instead of the one around it",
@@ -59,8 +59,8 @@ class UnclosedBraceTest(unittest.TestCase):
         self.assertIsNotNone(hover)
         self.assertIn("fn second() i32", hover[0])
         # A later syntax error is still found (before D-3150 `third` sat inside
-        # `first`'s body, and its line was skipped after the S008 for `pub`).
-        self.assertEqual(doc.codes(), [("S005", 2), ("S001", 9)])
+        # `first`'s body, and its line was skipped after the S0101 for `pub`).
+        self.assertEqual(doc.codes(), [("S0002", 2), ("S0001", 9)])
 
     def test_recovered_file_is_not_formatted(self):
         doc = Doc(self.c, "unclosed_fmt.charmi", UNCLOSED)

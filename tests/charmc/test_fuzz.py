@@ -199,17 +199,17 @@ fuzz "target beta" (y: bool) {
         self.assertEqual(rtest.returncode, 0, rtest.stdout + rtest.stderr)
         self.assertIn("3 passed; 0 failed", rtest.stdout)
 
-    def test_d029_ungeneratable_type(self) -> None:
+    def test_x0001_ungeneratable_type(self) -> None:
         src = """import std.testing
 
 fuzz "bad result param" (r: u8!u8) {
     let _ = r
 }
 """
-        pkg = _make_pkg(self.tmp, "bad_d029", src)
+        pkg = _make_pkg(self.tmp, "bad_x0001", src)
         r = self.run_cli(pkg, "fuzz", "--no-run")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("D029", r.stderr)
+        self.assertIn("X0001", r.stderr)
 
     def test_charmc_lexer_parser_fuzz_never_panics(self) -> None:
         src = """import ast.Ast

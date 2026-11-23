@@ -191,7 +191,7 @@ class SettingsTests(Tmp):
         pkg = self.package()
         p = subprocess.run([charmc(), "check", "src/main.charmi"], cwd=pkg, capture_output=True, text=True,
                            timeout=300)
-        self.assertIn("warning[W009]: `x = x OP y` is `x OP= y`\n --> src/main.charmi:3:5\n", p.stderr)
+        self.assertIn("warning[X0102]: `x = x OP y` is `x OP= y`\n --> src/main.charmi:3:5\n", p.stderr)
         self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmc fmt --fix` or the "
                       "editor's quick fix; `// fmt-allow: compound-assign` silences it here", p.stderr)
 
