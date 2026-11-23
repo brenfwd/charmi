@@ -216,6 +216,7 @@ fuzz "bad result param" (r: u8!u8) {
 import diagnostics.Diagnostics
 import frontend.ast.Ast
 import frontend.lexer
+import frontend.lexer.token_list.TokenArena
 import frontend.parser
 import std.heap
 import std.mem
@@ -225,13 +226,13 @@ fn fuzz_parse_one(raw: []u8) Abort!void {
     let alloc = heap.page()
     var ds = Diagnostics.init(alloc)
     defer ds.deinit()
-    var tk = lexer.TokenArena.init(alloc)
+    var tk = TokenArena.init(alloc)
     defer tk.deinit()
     let fid = ds.add_file_bytes("fuzz.charmi", raw)?
     let before = ds.error_count()
     let toks = lexer.lex(&mut ds, &mut tk, fid)?
     let owned_ds = mem.replace(&mut ds, Diagnostics.init(alloc))
-    let owned_tk = mem.replace(&mut tk, lexer.TokenArena.init(alloc))
+    let owned_tk = mem.replace(&mut tk, TokenArena.init(alloc))
     var p = parser.init(Ast.init(alloc), owned_ds, owned_tk, fid, toks, 64)?
     let _ = parser.parse(&mut p, before)
     p.done().deinit()
