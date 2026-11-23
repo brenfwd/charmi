@@ -56,6 +56,7 @@ sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
 import merge_queue
+import seed_step
 import session_trailer
 
 IDLE_SECONDS = 1800
@@ -68,6 +69,8 @@ PUSH_POLL = 30  # seconds between looks at origin/integ while a red train waits 
 # (tools/xcli/scope.py, lib.sh) 100 and master-ci 100, so the one gate everyone waits on is not starved by lane work.
 GATE_CPU_WEIGHT = "10000"
 GATE_IO_WEIGHT = "10000"
+CANDIDATE_SEED_DIR = "candidate-seed"  # under the queue directory: the last candidate seed and its candidate.json
+SEED_UPLOAD_FLAG = "seed-upload"  # file in the queue directory: its presence turns candidate-seed upload on
 GATED_KEEP = 40  # gated-tree records kept for master-ci
 EVICTED_DIR = "evicted"  # under the gate log directory: one subdirectory per evicted lane, kept across trains
 GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
@@ -577,37 +580,52 @@ class Steps:
         train starts at once (in the foreground the -O2 build held 24 pending lanes for 10+ min after a landing,
         2026-11-16).  A publish still running is left alone: the next landing's publishes the newer master.  Its
         output goes to log_dir/train-publish.out; a failure is not fatal and nothing waits on it."""
-        script = os.path.join(self.worktree, "tools", "coord", "publish_o2.sh")
-        if not os.path.isfile(script):
+        self.background("publish", "tools/coord", "publish_o2.sh", ["sh"], "train-publish.out")
+
+    def candidate_seed(self) -> None:
+        """After a landing: build the new master's seed in the background (candidate_seed_args), named by its source
+        tree hash; the next train pins it once it is uploaded.  Uploading is off unless the queue directory has a
+        `seed-upload` file (a GitHub release is outward-facing).  Logs to log_dir/train-seed.out; a failure is not fatal."""
+        self.background("candidate", "tools", "coord/seed_step.py", [sys.executable, "-I"], "train-seed.out",
+                        args=candidate_seed_args(rev(self.worktree, "HEAD")))
+
+    def background(self, name: str, source_dir: str, script: str, interpreter: list[str], out_name: str,
+                   args: list[str] = ()) -> None:
+        """Runs `script` of a copy of the worktree's `source_dir` (the next train resets the worktree under it, and sh
+        reads a script as it runs) in the background; not again while an earlier run of it is alive."""
+        if not os.path.isfile(os.path.join(self.worktree, source_dir, script)):
             return
-        pid_file = os.path.join(queue_dir(), "publish.pid")
+        script_name = os.path.basename(script)
+        pid_file = os.path.join(queue_dir(), f"{name}.pid")
         with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
             with open(pid_file, encoding="utf-8") as f:
                 pid = int(f.read().strip())
             os.kill(pid, 0)
-            if not is_publish_process(pid):  # the pid was reused by another process
+            if not is_process_of(pid, script_name):  # the pid was reused by another process
                 raise ProcessLookupError(pid)
-            log("NOTE publish_o2.sh still running from an earlier landing; not started again")
+            log(f"NOTE {script_name} still running from an earlier landing; not started again")
             return
-        # A copy of tools/coord (the script sources lib.sh and runs charmc-slot beside it): the next train resets
-        # the worktree under it, and sh reads a script as it runs.
-        tools = os.path.join(queue_dir(), "publish-tools")
+        tools = os.path.join(queue_dir(), f"{name}-tools")
         shutil.rmtree(tools, ignore_errors=True)
-        shutil.copytree(os.path.dirname(script), tools)
-        copy = os.path.join(tools, "publish_o2.sh")
+        shutil.copytree(os.path.join(self.worktree, source_dir), tools)
         os.makedirs(self.log_dir, exist_ok=True)
-        with open(os.path.join(self.log_dir, "train-publish.out"), "w", encoding="utf-8") as out:
-            proc = subprocess.Popen(["sh", copy], cwd=self.worktree, stdin=subprocess.DEVNULL, stdout=out,
-                                    stderr=subprocess.STDOUT, start_new_session=True)
+        with open(os.path.join(self.log_dir, out_name), "w", encoding="utf-8") as out:
+            proc = subprocess.Popen([*interpreter, os.path.join(tools, script), *args], cwd=self.worktree,
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
         with open(pid_file, "w", encoding="utf-8") as f:
             f.write(f"{proc.pid}\n")
 
 
 def is_publish_process(pid: int) -> bool:
-    """Whether `pid` runs publish_o2.sh (its command line says so); true where /proc cannot tell."""
+    return is_process_of(pid, "publish_o2.sh")
+
+
+def is_process_of(pid: int, script: str) -> bool:
+    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return b"publish_o2.sh" in f.read()
+            return script.encode() in f.read()
     except FileNotFoundError:
         return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
     except OSError:
@@ -720,10 +738,42 @@ def push_integ(worktree: str, force: bool = False) -> bool:
     return git(worktree, "push", "-q", *(["-f"] if force else []), "origin", f"HEAD:refs/heads/{INTEG}").returncode == 0
 
 
+def candidate_dir() -> str:
+    path = os.path.join(queue_dir(), CANDIDATE_SEED_DIR)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def seed_upload_enabled() -> bool:
+    """Uploading a candidate seed as a GitHub release asset is outward-facing: off unless the file `seed-upload`
+    exists in the queue directory (`touch` it to turn it on, remove it to turn it off; no restart)."""
+    return os.path.exists(os.path.join(queue_dir(), SEED_UPLOAD_FLAG))
+
+
+def candidate_seed_args(sha: str) -> list[str]:
+    return ["--candidate", sha, "--state-dir", candidate_dir(), *(["--upload"] if seed_upload_enabled() else [])]
+
+
+def pin_candidate_seed(worktree: str) -> None:
+    """Auto-pin: the uploaded candidate seed of the last landing becomes a commit on the train's integ (deps.toml
+    and the seed manifest), so the train's gate checks it and lanes may use what it brought.  A failure leaves
+    the train as it was."""
+    before = rev(worktree, "HEAD")
+    try:
+        key = seed_step.pin_candidate(worktree, candidate_dir())
+    except (Exception, SystemExit) as e:  # deps.die exits; a half-written pin must not reach integ
+        git(worktree, "reset", "-q", "--hard", before)
+        log(f"NOTE candidate seed not pinned: {e}")
+        return
+    if key:
+        log(f"PINNED candidate seed {key}")
+
+
 def merge_train(worktree: str, train: list[Entry]) -> list[str]:
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
     that conflict outside the generated files, logged as CONFLICT."""
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
+    pin_candidate_seed(worktree)
     # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
     # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
     if with_retries(worktree, f"push of {INTEG}", "push", "-q", "-f", "origin", f"HEAD:refs/heads/{INTEG}",
@@ -1050,6 +1100,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
             run_train(worktree, train, steps)
             after_landing(main)
             steps.publish()
+            steps.candidate_seed()
             idle_since = time.time()
             if args.once:
                 break

@@ -167,9 +167,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="compare a fresh build with the manifest")
     ap.add_argument("--twice", action="store_true", help="build twice and compare (determinism)")
     ap.add_argument("--compiler", default="", help="explicit charmc binary to compile the wasm seed with")
+    ap.add_argument("--tree-hash", action="store_true", help="print the charmc/ + std/ source tree hash (a seed's name)")
     ap.add_argument("--restamp", nargs="?", const="HEAD", default="",
                     help="re-stamp `commit <sha>` in charmc.wasm.txt when charmc/ + std/ tree hash matches")
     a = ap.parse_args(argv)
+    if a.tree_hash:
+        print(source_tree_hash())
+        return 0
     if a.restamp:
         return restamp(a.restamp)
     with tempfile.TemporaryDirectory(prefix="charmi-wasm-seed-") as tmp:
