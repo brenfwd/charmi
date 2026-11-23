@@ -1,0 +1,1095 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.NONE
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import frontend.ast.NodeId
+import frontend.resolve
+import lsp.analysis.Analysis
+// index_declare: split from index.charmi.
+import lsp.index.Index
+import lsp.index.J_BODY
+import lsp.index.J_CONST
+import lsp.index.J_FN
+import lsp.index.J_TEST
+import lsp.index.J_TYPE
+import lsp.index.Job
+import lsp.index.K_ASSOC_CONST
+import lsp.index.K_ASSOC_FN
+import lsp.index.K_CONST
+import lsp.index.K_ENUM
+import lsp.index.K_EXTERN_BLOCK
+import lsp.index.K_EXTERN_FN
+import lsp.index.K_FIELD
+import lsp.index.K_FN
+import lsp.index.K_IMPORT
+import lsp.index.K_INTERFACE
+import lsp.index.K_ITEM
+import lsp.index.K_METHOD
+import lsp.index.K_MODULE
+import lsp.index.K_STRUCT
+import lsp.index.K_TEST
+import lsp.index.K_UNION
+import lsp.index.K_VARIANT
+import lsp.index.add_occ
+import lsp.index.byte
+import lsp.index.init_def
+import lsp.index.node_of
+import lsp.index.opt
+import lsp.index.own
+import lsp.index.scope_lookup
+import lsp.index.scrape_doc
+import lsp.index.span_of
+import lsp.index_resolve.is_family_hidden
+import lsp.index_resolve.kind_of_def
+import lsp.index_resolve.lookup_scope
+import lsp.index_walk.find_word
+import lsp.index_walk.walk_expr
+import lsp.index_walk.walk_params
+import std.collections.List
+import support.ids
+import support.ids.ModId
+import support.ids.SymId
+
+/// A def of the document for a node whose name is at `name_span`; NONE
+/// when the name is not the document's (a macro made it).
+pub fn mk(
+    ix: &mut Index,
+    an: &Analysis,
+    kind: u8,
+    name: []u8,
+    name_span: Span,
+    node: u32,
+    parent: u32,
+    whole: ?Span,
+    scrape: bool,
+) Abort!u32 {
+    if not own(ix, name_span) { return Ok(NONE) }
+    let file = ix.file
+    let whole_own = match whole { Some(w) => own(ix, w), None => false }
+    let d = init_def(ix, kind, name, file, name_span.start, name_span.end)?
+    errdefer var doc = List(u8).init(ix.pool.alloc)
+    var has_doc = false
+    var is_pub = false
+    var is_mut = false
+    if node_of(&an.res.ast, node) is Some(n) {
+        // `///` and `@doc` alike (D-2610).
+        if ast.decl_doc(&n.kind) is Some(t) {
+            doc.extend_from_slice(an.res.ast.bytes(t))?
+            has_doc = true
+        }
+        match ast.item_head(&n.kind) {
+            Some(h) => { is_pub = h.is_pub },
+            None => match &n.kind {
+                Kind.FieldDecl(f) => {
+                    is_pub = f.is_pub or f.pub_package
+                    is_mut = f.is_mut  // `pub mut` (D-1690)
+                    if cli_spelling(an, f, &mut doc)? { has_doc = true }
+                },
+                _ => {},
+            },
+        }
+    }
+    if not has_doc and scrape and whole is Some(w) and own(ix, w) {
+        has_doc = scrape_doc(an.ds.file_text(ix.file), w.start, &mut doc)?
+    }
+    let dt = if has_doc { ix.pool.text(doc.as_slice())? } else { diagnostics.EMPTY }
+    doc.deinit()
+    if ix.defs.get_mut(d as usize) is Some(x) {
+        x.node = node
+        x.parent = parent
+        x.is_pub = is_pub
+        if is_mut { x.mutable = true }
+        x.doc = dt
+        x.has_doc = has_doc
+        if whole is Some(w) and whole_own {
+            x.start = if w.start < name_span.start { w.start } else { name_span.start }
+            x.end = if w.end > name_span.end { w.end } else { name_span.end }
+        }
+    }
+    add_occ(ix, name_span.start, name_span.end, d, true, false)?
+    Ok(d)
+}
+
+pub fn set_owner(ix: &mut Index, d: u32, owner: u32) {
+    if ix.defs.get_mut(d as usize) is Some(x) { x.owner = owner }
+}
+
+pub fn set_type(ix: &mut Index, d: u32, ty: u32, init: u32) {
+    if ix.defs.get_mut(d as usize) is Some(x) {
+        x.type_node = ty
+        x.init_node = init
+    }
+}
+
+pub fn set_vis(ix: &mut Index, d: u32, from: u32, to: u32) {
+    if ix.defs.get_mut(d as usize) is Some(x) {
+        x.vis_from = from
+        x.vis_to = to
+    }
+}
+
+pub fn register(ix: &mut Index, d: u32, owner: u32, top: bool) Abort!void {
+    if d == NONE { return Ok() }
+    let nm = ix.name(d)
+    if owner != NONE {
+        // A field and a method may share a name (`List`'s `len` and `len()`): both are members.
+        if find_member(ix, owner, nm, side_of(ix, d)) == NONE {
+            ix.members.push(owner)?
+            ix.members.push(d)?
+        }
+    } else if top {
+        if lookup_in(ix, ix.mscope.as_slice(), nm) == NONE { ix.mscope.push(d)? }
+    }
+    Ok()
+}
+
+pub fn lookup_in(ix: &Index, ids: []u32, nm: []u8) u32 {
+    for d in ids { if ix.name(d) == nm { return d } }
+    NONE
+}
+
+/// The bit of a `late` entry whose member access is a callee.
+pub const LATE_CALL: u32 = 0x8000_0000
+
+/// Which members `find_member` matches: any, data (fields, variants) or code (methods, functions, constants).
+pub const SIDE_ANY: u8 = 0
+
+pub const SIDE_DATA: u8 = 1
+
+pub const SIDE_CODE: u8 = 2
+
+pub fn side_of(ix: &Index, d: u32) u8 {
+    let k = kind_of_def(ix, d)
+    if k == K_FIELD or k == K_VARIANT { SIDE_DATA } else { SIDE_CODE }
+}
+
+/// Member `nm` of type def `t` (NONE if none); the first declared when a field and a method share the name.
+pub fn member_lookup(ix: &Index, t: u32, nm: []u8, depth: u32) u32 {
+    if depth > 16 { return NONE }
+    find_member(ix, t, nm, SIDE_ANY)
+}
+
+/// The member `nm` of `t` a call `x.nm()` names: a method before a same-named field.
+pub fn callee_lookup(ix: &Index, t: u32, nm: []u8) u32 {
+    let m = find_member(ix, t, nm, SIDE_CODE)
+    if m != NONE { m } else { find_member(ix, t, nm, SIDE_ANY) }
+}
+
+pub fn find_member(ix: &Index, t: u32, nm: []u8, side: u8) u32 {
+    if t == NONE { return NONE }
+    // `t`, then the interfaces it embeds (phase 4g), breadth first.
+    var todo: [32]u32 = [NONE] ** 32
+    todo[0] = t
+    var n: usize = 1
+    var at: usize = 0
+    let ms = ix.members.as_slice()
+    let es = ix.embeds.as_slice()
+    while at < n {
+        let c = *(todo.get(at) ?? break)
+        at +%= 1
+        var i: usize = 0
+        while i +% 1 < ms.len {
+            if *(ms.get(i) ?? break) == c {
+                let m = *(ms.get(i +% 1) ?? break)
+                if ix.name(m) == nm and (side == SIDE_ANY or side_of(ix, m) == side) { return m }
+            }
+            i +%= 2
+        }
+        i = 0
+        while i +% 1 < es.len {
+            if *(es.get(i) ?? break) == c and n < 32 {
+                todo[n] = *(es.get(i +% 1) ?? break)
+                n +%= 1
+            }
+            i +%= 2
+        }
+    }
+    NONE
+}
+
+/// The members of type def `t` into `out`: an interface's embedded
+/// interfaces' first (depth-first, each name once), then its own.
+pub fn members_of(ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+    collect_members(ix, t, out, 0)
+}
+
+/// The interfaces `t` embeds (into `out`).
+pub fn embeds_of(ix: &Index, t: u32, out: &mut List(u32)) Abort!void {
+    let es = ix.embeds.as_slice()
+    var i: usize = 0
+    while i +% 1 < es.len {
+        if *(es.get(i) ?? break) == t { out.push(*(es.get(i +% 1) ?? break))? }
+        i +%= 2
+    }
+    Ok()
+}
+
+@recursive(max_depth = 20)
+pub fn collect_members(ix: &Index, t: u32, out: &mut List(u32), depth: u32) Abort!void {
+    if depth > 16 { return Ok() }
+    let es = ix.embeds.as_slice()
+    var i: usize = 0
+    while i +% 1 < es.len {
+        if *(es.get(i) ?? break) == t {
+            collect_members(ix, *(es.get(i +% 1) ?? break), out, depth +% 1)?
+        }
+        i +%= 2
+    }
+    let ms = ix.members.as_slice()
+    i = 0
+    while i +% 1 < ms.len {
+        if *(ms.get(i) ?? break) == t {
+            let m = *(ms.get(i +% 1) ?? break)
+            var dup = false
+            for o in out.as_slice() {
+                if ix.name(o) == ix.name(m) and side_of(ix, o) == side_of(ix, m) { dup = true }
+            }
+            if not dup { out.push(m)? }
+        }
+        i +%= 2
+    }
+    Ok()
+}
+
+pub fn push_top(ix: &mut Index, d: u32, parent: u32) Abort!void {
+    if d != NONE and parent == NONE { ix.top.push(d)? }
+    Ok()
+}
+
+pub fn sym_name(an: &Analysis, s: ast.Sym) []u8 { an.res.ast.name(s) }
+
+@recursive(max_depth = 200)
+pub fn declare_item(
+    ix: &mut Index,
+    an: &Analysis,
+    item: NodeId,
+    parent: u32,
+    owner: u32,
+    top: bool,
+) Abort!void {
+    let n = *(an.res.ast.get(item) ?? return Ok())
+    if top {
+        // An item a module-level macro call generated under a name the macro made
+        // (phase 4f, D-189): a symbol at the call's range, with nothing to rename
+        // there and no body to walk.
+        var gen = false
+        var gs = diagnostics.span(ix.file, 0, 0)
+        var gk = K_CONST
+        var gn: []u8 = ""
+        match n.kind {
+            Kind.FnDecl(f) => {
+                gen = f.name_span.expansion != NONE and f.name_span.file == ix.file
+                gs = f.name_span
+                gk = K_FN
+                gn = sym_name(an, f.name)
+            },
+            Kind.ConstDecl(c) => {
+                gen = c.name_span.expansion != NONE and c.name_span.file == ix.file
+                gs = c.name_span
+                gn = sym_name(an, c.name)
+            },
+            _ => {},
+        }
+        if gen {
+            let fl = ix.file
+            let d = init_def(ix, gk, gn, fl, gs.start, gs.end)?
+            // The macro's `@doc` (D-2610), shown by hover like a `///` doc.
+            let doc = match ast.decl_doc(&n.kind) {
+                Some(t) => Some(ix.pool.text(an.res.ast.bytes(t))?),
+                None => None,
+            }
+            if ix.defs.get_mut(d as usize) is Some(x) {
+                x.node = item.i.raw()
+                x.is_pub = match ast.item_head(&n.kind) { Some(h) => h.is_pub, None => false }
+                if doc is Some(t) {
+                    x.doc = t
+                    x.has_doc = true
+                }
+            }
+            ix.top.push(d)?
+            if lookup_in(ix, ix.mscope.as_slice(), gn) == NONE { ix.mscope.push(d)? }
+            return Ok()
+        }
+    }
+    match n.kind {
+        Kind.MacroItem(m) => {
+            let saved = ix.owner
+            ix.owner = owner
+            walk_expr(ix, an, m.expr.i.raw())?
+            ix.owner = saved
+        },
+        Kind.FnDecl(f) => declare_fn(ix, an, item, f, n.span, parent, owner, top)?,
+        Kind.ConstDecl(c) => declare_const(ix, an, item, c, n.span, parent, owner, top)?,
+        Kind.ExternBlock(b) => {
+            let text = an.ds.file_text(ix.file)
+            var kw = find_word(text, "extern", n.span.start, n.span.end, false)
+            if kw == NONE { kw = n.span.start }
+            let e = if kw +% 6 < n.span.end { kw +% 6 } else { n.span.end }
+            errdefer var label = List(u8).init(ix.pool.alloc)
+            label.extend_from_slice("extern \"")?
+            label.extend_from_slice(an.res.ast.bytes(b.abi))?
+            label.extend_from_slice("\"")?
+            var blk = NONE
+            if own(ix, n.span) {
+                blk = mk(
+                    ix,
+                    an,
+                    K_EXTERN_BLOCK,
+                    label.as_slice(),
+                    diagnostics.span(n.span.file, kw, e),
+                    item.i.raw(),
+                    parent,
+                    Some(n.span),
+                    false,
+                )?
+            }
+            label.deinit()
+            push_top(ix, blk, NONE)?
+            for fnode in an.res.ast.list(b.fns) {
+                let fnn = *(an.res.ast.get(fnode) ?? continue)
+                if fnn.kind is Kind.FnDecl(f) {
+                    declare_fn(ix, an, fnode, f, fnn.span, blk, NONE, true)?
+                }
+            }
+        },
+        Kind.ImportDecl(d) => declare_import(ix, an, item, d, n.span, parent, top)?,
+        Kind.TestDecl(t) => {
+            let text = an.ds.file_text(ix.file)
+            let word: []u8 = ast.test_word(&t)
+            var kw = find_word(text, word, n.span.start, n.span.end, false)
+            if kw == NONE { kw = n.span.start }
+            let wl = word.len.truncate(u32)
+            var end = if kw +% wl < n.span.end { kw +% wl } else { n.span.end }
+            errdefer var label = List(u8).init(ix.pool.alloc)
+            if t.name_span is Some(ns) and own(ix, ns) {
+                end = ns.end
+                label.extend_from_slice(word)?
+                label.extend_from_slice(" ")?
+                label.extend_from_slice(text.slice(ns.start as usize, ns.end as usize) ?? "")?
+            }
+            if label.len() == 0 {
+                label.extend_from_slice(word)?
+                label.extend_from_slice(" \"")?
+                label.extend_from_slice(an.res.ast.bytes(t.name))?
+                label.extend_from_slice("\"")?
+            }
+            let d = mk(
+                ix,
+                an,
+                K_TEST,
+                label.as_slice(),
+                diagnostics.span(n.span.file, kw, end),
+                item.i.raw(),
+                parent,
+                Some(n.span),
+                false,
+            )?
+            label.deinit()
+            push_top(ix, d, parent)?
+            ix.pending.push(Job { kind: J_TEST, node: item.i.raw(), def: d, owner: owner })?
+        },
+        Kind.ComptimeItem(c) => {
+            ix.pending.push(Job { kind: J_BODY, node: c.body.i.raw(), def: NONE, owner: owner })?
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+@recursive(max_depth = 200)
+pub fn declare_fn(
+    ix: &mut Index,
+    an: &Analysis,
+    node: NodeId,
+    f: ast.FnDecl,
+    whole: Span,
+    parent: u32,
+    owner: u32,
+    top: bool,
+) Abort!void {
+    var kind = K_FN
+    if f.is_extern {
+        kind = K_EXTERN_FN
+    } else if owner != NONE {
+        kind = K_ASSOC_FN
+        let ps = an.res.ast.list(f.params)
+        if ps.len > 0 and
+            an.res.ast.get(ps[0]) is Some(p) and
+            &p.kind is Kind.Param(pp) and
+            sym_name(an, pp.name) == "self" {
+            kind = K_METHOD
+        }
+    }
+    let d = mk(
+        ix,
+        an,
+        kind,
+        sym_name(an, f.name),
+        f.name_span,
+        node.i.raw(),
+        parent,
+        Some(whole),
+        false,
+    )?
+    if d == NONE { return Ok() }
+    set_owner(ix, d, owner)
+    set_type(ix, d, opt(f.ret), NONE)
+    push_top(ix, d, parent)?
+    register(ix, d, owner, top and owner == NONE)?
+    ix.pending.push(Job { kind: J_FN, node: node.i.raw(), def: d, owner: owner })
+}
+
+pub fn walk_closure_body(
+    ix: &mut Index,
+    an: &Analysis,
+    params: ast.Range,
+    ret: ?ast.ExprId,
+    body: u32,
+    bs: Span,
+    o: u32,
+) Abort!void {
+    walk_params(ix, an, params, bs.start, bs.end, o)?
+    walk_expr(ix, an, opt(ret))?
+    walk_expr(ix, an, body)
+}
+
+pub fn unparen(a: &Ast, e: u32) u32 {
+    var x = e
+    for n in 0..64 {
+        let node = node_of(a, x) ?? return x
+        match &node.kind {
+            Kind.Paren(p) => { x = p.inner.i.raw() },
+            _ => return x,
+        }
+    }
+    x
+}
+
+@recursive(max_depth = 200)
+pub fn declare_const(
+    ix: &mut Index,
+    an: &Analysis,
+    node: NodeId,
+    c: ast.ConstDecl,
+    whole: Span,
+    parent: u32,
+    owner: u32,
+    top: bool,
+) Abort!void {
+    let val = unparen(&an.res.ast, opt(c.value))
+    var kind: u8 = 0
+    if node_of(&an.res.ast, val) is Some(v) {
+        match &v.kind {
+            Kind.StructType(s) => { kind = if s.is_union { K_UNION } else { K_STRUCT } },
+            Kind.EnumType(_) => { kind = K_ENUM },
+            Kind.UnionType(_) => { kind = K_UNION },
+            Kind.InterfaceType(_) => { kind = K_INTERFACE },
+            _ => {},
+        }
+    }
+    let nm = sym_name(an, c.name)
+    // `fn [name in S]`'s hidden `S` constant: spanned at `S`, which `walk_fn` indexes as a use (decision method-family).
+    if is_family_hidden(nm) { return Ok() }
+    if kind == 0 {
+        let k = if owner != NONE { K_ASSOC_CONST } else { K_CONST }
+        let d = mk(ix, an, k, nm, c.name_span, node.i.raw(), parent, Some(whole), false)?
+        if d == NONE { return Ok() }
+        set_owner(ix, d, owner)
+        set_type(ix, d, opt(c.ty), opt(c.value))
+        push_top(ix, d, parent)?
+        register(ix, d, owner, top)?
+        return Ok(ix.pending.push(Job { kind: J_CONST, node: node.i.raw(), def: d, owner: owner })?)
+    }
+    let d = mk(ix, an, kind, nm, c.name_span, node.i.raw(), parent, Some(whole), false)?
+    if d == NONE { return Ok() }
+    set_owner(ix, d, owner)
+    set_type(ix, d, NONE, opt(c.value))
+    push_top(ix, d, parent)?
+    register(ix, d, owner, top)?
+    declare_body(ix, an, val, d)?
+    ix.pending.push(Job { kind: J_TYPE, node: val, def: d, owner: d })
+}
+
+// The fields, variants and decls of type expression `val`, as members of `d`.
+@recursive(max_depth = 200)
+pub fn declare_body(ix: &mut Index, an: &Analysis, val: u32, d: u32) Abort!void {
+    let v = *(node_of(&an.res.ast, val) ?? return Ok())
+    let (fields, variants, decls) = match v.kind {
+        Kind.StructType(s) => (s.fields, ast.NONE, s.decls),
+        Kind.EnumType(e) => (ast.NONE, e.variants, e.decls),
+        Kind.UnionType(u) => (u.fields, ast.NONE, u.decls),
+        Kind.InterfaceType(i) => (ast.NONE, ast.NONE, i.decls),
+        _ => return Ok(),
+    }
+    declare_fields(ix, an, fields, variants, d)?
+    for item in an.res.ast.list(decls) { declare_item(ix, an, item, d, d, false)? }
+    Ok()
+}
+
+// A field with an `@cli.arg(..)` annotation (std.cli, D-1807): its command-line
+// spelling appended to `out` (`command line: `-p`, `--port`, env `PORT``),
+// read from the annotation as written; true if there is one.  A list `[]T`
+// is `<ops>...` as a positional and `--tag <..>...` (repeatable) as an
+// option; `count` is a repeatable switch.  A flattened group's `prefix` is
+// not known here.
+pub fn cli_spelling(an: &Analysis, f: &ast.FieldDecl, out: &mut List(u8)) Abort!bool {
+    let a = &an.res.ast
+    for at in a.list(f.attrs) {
+        let n = *(a.get(at) ?? continue)
+        let Kind.Attribute(attr) = n.kind else { continue }
+        let attr_name = a.name(attr.name)
+        if attr_name != "arg" and attr_name != "cli.arg" { continue }
+        var long = a.name(f.name)
+        var short: ?u32 = None
+        var env: ?[]u8 = None
+        var positional = false
+        var count = false
+        for an_arg in a.list(attr.args) {
+            // a bare flag (D-3074): `@cli.arg("Root", positional)`
+            let k = *(a.get(an_arg) ?? continue)
+            let Kind.Name(flag) = k.kind else { continue }
+            let key = a.name(flag.ident)
+            if key == "flatten" or key == "subcommand" { return Ok(false) }
+            if key == "positional" { positional = true }
+            if key == "count" { count = true }
+        }
+        for kn in a.list(attr.kwargs) {
+            let k = *(a.get(kn) ?? continue)
+            let Kind.KwArg(kw) = k.kind else { continue }
+            let key = a.name(kw.name)
+            let v = *(a.get(kw.value) ?? continue)
+            match v.kind {
+                Kind.StrLit(s) => {
+                    if key == "long" { long = a.bytes(s.value) }
+                    if key == "env" { env = Some(a.bytes(s.value)) }
+                },
+                Kind.CharLit(c) => if key == "short" { short = Some(c.value) },
+                Kind.BoolLit(b) => {
+                    if b.value and (key == "flatten" or key == "subcommand") { return Ok(false) }
+                    if key == "positional" { positional = b.value }
+                    if key == "count" { count = b.value }
+                },
+                _ => {},
+            }
+        }
+        if out.len() > 0 { out.extend_from_slice("\n\n")? }
+        out.extend_from_slice("command line (`std.cli`): `")?
+        if positional {
+            out.push(b'<')?
+            push_kebab(out, long)?
+            out.extend_from_slice(if is_list_type(a, f.ty) { ">...`" } else { ">`" })?
+        } else {
+            if short is Some(c) and c >= 33 and c <= 126 {
+                out.push(b'-')?
+                out.push(c.truncate(u8))?
+                out.extend_from_slice("`, `")?
+            }
+            out.extend_from_slice("--")?
+            push_kebab(out, long)?
+            out.push(b'`')?
+            if count {
+                out.extend_from_slice(", counted (`-vv` is 2)")?
+            } else if is_list_type(a, f.ty) {
+                out.extend_from_slice(", repeatable (each value collected)")?
+            }
+        }
+        if env is Some(e) {
+            out.extend_from_slice(", env `")?
+            out.extend_from_slice(e)?
+            out.push(b'`')?
+        }
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+// Whether the type `ty` is a list for std.cli: a slice `[]T` other than `[]u8`
+// (text).
+pub fn is_list_type(a: &ast.Ast, ty: ast.ExprId) bool {
+    let n = *(a.get(NodeId { i: ty.i }) ?? return false)
+    let Kind.SliceType(s) = n.kind else { return false }
+    let e = *(a.get(NodeId { i: s.elem.i }) ?? return true)
+    let Kind.Name(elem) = e.kind else { return true }
+    a.name(elem.ident) != "u8"
+}
+
+// `a_b` as `a-b`.
+pub fn push_kebab(out: &mut List(u8), s: []u8) Abort!void {
+    for c in s { out.push(if c == b'_' { b'-' } else { c })? }
+    Ok()
+}
+
+// The fields and variants of a type expression, as members of `d`.
+pub fn declare_fields(
+    ix: &mut Index,
+    an: &Analysis,
+    fields: ast.Range,
+    variants: ast.Range,
+    d: u32,
+) Abort!void {
+    for f in an.res.ast.list(fields) {
+        let fnode = *(an.res.ast.get(f) ?? continue)
+        if fnode.kind is Kind.FieldDecl(fd) {
+            let m = mk(
+                ix,
+                an,
+                K_FIELD,
+                sym_name(an, fd.name),
+                fd.name_span,
+                f.i.raw(),
+                d,
+                Some(fnode.span),
+                true,
+            )?
+            if m != NONE {
+                set_owner(ix, m, d)
+                set_type(ix, m, fd.ty.i.raw(), NONE)
+                register(ix, m, d, false)?
+            }
+        }
+    }
+    for vn in an.res.ast.list(variants) {
+        let vnode = *(an.res.ast.get(vn) ?? continue)
+        if vnode.kind is Kind.VariantDecl(vd) {
+            let m = mk(
+                ix,
+                an,
+                K_VARIANT,
+                sym_name(an, vd.name),
+                vd.name_span,
+                vn.i.raw(),
+                d,
+                Some(vnode.span),
+                true,
+            )?
+            if m != NONE {
+                set_owner(ix, m, d)
+                set_type(ix, m, opt(vd.payload), NONE)
+                register(ix, m, d, false)?
+            }
+        }
+    }
+    Ok()
+}
+
+pub fn declare_import(
+    ix: &mut Index,
+    an: &Analysis,
+    node: NodeId,
+    d: ast.ImportDecl,
+    whole: Span,
+    parent: u32,
+    top: bool,
+) Abort!void {
+    if d.star { return Ok() }
+    let segs = an.res.ast.sym_list(d.path)
+    let spans = an.res.ast.span_list(d.seg_spans)
+    let last_span = *(spans.get(spans.len -% 1) ?? return Ok())
+    let last_seg = *(segs.get(segs.len -% 1) ?? return Ok())
+    let (nm, ns) = match d.alias {
+        Some(a) => (sym_name(an, a), d.alias_span ?? last_span),
+        None => (sym_name(an, last_seg), last_span),
+    }
+    // What resolve bound the name to in this module.
+    var target = NONE
+    if ix.module is Some(im) and scope_lookup(an, im, nm) is Some(sid) {
+        target = symbol_def(ix, an, sid, 0)?
+    }
+    let id = mk(ix, an, K_IMPORT, nm, ns, node.i.raw(), parent, Some(whole), false)?
+    if id == NONE { return Ok() }
+    if ix.defs.get_mut(id as usize) is Some(x) { x.target = target }
+    push_top(ix, id, parent)?
+    register(ix, id, NONE, top)?
+    // The other segments name modules: references to them.
+    if target != NONE and d.alias.is_some() {
+        add_occ(ix, last_span.start, last_span.end, target, false, false)?
+    }
+    Ok()
+}
+
+@recursive(max_depth = 16)
+pub fn external(
+    ix: &mut Index,
+    an: &Analysis,
+    kind: u8,
+    name: []u8,
+    sp: Span,
+    node: u32,
+) Abort!u32 {
+    for d in ix.exts.as_slice() {
+        if ix.defs.get(d as usize) is Some(x) {
+            if x.file == sp.file and
+                x.name_start == sp.start and
+                x.name_end == sp.end and
+                ix.pool.get(x.name) == name {
+                return Ok(d)
+            }
+        }
+    }
+    let d = init_def(ix, kind, name, sp.file, sp.start, sp.end)?
+    errdefer var doc = List(u8).init(ix.pool.alloc)
+    var has_doc = false
+    var is_pub = false
+    var ty = NONE
+    if node_of(&an.res.ast, node) is Some(n) {
+        if ast.item_head(&n.kind) is Some(h) { is_pub = h.is_pub }
+        // An item's, a field's or a variant's doc (`///` or `@doc`, D-2610).
+        if ast.decl_doc(&n.kind) is Some(t) {
+            doc.extend_from_slice(an.res.ast.bytes(t))?
+            has_doc = true
+        }
+        match &n.kind {
+            Kind.FnDecl(f) => { ty = opt(f.ret) },
+            Kind.ConstDecl(c) => { ty = opt(c.ty) },
+            _ => {},
+        }
+    }
+    let dt = if has_doc { ix.pool.text(doc.as_slice())? } else { diagnostics.EMPTY }
+    doc.deinit()
+    if ix.defs.get_mut(d as usize) is Some(x) {
+        x.node = node
+        x.is_pub = is_pub
+        x.doc = dt
+        x.has_doc = has_doc
+        x.type_node = ty
+        if node_of(&an.res.ast, node) is Some(n) and &n.kind is Kind.ConstDecl(c) {
+            x.init_node = opt(c.value)
+        }
+    }
+    ix.exts.push(d)?
+    declare_ctor_type(ix, an, node, d, name, sp)?
+    // A type of another module: its members, for completion and member access.
+    if node_of(&an.res.ast, node) is Some(n) and &n.kind is Kind.ConstDecl(c) {
+        let v = unparen(&an.res.ast, opt(c.value))
+        let k = match node_of(&an.res.ast, v) {
+            Some(vn) => match &vn.kind {
+                Kind.StructType(_) => K_STRUCT,
+                Kind.EnumType(_) => K_ENUM,
+                Kind.UnionType(_) => K_UNION,
+                Kind.InterfaceType(_) => K_INTERFACE,
+                _ => 0,
+            },
+            None => 0,
+        }
+        if k != 0 {
+            if ix.defs.get_mut(d as usize) is Some(x) { x.kind = k }
+            declare_ext_body(ix, an, v, d)?
+        }
+    }
+    Ok(d)
+}
+
+/// A type constructor of another module (`pub fn Box(comptime T: type) type { struct { .. } }`, `List`): the
+/// struct, enum or union its body ends with becomes an anonymous def of its own inside `d`, with its members, so
+/// that `anon_def_in` finds them for an instance (`Box(u8)`) used from this document.
+pub fn declare_ctor_type(
+    ix: &mut Index,
+    an: &Analysis,
+    node: u32,
+    d: u32,
+    name: []u8,
+    sp: Span,
+) Abort!void {
+    let n = *(node_of(&an.res.ast, node) ?? return Ok())
+    let Kind.FnDecl(f) = n.kind else { return Ok() }
+    let v = ctor_result(&an.res.ast, opt(f.body))
+    let vn = *(node_of(&an.res.ast, v) ?? return Ok())
+    let k = match vn.kind {
+        Kind.StructType(_) => K_STRUCT,
+        Kind.EnumType(_) => K_ENUM,
+        Kind.UnionType(_) => K_UNION,
+        _ => return Ok(),
+    }
+    // Zero-width at the constructor's name: inside the constructor def, named like it.
+    let ad = init_def(ix, k, name, sp.file, sp.start, sp.start)?
+    if ix.defs.get_mut(ad as usize) is Some(x) { x.node = v }
+    ix.exts.push(ad)?
+    declare_ext_body(ix, an, v, ad)?
+    Ok()
+}
+
+/// The expression a type constructor's body `body` ends with: its tail (`{ struct { .. } }`), or the value of its
+/// last statement's `return` (`{ comptime if .. ; return linear struct { .. } }`, std's `List`, `Map`); else NONE.
+pub fn ctor_result(a: &Ast, body: u32) u32 {
+    let bn = *(node_of(a, body) ?? return NONE)
+    let Kind.Block(b) = bn.kind else { return NONE }
+    let stmts = a.list(b.stmts)
+    var end = match b.tail {
+        Some(t) => t.i.raw(),
+        None => {
+            if stmts.len == 0 { return NONE }
+            (*(stmts.get(stmts.len - 1) ?? return NONE)).i.raw()
+        },
+    }
+    var n = *(node_of(a, end) ?? return NONE)
+    if n.kind is Kind.ExprStmt(es) {
+        end = es.expr.i.raw()
+        n = *(node_of(a, end) ?? return NONE)
+    }
+    if n.kind is Kind.Return(r) { end = opt(r.value) }
+    unparen(a, end)
+}
+
+@recursive(max_depth = 8)
+pub fn declare_ext_body(ix: &mut Index, an: &Analysis, val: u32, d: u32) Abort!void {
+    let v = *(node_of(&an.res.ast, val) ?? return Ok())
+    let (fields, variants, decls) = match v.kind {
+        Kind.StructType(s) => (s.fields, ast.NONE, s.decls),
+        Kind.EnumType(e) => (ast.NONE, e.variants, e.decls),
+        Kind.UnionType(u) => (u.fields, ast.NONE, u.decls),
+        Kind.InterfaceType(i) => (ast.NONE, ast.NONE, i.decls),
+        _ => return Ok(),
+    }
+    for f in an.res.ast.list(fields) {
+        let fnode = *(an.res.ast.get(f) ?? continue)
+        if fnode.kind is Kind.FieldDecl(fd) {
+            let m = ext_member(ix, an, K_FIELD, sym_name(an, fd.name), fd.name_span, f.i.raw(), d)?
+            set_type(ix, m, fd.ty.i.raw(), NONE)
+            if ix.defs.get_mut(m as usize) is Some(x) {
+                x.is_pub = fd.is_pub or fd.pub_package
+                x.mutable = fd.is_mut
+            }
+        }
+    }
+    for vn in an.res.ast.list(variants) {
+        let vnode = *(an.res.ast.get(vn) ?? continue)
+        if vnode.kind is Kind.VariantDecl(vd) {
+            let m = ext_member(
+                ix,
+                an,
+                K_VARIANT,
+                sym_name(an, vd.name),
+                vd.name_span,
+                vn.i.raw(),
+                d,
+            )?
+            set_type(ix, m, opt(vd.payload), NONE)
+            if ix.defs.get_mut(m as usize) is Some(x) { x.is_pub = true }
+        }
+    }
+    for item in an.res.ast.list(decls) {
+        let inode = *(an.res.ast.get(item) ?? continue)
+        match inode.kind {
+            Kind.FnDecl(f) => {
+                var kind = K_ASSOC_FN
+                let ps = an.res.ast.list(f.params)
+                if ps.len > 0 {
+                    if an.res.ast.get(ps[0]) is Some(p) {
+                        if (&p.kind) is Kind.Param(pp) {
+                            if sym_name(an, pp.name) == "self" {
+                                kind = K_METHOD
+                            }
+                        }
+                    }
+                }
+                _ = ext_member(ix, an, kind, sym_name(an, f.name), f.name_span, item.i.raw(), d)?
+            },
+            Kind.ConstDecl(c) => {
+                _ = ext_member(
+                    ix,
+                    an,
+                    K_ASSOC_CONST,
+                    sym_name(an, c.name),
+                    c.name_span,
+                    item.i.raw(),
+                    d,
+                )?
+            },
+            _ => {},
+        }
+    }
+    Ok()
+}
+
+/// An external member def of type def `owner` (registered as its member).
+pub fn ext_member(
+    ix: &mut Index,
+    an: &Analysis,
+    kind: u8,
+    name: []u8,
+    sp: Span,
+    node: u32,
+    owner: u32,
+) Abort!u32 {
+    let m = external(ix, an, kind, name, sp, node)?
+    if ix.defs.get_mut(m as usize) is Some(x) {
+        x.kind = kind
+        x.owner = owner
+        x.parent = owner
+    }
+    register(ix, m, owner, false)?
+    Ok(m)
+}
+
+// The def of a module (its file's start): kind module.
+pub fn module_def(ix: &mut Index, an: &Analysis, m: ModId) Abort!u32 {
+    if Some(m) == ix.module { return Ok(NONE) }
+    let ms = *(an.res.scope.module(m) ?? return Ok(NONE))
+    let sp = span_of(&an.res.ast, ms.module.i.raw()) ?? return Ok(NONE)
+    let mp = an.ds.get_text(ms.module_path)
+    // Named by the last segment of its path.
+    var k = mp.len
+    while k > 0 and byte(mp, k - 1) != b'.' { k -= 1 }
+    let short = mp.slice(k, mp.len) ?? mp
+    errdefer var nm = List(u8).init(ix.pool.alloc)
+    nm.extend_from_slice(short)?
+    let d = external(ix, an, K_MODULE, nm.as_slice(), diagnostics.span(sp.file, 0, 0), NONE)?
+    nm.deinit()
+    // A module def's `doc` (with `has_doc` false) is its module path, for its hover.
+    let t = ix.pool.text(mp)?
+    if ix.defs.get_mut(d as usize) is Some(x) { if not x.has_doc { x.doc = t } }
+    Ok(d)
+}
+
+/// The function declaration `decl` takes `self` first (a method).
+pub fn is_method_decl(an: &Analysis, decl: ast.NodeId) bool {
+    let n = an.res.ast.get(decl) ?? return false
+    let Kind.FnDecl(fd) = n.kind else { return false }
+    let ps = an.res.ast.list(fd.params)
+    if ps.len == 0 { return false }
+    let p = an.res.ast.get(ps[0]) ?? return false
+    match &p.kind {
+        Kind.Param(pp) => sym_name(an, pp.name) == "self",
+        _ => false,
+    }
+}
+
+/// The def of resolve symbol `sid`: the document's own def, or an external one.
+@recursive(max_depth = 32)
+pub fn symbol_def(ix: &mut Index, an: &Analysis, sid: SymId, depth: u32) Abort!u32 {
+    let s = *(an.res.scope.sym(sid) ?? return Ok(NONE))
+    match s.kind {
+        resolve.SymKind.Import(im) => match im.target {
+            Some(tm) => return module_def(ix, an, tm),
+            None => return Ok(NONE),
+        },
+        resolve.SymKind.ItemImport(ii) => {
+            if depth > 8 { return Ok(NONE) }
+            let tgt = ii.target ?? return Ok(NONE)
+            return symbol_def(ix, an, tgt, depth +% 1)
+        },
+        resolve.SymKind.Error => return Ok(NONE),
+        _ => {},
+    }
+    if own(ix, s.name_span) {
+        // The document's own item: its def by name span.
+        let k = (s.name_span.start, s.name_span.end)
+        if ix.occ_at.get(&k) is Some(i) {
+            if ix.occs.get(i as usize) is Some(o) { return Ok(o.def) }
+        }
+        return Ok(NONE)
+    }
+    if s.name_span.file == ix.file { return Ok(NONE) }  // a macro-made item of the document
+    var kind = K_ITEM
+    match s.kind {
+        resolve.SymKind.Fn(f) => {
+            kind = K_FN
+            if f.owner.is_some() {
+                kind = if is_method_decl(an, s.decl) { K_METHOD } else { K_ASSOC_FN }
+            }
+        },
+        resolve.SymKind.ExternFn(_) => { kind = K_EXTERN_FN },
+        resolve.SymKind.Const(c) => {
+            kind = if c.owner.is_some() { K_ASSOC_CONST } else { K_CONST }
+            if an.res.ast.get(s.decl) is Some(n) {
+                if (&n.kind) is Kind.ConstDecl(cd) {
+                    if node_of(&an.res.ast, unparen(&an.res.ast, opt(cd.value))) is Some(v) {
+                        match &v.kind {
+                            Kind.StructType(st) => {
+                                kind = if st.is_union { K_UNION } else { K_STRUCT }
+                            },
+                            Kind.EnumType(_) => { kind = K_ENUM },
+                            Kind.UnionType(_) => { kind = K_UNION },
+                            Kind.InterfaceType(_) => { kind = K_INTERFACE },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    defer var nm = List(u8).init(ix.pool.alloc)
+    nm.extend_from_slice(an.ds.get_text(s.name))?
+    let d = external(ix, an, kind, nm.as_slice(), s.name_span, s.decl.i.raw())?
+    Ok(d)
+}
+
+// The module a path expression names (`util`, `m.sub`), or None.
+@recursive(max_depth = 64)
+pub fn module_of_expr(ix: &mut Index, an: &Analysis, e: u32) Abort!?ModId {
+    let x = unparen(&an.res.ast, e)
+    let n = *(node_of(&an.res.ast, x) ?? return Ok(None))
+    match n.kind {
+        Kind.Name(nm) => {
+            let s = sym_name(an, nm.ident)
+            if lookup_scope(ix, s) != NONE { return Ok(None) }  // a local shadows the module
+            let im = ix.module ?? return Ok(None)
+            let sid = scope_lookup(an, im, s) ?? return Ok(None)
+            let sym = *(an.res.scope.sym(sid) ?? return Ok(None))
+            match sym.kind {
+                resolve.SymKind.Import(imp) => Ok(imp.target),
+                _ => Ok(None),
+            }
+        },
+        Kind.Field(f) => {
+            if module_of_expr(ix, an, f.base.i.raw())? is Some(m) {
+                let sid = an.res.scope.lookup(m, sym_name(an, f.name)) ?? return Ok(None)
+                let sym = *(an.res.scope.sym(sid) ?? return Ok(None))
+                match sym.kind {
+                    resolve.SymKind.Import(im) => return Ok(im.target),
+                    _ => return Ok(None),
+                }
+            }
+            // `std.meta` after `import std.meta`: the full module path names the
+            // module when its first segment is not bound (D-178).
+            let im = ix.module ?? return Ok(None)
+            defer var segs = List([]u8).init(ix.pool.alloc)
+            var cur = x
+            var hops: u32 = 0
+            var has_root = false
+            while hops < 16 {
+                let cn = *(node_of(&an.res.ast, cur) ?? break)
+                match cn.kind {
+                    Kind.Field(cf) => {
+                        segs.push(sym_name(an, cf.name))?
+                        cur = unparen(&an.res.ast, cf.base.i.raw())
+                    },
+                    Kind.Name(cnm) => {
+                        segs.push(sym_name(an, cnm.ident))?
+                        has_root = true
+                        break
+                    },
+                    _ => break,
+                }
+                hops +%= 1
+            }
+            var found: ?ModId = None
+            if has_root {
+                let ss = segs.as_slice()
+                let rn: []u8 = match ss.get(ss.len -% 1) { Some(r) => *r, None => "" }
+                if lookup_scope(ix, rn) == NONE and scope_lookup(an, im, rn).is_none() {
+                    defer var path = List(u8).init(ix.pool.alloc)
+                    var k = ss.len
+                    while k > 0 {
+                        k -= 1
+                        path.extend_from_slice(ss[k])?
+                        if k > 0 { path.push(46)? }
+                    }
+                    if resolve.import_by_path(&an.res.scope, &an.ds, im, path.as_slice()) is Some(
+                        sid
+                    ) {
+                        if an.res.scope.sym(sid) is Some(sym) {
+                            if sym.kind is resolve.SymKind.Import(imp) { found = imp.target }
+                        }
+                    }
+                }
+            }
+            Ok(found)
+        },
+        _ => Ok(None),
+    }
+}

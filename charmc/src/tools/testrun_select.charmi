@@ -1,0 +1,310 @@
+import build.driver
+import build.inputs
+import build.project
+import diagnostics
+import diagnostics.Abort
+// testrun_select: split from testrun.charmi.
+import diagnostics.Diagnostics
+import diagnostics.Text
+import std.collections.List
+import std.heap
+import std.mem
+import tools.testrun.TargetScope
+import tools.testrun.add
+
+// TEMP(8x): project.module_files_under (8f's row) until 8f ports it.
+/// Every `*.charmi` file below directory `d`, sorted by path (names in
+/// byte order, files before subdirectories, dot-directories skipped),
+/// appended to `out` as texts of `ds`.  An explicit stack, not recursion.
+pub fn module_files_under(
+    env: &Env,
+    ds: &mut Diagnostics,
+    d: []u8,
+    out: &mut List(Text),
+) Abort!void {
+    defer var stack = List(Text).init(ds.alloc())
+    let t0 = ds.text(d)?
+    stack.push(t0)?
+    defer var names = List(Text).init(ds.alloc())
+    defer var subs = List(Text).init(ds.alloc())
+    defer var full = List(u8).init(ds.alloc())
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? break
+        names.clear()
+        subs.clear()
+        defer var dbuf = List(u8).init(ds.alloc())
+        add(&mut dbuf, ds.get_text(dir))?
+        let listed = inputs.listdir(env, ds, dbuf.as_slice(), &mut names)?
+        if listed {
+            diagnostics.sort_texts(ds, &mut names)
+            for n in names.as_slice() {
+                full.clear()
+                add(&mut full, dbuf.as_slice())?
+                add(&mut full, "/")?
+                add(&mut full, ds.get_text(n))?
+                let nm = ds.get_text(n)
+                if driver.is_dir(env, full.as_slice()) {
+                    if not mem.starts_with(nm, ".") {
+                        let t = ds.text(full.as_slice())?
+                        subs.push(t)?
+                    }
+                } else if mem.ends_with(nm, ".charmi") and driver.is_file(env, full.as_slice()) {
+                    let t = ds.text(full.as_slice())?
+                    out.push(t)?
+                }
+            }
+            // Pushed in reverse so the first subdirectory is walked next.
+            var k = subs.len()
+            while k > 0 {
+                k -= 1
+                let s = *(subs.get(k) ?? break)
+                stack.push(s)?
+            }
+        }
+    }
+    Ok()
+}
+
+/// One test executable to build: `path` its entry file, `header` the
+/// `==> FILE <==` name, `files` the extra module files (`[from, to)` of
+/// a texts list), `entry_main` its `main` is checked, `empty` nothing to build.
+pub const Target = struct {
+    pub path: Text,
+    pub header: Text,
+    pub mut scope: TargetScope,
+    pub files_from: usize,
+    pub files_to: usize,
+    pub entry_main: bool,
+    pub empty: bool,
+}
+
+/// What `select_targets` decided.
+pub const Selected = enum { Fine, Usage(Text), Stop }
+
+pub fn new_target(path: Text, scope: TargetScope) Target {
+    Target {
+        path: path,
+        header: path,
+        scope: scope,
+        files_from: 0,
+        files_to: 0,
+        entry_main: true,
+        empty: false
+    }
+}
+
+/// `--stdlib`, else the default standard library.
+pub fn stdlib_dir(env: &Env, stdlib: ?[]u8, out: &mut List(u8)) Abort!void {
+    match stdlib {
+        Some(s) => add(out, s),
+        None => driver.default_stdlib(env, out),
+    }
+}
+
+/// The executables to build for `files` (the command line's FILE/DIR
+/// arguments), into `out`; `files_out` holds every target's extra files.
+pub fn select_targets(
+    env: &Env,
+    ds: &mut Diagnostics,
+    files: [][]u8,
+    stdlib: ?[]u8,
+    out: &mut List(Target),
+    files_out: &mut List(Text),
+) Abort!Selected {
+    defer var std_dir = List(u8).init(ds.alloc())
+    stdlib_dir(env, stdlib, &mut std_dir)?
+    select_in(env, ds, files, std_dir.as_slice(), out, files_out)
+}
+
+pub fn select_in(
+    env: &Env,
+    ds: &mut Diagnostics,
+    files: [][]u8,
+    std_dir: []u8,
+    out: &mut List(Target),
+    files_out: &mut List(Text),
+) Abort!Selected {
+    if files.len == 0 {
+        errdefer var dir = List(u8).init(ds.alloc())
+        let found = driver.abspath(".", &mut dir) and driver.find_manifest(env, &mut dir)
+        dir.deinit()
+        if not found {
+            defer var m = List(u8).init(env.allocator())
+            project.not_in_package(&mut m, "test", "a FILE or a DIR")?
+            return Ok(Selected.Usage(ds.text(m.as_slice())?))
+        }
+        // relative to the working directory, so paths print short (as charmi0's)
+        let mt = project.find_manifest(env, ds, ".")?
+        let mpath = mt?
+        defer var mp = List(u8).init(ds.alloc())
+        add(&mut mp, ds.get_text(mpath))?
+        let r = package_target(env, ds, mp.as_slice(), std_dir, files_out)?
+        return match r {
+            Some(t) => {
+                out.push(t)?
+                Ok(Selected.Fine)
+            },
+            None => Ok(Selected.Stop),
+        }
+    }
+    let first = *files.get(0)?
+    if files.len == 1 and driver.is_dir(env, first) {
+        errdefer var a = List(u8).init(ds.alloc())
+        errdefer var b = List(u8).init(ds.alloc())
+        let same = inputs.realpath(ds, first, &mut a) and
+            inputs.realpath(ds, std_dir, &mut b) and
+            a.as_slice() == b.as_slice()
+        b.deinit()
+        a.deinit()
+        if same {
+            let t = std_target(env, ds, std_dir, files_out, true)?
+            out.push(t)?
+            return Ok(Selected.Fine)
+        }
+        defer var mp = List(u8).init(ds.alloc())
+        add(&mut mp, first)?
+        add(&mut mp, "/")?
+        add(&mut mp, driver.MANIFEST_NAME)?
+        let is_pkg = driver.is_file(env, mp.as_slice())
+        if is_pkg {
+            let r = package_target(env, ds, mp.as_slice(), std_dir, files_out)?
+            return match r {
+                Some(t) => {
+                    out.push(t)?
+                    Ok(Selected.Fine)
+                },
+                None => Ok(Selected.Stop),
+            }
+        }
+        mp.deinit()
+        let m = ds.mark()
+        ds.push("`")?
+        ds.push(first)?
+        ds.push(
+            "` is neither a package (a directory with `charmi.toml`) nor the standard library (`",
+        )?
+        ds.push(std_dir)?
+        ds.push("`)")?
+        return Ok(Selected.Usage(ds.since(m)))
+    }
+    for f in files {
+        if driver.is_dir(env, f) {
+            out.clear()
+            let m = ds.mark()
+            ds.push("a DIR is tested alone: `")?
+            ds.push(f)?
+            ds.push("`")?
+            return Ok(Selected.Usage(ds.since(m)))
+        }
+        let t = ds.text(f)?
+        out.push(new_target(t, TargetScope.File))?
+    }
+    Ok(Selected.Fine)
+}
+
+/// The whole package: every module of its own roots and of `tests/`; the
+/// entry is its entry module when it has one (its `main` is then checked),
+/// else the first file.  None after the manifest's errors.
+pub fn package_target(
+    env: &Env,
+    ds: &mut Diagnostics,
+    manifest_path: []u8,
+    std_dir: []u8,
+    files_out: &mut List(Text),
+) Abort!?Target {
+    defer var sp = project.search_path_init(ds, std_dir)?
+    let before = ds.error_count()
+    let mi = project.read_manifest(env, ds, &mut sp, manifest_path, false)? ?? return Ok(None)
+    if ds.error_count() != before {
+        return Ok(None)
+    }
+    let none: [_]Text = []
+    project.make_search_path(ds, Some(mi), &mut sp, "", &none)?
+    let _ = project.add_tests_root(env, ds, &mut sp)?
+    let from = files_out.len()
+    errdefer var found = List(Text).init(ds.alloc())
+    for root in sp.roots.as_slice() {
+        let take = match root.kind {
+            project.RootKind.Package => true,
+            project.RootKind.Tests => true,
+            _ => false,
+        }
+        if not take { continue }
+        found.clear()
+        errdefer var d = List(u8).init(ds.alloc())
+        add(&mut d, ds.get_text(root.dir))?
+        module_files_under(env, ds, d.as_slice(), &mut found)?
+        d.deinit()
+        for f in found.as_slice() {
+            var dup = false
+            for k in from..files_out.len() {
+                let g = files_out[k]
+                if ds.get_text(g) == ds.get_text(f) { dup = true }
+            }
+            if not dup { files_out.push(f)? }
+        }
+    }
+    found.deinit()
+    let (has_entry, entry) = project.entry_module_file(env, ds, &sp)?
+    let dir = match sp.the_manifest() { Some(m) => m.dir, None => diagnostics.EMPTY }
+    sp.deinit()
+    var t = new_target(entry, TargetScope.Package)
+    t.files_from = from
+    t.files_to = files_out.len()
+    t.header = dir
+    if not has_entry {
+        t.entry_main = false
+        if t.files_to == from {
+            t.empty = true
+            t.path = ds.text(manifest_path)?
+        } else {
+            t.path = *files_out.get(from)?
+        }
+    }
+    Ok(Some(t))
+}
+
+/// Every std module; `tests_only` (`charmc test std`) leaves out std.llvm,
+/// which `audit std` still lists, and std.heap.cexport (phase 7g).
+pub fn std_target(
+    env: &Env,
+    ds: &mut Diagnostics,
+    std_dir: []u8,
+    files_out: &mut List(Text),
+    tests_only: bool,
+) Abort!Target {
+    errdefer var all = List(Text).init(ds.alloc())
+    module_files_under(env, ds, std_dir, &mut all)?
+    errdefer var top = List(u8).init(ds.alloc())
+    add(&mut top, std_dir)?
+    add(&mut top, "/llvm.charmi")?
+    errdefer var sub = List(u8).init(ds.alloc())
+    add(&mut sub, std_dir)?
+    add(&mut sub, "/llvm/")?
+    errdefer var cex = List(u8).init(ds.alloc())
+    add(&mut cex, std_dir)?
+    add(&mut cex, "/heap/cexport.charmi")?
+    let from = files_out.len()
+    for f in all.as_slice() {
+        let s = ds.get_text(f)
+        if tests_only and
+            (s == top.as_slice() or mem.starts_with(s, sub.as_slice()) or s == cex.as_slice()) {
+            continue
+        }
+        files_out.push(f)?
+    }
+    cex.deinit()
+    sub.deinit()
+    top.deinit()
+    all.deinit()
+    let d = ds.text(std_dir)?
+    var t = new_target(d, TargetScope.Std)
+    t.files_from = from
+    t.files_to = files_out.len()
+    t.entry_main = false
+    match files_out.get(from) {
+        Some(p) => { t.path = *p },
+        None => { t.empty = true },
+    }
+    Ok(t)
+}

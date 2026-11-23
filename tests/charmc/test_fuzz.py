@@ -212,11 +212,11 @@ fuzz "bad result param" (r: u8!u8) {
         self.assertIn("X0001", r.stderr)
 
     def test_charmc_lexer_parser_fuzz_never_panics(self) -> None:
-        src = """import ast.Ast
-import diagnostics.Abort
+        src = """import diagnostics.Abort
 import diagnostics.Diagnostics
-import lexer
-import parser
+import frontend.ast.Ast
+import frontend.lexer
+import frontend.parser
 import std.heap
 import std.mem
 import std.testing

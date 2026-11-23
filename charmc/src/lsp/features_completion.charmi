@@ -1,0 +1,1432 @@
+import build.build_options
+import build.embed
+import build.features as pkg_features
+import build.inputs
+import build.project
+import diagnostics.Abort
+import diagnostics.NONE
+import frontend.ast
+import frontend.ast.Kind
+import frontend.lexer
+import lsp.analysis
+import lsp.analysis.Analysis
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.features.add
+import lsp.features.byte
+import lsp.features.u32_of
+import lsp.features_completion_members.OTHER_PRIMS
+import lsp.features_completion_members.R_NONE
+import lsp.features_completion_members.completion_item
+import lsp.features_completion_members.completion_kind
+import lsp.features_completion_members.def_state
+import lsp.features_completion_members.dot_items
+import lsp.features_completion_members.index_in_bytes
+import lsp.features_completion_members.member_items
+import lsp.features_completion_members.prim_item
+import lsp.features_completion_members.unparen_id
+import lsp.features_decl_text.annotation_type_items
+import lsp.features_decl_text.note
+import lsp.features_decl_text.opt_node
+import lsp.features_hover.INT_NAMES
+import lsp.features_hover.hover_markdown
+import lsp.features_hover.in_comment_or_string
+import lsp.features_hover.put_hover
+import lsp.features_hover.word_at
+import lsp.features_hover_syntax.starts_at
+import lsp.features_signature.annotation_at
+import lsp.features_signature.annotation_field
+// features_completion: split from features.charmi.
+import lsp.index
+import lsp.index.Index
+import lsp.index_declare
+import lsp.index_walk
+import lsp.jsonrpc
+import sema.macros
+import sema.reflect
+import sema.types
+import sema.types_preds.is_option
+import sema.unit_symbols
+import std.collections.List
+import std.collections.StaticMap
+import std.mem
+import support.ids
+import support.ids.TypeId
+
+pub fn documents_strip(s: []u8) []u8 { index.strip(s) }
+
+/// The builtins completed after `@`: name, signature, what it does.
+pub const BUILTINS: [_]([]u8, []u8, []u8) = [
+    ("bit_cast", "@bit_cast(T, x)", "reinterpret the bits of plain data as `T` (unsafe)"),
+    (
+        "set_eval_quota",
+        "@set_eval_quota(n)",
+        "raise the comptime eval quota of this evaluation to `n`",
+    ),
+    ("comptime_alloc", "@comptime_alloc(T, n) *mut T", "allocate `n` cells of comptime memory"),
+    ("comptime_free", "@comptime_free(p)", "free a `@comptime_alloc` block"),
+    (
+        "comptime_slice",
+        "@comptime_slice(p, n) []T",
+        "a slice over `n` written cells of a comptime block",
+    ),
+    (
+        "type_of",
+        "@type_of(e) type",
+        "the type of `e`, checked without evaluating it: nothing is moved or borrowed",
+    ),
+    (
+        "call",
+        "@call(f, args)",
+        "call `f` with the elements of the tuple `args` as its arguments: `@call(f, (a, b))` is `f(a, b)` (decision fn-type-reflection)",
+    ),
+    (
+        "This",
+        "@This() type",
+        "the innermost enclosing `struct` / `enum` type, like `Self` (spec 6.3)",
+    ),
+    (
+        "compile_error",
+        "@compile_error(msg) never",
+        "fail compilation with `msg` when evaluated: in a taken `comptime if` branch or a used instance",
+    ),
+    (
+        "compile_warning",
+        "@compile_warning(msg) void",
+        "warn with `msg` (C0006) when evaluated; from library code the warning is reported at the user's call that reached it",
+    ),
+    (
+        "compile_error_at",
+        "@compile_error_at(at, msg, help?) never",
+        "fail compilation with `msg` (and the optional `help` line, shown as `= help: ..`) at `at` -- a token's or node's `Span` (`@caller_span()`: the caller's), so a macro or a function reports in the caller's code, or a `T.fields` / `T.variants` row or a type, so library code reports at the user's field, variant or declaration, or `&xs[i]`, at the element of a comptime array literal that wrote it -- when comptime code evaluates it (spec 6.4)",
+    ),
+    (
+        "caller_span",
+        "@caller_span() Span",
+        "comptime only: the span of the call that reached the function being checked (in the standard library, the user's call into it), for `comptime @compile_error_at(@caller_span(), msg)`",
+    ),
+    (
+        "in_comptime",
+        "@in_comptime() bool",
+        "true while the compiler evaluates this code at compile time, false in the program: `if @in_comptime() { pure Charmi } else { extern call }`; the program's code has no branch and no comptime path (decision in-comptime)",
+    ),
+    (
+        "embed_file",
+        "@embed_file(\"path\") &[N]u8",
+        "the bytes of a file, read by the compiler, as a constant: the path is a string literal relative to this file's directory, inside its source root (spec 6.1)",
+    ),
+    (
+        "embed_dir",
+        "@embed_dir(\"path\", include = [..], exclude = [..], hidden = true) std.embed.Dir",
+        "the files below a directory, read by the compiler, as a constant `std.embed.Dir`: sorted by path, each with its bytes and sha256; the path is a string literal relative to this file's directory, inside its package; dot-files and editor backups are left out unless `hidden = true` (spec 6.1)",
+    ),
+]
+
+/// Item attributes: hover on `@name` and completion after `@`.
+pub const ATTRIBUTES = StaticMap([]u8, ([]u8, []u8)).init(&[
+    (
+        "unit_symbol",
+        (
+            "@unit_symbol(\"ft\")",
+            "the symbol of this unit after `in`: `f64 in ft/s` in this module and the modules that import it (decision si-unit-symbols)",
+        ),
+    ),
+    (
+        "doc",
+        (
+            "@doc(\"text\")",
+            "the doc of the declaration after it, as a `///` comment is (`///` lines are sugar for it); one string literal; a macro splices `meta.lit(text)`: `quote { @doc($d) .. }`",
+        ),
+    ),
+    (
+        "repr",
+        (
+            "@repr(c) / @repr(c, packed)",
+            "C layout for a struct or union type expression: fields in declaration order with C padding; `packed` drops padding (alignment 1) and forbids references to its fields (T0603); on an enum with a tag type and no payloads (`@repr(c) enum(i32) { A = 1 }`) the stored tag is the discriminant, C's enum (spec 7.2)",
+        ),
+    ),
+    (
+        "audited",
+        (
+            "@audited(\"reason\") fn",
+            "the author vouches for this function, in words `charmc audit` lists; `--deny-audited` rejects it outside `[audit] allow_unsafe` (F0004)",
+        ),
+    ),
+    (
+        "export",
+        (
+            "@export(\"symbol\") pub fn",
+            "export a `pub fn` under a C symbol with the C ABI, callable from C on any thread; FFI-safe signature (spec 7.2)",
+        ),
+    ),
+    (
+        "link",
+        (
+            "@link(\"name\")",
+            "link the C library `name` (`-lname`), once per program in first-seen order (spec 7.2)",
+        ),
+    ),
+    (
+        "release",
+        (
+            "@release",
+            "the method `defer let x = e` calls to release `x` at every exit; one per type, `fn name(self: Self)` (spec 4.6, D-defer-let)",
+        ),
+    ),
+    (
+        "recursive",
+        (
+            "@recursive(max_depth = N)",
+            "allow recursion through this function: depth checked at run time, `!T` return (spec 5.5)",
+        ),
+    ),
+    (
+        "result_below",
+        (
+            "@result_below(s) pub fn",
+            "std only: the `Some` payload of the `?usize` result is below `s.len` for the slice parameter `s` (range analysis)",
+        ),
+    ),
+    (
+        "stack_hint",
+        (
+            "@stack_hint(bytes)",
+            "the stack bytes an extern function needs, for the static stack bound (P0202)",
+        ),
+    ),
+    ("satisfies", ("@satisfies(I, ..)", "declare that a type satisfies interfaces; checked here")),
+    ("not_send", ("@not_send", "values of this type may not cross threads (spec 7.4)")),
+    (
+        "annotation",
+        (
+            "@annotation pub const name = struct { .. }",
+            "marks a struct as an annotation type: its values are written `@name(field = value)` on fields, variants and types, and read with `f.annotation(name)` (spec 7.6)",
+        ),
+    ),
+    (
+        "not_sync",
+        (
+            "@not_sync",
+            "values may move to another thread, but `&T` may not be shared between threads: for an unsafe wrapper whose `&self` methods are not thread-safe (spec 7.4, decisions sync-opt-out)",
+        ),
+    ),
+    (
+        "from",
+        (
+            "@from Variant(E) / @from(E, ..) Variant",
+            "on an enum variant: `?` and `Err(e)` lift an `E` error into this variant; `@from(None)`: `?` on an option turns `None` into it",
+        ),
+    ),
+    ("target_features", ("@target_features(\"..\")", "CPU features this function may use")),
+    (
+        "noescape",
+        (
+            "@noescape name: T",
+            "a parameter promise: the function (or every implementation of an interface member) does not keep the argument beyond the call; checked (B0103), and calls through `dyn` rely on it (spec 4.4)",
+        ),
+    ),
+    (
+        "escapes",
+        (
+            "@escapes name: T",
+            "a parameter reservation: callers keep the argument borrowed as if the function kept it, whatever the body does now (spec 4.4)",
+        ),
+    ),
+])
+
+pub const REPR_ARGS: [_]([]u8, []u8) = [
+    ("c", "C layout: declaration order, C padding and alignment"),
+    ("packed", "with `c`: no padding, alignment 1; field references are refused (T0603)"),
+]
+
+pub fn put_doc_item(
+    label: []u8,
+    kind: u64,
+    detail: []u8,
+    doc: []u8,
+    sort: []u8,
+    first: bool,
+    out: &mut List(u8),
+) Abort!void {
+    if not first { add(out, ",")? }
+    add(out, "{\"label\":")?
+    jsonrpc.put_str(out, label)?
+    add(out, ",\"kind\":")?
+    jsonrpc.put_u64(out, kind)?
+    add(out, ",\"detail\":")?
+    jsonrpc.put_str(out, detail)?
+    add(out, ",\"documentation\":")?
+    jsonrpc.put_str(out, doc)?
+    errdefer var st = out.new_like()
+    add(&mut st, sort)?
+    add(&mut st, label)?
+    add(out, ",\"sortText\":")?
+    jsonrpc.put_str(out, st.as_slice())?
+    st.deinit()
+    add(out, "}")
+}
+
+pub fn builtin_items(out: &mut List(u8)) Abort!void {
+    var first = true
+    for b in &BUILTINS {
+        let (n, sig, doc) = b
+        put_doc_item(n, 3, sig, doc, "0", first, out)?
+        first = false
+    }
+    for b in ATTRIBUTES {
+        let (n, (sig, doc)) = b
+        put_doc_item(n, 14, sig, doc, "1", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+/// `at` is inside the parentheses of a `@repr(` on its line.
+pub fn in_repr_args(text: []u8, at: usize) bool { in_open_args(text, at, "@repr(") }
+
+/// `at` is inside the argument list that `opener` (ending in `(`) starts
+/// earlier on the same line, not yet closed.
+pub fn in_open_args(text: []u8, at: usize, opener: []u8) bool {
+    var ls = if at > text.len { text.len } else { at }
+    while ls > 0 and byte(text, ls -% 1) != 10 { ls -%= 1 }
+    let line = text.slice(ls, if at > text.len { text.len } else { at }) ?? ""
+    let n = opener.len
+    var k = line.len
+    var found = false
+    while k >= n {
+        if mem.starts_with(line.slice(k -% n, line.len) ?? "", opener) {
+            found = true
+            break
+        }
+        k -%= 1
+    }
+    if not found { return false }
+    mem.index_of(line.slice(k, line.len) ?? "", 41).is_none()
+}
+
+/// The options of `distinct(.x)` (D-1700, D-1701, D-3110).
+pub const DISTINCT_OPTIONS: [_]([]u8, []u8) = [
+    ("additive", "`+` and `-` of two values, unary `-`, `*` and `/` by the base type"),
+    ("all", "every operator and method of the base type"),
+    (
+        "niche",
+        "`.niche` (the base's `MAX`) or `.niche = N`: a value that is never valid, so `?T` takes no extra space",
+    ),
+    ("scale", "`.scale = Seconds / 1000`: a multiple of another unit, converted with `x.to(U)`"),
+]
+
+/// The cursor (`j`, the start of the word being typed) is in the unit of
+/// `f64 in m/s`: after `in` that follows a number type, past symbols, `*`,
+/// `/`, `^`, powers and parentheses (decision si-unit-symbols).
+pub fn after_unit_in(text: []u8, j: usize) bool {
+    var start = j
+    while start > 0 and is_unit_text_byte(byte(text, start -% 1)) { start -%= 1 }
+    // The last ` in ` of `text[start..j]`, then the word before it.
+    var k = j
+    while k >= start +% 4 {
+        if text.slice(k -% 4, k) is Some(w) and w == " in " {
+            // `(f64 in m) / x`: the unit ended at a `)` it did not open.
+            if closes_more_than_opens(text, k, j) { return false }
+            var b = k -% 4
+            while b > start and byte(text, b -% 1) == b' ' { b -%= 1 }
+            var a = b
+            while a > start and index_walk.is_ident(byte(text, a -% 1)) { a -%= 1 }
+            // `f64 in m`, or the value `3.0 in m`.
+            let base = text.slice(a, b) ?? ""
+            return ast.is_number_type_name(base) or
+                (base.len > 0 and byte(base, 0) >= b'0' and byte(base, 0) <= b'9')
+        }
+        k -%= 1
+    }
+    false
+}
+
+/// Hover on a symbol after `in` (`m`, `kN`, `µs`, a user's `nmi`): the unit
+/// it names and its definition (decision si-unit-symbols); its span.
+pub fn unit_symbol_hover(text: []u8, off: u32, md: &mut List(u8)) Abort!?(u32, u32) {
+    var s = off as usize
+    while s > 0 and is_symbol_byte(byte(text, s -% 1)) { s -%= 1 }
+    var e = off as usize
+    while e < text.len and is_symbol_byte(byte(text, e)) { e +%= 1 }
+    if s == e or in_comment_or_string(text, off) or not after_unit_in(text, s) { return Ok(None) }
+    let w = text.slice(s, e) ?? return Ok(None)
+    // `s^2`: a power is no symbol.
+    if byte(w, 0) >= b'0' and byte(w, 0) <= b'9' { return Ok(None) }
+    defer var code = md.new_like()
+    defer var notes = md.new_like()
+    if not unit_symbols.describe(w, &mut code, &mut notes)? {
+        let decl = user_unit_decl(text, w) ?? return Ok(None)
+        add(&mut code, decl)?
+        add(&mut notes, "`@unit_symbol(\"")?
+        add(&mut notes, w)?
+        add(&mut notes, "\")` gives this unit its symbol (decision si-unit-symbols).")?
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    Ok(Some((s.truncate(u32), e.truncate(u32))))  // `off` is a u32
+}
+
+// A byte of a unit symbol: a name, or the micro sign of `µs`.
+pub fn is_symbol_byte(c: u8) bool { index_walk.is_ident(c) or c >= 0x80 }
+
+// The declaration after `@unit_symbol("sym")` in `text`, its first line.
+pub fn user_unit_decl(text: []u8, sym: []u8) ?[]u8 {
+    let attr = "@unit_symbol(\""
+    var i: usize = 0
+    while i +% attr.len < text.len {
+        let rest = text.slice(i, text.len) ?? return None
+        let at = mem.index_of(rest, b'@') ?? return None
+        i +%= at
+        let tail = text.slice(i, text.len) ?? return None
+        i +%= 1
+        if not mem.starts_with(tail, attr) { continue }
+        let after = tail.slice(attr.len, tail.len) ?? return None
+        if not mem.starts_with(after, sym) { continue }
+        let close = after.slice(sym.len, after.len) ?? return None
+        if not mem.starts_with(close, "\")") { continue }
+        // The line after the attribute's line.
+        let nl = mem.index_of(close, b'\n') ?? return None
+        let decl = close.slice(nl +% 1, close.len) ?? return None
+        let end = mem.index_of(decl, b'\n') ?? decl.len
+        return Some(trim_blank(decl.slice(0, end) ?? decl))
+    }
+    None
+}
+
+// `s` without its leading spaces.
+pub fn trim_blank(s: []u8) []u8 {
+    var i: usize = 0
+    while i < s.len and byte(s, i) == b' ' { i +%= 1 }
+    s.slice(i, s.len) ?? s
+}
+
+// Whether `text[a..b]` has a `)` with no `(` before it.
+pub fn closes_more_than_opens(text: []u8, a: usize, b: usize) bool {
+    var depth: usize = 0
+    for i in a..b {
+        let c = byte(text, i)
+        if c == b'(' { depth +%= 1 }
+        if c == b')' {
+            if depth == 0 { return true }
+            depth -%= 1
+        }
+    }
+    false
+}
+
+// A byte of `f64 in kg*m/s^-2` or of the code before it on the line.
+pub fn is_unit_text_byte(c: u8) bool {
+    index_walk.is_ident(c) or
+        c == 32 or
+        c == b'*' or
+        c == b'/' or
+        c == b'^' or
+        c == b'-' or
+        c == b'(' or
+        c == b')' or
+        c >= 0x80
+}
+
+/// The SI symbols of `f64 in m/s` (decision si-unit-symbols), and the
+/// prefixed ones of the prefix `typed` starts with (`kN` after `k`, decision
+/// si-unit-prefixes).
+pub fn unit_symbol_items(typed: []u8, out: &mut List(u8)) Abort!void {
+    var first = true
+    defer var detail = out.new_like()
+    defer var doc = out.new_like()
+    var i: usize = 0
+    while unit_symbols.symbols(i) is Some(row) {
+        let (sym, unit) = row
+        detail.clear()
+        add(&mut detail, "std.units.")?
+        add(&mut detail, unit)?
+        doc.clear()
+        add(&mut doc, "The SI symbol of `std.units.")?
+        add(&mut doc, unit)?
+        add(&mut doc, "`: `f64 in ")?
+        add(&mut doc, sym)?
+        add(&mut doc, "` is that unit.")?
+        put_doc_item(sym, 11, detail.as_slice(), doc.as_slice(), "0", first, out)?
+        first = false
+        i +%= 1
+    }
+    defer var label = out.new_like()
+    i = 0
+    while unit_symbols.prefixed_symbol(typed, i) is Some((prefix, root)) {
+        label.clear()
+        add(&mut label, prefix)?
+        add(&mut label, root)?
+        detail.clear()
+        doc.clear()
+        if not unit_symbols.describe(label.as_slice(), &mut detail, &mut doc)? {
+            return Err(Abort.Internal)
+        }
+        // `kN: std.units.Newtons * 1000` without the `kN: ` hover shows.
+        let unit = detail.as_slice().slice(label.len() +% 2, detail.len()) ?? detail.as_slice()
+        put_doc_item(label.as_slice(), 11, unit, doc.as_slice(), "1", first, out)?
+        first = false
+        i +%= 1
+    }
+    Ok()
+}
+
+pub fn distinct_option_items(out: &mut List(u8)) Abort!void {
+    var first = true
+    defer var d = out.new_like()
+    for r in &DISTINCT_OPTIONS {
+        let (n, doc) = r
+        d.clear()
+        add(&mut d, "distinct(.")?
+        add(&mut d, n)?
+        add(&mut d, ")")?
+        put_doc_item(n, 14, d.as_slice(), doc, "0", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+pub fn repr_arg_items(out: &mut List(u8)) Abort!void {
+    var first = true
+    defer var d = out.new_like()
+    for r in &REPR_ARGS {
+        let (n, doc) = r
+        d.clear()
+        add(&mut d, "@repr(")?
+        add(&mut d, n)?
+        add(&mut d, ")")?
+        put_doc_item(n, 14, d.as_slice(), doc, "0", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+/// The hover of an attribute `@name` whose name is under `off`: (start, end, sig, doc).
+pub fn attribute_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
+    let (s, e) = word_at(text, off) ?? return None
+    if s == 0 or byte(text, (s -% 1) as usize) != 64 { return None }
+    if in_comment_or_string(text, off) { return None }
+    let w = text.slice(s as usize, e as usize) ?? ""
+    let (sig, doc) = ATTRIBUTES.get(w) ?? return None
+    Some((s -% 1, e, sig, doc))
+}
+
+/// The reflection members of a type value, less the names in `hidden`
+/// (`\n`-separated); `which`: 0 spec, 1 int, 2 float, 3 all, 4 those of
+/// spec 3.2 and those that apply to `of_type` (`ts`; a type constant).
+pub fn reflect_items(hidden: []u8, which: u8, first0: bool, out: &mut List(u8)) Abort!void {
+    reflect_items_of(None, None, hidden, which, first0, out)
+}
+
+pub fn reflect_items_of(
+    ts: ?&types.Types,
+    of_type: ?TypeId,
+    hidden: []u8,
+    which: u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!void {
+    defer var why = out.new_like()
+    var first = first0
+    var k: usize = 0
+    defer var doc = out.new_like()
+    defer var key = out.new_like()
+    for name in &reflect.MEMBERS {
+        let i = k
+        k +%= 1
+        key.clear()
+        add(&mut key, "\n")?
+        add(&mut key, name)?
+        add(&mut key, "\n")?
+        if index_in_bytes(hidden, key.as_slice()) { continue }
+        let spec = has_name(&reflect.SPEC_MEMBERS, name)
+        let every = name == "copyable" or name == "send" or name == "sync"
+        let applies = match ts {
+            Some(t) => if of_type is Some(ot) {
+                reflect.applies(t, name, ot, &mut why)?
+                why.len() == 0
+            } else {
+                false
+            },
+            None => false,
+        }
+        if not every and
+            (name == "result" or name == "params") and
+            of_type.is_some() and
+            not applies {
+            continue
+        }
+        if not every {
+            if which == 4 and not spec and not applies { continue }
+            if which == 0 and not spec { continue }
+            if which == 1 and not spec and not has_name(&reflect.INT_MEMBERS, name) { continue }
+            if which == 2 and not spec and not has_name(&reflect.FLOAT_MEMBERS, name) { continue }
+        }
+        var detail: []u8 = match reflect.MEMBER_TYPES.get(i) { Some(t) => *t, None => "" }
+        if which == 2 and has_name(&reflect.FLOAT_MEMBERS, name) { detail = "f32 or f64" }
+        if name == "has" { detail = "has(name: []u8) bool" }
+        let d0: []u8 = match reflect.MEMBER_DOCS.get(i) { Some(t) => *t, None => "" }
+        let where_: []u8 = if name == "copyable" {
+            "type reflection"
+        } else if name == "send" or name == "sync" or name == "result" {
+            "type reflection"
+        } else if name == "params" {
+            "type reflection (decision fn-type-reflection)"
+        } else if not spec {
+            "type reflection"
+        } else {
+            "type reflection (spec 3.2)"
+        }
+        doc.clear()
+        if d0.len > 0 {
+            add(&mut doc, d0)?
+            add(&mut doc, " -- ")?
+        }
+        add(&mut doc, where_)?
+        put_doc_item(name, 10, detail, doc.as_slice(), "2", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+pub fn has_name(xs: [][]u8, w: []u8) bool {
+    for x in xs { if x == w { return true } }
+    false
+}
+
+/// The built-in methods of integer and float values (phase 5g, D-268): name, signature, doc, receiver kinds.
+pub const NUMERIC_METHODS: [_]([]u8, []u8, []u8, []u8) = [
+    (
+        "bit_cast",
+        "bit_cast(U) U",
+        "the bits of an integer or float read as an integer or float `U` of the same size; safe, every bit pattern is valid (spec 9.6)",
+        "int float",
+    ),
+    ("truncate", "truncate(U) U", "wraps modulo 2^bits(U) (spec 5.2)", "int"),
+    ("checked_add", "checked_add(b) ?T", "None on overflow (spec 5.2)", "int"),
+    ("checked_sub", "checked_sub(b) ?T", "None on overflow (spec 5.2)", "int"),
+    ("checked_mul", "checked_mul(b) ?T", "None on overflow (spec 5.2)", "int"),
+    ("checked_div", "checked_div(b) ?T", "None for 0 and for MIN / -1 (spec 5.2)", "int"),
+    ("checked_rem", "checked_rem(b) ?T", "None for 0 and for MIN % -1 (spec 5.2)", "int"),
+    ("saturating_add", "saturating_add(b) T", "clamps at the type's bounds", "int"),
+    ("saturating_sub", "saturating_sub(b) T", "clamps at the type's bounds", "int"),
+    ("saturating_mul", "saturating_mul(b) T", "clamps at the type's bounds", "int"),
+    ("shl_wrapping", "shl_wrapping(n) T", "shifts by `n` masked to the bit width", "int"),
+    ("shr_wrapping", "shr_wrapping(n) T", "shifts by `n` masked to the bit width", "int"),
+    ("min", "min(b) T", "the smaller operand", "int"),
+    ("max", "max(b) T", "the larger operand", "int"),
+    ("clamp", "clamp(lo, hi) T", "limited to [lo, hi]", "int"),
+]
+
+pub const NUMERIC_STATICS: [_]([]u8, []u8, []u8, []u8) = [
+    (
+        "try_from",
+        "try_from(x) ?U",
+        "`x` as a `U`, None unless exactly representable; integers and floats",
+        "int float",
+    ),
+    (
+        "round_from",
+        "round_from(x) F",
+        "an integer or float rounded to the nearest `F` (ties to even, overflow to infinity); never fails",
+        "float",
+    ),
+]
+
+pub fn has_kind(kinds: []u8, k: []u8) bool {
+    var a: usize = 0
+    var i: usize = 0
+    while i <= kinds.len {
+        if i == kinds.len or byte(kinds, i) == b' ' {
+            if (kinds.slice(a, i) ?? "") == k { return true }
+            a = i +% 1
+        }
+        i +%= 1
+    }
+    false
+}
+
+/// `x.bit_cast(u32)` (methods of a value) or `u8.try_from(x)` (statics of
+/// the type `ty_name`): the items for an "int" or "float" receiver.
+pub fn numeric_items(
+    kind: []u8,
+    statics: bool,
+    ty_name: []u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var first = first0
+    defer var d = out.new_like()
+    if statics {
+        for x in &NUMERIC_STATICS {
+            let (n, sig, doc, kinds) = x
+            if not has_kind(kinds, kind) { continue }
+            d.clear()
+            add(&mut d, ty_name)?
+            add(&mut d, ".")?
+            add(&mut d, sig)?
+            put_doc_item(n, 3, d.as_slice(), doc, "1", first, out)?
+            first = false
+        }
+    } else {
+        method_items(&NUMERIC_METHODS, kind, first, out)?
+    }
+    Ok()
+}
+
+/// The items of the methods in `table` (name, signature, doc, receiver
+/// kinds) whose kinds include `kind`.
+pub fn method_items(
+    table: []([]u8, []u8, []u8, []u8),
+    kind: []u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!void {
+    var first = first0
+    for x in table {
+        let (n, sig, doc, kinds) = x
+        if not has_kind(kinds, kind) { continue }
+        put_doc_item(n, 2, sig, doc, "1", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+/// The built-in methods of `?T` and `E!T` values (D-095, D-1771): name,
+/// signature, doc, receiver kinds.
+pub const VARIANT_METHODS: [_]([]u8, []u8, []u8, []u8) = [
+    ("is_some", "is_some() bool", "true for `Some(..)`", "option"),
+    ("is_none", "is_none() bool", "true for `None`", "option"),
+    ("is_ok", "is_ok() bool", "true for `Ok(..)`", "result"),
+    ("is_err", "is_err() bool", "true for `Err(..)`", "result"),
+    ("map", "map(f) ?U / E!U", "`f` applied to the `Some` / `Ok` payload", "option result"),
+    ("map_err", "map_err(f) F!T", "`f` applied to the `Err` payload", "result"),
+    (
+        "ok_or",
+        "ok_or(e) E!T",
+        "`Ok(x)` for `Some(x)`, `Err(e)` for `None`; `e` is evaluated first and must be free",
+        "option",
+    ),
+    (
+        "ok_or_else",
+        "ok_or_else(f) E!T",
+        "as `ok_or`, with the error made by `f()` only for `None`",
+        "option",
+    ),
+    (
+        "as_ref",
+        "as_ref() ?&T",
+        "the payload borrowed, or None; the option stays where it is",
+        "option",
+    ),
+    (
+        "as_mut",
+        "as_mut() ?&mut T",
+        "the payload borrowed mutably (the option is a `var` place)",
+        "option",
+    ),
+    ("ok", "ok() ?T", "the `Ok` payload, or None; the error (free) is dropped", "result"),
+    ("err", "err() ?E", "the `Err` payload, or None; the value (free) is dropped", "result"),
+    (
+        "consume",
+        "consume(f) void",
+        "`f(x)` for `Some(x)`, nothing for `None`; `f` takes the payload by value",
+        "option",
+    ),
+    (
+        "or_dispose",
+        "or_dispose() E!T",
+        "on a hand-back `(E, B)!T`: the handed-back `B` released with its `deinit()`, keeping `E`",
+        "result",
+    ),
+    (
+        "or_else_back",
+        "or_else_back(f) E!T",
+        "on a hand-back `(E, B)!T`: `f(back)` releases the handed-back value, keeping `E`",
+        "result",
+    ),
+]
+
+/// Hover on `bit_cast` in `x.bit_cast(u32)`, on `ok_or` in `o.ok_or(e)`, on `try_from` in
+/// `i32.try_from(f)` and on `round_from`: (start, end, signature, doc).
+pub fn builtin_method_at(text: []u8, off: u32) ?(u32, u32, []u8, []u8) {
+    let (s, e) = word_at(text, off) ?? return None
+    var k = s
+    while k > 0 and (byte(text, (k -% 1) as usize) == b' ' or byte(text, (k -% 1) as usize) == 9) {
+        k -%= 1
+    }
+    if k == 0 or byte(text, (k -% 1) as usize) != b'.' { return None }
+    let w = text.slice(s as usize, e as usize) ?? ""
+    for x in &NUMERIC_STATICS {
+        let (n, sig, doc, _) = x
+        if n == w { return Some((s, e, sig, doc)) }
+    }
+    for x in &NUMERIC_METHODS {
+        let (n, sig, doc, _) = x
+        if n == w { return Some((s, e, sig, doc)) }
+    }
+    for x in &VARIANT_METHODS {
+        let (n, sig, doc, _) = x
+        if n == w { return Some((s, e, sig, doc)) }
+    }
+    None
+}
+
+/// Phase 4e (spec 6.4, D-170..D-176): the built-in types of macros, for
+/// hover (a user declaration of the same name wins: it has an occurrence).
+pub const META_DOCS = StaticMap([]u8, []u8).init(&[
+    ("Tokens", "a token tree (comptime only): a sequence of `TokenTree`s, made by `quote { ... }`"),
+    (
+        "Ast",
+        "`Ast(K)`: a parsed piece of code of the `AstKind` `K` (comptime only), made by `toks.parse(K)` or the `std.meta.ast` constructors",
+    ),
+    (
+        "AstKind",
+        "the kinds of code `Tokens.parse` makes: `Expr`, `Stmt`, `Block`, `Item`, `Type`, `Pattern`",
+    ),
+    ("Token", "one token of a `Tokens` value (comptime only)"),
+    (
+        "Group",
+        "a delimited group of a `Tokens` value (comptime only): `()`, `[]`, `{}`, or the invisible group of an `Ast(K)` splice (`Delimiter.None`)",
+    ),
+    (
+        "TokenTree",
+        "`enum { Token(Token), Group(Group) }` (comptime only): one element of a `Tokens` value",
+    ),
+    (
+        "TokenKind",
+        "`enum { Ident, Keyword, Int, Float, Str, Char, Punct, Builtin }`: the kind of a `Token`",
+    ),
+    ("Delimiter", "`enum { Brace, Paren, Bracket, None }`: the delimiter of a `Group`"),
+    ("Span", "where code came from (comptime only): file, line and column"),
+    (
+        "ParseError",
+        "`struct { span: Span, message: []u8 }` (comptime only): why `Tokens.parse` failed",
+    ),
+    (
+        "NodeKind",
+        "the syntax class of an `Ast(K)` node: `Binary`, `Call`, `Name`, `Let`, `FnDecl`, ... (one per class of `charmi0/ast.py`)",
+    ),
+    (
+        "AstChild",
+        "`enum { Expr(Ast(.Expr)), Stmt(Ast(.Stmt)), Block(Ast(.Block)), Item(Ast(.Item)), Type(Ast(.Type)), Pattern(Ast(.Pattern)) }` (comptime only): one of `node.children`",
+    ),
+    (
+        "CallNode",
+        "`struct { callee: Ast(.Expr), args: []Ast(.Expr) }` (comptime only): `node.as_call()`",
+    ),
+    (
+        "BinaryNode",
+        "`struct { op: Token, lhs: Ast(.Expr), rhs: Ast(.Expr) }` (comptime only): `node.as_binary()`",
+    ),
+    ("FieldNode", "`struct { base: Ast(.Expr), name: Token }` (comptime only): `node.as_field()`"),
+])
+
+pub const AST_KIND_NAMES: [_][]u8 = ["Expr", "Stmt", "Block", "Item", "Type", "Pattern"]
+
+pub fn meta_doc(w: []u8) ?[]u8 {
+    META_DOCS.get(w)
+}
+
+/// (name, type or signature, is a method) of the API of code type `name`, into `out`.
+pub fn meta_members(name: []u8, out: &mut List(([]u8, []u8, bool))) Abort!void {
+    match name {
+        "Tokens" => {
+            for m in &macros.TOKENS_METHODS {
+                let (n, t) = m
+                out.push((n, t, true))?
+            }
+        },
+        "Token" => {
+            for f in &macros.TOKEN_FIELDS {
+                let (n, t) = f
+                out.push((n, t, false))?
+            }
+            out.push(("to_text", "fn to_text(self: &Self) []u8", true))?
+        },
+        "Group" => {
+            for f in &macros.GROUP_FIELDS {
+                let (n, t) = f
+                out.push((n, t, false))?
+            }
+            out.push(("to_text", "fn to_text(self: &Self) []u8", true))?
+        },
+        "Span" => {
+            for f in &macros.SPAN_FIELDS {
+                let (n, t) = f
+                out.push((n, t, false))?
+            }
+        },
+        "Ast" => {
+            for f in &macros.AST_FIELDS {
+                let (n, t) = f
+                out.push((n, t, false))?
+            }
+            for m in &macros.AST_METHODS {
+                let (n, t) = m
+                out.push((n, t, true))?
+            }
+        },
+        _ => {},
+    }
+    Ok()
+}
+
+pub fn meta_hover(name: []u8, doc: []u8, md: &mut List(u8)) Abort!void {
+    defer var notes = md.new_like()
+    add(&mut notes, doc)?
+    add(&mut notes, " (spec 6.4)")?
+    errdefer var ms = List(([]u8, []u8, bool)).init(md.alloc)
+    meta_members(name, &mut ms)?
+    if ms.len() > 0 {
+        add(&mut notes, "  \nmembers:")?
+        for m in ms.as_slice() {
+            let (n, t, is_m) = m
+            add(&mut notes, "\n- `")?
+            if is_m {
+                add(&mut notes, t)?
+            } else {
+                add(&mut notes, n)?
+                add(&mut notes, ": ")?
+                add(&mut notes, t)?
+            }
+            add(&mut notes, "`")?
+        }
+    }
+    ms.deinit()
+    hover_markdown(if name == "Ast" { "Ast(K)" } else { name }, notes.as_slice(), None, md)?
+    Ok()
+}
+
+/// The `META_DOCS` key of a code type (`Ast` for any `Ast(K)`), else "".
+pub fn meta_type_name(an: &Analysis, t: ?TypeId) []u8 {
+    let ty = t ?? return ""
+    let p = &an.res.sema ?? return ""
+    match p.ts.kind(ty) {
+        types.Ty.Ast(_) => "Ast",
+        types.Ty.Meta(i) => if i == 0 {
+            "Tokens"
+        } else if i == 1 {
+            "Token"
+        } else if i == 2 {
+            "Group"
+        } else {
+            "Span"
+        },
+        _ => "",
+    }
+}
+
+/// The code type of the receiver before the `.` at `dot`, or "" (phase 4e).
+pub fn receiver_meta_type(an: &Analysis, ix: &Index, text: []u8, dot: u32, off: u32) Abort![]u8 {
+    var j = dot as usize
+    while j > 0 and
+        (byte(text, j - 1) == b' ' or
+            byte(text, j - 1) == 9 or
+            byte(text, j - 1) == 13 or
+            byte(text, j - 1) == 10) {
+        j -= 1
+    }
+    if j > 0 and index.type_at(ix, u32_of(j - 1)) is Some((_, e, ty, _)) and (e as usize) == j {
+        let n = meta_type_name(an, Some(ty))
+        if n.len > 0 { return Ok(n) }
+    }
+    let (ws, we) = word_at(text, u32_of(j -% 1)) ?? return Ok("")
+    if (we as usize) != j { return Ok("") }
+    if ws > 0 and byte(text, (ws -% 1) as usize) == b'.' { return Ok("") }
+    let w = text.slice(ws as usize, we as usize) ?? ""
+    errdefer var locals = List(u32).init(ix.pool.alloc)
+    index.visible_locals(ix, off, &mut locals)?
+    var found = NONE
+    for l in locals.as_slice() { if ix.name(l) == w { found = l } }
+    locals.deinit()
+    let x = *(ix.def(found) ?? return Ok(""))
+    var name = meta_type_name(an, x.hir_ty)
+    if name.len == 0 and x.type_node != NONE {
+        let te = unparen_id(&an.res, opt_node(x.type_node))
+        match an.res.ast.get(te ?? ast.NodeId { i: ids.NodeId.from(0) }) {
+            Some(n) => match &n.kind {
+                Kind.Name(nm) => {
+                    let id = an.res.ast.name(nm.ident)
+                    if meta_doc(id).is_some() { name = id }
+                },
+                Kind.Call(c) => match unparen_id(&an.res, Some(c.callee)) {
+                    Some(uid) => match an.res.ast.get(uid) {
+                        Some(cn) => match &cn.kind {
+                            Kind.Name(nm) => if an.res.ast.name(nm.ident) == "Ast" { name = "Ast" },
+                            _ => {},
+                        },
+                        None => {},
+                    },
+                    None => {},
+                },
+                _ => {},
+            },
+            None => {},
+        }
+    }
+    if name is "Tokens" | "Token" | "Group" | "Span" | "Ast" {
+        return Ok(name)
+    }
+    Ok("")
+}
+
+pub fn meta_items(name: []u8, out: &mut List(u8)) Abort!void {
+    defer var ms = List(([]u8, []u8, bool)).init(out.alloc)
+    meta_members(name, &mut ms)?
+    var first = true
+    for m in ms.as_slice() {
+        let (n, t, is_m) = m
+        put_doc_item(n, if is_m { 2 } else { 10 }, t, "spec 6.4", "1", first, out)?
+        first = false
+    }
+    Ok()
+}
+
+/// Completion items for the variants `names` of the built-in enum `enum_name` (`AstKind`, `TypeKind`).
+pub fn builtin_variant_items(enum_name: []u8, names: [][]u8, out: &mut List(u8)) Abort!void {
+    var first = true
+    defer var d = out.new_like()
+    for k in names {
+        if not first { add(out, ",")? }
+        first = false
+        d.clear()
+        add(&mut d, enum_name)?
+        add(&mut d, ".")?
+        add(&mut d, k)?
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, k)?
+        add(out, ",\"kind\":20,\"detail\":")?
+        jsonrpc.put_str(out, d.as_slice())?
+        d.clear()
+        add(&mut d, "0")?
+        add(&mut d, k)?
+        add(out, ",\"sortText\":")?
+        jsonrpc.put_str(out, d.as_slice())?
+        add(out, "}")?
+    }
+    Ok()
+}
+
+/// `.` right after `Ast(` or `.parse(` (spaces allowed): an `AstKind` is expected.
+/// Whether the `.` at `dot` starts a `TypeKind` variant: `TypeKind.`, or a bare `.` compared with `X.kind_of`
+/// (`T.kind_of == .`, `T.kind_of != .`).
+pub fn type_kind_dot(text: []u8, dot: usize) bool {
+    let pre = text.slice(0, dot) ?? ""
+    if mem.ends_with(pre, "TypeKind") {
+        return dot == 8 or not index_walk.is_ident(byte(text, dot -% 9))
+    }
+    var j = dot
+    while j > 0 and (byte(text, j - 1) == b' ' or byte(text, j - 1) == 9) { j -= 1 }
+    let op = text.slice(0, j) ?? ""
+    if not (mem.ends_with(op, "==") or mem.ends_with(op, "!=")) { return false }
+    j -%= 2
+    while j > 0 and (byte(text, j - 1) == b' ' or byte(text, j - 1) == 9) { j -= 1 }
+    mem.ends_with(text.slice(0, j) ?? "", ".kind_of")
+}
+
+pub fn after_ast_paren(text: []u8, dot: usize) bool {
+    var j = dot
+    while j > 0 and (byte(text, j - 1) == b' ' or byte(text, j - 1) == 9) { j -= 1 }
+    if j == 0 or byte(text, j - 1) != b'(' { return false }
+    j -= 1
+    while j > 0 and (byte(text, j - 1) == b' ' or byte(text, j - 1) == 9) { j -= 1 }
+    let pre = text.slice(0, j) ?? ""
+    mem.ends_with(pre, "Ast") or mem.ends_with(pre, ".parse")
+}
+
+/// Completion inside the string literal of `NAME.file("`, `.get(`, `.entry(`, `.contains(` or `.dir(`
+/// where `const NAME = @embed_dir("dir"..)` is in this document (D-1909): the paths of the files the
+/// tree embedded (sema's list of build inputs below the directory) that start with what is typed.
+/// True when the cursor is in such a string (the answer is written to `out`).
+pub fn embed_path_completion(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let o = if (off as usize) > text.len { text.len } else { off as usize }
+    var ls = o
+    while ls > 0 and byte(text, ls - 1) != 10 { ls -= 1 }
+    // the opening quote of the string the cursor is in
+    var q: usize = ls
+    var open: usize = text.len
+    while q < o {
+        let c = byte(text, q)
+        if c == 92 and open != text.len {
+            q +%= 1
+        } else if c == 34 {
+            if open == text.len { open = q } else { open = text.len }
+        }
+        q +%= 1
+    }
+    if open == text.len { return Ok(false) }
+    // `NAME.method(` before it
+    var k = open
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if k == 0 or byte(text, k - 1) != b'(' { return Ok(false) }
+    k -= 1
+    var m_end = k
+    while k > 0 and index_walk.is_ident(byte(text, k - 1)) { k -= 1 }
+    let method = text.slice(k, m_end) ?? ""
+    if not (method is "file" | "get" | "entry" | "contains" | "dir") {
+        return Ok(false)
+    }
+    if k == 0 or byte(text, k - 1) != b'.' { return Ok(false) }
+    k -= 1
+    m_end = k
+    while k > 0 and index_walk.is_ident(byte(text, k - 1)) { k -= 1 }
+    let name = text.slice(k, m_end) ?? ""
+    if name.len == 0 { return Ok(false) }
+    // `const NAME = @embed_dir("lit"` in this document
+    errdefer var needle = out.new_like()
+    add(&mut needle, "const ")?
+    add(&mut needle, name)?
+    add(&mut needle, " = @embed_dir(\"")?
+    var lit_at: usize = text.len
+    var p: usize = 0
+    while p < text.len {
+        if starts_at(text, p, needle.as_slice()) {
+            lit_at = p +% needle.len()
+            break
+        }
+        p +%= 1
+    }
+    needle.deinit()
+    if lit_at >= text.len { return Ok(false) }
+    var lit_end = lit_at
+    while lit_end < text.len and byte(text, lit_end) != b'"' and byte(text, lit_end) != 10 {
+        lit_end +%= 1
+    }
+    let lit = text.slice(lit_at, lit_end) ?? ""
+    let p0 = &an.res.sema ?? return Ok(false)
+    // the directory, as sema resolved it
+    errdefer var want = out.new_like()
+    let doc = an.ds.file_path(an.file)
+    var dk = doc.len
+    while dk > 0 and byte(doc, dk -% 1) != 47 { dk -%= 1 }
+    add(&mut want, doc.slice(0, dk) ?? "")?
+    add(&mut want, lit)?
+    errdefer var dir_real = out.new_like()
+    if not inputs.realpath_now(want.as_slice(), &mut dir_real) {
+        add(&mut dir_real, want.as_slice())?
+    }
+    want.deinit()
+    add(out, "{\"isIncomplete\":false,\"items\":[")?
+    let typed = text.slice(open +% 1, o) ?? ""
+    var first = true
+    for e in p0.hir.embedded.as_slice() {
+        let r = an.ds.get_text(e.real)
+        let d = dir_real.as_slice()
+        if r.len <= d.len +% 1 or not mem.starts_with(r, d) or byte(r, d.len) != 47 { continue }
+        if not embed.is_regular(r) { continue }
+        let rel = r.slice(d.len +% 1, r.len) ?? continue
+        if not mem.starts_with(rel, typed) { continue }
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, rel)?
+        add(out, ",\"kind\":17,\"textEdit\":{\"range\":")?
+        documents.put_range(li, text, (open +% 1).truncate(u32), off, out)?
+        add(out, ",\"newText\":")?
+        jsonrpc.put_str(out, rel)?
+        add(out, "}}")?
+    }
+    dir_real.deinit()
+    add(out, "]}")?
+    Ok(true)
+}
+
+// `"name"` of `build.feature("name")` around `off` (D-2043): the bytes between
+// the quotes, as (start, end), when the cursor is in or at the ends of them.
+pub fn feature_arg_at(text: []u8, off: u32) ?(usize, usize, bool) {
+    let o = if (off as usize) > text.len { text.len } else { off as usize }
+    var ls = o
+    while ls > 0 and byte(text, ls - 1) != 10 { ls -= 1 }
+    var le = o
+    while le < text.len and byte(text, le) != 10 { le +%= 1 }
+    var q = ls
+    while q < le {
+        if byte(text, q) != b'"' {
+            q +%= 1
+            continue
+        }
+        let open = q
+        var c = q +% 1
+        while c < le and byte(text, c) != b'"' {
+            if byte(text, c) == 92 { c +%= 1 }
+            c +%= 1
+        }
+        if c > le { c = le }
+        if open < o and o <= c {
+            if call_of_feature(text, open) { return Some((open +% 1, c, false)) }
+            if call_of_option(text, open) { return Some((open +% 1, c, true)) }
+            return None
+        }
+        q = c +% 1
+    }
+    None
+}
+
+// Whether the string opening at `open` is the argument of `feature(`.
+pub fn call_of_feature(text: []u8, open: usize) bool {
+    var k = open
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if k == 0 or byte(text, k - 1) != b'(' { return false }
+    k -= 1
+    let name = "feature"
+    k >= name.len and (text.slice(k - name.len, k) ?? "") == name
+}
+
+// Whether the string opening at `open` is the name argument of `option(T, `
+// (D-2151): a comma after a type, in the parentheses of `option`.
+pub fn call_of_option(text: []u8, open: usize) bool {
+    var k = open
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if k == 0 or byte(text, k - 1) != 44 { return false }
+    k -= 1
+    while k > 0 and byte(text, k - 1) != b'(' and byte(text, k - 1) != 10 { k -= 1 }
+    if k == 0 or byte(text, k - 1) != b'(' { return false }
+    k -= 1
+    let name = "option"
+    k >= name.len and (text.slice(k - name.len, k) ?? "") == name
+}
+
+// The package that holds the document: the one whose directory is the longest
+// prefix of its path, else the root package.
+pub fn document_package(an: &Analysis) ?&project.PackageInfo {
+    let sp = &an.res.search ?? return None
+    let path = an.ds.file_path(an.file)
+    var best: ?&project.PackageInfo = None
+    var best_len: usize = 0
+    for p in sp.packages {
+        let d = an.ds.get_text(p.dir)
+        if d.len > best_len and mem.starts_with(path, d) {
+            best = Some(p)
+            best_len = d.len
+        }
+    }
+    if best.is_some() { return best }
+    sp.pkg_info(sp.root_pkg)
+}
+
+// `build.feature("` completes the package's declared features (D-2043).
+pub fn feature_completion(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let (s, _, is_option) = feature_arg_at(text, off) ?? return Ok(false)
+    let p = document_package(an) ?? return Ok(false)
+    let typed = text.slice(s, off as usize) ?? ""
+    add(out, "{\"isIncomplete\":false,\"items\":[")?
+    var at: usize = 0
+    var first = true
+    defer var option_names = out.new_like()
+    if is_option { build_options.names_of(an.ds.get_text(p.options_on), &mut option_names)? }
+    let names = if is_option {
+        option_names.as_slice()
+    } else {
+        an.ds.get_text(p.features_declared)
+    }
+    while pkg_features.next_item(names, &mut at) is Some(n) {
+        if not mem.starts_with(n, typed) { continue }
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, n)?
+        add(out, ",\"kind\":12,\"textEdit\":{\"range\":")?
+        documents.put_range(li, text, s.truncate(u32), off, out)?
+        add(out, ",\"newText\":")?
+        jsonrpc.put_str(out, n)?
+        add(out, "}}")?
+    }
+    add(out, "]}")?
+    Ok(true)
+}
+
+// Hover of the name in `build.feature("name")`: what it turns on, and whether
+// this analysis builds with it.
+pub fn feature_hover(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let (s, e, is_option) = feature_arg_at(text, off) ?? return Ok(false)
+    let name = text.slice(s, e) ?? return Ok(false)
+    let p = document_package(an) ?? return Ok(false)
+    let sp = &an.res.search ?? return Ok(false)
+    let mi = p.manifest ?? return Ok(false)
+    let m = sp.manifests.get(mi as usize) ?? return Ok(false)
+    if is_option { return option_hover(an, li, text, s, e, name, p, m, out) }
+    let f = pkg_features.find_feature(&an.ds, m, name) ?? return Ok(false)
+    defer var code = out.new_like()
+    defer var notes = out.new_like()
+    defer var md = out.new_like()
+    add(&mut code, "feature \"")?
+    add(&mut code, name)?
+    add(&mut code, "\"")?
+    let items = an.ds.get_text(f.items)
+    if items.len > 0 {
+        add(&mut notes, "turns on: ")?
+        add(&mut notes, items)?
+    } else {
+        add(&mut notes, "turns on nothing else")?
+    }
+    note(
+        &mut notes,
+        if pkg_features.has_item(an.ds.get_text(p.features_on), name) {
+            "on in this build"
+        } else {
+            "off in this build"
+        },
+    )?
+    hover_markdown(code.as_slice(), notes.as_slice(), None, &mut md)?
+    put_hover(md.as_slice(), li, text, s.truncate(u32), e.truncate(u32), out)?
+    Ok(true)
+}
+
+// Hover of the name in `build.option(T, "name")`: its type, its default and
+// the value this analysis builds with.
+pub fn option_hover(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    s: usize,
+    e: usize,
+    name: []u8,
+    p: &project.PackageInfo,
+    m: &project.Manifest,
+    out: &mut List(u8),
+) Abort!bool {
+    var default: ?project.OptionSpec = None
+    for o in m.options.as_slice() {
+        if an.ds.get_text(o.name) == name { default = Some(o) }
+    }
+    let o = default ?? return Ok(false)
+    defer var code = out.new_like()
+    defer var notes = out.new_like()
+    defer var md = out.new_like()
+    add(&mut code, "option \"")?
+    add(&mut code, name)?
+    add(&mut code, "\": ")?
+    add(&mut code, build_options.kind_noun(o.kind))?
+    add(&mut notes, "default: ")?
+    add(&mut notes, an.ds.get_text(o.value))?
+    if build_options.find(an.ds.get_text(p.options_on), name) is Some((_, v)) {
+        note(&mut notes, "in this build: ")?
+        add(&mut notes, v)?
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, &mut md)?
+    put_hover(md.as_slice(), li, text, s.truncate(u32), e.truncate(u32), out)?
+    Ok(true)
+}
+
+pub fn completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
+    let ix = &an.ix
+    if in_comment_or_string(text, off) { return add(out, "{\"isIncomplete\":false,\"items\":[]}") }
+    var j = off as usize
+    if j > text.len { j = text.len }
+    while j > 0 and index_walk.is_ident(byte(text, j - 1)) { j -= 1 }
+    var k = j
+    while k > 0 and (byte(text, k - 1) == b' ' or byte(text, k - 1) == 9) { k -= 1 }
+    if after_unit_in(text, j) {
+        // Incomplete: typing a prefix (`k`) asks again for its symbols (`kN`).
+        add(out, "{\"isIncomplete\":true,\"items\":[")?
+        unit_symbol_items(text.slice(j, off as usize) ?? "", out)?
+        return add(out, "]}")
+    }
+    add(out, "{\"isIncomplete\":false,\"items\":[")?
+    if j > 0 and byte(text, j - 1) == 64 {
+        builtin_items(out)?
+        annotation_type_items(an, ix, out)?
+        return add(out, "]}")
+    }
+    if in_repr_args(text, j) {
+        repr_arg_items(out)?
+        return add(out, "]}")
+    }
+    let ann = annotation_at(an, ix, text, off, out.alloc)?
+    if k > 0 and byte(text, k - 1) == b'.' and not (k > 1 and byte(text, k - 2) == b'.') {
+        if ann is Some((t, active)) {
+            // `@wire(.` / `@json(kind = .`: the field's enum variants (D-1760).
+            let f = annotation_field(ix, text, u32_of(k - 1), t, active, out.alloc)
+            if f != NONE {
+                let (fs, ft) = def_state(an, ix, f)?
+                if fs != R_NONE {
+                    member_items(an, ix, ft, true, out)?
+                    return add(out, "]}")
+                }
+            }
+        }
+        if in_open_args(text, k - 1, "distinct(") {
+            distinct_option_items(out)?
+            return add(out, "]}")
+        }
+        if after_ast_paren(text, k - 1) {
+            builtin_variant_items("AstKind", &AST_KIND_NAMES, out)?
+            return add(out, "]}")
+        }
+        if type_kind_dot(text, k - 1) {
+            // `T.kind_of == .` / `TypeKind.`: the kinds a type can have.
+            builtin_variant_items("TypeKind", &reflect.TYPE_KIND_NAMES, out)?
+            return add(out, "]}")
+        }
+        let mt = receiver_meta_type(an, ix, text, u32_of(k - 1), off)?
+        if mt.len > 0 {
+            meta_items(mt, out)?
+            return add(out, "]}")
+        }
+        // Members after `.`: of the receiver chain's module, type or value.
+        dot_items(an, ix, text, u32_of(k - 1), off, out)?
+        return add(out, "]}")
+    }
+    var first = true
+    if ann is Some((t, _)) {
+        // `@json(|`: the annotation type's fields first (D-1760).
+        defer var ms = List(u32).init(out.alloc)
+        index_declare.members_of(ix, t, &mut ms)?
+        for m in ms.as_slice() {
+            if (ix.def(m) ?? continue).kind != index.K_FIELD { continue }
+            completion_item(an, ix, m, 5, "0", first, out)?
+            first = false
+        }
+    }
+    errdefer var locals = List(u32).init(out.alloc)
+    index.visible_locals(ix, off, &mut locals)?
+    for d in locals.as_slice() {
+        completion_item(an, ix, d, 6, "0", first, out)?
+        first = false
+    }
+    locals.deinit()
+    for d in index.module_scope(ix) {
+        let x = *(ix.def(d) ?? continue)
+        completion_item(an, ix, d, completion_kind(x.kind), "1", first, out)?
+        first = false
+    }
+    // The primitive types (types.PRIMITIVES).
+    for nm in &INT_NAMES {
+        prim_item(nm, first, out)?
+        first = false
+    }
+    for nm in &OTHER_PRIMS {
+        prim_item(nm, first, out)?
+        first = false
+    }
+    for kw in &lexer.KEYWORDS {
+        if not first { add(out, ",")? }
+        first = false
+        add(out, "{\"label\":")?
+        jsonrpc.put_str(out, kw)?
+        add(out, ",\"kind\":14,\"sortText\":\"3")?
+        add(out, kw)?
+        add(out, "\"}")?
+    }
+    // The contextual type keyword `distinct` (D-1700).
+    if not first { add(out, ",")? }
+    add(out, "{\"label\":\"distinct\",\"kind\":14,\"sortText\":\"3distinct\"}")?
+    add(out, "]}")
+}

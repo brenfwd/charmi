@@ -1,0 +1,974 @@
+import diagnostics.Abort
+import diagnostics.NONE
+import frontend.ast
+import frontend.ast.Kind
+import frontend.resolve
+import lsp.analysis.Analysis
+import lsp.features.add
+import lsp.features.byte
+import lsp.features_completion_members.completion_item
+import lsp.features_completion_members.completion_kind
+// features_decl_text: split from features.charmi.
+import lsp.index
+import lsp.index.Index
+import lsp.index_declare
+import lsp.index_resolve
+import lsp.index_walk
+import lsp.jsonrpc
+import sema.hir
+import sema.types
+import sema.types_names.write_type_in
+import sema.types_preds.is_result
+import std.collections.List
+import std.mem
+import support.ids
+import support.ids.TypeId
+
+pub fn kind_words(k: u8) []u8 {
+    match k {
+        1 => "function",
+        2 => "method",
+        3 => "associated function",
+        4 => "extern function",
+        9 => "field",
+        10 => "variant",
+        11 => "constant",
+        12 => "associated constant",
+        13 => "local constant",
+        14 => "parameter",
+        15 => "local",
+        16 => "local (mutable)",
+        17 => "binding",
+        _ => index.kind_name(k),
+    }
+}
+
+/// `" ".join(s.split())`, cut to `limit` characters with `...`.
+pub fn squash(s: []u8, limit: usize, out: &mut List(u8)) Abort!void {
+    defer var buf = out.new_like()
+    var space = false
+    for c in s {
+        let ws = c == 32 or (c >= 9 and c <= 13)
+        if ws {
+            space = buf.len() > 0
+        } else {
+            if space { buf.push(32)? }
+            space = false
+            buf.push(c)?
+        }
+    }
+    let b = buf.as_slice()
+    var n: usize = 0
+    var i: usize = 0
+    var cut: usize = b.len
+    var cut3: usize = 0
+    while i < b.len {
+        if n == limit -% 3 { cut3 = i }
+        if n == limit {
+            cut = i
+            break
+        }
+        let c = byte(b, i)
+        i +%= (if c < 0xc0 {
+            1usize
+        } else if c < 0xe0 {
+            2usize
+        } else if c < 0xf0 {
+            3usize
+        } else {
+            4usize
+        })
+        n +%= 1
+    }
+    if cut < b.len {
+        add(out, b.slice(0, cut3) ?? b)?
+        add(out, "...")?
+    } else {
+        add(out, b)?
+    }
+    Ok()
+}
+
+pub fn opt_node(i: u32) ?ast.NodeId {
+    if i == NONE { return None }
+    Some(ast.NodeId { i: ids.NodeId.try_from(i) ?? return None })
+}
+
+pub fn get_node(a: &ast.Ast, i: u32) ?&ast.Node { a.get(opt_node(i) ?? return None) }
+
+pub fn node_text(an: &Analysis, node: u32, limit: usize, out: &mut List(u8)) Abort!bool {
+    let id = opt_node(node) ?? return Ok(false)
+    let sp = an.res.ast.span(id) ?? return Ok(false)
+    let t = an.ds.file_text(sp.file)
+    squash(t.slice(sp.start as usize, sp.end as usize) ?? "", limit, out)?
+    Ok(true)
+}
+
+/// ` = value` after a field declared `name: T = value` (D-3265); nothing otherwise.
+pub fn field_default_text(an: &Analysis, field: u32, out: &mut List(u8)) Abort!void {
+    let n = get_node(&an.res.ast, field) ?? return Ok()
+    let ast.Kind.FieldDecl(fd) = n.kind else { return Ok() }
+    let dv = fd.default ?? return Ok()
+    add(out, " = ")?
+    if not node_text(an, dv.i.raw(), 60, out)? { add(out, "?")? }
+    Ok()
+}
+
+/// What the items of the hovered file's own module print after (`std.env` in std/env.charmi), "" if none.
+pub fn own_module_prefix(an: &Analysis) []u8 {
+    let path = an.ds.file_path(an.ix.file)
+    for ms in an.res.scope.mods.as_slice() {
+        if an.ds.get_text(ms.path) == path {
+            return an.ds.get_text(resolve.item_prefix(&an.res.scope, ms.index))
+        }
+    }
+    ""
+}
+
+/// The type text `out[m..]` names the hovered file's own module's types by their short name (`Env`, not
+/// `std.env.Env`); other modules' types stay qualified.
+pub fn own_module_short(an: &Analysis, m: usize, out: &mut List(u8)) Abort!void {
+    let pre = own_module_prefix(an)
+    if pre.len == 0 { return Ok() }
+    let src = out.as_slice().slice(m, out.len()) ?? return Ok()
+    defer var res = out.new_like()
+    var i: usize = 0
+    while i < src.len {
+        let at_start = i == 0 or not (index_walk.is_ident(src[i - 1]) or src[i - 1] == 46)
+        let rest = src.slice(i, src.len) ?? ""
+        if at_start and
+            mem.starts_with(rest, pre) and
+            rest.get(pre.len) is Some(dot) and
+            *dot == 46 {
+            i = i + pre.len + 1
+            continue
+        }
+        res.push(src[i])?
+        i += 1
+    }
+    out.truncate(m)
+    add(out, res.as_slice())?
+    Ok()
+}
+
+pub fn write_type(an: &Analysis, ty: ?TypeId, out: &mut List(u8)) Abort!bool {
+    let t = ty ?? return Ok(false)
+    let p = &an.res.sema ?? return Ok(false)
+    let m = out.len()
+    write_type_in(&p.ts, t, own_module_prefix(an), out)?  // units as diagnostics name them (D-3111)
+    own_module_short(an, m, out)?
+    let w = out.as_slice().slice(m, out.len()) ?? ""
+    if w.len == 0 or mem.starts_with(w, "{error") or mem.starts_with(w, "<error") {
+        out.truncate(m)
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+pub const MAX_SHOWN_ITERATIONS: usize = 8
+
+/// The `kind` record of `ix.tools` at (s, e), if any.
+pub fn iter_rec(ix: &Index, kind: u8, s: u32, e: u32) ?index.ToolRec {
+    for r in ix.tools.as_slice() {
+        if r.kind == kind and r.start == s and r.end == e { return Some(r) }
+    }
+    None
+}
+
+/// NUL-separated `ts` as "a / b / c" (at most 8, then " / ...").
+pub fn join_types(ts: []u8, out: &mut List(u8)) Abort!void {
+    var n: usize = 0
+    var at: usize = 0
+    while at <= ts.len {
+        let rest = ts.slice(at, ts.len) ?? ""
+        let z = mem.index_of(rest, 0) ?? rest.len
+        let part = rest.slice(0, z) ?? ""
+        at = at +% z +% 1
+        if n == MAX_SHOWN_ITERATIONS {
+            add(out, " / ...")?
+            break
+        }
+        if n > 0 { add(out, " / ")? }
+        add(out, part)?
+        n +%= 1
+    }
+    Ok()
+}
+
+/// A note listing NUL-separated `xs` as "`a`, `b`" after `head` (at most 8,
+/// then ", ... (N `what`)").
+pub fn list_note(head: []u8, xs: []u8, what: []u8, notes: &mut List(u8)) Abort!void {
+    defer var x = notes.new_like()
+    add(&mut x, head)?
+    var n: usize = 0
+    var at: usize = 0
+    while at <= xs.len {
+        let rest = xs.slice(at, xs.len) ?? ""
+        let z = mem.index_of(rest, 0) ?? rest.len
+        let part = rest.slice(0, z) ?? ""
+        at = at +% z +% 1
+        if n < MAX_SHOWN_ITERATIONS {
+            if n > 0 { add(&mut x, ", ")? }
+            add(&mut x, "`")?
+            add(&mut x, part)?
+            add(&mut x, "`")?
+        }
+        n +%= 1
+    }
+    if n > MAX_SHOWN_ITERATIONS {
+        add(&mut x, ", ... (")?
+        jsonrpc.put_u64(&mut x, n as u64)?
+        add(&mut x, " ")?
+        add(&mut x, what)?
+        add(&mut x, ")")?
+    }
+    note(notes, x.as_slice())?
+    Ok()
+}
+
+pub fn iterations_note(ts: []u8, notes: &mut List(u8)) Abort!void {
+    list_note("in the `comptime for` iterations: ", ts, "types", notes)
+}
+
+pub fn value_type_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!bool {
+    let x = *(ix.def(d) ?? return Ok(false))
+    // A local of an unrolled `comptime for` body: its type in each iteration (D-161).
+    if iter_rec(ix, index.TL_ITER_TYPES, d, d) is Some(r) {
+        join_types(index.tool_text(ix, r.a), out)?
+        return Ok(true)
+    }
+    if write_type(an, x.hir_ty, out)? { return Ok(true) }
+    if x.type_node != NONE { return node_text(an, x.type_node, 80, out) }
+    let td = index_resolve.value_type_def(ix, an, d, 0)?
+    if td != NONE {
+        add(out, ix.name(td))?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// The head through `(`, each parameter (into `parts`, separated by NUL),
+/// the tail from `)`; the number of parameters.
+pub fn fn_signature_parts(
+    an: &Analysis,
+    ix: &Index,
+    d: u32,
+    head: &mut List(u8),
+    parts: &mut List(u8),
+    tail: &mut List(u8),
+) Abort!u32 {
+    let x = *(ix.def(d) ?? return Ok(0))
+    let n = *(get_node(&an.res.ast, x.node) ?? return Ok(0))
+    let f = match n.kind { Kind.FnDecl(f) => f, _ => return Ok(0) }
+    var hparams: ?ast.Range = None
+    var hret: ?TypeId = None
+    var pid: ?hir.FnId = None
+    // An interface's members print as written (`Self`), not an instance's types.
+    let in_iface = match ix.def(x.owner) { Some(o) => o.kind == index.K_INTERFACE, None => false }
+    var ext_params: ?hir.IdRun = None
+    if (&an.res.sema) is Some(p) {
+        if x.hfunc is Some(xf) and not in_iface {
+            if p.hir.func(xf) is Some(hf) {
+                pid = Some(xf)
+                hret = Some(hf.ret)
+            }
+        } else if x.hext != NONE {
+            if hir.ExternId.try_from(x.hext) is Some(hx) and p.hir.ext(hx) is Some(he) {
+                ext_params = Some(he.params)
+                hret = Some(he.ret)
+            }
+        }
+    }
+    let _ = hparams
+    var count: u32 = 0
+    var k: usize = 0
+    for pn in an.res.ast.list(f.params) {
+        let p = *(an.res.ast.get(pn) ?? continue)
+        let pp = match p.kind { Kind.Param(pp) => pp, _ => continue }
+        if count > 0 { parts.push(0)? }
+        if pp.is_comptime { add(parts, "comptime ")? }
+        add(parts, an.res.ast.name(pp.name))?
+        add(parts, ": ")?
+        if pp.rest {
+            add(parts, "..")?
+            if not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
+        } else if pp.is_comptime {
+            // Not a runtime parameter of the HIR function: its written type.
+            if not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
+        } else {
+            var done = param_type(an, pid, k, parts)?
+            if not done and ext_params is Some(ep) and &an.res.sema is Some(sp) {
+                if sp.hir.typed_at(TypeId, ep, k) is Some(t) {
+                    done = write_type(an, t, parts)?
+                }
+            }
+            if not done and not node_text(an, pp.ty.i.raw(), 60, parts)? { add(parts, "?")? }
+        }
+        if pp.default is Some(dv) {
+            // `sep: []u8 = ", "` (D-3061): hover and signature help show the default
+            add(parts, " = ")?
+            if not node_text(an, dv.i.raw(), 60, parts)? { add(parts, "?")? }
+        }
+        count +%= 1
+        if not pp.is_comptime { k +%= 1 }
+    }
+    if f.is_variadic {
+        if count > 0 { parts.push(0)? }
+        add(parts, "...")?
+        count +%= 1
+    }
+    if x.is_pub { add(head, "pub ")? }
+    if x.kind == index.K_EXTERN_FN or f.abi.is_some() {
+        add(head, "extern \"")?
+        match f.abi { Some(t) => add(head, an.res.ast.bytes(t))?, None => add(head, "c")? }
+        add(head, "\" ")?
+    }
+    if f.is_unsafe { add(head, "unsafe ")? }
+    add(head, "fn ")?
+    add(head, ix.name(d))?
+    add(head, "(")?
+    add(tail, ")")?
+    defer var rt = tail.new_like()
+    var have = false
+    if f.ret_impl.is_some() and f.ret is Some(r) {
+        // `impl fn(..) R` as written: the closure type behind it has no name worth showing (D-3030); in `!impl fn(..) R`
+        // the `impl` is part of the result's own text
+        let in_union = match get_node(&an.res.ast, r.i.raw()) {
+            Some(n) => n.kind is Kind.ErrorUnionType(_),
+            None => false,
+        }
+        if not in_union { add(&mut rt, "impl ")? }
+        have = node_text(an, r.i.raw(), 60, &mut rt)?
+    } else if hret is Some(hr) {
+        let is_void = hr == types.VOID
+        if not (is_void and f.ret.is_none()) { have = write_type(an, hret, &mut rt)? }
+    }
+    if not have {
+        if f.ret is Some(r) { have = node_text(an, r.i.raw(), 60, &mut rt)? }
+    }
+    if have {
+        add(tail, " ")?
+        add(tail, rt.as_slice())?
+    }
+    Ok(count)
+}
+
+// The type of parameter `k` of HIR function `f`, appended; false if unknown.
+pub fn param_type(an: &Analysis, hfn: ?hir.FnId, k: usize, out: &mut List(u8)) Abort!bool {
+    let f = hfn ?? return Ok(false)
+    let p = &an.res.sema ?? return Ok(false)
+    let hf = *(p.hir.func(f) ?? return Ok(false))
+    let l = p.hir.typed_at(hir.LocalId, hf.params, k) ?? return Ok(false)
+    let hl = *(p.hir.local(l) ?? return Ok(false))
+    write_type(an, hl.ty, out)
+}
+
+pub fn fn_signature(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
+    defer var head = out.new_like()
+    defer var parts = out.new_like()
+    defer var tail = out.new_like()
+    let _ = fn_signature_parts(an, ix, d, &mut head, &mut parts, &mut tail)?
+    add(out, head.as_slice())?
+    for c in parts.as_slice() { if c == 0 { add(out, ", ")? } else { out.push(c)? } }
+    add(out, tail.as_slice())?
+    Ok()
+}
+
+/// After `@`: this module's structs marked `@annotation` (D-3016), and the constants
+/// that alias one (`const tag = json`), beside the compiler's attributes from `builtin_items`.
+pub fn annotation_type_items(an: &Analysis, ix: &Index, out: &mut List(u8)) Abort!void {
+    for d in index.module_scope(ix) {
+        let x = *(ix.def(d) ?? continue)
+        let st = if x.kind == index.K_CONST { index_resolve.as_type_def(ix, an, d, 0)? } else { d }
+        let sx = *(ix.def(st) ?? continue)
+        if sx.kind != index.K_STRUCT or not marked_annotation(an, type_value_node(an, ix, st)) {
+            continue
+        }
+        completion_item(an, ix, d, completion_kind(x.kind), "0", false, out)?
+    }
+    Ok()
+}
+
+/// The struct type expression `v` is marked `@annotation` (D-3016).
+pub fn marked_annotation(an: &Analysis, v: u32) bool {
+    let node = get_node(&an.res.ast, v) ?? return false
+    let Kind.StructType(st) = node.kind else { return false }
+    for a in an.res.ast.list(st.attrs) {
+        let n = *(an.res.ast.get(a) ?? continue)
+        if n.kind is Kind.Attribute(at) and an.res.ast.name(at.name) == "annotation" { return true }
+    }
+    false
+}
+
+pub fn type_value_node(an: &Analysis, ix: &Index, d: u32) u32 {
+    let x = *(ix.def(d) ?? return NONE)
+    var v = x.init_node
+    var n: u32 = 0
+    while n < 64 and v != NONE {
+        match get_node(&an.res.ast, v) {
+            Some(node) => match &node.kind {
+                Kind.Paren(p) => { v = p.inner.i.raw() },
+                _ => return v,
+            },
+            None => return NONE,
+        }
+        n +%= 1
+    }
+    v
+}
+
+pub fn declared_linear(an: &Analysis, ix: &Index, d: u32) bool {
+    match get_node(&an.res.ast, type_value_node(an, ix, d)) {
+        Some(n) => match &n.kind {
+            Kind.StructType(s) => s.is_linear,
+            Kind.EnumType(e) => e.is_linear,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// The interfaces a struct / enum type def declares with `@satisfies(..)`,
+/// as written (D-294), as a note.
+pub fn satisfies_note(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void {
+    let attrs = match get_node(&an.res.ast, type_value_node(an, ix, d)) {
+        Some(n) => match &n.kind {
+            Kind.StructType(s) => s.attrs,
+            Kind.EnumType(e) => e.attrs,
+            _ => return Ok(),
+        },
+        None => return Ok(),
+    }
+    defer var names = notes.new_like()
+    defer var t = notes.new_like()
+    for a in an.res.ast.list(attrs) {
+        let at = match an.res.ast.get(a) {
+            Some(n) => match &n.kind { Kind.Attribute(x) => *x, _ => continue },
+            None => continue,
+        }
+        if an.res.ast.name(at.name) != "satisfies" { continue }
+        for x in an.res.ast.list(at.args) {
+            t.clear()
+            if node_text(an, x.i.raw(), 60, &mut t)? {
+                let sep: []u8 = if names.len() > 0 { ", `" } else { "`" }
+                add(&mut names, sep)?
+                add(&mut names, t.as_slice())?
+                add(&mut names, "`")?
+            }
+        }
+    }
+    if names.len() > 0 {
+        note(notes, "satisfies (declared): ")?
+        add(notes, names.as_slice())?
+    }
+    Ok()
+}
+
+/// The type def is linear: declared `linear`, or a field of a linear type by value.
+@recursive(max_depth = 16)
+pub fn is_linear_def(an: &Analysis, ix: &Index, d: u32, depth: u32) Abort!bool {
+    if depth > 8 { return Ok(false) }
+    if declared_linear(an, ix, d) { return Ok(true) }
+    defer var ms = List(u32).init(ix.pool.alloc)
+    index_declare.members_of(ix, d, &mut ms)?
+    var lin = false
+    for m in ms.as_slice() {
+        let x = *(ix.def(m) ?? continue)
+        if (x.kind == index.K_FIELD or x.kind == index.K_VARIANT) and x.type_node != NONE {
+            let by_value = match get_node(&an.res.ast, x.type_node) {
+                Some(tn) => match &tn.kind {
+                    Kind.PtrType(_) => false,
+                    Kind.SliceType(_) => false,
+                    Kind.Unary(_) => false,
+                    _ => true,
+                },
+                None => false,
+            }
+            if by_value {
+                let td = index_resolve.type_def_of_expr(ix, an, x.type_node, 0)?
+                if td != NONE and td != d and is_linear_def(an, ix, td, depth +% 1)? {
+                    lin = true
+                    break
+                }
+            }
+        }
+    }
+    Ok(lin)
+}
+
+pub fn type_decl_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    if x.is_pub { add(out, "pub ")? }
+    add(out, "const ")?
+    add(out, ix.name(d))?
+    add(out, " = ")?
+    let v = type_value_node(an, ix, d)
+    var tag = NONE
+    if get_node(&an.res.ast, v) is Some(node) {
+        if (&node.kind) is Kind.EnumType(e) {
+            tag = match e.tag_ty { Some(t) => t.i.raw(), None => NONE }
+        }
+    }
+    if declared_linear(an, ix, d) { add(out, "linear ")? }
+    add(out, index.kind_name(x.kind))?
+    if tag != NONE {
+        add(out, "(")?
+        if not node_text(an, tag, 30, out)? { add(out, "?")? }
+        add(out, ")")?
+    }
+    add(out, " {")?
+    defer var ms = List(u32).init(out.alloc)
+    index_declare.members_of(ix, d, &mut ms)?
+    var n: u32 = 0
+    if x.kind == index.K_INTERFACE {
+        // Its embedded interfaces as written, then its own members.
+        ms.clear()
+        if get_node(&an.res.ast, v) is Some(node) {
+            if (&node.kind) is Kind.InterfaceType(it) {
+                for em in an.res.ast.list(it.embeds) {
+                    n +%= 1
+                    if n > 24 { continue }
+                    add(out, "\n    ")?
+                    if not node_text(an, em.i.raw(), 60, out)? { add(out, "?")? }
+                    add(out, ",")?
+                }
+            }
+        }
+        let ms0 = ix.members.as_slice()
+        var q: usize = 0
+        while q +% 1 < ms0.len {
+            if *(ms0.get(q) ?? break) == d { ms.push(*(ms0.get(q +% 1) ?? break))? }
+            q +%= 2
+        }
+    }
+    for m in ms.as_slice() {
+        let mx = *(ix.def(m) ?? continue)
+        if x.kind == index.K_INTERFACE {
+            if mx.kind != index.K_METHOD and
+                mx.kind != index.K_ASSOC_FN and
+                mx.kind != index.K_ASSOC_CONST {
+                continue
+            }
+            n +%= 1
+            if n > 24 { continue }
+            add(out, "\n    ")?
+            if mx.kind == index.K_ASSOC_CONST {
+                add(out, "const ")?
+                add(out, ix.name(m))?
+                add(out, ": ")?
+                if not node_text(an, mx.type_node, 60, out)? { add(out, "?")? }
+                if mx.init_node != NONE {
+                    add(out, " = ")?
+                    if not node_text(an, mx.init_node, 40, out)? { add(out, "..")? }
+                    add(out, "  // default")?
+                }
+            } else {
+                fn_signature(an, ix, m, out)?
+                let has_body = match get_node(&an.res.ast, mx.node) {
+                    Some(fnode) => match &fnode.kind {
+                        Kind.FnDecl(f) => f.body.is_some(),
+                        _ => false,
+                    },
+                    None => false,
+                }
+                if has_body { add(out, " { .. }  // default")? }
+            }
+            continue
+        }
+        if mx.kind != index.K_FIELD and mx.kind != index.K_VARIANT { continue }
+        n +%= 1
+        if n > 24 { continue }
+        add(out, "\n    ")?
+        if mx.kind == index.K_FIELD {
+            if mx.is_pub { add(out, "pub ")? }
+            if mx.mutable { add(out, "mut ")? }
+            add(out, ix.name(m))?
+            add(out, ": ")?
+            if not write_type(an, mx.hir_ty, out)? {
+                if not node_text(an, mx.type_node, 60, out)? { add(out, "?")? }
+            }
+            field_default_text(an, mx.node, out)?
+        } else {
+            add(out, ix.name(m))?
+            if mx.type_node != NONE {
+                add(out, "(")?
+                if not node_text(an, mx.type_node, 60, out)? { add(out, "?")? }
+                add(out, ")")?
+            }
+        }
+        add(out, ",")?
+    }
+    if n > 24 {
+        add(out, "\n    // ... ")?
+        jsonrpc.put_u64(out, (n -% 24) as u64)?
+        add(out, " more")?
+    }
+    add(out, "\n}")?
+    Ok()
+}
+
+pub fn const_text(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    if x.is_pub { add(out, "pub ")? }
+    add(out, "const ")?
+    add(out, ix.name(d))?
+    if is_distinct_init(an, x.init_node) {
+        // `const NodeId = distinct u32` as written, with its operator set.
+        defer var ty = out.new_like()
+        if node_text(an, x.init_node, 60, &mut ty)? {
+            add(out, " = ")?
+            add(out, ty.as_slice())?
+        }
+        return distinct_note(an, ix.name(d), x.init_node, out)
+    }
+    if index.const_text_of(ix, d) is Some(c) {
+        let ct = ix.pool.get(c.ty)
+        let cv = ix.pool.get(c.val)
+        defer var ty = out.new_like()
+        if ct.len > 0 {
+            add(out, ": ")?
+            add(out, ct)?
+        } else if node_text(an, x.type_node, 40, &mut ty)? {
+            add(out, ": ")?
+            add(out, ty.as_slice())?
+        }
+        ty.clear()
+        if cv.len > 0 {
+            add(out, " = ")?
+            squash(cv, 72, out)?
+        } else if node_text(an, x.init_node, 60, &mut ty)? {
+            add(out, " = ")?
+            add(out, ty.as_slice())?
+        }
+        return Ok()
+    }
+    defer var ty = out.new_like()
+    if node_text(an, x.type_node, 40, &mut ty)? {
+        add(out, ": ")?
+        add(out, ty.as_slice())?
+    }
+    ty.clear()
+    if node_text(an, x.init_node, 60, &mut ty)? {
+        add(out, " = ")?
+        add(out, ty.as_slice())?
+    }
+    Ok()
+}
+
+pub fn is_distinct_init(an: &Analysis, init: u32) bool {
+    match get_node(&an.res.ast, init) {
+        Some(node) => node.kind is Kind.DistinctType(_),
+        None => false,
+    }
+}
+
+// `  // comparison and hashing` after a `const NodeId = distinct u32`: what its
+// operator set allows (D-1701).
+pub fn distinct_note(an: &Analysis, name: []u8, init: u32, out: &mut List(u8)) Abort!void {
+    let dt = match get_node(&an.res.ast, init) {
+        Some(node) => match &node.kind {
+            Kind.DistinctType(d) => *d,
+            _ => return Ok(),
+        },
+        None => return Ok(),
+    }
+    match dt.ops {
+        ast.DistinctSet.Compare => add(out, "  // distinct type: comparison and hashing"),
+        ast.DistinctSet.Additive => add(
+            out,
+            "  // distinct type: comparison, hashing, `+`, `-`, scaling by the base",
+        ),
+        ast.DistinctSet.All => add(out, "  // distinct type: every operator of the base"),
+        ast.DistinctSet.Secret => add(
+            out,
+            "  // secret: constant-time arithmetic and bitwise operators only; no comparison, branch or index; out only by `declassify(\"why\")`",
+        ),
+    }?
+    if dt.niche.is_some() or dt.niche_max.is_some() {
+        // D-1711: the niche is `None`, so `?NodeId` is as small as `NodeId`.
+        add(out, "; `?")?
+        add(out, name)?
+        add(out, "` has the size of `")?
+        add(out, name)?
+        add(out, "` (niche)")?
+    }
+    if dt.scale.is_some() {
+        // D-3110: a multiple of another unit.
+        add(out, "; a scaled unit: `x.to(U)` converts it")?
+    }
+    Ok()
+}
+
+pub fn def_code(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    let k = x.kind
+    let nm = ix.name(d)
+    if index.is_fn_kind(k) { return fn_signature(an, ix, d, out) }
+    if index.is_type_kind(k) { return type_decl_text(an, ix, d, out) }
+    if k == index.K_CONST or k == index.K_ASSOC_CONST or k == index.K_LOCAL_CONST {
+        return const_text(an, ix, d, out)
+    }
+    if k == index.K_FIELD {
+        if x.is_pub { add(out, "pub ")? }
+        if x.mutable { add(out, "mut ")? }
+        if x.owner != NONE {
+            add(out, ix.name(x.owner))?
+            add(out, ".")?
+        }
+        add(out, nm)?
+        add(out, ": ")?
+        if not value_type_text(an, ix, d, out)? { add(out, "?")? }
+        return field_default_text(an, x.node, out)
+    }
+    if k == index.K_VARIANT {
+        if x.owner != NONE {
+            add(out, ix.name(x.owner))?
+            add(out, ".")?
+        }
+        add(out, nm)?
+        if x.type_node != NONE {
+            add(out, "(")?
+            if not node_text(an, x.type_node, 60, out)? { add(out, "?")? }
+            add(out, ")")?
+        }
+        // `A = 5`: the discriminant `e as u8` gives (D-1671).
+        if x.node != NONE and
+            get_node(&an.res.ast, x.node) is Some(vn) and
+            &vn.kind is Kind.VariantDecl(vd) and
+            vd.discr is Some(dv) {
+            add(out, " = ")?
+            if not node_text(an, dv.i.raw(), 40, out)? { add(out, "?")? }
+        }
+        return Ok()
+    }
+    if x.type_param or x.constraint != NONE {
+        add(out, "comptime ")?
+        add(out, nm)?
+        add(out, ": ")?
+        add(out, if x.constraint != NONE { ix.name(x.constraint) } else { "type" })?
+        return Ok()
+    }
+    if k == index.K_PARAM or k == index.K_LET or k == index.K_VAR or k == index.K_BINDING {
+        add(
+            out,
+            if k == index.K_LET or k == index.K_BINDING {
+                "let "
+            } else if k == index.K_VAR {
+                "var "
+            } else {
+                ""
+            },
+        )?
+        add(out, nm)?
+        defer var t = out.new_like()
+        if value_type_text(an, ix, d, &mut t)? {
+            add(out, ": ")?
+            add(out, t.as_slice())?
+        }
+        return Ok()
+    }
+    if k == index.K_IMPORT {
+        if not node_text(an, x.node, 120, out)? {
+            add(out, "import ")?
+            add(out, nm)?
+        }
+        return Ok()
+    }
+    add(out, nm)
+}
+
+// Starts a note (notes are separated by "  \n").
+pub fn note(notes: &mut List(u8), s: []u8) Abort!void {
+    if notes.len() > 0 { add(notes, "  \n")? }
+    add(notes, s)
+}
+
+pub fn def_notes(an: &Analysis, ix: &Index, d: u32, notes: &mut List(u8)) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    let k = x.kind
+    if k == index.K_TEST {
+        note(
+            notes,
+            "a test: `charmc test` runs it in its own process; `build` and `run` ignore it",
+        )?
+        let res = match &an.res.sema {
+            Some(p) => if x.hir_ty is Some(ht) { is_result(&p.ts, ht) } else { false },
+            None => false,
+        }
+        if res {
+            note(notes, "returns `")?
+            let _ = write_type(an, x.hir_ty, notes)?
+            add(notes, "`")?
+        }
+        return Ok()
+    }
+    let okind = match ix.def(x.owner) { Some(o) => o.kind, None => 0 }
+    if (k == index.K_METHOD or k == index.K_ASSOC_FN or k == index.K_ASSOC_CONST) and
+        x.owner != NONE {
+        if okind == index.K_INTERFACE {
+            let has_default = match get_node(&an.res.ast, x.node) {
+                Some(n) => match &n.kind {
+                    Kind.FnDecl(f) => f.body.is_some(),
+                    Kind.ConstDecl(c) => c.value.is_some(),
+                    _ => false,
+                },
+                None => false,
+            }
+            let what: []u8 = if k != index.K_ASSOC_CONST { "method" } else { "associated constant" }
+            note(notes, if has_default { "default " } else { "required " })?
+            add(notes, what)?
+            add(notes, " of the interface `")?
+            add(notes, ix.name(x.owner))?
+            if has_default {
+                add(notes, "` (a type's own `")?
+                add(notes, ix.name(d))?
+                add(notes, "` wins)")?
+            } else {
+                add(notes, "`")?
+            }
+        } else {
+            note(notes, kind_words(k))?
+            add(notes, " of `")?
+            add(notes, ix.name(x.owner))?
+            add(notes, "`")?
+        }
+    }
+    if k == index.K_CONST or k == index.K_ASSOC_CONST or k == index.K_LOCAL_CONST {
+        // A constant holding a type a type constructor made (D-146).
+        let ct = index.tool_at(ix, index.TL_CONST_TYPE, d, d)
+        if ct != NONE {
+            let r = *ix.tools.get(ct as usize)?
+            note(notes, "`")?
+            add(notes, index.tool_text(ix, r.a))?
+            add(notes, "`")?
+            if index.tool_text(ix, r.b).len > 0 {
+                // A `std.pipe.Stack`: its layers, lowest first (D-2280).
+                note(notes, "stack layers, lowest first: ")?
+                add(notes, index.tool_text(ix, r.b))?
+            }
+            note(
+                notes,
+                if r.flag {
+                    "kind: **linear** (computed from its contents) — every value must be consumed exactly once"
+                } else {
+                    "kind: **free** — values may be copied and discarded implicitly"
+                },
+            )?
+        }
+    }
+    if k == index.K_INTERFACE {
+        errdefer var ms = List(u32).init(notes.alloc)
+        index_declare.members_of(ix, d, &mut ms)?
+        let n = ms.len()
+        ms.deinit()
+        note(notes, "interface: ")?
+        jsonrpc.put_u64(notes, n as u64)?
+        add(notes, if n == 1 { " member" } else { " members" })?
+        add(notes, "; a type satisfies it by declaring them (spec 3.5)")?
+        defer var es = List(u32).init(notes.alloc)
+        index_declare.embeds_of(ix, d, &mut es)?
+        if es.len() > 0 {
+            note(notes, "embeds ")?
+            var first = true
+            for e in es.as_slice() {
+                if not first { add(notes, ", ")? }
+                first = false
+                add(notes, "`")?
+                add(notes, ix.name(e))?
+                add(notes, "`")?
+            }
+        }
+    } else if index.is_type_kind(k) {
+        let lin = is_linear_def(an, ix, d, 0)?
+        if lin and declared_linear(an, ix, d) {
+            note(notes, "kind: **linear** — every value must be consumed exactly once")?
+        } else if lin {
+            note(
+                notes,
+                "kind: **linear** (it contains a linear field) — every value must be consumed exactly once",
+            )?
+        } else {
+            note(notes, "kind: **free** — values may be copied and discarded implicitly")?
+        }
+        satisfies_note(an, ix, d, notes)?
+        fns_note(ix, d, notes)?
+        for r in ix.tools.as_slice() {
+            if r.kind == index.TL_LAYOUT and r.start == d {
+                note(notes, index.tool_text(ix, r.a))?
+                break
+            }
+        }
+    }
+    if (k == index.K_FIELD or k == index.K_VARIANT) and x.owner != NONE {
+        note(notes, kind_words(k))?
+        add(notes, " of ")?
+        add(notes, if is_linear_def(an, ix, x.owner, 0)? { "linear" } else { "free" })?
+        add(notes, " ")?
+        add(notes, index.kind_name(okind))?
+        add(notes, " `")?
+        add(notes, ix.name(x.owner))?
+        add(notes, "`")?
+    }
+    if index.is_local_kind(k) or k == index.K_FIELD {
+        if x.lin { note(notes, "linear value: must be consumed exactly once")? }
+        closure_signature_note(an, x.hir_ty, notes)?
+        if x.constraint != NONE {
+            note(notes, "type parameter satisfying `")?
+            add(notes, ix.name(x.constraint))?
+            add(notes, "`: in the body it has exactly `")?
+            add(notes, ix.name(x.constraint))?
+            add(notes, "`'s members (spec 3.5)")?
+        } else if x.type_param {
+            note(notes, "type parameter: bound to a type argument in each instance")?
+        } else if k == index.K_PARAM {
+            note(notes, "parameter")?
+        } else if k == index.K_VAR {
+            note(notes, "mutable local")?
+        }
+        if iter_rec(ix, index.TL_ITER_TYPES, d, d) is Some(r) {
+            iterations_note(index.tool_text(ix, r.a), notes)?
+        }
+        if iter_rec(ix, index.TL_UNROLL_LABELS, d, d) is Some(r) {
+            list_note(
+                "a constant of each `comptime for` iteration: ",
+                index.tool_text(ix, r.a),
+                "iterations",
+                notes,
+            )?
+        }
+    }
+    Ok()
+}
+
+pub fn closure_signature_note(an: &Analysis, ty: ?TypeId, notes: &mut List(u8)) Abort!void {
+    let t = ty ?? return Ok()
+    let p = &an.res.sema ?? return Ok()
+    let c = p.ts.closure_of(t) ?? return Ok()
+    defer var sig = notes.new_like()
+    add(&mut sig, "fn(")?
+    for i in 0..c.params.len {
+        if i > 0 { add(&mut sig, ", ")? }
+        if not write_type(an, Some(p.ts.elem(c.params, i)), &mut sig)? { return Ok() }
+    }
+    add(&mut sig, ") ")?
+    if not write_type(an, Some(c.ret), &mut sig)? { return Ok() }
+    note(notes, "closure: `")?
+    add(notes, sig.as_slice())?
+    add(notes, "`")
+}
+
+pub fn fns_note(ix: &Index, d: u32, notes: &mut List(u8)) Abort!void {
+    defer var ms = List(u32).init(notes.alloc)
+    index_declare.members_of(ix, d, &mut ms)?
+    var first = true
+    for m in ms.as_slice() {
+        let mk = match ix.def(m) { Some(mx) => mx.kind, None => 0 }
+        if mk != index.K_METHOD and mk != index.K_ASSOC_FN { continue }
+        if first { note(notes, "associated fns: ")? } else { add(notes, ", ")? }
+        first = false
+        add(notes, "`")?
+        add(notes, ix.name(m))?
+        add(notes, "`")?
+    }
+    Ok()
+}

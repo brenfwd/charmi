@@ -2,15 +2,15 @@
 
 `charmi` is charmc's binary under the language's name (D-2018; `argv[0]` decides nothing).  cli.run dispatches the
 tool's own commands first: the overview, `help CMD` (cli.help_for), `--version` (`--json`: cli.version_json),
-`new` / `init` (scaffold.charmi), `add` / `remove` / `tree` / `clean` (pkgcmd.charmi, editing charmi.toml with
-manifest_edit.charmi), then the compiler's (`fmt`, `audit`, `fix`, `lsp`, `bindgen`, `cache`, `fetch` / `update`,
+`new` / `init` (tools/scaffold.charmi), `add` / `remove` / `tree` / `clean` (tools/pkgcmd.charmi, editing charmi.toml with
+build/manifest_edit.charmi), then the compiler's (`fmt`, `audit`, `fix`, `lsp`, `bindgen`, `cache`, `fetch` / `update`,
 and `build|run|check|test` through parse_args).  usage.charmi holds the texts: OVERVIEW and one per build command
 (BUILD_USAGE, RUN_USAGE, CHECK_USAGE, TEST_USAGE; usage_of / usage_line); a usage error prints the error and
 cli.usage_hint (the usage line and ``run `charmi help CMD` ``).  A package's build passes a `Unit` (name, version,
 `target/` path) down run_file / cmd_build / cmd_run / cmd_check to compile_with, which writes the status lines
 (D-2023: `Compiling` when the `build_hits` counter did not move, `Finished`; only when cli.shows_status: not
 `-q` or `--json`, and stderr a terminal (sys.is_terminal) or `-v`) or, with `--json`, the events of
-events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
+build/events.charmi (`diagnostic` from the `Diagnostics` accessors in the human renderer's order, `artifact`,
 `finished`) on stdout instead of rendering.  The caches are below `$XDG_CACHE_HOME/charmi` (buildcache.root_dir;
 deps.package_cache_dir is its `pkg/`).  tests/charmc/wasm_build.py links `build/bin/charmi` and `build/bin/charmc`
 to HEAD's binary; driver.default_stdlib finds `std/` above the executable's real path.
@@ -31,9 +31,9 @@ root manifest (not a dependency's) sets `Manifest.workspace`: its own directory 
 project.find_workspace (workspace_above: walk up to the first `charmi.toml` with `[workspace]`, parse just that table
 with workspace_patterns, match the package's path with member_matches / glob_segment; the reads go through
 inputs.isfile / read_text so the build cache's input log sees them).  project.lock_dir (workspace ?? dir) is where
-deps.charmi reads and writes `charmi.lock` (lockdir; path sources relative to it; keep_other_entries keeps the other
+build/deps.charmi reads and writes `charmi.lock` (lockdir; path sources relative to it; keep_other_entries keeps the other
 members' entries), where cli.target_path puts `target/`, and what driver.build_inputs and the language server list.
-workspace.charmi turns a start directory into a `Workspace` (load: the root, the members in order, `here`; K0001 /
+build/workspace.charmi turns a start directory into a `Workspace` (load: the root, the members in order, `here`; K0001 /
 K0101 for bad members; a package on its own is a workspace of one) and answers `find`, `unknown_package` and
 `is_program`.  cli.run_members (build / run / check / test without FILE) keeps today's path (one_member on ".")
 unless `-p` / `--workspace` / `--exclude` were given or it runs at a virtual root, then runs run_package (start

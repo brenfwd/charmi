@@ -72,10 +72,10 @@ charmi/
     charmc/           # charmc's own tests: the dump goldens, the tools' goldens, the bootstrap corpus
   charmc/             # the compiler and its tools, self-hosted (Charmi; phase 8): `charmc build|run|check|test|fmt|audit|bindgen|fetch|update|cache|lsp`
     charmi.toml
-    src/              # main.charmi, cli.charmi, lexer.charmi ... codegen.charmi, sema/
+    src/              # main.charmi, cli.charmi, frontend/lexer.charmi ... backend/codegen.charmi, sema/
       fmt.charmi  fmt/            # charmc fmt: the formatter (syntax only: lexer in trivia mode + parser)
-      audit.charmi                # charmc audit (7.1)
-      bindgen.charmi  bindgen/    # charmc bindgen: C headers to Charmi bindings through libclang, loaded at run time
+      tools/audit.charmi          # charmc audit (7.1)
+      tools/bindgen.charmi  tools/bindgen/    # charmc bindgen: C headers to Charmi bindings through libclang, loaded at run time
       lsp/                        # charmc lsp: the language server (docs/lsp.md)
   bootstrap/charmc.wasm.gz  bootstrap/wasm.c       # the wasm seed (the only seed) and its C interpreter (8.6)
   docs/decisions.md  docs/bootstrap.md
