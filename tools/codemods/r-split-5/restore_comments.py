@@ -6,9 +6,13 @@ attributes may sit between), the same declaration line in std/NAME.charmi or std
 when it lacks it.  Declaration lines that occur more than once are skipped (reported)."""
 
 import glob
+import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+from trunk import ORIGIN_TRUNK  # noqa: E402
 
 DECL = re.compile(r"^\s*(pub(\([a-z]+\))? )?((unsafe|inline|extern|comptime) )*(fn|const|var) ")
 
@@ -48,7 +52,7 @@ def block_above(ls, i):
 
 
 def master_blocks(name):
-    text = subprocess.run(["git", "show", f"origin/master:std/{name}.charmi"], capture_output=True, text=True,
+    text = subprocess.run(["git", "show", f"{ORIGIN_TRUNK}:std/{name}.charmi"], capture_output=True, text=True,
                           check=True).stdout
     ls = lines_of(text)
     seen, blocks = {}, {}
