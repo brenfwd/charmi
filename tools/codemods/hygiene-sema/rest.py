@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Second pass of hygiene-sema, after run.py: `TEMP(8x)` markers, slice words and `charmi0` in comments.
+"""Second pass of hygiene-sema, after run.py: temporary markers, slice words and the old compiler name in comments.
 
 Comment text only, line counts stay, idempotent: `python3 tools/codemods/hygiene-sema/rest.py [--check]`.
-A `TEMP(8x): X` marker becomes the plain comment `X` (the thing is still a stand-in and says so in words);
+A temporary marker `X` becomes the plain comment `X` (the thing is still a stand-in and says so in words);
 "8g's X" becomes "the X"; the old Python compiler is "the bootstrap".
 """
 import re
