@@ -421,6 +421,8 @@ charmi rename src/util.charmi:Point.x px         # FILE:NAME[.MEMBER]: a declara
 charmi rename src/util.charmi:12:8 helper2       # FILE:LINE:COL: the symbol there
 charmi rename --map tools/std-renames.tsv        # many at once: TARGET<TAB>NEW, or MODULE<TAB>OLD<TAB>NEW<TAB>KIND
 charmi move src/lexer.charmi src/front/lexer.charmi
+charmi move src/util.charmi:next src/shapes.charmi   # a declaration to another module
+charmi move --batch moves.tsv                         # many at once: DECL<TAB>DEST.charmi per line
 ```
 
 - **Exact.**  Each file that spells the name is analyzed, and only occurrences that refer to the def are edited: a
@@ -430,8 +432,8 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   a macro's raw tokens), and a new name that is taken or would hide the def in any file that uses it.
 - **Verified before writing** (a rename): each analysis the plan came from is repeated in memory with the new
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
-  refuses the rename and names the first new error, exit 1, nothing written.  A move is checked after writing and
-  undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
+  refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
+  same way; a module move is checked after writing and undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
 - **Members of a constructed type** are found by the constructor's name (`std.collections.List.new_like`,
   `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.new_like()`, `mem.Box(T).new`).
   A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
@@ -452,6 +454,11 @@ charmi move src/lexer.charmi src/front/lexer.charmi
   gives DEST the source's imports it uses and an `import` of each source item it uses (made `pub`, reported).  Each
   reference elsewhere imports it from DEST: `import src.mod.next` is rewritten, a qualified `util.next` loses its
   qualifier and the file gets `import dest.next`.  Markdown blocks are not edited by a declaration move.
+- **`move --batch FILE`**: each line `DECL<TAB>DEST.charmi` (`#` comments), planned together against the files as
+  they are and verified once.  Declarations that move together keep working: a moved one that uses another is
+  given an import of it only when they go to different modules, and a reference inside a moved text is edited
+  there.  A bad line refuses the whole batch with every such `FILE:LINE`.  Cost: one analysis per package, not per
+  move; a file outside the source's package is looked at only when it mentions the source module's name.
 - Not yet: `charmi.toml` paths, a file's `package` line, `workspace/willRenameFiles`.
 - In the editor, rename edits the package's other files with the same occurrences (`maxReferenceFiles` bounds it;
   past the bound it refuses and names `charmi rename`).
