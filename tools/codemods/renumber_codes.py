@@ -33,6 +33,8 @@ EXEMPT_PREFIXES = (
     "docs/proposals/w23-",
     LEGACY_FILE,
     "charmc/src/explain.charmi",
+    # A TOML parser corpus: its expected errors give columns, which a longer code would shift.
+    "charmc/testdata/toml/",
 )
 # Registry order of the letters (docs/proposals/w23-error-codes.md section 3).
 LETTER_ORDER = "SNTLBPCMFKXI"
