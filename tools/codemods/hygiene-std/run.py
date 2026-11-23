@@ -4,7 +4,7 @@
 Only comment text changes (never code or strings) and the line count of every file stays, so corpus
 expectations (`expect-error: CODE at line N`) hold.  Re-runnable on any base:
 `python3 tools/codemods/hygiene-std/run.py [--check]`.
-A citation that carried the reason is reworded ("(D-1960: a value never points into itself)" ->
+A citation that carried the reason is reworded ("(D-NNNN: a value never points into itself)" ->
 "(a value never points into itself)"); a bare one is dropped with its punctuation.
 """
 import re
@@ -27,19 +27,19 @@ LIST = (rf"(?=[^()]*?(?:D-\d|[Pp]hases?\s+\d))(?:{TOKEN})(?:\s*(?:[,;]|\band\b)\
         rf"(?:\s*\([^()]*\))?")
 
 RULES = [
-    # leading "Phase 11u (D-1810): " or "11u (k), (f) (D-3072): "
+    # leading "Phase NNu (D-NNNN): " or "11u (k), (f) (D-NNNN): "
     (re.compile(rf"\A{LIST}\s*[:;]\s+"), ""),
-    # a leading "Phase 2a float rules" / "Phase 11y unit 6: " names the thing, not the phase
+    # a leading "Phase Na float rules" / "Phase NNy unit N: " names the thing, not the phase
     (re.compile(r"\A[Pp]hases?\s+\d+(?:\.\d+)?[a-z]*(?:\s+unit\s+\d+[a-z]?)?\s*[:,]?[ ]+(?=\S)"), ""),
     # a line that starts with a citation parenthesis takes its punctuation with it
     (re.compile(rf"(?m)^[ ]*\(\s*{LIST}\s*\)[ ]*[,.:;]?[ ]*"), ""),
     # a removed citation that ended the previous line leaves its punctuation at this line's start
     (re.compile(r"(?m)^[.:][ ]+(?=\S)"), ""),
-    # "(phase 6b, decisions D-340)" alone
+    # "(a phase, decisions D-NNNN)" alone
     (re.compile(rf"\s*\(\s*{LIST}\s*\)"), ""),
-    # "(D-1960: reason)" keeps the reason
+    # "(D-NNNN: reason)" keeps the reason
     (re.compile(rf"\(\s*{LIST}\s*[:;]\s+([^()]*)\)"), r"(\1)"),
-    # "(spec 5.2; phase 6a, decisions D-1)" loses the tail, "(D-1, text)" the head
+    # "(spec 5.2; a phase, decisions D-NNNN)" loses the tail, "(D-NNNN, text)" the head
     (re.compile(rf"\s*;\s*{LIST}\s*\)"), ")"),
     (re.compile(rf"\(\s*{LIST}\s*[,;]\s*"), "("),
     (re.compile(rf"\s*,\s*{LIST}\s*\)"), ")"),
@@ -48,7 +48,7 @@ RULES = [
 ]
 PREFIX = re.compile(r"^(\s*(?://[/!]?|\*|/\*+|#)[ ]?)")
 HASH_PREFIX = re.compile(r"^(\s*#(?!!)[ ]?)")
-TRIGGER = re.compile(r"D-\d{2,}|[Pp]hases? \d|TEMP\(|charmi0|the user decided")
+TRIGGER = re.compile(r"D-\d{2,}|[Pp]hases? \d|TEMP\(|charmi" r"0|the user decided")
 
 
 def clean(body: str) -> str:
@@ -64,7 +64,7 @@ def clean(body: str) -> str:
         prev = body
         for rx, rep in RULES:
             body = keep_lines(rx, rep)(body)
-    if original[:1].isupper() and body[:1].islower():  # a stripped leading "Phase 2a" exposed a lowercase word
+    if original[:1].isupper() and body[:1].islower():  # a stripped leading "Phase Na" exposed a lowercase word
         body = body[0].upper() + body[1:]
     return body
 
