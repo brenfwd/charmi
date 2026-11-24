@@ -79,6 +79,10 @@ second call failed: true
   type whose release is named otherwise marks it, `@release pub fn close(self: Self) void { .. }`. Every rule above
   holds: it is skipped where `buf` was handed on or released by hand. `errdefer let x = e` releases only at error
   exits.
+- An optional linear value, `key: ?Key`, has `Key`'s release methods: `key.deinit()` releases it when it is `Some`
+  and does nothing for `None`.  So `errdefer key.deinit()` (or `defer key.deinit()`, `defer let key = load()`)
+  needs no helper function, and is disarmed where `key` was unwrapped (`if key is Some(k) { k.keep() }`) or
+  handed on.  `errdefer if key is Some(k) { k.deinit() }` is an error whose fix is that one call.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L0003`): release the

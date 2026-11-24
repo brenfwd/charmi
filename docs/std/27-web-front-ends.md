@@ -1,0 +1,108 @@
+## Web front ends: `std.web`
+
+`std.web` ships a browser front end inside the one static binary that serves its API (design:
+docs/proposals/std-web.md).  It sits on std.http's routes and fibers and adds four things, each one line in the
+common case:
+
+```charmi
+import std.http
+import std.web
+
+const DIST = @embed_dir("../web/dist")            // the front end's build output, compiled in
+
+const Board = struct { pub title: []u8, pub cards: []Card }
+const Card = struct { pub id: u64, pub text: []u8 }
+
+const App = struct { live: web.Live(Board) }
+
+fn events(app: &App, req: &http.Request, res: &mut http.Response) !void { app.live.stream(req, res) }
+
+const ROUTES = (
+    http.get("/api/events", events),
+    web.spa(DIST),                                // last: every GET the API routes did not take
+)
+
+/// The TypeScript the front end imports (`web/src/api.ts`), from the same types.
+const API_TS: []u8 = web.typescript(&[Board])
+```
+
+A whole program (state shared by handlers, `main`, the `--emit-ts` flag, a self-test) is `examples/web_spa`.
+Handlers get `&App`: shared mutable state goes behind `std.sync.Atomic` (a counter, as in the example) or a
+`std.sync.Mutex` taken with `fiber.lock`; a request body decoded with `req.json(T)` uses `std.str.String` for its
+text fields (a `[]u8` cannot own decoded text), while a type that is only sent may use `[]u8`.
+
+### Serving the single-page app: `web.spa(DIST)`
+
+One catch-all route.  For a request it did not leave to an earlier route it answers:
+
+| Request | Answer |
+|---|---|
+| a file of the tree | its bytes, `Content-Type` from the extension, the sha256 `ETag`, 304 on `If-None-Match` |
+| a fingerprinted file (`assets/..`, or `app-3f9a1c2e.js`) | as above with `Cache-Control: public, max-age=31536000, immutable` |
+| any other file, `index.html` | `Cache-Control: no-cache` (kept, revalidated before each use) |
+| `/threads/42` (no file, no extension) | `index.html`, for the front end's router |
+| `/api/...` or `/missing.png` with no file | 404: an API client or a missing asset never gets HTML |
+| `/_web/client.js` | the client snippet (below) |
+| `/_web/reload` | an SSE stream: the build id, then keep-alives until the server stops |
+
+`index.html` gets `<script src="/_web/client.js">` (not deferred, so an inline script may call `charmi` at once) before its first script, under its own ETag.  `web.spa_with(DIST,
+opts)` changes the index page, the API prefix, the assets directory or the injection (`web.SpaOptions.default()`
+and the fields to change).
+
+### Reloading on a new build
+
+`web.build_id(DIST)` is 16 hex digits hashed over every file's path and sha256: it changes with any byte of the
+front end.  The client snippet remembers the first id it sees and reloads the page when a reconnect brings another
+one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `charmi.beforeReload = () => ..` in the
+page to keep a draft or a scroll position.
+
+### A live channel: `web.Live(T)`
+
+```charmi
+var app = App { live: web.Live(Board).init(env.allocator(), DIST)? }   // DIST: its streams carry the build id
+defer app.deinit()          // App's own deinit destructures it: `let App { live } = self; live.deinit()`
+...
+app.live.publish(&board)?        // from any handler, background task, fiber or thread
+```
+
+and in the page:
+
+```js
+charmi.live("/api/events", (board) => render(board), () => refetchEverything());
+```
+
+Each message is encoded once as JSON and sent to every open stream with an event id.  A new client gets the newest
+message first (state sync: the page renders at once; `LiveOptions.greet = false` turns it off).  A browser that
+reconnects sends `Last-Event-ID` and gets what it missed from the last `history` (64) messages; one that missed more,
+or saw ids of an earlier run, gets `event: resync` and the newest message.  Streams end at once when the server
+stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
+(503 past it), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
+
+### Shared types: `web.typescript`
+
+`web.typescript(&[Board, Message])` is, at compile time, the text of a `.ts` file declaring every struct and enum
+reachable from the listed types, in the shapes std.json writes: an `interface` per struct (`@json.field` renames and
+skips applied, an option `T | null`), a string union per plain enum, `{ Variant: payload }` members for variants with
+a payload, `number`, `boolean`, `string`, `T[]`, tuples and `Record<string, V>`.  `web.write_typescript(&env, path,
+API_TS)?` writes it only when it changed; call it from a flag of the program (`--emit-ts web/src/api.ts`) and check the
+file in, so a CI step `app --emit-ts web/src/api.ts && git diff --exit-code` catches a front end out of date.  A field
+with no JSON form is a compile error naming the type and the field path.
+
+### An installable app: `web.pwa(DIST, manifest)`
+
+```charmi
+const APP = web.Manifest.named("notes")
+    .colors("#0b0d12", "#0b0d12")
+    .icon(web.Icon.png("icon-192.png", 192))
+    .icon(web.Icon.maskable("icon-512.png", 512))
+
+const ROUTES = (http.get("/api/events", events), web.pwa(DIST, APP))
+```
+
+`web.pwa` is `web.spa` plus `/manifest.webmanifest` (`application/manifest+json`) and `/sw.js`, a generated service
+worker that precaches every file of the tree under the build id: a new build installs a new cache and deletes the
+old one, in step with the page's reload.  It answers assets from the cache and pages from the network (the cached
+`index.html` when offline), never touches `/api/` or `/_web/`, and shows Web Push messages (`{"title", "body", "url",
+"tag", "icon"}`) with a tap that focuses the app.  A `sw-extra.js` in the tree is imported into it; a `sw.js` of your
+own replaces it.  `sw.js` is served `no-cache` with `Service-Worker-Allowed: /`.  An icon that is not in the tree is a
+compile error at the `web.Icon.png(..)` that names it.
