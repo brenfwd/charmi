@@ -7,6 +7,9 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **I0001 with an `orm.Database` type beside web.PushTestService** (M, Opus; web-push-magic): tests/backlog/ice_orm_type_with_push_test_service.charmi;
+  the driver reports only `Internal`; reduce it, fix it, move it to tests/run.
+
 - **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
   => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
   so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
