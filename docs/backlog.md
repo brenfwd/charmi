@@ -120,3 +120,14 @@ Platform and tooling
   package-wide check sees every locked type, so it can.
 - **A typo in the lock** reads as a change in the code ("is `i32 Varint` here, but peers .. send `i32 varint`");
   the wording is neutral, but validating lock shapes (known kinds, parameters) would name the lock line instead.
+
+## Ergonomics review of magic-tests (2026-11-24)
+
+Fixed in the lane: `env: &Env` among fixtures (L0001 on a fixture's `?` path; the `Env`'s release now comes first),
+`charmi test --update-snapshots` spelled as the docs spell it, imports in the fixture snippet of docs/std/05-tests.md.
+Recorded (outside the lane's files, time box reached):
+- **`./x remote try test` on stdin hides compile errors**: a program that does not parse printed `no tests found
+  ... ok` with exit 0 (locally: S0001).  `try test` should fail on a compile error and warn on 0 tests.
+- **`pub struct X { .. }` / `impl`** get the generic S0001 "expected an item"; help should say `const X = struct { .. }`.
+- **`@compile_error_at` notes leak the library frame** ("reported by @compile_error_at in std.testing.fixture(T =
+  Plain) at std/testing.charmi:..."): the C0005 of a non-fixture parameter is at the right token, the note is noise.

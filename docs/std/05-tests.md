@@ -20,6 +20,10 @@ afterwards, also when the test fails.  `env: &Env` borrows the test's `Env`,
 which the runner finishes.
 
 ```
+import std.fs
+import std.mem
+import std.testing
+
 test "saves" (env: &Env, alloc: mem.Allocator, dir: fs.TempDir) {
     defer let path = dir.join(alloc, "app.toml")?
     env.fs().write_file(path.as_slice(), "port = 80")?

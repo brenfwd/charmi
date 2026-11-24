@@ -92,7 +92,7 @@ class TestSnapshots(unittest.TestCase):
         r = self.run_test()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("snapshot `home page` is not recorded yet", r.stdout)
-        self.assertIn("charmc test --update-snapshots", r.stdout)
+        self.assertIn("charmi test --update-snapshots", r.stdout)
         self.assertFalse(os.path.exists(self.snaps))
         # --update-snapshots writes both (one run per snapshot) and the test passes.
         r = self.run_test("--update-snapshots")
