@@ -624,14 +624,25 @@ def is_publish_process(pid: int) -> bool:
 
 
 def is_process_of(pid: int, script: str) -> bool:
-    """Whether `pid` runs `script` (its command line says so); true where /proc cannot tell."""
+    """Whether `pid` runs `script` (its command line says so); true where nothing can tell."""
+    if not os.path.isdir("/proc"):
+        return ps_command_has(pid, script)
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return script.encode() in f.read()
     except FileNotFoundError:
-        return not os.path.isdir("/proc/self")  # no such process, or no /proc at all
+        return False  # no such process
     except OSError:
         return True
+
+
+def ps_command_has(pid: int, script: str) -> bool:
+    """`is_process_of` without /proc (macOS): the command line from `ps`."""
+    try:
+        p = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return script in p.stdout
 
 
 def ensure_worktree(main: str) -> str:
