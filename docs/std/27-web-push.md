@@ -45,7 +45,7 @@ one; at most 32 base64url characters) and `timeout`:
 `sender.send(&sub, payload, push.Options { urgency: .High, topic: Some("build") })`.
 
 A subscription kept in a type of your own (with extra fields) is sent with
-`sender.send_to(endpoint, &keys, payload, opts)`.  Another TLS root store: `Sender.with_client(&env, keys,
+`sender.send_to(endpoint, &keys, payload, opts)`.  Another TLS root store: `Sender.init_client(&env, keys,
 subject, http.Client.init_tls(&env, cfg))`.
 
 **Layers.**  `push.request(alloc, rng, &keys, subject, now_secs, endpoint, &sub_keys, payload, opts)` builds the
@@ -54,7 +54,7 @@ timeout)`), for a queue or an HTTP client of your own; `push.encrypt(alloc, rng,
 RFC 8291 body alone (at most `MAX_PAYLOAD` = 3,993 bytes); `keys.authorization(alloc, endpoint, subject, expires)`
 the `vapid t=..., k=...` header alone.
 
-Errors are `PushError`: `PayloadTooLarge`, `BadSubscriptionKey`, `BadEndpoint`, `BadVapidKey`, `BadSubject` (the
-subject must be a `mailto:` or `https:` URL), `BadTopic`, `Fetch(..)` (the push service was not reached),
+Errors are `PushError`: `PayloadTooLarge`, `InvalidSubscriptionKey`, `InvalidEndpoint`, `InvalidVapidKey`, `InvalidSubject` (the
+subject must be a `mailto:` or `https:` URL), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
 `Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome`.
 
