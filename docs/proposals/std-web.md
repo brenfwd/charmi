@@ -1,7 +1,7 @@
 # std.web: a web front end from one static binary
 
-Status: slices 1 (SPA, reload, live channel), 2 (TypeScript types) and 3 (PWA) implemented in lane std-web-1; slice 4
-(Web Push, `std.web.push`) in lane std-web-4.  User guide: docs/std/27-web-front-ends.md.
+Status: SPA serving, reload, the live channel, TypeScript types and the PWA files are implemented in lane std-web-1;
+Web Push (`std.web.push`) in lane std-web-4.  User guide: docs/std/27-web-front-ends.md.
 
 The bar is MAGICAL (charmi-language-feature): a Charmi program that has a browser front end ships it inside its own
 static binary, and the right thing (cache headers, SPA fallback, reload on deploy, live updates, one source of truth
@@ -113,7 +113,7 @@ fixes `http.serve`, whose `NoState {}` did not compile outside std.http).
 1. Hobby: `web.spa(DIST)` as the last route.  Files, caching, fallback, reload: done.
 2. Live page: `web.Live(T)`, `publish` from handlers; the page calls `charmi.live`.
 3. Typed front end: `web.typescript(&[..])` + `--emit-ts` + the "file is current" test in CI.
-4. Installable app: `web.pwa(DIST, MANIFEST)`; Web Push with `std.web.push` (slice 4).
+4. Installable app: `web.pwa(DIST, MANIFEST)`; Web Push with `std.web.push` (lane std-web-4).
 5. Many clients: `LiveOptions { history, max_clients, keepalive }`; one publisher per change, no per-client polling;
    a channel per topic (`Live(Board)`, `Live(Chat)`).
 6. Several servers behind a load balancer: the history is per process, so a client that reconnects to another
