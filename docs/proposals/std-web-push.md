@@ -17,11 +17,11 @@ none written in Charmi: RFC 8030 delivery, RFC 8291 aes128gcm payload encryption
 | `VapidKeys` (linear, `NO_FORMAT`) | `generate(rng)`, `from_private_key(b64u)`, `from_pem(text)`; `private_key(alloc) SecretBytes`, `to_pem(alloc) SecretBytes`, `public_key(alloc) String` (the `applicationServerKey`), `authorization(alloc, endpoint, subject, expires) String` |
 | `Subscription { endpoint, keys: SubscriptionKeys { p256dh, auth } }` | `PushSubscription.toJSON()`; `from_json(alloc, text)`; decodable inside the user's own std.json types |
 | `Options { ttl_secs = 2419200, urgency = .Normal, topic = None, timeout = 30 s }` | the `TTL`, `Urgency`, `Topic` headers |
-| `Sender` (linear) | `init(&env, keys, subject)`, `with_client(&env, keys, subject, client)`; `send(&sub, payload, opts = Options {}) PushError!Outcome`, `send_to(endpoint, &keys, payload, opts)`, `keys()` |
+| `Sender` (linear) | `init(&env, keys, subject)`, `init_client(&env, keys, subject, client)`; `send(&sub, payload, opts = Options {}) PushError!Outcome`, `send_to(endpoint, &keys, payload, opts)`, `keys()` |
 | `Outcome` | `Delivered(u16)` (2xx), `Gone(u16)` (404/410: delete the subscription), `Rejected(u16)`; `status()`, `of_status(u16)` |
 | `request(alloc, rng, &vapid, subject, now_secs, endpoint, &keys, payload, opts) Request` | body and headers without the network; `Request.header(name)`, `Request.send(&client, endpoint, timeout)` |
 | `encrypt(alloc, rng, &p256dh, &auth, payload)`, `encrypt_with(..)` | the RFC 8291 body alone; `encrypt_with` takes a fixed sender key and salt for test vectors |
-| `PushError` | `PayloadTooLarge`, `BadSubscriptionKey`, `BadEndpoint`, `BadVapidKey`, `BadSubject`, `BadTopic`, `Fetch(..)`, `Crypto(..)`, `Rng(..)`, `OutOfMemory` |
+| `PushError` | `PayloadTooLarge`, `InvalidSubscriptionKey`, `InvalidEndpoint`, `InvalidVapidKey`, `InvalidSubject`, `InvalidTopic`, `Fetch(..)`, `Crypto(..)`, `Rng(..)`, `OutOfMemory` |
 
 ### Decisions
 
@@ -97,7 +97,7 @@ fn send_one(self, sender: &push.Sender, sub: &Subscription, data: []u8) u16 {
         Err(_) => 0,
     }
 }
-// `send` makes the sender once: push.Sender.with_client(self.env, key, vapid_subject(self.env), client)
+// `send` makes the sender once: push.Sender.init_client(self.env, key, vapid_subject(self.env), client)
 // with `client` from std.http (`http.Client.init` or `init_tls` with AGENTIO_PUSH_CA's roots).
 ```
 
