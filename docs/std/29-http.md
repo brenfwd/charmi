@@ -3,7 +3,8 @@
 `import std.http` serves and fetches HTTP/1.1 (the design: docs/proposals/std-http.md).  Routes are a comptime
 tuple; the dispatcher is generated at compile time, and a malformed pattern or a handler of the wrong shape is a
 compile error naming the route.  A fetch of a URL someone else supplied goes under an address policy, and a
-self-signed device is trusted by a pin: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
+self-signed device is trusted by a pin; a fetch reaches public addresses only, reads 16 MiB and takes 60 s unless
+`allow`, `body_limit` and `deadline` say otherwise: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
 
 ```charmi
 fn hello(req: &http.Request, res: &mut http.Response) !void {
@@ -24,6 +25,8 @@ pub fn main(env: Env) !void {
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
   `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+* Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
+  browser never reinterprets a JSON or file answer as HTML.
 
 ### Live updates and shutdown
 
