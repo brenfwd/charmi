@@ -10,7 +10,7 @@
 //   path under `api/` or with an extension (`/logo.png`) is a 404 instead: an API client or a missing asset never
 //   gets HTML;
 // * `/_web/client.js`: the client snippet (reload on a new build, `charmi.live`), which `index.html` gets a
-//   `<script>` tag for, injected before `</head>`;
+//   `<script>` tag for, injected before the head's first script (or before `</head>`);
 // * `/_web/reload`: a Server-Sent Events stream that sends the build id (`build_id(DIST)`, a hash of the tree)
 //   and then only keep-alives, until the server stops.  A browser reconnects after a restart; a new id makes the
 //   page reload.
@@ -21,6 +21,8 @@ import std.hash.fxhash.FxHasher
 import std.http
 import std.http.parse
 import std.mem
+import std.meta.text
+import std.web.pwa
 import std.testing
 import std.time.Duration
 
@@ -55,6 +57,8 @@ pub const SpaOptions = struct {
     pub assets_dir: []u8,
     /// Whether `index` gets `<script src="/_web/client.js" defer>` before `</head>`.
     pub inject_client: bool,
+    /// The web app manifest: set, the site is an installable app (std.web.pwa; `web.pwa` sets it).
+    pub manifest: ?pwa.Manifest,
 
     /// `index.html`, `api/`, `assets/`, the client injected.
     pub fn default() SpaOptions {
@@ -62,8 +66,16 @@ pub const SpaOptions = struct {
             index: "index.html",
             api_prefix: "api/",
             assets_dir: "assets/",
-            inject_client: true
+            inject_client: true,
+            manifest: None
         }
+    }
+
+    /// These options with a manifest (std.web.pwa).
+    pub fn with_manifest(self: Self, m: pwa.Manifest) SpaOptions {
+        var o = self
+        o.manifest = Some(m)
+        o
     }
 }
 
@@ -81,7 +93,21 @@ pub fn spa_with(comptime d: embed.Dir, comptime opts: SpaOptions) http.server.Ro
 
 /// The generated handler behind `spa`: `serve` is an `http` handler of its own, for a route of your choosing.
 pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
+    comptime pwa.check_icons(d, opts.manifest ?? pwa.Manifest.named(""))
     struct {
+        const Self = @This()
+        const IS_PWA: bool = opts.manifest.is_some()
+        const MANIFEST: pwa.Manifest = opts.manifest ?? pwa.Manifest.named("")
+
+        // What `index` gets before `</head>`.
+        const HEAD: []u8 = comptime if not opts.inject_client {
+            ""
+        } else if IS_PWA {
+            text.concat(pwa.MANIFEST_TAG, PWA_CLIENT_TAG)
+        } else {
+            CLIENT_TAG
+        }
+
         /// Serves `req.param("path")` (or the whole path) from the tree, as the module doc says.
         pub fn serve(req: &http.Request, res: &mut http.Response) !void {
             let path = site_path(req)
@@ -90,9 +116,17 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                 let id = build_id(d)
                 return stream_build(req, res, &id)
             }
+            comptime if Self.IS_PWA {
+                if path == "manifest.webmanifest" and not d.contains(path) {
+                    _ = res.header("Cache-Control", REVALIDATE).header("Content-Type", "application/manifest+json")
+                    res.json(pwa.Manifest, &Self.MANIFEST)
+                    return Ok()
+                }
+                if path == "sw.js" { return serve_worker(d, req, res) }
+            }
             let wanted = if path.len == 0 { opts.index } else { path }
             if d.entry(wanted) is Some(e) {
-                if wanted == opts.index { return serve_index(req, res, &e, opts.inject_client) }
+                if wanted == opts.index { return serve_index(req, res, &e, Self.HEAD) }
                 let policy = if fingerprinted(wanted, opts.assets_dir) {
                     IMMUTABLE
                 } else {
@@ -106,7 +140,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                 return Ok()
             }
             match d.entry(opts.index) {
-                Some(e) => serve_index(req, res, &e, opts.inject_client),
+                Some(e) => serve_index(req, res, &e, Self.HEAD),
                 None => {
                     res.file(req, None)  // no index page in the tree
                     Ok()
@@ -123,11 +157,36 @@ fn site_path(req: &http.Request) []u8 {
     if p.len > 0 and p[0] == b'/' { p.slice(1, p.len) ?? "" } else { p }
 }
 
-// The index page, revalidated each time, with the client's script tag when `inject` (its ETag then marks the
-// injected form, so a cache never mixes the two).
-fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, inject: bool) !void {
+// Where the client's tags go: before the head's first script (so the page's own scripts, deferred or not, find
+// `charmi` defined), else before `</head>`; None without a `</head>`.
+fn injection_point(page: []u8) ?usize {
+    let end = mem.index_of_slice(u8, page, "</head>") ?? return None
+    match mem.index_of_slice(u8, page, "<script") {
+        Some(s) => Some(if s < end { s } else { end }),
+        None => Some(end),
+    }
+}
+
+// The service worker: the tree's own `sw.js`, else the generated one; never cached unrevalidated, allowed the
+// whole site.
+fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void {
+    _ = res.header("Cache-Control", REVALIDATE).header("Service-Worker-Allowed", "/")
+    if d.get("sw.js") is Some(own) {
+        res.bytes("text/javascript; charset=utf-8", own)
+        return Ok()
+    }
+    let id = build_id(d)
+    defer var js = List(u8).init(req.allocator())
+    pwa.service_worker(d, &id, &mut js)?
+    res.bytes("text/javascript; charset=utf-8", js.as_slice())
+    Ok()
+}
+
+// The index page, revalidated each time, with `head` before its `</head>` (its ETag then marks the injected
+// form, so a cache never mixes the two).
+fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, head: []u8) !void {
     _ = res.header("Cache-Control", REVALIDATE)
-    let at = if inject { mem.index_of_slice(u8, e.bytes, "</head>") } else { None }
+    let at = if head.len > 0 { injection_point(e.bytes) } else { None }
     let Some(cut) = at else {
         res.file(req, Some(*e))
         return Ok()
@@ -147,7 +206,7 @@ fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, inj
     }
     defer var page = List(u8).init(req.allocator())
     page.extend_from_slice(e.bytes.slice(0, cut) ?? "")?
-    page.extend_from_slice(CLIENT_TAG)?
+    page.extend_from_slice(head)?
     page.extend_from_slice(e.bytes.slice(cut, e.bytes.len) ?? "")?
     res.html(page.as_slice())
     Ok()
@@ -155,6 +214,9 @@ fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, inj
 
 /// The tag `index.html` gets (before `</head>`).
 pub const CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\" defer></script>\n"
+
+/// The tag a PWA's `index.html` gets: the client, which also registers the service worker.
+pub const PWA_CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\" data-sw=\"/sw.js\" defer></script>\n"
 
 // Whether an `If-None-Match` list names `etag` (or is `*`); `W/` is accepted (weak comparison).
 fn tag_listed(list: []u8, etag: []u8) bool {
@@ -266,6 +328,8 @@ pub const CLIENT_JS: []u8 =
     \\// std.web client: reloads the page when the server's build changes; charmi.live(url, onMessage, onResync)
     \\// subscribes to a std.web live channel (JSON messages, resumed with Last-Event-ID on reconnect).
     \\(() => {
+    \\  const me = document.currentScript;
+    \\  if (me && me.dataset.sw && "serviceWorker" in navigator) navigator.serviceWorker.register(me.dataset.sw);
     \\  let build = null, live = false;
     \\  const seen = (id) => {
     \\    if (build === null) { build = id; return; }
@@ -315,6 +379,9 @@ test "extensions, API paths and ETag lists" {
     testing.expect(not is_api("api/x", ""))?
     testing.expect(tag_listed("\"a\", W/\"b\"", "\"b\""))?
     testing.expect(tag_listed("*", "\"b\""))?
+    testing.expect(injection_point("<head><script></script></head>") == Some(6))?
+    testing.expect(injection_point("<head><title></title></head><script>") == Some(21))?
+    testing.expect(injection_point("<p>no head</p>").is_none())?
     testing.expect(not tag_listed("\"a\"", "\"b\""))?
 }
 
