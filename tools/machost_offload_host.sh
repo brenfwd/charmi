@@ -6,8 +6,10 @@
 # tools/ci_remote_host.sh (~/.config/charmi/ci-remote.env).  A new lane directory starts from an APFS clone (no extra
 # disk) of ~/charmi-ci/wt/build, so it does not rebuild charmc from the seed.  Before each run the lane directories
 # are evicted least-recently-used until they total under CAP_GB; only ~/charmi-ci/offload/* is ever removed.
-# Prints `offload: started` once the lane is ready (no such line = the caller falls back to running locally),
-# then `offload: exit N` after the command.
+# Builds the lane's charmc first (the wasm route, cached host-wide by the tree's hash; a seed whose own commit cannot
+# be built for darwin falls back to this tree in bootstrap/wasm_bootstrap.sh); a failed build is
+# `offload: REFUSED ...`.  Prints `offload: started` once the lane is ready (no such line = the caller falls back to
+# running locally), then `offload: exit N` after the command.
 set -u
 main() {
 D=$HOME/charmi-ci
@@ -32,8 +34,16 @@ while [ "$(du -sk "$O" | awk '{print $1}')" -gt $((cap_gb * 1048576)) ]; do
     echo "offload: evicting $victim"
     rm -rf "$victim"
 done
+cd "$O/$lane" || { echo "offload: REFUSED no lane directory"; exit 3; }
+# Linux caps every build with systemd-run (CLAUDE.md); macOS runs the builds unscoped.
+command -v systemd-run > /dev/null || export CHARMI_BOOTSTRAP_SCOPE=
+echo "offload: building charmc"
+if ! timeout "$tmo" uv run -q python tests/charmc/wasm_build.py > .offload-build.log 2>&1 < /dev/null; then
+    echo "offload: REFUSED the charmc build failed on $(hostname -s): $(grep -v '^ *$' .offload-build.log | tail -1)"
+    exit 3
+fi
 echo "offload: started"
-cd "$O/$lane" && timeout "$tmo" ./x "$@" < /dev/null
+timeout "$tmo" ./x "$@" < /dev/null
 rc=$?
 touch "$O/$lane/.last-used"
 echo "offload: exit $rc"

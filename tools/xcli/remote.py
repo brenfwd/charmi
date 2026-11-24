@@ -4,8 +4,9 @@
 
 rsyncs the worktree to ~/charmi-ci/offload/<lane> on machost, runs `./x <command>` there (tools/machost_offload_host.sh)
 and streams its output back, tagged `[machost darwin-arm64]`.  Opt-in; falls back to running the command here when
-machost is unreachable, on battery under 20% (~/.local/bin/machost-health) or short of disk.  Only test commands are
-allowed: the gate, queue and landing stay on Linux.
+machost is unreachable, on battery under 20% (~/.local/bin/machost-health), short of disk, or cannot build charmc
+(the host script's own build, or a build failure the command prints): a test failure is the result.  Only test
+commands are allowed: the gate, queue and landing stay on Linux.
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAli
 RSYNC_FILTERS = ["--filter=:- .gitignore", "--exclude=.git", "--exclude=/build", "--exclude=/.venv", "--exclude=/scratch",
                  "--exclude=__pycache__"]
 HOST_SCRIPT = os.path.join(ROOT, "tools", "machost_offload_host.sh")
+# A line of the remote command's output saying charmc itself could not be built there (tests/charmc/wasm_build.py,
+# bootstrap/wasm_bootstrap.sh, ci.sh): the run says nothing about the lane, so it runs here instead.
+BUILD_FAILED = re.compile(r"^(charmc-build: FAIL|wasm_bootstrap: .*failed|ci\.sh: FAIL: the wasm route)")
 
 
 def lane_name(root: str) -> str:
@@ -74,21 +78,22 @@ def sync(lane: str) -> bool:
 
 
 def run_remote(lane: str, command: list[str], timeout_s: int) -> tuple[bool, int]:
-    """Run on machost, streaming its output: (the command started there, its exit code)."""
+    """Run on machost, streaming its output: (the command ran there with a charmc, its exit code)."""
     with open(HOST_SCRIPT, "rb") as script:
         proc = subprocess.Popen([*SSH, HOST, "bash", "-s", lane, str(timeout_s), str(CAP_GB), *command], stdin=script,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    started, code = False, 1
+    started, build_failed, code = False, False, 1
     assert proc.stdout is not None
     for line in proc.stdout:
         found = re.match(r"offload: exit (\d+)", line)
         started = started or line.startswith("offload: started")
+        build_failed = build_failed or BUILD_FAILED.match(line) is not None
         if found:
             code = int(found.group(1))
             line = f"offload: exit {code} {TAG}\n"
         print(line, end="", flush=True)
     proc.wait()
-    return started, code
+    return started and not build_failed, code
 
 
 def run_local(command: list[str]) -> int:
@@ -109,7 +114,7 @@ def offload(command: list[str], timeout_s: int, health_line: str | None) -> int:
         started, code = run_remote(lane, command, timeout_s)
         if started:
             return code
-        why = "machost refused the run"
+        why = "machost refused the run or could not build charmc"
     print(f"x remote: {why}; running locally", file=sys.stderr, flush=True)
     return run_local(command)
 
