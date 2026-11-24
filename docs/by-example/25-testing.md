@@ -5,6 +5,7 @@ A ```` ``` ```` example in a `///` doc comment is a test too.
 
 ````charmi
 import std.collections.List
+import std.fs
 import std.mem.Allocator
 import std.testing
 
@@ -36,17 +37,22 @@ test "a test can take an allocator" (alloc: Allocator) {  // leaks fail the test
     expect xs.len() == 1
 }
 
+test "fixtures are parameters" (rng: testing.Rng, dir: fs.TempDir) {  // built before, released after
+    testing.expect(rng.below(6) < 6 and dir.path().len > 0)?  // the same draws on every run
+}
+
 pub fn main() void {}
 ````
 
 ```console
 $ charmi test 25-testing.charmi
-test 25-testing: "doc: digit (line 9)" ... ok
+test 25-testing: "doc: digit (line 10)" ... ok
 test 25-testing: "digit accepts 0-9" ... ok
 test 25-testing: "digit rejects letters" ... ok
 test 25-testing: "a test can take an allocator" ... ok
+test 25-testing: "fixtures are parameters" ... ok
 
-test result: ok. 4 passed; 0 failed; 0 filtered out
+test result: ok. 5 passed; 0 failed; 0 filtered out
 ```
 
 - `expect COND` checks a condition. A failing comparison prints what you wrote and both values:
@@ -55,7 +61,9 @@ test result: ok. 4 passed; 0 failed; 0 filtered out
 - A test body returns `!void`: `?` fails the test with the error.
 - `std.testing` also has `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and more,
   for helper functions outside test blocks. Each returns an error to `?`.
-- A test may take `(alloc: Allocator)` and/or `(env: Env)`. Leaks of the allocator fail the test.
+- A test may take `(alloc: Allocator)` and/or `(env: Env)` (or `env: &Env`). Leaks of the allocator fail the test.
+- Any other parameter is a fixture: `testing.Rng` (seeded from the test's name), `fs.TempDir` (removed
+  afterwards), or your type with `pub fn test_fixture(t: &mut testing.Context) !Self` and, if linear, `deinit`.
 - `testing.expect_snapshot("home page", html)?` compares text with `snapshots/<file>/home page.snap` beside the
   test; `charmi test --update-snapshots` writes the files ([std: Snapshots](../std/05-tests.md)).
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
