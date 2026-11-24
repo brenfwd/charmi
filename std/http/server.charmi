@@ -812,7 +812,9 @@ pub fn Route(comptime H: type) type {
     }
 }
 
-/// A route for `method` (checked at compile time: the pattern's shape and the handler's parameters).
+/// A route for `method` (checked at compile time: the pattern's shape and the handler's parameters).  The handler
+/// is a function, or a value of a struct type whose `serve(comptime S: type, state: &S, req, res)` is generic in the
+/// server's state: a library route that finds its part of any app's state (`web.Push(A).routes`).
 pub fn route(
     comptime H: type,
     comptime method: []u8,
@@ -886,6 +888,7 @@ fn check_pattern(comptime pattern: []u8) void {
 }
 
 fn check_handler(comptime H: type, comptime pattern: []u8) void {
+    comptime if H.kind_of == .Struct { return }
     const n = H.params.fields.len
     comptime if n != 2 and n != 3 {
         @compile_error(
@@ -936,12 +939,20 @@ fn method_matches(route_method: []u8, method: []u8) bool {
 /// The handler's own state when there is none (`http.serve`).
 pub const NoState = struct {}
 
+// A route tuple may hold another route tuple (`web.Push(Login).routes(..)` is three routes): every walk over the
+// routes below goes into a nested tuple where it stands, so the order is the one written.
+fn is_routes(comptime T: type) bool { T.kind_of == .Tuple }
+
 // The largest body the server or any route takes: what a request head may announce.
 fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize {
     var most = server_limit
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if r.body_limit is Some(n) and n > most { most = n }
+        comptime if is_routes(@type_of(r)) {
+            most = widest_body(@type_of(r), r, most)
+        } else {
+            if r.body_limit is Some(n) and n > most { most = n }
+        }
     }
     most
 }
@@ -951,13 +962,31 @@ fn body_limit_of(comptime R: type, comptime routes: R, head: &Head, server_limit
     let target = head.target
     let path = target.slice(0, mem.index_of(target, b'?') ?? target.len) ?? ""
     var scratch = Params.none()
+    matched_limit(R, routes, head.method, path, &mut scratch, server_limit) ?? server_limit
+}
+
+// `body_limit_of` for the routes of `R`: Some(limit) of the first route that takes the request.
+fn matched_limit(
+    comptime R: type,
+    comptime routes: R,
+    method: []u8,
+    path: []u8,
+    scratch: &mut Params,
+    server_limit: usize,
+) ?usize {
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if match_path(r.pattern, path, &mut scratch) and method_matches(r.method, head.method) {
-            return r.body_limit ?? server_limit
+        comptime if is_routes(@type_of(r)) {
+            if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
+                return Some(n)
+            }
+        } else {
+            if match_path(r.pattern, path, scratch) and method_matches(r.method, method) {
+                return Some(r.body_limit ?? server_limit)
+            }
         }
     }
-    server_limit
+    None
 }
 
 /// The one `NoState` value (a fieldless struct is built only by its own module).
@@ -973,10 +1002,17 @@ fn run_handler(
     req: &Request,
     res: &mut Response,
 ) void {
-    const n = H.params.fields.len
-    let r = comptime if n == 2 { h(req, res) } else { h(state, req, res) }
-    if r is Err(e) { res.fail(status_of(&e)) }
+    comptime if H.kind_of == .Struct {
+        if H.serve(S, state, req, res) is Err(e) { res.fail(status_of(&e)) }
+    } else {
+        const n = H.params.fields.len
+        let r = comptime if n == 2 { h(req, res) } else { h(state, req, res) }
+        if r is Err(e) { res.fail(status_of(&e)) }
+    }
 }
+
+// How the routes match a request.
+const Hit = enum { Matched, PathOnly, Missed }
 
 // Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.
 fn dispatch(
@@ -987,32 +1023,82 @@ fn dispatch(
     req: &mut Request,
     res: &mut Response,
 ) void {
-    var path_hit = false
+    var hit = Hit.Missed
+    match_routes(R, routes, req, &mut hit)
+    match hit {
+        .Matched => { _ = run_first(S, state, R, routes, req, res) },
+        .Missed => res.reset(404),
+        .PathOnly => {
+            defer var allow = List(u8).init(res.alloc)
+            allowed_methods(R, routes, req, &mut allow)
+            res.reset(405)
+            _ = res.header("Allow", allow.as_slice())
+        },
+    }
+}
+
+// Whether a route of `R` takes the request (`Matched`), one matches only its path (`PathOnly`), or none.
+fn match_routes(comptime R: type, comptime routes: R, req: &mut Request, hit: &mut Hit) void {
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if match_path(r.pattern, req.path, &mut req.params) {
-            path_hit = true
-            if method_matches(r.method, req.head.method) {
-                run_handler(S, state, @type_of(r.handler), r.handler, req, res)
-                return
+        comptime if is_routes(@type_of(r)) {
+            match_routes(@type_of(r), r, req, hit)
+            if *hit == Hit.Matched { return }
+        } else {
+            if match_path(r.pattern, req.path, &mut req.params) {
+                *hit = Hit.PathOnly
+                if method_matches(r.method, req.head.method) {
+                    *hit = Hit.Matched
+                    return
+                }
             }
         }
     }
-    if not path_hit {
-        res.reset(404)
-        return
-    }
-    defer var allow = List(u8).init(res.alloc)
+}
+
+// Runs the first route of `R` that matches the path and the method; whether one ran.
+fn run_first(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    res: &mut Response,
+) bool {
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if match_path(r.pattern, req.path, &mut req.params) {
-            if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
-            _ = allow.extend_from_slice(r.method)
-            if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+        comptime if is_routes(@type_of(r)) {
+            if run_first(S, state, @type_of(r), r, req, res) { return true }
+        } else {
+            if match_path(r.pattern, req.path, &mut req.params) and
+                method_matches(r.method, req.head.method) {
+                run_handler(S, state, @type_of(r.handler), r.handler, req, res)
+                return true
+            }
         }
     }
-    res.reset(405)
-    _ = res.header("Allow", allow.as_slice())
+    false
+}
+
+// The `Allow` list: the methods of the routes of `R` whose pattern matches the path.
+fn allowed_methods(
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    allow: &mut List(u8),
+) void {
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        comptime if is_routes(@type_of(r)) {
+            allowed_methods(@type_of(r), r, req, allow)
+        } else {
+            if match_path(r.pattern, req.path, &mut req.params) {
+                if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
+                _ = allow.extend_from_slice(r.method)
+                if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+            }
+        }
+    }
 }
 
 // ---- connections ---------------------------------------------------------------------------------------------

@@ -1,0 +1,364 @@
+// std.web.push_service: a Web Push service on loopback, for tests (`web.PushTestService`).  It plays the browser and
+// its push service at once: each `device()` is a fresh P-256 key and auth secret with an `https://127.0.0.1:<port>/`
+// endpoint; a push to it is decrypted (RFC 8291, std.web.push's `open_message`) and kept, and answered 201, or 410
+// once `answer_gone` was called for that device.  Its certificate is a test root's (std/web/testdata/push); the
+// hub trusts that root, and loopback, only through `options()`.
+//
+//     let done = web.PushTestService.run(&env, fn |&env| (svc: &web.PushTestService) !void {
+//         let hub = web.Push([]u8).open(&env, ":memory:", "mailto:t@example.com", svc.options(true))?
+//         defer hub.deinit()
+//         let phone = svc.device()?                  // POST phone.subscription to the hub's subscribe route
+//         defer phone.deinit()
+//         ..
+//         let sent = hub.notify("ada", web.Notification { title: Some("hi") })?
+//         testing.expect(sent.delivered == 1 and svc.received(&phone) == 1)?
+//         Ok()
+//     })?                                             // the service started
+//     done?                                           // the body's own result
+//
+// `run` makes a fiber scheduler, serves on one fiber and runs the body on another; it returns when the body does.
+
+import std.base64
+import std.collections.List
+import std.crypto.error.CryptoError
+import std.crypto.kx.ecdh.EcdhP256
+import std.crypto.tls.ServerConfig
+import std.env.Env
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Listener
+import std.fiber.Scheduler
+import std.http
+import std.http.parse
+import std.io
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.net.SocketAddr
+import std.str.Str
+import std.str.StrBuf
+import std.str.String
+import std.str.fmt
+import std.sync.Mutex
+import std.time.Duration
+import std.web.push
+import std.web.push_hub.PushOptions
+
+/// The test root the service's certificate chains to (public test data: never trust it outside a test).
+pub const TEST_ROOT: []u8 = @embed_file("testdata/push/ca.pem")
+const LEAF: []u8 = @embed_file("testdata/push/leaf.pem")
+const LEAF_KEY: []u8 = @embed_file("testdata/push/ec.pkcs8.pem")
+
+const STACK: usize = 1048576
+// The most of a request kept: a push body is at most 4,096 bytes, its head well under 4 KiB.
+const REQUEST_LIMIT: usize = 16384
+const PATH_PREFIX: []u8 = "/push/"
+
+/// Why the service could not start or a device could not be made.
+pub const ServiceError = enum {
+    @from Io(io.IoError),
+    @from Crypto(CryptoError),
+    @from Push(push.PushError),
+    @from Spawn(fiber.InitError),
+    @from(AllocError) OutOfMemory,
+}
+
+// One browser: its key, its secret, what it received, and whether its push service says it is gone.
+const Phone = struct {
+    secret: EcdhP256.StaticSecret,
+    auth: [push.AUTH_LEN]u8,
+    gone: bool,
+    received: List(List(u8)),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Phone { secret, auth: _, gone: _, received } = self
+        secret.deinit()
+        received.deinit()
+    }
+}
+
+// What the server fiber and the test share.
+const Book = struct {
+    phones: List(Phone),
+    stopping: bool,
+
+    pub fn deinit(self: Self) void {
+        let Book { phones, stopping: _ } = self
+        phones.deinit()
+    }
+}
+
+/// A device of the test service: its subscription as the page would POST it (`PushSubscription.toJSON()`).
+pub const TestDevice = struct {
+    /// `{"endpoint": "https://127.0.0.1:<port>/push/<n>", "keys": {"p256dh": .., "auth": ..}}`.
+    pub subscription: String,
+    /// The endpoint alone.
+    pub endpoint: String,
+    index: usize,
+
+    pub fn deinit(self: Self) void {
+        let TestDevice { subscription, endpoint, index: _ } = self
+        subscription.deinit()
+        endpoint.deinit()
+    }
+}
+
+/// A push service on 127.0.0.1 that records what each device received.
+pub const TestService = struct {
+    env: &Env,
+    addr: SocketAddr,
+    book: Mutex(Book),
+
+    /// Serves on a fiber while `body(&service)` runs on another; returns what `body` returned.
+    pub fn run(env: &Env, comptime F: fn(&TestService) _, body: F) ServiceError!F.result {
+        let config = ServerConfig.from_pem(env.allocator(), LEAF, LEAF_KEY)?
+        defer config.deinit()
+        var listener = Listener.bind(env.net(), "127.0.0.1:0")?
+        defer listener.close()
+        let sched = Scheduler.init(env.allocator(), env.clock())?
+        defer sched.close()
+        let svc = TestService {
+            env: env,
+            addr: listener.local_addr()?,
+            book: Mutex(Book).init(Book {
+                phones: List(Phone).init(env.allocator()),
+                stopping: false
+            })
+        }
+        let server = sched.spawn_or_defer(STACK, fn |&svc, &config, &mut listener| () {
+            svc.serve(&config, &mut listener)
+        })
+        let test = sched.spawn_or_defer(STACK, fn |&svc, body| () F.result {
+            var b = body
+            let r = b(&svc)
+            svc.stop()
+            r
+        })
+        let r = test.join()
+        server.join()
+        let TestService { env: _, addr: _, book } = svc
+        book.into_inner().deinit()
+        Ok(r)
+    }
+
+    /// A new device: a fresh key and secret, and its subscription text.
+    pub fn device(self: &Self) ServiceError!TestDevice {
+        let alloc = self.env.allocator()
+        let secret = EcdhP256.StaticSecret.generate(self.env.random())?
+        var auth: [push.AUTH_LEN]u8 = [0u8] ** push.AUTH_LEN
+        if self.env.random().fill(&mut auth) is Err(e) {
+            secret.deinit()
+            return Err(ServiceError.Io(e))
+        }
+        let point = secret.public().to_sec1()
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        let book = g.get_mut()
+        let index = book.phones.len()
+        if book.phones.try_push(Phone {
+            secret: secret,
+            auth: auth,
+            gone: false,
+            received: List(List(u8)).init(alloc)
+        }) is Err((e, lost)) {
+            lost.deinit()
+            return Err(ServiceError.OutOfMemory)
+        }
+        errdefer let endpoint = fmt("https://{}{}{}", self.addr, PATH_PREFIX, index).to_string(
+            alloc,
+        )?
+        defer var p256dh = List(u8).init(alloc)
+        base64.encode(&point, &mut p256dh, .UrlNoPad)?
+        defer var auth_text = List(u8).init(alloc)
+        base64.encode(&auth, &mut auth_text, .UrlNoPad)?
+        let subscription = fmt(
+            "{{\"endpoint\":\"{}\",\"expirationTime\":null,\"keys\":{{\"p256dh\":\"{}\",\"auth\":\"{}\"}}}}",
+            endpoint.as_bytes(),
+            p256dh.as_slice(),
+            auth_text.as_slice(),
+        ).to_string(alloc)?
+        Ok(TestDevice { subscription: subscription, endpoint: endpoint, index: index })
+    }
+
+    /// The hub options that send here: loopback allowed and the test root trusted (`create_tables` for a test
+    /// database without a migrate plan).
+    pub fn options(self: &Self, create_tables: bool) PushOptions {
+        PushOptions {
+            send: push.Options {
+                timeout: Duration.from_secs(15),
+                allow: http.Policy.public_only().allow_loopback()
+            },
+            create_tables: create_tables,
+            roots_pem: Some(TEST_ROOT)
+        }
+    }
+
+    /// From now on the service answers 410 Gone for `dev`, as for an unsubscribed browser.
+    pub fn answer_gone(self: &Self, dev: &TestDevice) void {
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        if g.get_mut().phones.get_mut(dev.index) is Some(p) { p.gone = true }
+    }
+
+    /// How many messages `dev` received.
+    pub fn received(self: &Self, dev: &TestDevice) usize {
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        match g.get_mut().phones.get(dev.index) {
+            Some(p) => p.received.len(),
+            None => 0,
+        }
+    }
+
+    /// A copy of the last payload `dev` received (decrypted: the notification's JSON), or None.
+    pub fn last(self: &Self, dev: &TestDevice, alloc: Allocator) AllocError!?List(u8) {
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        let p = g.get_mut().phones.get(dev.index) ?? return Ok(None)
+        let all = p.received.as_slice()
+        let m = all.get(all.len -% 1) ?? return Ok(None)
+        var copy = List(u8).init(alloc)
+        if copy.extend_from_slice(m.as_slice()) is Err(e) {
+            copy.deinit()
+            return Err(e)
+        }
+        Ok(Some(copy))
+    }
+
+    // Accepts connections until `stop`.
+    fn serve(self: &Self, config: &ServerConfig, listener: &mut Listener) void {
+        loop {
+            let conn = match listener.accept() {
+                Ok(c) => c,
+                Err(_) => continue,
+            }
+            if self.stopping() {
+                conn.close()
+                return
+            }
+            self.answer(config, conn)
+        }
+    }
+
+    fn stopping(self: &Self) bool {
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        g.get_mut().stopping
+    }
+
+    // Marks the service stopping and wakes its accept with a connection of its own.
+    fn stop(self: &Self) void {
+        {
+            var g = fiber.lock(Book, &self.book)
+            defer g.unlock()
+            g.get_mut().stopping = true
+        }
+        if fiber.connect(self.env.net(), self.addr) is Ok(c) { c.close() }
+    }
+
+    // One request on one TLS connection: the push, decrypted and kept, answered 201 (410 for a gone device).
+    fn answer(self: &Self, config: &ServerConfig, conn: Conn) void {
+        let Ok(s) = config.accept(Conn, conn) else { return }
+        var tls = s
+        defer tls.close()
+        defer var buf = List(u8).init(self.env.allocator())
+        var chunk: [4096]u8 = [0u8] ** 4096
+        var head_end: ?usize = None
+        var want: usize = 0
+        loop {
+            if head_end is None {
+                if mem.index_of_slice(buf.as_slice(), "\r\n\r\n") is Some(i) {
+                    head_end = Some(i +% 4)
+                    want = (i +% 4).saturating_add(content_length(buf.as_slice().slice(0, i) ?? ""))
+                }
+            }
+            if head_end is Some(_) and buf.len() >= want { break }
+            if buf.len() > REQUEST_LIMIT { return }
+            let got = tls.recv(&mut chunk).ok() ?? return
+            if got == 0 { return }
+            if buf.extend_from_slice(chunk.slice(0, got) ?? "").is_err() { return }
+        }
+        let start = head_end ?? return
+        let head = buf.as_slice().slice(0, start) ?? ""
+        let body = buf.as_slice().slice(start, want) ?? ""
+        let status = self.deliver(head, body)
+        var reply = StrBuf(128).new()
+        _ = io.print(
+            &mut reply,
+            "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            status,
+            http.server.reason(status),
+        )
+        _ = tls.send(reply.as_str().as_bytes())
+    }
+
+    // The status for a push with `head` and `body`: 201 kept, 410 gone, 404 no such device, 400 not a push.
+    fn deliver(self: &Self, head: []u8, body: []u8) u16 {
+        let line_end = mem.index_of_slice(head, "\r\n") ?? return 400
+        let line = head.slice(0, line_end) ?? ""
+        if not mem.starts_with(u8, line, "POST ") { return 400 }
+        let path_start: usize = 5
+        let path_end = mem.index_of(line.slice(path_start, line.len) ?? "", b' ') ?? return 400
+        let path = line.slice(path_start, path_start + path_end) ?? ""
+        if not mem.starts_with(u8, path, PATH_PREFIX) { return 404 }
+        let index = parse_index(path.slice(PATH_PREFIX.len, path.len) ?? "") ?? return 404
+        if not has_vapid(head) { return 403 }
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        let phone = g.get_mut().phones.get_mut(index) ?? return 404
+        if phone.gone { return 410 }
+        let plain = push.open_message(self.env.allocator(), &phone.secret, &phone.auth, body).ok()
+            ?? return 400
+        if phone.received.try_push(plain) is Err((_, lost)) {
+            lost.deinit()
+            return 500
+        }
+        201
+    }
+}
+
+// The `Content-Length` of a request head (0 without one).
+fn content_length(head: []u8) usize {
+    var rest = head
+    while rest.len > 0 {
+        let end = mem.index_of_slice(rest, "\r\n") ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end +% 2, rest.len) ?? ""
+        let colon = mem.index_of(line, b':') ?? continue
+        if parse.eq_ignore_case(line.slice(0, colon) ?? "", "content-length") {
+            return parse_index(parse.trim_ows(line.slice(colon +% 1, line.len) ?? "")) ?? 0
+        }
+    }
+    0
+}
+
+// Whether the head carries `Authorization: vapid t=..., k=...`.
+fn has_vapid(head: []u8) bool {
+    var rest = head
+    while rest.len > 0 {
+        let end = mem.index_of_slice(rest, "\r\n") ?? rest.len
+        let line = rest.slice(0, end) ?? ""
+        rest = rest.slice(end +% 2, rest.len) ?? ""
+        let colon = mem.index_of(line, b':') ?? continue
+        if parse.eq_ignore_case(line.slice(0, colon) ?? "", "authorization") {
+            return mem.starts_with(
+                u8,
+                parse.trim_ows(line.slice(colon +% 1, line.len) ?? ""),
+                "vapid t=",
+            )
+        }
+    }
+    false
+}
+
+fn parse_index(digits: []u8) ?usize {
+    if digits.len == 0 or digits.len > 9 { return None }
+    var n: usize = 0
+    for c in digits {
+        if c < b'0' or c > b'9' { return None }
+        n = n *% 10 +% (c - b'0') as usize  // at most 9 digits: no overflow
+    }
+    Some(n)
+}
