@@ -125,11 +125,11 @@ Platform and tooling
 
 - **Text parameters take the caller's type** (M, Opus): `$name` binds `[]u8`, so a `String` (or a JSON-decoded
   patch body's `?String` / `??String`) needs `$(s.as_bytes())`.  Needs the generated `run` to take the argument's
-  type (macro gap 3 of D-3385: a type spliced into generated code, or `@type_of` of the caller's expression).
+  type (a macro gap: a type spliced into generated code, or `@type_of` of the caller's expression).
 - **`query_as(Row) { .. }`** (S, Sonnet; macros): a method macro cannot take a plain argument and a trailing brace
   (fixed `Ast` parameters take only braces, a variadic tail refuses the trailing brace, M0006), so the spelling is
   `query_as(Row, { .. })`.
 - **Compile cost of the statement macros** (M, Opus): each statement's parser state is fixed arrays (comptime has
-  no growable list of structs, gap 7 of D-3385); tests/run/orm_fridgie.charmi (45 statements) checks in about
+  no growable list of structs in comptime); tests/run/orm_fridgie.charmi (45 statements) checks in about
   45 s and 2.4 GB.  A comptime `List` or a lighter interpreter value for arrays would cut it.
 - **Struct spread for views** (M, design): a view over `i.*` repeats the table's columns in its struct.
