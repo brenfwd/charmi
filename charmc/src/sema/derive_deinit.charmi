@@ -35,6 +35,7 @@ import sema.state_say.say_ty
 import sema.state_say.take
 import sema.state_values.CtVal
 import sema.stmts
+import sema.stmts_defer.release_name
 import sema.trycoalesce.option_payload
 import sema.types
 import sema.types.Ty
@@ -53,6 +54,7 @@ const TYPE_OF: []u8 = "type_of"
 pub const OPT_OUT_ATTR: []u8 = "linear"
 pub const OPT_OUT_ARG: []u8 = "manual"
 const DEINIT: []u8 = "deinit"
+const CLOSE: []u8 = "close"
 const DISPOSABLE: []u8 = "DISPOSABLE"
 const DERIVED_DOC: []u8 =
     "Releases every linear field in reverse declaration order (derived: the struct declares no `deinit`)."
@@ -146,12 +148,45 @@ fn release_of(ck: &Checker, t: TypeId, a: types.Assoc) types.SelfRelease {
     if ck.ast.name(p.name) != "self" or own.len == 0 or not is_named(&ck.ast, p.ty, own) {
         return no
     }
+    ret_release(ck, f)
+}
+
+/// What the declared result of the release method `f` says: `void`, `E!T`, or another value.
+fn ret_release(ck: &Checker, f: ast.FnDecl) types.SelfRelease {
     let r = f.ret ?? return types.SelfRelease.ReturnsVoid
     if is_named(&ck.ast, r, "void") { return types.SelfRelease.ReturnsVoid }
     if ck.ast.get(r) is Some(rn) and rn.kind is Kind.ErrorUnionType(_) {
         return types.SelfRelease.ReturnsResult
     }
     types.SelfRelease.ReturnsValue
+}
+
+/// Whether the method `a` of `t` is `fn(self: Self) void`, `@release` or not.
+fn consumes_to_void(ck: &Checker, t: TypeId, a: types.Assoc) bool {
+    if not (a.release is types.SelfRelease.Marked) {
+        return release_of(ck, t, a) is types.SelfRelease.ReturnsVoid
+    }
+    let x = ck.res.sym(a.sym) ?? return false
+    let n = ck.ast.get(x.decl) ?? return false
+    let Kind.FnDecl(f) = n.kind else { return false }
+    ret_release(ck, f) is types.SelfRelease.ReturnsVoid
+}
+
+/// Whether `std.meta.release_value` can release a `t` that is not free, `?P` or `[N]E`: the language's release
+/// method (`@release`, else `deinit`, as `defer let` calls it) or else `close`, taking `self: Self` and
+/// returning `void`, named `deinit` or `close` (the two names the helper calls).
+fn releases_by_call(ck: &mut Checker, t: TypeId) bool {
+    let name = match release_name(ck, t) {
+        Some(m) => ck.ts.text(m),
+        None => CLOSE,
+    }
+    if name != DEINIT and name != CLOSE { return false }
+    var i: usize = 0
+    while assoc_at(&ck.ts, t, i) is Some(a) {
+        i +%= 1
+        if ck.ts.text(a.name) == name { return consumes_to_void(ck, t, a) }
+    }
+    false
 }
 
 /// The release kind of the associated item `name` of `t`, if it has one.
@@ -200,7 +235,7 @@ fn disposable_false(ck: &mut Checker, t: TypeId, at: Span) Abort!bool {
 }
 
 /// Whether a value of type `t` releases without a decision: free, a generic parameter (checked again per
-/// instance), `?P` or `[N]E` of such, or a type with `deinit(self: Self) void` that does not declare
+/// instance), `?P` or `[N]E` of such, or a type whose release method (`deinit` or `close`, see `releases_by_call`) returns `void` and that does not declare
 /// `DISPOSABLE = false`.  `at` is where a `DISPOSABLE` is evaluated.
 pub fn releasable(ck: &mut Checker, t: TypeId, at: Span) Abort!bool {
     var cur = t
@@ -211,9 +246,7 @@ pub fn releasable(ck: &mut Checker, t: TypeId, at: Span) Abort!bool {
         } else if ck.ts.kind(cur) is Ty.Array(a) {
             cur = a.elem
         } else {
-            if member_release(ck, cur, DEINIT) != Some(types.SelfRelease.ReturnsVoid) {
-                return Ok(false)
-            }
+            if not releases_by_call(ck, cur) { return Ok(false) }
             return Ok(not disposable_false(ck, cur, at)?)
         }
     }
