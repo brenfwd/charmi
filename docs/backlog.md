@@ -7,7 +7,6 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
-- **charmc segfaults emitting partitions** (M, Opus; backend): a 230-line std.web program (an early tests/run/web_site.charmi) crashes `charmc build` in LLVM's lazy bitcode reader (`BitcodeReader::parseFunctionBody` under `LLVMRunFunctionPassManager` in `backend.llvm` `emit_partitions`); `check` is clean.  Corrupt bitcode for one function or a module shared or freed across partitions.  Repro: `tests/backlog/llvm_partition_bitcode_crash/` (lane std-web-1).
 - **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
   => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
   so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
