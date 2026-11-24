@@ -68,13 +68,17 @@ const Phone = struct {
     secret: EcdhP256.StaticSecret,
     auth: [push.AUTH_LEN]u8,
     gone: bool,
+    // A status (0: none) the service answers with `refusal_body` instead of taking the message.
+    refusal: u16,
+    refusal_body: List(u8),
     received: List(List(u8)),
 
     pub const DISPOSABLE: bool = true
 
     pub fn deinit(self: Self) void {
-        let Phone { secret, auth: _, gone: _, received } = self
+        let Phone { secret, auth: _, gone: _, refusal: _, refusal_body, received } = self
         secret.deinit()
+        refusal_body.deinit()
         received.deinit()
     }
 }
@@ -161,6 +165,8 @@ pub const TestService = struct {
             secret: secret,
             auth: auth,
             gone: false,
+            refusal: 0,
+            refusal_body: List(u8).init(alloc),
             received: List(List(u8)).init(alloc)
         }) is Err((e, lost)) {
             lost.deinit()
@@ -200,6 +206,18 @@ pub const TestService = struct {
         var g = fiber.lock(Book, &self.book)
         defer g.unlock()
         if g.get_mut().phones.get_mut(dev.index) is Some(p) { p.gone = true }
+    }
+
+    /// From now on the service answers `status` with `body` (a push service's JSON, `{"reason":"BadJwtToken"}`) for
+    /// `dev`, as Apple's does for a VAPID subject without a real domain; `answer_status(&dev, 0, "")` stops it.
+    pub fn answer_status(self: &Self, dev: &TestDevice, status: u16, body: []u8) void {
+        var g = fiber.lock(Book, &self.book)
+        defer g.unlock()
+        if g.get_mut().phones.get_mut(dev.index) is Some(p) {
+            p.refusal = status
+            p.refusal_body.clear()
+            _ = p.refusal_body.extend_from_slice(body)
+        }
     }
 
     /// How many messages `dev` received.
@@ -283,19 +301,23 @@ pub const TestService = struct {
         let start = head_end ?? return
         let head = buf.as_slice().slice(0, start) ?? ""
         let body = buf.as_slice().slice(start, want) ?? ""
-        let status = self.deliver(head, body)
-        var reply = StrBuf(128).new()
+        defer var answer = List(u8).init(self.env.allocator())
+        let status = self.deliver(head, body, &mut answer)
+        var reply = StrBuf(256).new()
         _ = io.print(
             &mut reply,
-            "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             status,
             http.server.reason(status),
+            answer.len(),
         )
         _ = tls.send(reply.as_str().as_bytes())
+        if answer.len() > 0 { _ = tls.send(answer.as_slice()) }
     }
 
-    // The status for a push with `head` and `body`: 201 kept, 410 gone, 404 no such device, 400 not a push.
-    fn deliver(self: &Self, head: []u8, body: []u8) u16 {
+    // The status for a push with `head` and `body`: 201 kept, 410 gone, 404 no such device, 400 not a push, or the
+    // device's `answer_status` (its body in `answer`).
+    fn deliver(self: &Self, head: []u8, body: []u8, answer: &mut List(u8)) u16 {
         let line_end = mem.index_of_slice(head, "\r\n") ?? return 400
         let line = head.slice(0, line_end) ?? ""
         if not mem.starts_with(u8, line, "POST ") { return 400 }
@@ -308,6 +330,10 @@ pub const TestService = struct {
         var g = fiber.lock(Book, &self.book)
         defer g.unlock()
         let phone = g.get_mut().phones.get_mut(index) ?? return 404
+        if phone.refusal != 0 {
+            _ = answer.extend_from_slice(phone.refusal_body.as_slice())
+            return phone.refusal
+        }
         if phone.gone { return 410 }
         let plain = push.open_message(self.env.allocator(), &phone.secret, &phone.auth, body).ok()
             ?? return 400

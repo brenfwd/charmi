@@ -56,6 +56,7 @@ import std.str.fmt
 import std.testing
 import std.time.Duration
 import std.url
+import std.web.push_reason
 
 /// Bytes of an uncompressed P-256 point (SEC1: 0x04 || x || y): a subscription's `p256dh`, a VAPID public key.
 pub const POINT_LEN: usize = 65
@@ -115,7 +116,7 @@ pub const PushError = enum {
     InvalidUrl,
     /// The VAPID private key is not base64url of a P-256 scalar, or the PEM holds no P-256 key.
     InvalidVapidKey,
-    /// The VAPID subject is neither a `mailto:` nor an `https:` URL (push services refuse it).
+    /// The VAPID subject is not `mailto:name@example.com` or `https://example.com`: its domain needs a dot and must not be localhost or .local (Apple's push service answers 403 BadJwtToken)
     InvalidSubject,
     /// The topic is longer than 32 characters or not in the base64url alphabet (RFC 8030 section 5.4).
     InvalidTopic,
@@ -402,6 +403,12 @@ pub const Outcome = enum {
     }
 }
 
+/// What a push service answered: the `Outcome`, and why it refused when it did (`reason`, from its JSON body).
+pub const Answer = struct {
+    pub outcome: Outcome,
+    pub reason: push_reason.FailureReason,
+}
+
 /// One encrypted, signed push message, ready to POST to `Subscription.endpoint` with any HTTP client: the body
 /// and the header fields `Authorization`, `Content-Encoding: aes128gcm`, `TTL`, `Urgency` and `Topic`.
 pub const Request = linear struct {
@@ -438,6 +445,16 @@ pub const Request = linear struct {
         endpoint: []u8,
         opts: Options = Options {},
     ) PushError!Outcome {
+        Ok(self.send_answer(client, endpoint, opts)?.outcome)
+    }
+
+    /// `send`, with the push service's reason for a refusal (`web.Sent` counts them).
+    pub fn send_answer(
+        self: &Self,
+        client: &http.Client,
+        endpoint: []u8,
+        opts: Options = Options {},
+    ) PushError!Answer {
         check_endpoint(self.body.alloc, endpoint, &opts.allow)?
         defer var fields = List(([]u8, []u8)).init(self.body.alloc)
         for name in [
@@ -460,7 +477,12 @@ pub const Request = linear struct {
             allow: opts.allow
         }
         defer let response = client.fetch(endpoint, fetch).map_err(fetch_error)?
-        Ok(Outcome.of_status(response.status))
+        let outcome = Outcome.of_status(response.status)
+        let reason = match outcome {
+            .Rejected(status) => push_reason.reason_of(status, response.body()),
+            _ => push_reason.FailureReason.Rejected,
+        }
+        Ok(Answer { outcome: outcome, reason: reason })
     }
 
     pub fn deinit(self: Self) void {
@@ -486,6 +508,7 @@ pub fn request(
     payload: []u8,
     opts: Options = Options {},
 ) PushError!Request {
+    check_subject(subject)?
     check_endpoint(alloc, endpoint, &opts.allow)?
     if opts.topic is Some(t) {
         if not valid_topic(t) { return Err(PushError.InvalidTopic) }
@@ -523,8 +546,13 @@ pub const Sender = linear struct {
     subject: []u8,
     client: http.Client,
 
-    /// A sender with system TLS roots; `subject` is a `mailto:` or `https:` contact for the push services.
+    /// A sender with system TLS roots; `subject` is a contact for the push services, `mailto:push@example.com` or
+    /// `https://example.com` (`PushError.InvalidSubject` for one Apple's push service refuses, see `check_subject`).
     pub fn init(env: &Env, vapid: VapidKeys, subject: []u8) PushError!Sender {
+        if check_subject(subject) is Err(e) {
+            vapid.deinit()
+            return Err(e)
+        }
         match http.Client.init(env) {
             Ok(client) => Ok(Sender { env: env, vapid: vapid, subject: subject, client: client }),
             Err(e) => {
@@ -571,6 +599,17 @@ pub const Sender = linear struct {
         payload: []u8,
         opts: Options = Options {},
     ) PushError!Outcome {
+        Ok(self.send_to_answer(endpoint, keys, payload, opts)?.outcome)
+    }
+
+    /// `send_to`, with the push service's reason for a refusal.
+    pub fn send_to_answer(
+        self: &Self,
+        endpoint: []u8,
+        keys: &SubscriptionKeys,
+        payload: []u8,
+        opts: Options = Options {},
+    ) PushError!Answer {
         let alloc = self.env.allocator()
         let now = match self.env.clock().wall().since_epoch() {
             Some(d) => d.as_secs(),
@@ -587,7 +626,7 @@ pub const Sender = linear struct {
             payload,
             opts,
         )?
-        req.send(&self.client, endpoint, opts)
+        req.send_answer(&self.client, endpoint, opts)
     }
 
     pub fn deinit(self: Self) void {
@@ -762,6 +801,13 @@ fn is_localhost(name: []u8) bool {
         name
     }
     host == "localhost" or mem.ends_with(u8, host, ".localhost")
+}
+
+/// `PushError.InvalidSubject` unless `subject` is `mailto:name@example.com` or `https://example.com` (a domain with a dot,
+/// not localhost or .local): Apple's push service answers 403 BadJwtToken to any other.
+pub fn check_subject(subject: []u8) PushError!void {
+    if push_reason.subject_problem(subject) is Some(_) { return Err(PushError.InvalidSubject) }
+    Ok()
 }
 
 /// A path on the app's own origin (a notification's `url`): `/` then not a second `/` or `\` (`//evil.example` is another origin), and no

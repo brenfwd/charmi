@@ -46,7 +46,7 @@ fn ready(app: &App, env: &Env, who: []u8) !void {
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    let app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:ops@example.com", web.PushOptions { create_tables: true })? }
+    let app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:push@example.com", web.PushOptions { create_tables: true })? }
     defer app.deinit()
     http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)
 }
@@ -83,6 +83,20 @@ Eight devices are sent to at once (`PushOptions.concurrency`), each on a fiber o
 deletes the device; a delivery stamps its `last_ok_at`; anything else (a timeout, a refused key, 413, 429, 5xx)
 counts as failed and keeps it.  The result is `web.Sent { delivered, pruned, failed }`; dropping it is error T0908
 (`failed` is how a push service outage or a bad key shows), `_ = ` drops it on purpose.
+
+**Why a push failed.**  `{}` of a `Sent` says: `0 of 1 delivered; 1 failed: 403 BadJwtToken (the VAPID token was
+refused: often a subject without a real domain, ..)`.  `sent.failures()` lists them as `Failure { status, reason,
+count }` (at most four kinds; no endpoints in them): the status and the reason a push service gave in its JSON body
+(Apple's `{"reason":".."}`, FCM's `{"error":{"status":".."}}`), a `FailureReason` such as `BadJwtToken`,
+`Forbidden`, `TooManyRequests` or `Unreachable`.  `env.eprintln("push: {}", sent)` is the whole diagnostic.
+
+**The subject** (`open`'s third argument) is the contact a push service sees: `mailto:push@example.com` or
+`https://example.com`.  Apple's push service answers 403 BadJwtToken to a domain without a dot or on localhost or
+`.local` (`mailto:me@localhost`), and every Apple device then fails: `open` refuses such a subject
+(`PushError.Push(InvalidSubject)`), and a literal one is a compile error at the string.
+
+**iOS checklist.**  Web Push on an iPhone or iPad needs: the page added to the Home Screen (a PWA with a manifest,
+`web.pwa`), a user tap that calls `enable()` (the permission prompt needs a gesture), and a subject on a real domain.
 
 `web.Notification { title, body, url, tag, icon, badge }` (all optional) is what std.web's service worker shows;
 tapping it opens `url`.  Written as a literal in the call, it is checked at compile time:
@@ -122,15 +136,18 @@ subscriptions stay valid across restarts.  To keep it out of the database, pass 
 fiber and runs `body(&svc)` on another; `svc.options(true)` are hub options that trust its test root and allow
 loopback (nothing else does).  `svc.device()` is a fresh browser: POST its `subscription` to the subscribe route;
 `svc.received(&dev)` counts what reached it, `svc.last(alloc, &dev)` is the last decrypted payload, and
-`svc.answer_gone(&dev)` makes the service answer 410 from then on:
+`svc.answer_gone(&dev)` makes the service answer 410 from then on, and `svc.answer_status(&dev, 403,
+"{\"reason\":\"BadJwtToken\"}")` any status with a body (`Sent` then lists that failure).  `hub.subscribe_json(&who,
+dev.subscription.as_bytes())` keeps a device in a test (it checks the endpoint with the hub's own policy, which
+`svc.options(true)` opens to loopback; `push.Subscription.from_json` never allows it):
 
 ```
 let done = web.PushTestService.run(&env, fn |&env| (svc: &web.PushTestService) !void {
-    var app = App { push: web.Push([]u8).open(&env, ":memory:", "mailto:t@example.com", svc.options(true))? }
+    var app = App { push: web.Push([]u8).open(&env, ":memory:", "mailto:push@example.com", svc.options(true))? }
     defer app.deinit()
     let phone = svc.device()?
     defer phone.deinit()
-    // .. POST phone.subscription to /api/push/subscribe as "ada" ..
+    app.push.subscribe_json(&"ada", phone.subscription.as_bytes())?
     svc.answer_gone(&phone)
     let sent = app.push.notify("ada", web.Notification { title: Some("hi") })?
     testing.expect(sent.pruned == 1)?
@@ -190,7 +207,7 @@ service on this machine widens the policy: `push.Options { allow: http.Policy.pu
 **Sending.**
 
 ```
-let sender = push.Sender.init(&env, keys, "mailto:ops@example.com")?   // takes the keys; system TLS roots
+let sender = push.Sender.init(&env, keys, "mailto:push@example.com")?   // takes the keys; system TLS roots
 defer sender.deinit()
 match sender.send(&sub, "{\"title\":\"Build green\"}")? {
     push.Outcome.Gone(_) => store.forget(sub.endpoint.as_bytes()),      // 404 / 410: unsubscribed, delete it
@@ -241,8 +258,9 @@ the `vapid t=..., k=...` header alone.
 
 Errors are `PushError`: `PayloadTooLarge`, `InvalidSubscriptionKey`, `InvalidEndpoint` (not `https`, or off the
 public internet), `InvalidUrl` (a notification `url` of another origin), `InvalidVapidKey`, `InvalidSubject` (the
-subject must be a `mailto:` or `https:` URL), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
-`Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome`.
+subject must be `mailto:push@example.com` or `https://example.com` on a domain with a dot, not localhost or `.local`:
+Apple's push service answers 403 BadJwtToken otherwise; `push.check_subject` is the check), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
+`Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome` (`Sender.send_answer` adds the `FailureReason`).
 
 **In the browser.**  An app with a bundler imports an ES module that std.web writes, as it writes `web.typescript`
 (`web.write_client(&env, "web/src/lib/charmi.ts")?`; keep it current with `testing.expect(web.CLIENT_TS ==
