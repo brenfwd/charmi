@@ -44,6 +44,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -261,6 +262,26 @@ def report_clashes(lane: str, tip: str) -> dict[str, list[str]]:
     return clashes
 
 
+def smoke_plan(tests: str, machost_usable: bool) -> tuple[bool, str]:
+    """(run the lane's tests on machost first, GATE_TESTS for the local ./ci.sh --smoke): the offload takes only
+    test commands, so the lane's own tests go there when machost is usable and the rest of the smoke (fmt, goldens,
+    the Linux-only stages) stays local, inside the machine-wide job slots (tests/slots.py)."""
+    if machost_usable and tests.strip():
+        return True, ""
+    return False, tests
+
+
+def machost_usable() -> bool:
+    from xcli import remote
+    return remote.decide(remote.read_health())[0]
+
+
+def run_remote_tests(tests: str, out) -> bool:
+    """`./x remote q test TESTS` (a local fallback inside it is fine); False when the tests fail."""
+    cmd = [os.path.join(ROOT, "x"), "remote", "q", "test", *shlex.split(tests)]
+    return subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=False).returncode == 0
+
+
 def run_smoke(lane: str, tip: str, tests: str) -> bool:
     """`./ci.sh --smoke --affected` in this worktree, on the lane's own time (3 to 8 min: start it in the
     background), in the memory-capped slice with GATE_TESTS set to the lane's tests.  Red: the lane is not queued."""
@@ -269,10 +290,16 @@ def run_smoke(lane: str, tip: str, tests: str) -> bool:
               "out the lane first", file=sys.stderr)
         return False
     log_path = os.path.join(queue_dir(), f"smoke-{lane.replace('/', '_')}.log")
-    cmd = ["./x", "run", "--", "env", f"GATE_TESTS={tests}", "./ci.sh", "--smoke", "--affected"]
-    print(f"queue: smoke for {lane} (log {log_path})", flush=True)
+    remote_tests, local_tests = smoke_plan(tests, machost_usable())
+    cmd = ["./x", "run", "--", "env", f"GATE_TESTS={local_tests}", "./ci.sh", "--smoke", "--affected"]
+    print(f"queue: smoke for {lane} (log {log_path}){', lane tests on machost' if remote_tests else ''}", flush=True)
     os.makedirs(queue_dir(), exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as out:
+        if remote_tests and not run_remote_tests(tests, out):
+            log(f"SMOKE {lane} tip={tip[:8]} remote tests red")
+            print(f"queue: lane tests RED on machost, {lane} not queued.  Last lines:\n"
+                  f"{last_lines(open(log_path, encoding='utf-8').read())}", file=sys.stderr)
+            return False
         code = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=False).returncode
     log(f"SMOKE {lane} tip={tip[:8]} exit={code}")
     if code:

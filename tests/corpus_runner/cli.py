@@ -99,7 +99,7 @@ def main(argv: list[str]) -> int:
                 opts.cache_twice_debug = c.name
                 break
     # CHARMI_TEST_JOBS: the default when -j is not given (a gate running beside another one lowers it, D-1478)
-    jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or 0) or os.cpu_count() or 1)
+    jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or os.environ.get("CHARMI_CI_JOBS") or 0) or os.cpu_count() or 1)
     server_tmp = None
     try:
         return run_main(args, opts, cases, jobs)
