@@ -38,8 +38,10 @@ import functools
 import multiprocessing
 import os
 import queue
+import re
 import resource
 import subprocess
+import tempfile
 import threading
 import unittest
 from collections.abc import Callable, Iterator
@@ -94,6 +96,24 @@ def cpu_of(fn: Callable[[], T]) -> tuple[T, float]:
 def run_cpu(args: list[str], **kw) -> tuple[subprocess.CompletedProcess, float]:
     """``subprocess.run(args, **kw)`` and its CPU seconds (see ``cpu_of``)."""
     return cpu_of(lambda: subprocess.run(args, **kw))
+
+
+def instructions_of(args: list[str], **kw) -> tuple[subprocess.CompletedProcess, int]:
+    """``subprocess.run(args, **kw)`` under ``valgrind --tool=cachegrind`` and the
+    user-mode instructions it executed ("I refs"): a performance budget that
+    is the same on every run and every machine load, unlike CPU seconds
+    (perf_event_paranoid forbids ``perf stat`` here).  The program's stdout,
+    stderr and exit status are its own; the count is the whole process,
+    start-up included, so take a difference for a marginal cost."""
+    with tempfile.TemporaryDirectory(prefix="charmi-icount-") as d:
+        log = os.path.join(d, "log")
+        r = subprocess.run(["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null",
+                            f"--log-file={log}", *args], **kw)
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            m = re.search(r"I\s+refs:\s+([\d,]+)", fh.read())
+    if m is None:
+        raise RuntimeError("valgrind printed no 'I refs' line for " + " ".join(args))
+    return r, int(m.group(1).replace(",", ""))
 
 
 def tier_of(test: unittest.TestCase) -> str | None:
