@@ -172,7 +172,11 @@ class StaticTests(unittest.TestCase):
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
             p = charmc(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("error[F0202]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
+            if sys.platform == "darwin":
+                # macOS checks no symbol before ld64.lld's link: its undefined `_LLVM...` symbols get the same hint
+                self.assertIn("error[F0201]: linking failed", p.stderr)
+            else:
+                self.assertIn("error[F0202]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
 
     def test_skip_message_without_llvm(self) -> None:
