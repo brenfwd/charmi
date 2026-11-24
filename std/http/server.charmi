@@ -196,6 +196,7 @@ pub const Request = struct {
     pub query_text: []u8,
     /// The whole body (a chunked one decoded).
     pub body: []u8,
+    stopper: Stop,
     params: [8]Param,
     nparams: usize,
     alloc: Allocator,
@@ -249,6 +250,10 @@ pub const Request = struct {
             Err(_) => Err(HttpError.BadRequest),
         }
     }
+
+    /// The server's shutdown, for a handler that waits (an SSE stream, a long poll): `req.stop().sleep(d)` is
+    /// false at once when the server stops, and `req.stop().channel()` is a `select` arm that closes then.
+    pub fn stop(self: &Self) Stop { self.stopper }
 
     /// The allocator the server runs on (for what a handler builds).
     pub fn allocator(self: &Self) Allocator { self.alloc }
@@ -324,11 +329,15 @@ pub const Response = struct {
         let etag: []u8 = &tag
         _ = self.header("ETag", etag)
         if req.header("if-none-match") is Some(want) and etag_listed(&e, want) {
-            _ = self.status(304)
-            self.body.clear()
-            return
+            return self.not_modified()
         }
         self.bytes(content_type_of(e.path), e.bytes)
+    }
+
+    /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
+    pub fn not_modified(self: &mut Self) void {
+        _ = self.status(304)
+        self.body.clear()
     }
 
     /// Starts a chunked body of this `Content-Type` now (the head is sent): then `write` sends each piece as it
@@ -473,11 +482,30 @@ pub const Sse = struct {
     /// One event: `event: <name>` (none for an empty name) and `data` as `data:` lines (split at each LF).
     /// A name with a CR or LF is `Err(Os(EINVAL))` and sends nothing.
     pub fn send(self: &mut Self, event: []u8, data: []u8) IoError!void {
-        if mem.index_of(event, b'\n').is_some() or mem.index_of(event, b'\r').is_some() {
+        self.send_with_id("", event, data)
+    }
+
+    /// As `send`, with `id: <id>` first (none for an empty id): the browser's `EventSource` sends the last id it
+    /// saw as `Last-Event-ID` when it reconnects.  An id or a name with a CR or LF (or an id with a NUL) is
+    /// `Err(Os(EINVAL))` and sends nothing.
+    pub fn send_with_id(self: &mut Self, id: []u8, event: []u8, data: []u8) IoError!void {
+        if has_line_break(event) or has_line_break(id) or mem.index_of(id, 0).is_some() {
             return Err(IoError.Os(EINVAL))
         }
         defer var ev = List(u8).init(self.res.alloc)
-        if format_event(&mut ev, event, data).is_err() { return Err(IoError.Os(ENOMEM)) }
+        if format_event(&mut ev, id, event, data).is_err() { return Err(IoError.Os(ENOMEM)) }
+        _ = self.res.write(ev.as_slice())?
+        Ok()
+    }
+
+    /// Tells the client how long to wait before it reconnects after the stream ends (`retry: <ms>`).
+    pub fn retry(self: &mut Self, millis: u32) IoError!void {
+        defer var ev = List(u8).init(self.res.alloc)
+        if ev.extend_from_slice("retry: ").is_err() or
+            parse.push_decimal(&mut ev, millis as usize).is_err() or
+            ev.extend_from_slice("\n\n").is_err() {
+            return Err(IoError.Os(ENOMEM))
+        }
         _ = self.res.write(ev.as_slice())?
         Ok()
     }
@@ -503,8 +531,15 @@ pub const Sse = struct {
     }
 }
 
-// `event: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
-fn format_event(out: &mut List(u8), event: []u8, data: []u8) mem.AllocError!void {
+fn has_line_break(s: []u8) bool { line_break(s).is_some() }
+
+// `id: id\nevent: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
+fn format_event(out: &mut List(u8), id: []u8, event: []u8, data: []u8) mem.AllocError!void {
+    if id.len > 0 {
+        out.extend_from_slice("id: ")?
+        out.extend_from_slice(id)?
+        out.push(b'\n')?
+    }
     if event.len > 0 {
         out.extend_from_slice("event: ")?
         out.extend_from_slice(event)?
@@ -928,6 +963,10 @@ pub const Stop = struct {
 
     /// Waits until the server stops.
     pub fn wait(self: &Self) void { let _ = self.c.recv() }
+
+    /// A view that never receives a value and is closed once the server stops: a `select` arm
+    /// (`stop.closed() => break`) beside the channels a handler or task waits on.
+    pub fn channel(self: &Self) Consumer(u8) { self.c }
 }
 
 /// The task of a server without one (`NoTask(S).run`).
@@ -1051,6 +1090,7 @@ fn exchange(
         query_text: query_text,
         body: body,
         params: [Param { name: "", value: "" }] ** 8,
+        stopper: Stop { c: *stop },
         nparams: 0,
         alloc: alloc
     }
@@ -1177,11 +1217,14 @@ fn reject(conn: &mut Conn, code: u16) IoError!void {
 
 fn sse_lines_test(gpa: &heap.Gpa) !void {
     defer var out = List(u8).init(gpa.allocator())
-    format_event(&mut out, "tick", "a\nb")?
+    format_event(&mut out, "", "tick", "a\nb")?
     testing.expect(out.as_slice() == "event: tick\ndata: a\ndata: b\n\n")?
     out.clear()
-    format_event(&mut out, "", "")?
+    format_event(&mut out, "", "", "")?
     testing.expect(out.as_slice() == "data: \n\n")?
+    out.clear()
+    format_event(&mut out, "7", "", "x")?
+    testing.expect(out.as_slice() == "id: 7\ndata: x\n\n")?
     Ok()
 }
 
