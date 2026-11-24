@@ -1,0 +1,87 @@
+// sema.methods_option: the release methods a `?T` forwards to its linear `T`
+// (decisions D-option-release): `opt.deinit()` is
+// `match opt { Some(v) => v.deinit(), None => {} }`, so `errdefer opt.deinit()`,
+// `defer opt.close()` and `defer let opt: ?T = ..` release an optional linear
+// value with no helper function.
+
+import diagnostics.Abort
+import diagnostics.Text
+import sema.body.BodyChecker
+import sema.calls
+import sema.coerce.ExprId
+import sema.hir
+import sema.methods_recv.adjust_receiver
+import sema.state.Checker
+import sema.trycoalesce.option_payload
+import sema.types
+import sema.types_preds.is_option
+import sema.variants.ArmId
+import sema.variants_util.Args
+import sema.variants_util.mk_arm
+import sema.variants_util.mk_local_ref
+import sema.variants_util.mk_match
+import sema.variants_util.mk_pat_bind
+import sema.variants_util.mk_pat_variant
+import sema.variants_util.new_local
+import sema.vectors
+import support.ids.NodeId
+import support.ids.SymId
+import support.ids.TypeId
+
+/// The release method `name` of `?T`'s payload `T`: `T` is linear and `name` is a
+/// `fn name(self: Self) void` of it (or its `@release` method).  None for any other `?T`
+/// method, and for a `T` that is not linear (nothing to release).
+pub fn option_release_of(ck: &mut Checker, opt: TypeId, name: Text) ?SymId {
+    if not is_option(&ck.ts, opt) { return None }
+    let payload = option_payload(&mut ck.ts, opt) ?? return None
+    if not vectors.is_linear(ck, payload) { return None }
+    release_method(ck, payload, name)
+}
+
+/// `name` among the associated functions of struct or enum `t`, when it releases a `t`.
+pub fn release_method(ck: &Checker, t: TypeId, name: Text) ?SymId {
+    let assoc = match ck.ts.struct_of(t) {
+        Some(st) => st.assoc.as_slice(),
+        None => (ck.ts.enum_of(t) ?? return None).assoc.as_slice(),
+    }
+    for a in assoc {
+        if ck.ts.text(a.name) != ck.ds.pool.get(name) { continue }
+        return match a.release {
+            types.SelfRelease.ReturnsVoid => Some(a.sym),
+            types.SelfRelease.Marked => Some(a.sym),
+            _ => None,
+        }
+    }
+    None
+}
+
+/// `opt.m()` with `m` the release method `sym` of `opt`'s payload: consumes `opt`
+/// (`recv`, of type `opt_t`) and calls `m` on the value when it is `Some`.
+pub fn option_release_call(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    call: NodeId,
+    args: Args,
+    recv: ExprId,
+    cur: ExprId,
+    opt_t: TypeId,
+    sym: SymId,
+    name: Text,
+) Abort!?ExprId {
+    if args.len != 0 { return Ok(None) }  // the payload's method takes only `self`: the usual error
+    let payload = option_payload(&mut ck.ts, opt_t) ?? return Ok(None)
+    let c = calls.call_info(&mut ck.ast, call)
+    let scrut = adjust_receiver(ck, bc, recv, cur, opt_t, "value", c.span, name)?
+    let held = new_local(ck, bc, "released", payload, false, c.span)?
+    let held_ref = mk_local_ref(ck, payload, c.span, held)?
+    let pre: [_]ExprId = [held_ref]
+    let release = calls.finish_fn_call(ck, bc, call, sym, pre[0..1])?
+    let bind = mk_pat_bind(ck, c.span, payload, held)?
+    let some = mk_pat_variant(ck, c.span, opt_t, types.SOME_VARIANT, Some(bind))?
+    let some_arm = mk_arm(&mut ck.hir, some, release, c.span)?
+    let none = mk_pat_variant(ck, c.span, opt_t, types.NONE_VARIANT, None)?
+    let nothing = ck.hir.add_expr(types.VOID, c.span, hir.HExprKind.VoidLit)?
+    let none_arm = mk_arm(&mut ck.hir, none, nothing, c.span)?
+    let arms: [_]ArmId = [some_arm, none_arm]
+    Ok(Some(mk_match(ck, types.VOID, c.span, scrut, arms[0..2], c.span, "")?))
+}
