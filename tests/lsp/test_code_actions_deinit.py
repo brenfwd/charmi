@@ -1,4 +1,4 @@
-"""The generated `deinit` of phase 11aa unit 2, end to end over JSON-RPC:
+"""The generated `deinit`, end to end over JSON-RPC:
 the generator recurses into the linear types of the document that have no release
 method (one action, one edit per type), releases an array element by element, drains a
 `List` of non-disposable values with `drain_each(T.release).free_empty()`, and writes an

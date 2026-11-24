@@ -1,4 +1,4 @@
-"""Cross targets from the outside (phase 12j-c): the short aliases name the same build as the
+"""Cross targets from the outside: the short aliases name the same build as the
 full triple, and a cross build links with `zig cc` and runs under `qemu-<arch>` with no setup.
 
     uv run python -m unittest tests.charmc.test_targets   (CHARMC=path overrides the binary)

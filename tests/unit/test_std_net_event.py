@@ -8,7 +8,7 @@
   `--target` with std.net in the module graph (6h added the kqueue backend
   for aarch64 macOS); the epoll and kqueue calls stay behind std.event's
   private backend functions and the socket flags behind std.sys's per-OS
-  functions (the D-348 seam).
+  functions (the seam).
 * A `main(env: Env)` program that never imports std.net or std.event does
   not load them (std.env imports only std.netcap): checked with a
   copy of std whose net and event modules do not parse.
@@ -31,7 +31,7 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmi0(args: list[str]) -> subprocess.CompletedProcess:
+def charmc(args: list[str]) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -53,7 +53,7 @@ class StressTests(unittest.TestCase):
     def test_stress_under_five_cpu_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = os.path.join(tmp, "stress")
-            r = charmi0(["build", os.path.join(REPO, "tests", "run", "net_stress.charmi"), "-o", exe])
+            r = charmc(["build", os.path.join(REPO, "tests", "run", "net_stress.charmi"), "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             p, took = run_cpu([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                               preexec_fn=more_descriptors)
@@ -78,7 +78,7 @@ class CompileTests(unittest.TestCase):
     def test_events_zero_is_c0005(self):
         src = self.write("ev0.charmi", "import std.event\n"
                          "pub fn main() void {\n    let e = event.Events(0).new()\n    let _ = e.len()\n}\n")
-        r = charmi0(["check", src])
+        r = charmc(["check", src])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[C0005]: Events needs room for at least one event", r.stderr)
         self.assertIn("ev0.charmi:3:", r.stderr)
@@ -89,10 +89,10 @@ class CompileTests(unittest.TestCase):
         # macOS and Windows stay F0204.
         src = self.write("netprog.charmi", "import std.net\npub fn main(env: Env) void { env.finish() }\n")
         obj = os.path.join(self.tmp.name, "x.o")
-        r = charmi0(["build", src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        r = charmc(["build", src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmi0(["build", src, "--target", triple, "--emit-obj", obj])
+            r = charmc(["build", src, "--target", triple, "--emit-obj", obj])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[F0204]", r.stderr)
 
@@ -104,10 +104,10 @@ class CompileTests(unittest.TestCase):
                 f.write("this does not parse (\n")
         src = self.write("hello.charmi", "pub fn main(env: Env) !void {\n    errdefer env.finish()\n"
                          "    var o = env.stdout()\n    o.print(\"hi\\n\")?\n    env.finish()\n    Ok({})\n}\n")
-        r = charmi0(["check", src, "--stdlib", lib])
+        r = charmc(["check", src, "--stdlib", lib])
         self.assertEqual(r.returncode, 0, r.stderr)
         net = self.write("usesnet.charmi", "import std.net\npub fn main(env: Env) void { env.finish() }\n")
-        r = charmi0(["check", net, "--stdlib", lib])
+        r = charmc(["check", net, "--stdlib", lib])
         self.assertNotEqual(r.returncode, 0)
 
     def test_os_facts_behind_the_seam(self):

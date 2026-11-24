@@ -1,4 +1,4 @@
-"""The language server and phase 11i's string patterns, end to end over JSON-RPC: a program that
+"""The language server and string patterns, end to end over JSON-RPC: a program that
 matches byte slices reports no error; hover on a string pattern shows the literal's type; a match without `_` and a
 pattern on a `u32` report T0202 / T0201 as diagnostics."""
 

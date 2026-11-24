@@ -1,4 +1,4 @@
-// C side of ffi_repr_c.charmi (phase 6a, D-330, D-331): the C layout of the
+// C side of ffi_repr_c.charmi: the C layout of the
 // structs the Charmi program declares, from sizeof / _Alignof / offsetof.
 #include <stddef.h>
 #include <stdint.h>

@@ -1,4 +1,4 @@
-"""`charmi watch` (D-2067 / D-2068) from the outside: the watcher sees saves, rename-saves and new
+"""`charmi watch` from the outside: the watcher sees saves, rename-saves and new
 directories, ignores editors' temporary files and target/, turns a burst of saves into one run, cancels a `run` in
 progress (its program too), exits when the package is removed, and refuses commands it cannot repeat.
 
@@ -268,7 +268,7 @@ class WatchTest(unittest.TestCase):
         self.assertTrue(w.seen[-3].endswith("/app` is gone"), w.seen)
         self.assertEqual(w.seen[-2], " = help: nothing is left to watch; start `charmi watch` again in the package")
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "the program's process is found through /proc (D-2067)")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the program's process is found through /proc")
     def test_change_cancels_run(self) -> None:
         pidfile = os.path.join(self.tmp, "pid")
         prog = ("import std.time.Duration\n\npub fn main(env: Env) !void {\n"

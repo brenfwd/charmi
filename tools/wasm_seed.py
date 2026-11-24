@@ -211,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
                 z.write(data)
         with open(MANIFEST, "w", encoding="utf-8") as f:
             f.write("# bootstrap/charmc.wasm.gz: charmc for wasm32-wasi, the wasm seed (docs/bootstrap.md\n"
-                    "# \"The wasm seed\", decisions D-1949, D-2486).  Built by `uv run python tools/wasm_seed.py` from\n"
+                    "# \"The wasm seed\").  Built by `uv run python tools/wasm_seed.py` from\n"
                     "# `commit` (`tree` = charmc/ + std/ source hash) with that commit's charmc and wasi-sdk "
                     + SDK_VERSION + "; reproduce it with\n"
                     "# `git checkout COMMIT && uv run python tools/wasm_seed.py --check`.\n"

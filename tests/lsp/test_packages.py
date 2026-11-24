@@ -287,7 +287,7 @@ EMBED_FILES = {
 
 
 class EmbedPackageTest(unittest.TestCase):
-    """Phase 4d (decisions D-167; phase 4i, D-206): C0201 at a path leaving the package (also
+    """C0201 at a path leaving the package (also
     in a module that is not the entry), embedded files watched through
     `client/registerCapability`, and a change on disk re-checking exactly
     the documents that embed the file -- read from disk, never from an
@@ -481,7 +481,7 @@ def hover_text(result) -> str:
 
 
 class CompressFeatureTest(unittest.TestCase):
-    """Phase 6e (decisions D-361..D-366): hover on `zlib.decompress` shows its
+    """Hover on `zlib.decompress` shows its
     `///` docs, completion after `import std.compress.` lists the five
     modules, and opening any std/compress file publishes no diagnostics."""
 
@@ -614,7 +614,7 @@ util = { path = "../ws/deps/util" }
 
 
 class DependencyPackageTest(unittest.TestCase):
-    """Phase 7a (decisions D-424): dependencies in the language server.
+    """Dependencies in the language server.
     Documents are analyzed with the package's dependencies, offline and
     read-only; K0101 / K0201 are published on the document; a document of a
     path dependency is analyzed in the enclosing package's graph, in the
@@ -766,10 +766,10 @@ STATIC_CRYPTO_FILES = {
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
 class StaticCryptoTest(unittest.TestCase):
-    """Phase 7e (decisions D-459): `std.crypto.aead` and the package `crypto`'s `rsa` are available in
+    """`std.crypto.aead` and the package `crypto`'s `rsa` are available in
     static builds, so a package with `[build] static = true` that imports them
     -- in the entry module, as an item import, in another module -- shows no
-    diagnostic (phase 7d reported F0202 at each import)."""
+    diagnostic (it once reported F0202 at each import)."""
 
     def test_no_diagnostic_for_crypto_imports_in_a_static_package(self):
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-static-crypto-"))

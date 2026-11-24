@@ -1,6 +1,6 @@
 """Every `module.name` that a Python file in the repository reads from one of our own script modules
 (tools/*.py, scripts/*.py, imported by putting their directory on sys.path) names something that module
-defines.  Python only finds a removed or renamed helper when the line runs: D-3353 removed
+defines.  Python only finds a removed or renamed helper when the line runs: the seed rework removed
 `wasm_seed.manifest_commit` and editors/vscode/scripts/bundle_server.py --from-seed failed only in the gate's
 `vscode` stage.  Static (ast), so no script is imported or run.
 """

@@ -1,4 +1,4 @@
-"""The language server and phase 11m's inferred escape summaries
+"""The language server and inferred escape summaries
 , end to end over JSON-RPC: hover on a function (its declaration or a
 call) names, for each parameter that can hold a reference, whether a call
 borrows it for the call only or the function may keep or return it; a
@@ -232,7 +232,7 @@ pub fn main() void {}
 
 
 class EscapeBehindTest(unittest.TestCase):
-    """A parameter stored behind another inside a handle (D-2853): the hover
+    """A parameter stored behind another inside a handle: the hover
     names the parameter whose memory receives it."""
 
     @classmethod

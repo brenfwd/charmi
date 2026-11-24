@@ -85,7 +85,7 @@ TOKENS = """\
     pub const OpenPair = pub destructure linear struct { pub a: Token, pub b: Token }
     pub const Lease = linear enum { Held(u32), Free }
     pub const OpenLease = pub destructure linear enum { Held(u32), Free }
-    // Any fn of the defining module may take these apart (D-087).
+    // Any fn of the defining module may take these apart.
     fn split(p: Pair) u32 {
         let Pair { a, b } = p
         a.redeem() +% b.redeem()
@@ -148,7 +148,7 @@ class CliTests(ModuleTestCase):
 
     def test_check_import_of_a_directory(self):
         # The corpus cannot hold a directory named `*.charmi` (the LSP corpus
-        # tests open every `*.charmi` path), so the D-089 N0201 case is here.
+        # tests open every `*.charmi` path), so the N0201 case is here.
         write_tree(self.root, {
             "main.charmi": "// a module path that is a directory\nimport isdir\npub fn main() i32 { 0 }\n",
             "isdir.charmi/keep.txt": "",

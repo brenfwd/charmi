@@ -61,7 +61,7 @@ def halves(printed: dict[str, str]) -> dict[str, str]:
         whole = printed[triple]
         if whole.count(CUT) != 1:
             raise ValueError(triple + ": `" + CUT.rstrip(",") + "` is not in default<O2> exactly once; "
-                             "choose a new cut (D-3340) by hand")
+                             "choose a new cut by hand")
         serial, rest = whole.split(CUT)
         rest = CUT + rest
         if out.setdefault(PER_PARTITION, rest) != rest:

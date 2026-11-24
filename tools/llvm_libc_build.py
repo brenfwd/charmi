@@ -36,7 +36,7 @@ The cache is ``$CHARMI_LLVM_LIBC_CACHE``, else ``$XDG_CACHE_HOME/charmc/
 llvm-libc``, else ``~/.cache/charmc/llvm-libc``.  ``--jobs`` defaults to
 ``$CHARMI_CI_JOBS`` (else the CPU count); run it in CLAUDE.md's memory-capped
 scope.  Build time, peak memory and the coverage of each architecture are
-recorded in docs/decisions.md (about 100 s for both at -j16, 5.9 GB; D-456 with the patches: 204 s +
+recorded in docs/decisions.md (about 100 s for both at -j16, 5.9 GB; with the patches: 204 s +
 97 s at -j6 on a busy host, plus 150 s to extract and patch once); ``tools/llvm_libc_probe.py --archive ENTRY``
 prints the coverage.  ``--source DIR`` builds a developer's patched tree incrementally into
 ``<cache>/<label>-<arch>-dev`` (third_party/patches/llvm-libc/README.md; ``./x deps patch llvm-libc`` opens the

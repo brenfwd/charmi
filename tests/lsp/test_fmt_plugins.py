@@ -1,4 +1,4 @@
-"""fmt plugin findings in the language server (D-3350 unit 3; docs/tooling.md "fmt plugins", "In the editor"):
+"""fmt plugin findings in the language server (docs/tooling.md "fmt plugins", "In the editor"):
 diagnostics with source `charmi-fmt`, the rule name as the code and the severity of the rule's action after
 `[fmt.rules]`; the quick fixes "Apply fmt rule" (a rewrite) and "Allow NAME here" (`// fmt-allow: NAME`); the
 findings cache in the build cache's `fmt` namespace; the `fmtPlugins: false` initialization option.
@@ -48,7 +48,7 @@ FINDINGS = [
 ]
 
 
-# Rules with `where` and `fix` code (D-3350 unit 3, lane fmt-plugins-3-fn): run by a program the server keeps.
+# Rules with `where` and `fix` code: run by a program the server keeps.
 CODE_RULES = """import std.syntax.Rule
 
 pub const rules = [

@@ -145,7 +145,7 @@ def built_charmc() -> str | None:
 
 @unittest.skipIf(built_charmc() is None, "no charmc built (tools/ci_charmc.sh build)")
 class DebugPrefixMapTests(unittest.TestCase):
-    """charmc's `--debug-prefix-map OLD=NEW` (D-1364): DIFile directories."""
+    """charmc's `--debug-prefix-map OLD=NEW`: DIFile directories."""
 
     def ir(self, *flags: str) -> tuple[subprocess.CompletedProcess[str], str]:
         d = tempfile.mkdtemp()

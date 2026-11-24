@@ -27,10 +27,10 @@ reason.  Nothing here runs macOS code: that needs a Mac
   machine), for each triple.
 * ProbeTests: every integer constant of std/sys.charmi, std/sys/linux.charmi
   and std/sys/macos.charmi, the struct layouts std relies on, and a set of
-  `@repr(c)` structs (sizes, alignments, offsets as charmi0 lays them out
+  `@repr(c)` structs (sizes, alignments, offsets as the compiler lays them out
   for the triple) are `_Static_assert`ed against the C headers of each
   triple (`zig cc -c`, compile only).
-* StdTests: `charmi0 test std --target aarch64-apple-darwin --no-run`
+* StdTests: `charmc test std --target aarch64-apple-darwin --no-run`
   builds and links std's tests (against stubs of the libraries std `@link`s); the aarch64
   Linux std tests run under qemu (only the aws-lc ones fail, against the
   stub); no std file assumes a 4096-byte page.
@@ -82,7 +82,7 @@ def host_is_x86_linux() -> bool:
     return sys.platform.startswith("linux") and targets.arch_of_triple(targets.host_triple_guess()) == "x86_64"
 
 
-def charmi0(args: list[str], env_extra: dict[str, str] | None = None, cwd: str | None = None,
+def charmc(args: list[str], env_extra: dict[str, str] | None = None, cwd: str | None = None,
             timeout: int = 600) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
@@ -264,7 +264,7 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
             for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
                            "aarch64-apple-ios"):
-                r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("error[F0204]: the standard library does not support the target `" + triple + "`",
                               r.stderr)
@@ -273,7 +273,7 @@ class TripleTests(unittest.TestCase):
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertEqual(r.stderr.count("error["), 1, r.stderr)
             # An unknown name: one F0203 at the driver level (fix19c C5).
-            r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmc(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)  # a usage error
             self.assertIn("error[F0203]: unknown target triple `garbage`", r.stderr)
             self.assertNotIn("-->", r.stderr)
@@ -285,7 +285,7 @@ class TripleTests(unittest.TestCase):
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmi0(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmc(["build", src, "--target", "aarch64-linx", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn("error[F0203]: unknown target triple `aarch64-linx`", r.stderr)
             self.assertIn("= help: did you mean `aarch64-linux`?  known aliases: aarch64-linux, x86_64-linux, "
@@ -293,9 +293,9 @@ class TripleTests(unittest.TestCase):
                           "aarch64-unknown-linux-gnu, aarch64-apple-darwin, x86_64-unknown-linux-llvm, "
                           "aarch64-unknown-linux-llvm, wasm32-wasi (`charmi target list` describes them", r.stderr)
             # `charmi target add` takes the same help.
-            r = charmi0(["target", "add", "aarch64-linx"])
+            r = charmc(["target", "add", "aarch64-linx"])
             self.assertIn("did you mean `aarch64-linux`?", r.stderr)
-            r = charmi0(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
+            r = charmc(["build", src, "--target", "garbage", "--emit-obj", os.path.join(tmp, "p.o")])
             self.assertNotIn("did you mean", r.stderr)
 
     def test_riscv64_is_a_known_unsupported_target(self):
@@ -305,7 +305,7 @@ class TripleTests(unittest.TestCase):
             src = os.path.join(tmp, "p.charmi")
             with open(src, "w", encoding="utf-8") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmi0(["build", src, "--target", "riscv64-unknown-linux-llvm", "--emit-obj",
+            r = charmc(["build", src, "--target", "riscv64-unknown-linux-llvm", "--emit-obj",
                          os.path.join(tmp, "p.o")])
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertNotIn("unknown target triple", r.stderr)
@@ -321,7 +321,7 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.heap\npub fn main() void { let _ = heap.page() }\n")
             ll = os.path.join(tmp, "p.ll")
             for form in (["--target", " x86_64-unknown-linux-llvm "], ["--target=x86_64-unknown-linux-llvm\t"]):
-                r = charmi0(["build", src] + form + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmc(["build", src] + form + ["--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     self.assertIn('target triple = "x86_64-unknown-linux-llvm"\n', f.read())
@@ -333,7 +333,7 @@ class TripleTests(unittest.TestCase):
                 f.write("import std.target\npub fn main() i32 {\n"
                         "    match target.os { .Linux => 0, .Macos => 1, .Windows => 2 }\n}\n")
             for triple in ("garbage", "x86_64-unknown-nonsense", "zz-yy-xx-ww"):
-                r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
+                r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(tmp, "p.o")])
                 self.assertNotEqual(r.returncode, 0)
                 self.assertNotIn("Traceback", r.stderr)
                 self.assertNotIn("I0001", r.stderr)
@@ -341,7 +341,7 @@ class TripleTests(unittest.TestCase):
 
     def test_test_target_flags(self):
         foreign = "x86_64-linux" if sys.platform == "darwin" else "aarch64-apple-darwin"  # not the host
-        r = charmi0(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
+        r = charmc(["test", os.path.join(REPO, "std", "target.charmi"), "--target", foreign])
         self.assertEqual(r.returncode, 2)
         self.assertIn("needs `--no-run`", r.stderr)
 
@@ -359,7 +359,7 @@ class IrTests(unittest.TestCase):
         for t in TRIPLES:
             ll = os.path.join(cls.tmp.name, t + ".ll")
             o = os.path.join(cls.tmp.name, t + ".o")
-            r = charmi0(["build", cls.src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
+            r = charmc(["build", cls.src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
             assert r.returncode == 0, r.stderr
             with open(ll, encoding="utf-8") as f:
                 cls.ir[t] = f.read()
@@ -443,7 +443,7 @@ class IrTests(unittest.TestCase):
                 f.write(prog)
             for t in ("aarch64-unknown-linux-llvm", "aarch64-apple-darwin"):
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmi0(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
+                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     text = f.read()
@@ -469,7 +469,7 @@ class IrTests(unittest.TestCase):
                 for t in TRIPLES:
                     ll = os.path.join(tmp, name + t + ".ll")
                     o = os.path.join(tmp, name + t + ".o")
-                    r = charmi0(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
+                    r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", o])
                     self.assertEqual(r.returncode, 0, r.stderr)
                     with open(ll, encoding="utf-8") as f:
                         text = f.read()
@@ -524,7 +524,7 @@ class IrTests(unittest.TestCase):
                 f.write(csrc)
             for t in want_decl:
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmi0(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
+                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj", os.path.join(tmp, "h.o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
                     text = f.read()
@@ -550,7 +550,7 @@ class IrTests(unittest.TestCase):
     def test_dwarf_in_mach_o(self):
         with tempfile.TemporaryDirectory() as tmp:
             o = os.path.join(tmp, "g.o")
-            r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "-g", "--emit-obj", o])
+            r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "-g", "--emit-obj", o])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(o, "rb") as f:
                 data = f.read()
@@ -573,7 +573,7 @@ class HeaderTests(unittest.TestCase):
             for t in TRIPLES:
                 exe = os.path.join(tmp, "hello-" + t)
                 extra = None if t == HOST else {"CC": zig_cc(t)}
-                r = charmi0(["build", src, "--target", t, "-o", exe], extra)
+                r = charmc(["build", src, "--target", t, "-o", exe], extra)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(exe, "rb") as f:
                     head = f.read(64)
@@ -591,7 +591,7 @@ class HeaderTests(unittest.TestCase):
                 # the static AArch64 build (LLVM-libc) is a runnable executable
                 exe = os.path.join(tmp, "hello-static")
                 st = "aarch64-unknown-linux-llvm"
-                r = charmi0(["build", src, "--target", st, "-o", exe], {"CC": zig_cc(st)})
+                r = charmc(["build", src, "--target", st, "-o", exe], {"CC": zig_cc(st)})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 p = subprocess.run(run_argv(st, exe), capture_output=True, text=True, timeout=60)
                 self.assertEqual((p.returncode, p.stdout), (0, "hello\n"))
@@ -714,7 +714,7 @@ class ProbeTests(unittest.TestCase):
                 f.write(REPR_PROGRAM)
             for t in TRIPLES:
                 ll = os.path.join(tmp, t + ".ll")
-                r = charmi0(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj",
+                r = charmc(["build", src, "--target", t, "--emit-llvm=" + ll, "--emit-obj",
                              os.path.join(tmp, t + ".o")])
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:
@@ -826,7 +826,7 @@ class StdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-apple-darwin"
             stub = stub_link_libs(tmp, t)
-            r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
+            r = charmc(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
@@ -838,7 +838,7 @@ class StdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = "aarch64-unknown-linux-llvm"
             stub = stub_link_libs(tmp, t)
-            r = charmi0(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
+            r = charmc(["test", os.path.join(REPO, "std"), "--target", t, "--no-run", "--link-arg", "-L" + stub],
                         {"CC": zig_cc(t)}, timeout=scaled(1200))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertRegex(r.stdout, r"built \d+ tests \(not run: --no-run\)")
@@ -850,9 +850,9 @@ class StdTests(unittest.TestCase):
             print("skip: zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing", file=sys.stderr)
             self.skipTest("zig, qemu-aarch64 or the AArch64 LLVM-libc / aws-lc cache is missing")
         if not os.path.exists("/proc/sys/fs/binfmt_misc/qemu-aarch64"):
-            self.skipTest("`charmi0 test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
+            self.skipTest("`charmc test` runs the executable directly: needs qemu-aarch64's binfmt_misc entry")
         t = "aarch64-unknown-linux-llvm"
-        r = charmi0(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
+        r = charmc(["test", os.path.join(REPO, "std"), "--target", t], {"CC": zig_cc(t)}, timeout=scaled(1800))
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertRegex(r.stdout, r"test result: ok\. (\d+) passed")
         self.assertNotIn("skipping the OpenSSL-backed modules", r.stderr)
@@ -907,10 +907,10 @@ pub fn main(env: Env) !void {
 
 class InteractionTests(unittest.TestCase):
     """Per-OS paths are checked under their own `--target` only, and the
-    same code is checked identically for every target (D-385)."""
+    same code is checked identically for every target."""
 
     def errors(self, path: str, triple: str) -> list[tuple[str, int]]:
-        r = charmi0(["check", path, "--target", triple, "--error-format=short"])
+        r = charmc(["check", path, "--target", triple, "--error-format=short"])
         self.assertNotIn("Traceback", r.stderr)
         return sorted((m.group(2), int(m.group(1))) for m in re.finditer(r":(\d+):\d+: error\[(\w+)\]", r.stderr))
 
@@ -979,7 +979,7 @@ def corpus_programs() -> list[str]:
 
 
 def cross_build(args: list[str], cc: str, tmp: str) -> tuple[int, str]:
-    """``charmi0 ARGS`` with ``$CC`` = ``cc``, as ``charmi0`` runs it (a
+    """``charmc ARGS`` with ``$CC`` = ``cc``, as ``charmc`` runs it (a
     process of its own, so memory is returned after each program), forked
     from this worker's compile server when ``os.fork`` exists: (exit status,
     stdout + stderr)."""
@@ -1149,7 +1149,7 @@ class DeterminismTests(unittest.TestCase):
             texts = []
             for k, seed in enumerate(("1", "4242", "4242")):
                 ll = os.path.join(tmp, f"{k}.ll")
-                r = charmi0(["build", src, "--target", "aarch64-apple-darwin", "--emit-llvm=" + ll, "--emit-obj",
+                r = charmc(["build", src, "--target", "aarch64-apple-darwin", "--emit-llvm=" + ll, "--emit-obj",
                              os.path.join(tmp, f"{k}.o")], {"PYTHONHASHSEED": seed})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 with open(ll, encoding="utf-8") as f:

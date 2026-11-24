@@ -1,5 +1,5 @@
 /* Constructs wider than 100 columns: charmc bindgen lays them out as
-   charmi0 fmt did (decisions D-1434). */
+   the Python formatter did. */
 struct a_rather_long_struct_name_for_layout_checks {
     int a_rather_long_field_name_to_push_the_line_out;
     int (*callback)(void *context, int code, long value, const char *message, void *extra, double more_stuff);

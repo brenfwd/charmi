@@ -2,7 +2,7 @@
 generated program must not grow quadratically with the number of comptime
 names, nor with the number of instances of one generic function.
 
-Before D-1870 every comptime name lookup (``sema.calls.name_entry``,
+Once every comptime name lookup (``sema.calls.name_entry``,
 ``sema.type_eval.scope_entry``, ...) scanned every comptime entry of the
 whole program, so a program with N generic functions took O(N^2): the
 1,000 below checked in 13-14 s of CPU (2026-11-11, loaded host), charmc's

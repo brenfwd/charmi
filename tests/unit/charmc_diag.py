@@ -1,5 +1,5 @@
 """Diagnostics as charmc prints them, parsed back into objects (M4: the message
-tests run the compiler, `tests.compiler`, instead of charmi0's Python API).
+tests run the compiler, `tests.compiler`, instead of the Python API).
 
     diags = check_file(path)        # `check` mode; the diagnostics, in print order
     d.code, d.severity, d.message, d.label, d.notes, d.help,

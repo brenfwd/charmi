@@ -1,4 +1,4 @@
-"""The per-function `check` fingerprint (phase 12b part C1): charmc/src/build/checkkey.charmi.
+"""The per-function `check` fingerprint: charmc/src/build/checkkey.charmi.
 
 `CHARMI_CHECK_KEYS=FILE` makes a compile append one line `CHECKER SYMBOL KEY` per function and checker
 (linearity, borrow, ranges), the key taken right before that checker runs (`-`: the function cannot be
@@ -26,7 +26,7 @@ key and replays it; `CacheTests` compile with a private `XDG_CACHE_HOME` and rea
   (`--emit-llvm` with `CHARMI_CACHE_ONLY=check` against `CHARMI_NO_CACHE=1`);
 * `CHARMI_CHECK_VERIFY=1` checks every hit again and agrees; a corrupt pack is a miss;
 * a function whose check reported anything is not stored: its report comes back on every compile;
-* an accessor's body edited (range analysis reads it, D-1730) misses its callers' ranges checks: a
+* an accessor's body edited (range analysis reads it) misses its callers' ranges checks: a
   cached proof of `b.as_slice()[i]` under `i < b.len()` is P0001 once `len` returns another field or
   is no accessor.
 
@@ -497,7 +497,7 @@ RECORDS = {"StructInfo": "struct_info", "EnumInfo": "enum_info", "InterfaceInfo"
 
 
 class FieldListTests(unittest.TestCase):
-    """charmi0's SHADOWED / NOT_READ table: a new field of a type record is keyed or named as not read.  (The
+    """The Python compiler's SHADOWED / NOT_READ table: a new field of a type record is keyed or named as not read.  (The
     CIR's plain structs are destructured without `..` in checkkey.charmi: a new field is a compile error.)"""
 
     def test_every_field_is_keyed_or_named(self) -> None:
