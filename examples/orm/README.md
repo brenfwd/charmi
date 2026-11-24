@@ -1,6 +1,6 @@
 # examples/orm: SQL checked at compile time
 
-A small blog on `std.db.orm` (docs/std/27-typed-sql.md): the schema is plain
+A small blog on `std.db.orm` (docs/std/30-typed-sql.md): the schema is plain
 Charmi structs, and every statement is SQL written inline, checked against
 those structs when the program compiles, and run as a prepared statement on
 SQLite (`std.db.sqlite`).
