@@ -66,6 +66,31 @@ pub fn use_tok() void {
 }
 """
 
+# `io` needs `import std.io`; `List` is in the prelude; `c` is never released (L0001, not an import fix).
+MISSING_IMPORTS = """\
+const Conn = linear struct {
+    fd: i32,
+    pub fn close(self: Self) void { let Conn { fd: _ } = self }
+}
+
+fn open(fd: i32) Conn { Conn { fd: fd } }
+
+fn one(stop: bool) u32 {
+    let c = open(1)
+    if stop { return 0 }
+    1
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var xs = List(u32).init(env.allocator())
+    defer xs.deinit()
+    xs.push(one(false))?
+    io.println(&mut env.stdout(), "{}", xs.len())?
+    Ok({})
+}
+"""
+
 
 def run(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([compiler.charmc_binary(), *args], cwd=cwd, capture_output=True, text=True, timeout=300)
@@ -112,6 +137,18 @@ class FixCommandTest(unittest.TestCase):
         r = run("fix", "--frobnicate", self.path)
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown option `--frobnicate`", r.stderr)
+
+    def test_imports_adds_each_missing_import_with_one_answer(self):
+        """`--imports`: only the added imports (N0001's one answer), not the other fixes; prelude names need none."""
+        with open(self.path, "w") as f:
+            f.write(MISSING_IMPORTS)
+        r = run("fix", "--imports", self.path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("applied 1 fix to", r.stderr)
+        text = self.text()
+        self.assertTrue(text.startswith("import std.io\n"), text)
+        self.assertNotIn("import std.collections", text)  # `List` is in the prelude
+        self.assertIn("    let c = open(1)\n    if", text)  # the L0001 fix is not an import: left alone
 
     def test_fix_directory(self):
         sub = os.path.join(self.dir.name, "sub")
