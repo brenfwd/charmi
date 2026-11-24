@@ -5,9 +5,14 @@
 // infallible `deinit(self: Self) void` (directly, inside `?T`, or as the elements of `[N]T`), gets
 //
 //     pub const DISPOSABLE: bool = true
-//     pub fn deinit(self: Self) void { std.meta.release_fields_of(Self, self) }
+//     pub fn deinit(self: Self) void {
+//         let Self { a, b: _, c } = self           // every field; `_` for a free one
+//         std.meta.release(@type_of(c), c)        // each linear field, last to first
+//         std.meta.release(@type_of(a), a)
+//     }
 //
-// as if written in its body: fields are released in reverse declaration order.  The value stays linear; only
+// as if written in its body.  The destructure runs in the struct's own module, so private fields are
+// released too (`std.meta.release_fields_of`, reflecting from another package, sees only `pub` ones).  The value stays linear; only
 // the body is written by the compiler.  `@linear(manual)` before the struct opts out.  The members are built
 // as AST here (after the field types are known) and go through `nominal.collect_assoc` like written ones, so
 // `x.deinit()`, `T.has("deinit")`, `T.satisfies(Deinit)`, `std.mem.disposable(T)` and the language server all
@@ -31,14 +36,16 @@ import sema.trycoalesce.option_payload
 import sema.types
 import sema.types.Ty
 import sema.types_kind.is_linear
+import std.collections.List
 import std.mem
 import support.ids
 import support.ids.TypeId
 
 /// The module that holds the release helper, loaded implicitly by the driver.
 pub const META_MODULE: []u8 = "std.meta"
-/// The helper the derived body calls: `release_fields_of(Self, self)`.
-const RELEASE_HELPER: []u8 = "release_fields_of"
+/// The helper the derived body calls once per linear field: `release(@type_of(f), f)`.
+const RELEASE_HELPER: []u8 = "release"
+const TYPE_OF: []u8 = "type_of"
 /// The attribute that opts a struct out: `@linear(manual)`.
 pub const OPT_OUT_ATTR: []u8 = "linear"
 pub const OPT_OUT_ARG: []u8 = "manual"
@@ -217,7 +224,7 @@ pub fn derive(ck: &mut Checker, st: TypeId, st_node: &ast.StructType, sp: Span) 
     let meta = load.by_module_path(&ck.res, META_MODULE) ?? return Ok(ast.NONE)
     let hyg = meta_context(ck, meta, sp)?
     let disposable = disposable_decl(ck, sp)?
-    let deinit = deinit_decl(ck, sp, hyg)?
+    let deinit = deinit_decl(ck, st, sp, hyg)?
     let mark = ck.ast.begin()
     ck.ast.push_id(disposable)?
     ck.ast.push_id(deinit)?
@@ -272,8 +279,88 @@ fn disposable_decl(ck: &mut Checker, sp: Span) Abort!ast.NodeId {
     }))
 }
 
-/// `pub fn deinit(self: Self) void { release_fields_of(Self, self) }`, the helper named in std.meta.
-fn deinit_decl(ck: &mut Checker, sp: Span, hyg: u32) Abort!ast.NodeId {
+/// Whether a field of type `t` may own a resource: linear, or a generic parameter (inside `?P` or `[N]P`),
+/// which `std.meta.release` decides per instance.
+fn may_own(ck: &mut Checker, t: TypeId) Abort!bool {
+    var cur = t
+    loop {
+        if ck.ts.kind(cur) is Ty.Param(_) { return Ok(true) }
+        if option_payload(&mut ck.ts, cur) is Some(p) {
+            cur = p
+        } else if ck.ts.kind(cur) is Ty.Array(a) {
+            cur = a.elem
+        } else {
+            return is_linear(&mut ck.ts, cur)
+        }
+    }
+}
+
+fn call_node(ck: &mut Checker, sp: Span, callee: ast.NodeId, args: ast.Range) Abort!ast.NodeId {
+    ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))
+}
+
+/// `std.meta.release(@type_of(name), name)`, the helper named through the std.meta context `hyg`.
+fn release_stmt(ck: &mut Checker, sp: Span, name: ast.Sym, hyg: u32) Abort!ast.NodeId {
+    let callee = name_node(ck, sp, RELEASE_HELPER, hyg)?
+    let inner = ck.ast.add(sp, Kind.Name(ast.Name { ident: name, hygiene: 0 }))?
+    let im = ck.ast.begin()
+    ck.ast.push_id(inner)?
+    let inner_args = ck.ast.finish(im)?
+    let type_of = ck.ast.intern(TYPE_OF)?
+    let ty_arg = ck.ast.add(sp, Kind.BuiltinCall(ast.BuiltinCall { name: type_of, args: inner_args, kwargs: ast.NONE }))?
+    let val_arg = ck.ast.add(sp, Kind.Name(ast.Name { ident: name, hygiene: 0 }))?
+    let am = ck.ast.begin()
+    ck.ast.push_id(ty_arg)?
+    ck.ast.push_id(val_arg)?
+    let args = ck.ast.finish(am)?
+    let call = call_node(ck, sp, callee, args)?
+    stmts.mk_ast_expr_stmt(&mut ck.ast, call)
+}
+
+/// `let Self { a, b: _, .. } = self`: every field of `st`, bound by its name when it may own a resource
+/// (`owners`, in declaration order) and `_` otherwise.
+fn destructure_stmt(ck: &mut Checker, st: TypeId, sp: Span, owners: &mut List(ast.Sym)) Abort!ast.NodeId {
+    let n = match ck.ts.struct_of(st) {
+        Some(s) => s.fields.len(),
+        None => return Err(Abort.Internal),
+    }
+    var pats = List(ast.NodeId).init(ck.alloc)
+    defer pats.deinit()
+    for i in 0..n {
+        let f = match ck.ts.struct_of(st) {
+            Some(s) => *(s.fields.get(i) ?? return Err(Abort.Internal)),
+            None => return Err(Abort.Internal),
+        }
+        let name = ck.ts.text(f.name)
+        let sym = ck.ast.intern(name)?
+        let pat = if may_own(ck, f.ty)? {
+            owners.push(sym)?
+            ck.ast.add(sp, Kind.BindPat(ast.BindPat { name: sym, hygiene: 0, mutable: false }))?
+        } else {
+            ck.ast.add(sp, Kind.WildPat)?
+        }
+        pats.push(ck.ast.add(sp, Kind.FieldPat(ast.FieldPat { name: sym, name_span: sp, pattern: pat }))?)?
+    }
+    let fm = ck.ast.begin()
+    for p in pats.as_slice() { ck.ast.push_id(p)? }
+    let fields = ck.ast.finish(fm)?
+    let path = name_node(ck, sp, "Self", 0)?
+    let pat = ck.ast.add(sp, Kind.StructPat(ast.StructPat { path: path, fields: fields, has_rest: false }))?
+    let value = name_node(ck, sp, "self", 0)?
+    ck.ast.add(sp, Kind.Let(ast.Let { pattern: pat, ty: None, value: value, else_: None, else_bind: None, lowered: None }))
+}
+
+/// `pub fn deinit(self: Self) void { let Self { .. } = self; release(@type_of(f), f) ... }`: the linear
+/// fields released last to first by the helper named in std.meta.
+fn deinit_decl(ck: &mut Checker, st: TypeId, sp: Span, hyg: u32) Abort!ast.NodeId {
     let self_sym = ck.ast.intern("self")?
     let self_ty = name_node(ck, sp, "Self", 0)?
     let param = ck.ast.add(sp, Kind.Param(ast.Param {
@@ -289,27 +376,21 @@ fn deinit_decl(ck: &mut Checker, sp: Span, hyg: u32) Abort!ast.NodeId {
     let pm = ck.ast.begin()
     ck.ast.push_id(param)?
     let params = ck.ast.finish(pm)?
-    let callee = name_node(ck, sp, RELEASE_HELPER, hyg)?
-    let ty_arg = name_node(ck, sp, "Self", 0)?
-    let val_arg = name_node(ck, sp, "self", 0)?
-    let am = ck.ast.begin()
-    ck.ast.push_id(ty_arg)?
-    ck.ast.push_id(val_arg)?
-    let args = ck.ast.finish(am)?
-    let call = ck.ast.add(sp, Kind.Call(ast.Call {
-        callee: callee,
-        args: args,
-        trailing_group: false,
-        paren_less: false,
-        expansion: 0,
-        code_frag: 0,
-        arg_slots: None,
-    }))?
-    let stmt = stmts.mk_ast_expr_stmt(&mut ck.ast, call)?
+    var owners = List(ast.Sym).init(ck.alloc)
+    defer owners.deinit()
+    var body = List(ast.NodeId).init(ck.alloc)
+    defer body.deinit()
+    body.push(destructure_stmt(ck, st, sp, &mut owners)?)?
+    var i = owners.len()
+    while i > 0 {
+        i -%= 1
+        let name = *(owners.get(i) ?? return Err(Abort.Internal))
+        body.push(release_stmt(ck, sp, name, hyg)?)?
+    }
     let sm = ck.ast.begin()
-    ck.ast.push_id(stmt)?
+    for x in body.as_slice() { ck.ast.push_id(x)? }
     let body_stmts = ck.ast.finish(sm)?
-    let body = ck.ast.add(sp, Kind.Block(ast.Block {
+    let block = ck.ast.add(sp, Kind.Block(ast.Block {
         stmts: body_stmts,
         tail: None,
         end_span: sp,
@@ -328,7 +409,7 @@ fn deinit_decl(ck: &mut Checker, sp: Span, hyg: u32) Abort!ast.NodeId {
         params: params,
         ret: Some(ret),
         ret_impl: None,
-        body: Some(body),
+        body: Some(block),
         is_unsafe: false,
         is_extern: false,
         is_variadic: false,

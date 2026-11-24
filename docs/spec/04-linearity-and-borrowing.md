@@ -161,11 +161,17 @@ It then has, as if written in its body,
 
 ```charmi
 pub const DISPOSABLE: bool = true
-pub fn deinit(self: Self) void { std.meta.release_fields_of(Self, self) }
+pub fn deinit(self: Self) void {
+    let Self { a, b: _, c } = self      // every field, `_` for a free one
+    std.meta.release(@type_of(c), c)    // each linear field, last to first
+    std.meta.release(@type_of(a), a)
+}
 ```
 
 which releases the linear fields in **reverse declaration order** (array elements last to first, a `?P` field only
-when `Some`); free fields are skipped.  Reordering fields therefore reorders their `deinit` calls, which is
+when `Some`); free fields are skipped.  The destructure is in the struct's own module, so private fields are
+released too.  (The hand-written `std.meta.release_fields(self)` reflects from std, which sees only `pub` fields:
+it rejects a struct with a private field at compile time rather than leak it.)  Reordering fields therefore reorders their `deinit` calls, which is
 observable only through side effects in those `deinit`s.  The struct stays linear: every value is still consumed
 explicitly (`defer m.deinit()`, a container that disposes it), never by compiler-inserted destruction; only the
 body is generated.  `T.has("deinit")`, `T.satisfies(std.mem.Deinit)`, `std.mem.disposable(T)` and the language
