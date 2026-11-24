@@ -32,4 +32,5 @@ standard library's I/O modules fit together.
 - [Static builds](24-static-builds.md)
 - [Collections and formatting conveniences](25-collections-and-formatting-conveniences.md)
 - [Everyday helpers](26-everyday-helpers.md)
+- [Typed SQL: `std.db.orm`](27-typed-sql.md)
 <!-- /split-docs:toc -->

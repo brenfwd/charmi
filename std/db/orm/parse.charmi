@@ -1,0 +1,1994 @@
+// std.db.orm.parse: the compile-time SQL front end of std.db.orm's statement macros (docs/std/27-typed-sql.md).
+//
+// It reads the tokens of `db.query { .. }`, checks every name, type and clause against the schema, works out
+// the type of every result column and `$parameter`, and renders the statement once, with quoted names and
+// numbered placeholders.  Nothing here runs in the program: the macro splices the rendered SQL in as a string
+// constant beside a typed binder and row decoder (std/db/orm.charmi), so no SQL is built or parsed at run time
+// and no value can be spliced into the text.
+//
+// The grammar is SQLite's, as much of it as an application needs:
+//
+//     statement := [WITH [RECURSIVE] cte, ..] (select | insert | update | delete)
+//     select    := core ((UNION [ALL] | INTERSECT | EXCEPT) core)* [ORDER BY ..] [LIMIT e [OFFSET e]]
+//     core      := SELECT [DISTINCT] items [FROM from] [WHERE e] [GROUP BY e, ..] [HAVING e]
+//     from      := item (, item | [LEFT|INNER|CROSS] JOIN item [ON e])*
+//     item      := table [[AS] a] | ( select ) [[AS] a] | json_each(e) [[AS] a]
+//     insert    := INSERT [OR ..] INTO t [(cols)] (VALUES (..), .. | select | DEFAULT VALUES)
+//                  [ON CONFLICT [(cols)] DO (NOTHING | UPDATE SET c = e, .. [WHERE e])] [RETURNING items]
+//     update    := UPDATE [OR ..] t SET c = e, .. [WHERE e] [RETURNING items]
+//     delete    := DELETE FROM t [WHERE e] [RETURNING items]
+//
+// Expressions: literals, `$name` / `$a.b` / `$( expr )` parameters, columns, the operators, CASE, CAST,
+// EXISTS, IN (list or subquery), BETWEEN, LIKE, IS [NOT], COLLATE, scalar subqueries, and the functions of
+// `FUNCS` (aggregates with DISTINCT and FILTER (WHERE ..)).  In a SET, `$p ?? e` is the partial update:
+// `$p` is a `?T`, None keeps `e`.
+
+import std.mem
+import std.meta.text
+import std.db.orm.core
+import std.db.orm.core.Entry
+import std.db.orm.core.Kind
+import std.db.orm.core.Out
+import std.db.orm.core.Param
+import std.db.orm.core.Parser
+import std.db.orm.core.Schema
+import std.db.orm.core.Tk
+import std.db.orm.core.Tok
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.Verb
+import std.db.orm.core.add_col
+import std.db.orm.core.add_rel
+import std.db.orm.core.at_word
+import std.db.orm.core.cat
+import std.db.orm.core.describe_tok
+import std.db.orm.core.did_you_mean
+import std.db.orm.core.eat
+import std.db.orm.core.emit
+import std.db.orm.core.expect_close
+import std.db.orm.core.expect_word
+import std.db.orm.core.fail
+import std.db.orm.core.is_clause
+import std.db.orm.core.is_punct
+import std.db.orm.core.is_word
+import std.db.orm.core.kind_name
+import std.db.orm.core.nullable_of
+import std.db.orm.core.number_sql
+import std.db.orm.core.quoted
+import std.db.orm.core.same_name
+import std.db.orm.core.scalar
+import std.db.orm.core.sql_string
+import std.db.orm.core.tok
+import std.db.orm.core.tok_at
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+/// The statement `q`, read and checked against `schema`: the rendered SQL is `p.sql`, the result columns
+/// `p.outs[p.result_first ..][.. p.result_count]`, the parameters `p.params[.. p.nparams]`.
+pub fn statement(schema: Schema, q: Tokens) Parser {
+    {
+        var p = core.parser(schema, q)
+        read_statement(&mut p)
+        let end = tok(&p)
+        if end.k != Tk.End {
+            fail(end.span, cat("unexpected ", describe_tok(end), " at the end of the statement"), "remove it, or start a new statement")
+        }
+        check_params(&p)
+        check_result_names(&p)
+        p
+    }
+}
+
+/// The SELECT of view `t` of `schema`, checked against the view's struct: its rendered SQL.
+pub fn view_sql(schema: Schema, t: usize) []u8 {
+    {
+        let tb = schema.tables[t]
+        var p = core.parser(schema, tb.query)
+        let r = select_stmt(&mut p)
+        let end = tok(&p)
+        if end.k != Tk.End { fail(end.span, cat("unexpected ", describe_tok(end), " at the end of the view"), "") }
+        if p.nparams > 0 { fail(p.params[0].span, "a view has no parameters", "write the value itself, or filter the view in the query that reads it") }
+        check_view(&p, t, r.0, r.1)
+        p.sql
+    }
+}
+
+fn read_statement(p: &mut Parser) {
+    if at_word(p, "WITH") { with_clause(p) }
+    let t = tok(p)
+    if is_word(t, "SELECT") {
+        let r = select_stmt(p)
+        p.result_first = r.0
+        p.result_count = r.1
+    } else if is_word(t, "INSERT") or is_word(t, "REPLACE") {
+        insert_stmt(p)
+    } else if is_word(t, "UPDATE") {
+        update_stmt(p)
+    } else if is_word(t, "DELETE") {
+        delete_stmt(p)
+    } else {
+        fail(t.span, text.concat("expected SELECT, INSERT, UPDATE or DELETE, found ", describe_tok(t)), "start the statement with its verb")
+    }
+}
+
+/// Every parameter has a type, from its context.
+fn check_params(p: &Parser) {
+    for i in 0..p.nparams {
+        if p.params[i].ty.kind == Kind.Any {
+            fail(
+                p.params[i].span,
+                "the type of this parameter is not known",
+                "compare it with a column (`col = $x`), or give it one: `CAST($x AS INTEGER)`",
+            )
+        }
+    }
+}
+
+/// The result columns are the row's fields: each needs a name, and one name is one field.
+fn check_result_names(p: &Parser) {
+    for i in p.result_first..p.result_first + p.result_count {
+        let o = p.outs[i]
+        if o.name.len == 0 {
+            fail(o.span, "this result column has no name", "name it: `.. AS name`")
+        }
+        for j in p.result_first..i {
+            if same_name(p.outs[j].name, o.name) {
+                fail(o.span, cat("two result columns are named `", o.name, "`"), "rename one with `AS other_name`")
+            }
+        }
+    }
+}
+
+/// A view's SELECT gives each field of the view's struct, with a type the field can hold.
+fn check_view(p: &Parser, t: usize, first: usize, count: usize) {
+    let tb = p.schema.tables[t]
+    var names: [128][]u8 = [""] ** 128
+    for c in tb.first..tb.first + tb.count { names[c - tb.first] = p.schema.columns[c].name }
+    for i in first..first + count {
+        let o = p.outs[i]
+        var found: ?usize = None
+        for c in tb.first..tb.first + tb.count { if same_name(p.schema.columns[c].name, o.name) { found = Some(c) } }
+        let c = found ?? fail(
+            o.span,
+            cat("the view `", tb.name, cat("` has no field `", o.name, "` for this column")),
+            text.concat("add the field to the view's struct, or rename the column with `AS`; ", did_you_mean(o.name, names[0..tb.count])),
+        )
+        let col = p.schema.columns[c]
+        if not compatible(col.kind, o.ty.kind) {
+            fail(o.span, cat("`", o.name, cat("` is ", kind_name(o.ty.kind), cat(", and the view's field is ", kind_name(col.kind), ""))), "change the field's type, or CAST the column")
+        }
+        if o.ty.nullable and not col.nullable {
+            fail(o.span, cat("`", o.name, "` may be NULL, and the view's field is not optional"), "make the field `?T`")
+        }
+    }
+    for c in tb.first..tb.first + tb.count {
+        var given = false
+        for i in first..first + count { if same_name(p.outs[i].name, p.schema.columns[c].name) { given = true } }
+        if not given {
+            fail(p.start.span, cat("the view's field `", p.schema.columns[c].name, "` is not a column of its SELECT"), "add it to the select list, or remove the field")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+/// The column key of column `i` (of `p.cols`) read through FROM entry `e`: a self-join reads one column
+/// through two entries, told apart by this.
+fn column_key(e: usize, i: usize) usize { e *% core.MAX_RCOLS +% i }
+
+/// The column of entry `e`'s relation named `name`: its index in `p.cols`.
+fn entry_col(p: &Parser, e: usize, name: []u8) ?usize {
+    let r = p.rels[p.scope[e].rel]
+    for i in r.first..r.first + r.count { if same_name(p.cols[i].name, name) { return Some(i) } }
+    None
+}
+
+fn rel_names(p: &Parser, r: usize) [64][]u8 {
+    var names: [64][]u8 = [""] ** 64
+    let rel = p.rels[r]
+    for i in rel.first..rel.first + rel.count { if i - rel.first < 64 { names[i - rel.first] = p.cols[i].name } }
+    names
+}
+
+fn min_len(a: usize, b: usize) usize { if a < b { a } else { b } }
+
+/// Emits column `i` read through entry `e`; its type.
+fn use_col(p: &mut Parser, e: usize, i: usize) Ty {
+    emit(p, text.concat(p.scope[e].prefix, quoted(p.cols[i].name)))
+    let key = column_key(e, i)
+    p.last_ref = Some(key)
+    if p.tracking { note_ref(p, key) }
+    nullable_of(p.cols[i].ty, p.scope[e].nullable)
+}
+
+fn note_ref(p: &mut Parser, key: usize) {
+    if p.nrefs >= core.MAX_REFS { fail(p.start.span, "too many GROUP BY terms", "") }
+    p.refs[p.nrefs] = key
+    p.nrefs += 1
+}
+
+/// The result column named `name`, when result names are values here (HAVING, ORDER BY).
+fn find_alias(p: &Parser, name: []u8) ?usize {
+    for o in p.alias_first..p.alias_first + p.alias_count { if same_name(p.outs[o].name, name) { return Some(o) } }
+    None
+}
+
+fn use_alias(p: &mut Parser, o: usize) Ty {
+    emit(p, quoted(p.outs[o].name))
+    if p.tracking and p.ngrouped_outs < core.MAX_REFS {
+        p.grouped_outs[p.ngrouped_outs] = o
+        p.ngrouped_outs += 1
+    }
+    p.last_ref = None
+    p.outs[o].ty
+}
+
+/// A column written `name` or `alias.name` at `p.pos`; moves past it.  An unqualified name is looked up in
+/// the innermost SELECT that has it, and must be in one of its FROM entries only.
+fn column_ref(p: &mut Parser) Ty {
+    let t = tok(p)
+    if is_punct(tok_at(p, 1), ".") and tok_at(p, 2).k == Tk.Word {
+        let col = tok_at(p, 2)
+        p.pos += 3
+        let e = qualified_entry(p, t)
+        let i = entry_col(p, e, col.text) ?? {
+            let r = p.scope[e].rel
+            let names = rel_names(p, r)
+            fail(
+                col.span,
+                cat("`", t.text, cat("` has no column `", col.text, "`")),
+                did_you_mean(col.text, names[0..min_len(p.rels[r].count, 64)]),
+            )
+        }
+        return use_col(p, e, i)
+    }
+    p.pos += 1
+    if p.alias_first_choice {
+        if find_alias(p, t.text) is Some(o) { return use_alias(p, o) }
+    }
+    if unqualified_entry(p, t) is Some(e) {
+        let i = entry_col(p, e, t.text) ?? 0
+        return use_col(p, e, i)
+    }
+    if find_alias(p, t.text) is Some(o) { return use_alias(p, o) }
+    unknown_column(p, t)
+}
+
+fn qualified_entry(p: &Parser, t: Tok) usize {
+    var e = p.nscope
+    while e > 0 {
+        e -= 1
+        if p.scope[e].alias.len > 0 and same_name(p.scope[e].alias, t.text) { return e }
+    }
+    var aliases: [64][]u8 = [""] ** 64
+    var k: usize = 0
+    for i in 0..p.nscope {
+        if p.scope[i].alias.len > 0 and k < 64 {
+            aliases[k] = p.scope[i].alias
+            k += 1
+        }
+    }
+    fail(t.span, cat("no table named `", t.text, "` in FROM"), did_you_mean(t.text, aliases[0..k]))
+}
+
+/// The entry of the innermost level whose relation has the column `t`; two entries of one level having it
+/// is an error.
+fn unqualified_entry(p: &Parser, t: Tok) ?usize {
+    var e = p.nscope
+    var found: ?usize = None
+    var found_level: usize = 0
+    while e > 0 {
+        e -= 1
+        let en = p.scope[e]
+        if found.is_some() and en.level < found_level { return found }
+        if en.qualified_only or entry_col(p, e, t.text).is_none() { continue }
+        if found is Some(other) {
+            fail(
+                t.span,
+                cat(cat("`", t.text, "` is a column of both `"), cat(entry_name(p, e), "` and `", entry_name(p, other)), "`"),
+                cat("write `", cat(entry_name(p, other), ".", t.text), "` or name the other table"),
+            )
+        }
+        found = Some(e)
+        found_level = en.level
+    }
+    found
+}
+
+fn entry_name(p: &Parser, e: usize) []u8 {
+    if p.scope[e].alias.len > 0 { p.scope[e].alias } else { "(subquery)" }
+}
+
+fn unknown_column(p: &Parser, t: Tok) never {
+    var names: [256][]u8 = [""] ** 256
+    var k: usize = 0
+    for e in 0..p.nscope {
+        if p.scope[e].level + 1 < p.level { continue }
+        let r = p.rels[p.scope[e].rel]
+        for i in r.first..r.first + r.count {
+            if k < 256 {
+                names[k] = p.cols[i].name
+                k += 1
+            }
+        }
+    }
+    for o in p.alias_first..p.alias_first + p.alias_count {
+        if k < 256 {
+            names[k] = p.outs[o].name
+            k += 1
+        }
+    }
+    let where_ = if p.nscope == 0 { "here: this SELECT has no FROM" } else { "in the tables of FROM" }
+    fail(t.span, cat("no column `", t.text, cat("` ", where_, "")), did_you_mean(t.text, names[0..k]))
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+pub fn compatible(a: Kind, b: Kind) bool {
+    let num_a = a == Kind.Int or a == Kind.Real or a == Kind.Bool
+    let num_b = b == Kind.Int or b == Kind.Real or b == Kind.Bool
+    a == Kind.Any or b == Kind.Any or a == Kind.Null or b == Kind.Null or (num_a and num_b) or a == b
+}
+
+fn same_column(a: ?usize, b: ?usize) bool {
+    match a {
+        Some(x) => match b { Some(y) => x == y, None => false },
+        None => b.is_none(),
+    }
+}
+
+/// A parameter whose type is not known yet takes the type of the value it meets.
+fn settle(p: &mut Parser, a: Ty, b: Ty) {
+    if a.param is Some(i) {
+        if p.params[i].ty.kind == Kind.Any and b.kind != Kind.Null and b.param.is_none() {
+            p.params[i].ty = Ty { kind: b.kind, nullable: false, column: b.column, param: None }
+        }
+    }
+}
+
+/// A parameter in a position that takes kind `k` has that type.
+fn settle_kind(p: &mut Parser, a: Ty, k: Kind) {
+    if a.param is Some(i) {
+        if p.params[i].ty.kind == Kind.Any { p.params[i].ty = scalar(k) }
+    }
+}
+
+fn type_text(p: &Parser, ty: Ty) []u8 {
+    match ty.column {
+        Some(c) => cat("`", p.schema.columns[c].name, cat("` (", kind_name(ty.kind), ")")),
+        None => kind_name(ty.kind),
+    }
+}
+
+/// The one type of two values that meet (CASE branches, coalesce's arguments, a UNION's columns).
+fn unify(p: &mut Parser, acc: ?Ty, t: Ty, at: Span) Ty { unify_or(p, acc, t, at, false) }
+
+/// `unify`; when `lenient`, values that do not share a type make a value of any type (coalesce's
+/// `coalesce(id, name)` is a grouping key, never read as one type).
+fn unify_or(p: &mut Parser, acc: ?Ty, t: Ty, at: Span, lenient: bool) Ty {
+    let a = acc ?? return t
+    settle(p, a, t)
+    settle(p, t, a)
+    let nullable = a.nullable or t.nullable
+    if a.kind == Kind.Null { return nullable_of(Ty { kind: t.kind, nullable: true, column: t.column, param: None }, true) }
+    if t.kind == Kind.Null { return Ty { kind: a.kind, nullable: true, column: a.column, param: None } }
+    if a.kind == Kind.Any { return Ty { kind: t.kind, nullable: nullable, column: t.column, param: None } }
+    if t.kind == Kind.Any { return Ty { kind: a.kind, nullable: nullable, column: a.column, param: None } }
+    let column = if same_column(a.column, t.column) { a.column } else { None }
+    if a.kind == t.kind { return Ty { kind: a.kind, nullable: nullable, column: column, param: None } }
+    if a.kind == Kind.Real and t.kind == Kind.Int or a.kind == Kind.Int and t.kind == Kind.Real {
+        return Ty { kind: Kind.Real, nullable: nullable, column: None, param: None }
+    }
+    if compatible(a.kind, t.kind) { return Ty { kind: Kind.Int, nullable: nullable, column: None, param: None } }
+    if lenient { return Ty { kind: Kind.Any, nullable: nullable, column: None, param: None } }
+    fail(
+        at,
+        cat("this is ", kind_name(t.kind), cat(", and the values it goes with are ", kind_name(a.kind), "")),
+        "give every value one type, with CAST(.. AS ..) where needed",
+    )
+}
+
+/// A condition (WHERE, ON, HAVING, WHEN, FILTER): true or false.  SQLite takes a number as one.
+fn boolish(p: &mut Parser, ty: Ty, at: Span) {
+    settle_kind(p, ty, Kind.Bool)
+    if ty.kind == Kind.Text {
+        fail(at, text.concat("a condition is true or false, and this is ", type_text(p, ty)), "compare it: `x = ..`, `x IS NOT NULL`, `x LIKE ..`")
+    }
+}
+
+fn condition(p: &mut Parser) Ty {
+    let at = tok(p).span
+    let ty = expect_expr(p, None)
+    boolish(p, ty, at)
+    ty
+}
+
+/// An expression whose value goes where `e` says (None: nowhere that types a parameter).
+fn expect_expr(p: &mut Parser, e: ?Ty) Ty {
+    let saved = p.expect
+    p.expect = e
+    let ty = expr(p)
+    p.expect = saved
+    ty
+}
+
+/// The type a column takes: a parameter there may be NULL where the column may.
+fn column_expect(p: &Parser, c: usize) ?Ty {
+    let col = p.schema.columns[c]
+    Some(Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None })
+}
+
+/// The other side of a comparison is a value of `l`'s type, not NULL (that is `IS NULL`).
+fn compared_with(l: Ty) ?Ty {
+    if l.kind == Kind.Any or l.kind == Kind.Null { return None }
+    Some(Ty { kind: l.kind, nullable: false, column: l.column, param: None })
+}
+
+fn bool_of(a: Ty, b: Ty) Ty {
+    Ty { kind: Kind.Bool, nullable: a.nullable or b.nullable, column: None, param: None }
+}
+
+/// Checks `l op r`: kinds that compare, no `= NULL`; an untyped parameter takes the other side's type.
+fn compare(p: &mut Parser, l: Ty, r: Ty, op: Tok, at: Span) {
+    if (l.kind == Kind.Null or r.kind == Kind.Null) and not is_word(op, "IS") {
+        fail(op.span, "a comparison with NULL is never true", "write `IS NULL` or `IS NOT NULL`")
+    }
+    settle(p, l, r)
+    settle(p, r, l)
+    let lk = if l.param.is_some() { r.kind } else { l.kind }
+    let rk = if r.param.is_some() { l.kind } else { r.kind }
+    if is_word(op, "LIKE") or is_word(op, "GLOB") {
+        settle_kind(p, l, Kind.Text)
+        settle_kind(p, r, Kind.Text)
+        if lk != Kind.Text and lk != Kind.Any or rk != Kind.Text and rk != Kind.Any {
+            fail(at, text.concat("LIKE matches text, not ", type_text(p, if lk != Kind.Text { l } else { r })), "compare numbers with `=`, `<` or BETWEEN")
+        }
+    }
+    if not compatible(lk, rk) {
+        let col = if l.column.is_some() { l } else { r }
+        fail(
+            at,
+            cat("cannot compare ", type_text(p, l), text.concat(" with ", type_text(p, r))),
+            cat("compare ", type_text(p, col), " with a value of that kind, or bind a Charmi value as a `$parameter`"),
+        )
+    }
+}
+
+/// An operator's right side must be there.
+fn need_operand(p: &Parser, op: Tok) {
+    let t = tok(p)
+    if is_clause(t) {
+        let what = if is_word(op, "AND") or is_word(op, "OR") or is_word(op, "NOT") { "a condition after it" } else { "a value on its right" }
+        fail(op.span, cat("`", op.text, text.concat("` needs ", what)), "complete the expression")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions, by precedence: OR, AND, NOT, comparisons, + -, * / %, ||, unary, primary
+
+pub fn expr(p: &mut Parser) Ty {
+    var l = and_expr(p)
+    while at_word(p, "OR") {
+        let op = tok(p)
+        boolish(p, l, op.span)
+        p.pos += 1
+        emit(p, " OR ")
+        need_operand(p, op)
+        let r_at = tok(p).span
+        let r = and_expr(p)
+        boolish(p, r, r_at)
+        l = bool_of(l, r)
+    }
+    l
+}
+
+fn and_expr(p: &mut Parser) Ty {
+    var l = not_expr(p)
+    while at_word(p, "AND") {
+        let op = tok(p)
+        boolish(p, l, op.span)
+        p.pos += 1
+        emit(p, " AND ")
+        need_operand(p, op)
+        let r_at = tok(p).span
+        let r = not_expr(p)
+        boolish(p, r, r_at)
+        l = bool_of(l, r)
+    }
+    l
+}
+
+fn not_expr(p: &mut Parser) Ty {
+    if at_word(p, "NOT") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, "NOT ")
+        need_operand(p, op)
+        let at = tok(p).span
+        let t = not_expr(p)
+        boolish(p, t, at)
+        return Ty { kind: Kind.Bool, nullable: t.nullable, column: None, param: None }
+    }
+    cmp_expr(p)
+}
+
+fn is_comparison(t: Tok) bool {
+    t.k == Tk.Punct and
+        (mem.eql(t.text, "=") or mem.eql(t.text, "==") or mem.eql(t.text, "!=") or mem.eql(t.text, "<") or
+            mem.eql(t.text, "<=") or mem.eql(t.text, ">") or mem.eql(t.text, ">="))
+}
+
+fn cmp_expr(p: &mut Parser) Ty {
+    var l = add_expr(p)
+    loop {
+        let t = tok(p)
+        if is_comparison(t) {
+            p.pos += 1
+            var op = t.text
+            if mem.eql(t.text, "==") { op = "=" }
+            if mem.eql(t.text, "<") and is_punct(tok(p), ">") {
+                p.pos += 1
+                op = "<>"
+            }
+            emit(p, cat(" ", op, " "))
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, compared_with(l))
+            compare(p, l, r, t, at)
+            l = bool_of(l, r)
+        } else if is_word(t, "IS") {
+            p.pos += 1
+            emit(p, " IS ")
+            if eat(p, "NOT") { emit(p, "NOT ") }
+            if eat(p, "DISTINCT") {
+                expect_word(p, "FROM")
+                emit(p, "DISTINCT FROM ")
+            }
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, compared_with(l))
+            compare(p, l, r, t, at)
+            l = scalar(Kind.Bool)
+        } else if is_word(t, "NOT") and (is_word(tok_at(p, 1), "LIKE") or is_word(tok_at(p, 1), "GLOB") or is_word(tok_at(p, 1), "IN") or is_word(tok_at(p, 1), "BETWEEN")) {
+            p.pos += 1
+            emit(p, " NOT")
+        } else if is_word(t, "LIKE") or is_word(t, "GLOB") {
+            p.pos += 1
+            emit(p, cat(" ", t.up, " "))
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, Some(scalar(Kind.Text)))
+            compare(p, l, r, t, at)
+            if eat(p, "ESCAPE") {
+                emit(p, " ESCAPE ")
+                let e = add_expr(p)
+                settle_kind(p, e, Kind.Text)
+            }
+            l = bool_of(l, r)
+        } else if is_word(t, "IN") {
+            in_list(p, l)
+            l = Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+        } else if is_word(t, "BETWEEN") {
+            p.pos += 1
+            emit(p, " BETWEEN ")
+            let lo_at = tok(p).span
+            let lo = expect_operand(p, compared_with(l))
+            compare(p, l, lo, t, lo_at)
+            expect_word(p, "AND")
+            emit(p, " AND ")
+            let hi_at = tok(p).span
+            let hi = expect_operand(p, compared_with(l))
+            compare(p, l, hi, t, hi_at)
+            l = Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+        } else {
+            break
+        }
+    }
+    l
+}
+
+/// `IN (a, b, ..)` or `IN (SELECT ..)`: each value must compare with the left side.
+fn in_list(p: &mut Parser, left: Ty) {
+    let in_tok = tok(p)
+    p.pos += 1
+    let open = tok(p)
+    if open.k != Tk.Open { fail(open.span, text.concat("expected `(` after IN, found ", describe_tok(open)), "write `IN (a, b)` or `IN (SELECT ..)`") }
+    p.pos += 1
+    emit(p, " IN (")
+    if at_word(p, "SELECT") or at_word(p, "WITH") {
+        let r = nested_select(p)
+        if r.1 != 1 { fail(open.span, "a subquery after IN returns one column", "select the one column to compare with") }
+        compare(p, left, p.outs[r.0].ty, in_tok, p.outs[r.0].span)
+        p.nouts = r.0
+        expect_close(p)
+        emit(p, ")")
+        return
+    }
+    loop {
+        let at = tok(p).span
+        let v = expect_expr(p, compared_with(left))
+        compare(p, left, v, in_tok, at)
+        let n = tok(p)
+        p.pos += 1
+        if is_punct(n, ",") {
+            emit(p, ", ")
+        } else if n.k == Tk.Close {
+            emit(p, ")")
+            break
+        } else {
+            fail(n.span, text.concat("expected `,` or `)` in the IN list, found ", describe_tok(n)), "separate the values with `,`")
+        }
+    }
+}
+
+/// The right side of a comparison: an `add_expr` whose parameters take the type `e`.
+fn expect_operand(p: &mut Parser, e: ?Ty) Ty {
+    let saved = p.expect
+    p.expect = e
+    let ty = add_expr(p)
+    p.expect = saved
+    ty
+}
+
+fn add_expr(p: &mut Parser) Ty {
+    var l = mul_expr(p)
+    while is_punct(tok(p), "+") or is_punct(tok(p), "-") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, cat(" ", op.text, " "))
+        need_operand(p, op)
+        let r = mul_expr(p)
+        l = arith(p, l, r, op)
+    }
+    l
+}
+
+fn mul_expr(p: &mut Parser) Ty {
+    var l = concat_expr(p)
+    while is_punct(tok(p), "*") or is_punct(tok(p), "/") or is_punct(tok(p), "%") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, cat(" ", op.text, " "))
+        need_operand(p, op)
+        let r = concat_expr(p)
+        l = arith(p, l, r, op)
+    }
+    l
+}
+
+/// The value being read may be NULL where it goes.
+fn expected_nullable(p: &Parser) bool {
+    match p.expect { Some(e) => e.nullable, None => false }
+}
+
+/// `||` (Charmi's lexer may read it as two `|`); its length in tokens, or 0.
+fn concat_op(p: &Parser) usize {
+    if is_punct(tok(p), "||") { return 1 }
+    if is_punct(tok(p), "|") and is_punct(tok_at(p, 1), "|") { return 2 }
+    0
+}
+
+fn concat_expr(p: &mut Parser) Ty {
+    var l = unary(p)
+    while concat_op(p) > 0 {
+        let op = tok(p)
+        p.pos += concat_op(p)
+        emit(p, " || ")
+        need_operand(p, op)
+        let saved = p.expect
+        p.expect = Some(Ty { kind: Kind.Text, nullable: expected_nullable(p), column: None, param: None })
+        let r = unary(p)
+        p.expect = saved
+        settle_kind(p, l, Kind.Text)
+        settle_kind(p, r, Kind.Text)
+        l = Ty { kind: Kind.Text, nullable: l.nullable or r.nullable, column: None, param: None }
+    }
+    l
+}
+
+/// `l op r` for `+ - * / %`: numbers; a parameter takes the other side's type.
+fn arith(p: &mut Parser, l: Ty, r: Ty, op: Tok) Ty {
+    settle(p, l, r)
+    settle(p, r, l)
+    if l.kind == Kind.Text or r.kind == Kind.Text {
+        fail(op.span, text.concat("arithmetic needs numbers, and one side is ", type_text(p, if l.kind == Kind.Text { l } else { r })), "join text with `||`")
+    }
+    let kind = if l.kind == Kind.Real or r.kind == Kind.Real {
+        Kind.Real
+    } else if l.kind == Kind.Any and l.param.is_none() or r.kind == Kind.Any and r.param.is_none() {
+        Kind.Any
+    } else {
+        Kind.Int
+    }
+    Ty { kind: kind, nullable: l.nullable or r.nullable, column: None, param: None }
+}
+
+fn unary(p: &mut Parser) Ty {
+    let t = tok(p)
+    if is_punct(t, "-") or is_punct(t, "+") {
+        p.pos += 1
+        emit(p, t.text)
+        let v = unary(p)
+        settle_kind(p, v, Kind.Int)
+        if v.kind == Kind.Text { fail(t.span, "a sign needs a number, and this is text", "remove the sign") }
+        return Ty { kind: v.kind, nullable: v.nullable, column: None, param: None }
+    }
+    let v = primary(p)
+    while at_word(p, "COLLATE") {
+        p.pos += 1
+        let c = tok(p)
+        if not (is_word(c, "NOCASE") or is_word(c, "BINARY") or is_word(c, "RTRIM")) {
+            fail(c.span, text.concat("unknown collation ", describe_tok(c)), "SQLite has NOCASE, BINARY and RTRIM")
+        }
+        p.pos += 1
+        emit(p, text.concat(" COLLATE ", c.up))
+    }
+    v
+}
+
+fn primary(p: &mut Parser) Ty {
+    let t = tok(p)
+    if t.k == Tk.Open {
+        let next = tok_at(p, 1)
+        if is_word(next, "SELECT") or is_word(next, "WITH") { return scalar_subquery(p) }
+        p.pos += 1
+        emit(p, "(")
+        let v = expr(p)
+        expect_close(p)
+        emit(p, ")")
+        return v
+    }
+    if is_punct(t, "$") { return parameter(p, false) }
+    if is_punct(t, "?") {
+        fail(t.span, "a parameter is `$name` here", "write `$name` (a Charmi variable) or `$(expression)`: the macro numbers the placeholders")
+    }
+    if t.k == Tk.Int or t.k == Tk.Real {
+        emit(p, number_sql(t))
+        p.pos += 1
+        return scalar(if t.k == Tk.Int { Kind.Int } else { Kind.Real })
+    }
+    if t.k == Tk.Str {
+        emit(p, sql_string(t))
+        p.pos += 1
+        return scalar(Kind.Text)
+    }
+    if t.k != Tk.Word { fail(t.span, text.concat("expected a value, found ", describe_tok(t)), "write a column, a literal or a `$parameter`") }
+    if is_word(t, "NULL") {
+        emit(p, "NULL")
+        p.pos += 1
+        return Ty { kind: Kind.Null, nullable: true, column: None, param: None }
+    }
+    if is_word(t, "TRUE") or is_word(t, "FALSE") {
+        emit(p, t.up)
+        p.pos += 1
+        return scalar(Kind.Bool)
+    }
+    if is_word(t, "CURRENT_TIMESTAMP") or is_word(t, "CURRENT_DATE") or is_word(t, "CURRENT_TIME") {
+        emit(p, t.up)
+        p.pos += 1
+        return scalar(Kind.Text)
+    }
+    if is_word(t, "IS") or is_word(t, "LIKE") or is_word(t, "IN") or is_word(t, "BETWEEN") or is_comparison(t) {
+        fail(t.span, cat("`", t.text, "` needs a value on its left"), "write the value it tests first: `x IS NULL`, `x = 1`")
+    }
+    if is_word(t, "CASE") { return case_expr(p) }
+    if is_word(t, "CAST") { return cast_expr(p) }
+    if is_word(t, "EXISTS") {
+        p.pos += 1
+        let open = tok(p)
+        if open.k != Tk.Open { fail(open.span, "EXISTS takes a subquery", "write `EXISTS (SELECT ..)`") }
+        p.pos += 1
+        emit(p, "EXISTS (")
+        let r = nested_select(p)
+        p.nouts = r.0
+        expect_close(p)
+        emit(p, ")")
+        return scalar(Kind.Bool)
+    }
+    if tok_at(p, 1).k == Tk.Open { return call(p) }
+    if is_clause(t) { fail(t.span, text.concat("expected a value, found ", describe_tok(t)), "write a column, a literal or a `$parameter`") }
+    column_ref(p)
+}
+
+/// `(SELECT ..)` as a value: one column; NULL when it finds no row (unless it is an aggregate, which
+/// always returns one).
+fn scalar_subquery(p: &mut Parser) Ty {
+    let open = tok(p)
+    p.pos += 1
+    emit(p, "(")
+    let r = nested_select(p)
+    expect_close(p)
+    emit(p, ")")
+    if r.1 != 1 { fail(open.span, "a subquery used as a value returns one column", "select the one column you need") }
+    let ty = p.outs[r.0].ty
+    p.nouts = r.0
+    Ty { kind: ty.kind, nullable: ty.nullable or not p.one_row, column: ty.column, param: None }
+}
+
+/// `CASE [x] WHEN a THEN r .. [ELSE e] END`.
+fn case_expr(p: &mut Parser) Ty {
+    let case_tok = tok(p)
+    p.pos += 1
+    emit(p, "CASE")
+    let outer = p.expect
+    var base: ?Ty = None
+    if not at_word(p, "WHEN") {
+        emit(p, " ")
+        base = Some(expect_expr(p, None))
+    }
+    var result: ?Ty = None
+    var whens: usize = 0
+    while at_word(p, "WHEN") {
+        let w_tok = tok(p)
+        p.pos += 1
+        emit(p, " WHEN ")
+        let at = tok(p).span
+        let w = expect_expr(p, match base { Some(b) => compared_with(b), None => None })
+        match base {
+            Some(b) => compare(p, b, w, w_tok, at),
+            None => boolish(p, w, at),
+        }
+        expect_word(p, "THEN")
+        emit(p, " THEN ")
+        let r_at = tok(p).span
+        result = Some(unify(p, result, expect_expr(p, outer), r_at))
+        whens += 1
+    }
+    if whens == 0 { fail(case_tok.span, "a CASE needs a `WHEN .. THEN ..`", "write `CASE WHEN cond THEN value ELSE other END`") }
+    var no_else = true
+    if eat(p, "ELSE") {
+        emit(p, " ELSE ")
+        let e_at = tok(p).span
+        result = Some(unify(p, result, expect_expr(p, outer), e_at))
+        no_else = false
+    }
+    expect_word(p, "END")
+    emit(p, " END")
+    nullable_of(result ?? UNTYPED, no_else)
+}
+
+/// `CAST(x AS type)`.
+fn cast_expr(p: &mut Parser) Ty {
+    p.pos += 1
+    let open = tok(p)
+    if open.k != Tk.Open { fail(open.span, "CAST takes `(value AS type)`", "write `CAST(x AS INTEGER)`") }
+    p.pos += 1
+    emit(p, "CAST(")
+    let v = expect_expr(p, None)
+    expect_word(p, "AS")
+    let t = tok(p)
+    let kind = if is_word(t, "INTEGER") or is_word(t, "INT") or is_word(t, "BIGINT") {
+        Kind.Int
+    } else if is_word(t, "REAL") or is_word(t, "FLOAT") or is_word(t, "DOUBLE") or is_word(t, "NUMERIC") {
+        Kind.Real
+    } else if is_word(t, "TEXT") {
+        Kind.Text
+    } else {
+        fail(t.span, text.concat("cannot CAST to ", describe_tok(t)), "CAST to INTEGER, REAL or TEXT")
+    }
+    p.pos += 1
+    emit(p, cat(" AS ", t.up, ""))
+    expect_close(p)
+    emit(p, ")")
+    settle_kind(p, v, kind)
+    Ty { kind: kind, nullable: v.nullable, column: None, param: None }
+}
+
+/// Where the parameter at `p.pos` (`$name`, `$a.b`, `$( .. )`) ends.
+fn parameter_end(p: &Parser) usize {
+    let t = p.toks[p.pos + 1]
+    if t.k == Tk.Open {
+        var i = p.pos + 2
+        var depth: usize = 1
+        while depth > 0 {
+            if p.toks[i].k == Tk.Open { depth += 1 }
+            if p.toks[i].k == Tk.Close { depth -= 1 }
+            i += 1
+        }
+        return i
+    }
+    var i = p.pos + 2
+    while is_punct(p.toks[i], ".") and p.toks[i + 1].k == Tk.Word { i += 2 }
+    i
+}
+
+/// `$name`, `$a.b` or `$( expr )`: a placeholder bound to the caller's value.  A patch parameter takes two
+/// placeholders (given, value); the caller renders them.
+fn parameter(p: &mut Parser, patch: bool) Ty {
+    let dollar = tok(p)
+    let t = tok_at(p, 1)
+    if t.k != Tk.Word and t.k != Tk.Open {
+        fail(dollar.span, "a parameter is `$name` or `$(expression)`", "bind a Charmi value: `$min_age`, `$user.id`, `$(n as i64)`")
+    }
+    let end = parameter_end(p)
+    var code = quote {}
+    if t.k == Tk.Open {
+        code = match t.tree { .Group(g) => g.tokens, .Token(_) => code }
+    } else {
+        for i in p.pos + 1..end { code.push(p.toks[i].tree) }
+    }
+    p.pos = end
+    if p.nparams >= core.MAX_PARAMS { fail(dollar.span, text.fmt("too many parameters (at most {})", core.MAX_PARAMS), "bind a struct and read its fields in Charmi") }
+    let i = p.nparams
+    var ty = UNTYPED
+    if p.expect is Some(e) {
+        if e.kind != Kind.Any and e.kind != Kind.Null { ty = Ty { kind: e.kind, nullable: e.nullable, column: e.column, param: None } }
+    }
+    p.params[i] = Param { code: code, ty: ty, span: t.span, slot: p.nslots, patch: patch }
+    p.nparams += 1
+    p.nslots += if patch { 2 } else { 1 }
+    if not patch { emit(p, text.fmt("?{}", p.params[i].slot + 1)) }
+    Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i) }
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+
+/// How a function's result is typed.
+const Rule = enum { Fixed, First, Unify, Coalesce, NullIf, Sum, MinMax, Iif, Count }
+
+/// When a function's result is NULL: when an argument is, always, or never.
+const Nulls = enum { Args, Always, Never }
+
+/// A function the translator knows.  `args` is a pattern, one letter per argument, the last repeated:
+/// `T` text, `I` integer, `R` number, `B` condition, `A` anything.
+const Fn = struct { name: []u8, min: usize, max: usize, args: []u8, rule: Rule, kind: Kind, nulls: Nulls, agg: bool }
+
+fn func(name: []u8, min: usize, max: usize, args: []u8, rule: Rule, kind: Kind, nulls: Nulls, agg: bool) Fn {
+    Fn { name: name, min: min, max: max, args: args, rule: rule, kind: kind, nulls: nulls, agg: agg }
+}
+
+const MANY: usize = 64
+
+const FUNCS = [
+    // Aggregates
+    func("COUNT", 0, 1, "A", Rule.Count, Kind.Int, Nulls.Never, true),
+    func("SUM", 1, 1, "R", Rule.Sum, Kind.Int, Nulls.Always, true),
+    func("TOTAL", 1, 1, "R", Rule.Fixed, Kind.Real, Nulls.Never, true),
+    func("AVG", 1, 1, "R", Rule.Fixed, Kind.Real, Nulls.Always, true),
+    func("MIN", 1, MANY, "A", Rule.MinMax, Kind.Any, Nulls.Args, false),
+    func("MAX", 1, MANY, "A", Rule.MinMax, Kind.Any, Nulls.Args, false),
+    func("GROUP_CONCAT", 1, 2, "AT", Rule.Fixed, Kind.Text, Nulls.Always, true),
+    func("JSON_GROUP_ARRAY", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, true),
+    func("JSON_GROUP_OBJECT", 2, 2, "TA", Rule.Fixed, Kind.Text, Nulls.Never, true),
+    // NULL handling and choice
+    func("COALESCE", 2, MANY, "A", Rule.Coalesce, Kind.Any, Nulls.Args, false),
+    func("IFNULL", 2, 2, "A", Rule.Coalesce, Kind.Any, Nulls.Args, false),
+    func("NULLIF", 2, 2, "A", Rule.NullIf, Kind.Any, Nulls.Always, false),
+    func("IIF", 3, 3, "BA", Rule.Iif, Kind.Any, Nulls.Args, false),
+    // Numbers
+    func("ABS", 1, 1, "R", Rule.First, Kind.Any, Nulls.Args, false),
+    func("ROUND", 1, 2, "RI", Rule.Fixed, Kind.Real, Nulls.Args, false),
+    func("RANDOM", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    // Text
+    func("LENGTH", 1, 1, "A", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("LOWER", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("UPPER", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("TRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("LTRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("RTRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("SUBSTR", 2, 3, "TI", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("SUBSTRING", 2, 3, "TI", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("INSTR", 2, 2, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("REPLACE", 3, 3, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("PRINTF", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("FORMAT", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("HEX", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("QUOTE", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("TYPEOF", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("UNICODE", 1, 1, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("CHAR", 1, MANY, "I", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("RANDOMBLOB", 1, 1, "I", Rule.Fixed, Kind.Any, Nulls.Never, false),
+    // Dates: text in, text (or a number) out; NULL when an argument is
+    func("DATE", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("TIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("DATETIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JULIANDAY", 0, MANY, "T", Rule.Fixed, Kind.Real, Nulls.Args, false),
+    func("UNIXEPOCH", 0, MANY, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("STRFTIME", 1, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    // JSON
+    func("JSON", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_EXTRACT", 2, MANY, "T", Rule.Fixed, Kind.Any, Nulls.Always, false),
+    func("JSON_TYPE", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Always, false),
+    func("JSON_VALID", 1, 1, "T", Rule.Fixed, Kind.Bool, Nulls.Args, false),
+    func("JSON_OBJECT", 0, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("JSON_ARRAY", 0, MANY, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("JSON_ARRAY_LENGTH", 1, 2, "T", Rule.Fixed, Kind.Int, Nulls.Always, false),
+    func("JSON_PATCH", 2, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_SET", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_INSERT", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_REPLACE", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_REMOVE", 1, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_QUOTE", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    // The connection
+    func("CHANGES", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("TOTAL_CHANGES", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("LAST_INSERT_ROWID", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("SQLITE_VERSION", 0, 0, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+]
+
+fn find_fn(name: Tok) Fn {
+    for g in FUNCS { if mem.eql(name.up, g.name) { return g } }
+    var names: [64][]u8 = [""] ** 64
+    for (i, g) in FUNCS.enumerate() { if i < 64 { names[i] = core.lower(g.name) } }
+    fail(name.span, cat("unknown SQL function `", name.text, "`"), did_you_mean(core.lower(name.text), names[0..min_len(FUNCS.len, 64)]))
+}
+
+const MAX_ARGS: usize = 64
+
+/// `name(args)` [FILTER (WHERE cond)]: checks the arguments against the function's pattern; the result's type.
+fn call(p: &mut Parser) Ty {
+    let name = tok(p)
+    let g = find_fn(name)
+    p.pos += 2
+    emit(p, text.concat(name.up, "("))
+    if eat(p, "DISTINCT") { emit(p, "DISTINCT ") }
+    var tys: [MAX_ARGS]Ty = [UNTYPED] ** MAX_ARGS
+    var ats: [MAX_ARGS]Span = [name.span] ** MAX_ARGS
+    var n: usize = 0
+    if is_punct(tok(p), "*") {
+        if not is_word(name, "COUNT") { fail(tok(p).span, cat("`*` is an argument of count only, not of ", name.text, ""), "name a column") }
+        p.pos += 1
+        emit(p, "*")
+        n = 1
+    } else if tok(p).k != Tk.Close {
+        let outer = p.expect
+        loop {
+            if n >= MAX_ARGS { fail(tok(p).span, "too many arguments", "") }
+            ats[n] = tok(p).span
+            tys[n] = expect_expr(p, arg_expect(p, g, n, outer))
+            n += 1
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+            emit(p, ", ")
+        }
+    }
+    expect_close(p)
+    emit(p, ")")
+    if n < g.min or n > g.max {
+        let want = if g.min == g.max { text.fmt("{}", g.min) } else if g.max == MANY { text.fmt("at least {}", g.min) } else { text.fmt("{} to {}", (g.min, g.max)) }
+        fail(name.span, cat("`", name.text, cat("` takes ", want, text.fmt(" arguments, not {}", n))), "check the call's arguments")
+    }
+    for i in 0..n { check_arg(p, g, i, tys[i], ats[i], name) }
+    if g.rule == Rule.Coalesce and n > 0 {
+        // The last argument is the fallback: it may be NULL only where the result may.
+        if tys[n - 1].param is Some(k) {
+            p.params[k].ty.nullable = match p.expect { Some(e) => e.nullable, None => false }
+        }
+    }
+    let aggregate = g.agg or g.rule == Rule.MinMax and n == 1
+    if aggregate {
+        if p.no_aggregates.len > 0 {
+            fail(name.span, text.concat("an aggregate cannot be used in ", p.no_aggregates), "filter groups after GROUP BY with `HAVING`")
+        }
+        p.aggregates = true
+        filter_clause(p)
+    }
+    result_of(p, g, tys, ats, n)
+}
+
+/// The type argument `i` of `g` goes into: the call's own expectation where the argument becomes the result
+/// (coalesce, CASE-like choices), else the kind the pattern names (NULL passes through where the result may
+/// be NULL).
+fn arg_expect(p: &Parser, g: Fn, i: usize, outer: ?Ty) ?Ty {
+    let nullable = match outer { Some(e) => e.nullable, None => false }
+    match g.rule {
+        .Coalesce => match outer {
+            Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }),
+            None => None,
+        },
+        .Unify | .First => outer,
+        .MinMax => if g.max > 1 { outer } else { None },
+        .NullIf => if i == 0 { match outer { Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }), None => None } } else { None },
+        .Iif => if i == 0 { None } else { outer },
+        _ => {
+            let c = g.args[min_len(i, g.args.len - 1)]
+            let k = if c == b'T' { Kind.Text } else if c == b'I' { Kind.Int } else if c == b'R' { Kind.Real } else { Kind.Any }
+            if k == Kind.Any or g.agg { return None }
+            Some(Ty { kind: k, nullable: nullable and g.nulls == Nulls.Args, column: None, param: None })
+        },
+    }
+}
+
+fn check_arg(p: &mut Parser, g: Fn, i: usize, ty: Ty, at: Span, name: Tok) {
+    let c = g.args[min_len(i, g.args.len - 1)]
+    let k = if c == b'T' { Kind.Text } else if c == b'I' { Kind.Int } else if c == b'R' { Kind.Real } else if c == b'B' { Kind.Bool } else { Kind.Any }
+    if k == Kind.Any { return }
+    if k == Kind.Bool { return boolish(p, ty, at) }
+    settle_kind(p, ty, k)
+    let numeric = ty.kind == Kind.Int or ty.kind == Kind.Real or ty.kind == Kind.Bool
+    let wrong = if k == Kind.Text { numeric } else { ty.kind == Kind.Text }
+    if wrong {
+        let want = if k == Kind.Real { "a number" } else { kind_name(k) }
+        fail(at, cat("`", name.text, cat("` takes ", want, text.concat(" here, and this is ", type_text(p, ty)))), "convert it with CAST(.. AS ..)")
+    }
+}
+
+fn filter_clause(p: &mut Parser) {
+    if not at_word(p, "FILTER") { return }
+    p.pos += 1
+    let open = tok(p)
+    if open.k != Tk.Open { fail(open.span, "FILTER takes `(WHERE condition)`", "write `FILTER (WHERE x = ..)`") }
+    p.pos += 1
+    expect_word(p, "WHERE")
+    emit(p, " FILTER (WHERE ")
+    let saved = p.no_aggregates
+    p.no_aggregates = "FILTER"
+    condition(p)
+    p.no_aggregates = saved
+    expect_close(p)
+    emit(p, ")")
+}
+
+fn any_nullable(tys: [MAX_ARGS]Ty, n: usize) bool {
+    for (i, t) in tys.enumerate() { if i < n and t.nullable { return true } }
+    false
+}
+
+fn result_of(p: &mut Parser, g: Fn, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
+    let nullable = match g.nulls { .Args => any_nullable(tys, n), .Always => true, .Never => false }
+    match g.rule {
+        .Fixed => Ty { kind: g.kind, nullable: nullable, column: None, param: None },
+        .Count => scalar(Kind.Int),
+        .First => Ty { kind: tys[0].kind, nullable: nullable, column: tys[0].column, param: None },
+        .Sum => Ty { kind: if tys[0].kind == Kind.Real { Kind.Real } else { Kind.Int }, nullable: true, column: None, param: None },
+        .MinMax => {
+            if n == 1 { return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None } }
+            unify_args(p, tys, ats, 0, n, false)
+        },
+        .Unify => unify_args(p, tys, ats, 0, n, false),
+        .Iif => unify_args(p, tys, ats, 1, n, false),
+        .Coalesce => {
+            let t = unify_args(p, tys, ats, 0, n, true)
+            // Every argument but the last may be NULL: that is the point.
+            for i in 0..n - 1 {
+                if tys[i].param is Some(k) { p.params[k].ty.nullable = true }
+            }
+            Ty { kind: t.kind, nullable: tys[n - 1].nullable and t.nullable, column: t.column, param: None }
+        },
+        .NullIf => {
+            settle(p, tys[1], tys[0])
+            settle(p, tys[0], tys[1])
+            Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+        },
+    }
+}
+
+fn unify_args(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, from: usize, n: usize, lenient: bool) Ty {
+    var t: ?Ty = None
+    for i in from..n { t = Some(unify_or(p, t, tys[i], ats[i], lenient)) }
+    // A parameter met before the value that types it: type it now.
+    let all = t ?? UNTYPED
+    for i in from..n { settle(p, tys[i], all) }
+    var nullable = false
+    for i in from..n { if tys[i].nullable or tys[i].kind == Kind.Null { nullable = true } }
+    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None }
+}
+
+// ---------------------------------------------------------------------------
+// SELECT
+
+/// Where a SELECT's list ends at its own level.
+fn ends_select_list(t: Tok) bool {
+    is_word(t, "WHERE") or is_word(t, "GROUP") or is_word(t, "HAVING") or is_word(t, "ORDER") or is_word(t, "LIMIT") or
+        is_word(t, "OFFSET") or is_word(t, "UNION") or is_word(t, "INTERSECT") or is_word(t, "EXCEPT") or
+        is_word(t, "RETURNING") or is_word(t, "ON") or is_word(t, "WINDOW")
+}
+
+/// A SELECT inside an expression or FROM: its own aggregates, aliases and GROUP BY.
+fn nested_select(p: &mut Parser) (usize, usize) {
+    let aggregates = p.aggregates
+    let no_aggregates = p.no_aggregates
+    let alias_first = p.alias_first
+    let alias_count = p.alias_count
+    let alias_first_choice = p.alias_first_choice
+    let tracking = p.tracking
+    let expect = p.expect
+    p.expect = None
+    p.no_aggregates = ""
+    p.alias_count = 0
+    p.alias_first_choice = false
+    p.tracking = false
+    let r = select_stmt(p)
+    p.aggregates = aggregates
+    p.no_aggregates = no_aggregates
+    p.alias_first = alias_first
+    p.alias_count = alias_count
+    p.alias_first_choice = alias_first_choice
+    p.tracking = tracking
+    p.expect = expect
+    r
+}
+
+/// A whole SELECT (with WITH, compound parts, ORDER BY, LIMIT): its result columns, `outs[first ..][.. count]`.
+fn select_stmt(p: &mut Parser) (usize, usize) {
+    p.level += 1
+    let mark = p.nscope
+    let first = p.nouts
+    if at_word(p, "WITH") { with_clause(p) }
+    core_select(p)
+    let count = p.nouts - first
+    if p.defining is Some(r) {
+        if p.level == p.defining_level + 1 and p.rels[r].pending { define_cte(p, r, first, count) }
+    }
+    var compound = false
+    while at_word(p, "UNION") or at_word(p, "INTERSECT") or at_word(p, "EXCEPT") {
+        let op = tok(p)
+        p.pos += 1
+        compound = true
+        emit(p, cat(" ", op.up, if eat(p, "ALL") { " ALL " } else { " " }))
+        p.nscope = mark
+        let second = p.nouts
+        core_select(p)
+        if p.nouts - second != count {
+            fail(op.span, text.fmt("each SELECT of a {} returns the same number of columns ({} here, {} before)", (op.up, p.nouts - second, count)), "make the select lists the same length")
+        }
+        for i in 0..count {
+            let o = p.outs[second + i]
+            p.outs[first + i].ty = unify(p, Some(p.outs[first + i].ty), o.ty, o.span)
+        }
+        p.nouts = second
+    }
+    if at_word(p, "ORDER") { order_by(p, first, count) }
+    limit_clause(p)
+    if compound { p.one_row = false }
+    p.nscope = mark
+    p.level -= 1
+    (first, count)
+}
+
+/// A CTE's columns: from the first SELECT of its body (a recursive CTE refers to itself after it).
+fn define_cte(p: &mut Parser, r: usize, first: usize, count: usize) {
+    let listed_first = p.rels[r].first
+    let listed = p.rels[r].count
+    if listed > 0 and listed != count {
+        fail(p.outs[first].span, text.fmt("the CTE names {} columns, and its SELECT returns {}", (listed, count)), "make the two lists the same length")
+    }
+    p.rels[r].first = p.ncols
+    p.rels[r].count = 0
+    for i in 0..count {
+        let name = if listed > 0 { p.cols[listed_first + i].name } else { p.outs[first + i].name }
+        add_col(p, r, name, p.outs[first + i].ty, p.outs[first + i].span)
+    }
+    p.rels[r].pending = false
+}
+
+/// One `SELECT .. FROM .. WHERE .. GROUP BY .. HAVING ..`.  FROM is read first, so the select list's names
+/// resolve; the SQL is put back in order.
+fn core_select(p: &mut Parser) {
+    let select_tok = tok(p)
+    expect_word(p, "SELECT")
+    var head: []u8 = "SELECT "
+    if eat(p, "DISTINCT") { head = "SELECT DISTINCT " }
+    let _ = eat(p, "ALL")
+    p.aggregates = false
+    let outer_sql = p.sql
+    p.sql = ""
+    let items = p.pos
+    let list_end = find_list_end(p, items)
+    var from_sql: []u8 = ""
+    if is_word(p.toks[list_end], "FROM") {
+        p.pos = list_end
+        from_clause(p)
+        from_sql = p.sql
+        p.sql = ""
+    }
+    let rest = p.pos
+    p.pos = items
+    let out_first = p.nouts
+    select_list(p, out_first, list_end, select_tok)
+    let list_sql = p.sql
+    p.sql = ""
+    if is_word(p.toks[list_end], "FROM") { p.pos = rest }
+    if at_word(p, "WHERE") {
+        p.pos += 1
+        emit(p, " WHERE ")
+        p.no_aggregates = "WHERE"
+        condition(p)
+        p.no_aggregates = ""
+    }
+    let refs_mark = p.nrefs
+    let grouped_mark = p.ngrouped_outs
+    p.alias_first = out_first
+    p.alias_count = p.nouts - out_first
+    let grouped = at_word(p, "GROUP")
+    if grouped { group_by(p) }
+    if at_word(p, "HAVING") {
+        p.pos += 1
+        emit(p, " HAVING ")
+        condition(p)
+    }
+    check_grouping(p, out_first, refs_mark, grouped_mark, grouped)
+    p.alias_count = 0
+    p.one_row = p.aggregates and not grouped
+    p.sql = text.concat(outer_sql, cat(head, list_sql, text.concat(from_sql, p.sql)))
+}
+
+/// The token after the select list starting at `items`: FROM, a clause word, or the end of its group.
+fn find_list_end(p: &Parser, items: usize) usize {
+    var depth: usize = 0
+    var i = items
+    loop {
+        let t = p.toks[i]
+        if t.k == Tk.End { return i }
+        if t.k == Tk.Open { depth += 1 }
+        if t.k == Tk.Close {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+        if depth == 0 and (is_word(t, "FROM") or ends_select_list(t)) { return i }
+        i += 1
+    }
+}
+
+fn group_by(p: &mut Parser) {
+    p.pos += 1
+    expect_word(p, "BY")
+    emit(p, " GROUP BY ")
+    p.no_aggregates = "GROUP BY"
+    p.tracking = true
+    loop {
+        let _ = expr(p)
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+    p.tracking = false
+    p.no_aggregates = ""
+}
+
+/// With an aggregate or GROUP BY, a result that is a plain column must be grouped.
+fn check_grouping(p: &Parser, out_first: usize, refs_mark: usize, grouped_mark: usize, grouped: bool) {
+    if not (p.aggregates or grouped) { return }
+    for o in out_first..p.nouts {
+        if p.outs[o].bare.is_none() { continue }
+        let key = p.outs[o].bare ?? 0
+        var ok = false
+        for k in refs_mark..p.nrefs { if p.refs[k] == key { ok = true } }
+        for k in grouped_mark..p.ngrouped_outs { if p.grouped_outs[k] == o { ok = true } }
+        if not ok {
+            let name = p.outs[o].name
+            fail(
+                p.outs[o].span,
+                cat("`", name, "` is neither grouped nor aggregated"),
+                cat("add `GROUP BY ", name, "` or use it inside an aggregate (count, sum, min, max, avg)"),
+            )
+        }
+    }
+}
+
+/// The select list, from `p.pos` up to `end`.
+fn select_list(p: &mut Parser, out_first: usize, end: usize, select_tok: Tok) {
+    loop {
+        let t = tok(p)
+        if p.pos >= end or t.k == Tk.End {
+            fail(t.span, text.concat("expected a result column, found ", describe_tok(t)), cat("name what `", select_tok.text, "` returns: `SELECT a, b FROM t`"))
+        }
+        if p.nouts > out_first { emit(p, ", ") }
+        if is_punct(t, "*") {
+            p.pos += 1
+            star(p, None, t.span)
+        } else if t.k == Tk.Word and is_punct(tok_at(p, 1), ".") and is_punct(tok_at(p, 2), "*") {
+            p.pos += 3
+            star(p, Some(qualified_entry(p, t)), t.span)
+        } else {
+            select_item(p, p.nouts - out_first)
+        }
+        let n = tok(p)
+        if is_punct(n, ",") {
+            p.pos += 1
+        } else if p.pos == end {
+            break
+        } else {
+            fail(n.span, text.concat("expected `,` or `FROM` after a result column, found ", describe_tok(n)), "separate result columns with `,`; name one with `AS name`")
+        }
+    }
+}
+
+/// `*` (every entry of this SELECT) or `a.*` (entry `only`).
+fn star(p: &mut Parser, only: ?usize, at: Span) {
+    var first = true
+    for e in 0..p.nscope {
+        let en = p.scope[e]
+        if en.level != p.level or en.qualified_only { continue }
+        if only is Some(o) { if o != e { continue } }
+        let r = p.rels[en.rel]
+        for i in r.first..r.first + r.count {
+            if not first { emit(p, ", ") }
+            first = false
+            let ty = use_col(p, e, i)
+            add_out(p, p.cols[i].name, ty, at, Some(column_key(e, i)))
+        }
+    }
+    if first { fail(at, "`*` has no table to take columns from", "add `FROM table`") }
+}
+
+fn select_item(p: &mut Parser, index: usize) {
+    let start = p.pos
+    let t = tok(p)
+    p.last_ref = None
+    // The select list of an INSERT .. SELECT fills the INSERT's columns, in order.
+    let goes_to = if p.level == p.expect_level and index < p.nexpect { column_expect(p, p.expect_cols[index]) } else { None }
+    let ty = expect_expr(p, goes_to)
+    let used = p.pos - start
+    let one_name = t.k == Tk.Word and (used == 1 or used == 3 and is_punct(p.toks[start + 1], "."))
+    let bare = if one_name { p.last_ref } else { None }
+    var name: []u8 = ""
+    if bare.is_some() {
+        name = p.toks[start + used - 1].text
+    } else if t.k == Tk.Word and p.toks[start + 1].k == Tk.Open {
+        name = call_name(p, start)
+    }
+    if eat(p, "AS") {
+        let a = tok(p)
+        if a.k != Tk.Word { fail(a.span, text.concat("expected a name after `AS`, found ", describe_tok(a)), "write `AS name`") }
+        name = a.text
+        p.pos += 1
+        emit(p, text.concat(" AS ", quoted(name)))
+    }
+    add_out(p, name, ty, t.span, bare)
+}
+
+/// The result name of a call written at `start`: `count` for `count(*)`, `max_age` for `max(u.age)`, else "".
+fn call_name(p: &Parser, start: usize) []u8 {
+    let fname = core.lower(p.toks[start].text)
+    let arg = p.toks[start + 2]
+    if is_punct(arg, "*") { return fname }
+    if arg.k != Tk.Word { return "" }
+    if p.toks[start + 3].k == Tk.Close { return cat(fname, "_", arg.text) }
+    if is_punct(p.toks[start + 3], ".") and p.toks[start + 5].k == Tk.Close { return cat(fname, "_", p.toks[start + 4].text) }
+    ""
+}
+
+fn add_out(p: &mut Parser, name: []u8, ty: Ty, at: Span, bare: ?usize) {
+    if p.nouts >= core.MAX_OUTS { fail(at, "too many result columns in one statement", "") }
+    p.outs[p.nouts] = Out { name: name, ty: ty, span: at, bare: bare }
+    p.nouts += 1
+}
+
+/// `ORDER BY x [ASC|DESC] [NULLS FIRST|LAST], ..`: a result name, a column or an expression.
+fn order_by(p: &mut Parser, first: usize, count: usize) {
+    p.pos += 1
+    expect_word(p, "BY")
+    emit(p, " ORDER BY ")
+    p.alias_first = first
+    p.alias_count = count
+    p.alias_first_choice = true
+    loop {
+        let _ = expr(p)
+        if at_word(p, "ASC") or at_word(p, "DESC") {
+            emit(p, text.concat(" ", tok(p).up))
+            p.pos += 1
+        }
+        if eat(p, "NULLS") {
+            let w = tok(p)
+            if not (is_word(w, "FIRST") or is_word(w, "LAST")) { fail(w.span, "expected FIRST or LAST after NULLS", "") }
+            p.pos += 1
+            emit(p, text.concat(" NULLS ", w.up))
+        }
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+    p.alias_count = 0
+    p.alias_first_choice = false
+}
+
+/// `LIMIT n [OFFSET m]` (or `OFFSET` alone): integers.
+fn limit_clause(p: &mut Parser) {
+    let limited = at_word(p, "LIMIT")
+    if limited { count_value(p, "LIMIT") }
+    if at_word(p, "OFFSET") {
+        // SQLite takes OFFSET only after a LIMIT; -1 is no limit.
+        if not limited { emit(p, " LIMIT -1") }
+        count_value(p, "OFFSET")
+    }
+}
+
+fn count_value(p: &mut Parser, word: []u8) {
+    p.pos += 1
+    emit(p, cat(" ", word, " "))
+    let at = tok(p).span
+    let saved = p.no_aggregates
+    p.no_aggregates = word
+    let v = expect_expr(p, Some(scalar(Kind.Int)))
+    p.no_aggregates = saved
+    settle_kind(p, v, Kind.Int)
+    if v.kind != Kind.Int and v.kind != Kind.Any {
+        fail(at, cat(word, " takes a number, not ", type_text(p, v)), "write a number or an integer `$parameter`")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FROM
+
+fn from_clause(p: &mut Parser) {
+    expect_word(p, "FROM")
+    emit(p, " FROM ")
+    from_item(p, false)
+    loop {
+        let t = tok(p)
+        if is_punct(t, ",") {
+            p.pos += 1
+            emit(p, ", ")
+            from_item(p, false)
+        } else if is_word(t, "JOIN") or is_word(t, "INNER") or is_word(t, "LEFT") or is_word(t, "CROSS") {
+            let left = is_word(t, "LEFT")
+            let cross = is_word(t, "CROSS")
+            if not is_word(t, "JOIN") { p.pos += 1 }
+            if left { let _ = eat(p, "OUTER") }
+            expect_word(p, "JOIN")
+            emit(p, if left { " LEFT JOIN " } else if cross { " CROSS JOIN " } else { " JOIN " })
+            from_item(p, left)
+            if not cross and at_word(p, "ON") {
+                p.pos += 1
+                emit(p, " ON ")
+                let saved = p.no_aggregates
+                p.no_aggregates = "ON"
+                condition(p)
+                p.no_aggregates = saved
+            } else if not cross {
+                fail(tok(p).span, text.concat("expected `ON` after the joined table, found ", describe_tok(tok(p))), "write `JOIN t ON t.x = other.y`")
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn from_item(p: &mut Parser, nullable: bool) {
+    let t = tok(p)
+    if t.k == Tk.Open {
+        let next = tok_at(p, 1)
+        if not (is_word(next, "SELECT") or is_word(next, "WITH")) {
+            fail(t.span, "a parenthesized join is not supported", "write the joins without parentheses")
+        }
+        p.pos += 1
+        emit(p, "(")
+        let r = nested_select(p)
+        expect_close(p)
+        emit(p, ")")
+        let rel = add_rel(p, "", None)
+        for i in r.0..r.0 + r.1 { add_col(p, rel, p.outs[i].name, p.outs[i].ty, p.outs[i].span) }
+        p.nouts = r.0
+        let alias = optional_alias(p, "")
+        push_entry(p, rel, alias, nullable, false, t.span)
+        return
+    }
+    if t.k != Tk.Word { fail(t.span, text.concat("expected a table name, found ", describe_tok(t)), "name a table of the schema") }
+    if tok_at(p, 1).k == Tk.Open { return table_function(p, nullable) }
+    let rel = find_rel(p, t)
+    p.pos += 1
+    emit(p, quoted(p.rels[rel].name))
+    let alias = optional_alias(p, t.text)
+    push_entry(p, rel, alias, nullable, false, t.span)
+}
+
+/// `json_each(json [, path])` / `json_tree(..)`: the elements of a JSON value as rows.
+fn table_function(p: &mut Parser, nullable: bool) {
+    let t = tok(p)
+    if not (is_word(t, "JSON_EACH") or is_word(t, "JSON_TREE")) {
+        fail(t.span, cat("unknown table-valued function `", t.text, "`"), "FROM takes json_each(..) and json_tree(..)")
+    }
+    p.pos += 2
+    emit(p, text.concat(core.lower(t.up), "("))
+    let v = expr(p)
+    settle_kind(p, v, Kind.Text)
+    if is_punct(tok(p), ",") {
+        p.pos += 1
+        emit(p, ", ")
+        let path = expr(p)
+        settle_kind(p, path, Kind.Text)
+    }
+    expect_close(p)
+    emit(p, ")")
+    let rel = add_rel(p, core.lower(t.up), None)
+    let any = Ty { kind: Kind.Any, nullable: true, column: None, param: None }
+    add_col(p, rel, "key", any, t.span)
+    add_col(p, rel, "value", any, t.span)
+    add_col(p, rel, "type", scalar(Kind.Text), t.span)
+    add_col(p, rel, "atom", any, t.span)
+    add_col(p, rel, "id", scalar(Kind.Int), t.span)
+    add_col(p, rel, "parent", Ty { kind: Kind.Int, nullable: true, column: None, param: None }, t.span)
+    add_col(p, rel, "fullkey", scalar(Kind.Text), t.span)
+    add_col(p, rel, "path", scalar(Kind.Text), t.span)
+    let alias = optional_alias(p, core.lower(t.up))
+    push_entry(p, rel, alias, nullable, false, t.span)
+}
+
+/// `[AS] name` after a FROM item; `fallback` when there is none.
+fn optional_alias(p: &mut Parser, fallback: []u8) []u8 {
+    let had_as = eat(p, "AS")
+    let a = tok(p)
+    if a.k == Tk.Word and not is_clause(a) {
+        p.pos += 1
+        if not same_name(a.text, fallback) { emit(p, text.concat(" AS ", quoted(a.text))) }
+        return a.text
+    }
+    if had_as { fail(a.span, text.concat("expected a name after `AS`, found ", describe_tok(a)), "write `AS name`") }
+    fallback
+}
+
+fn push_entry(p: &mut Parser, rel: usize, alias: []u8, nullable: bool, qualified_only: bool, at: Span) {
+    for e in 0..p.nscope {
+        if alias.len > 0 and p.scope[e].level == p.level and same_name(p.scope[e].alias, alias) {
+            fail(at, cat("`", alias, "` is already a table of this query"), "give one of them another name: `AS other`")
+        }
+    }
+    if p.nscope >= core.MAX_SCOPE { fail(at, "too many tables in FROM", "") }
+    let prefix = if alias.len == 0 { "" } else { text.concat(quoted(alias), ".") }
+    p.scope[p.nscope] = Entry { rel: rel, alias: alias, prefix: prefix, nullable: nullable, level: p.level, qualified_only: qualified_only }
+    p.nscope += 1
+}
+
+/// The relation a FROM item names: a CTE (the latest of that name), else a table or view of the schema.
+fn find_rel(p: &Parser, t: Tok) usize {
+    var r = p.nrels
+    while r > p.schema.ntables {
+        r -= 1
+        if p.rels[r].name.len > 0 and same_name(p.rels[r].name, t.text) {
+            if p.rels[r].pending and p.rels[r].count == 0 {
+                fail(t.span, cat("`", t.text, "` is defined by this query"), "a recursive CTE reads itself after `UNION ALL`, in the second SELECT")
+            }
+            return r
+        }
+    }
+    for i in 0..p.schema.ntables { if same_name(p.schema.tables[i].name, t.text) { return i } }
+    var names: [64][]u8 = [""] ** 64
+    var k: usize = 0
+    for i in 0..p.nrels {
+        if p.rels[i].name.len > 0 and (i < p.schema.ntables or not p.rels[i].pending) and k < 64 {
+            names[k] = p.rels[i].name
+            k += 1
+        }
+    }
+    fail(t.span, cat("no table `", t.text, "` in the schema"), did_you_mean(t.text, names[0..k]))
+}
+
+/// `WITH [RECURSIVE] name [(cols)] AS (select), ..`.
+fn with_clause(p: &mut Parser) {
+    expect_word(p, "WITH")
+    emit(p, "WITH ")
+    if eat(p, "RECURSIVE") { emit(p, "RECURSIVE ") }
+    loop {
+        let name = tok(p)
+        if name.k != Tk.Word { fail(name.span, text.concat("expected the CTE's name, found ", describe_tok(name)), "write `WITH name AS (SELECT ..)`") }
+        p.pos += 1
+        let r = add_rel(p, name.text, None)
+        p.rels[r].pending = true
+        emit(p, quoted(name.text))
+        if tok(p).k == Tk.Open {
+            p.pos += 1
+            emit(p, "(")
+            loop {
+                let c = tok(p)
+                if c.k != Tk.Word { fail(c.span, text.concat("expected a column name, found ", describe_tok(c)), "") }
+                p.pos += 1
+                if p.rels[r].count > 0 { emit(p, ", ") }
+                emit(p, quoted(c.text))
+                add_col(p, r, c.text, UNTYPED, c.span)
+                if not is_punct(tok(p), ",") { break }
+                p.pos += 1
+            }
+            expect_close(p)
+            emit(p, ")")
+        }
+        expect_word(p, "AS")
+        let open = tok(p)
+        if open.k != Tk.Open { fail(open.span, "a CTE's body is `(SELECT ..)`", "write `name AS (SELECT ..)`") }
+        p.pos += 1
+        emit(p, " AS (")
+        let defining = p.defining
+        let defining_level = p.defining_level
+        p.defining = Some(r)
+        p.defining_level = p.level
+        let body = nested_select(p)
+        p.nouts = body.0
+        p.defining = defining
+        p.defining_level = defining_level
+        expect_close(p)
+        emit(p, ")")
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+    emit(p, " ")
+}
+
+// ---------------------------------------------------------------------------
+// INSERT, UPDATE, DELETE
+
+/// The table a write names: a table of the schema, not a view or a CTE.
+fn target_table(p: &mut Parser) usize {
+    let t = tok(p)
+    if t.k != Tk.Word { fail(t.span, text.concat("expected a table name, found ", describe_tok(t)), "") }
+    var found: ?usize = None
+    for i in 0..p.schema.ntables { if same_name(p.schema.tables[i].name, t.text) { found = Some(i) } }
+    let i = found ?? {
+        var names: [64][]u8 = [""] ** 64
+        for k in 0..p.schema.ntables { if k < 64 { names[k] = p.schema.tables[k].name } }
+        fail(t.span, cat("no table `", t.text, "` in the schema"), did_you_mean(t.text, names[0..min_len(p.schema.ntables, 64)]))
+    }
+    if p.schema.tables[i].view {
+        fail(t.span, cat("`", t.text, "` is a view: its rows cannot be written"), "write to the tables it reads")
+    }
+    p.pos += 1
+    emit(p, quoted(p.schema.tables[i].name))
+    i
+}
+
+/// The column `t` of table `table`: its schema index.
+fn table_column(p: &Parser, table: usize, t: Tok) usize {
+    let tb = p.schema.tables[table]
+    var names: [128][]u8 = [""] ** 128
+    for c in tb.first..tb.first + tb.count {
+        if same_name(p.schema.columns[c].name, t.text) { return c }
+        if c - tb.first < 128 { names[c - tb.first] = p.schema.columns[c].name }
+    }
+    fail(t.span, cat("table `", tb.name, cat("` has no column `", t.text, "`")), did_you_mean(t.text, names[0..min_len(tb.count, 128)]))
+}
+
+/// The value `v` (written at `at`) goes into column `c`: its kind, and NULL only where the column takes it.
+/// A parameter takes the column's own type (`?T` when the column is nullable).
+fn assign(p: &mut Parser, c: usize, v: Ty, at: Span) {
+    let col = p.schema.columns[c]
+    if v.param is Some(i) {
+        if p.params[i].ty.kind == Kind.Any {
+            p.params[i].ty = Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None }
+            return
+        }
+    }
+    if not compatible(col.kind, v.kind) {
+        fail(at, cat("`", col.name, cat("` is ", kind_name(col.kind), text.concat(", and this is ", type_text(p, v)))), "give the column a value of its type, or CAST it")
+    }
+    if v.kind == Kind.Null and not col.nullable {
+        fail(at, cat("`", col.name, "` is NOT NULL"), "give it a value, or make the field `?T`")
+    }
+    if v.nullable and not col.nullable and v.param.is_none() {
+        fail(at, cat("this may be NULL, and `", col.name, "` is NOT NULL"), "give a fallback: `coalesce(.., value)`")
+    }
+}
+
+fn returning(p: &mut Parser, target: usize) {
+    if not eat(p, "RETURNING") { return }
+    emit(p, " RETURNING ")
+    // RETURNING names the written table's columns unqualified.
+    p.scope[target].prefix = ""
+    p.result_first = p.nouts
+    select_list(p, p.nouts, p.n, p.toks[p.pos - 1])
+    p.result_count = p.nouts - p.result_first
+}
+
+fn or_conflict(p: &mut Parser) {
+    if not eat(p, "OR") { return }
+    let w = tok(p)
+    if not (is_word(w, "REPLACE") or is_word(w, "IGNORE") or is_word(w, "ABORT") or is_word(w, "FAIL") or is_word(w, "ROLLBACK")) {
+        fail(w.span, text.concat("expected REPLACE, IGNORE, ABORT, FAIL or ROLLBACK after OR, found ", describe_tok(w)), "")
+    }
+    p.pos += 1
+    emit(p, cat(" OR ", w.up, ""))
+}
+
+fn insert_stmt(p: &mut Parser) {
+    p.verb = Verb.Insert
+    let kw = tok(p)
+    p.pos += 1
+    emit(p, kw.up)
+    if is_word(kw, "INSERT") { or_conflict(p) }
+    expect_word(p, "INTO")
+    emit(p, " INTO ")
+    let table_tok = tok(p)
+    let t = target_table(p)
+    let tb = p.schema.tables[t]
+    var targets: [128]usize = [0usize] ** 128
+    var n: usize = 0
+    if tok(p).k == Tk.Open and not is_word(tok_at(p, 1), "SELECT") and not is_word(tok_at(p, 1), "WITH") {
+        p.pos += 1
+        emit(p, " (")
+        loop {
+            let c = tok(p)
+            targets[n] = table_column(p, t, c)
+            p.pos += 1
+            if n > 0 { emit(p, ", ") }
+            emit(p, quoted(p.schema.columns[targets[n]].name))
+            n += 1
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+        }
+        expect_close(p)
+        emit(p, ")")
+    } else {
+        for c in tb.first..tb.first + tb.count {
+            targets[n] = c
+            n += 1
+        }
+    }
+    if at_word(p, "VALUES") {
+        p.pos += 1
+        emit(p, " VALUES ")
+        values_rows(p, targets, n)
+    } else if at_word(p, "SELECT") or at_word(p, "WITH") {
+        emit(p, " ")
+        for k in 0..n { p.expect_cols[k] = targets[k] }
+        p.nexpect = n
+        p.expect_level = p.level + 1
+        let r = select_stmt(p)
+        p.nexpect = 0
+        if r.1 != n {
+            fail(table_tok.span, text.fmt("the SELECT returns {} columns for {} columns of `{}`", (r.1, n, tb.name)), "make the column list and the select list the same length")
+        }
+        for k in 0..n { assign(p, targets[k], p.outs[r.0 + k].ty, p.outs[r.0 + k].span) }
+        p.nouts = r.0
+    } else if eat(p, "DEFAULT") {
+        expect_word(p, "VALUES")
+        emit(p, " DEFAULT VALUES")
+        n = 0
+    } else {
+        fail(tok(p).span, text.concat("expected VALUES or SELECT, found ", describe_tok(tok(p))), "write `VALUES ($a, $b)` or `SELECT ..`")
+    }
+    check_omitted(p, t, targets, n, table_tok)
+    let target = p.nscope
+    push_entry(p, t, tb.name, false, false, table_tok.span)
+    if at_word(p, "ON") { upsert(p, t) }
+    returning(p, target)
+}
+
+fn values_rows(p: &mut Parser, targets: [128]usize, n: usize) {
+    loop {
+        let open = tok(p)
+        if open.k != Tk.Open { fail(open.span, "a row of VALUES is `( .. )`", "write `VALUES ($a, $b)`") }
+        p.pos += 1
+        emit(p, "(")
+        for k in 0..n {
+            if k > 0 {
+                if not is_punct(tok(p), ",") { fail(tok(p).span, text.fmt("this row has {} values for {} columns", (k, n)), "give one value per column") }
+                p.pos += 1
+                emit(p, ", ")
+            }
+            let at = tok(p).span
+            let v = expect_expr(p, column_expect(p, targets[k]))
+            assign(p, targets[k], v, at)
+        }
+        if tok(p).k != Tk.Close { fail(tok(p).span, text.fmt("this row has more than {} values", n), "give one value per column") }
+        expect_close(p)
+        emit(p, ")")
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+}
+
+/// An INSERT gives every NOT NULL column that has no default (an integer primary key is the rowid).
+fn check_omitted(p: &Parser, t: usize, targets: [128]usize, n: usize, at: Tok) {
+    let tb = p.schema.tables[t]
+    for c in tb.first..tb.first + tb.count {
+        var given = false
+        for k in 0..n { if targets[k] == c { given = true } }
+        let col = p.schema.columns[c]
+        let optional = col.nullable or col.has_default or col.primary and col.kind == Kind.Int
+        if not given and not optional {
+            fail(
+                at.span,
+                cat("this INSERT leaves out `", col.name, "`, which is NOT NULL and has no default"),
+                cat("give `", col.name, "` a value, or the field `@orm.default(..)`"),
+            )
+        }
+    }
+}
+
+/// `ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET .. [WHERE ..]`; `excluded.col` is the row that was refused.
+fn upsert(p: &mut Parser, t: usize) {
+    p.pos += 1
+    expect_word(p, "CONFLICT")
+    emit(p, " ON CONFLICT")
+    if tok(p).k == Tk.Open {
+        p.pos += 1
+        emit(p, " (")
+        loop {
+            let ct = tok(p)
+            let c = table_column(p, t, ct)
+            let col = p.schema.columns[c]
+            if not (col.unique or col.primary) {
+                fail(ct.span, cat("`", col.name, "` is not unique, so no row conflicts on it"), "mark the field `@orm.unique` or `@orm.primary_key`, or name a unique column")
+            }
+            p.pos += 1
+            emit(p, quoted(col.name))
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+            emit(p, ", ")
+        }
+        expect_close(p)
+        emit(p, ")")
+    }
+    expect_word(p, "DO")
+    if eat(p, "NOTHING") {
+        emit(p, " DO NOTHING")
+        return
+    }
+    expect_word(p, "UPDATE")
+    emit(p, " DO UPDATE")
+    let table_tok = p.toks[p.pos - 1]
+    push_entry(p, t, "excluded", false, true, table_tok.span)
+    p.scope[p.nscope - 1].prefix = "excluded."
+    set_list(p, t)
+    where_clause(p)
+}
+
+fn where_clause(p: &mut Parser) {
+    if not eat(p, "WHERE") { return }
+    emit(p, " WHERE ")
+    p.no_aggregates = "WHERE"
+    condition(p)
+    p.no_aggregates = ""
+}
+
+/// `SET col = value, ..`.  `col = $p ?? e` is a partial update: `$p` is a `?T` of the column's type (a
+/// `??T` when the column is nullable: `Some(None)` sets NULL); None keeps `e`, usually the column itself.
+fn set_list(p: &mut Parser, t: usize) {
+    expect_word(p, "SET")
+    emit(p, " SET ")
+    loop {
+        let ct = tok(p)
+        let c = table_column(p, t, ct)
+        p.pos += 1
+        let eq = tok(p)
+        if not is_punct(eq, "=") { fail(eq.span, text.concat("expected `=` after the column, found ", describe_tok(eq)), "write `SET col = value`") }
+        p.pos += 1
+        emit(p, text.concat(quoted(p.schema.columns[c].name), " = "))
+        let at = tok(p).span
+        if is_punct(tok(p), "$") and is_punct(p.toks[parameter_end(p)], "??") {
+            patch_value(p, c)
+        } else {
+            let v = expect_expr(p, column_expect(p, c))
+            assign(p, c, v, at)
+        }
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+}
+
+fn patch_value(p: &mut Parser, c: usize) {
+    let v = parameter(p, true)
+    let i = v.param ?? 0
+    let col = p.schema.columns[c]
+    p.params[i].ty = Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None }
+    let slot = p.params[i].slot
+    p.pos += 1
+    emit(p, text.fmt("CASE WHEN ?{} THEN ?{} ELSE ", (slot + 1, slot + 2)))
+    let at = tok(p).span
+    let keep = expect_expr(p, column_expect(p, c))
+    assign(p, c, keep, at)
+    emit(p, " END")
+}
+
+fn update_stmt(p: &mut Parser) {
+    p.verb = Verb.Update
+    p.pos += 1
+    emit(p, "UPDATE")
+    or_conflict(p)
+    emit(p, " ")
+    let table_tok = tok(p)
+    let t = target_table(p)
+    let target = p.nscope
+    push_entry(p, t, p.schema.tables[t].name, false, false, table_tok.span)
+    set_list(p, t)
+    where_clause(p)
+    returning(p, target)
+}
+
+fn delete_stmt(p: &mut Parser) {
+    p.verb = Verb.Delete
+    p.pos += 1
+    expect_word(p, "FROM")
+    emit(p, "DELETE FROM ")
+    let table_tok = tok(p)
+    let t = target_table(p)
+    let target = p.nscope
+    push_entry(p, t, p.schema.tables[t].name, false, false, table_tok.span)
+    where_clause(p)
+    returning(p, target)
+}

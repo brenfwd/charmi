@@ -1,0 +1,522 @@
+// std.db.orm.core: the data the compile-time SQL translator works on (std.db.orm, docs/std/27-typed-sql.md):
+// the schema as the translator sees it, the query's tokens, value types, and the parser's state.
+//
+// Everything here runs at compile time.  The parser's state is one `Parser` value that the translator's
+// functions take as `p: &mut Parser`; it holds `Span`s and token trees, so it is comptime-only and those
+// functions run while the program compiles.  An error is `fail(span, message, help)` at the SQL token that is
+// wrong, in the caller's file.
+
+import std.mem
+import std.meta.text
+
+// ---------------------------------------------------------------------------
+// The schema
+
+/// The SQL type of a value.  `Any` is a value whose type SQL decides at run time (`json_extract`, a
+/// `json_each` value): it compares with everything and must be `CAST` to be read.  `Null` is the literal.
+pub const Kind = enum { Int, Real, Text, Bool, Null, Any }
+
+/// One column of a table or view.  `table` and `field` index the Charmi types
+/// (`S.fields[table].ty.fields[field]`), so generated code can name the column's own type.
+pub const Column = struct {
+    pub name: []u8,
+    pub kind: Kind,
+    pub nullable: bool,
+    pub table: usize,
+    pub field: usize,
+    pub primary: bool,
+    pub unique: bool,
+    pub indexed: bool,
+    /// The column has a DEFAULT (`@orm.default`), so an INSERT may leave it out.
+    pub has_default: bool,
+}
+
+/// A table or a view of the schema.  A view's rows are read-only; `query` is its SELECT.
+pub const Table = struct {
+    pub name: []u8,
+    pub first: usize,
+    pub count: usize,
+    pub view: bool,
+    pub query: Tokens,
+}
+
+pub const MAX_TABLES: usize = 32
+pub const MAX_COLUMNS: usize = 256
+
+pub const Schema = struct {
+    pub tables: [MAX_TABLES]Table,
+    pub ntables: usize,
+    pub columns: [MAX_COLUMNS]Column,
+    pub ncolumns: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Tokens and value types
+
+/// A token of the query, flattened: a `( .. )` group becomes `Open`, its tokens, `Close`.
+pub const Tk = enum { Word, Int, Real, Str, Punct, Open, Close, End }
+
+pub const Tok = struct {
+    pub k: Tk,
+    pub text: []u8,
+    /// `text` in upper case, for keywords (SQL keywords ignore case).
+    pub up: []u8,
+    pub span: Span,
+    /// The token as the caller wrote it, so a `$name` parameter can hand its code on.
+    pub tree: TokenTree,
+}
+
+/// The type of a value.  `column` is the schema column it is exactly (so its Charmi type is the column's
+/// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type.
+pub const Ty = struct {
+    pub kind: Kind,
+    pub nullable: bool,
+    pub column: ?usize,
+    pub param: ?usize,
+}
+
+pub const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None }
+
+pub fn scalar(k: Kind) Ty { Ty { kind: k, nullable: false, column: None, param: None } }
+
+/// `t`, nullable also when `n` is.
+pub fn nullable_of(t: Ty, n: bool) Ty { Ty { kind: t.kind, nullable: t.nullable or n, column: t.column, param: t.param } }
+
+// ---------------------------------------------------------------------------
+// Relations, scopes, results, parameters
+
+/// A relation a FROM item can name or produce: a schema table or view (`table`), a CTE (`name`), or a
+/// subquery's rows (`name` is "").  Its columns are `cols[first .. first + count]` of the parser.
+pub const Rel = struct {
+    pub name: []u8,
+    pub first: usize,
+    pub count: usize,
+    pub table: ?usize,
+    /// A CTE whose columns are not known yet (its body is being read).
+    pub pending: bool,
+}
+
+pub const RCol = struct { pub name: []u8, pub ty: Ty }
+
+/// A FROM entry in scope: `alias` is how columns name it ("" for an unnamed subquery).  `level` is the
+/// nesting depth of the SELECT it belongs to; a subquery sees the entries of the levels around it.
+pub const Entry = struct {
+    pub rel: usize,
+    pub alias: []u8,
+    /// How a column reference through this entry is written: `"alias".`, or "" (unqualified).
+    pub prefix: []u8,
+    pub nullable: bool,
+    pub level: usize,
+    /// Only `alias.col` reaches it (`excluded` of an upsert).
+    pub qualified_only: bool,
+}
+
+/// A result column of a SELECT or RETURNING: the field `name` of the row.  `bare` is the column key
+/// (`column_key`) when the item is exactly a column, for the GROUP BY check.
+pub const Out = struct {
+    pub name: []u8,
+    pub ty: Ty,
+    pub span: Span,
+    pub bare: ?usize,
+}
+
+/// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
+/// A patch parameter (`$p.x ?? col`) is a `?T`: placeholder `slot` binds whether it is given, `slot + 1`
+/// its value.
+pub const Param = struct {
+    pub code: Tokens,
+    pub ty: Ty,
+    pub span: Span,
+    pub slot: usize,
+    pub patch: bool,
+}
+
+/// What a statement is: what the generated code does with it.
+pub const Verb = enum { Select, Insert, Update, Delete }
+
+pub const MAX_TOKENS: usize = 1024
+pub const MAX_RELS: usize = 96
+pub const MAX_RCOLS: usize = 384
+pub const MAX_SCOPE: usize = 32
+pub const MAX_OUTS: usize = 128
+pub const MAX_PARAMS: usize = 48
+pub const MAX_REFS: usize = 64
+
+/// The translator's state.
+pub const Parser = struct {
+    pub schema: Schema,
+    pub toks: [MAX_TOKENS]Tok,
+    pub n: usize,
+    pub pos: usize,
+    /// The SQL rendered so far, in canonical form: quoted names, `?N` placeholders.
+    pub sql: []u8,
+    pub rels: [MAX_RELS]Rel,
+    pub nrels: usize,
+    pub cols: [MAX_RCOLS]RCol,
+    pub ncols: usize,
+    pub scope: [MAX_SCOPE]Entry,
+    pub nscope: usize,
+    pub outs: [MAX_OUTS]Out,
+    pub nouts: usize,
+    pub params: [MAX_PARAMS]Param,
+    pub nparams: usize,
+    pub nslots: usize,
+    /// The nesting depth of the SELECT being read (0: the statement itself).
+    pub level: usize,
+    /// The SELECT being read has an aggregate.
+    pub aggregates: bool,
+    /// The clause being read when aggregates are refused in it (`WHERE`, `ON`, `GROUP BY`), else "".
+    pub no_aggregates: []u8,
+    /// Result names usable as values here (HAVING, ORDER BY): `outs[alias_first .. alias_first + alias_count]`.
+    pub alias_first: usize,
+    pub alias_count: usize,
+    /// ORDER BY prefers a result name to a column of the same name; GROUP BY and HAVING prefer the column.
+    pub alias_first_choice: bool,
+    /// The column key the last column reference resolved to, and whether to record keys (GROUP BY).
+    pub last_ref: ?usize,
+    pub tracking: bool,
+    pub refs: [MAX_REFS]usize,
+    pub nrefs: usize,
+    /// The result names a GROUP BY named (`GROUP BY cat`, an alias): indexes into `outs`.
+    pub grouped_outs: [MAX_REFS]usize,
+    pub ngrouped_outs: usize,
+    /// A CTE being defined, and the level of its body: its columns come from the body's first SELECT.
+    pub defining: ?usize,
+    pub defining_level: usize,
+    /// The last SELECT read returns at most one row (an aggregate without GROUP BY).
+    pub one_row: bool,
+    pub verb: Verb,
+    /// The statement's result columns (SELECT's list or RETURNING): `outs[result_first ..]`.
+    pub result_first: usize,
+    pub result_count: usize,
+    /// The first token of the statement, for errors about the statement as a whole.
+    pub start: Tok,
+    /// The type the value being read goes into (a column, the other side of a comparison, a function's
+    /// argument): a parameter met there takes it, `?` included.
+    pub expect: ?Ty,
+    /// INSERT .. SELECT: the columns the select list at `expect_level` fills, in order.
+    pub expect_cols: [128]usize,
+    pub nexpect: usize,
+    pub expect_level: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Errors and small helpers
+
+/// Reports `msg` at `at`, with `help` as the fix; compilation stops.
+pub fn fail(at: Span, msg: []u8, help: []u8) never {
+    @compile_error_at(at, msg, help)
+}
+
+pub fn cat(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
+    comptime { text.concat(a, text.concat(b, c)) }
+}
+
+/// `"name"`: an identifier quoted for SQL (double quotes).
+pub fn quoted(comptime name: []u8) []u8 { cat("\"", name, "\"") }
+
+fn ascii_char(comptime c: u8) []u8 {
+    comptime {
+        let table =
+            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        if c < 32 or c > 126 { "?" } else { table[(c - 32) as usize..(c - 31) as usize] }
+    }
+}
+
+fn upper_byte(b: u8) u8 { if b >= b'a' and b <= b'z' { b - 32 } else { b } }
+
+fn lower_byte(b: u8) u8 { if b >= b'A' and b <= b'Z' { b + 32 } else { b } }
+
+pub fn upper(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s { out = text.concat(out, ascii_char(upper_byte(b))) }
+        out
+    }
+}
+
+pub fn lower(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        for b in s { out = text.concat(out, ascii_char(lower_byte(b))) }
+        out
+    }
+}
+
+/// SQL names ignore case: `Users.Name` is `users.name`.
+pub fn same_name(comptime a: []u8, comptime b: []u8) bool {
+    comptime {
+        var same = a.len == b.len
+        var i: usize = 0
+        while same and i < a.len {
+            same = upper_byte(a[i]) == upper_byte(b[i])
+            i += 1
+        }
+        same
+    }
+}
+
+/// The edit distance of `a` and `b` (for did-you-mean), capped at 3.
+fn distance(comptime a: []u8, comptime b: []u8) usize {
+    comptime {
+        if a.len > 24 or b.len > 24 { return 3 }
+        var prev: [25]usize = [0usize] ** 25
+        var cur: [25]usize = [0usize] ** 25
+        for j in 0..b.len + 1 { prev[j] = j }
+        for i in 1..a.len + 1 {
+            cur[0] = i
+            for j in 1..b.len + 1 {
+                let same = upper_byte(a[i - 1]) == upper_byte(b[j - 1])
+                let sub = prev[j - 1] + (if same { 0usize } else { 1usize })
+                let del = prev[j] + 1
+                let ins = cur[j - 1] + 1
+                cur[j] = if sub <= del and sub <= ins { sub } else if del <= ins { del } else { ins }
+            }
+            prev = cur
+        }
+        if prev[b.len] > 3 { 3 } else { prev[b.len] }
+    }
+}
+
+/// The help for an unknown name: `did you mean `x`?` for the closest of `names`, else the names.
+pub fn did_you_mean(comptime wrong: []u8, comptime names: [][]u8) []u8 {
+    comptime {
+        var best: []u8 = ""
+        var best_d: usize = 3
+        for n in names {
+            let d = distance(wrong, n)
+            if d < best_d {
+                best = n
+                best_d = d
+            }
+        }
+        if best.len > 0 { return cat("did you mean `", best, "`?") }
+        if names.len == 0 { return "nothing of that kind is in scope here" }
+        var all: []u8 = "the names here are "
+        for (i, n) in names.enumerate() {
+            if i < 12 { all = cat(all, if i == 0 { "`" } else { ", `" }, text.concat(n, "`")) }
+        }
+        all
+    }
+}
+
+pub fn kind_name(comptime k: Kind) []u8 {
+    match k {
+        .Int => "an integer",
+        .Real => "a real number",
+        .Text => "text",
+        .Bool => "a boolean",
+        .Null => "NULL",
+        .Any => "a value of any type",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading tokens
+
+/// A parser over the tokens of `q` (parentheses become `Open` / `Close`), with `End` last, and the
+/// schema's tables and views as its first relations (relation `t` is table `t`).
+pub fn parser(schema: Schema, q: Tokens) Parser {
+    {
+        let _ = q.get(0) ?? fail(q.span(), "an empty query", "write the statement: `SELECT .. FROM ..`")
+        // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
+        let blank = quote { _ }.get(0) ?? fail(q.span(), "an empty query", "")
+        let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: blank }
+        var p = Parser {
+            schema: schema,
+            toks: [none] ** MAX_TOKENS,
+            n: 0,
+            pos: 0,
+            sql: "",
+            rels: [Rel { name: "", first: 0, count: 0, table: None, pending: false }] ** MAX_RELS,
+            nrels: 0,
+            cols: [RCol { name: "", ty: UNTYPED }] ** MAX_RCOLS,
+            ncols: 0,
+            scope: [
+                Entry { rel: 0, alias: "", prefix: "", nullable: false, level: 0, qualified_only: false }
+            ] **
+                MAX_SCOPE,
+            nscope: 0,
+            outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None }] ** MAX_OUTS,
+            nouts: 0,
+            params: [Param { code: quote {}, ty: UNTYPED, span: q.span(), slot: 0, patch: false }] ** MAX_PARAMS,
+            nparams: 0,
+            nslots: 0,
+            level: 0,
+            aggregates: false,
+            no_aggregates: "",
+            alias_first: 0,
+            alias_count: 0,
+            alias_first_choice: false,
+            last_ref: None,
+            tracking: false,
+            refs: [0usize] ** MAX_REFS,
+            nrefs: 0,
+            grouped_outs: [0usize] ** MAX_REFS,
+            ngrouped_outs: 0,
+            defining: None,
+            defining_level: 0,
+            one_row: false,
+            verb: Verb.Select,
+            result_first: 0,
+            result_count: 0,
+            start: none,
+            expect: None,
+            expect_cols: [0usize] ** 128,
+            nexpect: 0,
+            expect_level: 0,
+        }
+        push_tokens(&mut p, q, blank)
+        p.toks[p.n] = Tok { k: Tk.End, text: "", up: "", span: p.toks[p.n - 1].span, tree: blank }
+        p.start = p.toks[0]
+        for t in 0..schema.ntables {
+            let tb = schema.tables[t]
+            let r = add_rel(&mut p, tb.name, Some(t))
+            for c in tb.first..tb.first + tb.count {
+                let col = schema.columns[c]
+                let ty = Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None }
+                add_col(&mut p, r, col.name, ty, q.span())
+            }
+        }
+        p
+    }
+}
+
+fn push_tokens(p: &mut Parser, q: Tokens, blank: TokenTree) {
+    for t in q {
+        if p.n + 2 >= MAX_TOKENS {
+            fail(q.span(), text.fmt("the statement is too long (at most {} tokens)", MAX_TOKENS), "split it in two")
+        }
+        match t {
+            .Token(tok) => {
+                let k = match tok.kind {
+                    .Ident | .Keyword => Tk.Word,
+                    .Int => Tk.Int,
+                    .Float => Tk.Real,
+                    .Str => Tk.Str,
+                    .Char => fail(
+                        tok.span,
+                        "SQL text is written in double quotes here",
+                        "write `\"text\"` (a Charmi string); it becomes SQL's 'text'",
+                    ),
+                    _ => Tk.Punct,
+                }
+                let up = if k == Tk.Word { upper(tok.text) } else { tok.text }
+                p.toks[p.n] = Tok { k: k, text: tok.text, up: up, span: tok.span, tree: t }
+                p.n += 1
+            },
+            .Group(g) => {
+                if not (g.delim is .Paren) { fail(g.span, "SQL groups use parentheses", "write `( .. )`") }
+                // `$( expr )` hands the group on; any other group's tokens are read one by one.
+                let after_dollar = p.n > 0 and p.toks[p.n - 1].k == Tk.Punct and mem.eql(p.toks[p.n - 1].text, "$")
+                p.toks[p.n] = Tok { k: Tk.Open, text: "(", up: "(", span: g.span, tree: if after_dollar { t } else { blank } }
+                p.n += 1
+                push_tokens(p, g.tokens, blank)
+                p.toks[p.n] = Tok { k: Tk.Close, text: ")", up: ")", span: g.span, tree: blank }
+                p.n += 1
+            },
+        }
+    }
+}
+
+/// A new relation named `name`; its columns are added with `add_col`.
+pub fn add_rel(p: &mut Parser, name: []u8, table: ?usize) usize {
+    if p.nrels >= MAX_RELS { fail(p.start.span, "too many tables, views and subqueries in one statement", "") }
+    p.rels[p.nrels] = Rel { name: name, first: p.ncols, count: 0, table: table, pending: false }
+    p.nrels += 1
+    p.nrels - 1
+}
+
+pub fn add_col(p: &mut Parser, r: usize, name: []u8, ty: Ty, at: Span) {
+    if p.ncols >= MAX_RCOLS { fail(at, "too many columns in the relations of one statement", "split it in two") }
+    p.cols[p.ncols] = RCol { name: name, ty: ty }
+    p.ncols += 1
+    p.rels[r].count += 1
+}
+
+pub fn tok(p: &Parser) Tok { p.toks[p.pos] }
+
+pub fn tok_at(p: &Parser, ahead: usize) Tok { p.toks[p.pos + ahead] }
+
+pub fn is_word(t: Tok, w: []u8) bool { t.k == Tk.Word and mem.eql(t.up, w) }
+
+pub fn is_punct(t: Tok, s: []u8) bool { t.k == Tk.Punct and mem.eql(t.text, s) }
+
+/// The current token is the keyword `w`.
+pub fn at_word(p: &Parser, w: []u8) bool { is_word(p.toks[p.pos], w) }
+
+/// Moves past the keyword `w` when it is next.
+pub fn eat(p: &mut Parser, w: []u8) bool {
+    if is_word(p.toks[p.pos], w) {
+        p.pos += 1
+        return true
+    }
+    false
+}
+
+pub fn describe_tok(t: Tok) []u8 {
+    if t.k == Tk.End { "the end of the statement" } else { cat("`", t.text, "`") }
+}
+
+pub fn expect_word(p: &mut Parser, w: []u8) {
+    let t = p.toks[p.pos]
+    if not is_word(t, w) {
+        fail(t.span, cat("expected `", w, text.concat("`, found ", describe_tok(t))), cat("write `", w, "` here"))
+    }
+    p.pos += 1
+}
+
+/// Moves past a `)`; anything else is an error.
+pub fn expect_close(p: &mut Parser) {
+    let t = p.toks[p.pos]
+    if t.k != Tk.Close { fail(t.span, text.concat("expected `)`, found ", describe_tok(t)), "close the `(`") }
+    p.pos += 1
+}
+
+pub fn emit(p: &mut Parser, s: []u8) { p.sql = text.concat(p.sql, s) }
+
+/// Words that end an expression, a list or a FROM item at their level.
+const CLAUSE_WORDS = [
+    "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "CROSS", "ON",
+    "UNION", "INTERSECT", "EXCEPT", "RETURNING", "SET", "VALUES", "DO", "SELECT", "WINDOW", "USING",
+    "NATURAL", "DEFAULT", "THEN", "ELSE", "END", "WHEN", "AS", "AND", "OR", "ASC", "DESC", "FILTER", "NULLS",
+    "COLLATE",
+]
+
+pub fn is_clause(t: Tok) bool {
+    if t.k == Tk.End or t.k == Tk.Close { return true }
+    if t.k != Tk.Word { return false }
+    for w in CLAUSE_WORDS { if mem.eql(t.up, w) { return true } }
+    false
+}
+
+/// A number token as SQL: Charmi's `_` separators and type suffix (`5i64`, `1_000`) are dropped.
+pub fn number_sql(t: Tok) []u8 {
+    let s = t.text
+    let hex = s.len > 1 and s[0] == b'0' and (s[1] == b'x' or s[1] == b'X')
+    var out: []u8 = ""
+    for b in s {
+        if not hex and (b == b'i' or b == b'u' or b == b'f') { break }
+        if b != b'_' { out = text.concat(out, ascii_char(b)) }
+    }
+    out
+}
+
+/// `"text"` (a Charmi string token) as an SQL literal `'text'`: its bytes, `'` doubled.  SQL text has no
+/// escapes, so a `\` escape is refused rather than guessed.
+pub fn sql_string(lit: Tok) []u8 {
+    let s = lit.text
+    if s.len < 2 or s[0] != b'"' { fail(lit.span, "SQL text is a plain string literal here", "write `\"text\"`") }
+    var out: []u8 = "'"
+    var start: usize = 1
+    for i in 1..s.len - 1 {
+        if s[i] == b'\\' {
+            fail(lit.span, "SQL text has no escapes", "write the character itself, or bind the value as a `$parameter`")
+        }
+        if s[i] == b'\'' {
+            out = cat(out, s[start..i + 1], "'")
+            start = i + 1
+        }
+    }
+    cat(out, s[start..s.len - 1], "'")
+}

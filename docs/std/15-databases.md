@@ -32,6 +32,6 @@ for try row in q.rows() { out.println("{} {}", row.column_int(0), row.column_tex
 `Conn.statement(sql)` is the cached form (one prepared statement per SQL text, finalized by `close`), `begin()` a
 linear `Tx` (`commit` / `rollback`, `savepoint(name)`), `set_busy_timeout(ms)`, `backup_to(&mut dest)`,
 `open_blob(table, column, rowid, writable)` for incremental blob I/O.  A SQL failure is `db.Error.Sql(e)`: `{}`
-shows SQLite's message (`sql error code 1: no such table: x`).  The ORM of `examples/orm` runs on any driver:
-`sql.Database(Schema, sqlite.Driver)`.
+shows SQLite's message (`sql error code 1: no such table: x`).  Typed, compile-time-checked SQL over any driver is
+`std.db.orm` ([its chapter](27-typed-sql.md)): `orm.Database(Schema, sqlite.Driver)`.
 
