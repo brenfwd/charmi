@@ -795,6 +795,24 @@ fn partial(b: []u8) bool {
 
 // -- Formatted -------------------------------------------------------------------
 
+/// Why `to_string`, `append_to` or `append_to_bytes` built no text.
+pub const FormatError = enum {
+    /// The result could not grow: an allocation failed.
+    @from(mem.AllocError) OutOfMemory,
+    /// An argument's `format` method wrote bytes that are not UTF-8 (or
+    /// failed with an error of its own): a bug in that method.
+    InvalidData,
+
+    // The text sinks' `IoError` as this set: `OutOfMemory` stays,
+    // anything else is the `format` method's fault.
+    fn of(e: io.IoError) FormatError {
+        match e {
+            io.IoError.OutOfMemory => FormatError.OutOfMemory,
+            _ => FormatError.InvalidData,
+        }
+    }
+}
+
 /// The value of `fmt(F, a, b)`: the arguments, formatted when written.
 /// One type per format string and argument types (memoized), free, and
 /// a view when `A` holds references: fmt's machinery.  Its members are
@@ -831,7 +849,7 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
 
         /// The text as a new `String` over `alloc` (measured first, then
         /// one allocation).
-        pub fn to_string(self: &Self, alloc: mem.Allocator) mem.AllocError!String {
+        pub fn to_string(self: &Self, alloc: mem.Allocator) FormatError!String {
             var s = String.with_capacity(alloc, self.len())?
             match self.append_to(&mut s) {
                 Ok(_) => Ok(s),
@@ -843,9 +861,9 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
         }
 
         /// Appends the text to `s`, growing it through its own allocator;
-        /// on `Err` `s` is unchanged.  (A `format` method that fails or
-        /// writes bytes that are not UTF-8 is reported as `OutOfMemory`.)
-        pub fn append_to(self: &Self, s: &mut String) mem.AllocError!void {
+        /// on `Err` `s` is unchanged.  `Err(.InvalidData)` when an argument's
+        /// `format` method writes bytes that are not UTF-8.
+        pub fn append_to(self: &Self, s: &mut String) FormatError!void {
             shaped_append(A, Self.SHAPE, &self.args, Self.TEXTS, s)
         }
 
@@ -854,15 +872,15 @@ pub fn Formatted(comptime F: []u8, comptime A: type) type {
         /// is unchanged.  `fmt("{}:{}", host, port).append_to_bytes(&mut
         /// buf)?` is Rust's `write!(buf, ..)`.  (A `format` method
         /// of an argument writes UTF-8 text, as under `append_to`.)
-        pub fn append_to_bytes(self: &Self, out: &mut List(u8)) mem.AllocError!void {
+        pub fn append_to_bytes(self: &Self, out: &mut List(u8)) FormatError!void {
             out.reserve(self.len())?
             let mark = out.len()
             var sink = BytesSink { out: out }
             match write_shaped(A, Self.SHAPE, &self.args, Self.TEXTS, BytesSink, &mut sink) {
                 Ok(_) => Ok(),
-                Err(_) => {
+                Err(e) => {
                     sink.out.truncate(mark)
-                    Err(mem.AllocError.OutOfMemory)
+                    Err(FormatError.of(e))
                 },
             }
         }
@@ -988,25 +1006,20 @@ fn shaped_append(
     args: &A,
     texts: [][]u8,
     s: &mut String,
-) mem.AllocError!void {
+) FormatError!void {
     s.reserve(shaped_len(A, S, args, texts))?
     let mark = s.len()
-    let ok = write_into(A, S, args, texts, s)
-    if not ok {
-        let _ = s.truncate(mark)
-        return Err(mem.AllocError.OutOfMemory)
+    var sink = StringSink { s: s }
+    match write_shaped(A, S, args, texts, StringSink, &mut sink) {
+        Ok(_) => Ok(),
+        Err(e) => {
+            let _ = sink.s.truncate(mark)
+            Err(FormatError.of(e))
+        },
     }
-    Ok()
 }
 
 // Writes what `write_shaped` writes into `s`; false when a write failed.
-fn write_into(comptime A: type, comptime S: []Slot, args: &A, texts: [][]u8, s: &mut String) bool {
-    var sink = StringSink { s: s }
-    match write_shaped(A, S, args, texts, StringSink, &mut sink) {
-        Ok(_) => true,
-        Err(_) => false,
-    }
-}
 
 // One argument with its spec: padding, then the plain or debug form.
 //
@@ -1570,6 +1583,51 @@ test "text sinks: bytes that are not UTF-8 are InvalidData" (alloc: mem.Allocato
     var f = FmtSink { a: dyn Appender(&mut sink), pend: [0u8] ** 4, np: 0 }
     testing.expect(f.write(&[0x61, 0xff]) is Err(.InvalidData))?
     testing.expect(s.as_bytes() == "a")?
+}
+
+// A `format` method with a bug: it writes a byte that is not UTF-8.
+const NotText = struct {
+    /// `Format`: `a` and then 0xFF.
+    pub fn format(self: &Self, w: dyn io.Writer) io.IoError!void { w.write_all(&[0x61, 0xff]) }
+}
+
+// `r` failed with `want` (a `String` it made is freed).
+fn failed_with(r: FormatError!String, want: FormatError) bool {
+    match r {
+        Ok(s) => {
+            s.deinit()
+            false
+        },
+        Err(e) => e == want,
+    }
+}
+
+test "to_string, append_to, append_to_bytes: a format method's bytes that are not UTF-8 are InvalidData" (
+    alloc: mem.Allocator,
+) {
+    testing.expect(
+        failed_with(str.fmt("x{}", NotText {}).to_string(alloc), FormatError.InvalidData),
+    )?
+    defer var s = String.init(alloc)
+    s.push_char(0x7A)?
+    testing.expect(str.fmt("x{}", NotText {}).append_to(&mut s) is Err(.InvalidData))?
+    testing.expect(s.as_bytes() == "z")?
+    defer var out = List(u8).init(alloc)
+    out.push(0x7A)?
+    testing.expect(str.fmt("x{}", NotText {}).append_to_bytes(&mut out) is Err(.InvalidData))?
+    testing.expect(out.as_slice() == "z")?
+}
+
+test "to_string, append_to, append_to_bytes: a failed allocation is OutOfMemory" {
+    // A buffer too short for the allocator's header fails every request.
+    var none = [0u8] ** 8
+    let fixed = heap.FixedBuffer.init(&mut none)
+    let a = fixed.allocator()
+    testing.expect(failed_with(str.fmt("n={}", 7).to_string(a), FormatError.OutOfMemory))?
+    defer var s = String.init(a)
+    testing.expect(str.fmt("n={}", 7).append_to(&mut s) is Err(.OutOfMemory))?
+    defer var out = List(u8).init(a)
+    testing.expect(str.fmt("n={}", 7).append_to_bytes(&mut out) is Err(.OutOfMemory))?
 }
 
 test "text sinks: a failed growth is OutOfMemory" {

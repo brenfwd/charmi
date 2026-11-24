@@ -88,6 +88,10 @@ Platform and tooling
 39. **`std.cli` rest positionals** (M, Opus; found converting examples/raft_kv, `client PORTS OP...`): a trailing positional that takes every remaining word (`[][]u8`-like, no allocation: a view of argv for `OsArgv` and `Argv`) with help, usage (`OP...`), completions and `--` handling; today a variable-length operand list is a quoted single string.
 40. **`std.cli` optional subcommand** (M, Opus; same lane): `@cli.arg(subcommand) cmd: ?Command` so "no command" is a value (examples/raft_kv: no words runs the simulation); needs `commands`, help, usage, completions, man and config to treat `?E`.  Today it is C0005 at the field (this lane; N0004 follow-ups from std.cli instances trail it, so no reject test: fix with this item) and a program adds an explicit `Idle` variant.
 41. **`std.cli` repeated options** (M, Opus): `List(T)` / linear field for `--tag a --tag b`, and bundled short switches (`-abc`).
+42. **Variant-by-variant `@from` of a payload-free set** (M, Opus; lane tostring-utf8-error): `@from(FormatError)` on
+    a named enum lifts each source variant into the same-named payload-free variant (`OutOfMemory`, `InvalidData`),
+    as an inferred set already merges them; then `charmc`'s `Abort.of_format` and similar `.map_err(E.of_format)`
+    helpers go away.  Decision tostring-utf8-error.
 
 ## Review of c9bde6cc0..cdfc12ccc (review-std, 2026-11-21)
 
