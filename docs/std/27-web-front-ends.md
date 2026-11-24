@@ -11,7 +11,7 @@ import std.web
 const DIST = @embed_dir("../web/dist")            // the front end's build output, compiled in
 
 const Board = struct { pub title: []u8, pub cards: []Card }
-const Card = struct { pub id: u64, pub text: []u8 }
+const Card = struct { pub id: u32, pub text: []u8 }
 
 const App = struct { live: web.Live(Board) }
 
@@ -38,12 +38,15 @@ One catch-all route.  For a request it did not leave to an earlier route it answ
 | Request | Answer |
 |---|---|
 | a file of the tree | its bytes, `Content-Type` from the extension, the sha256 `ETag`, 304 on `If-None-Match` |
-| a fingerprinted file (`assets/..`, or `app-3f9a1c2e.js`) | as above with `Cache-Control: public, max-age=31536000, immutable` |
+| a fingerprinted file (`assets/..`, or a hash-shaped name part: `app-3f9a1c2e.js`, `index-Di3rgTda.js`; never `.html`, a date or a word with a number) | as above with `Cache-Control: public, max-age=31536000, immutable` |
 | any other file, `index.html` | `Cache-Control: no-cache` (kept, revalidated before each use) |
 | `/threads/42` (no file, no extension) | `index.html`, for the front end's router |
-| `/api/...` or `/missing.png` with no file | 404: an API client or a missing asset never gets HTML |
+| `/api/...`, `/missing.png`, `//api/..` or `/.well-known/..` with no file | 404: an API client, a missing asset or an ACME challenge never gets HTML |
+| `/sw.js` with no file (`web.spa`, no manifest) | a service worker that clears its caches and unregisters itself, so dropping `web.pwa` cleans up |
 | `/_web/client.js` | the client snippet (below) |
 | `/_web/reload` | an SSE stream: the build id, then keep-alives until the server stops |
+
+Every answer carries `X-Content-Type-Options: nosniff`.
 
 `index.html` gets `<script src="/_web/client.js">` (not deferred, so an inline script may call `charmi` at once) before its first script, under its own ETag.  `web.spa_with(DIST,
 opts)` changes the index page, the API prefix, the assets directory or the injection (`web.SpaOptions.default()`
@@ -74,16 +77,21 @@ charmi.live("/api/events", (board) => render(board), () => refetchEverything());
 Each message is encoded once as JSON and sent to every open stream with an event id.  A new client gets the newest
 message first (state sync: the page renders at once; `LiveOptions.greet = false` turns it off).  A browser that
 reconnects sends `Last-Event-ID` and gets what it missed from the last `history` (64) messages; one that missed more,
-or saw ids of an earlier run, gets `event: resync` and the newest message.  Streams end at once when the server
+or saw ids of another run, gets `event: resync` and the newest message.  An event id is `<epoch>-<n>`, the epoch
+random per channel, so a restarted server never mistakes an old run's id for its own.  `publish` returns `n`;
+`InvalidValue` is a value with no JSON form (a NaN), and `live.Hub.publish_json` refuses text with a CR or LF (it
+would forge SSE fields).  Streams end at once when the server
 stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
-(503 past it), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
+(past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
 
 ### Shared types: `web.typescript`
 
 `web.typescript(&[Board, Message])` is, at compile time, the text of a `.ts` file declaring every struct and enum
 reachable from the listed types, in the shapes std.json writes: an `interface` per struct (`@json.field` renames and
 skips applied, an option `T | null`), a string union per plain enum, `{ Variant: payload }` members for variants with
-a payload, `number`, `boolean`, `string`, `T[]`, tuples and `Record<string, V>`.  `web.write_typescript(&env, path,
+a payload, `number`, `boolean`, `string`, `T[]`, tuples and `Record<string, V>`.  A 64-bit integer (`u64`, `i64`)
+anywhere in a field is a compile error at the field: `JSON.parse` rounds it past 2^53, so an id would silently name
+another row.  Send it as text (a `String` field) or narrow it to `u32` or `i32`; `usize` stays `number`.  `web.write_typescript(&env, path,
 API_TS)?` writes it only when it changed; call it from a flag of the program (`--emit-ts web/src/api.ts`) and check the
 file in, so a CI step `app --emit-ts web/src/api.ts && git diff --exit-code` catches a front end out of date.  A field
 with no JSON form is a compile error naming the type and the field path.

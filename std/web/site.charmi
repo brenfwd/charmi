@@ -111,6 +111,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
 
         /// Serves `req.param("path")` (or the whole path) from the tree, as the module doc says.
         pub fn serve(req: &http.Request, res: &mut http.Response) !void {
+            _ = res.header("X-Content-Type-Options", "nosniff")  // every answer: no type sniffing
             let path = site_path(req)
             if path == "_web/client.js" { return serve_client(req, res) }
             if path == "_web/reload" {
@@ -124,6 +125,8 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                     return Ok()
                 }
                 if path == "sw.js" { return serve_worker(d, req, res) }
+            } else {
+                if path == "sw.js" and not d.contains(path) { return serve_retired_worker(res) }
             }
             let wanted = if path.len == 0 { opts.index } else { path }
             if d.entry(wanted) is Some(e) {
@@ -136,7 +139,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                 res.header("Cache-Control", policy).file(req, Some(e))
                 return Ok()
             }
-            if is_api(path, opts.api_prefix) or has_extension(path) {
+            if is_api(path, opts.api_prefix) or has_extension(path) or never_index(path) {
                 res.file(req, None)  // 404
                 return Ok()
             }
@@ -180,6 +183,23 @@ fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void
     defer var js = List(u8).init(req.allocator())
     pwa.service_worker(d, &id, &mut js)?
     res.bytes("text/javascript; charset=utf-8", js.as_slice())
+    Ok()
+}
+
+/// `/sw.js` of a site without a manifest: a worker that unregisters itself, clears its caches and reloads its
+/// pages, so a browser that installed an earlier PWA build of the site stops serving that build's cached files.
+pub const RETIRED_WORKER_JS: []u8 =
+    \\self.addEventListener('install', () => self.skipWaiting());
+    \\self.addEventListener('activate', (e) => e.waitUntil((async () => {
+    \\  for (const k of await caches.keys()) await caches.delete(k);
+    \\  await self.registration.unregister();
+    \\  for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url);
+    \\})()));
+    \\
+
+fn serve_retired_worker(res: &mut http.Response) !void {
+    _ = res.header("Cache-Control", REVALIDATE)
+    res.bytes("text/javascript; charset=utf-8", RETIRED_WORKER_JS)
     Ok()
 }
 
@@ -264,6 +284,12 @@ fn is_api(path: []u8, prefix: []u8) bool {
 }
 
 // The last segment has a `.` (not a leading one): `logo.png`, not `threads/42` or `.well-known`.
+// A path the SPA's page must never answer: `//..` (a doubled slash: an API client joined a base URL and a path)
+// and `.well-known/..` (ACME challenges, app associations), unless the tree has the file.
+fn never_index(path: []u8) bool {
+    mem.starts_with(u8, path, "/") or mem.starts_with(u8, path, ".well-known/")
+}
+
 fn has_extension(path: []u8) bool {
     let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
     match mem.last_index_of(u8, base, b'.') {
@@ -272,12 +298,16 @@ fn has_extension(path: []u8) bool {
     }
 }
 
-/// Whether `path` is a fingerprinted asset: below `assets_dir` (when not empty), or a file name whose last `-` or
-/// `.` part before the extension is 8 to 64 letters and digits with a digit among them (`app-3f9a1c2e.js`,
-/// `main.0a1b2c3d4e.css`).  Such a file never changes under its name, so it is cached for good.
+/// Whether `path` is a fingerprinted asset, cached for good since it never changes under its name.  A page
+/// (`.html`, `.htm`) never is: its URL is the one people keep.  Otherwise: below `assets_dir` (when not empty),
+/// or a file name whose last `-` or `.` part before the extension has a hash's shape, 8 to 64 characters of
+/// either lowercase hex with a letter and a digit (`app-3f9a1c2e.js`, `main.0a1b2c3d4e.css`) or base64url
+/// letters and digits with a lowercase letter, a digit and an uppercase letter past the first (`index-Di3rgTda.js`).
+/// A date (`report-20261124.json`) or a word with a number (`terms-2025update.txt`, `Notes2025`) is not a hash.
 pub fn fingerprinted(path: []u8, assets_dir: []u8) bool {
-    if assets_dir.len > 0 and mem.starts_with(u8, path, assets_dir) { return true }
     let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
+    if mem.ends_with(u8, base, ".html") or mem.ends_with(u8, base, ".htm") { return false }
+    if assets_dir.len > 0 and mem.starts_with(u8, path, assets_dir) { return true }
     let dot = mem.last_index_of(u8, base, b'.') ?? return false
     let stem = base.slice(0, dot) ?? return false
     var cut: usize = 0
@@ -288,13 +318,21 @@ pub fn fingerprinted(path: []u8, assets_dir: []u8) bool {
     let tail = stem.slice(cut, stem.len) ?? return false
     if tail.len < 8 or tail.len > 64 { return false }
     var digit = false
-    for c in tail {
+    var lower = false
+    var upper = false
+    var hex = true
+    for i in 0..tail.len {
+        let c = tail[i]
         let is_digit = c >= b'0' and c <= b'9'
-        let is_letter = (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
-        if not is_digit and not is_letter { return false }
-        if is_digit { digit = true }
+        let is_lower = c >= b'a' and c <= b'z'
+        let is_upper = c >= b'A' and c <= b'Z'
+        if not is_digit and not is_lower and not is_upper { return false }
+        digit = digit or is_digit
+        lower = lower or is_lower
+        upper = upper or (is_upper and i > 0)  // past the first: not a capitalized word
+        hex = hex and (is_digit or (c >= b'a' and c <= b'f'))
     }
-    digit
+    digit and lower and (hex or upper)
 }
 
 /// The build id of `d`: 16 hex digits of a hash over every file's path and sha256, so it changes with any byte
@@ -310,7 +348,7 @@ pub fn build_id(d: embed.Dir) [16]u8 {
     hex16(h.finish())
 }
 
-fn hex16(v: u64) [16]u8 {
+pub(package) fn hex16(v: u64) [16]u8 {
     let digits = "0123456789abcdef"
     var out: [16]u8 = [48u8] ** 16
     var rest = v
@@ -356,7 +394,12 @@ pub const CLIENT_JS: []u8 =
     \\      return es;
     \\    },
     \\  };
-    \\  addEventListener("load", () => { if (!live) open("/_web/reload"); });
+    \\  // a refused stream (a 503: the server is full) is closed for good: open it again later
+    \\  const watch = () => {
+    \\    const es = open("/_web/reload");
+    \\    es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(watch, 5000 + Math.random() * 5000); };
+    \\  };
+    \\  addEventListener("load", () => { if (!live) watch(); });
     \\})();
     \\
 
@@ -368,6 +411,11 @@ test "fingerprinted assets" {
     testing.expect(not fingerprinted("app.js", ""))?
     testing.expect(not fingerprinted("my-component.js", ""))?
     testing.expect(not fingerprinted("sw.js", "assets/"))?
+    testing.expect(fingerprinted("index-Di3rgTda.js", ""))?
+    testing.expect(not fingerprinted("assets/about.html", "assets/"))?
+    testing.expect(not fingerprinted("report-20261124.json", ""))?
+    testing.expect(not fingerprinted("terms-2025update.txt", ""))?
+    testing.expect(not fingerprinted("Release-Notes2025.txt", ""))?
 }
 
 test "extensions, API paths and ETag lists" {
