@@ -99,7 +99,7 @@ Line counts for the port are measured in lane std-web-port (agentio's own reposi
 | `web.Live(T).init(alloc, DIST)`, `.init_with(alloc, ?Dir, LiveOptions)` | a typed live channel |
 | `live.publish(&v) PublishError!u64` | encode once, keep in the history, wake every stream |
 | `live.stream(req, res)` | an SSE route's whole handler |
-| `live.clients()`, `live.close()`, `live.deinit()` | |
+| `live.clients()`, `live.shut()`, `live.deinit()` | |
 | `web.typescript(&[T, ..]) []u8` | comptime: the `.ts` text for every struct and enum reachable from the types |
 | `web.write_typescript(&env, path, text) IoError!bool` | write it if it changed |
 | client: `charmi.live(url, onMessage, onResync)`, `charmi.beforeReload`, `charmi.build` | `/_web/client.js`, injected |
