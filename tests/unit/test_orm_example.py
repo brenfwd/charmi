@@ -2,7 +2,7 @@
 program compiles.
 
 Each case is a small package whose one statement is wrong; `charmc check` must reject it with C0005 at the SQL
-token that is wrong (file:line:col) and the message, help included (docs/std/27-typed-sql.md).  The run cases
+token that is wrong (file:line:col) and the message, help included (docs/std/30-typed-sql.md).  The run cases
 show what the checks cannot: rows read through the right alias, NULLs, transactions, a failing allocator.
 """
 
