@@ -31,6 +31,7 @@
 // to get wrong.
 
 import std.collections.List
+import std.collections.base.AllocError
 import std.db as sdb
 import std.db.orm.core
 import std.db.orm.core.Kind
@@ -41,6 +42,7 @@ import std.mem
 import std.mem.Allocator
 import std.meta
 import std.meta.annotation
+import std.meta.list
 import std.meta.text
 import std.str.String
 import std.testing
@@ -96,6 +98,8 @@ fn kind_of(comptime T: type) ?Kind {
             Some(Kind.Real)
         } else if B == []u8 or B == String {
             Some(Kind.Text)
+        } else if B == List(u8) {
+            Some(Kind.Blob)
         } else {
             None
         }
@@ -125,40 +129,16 @@ fn Described(comptime S: type) type {
 
 fn read_schema(comptime S: type) Schema {
     comptime {
-        var s = Schema {
-            tables: [core.Table { name: "", first: 0, count: 0, view: false, query: quote {} }] **
-                core.MAX_TABLES,
-            ntables: 0,
-            columns: [
-                core.Column {
-                    name: "",
-                    kind: Kind.Any,
-                    nullable: false,
-                    table: 0,
-                    field: 0,
-                    primary: false,
-                    unique: false,
-                    indexed: false,
-                    has_default: false,
-                }
-            ] **
-                core.MAX_COLUMNS,
-            ncolumns: 0,
-        }
         if S.private_fields > 0 {
             @compile_error_at(
                 S,
                 "the database's tables must be `pub` fields: `struct { pub users: User }`",
             )
         }
+        var tables = list.List(core.Table).init()
+        var columns = list.List(core.Column).init()
         for (t, tf) in S.fields.enumerate() {
             if tf.ty.kind_of != .Struct { @compile_error_at(tf, "a table is a struct of columns") }
-            if t >= core.MAX_TABLES {
-                @compile_error_at(
-                    tf,
-                    text.fmt("too many tables and views (at most {})", core.MAX_TABLES),
-                )
-            }
             if tf.ty.private_fields > 0 {
                 @compile_error_at(
                     tf.ty,
@@ -166,37 +146,32 @@ fn read_schema(comptime S: type) Schema {
                 )
             }
             let view = view_query(tf.ty)
-            s.tables[t] = core.Table {
+            tables.push(core.Table {
                 name: tf.name,
-                first: s.ncolumns,
+                first: columns.len(),
                 count: tf.ty.fields.len,
                 view: view.is_some(),
                 query: view ?? quote {},
-            }
-            s.ntables += 1
-            s = describe_columns(s, tf.ty, t)
+            })
+            describe_columns(&mut columns, tf.ty, t)
         }
-        s
+        Schema { tables: tables.as_slice(), columns: columns.as_slice() }
     }
 }
 
-fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) Schema {
+fn describe_columns(columns: &mut list.List(core.Column), comptime T: type, comptime t: usize) {
     comptime {
-        var s = base
         var primary: ?[]u8 = None
         for (c, f) in T.fields.enumerate() {
-            if s.ncolumns >= core.MAX_COLUMNS {
-                @compile_error_at(f, text.fmt("too many columns (at most {})", core.MAX_COLUMNS))
-            }
             let kind = kind_of(f.ty)
                 ?? @compile_error_at(
                     f,
                     text.concat(
-                        "a column is an integer, `bool`, `f64`, `[]u8` or `String` (or `?` of one), not `",
+                        "a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `",
                         text.concat(text.name(f.ty), "`"),
                     ),
                 )
-            s.columns[s.ncolumns] = core.Column {
+            let col = core.Column {
                 name: f.name,
                 kind: kind,
                 nullable: is_option(f.ty),
@@ -207,7 +182,7 @@ fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) 
                 indexed: annotation.of_field(T, f.name, index).is_some(),
                 has_default: annotation.of_field(T, f.name, default).is_some(),
             }
-            if s.columns[s.ncolumns].primary {
+            if col.primary {
                 if primary is Some(other) {
                     @compile_error_at(
                         f,
@@ -220,9 +195,8 @@ fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) 
                 }
                 primary = Some(f.name)
             }
-            s.ncolumns += 1
+            columns.push(col)
         }
-        s
     }
 }
 
@@ -249,6 +223,7 @@ fn sql_type(comptime k: Kind) []u8 {
     match k {
         .Int | .Bool => "INTEGER",
         .Real => "REAL",
+        .Blob => "BLOB",
         _ => "TEXT",
     }
 }
@@ -322,7 +297,7 @@ pub fn create_sql(comptime S: type) []u8 {
     comptime {
         let s = describe(S)
         var out: []u8 = ""
-        for t in 0..s.ntables {
+        for t in 0..s.tables.len {
             out = text.concat(
                 out,
                 if s.tables[t].view { view_sql(s, t) } else { table_sql(S, s, t) },
@@ -379,7 +354,12 @@ fn insert_sql(comptime s: Schema, comptime t: usize) []u8 {
 // ---------------------------------------------------------------------------
 // Values in and out of statements
 
-/// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8`, `?` of one (None is NULL).
+/// Bytes bound as a BLOB: what a parameter of a `List(u8)` column binds (the caller writes `[]u8` or a
+/// `List(u8)`; the statement macros wrap it).
+pub const Blob = struct { pub bytes: []u8 }
+
+/// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8` (text), `Blob`, `?` of one (None is
+/// NULL).
 pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) DbError!void {
     comptime if is_option(T) {
         match v {
@@ -388,6 +368,8 @@ pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) 
         }
     } else if T == []u8 {
         st.bind_text(i, v)
+    } else if T == Blob {
+        st.bind_blob(i, v.bytes)
     } else if T == bool {
         st.bind_int(i, if v { 1 } else { 0 })
     } else if T == f64 {
@@ -422,23 +404,71 @@ pub fn bind_patch(
     }
 }
 
-fn is_string(comptime T: type) bool { comptime { Base(T) == String } }
+/// A field a row owns (`String`, `List(u8)`, or `?` of one): bound through a reference.
+fn is_owned(comptime T: type) bool { comptime { Base(T) == String or Base(T) == List(u8) } }
 
-/// Binds a `String` or `?String` field `v` of a row to parameter `i`, as its bytes.
-fn bind_string(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: &T) DbError!void {
+/// Binds an owned field `v` of a row (`String` as text, `List(u8)` as a blob, `?` of one) to parameter `i`.
+fn bind_owned(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: &T) DbError!void {
     comptime if T == String {
         st.bind_text(i, v.as_bytes())
+    } else if T == List(u8) {
+        st.bind_blob(i, v.as_slice())
     } else {
         match v {
-            Some(s) => st.bind_text(i, s.as_bytes()),
+            Some(x) => bind_owned(St, T.variants[0].payload, st, i, x),
             None => st.bind_null(i),
         }
     }
 }
 
-/// The type a parameter of a column of type `T` binds: `T` without `?`, and a `String` column's `[]u8`.
+/// The type a parameter of a column of type `T` binds: `T` without `?`; a `String` column's `[]u8`, a
+/// `List(u8)` column's `Blob`.
 pub fn Bound(comptime T: type) type {
-    comptime if Base(T) == String { []u8 } else { Base(T) }
+    comptime if Base(T) == String { []u8 } else if Base(T) == List(u8) { Blob } else { Base(T) }
+}
+
+/// The value a text (`blob` false) or blob parameter binds, from the type `T` the caller wrote: `[]u8`,
+/// `String` or `List(u8)` (its bytes), a reference to one, or `?` of one.  Any other type is passed as it is.
+pub fn Arg(comptime T: type, comptime blob: bool) type {
+    comptime if T == []u8 or T == String or T == List(u8) {
+        if blob { Blob } else { []u8 }
+    } else if T.kind_of == .Ref {
+        Arg(T.child, blob)
+    } else if is_option(T) {
+        ?Arg(T.variants[0].payload, blob)
+    } else {
+        T
+    }
+}
+
+/// `v` as `Arg(T, blob)`: a `String`'s or a `List(u8)`'s bytes, so `$name` binds a `String` directly.
+pub fn bytes_arg(comptime T: type, comptime blob: bool, v: &T) Arg(T, blob) {
+    comptime if T == []u8 or T == String or T == List(u8) {
+        let bytes = comptime if T == []u8 {
+            v[0..v.len]
+        } else if T == String {
+            v.as_bytes()
+        } else {
+            v.as_slice()
+        }
+        comptime if blob { Blob { bytes: bytes } } else { bytes }
+    } else if T.kind_of == .Ref {
+        bytes_arg(T.child, blob, &**v)
+    } else if is_option(T) {
+        match v {
+            Some(x) => Some(bytes_arg(T.variants[0].payload, blob, x)),
+            None => None,
+        }
+    } else {
+        @compile_error_at(
+            @caller_span(),
+            core.cat(
+                if blob { "a blob" } else { "a text" },
+                " parameter takes `[]u8`, `String` or `List(u8)` (or `?` of one), not `",
+                core.cat(text.name(T), "`", ""),
+            ),
+        )
+    }
 }
 
 /// Reads column `col` (from 0) of the current row as a `T`: an `Owned` column type.  NULL into a non-`?`
@@ -461,6 +491,11 @@ pub fn read(
                 Err(.OutOfMemory) => Err(DbError.OutOfMemory),
                 Err(.NotUtf8(_)) => Err(DbError.Mismatch),
             }
+        } else if T == List(u8) {
+            match List(u8).from_slice(alloc, st.column_blob(col)?) {
+                Ok(b) => Ok(b),
+                Err(_) => Err(DbError.OutOfMemory),
+            }
         } else if T == bool {
             Ok(st.column_int(col) != 0)
         } else if T == f64 {
@@ -472,7 +507,68 @@ pub fn read(
 }
 
 /// Releases a value `read` made: a `String` (also inside `?`); a free value needs nothing.
-pub fn dispose_value(comptime T: type, v: T) void { mem.dispose(v) }
+pub fn dispose_value(comptime T: type, v: T) void {
+    comptime if needs_release(T) { meta.release_fields_of(T, v) } else { mem.dispose(v) }
+}
+
+/// `R` is a row struct that owns text or blobs and has no `deinit` of its own: the ORM releases its fields.
+fn needs_release(comptime R: type) bool {
+    comptime if R.kind_of != .Struct {
+        false
+    } else if has_decl(R, "deinit") {
+        false
+    } else {
+        comptime {
+            var owns = false
+            for f in R.fields { if is_owned(f.ty) { owns = true } }
+            owns
+        }
+    }
+}
+
+/// The rows `query_as(R, ..)` returns: a `List(R)`, or, for a row struct with `String` or blob fields and no
+/// `deinit`, a list that releases those fields itself, so the struct needs no `DISPOSABLE` / `deinit`
+/// (`defer let rows = db.query_as(Item, { .. })?` frees everything).  A single row of `first_as` is released
+/// with `orm.dispose_value(row)`.
+pub fn Rows(comptime R: type) type {
+    comptime if needs_release(R) { RowList(R) } else { List(R) }
+}
+
+/// `Rows(R)` for a row struct the ORM releases: `as_slice`, `len`, `is_empty`, `get`, `deinit`.
+pub fn RowList(comptime R: type) type {
+    linear struct {
+        rows: List(R),
+
+        pub const DISPOSABLE = true
+
+        pub fn init(alloc: Allocator) Self { Self { rows: List(R).init(alloc) } }
+
+        pub fn push(self: &mut Self, row: R) AllocError!void {
+            match self.rows.try_push(row) {
+                Ok(_) => Ok(),
+                Err((e, back)) => {
+                    meta.release_fields_of(R, back)
+                    Err(e)
+                },
+            }
+        }
+
+        pub fn as_slice(self: &Self) []R { self.rows.as_slice() }
+
+        pub fn len(self: &Self) usize { self.rows.len() }
+
+        pub fn is_empty(self: &Self) bool { self.rows.is_empty() }
+
+        pub fn get(self: &Self, i: usize) ?&R { self.rows.get(i) }
+
+        /// Releases every row's text and blobs, then the list.
+        pub fn deinit(self: Self) void {
+            let Self { rows } = self
+            let empty = for row in rows.drain() { meta.release_fields_of(R, row) }
+            empty.free_empty()
+        }
+    }
+}
 
 /// Inserts `row` into the table of rows `T`; its rowid.
 pub fn insert_row(
@@ -486,8 +582,8 @@ pub fn insert_row(
     defer st.reset()
     var i: i32 = 1
     comptime for f in T.fields {
-        comptime if is_string(f.ty) {
-            bind_string(D.Stmt, f.ty, &mut st, i, &@field(*row, f.name))?
+        comptime if is_owned(f.ty) {
+            bind_owned(D.Stmt, f.ty, &mut st, i, &@field(*row, f.name))?
         } else {
             bind(D.Stmt, f.ty, &mut st, i, @field(*row, f.name))?
         }
@@ -530,6 +626,8 @@ pub fn expect_field(
                 let B = Base(F)
                 let fits = if kind == "Text" {
                     B == String
+                } else if kind == "Blob" {
+                    B == List(u8)
                 } else if kind == "Int" {
                     B.kind_of == .Int
                 } else if kind == "Real" {
@@ -542,6 +640,8 @@ pub fn expect_field(
                 if not fits {
                     let want = if kind == "Text" {
                         "String"
+                    } else if kind == "Blob" {
+                        "List(u8)"
                     } else if kind == "Real" {
                         "f64"
                     } else if kind == "Bool" {
@@ -633,6 +733,7 @@ fn out_type(s: &Schema, db: Tokens, ty: Ty, o: core.Out) Tokens {
             .Real => quote { f64 },
             .Bool => quote { bool },
             .Text => quote { String },
+            .Blob => quote { List(u8) },
             _ => core.fail(
                 o.span,
                 core.cat("the type of `", o.name, "` is not known"),
@@ -658,6 +759,7 @@ fn param_type(s: &Schema, db: Tokens, p: core.Param) Tokens {
         },
         None => match p.ty.kind {
             .Text => quote { []u8 },
+            .Blob => quote { Blob },
             .Bool => quote { bool },
             .Real => quote { f64 },
             _ => quote { i64 },
@@ -667,7 +769,14 @@ fn param_type(s: &Schema, db: Tokens, p: core.Param) Tokens {
 }
 
 fn kind_text(comptime k: Kind) []u8 {
-    match k { .Int => "Int", .Real => "Real", .Text => "Text", .Bool => "Bool", _ => "Any" }
+    match k {
+        .Int => "Int",
+        .Real => "Real",
+        .Text => "Text",
+        .Bool => "Bool",
+        .Blob => "Blob",
+        _ => "Any",
+    }
 }
 
 /// The row struct and its decoder: a struct the macro makes (one field per result column) or the caller's
@@ -695,7 +804,7 @@ fn row_code(p: &core.Parser, db: Tokens, row: Tokens, St: Tokens) (Tokens, Token
             errdefer dispose_value($ty, $value)
         })
         inits = inits.concat(quote { $name: $value, })
-        if o.ty.kind == Kind.Text { owns_text = true }
+        if o.ty.kind == Kind.Text or o.ty.kind == Kind.Blob { owns_text = true }
     }
     if named { return (quote { $row }, reads, inits) }
     let made = if owns_text {
@@ -754,17 +863,24 @@ pub fn statement_code(
             params = params.concat(quote { $arg: $ty, })
             binds = binds.concat(quote { bind($St, $ty, &mut st, $n, $arg)?  })
         }
-        args = args.concat(quote { $code, })
+        // A text or blob parameter takes a `String`, a `List(u8)` or a reference too: `bytes_arg` reads its bytes.
+        let bytes = prm.ty.kind == Kind.Text or prm.ty.kind == Kind.Blob
+        let blob = meta.lit(prm.ty.kind == Kind.Blob)
+        args = if bytes {
+            args.concat(quote { bytes_arg(@type_of($code), $blob, &$code), })
+        } else {
+            args.concat(quote { $code, })
+        }
     }
     let sql = meta.lit(text.concat(p.sql, "\0"))
     let result = match mode {
-        .Rows => quote { DbError!List($Row) },
+        .Rows => quote { DbError!Rows($Row) },
         .First => quote { DbError!?$Row },
         .Exec => quote { DbError!u64 },
     }
     let body = match mode {
         .Rows => quote {
-            var rows = List($Row).init(c.alloc)
+            var rows = Rows($Row).init(c.alloc)
             errdefer rows.deinit()
             while st.step()? {
                 rows.push(Self.decode(&st, c.alloc)?)?

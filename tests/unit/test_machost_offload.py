@@ -32,7 +32,7 @@ class LaneTests(unittest.TestCase):
 class SyncTests(unittest.TestCase):
     def test_tracked_files_the_gitignore_matches_are_synced(self):
         # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
-        # build of charmc fails (C0004)
+        # build of charmc fails (C0201)
         extra = remote.tracked_but_ignored(ROOT).split(b"\0")
         self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
 

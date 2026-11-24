@@ -122,6 +122,17 @@ fn load(a: Allocator, fs: &Fs, path: []u8) !usize {
 }
 ```
 
+An optional linear value is released the same way: for a linear `T`, each release method of `T` (a `fn m(self: Self) void`, or its `@release` method) is also a method of `?T`, `opt.m()`, which is `match opt { Some(v) => v.m(), None => {} }` and consumes `opt`.  So `errdefer key.deinit()` releases a `key: ?Key` at the error exits, `defer let key: ?Key = load()` at every exit, and either is disarmed where `key` was consumed (`if key is Some(k) { k.keep() }`, handed on, released by hand).  `errdefer if key is Some(k) { k.deinit() }` is `T0806` (a block-form operand); its help, and the built-in fmt rule `option-release`, write `errdefer key.deinit()` (decisions D-option-release):
+
+```
+fn configure(fs: &Fs, a: Allocator) !Config {
+    let key: ?SecretBytes = read_key(fs, a)
+    errdefer key.deinit()                // `None`: nothing to release
+    let port = parse_port(fs)?           // releases `key` here
+    Ok(Config { key: key, port: port })  // handed on: disarmed
+}
+```
+
 `defer { ... }` runs its block at every exit the same way. A block may only mention free values (`L0201`): a block can do anything with a linear value, so no per-exit rule fits it. Use it for code on free values, such as logging or unlocking through a raw handle.
 
 `errdefer <call>` (one call, not a block) runs its call only at the **error exits** of its scope that come after it: a `?` or `try` that propagates, a `return Err(..)` (also `x ?? return Err(e)`), and `return None` in a `?T` function. The normal end of the scope, `break`, `continue`, and a `return` of any other value skip it; it is allowed only in a function returning `E!T`, `!T` or `?T`. It names values and is disarmed exactly as a `defer <call>` is. Since a `defer <call>` is disarmed where its value is handed on, `errdefer` is needed only for cleanup that must not run on success (rolling back a partial write, say).
