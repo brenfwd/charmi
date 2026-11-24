@@ -17,7 +17,8 @@ const Product = struct {
     @orm.unique pub upc: ?[]u8,                       // `?T`: the column may be NULL
     @orm.check("length(trim(name)) > 0") pub name: []u8,
     @orm.default("'item'") pub unit: []u8,            // an INSERT may leave it out
-    @orm.index pub times_bought: i64,
+    @orm.index pub times_bought: i64,                 // CREATE INDEX "products.times_bought"
+    @orm.index(name = "products_name", collate = .Nocase) pub brand: ?[]u8,
     @orm.references(table = "products", on_delete = "SET NULL") pub replaced_by: ?i64,
 }
 
@@ -28,10 +29,22 @@ defer db.close()
 db.create_tables()?                                  // CREATE TABLE / INDEX IF NOT EXISTS, views
 ```
 
-A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), `List(u8)` (a BLOB), or `?` of one.  The
-schema struct's `pub` fields are the tables, in the order `create_tables` makes them.  `Db.CREATE` is the DDL as a
-string, and `orm.table_sql` / `orm.view_sql` give one table's or view's: migrations (`std.db.orm` lane 2) build on
-these.
+A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), `List(u8)` (a BLOB), or `?` of one, and
+`NOT NULL` unless it is `?T`, except an `INTEGER PRIMARY KEY`: that is SQLite's rowid, never NULL, and the DDL
+writes it as SQLite's own idiom does (`"id" INTEGER PRIMARY KEY`), so `pragma_table_info` reads the same for an ORM
+table and a hand-written one.  `@orm.index` names its index `"table.column"`; `name =` names it, and `collate =`
+(`.Binary`, `.Nocase`, `.Rtrim`) makes it compare by that collation: the `brand` above is
+`CREATE INDEX "products_name" ON "products" ("brand" COLLATE NOCASE)`.
+
+The schema struct's `pub` fields are the tables, in the order `create_tables` makes them.  `Db.CREATE` is the
+whole DDL as a string; for migrations (docs/std/31-database-migrations.md) it comes in parts:
+
+| Call | Gives |
+|---|---|
+| `orm.tables_sql(Schema)` | every table with its indexes, views left out: a plan's first step, `Step.sql("tables", orm.tables_sql(Schema))` |
+| `orm.table_ddl(Schema, "items")` | one table with its indexes, by name (a wrong name is a compile error at the call, with the closest name): `Step.rebuild("items", orm.table_ddl(Schema, "items"))` |
+| `orm.views_sql(Schema)` | every view, `DROP VIEW IF EXISTS` and `CREATE VIEW` in declared order: a plan's `objects` |
+| `orm.struct_table_sql("items", Item)` | a table from one row struct, without a schema (what `Step.create_table` runs) |
 
 **Raw SQL** is the escape hatch for what the statements do not cover: `db.exec_sql(text)` runs a step that returns
 no rows (a PRAGMA that sets something, `ALTER TABLE`, a trigger), unchecked; `db.connection()` is the driver's

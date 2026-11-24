@@ -5,8 +5,10 @@
 import std.db
 import std.db.migrate
 import std.db.migrate.Step
+import std.db.orm
 import std.db.sqlite
 import std.heap
+import std.mem.AllocError
 import std.mem.Allocator
 import std.str.String
 import std.str.fmt
@@ -245,7 +247,7 @@ fn rolls_back(alloc: Allocator) !void {
         objects: "",
     }
     match lossy.run(&mut conn) {
-        Err(migrate.MigrateError.ForeignKey(t)) => testing.expect(t.as_bytes() == "items")?,
+        Err(migrate.MigrateError.ForeignKey(k)) => testing.expect(k.table.as_bytes() == "items")?,
         _ => return Err(testing.fail("expected ForeignKey")),
     }
     testing.expect(version(&mut conn)? == 3)?
@@ -303,7 +305,7 @@ test "a failed step or a broken foreign key rolls everything back" {
 
 /// A table from a struct.
 const Label = struct {
-    pub id: i64,
+    @orm.primary_key pub id: i64,
     pub item_id: i64,
     pub printed_at: []u8,
     pub copies: ?i32,
@@ -332,4 +334,272 @@ fn from_structs(alloc: Allocator) !void {
 
 test "tables, columns and indexes derived from structs" {
     from_structs(heap.page())?
+}
+
+// ---- std.db.orm's annotations, and the ORM's DDL against hand-written DDL ---------------------------------------
+
+/// A table as fridgie declares it: a key, a unique code, a name looked up without case.
+const Product = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub upc: ?[]u8,
+    @orm.index(name = "products_name", collate = .Nocase) pub name: []u8,
+    @orm.default("0") pub stars: i64,
+}
+
+/// `Product` with a new indexed column.
+const ProductV2 = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub upc: ?[]u8,
+    @orm.index(name = "products_name", collate = .Nocase) pub name: []u8,
+    @orm.default("0") pub stars: i64,
+    @orm.index @orm.default("'item'") pub unit: []u8,
+}
+
+/// `ProductV2` without `stars`: a change `ALTER TABLE` cannot make.
+const ProductV3 = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub upc: ?[]u8,
+    @orm.index(name = "products_name", collate = .Nocase) pub name: []u8,
+    @orm.index @orm.default("'item'") pub unit: []u8,
+}
+
+const ShopV2 = struct { pub products: ProductV2 }
+const ShopV3 = struct { pub products: ProductV3 }
+
+/// `ProductV2` written by hand, as SQLite's idiom has it (no `NOT NULL` on the `INTEGER PRIMARY KEY`).
+const PRODUCTS_BY_HAND =
+    \\CREATE TABLE products (id INTEGER PRIMARY KEY, upc TEXT UNIQUE, name TEXT NOT NULL,
+    \\  stars INTEGER NOT NULL DEFAULT (0), unit TEXT NOT NULL DEFAULT ('item'));
+    \\CREATE INDEX products_name ON products (name COLLATE NOCASE);
+    \\CREATE INDEX "products.unit" ON products (unit);
+
+fn annotated(alloc: Allocator) !void {
+    let plan = migrate.Plan {
+        steps: &[
+            Step.create_table("products", Product),
+            Step.add_field("products", ProductV2, "unit")
+        ],
+        objects: "",
+    }
+    defer var conn = open(alloc)?
+    let _ = plan.run(&mut conn)?
+    defer var by_hand = open(alloc)?
+    by_hand.exec(PRODUCTS_BY_HAND)?
+    explained(alloc, migrate.compare_schemas(&mut conn, &mut by_hand))?
+    defer var by_orm = open(alloc)?
+    by_orm.exec(orm.tables_sql(ShopV2))?
+    explained(alloc, migrate.compare_schemas(&mut by_orm, &mut by_hand))?
+    // pragma_table_info itself agrees: the rowid is not NOT NULL
+    let rowid_notnull = "SELECT \"notnull\" FROM pragma_table_info('products') WHERE name = 'id'"
+    testing.expect(by_orm.scalar(i64, rowid_notnull, &[])? == 0)?
+    // the index compares without case
+    by_orm.exec("INSERT INTO products (name) VALUES ('Milk')")?
+    let found =
+        "SELECT count(*) FROM products INDEXED BY products_name WHERE name = 'MILK' COLLATE NOCASE"
+    testing.expect(by_orm.scalar(i64, found, &[])? == 1)?
+    explained(alloc, plan.check_upgrades(alloc))?
+    Ok()
+}
+
+test "create_table and add_field honour @orm.primary_key, unique, index (name, collate) and default" {
+    annotated(heap.page())?
+}
+
+fn older_orm(alloc: Allocator) !void {
+    // what std.db.orm wrote before: NOT NULL on the INTEGER PRIMARY KEY
+    defer var old = open(alloc)?
+    old.exec("CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL)")?
+    defer var by_hand = open(alloc)?
+    by_hand.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    explained(alloc, migrate.compare_schemas(&mut old, &mut by_hand))?
+    Ok()
+}
+
+test "NOT NULL on an INTEGER PRIMARY KEY is not a difference" {
+    older_orm(heap.page())?
+}
+
+fn rebuilt_from_orm(alloc: Allocator) !void {
+    let plan = migrate.Plan {
+        steps: &[
+            Step.sql("tables", orm.tables_sql(ShopV2)),
+            Step.rebuild("products", orm.table_ddl(ShopV3, "products")),
+        ],
+        objects: "",
+    }
+    let seeds: [_]migrate.Seed = [
+        migrate.Seed { version: 1, sql: "INSERT INTO products (name, stars) VALUES ('Eggs', 3)" }
+    ]
+    let invariants: [_][]u8 = [
+        "SELECT NOT EXISTS (SELECT 1 FROM products) OR EXISTS (SELECT 1 FROM products WHERE name = 'eggs' COLLATE NOCASE)"
+    ]
+    let fresh: []u8 = orm.tables_sql(ShopV3)
+    explained(
+        alloc,
+        plan.check_upgrades_with(
+            alloc,
+            &migrate.Upgrades { fresh: fresh, seeds: &seeds, invariants: &invariants },
+        ),
+    )?
+    Ok()
+}
+
+test "Step.rebuild takes orm.table_ddl: the table's own indexes come with it" {
+    rebuilt_from_orm(heap.page())?
+}
+
+// ---- `{}` of every MigrateError, alone and in an inferred error set with other enums ----------------------------
+
+/// `e` as an inferred error set that also holds `AllocError` (its variants flattened); None: out of memory.
+fn mixed(e: ?migrate.MigrateError) !void {
+    match e {
+        Some(m) => {
+            let r: migrate.MigrateError!void = Err(m)
+            r?
+        },
+        None => {
+            let r: AllocError!void = Err(AllocError.OutOfMemory)
+            r?
+        },
+    }
+    Ok()
+}
+
+fn says(alloc: Allocator, e: migrate.MigrateError, want: []u8) !void {
+    defer var alone = fmt("{}", &e).to_string(alloc)?
+    testing.expect_eq([]u8, want, alone.as_bytes())?
+    match mixed(Some(e)) {
+        Err(m) => {
+            defer var inferred = fmt("{}", &m).to_string(alloc)?
+            testing.expect_eq([]u8, want, inferred.as_bytes())?
+        },
+        Ok(_) => return Err(testing.fail("expected an error")),
+    }
+    Ok()
+}
+
+fn formats(alloc: Allocator) !void {
+    says(
+        alloc,
+        migrate.MigrateError.TooNew(migrate.Versions { database: 7, program: 3 }),
+        "the database is at schema version 7, newer than this program's 3: run a newer build, or restore a backup",
+    )?
+    says(alloc, migrate.MigrateError.Step(migrate.StepFailed {
+            version: 2,
+            name: migrate.Detail.init("typo"),
+            error: db.Error.Busy
+        }), "migration step 2 (typo) failed: database is busy")?
+    says(
+        alloc,
+        migrate.MigrateError.ForeignKey(migrate.BrokenKey { table: migrate.Detail.init("items") }),
+        "migration left a foreign key in table `items` pointing at no row: nothing was changed",
+    )?
+    says(
+        alloc,
+        migrate.MigrateError.InTransaction,
+        "`run` was called inside a transaction: migrations run in their own, so call it outside one.",
+    )?
+    says(alloc, migrate.MigrateError.Drift(migrate.Drift {
+            from: 1,
+            detail: migrate.Detail.init("missing column t.a")
+        }), "an upgrade from version 1 differs from a fresh database: missing column t.a")?
+    says(
+        alloc,
+        migrate.MigrateError.Foreign(migrate.AppIds { database: 5, program: 7 }),
+        "the database belongs to another program (application id 5, this program's is 7); nothing was changed",
+    )?
+    says(
+        alloc,
+        migrate.MigrateError.Foreign(migrate.AppIds { database: 0, program: 7 }),
+        "the database has tables but no application id or schema version: it is not this program's (application id 7); nothing was changed",
+    )?
+    says(alloc, migrate.MigrateError.Db(db.Error.OutOfMemory), "out of memory")?
+    match mixed(None) {
+        Err(m) => {
+            defer var oom = fmt("{}", &m).to_string(alloc)?
+            testing.expect_eq([]u8, "Out of memory: an allocation failed.", oom.as_bytes())?
+        },
+        Ok(_) => return Err(testing.fail("expected an error")),
+    }
+    Ok()
+}
+
+test "{} prints every MigrateError, also through an inferred error set" {
+    formats(heap.page())?
+}
+
+// ---- Plan.application_id: the program's mark, set in the migration's transaction --------------------------------
+
+const MARK: i32 = 0x46524447  // "FRDG"
+
+const MARKED = migrate.Plan {
+    steps: &[TABLES, RECEIPTS, RECEIPT_ID],
+    objects: @embed_file("fridgie/objects.sql"),
+    application_id: MARK
+}
+
+fn app_id(conn: &mut sqlite.Conn) db.Error!i64 { conn.scalar(i64, "PRAGMA application_id", &[]) }
+
+fn tables(conn: &mut sqlite.Conn) db.Error!i64 {
+    conn.scalar(i64, "SELECT count(*) FROM sqlite_master", &[])
+}
+
+fn refused(alloc: Allocator, setup: []u8, database: i64) !void {
+    defer var conn = open(alloc)?
+    conn.exec(setup)?
+    let before = tables(&mut conn)?
+    match MARKED.run(&mut conn) {
+        Err(migrate.MigrateError.Foreign(a)) => testing.expect(
+            a.database == database and a.program == MARK as i64,
+        )?,
+        _ => return Err(testing.fail("expected Foreign")),
+    }
+    testing.expect(tables(&mut conn)? == before and app_id(&mut conn)? == database)?
+    Ok()
+}
+
+fn marks(alloc: Allocator) !void {
+    // a new database is made and marked in one transaction
+    defer var conn = open(alloc)?
+    let done = MARKED.run(&mut conn)?
+    testing.expect(done.marked and done.to == 3 and app_id(&mut conn)? == MARK as i64)?
+    testing.expect(not MARKED.run(&mut conn)?.changed())?
+    // another program's database, and an unmarked one with tables at version 0, are refused untouched
+    refused(alloc, "PRAGMA application_id = 5", 5)?
+    refused(alloc, "CREATE TABLE notes (id INTEGER PRIMARY KEY)", 0)?
+    explained(alloc, MARKED.check_upgrades(alloc))?
+    Ok()
+}
+
+test "application_id: a new database is marked; another program's is refused untouched" {
+    marks(heap.page())?
+}
+
+fn crash_window(alloc: Allocator) !void {
+    // A run that fails between steps leaves no mark and no tables: the next run makes the database as new.
+    let typo = migrate.Plan {
+        steps: &[TABLES, Step.sql("typo", "CREATE TABLE")],
+        objects: "",
+        application_id: MARK
+    }
+    defer var conn = open(alloc)?
+    testing.expect(typo.run(&mut conn) is Err(migrate.MigrateError.Step(_)))?
+    testing.expect(
+        app_id(&mut conn)? == 0 and tables(&mut conn)? == 0 and version(&mut conn)? == 0,
+    )?
+    let done = MARKED.run(&mut conn)?
+    testing.expect(done.marked and done.from == 0 and app_id(&mut conn)? == MARK as i64)?
+    // The old way: the plan committed, then the program died before its own `PRAGMA application_id`.  The
+    // database has this plan's version and no mark: adopted and marked, not refused.
+    defer var unmarked = open(alloc)?
+    let _ = FRIDGIE.run(&mut unmarked)?
+    let adopted = MARKED.run(&mut unmarked)?
+    testing.expect(adopted.marked and adopted.from == 3 and app_id(&mut unmarked)? == MARK as i64)?
+    defer var said = fmt("{}", &adopted).to_string(alloc)?
+    testing.expect_eq([]u8, "marked as this program's at version 3", said.as_bytes())?
+    Ok()
+}
+
+test "application_id: no crash window: a failed run leaves no mark, an unmarked migrated database is adopted" {
+    crash_window(heap.page())?
 }
