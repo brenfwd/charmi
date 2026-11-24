@@ -150,6 +150,11 @@ fn arm_at(arms: []Arm, i: ?u32) Abort!Arm {
     }
 }
 
+/// The arm that names a channel first in the lowered loop: its operation arm, or a lone `closed()` arm.
+fn head_arm(arms: []Arm, ch: &Channel) Abort!Arm {
+    arm_at(arms, if ch.op is Some(o) { Some(o) } else { ch.closed })
+}
+
 /// The source text of `n` without blanks: the key that pairs `rx.recv()` with `rx.closed()`.
 fn key_of(ck: &mut Checker, n: NodeId) Abort!Text {
     let sp = expr.node_span(ck, n)
@@ -256,7 +261,8 @@ fn check_arms(ck: &mut Checker, sp: Span, arms: []Arm, chans: &mut List(Channel)
     Ok(ok)
 }
 
-/// T0807 for a channel with an operation but no `closed()` arm, or the reverse.
+/// T0807 for a channel with an operation but no `closed()` arm.  A lone `closed()` arm is fine: it waits for the
+/// channel's end and takes no value (`std.sync.Cancel`'s `stop.closed() => break` beside a socket).
 fn missing_closed(ck: &mut Checker, arms: []Arm, ch: &Channel) Abort!bool {
     match (ch.op, ch.closed) {
         (Some(o), None) => {
@@ -302,33 +308,6 @@ fn missing_closed(ck: &mut Checker, arms: []Arm, ch: &Channel) Abort!bool {
                 label,
                 &expr.NO_LABELS,
                 notes[..],
-                Some(help),
-            )?
-            Ok(false)
-        },
-        (None, Some(c)) => {
-            let a = arm_at(arms, Some(c))?
-            let mk = vectors.buf_mark(ck)
-            say(ck, "`")?
-            say_text(ck, ch.key)?
-            say(ck, ".closed()` has no receive or send arm on `")?
-            say_text(ck, ch.key)?
-            say(ck, "` in this `select`")?
-            let msg = vectors.buf_take_from(ck, mk)
-            let label = txt(ck, "nothing waits on this channel")?
-            let mk2 = vectors.buf_mark(ck)
-            say(ck, "a `closed()` arm ends a channel's operation: add `let v = ")?
-            say_text(ck, ch.key)?
-            say(ck, ".recv() => ..` (or a send arm), or remove this arm")?
-            let help = vectors.buf_take_from(ck, mk2)
-            expr.error(
-                ck,
-                "T0807",
-                msg,
-                Some(head_span(ck, a)),
-                label,
-                &expr.NO_LABELS,
-                &expr.NO_NOTES,
                 Some(help),
             )?
             Ok(false)
@@ -467,7 +446,7 @@ fn lower(
     // One `SelectArm` per channel, its expression evaluated here once.
     defer var arm_syms = List(ast.Sym).init(ck.alloc)
     for ch in chans {
-        let op = arm_at(arms, ch.op)?
+        let op = head_arm(arms, &ch)?
         let chan = op.chan ?? return Err(Abort.Internal)
         let hsp = head_span(ck, op)
         let sym = arm_sym(ck, arm_syms.len())?
@@ -507,10 +486,12 @@ fn lower(
     stmts.push(let_of(&mut ck.ast, sp, turn, next)?)?
     var i: usize = 0
     for ch in chans {
-        let op = arm_at(arms, ch.op)?
+        let op = head_arm(arms, &ch)?
         let closed = arm_at(arms, ch.closed)?
         let a = *arm_syms.get(i)?
-        let attempt = if op.op == ast.SEL_RECV {
+        let attempt = if ch.op.is_none() {
+            closed_attempt(ck, closed, a, &shadows)?
+        } else if op.op == ast.SEL_RECV {
             recv_attempt(ck, op, closed, a, &shadows)?
         } else {
             let copied = sends_copy(ck, scopes, op)?
@@ -674,6 +655,15 @@ fn recv_attempt(
     let empty_arm = arm(&mut ck.ast, hsp, empty_pat, empty)?
     let arms = list(&mut ck.ast, &[ok_arm, closed_arm, empty_arm])?
     ck.ast.add(hsp, Kind.Match(ast.Match { scrutinee: call, arms: arms, origin: 0 }))
+}
+
+/// A lone `closed()` arm's attempt: `if <arm>.closed(&mut <select>) { break { closed body } }`.
+fn closed_attempt(ck: &mut Checker, closed: Arm, arm_var: ast.Sym, shadows: []Shadow) Abort!NodeId {
+    let csp = head_span(ck, closed)
+    let a = name_sym(&mut ck.ast, csp, arm_var)?
+    let ended = method_call(&mut ck.ast, csp, a, "closed", &[state_ref(&mut ck.ast, csp)?])?
+    let brk = exit(ck, closed, ast.BREAK_SELECT_CLOSED, shadows)?
+    if_then(&mut ck.ast, csp, ended, block(&mut ck.ast, csp, &[], Some(brk))?)
 }
 
 /// `match <arm>.send(v, &mut <select>) { Ok(_) => .., Err((.Closed, <back>)) => { v = <back>; .. },

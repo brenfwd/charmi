@@ -110,10 +110,6 @@ Platform and tooling
   &std.mem.RawAllocator`": an external loan through a closure's environment is checked by the whole environment's
   `Sync` (threads.check_thread_loans, `problem(ploc.ty)`), not by the capture it goes through.  M: track the capture
   field of a contents loan.  Worked around in docs/std/10 (capture only what the threads borrow).
-- **A helper that spawns what it is given loses the loan (soundness).**  `fn spawn_reader(g: &thread.Group, xs:
-  &[4]u32)` spawning `fn |xs| ..` and called with a body local is accepted (tests/backlog/scope_helper_spawn_local.charmi):
-  the helper's escape summary records nothing for `xs`.  Spawned in the body itself it is B0101.  M: make the
-  summary-mode replay of a group spawn find the closure's parameter loans (holds.group_keeps_loans).
 - **`try_scope` and closures without `()`.**  Item 9's second lane: a fallible scope (the first error cancels the
   rest) and `fn |caps| { .. }` (backlog #15).
 
