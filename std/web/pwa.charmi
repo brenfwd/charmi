@@ -1,0 +1,368 @@
+// std.web.pwa: an installable app from the embedded tree: the web app manifest and a generated service worker
+// (docs/proposals/std-web.md, "Slices").
+//
+//     const MANIFEST = web.Manifest.named("agentio")
+//         .colors("#f2f2f7", "#f2f2f7")
+//         .icon(web.Icon.png("icon-192.png", 192))
+//         .icon(web.Icon.maskable("icon-maskable-512.png", 512))
+//     const ROUTES = (.., web.pwa(DIST, MANIFEST))
+//
+// `web.pwa` is `web.spa` plus:
+//
+// * `/manifest.webmanifest`: the manifest as JSON (`application/manifest+json`, revalidated), and a
+//   `<link rel="manifest">` in `index.html`; an icon that is not in the tree is a compile error at the icon;
+// * `/sw.js` (when the tree has none of its own): a service worker that precaches every file of the tree under
+//   the build id (`web.build_id(DIST)`), so a new build installs a new cache and drops the old one in step with
+//   the page's reload; it answers assets from the cache and pages from the network (the cached `index.html`
+//   offline), never caches `/api/` or `/_web/`, and shows Web Push messages (`{"title", "body", "url", "tag"}`,
+//   std.web.push) with a tap that focuses the app (posting `{open: url}` to it) or opens `url`.  A `sw-extra.js`
+//   in the tree is loaded into it (`importScripts`) for handlers of your own;
+// * `sw.js` is served `Cache-Control: no-cache` with `Service-Worker-Allowed: /`, and the client snippet
+//   registers it.
+
+import std.collections.List
+import std.embed
+import std.mem
+import std.mem.AllocError
+import std.meta.text
+import std.testing
+
+/// How the installed app is shown (`display`).
+pub const Display = enum {
+    /// Its own window without browser controls (the usual installed app).
+    Standalone,
+    /// The whole screen.
+    Fullscreen,
+    /// Its own window with a minimal set of controls.
+    MinimalUi,
+    /// A normal browser tab.
+    Browser,
+}
+
+fn display_name(d: Display) []u8 {
+    match d {
+        .Standalone => "standalone",
+        .Fullscreen => "fullscreen",
+        .MinimalUi => "minimal-ui",
+        .Browser => "browser",
+    }
+}
+
+/// One icon of the manifest: a file of the embedded tree.
+pub const Icon = struct {
+    /// Its path in the tree (`icon-192.png`).
+    pub src: []u8,
+    /// Where it is served (`/icon-192.png`).
+    pub url: []u8,
+    /// `"192x192"`, or `"any"` for a vector image.
+    pub sizes: []u8,
+    /// Its media type.
+    pub mime: []u8,
+    /// `"any"` or `"maskable"` (safe-zone padded for round masks).
+    pub purpose: []u8,
+    // Where the icon was named: a missing file is reported there.
+    at: Span,
+
+    /// A square PNG of `px` pixels.
+    pub fn png(comptime src: []u8, comptime px: u32) Icon {
+        Icon {
+            src: src,
+            url: text.concat("/", src),
+            sizes: text.fmt("{}x{}", (px, px)),
+            mime: "image/png",
+            purpose: "any",
+            at: @caller_span()
+        }
+    }
+
+    /// A square PNG of `px` pixels with the maskable safe zone.
+    pub fn maskable(comptime src: []u8, comptime px: u32) Icon {
+        Icon {
+            src: src,
+            url: text.concat("/", src),
+            sizes: text.fmt("{}x{}", (px, px)),
+            mime: "image/png",
+            purpose: "maskable",
+            at: @caller_span()
+        }
+    }
+
+    /// An SVG, good at any size.
+    pub fn svg(comptime src: []u8) Icon {
+        Icon {
+            src: src,
+            url: text.concat("/", src),
+            sizes: "any",
+            mime: "image/svg+xml",
+            purpose: "any",
+            at: @caller_span()
+        }
+    }
+}
+
+/// The web app manifest; build it with `named` and the methods below (each returns the changed manifest).
+pub const Manifest = struct {
+    pub name: []u8,
+    pub short_name: []u8,
+    pub description: []u8,
+    pub start_url: []u8,
+    pub scope: []u8,
+    pub display: Display,
+    pub theme_color: []u8,
+    pub background_color: []u8,
+    pub icons: []Icon,
+
+    /// A standalone app called `name` that starts at `/` and covers the whole site.
+    pub fn named(name: []u8) Manifest {
+        Manifest {
+            name: name,
+            short_name: name,
+            description: "",
+            start_url: "/",
+            scope: "/",
+            display: Display.Standalone,
+            theme_color: "",
+            background_color: "",
+            icons: &[]
+        }
+    }
+
+    /// The name under the icon, when `name` is too long for it.
+    pub fn short(self: Self, short_name: []u8) Manifest {
+        var m = self
+        m.short_name = short_name
+        m
+    }
+
+    /// A sentence about the app.
+    pub fn describe(self: Self, description: []u8) Manifest {
+        var m = self
+        m.description = description
+        m
+    }
+
+    /// The toolbar color and the splash screen's background (CSS colors).
+    pub fn colors(self: Self, theme: []u8, background: []u8) Manifest {
+        var m = self
+        m.theme_color = theme
+        m.background_color = background
+        m
+    }
+
+    /// How the app is shown (standalone unless set).
+    pub fn shown(self: Self, display: Display) Manifest {
+        var m = self
+        m.display = display
+        m
+    }
+
+    /// The page the app opens at (`/` unless set).
+    pub fn starts_at(self: Self, url: []u8) Manifest {
+        var m = self
+        m.start_url = url
+        m
+    }
+
+    /// One more icon.
+    pub fn icon(comptime self: Self, comptime i: Icon) Manifest {
+        comptime {
+            let n = self.icons.len +% 1
+            let buf = @comptime_alloc(Icon, n)
+            var k: usize = 0
+            for old in self.icons {
+                unsafe { *buf.add(k) = old }  // SAFETY: `k < n`, each slot written once
+                k +%= 1
+            }
+            unsafe { *buf.add(k) = i }  // SAFETY: `k == n - 1`
+            var m = self
+            m.icons = @comptime_slice(buf, n)
+            m
+        }
+    }
+
+    /// The manifest as JSON text, made at compile time: unset (empty) fields are left out, icon paths absolute.
+    pub fn json(comptime self: Self) []u8 {
+        comptime {
+            var out: []u8 = "{"
+            out = member(out, "name", self.name)
+            out = member(out, "short_name", self.short_name)
+            out = member(out, "description", self.description)
+            out = member(out, "id", self.start_url)
+            out = member(out, "start_url", self.start_url)
+            out = member(out, "scope", self.scope)
+            out = member(out, "display", display_name(self.display))
+            out = member(out, "theme_color", self.theme_color)
+            out = member(out, "background_color", self.background_color)
+            out = text.concat(out, "\"icons\":[")
+            var first = true
+            for i in self.icons {
+                if not first { out = text.concat(out, ",") }
+                first = false
+                var icon: []u8 = "{"
+                icon = member(icon, "src", i.url)
+                icon = member(icon, "sizes", i.sizes)
+                icon = member(icon, "type", i.mime)
+                icon = member(icon, "purpose", i.purpose)
+                out = text.concat(out, text.concat(trim_comma(icon), "}"))
+            }
+            text.concat(out, "]}")
+        }
+    }
+}
+
+// `"key":"value",` appended to `out`, unless the value is empty.
+fn member(comptime out: []u8, comptime key: []u8, comptime value: []u8) []u8 {
+    comptime {
+        if value.len == 0 { return out }
+        text.fmt("{}\"{}\":\"{}\",", (out, key, escaped(value)))
+    }
+}
+
+fn trim_comma(comptime s: []u8) []u8 {
+    comptime { if mem.ends_with(u8, s, ",") { s.slice(0, s.len -% 1) ?? s } else { s } }
+}
+
+// `s` inside a JSON string: `"` and `\` escaped (a manifest's text has no control characters).
+fn escaped(comptime s: []u8) []u8 {
+    comptime {
+        var out: []u8 = ""
+        var from: usize = 0
+        for k in 0..s.len {
+            let c = s[k]
+            if c == b'"' or c == b'\\' {
+                out = text.concat(
+                    out,
+                    text.concat(s.slice(from, k) ?? "", if c == b'"' { "\\\"" } else { "\\\\" }),
+                )
+                from = k +% 1
+            }
+        }
+        text.concat(out, s.slice(from, s.len) ?? "")
+    }
+}
+
+/// A compile error at the manifest when one of its icons is not a file of `d`.
+pub fn check_icons(comptime d: embed.Dir, comptime m: Manifest) void {
+    comptime for i in m.icons {
+        comptime if not d.contains(i.src) {
+            comptime @compile_error_at(
+                i.at,
+                text.fmt(
+                    "web.pwa: the manifest's icon `{}` is not in the embedded tree: add the file, or fix the path (relative to the @embed_dir, no leading `/`)",
+                    i.src,
+                ),
+            )
+        }
+    }
+}
+
+/// The tag a PWA's `index.html` gets beside the client's.
+pub const MANIFEST_TAG: []u8 = "<link rel=\"manifest\" href=\"/manifest.webmanifest\">\n"
+
+/// Paths the service worker never precaches: its own files, source maps.
+fn precached(path: []u8) bool {
+    not (path == "sw.js" or path == "sw-extra.js" or mem.ends_with(u8, path, ".map"))
+}
+
+/// Appends the generated service worker for `d` under `build` (module doc) to `out`.
+pub fn service_worker(d: embed.Dir, build: []u8, out: &mut List(u8)) AllocError!void {
+    out.extend_from_slice("// Generated by std.web: precaches the embedded files of build ")?
+    out.extend_from_slice(build)?
+    out.extend_from_slice(".\nconst VERSION = \"")?
+    out.extend_from_slice(build)?
+    out.extend_from_slice("\";\nconst ASSETS = [\"/\"")?
+    var files = d.entries()
+    while files.next() is Some(f) {
+        if precached(f.path) {
+            out.extend_from_slice(", \"/")?
+            push_js_string_body(out, f.path)?
+            out.push(b'"')?
+        }
+    }
+    out.extend_from_slice("];\n")?
+    if d.contains("sw-extra.js") { out.extend_from_slice("importScripts(\"/sw-extra.js\");\n")? }
+    out.extend_from_slice(SW_BODY)
+}
+
+// `s` inside a JS double-quoted string (a path has no control bytes; quotes and backslashes are escaped).
+fn push_js_string_body(out: &mut List(u8), s: []u8) AllocError!void {
+    for c in s {
+        if c == b'"' or c == b'\\' { out.push(b'\\')? }
+        out.push(c)?
+    }
+    Ok()
+}
+
+/// The fixed part of the generated service worker.
+pub const SW_BODY: []u8 =
+    \\self.addEventListener("install", (e) => {
+    \\  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+    \\});
+    \\self.addEventListener("activate", (e) => {
+    \\  e.waitUntil(caches.keys()
+    \\    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    \\    .then(() => self.clients.claim()));
+    \\});
+    \\self.addEventListener("fetch", (e) => {
+    \\  const url = new URL(e.request.url);
+    \\  if (e.request.method !== "GET" || url.origin !== self.location.origin) return;
+    \\  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/_web/")) return;
+    \\  if (e.request.mode === "navigate") {
+    \\    e.respondWith(fetch(e.request).catch(() => caches.match("/")));
+    \\    return;
+    \\  }
+    \\  if (!ASSETS.includes(url.pathname)) return;  // not a file of the tree (an SSE stream, a download): the network alone
+    \\  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));
+    \\});
+    \\self.addEventListener("push", (e) => {
+    \\  let m = {};
+    \\  try { m = e.data ? e.data.json() : {}; } catch { m = { body: e.data ? e.data.text() : "" }; }
+    \\  e.waitUntil(self.registration.showNotification(m.title || "", {
+    \\    body: m.body || "", tag: m.tag || undefined, data: { url: m.url || "/" }, icon: m.icon || undefined,
+    \\  }));
+    \\});
+    \\self.addEventListener("notificationclick", (e) => {
+    \\  e.notification.close();
+    \\  const url = new URL((e.notification.data && e.notification.data.url) || "/", self.location.origin).href;
+    \\  e.waitUntil((async () => {
+    \\    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    \\    for (const w of wins) {
+    \\      if (new URL(w.url).origin === self.location.origin) { await w.focus(); w.postMessage({ open: url }); return; }
+    \\    }
+    \\    await self.clients.openWindow(url);
+    \\  })());
+    \\});
+    \\
+
+test "the manifest's JSON leaves out what is not set" {
+    const M = Manifest
+        .named("notes \"n\"")
+        .colors("#fff", "")
+        .icon(Icon.png("icon-192.png", 192))
+        .icon(Icon.svg("i.svg"))
+    let want =
+        "{\"name\":\"notes \\\"n\\\"\",\"short_name\":\"notes \\\"n\\\"\",\"id\":\"/\",\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\"theme_color\":\"#fff\",\"icons\":[{\"src\":\"/icon-192.png\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},{\"src\":\"/i.svg\",\"sizes\":\"any\",\"type\":\"image/svg+xml\",\"purpose\":\"any\"}]}"
+    testing.expect_eq([]u8, want, M.json())?
+}
+
+test "the service worker lists the tree under its build" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    let made = service_worker(TREE, "0123456789abcdef", &mut out).is_ok()
+    let js = out.as_slice()
+    let listed = mem
+        .index_of_slice(
+            u8,
+            js,
+            "const ASSETS = [\"/\", \"/assets/app-3f9a1c2e.js\", \"/index.html\", \"/style.css\"];",
+        )
+        .is_some()
+    let versioned = mem.index_of_slice(u8, js, "const VERSION = \"0123456789abcdef\";").is_some()
+    // only the tree's files come from the cache: an SSE stream outside /api/ (agentio's /events) is left alone
+    let tree_only = mem
+        .index_of_slice(u8, js, "if (!ASSETS.includes(url.pathname)) return;")
+        .is_some()
+    out.deinit()
+    testing.expect(made and listed and versioned and tree_only)?
+}
+
+const TREE: embed.Dir = @embed_dir("testdata/site")
