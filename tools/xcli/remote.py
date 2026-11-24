@@ -74,11 +74,12 @@ def read_health() -> str | None:
     return done.stdout.strip() or None
 
 
-def tracked_but_ignored(root: str) -> bytes:
-    """NUL-separated paths git tracks although .gitignore matches them (charmc/testdata/irwriter/*.ll, which charmc
-    embeds): the .gitignore filter of the main rsync drops them."""
-    done = subprocess.run(["git", "ls-files", "-z", "-c", "-i", "--exclude-standard"], cwd=root, capture_output=True,
-                          check=False)
+def tracked_files(root: str) -> bytes:
+    """NUL-separated paths of every file git tracks.  The main rsync's .gitignore filter drops some of them: those
+    .gitignore matches although git tracks them (charmc/testdata/irwriter/*.ll, which charmc embeds), and those a
+    `!` line takes back (.claude/hooks, charmc/embedded-std/.keep): rsync reads `!` as "clear the list", not as git's
+    negation, so it never descends into `.claude/`."""
+    done = subprocess.run(["git", "ls-files", "-z", "-c"], cwd=root, capture_output=True, check=False)
     return done.stdout if done.returncode == 0 else b""
 
 
@@ -130,9 +131,11 @@ def sync(lane: str) -> bool:
                           capture_output=True, check=False)
     if prep.returncode != 0 or subprocess.run(cmd, check=False).returncode != 0:
         return False
-    extra = tracked_but_ignored(ROOT)
+    extra = tracked_files(ROOT)
     if extra:
-        cmd = ["rsync", "-a", "--from0", "--files-from=-", "-e", " ".join(SSH), ROOT + "/", dest]
+        # a tracked file deleted in the work tree is not an error: the main rsync already deleted it there
+        cmd = ["rsync", "-a", "--from0", "--files-from=-", "--ignore-missing-args", "-e", " ".join(SSH), ROOT + "/",
+               dest]
         if subprocess.run(cmd, input=extra, check=False).returncode != 0:
             return False
     return sync_git(lane)

@@ -281,7 +281,8 @@ class LinkTests(unittest.TestCase):
             now = args.index(first)
             needed = args.index(second)
             libs = [a for a in args if a.startswith("-l")]
-            self.assertEqual(libs, [])  # static: libm and libpthread are LLVM-libc's libc.a
+            # static: libm and libpthread are LLVM-libc's libc.a; on macOS both are libSystem, the one library linked
+            self.assertEqual(libs, ["-lm", "-lpthread"] if sys.platform == "darwin" else [])
             self.assertLess(obj[-1], now)
             self.assertLess(now, needed)
         finally:

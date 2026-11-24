@@ -33,8 +33,15 @@ class SyncTests(unittest.TestCase):
     def test_tracked_files_the_gitignore_matches_are_synced(self):
         # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
         # build of charmc fails (C0201)
-        extra = remote.tracked_but_ignored(ROOT).split(b"\0")
+        extra = remote.tracked_files(ROOT).split(b"\0")
         self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
+
+    def test_files_a_gitignore_negation_takes_back_are_synced(self):
+        # `.claude/*` then `!.claude/hooks`: rsync's .gitignore filter drops .claude/ whole (tests/unit/test_hooks_common
+        # imports the hooks), and `/charmc/embedded-std/*` then `!.../.keep` drops the directory charmc embeds
+        extra = remote.tracked_files(ROOT).split(b"\0")
+        self.assertIn(b".claude/hooks/hook_common.py", extra)
+        self.assertIn(b"charmc/embedded-std/.keep", extra)
 
 
 class GitSyncTests(unittest.TestCase):
