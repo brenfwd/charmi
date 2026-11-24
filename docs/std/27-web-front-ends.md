@@ -82,7 +82,7 @@ random per channel, so a restarted server never mistakes an old run's id for its
 `InvalidValue` is a value with no JSON form (a NaN), and `live.Hub.publish_json` refuses text with a CR or LF (it
 would forge SSE fields).  Streams end at once when the server
 stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
-(503 past it), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
+(past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
 
 ### Shared types: `web.typescript`
 

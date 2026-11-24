@@ -1,0 +1,75 @@
+// std.http.options: what a server allows its clients (`http.Options`), and how it turns them away past a limit.
+
+import std.http.parse.Limits
+import std.sync.Atomic
+import std.time.Duration
+
+/// How a server treats its clients.
+pub const Options = struct {
+    /// Request size limits (`Limits.standard()`: 8 KiB request line, 64 fields, 16 KiB of fields, 1 MiB body).
+    pub limits: Limits,
+    /// The longest wait for the next bytes of a request, or for the socket to take a response's: a client slower
+    /// than this between two bytes is cut off.
+    pub read_timeout: Duration,
+    /// The longest a kept-alive connection waits for its next request.
+    pub idle_timeout: Duration,
+    /// The longest a whole request head may take, from its first byte: a client that trickles one (slowloris)
+    /// gets 408 and is closed, however fast each byte comes.
+    pub head_timeout: Duration,
+    /// The most connections open at once.  One more is answered 503 with `Retry-After` and closed at once.  Keep it
+    /// under the process's file limit (`ulimit -n`, often 1024).
+    pub max_connections: usize,
+    /// The most streamed responses (`res.stream`, `res.sse`, a `web.Live` or `/_web/reload` stream) open at once.
+    /// One more is turned away when it starts: an SSE stream gets 200 with `retry:` and no event (a browser's
+    /// `EventSource` reconnects later; it gives up for good on a 503), any other stream 503 with `Retry-After`.
+    /// Keep it under `max_connections`, so that ordinary requests still get in while the streams are full.
+    pub max_streams: usize,
+
+    /// The standard limits; 30 s between bytes, 60 s idle, 20 s for a head; 512 connections, 256 of them streams.
+    pub fn default() Options {
+        Options {
+            limits: Limits.standard(),
+            read_timeout: Duration.from_secs(30),
+            idle_timeout: Duration.from_secs(60),
+            head_timeout: Duration.from_secs(20),
+            max_connections: 512,
+            max_streams: 256
+        }
+    }
+}
+
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait: the
+/// `Retry-After` of a 503, the `retry:` of an SSE stream.
+pub const BUSY_RETRY_MS: u32 = 5000
+
+// A connection past `Options.max_connections`, answered before its request is read.
+pub(package) const BUSY_RESPONSE: []u8 =
+    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+// The body of an SSE stream past `Options.max_streams`: reconnect after `BUSY_RETRY_MS`.
+pub(package) const BUSY_SSE_BODY: []u8 = "retry: 5000\n\n"
+
+// The `Retry-After` of a stream past `Options.max_streams`, in seconds.
+pub(package) const BUSY_RETRY_AFTER: []u8 = "5"
+
+// The streams a server has open, under `Options.max_streams`.
+pub(package) const StreamSlots = struct {
+    open: Atomic(usize),
+    max: usize,
+
+    pub fn init(max: usize) StreamSlots { StreamSlots { open: Atomic(usize).init(0), max: max } }
+
+    // Takes a slot: false when all are taken.
+    pub fn take(self: &Self) bool {
+        if self.open.fetch_add(1, .AcqRel) < self.max { return true }
+        _ = self.open.fetch_sub(1, .AcqRel)
+        false
+    }
+
+    pub fn give_back(self: &Self) void { _ = self.open.fetch_sub(1, .AcqRel) }
+
+    pub fn deinit(self: Self) void {
+        let StreamSlots { open, max } = self
+        open.deinit()
+    }
+}
