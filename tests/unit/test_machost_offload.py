@@ -1,0 +1,92 @@
+"""./x remote (tools/xcli/remote.py): lane path mapping, the machost health decision, which commands may run
+remotely, and the fallback to a local run."""
+
+from __future__ import annotations
+
+import os
+import sys
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+from xcli import remote  # noqa: E402
+
+HEALTHY = "machost: batt 87% discharging -9.0 W (Battery Power) load 1.2 mem free 60% disk 90% charmi procs 0"
+
+
+class LaneTests(unittest.TestCase):
+    def test_lane_name_strips_prefix(self):
+        self.assertEqual(remote.lane_name("/w/charmi-machost-offload"), "machost-offload")
+        self.assertEqual(remote.lane_name("/w/charmi"), "charmi")
+
+    def test_lane_name_is_path_safe(self):
+        self.assertEqual(remote.lane_name("/w/charmi-a b/../c$d"), "c-d")
+        self.assertNotIn("/", remote.lane_name("/w/charmi-x"))
+
+    def test_remote_dir_is_under_offload(self):
+        self.assertEqual(remote.remote_dir("p8"), "charmi-ci/offload/p8")
+
+
+class DecideTests(unittest.TestCase):
+    def test_healthy(self):
+        self.assertEqual(remote.decide(HEALTHY), (True, ""))
+
+    def test_unreachable(self):
+        for line in (None, "", "machost: UNREACHABLE"):
+            self.assertFalse(remote.decide(line)[0])
+
+    def test_low_battery(self):
+        use, why = remote.decide(HEALTHY.replace("87%", "19%"))
+        self.assertFalse(use)
+        self.assertIn("19%", why)
+        self.assertTrue(remote.decide(HEALTHY.replace("87%", "20%"))[0])
+
+    def test_no_reading(self):
+        self.assertFalse(remote.decide("machost: load 1")[0])
+
+
+class AllowedTests(unittest.TestCase):
+    def test_tests_only(self):
+        for ok in (["q", "test", "std.json"], ["test", "-k", "x"], ["try", "run"]):
+            self.assertTrue(remote.is_allowed(ok), ok)
+        for bad in (["queue", "add", "b"], ["gate"], ["q", "dev"], ["run", "--", "./ci.sh"], ["land"], []):
+            self.assertFalse(remote.is_allowed(bad), bad)
+
+
+class OffloadTests(unittest.TestCase):
+    def test_refuses_the_gate(self):
+        with mock.patch.object(remote, "run_local") as local, mock.patch.object(remote, "sync") as sync:
+            self.assertEqual(remote.offload(["queue", "add", "b"], 60, HEALTHY), 2)
+        local.assert_not_called()
+        sync.assert_not_called()
+
+    def test_falls_back_when_unreachable(self):
+        with mock.patch.object(remote, "run_local", return_value=7) as local, mock.patch.object(remote, "sync") as sync:
+            self.assertEqual(remote.offload(["q", "test", "m"], 60, "machost: UNREACHABLE"), 7)
+        local.assert_called_once_with(["q", "test", "m"])
+        sync.assert_not_called()
+
+    def test_falls_back_when_sync_fails(self):
+        with mock.patch.object(remote, "sync", return_value=False), mock.patch.object(remote, "run_local", return_value=0) as local:
+            self.assertEqual(remote.offload(["q", "test", "m"], 60, HEALTHY), 0)
+        local.assert_called_once()
+
+    def test_falls_back_when_host_refuses(self):
+        with mock.patch.object(remote, "sync", return_value=True), \
+                mock.patch.object(remote, "run_remote", return_value=(False, 3)), \
+                mock.patch.object(remote, "run_local", return_value=0) as local:
+            self.assertEqual(remote.offload(["q", "test", "m"], 60, HEALTHY), 0)
+        local.assert_called_once()
+
+    def test_remote_exit_code_is_the_result(self):
+        with mock.patch.object(remote, "sync", return_value=True), \
+                mock.patch.object(remote, "run_remote", return_value=(True, 1)), \
+                mock.patch.object(remote, "run_local") as local:
+            self.assertEqual(remote.offload(["q", "test", "m"], 60, HEALTHY), 1)
+        local.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
