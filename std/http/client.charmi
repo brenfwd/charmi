@@ -10,13 +10,22 @@
 //
 // The connection is a `fiber.Conn`, so a fetch made on a fiber (a server's handler) parks that fiber only, and one
 // made off the fibers blocks.  `https` runs TLS 1.2 or 1.3 through std.crypto.tls (aws-lc): system roots, SNI and
-// the host name checked; `Client.init_tls` takes another configuration (private roots, a client certificate).  The
-// request goes out with `Host`, `Content-Length` and `Connection: close` (no pooling, no redirects in this slice);
-// the response is read whole, under `Fetch.limits`.
+// the host name checked; `Client.init_tls` takes another configuration (private roots, a client certificate), and
+// `Fetch.pin` trusts one self-signed device by its certificate's SHA-256.  The request goes out with `Host`,
+// `Content-Length` and `Connection: close` (no pooling); the response is read whole, under `Fetch.body_limit`.
+//
+// A URL someone else supplied is fetched under a policy (server-side request forgery, DNS rebinding): the host is
+// resolved once, every address checked against `Fetch.allow`, and the connection made to a checked address; each
+// redirect (`Fetch.redirects`) is checked the same way.
+//
+//     http.fetch(&env, user_url, http.Fetch { allow: Policy.public_only(), redirects: 5 })?
+//
+// Schemes: `http`, `https`, and IPP's `ipp` / `ipps` (HTTP on port 631, RFC 8010 / 7472).
 
 import std.collections.List
 import std.crypto.error.CryptoError
 import std.crypto.tls.ClientConfig
+import std.crypto.tls.Pin
 import std.crypto.tls.TlsError
 import std.crypto.tls.Version
 import std.crypto.tls.stream.Stream
@@ -36,8 +45,11 @@ import std.json
 import std.mem
 import std.mem.Allocator
 import std.net
+import std.net.SocketAddr
+import std.net.policy.Policy
 import std.testing
 import std.time.Duration
+import std.url
 
 /// What `fetch` sends.
 pub const Fetch = struct {
@@ -51,12 +63,26 @@ pub const Fetch = struct {
     pub timeout: Duration = Duration.from_secs(30),
     /// The response's limits: its status line and fields as a request's, its body `body_limit`.
     pub body_limit: usize = 16777216,
+    /// The addresses the request may reach, checked on the resolved addresses of every hop: anywhere by default;
+    /// `Policy.public_only()` for a URL a user supplied, `Policy.lan_only().ports(&[631])` for a LAN printer.
+    pub allow: Policy = Policy.any(),
+    /// How many redirects (301, 302, 303, 307, 308) to follow; 0 returns the redirect itself, and one more than
+    /// this many is `FetchError.TooManyRedirects`.
+    pub redirects: u8 = 0,
+    /// Trust exactly the server whose certificate (or key) has this SHA-256, instead of the system roots and the
+    /// host name: a device with a self-signed certificate (`ipps://printer.local`).  Only for `https` / `ipps`.
+    pub pin: ?Pin = None,
 }
 
 /// Why a fetch failed.
 pub const FetchError = enum {
-    /// Not `http://host[:port]/path` or `https://...`, or a header with a CR, LF or a bad name.
+    /// Not an `http`, `https`, `ipp` or `ipps` URL with a host and no user info, a header with a CR, LF or a bad
+    /// name, or a `pin` on a URL without TLS.
     InvalidRequest,
+    /// Every address the host resolved to is outside `Fetch.allow` (this is the first one).
+    Blocked(SocketAddr),
+    /// More redirects than `Fetch.redirects`.
+    TooManyRedirects,
     /// The host name did not resolve.
     Resolve,
     /// Connecting, sending or receiving failed (a timeout is `Io(WouldBlock)`).
@@ -154,92 +180,156 @@ fn default_tls(alloc: Allocator) FetchError!ClientConfig {
     ClientConfig.builder(alloc).min_version(Version.Tls12).build().map_err(FetchError.Crypto)
 }
 
-fn fetch_on(env: &Env, tls: &ClientConfig, url: []u8, req: Fetch) FetchError!ClientResponse {
-    let u = parse_url(url) ?? return Err(FetchError.InvalidRequest)
+fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!ClientResponse {
     if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
-    var conn = connect(env, &u, req.timeout)?
+    var at = url.Url.parse(alloc, text).map_err(invalid_url)?
+    var hop = req
+    var hops: u8 = 0
+    var credentials = true
+    loop {
+        let r = fetch_one(env, tls, &at, &hop, credentials)
+        let next = match &r {
+            Ok(res) => if req.redirects > 0 { redirect_target(res, &at, alloc) } else { None },
+            Err(_) => None,
+        }
+        let Some(location) = next else {
+            at.deinit()
+            return r
+        }
+        let status = match r {
+            Ok(res) => {
+                let s = res.status
+                res.deinit()
+                s
+            },
+            Err(e) => {  // not reached: only a response has a redirect target
+                at.deinit()
+                location.deinit()
+                return Err(e)
+            },
+        }
+        if hops >= req.redirects {
+            at.deinit()
+            location.deinit()
+            return Err(FetchError.TooManyRedirects)
+        }
+        hops +%= 1
+        hop = after_redirect(&hop, status)
+        credentials = credentials and same_origin(&at, &location)
+        at.deinit()
+        at = location
+    }
+}
+
+// One request to `at`, under `req.allow` and `req.pin`; without the credential headers unless `credentials`.
+fn fetch_one(
+    env: &Env,
+    tls: &ClientConfig,
+    at: &url.Url,
+    req: &Fetch,
+    credentials: bool,
+) FetchError!ClientResponse {
+    var u = target_of(at) ?? return Err(FetchError.InvalidRequest)
+    u.credentials = credentials
+    if req.pin.is_some() and not u.tls { return Err(FetchError.InvalidRequest) }
+    let alloc = env.allocator()
+    var conn = connect(env, &u, req)?
     conn.set_timeout(Some(req.timeout))
-    if not u.tls { return exchange(Conn, conn, &u, &req, alloc) }
+    if not u.tls { return exchange(Conn, conn, &u, req, alloc) }
+    let Some(pinned) = req.pin else { return handshake(tls, conn, &u, req, alloc) }
+    let built = ClientConfig.builder(alloc).min_version(Version.Tls12).trust_pinned(pinned).build()
+    let cfg = match built {
+        Ok(c) => c,
+        Err(e) => {
+            conn.close()
+            return Err(FetchError.Crypto(e))
+        },
+    }
+    let r = handshake(&cfg, conn, &u, req, alloc)
+    cfg.deinit()
+    r
+}
+
+fn handshake(
+    tls: &ClientConfig,
+    conn: Conn,
+    u: &Url,
+    req: &Fetch,
+    alloc: Allocator,
+) FetchError!ClientResponse {
     match tls.connect(Conn, conn, u.host) {
-        Ok(s) => exchange(Stream(Conn), s, &u, &req, alloc),
+        Ok(s) => exchange(Stream(Conn), s, u, req, alloc),
         Err(e) => Err(FetchError.Tls(e)),
     }
 }
 
+fn invalid_url(_e: url.UrlError) FetchError { FetchError.InvalidRequest }
+
+// The URL a redirect response points to (resolved against `at`), or None when `res` is not a redirect.
+fn redirect_target(res: &ClientResponse, at: &url.Url, alloc: Allocator) ?url.Url {
+    let s = res.status
+    if s != 301 and s != 302 and s != 303 and s != 307 and s != 308 { return None }
+    let location = res.header("location") ?? return None
+    at.join(alloc, location).ok()
+}
+
+// The request for the hop after a `status` redirect: a 303 (and a 301 or 302 after a POST) turns into a body-less
+// GET, as browsers do; 307 and 308 repeat the request.
+fn after_redirect(req: &Fetch, status: u16) Fetch {
+    var next = *req
+    let to_get = (status == 303 and req.method != "HEAD") or
+        ((status == 301 or status == 302) and req.method == "POST")
+    if to_get {
+        next.method = "GET"
+        next.body = ""
+    }
+    next
+}
+
+fn same_origin(a: &url.Url, b: &url.Url) bool {
+    a.scheme() == b.scheme() and a.authority() == b.authority()
+}
+
 // ---- URLs ----------------------------------------------------------------------------------------------------
 
-/// The parts of an `http` or `https` URL.
+/// What a request needs of a URL.
 pub const Url = struct {
     pub tls: bool,
-    /// The host as written, without `[]` around an IPv6 address.
+    /// The host without `[]` around an IPv6 address.
     pub host: []u8,
     pub port: u16,
-    /// `host` or `host:port` as written, for the `Host` field.
+    /// `host` or `host:port`, for the `Host` field.
     pub authority: []u8,
     /// The path and query (`/` when the URL has none); the fragment is dropped.
     pub target: []u8,
+    /// Send the credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`): false after a redirect
+    /// to another origin.
+    pub credentials: bool = true,
 }
 
-/// `http://host[:port][/path][?query][#fragment]` (or `https://`); None for anything else, for user info
-/// (`user@host`), and for a byte a request line cannot carry (controls, spaces).
-pub fn parse_url(url: []u8) ?Url {
-    for c in url { if c <= 0x20 or c == 0x7f { return None } }
-    let (tls, rest) = if starts_with_ci(url, "https://") {
-        (true, url.slice(8, url.len) ?? "")
-    } else if starts_with_ci(url, "http://") {
-        (false, url.slice(7, url.len) ?? "")
+/// The request view of a parsed URL: None unless it is `http`, `https`, `ipp` or `ipps`, with a host and without
+/// user info (credentials go in an `Authorization` header, not the URL).
+pub fn target_of(u: &url.Url) ?Url {
+    let scheme = u.scheme()
+    let tls = scheme == "https" or scheme == "ipps"
+    if not tls and scheme != "http" and scheme != "ipp" { return None }
+    if u.has_credentials() { return None }
+    let port = u.port_or_known_default() ?? return None
+    let shown = u.host_str()
+    if shown.len == 0 { return None }
+    let host = if shown.len > 2 and shown[0] == b'[' {
+        shown.slice(1, shown.len - 1) ?? shown
     } else {
-        return None
+        shown
     }
-    let fragment = mem.index_of(rest, b'#') ?? rest.len
-    let rest = rest.slice(0, fragment) ?? ""
-    var end = rest.len
-    for k in 0..rest.len {
-        let c = *(rest.get(k) ?? return None)
-        if c == b'/' or c == b'?' {
-            end = k
-            break
-        }
-    }
-    let authority = rest.slice(0, end) ?? return None
-    let path = rest.slice(end, rest.len) ?? ""
-    if authority.len == 0 or mem.index_of(authority, b'@').is_some() { return None }
-    let default_port: u16 = if tls { 443 } else { 80 }
-    var host = authority
-    var port = default_port
-    if *(authority.get(0) ?? return None) == b'[' {
-        let close = mem.index_of(authority, b']') ?? return None
-        host = authority.slice(1, close) ?? return None
-        let after = authority.slice(close +% 1, authority.len) ?? ""
-        if after.len > 0 {
-            if *(after.get(0) ?? return None) != b':' { return None }
-            port = parse_port(after.slice(1, after.len) ?? "") ?? return None
-        }
-    } else if mem.index_of(authority, b':') is Some(colon) {
-        host = authority.slice(0, colon) ?? return None
-        port = parse_port(authority.slice(colon +% 1, authority.len) ?? "") ?? return None
-    }
-    if host.len == 0 { return None }
     Some(Url {
         tls: tls,
         host: host,
         port: port,
-        authority: authority,
-        target: if path.len == 0 { "/" } else { path }
+        authority: u.authority(),
+        target: u.request_target()
     })
-}
-
-fn starts_with_ci(s: []u8, prefix: []u8) bool {
-    if s.len < prefix.len { return false }
-    parse.eq_ignore_case(s.slice(0, prefix.len) ?? "", prefix)
-}
-
-fn parse_port(text: []u8) ?u16 {
-    if text.len == 0 or text.len > 5 { return None }
-    let n = parse.parse_decimal(text) ?? return None
-    if n == 0 { return None }
-    u16.try_from(n)
 }
 
 // ---- the exchange --------------------------------------------------------------------------------------------
@@ -253,20 +343,30 @@ fn valid_request(req: &Fetch) bool {
     true
 }
 
-// The first address of `u.host` that takes a connection.
-fn connect(env: &Env, u: &Url, timeout: Duration) FetchError!Conn {
+// The first address of `u.host` that `req.allow` allows and that takes a connection.  The host is resolved once
+// and the connection made to the address that was checked: a name that resolves differently the next time (DNS
+// rebinding) cannot slip past the policy.
+fn connect(env: &Env, u: &Url, req: &Fetch) FetchError!Conn {
     let addrs = match net.resolve(env.net(), env.allocator(), u.host, u.port) {
         Ok(a) => a,
         Err(_) => return Err(FetchError.Resolve),
     }
     defer addrs.deinit()
     var last = IoError.Os(113)  // EHOSTUNREACH: no address at all
+    var tried = false
+    var refused: ?SocketAddr = None
     for a in addrs.as_slice() {
-        match fiber.connect_timeout(env.net(), a, timeout) {
+        if not req.allow.allows(&a) {
+            if refused.is_none() { refused = Some(a) }
+            continue
+        }
+        tried = true
+        match fiber.connect_timeout(env.net(), a, req.timeout) {
             Ok(c) => return Ok(c),
             Err(e) => { last = e },
         }
     }
+    if not tried and refused is Some(a) { return Err(FetchError.Blocked(a)) }
     Err(FetchError.Io(last))
 }
 
@@ -315,7 +415,7 @@ fn render_request(out: &mut List(u8), u: &Url, req: &Fetch) mem.AllocError!void 
     out.extend_from_slice("\r\n")?
     for h in req.headers {
         let (name, value) = h
-        if reserved(name) { continue }
+        if reserved(name) or (not u.credentials and credential(name)) { continue }
         out.extend_from_slice(name)?
         out.extend_from_slice(": ")?
         out.extend_from_slice(value)?
@@ -332,6 +432,12 @@ fn render_request(out: &mut List(u8), u: &Url, req: &Fetch) mem.AllocError!void 
     }
     out.extend_from_slice("Connection: close\r\n\r\n")?
     out.extend_from_slice(req.body)
+}
+
+fn credential(name: []u8) bool {
+    parse.eq_ignore_case(name, "authorization") or
+        parse.eq_ignore_case(name, "cookie") or
+        parse.eq_ignore_case(name, "proxy-authorization")
 }
 
 fn reserved(name: []u8) bool {
@@ -464,17 +570,48 @@ fn push_all(data: &mut List(u8), bytes: []u8) FetchError!void {
     Ok()
 }
 
-test "parse_url: schemes, ports, IPv6, targets; anything else is None" {
-    let u = parse_url("https://example.com/a/b?c=d#frag") ?? return Err(testing.fail("https"))
+// True when `text` parses and is a URL a request can go to.
+fn fetchable(alloc: Allocator, text: []u8) bool {
+    let Ok(u) = url.Url.parse(alloc, text) else { return false }
+    let ok = target_of(&u).is_some()
+    u.deinit()
+    ok
+}
+
+test "target_of: schemes, default ports, IPv6, targets; anything else is None" (alloc: Allocator) {
+    let parsed = url.Url.parse(alloc, "HTTPS://Example.com/a/b?c=d#frag")?
+    defer parsed.deinit()
+    let u = target_of(&parsed) ?? return Err(testing.fail("https"))
     testing.expect(u.tls and u.host == "example.com" and u.port == 443 and u.target == "/a/b?c=d")?
-    let p = parse_url("http://127.0.0.1:8080") ?? return Err(testing.fail("port"))
+    let lan = url.Url.parse(alloc, "http://127.0.0.1:8080")?
+    defer lan.deinit()
+    let p = target_of(&lan) ?? return Err(testing.fail("port"))
     testing.expect(
         not p.tls and p.port == 8080 and p.authority == "127.0.0.1:8080" and p.target == "/",
     )?
-    let v6 = parse_url("http://[::1]:81/x") ?? return Err(testing.fail("ipv6"))
-    testing.expect(v6.host == "::1" and v6.port == 81)?
-    testing.expect(parse_url("ftp://x/").is_none())?
-    testing.expect(parse_url("http://user@x/").is_none())?
-    testing.expect(parse_url("http://x:99999/").is_none())?
-    testing.expect(parse_url("http://x\r\n/").is_none())?
+    let v6 = url.Url.parse(alloc, "http://[::1]:81/x")?
+    defer v6.deinit()
+    let six = target_of(&v6) ?? return Err(testing.fail("ipv6"))
+    testing.expect(six.host == "::1" and six.port == 81 and six.authority == "[::1]:81")?
+    let printer = url.Url.parse(alloc, "ipps://printer.local/ipp/print")?
+    defer printer.deinit()
+    let ipps = target_of(&printer) ?? return Err(testing.fail("ipps"))
+    testing.expect(ipps.tls and ipps.port == 631 and ipps.target == "/ipp/print")?
+    testing.expect(not fetchable(alloc, "ftp://x/"))?
+    testing.expect(not fetchable(alloc, "http://user@x/"))?
+    testing.expect(not fetchable(alloc, "mailto:a@b.c"))?
+    testing.expect(not fetchable(alloc, "http://x:99999/"))?
+}
+
+test "a redirect turns a POST into a GET only where browsers do" {
+    let post = Fetch { method: "POST", body: "x" }
+    let see_other = after_redirect(&post, 303)
+    testing.expect(see_other.method == "GET" and see_other.body.len == 0)?
+    let temporary = after_redirect(&post, 307)
+    testing.expect(temporary.method == "POST" and temporary.body == "x")?
+    let put = Fetch { method: "PUT", body: "y" }
+    testing.expect(after_redirect(&put, 302).method == "PUT")?
+    testing.expect(
+        credential("Authorization") and credential("COOKIE") and not credential("Accept"),
+    )?
 }
