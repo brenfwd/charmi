@@ -1,0 +1,105 @@
+// std.crypto.tls.pin: trusting one server by the SHA-256 of its certificate or public key.
+//
+// A device with a self-signed certificate (a printer's `ipps://`, a NAS, a router) has no chain a root store can
+// verify.  Turning verification off would let anyone on the path impersonate it; pinning trusts exactly the
+// certificate (or key) you saw once and nothing else:
+//
+//     let pin = Pin.cert_sha256("4f:2a:...:9c")?   // `openssl x509 -noout -fingerprint -sha256`
+//     let cfg = ClientConfig.builder(alloc).trust_pinned(pin).build()?
+//
+// A pinned configuration does not consult the roots or the host name: the pin is the whole identity.  The
+// handshake still proves the server holds the pinned certificate's private key (TLS signs the handshake with it).
+
+import std.collections.List
+import std.crypto.error.CryptoError
+import std.crypto.hash
+import std.crypto.x509.Cert
+import std.mem.Allocator
+import std.testing
+
+const DIGEST_LEN: usize = 32
+
+/// A SHA-256 pin: of the leaf certificate's DER, or of its SubjectPublicKeyInfo (which survives a re-issued
+/// certificate with the same key).
+pub const Pin = enum {
+    /// The SHA-256 of the leaf certificate's DER encoding (`openssl x509 -fingerprint -sha256`).
+    Cert([32]u8),
+    /// The SHA-256 of the leaf's DER SubjectPublicKeyInfo (`openssl x509 -pubkey | openssl pkey -pubin -outform der
+    /// | sha256sum`).
+    Key([32]u8),
+
+    /// A certificate pin from 64 hex digits, upper or lower case, pairs optionally separated by `:`.
+    pub fn cert_sha256(hex: []u8) CryptoError!Pin { Ok(Pin.Cert(parse_hex(hex)?)) }
+
+    /// A public-key pin from 64 hex digits, upper or lower case, pairs optionally separated by `:`.
+    pub fn key_sha256(hex: []u8) CryptoError!Pin { Ok(Pin.Key(parse_hex(hex)?)) }
+
+    /// The certificate pin of `cert`.
+    pub fn of_cert(cert: &Cert) CryptoError!Pin { Ok(Pin.Cert(cert.fingerprint_sha256()?)) }
+
+    /// The public-key pin of `cert`'s key (`alloc` holds its DER for a moment).
+    pub fn of_key(alloc: Allocator, cert: &Cert) CryptoError!Pin {
+        Ok(Pin.Key(spki_sha256(alloc, cert)?))
+    }
+
+    /// True when `leaf` is the pinned certificate (or carries the pinned key).
+    pub fn matches(self: &Self, alloc: Allocator, leaf: &Cert) CryptoError!bool {
+        match *self {
+            Pin.Cert(want) => Ok(leaf.fingerprint_sha256()? == want),
+            Pin.Key(want) => Ok(spki_sha256(alloc, leaf)? == want),
+        }
+    }
+}
+
+fn spki_sha256(alloc: Allocator, cert: &Cert) CryptoError![32]u8 {
+    let key = cert.public_key()?
+    defer var der = List(u8).init(alloc)
+    let encoded = key.to_spki_der(&mut der)
+    key.deinit()
+    encoded?
+    Ok(*hash.sha256(der.as_slice()).as_bytes())
+}
+
+// 64 hex digits, `:` allowed between pairs.
+fn parse_hex(text: []u8) CryptoError![32]u8 {
+    var out: [32]u8 = [0u8] ** 32
+    var n: usize = 0
+    var high: ?u8 = None
+    for c in text {
+        if c == b':' and high.is_none() { continue }
+        let v = nibble(c) ?? return Err(CryptoError.BadEncoding)
+        match high {
+            None => { high = Some(v) },
+            Some(h) => {
+                if n >= DIGEST_LEN { return Err(CryptoError.InvalidLength) }
+                out[n] = h *% 16 +% v
+                n +%= 1
+                high = None
+            },
+        }
+    }
+    if n != DIGEST_LEN or high.is_some() { return Err(CryptoError.InvalidLength) }
+    Ok(out)
+}
+
+fn nibble(c: u8) ?u8 {
+    if c >= b'0' and c <= b'9' { return Some(c - b'0') }
+    if c >= b'a' and c <= b'f' { return Some(c - b'a' + 10) }
+    if c >= b'A' and c <= b'F' { return Some(c - b'A' + 10) }
+    None
+}
+
+test "a pin parses from plain or colon-separated hex, and nothing shorter or longer" {
+    let plain = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let colons =
+        "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55"
+    let a = Pin.cert_sha256(plain)?
+    let b = Pin.cert_sha256(colons)?
+    let Pin.Cert(x) = a else { return Err(testing.fail("a certificate pin")) }
+    let Pin.Cert(y) = b else { return Err(testing.fail("a certificate pin")) }
+    testing.expect(x == y and x[0] == 0xe3)?
+    testing.expect(Pin.key_sha256(plain)? is Pin.Key(_))?
+    testing.expect(Pin.cert_sha256("e3b0") is Err(_))?
+    testing.expect(Pin.cert_sha256("zz") is Err(_))?
+    testing.expect(Pin.cert_sha256("") is Err(_))?
+}
