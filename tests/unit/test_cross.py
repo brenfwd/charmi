@@ -818,6 +818,16 @@ class ProbeTests(unittest.TestCase):
 
 
 @unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
+class CharmcTests(unittest.TestCase):
+    def test_charmc_checks_for_macos(self):
+        # charmc's own macOS-only code (`comptime if target.is_macos()` bodies: libproc, `_NSGetExecutablePath`) is
+        # checked on Linux too; a type error there broke the Mac's bootstrap at stage 0 (`list_child_pids`, 2026-11-24)
+        main = os.path.join(REPO, "charmc", "src", "main.charmi")
+        r = charmc(["check", "--target", "aarch64-apple-darwin", main], timeout=scaled(900))
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+
+
+@unittest.skipUnless(host_is_x86_linux(), "the cross checks are written for an x86-64 Linux host")
 class StdTests(unittest.TestCase):
     def test_std_tests_build_for_macos(self):
         if zig() is None:
