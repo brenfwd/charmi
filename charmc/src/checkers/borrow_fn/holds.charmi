@@ -73,6 +73,7 @@ import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.contains_mut_ref
 import sema.types_kind.contains_ref
+import sema.types_preds.closure_info
 import std.collections.List
 import std.collections.Set
 import std.mem.Allocator
@@ -752,6 +753,7 @@ pub fn transfer_holds(
             // Before `call_stores`: the arguments' targets as the caller passed them.
             if sum is Some(sm) { exchange_moved(k, c, ts, h, &call, sm.moves)? }
             call_stores(k, c, ts, h, &call, sum, &arg_loans)?
+            group_keeps_loans(k, c, ts, h, &call)?
             if call.dest is Some(d) {
                 write_holds(k, c, ts, h, d, &new)?
                 if d.proj.len == 0 { kill_deref_loans(k, h, d.local) }
@@ -1195,6 +1197,62 @@ fn call_stores(
 ) Abort!void {
     defer var s = Stores.init(k.alloc)
     call_stores_in(k, c, ts, h, call, sum, arg_loans, &mut s)?
+    Ok()
+}
+
+/// True for a scoped thread or fiber spawn that hands back no handle (`thread.Group.spawn`, `fiber.Group.spawn`):
+/// the receiver keeps the thread.
+fn spawns_into_receiver(c: &Cir, call: &cir.Call) bool {
+    match call.callee {
+        Callee.Fn(fid) => match c.func(fid) {
+            Some(g) => (c.eq(g.thread_spawn, "scoped") or c.eq(g.thread_spawn, "fiber")) and
+                g.ret == types.VOID,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// A scoped spawn into its receiver (`g.spawn(f)` on a `thread.Group`) keeps the closure's loans in the receiver's
+/// targets, as a store into `*g` would: what the thread borrows stays borrowed until the group is consumed
+/// (`join`), and a group reached through a parameter carries them outside, where a loan of this frame may not go.
+fn group_keeps_loans(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    call: &cir.Call,
+) Abort!void {
+    if not spawns_into_receiver(c, call) { return Ok() }
+    let args = c.op_list(call.args)
+    let receiver = op_place(*(args.get(0) ?? return Ok())) ?? return Ok()
+    defer var kept = List(LoanId).init(k.alloc)
+    for a in args {
+        if op_place(a).is_none() { continue }
+        let aty = otype(k, c, ts, a)?
+        if closure_info(ts, aty).is_none() { continue }
+        operand_loans(k, c, ts, &h, a, &mut kept)?
+    }
+    if kept.len() == 0 { return Ok() }
+    if not k.summarizing {
+        for sl in kept.as_slice() { sadd_loan(&mut k.group_loans, sl)? }
+    }
+    defer var targets = List(LoanId).init(k.alloc)
+    held(&h, holder(receiver.local), &mut targets)?
+    // A summary sees no target behind a parameter receiver: what the thread borrows escapes the frame.
+    if k.summarizing and targets.len() == 0 { return escape_loans(k, h, &kept) }
+    defer var outside = List(Holder).init(k.alloc)
+    for tl in targets.as_slice() {
+        let target = loan(k, tl)?
+        if target.external() {
+            outside_holders(k, c, ts, &h, &[tl], &mut outside)?
+            for sl in kept.as_slice() { hold_in(h, &outside, sl)? }
+        } else {
+            for sl in kept.as_slice() {
+                if sl != tl { hold_stored(k, c, ts, h, target.place, sl)? }
+            }
+        }
+    }
     Ok()
 }
 

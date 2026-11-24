@@ -3,6 +3,14 @@
 `import std.fiber` runs many blocking-style tasks on one OS thread, with no
 async and no coloured functions.
 
+* `fiber.scope(alloc, fn |&cfg| (g) { .. })`, on a fiber, runs the body and
+  parks until every fiber it started with `g.spawn(fn |conn, &cfg| () { ..
+  })` has ended: a server's accept loop is `for conn in listener { g.spawn(..) }`
+  (finished fibers are joined as new ones start; `g.len()` counts the rest).
+  As `thread.scope`: `spawn` cannot fail (off the fibers, or with no room, the
+  fiber runs inline), the stack is `fiber.GROUP_STACK` (256 KiB), and
+  `g.cancel()` / `g.cancel_signal()` is the scope's `sync.Cancel`, whose
+  `select_arm()` sits beside a socket's.
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
   per thread at a time: a second is `InitError.Nested`).
   `s.spawn(stack_size, fn |..| () R { .. })` starts a fiber on its own

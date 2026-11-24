@@ -20,7 +20,25 @@
   `Task` (not a future).  Use `spawn` where a failed spawn must be seen, or
   where the closure must not wait for `join()`: tasks that wait on each
   other, or on a later spawn, would run one after the other, or block.
-* `thread.Scope.init(alloc)` makes a linear scope; `s.spawn(stack_size,
+* `thread.scope(alloc, fn |&data, &total| (g) { .. })` runs the body, then
+  waits for every thread it started with `g.spawn(fn |part, &total| () {
+  .. })`: the common way to run threads that borrow.  `spawn` cannot fail
+  (a thread that cannot start runs on the caller), the stack is
+  `thread.GROUP_STACK` (1 MiB; `g.spawn_sized(stack_size, f)` for another),
+  and the body's result is the call's.  What a thread borrows stays
+  borrowed until the scope ends (B0002), and a thread cannot borrow a local
+  of the body (B0101).  `g.cancel()` sets the scope's `sync.Cancel` signal,
+  which the threads watch through `let stop = g.cancel_signal()`
+  (`stop.is_cancelled()`, `stop.wait()`, `while stop.sleep(d) { .. }`, a
+  `select` arm); the scope still waits for them.  A scope's thread may
+  capture `g` and start more threads in it.  A scope's thread returns
+  `void`: collect results in an `Atomic`, a `Mutex` or a channel (or use
+  `Scope.spawn`, whose handle's `join()` gives the result).  The body
+  should capture only what its threads borrow: a thread that borrows
+  through the body's captures is checked against all of them, so a
+  captured `env.allocator()` view (not `Sync`) is refused (C0005; pass the
+  allocator as `scope`'s argument instead; backlog: per-capture check).
+* `thread.Scope.init(alloc)` makes a linear scope (the lower level); `s.spawn(stack_size,
   closure)` starts a scoped thread whose closure may borrow from the
   enclosing stack (`&x` needs `x` `Sync`, `&mut x` needs it `Send`), and its
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
