@@ -111,12 +111,12 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   and threads wait on for a change (Go's `sync.Cond` with the value, Tokio's
   `watch`).  `Watch(T).init(x)`; `w.set(x)`, `w.update(f)` (in place, under
   its lock), `w.touch()` (a change with no new value) wake every waiter;
-  `w.get()`, `w.version()`, `w.close()`.  A waiter is a copyable view,
+  `w.get()`, `w.version()`, `w.seal()` (the end, as a channel's).  A waiter is a copyable view,
   `var sub = w.subscribe()`: `sub.recv()` waits for a change made since it
   last looked and gives the newest value, so changes made while it was busy
   wake it once (it never queues); `try_recv`, `recv_timeout`, `recv_until`,
   `sub.get()` (a look that does not count as seen), `sub.has_changed()`,
-  `for v in &mut sub` until `close`.  A view is a `select` arm:
+  `for v in &mut sub` until `seal`.  A view is a `select` arm:
   `let v = sub.recv() => ..`, `sub.closed() => ..`.  `Notify` is the same
   with no value: `n.notify()` wakes every `n.subscribe()` view (a database
   commit: `sqlite.Conn.commits()`).
