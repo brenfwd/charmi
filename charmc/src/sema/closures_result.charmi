@@ -7,14 +7,18 @@ import sema.body.BodyChecker
 import sema.body.BodyVars
 import sema.closure_try
 import sema.closures.check_block
+import sema.closures_sets.inferred_set_ok_node
 import sema.closures_support.block_parts
 import sema.coerce
 import sema.coerce.ExprId
 import sema.coerce_support
 // closures_result: split from closures.charmi.
 import sema.core
+import sema.error_sets
 import sema.expr
+import sema.fnbody
 import sema.hir
+import sema.layout_checks
 import sema.state
 import sema.state.Checker
 import sema.state_say.say
@@ -23,6 +27,7 @@ import sema.state_say.say_ty
 import sema.state_say.take
 import sema.types
 import sema.types_names.put_bound
+import sema.types_variants.make_result
 import std.collections.List
 import support.ids.NodeId
 import support.ids.TypeId
@@ -386,4 +391,117 @@ pub fn closure_symbol(ck: &mut Checker, vars: &mut BodyVars) Abort!(Text, ?hir.H
     let symbol = ck.ds.text(&sb)?
     sb.deinit()
     Ok((symbol, enclosing))
+}
+
+/// A closure's result type, before its body is checked.
+pub const ClosureResult = struct {
+    /// The result type: written, expected, inferred from the body's `?`, or a hole the body fills.
+    pub ret: TypeId,
+    /// What the body is checked against: `ERR` for a written result off the expected one, reported at the closure's use.
+    pub body_ret: TypeId,
+    /// The error set a `!T` result infers, or an unbound result whose body uses `?`.
+    pub own_set: ?TypeId,
+    /// The result is left to the body (`fn(..) _`, or no expected `fn` type).
+    pub infer_ret: bool,
+    /// No expected `fn` type and no written result (decision ergo-infer).
+    pub unbound_result: bool,
+    /// The left-out result is a `Result` whose error set the body's `?` infers.
+    pub try_infer: bool,
+}
+
+/// The result of closure literal `cl` (`want` its expected `fn` type, if any), and its own error set.
+pub fn closure_result(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    cl: ast.Closure,
+    want: ?types.FnTy,
+    not_inferred: bool,
+    tname: Text,
+    esp: Span,
+) Abort!ClosureResult {
+    // `fn(..) _` (D-3031): the result is left to the body, set by its first `return` or its tail (`fix_result`)
+    // No expected `fn` type (`comptime F: type, f: F`, `let f = fn () { .. }`): a left-out result is the body's too
+    // (decision ergo-infer), `void` when the body ends without a value
+    let unbound_result = want.is_none() and cl.ret.is_none()
+    let infer_ret = match want {
+        Some(f) => state.is_result_hole(ck, f.ret),
+        None => unbound_result,
+    }
+    var ret = match want {
+        Some(f) => f.ret,  // a left-out result is the expected one (D-1831)
+        None => if unbound_result { state.result_hole(ck)? } else { types.VOID },
+    }
+    if infer_ret and cl.ret.is_some() { ret = types.VOID }  // the written one, below
+    var own_set: ?TypeId = None
+    let try_infer = infer_ret and
+        cl.ret.is_none() and
+        not not_inferred and
+        closure_try.body_has_try(ck, cl.body.i)?
+    if try_infer {
+        let (own_result, err_set) = infer_try_result(ck, tname, esp)?
+        own_set = Some(err_set)
+        ret = own_result
+    }
+    if cl.ret is Some(rn) {
+        let (written, set) = written_result(ck, bc, rn, tname)?
+        ret = written
+        own_set = set
+    }
+    if not_inferred { ret = sema.core.ERR }
+    // A written result other than the expected one is reported at the closure's use (the bound or `fn` type it does not
+    // match): the body is not also checked against it (D-2732).
+    var body_ret = ret
+    if cl.ret.is_some() and
+        own_set.is_none() and
+        want is Some(f) and
+        f.ret != ret and
+        not infer_ret {
+        body_ret = sema.core.ERR
+    }
+    Ok(ClosureResult {
+        ret: ret,
+        body_ret: body_ret,
+        own_set: own_set,
+        infer_ret: infer_ret,
+        unbound_result: unbound_result,
+        try_infer: try_infer,
+    })
+}
+
+/// The result type `?!` inference gives a closure, with its error set.
+fn infer_try_result(ck: &mut Checker, tname: Text, esp: Span) Abort!(TypeId, TypeId) {
+    let hole = state.result_hole(ck)?
+    let err_set = error_sets.new_closure_set(ck, tname, esp)?
+    let own_result = make_result(&mut ck.ts, hole, err_set)?
+    ck.syms.enums.push(own_result)?
+    Ok((own_result, err_set))
+}
+
+/// A closure's written result and the error set it infers (`!T` with the set left out), if any.
+fn written_result(ck: &mut Checker, bc: &mut BodyChecker, rn: ast.NodeId, tname: Text) Abort!(
+    TypeId,
+    ?TypeId,
+) {
+    var own_set: ?TypeId = None
+    var ret = types.VOID
+    let rsp = sema.expr.node_span(ck, rn)
+    match inferred_set_ok_node(&mut ck.ast, rn) {
+        Some(okn) => {
+            let ok0 = fnbody.eval_type(ck, bc, okn)?
+            let ok = sema.expr.runtime_type(ck, &bc.ct, ok0, rsp, "a closure's result", true)?
+            if error_sets.inferred_ok_type(&mut ck.ds, ok, rsp)? {
+                let err_set = error_sets.new_closure_set(ck, tname, rsp)?
+                own_set = Some(err_set)
+                ret = sema.layout_checks.result_of(ck, ok, err_set)?
+            } else {
+                ret = sema.core.ERR
+            }
+        },
+        None => {
+            let r0 = fnbody.eval_type(ck, bc, rn)?
+            ret = sema.expr.runtime_type(ck, &bc.ct, r0, rsp, "a closure's result", true)?
+        },
+    }
+    let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
+    Ok((ret, own_set))
 }

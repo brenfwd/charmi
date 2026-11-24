@@ -94,6 +94,19 @@ pub fn vec_method_args(name: []u8) u32 {
     0
 }
 
+/// A method call on a vector receiver, after its name is known.
+const VecCall = struct {
+    /// The call expression.
+    en: ast.NodeId,
+    c: MCall,
+    name: []u8,
+    /// The receiver, as a value.
+    v: ExprId,
+    /// The receiver's vector type, `[lanes]elem`.
+    vt: TypeId,
+    lanes: u32,
+    elem: TypeId,
+}
 pub fn vector_method_named(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -108,9 +121,9 @@ pub fn vector_method_named(
     let (lanes, elem) = vector_lanes_elem(&ck.ts, vt)
     let ek = elem_kind(&ck.ts, elem)
     let known = in_names(&rf.VECTOR_VALUE_MEMBERS, name) or
-        (ek == 0 and in_names(&rf.VECTOR_INT_MEMBERS, name)) or
-        (ek == 1 and in_names(&rf.VECTOR_FLOAT_MEMBERS, name)) or
-        (ek == 2 and in_names(&rf.VECTOR_MASK_MEMBERS, name))
+        (ek == LaneKind.Int and in_names(&rf.VECTOR_INT_MEMBERS, name)) or
+        (ek == LaneKind.Float and in_names(&rf.VECTOR_FLOAT_MEMBERS, name)) or
+        (ek == LaneKind.Mask and in_names(&rf.VECTOR_MASK_MEMBERS, name))
     if not known {
         say(ck, "no method named `")?
         unknown_vector_method(ck, c, name, vt, ek)?
@@ -119,6 +132,7 @@ pub fn vector_method_named(
     }
     let v = coerce.use_value(ck, bc, cur)?
     let sp = c.span
+    let vc = VecCall { en: en, c: c, name: name, v: v, vt: vt, lanes: lanes, elem: elem }
     match name {
         "to_array" => {
             if not vectors.vec_arity(ck, bc, en, name, 0)? { return expr.err_expr(&mut ck.hir, sp) }
@@ -153,149 +167,9 @@ pub fn vector_method_named(
             let rt = if name == "store" { types.BOOL } else { types.VOID }
             return vecops.vec_op(ck, bc, rt, sp, name, &[v, xs, at])
         },
-        "shuffle" | "swizzle" => {
-            let shuffle = name == "shuffle"
-            let n: u32 = if shuffle { 2 } else { 1 }
-            if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(&mut ck.hir, sp) }
-            var b: ?ExprId = None
-            if shuffle {
-                let a0 = arg(ck, c.args, 0)
-                b = Some(vectors.vec_value(ck, bc, ast.NodeId { i: a0 }, vt)?)
-            }
-            let ia = arg(ck, c.args, n - 1)
-            let total = if shuffle { lanes +% lanes } else { lanes }
-            defer var idx = List(u32).init(ck.alloc)
-            let ok = match vectors.shuffle_indices(
-                ck,
-                bc,
-                ast.NodeId { i: ia },
-                lanes,
-                total,
-                name,
-                c.base_span,
-                &mut idx,
-            ) {
-                Ok(x) => x,
-                Err(er) => {
-                    return Err(er)
-                },
-            }
-            let b_err = match b {
-                Some(bh) => core.is_err(hty_of(ck, bh)),
-                None => false,
-            }
-            if b_err or not ok {
-                return expr.err_expr(&mut ck.hir, sp)
-            }
-            let rt = match ck.ts.vector(u32.try_from(idx.len()) ?? 0, elem) {
-                Ok(t) => t,
-                Err(er) => {
-                    return Err(er)
-                },
-            }
-            let r = match b {
-                Some(bh) => vecops.vec_op_full(
-                    ck,
-                    bc,
-                    rt,
-                    sp,
-                    name,
-                    &[v, bh],
-                    None,
-                    Some(idx.as_slice()),
-                ),
-                None => vecops.vec_op_full(ck, bc, rt, sp, name, &[v], None, Some(idx.as_slice())),
-            }
-            return r
-        },
-        "bit_cast" => {
-            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
-            let an = arg(ck, c.args, 0)
-            let w = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
-            if core.is_err(w) { return expr.err_expr(&mut ck.hir, sp) }
-            let ok = match ck.ts.kind(w) {
-                types.Ty.Int(_) => true,
-                types.Ty.Float(_) => true,
-                types.Ty.Vector(_) => not is_mask(&ck.ts, w),
-                _ => false,
-            }
-            let vsz = size_of(&mut ck.ts, vt)?
-            let same = ok and size_of(&mut ck.ts, w)? == vsz
-            if is_mask(&ck.ts, vt) or not same {
-                say(ck, "`bit_cast` from `")?
-                say_ty(ck, vt)?
-                say(ck, "` to `")?
-                say_ty(ck, w)?
-                say(ck, "` is not allowed")?
-                let m = take(ck)?
-                let l = txt(ck, "not a numeric type of the same size")?
-                say(
-                    ck,
-                    "`v.bit_cast(W)` reinterprets a numeric vector as an integer, a float or a numeric vector of the same size (",
-                )?
-                say_i128(ck, vsz)?
-                say(ck, " bytes) (spec 3.6)")?
-                let hp = take(ck)?
-                let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
-                error_full(ck, "T0402", m, Some(asp), l, &[], &[], Some(hp))?
-                return expr.err_expr(&mut ck.hir, sp)
-            }
-            return vecops.vec_op(ck, bc, w, sp, name, &[v])
-        },
-        "truncate" => {
-            if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
-            let an = arg(ck, c.args, 0)
-            let u = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
-            if core.is_err(u) { return expr.err_expr(&mut ck.hir, sp) }
-            let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
-            let int_ok = match int_info(&ck.ts, u) {
-                Some((bits, _)) => bits <= 64,
-                None => false,
-            }
-            if not int_ok {
-                say(ck, "`truncate` takes an integer lane type, found `")?
-                say_ty(ck, u)?
-                say(ck, "`")?
-                let m = take(ck)?
-                let l = txt(ck, "expected an integer type")?
-                let hp = txt(ck, "write `v.truncate(u8)` (spec 3.6)")?
-                error_full(ck, "T0001", m, Some(asp), l, &[], &[], Some(hp))?
-                return expr.err_expr(&mut ck.hir, sp)
-            }
-            defer var se = List(u8).init(ck.alloc)
-            if vector_shape_error(&ck.ts, lanes as u64, u, &mut se) is Err(er) {
-                return Err(er)
-            }
-            if se.len() != 0 {
-                let rt0 = match ck.ts.vector(lanes, u) {
-                    Ok(t) => t,
-                    Err(er) => {
-                        return Err(er)
-                    },
-                }
-                let r1 = say(ck, "invalid vector type `")
-                let r2 = say_ty(ck, rt0)
-                let r3 = say(ck, "`: ")
-                let r4 = say(ck, &se)
-                se.deinit()
-                r1?
-                r2?
-                r3?
-                r4?
-                let m = take(ck)?
-                let l = txt(ck, "not a vector shape")?
-                let help = txt(
-                    ck,
-                    "use a lane count and element type the target supports, e.g. `[4]f32`",
-                )?
-                error_full(ck, "T1001", m, Some(asp), l, &[], &[], Some(help))?
-                return expr.err_expr(&mut ck.hir, sp)
-            }
-            se.deinit()
-            if u == elem { return Ok(v) }
-            let rt = ck.ts.vector(lanes, u)?
-            return vecops.vec_op(ck, bc, rt, sp, name, &[v])
-        },
+        "shuffle" | "swizzle" => return vector_shuffle(ck, bc, vc),
+        "bit_cast" => return vector_bit_cast(ck, bc, vc),
+        "truncate" => return vector_truncate(ck, bc, vc),
         "select" => {
             // `m.select(a, b)`: the lanes' type is `a`'s, of the mask's count.
             if not vectors.vec_arity(ck, bc, en, name, 2)? { return expr.err_expr(&mut ck.hir, sp) }
@@ -303,7 +177,161 @@ pub fn vector_method_named(
         },
         _ => {},
     }
-    // Lane-wise methods with vector operands of the receiver's type.
+    vector_lanewise(ck, bc, vc)
+}
+
+/// `a.shuffle(b, indices)` / `a.swizzle(indices)`: lanes picked by comptime indices.
+fn vector_shuffle(ck: &mut Checker, bc: &mut BodyChecker, vc: VecCall) Abort!ExprId {
+    let en = vc.en
+    let c = vc.c
+    let name = vc.name
+    let v = vc.v
+    let vt = vc.vt
+    let lanes = vc.lanes
+    let elem = vc.elem
+    let sp = c.span
+    let shuffle = name == "shuffle"
+    let n: u32 = if shuffle { 2 } else { 1 }
+    if not vectors.vec_arity(ck, bc, en, name, n)? { return expr.err_expr(&mut ck.hir, sp) }
+    var b: ?ExprId = None
+    if shuffle {
+        let a0 = arg(ck, c.args, 0)
+        b = Some(vectors.vec_value(ck, bc, ast.NodeId { i: a0 }, vt)?)
+    }
+    let ia = arg(ck, c.args, n - 1)
+    let total = if shuffle { lanes +% lanes } else { lanes }
+    defer var idx = List(u32).init(ck.alloc)
+    let ok = vectors.shuffle_indices(
+        ck,
+        bc,
+        ast.NodeId { i: ia },
+        lanes,
+        total,
+        name,
+        c.base_span,
+        &mut idx,
+    )?
+    let b_err = match b {
+        Some(bh) => core.is_err(hty_of(ck, bh)),
+        None => false,
+    }
+    if b_err or not ok {
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    let rt = ck.ts.vector(u32.try_from(idx.len()) ?? 0, elem)?
+    match b {
+        Some(bh) => vecops.vec_op_full(ck, bc, rt, sp, name, &[v, bh], None, Some(idx.as_slice())),
+        None => vecops.vec_op_full(ck, bc, rt, sp, name, &[v], None, Some(idx.as_slice())),
+    }
+}
+
+/// `v.bit_cast(W)`: a numeric vector reinterpreted as a number or numeric vector of the same size.
+fn vector_bit_cast(ck: &mut Checker, bc: &mut BodyChecker, vc: VecCall) Abort!ExprId {
+    let en = vc.en
+    let c = vc.c
+    let name = vc.name
+    let v = vc.v
+    let vt = vc.vt
+    let sp = c.span
+    if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
+    let an = arg(ck, c.args, 0)
+    let w = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+    if core.is_err(w) { return expr.err_expr(&mut ck.hir, sp) }
+    let ok = match ck.ts.kind(w) {
+        types.Ty.Int(_) => true,
+        types.Ty.Float(_) => true,
+        types.Ty.Vector(_) => not is_mask(&ck.ts, w),
+        _ => false,
+    }
+    let vsz = size_of(&mut ck.ts, vt)?
+    let same = ok and size_of(&mut ck.ts, w)? == vsz
+    if is_mask(&ck.ts, vt) or not same {
+        say(ck, "`bit_cast` from `")?
+        say_ty(ck, vt)?
+        say(ck, "` to `")?
+        say_ty(ck, w)?
+        say(ck, "` is not allowed")?
+        let m = take(ck)?
+        let l = txt(ck, "not a numeric type of the same size")?
+        say(
+            ck,
+            "`v.bit_cast(W)` reinterprets a numeric vector as an integer, a float or a numeric vector of the same size (",
+        )?
+        say_i128(ck, vsz)?
+        say(ck, " bytes) (spec 3.6)")?
+        let hp = take(ck)?
+        let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+        error_full(ck, "T0402", m, Some(asp), l, &[], &[], Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    vecops.vec_op(ck, bc, w, sp, name, &[v])
+}
+
+/// `v.truncate(U)`: each lane truncated to the integer type `U`.
+fn vector_truncate(ck: &mut Checker, bc: &mut BodyChecker, vc: VecCall) Abort!ExprId {
+    let en = vc.en
+    let c = vc.c
+    let name = vc.name
+    let v = vc.v
+    let lanes = vc.lanes
+    let elem = vc.elem
+    let sp = c.span
+    if not vectors.vec_arity(ck, bc, en, name, 1)? { return expr.err_expr(&mut ck.hir, sp) }
+    let an = arg(ck, c.args, 0)
+    let u = fnbody.eval_type(ck, bc, ast.NodeId { i: an })?
+    if core.is_err(u) { return expr.err_expr(&mut ck.hir, sp) }
+    let asp = ck.ast.span(ast.NodeId { i: an }) ?? sp
+    let int_ok = match int_info(&ck.ts, u) {
+        Some((bits, _)) => bits <= 64,
+        None => false,
+    }
+    if not int_ok {
+        say(ck, "`truncate` takes an integer lane type, found `")?
+        say_ty(ck, u)?
+        say(ck, "`")?
+        let m = take(ck)?
+        let l = txt(ck, "expected an integer type")?
+        let hp = txt(ck, "write `v.truncate(u8)` (spec 3.6)")?
+        error_full(ck, "T0001", m, Some(asp), l, &[], &[], Some(hp))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    defer var se = List(u8).init(ck.alloc)
+    if vector_shape_error(&ck.ts, lanes as u64, u, &mut se) is Err(er) {
+        return Err(er)
+    }
+    if se.len() != 0 {
+        let rt0 = ck.ts.vector(lanes, u)?
+        let r1 = say(ck, "invalid vector type `")
+        let r2 = say_ty(ck, rt0)
+        let r3 = say(ck, "`: ")
+        let r4 = say(ck, &se)
+        se.deinit()
+        r1?
+        r2?
+        r3?
+        r4?
+        let m = take(ck)?
+        let l = txt(ck, "not a vector shape")?
+        let help = txt(ck, "use a lane count and element type the target supports, e.g. `[4]f32`")?
+        error_full(ck, "T1001", m, Some(asp), l, &[], &[], Some(help))?
+        return expr.err_expr(&mut ck.hir, sp)
+    }
+    se.deinit()
+    if u == elem { return Ok(v) }
+    let rt = ck.ts.vector(lanes, u)?
+    vecops.vec_op(ck, bc, rt, sp, name, &[v])
+}
+
+/// A lane-wise method with vector operands of the receiver's type.
+fn vector_lanewise(ck: &mut Checker, bc: &mut BodyChecker, vc: VecCall) Abort!ExprId {
+    let en = vc.en
+    let c = vc.c
+    let name = vc.name
+    let v = vc.v
+    let vt = vc.vt
+    let lanes = vc.lanes
+    let elem = vc.elem
+    let sp = c.span
     let n_args = vec_method_args(name)
     if not vectors.vec_arity(ck, bc, en, name, n_args)? { return expr.err_expr(&mut ck.hir, sp) }
     defer var args = List(hir.ExprId).init(ck.alloc)
@@ -316,12 +344,7 @@ pub fn vector_method_named(
     while i < c.args.len {
         let a = arg(ck, c.args, i)
         i += 1
-        let h = match vectors.vec_value(ck, bc, ast.NodeId { i: a }, vt) {
-            Ok(h) => h,
-            Err(er) => {
-                return Err(er)
-            },
-        }
+        let h = vectors.vec_value(ck, bc, ast.NodeId { i: a }, vt)?
         if core.is_err(hty_of(ck, h)) { bad = true }
         let pr2 = args.push(h)
         if pr2.is_err() {
@@ -331,12 +354,7 @@ pub fn vector_method_named(
     if bad {
         return expr.err_expr(&mut ck.hir, sp)
     }
-    let rt = match vector_result_type(ck, name, vt, lanes, elem) {
-        Ok(t) => t,
-        Err(er) => {
-            return Err(er)
-        },
-    }
+    let rt = vector_result_type(ck, name, vt, lanes, elem)?
     vecops.vec_op(ck, bc, rt, sp, name, &args)
 }
 
@@ -379,13 +397,16 @@ pub fn vector_result_type(
 }
 
 /// 0 integer, 1 float, 2 mask lanes (`reflect.vector_value_members`).
-pub fn elem_kind(ts: &Types, elem: TypeId) u32 {
+pub fn elem_kind(ts: &Types, elem: TypeId) LaneKind {
     match ts.kind(elem) {
-        types.Ty.Int(_) => 0,
-        types.Ty.Float(_) => 1,
-        _ => 2,
+        types.Ty.Int(_) => LaneKind.Int,
+        types.Ty.Float(_) => LaneKind.Float,
+        _ => LaneKind.Mask,
     }
 }
+
+/// What a vector's lanes are: integers, floats, or mask lanes.
+pub const LaneKind = enum { Int, Float, Mask }
 
 pub fn say_names(ck: &mut Checker, xs: [][]u8, first0: bool) Abort!void {
     var first = first0
@@ -419,7 +440,7 @@ pub fn unknown_vector_method(
     c: MCall,
     name: []u8,
     vt: TypeId,
-    ek: u32,
+    ek: LaneKind,
 ) Abort!void {
     say(ck, name)?
     say(ck, "` on type `")?
@@ -436,7 +457,11 @@ pub fn unknown_vector_method(
         if in_names(&rf.VECTOR_INT_MEMBERS, name) or
             in_names(&rf.VECTOR_FLOAT_MEMBERS, name) or
             in_names(&rf.VECTOR_MASK_MEMBERS, name) {
-            let kind: []u8 = if ek == 0 { "integer" } else if ek == 1 { "float" } else { "mask" }
+            let kind: []u8 = match ek {
+                LaneKind.Int => "integer",
+                LaneKind.Float => "float",
+                LaneKind.Mask => "mask",
+            }
             say(ck, "`")?
             say(ck, name)?
             say(ck, "` is not a method of ")?
@@ -447,9 +472,9 @@ pub fn unknown_vector_method(
         say_ty(ck, vt)?
         say(ck, "` are ")?
         say_names(ck, &rf.VECTOR_VALUE_MEMBERS, true)?
-        if ek == 0 { say_names(ck, &rf.VECTOR_INT_MEMBERS, false)? }
-        if ek == 1 { say_names(ck, &rf.VECTOR_FLOAT_MEMBERS, false)? }
-        if ek == 2 { say_names(ck, &rf.VECTOR_MASK_MEMBERS, false)? }
+        if ek == LaneKind.Int { say_names(ck, &rf.VECTOR_INT_MEMBERS, false)? }
+        if ek == LaneKind.Float { say_names(ck, &rf.VECTOR_FLOAT_MEMBERS, false)? }
+        if ek == LaneKind.Mask { say_names(ck, &rf.VECTOR_MASK_MEMBERS, false)? }
         say(ck, " (spec 3.6)")?
     }
     let hp = take(ck)?
