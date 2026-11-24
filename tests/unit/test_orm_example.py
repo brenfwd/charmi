@@ -101,19 +101,19 @@ BAD = [
      "this INSERT leaves out `age`, which is NOT NULL and has no default\n"
      "  help: give `age` a value, or the field `@orm.default(..)`"),
     ("DELETE FROM user RETURNING id", "user", "no table `user` in the schema\n  help: did you mean `users`?"),
-    ("SELECT name FROM users WHERE name", "name",
+    ("SELECT id FROM users WHERE name", "name",
      "a condition is true or false, and this is `name` (text)"),
     ("SELECT lowr(name) AS n FROM users", "lowr", "unknown SQL function `lowr`\n  help: did you mean `lower`?"),
     ("INSERT INTO users (id, name, age) VALUES (1, \"x\", 2) ON CONFLICT (name) DO NOTHING RETURNING id", "name) DO",
      "`name` is not unique, so no row conflicts on it"),
     ("SELECT CASE WHEN age > 1 THEN name ELSE age END AS x FROM users", "age END",
-     "this is `age` (an integer), and the values it goes with are text"),
+     "this is an integer, and the values it goes with are text"),
     ("SELECT name + 1 AS x FROM users", "+", "arithmetic needs numbers, and one side is `name` (text)"),
     ("SELECT name FROM users WHERE age > ?1", "?", "a parameter is `$name` here"),
     ("SELECT age * 2 FROM users", "age", "this result column has no name\n  help: name it: `.. AS name`"),
     ("WITH old AS (SELECT name FROM users WHERE age > 60) SELECT nme FROM old", "nme",
      "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
-    ("UPDATE users SET nickname = $min ?? nickname, age = NULL RETURNING id", "NULL,",
+    ("UPDATE users SET nickname = $min ?? nickname, age = NULL RETURNING id", "NULL R",
      "`age` is NOT NULL\n  help: give it a value, or make the field `?T`"),
 ]
 
@@ -144,6 +144,7 @@ def doc_example() -> str:
     with open(LIBRARY, encoding="utf-8") as f:
         header = f.read().split("\n\n")[0]
     lines = [m.group(1) for m in re.finditer(r"^//     (.*)$", header, re.M)]
+    lines = [line for line in lines if not line.startswith("import ")]
     body = [line for line in lines if not line.startswith(("const ", "    ", "}"))]
     types = [line for line in lines if line not in body]
     return ("import std.db.orm\nimport std.db.sqlite\n\n" + "\n".join(types) + "\n\npub fn main(env: Env) !void {\n    defer env.finish()\n"
