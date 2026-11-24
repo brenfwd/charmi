@@ -86,7 +86,9 @@ def _has_open_fds(path: str) -> bool:
         return False
     if shutil.which("lsof"):
         p = subprocess.run(["lsof", "+D", real], capture_output=True, text=True, timeout=15)
-        return p.returncode == 0 and bool(p.stdout.strip())
+        # a listed process holds it; macOS's lsof exits 1 even then (a warning about +D), so the exit status says
+        # only whether lsof itself failed (above 1: unsure, so held)
+        return bool(p.stdout.strip()) or p.returncode > 1
     return True
 
 
