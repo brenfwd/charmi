@@ -26,6 +26,9 @@
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
 * `thread.available_parallelism()` and `thread.yield_now()`.
+* `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
+  and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
+  An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
 
 `Send` and `Sync` are not written on a type: the compiler computes them
 from its fields (raw pointers and `dyn` views are neither, a linear type is
