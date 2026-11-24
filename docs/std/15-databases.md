@@ -33,6 +33,5 @@ for try row in q.rows() { out.println("{} {}", row.column_int(0), row.column_tex
 linear `Tx` (`commit` / `rollback`, `savepoint(name)`), `set_busy_timeout(ms)`, `backup_to(&mut dest)`,
 `open_blob(table, column, rowid, writable)` for incremental blob I/O.  A SQL failure is `db.Error.Sql(e)`: `{}`
 shows SQLite's message (`sql error code 1: no such table: x`).  The ORM of `examples/orm` runs on any driver:
-`sql.Database(Schema, sqlite.Driver)`.  Schema changes over a program's life: `std.db.migrate`
-([Database migrations](27-database-migrations.md)).
+`sql.Database(Schema, sqlite.Driver)`.
 
