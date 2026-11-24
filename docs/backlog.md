@@ -7,6 +7,11 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
+  => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
+  so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
+  whose value is impossible) at least for `Cancel`.
+
 - **Inference through a wrapper constructor across modules** (M, Opus; std-serve-live): a std method
   `fn wait(self: &mut Sse, comptime T: type, sub: &mut sync.Watcher(T))` (`sync.Watcher` is the wrapper
   `pub fn Watcher(T) type { watch.Watcher(T) }`) called from another module as `sse.wait(&mut sub)` compiled with no

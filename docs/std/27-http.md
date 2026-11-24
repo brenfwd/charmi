@@ -45,9 +45,9 @@ fn live(app: &App, req: &http.Request, res: &mut http.Response) !void {
 ```
 
 `sse.wait_timeout(&mut sub, d)` gives None after `d`: the moment for a keep-alive `sse.comment("")`.  A handler
-that is not a stream (a long poll) has the same signal as `req.stop()`: `req.stop().wait_change(&mut sub)?`
-(a `Stopping` before the response started is 503), or `stop.closed()` as an arm of a `select` of its own.  A
-background task (`serve_with_task`) gets it as its `stop` parameter.
+that is not a stream (a long poll) has the same signal as `req.stop()`, a `sync.Cancel` (`http.Stop`):
+`req.stop().wait_change(&mut sub)?` (`Cancelled` before the response started is 503), or the arms
+`let _ = stop.recv() => {}, stop.closed() => ..` in a `select` of its own.  A background task (`serve_with_task`) gets it as its `stop` parameter.
 
 A database change wakes the stream with no polling: `sqlite.Conn.commits()` is a `Shared(Notify)` the connection
 wakes on each commit ([Databases](15-databases.md)).  examples/52_live_counter.charmi is a whole program.

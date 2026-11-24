@@ -38,10 +38,11 @@ import std.meta
 import std.meta.text
 import std.net
 import std.os.signal.Signal
+import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Consumer
 import std.sync.RecvError
-import std.sync.SelectArm
+import std.sync.WaitError
 import std.sync.watch.Watcher
 import std.testing
 import std.time.Duration
@@ -109,6 +110,7 @@ const STATUS_OF_ERROR = [
     ("Internal", 500u16),
     ("Unavailable", 503u16),
     ("Stopping", 503u16),  // `StreamError.Stopping`: the server is shutting down
+    ("Cancelled", 503u16),  // `sync.WaitError.Cancelled` of `req.stop().wait_change`: the same
 ]
 
 fn status_named(name: []u8) ?u16 {
@@ -251,9 +253,9 @@ pub const Request = struct {
     pub fn allocator(self: &Self) Allocator { self.alloc }
 
     /// The server's shutdown, for a handler that waits (a long poll, a stream): `stop.wait_change(&mut sub)` ends
-    /// with `Stopping` at once on SIGINT or SIGTERM, and `stop.closed()` is a `select` arm.  An SSE stream has it
+    /// with `Cancelled` at once on SIGINT or SIGTERM, and `stop.closed()` is a `select` arm (with `let _ = stop.recv()`).  An SSE stream has it
     /// built in (`Sse.wait`, and every `send` fails with `Stopping`).
-    pub fn stop(self: &Self) Stop { Stop { c: self.stop } }
+    pub fn stop(self: &Self) Stop { Cancel { c: self.stop } }
 }
 
 // The path parameters a route matched.
@@ -404,7 +406,7 @@ pub const Response = struct {
     }
 
     // The server's shutdown, as a `Stop`.
-    fn stop_signal(self: &Self) Stop { Stop { c: self.stop } }
+    fn stop_signal(self: &Self) Stop { Cancel { c: self.stop } }
 
     // -- the server's side --
 
@@ -553,7 +555,10 @@ pub const Sse = struct {
     /// Waits for the next change of `sub` (a `sync.Watcher`: a `Watch`'s or a `Notify`'s) and returns its newest
     /// value; `Stopping` at once when the server shuts down, `Closed` once the watch is closed.
     pub fn wait(self: &mut Self, comptime T: type, sub: &mut Watcher(T)) StreamError!T {
-        self.res.stop_signal().wait_change(sub)
+        match self.res.stop_signal().wait_change(sub) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(stream_error(e)),
+        }
     }
 
     /// As `wait`, giving up after `d` with None: the moment for a keep-alive `comment`.
@@ -563,7 +568,10 @@ pub const Sse = struct {
         sub: &mut Watcher(T),
         d: Duration,
     ) StreamError!?T {
-        self.res.stop_signal().change_within(T, sub, Some(d))
+        match self.res.stop_signal().wait_change_timeout(sub, d) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(stream_error(e)),
+        }
     }
 
     /// Whether the server is shutting down.
@@ -578,7 +586,15 @@ pub const Sse = struct {
     }
 }
 
-/// Why a stream, or a wait for a change, ended early (`Sse`, `Stop.wait_change`).
+// A cancelled or ended wait (`sync.Cancel.wait_change`) as a stream's error.
+fn stream_error(e: WaitError) StreamError {
+    match e {
+        WaitError.Cancelled => StreamError.Stopping,
+        WaitError.Closed => StreamError.Closed,
+    }
+}
+
+/// Why a stream, or a wait for a change, ended early (`Sse`).
 pub const StreamError = enum {
     /// The server is shutting down (SIGINT, SIGTERM, `Server.run`'s stop): return, and the connection closes.
     Stopping,
@@ -988,7 +1004,7 @@ pub const Server = linear struct {
         let stop = stop_all.consumer()
         let background = fiber.spawn(CONN_STACK, fn |task, state, stop| () {
             var t = task
-            t(state, Stop { c: stop })
+            t(state, Cancel { c: stop })
         })
         var conns = List(JoinHandle(void)).init(self.alloc)
         let opts = self.options
@@ -1037,62 +1053,10 @@ pub const Server = linear struct {
 }
 
 /// The server's shutdown, as a background task (`Server.run_with_task`, `http.serve_with_task`) or a handler
-/// (`req.stop()`) sees it.  Free and copyable; `stop.closed()` is a `select` arm that fires on shutdown.
-pub const Stop = struct {
-    c: Consumer(u8),
-
-    /// Waits for the next change of `sub` (a `sync.Watcher`) and returns its newest value; `Stopping` at once when
-    /// the server shuts down, `Closed` once the watch is closed: a long poll is `req.stop().wait_change(&mut sub)?`.
-    pub fn wait_change(self: &Self, comptime T: type, sub: &mut Watcher(T)) StreamError!T {
-        match self.change_within(T, sub, None)? {
-            Some(v) => Ok(v),
-            None => Err(StreamError.Stopping),  // no timer: not reached
-        }
-    }
-
-    /// A `select`'s arm on the shutdown (the compiler writes the call): `stop.closed() => return Ok()`.
-    pub fn select_arm(self: &mut Self) SelectArm(u8) { self.c.select_arm() }
-
-    // A change of `sub`, the shutdown, or None once `limit` passes.  The stop arm is tried first.
-    fn change_within(
-        self: &Self,
-        comptime T: type,
-        sub: &mut Watcher(T),
-        limit: ?Duration,
-    ) StreamError!?T {
-        var c = self.c
-        var stop_arm = c.select_arm()
-        var change_arm = sub.select_arm()
-        var sel = stop_arm.select(2, true)
-        change_arm.mix_into(&mut sel)
-        if limit is Some(d) { sel.timer_after(d) }
-        loop {
-            let turn = sel.turn()
-            if turn == 0 {
-                if stop_arm.recv(&mut sel) is Err(RecvError.Closed) {
-                    return Err(StreamError.Stopping)
-                }
-            } else if turn == 1 {
-                match change_arm.recv(&mut sel) {
-                    Ok(v) => return Ok(Some(v)),
-                    Err(RecvError.Closed) => return Err(StreamError.Closed),
-                    Err(_) => {},
-                }
-            } else if sel.timed_out() {
-                return Ok(None)
-            }
-        }
-    }
-
-    /// Waits `d`; false (at once, not after `d`) when the server is stopping: `while stop.sleep(d) { .. }`.
-    pub fn sleep(self: &Self, d: Duration) bool { self.c.recv_timeout(d) is Err(RecvError.Timeout) }
-
-    /// Whether the server is stopping.
-    pub fn stopping(self: &Self) bool { stopped(&self.c) }
-
-    /// Waits until the server stops.
-    pub fn wait(self: &Self) void { let _ = self.c.recv() }
-}
+/// (`req.stop()`) sees it: a `sync.Cancel`, cancelled when the server stops.  `stop.sleep(d)`, `stop.wait()`,
+/// `stop.is_cancelled()`, `stop.closed()` as a `select` arm (beside `let _ = stop.recv()`), and a long poll's `req.stop().wait_change(&mut sub)?`
+/// (`Cancelled`, a 503 before the response started).
+pub const Stop = Cancel
 
 /// The task of a server without one (`NoTask(S).run`).
 pub fn NoTask(comptime S: type) type {

@@ -132,6 +132,13 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
 
   A server's SSE stream waits on one with `sse.wait(&mut sub)`, which also
   ends at once on shutdown ([HTTP](27-http.md)).
+* `Cancel`: a free, copyable "stop now" signal for any number of fibers and
+  threads, a view of a `Channel(u8)` that is only sealed: `Cancel.of(&ch)`,
+  `c.cancel()`, `c.is_cancelled()`, `c.wait()`, `while c.sleep(d) { .. }`
+  (false at once on cancel), `c.closed() => ..` as a `select` arm (T0807
+  wants its receive arm beside it: `let _ = c.recv() => {}`, never chosen), and
+  `c.wait_change(&mut sub)` (a watch's next value, or `WaitError.Cancelled`).
+  std.http's shutdown signal (`req.stop()`, `http.Stop`) is one.
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call), on macOS its address waits;

@@ -8,17 +8,21 @@
 // 100 waiters: 100 wake-ups, every one saw 10: true
 // select: 7 103 closed
 // notify: 2 waiters woke, 3 notifications
+// cancel: sleeper woke true, select took closed, wait_change Cancelled, is_cancelled true
 import std.collections.List
 import std.fiber
 import std.fiber.JoinHandle
 import std.fiber.Scheduler
 import std.io
 import std.sync.Atomic
+import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Notify
 import std.sync.RecvError
+import std.sync.WaitError
 import std.sync.Watch
 import std.sync.Watcher
+import std.time.Duration
 
 const WAITERS: u32 = 100
 
@@ -183,9 +187,57 @@ pub fn main(env: Env) !void {
     r
 }
 
+// A sleeper (an hour at a time), a `select` and a `wait_change` on one `Cancel`, all ended by one `cancel()`.
+fn cancel(env: &Env, w: dyn io.Writer) !void {
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let c = Cancel.of(&ch)
+    var count = Watch(u64).init(0)
+    defer count.deinit()
+    defer let parked = Atomic(u32).init(0)
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    defer s.close()
+    let sleeper = s.spawn_or_defer(65536, fn |c, &parked| () bool {
+        let _ = parked.fetch_add(1, .Relaxed)
+        while c.sleep(Duration.from_secs(3600)) {}
+        true
+    })
+    let selector = s.spawn_or_defer(65536, fn |c, &parked| () bool {
+        var stop = c
+        let _ = parked.fetch_add(1, .Relaxed)
+        select {
+            let _ = stop.recv() => false,  // a `Cancel` is never sent on
+            stop.closed() => true,
+        }
+    })
+    let sub = count.subscribe()
+    let waiter = s.spawn_or_defer(65536, fn |c, sub, &parked| () bool {
+        var x = sub
+        let _ = parked.fetch_add(1, .Relaxed)
+        c.wait_change(&mut x) is Err(WaitError.Cancelled)
+    })
+    let canceller = s.spawn_or_defer(65536, fn |c, &parked| () {
+        while parked.load(.Relaxed) < 3 { fiber.yield_now() }
+        fiber.yield_now()  // each has gone on into its wait
+        c.cancel()
+    })
+    canceller.join()
+    let slept = sleeper.join()
+    let took = if selector.join() { "closed" } else { "a value" }
+    let waited = if waiter.join() { "Cancelled" } else { "a change or Closed" }
+    w.print(
+        "cancel: sleeper woke {}, select took {}, wait_change {}, is_cancelled {}\n",
+        slept,
+        took,
+        waited,
+        c.is_cancelled(),
+    )?
+    Ok()
+}
+
 fn run(env: &Env, w: dyn io.Writer) !void {
     one_thread(w)?
     many_waiters(env, w)?
     select_arms(env, w)?
-    notify(env, w)
+    notify(env, w)?
+    cancel(env, w)
 }
