@@ -56,6 +56,8 @@ test result: ok. 4 passed; 0 failed; 0 filtered out
 - `std.testing` also has `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and more,
   for helper functions outside test blocks. Each returns an error to `?`.
 - A test may take `(alloc: Allocator)` and/or `(env: Env)`. Leaks of the allocator fail the test.
+- `testing.expect_snapshot("home page", html)?` compares text with `snapshots/<file>/home page.snap` beside the
+  test; `charmi test --update-snapshots` writes the files ([std: Snapshots](../std/05-tests.md)).
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
 
 Previous: [Macros](24-macros.md) | [Index](README.md) | Next: [Benchmarks](26-benchmarks.md)
