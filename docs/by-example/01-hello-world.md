@@ -23,7 +23,8 @@ Hello, world!
 - A trailing `?` after a call passes an error up to the caller; `??` gives a default when an option is `None`.
   Both appear on every page; [Options](10-options.md) and [Errors](11-errors.md) explain them.
 - `println` formats like `fmt` (see [Formatting](09-formatting.md)) and returns an `io.IoError!void`; its `?`
-  passes a write error up.  A `!void` body that ends in a statement returns `Ok()`: no `Ok()` to write. Later pages keep the console in a variable:
+  passes a write error up.
+- A `!void` body that ends in a statement returns `Ok()` by itself: there is no `Ok()` to write. Later pages keep the console in a variable:
   `var out = env.stdout()`, then `out.println("x = {}", x)?`; `out.print(..)` writes without the newline.
   `io.println(&mut w, ..)` still exists and prints to any writer.
 - `main` may also be `pub fn main() i32` (the exit status) or `pub fn main() void` when it needs no I/O.

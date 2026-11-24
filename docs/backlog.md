@@ -107,6 +107,15 @@ Platform and tooling
 - **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`
   (as on `List`) and got N0004 with no suggestion.  Small: slice built-in methods in `sema/methods` (`check_get`'s
   family) plus an N0004 help naming `xs.get(0)`; not this lane's coercion.
+## Ergonomics review of magic-program-frame (2026-11-24)
+
+- **`env.finish()` on `env: &Env` is a bare L0106.**  "cannot move linear value `*env` out from behind a
+  reference" points at `env` but does not say the runtime finishes a borrowed `Env`.  A help special-casing a
+  `finish` release through a reference to `Env` ("delete this call, or take `env: Env`") in
+  checkers/linearity's move-out-of-borrow report; not this lane's sema.
+- **An invalid `main` signature cascades.**  `main(env: &mut Env) void { env.println(..) }` adds a T0001 on the
+  body after the T0501; the body should be checked as if `env: &Env`, or skipped (sema/entry).
+
 ## Compatibility locks after rung 1 (lane idea-compat, 2026-11-22; decision compat-locks)
 
 - **A compat error's label and notes.**  The caret label is `@compile_error_at`'s generic "the library rejects this
