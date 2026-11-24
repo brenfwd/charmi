@@ -37,10 +37,11 @@ import threading
 import time
 from collections.abc import Iterator
 
-try:
-    import slots
-except ImportError:  # imported as tests.jobserver
+if __package__:  # imported as tests.jobserver
     from tests import slots
+else:  # a script (ci.sh runs `python3 -I tests/jobserver.py`: -I leaves the script's directory off sys.path)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import slots
 
 _FD: int | None = None
 _NB_FD: int | None = None  # the same pipe, non-blocking: low-priority takes

@@ -157,8 +157,11 @@ pub fn main() void { let _ = unsafe { malloc(8) } }
         _, r = self.obj(["--static", "--c-malloc=charmi"], src)
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
+        # std.heap.gpa declares `malloc` too, and every program loads it (std.meta, for derived `deinit`s,
+        # imports it): the conflict is reported without `--c-malloc=charmi` as well.
         _, r = self.obj(["--static"], src)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
 
     @linux_host
     def test_an_own_export_of_malloc_is_still_n0002(self):
