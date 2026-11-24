@@ -35,6 +35,8 @@ import std.env.Env
 import std.fiber
 import std.fiber.JoinHandle
 import std.http
+import std.io
+import std.io.IoError
 import std.json
 import std.mem
 import std.mem.AllocError
@@ -47,6 +49,7 @@ import std.str.fmt
 import std.sync.Mutex
 import std.time.Duration
 import std.web.push
+import std.web.push_reason
 
 /// The hub's tables, version 1: the VAPID key, and one row per device (the endpoint is unique: a browser that
 /// subscribes again, or under another login, moves its row).  `audience` has no declared type: an integer
@@ -66,6 +69,12 @@ const CREATE_IF_MISSING: []u8 =
 const CONNECTION_SETUP: []u8 = "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"
 const BUSY_TIMEOUT_MS: i32 = 5000
 const KEY_NAME: []u8 = "vapid"
+// `open(env, db_path, subject, options)`.
+const OPEN_ARGS: usize = 4
+const ENV_ARG: usize = 0
+const PATH_ARG: usize = 1
+const SUBJECT_ARG: usize = 2
+const OPTIONS_ARG: usize = 3
 /// The largest subscribe body (`PushSubscription.toJSON()` is about 250 bytes; an endpoint is under 1 KiB).
 pub const SUBSCRIBE_BODY_LIMIT: usize = 4096
 /// The largest unsubscribe or status body (`{"endpoint": ".."}`).
@@ -93,6 +102,8 @@ pub const HubError = enum {
     @from(AllocError, json.WriteError) OutOfMemory,
     /// `PushOptions.roots_pem` is not a PEM of certificates.
     @from TlsRoots(CryptoError),
+    /// `subscribe_json`'s text is not a `PushSubscription.toJSON()`.
+    InvalidSubscription,
     /// The tables are missing: append `web.PUSH_STEPS` to the app's std.db.migrate plan (and run it before
     /// `open`), or open with `PushOptions { create_tables: true }`.
     TablesMissing,
@@ -100,7 +111,11 @@ pub const HubError = enum {
     NoClient,
 }
 
+/// The most kinds of failure (status and reason) a `Sent` lists; the rest are only in `failed`.
+pub const MAX_FAILURE_KINDS: usize = 4
+
 /// What a notification did.  Dropping one is a compile error (T0908): `failed` says some devices were not reached.
+/// `{}` says why: `0 of 1 delivered; 1 failed: 403 BadJwtToken (the VAPID token was refused: ..)`.
 pub const Sent = struct {
     /// Devices whose push service took the message.
     pub delivered: usize,
@@ -108,10 +123,63 @@ pub const Sent = struct {
     pub pruned: usize,
     /// Devices not reached this time (a timeout, a refused VAPID token, 413, 429, 5xx); they are kept.
     pub failed: usize,
+    // The failures by kind: the first `kinds` of the array.
+    reasons: [MAX_FAILURE_KINDS]push_reason.Failure,
+    kinds: usize,
 
     /// Why a `Sent` must be used (T0908's help).
     pub const MUST_USE: []u8 =
-        "`failed` counts devices that did not get the notification (a push service down, a refused key): log it, or `_ = ` on purpose"
+        "`failed` counts devices that did not get the notification (a push service down, a refused key): log it (`{}` of a `Sent` says why), or `_ = ` on purpose"
+
+    /// A `Sent` that reached nobody and failed nobody.
+    pub fn none() Sent {
+        let blank = push_reason.Failure {
+            status: 0,
+            reason: push_reason.FailureReason.Rejected,
+            count: 0
+        }
+        Sent { delivered: 0, pruned: 0, failed: 0, reasons: [blank] ** MAX_FAILURE_KINDS, kinds: 0 }
+    }
+
+    /// The failures grouped by status and reason (at most `MAX_FAILURE_KINDS` kinds; no endpoints in them).
+    pub fn failures(self: &Self) []push_reason.Failure {
+        self.reasons.slice(0, self.kinds) ?? &[]
+    }
+
+    // Counts one device that failed with `status` (0: no answer) and `reason`.
+    fn count_failure(self: &mut Self, status: u16, reason: push_reason.FailureReason) void {
+        self.failed +%= 1
+        for i in 0..MAX_FAILURE_KINDS {
+            if i >= self.kinds { break }
+            if self.reasons[i].status == status and self.reasons[i].reason == reason {
+                self.reasons[i].count +%= 1
+                return
+            }
+        }
+        if self.kinds < MAX_FAILURE_KINDS {
+            self.reasons[self.kinds] = push_reason.Failure {
+                status: status,
+                reason: reason,
+                count: 1
+            }
+            self.kinds +%= 1
+        }
+    }
+
+    /// `2 of 3 delivered`, then `; 1 gone` and `; 1 failed: 403 BadJwtToken (..)` when there are any.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print("{} of {} delivered", self.delivered, self.delivered +% self.pruned +% self.failed)?
+        if self.pruned > 0 { w.print("; {} gone (deleted)", self.pruned)? }
+        if self.failed > 0 {
+            w.print("; {} failed", self.failed)?
+            var sep = ": "
+            for f in self.failures() {
+                w.print("{}{}", sep, f)?
+                sep = ", "
+            }
+        }
+        Ok()
+    }
 }
 
 // One device to send to.
@@ -132,19 +200,35 @@ const Device = struct {
 // What became of one send.
 const Verdict = enum { Delivered, Gone, Failed }
 
-// A device's id and what became of the send to it.
-const Result = struct { id: i64, verdict: Verdict }
+// A device's id and what became of the send to it; for a failure the answer's status (0: none) and reason.
+const Result = struct {
+    id: i64,
+    verdict: Verdict,
+    status: u16,
+    reason: push_reason.FailureReason,
+}
 
-fn verdict_of(r: push.PushError!push.Outcome) Verdict {
-    match r {
-        Ok(.Delivered(_)) => Verdict.Delivered,
-        Ok(.Gone(_)) => Verdict.Gone,
-        Ok(.Rejected(_)) => Verdict.Failed,
+fn result_of(id: i64, r: push.PushError!push.Answer) Result {
+    let (verdict, status, reason) = match r {
+        Ok(a) => match a.outcome {
+            .Delivered(_) => (Verdict.Delivered, 0u16, a.reason),
+            .Gone(_) => (Verdict.Gone, 0u16, a.reason),
+            .Rejected(code) => (Verdict.Failed, code, a.reason),
+        },
         // An endpoint or keys no push can ever use: as gone as a 410.
-        Err(push.PushError.InvalidEndpoint) => Verdict.Gone,
-        Err(push.PushError.InvalidSubscriptionKey) => Verdict.Gone,
-        Err(_) => Verdict.Failed,
+        Err(push.PushError.InvalidEndpoint) => (
+            Verdict.Gone,
+            0u16,
+            push_reason.FailureReason.Rejected,
+        ),
+        Err(push.PushError.InvalidSubscriptionKey) => (
+            Verdict.Gone,
+            0u16,
+            push_reason.FailureReason.Rejected,
+        ),
+        Err(_) => (Verdict.Failed, 0u16, push_reason.FailureReason.Unreachable),
     }
+    Result { id: id, verdict: verdict, status: status, reason: reason }
 }
 
 /// The body of `DELETE {prefix}/subscribe` and `POST {prefix}/status`.
@@ -183,7 +267,25 @@ pub fn Push(comptime A: type) type {
         /// The hub on the SQLite database at `db_path` (the app's own file; `":memory:"` in a test), sending as
         /// `subject` (a `mailto:` or `https:` contact for the push services).  The VAPID key is the one stored
         /// there, made and stored on the first open, unless `options.vapid_key` gives it.
-        pub fn open(env: &Env, db_path: []u8, subject: []u8, options: PushOptions) HubError!Self {
+        ///
+        /// A literal `subject` Apple's push service would refuse (`mailto:me@localhost`: it needs a domain with a dot,
+        /// not localhost or .local) is a compile error; a run-time one is `PushError.InvalidSubject`.
+        pub fn open(comptime args: ..Ast(.Expr)) Tokens {
+            if args.len == OPEN_ARGS { check_subject_literal(args[SUBJECT_ARG]) }
+            let env = args[ENV_ARG]
+            let db_path = args[PATH_ARG]
+            let subject = args[SUBJECT_ARG]
+            let options = args[OPTIONS_ARG]
+            quote { Self.open_with(($env), ($db_path), ($subject), ($options)) }
+        }
+
+        /// `open` as a plain function (no compile-time check of a literal subject).
+        pub fn open_with(
+            env: &Env,
+            db_path: []u8,
+            subject: []u8,
+            options: PushOptions,
+        ) HubError!Self {
             Ok(Self { hub: Hub.open(env, db_path, subject, options)? })
         }
 
@@ -197,6 +299,14 @@ pub fn Push(comptime A: type) type {
         pub fn subscribe(self: &Self, audience: &A, sub: &push.Subscription) HubError!void {
             defer let key = key_of(A, audience, self.hub.env.allocator())?
             self.hub.subscribe(&key, sub)
+        }
+
+        /// `subscribe` for the JSON text a page posts (`PushSubscription.toJSON()`), checked by the hub's own policy:
+        /// `PushOptions.send.allow` (a test's `PushTestService.options()` allows its loopback devices, which
+        /// `push.Subscription.from_json` never does): `hub.subscribe_json(&who, dev.subscription.as_bytes())?`.
+        pub fn subscribe_json(self: &Self, audience: &A, text: []u8) HubError!void {
+            defer let sub = decode_subscription(self.hub.env.allocator(), text)?
+            self.subscribe(audience, &sub)
         }
 
         /// Forgets the device at `endpoint` if it belongs to `audience`; whether there was one.
@@ -275,28 +385,14 @@ pub fn Push(comptime A: type) type {
             http.server.Route(Handler(Self, A, F, audience_of, Verb.Status)),
         ) {
             comptime check_audience_of(A, F)
+            const R = Routing(Self, A, F, audience_of)
             const SUBSCRIBE = text.concat(prefix, "/subscribe")
             (
-                route_of(
-                    Handler(Self, A, F, audience_of, Verb.Key),
-                    "GET",
-                    text.concat(prefix, "/key"),
-                    None,
-                ),
-                route_of(
-                    Handler(Self, A, F, audience_of, Verb.Subscribe),
-                    "POST",
-                    SUBSCRIBE,
-                    Some(SUBSCRIBE_BODY_LIMIT),
-                ),
-                route_of(
-                    Handler(Self, A, F, audience_of, Verb.Unsubscribe),
-                    "DELETE",
-                    SUBSCRIBE,
-                    Some(ENDPOINT_BODY_LIMIT),
-                ),
-                route_of(
-                    Handler(Self, A, F, audience_of, Verb.Status),
+                R.route(Verb.Key, "GET", text.concat(prefix, "/key"), None),
+                R.route(Verb.Subscribe, "POST", SUBSCRIBE, Some(SUBSCRIBE_BODY_LIMIT)),
+                R.route(Verb.Unsubscribe, "DELETE", SUBSCRIBE, Some(ENDPOINT_BODY_LIMIT)),
+                R.route(
+                    Verb.Status,
                     "POST",
                     text.concat(prefix, "/status"),
                     Some(ENDPOINT_BODY_LIMIT),
@@ -371,9 +467,7 @@ const Hub = linear struct {
             &[],
         )?
         if tables != 2 { return Err(HubError.TablesMissing) }
-        if not (mem.starts_with(u8, subject, "mailto:") or mem.starts_with(u8, subject, "https:")) {
-            return Err(HubError.Push(push.PushError.InvalidSubject))
-        }
+        push.check_subject(subject)?
         let keys = match options.vapid_key {
             Some(secret) => key_of_text(secret.expose())?,
             None => stored_key(env, &mut conn)?,
@@ -470,12 +564,12 @@ const Hub = linear struct {
         defer let devices = self.load(key)?
         defer var results = List(Result).init(alloc)
         self.send_all(devices.as_slice(), payload.as_slice(), &mut results)?
-        var sent = Sent { delivered: 0, pruned: 0, failed: 0 }
+        var sent = Sent.none()
         for r in results.iter() {
             match r.verdict {
                 .Delivered => { sent.delivered +%= 1 },
                 .Gone => { sent.pruned +%= 1 },
-                .Failed => { sent.failed +%= 1 },
+                .Failed => { sent.count_failure(r.status, r.reason) },
             }
         }
         self.record(results.as_slice())?
@@ -545,12 +639,10 @@ const Hub = linear struct {
             var lost = false
             for dev in devices.slice(start, end) ?? &[] {
                 let one = fn |sender, dev, payload, opts| () Result {
-                    Result {
-                        id: dev.id,
-                        verdict: verdict_of(
-                            sender.send_to(dev.endpoint.as_bytes(), &dev.keys, payload, opts)
-                        )
-                    }
+                    result_of(
+                        dev.id,
+                        sender.send_to_answer(dev.endpoint.as_bytes(), &dev.keys, payload, opts),
+                    )
                 }
                 let done = match fiber.spawn(http.server.CONN_STACK, one) {
                     Ok(h) => match running.try_push(h) {
@@ -605,6 +697,20 @@ const Hub = linear struct {
         let Hub { env: _, conn, sender, options: _ } = self
         sender.deinit()
         conn.into_inner().close()
+    }
+}
+
+// Routes of the hub `Self` (audiences `A`, audience function `audience_of`): `route(verb, method, pattern, limit)`.
+fn Routing(comptime Self: type, comptime A: type, comptime F: type, comptime audience_of: F) type {
+    struct {
+        pub fn route(
+            comptime verb: Verb,
+            comptime method: []u8,
+            comptime pattern: []u8,
+            limit: ?usize,
+        ) http.server.Route(Handler(Self, A, F, audience_of, verb)) {
+            route_of(Handler(Self, A, F, audience_of, verb), method, pattern, limit)
+        }
     }
 }
 
@@ -828,6 +934,35 @@ fn check_note_literal(comptime note: Ast(.Expr)) void {
             "this notification's texts are longer than one push can carry (3,993 bytes of JSON)",
             "shorten the body; a long text belongs on the page the notification opens (`url`)",
         )
+    }
+}
+
+// The subscription in `text` (`PushSubscription.toJSON()`), not checked against any endpoint policy.
+fn decode_subscription(alloc: Allocator, text: []u8) HubError!push.Subscription {
+    match json.decode_text(push.Subscription, alloc, text) {
+        Ok(sub) => Ok(sub),
+        Err(_) => Err(HubError.InvalidSubscription),
+    }
+}
+
+// A string literal `subject` in the call must be one push services accept (`push.subject_problem`).
+fn check_subject_literal(comptime subject: Ast(.Expr)) void {
+    for t in subject.to_tokens() {
+        match t {
+            .Token(lit) => {
+                if lit.kind == .Str {
+                    let value = lit.text.slice(1, lit.text.len -% 1) ?? ""
+                    if push_reason.subject_problem(value) is Some(why) {
+                        @compile_error_at(
+                            lit.span,
+                            "this VAPID subject would be refused by push services",
+                            why,
+                        )
+                    }
+                }
+            },
+            .Group(_) => {},
+        }
     }
 }
 
