@@ -96,3 +96,24 @@ public internet), `InvalidUrl` (a notification `url` of another origin), `Invali
 subject must be a `mailto:` or `https:` URL), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
 `Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome`.
 
+**In the browser.**  `/_web/client.js` (the snippet std.web injects into `index.html`) has `charmi.push`, and
+`web.typescript(..)` declares it (`window.charmi.push`).  The routes are the ones `push.routes(prefix, ..)` mounts
+(default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`); every call takes an optional `prefix`.
+
+```js
+const state = await charmi.push.state()          // "unsupported" | "needs-install" | "denied" | "off" | "on"
+button.onclick = () => charmi.push.enable()      // from a click: asks permission, subscribes, tells the server
+await charmi.push.disable()                      // unsubscribes and tells the server
+```
+
+`enable` is idempotent: a subscription made with another server key is dropped and made again.  `state` is `"on"` only
+when the subscription uses the server's current key.  On iPhone and iPad, Safari allows Push only from a Home Screen
+app: outside one `state()` is `"needs-install"` and `charmi.push.installHint()` is the text to show ("tap Share, then
+Add to Home Screen").  Keep the button hidden for `"unsupported"` and explain `"denied"` (the browser's settings).
+
+**In your own service worker** (workbox, vite-plugin-pwa), `importScripts("/_web/push-sw.js")` adds the handlers
+`web.pwa`'s generated worker has (one copy): `push` shows a `push.Notification` (title, body, url, tag, icon, badge,
+data), `notificationclick` focuses a window of the app on `url` or opens it (same-origin paths only), and
+`pushsubscriptionchange` subscribes again and POSTs the new subscription to the prefix `enable` used.  The prefix is
+kept in the `charmi-push` cache, which a worker must not delete on activate.
+

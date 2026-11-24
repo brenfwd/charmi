@@ -114,6 +114,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
             _ = res.header("X-Content-Type-Options", "nosniff")  // every answer: no type sniffing
             let path = site_path(req)
             if path == "_web/client.js" { return serve_client(req, res) }
+            if path == "_web/push-sw.js" { return serve_script(res, pwa.PUSH_SW_JS) }
             if path == "_web/reload" {
                 let id = build_id(d)
                 return stream_build(req, res, &id)
@@ -255,8 +256,13 @@ fn tag_listed(list: []u8, etag: []u8) bool {
 }
 
 fn serve_client(req: &http.Request, res: &mut http.Response) !void {
+    serve_script(res, CLIENT_JS)
+}
+
+// A script of std.web's own (`/_web/..`): revalidated, as the client is.
+fn serve_script(res: &mut http.Response, js: []u8) !void {
     _ = res.header("Cache-Control", REVALIDATE)
-    res.bytes("text/javascript; charset=utf-8", CLIENT_JS)
+    res.bytes("text/javascript; charset=utf-8", js)
     Ok()
 }
 
@@ -383,6 +389,64 @@ pub const CLIENT_JS: []u8 =
     \\    es.addEventListener("build", (e) => seen(e.data));
     \\    return es;
     \\  };
+    \\  // charmi.push: the browser side of web.Push (routes at `prefix`).  The prefix is kept in a cache for the service worker.
+    \\  const PUSH = "/api/push";
+    \\  const ios = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    \\  const standalone = () => navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+    \\  const keyBytes = (text) => {
+    \\    const b64 = text.replace(/-/g, "+").replace(/_/g, "/");
+    \\    return Uint8Array.from(atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+    \\  };
+    \\  const sameKey = (buf, bytes) => !!buf && buf.byteLength === bytes.length && new Uint8Array(buf).every((x, i) => x === bytes[i]);
+    \\  const serverKey = async (prefix) => {
+    \\    const r = await fetch(prefix + "/key", { credentials: "same-origin" });
+    \\    if (!r.ok) throw new Error("push: " + prefix + "/key answered " + r.status);
+    \\    return keyBytes((await r.json()).key);
+    \\  };
+    \\  const send = async (method, prefix, body) => {
+    \\    const r = await fetch(prefix + "/subscribe", {
+    \\      method, credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    \\    });
+    \\    if (!r.ok) throw new Error("push: " + method + " " + prefix + "/subscribe answered " + r.status);
+    \\  };
+    \\  const supported = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+    \\  const current = async () => {
+    \\    const reg = await navigator.serviceWorker.getRegistration();
+    \\    return reg ? reg.pushManager.getSubscription() : null;
+    \\  };
+    \\  const webPush = {
+    \\    async state(prefix = PUSH) {
+    \\      if (!supported()) return ios() && !standalone() ? "needs-install" : "unsupported";
+    \\      if (Notification.permission === "denied") return "denied";
+    \\      const sub = await current();
+    \\      if (!sub) return "off";
+    \\      try { return sameKey(sub.options.applicationServerKey, await serverKey(prefix)) ? "on" : "off"; } catch { return "off"; }
+    \\    },
+    \\    // Call it from a click: the permission prompt needs the gesture, so nothing is awaited before it.
+    \\    async enable(prefix = PUSH) {
+    \\      if (!supported()) throw new Error("push: " + (ios() && !standalone() ? webPush.installHint() : "not supported here"));
+    \\      if ((await Notification.requestPermission()) !== "granted") return webPush.state(prefix);
+    \\      const reg = await navigator.serviceWorker.ready;
+    \\      const key = await serverKey(prefix);
+    \\      let sub = await reg.pushManager.getSubscription();
+    \\      if (sub && !sameKey(sub.options.applicationServerKey, key)) { await sub.unsubscribe(); sub = null; }
+    \\      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    \\      try { await send("POST", prefix, sub.toJSON()); } catch (e) { await sub.unsubscribe(); throw e; }
+    \\      await (await caches.open("charmi-push")).put("/_web/push-prefix", new Response(prefix));
+    \\      return "on";
+    \\    },
+    \\    async disable(prefix = PUSH) {
+    \\      const sub = supported() ? await current() : null;
+    \\      if (sub) {
+    \\        await send("DELETE", prefix, { endpoint: sub.endpoint });
+    \\        await sub.unsubscribe();
+    \\      }
+    \\      return "off";
+    \\    },
+    \\    installHint() {
+    \\      return "To get notifications on an iPhone or iPad, tap Share, then Add to Home Screen, and open the app from the Home Screen.";
+    \\    },
+    \\  };
     \\  window.charmi = {
     \\    beforeReload: null,
     \\    get build() { return build; },
@@ -393,6 +457,7 @@ pub const CLIENT_JS: []u8 =
     \\      if (onResync) es.addEventListener("resync", () => onResync());
     \\      return es;
     \\    },
+    \\    push: webPush,
     \\  };
     \\  // a refused stream (a 503: the server is full) is closed for good: open it again later
     \\  const watch = () => {
