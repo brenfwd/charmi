@@ -107,11 +107,37 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   }
   msg.deinit()
   ```
+* `Watch(T)`: the latest value of a copyable `T` that any number of fibers
+  and threads wait on for a change (Go's `sync.Cond` with the value, Tokio's
+  `watch`).  `Watch(T).init(x)`; `w.set(x)`, `w.update(f)` (in place, under
+  its lock), `w.touch()` (a change with no new value) wake every waiter;
+  `w.get()`, `w.version()`, `w.close()`.  A waiter is a copyable view,
+  `var sub = w.subscribe()`: `sub.recv()` waits for a change made since it
+  last looked and gives the newest value, so changes made while it was busy
+  wake it once (it never queues); `try_recv`, `recv_timeout`, `recv_until`,
+  `sub.get()` (a look that does not count as seen), `sub.has_changed()`,
+  `for v in &mut sub` until `close`.  A view is a `select` arm:
+  `let v = sub.recv() => ..`, `sub.closed() => ..`.  `Notify` is the same
+  with no value: `n.notify()` wakes every `n.subscribe()` view (a database
+  commit: `sqlite.Conn.commits()`).
+
+  ```charmi
+  var count = Watch(u64).init(0)
+  defer count.deinit()
+  var sub = count.subscribe()
+  count.set(1)                       // any fiber or thread
+  count.update(fn (n: &mut u64) { *n +%= 1 })
+  let now = sub.recv()?              // 2: both changes, one wake-up
+  ```
+
+  A server's SSE stream waits on one with `sse.wait(&mut sub)`, which also
+  ends at once on shutdown ([HTTP](27-http.md)).
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call), on macOS its address waits;
 the process allocator behind `env.allocator()` is thread-safe (the
 platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
 per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and
-examples/38_sync_channel.charmi.
+examples/38_sync_channel.charmi; `Watch` with many waiters and in a `select`:
+tests/run/sync_watch.charmi.
 

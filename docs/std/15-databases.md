@@ -35,3 +35,10 @@ linear `Tx` (`commit` / `rollback`, `savepoint(name)`), `set_busy_timeout(ms)`, 
 shows SQLite's message (`sql error code 1: no such table: x`).  The ORM of `examples/orm` runs on any driver:
 `sql.Database(Schema, sqlite.Driver)`.
 
+Watching for changes: `conn.commits()?` is a `Shared(Notify)` the connection wakes on each commit it makes (each
+write outside a transaction, each `COMMIT`; not a rollback or a read), so a live view waits on
+`commits.get().subscribe()` instead of polling (an SSE stream: `sse.wait(&mut sub)`, [HTTP](27-http.md)).  Every
+call is a handle to the same one; `close` unhooks it.  A waiter on another thread may wake before the commit is
+visible, so read under the connection's lock.  Commits of other connections or processes do not wake it:
+`conn.data_version()?` (`PRAGMA data_version`) changes when one has committed.
+

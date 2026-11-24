@@ -26,6 +26,8 @@ import std.mem.AllocError
 import std.mem.Allocator
 import std.sqlite3 as c
 import std.str.String
+import std.sync.Notify
+import std.sync.Shared
 
 pub const Error = db.Error
 pub const Constraint = db.Constraint
@@ -97,6 +99,14 @@ fn transient() Destructor {
         // SAFETY: SQLITE_TRANSIENT is the sentinel address -1 (64-bit all-ones pointer), never called, only compared.
         unsafe { @bit_cast(Destructor, u64.MAX) }
     }
+}
+
+// The commit hook of `Conn.commits`: wakes the connection's `Notify`; 0 lets the commit go on.
+extern "c" fn wake_on_commit(arg: ?*mut u8) i32 {
+    let Some(a) = arg else { return 0 }
+    // SAFETY: `arg` is the connection's `Notify`, live while the hook is set (`Conn.commits`).
+    unsafe { (*@bit_cast(*Notify, a)).notify() }
+    0
 }
 
 fn dbp(h: usize) *mut c.sqlite3 {
@@ -468,6 +478,8 @@ fn bind_all(st: &mut Stmt, @noescape params: []db.Value) Error!void {
 pub const Conn = @satisfies(db.Conn) linear struct {
     h: usize,
     cache: List(Cached),
+    // The `Notify` its commit hook wakes (`commits()`).
+    commits: ?Shared(Notify),
     /// The allocator rows' strings and statement keys are made on.
     pub alloc: Allocator,
 
@@ -507,18 +519,61 @@ pub const Conn = @satisfies(db.Conn) linear struct {
         }
         // SAFETY: `h` is open.
         let _ = unsafe { c.sqlite3_extended_result_codes(dbp(h), 1) }
-        Ok(Conn { h: h, cache: List(Cached).init(alloc), alloc: alloc })
+        Ok(Conn { h: h, cache: List(Cached).init(alloc), commits: None, alloc: alloc })
     }
 
     /// Finalizes the cached statements and closes the connection.
     @release
     pub fn close(self: Self) void {
-        let Self { h, cache, alloc: _ } = self
+        let Self { h, cache, commits, alloc: _ } = self
         let empty = for e in cache.drain() { drop_cached(e) }
         empty.free_empty()
         // SAFETY: `h` is open, and nothing uses it after this.
         let _ = unsafe { c.sqlite3_close_v2(dbp(h)) }
+        // the hook went with the connection: its `Notify` may go now
+        if commits is Some(n) { n.deinit() }
     }
+
+    /// A `Notify` this connection wakes on every commit it makes (each write outside a transaction, each
+    /// `Tx.commit`): a live view waits on it instead of polling.  Each call is one more handle to the same one:
+    ///
+    ///     let commits = conn.commits()?          // keep it in the server's state
+    ///     defer commits.deinit()
+    ///     var sub = commits.get().subscribe()
+    ///     sub.recv()?                            // after the next commit
+    ///
+    /// The hook runs as SQLite commits: a fiber waiting on the same thread runs once the commit is done, but a
+    /// waiter on another thread may look before it is visible, so read under the connection's lock.  Commits of
+    /// other connections and processes do not wake it: compare `data_version()` for those.
+    pub fn commits(self: &mut Self) Error!Shared(Notify) {
+        let n = match mem.take(Shared(Notify), &mut self.commits) {
+            Some(n) => n,
+            None => self.hook_commits()?,
+        }
+        let back = n.clone()
+        let was = mem.replace(?Shared(Notify), &mut self.commits, Some(n))
+        if was is Some(w) { w.deinit() }  // None: it was taken above
+        Ok(back)
+    }
+
+    // A new `Notify` and the commit hook that wakes it.
+    fn hook_commits(self: &mut Self) Error!Shared(Notify) {
+        let n = match Shared(Notify).new(self.alloc, Notify.init()) {
+            Ok(n) => n,
+            Err(_) => return Err(Error.OutOfMemory),
+        }
+        // SAFETY: the `Notify` lives in `n`'s block, which the connection holds (`commits`) until `close` has
+        // closed the connection, and the hook with it.
+        unsafe {
+            let at = @bit_cast(*mut u8, n.get() as *Notify)
+            let _ = c.sqlite3_commit_hook(dbp(self.h), Some(wake_on_commit), at)
+        }
+        Ok(n)
+    }
+
+    /// `PRAGMA data_version`: a number that changes whenever another connection (or process) commits to the
+    /// database; this connection's own commits do not change it.  Compare two readings to see whether to look again.
+    pub fn data_version(self: &mut Self) Error!i64 { self.scalar(i64, "PRAGMA data_version", &[]) }
 
     /// Runs `sql`, a statement (or several) that returns no rows: DDL and transaction control.
     pub fn exec(self: &mut Self, @noescape sql: []u8) Error!void {

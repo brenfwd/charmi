@@ -7,6 +7,13 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **Inference through a wrapper constructor across modules** (M, Opus; std-serve-live): a std method
+  `fn wait(self: &mut Sse, comptime T: type, sub: &mut sync.Watcher(T))` (`sync.Watcher` is the wrapper
+  `pub fn Watcher(T) type { watch.Watcher(T) }`) called from another module as `sse.wait(&mut sub)` compiled with no
+  T0004 and ran wrong (the wait returned at once, every time); the same call to a method declared in the caller's
+  file is T0004.  Repro: in std/http/server.charmi change `import std.sync.watch.Watcher` to
+  `import std.sync.Watcher`, then `./x try run tests/run/http_live.charmi` loops on `data: 0`.
+
 - **`?comptime_int`** (S, Sonnet): `==` is T0006 and `x is Some(5)` is T0001 (`sema/pattern.charmi` `int_pattern` has no `ComptimeInt` arm).  Repro: `const A: ?comptime_int = Some(5)`; `comptime if A is Some(5) { .. }`.
 - **P0001 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P0001 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
 - **Shadowed import alias** (S, Sonnet; 8zb): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N0001 today).

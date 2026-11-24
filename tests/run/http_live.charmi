@@ -1,0 +1,215 @@
+// std.http live updates and limits on loopback: a Server-Sent Events handler that sends a `sync.Watch`'s value
+// and waits for its next change (`sse.wait`), a long poll that waits on a `sync.Notify` nothing notifies
+// (`req.stop().wait_change`), and a shutdown that ends both at once with `Stopping` (they would wait forever otherwise: the server returns only
+// once every handler has).  Then body limits: the server's own (`Options.limits.body`, 16 bytes here) and a route's
+// `max_body`, for a Content-Length body and a chunked one.  Every step is ordered by reads, counters and joins.
+// expect-output:
+// small 10: [200 OK]
+// small 20: [413 Content Too Large]
+// big 20: [200 OK]
+// big 20 chunked: [200 OK]
+// big 100: [413 Content Too Large]
+// big 100 chunked: [413 Content Too Large]
+// live stream saw 0 then 1
+// poll: [503 Service Unavailable]
+// live stream ended by the stop: true
+// stopped
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.InboxSender
+import std.fiber.Scheduler
+import std.http
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.sync.Atomic
+import std.sync.Notify
+import std.sync.Watch
+
+const STACK: usize = 262144
+
+const App = linear struct {
+    count: Watch(u64),
+    // Never notified: a long poll on it ends only with the shutdown.
+    quiet: Notify,
+    // Long polls parked in their handler.
+    polls: Atomic(u32),
+
+    pub fn deinit(self: Self) void {
+        let App { count, quiet, polls } = self
+        count.deinit()
+        quiet.deinit()
+        polls.deinit()
+    }
+}
+
+fn live(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    var sse = res.sse()?
+    var sub = app.count.subscribe()
+    var n = sub.get()
+    loop {
+        sse.send_json("count", u64, &n)?
+        n = sse.wait(&mut sub)?
+    }
+}
+
+fn poll(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    var sub = app.quiet.subscribe()
+    let _ = app.polls.fetch_add(1, .Relaxed)
+    let n = req.stop().wait_change(&mut sub)?
+    res.json(&n)
+    Ok()
+}
+
+fn echo(req: &http.Request, res: &mut http.Response) !void {
+    res.bytes("application/octet-stream", req.body)
+    Ok()
+}
+
+const ROUTES = (
+    http.get("/live", live),
+    http.get("/poll", poll),
+    http.post("/small", echo),
+    http.post("/big", echo).max_body(64),
+)
+
+// Sends `bytes` on one connection, half-closes, and prints the status lines that came back.
+fn raw(env: &Env, addr: SocketAddr, label: []u8, bytes: []u8, w: Stdout) void {
+    let Ok(c) = fiber.connect(env.net(), addr) else {
+        _ = w.print("{}: connect failed\n", label)
+        return
+    }
+    var conn = c
+    defer conn.close()
+    if conn.write_all(bytes) is Err(_) { return }
+    var buf: [4096]u8 = [0u8] ** 4096
+    let n = read_until(&mut conn, &mut buf, 0, "")
+    let all: []u8 = &buf
+    var text = all.slice(0, n) ?? ""
+    _ = w.print("{}:", label)
+    while mem.index_of_slice(text, "HTTP/1.1 ") is Some(at) {
+        let line = text.slice(at, text.len) ?? ""
+        let end = mem.index_of(line, b'\r') ?? line.len
+        _ = w.print(" [{}]", line.slice(9, end) ?? "")
+        text = line.slice(end, line.len) ?? ""
+    }
+    _ = w.print("\n")
+}
+
+// Reads into `buf` past `n` until it holds `want` (never, for ""), the connection ends or the buffer is full: the
+// bytes held.
+fn read_until(conn: &mut fiber.Conn, buf: &mut [4096]u8, n: usize, want: []u8) usize {
+    var have = n
+    loop {
+        let seen: []u8 = buf
+        if want.len > 0 and mem.index_of_slice(seen.slice(0, have) ?? "", want).is_some() {
+            return have
+        }
+        let all: []mut u8 = buf
+        let room = all.slice_mut(have, 4096) ?? return have
+        let got = conn.read(room).ok() ?? return have
+        if got == 0 { return have }
+        have +%= got
+    }
+}
+
+// Opens the live stream, sees the first value, changes it, sees the change, then stops the server once the long
+// poll is parked too; returns once the server has closed the stream.
+fn watcher(env: &Env, addr: SocketAddr, app: &App, stop: &InboxSender(Signal), w: Stdout) bool {
+    let Ok(c) = fiber.connect(env.net(), addr) else { return false }
+    var conn = c
+    defer conn.close()
+    if conn.write_all("GET /live HTTP/1.1\r\nHost: x\r\n\r\n").is_err() { return false }
+    var buf: [4096]u8 = [0u8] ** 4096
+    var n = read_until(&mut conn, &mut buf, 0, "data: 0\n")
+    app.count.set(1)
+    n = read_until(&mut conn, &mut buf, n, "data: 1\n")
+    let seen: []u8 = &buf
+    let both = mem.index_of_slice(seen.slice(0, n) ?? "", "data: 1\n").is_some()
+    _ = w.print("live stream saw 0 then {}\n", if both { "1" } else { "nothing" })
+    while app.polls.load(.Relaxed) < 1 { fiber.yield_now() }
+    _ = stop.try_send(Signal.Terminate)
+    let _ = read_until(&mut conn, &mut buf, n, "")  // only the end of the stream ends it
+    true
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var app = App { count: Watch(u64).init(0), quiet: Notify.init(), polls: Atomic(u32).init(0) }
+    defer app.deinit()
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var opts = http.Options.default()
+    opts.limits.body = 16
+    var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, ROUTES, &mut rx)
+    })
+
+    let limits = sched.spawn_or_defer(STACK, fn |env, addr, w| () {
+        raw(
+            env,
+            addr,
+            "small 10",
+            "POST /small HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            w,
+        )
+        raw(
+            env,
+            addr,
+            "small 20",
+            "POST /small HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\n\r\n01234567890123456789",
+            w,
+        )
+        raw(
+            env,
+            addr,
+            "big 20",
+            "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 20\r\nConnection: close\r\n\r\n01234567890123456789",
+            w,
+        )
+        raw(
+            env,
+            addr,
+            "big 20 chunked",
+            "POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+            w,
+        )
+        raw(env, addr, "big 100", "POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n", w)
+        raw(
+            env,
+            addr,
+            "big 100 chunked",
+            "POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n",
+            w,
+        )
+    })
+    limits.join()
+
+    let poller = sched.spawn_or_defer(STACK, fn |env, addr, w| () {
+        raw(env, addr, "poll", "GET /poll HTTP/1.1\r\nHost: x\r\n\r\n", w)
+    })
+    let streamer = sched.spawn_or_defer(STACK, fn |env, addr, &app, stop, w| () bool {
+        watcher(env, addr, &app, &stop, w)
+    })
+    let ended = streamer.join()
+    poller.join()
+    server.join()
+    w.print("live stream ended by the stop: {}\n", ended)?
+    w.print("stopped\n")?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
