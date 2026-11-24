@@ -116,5 +116,36 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(self.remote_lines(lines), (True, 1))
 
 
+class HostEvictionTests(unittest.TestCase):
+    def test_a_running_lane_is_never_evicted(self):
+        # tools/machost_offload_host.sh with a zero cap: the idle lane goes, the one whose run is live stays (a lane
+        # evicted mid-run lost its build/ and its run, 2026-11-24)
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            offload = os.path.join(home, "charmi-ci", "offload")
+            for lane in ("idle", "busy"):
+                os.makedirs(os.path.join(offload, lane))
+                with open(os.path.join(offload, lane, "data"), "wb") as f:
+                    f.write(b"x" * 65536)
+                open(os.path.join(offload, lane, ".last-used"), "w").close()
+            with open(os.path.join(offload, "busy", ".running"), "w") as f:
+                f.write(str(os.getpid()))
+            os.utime(os.path.join(offload, "busy", ".last-used"), (1, 1))  # the oldest
+            fake = os.path.join(home, "bin")
+            os.makedirs(fake)
+            with open(os.path.join(fake, "uv"), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")  # the charmc build fails: the script stops after the eviction
+            os.chmod(os.path.join(fake, "uv"), 0o755)
+            env = {**os.environ, "HOME": home, "PATH": fake + os.pathsep + os.environ["PATH"]}
+            with open(remote.HOST_SCRIPT, "rb") as script:
+                out = subprocess.run(["bash", "-s", "new", "60", "0", "q", "test", "m"], stdin=script, env=env,
+                                     capture_output=True, text=True, timeout=60).stdout
+            self.assertIn("offload: evicting " + os.path.join(offload, "idle"), out)
+            self.assertFalse(os.path.exists(os.path.join(offload, "idle")))
+            self.assertTrue(os.path.exists(os.path.join(offload, "busy", "data")), out)
+            self.assertIn("offload: REFUSED", out)
+            self.assertFalse(os.path.exists(os.path.join(offload, "new", ".running")))
+
+
 if __name__ == "__main__":
     unittest.main()
