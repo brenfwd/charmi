@@ -62,6 +62,10 @@ each address is checked, and the connection goes to an address that passed.  Eac
 default) is resolved and checked the same way, and a hop to another origin drops `Authorization`, `Cookie` and
 `Proxy-Authorization`.  An address no policy allows is `FetchError.Blocked(addr)`.
 
+A fetch is safe without any option: `allow` defaults to `Policy.public_only()` (a loopback or LAN target is `Blocked`:
+say `allow: http.Policy.loopback_only()`, `http.Policy.lan_only()` or `http.Policy.any()`), `body_limit` to 16 MiB (a
+larger body is `FetchError.TooLarge`: raise `body_limit`) and `deadline` to 60 s for the whole fetch (`None`: no limit).
+
 | Policy | Allows |
 |---|---|
 | `Policy.public_only()` | global unicast addresses: for user-supplied URLs |
