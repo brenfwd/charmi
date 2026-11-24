@@ -32,6 +32,13 @@ for try row in q.rows() { out.println("{} {}", row.column_int(0), row.column_tex
 `Conn.statement(sql)` is the cached form (one prepared statement per SQL text, finalized by `close`), `begin()` a
 linear `Tx` (`commit` / `rollback`, `savepoint(name)`), `set_busy_timeout(ms)`, `backup_to(&mut dest)`,
 `open_blob(table, column, rowid, writable)` for incremental blob I/O.  A SQL failure is `db.Error.Sql(e)`: `{}`
-shows SQLite's message (`sql error code 1: no such table: x`).  The ORM of `examples/orm` runs on any driver:
-`sql.Database(Schema, sqlite.Driver)`.
+shows SQLite's message (`sql error code 1: no such table: x`).  Typed, compile-time-checked SQL over any driver is
+`std.db.orm` ([its chapter](30-typed-sql.md)): `orm.Database(Schema, sqlite.Driver)`.
+
+Watching for changes: `conn.commits()?` is a `Shared(Notify)` the connection wakes on each commit it makes (each
+write outside a transaction, each `COMMIT`; not a rollback or a read), so a live view waits on
+`commits.get().subscribe()` instead of polling (an SSE stream: `sse.wait(&mut sub)`, [HTTP](29-http.md)).  Every
+call is a handle to the same one; `close` unhooks it.  A waiter on another thread may wake before the commit is
+visible, so read under the connection's lock.  Commits of other connections or processes do not wake it:
+`conn.data_version()?` (`PRAGMA data_version`) changes when one has committed.
 
