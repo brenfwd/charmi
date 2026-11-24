@@ -1,0 +1,500 @@
+// std.url.parser: the WHATWG URL Standard's basic URL parser (section 4.4) without a state override, written as
+// one function per group of states.  It fills a `Parts`; std.url serializes it.  The input was trimmed of leading
+// and trailing controls and spaces and stripped of tabs and newlines first (`clean`).
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.url.host
+import std.url.host.EncodeSet
+import std.url.host.HostKind
+import std.url.host.UrlError
+
+/// A parsed URL's components, each already percent-encoded as the standard serializes it.
+pub const Parts = linear struct {
+    /// Lower-case, without the `:`.
+    pub scheme: List(u8),
+    pub username: List(u8),
+    pub password: List(u8),
+    /// The host's serialization (`[::1]` for IPv6); empty for `HostKind.None` and `HostKind.Empty`.
+    pub host: List(u8),
+    pub host_kind: HostKind,
+    /// None for no port and for the scheme's default port.
+    pub port: ?u16,
+    /// `/a/b` (each segment after a `/`), or the opaque path when `opaque`.
+    pub path: List(u8),
+    /// The path is opaque (`mailto:x`, `data:,x`): no segments, no host.
+    pub opaque: bool,
+    pub query: List(u8),
+    pub has_query: bool,
+    pub fragment: List(u8),
+    pub has_fragment: bool,
+
+    pub fn init(alloc: Allocator) Parts {
+        Parts {
+            scheme: List(u8).init(alloc),
+            username: List(u8).init(alloc),
+            password: List(u8).init(alloc),
+            host: List(u8).init(alloc),
+            host_kind: HostKind.None,
+            port: None,
+            path: List(u8).init(alloc),
+            opaque: false,
+            query: List(u8).init(alloc),
+            has_query: false,
+            fragment: List(u8).init(alloc),
+            has_fragment: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Parts {
+            scheme,
+            username,
+            password,
+            host,
+            host_kind: _,
+            port: _,
+            path,
+            opaque: _,
+            query,
+            has_query: _,
+            fragment,
+            has_fragment: _,
+        } = self
+        scheme.deinit()
+        username.deinit()
+        password.deinit()
+        host.deinit()
+        path.deinit()
+        query.deinit()
+        fragment.deinit()
+    }
+
+    /// Whether the scheme is special (WHATWG 4.1): `ftp`, `file`, `http`, `https`, `ws` or `wss`.
+    pub fn special(self: &Self) bool {
+        default_port(self.scheme.as_slice()).is_some() or self.is_file()
+    }
+
+    pub fn is_file(self: &Self) bool { self.scheme.as_slice() == "file" }
+
+    /// The number of path segments (each starts with `/`).
+    pub fn segments(self: &Self) usize {
+        var n: usize = 0
+        for c in self.path.as_slice() {
+            if c == b'/' { n +%= 1 }
+        }
+        n
+    }
+}
+
+/// The default port of a special scheme (`file` has none).
+pub fn default_port(scheme: []u8) ?u16 {
+    if scheme == "http" or scheme == "ws" { return Some(80) }
+    if scheme == "https" or scheme == "wss" { return Some(443) }
+    if scheme == "ftp" { return Some(21) }
+    None
+}
+
+/// Parses `raw` (resolved against `base` when it is relative) into `Parts`.
+pub fn parse(alloc: Allocator, raw: []u8, base: ?&Parts) UrlError!Parts {
+    defer var input = List(u8).init(alloc)
+    clean(&mut input, raw)?
+    var p = Parts.init(alloc)
+    match run(&mut p, input.as_slice(), base) {
+        Ok(_) => Ok(p),
+        Err(e) => {
+            p.deinit()
+            Err(e)
+        },
+    }
+}
+
+// `raw` without leading and trailing controls and spaces, and without any tab, LF or CR.
+fn clean(out: &mut List(u8), raw: []u8) AllocError!void {
+    var start: usize = 0
+    var end = raw.len
+    while start < end and (byte_at(raw, start) ?? 0xff) <= 0x20 { start +%= 1 }
+    while end > start and (byte_at(raw, end -% 1) ?? 0xff) <= 0x20 { end -%= 1 }
+    for c in raw.slice(start, end) ?? "" {
+        if c != b'\t' and c != b'\n' and c != b'\r' { out.push(c)? }
+    }
+    Ok()
+}
+
+fn byte_at(s: []u8, i: usize) ?u8 {
+    let c = s.get(i) ?? return None
+    Some(*c)
+}
+
+fn tail(s: []u8, from: usize) []u8 { s.slice(from, s.len) ?? "" }
+
+fn is_alpha(c: u8) bool { (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') }
+
+fn is_digit(c: u8) bool { c >= b'0' and c <= b'9' }
+
+// `/`, or `\` in a special URL.
+fn is_slash(p: &Parts, c: ?u8) bool {
+    match c {
+        Some(b) => b == b'/' or (b == b'\\' and p.special()),
+        None => false,
+    }
+}
+
+// The index of the `:` ending a scheme at the start of `s`, or None when `s` does not start with one.
+fn scheme_end(s: []u8) ?usize {
+    if not is_alpha(byte_at(s, 0) ?? return None) { return None }
+    for (i, c) in s.enumerate() {
+        if c == b':' { return Some(i) }
+        if not (is_alpha(c) or is_digit(c) or c == b'+' or c == b'-' or c == b'.') { return None }
+    }
+    None
+}
+
+fn copy(to: &mut List(u8), from: &List(u8)) AllocError!void {
+    to.clear()
+    to.extend_from_slice(from.as_slice())
+}
+
+fn run(p: &mut Parts, s: []u8, base: ?&Parts) UrlError!void {
+    let Some(colon) = scheme_end(s) else { return no_scheme(p, s, base) }
+    for c in s.slice(0, colon) ?? "" {
+        p.scheme.push(if c >= b'A' and c <= b'Z' { c +% 32 } else { c })?
+    }
+    let rest = tail(s, colon +% 1)
+    if p.is_file() { return file_state(p, rest, base) }
+    if p.special() {
+        if base is Some(b) and
+            b.scheme.as_slice() == p.scheme.as_slice() and
+            not rest_starts(rest, "//") {
+            return relative_state(p, rest, b)
+        }
+        return authority(p, skip_slashes(rest))
+    }
+    if rest_starts(rest, "//") { return authority(p, tail(rest, 2)) }
+    if rest_starts(rest, "/") { return path_state(p, tail(rest, 1)) }
+    opaque_path(p, rest)
+}
+
+fn rest_starts(s: []u8, prefix: []u8) bool {
+    s.len >= prefix.len and (s.slice(0, prefix.len) ?? "") == prefix
+}
+
+// `s` after any `/` and `\` at its start.
+fn skip_slashes(s: []u8) []u8 {
+    var i: usize = 0
+    while byte_at(s, i) is Some(c) {
+        if c != b'/' and c != b'\\' { break }
+        i +%= 1
+    }
+    tail(s, i)
+}
+
+fn no_scheme(p: &mut Parts, s: []u8, base: ?&Parts) UrlError!void {
+    let Some(b) = base else { return Err(UrlError.RelativeWithoutBase) }
+    copy(&mut p.scheme, &b.scheme)?
+    if b.opaque {
+        if byte_at(s, 0) != Some(b'#') { return Err(UrlError.RelativeWithoutBase) }
+        copy(&mut p.path, &b.path)?
+        p.opaque = true
+        copy_query(p, b)?
+        return fragment(p, tail(s, 1))
+    }
+    if p.is_file() { return file_state(p, s, base) }
+    relative_state(p, s, b)
+}
+
+fn copy_authority(p: &mut Parts, b: &Parts) AllocError!void {
+    copy(&mut p.username, &b.username)?
+    copy(&mut p.password, &b.password)?
+    copy(&mut p.host, &b.host)?
+    p.host_kind = b.host_kind
+    p.port = b.port
+    Ok()
+}
+
+fn copy_query(p: &mut Parts, b: &Parts) AllocError!void {
+    copy(&mut p.query, &b.query)?
+    p.has_query = b.has_query
+    Ok()
+}
+
+fn clear_query(p: &mut Parts) void {
+    p.query.clear()
+    p.has_query = false
+}
+
+// The relative state (the scheme is the base's, which is not `file`).
+fn relative_state(p: &mut Parts, s: []u8, b: &Parts) UrlError!void {
+    let c = byte_at(s, 0)
+    if is_slash(p, c) {
+        let next = byte_at(s, 1)
+        if p.special() and is_slash(p, next) { return authority(p, skip_slashes(s)) }
+        if not p.special() and next == Some(b'/') { return authority(p, tail(s, 2)) }
+        copy_authority(p, b)?
+        return path_state(p, tail(s, 1))
+    }
+    copy_authority(p, b)?
+    copy(&mut p.path, &b.path)?
+    copy_query(p, b)?
+    match c {
+        None => Ok(),
+        Some(b'?') => {
+            clear_query(p)
+            query(p, tail(s, 1))
+        },
+        Some(b'#') => fragment(p, tail(s, 1)),
+        Some(_) => {
+            clear_query(p)
+            shorten(p)
+            path_state(p, s)
+        },
+    }
+}
+
+// The authority state onwards: `s` starts after the `//`.
+fn authority(p: &mut Parts, s: []u8) UrlError!void {
+    var end = s.len
+    for (i, c) in s.enumerate() {
+        if c == b'/' or c == b'?' or c == b'#' or (c == b'\\' and p.special()) {
+            end = i
+            break
+        }
+    }
+    let auth = s.slice(0, end) ?? ""
+    var host_port = auth
+    if mem.last_index_of(auth, b'@') is Some(at) {
+        let userinfo = auth.slice(0, at) ?? ""
+        let colon = mem.index_of(userinfo, b':') ?? userinfo.len
+        host.percent_encode(&mut p.username, userinfo.slice(0, colon) ?? "", EncodeSet.Userinfo)?
+        host.percent_encode(&mut p.password, tail(userinfo, colon +% 1), EncodeSet.Userinfo)?
+        host_port = tail(auth, at +% 1)
+        if host_port.len == 0 { return Err(UrlError.MissingHost) }
+    }
+    host_and_port(p, host_port)?
+    path_start(p, tail(s, end))
+}
+
+fn host_and_port(p: &mut Parts, text: []u8) UrlError!void {
+    var in_brackets = false
+    var colon: ?usize = None
+    for (i, c) in text.enumerate() {
+        if c == b'[' { in_brackets = true }
+        if c == b']' { in_brackets = false }
+        if c == b':' and not in_brackets {
+            colon = Some(i)
+            break
+        }
+    }
+    let name = text.slice(0, colon ?? text.len) ?? ""
+    if name.len == 0 and (colon.is_some() or p.special()) { return Err(UrlError.MissingHost) }
+    p.host_kind = host.parse_host(name, p.special(), &mut p.host)?
+    if colon is Some(k) { p.port = port(p, tail(text, k +% 1))? }
+    Ok()
+}
+
+// The port after a host's `:` (None when empty or the scheme's default).
+fn port(p: &Parts, text: []u8) UrlError!?u16 {
+    var n: u32 = 0
+    for c in text {
+        if not is_digit(c) { return Err(UrlError.InvalidPort) }
+        n = n *% 10 +% (c -% b'0') as u32
+        if n > 65535 { return Err(UrlError.InvalidPort) }
+    }
+    if text.len == 0 { return Ok(None) }
+    let value = n.truncate(u16)
+    if default_port(p.scheme.as_slice()) == Some(value) { return Ok(None) }
+    Ok(Some(value))
+}
+
+// The path start state: `s` is empty or starts with `/`, `\`, `?` or `#`.
+fn path_start(p: &mut Parts, s: []u8) UrlError!void {
+    let c = byte_at(s, 0)
+    if p.special() { return path_state(p, if is_slash(p, c) { tail(s, 1) } else { s }) }
+    match c {
+        None => Ok(),
+        Some(b'?') => query(p, tail(s, 1)),
+        Some(b'#') => fragment(p, tail(s, 1)),
+        Some(_) => path_state(p, tail(s, 1)),
+    }
+}
+
+// `.` or `%2e` (any case).
+fn single_dot(seg: []u8) bool { seg == "." or ascii_eq_ci(seg, "%2e") }
+
+// `..` with either dot as `%2e` (any case).
+fn double_dot(seg: []u8) bool {
+    seg == ".." or
+        ascii_eq_ci(seg, ".%2e") or
+        ascii_eq_ci(seg, "%2e.") or
+        ascii_eq_ci(seg, "%2e%2e")
+}
+
+fn ascii_eq_ci(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for (i, c) in a.enumerate() {
+        let d = byte_at(b, i) ?? return false
+        let lower = if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
+        if lower != d { return false }
+    }
+    true
+}
+
+/// A Windows drive letter (WHATWG 4.2): a letter and `:` or `|`; `normalized`: only `:`.
+fn drive_letter(seg: []u8, normalized: bool) bool {
+    if seg.len != 2 or not is_alpha(byte_at(seg, 0) ?? 0) { return false }
+    let second = byte_at(seg, 1) ?? 0
+    second == b':' or (second == b'|' and not normalized)
+}
+
+// Whether `s` starts with a Windows drive letter followed by its end, `/`, `\`, `?` or `#`.
+fn starts_with_drive_letter(s: []u8) bool {
+    if s.len < 2 or not drive_letter(s.slice(0, 2) ?? "", false) { return false }
+    match byte_at(s, 2) {
+        None => true,
+        Some(c) => c == b'/' or c == b'\\' or c == b'?' or c == b'#',
+    }
+}
+
+// The first segment of a path, without its `/`.
+fn first_segment(path: []u8) []u8 {
+    let rest = tail(path, 1)
+    rest.slice(0, mem.index_of(rest, b'/') ?? rest.len) ?? ""
+}
+
+// Drops the last path segment (but a `file` URL's lone drive letter).
+fn shorten(p: &mut Parts) void {
+    if p.is_file() and p.segments() == 1 and drive_letter(first_segment(p.path.as_slice()), true) {
+        return
+    }
+    let cut = mem.last_index_of(p.path.as_slice(), b'/') ?? 0
+    p.path.truncate(cut)
+}
+
+fn push_segment(p: &mut Parts, seg: []u8) AllocError!void {
+    p.path.push(b'/')?
+    if p.is_file() and p.path.len() == 1 and drive_letter(seg, false) {
+        p.path.push(*(seg.get(0) ?? return Ok()))?
+        return p.path.push(b':')
+    }
+    host.percent_encode(&mut p.path, seg, EncodeSet.Path)
+}
+
+// The path state: segments separated by `/` (and `\` when special) up to `?`, `#` or the end.
+fn path_state(p: &mut Parts, s: []u8) UrlError!void {
+    var start: usize = 0
+    var i: usize = 0
+    loop {
+        let c = byte_at(s, i)
+        let separator = is_slash(p, c)
+        if separator or c == None or c == Some(b'?') or c == Some(b'#') {
+            let seg = s.slice(start, i) ?? ""
+            if double_dot(seg) {
+                shorten(p)
+                if not separator { push_segment(p, "")? }
+            } else if single_dot(seg) {
+                if not separator { push_segment(p, "")? }
+            } else {
+                push_segment(p, seg)?
+            }
+            if c == Some(b'?') { return query(p, tail(s, i +% 1)) }
+            if c == Some(b'#') { return fragment(p, tail(s, i +% 1)) }
+            if c == None { return Ok() }
+            start = i +% 1
+        }
+        i +%= 1
+    }
+}
+
+// An opaque path (`mailto:x`): controls and non-ASCII encoded; a space before `?` or `#` as `%20`.
+fn opaque_path(p: &mut Parts, s: []u8) UrlError!void {
+    p.opaque = true
+    for (i, c) in s.enumerate() {
+        if c == b'?' { return query(p, tail(s, i +% 1)) }
+        if c == b'#' { return fragment(p, tail(s, i +% 1)) }
+        let next = byte_at(s, i +% 1)
+        if c == b' ' and (next == Some(b'?') or next == Some(b'#')) {
+            p.path.extend_from_slice("%20")?
+        } else {
+            host.percent_encode(&mut p.path, &[c], EncodeSet.Controls)?
+        }
+    }
+    Ok()
+}
+
+fn query(p: &mut Parts, s: []u8) UrlError!void {
+    p.has_query = true
+    let end = mem.index_of(s, b'#') ?? s.len
+    let set = if p.special() { EncodeSet.SpecialQuery } else { EncodeSet.Query }
+    host.percent_encode(&mut p.query, s.slice(0, end) ?? "", set)?
+    if end < s.len { return fragment(p, tail(s, end +% 1)) }
+    Ok()
+}
+
+fn fragment(p: &mut Parts, s: []u8) UrlError!void {
+    p.has_fragment = true
+    host.percent_encode(&mut p.fragment, s, EncodeSet.Fragment)?
+    Ok()
+}
+
+// ---- file URLs ---------------------------------------------------------------------------------------------
+
+// The file state: the scheme is `file`; `s` starts after `file:` (or is a relative reference to a file base).
+fn file_state(p: &mut Parts, s: []u8, base: ?&Parts) UrlError!void {
+    p.host_kind = HostKind.Empty
+    let c = byte_at(s, 0)
+    if c == Some(b'/') or c == Some(b'\\') { return file_slash(p, tail(s, 1), base) }
+    let Some(b) = base else { return path_state(p, s) }
+    if not b.is_file() { return path_state(p, s) }
+    copy_authority(p, b)?
+    copy(&mut p.path, &b.path)?
+    copy_query(p, b)?
+    match c {
+        None => Ok(),
+        Some(b'?') => {
+            clear_query(p)
+            query(p, tail(s, 1))
+        },
+        Some(b'#') => fragment(p, tail(s, 1)),
+        Some(_) => {
+            clear_query(p)
+            if starts_with_drive_letter(s) { p.path.clear() } else { shorten(p) }
+            path_state(p, s)
+        },
+    }
+}
+
+fn file_slash(p: &mut Parts, s: []u8, base: ?&Parts) UrlError!void {
+    let c = byte_at(s, 0)
+    if c == Some(b'/') or c == Some(b'\\') { return file_host(p, tail(s, 1)) }
+    if base is Some(b) and b.is_file() {
+        copy(&mut p.host, &b.host)?
+        p.host_kind = b.host_kind
+        let first = first_segment(b.path.as_slice())
+        if not starts_with_drive_letter(s) and b.segments() > 0 and drive_letter(first, true) {
+            push_segment(p, first)?
+        }
+    }
+    path_state(p, s)
+}
+
+fn file_host(p: &mut Parts, s: []u8) UrlError!void {
+    var end = s.len
+    for (i, c) in s.enumerate() {
+        if c == b'/' or c == b'\\' or c == b'?' or c == b'#' {
+            end = i
+            break
+        }
+    }
+    let name = s.slice(0, end) ?? ""
+    if drive_letter(name, false) { return path_state(p, s) }
+    if name.len > 0 {
+        p.host_kind = host.parse_host(name, true, &mut p.host)?
+        if p.host.as_slice() == "localhost" {
+            p.host.clear()
+            p.host_kind = HostKind.Empty
+        }
+    }
+    path_start(p, tail(s, end))
+}

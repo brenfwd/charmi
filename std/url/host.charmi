@@ -1,0 +1,335 @@
+// std.url.host: the WHATWG URL Standard's percent-encode sets and host parser (sections 1.3 and 3.5), for
+// std.url.  A special scheme's host is a domain (ASCII only: no IDNA), an IPv4 address in any of the forms the
+// standard accepts (`0x7f.1`, `2130706433`, `0177.0.0.1`), or an IPv6 literal; any other scheme's host is opaque.
+
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+
+/// Why a URL does not parse.
+pub const UrlError = enum {
+    /// No scheme, and no base to resolve against (or a base with an opaque path, like `mailto:x`).
+    RelativeWithoutBase,
+    /// A host is required here (`http://`, `http://user@/`, `sc://:80`) but is empty.
+    MissingHost,
+    /// The host has a byte no host may hold (a space, `<`, `^`, `|`, ...; `%` in a domain).
+    InvalidHost,
+    /// `[...]` is not an IPv6 address.
+    InvalidIpv6,
+    /// The host ends in a number but is no IPv4 address (`1.2.3.256`, `0x1.2.3.4.5`, `08`).
+    InvalidIpv4,
+    /// A domain with a non-ASCII byte: internationalized names (IDNA) are not supported; write the `xn--` form.
+    NonAsciiDomain,
+    /// The port has a byte that is not a digit, or is over 65535.
+    InvalidPort,
+    @from(mem.AllocError) OutOfMemory,
+}
+
+/// What a host is, as parsed (`None`: the URL has no host, like `mailto:x`; `Empty`: `file:///x`).
+pub const HostKind = enum { None, Empty, Domain, Ipv4, Ipv6, Opaque }
+
+/// The bytes `percent_encode` writes as `%XX`, besides the controls and non-ASCII bytes every set has (WHATWG
+/// 1.3), each a superset of the one before it (but `Form`, which adds to `Component`).
+pub const EncodeSet = enum {
+    /// Controls (below 0x20), DEL and non-ASCII: an opaque path or host.
+    Controls,
+    /// And space, `"`, `<`, `>`, `` ` ``: a fragment.
+    Fragment,
+    /// And space, `"`, `#`, `<`, `>`: a query of a non-special scheme.
+    Query,
+    /// And `'`: a query of a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
+    SpecialQuery,
+    /// The query set and `?`, `^`, `` ` ``, `{`, `}`: a path segment.
+    Path,
+    /// And `/`, `:`, `;`, `=`, `@`, `[`, `\`, `]`, `|`: a user name or password.
+    Userinfo,
+    /// And `$`, `%`, `&`, `+`, `,`: any text put in one component (`encodeURIComponent`).
+    Component,
+    /// And `!`, `'`, `(`, `)`, `~`: a form field's name or value.
+    Form,
+}
+
+// The bytes of each set beyond the controls and non-ASCII bytes, each spelled out whole.
+const FRAGMENT_BYTES: []u8 = " \"<>`"
+const QUERY_BYTES: []u8 = " \"#<>"
+const SPECIAL_QUERY_BYTES: []u8 = " \"#<>'"
+const PATH_BYTES: []u8 = " \"#<>?^`{}"
+const USERINFO_BYTES: []u8 = " \"#<>?^`{}/:;=@[\\]|"
+const COMPONENT_BYTES: []u8 = " \"#<>?^`{}/:;=@[\\]|$%&+,"
+const FORM_BYTES: []u8 = " \"#<>?^`{}/:;=@[\\]|$%&+,!'()~"
+
+fn set_bytes(set: EncodeSet) []u8 {
+    match set {
+        EncodeSet.Controls => "",
+        EncodeSet.Fragment => FRAGMENT_BYTES,
+        EncodeSet.Query => QUERY_BYTES,
+        EncodeSet.SpecialQuery => SPECIAL_QUERY_BYTES,
+        EncodeSet.Path => PATH_BYTES,
+        EncodeSet.Userinfo => USERINFO_BYTES,
+        EncodeSet.Component => COMPONENT_BYTES,
+        EncodeSet.Form => FORM_BYTES,
+    }
+}
+
+/// Whether `percent_encode` writes `c` as `%XX` under `set`.
+pub fn must_encode(set: EncodeSet, c: u8) bool {
+    c < 0x20 or c > 0x7e or mem.index_of(set_bytes(set), c).is_some()
+}
+
+const HEX_UPPER: []u8 = "0123456789ABCDEF"
+
+/// Appends `c` as `%XX` (upper-case hex).
+pub fn push_escaped(out: &mut List(u8), c: u8) AllocError!void {
+    out.push(b'%')?
+    out.push(*(HEX_UPPER.get((c >> 4) as usize) ?? return Ok()))?
+    out.push(*(HEX_UPPER.get((c & 15) as usize) ?? return Ok()))
+}
+
+/// Appends `bytes` to `out`, each byte of `set` as `%XX` (upper-case hex); a `%` already there is kept unless
+/// `set` is `Component` or `Form`.
+pub fn percent_encode(out: &mut List(u8), bytes: []u8, set: EncodeSet) AllocError!void {
+    for c in bytes {
+        if must_encode(set, c) { push_escaped(out, c)? } else { out.push(c)? }
+    }
+    Ok()
+}
+
+// The value of hex digit `c`, or None.
+fn hex_value(c: u8) ?u8 {
+    if c >= b'0' and c <= b'9' { return Some(c -% b'0') }
+    if c >= b'a' and c <= b'f' { return Some(c -% b'a' +% 10) }
+    if c >= b'A' and c <= b'F' { return Some(c -% b'A' +% 10) }
+    None
+}
+
+/// Appends `text` with each `%XX` (hex) decoded to its byte; a `%` not followed by two hex digits is kept.
+pub fn percent_decode(out: &mut List(u8), text: []u8) AllocError!void {
+    var i: usize = 0
+    while i < text.len {
+        let c = *(text.get(i) ?? break)
+        if c == b'%' {
+            let hi = text.get(i +% 1)
+            let lo = text.get(i +% 2)
+            if hi is Some(h) and lo is Some(l) {
+                if hex_value(*h) is Some(a) and hex_value(*l) is Some(b) {
+                    out.push(a *% 16 +% b)?
+                    i +%= 3
+                    continue
+                }
+            }
+        }
+        out.push(c)?
+        i +%= 1
+    }
+    Ok()
+}
+
+// ---- hosts ---------------------------------------------------------------------------------------------------
+
+// A forbidden host code point (WHATWG 3.2): never in a host.
+fn forbidden_host_byte(c: u8) bool {
+    c == 0 or c == b'\t' or c == b'\n' or c == b'\r' or mem.index_of(" #/:<>?@[\\]^|", c).is_some()
+}
+
+// A forbidden domain code point: the host ones, the other controls, `%` and DEL.
+fn forbidden_domain_byte(c: u8) bool {
+    forbidden_host_byte(c) or c < 0x20 or c == b'%' or c == 0x7f
+}
+
+/// Parses `input` as the host of a special (`special`) or other URL and appends its serialization to `out`: a
+/// domain lower-cased, an IPv4 address dotted, an IPv6 address compressed in `[]`, an opaque host
+/// percent-encoded.  An empty `input` is a valid opaque (empty) host only.
+pub fn parse_host(input: []u8, special: bool, out: &mut List(u8)) UrlError!HostKind {
+    if input.len > 0 and *(input.get(0) ?? return Err(UrlError.InvalidIpv6)) == b'[' {
+        if *(input.get(input.len -% 1) ?? return Err(UrlError.InvalidIpv6)) != b']' {
+            return Err(UrlError.InvalidIpv6)
+        }
+        let inner = input.slice(1, input.len -% 1) ?? return Err(UrlError.InvalidIpv6)
+        if mem.index_of(inner, b'%').is_some() { return Err(UrlError.InvalidIpv6) }
+        let ip = Ipv6Addr.parse(inner) ?? return Err(UrlError.InvalidIpv6)
+        out.push(b'[')?
+        push_ipv6(out, &ip)?
+        out.push(b']')?
+        return Ok(HostKind.Ipv6)
+    }
+    if not special {
+        for c in input {
+            if forbidden_host_byte(c) { return Err(UrlError.InvalidHost) }
+        }
+        percent_encode(out, input, EncodeSet.Controls)?
+        return Ok(if input.len == 0 { HostKind.Empty } else { HostKind.Opaque })
+    }
+    defer var decoded = List(u8).init(out.alloc)
+    percent_decode(&mut decoded, input)?
+    defer var domain = List(u8).init(out.alloc)
+    for c in decoded.as_slice() {
+        if c >= 0x80 { return Err(UrlError.NonAsciiDomain) }
+        if forbidden_domain_byte(c) { return Err(UrlError.InvalidHost) }
+        domain.push(if c >= b'A' and c <= b'Z' { c +% 32 } else { c })?
+    }
+    if domain.len() == 0 { return Err(UrlError.MissingHost) }
+    if ends_in_number(domain.as_slice()) {
+        let ip = parse_ipv4(domain.as_slice()) ?? return Err(UrlError.InvalidIpv4)
+        push_ipv4(out, ip)?
+        return Ok(HostKind.Ipv4)
+    }
+    out.extend_from_slice(domain.as_slice())?
+    Ok(HostKind.Domain)
+}
+
+// `text` without one trailing `.`.
+fn without_final_dot(text: []u8) []u8 {
+    if text.len > 1 and *(text.get(text.len -% 1) ?? return text) == b'.' {
+        return text.slice(0, text.len -% 1) ?? text
+    }
+    text
+}
+
+// The last label of `domain` (after a final dot is dropped).
+fn last_label(domain: []u8) []u8 {
+    let d = without_final_dot(domain)
+    var start: usize = 0
+    for (i, c) in d.enumerate() {
+        if c == b'.' { start = i +% 1 }
+    }
+    d.slice(start, d.len) ?? ""
+}
+
+// Whether `domain` ends in a number (WHATWG 3.5): its last label is all digits or a `0x` hex number.
+fn ends_in_number(domain: []u8) bool {
+    let label = last_label(domain)
+    if label.len == 0 { return false }
+    var digits = true
+    for c in label {
+        if c < b'0' or c > b'9' { digits = false }
+    }
+    digits or parse_ipv4_number(label).is_some()
+}
+
+// Above every valid part: parsing stops growing a number here.
+const IPV4_TOO_BIG: u64 = 1 << 40
+
+// One part of an IPv4 address: `0x` hex, `0` octal or decimal (an empty part after the prefix is 0).
+fn parse_ipv4_number(text: []u8) ?u64 {
+    if text.len == 0 { return None }
+    var radix: u64 = 10
+    var digits = text
+    let prefix = text.slice(0, 2) ?? ""
+    if prefix == "0x" or prefix == "0X" {
+        radix = 16
+        digits = text.slice(2, text.len) ?? ""
+    } else if text.len >= 2 and *(text.get(0) ?? return None) == b'0' {
+        radix = 8
+        digits = text.slice(1, text.len) ?? ""
+    }
+    var n: u64 = 0
+    for c in digits {
+        let v = hex_value(c) ?? return None
+        if v as u64 >= radix { return None }
+        if n < IPV4_TOO_BIG { n = n *% radix +% v as u64 }
+    }
+    Some(n)
+}
+
+// The 32-bit address of a domain that ends in a number, or None.
+fn parse_ipv4(domain: []u8) ?u32 {
+    let text = without_final_dot(domain)
+    var parts: [4]u64 = [0u64] ** 4
+    var count: usize = 0
+    var start: usize = 0
+    for i in 0..text.len +% 1 {
+        let at_end = i == text.len or *(text.get(i) ?? return None) == b'.'
+        if not at_end { continue }
+        if count >= 4 { return None }
+        parts[count] = parse_ipv4_number(text.slice(start, i) ?? "") ?? return None
+        count +%= 1
+        start = i +% 1
+    }
+    if count == 0 { return None }
+    let last = count -% 1
+    var value: u64 = 0
+    for (i, part) in parts.enumerate() {
+        if i >= last { break }
+        if part > 255 { return None }
+        value = value | (part << ((3 -% i) *% 8))
+    }
+    let final = *(parts.get(last) ?? return None)
+    let room = 1u64 << ((4 -% last) *% 8)
+    if final >= room { return None }
+    Some((value | final).truncate(u32))
+}
+
+fn push_decimal(out: &mut List(u8), n: u32) AllocError!void {
+    var digits: [10]u8 = [0u8] ** 10
+    var count: usize = 0
+    var rest = n
+    loop {
+        if count < 10 { digits[count] = b'0' +% (rest % 10).truncate(u8) }
+        count +%= 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -%= 1
+        out.push(*(digits.get(count) ?? continue))?
+    }
+    Ok()
+}
+
+// Dotted decimal.
+fn push_ipv4(out: &mut List(u8), ip: u32) AllocError!void {
+    for i in 0u32..4 {
+        if i > 0 { out.push(b'.')? }
+        push_decimal(out, (ip >> ((3 -% i) *% 8)) & 255)?
+    }
+    Ok()
+}
+
+// `n` in lower-case hex without leading zeros.
+fn push_hex(out: &mut List(u8), n: u16) AllocError!void {
+    var started = false
+    for k in 0u16..4 {
+        let digit = (n >> ((3 -% k) *% 4)) & 15
+        if digit == 0 and not started and k < 3 { continue }
+        started = true
+        out.push(*("0123456789abcdef".get(digit as usize) ?? return Ok()))?
+    }
+    Ok()
+}
+
+// WHATWG's IPv6 serializer: lower-case hex, the first longest run of two or more zero groups as `::`, no dotted
+// IPv4 tail (unlike `Ipv6Addr.format`'s RFC 5952 text).
+fn push_ipv6(out: &mut List(u8), ip: &Ipv6Addr) AllocError!void {
+    var best_start: usize = 8
+    var best_len: usize = 1
+    var i: usize = 0
+    while i < 8 {
+        var j = i
+        while j < 8 and ip.group(j) == 0 { j +%= 1 }
+        if j -% i > best_len {
+            best_start = i
+            best_len = j -% i
+        }
+        i = if j > i { j } else { i +% 1 }
+    }
+    var k: usize = 0
+    while k < 8 {
+        if k == best_start {
+            out.extend_from_slice(if k == 0 { "::" } else { ":" })?
+            k +%= best_len
+            continue
+        }
+        push_hex(out, ip.group(k))?
+        if k < 7 { out.push(b':')? }
+        k +%= 1
+    }
+    Ok()
+}
+
+/// The IPv4 address of an `Ipv4` host's serialization.
+pub fn ipv4_of(text: []u8) ?Ipv4Addr { Ipv4Addr.parse(text) }
+
+/// The IPv6 address of an `Ipv6` host's serialization (`[...]`).
+pub fn ipv6_of(text: []u8) ?Ipv6Addr { Ipv6Addr.parse(text.slice(1, text.len -% 1) ?? "") }
