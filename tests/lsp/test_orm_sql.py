@@ -30,12 +30,24 @@ const Sale = struct {
 const Db = orm.Database(struct { pub products: Product, pub sales: Sale }, sqlite.Driver)
 
 fn report(db: &mut Db, min: i64, label: []u8) !void {
-    let rows = db.query {
+    defer let rows = db.query {
         SELECT p.name, s.price FROM products p JOIN sales s ON s.product_id = p.id WHERE p.times_bought >= $min
     }?
-    let one = db.first { SELECT upc FROM products WHERE name = $label }?
+    let one = db.first { SELECT times_bought FROM products WHERE upc = $label AND name = $label }?
     let n = db.exec { UPDATE products SET times_bought = times_bought + 1 WHERE id = $min }?
-    _ = (rows, one, n)
+    _ = (rows.len(), one, n)
+    Ok()
+}
+
+const NewProduct = struct { pub name: []u8, pub upc: ?[]u8 }
+
+fn add(db: &mut Db, body: NewProduct) !void {
+    var tx = db.transaction()?
+    errdefer tx.rollback()
+    let n = tx.exec { INSERT INTO products (name, upc, times_bought) VALUES ($body.name, $body.upc, 0) }?
+    tx.commit()?
+    _ = n
+    Ok()
 }
 """
 
@@ -62,10 +74,7 @@ def labels(items: list) -> list[str]:
 
 
 def hover_text(result) -> str:
-    if result is None:
-        return ""
-    c = result["contents"]
-    return c["value"] if isinstance(c, dict) else str(c)
+    return "" if result is None else result[0]
 
 
 class OrmSqlTest(unittest.TestCase):
@@ -103,7 +112,7 @@ class OrmSqlTest(unittest.TestCase):
         self.assertEqual(labels(self.complete("s.price", delta=2)), ["id", "product_id", "price"])
 
     def test_columns_of_tables_in_scope_first(self):
-        items = self.complete("upc FROM")
+        items = self.complete("times_bought FROM")
         got = labels(items)
         # The statement names `products`: its columns, then tables, functions, keywords.
         self.assertEqual(got[:4], ["id", "upc", "name", "times_bought"])
@@ -121,8 +130,16 @@ class OrmSqlTest(unittest.TestCase):
         label = [i for i in items if i["label"] == "label"][0]
         self.assertIn("TEXT", label["detail"])
 
+    def test_transaction_statements_and_struct_params(self):
+        self.assertEqual(labels(self.complete("INTO products (", delta=5)), ["products", "sales"])
+        got = labels(self.complete("$body.name", delta=6))
+        self.assertIn("name", got)
+        self.assertIn("upc", got)
+        body = [i for i in self.complete("$body.name", delta=1) if i["label"] == "body"]
+        self.assertEqual(len(body), 1, "a struct whose fields bind is offered after `$`")
+
     def test_hover_column_table_param(self):
-        h = hover_text(self.doc.hover(self.doc.at("upc FROM")))
+        h = hover_text(self.doc.hover(self.doc.at("upc = $label")))
         self.assertIn("products.upc: ?[]u8", h)
         self.assertIn("TEXT NULL", h)
         self.assertIn("@orm.unique pub upc", h)
