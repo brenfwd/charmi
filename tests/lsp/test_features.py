@@ -743,7 +743,7 @@ class CompilerFailureTest(unittest.TestCase):
     server survives and the AST index still answers."""
 
     def test_injected_sema_crash(self):
-        c = LspClient(env={"CHARMI_LSP_INJECT_FAULT": "sema"})
+        c = LspClient(env={"CHARMI_TEST_HOOKS": "lsp-fault=sema"})
         try:
             c.initialize()
             uri = uri_for("crash.charmi")
@@ -772,7 +772,7 @@ class CompilerFailureTest(unittest.TestCase):
             c.close()
 
     def test_injected_parse_crash(self):
-        c = LspClient(env={"CHARMI_LSP_INJECT_FAULT": "parse"})
+        c = LspClient(env={"CHARMI_TEST_HOOKS": "lsp-fault=parse"})
         try:
             c.initialize()
             uri = uri_for("crash2.charmi")

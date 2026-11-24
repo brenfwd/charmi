@@ -35,10 +35,10 @@ from tests import compiler, jobserver  # noqa: E402
 
 GOLDENS = os.path.join(HERE, "goldens", "dumps")  # MODE/CASE.txt
 MODES = {
-    "tokens": ["check", "--emit-tokens"],
-    "ast": ["check", "--emit-ast"],
-    "modules": ["check", "--dump-modules"],
-    "cir": ["check", "--dump-cir=lowered", "--target", "x86_64-unknown-linux-llvm"],
+    "tokens": ["debug", "tokens"],
+    "ast": ["debug", "ast"],
+    "modules": ["debug", "modules"],
+    "cir": ["debug", "cir-lowered", "--target", "x86_64-unknown-linux-llvm"],
 }
 TIMEOUT = 300 * max(1.0, run_tests.TIMEOUT_SCALE)
 

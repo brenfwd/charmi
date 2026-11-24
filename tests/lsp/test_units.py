@@ -23,7 +23,7 @@ from tests.procs import corpus_wide, each_result
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
+FAULT_ENV = "CHARMI_TEST_HOOKS"
 
 # The driver's error limit (charmi0 diagnostics.MAX_ERRORS, charmc's
 # diagnostics): the analysis stops where `check` aborts.
@@ -410,10 +410,10 @@ class PipelineTest(ServerTest):
 
 class FaultInjectionTest(unittest.TestCase):
     """A failure of the compiler inside a stage is an I0001 diagnostic naming
-    the stage, and the server keeps answering (CHARMI_LSP_INJECT_FAULT)."""
+    the stage, and the server keeps answering (the lsp-fault test hook)."""
 
     def fault(self, stage: str) -> None:
-        c = LspClient(env={FAULT_ENV: stage})
+        c = LspClient(env={FAULT_ENV: "lsp-fault=" + stage})
         try:
             c.initialize()
             text = "pub fn main() i32 { 0 }\n"
@@ -523,7 +523,7 @@ class CoalesceTest(ServerTest):
 class CoalesceWithoutHirTest(ServerTest):
     """Without HIR (sema failed), `??` still hovers, untyped."""
 
-    env = {FAULT_ENV: "sema"}
+    env = {FAULT_ENV: "lsp-fault=sema"}
 
     def test_hover_without_hir(self):
         d = self.doc(COALESCE)
@@ -724,7 +724,7 @@ class PipeOperatorTest(ServerTest):
 
 
 class PipeWithoutHirTest(ServerTest):
-    env = {FAULT_ENV: "sema"}
+    env = {FAULT_ENV: "lsp-fault=sema"}
 
     def test_hover_without_hir(self):
         d = self.doc(PIPELINE)

@@ -118,7 +118,6 @@ class Lab:
         env["CHARMI_PHASE_TIMES"] = times
         env.pop("CHARMI_NO_CACHE", None)
         env.pop("CHARMI_CACHE_ONLY", None)
-        env.pop("CHARMI_DATAFLOW_CHECK", None)
         if not cache:
             env["CHARMI_NO_CACHE"] = "1"
         if extra:

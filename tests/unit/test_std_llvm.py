@@ -172,7 +172,11 @@ class StaticTests(unittest.TestCase):
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
             p = charmi0(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("error[F0202]: `LLVMInitializeX86TargetInfo` is not available in static builds", p.stderr)
+            # One error naming the missing link input, with no caret into std/llvm (was one per function,
+            # each under the extern's `@stack_hint`).
+            self.assertIn("error[F0202]: LLVM's static libraries are not linked: `LLVM", p.stderr)
+            self.assertEqual(p.stderr.count("error[F0202]"), 1, p.stderr)
+            self.assertNotIn("std/llvm", p.stderr)
             self.assertIn("tools/llvm_config.py --link static", p.stderr)
 
     def test_skip_message_without_llvm(self) -> None:

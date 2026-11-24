@@ -581,7 +581,7 @@ class RefactorTest(unittest.TestCase):
             f.write("\npub const Point = 1\n")
         r = self.run_charmc("move", "util.Point", "src/shapes.charmi")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("the destination already declares `Point`: rename one first (`charmc rename util.Point NEW_NAME`)",
+        self.assertIn("the destination already declares `Point`: rename one first (`charmi rename util.Point NEW_NAME`)",
                       r.stderr)
 
     def test_editor_rename_edits_the_package(self):

@@ -157,7 +157,7 @@ class RunTests(GenerateTest):
 
     def test_two_runs_give_the_same_outputs(self) -> None:
         pkg = self.app()
-        self.assertEqual(self.run_ok(pkg, env_extra={"CHARMI_GEN_TWICE": "1"}), "alpha\n")
+        self.assertEqual(self.run_ok(pkg, env_extra={"CHARMI_TEST_HOOKS": "gen-twice"}), "alpha\n")
         self.assertEqual(self.counters().get("gen_runs"), 1)
 
     def test_no_cache_always_runs(self) -> None:
