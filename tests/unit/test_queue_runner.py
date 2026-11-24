@@ -625,17 +625,23 @@ class TrainTest(unittest.TestCase):
         self.assertEqual((code, self.entry_data("b")["clashes"]), (0, {}))
         self.assertNotIn("WARNING", out)
 
-    def run_add_smoke(self, exit_code, flags=()):
-        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code."""
+    def run_add_smoke(self, exit_code, flags=(), machost=False):
+        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code; machost
+        usable or not (never probed), its `./x remote` run answering remote_code."""
         real_run = subprocess.run
+        self.remote_cmd = None
 
         def run(cmd, *rest, **kw):
+            if cmd[0].endswith("/x") and cmd[1:2] == ["remote"]:
+                self.remote_cmd = cmd
+                return mock.Mock(returncode=self.remote_code)
             if cmd[0] == "./x":
                 self.smoke_cmd = cmd
                 return mock.Mock(returncode=exit_code)
             return real_run(cmd, *rest, **kw)
         out = io.StringIO()
-        with mock.patch.object(qr.subprocess, "run", run), contextlib.chdir(self.main), \
+        with mock.patch.object(qr.subprocess, "run", run), mock.patch.object(qr, "machost_usable", lambda: machost), \
+                contextlib.chdir(self.main), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             return qr.main(["add", "a", "--no-start", *flags, "--tests", "std.x"])
 
@@ -649,6 +655,20 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(self.lanes("pending"), ["a"])
         self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
         self.assertTrue(self.entry_data("a")["smoke"])
+
+    remote_code = 0
+
+    def test_smoke_runs_the_lane_tests_on_machost_when_usable(self):
+        self.commit("a", "a.txt", "a\n")
+        git(self.main, "checkout", "-q", "a")
+        self.addCleanup(git, self.main, "checkout", "-q", "master")
+        self.remote_code = 1
+        self.assertEqual(self.run_add_smoke(0, machost=True), 1)  # red there: not queued, ci.sh not run
+        self.assertEqual(self.remote_cmd[1:], ["remote", "q", "test", "std.x"])
+        self.remote_code = 0
+        self.assertEqual(self.run_add_smoke(0, machost=True), 0)
+        self.assertIn("GATE_TESTS=", self.smoke_cmd)  # the local smoke no longer runs them
+        self.assertNotIn("GATE_TESTS=std.x", self.smoke_cmd)
 
     def test_no_smoke_skips_it_and_the_default_runs_it(self):
         self.commit("a", "a.txt", "a\n")
@@ -1028,6 +1048,7 @@ class RobustnessTest(unittest.TestCase):
             sys.path.remove(os.path.join(ROOT, "tools"))
         self.assertTrue(callable(build.unmatched_targets))
 
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc (is_process_of is true without it)")
     def test_a_publish_pid_of_another_process_is_not_a_running_publish(self):
         self.assertFalse(qr.is_publish_process(os.getpid()))
         child = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "publish_o2.sh"], stdout=subprocess.PIPE)
