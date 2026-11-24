@@ -53,8 +53,14 @@ def all_sources() -> str:
     return "every tracked " + " and ".join(lang.source_globs()) + " file"
 
 
+def word_ere(core: str) -> str:
+    """`\bCORE\b` as a POSIX extended regex for `git grep -E`: macOS's regex library has no `\b`, so there
+    `\b` matched nothing and every definition lookup came back empty."""
+    return rf"(^|[^[:alnum:]_]){core}([^[:alnum:]_]|$)"
+
+
 def definition_pattern(name: str) -> str:
-    return rf"\b({lang.definition_keywords()}) +{re.escape(name)}\b"
+    return word_ere(rf"({lang.definition_keywords()}) +{re.escape(name)}")
 
 
 def definition_hits(top: str, pattern: str, paths: list[str]) -> list[tuple[str, int, str]]:
