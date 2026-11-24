@@ -89,7 +89,7 @@ fn code(b: []u8) (u32, usize) {
         Err(Utf8Error.Overlong(i)) => (3, i),
         Err(Utf8Error.Surrogate(i)) => (4, i),
         Err(Utf8Error.TooLarge(i)) => (5, i),
-        Err(Utf8Error.Truncated(i)) => (6, i),
+        Err(Utf8Error.EndOfInput(i)) => (6, i),
     }
 }
 

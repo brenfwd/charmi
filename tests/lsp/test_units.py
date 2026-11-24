@@ -1278,7 +1278,7 @@ fn run(t: linear dyn Task) u32 {
 }
 
 pub fn main() void {
-    match mem.Box(Job).new(heap.page(), Job { n: 1 }) {
+    match mem.Box(Job).init(heap.page(), Job { n: 1 }) {
         Ok(b) => { let _ = run(linear dyn Task(b)) },
         Err(_) => {},
     }

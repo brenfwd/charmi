@@ -355,7 +355,7 @@ LEAKS = """import std.mem
 import std.mem.Box
 
 fn run(env: &Env) !void {
-    let b = Box(u32).new(env.allocator(), 1)?
+    let b = Box(u32).init(env.allocator(), 1)?
     // SAFETY: a deliberate leak for the check.
     unsafe { mem.leak(Box(u32), b) }
     Ok({})
