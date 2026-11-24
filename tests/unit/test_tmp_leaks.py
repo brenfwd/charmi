@@ -13,6 +13,32 @@ class PrivateTmpTests(unittest.TestCase):
             self.assertTrue(os.path.realpath(d).startswith(os.path.realpath(root) + os.sep))
 
 
+class StaleTmpTests(unittest.TestCase):
+    def test_a_live_runs_dir_is_kept_a_dead_runs_removed(self):
+        # The sweep of dead runs' dirs once tested /proc/PID, which macOS lacks: every concurrent run's dir was removed
+        import subprocess, sys
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+        import compiler
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        with tempfile.TemporaryDirectory() as root:
+            live_dir = os.path.join(root, f"sweep-{os.getpid()}-live")
+            dead_dir = os.path.join(root, f"sweep-{dead.pid}-dead")
+            os.makedirs(live_dir)
+            os.makedirs(dead_dir)
+            old = os.environ.get("CHARMI_TMP_ROOT")
+            os.environ["CHARMI_TMP_ROOT"] = root
+            try:
+                compiler.private_tmpdir("sweep-")
+            finally:
+                if old is None:
+                    os.environ.pop("CHARMI_TMP_ROOT")
+                else:
+                    os.environ["CHARMI_TMP_ROOT"] = old
+            self.assertTrue(os.path.isdir(live_dir))
+            self.assertFalse(os.path.exists(dead_dir))
+
+
 class RunnerTmpTests(unittest.TestCase):
     def test_runners_set_a_private_tmpdir(self):
         import subprocess, sys

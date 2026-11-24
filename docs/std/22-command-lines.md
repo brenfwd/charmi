@@ -177,3 +177,94 @@ way `parse` rejects its own (`error: WHY`, the usage line and the `--help` hint 
   has no whole-program reflection to find every library's `Flags`, and a list in `App` is explicit.
 * A list option in `--print-config` is `tag = [a, b]  (flag)`, a count `verbose = 2  (flag)`.
 
+### Settings: `@cli.app`
+
+A program's settings are declared once.  `@cli.app` on the program's struct (instead of `@cli.arg`) makes every field
+a flag, an environment variable and a key of a config file; the program never asks which one a value came from
+(examples/cli_app).
+
+```charmi
+const Tls = struct {
+    /// PEM certificate chain.
+    pub cert: ?cli.Path,
+    /// PEM private key.
+    @cli.arg(secret) pub key: ?cli.Path,                   // file and env only; [REDACTED] when printed
+}
+
+@cli.app("Ring a doorbell over HTTP.")                     // doorbell.toml, DOORBELL_*, --config, --print-config
+const Doorbell = struct {
+    @cli.arg("Address to listen on", short = 'l', default = "0.0.0.0:8080") pub listen: []u8,
+    @cli.arg("How long a ring is remembered", default = "7d") pub keep: Duration,
+    pub peers: [][]u8,                                     // --peers a --peers b, peers = ["a", "b"], DOORBELL_PEERS=a,b
+    pub tls: Tls,                                          // the file's [tls] table, --tls-cert, DOORBELL_TLS_CERT
+    pub token: ?cli.Secret,                                // a secret by its type
+    @cli.arg("Check the settings and exit", no_file) pub check: bool,
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let app = cli.parse(Doorbell, &env)                    // errors at the file's line or the variable
+    defer app.deinit()
+    let s = app.get()                                      // &Doorbell
+    if s.token is Some(t) { use_token(t.expose()) }
+    ..
+}
+```
+
+* **Names.**  The program's name is the struct's name in kebab case (`Doorbell` is `doorbell`) or `@cli.app(name =
+  "..")`.  The file is `NAME.toml` (`file = "rules"`: `rules.toml`); a variable is the prefix (the name in upper snake
+  case, or `env_prefix = "DB"`), `_`, and the key in upper snake case: `--tls-cert` is `DOORBELL_TLS_CERT`, `env =
+  "PORT"` replaces it.  A key is the option without its dashes.
+* **Tables.**  A struct field of the `@cli.app` struct without an annotation is a table: `pub tls: Tls` reads
+  `[tls] cert`, `--tls-cert` and `DOORBELL_TLS_CERT`.  A struct inside `Tls` needs `@cli.arg(flatten, prefix =
+  "client")`: its options are `--client-..`, flat keys `client-..` in `[tls]`.  A `@cli.arg(flatten, prefix = "log")`
+  group of the program's struct stays flat too (`log-level`), a `@cli.arg(flatten, prefix = "log")` group stays flat (`log-level`).
+* **Precedence**: flag > environment variable > config file > `default` > `None` / `false`.  Lists replace, never
+  merge: a flag `--peers a` replaces the file's `peers`, which is a TOML array; a list variable is comma-separated.
+  A required setting's error says every place it can be given.
+* **Where the file is**: the first of `--config FILE`, `$NAME_CONFIG`, `$XDG_CONFIG_HOME/NAME/NAME.toml` (else
+  `~/.config/NAME/NAME.toml`), `<exe>/../etc/NAME/NAME.toml` and `/etc/NAME/NAME.toml` that exists.  The binary
+  finds its file without knowing its install prefix: one build serves `/usr`, `/usr/local` and an archive unpacked
+  into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
+* **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
+  only: a long policy), `no_env` (no variable), `secret`.
+* **Secrets.**  `@cli.arg(secret)`, or a field whose type is itself secret (`cli.Secret`, a `distinct(.secret)`
+  integer: any type with `NO_FORMAT`), is read from the file and the environment only: as a flag it is an error (`ps` would show it).
+  `--print-config` and errors show `[REDACTED]`, and the error at a secret's line leaves the line out.  `cli.Secret`
+  holds the text: `s.expose()` gives it, `s.len()` its length; `crypto.SecretBytes.copy_of(alloc, s.expose())` keeps
+  a copy that is wiped on release.  Production secrets go in the environment (systemd's `EnvironmentFile=`) or a
+  0600 file, never in a `.env` the program reads.
+* **Unknown names.**  A key no field reads is an error at its line with the nearest known key; `@cli.app(open)` makes
+  it a warning (a file shared with a newer version).  A key of a `no_file` field says so.  An unknown `NAME_*`
+  variable is a warning with the nearest known one (the environment is shared with other programs).
+* **Errors** point at the source of the value: a flag's error is a usage error (status 2, with the usage line); a
+  bad value from the file is shown at its line and column, one from a variable with the variable, and both end the
+  program with status 78 (`cli.CONFIG_EXIT`, sysexits' `EX_CONFIG`).
+
+```
+error: `--keep a week`: must be a duration such as 90s, 5m, 1h30m or 250ms (..) (from the config file, key `keep`)
+ --> /etc/doorbell/doorbell.toml:4:8
+  |
+4 | keep = "a week"
+  |        ^^^^^^^^
+```
+
+* **`--print-config`** prints each setting, its value and its source: `flag`, `env DOORBELL_KEEP`,
+  `/etc/doorbell/doorbell.toml:4`, `default`, `not set`.  `--help` lists each flag with its `[env: ..]` and, under
+  "Settings only in the file or the environment", the `no_flag` and secret ones by their key.
+* **Tests** use `cli.try_with_config(T, &argv, alloc)` with `cli.ConfigArgv` (the file's text in `config`):
+  precedence, unknown keys (`Kind.UnknownKey`) and a flag given for a secret (`Kind.InvalidFlag`) are the same there.
+  A `BadValue` error's `hint` is where the value came from (`env NAME`, `file KEY`, `default`); the file's line and
+  column are added by `parse` only.  `write_config` works after a failed parse too and marks a bad value
+  `[invalid: ..]`.
+* **Mistakes in the annotation**: a misspelt flag (`@cli.app(opne)`) is T0701 at the name with "did you mean
+  `open`?".
+
+Compared with other languages: Rust needs clap (`#[arg(env)]`) plus figment or config-rs with a second struct and a
+merge; Go's cobra+viper binds each flag to a key by hand (`viper.BindPFlag`) and reads `.env`-style files the
+program ships; Swift's ArgumentParser has no file or variables at all.  Here the struct is the schema of all three,
+generated at compile time, with one precedence and errors at the token.
+
+Not yet (later slices of docs/proposals/app-packager.md): the generated defaults file `etc/NAME/NAME.toml`, the
+`NAME.toml(5)` page and ENVIRONMENT / FILES sections, completions of the file's keys, a cross-field `check` method,
+`cli.reload`, `charmi run --env-file`; arrays of tables (`[]Rule`); per-option `[file: key]` notes in `--help`.

@@ -41,7 +41,7 @@ their logs and rows come back, marked `@HOST`.  A stage the remote does not run 
 its chain build failed) runs locally afterwards with a WARN, never a silent skip; a dirty tree runs everything
 locally.  Full gates offload `performance,examples,lsp,minecraft,minecraft_load` to `machost` (the idle M4 Mac),
 master-ci only `performance`.  `CHARMI_CI_REMOTE=` turns it off.  Host setup: `~/.config/charmi/ci-remote.env`
-there puts uv, zig, bun, `flock`, `timeout` and the pinned LLVM (`CHARMI_LLVM_CONFIG`) on PATH.
+there puts uv, zig, bun, `flock` and `timeout` on PATH; LLVM is the static entry `make vendored` builds (no `CHARMI_LLVM_CONFIG`: a Homebrew LLVM is dynamic and has no lld headers).
 
 Phase 8 (charmc) lanes: a commit whose changes are all under `charmc/`, `tests/charmc/` and `docs/` runs
 `./ci.sh --charmc-only` instead of the full tier: the charmc stages, the charmc unit tests and `fmt --check`, a few
