@@ -30,6 +30,7 @@ class LaneTests(unittest.TestCase):
 
 
 class SyncTests(unittest.TestCase):
+    @unittest.skipUnless(os.path.exists(os.path.join(ROOT, ".git")), "needs a git checkout (an offload copy has none)")
     def test_tracked_files_the_gitignore_matches_are_synced(self):
         # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
         # build of charmc fails (cannot embed)
