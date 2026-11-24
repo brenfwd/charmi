@@ -18,7 +18,7 @@ allocator):
 | `write!(buf, "{}:{}", h, p)?` (`buf: Vec<u8>`) | `fmt("{}:{}", h, p).append_to_bytes(&mut buf)?` |
 | `format!("{:>w$}", x)` | `fmt("{:>w$}", x)` (`w: usize` in scope) |
 | `strum`'s `e.as_ref()` / Zig `@tagName(e)` | `meta.tag_name(E, &e)` |
-| `Box::new(x)` | `Box(T).new(a, x)?` |
+| `Box::new(x)` | `Box(T).init(a, x)?` |
 | `fs::read_to_string(p)?` | `env.fs().read_to_string(p, &mut s)?` |
 | `f.lock()?` ... `drop(f)` (Rust 1.89 `File::lock`) | `f.lock()?` ... `f.close()?` (the lock goes with the file) |
 | `println!("{}", x)` | `fmt("{}\n", x).write_to(dyn io.Writer(&mut out))?` with `var out = env.stdout()` |
