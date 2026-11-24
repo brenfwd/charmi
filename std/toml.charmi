@@ -1,23 +1,1466 @@
-// std.toml: reading values out of TOML text without allocating (
-// docs/std/22-command-lines.md "Command lines (std.cli)").
+// std.toml: TOML text.  Two levels:
 //
 //     import std.toml
 //
+//     // A value of a flat config, without allocating:
 //     let port = toml.get(text, "port")            // `port = 8080`
 //     let level = toml.get(text, "log.level")      // under `[log]`, or `log.level = ".."`
 //
-// This is the part of TOML a configuration file needs, not a full parser:
-// `key = value` lines, `[table]` headers, dotted keys, `#` comments, and
-// values written as a bare word or number (`8080`, `true`, `1.5`, `10s`) or a
-// quoted string.  `get` returns the value's text as a view of the input
-// (a string without its quotes: escape sequences are not translated, a
-// `\n` stays two bytes; arrays, inline tables, multi-line strings and quoted
-// keys are not read).  The first line that gives a key wins.  charmc's own
-// reader (charmc/src/support/toml.charmi) is the full one; this one stays small until
-// a user needs more.
+//     // The whole document (TOML 1.0): tables, arrays, every scalar kind.
+//     var strings = toml.Strings.init(alloc)   // a List(u8)
+//     var doc = toml.Doc.init(alloc)
+//     defer strings.deinit()
+//     defer doc.deinit()
+//     let root = toml.loads(&mut doc, &mut strings, text)?    // Decode: `doc.err`
+//     let name = toml.lookup(&doc, &strings, root, "name") ?? return
+//     print(toml.bytes_of(&strings, doc.node(name).text))
+//
+// `get` is the convenience for a configuration file: it returns the value's
+// text as a view of the input (a string without its quotes: escape sequences
+// are not translated, arrays, inline tables, multi-line strings and quoted
+// keys are not read; the first line that gives a key wins).  `loads` is a
+// function-by-function port of CPython 3.12's `tomllib` parser, so a decode
+// error reads exactly as Python's does.  A document is a tree of `Node`s in a
+// `Doc` arena: a table's entries and an array's items are linked lists of
+// `Entry` in insertion order; the text of keys and strings lives in `Strings`.
+// Positions are byte offsets of the UTF-8 text; the messages' columns are
+// counted in code points, as Python's str indices are.
 
+import std.collections.List
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.fmt_u64
 import std.str.trim
 import std.testing
+
+/// A run of the bytes of a `Strings`: `len` bytes from `start`.
+pub const Text = struct {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The empty text.
+pub const EMPTY: Text = Text { start: 0, len: 0 }
+
+/// The bytes the texts of a document live in: `loads` appends every key and
+/// string to it, a `Text` is a run of it.  Any `List(u8)` serves, so a
+/// caller that owns a string arena parses straight into it.
+pub const Strings = List(u8)
+
+/// The bytes of `t` ("" for a text that is not in `strings`).
+pub fn bytes_of(strings: &Strings, t: Text) []u8 {
+    let a = t.start as usize
+    strings.as_slice().slice(a, a + (t.len as usize)) ?? ""
+}
+
+/// `s` appended to `strings` as a new text; `OutOfMemory` past 4 GiB too.
+fn add_text(strings: &mut Strings, s: []u8) AllocError!Text {
+    let at = u32.try_from(strings.len()) ?? return Err(AllocError.OutOfMemory)
+    if s.len > 4294967295 -% (at as usize) { return Err(AllocError.OutOfMemory) }
+    strings.extend_from_slice(s)?
+    Ok(Text { start: at, len: s.len.truncate(u32) })
+}
+
+/// What a value is.
+pub const Kind = enum { Str, Int, Float, Bool, Datetime, Date, Time, Array, Table }
+
+/// A value.  `text`: a string's content, or the source text of a number,
+/// float or date (the canonical dump prints it); `int`: an integer's value
+/// (`big`: it does not fit an i128; TEMP(8c): 8c's big integer).
+pub const Node = struct {
+    pub kind: Kind,
+    pub text: Text,
+    pub int: i128,
+    pub big: bool,
+    pub b: bool,
+    pub first: u32,
+    pub last: u32,
+    pub count: u32,
+}
+
+/// An entry of a table (`key`) or an array (no key).
+pub const Entry = struct {
+    pub key: Text,
+    pub val: u32,
+    pub next: u32,
+}
+
+const NONE: u32 = 4294967295
+
+// A node of a `Flags` tree (tomllib's nested flag dicts).
+const FlagNode = struct {
+    key: Text,
+    flags: u8,
+    rflags: u8,
+    child: u32,
+    next: u32,
+}
+
+const FROZEN: u8 = 1
+const EXPLICIT_NEST: u8 = 2
+
+/// Why parsing stopped: a TOMLDecodeError (message in `Doc.err`), or the
+/// parser ran out of memory or of stack.
+pub const TomlError = enum { Decode, OutOfMemory, StackExhausted }
+
+/// A parsed document and the parser's state.
+pub const Doc = linear struct {
+    pub nodes: List(Node),
+    pub entries: List(Entry),
+    flag_nodes: List(FlagNode),
+    pending: List(Pending),
+    keys: List(Text),
+    /// The message of a decode error.
+    pub err: List(u8),
+
+    pub fn init(alloc: Allocator) Doc {
+        Doc {
+            nodes: List(Node).init(alloc),
+            entries: List(Entry).init(alloc),
+            flag_nodes: List(FlagNode).init(alloc),
+            pending: List(Pending).init(alloc),
+            keys: List(Text).init(alloc),
+            err: List(u8).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Doc { nodes, entries, flag_nodes, pending, keys, err } = self
+        nodes.deinit()
+        entries.deinit()
+        flag_nodes.deinit()
+        pending.deinit()
+        keys.deinit()
+        err.deinit()
+    }
+
+    /// Node `i`.
+    pub fn node(self: &Self, i: u32) Node {
+        match self.nodes.get(i as usize) {
+            Some(n) => *n,
+            None => Node {
+                kind: Kind.Bool,
+                text: EMPTY,
+                int: 0,
+                big: false,
+                b: false,
+                first: NONE,
+                last: NONE,
+                count: 0
+            },
+        }
+    }
+
+    /// Entry `i`.
+    pub fn entry(self: &Self, i: u32) ?Entry {
+        match self.entries.get(i as usize) {
+            Some(e) => Some(*e),
+            None => None,
+        }
+    }
+}
+
+// A pending flag: a key (a run of `Doc.keys`) and the flag.
+const Pending = struct { start: u32, len: u32, flag: u8 }
+
+fn ie(r: AllocError!void) TomlError!void {
+    match r {
+        Ok(_) => Ok(),
+        Err(_) => Err(TomlError.OutOfMemory),
+    }
+}
+
+fn ia(r: AllocError!Text) TomlError!Text {
+    match r {
+        Ok(t) => Ok(t),
+        Err(_) => Err(TomlError.OutOfMemory),
+    }
+}
+
+// Byte `pos` of `src`, 256 past its end.
+fn ch(src: []u8, pos: usize) u32 {
+    match src.get(pos) {
+        Some(c) => *c as u32,
+        None => 256,
+    }
+}
+
+fn at(src: []u8, pos: usize) ?u8 {
+    match src.get(pos) {
+        Some(c) => Some(*c),
+        None => None,
+    }
+}
+
+fn starts_at(src: []u8, pos: usize, s: []u8) bool {
+    match src.slice(pos, src.len) {
+        Some(rest) => mem.starts_with(rest, s),
+        None => false,
+    }
+}
+
+// -- character classes --------------------------------------------------------
+
+fn is_ws(c: u8) bool { c == 32 or c == 9 }
+fn is_ws_nl(c: u8) bool { c == 32 or c == 9 or c == 10 }
+fn is_bare(c: u8) bool {
+    (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95
+}
+fn is_hex(c: u8) bool { (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) }
+fn is_digit(c: u8) bool { c >= 48 and c <= 57 }
+fn is_ctrl(c: u8) bool { c < 32 or c == 127 }
+
+fn illegal_basic(c: u8) bool { is_ctrl(c) and c != 9 }
+fn illegal_multi(c: u8) bool { is_ctrl(c) and c != 9 and c != 10 }
+
+const WS: u8 = 0
+const WS_NL: u8 = 1
+const BARE: u8 = 2
+
+fn in_set(c: u8, set: u8) bool {
+    if set == WS { return is_ws(c) }
+    if set == WS_NL { return is_ws_nl(c) }
+    is_bare(c)
+}
+
+// tomllib: _parser.skip_chars
+fn skip_chars(src: []u8, pos: usize, set: u8) usize {
+    var p = pos
+    loop {
+        let c = at(src, p) ?? break
+        if not in_set(c, set) { break }
+        p +%= 1
+    }
+    p
+}
+
+// -- errors -------------------------------------------------------------------
+
+// tomllib: _parser.suffixed_err
+// `msg` plus ` (at line L, column C)` / ` (at end of document)` into
+// `doc.err`; the caller returns `TomlError.Decode`.
+fn suffixed_err(doc: &mut Doc, src: []u8, pos: usize, msg: []u8) TomlError {
+    doc.err.clear()
+    let _ = doc.err.extend_from_slice(msg)
+    let _ = doc.err.extend_from_slice(" (at ")
+    if pos >= src.len {
+        let _ = doc.err.extend_from_slice("end of document")
+    } else {
+        var line: u64 = 1
+        var last_nl: usize = 0
+        var seen_nl = false
+        var i: usize = 0
+        while i < pos {
+            if ch(src, i) == 10 {
+                line +%= 1
+                last_nl = i
+                seen_nl = true
+            }
+            i +%= 1
+        }
+        // Columns count code points (Python str indices).
+        let from = if seen_nl { last_nl } else { 0 }
+        var col: u64 = if seen_nl { 0 } else { 1 }
+        i = from
+        while i < pos {
+            let c = at(src, i) ?? 0
+            if c < 128 or c >= 192 { col +%= 1 }
+            i +%= 1
+        }
+        let _ = doc.err.extend_from_slice("line ")
+        push_u64(&mut doc.err, line)
+        let _ = doc.err.extend_from_slice(", column ")
+        push_u64(&mut doc.err, col)
+    }
+    let _ = doc.err.extend_from_slice(")")
+    TomlError.Decode
+}
+
+fn push_u64(out: &mut List(u8), n: u64) void {
+    var buf: [20]u8 = [0u8] ** 20
+    let _ = out.extend_from_slice(fmt_u64(&mut buf, n))
+}
+
+/// Python's `repr` of a str (TEMP(8c): non-ASCII code points are kept as
+/// printable; 8c's strrepr has the Unicode table).
+pub fn py_repr(out: &mut List(u8), s: []u8) void {
+    let has_single = mem.index_of(s, 39).is_some()
+    let has_double = mem.index_of(s, 34).is_some()
+    let q: u8 = if has_single and not has_double { 34 } else { 39 }
+    let _ = out.push(q)
+    for c in s {
+        if c == 92 {
+            let _ = out.extend_from_slice("\\\\")
+        } else if c == q {
+            let _ = out.push(92)
+            let _ = out.push(q)
+        } else if c == 10 {
+            let _ = out.extend_from_slice("\\n")
+        } else if c == 13 {
+            let _ = out.extend_from_slice("\\r")
+        } else if c == 9 {
+            let _ = out.extend_from_slice("\\t")
+        } else if c < 32 or c == 127 {
+            let hex: []u8 = "0123456789abcdef"
+            let _ = out.extend_from_slice("\\x")
+            let _ = out.push(at(hex, (c >> 4) as usize) ?? 48)
+            let _ = out.push(at(hex, (c & 15) as usize) ?? 48)
+        } else {
+            let _ = out.push(c)
+        }
+    }
+    let _ = out.push(q)
+}
+
+// A key tuple's repr: `('a', 'b')`, `('a',)`.
+fn key_repr(out: &mut List(u8), pool: &Strings, key: []Text) void {
+    let _ = out.push(40)
+    var i: usize = 0
+    for k in key {
+        if i > 0 { let _ = out.extend_from_slice(", ") }
+        py_repr(out, bytes_of(pool, k))
+        i +%= 1
+    }
+    if key.len == 1 { let _ = out.push(44) }
+    let _ = out.push(41)
+}
+
+fn err_key(
+    doc: &mut Doc,
+    pool: &Strings,
+    src: []u8,
+    pos: usize,
+    pre: []u8,
+    key: []Text,
+    post: []u8,
+) TomlError {
+    var m = List(u8).init(pool.alloc)
+    let _ = m.extend_from_slice(pre)
+    key_repr(&mut m, pool, key)
+    let _ = m.extend_from_slice(post)
+    let e = suffixed_err(doc, src, pos, &m)
+    m.deinit()
+    e
+}
+
+fn err_repr(doc: &mut Doc, src: []u8, pos: usize, pre: []u8, s: []u8) TomlError {
+    var m = List(u8).init(doc.err.alloc)
+    let _ = m.extend_from_slice(pre)
+    py_repr(&mut m, s)
+    let e = suffixed_err(doc, src, pos, &m)
+    m.deinit()
+    e
+}
+
+// -- the document -------------------------------------------------------------
+
+fn new_node(doc: &mut Doc, kind: Kind) TomlError!u32 {
+    let i = doc.nodes.len().truncate(u32)
+    ie(doc.nodes.push(Node {
+        kind: kind,
+        text: EMPTY,
+        int: 0,
+        big: false,
+        b: false,
+        first: NONE,
+        last: NONE,
+        count: 0
+    }))?
+    Ok(i)
+}
+
+fn add_entry(doc: &mut Doc, cont: u32, key: Text, val: u32) TomlError!void {
+    let e = doc.entries.len().truncate(u32)
+    ie(doc.entries.push(Entry { key: key, val: val, next: NONE }))?
+    let last = doc.node(cont).last
+    if last == NONE {
+        if doc.nodes.get_mut(cont as usize) is Some(n) {
+            n.first = e
+        }
+    } else if doc.entries.get_mut(last as usize) is Some(x) {
+        x.next = e
+    }
+    if doc.nodes.get_mut(cont as usize) is Some(n) {
+        n.last = e
+        n.count +%= 1
+    }
+    Ok()
+}
+
+/// The value of `key` in table `t` (None: absent).
+pub fn lookup(doc: &Doc, pool: &Strings, t: u32, key: []u8) ?u32 {
+    var e = doc.node(t).first
+    while e != NONE {
+        let x = doc.entry(e) ?? return None
+        if bytes_of(pool, x.key) == key { return Some(x.val) }
+        e = x.next
+    }
+    None
+}
+
+fn is_kind(n: Node, k: Kind) bool { n.kind == k }
+
+// tomllib: _parser.NestedDict.get_or_create_nest
+// The table behind `key` from table `root` (None: KeyError).
+fn get_or_create_nest(
+    doc: &mut Doc,
+    pool: &Strings,
+    root: u32,
+    key: []Text,
+    access_lists: bool,
+) TomlError!?u32 {
+    var cont = root
+    for k in key {
+        var next = lookup(doc, pool, cont, bytes_of(pool, k)) ?? {
+            let t = new_node(doc, Kind.Table)?
+            add_entry(doc, cont, k, t)?
+            t
+        }
+        let n = doc.node(next)
+        if access_lists and is_kind(n, Kind.Array) {
+            let last = doc.entry(n.last) ?? return Ok(None)
+            next = last.val
+        }
+        if not is_kind(doc.node(next), Kind.Table) { return Ok(None) }
+        cont = next
+    }
+    Ok(Some(cont))
+}
+
+// tomllib: _parser.NestedDict.append_nest_to_list
+fn append_nest_to_list(doc: &mut Doc, pool: &Strings, root: u32, key: []Text) TomlError!bool {
+    let n = key.len
+    if n == 0 { return Ok(false) }
+    let cont = get_or_create_nest(doc, pool, root, key.slice(0, n -% 1) ?? return Ok(false), true)?
+        ?? return Ok(false)
+    let last_key = *(key.get(n -% 1) ?? return Ok(false))
+    match lookup(doc, pool, cont, bytes_of(pool, last_key)) {
+        Some(l) => {
+            if not is_kind(doc.node(l), Kind.Array) { return Ok(false) }
+            let t = new_node(doc, Kind.Table)?
+            add_entry(doc, l, EMPTY, t)?
+        },
+        None => {
+            let l = new_node(doc, Kind.Array)?
+            let t = new_node(doc, Kind.Table)?
+            add_entry(doc, l, EMPTY, t)?
+            add_entry(doc, cont, last_key, l)?
+        },
+    }
+    Ok(true)
+}
+
+// -- flags --------------------------------------------------------------------
+
+// A flag tree's root: a node whose children are the top-level keys.
+fn new_flags(doc: &mut Doc) TomlError!u32 {
+    let i = doc.flag_nodes.len().truncate(u32)
+    ie(doc.flag_nodes.push(FlagNode { key: EMPTY, flags: 0, rflags: 0, child: NONE, next: NONE }))?
+    Ok(i)
+}
+
+fn fnode(doc: &Doc, i: u32) FlagNode {
+    match doc.flag_nodes.get(i as usize) {
+        Some(n) => *n,
+        None => FlagNode { key: EMPTY, flags: 0, rflags: 0, child: NONE, next: NONE },
+    }
+}
+
+fn find_child(doc: &Doc, pool: &Strings, parent: u32, key: Text) ?u32 {
+    var c = fnode(doc, parent).child
+    while c != NONE {
+        let n = fnode(doc, c)
+        if bytes_of(pool, n.key) == bytes_of(pool, key) { return Some(c) }
+        c = n.next
+    }
+    None
+}
+
+fn child_or_new(doc: &mut Doc, pool: &Strings, parent: u32, key: Text) TomlError!u32 {
+    if find_child(doc, pool, parent, key) is Some(c) {
+        return Ok(c)
+    }
+    let i = doc.flag_nodes.len().truncate(u32)
+    let head = fnode(doc, parent).child
+    ie(doc.flag_nodes.push(FlagNode { key: key, flags: 0, rflags: 0, child: NONE, next: head }))?
+    if doc.flag_nodes.get_mut(parent as usize) is Some(p) {
+        p.child = i
+    }
+    Ok(i)
+}
+
+// tomllib: _parser.Flags.set
+fn flags_set(
+    doc: &mut Doc,
+    pool: &Strings,
+    root: u32,
+    key: []Text,
+    flag: u8,
+    recursive: bool,
+) TomlError!void {
+    var cont = root
+    for k in key { cont = child_or_new(doc, pool, cont, k)? }
+    if doc.flag_nodes.get_mut(cont as usize) is Some(n) {
+        if recursive { n.rflags |= flag } else { n.flags |= flag }
+    }
+    Ok()
+}
+
+// tomllib: _parser.Flags.is_
+fn flags_is(doc: &Doc, pool: &Strings, root: u32, key: []Text, flag: u8) bool {
+    if key.len == 0 { return false }
+    var cont = root
+    var i: usize = 0
+    for k in key {
+        let c = find_child(doc, pool, cont, k) ?? return false
+        let n = fnode(doc, c)
+        if i +% 1 == key.len { return (n.flags & flag) != 0 or (n.rflags & flag) != 0 }
+        if (n.rflags & flag) != 0 { return true }
+        cont = c
+        i +%= 1
+    }
+    false
+}
+
+// tomllib: _parser.Flags.unset_all
+fn flags_unset_all(doc: &mut Doc, pool: &Strings, root: u32, key: []Text) void {
+    if key.len == 0 { return }
+    var cont = root
+    var i: usize = 0
+    for k in key {
+        if i +% 1 == key.len { break }
+        cont = find_child(doc, pool, cont, k) ?? return
+        i +%= 1
+    }
+    let stem = *(key.get(key.len -% 1) ?? return)
+    // Unlink the child named `stem`.
+    var prev = NONE
+    var c = fnode(doc, cont).child
+    while c != NONE {
+        let n = fnode(doc, c)
+        if bytes_of(pool, n.key) == bytes_of(pool, stem) {
+            if prev == NONE {
+                if doc.flag_nodes.get_mut(cont as usize) is Some(p) {
+                    p.child = n.next
+                }
+            } else if doc.flag_nodes.get_mut(prev as usize) is Some(p) {
+                p.next = n.next
+            }
+            return
+        }
+        prev = c
+        c = n.next
+    }
+}
+
+// tomllib: _parser.Flags.add_pending
+fn add_pending(doc: &mut Doc, key: []Text, flag: u8) TomlError!void {
+    let start = doc.keys.len().truncate(u32)
+    ie(doc.keys.extend_from_slice(key))?
+    ie(doc.pending.push(Pending { start: start, len: key.len.truncate(u32), flag: flag }))
+}
+
+// tomllib: _parser.Flags.finalize_pending
+fn finalize_pending(doc: &mut Doc, pool: &Strings, root: u32) TomlError!void {
+    var key = List(Text).init(pool.alloc)
+    let r = finalize_in(doc, pool, root, &mut key)
+    key.deinit()
+    r
+}
+
+fn finalize_in(doc: &mut Doc, pool: &Strings, root: u32, key: &mut List(Text)) TomlError!void {
+    var i: usize = 0
+    while i < doc.pending.len() {
+        let p = doc.pending[i]
+        key.clear()
+        let a = p.start as usize
+        ie(key.extend_from_slice(doc.keys.as_slice().slice(a, a +% (p.len as usize)) ?? &[]))?
+        flags_set(doc, pool, root, &key, p.flag, false)?
+        i +%= 1
+    }
+    doc.pending.clear()
+    Ok()
+}
+
+// -- the parser ---------------------------------------------------------------
+
+/// The parse state threaded through the rules: the source and the pool.
+const St = struct {
+    root: u32,
+    flags: u32,
+}
+
+// tomllib: _parser.loads
+/// Parses `text` (newlines already `\n`): the root table, or `Decode`
+/// with the message in `doc.err`.
+pub fn loads(doc: &mut Doc, pool: &mut Strings, text: []u8) TomlError!u32 {
+    // "\r\n" -> "\n" (tomllib's own replace).
+    var src = List(u8).init(pool.alloc)
+    var i: usize = 0
+    var bad = false
+    while i < text.len {
+        let c = at(text, i) ?? 0
+        if c == 13 and ch(text, i +% 1) == 10 {
+            i +%= 1
+            continue
+        }
+        if src.push(c).is_err() { bad = true }
+        i +%= 1
+    }
+    let r: TomlError!u32 = if bad {
+        Err(TomlError.OutOfMemory)
+    } else {
+        loads_in(doc, pool, &src)
+    }
+    src.deinit()
+    r
+}
+
+fn loads_in(doc: &mut Doc, pool: &mut Strings, src: []u8) TomlError!u32 {
+    let root = new_node(doc, Kind.Table)?
+    let flags = new_flags(doc)?
+    let st = St { root: root, flags: flags }
+    var header = List(Text).init(pool.alloc)
+    let r = statements(doc, pool, src, st, &mut header)
+    header.deinit()
+    r?
+    Ok(root)
+}
+
+fn statements(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    st: St,
+    header: &mut List(Text),
+) TomlError!void {
+    var pos: usize = 0
+    loop {
+        pos = skip_chars(src, pos, WS)
+        let lead = at(src, pos) ?? break
+        if lead == 10 {
+            pos +%= 1
+            continue
+        }
+        if is_bare(lead) or lead == 34 or lead == 39 {
+            pos = key_value_rule(doc, pool, src, pos, st, &header)?
+            pos = skip_chars(src, pos, WS)
+        } else if lead == 91 {
+            finalize_pending(doc, pool, st.flags)?
+            header.clear()
+            if ch(src, pos +% 1) == 91 {
+                pos = create_list_rule(doc, pool, src, pos, st, header)?
+            } else {
+                pos = create_dict_rule(doc, pool, src, pos, st, header)?
+            }
+            pos = skip_chars(src, pos, WS)
+        } else if lead != 35 {
+            return Err(suffixed_err(doc, src, pos, "Invalid statement"))
+        }
+        pos = skip_comment(doc, src, pos)?
+        let trailing = at(src, pos) ?? break
+        if trailing != 10 {
+            return Err(
+                suffixed_err(
+                    doc,
+                    src,
+                    pos,
+                    "Expected newline or end of document after a statement",
+                ),
+            )
+        }
+        pos +%= 1
+    }
+    Ok()
+}
+
+// tomllib: _parser.skip_until
+fn skip_until(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    expect: []u8,
+    error_on_multi: bool,
+    error_on_eof: bool,
+) TomlError!usize {
+    var new_pos = src.len
+    var found = false
+    var i = pos
+    while i +% expect.len <= src.len {
+        if starts_at(src, i, expect) {
+            new_pos = i
+            found = true
+            break
+        }
+        i +%= 1
+    }
+    if not found and error_on_eof {
+        return Err(err_repr(doc, src, new_pos, "Expected ", expect))
+    }
+    for p in pos..new_pos {
+        let c = at(src, p) ?? 0
+        let bad = if error_on_multi { illegal_multi(c) } else { illegal_basic(c) }
+        if bad {
+            var one: [_]u8 = [c]
+            return Err(err_repr(doc, src, p, "Found invalid character ", &one))
+        }
+    }
+    Ok(new_pos)
+}
+
+// tomllib: _parser.skip_comment
+fn skip_comment(doc: &mut Doc, src: []u8, pos: usize) TomlError!usize {
+    if ch(src, pos) == 35 { return skip_until(doc, src, pos +% 1, "\n", false, false) }
+    Ok(pos)
+}
+
+// tomllib: _parser.skip_comments_and_array_ws
+fn skip_comments_and_array_ws(doc: &mut Doc, src: []u8, pos: usize) TomlError!usize {
+    var p = pos
+    loop {
+        let before = p
+        p = skip_chars(src, p, WS_NL)
+        p = skip_comment(doc, src, p)?
+        if p == before { return Ok(p) }
+    }
+}
+
+// tomllib: _parser.create_dict_rule
+fn create_dict_rule(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    st: St,
+    key: &mut List(Text),
+) TomlError!usize {
+    var p = skip_chars(src, pos +% 1, WS)
+    p = parse_key(doc, pool, src, p, key)?
+    let k = key.as_slice()
+    if flags_is(doc, pool, st.flags, k, EXPLICIT_NEST) or flags_is(doc, pool, st.flags, k, FROZEN) {
+        return Err(err_key(doc, pool, src, p, "Cannot declare ", k, " twice"))
+    }
+    flags_set(doc, pool, st.flags, k, EXPLICIT_NEST, false)?
+    if get_or_create_nest(doc, pool, st.root, k, true)?.is_none() {
+        return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
+    }
+    if not starts_at(src, p, "]") {
+        return Err(suffixed_err(doc, src, p, "Expected ']' at the end of a table declaration"))
+    }
+    Ok(p +% 1)
+}
+
+// tomllib: _parser.create_list_rule
+fn create_list_rule(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    st: St,
+    key: &mut List(Text),
+) TomlError!usize {
+    var p = skip_chars(src, pos +% 2, WS)
+    p = parse_key(doc, pool, src, p, key)?
+    let k = key.as_slice()
+    if flags_is(doc, pool, st.flags, k, FROZEN) {
+        return Err(err_key(doc, pool, src, p, "Cannot mutate immutable namespace ", k, ""))
+    }
+    flags_unset_all(doc, pool, st.flags, k)
+    flags_set(doc, pool, st.flags, k, EXPLICIT_NEST, false)?
+    if not append_nest_to_list(doc, pool, st.root, k)? {
+        return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
+    }
+    if not starts_at(src, p, "]]") {
+        return Err(suffixed_err(doc, src, p, "Expected ']]' at the end of an array declaration"))
+    }
+    Ok(p +% 2)
+}
+
+// tomllib: _parser.key_value_rule
+fn key_value_rule(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    st: St,
+    header: []Text,
+) TomlError!usize {
+    var key = List(Text).init(pool.alloc)
+    var abs = List(Text).init(pool.alloc)
+    let r = key_value_in(doc, pool, src, pos, st, header, &mut key, &mut abs)
+    key.deinit()
+    abs.deinit()
+    r
+}
+
+fn key_value_in(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    st: St,
+    header: []Text,
+    key: &mut List(Text),
+    abs: &mut List(Text),
+) TomlError!usize {
+    let (p, value) = parse_key_value_pair(doc, pool, src, pos, key)?
+    let k = key.as_slice()
+    let n = k.len
+    // header + key[:i] for i in 1..len(key)
+    for i in 1..n {
+        abs.clear()
+        ie(abs.extend_from_slice(header))?
+        ie(abs.extend_from_slice(k.slice(0, i) ?? &[]))?
+        if flags_is(doc, pool, st.flags, &abs, EXPLICIT_NEST) {
+            return Err(err_key(doc, pool, src, p, "Cannot redefine namespace ", &abs, ""))
+        }
+        add_pending(doc, &abs, EXPLICIT_NEST)?
+    }
+    abs.clear()
+    ie(abs.extend_from_slice(header))?
+    ie(abs.extend_from_slice(k.slice(0, n -% 1) ?? &[]))?
+    if flags_is(doc, pool, st.flags, &abs, FROZEN) {
+        return Err(err_key(doc, pool, src, p, "Cannot mutate immutable namespace ", &abs, ""))
+    }
+    let nest = get_or_create_nest(doc, pool, st.root, &abs, true)?
+        ?? return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
+    let stem = *(k.get(n -% 1) ?? return Err(TomlError.OutOfMemory))
+    if lookup(doc, pool, nest, bytes_of(pool, stem)).is_some() {
+        return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
+    }
+    let vn = doc.node(value)
+    if is_kind(vn, Kind.Table) or is_kind(vn, Kind.Array) {
+        abs.clear()
+        ie(abs.extend_from_slice(header))?
+        ie(abs.extend_from_slice(k))?
+        flags_set(doc, pool, st.flags, &abs, FROZEN, true)?
+    }
+    add_entry(doc, nest, stem, value)?
+    Ok(p)
+}
+
+// tomllib: _parser.parse_key_value_pair
+fn parse_key_value_pair(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    key: &mut List(Text),
+) TomlError!(usize, u32) {
+    var p = parse_key(doc, pool, src, pos, key)?
+    if ch(src, p) != 61 {
+        return Err(suffixed_err(doc, src, p, "Expected '=' after a key in a key/value pair"))
+    }
+    p = skip_chars(src, p +% 1, WS)
+    parse_value(doc, pool, src, p)
+}
+
+// tomllib: _parser.parse_key
+fn parse_key(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    key: &mut List(Text),
+) TomlError!usize {
+    key.clear()
+    let (p0, part) = parse_key_part(doc, pool, src, pos)?
+    ie(key.push(part))?
+    var p = skip_chars(src, p0, WS)
+    loop {
+        if ch(src, p) != 46 { return Ok(p) }
+        p = skip_chars(src, p +% 1, WS)
+        let (p1, part1) = parse_key_part(doc, pool, src, p)?
+        ie(key.push(part1))?
+        p = skip_chars(src, p1, WS)
+    }
+}
+
+// tomllib: _parser.parse_key_part
+fn parse_key_part(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(
+    usize,
+    Text,
+) {
+    let c = at(src, pos) ?? 0
+    if at(src, pos).is_some() and is_bare(c) {
+        let p = skip_chars(src, pos, BARE)
+        let t = ia(add_text(pool, src.slice(pos, p) ?? ""))?
+        return Ok((p, t))
+    }
+    if c == 39 and at(src, pos).is_some() { return parse_literal_str(doc, pool, src, pos) }
+    if c == 34 and at(src, pos).is_some() { return parse_one_line_basic_str(doc, pool, src, pos) }
+    Err(suffixed_err(doc, src, pos, "Invalid initial character for a key part"))
+}
+
+// tomllib: _parser.parse_one_line_basic_str
+fn parse_one_line_basic_str(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(
+    usize,
+    Text,
+) {
+    parse_basic_str(doc, pool, src, pos +% 1, false)
+}
+
+// tomllib: _parser.parse_array
+@recursive(max_depth = 2000)
+fn parse_array(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(usize, u32) {
+    let arr = new_node(doc, Kind.Array)?
+    var p = skip_comments_and_array_ws(doc, src, pos +% 1)?
+    if starts_at(src, p, "]") { return Ok((p +% 1, arr)) }
+    loop {
+        let (p1, val) = parse_value(doc, pool, src, p)?
+        add_entry(doc, arr, EMPTY, val)?
+        p = skip_comments_and_array_ws(doc, src, p1)?
+        let c = ch(src, p)
+        if c == 93 { return Ok((p +% 1, arr)) }
+        if c != 44 { return Err(suffixed_err(doc, src, p, "Unclosed array")) }
+        p = skip_comments_and_array_ws(doc, src, p +% 1)?
+        if starts_at(src, p, "]") { return Ok((p +% 1, arr)) }
+    }
+}
+
+// tomllib: _parser.parse_inline_table
+@recursive(max_depth = 2000)
+fn parse_inline_table(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(
+    usize,
+    u32,
+) {
+    var key = List(Text).init(pool.alloc)
+    let r = inline_in(doc, pool, src, pos, &mut key)
+    key.deinit()
+    r
+}
+
+fn inline_in(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    key: &mut List(Text),
+) TomlError!(usize, u32) {
+    let table = new_node(doc, Kind.Table)?
+    let flags = new_flags(doc)?
+    var p = skip_chars(src, pos +% 1, WS)
+    if starts_at(src, p, "}") { return Ok((p +% 1, table)) }
+    loop {
+        let (p1, value) = parse_key_value_pair(doc, pool, src, p, key)?
+        p = p1
+        let k = key.as_slice()
+        let n = k.len
+        if flags_is(doc, pool, flags, k, FROZEN) {
+            return Err(err_key(doc, pool, src, p, "Cannot mutate immutable namespace ", k, ""))
+        }
+        let nest = get_or_create_nest(doc, pool, table, k.slice(0, n -% 1) ?? &[], false)?
+            ?? return Err(suffixed_err(doc, src, p, "Cannot overwrite a value"))
+        let stem = *(k.get(n -% 1) ?? return Err(TomlError.OutOfMemory))
+        if lookup(doc, pool, nest, bytes_of(pool, stem)).is_some() {
+            var m = List(u8).init(pool.alloc)
+            let _ = m.extend_from_slice("Duplicate inline table key ")
+            py_repr(&mut m, bytes_of(pool, stem))
+            let e = suffixed_err(doc, src, p, &m)
+            m.deinit()
+            return Err(e)
+        }
+        add_entry(doc, nest, stem, value)?
+        p = skip_chars(src, p, WS)
+        let c = ch(src, p)
+        if c == 125 { return Ok((p +% 1, table)) }
+        if c != 44 { return Err(suffixed_err(doc, src, p, "Unclosed inline table")) }
+        let vn = doc.node(value)
+        if is_kind(vn, Kind.Table) or is_kind(vn, Kind.Array) {
+            flags_set(doc, pool, flags, k, FROZEN, true)?
+        }
+        p = skip_chars(src, p +% 1, WS)
+    }
+}
+
+// tomllib: _parser.parse_basic_str_escape
+fn parse_basic_str_escape(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    multiline: bool,
+    out: &mut List(u8),
+) TomlError!usize {
+    let escape_char = ch(src, pos +% 1)
+    var p = pos +% 2
+    if multiline and (escape_char == 32 or escape_char == 9 or escape_char == 10) {
+        if escape_char != 10 {
+            p = skip_chars(src, p, WS)
+            let c = at(src, p) ?? return Ok(p)
+            if c != 10 { return Err(suffixed_err(doc, src, p, "Unescaped '\\' in a string")) }
+            p +%= 1
+        }
+        return Ok(skip_chars(src, p, WS_NL))
+    }
+    if escape_char == 117 { return parse_hex_char(doc, src, p, 4, out) }
+    if escape_char == 85 { return parse_hex_char(doc, src, p, 8, out) }
+    let rep: u8 = match escape_char {
+        98 => 8,
+        116 => 9,
+        110 => 10,
+        102 => 12,
+        114 => 13,
+        34 => 34,
+        92 => 92,
+        _ => return Err(suffixed_err(doc, src, p, "Unescaped '\\' in a string")),
+    }
+    ie(out.push(rep))?
+    Ok(p)
+}
+
+// tomllib: _parser.parse_basic_str_escape_multiline
+fn parse_basic_str_escape_multiline(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    out: &mut List(u8),
+) TomlError!usize {
+    parse_basic_str_escape(doc, src, pos, true, out)
+}
+
+// tomllib: _parser.parse_hex_char
+fn parse_hex_char(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    hex_len: usize,
+    out: &mut List(u8),
+) TomlError!usize {
+    var v: u32 = 0
+    for i in 0..hex_len {
+        let c = at(src, pos +% i) ?? return Err(suffixed_err(doc, src, pos, "Invalid hex value"))
+        if not is_hex(c) { return Err(suffixed_err(doc, src, pos, "Invalid hex value")) }
+        let d: u32 = if c <= 57 {
+            (c -% 48) as u32
+        } else if c >= 97 {
+            (c -% 87) as u32
+        } else {
+            (c -% 55) as u32
+        }
+        v = v.shl_wrapping(4) | d
+    }
+    let p = pos +% hex_len
+    if not is_unicode_scalar_value(v) {
+        return Err(suffixed_err(doc, src, p, "Escaped character is not a Unicode scalar value"))
+    }
+    push_utf8(out, v)?
+    Ok(p)
+}
+
+fn push_utf8(out: &mut List(u8), v: u32) TomlError!void {
+    if v < 128 { return ie(out.push(v.truncate(u8))) }
+    if v < 2048 {
+        ie(out.push((192 | v.shr_wrapping(6)).truncate(u8)))?
+        return ie(out.push((128 | (v & 63)).truncate(u8)))
+    }
+    if v < 65536 {
+        ie(out.push((224 | v.shr_wrapping(12)).truncate(u8)))?
+        ie(out.push((128 | (v.shr_wrapping(6) & 63)).truncate(u8)))?
+        return ie(out.push((128 | (v & 63)).truncate(u8)))
+    }
+    ie(out.push((240 | v.shr_wrapping(18)).truncate(u8)))?
+    ie(out.push((128 | (v.shr_wrapping(12) & 63)).truncate(u8)))?
+    ie(out.push((128 | (v.shr_wrapping(6) & 63)).truncate(u8)))?
+    ie(out.push((128 | (v & 63)).truncate(u8)))
+}
+
+// tomllib: _parser.is_unicode_scalar_value
+fn is_unicode_scalar_value(cp: u32) bool { cp <= 55295 or (cp >= 57344 and cp <= 1114111) }
+
+// tomllib: _parser.parse_literal_str
+fn parse_literal_str(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(
+    usize,
+    Text,
+) {
+    let start = pos +% 1
+    let p = skip_until(doc, src, start, "'", false, true)?
+    let t = ia(add_text(pool, src.slice(start, p) ?? ""))?
+    Ok((p +% 1, t))
+}
+
+// tomllib: _parser.parse_multiline_str
+fn parse_multiline_str(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    literal: bool,
+) TomlError!(usize, Text) {
+    var p = pos +% 3
+    if starts_at(src, p, "\n") { p +%= 1 }
+    var out = List(u8).init(pool.alloc)
+    let r = multiline_in(doc, src, p, literal, &mut out)
+    let res: TomlError!(usize, Text) = match r {
+        Ok(q) => match ia(add_text(pool, &out)) {
+            Ok(t) => Ok((q, t)),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    res
+}
+
+fn multiline_in(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    literal: bool,
+    out: &mut List(u8),
+) TomlError!usize {
+    var p = pos
+    var delim: []u8 = "\""
+    if literal {
+        delim = "'"
+        let end = skip_until(doc, src, p, "'''", true, true)?
+        ie(out.extend_from_slice(src.slice(p, end) ?? ""))?
+        p = end +% 3
+    } else {
+        p = basic_str_in(doc, src, p, true, out)?
+    }
+    if not starts_at(src, p, delim) { return Ok(p) }
+    p +%= 1
+    ie(out.extend_from_slice(delim))?
+    if not starts_at(src, p, delim) { return Ok(p) }
+    ie(out.extend_from_slice(delim))?
+    Ok(p +% 1)
+}
+
+// tomllib: _parser.parse_basic_str
+fn parse_basic_str(
+    doc: &mut Doc,
+    pool: &mut Strings,
+    src: []u8,
+    pos: usize,
+    multiline: bool,
+) TomlError!(usize, Text) {
+    var out = List(u8).init(pool.alloc)
+    let r = basic_str_in(doc, src, pos, multiline, &mut out)
+    let res: TomlError!(usize, Text) = match r {
+        Ok(q) => match ia(add_text(pool, &out)) {
+            Ok(t) => Ok((q, t)),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+    out.deinit()
+    res
+}
+
+fn basic_str_in(
+    doc: &mut Doc,
+    src: []u8,
+    pos: usize,
+    multiline: bool,
+    out: &mut List(u8),
+) TomlError!usize {
+    var p = pos
+    var start = pos
+    loop {
+        let c = at(src, p) ?? return Err(suffixed_err(doc, src, p, "Unterminated string"))
+        if c == 34 {
+            if not multiline {
+                ie(out.extend_from_slice(src.slice(start, p) ?? ""))?
+                return Ok(p +% 1)
+            }
+            if starts_at(src, p, "\"\"\"") {
+                ie(out.extend_from_slice(src.slice(start, p) ?? ""))?
+                return Ok(p +% 3)
+            }
+            p +%= 1
+            continue
+        }
+        if c == 92 {
+            ie(out.extend_from_slice(src.slice(start, p) ?? ""))?
+            p = if multiline {
+                parse_basic_str_escape_multiline(doc, src, p, out)?
+            } else {
+                parse_basic_str_escape(doc, src, p, false, out)?
+            }
+            start = p
+            continue
+        }
+        let bad = if multiline { illegal_multi(c) } else { illegal_basic(c) }
+        if bad {
+            var one: [_]u8 = [c]
+            return Err(err_repr(doc, src, p, "Illegal character ", &one))
+        }
+        p +%= 1
+    }
+}
+
+// tomllib: _parser.parse_value
+@recursive(max_depth = 2000)
+fn parse_value(doc: &mut Doc, pool: &mut Strings, src: []u8, pos: usize) TomlError!(usize, u32) {
+    let c = ch(src, pos)
+    if c == 34 {
+        let (p, t) = if starts_at(src, pos, "\"\"\"") {
+            parse_multiline_str(doc, pool, src, pos, false)?
+        } else {
+            parse_one_line_basic_str(doc, pool, src, pos)?
+        }
+        return text_node(doc, Kind.Str, p, t)
+    }
+    if c == 39 {
+        let (p, t) = if starts_at(src, pos, "'''") {
+            parse_multiline_str(doc, pool, src, pos, true)?
+        } else {
+            parse_literal_str(doc, pool, src, pos)?
+        }
+        return text_node(doc, Kind.Str, p, t)
+    }
+    if c == 116 and starts_at(src, pos, "true") { return bool_node(doc, pos +% 4, true) }
+    if c == 102 and starts_at(src, pos, "false") { return bool_node(doc, pos +% 5, false) }
+    if c == 91 { return parse_array(doc, pool, src, pos) }
+    if c == 123 { return parse_inline_table(doc, pool, src, pos) }
+    if match_datetime(src, pos) is Some(m) {
+        if not m.valid { return Err(suffixed_err(doc, src, pos, "Invalid date or datetime")) }
+        let t = ia(add_text(pool, src.slice(pos, m.end) ?? ""))?
+        return text_node(doc, if m.has_time { Kind.Datetime } else { Kind.Date }, m.end, t)
+    }
+    if match_time(src, pos) is Some(e) {
+        let t = ia(add_text(pool, src.slice(pos, e) ?? ""))?
+        return text_node(doc, Kind.Time, e, t)
+    }
+    if match_number(src, pos) is Some((e, float)) {
+        let text = src.slice(pos, e) ?? ""
+        let t = ia(add_text(pool, text))?
+        let (p, n) = text_node(doc, if float { Kind.Float } else { Kind.Int }, e, t)?
+        if not float {
+            let (v, big) = int_value(text)
+            if doc.nodes.get_mut(n as usize) is Some(x) {
+                x.int = v
+                x.big = big
+            }
+        }
+        return Ok((p, n))
+    }
+    let three = src.slice(pos, pos +% 3) ?? ""
+    if three == "inf" or three == "nan" {
+        let t = ia(add_text(pool, three))?
+        return text_node(doc, Kind.Float, pos +% 3, t)
+    }
+    let four = src.slice(pos, pos +% 4) ?? ""
+    if four is "-inf" | "+inf" | "-nan" | "+nan" {
+        let t = ia(add_text(pool, four))?
+        return text_node(doc, Kind.Float, pos +% 4, t)
+    }
+    Err(suffixed_err(doc, src, pos, "Invalid value"))
+}
+
+fn text_node(doc: &mut Doc, kind: Kind, p: usize, t: Text) TomlError!(usize, u32) {
+    let n = new_node(doc, kind)?
+    if doc.nodes.get_mut(n as usize) is Some(x) {
+        x.text = t
+    }
+    Ok((p, n))
+}
+
+fn bool_node(doc: &mut Doc, p: usize, b: bool) TomlError!(usize, u32) {
+    let n = new_node(doc, Kind.Bool)?
+    if doc.nodes.get_mut(n as usize) is Some(x) {
+        x.b = b
+    }
+    Ok((p, n))
+}
+
+// -- _re.py, by hand ----------------------------------------------------------
+
+// `n` digits at `pos` (their value), or None.
+fn digits(src: []u8, pos: usize, n: usize) ?u32 {
+    var v: u32 = 0
+    for i in 0..n {
+        let c = at(src, pos +% i) ?? return None
+        if not is_digit(c) { return None }
+        v = v *% 10 +% ((c -% 48) as u32)
+    }
+    Some(v)
+}
+
+// `HH:MM:SS(.ffffff)?` at `pos`: its end, or None.
+fn time_at(src: []u8, pos: usize) ?usize {
+    let h = digits(src, pos, 2) ?? return None
+    if h > 23 or ch(src, pos +% 2) != 58 { return None }
+    let m = digits(src, pos +% 3, 2) ?? return None
+    if m > 59 or ch(src, pos +% 5) != 58 { return None }
+    let s = digits(src, pos +% 6, 2) ?? return None
+    if s > 59 { return None }
+    var e = pos +% 8
+    if ch(src, e) == 46 and match at(src, e +% 1) {
+        Some(c) => is_digit(c),
+        None => false,
+    } {
+        e +%= 1
+        while match at(src, e) {
+            Some(c) => is_digit(c),
+            None => false,
+        } {
+            e +%= 1
+        }
+    }
+    Some(e)
+}
+
+// tomllib: _re.match_to_localtime
+// RE_LOCALTIME.match
+fn match_time(src: []u8, pos: usize) ?usize { time_at(src, pos) }
+
+/// A RE_DATETIME match: its end, whether it has a time, and whether
+/// `match_to_datetime` accepts it (a real date).
+const DtMatch = struct { end: usize, has_time: bool, valid: bool }
+
+// tomllib: _re.match_to_datetime
+fn match_datetime(src: []u8, pos: usize) ?DtMatch {
+    let y = digits(src, pos, 4) ?? return None
+    if ch(src, pos +% 4) != 45 { return None }
+    let mo = digits(src, pos +% 5, 2) ?? return None
+    if mo < 1 or mo > 12 or ch(src, pos +% 7) != 45 { return None }
+    let d = digits(src, pos +% 8, 2) ?? return None
+    if d < 1 or d > 31 { return None }
+    var end = pos +% 10
+    var has_time = false
+    let sep = ch(src, end)
+    if (sep == 84 or sep == 116 or sep == 32) and time_at(src, end +% 1) is Some(te) {
+        has_time = true
+        end = te
+        let o = ch(src, end)
+        if o == 90 or o == 122 {
+            end +%= 1
+        } else if o == 43 or o == 45 {
+            if digits(src, end +% 1, 2) is Some(oh) and
+                oh <= 23 and
+                ch(src, end +% 3) == 58 and
+                digits(src, end +% 4, 2) is Some(om) and
+                om <= 59 {
+                end +%= 6
+            }
+        }
+    }
+    let leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0
+    let dim: u32 = if mo == 2 {
+        if leap { 29 } else { 28 }
+    } else if mo == 4 or mo == 6 or mo == 9 or mo == 11 {
+        30
+    } else {
+        31
+    }
+    // `date(0, ..)` is a ValueError too (MINYEAR is 1).
+    Some(DtMatch { end: end, has_time: has_time, valid: d <= dim and y >= 1 })
+}
+
+// `[0-9](?:_?[0-9])*` style runs: at `pos` a digit of `ok`, then digits
+// optionally after one `_`; the end.
+fn run(src: []u8, pos: usize, ok: fn(u8) bool) ?usize {
+    let c = at(src, pos) ?? return None
+    if not ok(c) { return None }
+    var e = pos +% 1
+    loop {
+        if at(src, e) is Some(x) {
+            if ok(x) {
+                e +%= 1
+                continue
+            }
+            if x == 95 and at(src, e +% 1) is Some(y) and ok(y) {
+                e +%= 2
+                continue
+            }
+        }
+        break
+    }
+    Some(e)
+}
+
+fn is_bin(c: u8) bool { c == 48 or c == 49 }
+fn is_oct(c: u8) bool { c >= 48 and c <= 55 }
+
+// tomllib: _re.match_to_number
+// RE_NUMBER.match: the end and whether the float part is non-empty.
+fn match_number(src: []u8, pos: usize) ?(usize, bool) {
+    if ch(src, pos) == 48 {
+        let k = ch(src, pos +% 1)
+        let r = if k == 120 {
+            run(src, pos +% 2, is_hex)
+        } else if k == 98 {
+            run(src, pos +% 2, is_bin)
+        } else if k == 111 {
+            run(src, pos +% 2, is_oct)
+        } else {
+            None
+        }
+        if r is Some(e) {
+            return Some((e, false))
+        }
+    }
+    var p = pos
+    let s = ch(src, p)
+    if s == 43 or s == 45 { p +%= 1 }
+    if ch(src, p) == 48 {
+        p +%= 1
+    } else {
+        let c = at(src, p) ?? return None
+        if c < 49 or c > 57 { return None }
+        p = run(src, p, is_digit) ?? return None
+    }
+    let int_end = p
+    if ch(src, p) == 46 and run(src, p +% 1, is_digit) is Some(e) {
+        p = e
+    }
+    let ec = ch(src, p)
+    if ec == 101 or ec == 69 {
+        var q = p +% 1
+        let sg = ch(src, q)
+        if sg == 43 or sg == 45 { q +%= 1 }
+        if run(src, q, is_digit) is Some(e) {
+            p = e
+        }
+    }
+    Some((p, p > int_end))
+}
+
+// `int(text, 0)` of a matched integer: its value, or (0, true) past i128.
+fn int_value(text: []u8) (i128, bool) {
+    var neg = false
+    var t = text
+    match at(t, 0) {
+        Some(43) => { t = t.slice(1, t.len) ?? "" },
+        Some(45) => {
+            neg = true
+            t = t.slice(1, t.len) ?? ""
+        },
+        _ => {},
+    }
+    var base: u128 = 10
+    if t.len > 1 and ch(t, 0) == 48 {
+        let k = ch(t, 1)
+        if k == 120 { base = 16 } else if k == 98 { base = 2 } else if k == 111 { base = 8 }
+        if base != 10 { t = t.slice(2, t.len) ?? "" }
+    }
+    var v: u128 = 0
+    for c in t {
+        if c == 95 { continue }
+        let d: u128 = if c <= 57 {
+            (c -% 48) as u128
+        } else if c >= 97 {
+            (c -% 87) as u128
+        } else {
+            (c -% 55) as u128
+        }
+        match v.checked_mul(base) {
+            Some(x) => match x.checked_add(d) {
+                Some(y) => { v = y },
+                None => return (0, true),
+            },
+            None => return (0, true),
+        }
+    }
+    let lim: u128 = 170141183460469231731687303715884105727
+    if v > lim { return (0, true) }
+    let s = v.truncate(i128)
+    (if neg { 0 -% s } else { s }, false)
+}
+
+// -- the canonical dump (the differential test's format) ----------------------
 
 /// The value of `key` (`name`, or `table.name`) in `text`, or None when no
 /// line gives it.
