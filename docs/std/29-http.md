@@ -3,7 +3,8 @@
 `import std.http` serves and fetches HTTP/1.1 (the design: docs/proposals/std-http.md).  Routes are a comptime
 tuple; the dispatcher is generated at compile time, and a malformed pattern or a handler of the wrong shape is a
 compile error naming the route.  A fetch of a URL someone else supplied goes under an address policy, and a
-self-signed device is trusted by a pin: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
+self-signed device is trusted by a pin; a fetch reaches public addresses only, reads 16 MiB and takes 60 s unless
+`allow`, `body_limit` and `deadline` say otherwise: see [URLs: `std.url`](32-urls.md) (`Fetch.allow`, `Fetch.redirects`, `Fetch.pin`).
 
 ```charmi
 fn hello(req: &http.Request, res: &mut http.Response) !void {
