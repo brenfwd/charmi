@@ -1,0 +1,172 @@
+// borrow_fn.counted: values stored into a counted std handle's shared cell (a channel's `Tx` / `Rx`, `Shared`).
+//
+// The handles of one cell share it through a raw pointer: a value sent with
+// `tx.send(x)` gives `x`'s loans to `tx` only, while the receiving end `rx`
+// (and every clone) reaches the same value without them.  So a value stored
+// into a counted handle after the handle was made may hold only loans the
+// handle already held when it was made (those every handle of the cell got:
+// the cell's allocator, `Shared.new`'s value); anything else could outlive
+// its owner through another handle, or reach another thread with it.
+
+import checkers.borrow.Loan
+import checkers.borrow.LoanId
+import checkers.borrow_fn.Fc
+import checkers.borrow_fn.copy_state
+import checkers.borrow_fn.escape.const_locals
+import checkers.borrow_fn.held
+import checkers.borrow_fn.holder
+import checkers.borrow_fn.liveness.error
+import checkers.borrow_fn.liveness.local_name
+import checkers.borrow_fn.loan
+import checkers.borrow_fn.op_place
+import checkers.borrow_fn.sadd_loan
+import checkers.borrow_fn.shas
+import checkers.borrow_fn.shas_loan
+import checkers.borrow_fn.threads.loan_text
+import checkers.borrow_fn.threads.spawn_kind
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import middle.cir
+import middle.cir.Cir
+import middle.cir.Inst
+import sema.types.Types
+import sema.types_kind.counted_part
+import std.collections.List
+
+/// The locals of the function being checked whose type is or holds a counted
+/// handle by value.
+pub fn counted_locals(k: &Fc, c: &Cir, ts: &Types, out: &mut List(u32)) Abort!void {
+    out.clear()
+    for i in 0..k.f.locals.len {
+        let l = *(c.local(&k.f, cir.LocalId.try_from(i)?) ?? break)
+        if counted_part(ts, l.ty)?.is_some() { out.push(i)? }
+    }
+    Ok()
+}
+
+// The whole local `inst` writes (a `let` or an assignment of all of it), or
+// None.  Loans a handle gets where it is made are every handle's.
+fn defined_local(c: &Cir, inst: &Inst) ?u32 {
+    let dest = match *inst {
+        Inst.Assign(a) => a.dest,
+        Inst.Call(call) => call.dest ?? return None,
+        _ => return None,
+    }
+    if c.proj_list(dest).len > 0 { return None }
+    Some(dest.local.raw())
+}
+
+// A spawn call (`@thread_spawn`) gives every argument's loans to what its
+// closure borrows (a type-based rule, not a store): the closure's own
+// stores are checked in its body.
+fn spawns(c: &Cir, inst: &Inst) bool {
+    if inst is Inst.Call(call) and spawn_kind(c, call) != 0 { true } else { false }
+}
+
+// `local` is an operand of call `inst` passed by value (moved or copied
+// into the callee): the call does not store into it.
+fn passed(c: &Cir, inst: &Inst, local: u32) bool {
+    let Inst.Call(call) = *inst else { return false }
+    for a in c.op_list(call.args) {
+        if op_place(a) is Some(p) and p.local.raw() == local { return true }
+    }
+    false
+}
+
+// `l` is covered by a loan in `had`: of the same owner (or through the same
+// parameter), at least as strong; or it is of static data (read through a
+// module-level `const`'s address, one of `statics`).
+fn covered(k: &Fc, c: &Cir, l: &Loan, had: []LoanId, statics: []u32) Abort!bool {
+    if not l.external() and c.has_deref(l.place) and shas(statics, l.place.local.raw()) {
+        return Ok(true)
+    }
+    for lid in had {
+        let o = loan(k, lid)?
+        let same = if l.external() {
+            o.external() and o.param == l.param
+        } else {
+            not o.external() and o.place.local == l.place.local
+        }
+        if same and (o.mut_ or not l.mut_) { return Ok(true) }
+    }
+    Ok(false)
+}
+
+/// B0101 for each loan an instruction stores into a counted handle, live
+/// after it (`live`), that the handle did not hold before (`before`: scratch
+/// for the may-hold state before `inst`, copied from `k.cur_h`; `after`: after it).  A handle moved by the
+/// instruction is not live after it.  `reported` keeps one report per loan.
+pub fn check_counted_stores(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    counted: []u32,
+    live: []u32,
+    before: &mut List(u64),
+    after: []u64,
+    inst: &Inst,
+    span: ?Span,
+    reported: &mut List(LoanId),
+) Abort!void {
+    if span.is_none() or spawns(c, inst) { return Ok() }
+    copy_state(k.cur_h.as_slice(), before)?
+    let made = defined_local(c, inst)
+    defer var statics = List(u32).init(k.alloc)
+    var statics_found = false  // found on the first new loan: rare
+    defer var had = List(LoanId).init(k.alloc)
+    defer var has = List(LoanId).init(k.alloc)
+    for local in counted {
+        if made == Some(local) or not shas(live, local) or passed(c, inst, local) { continue }
+        let hl = holder(cir.LocalId.try_from(local)?)
+        had.clear()
+        has.clear()
+        held(before.as_slice(), hl, &mut had)?
+        held(after, hl, &mut has)?
+        for lid in has.as_slice() {
+            if shas_loan(had.as_slice(), lid) or shas_loan(reported.as_slice(), lid) { continue }
+            let l = loan(k, lid)?
+            if not statics_found {
+                const_locals(k, c, &mut statics)?
+                statics_found = true
+            }
+            if covered(k, c, &l, had.as_slice(), statics.as_slice())? { continue }
+            sadd_loan(reported, lid)?
+            report(k, c, ts, ds, local, &l, span)?
+        }
+    }
+    Ok()
+}
+
+fn report(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    ds: &mut Diagnostics,
+    local: u32,
+    l: &Loan,
+    span: ?Span,
+) Abort!void {
+    let what = loan_text(k, c, ts, ds, l)?
+    let hn = local_name(k, c, ds, cir.LocalId.try_from(local)?, "a handle")?
+    let m = ds.mark()
+    ds.push("a value stored into `")?
+    ds.push_text(hn)?
+    ds.push("` cannot hold ")?
+    ds.push_text(what)?
+    ds.push(", which `")?
+    ds.push_text(hn)?
+    ds.push("` did not hold when it was made")?
+    let msg = ds.since(m)
+    let label = ds.text("stored into a shared cell here")?
+    let ll = ds.text("borrowed here")?
+    let note = ds.text(
+        "a channel's `Tx` and `Rx` and a `Shared`'s clones share one cell: the other handles reach the value without its borrow, so they may outlive what it borrows or take it to another thread (spec 7.4)",
+    )?
+    let help = ds.text(
+        "make the value from what the handle already borrows (the allocator the channel or `Shared` was made with), from `heap.page()` or an `env.allocator()`, or own the data; a scoped thread can take borrowed values through a `Channel` it borrows (`&ch`)",
+    )?
+    let notes = [note]
+    error(k, c, ds, "B0101", -3, span, msg, label, Some(*l), ll, &notes, Some(help))
+}
