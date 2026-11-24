@@ -45,7 +45,7 @@ One catch-all route.  For a request it did not leave to an earlier route it answ
 | `/_web/client.js` | the client snippet (below) |
 | `/_web/reload` | an SSE stream: the build id, then keep-alives until the server stops |
 
-`index.html` gets `<script src="/_web/client.js" defer>` before `</head>`, under its own ETag.  `web.spa_with(DIST,
+`index.html` gets `<script src="/_web/client.js">` (not deferred, so an inline script may call `charmi` at once) before its first script, under its own ETag.  `web.spa_with(DIST,
 opts)` changes the index page, the API prefix, the assets directory or the injection (`web.SpaOptions.default()`
 and the fields to change).
 
