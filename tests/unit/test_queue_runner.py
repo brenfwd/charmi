@@ -133,6 +133,11 @@ class TrainTest(unittest.TestCase):
             patch = mock.patch.object(qr, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        # `queue add` installs the merge drivers: into the temporary clone, never the real one's .git/config (whose
+        # lock another agent's git may hold; 9 errors in a smoke run, 2026-11-24).
+        patch = mock.patch.object(qr.merge_drivers, "main_checkout", lambda: self.main)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.worktree = qr.ensure_worktree(self.main)
         self.steps = FakeSteps(self.worktree)
         self.set_evict(False)  # the fixer path; the eviction tests turn it on
