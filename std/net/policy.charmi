@@ -1,0 +1,169 @@
+// std.net.policy: which addresses an outgoing connection may reach.
+//
+// A server that connects where a request tells it to (a webhook, a URL preview, a print forwarder) must not be
+// steered to its own loopback services, the cloud metadata endpoint or the rest of a private network: server-side
+// request forgery.  Checking the host name is not enough, because a name can resolve to anything and resolve to
+// something else a moment later (DNS rebinding).  The defense is to resolve once, check every resolved address,
+// and connect to an address that passed: `http.Fetch { allow: Policy.public_only() }` does exactly that.
+//
+//     let lan = Policy.lan_only().ports(&[631])    // a LAN printer's IPP port, nothing else
+//     if not lan.allows(&addr) { ... }
+//
+// Every policy but `any` refuses the unspecified address (`0.0.0.0` reaches the host itself), multicast, and the
+// cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`) even where their range is allowed.  An IPv6
+// address carrying an IPv4 one (`::ffff:127.0.0.1`) is judged by the IPv4 address.
+
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+import std.net.SocketAddr
+import std.testing
+
+/// Which addresses and ports a connection may reach.  Start from `public_only`, `lan_only`, `loopback_only` or
+/// `any`, then widen with `allow_*` or narrow with `ports`.
+pub const Policy = struct {
+    unrestricted: bool = false,
+    loopback: bool = false,
+    private: bool = false,
+    link_local: bool = false,
+    global: bool = false,
+    ports: []u16 = &[],
+
+    /// Every address and port, unchecked: what a fetch does without a policy.
+    pub fn any() Policy { Policy { unrestricted: true } }
+
+    /// Addresses the public internet routes (`Ipv4Addr.is_global`): no loopback, private, link-local, shared
+    /// (CGNAT) or reserved address.  For fetching a URL a user or a remote party supplied.
+    pub fn public_only() Policy { Policy { global: true } }
+
+    /// The local network: private (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`) and link-local (`169.254/16`,
+    /// `fe80::/10`) addresses, but not loopback, not the metadata address and not the internet.  For devices on
+    /// the LAN (printers, cameras).
+    pub fn lan_only() Policy { Policy { private: true, link_local: true } }
+
+    /// This host's loopback addresses only (`127/8`, `::1`).
+    pub fn loopback_only() Policy { Policy { loopback: true } }
+
+    /// Also allow loopback addresses.
+    pub fn allow_loopback(self: Self) Policy {
+        var p = self
+        p.loopback = true
+        p
+    }
+
+    /// Also allow private and link-local addresses.
+    pub fn allow_lan(self: Self) Policy {
+        var p = self
+        p.private = true
+        p.link_local = true
+        p
+    }
+
+    /// Also allow public addresses.
+    pub fn allow_public(self: Self) Policy {
+        var p = self
+        p.global = true
+        p
+    }
+
+    /// Only these ports (`&[443]`); every port when the list is empty (the default).
+    pub fn ports(self: Self, allowed: []u16) Policy {
+        var p = self
+        p.ports = allowed
+        p
+    }
+
+    /// True when a connection to `a` is allowed.
+    pub fn allows(self: &Self, a: &SocketAddr) bool {
+        if self.unrestricted { return true }
+        if not self.allows_port(a.port()) { return false }
+        match *a {
+            SocketAddr.V4(v4) => self.allows_v4(&v4.ip),
+            SocketAddr.V6(v6) => self.allows_v6(&v6.ip),
+        }
+    }
+
+    /// True when `port` is allowed.
+    pub fn allows_port(self: &Self, port: u16) bool {
+        if self.unrestricted or self.ports.len == 0 { return true }
+        for p in self.ports {
+            if p == port { return true }
+        }
+        false
+    }
+
+    /// True when an IPv4 address is allowed (any port).
+    pub fn allows_v4(self: &Self, ip: &Ipv4Addr) bool {
+        if self.unrestricted { return true }
+        if ip.is_unspecified() or ip.is_multicast() or ip.eq(&METADATA_V4) { return false }
+        (self.loopback and ip.is_loopback()) or
+            (self.private and ip.is_private()) or
+            (self.link_local and ip.is_link_local()) or
+            (self.global and ip.is_global())
+    }
+
+    /// True when an IPv6 address is allowed (any port).
+    pub fn allows_v6(self: &Self, ip: &Ipv6Addr) bool {
+        if self.unrestricted { return true }
+        if ip.to_ipv4_mapped() is Some(v4) { return self.allows_v4(&v4) }
+        if ip.is_unspecified() or ip.is_multicast() or same_octets(ip, &METADATA_V6) {
+            return false
+        }
+        (self.loopback and ip.is_loopback()) or
+            (self.private and ip.is_private()) or
+            (self.link_local and ip.is_link_local()) or
+            (self.global and ip.is_global())
+    }
+}
+
+// The instance metadata endpoints of the big clouds (AWS, GCP, Azure: 169.254.169.254; AWS's IPv6 one).
+const METADATA_V4: Ipv4Addr = Ipv4Addr.new(169, 254, 169, 254)
+const METADATA_V6: Ipv6Addr = Ipv6Addr.new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+
+fn same_octets(a: &Ipv6Addr, b: &Ipv6Addr) bool { &a.octets() == &b.octets() }
+
+fn addr(text: []u8) SocketAddr {
+    SocketAddr.parse(text) ?? SocketAddr.new_v4(Ipv4Addr.new(0, 0, 0, 0), 0)
+}
+
+test "public_only refuses loopback, private, link-local, CGNAT, metadata and mapped loopback" {
+    let p = Policy.public_only()
+    testing.expect(p.allows(&addr("8.8.8.8:443")) and p.allows(&addr("[2606:4700::1111]:443")))?
+    let refused: [_][]u8 = [
+        "127.0.0.1:80",
+        "10.0.0.1:80",
+        "192.168.1.2:80",
+        "100.64.0.1:80",
+        "169.254.169.254:80",
+        "0.0.0.0:80",
+        "224.0.0.1:80",
+        "[::1]:80",
+        "[::ffff:127.0.0.1]:80",
+        "[fd00:ec2::254]:80",
+        "[fe80::1]:80",
+        "[fc00::1]:80",
+    ]
+    for text in refused {
+        if p.allows(&addr(text)) { return Err(testing.fail(text)) }
+    }
+}
+
+test "lan_only takes private and link-local addresses but not the metadata one or loopback" {
+    let p = Policy.lan_only().ports(&[631])
+    testing.expect(p.allows(&addr("192.168.1.20:631")) and p.allows(&addr("[fe80::1%2]:631")))?
+    testing.expect(p.allows(&addr("169.254.10.10:631")) and p.allows(&addr("[fd12::5]:631")))?
+    testing.expect(not p.allows(&addr("192.168.1.20:22")))?  // a port the policy does not list
+    testing.expect(
+        not p.allows(&addr("169.254.169.254:631")) and not p.allows(&addr("[fd00:ec2::254]:631")),
+    )?
+    testing.expect(not p.allows(&addr("127.0.0.1:631")) and not p.allows(&addr("8.8.8.8:631")))?
+    testing.expect(not p.allows(&addr("[::ffff:127.0.0.1]:631")))?
+}
+
+test "widening and any" {
+    testing.expect(Policy.public_only().allow_loopback().allows(&addr("127.0.0.1:8080")))?
+    testing.expect(
+        Policy.loopback_only().allows(&addr("[::1]:1")) and
+            not Policy.loopback_only().allows(&addr("10.0.0.1:1")),
+    )?
+    testing.expect(Policy.any().allows(&addr("169.254.169.254:80")))?
+}
