@@ -3,7 +3,7 @@
     ./x remote q test std.json tests.unit.test_x -k name
 
 rsyncs the worktree to ~/charmi-ci/offload/<lane> on machost, runs `./x <command>` there (tools/machost_offload_host.sh)
-and streams its output back, tagged `[machost darwin-arm64]`.  Opt-in; falls back to running the command here when
+and streams its output back, tagged `[machost darwin-arm64]`.  Explicit form; `./x test` and `./x q test` offload on their own (maybe_offload below).  Falls back to running the command here when
 machost is unreachable, on battery under 20% (~/.local/bin/machost-health), short of disk, or cannot build charmc
 (the host script's own build, or a build failure the command prints): a test failure is the result.  Only test
 commands are allowed: the gate, queue and landing stay on Linux.
@@ -11,10 +11,12 @@ commands are allowed: the gate, queue and landing stay on Linux.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
 import sys
+import time
 
 from xcli.common import ROOT
 
@@ -22,7 +24,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 from trunk import TRUNK  # noqa: E402
 
 TAG = "[machost darwin-arm64]"
-HOST = "machost"
+HOST = os.environ.get("CHARMI_OFFLOAD_HOST", "machost")
 HEALTH = os.path.expanduser("~/.local/bin/machost-health")
 MIN_BATTERY = 20
 CAP_GB = 20
@@ -36,6 +38,21 @@ HOST_SCRIPT = os.path.join(ROOT, "tools", "machost_offload_host.sh")
 # A line of the remote command's output saying charmc itself could not be built there (tests/charmc/wasm_build.py,
 # bootstrap/wasm_bootstrap.sh, ci.sh): the run says nothing about the lane, so it runs here instead.
 BUILD_FAILED = re.compile(r"^(charmc-build: FAIL|wasm_bootstrap: .*failed|ci\.sh: FAIL: the wasm route)")
+
+
+# Default offload (`./x test`, `./x q test`): used when machost answers a short probe, is charged and not busy.
+PROBE_CONNECT_S = 2
+PROBE_TTL_S = 60
+PROBE_CACHE = os.path.expanduser("~/.cache/charmi-tmp/machost-probe.json")
+MAX_REMOTE_LOAD = 0.8  # machost load per core above which it is overloaded
+REMOTE_BIAS = 0.5  # machost is preferred unless devhost's load per core is this much lower
+OFFLOAD_ENV = "CHARMI_OFFLOAD"  # `0` forces local; the gate (ci.sh) and machost's own host script set it
+KINDS_OFFLOADED = ("std", "unittest", "corpus")  # charmc in-file tests link LLVM (Linux-only) and stay local
+# unittest modules and corpus names that need Linux, a local editor or the train: never offloaded
+LOCAL_ONLY_MARKERS = ("llvm_libc", "libc", "libcxx", "lsp", "vscode", "queue", "train", "gate", "preflight", "seed", "systemd")
+DIM, DIM_END = "\x1b[2m", "\x1b[0m"
+PROBE_SCRIPT = (r"""b=$(pmset -g batt | sed -n 's/.*\t\([0-9]*%\);.*/\1/p'); """
+                r"""echo "machost: batt ${b:-100%} load $(sysctl -n vm.loadavg | awk '{print $2}') cores $(sysctl -n hw.ncpu)" """)
 
 
 def lane_name(root: str) -> str:
@@ -64,6 +81,96 @@ def decide(health_line: str | None) -> tuple[bool, str]:
     if int(found.group(1)) < MIN_BATTERY:
         return False, f"machost battery {found.group(1)}% is under {MIN_BATTERY}%"
     return True, ""
+
+
+def probe(now: float | None = None) -> str | None:
+    """One health line from machost (`batt N% load L cores C`), cached for PROBE_TTL_S; None when it does not answer
+    within PROBE_CONNECT_S.  Failures are cached too, so a laptop that is off costs one timeout a minute."""
+    now = time.time() if now is None else now
+    try:
+        with open(PROBE_CACHE, encoding="utf-8") as f:
+            cached = json.load(f)
+        if cached["host"] == HOST and now - cached["at"] < PROBE_TTL_S:
+            return cached["line"]
+    except (OSError, ValueError, KeyError):
+        pass
+    ssh = [f"ConnectTimeout={PROBE_CONNECT_S}" if a.startswith("ConnectTimeout=") else a for a in SSH]
+    try:
+        done = subprocess.run([*ssh, HOST, "bash", "-s"], input=PROBE_SCRIPT, capture_output=True, text=True,
+                              timeout=PROBE_CONNECT_S + 8, check=False)
+        line = done.stdout.strip() if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        line = None
+    try:
+        os.makedirs(os.path.dirname(PROBE_CACHE), exist_ok=True)
+        with open(PROBE_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"host": HOST, "at": now, "line": line or None}, f)
+    except OSError:
+        pass
+    return line or None
+
+
+def load_per_core(line: str) -> float | None:
+    found = re.search(r"load ([\d.]+) .*cores (\d+)", line)
+    return float(found.group(1)) / int(found.group(2)) if found else None
+
+
+def local_load_per_core() -> float:
+    return os.getloadavg()[0] / (os.cpu_count() or 1)
+
+
+def choose(line: str | None, local_load: float) -> tuple[bool, str]:
+    """(run on machost, why not; "" for a silent local choice): machost must be usable (decide) and not overloaded;
+    then the lower load per core wins, machost favored by REMOTE_BIAS."""
+    if not decide(line)[0]:
+        return False, "machost unavailable"
+    remote_load = load_per_core(line or "")
+    if remote_load is None or remote_load > MAX_REMOTE_LOAD:
+        return False, "machost overloaded"
+    return remote_load <= local_load + REMOTE_BIAS, ""
+
+
+def local_only(kind_targets: dict[str, list[str]]) -> bool:
+    """Whether a `./x test` target mix must run here: no targets (the quick tier), a charmc in-file test, or a
+    Linux-only / train / editor test."""
+    if not kind_targets or any(kind not in KINDS_OFFLOADED for kind in kind_targets):
+        return True
+    return any(m in arg for args in kind_targets.values() for arg in args for m in LOCAL_ONLY_MARKERS)
+
+
+def say_local(why: str) -> None:
+    print(f"{DIM}{why}, running locally{DIM_END}", file=sys.stderr, flush=True)
+
+
+def maybe_offload(argv: list[str], kind_targets: dict[str, list[str]]) -> int | None:
+    """`./x test ARGV` on machost when it is usable: its exit code, else None (the caller runs it here).  `--local` or
+    CHARMI_OFFLOAD=0 never offloads; `--remote` offloads or fails (exit 2).  A dropped connection reruns locally."""
+    forced = "--remote" in argv
+    if "--local" in argv or os.environ.get(OFFLOAD_ENV) == "0" or (local_only(kind_targets) and not forced):
+        return None
+    line = probe()
+    if forced:
+        use = decide(line)[0]
+    else:
+        use, why = choose(line, local_load_per_core())
+    if forced and not use:
+        print("x test --remote: machost is unavailable", file=sys.stderr)
+        return 2
+    if not use:
+        if why:
+            say_local(why)
+        return None
+    lane = lane_name(ROOT)
+    if not sync(lane):
+        say_local("machost unavailable")
+        return None
+    print(f"x test: running on machost {TAG}, dir ~/{remote_dir(lane)}", flush=True)
+    ran, code = run_remote(lane, ["test", *[a for a in argv if a != "--remote"]], DEFAULT_TIMEOUT_S)
+    if ran:
+        return code
+    say_local("machost run did not complete")
+    os.environ[OFFLOAD_ENV] = "0"
+    return None
 
 
 def read_health() -> str | None:
@@ -143,18 +250,19 @@ def run_remote(lane: str, command: list[str], timeout_s: int) -> tuple[bool, int
     with open(HOST_SCRIPT, "rb") as script:
         proc = subprocess.Popen([*SSH, HOST, "bash", "-s", lane, str(timeout_s), str(CAP_GB), *command], stdin=script,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    started, build_failed, code = False, False, 1
+    started, build_failed, code, exited = False, False, 1, False
     assert proc.stdout is not None
     for line in proc.stdout:
         found = re.match(r"offload: exit (\d+)", line)
         started = started or line.startswith("offload: started")
         build_failed = build_failed or BUILD_FAILED.match(line) is not None
         if found:
+            exited = True
             code = int(found.group(1))
             line = f"offload: exit {code} {TAG}\n"
         print(line, end="", flush=True)
     proc.wait()
-    return started and not build_failed, code
+    return started and exited and not build_failed, code  # no exit line: the connection dropped
 
 
 def run_local(command: list[str]) -> int:

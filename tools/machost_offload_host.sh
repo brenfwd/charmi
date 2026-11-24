@@ -52,6 +52,7 @@ if ! timeout "$tmo" uv run -q python tests/charmc/wasm_build.py > .offload-build
     exit 3
 fi
 echo "offload: started"
+export CHARMI_OFFLOAD=0  # the run here is the offloaded one
 timeout "$tmo" ./x "$@" < /dev/null
 rc=$?
 touch "$O/$lane/.last-used"

@@ -174,6 +174,117 @@ class OffloadTests(unittest.TestCase):
         self.assertEqual(self.remote_lines(lines), (True, 1))
 
 
+class DefaultOffloadTests(unittest.TestCase):
+    """`./x test` offloads on its own (maybe_offload) and falls back quietly; ssh is faked."""
+
+    LINE = "machost: batt 87% load {load} cores 14"
+    GROUPS = {"std": ["std.mem"]}
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patches = [mock.patch.object(remote, "PROBE_CACHE", os.path.join(tmp.name, "probe.json")),
+                   mock.patch.dict(os.environ, {}, clear=False),
+                   mock.patch.object(remote, "local_load_per_core", return_value=0.1)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        os.environ.pop(remote.OFFLOAD_ENV, None)
+
+    def fake_ssh(self, stdout="", returncode=0, raises=None):
+        done = mock.Mock(stdout=stdout, returncode=returncode)
+        return mock.patch.object(remote.subprocess, "run", side_effect=raises, return_value=done)
+
+    def run_offload(self, line, argv=("std.mem",), groups=None, ran=(True, 0), sync=True):
+        groups = self.GROUPS if groups is None else groups
+        with mock.patch.object(remote, "probe", return_value=line), \
+                mock.patch.object(remote, "sync", return_value=sync), \
+                mock.patch.object(remote, "run_remote", return_value=ran) as run, \
+                mock.patch("builtins.print") as out:
+            code = remote.maybe_offload(list(argv), groups)
+        return code, run, out
+
+    def test_reachable_runs_remotely_with_the_exit_code(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=1.0), ran=(True, 3))
+        self.assertEqual(code, 3)
+        self.assertEqual(run.call_args.args[1], ["test", "std.mem"])
+
+    def test_unreachable_is_one_quiet_line_and_local(self):
+        code, run, out = self.run_offload(None)
+        self.assertIsNone(code)
+        run.assert_not_called()
+        self.assertEqual(out.call_count, 1)
+        self.assertIn("machost unavailable, running locally", out.call_args.args[0])
+
+    def test_probe_of_an_unreachable_host_returns_none_and_is_cached(self):
+        with self.fake_ssh(returncode=255) as run:
+            self.assertIsNone(remote.probe(now=100.0))
+            self.assertIsNone(remote.probe(now=130.0))
+        self.assertEqual(run.call_count, 1)
+        self.assertIn(f"ConnectTimeout={remote.PROBE_CONNECT_S}", run.call_args.args[0])
+        with self.fake_ssh(stdout=self.LINE.format(load=1.0)) as run:
+            self.assertIn("batt 87%", remote.probe(now=200.0))  # the cache expired
+
+    def test_probe_timeout_is_unreachable(self):
+        with self.fake_ssh(raises=remote.subprocess.TimeoutExpired("ssh", 1)):
+            self.assertIsNone(remote.probe(now=1.0))
+
+    def test_on_battery_below_20_percent_stays_local(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=1.0).replace("87%", "15%"))
+        self.assertIsNone(code)
+        run.assert_not_called()
+
+    def test_overloaded_machost_stays_local(self):
+        code, run, _ = self.run_offload(self.LINE.format(load=28.0))  # 2.0 per core
+        self.assertIsNone(code)
+        run.assert_not_called()
+
+    def test_idle_devhost_and_busy_machost_stays_local_silently(self):
+        code, run, out = self.run_offload(self.LINE.format(load=10.0))  # 0.71 per core vs 0.1
+        self.assertIsNone(code)
+        out.assert_not_called()
+
+    def test_both_busy_picks_the_less_loaded(self):
+        self.assertTrue(remote.choose(self.LINE.format(load=7.0), 3.0)[0])  # 0.5 vs 3.0
+        self.assertFalse(remote.choose(self.LINE.format(load=11.0), 0.2)[0])  # 0.79 vs 0.2
+
+    def test_a_dropped_connection_reruns_locally_and_says_so(self):
+        code, _, out = self.run_offload(self.LINE.format(load=1.0), ran=(False, 1))
+        self.assertIsNone(code)
+        self.assertEqual(os.environ[remote.OFFLOAD_ENV], "0")
+        self.assertIn("running locally", out.call_args.args[0])
+
+    def test_a_dropped_stream_is_not_a_result(self):
+        proc = mock.MagicMock()
+        proc.stdout = iter(["offload: started\n", "partial\n"])
+        with mock.patch.object(remote.subprocess, "Popen", return_value=proc), mock.patch("builtins.print"):
+            self.assertFalse(remote.run_remote("lane", ["test", "m"], 60)[0])
+
+    def test_opt_outs(self):
+        line = self.LINE.format(load=1.0)
+        code, run, _ = self.run_offload(line, argv=("--local", "std.mem"))
+        self.assertIsNone(code)
+        os.environ[remote.OFFLOAD_ENV] = "0"
+        self.assertIsNone(self.run_offload(line)[0])
+        os.environ.pop(remote.OFFLOAD_ENV)
+        run.assert_not_called()
+
+    def test_remote_flag_errors_when_unavailable(self):
+        code, run, _ = self.run_offload(None, argv=("--remote", "std.mem"))
+        self.assertEqual(code, 2)
+        code, run, _ = self.run_offload(self.LINE.format(load=28.0), argv=("--remote", "std.mem"))
+        self.assertEqual(code, 0)  # forced: an overloaded but usable machost still runs it
+
+    def test_local_only_targets(self):
+        for groups in ({}, {"charmc": ["charmc/src/x.charmi"]}, {"unittest": ["tests.lsp.test_x"]},
+                       {"unittest": ["tests.unit.test_llvm_libc_bump"]}, {"unittest": ["tests.unit.test_gate"]}):
+            self.assertTrue(remote.local_only(groups), groups)
+            code, run, _ = self.run_offload(self.LINE.format(load=1.0), groups=groups)
+            self.assertIsNone(code)
+        self.assertFalse(remote.local_only({"std": ["std.mem"], "corpus": ["run/x.charmi"]}))
+
+
 class HostEvictionTests(unittest.TestCase):
     def test_a_running_lane_is_never_evicted(self):
         # tools/machost_offload_host.sh with a zero cap: the idle lane goes, the one whose run is live stays (a lane

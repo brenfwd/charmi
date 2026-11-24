@@ -525,7 +525,18 @@ naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes aft
 
 ## Offloading tests to machost
 
-When devhost (Linux) is overloaded, a lane's local test run can use machost (M4 Pro, macOS arm64) as extra CPU:
+`./x test` and `./x q test` use machost (M4 Pro, macOS arm64) as extra CPU on their own (`remote.maybe_offload`):
+
+- Std, unittest and corpus targets are offloaded when a probe (`ssh`, 2 s connect timeout, cached 60 s in
+  `~/.cache/charmi-tmp/machost-probe.json`) shows machost reachable, battery at least 20%, load per core at most 0.8, and
+  load per core not more than 0.5 above devhost's.  Otherwise the run is local with at most one dim line; a connection that
+  drops mid-run reruns locally with one line.  Logs and `./x q --last` are local; the exit code is the remote one.
+- `--local` or `CHARMI_OFFLOAD=0` force local; `--remote` forces machost (exit 2 when unreachable); `CHARMI_OFFLOAD_HOST`
+  names another host.  Always local: no targets (quick tier), charmc in-file tests, targets naming libc, libcxx, lsp,
+  vscode, queue, train, gate, preflight, seed or systemd (`LOCAL_ONLY_MARKERS`), and everything under `ci.sh` (it sets
+  `CHARMI_OFFLOAD=0`: the gate and the train stay on devhost).
+
+The explicit form, with the same fallback and no load check:
 
 ```
 ./x remote [-t SECONDS] q test std.json tests.unit.test_x -k name
