@@ -253,12 +253,12 @@ class UserSpanTests(MessageTestCase):
     """Errors in library code that the user's code caused are reported at the user's code."""
 
     def test_shared_of_a_reference_keeps_its_argument_borrowed(self):
-        # backlog ST2 was B0102 inside std/sync.charmi for `Shared(&T).new` (a view from two parameters);
+        # backlog ST2 was B0102 inside std/sync.charmi for `Shared(&T).init` (a view from two parameters);
         # since decisions view-many-params the handle borrows both arguments: writing `x` while it lives is
         # B0002 at the user's code, not in std.
         src = ("import std.sync.Shared\nimport std.heap\n\n"
                "pub fn main() void {\n    var x: i32 = 5\n"
-               "    match Shared(&i32).new(heap.page(), &x) {\n        Ok(s) => {\n            x = 6\n"
+               "    match Shared(&i32).init(heap.page(), &x) {\n        Ok(s) => {\n            x = 6\n"
                "            s.deinit()\n        },\n        Err(_) => {},\n    }\n}\n")
         ds = self.check(src)
         self.assertEqual([d.code for d in ds], ["B0002"], [d.message for d in ds])

@@ -258,26 +258,26 @@ class StdAnchorTests(unittest.TestCase):
         self.assertEqual(sf.resolve("lit"), ["Str.lit"])
 
     def box_new_line(self) -> int:
-        """A line inside `Box(T).new` of the real std/mem.charmi (its header's next line)."""
+        """A line inside `Box(T).init` of the real std/mem.charmi (its header's next line)."""
         lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
-        return next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
+        return next(i for i, l in enumerate(lines) if "pub fn init(" in l and "Box" not in l) + 2
 
     def test_parse_anchor(self):
-        exp = rt.parse_expectations("// expect-error: C0005 at fn Box.new in <std>/mem.charmi\n"
-                                    "// expect-message: C0005 at fn Box.new in <std>/mem.charmi: cannot destroy\n")
+        exp = rt.parse_expectations("// expect-error: C0005 at fn Box.init in <std>/mem.charmi\n"
+                                    "// expect-message: C0005 at fn Box.init in <std>/mem.charmi: cannot destroy\n")
         self.assertEqual(exp.problems, [])
-        self.assertEqual(exp.other_errors, [("<std>/mem.charmi", "C0005", "Box.new")])
-        self.assertEqual(exp.messages, [("<std>/mem.charmi", "C0005", "Box.new", "cannot destroy")])
+        self.assertEqual(exp.other_errors, [("<std>/mem.charmi", "C0005", "Box.init")])
+        self.assertEqual(exp.messages, [("<std>/mem.charmi", "C0005", "Box.init", "cannot destroy")])
 
     def test_pinned_std_line_in_a_function_is_a_test_bug(self):
         exp = rt.parse_expectations(f"// expect-error: C0005 at line {self.box_new_line()} in <std>/mem.charmi\n")
         self.assertEqual(len(exp.problems), 1)
-        self.assertIn("`C0005 at fn Box.new in <std>/mem.charmi`", exp.problems[0])
+        self.assertIn("`C0005 at fn Box.init in <std>/mem.charmi`", exp.problems[0])
 
     def test_bad_anchors(self):
         for bad, why in (("// expect-error: C0005 at fn no_such_fn in <std>/mem.charmi\n", "no function"),
-                         ("// expect-error: C0005 at fn new in <std>/mem.charmi\n", "names several functions"),
-                         ("// expect-error: C0005 at fn new\n", "malformed"),
+                         ("// expect-error: C0005 at fn deinit in <std>/mem.charmi\n", "names several functions"),
+                         ("// expect-error: C0005 at fn init\n", "malformed"),
                          ("// expect-error: C0005 at fn f in <std>/no_such_file.charmi\n", "no such file")):
             exp = rt.parse_expectations(bad)
             self.assertEqual(len(exp.problems), 1, bad)
@@ -289,9 +289,9 @@ class StdAnchorTests(unittest.TestCase):
                                            "t.charmi:3:1: error[L0001]: y\n")
         tests = os.path.join(rt.ROOT, "tests")
         self.assertEqual(rt.error_triples(diags, tests, tests),
-                         {("<std>/mem.charmi", "C0005", "Box.new"), ("t.charmi", "L0001", 3)})
-        self.assertEqual(rt.describe_error("<std>/mem.charmi", "C0005", "Box.new", "t.charmi"),
-                         "C0005 at fn Box.new in <std>/mem.charmi")
+                         {("<std>/mem.charmi", "C0005", "Box.init"), ("t.charmi", "L0001", 3)})
+        self.assertEqual(rt.describe_error("<std>/mem.charmi", "C0005", "Box.init", "t.charmi"),
+                         "C0005 at fn Box.init in <std>/mem.charmi")
 
 
 class MarkerTests(unittest.TestCase):
@@ -627,16 +627,16 @@ class FakeCompilerTests(unittest.TestCase):
     def test_reject_std_anchor(self):
         """An error in a std function matches `at fn NAME` wherever the function's line is."""
         lines = rt.read_source(os.path.join(rt.STD_DIR, "mem.charmi")).split("\n")
-        n = next(i for i, l in enumerate(lines) if "pub fn new(" in l and "Box" not in l) + 2
-        c = self.case("reject", "std.charmi", "// expect-error: C0005 at fn Box.new in <std>/mem.charmi\n"
+        n = next(i for i, l in enumerate(lines) if "pub fn init(" in l and "Box" not in l) + 2
+        c = self.case("reject", "std.charmi", "// expect-error: C0005 at fn Box.init in <std>/mem.charmi\n"
                       f"// fake-diag: {n} C0005 {rt.STD_DIR}/mem.charmi\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.PASS, r.detail)
-        c = self.case("reject", "other.charmi", "// expect-error: C0005 at fn Box.try_new in <std>/mem.charmi\n"
+        c = self.case("reject", "other.charmi", "// expect-error: C0005 at fn Box.try_init in <std>/mem.charmi\n"
                       f"// fake-diag: {n} C0005 {rt.STD_DIR}/mem.charmi\n")
         r = rt.run_case(c, self.opts)
         self.assertEqual(r.status, rt.FAIL)
-        self.assertIn("missing:    C0005 at fn Box.try_new in <std>/mem.charmi", r.detail)
+        self.assertIn("missing:    C0005 at fn Box.try_init in <std>/mem.charmi", r.detail)
 
     def test_run_pass(self):
         c = self.case(
