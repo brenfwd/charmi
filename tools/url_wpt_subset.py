@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Writes std/url/testdata/urltestdata.tsv, the subset of WPT's url/resources/urltestdata.json that std.url's
-differential test (std/url.charmi, "WPT urltestdata") checks.
+"""Writes tests/run/url_wpt_data/urltestdata.tsv, the subset of WPT's url/resources/urltestdata.json that std.url's
+differential test (tests/run/url_wpt.charmi) checks.
 
     curl -sSfLo /tmp/wpt/urltestdata.json \\
         https://raw.githubusercontent.com/web-platform-tests/wpt/master/url/resources/urltestdata.json
@@ -24,7 +24,7 @@ import sys
 import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "std", "url", "testdata", "urltestdata.tsv")
+OUT = os.path.join(ROOT, "tests", "run", "url_wpt_data", "urltestdata.tsv")
 PARTS = ["href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"]
 
 
