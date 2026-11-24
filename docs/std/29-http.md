@@ -25,6 +25,8 @@ pub fn main(env: Env) !void {
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
   `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+* Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
+  browser never reinterprets a JSON or file answer as HTML.
 
 ### Live updates and shutdown
 
