@@ -8,7 +8,7 @@ async and no coloured functions.
   })` has ended: a server's accept loop is `for conn in listener { g.spawn(..) }`
   (finished fibers are joined as new ones start).
   As `thread.scope`: `spawn` cannot fail (off the fibers, or with no room, the
-  fiber runs inline), the stack is `fiber.GROUP_STACK` (256 KiB), and
+  fiber runs inline), the stack is `fiber.group.GROUP_STACK` (256 KiB), and
   `g.cancel()` / `g.cancel_signal()` is the scope's `sync.Cancel`, whose
   `select_arm()` sits beside a socket's.
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
