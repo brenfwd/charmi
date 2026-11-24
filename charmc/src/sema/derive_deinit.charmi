@@ -1,0 +1,318 @@
+// sema.derive_deinit: the derived `deinit` of an owned data struct (decisions derived-deinit, spec 4.9).
+//
+// A struct with no release of its own (no `deinit`, `DISPOSABLE`, `close` or other `fn name(self: Self)`
+// returning `void` or `E!T`), with at least one linear field, whose linear fields all release with an
+// infallible `deinit(self: Self) void` (directly, inside `?T`, or as the elements of `[N]T`), gets
+//
+//     pub const DISPOSABLE: bool = true
+//     pub fn deinit(self: Self) void { std.meta.release_fields_of(Self, self) }
+//
+// as if written in its body: fields are released in reverse declaration order.  The value stays linear; only
+// the body is written by the compiler.  `@linear(manual)` before the struct opts out.  The members are built
+// as AST here (after the field types are known) and go through `nominal.collect_assoc` like written ones, so
+// `x.deinit()`, `T.has("deinit")`, `T.satisfies(Deinit)`, `std.mem.disposable(T)` and the language server all
+// see them.  The call names `std.meta` through a hygiene context of its own, so the struct's module needs no
+// import (the driver loads std.meta implicitly).
+
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Span
+import frontend.ast
+import frontend.ast.Kind
+import frontend.resolve.load
+import sema.items
+import sema.state.Checker
+import sema.state_say.say
+import sema.state_say.say_text
+import sema.state_say.say_ty
+import sema.state_say.take
+import sema.stmts
+import sema.trycoalesce.option_payload
+import sema.types
+import sema.types.Ty
+import sema.types_kind.is_linear
+import support.ids
+import support.ids.TypeId
+
+/// The module that holds the release helper, loaded implicitly by the driver.
+pub const META_MODULE: []u8 = "std.meta"
+/// The helper the derived body calls: `release_fields_of(Self, self)`.
+const RELEASE_HELPER: []u8 = "release_fields_of"
+/// The attribute that opts a struct out: `@linear(manual)`.
+pub const OPT_OUT_ATTR: []u8 = "linear"
+pub const OPT_OUT_ARG: []u8 = "manual"
+const DEINIT: []u8 = "deinit"
+const DISPOSABLE: []u8 = "DISPOSABLE"
+const DERIVED_DOC: []u8 = "Releases every linear field in reverse declaration order (derived: the struct declares no `deinit`)."
+
+/// Why a struct gets no derived `deinit`.
+pub const Blocker = enum {
+    /// It derives one.
+    None,
+    /// Not linear: nothing to release.
+    Free,
+    /// It declares `deinit` or `DISPOSABLE` itself.
+    Written,
+    /// `@linear(manual)`.
+    OptedOut,
+    /// A linear field with no infallible `deinit` (its index in the struct's fields).
+    Field(u32),
+    /// Linear (declared `linear struct`) with no linear field: a token, released by destructuring.
+    Token,
+    /// A `union`, or std.meta is not on the search path.
+    Unsupported,
+}
+
+/// The `@linear(manual)` attribute among `attrs`, if any.
+pub fn opt_out_in(ar: &ast.Ast, attrs: ast.Range) bool {
+    var i: u32 = 0
+    while i < attrs.len {
+        let (_, a, _) = items.attr_at(ar, attrs, i) ?? return false
+        i +%= 1
+        if ar.name(a.name) == OPT_OUT_ATTR { return true }
+    }
+    false
+}
+
+/// Whether `t` names an associated item `name`.
+fn has_member(ts: &types.Types, t: TypeId, name: []u8) bool {
+    member_release(ts, t, name) is Some(_)
+}
+
+/// Whether `t` declares a release of its own: `DISPOSABLE`, or a method `fn name(self: Self)` that returns
+/// `void` or `E!T`, or is marked `@release` (`close`, `free`, ...).  Such a type keeps its own.
+fn declares_release(ts: &types.Types, t: TypeId) bool {
+    let s = ts.struct_of(t) ?? return false
+    for a in s.assoc.as_slice() {
+        if ts.text(a.name) == DISPOSABLE { return true }
+        if a.release is types.SelfRelease.ReturnsVoid | types.SelfRelease.ReturnsResult | types.SelfRelease.Marked {
+            return true
+        }
+    }
+    false
+}
+
+/// The release kind of the associated item `name` of `t`, if it has one.
+fn member_release(ts: &types.Types, t: TypeId, name: []u8) ?types.SelfRelease {
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => match ts.enum_of(t) {
+            Some(e) => e.assoc.as_slice(),
+            None => return None,
+        },
+    }
+    for a in assoc {
+        if ts.text(a.name) == name { return Some(a.release) }
+    }
+    None
+}
+
+/// Whether a value of type `t` releases without a decision: free, a generic parameter (checked again per
+/// instance), `?P` or `[N]E` of such, or a type with `deinit(self: Self) void`.
+pub fn releasable(ts: &mut types.Types, t: TypeId) Abort!bool {
+    if not is_linear(ts, t)? { return Ok(true) }
+    if ts.kind(t) is Ty.Param(_) { return Ok(true) }
+    if option_payload(ts, t) is Some(p) { return releasable(ts, p) }
+    if ts.kind(t) is Ty.Array(a) { return releasable(ts, a.elem) }
+    Ok(member_release(ts, t, DEINIT) == Some(types.SelfRelease.ReturnsVoid))
+}
+
+/// Why struct `st` (declared by `st_node`) gets no derived `deinit`; `Blocker.None` when it gets one.
+pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blocker {
+    if st_node.is_union { return Ok(Blocker.Unsupported) }
+    if has_member(&ck.ts, st, DEINIT) or declares_release(&ck.ts, st) { return Ok(Blocker.Written) }
+    if opt_out_in(&ck.ast, st_node.attrs) { return Ok(Blocker.OptedOut) }
+    if not is_linear(&mut ck.ts, st)? { return Ok(Blocker.Free) }
+    let n = match ck.ts.struct_of(st) {
+        Some(s) => s.fields.len(),
+        None => return Ok(Blocker.Unsupported),
+    }
+    var owns = false
+    for i in 0..n {
+        let fty = match ck.ts.struct_of(st) {
+            Some(s) => (s.fields.get(i) ?? return Err(Abort.Internal)).ty,
+            None => return Err(Abort.Internal),
+        }
+        if not releasable(&mut ck.ts, fty)? { return Ok(Blocker.Field(u32.try_from(i)?)) }
+        if is_linear(&mut ck.ts, fty)? { owns = true }
+    }
+    // A `linear struct` of free fields is a token: dropping it is a decision, not a release.
+    if not owns { return Ok(Blocker.Token) }
+    if load.by_module_path(&ck.res, META_MODULE) is None { return Ok(Blocker.Unsupported) }
+    Ok(Blocker.None)
+}
+
+/// The derived members of struct `st` as a range of declarations for `collect_assoc`, at `sp` (the
+/// struct's span); `ast.NONE` when it gets none.
+pub fn derive(ck: &mut Checker, st: TypeId, st_node: &ast.StructType, sp: Span) Abort!ast.Range {
+    if not (blocker(ck, st, st_node)? is Blocker.None) { return Ok(ast.NONE) }
+    let meta = load.by_module_path(&ck.res, META_MODULE) ?? return Ok(ast.NONE)
+    let hyg = meta_context(ck, meta, sp)?
+    let disposable = disposable_decl(ck, sp)?
+    let deinit = deinit_decl(ck, sp, hyg)?
+    let mark = ck.ast.begin()
+    ck.ast.push_id(disposable)?
+    ck.ast.push_id(deinit)?
+    ck.ast.finish(mark)
+}
+
+/// A hygiene context whose names resolve in std.meta (`visibility.lookup_hygienic`), as a macro's `quote` does.
+fn meta_context(ck: &mut Checker, meta: ids.ModId, sp: Span) Abort!u32 {
+    let id = u32.try_from(ck.mac.expansions.all.len() +% 1)?
+    let macro = ck.ds.text(DEINIT)?
+    let _ = ck.mac.expansions.add(
+        id,
+        false,
+        macro,
+        false,
+        sp,
+        Some(meta),
+        sp,
+        ids.NONE,
+        diagnostics.EMPTY,
+        diagnostics.EMPTY,
+    )?
+    Ok(id)
+}
+
+fn name_node(ck: &mut Checker, sp: Span, text: []u8, hygiene: u32) Abort!ast.NodeId {
+    let s = ck.ast.intern(text)?
+    ck.ast.add(sp, Kind.Name(ast.Name { ident: s, hygiene: hygiene }))
+}
+
+fn pub_head(ck: &mut Checker, doc: ?[]u8) Abort!ast.ItemHead {
+    let d = match doc {
+        Some(x) => Some(ck.ast.add_text(x)?),
+        None => None,
+    }
+    Ok(ast.ItemHead { is_pub: true, attrs: ast.NONE, doc: d, pub_package: false })
+}
+
+/// `pub const DISPOSABLE: bool = true`
+fn disposable_decl(ck: &mut Checker, sp: Span) Abort!ast.NodeId {
+    let ty = name_node(ck, sp, "bool", 0)?
+    let value = ck.ast.add(sp, Kind.BoolLit(ast.BoolLit { value: true }))?
+    let name = ck.ast.intern(DISPOSABLE)?
+    let head = pub_head(ck, None)?
+    ck.ast.add(sp, Kind.ConstDecl(ast.ConstDecl {
+        head: head,
+        name: name,
+        name_span: sp,
+        ty: Some(ty),
+        value: Some(value),
+        hygiene: 0,
+    }))
+}
+
+/// `pub fn deinit(self: Self) void { release_fields_of(Self, self) }`, the helper named in std.meta.
+fn deinit_decl(ck: &mut Checker, sp: Span, hyg: u32) Abort!ast.NodeId {
+    let self_sym = ck.ast.intern("self")?
+    let self_ty = name_node(ck, sp, "Self", 0)?
+    let param = ck.ast.add(sp, Kind.Param(ast.Param {
+        attrs: ast.NONE,
+        name: self_sym,
+        name_span: sp,
+        ty: self_ty,
+        is_comptime: false,
+        hygiene: 0,
+        rest: false,
+        default: None,
+    }))?
+    let pm = ck.ast.begin()
+    ck.ast.push_id(param)?
+    let params = ck.ast.finish(pm)?
+    let callee = name_node(ck, sp, RELEASE_HELPER, hyg)?
+    let ty_arg = name_node(ck, sp, "Self", 0)?
+    let val_arg = name_node(ck, sp, "self", 0)?
+    let am = ck.ast.begin()
+    ck.ast.push_id(ty_arg)?
+    ck.ast.push_id(val_arg)?
+    let args = ck.ast.finish(am)?
+    let call = ck.ast.add(sp, Kind.Call(ast.Call {
+        callee: callee,
+        args: args,
+        trailing_group: false,
+        paren_less: false,
+        expansion: 0,
+        code_frag: 0,
+        arg_slots: None,
+    }))?
+    let stmt = stmts.mk_ast_expr_stmt(&mut ck.ast, call)?
+    let sm = ck.ast.begin()
+    ck.ast.push_id(stmt)?
+    let body_stmts = ck.ast.finish(sm)?
+    let body = ck.ast.add(sp, Kind.Block(ast.Block {
+        stmts: body_stmts,
+        tail: None,
+        end_span: sp,
+        is_unsafe: false,
+        is_comptime: false,
+        macro_origin: 0,
+        macro_keyword: None,
+    }))?
+    let ret = name_node(ck, sp, "void", 0)?
+    let name = ck.ast.intern(DEINIT)?
+    let head = pub_head(ck, Some(DERIVED_DOC))?
+    ck.ast.add(sp, Kind.FnDecl(ast.FnDecl {
+        head: head,
+        name: name,
+        name_span: sp,
+        params: params,
+        ret: Some(ret),
+        ret_impl: None,
+        body: Some(body),
+        is_unsafe: false,
+        is_extern: false,
+        is_variadic: false,
+        abi: None,
+        unsafe_span: None,
+        macro_origin: ids.NONE,
+        macro_keyword: None,
+        hygiene: 0,
+        family: None,
+    }))
+}
+
+/// The help of N0004 "no method named `deinit`" on a linear struct that derives none: which field, or the
+/// opt-out, stops it.
+pub fn no_deinit_help(ck: &mut Checker, st: TypeId) Abort!?diagnostics.Text {
+    let (n, is_union) = match ck.ts.struct_of(st) {
+        Some(s) => (s.fields.len(), s.is_union),
+        None => return Ok(None),
+    }
+    if is_union or declares_release(&ck.ts, st) or not is_linear(&mut ck.ts, st)? { return Ok(None) }
+    var owns = false
+    for i in 0..n {
+        let f = match ck.ts.struct_of(st) {
+            Some(s) => *(s.fields.get(i) ?? return Ok(None)),
+            None => return Ok(None),
+        }
+        if is_linear(&mut ck.ts, f.ty)? { owns = true }
+        if releasable(&mut ck.ts, f.ty)? { continue }
+        say(ck, "`")?
+        say_ty(ck, st)?
+        say(ck, "` gets no derived `deinit`: its field `")?
+        say_text(ck, f.name)?
+        say(ck, ": ")?
+        say_ty(ck, f.ty)?
+        say(
+            ck,
+            "` is linear and has no `deinit(self: Self) void` (releasing it can fail or needs a decision); write `pub fn deinit(self: Self) void` (or a fallible `close`) that destructures the value and releases each field (spec 4.9)",
+        )?
+        return Ok(Some(take(ck)?))
+    }
+    say(ck, "`")?
+    say_ty(ck, st)?
+    if not owns {
+        say(
+            ck,
+            "` is a `linear struct` with no linear field, a token: consume it by destructuring, `let T { .. } = x`, where dropping it is intended (spec 4.9)",
+        )?
+        return Ok(Some(take(ck)?))
+    }
+    say(
+        ck,
+        "` opts out of the derived `deinit` (`@linear(manual)`): release it by destructuring, `let T { a, b } = x`, or remove `@linear(manual)` (spec 4.9)",
+    )?
+    Ok(Some(take(ck)?))
+}
