@@ -29,6 +29,14 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(remote.remote_dir("p8"), "charmi-ci/offload/p8")
 
 
+class SyncTests(unittest.TestCase):
+    def test_tracked_files_the_gitignore_matches_are_synced(self):
+        # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
+        # build of charmc fails (C004)
+        extra = remote.tracked_but_ignored(ROOT).split(b"\0")
+        self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
+
+
 class DecideTests(unittest.TestCase):
     def test_healthy(self):
         self.assertEqual(remote.decide(HEALTHY), (True, ""))
@@ -86,6 +94,26 @@ class OffloadTests(unittest.TestCase):
                 mock.patch.object(remote, "run_local") as local:
             self.assertEqual(remote.offload(["q", "test", "m"], 60, HEALTHY), 1)
         local.assert_not_called()
+
+    def remote_lines(self, lines: list[str]) -> tuple[bool, int]:
+        """run_remote over a fake ssh that prints `lines`."""
+        proc = mock.MagicMock()
+        proc.stdout = iter(line + "\n" for line in lines)
+        with mock.patch.object(remote.subprocess, "Popen", return_value=proc), mock.patch("builtins.print"):
+            return remote.run_remote("lane", ["q", "test", "m"], 60)
+
+    def test_a_build_failure_after_the_start_falls_back(self):
+        lines = ["offload: started", "charmc-build: FAIL: bootstrap/wasm_bootstrap.sh exited with 1", "offload: exit 1"]
+        self.assertEqual(self.remote_lines(lines), (False, 1))
+        lines = ["offload: started", "wasm_bootstrap: stage 0 failed (the seed under wasmtime)", "offload: exit 1"]
+        self.assertFalse(self.remote_lines(lines)[0])
+
+    def test_a_refused_build_never_starts(self):
+        self.assertFalse(self.remote_lines(["offload: building charmc", "offload: REFUSED the charmc build failed"])[0])
+
+    def test_a_test_failure_is_the_result(self):
+        lines = ["offload: started", "FAIL: test_x (tests.unit.test_y.T.test_x)", "offload: exit 1"]
+        self.assertEqual(self.remote_lines(lines), (True, 1))
 
 
 if __name__ == "__main__":
