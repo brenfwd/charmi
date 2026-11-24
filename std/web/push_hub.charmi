@@ -269,7 +269,9 @@ pub fn Push(comptime A: type) type {
             var g = fiber.lock(sqlite.Conn, &self.conn)
             defer g.unlock()
             let conn = g.get_mut()
-            var st = conn.statement("SELECT 1 FROM _web_push_subscriptions WHERE endpoint = ?1 AND audience = ?2")?
+            var st = conn.statement(
+                "SELECT 1 FROM _web_push_subscriptions WHERE endpoint = ?1 AND audience = ?2",
+            )?
             defer st.reset()
             st.bind_text(1, endpoint)?
             bind_audience(A, &mut st, 2, audience, self.env.allocator())?
@@ -477,7 +479,10 @@ pub fn Push(comptime A: type) type {
         /// * `POST {prefix}/status`, body `{"endpoint": ".."}`: `{"subscribed": true}` when that device is the
         ///   caller's (the page's `state()` asks it about the browser's own subscription).
         ///
-        /// `audience_of(req)` names who is asking; None is 401.  The hub is the field of type `web.Push(A)` of the
+        /// `audience_of(req)` (or `audience_of(app, req)`, with the server's state first, to share the app's own
+        /// request checks: an allowed `Host`, a session) names who is asking; None is 401.  The routes that change
+        /// or ask about a subscription answer 403 to a cross-site request (`Sec-Fetch-Site: cross-site` or
+        /// `same-site`, or an `Origin` that is not the request's `Host`).  The hub is the field of type `web.Push(A)` of the
         /// server's state.  Put the result in the route tuple as it is: `(web.Push(A).routes("/api/push", who), ..)`.
         pub fn routes(comptime F: type, comptime prefix: []u8, comptime audience_of: F) (
             http.server.Route(Handler(Self, A, F, audience_of, Verb.Key)),
@@ -556,7 +561,16 @@ fn Handler(
         ) http.HttpError!void {
             const field = hub_field(S, Hub)
             let hub: &Hub = &@field(*state, field)
-            let who = audience_of(req) ?? return Err(http.HttpError.Unauthorized)
+            // A subscription change or question is never legitimately cross-site (CSRF): refused before anything.
+            comptime if verb != Verb.Key {
+                if not same_origin(req) { return Err(http.HttpError.Forbidden) }
+            }
+            let asked = comptime if F.params.fields.len == 1 {
+                audience_of(req)
+            } else {
+                audience_of(state, req)
+            }
+            let who = asked ?? return Err(http.HttpError.Unauthorized)
             comptime if verb == Verb.Key {
                 let key = hub.public_key(req.allocator()).map_err(internal)?
                 res.json(KeyReply, &KeyReply { key: key.as_bytes() })
@@ -626,17 +640,36 @@ fn check_audience_of(comptime A: type, comptime F: type) void {
             "std.web: `routes(prefix, audience_of)` takes who is asking from the request",
             text.concat(
                 text.concat("`fn audience_of(req: &http.Request) ?", text.name(A)),
-                "` (None answers 401)",
+                "`, or with the server's state first: `fn audience_of(app: &App, req: &http.Request) ?..` (None answers 401)",
             ),
         )
     }
 }
 
-// Is `F` a `fn(&http.Request) ?A`?
+// Is `F` a `fn(&http.Request) ?A` or a `fn(&S, &http.Request) ?A`?  (`S` is checked where the routes are served.)
 fn takes_request(comptime A: type, comptime F: type) bool {
     comptime if F.kind_of != .Fn { return false }
-    comptime if F.params.fields.len != 1 { return false }
-    comptime { F.params.fields[0].ty == &http.Request and F.result == ?A }
+    const n = F.params.fields.len
+    comptime if n != 1 and n != 2 { return false }
+    comptime if n == 2 and F.params.fields[0].ty.kind_of != .Ref { return false }
+    comptime { F.params.fields[n - 1].ty == &http.Request and F.result == ?A }
+}
+
+// Whether a request comes from a page of the app's own origin: `Sec-Fetch-Site` (every current browser sends it)
+// says `same-origin` or `none` (typed, a bookmark); without it, an `Origin` (when sent) names the request's `Host`.
+// A client that is not a browser sends neither and passes.
+fn same_origin(req: &http.Request) bool {
+    if req.header("sec-fetch-site") is Some(site) { return site == "same-origin" or site == "none" }
+    let origin = req.header("origin") ?? return true
+    let host = req.header("host") ?? return false
+    let rest = if mem.starts_with(u8, origin, "https://") {
+        origin.slice(8, origin.len) ?? ""
+    } else if mem.starts_with(u8, origin, "http://") {
+        origin.slice(7, origin.len) ?? ""
+    } else {
+        return false
+    }
+    http.parse.eq_ignore_case(rest, host)
 }
 
 // Binds the audience `a` to parameter `i`: an integer as an INTEGER, text as TEXT, anything else as its JSON text.
@@ -823,7 +856,9 @@ test "an audience of any type: devices move to the audience that subscribes them
     const Team = struct { pub org: u32, pub name: []u8 }
     let by_id = Push(i64).open(&env, ":memory:", TEST_SUBJECT, PushOptions { create_tables: true })?
     defer by_id.deinit()
-    let by_team = Push(Team).open(&env, ":memory:", TEST_SUBJECT, PushOptions { create_tables: true })?
+    let by_team = Push(Team).open(&env, ":memory:", TEST_SUBJECT, PushOptions {
+        create_tables: true
+    })?
     defer by_team.deinit()
     defer let one = test_subscription(alloc, 1)?
     defer let two = test_subscription(alloc, 2)?
@@ -844,10 +879,13 @@ test "an audience of any type: devices move to the audience that subscribes them
     testing.expect_eq(usize, 87, key.as_bytes().len)?
 }
 
-test "a VAPID key from the settings (`PushOptions.vapid_key`) reads as PEM or as the base64url scalar" (alloc: Allocator) {
+test "a VAPID key from the settings (`PushOptions.vapid_key`) reads as PEM or as the base64url scalar" (
+    alloc: Allocator,
+) {
     let pem =
         "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQUJDREVGR0hJSktM\nTU5PUFFSU1RVVldYWVpbXF1eX2ChRANCAAQmHvvTVQzwaO8BPtc2a6MvXW/lV7Sy\nq86K3ljLoWilXheIoLKaVqar7ECEwMlr09y8prUH812+qemFcIR52L3J\n-----END PRIVATE KEY-----\n"
-    let public = "BCYe-9NVDPBo7wE-1zZroy9db-VXtLKrzoreWMuhaKVeF4igsppWpqvsQITAyWvT3LymtQfzXb6p6YVwhHnYvck"
+    let public =
+        "BCYe-9NVDPBo7wE-1zZroy9db-VXtLKrzoreWMuhaKVeF4igsppWpqvsQITAyWvT3LymtQfzXb6p6YVwhHnYvck"
     for text in [pem, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A"] {
         defer let keys = key_of_text(text)?
         defer let key = keys.public_key(alloc)?

@@ -64,7 +64,10 @@ pub fn main(env: Env) !void {
 | `DELETE {prefix}/subscribe` | `{"endpoint": ".."}` | 204; the caller's device is forgotten |
 | `POST {prefix}/status` | `{"endpoint": ".."}` | `{"subscribed": true}` when that device is the caller's (what `state()` asks) |
 
-`audience_of` returning None is 401.  A subscription whose endpoint no push may go to (plain `http`, loopback, the
+`audience_of` returning None is 401.  It may take the server's state first, `fn login(app: &App, req:
+&http.Request) ?[]u8`, to apply the app's own request checks (an allowed `Host`, a session).  The routes that change
+or ask about a subscription answer 403 to a cross-site request: `Sec-Fetch-Site: cross-site` or `same-site`, or,
+without that field, an `Origin` that is not the request's `Host` (no page of another site subscribes for a user).  A subscription whose endpoint no push may go to (plain `http`, loopback, the
 private network, a metadata address: see "The endpoint is attacker-supplied" below) or whose keys are not a P-256
 point and a 16-byte secret is 400, refused before it is stored.  The routes go in the route tuple as they are (a
 route tuple may hold route tuples); they find the hub as the server state's field of type `web.Push(A)`, and a
@@ -240,4 +243,31 @@ Errors are `PushError`: `PayloadTooLarge`, `InvalidSubscriptionKey`, `InvalidEnd
 public internet), `InvalidUrl` (a notification `url` of another origin), `InvalidVapidKey`, `InvalidSubject` (the
 subject must be a `mailto:` or `https:` URL), `InvalidTopic`, `Fetch(..)` (the push service was not reached),
 `Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome`.
+
+**In the browser.**  An app with a bundler imports an ES module that std.web writes, as it writes `web.typescript`
+(`web.write_client(&env, "web/src/lib/charmi.ts")?`; keep it current with `testing.expect(web.CLIENT_TS ==
+@embed_file("../web/src/lib/charmi.ts"))?`): `import { push, type PushState } from "./lib/charmi"`.  A web.spa app gets
+the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `web.Push(A).routes(prefix, ..)`
+mounts (default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`, `POST /status`); every call takes an
+optional `prefix`.
+
+```js
+const state = await push.state()                 // "unsupported" | "needs-install" | "denied" | "off" | "on"
+button.onclick = async () => setS(on ? await push.disable() : await push.enable())   // enable: from a click; both
+                                                 // return the new state
+```
+
+`enable` is idempotent: a subscription made with another server key is dropped and made again.  `state` is `"on"` only
+when the server holds this browser's endpoint for the user asking (`POST /status`) and the subscription uses the
+server's current key; a missing or failing status route is `"off"`.  On iPhone and iPad, Safari allows Push only from a Home Screen
+app: outside one `state()` is `"needs-install"` and `push.installHint()` is the text to show ("tap Share, then Add to
+Home Screen"; `null` when not needed).  Keep the button hidden for `"unsupported"` and explain `"denied"` (the browser's settings).
+
+**In your own service worker** (workbox, vite-plugin-pwa: `workbox: { importScripts: ["/_web/push-sw.js"] }`, and
+`/^\/_web\//` in `navigateFallbackDenylist`), `importScripts("/_web/push-sw.js")` adds, with no fetch or precache
+handler of its own, the handlers
+`web.pwa`'s generated worker has (one copy): `push` shows a `push.Notification` (title, body, url, tag, icon, badge,
+data), `notificationclick` focuses a window of the app on `url` or opens it (same-origin paths only), and
+`pushsubscriptionchange` subscribes again and POSTs the new subscription to the prefix `enable` used.  The prefix is
+kept in the `charmi-push` cache, which a worker must not delete on activate.
 

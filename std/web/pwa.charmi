@@ -281,7 +281,8 @@ pub fn service_worker(d: embed.Dir, build: []u8, out: &mut List(u8)) AllocError!
     }
     out.extend_from_slice("];\n")?
     if d.contains("sw-extra.js") { out.extend_from_slice("importScripts(\"/sw-extra.js\");\n")? }
-    out.extend_from_slice(SW_BODY)
+    out.extend_from_slice(SW_BODY)?
+    out.extend_from_slice(PUSH_SW_JS)
 }
 
 // `s` inside a JS double-quoted string (a path has no control bytes; quotes and backslashes are escaped).
@@ -300,7 +301,7 @@ pub const SW_BODY: []u8 =
     \\});
     \\self.addEventListener("activate", (e) => {
     \\  e.waitUntil(caches.keys()
-    \\    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k))))
+    \\    .then((keys) => Promise.all(keys.filter((k) => k !== VERSION && k !== "charmi-push").map((k) => caches.delete(k))))
     \\    .then(() => self.clients.claim()));
     \\});
     \\self.addEventListener("fetch", (e) => {
@@ -314,26 +315,57 @@ pub const SW_BODY: []u8 =
     \\  if (!ASSETS.includes(url.pathname)) return;  // not a file of the tree (an SSE stream, a download): the network alone
     \\  e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));
     \\});
-    \\self.addEventListener("push", (e) => {
-    \\  let m = {};
-    \\  try { m = e.data ? e.data.json() : {}; } catch { m = { body: e.data ? e.data.text() : "" }; }
-    \\  e.waitUntil(self.registration.showNotification(m.title || "", {
-    \\    body: m.body || "", tag: m.tag || undefined, data: { url: m.url || "/" }, icon: m.icon || undefined, badge: m.badge || undefined,
-    \\  }));
-    \\});
-    \\self.addEventListener("notificationclick", (e) => {
-    \\  e.notification.close();
-    \\  // Only a page of this origin (std.web.push refuses another; an old or foreign payload opens the app).
-    \\  const to = new URL((e.notification.data && e.notification.data.url) || "/", self.location.origin);
-    \\  const url = to.origin === self.location.origin ? to.href : self.location.origin + "/";
-    \\  e.waitUntil((async () => {
-    \\    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    \\    for (const w of wins) {
-    \\      if (new URL(w.url).origin === self.location.origin) { await w.focus(); w.postMessage({ open: url }); return; }
-    \\    }
-    \\    await self.clients.openWindow(url);
-    \\  })());
-    \\});
+    \\
+
+/// The push handlers every service worker needs, served at `/_web/push-sw.js` (`importScripts("/_web/push-sw.js")`
+/// in a worker of your own, e.g. workbox's) and the tail of the generated one: `push` shows the notification
+/// std.web.push sends, `notificationclick` focuses or opens the app, `pushsubscriptionchange` subscribes again
+/// (the prefix of `charmi.push` is in the `charmi-push` cache).
+pub const PUSH_SW_JS: []u8 =
+    \\// std.web push handlers (importScripts("/_web/push-sw.js")).
+    \\(() => {
+    \\  self.addEventListener("push", (e) => {
+    \\    let m = {};
+    \\    try { m = e.data ? e.data.json() : {}; } catch { m = { body: e.data ? e.data.text() : "" }; }
+    \\    const data = Object.assign({}, m.data && typeof m.data === "object" ? m.data : {}, { url: m.url || "/" });
+    \\    e.waitUntil(self.registration.showNotification(m.title || "", {
+    \\      body: m.body || "", tag: m.tag || undefined, data, icon: m.icon || undefined, badge: m.badge || undefined,
+    \\    }));
+    \\  });
+    \\  self.addEventListener("notificationclick", (e) => {
+    \\    e.notification.close();
+    \\    // Only a page of this origin (std.web.push refuses another; an old or foreign payload opens the app).
+    \\    const to = new URL((e.notification.data && e.notification.data.url) || "/", self.location.origin);
+    \\    const url = to.origin === self.location.origin ? to.href : self.location.origin + "/";
+    \\    e.waitUntil((async () => {
+    \\      const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    \\      for (const w of wins) {
+    \\        if (new URL(w.url).origin === self.location.origin) { await w.focus(); w.postMessage({ open: url }); return; }
+    \\      }
+    \\      await self.clients.openWindow(url);
+    \\    })());
+    \\  });
+    \\  const keyBytes = (t) => {
+    \\    const s = t.replace(/-/g, "+").replace(/_/g, "/");
+    \\    return Uint8Array.from(atob(s + "=".repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+    \\  };
+    \\  self.addEventListener("pushsubscriptionchange", (e) => {
+    \\    e.waitUntil((async () => {
+    \\      const hit = await (await caches.open("charmi-push")).match("/_web/push-prefix");
+    \\      if (!hit) return;  // never enabled through charmi.push
+    \\      const prefix = await hit.text();
+    \\      const k = await fetch(prefix + "/key", { credentials: "same-origin" });
+    \\      if (!k.ok) return;
+    \\      const sub = await self.registration.pushManager.subscribe({
+    \\        userVisibleOnly: true, applicationServerKey: keyBytes((await k.json()).key),
+    \\      });
+    \\      await fetch(prefix + "/subscribe", {
+    \\        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+    \\        body: JSON.stringify(sub.toJSON()),
+    \\      });
+    \\    })());
+    \\  });
+    \\})();
     \\
 
 test "the manifest's JSON leaves out what is not set" {
@@ -365,6 +397,31 @@ test "the service worker lists the tree under its build" (alloc: mem.Allocator) 
         .is_some()
     out.deinit()
     testing.expect(made and listed and versioned and tree_only)?
+}
+
+test "the push fragment is a classic script that adds only push handlers" {
+    let js = PUSH_SW_JS
+    for bad in [
+        "import ",
+        "export ",
+        "import(",
+        "addEventListener(\"fetch\"",
+        "addEventListener(\"install\"",
+        "addEventListener(\"activate\"",
+        "addAll",
+        "skipWaiting",
+    ] {
+        testing.expect(mem.index_of_slice(u8, js, bad).is_none())?
+    }
+    for want in [
+        "addEventListener(\"push\"",
+        "addEventListener(\"notificationclick\"",
+        "addEventListener(\"pushsubscriptionchange\"",
+    ] {
+        testing.expect(mem.index_of_slice(u8, js, want).is_some())?
+    }
+    testing.expect(mem.starts_with(u8, js, "// std.web push handlers"))?
+    testing.expect(mem.ends_with(u8, js, "})();\n"))?
 }
 
 const TREE: embed.Dir = @embed_dir("testdata/site")
