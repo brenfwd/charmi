@@ -53,7 +53,7 @@ conflicts on it").
 
 ## What checks now
 
-Of fridgie's 45 statements, 38 are ported and checked: all of items (13), products (6), shopping (6), events
+Of fridgie's 45 statements, 32 are ported and checked: all of items (13), products (6), shopping (6), events
 (2), settings (2), report and restock, export (part), receipts (6 of 8).  Not ported, with the reason:
 `NEEDS_RECEIPT_COLUMN` and `REVISION` (read `sqlite_master` / `pragma_*`: raw SQL), `ADD_RECEIPT_COLUMN` (a
 migration: std-orm-2), `SET_RECEIPT_IMAGE` / `RECEIPT_IMAGE` (blob columns: no blob type yet), `ME` (no table: not
@@ -63,7 +63,7 @@ a database query).  The schema's six triggers are raw SQL steps (std-orm-2).
 
 1. Text parameters are `[]u8`: a `String` field binds as `$(s.as_bytes())`, and a JSON-decoded patch body (whose
    text fields are `String`) cannot be bound field by field.  Not fixed: the generated `run` cannot take the
-   caller's types (macro gap 3, D-3385); recorded in docs/backlog.md.
+   caller's types (a macro gap: macros cannot splice the caller's types); recorded in docs/backlog.md.
 2. A row struct with `String` fields needs `DISPOSABLE = true` and a `deinit` to live in a `List`.  Magic plan
    item 1 (owned data structs) removes it; not duplicated here.
 3. A view over `i.*` repeats the table's 26 columns in its struct.  No struct spread in Charmi; recorded.
