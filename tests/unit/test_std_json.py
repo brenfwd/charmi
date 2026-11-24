@@ -57,7 +57,7 @@ from decimal import Decimal
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 sys.path.insert(0, ROOT)
-from tests.procs import run_cpu, performance  # noqa: E402
+from tests.procs import instructions_of, run_cpu, performance  # noqa: E402
 
 HARNESS = r"""
 import std.collections.List
@@ -614,6 +614,11 @@ class Corpus(unittest.TestCase):
             self.assertEqual(st == 0, g.verdict(name) == 1, name)
 
 
+# Measured 55.1 and 68.1 (about 50 MB/s at -O2) plus 10%.
+PARSE_INSTR_PER_BYTE = 60.0
+WRITE_INSTR_PER_BYTE = 75.0
+
+
 class Performance(unittest.TestCase):
     @performance
     def test_parse_and_write_throughput(self) -> None:
@@ -632,21 +637,21 @@ class Performance(unittest.TestCase):
         inp = os.path.join(Harness.tmp, "perf.in")
         with open(inp, "wb") as fh:
             fh.write(data)
-        def timed(reps: int) -> float:
-            best = 1e9
-            for _ in range(3):
-                _, cpu = run_cpu(["timeout", "300", exe, "perf", inp, str(reps)], check=True, capture_output=True)
-                best = min(best, cpu)
-            return best
+        def instructions(reps: int) -> int:
+            _, n = instructions_of([exe, "perf", inp, str(reps)], check=True, capture_output=True, timeout=1800)
+            return n
 
-        base, one, five = timed(0), timed(1), timed(5)
-        parse_s = max((five - one) / 4, 1e-6)
-        write_s = max(one - base - parse_s, 1e-6)
-        parse_mbs = len(data) / parse_s / 1e6
-        write_mbs = len(data) / write_s / 1e6
-        print("json parse: %.0f MB/s, write: %.0f MB/s over %d bytes" % (parse_mbs, write_mbs, len(data)), file=sys.stderr)
-        self.assertGreater(parse_mbs, 50.0)
-        self.assertGreater(write_mbs, 50.0)
+        # Instructions executed, not seconds: the same on every run and machine load.
+        base, one, five = instructions(0), instructions(1), instructions(5)
+        parse_n = (five - one) // 4
+        write_n = one - base - parse_n
+        parse_per_byte = parse_n / len(data)
+        write_per_byte = write_n / len(data)
+        _, cpu = run_cpu([exe, "perf", inp, "5"], check=True, capture_output=True)  # information only
+        print("json parse: %.1f instr/byte, write: %.1f instr/byte over %d bytes (%.2f s CPU for 5 reps)"
+              % (parse_per_byte, write_per_byte, len(data), cpu), file=sys.stderr)
+        self.assertLess(parse_per_byte, PARSE_INSTR_PER_BYTE)
+        self.assertLess(write_per_byte, WRITE_INSTR_PER_BYTE)
 
 
 class ImportCost(unittest.TestCase):
