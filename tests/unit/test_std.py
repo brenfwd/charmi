@@ -5,7 +5,7 @@ and checks of std.mem / std.heap that need the compiler as a whole:
   three lines before it, or in the comment block directly above it (spec
   7.1; checked by `charmc audit std`);
 * no `abort`, `exit`, `_exit` or `@recursive` outside std/sys.charmi's
-  `extern` declarations (and Phase 5f's std/process.charmi wrappers);
+  `extern` declarations (and std/process.charmi wrappers);
 * no mutable global state: no module-level `var`;
 * F0204 for an unsupported `--target` with std.sys in the module graph;
 * the mmap constants are the same in the IR for x86-64 and aarch64 Linux;
@@ -48,7 +48,7 @@ pub fn main() void {
 """
 
 
-def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def charmc(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(compiler.command() + args, cwd=REPO, capture_output=True, text=True,
                           env=env, timeout=600)
 
@@ -60,7 +60,7 @@ class StdRulesTests(unittest.TestCase):
         # requires SAFETY for the standard library by default: the line, the
         # three lines before it, or the comment block above; also the `unsafe`
         # a macro's `quote` writes.
-        r = charmi0(["audit", "std", "--format=json"])
+        r = charmc(["audit", "std", "--format=json"])
         self.assertNotIn("I0001", r.stderr)
         doc = json.loads(r.stdout)
         missing = [f"{os.path.relpath(v['file'], REPO)}:{v['line']}" for v in doc["violations"]]
@@ -101,10 +101,10 @@ class StdCompileTests(unittest.TestCase):
         # aarch64 macOS is supported; x86-64 macOS and
         # Windows stay F0204 (driver-level, no span).
         obj = os.path.join(self.tmp.name, "x.o")
-        r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmi0(["build", self.src, "--target", triple, "--emit-obj", obj])
+            r = charmc(["build", self.src, "--target", triple, "--emit-obj", obj])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[F0204]", r.stderr)
 
@@ -112,7 +112,7 @@ class StdCompileTests(unittest.TestCase):
         ll = []
         for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
-            r = charmi0(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
+            r = charmc(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])
             self.assertTrue(os.path.exists(out), r.stderr)
             with open(out, encoding="utf-8") as f:
@@ -135,7 +135,7 @@ class StdCompileTests(unittest.TestCase):
             best = float("inf")
             for _ in range(3):
                 before = os.times()
-                r = charmi0(["check", path])
+                r = charmc(["check", path])
                 after = os.times()
                 self.assertEqual(r.returncode, 0, r.stderr)
                 used = (after.children_user - before.children_user) + (after.children_system - before.children_system)
@@ -152,7 +152,7 @@ class StdCompileTests(unittest.TestCase):
             out = os.path.join(self.tmp.name, "seed" + seed + ".ll")
             env = dict(os.environ)
             env["PYTHONHASHSEED"] = seed
-            r = charmi0(["build", self.src, "--emit-llvm=" + out, "-o", os.path.join(self.tmp.name, "s" + seed)],
+            r = charmc(["build", self.src, "--emit-llvm=" + out, "-o", os.path.join(self.tmp.name, "s" + seed)],
                         env)
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(out, encoding="utf-8") as f:

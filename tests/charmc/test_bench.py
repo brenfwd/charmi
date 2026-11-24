@@ -1,4 +1,4 @@
-"""`bench` blocks and `charmi bench` (phase 12i unit 2), from the outside.
+"""`bench` blocks and `charmi bench`, from the outside.
 
 Nothing here depends on how fast anything runs: the report's shape, the records and the
 diagnostics are checked, never a time (benchrun.charmi's own tests check the statistics on

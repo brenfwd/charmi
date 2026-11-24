@@ -25,17 +25,16 @@ Usage (from the repo root):  uv run python examples/check.py
   tests/unit/test_orm_example.py checks the query macro's compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.
-* APPLICATIONS (examples/minecraft and its bots, spec 11 Phase 6.1) are
+* APPLICATIONS (examples/minecraft and its bots, spec 11) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
   nothing on stderr and print its first and last expected lines; and
   `charmc test` in its directory must pass.
-* An example with `test` blocks (phase 5a, decisions D-216) is also run
+* An example with `test` blocks is also run
   with `charmc test` at each of those builds: it must exit 0 and print
   exactly its `// expect-test-output:` block.
-* Every example and package is also cross-built (phase 6h, decisions
-  D-386) for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`:
+* Every example and package is also cross-built for `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`:
   `--emit-llvm` (its `target triple`) and an executable linked by `zig cc
   -target ...` (its ELF / Mach-O header), against stub libraries for the C
   libraries the host has and the targets lack (libcrypto, libz); nothing
@@ -55,7 +54,7 @@ whatever the parallelism.
 Each example's builds share one front end: ``charmc build|test --variants
 "-O0;-O2;..." -o DIR`` checks the program once and generates it once per
 flag set, writing what each set's own compile prints and exits with
-(decisions D-098's variants are compared exactly as before); a built
+(the variants are compared exactly as before); a built
 program runs in the directory ``charmc run`` would run it in.  Every compile
 is one charmc process.
 """
@@ -75,7 +74,7 @@ COMPILER = []  # set by main: HEAD's charmc (tests/compiler.py)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import jobserver  # noqa: E402
 import run_tests  # noqa: E402
-TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # D-1478
+TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))
 
 # Extra `build` flags; each build of an example must print the expected output.
 VARIANTS = [[], ["-O2"], ["-Os"], ["-g"], ["-O2", "-g"]]
@@ -285,7 +284,7 @@ def static_libc_note(name=""):
     """None when LLVM-libc is in the cache; else why the static builds are skipped."""
     import platform
     if sys.platform != "linux":
-        return "static builds are Linux-only (decisions D-447)"
+        return "static builds are Linux-only"
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
     root = os.environ.get("CHARMI_LLVM_LIBC_CACHE", "").strip() or os.path.join(
         os.environ.get("XDG_CACHE_HOME", "") or os.path.expanduser("~/.cache"), "charmc", "llvm-libc")
@@ -313,7 +312,7 @@ def static_problem(exe):
         return "[--static] the executable has a program interpreter"
     head = subprocess.run(["readelf", "-h", exe], capture_output=True, text=True).stdout
     if "DYN (Position-Independent" not in head:
-        return "[--static] the executable is not a static-PIE (phase 7f, D-503)"
+        return "[--static] the executable is not a static-PIE"
     return None
 
 
@@ -399,7 +398,7 @@ def check_package(pkg_dir):
 
 def check_package_tests(pkg_dir):
     """`charmc test` in a package with a `test.expected.txt` must exit 0 and
-    print exactly that (phase 7c's examples/packages/incremental)."""
+    print exactly that (examples/packages/incremental)."""
     path = os.path.join(pkg_dir, "test.expected.txt")
     if not os.path.isfile(path):
         return None

@@ -31,7 +31,7 @@ fn sink(t: Ticket) u32 { t.redeem() }
 class MessageTestCase(unittest.TestCase):
     def setUp(self) -> None:
         compiler.skip_without_charmc(self)  # not REQUIRES_CHARMC: its performance test skips in the unit stage
-        self.tmp = tempfile.mkdtemp(prefix="charmi0-msg-")
+        self.tmp = tempfile.mkdtemp(prefix="charmc-msg-")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -146,7 +146,7 @@ class SemaMessageTests(MessageTestCase):
 
 
 class ComptimeMessageTests(MessageTestCase):
-    """Phase 4a (decisions D-139, D-142): comptime errors carry one label per
+    """Comptime errors carry one label per
     comptime call site, innermost first and at most 10 (then a note), and
     one at the top-level evaluation site; errors inside an instance name
     the instance and its first call."""
@@ -637,7 +637,7 @@ class HelpTextTests(MessageTestCase):
             help = self.diag(src, "T0402").help
             self.assertIn("`T.try_from(x)`", help)
             self.assertIn("exactly representable", help)
-            self.assertNotIn("round_from", help)  # `round_from` makes floats, not integers (D-269)
+            self.assertNotIn("round_from", help)  # `round_from` makes floats, not integers
 
     def test_t0402_lossy_enum_cast_help(self):
         src = "const S = enum(u8) { A = 0, B = 200 }\nfn f() i8 { S.B as i8 }\n"

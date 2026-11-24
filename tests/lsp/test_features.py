@@ -381,7 +381,7 @@ class FeatureTest(unittest.TestCase):
             self.assertEqual(sorted(items), ["id", "redeem"])
             text = PROGRAM.replace("    t.redeem() +% s\n", "    Ticket.\n    t.redeem() +% s\n")
             items = self.completion_at(text, "Ticket.\n", 7)
-            # The associated fns, then the reflection members (`send` / `sync` phase 6d)
+            # The associated fns, then the reflection members (`send` / `sync`)
             # .
             self.assertEqual(sorted(items), sorted(["new", "redeem", "linear", "view", "size", "align", "name",
                                                     "kind_of", "fields", "variants", "decls", "has", "copyable",
@@ -664,7 +664,7 @@ pub fn main() i32 { 0 }
 
 class ItemSymbolsTest(unittest.TestCase):
     """Items that sema rejects or does not support yet (imports, tests, enums
-    before phase 2b) still appear as symbols (from the AST)."""
+    before the first release) still appear as symbols (from the AST)."""
 
     def test_symbols_for_all_item_kinds(self):
         c = LspClient()
@@ -833,7 +833,7 @@ pub fn main() i32 {
 
 
 class ReflectionFeatureTest(unittest.TestCase):
-    """Phase 4c (decisions D-154..D-160) over JSON-RPC: hovers on reflection
+    """Over JSON-RPC: hovers on reflection
     members, `@This()` and `@compile_error`, the types of an unrolled `comptime
     for` body, completion of reflection members and the new builtins, their
     semantic tokens, C0005's instance notes as related information, and an
@@ -986,7 +986,7 @@ class ReflectionFeatureTest(unittest.TestCase):
             self.assertEqual(len([x for x in sized if x == "size"]), 1)
             self.assertIn("align", sized)
             prim = [i["label"] for i in self.completion(text, "u8.\n", 3)]
-            # An integer type also has phase 5a's members, not `child`.
+            # An integer type also has members, not `child`.
             self.assertEqual(prim, ["linear", "view", "size", "align", "name", "kind_of", "fields", "variants",
                                     "decls", "has", "MIN", "MAX", "BITS", "signed", "copyable", "send", "sync",
                                     "niche", "try_from"])
@@ -1046,7 +1046,7 @@ pub fn main() i32 {
 
 
 class EmbedFeatureTest(unittest.TestCase):
-    """Phase 4d (decisions D-167) over JSON-RPC: C0201 at the literal, the
+    """Over JSON-RPC: C0201 at the literal, the
     hover on `@embed_file(..)` (its type `&[N]u8` and the file), go to
     definition on the path literal (the embedded file), completion after
     `@`."""
@@ -1123,7 +1123,7 @@ pub fn main() i32 {
 
 
 class EmbedDirFeatureTest(unittest.TestCase):
-    """Phase 9a (decisions D-1909) over JSON-RPC: no diagnostics for a tree
+    """Over JSON-RPC: no diagnostics for a tree
     `@embed_dir` reads (the language server needs no import for `std.embed`),
     the hover on `@embed_dir(..)` (its type and how many files and bytes),
     completion after `@`, and completion of the paths inside
@@ -1203,7 +1203,7 @@ pub fn main() i32 { 0 }
 
 
 class QuoteFeatureTest(unittest.TestCase):
-    """Phase 4e (decisions D-172) over JSON-RPC: M0004 found when the quote is
+    """Over JSON-RPC: M0004 found when the quote is
     checked and when it is evaluated are published with ranges inside the
     quote; a splice name is a reference of its binding."""
 
@@ -1292,7 +1292,7 @@ fn pick(o: ?i32) i32 {
 
 
 class LetElseFeatureTest(unittest.TestCase):
-    """Phase 11e (D-1640) over JSON-RPC: the names a `let P = e else { .. }` binds have a hover and a definition after
+    """Over JSON-RPC: the names a `let P = e else { .. }` binds have a hover and a definition after
     the statement, and `else |other|` binds a name inside the block."""
 
     PROGRAM = """\
@@ -1595,7 +1595,7 @@ pub fn main() i32 {
 
 
 class DynViewFeatureTest(unittest.TestCase):
-    """Phase 4h (decisions D-204): hover on a conversion and on a call
+    """Hover on a conversion and on a call
     through a view, definition of a member called through one, completion
     of what a view can use, `dyn` as a keyword, a published T0303."""
 
@@ -1722,7 +1722,7 @@ def ffi_hover_text(result) -> str:
 
 
 class FfiFeatureTest(unittest.TestCase):
-    """Phase 6a's FFI (decisions D-330..D-338): a program with a `@repr(c)`
+    """FFI: a program with a `@repr(c)`
     struct, a packed struct, a union, an `@export` function, an item-level
     `extern "c" fn` callback and C function pointer types publishes no
     diagnostics; hover over a C-layout type names its C size, alignment and
@@ -1949,7 +1949,7 @@ pub fn main() void {
 
 
 class StdHeapTest(unittest.TestCase):
-    """Hover, definition and completion into std.mem / std.heap (phase 5b)."""
+    """Hover, definition and completion into std.mem / std.heap."""
 
     @classmethod
     def setUpClass(cls):
@@ -2045,7 +2045,7 @@ pub fn main() void {
 
 
 class StdDocsHoverTest(unittest.TestCase):
-    """Hover and definition on `mem.Deinit` and `Allocator.alloc` (phase 5h,
+    """Hover and definition on `mem.Deinit` and `Allocator.alloc` (
     closing 5b's tooling item)."""
 
     @classmethod
@@ -2176,7 +2176,7 @@ pub fn main() void {}
 
 
 class LinearDynFeatureTest(unittest.TestCase):
-    """Phase 5c (decisions D-235..D-239): hover on a conversion and on a
+    """Hover on a conversion and on a
     consuming call, completion of a `linear dyn`'s members, std.io's docs
     and definitions, a published T0303 and L0001."""
 
@@ -2356,7 +2356,7 @@ pub fn main() void {
 
 
 class BindgenFeatureTest(unittest.TestCase):
-    """Phase 6b (decisions D-340): modules `charmc bindgen` generated --
+    """Modules `charmc bindgen` generated --
     the zlib bindings fixture of tests/bindgen/ and a golden with structs,
     unions and their `comptime` layout assertions -- open with no
     diagnostics, and hover over generated declarations shows their doc
@@ -2437,7 +2437,7 @@ pub fn main(env: Env) !void {
 
 
 class NetEventFeatureTest(unittest.TestCase):
-    """Phase 6c (decisions D-343, D-347): `env.net()`, std.net and std.event
+    """`env.net()`, std.net and std.event
     in the editor -- no diagnostics, hover with the `///` docs and the types,
     completion after `env.`, `net.` and `event.`."""
 
@@ -2546,7 +2546,7 @@ pub fn main(env: Env) !void {
 
 
 class ThreadSyncFeatureTest(unittest.TestCase):
-    """Phase 6d (decisions D-350..D-358): `T.send`, `T.sync`, `T.result`,
+    """`T.send`, `T.sync`, `T.result`,
     std.thread and std.sync in the editor -- no diagnostics, hover with the
     docs and the reflected values, completion after `thread.` / `sync.` and
     after a type's `.`, and the new members as read-only properties."""
@@ -2670,7 +2670,7 @@ pub fn main(env: Env) !void {
 
 
 class CryptoFeatureTest(unittest.TestCase):
-    """Phase 6f (decisions D-368..D-374): hover and completion for
+    """Hover and completion for
     `env.random()`, `crypto.ct.eq`, `Aes128Cfb8.update` and
     `aead.Key.open`; completion after `import std.crypto.`; the
     `crypto.secure_zero` intrinsic and std.crypto's package-private items
@@ -2771,7 +2771,7 @@ pub fn main() i32 { 0 }
 
 
 class JsonFeatureTest(unittest.TestCase):
-    """Phase 6g (decisions D-376..D-381): hover on `json.encode` and
+    """Hover on `json.encode` and
     `JsonRef.get` shows their `///` docs, the C0005 of a type with a pointer
     field names the field path in its related information, completion after
     `import std.json.` and `json.`, and opening each std/json file publishes
@@ -2875,7 +2875,7 @@ pub fn main(env: Env) !void {
 
 
 class FiberFeatureTest(unittest.TestCase):
-    """Phase 6i (decisions D-391..D-398): std.fiber in the editor -- no
+    """Std.fiber in the editor -- no
     diagnostics, hover with the docs, completion after `fiber.` and after a
     `Scheduler` value's `.`."""
 
@@ -2970,7 +2970,7 @@ test "t" {
 
 
 class UnsafeAuditFeatureTest(unittest.TestCase):
-    """Phase 7b (decisions D-437): the "N unsafe (M macro-made)" code lens
+    """The "N unsafe (M macro-made)" code lens
     and the hover of a macro call that makes an `unsafe` (the same sites
     `charmc audit` lists: ``hir.unsafe_sites``)."""
 
@@ -3038,7 +3038,7 @@ pub fn main() i32 {
 
 
 class Phase11bSugarTest(unittest.TestCase):
-    """D-1610: `Ok()`, `&[]` from the expected type and the literal-branch join check without
+    """`Ok()`, `&[]` from the expected type and the literal-branch join check without
     errors; hover on the bindings shows the inferred types."""
 
     def test_sugar_checks_and_hovers(self):
@@ -3077,7 +3077,7 @@ pub fn main() i32 {
 
 
 class Phase11hEqualityTest(unittest.TestCase):
-    """D-1670, D-1671: `==` on enums, options and slices and the explicit discriminants check without errors;
+    """`==` on enums, options and slices and the explicit discriminants check without errors;
     hover on a variant shows its discriminant, on the cast result its type."""
 
     def test_equality_checks_and_hovers(self):

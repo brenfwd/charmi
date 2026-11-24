@@ -1,4 +1,4 @@
-"""The `charmi` command (D-2018 / D-2019) from the outside: each test
+"""The `charmi` command from the outside: each test
 drives the binary in a fresh temporary directory with a private
 ``XDG_CACHE_HOME`` and ``HOME``, every call under a timeout.
 
@@ -10,7 +10,7 @@ drives the binary in a fresh temporary directory with a private
 * ``[package] edition``;
 * ``add`` / ``remove`` (path and git dependencies, the manifest kept byte for
   byte around the entry, put back when the fetch fails), ``tree``, ``update``'s
-  report, ``clean`` (part 2, D-2020 / D-2021);
+  report, ``clean`` (part 2);
 * profiles: ``--release``, ``--profile``, ``[profile.*]``, ``-O1`` / ``-O3``,
   ``target/<profile>/`` and the cache shared by equal settings.
 
@@ -420,7 +420,7 @@ class PackageCommandTests(CharmiTest):
         self.assertEqual(self.read("app", "charmi.toml"), original + 'util = { path = "../util" }\n')
         r = self.charmi("tree", cwd=app)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "app\n└── util v0.0.0 (path ../util)\n", ""))
-        r = self.charmi("tree", "--json", cwd=app)  # D-2026: one `package` event per line
+        r = self.charmi("tree", "--json", cwd=app)  # One `package` event per line
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertEqual([json.loads(line) for line in r.stdout.splitlines()], [
             {"type": "package", "name": "app", "version": "0.0.0", "source": "root", "depth": 0, "dev": False, "repeat": False},
@@ -609,7 +609,7 @@ pub fn main(env: Env) !void {
 
 
 class ProfileTests(CharmiTest):
-    """Profiles (12d, D-2027): built-in and `[profile.*]`, flags over profiles, target/, the cache, --json, errors."""
+    """Profiles: built-in and `[profile.*]`, flags over profiles, target/, the cache, --json, errors."""
 
     def package(self, profiles: str = "", main: str | None = None) -> str:
         r = self.charmi("new", "hello", "--vcs", "none")

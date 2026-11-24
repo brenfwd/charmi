@@ -54,7 +54,7 @@ class StdTestPolicyTests(unittest.TestCase):
                     count = len(TEST_DECL.findall(f.read()))
             if count == 0:
                 missing.append(rel)
-        self.assertEqual(missing, [], "std modules without `test` blocks (decisions D-217): " + ", ".join(missing))
+        self.assertEqual(missing, [], "std modules without `test` blocks: " + ", ".join(missing))
 
 
 if __name__ == "__main__":

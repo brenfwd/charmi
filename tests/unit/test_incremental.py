@@ -1,4 +1,4 @@
-"""Unit tests for: the build cache (charmi0/buildcache.py, inputs.py;
+"""Unit tests for: the build cache (the Python buildcache and inputs modules;
 ; spec 8.7).
 
 The property tested everywhere: the cache never changes what a compile does.
@@ -7,7 +7,7 @@ cache is compared with the same compile under ``CHARMI_NO_CACHE=1``: exit
 status, standard error, standard output, the ``--emit-llvm`` file and the
 output of the executable.  The hit counters (``CHARMI_PHASE_TIMES``,
 phases.py) prove that something was reused.  Every compile is a process of its
-own (``python -m charmi0``) with a private ``XDG_CACHE_HOME``.
+own (``charmc``) with a private ``XDG_CACHE_HOME``.
 """
 
 from __future__ import annotations
@@ -705,7 +705,7 @@ class InteractionTests(unittest.TestCase):
             f.write("\n// edited\n")
         d, _ = lab.same(self, ["--stdlib", lab.path("std")])
         self.assertEqual(hits(d), (0, 1))
-        self.assertEqual(hits(d), (0, 1))  # (charmi0 also counted `ast` misses: one, the edited file; 12b)
+        self.assertEqual(hits(d), (0, 1))  # (the Python compiler also counted `ast` misses: one, the edited file; 12b)
 
     def test_variants_cold_then_warm(self) -> None:
         lab = Lab(self)
@@ -868,7 +868,7 @@ class StoreTests(unittest.TestCase):
                     out.append(os.path.join(dirpath, n))
         return sorted(out)
 
-    @unittest.expectedFailure  # charmi0's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
+    @unittest.expectedFailure  # the Python compiler's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
     def test_corrupt_truncated_and_other_format_entries_are_misses(self) -> None:
         lab = Lab(self)
         want = lab.build()
@@ -1120,7 +1120,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertIn("L0001", warm.err)
         self.assertIn("user.charmi", warm.err)
 
-    @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (D-2010 "Part C2", docs/backlog.md)
+    @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
         # Instance notes, pre-check L0006, `comptime for` iterations: the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
@@ -1300,7 +1300,7 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(leaf), 0.75 * min(cold), (leaf, cold))
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only (D-2880)")
+@unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only")
 class ShardTests(unittest.TestCase):
     """`-O0` code generation in shards, one `obj` entry per module;
     ``CHARMI_CODEGEN_SHARDS=1`` shards this small package too."""

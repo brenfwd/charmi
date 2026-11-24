@@ -217,7 +217,7 @@ def run_preflight(
                 print("preflight: FAIL: formatting check failed (fix with `./x fmt`)", file=sys.stderr)
                 return 1
 
-    # 3. D-1953 frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing the seed.
+    # 3. Frozen Wasm seed compatibility check when charmc/ or std/ changed without refreshing the seed.
     charmc_or_std_changed = any(p.startswith(("charmc/", "std/")) for p in changed)
     seed_refreshed = "bootstrap/charmc.wasm.txt" in changed
     if not skip_seed and charmc_or_std_changed and not seed_refreshed:
@@ -228,7 +228,7 @@ def run_preflight(
             skipped.append("seed compatibility check (this seed's wasm stage 1 compiler is not cached: `./x q -- sh bootstrap/wasm_bootstrap.sh --stop-after 1`)")
         if stage1 and not exact_wasm_cached:
             if not quiet:
-                print(f"preflight: checking D-1953 wasm-seed compatibility with {stage1} ...")
+                print(f"preflight: checking wasm-seed compatibility with {stage1} ...")
             # From the root, not charmc/: the seed would build charmc/charmi.toml's [fmt] plugins with a std lookup
             # that fails there; this check is about the seed's language, not the style rules.
             r = subprocess.run(
@@ -238,7 +238,7 @@ def run_preflight(
             if r.returncode != 0:
                 print(
                     "preflight: FAIL: charmc/ or std/ uses a construct newer than the frozen Wasm seed "
-                    "(bootstrap/charmc.wasm.txt, D-1953); refresh the seed with `./x seed-step` or keep Phase A "
+                    "(bootstrap/charmc.wasm.txt); refresh the seed with `./x seed-step` or keep Phase A "
                     "in the seed's language",
                     file=sys.stderr,
                 )

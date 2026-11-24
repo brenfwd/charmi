@@ -1,6 +1,6 @@
 # WebSocket server on std.wire
 
-A WebSocket (RFC 6455) echo server: the HTTP Upgrade handshake, then frames.  Phase 11z, item 3.
+A WebSocket (RFC 6455) echo server: the HTTP Upgrade handshake, then frames.
 
 ```
 cd examples/websocket && charmc run     # a loopback session: handshake + frames in one write, fragments, lengths, errors

@@ -3,7 +3,7 @@ positions and line terminators, framing, the analysis pipeline (same
 diagnostics as ``charmc check``), the index (through hover, definition,
 references and semantic tokens) and the hovers of operators and generics.
 
-These used to call charmi0.lsp in-process; they now drive ``charmc lsp``
+These used to call the Python server in-process; they now drive ``charmc lsp``
 over real JSON-RPC."""
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 FAULT_ENV = "CHARMI_LSP_INJECT_FAULT"
 
-# The driver's error limit (charmi0 diagnostics.MAX_ERRORS, charmc's
+# The driver's error limit (the Python diagnostics.MAX_ERRORS, charmc's
 # diagnostics): the analysis stops where `check` aborts.
 MAX_ERRORS = 50
 
@@ -153,7 +153,7 @@ class PositionTest(ServerTest):
 
 
 # ---------------------------------------------------------------------------
-# Framing (was a unit test of charmi0's MessageReader over a trickling stream)
+# Framing (was a unit test of the Python MessageReader over a trickling stream)
 
 
 class FramingTest(unittest.TestCase):
@@ -440,7 +440,7 @@ class FaultInjectionTest(unittest.TestCase):
 
 
 # GenericWalkTest (an unknown AST / HIR node class is walked by the index)
-# is deleted: it patched charmi0's Python AST in-process; charmc's index
+# is deleted: it patched the Python AST in-process; charmc's index
 # walks a closed set of node kinds, which its compiler (and the corpus test
 # above) covers.
 
@@ -470,7 +470,7 @@ def coalesce_ops() -> list[int]:
 
 
 class CoalesceTest(ServerTest):
-    """Phase 2.2 (decisions D-111): hover and semantic tokens for `??`."""
+    """Hover and semantic tokens for `??`."""
 
     @classmethod
     def setUpClass(cls):
@@ -557,7 +557,7 @@ pub fn main() i32 { 0 }
 
 
 class ErrorSetHoverTest(ServerTest):
-    """Phase 3c (decisions D-124): hovers show inferred error sets with their
+    """Hovers show inferred error sets with their
     variants, like the compiler's diagnostics."""
 
     def test_hover_shows_the_variants(self):
@@ -610,7 +610,7 @@ def is_topic_hover(h) -> bool:
 
 
 class PipeOperatorTest(ServerTest):
-    """Phase 2.3 (decisions D-133): hover, definition, highlights, references
+    """Hover, definition, highlights, references
     and semantic tokens for `|>` and the topic `_`."""
 
     @classmethod
@@ -783,7 +783,7 @@ pub fn main() i32 {
 
 
 class GenericsTest(ServerTest):
-    """Phase 4b (decisions D-145..D-150): hovers of generics, instances and
+    """Hovers of generics, instances and
     constructed types, uses of members of constructed types,
     `typeParameter` tokens."""
 
@@ -841,8 +841,8 @@ class GenericsTest(ServerTest):
     def test_type_parameter_tokens(self):
         legend = self.legend
         self.assertEqual(legend.index("typeParameter"), 11)  # appended: older indices unchanged
-        self.assertEqual(legend.index("interface"), 12)  # phase 4g appended after it
-        self.assertEqual(legend[-1], "keyword")  # phase 11d (the contextual `is`) after that
+        self.assertEqual(legend.index("interface"), 12)  # appended after it
+        self.assertEqual(legend[-1], "keyword")  # after that
         self.assertEqual(legend.index("operator"), 10)
         found = [f"{offset_to_pos(GENERICS, s)['line']}:{GENERICS[s:e]}"
                  for (s, e, t) in self.d.tokens(legend) if t == "typeParameter"]
@@ -894,7 +894,7 @@ pub fn main() i32 {
 
 
 class ConstructedMemberTest(ServerTest):
-    """Phase 4b review (decisions D-153): inside a constructed type's
+    """Review: inside a constructed type's
     member, a field is typed like the instance whose body is linked there;
     an associated constant of a constructed type has a hover and a
     definition like one of a plain struct."""
@@ -949,7 +949,7 @@ pub fn main() i32 { 0 }
 
 
 class QuoteIndexTest(ServerTest):
-    """Phase 4e (decisions D-170..D-178): splice names are references of
+    """Splice names are references of
     their bindings; literal quote tokens are neither occurrences nor
     semantic tokens; the built-in types of macros and `std.meta.lit` hover;
     completion on code values and of `AstKind` variants."""
@@ -1083,7 +1083,7 @@ def line_of(text: str, loc: tuple) -> int:
 
 
 class InterfaceIndexTest(ServerTest):
-    """Phase 4g (decisions D-194): an interface def with member defs for its
+    """An interface def with member defs for its
     methods, defaults and constants, references for the embedded names,
     embedded members reached through the embedding one, and constrained
     parameters."""
@@ -1150,7 +1150,7 @@ pub fn main() i32 {
 
 
 class DynViewTest(ServerTest):
-    """Phase 4h (decisions D-204): names inside `dyn I` / `dyn I(e)` are
+    """Names inside `dyn I` / `dyn I(e)` are
     indexed, a view has its interface's members, and the conversions and
     member uses sema saw are linked for hovers."""
 
@@ -1216,7 +1216,7 @@ pub fn main() i32 {
 
 
 class DynViewReviewTest(ServerTest):
-    """Phase 4h review (decisions D-205): completion through a field or a
+    """Review: completion through a field or a
     method result holding a `dyn &I` leaves out `&mut Self` methods, a
     member called through an indexed view is linked to the interface
     member, and the hover on a conversion tells a mutable view (affine)
@@ -1287,7 +1287,7 @@ pub fn main() void {
 
 
 class LinearDynTest(ServerTest):
-    """Phase 5c (decisions D-235..D-238): names inside `linear dyn I` types
+    """Names inside `linear dyn I` types
     and conversions are indexed; sema's conversions and consuming calls are
     linked for hovers."""
 
@@ -1316,7 +1316,7 @@ class LinearDynTest(ServerTest):
         self.assertIn("t: linear dyn Task", h[0])
 
 
-# StrFmtHelperTest (charmi0's `fmt_placeholders` / `unescape_charmi`
+# StrFmtHelperTest (the Python `fmt_placeholders` / `unescape_charmi`
 # helpers) is deleted: pure helpers with no protocol surface; the fmt
 # hover tests in test_features.py cover their output.
 

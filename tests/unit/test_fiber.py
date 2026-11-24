@@ -33,7 +33,7 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmi0(args: list[str], cwd: str = REPO, timeout: int = 600) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str = REPO, timeout: int = 600) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -121,7 +121,7 @@ class SwitchTests(unittest.TestCase):
             with open(src, "w") as f:
                 f.write(SWITCHING)
             ll = os.path.join(d, "sw.ll")
-            r = charmi0(["build", src, "-o", os.path.join(d, "sw"), "--emit-llvm=" + ll])
+            r = charmc(["build", src, "-o", os.path.join(d, "sw"), "--emit-llvm=" + ll])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll) as f:
                 ir = f.read()
@@ -161,7 +161,7 @@ class SwitchTests(unittest.TestCase):
                                           ("aarch64-apple-darwin", 140, '"__TEXT,__text,regular,pure_instructions"')):
                 with self.subTest(triple=triple):
                     ll = os.path.join(d, triple + ".ll")
-                    r = charmi0(["build", src, "--target", triple, "--emit-obj", os.path.join(d, triple + ".o"),
+                    r = charmc(["build", src, "--target", triple, "--emit-obj", os.path.join(d, triple + ".o"),
                                  "--emit-llvm=" + ll])
                     self.assertEqual(r.returncode, 0, r.stderr)
                     with open(ll) as f:
@@ -179,7 +179,7 @@ class SwitchTests(unittest.TestCase):
             with open(src, "w") as f:
                 f.write("pub fn main() i32 { 0 }\n")
             exe = os.path.join(d, "h")
-            r = charmi0(["build", src, "-o", exe])
+            r = charmc(["build", src, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             dyn = subprocess.run([readelf, "-d", exe], capture_output=True, text=True).stdout
             self.assertNotIn("(NEEDED)", dyn)
@@ -215,7 +215,7 @@ pub fn main(env: Env) !void {
             src = os.path.join(d, "p.charmi")
             with open(src, "w") as f:
                 f.write(prog)
-            r = charmi0(["build", src, "-o", os.path.join(d, "p")])
+            r = charmc(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(r.returncode, 1)
             self.assertIn("error[P0202]: the stack of this fiber", r.stderr)
             self.assertIn("switches fibers: 256 bytes of saved registers", r.stderr)
@@ -247,7 +247,7 @@ pub fn main(env: Env) !void {
             src = os.path.join(d, "p.charmi")
             with open(src, "w") as f:
                 f.write(prog)
-            r = charmi0(["check", src])
+            r = charmc(["check", src])
             self.assertEqual(r.returncode, 1)
             self.assertIn("error[C0005]: a fiber's closure takes no parameters, but this one takes 1", r.stderr)
             self.assertIn("capture what the fiber needs instead", r.stderr)
@@ -510,7 +510,7 @@ class StressTests(unittest.TestCase):
             with open(src, "w") as f:
                 f.write(text)
             exe = os.path.join(d, name)
-            r = charmi0(["build", src, "-O2", "--leak-check", "-o", exe])
+            r = charmc(["build", src, "-O2", "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             out, dt = run_cpu([exe], capture_output=True, text=True, timeout=60, preexec_fn=more_descriptors)
             self.assertEqual(out.returncode, 0, out.stderr)

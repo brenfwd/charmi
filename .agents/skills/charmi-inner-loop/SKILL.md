@@ -15,6 +15,7 @@ description: >-
 | Build the compiler | `./x q dev` | ~90 s | `-O0` into `build/dev/charmc`; only when you must run it |
 | Run tests | `./x q test test_x` / `tests.unit.test_x -k name` / `-k NAME` | varies | a module name, a module with a unittest filter, or a corpus filter; any mix of kinds in one call (std modules, `charmc/src/DIR/X.charmi`, unittest modules, `-k`) runs per kind with one summary line; uses `build/dev/charmc` when built |
 | One file's `test` blocks | `./x q test std.NAME` or `std/NAME.charmi`; `./x q test charmc/src/DIR/NAME.charmi` | s; ~1 min | the charmc form links LLVM for you (a hand-run `charmc test` cannot) |
+| Test on machost (devhost overloaded) | `./x remote q test <targets>` | as `q test` | opt-in: rsyncs the worktree to machost (macOS arm64), streams the summary tagged `[machost darwin-arm64]`; falls back to local if unreachable or battery under 20%; only `q test`/`test`/`try`, never the gate; docs/tooling.md "Offloading tests to machost" |
 | Try a small program | `./x try [run\|check\|test] <<'EOF' ... EOF` (or FILE) | seconds | 60 s limit, output capped; flags after `--` |
 | Cross-lane lint | `./x lint` | ~2 s | codes table, check keys, corpus lint, CLI flags; one FAIL line per check naming the fix; `./x preflight` runs it too |
 | Format | `./x fmt PATHS` | seconds | what you touched, before committing; Charmi files only |

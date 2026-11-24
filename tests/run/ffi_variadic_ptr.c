@@ -1,4 +1,4 @@
-// C side of ffi_variadic_ptr.charmi (phase 6a, D-333): a variadic C
+// C side of ffi_variadic_ptr.charmi: a variadic C
 // function reached through a pointer, and one that hands out `snprintf`.
 #include <stdarg.h>
 #include <stdio.h>

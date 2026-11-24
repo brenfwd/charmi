@@ -1,7 +1,7 @@
 """The `Env` capability, std.io, std.fs, std.process and std.time
 
 
-* RuntimeTests build one program and drive it as a binary (like D-132's
+* RuntimeTests build one program and drive it as a binary (like the
   start-up tests): each failure mode surfaces as an `IoError` of the stated
   kind with the process still running, a closed stdout is an error value
   (never a SIGPIPE death), and descriptors and children are not leaked.
@@ -30,7 +30,7 @@ from tests import compiler
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmi0(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -236,7 +236,7 @@ class RuntimeTests(unittest.TestCase):
         with open(src, "w", encoding="utf-8") as f:
             f.write(PROGRAM)
         cls.exe = os.path.join(cls.tmp.name, "modes")
-        r = charmi0(["build", src, "-o", cls.exe])
+        r = charmc(["build", src, "-o", cls.exe])
         if r.returncode != 0:
             raise AssertionError("build failed:\n" + r.stderr)
 
@@ -376,24 +376,24 @@ class LeakCheckTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as f:
                 f.write(LEAKS)
             exe = os.path.join(tmp, "leaks")
-            r = charmi0(["build", src, "-o", exe])
+            r = charmc(["build", src, "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             self.assertEqual((run.returncode, run.stderr), (0, ""))   # unchecked by default
-            r = charmi0(["build", src, "--leak-check", "-o", exe])
+            r = charmc(["build", src, "--leak-check", "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 1)
             self.assertEqual(run.stderr, "error: 1 allocations (4 bytes) still live at exit\n")
             # `charmc run --leak-check` passes the flag to the build.
-            r = charmi0(["run", src, "--leak-check"])
+            r = charmc(["run", src, "--leak-check"])
             self.assertEqual(r.returncode, 1)
             self.assertIn("still live at exit", r.stderr)
-            # A D-016 `main` cannot reach the process allocator: no change.
+            # A `main` cannot reach the process allocator: no change.
             plain = os.path.join(tmp, "plain.charmi")
             with open(plain, "w", encoding="utf-8") as f:
                 f.write("pub fn main() i32 { 0 }\n")
-            r = charmi0(["run", plain, "--leak-check"])
+            r = charmc(["run", plain, "--leak-check"])
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_manifest_value_must_be_a_bool(self):
@@ -403,7 +403,7 @@ class LeakCheckTests(unittest.TestCase):
                 f.write('[package]\nname = "t"\n\n[build]\nleak_check = "yes"\n')
             with open(os.path.join(tmp, "src", "main.charmi"), "w") as f:
                 f.write("pub fn main() void {}\n")
-            r = charmi0(["check", "--error-format=short"], cwd=tmp)
+            r = charmc(["check", "--error-format=short"], cwd=tmp)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("K0001", r.stderr)
             self.assertIn("build.leak_check", r.stderr)
@@ -443,10 +443,10 @@ class TargetTests(unittest.TestCase):
         # `aarch64-apple-darwin` builds std.fs; x86-64
         # macOS and Windows stay F0204.
         obj = os.path.join(self.tmp.name, "x.o")
-        r = charmi0(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
+        r = charmc(["build", self.src, "--target", "aarch64-apple-darwin", "--emit-obj", obj])
         self.assertEqual(r.returncode, 0, r.stderr)
         for triple in ("x86_64-apple-darwin", "x86_64-pc-windows-msvc"):
-            r = charmi0(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
+            r = charmc(["build", self.src, "--target", triple, "-o", os.path.join(self.tmp.name, "x")])
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("error[F0204]", r.stderr)
 
@@ -457,7 +457,7 @@ class TargetTests(unittest.TestCase):
         found = []
         for triple in ("x86_64-unknown-linux-llvm", "aarch64-unknown-linux-llvm"):
             out = os.path.join(self.tmp.name, triple + ".ll")
-            r = charmi0(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
+            r = charmc(["build", self.src, "--target", triple, "--emit-llvm=" + out, "-o",
                          os.path.join(self.tmp.name, triple)])
             self.assertTrue(os.path.exists(out), r.stderr)
             with open(out, encoding="utf-8") as f:
@@ -473,14 +473,14 @@ class TargetTests(unittest.TestCase):
 
 
 class FixerMessageTests(unittest.TestCase):
-    """Messages fixed in the 5f review (decisions D-266)."""
+    """Messages fixed in the 5f review."""
 
     def check(self, text: str) -> str:
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "t.charmi")
             with open(path, "w") as f:
                 f.write(text)
-            r = charmi0(["check", path])
+            r = charmc(["check", path])
         return r.stderr
 
     def test_comptime_env_names_linearity(self):

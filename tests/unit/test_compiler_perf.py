@@ -1,5 +1,5 @@
 """Compiler performance (docs/checklists/phase5i-compiler-perf.md)
-Nothing here changes what charmi0 reports: the
+Nothing here changes what charmc reports: the
 tests check that the faster algorithms reach the old results -- the
 worklists against the round-robin sweeps (``CHARMI_DATAFLOW_CHECK``), the
 new lexer against the old one's frozen token streams, the kind
@@ -21,7 +21,7 @@ from tests.procs import corpus_wide, each_result
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmi0(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def charmc(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(compiler.command() + args, cwd=ROOT, capture_output=True, text=True,
                           env=env, timeout=600)
 
@@ -55,7 +55,7 @@ EDGE_TEXTS = [
 def dataflow_check(path: str) -> tuple[int, str]:
     env = dict(os.environ)
     env["CHARMI_DATAFLOW_CHECK"] = "1"
-    r = charmi0(["check", path, "--error-format=short"], env)
+    r = charmc(["check", path, "--error-format=short"], env)
     return r.returncode, r.stdout + r.stderr
 
 
@@ -119,7 +119,7 @@ class ShapeTests(unittest.TestCase):
 
 
 # stage_linearity + stage_borrow + stage_ranges of `check
-# tests/run/collections_linear.charmi`, best of 5, measured after phase 5i
+# tests/run/collections_linear.charmi`, best of 5, measured after the CFG work
 # on the development host (0.92 s; 1.45 s before); the
 # budget is 25% above.
 CHECKERS_AFTER = 0.92

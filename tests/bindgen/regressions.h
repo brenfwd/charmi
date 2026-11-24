@@ -1,4 +1,4 @@
-/* Review regressions of phase 6b (decisions D-340): shapes common in real
+/* Review regressions of the bindgen: shapes common in real
    headers that once generated bindings failing `charmc check`, linking
    the wrong symbol, or crashing bindgen. */
 

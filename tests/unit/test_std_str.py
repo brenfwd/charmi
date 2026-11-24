@@ -12,7 +12,7 @@
   stress-test style edge cases; the lossy decoding against
   `decode("utf-8", "replace")` (which substitutes maximal subparts too).
 * std.str.num / std.str.parse integers against Python's `format` / `int`.
-* std.str.num floats against Python (D-251): seeded random `f64` bit
+* std.str.num floats against Python: seeded random `f64` bit
   patterns plus subnormal, boundary and power-of-ten cases give shortest
   text that `float()` maps back to the same bits with `repr`'s digits,
   `.Nf` / `.Ne` text equal to `format(x, ".Nf")` / `".Ne"`, and
@@ -591,7 +591,7 @@ pub fn main() i32 {
     let _ = fmt("{}|{:^6}", n, "x").write_to(dyn io.Writer(&mut sb))
     n = n +% sb.as_str().len()
     // A FixedBuffer (no OS call, whose `extern` stack would be the default
-    // budget of D-130's unknown callee).
+    // budget of the unknown callee).
     var mem_buf: [4096]u8 = [0u8] ** 4096
     var fb = heap.FixedBuffer.init(&mut mem_buf)
     n = n +% match texts(&fb) { Ok(k) => k, Err(_) => 0 }

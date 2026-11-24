@@ -308,7 +308,7 @@ def setUpModule() -> None:
     def no_cache(why: str) -> None:
         if required:
             raise RuntimeError(f"CHARMI_BUILDCACHE_REQUIRED=1, but {why}")
-        raise unittest.SkipTest(f"{why} (a charmc without spec 8.7's build cache, D-625)")
+        raise unittest.SkipTest(f"{why} (a charmc without spec 8.7's build cache)")
 
     tmp = tempfile.mkdtemp(prefix="charmc-buildcache-probe-")
     try:
@@ -450,9 +450,9 @@ pub fn main() i32 {
 
 
 class EmbedDirTests(CacheCase):
-    """`@embed_dir` reads a tree through sema's C calls (D-1905): every
+    """`@embed_dir` reads a tree through sema's C calls: every
     listing, kind probe, realpath and read is in the input log, so a changed
-    tree is a miss (D-2000)."""
+    tree is a miss."""
 
     def setUp(self) -> None:
         super().setUp()

@@ -7,11 +7,11 @@
 * ReflectTests: `send`, `sync` and `result` are reflection members with
   docs (hover / completion read them).
 * Spec95Tests: `charmc check` passes on spec 9.5's text verbatim except the
-  one line D-257 keeps for Phase 10 (`buf.slice(0, n) ?? break`).
+  one line kept for later (`buf.slice(0, n) ?? break`).
 * CodegenTests: the atomics lower to LLVM `load atomic`, `store atomic`,
   `atomicrmw`, `cmpxchg` and `fence`; P0202 names a thread's closure.
 * SeamTests: the futex system call appears only in std.sys's `futex_wait` /
-  `futex_wake` (the D-356 seam for 6h).
+  `futex_wake` (the seam for fibers).
 * RobustTests: tests/run/thread_robust.charmi (64 threads x 10,000
   `fetch_add`, a 100-thread channel fan-in, a 32-thread mutex, scopes nested
   5 deep) runs in under 10 s.
@@ -33,7 +33,7 @@ from tests.procs import run_cpu, performance  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
-def charmi0(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str = REPO) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = REPO if old == "" else REPO + os.pathsep + old
@@ -62,7 +62,7 @@ class Spec95Tests(unittest.TestCase):
             path = os.path.join(tmp, "spec_9_5.charmi")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
-            r = charmi0(["check", path])
+            r = charmc(["check", path])
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
@@ -89,7 +89,7 @@ class CodegenTests(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
             ll = os.path.join(tmp, "a.ll")
-            r = charmi0(["build", path, "-o", os.path.join(tmp, "a"), "--emit-llvm=" + ll])
+            r = charmc(["build", path, "-o", os.path.join(tmp, "a"), "--emit-llvm=" + ll])
             self.assertEqual(r.returncode, 0, r.stderr)
             with open(ll, encoding="utf-8") as f:
                 ir = f.read()
@@ -112,7 +112,7 @@ class FixerTests(unittest.TestCase):
             path = os.path.join(tmp, "a.charmi")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(src)
-            return charmi0(["check", path])
+            return charmc(["check", path])
 
     def test_mutex_with_refuses_reference_results(self):
         r = self.check(
@@ -145,7 +145,7 @@ class FixerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_closure_type_inferred_from_any_argument(self):
-        # D-1833 widened: `F` follows from any argument of type `F`, not only a closure literal.
+        # Widened: `F` follows from any argument of type `F`, not only a closure literal.
         r = self.check(
             "fn apply(comptime F: type, x: u32, f: F) u32 { f(x) }\n"
             "pub fn main() i32 {\n"
@@ -173,7 +173,7 @@ class RobustTests(unittest.TestCase):
     def test_threads_under_ten_cpu_seconds(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = os.path.join(tmp, "robust")
-            r = charmi0(["build", os.path.join(REPO, "tests", "run", "thread_robust.charmi"), "-o", exe])
+            r = charmc(["build", os.path.join(REPO, "tests", "run", "thread_robust.charmi"), "-o", exe])
             self.assertEqual(r.returncode, 0, r.stderr)
             p, took = run_cpu([exe], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
             self.assertEqual(p.returncode, 0, p.stderr)

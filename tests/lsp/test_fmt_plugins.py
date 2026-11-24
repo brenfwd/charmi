@@ -1,4 +1,4 @@
-"""fmt plugin findings in the language server (D-3350 unit 3; docs/tooling.md "fmt plugins", "In the editor"):
+"""fmt plugin findings in the language server (docs/tooling.md "fmt plugins", "In the editor"):
 diagnostics with source `charmi-fmt`, the rule name as the code and the severity of the rule's action after
 `[fmt.rules]`; the quick fixes "Apply fmt rule" (a rewrite) and "Allow NAME here" (`// fmt-allow: NAME`); the
 findings cache in the build cache's `fmt` namespace; the `fmtPlugins: false` initialization option.
@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,7 +49,7 @@ FINDINGS = [
 ]
 
 
-# Rules with `where` and `fix` code (D-3350 unit 3, lane fmt-plugins-3-fn): run by a program the server keeps.
+# Rules with `where` and `fix` code: run by a program the server keeps.
 CODE_RULES = """import std.syntax.Rule
 
 pub const rules = [
@@ -76,7 +77,11 @@ CODE_SRC = "fn f(a: i32, b: i32) i32 { a }\n\nfn g(xs: List(u8)) void {\n    f(1
 
 
 def programs(cache: str) -> list[int]:
-    """The running processes whose command line names the build cache `cache`: the plugins' programs (Linux)."""
+    """The running processes whose command line names the build cache `cache`: the plugins' programs (/proc on Linux,
+    `ps` where there is none, as on macOS)."""
+    if not os.path.isdir("/proc"):
+        ps = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,args="], capture_output=True, text=True, check=True)
+        return sorted(int(line.split(None, 1)[0]) for line in ps.stdout.splitlines() if cache in line)
     out = []
     for pid in os.listdir("/proc"):
         if not pid.isdigit():

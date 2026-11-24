@@ -1,4 +1,4 @@
-"""The language server and phase 5f's `Env`, end
+"""The language server and `Env`, end
 to end over JSON-RPC: `pub fn main(env: Env) !void` and the test forms
 `test "x" (env: Env)` / `test "y" (alloc: Allocator)` report no error; hover
 on `Env` shows std.env's linear `Env` with its doc comment; definition jumps
@@ -128,7 +128,7 @@ class EnvFeatureTest(unittest.TestCase):
 
 
 class StdModuleHoverTest(unittest.TestCase):
-    """Hovers inside std/env.charmi itself (phase 5f)."""
+    """Hovers inside std/env.charmi itself."""
 
     def test_hover_in_std_env(self):
         import os

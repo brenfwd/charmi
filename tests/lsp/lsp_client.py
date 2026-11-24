@@ -290,7 +290,7 @@ def pos_to_offset(text: str, pos: dict) -> int:
 
 class Doc:
     """An open document of a server, queried at character offsets (the
-    protocol-level replacement of the tests that called charmi0.lsp's
+    protocol-level replacement of the tests that called the Python server's
     features directly)."""
 
     def __init__(self, client: LspClient, name: str, text: str, uri: str | None = None):

@@ -102,7 +102,7 @@ RULES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
     (("tests/fmt/*",), ("fmt", "corpus", "charmc", "lsp", "performance"), "the formatter's goldens"),
     # tests/unit.
     (("tests/unit/test_cross.py", "tests/unit/test_wasm.py"), ("corpus", "cross", "static", "performance"),
-     "the cross tests (test_wasm.py's corpus runs in the cross stage, D-1947)"),
+     "the cross tests (test_wasm.py's corpus runs in the cross stage)"),
     (("tests/unit/test_static.py", "tests/unit/test_static_pie.py", "tests/unit/test_c_malloc.py", "tests/unit/test_platform_malloc.py"),
      ("corpus", "static", "performance"), "the static stage's tests"),
     (("tests/unit/test_*.py",), ("corpus", "performance"), "a unit test module"),
