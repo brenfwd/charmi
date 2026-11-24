@@ -18,6 +18,9 @@ import sys
 
 from xcli.common import ROOT
 
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+from trunk import TRUNK  # noqa: E402
+
 TAG = "[machost darwin-arm64]"
 HOST = "machost"
 HEALTH = os.path.expanduser("~/.local/bin/machost-health")
@@ -28,6 +31,7 @@ ALLOWED = (("q", "test"), ("test",), ("try",))  # command prefixes that may run 
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"]
 RSYNC_FILTERS = ["--filter=:- .gitignore", "--exclude=.git", "--exclude=/build", "--exclude=/.venv", "--exclude=/scratch",
                  "--exclude=__pycache__"]
+MIRROR = "charmi-ci/offload-mirror.git"  # bare repo on machost: every lane's commits, pushed incrementally
 HOST_SCRIPT = os.path.join(ROOT, "tools", "machost_offload_host.sh")
 # A line of the remote command's output saying charmc itself could not be built there (tests/charmc/wasm_build.py,
 # bootstrap/wasm_bootstrap.sh, ci.sh): the run says nothing about the lane, so it runs here instead.
@@ -78,6 +82,45 @@ def tracked_but_ignored(root: str) -> bytes:
     return done.stdout if done.returncode == 0 else b""
 
 
+def git_out(root: str, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def mirror_push_cmd(lane: str) -> list[str]:
+    """`git push` of the lane's HEAD and the trunk to the bare mirror (only the objects it lacks cross the wire)."""
+    return ["git", "-c", "core.sshCommand=" + " ".join(SSH), "push", "-q", f"{HOST}:{MIRROR}",
+            f"HEAD:refs/lanes/{lane}", f"refs/remotes/origin/{TRUNK}:refs/lanes/trunk"]
+
+
+def git_setup_script(lane: str, head: str) -> str:
+    """Shell run on machost: make the lane directory a git work tree at `head` (objects shared with the mirror through
+    alternates, so a new lane costs no copy), with the rsynced files as the working tree: `git status` shows the
+    lane's uncommitted delta."""
+    return "\n".join([
+        "set -e",
+        f"cd ~/{remote_dir(lane)}",
+        "[ -d .git ] || git init -q",
+        f'echo "$HOME/{MIRROR}/objects" > .git/objects/info/alternates',
+        f"git update-ref refs/heads/offload {head}",
+        f"git update-ref refs/remotes/origin/{TRUNK} $(git --git-dir=$HOME/{MIRROR} rev-parse refs/lanes/trunk)",
+        "git symbolic-ref HEAD refs/heads/offload",
+        "git reset -q",  # the index to HEAD, the working tree untouched
+    ])
+
+
+def sync_git(lane: str) -> bool:
+    """Make the remote lane directory a git checkout of the lane's HEAD (after the file sync)."""
+    head = git_out(ROOT, "rev-parse", "HEAD")
+    if not head:
+        return False
+    prep = subprocess.run([*SSH, HOST, f"git init -q --bare {MIRROR}"], capture_output=True, check=False)
+    if prep.returncode != 0 or subprocess.run(mirror_push_cmd(lane), cwd=ROOT, check=False).returncode != 0:
+        return False
+    setup = subprocess.run([*SSH, HOST, "bash", "-s"], input=git_setup_script(lane, head).encode(), check=False)
+    return setup.returncode == 0
+
+
 def sync(lane: str) -> bool:
     dest = f"{HOST}:{remote_dir(lane)}/"
     cmd = ["rsync", "-a", "--delete", "-e", " ".join(SSH), *RSYNC_FILTERS, ROOT + "/", dest]
@@ -88,10 +131,11 @@ def sync(lane: str) -> bool:
     if prep.returncode != 0 or subprocess.run(cmd, check=False).returncode != 0:
         return False
     extra = tracked_but_ignored(ROOT)
-    if not extra:
-        return True
-    cmd = ["rsync", "-a", "--from0", "--files-from=-", "-e", " ".join(SSH), ROOT + "/", dest]
-    return subprocess.run(cmd, input=extra, check=False).returncode == 0
+    if extra:
+        cmd = ["rsync", "-a", "--from0", "--files-from=-", "-e", " ".join(SSH), ROOT + "/", dest]
+        if subprocess.run(cmd, input=extra, check=False).returncode != 0:
+            return False
+    return sync_git(lane)
 
 
 def run_remote(lane: str, command: list[str], timeout_s: int) -> tuple[bool, int]:

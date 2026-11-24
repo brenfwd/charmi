@@ -37,6 +37,64 @@ class SyncTests(unittest.TestCase):
         self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
 
 
+class GitSyncTests(unittest.TestCase):
+    """The remote copy is a git work tree at the lane's HEAD (git ls-files/diff/log work there)."""
+
+    def test_push_sends_head_and_trunk_to_the_mirror(self):
+        cmd = remote.mirror_push_cmd("p8")
+        self.assertEqual(cmd[cmd.index("push") + 2], f"machost:{remote.MIRROR}")
+        self.assertIn("HEAD:refs/lanes/p8", cmd)
+        self.assertIn(f"refs/remotes/origin/{remote.TRUNK}:refs/lanes/trunk", cmd)
+
+    def test_setup_script_checks_out_head_and_keeps_the_files(self):
+        script = remote.git_setup_script("p8", "abc123")
+        self.assertIn("cd ~/charmi-ci/offload/p8", script)
+        self.assertIn("git update-ref refs/heads/offload abc123", script)
+        self.assertIn("git reset -q", script)  # mixed: the rsynced working tree stays
+        self.assertNotIn("--hard", script)
+        self.assertIn(f"refs/remotes/origin/{remote.TRUNK}", script)  # ci.sh's merge-base against the trunk
+
+    def test_setup_script_makes_a_real_work_tree(self):
+        # run the script locally, the mirror standing in for machost's: ls-files, status and log work
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            def sh(cmd, cwd=home):
+                return subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, check=True,
+                                      env={**os.environ, "HOME": home}).stdout.strip()
+            sh(f"git init -q --bare {remote.MIRROR}")
+            sh("mkdir -p src " + remote.remote_dir("l"))
+            sh("git init -q -b main . && git config user.email a@b && git config user.name n && echo 1 > f && "
+               "git add f && git commit -qm c", os.path.join(home, "src"))
+            src = os.path.join(home, "src")
+            sh(f"git push -q {home}/{remote.MIRROR} HEAD:refs/lanes/l HEAD:refs/lanes/trunk", src)
+            head = sh("git rev-parse HEAD", src)
+            lane = os.path.join(home, remote.remote_dir("l"))
+            sh("echo 2 > f && echo new > g", lane)  # the rsynced working tree: one modified, one new file
+            subprocess.run(["bash", "-s"], input=remote.git_setup_script("l", head), text=True, check=True,
+                           env={**os.environ, "HOME": home})
+            self.assertEqual(sh("git ls-files", lane), "f")
+            self.assertEqual(sh("git status --porcelain", lane), "M f\n?? g")
+            self.assertEqual(sh("git log --format=%s", lane), "c")
+
+    def test_sync_fails_when_the_push_fails(self):
+        ok = mock.Mock(returncode=0)
+        bad = mock.Mock(returncode=1)
+        with mock.patch.object(remote.subprocess, "run", side_effect=[ok, bad]) as run, \
+                mock.patch.object(remote, "git_out", return_value="abc123"):
+            self.assertFalse(remote.sync_git("p8"))
+        self.assertEqual(run.call_count, 2)  # mirror init, push: no setup after a failed push
+
+    def test_sync_runs_mirror_init_push_and_setup(self):
+        ok = mock.Mock(returncode=0)
+        with mock.patch.object(remote.subprocess, "run", return_value=ok) as run, \
+                mock.patch.object(remote, "git_out", return_value="abc123"):
+            self.assertTrue(remote.sync_git("p8"))
+        self.assertEqual(run.call_count, 3)
+        self.assertIn("git init -q --bare", run.call_args_list[0].args[0][-1])
+        self.assertEqual(run.call_args_list[1].args[0][0], "git")
+        self.assertIn(b"git reset -q", run.call_args_list[2].kwargs["input"])
+
+
 class DecideTests(unittest.TestCase):
     def test_healthy(self):
         self.assertEqual(remote.decide(HEALTHY), (True, ""))
