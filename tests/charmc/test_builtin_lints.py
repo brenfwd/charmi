@@ -34,6 +34,8 @@ OPT_IN = {
     "long-function": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
+    "needless-ok": "pedantic",
+    "lent-env": "pedantic",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",

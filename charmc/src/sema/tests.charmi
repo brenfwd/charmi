@@ -743,7 +743,7 @@ fn test_set_error_report(
 }
 
 /// A test parameter's kind (`test_param_kinds`).
-pub const ParamKind = enum { Env, Alloc }
+pub const ParamKind = enum { Env, EnvRef, Alloc }
 
 fn param_types(ck: &Checker, f: FnId, out: &mut List(TypeId)) Abort!void {
     let h = ck.hir.func(f)?
@@ -780,6 +780,9 @@ fn kinds_in(ck: &mut Checker, ptys: []TypeId, out: &mut List(ParamKind)) Abort!b
         if is_some_eq(env_ty, t) and not has_env {
             has_env = true
             out.push(ParamKind.Env)?
+        } else if not has_env and entry.is_env_ref(ck, t)? {
+            has_env = true
+            out.push(ParamKind.EnvRef)?  // the runner owns the `Env` and finishes it
         } else if is_some_eq(alloc_ty, t) and not has_alloc {
             has_alloc = true
             out.push(ParamKind.Alloc)?
@@ -921,19 +924,22 @@ pub fn runner_call(
 }
 
 /// The runner's arguments for test `f`: a fresh `Env` from std.env's
-/// `from_os` over the runner's argc / argv / envp, and std.heap's
-/// `process()`; appended to `out`, false when one is missing.
+/// `from_os` over the runner's argc / argv / envp (lent through `lent` for
+/// `env: &Env`), and std.heap's `process()`; appended to `out`, false when
+/// one is missing.
 pub fn test_args(
     ck: &mut Checker,
     main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
     f: FnId,
     span: Span,
     out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
 ) Abort!bool {
     var kinds = List(ParamKind).init(ck.alloc)
     let r = test_param_kinds(ck, f, &mut kinds)
     let r2 = match r {
-        Ok(true) => args_in(ck, main_params, kinds.as_slice(), span, out),
+        Ok(true) => args_in(ck, main_params, main_locals, kinds.as_slice(), span, out, lent),
         Ok(false) => Ok(false),
         Err(e) => Err(e),
     }
@@ -944,13 +950,15 @@ pub fn test_args(
 fn args_in(
     ck: &mut Checker,
     main_params: [3]hir.LocalId,
+    main_locals: &mut List(hir.LocalId),
     kinds: []ParamKind,
     span: Span,
     out: &mut List(ExprId),
+    lent: &mut ?entry.LentEnv,
 ) Abort!bool {
     for k in kinds {
         match k {
-            ParamKind.Env => {
+            ParamKind.Env | ParamKind.EnvRef => {
                 let ems = entry.env_module(ck) ?? return Ok(false)
                 let fns = entry.env_start_fns(ck, ems, span)? ?? return Ok(false)
                 let ret = match ck.hir.func(fns.from_os) {
@@ -960,7 +968,15 @@ fn args_in(
                 let a0 = local_ref(ck, types.I32, span, main_params[0])?
                 let a1 = local_ref(ck, types.USIZE, span, main_params[1])?
                 let a2 = local_ref(ck, types.USIZE, span, main_params[2])?
-                out.push(call(ck, ret, span, fns.from_os, &[a0, a1, a2])?)?
+                let env_val = call(ck, ret, span, fns.from_os, &[a0, a1, a2])?
+                if k == ParamKind.EnvRef {
+                    let id = main_locals.len().truncate(i64)
+                    let le = entry.lend_env(ck, env_val, ret, id, span, main_locals)?
+                    out.push(le.arg)?
+                    *lent = Some(le)
+                } else {
+                    out.push(env_val)?
+                }
             },
             ParamKind.Alloc => {
                 var pf: ?FnId = None
@@ -1021,9 +1037,10 @@ fn test_case(
     if ck.ts.enum_of(es).is_none() { return Ok(None) }
     let span = t.span
     var args = List(ExprId).init(ck.alloc)
-    let ok = test_args(ck, main_params, t.func, span, &mut args)
+    var lent: ?entry.LentEnv = None
+    let ok = test_args(ck, main_params, main_locals, t.func, span, &mut args, &mut lent)
     let r = match ok {
-        Ok(true) => case_in(ck, main_locals, t, runners, failure, res, es, args.as_slice()),
+        Ok(true) => case_in(ck, main_locals, t, runners, failure, res, es, args.as_slice(), lent),
         Ok(false) => Ok(None),
         Err(e) => Err(e),
     }
@@ -1040,9 +1057,17 @@ fn case_in(
     res: TypeId,
     es: TypeId,
     args: []ExprId,
+    lent: ?entry.LentEnv,
 ) Abort!?ExprId {
     let span = t.span
-    let c = call(ck, res, span, t.func, args)?
+    var c = call(ck, res, span, t.func, args)?
+    // `env: &Env`: the runner's `Env` is finished before the result is matched.
+    defer var pre = List(hir.StmtId).init(ck.alloc)
+    if lent is Some(le) {
+        pre.push(le.stmt)?
+        let id = main_locals.len().truncate(i64)
+        c = entry.finish_lent(ck, le, c, res, id, span, &mut pre, main_locals)? ?? return Ok(None)
+    }
     var arms = List(u32).init(ck.alloc)
     let r = case_arms(ck, main_locals, t, runners, failure, res, es, &mut arms)
     let out: Abort!?ExprId = match r {
@@ -1053,7 +1078,14 @@ fn case_in(
                 match_span: span,
                 ref_mode: EMPTY,
             })) {
-                Ok(m) => Ok(Some(m)),
+                Ok(m) => if pre.len() == 0 {
+                    Ok(Some(m))
+                } else {
+                    match entry.i32_block(&mut ck.hir, span, pre.as_slice(), m) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) => Err(e),
+                    }
+                },
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
