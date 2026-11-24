@@ -25,6 +25,8 @@ pub fn main(env: Env) !void {
   with `http_status()`; 500 otherwise.
 * One fiber per connection: a handler is plain blocking code, and a handler that waits parks only its connection.
   `serve` and `serve_with` stop on SIGINT or SIGTERM, letting live requests finish.
+* Every request passes the request guard before its handler: a Host the server does not answer to is 421, and a
+  write another site's page sent is 403 ("Host names and cross-origin writes" below).
 * Every answer carries `X-Content-Type-Options: nosniff` (once; a handler's own value for the field is kept), so a
   browser never reinterprets a JSON or file answer as HTML.
 
@@ -104,5 +106,45 @@ opts.max_connections = 20000            // with `ulimit -n 65536`
 opts.max_streams = 16000
 ```
 
+### Host names and cross-origin writes
+
+Every server checks two things before any handler runs, so that no handler can forget them:
+
+* **The Host** (DNS rebinding: a page on the attacker's name, re-pointed at 127.0.0.1 or a LAN address, reaches
+  the server under that name).  IP literals, `localhost` and `*.localhost` pass; any other name is 421, and the
+  first refusal prints a line with the fix on stderr.  `Options.hosts` adds the app's names: exact ones and
+  `*.suffix` patterns, any port, case ignored.  A request without a Host (HTTP/1.0) passes: a browser always sends
+  one.
+* **Cross-origin writes** (CSRF).  A method other than GET, HEAD and OPTIONS is 403 when `Sec-Fetch-Site` is
+  `cross-site` or `same-site`; a browser too old to send it is held to its `Origin`, which must name the
+  request's Host.  A request with neither header is not a browser's cross-site request (curl, another server,
+  a CLI) and passes, as in Go's `http.CrossOriginProtection`.
+
+```charmi
+let opts = http.Options.default().hosts(&["fridge.example", "*.ts.net"])
+http.serve_with_options(&env, "0.0.0.0:8737", opts, &app, ROUTES, http.NoTask(App).run)?
+
+const ROUTES = (
+    http.post("/api/items", add_item),                    // a form of another site gets 403
+    http.post("/hooks/github", github_hook).cross_origin(),  // a webhook takes them; it checks its signature
+)
+```
+
+`Options.any_host()` and `Options.cross_origin()` turn either check off for the whole server.  Behind a reverse
+proxy, list the public names: the proxy passes the browser's Host on (Caddy and `tailscale serve` do; nginx needs
+`proxy_set_header Host $host`).  `X-Forwarded-Host` is never read: anyone can send it.
+
+Before, every app wrote this guard itself and every handler had to call it (fridgie's `check`, about 40 lines):
+
+```charmi
+pub fn lock(self: &Self, req: &http.Request) ApiError!MutexGuard(Db) {
+    check(self, req)?                  // forget it in one handler and that handler is open
+    Ok(fiber.lock(&self.db))
+}
+```
+
+After, the server does it once, and `lock` is only `fiber.lock(&self.db)`.
+
 `http.Server` (`bind`, `run`, `run_with_task`) is the same machinery on a scheduler and stop inbox of your own.
-tests/run/http_server.charmi and tests/run/http_live.charmi exercise all of it on loopback.
+tests/run/http_server.charmi, tests/run/http_live.charmi and tests/run/http_request_guard.charmi exercise all of it
+on loopback.
