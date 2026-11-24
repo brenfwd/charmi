@@ -521,3 +521,26 @@ kebab-case name.  The three-digit codes of releases before the w23 renumbering s
 naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes after one release.
 `tools/codemods/renumber_codes.py` applies `tools/codes/mapping.tsv` to the tree; `--check` (run by
 `tests/unit/test_renumber_codes.py`) refuses an old-style code anywhere new.
+
+## Offloading tests to machost
+
+When devhost (Linux) is overloaded, a lane's local test run can use machost (M4 Pro, macOS arm64) as extra CPU:
+
+```
+./x remote [-t SECONDS] q test std.json tests.unit.test_x -k name
+```
+
+- Opt-in, per call.  Only `q test`, `test` and `try` run there; the gate, `queue`, `land` and every other command are
+  refused (exit 2): the train's gate stays authoritative on devhost.
+- `tools/xcli/remote.py` reads `~/.local/bin/machost-health`.  Unreachable, battery under 20%, an rsync failure or a
+  host refusal (under 10 GB free) makes it run the same command locally, saying why on stderr.
+- rsync (`.gitignore` honoured; no `.git`, `build`, `.venv`, `scratch`) goes to `~/charmi-ci/offload/<lane>` on
+  machost, `<lane>` the worktree directory without `charmi-`.  `tools/machost_offload_host.sh` runs `./x ...` there
+  with the toolchain of `tools/ci_remote_host.sh` (`~/.config/charmi/ci-remote.env`); a new lane directory starts from
+  an APFS clone of `~/charmi-ci/wt/build` (the macOS CI worktree: the lane macos-catchup's checkout and toolchain).
+- Disk: the offload directories are capped at 20 GB in total; before each run the least recently used lane directory
+  is deleted (never the current one, never anything outside `~/charmi-ci/offload/`).
+- Evidence: output ends `offload: exit N [machost darwin-arm64]`.  A pass there counts as macOS evidence; Linux-only
+  tests skip themselves on darwin and prove nothing about Linux.  Needs `make vendored` done once on machost (the
+  shared `~/.cache/charmc`); with it missing the run fails fast with that message.
+- No `.git` there: a test that needs git history fails remotely; run it locally.
