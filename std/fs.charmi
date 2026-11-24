@@ -538,6 +538,163 @@ pub const DirEntry = struct {
     pub fn kind(self: &Self) FileKind { self.kind }
 }
 
+// -- a test's temporary directory ------------------------------------------------
+
+/// A fresh, empty directory for one test, removed with everything in it when the test ends: the test
+/// parameter `dir: fs.TempDir` (spec 7.5 "Fixtures").  It lends no filesystem authority of its own:
+/// the test reaches its files through `env.fs()` and the paths `dir.join` makes.
+///
+///     test "saves the config" (env: &Env, alloc: Allocator, dir: fs.TempDir) {
+///         defer let path = dir.join(alloc, "app.toml")?
+///         env.fs().write_file(path.as_slice(), "port = 80")?
+///     }
+pub const TempDir = linear struct {
+    path: List(u8),
+
+    /// The fixture: a new directory `/tmp/charmi-test-<16 hex digits>`, the digits the test's seed (or
+    /// the next free value after it).
+    pub fn test_fixture(t: &mut testing.Context) !TempDir {
+        let fs = make_fs()
+        let r = TempDir.create_in(&fs, t.seed())
+        retire_fs(fs)
+        r
+    }
+
+    fn create_in(fs: &Fs, seed: u64) !TempDir {
+        var path = List(u8).init(heap.process())
+        errdefer path.deinit()
+        var attempt: u64 = 0
+        loop {
+            path.clear()
+            path.extend_from_slice("/tmp/charmi-test-")?  // tmp-ok: a taken name is retried with the next one
+            var hex: [16]u8 = [0u8] ** 16
+            var v = seed +% attempt
+            for i in 0..16 {
+                hex[15 -% i] = HEX_DIGITS[(v & 15) as usize]
+                v = v >> 4
+            }
+            path.extend_from_slice(&hex)?
+            match fs.create_dir(path.as_slice()) {
+                Ok(_) => return Ok(TempDir { path: path }),
+                Err(e) => {
+                    // Another run's directory (or a stale one): the next name.
+                    if not e.is(.AlreadyExists) or attempt >= 1000 { return Err(e) }
+                    attempt +%= 1
+                },
+            }
+        }
+    }
+
+    /// The directory's path.
+    pub fn path(self: &Self) []u8 { self.path.as_slice() }
+
+    /// `path/name`, in a new list from `alloc`.
+    pub fn join(self: &Self, alloc: Allocator, name: []u8) !List(u8) {
+        errdefer var out = List(u8).init(alloc)
+        out.extend_from_slice(self.path.as_slice())?
+        out.push(b'/')?
+        out.extend_from_slice(name)?
+        Ok(out)
+    }
+
+    /// Removes the directory and everything in it (a symlink is removed, not followed).  An error
+    /// is ignored: what is left is under `/tmp`.
+    pub fn deinit(self: Self) void {
+        let TempDir { path } = self
+        var p = path
+        let fs = make_fs()
+        _ = remove_tree(&fs, &mut p)
+        retire_fs(fs)
+        p.deinit()
+    }
+}
+
+const HEX_DIGITS: []u8 = "0123456789abcdef"
+
+/// True when `path` is a directory (following symlinks).
+fn is_dir_at(fs: &Fs, path: []u8) bool {
+    match fs.stat(path) {
+        Ok(m) => m.kind().is(FileKind.Dir),
+        Err(_) => false,
+    }
+}
+
+/// Removes the directory `path` and everything in it, depth first; `path` is extended while it
+/// walks and is back to its value at the end.  Iterative: one open `Dir` at a time.
+fn remove_tree(fs: &Fs, path: &mut List(u8)) !void {
+    let root = path.len()
+    loop {
+        var d = fs.read_dir(path.as_slice())?
+        var descended = false
+        loop {
+            let next = match d.next() {
+                Ok(n) => n,
+                Err(e) => {
+                    _ = d.close()
+                    return Err(e)
+                },
+            }
+            let e = next ?? break
+            let at = path.len()
+            let is_dir = e.kind().is(FileKind.Dir)
+            let unknown = e.kind().is(FileKind.Other)
+            let grown = match path.push(b'/') {
+                Ok(_) => path.extend_from_slice(e.name()),
+                Err(x) => Err(x),
+            }
+            if grown is Err(x) {
+                _ = d.close()
+                return Err(x)
+            }
+            if is_dir or (unknown and is_dir_at(fs, path.as_slice())) {
+                descended = true
+                break
+            }
+            if fs.remove_file(path.as_slice()) is Err(x) {
+                _ = d.close()
+                return Err(x)
+            }
+            path.truncate(at)
+        }
+        d.close()?
+        if descended { continue }
+        fs.remove_dir(path.as_slice())?
+        if path.len() <= root { return Ok() }
+        // Back to the parent: drop the last `/name`.
+        let s = path.as_slice()
+        var cut = s.len
+        while cut > root and s.get(cut -% 1) is Some(c) and *c != b'/' { cut -%= 1 }
+        path.truncate(cut -% 1)
+    }
+}
+
+test "a TempDir is fresh, holds files and directories, and is removed with them" {
+    let fs = make_fs()
+    let r = temp_dir_round_trip(&fs)
+    retire_fs(fs)
+    r?
+}
+
+fn temp_dir_round_trip(fs: &Fs) !void {
+    var t = testing.Context.init("a TempDir test")
+    let alloc = heap.process()
+    var kept = List(u8).init(alloc)
+    defer kept.deinit()
+    {
+        defer let dir = TempDir.test_fixture(&mut t)?
+        defer let other = TempDir.test_fixture(&mut t)?
+        testing.expect(other.path() != dir.path())?
+        defer let sub = dir.join(alloc, "sub")?
+        defer let file = dir.join(alloc, "sub/a.txt")?
+        defer let top = dir.join(alloc, "b.txt")?
+        fs.create_dir(sub.as_slice())?
+        fs.write_file(file.as_slice(), "a")?
+        fs.write_file(top.as_slice(), "b")?
+        kept.extend_from_slice(dir.path())?
+    }
+    testing.expect(kept.len() > 0 and not fs.exists(kept.as_slice()))
+}
+
 // -- tests ----------------------------------------------------------------------
 
 test "OpenOptions: impossible combinations are InvalidInput" {
