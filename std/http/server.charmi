@@ -38,6 +38,7 @@ import std.meta
 import std.meta.text
 import std.net
 import std.os.signal.Signal
+import std.sync.Atomic
 import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Consumer
@@ -46,6 +47,7 @@ import std.sync.WaitError
 import std.sync.watch.Watcher
 import std.testing
 import std.time.Duration
+import std.time.Instant
 
 /// The stack of each connection's fiber (and a background task's): the handler runs on it.  512 KiB: a handler
 /// that sends a Web Push (std.web.push: ECDH, a TLS handshake) needs about 252 KiB; an untouched page costs nothing.
@@ -63,16 +65,44 @@ pub const Options = struct {
     pub read_timeout: Duration,
     /// The longest a kept-alive connection waits for its next request.
     pub idle_timeout: Duration,
+    /// The longest a whole request head may take, from its first byte: a client that trickles one (slowloris)
+    /// gets 408 and is closed, however fast each byte comes.
+    pub head_timeout: Duration,
+    /// The most connections open at once.  One more is answered 503 with `Retry-After` and closed at once.  Keep it
+    /// under the process's file limit (`ulimit -n`, often 1024).
+    pub max_connections: usize,
+    /// The most streamed responses (`res.stream`, `res.sse`, a `web.Live` or `/_web/reload` stream) open at once.
+    /// One more is turned away when it starts: an SSE stream gets 200 with `retry:` and no event (a browser's
+    /// `EventSource` reconnects later; it gives up for good on a 503), any other stream 503 with `Retry-After`.
+    /// Keep it under `max_connections`, so that ordinary requests still get in while the streams are full.
+    pub max_streams: usize,
 
-    /// 30 s between bytes, 60 s idle, the standard limits.
+    /// The standard limits; 30 s between bytes, 60 s idle, 20 s for a head; 512 connections, 256 of them streams.
     pub fn default() Options {
         Options {
             limits: Limits.standard(),
             read_timeout: Duration.from_secs(30),
-            idle_timeout: Duration.from_secs(60)
+            idle_timeout: Duration.from_secs(60),
+            head_timeout: Duration.from_secs(20),
+            max_connections: 512,
+            max_streams: 256
         }
     }
 }
+
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait: the
+/// `Retry-After` of a 503, the `retry:` of an SSE stream.
+pub const BUSY_RETRY_MS: u32 = 5000
+
+// A connection past `Options.max_connections`, answered before its request is read.
+const BUSY_RESPONSE: []u8 =
+    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+// The body of an SSE stream past `Options.max_streams`: reconnect after `BUSY_RETRY_MS`.
+const BUSY_SSE_BODY: []u8 = "retry: 5000\n\n"
+
+// The `Retry-After` of a stream past `Options.max_streams`, in seconds.
+const BUSY_RETRY_AFTER: []u8 = "5"
 
 // ---- errors and statuses -------------------------------------------------------------------------------------
 
@@ -302,8 +332,11 @@ pub const Response = struct {
     head_only: bool,
     broken: bool,
     typed: bool,
-    // The server's shutdown (`Sse` fails with `Stopping` once it is sealed).
+    // The server's shutdown (`write` fails, `Sse` with `Stopping`, once it is sealed).
     stop: Consumer(u8),
+    // The server's open streams (`Options.max_streams`); `streaming` holds one of them.
+    streams: &StreamSlots,
+    streaming: bool,
 
     /// Sets the status (200 unless set).
     pub fn status(self: &mut Self, code: u16) &mut Self {
@@ -368,11 +401,17 @@ pub const Response = struct {
     }
 
     /// Starts a chunked body of this `Content-Type` now (the head is sent): then `write` sends each piece as it
-    /// comes.  The server ends the body when the handler returns.
+    /// comes.  The server ends the body when the handler returns.  Past `Options.max_streams` the request is
+    /// turned away instead (see there) and this fails with `IoError.Os(EBUSY)`: return.
     pub fn stream(self: &mut Self, content_type: []u8) IoError!void {
         if self.phase != Phase.Pending { return Err(IoError.Os(EINVAL)) }
         if not self.typed { _ = self.header("Content-Type", content_type) }
         if self.broken { return Err(IoError.Os(EINVAL)) }
+        if not self.streams.take() {
+            self.turn_away(content_type == "text/event-stream")?
+            return Err(IoError.Os(EBUSY))
+        }
+        self.streaming = true
         self.phase = Phase.Streaming
         self.body.clear()
         let head = render_head(
@@ -387,9 +426,11 @@ pub const Response = struct {
         r
     }
 
-    /// Sends `data` as one chunk of a body `stream` started.
+    /// Sends `data` as one chunk of a body `stream` started.  Fails with `IoError.BrokenPipe` once the server is
+    /// stopping, so a stream that never looks at `req.stop()` still ends (and the shutdown does not wait on it).
     pub fn write(self: &mut Self, data: []u8) IoError!usize {
         if self.phase != Phase.Streaming { return Err(IoError.Os(EINVAL)) }
+        if stopped(&self.stop) { return Err(IoError.BrokenPipe) }
         if data.len == 0 or self.head_only { return Ok(data.len) }
         self.body.clear()
         if parse.push_hex(&mut self.body, data.len).is_err() { return Err(IoError.Os(ENOMEM)) }
@@ -416,6 +457,20 @@ pub const Response = struct {
     fn stop_signal(self: &Self) Stop { Cancel { c: self.stop } }
 
     // -- the server's side --
+
+    // Answers a stream past `Options.max_streams` at once and ends the response: an SSE stream gets 200 with
+    // `retry:` and no event (an `EventSource` gives up for good on any other status), anything else 503.
+    fn turn_away(self: &mut Self, sse: bool) IoError!void {
+        self.keep_alive = false
+        if sse {
+            self.body.clear()
+            if self.body.extend_from_slice(BUSY_SSE_BODY).is_err() { self.broken = true }
+        } else {
+            self.reset(503)
+            _ = self.header("Retry-After", BUSY_RETRY_AFTER)
+        }
+        self.finish()
+    }
 
     fn push_field(self: &mut Self, name: []u8, value: []u8) void {
         if self.fields.extend_from_slice(name).is_err() or
@@ -504,9 +559,34 @@ pub const Response = struct {
             broken,
             typed,
             stop,
+            streams,
+            streaming,
         } = self
+        if streaming { streams.give_back() }
         fields.deinit()
         body.deinit()
+    }
+}
+
+// The streams a server has open, under `Options.max_streams`.
+const StreamSlots = struct {
+    open: Atomic(usize),
+    max: usize,
+
+    fn init(max: usize) StreamSlots { StreamSlots { open: Atomic(usize).init(0), max: max } }
+
+    // Takes a slot: false when all are taken.
+    fn take(self: &Self) bool {
+        if self.open.fetch_add(1, .AcqRel) < self.max { return true }
+        _ = self.open.fetch_sub(1, .AcqRel)
+        false
+    }
+
+    fn give_back(self: &Self) void { _ = self.open.fetch_sub(1, .AcqRel) }
+
+    fn deinit(self: Self) void {
+        let StreamSlots { open, max } = self
+        open.deinit()
     }
 }
 
@@ -675,6 +755,9 @@ fn line_break(s: []u8) ?usize {
 }
 
 const EINVAL: i32 = 22
+
+// Device or resource busy (the same on Linux and macOS): a stream past `Options.max_streams`.
+const EBUSY: i32 = 16
 const ENOMEM: i32 = 12
 
 fn valid_field(name: []u8, value: []u8) bool { parse.valid_field(name, value) }
@@ -773,19 +856,20 @@ pub fn Route(comptime H: type) type {
         pub method: []u8,
         pub pattern: []u8,
         pub handler: H,
-        /// The most body bytes this route takes; 0: the server's limit (`Options.limits.body`).
-        pub body_limit: usize,
+        /// The most body bytes this route takes; None: the server's limit (`Options.limits.body`).
+        pub body_limit: ?usize,
 
         const Self = @This()
 
         /// This route takes bodies up to `n` bytes instead of the server's limit (1 MiB unless its `Options` say
         /// otherwise); a bigger one is 413 before it is read: `http.post("/upload", upload).max_body(16 * mem.MiB)`.
+        /// `max_body(0)`: the route takes no body at all.
         pub fn max_body(self: Self, n: usize) Self {
             Self {
                 method: self.method,
                 pattern: self.pattern,
                 handler: self.handler,
-                body_limit: n
+                body_limit: Some(n)
             }
         }
     }
@@ -800,7 +884,7 @@ pub fn route(
 ) Route(H) {
     comptime check_pattern(pattern)
     comptime check_handler(H, pattern)
-    Route(H) { method: method, pattern: pattern, handler: handler, body_limit: 0 }
+    Route(H) { method: method, pattern: pattern, handler: handler, body_limit: None }
 }
 
 // What is wrong with a route pattern.
@@ -920,7 +1004,7 @@ fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize 
     var most = server_limit
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if r.body_limit > most { most = r.body_limit }
+        if r.body_limit is Some(n) and n > most { most = n }
     }
     most
 }
@@ -933,7 +1017,7 @@ fn body_limit_of(comptime R: type, comptime routes: R, head: &Head, server_limit
     comptime for f in R.fields {
         const r = @field(routes, f.name)
         if match_path(r.pattern, path, &mut scratch) and method_matches(r.method, head.method) {
-            return if r.body_limit == 0 { server_limit } else { r.body_limit }
+            return r.body_limit ?? server_limit
         }
     }
     server_limit
@@ -1046,6 +1130,7 @@ pub const Server = linear struct {
         var conns = List(JoinHandle(void)).init(self.alloc)
         let opts = self.options
         let alloc = self.alloc
+        let streams = StreamSlots.init(opts.max_streams)
         loop {
             match fiber.select(Listener, &self.listener, Signal, stops) {
                 Ok(.Readable) => {
@@ -1054,8 +1139,12 @@ pub const Server = linear struct {
                         Err(_) => continue,
                     }
                     reap(&mut conns)
-                    let serve = fn |state, accepted, stop, &opts, alloc| () {
-                        serve_conn(S, state, R, routes, accepted, &stop, &opts, alloc)
+                    if conns.len() >= opts.max_connections {
+                        turn_away(accepted)
+                        continue
+                    }
+                    let serve = fn |state, accepted, stop, &opts, &streams, alloc| () {
+                        serve_conn(S, state, R, routes, accepted, &stop, &opts, &streams, alloc)
                     }
                     // (bound first: matching on the call directly trips the generic linear pre-check; lane charmc-comptime-fn-diags)
                     let spawned = fiber.spawn(CONN_STACK, serve)
@@ -1081,6 +1170,7 @@ pub const Server = linear struct {
         let rest = for h in conns.drain() { h.join() }
         rest.free_empty()
         stop_all.deinit()
+        streams.deinit()
     }
 
     pub fn deinit(self: Self) void {
@@ -1140,6 +1230,7 @@ fn serve_conn(
     c: Conn,
     stop: &Consumer(u8),
     opts: &Options,
+    streams: &StreamSlots,
     alloc: Allocator,
 ) void {
     defer var conn = c
@@ -1151,15 +1242,7 @@ fn serve_conn(
     wide.body = widest_body(R, routes, opts.limits.body)
     loop {
         if buf.len() == 0 and not wait_request(&mut conn, stop, opts) { return }
-        let got = read_request(
-            R,
-            routes,
-            &mut conn,
-            &mut buf,
-            &mut decoded,
-            &wide,
-            opts.limits.body,
-        )
+        let got = read_request(R, routes, &mut conn, &mut buf, &mut decoded, &wide, opts)
         let (head_len, used) = match got {
             Got.Request(h, u) => (h, u),
             Got.Reject(code) => {
@@ -1180,6 +1263,7 @@ fn serve_conn(
             used,
             stop,
             &wide,
+            streams,
             alloc,
         )
         if not keep { return }
@@ -1200,6 +1284,7 @@ fn exchange(
     used: usize,
     stop: &Consumer(u8),
     lim: &Limits,
+    streams: &StreamSlots,
     alloc: Allocator,
 ) bool {
     let bytes = buf.as_slice()
@@ -1241,7 +1326,9 @@ fn exchange(
         head_only: head_only,
         broken: false,
         typed: false,
-        stop: *stop
+        stop: *stop,
+        streams: streams,
+        streaming: false
     }
     dispatch(S, state, R, routes, &mut req, &mut res)
     let sent = res.finish().is_ok()
@@ -1259,9 +1346,9 @@ fn wait_request(conn: &mut Conn, stop: &Consumer(u8), opts: &Options) bool {
     }
 }
 
-// Reads one whole request into `buf` (which may already hold the start of it, pipelined).
-// `lim.body` is the widest body of any route; the request's own route allows `body_limit_of` (`server_body` when
-// the route sets none).
+// Reads one whole request into `buf` (which may already hold the start of it, pipelined), the head within
+// `opts.head_timeout`.  `lim.body` is the widest body of any route; the request's own route allows `body_limit_of`
+// (`opts.limits.body` when the route sets none).
 fn read_request(
     comptime R: type,
     comptime routes: R,
@@ -1269,9 +1356,10 @@ fn read_request(
     buf: &mut List(u8),
     decoded: &mut List(u8),
     lim: &Limits,
-    server_body: usize,
+    opts: &Options,
 ) Got {
     // the head
+    let head_start = fiber.now()
     var fresh = true  // `buf` changed since the last parse: parse at once (pipelined bytes may hold a whole head)
     // The longest head under the limits: past it with no end in sight the parse is forced, and rejects.
     let head_max = lim.request_line +% lim.header_bytes +% 4
@@ -1282,7 +1370,7 @@ fn read_request(
                     let Some(expect) = expectation(&h) else {
                         return Got.Reject(STATUS_EXPECTATION_FAILED)
                     }
-                    break (h.len, h.body, expect, body_limit_of(R, routes, &h, server_body))
+                    break (h.len, h.body, expect, body_limit_of(R, routes, &h, opts.limits.body))
                 },
                 Parsed.Reject(code) => return Got.Reject(code),
                 Parsed.Incomplete => {
@@ -1290,12 +1378,19 @@ fn read_request(
                 },
             }
         }
+        let Some(left) = head_time_left(head_start, opts) else {
+            return Got.Reject(STATUS_REQUEST_TIMEOUT)
+        }
+        // the head's deadline comes before the next byte's: a read that ends without bytes is a 408
+        let by_deadline = left.lt(&opts.read_timeout)
+        conn.set_timeout(Some(if by_deadline { left } else { opts.read_timeout }))
         match read_more(conn, buf) {
             // a read with no line end cannot finish a head: parse again only once one comes, or past the limit
             Some(new_bytes) => { fresh = new_bytes or buf.len() > head_max },
-            None => return Got.Gone,
+            None => return if by_deadline { Got.Reject(STATUS_REQUEST_TIMEOUT) } else { Got.Gone },
         }
     }
+    conn.set_timeout(Some(opts.read_timeout))
     // the body
     match kind {
         BodyKind.Length(n) => {
@@ -1341,6 +1436,31 @@ fn expectation(h: &Head) ?bool {
 }
 
 const STATUS_EXPECTATION_FAILED: u16 = 417
+
+const STATUS_REQUEST_TIMEOUT: u16 = 408
+
+// What is left of `opts.head_timeout` for a head begun at `start`; None once it is spent.  Off a scheduler (no
+// clock) the head has no deadline.
+fn head_time_left(start: ?Instant, opts: &Options) ?Duration {
+    let (Some(t0), Some(now)) = (start, fiber.now()) else { return Some(opts.head_timeout) }
+    let left = opts.head_timeout.checked_sub(now.saturating_since(t0)) ?? return None
+    if left.is_zero() { None } else { Some(left) }
+}
+
+// Answers a connection past `Options.max_connections` and closes it.  What the client already sent is read first
+// (without waiting), so the close does not reset the connection before the client reads the 503.
+fn turn_away(c: Conn) void {
+    var conn = c
+    conn.set_timeout(Some(Duration.ZERO))
+    var drain: [4096]u8 = [0u8] ** 4096
+    let _ = conn.read(&mut drain)
+    conn.set_timeout(Some(TURN_AWAY_WRITE_TIMEOUT))
+    let _ = conn.write_all(BUSY_RESPONSE)
+    conn.close()
+}
+
+// The longest a turned-away connection may take to accept its 503: the accept loop waits on it.
+const TURN_AWAY_WRITE_TIMEOUT: Duration = Duration.from_millis(100)
 
 fn send_continue(conn: &mut Conn) bool { conn.write_all("HTTP/1.1 100 Continue\r\n\r\n").is_ok() }
 

@@ -76,7 +76,7 @@ message first (state sync: the page renders at once; `LiveOptions.greet = false`
 reconnects sends `Last-Event-ID` and gets what it missed from the last `history` (64) messages; one that missed more,
 or saw ids of an earlier run, gets `event: resync` and the newest message.  Streams end at once when the server
 stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
-(503 past it), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
+(past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
 
 ### Shared types: `web.typescript`
 

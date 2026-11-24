@@ -46,7 +46,8 @@ import std.web.site
 pub const LiveOptions = struct {
     /// Messages kept for clients that reconnect (`Last-Event-ID`); at least 1.
     pub history: usize,
-    /// Streams open at once; one more is answered 503.
+    /// Streams open at once; one more gets `retry:` and no event (an `EventSource` reconnects after
+    /// `http.BUSY_RETRY_MS`).  The server's `Options.max_streams` caps every stream, these included.
     pub max_clients: usize,
     /// The longest a stream stays quiet before a comment line.
     pub keepalive: Duration,
@@ -217,9 +218,10 @@ pub const Hub = struct {
     }
 
     /// Serves one client's stream until it leaves, the channel is shut or the server stops (module doc): the
-    /// whole body of an SSE route's handler.  503 when `max_clients` streams are open.
+    /// whole body of an SSE route's handler.  When `max_clients` streams are open: 200 with `retry:` and no
+    /// event, so the browser's `EventSource` tries again later (it gives up for good on a 503); 503 once shut.
     pub fn stream(self: &Self, req: &http.Request, res: &mut http.Response) http.HttpError!void {
-        let slot = self.join() ?? return Err(http.HttpError.Unavailable)
+        let Some(slot) = self.join() else { return self.turn_away(res) }
         self.serve_slot(slot, req, res)
         self.leave(slot)
         Ok()
@@ -262,6 +264,19 @@ pub const Hub = struct {
             }
         }
         None
+    }
+
+    // No free slot: 503 once shut (the browser stops), else a retry later (`stream`).
+    fn turn_away(self: &Self, res: &mut http.Response) http.HttpError!void {
+        var g = fiber.lock(Ring, &self.ring)
+        let shut = g.get().closed
+        g.unlock()
+        if shut { return Err(http.HttpError.Unavailable) }
+        if res.sse() is Ok(sse) {
+            var s = sse
+            let _ = s.retry(http.BUSY_RETRY_MS)
+        }
+        Ok()
     }
 
     fn leave(self: &Self, slot: usize) void {
@@ -353,7 +368,8 @@ pub fn Live(comptime T: type) type {
         }
 
         /// Serves one client's stream until it leaves, the channel is shut or the server stops (module doc): the
-        /// whole body of an SSE route's handler.  503 when `max_clients` streams are open.
+        /// whole body of an SSE route's handler.  Past `max_clients`: 200 with `retry:` and no event (an
+        /// `EventSource` reconnects later); 503 once shut.
         pub fn stream(
             self: &Self,
             req: &http.Request,
