@@ -1,0 +1,346 @@
+// Tests of std.db.migrate (see tests/sqlite/charmi.toml).  The acceptance test is fridgie's real schema
+// evolution (fridgie/*.sql, copied from the fridgie project): its first release, then receipts and a column
+// that fridgie used to add by probing `pragma_table_info`.
+
+import std.db
+import std.db.migrate
+import std.db.migrate.Step
+import std.db.sqlite
+import std.heap
+import std.mem.Allocator
+import std.str.String
+import std.str.fmt
+import std.testing
+
+/// Fridgie's schema as a plan: what was a probe and a re-applied script.
+const FRIDGIE = migrate.Plan {
+    steps: &[TABLES, RECEIPTS, RECEIPT_ID],
+    objects: @embed_file("fridgie/objects.sql")
+}
+
+const TABLES = Step.sql("tables", @embed_file("fridgie/tables_v1.sql"))
+const RECEIPTS = Step.sql("receipts", @embed_file("fridgie/receipts.sql"))
+const RECEIPT_ID = Step.add_column(
+    "items",
+    "receipt_id INTEGER REFERENCES receipts (id) ON DELETE SET NULL",
+)
+
+/// Today's fridgie schema.sql, as fridgie creates a fresh database.
+const FRESH = @embed_file("fridgie/schema.sql")
+
+/// Fridgie's first release, as a database made before migrations has it (views and triggers too).
+const FIRST_RELEASE = @embed_file("fridgie/schema_v1.sql")
+
+const ITEMS_V1 =
+    \\INSERT INTO items (name, upc, quantity, initial_qty) VALUES ('Milk', '0001', 1, 1), ('Eggs', NULL, 12, 12);
+    \\INSERT INTO shopping (name) VALUES ('Butter');
+
+fn open(alloc: Allocator) db.Error!sqlite.Conn { sqlite.Conn.open(alloc, ":memory:") }
+
+fn version(conn: &mut sqlite.Conn) db.Error!i64 { conn.scalar(i64, "PRAGMA user_version", &[]) }
+
+/// `r`, with a failure's sentence (a drift's difference first: messages are cut at 128 bytes) as the test's.
+fn explained(alloc: Allocator, r: migrate.Error!void) !void {
+    match r {
+        Ok(_) => Ok(),
+        Err(migrate.Error.Drift(d)) => Err(testing.fail(d.detail.as_bytes())),
+        Err(e) => {
+            var said = fmt("{}", &e).to_string(alloc)?
+            let failed = testing.fail(said.as_bytes())
+            said.deinit()
+            Err(failed)
+        },
+    }
+}
+
+fn every_old_version(alloc: Allocator) !void {
+    explained(
+        alloc,
+        FRIDGIE.check_upgrades_with(
+            alloc,
+            &migrate.Upgrades {
+                fresh: FRESH,
+                seeds: &[
+                    migrate.Seed { version: 1, sql: ITEMS_V1 },
+                    migrate.Seed {
+                        version: 2,
+                        sql: "INSERT INTO receipts (store, total) VALUES ('Corner shop', 4.5)"
+                    },
+                ],
+                invariants: &[
+                    // true from every version: an empty database (from 0) and a seeded one alike
+                    "SELECT count(*) IN (0, 2) FROM items",
+                    "SELECT count(*) = 0 FROM items WHERE receipt_id IS NOT NULL",
+                    "SELECT (SELECT count(*) FROM items) = (SELECT count(*) FROM item_json)",
+                    "SELECT count(*) <= 1 FROM receipts",
+                ],
+            },
+        ),
+    )?
+    explained(alloc, FRIDGIE.check_upgrades(alloc))?
+    Ok()
+}
+
+test "fridgie: every old version migrates to what schema.sql creates" {
+    every_old_version(heap.page())?
+}
+
+fn adopts(alloc: Allocator, made_with: []u8) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec(made_with)?
+    conn.exec(ITEMS_V1)?
+    let done = FRIDGIE.run(&mut conn)?
+    testing.expect(done.from == 0 and done.to == 3)?
+    var fresh = open(alloc)?
+    defer fresh.close()
+    fresh.exec(FRESH)?
+    migrate.compare_schemas(&mut conn, &mut fresh)?
+    // the rows, and what the triggers learned from them, are kept
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM items", &[])? == 2)?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM products", &[])? == 2)?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM events WHERE kind = 'added'", &[])? == 2)?
+    testing.expect(conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 1)?
+    Ok()
+}
+
+test "fridgie: a database made before migrations, by either release, is adopted" {
+    adopts(heap.page(), FIRST_RELEASE)?
+    adopts(heap.page(), FRESH)?
+}
+
+fn reruns(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    testing.expect(FRIDGIE.run(&mut conn)?.changed())?
+    let again = FRIDGIE.run(&mut conn)?
+    testing.expect(not again.changed() and again.from == 3)?
+    var said = fmt("{}", &again).to_string(alloc)?
+    defer said.deinit()
+    testing.expect(said.as_bytes() == "up to date at version 3")?
+    // an edit to the views with no new step is applied
+    let edited = migrate.Plan {
+        steps: FRIDGIE.steps,
+        objects: "CREATE VIEW names AS SELECT name FROM items"
+    }
+    let r = edited.run(&mut conn)?
+    testing.expect(r.objects_changed and r.from == 3 and r.to == 3)?
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'", &[])? == 0,
+    )?
+    Ok()
+}
+
+test "re-runs write nothing; changed views and triggers are re-created" {
+    reruns(heap.page())?
+}
+
+fn too_new(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec("PRAGMA user_version = 7")?
+    match FRIDGIE.run(&mut conn) {
+        Err(e) => {
+            match e {
+                migrate.Error.TooNew(v) => testing.expect(v.database == 7 and v.program == 3)?,
+                _ => return Err(testing.fail("expected TooNew")),
+            }
+            var said = fmt("{}", &e).to_string(alloc)?
+            defer said.deinit()
+            testing.expect(
+                said.as_bytes() ==
+                    "the database is at schema version 7, newer than this program's 3: run a newer build, or restore a backup",
+            )?
+        },
+        Ok(_) => return Err(testing.fail("a newer database must be refused")),
+    }
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM sqlite_master", &[])? == 0)?
+    Ok()
+}
+
+test "a database newer than the program is refused with a clear error" {
+    too_new(heap.page())?
+}
+
+fn previews(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec(FRESH)?
+    var plan = FRIDGIE.preview(&mut conn)?
+    defer plan.deinit()
+    let text = plan.as_str()
+    testing.expect(text.contains("-- step 1: tables\n"))?
+    testing.expect(text.contains("-- step 3: add column\n-- (the column is there already)\n"))?
+    testing.expect(text.contains("CREATE VIEW item_view AS"))?
+    testing.expect(text.contains("PRAGMA user_version = 3;\n"))?
+    testing.expect(version(&mut conn)? == 0)?
+    let _ = FRIDGIE.run(&mut conn)?
+    var none = FRIDGIE.preview(&mut conn)?
+    defer none.deinit()
+    testing.expect(none.as_str().contains("-- up to date\n"))?
+    Ok()
+}
+
+test "preview prints the SQL and writes nothing" {
+    previews(heap.page())?
+}
+
+/// Fridgie's items with a stricter `notes` (at most 500 bytes): a CHECK that ALTER TABLE cannot add.
+const ITEMS_V4 = @embed_file("fridgie/items_v4.sql")
+
+fn rebuilds(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    let _ = FRIDGIE.run(&mut conn)?
+    conn.exec(ITEMS_V1)?
+    conn.exec("UPDATE items SET quantity = 0.5 WHERE name = 'Milk'")?
+    let events = conn.scalar(i64, "SELECT count(*) FROM events", &[])?
+    let v4 = migrate.Plan {
+        steps: &[TABLES, RECEIPTS, RECEIPT_ID, Step.rebuild("items", ITEMS_V4)],
+        objects: FRIDGIE.objects,
+    }
+    let done = v4.run(&mut conn)?
+    testing.expect(done.from == 3 and done.to == 4)?
+    // rows, the events pointing at them, indexes, triggers and views survive
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM items", &[])? == 2)?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM events", &[])? == events)?
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE name = 'items_status'", &[])? ==
+            1,
+    )?
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'", &[])? == 6,
+    )?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM item_json", &[])? == 2)?
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE name = 'items_old'", &[])? == 0,
+    )?
+    // the new CHECK holds, and foreign keys into the rebuilt table still cascade
+    testing.expect(conn.exec("UPDATE items SET notes = printf('%.600c', 'x')") is Err(_))?
+    conn.exec("DELETE FROM items WHERE name = 'Milk'")?
+    testing.expect(
+        conn.scalar(
+            i64,
+            "SELECT count(*) FROM events WHERE item_id NOT IN (SELECT id FROM items)",
+            &[],
+        )? ==
+            0,
+    )?
+    testing.expect(conn.scalar(i64, "PRAGMA foreign_keys", &[])? == 1)?
+    Ok()
+}
+
+test "rebuild keeps rows, foreign keys, indexes, triggers and views" {
+    rebuilds(heap.page())?
+}
+
+fn rolls_back(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    let _ = FRIDGIE.run(&mut conn)?
+    conn.exec(ITEMS_V1)?
+    // a rebuild that loses the products the items point at breaks a foreign key: nothing is written
+    let lossy = migrate.Plan {
+        steps: &[
+            TABLES,
+            RECEIPTS,
+            RECEIPT_ID,
+            Step.rebuild_with(
+                "products",
+                "CREATE TABLE products (id INTEGER PRIMARY KEY, upc TEXT UNIQUE, name TEXT NOT NULL)",
+                "SELECT id, upc, name FROM products_old WHERE 0",
+            ),
+        ],
+        objects: "",
+    }
+    match lossy.run(&mut conn) {
+        Err(migrate.Error.ForeignKey(t)) => testing.expect(t.as_bytes() == "items")?,
+        _ => return Err(testing.fail("expected ForeignKey")),
+    }
+    testing.expect(version(&mut conn)? == 3)?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM products", &[])? == 2)?
+    testing.expect(conn.scalar(i64, "SELECT count(*) FROM item_json", &[])? == 2)?
+    // a failing step names itself, and the steps before it are undone too
+    let bad = migrate.Plan {
+        steps: &[
+            TABLES,
+            RECEIPTS,
+            RECEIPT_ID,
+            Step.sql("add tags", "CREATE TABLE tags (name TEXT)"),
+            Step.sql("typo", "ALTER TABLE itemz ADD COLUMN x TEXT"),
+        ],
+        objects: FRIDGIE.objects,
+    }
+    match bad.run(&mut conn) {
+        Err(migrate.Error.Step(s)) => {
+            testing.expect(s.version == 5 and s.name.as_bytes() == "typo")?
+            match s.error {
+                db.Error.Sql(e) => testing.expect(e.message() == "no such table: itemz")?,
+                _ => return Err(testing.fail("expected SQLite's message")),
+            }
+        },
+        _ => return Err(testing.fail("expected Step")),
+    }
+    testing.expect(
+        conn.scalar(i64, "SELECT count(*) FROM sqlite_master WHERE name = 'tags'", &[])? == 0,
+    )?
+    testing.expect(version(&mut conn)? == 3)?
+    // and an upgrade test catches a step that drifts from the fresh schema
+    let drifted = migrate.Plan {
+        steps: &[TABLES, RECEIPTS, Step.add_column("items", "receipt_id INTEGER")],
+        objects: FRIDGIE.objects,
+    }
+    match drifted.check_upgrades_with(
+        alloc,
+        &migrate.Upgrades { fresh: FRESH, seeds: &[], invariants: &[] },
+    ) {
+        Err(migrate.Error.Drift(d)) => {
+            testing.expect(d.from == 0)?
+            testing.expect(
+                d.detail.as_bytes() ==
+                    "missing foreign key items.receipt_id -> receipts (id) on update NO ACTION on delete SET NULL",
+            )?
+        },
+        _ => return Err(testing.fail("expected Drift")),
+    }
+    Ok()
+}
+
+test "a failed step or a broken foreign key rolls everything back" {
+    rolls_back(heap.page())?
+}
+
+/// A table from a struct.
+const Label = struct {
+    pub id: i64,
+    pub item_id: i64,
+    pub printed_at: []u8,
+    pub copies: ?i32,
+    pub mirrored: bool,
+}
+
+fn from_structs(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    let plan = migrate.Plan {
+        steps: &[
+            Step.create_table("labels", Label),
+            Step.add_column("labels", "printer TEXT NOT NULL DEFAULT 'default'"),
+            Step.add_index("labels", "item_id, printed_at"),
+        ],
+        objects: "",
+    }
+    let _ = plan.run(&mut conn)?
+    var want = open(alloc)?
+    defer want.close()
+    want.exec(
+        "CREATE TABLE labels (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, printed_at TEXT NOT NULL, copies INTEGER, mirrored INTEGER NOT NULL, printer TEXT NOT NULL DEFAULT 'default'); CREATE INDEX labels_item_id_printed_at ON labels (item_id, printed_at)",
+    )?
+    migrate.compare_schemas(&mut conn, &mut want)?
+    plan.check_upgrades(alloc)?
+    Ok()
+}
+
+test "tables, columns and indexes derived from structs" {
+    from_structs(heap.page())?
+}
