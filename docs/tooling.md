@@ -544,3 +544,19 @@ When devhost (Linux) is overloaded, a lane's local test run can use machost (M4 
   tests skip themselves on darwin and prove nothing about Linux.  Needs `make vendored` done once on machost (the
   shared `~/.cache/charmc`); with it missing the run fails fast with that message.
 - No `.git` there: a test that needs git history fails remotely; run it locally.
+
+## Machine-wide job budget (load governor)
+
+Every worktree's parallel test/compile jobs share one budget, so devhost's load stays near its core count however many
+lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
+
+- `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
+  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters queue
+  FIFO per class, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
+  (`CHARMC_JOB_SLOTS=0`).
+- The train's gate (`CHARMC_JOB_SLOTS=N,gate`, set by `tools/coord/gate.sh`) owns the first half of the
+  slots while it runs; lanes use them when no gate does.
+- `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
+  `-j` and `CHARMI_TEST_JOBS` still win.
+- `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
+  is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.

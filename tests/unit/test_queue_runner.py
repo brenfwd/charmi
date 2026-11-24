@@ -1047,6 +1047,15 @@ class RobustnessTest(unittest.TestCase):
         self.assertNotIn("--no-fork", rt.build_arg_parser().format_help())
 
 
+class SmokeRoutingTests(unittest.TestCase):
+    def test_lane_tests_go_to_machost_when_usable(self) -> None:
+        self.assertEqual(qr.smoke_plan("std.json tests.unit.test_x", True), (True, ""))
+
+    def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
+        self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
+        self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
+
+
 if __name__ == "__main__":
     unittest.main()
 
