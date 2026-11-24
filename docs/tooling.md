@@ -367,6 +367,7 @@ plugin rule with a built-in rule's name takes its place.
 | Rule | Group | Finds | Fix |
 |---|---|---|---|
 | `self-assign` | correctness | `x = x` | removes it |
+| `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` (D-option-release) |
 | `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
 | `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
 | `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |
