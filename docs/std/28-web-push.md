@@ -121,7 +121,7 @@ subscriptions stay valid across restarts.  To keep it out of the database, pass 
 **Tests** need no network.  `web.PushTestService.run(&env, body)` serves an https push service on 127.0.0.1 on one
 fiber and runs `body(&svc)` on another; `svc.options(true)` are hub options that trust its test root and allow
 loopback (nothing else does).  `svc.device()` is a fresh browser: POST its `subscription` to the subscribe route;
-`svc.received(&dev)` counts what reached it, `svc.last(&dev, alloc)` is the last decrypted payload, and
+`svc.received(&dev)` counts what reached it, `svc.last(alloc, &dev)` is the last decrypted payload, and
 `svc.answer_gone(&dev)` makes the service answer 410 from then on:
 
 ```
