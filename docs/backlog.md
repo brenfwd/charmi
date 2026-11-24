@@ -7,6 +7,7 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **charmc segfaults emitting partitions** (M, Opus; backend): a 230-line std.web program (an early tests/run/web_site.charmi) crashes `charmc build` in LLVM's lazy bitcode reader (`BitcodeReader::parseFunctionBody` under `LLVMRunFunctionPassManager` in `backend.llvm` `emit_partitions`); `check` is clean.  Corrupt bitcode for one function or a module shared or freed across partitions.  Repro: `tests/backlog/llvm_partition_bitcode_crash/` (lane std-web-1).
 - **`?comptime_int`** (S, Sonnet): `==` is T0006 and `x is Some(5)` is T0001 (`sema/pattern.charmi` `int_pattern` has no `ComptimeInt` arm).  Repro: `const A: ?comptime_int = Some(5)`; `comptime if A is Some(5) { .. }`.
 - **P0001 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P0001 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
 - **Shadowed import alias** (S, Sonnet; 8zb): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N0001 today).
