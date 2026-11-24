@@ -16,6 +16,11 @@ try:
 except ImportError:  # imported as tests.run_tests
     from tests import jobserver
 
+try:
+    import slots
+except ImportError:  # imported as tests.run_tests
+    from tests import slots
+
 from .constants import FAIL, PASS, ROOT, TESTS_DIR
 from .diagnostics import clip
 
@@ -114,7 +119,9 @@ def default_shard_jobs(env_var: str) -> int:
             n = 0
         if n > 0:
             return n
-    return max(1, min(8, (os.cpu_count() or 2) // 2))
+    ci_jobs = os.environ.get("CHARMI_CI_JOBS", "").strip()
+    cpus = int(ci_jobs) if ci_jobs.isdigit() and int(ci_jobs) > 0 else os.cpu_count() or 2
+    return max(1, min(8, cpus // 2))
 
 
 def test_modules(test_dir: str) -> list[str]:
@@ -177,12 +184,13 @@ def run_test_module(module: str, verbose: bool, names: list[str] | None = None) 
     tmp = tempfile.mkdtemp(prefix="charmi-shard-")
     env = dict(os.environ)
     env["TMPDIR"] = tmp
+    env = slots.child_env(env)  # the shard holds one machine slot for all its children
     if piece != "":
         env["CHARMI_CORPUS_SLICE"] = piece
     held = jobserver.active() and names is None  # not the serial --perf stage
     if held:
         env[jobserver.HELD_ENV] = "1"
-        jobserver.acquire()
+    jobserver.acquire() if held else slots.acquire()
     t0 = time.monotonic()
     cpu = 0.0
     try:
@@ -200,8 +208,7 @@ def run_test_module(module: str, verbose: bool, names: list[str] | None = None) 
         text = f"cannot run unittest: {e}"
         code = -1
     finally:
-        if held:
-            jobserver.release()
+        jobserver.release() if held else slots.release()
         shutil.rmtree(tmp, ignore_errors=True)
     seconds = time.monotonic() - t0
     ran, counts, verdict = parse_unittest_tail(text)
