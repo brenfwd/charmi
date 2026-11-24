@@ -1,0 +1,80 @@
+// A live counter: every browser watching GET /live sees the count the moment any request commits a change, with
+// no polling.  The SQLite connection wakes a `sync.Notify` on each commit (`conn.commits()`); each Server-Sent
+// Events stream waits on it with `sse.wait`, which also ends the stream at once on Ctrl-C or SIGTERM, so the server
+// never waits on an open stream to stop.  Run it with any argument to serve on 127.0.0.1:8080:
+//
+//     curl -N localhost:8080/live          # in one terminal: the count, then each change
+//     curl -X POST localhost:8080/hit      # in another
+import std.db
+import std.db.sqlite
+import std.env.Env
+import std.fiber
+import std.http
+import std.sync.Mutex
+import std.sync.Notify
+import std.sync.Shared
+
+const App = linear struct {
+    db: Mutex(sqlite.Conn),
+    // Woken by the connection on every commit.
+    commits: Shared(Notify),
+
+    fn open(env: &Env) db.Error!App {
+        var conn = sqlite.Conn.open(env.allocator(), ":memory:")?
+        errdefer conn.close()
+        conn.exec("CREATE TABLE hits (n INTEGER NOT NULL); INSERT INTO hits VALUES (0)")?
+        let commits = conn.commits()?
+        Ok(App { db: Mutex(sqlite.Conn).init(conn), commits: commits })
+    }
+
+    // The count now.
+    fn count(self: &Self) db.Error!i64 {
+        var g = fiber.lock(sqlite.Conn, &self.db)
+        let n = g.get_mut().scalar(i64, "SELECT n FROM hits", &[])
+        g.unlock()
+        n
+    }
+
+    fn deinit(self: Self) void {
+        let App { db, commits } = self
+        commits.deinit()
+        db.into_inner().close()
+    }
+}
+
+// POST /hit: one more hit; its commit wakes every live stream.
+fn hit(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    var g = fiber.lock(sqlite.Conn, &app.db)
+    let r = g.get_mut().run("UPDATE hits SET n = n + 1", &[])
+    g.unlock()
+    let _ = r?
+    res.status(204)
+    Ok()
+}
+
+// GET /live: the count, then the count again after each commit, until the client leaves or the server stops.
+fn live(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    var sse = res.sse()?
+    var commits = app.commits.get().subscribe()
+    loop {
+        let n = app.count()?
+        sse.send_json("count", i64, &n)?
+        let _ = sse.wait(&mut commits)?  // a commit (several at once wake it once), or `Stopping`
+    }
+}
+
+const ROUTES = (http.post("/hit", hit), http.get("/live", live))
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    if env.args().len() < 2 {
+        env.stdout().println("usage: 52_live_counter serve  (then: curl -N localhost:8080/live)")?
+        return Ok()
+    }
+    let app = App.open(&env)?
+    defer app.deinit()
+    http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)
+}
+
+// expect-output:
+// usage: 52_live_counter serve  (then: curl -N localhost:8080/live)
