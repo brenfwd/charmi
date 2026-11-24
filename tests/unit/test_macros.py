@@ -28,7 +28,7 @@ class SpanTests(unittest.TestCase):
 
     def test_help_texts_do_not_quote_the_call_for_macro_made_code(self):
         # P0101 comes from range analysis: run the whole front end.
-        tmp = tempfile.mkdtemp(prefix="charmi0-macros-")
+        tmp = tempfile.mkdtemp(prefix="charmc-macros-")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "t.charmi")
         with open(path, "w", encoding="utf-8") as f:
@@ -47,7 +47,7 @@ pub fn main() i32 {
 
 
 def build(test: unittest.TestCase, path: str, cwd: str, extra_env: dict, extra: list[str]) -> str:
-    tmp = tempfile.mkdtemp(prefix="charmi0-macros-")
+    tmp = tempfile.mkdtemp(prefix="charmc-macros-")
     test.addCleanup(shutil.rmtree, tmp, True)
     ll = os.path.join(tmp, "t.ll")
     exe = os.path.join(tmp, "t.out")
@@ -78,7 +78,7 @@ class DeterminismTests(unittest.TestCase):
 
 @performance
 class PerformanceTests(unittest.TestCase):
-    """Bounds recorded in decisions D-186 (CPU time, the fastest of up to
+    """Bounds recorded in docs/decisions.md (CPU time, the fastest of up to
     three runs, robust on a loaded machine)."""
 
     def best(self, fn: object, limit: float) -> float:

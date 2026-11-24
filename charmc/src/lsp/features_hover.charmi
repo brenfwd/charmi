@@ -1,0 +1,1175 @@
+import build.driver.path_ops
+import build.project
+import checkers.borrow_fn
+import diagnostics.Abort
+import diagnostics.NONE
+import frontend.ast.Kind
+import lsp.analysis.Analysis
+import lsp.documents
+import lsp.documents.LineIndex
+import lsp.features.add
+import lsp.features.byte
+import lsp.features.u32_of
+import lsp.features_completion.attribute_at
+import lsp.features_completion.builtin_method_at
+import lsp.features_completion.feature_hover
+import lsp.features_completion.meta_doc
+import lsp.features_completion.meta_hover
+import lsp.features_completion.unit_symbol_hover
+import lsp.features_completion_members.family_hover
+import lsp.features_completion_members.is_len_call
+import lsp.features_decl_text.closure_signature_note
+import lsp.features_decl_text.def_code
+import lsp.features_decl_text.def_notes
+import lsp.features_decl_text.get_node
+import lsp.features_decl_text.iter_rec
+import lsp.features_decl_text.iterations_note
+import lsp.features_decl_text.join_types
+import lsp.features_decl_text.note
+import lsp.features_decl_text.write_type
+import lsp.features_hover_syntax.FMT_SIGNATURE
+import lsp.features_hover_syntax.coalesce_hover
+import lsp.features_hover_syntax.conversion_at
+import lsp.features_hover_syntax.embed_dir_hover
+import lsp.features_hover_syntax.embed_hover
+import lsp.features_hover_syntax.errdefer_hover
+import lsp.features_hover_syntax.hex_bytes_note
+import lsp.features_hover_syntax.is_bare_ident
+import lsp.features_hover_syntax.pipe_hover
+import lsp.features_hover_syntax.propagates_into
+import lsp.features_hover_syntax.reflect_hover
+import lsp.features_hover_syntax.result_err
+import lsp.features_hover_syntax.starts_at
+import lsp.features_hover_syntax.this_or_error_hover
+import lsp.features_hover_syntax.topic_hover
+import lsp.features_hover_syntax.vector_member_at
+import lsp.features_hover_syntax.write_lift_variant
+import lsp.index
+import lsp.index.Index
+import lsp.index.follow
+import lsp.index_link
+// features_hover: split from features.charmi.
+import lsp.index_walk
+import lsp.jsonrpc
+import middle.cir
+import sema.macros
+import sema.types
+import sema.types_names
+import sema.types_preds.is_option
+import sema.types_preds.is_result
+import std.collections.List
+import std.mem
+import support.ids.TypeId
+
+pub fn hover_markdown(code: []u8, notes: []u8, doc: ?[]u8, out: &mut List(u8)) Abort!void {
+    add(out, "```charmi\n")?
+    add(out, code)?
+    add(out, "\n```")?
+    if notes.len > 0 {
+        add(out, "\n\n")?
+        add(out, notes)?
+    }
+    if doc is Some(d) and d.len > 0 {
+        add(out, "\n\n---\n\n")?
+        add(out, d)?
+    }
+    Ok()
+}
+
+pub const INT_NAMES: [_][]u8 = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+]
+
+pub const INT_BITS: [_]u64 = [8, 16, 32, 64, 128, 64, 8, 16, 32, 64, 128, 64]
+
+pub const INT_RANGES: [_][]u8 = [
+    "-128..=127",
+    "-32768..=32767",
+    "-2147483648..=2147483647",
+    "-9223372036854775808..=9223372036854775807",
+    "-170141183460469231731687303715884105728..=170141183460469231731687303715884105727",
+    "-9223372036854775808..=9223372036854775807",
+    "0..=255",
+    "0..=65535",
+    "0..=4294967295",
+    "0..=18446744073709551615",
+    "0..=340282366920938463463374607431768211455",
+    "0..=18446744073709551615",
+]
+
+pub fn primitive_doc(w: []u8) ?[]u8 {
+    match w {
+        "bool" => return Some("boolean: `true` or `false`"),
+        "void" => { return Some("zero-sized unit type; its only value is `{}`") },
+        "never" => {
+            return Some(
+                "type of `return`, `break`, `continue` and diverging calls; coerces to any type",
+            )
+        },
+        "type" => return Some("the type of types (comptime only)"),
+        "comptime_int" => return Some("arbitrary-precision integer constant (comptime only)"),
+        "comptime_float" => return Some("arbitrary-precision float constant (comptime only)"),
+        "f32" => return Some("32-bit IEEE 754 float"),
+        "f64" => return Some("64-bit IEEE 754 float"),
+        _ => {},
+    }
+    None
+}
+
+pub fn is_primitive(w: []u8) bool {
+    for n in &INT_NAMES { if n == w { return true } }
+    primitive_doc(w).is_some()
+}
+
+pub fn word_at(text: []u8, off: u32) ?(u32, u32) {
+    var s = off as usize
+    if s > text.len { s = text.len }
+    while s > 0 and index_walk.is_ident(byte(text, s - 1)) { s -= 1 }
+    var e = off as usize
+    while e < text.len and index_walk.is_ident(byte(text, e)) { e +%= 1 }
+    if s >= e or not index_walk.is_ident_start(byte(text, s)) { return None }
+    Some((u32_of(s), u32_of(e)))
+}
+
+pub fn in_comment_or_string(text: []u8, off: u32) bool {
+    var ls = off as usize
+    if ls > text.len { ls = text.len }
+    while ls > 0 and byte(text, ls - 1) != 10 { ls -= 1 }
+    var i = ls
+    var in_str = false
+    var in_char = false
+    while i < (off as usize) and i < text.len {
+        let c = byte(text, i)
+        if in_str {
+            if c == 92 { i +%= 1 } else if c == 34 { in_str = false }
+        } else if in_char {
+            if c == 92 { i +%= 1 } else if c == 39 { in_char = false }
+        } else {
+            if c == 47 and byte(text, i +% 1) == 47 { return true }
+            if c == 92 and byte(text, i +% 1) == 92 { return true }
+            if c == 34 {
+                in_str = true
+            } else if c == 39 {
+                let p = if i > 0 { byte(text, i - 1) } else { 0 }
+                if not (i > 0 and index_walk.is_ident(p) and p != 98) { in_char = true }
+            }
+        }
+        i +%= 1
+    }
+    in_str or in_char
+}
+
+pub fn put_hover(
+    md: []u8,
+    li: &LineIndex,
+    text: []u8,
+    s: u32,
+    e: u32,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"contents\":{\"kind\":\"markdown\",\"value\":")?
+    jsonrpc.put_str(out, md)?
+    add(out, "},\"range\":")?
+    documents.put_range(li, text, s, e, out)?
+    add(out, "}")
+}
+
+pub fn def_hover(an: &Analysis, ix: &Index, d: u32, md: &mut List(u8)) Abort!void {
+    def_hover_pre(an, ix, d, "", "", md)
+}
+
+pub fn path_under_gen(
+    fpath: []u8,
+    base: []u8,
+    dep_pkg: []u8,
+    gname: []u8,
+    buf: &mut List(u8),
+) Abort!bool {
+    buf.clear()
+    add(buf, base)?
+    if not mem.ends_with(base, "/") { add(buf, "/")? }
+    add(buf, "target/gen/")?
+    if dep_pkg.len > 0 {
+        add(buf, ".deps/")?
+        add(buf, dep_pkg)?
+        add(buf, "/")?
+    }
+    add(buf, gname)?
+    add(buf, "/")?
+    Ok(mem.starts_with(fpath, buf.as_slice()))
+}
+
+pub fn format_gen_note(an: &Analysis, g: &project.Generator, notes: &mut List(u8)) Abort!void {
+    defer var msg = notes.new_like()
+    add(&mut msg, "generated by `[[build.generate]]` `")?
+    add(&mut msg, an.ds.get_text(g.name))?
+    add(&mut msg, "` (`module = \"")?
+    add(&mut msg, an.ds.get_text(g.module))?
+    add(&mut msg, "\"`)")?
+    note(notes, msg.as_slice())
+}
+
+/// Appends generator attribution if `fpath` lies under `target/gen/<name>/` (D-2313).
+pub fn add_gen_note(an: &Analysis, fpath: []u8, notes: &mut List(u8)) Abort!void {
+    let sp = &an.res.search ?? return Ok()
+    defer var buf = notes.new_like()
+    defer var abs = notes.new_like()
+    var rdir: []u8 = ""
+    let ridx = sp.manifest ?? 4294967295u32
+    if sp.manifests.get(ridx as usize) is Some(rm) {
+        let rd0 = an.ds.get_text(rm.dir)
+        rdir = if path_ops.abspath(rd0, &mut abs) { abs.as_slice() } else { rd0 }
+    }
+    for mi in 0..sp.manifests.len() {
+        let m = sp.manifests.get(mi) ?? break
+        let md0 = an.ds.get_text(m.dir)
+        defer var mabs = notes.new_like()
+        let mdir = if path_ops.abspath(md0, &mut mabs) { mabs.as_slice() } else { md0 }
+        var dep_pkg: []u8 = ""
+        let mi32 = mi.truncate(u32)
+        if rdir.len > 0 and mi32 != ridx {
+            for p in sp.packages.as_slice() {
+                if p.manifest is Some(pm) and pm == mi32 {
+                    dep_pkg = an.ds.get_text(p.name)
+                    break
+                }
+            }
+        }
+        for g in m.generators.as_slice() {
+            let gn = an.ds.get_text(g.name)
+            if path_under_gen(fpath, mdir, "", gn, &mut buf)? or
+                (dep_pkg.len > 0 and path_under_gen(fpath, rdir, dep_pkg, gn, &mut buf)?) {
+                return format_gen_note(an, &g, notes)
+            }
+        }
+    }
+    Ok()
+}
+
+/// `def_hover` with the notes `pre` before the def's own.
+pub fn def_hover_pre(
+    an: &Analysis,
+    ix: &Index,
+    d: u32,
+    pre: []u8,
+    post: []u8,
+    md: &mut List(u8),
+) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    let fpath = an.ds.file_path(x.file)
+    if x.kind == index.K_MODULE {
+        defer var code = md.new_like()
+        add(&mut code, "module ")?
+        let mp = ix.pool.get(x.doc)
+        add(&mut code, if mp.len > 0 { mp } else { ix.name(d) })?
+        defer var notes = md.new_like()
+        add(&mut notes, "file `")?
+        add(&mut notes, fpath)?
+        add(&mut notes, "`")?
+        add_gen_note(an, fpath, &mut notes)?
+        hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+        return Ok()
+    }
+    defer var code = md.new_like()
+    defer var notes = md.new_like()
+    def_code(an, ix, d, &mut code)?
+    errdefer var own_ = md.new_like()
+    def_notes(an, ix, d, &mut own_)?
+    add(&mut notes, pre)?
+    if own_.len() > 0 { note(&mut notes, own_.as_slice())? }
+    add_gen_note(an, fpath, &mut notes)?
+    if post.len > 0 { note(&mut notes, post)? }
+    own_.deinit()
+    hover_markdown(code.as_slice(), notes.as_slice(), ix.doc(d), md)?
+    if x.file != ix.file {
+        add(md, "\n\n*defined in `")?
+        add(md, fpath)?
+        add(md, "`*")?
+    }
+    Ok()
+}
+
+pub fn primitive_hover(w: []u8, md: &mut List(u8)) Abort!void {
+    defer var nt = md.new_like()
+    add(&mut nt, "primitive type: ")?
+    var k: usize = 0
+    var int = false
+    while k < 12 {
+        let iname: []u8 = *(INT_NAMES.get(k) ?? break)
+        if iname == w {
+            jsonrpc.put_u64(&mut nt, INT_BITS[k])?
+            add(
+                &mut nt,
+                if byte(w, 0) == 105 {
+                    "-bit signed integer, range `"
+                } else {
+                    "-bit unsigned integer, range `"
+                },
+            )?
+            let r: []u8 = *(INT_RANGES.get(k) ?? break)
+            add(&mut nt, r)?
+            add(&mut nt, "`")?
+            int = true
+        }
+        k +%= 1
+    }
+    if not int { add(&mut nt, primitive_doc(w) ?? "primitive type")? }
+    add(&mut nt, " (free)")?
+    hover_markdown(w, nt.as_slice(), None, md)?
+    Ok()
+}
+
+pub const COALESCE_DOC: []u8 =
+    "option default `opt ?? alt` (spec 5.1): the payload of `opt` when it is `Some`, otherwise `alt`, which is evaluated only then"
+
+pub const PIPE_DOC: []u8 =
+    "pipeline `lhs |> rhs` (spec 2, Pipelines): evaluates `lhs` once, then `rhs`, in which every `_` is that value; the result is the value of `rhs`"
+
+/// The source text of `s..e` on one line, or `...` when long.
+pub fn short_source(text: []u8, s: u32, e: u32, out: &mut List(u8)) Abort!void {
+    let t = text.slice(s as usize, e as usize) ?? ""
+    if t.len > 40 or mem.index_of(t, 10).is_some() { return add(out, "...") }
+    add(out, t)
+}
+
+/// `e?`: the operand's type, what it returns early, and the `@from` lift
+/// when the error changes type (D-1650).
+/// Hover on a `for` loop's `for` / `in`: the loop as sema iterates it,
+/// `for x: T in v.iter()` (the implicit method call written out, decisions
+/// for-into-iter).
+pub fn for_hover(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    r: index.ForRec,
+    md: &mut List(u8),
+) Abort!void {
+    errdefer var code = md.new_like()
+    defer var notes = md.new_like()
+    let pat = text.slice(r.pat_s as usize, r.pat_e as usize) ?? ""
+    add(&mut code, "for ")?
+    add(&mut code, pat)?
+    if is_name(pat) {
+        let m = code.len()
+        add(&mut code, ": ")?
+        if not write_type(an, r.elem, &mut code)? { code.truncate(m) }
+    }
+    add(&mut code, " in ")?
+    let via = index.tool_text(ix, r.via)
+    let calls = via.len > 0 and r.implicit and not mem.eql(via, "next")
+    if calls {
+        add(&mut code, text.slice(r.recv_s as usize, r.recv_e as usize) ?? "")?
+        add(&mut code, ".")?
+        add(&mut code, via)?
+        add(&mut code, "()")?
+    } else {
+        add(&mut code, text.slice(r.src_s as usize, r.src_e as usize) ?? "")?
+    }
+    if via.len > 0 {
+        errdefer var n = md.new_like()
+        add(&mut n, if calls { "the loop calls `" } else { "each iteration calls `" })?
+        add(&mut n, via)?
+        add(&mut n, if calls { "()` on the operand" } else { "()` on the iterator" })?
+        add(&mut n, "; go to definition on `for` / `in` opens it")?
+        note(&mut notes, n.as_slice())?
+        n.deinit()
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    code.deinit()
+    Ok()
+}
+
+/// Whether `s` is one identifier (a pattern that binds one name).
+pub fn is_name(s: []u8) bool {
+    if s.len == 0 or not index_walk.is_ident_start(*(s.get(0) ?? &0)) { return false }
+    for c in s { if not index_walk.is_ident(c) { return false } }
+    true
+}
+
+pub fn try_hover(an: &Analysis, ix: &Index, qi: u32, for_try: bool, md: &mut List(u8)) Abort!void {
+    let lt = match ix.tries.get(qi as usize) { Some(t) => t.ty, None => None }
+    let rt = match ix.tries.get(qi as usize +% 1) { Some(t) => t.ty, None => None }
+    errdefer var code = md.new_like()
+    defer var notes = md.new_like()
+    if for_try {
+        for_try_head(an, lt, &mut code, &mut notes)?
+    } else {
+        if write_type(an, lt, &mut code)? { add(&mut code, " ?")? } else { add(&mut code, "e?")? }
+        note(
+            &mut notes,
+            "`e?` is the payload of `Ok` / `Some`; on `Err` / `None` it returns early from the function",
+        )?
+    }
+    if &an.res.sema is Some(p) and lt is Some(lty) and rt is Some(rty) and is_result(&p.ts, rty) {
+        if result_err(&p.ts, rty) is Some(dst) {
+            errdefer var n = md.new_like()
+            if is_result(&p.ts, lty) {
+                var propagated = result_err(&p.ts, lty)
+                if propagated is Some(w) and
+                    w != dst and
+                    p.ts.kind(w) is types.Ty.Tuple(el) and
+                    el.len > 1 and
+                    propagates_into(&p.ts, p.ts.elem(el, 0), dst) {
+                    // A free hand-back `(E, T)`: `?` propagates `E` alone
+                    // (decisions question-lift; a linear `T` is L0004, so a
+                    // program that checks has only free ones here).
+                    let head = p.ts.elem(el, 0)
+                    add(&mut n, "drops the value the error hands back and propagates `")?
+                    types_names.write_type(&p.ts, head, &mut n)?
+                    add(&mut n, "`")?
+                    propagated = Some(head)
+                }
+                if propagated is Some(src) and
+                    src != dst and
+                    p.ts.lift_of(dst, Some(src)) is Some(l) {
+                    if n.len() > 0 { add(&mut n, "; ")? }
+                    add(&mut n, "lifts `")?
+                    types_names.write_type(&p.ts, src, &mut n)?
+                    add(&mut n, "` into `")?
+                    write_lift_variant(&p.ts, dst, l, &mut n)?
+                    add(&mut n, "` (`@from`)")?
+                }
+            } else if is_option(&p.ts, lty) and p.ts.lift_of(dst, None) is Some(l) {
+                add(&mut n, "`None` becomes `")?
+                write_lift_variant(&p.ts, dst, l, &mut n)?
+                add(&mut n, "` (`@from(None)`)")?
+            }
+            if n.len() > 0 { note(&mut notes, n.as_slice())? }
+            n.deinit()
+        }
+    }
+    hover_markdown(code.as_slice(), notes.as_slice(), None, md)?
+    code.deinit()
+    Ok()
+}
+
+/// The hover head of the `try` in `for try x in it`: `lt` is the type `it.next()` returns, an `E!?X`.
+pub fn for_try_head(
+    an: &Analysis,
+    lt: ?TypeId,
+    code: &mut List(u8),
+    notes: &mut List(u8),
+) Abort!void {
+    add(code, "for try")?
+    var elem: ?TypeId = None
+    if &an.res.sema is Some(p) and
+        lt is Some(t) and
+        p.ts.enum_of(t) is Some(r) and
+        r.args.len >= 1 {
+        if p.ts.enum_of(p.ts.elem(r.args, 0)) is Some(o) and o.args.len >= 1 {
+            elem = Some(p.ts.elem(o.args, 0))
+        }
+    }
+    errdefer var n = notes.new_like()
+    add(
+        &mut n,
+        "each step is `it.next()?`: an `Err` returns early from the function, `Ok(None)` ends the loop",
+    )?
+    if elem is Some(_) {
+        add(&mut n, "; the variable is a `")?
+        let _ = write_type(an, elem, &mut n)?
+        add(&mut n, "`")?
+    }
+    note(notes, n.as_slice())?
+    n.deinit()
+    Ok()
+}
+
+/// Whether the word before `off` is `for`.
+pub fn after_for_word(text: []u8, off: u32) bool {
+    var i = off as usize
+    if i > text.len { return false }
+    while i > 0 and (*(text.get(i -% 1) ?? &0) == 32 or *(text.get(i -% 1) ?? &0) == 9) {
+        i -%= 1
+    }
+    if i < 3 or not mem.eql(text.slice(i -% 3, i) ?? "", "for") { return false }
+    i == 3 or not index_walk.is_ident(*(text.get(i -% 4) ?? &0))
+}
+
+/// A macro call (D-189): the macro's signature and the code its expansion
+/// spliced here (cut); for `std.str.fmt`, its placeholders and their
+/// argument types too (D-252).
+/// The doc comment of the macro a call names (its callee's last name: `println` of `io.println`).
+pub fn macro_doc(ix: &Index, m: index.ToolRec) ?[]u8 {
+    if m.end <= m.start { return None }
+    let oi = index.occurrence_at(ix, m.end -% 1)
+    if oi == NONE { return None }
+    let o = ix.occs.get(oi as usize) ?? return None
+    ix.doc(follow(ix, o.def))
+}
+
+pub fn macro_hover(ix: &Index, m: index.ToolRec, doc: ?[]u8, md: &mut List(u8)) Abort!void {
+    let sig = index.tool_text(ix, m.a)
+    let text = index.tool_text(ix, m.b)
+    add(md, "```charmi\n")?
+    add(md, sig)?
+    add(md, "\n```\n\n")?
+    if doc is Some(d) {
+        add(md, d)?
+        add(md, "\n\n")?
+    }
+    if sig == FMT_SIGNATURE { fmt_hover_notes(ix, m, text, md)? }
+    add(md, "expands to:\n\n```charmi\n")?
+    if text.len > 300 {
+        add(md, text.slice(0, 297) ?? text)?
+        add(md, "...")?
+    } else {
+        add(md, text)?
+    }
+    add(md, "\n```")?
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_MACRO_UNSAFE and r.start == m.start {
+            add(md, "\n\nThis call ")?
+            add(md, index.tool_text(ix, r.a))?
+        }
+    }
+    Ok()
+}
+
+/// Each placeholder of a `fmt` call with the type of its argument, read
+/// from the `@type_of` the expansion made; each note ends with a blank line.
+pub fn fmt_hover_notes(ix: &Index, m: index.ToolRec, text: []u8, md: &mut List(u8)) Abort!void {
+    let key = "format . check ( "
+    let k = index_of(text, key, 0)
+    if k == NONE_USIZE { return Ok() }
+    let start = k +% key.len
+    let end = index_of(text, "\" , ", start)
+    if end == NONE_USIZE { return Ok() }
+    let lit = text.slice(start, end +% 1) ?? return Ok()
+    // The argument types: the last tuple `@type_of` at the call.
+    var args: []u8 = ""
+    var tup = false
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_MACRO_TYPE and r.start == m.start and r.flag {
+            args = index.tool_text(ix, r.a)
+            tup = true
+        }
+    }
+    // unescape_charmi: the common escapes; placeholders are found in the literal's body.
+    let body = if lit.len >= 2 { lit.slice(1, lit.len -% 1) ?? lit } else { lit }
+    defer var f = md.new_like()
+    var i: usize = 0
+    while i < body.len {
+        let c = byte(body, i)
+        if c == 92 and i +% 1 < body.len {
+            let d = byte(body, i +% 1)
+            add(
+                &mut f,
+                if d == 110 {
+                    "\n"
+                } else if d == 116 {
+                    "\t"
+                } else {
+                    body.slice(i +% 1, i +% 2) ?? ""
+                },
+            )?
+            i +%= 2
+            continue
+        }
+        add(&mut f, body.slice(i, i +% 1) ?? "")?
+        i +%= 1
+    }
+    let fs = f.as_slice()
+    var n: usize = 0
+    i = 0
+    while i < fs.len {
+        if starts_at(fs, i, "{{") or starts_at(fs, i, "}}") {
+            i +%= 2
+            continue
+        }
+        if byte(fs, i) == 123 {
+            let j = index_of(fs, "}", i)
+            if j == NONE_USIZE { break }
+            n +%= 1
+            add(md, "placeholder ")?
+            jsonrpc.put_u64(md, n as u64)?
+            add(md, " `")?
+            add(md, fs.slice(i, j +% 1) ?? "")?
+            add(md, "`")?
+            if tup {
+                let at = nth_field(args, n -% 1)
+                if at.len > 0 {
+                    add(md, ": `")?
+                    add(md, at)?
+                    add(md, "`")?
+                }
+            }
+            add(md, "\n\n")?
+            i = j +% 1
+            continue
+        }
+        i +%= 1
+    }
+    Ok()
+}
+
+pub const NONE_USIZE: usize = 0xffffffffffffffff
+
+pub fn index_of(hay: []u8, sub: []u8, from: usize) usize {
+    var i = from
+    while i +% sub.len <= hay.len {
+        if starts_at(hay, i, sub) { return i }
+        i +%= 1
+    }
+    NONE_USIZE
+}
+
+/// Field `k` of the NUL-separated `s` ("" when there are fewer).
+pub fn nth_field(s: []u8, k: usize) []u8 {
+    var a: usize = 0
+    var n: usize = 0
+    var i: usize = 0
+    while i <= s.len {
+        if i == s.len or byte(s, i) == 0 {
+            if n == k { return s.slice(a, i) ?? "" }
+            n +%= 1
+            a = i +% 1
+        }
+        i +%= 1
+    }
+    ""
+}
+
+pub fn push_param_escape_desc(
+    c: &cir.Cir,
+    g: &cir.Function,
+    fe: &borrow_fn.FnEscape,
+    bit: u64,
+    line: &mut List(u8),
+) Abort!void {
+    let kept = (fe.sum.stored & bit) != 0
+    let returned = (fe.sum.result & bit) != 0
+    add(
+        line,
+        if kept and returned {
+            "may be returned and kept"
+        } else if kept {
+            "may be kept beyond the call"
+        } else if returned {
+            "may be returned"
+        } else {
+            "is borrowed for the call only"
+        },
+    )?
+    if kept { push_store_targets(c, g, fe, bit, line)? }
+    // A declared boundary (D-1721): the summary the callers see.
+    if (g.noescape & bit) != 0 { add(line, " (promised: `@noescape`)")? }
+    if (g.escapes & bit) != 0 { add(line, " (declared: `@escapes`)")? }
+    Ok()
+}
+
+/// ` (stored behind `a`, `b`)`: the other parameters whose memory may receive
+/// the parameter of mask `bit` (`Summary.into`, D-2853).
+pub fn push_store_targets(
+    c: &cir.Cir,
+    g: &cir.Function,
+    fe: &borrow_fn.FnEscape,
+    bit: u64,
+    line: &mut List(u8),
+) Abort!void {
+    var j: usize = 0
+    var first = true
+    for pid in c.params(g) {
+        let here = j
+        j +%= 1
+        if (borrow_fn.stored_into(&fe.sum, here) & bit) == 0 { continue }
+        let n = match c.local(g, cir.LocalId.try_from(pid)?) {
+            Some(loc) => loc.name ?? continue,
+            None => continue,
+        }
+        add(line, if first { " (stored behind `" } else { ", `" })?
+        first = false
+        add(line, c.bytes(n))?
+        add(line, "`")?
+    }
+    if not first { add(line, ")")? }
+    Ok()
+}
+
+pub fn find_fn_escape(an: &Analysis, x: &index.Def) ?borrow_fn.FnEscape {
+    let c = &an.res.cir
+    for fe in an.res.escapes.as_slice() {
+        let g = c.func(fe.fid) ?? continue
+        let sp = g.name_span ?? continue
+        if sp.file == x.file and sp.start == x.name_start { return Some(fe) }
+    }
+    None
+}
+
+/// A fn declared with `comptime` parameters: only its instances have HIR.
+/// The inferred escape summary of function `x` (D-1720): for each parameter
+/// that can hold a reference, whether a call borrows it for the call only, or
+/// the function may keep it or return it.  Nothing for a function the borrow
+/// stage did not summarise.
+pub fn escape_notes(an: &Analysis, x: &index.Def, post: &mut List(u8)) Abort!void {
+    let fe = find_fn_escape(an, x) ?? return Ok()
+    if fe.refs == 0 { return Ok() }
+    let c = &an.res.cir
+    let g = c.func(fe.fid) ?? return Ok()
+    defer var line = post.new_like()
+    add(&mut line, "inferred:")?
+    var i: u64 = 0
+    var first = true
+    for pid in c.params(g) {
+        let bit = if i < 64 { (1 as u64) << i } else { 0 }
+        i +%= 1
+        if (fe.refs & bit) == 0 { continue }
+        let pname = match c.local(g, cir.LocalId.try_from(pid)?) {
+            Some(loc) => loc.name,
+            None => None,
+        }
+        let n = pname ?? continue
+        if not first { add(&mut line, ";")? }
+        first = false
+        add(&mut line, " `")?
+        add(&mut line, c.bytes(n))?
+        add(&mut line, "` ")?
+        push_param_escape_desc(c, g, &fe, bit, &mut line)?
+    }
+    note(post, line.as_slice())?
+    Ok()
+}
+
+/// The inferred escape summary of one parameter `pname` of function `fn_def`
+/// (D-1720), for parameter hover.
+pub fn param_escape_note(
+    an: &Analysis,
+    ix: &Index,
+    fn_def: u32,
+    pname: []u8,
+    post: &mut List(u8),
+) Abort!void {
+    let fdef = *(ix.def(fn_def) ?? return Ok())
+    let fe = find_fn_escape(an, &fdef) ?? return Ok()
+    if fe.refs == 0 { return Ok() }
+    let c = &an.res.cir
+    let g = c.func(fe.fid) ?? return Ok()
+    var i: u64 = 0
+    for pid in c.params(g) {
+        let bit = if i < 64 { (1 as u64) << i } else { 0 }
+        i +%= 1
+        if (fe.refs & bit) == 0 { continue }
+        let loc_name = match c.local(g, cir.LocalId.try_from(pid)?) {
+            Some(loc) => loc.name,
+            None => None,
+        }
+        let n = loc_name ?? continue
+        if c.bytes(n) != pname { continue }
+        defer var line = post.new_like()
+        add(&mut line, "inferred: `")?
+        add(&mut line, pname)?
+        add(&mut line, "` ")?
+        push_param_escape_desc(c, g, &fe, bit, &mut line)?
+        note(post, line.as_slice())?
+        return Ok()
+    }
+    Ok()
+}
+
+pub fn is_generic_def(an: &Analysis, ix: &Index, d: u32) bool {
+    let x = *(ix.def(d) ?? return false)
+    if x.node == NONE or x.file != ix.file { return false }
+    let n = *(get_node(&an.res.ast, x.node) ?? return false)
+    let params = match n.kind { Kind.FnDecl(f) => f.params, _ => return false }
+    for pid in an.res.ast.list(params) {
+        if an.res.ast.get(pid) is Some(pn) and pn.kind is Kind.Param(pp) and pp.is_comptime {
+            return true
+        }
+    }
+    false
+}
+
+/// Up to `MAX_HOVER_INSTANCES` (8) instances of the generic `d`.
+pub fn instance_notes(ix: &Index, d: u32, out: &mut List(u8)) Abort!void {
+    var n: usize = 0
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_INSTANCE_OF and r.start == d { n +%= 1 }
+    }
+    if n == 0 { return Ok() }
+    note(out, if n == 1 { "instance: " } else { "instances: " })?
+    var k: usize = 0
+    for r in ix.tools.as_slice() {
+        if r.kind != index.TL_INSTANCE_OF or r.start != d { continue }
+        if k == 8 { break }
+        if k > 0 { add(out, ", ")? }
+        add(out, "`")?
+        add(out, index.tool_text(ix, r.a))?
+        add(out, "`")?
+        k +%= 1
+    }
+    if n > 8 {
+        add(out, ", and ")?
+        jsonrpc.put_u64(out, (n -% 8) as u64)?
+        add(out, " more")?
+    }
+    Ok()
+}
+
+/// The identifier before the `.` that precedes `name_start` (`t` of
+/// `t.close()`), else "the value".
+pub fn receiver_text(text: []u8, name_start: u32) []u8 {
+    var j = name_start as usize
+    while j > 0 and (byte(text, j -% 1) == b' ' or byte(text, j -% 1) == 9) { j -%= 1 }
+    if j == 0 or byte(text, j -% 1) != b'.' { return "the value" }
+    j -%= 1
+    let end = j
+    while j > 0 and index_walk.is_ident(byte(text, j -% 1)) { j -%= 1 }
+    if end == j { return "the value" }
+    text.slice(j, end) ?? "the value"
+}
+
+/// Whether occurrence `o` names a function of a type a type constructor makes, through a call of the
+/// constructor (`Box(u32).new`, not `b.get`): its owner is the constructor's anonymous `struct` / `enum`.
+pub fn is_constructed_member_use(ix: &Index, text: []u8, o: index.Occ) bool {
+    if o.is_def or o.start < 2 { return false }
+    let before = text.slice((o.start -% 2) as usize, o.start as usize) ?? ""
+    if before != ")." { return false }
+    let x = *(ix.def(follow(ix, o.def)) ?? return false)
+    if not index.is_fn_kind(x.kind) { return false }
+    let owner = *(ix.def(x.owner) ?? return false)
+    index.is_type_kind(owner.kind) and owner.name_start == owner.name_end
+}
+
+pub fn occ_hover(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    s: u32,
+    e: u32,
+    d: u32,
+    md: &mut List(u8),
+) Abort!void {
+    let x = *(ix.def(d) ?? return Ok())
+    if x.kind != index.K_MODULE {
+        let tc = index.tool_at(ix, index.TL_TYPE_CALL, s, e)
+        let ic = index.tool_at(ix, index.TL_INSTANCE, s, e)
+        let pick = if tc != NONE { tc } else { ic }
+        if pick != NONE {
+            let r = *ix.tools.get(pick as usize)?
+            defer var notes = md.new_like()
+            if tc != NONE {
+                // A type-constructor call in a type position: the type it made (D-146).
+                note(
+                    &mut notes,
+                    if r.flag {
+                        "kind: **linear** (computed from its contents) — every value must be consumed exactly once"
+                    } else {
+                        "kind: **free** — values may be copied and discarded implicitly"
+                    },
+                )?
+                if index.tool_text(ix, r.b).len > 0 { note(&mut notes, index.tool_text(ix, r.b))? }
+                note(&mut notes, "made by `")?
+                add(&mut notes, ix.name(d))?
+                add(&mut notes, "` (a type constructor)")?
+            } else {
+                // A call of a function with comptime parameters: the instance it calls (D-142).
+                note(&mut notes, "instance of `")?
+                add(&mut notes, ix.name(d))?
+                add(&mut notes, "` (comptime parameters bound)")?
+            }
+            hover_markdown(index.tool_text(ix, r.a), notes.as_slice(), ix.doc(d), md)?
+            return Ok()
+        }
+    }
+    defer var pre = md.new_like()
+    let vu = index.tool_at(ix, index.TL_VIEW, s, e)
+    if vu != NONE {
+        // A member used through a view (D-204).
+        let r = *ix.tools.get(vu as usize)?
+        add(
+            &mut pre,
+            if x.kind == index.K_ASSOC_CONST {
+                "read from the function table"
+            } else {
+                "dynamic call through the function table"
+            },
+        )?
+        add(&mut pre, " of `")?
+        add(&mut pre, index.tool_text(ix, r.a))?
+        add(&mut pre, "`")?
+    }
+    let lu = index.tool_at(ix, index.TL_LDYN, s, e)
+    if lu != NONE {
+        let r = *ix.tools.get(lu as usize)?
+        if index.tool_text(ix, r.c).len > 0 {
+            // A consuming call through a `linear dyn` (D-238).
+            note(&mut pre, "consumes `")?
+            add(&mut pre, receiver_text(text, s))?
+            add(&mut pre, "`: unboxes through the function table of `")?
+            add(&mut pre, index.tool_text(ix, r.a))?
+            add(&mut pre, "`")?
+        }
+    }
+    if index.in_untaken(ix, s) {
+        // Name-resolved but not type-checked (D-208).
+        note(&mut pre, "untaken `comptime if` branch: not type-checked")?
+    }
+    defer var post = md.new_like()
+    if index.is_fn_kind(x.kind) and is_generic_def(an, ix, d) { instance_notes(ix, d, &mut post)? }
+    if index.is_fn_kind(x.kind) and not is_generic_def(an, ix, d) {
+        escape_notes(an, &x, &mut post)?
+    }
+    let type_param = x.kind == index.K_PARAM and (x.constraint != NONE or x.type_param)
+    if x.kind == index.K_PARAM and not type_param and x.file == ix.file {
+        if index.fn_at(ix, x.name_start) is Some(fr) and
+            fr.fn_def != NONE and
+            not is_generic_def(an, ix, fr.fn_def) {
+            param_escape_note(an, ix, fr.fn_def, ix.name(d), &mut post)?
+        }
+    }
+    if index.is_local_kind(x.kind) and
+        not type_param and
+        index.fn_at(ix, s) is Some(fr) and
+        fr.fn_def != NONE {
+        for r in ix.tools.as_slice() {
+            if r.kind == index.TL_BODY_INSTANCE and r.start == fr.fn_def {
+                note(&mut post, "in instance `")?
+                add(&mut post, index.tool_text(ix, r.a))?
+                add(&mut post, "`")?
+                break
+            }
+        }
+    }
+    def_hover_pre(an, ix, d, pre.as_slice(), post.as_slice(), md)?
+    Ok()
+}
+
+pub fn hover(an: &Analysis, li: &LineIndex, text: []u8, off: u32, out: &mut List(u8)) Abort!void {
+    let ix = &an.ix
+    defer var md = out.new_like()
+    if feature_hover(an, li, text, off, out)? { return Ok() }
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_MACRO and r.start <= off and off < r.end {
+            macro_hover(ix, r, macro_doc(ix, r), &mut md)?
+            put_hover(md.as_slice(), li, text, r.start, r.end, out)?
+            return Ok()
+        }
+    }
+    if attribute_at(text, off) is Some((s, e, sig, doc)) {
+        hover_markdown(sig, doc, None, &mut md)?
+        put_hover(md.as_slice(), li, text, s, e, out)?
+        return Ok()
+    }
+    if unit_symbol_hover(text, off, &mut md)? is Some((s, e)) {
+        put_hover(md.as_slice(), li, text, s, e, out)?
+        return Ok()
+    }
+    let bi = index.builtin_at(ix, off)
+    if bi != NONE {
+        let b = *ix.builtins.get(bi as usize)?
+        let n = *get_node(&an.res.ast, b.node)?
+        let nm = match n.kind { Kind.BuiltinCall(bc) => an.res.ast.name(bc.name), _ => "" }
+        if nm == "embed_file" {
+            embed_hover(an, ix, b, &mut md)?
+            put_hover(md.as_slice(), li, text, b.start, b.name_end, out)?
+            return Ok()
+        }
+        if nm == "embed_dir" {
+            embed_dir_hover(an, b, &mut md)?
+            put_hover(md.as_slice(), li, text, b.start, b.name_end, out)?
+            return Ok()
+        }
+        let tu = if nm == "type_of" {
+            index.tool_at(ix, index.TL_TYPE_USE, b.start, b.end)
+        } else {
+            NONE
+        }
+        if tu != NONE {
+            // `@type_of(e)`: the type it names (D-249).
+            let r = *ix.tools.get(tu as usize)?
+            errdefer var code = List(u8).init(md.alloc)
+            add(&mut code, "type ")?
+            add(&mut code, index.tool_text(ix, r.a))?
+            hover_markdown(
+                code.as_slice(),
+                "`@type_of(e)`: the type of `e`, checked without evaluating it (nothing is moved or borrowed)",
+                None,
+                &mut md,
+            )?
+            code.deinit()
+            put_hover(md.as_slice(), li, text, b.start, b.name_end, out)?
+            return Ok()
+        }
+        if nm == "This" or nm == "compile_error" {
+            this_or_error_hover(an, ix, b, nm == "This", &mut md)?
+            put_hover(
+                md.as_slice(),
+                li,
+                text,
+                b.start,
+                if nm == "This" { b.end } else { b.name_end },
+                out,
+            )?
+            return Ok()
+        }
+    }
+    for r in ix.tools.as_slice() {
+        if r.kind == index.TL_REFLECT and r.start <= off and off <= r.end {
+            reflect_hover(ix, r, &mut md)?
+            put_hover(md.as_slice(), li, text, r.start, r.end, out)?
+            return Ok()
+        }
+    }
+    let oi0 = index.op_at(ix, off)
+    if oi0 != NONE {
+        let o = *ix.ops.get(oi0 as usize)?
+        if o.pipe {
+            pipe_hover(an, ix, text, oi0, o, &mut md)?
+        } else {
+            coalesce_hover(an, ix, o, &mut md)?
+        }
+        put_hover(md.as_slice(), li, text, o.start, o.end, out)?
+        return Ok()
+    }
+    let fi = index_link.for_at(ix, off)
+    if fi != NONE {
+        let r = *ix.fors.get(fi as usize)?
+        for_hover(an, ix, text, r, &mut md)?
+        let (s, e) = if r.kw_s <= off and off <= r.kw_e {
+            (r.kw_s, r.kw_e)
+        } else {
+            (r.in_s, r.in_e)
+        }
+        put_hover(md.as_slice(), li, text, s, e, out)?
+        return Ok()
+    }
+    let qi = index.try_at(ix, off)
+    if qi != NONE {
+        let q = *ix.tries.get(qi as usize)?
+        try_hover(an, ix, qi, after_for_word(text, q.start), &mut md)?
+        put_hover(md.as_slice(), li, text, q.start, q.end, out)?
+        return Ok()
+    }
+    let ti = index.topic_at(ix, off)
+    if ti != NONE {
+        let t = *ix.topics.get(ti as usize)?
+        topic_hover(an, ix, text, t, &mut md)?
+        put_hover(md.as_slice(), li, text, t.start, t.end, out)?
+        return Ok()
+    }
+    for ed in ix.errdefers.as_slice() {
+        if ed.start <= off and off <= ed.end {
+            errdefer_hover(ix, ed, &mut md)?
+            put_hover(md.as_slice(), li, text, ed.start, ed.end, out)?
+            return Ok()
+        }
+    }
+    if conversion_at(ix, text, off, &mut md)? is Some((s, e)) {
+        put_hover(md.as_slice(), li, text, s, e, out)?
+        return Ok()
+    }
+    let oi = index.occurrence_at(ix, off)
+    if oi == NONE {
+        if vector_member_at(an, ix, text, off, &mut md)? is Some((s, e)) {
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+        if family_hover(an, ix, text, off, &mut md)? is Some((s, e)) {
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+        if builtin_method_at(text, off) is Some((s, e, sig, doc)) {
+            hover_markdown(sig, doc, None, &mut md)?
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+    }
+    // A call of a member of a constructed type (`mem.Box(u32).new(a, 7)`): the instance's type below, not the
+    // declaration's `T`; references and rename still follow the occurrence.
+    let instance_call = oi != NONE and
+        is_constructed_member_use(ix, text, *ix.occs.get(oi as usize)?) and
+        index.type_at(ix, off).is_some()
+    if oi != NONE and not instance_call {
+        let o = *ix.occs.get(oi as usize)?
+        occ_hover(an, ix, text, o.start, o.end, follow(ix, o.def), &mut md)?
+        put_hover(md.as_slice(), li, text, o.start, o.end, out)?
+        return Ok()
+    }
+    if word_at(text, off) is Some((s, e)) {
+        let w = text.slice(s as usize, e as usize) ?? ""
+        if is_primitive(w) and not in_comment_or_string(text, off) {
+            primitive_hover(w, &mut md)?
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+        // A soft built-in type of macros, named where no declaration of
+        // the name exists (that one would have an occurrence; D-170).
+        if meta_doc(w) is Some(doc) and not in_comment_or_string(text, off) {
+            meta_hover(w, doc, &mut md)?
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+        // The built-in type constructor (phase 5.3, spec 3.6), named where
+        // no declaration of the name exists (a user `Vector` shadows it).
+        if w == "Vector" and not in_comment_or_string(text, off) {
+            errdefer var nt = List(u8).init(md.alloc)
+            add(
+                &mut nt,
+                "built-in type constructor: `N` lanes of an integer, float or `bool` type `T` ",
+            )?
+            add(
+                &mut nt,
+                "(N a power of two, at most 512 bits; `bool` lanes make a mask) (spec 3.6)",
+            )?
+            note(&mut nt, "lane-wise operators, comparisons give masks, `v[i]` reads a lane")?
+            hover_markdown(
+                "fn Vector(comptime N: usize, comptime T: type) type",
+                nt.as_slice(),
+                None,
+                &mut md,
+            )?
+            nt.deinit()
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+    }
+    // A name that resolves to nothing has no type hover (sema's error type prints `void`).
+    // Nothing in an untaken `comptime if` branch has a type (phase 4i, D-208).
+    let typed: ?(u32, u32, TypeId, bool) = if index.in_untaken(ix, off) {
+        None
+    } else {
+        match index.type_at(ix, off) {
+            Some((s, e, ty, lin)) => if is_bare_ident(text, s, e) {
+                None
+            } else {
+                Some((s, e, ty, lin))
+            },
+            None => None,
+        }
+    }
+    if typed is Some((s, e, ty, lin)) {
+        defer var ts = out.new_like()
+        if write_type(an, ty, &mut ts)? {
+            errdefer var notes = out.new_like()
+            if lin { note(&mut notes, "linear value: must be consumed exactly once")? }
+            closure_signature_note(an, Some(ty), &mut notes)?
+            hex_bytes_note(text, s, e, &mut notes)?
+            if is_len_call(an, ix, text, s, e) {
+                note(&mut notes, "`x.len` on a container calls its `len()` method")?
+            }
+            if iter_rec(ix, index.TL_ITER_SPAN, s, e) is Some(r) {
+                // Inside an unrolled `comptime for` (phase 4c, D-156).
+                iterations_note(index.tool_text(ix, r.a), &mut notes)?
+                ts.clear()
+                join_types(index.tool_text(ix, r.a), &mut ts)?
+            }
+            hover_markdown(ts.as_slice(), notes.as_slice(), None, &mut md)?
+            notes.deinit()
+            put_hover(md.as_slice(), li, text, s, e, out)?
+            return Ok()
+        }
+    }
+    md.deinit()
+    add(out, "null")
+}

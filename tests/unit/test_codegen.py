@@ -1,4 +1,4 @@
-"""Unit tests for charmi0.codegen, charmi0.driver and the CLI (__main__).
+"""Unit tests for the Python codegen and driver and the CLI (__main__).
 
 CIR is built by hand with ``cir.FunctionBuilder``; programs are compiled,
 linked with the system C compiler and executed end to end.
@@ -31,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 class CodegenTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp(prefix="charmi0-test-")
+        self.tmp = tempfile.mkdtemp(prefix="charmc-test-")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)

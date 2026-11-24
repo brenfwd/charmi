@@ -228,7 +228,7 @@ not on others is an error, not a silent double release).
 
 ### E6. Never drop an error silently
 
-*Look for:* `let _ = xs.push(..)` / `let _ = s.extend_from_slice(..)` (96 in charmc, e.g. csyms.charmi:255-257,
+*Look for:* `let _ = xs.push(..)` / `let _ = s.extend_from_slice(..)` (96 in charmc, e.g. checkers/csyms.charmi:255-257,
 which then runs a command built from a possibly truncated argument).
 
 *Write:* `?` it, or handle it.  `_ = e` only where losing the error is correct, with a comment saying why (a
@@ -325,7 +325,7 @@ linear payload, name it and consume it: `let .Ok(c) = r else |other| { other.clo
 ### O3. Flatten nested matches: patterns nest
 
 *Look for:* a `match` inside a `Some(..)` arm with `None => {}` on both levels (charmc/src/checkers/borrow_fn.charmi:2200,
-driver.charmi:235, 755, 779, cli.charmi:1111).
+build/driver.charmi:235, 755, 779, cli.charmi:1111).
 
 *Write:* one `match` with a nested pattern, or a tuple scrutinee with or-patterns.  Struct patterns may omit fields.
 
@@ -455,7 +455,7 @@ pure ceremony at every use.
 ### L2. Borrow by default; take by value to consume or store
 
 *Look for:* `self: Self` / by-value parameters on functions that only read; copies of large records out of an arena
-just to read two fields (`let f = *(c.func(fid) ?? ..)`, borrow_fn.charmi:4172, copies a whole `CFunction`).
+just to read two fields (`let f = *(c.func(fid) ?? ..)`, checkers/borrow_fn.charmi:4172, copies a whole `CFunction`).
 
 *Write:* `&T` to read, `&mut T` to modify, `T` only to consume (release, store, return inside something).
 Receivers follow the same rule (A4).  Copy out of an arena only when you must mutate the arena while still using
@@ -467,7 +467,7 @@ the value.
 
 *Look for:* `mem.replace` swapping arenas into a context struct and back (55 in charmc: sema/run.charmi:656-686
 moves Diagnostics, Ast, Resolve, Types and the token arena into the `Checker` and, after the pass, back out with
-`ck.finish()` and seven more `mem.replace`; borrow_fn.charmi:4174, macros.charmi:3261).
+`ck.finish()` and seven more `mem.replace`; checkers/borrow_fn.charmi:4174, sema/macros.charmi:3261).
 
 *Write:* the context struct holds `&mut` references to what it works on.  It is a view (spec 4.4): it lives in the
 function that made it, which is all a pass needs.
@@ -577,8 +577,8 @@ lives no longer than the struct; ids when it outlives the call that made it.
 
 ### L6. Allocate with the allocator you were given; never `heap.page()` for scratch
 
-*Look for:* `List(..).init(heap.page())` in library or compiler code (764 in charmc, e.g. buildcache.charmi:262,
-csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
+*Look for:* `List(..).init(heap.page())` in library or compiler code (764 in charmc, e.g. build/buildcache.charmi:262,
+checkers/csyms.charmi:339); a `heap.Arena` holding data that is freed piecemeal.
 
 *Write:* take the allocator from what you already have: a parameter, the context (`ck.alloc`), or the container you
 are extending (std containers keep it in a read-only `pub alloc` field; `xs.new_like()` is an empty container of
@@ -619,7 +619,7 @@ impossible to run under a test's allocator.
 
 *Look for:* an integer `kind`/`tag`/`op`/`mode` field with `const X_FOO: u8 = n` constants (252 such fields, 251
 integer tag constants in charmc), fields used only by some kinds, `if c.kind == A {..} if c.kind == B or ..`
-chains, comments listing the codes (`// 0 lt, 1 le, 2 eq, 3 ne`, ranges_fn.charmi:4161; `leak_check: u8` "0 off,
+chains, comments listing the codes (`// 0 lt, 1 le, 2 eq, 3 ne`, checkers/ranges_fn.charmi:4161; `leak_check: u8` "0 off,
 1 on, 2 all", sema/run.charmi:694).
 
 ```charmi
@@ -713,7 +713,7 @@ field.
 ### D4. `?Id` for an absent id, never a sentinel
 
 *Look for:* `const NONE: u32 = 4294967295` sentinels (482 `== NONE` / `!= NONE` tests in charmc), with a doc
-comment saying "(`cir.NONE`: none)" (borrow.charmi:65 `origin: u32`).
+comment saying "(`cir.NONE`: none)" (checkers/borrow.charmi:65 `origin: u32`).
 
 *Write:* give the id type a niche (D5) and store `origin: ?LoanId`.  The niche makes `?LoanId` exactly as big as
 the sentinel was, so even a large, packed table has no reason to keep one.  The compiler then forces every
@@ -742,7 +742,7 @@ fallback); a forgotten `None` arm is a compile error.
 mints the id, `get(id)` needs no `as usize`, and passing a `TypeId` where a `FnId` is expected is a type error.
 
 ```charmi
-// before (charmc/src/middle/cir.charmi:851, ast.charmi:1266)
+// before (charmc/src/middle/cir.charmi:851, frontend/ast.charmi:1266)
 pub const FnId = u32
 pub fn func(self: &Self, f: FnId) ?&Function { self.functions.get(f as usize) }
 let id = u32.try_from(self.functions.len()) ?? return Err(Abort.Internal)
@@ -771,7 +771,7 @@ the value (spec/index.md §2.3 `Range`; `Stack.len: Range(usize, 0, 17)`).
 ### D7. Methods on small types; free functions over a shared state are fine
 
 *Look for:* `fn ct_size(c: CType)`, `fn scalar_size(c: CType)`, `fn elem_of(c: CType)` beside the type
-(cabi.charmi:56-80): free functions whose first parameter is the type, in the type's own module.
+(backend/cabi.charmi:56-80): free functions whose first parameter is the type, in the type's own module.
 
 *Write:* methods (`c.size()`), so they are found by completion and read as properties.  A large state that several
 modules work on (sema's `Checker`) is the exception: methods must be declared in the type's body, so the code that
@@ -868,7 +868,7 @@ ids.sort_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })?        // highes
 ids.sort_unstable_by_ctx(&scores, fn (s, a, b) { s.of(*a) > s.of(*b) })  // no allocation
 ```
 
-Before (charmc project.charmi `sort_texts`, an insertion sort written out because the comparison needs `ds`):
+Before (charmc build/project.charmi `sort_texts`, an insertion sort written out because the comparison needs `ds`):
 
 ```charmi
 var i: usize = 1
@@ -950,13 +950,13 @@ fn mismatch(msg: &mut String, ts: &Types, want: u32, got: u32) AllocError!void {
 *Why:* the message reads as the message; `fmt` checks the placeholders against the arguments at compile time; and
 `{:x}`, `{:>8}`, `{:.3}` replace the digit loops.  `[]u8` arguments print as text.
 
-Before (charmc llvmir.charmi `push_hex_width`, a digit loop and a padding loop into a `List(u8)`); after:
+Before (charmc backend/llvmir.charmi `push_hex_width`, a digit loop and a padding loop into a `List(u8)`); after:
 `fmt("{:0width$x}", v).append_to_bytes(s)?` (`{:0width$X}` for upper case).
 
 ### S2. Byte and character literals, never numeric codes
 
-*Look for:* `c == 95 or (c >= 65 and c <= 90)` (csyms.charmi:111), `.push(48)`, `== 58`, comments translating
-codes ("kind 40, 91 or 123", lexer.charmi:443): 318 `.push(<number>)` and about 390 comparisons with a printable
+*Look for:* `c == 95 or (c >= 65 and c <= 90)` (checkers/csyms.charmi:111), `.push(48)`, `== 58`, comments translating
+codes ("kind 40, 91 or 123", frontend/lexer.charmi:443): 318 `.push(<number>)` and about 390 comparisons with a printable
 ASCII code in charmc; `split(44)` in std/str.charmi:703.
 
 ```charmi
@@ -1199,7 +1199,7 @@ keyword (`mut_`, `struct_`).
 ### A5. Return values; append into a caller's buffer only to avoid an allocation
 
 *Look for:* `out: &mut T` parameters that are always fresh at the call site; `Abort!bool` plus an out-parameter
-message (`why: &mut List(u8)`, cheaders.charmi) where an error enum would do.
+message (`why: &mut List(u8)`, build/cheaders.charmi) where an error enum would do.
 
 *Write:* return the value (`AllocError!List(u32)`, E7).  An `append_to(&mut s)` / `write_to(w)` /
 `out: &mut List(T)` parameter is right when the caller accumulates many results into one buffer.
@@ -1207,7 +1207,7 @@ message (`why: &mut List(u8)`, cheaders.charmi) where an error enum would do.
 ### A6. Name your arguments: option structs and enums, not `bool`/`u8` positions
 
 *Look for:* functions with two or more `bool` parameters (`push_hex_width(s, v, width, upper: bool, zero: bool)`,
-llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
+backend/llvmir.charmi:2750) or a `u8` mode; call sites like `f(x, true, false, 2)`.
 
 *Write:* an enum per choice (`Case.Upper`) or a struct of named options with a constructor for the common case.
 A program's own options are such a struct too: `std.cli` reads it from the command line (`cli.parse(Config,
@@ -1300,7 +1300,7 @@ so each call ends in `?`.
 leak.
 
 *Look for:* `let alloc = heap.page()` in a test (0 of charmc's 73 tests take `(alloc: Allocator)`;
-backend.charmi:605).
+backend/llvm.charmi:605).
 
 ### T3. Test the boundaries the proofs depend on
 

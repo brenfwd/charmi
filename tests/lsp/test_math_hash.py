@@ -1,4 +1,4 @@
-"""The language server and phase 5g's std.math / std.hash
+"""The language server and std.math / std.hash
 , end to end over JSON-RPC: hover shows the `///` docs of
 `math.isqrt`, `float.sqrt` and `crc32.Crc32.update`; definition opens
 std/math.charmi and std/hash/crc32.charmi; completion after `import std.`

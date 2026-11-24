@@ -694,7 +694,7 @@ class Source(unittest.TestCase):
         with open(os.path.join(ROOT, "std/json/derive.charmi")) as fh:
             src = fh.read()
         n = len(re.findall(r"\bunsafe\b", src.replace("//", "\n//")))
-        self.assertLessEqual(n, 14)  # comptime string building + the erased decode root (D-382)
+        self.assertLessEqual(n, 14)  # comptime string building + the erased decode root
         for f in ("std/json.charmi", "std/json/write.charmi"):
             with open(os.path.join(ROOT, f)) as fh:
                 # std/json.charmi has exactly one: the `json.decode` expansion calling

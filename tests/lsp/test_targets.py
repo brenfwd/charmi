@@ -1,4 +1,4 @@
-"""The language server and phase 6h's targets, end
+"""The language server and targets, end
 to end over JSON-RPC: without `initializationOptions.target` the server
 checks for the host (hover on `target.os` shows `Linux` on this Linux
 host); with `target: "aarch64-apple-darwin"` the same document hovers as

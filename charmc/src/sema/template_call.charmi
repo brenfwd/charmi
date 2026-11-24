@@ -1,6 +1,6 @@
 // sema.template_call: a call of a function with `comptime` parameters
-// (charmi0 `BodyChecker.check_template_call`, spec 6.1 rule 1; D-142,
-// D-147, D-148): every comptime argument is one top-level evaluation, the
+// (the bootstrap `BodyChecker.check_template_call`, spec 6.1 rule 1)
+// every comptime argument is one top-level evaluation, the
 // values select or make the instance, whose run-time parameters take the
 // other arguments.
 
@@ -113,8 +113,8 @@ import support.ids.TypeId
 
 pub const NO_SPAN: Span = Span { file: 0, start: 0, end: 0, expansion: diagnostics.NONE }
 
-/// A call of a function with `comptime` parameters (spec 6.1 rule 1;
-/// D-142, D-147, D-148).
+/// A call of a function with `comptime` parameters (spec 6.1 rule 1)
+/// .
 pub fn check_template_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -125,7 +125,7 @@ pub fn check_template_call(
     template_call_from(ck, bc, e, sym, pre, None)
 }
 
-/// Whether `sym` is a method taking `comptime self: Self` (a method of a comptime-only value, D-3014).
+/// Whether `sym` is a method taking `comptime self: Self` (a method of a comptime-only value).
 pub fn comptime_self(ck: &Checker, sym: SymId) bool {
     let p = first_param(ck, sym) ?? return false
     p.is_comptime and ck.ast.names.get(p.name) == "self"
@@ -143,7 +143,7 @@ fn first_param(ck: &Checker, sym: SymId) ?ast.Param {
 }
 
 /// `recv.m(args)` for a `comptime self` method: the receiver expression is the comptime argument `self`, as in
-/// `T.m(recv, args)` (D-3014); `T.m(&recv, args)` for `comptime self: &Self` (D-3017).
+/// `T.m(recv, args)`; `T.m(&recv, args)` for `comptime self: &Self`.
 pub fn check_comptime_self_call(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -195,7 +195,7 @@ const Call = struct {
     mapped: bool,
     /// a source argument is a type: the call wrote its comptime arguments
     type_given: bool,
-    /// trailing parameters were left out and get their defaults once the instance is made (D-3061)
+    /// trailing parameters were left out and get their defaults once the instance is made
     defaulted: bool,
     runtime: List(ast.NodeId),
     prechecked: List(Prechecked),
@@ -206,7 +206,7 @@ const Call = struct {
     nbuf: List(u8),
     /// no comptime argument failed so far
     ok: bool,
-    /// a binding is a type with parameters, or an opaque pre-check value (D-148)
+    /// a binding is a type with parameters, or an opaque pre-check value
     opaque: bool,
     opaque_value: bool,
     /// bindings made so far
@@ -346,12 +346,10 @@ fn infer_runtime(
     prechecked: []Prechecked,
 ) Abort!void {
     for a in runtime {
-        var done = false
-        for p in prechecked {
-            if p.node.i == a.i { done = true }
+        // a closure taking its parameter types from the failed call would only add a T0003
+        if found_pre(prechecked, a).is_none() and not closure_needs_expected(ck, a) {
+            let _ = rc.expr_infer(ck, bc, a.i)?
         }
-        // a closure taking its parameter types from the failed call would only add a T0003 (D-2730)
-        if not done and not closure_needs_expected(ck, a) { let _ = rc.expr_infer(ck, bc, a.i)? }
     }
     Ok()
 }
@@ -393,66 +391,29 @@ fn enter_callee_scope(
     Ok(prev)
 }
 
+/// Checks a call of the template `c.sym`: maps the arguments to the parameters, binds the comptime ones, then
+/// makes the instance and emits the call.
 fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     let call_first = ck.ds.len()
     let call_errors = ck.ds.error_count()
-    var total = c.pre.len() +% c.args.len()
-    let np = c.params.len()
-    let has_rest = calls.rest_index(ck, c.sym).is_some()
-    if has_rest and not calls_args.rest_call_ok(ck, c.e.i, c.sym)? {
-        return expr.err_expr(&mut ck.hir, c.espan)
-    }
-    if has_rest and total +% 1 < np {
-        report_rest_arity(ck, c, total)?
-        return expr.err_expr(&mut ck.hir, c.espan)
-    }
-    infer_comptime_args(ck, bc, c)?
-    if c.mapped { total = c.argmap.len() }  // short of `np` when trailing defaults are left out
-    // Trailing parameters left out with defaults (D-3061) get them once the instance is made.
-    let defaults_from = consts.first_param_default(ck, c.sym, np.truncate(u32)) as usize
-    c.defaulted = not has_rest and total < np and total >= defaults_from
-    if total != np and not has_rest and not c.defaulted {
-        report_arity(ck, bc, c, total, defaults_from)?
-        return expr.err_expr(&mut ck.hir, c.espan)
-    }
-    if callee_unusable(ck, bc, c)? {
-        return expr.err_expr(&mut ck.hir, c.espan)
-    }
-    if not c.mapped { map_positionally(c)? }
-    if expr.in_comptime(&bc.ct) and
-        c.pre.len() == 0 and
-        spawn_dyn.dyn_callable(ck, c.sym)? and
-        ct_for.dyn_template_call(ck, bc, c.e, c.sym)? is Some(h) {
-        return Ok(h)
-    }
+    if map_call_args(ck, bc, c)? is Some(done) { return Ok(done) }
     bind_params(ck, bc, c)?
-    if not c.ok { return fail_call(ck, bc, c) }
     let ret_type = helpers.returns_type(&ck.ast, c.x.decl)
-    if c.opaque_value and (not bc.v.precheck or ret_type) {
-        // A type needs the value of a comptime value parameter, which the
-        // pre-check does not know: it cannot type this (D-148, D-199).
-        report_unknown_in_precheck(ck, c)?
-        return fail_call(ck, bc, c)
-    }
-    if not spawn_binds_ok(ck, c)? { return fail_call(ck, bc, c) }
+    if not bindings_usable(ck, bc, c, ret_type)? { return fail_call(ck, bc, c) }
     let display = joined(ck, c.fi.qual_name, &c.tx.shown)?
     let short = joined(ck, c.fi.qual_name, &c.tx.values)?
     if c.opaque and bc.v.precheck and not ret_type {
         if precheck_opaque_call(ck, bc, c, display, short)? is Some(o) { return Ok(o) }
     }
     if not calls_info.callee_features_ok(ck, bc, c.sym, c.espan, false, false)? {
-        return fail_call(ck, bc, c)  // T1006 (phase 5.3)
+        return fail_call(ck, bc, c)  // T1006
     }
     let inst = instantiate_callee(ck, bc, c, display, short)? ?? return fail_call(ck, bc, c)
     ct_for.record_instance_call(ck, c.e, c.d, &c.sigs, inst.hfn, c.sym)?
     let is_pending = bc.v.pending_call == Some(c.e.i)
     if not calls.ensure_signature_sets(ck, inst.sym, c.espan, is_pending)? {
-        for a in c.runtime.as_slice() {
-            if found_pre(&c.prechecked, a).is_none() {
-                let _ = coerce_borrow.arg_to(ck, bc, a.i, core.ERR)?
-            }
-        }
-        return expr.err_expr(&mut ck.hir, c.espan)
+        coerce_unchecked_to_err(ck, bc, c)?
+        return err_call(ck, c)
     }
     if c.d.is_unsafe { require_unsafe_callee(ck, bc, c)? }
     let (hparams, ret) = match ck.hir.func(inst.hfn) {
@@ -461,20 +422,80 @@ fn call_in(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!ExprId {
     }
     let ch = emit_call(ck, bc, c, inst, hparams, ret)?
     let comptime_only = state.fn_sema(ck, inst.sym).comptime_only
-    if comptime_only and not expr.in_comptime(&bc.ct) and is_code_type(&ck.ts, ret) {
-        macro_check.report_splice_later(ck, c.sym, c.espan)?  // spliced in 4f (D-170)
-        return expr.err_expr(&mut ck.hir, c.espan)
+    if not comptime_only or expr.in_comptime(&bc.ct) { return Ok(ch) }
+    if is_code_type(&ck.ts, ret) {
+        macro_check.report_splice_later(ck, c.sym, c.espan)?  // spliced in
+        return err_call(ck, c)
     }
-    if comptime_only and not expr.in_comptime(&bc.ct) {
-        return eval_comptime_only_call(ck, c, ch, display, call_first, call_errors)
-    }
-    Ok(ch)
+    eval_comptime_only_call(ck, c, ch, display, call_first, call_errors)
 }
 
-/// After an error: the run-time arguments are still checked, the call is an error expression.
+/// Maps the call's arguments to the callee's parameters, by inference or by position, after the arity and
+/// callee checks.  Returns the call's expression when it is settled here: an error, or a comptime call of a
+/// `dyn`-callable template.
+fn map_call_args(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!?ExprId {
+    var total = c.pre.len() +% c.args.len()
+    let np = c.params.len()
+    let has_rest = calls.rest_index(ck, c.sym).is_some()
+    if has_rest and not calls_args.rest_call_ok(ck, c.e.i, c.sym)? {
+        return Ok(Some(err_call(ck, c)?))
+    }
+    // The rest parameter may take no argument.
+    let fixed_params = np -% 1
+    if has_rest and total < fixed_params {
+        report_rest_arity(ck, c, total)?
+        return Ok(Some(err_call(ck, c)?))
+    }
+    infer_comptime_args(ck, bc, c)?
+    if c.mapped { total = c.argmap.len() }  // short of `np` when trailing defaults are left out
+    // Trailing parameters left out with defaults get them once the instance is made.
+    let defaults_from = consts.first_param_default(ck, c.sym, np.truncate(u32)) as usize
+    c.defaulted = not has_rest and total < np and total >= defaults_from
+    if total != np and not has_rest and not c.defaulted {
+        report_arity(ck, bc, c, total, defaults_from)?
+        return Ok(Some(err_call(ck, c)?))
+    }
+    if callee_unusable(ck, bc, c)? { return Ok(Some(err_call(ck, c)?)) }
+    if not c.mapped { map_positionally(c)? }
+    if expr.in_comptime(&bc.ct) and
+        c.pre.len() == 0 and
+        spawn_dyn.dyn_callable(ck, c.sym)? and
+        ct_for.dyn_template_call(ck, bc, c.e, c.sym)? is Some(h) {
+        return Ok(Some(h))
+    }
+    Ok(None)
+}
+
+/// The comptime parameters are bound well enough to make an instance; reports why not otherwise.
+fn bindings_usable(ck: &mut Checker, bc: &mut BodyChecker, c: &Call, ret_type: bool) Abort!bool {
+    if not c.ok { return Ok(false) }
+    if c.opaque_value and (not bc.v.precheck or ret_type) {
+        // A type needs the value of a comptime value parameter, which the
+        // pre-check does not know: it cannot type this.
+        report_unknown_in_precheck(ck, c)?
+        return Ok(false)
+    }
+    spawn_binds_ok(ck, c)
+}
+
+/// The run-time arguments not checked yet, checked against the error type (the callee's signature failed).
+fn coerce_unchecked_to_err(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!void {
+    for a in c.runtime.as_slice() {
+        if found_pre(&c.prechecked, a).is_none() {
+            let _ = coerce_borrow.arg_to(ck, bc, a.i, core.ERR)?
+        }
+    }
+    Ok()
+}
+
+/// The error expression standing for the call `c`.
+fn err_call(ck: &mut Checker, c: &Call) Abort!ExprId {
+    expr.err_expr(&mut ck.hir, c.espan)
+}
+
 fn fail_call(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!ExprId {
     infer_runtime(ck, bc, &c.runtime, &c.prechecked)?
-    expr.err_expr(&mut ck.hir, c.espan)
+    err_call(ck, c)
 }
 
 /// T0101 for a callee with a rest parameter given too few arguments.
@@ -500,8 +521,8 @@ fn report_rest_arity(ck: &mut Checker, c: &Call, total: usize) Abort!void {
     error_full(ck, "T0101", msg, Some(c.espan), label, &[], &[], Some(help))
 }
 
-/// Maps the comptime arguments by inference (D-351, D-1833), then with trailing defaults left out too
-/// (D-3061): `genb(v)` for `fn genb(comptime T: type, a: T, b: T = 3)`, the fewest first.  Sets `c.mapped`
+/// Maps the comptime arguments by inference, then with trailing defaults left out too
+/// `genb(v)` for `fn genb(comptime T: type, a: T, b: T = 3)`, the fewest first.  Sets `c.mapped`
 /// and `c.type_given`.
 fn infer_comptime_args(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call) Abort!void {
     var dropped: usize = 0
@@ -587,7 +608,7 @@ fn report_arity(
 /// arguments are only inferred.  Whether so.
 fn callee_unusable(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!bool {
     if state.fn_sema(ck, c.sym).body_errors {
-        // Its declaration (I0002) or its definition check (D-170) was
+        // Its declaration (I0002) or its definition check was
         // reported: nothing more, not even its arguments.
         if not macro_util.code_template_decl(&ck.ast, &c.d)? {
             variants.infer_unused_args(ck, bc, c.cargs)?
@@ -595,7 +616,7 @@ fn callee_unusable(ck: &mut Checker, bc: &mut BodyChecker, c: &Call) Abort!bool 
         return Ok(true)
     }
     // A constrained generic is checked at its definition before any
-    // instance; after an error there its calls make none (phase 4g, D-196).
+    // instance; after an error there its calls make none.
     generics.ensure_definition_checked(ck, c.sym)?
     if state.fsema(ck, c.sym).defn_failed {
         variants.infer_unused_args(ck, bc, c.cargs)?
@@ -667,7 +688,7 @@ fn bind_param(ck: &mut Checker, bc: &mut BodyChecker, c: &mut Call, i: usize) Ab
     bind_comptime_arg(ck, bc, c, i, p, a, from_default)
 }
 
-/// The variadic code parameter (spec 6.4; D-292): the remaining arguments as code, never evaluated here.
+/// The variadic code parameter (spec 6.4): the remaining arguments as code, never evaluated here.
 fn bind_rest_param(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -701,8 +722,8 @@ fn bind_rest_param(
     c.sigs.push(sig_part(ck, &mut c.tx, &c.nbuf, rty, v, false)?)
 }
 
-/// `comptime T: type` left out (D-351, D-1833): bound to the type its source arguments gave (`infer_type_args`,
-/// before the arity check); a closure bound's closure is checked here (D-2690).
+/// `comptime T: type` left out: bound to the type its source arguments gave (`infer_type_args`,
+/// before the arity check); a closure bound's closure is checked here.
 fn bind_left_out_type(
     ck: &mut Checker,
     bc: &mut BodyChecker,
@@ -759,7 +780,7 @@ fn bind_left_out_type(
 const ParamType = struct {
     /// the type of the argument's value (`type` for a closure bound)
     ty: TypeId,
-    /// a closure bound (D-2690) given explicitly takes a type (`once(@type_of(c), c)`), checked against it
+    /// a closure bound given explicitly takes a type (`once(@type_of(c), c)`), checked against it
     bound: ?TypeId,
     cons: ?TypeId,
 }
@@ -777,8 +798,8 @@ fn eval_param_type(
     let key = (c.sym, i.truncate(u32))
     if ck.insts.param_types_evaluating.contains(&key) {
         // The type of this comptime parameter calls the function itself
-        // (`fn L(comptime T: L(u8))`): it can never be known (T0002,
-        // D-143, D-153).
+        // (`fn L(comptime T: L(u8))`): it can never be known (T0002)
+        // .
         sig_cycle(ck, c.sym, c.fi.qual_name, p, c.x.name_span)?
         let _ = rc.expr_infer(ck, bc, a.i)?
         c.ok = false
@@ -792,7 +813,7 @@ fn eval_param_type(
     let pr = if is_bound {
         closure_bound_type_in(ck, p.ty, c.owner, c.pscope)
     } else {
-        comptime_param_type_in(ck, p.ty, c.owner, c.pscope)  // `comptime W: Writer` (4g)
+        comptime_param_type_in(ck, p.ty, c.owner, c.pscope)  // `comptime W: Writer`
     }
     leave(ck, prev)
     let _ = ck.insts.param_types_evaluating().remove(&key)
@@ -907,7 +928,7 @@ fn bind_comptime_arg(
             return Ok()
         }
         if type_parts(&ck.ts, t, types.MAX_TYPE_PARTS)? > types.MAX_TYPE_PARTS {
-            templates.type_too_large(ck, t, asp)?  // D-153
+            templates.type_too_large(ck, t, asp)?  //
             c.ok = false
             return Ok()
         }
@@ -928,7 +949,7 @@ fn bind_comptime_arg(
     let v = value_of(res.value)
     add_texts(ck, &mut c.tx, c.nb, &c.nbuf, v, res.ty)?
     c.nb +%= 1
-    // `comptime NAME: PTY = DISPLAY` (charmi0's arg_texts[2], unclipped)
+    // `comptime NAME: PTY = DISPLAY` (the bootstrap's arg_texts[2], unclipped)
     defer var sb = List(u8).init(ck.alloc)
     put(&mut sb, "comptime ")?
     put(&mut sb, &c.nbuf)?
@@ -939,8 +960,8 @@ fn bind_comptime_arg(
     c.sigs.push(ck.ds.text(&sb)?)
 }
 
-/// An opaque comptime value of the pre-check (D-148), bound as such: the instance is a pre-check one,
-/// signature only (D-199).
+/// An opaque comptime value of the pre-check, bound as such: the instance is a pre-check one,
+/// signature only.
 fn bind_opaque_arg(
     ck: &mut Checker,
     c: &mut Call,
@@ -993,7 +1014,7 @@ fn report_unknown_in_precheck(ck: &mut Checker, c: &Call) Abort!void {
     er
 }
 
-/// A `@spawn`-attributed callee's closure is checked against the comptime bindings (phase 8q); whether it
+/// A `@spawn`-attributed callee's closure is checked against the comptime bindings; whether it
 /// passes (and whether there is nothing to check).
 fn spawn_binds_ok(ck: &mut Checker, c: &Call) Abort!bool {
     defer var kb = List(u8).init(ck.alloc)
@@ -1031,7 +1052,7 @@ fn spawn_binds_ok(ck: &mut Checker, c: &Call) Abort!bool {
 }
 
 /// The generic pre-check: a generic called with a type parameter gets a signature-only instance, so its result
-/// has its declared type; a signature the pre-check cannot make makes the call opaque (D-148), which is the
+/// has its declared type; a signature the pre-check cannot make makes the call opaque, which is the
 /// returned expression.
 fn precheck_opaque_call(
     ck: &mut Checker,
@@ -1207,7 +1228,7 @@ fn eval_comptime_only_call(
     say(ck, "`")?
     let what = take(ck)?
     let res2 = helpers.finish_comptime(ck, ch, call_first, call_errors, c.espan, what)?
-    if not res2.ok { return expr.err_expr(&mut ck.hir, c.espan) }
+    if not res2.ok { return err_call(ck, c) }
     say(ck, "the result of `")?
     say_text(ck, display)?
     say(ck, "`")?
@@ -1251,7 +1272,7 @@ fn joined(ck: &mut Checker, qual: Text, parts: []u8) Abort!Text {
 }
 
 /// T0002 once per function: a comptime parameter's type calls the function
-/// itself (D-143, D-153).
+/// itself.
 fn sig_cycle(ck: &mut Checker, sym: SymId, qual: Text, p: ast.Param, name_span: Span) Abort!void {
     if ck.insts.sig_cycles.contains(&sym) { return Ok() }
     if ck.insts.sig_cycles.insert(sym) is Err(_) {
@@ -1303,7 +1324,7 @@ pub fn comptime_param_type_in(
     Ok((pt.ty, pt.constraint))
 }
 
-/// A closure bound's type (D-2690), whose result may be `_`: the closure's own (`fn(&mut T) _`, D-3031).
+/// A closure bound's type, whose result may be `_`: the closure's own (`fn(&mut T) _`).
 pub fn closure_bound_type_in(
     ck: &mut Checker,
     ty: ast.NodeId,
@@ -1316,10 +1337,10 @@ pub fn closure_bound_type_in(
     r
 }
 
-// ---- from sema.stub8s (8zb) ----
+// ---- from sema.stub8s ----
 
-// TEMP(8s): the comptime binds of a call as (name, kind, type, int value)
-// for `check_spawn_closure` (8q's binds; `kind` 0 type, 1 int, 2 other).
+// the comptime binds of a call as (name, kind, type, int value)
+// for `check_spawn_closure` (the binds; `kind` 0 type, 1 int, 2 other).
 pub const SpawnBind = struct {
     pub name: Text,
     pub kind: u8,

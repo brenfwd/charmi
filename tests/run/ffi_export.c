@@ -1,4 +1,4 @@
-// C side of ffi_export.charmi (phase 6a, D-335, D-336): C calls `@export`
+// C side of ffi_export.charmi: C calls `@export`
 // functions directly, through a pointer, and from a thread C creates.
 #include <pthread.h>
 #include <stdint.h>

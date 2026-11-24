@@ -24,7 +24,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-MIN_PREFIX = 8  # `charmi toolchain show` prints 12 digits; a pin is 8 to 64 (D-2099)
+MIN_PREFIX = 8  # `charmi toolchain show` prints 12 digits; a pin is 8 to 64
 
 
 def index_path() -> str:

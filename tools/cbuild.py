@@ -23,7 +23,7 @@ sys.path.insert(0, HERE)
 import _common  # noqa: E402
 import staticlink  # noqa: E402  (tools/staticlink.py, stdlib only)
 
-# The triple the objects of each architecture are compiled for (the `-llvm` environment of D-447).
+# The triple the objects of each architecture are compiled for (the `-llvm` environment of static builds).
 TRIPLE = {"x86_64": "x86_64-unknown-linux-llvm", "aarch64": "aarch64-unknown-linux-llvm"}
 
 # `SOURCE_DATE_EPOCH` makes `buildinf.h`'s date, and so the archive, the same

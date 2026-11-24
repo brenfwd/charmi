@@ -511,7 +511,7 @@ def main(argv: list[str]) -> int:
             if (ver[0], ver[1]) != want:
                 print(f"llvm: {config} is LLVM {ver[0]}.{ver[1]}.{ver[2]}, not {want[0]}.{want[1]}", file=sys.stderr)
                 return 1
-            note = " (fallback, D-470)" if fallback_wanted() else ""
+            note = " (fallback)" if fallback_wanted() else ""
             print(f"llvm: LLVM {ver[0]}.{ver[1]}.{ver[2]} ({config}){note}")
             return 0
         words = charmc_words(link_words(config, link), link)

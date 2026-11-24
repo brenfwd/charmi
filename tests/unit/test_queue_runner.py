@@ -133,6 +133,11 @@ class TrainTest(unittest.TestCase):
             patch = mock.patch.object(qr, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        # The merge drivers go into the test clone's config, never the live clone's: writing that one raced other
+        # agents' git commands for .git/config.lock (4 errors in the 2026-11-24 train).
+        drivers = mock.patch.object(qr.merge_drivers, "COORD_DIR", self.main)
+        drivers.start()
+        self.addCleanup(drivers.stop)
         self.worktree = qr.ensure_worktree(self.main)
         self.steps = FakeSteps(self.worktree)
         self.set_evict(False)  # the fixer path; the eviction tests turn it on

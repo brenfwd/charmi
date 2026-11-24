@@ -139,7 +139,7 @@ def export(work: str, base: str) -> None:
             f.write("# llvm-project main " + base[:12] + " (" + date + "; tools/llvm_libc_build.py LLVM_COMMIT) "
                     + rel + " (Apache-2.0 WITH\n")
             f.write("# LLVM-exception), one `libc.src.<header>.<name>` per line, sorted; the input of\n")
-            f.write("# tests/unit/test_static.py's coverage tests (decisions D-450, D-454).\n")
+            f.write("# tests/unit/test_static.py's coverage tests.\n")
             f.write("".join(n + "\n" for n in names))
     sys.stdout.write("llvm_libc_bump: pinned " + base + " (" + date + ", LLVM " + version_of(work) + "), "
                      + str(len(b.patch_files())) + " patches; now build both architectures, run --check-malloc on each"

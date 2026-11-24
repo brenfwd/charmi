@@ -1,0 +1,472 @@
+import build.driver.path_ops
+import build.project.manifest_read
+import build.project.root_search
+import build.workspace
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+import fmt.cli
+// actions_json: split from actions.charmi.
+import lsp.actions.Action
+import lsp.actions.Actions
+import lsp.actions.CARRIAGE_RETURN
+import lsp.actions.CodeCount
+import lsp.actions.LineEdit
+import lsp.actions.NEWLINE
+import lsp.actions.Reanalyze
+import lsp.actions.SLASH
+import lsp.actions.add
+import lsp.actions.byte
+import lsp.actions.collect
+import lsp.actions.edited_passes
+import lsp.actions.eq
+import lsp.actions.error_counts
+import lsp.actions.format_action_text
+import lsp.actions.formatted_line_edits
+import lsp.actions.passes
+import lsp.actions.published
+import lsp.actions.ran_linearity
+import lsp.actions.u32_of
+import lsp.actions.with_message
+import lsp.analysis
+import lsp.analysis.Analysis
+import lsp.jsonrpc
+import std.collections.List
+import std.env.Env
+import std.mem
+
+/// At most this many fixes are applied to one file (each is followed by an
+/// analysis of the whole file).
+pub const MAX_FIXES: u32 = 200
+
+/// Whether quick fix `a` is machine-applicable (D-1860 (5), D-2551), given
+/// `passing`, how many fixes of its diagnostic pass their check: it writes no
+/// placeholder (D-1864), is not marked maybe-incorrect, and is the only fix of
+/// its diagnostic that passes (one release method, one obvious edit).  The
+/// one definition behind the language server's `isPreferred`,
+/// `--error-format=json`'s `MachineApplicable` and `charmc fix`.
+pub fn machine_applicable_fix(a: &Action, passing: u32) bool {
+    a.diag != NONE and not a.placeholders and not a.maybe_incorrect and passing == 1
+}
+
+/// Whether `acts.acts[k]` could be machine-applicable (before its check) and
+/// no earlier fix of its diagnostic could.
+pub fn first_candidate(acts: &Actions, k: usize) bool {
+    let a = *(acts.acts.get(k) ?? return false)
+    if not machine_applicable_fix(&a, 1) { return false }
+    for i in 0..k {
+        if acts.acts.get(i) is Some(b) and b.diag == a.diag and machine_applicable_fix(b, 1) {
+            return false
+        }
+    }
+    true
+}
+
+/// The fix of diagnostic `diag` that passes its check when exactly one does.
+pub fn only_passing_fix(
+    env: &Env,
+    an: &Analysis,
+    how: &Reanalyze,
+    before: []CodeCount,
+    before_lin: bool,
+    acts: &Actions,
+    diag: u32,
+    text: []u8,
+) Abort!?usize {
+    var found: ?usize = None
+    for k in 0..acts.acts.len() {
+        let a = acts.acts[k]
+        if a.diag == diag and passes(env, an, how, before, before_lin, acts, &a, text)? {
+            if found.is_some() { return Ok(None) }
+            found = Some(k)
+        }
+    }
+    Ok(found)
+}
+
+/// The first machine-applicable fix of `acts` (on `text`, analysed as `an`):
+/// every fix of a diagnostic with a candidate is checked, so a candidate
+/// beside a second passing fix is a choice, as in the language server.
+pub fn machine_applicable(
+    env: &Env,
+    an: &Analysis,
+    how: &Reanalyze,
+    before: []CodeCount,
+    before_lin: bool,
+    acts: &Actions,
+    text: []u8,
+) Abort!?usize {
+    for k in 0..acts.acts.len() {
+        let diag = acts.acts[k].diag
+        if first_candidate(acts, k) {
+            let only = only_passing_fix(env, an, how, before, before_lin, acts, diag, text)?
+            if only is Some(j) and acts.acts.get(j) is Some(a) and machine_applicable_fix(a, 1) {
+                return Ok(Some(j))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `text` of the file `path` with every machine-applicable fix applied, one
+/// at a time and re-analysed after each, into `out`; the number applied.
+pub fn fix_text(
+    env: &Env,
+    alloc: mem.Allocator,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!u32 {
+    out.clear()
+    add(out, text)?
+    let how = Reanalyze { srv: None, doc: 0, path: path }
+    var applied: u32 = 0
+    defer var next = List(u8).init(alloc)
+    while applied < MAX_FIXES {
+        errdefer var an = Analysis.init(alloc)
+        analysis.analyze(env, &mut an, path, &out, None)?
+        errdefer var acts = Actions.init(alloc)
+        collect(env, &an, &out, 0, u32_of(out.len()), &mut acts)?
+        errdefer var before = List(CodeCount).init(alloc)
+        error_counts(&an, &mut before)?
+        let pick = machine_applicable(
+            env,
+            &an,
+            &how,
+            before.as_slice(),
+            ran_linearity(&an),
+            &acts,
+            out.as_slice(),
+        )?
+        if pick is Some(k) and acts.acts.get(k) is Some(a) {
+            let _ = format_action_text(alloc, &out, path, &acts, a, &mut next)?
+            out.clear()
+            add(out, &next)?
+            applied +%= 1
+        }
+        before.deinit()
+        acts.deinit()
+        an.deinit()
+        if pick.is_none() { break }
+    }
+    Ok(applied)
+}
+
+/// Per-file analysis and candidate action cache used while streaming
+/// `--error-format=json` diagnostics.
+pub const JsonFixCache = linear struct {
+    alloc: mem.Allocator,
+    file_id: u32,
+    path: List(u8),
+    an: Analysis,
+    acts: Actions,
+    before: List(CodeCount),
+    before_lin: bool,
+    /// `crlf_newlines` of the file (its edits' offsets are the file's bytes).
+    crlf: List(u32),
+
+    pub fn init(alloc: mem.Allocator) JsonFixCache {
+        JsonFixCache {
+            alloc: alloc,
+            file_id: NONE,
+            path: List(u8).init(alloc),
+            an: Analysis.init(alloc),
+            acts: Actions.init(alloc),
+            before: List(CodeCount).init(alloc),
+            before_lin: false,
+            crlf: List(u32).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let JsonFixCache { alloc: _, file_id: _, path, an, acts, before, before_lin: _, crlf } =
+            self
+        crlf.deinit()
+        path.deinit()
+        an.deinit()
+        acts.deinit()
+        before.deinit()
+    }
+}
+
+pub fn prepare_json_cache(
+    env: &Env,
+    ds: &Diagnostics,
+    file_id: u32,
+    cache: &mut JsonFixCache,
+) Abort!bool {
+    let text = ds.file_text(file_id)
+    let path = ds.file_path(file_id)
+    if text.len == 0 or path.len == 0 { return Ok(false) }
+    if cache.file_id == file_id { return Ok(true) }
+    cache.file_id = file_id
+    cache.path.clear()
+    add(&mut cache.path, path)?
+    mem.replace(&mut cache.acts, Actions.init(cache.alloc)).deinit()
+    mem.replace(&mut cache.an, Analysis.init(cache.alloc)).deinit()
+    cache.before.clear()
+    analysis.analyze(env, &mut cache.an, path, text, None)?
+    collect(env, &cache.an, text, 0, u32_of(text.len), &mut cache.acts)?
+    error_counts(&cache.an, &mut cache.before)?
+    cache.before_lin = ran_linearity(&cache.an)
+    crlf_newlines(env, path, &mut cache.crlf)?
+    Ok(true)
+}
+
+pub fn match_cached_diag(ds: &Diagnostics, diag_id: u32, an: &Analysis) u32 {
+    let d = *(ds.get(diag_id) ?? return NONE)
+    if not d.has_span { return NONE }
+    let msg = ds.get_text(d.message)
+    var i: u32 = 0
+    while i < published(an) {
+        let cid = an.ds.item(i)
+        i +%= 1
+        let cd = *(an.ds.get(cid) ?? continue)
+        if cd.has_span and
+            eq(&cd.code, &d.code) and
+            cd.span.start == d.span.start and
+            cd.span.end == d.span.end and
+            eq(an.ds.get_text(cd.message), msg) {
+            return cid
+        }
+    }
+    NONE
+}
+
+pub fn put_formatted_json_edits(
+    alloc: mem.Allocator,
+    path: []u8,
+    crlf: []u32,
+    text: []u8,
+    edited: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    defer var edits = List(LineEdit).init(alloc)
+    formatted_line_edits(alloc, text, edited, &mut edits)?
+    var first = true
+    for e in edits.as_slice() {
+        if not first { add(out, ",")? }
+        first = false
+        put_json_edit(
+            path,
+            crlf,
+            e.start,
+            e.end,
+            edited.slice(e.from as usize, e.to as usize) ?? "",
+            out,
+        )?
+    }
+    Ok()
+}
+
+/// The offset in the file's bytes of offset `k` of its text as the compiler reads it, in which each
+/// `\r\n` is one `\n` (`inputs.read_text`); `crlf`: those `\n`s, ascending.
+pub fn raw_offset(crlf: []u32, k: u32) u32 {
+    var n: u32 = 0
+    for p in crlf {
+        if p >= k { break }
+        n +%= 1
+    }
+    k +% n
+}
+
+/// The `\n`s of the compiler's text of `path` that are `\r\n` in the file, into `out`.
+pub fn crlf_newlines(env: &Env, path: []u8, out: &mut List(u32)) Abort!void {
+    out.clear()
+    defer var raw = List(u8).init(out.alloc)
+    if env.fs().read_into(path, &mut raw).is_err() { return Ok() }
+    var removed: u32 = 0
+    var k: usize = 0
+    while k +% 1 < raw.len() {
+        if byte(&raw, k) == CARRIAGE_RETURN and byte(&raw, k +% 1) == NEWLINE {
+            out.push(u32_of(k) -% removed)?
+            removed +%= 1
+        }
+        k +%= 1
+    }
+    Ok()
+}
+
+/// One `--error-format=json` edit: bytes `[start, end)` of the compiler's text of `path` (offsets
+/// mapped to the file's bytes through `crlf`) become `text`.
+pub fn put_json_edit(
+    path: []u8,
+    crlf: []u32,
+    start: u32,
+    end: u32,
+    text: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{\"file\":")?
+    jsonrpc.put_str(out, path)?
+    add(out, ",\"start\":")?
+    jsonrpc.put_u64(out, raw_offset(crlf, start) as u64)?
+    add(out, ",\"end\":")?
+    jsonrpc.put_u64(out, raw_offset(crlf, end) as u64)?
+    add(out, ",\"text\":")?
+    jsonrpc.put_str(out, text)?
+    add(out, "}")
+}
+
+/// Emits the JSON `fixes` array (`[{title, safety, edits: [{file, start, end, text}]}]`)
+/// for diagnostic `diag_id` of `ds` into `o`.
+pub fn put_json_fixes(
+    env: &Env,
+    ds: &Diagnostics,
+    diag_id: u32,
+    cache: &mut JsonFixCache,
+    o: &mut List(u8),
+) Abort!void {
+    let d = *(ds.get(diag_id) ?? return add(o, "[]"))
+    if not d.has_span or not prepare_json_cache(env, ds, d.span.file, cache)? {
+        return add(o, "[]")
+    }
+    let cid = match_cached_diag(ds, diag_id, &cache.an)
+    if cid == NONE { return add(o, "[]") }
+    let text = ds.file_text(d.span.file)
+    let path = cache.path.as_slice()
+    let how = Reanalyze { srv: None, doc: 0, path: path }
+    defer var passing = List(usize).init(cache.alloc)
+    defer var fmt_flags = List(bool).init(cache.alloc)
+    defer var edited = List(u8).init(cache.alloc)
+    let fixed_msg = ds.get_text(d.message)
+    let fixed_count = with_message(&cache.an, fixed_msg)
+    for k in 0..cache.acts.acts.len() {
+        let a = cache.acts.acts[k]
+        if a.diag == cid {
+            let used_fmt = format_action_text(
+                cache.alloc,
+                text,
+                path,
+                &cache.acts,
+                &a,
+                &mut edited,
+            )?
+            if edited_passes(
+                env,
+                cache.alloc,
+                &how,
+                cache.before.as_slice(),
+                cache.before_lin,
+                &cache.acts,
+                &a,
+                true,
+                fixed_msg,
+                fixed_count,
+                edited.as_slice(),
+            )? {
+                passing.push(k)?
+                fmt_flags.push(used_fmt)?
+            }
+        }
+    }
+    add(o, "[")?
+    for j in 0..passing.len() {
+        let idx = *(passing.get(j) ?? break)
+        let a = *(cache.acts.acts.get(idx) ?? break)
+        let used_fmt = *(fmt_flags.get(j) ?? &false)
+        if j > 0 { add(o, ",")? }
+        add(o, "{\"title\":")?
+        jsonrpc.put_str(o, cache.acts.text(a.title_from, a.title_to))?
+        add(o, ",\"safety\":")?
+        let safety = if a.placeholders {
+            "\"HasPlaceholders\""
+        } else if machine_applicable_fix(&a, u32_of(passing.len())) {
+            "\"MachineApplicable\""
+        } else {
+            "\"MaybeIncorrect\""
+        }
+        add(o, safety)?
+        add(o, ",\"edits\":[")?
+        if used_fmt {
+            let _ = format_action_text(cache.alloc, text, path, &cache.acts, &a, &mut edited)?
+            put_formatted_json_edits(
+                cache.alloc,
+                path,
+                cache.crlf.as_slice(),
+                text,
+                edited.as_slice(),
+                o,
+            )?
+        } else {
+            for ek in a.first..a.first +% a.count {
+                let e = *(cache.acts.edits.get(ek) ?? break)
+                if ek != a.first { add(o, ",")? }
+                put_json_edit(
+                    path,
+                    cache.crlf.as_slice(),
+                    e.start,
+                    e.end,
+                    cache.acts.text(e.from, e.to),
+                    o,
+                )?
+            }
+        }
+        add(o, "]}")?
+    }
+    add(o, "]")
+}
+
+pub fn join_subpath(out: &mut List(u8), base: []u8, sub: []u8) Abort!void {
+    out.clear()
+    if eq(base, ".") {
+        add(out, sub)
+    } else if eq(sub, ".") {
+        add(out, base)
+    } else {
+        add(out, base)?
+        if base.len > 0 and byte(base, base.len -% 1) != SLASH { add(out, "/")? }
+        add(out, sub)
+    }
+}
+
+pub fn walk_package_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    files: &mut cli.Files,
+) Abort!void {
+    defer var mpath = List(u8).init(ds.alloc())
+    join_subpath(&mut mpath, dir, "charmi.toml")?
+    defer var quiet = Diagnostics.init(ds.alloc())
+    defer var sp = root_search.search_path_init(&mut quiet, "")?
+    var walked_manifest = false
+    if manifest_read.read_manifest(env, &mut quiet, &mut sp, &mpath, false)? is Some(i) and
+        sp.manifests.get(i as usize) is Some(m) {
+        walked_manifest = true
+        let mdir = quiet.get_text(m.dir)
+        defer var sub = List(u8).init(ds.alloc())
+        for r in m.roots.iter() {
+            join_subpath(&mut sub, mdir, quiet.get_text(*r))?
+            if path_ops.is_dir(env, &sub) {
+                cli.walk_dir(env, ds, &sub, files)?
+            }
+        }
+        join_subpath(&mut sub, mdir, "tests")?
+        if path_ops.is_dir(env, &sub) {
+            cli.walk_dir(env, ds, &sub, files)?
+        }
+    }
+    if not walked_manifest and path_ops.is_dir(env, dir) { cli.walk_dir(env, ds, dir, files)? }
+    Ok()
+}
+
+/// The module files of the workspace or package at `dir` (or every one under it) into `files`.
+pub fn walk_workspace_or_dir(
+    env: &Env,
+    ds: &mut Diagnostics,
+    dir: []u8,
+    files: &mut cli.Files,
+) Abort!void {
+    defer var ws_ds = Diagnostics.init(ds.alloc())
+    defer var ws = workspace.Workspace.init(env.allocator())
+    let found = workspace.load(env, &mut ws_ds, dir, &mut ws)?
+    if found and ws.is_workspace {
+        for m in ws.members.as_slice() {
+            walk_package_dir(env, ds, ws_ds.get_text(m.dir), files)?
+        }
+        return Ok()
+    }
+    if found { return walk_package_dir(env, ds, dir, files) }
+    cli.walk_dir(env, ds, dir, files)
+}

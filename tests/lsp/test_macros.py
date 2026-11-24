@@ -205,7 +205,7 @@ class MacroIndexTest(unittest.TestCase):
                 self.assertEqual(got, want)
 
     def test_index_survives_mutated_macro_files(self):
-        # (charmi0's `idx.errors` has no protocol equivalent: the server
+        # (the Python server's `idx.errors` has no protocol equivalent: the server
         # must answer documentSymbol and semantic tokens for every mutant,
         # with no I0001 and no error log.)
         rng = random.Random(4242)

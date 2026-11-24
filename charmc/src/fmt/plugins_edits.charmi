@@ -1,0 +1,371 @@
+import diagnostics.Abort
+import fmt
+import fmt.equiv.Bound
+import fmt.plugins.BACKTICK
+import fmt.plugins.Level
+import fmt.plugins.On
+import fmt.plugins.Outcome
+import fmt.plugins.Rule
+import fmt.plugins.Set
+import fmt.plugins.Tree
+import fmt.plugins.add
+import fmt.plugins.add_patterns
+import fmt.plugins.index_of
+import fmt.plugins.parse
+import fmt.plugins.spec_of
+import fmt.plugins_ask.ask_code
+import fmt.plugins_ask.u32_of
+import fmt.plugins_match.Hit
+import fmt.plugins_match.imports_of
+import fmt.plugins_report.Notes
+import fmt.plugins_report.Rewritten
+import fmt.plugins_report.find_in
+import fmt.plugins_report.has_allow
+import fmt.plugins_report.render
+import fmt.plugins_report.report
+import fmt.plugins_report.shown_level
+import fmt.plugins_report.unknown_allows
+// plugins_edits: split from plugins.charmi.
+import std.collections.List
+import std.mem
+
+/// One rewrite `collect_edits` found: `text[start..end]` becomes
+/// `Edits.texts[repl_start..repl_end]`; `at` is where it is reported.
+pub const Edit = struct {
+    pub rule: u32,
+    pub start: u32,
+    pub end: u32,
+    pub at: u32,
+    pub repl_start: u32,
+    pub repl_end: u32,
+}
+
+/// The rewrites of one file, in order and not overlapping, and the texts
+/// they put in (the `charmi fix` engine, fmt.fixpoint, applies subsets).
+pub const Edits = linear struct {
+    pub list: List(Edit),
+    pub texts: List(u8),
+
+    pub fn init(alloc: mem.Allocator) Edits {
+        Edits { list: List(Edit).init(alloc), texts: List(u8).init(alloc) }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Edits { list, texts } = self
+        list.deinit()
+        texts.deinit()
+    }
+
+    pub fn clear(self: &mut Self) void {
+        self.list.clear()
+        self.texts.clear()
+    }
+
+    /// The text that edit `e` puts in.
+    pub fn text(self: &Self, e: &Edit) []u8 {
+        self.texts.as_slice().slice(e.repl_start as usize, e.repl_end as usize) ?? ""
+    }
+}
+
+/// `text` with `edits` (in order, not overlapping, their texts in `texts`)
+/// applied, into `out`.
+pub fn apply_edits(text: []u8, edits: []Edit, texts: []u8, out: &mut List(u8)) Abort!void {
+    var last: u32 = 0
+    for e in edits {
+        add(out, text.slice(last as usize, e.start as usize) ?? "")?
+        add(out, texts.slice(e.repl_start as usize, e.repl_end as usize) ?? "")?
+        last = e.end
+    }
+    add(out, text.slice(last as usize, text.len) ?? "")
+}
+
+/// `text` (the file `path`) parses.
+pub fn parses(alloc: mem.Allocator, path: []u8, text: []u8) Abort!bool {
+    var t = parse(alloc, path, text)?
+    let ok = t.module.is_some()
+    t.deinit()
+    Ok(ok)
+}
+
+// Whether replacing `text[start..end]` by `rep` loses a comment: each
+// comment inside the range must reappear in `rep`, in order (a rewrite
+// that drops one, a SAFETY comment say, is refused).
+pub fn drops_comment(t: &Tree, text: []u8, start: u32, end: u32, rep: []u8) bool {
+    var from: usize = 0
+    for c in t.all_comments {
+        if c.start < start or c.end > end { continue }
+        let body = trim_end(text.slice(c.start as usize, c.end as usize) ?? "")
+        match index_of(rep, from, body) {
+            Some(k) => { from = k +% body.len },
+            None => return true,
+        }
+    }
+    false
+}
+
+pub fn trim_end(s: []u8) []u8 {
+    var n = s.len
+    while n > 0 and (s[n -% 1] == b' ' or s[n -% 1] == b'\t' or s[n -% 1] == b'\r') { n -%= 1 }
+    s.slice(0, n) ?? s
+}
+
+/// Runs `set`'s rules over `text` (the file `path`): the findings into
+/// `messages`, the rewritten text (when `rewrote`) into `out`.  A file that
+/// does not parse has no findings (the formatter reports it).
+pub fn run(
+    alloc: mem.Allocator,
+    set: &mut Set,
+    path: []u8,
+    text: []u8,
+    out: &mut List(u8),
+    messages: &mut List(u8),
+) Abort!Outcome {
+    defer var edits = Edits.init(alloc)
+    var res = collect_edits(alloc, set, path, text, &mut edits, messages)?
+    if not res.rewrote { return Ok(res) }
+    apply_edits(text, &edits.list, &edits.texts, out)?
+    if parses(alloc, path, &out)? { return Ok(res) }
+    // The names of the rules whose rewrites were applied.
+    defer var applied = List(u8).init(alloc)
+    for e in edits.list {
+        let r = set.rules.get(e.rule as usize) ?? continue
+        if names_listed(&applied, set.text(r.name)) { continue }
+        if applied.len() > 0 { add(&mut applied, ", ")? }
+        add(&mut applied, "`")?
+        add(&mut applied, set.text(r.name))?
+        add(&mut applied, "`")?
+    }
+    add(messages, "error: ")?
+    add(messages, path)?
+    add(messages, ": the rewrites of ")?
+    add(messages, &applied)?
+    add(
+        messages,
+        " give code that does not parse; the file is left unchanged\n  help: fix the `rewrite` template (`charmc fmt --rule FILE --check` shows each result)\n",
+    )?
+    out.clear()
+    res.rewrote = false
+    res.failed = true
+    Ok(res)
+}
+
+/// Matches `set`'s rules over `text` (the file `path`): the findings into
+/// `messages`, the rewrites to apply into `edits` (outermost first; one
+/// inside another waits for the next run, one that would drop a comment is
+/// refused).  `rewrote`: `edits` is not empty.
+pub fn collect_edits(
+    alloc: mem.Allocator,
+    set: &mut Set,
+    path: []u8,
+    text: []u8,
+    edits: &mut Edits,
+    messages: &mut List(u8),
+) Abort!Outcome {
+    var res = Outcome { failed: false, rewrote: false }
+    edits.clear()
+    if set.rules.len() == 0 { return Ok(res) }
+    defer var t = parse(alloc, path, text)?
+    if t.module.is_none() { return Ok(res) }
+    add_patterns(&mut t, set)?
+    defer var imps = List(u8).init(alloc)
+    imports_of(&t, &mut imps)?
+    defer var found = List(Hit).init(alloc)
+    defer var fixes = List(u8).init(alloc)
+    defer var binds = List(Bound).init(alloc)
+    find_in(&t, &imps, None, set, text, &mut found, &mut fixes, &mut binds)?
+    defer var notes = Notes.init(alloc)
+    if set.code_plugins > 0 {
+        if ask_code(
+            set,
+            &t,
+            imps.as_slice(),
+            path,
+            text,
+            found.as_mut_slice(),
+            &mut fixes,
+            &mut notes,
+        )? {
+            res.failed = true
+        }
+    }
+    var last: u32 = 0
+    defer var rep = List(u8).init(alloc)
+    for f in found {
+        if f.dropped { continue }
+        let r = set.rules.get(f.rule as usize) ?? continue
+        let applies = if r.group.is_some() {
+            f.fixed and (r.level == Level.Rewrite or set.fix_all)
+        } else {
+            r.level == Level.Rewrite
+        }
+        if not applies {
+            if r.level == Level.Forbid { res.failed = true }
+            let fix = if f.fixed {
+                fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize)
+            } else {
+                None
+            }
+            report(
+                &mut notes,
+                set,
+                &t,
+                path,
+                r,
+                shown_level(r, &f),
+                f.at,
+                Rewritten.Offered(fix),
+                "",
+            )?
+            continue
+        }
+        rep.clear()
+        if f.fixed {
+            add(&mut rep, fixes.as_slice().slice(f.fix_start as usize, f.fix_end as usize) ?? "")?
+        } else if render(&t.a, text, set.text(r.rewrite), &f, &binds, &mut rep)? is Some(missing) {
+            defer var note = List(u8).init(alloc)
+            add(&mut note, " (not rewritten: its `rewrite` uses `")?
+            add(&mut note, missing)?
+            add(
+                &mut note,
+                if missing == "$recv" {
+                    "`, and this call has no receiver)"
+                } else {
+                    "`, and this call has fewer arguments)"
+                },
+            )?
+            report(
+                &mut notes,
+                set,
+                &t,
+                path,
+                r,
+                r.level,
+                f.at,
+                Rewritten.Offered(None),
+                note.as_slice(),
+            )?
+            res.failed = true
+            continue
+        }
+        let why: []u8 = if f.start < last {
+            " (not rewritten: inside another rewrite; run again)"
+        } else if drops_comment(&t, text, f.start, f.end, &rep) {
+            " (not rewritten: the rewrite would drop a comment inside the match)"
+        } else {
+            ""
+        }
+        if why.len > 0 {
+            report(&mut notes, set, &t, path, r, Level.Rewrite, f.at, Rewritten.Offered(None), why)?
+            continue
+        }
+        report(&mut notes, set, &t, path, r, Level.Rewrite, f.at, Rewritten.Applied(&rep), "")?
+        let repl_start = u32_of(edits.texts.len())?
+        add(&mut edits.texts, &rep)?
+        edits.list.push(Edit {
+            rule: f.rule,
+            start: f.start,
+            end: f.end,
+            at: f.at,
+            repl_start: repl_start,
+            repl_end: u32_of(edits.texts.len())?,
+        })?
+        last = f.end
+        res.rewrote = true
+    }
+    if has_allow(text) and not set.only { unknown_allows(set, &t, text, path, &mut notes)? }
+    notes.flush(messages)?
+    Ok(res)
+}
+
+/// Whether some rule of `set` has `where` or `fix` code (its matching then
+/// talks to the rules' program, so it stays on one thread).
+pub fn has_code(set: &Set) bool { set.code_plugins > 0 }
+
+/// Whether some rule of `set` rewrites what it finds (`charmi fix` has work).
+pub fn rewrites_any(set: &Set) bool {
+    for r in set.rules { if rewrites(set, &r) { return true } }
+    false
+}
+
+// Whether rule `r` rewrites: a plugin's rule set to "fix", a built-in rule
+// that fixes at "fix" level or under `fix_all`.
+pub fn rewrites(set: &Set, r: &Rule) bool {
+    match spec_of(r) {
+        Some(s) => s.fixes and (r.level == Level.Rewrite or set.fix_all),
+        None => r.level == Level.Rewrite,
+    }
+}
+
+/// The words a file must contain for one of `set`'s rewrites to apply, each
+/// followed by a NUL, into `out` (the `charmi fix` prefilter, fmt.fixpoint);
+/// empty when some rewrite has no such word (every file is matched).
+pub fn required_words(set: &Set, out: &mut List(u8)) Abort!void {
+    out.clear()
+    for r in set.rules {
+        if not rewrites(set, &r) { continue }
+        if r.group.is_some() or not words_of(set, r.m, out)? {
+            out.clear()
+            return Ok()
+        }
+    }
+    Ok()
+}
+
+// The words matcher `mi` needs in a file (one of them), into `out`; false
+// when it needs none (a literal, a loop shape, `Not`).
+@recursive(max_depth = 64)
+pub fn words_of(set: &Set, mi: u32, out: &mut List(u8)) Abort!bool {
+    let m = set.matchers.get(mi as usize) ?? return Ok(false)
+    let what = set.text(m.what)
+    let word = match m.on {
+        On.Call | On.Import | On.StructLit => last_segment(what),
+        On.Method | On.Field | On.Attr | On.Fn => what,
+        On.MethodOn => set.text(m.method),
+        On.All => {
+            // Every operand matches: the words of one of them suffice.
+            var k: u32 = 0
+            while k < m.count {
+                let mark = out.len()
+                if words_of(set, set.operand(m, k), out)? { return Ok(true) }
+                out.truncate(mark)
+                k +%= 1
+            }
+            return Ok(false)
+        },
+        On.Any => {
+            var k: u32 = 0
+            while k < m.count {
+                if not words_of(set, set.operand(m, k), out)? { return Ok(false) }
+                k +%= 1
+            }
+            return Ok(m.count > 0)
+        },
+        On.Inside => return words_of(set, set.operand(m, 0), out),
+        _ => "",
+    }
+    if word.len == 0 { return Ok(false) }
+    add(out, word)?
+    add(out, "\x00")?
+    Ok(true)
+}
+
+pub fn last_segment(path: []u8) []u8 {
+    match mem.last_index_of(u8, path, b'.') {
+        Some(k) => path.slice(k +% 1, path.len) ?? path,
+        None => path,
+    }
+}
+
+// Whether "`a`, `b`" lists `name`.
+pub fn names_listed(list: []u8, name: []u8) bool {
+    var start: usize = 0
+    while index_of(list, start, name) is Some(k) {
+        start = k +% 1
+        if k > 0 and
+            *(list.get(k -% 1) ?? &0u8) == BACKTICK and
+            *(list.get(k +% name.len) ?? &0u8) == BACKTICK {
+            return true
+        }
+    }
+    false
+}

@@ -1,4 +1,4 @@
-// C side of ffi_union.charmi (phase 6a, D-332): `epoll_data`-like unions
+// C side of ffi_union.charmi: `epoll_data`-like unions
 // by value and inside a struct.
 #include <stdint.h>
 typedef union { void *ptr; int32_t fd; uint32_t u32; uint64_t u64; } Data;

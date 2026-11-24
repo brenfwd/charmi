@@ -193,7 +193,7 @@ def print_stmt(n, x):
     return f'unsafe {{ printf("{n}: {" ".join(fmts)}\\n".ptr, {", ".join(args)}) }}'
 
 
-c = ["// C side of tests/run/ffi_struct_abi.charmi (phase 6a, D-334): every shape by value",
+c = ["// C side of tests/run/ffi_struct_abi.charmi : every shape by value",
      "// both ways -- returned from C, and passed to and returned from a Charmi callback."]
 c += c_decl()
 for n, k, fs in SHAPES:
@@ -207,7 +207,7 @@ c.append("typedef E2 (*e2_fn)(E2);")
 c.append("e2_fn c_pick(void) { return c_echo_E2; }")
 c.append("G2 c_call_ex(G2 (*f)(long, G2), G2 x) { return f(7, x); }")
 
-ch = ["// Phase 6a (decisions D-334): structs by value across the C ABI, both ways, for",
+ch = ["// Structs by value across the C ABI, both ways, for",
       "// every shape class of x86-64 (INTEGER, SSE, mixed, MEMORY, packed, nested, union,",
       "// arrays) -- returned from C (`c_echo_*`), and passed to and returned from a Charmi",
       "// `extern \"c\" fn` callback that C calls (`c_call_*`); register exhaustion; an",

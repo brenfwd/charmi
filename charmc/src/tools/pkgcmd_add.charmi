@@ -1,0 +1,924 @@
+import build.deps
+import build.deps.fetch
+import build.deps.lockfile
+import build.deps.packages
+import build.features
+import build.inputs
+import build.manifest_edit
+import build.manifest_edit.Edit
+import build.mvs
+import build.project
+import build.project.root_search
+import build.project.sections
+import diagnostics.Abort
+import diagnostics.Diagnostics
+// pkgcmd_add: split from pkgcmd.charmi.
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.pyfmt
+import tools.audit
+import tools.pkgcmd.ADD_OPTIONS
+import tools.pkgcmd.byte
+import tools.pkgcmd.eq
+import tools.pkgcmd.put
+import tools.pkgcmd.refuse
+import tools.pkgcmd.refuse_no_package
+import tools.pkgcmd.status
+import tools.pkgcmd.sub
+import tools.pkgcmd.usage
+
+// The package around the working directory: its charmi.toml (a path from
+// the working directory) and that file's bytes; `None` after an error.
+pub const Here = linear struct {
+    pub manifest: List(u8),
+    pub text: List(u8),
+
+    pub fn deinit(self: Self) void {
+        let Here { manifest, text } = self
+        manifest.deinit()
+        text.deinit()
+    }
+
+    // The directory of charmi.toml (`.` for the working directory).
+    pub fn dir(self: &Self) []u8 {
+        let p = self.manifest.as_slice()
+        var k = p.len
+        while k > 0 and byte(p, k -% 1) != 47 { k -%= 1 }
+        if k == 0 { return "." }
+        if k == 1 { return "/" }
+        sub(p, 0, k -% 1)
+    }
+}
+
+pub fn init_here(alloc: mem.Allocator) Here {
+    Here { manifest: List(u8).init(alloc), text: List(u8).init(alloc) }
+}
+
+// The package around the working directory into `h`; false after an error.
+pub fn here(env: &Env, ds: &mut Diagnostics, command: []u8, h: &mut Here) Abort!bool {
+    let found = root_search.find_manifest(env, ds, ".")? ?? {
+        refuse_no_package(env, command)?
+        return Ok(false)
+    }
+    put(&mut h.manifest, ds.get_text(found))?
+    match env.fs().read_file(env.allocator(), &h.manifest) {
+        Ok(bytes) => {
+            let r = put(&mut h.text, &bytes)
+            bytes.deinit()
+            r?
+        },
+        Err(_) => {
+            defer var m = List(u8).init(env.allocator())
+            put(&mut m, "cannot read `")?
+            put(&mut m, &h.manifest)?
+            put(&mut m, "`")?
+            let _ = refuse(env, &m, "check the file's permissions")
+            return Ok(false)
+        },
+    }
+    Ok(true)
+}
+
+pub fn write_back(env: &Env, path: []u8, text: []u8) bool {
+    env.fs().write_file(path, text).is_ok()
+}
+
+pub fn table_of(dev: bool) []u8 { if dev { "dev-dependencies" } else { "dependencies" } }
+
+pub const Source = enum { Path, Git }
+
+// What `charmi add` was asked.
+pub const AddReq = struct {
+    spec: []u8,
+    path: []u8,
+    tag: []u8,
+    branch: []u8,
+    rev: []u8,
+    cache: []u8,
+    dev: bool,
+    /// `--optional` and `--features a,b` (D-2042): the entry's `optional` and `features`.
+    optional: bool,
+    features: []u8,
+}
+
+// `--opt VALUE` / `--opt=VALUE` at argv[i]: the value and the next index,
+// None when `a` is not `opt`; "" as the value when it is missing.
+pub fn opt_value(argv: [][]u8, i: usize, opt: []u8) ?([]u8, usize) {
+    let a = *(argv.get(i) ?? return None)
+    if eq(a, opt) {
+        let v = match argv.get(i +% 1) {
+            Some(x) => *x,
+            None => "",
+        }
+        return Some((v, i +% 2))
+    }
+    if mem.starts_with(a, opt) and byte(a, opt.len) == 61 {
+        return Some((sub(a, opt.len +% 1, a.len), i +% 1))
+    }
+    None
+}
+
+/// A `--tag` / `--branch` / `--rev` value that git could not mistake for an option (empty: not given).
+pub fn ref_ok(ref: []u8) bool {
+    if byte(ref, 0) == 45 { return false }
+    for c in ref {
+        if c <= 32 or c == 127 { return false }
+    }
+    true
+}
+
+pub fn add(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    var req = AddReq {
+        spec: "",
+        path: "",
+        tag: "",
+        branch: "",
+        rev: "",
+        cache: "",
+        dev: false,
+        optional: false,
+        features: ""
+    }
+    var i: usize = 0
+    while i < argv.len {
+        let a = *(argv.get(i) ?? break)
+        if eq(a, "--dev") {
+            req.dev = true
+            i +%= 1
+            continue
+        }
+        if eq(a, "--optional") {
+            req.optional = true
+            i +%= 1
+            continue
+        }
+        if opt_value(argv, i, "--features") is Some(pair) {
+            let (v, next) = pair
+            if v.len == 0 {
+                return Ok(
+                    usage(
+                        env,
+                        "add",
+                        "`--features` needs a list, e.g. `--features tls,fast`",
+                        "",
+                        "",
+                    ),
+                )
+            }
+            req.features = v
+            i = next
+            continue
+        }
+        var took = false
+        for opt in &ADD_OPTIONS {
+            if opt_value(argv, i, opt) is Some(pair) {
+                let (v, next) = pair
+                if v.len == 0 { return Ok(usage(env, "add", "`", opt, "` needs a value")) }
+                if eq(opt, "--path") { req.path = v }
+                if eq(opt, "--tag") { req.tag = v }
+                if eq(opt, "--branch") { req.branch = v }
+                if eq(opt, "--rev") { req.rev = v }
+                if eq(opt, "--package-cache") { req.cache = v }
+                i = next
+                took = true
+                break
+            }
+        }
+        if took { continue }
+        if mem.starts_with(a, "-") and a.len > 1 {
+            return Ok(usage(env, "add", "unknown option `", a, "`"))
+        }
+        if req.spec.len > 0 {
+            return Ok(
+                usage(env, "add", "unexpected argument `", a, "`: add one dependency at a time"),
+            )
+        }
+        req.spec = a
+        i +%= 1
+    }
+    if req.spec.len == 0 {
+        return Ok(
+            usage(env, "add", "`charmi add` needs a dependency, e.g. `charmi add ../util`", "", ""),
+        )
+    }
+    if req.optional and req.dev {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "a dev-dependency cannot be `--optional`: features turn on dependencies of the package itself",
+                "",
+                "",
+            ),
+        )
+    }
+    var at: usize = 0
+    while features.next_item(req.features, &mut at) is Some(f) {
+        if not features.is_feature_name(f) {
+            return Ok(
+                usage(
+                    env,
+                    "add",
+                    "`--features` takes feature names (letters, digits, `_` and `-`), not `",
+                    f,
+                    "`",
+                ),
+            )
+        }
+    }
+    let refs = (if req.tag.len > 0 { 1u32 } else { 0u32 }) +%
+        (if req.branch.len > 0 { 1u32 } else { 0u32 }) +%
+        (if req.rev.len > 0 { 1u32 } else { 0u32 })
+    if refs > 1 {
+        return Ok(usage(env, "add", "give one of `--tag`, `--branch` and `--rev`", "", ""))
+    }
+    for ref in [req.tag, req.branch, req.rev] {
+        if not ref_ok(ref) {
+            return Ok(
+                usage(
+                    env,
+                    "add",
+                    "`",
+                    ref,
+                    "` is not a git ref name (no leading `-`, spaces or control characters)",
+                ),
+            )
+        }
+    }
+    defer var h = init_here(env.allocator())
+    if not here(env, ds, "add", &mut h)? { return Ok(1) }
+    defer var name = List(u8).init(env.allocator())
+    defer var value = List(u8).init(env.allocator())
+    defer var shown = List(u8).init(env.allocator())
+    defer var source = List(u8).init(env.allocator())
+    let kind = source_kind(&req)
+    if refs > 0 and (kind as u8) == (Source.Path as u8) {
+        return Ok(
+            usage(
+                env,
+                "add",
+                "`--tag`, `--branch` and `--rev` are for a git dependency, and `",
+                req.spec,
+                "` is a directory",
+            ),
+        )
+    }
+    let st = match kind {
+        Source.Path => path_entry(
+            env,
+            &req,
+            h.dir(),
+            &mut name,
+            &mut source,
+            &mut value,
+            &mut shown,
+        )?,
+        Source.Git => git_entry(env, req, &mut name, &mut source, &mut value, &mut shown)?,
+    }
+    if st != 0 { return Ok(st) }
+    add_entry_keys(&req, &mut value)?
+    let table = table_of(req.dev)
+    // An entry of that name: kept as written for the same path, replaced for
+    // the same git URL (another ref), refused for another source.
+    var keep = false
+    defer var replaced = List(u8).init(env.allocator())  // what an entry of the same repository said before (empty: new entry)
+    defer var listed = List(u8).init(env.allocator())
+    manifest_edit.names(&h.text, table, &mut listed)?
+    if has_line(&listed, &name) {
+        defer var old = List(u8).init(env.allocator())
+        let key: []u8 = match kind {
+            Source.Path => "path",
+            Source.Git => "git",
+        }
+        let path: [_][]u8 = [table, &name, key]
+        var found = manifest_edit.lookup_str(&h.text, &path, &mut old)?
+        if not found and key == "git" {
+            found = string_form_url(&h.text, table, &name, &mut old)?
+        }
+        let same = found and same_source(kind, &old, &source)
+        if not same {
+            defer var m = List(u8).init(env.allocator())
+            put(&mut m, "`")?
+            put(&mut m, &name)?
+            put(&mut m, "` is already in [")?
+            put(&mut m, table)?
+            put(&mut m, "] with another source")?
+            defer var hp = List(u8).init(env.allocator())
+            put(&mut hp, "to change its source, remove it first: `charmi remove ")?
+            put(&mut hp, &name)?
+            if req.dev { put(&mut hp, " --dev")? }
+            put(&mut hp, "`")?
+            return Ok(refuse(env, &m, &hp))
+        }
+        keep = match kind {
+            Source.Path => not req.optional and req.features.len == 0,
+            // A re-add of the same URL with no ref flag keeps the entry as written (its tag, `optional`,
+            // `features`); a ref flag replaces the entry.
+            Source.Git => refs == 0 and not req.optional and req.features.len == 0,
+        }
+        if not keep { old_entry_text(&h.text, table, &name, &mut replaced)? }
+    }
+    defer var edited = List(u8).init(env.allocator())
+    if keep {
+        put(&mut edited, &h.text)?
+    } else {
+        match manifest_edit.upsert(
+            h.text.as_slice(),
+            table,
+            name.as_slice(),
+            value.as_slice(),
+            &mut edited,
+        )? {
+            Edit.Done => {},
+            _ => return Ok(cannot_edit(env, &h.manifest, table, &name, &value)?),
+        }
+    }
+    if not write_back(env, &h.manifest, &edited) {
+        return Ok(refuse(env, "cannot write charmi.toml", "check the file's permissions"))
+    }
+    let same = eq(&edited, &h.text)
+    defer var line = List(u8).init(env.allocator())
+    put(&mut line, &name)?
+    put(&mut line, " (")?
+    put(&mut line, &shown)?
+    put(&mut line, if same { ") is already in [" } else { ") to [" })?
+    put(&mut line, table)?
+    put(&mut line, "]")?
+    if replaced.len() > 0 and not same {
+        // An entry of the repository is rewritten: say what it said (a silent downgrade is easy to miss).
+        line.clear()
+        put(&mut line, &name)?
+        put(&mut line, ": ")?
+        put(&mut line, &replaced)?
+        put(&mut line, " -> ")?
+        put(&mut line, &shown)?
+        put(&mut line, " in [")?
+        put(&mut line, table)?
+        put(&mut line, "]")?
+        status(env, "Replacing", &line)
+    } else {
+        status(env, if same { "Unchanged" } else { "Adding" }, &line)
+    }
+    let st = lock_or_restore(env, ds, &h, req.cache, "add")?
+    if st != 0 { return Ok(st) }
+    if not same {
+        run_add_audit(env, ds, &h, &req, &name, &source, kind)?
+    }
+    Ok(0)
+}
+
+// `optional = true` and `features = [..]` at the end of the inline table
+// `value` (`{ path = "../util" }`), as `charmi add --optional --features a,b`
+// asks (D-2042).
+pub fn add_entry_keys(req: &AddReq, value: &mut List(u8)) Abort!void {
+    if not req.optional and req.features.len == 0 { return Ok() }
+    value.truncate(value.len() -% 2)
+    if req.optional { put(value, ", optional = true")? }
+    if req.features.len > 0 {
+        put(value, ", features = [")?
+        var at: usize = 0
+        var first = true
+        while features.next_item(req.features, &mut at) is Some(f) {
+            if not first { put(value, ", ")? }
+            first = false
+            put(value, "\"")?
+            put(value, f)?
+            put(value, "\"")?
+        }
+        put(value, "]")?
+    }
+    put(value, " }")
+}
+
+// The requirement or ref an existing entry of `table` names, into `out`: the string form `URL@v1.4`, else the
+// table form's `tag`, `rev` or `branch`.
+pub fn old_entry_text(text: []u8, table: []u8, name: []u8, out: &mut List(u8)) Abort!void {
+    let whole: [_][]u8 = [table, name]
+    if manifest_edit.lookup_str(text, &whole, out)? { return Ok() }
+    let keys: [_][]u8 = ["tag", "rev", "branch"]
+    for key in &keys {
+        let path: [_][]u8 = [table, name, key]
+        if manifest_edit.lookup_str(text, &path, out)? {
+            return Ok()
+        }
+    }
+    Ok()
+}
+
+// Writes the lock; on failure puts charmi.toml back.
+pub fn lock_or_restore(
+    env: &Env,
+    ds: &mut Diagnostics,
+    h: &Here,
+    cache: []u8,
+    command: []u8,
+) Abort!u8 {
+    let q = deps.Quiet { locked_line: false, update_lines: false, allow_hosts: "", pin_names: &[] }
+    let st = deps.fetch_here(
+        env,
+        ds,
+        "fetch",
+        cache,
+        false,
+        fetch.LockMode.Write,
+        false,
+        false,
+        &[],
+        q,
+    )?
+    if st == 0 { return Ok(0) }
+    let back = write_back(env, &h.manifest, &h.text)
+    defer var m = List(u8).init(env.allocator())
+    put(&mut m, "`charmi ")?
+    put(&mut m, command)?
+    put(&mut m, "` failed: ")?
+    put(
+        &mut m,
+        if back { "charmi.toml is as it was" } else { "and charmi.toml could not be put back" },
+    )?
+    let _ = refuse(
+        env,
+        m.as_slice(),
+        "the error above says why the dependencies could not be resolved",
+    )
+    Ok(st)
+}
+
+pub fn run_add_audit(
+    env: &Env,
+    ds: &mut Diagnostics,
+    h: &Here,
+    req: &AddReq,
+    name: []u8,
+    source: []u8,
+    kind: Source,
+) Abort!void {
+    defer var pkg_dir = List(u8).init(env.allocator())
+    if (kind as u8) == (Source.Path as u8) {
+        put(&mut pkg_dir, source)?
+    } else {
+        defer var lock = lockfile.Lock.init(env.allocator())
+        defer var lpath = List(u8).init(env.allocator())
+        fetch.join(&mut lpath, h.dir(), "charmi.lock")?
+        if lockfile.read_lock(env, ds, &lpath, &mut lock)? == lockfile.LockRead.Good {
+            if lockfile.lock_get(ds, &lock, name) is Some(lp) {
+                defer var cache_dir = List(u8).init(env.allocator())
+                fetch.package_cache_dir(env, req.cache, &mut cache_dir)?
+                fetch.src_path(&cache_dir, name, ds.get_text(lp.commit), &mut pkg_dir)?
+            }
+        }
+    }
+    if pkg_dir.len() == 0 { return Ok() }
+    var mods_count: usize = 0
+    var ext_count: usize = 0
+    if not audit.package_audit_summary(env, &pkg_dir, &mut mods_count, &mut ext_count)? {
+        return Ok()
+    }
+    if mods_count == 0 and ext_count == 0 { return Ok() }
+    defer var a_line = List(u8).init(env.allocator())
+    put(&mut a_line, "audit: ")?
+    put(&mut a_line, name)?
+    if mods_count > 0 and ext_count > 0 {
+        put(&mut a_line, " uses unsafe in ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if mods_count == 1 { " module, " } else { " modules, " })?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
+    } else if mods_count > 0 {
+        put(&mut a_line, " uses unsafe in ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(mods_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if mods_count == 1 { " module\n" } else { " modules\n" })?
+    } else {
+        put(&mut a_line, " uses ")?
+        pyfmt.fmt_i64(&mut a_line, i64.try_from(ext_count) ?? 0, 10, false, 0, false)?
+        put(&mut a_line, if ext_count == 1 { " extern\n" } else { " externs\n" })?
+    }
+    var out = env.stdout()
+    let _ = out.write_all(&a_line)
+    Ok()
+}
+
+pub fn cannot_edit(env: &Env, manifest: []u8, table: []u8, name: []u8, value: []u8) Abort!u8 {
+    defer var m = List(u8).init(env.allocator())
+    put(&mut m, "cannot change `")?
+    put(&mut m, manifest)?
+    put(&mut m, "` safely: its [")?
+    put(&mut m, table)?
+    put(
+        &mut m,
+        "] is written in a form `charmi add` does not edit (an inline table or dotted keys at the top)",
+    )?
+    defer var hp = List(u8).init(env.allocator())
+    put(&mut hp, "add the dependency by hand, in the form the file uses (under [")?
+    put(&mut hp, table)?
+    put(&mut hp, "]: ")?
+    manifest_edit.key_text(name, &mut hp)?
+    put(&mut hp, " = ")?
+    put(&mut hp, value)?
+    put(&mut hp, ")")?
+    Ok(refuse(env, &m, &hp))
+}
+
+pub fn has_line(list: []u8, w: []u8) bool {
+    var i: usize = 0
+    while i < list.len {
+        var j = i
+        while j < list.len and byte(list, j) != 10 { j +%= 1 }
+        if eq(sub(list, i, j), w) { return true }
+        i = j +% 1
+    }
+    false
+}
+
+pub fn strip_slash(s: []u8) []u8 {
+    var n = s.len
+    while n > 1 and byte(s, n -% 1) == 47 { n -%= 1 }
+    sub(s, 0, n)
+}
+
+// The URL of an entry written as `name = "host/user/repo@v1.4"` (D-2051) into `url`.
+pub fn string_form_url(manifest: []u8, table: []u8, name: []u8, url: &mut List(u8)) Abort!bool {
+    defer var text = List(u8).init(url.alloc)
+    let path: [_][]u8 = [table, name]
+    if not manifest_edit.lookup_str(manifest, &path, &mut text)? { return Ok(false) }
+    defer var req = List(u8).init(url.alloc)
+    let (why, _) = sections.split_dep_string(&text, url, &mut req)?
+    Ok(why.len == 0)
+}
+
+pub fn same_source(kind: Source, old: []u8, new: []u8) bool {
+    match kind {
+        Source.Path => eq(strip_slash(old), strip_slash(new)),
+        Source.Git => eq(strip_git(old), strip_git(new)),
+    }
+}
+
+pub fn strip_git(url: []u8) []u8 {
+    let u = strip_slash(url)
+    if mem.ends_with(u, ".git") { sub(u, 0, u.len -% 4) } else { u }
+}
+
+// A path (`../util`, `/x`, an existing directory, `--path`) or a git
+// dependency (a URL, `host.tld/...`, a ref option).
+pub fn source_kind(req: &AddReq) Source {
+    let s = req.spec
+    if req.path.len > 0 { return Source.Path }
+    if mem.starts_with(s, ".") or mem.starts_with(s, "/") { return Source.Path }
+    if req.tag.len > 0 or req.branch.len > 0 or req.rev.len > 0 { return Source.Git }
+    if is_git_spec(s) { return Source.Git }
+    Source.Path
+}
+
+// `scheme://...`, `git@host:...` or `host.tld/owner/...`.
+pub fn is_git_spec(s: []u8) bool {
+    if mem.index_of(s, 58) is Some(c) and mem.starts_with(sub(s, c, s.len), "://") {
+        return true
+    }
+    if mem.starts_with(s, "git@") { return true }
+    let slash = mem.index_of(s, 47) ?? return false
+    mem.index_of(sub(s, 0, slash), 46).is_some()
+}
+
+// The package name with `-` as `_` (the key a dependency is imported by).
+pub fn import_name(n: []u8, out: &mut List(u8)) Abort!void {
+    for c in n { out.push(if c == 45 { 95 } else { c })? }
+    Ok()
+}
+
+pub fn path_entry(
+    env: &Env,
+    req: &AddReq,
+    manifest_dir: []u8,
+    name: &mut List(u8),
+    source: &mut List(u8),
+    value: &mut List(u8),
+    shown: &mut List(u8),
+) Abort!u8 {
+    let dir = if req.path.len > 0 { req.path } else { req.spec }
+    defer var dm = List(u8).init(env.allocator())
+    put(&mut dm, strip_slash(dir))?
+    put(&mut dm, "/charmi.toml")?
+    defer var text = List(u8).init(env.allocator())
+    var ok = false
+    if env.fs().read_file(env.allocator(), &dm) is Ok(b) {
+        let r = put(&mut text, &b)
+        b.deinit()
+        r?
+        ok = true
+    }
+    if not ok {
+        defer var m = List(u8).init(env.allocator())
+        put(&mut m, "`")?
+        put(&mut m, dir)?
+        put(&mut m, "` is not a package: it has no charmi.toml")?
+        defer var hp = List(u8).init(env.allocator())
+        if req.path.len == 0 and not mem.starts_with(dir, ".") and not mem.starts_with(dir, "/") {
+            put(
+                &mut hp,
+                "there is no package registry yet: a git dependency is a URL or HOST/OWNER/REPO (`charmi add github.com/OWNER/REPO`); ",
+            )?
+        }
+        put(
+            &mut hp,
+            "a path dependency is a directory with charmi.toml; make one with `charmi new ",
+        )?
+        put(&mut hp, dir)?
+        put(&mut hp, " --lib`")?
+        return Ok(refuse(env, &m, &hp))
+    }
+    defer var pname = List(u8).init(env.allocator())
+    let key: [_][]u8 = ["package", "name"]
+    if not manifest_edit.lookup_str(&text, &key, &mut pname)? {
+        defer var m = List(u8).init(env.allocator())
+        put(&mut m, "`")?
+        put(&mut m, &dm)?
+        put(&mut m, "` has no `[package] name`")?
+        return Ok(
+            refuse(
+                env,
+                m.as_slice(),
+                "a package's charmi.toml says `[package]` and `name = \"NAME\"`",
+            ),
+        )
+    }
+    import_name(&pname, name)?
+    if req.path.len > 0 and not eq(req.spec, &name) {
+        defer var m = List(u8).init(env.allocator())
+        put(&mut m, "the package in `")?
+        put(&mut m, dir)?
+        put(&mut m, "` is `")?
+        put(&mut m, &name)?
+        put(&mut m, "`, not `")?
+        put(&mut m, req.spec)?
+        put(&mut m, "`: a dependency is imported by its package name")?
+        defer var hp = List(u8).init(env.allocator())
+        put(&mut hp, "add it as `charmi add ")?
+        put(&mut hp, dir)?
+        put(&mut hp, "` and write `import ")?
+        put(&mut hp, &name)?
+        put(&mut hp, "`")?
+        return Ok(refuse(env, &m, &hp))
+    }
+    // The path as charmi.toml's directory sees it.
+    defer var real_dep = List(u8).init(env.allocator())
+    defer var real_here = List(u8).init(env.allocator())
+    if not inputs.realpath_now(dir, &mut real_dep) or
+        not inputs.realpath_now(manifest_dir, &mut real_here) {
+        return Ok(refuse(env, "cannot resolve the dependency's directory", "check that it exists"))
+    }
+    packages.relpath(&real_dep, &real_here, source)?
+    put(value, "{ path = ")?
+    lockfile.toml_string(&source, value)?
+    put(value, " }")?
+    put(shown, "path ")?
+    put(shown, &source)?
+    Ok(0)
+}
+
+pub fn git_entry(
+    env: &Env,
+    req0: AddReq,
+    name: &mut List(u8),
+    source: &mut List(u8),
+    value: &mut List(u8),
+    shown: &mut List(u8),
+) Abort!u8 {
+    var req = req0
+    var spec = req.spec
+    var from_at = false
+    // `HOST/OWNER/REPO@TAG`: the tag after the last `/`'s `@`.
+    let last_slash = last_index(spec, 47) ?? 0
+    if last_index(spec, 64) is Some(at) and at > last_slash {
+        if req.tag.len > 0 or req.branch.len > 0 or req.rev.len > 0 {
+            return Ok(
+                usage(
+                    env,
+                    "add",
+                    "`@",
+                    sub(spec, at +% 1, spec.len),
+                    "` and a ref option both name the ref: give one",
+                ),
+            )
+        }
+        req.tag = sub(spec, at +% 1, spec.len)
+        spec = sub(spec, 0, at)
+        from_at = true
+    }
+    if mem.index_of(spec, 58) is Some(c) and mem.starts_with(sub(spec, c, spec.len), "://") {
+        put(source, spec)?
+    } else if mem.starts_with(spec, "git@") {
+        put(source, spec)?
+    } else {
+        put(source, "https://")?
+        put(source, spec)?
+    }
+    // The repository into the package cache's mirror (the resolver reuses it).
+    defer var mirror = List(u8).init(env.allocator())
+    let fst = fetch_mirror(env, req.cache, &source, &mut mirror)?
+    if fst != 0 { return Ok(fst) }
+    defer var tag_buf = List(u8).init(env.allocator())
+    if req.tag.len == 0 and req.branch.len == 0 and req.rev.len == 0 {
+        let st = highest_tag(env, &mirror, &source, &mut tag_buf)?
+        if st != 0 { return Ok(st) }
+    }
+    var k: []u8 = "rev"
+    var v = req.rev
+    if tag_buf.len() > 0 {
+        k = "tag"
+        v = tag_buf.as_slice()
+    } else if req.tag.len > 0 {
+        k = "tag"
+        v = req.tag
+    } else if req.branch.len > 0 {
+        k = "branch"
+        v = req.branch
+    }
+    // The name: the package's own (its charmi.toml at that ref), else the repository's.
+    defer var pname = List(u8).init(env.allocator())
+    package_name_at(env, &mirror, k, v, &mut pname)?
+    if pname.len() > 0 {
+        import_name(&pname, name)?
+    } else {
+        let u = strip_git(&source)
+        import_name(sub(u, (last_index(u, 47) ?? 0) +% 1, u.len), name)?
+    }
+    put(shown, "git ")?
+    put(shown, &source)?
+    // A version tag found or named after `@` is written as a requirement, `"github.com/foo/http@v1.4.2"` (D-2051);
+    // `--tag`, `--branch` and `--rev` keep the table form (a pin).
+    if k == "tag" and (tag_buf.len() > 0 or from_at) and mvs.parse_tag(v).is_some() {
+        defer var entry = List(u8).init(env.allocator())
+        let https = "https://"
+        let src = source.as_slice()
+        put(
+            &mut entry,
+            if mem.starts_with(src, https) { sub(src, https.len, src.len) } else { src },
+        )?
+        put(&mut entry, "@")?
+        put(&mut entry, v)?
+        lockfile.toml_string(&entry, value)?
+        put(shown, ", tag ")?
+        put(shown, v)?
+        return Ok(0)
+    }
+    put(value, "{ git = ")?
+    lockfile.toml_string(&source, value)?
+    put(value, ", ")?
+    put(value, k)?
+    put(value, " = ")?
+    lockfile.toml_string(v, value)?
+    put(value, " }")?
+    put(shown, ", ")?
+    put(shown, k)?
+    put(shown, " ")?
+    put(shown, v)?
+    Ok(0)
+}
+
+pub fn last_index(s: []u8, c: u8) ?usize {
+    var k = s.len
+    while k > 0 {
+        k -%= 1
+        if byte(s, k) == c { return Some(k) }
+    }
+    None
+}
+
+// `url` fetched into its mirror in the package cache (path into `mirror`);
+// the exit status.
+pub fn fetch_mirror(env: &Env, explicit_cache: []u8, url: []u8, mirror: &mut List(u8)) Abort!u8 {
+    defer var cache = List(u8).init(env.allocator())
+    fetch.package_cache_dir(env, explicit_cache, &mut cache)?
+    defer var why = List(u8).init(env.allocator())
+    match fetch.update_mirror(env, &cache, url, mirror, &mut why)? {
+        fetch.Git.Ok => Ok(0),
+        _ => {
+            defer var m = List(u8).init(env.allocator())
+            put(&mut m, "cannot fetch `")?
+            fetch.put_url(&mut m, url)?
+            put(&mut m, "`: ")?
+            put(&mut m, &why)?
+            Ok(
+                refuse(
+                    env,
+                    m.as_slice(),
+                    "check the URL and the network; a private or missing repository asks for a login, which charmi cannot answer",
+                ),
+            )
+        },
+    }
+}
+
+// The `[package] name` of the repository's charmi.toml at ref `kind`
+// `value` into `out` (nothing when it cannot be read).
+pub fn package_name_at(
+    env: &Env,
+    mirror: []u8,
+    kind: []u8,
+    value: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    let rk = if eq(kind, "tag") {
+        project.RefKind.Tag
+    } else if eq(kind, "branch") {
+        project.RefKind.Branch
+    } else {
+        project.RefKind.Rev
+    }
+    defer var commit = List(u8).init(env.allocator())
+    defer var why = List(u8).init(env.allocator())
+    match fetch.resolve_ref(env, mirror, rk, value, &mut commit, &mut why)? {
+        fetch.Git.Ok => {},
+        _ => return Ok(),
+    }
+    defer var args = List(u8).init(env.allocator())
+    put(&mut args, "show\x00")?
+    put(&mut args, &commit)?
+    put(&mut args, ":charmi.toml\x00")?
+    defer var text = List(u8).init(env.allocator())
+    match fetch.run_git_in_mirror(env, &args, mirror, &mut text, &mut why)? {
+        fetch.Git.Ok => {},
+        _ => return Ok(),
+    }
+    let key: [_][]u8 = ["package", "name"]
+    let _ = manifest_edit.lookup_str(&text, &key, out)?
+    Ok()
+}
+
+// The repository's highest version tag (`v1.2.3` / `1.2.3`, no pre-release)
+// from `git ls-remote --tags`, into `out`; the exit status.
+pub fn highest_tag(env: &Env, mirror: []u8, url: []u8, out: &mut List(u8)) Abort!u8 {
+    defer var args = List(u8).init(env.allocator())
+    put(&mut args, "ls-remote\x00--tags\x00--refs\x00--\x00")?
+    put(&mut args, mirror)?
+    put(&mut args, "\x00")?
+    defer var got = List(u8).init(env.allocator())
+    defer var why = List(u8).init(env.allocator())
+    match fetch.run_git(env, &args, "", &mut got, &mut why)? {
+        fetch.Git.Ok => {},
+        _ => {
+            defer var m = List(u8).init(env.allocator())
+            put(&mut m, "cannot list the tags of `")?
+            fetch.put_url(&mut m, url)?
+            put(&mut m, "`: ")?
+            put(&mut m, &why)?
+            return Ok(
+                refuse(
+                    env,
+                    m.as_slice(),
+                    "check the URL (and the network); with a ref git need not list tags: `--tag T`, `--branch B` or `--rev COMMIT`",
+                ),
+            )
+        },
+    }
+    pick_tag(&got, out)?
+    if out.len() == 0 {
+        defer var m = List(u8).init(env.allocator())
+        put(&mut m, "`")?
+        fetch.put_url(&mut m, url)?
+        put(&mut m, "` has no version tag (like v1.2.3)")?
+        return Ok(
+            refuse(
+                env,
+                m.as_slice(),
+                "name the ref to use: `--tag T`, `--branch B` or `--rev COMMIT`",
+            ),
+        )
+    }
+    Ok(0)
+}
+
+/// The highest version tag in `git ls-remote --tags --refs` output.
+pub fn pick_tag(listing: []u8, out: &mut List(u8)) Abort!void {
+    var best = project.Version { parts: [0u64] ** 3, n: 0 }
+    var best_tag: []u8 = ""
+    var i: usize = 0
+    while i < listing.len {
+        var j = i
+        while j < listing.len and byte(listing, j) != 10 { j +%= 1 }
+        let line = sub(listing, i, j)
+        i = j +% 1
+        let at = mem.index_of(line, 9) ?? continue
+        let r = sub(line, at +% 1, line.len)
+        if not mem.starts_with(r, "refs/tags/") { continue }
+        let tag = sub(r, 10, r.len)
+        let num = if mem.starts_with(tag, "v") { sub(tag, 1, tag.len) } else { tag }
+        if mem.index_of(num, 45).is_some() or mem.index_of(num, 43).is_some() { continue }
+        let v = project.parse_version(num) ?? continue
+        if best_tag.len == 0 or newer(v, best) {
+            best = v
+            best_tag = tag
+        }
+    }
+    put(out, best_tag)
+}
+
+pub fn newer(a: project.Version, b: project.Version) bool {
+    for k in 0usize..3 {
+        let x = a.parts[k]
+        let y = b.parts[k]
+        if x != y { return x > y }
+    }
+    a.n > b.n
+}

@@ -32,4 +32,7 @@ standard library's I/O modules fit together.
 - [Static builds](24-static-builds.md)
 - [Collections and formatting conveniences](25-collections-and-formatting-conveniences.md)
 - [Everyday helpers](26-everyday-helpers.md)
+- [Web front ends: `std.web`](27-web-front-ends.md)
+- [Web Push: `std.web.push`](28-web-push.md)
+- [HTTP: `std.http`](29-http.md)
 <!-- /split-docs:toc -->

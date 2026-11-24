@@ -1,4 +1,4 @@
-/* Review regressions of phase 6b (decisions D-340), bound at test time by
+/* Review regressions of, bound at test time by
    bindgen_regress.charmi: a struct reached through its own typedef, a
    callback typedef naming its struct, a K&R declaration before its
    prototype, `_Nonnull` element pointers behind a nullable one, `const`

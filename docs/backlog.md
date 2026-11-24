@@ -7,6 +7,19 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
+- **charmc segfaults emitting partitions** (M, Opus; backend): a 230-line std.web program (an early tests/run/web_site.charmi) crashes `charmc build` in LLVM's lazy bitcode reader (`BitcodeReader::parseFunctionBody` under `LLVMRunFunctionPassManager` in `backend.llvm` `emit_partitions`); `check` is clean.  Corrupt bitcode for one function or a module shared or freed across partitions.  Repro: `tests/backlog/llvm_partition_bitcode_crash/` (lane std-web-1).
+- **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
+  => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
+  so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
+  whose value is impossible) at least for `Cancel`.
+
+- **Inference through a wrapper constructor across modules** (M, Opus; std-serve-live): a std method
+  `fn wait(self: &mut Sse, comptime T: type, sub: &mut sync.Watcher(T))` (`sync.Watcher` is the wrapper
+  `pub fn Watcher(T) type { watch.Watcher(T) }`) called from another module as `sse.wait(&mut sub)` compiled with no
+  T0004 and ran wrong (the wait returned at once, every time); the same call to a method declared in the caller's
+  file is T0004.  Repro: in std/http/server.charmi change `import std.sync.watch.Watcher` to
+  `import std.sync.Watcher`, then `./x try run tests/run/http_live.charmi` loops on `data: 0`.
+
 - **`?comptime_int`** (S, Sonnet): `==` is T0006 and `x is Some(5)` is T0001 (`sema/pattern.charmi` `int_pattern` has no `ComptimeInt` arm).  Repro: `const A: ?comptime_int = Some(5)`; `comptime if A is Some(5) { .. }`.
 - **P0001 after `and`** (S, Sonnet): `if i < xs.len() and j < xs.len() { xs[j] }` on a `List` is P0001 (the second length's equality with `xs.len` is dropped at the `and` join; the slice form is proven).
 - **Shadowed import alias** (S, Sonnet; 8zb): a local silently shadows `import a.b as x` that the same function uses; warn, and let a module name itself by full path (N0001 today).

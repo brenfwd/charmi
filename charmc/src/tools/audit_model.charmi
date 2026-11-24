@@ -1,0 +1,570 @@
+import diagnostics
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.NONE
+// audit_model: split from audit.charmi.
+import diagnostics.Text
+import std.collections.List
+import std.mem
+import support.pyrepr
+import tools.audit.add
+import tools.audit.add_int
+
+/// `Group.kind`.
+pub const GroupKind = enum { Root, Path, Cli, Dependency, Std }
+
+pub fn group_kind_name(k: GroupKind) []u8 {
+    match k {
+        GroupKind.Root => "root",
+        GroupKind.Path => "path",
+        GroupKind.Cli => "cli",
+        GroupKind.Dependency => "dependency",
+        GroupKind.Std => "std",
+    }
+}
+
+// The order of `sort_groups`: the root, `[source] path`, `-I`,
+// dependencies, `std`.
+pub fn group_kind_rank(k: GroupKind) u32 {
+    match k {
+        GroupKind.Root => 0,
+        GroupKind.Path => 1,
+        GroupKind.Cli => 2,
+        GroupKind.Dependency => 3,
+        GroupKind.Std => 4,
+    }
+}
+
+/// One package of the build (D-435): `key` "root" / "path" / "cli" /
+/// "std" / "dep:NAME"; `package` the allow-list name of a dependency (its
+/// name, `std`), else "".
+pub const Group = struct {
+    pub key: Text,
+    pub kind: GroupKind,
+    pub package_: Text,
+    pub package_id: Text,
+    pub declared_id: Text,
+    pub name: ?Text,
+    pub version: ?Text,
+    pub source: ?Text,
+    pub commit: ?Text,
+    pub hash: ?Text,
+    pub blocks: i64,
+    pub fns: i64,
+    pub macro_made: i64,
+    pub unchecked: i64,
+    pub externs: i64,
+    pub links: i64,
+    pub exports: i64,
+    pub audited: i64,
+    pub overrides: i64,
+    pub link_args: i64,
+    pub missing_safety: i64,
+}
+
+pub fn new_group(key: Text, kind: GroupKind, package_: Text) Group {
+    Group {
+        key: key,
+        kind: kind,
+        package_: package_,
+        package_id: diagnostics.EMPTY,
+        declared_id: diagnostics.EMPTY,
+        name: None,
+        version: None,
+        source: None,
+        commit: None,
+        hash: None,
+        blocks: 0,
+        fns: 0,
+        macro_made: 0,
+        unchecked: 0,
+        externs: 0,
+        links: 0,
+        exports: 0,
+        audited: 0,
+        overrides: 0,
+        link_args: 0,
+        missing_safety: 0,
+    }
+}
+
+/// A `Site.macro` / `FfiEntry.macro` dict: the macro that made the code.
+pub const MacroRef = struct {
+    pub name: Text,
+    pub def_file: Text,
+    pub def_line: u32,
+    pub call_line: ?u32,
+}
+
+/// One `unsafe` block or `unsafe fn`.  `keyword_file` (NONE: none) and
+/// `keyword_start` say where the keyword is (the SAFETY comment is looked
+/// for around it); `stmt_start` the statement holding it (-1: unknown).
+pub const Site = struct {
+    pub is_fn: bool,
+    pub file: Text,
+    pub line: u32,
+    pub col: u32,
+    pub function: Text,
+    pub module: Text,
+    pub group: Text,
+    pub macro: ?MacroRef,
+    pub safety: bool,
+    pub instances: i64,
+    pub copies: i64,
+    pub checked: bool,
+    pub test: bool,
+    pub comptime_: bool,
+    pub keyword_file: u32,
+    pub keyword_start: u32,
+    pub stmt_start: i64,
+    pub rank: u32,
+}
+
+pub fn new_site(
+    is_fn: bool,
+    file: Text,
+    line: u32,
+    col: u32,
+    function: Text,
+    module: Text,
+    group: Text,
+) Site {
+    Site {
+        is_fn: is_fn,
+        file: file,
+        line: line,
+        col: col,
+        function: function,
+        module: module,
+        group: group,
+        macro: None,
+        safety: false,
+        instances: 0,
+        copies: 1,
+        checked: true,
+        test: false,
+        comptime_: false,
+        keyword_file: NONE,
+        keyword_start: 0,
+        stmt_start: -1,
+        rank: 0,
+    }
+}
+
+pub fn kind_text(is_fn: bool) []u8 { if is_fn { "fn" } else { "block" } }
+
+// -1, 0, 1 for byte strings (Python's `str` order).
+pub fn cmp_bytes(a: []u8, b: []u8) i32 { diagnostics.compare_bytes(a, b) }
+
+pub fn cmp_u(a: u64, b: u64) i32 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+/// Compares (rank, file, line, col, kind, function, macro name).
+pub fn site_cmp(ds: &Diagnostics, a: &Site, b: &Site) i32 {
+    var c = cmp_u(a.rank as u64, b.rank as u64)
+    if c != 0 { return c }
+    c = cmp_bytes(ds.get_text(a.file), ds.get_text(b.file))
+    if c != 0 { return c }
+    c = cmp_u(a.line as u64, b.line as u64)
+    if c != 0 { return c }
+    c = cmp_u(a.col as u64, b.col as u64)
+    if c != 0 { return c }
+    c = cmp_bytes(kind_text(a.is_fn), kind_text(b.is_fn))
+    if c != 0 { return c }
+    c = cmp_bytes(ds.get_text(a.function), ds.get_text(b.function))
+    if c != 0 { return c }
+    let ma = match a.macro { Some(m) => ds.get_text(m.name), None => "" }
+    let mb = match b.macro { Some(m) => ds.get_text(m.name), None => "" }
+    cmp_bytes(ma, mb)
+}
+
+/// The site's JSON object at indentation `ind`.
+pub fn site_json(ds: &Diagnostics, s: &Site, ind: u32, out: &mut List(u8)) Abort!void {
+    add(out, "{")?
+    var first = true
+    jkey(out, ind, &mut first, "kind")?
+    jstr(out, kind_text(s.is_fn))?
+    jkey(out, ind, &mut first, "file")?
+    jstr(out, ds.get_text(s.file))?
+    jkey(out, ind, &mut first, "line")?
+    add_int(out, s.line as i64)?
+    jkey(out, ind, &mut first, "col")?
+    add_int(out, s.col as i64)?
+    jkey(out, ind, &mut first, "function")?
+    jstr(out, ds.get_text(s.function))?
+    jkey(out, ind, &mut first, "module")?
+    jstr(out, ds.get_text(s.module))?
+    jkey(out, ind, &mut first, "group")?
+    jstr(out, ds.get_text(s.group))?
+    jkey(out, ind, &mut first, "macro")?
+    macro_json(ds, s.macro, ind +% 2, out)?
+    jkey(out, ind, &mut first, "safety")?
+    jbool(out, s.safety)?
+    jkey(out, ind, &mut first, "instances")?
+    add_int(out, s.instances)?
+    jkey(out, ind, &mut first, "copies")?
+    add_int(out, s.copies)?
+    jkey(out, ind, &mut first, "checked")?
+    jbool(out, s.checked)?
+    jkey(out, ind, &mut first, "test")?
+    jbool(out, s.test)?
+    jkey(out, ind, &mut first, "comptime")?
+    jbool(out, s.comptime_)?
+    jclose(out, ind, "}")
+}
+
+/// One item of the FFI surface: `kind` "extern" / "link" / "export" /
+/// "audited" (`attribute` the reason, D-2190) / "link_arg" / "send_override" / "sync_override"; `file` None (line and
+/// col 0) for a `--link-arg`.
+pub const FfiEntry = struct {
+    pub kind: Text,
+    pub file: ?Text,
+    pub line: u32,
+    pub col: u32,
+    pub name: Text,
+    pub module: Text,
+    pub group: Text,
+    /// `extra`: "abi" and "variadic" of an extern, "attribute" of an
+    /// override, "source" of a linker argument (EMPTY / false: absent).
+    pub abi: ?Text,
+    pub variadic: bool,
+    pub attribute: ?Text,
+    pub source: ?Text,
+    pub generated: Text,
+    pub macro: ?MacroRef,
+    pub rank: u32,
+}
+
+pub fn new_ffi(
+    kind: Text,
+    file: ?Text,
+    line: u32,
+    col: u32,
+    name: Text,
+    module: Text,
+    group: Text,
+) FfiEntry {
+    FfiEntry {
+        kind: kind,
+        file: file,
+        line: line,
+        col: col,
+        name: name,
+        module: module,
+        group: group,
+        abi: None,
+        variadic: false,
+        attribute: None,
+        source: None,
+        generated: diagnostics.EMPTY,
+        macro: None,
+        rank: 0,
+    }
+}
+
+/// Compares (rank, no file, file, line, col, kind, name).
+pub fn ffi_cmp(ds: &Diagnostics, a: &FfiEntry, b: &FfiEntry) i32 {
+    var c = cmp_u(a.rank as u64, b.rank as u64)
+    if c != 0 { return c }
+    let ha: u64 = if a.file.is_some() { 0 } else { 1 }
+    let hb: u64 = if b.file.is_some() { 0 } else { 1 }
+    c = cmp_u(ha, hb)
+    if c != 0 { return c }
+    let fa = match a.file { Some(f) => ds.get_text(f), None => "" }
+    let fb = match b.file { Some(f) => ds.get_text(f), None => "" }
+    c = cmp_bytes(fa, fb)
+    if c != 0 { return c }
+    c = cmp_u(a.line as u64, b.line as u64)
+    if c != 0 { return c }
+    c = cmp_u(a.col as u64, b.col as u64)
+    if c != 0 { return c }
+    c = cmp_bytes(ds.get_text(a.kind), ds.get_text(b.kind))
+    if c != 0 { return c }
+    cmp_bytes(ds.get_text(a.name), ds.get_text(b.name))
+}
+
+pub fn ffi_json(ds: &Diagnostics, e: &FfiEntry, ind: u32, out: &mut List(u8)) Abort!void {
+    add(out, "{")?
+    var first = true
+    jkey(out, ind, &mut first, "kind")?
+    jstr(out, ds.get_text(e.kind))?
+    jkey(out, ind, &mut first, "file")?
+    jopt(ds, out, e.file)?
+    jkey(out, ind, &mut first, "line")?
+    add_int(out, e.line as i64)?
+    jkey(out, ind, &mut first, "col")?
+    add_int(out, e.col as i64)?
+    jkey(out, ind, &mut first, "name")?
+    jstr(out, ds.get_text(e.name))?
+    jkey(out, ind, &mut first, "module")?
+    jstr(out, ds.get_text(e.module))?
+    jkey(out, ind, &mut first, "group")?
+    jstr(out, ds.get_text(e.group))?
+    if e.abi is Some(t) {
+        jkey(out, ind, &mut first, "abi")?
+        jstr(out, ds.get_text(t))?
+        jkey(out, ind, &mut first, "variadic")?
+        jbool(out, e.variadic)?
+    }
+    if e.attribute is Some(t) {
+        jkey(out, ind, &mut first, "attribute")?
+        jstr(out, ds.get_text(t))?
+    }
+    if e.source is Some(t) {
+        jkey(out, ind, &mut first, "source")?
+        jstr(out, ds.get_text(t))?
+    }
+    jkey(out, ind, &mut first, "macro")?
+    macro_json(ds, e.macro, ind +% 2, out)?
+    jkey(out, ind, &mut first, "generated")?
+    if e.generated.len > 0 { jstr(out, ds.get_text(e.generated))? } else { add(out, "null")? }
+    jclose(out, ind, "}")
+}
+
+/// A F0002 / F0003 of site `site` (an index of `Report.sites`), or a F0004
+/// of the `@audited` entry `site` (an index of `Report.ffi`).
+pub const Violation = struct {
+    /// F0003 (else F0002 or F0004).
+    pub f0003: bool,
+    /// F0004 (`site` indexes `Report.ffi`).
+    pub audited: bool,
+    pub site: u32,
+    pub message: Text,
+}
+
+pub fn violation_code(v: &Violation) []u8 {
+    if v.audited { "F0004" } else if v.f0003 { "F0003" } else { "F0002" }
+}
+
+/// Where a violation is: its file, line, column, group, module and function.
+pub const Place = struct {
+    pub file: Text,
+    pub line: u32,
+    pub col: u32,
+    pub group: Text,
+    pub module: Text,
+    pub function: Text,
+}
+
+pub fn violation_place(rep: &Report, v: &Violation) Abort!Place {
+    if v.audited {
+        let e = *rep.ffi.get(v.site as usize)?
+        let file = e.file ?? diagnostics.EMPTY
+        return Ok(Place {
+            file: file,
+            line: e.line,
+            col: e.col,
+            group: e.group,
+            module: e.module,
+            function: e.name
+        })
+    }
+    let s = *rep.sites.get(v.site as usize)?
+    Ok(Place {
+        file: s.file,
+        line: s.line,
+        col: s.col,
+        group: s.group,
+        module: s.module,
+        function: s.function
+    })
+}
+
+pub fn violation_json(
+    ds: &Diagnostics,
+    v: &Violation,
+    s: &Place,
+    ind: u32,
+    out: &mut List(u8),
+) Abort!void {
+    add(out, "{")?
+    var first = true
+    jkey(out, ind, &mut first, "code")?
+    jstr(out, violation_code(v))?
+    jkey(out, ind, &mut first, "file")?
+    jstr(out, ds.get_text(s.file))?
+    jkey(out, ind, &mut first, "line")?
+    add_int(out, s.line as i64)?
+    jkey(out, ind, &mut first, "col")?
+    add_int(out, s.col as i64)?
+    jkey(out, ind, &mut first, "message")?
+    jstr(out, ds.get_text(v.message))?
+    jkey(out, ind, &mut first, "group")?
+    jstr(out, ds.get_text(s.group))?
+    jkey(out, ind, &mut first, "module")?
+    jstr(out, ds.get_text(s.module))?
+    jkey(out, ind, &mut first, "function")?
+    jstr(out, ds.get_text(s.function))?
+    jclose(out, ind, "}")
+}
+
+pub const Report = linear struct {
+    pub mut ok: bool,
+    pub mut groups: List(Group),
+    pub mut sites: List(Site),
+    pub mut ffi: List(FfiEntry),
+    pub mut violations: List(Violation),
+    pub mut listed_std: bool,
+
+    pub fn init(alloc: mem.Allocator) Report {
+        Report {
+            ok: true,
+            groups: List(Group).init(alloc),
+            sites: List(Site).init(alloc),
+            ffi: List(FfiEntry).init(alloc),
+            violations: List(Violation).init(alloc),
+            listed_std: false,
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Report { groups, sites, ffi, violations, .. } = self
+        groups.deinit()
+        sites.deinit()
+        ffi.deinit()
+        violations.deinit()
+    }
+}
+
+pub fn jstr(out: &mut List(u8), s: []u8) Abort!void { Ok(pyrepr.json_str(out, s)?) }
+
+pub fn jbool(out: &mut List(u8), b: bool) Abort!void { add(out, if b { "true" } else { "false" }) }
+
+pub fn jopt(ds: &Diagnostics, out: &mut List(u8), t: ?Text) Abort!void {
+    match t { Some(x) => jstr(out, ds.get_text(x)), None => add(out, "null") }
+}
+
+pub fn indent(out: &mut List(u8), n: u32) Abort!void {
+    for k in 0..n {
+        add(out, " ")?
+    }
+    Ok()
+}
+
+// The separator before an item of an object or list whose own line is at
+// indentation `ind` (its items at `ind + 2`), then `"key": ` (key "" for a
+// list item).
+pub fn jkey(out: &mut List(u8), ind: u32, first: &mut bool, k: []u8) Abort!void {
+    add(out, if *first { "\n" } else { ",\n" })?
+    *first = false
+    indent(out, ind +% 2)?
+    if k.len > 0 {
+        jstr(out, k)?
+        add(out, ": ")?
+    }
+    Ok()
+}
+
+pub fn jcount(out: &mut List(u8), ind: u32, first: &mut bool, k: []u8, n: i64) Abort!void {
+    jkey(out, ind, first, k)?
+    add_int(out, n)
+}
+
+pub fn jclose(out: &mut List(u8), ind: u32, close: []u8) Abort!void {
+    add(out, "\n")?
+    indent(out, ind)?
+    add(out, close)
+}
+
+pub fn macro_json(ds: &Diagnostics, m: ?MacroRef, ind: u32, out: &mut List(u8)) Abort!void {
+    let r = m ?? return add(out, "null")
+    add(out, "{")?
+    var first = true
+    jkey(out, ind, &mut first, "name")?
+    jstr(out, ds.get_text(r.name))?
+    jkey(out, ind, &mut first, "def_file")?
+    jstr(out, ds.get_text(r.def_file))?
+    jkey(out, ind, &mut first, "def_line")?
+    add_int(out, r.def_line as i64)?
+    jkey(out, ind, &mut first, "call_line")?
+    match r.call_line { Some(n) => add_int(out, n as i64)?, None => add(out, "null")? }
+    jclose(out, ind, "}")
+}
+
+/// A region of a file the audit names sites by: a function, a test, a
+/// constant, a `comptime` item or block.  `name` is the qualified declared
+/// name, `test`: inside a `test` block, `comptime_`: lexically inside a
+/// `comptime` item or block or a constant's initializer, `evaluated`: such
+/// a region of the module level, which the compiler always evaluates.
+/// `parent` and indices are global (`Indexes.scopes`), -1 for none.
+pub const Scope = struct {
+    pub start: u32,
+    pub name_start: i64,
+    pub end: u32,
+    pub name: Text,
+    pub test: bool,
+    pub comptime_: bool,
+    pub evaluated: bool,
+    pub parent: i64,
+}
+
+/// An `unsafe` block / `unsafe fn` of the parsed file: its key span (the
+/// block, or the fn's name), the keyword's offset, its scope and the
+/// offset of the innermost statement (or item) holding it.
+pub const AstSite = struct {
+    pub is_fn: bool,
+    pub start: u32,
+    pub end: u32,
+    pub keyword: u32,
+    pub mut scope: i64,
+    pub stmt: i64,
+}
+
+/// An `unsafe` keyword written in a `quote`: its offset, kind and the
+/// macro function's scope.
+pub const Template = struct {
+    pub keyword: u32,
+    pub is_fn: bool,
+    pub mut scope: i64,
+}
+
+/// One file's scopes, sites and templates: runs of the `Indexes` lists;
+/// `order_*` its scope indices sorted by (start, -end) (`Indexes.order`,
+/// with their starts in `Indexes.starts`).
+pub const FileIndex = struct {
+    pub file: u32,
+    pub path: Text,
+    pub scopes_from: u32,
+    pub scopes_to: u32,
+    pub sites_from: u32,
+    pub sites_to: u32,
+    pub templates_from: u32,
+    pub templates_to: u32,
+    pub order_from: u32,
+    pub order_to: u32,
+}
+
+/// Every file index of the audit.
+pub const Indexes = linear struct {
+    pub mut files: List(FileIndex),
+    pub mut scopes: List(Scope),
+    pub mut sites: List(AstSite),
+    pub mut templates: List(Template),
+    pub mut order: List(u32),
+    pub mut starts: List(u32),
+
+    pub fn init(alloc: mem.Allocator) Indexes {
+        Indexes {
+            files: List(FileIndex).init(alloc),
+            scopes: List(Scope).init(alloc),
+            sites: List(AstSite).init(alloc),
+            templates: List(Template).init(alloc),
+            order: List(u32).init(alloc),
+            starts: List(u32).init(alloc),
+        }
+    }
+
+    pub fn deinit(self: Self) void {
+        let Indexes { files, scopes, sites, templates, order, starts } = self
+        files.deinit()
+        scopes.deinit()
+        sites.deinit()
+        templates.deinit()
+        order.deinit()
+        starts.deinit()
+    }
+
+    pub fn scope(self: &Self, k: i64) ?&Scope {
+        if k < 0 { return None }
+        self.scopes.get(usize.try_from(k) ?? return None)
+    }
+}

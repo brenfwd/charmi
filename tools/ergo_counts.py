@@ -11,7 +11,7 @@ rows marked "runs" count runs of consecutive matching lines instead).
     python tools/ergo_counts.py --json          {"row": {"charmc": n, ..}} for diffs
     python tools/ergo_counts.py --list          row names and patterns
 
-Every phase 11 slice records its rows before and after in its decision entry.
+Every ergonomics slice records its rows before and after in its decision entry.
 Standard library only; no compiler is run.
 """
 
@@ -50,7 +50,7 @@ ROWS: list[tuple[str, str, str]] = [
     ("release", r"^\s*[a-z_][a-z_0-9.]*\.(deinit|close|join|unlock|free_empty)\(\)\s*$",
      "bare release statements: `x.deinit()` etc. alone on a line"),
     ("errdefer", r"\berrdefer\b", "`errdefer`"),
-    ("defer-call", r"^\s*defer [^{\s]", "`defer <call>` statements (phase 11c)"),
+    ("defer-call", r"^\s*defer [^{\s]", "`defer <call>` statements"),
     ("ok-unit", r"Ok\(\{\}\)", "`Ok({})`"),
     ("oom(", r"\boom[a-z_0-9]*\(", "`oom(` adapter calls"),
     ("fn oom", r"\bfn oom[a-z_0-9]*\(", "`fn oom*` adapter definitions"),
@@ -95,18 +95,18 @@ ROWS: list[tuple[str, str, str]] = [
     ("hand-back-arm", r"Err\(\(_, [a-z_]+\)\)", "hand-back arms `Err((_, back))`"),
     ("sort-fn", r"\bfn [a-z_0-9]*sort[a-z_0-9]*\(", "hand-written sort functions"),
     ("String.new", r"String\.new\(", "`String.new(`"),
-    ("Str.lit", r"Str\.lit\(", "`Str.lit(` (a string literal coerces to `Str`, D-1821)"),
-    ("bytes-call", r"\.bytes\(\)", "`.bytes()` (the old name of `as_bytes()`, D-1825)"),
-    ("dyn-writer", r"dyn io\.Writer\(", "`dyn io.Writer(` (D-1829: `write_to(&mut out)` infers it)"),
+    ("Str.lit", r"Str\.lit\(", "`Str.lit(` (a string literal coerces to `Str`)"),
+    ("bytes-call", r"\.bytes\(\)", "`.bytes()` (the old name of `as_bytes()`)"),
+    ("dyn-writer", r"dyn io\.Writer\(", "`dyn io.Writer(` (`write_to(&mut out)` infers it)"),
     ("unsafe", r"\bunsafe\b", "`unsafe`"),
     ("closure-typed-params", r"\bfn (\|[^|]*\| *)?\([a-z_][a-z_0-9]*: [^)]*\) *[^{]*\{",
-     "closure literals with typed parameters (phase 11x: types from the expected `fn` type)"),
-    ("closure-empty-captures", r"\bfn \|\|", "`fn ||` (phase 11x: `fn (..)` without captures)"),
+     "closure literals with typed parameters (types come from the expected `fn` type)"),
+    ("closure-empty-captures", r"\bfn \|\|", "`fn ||` (`fn (..)` without captures)"),
     ("explicit-comptime-arg", r"\bmem\.(swap|replace)\(([A-Z]\w*(\([^)]*\))?|[iu](8|16|32|64|128|size)|bool|f32|f64), ",
-     "`mem.swap(T, ..)` / `mem.replace(T, ..)` with the type written (phase 11x: inferred)"),
+     "`mem.swap(T, ..)` / `mem.replace(T, ..)` with the type written (inferred now)"),
     ("mem-slice-explicit-T",
      r"\bmem\.(eql|compare|index_of|index_of_slice|starts_with|ends_with)\(([A-Z]\w*(\([^)]*\))?|[iu](8|16|32|64|128|size)|bool|f32|f64), ",
-     "`mem.eql(u8, a, b)` and the other slice helpers with `T` written (D-1833 infers it; comptime-type-infer phase B)"),
+     "`mem.eql(u8, a, b)` and the other slice helpers with `T` written (inferred now)"),
 ]
 
 NAMES = [r[0] for r in ROWS]

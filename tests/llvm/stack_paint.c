@@ -1,5 +1,5 @@
-/* The stack each LLVM-C call std.llvm makes uses (phase 8a item 6,
- * decisions D-476): every call runs on a 256 MiB thread stack painted with
+/* The stack each LLVM-C call std.llvm makes uses
+ * every call runs on a 256 MiB thread stack painted with
  * a pattern below the caller's frame; afterwards the deepest overwritten
  * byte gives the call's peak.  Input: an IR file (the largest corpus
  * module, by tests/unit/test_std_llvm.py) and a triple; each line printed

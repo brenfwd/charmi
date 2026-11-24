@@ -1,6 +1,6 @@
 """The trap audit (spec 5, 8.3).
 
-Safe Charmi code cannot panic or trap, so the LLVM IR charmi0 emits must not
+Safe Charmi code cannot panic or trap, so the LLVM IR the compiler emits must not
 either: no call to (or declaration of) ``llvm.trap``, ``llvm.debugtrap`` or
 ``llvm.ubsantrap``, and every ``unreachable`` instruction is either directly
 after a call to a never-returning function (a ``noreturn`` callee or call
@@ -13,7 +13,7 @@ files with an ``// expect-`` directive, and package directories) and every
 example (``examples/*.charmi``, ``examples/packages/*``), then audits the
 IR codegen produced and the module after LLVM's ``-O0`` and ``-O2``
 pipelines (codegen's IR does not depend on the level; only ``-Os`` and
-``-g`` change it).  Phase 5a adds the test executables:
+``-g`` change it).  The test executables are added:
 every ``tests/test`` program that compiles (single files and packages) and
 the ``charmc test std`` program, built in test mode (the generated runner
 ``charmi:test_main`` and its start-up included).  ``AuditRuleTests``
@@ -195,7 +195,7 @@ def audit_module(mod, text: str, where: str) -> list[str]:
                     if len(ops) > 0 and ops[len(ops) - 1].name in TRAP_NAMES:
                         problems.append(f"{where}: `@{fn.name}` calls `@{ops[len(ops) - 1].name}`")
                 if ins.opcode == "unreachable" and HINT_TAG in str(ins):
-                    pass  # `std.hint.unreachable()`: what `unsafe` code promised (phase 5.3, D-326)
+                    pass  # `std.hint.unreachable()`: what `unsafe` code promised
                 elif ins.opcode == "unreachable":
                     dead = bi > 0 and not any(t == b for t in targets)
                     if not dead and prev is None and covered_switch_default(blocks, b):
@@ -282,7 +282,7 @@ b:
         self.assertIn("at the start of its block", problems[1])
 
     def test_covered_switch_default_is_allowed(self):
-        """Phase 6e (D-366): LLVM turns an exhaustive test of `x & 3` into a
+        """LLVM turns an exhaustive test of `x & 3` into a
         switch whose default is `unreachable`; that block is dead.  An
         uncovered switch (a case missing, or no mask) is still reported."""
         ir = self.BASE + """
@@ -310,7 +310,7 @@ default.unreachable:
         self.assertEqual(len(audit_ir_text(unmasked, "t")), 1)
 
     def test_covered_switch_on_clamped_phi_is_allowed(self):
-        """Phase 6f (D-374): an enum tag LLVM clamps with `llvm.umin(x, M)`
+        """An enum tag LLVM clamps with `llvm.umin(x, M)`
         on each incoming path, joined by a `phi`, then switches over 0..M.
         A path without the clamp, or a missing case, is still reported."""
         ir = self.BASE + """

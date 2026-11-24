@@ -1,6 +1,6 @@
 """Every `module.name` that a Python file in the repository reads from one of our own script modules
 (tools/*.py, scripts/*.py, imported by putting their directory on sys.path) names something that module
-defines.  Python only finds a removed or renamed helper when the line runs: D-3353 removed
+defines.  Python only finds a removed or renamed helper when the line runs: the seed rework removed
 `wasm_seed.manifest_commit` and editors/vscode/scripts/bundle_server.py --from-seed failed only in the gate's
 `vscode` stage.  Static (ast), so no script is imported or run.
 """
@@ -12,8 +12,8 @@ import os
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MODULE_DIRS = ["tools", "scripts"]
-CALLER_DIRS = ["tools", "scripts", "editors", "tests", "bootstrap"]
+MODULE_DIRS = ["tools"]  # scripts/ was folded into tools/ and bootstrap/ (boot-2)
+CALLER_DIRS = ["tools", "editors", "tests", "bootstrap"]
 SKIP_DIRS = {"node_modules", "build", ".git", "dist", "__pycache__"}
 
 
@@ -21,7 +21,7 @@ def local_modules() -> dict[str, str]:
     """Module name -> path, for the script modules other files import by name."""
     mods: dict[str, str] = {}
     for d in MODULE_DIRS:
-        for name in os.listdir(os.path.join(REPO, d)):
+        for name in os.listdir(os.path.join(REPO, d)) if os.path.isdir(os.path.join(REPO, d)) else []:  # scripts/ may be absent
             if name.endswith(".py"):
                 mods[name[:-3]] = os.path.join(REPO, d, name)
     return mods

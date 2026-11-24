@@ -1,6 +1,6 @@
 /* Bound into src/crect.charmi by `charmc bindgen` without `--pub`
    (`pub(package)`, used by the package's own modules); tests/unit/
-   test_bindgen.py checks it is up to date (phase 6b, decisions D-340). */
+   test_bindgen.py checks it is up to date. */
 #include <stdint.h>
 
 struct rect {

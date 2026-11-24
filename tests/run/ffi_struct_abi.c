@@ -1,4 +1,4 @@
-// C side of tests/run/ffi_struct_abi.charmi (phase 6a, D-334): every shape by value
+// C side of tests/run/ffi_struct_abi.charmi: every shape by value
 // both ways -- returned from C, and passed to and returned from a Charmi callback.
 typedef struct A3 { signed char f0; signed char f1; signed char f2; } A3;
 typedef struct B3 { int f0; int f1; int f2; } B3;
