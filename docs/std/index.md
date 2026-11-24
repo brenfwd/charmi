@@ -32,4 +32,5 @@ standard library's I/O modules fit together.
 - [Static builds](24-static-builds.md)
 - [Collections and formatting conveniences](25-collections-and-formatting-conveniences.md)
 - [Everyday helpers](26-everyday-helpers.md)
+- [URLs: `std.url`](27-urls.md)
 <!-- /split-docs:toc -->
