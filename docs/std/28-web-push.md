@@ -1,8 +1,156 @@
-## Web Push: `std.web.push`
+## Web Push: `web.Push` and `std.web.push`
 
-`import std.web.push` sends notifications from your server to a browser that subscribed with the Push API: RFC 8030
-delivery, RFC 8291 payload encryption (aes128gcm: ECDH P-256, HKDF-SHA256, AES-128-GCM) and an RFC 8292 VAPID token
-(an ES256 JWT).  Every primitive is aws-lc's, through `std.crypto`.
+`web.Push(A)` is Web Push for an app in one type: it keeps the server's VAPID key and every device's subscription
+in the app's SQLite database, serves the routes a page subscribes through, and sends a notification to every
+device of an *audience* (`A`: who a device belongs to: a login, a user id, a struct), deleting the devices a push
+service says are gone.  Underneath is `std.web.push`: RFC 8030 delivery, RFC 8291 payload encryption and an RFC
+8292 VAPID token, every primitive aws-lc's through `std.crypto`.
+
+```
+import std.http
+import std.io
+import std.web
+
+// The server state: the hub is its field of type `web.Push(A)`, where the routes find it.
+const App = struct {
+    pub push: web.Push([]u8),                    // the audience: the Tailscale login
+
+    pub fn deinit(self: Self) void {
+        let App { push } = self
+        push.deinit()
+    }
+}
+
+// `audience_of`: who is asking, from the request alone (the page's `enable()` sends nothing else); None is 401.
+fn login(req: &http.Request) ?[]u8 {
+    let who = req.header("tailscale-user-login") ?? return None
+    if who.len == 0 { None } else { Some(who) }
+}
+
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("hello")
+    Ok()
+}
+
+const ROUTES = (
+    http.get("/hello", hello),
+    web.Push([]u8).routes("/api/push", login),   // four routes, in place
+)
+
+// Anywhere with the app: every device of `who`.
+fn ready(app: &App, env: &Env, who: []u8) !void {
+    let sent = app.push.notify(who, web.Notification { title: Some("Order ready"), url: Some("/orders/7") })?
+    if sent.failed > 0 { _ = io.println(&mut env.stderr(), "{} devices not reached", sent.failed) }
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:ops@example.com", web.PushOptions { create_tables: true })? }
+    defer app.deinit()
+    http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)
+}
+```
+
+`app.db` here has no std.db.migrate plan, so the hub makes its tables (`create_tables`; with a plan, append
+`web.PUSH_STEPS` instead: "Tables and migrations" below).
+
+**The routes** are the contract std.web's push client (`charmi.push.enable()`) uses:
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET {prefix}/key` | | `{"key": "<VAPID public key, base64url>"}` |
+| `POST {prefix}/subscribe` | `PushSubscription.toJSON()` (at most 4 KiB) | 204; the device is kept for the caller's audience, moved to it if another had it |
+| `DELETE {prefix}/subscribe` | `{"endpoint": ".."}` | 204; the caller's device is forgotten |
+| `POST {prefix}/status` | `{"endpoint": ".."}` | `{"subscribed": true}` when that device is the caller's (what `state()` asks) |
+
+`audience_of` returning None is 401.  It may take the server's state first, `fn login(app: &App, req:
+&http.Request) ?[]u8`, to apply the app's own request checks (an allowed `Host`, a session).  The routes that change
+or ask about a subscription answer 403 to a cross-site request: `Sec-Fetch-Site: cross-site` or `same-site`, or,
+without that field, an `Origin` that is not the request's `Host` (no page of another site subscribes for a user).  A subscription whose endpoint no push may go to (plain `http`, loopback, the
+private network, a metadata address: see "The endpoint is attacker-supplied" below) or whose keys are not a P-256
+point and a 16-byte secret is 400, refused before it is stored.  The routes go in the route tuple as they are (a
+route tuple may hold route tuples); they find the hub as the server state's field of type `web.Push(A)`, and a
+state without one is a compile error that names the field to add.
+
+**Audiences.**  An integer audience is stored as an SQLite INTEGER, `[]u8`, `String` or `Str` as TEXT, any other
+type as its std.json text.  `hub.devices(&who)` counts a person's devices (a settings page); `hub.subscribe(&who,
+&sub)` and `hub.unsubscribe(&who, endpoint)` are what the routes call, for a test or an import.
+
+**Sending.**  `hub.notify(who, note)` sends to the audience's devices, `hub.notify_all(note)` to every device.
+Eight devices are sent to at once (`PushOptions.concurrency`), each on a fiber of its own and within
+`PushOptions.send.timeout` (15 s).  A push service answering 404 or 410, or an endpoint or keys no push can use,
+deletes the device; a delivery stamps its `last_ok_at`; anything else (a timeout, a refused key, 413, 429, 5xx)
+counts as failed and keeps it.  The result is `web.Sent { delivered, pruned, failed }`; dropping it is error T0908
+(`failed` is how a push service outage or a bad key shows), `_ = ` drops it on purpose.
+
+`web.Notification { title, body, url, tag, icon, badge }` (all optional) is what std.web's service worker shows;
+tapping it opens `url`.  Written as a literal in the call, it is checked at compile time:
+
+```
+hub.notify(who, web.Notification { url: Some("https://evil.example/") })?
+//                                            ^^^^^^^^^^^^^^^^^^^^^^^ error[C0005]: a notification's `url` is a
+//     path of the app's own origin (help: write a path such as "/inbox?id=7" ..)
+```
+
+and so are literal texts longer than one push carries (3,993 bytes).  A note held in a variable is checked when it
+is sent (`PushError.Push(InvalidUrl)`, `Push(PayloadTooLarge)`).  `PushOptions.send` (a `push.Options`) sets each
+message's `ttl_secs`, `urgency` and `topic`.
+
+**Tables and migrations.**  The hub's tables are `_web_push_keys` and `_web_push_subscriptions(id, audience,
+endpoint UNIQUE, p256dh, auth, created_at, last_ok_at)`, in the app's database file, so the app can join on them.
+An app with a std.db.migrate plan owns its schema: append the hub's steps, and run the plan before `open`:
+
+```
+const SCHEMA = migrate.Plan {
+    steps: &[Step.sql("tables", @embed_file("tables.sql")), web.PUSH_STEPS[0]],
+    ..
+}
+```
+
+A later hub version adds a step to `web.PUSH_STEPS` (never edits one); append it too.  `open` never creates tables
+under a plan: without them it is `PushError.TablesMissing`.  An app with no plan opens with
+`web.PushOptions { create_tables: true }`.  The hub has its own connection to the file (WAL, a busy timeout,
+foreign keys) and writes briefly: one statement per subscribe, one transaction per notify.
+
+**Keys.**  The VAPID key is made on the first `open` and stored in `_web_push_keys`; every later open uses it, so
+subscriptions stay valid across restarts.  To keep it out of the database, pass it from the program's settings:
+`web.PushOptions { vapid_key: s.vapid_key }` with a `?cli.Secret` setting holding the base64url scalar (what
+`web-push generate-vapid-keys` prints) or a PEM.
+
+**Tests** need no network.  `web.PushTestService.run(&env, body)` serves an https push service on 127.0.0.1 on one
+fiber and runs `body(&svc)` on another; `svc.options(true)` are hub options that trust its test root and allow
+loopback (nothing else does).  `svc.device()` is a fresh browser: POST its `subscription` to the subscribe route;
+`svc.received(&dev)` counts what reached it, `svc.last(alloc, &dev)` is the last decrypted payload, and
+`svc.answer_gone(&dev)` makes the service answer 410 from then on:
+
+```
+let done = web.PushTestService.run(&env, fn |&env| (svc: &web.PushTestService) !void {
+    var app = App { push: web.Push([]u8).open(&env, ":memory:", "mailto:t@example.com", svc.options(true))? }
+    defer app.deinit()
+    let phone = svc.device()?
+    defer phone.deinit()
+    // .. POST phone.subscription to /api/push/subscribe as "ada" ..
+    svc.answer_gone(&phone)
+    let sent = app.push.notify("ada", web.Notification { title: Some("hi") })?
+    testing.expect(sent.pruned == 1)?
+    Ok()
+})?
+done?
+```
+
+tests/run/web_push_hub.charmi is the whole round trip: subscribe through the routes, notify, prune on 410,
+unsubscribe, 401.
+
+**Before and after** (agentio's `push/webpush.charmi`, 482 lines, and fridgie's forecast push, about 150): a key
+file or row made on first use, a subscriptions file or table with its lock, subscribe / unsubscribe / key handlers
+that decode and re-validate the subscription, a send loop matching every `Outcome`, and a second pass deleting the
+gone devices.  After: the field, `open`, the routes line and `notify`; the app keeps only what is its own (muted
+projects, a presence check, the message text).
+
+## Under the hood: `std.web.push`
+
+`import std.web.push` is the protocol without storage, for a store or a queue of your own.
 
 **Keys, once.**  The server has one VAPID key pair.  Its public half is the page's `applicationServerKey`; its
 private half is a linear `VapidKeys` that is never printed and leaves only as `SecretBytes`.
@@ -99,8 +247,9 @@ subject must be a `mailto:` or `https:` URL), `InvalidTopic`, `Fetch(..)` (the p
 **In the browser.**  An app with a bundler imports an ES module that std.web writes, as it writes `web.typescript`
 (`web.write_client(&env, "web/src/lib/charmi.ts")?`; keep it current with `testing.expect(web.CLIENT_TS ==
 @embed_file("../web/src/lib/charmi.ts"))?`): `import { push, type PushState } from "./lib/charmi"`.  A web.spa app gets
-the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `push.routes(prefix, ..)` mounts
-(default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`); every call takes an optional `prefix`.
+the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `web.Push(A).routes(prefix, ..)`
+mounts (default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`, `POST /status`); every call takes an
+optional `prefix`.
 
 ```js
 const state = await push.state()                 // "unsupported" | "needs-install" | "denied" | "off" | "on"
@@ -109,7 +258,8 @@ button.onclick = async () => setS(on ? await push.disable() : await push.enable(
 ```
 
 `enable` is idempotent: a subscription made with another server key is dropped and made again.  `state` is `"on"` only
-when the subscription uses the server's current key.  On iPhone and iPad, Safari allows Push only from a Home Screen
+when the server holds this browser's endpoint for the user asking (`POST /status`) and the subscription uses the
+server's current key; a missing or failing status route is `"off"`.  On iPhone and iPad, Safari allows Push only from a Home Screen
 app: outside one `state()` is `"needs-install"` and `push.installHint()` is the text to show ("tap Share, then Add to
 Home Screen"; `null` when not needed).  Keep the button hidden for `"unsupported"` and explain `"denied"` (the browser's settings).
 

@@ -233,6 +233,32 @@ pub const SubscriptionKeys = struct {
     /// `{:?}` hides the secret: with it and the endpoint anyone can push to the browser.
     pub const REDACTED: [][]u8 = &["auth"]
 
+    /// The keys from their base64url texts (a row of your own table): `InvalidSubscriptionKey` unless both are
+    /// base64url of a P-256 point and a 16-byte secret.
+    pub fn init(alloc: Allocator, p256dh: []u8, auth: []u8) PushError!SubscriptionKeys {
+        let point = String.from(
+            alloc,
+            Str.from_ascii(p256dh) ?? return Err(PushError.InvalidSubscriptionKey),
+        )?
+        errdefer point.deinit()
+        let secret = String.from(
+            alloc,
+            Str.from_ascii(auth) ?? return Err(PushError.InvalidSubscriptionKey),
+        )?
+        let keys = SubscriptionKeys { p256dh: point, auth: secret }
+        if keys.check() is Err(e) {
+            keys.deinit()
+            return Err(e)
+        }
+        Ok(keys)
+    }
+
+    /// `InvalidSubscriptionKey` unless `p256dh` is base64url of a P-256 point and `auth` of 16 bytes.
+    pub fn check(self: &Self) PushError!void {
+        _ = ClientKeys.of(self)?
+        Ok()
+    }
+
     pub fn deinit(self: Self) void {
         let SubscriptionKeys { p256dh, auth } = self
         p256dh.deinit()
@@ -282,8 +308,11 @@ pub const Notification = struct {
     /// A later notification with the same tag replaces this one on the device.
     pub tag: ?[]u8 = None,
     pub icon: ?[]u8 = None,
+    /// The small monochrome icon of the status bar (Android).
+    pub badge: ?[]u8 = None,
 
-    /// The JSON payload: `{"title":..,"body":..,"url":..,"tag":..,"icon":..}` with the fields that are set.
+    /// The JSON payload: `{"title":..,"body":..,"url":..,"tag":..,"icon":..,"badge":..}` with the fields that are
+    /// set.
     pub fn to_json(self: &Self, alloc: Allocator) PushError!List(u8) {
         if self.url is Some(u) {
             if not is_own_path(u) { return Err(PushError.InvalidUrl) }
@@ -296,6 +325,7 @@ pub const Notification = struct {
             ("url", self.url),
             ("tag", self.tag),
             ("icon", self.icon),
+            ("badge", self.badge),
         ] {
             let v = value ?? continue
             if out.len() > 1 { out.push(b',')? }
@@ -669,6 +699,34 @@ fn seal(
     Ok(body)
 }
 
+/// The browser's side of RFC 8291: the payload of the aes128gcm `body` for the subscription whose private key is
+/// `ua` and whose secret is `auth` (a test push service reads what a server sent; `PushTestService`).  A body that
+/// is not one record for this key is `PushError.Crypto`.
+pub fn open_message(
+    alloc: Allocator,
+    ua: &EcdhP256.StaticSecret,
+    auth: &[AUTH_LEN]u8,
+    body: []u8,
+) PushError!List(u8) {
+    let salt = body.slice(0, SALT_LEN) ?? return Err(PushError.Crypto(CryptoError.InvalidLength))
+    let sender_bytes = body.slice(SALT_LEN + 5, HEADER_LEN)
+        ?? return Err(PushError.Crypto(CryptoError.InvalidLength))
+    var sender: [POINT_LEN]u8 = [0u8] ** POINT_LEN
+    var salt_arr: [SALT_LEN]u8 = [0u8] ** SALT_LEN
+    for i in 0..POINT_LEN { sender[i] = sender_bytes[i] }
+    for i in 0..SALT_LEN { salt_arr[i] = salt[i] }
+    let ua_point = ua.public().to_sec1()
+    defer let shared = ua.diffie_hellman(&EcdhP256.Public.from_sec1(&sender)?)?
+    let (key, nonce) = content_keys(alloc, &shared, &ua_point, &sender, &salt_arr, auth)?
+    defer key.deinit()
+    defer nonce.deinit()
+    errdefer var record = List(u8).init(alloc)
+    record.extend_from_slice(body.slice(HEADER_LEN, body.len) ?? "")?
+    key.open(*nonce.expose(), "", &mut record)?
+    if record.pop() != Some(LAST_RECORD) { return Err(PushError.Crypto(CryptoError.BadEncoding)) }
+    Ok(record)
+}
+
 /// Refuses an endpoint a push could be steered with (`PushError.InvalidEndpoint`): not `https`, with user info, or
 /// at a host `allow` refuses (an IP address outside it, `localhost` unless it allows loopback).  A host name is
 /// checked again when the push is sent, on every address it resolves to, and the connection is made to an address
@@ -706,9 +764,9 @@ fn is_localhost(name: []u8) bool {
     host == "localhost" or mem.ends_with(u8, host, ".localhost")
 }
 
-// A path on the app's own origin: `/` then not a second `/` or `\` (`//evil.example` is another origin), and no
+/// A path on the app's own origin (a notification's `url`): `/` then not a second `/` or `\` (`//evil.example` is another origin), and no
 // control byte (a URL parser drops tabs and newlines, so `/\t/evil.example` is `//evil.example`).
-fn is_own_path(u: []u8) bool {
+pub fn is_own_path(u: []u8) bool {
     if u.len == 0 or u[0] != b'/' { return false }
     if u.len > 1 and (u[1] == b'/' or u[1] == b'\\') { return false }
     for c in u {
@@ -840,30 +898,13 @@ fn refused(comptime T: type, comptime E: type, r: E!T) testing.TestError!E {
     }
 }
 
-// The browser's side of RFC 8291: decrypts `body` with the subscription's private scalar `ua_secret` and `auth`.
+// The browser's side of RFC 8291 for a test: decrypts `body` with the subscription's private scalar `ua_secret`.
 fn decrypt(alloc: Allocator, ua_secret: &Secret(SCALAR_LEN), auth: &[AUTH_LEN]u8, body: []u8) !List(
     u8,
 ) {
-    let header_len = HEADER_LEN
-    let salt = body.slice(0, SALT_LEN) ?? return Err(testing.fail("short body"))
     testing.expect_eq([]u8, x"0000100041", body.slice(SALT_LEN, SALT_LEN + 5) ?? "")?
-    let sender_bytes = body.slice(SALT_LEN + 5, header_len)
-        ?? return Err(testing.fail("short body"))
-    var sender: [POINT_LEN]u8 = [0u8] ** POINT_LEN
-    var salt_arr: [SALT_LEN]u8 = [0u8] ** SALT_LEN
-    for i in 0..POINT_LEN { sender[i] = sender_bytes[i] }
-    for i in 0..SALT_LEN { salt_arr[i] = salt[i] }
     defer let mine = EcdhP256.StaticSecret.from(ua_secret)?
-    let ua = mine.public().to_sec1()
-    defer let shared = mine.diffie_hellman(&EcdhP256.Public.from_sec1(&sender)?)?
-    let (key, nonce) = content_keys(alloc, &shared, &ua, &sender, &salt_arr, auth)?
-    defer key.deinit()
-    defer nonce.deinit()
-    errdefer var record = List(u8).init(alloc)
-    record.extend_from_slice(body.slice(header_len, body.len) ?? "")?
-    key.open(*nonce.expose(), "", &mut record)?
-    testing.expect(record.pop() == Some(LAST_RECORD))?
-    Ok(record)
+    Ok(open_message(alloc, &mine, auth, body)?)
 }
 
 test "RFC 8291 appendix A: the example encrypts to the example body and decrypts back" (
