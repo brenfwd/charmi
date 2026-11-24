@@ -4,15 +4,16 @@ export type PushState = "unsupported" | "needs-install" | "denied" | "off" | "on
 
 /** Web Push in the browser (std.web.push); `prefix` is where `push.routes` is mounted (default "/api/push"). */
 export interface CharmiPush {
-  /** "needs-install": iOS/iPadOS Safari outside a Home Screen app; "off": no subscription the server knows. */
+  /** "needs-install": iOS/iPadOS Safari outside a Home Screen app; "denied": blocked in the browser's settings;
+   *  "off": no subscription the server knows; "on": subscribed with the server's key. */
   state(prefix?: string): Promise<PushState>;
-  /** Call from a click or tap: asks permission, subscribes, tells the server. */
+  /** Call from a click or tap: asks permission, subscribes, tells the server.  Resolves to the new state. */
   enable(prefix?: string): Promise<PushState>;
+  /** Unsubscribes and tells the server.  Resolves to the new state. */
   disable(prefix?: string): Promise<PushState>;
-  /** "Share, Add to Home Screen" text for an iOS/iPadOS user. */
-  installHint(): string;
+  /** "Share, Add to Home Screen" text on iOS/iPadOS Safari outside a Home Screen app; null elsewhere. */
+  installHint(): string | null;
 }
-
 export interface Charmi {
   /** The server's build id, once known. */
   readonly build: string | null;
