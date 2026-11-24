@@ -82,7 +82,9 @@ def sync(lane: str) -> bool:
     dest = f"{HOST}:{remote_dir(lane)}/"
     cmd = ["rsync", "-a", "--delete", "-e", " ".join(SSH), *RSYNC_FILTERS, ROOT + "/", dest]
     # the lane directory may not exist yet: rsync creates the last component only
-    prep = subprocess.run([*SSH, HOST, f"mkdir -p {remote_dir(lane)}"], capture_output=True, check=False)
+    # and .last-used now: another lane's eviction takes the oldest first, not the one being synced
+    prep = subprocess.run([*SSH, HOST, f"mkdir -p {remote_dir(lane)} && touch {remote_dir(lane)}/.last-used"],
+                          capture_output=True, check=False)
     if prep.returncode != 0 or subprocess.run(cmd, check=False).returncode != 0:
         return False
     extra = tracked_but_ignored(ROOT)
