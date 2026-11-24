@@ -5,8 +5,10 @@
 // pending: not ended
 // drained: ended
 // worker stopped, 3 jobs
+// 2 threads woke on cancel
 import std.io
 import std.sync.Atomic
+import std.sync.Cancel
 import std.sync.Channel
 import std.thread
 
@@ -30,29 +32,47 @@ fn ends_when_drained(env: &Env, out: dyn io.Writer) !void {
     Ok()
 }
 
+/// A worker beside a cancellation signal: it takes jobs until the signal fires, with no never-taken arm.
+fn work_until_cancelled(env: &Env, out: dyn io.Writer) !void {
+    defer var jobs = Channel(u32).init(env.allocator(), 4)?
+    var stop_ch = Channel(u8).unbounded(env.allocator())
+    defer stop_ch.deinit()
+    let stop = Cancel.of(&stop_ch)
+    for j in 0u32..3 { _ = jobs.sender().send(j) }
+    var work = jobs.consumer()
+    var done: u32 = 0
+    while true {
+        select biased {
+            let _ = work.recv() => {
+                done +%= 1
+                if done == 3 { stop.cancel() }
+            },
+            work.closed() => break,
+            stop.closed() => break,
+        }
+    }
+    out.println("worker stopped, {} jobs", done)?
+    Ok()
+}
+
 pub fn main(env: Env) !void {
     defer env.finish()
     var out = env.stdout()
     ends_when_drained(&env, &mut out)?
-    defer var jobs = Channel(u32).init(env.allocator(), 4)?
-    let done = Atomic(u32).init(0)
-    thread.scope(env.allocator(), fn |&jobs, &done| (g) {
+    work_until_cancelled(&env, &mut out)?
+    // A thread parked on a lone `closed()` arm wakes when the scope is cancelled.
+    let woke = Atomic(u32).init(0)
+    thread.scope(env.allocator(), fn |&woke| (g) {
         let stop = g.cancel_signal()
-        g.spawn(fn |stop, &jobs, &done| () {
-            var work = jobs.consumer()
-            while true {
-                select biased {
-                    let _ = work.recv() => {
-                        if done.fetch_add(1, .Relaxed) == 2 { stop.cancel() }
-                    },
-                    work.closed() => break,
-                    stop.closed() => break,
+        for _ in 0..2 {
+            g.spawn(fn |stop, &woke| () {
+                select {
+                    stop.closed() => { _ = woke.fetch_add(1, .Relaxed) },
                 }
-            }
-        })
-        let tx = jobs.sender()
-        for j in 0u32..3 { _ = tx.send(j) }
+            })
+        }
+        g.cancel()
     })
-    out.println("worker stopped, {} jobs", done.into_inner())?
+    out.println("{} threads woke on cancel", woke.into_inner())?
     Ok()
 }
