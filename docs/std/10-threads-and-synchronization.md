@@ -77,9 +77,9 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   the channel lives in a `Box` that outlives them).
 * `Shared(T)`: an immutable `T` shared by counted handles, on one thread
   or many (Rust's `Arc`).  `Shared(T).init(alloc, x)?` makes the
-  first handle (`try_new` hands `x` back on failure), `h.get()` gives `&T`,
+  first handle (`try_init` hands `x` back on failure), `h.get()` gives `&T`,
   `h.clone()` one more handle to the same value (no copy, cannot fail),
-  `h.count()` the number of handles.  Each handle is linear and released
+  `h.strong_count()` the number of handles.  Each handle is linear and released
   by `h.deinit()`; the last one destroys the value (`mem.dispose`) and frees
   the block, or `h.into_inner()` gives it back (`None` while other handles
   live).  There is no mutable access: share a `Shared(Mutex(T))` to write.
