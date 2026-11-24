@@ -41,7 +41,7 @@ pub fn open(alloc: Allocator, path: []u8) !sqlite.Conn {
 
 `run` returns a `migrate.Report`: `from` and `to` (the versions before and after), `objects_changed` (the views and
 triggers were re-created differently) and `changed()` (either); `{}` prints it as a sentence.  It fails with a
-`migrate.Error` (`{}` prints a sentence for the operator): `TooNew`, `Step` (the version, the step's name and the
+`migrate.MigrateError` (`{}` prints a sentence for the operator): `TooNew`, `Step` (the version, the step's name and the
 database's error), `ForeignKey` (the table), `InTransaction` (`run` was called inside one), `Db`.
 
 ## Steps
@@ -84,7 +84,7 @@ or key needs the table rebuilt.  `Step.rebuild("items", NEW_CREATE)` does SQLite
    or `rebuild_with`, or the copy fails;
 6. drop `items_old`, re-create the saved indexes, triggers and views;
 7. after every step, `pragma_foreign_key_check`: a row pointing nowhere rolls everything back with
-   `Error.ForeignKey` naming the table.
+   `MigrateError.ForeignKey` naming the table.
 
 ## Views and triggers
 
