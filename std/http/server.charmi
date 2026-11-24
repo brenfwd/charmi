@@ -25,6 +25,7 @@ import std.http.options
 import std.http.options.BUSY_RESPONSE
 import std.http.options.BUSY_RETRY_AFTER
 import std.http.options.BUSY_SSE_BODY
+import std.http.options.Guard
 import std.http.options.StreamSlots
 import std.http.parse
 import std.http.parse.BodyKind
@@ -137,6 +138,7 @@ pub fn reason(code: u16) []u8 {
         410 => "Gone",
         411 => "Length Required",
         417 => "Expectation Failed",
+        421 => "Misdirected Request",
         413 => "Content Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
@@ -812,6 +814,8 @@ pub fn Route(comptime H: type) type {
         pub handler: H,
         /// The most body bytes this route takes; None: the server's limit (`Options.limits.body`).
         pub body_limit: ?usize,
+        /// Whether a write from another site's page is refused (403) on this route: true unless `cross_origin()`.
+        pub checks_origin: bool,
 
         const Self = @This()
 
@@ -823,7 +827,21 @@ pub fn Route(comptime H: type) type {
                 method: self.method,
                 pattern: self.pattern,
                 handler: self.handler,
-                body_limit: Some(n)
+                body_limit: Some(n),
+                checks_origin: self.checks_origin
+            }
+        }
+
+        /// This route takes writes from other sites' pages too: a webhook, a public API with its own
+        /// authentication.  `http.post("/hooks/github", github_hook).cross_origin()`.  Every other route refuses a
+        /// POST, PUT, PATCH or DELETE that a browser says another site sent (`Options.check_origin`).
+        pub fn cross_origin(self: Self) Self {
+            Self {
+                method: self.method,
+                pattern: self.pattern,
+                handler: self.handler,
+                body_limit: self.body_limit,
+                checks_origin: false
             }
         }
     }
@@ -838,7 +856,13 @@ pub fn route(
 ) Route(H) {
     comptime check_pattern(pattern)
     comptime check_handler(H, pattern)
-    Route(H) { method: method, pattern: pattern, handler: handler, body_limit: None }
+    Route(H) {
+        method: method,
+        pattern: pattern,
+        handler: handler,
+        body_limit: None,
+        checks_origin: true
+    }
 }
 
 // What is wrong with a route pattern.
@@ -995,7 +1019,8 @@ fn run_handler(
     if r is Err(e) { res.fail(status_of(&e)) }
 }
 
-// Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.
+// Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.  The request
+// guard first (std.http.options): 421 for a Host the server does not answer to, 403 for a cross-origin write.
 fn dispatch(
     comptime S: type,
     state: &S,
@@ -1003,13 +1028,27 @@ fn dispatch(
     comptime routes: R,
     req: &mut Request,
     res: &mut Response,
+    opts: &Options,
+    guard: &Guard,
 ) void {
+    let host = req.head.header("host")
+    if not options.host_allowed(opts, host) {
+        guard.refused_host(host ?? "")
+        res.reset(421)
+        return
+    }
     var path_hit = false
     comptime for f in R.fields {
         const r = @field(routes, f.name)
         if match_path(r.pattern, req.path, &mut req.params) {
             path_hit = true
             if method_matches(r.method, req.head.method) {
+                if r.checks_origin and
+                    opts.check_origin and
+                    options.is_cross_origin_write(&req.head) {
+                    res.reset(403)
+                    return
+                }
                 run_handler(S, state, @type_of(r.handler), r.handler, req, res)
                 return
             }
@@ -1085,6 +1124,7 @@ pub const Server = linear struct {
         let opts = self.options
         let alloc = self.alloc
         let streams = StreamSlots.init(opts.max_streams)
+        let guard = Guard.init()
         loop {
             match fiber.select(Listener, &self.listener, Signal, stops) {
                 Ok(.Readable) => {
@@ -1097,8 +1137,19 @@ pub const Server = linear struct {
                         turn_away(accepted)
                         continue
                     }
-                    let serve = fn |state, accepted, stop, &opts, &streams, alloc| () {
-                        serve_conn(S, state, R, routes, accepted, &stop, &opts, &streams, alloc)
+                    let serve = fn |state, accepted, stop, &opts, &streams, &guard, alloc| () {
+                        serve_conn(
+                            S,
+                            state,
+                            R,
+                            routes,
+                            accepted,
+                            &stop,
+                            &opts,
+                            &streams,
+                            &guard,
+                            alloc,
+                        )
                     }
                     // (bound first: matching on the call directly trips the generic linear pre-check; lane charmc-comptime-fn-diags)
                     let spawned = fiber.spawn(CONN_STACK, serve)
@@ -1125,6 +1176,7 @@ pub const Server = linear struct {
         rest.free_empty()
         stop_all.deinit()
         streams.deinit()
+        guard.deinit()
     }
 
     pub fn deinit(self: Self) void {
@@ -1185,6 +1237,7 @@ fn serve_conn(
     stop: &Consumer(u8),
     opts: &Options,
     streams: &StreamSlots,
+    guard: &Guard,
     alloc: Allocator,
 ) void {
     defer var conn = c
@@ -1217,7 +1270,9 @@ fn serve_conn(
             used,
             stop,
             &wide,
+            opts,
             streams,
+            guard,
             alloc,
         )
         if not keep { return }
@@ -1238,7 +1293,9 @@ fn exchange(
     used: usize,
     stop: &Consumer(u8),
     lim: &Limits,
+    opts: &Options,
     streams: &StreamSlots,
+    guard: &Guard,
     alloc: Allocator,
 ) bool {
     let bytes = buf.as_slice()
@@ -1284,7 +1341,7 @@ fn exchange(
         streams: streams,
         streaming: false
     }
-    dispatch(S, state, R, routes, &mut req, &mut res)
+    dispatch(S, state, R, routes, &mut req, &mut res, opts, guard)
     let sent = res.finish().is_ok()
     let keep = sent and res.keep_alive and used > 0
     res.deinit()
