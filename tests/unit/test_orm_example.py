@@ -115,6 +115,15 @@ BAD = [
      "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
     ("UPDATE users SET nickname = $min ?? nickname, age = NULL RETURNING id", "NULL R",
      "`age` is NOT NULL\n  help: give it a value, or make the field `?T`"),
+    # Window functions and the tables SQLite keeps (std-orm-3)
+    ("SELECT count(*) OVER () AS n FROM users", "OVER",
+     "window functions (`OVER (..)`) are not supported\n  help: compute the running value in Charmi over the rows,"
+     " or use a correlated subquery"),
+    ("SELECT name FROM pragma_table_info", "pragma_table_info",
+     "`pragma_table_info` takes an argument\n  help: write `pragma_table_info(\"table\")`"),
+    ("SELECT data_version FROM pragma_data_version(\"x\")", "pragma_data_version",
+     "`pragma_data_version` takes no argument\n  help: write `pragma_data_version` alone"),
+    ("SELECT nme FROM sqlite_master", "nme", "no column `nme` in the tables of FROM\n  help: did you mean `name`?"),
 ]
 
 
@@ -333,15 +342,14 @@ class QueryErrorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(proc.stdout, "small 0 big 3\n")
 
-    def test_too_many_tables_is_an_error_at_the_field(self) -> None:
-        tables = "".join(f"pub t{i}: T, " for i in range(33))
+    def test_a_schema_has_as_many_tables_as_it_needs(self) -> None:
+        tables = "".join(f"pub t{i}: T, " for i in range(40))
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
             package(d, "import std.db.orm\nimport std.db.sqlite\n\nconst T = struct { @orm.primary_key pub a: i64 }\n"
                        f"const Db = orm.Database(struct {{ {tables}}}, sqlite.Driver)\n\n"
                        "pub fn main() i32 {\n    let _ = Db.CREATE\n    0\n}\n")
             proc = charmc(d, "check", "src/main.charmi")
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("error[C0005]: too many tables and views (at most 32)", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_the_doc_example_runs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="charmi-orm-") as d:
