@@ -58,6 +58,7 @@ import std.db.orm.core.scalar
 import std.db.orm.core.sql_string
 import std.db.orm.core.tok
 import std.db.orm.core.tok_at
+import std.db.orm.core.col_at
 import std.mem
 import std.meta.text
 
@@ -228,12 +229,15 @@ fn check_view(p: &Parser, t: usize, first: usize, count: usize) {
 
 /// The column key of column `i` (of `p.cols`) read through FROM entry `e`: a self-join reads one column
 /// through two entries, told apart by this.
-fn column_key(e: usize, i: usize) usize { e *% core.MAX_RCOLS +% i }
+/// More than the columns of the relations of any one statement, so a key's `e` and `i` stay apart.
+const KEY_STRIDE: usize = 1 << 20
+
+fn column_key(e: usize, i: usize) usize { e *% KEY_STRIDE +% i }
 
 /// The column of entry `e`'s relation named `name`: its index in `p.cols`.
 fn entry_col(p: &Parser, e: usize, name: []u8) ?usize {
     let r = p.rels[p.scope[e].rel]
-    for i in r.first..r.first + r.count { if same_name(p.cols[i].name, name) { return Some(i) } }
+    for i in r.first..r.first + r.count { if same_name(col_at(p, i).name, name) { return Some(i) } }
     None
 }
 
@@ -241,7 +245,7 @@ fn rel_names(p: &Parser, r: usize) [64][]u8 {
     var names: [64][]u8 = [""] ** 64
     let rel = p.rels[r]
     for i in rel.first..rel.first + rel.count {
-        if i - rel.first < 64 { names[i - rel.first] = p.cols[i].name }
+        if i - rel.first < 64 { names[i - rel.first] = col_at(p, i).name }
     }
     names
 }
@@ -250,11 +254,11 @@ fn min_len(a: usize, b: usize) usize { if a < b { a } else { b } }
 
 /// Emits column `i` read through entry `e`; its type.
 fn use_col(p: &mut Parser, e: usize, i: usize) Ty {
-    emit(p, text.concat(p.scope[e].prefix, quoted(p.cols[i].name)))
+    emit(p, text.concat(p.scope[e].prefix, quoted(col_at(p, i).name)))
     let key = column_key(e, i)
     p.last_ref = Some(key)
     if p.tracking { note_ref(p, key) }
-    nullable_of(p.cols[i].ty, p.scope[e].nullable)
+    nullable_of(col_at(p, i).ty, p.scope[e].nullable)
 }
 
 fn note_ref(p: &mut Parser, key: usize) {
@@ -369,7 +373,7 @@ fn unknown_column(p: &Parser, t: Tok) never {
         let r = p.rels[p.scope[e].rel]
         for i in r.first..r.first + r.count {
             if k < 256 {
-                names[k] = p.cols[i].name
+                names[k] = col_at(p, i).name
                 k += 1
             }
         }
@@ -1610,7 +1614,7 @@ fn define_cte(p: &mut Parser, r: usize, first: usize, count: usize) {
     p.rels[r].first = p.ncols
     p.rels[r].count = 0
     for i in 0..count {
-        let name = if listed > 0 { p.cols[listed_first + i].name } else { p.outs[first + i].name }
+        let name = if listed > 0 { col_at(p, listed_first + i).name } else { p.outs[first + i].name }
         add_col(p, r, name, p.outs[first + i].ty, p.outs[first + i].span)
     }
     p.rels[r].pending = false
@@ -1781,7 +1785,7 @@ fn star(p: &mut Parser, only: ?usize, at: Span) {
             if not first { emit(p, ", ") }
             first = false
             let ty = use_col(p, e, i)
-            add_out(p, p.cols[i].name, ty, at, Some(column_key(e, i)))
+            add_out(p, col_at(p, i).name, ty, at, Some(column_key(e, i)))
         }
     }
     if first { fail(at, "`*` has no table to take columns from", "add `FROM table`") }
@@ -1803,7 +1807,7 @@ fn select_item(p: &mut Parser, index: usize) {
     let bare = if one_name { p.last_ref } else { None }
     var name: []u8 = ""
     if bare is Some(key) {
-        name = p.cols[key % core.MAX_RCOLS].name
+        name = col_at(p, key % KEY_STRIDE).name
     } else if t.k == Tk.Word and p.toks[start + 1].k == Tk.Open {
         name = call_name(p, start, index)
     }
@@ -2086,7 +2090,7 @@ fn push_entry(
 /// The relation a FROM item names: a CTE (the latest of that name), else a table or view of the schema.
 fn find_rel(p: &Parser, t: Tok) usize {
     var r = p.nrels
-    while r > p.schema.ntables {
+    while r > p.schema.tables.len {
         r -= 1
         if p.rels[r].name.len > 0 and same_name(p.rels[r].name, t.text) {
             if p.rels[r].pending and p.rels[r].count == 0 {
@@ -2099,11 +2103,11 @@ fn find_rel(p: &Parser, t: Tok) usize {
             return r
         }
     }
-    for i in 0..p.schema.ntables { if same_name(p.schema.tables[i].name, t.text) { return i } }
+    for i in 0..p.schema.tables.len { if same_name(p.schema.tables[i].name, t.text) { return i } }
     var names: [64][]u8 = [""] ** 64
     var k: usize = 0
     for i in 0..p.nrels {
-        if p.rels[i].name.len > 0 and (i < p.schema.ntables or not p.rels[i].pending) and k < 64 {
+        if p.rels[i].name.len > 0 and (i < p.schema.tables.len or not p.rels[i].pending) and k < 64 {
             names[k] = p.rels[i].name
             k += 1
         }
@@ -2181,16 +2185,16 @@ fn target_table(p: &mut Parser) usize {
         fail(t.span, text.concat("expected a table name, found ", describe_tok(t)), "")
     }
     var found: ?usize = None
-    for i in 0..p.schema.ntables {
+    for i in 0..p.schema.tables.len {
         if same_name(p.schema.tables[i].name, t.text) { found = Some(i) }
     }
     let i = found ?? {
         var names: [64][]u8 = [""] ** 64
-        for k in 0..p.schema.ntables { if k < 64 { names[k] = p.schema.tables[k].name } }
+        for k in 0..p.schema.tables.len { if k < 64 { names[k] = p.schema.tables[k].name } }
         fail(
             t.span,
             cat("no table `", t.text, "` in the schema"),
-            did_you_mean(t.text, names[0..min_len(p.schema.ntables, 64)]),
+            did_you_mean(t.text, names[0..min_len(p.schema.tables.len, 64)]),
         )
     }
     if p.schema.tables[i].view {
