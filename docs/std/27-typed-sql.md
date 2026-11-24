@@ -28,10 +28,26 @@ defer db.close()
 db.create_tables()?                                  // CREATE TABLE / INDEX IF NOT EXISTS, views
 ```
 
-A column is an integer type, `bool`, `f64`, `[]u8` or `String`, or `?` of one.  The schema struct's `pub` fields
-are the tables, in the order `create_tables` makes them.  `Db.CREATE` is the DDL as a string, and
-`orm.table_sql` / `orm.view_sql` give one table's or view's: migrations (`std.db.orm` lane 2) build on these, and
-`db.exec_sql(text)` runs a raw step (a PRAGMA, an `ALTER TABLE`) unchecked.
+A column is an integer type, `bool`, `f64`, `[]u8` or `String` (TEXT), `List(u8)` (a BLOB), or `?` of one.  The
+schema struct's `pub` fields are the tables, in the order `create_tables` makes them.  `Db.CREATE` is the DDL as a
+string, and `orm.table_sql` / `orm.view_sql` give one table's or view's: migrations (`std.db.orm` lane 2) build on
+these.
+
+**Raw SQL** is the escape hatch for what the statements do not cover: `db.exec_sql(text)` runs a step that returns
+no rows (a PRAGMA that sets something, `ALTER TABLE`, a trigger), unchecked; `db.connection()` is the driver's
+connection (`std.db`), whose `statement(sql)` steps and reads rows by hand.  SQLite's own tables need neither:
+`sqlite_master` (`sqlite_schema`), `pragma_table_info("t")`, `pragma_index_list("t")`, `pragma_data_version` and
+`pragma_user_version` are read like tables, checked and typed, and `changes()`, `total_changes()` and
+`last_insert_rowid()` are functions:
+
+```charmi
+let needs = db.first {
+    SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = "table" AND name = "items")
+       AND NOT EXISTS (SELECT 1 FROM pragma_table_info("items") WHERE name = "receipt_id") AS missing
+}? ?? return Err(error.NoAnswer)
+if needs.missing { db.exec_sql("ALTER TABLE items ADD COLUMN receipt_id INTEGER")? }
+let rev = db.first { SELECT total_changes() + (SELECT data_version FROM pragma_data_version) AS n }?
+```
 
 ## Statements
 
@@ -60,8 +76,15 @@ LEFT JOIN, an aggregate, a scalar subquery.
 
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
-writes NULL; `coalesce($quantity, 1)` takes a `?f64`.  Text parameters are `[]u8` (`$(s.as_bytes())` for a
-`String`).
+writes NULL; `coalesce($quantity, 1)` takes a `?f64`.  A text parameter takes a `[]u8`, a `String` or a
+reference to one (`?` of one where NULL fits), so a JSON-decoded body binds as it is: `$body.name` with
+`name: String`.  A blob parameter takes a `[]u8` or a `List(u8)`:
+
+```charmi
+let set = db.exec { UPDATE receipts SET image = $bytes, image_type = $kind WHERE id = $id }?
+let img = db.first { SELECT image, image_type FROM receipts WHERE id = $id AND image IS NOT NULL }?
+// img: ?struct { image: ?List(u8), image_type: ?String }
+```
 
 **What is checked**: every table, column and function name (with a did-you-mean); ambiguity across joins; the
 kinds on both sides of a comparison, in arithmetic, in a function's arguments and in CASE branches; `= NULL`;
@@ -69,6 +92,10 @@ conditions that are not true or false; aggregates outside the select list and HA
 aggregate that are not grouped; an INSERT that leaves out a NOT NULL column with no default; NULL (or a value that
 may be NULL) written to a NOT NULL column; ON CONFLICT on a column that is not unique; writes to a view; result
 columns without a name or with the same name.  Each error is at the SQL token, with the fix as `help`.
+
+A statement costs what it has when the program compiles: its tokens are kept in a list of their own length and
+the schema's columns are read in place, so checking fridgie's 45 statements takes about 15 s of CPU and 1.2 GB
+(it was 43 s and 2.3 GB).
 
 The SQL covered: `WITH [RECURSIVE]`, compound selects (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), joins, subqueries
 in FROM, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
@@ -79,11 +106,17 @@ functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..),
 datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
 quotes, `"Fridge"` (the macro renders `'Fridge'`).
 
+Not covered: window functions (`.. OVER (PARTITION BY ..)` is an error at `OVER`: compute the running value in
+Charmi over the rows, or use a correlated subquery), and triggers and `ALTER TABLE`, which are raw steps.
+
 ## Row types you name
 
 `query_as(Row, { .. })` reads into your own struct, so a row type can be returned from a function, encoded by `std.json`
 and described to a client.  Each result column must be a field of `Row`, of a type that holds it (`String` for
-text, `?` where the column may be NULL), and each field must be a column; a mismatch is an error at the field.
+text, `List(u8)` for a blob, `?` where the column may be NULL), and each field must be a column; a mismatch is an
+error at the field.  The struct needs no `deinit`: `query_as` returns `orm.Rows(Row)`, whose `deinit` releases
+each row's `String`s and blobs (a `List(Row)` when `Row` has a `deinit` of its own), and a row of `first_as` is
+released with `orm.release(row)`.
 
 ```charmi
 const ProductRow = struct { pub id: i64, pub name: String, pub upc: ?String }
@@ -114,7 +147,8 @@ let changed = db.exec {
 
 A view is a struct with a `VIEW` constant: its SELECT, checked like any query.  Its fields are its columns: each
 must be a result of the SELECT, with a type that holds it.  A view is read-only (an INSERT, UPDATE or DELETE on it
-is an error), and `create_tables` makes it again from its SELECT.  With `String` fields, the view's struct is also
+is an error), and `create_tables` makes it again from its SELECT.  A view over `t.*` lists the table's columns
+again in its struct (a struct cannot embed another's fields yet).  With `String` fields, the view's struct is also
 the row type of `query_as`.
 
 ```charmi
