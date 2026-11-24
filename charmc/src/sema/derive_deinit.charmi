@@ -25,12 +25,15 @@ import diagnostics.Span
 import frontend.ast
 import frontend.ast.Kind
 import frontend.resolve.load
+import sema.consts
+import sema.ct.value.Value
 import sema.items
 import sema.state.Checker
 import sema.state_say.say
 import sema.state_say.say_ts_text
 import sema.state_say.say_ty
 import sema.state_say.take
+import sema.state_values.CtVal
 import sema.stmts
 import sema.trycoalesce.option_payload
 import sema.types
@@ -183,9 +186,23 @@ fn declares_release(ck: &Checker, t: TypeId) bool {
     false
 }
 
+/// Whether `t` declares `DISPOSABLE` as `false`: a container whose `deinit` refuses its elements
+/// (`List(E)` has `DISPOSABLE = mem.disposable(E)`).  Evaluated at `at`.
+fn disposable_false(ck: &mut Checker, t: TypeId, at: Span) Abort!bool {
+    var i: usize = 0
+    while assoc_at(&ck.ts, t, i) is Some(a) {
+        i +%= 1
+        if ck.ts.text(a.name) != DISPOSABLE { continue }
+        let v = consts.eval_const(ck, a.sym, at)?
+        return Ok(v.value is CtVal.V(Value.Bool(false)))
+    }
+    Ok(false)
+}
+
 /// Whether a value of type `t` releases without a decision: free, a generic parameter (checked again per
-/// instance), `?P` or `[N]E` of such, or a type with `deinit(self: Self) void`.
-pub fn releasable(ck: &mut Checker, t: TypeId) Abort!bool {
+/// instance), `?P` or `[N]E` of such, or a type with `deinit(self: Self) void` that does not declare
+/// `DISPOSABLE = false`.  `at` is where a `DISPOSABLE` is evaluated.
+pub fn releasable(ck: &mut Checker, t: TypeId, at: Span) Abort!bool {
     var cur = t
     loop {
         if not is_linear(&mut ck.ts, cur)? or ck.ts.kind(cur) is Ty.Param(_) { return Ok(true) }
@@ -194,13 +211,16 @@ pub fn releasable(ck: &mut Checker, t: TypeId) Abort!bool {
         } else if ck.ts.kind(cur) is Ty.Array(a) {
             cur = a.elem
         } else {
-            return Ok(member_release(ck, cur, DEINIT) == Some(types.SelfRelease.ReturnsVoid))
+            if member_release(ck, cur, DEINIT) != Some(types.SelfRelease.ReturnsVoid) {
+                return Ok(false)
+            }
+            return Ok(not disposable_false(ck, cur, at)?)
         }
     }
 }
 
 /// Why struct `st` (declared by `st_node`) gets no derived `deinit`; `Blocker.None` when it gets one.
-pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blocker {
+pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType, at: Span) Abort!Blocker {
     if st_node.is_union { return Ok(Blocker.Unsupported) }
     if has_member(ck, st, DEINIT) or declares_release(ck, st) { return Ok(Blocker.Written) }
     if opt_out_in(&ck.ast, st_node.attrs) { return Ok(Blocker.OptedOut) }
@@ -215,7 +235,7 @@ pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blo
             Some(s) => (s.fields.get(i) ?? return Err(Abort.Internal)).ty,
             None => return Err(Abort.Internal),
         }
-        if not releasable(ck, fty)? { return Ok(Blocker.Field(u32.try_from(i)?)) }
+        if not releasable(ck, fty, at)? { return Ok(Blocker.Field(u32.try_from(i)?)) }
         if is_linear(&mut ck.ts, fty)? { owns = true }
     }
     // A `linear struct` of free fields is a token: dropping it is a decision, not a release.
@@ -227,7 +247,7 @@ pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blo
 /// The derived members of struct `st` as a range of declarations for `collect_assoc`, at `sp` (the
 /// struct's span); `ast.NONE` when it gets none.
 pub fn derive(ck: &mut Checker, st: TypeId, st_node: &ast.StructType, sp: Span) Abort!ast.Range {
-    if not (blocker(ck, st, st_node)? is Blocker.None) { return Ok(ast.NONE) }
+    if not (blocker(ck, st, st_node, sp)? is Blocker.None) { return Ok(ast.NONE) }
     let meta = load.by_module_path(&ck.res, META_MODULE) ?? return Ok(ast.NONE)
     let hyg = meta_context(ck, meta, sp)?
     let disposable = disposable_decl(ck, sp)?
@@ -453,7 +473,7 @@ fn deinit_decl(ck: &mut Checker, st: TypeId, sp: Span, hyg: u32) Abort!ast.NodeI
 
 /// The help of N0004 "no method named `deinit`" on a linear struct that derives none: which field, or the
 /// opt-out, stops it.
-pub fn no_deinit_help(ck: &mut Checker, st: TypeId) Abort!?diagnostics.Text {
+pub fn no_deinit_help(ck: &mut Checker, st: TypeId, at: Span) Abort!?diagnostics.Text {
     let (n, is_union) = match ck.ts.struct_of(st) {
         Some(s) => (s.fields.len(), s.is_union),
         None => return Ok(None),
@@ -475,13 +495,20 @@ pub fn no_deinit_help(ck: &mut Checker, st: TypeId) Abort!?diagnostics.Text {
             None => return Ok(None),
         }
         if is_linear(&mut ck.ts, f.ty)? { owns = true }
-        if releasable(ck, f.ty)? { continue }
+        if releasable(ck, f.ty, at)? { continue }
         say(ck, "`")?
         say_ty(ck, st)?
         say(ck, "` gets no derived `deinit`: its field `")?
         say_ts_text(ck, f.name)?
         say(ck, ": ")?
         say_ty(ck, f.ty)?
+        if has_member(ck, f.ty, DEINIT) {
+            say(
+                ck,
+                "` declares `DISPOSABLE = false`: its elements need a decision (`drain()` them); write `pub fn deinit(self: Self) void` that destructures the value and releases each field (spec 4.9)",
+            )?
+            return Ok(Some(take(ck)?))
+        }
         say(
             ck,
             "` is linear and has no `deinit(self: Self) void` (releasing it can fail or needs a decision); write `pub fn deinit(self: Self) void` (or a fallible `close`) that destructures the value and releases each field (spec 4.9)",
