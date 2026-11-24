@@ -11,6 +11,7 @@ import checkers.borrow_fn.SINK_HOLDER
 import checkers.borrow_fn.block_of
 import checkers.borrow_fn.clear_local
 import checkers.borrow_fn.copy_state
+import checkers.borrow_fn.env_capture
 import checkers.borrow_fn.escape.holds_in
 import checkers.borrow_fn.held
 import checkers.borrow_fn.hholder
@@ -133,16 +134,28 @@ fn check_thread_loans(
             let l = loan(k, lid)?
             var why: ?Text = None
             var what: Text = ds.text("")?
+            var capture = false
             if l.external() {
                 if l.param == NONE or forwards_closure(k) { continue }
-                let ploc = local_of(k, c, cir.LocalId.try_from(l.param)?)?
-                why = problem(ts, ds, ploc.ty, true, true)?
-                let pn = local_name(k, c, ds, cir.LocalId.try_from(l.param)?, "a parameter")?
-                let m = ds.mark()
-                ds.push("parameter `")?
-                ds.push_text(pn)?
-                ds.push("`")?
-                what = ds.since(m)
+                // A capture of a closure body's environment (`fn |stop, alloc| (g) { .. }`) has its own loan,
+                // checked by the capture's type alone: a thread that captures `stop` is not refused for `alloc`.
+                let pid = cir.LocalId.try_from(l.param)?
+                match env_capture(k, c, ts, pid, l.field)? {
+                    Some(cap) => {
+                        why = problem(ts, ds, cap.ty, true, true)?
+                        what = quoted(ds, ds.text(ts.text(cap.name))?)?
+                        capture = true
+                    },
+                    None => {
+                        why = problem(ts, ds, local_of(k, c, pid)?.ty, true, true)?
+                        let pn = local_name(k, c, ds, pid, "a parameter")?
+                        let m = ds.mark()
+                        ds.push("parameter `")?
+                        ds.push_text(pn)?
+                        ds.push("`")?
+                        what = ds.since(m)
+                    },
+                }
             } else {
                 let pty = ptype(k, c, ts, l.place)?
                 why = problem(ts, ds, pty, l.mut_, false)?
@@ -156,7 +169,9 @@ fn check_thread_loans(
             }
             let m = ds.mark()
             ds.push("a scoped thread cannot hold ")?
-            if l.external() {
+            if capture {
+                ds.push("the capture ")?
+            } else if l.external() {
                 ds.push("a loan of memory reached through ")?
             } else if l.mut_ {
                 ds.push("a mutable borrow of ")?
@@ -519,6 +534,7 @@ fn check_access(
             if not c.overlaps(a, b) { continue }
         }
         if shas_loan(reserved, lid) and kind != borrow.MOVE { continue }
+        if kind == borrow.BORROW_MUT and next_element_borrow(k, c, l, place, span)? { continue }
         if kind == borrow.WRITE and borrow.behind_deref(c, place, l.place) { continue }
         var code: []u8 = ""
         if kind == borrow.READ or kind == borrow.BORROW_SHARED {
@@ -533,6 +549,21 @@ fn check_access(
         return report_conflict(k, c, ts, ds, code, kind, place, l, span)
     }
     Ok()
+}
+
+/// `place` is a `for x in &mut xs` loop's borrow of its array for the next element (`&mut *src`, lower_for), and `l`
+/// is the same borrow made by an earlier iteration: each reaches only its own iteration's element, so element
+/// references of different iterations may be in use at once (a thread of a scope per element).  The loop takes
+/// `&mut xs` again when it starts again (an outer loop), which conflicts with what the last run still holds.
+fn next_element_borrow(k: &Fc, c: &Cir, l: Loan, place: Place, span: ?Span) Abort!bool {
+    if not l.mut_ or not c.place_eq(l.place, place) { return Ok(false) }
+    if place.proj.len != 1 or not c.has_deref(place) { return Ok(false) }
+    if local_of(k, c, place.local)?.referent.is_none() { return Ok(false) }
+    let (a, b) = match (l.span, span) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return Ok(false),
+    }
+    Ok(a.same(&b))
 }
 
 /// Why `rows[i].add(rows[i].n)` conflicts.

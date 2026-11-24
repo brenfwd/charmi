@@ -72,6 +72,7 @@ import middle.cir.Proj
 import middle.cir.Range
 import middle.cir.Rvalue
 import sema.types
+import sema.types.StructField
 import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.contains_ref
@@ -1034,6 +1035,16 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
             // Its contents pseudo-loan, right after it (`contents_loan`).
             let cid = k.loans.next_id()?
             k.loans.push(Loan.contents_of(cid, pid))?
+            // A closure body's environment: a loan per capture, right after (`capture_loan`).
+            let captures = env_struct(k, c, ts, pid)? ?? continue
+            let n = match ts.struct_of(captures) {
+                Some(st) => st.fields.len(),
+                None => 0,
+            }
+            for i in 0..n {
+                let fid = k.loans.next_id()?
+                k.loans.push(Loan.capture_of(fid, pid, i.truncate(u32)))?
+            }
         }
     }
     var oi: usize = 0
@@ -1066,6 +1077,65 @@ pub fn collect_loans(k: &mut Fc, c: &Cir, ts: &mut Types, ds: &mut Diagnostics) 
         }
     }
     Ok()
+}
+
+/// The closure struct of parameter `pid` when it is a closure body's environment (parameter 0: the closure, or a
+/// reference to it), else None.
+fn env_struct(k: &Fc, c: &Cir, ts: &mut Types, pid: u32) Abort!?TypeId {
+    if *(c.params(&k.f).get(0) ?? return Ok(None)) != pid { return Ok(None) }
+    let ty = local_of(k, c, cir.LocalId.try_from(pid)?)?.ty
+    let t = match ts.kind(ty) {
+        Ty.Ref(r) => r.to,
+        _ => ty,
+    }
+    Ok(if is_closure(ts, t) { Some(t) } else { None })
+}
+
+/// Capture `field` of the environment parameter `pid` (`env_struct`): its name and type; None for
+/// `cir.NONE` (the whole environment).
+pub fn env_capture(
+    k: &Fc,
+    c: &Cir,
+    ts: &mut Types,
+    pid: cir.LocalId,
+    field: u32,
+) Abort!?StructField {
+    if field == NONE { return Ok(None) }
+    let t = env_struct(k, c, ts, pid.raw())? ?? return Ok(None)
+    let st = ts.struct_of(t) ?? return Ok(None)
+    Ok(
+        match st.fields.get(field as usize) {
+            Some(f) => Some(*f),
+            None => None,
+        },
+    )
+}
+
+/// The capture a read of `p` starts with when `p` is in a closure body's environment (`(*env).f..`, `env.f..`):
+/// its field index.
+fn env_field_of(k: &Fc, c: &Cir, ts: &mut Types, p: Place) Abort!?u32 {
+    if env_struct(k, c, ts, p.local.raw())?.is_none() { return Ok(None) }
+    let ps = c.proj_list(p)
+    var at: usize = 0
+    if ps.get(0) is Some(first) and *first is Proj.Deref { at = 1 }
+    let pr = *(ps.get(at) ?? return Ok(None))
+    Ok(
+        match pr {
+            Proj.Field(f) => Some(f.index),
+            _ => None,
+        },
+    )
+}
+
+/// The loan of capture `field` of the environment whose EXTERNAL pseudo-loan is `lid` (pushed after its contents
+/// loan by `collect_loans`), else None.
+fn capture_loan(k: &Fc, lid: LoanId, field: u32) Abort!?LoanId {
+    let l = loan(k, lid)?
+    if not l.external() or l.contents or l.param == NONE or l.field != NONE { return Ok(None) }
+    let at = LoanId.try_from(lid.raw() +% 2 +% field) ?? return Ok(None)
+    if (at.raw() as usize) >= k.loans.len() { return Ok(None) }
+    let cl = loan(k, at)?
+    Ok(if cl.param == l.param and cl.field == field { Some(at) } else { None })
 }
 
 // --- may-hold (forward) ----------------------------------------------------------
@@ -1108,6 +1178,13 @@ pub fn operand_loans(
     if not carries_loans(k, ts, ty)? { return Ok() }
     defer var hl = List(LoanId).init(k.alloc)
     held(h, holder(p.local), &mut hl)?
+    // A read of one capture of a closure body's environment holds that capture's loan, not the environment's.
+    if not k.summarizing and env_field_of(k, c, ts, p)? is Some(field) {
+        for i in 0..hl.len() {
+            let lid = *hl.get(i)?
+            if capture_loan(k, lid, field)? is Some(cl) { hl[i] = cl }
+        }
+    }
     if c.has_deref(p) and hl.len() > 0 and not reaches_raw(k, ts, ty)? {
         let res = pointees(k, ts, ty)?
         defer var seen = List(LoanId).init(k.alloc)
