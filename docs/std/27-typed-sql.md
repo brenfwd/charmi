@@ -116,7 +116,7 @@ and described to a client.  Each result column must be a field of `Row`, of a ty
 text, `List(u8)` for a blob, `?` where the column may be NULL), and each field must be a column; a mismatch is an
 error at the field.  The struct needs no `deinit`: `query_as` returns `orm.Rows(Row)`, whose `deinit` releases
 each row's `String`s and blobs (a `List(Row)` when `Row` has a `deinit` of its own), and a row of `first_as` is
-released with `orm.release(row)`.
+released with `orm.dispose_value(row)`.
 
 ```charmi
 const ProductRow = struct { pub id: i64, pub name: String, pub upc: ?String }
