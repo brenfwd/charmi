@@ -1,0 +1,1014 @@
+// std.web.push: Web Push notifications from your server to a browser (RFC 8030 delivery, RFC 8291 message
+// encryption, RFC 8292 VAPID), every primitive from aws-lc through std.crypto.
+//
+//     import std.web.push
+//
+//     // Once: make the server's key and keep `private_key` secret (an env var, a 0600 file).
+//     let keys = push.VapidKeys.generate(env.random())?
+//     let private_key = keys.private_key(alloc)?          // SecretBytes: base64url, as `web-push` prints it
+//     let public_key = keys.public_key(alloc)?            // the page's `applicationServerKey`
+//
+//     // Per message: the subscription is the browser's `PushSubscription.toJSON()`, stored by you.
+//     let sub = push.Subscription.from_json(alloc, body)?
+//     defer sub.deinit()
+//     let sender = push.Sender.init(&env, keys, "mailto:ops@example.com")?
+//     defer sender.deinit()
+//     match sender.send(&sub, "{\"title\":\"hi\"}")? {
+//         push.Outcome.Gone(_) => db.forget(sub.endpoint.as_bytes()),   // 404 / 410: unsubscribed
+//         _ => {},
+//     }
+//
+// `Options` sets `TTL`, `Urgency` and `Topic`; `request` builds the encrypted body and headers without sending them
+// (another HTTP client, a queue); `encrypt` is the RFC 8291 body alone.  The private key is linear and never
+// printed: it leaves `VapidKeys` only as `SecretBytes`.
+
+import std.base64
+import std.collections.List
+import std.crypto.aead
+import std.crypto.algo.HashAlgo
+import std.crypto.ct
+import std.crypto.error.CryptoError
+import std.crypto.kdf
+import std.crypto.keys
+import std.crypto.kx.ecdh.EcdhP256
+import std.crypto.random.Random
+import std.crypto.secret.Secret
+import std.crypto.secret.SecretBytes
+import std.crypto.sign.ecdsa.EcdsaP256
+import std.env.Env
+import std.heap.FixedBuffer
+import std.http
+import std.io.IoError
+import std.json
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.testing
+import std.time.Duration
+
+/// Bytes of an uncompressed P-256 point (SEC1: 0x04 || x || y): a subscription's `p256dh`, a VAPID public key.
+pub const POINT_LEN: usize = 65
+/// Bytes of a subscription's authentication secret (`auth`).
+pub const AUTH_LEN: usize = 16
+/// Bytes of the per-message salt.
+pub const SALT_LEN: usize = 16
+/// Bytes of a P-256 private scalar (a raw VAPID private key).
+pub const SCALAR_LEN: usize = 32
+/// The record size written in the aes128gcm header; a message is one record.
+pub const RECORD_SIZE: u32 = 4096
+const TAG_LEN: usize = 16
+// salt || record size (u32) || key id length (u8) || key id (the sender's public point).
+const HEADER_LEN: usize = SALT_LEN + 4 + 1 + POINT_LEN
+/// The longest payload, 3,993 bytes (RFC 8291 section 4): push services accept a 4,096-byte body, which holds the
+/// header, the payload, the padding delimiter and the tag.
+pub const MAX_PAYLOAD: usize = 4096 - HEADER_LEN - 1 - TAG_LEN
+/// The default `TTL`: four weeks, as the `web-push` npm library and Rust's web-push crate.
+pub const DEFAULT_TTL_SECS: u32 = 2419200
+/// How long a VAPID token is valid (push services refuse more than 24 hours).
+pub const TOKEN_SECS: u64 = 12 * 3600
+/// The longest `Topic` (RFC 8030 section 5.4).
+pub const MAX_TOPIC: usize = 32
+
+// RFC 8291 section 3.4 and RFC 8188 section 2.2 key derivation labels.
+const KEY_INFO: []u8 = "WebPush: info\x00"
+const CEK_INFO: []u8 = "Content-Encoding: aes128gcm\x00"
+const NONCE_INFO: []u8 = "Content-Encoding: nonce\x00"
+// The padding delimiter of the last (here: only) record.
+const LAST_RECORD: u8 = 2
+// base64url of {"typ":"JWT","alg":"ES256"}.
+const JWT_HEADER: []u8 = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9"
+
+const Aes = aead.Algo.Aes128Gcm
+// Room for the longest key `decode_exact` reads (a point; base64 decodes into a little more) and the buffer header.
+const DECODE_BUF: usize = 256
+
+/// Why a push could not be made or sent (a push service's answer is an `Outcome`, not an error).
+pub const PushError = enum {
+    @from Crypto(CryptoError),
+    @from(AllocError, json.WriteError) OutOfMemory,
+    /// The operating system's random source failed.
+    @from Rng(IoError),
+    /// The push service could not be reached (DNS, TCP, TLS, a broken response).
+    @from Fetch(http.FetchError),
+    /// The payload is longer than `MAX_PAYLOAD` bytes.
+    PayloadTooLarge,
+    /// The subscription's `p256dh` or `auth` is not unpadded base64url of 65 / 16 bytes.
+    InvalidSubscriptionKey,
+    /// The endpoint is not an absolute `https://host/...` (or `http://`) URL.
+    InvalidEndpoint,
+    /// The VAPID private key is not base64url of a P-256 scalar, or the PEM holds no P-256 key.
+    InvalidVapidKey,
+    /// The VAPID subject is neither a `mailto:` nor an `https:` URL (push services refuse it).
+    InvalidSubject,
+    /// The topic is longer than 32 characters or not in the base64url alphabet (RFC 8030 section 5.4).
+    InvalidTopic,
+}
+
+/// The application server's VAPID key pair (RFC 8292).  Its public half is the page's `applicationServerKey`;
+/// the private half never leaves except as `SecretBytes`.
+pub const VapidKeys = linear struct {
+    pair: EcdsaP256.KeyPair,
+
+    /// Why `fmt` refuses to print this type (a compile error).
+    pub const NO_FORMAT: []u8 =
+        "`push.VapidKeys` cannot be formatted: it is private key material (help: print `keys.public_key(alloc)` instead)"
+
+    /// A fresh key pair.
+    pub fn generate(rng: &Random) PushError!VapidKeys {
+        Ok(VapidKeys { pair: EcdsaP256.KeyPair.generate(rng)? })
+    }
+
+    /// The key from its private half as unpadded base64url of the 32-byte scalar (what `web-push
+    /// generate-vapid-keys` prints and `VAPID_PRIVATE_KEY` holds).
+    pub fn from_private_key(text: []u8) PushError!VapidKeys {
+        var d: [SCALAR_LEN]u8 = [0u8] ** SCALAR_LEN
+        if not decode_exact(text, &mut d) { return Err(PushError.InvalidVapidKey) }
+        defer let secret = Secret(SCALAR_LEN).take(&mut d)
+        match EcdsaP256.KeyPair.from_secret(&secret) {
+            Ok(pair) => Ok(VapidKeys { pair: pair }),
+            Err(_) => Err(PushError.InvalidVapidKey),
+        }
+    }
+
+    /// The key from a PKCS#8 or SEC1 PEM (`openssl ecparam -genkey -name prime256v1`, py_vapid's PEM).
+    pub fn from_pem(text: []u8) PushError!VapidKeys {
+        defer let generic = keys.PrivateKey.from_pem(text)?
+        Ok(VapidKeys { pair: generic.as_ecdsa_p256() ?? return Err(PushError.InvalidVapidKey) })
+    }
+
+    /// The private half as unpadded base64url of the scalar, to store (`from_private_key` reads it back).
+    pub fn private_key(self: &Self, alloc: Allocator) PushError!SecretBytes {
+        defer let d = self.pair.to_secret()?
+        var text = List(u8).init(alloc)
+        errdefer text.deinit()  // an allocation failure leaves nothing written
+        base64.encode(d.expose(), &mut text, .UrlNoPad)?
+        Ok(SecretBytes.take(text))
+    }
+
+    /// The PKCS#8 PEM text, to store (`from_pem` reads it back).
+    pub fn to_pem(self: &Self, alloc: Allocator) PushError!SecretBytes {
+        defer let generic = self.pair.clone().into_key()
+        Ok(generic.to_pkcs8_pem(alloc)?)
+    }
+
+    /// The public half: unpadded base64url of the uncompressed point, the page's `applicationServerKey`.
+    pub fn public_key(self: &Self, alloc: Allocator) AllocError!String {
+        errdefer var text = List(u8).init(alloc)
+        base64.encode(&self.pair.public().to_sec1(), &mut text, .UrlNoPad)?
+        ascii_string(text)
+    }
+
+    /// The `Authorization` header for a message to `endpoint`: `vapid t=<ES256 JWT>, k=<public key>` with the
+    /// claims `aud` (the endpoint's origin), `exp` (`expires`, Unix seconds) and `sub` (`subject`).
+    pub fn authorization(
+        self: &Self,
+        alloc: Allocator,
+        endpoint: []u8,
+        subject: []u8,
+        expires: u64,
+    ) PushError!String {
+        if not (mem.starts_with(u8, subject, "mailto:") or mem.starts_with(u8, subject, "https:")) {
+            return Err(PushError.InvalidSubject)
+        }
+        let claims = Claims {
+            aud: origin(endpoint) ?? return Err(PushError.InvalidEndpoint),
+            exp: expires,
+            sub: subject
+        }
+        defer let claims_json = json.to_bytes(Claims, alloc, &claims)?
+        errdefer var out = List(u8).init(alloc)
+        out.extend_from_slice("vapid t=")?
+        let start = out.len()
+        out.extend_from_slice(JWT_HEADER)?
+        out.push(b'.')?
+        base64.encode(claims_json.as_slice(), &mut out, .UrlNoPad)?
+        let sig = self.pair.sign(out.as_slice().slice(start, out.len()) ?? "")?
+        out.push(b'.')?
+        base64.encode(&sig.to_fixed(), &mut out, .UrlNoPad)?
+        out.extend_from_slice(", k=")?
+        base64.encode(&self.pair.public().to_sec1(), &mut out, .UrlNoPad)?
+        Ok(ascii_string(out)?)
+    }
+
+    /// Wipes and releases the key.
+    pub fn deinit(self: Self) void {
+        let VapidKeys { pair } = self
+        pair.deinit()
+    }
+}
+
+// The JWT claims (RFC 8292 section 2).  The fields are `pub`: std.json reflects only public fields.
+const Claims = struct {
+    pub aud: []u8,
+    pub exp: u64,
+    pub sub: []u8,
+}
+
+/// A subscription's keys (`PushSubscription.toJSON().keys`): the browser's public point and auth secret, both
+/// unpadded base64url.
+pub const SubscriptionKeys = struct {
+    pub p256dh: String,
+    pub auth: String,
+
+    pub const DISPOSABLE: bool = true
+    /// Every field is public, so std.json may build it (std types are opaque to it otherwise).
+    pub const JSON_FIELDS_PUBLIC: bool = true
+
+    pub fn deinit(self: Self) void {
+        let SubscriptionKeys { p256dh, auth } = self
+        p256dh.deinit()
+        auth.deinit()
+    }
+}
+
+/// One browser's subscription, as `PushSubscription.toJSON()` writes it (`expirationTime` and other keys are
+/// ignored).  Decode it with `from_json` or as a field of your own type with std.json; storing it is yours.
+pub const Subscription = struct {
+    /// The push service URL to POST to.
+    pub endpoint: String,
+    pub keys: SubscriptionKeys,
+
+    pub const DISPOSABLE: bool = true
+    /// Every field is public, so std.json may build it (std types are opaque to it otherwise).
+    pub const JSON_FIELDS_PUBLIC: bool = true
+
+    /// The subscription in the JSON text the page sent.
+    pub fn from_json(alloc: Allocator, text: []u8) !Subscription {
+        json.decode_text(Subscription, alloc, text)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Subscription { endpoint, keys } = self
+        endpoint.deinit()
+        keys.deinit()
+    }
+}
+
+/// A notification as the service worker std.web.pwa generates shows it: every field optional, absent ones left
+/// out of the JSON.  Tapping it focuses the app (posting `{open: url}`) or opens `url`.
+pub const Notification = struct {
+    pub title: ?[]u8 = None,
+    pub body: ?[]u8 = None,
+    /// The page to open on a tap.
+    pub url: ?[]u8 = None,
+    /// A later notification with the same tag replaces this one on the device.
+    pub tag: ?[]u8 = None,
+    pub icon: ?[]u8 = None,
+
+    /// The JSON payload: `{"title":..,"body":..,"url":..,"tag":..,"icon":..}` with the fields that are set.
+    pub fn to_json(self: &Self, alloc: Allocator) PushError!List(u8) {
+        errdefer var out = List(u8).init(alloc)
+        out.push(b'{')?
+        for (name, value) in [
+            ("title", self.title),
+            ("body", self.body),
+            ("url", self.url),
+            ("tag", self.tag),
+            ("icon", self.icon),
+        ] {
+            let v = value ?? continue
+            if out.len() > 1 { out.push(b',')? }
+            out.push(b'"')?
+            out.extend_from_slice(name)?
+            out.extend_from_slice("\":")?
+            defer let text = json.to_bytes([]u8, alloc, &v)?
+            out.extend_from_slice(text.as_slice())?
+        }
+        out.push(b'}')?
+        Ok(out)
+    }
+}
+
+/// How soon the push service should wake the device (RFC 8030 section 5.3).
+pub const Urgency = enum {
+    VeryLow,
+    Low,
+    Normal,
+    High,
+
+    /// The `Urgency` header value.
+    pub fn header(self: Self) []u8 {
+        match self {
+            .VeryLow => "very-low",
+            .Low => "low",
+            .Normal => "normal",
+            .High => "high",
+        }
+    }
+}
+
+/// Per-message settings; `Options {}` is the common case.
+pub const Options = struct {
+    /// How long the push service keeps an undelivered message (`TTL`, seconds; 0: deliver now or drop).
+    pub ttl_secs: u32 = DEFAULT_TTL_SECS,
+    pub urgency: Urgency = .Normal,
+    /// A later message with the same topic replaces an undelivered one (`Topic`; at most 32 base64url characters).
+    pub topic: ?[]u8 = None,
+    /// The longest wait for the push service.
+    pub timeout: Duration = Duration.from_secs(30),
+}
+
+/// What the push service answered.
+pub const Outcome = enum {
+    /// 2xx: the service took the message (201 Created, usually).
+    Delivered(u16),
+    /// 404 Not Found or 410 Gone: the subscription has expired or was revoked; delete it.
+    Gone(u16),
+    /// Any other status (400 / 403 a bad VAPID token, 413 too large, 429 too many requests, 5xx).
+    Rejected(u16),
+
+    /// The HTTP status.
+    pub fn status(self: &Self) u16 {
+        match *self {
+            .Delivered(s) => s,
+            .Gone(s) => s,
+            .Rejected(s) => s,
+        }
+    }
+
+    /// The outcome of the HTTP status `status`.
+    pub fn of_status(status: u16) Outcome {
+        if status >= 200 and status < 300 { return Outcome.Delivered(status) }
+        if status == 404 or status == 410 { return Outcome.Gone(status) }
+        Outcome.Rejected(status)
+    }
+}
+
+/// One encrypted, signed push message, ready to POST to `Subscription.endpoint` with any HTTP client: the body
+/// and the header fields `Authorization`, `Content-Encoding: aes128gcm`, `TTL`, `Urgency` and `Topic`.
+pub const Request = linear struct {
+    /// The aes128gcm body (RFC 8188 header and one record).
+    pub body: List(u8),
+    /// The `Authorization` value (`vapid t=..., k=...`).
+    pub authorization: String,
+    /// The `TTL` value.
+    pub ttl: String,
+    pub urgency: Urgency,
+    /// The `Topic` value, if any.
+    pub topic: ?String,
+
+    /// The value of the header field `name` (exact case, as listed above), or None.
+    pub fn header(self: &Self, name: []u8) ?[]u8 {
+        if name == "Authorization" { return Some(self.authorization.as_bytes()) }
+        if name == "Content-Encoding" { return Some("aes128gcm") }
+        if name == "Content-Type" { return Some("application/octet-stream") }
+        if name == "TTL" { return Some(self.ttl.as_bytes()) }
+        if name == "Urgency" { return Some(self.urgency.header()) }
+        if name == "Topic" {
+            return match &self.topic {
+                Some(t) => Some(t.as_bytes()),
+                None => None,
+            }
+        }
+        None
+    }
+
+    /// POSTs the message to `endpoint` with `client`.
+    pub fn send(
+        self: &Self,
+        client: &http.Client,
+        endpoint: []u8,
+        timeout: Duration,
+    ) PushError!Outcome {
+        defer var fields = List(([]u8, []u8)).init(self.body.alloc)
+        for name in [
+            "Authorization",
+            "Content-Encoding",
+            "Content-Type",
+            "TTL",
+            "Urgency",
+            "Topic",
+        ] {
+            if self.header(name) is Some(value) { fields.push((name, value))? }
+        }
+        let fetch = http.Fetch {
+            method: "POST",
+            headers: fields.as_slice(),
+            body: self.body.as_slice(),
+            timeout: timeout
+        }
+        defer let response = client.fetch(endpoint, fetch)?
+        Ok(Outcome.of_status(response.status))
+    }
+
+    pub fn deinit(self: Self) void {
+        let Request { body, authorization, ttl, urgency: _, topic } = self
+        body.deinit()
+        authorization.deinit()
+        ttl.deinit()
+        if topic is Some(t) { t.deinit() }
+    }
+}
+
+/// The message `payload` to the subscription at `endpoint` with `keys`, encrypted with a fresh key and salt and
+/// signed by `vapid` for `subject`, valid until `now_secs + TOKEN_SECS`.  No network: `Request.send` (or your own
+/// client) sends it.
+pub fn request(
+    alloc: Allocator,
+    rng: &Random,
+    vapid: &VapidKeys,
+    subject: []u8,
+    now_secs: u64,
+    endpoint: []u8,
+    keys: &SubscriptionKeys,
+    payload: []u8,
+    opts: Options = Options {},
+) PushError!Request {
+    if opts.topic is Some(t) {
+        if not valid_topic(t) { return Err(PushError.InvalidTopic) }
+    }
+    let ua = ClientKeys.of(keys)?
+    errdefer let body = encrypt(alloc, rng, &ua.p256dh, &ua.auth, payload)?
+    let authorization = vapid.authorization(
+        alloc,
+        endpoint,
+        subject,
+        now_secs.saturating_add(TOKEN_SECS),
+    )?
+    errdefer authorization.deinit()
+    errdefer let ttl = fmt("{}", opts.ttl_secs).to_string(alloc)?
+    let topic = match opts.topic {
+        Some(t) => Some(
+            String.from(alloc, Str.from_ascii(t) ?? return Err(PushError.InvalidTopic))?,
+        ),
+        None => None,
+    }
+    Ok(Request {
+        body: body,
+        authorization: authorization,
+        ttl: ttl,
+        urgency: opts.urgency,
+        topic: topic
+    })
+}
+
+/// Sends push messages from one application server: its VAPID keys, its contact (`subject`), and an HTTP client
+/// reused across messages.
+pub const Sender = linear struct {
+    env: &Env,
+    vapid: VapidKeys,
+    subject: []u8,
+    client: http.Client,
+
+    /// A sender with system TLS roots; `subject` is a `mailto:` or `https:` contact for the push services.
+    pub fn init(env: &Env, vapid: VapidKeys, subject: []u8) PushError!Sender {
+        match http.Client.init(env) {
+            Ok(client) => Ok(Sender { env: env, vapid: vapid, subject: subject, client: client }),
+            Err(e) => {
+                vapid.deinit()
+                Err(PushError.Fetch(e))
+            },
+        }
+    }
+
+    /// A sender over an HTTP client of your own (other TLS roots, a proxy's CA).
+    pub fn init_client(env: &Env, vapid: VapidKeys, subject: []u8, client: http.Client) Sender {
+        Sender { env: env, vapid: vapid, subject: subject, client: client }
+    }
+
+    /// The keys (`public_key` for the page).
+    pub fn keys(self: &Self) &VapidKeys { &self.vapid }
+
+    /// Encrypts, signs and POSTs `payload` to `sub`.  `Outcome.Gone` means: delete the subscription.
+    pub fn send(
+        self: &Self,
+        sub: &Subscription,
+        payload: []u8,
+        opts: Options = Options {},
+    ) PushError!Outcome {
+        self.send_to(sub.endpoint.as_bytes(), &sub.keys, payload, opts)
+    }
+
+    /// Sends `note` (`Notification.to_json`) to `sub`: what std.web.pwa's service worker shows.
+    pub fn notify(
+        self: &Self,
+        sub: &Subscription,
+        note: &Notification,
+        opts: Options = Options {},
+    ) PushError!Outcome {
+        defer let payload = note.to_json(self.env.allocator())?
+        self.send_to(sub.endpoint.as_bytes(), &sub.keys, payload.as_slice(), opts)
+    }
+
+    /// `send` for a subscription stored in a type of your own (its endpoint and `SubscriptionKeys`).
+    pub fn send_to(
+        self: &Self,
+        endpoint: []u8,
+        keys: &SubscriptionKeys,
+        payload: []u8,
+        opts: Options = Options {},
+    ) PushError!Outcome {
+        let alloc = self.env.allocator()
+        let now = match self.env.clock().wall().since_epoch() {
+            Some(d) => d.as_secs(),
+            None => 0,
+        }
+        defer let req = request(
+            alloc,
+            self.env.random(),
+            &self.vapid,
+            self.subject,
+            now,
+            endpoint,
+            keys,
+            payload,
+            opts,
+        )?
+        req.send(&self.client, endpoint, opts.timeout)
+    }
+
+    pub fn deinit(self: Self) void {
+        let Sender { env: _, vapid, subject: _, client } = self
+        vapid.deinit()
+        client.deinit()
+    }
+}
+
+// A subscription's keys as bytes.
+const ClientKeys = struct {
+    p256dh: [POINT_LEN]u8,
+    auth: [AUTH_LEN]u8,
+
+    fn of(keys: &SubscriptionKeys) PushError!ClientKeys {
+        var k = ClientKeys { p256dh: [0u8] ** POINT_LEN, auth: [0u8] ** AUTH_LEN }
+        if not (decode_exact(keys.p256dh.as_bytes(), &mut k.p256dh) and
+            decode_exact(keys.auth.as_bytes(), &mut k.auth)) {
+            return Err(PushError.InvalidSubscriptionKey)
+        }
+        Ok(k)
+    }
+}
+
+/// The RFC 8291 aes128gcm body of `payload` for the browser key `p256dh` and secret `auth`, with a fresh
+/// ephemeral key and salt.
+pub fn encrypt(
+    alloc: Allocator,
+    rng: &Random,
+    p256dh: &[POINT_LEN]u8,
+    auth: &[AUTH_LEN]u8,
+    payload: []u8,
+) PushError!List(u8) {
+    let peer = EcdhP256.Public.from_sec1(p256dh)?
+    let mine = EcdhP256.EphemeralSecret.generate(rng)?
+    let sender = mine.public().to_sec1()
+    defer let shared = mine.diffie_hellman(&peer)?
+    var salt: [SALT_LEN]u8 = [0u8] ** SALT_LEN
+    rng.fill(&mut salt)?
+    seal(alloc, &shared, &sender, &salt, p256dh, auth, payload)
+}
+
+/// `encrypt` with a given sender scalar and salt: for test vectors only (reusing either breaks the encryption).
+pub fn encrypt_with(
+    alloc: Allocator,
+    sender_secret: &Secret(SCALAR_LEN),
+    salt: &[SALT_LEN]u8,
+    p256dh: &[POINT_LEN]u8,
+    auth: &[AUTH_LEN]u8,
+    payload: []u8,
+) PushError!List(u8) {
+    defer let mine = EcdhP256.StaticSecret.from(sender_secret)?
+    let peer = EcdhP256.Public.from_sec1(p256dh)?
+    defer let shared = mine.diffie_hellman(&peer)?
+    seal(alloc, &shared, &mine.public().to_sec1(), salt, p256dh, auth, payload)
+}
+
+// The content key and nonce of RFC 8291 section 3.3-3.4: IKM from the ECDH secret and the auth secret, then the
+// salt's PRK expanded with the RFC 8188 labels.  `ua` is the browser's point, `as_key` the server's.
+fn content_keys(
+    alloc: Allocator,
+    shared: &Secret(SCALAR_LEN),
+    ua: &[POINT_LEN]u8,
+    as_key: &[POINT_LEN]u8,
+    salt: &[SALT_LEN]u8,
+    auth: &[AUTH_LEN]u8,
+) PushError!(aead.Key(Aes), Secret(aead.nonce_len(Aes))) {
+    defer var info = List(u8).init(alloc)
+    info.extend_from_slice(KEY_INFO)?
+    info.extend_from_slice(ua)?
+    info.extend_from_slice(as_key)?
+    defer let ikm = kdf.hkdf(HashAlgo.Sha256, 32, shared.expose(), auth, info.as_slice())?
+    defer let prk = kdf.hkdf_extract(HashAlgo.Sha256, salt, ikm.expose())?
+    defer let cek = prk.expand(CEK_INFO, aead.key_len(Aes))?
+    let nonce = prk.expand(NONCE_INFO, aead.nonce_len(Aes))?
+    match aead.Key(Aes).from(&cek) {
+        Ok(key) => Ok((key, nonce)),
+        Err(e) => {
+            nonce.deinit()
+            Err(PushError.Crypto(e))
+        },
+    }
+}
+
+// The RFC 8188 header (salt, record size, the sender's point as key id) and the one sealed record.
+fn seal(
+    alloc: Allocator,
+    shared: &Secret(SCALAR_LEN),
+    sender: &[POINT_LEN]u8,
+    salt: &[SALT_LEN]u8,
+    p256dh: &[POINT_LEN]u8,
+    auth: &[AUTH_LEN]u8,
+    payload: []u8,
+) PushError!List(u8) {
+    if payload.len > MAX_PAYLOAD { return Err(PushError.PayloadTooLarge) }
+    let (key, nonce) = content_keys(alloc, shared, p256dh, sender, salt, auth)?
+    defer key.deinit()
+    defer nonce.deinit()
+    defer var record = List(u8).init(alloc)
+    record.extend_from_slice(payload)?
+    record.push(LAST_RECORD)?
+    key.seal(aead.Nonce(Aes).from_wire_unchecked(nonce.expose()), "", &mut record)?
+    errdefer var body = List(u8).init(alloc)
+    body.extend_from_slice(salt)?
+    body.push_be(u32, RECORD_SIZE)?
+    body.push(POINT_LEN.truncate(u8))?
+    body.extend_from_slice(sender)?
+    body.extend_from_slice(record.as_slice())?
+    Ok(body)
+}
+
+/// `scheme://host[:port]` of an absolute http(s) URL (a VAPID token's audience), or None.
+pub fn origin(url: []u8) ?[]u8 {
+    let host_start: usize = if mem.starts_with(u8, url, "https://") {
+        8
+    } else if mem.starts_with(u8, url, "http://") {
+        7
+    } else {
+        return None
+    }
+    var end = host_start
+    while end < url.len and url[end] != b'/' and url[end] != b'?' and url[end] != b'#' { end += 1 }
+    if end == host_start { return None }
+    url.slice(0, end)
+}
+
+// At most 32 characters of the base64url alphabet (RFC 8030 section 5.4).
+fn valid_topic(t: []u8) bool {
+    if t.len == 0 or t.len > MAX_TOPIC { return false }
+    for c in t {
+        if not ((c >= b'A' and c <= b'Z') or
+            (c >= b'a' and c <= b'z') or
+            (c >= b'0' and c <= b'9') or
+            c == b'-' or
+            c == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+// `out` := the bytes of the base64url `text` (trailing `=` allowed, as some libraries store them), which must be
+// exactly `out.len` long.
+fn decode_exact(text: []u8, out: []mut u8) bool {
+    var n = text.len
+    while n > 0 and text[n - 1] == b'=' { n -= 1 }
+    // The bytes are decoded on the stack (a private scalar among them), then wiped.
+    var buf: [DECODE_BUF]u8 = [0u8] ** DECODE_BUF
+    defer ct.zero(&mut buf)
+    let fb = FixedBuffer.init(&mut buf)
+    defer var list = List(u8).init(fb.allocator())
+    if base64.decode(text.slice(0, n) ?? "", &mut list, .UrlNoPad) is Err(_) or
+        list.len() != out.len {
+        return false
+    }
+    for i in 0..out.len { out[i] = list.as_slice()[i] }
+    true
+}
+
+// base64 text is ASCII, so the String cannot fail to build.
+fn ascii_string(text: List(u8)) AllocError!String {
+    match String.from_list(text) {
+        Ok(s) => Ok(s),
+        Err((_, raw)) => {
+            raw.deinit()
+            Err(AllocError.OutOfMemory)
+        },
+    }
+}
+
+// -- tests ----------------------------------------------------------------------
+
+// RFC 8291 appendix A (the worked example).
+const RFC_PLAINTEXT: []u8 = "When I grow up, I want to be a watermelon"
+const RFC_AS_PRIVATE: []u8 = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"
+const RFC_UA_PRIVATE: []u8 = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94"
+const RFC_UA_PUBLIC: []u8 =
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+const RFC_SALT: []u8 = "DGv6ra1nlYgDCS1FRnbzlw"
+const RFC_AUTH: []u8 = "BTBZMqHH6r4Tts7J_aSIgg"
+const RFC_BODY: []u8 =
+    "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+
+// The RFC's user agent as `PushSubscription.toJSON()` writes it, and with a padded `auth` (some libraries store one).
+const RFC_SUBSCRIPTION: []u8 =
+    "{\"endpoint\":\"https://fcm.googleapis.com/fcm/send/abc123\",\"expirationTime\":null,\"keys\":{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg\"}}"
+const RFC_SUBSCRIPTION_PADDED: []u8 =
+    "{\"endpoint\":\"https://push.example.net/s/1\",\"keys\":{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg==\"}}"
+
+// A fixed P-256 key (scalar 0x41..0x60) as PKCS#8, its public key, and a JWT the Python `py_vapid` reference signed
+// with it (for https://fcm.googleapis.com/fcm/send/abc123, exp 1800000000).
+const PY_PEM: []u8 =
+    "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQUJDREVGR0hJSktM\nTU5PUFFSU1RVVldYWVpbXF1eX2ChRANCAAQmHvvTVQzwaO8BPtc2a6MvXW/lV7Sy\nq86K3ljLoWilXheIoLKaVqar7ECEwMlr09y8prUH812+qemFcIR52L3J\n-----END PRIVATE KEY-----\n"
+const PY_PRIVATE: []u8 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A"
+const PY_PUBLIC: []u8 =
+    "BCYe-9NVDPBo7wE-1zZroy9db-VXtLKrzoreWMuhaKVeF4igsppWpqvsQITAyWvT3LymtQfzXb6p6YVwhHnYvck"
+const PY_SIGNED: []u8 =
+    "eyJ0eXAiOiAiSldUIiwgImFsZyI6ICJFUzI1NiJ9.eyJhdWQiOiAiaHR0cHM6Ly9mY20uZ29vZ2xlYXBpcy5jb20iLCAiZXhwIjogMTgwMDAwMDAwMCwgInN1YiI6ICJtYWlsdG86YWdlbnRpb0Bsb2NhbGhvc3QifQ"
+const PY_SIG: []u8 =
+    "yD24F8SNUb2Ep6V9Ke4dBGYB9mz6qRgKhL7nQsG-ctj4Bv1r_UPyLAVTmANQtmPPDiE_g1J9C-i7_sdPIYYCPA"
+const FCM: []u8 = "https://fcm.googleapis.com/fcm/send/abc123"
+const SUBJECT: []u8 = "mailto:ops@example.com"
+
+fn b64u_array(comptime N: usize, text: []u8) testing.TestError![N]u8 {
+    var out: [N]u8 = [0u8] ** N
+    if not decode_exact(text, &mut out) {
+        return Err(testing.fail("not base64url of the expected length"))
+    }
+    Ok(out)
+}
+
+fn b64u_list(alloc: Allocator, text: []u8) !List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    base64.decode(text, &mut out, .UrlNoPad)?
+    Ok(out)
+}
+
+fn b64u_text(alloc: Allocator, data: []u8) !List(u8) {
+    errdefer var out = List(u8).init(alloc)
+    base64.encode(data, &mut out, .UrlNoPad)?
+    Ok(out)
+}
+
+// The error of `r`, which must have failed (a value it made is released; `testing.expect_err` for linear `T`).
+fn refused(comptime T: type, comptime E: type, r: E!T) testing.TestError!E {
+    match r {
+        Ok(v) => {
+            v.deinit()
+            Err(testing.fail("expected an error"))
+        },
+        Err(e) => Ok(e),
+    }
+}
+
+// The browser's side of RFC 8291: decrypts `body` with the subscription's private scalar `ua_secret` and `auth`.
+fn decrypt(alloc: Allocator, ua_secret: &Secret(SCALAR_LEN), auth: &[AUTH_LEN]u8, body: []u8) !List(
+    u8,
+) {
+    let header_len = HEADER_LEN
+    let salt = body.slice(0, SALT_LEN) ?? return Err(testing.fail("short body"))
+    testing.expect_eq([]u8, x"0000100041", body.slice(SALT_LEN, SALT_LEN + 5) ?? "")?
+    let sender_bytes = body.slice(SALT_LEN + 5, header_len)
+        ?? return Err(testing.fail("short body"))
+    var sender: [POINT_LEN]u8 = [0u8] ** POINT_LEN
+    var salt_arr: [SALT_LEN]u8 = [0u8] ** SALT_LEN
+    for i in 0..POINT_LEN { sender[i] = sender_bytes[i] }
+    for i in 0..SALT_LEN { salt_arr[i] = salt[i] }
+    defer let mine = EcdhP256.StaticSecret.from(ua_secret)?
+    let ua = mine.public().to_sec1()
+    defer let shared = mine.diffie_hellman(&EcdhP256.Public.from_sec1(&sender)?)?
+    let (key, nonce) = content_keys(alloc, &shared, &ua, &sender, &salt_arr, auth)?
+    defer key.deinit()
+    defer nonce.deinit()
+    errdefer var record = List(u8).init(alloc)
+    record.extend_from_slice(body.slice(header_len, body.len) ?? "")?
+    key.open(*nonce.expose(), "", &mut record)?
+    testing.expect(record.pop() == Some(LAST_RECORD))?
+    Ok(record)
+}
+
+test "RFC 8291 appendix A: the example encrypts to the example body and decrypts back" (
+    alloc: Allocator,
+) {
+    let ua_public = b64u_array(POINT_LEN, RFC_UA_PUBLIC)?
+    let auth = b64u_array(AUTH_LEN, RFC_AUTH)?
+    let salt = b64u_array(SALT_LEN, RFC_SALT)?
+    defer let sender = Secret(SCALAR_LEN).from(&b64u_array(SCALAR_LEN, RFC_AS_PRIVATE)?)
+    defer let body = encrypt_with(alloc, &sender, &salt, &ua_public, &auth, RFC_PLAINTEXT)?
+    defer let text = b64u_text(alloc, body.as_slice())?
+    testing.expect_eq([]u8, RFC_BODY, text.as_slice())?
+    defer let ua_secret = Secret(SCALAR_LEN).from(&b64u_array(SCALAR_LEN, RFC_UA_PRIVATE)?)
+    defer let plain = decrypt(alloc, &ua_secret, &auth, body.as_slice())?
+    testing.expect_eq([]u8, RFC_PLAINTEXT, plain.as_slice())?
+}
+
+test "fresh messages differ, decrypt, and an oversized payload or bad key is refused" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    let ua_public = b64u_array(POINT_LEN, RFC_UA_PUBLIC)?
+    let auth = b64u_array(AUTH_LEN, RFC_AUTH)?
+    defer let a = encrypt(alloc, env.random(), &ua_public, &auth, "hi")?
+    defer let b = encrypt(alloc, env.random(), &ua_public, &auth, "hi")?
+    testing.expect(a.as_slice() != b.as_slice())?
+    defer let ua_secret = Secret(SCALAR_LEN).from(&b64u_array(SCALAR_LEN, RFC_UA_PRIVATE)?)
+    defer let plain = decrypt(alloc, &ua_secret, &auth, a.as_slice())?
+    testing.expect_eq([]u8, "hi", plain.as_slice())?
+    defer var big = List(u8).init(alloc)
+    big.push_n(MAX_PAYLOAD, b'a')?
+    defer let largest = encrypt(alloc, env.random(), &ua_public, &auth, big.as_slice())?
+    testing.expect_eq(usize, 4096, largest.len())?
+    big.push(b'a')?
+    match encrypt(alloc, env.random(), &ua_public, &auth, big.as_slice()) {
+        Ok(body) => {
+            body.deinit()
+            return Err(testing.fail("a payload over one record encrypted"))
+        },
+        Err(e) => testing.expect(e is .PayloadTooLarge)?,
+    }
+    var off_curve = ua_public
+    off_curve[1] ^= 1
+    _ = refused(List(u8), PushError, encrypt(alloc, env.random(), &off_curve, &auth, "hi"))?
+}
+
+test "VAPID keys: the reference key loads from PEM and from its raw scalar" (alloc: Allocator) {
+    defer let pem = VapidKeys.from_pem(PY_PEM)?
+    defer let public = pem.public_key(alloc)?
+    testing.expect_eq([]u8, PY_PUBLIC, public.as_bytes())?
+    defer let raw = pem.private_key(alloc)?
+    testing.expect_eq([]u8, PY_PRIVATE, raw.expose())?
+    defer let again = VapidKeys.from_private_key(raw.expose())?
+    defer let public2 = again.public_key(alloc)?
+    testing.expect_eq([]u8, PY_PUBLIC, public2.as_bytes())?
+    // The reference's own JWT verifies with the key.
+    defer let sig = b64u_list(alloc, PY_SIG)?
+    again.pair.public().verify(PY_SIGNED, &EcdsaP256.Signature.from_fixed(sig.as_slice())?)?
+    testing.expect(
+        refused(VapidKeys, PushError, VapidKeys.from_private_key("AAAA"))? is .InvalidVapidKey,
+    )?
+    // The scalar 0 is no key.
+    testing.expect(
+        refused(
+            VapidKeys,
+            PushError,
+            VapidKeys.from_private_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        )? is .InvalidVapidKey,
+    )?
+}
+
+test "VAPID keys: a generated key survives its base64url and PEM forms" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer let keys = VapidKeys.generate(env.random())?
+    defer let public = keys.public_key(alloc)?
+    testing.expect_eq(usize, 87, public.as_bytes().len)?
+    defer let raw = keys.private_key(alloc)?
+    defer let from_raw = VapidKeys.from_private_key(raw.expose())?
+    defer let pem = keys.to_pem(alloc)?
+    defer let from_pem = VapidKeys.from_pem(pem.expose())?
+    defer let a = from_raw.public_key(alloc)?
+    defer let b = from_pem.public_key(alloc)?
+    testing.expect_eq([]u8, public.as_bytes(), a.as_bytes())?
+    testing.expect_eq([]u8, public.as_bytes(), b.as_bytes())?
+}
+
+test "the VAPID JWT: ES256 header, aud/exp/sub claims, a signature the public key verifies" (
+    alloc: Allocator,
+) {
+    defer let keys = VapidKeys.from_pem(PY_PEM)?
+    defer let auth = keys.authorization(alloc, FCM, SUBJECT, 1800000000)?
+    let h = auth.as_str()
+    let rest = h.strip_prefix("vapid t=") ?? return Err(testing.fail("no `vapid t=`"))
+    let (token, k) = rest.split_once(", k=") ?? return Err(testing.fail("no `, k=`"))
+    testing.expect_eq([]u8, PY_PUBLIC, k.as_bytes())?
+    let (signed, sig_text) = token.rsplit_once(".") ?? return Err(testing.fail("no signature"))
+    let (header_text, claims_text) = signed.split_once(".") ?? return Err(testing.fail("no claims"))
+    defer let header = b64u_list(alloc, header_text.as_bytes())?
+    testing.expect_eq([]u8, "{\"typ\":\"JWT\",\"alg\":\"ES256\"}", header.as_slice())?
+    defer let claims = b64u_list(alloc, claims_text.as_bytes())?
+    testing.expect_eq(
+        []u8,
+        "{\"aud\":\"https://fcm.googleapis.com\",\"exp\":1800000000,\"sub\":\"mailto:ops@example.com\"}",
+        claims.as_slice(),
+    )?
+    defer let sig = b64u_list(alloc, sig_text.as_bytes())?
+    testing.expect_eq(usize, 64, sig.len())?
+    let public = EcdsaP256.Public.from_sec1(&b64u_array(POINT_LEN, k.as_bytes())?)?
+    public.verify(signed.as_bytes(), &EcdsaP256.Signature.from_fixed(sig.as_slice())?)?
+    testing.expect(
+        refused(
+            String,
+            PushError,
+            keys.authorization(alloc, FCM, "ops@example.com", 1),
+        )? is .InvalidSubject,
+    )?
+    testing.expect(
+        refused(
+            String,
+            PushError,
+            keys.authorization(alloc, "fcm.googleapis.com/x", SUBJECT, 1),
+        )? is .InvalidEndpoint,
+    )?
+}
+
+test "a subscription decodes from PushSubscription.toJSON()" (alloc: Allocator) {
+    defer let sub = Subscription.from_json(alloc, RFC_SUBSCRIPTION)?
+    testing.expect_eq([]u8, FCM, sub.endpoint.as_bytes())?
+    let k = ClientKeys.of(&sub.keys)?
+    testing.expect_eq([]u8, &b64u_array(AUTH_LEN, RFC_AUTH)?, &k.auth)?
+    match Subscription.from_json(alloc, "{\"endpoint\":\"x\"}") {
+        Ok(s) => {
+            s.deinit()
+            return Err(testing.fail("a subscription without keys decoded"))
+        },
+        Err(_) => {},
+    }
+}
+
+test "request: the body decrypts and the headers carry TTL, Urgency and Topic" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    defer let sub = Subscription.from_json(alloc, RFC_SUBSCRIPTION_PADDED)?
+    defer let keys = VapidKeys.from_pem(PY_PEM)?
+    let opts = Options { ttl_secs: 60, urgency: .High, topic: Some("chat-1") }
+    defer let req = request(
+        alloc,
+        env.random(),
+        &keys,
+        SUBJECT,
+        1000,
+        sub.endpoint.as_bytes(),
+        &sub.keys,
+        "{\"title\":\"hi\"}",
+        opts,
+    )?
+    testing.expect(req.header("TTL") == Some("60"))?
+    testing.expect(req.header("Urgency") == Some("high"))?
+    testing.expect(req.header("Topic") == Some("chat-1"))?
+    testing.expect(req.header("Content-Encoding") == Some("aes128gcm"))?
+    let auth = req.header("Authorization") ?? return Err(testing.fail("no Authorization"))
+    testing.expect(mem.starts_with(u8, auth, "vapid t=eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiJ9."))?
+    defer let ua_secret = Secret(SCALAR_LEN).from(&b64u_array(SCALAR_LEN, RFC_UA_PRIVATE)?)
+    defer let plain = decrypt(
+        alloc,
+        &ua_secret,
+        &b64u_array(AUTH_LEN, RFC_AUTH)?,
+        req.body.as_slice(),
+    )?
+    testing.expect_eq([]u8, "{\"title\":\"hi\"}", plain.as_slice())?
+    defer let plain_req = request(
+        alloc,
+        env.random(),
+        &keys,
+        SUBJECT,
+        1000,
+        sub.endpoint.as_bytes(),
+        &sub.keys,
+        "x",
+    )?
+    testing.expect(plain_req.header("TTL") == Some("2419200"))?
+    testing.expect(plain_req.header("Urgency") == Some("normal"))?
+    testing.expect(plain_req.header("Topic") == None)?
+    let bad = Options { topic: Some("no spaces") }
+    testing.expect(
+        refused(
+            Request,
+            PushError,
+            request(
+                alloc,
+                env.random(),
+                &keys,
+                SUBJECT,
+                1000,
+                sub.endpoint.as_bytes(),
+                &sub.keys,
+                "x",
+                bad,
+            ),
+        )? is .InvalidTopic,
+    )?
+}
+
+test "a push service's status is an outcome: 404 and 410 are Gone" {
+    testing.expect(Outcome.of_status(201) is .Delivered(201))?
+    testing.expect(Outcome.of_status(404) is .Gone(404))?
+    testing.expect(Outcome.of_status(410) is .Gone(410))?
+    testing.expect(Outcome.of_status(413) is .Rejected(413))?
+    testing.expect_eq(u16, 429, Outcome.of_status(429).status())?
+}
+
+test "a notification's JSON has the fields that are set, escaped" (alloc: Allocator) {
+    defer let all = (Notification {
+        title: Some("Build \"7\""),
+        body: Some("green"),
+        url: Some("/b/7"),
+        tag: Some("b"),
+        icon: Some("/i.png")
+    }).to_json(alloc)?
+    testing.expect_eq(
+        []u8,
+        "{\"title\":\"Build \\\"7\\\"\",\"body\":\"green\",\"url\":\"/b/7\",\"tag\":\"b\",\"icon\":\"/i.png\"}",
+        all.as_slice(),
+    )?
+    defer let some = (Notification { body: Some("hi") }).to_json(alloc)?
+    testing.expect_eq([]u8, "{\"body\":\"hi\"}", some.as_slice())?
+    defer let none = (Notification {}).to_json(alloc)?
+    testing.expect_eq([]u8, "{}", none.as_slice())?
+}
+
+test "origin" {
+    testing.expect(origin(FCM) == Some("https://fcm.googleapis.com"))?
+    testing.expect(origin("http://localhost:8080?x") == Some("http://localhost:8080"))?
+    testing.expect(origin("ftp://x/y") == None)?
+    testing.expect(origin("https:///y") == None)?
+}
