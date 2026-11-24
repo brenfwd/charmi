@@ -103,8 +103,7 @@ proves the plan applies):
 import std.io
 
 if opts.print_migrations {
-    let plan = SCHEMA.preview(&mut conn)?
-    defer plan.deinit()
+    defer let plan = SCHEMA.preview(&mut conn)?
     io.println(&mut env.stdout(), "{}", &plan)?
     return Ok()
 }
