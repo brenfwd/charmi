@@ -1,0 +1,385 @@
+// std.db.orm.parse.funcs: the SQL function table and function-call typing (a phase of std.db.orm.parse).
+//
+// The phases import each other (SQL expressions, SELECT and writes nest); names resolve lazily.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Tk
+import std.db.orm.core.Tok
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.at_word
+import std.db.orm.core.cat
+import std.db.orm.core.did_you_mean
+import std.db.orm.core.eat
+import std.db.orm.core.emit
+import std.db.orm.core.expect_close
+import std.db.orm.core.expect_word
+import std.db.orm.core.fail
+import std.db.orm.core.is_punct
+import std.db.orm.core.is_word
+import std.db.orm.core.kind_name
+import std.db.orm.core.scalar
+import std.db.orm.core.tok
+import std.db.orm.parse.names.min_len
+import std.db.orm.parse.types.boolish
+import std.db.orm.parse.types.condition
+import std.db.orm.parse.types.expect_expr
+import std.db.orm.parse.types.settle
+import std.db.orm.parse.types.settle_kind
+import std.db.orm.parse.types.type_text
+import std.db.orm.parse.types.unify_or
+import std.mem
+import std.meta.text
+
+/// How a function's result is typed.
+pub const Rule = enum { Fixed, First, Unify, Coalesce, NullIf, Sum, MinMax, Iif, Count }
+
+/// When a function's result is NULL: when an argument is, always, or never.
+pub const Nulls = enum { Args, Always, Never }
+
+/// A function the translator knows.  `args` is a pattern, one letter per argument, the last repeated:
+/// `T` text, `I` integer, `R` number, `B` condition, `A` anything.
+pub const Fn = struct {
+    name: []u8,
+    min: usize,
+    max: usize,
+    args: []u8,
+    rule: Rule,
+    kind: Kind,
+    nulls: Nulls,
+    agg: bool,
+}
+
+pub fn func(
+    name: []u8,
+    min: usize,
+    max: usize,
+    args: []u8,
+    rule: Rule,
+    kind: Kind,
+    nulls: Nulls,
+    agg: bool,
+) Fn {
+    Fn {
+        name: name,
+        min: min,
+        max: max,
+        args: args,
+        rule: rule,
+        kind: kind,
+        nulls: nulls,
+        agg: agg
+    }
+}
+
+pub const MANY: usize = 64
+
+pub const FUNCS = [
+    // Aggregates
+    func("COUNT", 0, 1, "A", Rule.Count, Kind.Int, Nulls.Never, true),
+    func("SUM", 1, 1, "R", Rule.Sum, Kind.Int, Nulls.Always, true),
+    func("TOTAL", 1, 1, "R", Rule.Fixed, Kind.Real, Nulls.Never, true),
+    func("AVG", 1, 1, "R", Rule.Fixed, Kind.Real, Nulls.Always, true),
+    func("MIN", 1, MANY, "A", Rule.MinMax, Kind.Any, Nulls.Args, false),
+    func("MAX", 1, MANY, "A", Rule.MinMax, Kind.Any, Nulls.Args, false),
+    func("GROUP_CONCAT", 1, 2, "AT", Rule.Fixed, Kind.Text, Nulls.Always, true),
+    func("JSON_GROUP_ARRAY", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, true),
+    func("JSON_GROUP_OBJECT", 2, 2, "TA", Rule.Fixed, Kind.Text, Nulls.Never, true),
+    // NULL handling and choice
+    func("COALESCE", 2, MANY, "A", Rule.Coalesce, Kind.Any, Nulls.Args, false),
+    func("IFNULL", 2, 2, "A", Rule.Coalesce, Kind.Any, Nulls.Args, false),
+    func("NULLIF", 2, 2, "A", Rule.NullIf, Kind.Any, Nulls.Always, false),
+    func("IIF", 3, 3, "BA", Rule.Iif, Kind.Any, Nulls.Args, false),
+    // Numbers
+    func("ABS", 1, 1, "R", Rule.First, Kind.Any, Nulls.Args, false),
+    func("ROUND", 1, 2, "RI", Rule.Fixed, Kind.Real, Nulls.Args, false),
+    func("RANDOM", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    // Text
+    func("LENGTH", 1, 1, "A", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("LOWER", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("UPPER", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("TRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("LTRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("RTRIM", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("SUBSTR", 2, 3, "TI", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("SUBSTRING", 2, 3, "TI", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("INSTR", 2, 2, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("REPLACE", 3, 3, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("PRINTF", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("FORMAT", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("HEX", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("QUOTE", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("TYPEOF", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("UNICODE", 1, 1, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("CHAR", 1, MANY, "I", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("RANDOMBLOB", 1, 1, "I", Rule.Fixed, Kind.Any, Nulls.Never, false),
+    // Dates: text in, text (or a number) out; NULL when an argument is
+    func("DATE", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("TIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("DATETIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JULIANDAY", 0, MANY, "T", Rule.Fixed, Kind.Real, Nulls.Args, false),
+    func("UNIXEPOCH", 0, MANY, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("STRFTIME", 1, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    // JSON
+    func("JSON", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_EXTRACT", 2, MANY, "T", Rule.Fixed, Kind.Any, Nulls.Always, false),
+    func("JSON_TYPE", 1, 2, "T", Rule.Fixed, Kind.Text, Nulls.Always, false),
+    func("JSON_VALID", 1, 1, "T", Rule.Fixed, Kind.Bool, Nulls.Args, false),
+    func("JSON_OBJECT", 0, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("JSON_ARRAY", 0, MANY, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    func("JSON_ARRAY_LENGTH", 1, 2, "T", Rule.Fixed, Kind.Int, Nulls.Always, false),
+    func("JSON_PATCH", 2, 2, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_SET", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_INSERT", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_REPLACE", 1, MANY, "TTA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_REMOVE", 1, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JSON_QUOTE", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+    // The connection
+    func("CHANGES", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("TOTAL_CHANGES", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("LAST_INSERT_ROWID", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
+    func("SQLITE_VERSION", 0, 0, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
+]
+
+pub fn find_fn(name: Tok) Fn {
+    for g in FUNCS { if mem.eql(name.up, g.name) { return g } }
+    var names: [64][]u8 = [""] ** 64
+    for (i, g) in FUNCS.enumerate() { if i < 64 { names[i] = core.lower(g.name) } }
+    fail(
+        name.span,
+        cat("unknown SQL function `", name.text, "`"),
+        did_you_mean(core.lower(name.text), names[0..min_len(FUNCS.len, 64)]),
+    )
+}
+
+pub const MAX_ARGS: usize = 64
+
+/// `name(args)` [FILTER (WHERE cond)]: checks the arguments against the function's pattern; the result's type.
+pub fn call(p: &mut Parser) Ty {
+    let name = tok(p)
+    let g = find_fn(name)
+    p.pos += 2
+    emit(p, text.concat(name.up, "("))
+    if eat(p, "DISTINCT") { emit(p, "DISTINCT ") }
+    var tys: [MAX_ARGS]Ty = [UNTYPED] ** MAX_ARGS
+    var ats: [MAX_ARGS]Span = [name.span] ** MAX_ARGS
+    var n: usize = 0
+    if is_punct(tok(p), "*") {
+        if not is_word(name, "COUNT") {
+            fail(
+                tok(p).span,
+                cat("`*` is an argument of count only, not of ", name.text, ""),
+                "name a column",
+            )
+        }
+        p.pos += 1
+        emit(p, "*")
+        n = 1
+    } else if tok(p).k != Tk.Close {
+        let outer = p.expect
+        loop {
+            if n >= MAX_ARGS { fail(tok(p).span, "too many arguments", "") }
+            ats[n] = tok(p).span
+            tys[n] = expect_expr(p, arg_expect(p, g, n, outer))
+            n += 1
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+            emit(p, ", ")
+        }
+    }
+    expect_close(p)
+    emit(p, ")")
+    if n < g.min or n > g.max {
+        let want = if g.min == g.max {
+            text.fmt("{}", g.min)
+        } else if g.max == MANY {
+            text.fmt("at least {}", g.min)
+        } else {
+            text.fmt("{} to {}", (g.min, g.max))
+        }
+        fail(
+            name.span,
+            cat("`", name.text, cat("` takes ", want, text.fmt(" arguments, not {}", n))),
+            "check the call's arguments",
+        )
+    }
+    for i in 0..n { check_arg(p, g, i, tys[i], ats[i], name) }
+    if g.rule == Rule.Coalesce and n > 0 {
+        // The last argument is the fallback: it may be NULL only where the result may.
+        if tys[n - 1].param is Some(k) {
+            p.params[k].ty.nullable = match p.expect { Some(e) => e.nullable, None => false }
+        }
+    }
+    let aggregate = g.agg or g.rule == Rule.MinMax and n == 1
+    if aggregate {
+        if p.no_aggregates.len > 0 {
+            fail(
+                name.span,
+                text.concat("an aggregate cannot be used in ", p.no_aggregates),
+                "filter groups after GROUP BY with `HAVING`",
+            )
+        }
+        p.aggregates = true
+        filter_clause(p)
+    }
+    result_of(p, g, tys, ats, n)
+}
+
+/// The type argument `i` of `g` goes into: the call's own expectation where the argument becomes the result
+/// (coalesce, CASE-like choices), else the kind the pattern names (NULL passes through where the result may
+/// be NULL).
+pub fn arg_expect(p: &Parser, g: Fn, i: usize, outer: ?Ty) ?Ty {
+    let nullable = match outer { Some(e) => e.nullable, None => false }
+    match g.rule {
+        .Coalesce => match outer {
+            Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }),
+            None => None,
+        },
+        .Unify | .First => outer,
+        .MinMax => if g.max > 1 { outer } else { None },
+        .NullIf => if i == 0 {
+            match outer {
+                Some(e) => Some(Ty { kind: e.kind, nullable: true, column: e.column, param: None }),
+                None => None,
+            }
+        } else {
+            None
+        },
+        .Iif => if i == 0 { None } else { outer },
+        _ => {
+            let c = g.args[min_len(i, g.args.len - 1)]
+            let k = if c == b'T' {
+                Kind.Text
+            } else if c == b'I' {
+                Kind.Int
+            } else if c == b'R' {
+                Kind.Real
+            } else {
+                Kind.Any
+            }
+            if k == Kind.Any or g.agg { return None }
+            Some(Ty {
+                kind: k,
+                nullable: nullable and g.nulls == Nulls.Args,
+                column: None,
+                param: None
+            })
+        },
+    }
+}
+
+pub fn check_arg(p: &mut Parser, g: Fn, i: usize, ty: Ty, at: Span, name: Tok) {
+    let c = g.args[min_len(i, g.args.len - 1)]
+    let k = if c == b'T' {
+        Kind.Text
+    } else if c == b'I' {
+        Kind.Int
+    } else if c == b'R' {
+        Kind.Real
+    } else if c == b'B' {
+        Kind.Bool
+    } else {
+        Kind.Any
+    }
+    if k == Kind.Any { return }
+    if k == Kind.Bool { return boolish(p, ty, at) }
+    settle_kind(p, ty, k)
+    let numeric = ty.kind == Kind.Int or ty.kind == Kind.Real or ty.kind == Kind.Bool
+    let wrong = if k == Kind.Text { numeric } else { ty.kind == Kind.Text }
+    if wrong {
+        let want = if k == Kind.Real { "a number" } else { kind_name(k) }
+        fail(
+            at,
+            cat(
+                "`",
+                name.text,
+                cat("` takes ", want, text.concat(" here, and this is ", type_text(p, ty))),
+            ),
+            "convert it with CAST(.. AS ..)",
+        )
+    }
+}
+
+pub fn filter_clause(p: &mut Parser) {
+    if not at_word(p, "FILTER") { return }
+    p.pos += 1
+    let open = tok(p)
+    if open.k != Tk.Open {
+        fail(open.span, "FILTER takes `(WHERE condition)`", "write `FILTER (WHERE x = ..)`")
+    }
+    p.pos += 1
+    expect_word(p, "WHERE")
+    emit(p, " FILTER (WHERE ")
+    let saved = p.no_aggregates
+    p.no_aggregates = "FILTER"
+    condition(p)
+    p.no_aggregates = saved
+    expect_close(p)
+    emit(p, ")")
+}
+
+pub fn any_nullable(tys: [MAX_ARGS]Ty, n: usize) bool {
+    for (i, t) in tys.enumerate() { if i < n and t.nullable { return true } }
+    false
+}
+
+pub fn result_of(p: &mut Parser, g: Fn, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
+    let nullable = match g.nulls { .Args => any_nullable(tys, n), .Always => true, .Never => false }
+    match g.rule {
+        .Fixed => Ty { kind: g.kind, nullable: nullable, column: None, param: None },
+        .Count => scalar(Kind.Int),
+        .First => Ty { kind: tys[0].kind, nullable: nullable, column: tys[0].column, param: None },
+        .Sum => Ty {
+            kind: if tys[0].kind == Kind.Real { Kind.Real } else { Kind.Int },
+            nullable: true,
+            column: None,
+            param: None
+        },
+        .MinMax => {
+            if n == 1 {
+                return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+            }
+            unify_args(p, tys, ats, 0, n, false)
+        },
+        .Unify => unify_args(p, tys, ats, 0, n, false),
+        .Iif => unify_args(p, tys, ats, 1, n, false),
+        .Coalesce => {
+            let t = unify_args(p, tys, ats, 0, n, true)
+            // Every argument but the last may be NULL: that is the point.
+            for i in 0..n - 1 {
+                if tys[i].param is Some(k) { p.params[k].ty.nullable = true }
+            }
+            Ty {
+                kind: t.kind,
+                nullable: tys[n - 1].nullable and t.nullable,
+                column: t.column,
+                param: None
+            }
+        },
+        .NullIf => {
+            settle(p, tys[1], tys[0])
+            settle(p, tys[0], tys[1])
+            Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+        },
+    }
+}
+
+pub fn unify_args(
+    p: &mut Parser,
+    tys: [MAX_ARGS]Ty,
+    ats: [MAX_ARGS]Span,
+    from: usize,
+    n: usize,
+    lenient: bool,
+) Ty {
+    var t: ?Ty = None
+    for i in from..n { t = Some(unify_or(p, t, tys[i], ats[i], lenient)) }
+    // A parameter met before the value that types it: type it now.
+    let all = t ?? UNTYPED
+    for i in from..n { settle(p, tys[i], all) }
+    var nullable = false
+    for i in from..n { if tys[i].nullable or tys[i].kind == Kind.Null { nullable = true } }
+    Ty { kind: all.kind, nullable: nullable, column: all.column, param: None }
+}

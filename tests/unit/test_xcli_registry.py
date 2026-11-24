@@ -37,7 +37,8 @@ class RegistryTests(unittest.TestCase):
             module = importlib.import_module(c.module if "." in c.module else "xcli." + c.module)
             self.assertTrue(callable(getattr(module, "main", None)), c.name)
             known = getattr(module, "ADDERS", None) or getattr(module, "HANDLERS", None) or coord.SCRIPTS
-            if c.name != "run":
+            # `run` and a command that is its own module (`remote`) have no table of handlers.
+            if c.name != "run" and c.module != c.name:
                 self.assertIn(c.name, known, c.name)
 
     def test_help_lists_every_subcommand(self):

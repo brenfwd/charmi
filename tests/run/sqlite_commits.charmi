@@ -1,0 +1,62 @@
+// std.db.sqlite's commit signal: `conn.commits()` is a `sync.Notify` the connection wakes on each commit (a write
+// outside a transaction, a `COMMIT`), not on a rollback or a read; a second call is the same one.
+// `data_version()` changes when another connection commits, not on this one's own commits.  The other connection
+// shares the database through SQLite's in-memory VFS (`memdb`).
+// expect-output:
+// table: woke true, 1 notifications
+// read: woke false
+// tx of 2 inserts: woke true, 2 notifications
+// rollback: woke false
+// same notify: true
+// data_version: own commit same true, other commit changed true
+import std.db.sqlite
+import std.db.sqlite.OpenFlags
+import std.io
+import std.sync.RecvError
+
+const SHARED_DB: []u8 = "file:/sqlite_commits?vfs=memdb"
+
+fn run(env: &Env, w: dyn io.Writer) !void {
+    let alloc = env.allocator()
+    var conn = sqlite.Conn.open_with(alloc, SHARED_DB, OpenFlags.DEFAULT | OpenFlags.URI)?
+    defer conn.close()
+    let commits = conn.commits()?
+    defer commits.deinit()
+    var sub = commits.get().subscribe()
+
+    conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)")?
+    let woke = sub.try_recv().is_ok()
+    w.print("table: woke {}, {} notifications\n", woke, commits.get().notifications())?
+
+    let _ = conn.scalar(i64, "SELECT COUNT(*) FROM t", &[])?
+    w.print("read: woke {}\n", sub.try_recv().is_ok())?
+
+    conn.exec("BEGIN; INSERT INTO t (n) VALUES (1); INSERT INTO t (n) VALUES (2); COMMIT")?
+    let tx_woke = sub.try_recv().is_ok()
+    w.print("tx of 2 inserts: woke {}, {} notifications\n", tx_woke, commits.get().notifications())?
+
+    conn.exec("BEGIN; INSERT INTO t (n) VALUES (3); ROLLBACK")?
+    w.print("rollback: woke {}\n", sub.try_recv() is Ok(_))?
+
+    let again = conn.commits()?
+    defer again.deinit()
+    again.get().notify()
+    w.print("same notify: {}\n", sub.try_recv().is_ok())?
+
+    var other = sqlite.Conn.open_with(alloc, SHARED_DB, OpenFlags.DEFAULT | OpenFlags.URI)?
+    defer other.close()
+    let v0 = conn.data_version()?
+    let _ = conn.run("INSERT INTO t (n) VALUES (4)", &[])?
+    let v1 = conn.data_version()?
+    let _ = other.run("INSERT INTO t (n) VALUES (5)", &[])?
+    let v2 = conn.data_version()?
+    w.print("data_version: own commit same {}, other commit changed {}\n", v0 == v1, v1 != v2)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, &mut out)
+    env.finish()
+    r
+}
