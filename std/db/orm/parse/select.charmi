@@ -15,6 +15,7 @@ import std.db.orm.core.add_col
 import std.db.orm.core.add_rel
 import std.db.orm.core.at_word
 import std.db.orm.core.cat
+import std.db.orm.core.col_at
 import std.db.orm.core.describe_tok
 import std.db.orm.core.did_you_mean
 import std.db.orm.core.eat
@@ -31,6 +32,7 @@ import std.db.orm.core.scalar
 import std.db.orm.core.tok
 import std.db.orm.core.tok_at
 import std.db.orm.parse.expr.expr
+import std.db.orm.parse.names.KEY_STRIDE
 import std.db.orm.parse.names.column_key
 import std.db.orm.parse.names.qualified_entry
 import std.db.orm.parse.names.use_col
@@ -40,6 +42,7 @@ import std.db.orm.parse.types.expect_expr
 import std.db.orm.parse.types.settle_kind
 import std.db.orm.parse.types.type_text
 import std.db.orm.parse.types.unify
+import std.mem
 import std.meta.text
 
 /// Where a SELECT's list ends at its own level.
@@ -141,7 +144,11 @@ pub fn define_cte(p: &mut Parser, r: usize, first: usize, count: usize) {
     p.rels[r].first = p.ncols
     p.rels[r].count = 0
     for i in 0..count {
-        let name = if listed > 0 { p.cols[listed_first + i].name } else { p.outs[first + i].name }
+        let name = if listed > 0 {
+            col_at(p, listed_first + i).name
+        } else {
+            p.outs[first + i].name
+        }
         add_col(p, r, name, p.outs[first + i].ty, p.outs[first + i].span)
     }
     p.rels[r].pending = false
@@ -312,7 +319,7 @@ pub fn star(p: &mut Parser, only: ?usize, at: Span) {
             if not first { emit(p, ", ") }
             first = false
             let ty = use_col(p, e, i)
-            add_out(p, p.cols[i].name, ty, at, Some(column_key(e, i)))
+            add_out(p, col_at(p, i).name, ty, at, Some(column_key(e, i)))
         }
     }
     if first { fail(at, "`*` has no table to take columns from", "add `FROM table`") }
@@ -334,7 +341,7 @@ pub fn select_item(p: &mut Parser, index: usize) {
     let bare = if one_name { p.last_ref } else { None }
     var name: []u8 = ""
     if bare is Some(key) {
-        name = p.cols[key % core.MAX_RCOLS].name
+        name = col_at(p, key % KEY_STRIDE).name
     } else if t.k == Tk.Word and p.toks[start + 1].k == Tk.Open {
         name = call_name(p, start, index)
     }
@@ -513,6 +520,18 @@ pub fn from_item(p: &mut Parser, nullable: bool) {
         )
     }
     if tok_at(p, 1).k == Tk.Open { return table_function(p, nullable) }
+    if find_system(t) is Some(sys) {
+        if sys.arg {
+            fail(
+                t.span,
+                cat("`", core.lower(t.up), "` takes an argument"),
+                cat("write `", core.lower(t.up), "(\"table\")`"),
+            )
+        }
+        p.pos += 1
+        emit(p, core.lower(t.up))
+        return system_rel(p, sys, nullable, t)
+    }
     let rel = find_rel(p, t)
     p.pos += 1
     emit(p, quoted(p.rels[rel].name))
@@ -523,11 +542,27 @@ pub fn from_item(p: &mut Parser, nullable: bool) {
 /// `json_each(json [, path])` / `json_tree(..)`: the elements of a JSON value as rows.
 pub fn table_function(p: &mut Parser, nullable: bool) {
     let t = tok(p)
+    if find_system(t) is Some(sys) {
+        if not sys.arg {
+            fail(
+                t.span,
+                cat("`", core.lower(t.up), "` takes no argument"),
+                cat("write `", core.lower(t.up), "` alone"),
+            )
+        }
+        p.pos += 2
+        emit(p, text.concat(core.lower(t.up), "("))
+        let v = expr(p)
+        settle_kind(p, v, Kind.Text)
+        expect_close(p)
+        emit(p, ")")
+        return system_rel(p, sys, nullable, t)
+    }
     if not (is_word(t, "JSON_EACH") or is_word(t, "JSON_TREE")) {
         fail(
             t.span,
             cat("unknown table-valued function `", t.text, "`"),
-            "FROM takes json_each(..) and json_tree(..)",
+            "FROM takes json_each(..), json_tree(..) and the pragma functions (pragma_table_info(..), ..)",
         )
     }
     p.pos += 2
@@ -559,6 +594,96 @@ pub fn table_function(p: &mut Parser, nullable: bool) {
     add_col(p, rel, "fullkey", scalar(Kind.Text), t.span)
     add_col(p, rel, "path", scalar(Kind.Text), t.span)
     let alias = optional_alias(p, core.lower(t.up))
+    push_entry(p, rel, alias, nullable, false, t.span)
+}
+
+/// A column of a table SQLite keeps: `sqlite_master`, a `pragma_*` table.
+const SysCol = struct { name: []u8, kind: Kind, nullable: bool }
+
+fn sys_col(name: []u8, kind: Kind, nullable: bool) SysCol {
+    SysCol { name: name, kind: kind, nullable: nullable }
+}
+
+/// A table SQLite keeps, read like a schema table (read-only): `arg` when it is a function of a table name.
+const System = struct { name: []u8, arg: bool, cols: []SysCol }
+
+const SYSTEM = [
+    System {
+        name: "SQLITE_MASTER",
+        arg: false,
+        cols: &[
+            sys_col("type", Kind.Text, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("tbl_name", Kind.Text, false),
+            sys_col("rootpage", Kind.Int, true),
+            sys_col("sql", Kind.Text, true),
+        ],
+    },
+    System {
+        name: "SQLITE_SCHEMA",
+        arg: false,
+        cols: &[
+            sys_col("type", Kind.Text, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("tbl_name", Kind.Text, false),
+            sys_col("rootpage", Kind.Int, true),
+            sys_col("sql", Kind.Text, true),
+        ],
+    },
+    System {
+        name: "PRAGMA_TABLE_INFO",
+        arg: true,
+        cols: &[
+            sys_col("cid", Kind.Int, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("type", Kind.Text, false),
+            sys_col("notnull", Kind.Bool, false),
+            sys_col("dflt_value", Kind.Text, true),
+            sys_col("pk", Kind.Int, false),
+        ],
+    },
+    System {
+        name: "PRAGMA_INDEX_LIST",
+        arg: true,
+        cols: &[
+            sys_col("seq", Kind.Int, false),
+            sys_col("name", Kind.Text, false),
+            sys_col("unique", Kind.Bool, false),
+            sys_col("origin", Kind.Text, false),
+            sys_col("partial", Kind.Bool, false),
+        ],
+    },
+    System {
+        name: "PRAGMA_DATA_VERSION",
+        arg: false,
+        cols: &[sys_col("data_version", Kind.Int, false)]
+    },
+    System {
+        name: "PRAGMA_USER_VERSION",
+        arg: false,
+        cols: &[sys_col("user_version", Kind.Int, false)]
+    },
+]
+
+fn find_system(t: Tok) ?System {
+    if t.k != Tk.Word { return None }
+    for s in SYSTEM { if mem.eql(t.up, s.name) { return Some(s) } }
+    None
+}
+
+/// The relation of a table SQLite keeps, its name already rendered: its columns, an optional alias, the entry.
+fn system_rel(p: &mut Parser, sys: System, nullable: bool, t: Tok) {
+    let rel = add_rel(p, core.lower(sys.name), None)
+    for c in sys.cols {
+        add_col(
+            p,
+            rel,
+            c.name,
+            Ty { kind: c.kind, nullable: c.nullable, column: None, param: None },
+            t.span,
+        )
+    }
+    let alias = optional_alias(p, core.lower(sys.name))
     push_entry(p, rel, alias, nullable, false, t.span)
 }
 
@@ -614,7 +739,7 @@ pub fn push_entry(
 /// The relation a FROM item names: a CTE (the latest of that name), else a table or view of the schema.
 pub fn find_rel(p: &Parser, t: Tok) usize {
     var r = p.nrels
-    while r > p.schema.ntables {
+    while r > p.schema.tables.len {
         r -= 1
         if p.rels[r].name.len > 0 and same_name(p.rels[r].name, t.text) {
             if p.rels[r].pending and p.rels[r].count == 0 {
@@ -627,11 +752,13 @@ pub fn find_rel(p: &Parser, t: Tok) usize {
             return r
         }
     }
-    for i in 0..p.schema.ntables { if same_name(p.schema.tables[i].name, t.text) { return i } }
+    for i in 0..p.schema.tables.len { if same_name(p.schema.tables[i].name, t.text) { return i } }
     var names: [64][]u8 = [""] ** 64
     var k: usize = 0
     for i in 0..p.nrels {
-        if p.rels[i].name.len > 0 and (i < p.schema.ntables or not p.rels[i].pending) and k < 64 {
+        if p.rels[i].name.len > 0 and
+            (i < p.schema.tables.len or not p.rels[i].pending) and
+            k < 64 {
             names[k] = p.rels[i].name
             k += 1
         }
