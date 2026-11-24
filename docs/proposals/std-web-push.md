@@ -18,6 +18,7 @@ none written in Charmi: RFC 8030 delivery, RFC 8291 aes128gcm payload encryption
 | `Subscription { endpoint, keys: SubscriptionKeys { p256dh, auth } }` | `PushSubscription.toJSON()`; `from_json(alloc, text)`; decodable inside the user's own std.json types |
 | `Options { ttl_secs = 2419200, urgency = .Normal, topic = None, timeout = 30 s }` | the `TTL`, `Urgency`, `Topic` headers |
 | `Sender` (linear) | `init(&env, keys, subject)`, `init_client(&env, keys, subject, client)`; `send(&sub, payload, opts = Options {}) PushError!Outcome`, `send_to(endpoint, &keys, payload, opts)`, `keys()` |
+| `Notification { title, body, url, tag, icon }` (all `?[]u8`) | the payload std.web.pwa's service worker shows; `to_json(alloc)` omits absent fields; `Sender.notify(&sub, &note, opts)` |
 | `Outcome` | `Delivered(u16)` (2xx), `Gone(u16)` (404/410: delete the subscription), `Rejected(u16)`; `status()`, `of_status(u16)` |
 | `request(alloc, rng, &vapid, subject, now_secs, endpoint, &keys, payload, opts) Request` | body and headers without the network; `Request.header(name)`, `Request.send(&client, endpoint, timeout)` |
 | `encrypt(alloc, rng, &p256dh, &auth, payload)`, `encrypt_with(..)` | the RFC 8291 body alone; `encrypt_with` takes a fixed sender key and salt for test vectors |
@@ -40,6 +41,9 @@ none written in Charmi: RFC 8030 delivery, RFC 8291 aes128gcm payload encryption
   (base64url scalar or PKCS#8 PEM).  Keys decoded from text are decoded on the stack and wiped.
 - **A push service's answer is an `Outcome`, not an error**, so the 404/410 "delete this subscription" case is a
   match arm, not error spelunking.  Unreachable services (`Fetch`) are errors.
+- **The payload shape is std.web.pwa's.**  `Notification` encodes exactly the JSON its generated service worker
+  reads (`title`, `body`, `url`, `tag`, `icon`; absent ones omitted, not `null`), so the common case writes no
+  JSON; `send` still takes raw bytes for a hand-written service worker.
 - **One record, `MAX_PAYLOAD` = 3,993 bytes** (RFC 8291 section 4: the 4,096-byte body push services must accept).
 - **Defaults as the reference libraries**: `TTL` four weeks, `Urgency: normal`, a 12-hour token.  The subject is
   checked to be `mailto:` or `https:` (Apple's service refuses others).

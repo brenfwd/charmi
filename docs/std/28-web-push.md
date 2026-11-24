@@ -39,6 +39,10 @@ match sender.send(&sub, "{\"title\":\"Build green\"}")? {
 }
 ```
 
+**Notifications for std.web.pwa's service worker** are `push.Notification { title, body, url, tag, icon }` (all
+optional, absent fields left out of the JSON): `sender.notify(&sub, &push.Notification { title: Some("Build 7"),
+url: Some("/builds/7") })?`.  `send` takes any payload bytes for a service worker of your own.
+
 `Options` sets the headers: `ttl_secs` (default 4 weeks, as the npm and Rust libraries), `urgency`
 (`.VeryLow`, `.Low`, `.Normal`, `.High`), `topic` (a later message with the same topic replaces an undelivered
 one; at most 32 base64url characters) and `timeout`:
