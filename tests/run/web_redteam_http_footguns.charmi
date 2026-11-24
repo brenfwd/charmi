@@ -1,0 +1,127 @@
+// Red team (std.http, 2026-11-24), expected to fail (tests/known_failures.txt): two footguns of the server that
+// std.web relies on.
+//
+// 1. A stream that forgets the stop: `Sse.send` fails with `Stopping` once the server stops, but a body streamed
+//    with `res.stream(..)` and `res.write(..)` (a log tail, a progress feed, NDJSON) keeps writing.  A handler that
+//    polls (`fiber.sleep`) instead of selecting on `req.stop()` then holds SIGTERM until the client leaves: the
+//    deploy hangs, then the supervisor kills the process mid-request.  `res.write` must fail once the server
+//    stops, as `Sse.send` does.
+// 2. `.max_body(0)` reads as "this route takes no body" but means "the server's limit" (1 MiB): a 10-byte body to
+//    a route that must take none is read and handed over.  0 must mean 0 (413), with the server default spelled
+//    differently (no call).
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.io
+import std.io.Stdout
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.StrBuf
+import std.sync
+import std.sync.Atomic
+import std.time.Duration
+
+const STACK: usize = 262144
+
+// Ticks of the polling feed; each is one write.
+const TICKS: usize = 100
+
+const App = struct {
+    // Writes that succeeded after the server had stopped.
+    late_writes: Atomic(usize),
+
+    pub fn deinit(self: Self) void {
+        let App { late_writes } = self
+        late_writes.deinit()
+    }
+}
+
+// A feed that polls instead of selecting on the stop (the footgun): one tick every 10 ms.
+fn feed(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.stream("text/plain")?
+    for _ in 0..TICKS {
+        let stopping = req.stop().is_cancelled()
+        if res.write("tick\n").is_err() { break }
+        if stopping { _ = app.late_writes.fetch_add(1, .AcqRel) }
+        fiber.sleep(Duration.from_millis(10))
+    }
+    Ok()
+}
+
+fn ping(req: &http.Request, res: &mut http.Response) !void {
+    res.text("took {} bytes\n")
+    Ok()
+}
+
+const ROUTES = (http.get("/feed", feed), http.post("/ping", ping).max_body(0))
+
+fn post_ping(env: &Env, addr: SocketAddr, w: Stdout) void {
+    var u = StrBuf(128).new()
+    _ = io.print(&mut u, "http://{}/ping", addr)
+    match http.fetch(env, u.as_str().as_bytes(), http.Fetch {
+        method: "POST",
+        body: "0123456789"
+    }) {
+        Ok(r) => {
+            _ = w.print("POST /ping with 10 bytes to a max_body(0) route -> {}\n", r.status)
+            r.deinit()
+        },
+        Err(_) => { _ = w.print("POST /ping failed\n") },
+    }
+}
+
+// Opens the feed, reads its first tick, stops the server, then reads to the end.
+fn watch_feed(env: &Env, addr: SocketAddr, stop: sync.Sender(Signal)) !void {
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all("GET /feed HTTP/1.1\r\nHost: x\r\n\r\n")?
+    var buf: [1024]u8 = [0u8] ** 1024
+    var first = true
+    loop {
+        let n = conn.read(&mut buf).ok() ?? break
+        if n == 0 { break }
+        if first {
+            first = false
+            _ = stop.try_send(Signal.Terminate)
+        }
+    }
+    Ok()
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var app = App { late_writes: Atomic(usize).init(0) }
+    defer app.deinit()
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, ROUTES, &mut rx)
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        post_ping(env, addr, w)
+        if watch_feed(env, addr, stop).is_err() { _ = w.print("feed failed\n") }
+    })
+    steps.join()
+    server.join()
+    w.print("writes after the stop {}\n", app.late_writes.load(.Acquire))?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// POST /ping with 10 bytes to a max_body(0) route -> 413
+// writes after the stop 0

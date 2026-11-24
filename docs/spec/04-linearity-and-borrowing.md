@@ -154,5 +154,52 @@ fn send_all(sock: Socket, data: []u8) (IoError, Socket)!Socket {
 
 ### 4.8 Leaks
 
-Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.
+Leaking is permitted only through `unsafe { std.mem.leak(T, x) }`. Shared ownership of an immutable value is `std.sync.Shared(T)` (counted handles, each linear and released by its own `deinit()`; the last one destroys the value); otherwise it uses arenas or indices. So in safe code, every linear value is destroyed by an explicit call. A cycle of counted handles through interior mutability (a `Shared(Mutex(T))` whose value holds a handle to itself, an `Rx` sent into its own channel) is the one way safe code loses a value, which `--leak-check` reports; so a counted handle (`Shared`, `Tx`, `Rx`) cannot hold a value whose loss is unsound, a scoped thread's handle (C0005 at the type, and erasing one into a `linear dyn` is C0005 too). A std owner may destroy a disposable value it was given (a free value, or a linear type that declares `deinit(self: Self) void` and `pub const DISPOSABLE = true`, std.mem.Deinit) by calling that deinit. This is consumption by the callee (4.1 rule 1), never compiler-inserted destruction. Ending the process (5.6) is the only exception.  A data struct's `deinit` can be derived (4.9).
 
+### 4.9 Derived release: owned data structs
+
+A struct that owns resources but makes no decision in releasing them gets its destructor written by the compiler.
+A struct **derives** `deinit` when
+
+1. it declares no release of its own: no `deinit`, no `DISPOSABLE`, and no other method `fn name(self: Self)` that
+   returns `void` or `E!T` or is marked `@release` (a `close` that can fail keeps the type's own rule);
+2. it has at least one linear field (a `linear struct` of free fields is a token, consumed by destructuring);
+3. every linear field releases without a decision: its type has `deinit(self: Self) void`, or is `?P` or `[N]P` of
+   such a type, or is a generic parameter (checked again for each instance); and
+4. it is not marked `@linear(manual)`.
+
+It then has, as if written in its body,
+
+```charmi
+pub const DISPOSABLE: bool = true
+pub fn deinit(self: Self) void {
+    let Self { a, b: _, c } = self      // every field, `_` for a free one
+    std.meta.release_value(@type_of(c), c)    // each linear field, last to first
+    std.meta.release_value(@type_of(a), a)
+}
+```
+
+which releases the linear fields in **reverse declaration order** (array elements last to first, a `?P` field only
+when `Some`); free fields are skipped.  The destructure is in the struct's own module, so private fields are
+released too.  (The hand-written `std.meta.release_fields(self)` reflects from std, which sees only `pub` fields:
+it rejects a struct with a private field at compile time rather than leak it.)  Reordering fields therefore reorders their `deinit` calls, which is
+observable only through side effects in those `deinit`s.  The struct stays linear: every value is still consumed
+explicitly (`defer m.deinit()`, a container that disposes it), never by compiler-inserted destruction; only the
+body is generated.  `T.has("deinit")`, `T.satisfies(std.mem.Deinit)`, `std.mem.disposable(T)` and the language
+server see the derived members like written ones.  A hand-written `deinit` always wins.
+
+```charmi
+pub const Message = struct {
+    pub thread: String,
+    pub sender: String,
+    pub text: String,
+}
+
+let m = Message { thread: t, sender: s, text: x }
+defer m.deinit()   // derived: text, sender, thread
+```
+
+When a struct derives none, `x.deinit()` is N0004 and its help names the reason: the field whose type has no
+infallible `deinit` (write the struct's `deinit` by hand, destructuring it and releasing that field), the token, or
+`@linear(manual)`.  `@linear(manual)` takes exactly the argument `manual` and goes before a `struct` type
+expression or the `const` that binds it (I0002 otherwise).

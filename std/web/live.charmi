@@ -15,8 +15,9 @@
 //
 // * a new client gets the newest message (`greet`), so a state-sync page renders at once;
 // * a client that reconnects (`Last-Event-ID`) gets every message it missed, from the history; one that missed
-//   more than the history holds (or saw ids of an earlier run of the server) gets `event: resync` and then the
-//   newest message;
+//   more than the history holds, or saw ids of another run of the server, gets `event: resync` and then the
+//   newest message.  An event id is `<epoch>-<n>`: 16 hex digits drawn at random when the channel is made, so
+//   ids of an earlier run (a deploy, a crash) never pass for this run's;
 // * then each message as it is published, and a comment line after `keepalive` of quiet (which also finds a
 //   client that has gone).
 //
@@ -34,8 +35,10 @@ import std.http.parse
 import std.io
 import std.json
 import std.json.write.ListWriter
+import std.mem
 import std.mem.AllocError
 import std.mem.Allocator
+import std.os
 import std.sync.Channel
 import std.sync.Mutex
 import std.testing
@@ -46,7 +49,8 @@ import std.web.site
 pub const LiveOptions = struct {
     /// Messages kept for clients that reconnect (`Last-Event-ID`); at least 1.
     pub history: usize,
-    /// Streams open at once; one more is answered 503.
+    /// Streams open at once; one more gets `retry:` and no event (an `EventSource` reconnects after
+    /// `http.BUSY_RETRY_MS`).  The server's `Options.max_streams` caps every stream, these included.
     pub max_clients: usize,
     /// The longest a stream stays quiet before a comment line.
     pub keepalive: Duration,
@@ -69,7 +73,7 @@ pub const PublishError = enum {
     Closed,
 }
 
-// One kept message: its id and where its framed event (`id: N\ndata: ..\n\n`) is in `Ring.text`.
+// One kept message: its number and where its framed event (`id: EPOCH-N\ndata: ..\n\n`) is in `Ring.text`.
 const Kept = struct { id: u64, start: usize, len: usize }
 
 // The history and the stream slots, behind the channel's lock.
@@ -87,11 +91,13 @@ const Ring = struct {
         self.text.as_slice().slice(k.start, k.start +% k.len) ?? ""
     }
 
-    // Appends the framed event and drops the oldest past `history`.
-    fn keep(self: &mut Self, json: []u8, history: usize) AllocError!u64 {
+    // Appends the framed event (its id: `epoch`, `-`, its number) and drops the oldest past `history`.
+    fn keep(self: &mut Self, json: []u8, history: usize, epoch: []u8) AllocError!u64 {
         let id = self.next_id
         let start = self.text.len()
         self.text.extend_from_slice("id: ")?
+        self.text.extend_from_slice(epoch)?
+        self.text.push(b'-')?
         parse.push_decimal(&mut self.text, id as usize)?
         self.text.extend_from_slice("\ndata: ")?
         self.text.extend_from_slice(json)?
@@ -157,6 +163,8 @@ pub const Hub = struct {
     opts: LiveOptions,
     build: [16]u8,
     has_build: bool,
+    // This run's part of every event id (hex): a `Last-Event-ID` with another is of another run.
+    epoch: [16]u8,
     ring: Mutex(Ring),
     // One wake channel per stream slot (`Ring.busy`); made at `init`, never moved after.
     wakes: List(Channel(u8)),
@@ -194,17 +202,23 @@ pub const Hub = struct {
             opts: o,
             build: build,
             has_build: pages.is_some(),
+            epoch: site.hex16(random_epoch()),
             ring: Mutex(Ring).init(ring),
             wakes: wakes
         })
     }
 
-    /// Sends `json` (one message, already encoded) to every stream and keeps it for those that reconnect; its id.
+    /// Sends `json` (one message, already encoded) to every stream and keeps it for those that reconnect; its
+    /// number in this run.  `InvalidValue` for text with a CR or LF: it would end the event's `data:` line and
+    /// forge fields of its own (std.json's compact output has none).
     pub fn publish_json(self: &Self, json: []u8) PublishError!u64 {
+        if mem.index_of(json, b'\n').is_some() or mem.index_of(json, b'\r').is_some() {
+            return Err(PublishError.InvalidValue)
+        }
         defer var g = fiber.lock(Ring, &self.ring)
         let r = g.get_mut()
         if r.closed { return Err(PublishError.Closed) }
-        let id = match r.keep(json, self.opts.history) {
+        let id = match r.keep(json, self.opts.history, &self.epoch) {
             Ok(id) => id,
             Err(_) => return Err(PublishError.OutOfMemory),
         }
@@ -217,9 +231,10 @@ pub const Hub = struct {
     }
 
     /// Serves one client's stream until it leaves, the channel is shut or the server stops (module doc): the
-    /// whole body of an SSE route's handler.  503 when `max_clients` streams are open.
+    /// whole body of an SSE route's handler.  When `max_clients` streams are open: 200 with `retry:` and no
+    /// event, so the browser's `EventSource` tries again later (it gives up for good on a 503); 503 once shut.
     pub fn stream(self: &Self, req: &http.Request, res: &mut http.Response) http.HttpError!void {
-        let slot = self.join() ?? return Err(http.HttpError.Unavailable)
+        let Some(slot) = self.join() else { return self.turn_away(res) }
         self.serve_slot(slot, req, res)
         self.leave(slot)
         Ok()
@@ -243,7 +258,7 @@ pub const Hub = struct {
 
     /// Frees the history and the wake channels (after every stream has ended).
     pub fn deinit(self: Self) void {
-        let Self { alloc, opts, build, has_build, ring, wakes } = self
+        let Self { alloc, opts, build, has_build, epoch, ring, wakes } = self
         ring.into_inner().deinit()
         free_wakes(wakes)
     }
@@ -264,6 +279,19 @@ pub const Hub = struct {
         None
     }
 
+    // No free slot: 503 once shut (the browser stops), else a retry later (`stream`).
+    fn turn_away(self: &Self, res: &mut http.Response) http.HttpError!void {
+        var g = fiber.lock(Ring, &self.ring)
+        let shut = g.get().closed
+        g.unlock()
+        if shut { return Err(http.HttpError.Unavailable) }
+        if res.sse() is Ok(sse) {
+            var s = sse
+            let _ = s.retry(http.BUSY_RETRY_MS)
+        }
+        Ok()
+    }
+
     fn leave(self: &Self, slot: usize) void {
         defer var g = fiber.lock(Ring, &self.ring)
         if g.get_mut().busy.get_mut(slot) is Some(b) { *b = false }
@@ -275,7 +303,7 @@ pub const Hub = struct {
         if res.stream("text/event-stream").is_err() { return }
         defer var out = List(u8).init(self.alloc)
         if self.hello(&mut out).is_err() or res.write(out.as_slice()).is_err() { return }
-        var last = last_event_id(req)
+        var last = last_event_id(req, &self.epoch)
         var greet = self.opts.greet
         var rung = wake.consumer()
         var stop = req.stop()
@@ -340,20 +368,17 @@ pub fn Live(comptime T: type) type {
         pub fn publish(self: &Self, v: &T) PublishError!u64 {
             defer var lw = ListWriter.init(self.hub.alloc)
             var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
-            if json.encode(T, v, &mut w).is_err() {
-                return Err(
-                    if lw.bytes().len == 0 {
-                        PublishError.InvalidValue
-                    } else {
-                        PublishError.OutOfMemory
-                    },
-                )
+            match json.encode(T, v, &mut w) {
+                Ok(_) => {},
+                Err(json.WriteError.Io(_)) => return Err(PublishError.OutOfMemory),  // the list could not grow
+                Err(_) => return Err(PublishError.InvalidValue),  // a NaN or an infinity, too deep a value
             }
             self.hub.publish_json(lw.bytes())
         }
 
         /// Serves one client's stream until it leaves, the channel is shut or the server stops (module doc): the
-        /// whole body of an SSE route's handler.  503 when `max_clients` streams are open.
+        /// whole body of an SSE route's handler.  Past `max_clients`: 200 with `retry:` and no event (an
+        /// `EventSource` reconnects later); 503 once shut.
         pub fn stream(
             self: &Self,
             req: &http.Request,
@@ -381,16 +406,40 @@ fn free_wakes(wakes: List(Channel(u8))) void {
     rest.free_empty()
 }
 
-// The request's `Last-Event-ID` as a number (None without one, or not a number).
-fn last_event_id(req: &http.Request) ?u64 {
+// A `Last-Event-ID` this run never sent (another run's, or not an id): past every id, so the stream resyncs.
+const FOREIGN_ID: u64 = u64.MAX
+
+// The number of the request's `Last-Event-ID` (`<epoch>-<n>`): None without one, `FOREIGN_ID` for one of
+// another epoch or not of that shape.
+fn last_event_id(req: &http.Request, epoch: []u8) ?u64 {
     let text = parse.trim_ows(req.header("last-event-id") ?? return None)
-    if text.len == 0 or text.len > 18 { return None }  // 18 digits never overflow
+    if text.len == 0 { return None }
+    let number = text.slice(epoch.len +% 1, text.len) ?? return Some(FOREIGN_ID)
+    if not mem.starts_with(u8, text, epoch) or
+        (text.slice(epoch.len, epoch.len +% 1) ?? "") != "-" {
+        return Some(FOREIGN_ID)
+    }
+    if number.len == 0 or number.len > 18 { return Some(FOREIGN_ID) }  // 18 digits never overflow
     var n: u64 = 0
-    for c in text {
-        if c < b'0' or c > b'9' { return None }
+    for c in number {
+        if c < b'0' or c > b'9' { return Some(FOREIGN_ID) }
         n = n *% 10 +% (c -% b'0') as u64
     }
     Some(n)
+}
+
+// A random epoch for a channel's ids; on an OS without randomness, a fixed one (ids then only restart).
+fn random_epoch() u64 {
+    var bytes: [8]u8 = [0u8] ** 8
+    let buf: []mut u8 = &mut bytes
+    var done: usize = 0
+    while done < buf.len {
+        let rest = buf.slice_mut(done, buf.len) ?? break
+        done +%= os.getrandom_into(rest).ok() ?? break
+    }
+    var v: u64 = 0
+    for b in bytes { v = (v << 8) | b as u64 }
+    v
 }
 
 test "a stream's catch-up: greeting, replay, resync" (alloc: Allocator) {
@@ -403,16 +452,18 @@ test "a stream's catch-up: greeting, replay, resync" (alloc: Allocator) {
         closed: false
     }
     var out = List(u8).init(alloc)
-    let mut_ok = r.keep("1", 2).is_ok() and r.keep("2", 2).is_ok() and r.keep("3", 2).is_ok()
+    let mut_ok = r.keep("1", 2, "e").is_ok() and
+        r.keep("2", 2, "e").is_ok() and
+        r.keep("3", 2, "e").is_ok()
     // a new client: the newest only; one that saw 2: 3; one that saw 0 (1 was dropped): resync and 3
     let greeted = r.since(None, true, &mut out).ok() == Some(3) and
-        out.as_slice() == "id: 3\ndata: 3\n\n"
+        out.as_slice() == "id: e-3\ndata: 3\n\n"
     out.clear()
     let replayed = r.since(Some(2), true, &mut out).ok() == Some(3) and
-        out.as_slice() == "id: 3\ndata: 3\n\n"
+        out.as_slice() == "id: e-3\ndata: 3\n\n"
     out.clear()
     let resynced = r.since(Some(0), true, &mut out).ok() == Some(3) and
-        out.as_slice() == "event: resync\ndata: \n\nid: 3\ndata: 3\n\n"
+        out.as_slice() == "event: resync\ndata: \n\nid: e-3\ndata: 3\n\n"
     out.clear()
     let current = r.since(Some(3), true, &mut out).ok() == Some(3) and out.len() == 0
     out.deinit()

@@ -50,6 +50,9 @@ that is not a stream (a long poll) has the same signal as `req.stop()`, a `sync.
 `req.stop().wait_change(&mut sub)?` (`Cancelled` before the response started is 503), or the arms
 `let _ = stop.recv() => {}, stop.closed() => ..` in a `select` of its own.  A background task (`serve_with_task`) gets it as its `stop` parameter.
 
+A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
+with `IoError.BrokenPipe` once the server stops, even in a loop that never looks at `req.stop()`.
+
 A database change wakes the stream with no polling: `sqlite.Conn.commits()` is a `Shared(Notify)` the connection
 wakes on each commit ([Databases](15-databases.md)).  examples/52_live_counter.charmi is a whole program.
 
@@ -67,6 +70,35 @@ const ROUTES = (
 var opts = http.Options.default()
 opts.limits.body = 4 * mem.MiB
 http.serve_with_options(&env, addr, opts, &app, ROUTES, http.NoTask(App).run)?
+```
+
+`.max_body(0)` is a route that takes no body: any is 413.  Leave `max_body` out for the server's limit.
+
+A chunked body is held to its limit on the wire too: its framing (chunk lines, line ends) may add 4 KiB plus an
+eighth of the limit, so a body of one-byte chunks with long extensions is 413 instead of 65 times its size in
+memory.
+
+### Connections, streams and timeouts
+
+`Options.default()` suits a small app on the open internet; each limit is a field to raise for a big server:
+
+| Field | Default | Past it |
+|---|---|---|
+| `max_connections` | 512 | 503 with `Retry-After: 5`, closed before the request is read |
+| `max_streams` | 256 | an SSE stream: 200 with `retry: 5000` and no event (an `EventSource` reconnects; it gives up for good on a 503); any other stream: 503 |
+| `head_timeout` | 20 s | the whole request head, from its first byte: 408 and closed (slowloris) |
+| `read_timeout` | 30 s | between two bytes of a request, or for the socket to take a response |
+| `idle_timeout` | 60 s | a kept-alive connection with no next request is closed |
+
+Every stream counts against `max_streams`: `res.stream`, `res.sse`, `web.Live` (whose own `max_clients` turns
+clients away the same way) and `web.spa`'s `/_web/reload`.  Keep `max_streams` under `max_connections`, so
+ordinary requests still get in while the streams are full, and `max_connections` under the process's file limit
+(`ulimit -n`).
+
+```charmi
+var opts = http.Options.default()
+opts.max_connections = 20000            // with `ulimit -n 65536`
+opts.max_streams = 16000
 ```
 
 `http.Server` (`bind`, `run`, `run_with_task`) is the same machinery on a scheduler and stop inbox of your own.

@@ -69,6 +69,12 @@ fn limit_of(t: ?Duration) ?Duration {
     }
 }
 
+// A `Conn`'s deadline: an instant on a clock (`Conn.set_deadline`).
+const Until = struct {
+    clock: &time.Clock,
+    at: time.Instant,
+}
+
 // An `event.Source` of a bare descriptor this module waits on.
 pub const Fd = @satisfies(Source) struct {
     pub(package) mut fd: i32,
@@ -178,13 +184,14 @@ pub(package) fn wait_writable(comptime S: Source, src: &S) IoError!void {
 pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
     stream: net.TcpStream,
     timeout: ?Duration,
+    until: ?Until,
 
     /// The connection of `stream`, switched to non-blocking mode; on
     /// failure the stream comes back.
     pub fn from(stream: net.TcpStream) (IoError, net.TcpStream)!Conn {
         var s = stream
         match s.set_nonblocking(true) {
-            Ok(_) => Ok(Conn { stream: s, timeout: None }),
+            Ok(_) => Ok(Conn { stream: s, timeout: None, until: None }),
             Err(e) => Err((e, s)),
         }
     }
@@ -195,11 +202,34 @@ pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
     /// then waits at most `t` on the kernel's timer.
     pub fn set_timeout(self: &mut Self, t: ?Duration) void { self.timeout = t }
 
+    /// A limit for the whole connection (None: none): once `clock` reads `at`, every `read` and `write` is
+    /// `Err(IoError.WouldBlock)`, however steadily the other end sends.  `set_timeout` limits one wait only, so a
+    /// peer sending a byte just inside it each time holds the connection forever without this.
+    pub fn set_deadline(self: &mut Self, clock: &time.Clock, at: ?time.Instant) void {
+        self.until = match at {
+            Some(i) => Some(Until { clock: clock, at: i }),
+            None => None,
+        }
+    }
+
+    // The longest the next wait may take: the timeout, cut to what is left before the deadline
+    // (`Err(WouldBlock)` once it has passed).
+    fn wait_time(self: &Self) IoError!?Duration {
+        let u = self.until ?? return Ok(self.timeout)
+        let left = u.at.since(u.clock.now()) ?? return Err(IoError.WouldBlock)
+        if left.is_zero() { return Err(IoError.WouldBlock) }
+        match self.timeout {
+            Some(t) => Ok(Some(if t.as_nanos() < left.as_nanos() { t } else { left })),
+            None => Ok(Some(left)),
+        }
+    }
+
     /// Reads at most `buf.len` bytes, parking until some arrive; `Ok(0)` is
     /// the end of the stream.
     pub fn read(self: &mut Self, buf: []mut u8) IoError!usize {
-        let deadline = deadline_of(self.timeout)
-        let limit = limit_of(self.timeout)
+        let wait = self.wait_time()?
+        let deadline = deadline_of(wait)
+        let limit = limit_of(wait)
         loop {
             match self.stream.read(buf) {
                 Err(IoError.WouldBlock) => wait_fd(
@@ -216,8 +246,9 @@ pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
     /// Writes at least one byte of a non-empty `buf`, parking until the
     /// socket takes some.
     pub fn write(self: &mut Self, buf: []u8) IoError!usize {
-        let deadline = deadline_of(self.timeout)
-        let limit = limit_of(self.timeout)
+        let wait = self.wait_time()?
+        let deadline = deadline_of(wait)
+        let limit = limit_of(wait)
         loop {
             match self.stream.write(buf) {
                 Err(IoError.WouldBlock) => wait_fd(
@@ -257,7 +288,7 @@ pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
 
     /// The stream, back in blocking mode.
     pub fn into_inner(self: Self) net.TcpStream {
-        let Conn { stream, timeout: _ } = self
+        let Conn { stream, timeout: _, until: _ } = self
         var s = stream
         let _ = s.set_nonblocking(false)
         s
@@ -266,7 +297,7 @@ pub const Conn = @satisfies(io.Reader, io.Writer, Source) linear struct {
     /// Closes the connection.
     @release
     pub fn close(self: Self) void {
-        let Conn { stream, timeout: _ } = self
+        let Conn { stream, timeout: _, until: _ } = self
         stream.close()
     }
 }
@@ -385,7 +416,7 @@ fn connect_within(net_cap: &net.Net, addr_to: net.SocketAddr, t: ?Duration) IoEr
             return Err(e)
         },
     }
-    Ok(Conn { stream: s, timeout: None })
+    Ok(Conn { stream: s, timeout: None, until: None })
 }
 
 /// A queue other threads and fibers send to and a fiber receives from: now
