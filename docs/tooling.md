@@ -436,8 +436,8 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
   same way; a module move is checked after writing and undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
-- **Members of a constructed type** are found by the constructor's name (`std.collections.List.new_like`,
-  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.new_like()`, `mem.Box(T).new`).
+- **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
+  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.init_like()`, `mem.Box(T).new`).
   A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
   variant) is linked too; a type's `Self` and a file naming it only through its module (`sdb.Error`, beside its
   own `DbError`) do not refuse the rename.

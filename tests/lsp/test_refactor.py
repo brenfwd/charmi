@@ -236,9 +236,9 @@ class RefactorTest(unittest.TestCase):
             import coll.Ring
 
             pub fn run() usize {
-                let a = Deque(u8).with_capacity(4)
-                let b = Ring.with_capacity(2)
-                a.len() +% b.len() +% coll.Deque(u8).with_capacity(1).len()
+                let a = Deque(u8).init_capacity(4)
+                let b = Ring.init_capacity(2)
+                a.len() +% b.len() +% coll.Deque(u8).init_capacity(1).len()
             }
             """)
 
@@ -260,8 +260,8 @@ class RefactorTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         user = self.read("src/user.charmi")
         self.assertIn("import coll.Dequeue", user)
-        self.assertIn("Dequeue(u8).with_capacity(4)", user)
-        self.assertIn("Loop.with_capacity(2)", user)
+        self.assertIn("Dequeue(u8).init_capacity(4)", user)
+        self.assertIn("Loop.init_capacity(2)", user)
         self.assertIn("coll.Dequeue(u8)", user)
 
     def test_members_of_a_constructed_type_are_renamed_by_name(self):
