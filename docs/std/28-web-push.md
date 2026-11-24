@@ -8,31 +8,52 @@ service says are gone.  Underneath is `std.web.push`: RFC 8030 delivery, RFC 829
 
 ```
 import std.http
+import std.io
 import std.web
 
+// The server state: the hub is its field of type `web.Push(A)`, where the routes find it.
 const App = struct {
     pub push: web.Push([]u8),                    // the audience: the Tailscale login
-    ..
+
+    pub fn deinit(self: Self) void {
+        let App { push } = self
+        push.deinit()
+    }
 }
 
-// Who is asking, from the request alone (the page's `enable()` sends nothing else); None answers 401.
+// `audience_of`: who is asking, from the request alone (the page's `enable()` sends nothing else); None is 401.
 fn login(req: &http.Request) ?[]u8 {
     let who = req.header("tailscale-user-login") ?? return None
     if who.len == 0 { None } else { Some(who) }
 }
 
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("hello")
+    Ok()
+}
+
 const ROUTES = (
-    http.get("/api/items", items),
-    web.Push([]u8).routes("/api/push", login),   // three routes, in place
-    web.pwa(DIST, MANIFEST),
+    http.get("/hello", hello),
+    web.Push([]u8).routes("/api/push", login),   // four routes, in place
 )
 
-let hub = web.Push([]u8).open(&env, "fridge.db", "mailto:ops@example.com", web.PushOptions {})?
+// Anywhere with the app: every device of `who`.
+fn ready(app: &App, env: &Env, who: []u8) !void {
+    let sent = app.push.notify(who, web.Notification { title: Some("Order ready"), url: Some("/orders/7") })?
+    if sent.failed > 0 { _ = io.println(&mut env.stderr(), "{} devices not reached", sent.failed) }
+    Ok()
+}
 
-// Later, anywhere with the app:
-let sent = app.push.notify(who, web.Notification { title: Some("Fridge Forecast"), body: Some(text), url: Some("/") })?
-if sent.failed > 0 { log("{} devices not reached", sent.failed) }
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:ops@example.com", web.PushOptions { create_tables: true })? }
+    defer app.deinit()
+    http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)
+}
 ```
+
+`app.db` here has no std.db.migrate plan, so the hub makes its tables (`create_tables`; with a plan, append
+`web.PUSH_STEPS` instead: "Tables and migrations" below).
 
 **The routes** are the contract std.web's push client (`charmi.push.enable()`) uses:
 
@@ -41,6 +62,7 @@ if sent.failed > 0 { log("{} devices not reached", sent.failed) }
 | `GET {prefix}/key` | | `{"key": "<VAPID public key, base64url>"}` |
 | `POST {prefix}/subscribe` | `PushSubscription.toJSON()` (at most 4 KiB) | 204; the device is kept for the caller's audience, moved to it if another had it |
 | `DELETE {prefix}/subscribe` | `{"endpoint": ".."}` | 204; the caller's device is forgotten |
+| `POST {prefix}/status` | `{"endpoint": ".."}` | `{"subscribed": true}` when that device is the caller's (what `state()` asks) |
 
 `audience_of` returning None is 401.  A subscription whose endpoint no push may go to (plain `http`, loopback, the
 private network, a metadata address: see "The endpoint is attacker-supplied" below) or whose keys are not a P-256
