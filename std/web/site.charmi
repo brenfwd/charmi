@@ -1,0 +1,329 @@
+// std.web.spa: a single-page app served from an `@embed_dir` (docs/proposals/std-web.md, slice 1).
+//
+// One catch-all route, `web.spa(DIST)`, put last in the route tuple, answers every GET the API routes before it
+// did not:
+//
+// * a file of the tree: its bytes, `Content-Type` from the extension, its sha256 `ETag` and 304 on a match;
+//   `Cache-Control: public, max-age=31536000, immutable` for a fingerprinted asset (under `assets/`, or a name
+//   such as `app-3f9a1c2e.js`), `no-cache` (revalidate every time) for everything else;
+// * a path with no file and no extension (`/threads/42`): `index.html`, so the front end's router takes it; a
+//   path under `api/` or with an extension (`/logo.png`) is a 404 instead: an API client or a missing asset never
+//   gets HTML;
+// * `/_web/client.js`: the client snippet (reload on a new build, `charmi.live`), which `index.html` gets a
+//   `<script>` tag for, injected before `</head>`;
+// * `/_web/reload`: a Server-Sent Events stream that sends the build id (`build_id(DIST)`, a hash of the tree)
+//   and then only keep-alives, until the server stops.  A browser reconnects after a restart; a new id makes the
+//   page reload.
+
+import std.collections.List
+import std.embed
+import std.hash.fxhash.FxHasher
+import std.http
+import std.http.parse
+import std.mem
+import std.testing
+import std.time.Duration
+
+/// Where std.web's own files live (`/_web/client.js`, `/_web/reload`).
+pub const PREFIX: []u8 = "_web/"
+
+/// The client snippet's path below the site.
+pub const CLIENT_PATH: []u8 = "/_web/client.js"
+
+/// The build stream's path below the site.
+pub const RELOAD_PATH: []u8 = "/_web/reload"
+
+/// How a fingerprinted asset is cached: a year, never revalidated.
+pub const IMMUTABLE: []u8 = "public, max-age=31536000, immutable"
+
+/// How everything else is cached: kept, but revalidated (ETag) before each use.
+pub const REVALIDATE: []u8 = "no-cache"
+
+/// The longest an idle SSE stream goes without a byte (a comment line): proxies close quieter ones.
+pub const KEEPALIVE: Duration = Duration.from_secs(15)
+
+/// How long a browser waits before it reconnects a dropped stream (`retry:`).
+pub const RETRY_MS: u32 = 1000
+
+/// What `spa_with` can change; `SpaOptions.default()` is what `spa` uses.
+pub const SpaOptions = struct {
+    /// The page every unknown path without an extension gets.
+    pub index: []u8,
+    /// Paths below this are the API's: never the index (a 404 instead).  Empty: none.
+    pub api_prefix: []u8,
+    /// Files below this are fingerprinted (immutable); empty: by name only.
+    pub assets_dir: []u8,
+    /// Whether `index` gets `<script src="/_web/client.js" defer>` before `</head>`.
+    pub inject_client: bool,
+
+    /// `index.html`, `api/`, `assets/`, the client injected.
+    pub fn default() SpaOptions {
+        SpaOptions {
+            index: "index.html",
+            api_prefix: "api/",
+            assets_dir: "assets/",
+            inject_client: true
+        }
+    }
+}
+
+/// The route that serves `d` as a single-page app (module doc): `http.get("/{*path}", ..)`.  Put it last.
+pub fn spa(comptime d: embed.Dir) http.server.Route(@type_of(Spa(d, SpaOptions.default()).serve)) {
+    http.get("/{*path}", Spa(d, SpaOptions.default()).serve)
+}
+
+/// As `spa`, with options.
+pub fn spa_with(comptime d: embed.Dir, comptime opts: SpaOptions) http.server.Route(
+    @type_of(Spa(d, opts).serve),
+) {
+    http.get("/{*path}", Spa(d, opts).serve)
+}
+
+/// The generated handler behind `spa`: `serve` is an `http` handler of its own, for a route of your choosing.
+pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
+    struct {
+        /// Serves `req.param("path")` (or the whole path) from the tree, as the module doc says.
+        pub fn serve(req: &http.Request, res: &mut http.Response) !void {
+            let path = site_path(req)
+            if path == "_web/client.js" { return serve_client(req, res) }
+            if path == "_web/reload" {
+                let id = build_id(d)
+                return stream_build(req, res, &id)
+            }
+            let wanted = if path.len == 0 { opts.index } else { path }
+            if d.entry(wanted) is Some(e) {
+                if wanted == opts.index { return serve_index(req, res, &e, opts.inject_client) }
+                let policy = if fingerprinted(wanted, opts.assets_dir) {
+                    IMMUTABLE
+                } else {
+                    REVALIDATE
+                }
+                res.header("Cache-Control", policy).file(req, Some(e))
+                return Ok()
+            }
+            if is_api(path, opts.api_prefix) or has_extension(path) {
+                res.file(req, None)  // 404
+                return Ok()
+            }
+            match d.entry(opts.index) {
+                Some(e) => serve_index(req, res, &e, opts.inject_client),
+                None => {
+                    res.file(req, None)  // no index page in the tree
+                    Ok()
+                },
+            }
+        }
+    }
+}
+
+// The path below the site: the route's `{*path}`, else the request's path without its `/`.
+fn site_path(req: &http.Request) []u8 {
+    if req.param("path") is Some(p) { return p }
+    let p = req.path
+    if p.len > 0 and p[0] == b'/' { p.slice(1, p.len) ?? "" } else { p }
+}
+
+// The index page, revalidated each time, with the client's script tag when `inject` (its ETag then marks the
+// injected form, so a cache never mixes the two).
+fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, inject: bool) !void {
+    _ = res.header("Cache-Control", REVALIDATE)
+    let at = if inject { mem.index_of_slice(u8, e.bytes, "</head>") } else { None }
+    let Some(cut) = at else {
+        res.file(req, Some(*e))
+        return Ok()
+    }
+    let hex = e.hash_hex()
+    var tag: [70]u8 = [34u8] ** 70  // `"<64 hex>-web"`
+    for i in 0usize..64 { tag[i + 1] = hex[i] }
+    tag[65] = b'-'
+    tag[66] = b'w'
+    tag[67] = b'e'
+    tag[68] = b'b'
+    let etag: []u8 = &tag
+    _ = res.header("ETag", etag)
+    if req.header("if-none-match") is Some(want) and tag_listed(want, etag) {
+        res.not_modified()
+        return Ok()
+    }
+    defer var page = List(u8).init(req.allocator())
+    page.extend_from_slice(e.bytes.slice(0, cut) ?? "")?
+    page.extend_from_slice(CLIENT_TAG)?
+    page.extend_from_slice(e.bytes.slice(cut, e.bytes.len) ?? "")?
+    res.html(page.as_slice())
+    Ok()
+}
+
+/// The tag `index.html` gets (before `</head>`).
+pub const CLIENT_TAG: []u8 = "<script src=\"/_web/client.js\" defer></script>\n"
+
+// Whether an `If-None-Match` list names `etag` (or is `*`); `W/` is accepted (weak comparison).
+fn tag_listed(list: []u8, etag: []u8) bool {
+    var rest = list
+    loop {
+        let comma = mem.index_of(rest, b',')
+        var t = parse.trim_ows(rest.slice(0, comma ?? rest.len) ?? "")
+        if mem.starts_with(u8, t, "W/") { t = t.slice(2, t.len) ?? "" }
+        if t == "*" or t == etag { return true }
+        let Some(c) = comma else { return false }
+        rest = rest.slice(c +% 1, rest.len) ?? ""
+    }
+}
+
+fn serve_client(req: &http.Request, res: &mut http.Response) !void {
+    _ = res.header("Cache-Control", REVALIDATE)
+    res.bytes("text/javascript; charset=utf-8", CLIENT_JS)
+    Ok()
+}
+
+// `/_web/reload`: the build id, then keep-alives until the server stops or the client leaves.
+fn stream_build(req: &http.Request, res: &mut http.Response, id: []u8) !void {
+    var sse = res.sse()?
+    sse.retry(RETRY_MS)?
+    sse.send("build", id)?
+    var stop = req.stop().channel()
+    loop {
+        select {
+            stop.recv() => {},  // nothing is ever sent: the stop seals it
+            stop.closed() => break,
+            after(KEEPALIVE) => {
+                if sse.comment("").is_err() { break }
+            },
+        }
+    }
+    Ok()
+}
+
+fn is_api(path: []u8, prefix: []u8) bool {
+    if prefix.len == 0 { return false }
+    mem.starts_with(u8, path, prefix) or path == (prefix.slice(0, prefix.len -% 1) ?? "")
+}
+
+// The last segment has a `.` (not a leading one): `logo.png`, not `threads/42` or `.well-known`.
+fn has_extension(path: []u8) bool {
+    let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
+    match mem.last_index_of(u8, base, b'.') {
+        Some(k) => k > 0,
+        None => false,
+    }
+}
+
+/// Whether `path` is a fingerprinted asset: below `assets_dir` (when not empty), or a file name whose last `-` or
+/// `.` part before the extension is 8 to 64 letters and digits with a digit among them (`app-3f9a1c2e.js`,
+/// `main.0a1b2c3d4e.css`).  Such a file never changes under its name, so it is cached for good.
+pub fn fingerprinted(path: []u8, assets_dir: []u8) bool {
+    if assets_dir.len > 0 and mem.starts_with(u8, path, assets_dir) { return true }
+    let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
+    let dot = mem.last_index_of(u8, base, b'.') ?? return false
+    let stem = base.slice(0, dot) ?? return false
+    var cut: usize = 0
+    for i in 0..stem.len {
+        if stem[i] == b'-' or stem[i] == b'.' { cut = i +% 1 }
+    }
+    if cut == 0 { return false }
+    let tail = stem.slice(cut, stem.len) ?? return false
+    if tail.len < 8 or tail.len > 64 { return false }
+    var digit = false
+    for c in tail {
+        let is_digit = c >= b'0' and c <= b'9'
+        let is_letter = (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
+        if not is_digit and not is_letter { return false }
+        if is_digit { digit = true }
+    }
+    digit
+}
+
+/// The build id of `d`: 16 hex digits of a hash over every file's path and sha256, so it changes with any byte
+/// of the tree and with nothing else.  The page compares it on each (re)connect and reloads on a new one.
+pub fn build_id(d: embed.Dir) [16]u8 {
+    var h = FxHasher.init()
+    var files = d.entries()
+    while files.next() is Some(f) {
+        h.update(f.path)
+        h.update_u64(f.path.len as u64)
+        h.update(&f.hash)
+    }
+    hex16(h.finish())
+}
+
+fn hex16(v: u64) [16]u8 {
+    let digits = "0123456789abcdef"
+    var out: [16]u8 = [48u8] ** 16
+    var rest = v
+    var i: usize = 16
+    while i > 0 {
+        i -= 1
+        out[i] = digits[(rest & 15) as usize]
+        rest = rest >> 4
+    }
+    out
+}
+
+/// The client snippet, served at `/_web/client.js`.  It defines `charmi.live(url, onMessage, onResync)` (one
+/// `EventSource` on a `web.Live` stream: JSON messages, and the build id) and, when the page opens no live
+/// stream, watches `/_web/reload` for the build id alone.  A new build id reloads the page, after
+/// `charmi.beforeReload()` if the page set one (to keep a scroll position, a draft).
+pub const CLIENT_JS: []u8 =
+    \\// std.web client: reloads the page when the server's build changes; charmi.live(url, onMessage, onResync)
+    \\// subscribes to a std.web live channel (JSON messages, resumed with Last-Event-ID on reconnect).
+    \\(() => {
+    \\  let build = null, live = false;
+    \\  const seen = (id) => {
+    \\    if (build === null) { build = id; return; }
+    \\    if (id === build) return;
+    \\    if (window.charmi.beforeReload) window.charmi.beforeReload();
+    \\    location.reload();
+    \\  };
+    \\  const open = (url) => {
+    \\    const es = new EventSource(url);
+    \\    es.addEventListener("build", (e) => seen(e.data));
+    \\    return es;
+    \\  };
+    \\  window.charmi = {
+    \\    beforeReload: null,
+    \\    get build() { return build; },
+    \\    live(url, onMessage, onResync) {
+    \\      live = true;
+    \\      const es = open(url);
+    \\      es.onmessage = (e) => onMessage(JSON.parse(e.data));
+    \\      if (onResync) es.addEventListener("resync", () => onResync());
+    \\      return es;
+    \\    },
+    \\  };
+    \\  addEventListener("load", () => { if (!live) open("/_web/reload"); });
+    \\})();
+    \\
+
+test "fingerprinted assets" {
+    testing.expect(fingerprinted("assets/index-DiwrgTda.js", "assets/"))?
+    testing.expect(fingerprinted("app-3f9a1c2e.js", "assets/"))?
+    testing.expect(fingerprinted("js/main.0a1b2c3d4e.css", ""))?
+    testing.expect(not fingerprinted("index.html", "assets/"))?
+    testing.expect(not fingerprinted("app.js", ""))?
+    testing.expect(not fingerprinted("my-component.js", ""))?
+    testing.expect(not fingerprinted("sw.js", "assets/"))?
+}
+
+test "extensions, API paths and ETag lists" {
+    testing.expect(has_extension("logo.png"))?
+    testing.expect(has_extension("img/logo.png"))?
+    testing.expect(not has_extension("threads/42"))?
+    testing.expect(not has_extension(".well-known"))?
+    testing.expect(not has_extension("v1.2/threads"))?
+    testing.expect(is_api("api/state", "api/"))?
+    testing.expect(is_api("api", "api/"))?
+    testing.expect(not is_api("apiary", "api/"))?
+    testing.expect(not is_api("api/x", ""))?
+    testing.expect(tag_listed("\"a\", W/\"b\"", "\"b\""))?
+    testing.expect(tag_listed("*", "\"b\""))?
+    testing.expect(not tag_listed("\"a\"", "\"b\""))?
+}
+
+test "a build id is 16 hex digits and depends on the tree" {
+    let a = build_id(TREE)
+    let b = build_id(TREE.dir("assets"))
+    testing.expect(a.len == 16)?
+    testing.expect(not (&a == &b))?
+    testing.expect(&a == &build_id(TREE))?
+}
+
+const TREE: embed.Dir = @embed_dir("testdata/site")
