@@ -21,9 +21,10 @@ import frontend.ast
 import frontend.ast.Kind
 import frontend.resolve.load
 import sema.items
+import sema.state
 import sema.state.Checker
 import sema.state_say.say
-import sema.state_say.say_text
+import sema.state_say.say_ts_text
 import sema.state_say.say_ty
 import sema.state_say.take
 import sema.stmts
@@ -31,6 +32,7 @@ import sema.trycoalesce.option_payload
 import sema.types
 import sema.types.Ty
 import sema.types_kind.is_linear
+import std.mem
 import support.ids
 import support.ids.TypeId
 
@@ -74,53 +76,120 @@ pub fn opt_out_in(ar: &ast.Ast, attrs: ast.Range) bool {
     false
 }
 
+/// The associated items of `t` (none for a type that is not a struct or enum).
+fn assoc_of(ts: &types.Types, t: TypeId) []types.Assoc {
+    match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => match ts.enum_of(t) {
+            Some(e) => e.assoc.as_slice(),
+            None => &[],
+        },
+    }
+}
+
+/// The `i`th associated item of `t`.
+fn assoc_at(ts: &types.Types, t: TypeId, i: usize) ?types.Assoc {
+    let all = assoc_of(ts, t)
+    Some(*(all.get(i) ?? return None))
+}
+
+/// The last segment of `t`'s name without its arguments: `String` for `std.str.String`.
+fn short_name(ts: &types.Types, t: TypeId) []u8 {
+    let full = match ts.struct_of(t) {
+        Some(s) => ts.text(s.name),
+        None => match ts.enum_of(t) {
+            Some(e) => ts.text(e.name),
+            None => return "",
+        },
+    }
+    let head = full.slice(0, mem.index_of(full, b'(') ?? full.len) ?? full
+    match mem.last_index_of(head, b'.') {
+        Some(dot) => head.slice(dot +% 1, head.len) ?? head,
+        None => head,
+    }
+}
+
+/// Whether the type expression `e` is the plain name `name`.
+fn is_named(ar: &ast.Ast, e: ast.NodeId, name: []u8) bool {
+    match ar.get(e) {
+        Some(n) => match n.kind {
+            Kind.Name(x) => ar.name(x.ident) == name,
+            _ => false,
+        },
+        None => false,
+    }
+}
+
+/// How the associated item `a` of `t` releases `self`.  `nominal.self_release` reads `self: Self`; this also
+/// reads the type's own name (`fn deinit(self: String) void`), which std's older types write.
+fn release_of(ck: &Checker, t: TypeId, a: types.Assoc) types.SelfRelease {
+    if not (a.release is types.SelfRelease.No) { return a.release }
+    let no = types.SelfRelease.No
+    let x = ck.res.sym(a.sym) ?? return no
+    let n = ck.ast.get(x.decl) ?? return no
+    let Kind.FnDecl(f) = n.kind else { return no }
+    if f.params.len != 1 or mem.starts_with(ck.ast.name(f.name), "into_") { return no }
+    let pid = *(ck.ast.list(f.params).get(0) ?? return no)
+    let pn = ck.ast.get(pid) ?? return no
+    let Kind.Param(p) = pn.kind else { return no }
+    let own = short_name(&ck.ts, t)
+    if ck.ast.name(p.name) != "self" or own.len == 0 or not is_named(&ck.ast, p.ty, own) { return no }
+    let r = f.ret ?? return types.SelfRelease.ReturnsVoid
+    if is_named(&ck.ast, r, "void") { return types.SelfRelease.ReturnsVoid }
+    if ck.ast.get(r) is Some(rn) and rn.kind is Kind.ErrorUnionType(_) { return types.SelfRelease.ReturnsResult }
+    types.SelfRelease.ReturnsValue
+}
+
+/// The release kind of the associated item `name` of `t`, if it has one.
+fn member_release(ck: &Checker, t: TypeId, name: []u8) ?types.SelfRelease {
+    var i: usize = 0
+    while assoc_at(&ck.ts, t, i) is Some(a) {
+        if ck.ts.text(a.name) == name { return Some(release_of(ck, t, a)) }
+        i +%= 1
+    }
+    None
+}
+
 /// Whether `t` names an associated item `name`.
-fn has_member(ts: &types.Types, t: TypeId, name: []u8) bool {
-    member_release(ts, t, name) is Some(_)
+fn has_member(ck: &Checker, t: TypeId, name: []u8) bool {
+    member_release(ck, t, name) is Some(_)
 }
 
 /// Whether `t` declares a release of its own: `DISPOSABLE`, or a method `fn name(self: Self)` that returns
 /// `void` or `E!T`, or is marked `@release` (`close`, `free`, ...).  Such a type keeps its own.
-fn declares_release(ts: &types.Types, t: TypeId) bool {
-    let s = ts.struct_of(t) ?? return false
-    for a in s.assoc.as_slice() {
-        if ts.text(a.name) == DISPOSABLE { return true }
-        if a.release is types.SelfRelease.ReturnsVoid | types.SelfRelease.ReturnsResult | types.SelfRelease.Marked {
+fn declares_release(ck: &Checker, t: TypeId) bool {
+    var i: usize = 0
+    while assoc_at(&ck.ts, t, i) is Some(a) {
+        i +%= 1
+        if ck.ts.text(a.name) == DISPOSABLE { return true }
+        let r = release_of(ck, t, a)
+        if r is types.SelfRelease.ReturnsVoid | types.SelfRelease.ReturnsResult | types.SelfRelease.Marked {
             return true
         }
     }
     false
 }
 
-/// The release kind of the associated item `name` of `t`, if it has one.
-fn member_release(ts: &types.Types, t: TypeId, name: []u8) ?types.SelfRelease {
-    let assoc = match ts.struct_of(t) {
-        Some(s) => s.assoc.as_slice(),
-        None => match ts.enum_of(t) {
-            Some(e) => e.assoc.as_slice(),
-            None => return None,
-        },
-    }
-    for a in assoc {
-        if ts.text(a.name) == name { return Some(a.release) }
-    }
-    None
-}
-
 /// Whether a value of type `t` releases without a decision: free, a generic parameter (checked again per
 /// instance), `?P` or `[N]E` of such, or a type with `deinit(self: Self) void`.
-pub fn releasable(ts: &mut types.Types, t: TypeId) Abort!bool {
-    if not is_linear(ts, t)? { return Ok(true) }
-    if ts.kind(t) is Ty.Param(_) { return Ok(true) }
-    if option_payload(ts, t) is Some(p) { return releasable(ts, p) }
-    if ts.kind(t) is Ty.Array(a) { return releasable(ts, a.elem) }
-    Ok(member_release(ts, t, DEINIT) == Some(types.SelfRelease.ReturnsVoid))
+pub fn releasable(ck: &mut Checker, t: TypeId) Abort!bool {
+    var cur = t
+    loop {
+        if not is_linear(&mut ck.ts, cur)? or ck.ts.kind(cur) is Ty.Param(_) { return Ok(true) }
+        if option_payload(&mut ck.ts, cur) is Some(p) {
+            cur = p
+        } else if ck.ts.kind(cur) is Ty.Array(a) {
+            cur = a.elem
+        } else {
+            return Ok(member_release(ck, cur, DEINIT) == Some(types.SelfRelease.ReturnsVoid))
+        }
+    }
 }
 
 /// Why struct `st` (declared by `st_node`) gets no derived `deinit`; `Blocker.None` when it gets one.
 pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blocker {
     if st_node.is_union { return Ok(Blocker.Unsupported) }
-    if has_member(&ck.ts, st, DEINIT) or declares_release(&ck.ts, st) { return Ok(Blocker.Written) }
+    if has_member(ck, st, DEINIT) or declares_release(ck, st) { return Ok(Blocker.Written) }
     if opt_out_in(&ck.ast, st_node.attrs) { return Ok(Blocker.OptedOut) }
     if not is_linear(&mut ck.ts, st)? { return Ok(Blocker.Free) }
     let n = match ck.ts.struct_of(st) {
@@ -133,7 +202,7 @@ pub fn blocker(ck: &mut Checker, st: TypeId, st_node: &ast.StructType) Abort!Blo
             Some(s) => (s.fields.get(i) ?? return Err(Abort.Internal)).ty,
             None => return Err(Abort.Internal),
         }
-        if not releasable(&mut ck.ts, fty)? { return Ok(Blocker.Field(u32.try_from(i)?)) }
+        if not releasable(ck, fty)? { return Ok(Blocker.Field(u32.try_from(i)?)) }
         if is_linear(&mut ck.ts, fty)? { owns = true }
     }
     // A `linear struct` of free fields is a token: dropping it is a decision, not a release.
@@ -154,6 +223,20 @@ pub fn derive(ck: &mut Checker, st: TypeId, st_node: &ast.StructType, sp: Span) 
     ck.ast.push_id(disposable)?
     ck.ast.push_id(deinit)?
     ck.ast.finish(mark)
+}
+
+/// Checks the derived `deinit` of `st` only where it is called, as a constructed type's methods are: an
+/// unused one costs nothing.
+pub fn mark_lazy(ck: &mut Checker, st: TypeId) Abort!void {
+    var i: usize = 0
+    while assoc_at(&ck.ts, st, i) is Some(a) {
+        i +%= 1
+        if ck.ts.text(a.name) != DEINIT { continue }
+        var fs = state.fn_sema(ck, a.sym)
+        fs.lazy = true
+        state.set_fn_sema(ck, a.sym, fs)?
+    }
+    Ok()
 }
 
 /// A hygiene context whose names resolve in std.meta (`visibility.lookup_hygienic`), as a macro's `quote` does.
@@ -280,7 +363,7 @@ pub fn no_deinit_help(ck: &mut Checker, st: TypeId) Abort!?diagnostics.Text {
         Some(s) => (s.fields.len(), s.is_union),
         None => return Ok(None),
     }
-    if is_union or declares_release(&ck.ts, st) or not is_linear(&mut ck.ts, st)? { return Ok(None) }
+    if is_union or declares_release(ck, st) or not is_linear(&mut ck.ts, st)? { return Ok(None) }
     var owns = false
     for i in 0..n {
         let f = match ck.ts.struct_of(st) {
@@ -288,11 +371,11 @@ pub fn no_deinit_help(ck: &mut Checker, st: TypeId) Abort!?diagnostics.Text {
             None => return Ok(None),
         }
         if is_linear(&mut ck.ts, f.ty)? { owns = true }
-        if releasable(&mut ck.ts, f.ty)? { continue }
+        if releasable(ck, f.ty)? { continue }
         say(ck, "`")?
         say_ty(ck, st)?
         say(ck, "` gets no derived `deinit`: its field `")?
-        say_text(ck, f.name)?
+        say_ts_text(ck, f.name)?
         say(ck, ": ")?
         say_ty(ck, f.ty)?
         say(
