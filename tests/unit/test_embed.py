@@ -74,6 +74,17 @@ class EmbedCase(unittest.TestCase):
                 f.write(textwrap.dedent(data))
         return p
 
+    def read_deps(self, rel: str) -> bytes:
+        """The depfile ``rel`` without the toolchain's std modules.  Every program loads std.meta (the derived
+        `deinit`) and what it imports, so their absolute paths below ROOT/std are listed too; they sort first
+        (``/`` before a letter), so dropping them leaves the last line, the one with no continuation, in place."""
+        with open(self.path(rel), "rb") as f:
+            lines = f.read().split(b"\n")
+        std_dir = b" " + os.fsencode(os.path.join(os.path.realpath(ROOT), "std")) + b"/"
+        kept = [line for line in lines if not line.startswith(std_dir)]
+        self.assertLess(len(kept), len(lines), "std.meta, which every program loads, is a build input")
+        return b"\n".join(kept)
+
 
 # ---------------------------------------------------------------------------
 # Path rules (embed.py on its own)
@@ -112,9 +123,8 @@ class FileSystemTests(EmbedCase):
         proc = subprocess.run([*compiler.command(), "check", "--emit-deps=deps.d", "src/main.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        with open(self.path("deps.d")) as f:
-            self.assertEqual(f.read(), "src/main.charmi: \\\n charmi.toml \\\n src/a/m.charmi \\\n src/b/x.txt \\\n"
-                                       " src/main.charmi\n")
+        self.assertEqual(self.read_deps("deps.d").decode(), "src/main.charmi: \\\n charmi.toml \\\n src/a/m.charmi \\\n src/b/x.txt \\\n"
+                                   " src/main.charmi\n")
         proc = subprocess.run([*compiler.command(), "check", "--error-format=short", "src/missing.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 1)
@@ -182,8 +192,7 @@ class DepfileTests(EmbedCase):
             """)
         proc = self.run_cli(["check", "--emit-deps=app.d", "src/main.charmi"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        with open(self.path("app.d")) as f:
-            text = f.read()
+        text = self.read_deps("app.d").decode()
         self.assertTrue(text.startswith("src/main.charmi: \\\n charmi.toml \\\n data/table.txt \\\n"), text)
         self.assertEqual(text.count("charmi.toml"), 1)
 
@@ -229,8 +238,7 @@ class DepfileTests(EmbedCase):
                                os.fsdecode(b"bad\xffdir/m.charmi")], cwd=self.dir, env=cli_env(),
                               capture_output=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        with open(self.path("deps/m.d"), "rb") as f:
-            self.assertEqual(f.read(), b"bad\xffdir/m.charmi: \\\n bad\xffdir/abc.txt \\\n bad\xffdir/m.charmi\n")
+        self.assertEqual(self.read_deps("deps/m.d"), b"bad\xffdir/m.charmi: \\\n bad\xffdir/abc.txt \\\n bad\xffdir/m.charmi\n")
         self.assertEqual(os.listdir(self.path("deps")), ["m.d"])
 
     def test_tab_colon_and_newline_paths(self):
@@ -245,8 +253,7 @@ class DepfileTests(EmbedCase):
             """)
         proc = self.run_cli(["check", "--emit-deps=m.d", "main.charmi"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        with open(self.path("m.d")) as f:
-            self.assertEqual(f.read(), "main.charmi: \\\n a\\:b.txt \\\n main.charmi \\\n tab\\\tx.txt\n")
+        self.assertEqual(self.read_deps("m.d").decode(), "main.charmi: \\\n a\\:b.txt \\\n main.charmi \\\n tab\\\tx.txt\n")
         self.write("new\nline.txt", "3")
         self.write("nl.charmi", """\
             const C = @embed_file("new\\nline.txt")

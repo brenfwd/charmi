@@ -874,6 +874,20 @@ def llvm_libc_build():
     return b
 
 
+class ZigEnvTests(unittest.TestCase):
+    """`zig env` printed JSON up to zig 0.14 and a ZON struct since (Homebrew's zig on macOS): the kernel
+    headers' directory and the recipe hash read either."""
+
+    def test_json_and_zon(self):
+        b = llvm_libc_build()
+        json_out = '{\n "zig_exe": "/z/zig",\n "lib_dir": "/z/lib",\n "version": "0.14.1"\n}\n'
+        zon_out = '.{\n    .zig_exe = "/z/zig",\n    .lib_dir = "/z/a \\"b\\"/lib",\n    .version = "0.17.0",\n}\n'
+        self.assertEqual(b.zig_env_field(json_out, "lib_dir"), "/z/lib")
+        self.assertEqual(b.zig_env_field(json_out, "version"), "0.14.1")
+        self.assertEqual(b.zig_env_field(zon_out, "lib_dir"), '/z/a "b"/lib')
+        self.assertEqual(b.zig_env_field(zon_out, "version"), "0.17.0")
+
+
 class PatchSeriesTests(unittest.TestCase):
     """third_party/patches/llvm-libc: the series of deps.toml [llvm-libc] is numbered, git-format
     and LLVM-libc only, and is in the recipe hash (the generic rules: tests/unit/test_dep_patches.py)."""

@@ -40,6 +40,7 @@ import std.crypto.tls.error.HandshakeKind
 import std.crypto.x509
 import std.crypto.x509.Roots
 import std.env.Env
+import std.event
 import std.fs.Fs
 import std.heap
 import std.io
@@ -1538,20 +1539,26 @@ fn accept_and_send_two(lis: &mut Listener) Error!void {
     c.write_frame("two")
 }
 
-// `poll(2)` events: the peer shut its side down (`POLLRDHUP`, Linux), and the bits that always report.
-const POLL_PEER_SHUTDOWN: i32 = 0x2000
-const POLL_HUP_OR_ERROR: i32 = 0x18
+// A socket descriptor as an `event.Source`.
+const PeerFd = struct {
+    fd: i32,
+
+    pub fn raw_fd(self: &Self) i32 { self.fd }
+}
 
 // Blocks until the peer's FIN has reached `fd`.  TCP delivers in order, so every byte the peer sent before
-// closing is then in the socket's receive queue; nothing is read.
-fn wait_peer_shutdown(fd: i32) void {
-    var pfd: [_]i32 = [fd, POLL_PEER_SHUTDOWN]
+// closing is then in the socket's receive queue; nothing is read.  `poll(2)` has no portable "peer shut down"
+// bit (`POLLRDHUP` is Linux's; macOS reports `POLLHUP` only once both directions are closed), so this asks
+// `std.event`: epoll's `EPOLLRDHUP`, kqueue's `EV_EOF`.  A readable event without the hang-up (the frames
+// arrived, the FIN not yet) polls again.
+fn wait_peer_shutdown(fd: i32) io.IoError!void {
+    defer var poller = event.Poller.init()?
+    let src = PeerFd { fd }
+    poller.register(PeerFd, &src, 0, event.Interest.READABLE)?
+    var evs = event.Events(1).new()
     loop {
-        // SAFETY: `pfd` is one writable `struct pollfd { int fd; short events; short revents; }`.
-        let r = unsafe { sys.poll(@bit_cast(*mut u8, &mut pfd as *mut [2]i32), 1, POLL_FOREVER) }
-        let revents = pfd[1] >> 16
-        if r > 0 and revents & (POLL_PEER_SHUTDOWN | POLL_HUP_OR_ERROR) != 0 { return }
-        if r < 0 and sys.errno() != sys.EINTR { return }
+        let _ = poller.poll(1, &mut evs, None)?
+        if evs.get(0) is Some(e) and (e.hup or e.error) { return Ok() }
     }
 }
 
@@ -1607,7 +1614,7 @@ test "a frame and the close held inside the TLS session are read without polling
     let sent = srv.join()
     defer var c = client?
     sent?
-    wait_peer_shutdown(c.raw_fd())
+    wait_peer_shutdown(c.raw_fd())?
     testing.expect((c.read_frame()? ?? "") == "one")?
     testing.expect(c.has_buffered_input())?
     testing.expect((c.read_frame()? ?? "") == "two")?
