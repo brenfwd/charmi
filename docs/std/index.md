@@ -37,4 +37,5 @@ standard library's I/O modules fit together.
 - [HTTP: `std.http`](29-http.md)
 - [Typed SQL: `std.db.orm`](30-typed-sql.md)
 - [Database migrations: `std.db.migrate`](31-database-migrations.md)
+- [URLs: `std.url`](32-urls.md)
 <!-- /split-docs:toc -->
