@@ -50,6 +50,7 @@
 // file's text) is allocated.  `parse` and `try_parse` return a `Parsed(T)`,
 // linear, whose `deinit` frees it: `defer opts.deinit()`, then `opts.get()`.
 
+import std.cli.app as settings
 import std.cli.completions
 import std.cli.completions.is_plain_word
 import std.cli.completions.tail_of
@@ -153,6 +154,13 @@ pub fn write_usage(comptime T: type, prog: []u8, w: dyn io.Writer) IoError!void 
     help.write_usage(T, prog, w)
 }
 
+/// `@cli.app` on the program's struct: flags, environment variables and a
+/// config file from one struct (std.cli.app).
+pub const app = settings.app
+
+/// A secret setting: environment or config file only, never printed.
+pub const Secret = settings.Secret
+
 /// The annotation on a command-line field (or on the struct: its
 /// description).  Every field may be left out.
 @annotation
@@ -193,6 +201,16 @@ pub const arg = struct {
     /// On an integer field: a switch that may be repeated, its value the
     /// number of times it is given (`-vvv` is 3).
     pub count: bool,
+    /// In an `@cli.app` struct: a flag and variable only, never a file key
+    /// (`--check`, `--dry-run`).
+    pub no_file: bool,
+    /// In an `@cli.app` struct: the file and the environment only, no flag.
+    pub no_flag: bool,
+    /// In an `@cli.app` struct: no environment variable.
+    pub no_env: bool,
+    /// A secret: the file and the environment only (a flag would show in
+    /// `ps`), `[REDACTED]` when printed.  A `cli.Secret` field is one.
+    pub secret: bool,
 }
 
 const NO_ARG = arg {
@@ -210,6 +228,10 @@ const NO_ARG = arg {
     config: false,
     all: false,
     count: false,
+    no_file: false,
+    no_flag: false,
+    no_env: false,
+    secret: false,
 }
 
 /// A size in bytes, read from `512`, `64k`, `2MiB`, `10MB`: a
@@ -315,11 +337,19 @@ pub const Kind = enum {
     Ambiguous,
     /// No memory for the values of the list `name`.
     OutOfMemory,
+    /// A file-and-environment setting (`no_flag`, `secret`) given as a flag;
+    /// `hint` says where to set it.
+    NotAFlag,
+    /// A config file key no field reads: `name` (under the table `text`);
+    /// `hint` the nearest known key.
+    UnknownKey,
 }
 
 /// A command-line error, in the user's terms.  `name` is the option as
 /// declared (`--port`) or the word as written; `text` the value given;
-/// `why` what was expected; `hint` the nearest known name.
+/// `why` what was expected; `hint` the nearest known name (for `BadValue`,
+/// where a value that is not a flag came from: `env NAME`, `file KEY` or
+/// `default`; for `Required` in an `@cli.app` struct, where it can be given).
 pub const Error = struct {
     pub kind: Kind,
     pub name: []u8,
@@ -327,7 +357,8 @@ pub const Error = struct {
     pub why: []u8,
     pub hint: ?[]u8,
 
-    /// 0 for `Help`, 2 (a usage error) otherwise.
+    /// 0 for `Help`, 2 (a usage error) otherwise (`parse` exits 78 for a
+    /// bad config file or environment variable of an `@cli.app` struct).
     pub fn exit_code(self: &Self) u8 {
         if self.kind == Kind.Help or self.kind == Kind.PrintConfig { 0 } else { 2 }
     }
@@ -354,7 +385,10 @@ pub const Error = struct {
             .MissingValue => fmt("error: `{}` needs a value ({})", self.name, self.why).write_to(
                 w,
             )?,
-            .Required => w.print("error: `{}` is required", self.name)?,
+            .Required => {
+                w.print("error: `{}` is required", self.name)?
+                if self.hint is Some(h) { w.print(": {}", h)? }
+            },
             .BadValue => w.print("error: `{} {}`: {}", self.name, self.text, self.why)?,
             .UnknownCommand => {
                 w.print("error: unknown command `{}`", self.name)?
@@ -370,6 +404,16 @@ pub const Error = struct {
                 self.text,
             )?,
             .OutOfMemory => w.print("error: `{}`: out of memory for its values", self.name)?,
+            .NotAFlag => w.print(
+                "error: `{}` is not read from the command line ({}): {}",
+                self.name,
+                self.why,
+                self.hint ?? "",
+            )?,
+            .UnknownKey => {
+                put(w, "error: ")?
+                settings.write_key_problem(self, w)?
+            },
         }
         w.print("\n")
     }
@@ -406,6 +450,10 @@ pub const Argv = struct {
     pub(package) fn var_of(self: &Self, name: []u8) ?[]u8 { env_var(self.env, name) }
 
     pub(package) fn config_value(self: &Self, key: []u8) ?[]u8 { None }
+
+    pub(package) fn config_text(self: &Self) []u8 { "" }
+
+    pub(package) fn config_path(self: &Self) []u8 { "" }
 }
 
 /// `Argv` and the text of a TOML config file (`--config FILE`, read by the
@@ -422,6 +470,10 @@ pub const ConfigArgv = struct {
     pub(package) fn var_of(self: &Self, name: []u8) ?[]u8 { env_var(self.env, name) }
 
     pub(package) fn config_value(self: &Self, key: []u8) ?[]u8 { config_get(self.config, key) }
+
+    pub(package) fn config_text(self: &Self) []u8 { self.config }
+
+    pub(package) fn config_path(self: &Self) []u8 { "config" }
 }
 
 // The process's own arguments and environment, and the config file's text.
@@ -429,6 +481,7 @@ pub const OsArgv = struct {
     pub(package) args: process.Args,
     pub(package) vars: process.Vars,
     pub config: []u8,
+    pub(package) config_path: []u8,
 
     pub(package) fn count(self: &Self) usize { self.args.len() }
 
@@ -437,6 +490,10 @@ pub const OsArgv = struct {
     pub(package) fn var_of(self: &Self, name: []u8) ?[]u8 { self.vars.get(name) }
 
     pub(package) fn config_value(self: &Self, key: []u8) ?[]u8 { config_get(self.config, key) }
+
+    pub(package) fn config_text(self: &Self) []u8 { self.config }
+
+    pub(package) fn config_path(self: &Self) []u8 { self.config_path }
 }
 
 // The value of `key` (`log-level`) in the config text, or of its underscore spelling
@@ -606,6 +663,10 @@ fn Held(comptime S: type) type {
         pub(package) fn var_of(self: &Self, name: []u8) ?[]u8 { self.inner.var_of(name) }
 
         pub(package) fn config_value(self: &Self, key: []u8) ?[]u8 { self.inner.config_value(key) }
+
+        pub(package) fn config_text(self: &Self) []u8 { self.inner.config_text() }
+
+        pub(package) fn config_path(self: &Self) []u8 { self.inner.config_path() }
     }
 }
 
@@ -680,8 +741,18 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
         Ok(a) => a,
         Err(_) => die(env),
     }
-    let config = comptime if configured(T) { read_config(T, env, arena_alloc(arena)) } else { "" }
-    let inner = OsArgv { args: env.args(), vars: env.vars(), config: config }
+    let found = comptime if configured(T) {
+        read_config(T, env, arena_alloc(arena))
+    } else {
+        settings.Found { path: "", text: "" }
+    }
+    comptime if settings.is_app(T) { settings.check_sources(T, env, &found) }
+    let inner = OsArgv {
+        args: env.args(),
+        vars: env.vars(),
+        config: found.text,
+        config_path: found.path
+    }
     let src = match hold(OsArgv, arena, inner) {
         Ok(s) => s,
         Err(_) => die(env),
@@ -704,7 +775,14 @@ pub fn parse(comptime T: type, env: &Env) Parsed(T) {
             }
             var err = env.stderr()
             let w = dyn io.Writer(&mut err)
-            let _ = e.write_to(w)
+            comptime if settings.is_app(T) {
+                // a bad file or variable: shown at its line, status 78
+                if settings.write_error(&e, &found, env, w) is Ok(true) {
+                    process.exit(settings.CONFIG_EXIT)
+                }
+            } else {
+                let _ = e.write_to(w)
+            }
             let _ = help_of(T, Held(OsArgv), src, 1, "", false, w)
             let _ = w.print("For more information, try `--help`.\n")
             process.exit(2)
@@ -728,7 +806,7 @@ fn die(env: &Env) never {
 ///     defer cfg.deinit()
 ///     if cfg.get().world.len == 0 { cli.fail(Config, &env, "`--world` is empty") }
 pub fn fail(comptime T: type, env: &Env, why: []u8) never {
-    let src = OsArgv { args: env.args(), vars: env.vars(), config: "" }
+    let src = OsArgv { args: env.args(), vars: env.vars(), config: "", config_path: "" }
     var err = env.stderr()
     let w = dyn io.Writer(&mut err)
     let _ = w.print("error: {}\n", why)
@@ -737,12 +815,13 @@ pub fn fail(comptime T: type, env: &Env, why: []u8) never {
     process.exit(2)
 }
 
-// The text of the file `--config FILE` names (the last one), or "" when
-// there is none; an unreadable file ends the program with status 2.  The
-// text is taken from `alloc` (the arena of the `Parsed`), which frees it: the
-// parsed value may hold views of it, as it does of argv.
-fn read_config(comptime T: type, env: &Env, alloc: Allocator) []u8 {
-    let src = OsArgv { args: env.args(), vars: env.vars(), config: "" }
+// The file `--config FILE` names (the last one); for an `@cli.app` struct
+// without one, the first its search order finds (std.cli.app `find`).  None is
+// an empty text; a file named but unreadable ends the program (status 2, 78
+// for an `@cli.app`).  The text is taken from `alloc` (the arena of the
+// `Parsed`), which frees it: the parsed value may hold views of it, as of argv.
+fn read_config(comptime T: type, env: &Env, alloc: Allocator) settings.Found {
+    let src = OsArgv { args: env.args(), vars: env.vars(), config: "", config_path: "" }
     var cur = Cursor.over(1, src.count())
     var path: ?[]u8 = None
     var words: usize = 0
@@ -759,19 +838,10 @@ fn read_config(comptime T: type, env: &Env, alloc: Allocator) []u8 {
             words +%= 1
         }
     }
-    let p = path ?? return ""
+    comptime if settings.is_app(T) { return settings.find(T, env, path, alloc) }
+    let p = path ?? return settings.Found { path: "", text: "" }
     match env.fs().read_file(alloc, p) {
-        Ok(list) => {
-            let view = list.as_slice()
-            let (ptr, len) = (view.ptr, view.len)
-            // SAFETY: `alloc` is an arena, which frees the text with the
-            // `Parsed`: the list is leaked, so the block lives as long as the
-            // views the parsed value holds.
-            unsafe {
-                mem.leak(List(u8), list)
-                mem.from_raw_parts(u8, ptr, len)
-            }
-        },
+        Ok(list) => settings.Found { path: p, text: settings.kept(list) },
         Err(_) => {
             var err = env.stderr()
             let _ = fmt("error: cannot read the config file `{}`\n", p).write_to(&mut err)
@@ -782,7 +852,7 @@ fn read_config(comptime T: type, env: &Env, alloc: Allocator) []u8 {
 
 // The struct `T` reads `--config` and `--print-config`.
 pub(package) fn configured(comptime T: type) bool {
-    comptime { T.kind_of == .Struct and type_spec(T).config }
+    comptime { T.kind_of == .Struct and (type_spec(T).config or settings.is_app(T)) }
 }
 
 // The help (`full`) or the usage line of the command the words from `at`
@@ -931,6 +1001,7 @@ pub fn write_config(comptime T: type, argv: &ConfigArgv, w: dyn io.Writer) IoErr
 }
 
 fn run(comptime T: type, comptime S: type, src: &S) Error!T {
+    comptime if settings.is_app(T) { settings.check_keys(T, src.config_text())? }
     comptime if T.kind_of == .Enum {
         commands(T, S, src, 1)
     } else if T.kind_of == .Struct {
@@ -958,6 +1029,8 @@ pub(package) fn spec(comptime T: type, comptime name: []u8) arg {
                 if f.name == name and f.doc.len > 0 { a.help = Some(trim_end(f.doc)) }
             }
         }
+        // a struct field (not a value): the file's `[name]` table and `--name-*` flags
+        if is_table(T, name) { a.flatten = true }
         // `@cli.arg(all)` on the struct: a field of a group type needs no `flatten`
         if type_spec(T).all and not (a.flatten or a.positional or a.subcommand) {
             comptime for f in T.fields {
@@ -970,9 +1043,36 @@ pub(package) fn spec(comptime T: type, comptime name: []u8) arg {
     }
 }
 
-/// The `@cli.arg` on the type `T`, or every part left out.
+/// The `@cli.arg` on the type `T` (an `@cli.app`'s description), or every part left out.
 pub(package) fn type_spec(comptime T: type) arg {
-    comptime { annotation.of_type(T, arg) ?? NO_ARG }
+    comptime {
+        match annotation.of_type(T, arg) {
+            Some(a) => a,
+            None => {
+                var a = NO_ARG
+                if settings.app_of(T) is Some(s) { a.help = s.help }
+                a
+            },
+        }
+    }
+}
+
+// The field `name` of the `@cli.app` struct `T` is a struct of settings
+// without an annotation that says what it is: a table (`[tls]`, `--tls-cert`).
+// (A table's own struct fields are groups by `@cli.arg(flatten)`.)
+fn is_table(comptime T: type, comptime name: []u8) bool {
+    comptime {
+        var table = false
+        if settings.is_app(T) and not type_spec(T).all {
+            let a = annotation.of_field(T, name, arg) ?? NO_ARG
+            comptime for f in T.fields {
+                comptime if f.name == name and f.ty.kind_of == .Struct and not supported(f.ty) {
+                    table = not (a.flatten or a.positional or a.subcommand)
+                }
+            }
+        }
+        table
+    }
 }
 
 // The option's name as declared, with the group's prefix (`_` inside;
@@ -982,9 +1082,9 @@ pub(package) fn canon(comptime prefix: []u8, comptime T: type, comptime name: []
 }
 
 // The key of the option in a config file: its name as written, without the
-// leading dashes (`log-level`).
+// leading dashes (`log-level`); a nested struct's table is `tls.cert`.
 pub(package) fn config_key(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
-    comptime { shown(prefix, T, name)[2..] }
+    comptime { dashed(canon(prefix, T, name), false) }
 }
 
 // The option as the user writes it: `--log-level`.
@@ -992,14 +1092,17 @@ pub(package) fn shown(comptime prefix: []u8, comptime T: type, comptime name: []
     comptime { text.concat("--", kebab(canon(prefix, T, name))) }
 }
 
-// `a_b` as `a-b`, at compile time.
-pub(package) fn kebab(comptime name: []u8) []u8 {
+// `a_b` (and a table's `a.b`) as `a-b`, at compile time.
+pub(package) fn kebab(comptime name: []u8) []u8 { comptime { dashed(name, true) } }
+
+// `a_b` as `a-b`, and `a.b` too unless `!dots`.
+fn dashed(comptime name: []u8, comptime dots: bool) []u8 {
     comptime {
         var s: []u8 = ""
         var start: usize = 0
         var i: usize = 0
         while i < name.len {
-            if name[i] == b'_' {
+            if name[i] == b'_' or (dots and name[i] == b'.') {
                 s = text.concat(text.concat(s, name[start..i]), "-")
                 start = i +% 1
             }
@@ -1012,9 +1115,13 @@ pub(package) fn kebab(comptime name: []u8) []u8 {
 // The prefix of a flattened group's options.
 pub(package) fn group_prefix(comptime prefix: []u8, comptime T: type, comptime name: []u8) []u8 {
     comptime {
-        match spec(T, name).prefix {
-            Some(p) => text.concat(text.concat(prefix, p), "_"),
-            None => prefix,
+        if is_table(T, name) {
+            text.concat(text.concat(prefix, name), ".")
+        } else {
+            match spec(T, name).prefix {
+                Some(p) => text.concat(text.concat(prefix, p), "_"),
+                None => prefix,
+            }
         }
     }
 }
@@ -1039,8 +1146,9 @@ fn lower(c: u8) u8 {
     if c >= b'A' and c <= b'Z' { c +% 32 } else { c }
 }
 
+// `-` (and a table's `.`) as `_`: the same in a name.
 fn dash(c: u8) u8 {
-    if c == b'-' { b'_' } else { c }
+    if c == b'-' or c == b'.' { b'_' } else { c }
 }
 
 /// `word` names `name` (`-` and `_` are the same).

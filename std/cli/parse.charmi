@@ -1,6 +1,13 @@
 import std.cli.Error
 import std.cli.Kind
 import std.cli.Near
+import std.cli.app.REDACTED
+import std.cli.app.file_key
+import std.cli.app.is_app
+import std.cli.app.is_secret
+import std.cli.app.line_of
+import std.cli.app.places
+import std.cli.app.setting
 import std.cli.arg
 import std.cli.bad_value_why
 // std.cli.pars
@@ -839,8 +846,8 @@ fn group(
             list_value(
                 f.ty,
                 shown(prefix, G, f.name),
-                spec(G, f.name),
-                config_key(prefix, G, f.name),
+                setting(T, prefix, G, f.name),
+                file_key(prefix, G, f.name),
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
@@ -865,8 +872,8 @@ fn group(
             field_value(
                 f.ty,
                 shown(prefix, G, f.name),
-                spec(G, f.name),
-                config_key(prefix, G, f.name),
+                setting(T, prefix, G, f.name),
+                file_key(prefix, G, f.name),
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
@@ -1089,6 +1096,8 @@ const Picked = struct {
     text: ?[]u8,
     source: Source,
     why: []u8,
+    /// Where a value that is not a flag came from: `env NAME`, `file KEY`, `default`.
+    from: ?[]u8,
 }
 
 // The text of a field from the words `first..end` (`id`: the option's id, or
@@ -1112,10 +1121,14 @@ fn pick(
     }
     var source = if t.is_some() { Source.Flag } else { Source.Nothing }
     var why = expected(value_type(F))
+    var from: ?[]u8 = None
     comptime if a.env is Some(_) {
         if t.is_none() {
             t = src.var_of(comptime { a.env ?? "" })
-            if t.is_some() { source = Source.Env }
+            if t.is_some() {
+                source = Source.Env
+                from = Some(comptime { text.concat("env ", a.env ?? "") })
+            }
             why = comptime {
                 text.fmt(
                     "{} (from the environment variable `{}`)",
@@ -1127,7 +1140,10 @@ fn pick(
     comptime if key.len > 0 {
         if t.is_none() {
             t = src.config_value(key)
-            if t.is_some() { source = Source.Config }
+            if t.is_some() {
+                source = Source.Config
+                from = Some(comptime { text.concat("file ", key) })
+            }
             why = comptime {
                 text.fmt("{} (from the config file, key `{}`)", (expected(value_type(F)), key))
             }
@@ -1137,12 +1153,37 @@ fn pick(
         if t.is_none() {
             t = Some(comptime { a.default ?? "" })
             source = Source.Default
+            from = Some("default")
             why = comptime { text.concat(expected(value_type(F)), " (the field's `default`)") }
         }
     }
-    Ok(Picked { text: t, source: source, why: why })
+    Ok(Picked { text: t, source: source, why: why, from: from })
 }
 
+// A setting the command line must not give (`no_flag`, `secret`): its error.
+fn refuse_flag(
+    comptime F: type,
+    comptime a: arg,
+    comptime name: []u8,
+    comptime key: []u8,
+) Error!void {
+    comptime if a.no_flag or is_secret(F, a) {
+        return Err(Error {
+            kind: Kind.NotAFlag,
+            name: name,
+            text: "",
+            why: comptime {
+                if is_secret(F, a) {
+                    "a secret would show in `ps`"
+                } else {
+                    "it is a setting of the file and the environment"
+                }
+            },
+            hint: Some(comptime { places(F, a, name, key) }),
+        })
+    }
+    Ok()
+}
 // The value of a field (`name`: as shown in errors); else None or false;
 // else the field is required.
 fn field_value(
@@ -1158,14 +1199,15 @@ fn field_value(
     end: usize,
 ) Error!F {
     let p = pick(F, a, key, id, T, S, src, first, end)?
+    if p.source == Source.Flag { refuse_flag(F, a, name, key)? }
     match p.text {
         Some(s) => {
             let v = convert(value_type(F), s) ?? return Err(Error {
                     kind: Kind.BadValue,
                     name: name,
-                    text: s,
+                    text: if is_secret(F, a) { REDACTED } else { s },
                     why: bad_value_why(value_type(F), s, p.why),
-                    hint: None,
+                    hint: p.from,
                 })
             Ok(v)
         },
@@ -1180,7 +1222,7 @@ fn field_value(
                     name: name,
                     text: "",
                     why: expected(F),
-                    hint: None
+                    hint: comptime { if is_app(T) { Some(places(F, a, name, key)) } else { None } }
                 })
             }
         },
@@ -1240,8 +1282,13 @@ fn list_value(
         let item = cur.next(T, S, src)? ?? break
         if selects(&item, a.positional, id, &mut seen) { n +%= 1 }
     }
-    // room for the one value of `env`, the config file or `default`
-    let room = if n == 0 { 1 } else { n }
+    // room for the values of `env`, the config file or `default`
+    var room = n
+    if n == 0 {
+        let picked = pick(F, a, key, id, T, S, src, first, end)?
+        room = items_in(picked, is_app(T))
+        if room == 0 { room = 1 }
+    }
     let alloc = src.alloc
     let p = match alloc.alloc(value_type(F), room) {
         Ok(p) => p,
@@ -1290,18 +1337,97 @@ fn fill_list(
             len +%= 1
         }
     }
+    if len > 0 { refuse_flag(F, a, name, key)? }
     if len == 0 {
         let picked = pick(F, a, key, id, T, S, src, first, end)?
-        if picked.text is Some(t) {
-            let v = list_item(value_type(F), name, t, picked.why)?
-            // SAFETY: `list_value` made room for one value.
-            unsafe { *p.add(0) = v }
-            len = 1
+        let t = picked.text ?? return Ok(0)
+        var at: usize = 0
+        loop {
+            let item = next_item(t, &mut at, split(picked, is_app(T))) ?? break
+            let v = list_item(value_type(F), name, item, picked.why)?
+            // SAFETY: `list_value` made room for every item `items_in` counts.
+            unsafe { *p.add(len) = v }
+            len +%= 1
         }
     }
     Ok(len)
 }
 
+// How a list's one picked text splits into values: a TOML array from the
+// file (`["a", "b"]`), a comma-separated variable of an `@cli.app` program
+// (`a,b`), else one value.
+const Split = enum { One, Array, Commas }
+
+fn split(p: Picked, app: bool) Split {
+    let t = p.text ?? ""
+    if p.source == Source.Config and byte(t, 0) == b'[' {
+        Split.Array
+    } else if p.source == Source.Env and app {
+        Split.Commas
+    } else {
+        Split.One
+    }
+}
+
+// How many values the picked text holds.
+fn items_in(p: Picked, app: bool) usize {
+    let t = p.text ?? return 0
+    var at: usize = 0
+    var n: usize = 0
+    while next_item(t, &mut at, split(p, app)).is_some() { n +%= 1 }
+    n
+}
+
+// The next value of `t` from `at` on, as `how` splits it: an array's items
+// without their quotes (no escapes, no nested arrays), a comma list's parts
+// trimmed.
+fn next_item(t: []u8, at: &mut usize, how: Split) ?[]u8 {
+    if how == Split.One {
+        if *at > 0 { return None }
+        *at = t.len +% 1
+        return Some(t)
+    }
+    var i = *at
+    if how == Split.Array and i == 0 { i = 1 }
+    loop {
+        // the item's start: past spaces, line ends and comments
+        while i < t.len and
+            (byte(t, i) == b' ' or
+                byte(t, i) == b'\t' or
+                byte(t, i) == b'\n' or
+                byte(t, i) == b'\r') { i +%= 1 }
+        if how == Split.Array and byte(t, i) == b'#' {
+            while i < t.len and byte(t, i) != b'\n' { i +%= 1 }
+            continue
+        }
+        break
+    }
+    if i >= t.len or (how == Split.Array and byte(t, i) == b']') {
+        *at = t.len
+        return None
+    }
+    let q = byte(t, i)
+    var start = i
+    var stop = i
+    if how == Split.Array and (q == b'"' or q == b'\'') {
+        start = i +% 1
+        stop = start
+        while stop < t.len and byte(t, stop) != q { stop +%= 1 }
+        i = stop +% 1
+        while i < t.len and byte(t, i) != b',' and byte(t, i) != b']' { i +%= 1 }
+    } else {
+        while i < t.len and byte(t, i) != b',' and not (how == Split.Array and byte(t, i) == b']') {
+            i +%= 1
+        }
+        stop = i
+        while stop > start and (byte(t, stop -% 1) == b' ' or byte(t, stop -% 1) == b'\t') {
+            stop -%= 1
+        }
+    }
+    if byte(t, i) == b',' { i +%= 1 }
+    *at = i
+    Some(mid(t, start, stop))
+}
 // The word `t` read as a value of a list of `V`s; a bad value is `name`'s
 // error, `why` saying what it should be.
 fn list_item(comptime V: type, name: []u8, t: []u8, why: []u8) Error!V {
@@ -1472,8 +1598,8 @@ fn config_group(
         } else if is_list(f.ty) and not spec(G, f.name).positional {
             config_list(
                 f.ty,
-                spec(G, f.name),
-                config_key(prefix, G, f.name),
+                setting(T, prefix, G, f.name),
+                file_key(prefix, G, f.name),
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
@@ -1485,8 +1611,8 @@ fn config_group(
         } else if not (spec(G, f.name).positional or spec(G, f.name).subcommand) {
             let picked = pick(
                 f.ty,
-                spec(G, f.name),
-                config_key(prefix, G, f.name),
+                setting(T, prefix, G, f.name),
+                file_key(prefix, G, f.name),
                 option_id(base, step, field_index(G, f.name)),
                 T,
                 S,
@@ -1497,7 +1623,7 @@ fn config_group(
             if picked is Ok(p) {
                 w.print("{} = ", config_key(prefix, G, f.name))?
                 match p.text {
-                    Some(t) => put(w, t)?,
+                    Some(t) => put(w, if is_secret(f.ty, spec(G, f.name)) { REDACTED } else { t })?,
                     None => put(
                         w,
                         comptime if f.ty == bool {
@@ -1512,8 +1638,10 @@ fn config_group(
                 put(w, "  (")?
                 match p.source {
                     .Flag => put(w, "flag")?,
-                    .Env => w.print("env {}", comptime { spec(G, f.name).env ?? "" })?,
-                    .Config => put(w, "config")?,
+                    .Env => w.print("env {}", comptime {
+                        setting(T, prefix, G, f.name).env ?? ""
+                    })?,
+                    .Config => put_file(T, S, src, file_key(prefix, G, f.name), w)?,
                     .Default => put(w, "default")?,
                     .Nothing => put(w, "not set")?,
                 }
@@ -1564,11 +1692,40 @@ fn config_list(
         Ok(p) => p,
         Err(_) => return put(w, "]  (not set)\n"),
     }
-    let t = p.text ?? return put(w, "]  (not set)\n")
+    let given = p.text ?? return put(w, "]  (not set)\n")
+    // a TOML array's items, inside the brackets already written
+    let t = if byte(given, 0) == b'[' { trim_brackets(given) } else { given }
     match p.source {
         .Env => w.print("{}]  (env {})\n", t, comptime { a.env ?? "" }),
-        .Config => w.print("{}]  (config)\n", t),
+        .Config => {
+            w.print("{}]  (", t)?
+            put_file(T, S, src, key, w)?
+            put(w, ")\n")
+        },
         _ => w.print("{}]  (default)\n", t),
+    }
+}
+
+// `[a, b]` as `a, b`.
+fn trim_brackets(t: []u8) []u8 {
+    var end = t.len
+    while end > 1 and byte(t, end -% 1) != b']' { end -%= 1 }
+    mid(t, 1, if end > 1 { end -% 1 } else { t.len })
+}
+
+// Where a value from the config file is: `path:line` for an `@cli.app`
+// program, else `config`.
+fn put_file(
+    comptime T: type,
+    comptime S: type,
+    src: &S,
+    comptime key: []u8,
+    w: dyn io.Writer,
+) IoError!void {
+    comptime if is_app(T) {
+        w.print("{}:{}", src.config_path(), line_of(src.config_text(), key))
+    } else {
+        put(w, "config")
     }
 }
 
