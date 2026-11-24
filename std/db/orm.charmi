@@ -59,9 +59,21 @@ pub const primary_key = struct { pub name: ?[]u8 }
 @annotation
 pub const unique = struct { pub name: ?[]u8 }
 
-/// The column has an index (for lookups and ORDER BY).
+/// The column has an index (for lookups and ORDER BY), named `"table.column"` unless `name` says otherwise;
+/// `collate` compares its text by that collation: `@orm.index(name = "items_name", collate = .Nocase)` is
+/// `CREATE INDEX "items_name" ON "items" ("name" COLLATE NOCASE)`.
 @annotation
-pub const index = struct { pub name: ?[]u8 }
+pub const index = struct { pub name: ?[]u8, pub collate: ?Collation }
+
+/// SQLite's built-in collations, for `@orm.index(collate = ..)`.
+pub const Collation = enum {
+    /// Byte by byte (SQLite's default).
+    Binary,
+    /// ASCII letters compare without case: `'milk' = 'Milk'`.
+    Nocase,
+    /// Trailing spaces are ignored.
+    Rtrim,
+}
 
 /// The column's DEFAULT, as SQL: `@orm.default("'Fridge'")`, `@orm.default("datetime('now')")`.  An INSERT
 /// may leave the column out.
@@ -217,7 +229,7 @@ pub fn Owned(comptime T: type) type {
 }
 
 // ---------------------------------------------------------------------------
-// DDL: the schema as SQL (the seam for migrations: `table_sql`, `view_sql`, `create_sql`)
+// DDL: the schema as SQL (the seam for migrations: `tables_sql`, `table_ddl`, `views_sql`, `create_sql`)
 
 fn sql_type(comptime k: Kind) []u8 {
     match k {
@@ -228,13 +240,24 @@ fn sql_type(comptime k: Kind) []u8 {
     }
 }
 
-fn column_sql(comptime S: type, comptime s: Schema, comptime c: usize) []u8 {
+fn collation_sql(comptime c: Collation) []u8 {
+    match c {
+        .Binary => "BINARY",
+        .Nocase => "NOCASE",
+        .Rtrim => "RTRIM",
+    }
+}
+
+/// An `INTEGER PRIMARY KEY` is SQLite's rowid, which is never NULL: it is written without `NOT NULL`, as
+/// hand-written DDL writes it, so `pragma_table_info` reads the same for both.
+fn is_rowid(comptime col: core.Column) bool { col.primary and sql_type(col.kind) == "INTEGER" }
+
+/// A column's definition, from the annotations of the field `col.name` of the row struct `T`.
+fn column_sql(comptime T: type, comptime col: core.Column) []u8 {
     comptime {
-        let col = s.columns[c]
-        let T = S.fields[col.table].ty
         var out = core.cat(core.quoted(col.name), " ", sql_type(col.kind))
         if col.primary { out = text.concat(out, " PRIMARY KEY") }
-        if not col.nullable { out = text.concat(out, " NOT NULL") }
+        if not col.nullable and not is_rowid(col) { out = text.concat(out, " NOT NULL") }
         if col.unique { out = text.concat(out, " UNIQUE") }
         if annotation.of_field(T, col.name, default) is Some(d) {
             out = core.cat(out, " DEFAULT (", text.concat(d.sql, ")"))
@@ -251,32 +274,47 @@ fn column_sql(comptime S: type, comptime s: Schema, comptime c: usize) []u8 {
     }
 }
 
+/// The `CREATE INDEX` an `@orm.index` field of the row struct `T` asks for on table `table` ("" for none):
+/// named `"table.column"` unless the annotation names it (`.` cannot be in a field name, so no two defaults clash).
+fn index_sql(comptime table: []u8, comptime T: type, comptime column: []u8) []u8 {
+    comptime {
+        if annotation.of_field(T, column, index) is Some(ix) {
+            var key = core.quoted(column)
+            if ix.collate is Some(c) { key = core.cat(key, " COLLATE ", collation_sql(c)) }
+            core.cat(
+                core.cat(
+                    "CREATE INDEX IF NOT EXISTS ",
+                    core.quoted(ix.name ?? core.cat(table, ".", column)),
+                    " ON ",
+                ),
+                core.quoted(table),
+                core.cat(" (", key, ");"),
+            )
+        } else {
+            ""
+        }
+    }
+}
+
+/// `CREATE TABLE IF NOT EXISTS name (..)` and its indexes, for rows `T` whose columns are `cols`.
+fn row_table_sql(comptime name: []u8, comptime T: type, comptime cols: []core.Column) []u8 {
+    comptime {
+        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(name), " (")
+        var indexes: []u8 = ""
+        for (i, col) in cols.enumerate() {
+            if i > 0 { out = text.concat(out, ", ") }
+            out = text.concat(out, column_sql(T, col))
+            indexes = text.concat(indexes, index_sql(name, T, col.name))
+        }
+        core.cat(out, ");", indexes)
+    }
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for table `t` of `S`, and its indexes.
 pub fn table_sql(comptime S: type, comptime s: Schema, comptime t: usize) []u8 {
     comptime {
         let tb = s.tables[t]
-        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(tb.name), " (")
-        var indexes: []u8 = ""
-        for c in tb.first..tb.first + tb.count {
-            let col = s.columns[c]
-            if c > tb.first { out = text.concat(out, ", ") }
-            out = text.concat(out, column_sql(S, s, c))
-            if col.indexed {
-                // `.` cannot be in a field name, so no two indexes share one.
-                let name = core.quoted(core.cat(tb.name, ".", col.name))
-                let on = core.cat(
-                    core.quoted(tb.name),
-                    " (",
-                    text.concat(core.quoted(col.name), ");"),
-                )
-                indexes = core.cat(
-                    indexes,
-                    "CREATE INDEX IF NOT EXISTS ",
-                    core.cat(name, " ON ", on),
-                )
-            }
-        }
-        core.cat(out, ");", indexes)
+        row_table_sql(tb.name, S.fields[t].ty, s.columns[tb.first..tb.first + tb.count])
     }
 }
 
@@ -289,6 +327,76 @@ pub fn view_sql(comptime s: Schema, comptime t: usize) []u8 {
             name,
             core.cat(" AS ", parse.view_sql(s, t), ";"),
         )
+    }
+}
+
+/// The DDL of the schema's tables or of its views, one statement group per line, in the order `S` declares them.
+fn ddl_of(comptime S: type, comptime views: bool) []u8 {
+    comptime {
+        let s = describe(S)
+        var out: []u8 = ""
+        for t in 0..s.tables.len {
+            if s.tables[t].view == views {
+                let one = if views { view_sql(s, t) } else { table_sql(S, s, t) }
+                out = core.cat(out, one, "\n")
+            }
+        }
+        out
+    }
+}
+
+/// Every table of `S` with its indexes, views left out: what a new database is made with, so a migration plan's
+/// first step is `Step.sql("tables", orm.tables_sql(Schema))` (docs/std/31-database-migrations.md).
+pub fn tables_sql(comptime S: type) []u8 { comptime ddl_of(S, false) }
+
+/// Every view of `S` (`DROP VIEW IF EXISTS` and `CREATE VIEW`), in declared order, so a view may read an earlier
+/// one: a migration plan's `objects`, which are made again after every change.
+pub fn views_sql(comptime S: type) []u8 { comptime ddl_of(S, true) }
+
+/// The table `name` of `S` with its indexes, by name: `Step.rebuild("items", orm.table_ddl(Schema, "items"))`
+/// when a change to its struct is one `ALTER TABLE` cannot make.
+pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 {
+    comptime {
+        let s = describe(S)
+        var tables = list.List([]u8).init()
+        for t in 0..s.tables.len {
+            if not s.tables[t].view {
+                if s.tables[t].name == name { return table_sql(S, s, t) }
+                tables.push(s.tables[t].name)
+            }
+        }
+        @compile_error_at(
+            @caller_span(),
+            core.cat("`", text.name(S), text.concat("` has no table `", text.concat(name, "`"))),
+            core.did_you_mean(name, tables.as_slice()),
+        )
+    }
+}
+
+/// The table `name` of rows `T` on its own, its annotations honoured as in a schema: what
+/// `migrate.Step.create_table` runs.
+pub fn struct_table_sql(comptime name: []u8, comptime T: type) []u8 {
+    comptime {
+        var columns = list.List(core.Column).init()
+        describe_columns(&mut columns, T, 0)
+        row_table_sql(name, T, columns.as_slice())
+    }
+}
+
+/// The column `field` of rows `T` (as in `struct_table_sql`), for `ALTER TABLE .. ADD COLUMN`, and the
+/// `CREATE INDEX` its `@orm.index` asks for ("" for none).
+pub fn struct_column_sql(comptime table: []u8, comptime T: type, comptime field: []u8) (
+    []u8,
+    []u8,
+) {
+    comptime {
+        var columns = list.List(core.Column).init()
+        describe_columns(&mut columns, T, 0)
+        var found: ?([]u8, []u8) = None
+        for col in columns.as_slice() {
+            if col.name == field { found = Some((column_sql(T, col), index_sql(table, T, field))) }
+        }
+        found ?? ("", "")
     }
 }
 
@@ -1272,7 +1380,45 @@ test "the DDL comes from the structs: tables, indexes, defaults and views" {
     let ddl = comptime create_sql(TestSchema)
     testing.expect_eq(
         []u8,
-        "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\0",
+        "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\0",
         ddl,
+    )?
+}
+
+const TestItem = struct {
+    @primary_key pub id: i64,
+    @index(name = "items_name", collate = .Nocase) pub name: []u8,
+}
+
+const TestSetting = struct {
+    @primary_key pub key: []u8,
+    pub value: ?[]u8,
+}
+
+const TestShop = struct {
+    pub items: TestItem,
+    pub settings: TestSetting,
+    pub adults: TestNames,
+    pub users: TestUser,
+}
+
+test "tables_sql, views_sql and table_ddl split the DDL; an index takes a name and a collation" {
+    let items =
+        "CREATE TABLE IF NOT EXISTS \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL);CREATE INDEX IF NOT EXISTS \"items_name\" ON \"items\" (\"name\" COLLATE NOCASE);"
+    // a TEXT primary key keeps NOT NULL: only the INTEGER one is the rowid
+    let settings =
+        "CREATE TABLE IF NOT EXISTS \"settings\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT);"
+    testing.expect_eq([]u8, items, comptime table_ddl(TestShop, "items"))?
+    testing.expect_eq([]u8, items, comptime struct_table_sql("items", TestItem))?
+    testing.expect_eq([]u8, settings, comptime table_ddl(TestShop, "settings"))?
+    testing.expect_eq(
+        []u8,
+        "CREATE TABLE IF NOT EXISTS \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL);CREATE INDEX IF NOT EXISTS \"items_name\" ON \"items\" (\"name\" COLLATE NOCASE);\nCREATE TABLE IF NOT EXISTS \"settings\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT);\nCREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");\n",
+        comptime tables_sql(TestShop),
+    )?
+    testing.expect_eq(
+        []u8,
+        "DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\n",
+        comptime views_sql(TestShop),
     )?
 }
