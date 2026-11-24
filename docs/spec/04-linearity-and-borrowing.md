@@ -174,8 +174,8 @@ It then has, as if written in its body,
 pub const DISPOSABLE: bool = true
 pub fn deinit(self: Self) void {
     let Self { a, b: _, c } = self      // every field, `_` for a free one
-    std.meta.release(@type_of(c), c)    // each linear field, last to first
-    std.meta.release(@type_of(a), a)
+    std.meta.release_value(@type_of(c), c)    // each linear field, last to first
+    std.meta.release_value(@type_of(a), a)
 }
 ```
 
