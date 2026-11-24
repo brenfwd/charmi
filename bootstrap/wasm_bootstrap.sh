@@ -266,29 +266,41 @@ fi
 # Every path is absolute and under a preopened directory: wasi-libc resolves
 # "/" and "." alike, so the longer preopens ROOT and OUT are what make the
 # absolute paths work (in both runtimes).
-args="build $src/charmc/src/main.charmi -O0 --stdlib $src/std --target $triple --emit-llvm-raw=$out/stage0/charmc.ll --stop-after=irbuild -o $out/stage0/unused"
+# stage0: the seed compiles $src's charmc; its status is the seed's.
+stage0() {
+    args="build $src/charmc/src/main.charmi -O0 --stdlib $src/std --target $triple --emit-llvm-raw=$out/stage0/charmc.ll --stop-after=irbuild -o $out/stage0/unused"
+    case "$runtime" in
+    interp)
+        # shellcheck disable=SC2086
+        (cd "$src/charmc" && "$interp" --dir "$ROOT" --dir "$out" $stage0_libc --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
+            "$seed" $args) ;;
+    wasmtime)
+        # shellcheck disable=SC2086
+        # wasmtime runs wasm calls on the native stack: raise its limit and
+        # wasmtime's own (deep recursion in the compiler, D-1950).
+        (ulimit -s unlimited 2> /dev/null; cd "$src/charmc" && wasmtime run -W max-memory-size=4294967296 \
+            -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" $stage0_libc \
+            --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) ;;
+    esac
+}
 if [ -z "$cache" ] || [ ! -x "$cache/charmc" ]; then
 t0=$(now)
 case "$runtime" in
 interp)
     interp=$out/wasm
     $CC -std=c99 -O2 -o "$interp" bootstrap/wasm.c || die "cannot build bootstrap/wasm.c"
-    # shellcheck disable=SC2086
-    (cd "$src/charmc" && "$interp" --dir "$ROOT" --dir "$out" $stage0_libc --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C \
-        "$seed" $args) || die "stage 0 failed (the seed under bootstrap/wasm.c)"
     ;;
-wasmtime)
-    command -v wasmtime > /dev/null || die "--runtime wasmtime: no wasmtime on PATH"
-    # shellcheck disable=SC2086
-    # wasmtime runs wasm calls on the native stack: raise its limit and
-    # wasmtime's own (deep recursion in the compiler, D-1950).
-    (ulimit -s unlimited 2> /dev/null; cd "$src/charmc" && wasmtime run -W max-memory-size=4294967296 \
-        -W max-wasm-stack=${CHARMI_WASM_STACK:-1073741824} --dir "$ROOT" --dir "$out" $stage0_libc \
-        --env "CHARMI_C_FACTS=$facts" --env "HOME=$out" --env TZ=UTC --env LC_ALL=C "$seed" $args) \
-        || die "stage 0 failed (the seed under wasmtime)"
-    ;;
+wasmtime) command -v wasmtime > /dev/null || die "--runtime wasmtime: no wasmtime on PATH" ;;
 *) die "--runtime takes interp or wasmtime" ;;
 esac
+if ! stage0; then
+    # The seed's commit can hold code for this host's target that the seed rejects (macOS-only charmc code is
+    # compiled only on a Mac): this tree, kept in the seed's language, is the fallback; refresh the seed.
+    [ -z "$from_tree" ] || die "stage 0 failed (the seed under $runtime)"
+    say "stage 0 of the seed's commit ${commit:-?} failed for $triple: compiling this tree instead (refresh the seed)"
+    src=$ROOT from_tree=1 same_as_seed="" cache=""
+    stage0 || die "stage 0 failed (the seed under $runtime)"
+fi
 say "stage 0 (the seed, $runtime): $(( $(now) - t0 )) s"
 [ "$stop" = 0 ] && exit 0
 

@@ -10,8 +10,9 @@
 #       before ci.sh and `ci-remote: exit N` after it; a line `ci-remote: REFUSED <why>` (and no `ran`) when the host
 #       cannot take the run, which makes the Linux side run the stages itself.
 #
-# Host setup (once): ~/.config/charmi/ci-remote.env, sourced first, puts the toolchain on PATH (uv, zig, bun, the
-# pinned LLVM: CHARMI_LLVM_CONFIG); `flock` and `timeout` (Homebrew's util-linux and coreutils on macOS).
+# Host setup (once): ~/.config/charmi/ci-remote.env, sourced first, puts the toolchain on PATH (uv, zig, bun;
+# `flock` and `timeout`: Homebrew's util-linux and coreutils on macOS), and `make vendored` builds the pinned static
+# LLVM (leave CHARMI_LLVM_CONFIG unset: it overrides that entry).
 # no -e: rc=$? keeps ci.sh's status, and the script prints its own `ci-remote: exit N` verdict
 set -u
 # The script arrives on stdin and bash reads stdin as it runs: everything is in main, parsed before it runs, and ci.sh
