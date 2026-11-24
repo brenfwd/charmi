@@ -7,7 +7,6 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
-- **charmc segfaults emitting partitions** (M, Opus; backend): a 230-line std.web program (an early tests/run/web_site.charmi) crashes `charmc build` in LLVM's lazy bitcode reader (`BitcodeReader::parseFunctionBody` under `LLVMRunFunctionPassManager` in `backend.llvm` `emit_partitions`); `check` is clean.  Corrupt bitcode for one function or a module shared or freed across partitions.  Repro: `tests/backlog/llvm_partition_bitcode_crash/` (lane std-web-1).
 - **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
   => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
   so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
@@ -133,3 +132,29 @@ Platform and tooling
   package-wide check sees every locked type, so it can.
 - **A typo in the lock** reads as a change in the code ("is `i32 Varint` here, but peers .. send `i32 varint`");
   the wording is neutral, but validating lock shapes (known kinds, parameters) would name the lock line instead.
+
+## std.db.orm after std-orm-1 (2026-11-24; decision std-orm, docs/ergonomics-orm.md)
+
+- **`query_as(Row) { .. }`** (S, Sonnet; macros): a method macro cannot take a plain argument and a trailing brace
+  (fixed `Ast` parameters take only braces, a variadic tail refuses the trailing brace, M0006), so the spelling is
+  `query_as(Row, { .. })`.
+- **Compile cost of the statement macros** (M, Opus): std-orm-3 sized the tokens and schema columns to the
+  statement (15 s CPU, 1.2 GB for orm_fridgie); the rest of the parser state is small fixed arrays, because a
+  `std.meta.list.List` or `[]mut` field makes every value read out of the parser borrow all of it (B0002 on
+  `let t = tok(p); p.pos += 1`).  Either borrow summaries that see a comptime-only struct's list as owned storage,
+  or an interpreter that writes arrays in place, would finish the job.  Also seen: parser tokens kept in a
+  `List(Tok)` local (then `as_slice`) gave later macro expansions an earlier statement's tokens (wrong errors,
+  "Db.first .. reported by Db.exec"); a raw `@comptime_alloc` block does not.  No small repro yet.
+- **Struct spread for views** (M, design): a view over `i.*` repeats the table's columns in its struct.  Embedding
+  the table's struct (`pub item: Item`) needs the row decoder to build a nested struct value from reflection (no
+  struct spread, no generic struct literal); the macro sees the row type only as tokens.
+- **Text parameters take the caller's type** (M, Opus): `$name` binds `[]u8`, so a `String` (or a JSON-decoded
+  patch body's `?String` / `??String`) needs `$(s.as_bytes())`.  Needs the generated `run` to take the argument's
+  type (a macro gap: a type spliced into generated code, or `@type_of` of the caller's expression).
+- **`query_as(Row) { .. }`** (S, Sonnet; macros): a method macro cannot take a plain argument and a trailing brace
+  (fixed `Ast` parameters take only braces, a variadic tail refuses the trailing brace, M0006), so the spelling is
+  `query_as(Row, { .. })`.
+- **Compile cost of the statement macros** (M, Opus): each statement's parser state is fixed arrays (comptime has
+  no growable list of structs in comptime); tests/run/orm_fridgie.charmi (45 statements) checks in about
+  45 s and 2.4 GB.  A comptime `List` or a lighter interpreter value for arrays would cut it.
+- **Struct spread for views** (M, design): a view over `i.*` repeats the table's columns in its struct.

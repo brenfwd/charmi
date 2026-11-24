@@ -35,4 +35,7 @@ standard library's I/O modules fit together.
 - [Web front ends: `std.web`](27-web-front-ends.md)
 - [Web Push: `std.web.push`](28-web-push.md)
 - [HTTP: `std.http`](29-http.md)
+- [Typed SQL: `std.db.orm`](30-typed-sql.md)
+- [Database migrations: `std.db.migrate`](31-database-migrations.md)
+- [URLs: `std.url`](32-urls.md)
 <!-- /split-docs:toc -->
