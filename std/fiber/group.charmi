@@ -6,6 +6,8 @@ import std.fiber.JoinHandle
 import std.mem.Allocator
 import std.sync
 import std.sync.Cancel
+import std.sync.fallible
+import std.sync.fallible.FirstError
 
 /// The stack of a `Group`'s fibers (`Group.spawn`): 256 KiB, mapped as it is used.
 pub const GROUP_STACK: usize = 256 * 1024
@@ -17,9 +19,10 @@ pub const GROUP_STACK: usize = 256 * 1024
 /// the scope runs off the fibers) runs at once on the caller instead, so `spawn` cannot fail.  Linear and reached
 /// only through `&Group`: it cannot leave the scope.
 pub const Group = linear struct {
-    // The handles, in the `scope` call's frame.
+    // The handles and the cancellation channel, in the `scope` call's frame: raw pointers, so that a value derived
+    // from `&Group` (its signal) borrows neither the group nor the channel.
     running: *mut List(JoinHandle(void)),
-    signal: Cancel,
+    stop: *sync.Channel(u8),
 
     const Self = @This()
 
@@ -38,19 +41,25 @@ pub const Group = linear struct {
             Ok(h) => {
                 if running.try_push(h) is Err((_, h)) { h.join() }
             },
-            Err((_, f)) => f(),
+            Err((_, f)) => {
+                var call = f  // a closure with `var` captures is called through a `var`
+                call()
+            },
         }
     }
 
     /// The scope's cancellation signal, for its fibers to watch: `stop.is_cancelled()`, `stop.sleep(d)`, or
     /// `stop.select_arm()` beside a socket.
-    pub fn cancel_signal(self: &Self) Cancel { self.signal }
+    pub fn cancel_signal(self: &Self) Cancel {
+        // SAFETY: the `scope` call's channel outlives every `&Group`.
+        unsafe { Cancel.of(&*self.stop) }
+    }
 
     /// Asks the scope's fibers to stop (`cancel_signal().cancel()`); the scope still waits for them.
-    pub fn cancel(self: &Self) void { self.signal.cancel() }
+    pub fn cancel(self: &Self) void { self.cancel_signal().cancel() }
 
     /// Whether the scope was cancelled.
-    pub fn is_cancelled(self: &Self) bool { self.signal.is_cancelled() }
+    pub fn is_cancelled(self: &Self) bool { self.cancel_signal().is_cancelled() }
 }
 
 // Joins the fibers of `running` that have finished (at once: they do not park).
@@ -79,12 +88,97 @@ fn join_finished(running: &mut List(JoinHandle(void))) void {
 pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
     var running = List(JoinHandle(void)).init(alloc)
     let stop = sync.Channel(u8).unbounded(alloc)
-    let g = Group { running: &mut running as *mut List(JoinHandle(void)), signal: Cancel.of(&stop) }
+    let g = Group {
+        running: &mut running as *mut List(JoinHandle(void)),
+        stop: &stop as *sync.Channel(u8)
+    }
     var run = body
     let r = run(&g)
-    let Group { running: _, signal: _ } = g
+    let Group { running: _, stop: _ } = g
     let rest = for h in running.drain() { h.join() }
     rest.free_empty()
     stop.deinit()
     r
+}
+
+/// The fibers of one `fiber.try_scope(E, ..)` call: a `Group` whose fibers return `E!T`.  The first `Err` cancels
+/// the scope (as `cancel()`) and is the scope's result; the other fibers still run to their end (they watch
+/// `g.cancel_signal()` to stop early).  As `Group`: linear, reached only through `&TryGroup(E)`.
+pub fn TryGroup(comptime E: type) type {
+    linear struct {
+        // The `try_scope` call's group, in its frame, and its error slot.
+        group: *Group,
+        first: FirstError(E),
+
+        const Self = @This()
+
+        /// Starts a fiber running `f`, which returns `E!T` (`fn |conn| () { serve(conn)? }`), on a `GROUP_STACK`
+        /// stack (here and now if none can start).
+        @thread_spawn(fiber, F, f)
+        pub fn spawn(self: &Self, comptime F: type, f: F) void {
+            self.spawn_sized(F, GROUP_STACK, f)
+        }
+
+        /// As `spawn`, on a stack of `stack_size` bytes.
+        @thread_spawn(fiber, stack_size, f)
+        pub fn spawn_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
+            comptime if not fallible.is_task_result(F.result) {
+                @compile_error(
+                    "TryGroup.spawn: a try_scope fiber returns `E!T` or `void`; its value would be dropped (store it through a capture)",
+                )
+            }
+            let first = self.first
+            let task = fn |var f, first| () { first.check(F.result, f()) }
+            // SAFETY: the `try_scope` call's group outlives every `&TryGroup`.
+            unsafe { (*self.group).spawn_sized(@type_of(task), stack_size, task) }
+        }
+
+        /// The scope's cancellation signal: cancelled by `cancel()` and by the first error.
+        pub fn cancel_signal(self: &Self) Cancel { self.first.signal() }
+
+        /// Asks the scope's fibers to stop; the scope still waits for them.
+        pub fn cancel(self: &Self) void { self.first.signal().cancel() }
+
+        /// Whether the scope was cancelled (by `cancel()` or by an error).
+        pub fn is_cancelled(self: &Self) bool { self.first.signal().is_cancelled() }
+
+        // Ends the view at the end of `try_scope`'s body.
+        fn end(self: Self) void {
+            let Self { group: _, first: _ } = self
+        }
+    }
+}
+
+/// `scope` for fibers that can fail: each returns `E!T`, and the first `Err` cancels the scope.  The result is that
+/// first error, once every fiber has ended; else the body's result as an `E!T` (a body that returns an `E!T` or uses
+/// `?` gives its own).  `E` is free: later errors are dropped.
+///
+///     fiber.try_scope(FetchError, alloc, fn |&urls| (g) {
+///         for u in urls { g.spawn(fn |u| () { check(fetch(u)?) }) }
+///     })?
+pub fn try_scope(
+    comptime E: type,
+    alloc: Allocator,
+    comptime B: fn(&TryGroup(E)) _,
+    body: B,
+) E!fallible.Success(B.result) {
+    comptime if E.linear {
+        @compile_error("fiber.try_scope: the error type must be free (later errors are dropped)")
+    }
+    var slot = sync.Mutex(?E).init(None)
+    var run = body
+    let r = scope(alloc, fn |&slot, &mut run| (g) {
+        // Through a raw pointer, so the view borrows neither `g` nor its signal (each lives as long as the scope).
+        let group = g as *Group
+        // SAFETY: `group` is `g`, alive for the whole body.
+        let signal = unsafe { (*group).cancel_signal() }
+        let tg = TryGroup(E) { group: group, first: FirstError(E).of(&slot, signal) }
+        let r = run(&tg)
+        tg.end()
+        r
+    })
+    match slot.into_inner() {
+        Some(e) => Err(e),
+        None => fallible.lift(E, B.result, r),
+    }
 }

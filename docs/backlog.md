@@ -116,13 +116,8 @@ Platform and tooling
 
 ## Ergonomics review of magic-concurrency (2026-11-24)
 
-- **A scope's thread is checked against every capture of the body.**  `thread.scope(alloc, fn |&n, alloc| (g) {
-  g.spawn(fn |&n, g| () { .. }) })` is C0005 "a loan of memory reached through parameter `self` ... the view `dyn
-  &std.mem.RawAllocator`": an external loan through a closure's environment is checked by the whole environment's
-  `Sync` (threads.check_thread_loans, `problem(ploc.ty)`), not by the capture it goes through.  M: track the capture
-  field of a contents loan.  Worked around in docs/std/10 (capture only what the threads borrow).
-- **`try_scope` and closures without `()`.**  Item 9's second lane: a fallible scope (the first error cancels the
-  rest) and `fn |caps| { .. }` (backlog #15).
+- **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
+  body-wide C0005 check is kept, for the reason in decision structured-concurrency.)
 
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
