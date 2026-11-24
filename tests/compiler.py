@@ -88,6 +88,17 @@ def pin_tool_caches() -> None:
             os.environ[var] = os.path.join(xdg, "charmc", sub)
 
 
+def pid_alive(pid: int) -> bool:
+    """Whether process ``pid`` exists (signal 0: no /proc on macOS, where every pid would read as dead)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's process
+        return True
+    return True
+
+
 def private_tmpdir(prefix: str) -> str:
     """A per-run directory under ``~/.cache/charmi-tmp`` (not the 15G tmpfs /tmp), named ``PREFIX<pid>-...``, removed
     at exit, on SIGTERM/SIGINT, and by the next run once its pid is dead (a SIGKILLed run cannot clean up itself)."""
@@ -95,7 +106,7 @@ def private_tmpdir(prefix: str) -> str:
     os.makedirs(root, exist_ok=True)
     for name in os.listdir(root):
         pid = name[len(prefix):].split("-")[0]
-        if name.startswith(prefix) and pid.isdigit() and not os.path.exists(f"/proc/{pid}"):
+        if name.startswith(prefix) and pid.isdigit() and not pid_alive(int(pid)):
             shutil.rmtree(os.path.join(root, name), ignore_errors=True)
     path = tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir=root)
     atexit.register(shutil.rmtree, path, True)
