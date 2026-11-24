@@ -16,6 +16,7 @@ import std.testing.fuzz_gen.Shrunk
 import std.testing.fuzz_gen.fuzz_addr
 import std.testing.fuzz_gen.fuzz_desc
 import std.testing.fuzz_gen.fz
+import std.meta
 
 extern "c" {
     @stack_hint(16384)
@@ -37,6 +38,10 @@ const KIND_SOME: u8 = 3
 const KIND_OK: u8 = 4
 const KIND_ERR: u8 = 5
 pub(package) const KIND_FAIL: u8 = 6
+const KIND_CMP: u8 = 7
+
+// `failure_at`'s line when the failure has none.
+const NO_LINE: u32 = 0
 
 // A fixed-capacity text of copied bytes: bytes past `cap` are dropped, and
 // `finish` then ends it with `...`.
@@ -175,6 +180,133 @@ pub fn expect_msg(cond: bool, msg: []u8) TestError!void {
     Err(TestError.TestFailed(failure(KIND_EXPECT_MSG, msg, &none, &none)))
 }
 
+/// What `expect COND` in a `test` block (spec 7.5) expands to, through the
+/// parser's `testing.expect_that(COND, "COND as written")`.  A comparison
+/// (`==`, `!=`, `<`, `<=`, `>`, `>=`) evaluates each side once, and on failure
+/// prints the source and both values: `expect failed: a.len() == 24 (left 23,
+/// right 24), line 12`.  Any other condition prints its source and line.  A
+/// literal side takes the other side's type, so `expect n == 3` needs no `as`.
+/// The sides are borrowed, never moved: `expect xs.as_slice() == ys.as_slice()`
+/// leaves `xs` and `ys` usable.  Called directly, without the source text, it
+/// prints the condition's tokens instead.
+pub fn expect_that(comptime args: ..Ast(.Expr)) Tokens {
+    comptime if args.len == 0 or args.len > 2 {
+        @compile_error_at(@caller_span(), "`expect_that` takes a condition and, optionally, its source text")
+    }
+    let cond = args[0]
+    let src = if args.len == 2 { args[1].to_tokens() } else { meta.lit(cond.to_text()) }
+    let line = meta.lit(cond.span.line)
+    if cond.as_binary() is Some(b) and is_comparison(b.op.text) {
+        let op = b.op
+        let l = b.lhs
+        let r = b.rhs
+        // A side made of literals alone is bound with the other side's type (`n == 3`, `n < 2 * 8`).
+        if literal_only(l) and not literal_only(r) {
+            return quote {
+                {
+                    let expect_r = &($r)
+                    let expect_l: &@type_of(*expect_r) = &($l)
+                    expect_cmp(@type_of(*expect_r), @type_of(*expect_r), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)
+                }
+            }
+        }
+        if literal_only(r) {
+            return quote {
+                {
+                    let expect_l = &($l)
+                    let expect_r: &@type_of(*expect_l) = &($r)
+                    expect_cmp(@type_of(*expect_l), @type_of(*expect_l), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)
+                }
+            }
+        }
+        return quote {
+            {
+                let expect_l = &($l)
+                let expect_r = &($r)
+                expect_cmp(@type_of(*expect_l), @type_of(*expect_r), *expect_l $op *expect_r, expect_l, expect_r, $src, $line)
+            }
+        }
+    }
+    quote { expect_src($cond, $src, $line) }
+}
+
+// Code whose type comes from its context: a literal, `.Variant`, `.Variant(x)`, `None`,
+// `Some(3)` / `Ok(3)` / `Err(.E)` of such code, or such code under an operator or in
+// parentheses (`2 * 8`, `-1`).
+fn literal_only(comptime e: Ast(.Expr)) bool {
+    let k = e.kind_of
+    if k == .IntLit or k == .FloatLit or k == .CharLit or k == .StrLit or k == .BoolLit or k == .NullLit or k == .DotName {
+        return true
+    }
+    if k == .Name {
+        return e.to_text() == "None"
+    }
+    if k == .Call {
+        if e.as_call() is Some(c) {
+            let f = c.callee
+            if f.kind_of == .DotName {
+                return true
+            }
+            let name = f.to_text()
+            if f.kind_of == .Name and (name == "Some" or name == "Ok" or name == "Err") {
+                for a in c.args {
+                    if not literal_only(a) {
+                        return false
+                    }
+                }
+                return true
+            }
+        }
+        return false
+    }
+    if k == .Binary or k == .Unary or k == .Paren {
+        for c in e.children {
+            if c is AstChild.Expr(x) and not literal_only(x) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn is_comparison(op: []u8) bool {
+    op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">="
+}
+
+/// The check of `expect L op R` (`expect_that`): passes when `ok`; otherwise
+/// fails with `src`, both sides rendered as `expect_eq` renders values, and the line.
+pub fn expect_cmp(
+    comptime L: type,
+    comptime R: type,
+    ok: bool,
+    left: &L,
+    right: &R,
+    src: []u8,
+    line: u32,
+) TestError!void {
+    if ok {
+        return Ok()
+    }
+    var l = Text.new(VALUE_CAP)
+    render(L, left, &mut l)
+    l.finish()
+    var r = Text.new(VALUE_CAP)
+    render(R, right, &mut r)
+    r.finish()
+    Err(TestError.TestFailed(failure_at(KIND_CMP, src, &l, &r, line)))
+}
+
+/// The check of `expect COND` that is not a comparison: passes when `cond`;
+/// otherwise fails with `src` and the line.
+pub fn expect_src(cond: bool, src: []u8, line: u32) TestError!void {
+    if cond {
+        return Ok()
+    }
+    let none = Text.new(0)
+    Err(TestError.TestFailed(failure_at(KIND_EXPECT_MSG, src, &none, &none, line)))
+}
+
 /// Passes when `expected` equals `actual`; otherwise fails with both
 /// rendered (each cut at 64 bytes).  Integers, `Range`s, `bool`, raw
 /// pointers and tuples of these compare with `==`, floats with IEEE `==`
@@ -311,6 +443,11 @@ pub fn expect_no_leaks(gpa: heap.Gpa) TestError!void {
 // -- failures ------------------------------------------------------------------
 
 fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
+    failure_at(kind, msg, expected, actual, NO_LINE)
+}
+
+// `failure`, with `, line N` after the description unless `line` is NO_LINE.
+fn failure_at(kind: u8, msg: []u8, expected: &Text, actual: &Text, line: u32) Failure {
     var message = Text.new(MESSAGE_CAP)
     message.push_all(msg)
     message.finish()
@@ -331,6 +468,14 @@ fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
         desc.push_all(expected.view())
         desc.push_all(", actual ")
         desc.push_all(actual.view())
+    } else if kind == KIND_CMP {
+        desc.push_all("expect failed: ")
+        desc.push_all(message.view())
+        desc.push_all(" (left ")
+        desc.push_all(expected.view())
+        desc.push_all(", right ")
+        desc.push_all(actual.view())
+        desc.push_all(")")
     } else if kind == KIND_SOME {
         desc.push_all("expect_some failed: the value is None")
     } else if kind == KIND_OK {
@@ -344,6 +489,10 @@ fn failure(kind: u8, msg: []u8, expected: &Text, actual: &Text) Failure {
     } else {
         desc.push_all("fail: ")
         desc.push_all(message.view())
+    }
+    if line != NO_LINE {
+        desc.push_all(", line ")
+        push_u128(&mut desc, line as u128)
     }
     desc.finish()
     Failure { kind: kind, message: message, expected: *expected, actual: *actual, desc: desc }

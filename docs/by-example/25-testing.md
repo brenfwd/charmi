@@ -13,7 +13,7 @@ const ParseError = enum { BadDigit }
 /// Parses one decimal digit.
 ///
 /// ```
-/// testing.expect_eq(u32, 7, digit(b'7')?)?
+/// expect digit(b'7')? == 7
 /// ```
 pub fn digit(c: u8) ParseError!u32 {  // the block above is a doc example: `charmi test` runs it
     if c < b'0' or c > b'9' { return Err(.BadDigit) }
@@ -21,19 +21,19 @@ pub fn digit(c: u8) ParseError!u32 {  // the block above is a doc example: `char
 }
 
 test "digit accepts 0-9" {
-    testing.expect_eq(0, digit(b'0')?)?
-    testing.expect_eq(9, digit(b'9')?)?
+    expect digit(b'0')? == 0
+    expect digit(b'9')? == 9
 }
 
 test "digit rejects letters" {
     let e = testing.expect_err(u32, ParseError, digit(b'x'))?
-    testing.expect_eq(.BadDigit, e)?
+    expect e == .BadDigit
 }
 
 test "a test can take an allocator" (alloc: Allocator) {  // leaks fail the test
     defer var xs = List(u32).init(alloc)
     xs.push(3)?
-    testing.expect(xs.len() == 1)?
+    expect xs.len() == 1
 }
 
 pub fn main() void {}
@@ -49,9 +49,12 @@ test 25-testing: "a test can take an allocator" ... ok
 test result: ok. 4 passed; 0 failed; 0 filtered out
 ```
 
+- `expect COND` checks a condition. A failing comparison prints what you wrote and both values:
+  `expect failed: digit(b'9')? == 8 (left 9, right 8), line 25`. Each side runs once and is borrowed; a literal
+  side (`3`, `.BadDigit`, `None`, `Some(2)`) takes the other side's type. `expect` needs `import std.testing`.
 - A test body returns `!void`: `?` fails the test with the error.
-- `std.testing` has `expect`, `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and
-  more. Each returns an error to `?`.
+- `std.testing` also has `expect_eq(T, expected, actual)`, `expect_some`, `expect_ok`, `expect_err` and more,
+  for helper functions outside test blocks. Each returns an error to `?`.
 - A test may take `(alloc: Allocator)` and/or `(env: Env)`. Leaks of the allocator fail the test.
 - `charmi test --filter digit` runs the tests whose name contains `digit`; `--list` lists them.
 
