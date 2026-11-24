@@ -253,7 +253,7 @@ error: `--keep a week`: must be a duration such as 90s, 5m, 1h30m or 250ms (..) 
   `/etc/doorbell/doorbell.toml:4`, `default`, `not set`.  `--help` lists each flag with its `[env: ..]` and, under
   "Settings only in the file or the environment", the `no_flag` and secret ones by their key.
 * **Tests** use `cli.try_with_config(T, &argv, alloc)` with `cli.ConfigArgv` (the file's text in `config`):
-  precedence, unknown keys (`Kind.UnknownKey`) and a flag given for a secret (`Kind.NotAFlag`) are the same there.
+  precedence, unknown keys (`Kind.UnknownKey`) and a flag given for a secret (`Kind.InvalidFlag`) are the same there.
   A `BadValue` error's `hint` is where the value came from (`env NAME`, `file KEY`, `default`); the file's line and
   column are added by `parse` only.  `write_config` works after a failed parse too and marks a bad value
   `[invalid: ..]`.
