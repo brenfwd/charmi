@@ -23,7 +23,7 @@ notes.done(id)?
 |---|---|
 | `api/src/proto.charmi` | the service and its roles, `@rpc.requires(.Reader)` / `.Writer` on every method |
 | `notesd/src/store.charmi` | handlers over `std.db.sqlite`; `list` pushes each row into an `rpc.SeqBuilder` as it is read; their `charmc test` runs the service in-process (`rpc.local`) |
-| `notesd/src/main.charmi` | `std.cli` options layered flag > env (`NOTESD_LISTEN`, `NOTESD_DB`) > `--config FILE` > default; `rpc.listen` + `rpc.serve` + `server.run`, one line each |
+| `notesd/src/main.charmi` | `@cli.app` settings layered flag > env (`NOTESD_LISTEN`, `NOTESD_DB`, ...) > `notesd.toml` (`--config FILE`, or found beside the binary or in `/etc/notesd/`) > default; `rpc.listen` + `rpc.serve` + `server.run`, one line each |
 | `notes/src/main.charmi` | `std.cli` subcommands (`add TEXT... --tag T`, `ls [--tag]`, `show ID`, `done ID`, `rm ID`) and one error message per failure |
 
 Roles: a peer's certificate names it (`spiffe://dev.local/user/UID` with the dev CA); `notesd --reader PEER` makes that
