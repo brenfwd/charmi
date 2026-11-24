@@ -228,6 +228,7 @@ def cmd_st(args: argparse.Namespace) -> int:
 TRY_OUTPUT = 60
 
 
+NO_TESTS = "no tests found"  # the summary line of a `test` run over a program without test blocks
 TRY_MODES = ("run", "check", "test", "build")
 
 
@@ -251,8 +252,12 @@ def cmd_try(args: argparse.Namespace) -> int:
                           check=False, cwd=out_dir)
     lines = (done.stdout + done.stderr).rstrip("\n").split("\n")
     note = {124: " (stopped: ran longer than the limit)", 137: " (killed for memory)"}.get(done.returncode, "")
+    code = done.returncode
+    if args.mode == "test" and code == 0 and NO_TESTS in done.stdout + done.stderr:
+        code = 1  # a program given to `try test` that has no tests proves nothing (an empty stdin, a typo'd file)
+        note = " (error: the program has no tests)"
     shown = os.path.relpath(compiler, top) if compiler.startswith(top) else compiler.replace(os.path.expanduser("~"), "~")
-    print(f"exit={done.returncode}{note} {args.mode} {os.path.relpath(source, top)} with {shown}"
+    print(f"exit={code}{note} {args.mode} {os.path.relpath(source, top)} with {shown}"
           + (" (older than charmc/src: ./x dev for this tree's compiler)" if stale else ""))
     for line in lines[:TRY_OUTPUT]:
         print(line[:400])
@@ -261,7 +266,7 @@ def cmd_try(args: argparse.Namespace) -> int:
         with open(log, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         print(f"({len(lines) - TRY_OUTPUT} more lines in {os.path.relpath(log, top)})")
-    return done.returncode
+    return code
 
 
 def cmd_fmt_try(args: argparse.Namespace) -> int:
