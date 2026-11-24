@@ -577,5 +577,75 @@ class RebaseMarkerTests(unittest.TestCase):
         self.assertTrue(re.search(r"inside and ln\.rstrip", text))
 
 
+# A stand-in for the previous charmc: `build ... -o OUT` writes OUT.  The first run to start announces itself on
+# the `started` FIFO and blocks on `release` until the test lets it go; then it fails if its own executable was
+# removed or rewritten meanwhile (a real charmc dies with SIGSEGV when that happens).
+FAKE_CHARMC = """#!/bin/sh
+me=$(cat "$0")
+while [ "$1" != -o ]; do shift; done
+if mkdir "$SYNC/first" 2>/dev/null; then
+    echo started > "$SYNC/started"
+    read -r _ < "$SYNC/release"
+fi
+[ -f "$0" ] && [ "$(cat "$0")" = "$me" ] || { echo "my executable changed under me" >&2; exit 1; }
+echo built > "$2"
+"""
+
+
+class DevbuildConcurrencyTests(unittest.TestCase):
+    """Two `./x dev` runs in one worktree (2026-11-24): the second used to overwrite and then delete the
+    build/dev/charmc.prev the first was executing, and the first died with SIGSEGV."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = init_repo(os.path.join(self.tmp, "repo"))
+        coord = os.path.join(self.repo, "tools", "coord")
+        os.makedirs(coord)
+        for name in ("devbuild.sh", "lib.sh", "trunk.sh", "charmc-slot"):
+            shutil.copy2(os.path.join(COORD, name), coord)
+        shutil.copy2(os.path.join(ROOT, "tools", "TRUNK"), os.path.join(self.repo, "tools"))
+        with open(os.path.join(self.repo, "tools", "llvm_config.py"), "w", encoding="utf-8") as f:
+            f.write("print('')\n")
+        os.makedirs(os.path.join(self.repo, "charmc"))
+        commit_file(self.repo, "README", "x\n")
+        self.sync = os.path.join(self.tmp, "sync")
+        os.makedirs(self.sync)
+        for fifo in ("started", "release"):
+            os.mkfifo(os.path.join(self.sync, fifo))
+        cgroup = os.path.join(self.tmp, "cgroup")
+        with open(cgroup, "w", encoding="utf-8") as f:
+            f.write("0::/user.slice/charmi.slice/test.scope\n")  # already capped: charmi_scope adds no wrapper
+        self.env = dict(os.environ, SYNC=self.sync, CHARMI_CGROUP_FILE=cgroup,
+                        CHARMC_SLOT_DIR=os.path.join(self.tmp, "slots"))
+
+    def fake_charmc(self, name: str, extra: str) -> str:
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(FAKE_CHARMC + extra)
+        os.chmod(path, 0o755)
+        return path
+
+    def devbuild(self, prev: str) -> subprocess.Popen[str]:
+        return subprocess.Popen([os.path.join(self.repo, "tools", "coord", "devbuild.sh"), prev], cwd=self.repo,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_a_second_run_leaves_the_first_runs_compiler_alone(self) -> None:
+        first = self.devbuild(self.fake_charmc("prev1", "# first\n"))
+        with open(os.path.join(self.sync, "started"), encoding="utf-8") as f:
+            f.read()  # the first run's compiler is executing and blocked
+        second = self.devbuild(self.fake_charmc("prev2", "# second\n"))
+        out2, _ = second.communicate(timeout=60)
+        self.assertEqual(second.returncode, 0, out2)
+        with open(os.path.join(self.sync, "release"), "w", encoding="utf-8") as f:
+            f.write("go\n")
+        out1, _ = first.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, out1)
+        dev = os.path.join(self.repo, "build", "dev")
+        with open(os.path.join(dev, "charmc"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "built\n")
+        self.assertEqual(os.listdir(dev), ["charmc"])  # each run's private directory is gone
+
+
 if __name__ == "__main__":
     unittest.main()
