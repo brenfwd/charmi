@@ -102,6 +102,15 @@ Platform and tooling
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T0001).
 
+## Ergonomics review of magic-error-boundaries (2026-11-24)
+
+- **T0001 for `?` names the set twice** ("propagates the error `f.Error {..}` of `f.Error {..}!u32`").  Low; the
+  message is shared by every `?` mismatch (`trycoalesce.check_try`), so a rewording touches many reject goldens.
+- **A missing `@from` import cascades.**  An N0001 inside `@from(AllocError)` leaves the enum without that lift, so
+  later `return Err(e)` lines also report T0001.  Low; suppressing needs a "lifts refused" mark on the enum
+  (`nominal.lift_source`).
+- **No unused warning for a never-used `else |e|` name.**  Low; unused-binding warnings are a separate lint family.
+
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
 - **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`

@@ -34,6 +34,7 @@ OPT_IN = {
     "long-function": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
+    "manual-let-else": "pedantic",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
@@ -70,7 +71,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 23)
+        self.assertEqual(len(names), 24)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
