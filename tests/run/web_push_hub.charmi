@@ -1,0 +1,254 @@
+// web.Push end to end with no network: a page subscribes two devices through the hub's routes (a cross-site request is 403) (beside an ordinary
+// route, in one route tuple), `notify` reaches both through web.PushTestService (an https push service on
+// loopback that decrypts what it gets), a device whose push service answers 410 is pruned, one unsubscribes, and a
+// request with no audience is 401.  Every step is ordered by joins, not by time.
+// expect-output:
+// no login: 401
+// key: 200 true
+// bad endpoint: 400
+// subscribe: 204 204
+// devices: 2
+// status: 200 {"subscribed":true}
+// status as bob: 200 {"subscribed":false}
+// cross-site: 403
+// other origin: 403
+// own origin: 200
+// same-origin: 200
+// hello: 200
+// sent: 2 delivered, 0 pruned, 0 failed
+// phone got: {"title":"Ready","body":"Order 7","url":"/orders/7","tag":"order-7"}
+// after gone: 1 delivered, 1 pruned, 0 failed
+// devices: 1
+// unsubscribe: 204
+// devices: 0
+// everyone: 0 delivered, 0 pruned, 0 failed
+import std.fiber
+import std.fiber.Inbox
+import std.http
+import std.io
+import std.io.Stdout
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.Str
+import std.str.StrBuf
+import std.web
+
+const STACK: usize = 1048576
+
+// A state as an app's: linear, holding references (`env`); the nested routes are dispatched through it
+// (tests/run/web_push_state_refs.charmi adds a database behind a mutex).
+const App = linear struct {
+    pub push: web.Push([]u8),
+    pub env: &Env,
+
+    pub fn deinit(self: Self) void {
+        let App { push, env: _ } = self
+        push.deinit()
+    }
+}
+
+// Who is asking: the login a proxy put in front of the app sets; "" or none is nobody.  (With the app's state
+// first, as an app that checks its own things here would write it; `fn login(req: &http.Request)` works too.)
+fn login(app: &App, req: &http.Request) ?[]u8 {
+    let who = req.header("x-login") ?? return None
+    if who.len == 0 { None } else { Some(who) }
+}
+
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("hello")
+    Ok()
+}
+
+const ROUTES = (http.get("/hello", hello), web.Push([]u8).routes("/api/push", login))
+
+fn url(addr: SocketAddr, path: []u8, u: &mut StrBuf(128)) []u8 {
+    _ = io.print(u, "http://{}{}", addr, path)
+    u.as_str().as_bytes()
+}
+
+// The status of a request to the app as `who`, and whether the body names a key.
+fn call(env: &Env, addr: SocketAddr, method: []u8, path: []u8, who: []u8, body: []u8) (u16, bool) {
+    var u = StrBuf(128).new()
+    let fetch = http.Fetch {
+        method: method,
+        headers: &[("x-login", who), ("content-type", "application/json")],
+        body: body,
+        allow: http.Policy.loopback_only()
+    }
+    match http.fetch(env, url(addr, path, &mut u), fetch) {
+        Ok(res) => {
+            let r = (res.status, res.text().len > 10 and res.text()[0] == b'{')
+            res.deinit()
+            r
+        },
+        Err(_) => (0, false),
+    }
+}
+
+// The status of a subscribe as "ada" with one more header field (a browser's `Sec-Fetch-Site` or `Origin`).
+fn with_field(env: &Env, addr: SocketAddr, path: []u8, name: []u8, value: []u8, body: []u8) u16 {
+    var u = StrBuf(128).new()
+    let fetch = http.Fetch {
+        method: "POST",
+        headers: &[("x-login", "ada"), ("content-type", "application/json"), (name, value)],
+        body: body,
+        allow: http.Policy.loopback_only()
+    }
+    match http.fetch(env, url(addr, path, &mut u), fetch) {
+        Ok(res) => {
+            let s = res.status
+            res.deinit()
+            s
+        },
+        Err(_) => 0,
+    }
+}
+
+// The body of `POST /api/push/status` as `who`.
+fn status(env: &Env, addr: SocketAddr, who: []u8, body: []u8) StrBuf(64) {
+    var u = StrBuf(128).new()
+    var out = StrBuf(64).new()
+    let fetch = http.Fetch {
+        method: "POST",
+        headers: &[("x-login", who)],
+        body: body,
+        allow: http.Policy.loopback_only()
+    }
+    match http.fetch(env, url(addr, "/api/push/status", &mut u), fetch) {
+        Ok(res) => {
+            _ = io.print(&mut out, "{} {}", res.status, Str.from_ascii(res.text()) ?? "?")
+            res.deinit()
+        },
+        Err(_) => { _ = io.print(&mut out, "failed") },
+    }
+    out
+}
+
+fn line(w: Stdout, label: []u8, s: &web.Sent) void {
+    _ = w.print("{}: {} delivered, {} pruned, {} failed\n", label, s.delivered, s.pruned, s.failed)
+}
+
+// The page's and the app's side, against the running server.
+fn talk(env: &Env, addr: SocketAddr, svc: &web.PushTestService, app: &App, w: Stdout) !void {
+    let phone = svc.device()?
+    defer phone.deinit()
+    let tablet = svc.device()?
+    defer tablet.deinit()
+    w.print("no login: {}\n", call(env, addr, "GET", "/api/push/key", "", "").0)?
+    let key = call(env, addr, "GET", "/api/push/key", "ada", "")
+    w.print("key: {} {}\n", key.0, key.1)?
+    let elsewhere =
+        "{\"endpoint\":\"https://169.254.169.254/x\",\"keys\":{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg\"}}"
+    w.print(
+        "bad endpoint: {}\n",
+        call(env, addr, "POST", "/api/push/subscribe", "ada", elsewhere).0,
+    )?
+    let a = call(env, addr, "POST", "/api/push/subscribe", "ada", phone.subscription.as_bytes()).0
+    let b = call(env, addr, "POST", "/api/push/subscribe", "ada", tablet.subscription.as_bytes()).0
+    w.print("subscribe: {} {}\n", a, b)?
+    w.print("devices: {}\n", app.push.devices(&"ada")?)?
+    var asked = StrBuf(256).new()
+    _ = io.print(&mut asked, "{{\"endpoint\":\"{}\"}}", phone.endpoint.as_bytes())
+    w.print("status: {}\n", status(env, addr, "ada", asked.as_str().as_bytes()))?
+    w.print("status as bob: {}\n", status(env, addr, "bob", asked.as_str().as_bytes()))?
+    let sub = phone.subscription.as_bytes()
+    w.print(
+        "cross-site: {}\n",
+        with_field(env, addr, "/api/push/subscribe", "sec-fetch-site", "cross-site", sub),
+    )?
+    w.print(
+        "other origin: {}\n",
+        with_field(env, addr, "/api/push/subscribe", "origin", "https://evil.example", sub),
+    )?
+    var own = StrBuf(128).new()
+    _ = io.print(&mut own, "http://{}", addr)
+    w.print(
+        "own origin: {}\n",
+        with_field(
+            env,
+            addr,
+            "/api/push/status",
+            "origin",
+            own.as_str().as_bytes(),
+            asked.as_str().as_bytes(),
+        ),
+    )?
+    w.print(
+        "same-origin: {}\n",
+        with_field(
+            env,
+            addr,
+            "/api/push/status",
+            "sec-fetch-site",
+            "same-origin",
+            asked.as_str().as_bytes(),
+        ),
+    )?
+    w.print("hello: {}\n", call(env, addr, "GET", "/hello", "", "").0)?
+
+    let sent = app.push.notify("ada", web.Notification {
+        title: Some("Ready"),
+        body: Some("Order 7"),
+        url: Some("/orders/7"),
+        tag: Some("order-7")
+    })?
+    line(w, "sent", &sent)
+    if svc.last(env.allocator(), &phone)? is Some(got) {
+        _ = w.print("phone got: {}\n", Str.from_ascii(got.as_slice()) ?? "?")
+        got.deinit()
+    }
+    svc.answer_gone(&tablet)
+    let again = app.push.notify("ada", web.Notification { title: Some("Again") })?
+    line(w, "after gone", &again)
+    w.print("devices: {}\n", app.push.devices(&"ada")?)?
+
+    var gone = StrBuf(256).new()
+    _ = io.print(&mut gone, "{{\"endpoint\":\"{}\"}}", phone.endpoint.as_bytes())
+    w.print(
+        "unsubscribe: {}\n",
+        call(env, addr, "DELETE", "/api/push/subscribe", "ada", gone.as_str().as_bytes()).0,
+    )?
+    w.print("devices: {}\n", app.push.devices(&"ada")?)?
+    let everyone = app.push.notify_all(web.Notification { title: Some("Maintenance at 9") })?
+    line(w, "everyone", &everyone)
+
+    Ok()
+}
+
+fn steps(env: &Env, svc: &web.PushTestService, w: Stdout) !void {
+    let push = match web
+        .Push([]u8)
+        .open(env, ":memory:", "mailto:ops@example.com", svc.options(true)) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    var app = App { push: push, env: env }
+    defer app.deinit()
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let server = fiber.spawn_or_defer(STACK, fn |&mut srv, &app, &mut rx| () {
+        srv.run(&app, ROUTES, &mut rx)
+    })
+
+    let r = talk(env, addr, svc, &app, w)
+    _ = stop.try_send(Signal.Terminate)
+    server.join()
+    r
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let w = env.stdout()
+    let r = web.PushTestService.run(&env, fn |&env, w| (svc: &web.PushTestService) !void {
+        steps(&env, svc, w)
+    })?
+    r
+}
