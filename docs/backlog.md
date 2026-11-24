@@ -120,3 +120,15 @@ Platform and tooling
   package-wide check sees every locked type, so it can.
 - **A typo in the lock** reads as a change in the code ("is `i32 Varint` here, but peers .. send `i32 varint`");
   the wording is neutral, but validating lock shapes (known kinds, parameters) would name the lock line instead.
+
+### The std prelude (magic-prelude review, 2026-11-24)
+
+- **`charmi fix --imports` does not remove unused imports.**  Charmi has no unused-import diagnostic yet; the pass
+  that removes them needs one (usage tracking in sema) first.  Phase B's redundant prelude imports are deleted by a
+  `charmi fix` rule instead.
+- **`fmt` is not in the prelude** (`import std.str.fmt` in most programs).  Decision std-prelude admits a name only
+  with a count of over 100 importing files; count it before the phase B train.
+- **`io.stdout()` after `import std.io`** says "cannot find `stdout` in module `std.io`" with no hint at
+  `env.stdout()`; a `help` naming the `Env` accessor would fix it.
+- **`./x remote try <<EOF`** compiles an empty module (T0501 for `run`, "no tests found" and exit 0 for `test`):
+  stdin does not reach the remote host.
