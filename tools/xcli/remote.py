@@ -70,11 +70,26 @@ def read_health() -> str | None:
     return done.stdout.strip() or None
 
 
+def tracked_but_ignored(root: str) -> bytes:
+    """NUL-separated paths git tracks although .gitignore matches them (charmc/testdata/irwriter/*.ll, which charmc
+    embeds): the .gitignore filter of the main rsync drops them."""
+    done = subprocess.run(["git", "ls-files", "-z", "-c", "-i", "--exclude-standard"], cwd=root, capture_output=True,
+                          check=False)
+    return done.stdout if done.returncode == 0 else b""
+
+
 def sync(lane: str) -> bool:
-    cmd = ["rsync", "-a", "--delete", "-e", " ".join(SSH), *RSYNC_FILTERS, ROOT + "/", f"{HOST}:{remote_dir(lane)}/"]
+    dest = f"{HOST}:{remote_dir(lane)}/"
+    cmd = ["rsync", "-a", "--delete", "-e", " ".join(SSH), *RSYNC_FILTERS, ROOT + "/", dest]
     # the lane directory may not exist yet: rsync creates the last component only
     prep = subprocess.run([*SSH, HOST, f"mkdir -p {remote_dir(lane)}"], capture_output=True, check=False)
-    return prep.returncode == 0 and subprocess.run(cmd, check=False).returncode == 0
+    if prep.returncode != 0 or subprocess.run(cmd, check=False).returncode != 0:
+        return False
+    extra = tracked_but_ignored(ROOT)
+    if not extra:
+        return True
+    cmd = ["rsync", "-a", "--from0", "--files-from=-", "-e", " ".join(SSH), ROOT + "/", dest]
+    return subprocess.run(cmd, input=extra, check=False).returncode == 0
 
 
 def run_remote(lane: str, command: list[str], timeout_s: int) -> tuple[bool, int]:

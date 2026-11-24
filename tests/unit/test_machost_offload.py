@@ -29,6 +29,14 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(remote.remote_dir("p8"), "charmi-ci/offload/p8")
 
 
+class SyncTests(unittest.TestCase):
+    def test_tracked_files_the_gitignore_matches_are_synced(self):
+        # charmc embeds charmc/testdata/irwriter/*.ll, which .gitignore's `*.ll` matches: without them the remote
+        # build of charmc fails (C004)
+        extra = remote.tracked_but_ignored(ROOT).split(b"\0")
+        self.assertIn(b"charmc/testdata/irwriter/basic.ll", extra)
+
+
 class DecideTests(unittest.TestCase):
     def test_healthy(self):
         self.assertEqual(remote.decide(HEALTHY), (True, ""))
