@@ -3,6 +3,7 @@ import build.features
 import build.inputs
 import build.inputs.ReadResult
 import build.project.DEFAULT_MAIN
+import build.project.LOCAL_MANIFEST_NAME
 import build.project.MANIFEST_NAME
 import build.project.Manifest
 import build.project.put
@@ -10,6 +11,7 @@ import build.project.root_search.normpath
 import build.project.root_search.search_path_init
 import build.project.search.SearchPath
 import build.project.search.push_manifest
+import build.project.sections.PATCH_TABLE
 import build.project.sections.read_audit_table
 import build.project.sections.read_cache_table
 import build.project.sections.read_dependency_table
@@ -211,6 +213,7 @@ pub fn read_manifest_text(
     var doc = Doc.init(ds.alloc())
     let r = read_doc(ds, sp, &mut doc, Ctx { file: file, path: pt }, text, dependency)
     doc.deinit()
+    if not dependency and r is Ok(Some(idx)) { read_local_manifest(env, ds, sp, idx)? }
     // The workspace a package is in: its own `[workspace]`, else the
     // first `[workspace]` above that lists it.  A dependency's is not looked for.
     if not dependency and r is Ok(Some(idx)) {
@@ -248,6 +251,57 @@ pub fn read_manifest_text(
         }
     }
     r
+}
+
+/// The `[patch]` table of `charmi.local.toml` beside the manifest `idx`, added to its patches (D-XXXX packages).
+/// Any other table there is a note: the file is for local replacements only.
+fn read_local_manifest(env: &Env, ds: &mut Diagnostics, sp: &mut SearchPath, idx: u32) Abort!void {
+    defer var path = List(u8).init(ds.alloc())
+    let dir = match sp.manifests.get(idx as usize) {
+        Some(mf) => mf.dir,
+        None => return Ok(),
+    }
+    put(&mut path, ds.get_text(dir))?
+    if path.len() != 0 { put(&mut path, "/")? }
+    put(&mut path, LOCAL_MANIFEST_NAME)?
+    if not inputs.exists(env, ds, &path) { return Ok() }
+    let text = match inputs.read_text(env, ds, &path)? {
+        ReadResult.Text(t) => t,
+        ReadResult.Error(_) => return Ok(),
+    }
+    let pt = ds.text(&path)?
+    let file = ds.add_file(pt, text)?
+    let cx = Ctx { file: file, path: pt }
+    defer var doc = Doc.init(ds.alloc())
+    defer var src = List(u8).init(ds.alloc())
+    put(&mut src, ds.get_text(text))?
+    let root = match toml.loads(&mut doc, &mut ds.pool, &src) {
+        Ok(rt) => rt,
+        Err(_) => {
+            let mt = msg3(ds, "`", pt, "` is not valid TOML")?
+            err(
+                ds,
+                mt,
+                None,
+                "here",
+                "it holds `[patch]` entries only, e.g. `web = { path = \"../web\" }`",
+            )?
+            return Ok()
+        },
+    }
+    var e = doc.node(root).first
+    while e != NONE_ID {
+        let en = doc.entry(e) ?? break
+        e = en.next
+        if ds.get_text(en.key) == PATCH_TABLE and kind_is(doc.node(en.val).kind, Kind.Table) {
+            read_dependency_table(ds, sp, idx, &doc, cx, en.key, en.val)?
+        } else {
+            let mt = msg3(ds, "`", en.key, "` in `")?
+            let mt2 = append(ds, mt, pt, "` is ignored: the file holds `[patch]` only")?
+            ds.note(mt2, key_span(ds, file, ds.get_text(en.key), ""), None)?
+        }
+    }
+    Ok()
 }
 
 /// The directory `charmi.lock` and `target/` of the package of manifest `m`
@@ -695,7 +749,8 @@ pub fn read_doc(
             read_source_table(ds, sp, idx, doc, cx, en.val)?
         } else if k == "build" and is_table {
             read_build_table(ds, sp, idx, doc, cx, en.val)?
-        } else if (k == "dependencies" or k == "dev-dependencies") and is_table {
+        } else if (k == "dependencies" or k == "dev-dependencies" or k == PATCH_TABLE) and
+            is_table {
             read_dependency_table(ds, sp, idx, doc, cx, key, en.val)?
         } else if k == "features" and is_table {
             features.read_features_table(
@@ -750,6 +805,7 @@ pub fn read_doc(
             "source" |
             "build" |
             "dependencies" |
+            "patch" |
             "features" |
             "options" |
             "dev-dependencies" {
