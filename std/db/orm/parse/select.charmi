@@ -68,6 +68,7 @@ pub fn ends_select_list(t: Tok) bool {
 pub fn nested_select(p: &mut Parser) (usize, usize) {
     let aggregates = p.aggregates
     let min_max = p.min_max
+    let grouped = p.grouped
     let no_aggregates = p.no_aggregates
     let no_windows = p.no_windows
     let alias_first = p.alias_first
@@ -84,6 +85,7 @@ pub fn nested_select(p: &mut Parser) (usize, usize) {
     let r = select_stmt(p)
     p.aggregates = aggregates
     p.min_max = min_max
+    p.grouped = grouped
     p.no_aggregates = no_aggregates
     p.no_windows = no_windows
     p.alias_first = alias_first
@@ -166,6 +168,7 @@ pub fn define_cte(p: &mut Parser, r: usize, first: usize, count: usize) {
 /// resolve; the SQL is put back in order.
 pub fn core_select(p: &mut Parser) {
     let select_tok = tok(p)
+    if is_word(select_tok, "VALUES") { return values_core(p) }
     expect_word(p, "SELECT")
     var head: []u8 = "SELECT "
     if eat(p, "DISTINCT") { head = "SELECT DISTINCT " }
@@ -187,6 +190,7 @@ pub fn core_select(p: &mut Parser) {
         p.sql = ""
     }
     let rest = p.pos
+    p.grouped = has_group_by(p, rest)
     // The WINDOW clause comes after HAVING, and the select list names its windows: read it now.
     let window_at = find_window_clause(p, rest)
     var window_sql: []u8 = ""
@@ -244,6 +248,14 @@ pub fn core_select(p: &mut Parser) {
     p.sql = text.concat(outer_sql, cat(head, list_sql, text.concat(from_sql, p.sql)))
 }
 
+/// `VALUES (..), ..` where a SELECT goes (`WITH v(k, label) AS (VALUES ..)`): columns `column1 ..`.
+pub fn values_core(p: &mut Parser) {
+    let at = tok(p).span
+    let r = values_rows(p)
+    for c in 0..r.0 { add_out(p, text.fmt("column{}", c + 1), r.1[c], at, None) }
+    p.one_row = false
+}
+
 /// The token after the select list starting at `items`: FROM, a clause word, or the end of its group.
 pub fn find_list_end(p: &Parser, items: usize) usize {
     var depth: usize = 0
@@ -256,9 +268,64 @@ pub fn find_list_end(p: &Parser, items: usize) usize {
             if depth == 0 { return i }
             depth -= 1
         }
-        if depth == 0 and (is_word(t, "FROM") or ends_select_list(t)) { return i }
+        let distinct_from = is_word(t, "FROM") and i > items and is_word(p.toks[i - 1], "DISTINCT")
+        if depth == 0 and not distinct_from and (is_word(t, "FROM") or ends_select_list(t)) {
+            return i
+        }
         i += 1
     }
+}
+
+/// Whether the SELECT whose clauses start at token `from` has a GROUP BY of its own.
+fn has_group_by(p: &Parser, from: usize) bool {
+    var depth: usize = 0
+    var i = from
+    loop {
+        let t = p.toks[i]
+        if t.k == Tk.End { return false }
+        if t.k == Tk.Open { depth += 1 }
+        if t.k == Tk.Close {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+        if depth == 0 and is_word(t, "GROUP") { return true }
+        let set_op = is_word(t, "UNION") or is_word(t, "INTERSECT") or is_word(t, "EXCEPT")
+        if depth == 0 and set_op { return false }
+        i += 1
+    }
+}
+
+/// `GROUP BY 2`: a whole GROUP BY term that is an integer names that result column.  Reads and emits it
+/// and returns true, else leaves the term for `expr`.
+fn positional_term(p: &mut Parser) bool {
+    let t = tok(p)
+    let next = tok_at(p, 1)
+    if t.k != Tk.Int or not (is_punct(next, ",") or is_clause(next)) { return false }
+    var n: usize = 0
+    for b in core.number_sql(t) {
+        if b < b'0' or b > b'9' {
+            fail(
+                t.span,
+                "`GROUP BY` takes a result column's number in decimal",
+                "write `GROUP BY 1`",
+            )
+        }
+        n = n * 10 + (b - b'0') as usize
+    }
+    if n < 1 or n > p.alias_count {
+        fail(
+            t.span,
+            text.fmt("`GROUP BY {}` is past the {} result columns", (n, p.alias_count)),
+            "count the select list from 1",
+        )
+    }
+    p.pos += 1
+    emit(p, core.number_sql(t))
+    if p.ngrouped_outs < core.MAX_REFS {
+        p.grouped_outs[p.ngrouped_outs] = p.alias_first + n - 1
+        p.ngrouped_outs += 1
+    }
+    true
 }
 
 pub fn group_by(p: &mut Parser) {
@@ -268,7 +335,11 @@ pub fn group_by(p: &mut Parser) {
     p.no_aggregates = "GROUP BY"
     p.tracking = true
     loop {
-        let _ = expr(p)
+        if positional_term(p) {
+            // `GROUP BY 1`: the first result column.
+        } else {
+            let _ = expr(p)
+        }
         if not is_punct(tok(p), ",") { break }
         p.pos += 1
         emit(p, ", ")
@@ -488,14 +559,20 @@ pub fn from_clause(p: &mut Parser) {
         } else if is_word(t, "JOIN") or
             is_word(t, "INNER") or
             is_word(t, "LEFT") or
+            is_word(t, "RIGHT") or
+            is_word(t, "FULL") or
             is_word(t, "CROSS") {
             let left = is_word(t, "LEFT")
+            let right = is_word(t, "RIGHT")
+            let full = is_word(t, "FULL")
             let cross = is_word(t, "CROSS")
             if not is_word(t, "JOIN") { p.pos += 1 }
-            if left { let _ = eat(p, "OUTER") }
+            if left or right or full { let _ = eat(p, "OUTER") }
             expect_word(p, "JOIN")
-            emit(p, if left { " LEFT JOIN " } else if cross { " CROSS JOIN " } else { " JOIN " })
-            from_item(p, left)
+            emit(p, text.concat(join_keyword(t), " JOIN "))
+            // RIGHT and FULL keep unmatched rows of the tables so far; LEFT and FULL, of the new one.
+            if right or full { mark_scope_nullable(p) }
+            from_item(p, left or full)
             if not cross and at_word(p, "ON") {
                 p.pos += 1
                 emit(p, " ON ")
@@ -519,10 +596,129 @@ pub fn from_clause(p: &mut Parser) {
     }
 }
 
+/// The text before `JOIN` for a join starting at `t`: " LEFT", " RIGHT", " FULL", " CROSS", or "" (INNER, plain).
+fn join_keyword(t: Tok) []u8 {
+    if is_word(t, "LEFT") or is_word(t, "RIGHT") or is_word(t, "FULL") or is_word(t, "CROSS") {
+        return text.concat(" ", t.up)
+    }
+    ""
+}
+
+/// The tables of this query's FROM before a RIGHT or FULL join may now have no row.
+fn mark_scope_nullable(p: &mut Parser) {
+    for e in 0..p.nscope { if p.scope[e].level == p.level { p.scope[e].nullable = true } }
+}
+
+const MAX_VALUES_COLS: usize = 32
+
+/// `(VALUES (1, "a"), (2, "b")) [AS v]` as a table: one type per column over all rows, named `column1 ..`.
+/// SQLite has no column list on the alias (`AS v(k, label)`): that is refused, with the CTE that names them.
+fn values_source(p: &mut Parser, nullable: bool) {
+    let open = tok(p)
+    p.pos += 1
+    let outer_sql = p.sql
+    p.sql = ""
+    let r = values_rows(p)
+    let width = r.0
+    let tys = r.1
+    expect_close(p)
+    let rows = p.sql
+    p.sql = outer_sql
+    let rel = add_rel(p, "", None)
+    let alias = optional_alias_text(p)
+    if tok(p).k == Tk.Open and alias.len > 0 {
+        fail(
+            tok(p).span,
+            "SQLite takes no column names after a VALUES table's alias",
+            cat("name the columns in a CTE: `WITH ", alias, "(a, b) AS (VALUES ..) SELECT .. FROM ..`"),
+        )
+    }
+    emit(p, text.concat("(", text.concat(rows, ")")))
+    for c in 0..width { add_col(p, rel, text.fmt("column{}", c + 1), tys[c], open.span) }
+    push_entry(p, rel, alias, nullable, false, open.span)
+    if alias.len > 0 { emit(p, text.concat(" AS ", quoted(alias))) }
+}
+
+/// `VALUES (..), (..)` at VALUES, rendered: its width and each column's type over all rows.
+pub fn values_rows(p: &mut Parser) (usize, [MAX_VALUES_COLS]Ty) {
+    expect_word(p, "VALUES")
+    emit(p, "VALUES ")
+    var tys: [MAX_VALUES_COLS]Ty = [UNTYPED] ** MAX_VALUES_COLS
+    var width: usize = 0
+    var row: usize = 0
+    loop {
+        let row_open = tok(p)
+        if row_open.k != Tk.Open {
+            fail(
+                row_open.span,
+                "expected `(` for a row of VALUES",
+                "write `VALUES (1, \"a\"), (2, \"b\")`",
+            )
+        }
+        p.pos += 1
+        emit(p, "(")
+        var c: usize = 0
+        loop {
+            if c >= MAX_VALUES_COLS { fail(tok(p).span, "too many columns in VALUES", "") }
+            let at = tok(p).span
+            let v = expect_expr(p, None)
+            tys[c] = if row == 0 {
+                Ty {
+                    kind: v.kind,
+                    nullable: v.nullable or v.kind == Kind.Null,
+                    column: None,
+                    param: None
+                }
+            } else {
+                unify(p, Some(tys[c]), v, at)
+            }
+            c += 1
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+            emit(p, ", ")
+        }
+        expect_close(p)
+        emit(p, ")")
+        if row == 0 {
+            width = c
+        } else if c != width {
+            fail(
+                row_open.span,
+                text.fmt("this row has {} values, the first has {}", (c, width)),
+                "give every row the same number of values",
+            )
+        }
+        row += 1
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+    (width, tys)
+}
+
+/// An alias after a VALUES source (`AS v` or `v`): its name, else "".  Emitted by the caller.
+fn optional_alias_text(p: &mut Parser) []u8 {
+    let had_as = eat(p, "AS")
+    let a = tok(p)
+    if a.k == Tk.Word and not is_clause(a) {
+        p.pos += 1
+        return a.text
+    }
+    if had_as {
+        fail(
+            a.span,
+            text.concat("expected a name after `AS`, found ", describe_tok(a)),
+            "write `AS name`",
+        )
+    }
+    ""
+}
+
 pub fn from_item(p: &mut Parser, nullable: bool) {
     let t = tok(p)
     if t.k == Tk.Open {
         let next = tok_at(p, 1)
+        if is_word(next, "VALUES") { return values_source(p, nullable) }
         if not (is_word(next, "SELECT") or is_word(next, "WITH")) {
             fail(
                 t.span,
