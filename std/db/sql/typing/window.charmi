@@ -1,0 +1,253 @@
+// std.db.sql.typing.window: windows on the tree: `OVER name`, `OVER (..)`, a SELECT's `WINDOW name AS (..)`,
+// and frames (a module of std.db.sql.typing).  What a window's functions' types depend on is its `Win`: whether
+// it is partitioned, ordered, framed, and whether its frame can hold no row.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.Win
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.quoted
+import std.db.orm.core.scalar
+import std.db.orm.parse.types.settle_kind
+import std.db.orm.parse.types.type_text
+import std.db.orm.parse.window.CURRENT_ROW
+import std.db.orm.parse.window.OFFSET_FOLLOWING
+import std.db.orm.parse.window.OFFSET_PRECEDING
+import std.db.orm.parse.window.Ordering
+import std.db.orm.parse.window.UNBOUNDED_FOLLOWING
+import std.db.orm.parse.window.UNBOUNDED_PRECEDING
+import std.db.orm.parse.window.check_bounds
+import std.db.orm.parse.window.check_range_ordering
+import std.db.orm.parse.window.find_win
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex.same_name
+import std.db.sql.typing.at
+import std.db.sql.typing.expr
+import std.db.sql.typing.first
+import std.db.sql.typing.select
+import std.meta.text
+
+/// The window after OVER (node `n`: a window's `Name` or a `WindowDef`), rendered.
+pub fn over(p: &mut Parser, t: Ast, n: usize) Win {
+    if t.kind(n) != NodeKind.Name { return spec(p, t, n, "") }
+    let w = find_win(p, first(t, n))
+    emit(p, quoted(w.name))
+    w
+}
+
+/// `( [base] [PARTITION BY ..] [ORDER BY ..] [frame] )` (node `n`): a window named `name` ("" when written in
+/// place).  `base` is a named window this one extends (SQLite: it adds what the base lacks, never a frame).
+pub fn spec(p: &mut Parser, t: Ast, n: usize, name: []u8) Win {
+    emit(p, "(")
+    let saved_windows = p.no_windows
+    let saved_expect = p.expect
+    p.no_windows = "a window's definition"
+    p.expect = None
+    var w = Win { name: name, span: at(t, n), partitioned: false, ordered: false, framed: false, may_be_empty: false }
+    var parts: usize = 0
+    let base = t.kid(n, ast.WIN_BASE)
+    if base != NONE {
+        base_window(p, t, base, &mut w)
+        parts += 1
+    }
+    let partition = t.kid(n, ast.WIN_PARTITION)
+    if partition != NONE {
+        part_head(p, t, partition, "PARTITION", w.partitioned, parts)
+        expr_list(p, t, partition)
+        w.partitioned = true
+        parts += 1
+    }
+    var ordering = Ordering { terms: if w.ordered { 1 } else { 0 }, first: UNTYPED }
+    let order = t.kid(n, ast.WIN_ORDER)
+    if order != NONE {
+        part_head(p, t, order, "ORDER", w.ordered, parts)
+        let r = select.order_terms(p, t, order)
+        ordering = Ordering { terms: r.0, first: r.1 }
+        w.ordered = true
+        parts += 1
+    }
+    let frm = t.kid(n, ast.WIN_FRAME)
+    if frm != NONE {
+        if parts > 0 { emit(p, " ") }
+        w.framed = true
+        w.may_be_empty = frame(p, t, frm, w.ordered, ordering)
+    }
+    emit(p, ")")
+    p.no_windows = saved_windows
+    p.expect = saved_expect
+    w
+}
+
+/// The named window a window builds on (`OVER (w ORDER BY ..)`), copied into `w`.
+fn base_window(p: &mut Parser, t: Ast, b: usize, w: &mut Win) {
+    let base = find_win(p, first(t, b))
+    if base.framed {
+        fail(
+            at(t, b),
+            cat("window `", base.name, "` has a frame, so no window can build on it"),
+            "define the base without ROWS / RANGE / GROUPS, and put the frame in this window",
+        )
+    }
+    emit(p, quoted(base.name))
+    w.partitioned = base.partitioned
+    w.ordered = base.ordered
+}
+
+/// `<word> BY` of a window, not already given by its base, after `parts` earlier parts.
+fn part_head(p: &mut Parser, t: Ast, list: usize, word: []u8, given: bool, parts: usize) {
+    if given {
+        fail(
+            t.toks[t.at(list).tok - 2].span,
+            cat("the window this one builds on already has ", word, " BY"),
+            cat("write ", word, " BY in one of the two"),
+        )
+    }
+    emit(p, cat(if parts > 0 { " " } else { "" }, word, " BY "))
+}
+
+/// `e, ..` of a PARTITION BY.
+fn expr_list(p: &mut Parser, t: Ast, head: usize) {
+    for (i, e) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let _ = expr.expect_expr(p, t, e, None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+
+/// `ROWS | RANGE | GROUPS ..` (node `n`): whether the frame can hold no row (it can leave out the current row).
+fn frame(p: &mut Parser, t: Ast, n: usize, ordered: bool, ordering: Ordering) bool {
+    let mode = first(t, n)
+    emit(p, cat(mode.up, " ", ""))
+    if t.at(n).op == Op.Groups and not ordered {
+        fail(
+            mode.span,
+            "a GROUPS frame counts the ORDER BY's groups of equal rows, and this window has no ORDER BY",
+            "add `ORDER BY ..` before GROUPS, or count rows with ROWS",
+        )
+    }
+    let s = t.kid(n, ast.FRAME_START)
+    let e = t.kid(n, ast.FRAME_END)
+    var end = CURRENT_ROW
+    var end_at = at(t, s)
+    if e != NONE {
+        emit(p, "BETWEEN ")
+    }
+    let start = bound(p, t, s, n, ordering)
+    if e != NONE {
+        emit(p, " AND ")
+        end_at = at(t, e)
+        end = bound(p, t, e, n, ordering)
+    } else if start > CURRENT_ROW {
+        fail(
+            at(t, s),
+            "a frame with one bound runs from it to the current row, so it cannot start after the current row",
+            "write `BETWEEN CURRENT ROW AND 2 FOLLOWING`",
+        )
+    }
+    check_bounds(start, at(t, s), end, end_at)
+    let excludes_current = frame_exclude(p, t, n)
+    excludes_current or start > CURRENT_ROW or end < CURRENT_ROW
+}
+
+/// The EXCLUDE of frame `n`, rendered: whether it leaves out the current row.
+fn frame_exclude(p: &mut Parser, t: Ast, n: usize) bool {
+    if t.has(n, ast.EXCLUDE_NO_OTHERS) { emit(p, " EXCLUDE NO OTHERS") }
+    if t.has(n, ast.EXCLUDE_TIES) { emit(p, " EXCLUDE TIES") }
+    if t.has(n, ast.EXCLUDE_CURRENT_ROW) {
+        emit(p, " EXCLUDE CURRENT ROW")
+        return true
+    }
+    if t.has(n, ast.EXCLUDE_GROUP) {
+        emit(p, " EXCLUDE GROUP")
+        return true
+    }
+    false
+}
+
+/// Bound `b` of frame `frm`, rendered; its place (`UNBOUNDED_PRECEDING` .. `UNBOUNDED_FOLLOWING`).
+fn bound(p: &mut Parser, t: Ast, b: usize, frm: usize, ordering: Ordering) usize {
+    match t.at(b).op {
+        .UnboundedPreceding => {
+            emit(p, "UNBOUNDED PRECEDING")
+            UNBOUNDED_PRECEDING
+        },
+        .UnboundedFollowing => {
+            emit(p, "UNBOUNDED FOLLOWING")
+            UNBOUNDED_FOLLOWING
+        },
+        .CurrentRow => {
+            emit(p, "CURRENT ROW")
+            CURRENT_ROW
+        },
+        .Preceding => {
+            frame_offset(p, t, b, frm, ordering)
+            emit(p, " PRECEDING")
+            OFFSET_PRECEDING
+        },
+        _ => {
+            frame_offset(p, t, b, frm, ordering)
+            emit(p, " FOLLOWING")
+            OFFSET_FOLLOWING
+        },
+    }
+}
+
+/// A frame's offset (`2` of `2 PRECEDING`): a whole number of rows (ROWS, GROUPS) or a measure of the one
+/// ORDER BY value (RANGE).
+fn frame_offset(p: &mut Parser, t: Ast, b: usize, frm: usize, ordering: Ordering) {
+    let v_node = t.kid(b, ast.KID)
+    let tk = first(t, v_node)
+    let mode = first(t, frm)
+    if t.kind(v_node) == NodeKind.Unary and t.at(v_node).op == Op.Neg {
+        fail(tk.span, "a frame's offset is not negative", "write `n PRECEDING` for rows before, `n FOLLOWING` after")
+    }
+    let range = t.at(frm).op == Op.Range
+    if range { check_range_ordering(p, tk, ordering) }
+    let kind = if range and ordering.first.kind == Kind.Real { Kind.Real } else { Kind.Int }
+    let v = expr.expect_expr(p, t, v_node, Some(scalar(kind)))
+    settle_kind(p, v, kind)
+    if v.kind == Kind.Text or not range and v.kind == Kind.Real {
+        fail(
+            tk.span,
+            cat("a ", mode.up, text.concat(" frame's offset is a whole number of rows, and this is ", type_text(p, v))),
+            "write a number: `2 PRECEDING`",
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WINDOW
+
+/// `WINDOW name AS (..), ..` (the first `NamedWindow`): the SELECT's named windows into `p.wins`; its SQL.
+pub fn window_clause(p: &mut Parser, t: Ast, head: usize) []u8 {
+    let saved = p.sql
+    p.sql = " WINDOW "
+    for (i, nw) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let name = first(t, t.kid(nw, ast.KID))
+        for k in p.win_first..p.nwins {
+            if same_name(p.wins[k].name, name.text) {
+                fail(name.span, cat("window `", name.text, "` is defined twice"), "give one of them another name")
+            }
+        }
+        emit(p, cat(quoted(name.text), " AS ", ""))
+        let w = spec(p, t, t.kid(nw, ast.WIN_DEF), name.text)
+        if p.nwins >= core.MAX_WINS { fail(name.span, "too many named windows in one statement", "") }
+        p.wins[p.nwins] = w
+        p.nwins += 1
+    }
+    let clause = p.sql
+    p.sql = saved
+    clause
+}

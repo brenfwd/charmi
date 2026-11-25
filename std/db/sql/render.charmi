@@ -1,0 +1,194 @@
+// std.db.sql.render: the canonical SQL of a tree's leaves and operators (docs/design/sql-compiler.md "Layers"):
+// numbers without Charmi's suffixes, Charmi strings as SQL text, `$` parameters as the dialect's numbered
+// placeholders, operators by their dialect spelling and typed by the dialect's operator table, type names.
+// The typing walk (std.db.sql.typing) renders each node through these as it types it.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Param
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.parse.types.settle_kind
+import std.db.sql.ast.Ast
+import std.db.sql.ast.Op
+import std.db.sql.dialect
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.is_word
+import std.db.sql.signature
+import std.db.sql.signature.Nulls
+import std.db.sql.signature.OpSig
+import std.db.sql.signature.Rule
+import std.db.sql.sqlite
+import std.meta.text
+
+/// A number token as SQL: Charmi's `_` separators and type suffix (`5i64`, `1_000`) are dropped.
+pub fn number(tk: Tok) []u8 { core.number_sql(tk) }
+
+/// The text literal node `n` as SQL.  A `""` inside one is SQL's escaped quote: the lexer reads `"say ""hi"""`
+/// as the adjacent literals `"say "`, `"hi"` and `""`, which join with a `"` between them.
+pub fn string(t: Ast, n: usize) []u8 {
+    let node = t.at(n)
+    var lit = core.sql_string(t.toks[node.tok])
+    for i in node.tok + 1..node.end {
+        let more = core.sql_string(t.toks[i])
+        lit = text.concat(lit[0..lit.len - 1], text.concat("\"", more[1..more.len]))
+    }
+    lit
+}
+
+// ---------------------------------------------------------------------------
+// Parameters
+
+/// `$name`, `$a.b` or `$( expr )` (node `n`, at its `$`): a placeholder bound to the caller's value, typed by
+/// where it goes (`p.expect`) or later by what it meets.
+pub fn param(p: &mut Parser, t: Ast, n: usize) Ty {
+    let node = t.at(n)
+    let code_at = t.toks[node.tok + 1]
+    var code = quote {}
+    var name: []u8 = ""
+    if code_at.k == Tk.Open {
+        code = match code_at.tree { .Group(g) => g.tokens, .Token(_) => code }
+    } else {
+        for i in node.tok + 1..node.end {
+            code.push(t.toks[i].tree)
+            name = text.concat(name, t.toks[i].text)
+        }
+    }
+    let i = add_param(p, code, name, code_at.span, expected_type(p))
+    emit(p, dialect.placeholder(sqlite.DIALECT, p.params[i].slot + 1))
+    Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i) }
+}
+
+/// The type a parameter read here takes: where it goes, when that is a type.
+fn expected_type(p: &Parser) Ty {
+    let e = p.expect ?? return UNTYPED
+    if e.kind == Kind.Any or e.kind == Kind.Null { return UNTYPED }
+    Ty { kind: e.kind, nullable: e.nullable, column: e.column, param: None }
+}
+
+/// Records a parameter of type `ty`, bound to one placeholder; its index.
+pub fn add_param(p: &mut Parser, code: Tokens, name: []u8, at: Span, ty: Ty) usize {
+    if p.nparams >= core.MAX_PARAMS {
+        fail(
+            at,
+            text.fmt("too many parameters (at most {})", core.MAX_PARAMS),
+            "bind a struct and read its fields in Charmi",
+        )
+    }
+    p.params[p.nparams] = Param {
+        code: code,
+        ty: ty,
+        span: at,
+        slot: p.nslots,
+        patch: false,
+        list: false,
+        coalesced: false,
+        stored: None,
+        name: name,
+        null_tested: false,
+    }
+    p.nparams += 1
+    p.nslots += 1
+    p.nparams - 1
+}
+
+// ---------------------------------------------------------------------------
+// Operators the dialect's table types
+
+/// How operator `op` (one without a rule of the core's) is spelt.
+pub fn op_sql(op: Op) []u8 {
+    match op {
+        .BitAnd => "&",
+        .BitOr => "|",
+        .Shl => "<<",
+        .Shr => ">>",
+        .Arrow => "->",
+        .Arrow2 => "->>",
+        .Regexp => "REGEXP",
+        .Match => "MATCH",
+        _ => "?",
+    }
+}
+
+/// The dialect's operator spelt `spelling` with `operands` operands (written at `at`).
+pub fn operator(spelling: []u8, operands: usize, at: Tok) OpSig {
+    let d = sqlite.DIALECT
+    dialect.operator(d, spelling, operands) ??
+        fail(
+            at.span,
+            cat("`", spelling, cat("` is not an operator of ", d.name, "")),
+            "write it with the dialect's functions",
+        )
+}
+
+/// The kind operand `i` of `sig` takes (its pattern letter), as an expectation for a parameter there.
+pub fn operand_expect(sig: OpSig, i: usize) ?Ty {
+    let k = operand_kind(sig, i)
+    if k == Kind.Any { None } else { Some(core.scalar(k)) }
+}
+
+fn operand_kind(sig: OpSig, i: usize) Kind {
+    // The pattern's last letter stands for the operands after it.
+    var c = b'A'
+    for (j, letter) in sig.args.enumerate() { if j <= i { c = letter } }
+    match c {
+        b'T' => Kind.Text,
+        b'I' => Kind.Int,
+        _ => Kind.Any,
+    }
+}
+
+/// An untyped parameter as operand `i` of `sig` takes the kind its pattern names.
+pub fn settle_operand(p: &mut Parser, sig: OpSig, i: usize, ty: Ty) {
+    let k = operand_kind(sig, i)
+    if k != Kind.Any { settle_kind(p, ty, k) }
+}
+
+/// The result of `sig` whose operands may be NULL (`any`; `first`: the first may be).
+pub fn operator_type(sig: OpSig, any: bool, first: bool) Ty {
+    let nullable = match sig.nulls {
+        .Args => any,
+        .First => first,
+        .Always => true,
+        .Never => false,
+    }
+    let kind = if sig.rule == Rule.Fixed { sig.kind } else { Kind.Any }
+    Ty { kind: kind, nullable: nullable, column: None, param: None }
+}
+
+// ---------------------------------------------------------------------------
+// Type names
+
+/// A `TypeName` node as SQL: its words upper-case, `(10, 2)` attached (`DECIMAL(10, 2)`).
+pub fn type_name(t: Ast, n: usize) []u8 {
+    let node = t.at(n)
+    var out: []u8 = ""
+    for i in node.tok..node.end {
+        let tk = t.toks[i]
+        let piece = if tk.k == Tk.Word { tk.up } else if tk.k == Tk.Int or tk.k == Tk.Real { number(tk) } else { tk.text }
+        let glued = i == node.tok or tk.k == Tk.Open or tk.k == Tk.Close or t.toks[i - 1].k == Tk.Open or lex.is_punct(tk, ",")
+        out = text.concat(out, text.concat(if glued { "" } else { " " }, piece))
+    }
+    out
+}
+
+/// The kind a CAST to type node `n` gives: INTEGER, REAL and TEXT by name, any other by the dialect's
+/// affinity rules (NUMERIC and an unknown name: decided at run time).
+pub fn cast_kind(t: Ast, n: usize) Kind {
+    let node = t.at(n)
+    let w = t.toks[node.tok]
+    if node.end == node.tok + 1 {
+        if is_word(w, "INTEGER") or is_word(w, "INT") or is_word(w, "BIGINT") { return Kind.Int }
+        if is_word(w, "REAL") or is_word(w, "FLOAT") or is_word(w, "DOUBLE") or is_word(w, "NUMERIC") {
+            return Kind.Real
+        }
+        if is_word(w, "TEXT") { return Kind.Text }
+    }
+    signature.kind_of(dialect.affinity(sqlite.DIALECT, w.up))
+}

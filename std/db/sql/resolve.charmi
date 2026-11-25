@@ -1,0 +1,377 @@
+// std.db.sql.resolve: names on a SELECT's tree (docs/design/sql-compiler.md "Layers"): WITH's CTEs, the FROM
+// scopes (tables, views, CTEs, subqueries, table functions, SQLite's own tables; joins, with the columns a
+// USING or NATURAL join merges) and the column references bound through them.  An unknown name fails here, at
+// its token, with did-you-mean.  The scopes are std.db.orm.core's (`Parser.scope`, `rels`, `cols`).
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.add_col
+import std.db.orm.core.add_rel
+import std.db.orm.core.cat
+import std.db.orm.core.col_at
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.core.quoted
+import std.db.orm.core.scalar
+import std.db.orm.parse.names.column_key
+import std.db.orm.parse.names.entry_col
+import std.db.orm.parse.names.find_alias
+import std.db.orm.parse.names.min_len
+import std.db.orm.parse.names.qualified_entry
+import std.db.orm.parse.names.rel_names
+import std.db.orm.parse.names.unknown_column
+import std.db.orm.parse.names.unqualified_entry
+import std.db.orm.parse.names.use_alias
+import std.db.orm.parse.names.use_col
+import std.db.orm.parse.select.System
+import std.db.orm.parse.select.find_rel
+import std.db.orm.parse.select.find_system
+import std.db.orm.parse.select.push_entry
+import std.db.orm.parse.types.settle_kind
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex
+import std.db.sql.lex.Tok
+import std.db.sql.lex.did_you_mean
+import std.db.sql.lex.same_name
+import std.db.sql.typing.at
+import std.db.sql.typing.expr
+import std.db.sql.typing.first
+import std.db.sql.typing.name_of
+import std.db.sql.typing.select
+import std.meta.text
+
+// ---------------------------------------------------------------------------
+// Columns
+
+/// Column reference `n` (`name`, `table.name` or `schema.table.name`), rendered; its type.  An unqualified name
+/// is looked up in the innermost SELECT that has it, and must be in one of its FROM entries only (a column a
+/// USING or NATURAL join merged counts once).
+pub fn column_ref(p: &mut Parser, t: Ast, n: usize) Ty {
+    let col = first(t, t.kid(n, ast.KID))
+    let table = t.kid(n, ast.TABLE)
+    if table != NONE {
+        let tt = first(t, table)
+        let e = qualified_entry(p, tt)
+        let i = entry_col(p, e, col.text) ?? {
+            let r = p.scope[e].rel
+            let names = rel_names(p, r)
+            fail(
+                col.span,
+                cat("`", tt.text, cat("` has no column `", col.text, "`")),
+                did_you_mean(col.text, names[0..min_len(p.rels[r].count, 64)]),
+            )
+        }
+        return use_col(p, e, i)
+    }
+    if p.alias_first_choice {
+        if find_alias(p, col.text) is Some(o) { return use_alias(p, o) }
+    }
+    if unqualified_entry(p, col) is Some(e) { return use_col(p, e, entry_col(p, e, col.text) ?? 0) }
+    if find_alias(p, col.text) is Some(o) { return use_alias(p, o) }
+    unknown_column(p, col)
+}
+
+// ---------------------------------------------------------------------------
+// WITH
+
+/// `WITH [RECURSIVE] name [(cols)] AS (select), ..` (node `n`), rendered with a space after it.
+pub fn with_clause(p: &mut Parser, t: Ast, n: usize) {
+    emit(p, "WITH ")
+    if t.has(n, ast.RECURSIVE) { emit(p, "RECURSIVE ") }
+    for (i, c) in t.items(t.kid(n, ast.KID)).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        cte(p, t, c)
+    }
+    emit(p, " ")
+}
+
+/// One CTE: its relation, whose columns its body's first SELECT gives (a recursive one reads itself after).
+fn cte(p: &mut Parser, t: Ast, c: usize) {
+    let name = first(t, t.kid(c, ast.CTE_NAME))
+    let r = add_rel(p, name.text, None)
+    p.rels[r].pending = true
+    emit(p, quoted(name.text))
+    let cols = t.kid(c, ast.CTE_COLS)
+    if cols != NONE {
+        emit(p, "(")
+        for (i, col) in t.items(cols).enumerate() {
+            if i > 0 { emit(p, ", ") }
+            let tk = first(t, col)
+            emit(p, quoted(tk.text))
+            add_col(p, r, tk.text, UNTYPED, tk.span)
+        }
+        emit(p, ")")
+    }
+    emit(p, " AS ")
+    if t.has(c, ast.NOT_MATERIALIZED) { emit(p, "NOT MATERIALIZED ") }
+    if t.has(c, ast.MATERIALIZED) { emit(p, "MATERIALIZED ") }
+    emit(p, "(")
+    let defining = p.defining
+    let defining_level = p.defining_level
+    p.defining = Some(r)
+    p.defining_level = p.level
+    let body = select.nested(p, t, t.kid(c, ast.CTE_BODY))
+    p.nouts = body.0
+    p.defining = defining
+    p.defining_level = defining_level
+    emit(p, ")")
+}
+
+// ---------------------------------------------------------------------------
+// FROM
+
+/// ` FROM item, ..` (the first item `head`, the rest chained with their joins): the entries in scope.
+pub fn from_clause(p: &mut Parser, t: Ast, head: usize) {
+    emit(p, " FROM ")
+    from_items(p, t, head)
+}
+
+fn from_items(p: &mut Parser, t: Ast, head: usize) {
+    for (i, item) in t.items(head).enumerate() {
+        if i == 0 {
+            from_item(p, t, item, false)
+        } else {
+            joined_item(p, t, item)
+        }
+    }
+}
+
+/// An item after the first, with its join and its ON, USING or NATURAL.
+fn joined_item(p: &mut Parser, t: Ast, item: usize) {
+    let node = t.at(item)
+    let op = node.op
+    if op == Op.Comma {
+        emit(p, ", ")
+    } else {
+        emit(p, text.concat(if t.has(item, ast.NATURAL) { " NATURAL" } else { "" }, join_sql(op)))
+    }
+    // RIGHT and FULL keep unmatched rows of the tables so far; LEFT and FULL, of the new one.
+    if op == Op.Right or op == Op.Full { mark_scope_nullable(p) }
+    let mark = p.nscope
+    from_item(p, t, item, op == Op.Left or op == Op.Full)
+    let on = node.kids[ast.FROM_ON]
+    if on != NONE {
+        emit(p, " ON ")
+        let saved = p.no_aggregates
+        p.no_aggregates = "ON"
+        let _ = expr.condition(p, t, on)
+        p.no_aggregates = saved
+    }
+    let using = node.kids[ast.FROM_USING]
+    if using != NONE { using_clause(p, t, using, mark) }
+    if t.has(item, ast.NATURAL) { natural_merge(p, mark) }
+}
+
+/// The words of a join before its item: ` JOIN`, ` LEFT JOIN`, ..
+fn join_sql(op: Op) []u8 {
+    match op {
+        .Left => " LEFT JOIN ",
+        .Right => " RIGHT JOIN ",
+        .Full => " FULL JOIN ",
+        .Cross => " CROSS JOIN ",
+        _ => " JOIN ",
+    }
+}
+
+/// The tables of this query's FROM before a RIGHT or FULL join may now have no row.
+fn mark_scope_nullable(p: &mut Parser) {
+    for e in 0..p.nscope { if p.scope[e].level == p.level { p.scope[e].nullable = true } }
+}
+
+fn from_item(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
+    match t.kind(item) {
+        .TableRef => table_item(p, t, item, nullable),
+        .TableFn => table_function(p, t, item, nullable),
+        .SubqueryFrom => subquery_item(p, t, item, nullable),
+        _ => {
+            emit(p, "(")
+            from_items(p, t, t.kid(item, ast.KID))
+            emit(p, ")")
+        },
+    }
+}
+
+/// `[schema.]table [[AS] alias] [INDEXED BY i | NOT INDEXED]`: a CTE, one of SQLite's tables, or a table or
+/// view of the schema.
+fn table_item(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
+    let name = first(t, t.kid(item, ast.KID))
+    let schema = t.kid(item, ast.SCHEMA)
+    if schema != NONE { emit(p, text.concat(quoted(first(t, schema).text), ".")) }
+    if find_system(name) is Some(sys) {
+        if sys.arg {
+            let lower = lex.lower(name.up)
+            fail(name.span, cat("`", lower, "` takes an argument"), cat("write `", lower, "(\"table\")`"))
+        }
+        emit(p, lex.lower(name.up))
+        return system_rel(p, t, item, sys, nullable)
+    }
+    let rel = find_rel(p, name)
+    emit(p, quoted(p.rels[rel].name))
+    let alias = item_alias(p, t, item, name.text)
+    let index = t.kid(item, ast.INDEXED)
+    if index != NONE { emit(p, text.concat(" INDEXED BY ", quoted(first(t, index).text))) }
+    if t.has(item, ast.NOT_INDEXED) { emit(p, " NOT INDEXED") }
+    push_entry(p, rel, alias, nullable, false, name.span)
+}
+
+/// A FROM item's alias, rendered ` AS "a"` unless it is `fallback`; `fallback` when there is none.
+fn item_alias(p: &mut Parser, t: Ast, item: usize, fallback: []u8) []u8 {
+    let a = t.kid(item, ast.ALIAS)
+    if a == NONE { return fallback }
+    let alias = name_of(t, a)
+    if not same_name(alias, fallback) { emit(p, text.concat(" AS ", quoted(alias))) }
+    alias
+}
+
+/// `( select ) [AS a]` and `( VALUES .. ) [AS a]`: a relation of the subquery's result columns.
+fn subquery_item(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
+    emit(p, "(")
+    let r = select.nested(p, t, t.kid(item, ast.KID))
+    emit(p, ")")
+    let rel = add_rel(p, "", None)
+    for i in r.0..r.0 + r.1 { add_col(p, rel, p.outs[i].name, p.outs[i].ty, p.outs[i].span) }
+    p.nouts = r.0
+    let alias = item_alias(p, t, item, "")
+    push_entry(p, rel, alias, nullable, false, at(t, item))
+}
+
+/// `json_each(json [, path])`, `json_tree(..)` or a `pragma_*(..)` table of SQLite's: rows of a function.
+fn table_function(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
+    let name = first(t, t.kid(item, ast.KID))
+    let lower = lex.lower(name.up)
+    if find_system(name) is Some(sys) {
+        if not sys.arg {
+            fail(name.span, cat("`", lower, "` takes no argument"), cat("write `", lower, "` alone"))
+        }
+        text_args(p, t, item, lower)
+        return system_rel(p, t, item, sys, nullable)
+    }
+    if not (lex.is_word(name, "JSON_EACH") or lex.is_word(name, "JSON_TREE")) {
+        fail(
+            name.span,
+            cat("unknown table-valued function `", name.text, "`"),
+            "FROM takes json_each(..), json_tree(..) and the pragma functions (pragma_table_info(..), ..)",
+        )
+    }
+    text_args(p, t, item, lower)
+    let rel = add_rel(p, lower, None)
+    json_columns(p, rel, name.span)
+    let alias = item_alias(p, t, item, lower)
+    push_entry(p, rel, alias, nullable, false, name.span)
+}
+
+/// `name(a, ..)` of a table function: its arguments, text.
+fn text_args(p: &mut Parser, t: Ast, item: usize, name: []u8) {
+    emit(p, text.concat(name, "("))
+    for (i, a) in t.items(t.kid(item, ast.ARGS)).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let v = expr.expect_expr(p, t, a, None)
+        settle_kind(p, v, Kind.Text)
+    }
+    emit(p, ")")
+}
+
+/// The columns of json_each and json_tree.
+fn json_columns(p: &mut Parser, rel: usize, at: Span) {
+    let any = Ty { kind: Kind.Any, nullable: true, column: None, param: None }
+    add_col(p, rel, "key", any, at)
+    add_col(p, rel, "value", any, at)
+    add_col(p, rel, "type", scalar(Kind.Text), at)
+    add_col(p, rel, "atom", any, at)
+    add_col(p, rel, "id", scalar(Kind.Int), at)
+    add_col(p, rel, "parent", Ty { kind: Kind.Int, nullable: true, column: None, param: None }, at)
+    add_col(p, rel, "fullkey", scalar(Kind.Text), at)
+    add_col(p, rel, "path", scalar(Kind.Text), at)
+}
+
+/// The relation of a table SQLite keeps, its name already rendered: its columns, an optional alias, the entry.
+fn system_rel(p: &mut Parser, t: Ast, item: usize, sys: System, nullable: bool) {
+    let name = first(t, t.kid(item, ast.KID))
+    let lower = lex.lower(sys.name)
+    let rel = add_rel(p, lower, None)
+    for c in sys.cols {
+        add_col(p, rel, c.name, Ty { kind: c.kind, nullable: c.nullable, column: None, param: None }, name.span)
+    }
+    let alias = item_alias(p, t, item, lower)
+    push_entry(p, rel, alias, nullable, false, name.span)
+}
+
+// ---------------------------------------------------------------------------
+// USING and NATURAL
+
+/// ` USING (a, ..)`: each column on both sides; the joined item's copy is merged into the earlier one.
+fn using_clause(p: &mut Parser, t: Ast, head: usize, mark: usize) {
+    emit(p, " USING (")
+    for (i, c) in t.items(head).enumerate() {
+        if i > 0 { emit(p, ", ") }
+        let name = first(t, c)
+        emit(p, quoted(name.text))
+        let right = joined_column(p, mark, name)
+        if earlier_column(p, mark, name.text).is_none() {
+            fail(
+                name.span,
+                cat("`", name.text, "` is not a column of the tables before the join"),
+                "USING names a column both sides have; join ON a condition instead",
+            )
+        }
+        hide(p, right)
+    }
+    emit(p, ")")
+}
+
+/// The column `name` of the item joined at entry `mark`: its column key.
+fn joined_column(p: &Parser, mark: usize, name: Tok) usize {
+    let i = entry_col(p, mark, name.text) ?? {
+        let r = p.scope[mark].rel
+        let names = rel_names(p, r)
+        fail(
+            name.span,
+            cat("the joined table has no column `", name.text, "`"),
+            did_you_mean(name.text, names[0..min_len(p.rels[r].count, 64)]),
+        )
+    }
+    column_key(mark, i)
+}
+
+/// An entry of this SELECT before `mark` with a column `name` it shows.
+fn earlier_column(p: &Parser, mark: usize, name: []u8) ?usize {
+    for e in 0..mark {
+        if p.scope[e].level != p.level { continue }
+        if entry_col(p, e, name) is Some(i) {
+            if not core.is_hidden(p, column_key(e, i)) { return Some(e) }
+        }
+    }
+    None
+}
+
+/// NATURAL: every column of the joined item that an earlier item has is merged into it.
+fn natural_merge(p: &mut Parser, mark: usize) {
+    let r = p.rels[p.scope[mark].rel]
+    for i in r.first..r.first + r.count {
+        if earlier_column(p, mark, col_at(p, i).name).is_some() { hide(p, column_key(mark, i)) }
+    }
+}
+
+fn hide(p: &mut Parser, key: usize) {
+    if p.nhidden >= core.MAX_REFS { fail(p.start.span, "too many columns merged by USING or NATURAL", "") }
+    p.hidden[p.nhidden] = key
+    p.nhidden += 1
+}
+
+// ---------------------------------------------------------------------------
+// IN table
+
+/// `IN table` or `IN function(..)` (node `n`), rendered.
+pub fn in_table(p: &mut Parser, t: Ast, n: usize) {
+    let name = first(t, t.kid(n, ast.KID))
+    if t.kind(n) == NodeKind.TableFn { return text_args(p, t, n, lex.lower(name.up)) }
+    let rel = find_rel(p, name)
+    emit(p, quoted(p.rels[rel].name))
+}

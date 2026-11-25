@@ -1,0 +1,119 @@
+// std.db.orm's SELECT checker on the tree (docs/design/sql-compiler.md, unit 3): the constructs the degraded path
+// only rendered (USING, NATURAL, bitwise and JSON operators, a JOIN without ON, `LIMIT a, b`, a CAST to any type
+// name, `x NOTNULL`, a string alias) are resolved and typed, so a statement that uses them may also hold the
+// forms that need types (`IN $list`) and fills non-optional fields.  The expected rows are Python sqlite3's
+// run of the same SQL.
+// expect-output:
+// using in [{"name":"Milk","cname":"Dairy"},{"name":"Brie","cname":"Cheese"}]
+// natural [{"id":1,"name":"Food","parent_id":null,"n":1}]
+// shift 1 4, 2 8
+// alias [{"total":8}]
+// cast [{"q":"1"},{"q":"1"}]
+// cross [{"n":14}]
+// notnull [{"name":"Gouda"}]
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.json
+import std.str.String
+
+pub const Category = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    @orm.references(table = "categories") pub parent_id: ?i64,
+}
+pub const Product = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub name: []u8,
+    @orm.references(table = "categories") pub category_id: i64,
+    pub price: f64,
+    @orm.default("'[]'") pub tags: []u8,
+    pub discontinued: ?[]u8,
+}
+pub const Order = struct {
+    @orm.primary_key pub id: i64,
+    @orm.references(table = "products") pub product_id: i64,
+    pub qty: i64,
+    pub day: []u8,
+    pub customer: []u8,
+}
+/// A table that shares `id` and `name` with categories, for NATURAL JOIN.
+pub const Label = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub n: i64,
+}
+pub const Schema = struct {
+    pub categories: Category,
+    pub products: Product,
+    pub orders: Order,
+    pub labels: Label,
+}
+pub const Db = orm.Database(Schema, sqlite.Driver)
+pub const SEED =
+    \\INSERT INTO categories VALUES (1,'Food',NULL),(2,'Dairy',1),(3,'Cheese',2),(4,'Hard cheese',3),(5,'Drinks',NULL),(6,'Juice',5),(7,'Produce',1);
+    \\INSERT INTO products VALUES
+    \\ (1,'Milk',2,1.5,'["fresh","cold"]',NULL),(2,'Cheddar',4,6.25,'["aged","cold"]',NULL),(3,'Brie',3,7.0,'["soft"]',NULL),
+    \\ (4,'Orange juice',6,3.0,'["cold","breakfast"]',NULL),(5,'Apples',7,2.2,'[]',NULL),(6,'Gouda',4,5.5,'["aged"]','2026-01-01'),
+    \\ (7,'Water',5,0.9,'[]',NULL),(8,'Yogurt',2,1.1,'["cold"]',NULL);
+    \\INSERT INTO orders (product_id, qty, day, customer) VALUES
+    \\ (1,2,'2026-11-01','ada'),(1,1,'2026-11-02','bob'),(2,1,'2026-11-02','ada'),(7,12,'2026-11-08','dee');
+    \\INSERT INTO labels VALUES (1,'Food',1),(2,'Milk',2);
+
+fn show(comptime R: type, env: &Env, name: []u8, rows: &orm.Rows(R)) !void {
+    defer let text = json.to_bytes(orm.Rows(R), env.allocator(), rows)?
+    env.println("{} {}", name, text.as_slice())
+    Ok()
+}
+
+const Using = struct { pub name: String, pub cname: String }
+const Natural = struct { pub id: i64, pub name: String, pub parent_id: ?i64, pub n: i64 }
+const Total = struct { pub total: i64 }
+const Q = struct { pub q: String }
+const N = struct { pub n: i64 }
+const Name = struct { pub name: String }
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var d = Db.open(env.allocator(), ":memory:")?
+    defer d.close()
+    d.create_tables()?
+    d.exec_sql(SEED)?
+    {
+        let ids: []i64 = &[1, 3]
+        defer let rows = d.query_as(Using, {
+            WITH c(category_id, cname) AS (SELECT id, name FROM categories)
+            SELECT name, cname FROM products JOIN c USING (category_id) WHERE products.id IN $ids
+            ORDER BY products.id
+        })?
+        show(Using, &env, "using in", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Natural, { SELECT * FROM categories NATURAL JOIN labels })?
+        show(Natural, &env, "natural", &rows)?
+    }
+    {
+        // A row the macro makes: `x4` is an `i64`, typed from the operator's table.
+        defer let rows = d.query { SELECT id, id << 2 AS x4 FROM products JOIN labels USING (id) ORDER BY id }?
+        let s = rows.as_slice()
+        let x4: i64 = s[1].x4
+        env.println("shift {} {}, {} {}", s[0].id, s[0].x4, s[1].id, x4)
+    }
+    {
+        defer let rows = d.query_as(Total, { SELECT count(*) AS "total" FROM products })?
+        show(Total, &env, "alias", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Q, { SELECT CAST(qty AS VARCHAR(10)) AS q FROM orders ORDER BY id LIMIT 1, 2 })?
+        show(Q, &env, "cast", &rows)?
+    }
+    {
+        defer let rows = d.query_as(N, { SELECT count(*) AS n FROM categories JOIN labels })?
+        show(N, &env, "cross", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Name, { SELECT name FROM products WHERE discontinued NOTNULL })?
+        show(Name, &env, "notnull", &rows)?
+    }
+    Ok()
+}
