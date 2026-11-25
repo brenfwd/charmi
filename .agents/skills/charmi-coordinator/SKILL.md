@@ -156,8 +156,8 @@ Implementation: `tools/coord/queue_runner.py` (batches), `fast_lane.py` (fast pa
 - **A lane that is DONE is queued at once:** `./x queue add <branch> --tests "<GATE_TESTS>"` (the lane does it; add
   it yourself if it did not).  `add` classifies it: **gated** when `git diff origin/<trunk>...<tip>` touches charmc/,
   bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports (computed from charmc's
-  imports, cached), else **fast**.  A gated lane runs the affected smoke first (`./ci.sh --smoke --affected`, 3 to 8
-  min: `add` in the background; `--no-smoke` skips it); a fast lane does not (its path runs the same checks).
+  imports, cached), else **fast**.  `add` enqueues at once for every class: no smoke
+  (it needs the gate slots a batch holds; the batch's own stages are the check); `--smoke` opts in.
   `./x queue list` shows each pending lane's class.
 - **Fast path** (a thread of the runner, worktree `charmi-queue-fast`, never behind a batch): merge onto the trunk,
   fmt/regen drift folded into the merge, `./x preflight`, the lane's `--tests`, push to the trunk (`--no-ff`, one

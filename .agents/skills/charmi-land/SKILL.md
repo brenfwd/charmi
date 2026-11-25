@@ -31,8 +31,8 @@ description: >-
 8. Queue it: `./x queue add <branch> --tests "<GATE_TESTS>"` (it prints the lane's path).  A **fast** lane (nothing
    charmc compiles: not charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml or a std module charmc imports) is
    merged onto the trunk with its fmt/regen drift, runs preflight and GATE_TESTS, and lands alone in minutes;
-   master-ci then runs on the trunk and reverts it if it turns RED.  A **gated** lane runs the affected smoke at
-   `add` (3 to 8 min: run `add` in the background) and lands in a batch of up to 4 after the full gate.  A
+   master-ci then runs on the trunk and reverts it if it turns RED.  A **gated** lane enters the queue at
+   once (`add` runs no smoke; `--smoke` opts in) and lands in a batch of up to 4 after the full gate.  A
    conflict, a red check, an eviction or a revert logs `NEEDS-AUTHOR <lane> ...` and holds the lane: you (or a fresh
    agent) fix it, rebase, push, and the queue retries it.  You do not gate it yourself, wait for it, or merge
    anything.  Never run `./ci.sh --quick` first, and never amend or edit a branch that is in the queue: a follow-up
