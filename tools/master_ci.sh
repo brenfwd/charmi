@@ -24,7 +24,9 @@
 # yields to the train like any run (take_slots), and while it waits newer gated masters are still recorded.
 # `--record-only`: only the by-gate record of the newest master, then exit (tests; a quick verdict by hand).
 #
-# Run by the user timer charmi-master-ci.timer (every 10 minutes; the service runs the installed copy
+# Started by the queue runner at once after each push it makes to the trunk (a fast lane, a batch, a revert:
+# `systemctl --user start --no-block charmi-master-ci.service`), and by the user timer charmi-master-ci.timer
+# (every 10 minutes) for anything else; the service runs the installed copy
 # ~/.local/bin/charmi-master-ci, so a checkout never rewrites the running script):
 #
 #     install -m 755 tools/master_ci.sh ~/.local/bin/charmi-master-ci
@@ -49,8 +51,8 @@
 #
 # The gate slots (gate.lock; gate-smoke.lock, which only smoke gates take besides gate.lock; a full gate holds both):
 # a run yields to the lanes -- it takes both slots only when no gate.sh is running or waiting and the merge queue
-# is empty (queue_waiting) -- and a bisect yields
-# only to full gates (it goes ahead of waiting smoke gates; one run at a time, run.lock).
+# is empty (queue_waiting) -- and a bisect yields, at each step boundary,
+# only to full gates and the queue (it goes ahead of waiting smoke gates; one run at a time, run.lock).
 # Every compile runs in a capped scope of charmi.slice (CLAUDE.md).
 #
 # Environment: CHARMI_CI_REMOTE (default empty: every stage runs here), CHARMI_MASTER_REPO (default /home/user/source/charmi: where origin is fetched),
@@ -134,18 +136,25 @@ MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     [ -e "$O/wanted" ] && return 1
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-    [ -n "$(ls "$q/pending" "$q/train" 2>/dev/null | grep -v -e '^$' -e ':$')" ] || return 1
+    # a fast lane (`"path": "fast"`) takes no gate slot: its checks are preflight and its tests (fast_lane.py)
+    [ -n "$(grep -L '"path": "fast"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
 }
-# take_slots MODE: both gate slots, yielding as above.
+# take_slots MODE: both gate slots.  A full run (MODE run) is the safety net for fast-path landings, so it must not
+# starve (2026-11-25: 4 h waiting, no verdict for 8+ masters).  It touches "$O/waiting" while it waits, and gate.sh
+# starts no gate while that is fresh (tools/coord/gate.sh): the gates under way finish, the next one holds off, and
+# the run takes the slots.  It ignores queue_waiting and gate.sh processes still waiting for their own lock
+# (blocking): only the locks held count.  A bisect step keeps yielding to both.
 take_slots() {
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
     while :; do
-        if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
+        [ "$1" = run ] && touch "$O/waiting"
+        if { [ "$1" = run ] || { [ -z "$(blocking "$1")" ] && ! queue_waiting; }; } && flock -n 9; then
             if flock -n 6; then
-                # a lane that started waiting just now goes first
+                if [ "$1" = run ]; then rm -f "$O/waiting"; return 0; fi
+                # a bisect: a lane that started waiting just now goes first
                 [ -z "$(blocking "$1")" ] && return 0
                 flock -u 6
             fi
@@ -157,8 +166,16 @@ take_slots() {
     done
 }
 release_slots() { flock -u 6; flock -u 9; }
+# yield_between_steps: at a bisect step boundary, hand the slots to a waiting full gate (a lane's or the train's) or a
+# busy queue and take them back once it is done (2026-11-24: one bisect held them 2 h 50 m against the train's gate).
+yield_between_steps() {
+    if [ -n "$(blocking bisect)" ] || queue_waiting; then
+        release_slots
+        take_slots bisect
+    fi
+}
 
-trap 'rm -f "$O/running"' EXIT
+trap 'rm -f "$O/running" "$O/waiting"' EXIT
 t_wait=$(date +%s)
 take_slots run
 rm -f "$O/wanted"
@@ -317,6 +334,12 @@ else
         steps=0
         for c in $(git -C "$R" rev-list --first-parent "$good..$sha" | tail -n +2); do
             [ "$steps" -ge "$STEPS" ] && { bisect_note="stopped after $STEPS steps"; break; }
+            [ "$steps" -eq 0 ] || yield_between_steps
+            # master moved on to a GREEN commit meanwhile: the culprit is fixed, more steps only hold the slots
+            if next=$(newest) && record_if_gated "$next" > /dev/null && [ "$next" != "$sha" ] \
+                    && grep -q " GREEN$" "$O/$next.out" 2>/dev/null; then
+                bisect_note="stopped: master is GREEN again at $next"; break
+            fi
             steps=$((steps + 1))
             log=$O/$sha.bisect-$c.log
             ok=1
@@ -360,6 +383,9 @@ fi
 } > "$O/$sha.out"
 echo "$line" > "$O/latest"
 echo "$line"
+# a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
+release_slots
+newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec "$0"
 # keep the newest 40 runs' files
 ls -1t "$O"/*.out 2>/dev/null | tail -n +41 | while read -r f; do rm -f "${f%.out}".*; done
 ls -1t "$IR"/*.json 2>/dev/null | tail -n +41 | xargs -r rm -f

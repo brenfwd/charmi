@@ -1,5 +1,5 @@
 // std.db.orm: a typed database from plain Charmi structs, whose SQL is checked against them when the program
-// compiles (docs/std/27-typed-sql.md; decision std-orm).
+// compiles (docs/std/30-typed-sql.md; decision std-orm).
 //
 //     import std.db.orm
 //     import std.db.sqlite
@@ -31,16 +31,24 @@
 // to get wrong.
 
 import std.collections.List
+import std.collections.base.AllocError
 import std.db as sdb
+import std.db.orm.args
 import std.db.orm.core
 import std.db.orm.core.Kind
 import std.db.orm.core.Schema
 import std.db.orm.core.Ty
+import std.db.orm.list.ListElem
+import std.db.orm.list.bind_list
+import std.db.orm.list.list_arg
 import std.db.orm.parse
+import std.db.orm.rows
+import std.json
 import std.mem
 import std.mem.Allocator
 import std.meta
 import std.meta.annotation
+import std.meta.list
 import std.meta.text
 import std.str.String
 import std.testing
@@ -57,9 +65,21 @@ pub const primary_key = struct { pub name: ?[]u8 }
 @annotation
 pub const unique = struct { pub name: ?[]u8 }
 
-/// The column has an index (for lookups and ORDER BY).
+/// The column has an index (for lookups and ORDER BY), named `"table.column"` unless `name` says otherwise;
+/// `collate` compares its text by that collation: `@orm.index(name = "items_name", collate = .Nocase)` is
+/// `CREATE INDEX "items_name" ON "items" ("name" COLLATE NOCASE)`.
 @annotation
-pub const index = struct { pub name: ?[]u8 }
+pub const index = struct { pub name: ?[]u8, pub collate: ?Collation }
+
+/// SQLite's built-in collations, for `@orm.index(collate = ..)`.
+pub const Collation = enum {
+    /// Byte by byte (SQLite's default).
+    Binary,
+    /// ASCII letters compare without case: `'milk' = 'Milk'`.
+    Nocase,
+    /// Trailing spaces are ignored.
+    Rtrim,
+}
 
 /// The column's DEFAULT, as SQL: `@orm.default("'Fridge'")`, `@orm.default("datetime('now')")`.  An INSERT
 /// may leave the column out.
@@ -96,13 +116,15 @@ fn kind_of(comptime T: type) ?Kind {
             Some(Kind.Real)
         } else if B == []u8 or B == String {
             Some(Kind.Text)
+        } else if B == List(u8) {
+            Some(Kind.Blob)
         } else {
             None
         }
     }
 }
 
-fn has_decl(comptime T: type, comptime name: []u8) bool {
+pub(package) fn has_decl(comptime T: type, comptime name: []u8) bool {
     comptime {
         for d in T.decls { if d.name == name { return true } }
         false
@@ -125,40 +147,16 @@ fn Described(comptime S: type) type {
 
 fn read_schema(comptime S: type) Schema {
     comptime {
-        var s = Schema {
-            tables: [core.Table { name: "", first: 0, count: 0, view: false, query: quote {} }] **
-                core.MAX_TABLES,
-            ntables: 0,
-            columns: [
-                core.Column {
-                    name: "",
-                    kind: Kind.Any,
-                    nullable: false,
-                    table: 0,
-                    field: 0,
-                    primary: false,
-                    unique: false,
-                    indexed: false,
-                    has_default: false,
-                }
-            ] **
-                core.MAX_COLUMNS,
-            ncolumns: 0,
-        }
         if S.private_fields > 0 {
             @compile_error_at(
                 S,
                 "the database's tables must be `pub` fields: `struct { pub users: User }`",
             )
         }
+        var tables = list.List(core.Table).init()
+        var columns = list.List(core.Column).init()
         for (t, tf) in S.fields.enumerate() {
             if tf.ty.kind_of != .Struct { @compile_error_at(tf, "a table is a struct of columns") }
-            if t >= core.MAX_TABLES {
-                @compile_error_at(
-                    tf,
-                    text.fmt("too many tables and views (at most {})", core.MAX_TABLES),
-                )
-            }
             if tf.ty.private_fields > 0 {
                 @compile_error_at(
                     tf.ty,
@@ -166,37 +164,32 @@ fn read_schema(comptime S: type) Schema {
                 )
             }
             let view = view_query(tf.ty)
-            s.tables[t] = core.Table {
+            tables.push(core.Table {
                 name: tf.name,
-                first: s.ncolumns,
+                first: columns.len(),
                 count: tf.ty.fields.len,
                 view: view.is_some(),
                 query: view ?? quote {},
-            }
-            s.ntables += 1
-            s = describe_columns(s, tf.ty, t)
+            })
+            describe_columns(&mut columns, tf.ty, t)
         }
-        s
+        Schema { tables: tables.as_slice(), columns: columns.as_slice() }
     }
 }
 
-fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) Schema {
+fn describe_columns(columns: &mut list.List(core.Column), comptime T: type, comptime t: usize) {
     comptime {
-        var s = base
         var primary: ?[]u8 = None
         for (c, f) in T.fields.enumerate() {
-            if s.ncolumns >= core.MAX_COLUMNS {
-                @compile_error_at(f, text.fmt("too many columns (at most {})", core.MAX_COLUMNS))
-            }
             let kind = kind_of(f.ty)
                 ?? @compile_error_at(
                     f,
                     text.concat(
-                        "a column is an integer, `bool`, `f64`, `[]u8` or `String` (or `?` of one), not `",
+                        "a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `",
                         text.concat(text.name(f.ty), "`"),
                     ),
                 )
-            s.columns[s.ncolumns] = core.Column {
+            let col = core.Column {
                 name: f.name,
                 kind: kind,
                 nullable: is_option(f.ty),
@@ -207,7 +200,7 @@ fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) 
                 indexed: annotation.of_field(T, f.name, index).is_some(),
                 has_default: annotation.of_field(T, f.name, default).is_some(),
             }
-            if s.columns[s.ncolumns].primary {
+            if col.primary {
                 if primary is Some(other) {
                     @compile_error_at(
                         f,
@@ -220,9 +213,8 @@ fn describe_columns(comptime base: Schema, comptime T: type, comptime t: usize) 
                 }
                 primary = Some(f.name)
             }
-            s.ncolumns += 1
+            columns.push(col)
         }
-        s
     }
 }
 
@@ -243,23 +235,35 @@ pub fn Owned(comptime T: type) type {
 }
 
 // ---------------------------------------------------------------------------
-// DDL: the schema as SQL (the seam for migrations: `table_sql`, `view_sql`, `create_sql`)
+// DDL: the schema as SQL (the seam for migrations: `tables_sql`, `table_ddl`, `views_sql`, `create_sql`)
 
 fn sql_type(comptime k: Kind) []u8 {
     match k {
         .Int | .Bool => "INTEGER",
         .Real => "REAL",
+        .Blob => "BLOB",
         _ => "TEXT",
     }
 }
 
-fn column_sql(comptime S: type, comptime s: Schema, comptime c: usize) []u8 {
+fn collation_sql(comptime c: Collation) []u8 {
+    match c {
+        .Binary => "BINARY",
+        .Nocase => "NOCASE",
+        .Rtrim => "RTRIM",
+    }
+}
+
+/// An `INTEGER PRIMARY KEY` is SQLite's rowid, which is never NULL: it is written without `NOT NULL`, as
+/// hand-written DDL writes it, so `pragma_table_info` reads the same for both.
+fn is_rowid(comptime col: core.Column) bool { col.primary and sql_type(col.kind) == "INTEGER" }
+
+/// A column's definition, from the annotations of the field `col.name` of the row struct `T`.
+fn column_sql(comptime T: type, comptime col: core.Column) []u8 {
     comptime {
-        let col = s.columns[c]
-        let T = S.fields[col.table].ty
         var out = core.cat(core.quoted(col.name), " ", sql_type(col.kind))
         if col.primary { out = text.concat(out, " PRIMARY KEY") }
-        if not col.nullable { out = text.concat(out, " NOT NULL") }
+        if not col.nullable and not is_rowid(col) { out = text.concat(out, " NOT NULL") }
         if col.unique { out = text.concat(out, " UNIQUE") }
         if annotation.of_field(T, col.name, default) is Some(d) {
             out = core.cat(out, " DEFAULT (", text.concat(d.sql, ")"))
@@ -276,32 +280,47 @@ fn column_sql(comptime S: type, comptime s: Schema, comptime c: usize) []u8 {
     }
 }
 
+/// The `CREATE INDEX` an `@orm.index` field of the row struct `T` asks for on table `table` ("" for none):
+/// named `"table.column"` unless the annotation names it (`.` cannot be in a field name, so no two defaults clash).
+fn index_sql(comptime table: []u8, comptime T: type, comptime column: []u8) []u8 {
+    comptime {
+        if annotation.of_field(T, column, index) is Some(ix) {
+            var key = core.quoted(column)
+            if ix.collate is Some(c) { key = core.cat(key, " COLLATE ", collation_sql(c)) }
+            core.cat(
+                core.cat(
+                    "CREATE INDEX IF NOT EXISTS ",
+                    core.quoted(ix.name ?? core.cat(table, ".", column)),
+                    " ON ",
+                ),
+                core.quoted(table),
+                core.cat(" (", key, ");"),
+            )
+        } else {
+            ""
+        }
+    }
+}
+
+/// `CREATE TABLE IF NOT EXISTS name (..)` and its indexes, for rows `T` whose columns are `cols`.
+fn row_table_sql(comptime name: []u8, comptime T: type, comptime cols: []core.Column) []u8 {
+    comptime {
+        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(name), " (")
+        var indexes: []u8 = ""
+        for (i, col) in cols.enumerate() {
+            if i > 0 { out = text.concat(out, ", ") }
+            out = text.concat(out, column_sql(T, col))
+            indexes = text.concat(indexes, index_sql(name, T, col.name))
+        }
+        core.cat(out, ");", indexes)
+    }
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for table `t` of `S`, and its indexes.
 pub fn table_sql(comptime S: type, comptime s: Schema, comptime t: usize) []u8 {
     comptime {
         let tb = s.tables[t]
-        var out = core.cat("CREATE TABLE IF NOT EXISTS ", core.quoted(tb.name), " (")
-        var indexes: []u8 = ""
-        for c in tb.first..tb.first + tb.count {
-            let col = s.columns[c]
-            if c > tb.first { out = text.concat(out, ", ") }
-            out = text.concat(out, column_sql(S, s, c))
-            if col.indexed {
-                // `.` cannot be in a field name, so no two indexes share one.
-                let name = core.quoted(core.cat(tb.name, ".", col.name))
-                let on = core.cat(
-                    core.quoted(tb.name),
-                    " (",
-                    text.concat(core.quoted(col.name), ");"),
-                )
-                indexes = core.cat(
-                    indexes,
-                    "CREATE INDEX IF NOT EXISTS ",
-                    core.cat(name, " ON ", on),
-                )
-            }
-        }
-        core.cat(out, ");", indexes)
+        row_table_sql(tb.name, S.fields[t].ty, s.columns[tb.first..tb.first + tb.count])
     }
 }
 
@@ -317,12 +336,82 @@ pub fn view_sql(comptime s: Schema, comptime t: usize) []u8 {
     }
 }
 
+/// The DDL of the schema's tables or of its views, one statement group per line, in the order `S` declares them.
+fn ddl_of(comptime S: type, comptime views: bool) []u8 {
+    comptime {
+        let s = describe(S)
+        var out: []u8 = ""
+        for t in 0..s.tables.len {
+            if s.tables[t].view == views {
+                let one = if views { view_sql(s, t) } else { table_sql(S, s, t) }
+                out = core.cat(out, one, "\n")
+            }
+        }
+        out
+    }
+}
+
+/// Every table of `S` with its indexes, views left out: what a new database is made with, so a migration plan's
+/// first step is `Step.sql("tables", orm.tables_sql(Schema))` (docs/std/31-database-migrations.md).
+pub fn tables_sql(comptime S: type) []u8 { comptime ddl_of(S, false) }
+
+/// Every view of `S` (`DROP VIEW IF EXISTS` and `CREATE VIEW`), in declared order, so a view may read an earlier
+/// one: a migration plan's `objects`, which are made again after every change.
+pub fn views_sql(comptime S: type) []u8 { comptime ddl_of(S, true) }
+
+/// The table `name` of `S` with its indexes, by name: `Step.rebuild("items", orm.table_ddl(Schema, "items"))`
+/// when a change to its struct is one `ALTER TABLE` cannot make.
+pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 {
+    comptime {
+        let s = describe(S)
+        var tables = list.List([]u8).init()
+        for t in 0..s.tables.len {
+            if not s.tables[t].view {
+                if s.tables[t].name == name { return table_sql(S, s, t) }
+                tables.push(s.tables[t].name)
+            }
+        }
+        @compile_error_at(
+            @caller_span(),
+            core.cat("`", text.name(S), text.concat("` has no table `", text.concat(name, "`"))),
+            core.did_you_mean(name, tables.as_slice()),
+        )
+    }
+}
+
+/// The table `name` of rows `T` on its own, its annotations honoured as in a schema: what
+/// `migrate.Step.create_table` runs.
+pub fn struct_table_sql(comptime name: []u8, comptime T: type) []u8 {
+    comptime {
+        var columns = list.List(core.Column).init()
+        describe_columns(&mut columns, T, 0)
+        row_table_sql(name, T, columns.as_slice())
+    }
+}
+
+/// The column `field` of rows `T` (as in `struct_table_sql`), for `ALTER TABLE .. ADD COLUMN`, and the
+/// `CREATE INDEX` its `@orm.index` asks for ("" for none).
+pub fn struct_column_sql(comptime table: []u8, comptime T: type, comptime field: []u8) (
+    []u8,
+    []u8,
+) {
+    comptime {
+        var columns = list.List(core.Column).init()
+        describe_columns(&mut columns, T, 0)
+        var found: ?([]u8, []u8) = None
+        for col in columns.as_slice() {
+            if col.name == field { found = Some((column_sql(T, col), index_sql(table, T, field))) }
+        }
+        found ?? ("", "")
+    }
+}
+
 /// The DDL of the whole schema, tables and views in the order `S` declares them, NUL-terminated.
 pub fn create_sql(comptime S: type) []u8 {
     comptime {
         let s = describe(S)
         var out: []u8 = ""
-        for t in 0..s.ntables {
+        for t in 0..s.tables.len {
             out = text.concat(
                 out,
                 if s.tables[t].view { view_sql(s, t) } else { table_sql(S, s, t) },
@@ -379,7 +468,12 @@ fn insert_sql(comptime s: Schema, comptime t: usize) []u8 {
 // ---------------------------------------------------------------------------
 // Values in and out of statements
 
-/// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8`, `?` of one (None is NULL).
+/// Bytes bound as a BLOB: what a parameter of a `List(u8)` column binds (the caller writes `[]u8` or a
+/// `List(u8)`; the statement macros wrap it).
+pub const Blob = struct { pub bytes: []u8 }
+
+/// Binds `v` to parameter `i` (from 1): integers, `bool`, `f64`, `[]u8` (text), `Blob`, `?` of one (None is
+/// NULL).
 pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) DbError!void {
     comptime if is_option(T) {
         match v {
@@ -388,6 +482,8 @@ pub fn bind(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: T) 
         }
     } else if T == []u8 {
         st.bind_text(i, v)
+    } else if T == Blob {
+        st.bind_blob(i, v.bytes)
     } else if T == bool {
         st.bind_int(i, if v { 1 } else { 0 })
     } else if T == f64 {
@@ -422,27 +518,107 @@ pub fn bind_patch(
     }
 }
 
-fn is_string(comptime T: type) bool { comptime { Base(T) == String } }
+/// A field a row owns (`String`, `List(u8)`, or `?` of one): bound through a reference.
+pub(package) fn is_owned(comptime T: type) bool {
+    comptime { Base(T) == String or Base(T) == List(u8) }
+}
 
-/// Binds a `String` or `?String` field `v` of a row to parameter `i`, as its bytes.
-fn bind_string(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: &T) DbError!void {
+/// Binds an owned field `v` of a row (`String` as text, `List(u8)` as a blob, `?` of one) to parameter `i`.
+fn bind_owned(comptime St: sdb.Stmt, comptime T: type, st: &mut St, i: i32, v: &T) DbError!void {
     comptime if T == String {
         st.bind_text(i, v.as_bytes())
+    } else if T == List(u8) {
+        st.bind_blob(i, v.as_slice())
     } else {
         match v {
-            Some(s) => st.bind_text(i, s.as_bytes()),
+            Some(x) => bind_owned(St, T.variants[0].payload, st, i, x),
             None => st.bind_null(i),
         }
     }
 }
 
-/// The type a parameter of a column of type `T` binds: `T` without `?`, and a `String` column's `[]u8`.
+/// The type a parameter of a column of type `T` binds: `T` without `?`; a `String` column's `[]u8`, a
+/// `List(u8)` column's `Blob`.
 pub fn Bound(comptime T: type) type {
-    comptime if Base(T) == String { []u8 } else { Base(T) }
+    comptime if Base(T) == String or is_name_enum(Base(T)) {
+        []u8
+    } else if Base(T) == List(u8) {
+        Blob
+    } else {
+        Base(T)
+    }
 }
 
-/// Reads column `col` (from 0) of the current row as a `T`: an `Owned` column type.  NULL into a non-`?`
-/// type, an integer that does not fit, or text that is not UTF-8 is `Mismatch`.
+/// The value a text (`blob` false) or blob parameter binds, from the type `T` the caller wrote: `[]u8`,
+/// `String` or `List(u8)` (its bytes), an enum without payloads (its variant name), a reference to one, or `?` of
+/// one.  Any other type is passed as it is.
+pub fn Arg(comptime T: type, comptime blob: bool) type {
+    comptime if T == []u8 or
+        T == String or
+        T == List(u8) or
+        is_byte_array(T) or
+        (not blob and is_plain_enum(T)) {
+        if blob { Blob } else { []u8 }
+    } else if T.kind_of == .Ref {
+        Arg(T.child, blob)
+    } else if is_option(T) {
+        ?Arg(T.variants[0].payload, blob)
+    } else {
+        T
+    }
+}
+
+/// `[N]u8`: what `let s = "text"` makes, bound like a `[]u8`.
+fn is_byte_array(comptime T: type) bool {
+    comptime if T.kind_of == .Array { return T.child == u8 }
+    false
+}
+
+/// `v` as `Arg(T, blob)`: a `String`'s or a `List(u8)`'s bytes, so `$name` binds a `String` directly.
+pub fn bytes_arg(comptime T: type, comptime blob: bool, v: &T) Arg(T, blob) {
+    comptime if T == []u8 or
+        T == String or
+        T == List(u8) or
+        is_byte_array(T) or
+        (not blob and is_name_enum(T)) {
+        let bytes = comptime if T == []u8 or is_byte_array(T) {
+            v[0..v.len]
+        } else if is_name_enum(T) {
+            variant_name(T, v)
+        } else if T == String {
+            v.as_bytes()
+        } else {
+            v.as_slice()
+        }
+        comptime if blob { Blob { bytes: bytes } } else { bytes }
+    } else if T.kind_of == .Ref {
+        bytes_arg(T.child, blob, &**v)
+    } else if is_option(T) {
+        match v {
+            Some(x) => Some(bytes_arg(T.variants[0].payload, blob, x)),
+            None => None,
+        }
+    } else {
+        args.bytes_arg_error(T, blob)
+    }
+}
+
+/// An enum a text parameter takes by variant name: not `?T`; one with payloads is rejected where it binds.
+fn is_plain_enum(comptime T: type) bool { T.kind_of == .Enum and not is_option(T) }
+
+/// The name of the variant `v` holds, as the text a column stores (what `read` maps back).
+fn variant_name(comptime T: type, v: &T) []u8 {
+    comptime for variant in T.variants {
+        if *v == @field(T, variant.name) { return variant.name }
+    }
+    ""
+}
+
+/// Reads column `col` (from 0) of the current row as a `T`: an `Owned` column type, an enum (text naming a
+/// variant without a payload), or any other type `std.json` decodes (a struct, `List(E)`, `Map(String, V)`, a
+/// tuple), from JSON text: what `json_object(..)`, `json_group_array(..)` or a JSON column hold.  NULL into a
+/// non-`?` type, an integer that does not fit, text that is not UTF-8, JSON that is not a `T` and text that
+/// names no variant are `Mismatch`.
 pub fn read(
     comptime St: sdb.Rows,
     comptime T: type,
@@ -459,20 +635,104 @@ pub fn read(
             match String.from_utf8(alloc, st.column_text(col)?) {
                 Ok(s) => Ok(s),
                 Err(.OutOfMemory) => Err(DbError.OutOfMemory),
-                Err(.NotUtf8(_)) => Err(DbError.Mismatch),
+                Err(.InvalidUtf8(_)) => Err(DbError.Mismatch),
+            }
+        } else if T == List(u8) {
+            match List(u8).from_slice(alloc, st.column_blob(col)?) {
+                Ok(b) => Ok(b),
+                Err(_) => Err(DbError.OutOfMemory),
             }
         } else if T == bool {
             Ok(st.column_int(col) != 0)
         } else if T == f64 {
             Ok(st.column_real(col))
-        } else {
+        } else if T.kind_of == .Int {
             Ok(T.try_from(st.column_int(col)) ?? return Err(DbError.Mismatch))
+        } else if is_name_enum(T) {
+            let name = st.column_text(col)?
+            comptime for v in T.variants {
+                if name == v.name { return Ok(@field(T, v.name)) }
+            }
+            Err(DbError.Mismatch)
+        } else {
+            read_json(T, alloc, st.column_text(col)?)
         }
     }
 }
 
+/// `text` (a column's JSON) decoded as a `T`.
+fn read_json(comptime T: type, alloc: Allocator, text: []u8) DbError!T {
+    let doc = match json.parse(alloc, text) {
+        Ok(d) => d,
+        Err(.OutOfMemory) => return Err(DbError.OutOfMemory),
+        Err(_) => return Err(DbError.Mismatch),
+    }
+    let r = json.decode(T, alloc, doc.root())
+    doc.deinit()
+    match r {
+        Ok(v) => Ok(v),
+        Err(.OutOfMemory) => Err(DbError.OutOfMemory),
+        Err(_) => Err(DbError.Mismatch),
+    }
+}
+
+/// An enum whose variants carry nothing: a text column holds one by name (`status: Status` from `'active'`).
+fn is_name_enum(comptime T: type) bool {
+    comptime if T.kind_of == .Enum and not is_option(T) {
+        comptime for v in T.variants {
+            comptime if v.has_payload { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// A field a TEXT column fills by decoding it: an enum by name, or JSON (a struct, a list, a map, a tuple).
+fn from_text(comptime B: type) bool {
+    comptime {
+        if B == String or B == List(u8) { return false }
+        B.kind_of == .Struct or B.kind_of == .Enum or B.kind_of == .Tuple
+    }
+}
+
+/// The rows `query_as(R, ..)` returns (std.db.orm.rows): a `List(R)`, or a `RowList(R)` that releases the text and
+/// blobs of a row struct with no `deinit` of its own.
+pub fn Rows(comptime R: type) type { rows.Rows(R) }
+
+/// `Rows(R)` for a row struct the ORM releases (std.db.orm.rows).
+pub fn RowList(comptime R: type) type { rows.RowList(R) }
+
+/// What `first_as(R, ..)` returns: `?R`, or a `OneRow(R)` for a row that owns text or blobs (std.db.orm.rows).
+pub fn First(comptime R: type) type { rows.First(R) }
+
+/// `First(R)` for a row that owns text or blobs (std.db.orm.rows).
+pub fn OneRow(comptime R: type) type { rows.OneRow(R) }
+
+// `first_as`'s answer when a row was found (part of the statement macros' expansion).
+pub fn first_found(comptime R: type, row: R) First(R) { rows.first_found(R, row) }
+
+// `first_as`'s answer when no row was found.
+pub fn first_none(comptime R: type) First(R) { rows.first_none(R) }
+
 /// Releases a value `read` made: a `String` (also inside `?`); a free value needs nothing.
-pub fn dispose_value(comptime T: type, v: T) void { mem.dispose(v) }
+pub fn dispose_value(comptime T: type, v: T) void {
+    comptime if needs_release(T) { meta.release_fields_of(T, v) } else { mem.dispose(v) }
+}
+
+/// `R` is a row struct that owns text or blobs and has no `deinit` of its own: the ORM releases its fields.
+pub(package) fn needs_release(comptime R: type) bool {
+    comptime if R.kind_of != .Struct {
+        false
+    } else if has_decl(R, "deinit") {
+        false
+    } else {
+        comptime {
+            var owns = false
+            for f in R.fields { if is_owned(f.ty) or f.ty.linear { owns = true } }
+            owns
+        }
+    }
+}
 
 /// Inserts `row` into the table of rows `T`; its rowid.
 pub fn insert_row(
@@ -486,8 +746,8 @@ pub fn insert_row(
     defer st.reset()
     var i: i32 = 1
     comptime for f in T.fields {
-        comptime if is_string(f.ty) {
-            bind_string(D.Stmt, f.ty, &mut st, i, &@field(*row, f.name))?
+        comptime if is_owned(f.ty) {
+            bind_owned(D.Stmt, f.ty, &mut st, i, &@field(*row, f.name))?
         } else {
             bind(D.Stmt, f.ty, &mut st, i, @field(*row, f.name))?
         }
@@ -529,7 +789,9 @@ pub fn expect_field(
             if f.name == name {
                 let B = Base(F)
                 let fits = if kind == "Text" {
-                    B == String
+                    B == String or from_text(B)
+                } else if kind == "Blob" {
+                    B == List(u8)
                 } else if kind == "Int" {
                     B.kind_of == .Int
                 } else if kind == "Real" {
@@ -542,6 +804,8 @@ pub fn expect_field(
                 if not fits {
                     let want = if kind == "Text" {
                         "String"
+                    } else if kind == "Blob" {
+                        "List(u8)"
                     } else if kind == "Real" {
                         "f64"
                     } else if kind == "Bool" {
@@ -615,8 +879,9 @@ pub fn expect_only(comptime R: type, comptime names: []u8) void {
 // ---------------------------------------------------------------------------
 // The statement macros' code
 
-/// What a statement macro returns: every row, the first row, or the number of rows changed.
-pub const Mode = enum { Rows, First, Exec }
+/// What a statement macro returns: every row, the first row (`?Row`; `First(Row)` for `first_as`), or the number
+/// of rows changed.
+pub const Mode = enum { Rows, First, FirstAs, Exec }
 
 /// The tokens of the Charmi type of result column `ty`: the column's own type when it is one, else the
 /// SQL kind's (`i64`, `f64`, `bool`, `String`).  `db` names the database type, whose `Out(t, c)` it is.
@@ -633,6 +898,7 @@ fn out_type(s: &Schema, db: Tokens, ty: Ty, o: core.Out) Tokens {
             .Real => quote { f64 },
             .Bool => quote { bool },
             .Text => quote { String },
+            .Blob => quote { List(u8) },
             _ => core.fail(
                 o.span,
                 core.cat("the type of `", o.name, "` is not known"),
@@ -658,6 +924,7 @@ fn param_type(s: &Schema, db: Tokens, p: core.Param) Tokens {
         },
         None => match p.ty.kind {
             .Text => quote { []u8 },
+            .Blob => quote { Blob },
             .Bool => quote { bool },
             .Real => quote { f64 },
             _ => quote { i64 },
@@ -667,7 +934,14 @@ fn param_type(s: &Schema, db: Tokens, p: core.Param) Tokens {
 }
 
 fn kind_text(comptime k: Kind) []u8 {
-    match k { .Int => "Int", .Real => "Real", .Text => "Text", .Bool => "Bool", _ => "Any" }
+    match k {
+        .Int => "Int",
+        .Real => "Real",
+        .Text => "Text",
+        .Bool => "Bool",
+        .Blob => "Blob",
+        _ => "Any",
+    }
 }
 
 /// The row struct and its decoder: a struct the macro makes (one field per result column) or the caller's
@@ -695,7 +969,7 @@ fn row_code(p: &core.Parser, db: Tokens, row: Tokens, St: Tokens) (Tokens, Token
             errdefer dispose_value($ty, $value)
         })
         inits = inits.concat(quote { $name: $value, })
-        if o.ty.kind == Kind.Text { owns_text = true }
+        if o.ty.kind == Kind.Text or o.ty.kind == Kind.Blob { owns_text = true }
     }
     if named { return (quote { $row }, reads, inits) }
     let made = if owns_text {
@@ -741,12 +1015,22 @@ pub fn statement_code(
     var params = quote {}
     var binds = quote {}
     var args = quote {}
+    // A list parameter's element type, named before the query struct (it reads the caller's argument).
+    var elems = quote {}
     for i in 0..p.nparams {
         let prm = p.params[i]
         let arg = meta.ident(text.fmt("p{}", i + 1))
         let ty = param_type(&p.schema, db, prm)
         let n = meta.lit(i32.try_from(prm.slot + 1) ?? 0)
         let code = prm.code
+        if prm.list {
+            let E = meta.gensym("Elem")
+            elems = elems.concat(quote { const $E = ListElem($ty, @type_of($code)) })
+            params = params.concat(quote { $arg: []$E, })
+            binds = binds.concat(quote { bind_list($St, $E, c.alloc, &mut st, $n, $arg)?  })
+            args = args.concat(quote { list_arg(@type_of($code), &$code), })
+            continue
+        }
         if prm.patch {
             params = params.concat(quote { $arg: ?$ty, })
             binds = binds.concat(quote { bind_patch($St, $ty, &mut st, $n, $arg)?  })
@@ -754,17 +1038,25 @@ pub fn statement_code(
             params = params.concat(quote { $arg: $ty, })
             binds = binds.concat(quote { bind($St, $ty, &mut st, $n, $arg)?  })
         }
-        args = args.concat(quote { $code, })
+        // A text or blob parameter takes a `String`, a `List(u8)` or a reference too: `bytes_arg` reads its bytes.
+        let bytes = prm.ty.kind == Kind.Text or prm.ty.kind == Kind.Blob
+        let blob = meta.lit(prm.ty.kind == Kind.Blob)
+        args = if bytes {
+            args.concat(quote { bytes_arg(@type_of($code), $blob, &$code), })
+        } else {
+            args.concat(quote { $code, })
+        }
     }
     let sql = meta.lit(text.concat(p.sql, "\0"))
     let result = match mode {
-        .Rows => quote { DbError!List($Row) },
+        .Rows => quote { DbError!Rows($Row) },
         .First => quote { DbError!?$Row },
+        .FirstAs => quote { DbError!First($Row) },
         .Exec => quote { DbError!u64 },
     }
     let body = match mode {
         .Rows => quote {
-            var rows = List($Row).init(c.alloc)
+            var rows = Rows($Row).init(c.alloc)
             errdefer rows.deinit()
             while st.step()? {
                 rows.push(Self.decode(&st, c.alloc)?)?
@@ -774,6 +1066,10 @@ pub fn statement_code(
         .First => quote {
             if st.step()? { return Ok(Some(Self.decode(&st, c.alloc)?)) }
             Ok(None)
+        },
+        .FirstAs => quote {
+            if st.step()? { return Ok(first_found($Row, Self.decode(&st, c.alloc)?)) }
+            Ok(first_none($Row))
         },
         .Exec => quote {
             while st.step()? {}
@@ -795,6 +1091,7 @@ pub fn statement_code(
             const $Db = $db_type
             const $Row = comptime { $row_struct }
             $checks
+            $elems
             const $Query = comptime {
                 struct {
                     pub fn run(c: &mut $ConnTy, $params) $result {
@@ -948,7 +1245,14 @@ pub fn Database(comptime S: type, comptime D: type) type {
         /// `db.first_as(Row, { .. })`: the first row as the caller's struct, or None.
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.First, a.0)
+            statement_code(
+                S,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.FirstAs,
+                a.0,
+            )
         }
 
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
@@ -1022,7 +1326,14 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
 
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.First, a.0)
+            statement_code(
+                S,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.FirstAs,
+                a.0,
+            )
         }
 
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
@@ -1098,6 +1409,27 @@ test "a partial update is one statement: CASE WHEN given THEN value ELSE the col
     )?
 }
 
+test "an aggregate's arguments may end in ORDER BY (SQLite 3.44)" {
+    let sql = sql_text(
+        TestSchema,
+        { SELECT group_concat(name, ", " ORDER BY age DESC, name) AS names FROM users },
+    )
+    testing.expect_eq(
+        []u8,
+        "SELECT GROUP_CONCAT(\"users\".\"name\", ', ' ORDER BY \"users\".\"age\" DESC, \"users\".\"name\") AS \"names\" FROM \"users\"",
+        sql,
+    )?
+}
+
+test "`IN $list` is one placeholder that json_each reads" {
+    let sql = sql_text(TestSchema, { SELECT name FROM users WHERE id NOT IN $ids AND age > $min })
+    testing.expect_eq(
+        []u8,
+        "SELECT \"users\".\"name\" FROM \"users\" WHERE \"users\".\"id\" NOT IN (SELECT value FROM json_each(?1)) AND \"users\".\"age\" > ?2",
+        sql,
+    )?
+}
+
 test "WITH, a subquery in FROM, and RETURNING render as SQLite reads them" {
     let with = sql_text(
         TestSchema,
@@ -1123,7 +1455,45 @@ test "the DDL comes from the structs: tables, indexes, defaults and views" {
     let ddl = comptime create_sql(TestSchema)
     testing.expect_eq(
         []u8,
-        "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\0",
+        "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\0",
         ddl,
+    )?
+}
+
+const TestItem = struct {
+    @primary_key pub id: i64,
+    @index(name = "items_name", collate = .Nocase) pub name: []u8,
+}
+
+const TestSetting = struct {
+    @primary_key pub key: []u8,
+    pub value: ?[]u8,
+}
+
+const TestShop = struct {
+    pub items: TestItem,
+    pub settings: TestSetting,
+    pub adults: TestNames,
+    pub users: TestUser,
+}
+
+test "tables_sql, views_sql and table_ddl split the DDL; an index takes a name and a collation" {
+    let items =
+        "CREATE TABLE IF NOT EXISTS \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL);CREATE INDEX IF NOT EXISTS \"items_name\" ON \"items\" (\"name\" COLLATE NOCASE);"
+    // a TEXT primary key keeps NOT NULL: only the INTEGER one is the rowid
+    let settings =
+        "CREATE TABLE IF NOT EXISTS \"settings\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT);"
+    testing.expect_eq([]u8, items, comptime table_ddl(TestShop, "items"))?
+    testing.expect_eq([]u8, items, comptime struct_table_sql("items", TestItem))?
+    testing.expect_eq([]u8, settings, comptime table_ddl(TestShop, "settings"))?
+    testing.expect_eq(
+        []u8,
+        "CREATE TABLE IF NOT EXISTS \"items\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL);CREATE INDEX IF NOT EXISTS \"items_name\" ON \"items\" (\"name\" COLLATE NOCASE);\nCREATE TABLE IF NOT EXISTS \"settings\" (\"key\" TEXT PRIMARY KEY NOT NULL, \"value\" TEXT);\nCREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL DEFAULT ('?'), \"age\" INTEGER NOT NULL, \"nickname\" TEXT);CREATE INDEX IF NOT EXISTS \"users.age\" ON \"users\" (\"age\");\n",
+        comptime tables_sql(TestShop),
+    )?
+    testing.expect_eq(
+        []u8,
+        "DROP VIEW IF EXISTS \"adults\"; CREATE VIEW \"adults\" AS SELECT \"u\".\"id\", \"u\".\"name\" FROM \"users\" AS \"u\" WHERE \"u\".\"age\" > 17;\n",
+        comptime views_sql(TestShop),
     )?
 }

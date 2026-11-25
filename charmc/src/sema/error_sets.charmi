@@ -17,7 +17,6 @@ import frontend.resolve.SymKind
 import sema.core
 import sema.fnbody
 import sema.hir
-import sema.intrinsics
 import sema.layout_checks
 import sema.layout_checks.Member
 import sema.state
@@ -709,7 +708,7 @@ fn commit_group(
 /// by name as before).  With one, `t`'s variants stay out of the set and a
 /// `t` error enters it through that variant: a function that propagates both
 /// `ProtoError` (`@from Wire(wire.Error)`) and `wire.Error` infers
-/// `ProtoError`'s variants, not a T0902 conflict between the two `Truncated`s
+/// `ProtoError`'s variants, not two `Truncated` members
 /// A lifter that another source lifts in turn (a chain, or two
 /// enums lifting each other) absorbs nothing, so no variant is lost; nor does
 /// one that already has each of `t`'s variants (`@from(AllocError)
@@ -762,7 +761,7 @@ fn set_lifts(ts: &mut Types, g: TypeId, srcs: []Src) Abort!void {
         if ts.lift_of(g, Some(t)).is_some() { continue }
         let l = absorbing_lift(ts, srcs, t) ?? continue
         let vname = ts.enum_of(l.owner)?.variants.get(l.variant as usize)?.name
-        let k = ts.variant_index(g, ts.text(vname)) ?? continue
+        let k = ts.member_index(g, ts.member_origin(l.owner, l.variant), ts.text(vname)) ?? continue
         ts.add_lift(g, Some(t), k, l.span, None)?
     }
     Ok()
@@ -802,12 +801,7 @@ fn flatten_in(
         let at = if via.is_some() { via } else { src.span }
         match src.kind {
             SourceKind.Name => {
-                let mk = ck.ds.mark()
-                ck.ds.push("`error.")?
-                push_types_text(ck, src.name)?
-                ck.ds.push("`")?
-                let origin = ck.ds.since(mk)
-                add_set_variant(ck, root, out, src.name, None, at, origin, None)?
+                add_set_variant(&ck.ts, out, src.name, None, None, None)?
             },
             SourceKind.Enum => {
                 let t = src.ty ?? continue
@@ -818,7 +812,6 @@ fn flatten_in(
                     None => continue,
                 }
                 if lin { *lins = true }
-                let origin = quoted_name(ck, t)?
                 var k: usize = 0
                 while k < n {
                     let v = match ck.ts.enum_of(t) {
@@ -826,7 +819,7 @@ fn flatten_in(
                         None => return Err(Abort.Internal),
                     }
                     k += 1
-                    add_set_variant(ck, root, out, v.name, v.payload, at, origin, Some(v))?
+                    add_set_variant(&ck.ts, out, v.name, v.payload, Some(t), Some(v))?
                 }
             },
             SourceKind.Set => {
@@ -838,7 +831,6 @@ fn flatten_in(
                         None => continue,
                     }
                     if lin { *lins = true }
-                    let origin = quoted_name(ck, sub)?
                     var k: usize = 0
                     while k < n {
                         let v = match ck.ts.enum_of(sub) {
@@ -846,7 +838,7 @@ fn flatten_in(
                             None => return Err(Abort.Internal),
                         }
                         k += 1
-                        add_set_variant(ck, root, out, v.name, v.payload, at, origin, Some(v))?
+                        add_set_variant(&ck.ts, out, v.name, v.payload, v.origin, Some(v))?
                     }
                 } else if not visited.contains(&sub) {
                     if visited.insert(sub) is Err(_) {
@@ -860,67 +852,22 @@ fn flatten_in(
     Ok()
 }
 
-fn quoted_name(ck: &mut Checker, t: TypeId) Abort!Text {
-    let mk = ck.ds.mark()
-    ck.ds.push("`")?
-    push_ename(ck, t)?
-    ck.ds.push("`")?
-    Ok(ck.ds.since(mk))
-}
-
-/// Add variant `name` to the flattened set: the same name with an equal
-/// payload is the same member; otherwise T0902, once per
-/// (root, file, start).
+/// Add variant `name` of `origin` (None for `error.Name`) to the flattened set.  A set keys its members by
+/// origin and name: the same variant of the same enum reached by two paths (or a variant that declares
+/// another's as its own with `@from`, `Types.same_error`) is one member; two enums' variants that only share a
+/// name are two members, whatever their payloads (decision errset-keyed-members).
 pub fn add_set_variant(
-    ck: &mut Checker,
-    root: TypeId,
+    ts: &Types,
     out: &mut List(EnumVariant),
     name: Text,
     payload: ?TypeId,
-    at: ?Span,
-    origin: Text,
+    origin: ?TypeId,
     from: ?EnumVariant,
 ) Abort!void {
-    var k: usize = 0
-    while k < out.len() {
-        let v = *out.get(k)?
-        k += 1
-        if ck.ts.text(v.name) != ck.ts.text(name) { continue }
-        let same = match (v.payload, payload) {
-            (None, None) => true,
-            (Some(x), Some(b)) => x == b,
-            _ => false,
+    for v in out.as_slice() {
+        if ts.text(v.name) == ts.text(name) and ts.same_error(v.origin, origin, ts.text(name)) {
+            return Ok()
         }
-        if same { return Ok() }
-        let sp = at ?? return Ok()
-        let key = state.SetErrorKey {
-            is_sym: false,
-            set: root.raw(),
-            file: sp.file,
-            start: sp.start
-        }
-        for x in ck.esets.set_errors_reported.as_slice() {
-            if not x.is_sym and x.set == key.set and x.file == key.file and x.start == key.start {
-                return Ok()
-            }
-        }
-        ck.esets.set_errors_reported().push(key)?
-        let mm = ck.ds.mark()
-        ck.ds.push("conflicting variants `")?
-        push_types_text(ck, name)?
-        ck.ds.push("` in the inferred error set `")?
-        push_ename(ck, root)?
-        ck.ds.push("`")?
-        let msg = ck.ds.since(mm)
-        var buf = List(u8).init(ck.alloc)
-        let r = label_t0902(ck, name, payload, origin, v.payload, &mut buf)
-        buf.deinit()
-        let (label, note) = r?
-        let help = ck.ds.text(
-            "an inferred error set has one variant per name; rename one of the variants, or convert the error before propagating it (decisions D-124)",
-        )?
-        let _ = ck.ds.error_full("T0902", msg, Some(sp), label, NO_LABELS[..], &[note], Some(help))?
-        return Ok()
     }
     let ix = out.len() as i128
     // the source variant's span and `///` doc: hover and `{}` of the set show them (decision inferred-set-source-methods)
@@ -928,34 +875,89 @@ pub fn add_set_variant(
         Some(v) => (v.span, v.doc),
         None => (None, None),
     }
-    out.push(EnumVariant { name: name, payload: payload, span: vspan, discr: ix, doc: doc })
+    out.push(EnumVariant {
+        name: name,
+        payload: payload,
+        span: vspan,
+        discr: ix,
+        doc: doc,
+        origin: origin
+    })
 }
 
-fn label_t0902(
+/// The member of the inferred error set `s` that a pattern `.name` (`with_payload`: `.name(..)`) names: the one
+/// member of that name, else the one of that name and shape; otherwise T0902 at `at`, whose help names each
+/// candidate by its enum (`Utf8Error.TooLarge(..)`), and None (decision errset-keyed-members).
+pub fn pattern_member(
     ck: &mut Checker,
-    nm: Text,
-    payload: ?TypeId,
-    origin: Text,
-    prev: ?TypeId,
-    buf: &mut List(u8),
-) Abort!(Text, Text) {
-    crate_shape(&ck.ts, nm, payload, buf)?
+    s: TypeId,
+    name: []u8,
+    with_payload: bool,
+    at: Span,
+) Abort!?u32 {
+    defer var named = List(u32).init(ck.alloc)
+    defer var shaped = List(u32).init(ck.alloc)
+    {
+        let e = ck.ts.enum_of(s) ?? return Ok(None)
+        var k: u32 = 0
+        for v in e.variants.as_slice() {
+            if ck.ts.text(v.name) == name {
+                oom(named.push(k))?
+                if v.payload.is_some() == with_payload { oom(shaped.push(k))? }
+            }
+            k +%= 1
+        }
+    }
+    if named.len() == 1 { return Ok(Some(*named.get(0)?)) }
+    if shaped.len() == 1 { return Ok(Some(*shaped.get(0)?)) }
+    let candidates = if shaped.len() == 0 { &named } else { &shaped }
+    let mm = ck.ds.mark()
+    ck.ds.push("ambiguous variant `.")?
+    ck.ds.push(name)?
+    ck.ds.push("` in the inferred error set `")?
+    push_ename(ck, s)?
+    ck.ds.push("`")?
+    let msg = ck.ds.since(mm)
     let ml = ck.ds.mark()
-    ck.ds.push("brings ")?
-    ck.ds.push(&buf)?
-    ck.ds.push(" from ")?
-    ck.ds.push_text(origin)?
+    ck.ds.push("`")?
+    ck.ds.push(name)?
+    ck.ds.push("` is an error of ")?
+    push_member_list(ck, s, candidates, false)?
     let label = ck.ds.since(ml)
-    buf.clear()
-    crate_shape(&ck.ts, nm, prev, buf)?
-    let mn = ck.ds.mark()
-    ck.ds.push("the set already has ")?
-    ck.ds.push(&buf)?
-    Ok((label, ck.ds.since(mn)))
+    let mh = ck.ds.mark()
+    ck.ds.push("name the enum the error comes from: ")?
+    push_member_list(ck, s, candidates, true)?
+    let help = ck.ds.since(mh)
+    let _ = ck.ds.error_full("T0902", msg, Some(at), label, NO_LABELS[..], &[], Some(help))?
+    Ok(None)
 }
 
-fn crate_shape(ts: &Types, nm: Text, payload: ?TypeId, buf: &mut List(u8)) Abort!void {
-    intrinsics.variant_shape(ts, ts.text(nm), payload, buf)
+/// The origins of `s`'s members `ks`, "`A` and `B`"; `as_pattern`: "`A.V(..)` or `B.V`" (`error.V` for
+/// an `error.Name` member).
+fn push_member_list(ck: &mut Checker, s: TypeId, ks: &List(u32), as_pattern: bool) Abort!void {
+    for i in 0..ks.len() {
+        let k = *ks.get(i)?
+        let last = i +% 1 == ks.len()
+        if i > 0 {
+            ck.ds.push(if not last { ", " } else if as_pattern { " or " } else { " and of " })?
+        }
+        let (name, payload, origin) = {
+            let v = ck.ts.enum_of(s)?.variants.get(k as usize)?
+            (v.name, v.payload, v.origin)
+        }
+        ck.ds.push("`")?
+        match origin {
+            Some(t) => push_ename(ck, t)?,
+            None => ck.ds.push("error")?,
+        }
+        if as_pattern {
+            ck.ds.push(".")?
+            push_types_text(ck, name)?
+            if payload.is_some() { ck.ds.push("(..)")? }
+        }
+        ck.ds.push("`")?
+    }
+    Ok()
 }
 
 /// After every body: resolve the sets left (mutually recursive functions),
@@ -1169,9 +1171,21 @@ pub fn covering_enum(ts: &Types, s: TypeId) ?TypeId {
     for src in info.sources.as_slice() {
         if not (src.kind is SourceKind.Enum) { continue }
         let t = src.ty ?? continue
-        if ts.error_set_of(t).is_none() and has_every_variant(ts, t, s) { return Some(t) }
+        if ts.error_set_of(t).is_none() and has_every_variant(ts, t, s) and all_from(ts, s, t) {
+            return Some(t)
+        }
     }
     None
+}
+
+/// Every member of the inferred set `s` is a variant of `t` (`Types.same_error`), not another enum's
+/// variant of the same name and payload.
+fn all_from(ts: &Types, s: TypeId, t: TypeId) bool {
+    let e = ts.enum_of(s) ?? return false
+    for v in e.variants.as_slice() {
+        if not ts.same_error(v.origin, Some(t), ts.text(v.name)) { return false }
+    }
+    true
 }
 
 /// The type whose methods a value of type `t` has: the covering enum of a copyable inferred set (decision inferred-set-source-methods), else

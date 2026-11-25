@@ -103,7 +103,7 @@ examples and std's tests for whoever has one.
 * **Containers**: `std.collections` (List,
   Deque, Slab, PriorityQueue, Map, Set).  Each `X(T)` constructor returns a
   `linear struct` with private fields, the read-only `pub alloc:
-  Allocator` stored at `init(alloc)` / `with_capacity(alloc, n)` (no other
+  Allocator` stored at `init(alloc)` / `init_capacity(alloc, n)` (no other
   method takes one), `pub const DISPOSABLE = mem.disposable(T)` and the
   `OWNS_POINTEE`; storage is the `pub(package)` `Buf(T)` (`ptr`, `cap`;
   `resize` / `free` take the allocator), shared with `String`.

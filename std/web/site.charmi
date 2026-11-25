@@ -24,6 +24,7 @@ import std.mem
 import std.meta.text
 import std.testing
 import std.time.Duration
+import std.web.client
 import std.web.pwa
 
 /// Where std.web's own files live (`/_web/client.js`, `/_web/reload`).
@@ -113,6 +114,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
         pub fn serve(req: &http.Request, res: &mut http.Response) !void {
             let path = site_path(req)
             if path == "_web/client.js" { return serve_client(req, res) }
+            if path == "_web/push-sw.js" { return serve_script(res, pwa.PUSH_SW_JS) }
             if path == "_web/reload" {
                 let id = build_id(d)
                 return stream_build(req, res, &id)
@@ -124,6 +126,8 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                     return Ok()
                 }
                 if path == "sw.js" { return serve_worker(d, req, res) }
+            } else {
+                if path == "sw.js" and not d.contains(path) { return serve_retired_worker(res) }
             }
             let wanted = if path.len == 0 { opts.index } else { path }
             if d.entry(wanted) is Some(e) {
@@ -136,7 +140,7 @@ pub fn Spa(comptime d: embed.Dir, comptime opts: SpaOptions) type {
                 res.header("Cache-Control", policy).file(req, Some(e))
                 return Ok()
             }
-            if is_api(path, opts.api_prefix) or has_extension(path) {
+            if is_api(path, opts.api_prefix) or has_extension(path) or never_index(path) {
                 res.file(req, None)  // 404
                 return Ok()
             }
@@ -168,6 +172,22 @@ fn injection_point(page: []u8) ?usize {
     }
 }
 
+// Whether the page already loads the client itself (`src="/_web/client.js"`, quotes either kind, a query allowed):
+// a page precached by its own service worker is served without our injection, so its source carries the tag, and
+// injecting a second one would run two clients.
+fn references_client(page: []u8) bool {
+    for q in ["src=\"/_web/client.js", "src='/_web/client.js"] {
+        var rest = page
+        loop {
+            let Some(i) = mem.index_of_slice(u8, rest, q) else { break }
+            rest = rest.slice(i +% q.len, rest.len) ?? ""
+            let next = if rest.len > 0 { rest[0] } else { b'"' }
+            if next == b'"' or next == b'\'' or next == b'?' or next == b'#' { return true }
+        }
+    }
+    false
+}
+
 // The service worker: the tree's own `sw.js`, else the generated one; never cached unrevalidated, allowed the
 // whole site.
 fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void {
@@ -183,6 +203,23 @@ fn serve_worker(d: embed.Dir, req: &http.Request, res: &mut http.Response) !void
     Ok()
 }
 
+/// `/sw.js` of a site without a manifest: a worker that unregisters itself, clears its caches and reloads its
+/// pages, so a browser that installed an earlier PWA build of the site stops serving that build's cached files.
+pub const RETIRED_WORKER_JS: []u8 =
+    \\self.addEventListener('install', () => self.skipWaiting());
+    \\self.addEventListener('activate', (e) => e.waitUntil((async () => {
+    \\  for (const k of await caches.keys()) await caches.delete(k);
+    \\  await self.registration.unregister();
+    \\  for (const c of await self.clients.matchAll({ type: 'window' })) c.navigate(c.url);
+    \\})()));
+    \\
+
+fn serve_retired_worker(res: &mut http.Response) !void {
+    _ = res.header("Cache-Control", REVALIDATE)
+    res.bytes("text/javascript; charset=utf-8", RETIRED_WORKER_JS)
+    Ok()
+}
+
 // The index page, revalidated each time, with `head` before its `</head>` (its ETag then marks the injected
 // form, so a cache never mixes the two).
 // The injected index's ETag: the file's hex digits (after the opening quote) and this mark.
@@ -192,7 +229,11 @@ const INJECTED_SUFFIX: []u8 = "-web"
 
 fn serve_index(req: &http.Request, res: &mut http.Response, e: &embed.Entry, head: []u8) !void {
     _ = res.header("Cache-Control", REVALIDATE)
-    let at = if head.len > 0 { injection_point(e.bytes) } else { None }
+    let at = if head.len > 0 and not references_client(e.bytes) {
+        injection_point(e.bytes)
+    } else {
+        None
+    }
     let Some(cut) = at else {
         res.file(req, Some(*e))
         return Ok()
@@ -235,8 +276,13 @@ fn tag_listed(list: []u8, etag: []u8) bool {
 }
 
 fn serve_client(req: &http.Request, res: &mut http.Response) !void {
+    serve_script(res, CLIENT_JS)
+}
+
+// A script of std.web's own (`/_web/..`): revalidated, as the client is.
+fn serve_script(res: &mut http.Response, js: []u8) !void {
     _ = res.header("Cache-Control", REVALIDATE)
-    res.bytes("text/javascript; charset=utf-8", CLIENT_JS)
+    res.bytes("text/javascript; charset=utf-8", js)
     Ok()
 }
 
@@ -264,6 +310,12 @@ fn is_api(path: []u8, prefix: []u8) bool {
 }
 
 // The last segment has a `.` (not a leading one): `logo.png`, not `threads/42` or `.well-known`.
+// A path the SPA's page must never answer: `//..` (a doubled slash: an API client joined a base URL and a path)
+// and `.well-known/..` (ACME challenges, app associations), unless the tree has the file.
+fn never_index(path: []u8) bool {
+    mem.starts_with(u8, path, "/") or mem.starts_with(u8, path, ".well-known/")
+}
+
 fn has_extension(path: []u8) bool {
     let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
     match mem.last_index_of(u8, base, b'.') {
@@ -272,12 +324,16 @@ fn has_extension(path: []u8) bool {
     }
 }
 
-/// Whether `path` is a fingerprinted asset: below `assets_dir` (when not empty), or a file name whose last `-` or
-/// `.` part before the extension is 8 to 64 letters and digits with a digit among them (`app-3f9a1c2e.js`,
-/// `main.0a1b2c3d4e.css`).  Such a file never changes under its name, so it is cached for good.
+/// Whether `path` is a fingerprinted asset, cached for good since it never changes under its name.  A page
+/// (`.html`, `.htm`) never is: its URL is the one people keep.  Otherwise: below `assets_dir` (when not empty),
+/// or a file name whose last `-` or `.` part before the extension has a hash's shape, 8 to 64 characters of
+/// either lowercase hex with a letter and a digit (`app-3f9a1c2e.js`, `main.0a1b2c3d4e.css`) or base64url
+/// letters and digits with a lowercase letter, a digit and an uppercase letter past the first (`index-Di3rgTda.js`).
+/// A date (`report-20261124.json`) or a word with a number (`terms-2025update.txt`, `Notes2025`) is not a hash.
 pub fn fingerprinted(path: []u8, assets_dir: []u8) bool {
-    if assets_dir.len > 0 and mem.starts_with(u8, path, assets_dir) { return true }
     let base = path.slice((mem.last_index_of(u8, path, b'/') ?? usize.MAX) +% 1, path.len) ?? path
+    if mem.ends_with(u8, base, ".html") or mem.ends_with(u8, base, ".htm") { return false }
+    if assets_dir.len > 0 and mem.starts_with(u8, path, assets_dir) { return true }
     let dot = mem.last_index_of(u8, base, b'.') ?? return false
     let stem = base.slice(0, dot) ?? return false
     var cut: usize = 0
@@ -288,13 +344,21 @@ pub fn fingerprinted(path: []u8, assets_dir: []u8) bool {
     let tail = stem.slice(cut, stem.len) ?? return false
     if tail.len < 8 or tail.len > 64 { return false }
     var digit = false
-    for c in tail {
+    var lower = false
+    var upper = false
+    var hex = true
+    for i in 0..tail.len {
+        let c = tail[i]
         let is_digit = c >= b'0' and c <= b'9'
-        let is_letter = (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z')
-        if not is_digit and not is_letter { return false }
-        if is_digit { digit = true }
+        let is_lower = c >= b'a' and c <= b'z'
+        let is_upper = c >= b'A' and c <= b'Z'
+        if not is_digit and not is_lower and not is_upper { return false }
+        digit = digit or is_digit
+        lower = lower or is_lower
+        upper = upper or (is_upper and i > 0)  // past the first: not a capitalized word
+        hex = hex and (is_digit or (c >= b'a' and c <= b'f'))
     }
-    digit
+    digit and lower and (hex or upper)
 }
 
 /// The build id of `d`: 16 hex digits of a hash over every file's path and sha256, so it changes with any byte
@@ -310,7 +374,7 @@ pub fn build_id(d: embed.Dir) [16]u8 {
     hex16(h.finish())
 }
 
-fn hex16(v: u64) [16]u8 {
+pub(package) fn hex16(v: u64) [16]u8 {
     let digits = "0123456789abcdef"
     var out: [16]u8 = [48u8] ** 16
     var rest = v
@@ -327,10 +391,11 @@ fn hex16(v: u64) [16]u8 {
 /// `EventSource` on a `web.Live` stream: JSON messages, and the build id) and, when the page opens no live
 /// stream, watches `/_web/reload` for the build id alone.  A new build id reloads the page, after
 /// `charmi.beforeReload()` if the page set one (to keep a scroll position, a draft).
-pub const CLIENT_JS: []u8 =
+const CLIENT_HEAD: []u8 =
     \\// std.web client: reloads the page when the server's build changes; charmi.live(url, onMessage, onResync)
     \\// subscribes to a std.web live channel (JSON messages, resumed with Last-Event-ID on reconnect).
     \\(() => {
+    \\  if (window.charmi) return;  // loaded twice (a page that carries the tag and an injected one): the first wins
     \\  const me = document.currentScript;
     \\  if (me && me.dataset.sw && "serviceWorker" in navigator) navigator.serviceWorker.register(me.dataset.sw);
     \\  let build = null, live = false;
@@ -338,13 +403,28 @@ pub const CLIENT_JS: []u8 =
     \\    if (build === null) { build = id; return; }
     \\    if (id === build) return;
     \\    if (window.charmi.beforeReload) window.charmi.beforeReload();
-    \\    location.reload();
+    \\    reloadOnce();
+    \\  };
+    \\  // A controlling service worker serves the old precached app until it updates: fetch the new worker first and
+    \\  // reload once it takes control (its skipWaiting + clients.claim), or after a few seconds regardless.
+    \\  let reloading = false;
+    \\  const reloadOnce = async () => {
+    \\    if (reloading) return;
+    \\    reloading = true;
+    \\    const sw = navigator.serviceWorker;
+    \\    if (!(sw && sw.controller)) { location.reload(); return; }
+    \\    sw.addEventListener("controllerchange", () => location.reload());
+    \\    setTimeout(() => location.reload(), 4000);
+    \\    try { const reg = await sw.getRegistration(); if (reg) await reg.update(); } catch (_) { location.reload(); }
     \\  };
     \\  const open = (url) => {
     \\    const es = new EventSource(url);
     \\    es.addEventListener("build", (e) => seen(e.data));
     \\    return es;
     \\  };
+    \\
+
+const CLIENT_TAIL: []u8 =
     \\  window.charmi = {
     \\    beforeReload: null,
     \\    get build() { return build; },
@@ -355,10 +435,20 @@ pub const CLIENT_JS: []u8 =
     \\      if (onResync) es.addEventListener("resync", () => onResync());
     \\      return es;
     \\    },
+    \\    push: webPush,
     \\  };
-    \\  addEventListener("load", () => { if (!live) open("/_web/reload"); });
+    \\  // a refused stream (a 503: the server is full) is closed for good: open it again later
+    \\  const watch = () => {
+    \\    const es = open("/_web/reload");
+    \\    es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(watch, 5000 + Math.random() * 5000); };
+    \\  };
+    \\  addEventListener("load", () => { if (!live) watch(); });
     \\})();
     \\
+
+/// The client snippet's text: the head, the push API (std.web.client, one source with the generated TypeScript module)
+/// and the tail.
+pub const CLIENT_JS: []u8 = text.concat(text.concat(CLIENT_HEAD, client.PUSH_JS), CLIENT_TAIL)
 
 test "fingerprinted assets" {
     testing.expect(fingerprinted("assets/index-DiwrgTda.js", "assets/"))?
@@ -368,6 +458,11 @@ test "fingerprinted assets" {
     testing.expect(not fingerprinted("app.js", ""))?
     testing.expect(not fingerprinted("my-component.js", ""))?
     testing.expect(not fingerprinted("sw.js", "assets/"))?
+    testing.expect(fingerprinted("index-Di3rgTda.js", ""))?
+    testing.expect(not fingerprinted("assets/about.html", "assets/"))?
+    testing.expect(not fingerprinted("report-20261124.json", ""))?
+    testing.expect(not fingerprinted("terms-2025update.txt", ""))?
+    testing.expect(not fingerprinted("Release-Notes2025.txt", ""))?
 }
 
 test "extensions, API paths and ETag lists" {
@@ -386,6 +481,21 @@ test "extensions, API paths and ETag lists" {
     testing.expect(injection_point("<head><title></title></head><script>") == Some(21))?
     testing.expect(injection_point("<p>no head</p>").is_none())?
     testing.expect(not tag_listed("\"a\"", "\"b\""))?
+}
+
+test "a page that carries the client tag is not injected again" {
+    testing.expect(references_client("<head><script src=\"/_web/client.js\"></script></head>"))?
+    testing.expect(references_client("<script defer src=\"/_web/client.js?v=3\">"))?
+    testing.expect(references_client("<script src='/_web/client.js'>"))?
+    testing.expect(not references_client("<head><script src=\"/assets/app.js\"></script></head>"))?
+    testing.expect(not references_client("<script src=\"/_web/client.js.map\">"))?
+    testing.expect(not references_client("<head></head>"))?
+}
+
+test "the client is idempotent and reloads through a controlling service worker" {
+    testing.expect(mem.index_of_slice(u8, CLIENT_JS, "if (window.charmi) return;").is_some())?
+    testing.expect(mem.index_of_slice(u8, CLIENT_JS, "\"controllerchange\"").is_some())?
+    testing.expect(mem.index_of_slice(u8, CLIENT_JS, "reg.update()").is_some())?
 }
 
 test "a build id is 16 hex digits and depends on the tree" {

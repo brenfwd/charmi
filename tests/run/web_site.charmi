@@ -53,8 +53,11 @@ fn url(addr: SocketAddr, path: []u8, out: &mut StrBuf(128)) []u8 {
 
 // `GET path -> status content-type cache-control (n bytes)`, with the body's first line when `show`.
 fn get(env: &Env, addr: SocketAddr, path: []u8, headers: []([]u8, []u8), w: Stdout) void {
-    var u = StrBuf(128).new()
-    match http.fetch(env, url(addr, path, &mut u), http.Fetch { headers: headers }) {
+    var u = StrBuf(128).init()
+    match http.fetch(env, url(addr, path, &mut u), http.Fetch {
+        headers: headers,
+        allow: http.Policy.loopback_only()
+    }) {
         Ok(r) => {
             _ = w.print(
                 "GET {} -> {} {} [{}]",
@@ -78,14 +81,19 @@ fn get(env: &Env, addr: SocketAddr, path: []u8, headers: []([]u8, []u8), w: Stdo
 
 // The index's ETag, then the same request with it: 304.
 fn revalidate(env: &Env, addr: SocketAddr, w: Stdout) void {
-    var u = StrBuf(128).new()
-    let Ok(first) = http.fetch(env, url(addr, "/", &mut u), http.Fetch {}) else { return }
-    var tag = StrBuf(128).new()
+    var u = StrBuf(128).init()
+    let Ok(first) = http.fetch(env, url(addr, "/", &mut u), http.Fetch {
+        allow: http.Policy.loopback_only()
+    }) else { return }
+    var tag = StrBuf(128).init()
     _ = io.print(&mut tag, "{}", first.header("etag") ?? "")
     first.deinit()
     let marked = mem.ends_with(u8, tag.as_str().as_bytes(), "-web\"")
     let again: []([]u8, []u8) = &[("If-None-Match", tag.as_str().as_bytes())]
-    match http.fetch(env, url(addr, "/threads/7", &mut u), http.Fetch { headers: again }) {
+    match http.fetch(env, url(addr, "/threads/7", &mut u), http.Fetch {
+        headers: again,
+        allow: http.Policy.loopback_only()
+    }) {
         Ok(r) => {
             _ = w.print(
                 "index again: {} body {} (injected ETag {})\n",
@@ -113,16 +121,16 @@ const Stream = struct {
             seen: 0
         }
         let Some(conn) = &mut s.conn else { return s }
-        var req = StrBuf(256).new()
+        var req = StrBuf(256).init()
         if last_id.len > 0 {
             _ = io.print(
                 &mut req,
-                "GET {} HTTP/1.1\r\nHost: x\r\nLast-Event-ID: {}\r\n\r\n",
+                "GET {} HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: {}\r\n\r\n",
                 path,
                 last_id,
             )
         } else {
-            _ = io.print(&mut req, "GET {} HTTP/1.1\r\nHost: x\r\n\r\n", path)
+            _ = io.print(&mut req, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path)
         }
         _ = conn.write_all(req.as_str().as_bytes())
         s
@@ -152,6 +160,13 @@ const Stream = struct {
     }
 }
 
+// The epoch of the first event id `s` read (`id: <16 hex>-<n>`).
+fn epoch_of(s: &Stream) []u8 {
+    let got = s.got.as_slice()
+    let at = mem.index_of_slice(u8, got, "id: ") ?? return ""
+    got.slice(at +% 4, at +% 20) ?? ""
+}
+
 fn live_steps(env: &Env, addr: SocketAddr, app: &App, w: Stdout) !void {
     defer var a = Stream.open(env, addr, "/api/events", "")
     w.print(
@@ -161,31 +176,30 @@ fn live_steps(env: &Env, addr: SocketAddr, app: &App, w: Stdout) !void {
     )?
     // a joined before it sent the build id: each publish reaches it
     w.print("published {}\n", app.live.publish(&Msg { n: 1 })?)?
-    w.print("a: 1 {}\n", a.expect("id: 1\ndata: {\"n\":1}\n\n"))?
+    w.print("a: 1 {}\n", a.expect("-1\ndata: {\"n\":1}\n\n"))?
     _ = app.live.publish(&Msg { n: 2 })?
     _ = app.live.publish(&Msg { n: 3 })?
     w.print(
         "a: 2 {}, 3 {}\n",
-        a.expect("id: 2\ndata: {\"n\":2}\n\n"),
-        a.expect("id: 3\ndata: {\"n\":3}"),
+        a.expect("-2\ndata: {\"n\":2}\n\n"),
+        a.expect("-3\ndata: {\"n\":3}"),
     )?
     // a new client: the newest message only
     defer var b = Stream.open(env, addr, "/api/events", "")
-    w.print(
-        "b: greeted with 3 {}\n",
-        b.expect("event: build") and b.expect("id: 3\ndata: {\"n\":3}"),
-    )?
-    // a reconnect after 1: 2 and 3 again
-    defer var c = Stream.open(env, addr, "/api/events", "1")
+    w.print("b: greeted with 3 {}\n", b.expect("event: build") and b.expect("-3\ndata: {\"n\":3}"))?
+    // a reconnect after 1 (`<epoch>-1`, as `a` saw it): 2 and 3 again
+    var seen_1 = StrBuf(64).init()
+    _ = io.print(&mut seen_1, "{}-1", epoch_of(&a))
+    defer var c = Stream.open(env, addr, "/api/events", seen_1.as_str().as_bytes())
     w.print(
         "c: replay {}\n",
-        c.expect("id: 2\ndata: {\"n\":2}\n\n") and c.expect("id: 3\ndata: {\"n\":3}"),
+        c.expect("-2\ndata: {\"n\":2}\n\n") and c.expect("-3\ndata: {\"n\":3}"),
     )?
-    // ids from an earlier run of the server: a resync, then the newest
+    // an id of no epoch (an earlier run's): a resync, then the newest
     defer var d = Stream.open(env, addr, "/api/events", "99")
     w.print(
         "d: resync {}\n",
-        d.expect("event: resync\ndata: \n\n") and d.expect("id: 3\ndata: {\"n\":3}"),
+        d.expect("event: resync\ndata: \n\n") and d.expect("-3\ndata: {\"n\":3}"),
     )?
     w.print("clients {}\n", app.live.clients())?
     // the build stream of a page with no live channel

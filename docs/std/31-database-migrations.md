@@ -40,9 +40,32 @@ pub fn open(alloc: Allocator, path: []u8) !sqlite.Conn {
 - **Re-runs are free.**  Up to date, `run` writes nothing.
 
 `run` returns a `migrate.Report`: `from` and `to` (the versions before and after), `objects_changed` (the views and
-triggers were re-created differently) and `changed()` (either); `{}` prints it as a sentence.  It fails with a
-`migrate.MigrateError` (`{}` prints a sentence for the operator): `TooNew`, `Step` (the version, the step's name and the
-database's error), `ForeignKey` (the table), `InTransaction` (`run` was called inside one), `Db`.
+triggers were re-created differently), `marked` (the database was given the plan's `application_id`, below) and
+`changed()` (any of them); `{}` prints it as a sentence.  It fails with a `migrate.MigrateError` (`{}` prints a
+sentence for the operator): `TooNew`, `Step` (the version, the step's name and the database's error), `ForeignKey`
+(the table), `InTransaction` (`run` was called inside one), `Drift` (`check_upgrades`), `Foreign` (another
+program's database), `Db`.  Each payload has the same `{}` sentence, so an error set a function infers from
+`MigrateError` and other errors (`!Report` with an allocation in it) prints exactly as `MigrateError` does.
+
+### Marking the database as the program's
+
+`application_id` stamps the program's mark on its files (`PRAGMA application_id`, a 32-bit number in the
+database header; `file` and other tools read it), inside `run`'s transaction:
+
+```charmi
+pub const SCHEMA = migrate.Plan {
+    steps: &[Step.sql("tables", orm.tables_sql(db.Schema))],
+    objects: orm.views_sql(db.Schema),
+    application_id: 0x46524447,   // "FRDG"
+}
+```
+
+- a new database, and one this plan migrated before it had the id, is given it with the steps (`done.marked`);
+- a database with another id, or with tables but neither an id nor a version (another program's, or one made
+  before migrations), is refused before anything is written: `MigrateError.Foreign`;
+- a run that fails leaves no mark, so the next run sees a new database again.  Setting the id yourself after
+  `run` leaves a window: a crash between the two leaves a migrated but unmarked file, which a later start then
+  refuses as foreign.
 
 ## Steps
 
@@ -51,17 +74,21 @@ database's error), `ForeignKey` (the table), `InTransaction` (`run` was called i
 | `Step.sql(name, sql)` | Runs hand-written SQL, any number of statements (data fixes, `CREATE TABLE`, anything); `name` is only shown by `preview` and errors. |
 | `Step.add_column(table, def)` | `ALTER TABLE table ADD COLUMN def`; skipped when the column is already there. |
 | `Step.add_index(table, columns)`, `add_unique_index` | `CREATE [UNIQUE] INDEX IF NOT EXISTS table_columns ON table (columns)`. |
-| `Step.create_table(name, T)` | `CREATE TABLE IF NOT EXISTS` with a column per `pub` field of the struct `T`. |
-| `Step.add_field(table, T, field)` | `add_column` of one field of `T`, typed the same way. |
+| `Step.create_table(name, T)` | `CREATE TABLE IF NOT EXISTS` and its indexes, from the struct `T` as std.db.orm declares it. |
+| `Step.add_field(table, T, field)` | `add_column` of one field of `T`, declared the same way, and its `@orm.index`. |
 | `Step.rebuild(table, create)` | A change `ALTER TABLE` cannot make (below). |
 | `Step.rebuild_with(table, create, select)` | `rebuild`, filling the new table from `select`. |
 
-Struct fields map as integers and `bool` to `INTEGER`, `f64` to `REAL`, `[]u8` to `TEXT`, each `NOT NULL` unless it
-is `?T`; an integer field `id` is the `INTEGER PRIMARY KEY`.  A field of any other type is a compile error at the
-field, and `add_field` with a name the struct does not have is one at the call:
+A struct makes the table std.db.orm makes from it (docs/std/30-typed-sql.md): integers and `bool` are `INTEGER`,
+`f64` `REAL`, text `TEXT`, `List(u8)` `BLOB`, each `NOT NULL` unless it is `?T`, with the field's
+`@orm.primary_key`, `@orm.unique`, `@orm.index` (its `name` and `collate`), `@orm.default`, `@orm.check` and
+`@orm.references`.  So the ORM's row structs and the plan's tables cannot disagree.  A field of any other type is a
+compile error at the field; so is an `add_field` of a field `ALTER TABLE` cannot add (a key or `@orm.unique`: rebuild
+the table; not `?T` and no `@orm.default`: the rows already there would have no value), and `add_field` with a
+name the struct does not have is one at the call:
 
 ```
-error[C0005]: a column is an integer, `bool`, `f64` or `[]u8` (or `?` of one), not `[]i32`
+error[C0005]: a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `[]i32`
   --> src/schema.charmi:12:5
    |
 12 |     pub sizes: []i32,
@@ -82,7 +109,8 @@ or key needs the table rebuilt.  `Step.rebuild("items", NEW_CREATE)` does SQLite
 5. copy the rows: the columns both tables have, by name; or `rebuild_with`'s `SELECT ... FROM items_old`, which
    can compute new columns (`round(price * 100)`) or drop rows.  A new `NOT NULL` column needs a `DEFAULT`
    or `rebuild_with`, or the copy fails;
-6. drop `items_old`, re-create the saved indexes, triggers and views;
+6. drop `items_old`, re-create the saved indexes (those `NEW_CREATE` did not make already: `orm.table_ddl` comes
+   with the table's indexes), triggers and views;
 7. after every step, `pragma_foreign_key_check`: a row pointing nowhere rolls everything back with
    `MigrateError.ForeignKey` naming the table.
 
@@ -120,7 +148,8 @@ PRAGMA user_version = 3;
 
 `check_upgrades` is the test every program with a plan should have.  For each old version `v` it builds a database
 with steps 1 to `v` (and the `seeds` of those versions), migrates it, and checks that it has the schema a fresh
-database has (columns in any order, as `ADD COLUMN` appends them; foreign keys; indexes; views; triggers), that
+database has (columns in any order, as `ADD COLUMN` appends them; foreign keys; indexes; views; triggers; `CHECK`
+constraints and column defaults, compared without whitespace, keyword case or redundant outer parentheses), that
 each invariant query is true (from every version, the empty one too), that `PRAGMA integrity_check` passes, and that a second `run` changes nothing:
 
 ```charmi
@@ -188,8 +217,52 @@ Fridgie's existing databases have `user_version` 0 and some or all of the tables
 `IF NOT EXISTS`, and `add_column` skips a column that is there, so both releases' databases are adopted as they are
 (tests/sqlite/src/db_migrate.charmi checks both, and every version against today's schema.sql).
 
-## Seam
+### With std.db.orm
 
-Struct-derived steps follow plain type rules today.  When the ORM moves into std, `create_table` and `add_field`
-read its field annotations (`@sql.primary_key`, `@sql.unique`, `@sql.index`), and a plan can be checked against
-the ORM's schema struct.  Decision: std-db-migrate.
+When the program's tables are ORM structs, the plan takes their DDL from the schema instead of a copy of it.
+Fridgie wrote the loops itself, and set its mark after `run`:
+
+```charmi
+// db.charmi
+pub const TABLES: []u8 = tables_sql()
+fn tables_sql() []u8 {
+    comptime {
+        var out: []u8 = ""
+        for t in 0..Db.SCHEMA.tables.len {
+            if not Db.SCHEMA.tables[t].view { out = text.concat(out, text.concat(orm.table_sql(Schema, Db.SCHEMA, t), "\n")) }
+        }
+        out
+    }
+}
+pub fn table_ddl(comptime name: []u8) []u8 { /* the same loop, by name */ }
+pub const VIEWS: []u8 = views_sql()   // the same loop again, for the views
+
+// schema.charmi
+pub const PLAN = migrate.Plan { steps: &[Step.sql("tables", db.TABLES)], objects: text.concat(db.VIEWS, TRIGGERS) }
+pub fn bring_up_to_date(conn: &mut sqlite.Conn) migrate.MigrateError!migrate.Report {
+    if foreign(conn)? { return Err(migrate.MigrateError.Db(sdb.Error.Mismatch)) }
+    let ours = conn.scalar(i64, "PRAGMA application_id", &[])? == APP_ID
+    let done = PLAN.run(conn)?
+    if not ours { conn.exec("PRAGMA application_id = 1179796551")? }   // a crash here: refused forever
+    Ok(done)
+}
+```
+
+After, the loops and the mark are the library's, and the mark is set in the migration's transaction:
+
+```charmi
+// schema.charmi
+pub const PLAN = migrate.Plan {
+    steps: &[
+        Step.sql("tables", orm.tables_sql(db.Schema)),
+        // later: Step.rebuild("items", orm.table_ddl(db.Schema, "items")),
+    ],
+    objects: text.concat(orm.views_sql(db.Schema), TRIGGERS),
+    application_id: 0x46524447,   // "FRDG"
+}
+// main.charmi: `PLAN.run(conn)` refuses a foreign database itself (`MigrateError.Foreign`)
+```
+
+A struct-derived step and the ORM produce the same DDL, and an ORM table compares equal to the same table written
+by hand (`migrate.compare_schemas`; `NOT NULL` on an `INTEGER PRIMARY KEY` is not a difference, since databases
+an earlier std.db.orm made have it).  Decisions: std-db-migrate, orm-friction.
