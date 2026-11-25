@@ -1,0 +1,278 @@
+// steps_find: the build steps of a compile (build.steps): every `@embed_dir("path", build = "...")` call of
+// the parsed program and every `[[build.step]]` of the build's manifests.  `run_stage` is the driver's `steps`
+// stage; `stale_hints` is what the language server shows instead of running them.
+//
+// An embed's step runs in the output's parent directory (`@embed_dir("../web/dist", build = "bun run build")`
+// in src/main.charmi runs `bun run build` in web/), whose files are its default inputs.  A manifest step runs in
+// the package's directory.  The call's arguments are read here as written; sema checks them (a step whose call
+// sema would refuse is not run: its arguments are not literals).
+
+import build.driver.path_ops
+import build.generate
+import build.project
+import build.project.search.SearchPath
+import build.steps
+import build.steps.Step
+import build.steps_key
+import build.steps_key.Spec
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Ast
+import frontend.ast.Kind
+import std.collections.List
+import std.env.Env
+import std.mem
+import support.ids
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }
+
+/// The driver's `steps` stage: runs the steps that are out of date; false after a diagnostic.  A generator's
+/// own compile (build.generate) runs none: its parent's compile does.
+pub fn run_stage(env: &Env, ds: &mut Diagnostics, a: &Ast, sp: ?&SearchPath) Abort!bool {
+    if env.vars().get(generate.ENV_NAME).is_some() { return Ok(true) }
+    defer var found = List(Step).init(ds.alloc())
+    if sp is Some(s) { manifest_steps(ds, s, &mut found)? }
+    embed_steps(ds, a, None, &mut found)?
+    steps.run_all(env, ds, &found)
+}
+
+/// A note at each `@embed_dir` of `file` whose step would run (its inputs changed, or its output is missing):
+/// the language server's hint, which never runs a step.
+pub fn stale_hints(env: &Env, ds: &mut Diagnostics, a: &Ast, file: u32) Abort!void {
+    defer var found = List(Step).init(ds.alloc())
+    embed_steps(ds, a, Some(file), &mut found)?
+    defer var text = List(u8).init(ds.alloc())
+    defer var msg = List(u8).init(ds.alloc())
+    for st in found.as_slice() {
+        text.clear()
+        put(&mut text, ds.get_text(st.spec))?
+        let s = steps_key.parse(&text) ?? continue
+        if not steps.stale(env, s)? { continue }
+        msg.clear()
+        put(&mut msg, "the directory of ")?
+        put(&mut msg, ds.get_text(st.what))?
+        put(&mut msg, " is out of date: its build step `")?
+        put(&mut msg, s.cmd)?
+        put(&mut msg, "` runs on the next `charmi build`, `run` or `test`")?
+        let m = ds.text(&msg)?
+        let h = ds.text(
+            "the language server never runs build steps; run `charmi build` to bring it up to date",
+        )?
+        let _ = ds.note(m, st.span, Some(h))?
+    }
+    Ok()
+}
+
+// -- `@embed_dir` calls ------------------------------------------------------------------------------------
+
+/// The steps of the `@embed_dir` calls (of `file` only, when given) that name a `build` command.
+fn embed_steps(ds: &mut Diagnostics, a: &Ast, file: ?u32, out: &mut List(Step)) Abort!void {
+    var i: u32 = 0
+    while i < a.len() {
+        let id = ast.NodeId { i: ids.NodeId.try_from(i) ?? break }
+        i +%= 1
+        let node = *(a.get(id) ?? continue)
+        let call = match node.kind {
+            Kind.BuiltinCall(c) => c,
+            _ => continue,
+        }
+        if a.name(call.name) != "embed_dir" or call.args.len != 1 { continue }
+        if file is Some(f) and node.span.file != f { continue }
+        embed_step(ds, a, call, node.span, out)?
+    }
+    Ok()
+}
+
+/// The written options of one call: `build`, and `inputs` and `env` `\n`-joined.
+const Written = linear struct {
+    build: List(u8),
+    inputs: List(u8),
+    env: List(u8),
+
+    fn init(ds: &Diagnostics) Written {
+        Written {
+            build: List(u8).init(ds.alloc()),
+            inputs: List(u8).init(ds.alloc()),
+            env: List(u8).init(ds.alloc())
+        }
+    }
+
+    fn deinit(self: Self) void {
+        let Written { build, inputs, env } = self
+        build.deinit()
+        inputs.deinit()
+        env.deinit()
+    }
+}
+
+fn embed_step(
+    ds: &mut Diagnostics,
+    a: &Ast,
+    call: ast.BuiltinCall,
+    span: Span,
+    out: &mut List(Step),
+) Abort!void {
+    let rel = str_lit(a, *(a.list(call.args).get(0) ?? return Ok())) ?? return Ok()
+    var w = Written.init(ds)
+    let r = read_written(a, call, &mut w)
+    defer w.deinit()
+    if not r? or w.build.len() == 0 { return Ok() }
+    // The output: the call's path from the calling file's directory, its step's directory the parent.
+    defer var path = List(u8).init(ds.alloc())
+    put(&mut path, ds.file_path(span.file))?
+    path_ops.dirname(&mut path)
+    if path.len() == 0 { put(&mut path, ".")? }
+    put(&mut path, "/")?
+    put(&mut path, rel)?
+    defer var abs = List(u8).init(ds.alloc())
+    if not path_ops.abspath(&path, &mut abs) { return Ok() }
+    let full = abs.as_slice()
+    let cut = last_slash(full) ?? return Ok()
+    let dir = if cut == 0 { "/" } else { full.slice(0, cut) ?? "" }
+    let spec = Spec {
+        dir: dir,
+        out: full.slice(cut +% 1, full.len) ?? "",
+        cmd: &w.build,
+        inputs: &w.inputs,
+        env: &w.env
+    }
+    defer var t = List(u8).init(ds.alloc())
+    steps_key.spell(spec, &mut t)?
+    defer var what = List(u8).init(ds.alloc())
+    put(&mut what, "`@embed_dir(\"")?
+    put(&mut what, rel)?
+    put(&mut what, "\")`")?
+    add(ds, &t, span, &what, out)
+}
+
+fn last_slash(s: []u8) ?usize {
+    var k = s.len
+    while k > 0 {
+        k -%= 1
+        if *(s.get(k) ?? &0) == 47 { return Some(k) }
+    }
+    None
+}
+
+/// `build`, `inputs` and `env` into `w`; false when one is not written as a literal.
+fn read_written(a: &Ast, call: ast.BuiltinCall, w: &mut Written) Abort!bool {
+    for kn in a.list(call.kwargs) {
+        let kw = match (a.get(kn) ?? continue).kind {
+            Kind.KwArg(k) => k,
+            _ => continue,
+        }
+        let ok = match a.name(kw.name) {
+            "build" => match str_lit(a, kw.value) {
+                Some(s) => put(&mut w.build, s).is_ok(),
+                None => false,
+            },
+            "inputs" => str_list(a, kw.value, &mut w.inputs)?,
+            "env" => str_list(a, kw.value, &mut w.env)?,
+            _ => true,
+        }
+        if not ok { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn unparen(a: &Ast, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    for n in 0u32..4096 {
+        match (a.get(cur) ?? return cur).kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+fn str_lit(a: &Ast, e: ast.NodeId) ?[]u8 {
+    match (a.get(unparen(a, e)) ?? return None).kind {
+        Kind.StrLit(s) => Some(a.text.get(s.value)),
+        _ => None,
+    }
+}
+
+/// A list of string literals (or one) `\n`-joined onto `out`; false when it is not one.
+fn str_list(a: &Ast, e: ast.NodeId, out: &mut List(u8)) Abort!bool {
+    let v = unparen(a, e)
+    let elems = match (a.get(v) ?? return Ok(false)).kind {
+        Kind.ArrayLit(al) => a.list(al.elems),
+        Kind.StrLit(_) => return Ok(push_line(out, str_lit(a, v) ?? "")?),
+        _ => return Ok(false),
+    }
+    for x in elems {
+        let s = str_lit(a, x) ?? return Ok(false)
+        if not push_line(out, s)? { return Ok(false) }
+    }
+    Ok(true)
+}
+
+fn push_line(out: &mut List(u8), s: []u8) Abort!bool {
+    if s.len == 0 or mem.index_of(s, 10).is_some() or mem.index_of(s, 0).is_some() {
+        return Ok(false)
+    }
+    if out.len() > 0 { out.push(10)? }
+    put(out, s)?
+    Ok(true)
+}
+
+/// Adds the step spelled `t` (steps_key.spell) unless the same step is already there (two calls embedding one
+/// directory).
+fn add(ds: &mut Diagnostics, t: []u8, span: ?Span, what: []u8, out: &mut List(Step)) Abort!void {
+    for st in out.as_slice() {
+        if mem.eql(ds.get_text(st.spec), t) { return Ok() }
+    }
+    let s = ds.text(t)?
+    let wt = ds.text(what)?
+    out.push(Step { spec: s, span: span, what: wt })?
+    Ok()
+}
+
+// -- `[[build.step]]` --------------------------------------------------------------------------------------
+
+/// The `[[build.step]]`s of the build's packages: each dependency's, then the root package's.
+fn manifest_steps(ds: &mut Diagnostics, sp: &SearchPath, out: &mut List(Step)) Abort!void {
+    defer var order = List(u32).init(ds.alloc())
+    for d in sp.deps.as_slice() {
+        match sp.pkg_info(d) {
+            Some(info) => if info.manifest is Some(mi) { order.push(mi)? },
+            None => {},
+        }
+    }
+    if sp.manifest is Some(mi) { order.push(mi)? }
+    for mi in order.as_slice() {
+        let m = sp.manifests.get(mi as usize) ?? continue
+        package_steps(ds, m, out)?
+    }
+    Ok()
+}
+
+fn package_steps(ds: &mut Diagnostics, m: &project.Manifest, out: &mut List(Step)) Abort!void {
+    defer var dir = List(u8).init(ds.alloc())
+    defer var what = List(u8).init(ds.alloc())
+    defer var t = List(u8).init(ds.alloc())
+    for bs in m.build_steps.as_slice() {
+        dir.clear()
+        t.clear()
+        what.clear()
+        if not path_ops.abspath(ds.get_text(m.dir), &mut dir) { continue }
+        let o = ds.get_text(bs.out)
+        let spec = Spec {
+            dir: &dir,
+            out: o.slice(if mem.starts_with(o, "./") { 2 } else { 0 }, o.len) ?? o,
+            cmd: ds.get_text(bs.run),
+            inputs: ds.get_text(bs.inputs),
+            env: ds.get_text(bs.env)
+        }
+        steps_key.spell(spec, &mut t)?
+        put(&mut what, "`[[build.step]]` `out = \"")?
+        put(&mut what, o)?
+        put(&mut what, "\"`")?
+        add(ds, &t, bs.span, &what, out)?
+    }
+    Ok()
+}

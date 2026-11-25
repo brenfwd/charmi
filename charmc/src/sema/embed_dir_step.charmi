@@ -1,0 +1,92 @@
+// sema.embed_dir_step: the build-step options of `@embed_dir` (decision build-steps):
+//
+//     @embed_dir("../web/dist", build = "bun run build", inputs = ["src", "index.html"], env = ["MODE"])
+//
+// Sema only checks how they are written; the driver's `steps` stage (build.steps_find) reads the same
+// literals and runs the command before sema reads the directory.
+
+import diagnostics.Abort
+import diagnostics.Span
+import diagnostics.Text
+import frontend.ast
+import frontend.ast.Kind
+import sema.embed_check
+import sema.state.Checker
+import std.collections.List
+import std.mem
+
+/// The options a build step adds; `step_option` takes them.
+pub fn is_step_option(name: []u8) bool { name == "build" or name == "inputs" or name == "env" }
+
+const HELP: []u8 =
+    "write `build = \"bun run build\"` (a shell command run in the directory's parent), optionally with `inputs = [\"src\", \"index.html\"]` and `env = [\"MODE\"]` (spec 6.1)"
+
+fn unparen(ck: &Checker, e: ast.NodeId) ast.NodeId {
+    var cur = e
+    for n in 0u32..4096 {
+        match (ck.ast.get(cur) ?? return cur).kind {
+            Kind.Paren(p) => { cur = p.inner },
+            _ => return cur,
+        }
+    }
+    cur
+}
+
+/// A non-empty string literal on one line (None: something else).
+fn line_lit(ck: &Checker, e: ast.NodeId) ?[]u8 {
+    match (ck.ast.get(unparen(ck, e)) ?? return None).kind {
+        Kind.StrLit(s) => {
+            let t = ck.ast.text.get(s.value)
+            if t.len == 0 or mem.index_of(t, 10).is_some() or mem.index_of(t, 0).is_some() {
+                None
+            } else {
+                Some(t)
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Checks option `name` (one of `is_step_option`'s) written as `value`; false after reporting.
+pub fn step_option(ck: &mut Checker, name: []u8, value: ast.NodeId, kspan: Span) Abort!bool {
+    let vspan = ck.ast.span(value) ?? kspan
+    if name == "build" {
+        if line_lit(ck, value).is_some() { return Ok(true) }
+        return bad(
+            ck,
+            "the `build` option of `@embed_dir` must be a non-empty string literal on one line",
+            vspan,
+        )
+    }
+    let v = unparen(ck, value)
+    let good = match (ck.ast.get(v) ?? return Err(Abort.Internal)).kind {
+        Kind.ArrayLit(al) => all_lines(ck, ck.ast.list(al.elems)),
+        Kind.StrLit(_) => line_lit(ck, v).is_some(),
+        _ => false,
+    }
+    if good { return Ok(true) }
+    defer var msg = List(u8).init(ck.alloc)
+    msg.extend_from_slice("the `")?
+    msg.extend_from_slice(name)?
+    msg.extend_from_slice("` option of `@embed_dir` must be a list of non-empty string literals")?
+    bad(ck, &msg, vspan)
+}
+
+fn all_lines(ck: &Checker, elems: []ast.NodeId) bool {
+    for x in elems {
+        if line_lit(ck, x).is_none() { return false }
+    }
+    true
+}
+
+fn bad(ck: &mut Checker, msg: []u8, span: Span) Abort!bool {
+    let m = ck.ds.text(msg)?
+    let n: [_]Text = [
+        ck.ds.text(
+            "the compiler runs the step before it checks the program, so the command and its inputs are written in the call",
+        )?
+    ]
+    let h = ck.ds.text(HELP)?
+    embed_check.embed_report_as(ck, "C0201", m, span, &n, Some(h), "cannot run this build step")?
+    Ok(false)
+}

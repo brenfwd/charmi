@@ -544,6 +544,48 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 `tests/unit/test_fuzz_front.py` runs a fixed-seed campaign of 100 inputs; a regression it finds replays with
 `--seed 20261116 --print INDEX`.
 
+## Build steps: making what the program embeds
+
+A program that embeds a directory another tool makes (a Vite or esbuild front end, generated assets) says how it
+is made at the embed, and every command that compiles (`charmi check`, `build`, `run`, `test`, `package`) makes it
+first, only when needed:
+
+```
+const WEB = @embed_dir("../web/dist", build = "bun run build")
+```
+
+Before (fridgie's Makefile): `make web` then `charmi build`, with `test -d web/dist || (cd web && bun run build)`
+in front of `check`, `test` and `smoke`; a stale `dist` was embedded silently.  After: `charmi build`.
+
+- The command runs with `sh -c` in the directory's parent (`web/`), with the compiler's environment, and prints
+  `Building web/dist (bun run build)` on standard error when it runs.
+- It runs when its inputs changed or its output is missing or empty.  Inputs default to the files git tracks or
+  would track in `web/` (so `.gitignore`d files, `dist` and `node_modules` never count; without git, every file
+  but hidden ones); `inputs = ["src", "index.html", "*.config.ts"]` names them instead.  `env = ["VITE_API"]`
+  adds variables whose values the output depends on.  The program's `--version` and the command itself are part
+  of the key too.  Contents are hashed; modification times are never read.
+- The key it last ran with is kept in the build cache (namespace `step`); `CHARMI_NO_CACHE=1` runs every step on
+  every compile.
+- `charmi watch run` reruns the command when a file in the package changes; the step runs again only if its key
+  changed.
+- Errors (`K0206`) point at the `@embed_dir` call: a failing command with the end of its error output, a
+  program not on `PATH` with how to install it (`bun`: https://bun.sh), an output the command did not make.
+- The language server never runs a step; it shows a note at an embed whose step would run.
+- A step no embed consumes goes in charmi.toml, on the same engine:
+
+  ```toml
+  [[build.step]]
+  run = "./scripts/version.sh"   # run in the package's directory
+  out = "gen/version.txt"        # relative to charmi.toml
+  inputs = ["scripts", "VERSION"]
+  env = ["GIT_SHA"]
+  ```
+
+**Cached, not sandboxed.**  A step can read and write anything and use the network; only its declared inputs and
+variables decide whether it runs again.  Undeclared dependencies (a global tool upgrade other than the program's
+`--version`, a file outside its directory) are not seen: name them in `inputs` or `env`.  A step is stopped after
+30 minutes.  Under `./x` it runs inside the compiler's memory-capped scope.
+
 ## charmi explain
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
