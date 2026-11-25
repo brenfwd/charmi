@@ -242,6 +242,17 @@ def bad_test_words(tests: str) -> list[str]:
     return bad
 
 
+def missing_test_files(tests: str, exists) -> list[str]:
+    """The file targets (words with a `/`) of a --tests value for which `exists(path)` is false."""
+    words, missing = iter(tests.split()), []
+    for word in words:
+        if word == "-k":
+            next(words, None)
+        elif "/" in word and not exists(word):
+            missing.append(word)
+    return missing
+
+
 def report_clashes(lane: str, tip: str) -> dict[str, list[str]]:
     """Warn, and record in the queue log, where the lane's tip would not merge: onto origin/<trunk> and next to the
     pending and running lanes (each on its own).  Never refuses: the train takes the lane all the same, and the
@@ -332,6 +343,10 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
+    gone = missing_test_files(args.tests or "", lambda path: git(top, "cat-file", "-e", f"{tip}:{path}").returncode == 0)
+    if gone:
+        print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
+        return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
     if trailers:
         print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
@@ -707,6 +722,10 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     """The lane's --tests words without the targets that match no test in the merged tree (`./x test` fails on
     those, and a typo in one lane must not turn the whole train red); each dropped target is logged."""
     words = entry.tests.split()
+    gone = missing_test_files(entry.tests, lambda path: os.path.exists(os.path.join(worktree, path)))
+    if gone:  # a file the merge removed or renamed: K0301 "cannot read input file" evicted its lane (2026-11-25)
+        log(f"WARN {entry.lane}: --tests file(s) not in the merged tree, not run: {', '.join(gone)}")
+        words = [w for w in words if w not in gone]
     if not words:
         return []
     done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
@@ -799,10 +818,16 @@ def pin_candidate_seed(worktree: str) -> None:
         log(f"PINNED candidate seed {key}")
 
 
-def merge_train(worktree: str, train: list[Entry]) -> list[str]:
+def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> list[str]:
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
-    that conflict outside the generated files, logged as CONFLICT."""
+    that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
+    eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
+    if keep_fixes_of:
+        for ref, why in list(skipped):
+            if replay_fixer_merge(worktree, ref, keep_fixes_of):
+                skipped.remove((ref, why))
+                log(f"KEPT the fixer's resolution of {ref.removeprefix('origin/')} across the eviction")
     pin_candidate_seed(worktree)
     # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
     # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
@@ -987,12 +1012,39 @@ def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[
     return culprit, partner, evidence
 
 
+def lane_merge(worktree: str, integ: str, lane_tip: str) -> str | None:
+    """The commit on `integ`'s first-parent line that merged exactly `lane_tip` (the runner's or a fixer's)."""
+    merges = git(worktree, "rev-list", "--first-parent", "--merges", f"{ORIGIN_TRUNK}..{integ}").stdout.split()
+    return next((m for m in merges if rev(worktree, f"{m}^2") == lane_tip), None)
+
+
+def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
+    """Merge `ref` again, taking the files that conflict from the merge of it on `old_integ` (a fixer's resolution).
+    A revert of that merge would be simpler but poisons master: the lane's own later fix would no longer merge."""
+    merge = lane_merge(worktree, old_integ, rev(worktree, ref))
+    if not merge:
+        return False
+    git(worktree, "merge", "--no-ff", "--no-commit", ref)  # conflicts expected: the files are taken below
+    conflicted = git(worktree, "diff", "--name-only", "--diff-filter=U").stdout.split()
+    for path in conflicted:
+        in_old = git(worktree, "cat-file", "-e", f"{merge}:{path}").returncode == 0
+        done = git(worktree, "checkout", merge, "--", path) if in_old else git(worktree, "rm", "-q", "-f", "--", path)
+        if done.returncode != 0:
+            git(worktree, "merge", "--abort")
+            return False
+    if git(worktree, "commit", "--no-edit", "-q", "-m", f"Merge {ref} (resolution kept)").returncode != 0:
+        git(worktree, "merge", "--abort")
+        return False
+    return True
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
     if stage in UNPINNABLE_STAGES:
         return False
     steps.keep_red_logs(short(worktree))
+    old_integ = rev(worktree, f"origin/{INTEG}")
     found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
@@ -1004,7 +1056,7 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
         f"until origin/{culprit.lane} moves; its author or a fixer fixes it)")
     culprit.move("pending", evicted_at=rev(worktree, culprit.ref), evicted_stage=stage)
     train.remove(culprit)
-    merge_train(worktree, train)
+    merge_train(worktree, train, keep_fixes_of=old_integ)
     return True
 
 
