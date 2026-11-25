@@ -13,6 +13,7 @@
 // flags the dl* shims below need).
 
 import std.llvm
+import dl.elf
 import std.collections.List
 import std.heap
 import std.mem
@@ -21,6 +22,7 @@ import std.mem.Allocator
 const P = *mut u8
 
 extern "c" {
+    @stack_hint(16384)
     fn printf(fmt: *u8, ...) i32
     fn snprintf(buf: *mut u8, n: usize, fmt: *u8, ...) i32
     fn exit(code: i32) void
@@ -45,18 +47,39 @@ extern "c" {
 }
 
 // LLVM-libc's static `dlopen` is a stub that fails, and LLJIT opens the
-// process (`dlopen(NULL)`) for its "<Process Symbols>" JITDylib.  build.sh
-// links with `--wrap=dlopen` (and dlsym, dlerror, dlclose), so LLVM's calls
-// reach these: a dummy handle, and no process symbols (JIT code calls only
-// JIT code).  charmc refuses `@export("dlopen")` itself (N0002).
+// process (`dlopen(NULL)`) for its "<Process Symbols>" JITDylib.  charmc
+// refuses `@export("dlopen")` (N0002: the C library defines it), so build.sh
+// links with `--wrap=dlopen` (and dlsym, dlerror, dlclose) and LLVM's calls
+// reach these, which use the Charmi ELF loader in dl/elf.charmi: NULL is the
+// executable's own .symtab.
 @export("__wrap_dlopen")
-pub fn wrap_dlopen(file: ?*i8, mode: i32) ?*mut u8 { unsafe { Some(@bit_cast(*mut u8, "process\x00".ptr)) } }
+pub fn wrap_dlopen(file: ?*i8, mode: i32) ?*mut u8 {
+    match file {
+        // LLVM only opens the process here; scmjit loads libraries itself (define-foreign),
+        // because open_path runs DT_INIT_ARRAY through function pointers, whose stack
+        // (64 KiB unhinted) a C entry cannot afford.
+        Some(_) => None,
+        None => elf.open_self(),
+    }
+}
 @export("__wrap_dlsym")
-pub fn wrap_dlsym(handle: ?*mut u8, name: ?*i8) ?*mut u8 { None }
+pub fn wrap_dlsym(handle: ?*mut u8, name: ?*i8) ?*mut u8 {
+    let h = handle ?? return None
+    let n = name ?? return None
+    elf.sym(h, unsafe { @bit_cast(*u8, n) })
+}
 @export("__wrap_dlerror")
-pub fn wrap_dlerror() ?*i8 { None }
+pub fn wrap_dlerror() ?*i8 { Some(cstr("dl: cannot load the image\x00")) }
 @export("__wrap_dlclose")
 pub fn wrap_dlclose(handle: ?*mut u8) i32 { 0 }
+
+/// The `display` builtin: JIT code reaches it through LLJIT's process-symbol
+/// lookup, i.e. `dlsym(dlopen(NULL), "scm_display")` above.
+@export("scm_display")
+pub fn scm_display(v: i64) i64 {
+    unsafe { printf("%ld\n".ptr, v) }
+    v
+}
 
 const DEMO = "(define (fib n)\n  (if (< n 2)\n      n\n      (+ (fib (- n 1)) (fib (- n 2)))))\n(define (sum-to n acc)\n  (if (= n 0) acc (sum-to (- n 1) (+ acc n))))\n(define (square x) (let ((y x)) (* y y)))\n(square 12)\n(sum-to 10000 0)\n(fib 30)\n"
 
@@ -92,6 +115,8 @@ const OP_LET: u8 = 2
 const OP_BEGIN: u8 = 3
 const OP_DEFINE: u8 = 4
 const OP_LAMBDA: u8 = 5
+const OP_DISPLAY: u8 = 6
+const OP_FOREIGN: u8 = 7
 const OP_ADD: u8 = 10    // primitives: OP_ADD and up
 const OP_SUB: u8 = 11
 const OP_MUL: u8 = 12
@@ -104,6 +129,7 @@ const OP_GE: u8 = 18
 const OP_EQ: u8 = 19
 const K_SYM: u8 = 1
 const K_LIST: u8 = 2
+const K_STR: u8 = 3     // a string literal: `first` is its start in the source, `sym` its length
 
 /// A datum: a number, a symbol, or a list (first child, then `next` links).
 const Node = struct { kind: u8, num: i64, sym: u32, first: u32, next: u32 }
@@ -111,8 +137,9 @@ const Node = struct { kind: u8, num: i64, sym: u32, first: u32, next: u32 }
 /// A symbol's bytes in the source.
 const Sym = struct { start: usize, len: usize }
 
-/// A function definition: its parameters (a list's first node), body (first form), arity.
-const Fun = struct { sym: u32, params: u32, body: u32, arity: u32 }
+/// A function definition: its parameters (a list's first node), body (first form), arity;
+/// `addr` is a foreign function's address (0 for Scheme functions).
+const Fun = struct { sym: u32, params: u32, body: u32, arity: u32, addr: u64 }
 
 /// An interpreter binding (value) or a compiler binding (the SSA temp's number).
 const Bind = struct { sym: u32, val: i64 }
@@ -227,6 +254,14 @@ const Scm = struct {
                 last = item
             }
         }
+        if c == b'"' {
+            self.pos +%= 1
+            let sstart = self.pos
+            while self.pos < self.src.len and byte(self.src, self.pos) != b'"' { self.pos +%= 1 }
+            let slen = self.pos -% sstart
+            self.pos +%= 1
+            return self.add(Node { kind: K_STR, num: 0, sym: slen.truncate(u32), first: sstart.truncate(u32), next: NIL })
+        }
         let start = self.pos
         while self.pos < self.src.len {
             let d = byte(self.src, self.pos)
@@ -308,13 +343,34 @@ const Scm = struct {
             }
             return idx
         }
-        ok(self.funs.push(Fun { sym: name, params: params, body: body, arity: arity }))
+        ok(self.funs.push(Fun { sym: name, params: params, body: body, arity: arity, addr: 0 }))
         let fi = (self.funs.len() -% 1).truncate(u32)
         if self.sym_fun.get_mut(name as usize) is Some(slot) { *slot = fi }
         fi
     }
 
-    fn fun(self: &Self, i: u32) Fun { *(self.funs.get(i as usize) ?? return Fun { sym: 0, params: NIL, body: NIL, arity: 0 }) }
+    /// Registers `sym` as the function `sym` of the shared object named by string node `lib`.
+    fn define_foreign(self: &mut Self, sym: u32, arity: i64, lib: Node) void {
+        var path = List(u8).init(self.env.alloc)
+        ok(path.extend_from_slice(sub(self.src, lib.first as usize, (lib.first as usize) +% (lib.sym as usize))))
+        ok(path.push(0))
+        var name = List(u8).init(self.env.alloc)
+        ok(name.extend_from_slice(self.sym_text(sym)))
+        ok(name.push(0))
+        let h = elf.open_path(path.as_slice().ptr)
+        let a = match h { Some(hh) => elf.sym(hh, name.as_slice().ptr), None => None }
+        path.deinit()
+        name.deinit()
+        let p = a ?? {
+            die("define-foreign: cannot load the library or find the symbol")
+            return
+        }
+        ok(self.funs.push(Fun { sym: sym, params: NIL, body: NIL, arity: arity.truncate(u32), addr: unsafe { @bit_cast(u64, p) } }))
+        let fi = (self.funs.len() -% 1).truncate(u32)
+        if self.sym_fun.get_mut(sym as usize) is Some(slot) { *slot = fi }
+    }
+
+    fn fun(self: &Self, i: u32) Fun { *(self.funs.get(i as usize) ?? return Fun { sym: 0, params: NIL, body: NIL, arity: 0, addr: 0 }) }
 
     fn fun_of(self: &Self, sym: u32) u32 { *(self.sym_fun.get(sym as usize) ?? return NIL) }
 
@@ -383,6 +439,7 @@ const Scm = struct {
             return r
         }
         if head == OP_BEGIN { return self.eval_body(args) }
+        if head == OP_DISPLAY { return scm_display(self.eval(args)) }
         if is_prim(head) {
             var acc = self.eval(args)
             var a = self.node(args).next
@@ -417,6 +474,7 @@ const Scm = struct {
             j +%= 1
             p = self.node(p).next
         }
+        if f.addr != 0 { return call_foreign(f.addr, k, &vals) }
         let r = self.eval_body(f.body)
         self.env.truncate(base)
         r
@@ -530,6 +588,14 @@ const Scm = struct {
             return r
         }
         if head == OP_BEGIN { return self.comp_body(args) }
+        if head == OP_DISPLAY {
+            let v = self.comp(args)
+            let r = self.assign()
+            self.emit("call i64 @scm_display(i64 ")
+            self.emit_tmp(v)
+            self.emit(")\n")
+            return r
+        }
         if is_prim(head) {
             var acc = self.comp(args)
             var a = self.node(args).next
@@ -560,7 +626,15 @@ const Scm = struct {
         }
         let r = self.assign()
         self.emit("tail call i64 ")
-        self.emit_fname(self.fun(fi).sym)
+        let callee = self.fun(fi)
+        if callee.addr != 0 {
+            // a foreign function: its address is a constant of the code
+            self.emit("inttoptr (i64 ")
+            self.emit_num(unsafe { @bit_cast(i64, callee.addr) })
+            self.emit(" to ptr)")
+        } else {
+            self.emit_fname(callee.sym)
+        }
         self.emit("(")
         var first = true
         for t in ts.as_slice() {
@@ -648,10 +722,11 @@ const Scm = struct {
 
     /// `declare` lines for every known function but `skip`.
     fn emit_declares(self: &mut Self, skip: u32) void {
+        self.emit("declare i64 @scm_display(i64)\n")
         var k: usize = 0
         while k < self.funs.len() {
             let f = self.fun(k.truncate(u32))
-            if k.truncate(u32) != skip {
+            if k.truncate(u32) != skip and f.addr == 0 {
                 self.emit("declare i64 ")
                 self.emit_fname(f.sym)
                 self.emit("(")
@@ -721,6 +796,17 @@ fn ok(r: mem.AllocError!void) void {
     if r is Err(_) { die("out of memory") }
 }
 
+/// Calls the C function at `addr` with the first `n` of `args` (at most 4).
+fn call_foreign(addr: u64, n: usize, args: &[8]i64) i64 {
+    unsafe {
+        if n == 0 { return (@bit_cast(extern "c" fn() i64, addr))() }
+        if n == 1 { return (@bit_cast(extern "c" fn(i64) i64, addr))(args[0]) }
+        if n == 2 { return (@bit_cast(extern "c" fn(i64, i64) i64, addr))(args[0], args[1]) }
+        if n == 3 { return (@bit_cast(extern "c" fn(i64, i64, i64) i64, addr))(args[0], args[1], args[2]) }
+        (@bit_cast(extern "c" fn(i64, i64, i64, i64) i64, addr))(args[0], args[1], args[2], args[3])
+    }
+}
+
 fn is_prim(op: u8) bool { op >= OP_ADD }
 
 fn op_of(t: []u8) u8 {
@@ -729,6 +815,8 @@ fn op_of(t: []u8) u8 {
     if t == "begin" { return OP_BEGIN }
     if t == "define" { return OP_DEFINE }
     if t == "lambda" { return OP_LAMBDA }
+    if t == "display" { return OP_DISPLAY }
+    if t == "define-foreign" { return OP_FOREIGN }
     if t == "+" { return OP_ADD }
     if t == "-" { return OP_SUB }
     if t == "*" { return OP_MUL }
@@ -835,7 +923,14 @@ fn run(alloc: Allocator, src: []u8, use_jit: bool, show_ir: bool) void {
         var value: i64 = 0
         var is_def = false
         let n = s.node(form)
-        if n.kind == K_LIST and s.head_op(n.first) == OP_DEFINE {
+        if n.kind == K_LIST and s.head_op(n.first) == OP_FOREIGN {
+            // (define-foreign name arity "lib.so"): dlopen + dlsym through dl.elf
+            is_def = true
+            let name = s.node(n.first).next
+            let arity = s.node(name).next
+            let lib = s.node(arity).next
+            s.define_foreign(s.node(name).sym, s.node(arity).num, s.node(lib))
+        } else if n.kind == K_LIST and s.head_op(n.first) == OP_DEFINE {
             is_def = true
             let fi = s.define_fun(form)
             if fi != NIL {
