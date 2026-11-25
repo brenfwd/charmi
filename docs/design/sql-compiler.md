@@ -187,7 +187,7 @@ parameters, `==`) are the statement macro's surface, not grammar extensions; the
   `db.query_as` with a row type derived from the expected column kinds), builds it once, and compares its rows
   with Python's sqlite3 running the same text.  A statement the checker refuses that SQLite accepts is a failure,
   listed by grammar node.
-- **Coverage table:** docs/std/30-typed-sql.md "Coverage" lists each grammar node with *parsed*, *typed* (precise
+- **Coverage table (planned):** the conformance runner will list each grammar node with *parsed*, *typed* (precise
   or degraded) and the corpus files that cover it; the runner regenerates it.
 
 ## Magic
