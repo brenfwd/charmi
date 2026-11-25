@@ -139,7 +139,7 @@ fn configure(fs: &Fs, a: Allocator) !Config {
 
 Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
 
-A struct, tuple or array literal (and `build`, D-2775) releases the linear operands it has already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
+A struct, tuple or array literal (and the fields of `std.meta.build`) releases the linear operands it has already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
 
 ```
 fn export(d: &Db, a: Allocator) !Export {
