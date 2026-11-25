@@ -8,4 +8,4 @@ charmc="${CHARMC:-$root/build/bin/charmc}"
 [ -x "$charmc" ] || charmc="$HOME/source/charmi/build/bin/charmc"
 mapfile -t words < <(cd "$root" && uv run -q python tools/llvm_config.py --link static | tr ' ' '\n' | grep -v '^$')
 cd "$here"
-exec "$root/x" run -- "$charmc" build "$here/scmjit.charmi" -o "$here/scmjit" "${words[@]}" --link-arg=--wrap=dlopen --link-arg=--wrap=dlsym --link-arg=--wrap=dlerror --link-arg=--wrap=dlclose "$@"
+exec "$root/x" run -- "$charmc" build "$here/scmjit.charmi" -o "$here/scmjit" "${words[@]}" --link-arg=--wrap=dlopen --link-arg=--wrap=dlsym --link-arg=--wrap=dlerror --link-arg=--wrap=dlclose --main-stack 1G "$@"
