@@ -4,8 +4,8 @@
 `add` classifies the lane (tools/coord/lane_class.py): `gated` when `git diff origin/<trunk>...TIP` touches charmc/,
 bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports, else `fast`.  It test-merges
 the tip onto origin/<trunk> and next to each queued lane and WARNS with the clashing files (log `CLASH`); it never
-refuses.  A gated lane also runs `./ci.sh --smoke --affected` first (`--no-smoke` skips it); a fast lane does not:
-its path runs the same checks.  `--priority` puts the lane first on its path, alone.
+refuses.  `add` never waits for a smoke (the batch's preflight, spot checks and gate are the check);
+`--smoke` opts in to `./ci.sh --smoke --affected` first (gated lanes only).  `--priority` puts the lane first on its path, alone.
 
 Fast path (tools/coord/fast_lane.py, a thread of the runner, never behind a batch): the lane is merged onto
 origin/<trunk> in the worktree charmi-queue-fast, fmt and regen drift is folded into the merge, `./x preflight` and the
@@ -302,12 +302,14 @@ def bad_test_words(tests: str) -> list[str]:
 
 
 def missing_test_files(tests: str, exists) -> list[str]:
-    """The file targets (words with a `/`) of a --tests value for which `exists(path)` is false."""
+    """The file targets (words with a `/`) of a --tests value that name no file.  A corpus shorthand (`run/x`,
+    `reject/x`) names `tests/run/x.charmi`, as `./x test` resolves it (`corpus_filter`); `-k` values are no files."""
     words, missing = iter(tests.split()), []
     for word in words:
         if word == "-k":
             next(words, None)
-        elif "/" in word and not exists(word):
+        elif "/" in word and not any(exists(path) for path in (word, f"{word}.charmi", f"tests/{word}",
+                                                                 f"tests/{word}.charmi")):
             missing.append(word)
     return missing
 
@@ -412,7 +414,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 2
     clashes = report_clashes(lane, tip)
     lane_path = classify_entry(top, lane, tip)
-    # A fast lane's path runs preflight and its tests on the merged tree: a smoke here would only repeat them.
+    # Opt-in only: the smoke needs the gate slots a running batch holds, and the batch repeats its checks.
     smoke = args.smoke and lane_path == GATED
     if smoke and not run_smoke(lane, tip, args.tests):
         return 1
@@ -1405,10 +1407,11 @@ def main(argv: list[str]) -> int:
     a.add_argument("lane")
     a.add_argument("--tests", default="", help='the lane\'s spot checks for ./x test, e.g. "tests.unit.test_x -k name"')
     a.add_argument("--no-start", action="store_true", help="do not start a runner")
-    a.add_argument("--smoke", dest="smoke", action="store_true", default=True, help=argparse.SUPPRESS)  # the default
-    a.add_argument("--no-smoke", dest="smoke", action="store_false",
-                   help="skip the affected smoke (./ci.sh --smoke --affected, 3 to 8 min: run `add` in the "
-                        "background; red: not queued), which `add` runs by default; a no-op for docs-only lanes")
+    a.add_argument("--smoke", dest="smoke", action="store_true",
+                   help="opt in: run the affected smoke (./ci.sh --smoke --affected) before queueing a gated lane "
+                        "(slow when a batch holds the gate slots; red: not queued).  Off by default: the batch "
+                        "runs preflight, spot checks and the gate anyway")
+    a.add_argument("--no-smoke", dest="smoke", action="store_false", help=argparse.SUPPRESS)  # the default
     a.add_argument("--quiet", action="store_true",
                    help=f"a gated lane rides alone in its own batch; otherwise a batch takes the {MAX_BATCH} oldest "
                         "pending gated lanes that do not clash and the rest wait for the next one")

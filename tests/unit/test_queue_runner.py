@@ -724,9 +724,9 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         self.addCleanup(git, self.main, "checkout", "-q", "master")
-        self.assertEqual(self.run_add_smoke(1), 1)
+        self.assertEqual(self.run_add_smoke(1, ["--smoke"]), 1)
         self.assertEqual(self.lanes("pending"), [])
-        self.assertEqual(self.run_add_smoke(0), 0)
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"]), 0)
         self.assertEqual(self.lanes("pending"), ["a"])
         self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
         self.assertTrue(self.entry_data("a")["smoke"])
@@ -738,30 +738,38 @@ class TrainTest(QueueRepo, unittest.TestCase):
         git(self.main, "checkout", "-q", "a")
         self.addCleanup(git, self.main, "checkout", "-q", "master")
         self.remote_code = 1
-        self.assertEqual(self.run_add_smoke(0, machost=True), 1)  # red there: not queued, ci.sh not run
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 1)  # red there: not queued, ci.sh not run
         self.assertEqual(self.remote_cmd[1:], ["remote", "q", "test", "std.x"])
         self.remote_code = 0
-        self.assertEqual(self.run_add_smoke(0, machost=True), 0)
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 0)
         self.assertIn("GATE_TESTS=", self.smoke_cmd)  # the local smoke no longer runs them
         self.assertNotIn("GATE_TESTS=std.x", self.smoke_cmd)
 
-    def test_no_smoke_skips_it_and_the_default_runs_it(self):
+    def test_smoke_is_opt_in(self):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         self.addCleanup(git, self.main, "checkout", "-q", "master")
         self.smoke_cmd = None
-        self.assertEqual(self.run_add_smoke(1, ["--no-smoke"]), 0)  # a red smoke would have refused it
+        self.assertEqual(self.run_add_smoke(1), 0)  # a red smoke would have refused it
         self.assertIsNone(self.smoke_cmd)
         self.assertFalse(self.entry_data("a")["smoke"])
 
     def test_smoke_of_another_checkout_is_refused(self):
         self.commit("a", "a.txt", "a\n")  # this checkout's HEAD is master, not origin/a
-        self.assertEqual(self.run_add_smoke(0), 1)
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"]), 1)
         self.assertEqual(self.lanes("pending"), [])
 
 
 class AddTestsCheckTest(unittest.TestCase):
     """`./x queue add --tests` takes test targets and `-k NAME`, not a command line."""
+
+    def test_corpus_shorthand_names_and_modules_are_not_missing_files(self):
+        present = {"tests/run/web_live_follow.charmi", "tests/reject/x.charmi", "tests/run/y.charmi"}
+        exists = present.__contains__
+        tests = "run/web_live_follow reject/x std.http tests.unit.test_x -k run/nope -k a/b tests/run/y.charmi"
+        self.assertEqual(qr.missing_test_files(tests, exists), [])
+        self.assertEqual(qr.missing_test_files("run/gone tests/run/gone.charmi reject/x", exists),
+                         ["run/gone", "tests/run/gone.charmi"])
 
     def test_a_command_line_is_refused_naming_its_words(self):
         self.assertEqual(qr.bad_test_words("uv run python -m unittest tests.unit.test_cache_entry"),

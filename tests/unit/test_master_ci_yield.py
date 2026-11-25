@@ -136,5 +136,45 @@ class BisectYieldTest(unittest.TestCase):
         self.assertEqual(self.run_sh(body).stdout.split(), [])
 
 
+@unittest.skipUnless(os.path.isdir("/proc/self"), "master-ci reads /proc (Linux host only)")
+class NoStarveTest(unittest.TestCase):
+    """A busy queue (a gate.sh waiting for its lock, a lane pending) does not starve a full master-ci run: it takes
+    the slots as soon as the locks are free, and announces itself in `waiting` for gate.sh to defer to."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.verdicts = os.path.join(self.tmp, "master-ci")
+        self.queue = os.path.join(self.tmp, "queue")
+        os.makedirs(os.path.join(self.queue, "pending"))
+        os.makedirs(self.verdicts)
+        os.makedirs(os.path.join(self.tmp, "queue-wt", "tools", "coord"))
+        self.gate_script = os.path.join(self.tmp, "queue-wt", "tools", "coord", "gate.sh")
+
+    def take(self, mode):
+        script = "\n".join([function_source("blocking"), function_source("queue_waiting"),
+                            function_source("take_slots"), f"take_slots {mode} && echo taken"])
+        env = {**os.environ, "O": self.verdicts, "T": self.tmp, "CHARMI_QUEUE_DIR": self.queue}
+        return subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, timeout=60, check=False)
+
+    def test_a_run_takes_free_slots_despite_a_waiting_gate_and_a_pending_lane(self):
+        with open(self.gate_script, "w", encoding="utf-8") as f:
+            f.write("read _\n")
+        gate = subprocess.Popen(["sh", self.gate_script, "full"], stdin=subprocess.PIPE)
+        self.addCleanup(gate.wait)
+        self.addCleanup(gate.stdin.close)
+        with open(os.path.join(self.queue, "pending", "lane.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        out = self.take("run")
+        self.assertEqual(out.stdout.split(), ["taken"], out.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.verdicts, "waiting")))
+
+    def test_gate_sh_defers_to_a_fresh_waiting_flag(self):
+        with open(os.path.join(ROOT, "tools", "coord", "gate.sh"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertRegex(text, r'master-ci/waiting"\n\s+if \[ -e "\$w" \] && \[ -n "\$\(find "\$w" -mmin')
+
+
 if __name__ == "__main__":
     unittest.main()
