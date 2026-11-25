@@ -8,7 +8,9 @@ system binary for the refusal), so no build runs:
   mtime, modes 0755 / 0644; the artifacts directory and the licenses are picked up;
 * a dynamic executable is refused (nothing written);
 * hooks run in order (post-link, then post-archive) with the placeholders filled and only PATH, HOME and `pass-env`
-  in their environment, and the checksums cover the bytes the hooks left.
+  in their environment, and the checksums cover the bytes the hooks left;
+* `--format deb` / `[package.dist] formats`: a native .deb (ar, control.tar.gz, data.tar.gz) that dpkg-deb reads
+  (when installed), installing below /usr with etc/ as conffiles; a misspelled or planned format is refused with help.
 
     uv run python -m unittest tests.charmc.test_package_cmd   (CHARMC=path overrides the binary)
 """
@@ -16,7 +18,9 @@ system binary for the refusal), so no build runs:
 from __future__ import annotations
 
 import hashlib
+import io
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -50,7 +54,9 @@ def static_elf() -> bytes:
     return header + phdr + b"code"
 
 
-class PackageTest(unittest.TestCase):
+class PackageCase(unittest.TestCase):
+    """A fresh directory and a static ELF per test; `project` writes a fixture package, `package` runs the command."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="charmi-package-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -86,6 +92,8 @@ class PackageTest(unittest.TestCase):
     def archive(self, root: str) -> str:
         return os.path.join(root, "target/package", TOP + ".tar.gz")
 
+
+class PackageTest(PackageCase):
     def test_same_input_twice_is_byte_identical(self) -> None:
         a, b = self.project("a"), self.project("b")
         self.assertEqual(self.package(a, umask=0o022).returncode, 0)
@@ -179,6 +187,152 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("post-link hook failed", r.stderr)
         self.assertFalse(os.path.exists(self.archive(root)))
+
+
+DEB = "greet_1.2.0_amd64.deb"
+DEB_MANIFEST = MANIFEST + (
+    'description = "Say hello to people"\n'
+    'authors = ["Ada <ada@example.com>"]\n'
+    'homepage = "https://example.com/greet"\n'
+    '[package.dist]\nformats = ["deb"]\n'
+    '[package.dist.deb]\nrecommends = ["cups"]\n'
+)
+
+
+def ar_members(data: bytes) -> list[tuple[str, bytes]]:
+    """The members of an `ar` archive (deb(5)'s container), in order."""
+    assert data.startswith(b"!<arch>\n"), data[:8]
+    at, out = 8, []
+    while at < len(data):
+        header = data[at:at + 60]
+        assert header.endswith(b"`\n"), header
+        size = int(header[48:58])
+        out.append((header[:16].decode().rstrip(" /"), data[at + 60:at + 60 + size]))
+        at += 60 + size + size % 2
+    return out
+
+
+def tar_of(data: bytes) -> tarfile.TarFile:
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+
+
+class DebTest(PackageCase):
+    def deb(self, root: str) -> str:
+        return os.path.join(root, "target/package", DEB)
+
+    def test_deb_layout_control_and_checksums(self) -> None:
+        root = self.project("deb", DEB_MANIFEST)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("note:", r.stderr, "every control field was given")
+        data = slurp(self.deb(root), "rb")
+        members = ar_members(data)
+        self.assertEqual([m[0] for m in members], ["debian-binary", "control.tar.gz", "data.tar.gz"])
+        self.assertEqual(members[0][1], b"2.0\n")
+        with tar_of(members[1][1]) as t:
+            control = t.extractfile("./control").read().decode()
+            self.assertEqual(t.extractfile("./conffiles").read(), b"/etc/greet/greet.toml\n")
+        self.assertIn("Package: greet\nVersion: 1.2.0\nArchitecture: amd64\nMaintainer: Ada <ada@example.com>\n",
+                      control)
+        for line in ("Recommends: cups", "Homepage: https://example.com/greet", "Description: Say hello to people"):
+            self.assertIn(line + "\n", control)
+        self.assertNotIn("Depends", control)
+        with tar_of(members[2][1]) as t:
+            names = t.getnames()
+            for m in t.getmembers():
+                self.assertEqual((m.uid, m.gid, m.mtime), (0, 0, int(EPOCH)), m.name)
+            self.assertEqual(t.extractfile("./usr/bin/greet").read(), static_elf())
+        for want in ("./usr/bin/greet", "./etc/greet/greet.toml", "./usr/share/man/man1/greet.1",
+                     "./usr/share/doc/greet/LICENSE"):
+            self.assertIn(want, names)
+        sums = slurp(os.path.join(root, "target/package/SHA256SUMS"))
+        self.assertIn(f"{hashlib.sha256(data).hexdigest()}  {DEB}\n", sums)
+        self.assertEqual(slurp(self.deb(root) + ".sha256"), f"{hashlib.sha256(data).hexdigest()}  {DEB}\n")
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
+    def test_dpkg_reads_the_deb(self) -> None:
+        root = self.project("dpkg", DEB_MANIFEST)
+        self.assertEqual(self.package(root).returncode, 0)
+        info = subprocess.run(["dpkg-deb", "--field", self.deb(root), "Package", "Version", "Architecture"],
+                              capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertEqual(info.stdout, "Package: greet\nVersion: 1.2.0\nArchitecture: amd64\n")
+        listing = subprocess.run(["dpkg-deb", "--contents", self.deb(root)], capture_output=True, text=True,
+                                 timeout=TIMEOUT)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn("./usr/bin/greet", listing.stdout)
+        out = os.path.join(self.tmp, "unpacked")
+        self.assertEqual(subprocess.run(["dpkg-deb", "-x", self.deb(root), out], timeout=TIMEOUT).returncode, 0)
+        self.assertEqual(slurp(os.path.join(out, "usr/bin/greet"), "rb"), static_elf())
+
+    def test_the_same_input_makes_the_same_deb(self) -> None:
+        a, b = self.project("a", DEB_MANIFEST), self.project("b", DEB_MANIFEST)
+        self.assertEqual(self.package(a, umask=0o022).returncode, 0)
+        self.assertEqual(self.package(b, umask=0o077).returncode, 0)
+        self.assertEqual(slurp(self.deb(a), "rb"), slurp(self.deb(b), "rb"))
+
+    def test_format_flag_and_defaults_note(self) -> None:
+        root = self.project("flag")
+        r = self.package(root, "--format", "tar.gz,deb")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("note: the .deb's Maintainer is `greet maintainers`; set `authors = [", r.stderr)
+        self.assertIn("note: the .deb's Description is the package name", r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[1][1]) as t:
+            control = t.extractfile("./control").read().decode()
+        self.assertIn("Maintainer: greet maintainers\n", control)
+        self.assertIn("Description: greet\n", control)
+
+    def test_a_non_linux_target_gets_no_deb(self) -> None:
+        root = self.project("mac", DEB_MANIFEST)
+        r = subprocess.run([*_compiler.command(), "package", "--target", "aarch64-macos", "--prebuilt", self.elf],
+                           cwd=root, env={**os.environ, "HOME": self.tmp, "SOURCE_DATE_EPOCH": EPOCH},
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Skipping the .deb of aarch64-macos", r.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(root, "target/package"))),
+                         ["SHA256SUMS", "greet-1.2.0-aarch64-macos.tar.gz", "greet-1.2.0-aarch64-macos.tar.gz.sha256",
+                          "work"])
+
+    def test_unknown_and_planned_formats_have_help(self) -> None:
+        root = self.project("bad")
+        r = self.package(root, "--format", "debian")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error: unknown package format `debian`", r.stderr)
+        self.assertIn("help: did you mean `deb`?", r.stderr)
+        root = self.project("rpm", MANIFEST + '[package.dist]\nformats = ["rpm"]\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the package format `rpm` is not written yet", r.stderr)
+        self.assertFalse(os.path.exists(self.archive(root)), "nothing is built before the formats are known")
+
+    def test_a_real_build_packages_and_runs(self) -> None:
+        """No --prebuilt: `charmi package` builds for the short target name (a `-gnu` triple is refused since
+        builds are static) and the metadata keys are not reported as ignored by the build."""
+        root = self.project("real", DEB_MANIFEST)
+        os.makedirs(os.path.join(root, "src"))
+        with open(os.path.join(root, "src/main.charmi"), "w") as f:
+            f.write('import std.io\n\npub fn main(env: Env) !void {\n    defer env.finish()\n'
+                    '    io.println(&mut env.stdout(), "hello from the deb")\n}\n')
+        env = {**os.environ, "HOME": os.environ.get("HOME", self.tmp), "SOURCE_DATE_EPOCH": EPOCH}
+        r = subprocess.run([*_compiler.command(), "package", "--target", TARGET], cwd=root, env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("is ignored", r.stderr)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            binary = t.extractfile("./usr/bin/greet").read()
+        exe = os.path.join(self.tmp, "greet")
+        with open(exe, "wb") as f:
+            f.write(binary)
+        os.chmod(exe, 0o755)
+        if platform.machine() in ("x86_64", "AMD64") and sys.platform.startswith("linux"):
+            out = subprocess.run([exe], capture_output=True, text=True, timeout=TIMEOUT)
+            self.assertEqual(out.stdout, "hello from the deb\n")
+
+    def test_a_version_debian_refuses(self) -> None:
+        root = self.project("ver", MANIFEST.replace("1.2.0", "v1") + '[package.dist]\nformats = ["deb"]\n')
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot be a Debian package version", r.stderr)
 
 
 if __name__ == "__main__":
