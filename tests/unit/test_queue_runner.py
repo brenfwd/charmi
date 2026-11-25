@@ -585,6 +585,38 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
+    def test_add_refuses_a_test_file_missing_on_the_tip_and_the_train_drops_one_the_merge_removed(self):
+        self.commit("a", "tests/real.charmi", "test")
+        code, out = self.add("a", "tests/real.charmi tests/gone.charmi")
+        self.assertEqual(code, 2)
+        self.assertIn("do not exist on a", out)
+        self.assertIn("tests/gone.charmi", out)
+        self.assertEqual(self.add("a", "-k gone/x tests/real.charmi")[0], 0)
+
+        class E:
+            lane, tests = "a", "std.x tests/real.charmi tests/gone.charmi"
+        os.makedirs(os.path.join(self.worktree, "tests"), exist_ok=True)
+        with open(os.path.join(self.worktree, "tests", "real.charmi"), "w", encoding="utf-8"):
+            pass
+        with mock.patch.object(qr.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="")):
+            self.assertEqual(qr.matched_tests(self.worktree, E()), ["std.x", "tests/real.charmi"])
+        self.assertIn(" WARN a: --tests file(s) not in the merged tree, not run: tests/gone.charmi", self.events())
+
+    def test_evicting_a_lane_keeps_the_fixers_merges_of_the_other_lanes(self):
+        self.set_evict(True)
+        self.commit("a", "base.txt", "a's version\n")
+        self.commit("b", "base.txt", "b's version\n")  # conflicts with a: the fixer resolves it
+        self.commit("c", "spot-bad", "x")  # the culprit
+        for lane in "abc":
+            self.add(lane)
+        self.steps.fixes = [self.fixer(merge="b")]
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["a", "b"], ["c"]))
+        self.assertIn(" KEPT the fixer's resolution of b ", self.events())
+        self.assertNotIn(" CONFLICT b: not merged", self.events().split("EVICTED")[1])
+        self.assertEqual(self.master_text("base.txt"), "b's version")
+        self.assertNotIn("spot-bad", self.master_files())
+
     def entry_data(self, lane):
         (name,) = [n for n in os.listdir(qr.state("pending")) if n.endswith(f"-{lane}.json")]
         with open(os.path.join(qr.state("pending"), name), encoding="utf-8") as f:
