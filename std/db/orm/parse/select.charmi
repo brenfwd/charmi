@@ -43,6 +43,8 @@ import std.db.orm.parse.types.expect_expr
 import std.db.orm.parse.types.settle_kind
 import std.db.orm.parse.types.type_text
 import std.db.orm.parse.types.unify
+import std.db.orm.parse.window.find_window_clause
+import std.db.orm.parse.window.window_clause
 import std.mem
 import std.meta.text
 
@@ -65,7 +67,9 @@ pub fn ends_select_list(t: Tok) bool {
 /// A SELECT inside an expression or FROM: its own aggregates, aliases and GROUP BY.
 pub fn nested_select(p: &mut Parser) (usize, usize) {
     let aggregates = p.aggregates
+    let min_max = p.min_max
     let no_aggregates = p.no_aggregates
+    let no_windows = p.no_windows
     let alias_first = p.alias_first
     let alias_count = p.alias_count
     let alias_first_choice = p.alias_first_choice
@@ -73,12 +77,15 @@ pub fn nested_select(p: &mut Parser) (usize, usize) {
     let expect = p.expect
     p.expect = None
     p.no_aggregates = ""
+    p.no_windows = ""
     p.alias_count = 0
     p.alias_first_choice = false
     p.tracking = false
     let r = select_stmt(p)
     p.aggregates = aggregates
+    p.min_max = min_max
     p.no_aggregates = no_aggregates
+    p.no_windows = no_windows
     p.alias_first = alias_first
     p.alias_count = alias_count
     p.alias_first_choice = alias_first_choice
@@ -164,6 +171,10 @@ pub fn core_select(p: &mut Parser) {
     if eat(p, "DISTINCT") { head = "SELECT DISTINCT " }
     let _ = eat(p, "ALL")
     p.aggregates = false
+    p.min_max = false
+    let outer_win_first = p.win_first
+    let outer_nwins = p.nwins
+    p.win_first = p.nwins
     let outer_sql = p.sql
     p.sql = ""
     let items = p.pos
@@ -176,6 +187,18 @@ pub fn core_select(p: &mut Parser) {
         p.sql = ""
     }
     let rest = p.pos
+    // The WINDOW clause comes after HAVING, and the select list names its windows: read it now.
+    let window_at = find_window_clause(p, rest)
+    var window_sql: []u8 = ""
+    var window_end = rest
+    if window_at is Some(at) {
+        p.pos = at
+        window_clause(p)
+        window_sql = p.sql
+        p.sql = ""
+        window_end = p.pos
+        p.pos = rest
+    }
     p.pos = items
     let out_first = p.nouts
     select_list(p, out_first, list_end, select_tok)
@@ -198,11 +221,26 @@ pub fn core_select(p: &mut Parser) {
     if at_word(p, "HAVING") {
         p.pos += 1
         emit(p, " HAVING ")
+        p.no_windows = "HAVING"
         condition(p)
+        p.no_windows = ""
+    }
+    if window_at is Some(at) {
+        if p.pos != at {
+            fail(
+                tok(p).span,
+                text.concat("expected WINDOW, ORDER BY or the end of the SELECT, found ", describe_tok(tok(p))),
+                "the clauses go SELECT .. FROM .. WHERE .. GROUP BY .. HAVING .. WINDOW .. ORDER BY .. LIMIT ..",
+            )
+        }
+        p.pos = window_end
+        emit(p, window_sql)
     }
     check_grouping(p, out_first, refs_mark, grouped_mark, grouped)
     p.alias_count = 0
     p.one_row = p.aggregates and not grouped
+    p.nwins = outer_nwins
+    p.win_first = outer_win_first
     p.sql = text.concat(outer_sql, cat(head, list_sql, text.concat(from_sql, p.sql)))
 }
 
@@ -256,15 +294,22 @@ pub fn check_grouping(
         for k in grouped_mark..p.ngrouped_outs { if p.grouped_outs[k] == o { ok = true } }
         if not ok {
             let name = p.outs[o].name
-            fail(
-                p.outs[o].span,
-                cat("`", name, "` is neither grouped nor aggregated"),
+            // SQLite would read the row that holds the min or max; that bare-column rule is not taken (decision
+            // orm-sql-windows), so the help names the ways that say it.
+            let help = if p.min_max and not grouped {
+                cat(
+                    "to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1`, or compare with a subquery: `WHERE x = (SELECT max(x) FROM ..)`; else `GROUP BY ",
+                    name,
+                    "`",
+                )
+            } else {
                 cat(
                     "add `GROUP BY ",
                     name,
                     "` or use it inside an aggregate (count, sum, min, max, avg)",
-                ),
-            )
+                )
+            }
+            fail(p.outs[o].span, cat("`", name, "` is neither grouped nor aggregated"), help)
         }
     }
 }
@@ -396,7 +441,7 @@ pub fn order_by(p: &mut Parser, first: usize, count: usize) {
     p.alias_first = first
     p.alias_count = count
     p.alias_first_choice = true
-    order_terms(p)
+    let _ = order_terms(p)
     p.alias_count = 0
     p.alias_first_choice = false
 }

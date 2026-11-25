@@ -130,8 +130,46 @@ integer `$param` binds as its own width: compared, it takes any integer type (an
 view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
 column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
-Not covered: window functions (`.. OVER (PARTITION BY ..)` is an error at `OVER`: compute the running value in
-Charmi over the rows, or use a correlated subquery), and triggers and `ALTER TABLE`, which are raw steps.
+Not covered yet: JOIN USING / NATURAL, RIGHT and FULL JOIN, row values, `VALUES` in FROM, `->` / `->>`, the math
+and bitwise operators, `AS MATERIALIZED` (the full SQL compiler's units, docs/design/sql-compiler.md); triggers and
+`ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
+`name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
+
+### Window functions
+
+A window function reads the rows of its window: `f(..) OVER (PARTITION BY .. ORDER BY .. frame)`, or `OVER w`
+with `WINDOW w AS (..)` after HAVING.  Every aggregate takes a window too (`sum(qty) OVER (ORDER BY day)` is a
+running total), with its FILTER before the OVER; a window over a GROUP BY's aggregates ranks the groups.
+
+```charmi
+const Ranked = struct { pub customer: String, pub units: ?i64, pub place: i64, pub prev: ?i64 }
+defer let rows = db.query_as(Ranked, {
+    SELECT customer, sum(qty) AS units,
+           rank() OVER (ORDER BY sum(qty) DESC) AS place,
+           lag(sum(qty)) OVER (ORDER BY sum(qty) DESC) AS prev
+    FROM orders GROUP BY customer ORDER BY place
+})?
+```
+
+| Function | Type |
+|---|---|
+| `row_number()`, `rank()`, `dense_rank()`, `ntile(n)` | integer, never NULL |
+| `percent_rank()`, `cume_dist()` | real in 0..1, never NULL |
+| `lag(x [, offset [, default]])`, `lead(..)` | `x`'s type; NULL past the partition's edge, unless the default is not NULL |
+| `first_value(x)`, `last_value(x)` | `x`'s type; NULL when `x` may be or the frame may be empty |
+| `nth_value(x, n)` | `x`'s type, may be NULL |
+| an aggregate `OVER (..)` | its type; NULL only when its values may be, or the frame may be empty, or it has a FILTER |
+
+Frames: `ROWS | RANGE | GROUPS` with one bound (`ROWS 2 PRECEDING`) or `BETWEEN a AND b` (`UNBOUNDED PRECEDING`,
+`n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`), then `EXCLUDE NO OTHERS | CURRENT ROW | GROUP |
+TIES`.  A window may build on a named one: `OVER (w ROWS 1 PRECEDING)`.  Errors at the token: a window function
+without OVER, OVER on a scalar function, a window function in WHERE / ON / GROUP BY / HAVING (compute it in a
+CTE, then filter that), `no window `v` in this SELECT` with did-you-mean, a frame that ends before it starts,
+GROUPS without ORDER BY, a RANGE offset over more than one ORDER BY term or over text, DISTINCT in a window
+aggregate.
+
+A plain column beside a lone `max(x)` is refused (SQLite would take the row holding the max; decision
+orm-sql-compiler): write `ORDER BY x DESC LIMIT 1`, or `WHERE x = (SELECT max(x) FROM ..)`.
 
 ## Row types you name
 

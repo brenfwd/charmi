@@ -1,0 +1,401 @@
+// std.db.orm.parse.window: window functions' `OVER (..)` and a SELECT's `WINDOW name AS (..)` (a phase of
+// std.db.orm.parse).
+//
+//     over   := OVER name | OVER ( [base] [PARTITION BY e, ..] [ORDER BY term, ..] [frame] )
+//     frame  := (ROWS | RANGE | GROUPS) (bound | BETWEEN bound AND bound)
+//               [EXCLUDE (NO OTHERS | CURRENT ROW | GROUP | TIES)]
+//     bound  := UNBOUNDED PRECEDING | e PRECEDING | CURRENT ROW | e FOLLOWING | UNBOUNDED FOLLOWING
+//     window := WINDOW name AS ( .. ), ..          (after HAVING, before ORDER BY)
+//
+// The phases import each other (SQL expressions, SELECT and writes nest); names resolve lazily.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Parser
+import std.db.orm.core.Tk
+import std.db.orm.core.Tok
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.Win
+import std.db.orm.core.at_word
+import std.db.orm.core.cat
+import std.db.orm.core.describe_tok
+import std.db.orm.core.did_you_mean
+import std.db.orm.core.eat
+import std.db.orm.core.emit
+import std.db.orm.core.expect_word
+import std.db.orm.core.fail
+import std.db.orm.core.is_clause
+import std.db.orm.core.is_punct
+import std.db.orm.core.is_word
+import std.db.orm.core.quoted
+import std.db.orm.core.same_name
+import std.db.orm.core.scalar
+import std.db.orm.core.tok
+import std.db.orm.core.tok_at
+import std.db.orm.parse.funcs.order_terms
+import std.db.orm.parse.types.expect_expr
+import std.db.orm.parse.types.settle_kind
+import std.db.orm.parse.types.type_text
+import std.meta.text
+
+/// A frame bound's place in the order SQLite requires a frame's start not to come after its end in.
+const UNBOUNDED_PRECEDING: usize = 0
+const OFFSET_PRECEDING: usize = 1
+const CURRENT_ROW: usize = 2
+const OFFSET_FOLLOWING: usize = 3
+const UNBOUNDED_FOLLOWING: usize = 4
+
+const WINDOW_HELP: []u8 = "write `OVER (PARTITION BY .. ORDER BY ..)`, or `OVER w` with `WINDOW w AS (..)` after HAVING"
+
+/// The call just read is followed by `OVER`, maybe after its `FILTER (WHERE ..)`.
+pub fn over_follows(p: &Parser) bool {
+    if at_word(p, "OVER") { return true }
+    if not (at_word(p, "FILTER") and tok_at(p, 1).k == Tk.Open) { return false }
+    var i = p.pos + 2
+    var depth: usize = 1
+    while depth > 0 {
+        let t = p.toks[i]
+        if t.k == Tk.End { return false }
+        if t.k == Tk.Open { depth += 1 }
+        if t.k == Tk.Close { depth -= 1 }
+        i += 1
+    }
+    is_word(p.toks[i], "OVER")
+}
+
+/// A window function may be read here: not in WHERE, ON, GROUP BY, HAVING, FILTER, LIMIT or a window's own
+/// definition, which SQLite evaluates before (or apart from) the windows.
+pub fn window_allowed_here(p: &Parser, name: Tok) {
+    let place = if p.no_aggregates.len > 0 { p.no_aggregates } else { p.no_windows }
+    if place.len == 0 { return }
+    fail(
+        name.span,
+        text.concat("a window function cannot be used in ", place),
+        "compute it in a subquery or CTE (`WITH r AS (SELECT .., rank() OVER (..) AS rnk ..)`), then filter that",
+    )
+}
+
+/// `OVER name` or `OVER (..)`, at `OVER`: the window the function reads.
+pub fn over_clause(p: &mut Parser) Win {
+    p.pos += 1
+    emit(p, " OVER ")
+    let t = tok(p)
+    if t.k == Tk.Word and not is_clause(t) {
+        p.pos += 1
+        let w = find_win(p, t)
+        emit(p, quoted(w.name))
+        return w
+    }
+    if t.k != Tk.Open {
+        fail(t.span, text.concat("expected a window after OVER, found ", describe_tok(t)), WINDOW_HELP)
+    }
+    window_spec(p, "")
+}
+
+fn is_frame_word(t: Tok) bool { is_word(t, "ROWS") or is_word(t, "RANGE") or is_word(t, "GROUPS") }
+
+/// `( [base] [PARTITION BY ..] [ORDER BY ..] [frame] )`, at `(`: a window named `name` ("" when written in
+/// place).  `base` is a named window this one extends (SQLite: it adds what the base lacks, never a frame).
+pub fn window_spec(p: &mut Parser, name: []u8) Win {
+    let open = tok(p)
+    p.pos += 1
+    emit(p, "(")
+    let saved_windows = p.no_windows
+    let saved_expect = p.expect
+    p.no_windows = "a window's definition"
+    p.expect = None
+    var w = Win {
+        name: name,
+        span: open.span,
+        partitioned: false,
+        ordered: false,
+        framed: false,
+        may_be_empty: false
+    }
+    var parts: usize = 0
+    let b = tok(p)
+    if b.k == Tk.Word and not is_clause(b) and not is_frame_word(b) {
+        p.pos += 1
+        let base = find_win(p, b)
+        if base.framed {
+            fail(
+                b.span,
+                cat("window `", base.name, "` has a frame, so no window can build on it"),
+                "define the base without ROWS / RANGE / GROUPS, and put the frame in this window",
+            )
+        }
+        emit(p, quoted(base.name))
+        w.partitioned = base.partitioned
+        w.ordered = base.ordered
+        parts += 1
+    }
+    if at_word(p, "PARTITION") {
+        let at = tok(p).span
+        if w.partitioned { fail(at, "the window this one builds on is already partitioned", "partition in one of the two") }
+        p.pos += 1
+        expect_word(p, "BY")
+        emit(p, if parts > 0 { " PARTITION BY " } else { "PARTITION BY " })
+        loop {
+            let _ = expect_expr(p, None)
+            if not is_punct(tok(p), ",") { break }
+            p.pos += 1
+            emit(p, ", ")
+        }
+        w.partitioned = true
+        parts += 1
+    }
+    // The ORDER BY's terms and the first one's type, for a RANGE frame's offset (one term, from the base: 1).
+    var terms: usize = if w.ordered { 1 } else { 0 }
+    var first = UNTYPED
+    if at_word(p, "ORDER") {
+        let at = tok(p).span
+        if w.ordered { fail(at, "the window this one builds on is already ordered", "order in one of the two") }
+        p.pos += 1
+        expect_word(p, "BY")
+        emit(p, if parts > 0 { " ORDER BY " } else { "ORDER BY " })
+        let r = order_terms(p)
+        terms = r.0
+        first = r.1
+        w.ordered = true
+        parts += 1
+    }
+    if is_frame_word(tok(p)) {
+        if parts > 0 { emit(p, " ") }
+        w.framed = true
+        w.may_be_empty = frame(p, w.ordered, terms, first)
+    }
+    let c = tok(p)
+    if c.k != Tk.Close {
+        fail(
+            c.span,
+            text.concat("expected PARTITION BY, ORDER BY, a frame or `)` in the window, found ", describe_tok(c)),
+            "a window is `(PARTITION BY .. ORDER BY .. ROWS BETWEEN .. AND ..)`, each part optional, in that order",
+        )
+    }
+    p.pos += 1
+    emit(p, ")")
+    p.no_windows = saved_windows
+    p.expect = saved_expect
+    w
+}
+
+/// `ROWS | RANGE | GROUPS ..`: whether the frame can hold no row (it can leave out the current row).
+pub fn frame(p: &mut Parser, ordered: bool, terms: usize, first: Ty) bool {
+    let mode = tok(p)
+    p.pos += 1
+    emit(p, text.concat(mode.up, " "))
+    if is_word(mode, "GROUPS") and not ordered {
+        fail(
+            mode.span,
+            "a GROUPS frame counts the ORDER BY's groups of equal rows, and this window has no ORDER BY",
+            "add `ORDER BY ..` before GROUPS, or count rows with ROWS",
+        )
+    }
+    var start_at = tok(p).span
+    var start: usize = UNBOUNDED_PRECEDING
+    var end: usize = CURRENT_ROW
+    var end_at = start_at
+    if eat(p, "BETWEEN") {
+        emit(p, "BETWEEN ")
+        start_at = tok(p).span
+        start = bound(p, mode, terms, first)
+        expect_word(p, "AND")
+        emit(p, " AND ")
+        end_at = tok(p).span
+        end = bound(p, mode, terms, first)
+    } else {
+        start = bound(p, mode, terms, first)
+        if start > CURRENT_ROW {
+            fail(
+                start_at,
+                "a frame with one bound runs from it to the current row, so it cannot start after the current row",
+                "write `BETWEEN CURRENT ROW AND 2 FOLLOWING`",
+            )
+        }
+    }
+    if start == UNBOUNDED_FOLLOWING {
+        fail(start_at, "a frame cannot start at UNBOUNDED FOLLOWING", "start it at CURRENT ROW or `n FOLLOWING`")
+    }
+    if end == UNBOUNDED_PRECEDING {
+        fail(end_at, "a frame cannot end at UNBOUNDED PRECEDING", "end it at CURRENT ROW or `n PRECEDING`")
+    }
+    if start > end {
+        fail(
+            end_at,
+            "this frame ends before it starts",
+            "order the bounds: UNBOUNDED PRECEDING, n PRECEDING, CURRENT ROW, n FOLLOWING, UNBOUNDED FOLLOWING",
+        )
+    }
+    var excludes_current = false
+    if eat(p, "EXCLUDE") {
+        let w = tok(p)
+        if eat(p, "NO") {
+            expect_word(p, "OTHERS")
+            emit(p, " EXCLUDE NO OTHERS")
+        } else if eat(p, "CURRENT") {
+            expect_word(p, "ROW")
+            emit(p, " EXCLUDE CURRENT ROW")
+            excludes_current = true
+        } else if eat(p, "GROUP") {
+            emit(p, " EXCLUDE GROUP")
+            excludes_current = true
+        } else if eat(p, "TIES") {
+            emit(p, " EXCLUDE TIES")
+        } else {
+            fail(
+                w.span,
+                text.concat("expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE, found ", describe_tok(w)),
+                "write `EXCLUDE CURRENT ROW`",
+            )
+        }
+    }
+    excludes_current or start > CURRENT_ROW or end < CURRENT_ROW
+}
+
+/// One frame bound; its place (`UNBOUNDED_PRECEDING` .. `UNBOUNDED_FOLLOWING`).
+fn bound(p: &mut Parser, mode: Tok, terms: usize, first: Ty) usize {
+    let t = tok(p)
+    if eat(p, "UNBOUNDED") {
+        if eat(p, "PRECEDING") {
+            emit(p, "UNBOUNDED PRECEDING")
+            return UNBOUNDED_PRECEDING
+        }
+        if eat(p, "FOLLOWING") {
+            emit(p, "UNBOUNDED FOLLOWING")
+            return UNBOUNDED_FOLLOWING
+        }
+        fail(tok(p).span, "expected PRECEDING or FOLLOWING after UNBOUNDED", "write `UNBOUNDED PRECEDING`")
+    }
+    if eat(p, "CURRENT") {
+        expect_word(p, "ROW")
+        emit(p, "CURRENT ROW")
+        return CURRENT_ROW
+    }
+    if is_punct(t, "-") {
+        fail(t.span, "a frame's offset is not negative", "write `n PRECEDING` for rows before, `n FOLLOWING` after")
+    }
+    let range = is_word(mode, "RANGE")
+    if range and terms != 1 {
+        fail(
+            t.span,
+            text.fmt(
+                "a RANGE offset measures from the window's one ORDER BY value, and it orders by {} terms",
+                terms,
+            ),
+            "order the window by one value, or count rows with `ROWS`",
+        )
+    }
+    if range and first.kind == Kind.Text {
+        fail(
+            t.span,
+            text.concat("a RANGE offset measures numbers, and the window orders by ", type_text(p, first)),
+            "count rows with `ROWS`",
+        )
+    }
+    let kind = if range and first.kind == Kind.Real { Kind.Real } else { Kind.Int }
+    let v = expect_expr(p, Some(scalar(kind)))
+    settle_kind(p, v, kind)
+    let wrong = v.kind == Kind.Text or not range and v.kind == Kind.Real
+    if wrong {
+        fail(
+            t.span,
+            cat("a ", mode.up, text.concat(" frame's offset is a whole number of rows, and this is ", type_text(p, v))),
+            "write a number: `2 PRECEDING`",
+        )
+    }
+    let w = tok(p)
+    if eat(p, "PRECEDING") {
+        emit(p, " PRECEDING")
+        return OFFSET_PRECEDING
+    }
+    if eat(p, "FOLLOWING") {
+        emit(p, " FOLLOWING")
+        return OFFSET_FOLLOWING
+    }
+    fail(
+        w.span,
+        text.concat("expected PRECEDING or FOLLOWING after the frame's offset, found ", describe_tok(w)),
+        "write `2 PRECEDING` or `2 FOLLOWING`",
+    )
+}
+
+/// The window this SELECT defines as `name` (`WINDOW name AS (..)`).
+pub fn find_win(p: &Parser, t: Tok) Win {
+    for i in p.win_first..p.nwins { if same_name(p.wins[i].name, t.text) { return p.wins[i] } }
+    var names: [16][]u8 = [""] ** 16
+    var k: usize = 0
+    for i in p.win_first..p.nwins {
+        names[k] = p.wins[i].name
+        k += 1
+    }
+    let help = if k == 0 {
+        "define it after HAVING: `WINDOW w AS (ORDER BY ..)`, or write the window in place: `OVER (ORDER BY ..)`"
+    } else {
+        did_you_mean(t.text, names[0..k])
+    }
+    fail(t.span, cat("no window `", t.text, "` in this SELECT"), help)
+}
+
+/// Where this SELECT's `WINDOW` clause starts, looking from `from` (after FROM .. HAVING), at its own level.
+pub fn find_window_clause(p: &Parser, from: usize) ?usize {
+    var depth: usize = 0
+    var i = from
+    loop {
+        let t = p.toks[i]
+        if t.k == Tk.End { return None }
+        if t.k == Tk.Open { depth += 1 }
+        if t.k == Tk.Close {
+            if depth == 0 { return None }
+            depth -= 1
+        }
+        if depth == 0 {
+            if is_word(t, "WINDOW") { return Some(i) }
+            let ends = is_word(t, "ORDER") or
+                is_word(t, "LIMIT") or
+                is_word(t, "UNION") or
+                is_word(t, "INTERSECT") or
+                is_word(t, "EXCEPT")
+            if ends { return None }
+        }
+        i += 1
+    }
+}
+
+/// `WINDOW name AS (..), ..`, at WINDOW: the SELECT's named windows (`p.wins`).
+pub fn window_clause(p: &mut Parser) {
+    p.pos += 1
+    emit(p, " WINDOW ")
+    loop {
+        let name = tok(p)
+        if name.k != Tk.Word or is_clause(name) {
+            fail(
+                name.span,
+                text.concat("expected the window's name, found ", describe_tok(name)),
+                "write `WINDOW w AS (PARTITION BY .. ORDER BY ..)`",
+            )
+        }
+        p.pos += 1
+        for i in p.win_first..p.nwins {
+            if same_name(p.wins[i].name, name.text) {
+                fail(name.span, cat("window `", name.text, "` is defined twice"), "give one of them another name")
+            }
+        }
+        expect_word(p, "AS")
+        if tok(p).k != Tk.Open {
+            fail(
+                tok(p).span,
+                "a window's definition is `( .. )`",
+                "write `WINDOW w AS (PARTITION BY .. ORDER BY ..)`",
+            )
+        }
+        emit(p, text.concat(quoted(name.text), " AS "))
+        let w = window_spec(p, name.text)
+        if p.nwins >= core.MAX_WINS { fail(name.span, "too many named windows in one statement", "") }
+        p.wins[p.nwins] = w
+        p.nwins += 1
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+}
