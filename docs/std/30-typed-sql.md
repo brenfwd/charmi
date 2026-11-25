@@ -125,7 +125,10 @@ datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  S
 quotes, `"Fridge"` (the macro renders `'Fridge'`).  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
 also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
 one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`) binds as its Charmi value is: an
-integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.
+integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.  An
+integer `$param` binds as its own width: compared, it takes any integer type (an `i32` id meets an `i64` key and a
+view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
+column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
 Not covered: window functions (`.. OVER (PARTITION BY ..)` is an error at `OVER`: compute the running value in
 Charmi over the rows, or use a correlated subquery), and triggers and `ALTER TABLE`, which are raw steps.
