@@ -46,7 +46,8 @@ $ charmi run 27-threads.charmi
   What a thread borrows stays borrowed until the scope ends, so the body cannot change `data` meanwhile (B0002),
   and a thread cannot borrow a local of the body, which is gone before the scope waits (B0101).
 - `g.cancel()` asks the scope's threads to stop: each watches `let stop = g.cancel_signal()` with
-  `stop.is_cancelled()`, `stop.wait()` or `while stop.sleep(d) { .. }`. `fiber.scope` is the same for fibers.
+  `stop.is_cancelled()`, `stop.wait()`, `while stop.sleep(d) { .. }`, or a `stop.closed() => break` arm in a
+  `select` beside the work's channel. `fiber.scope` is the same for fibers.
 - `thread.Scope` is the lower level: `scope.spawn(stack_size, closure)` returns a linear handle you `join`, and a
   closure that cannot start comes back in the error.
 - `.Relaxed` is the memory ordering of the atomic add. A scope's threads get `thread.GROUP_STACK` (1 MiB);

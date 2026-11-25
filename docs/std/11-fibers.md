@@ -10,7 +10,9 @@ async and no coloured functions.
   As `thread.scope`: `spawn` cannot fail (off the fibers, or with no room, the
   fiber runs inline), the stack is `fiber.group.GROUP_STACK` (256 KiB), and
   `g.cancel()` / `g.cancel_signal()` is the scope's `sync.Cancel`, whose
-  `select_arm()` sits beside a socket's.
+  `select_arm()` sits beside a socket's.  `fiber.try_scope(E, alloc, body)`
+  is the fallible form, as `thread.try_scope`: fibers return `E!T`, and the
+  first error cancels the rest and is the result.
 * `fiber.Scheduler.init(alloc, env.clock())?` makes a linear scheduler (one
   per thread at a time: a second is `InitError.Nested`).
   `s.spawn(stack_size, fn |..| () R { .. })` starts a fiber on its own

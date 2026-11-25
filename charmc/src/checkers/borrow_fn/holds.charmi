@@ -14,6 +14,7 @@ import checkers.borrow_fn.clear_local
 import checkers.borrow_fn.contents_loan
 import checkers.borrow_fn.escape.call_fabricates
 import checkers.borrow_fn.escape.callee_summary
+import checkers.borrow_fn.escape.closure_env_mask
 import checkers.borrow_fn.escape.escape_behind
 import checkers.borrow_fn.escape.escape_loans
 import checkers.borrow_fn.escape.escape_untracked
@@ -22,6 +23,7 @@ import checkers.borrow_fn.escape.hands_off
 import checkers.borrow_fn.escape.is_param_loan
 import checkers.borrow_fn.escape.note_call_laundering
 import checkers.borrow_fn.escape.note_moving_cast
+import checkers.borrow_fn.escape.note_stored_except
 import checkers.borrow_fn.escape.note_stored_into
 import checkers.borrow_fn.escape.outside_holders
 import checkers.borrow_fn.escape.reads_into_byte_ptr
@@ -1238,22 +1240,10 @@ fn group_keeps_loans(
         for sl in kept.as_slice() { sadd_loan(&mut k.group_loans, sl)? }
     }
     defer var targets = List(LoanId).init(k.alloc)
-    held(&h, holder(receiver.local), &mut targets)?
-    // A summary sees no target behind a parameter receiver: what the thread borrows escapes the frame.
-    if k.summarizing and targets.len() == 0 { return escape_loans(k, h, &kept) }
     defer var outside = List(Holder).init(k.alloc)
-    for tl in targets.as_slice() {
-        let target = loan(k, tl)?
-        if target.external() {
-            outside_holders(k, c, ts, &h, &[tl], &mut outside)?
-            for sl in kept.as_slice() { hold_in(h, &outside, sl)? }
-        } else {
-            for sl in kept.as_slice() {
-                if sl != tl { hold_stored(k, c, ts, h, target.place, sl)? }
-            }
-        }
-    }
-    Ok()
+    let skip = if k.summarizing { closure_env_mask(k, c, ts)? } else { 0 }
+    // A group reached through a parameter: the summary says which parameters' loans the thread keeps behind it.
+    keep_behind(k, c, ts, h, receiver, &kept, skip, &mut targets, &mut outside)
 }
 
 fn sl_place(k: &Fc, sl: LoanId) Abort!Place { Ok(loan(k, sl)?.place) }
@@ -1450,6 +1440,8 @@ fn store_summarized(
     sm: &Summary,
     s: &mut Stores,
 ) Abort!void {
+    // A group spawn keeps its closure's loans itself (`group_keeps_loans`): its summary would only repeat them.
+    if spawns_into_receiver(c, call) { return Ok() }
     let sources = stored_into(sm, here)
     if sources == 0 { return Ok() }
     s.forced.clear()
@@ -1464,26 +1456,44 @@ fn store_summarized(
         sunion_loan(&mut s.forced, &s.hidden)?
     }
     if s.forced.len() == 0 { return Ok() }
-    s.targets.clear()
-    held(&h, holder(ap.local), &mut s.targets)?
-    if k.summarizing and s.targets.len() == 0 { escape_loans(k, h, &s.forced)? }
-    for tl in s.targets.as_slice() {
+    keep_behind(k, c, ts, h, ap, &s.forced, 0, &mut s.targets, &mut s.outside)?
+    for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
+    Ok()
+}
+
+/// The memory `ap` points at now holds `kept` (a store through `ap`, or a thread spawned into the group `ap` names).
+/// A target outside this frame carries them out, and a summary records which parameters (but those in `skip`)
+/// they came from, so a caller replays the store into its own argument.  `targets`, `outside`: scratch lists.
+fn keep_behind(
+    k: &mut Fc,
+    c: &Cir,
+    ts: &mut Types,
+    h: &mut List(u64),
+    ap: Place,
+    kept: []LoanId,
+    skip: u64,
+    targets: &mut List(LoanId),
+    outside: &mut List(Holder),
+) Abort!void {
+    targets.clear()
+    held(&h, holder(ap.local), targets)?
+    if k.summarizing and targets.len() == 0 { escape_loans(k, h, kept)? }
+    for tl in targets.as_slice() {
         let tloan = loan(k, tl)?
         if tloan.external() {
-            outside_holders(k, c, ts, &h, &[tl], &mut s.outside)?
-            for sl in s.forced.as_slice() { hold_in(h, &s.outside, sl)? }
-            note_stored_into(k, c, ts, &h, &[tl], &s.forced)?
+            outside_holders(k, c, ts, &h, &[tl], outside)?
+            for sl in kept { hold_in(h, &outside, sl)? }
+            note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
             continue
         }
         if k.summarizing and stores_outside(k, c, &h, &[tl])? {
-            escape_behind(k, c, ts, h, &[tl], &s.forced)?
-            note_stored_into(k, c, ts, &h, &[tl], &s.forced)?
+            escape_behind(k, c, ts, h, &[tl], kept)?
+            note_stored_except(k, c, ts, &h, &[tl], kept, skip)?
         }
-        for sl in s.forced.as_slice() {
+        for sl in kept {
             if sl != tl { hold_stored(k, c, ts, h, tloan.place, sl)? }
         }
     }
-    for sl in s.forced.as_slice() { add_hold(h, holder(ap.local), sl)? }
     Ok()
 }
 

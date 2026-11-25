@@ -1,0 +1,88 @@
+// std.sync.fallible: the shared part of `thread.try_scope` and `fiber.try_scope` (decision structured-concurrency):
+// the first error of a scope's tasks, and the comptime helpers that read a task's or a body's `E!T` result.
+
+import std.mem
+import std.sync.Cancel
+import std.sync.Channel
+import std.sync.Mutex
+
+/// Whether a fallible scope's task may return `R`: an error union `E!T`, or `void` for a task that cannot fail.
+pub fn is_task_result(comptime R: type) bool { R == void or is_result(R) }
+
+/// Whether `R` is an error union `E!T` (`Result(T, E)`: an enum of `Ok(T)` and `Err(E)`).
+pub fn is_result(comptime R: type) bool {
+    comptime if R.kind_of != .Enum { return false }
+    var ok = false
+    var err = false
+    comptime for v in R.variants {
+        comptime if v.name == "Ok" and v.has_payload { ok = true }
+        comptime if v.name == "Err" and v.has_payload { err = true }
+    }
+    ok and err
+}
+
+/// The success type `T` of an error union `E!T`; `R` itself for any other type.
+pub fn Success(comptime R: type) type {
+    comptime if is_result(R) {
+        comptime for v in R.variants { comptime if v.name == "Ok" { return v.payload } }
+    }
+    R
+}
+
+/// A scope body's result `r` as the scope's `E!T`: an `E!T` (or a closure's inferred set over `E`'s errors) as it
+/// is, any other value as `Ok(r)`.
+pub fn lift(comptime E: type, comptime R: type, r: R) E!Success(R) {
+    comptime if is_result(R) { r } else { Ok(r) }
+}
+
+/// Why a task's result failed, as the scope's `E`: `None` for `Ok` (whose value is dropped).
+pub fn failure(comptime E: type, comptime R: type, r: R) ?E {
+    let as_e: E!void = r.map(fn (v: Success(R)) { mem.dispose(Success(R), v) })
+    as_e.err()
+}
+
+/// The first error of a fallible scope's tasks: `record(e)` keeps the first one and cancels the scope; later errors
+/// are dropped (so `E` must be free).  A copyable view of the scope's slot, which outlives every task; it may cross
+/// threads (the slot is a `Mutex`).
+pub fn FirstError(comptime E: type) type {
+    @send(true) @sync(true) struct {
+        slot: *Mutex(?E),
+        // The scope's cancel channel: a raw pointer, as `thread.Group`'s fields, since a reference would make the
+        // borrow checker ignore the `@sync` of the group holding this view.
+        stop: *Channel(u8),
+
+        const Self = @This()
+
+        /// The view of `slot`, cancelling `signal` on the first error.
+        pub fn of(slot: &Mutex(?E), signal: Cancel) Self {
+            Self { slot: slot as *Mutex(?E), stop: signal.c.ch as *Channel(u8) }
+        }
+
+        /// The scope's cancellation signal.
+        pub fn signal(self: &Self) Cancel {
+            // SAFETY: the channel is the scope call's, which outlives every task holding this view.
+            unsafe { Cancel.of(&*self.stop) }
+        }
+
+        /// Keeps `e` if it is the first error and cancels the scope; drops it otherwise.
+        pub fn record(self: &Self, e: E) void {
+            // SAFETY: the slot is the scope call's, which outlives every task holding this view.
+            let slot = unsafe { &*self.slot }
+            let first = slot.with(fn |e| (s) {
+                if s.is_some() {
+                    mem.dispose(E, e)
+                    return false
+                }
+                mem.dispose(?E, mem.replace(?E, s, Some(e)))  // None
+                true
+            })
+            if first { self.signal().cancel() }
+        }
+
+        /// Records the error of a task's result `r` (an `E!T`), if any; a task that cannot fail returns `void`.
+        pub fn check(self: &Self, comptime R: type, r: R) void {
+            comptime if not is_result(R) { return }
+            if failure(E, R, r) is Some(e) { self.record(e) }
+        }
+    }
+}

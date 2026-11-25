@@ -29,9 +29,11 @@ import std.collections.List
 import std.heap
 import std.mem
 import std.mem.Allocator
+import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Mutex
-import std.sync.cancel.Cancel
+import std.sync.fallible
+import std.sync.fallible.FirstError
 import std.sys
 import std.testing
 
@@ -546,7 +548,10 @@ pub const Group = @sync(true) linear struct {
                 }
                 if full is Err((_, h)) { h.join() }
             },
-            Err((_, f)) => f(),
+            Err((_, f)) => {
+                var call = f  // a closure with `var` captures is called through a `var`
+                call()
+            },
         }
     }
 
@@ -601,6 +606,90 @@ pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
     lock.deinit()
     stop.deinit()
     r
+}
+
+/// The threads of one `thread.try_scope(E, ..)` call: a `Group` whose threads return `E!T`.  The first `Err` cancels
+/// the scope (as `cancel()`) and is the scope's result; the other threads still run to their end (they watch
+/// `g.cancel_signal()` to stop early).  As `Group`: `Sync`, linear, reached only through `&TryGroup(E)`.
+pub fn TryGroup(comptime E: type) type {
+    @sync(true) linear struct {
+        // The `try_scope` call's group, in its frame (a raw pointer, as `Group`'s fields), and its error slot.
+        group: *Group,
+        first: FirstError(E),
+
+        const Self = @This()
+
+        /// Starts a thread running `f`, which returns `E!T` (`fn |u| () { fetch(u)? }`), on a `GROUP_STACK` stack
+        /// (on this thread if none can start).
+        @thread_spawn(scoped, F, f)
+        pub fn spawn(self: &Self, comptime F: type, f: F) void {
+            self.spawn_sized(F, GROUP_STACK, f)
+        }
+
+        /// As `spawn`, on a stack of `stack_size` bytes.
+        @thread_spawn(scoped, stack_size, f)
+        pub fn spawn_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
+            comptime if not fallible.is_task_result(F.result) {
+                @compile_error(
+                    "TryGroup.spawn: a try_scope thread returns `E!T` or `void`; its value would be dropped (store it through a capture)",
+                )
+            }
+            let first = self.first
+            let task = fn |var f, first| () { first.check(F.result, f()) }
+            // SAFETY: the `try_scope` call's group outlives every `&TryGroup`.
+            unsafe { (*self.group).spawn_sized(@type_of(task), stack_size, task) }
+        }
+
+        /// The scope's cancellation signal: cancelled by `cancel()` and by the first error.
+        pub fn cancel_signal(self: &Self) Cancel { self.first.signal() }
+
+        /// Asks the scope's threads to stop; the scope still waits for them.
+        pub fn cancel(self: &Self) void { self.first.signal().cancel() }
+
+        /// Whether the scope was cancelled (by `cancel()` or by an error).
+        pub fn is_cancelled(self: &Self) bool { self.first.signal().is_cancelled() }
+
+        // Ends the view at the end of `try_scope`'s body.
+        fn end(self: Self) void {
+            let Self { group: _, first: _ } = self
+        }
+    }
+}
+
+/// `scope` for threads that can fail: each returns `E!T`, and the first `Err` cancels the scope (Go's errgroup,
+/// Swift's `withThrowingTaskGroup`).  The result is that first error, once every thread has ended; else the body's
+/// result as an `E!T` (a body that returns an `E!T` or uses `?` gives its own).  `E` is free: later errors are
+/// dropped.
+///
+///     let sizes = Atomic(u64).init(0)
+///     thread.try_scope(FetchError, alloc, fn |&urls, &sizes| (g) {
+///         for u in urls { g.spawn(fn |u, &sizes| () { _ = sizes.fetch_add(fetch(u)?.len, .Relaxed) }) }
+///     })?
+pub fn try_scope(
+    comptime E: type,
+    alloc: Allocator,
+    comptime B: fn(&TryGroup(E)) _,
+    body: B,
+) E!fallible.Success(B.result) {
+    comptime if E.linear {
+        @compile_error("thread.try_scope: the error type must be free (later errors are dropped)")
+    }
+    var slot = Mutex(?E).init(None)
+    var run = body
+    let r = scope(alloc, fn |&slot, &mut run| (g) {
+        // Through a raw pointer, so the view borrows neither `g` nor its signal (each lives as long as the scope).
+        let group = g as *Group
+        // SAFETY: `group` is `g`, alive for the whole body.
+        let signal = unsafe { (*group).cancel_signal() }
+        let tg = TryGroup(E) { group: group, first: FirstError(E).of(&slot, signal) }
+        let r = run(&tg)
+        tg.end()
+        r
+    })
+    match slot.into_inner() {
+        Some(e) => Err(e),
+        None => fallible.lift(E, B.result, r),
+    }
 }
 
 // -- tests -------------------------------------------------------------------------
