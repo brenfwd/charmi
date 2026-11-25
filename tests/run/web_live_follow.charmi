@@ -1,0 +1,189 @@
+// `web.Live(T).follow(&source, f)`: a server task that publishes `f(state)` at start and after each change of a
+// `Notify` (a database's `conn.commits()`), coalescing a burst of changes into one publish of the newest state; an
+// `Err` from `f` is reported and the channel goes on following; it ends when the server stops or the source is
+// sealed.  `http.tasks((..))` runs it beside an `http.every` task.  Counts events; no clocks.
+import std.fiber
+import std.fiber.Scheduler
+import std.http
+import std.sync.Atomic
+import std.sync.Cancel
+import std.sync.Channel
+import std.sync.Notify
+import std.sync.Shared
+import std.sync.Watch
+import std.time.Duration
+import std.web
+
+const BURST: u64 = 100
+const STACK: usize = 262144
+
+const Rev = struct { pub rev: u64 }
+
+const StateError = enum { Busy }
+
+const App = struct {
+    pub commits: Shared(Notify),
+    pub live: web.Live(Rev),
+    /// The "database": what `state` reads.
+    pub rev: Atomic(u64),
+    /// How many times `state` ran, and whether its first run fails (SQLITE_BUSY).
+    pub calls: Atomic(u32),
+    pub fail_first: bool,
+    /// The newest revision `state` returned, for the committer to wait on.
+    pub seen: Watch(u64),
+
+    pub fn init(env: &Env, fail_first: bool) !App {
+        errdefer let commits = Shared(Notify).new(env.allocator(), Notify.init())?
+        let live = web.Live(Rev).init_with(env.allocator(), None, web.LiveOptions.default())?
+        Ok(App {
+            commits: commits,
+            live: live,
+            rev: Atomic(u64).init(0),
+            calls: Atomic(u32).init(0),
+            fail_first: fail_first,
+            seen: Watch(u64).init(0),
+        })
+    }
+
+    pub fn deinit(self: Self) void {
+        let App { commits, live, rev, calls, fail_first, seen } = self
+        commits.deinit()
+        live.deinit()
+        rev.deinit()
+        calls.deinit()
+        seen.deinit()
+    }
+}
+
+// The live state: the current revision.  The first call fails when `fail_first`.
+fn state(app: &App) StateError!Rev {
+    let call = app.calls.fetch_add(1, .AcqRel)
+    if call == 0 and app.fail_first { return Err(StateError.Busy) }
+    let rev = app.rev.load(.Acquire)
+    app.seen.set(rev)
+    Ok(Rev { rev })
+}
+
+fn hourly(app: &App) !void { Ok() }
+
+// Commits `1..=last` in one burst (no yield between), then waits until `state` has returned `last`.
+fn commit_burst(app: &App, last: u64) void {
+    var sub = app.seen.subscribe()
+    for n in 1..last +% 1 {
+        app.rev.store(n, .Release)
+        app.commits.get().notify()
+    }
+    while sub.recv().ok() is Some(v) { if v == last { break } }
+}
+
+// A burst of commits beside an `http.every` task, both under `http.tasks`; then the server's stop ends both.
+fn burst(env: &Env) !void {
+    defer var app = App.init(env, false)?
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let stop = Cancel.of(&ch)
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    defer s.close()
+    let tasks = http.tasks(
+        (app.live.follow(&app.commits, state), http.every(Duration.from_secs(3600), hourly)),
+    )
+    let server = s.spawn_or_defer(STACK, fn |tasks, &app, stop| () {
+        var t = tasks
+        t(&app, stop)
+    })
+    let committer = s.spawn_or_defer(STACK, fn |&app, stop| () {
+        var sub = app.seen.subscribe()
+        let _ = sub.recv()  // the publish at start
+        commit_burst(&app, BURST)
+        stop.cancel()
+    })
+    committer.join()
+    server.join()
+    let calls = app.calls.load(.Acquire) as u64
+    // Every `state` call was one publish: the next id is one past them.
+    let next = app.live.publish(&Rev { rev: 0 }).ok() ?? 0
+    env
+        .stdout()
+        .println(
+            "burst: {} commits, {} publishes (coalesced: {}), last {}, all published {}",
+            BURST,
+            calls -% 1,
+            calls < BURST / 2,
+            app.seen.get(),
+            next == calls +% 1,
+        )?
+    Ok()
+}
+
+// `state` fails at start; the next commit still publishes.  Then sealing the source ends the follower.
+fn err_then_ok(env: &Env) !void {
+    defer var app = App.init(env, true)?
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let stop = Cancel.of(&ch)
+    let s = Scheduler.init(env.allocator(), env.clock())?
+    defer s.close()
+    let follow = app.live.follow(&app.commits, state)
+    let follower = s.spawn_or_defer(STACK, fn |follow, &app, stop| () {
+        var t = follow
+        t(&app, stop)
+    })
+    let committer = s.spawn_or_defer(STACK, fn |&app| () {
+        while app.calls.load(.Acquire) == 0 { fiber.yield_now() }  // the failed first call
+        commit_burst(&app, 1)
+        app.commits.get().seal()
+    })
+    committer.join()
+    follower.join()
+    env
+        .stdout()
+        .println(
+            "err then ok: {} calls, last {}, stopped by the source: {}",
+            app.calls.load(.Acquire),
+            app.seen.get(),
+            not stop.is_cancelled(),
+        )?
+    Ok()
+}
+
+// The server stops before any commit: the follower publishes once and returns.
+fn stop_at_once(env: &Env) !void {
+    defer var app = App.init(env, false)?
+    defer var ch = Channel(u8).unbounded(env.allocator())
+    let stop = Cancel.of(&ch)
+    stop.cancel()
+    var t = app.live.follow(&app.commits, state)
+    t(&app, stop)
+    env.stdout().println("stop: {} call", app.calls.load(.Acquire))?
+    Ok()
+}
+
+// fridgie's shape: `app` is the server's state and its fields are what `follow` reads, with `defer app.deinit()`.
+fn serve(env: &Env) !void {
+    defer var app = App.init(env, false)?
+    http.serve_with_task(
+        env,
+        "127.0.0.1:0",
+        &app,
+        (http.get("/api/live", events),),
+        http.tasks(
+            (http.every(Duration.from_secs(60), hourly), app.live.follow(&app.commits, state)),
+        ),
+    )
+}
+
+fn events(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    app.live.stream(req, res)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    burst(&env)?
+    err_then_ok(&env)?
+    stop_at_once(&env)?
+    if env.args().len() > 99 { serve(&env)? }  // compiled, never run: it serves until SIGINT
+    Ok()
+}
+
+// expect-output:
+// burst: 100 commits, 1 publishes (coalesced: true), last 100, all published true
+// err then ok: 2 calls, last 1, stopped by the source: true
+// stop: 1 call

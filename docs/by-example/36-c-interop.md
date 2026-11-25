@@ -53,5 +53,8 @@ sorted by C: -2 0 5 9
 - `charmi bindgen header.h -o bindings.charmi --link z` generates the declarations and `@repr(c)` types from a C
   header (it needs libclang). Commit the output and write safe wrappers by hand; see `examples/bindings`.
 - `@link("z")` on an `extern` block, or `[build] link_args` in charmi.toml, links a library.
+- `@export("my_entry") pub fn f(..)` lets C call a Charmi function by name. Defining a C library function itself
+  is refused unless you say so: `@export("dlopen", replace_libc) pub fn my_dlopen(file: ?*i8, mode: i32) ?*mut u8`
+  replaces it for every caller in the executable (C's included); give it the C header's exact signature.
 
 Previous: [Networking](35-networking.md) | [Index](README.md) | Next: [Unsafe code and audit](37-unsafe.md)

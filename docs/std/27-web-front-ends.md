@@ -100,6 +100,29 @@ would forge SSE fields).  Streams end at once when the server
 stops (`req.stop()`) or the channel closes (`live.shut()`).  `web.LiveOptions` sets the history, the client limit
 (past it a client gets `retry:` and no event, so its `EventSource` reconnects 5 s later; a 503 would end it for good), the keep-alive and the greeting; `Live(T).init_with(alloc, None, opts)` makes a channel with no build id.
 
+#### Following the database: `live.follow(&source, f)`
+
+When the state lives in a database that many handlers change, publishing after each of them is easy to forget.
+The channel can follow the database instead: `app.live.follow(&app.commits, board)` is a server task
+(`http.serve_with_task`, or one of `http.tasks((..))`) that publishes `board(&app)` at start and after each
+commit, until the server stops.
+
+```charmi
+const App = struct { commits: Shared(Notify), live: web.Live(Board), .. }   // commits: conn.commits()
+
+fn board(app: &App) !Board { .. }                // read the current state
+
+http.serve_with_task(&env, addr, &app, ROUTES, app.live.follow(&app.commits, board))?
+```
+
+The source is a `sync.Notify` (a `Shared(Notify)` such as `sqlite.Conn.commits()`) or a `sync.Watch`.  Commits
+made while `board` runs or the message goes out coalesce: a burst of a hundred commits gives one publish of the
+newest state, never a queue.  An `Err` from `board` (a busy database) is printed to stderr and the channel goes on
+following; the next commit tries again.  The task ends when the server stops or the source is sealed.
+
+A bundled app (no `web.spa`) imports the client from the module `web.write_client` writes:
+`import { live } from "./lib/charmi"`, then `live<Board>("/api/events", render)`.
+
 ### Shared types: `web.typescript`
 
 `web.typescript(&[Board, Message])` is, at compile time, the text of a `.ts` file declaring every struct and enum

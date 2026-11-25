@@ -70,6 +70,9 @@ class QueueWaitingTest(unittest.TestCase):
             f.write('{\n "lane": "fast",\n "path": "fast"\n}')  # json.dump(indent=1), as queue_runner writes it
         self.verdict(600)
         self.assertFalse(self.waiting())  # its checks take no gate slot; master-ci is its gate
+        with open(os.path.join(self.queue, "pending", "0002-optimistic.json"), "w", encoding="utf-8") as f:
+            f.write('{\n "lane": "o",\n "path": "optimistic"\n}')
+        self.assertFalse(self.waiting())  # nor does an optimistic one: its quick tier runs in its own scope
         self.add_lane()
         self.assertTrue(self.waiting())
 

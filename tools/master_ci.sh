@@ -136,8 +136,8 @@ MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     [ -e "$O/wanted" ] && return 1
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-    # a fast lane (`"path": "fast"`) takes no gate slot: its checks are preflight and its tests (fast_lane.py)
-    [ -n "$(grep -L '"path": "fast"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
+    # a fast or optimistic lane (`"path": "fast"|"optimistic"`) takes no gate slot: master-ci is its gate (fast_lane.py)
+    [ -n "$(grep -L -e '"path": "fast"' -e '"path": "optimistic"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]

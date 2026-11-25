@@ -1,10 +1,13 @@
-"""The fast path of the landing queue (tools/coord/queue_runner.py): lanes that cannot change what charmc compiles.
+"""The fast path of the landing queue (tools/coord/queue_runner.py): lanes that cannot change what charmc compiles
+(`fast`), and lanes whose charmc change lane_class's optimistic table allows (`optimistic`).
 
-One lane at a time, priority lanes first, then the oldest, in the runner's worktree charmi-queue-fast:
+One lane at a time, priority lanes first, then fast lanes before optimistic ones, each group oldest first, in the
+runner's worktree charmi-queue-fast:
 
     merge onto origin/<trunk> (--no-ff)  ->  fmt and regen drift folded into the merge  ->  ./x preflight
-    ->  the lane's --tests (and the corpus tests its std changes reach)  ->  push to the trunk (push.lock)
-    ->  LANDED <lane> at <sha> (fast, N s); master-ci started at once
+    ->  the lane's --tests (and the corpus tests its std changes reach)  ->  optimistic: ./ci.sh --quick --affected
+    ->  push to the trunk (push.lock)  ->  LANDED <lane> at <sha> (fast, N s) | (optimistic, N s) categories=a,b;
+    master-ci started at once
 
 A conflict or a red check holds the lane in needs-author (NEEDS-AUTHOR <lane> CONFLICT|FAST-RED ...).  If the trunk
 moved while the checks ran, the lane is merged again onto the new trunk and only preflight runs again before the
@@ -12,7 +15,8 @@ push: master-ci, started on every push, is the net for what that misses.
 
 master-ci's verdicts (`latest`, tools/master_ci.sh) are read on every pass and logged as `TRUNK GREEN|RED <sha>`.
 A RED whose bisect names a fast lane's merge commit is reverted on the trunk (`git revert -m 1`): `REVERTED <lane>
-...`, the lane to needs-author with the revert recorded.  Its next landing reverts that revert on the lane's side of
+...`, the lane to needs-author with the revert recorded; an optimistic category with too many reverts is demoted
+(`DEMOTED <category>`, queue_stats.to_demote).  Its next landing reverts that revert on the lane's side of
 its merge, so the lane's earlier work comes back with the fix (a plain merge would leave it reverted: its commits are
 already in the trunk's history).
 """
@@ -25,7 +29,8 @@ import os
 import time
 
 import queue_runner as qr
-from lane_class import FAST
+import queue_stats
+from lane_class import GATED, LANDS_ALONE, OPTIMISTIC
 
 FAST_LANE = "queue-fast"  # the worktree charmi-queue-fast and the log directory ~/.cache/charmi-tmp/queue-fast
 PUSH_ATTEMPTS = 3  # merges onto a trunk that moved under the checks before the lane waits for the next pass
@@ -47,8 +52,9 @@ def run_pass(worktree: str, steps, main: str) -> int:
         return 0
     check_master_ci(worktree, steps)
     qr.release_moved(worktree)
-    lanes = [e for e in qr.pending() if e.lane_path == FAST and not qr.held(worktree, e)]
-    lanes.sort(key=lambda e: not e.priority)  # stable: priority lanes first, each group oldest first
+    lanes = [e for e in qr.pending() if e.lane_path in LANDS_ALONE and not qr.held(worktree, e)]
+    # stable: priority lanes first, then the fast ones (seconds) before the optimistic ones (a quick tier), each oldest first
+    lanes.sort(key=lambda e: (not e.priority, e.lane_path == OPTIMISTIC))
     landed = 0
     for entry in lanes:
         qr.fetch_or_log(worktree)
@@ -77,13 +83,14 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         entry.move("landed", commit="already on master")
         qr.log(f"LANDED {entry.lane} (already on master)")
         return False
-    lane_path = qr.classify_entry(worktree, entry.lane, tip)
-    if lane_path != FAST:  # the branch moved on since `add` and now touches what charmc compiles
+    lane_path, why = qr.classified(worktree, entry.lane, tip)
+    if lane_path != entry.lane_path:  # the branch moved on since `add`, or its optimistic category was demoted
         qr.update_entry(entry.path, path=lane_path)
-        qr.log(f"RECLASSIFIED {entry.lane} {lane_path} (tip {tip[:8]})")
+        qr.log(f"RECLASSIFIED {entry.lane} {lane_path} (tip {tip[:8]})" + (f": {' '.join(why)[:300]}" if lane_path == GATED else ""))
         return False
     for attempt in range(PUSH_ATTEMPTS):
-        held = prepare(worktree, steps, entry, tip) or check(steps, worktree, entry, full=attempt == 0)
+        held = (prepare(worktree, steps, entry, tip, lane_path)
+                or check(steps, worktree, entry, full=attempt == 0, optimistic=lane_path == OPTIMISTIC))
         if held:
             qr.hold_for_author(entry, *held, worktree)
             return False
@@ -100,14 +107,15 @@ def land(worktree: str, steps, entry, main: str) -> bool:
         qr.log(f"NOTE {entry.lane}: {qr.ORIGIN_TRUNK} moved {PUSH_ATTEMPTS} times; it waits for the next pass")
         return False
     merge = qr.rev(worktree, "HEAD")
-    entry.move("landed", commit=qr.short(worktree), merge=merge, path=FAST)
-    qr.log(f"LANDED {entry.lane} at {merge[:9]} (fast, {int(time.time() - started)} s)")
+    entry.move("landed", commit=qr.short(worktree), merge=merge, path=lane_path)
+    categories = f" categories={','.join(why)}" if lane_path == OPTIMISTIC else ""
+    qr.log(f"LANDED {entry.lane} at {merge[:9]} ({lane_path}, {int(time.time() - started)} s){categories}")
     steps.kick_master_ci()
     qr.after_landing(main)
     return True
 
 
-def prepare(worktree: str, steps, entry, tip: str) -> tuple[str, str] | None:
+def prepare(worktree: str, steps, entry, tip: str, lane_path: str) -> tuple[str, str] | None:
     """HEAD := the lane merged onto origin/<trunk> (--no-ff), its fmt and regen drift folded into the merge commit;
     (kind, details) of a hold when that fails."""
     git(worktree, "reset", "-q", "--hard")
@@ -127,19 +135,23 @@ def prepare(worktree: str, steps, entry, tip: str) -> tuple[str, str] | None:
         return "FAST-RED", f"fmt/regen: {qr.failure_lines(out)}"
     if qr.rev(worktree, "HEAD") != merge:
         git(worktree, "reset", "-q", "--soft", merge)
-    git(worktree, "commit", "-q", "--amend", "-m", f"Merge origin/{entry.lane} (fast lane)")
+    git(worktree, "commit", "-q", "--amend", "-m", f"Merge origin/{entry.lane} ({lane_path} lane)")
     return None
 
 
-def check(steps, worktree: str, entry, full: bool) -> tuple[str, str] | None:
-    """preflight, and (`full`) the lane's tests; (kind, details) of a hold when one is red."""
-    ok, out = steps.preflight()
-    if ok and full:
-        ok, out = steps.spot(qr.spot_tests(worktree, [entry]))
-        stage = "spot checks"
-    else:
-        stage = "preflight"
-    return None if ok else ("FAST-RED", f"{stage}: {qr.failure_lines(out)}")
+def check(steps, worktree: str, entry, full: bool, optimistic: bool = False) -> tuple[str, str] | None:
+    """preflight, and (`full`) the lane's tests and (`optimistic`) the affected quick tier; (kind, details) of a hold
+    when one is red."""
+    stages = [("preflight", steps.preflight)]
+    if full:
+        stages.append(("spot checks", lambda: steps.spot(qr.spot_tests(worktree, [entry]))))
+        if optimistic:
+            stages.append(("quick tier", steps.quick))
+    for stage, run in stages:
+        ok, out = run()
+        if not ok:
+            return "FAST-RED", f"{stage}: {qr.failure_lines(out)}"
+    return None
 
 
 def needs_reapply(worktree: str, entry, tip: str) -> bool:
@@ -222,7 +234,7 @@ def revert_culprit(worktree: str, steps, culprit: str, why: str) -> bool:
             qr.log(f"NOTE {entry.lane}'s merge {culprit[:9]} does not revert cleanly: a fixer fixes {qr.ORIGIN_TRUNK}")
             return True
         git(worktree, "commit", "-q", "--amend", "-m",
-            f"Revert fast lane {entry.lane}: {why}\n\nThis reverts commit {qr.rev(worktree, culprit)}.")
+            f"Revert {entry.lane_path or 'fast'} lane {entry.lane}: {why}\n\nThis reverts commit {qr.rev(worktree, culprit)}.")
         with qr.push_lock():
             pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
         if pushed.returncode == 0:
@@ -234,5 +246,16 @@ def revert_culprit(worktree: str, steps, culprit: str, why: str) -> bool:
     revert = qr.rev(worktree, "HEAD")
     qr.log(f"REVERTED {entry.lane} {culprit[:9]} {why} (revert {revert[:9]})")
     qr.hold_for_author(entry, "REVERTED", f"{why} (revert {revert[:9]})", worktree, revert=revert)
+    demote()
     steps.kick_master_ci()
     return True
+
+
+def demote() -> None:
+    """Log `DEMOTED <category>` for each optimistic category whose revert rate went over the limit (queue_stats):
+    lane_class gates its lanes from the next classification on."""
+    with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    for category, reverted in queue_stats.to_demote(lines):
+        qr.log(f"DEMOTED {category} ({reverted} of its last {queue_stats.WINDOW} optimistic landings reverted): "
+               f"its lanes are gated until ./x queue promote {category}")
