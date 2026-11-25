@@ -1,0 +1,119 @@
+// pkgcmd_dev: `charmi dev NAME PATH` and `charmi dev NAME --off` (D-XXXX packages): work on a dependency from a local
+// checkout.  The entry goes to `[patch]` in charmi.local.toml beside charmi.toml, which is added to .gitignore the
+// first time; every build then says "NAME: using PATH".  Nothing global, no environment variable.
+
+import build.manifest_edit
+import build.manifest_edit.Edit
+import build.project
+import build.project.sections
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import std.collections.List
+import std.env.Env
+import std.mem
+import tools.pkgcmd.put
+import tools.pkgcmd.refuse
+import tools.pkgcmd.status
+import tools.pkgcmd.usage
+import tools.pkgcmd_add.here
+import tools.pkgcmd_add.init_here
+
+pub const DEV_USAGE: []u8 =
+    \\usage: charmi dev NAME PATH                 build the dependency NAME from the directory PATH
+    \\       charmi dev NAME --off                build it from its own source again
+    \\
+    \\  Writes `NAME = { path = "PATH" }` to [patch] in charmi.local.toml, beside
+    \\  charmi.toml, and adds that file to .gitignore: the replacement is yours,
+    \\  not the project's.  Every build says `NAME: using PATH` while it is on.
+    \\  A [patch] in charmi.toml itself is a deliberate fork, committed.
+    \\
+
+/// The line .gitignore gets for charmi.local.toml.
+const IGNORE_LINE: []u8 = "/charmi.local.toml\n"
+
+/// `charmi dev NAME PATH | NAME --off`, `argv` after `dev`: 0 done, 1 refused, 2 usage error.
+pub fn dev(env: &Env, ds: &mut Diagnostics, argv: [][]u8) Abort!u8 {
+    if argv.len != 2 {
+        return Ok(
+            usage(
+                env,
+                "dev",
+                "`charmi dev` takes a dependency and a directory, e.g. `charmi dev web ../charmi/pkg/web`",
+                "",
+                "",
+            ),
+        )
+    }
+    let name = argv[0]
+    let target = argv[1]
+    let off = target == "--off"
+    if mem.starts_with(target, "-") and not off {
+        return Ok(usage(env, "dev", "unknown option `", target, "`"))
+    }
+    defer var h = init_here(env.allocator())
+    if not here(env, ds, "dev", &mut h)? { return Ok(1) }
+    defer var local = List(u8).init(env.allocator())
+    put(&mut local, h.dir())?
+    put(&mut local, "/")?
+    put(&mut local, project.LOCAL_MANIFEST_NAME)?
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_file(env.allocator(), &local) is Ok(bytes) {
+        let r = put(&mut text, &bytes)
+        bytes.deinit()
+        r?
+    }
+    defer var edited = List(u8).init(env.allocator())
+    defer var value = List(u8).init(env.allocator())
+    let edit = if off {
+        manifest_edit.remove(&text, sections.PATCH_TABLE, name, &mut edited)?
+    } else {
+        put(&mut value, "{ path = \"")?
+        put(&mut value, target)?
+        put(&mut value, "\" }")?
+        manifest_edit.upsert(&text, sections.PATCH_TABLE, name, &value, &mut edited)?
+    }
+    match edit {
+        Edit.Done => {},
+        _ => {
+            if off { return Ok(0) }  // nothing to turn off
+            return Ok(
+                refuse(env, "cannot edit charmi.local.toml", "write the [patch] entry by hand"),
+            )
+        },
+    }
+    if env.fs().write_file(&local, &edited).is_err() {
+        return Ok(
+            refuse(env, "cannot write charmi.local.toml", "check the directory's permissions"),
+        )
+    }
+    if not off { ignore_local_manifest(env, h.dir())? }
+    defer var line = List(u8).init(env.allocator())
+    put(&mut line, name)?
+    if off {
+        put(&mut line, ": built from its own source again")?
+    } else {
+        put(&mut line, ": using ")?
+        put(&mut line, target)?
+        put(&mut line, " ([patch] in charmi.local.toml)")?
+    }
+    status(env, if off { "Unpatched" } else { "Patched" }, &line)
+    Ok(0)
+}
+
+/// Adds charmi.local.toml to the .gitignore in `dir` (made if missing) unless a line already names it.
+fn ignore_local_manifest(env: &Env, dir: []u8) Abort!void {
+    defer var path = List(u8).init(env.allocator())
+    put(&mut path, dir)?
+    put(&mut path, "/.gitignore")?
+    defer var text = List(u8).init(env.allocator())
+    if env.fs().read_file(env.allocator(), &path) is Ok(bytes) {
+        let r = put(&mut text, &bytes)
+        bytes.deinit()
+        r?
+    }
+    if mem.index_of_slice(text.as_slice(), project.LOCAL_MANIFEST_NAME).is_some() { return Ok() }
+    if text.len() > 0 and not mem.ends_with(text.as_slice(), "\n") { put(&mut text, "\n")? }
+    put(&mut text, IGNORE_LINE)?
+    let _ = env.fs().write_file(&path, &text)
+    Ok()
+}
