@@ -23,9 +23,20 @@ TIMEOUT = 300.0
 
 WEB_MANIFEST = '[package]\nname = "web"\nversion = "0.1.0"\n'
 WEB_SRC = (
+    'import std.env.Env\n'
     'import std.http\n'
     'pub fn hello() []u8 { "hello from web" }\n'
     'pub fn tailscale_login(req: &http.Request) ?[]u8 { req.header("tailscale-user-login") }\n'
+    'pub fn Live(comptime T: type) type {\n'
+    '    struct {\n'
+    '        pub value: T,\n'
+    '        const Self = @This()\n'
+    '        pub fn init(env: &Env, value: T) Self {\n'
+    '            let _ = env\n'
+    '            Self { value: value }\n'
+    '        }\n'
+    '    }\n'
+    '}\n'
 )
 
 MAIN_IMPORTING_WEB = """import std.env.Env
@@ -190,7 +201,8 @@ pub fn main(env: Env) void {
     defer env.finish()
     var out = env.stdout()
     let _ = who
-    let _ = io.println(&mut out, "{}", web.hello())
+    let live = web.Live(u32).init(env.allocator(), 7)
+    let _ = io.println(&mut out, "{} {}", web.hello(), live.value)
 }
 """
 
@@ -206,11 +218,12 @@ class FixTests(ToolchainCase):
         self.assertIn("\nimport web\n", main)
         self.assertNotIn("std.web", main)
         self.assertIn("web.tailscale_login(req)", main)
+        self.assertIn("web.Live(u32).init(&env, 7)", main)
         self.assertIn('web = "toolchain"', self.read(os.path.join(app, "charmi.toml")))
         self.assertIn("http.tailscale_login -> web.tailscale_login", r.stdout)
         run = self.charmi("run", cwd=app)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.strip(), "hello from web")
+        self.assertEqual(run.stdout.strip(), "hello from web 7")
         again = self.charmi("fix", "--allow-dirty", cwd=app)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertNotIn("moved to web", again.stdout)
