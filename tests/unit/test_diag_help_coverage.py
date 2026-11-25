@@ -62,7 +62,7 @@ def codes() -> list[str]:
 def sources() -> list[str]:
     out = []
     for d, _, files in os.walk(SRC):
-        out += [os.path.join(d, f) for f in files if f.endswith(".charmi") and f not in ("codes.charmi", "legacy_codes.charmi")]
+        out += [os.path.join(d, f) for f in files if f.endswith(".charmi") and f != "codes.charmi"]
     return sorted(out)
 
 

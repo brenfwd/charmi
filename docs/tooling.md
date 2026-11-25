@@ -518,8 +518,7 @@ child has a 30 s timeout; run campaigns inside the memory slice (`./x run --`), 
 
 `charmi explain CODE|NAME...` says what a diagnostic code means: `charmi explain T0001`, `charmi explain
 type-mismatch`.  A code is a letter (the checker that reports it) and four digits (block, number); every code has a
-kebab-case name.  The three-digit codes of releases before the w23 renumbering still answer, with a note
-naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes after one release.
+kebab-case name.
 `tools/codemods/renumber_codes.py` applies `tools/codes/mapping.tsv` to the tree; `--check` (run by
 `tests/unit/test_renumber_codes.py`) refuses an old-style code anywhere new.
 
