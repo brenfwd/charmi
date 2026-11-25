@@ -1620,6 +1620,8 @@ class Phase12gFeatureTests(MvsCase):
         self.assertIn("F0002", ra_fail.stdout + ra_fail.stderr)
 
         # Both the derived reverse-DNS id and `[package] id` (or `id.*`, or short name) satisfy `[audit] allow_unsafe`.
+        # The list replaces the default `["std"]` (spec 7.6), so it names `std` too: a compiler that finds its std
+        # audits std's `unsafe` as well.
         for allow_entry in (
             "com.github.fork.http",
             "com.github.fork.http.*",
@@ -1630,7 +1632,7 @@ class Phase12gFeatureTests(MvsCase):
                 f.write(
                     '[package]\nname = "fork_app"\n\n'
                     f'[dependencies]\nhttp = "{fork_url}@v1.0.0"\n\n'
-                    f'[audit]\nallow_unsafe = ["{allow_entry}"]\n'
+                    f'[audit]\nallow_unsafe = ["std", "{allow_entry}"]\n'
                 )
             ra_ok = self.charmi("audit", "--deny-unsafe", cwd=app)
-            self.assertEqual(ra_ok.returncode, 0, f"{allow_entry}: {ra_ok.stderr}")
+            self.assertEqual(ra_ok.returncode, 0, f"{allow_entry}: {ra_ok.stdout}{ra_ok.stderr}")
