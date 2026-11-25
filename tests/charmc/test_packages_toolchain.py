@@ -1,5 +1,6 @@
 """First-party packages from the toolchain (`web = "toolchain"`, D-XXXX packages): resolution beside the toolchain's
-std, `charmi add web`, and the diagnostics of a missing or unknown first-party package.  The toolchain is a temporary
+std, `charmi add web`, the diagnostics of a missing or unknown first-party package, the toolchain in `charmi.lock`,
+diagnostics that name a package's files by the package, and git dependencies in a `subdir` of their repository.  The toolchain is a temporary
 tree (`std` linked to this checkout's, `pkg/web` a small fixture) named by `CHARMI_STDLIB`.
 
     uv run python -m unittest tests.charmc.test_packages_toolchain   (CHARMC=path overrides the binary)
@@ -18,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 from tests import compiler as _compiler  # noqa: E402
+from tests import gitrepo  # noqa: E402
 
 TIMEOUT = 300.0
 
@@ -84,6 +86,9 @@ class ToolchainCase(unittest.TestCase):
         env["CHARMI_STDLIB"] = os.path.join(self.toolchain, "std")
         env["HOME"] = self.home
         env["XDG_CACHE_HOME"] = os.path.join(self.home, ".cache")
+        env["CHARMI_ALLOW_HOSTS"] = "file"  # the git remotes of these tests are file: URLs
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
         return subprocess.run([*_compiler.command(), *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT)
 
@@ -126,6 +131,12 @@ class ToolchainPackageTests(ToolchainCase):
         self.assertIn("error[N0201]: package `web` is not a dependency of `app`", r.stderr)
         self.assertIn("run `charmi add web`", r.stderr)
         self.assertIn("main.charmi:3", r.stderr)
+
+    def test_a_typo_of_a_first_party_name(self) -> None:
+        app = self.app("")
+        r = self.charmi("add", "wbe", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("did you mean `web`? It comes with the toolchain: `charmi add web`", r.stderr)
 
     def test_toolchain_names_only_first_party_packages(self) -> None:
         app = self.app('util = "toolchain"\n', main="pub fn main() i32 { 0 }\n")
@@ -173,6 +184,24 @@ class PatchTests(ToolchainCase):
         self.assertEqual(run.stdout.strip(), "hello from web 7")
         self.assertNotIn("web: using", run.stderr)
 
+    def test_charmi_dev_checks_its_arguments_at_once(self) -> None:
+        self.checkout()
+        app = self.app('web = "toolchain"\n')
+        r = self.charmi("dev", "zzz", "../checkout/web", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`zzz` is not a dependency of this package", r.stderr)
+        r = self.charmi("dev", "web", "../nowhere", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`../nowhere` is not a package: it has no charmi.toml", r.stderr)
+        self.write(os.path.join(self.tmp, "other", "charmi.toml"), '[package]\nname = "other"\n')
+        r = self.charmi("dev", "web", "../other", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`../other` holds the package `other`, not `web`", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.local.toml")))
+        off = self.charmi("dev", "web", "--off", cwd=app)
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("web: no [patch] in charmi.local.toml, so nothing to turn off", off.stderr)
+
     def test_a_committed_patch_in_charmi_toml(self) -> None:
         self.checkout()
         app = self.app('web = "toolchain"\n\n[patch]\nweb = { path = "../checkout/web" }\n')
@@ -209,6 +238,17 @@ pub fn main(env: Env) void {
     let _ = who
     let live = web.Live(u32).init(env.allocator(), 7)
     let _ = io.println(&mut out, "{} {}", web.hello(), live.value)
+}
+"""
+
+
+WEB_WITH_TYPES = """pub fn hello() []u8 { "hello from web" }
+
+pub fn Live(comptime T: type) type {
+    struct {
+        v: T,
+        pub fn make(v: T) Self { Self { v: v } }
+    }
 }
 """
 
@@ -264,6 +304,150 @@ class MovedNameDiagnosticTests(ToolchainCase):
     def test_a_module_that_stayed_gets_no_move_help(self) -> None:
         err = self.check("import std.web.nothing\n\npub fn main() i32 { 0 }\n")
         self.assertNotIn("moved to", err)
+
+
+class LockAndDisplayTests(ToolchainCase):
+    """`charmi.lock`'s `toolchain`, and how diagnostics name a package's files and types."""
+
+    def lock_toolchain(self, app: str) -> str:
+        for line in self.read(os.path.join(app, "charmi.lock")).splitlines():
+            if line.startswith("toolchain = "):
+                return line.split('"')[1]
+        self.fail("charmi.lock records no toolchain")
+
+    def test_the_lock_records_the_toolchain_and_only_update_moves_it(self) -> None:
+        app = self.app('web = "toolchain"\n')
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        now = self.lock_toolchain(app)
+        self.assertRegex(now, r"^[0-9a-f]{12}$")
+        # The lock is committed: no path of this machine in it.
+        self.assertIn('source = "toolchain"', self.read(os.path.join(app, "charmi.lock")))
+        lock = os.path.join(app, "charmi.lock")
+        self.write(lock, self.read(lock).replace(now, "0123456789ab"))
+        # Another toolchain builds (a note, never a failure) and `fetch` keeps the recorded one.
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(f"web: toolchain moved 0123456789ab -> {now}", run.stderr)
+        self.assertIn("`charmi update web` records it", run.stderr)
+        self.assertEqual(self.charmi("fetch", "--locked", cwd=app).returncode, 0)
+        self.assertEqual(self.lock_toolchain(app), "0123456789ab")
+        up = self.charmi("update", "web", cwd=app)
+        self.assertEqual(up.returncode, 0, up.stderr)
+        self.assertEqual(self.lock_toolchain(app), now)
+        self.assertNotIn("toolchain moved", self.charmi("check", cwd=app).stderr)
+
+    def test_diagnostics_name_a_package_file_by_the_package(self) -> None:
+        self.write(os.path.join(self.toolchain, "pkg", "web", "src", "web.charmi"),
+                   WEB_SRC + 'pub fn broken() u32 { "no" }\n')
+        app = self.app('web = "toolchain"\n')
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--> web@toolchain/src/web.charmi:2:", r.stderr)
+        self.assertNotIn(os.path.join(self.toolchain, "pkg", "web", "src"), r.stderr)
+
+    def test_a_package_type_is_named_as_users_import_it(self) -> None:
+        # Regression: the facade's module path is `web.web`, and types printed as `web.web.Live(u32)`.
+        self.write(os.path.join(self.toolchain, "pkg", "web", "src", "web.charmi"), WEB_WITH_TYPES)
+        main = "import web\n\npub fn main() i32 {\n    let x: u32 = web.Live(u32).make(1)\n    0\n}\n"
+        app = self.app('web = "toolchain"\n', main=main)
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("found `web.Live(u32)`", r.stderr)
+        self.assertNotIn("web.web", r.stderr)
+
+
+Z_SRC = 'pub fn hello() []u8 { "hello from z" }\n'
+
+MAIN_IMPORTING_Z = """import std.env.Env
+import std.io
+import z
+
+pub fn main(env: Env) void {
+    defer env.finish()
+    var out = env.stdout()
+    let _ = io.println(&mut out, "{}", z.hello())
+}
+"""
+
+
+class SubdirTests(ToolchainCase):
+    """`subdir = "pkg/z"`: a package in a directory of a git repository (Go's nested modules)."""
+
+    def monorepo(self, z_src: str = Z_SRC) -> gitrepo.Repo:
+        repos = os.path.join(self.tmp, "repos")
+        os.makedirs(repos, exist_ok=True)
+        return gitrepo.make_bare_repo(repos, "mono", {
+            "README": "a repository with a package in pkg/z\n",
+            "pkg/z/charmi.toml": '[package]\nname = "z"\nversion = "1.0.0"\n',
+            "pkg/z/src/z.charmi": z_src,
+        }, tag="v1.0.0")
+
+    def test_a_git_dependency_in_a_subdirectory(self) -> None:
+        repo = self.monorepo()
+        app = self.app(f'z = {{ git = "{repo.url}", subdir = "pkg/z", tag = "v1.0.0" }}\n', main=MAIN_IMPORTING_Z)
+        r = self.charmi("fetch", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lock = self.read(os.path.join(app, "charmi.lock"))
+        self.assertIn('subdir = "pkg/z"', lock)
+        self.assertIn('tag = "v1.0.0"', lock)
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), "hello from z")
+        self.assertEqual(self.charmi("check", "--locked", cwd=app).returncode, 0)
+
+    def test_charmi_add_subdir(self) -> None:
+        repo = self.monorepo()
+        app = self.app("", main=MAIN_IMPORTING_Z)
+        r = self.charmi("add", repo.url, "--subdir", "pkg/z", "--tag", "v1.0.0", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f'z = {{ git = "{repo.url}", subdir = "pkg/z", tag = "v1.0.0" }}',
+                      self.read(os.path.join(app, "charmi.toml")))
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), "hello from z")
+
+    def test_charmi_add_a_subdir_without_a_package(self) -> None:
+        repo = self.monorepo()
+        app = self.app("", main=MAIN_IMPORTING_Z)
+        r = self.charmi("add", repo.url, "--subdir", "pkg/nope", "--tag", "v1.0.0", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`pkg/nope` of", r.stderr)
+        self.assertIn("has no charmi.toml with a `[package] name`", r.stderr)
+        self.assertNotIn("nope", self.read(os.path.join(app, "charmi.toml")))
+
+    def test_a_git_package_file_is_named_by_its_tag(self) -> None:
+        repo = self.monorepo(Z_SRC + 'pub fn broken() u32 { "no" }\n')
+        app = self.app(f'z = {{ git = "{repo.url}", subdir = "pkg/z", tag = "v1.0.0" }}\n', main=MAIN_IMPORTING_Z)
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--> z@v1.0.0/src/z.charmi:2:", r.stderr)
+
+    def test_a_subdir_outside_the_repository_is_an_error_at_its_key(self) -> None:
+        app = self.app('z = { git = "https://example.com/mono.git", subdir = "../z", tag = "v1" }\n',
+                       main="pub fn main() i32 { 0 }\n")
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must stay inside the repository (no `..`)", r.stderr)
+        self.assertIn('such as `subdir = "pkg/z"`', r.stderr)
+
+    def test_a_subdir_without_git(self) -> None:
+        app = self.app('z = { path = "../z", subdir = "pkg/z" }\n', main="pub fn main() i32 { 0 }\n")
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has `subdir` without `git`", r.stderr)
+
+
+class ModuleClashTests(ToolchainCase):
+    def test_a_project_module_named_like_a_dependency(self) -> None:
+        app = self.app('web = "toolchain"\n')
+        self.write(os.path.join(app, "src", "web.charmi"), 'pub fn hello() []u8 { "mine" }\n')
+        r = self.charmi("check", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("error[K0101]: the dependency `web` has the name of the module `src/web.charmi`", r.stderr)
+        self.assertIn("charmi.toml:5", r.stderr)
+        self.assertIn("rename `src/web.charmi` (and its imports), or remove the dependency", r.stderr)
 
 
 if __name__ == "__main__":
