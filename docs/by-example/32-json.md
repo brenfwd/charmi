@@ -90,7 +90,11 @@ fn run(env: &Env) AppError!void {
     }
 
     // Strict decoding refuses a key the type has no field for.
-    match json.decode_text_strict(ServerPatch, alloc, "{\"port\":1,\"maxPlayers\":2,\"motd\":\"hi\"}") {
+    match json.decode_text_strict(
+        ServerPatch,
+        alloc,
+        "{\"port\":1,\"maxPlayers\":2,\"motd\":\"hi\"}",
+    ) {
         Ok(_) => out.println("strict: accepted")?,
         Err(e) => out.println("strict: {:?}", e)?,
     }
