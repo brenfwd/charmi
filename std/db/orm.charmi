@@ -636,10 +636,65 @@ fn needs_release(comptime R: type) bool {
 
 /// The rows `query_as(R, ..)` returns: a `List(R)`, or, for a row struct with `String` or blob fields and no
 /// `deinit`, a list that releases those fields itself, so the struct needs no `DISPOSABLE` / `deinit`
-/// (`defer let rows = db.query_as(Item, { .. })?` frees everything).  A single row of `first_as` is released
-/// with `orm.dispose_value(row)`.
+/// (`defer let rows = db.query_as(Item, { .. })?` frees everything).  A single row of `first_as` is a `First(R)`,
+/// released the same way.
 pub fn Rows(comptime R: type) type {
     comptime if needs_release(R) { RowList(R) } else { List(R) }
+}
+
+/// The row `first_as(R, ..)` returns: `?R` for a row of plain values, or, for one that owns text or blobs (a
+/// linear `R`), a `OneRow(R)` that releases it, so it is bound and released in one line:
+///
+///     defer let row = db.first_as(Item, { SELECT * FROM items WHERE id = $id })?
+///     let item = row.get() ?? return Err(ApiError.NotFound)   // `&Item`, valid until the scope ends
+pub fn First(comptime R: type) type {
+    comptime if R.linear { OneRow(R) } else { ?R }
+}
+
+// `first_as`'s answer when a row was found (part of the statement macros' expansion).
+pub fn first_found(comptime R: type, row: R) First(R) {
+    comptime if R.linear { OneRow(R) { row: Some(row) } } else { Some(row) }
+}
+
+// `first_as`'s answer when no row was found.
+pub fn first_none(comptime R: type) First(R) {
+    comptime if R.linear { OneRow(R) { row: None } } else { None }
+}
+
+/// `First(R)` for a row that owns text or blobs: the row, if there was one (`get`, `is_some`, `is_none`, `take`),
+/// and `deinit`, which releases it (its own `deinit`, or its text and blobs field by field).
+pub fn OneRow(comptime R: type) type {
+    linear struct {
+        row: ?R,
+
+        pub const DISPOSABLE = true
+
+        /// The row, borrowed; None when the statement found none.
+        pub fn get(self: &Self) ?&R {
+            match &self.row {
+                Some(r) => Some(r),
+                None => None,
+            }
+        }
+
+        /// Whether the statement found a row.
+        pub fn is_some(self: &Self) bool { self.row.is_some() }
+
+        /// Whether the statement found no row.
+        pub fn is_none(self: &Self) bool { self.row.is_none() }
+
+        /// The row itself, to keep past this scope: the caller then releases it (`orm.dispose_value(R, row)`).
+        pub fn take(self: Self) ?R {
+            let Self { row } = self
+            row
+        }
+
+        /// Releases the row's text and blobs.
+        pub fn deinit(self: Self) void {
+            let Self { row } = self
+            if row is Some(r) { dispose_value(R, r) }
+        }
+    }
 }
 
 /// `Rows(R)` for a row struct the ORM releases: `as_slice`, `len`, `is_empty`, `get`, `deinit`.
@@ -823,8 +878,9 @@ pub fn expect_only(comptime R: type, comptime names: []u8) void {
 // ---------------------------------------------------------------------------
 // The statement macros' code
 
-/// What a statement macro returns: every row, the first row, or the number of rows changed.
-pub const Mode = enum { Rows, First, Exec }
+/// What a statement macro returns: every row, the first row (`?Row`; `First(Row)` for `first_as`), or the number
+/// of rows changed.
+pub const Mode = enum { Rows, First, FirstAs, Exec }
 
 /// The tokens of the Charmi type of result column `ty`: the column's own type when it is one, else the
 /// SQL kind's (`i64`, `f64`, `bool`, `String`).  `db` names the database type, whose `Out(t, c)` it is.
@@ -984,6 +1040,7 @@ pub fn statement_code(
     let result = match mode {
         .Rows => quote { DbError!Rows($Row) },
         .First => quote { DbError!?$Row },
+        .FirstAs => quote { DbError!First($Row) },
         .Exec => quote { DbError!u64 },
     }
     let body = match mode {
@@ -998,6 +1055,10 @@ pub fn statement_code(
         .First => quote {
             if st.step()? { return Ok(Some(Self.decode(&st, c.alloc)?)) }
             Ok(None)
+        },
+        .FirstAs => quote {
+            if st.step()? { return Ok(first_found($Row, Self.decode(&st, c.alloc)?)) }
+            Ok(first_none($Row))
         },
         .Exec => quote {
             while st.step()? {}
@@ -1172,7 +1233,14 @@ pub fn Database(comptime S: type, comptime D: type) type {
         /// `db.first_as(Row, { .. })`: the first row as the caller's struct, or None.
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.First, a.0)
+            statement_code(
+                S,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.FirstAs,
+                a.0,
+            )
         }
 
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
@@ -1246,7 +1314,14 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
 
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
             let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.First, a.0)
+            statement_code(
+                S,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.FirstAs,
+                a.0,
+            )
         }
 
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
