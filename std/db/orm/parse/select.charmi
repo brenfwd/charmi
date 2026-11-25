@@ -43,8 +43,9 @@ import std.db.orm.parse.types.expect_expr
 import std.db.orm.parse.types.settle_kind
 import std.db.orm.parse.types.type_text
 import std.db.orm.parse.types.unify
-import std.db.orm.parse.window.find_window_clause
-import std.db.orm.parse.window.window_clause
+import std.db.orm.parse.window.place_window_clause
+import std.db.orm.parse.window.read_window_clause
+import std.db.orm.parse.write.where_clause
 import std.mem
 import std.meta.text
 
@@ -191,64 +192,37 @@ pub fn core_select(p: &mut Parser) {
     }
     let rest = p.pos
     p.grouped = has_group_by(p, rest)
-    // The WINDOW clause comes after HAVING, and the select list names its windows: read it now.
-    let window_at = find_window_clause(p, rest)
-    var window_sql: []u8 = ""
-    var window_end = rest
-    if window_at is Some(at) {
-        p.pos = at
-        window_clause(p)
-        window_sql = p.sql
-        p.sql = ""
-        window_end = p.pos
-        p.pos = rest
-    }
+    let windows = read_window_clause(p, rest)
     p.pos = items
     let out_first = p.nouts
     select_list(p, out_first, list_end, select_tok)
     let list_sql = p.sql
     p.sql = ""
     if is_word(p.toks[list_end], "FROM") { p.pos = rest }
-    if at_word(p, "WHERE") {
-        p.pos += 1
-        emit(p, " WHERE ")
-        p.no_aggregates = "WHERE"
-        condition(p)
-        p.no_aggregates = ""
-    }
+    where_clause(p)
     let refs_mark = p.nrefs
     let grouped_mark = p.ngrouped_outs
     p.alias_first = out_first
     p.alias_count = p.nouts - out_first
     let grouped = at_word(p, "GROUP")
     if grouped { group_by(p) }
-    if at_word(p, "HAVING") {
-        p.pos += 1
-        emit(p, " HAVING ")
-        p.no_windows = "HAVING"
-        condition(p)
-        p.no_windows = ""
-    }
-    if window_at is Some(at) {
-        if p.pos != at {
-            fail(
-                tok(p).span,
-                text.concat(
-                    "expected WINDOW, ORDER BY or the end of the SELECT, found ",
-                    describe_tok(tok(p)),
-                ),
-                "the clauses go SELECT .. FROM .. WHERE .. GROUP BY .. HAVING .. WINDOW .. ORDER BY .. LIMIT ..",
-            )
-        }
-        p.pos = window_end
-        emit(p, window_sql)
-    }
+    having_clause(p)
+    place_window_clause(p, windows)
     check_grouping(p, out_first, refs_mark, grouped_mark, grouped)
     p.alias_count = 0
     p.one_row = p.aggregates and not grouped
     p.nwins = outer_nwins
     p.win_first = outer_win_first
     p.sql = text.concat(outer_sql, cat(head, list_sql, text.concat(from_sql, p.sql)))
+}
+
+/// `HAVING cond`, when there is one.
+fn having_clause(p: &mut Parser) {
+    if not eat(p, "HAVING") { return }
+    emit(p, " HAVING ")
+    p.no_windows = "HAVING"
+    condition(p)
+    p.no_windows = ""
 }
 
 /// `VALUES (..), ..` where a SELECT goes (`WITH v(k, label) AS (VALUES ..)`): columns `column1 ..`.
@@ -1005,70 +979,82 @@ pub fn with_clause(p: &mut Parser) {
     emit(p, "WITH ")
     if eat(p, "RECURSIVE") { emit(p, "RECURSIVE ") }
     loop {
-        let name = tok(p)
-        if name.k != Tk.Word {
-            fail(
-                name.span,
-                text.concat("expected the CTE's name, found ", describe_tok(name)),
-                "write `WITH name AS (SELECT ..)`",
-            )
-        }
-        p.pos += 1
-        let r = add_rel(p, name.text, None)
-        p.rels[r].pending = true
-        emit(p, quoted(name.text))
-        if tok(p).k == Tk.Open {
-            p.pos += 1
-            emit(p, "(")
-            loop {
-                let c = tok(p)
-                if c.k != Tk.Word {
-                    fail(c.span, text.concat("expected a column name, found ", describe_tok(c)), "")
-                }
-                p.pos += 1
-                if p.rels[r].count > 0 { emit(p, ", ") }
-                emit(p, quoted(c.text))
-                add_col(p, r, c.text, UNTYPED, c.span)
-                if not is_punct(tok(p), ",") { break }
-                p.pos += 1
-            }
-            expect_close(p)
-            emit(p, ")")
-        }
-        expect_word(p, "AS")
-        emit(p, " AS ")
-        // `AS [NOT] MATERIALIZED`: a hint to compute the CTE once (or inline it), SQLite 3.35.
-        let hint = tok(p)
-        if eat(p, "NOT") {
-            if not at_word(p, "MATERIALIZED") {
-                fail(
-                    hint.span,
-                    "expected `NOT MATERIALIZED` or the CTE's body",
-                    "write `name AS NOT MATERIALIZED (SELECT ..)`",
-                )
-            }
-            emit(p, "NOT ")
-        }
-        if eat(p, "MATERIALIZED") { emit(p, "MATERIALIZED ") }
-        let open = tok(p)
-        if open.k != Tk.Open {
-            fail(open.span, "a CTE's body is `(SELECT ..)`", "write `name AS (SELECT ..)`")
-        }
-        p.pos += 1
-        emit(p, "(")
-        let defining = p.defining
-        let defining_level = p.defining_level
-        p.defining = Some(r)
-        p.defining_level = p.level
-        let body = nested_select(p)
-        p.nouts = body.0
-        p.defining = defining
-        p.defining_level = defining_level
-        expect_close(p)
-        emit(p, ")")
+        cte(p)
         if not is_punct(tok(p), ",") { break }
         p.pos += 1
         emit(p, ", ")
     }
     emit(p, " ")
+}
+
+/// One CTE: `name [(cols)] AS [[NOT] MATERIALIZED] (select)`.
+fn cte(p: &mut Parser) {
+    let name = tok(p)
+    if name.k != Tk.Word {
+        fail(
+            name.span,
+            text.concat("expected the CTE's name, found ", describe_tok(name)),
+            "write `WITH name AS (SELECT ..)`",
+        )
+    }
+    p.pos += 1
+    let r = add_rel(p, name.text, None)
+    p.rels[r].pending = true
+    emit(p, quoted(name.text))
+    if tok(p).k == Tk.Open { cte_columns(p, r) }
+    expect_word(p, "AS")
+    emit(p, " AS ")
+    materialized_hint(p)
+    let open = tok(p)
+    if open.k != Tk.Open {
+        fail(open.span, "a CTE's body is `(SELECT ..)`", "write `name AS (SELECT ..)`")
+    }
+    p.pos += 1
+    emit(p, "(")
+    let defining = p.defining
+    let defining_level = p.defining_level
+    p.defining = Some(r)
+    p.defining_level = p.level
+    let body = nested_select(p)
+    p.nouts = body.0
+    p.defining = defining
+    p.defining_level = defining_level
+    expect_close(p)
+    emit(p, ")")
+}
+
+/// A CTE's `(col, ..)`, at `(`: the names of relation `r`'s columns, typed by its body later.
+fn cte_columns(p: &mut Parser, r: usize) {
+    p.pos += 1
+    emit(p, "(")
+    loop {
+        let c = tok(p)
+        if c.k != Tk.Word {
+            fail(c.span, text.concat("expected a column name, found ", describe_tok(c)), "")
+        }
+        p.pos += 1
+        if p.rels[r].count > 0 { emit(p, ", ") }
+        emit(p, quoted(c.text))
+        add_col(p, r, c.text, UNTYPED, c.span)
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+    }
+    expect_close(p)
+    emit(p, ")")
+}
+
+/// `[NOT] MATERIALIZED` after a CTE's AS: a hint to compute it once (or inline it), SQLite 3.35.
+fn materialized_hint(p: &mut Parser) {
+    let hint = tok(p)
+    if eat(p, "NOT") {
+        if not at_word(p, "MATERIALIZED") {
+            fail(
+                hint.span,
+                "expected `NOT MATERIALIZED` or the CTE's body",
+                "write `name AS NOT MATERIALIZED (SELECT ..)`",
+            )
+        }
+        emit(p, "NOT ")
+    }
+    if eat(p, "MATERIALIZED") { emit(p, "MATERIALIZED ") }
 }

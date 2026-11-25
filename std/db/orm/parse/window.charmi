@@ -100,6 +100,10 @@ pub fn over_clause(p: &mut Parser) Win {
 
 fn is_frame_word(t: Tok) bool { is_word(t, "ROWS") or is_word(t, "RANGE") or is_word(t, "GROUPS") }
 
+/// What a window's ORDER BY gives its frame: how many terms (a RANGE offset needs one) and the first one's type
+/// (what a RANGE offset measures).  A base window's ORDER BY counts as one term.
+const Ordering = struct { terms: usize, first: Ty }
+
 /// `( [base] [PARTITION BY ..] [ORDER BY ..] [frame] )`, at `(`: a window named `name` ("" when written in
 /// place).  `base` is a named window this one extends (SQLite: it adds what the base lacks, never a frame).
 pub fn window_spec(p: &mut Parser, name: []u8) Win {
@@ -119,76 +123,90 @@ pub fn window_spec(p: &mut Parser, name: []u8) Win {
         may_be_empty: false
     }
     var parts: usize = 0
-    let b = tok(p)
-    if b.k == Tk.Word and not is_clause(b) and not is_frame_word(b) {
-        p.pos += 1
-        if not has_win(p, b) and p.win_first == p.nwins {
-            fail(
-                b.span,
-                cat(
-                    "expected PARTITION BY, ORDER BY or a frame in the window, found `",
-                    b.text,
-                    "`",
-                ),
-                did_you_mean(b.text, &["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"]),
-            )
-        }
-        let base = find_win(p, b)
-        if base.framed {
-            fail(
-                b.span,
-                cat("window `", base.name, "` has a frame, so no window can build on it"),
-                "define the base without ROWS / RANGE / GROUPS, and put the frame in this window",
-            )
-        }
-        emit(p, quoted(base.name))
-        w.partitioned = base.partitioned
-        w.ordered = base.ordered
-        parts += 1
-    }
+    if base_window(p, &mut w) { parts += 1 }
     if at_word(p, "PARTITION") {
-        let at = tok(p).span
-        if w.partitioned {
-            fail(
-                at,
-                "the window this one builds on is already partitioned",
-                "partition in one of the two",
-            )
-        }
-        p.pos += 1
-        expect_word(p, "BY")
-        emit(p, if parts > 0 { " PARTITION BY " } else { "PARTITION BY " })
-        loop {
-            let _ = expect_expr(p, None)
-            if not is_punct(tok(p), ",") { break }
-            p.pos += 1
-            emit(p, ", ")
-        }
+        partition_by(p, w.partitioned, parts > 0)
         w.partitioned = true
         parts += 1
     }
-    // The ORDER BY's terms and the first one's type, for a RANGE frame's offset (one term, from the base: 1).
-    var terms: usize = if w.ordered { 1 } else { 0 }
-    var first = UNTYPED
+    var ordering = Ordering { terms: if w.ordered { 1 } else { 0 }, first: UNTYPED }
     if at_word(p, "ORDER") {
-        let at = tok(p).span
-        if w.ordered {
-            fail(at, "the window this one builds on is already ordered", "order in one of the two")
-        }
-        p.pos += 1
-        expect_word(p, "BY")
-        emit(p, if parts > 0 { " ORDER BY " } else { "ORDER BY " })
-        let r = order_terms(p)
-        terms = r.0
-        first = r.1
+        ordering = window_order_by(p, w.ordered, parts > 0)
         w.ordered = true
         parts += 1
     }
     if is_frame_word(tok(p)) {
         if parts > 0 { emit(p, " ") }
         w.framed = true
-        w.may_be_empty = frame(p, w.ordered, terms, first)
+        w.may_be_empty = frame(p, w.ordered, ordering)
     }
+    close_window(p)
+    p.no_windows = saved_windows
+    p.expect = saved_expect
+    w
+}
+
+/// A named window the one at `p.pos` builds on (`OVER (w ORDER BY ..)`), copied into `w`; whether there is one.
+fn base_window(p: &mut Parser, w: &mut Win) bool {
+    let b = tok(p)
+    if b.k != Tk.Word or is_clause(b) or is_frame_word(b) { return false }
+    p.pos += 1
+    if not has_win(p, b) and p.win_first == p.nwins {
+        fail(
+            b.span,
+            cat("expected PARTITION BY, ORDER BY or a frame in the window, found `", b.text, "`"),
+            did_you_mean(b.text, &["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"]),
+        )
+    }
+    let base = find_win(p, b)
+    if base.framed {
+        fail(
+            b.span,
+            cat("window `", base.name, "` has a frame, so no window can build on it"),
+            "define the base without ROWS / RANGE / GROUPS, and put the frame in this window",
+        )
+    }
+    emit(p, quoted(base.name))
+    w.partitioned = base.partitioned
+    w.ordered = base.ordered
+    true
+}
+
+/// `<word> BY`, at the word, not already given by the base window: its rendering after `parts` earlier parts.
+fn window_part(p: &mut Parser, word: []u8, given: bool, after: bool) {
+    let at = tok(p).span
+    if given {
+        fail(
+            at,
+            cat("the window this one builds on already has ", word, " BY"),
+            cat("write ", word, " BY in one of the two"),
+        )
+    }
+    p.pos += 1
+    expect_word(p, "BY")
+    emit(p, cat(if after { " " } else { "" }, word, " BY "))
+}
+
+/// `PARTITION BY e, ..`.
+fn partition_by(p: &mut Parser, given: bool, after: bool) {
+    window_part(p, "PARTITION", given, after)
+    loop {
+        let _ = expect_expr(p, None)
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+}
+
+/// `ORDER BY term, ..` of a window.
+fn window_order_by(p: &mut Parser, given: bool, after: bool) Ordering {
+    window_part(p, "ORDER", given, after)
+    let r = order_terms(p)
+    Ordering { terms: r.0, first: r.1 }
+}
+
+/// The window's `)`.
+fn close_window(p: &mut Parser) {
     let c = tok(p)
     if c.k != Tk.Close {
         fail(
@@ -202,13 +220,10 @@ pub fn window_spec(p: &mut Parser, name: []u8) Win {
     }
     p.pos += 1
     emit(p, ")")
-    p.no_windows = saved_windows
-    p.expect = saved_expect
-    w
 }
 
 /// `ROWS | RANGE | GROUPS ..`: whether the frame can hold no row (it can leave out the current row).
-pub fn frame(p: &mut Parser, ordered: bool, terms: usize, first: Ty) bool {
+pub fn frame(p: &mut Parser, ordered: bool, ordering: Ordering) bool {
     let mode = tok(p)
     p.pos += 1
     emit(p, text.concat(mode.up, " "))
@@ -220,19 +235,19 @@ pub fn frame(p: &mut Parser, ordered: bool, terms: usize, first: Ty) bool {
         )
     }
     var start_at = tok(p).span
+    var end_at = start_at
     var start: usize = UNBOUNDED_PRECEDING
     var end: usize = CURRENT_ROW
-    var end_at = start_at
     if eat(p, "BETWEEN") {
         emit(p, "BETWEEN ")
         start_at = tok(p).span
-        start = bound(p, mode, terms, first)
+        start = bound(p, mode, ordering)
         expect_word(p, "AND")
         emit(p, " AND ")
         end_at = tok(p).span
-        end = bound(p, mode, terms, first)
+        end = bound(p, mode, ordering)
     } else {
-        start = bound(p, mode, terms, first)
+        start = bound(p, mode, ordering)
         if start > CURRENT_ROW {
             fail(
                 start_at,
@@ -241,6 +256,13 @@ pub fn frame(p: &mut Parser, ordered: bool, terms: usize, first: Ty) bool {
             )
         }
     }
+    check_bounds(start, start_at, end, end_at)
+    let excludes_current = frame_exclude(p)
+    excludes_current or start > CURRENT_ROW or end < CURRENT_ROW
+}
+
+/// SQLite's order of bounds: a frame's start does not come after its end, nor at either unbounded edge's wrong side.
+fn check_bounds(start: usize, start_at: Span, end: usize, end_at: Span) {
     if start == UNBOUNDED_FOLLOWING {
         fail(
             start_at,
@@ -262,58 +284,84 @@ pub fn frame(p: &mut Parser, ordered: bool, terms: usize, first: Ty) bool {
             "order the bounds: UNBOUNDED PRECEDING, n PRECEDING, CURRENT ROW, n FOLLOWING, UNBOUNDED FOLLOWING",
         )
     }
-    var excludes_current = false
-    if eat(p, "EXCLUDE") {
-        let w = tok(p)
-        if eat(p, "NO") {
-            expect_word(p, "OTHERS")
-            emit(p, " EXCLUDE NO OTHERS")
-        } else if eat(p, "CURRENT") {
-            expect_word(p, "ROW")
-            emit(p, " EXCLUDE CURRENT ROW")
-            excludes_current = true
-        } else if eat(p, "GROUP") {
-            emit(p, " EXCLUDE GROUP")
-            excludes_current = true
-        } else if eat(p, "TIES") {
-            emit(p, " EXCLUDE TIES")
-        } else {
-            fail(
-                w.span,
-                text.concat(
-                    "expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE, found ",
-                    describe_tok(w),
-                ),
-                "write `EXCLUDE CURRENT ROW`",
-            )
-        }
+}
+
+/// `EXCLUDE NO OTHERS | CURRENT ROW | GROUP | TIES`, when there is one: whether it leaves out the current row.
+fn frame_exclude(p: &mut Parser) bool {
+    if not eat(p, "EXCLUDE") { return false }
+    let w = tok(p)
+    if eat(p, "NO") {
+        expect_word(p, "OTHERS")
+        emit(p, " EXCLUDE NO OTHERS")
+        return false
     }
-    excludes_current or start > CURRENT_ROW or end < CURRENT_ROW
+    if eat(p, "CURRENT") {
+        expect_word(p, "ROW")
+        emit(p, " EXCLUDE CURRENT ROW")
+        return true
+    }
+    if eat(p, "GROUP") {
+        emit(p, " EXCLUDE GROUP")
+        return true
+    }
+    if eat(p, "TIES") {
+        emit(p, " EXCLUDE TIES")
+        return false
+    }
+    fail(
+        w.span,
+        text.concat(
+            "expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE, found ",
+            describe_tok(w),
+        ),
+        "write `EXCLUDE CURRENT ROW`",
+    )
 }
 
 /// One frame bound; its place (`UNBOUNDED_PRECEDING` .. `UNBOUNDED_FOLLOWING`).
-fn bound(p: &mut Parser, mode: Tok, terms: usize, first: Ty) usize {
-    let t = tok(p)
+fn bound(p: &mut Parser, mode: Tok, ordering: Ordering) usize {
     if eat(p, "UNBOUNDED") {
-        if eat(p, "PRECEDING") {
-            emit(p, "UNBOUNDED PRECEDING")
-            return UNBOUNDED_PRECEDING
-        }
-        if eat(p, "FOLLOWING") {
-            emit(p, "UNBOUNDED FOLLOWING")
-            return UNBOUNDED_FOLLOWING
-        }
-        fail(
-            tok(p).span,
-            "expected PRECEDING or FOLLOWING after UNBOUNDED",
-            "write `UNBOUNDED PRECEDING`",
-        )
+        let side = preceding_or_following(p, "UNBOUNDED")
+        return if side == OFFSET_PRECEDING { UNBOUNDED_PRECEDING } else { UNBOUNDED_FOLLOWING }
     }
     if eat(p, "CURRENT") {
         expect_word(p, "ROW")
         emit(p, "CURRENT ROW")
         return CURRENT_ROW
     }
+    frame_offset(p, mode, ordering)
+    preceding_or_following(p, "")
+}
+
+/// `PRECEDING` or `FOLLOWING` after `before` (`UNBOUNDED`, or "" after an offset): `OFFSET_PRECEDING` or
+/// `OFFSET_FOLLOWING`.
+fn preceding_or_following(p: &mut Parser, before: []u8) usize {
+    let w = tok(p)
+    let space = if before.len > 0 { cat(before, " ", "") } else { " " }
+    if eat(p, "PRECEDING") {
+        emit(p, text.concat(space, "PRECEDING"))
+        return OFFSET_PRECEDING
+    }
+    if eat(p, "FOLLOWING") {
+        emit(p, text.concat(space, "FOLLOWING"))
+        return OFFSET_FOLLOWING
+    }
+    let after = if before.len > 0 { before } else { "the frame's offset" }
+    fail(
+        w.span,
+        cat(
+            "expected PRECEDING or FOLLOWING after ",
+            after,
+            text.concat(", found ", describe_tok(w)),
+        ),
+        "write `2 PRECEDING` or `UNBOUNDED FOLLOWING`",
+    )
+}
+
+/// A frame's offset (`2` of `2 PRECEDING`): a whole number of rows (ROWS, GROUPS) or a measure of the one
+/// ORDER BY value (RANGE).
+fn frame_offset(p: &mut Parser, mode: Tok, ordering: Ordering) {
+    let t = tok(p)
     // A misspelt keyword (`ROWS BETWEN ..`) is a word followed by more than PRECEDING / FOLLOWING.
     let next = tok_at(p, 1)
     if t.k == Tk.Word and not (is_word(next, "PRECEDING") or is_word(next, "FOLLOWING")) {
@@ -335,31 +383,11 @@ fn bound(p: &mut Parser, mode: Tok, terms: usize, first: Ty) usize {
         )
     }
     let range = is_word(mode, "RANGE")
-    if range and terms != 1 {
-        fail(
-            t.span,
-            text.fmt(
-                "a RANGE offset measures from the window's one ORDER BY value, and it orders by {} terms",
-                terms,
-            ),
-            "order the window by one value, or count rows with `ROWS`",
-        )
-    }
-    if range and first.kind == Kind.Text {
-        fail(
-            t.span,
-            text.concat(
-                "a RANGE offset measures numbers, and the window orders by ",
-                type_text(p, first),
-            ),
-            "count rows with `ROWS`",
-        )
-    }
-    let kind = if range and first.kind == Kind.Real { Kind.Real } else { Kind.Int }
+    if range { check_range_ordering(p, t, ordering) }
+    let kind = if range and ordering.first.kind == Kind.Real { Kind.Real } else { Kind.Int }
     let v = expect_expr(p, Some(scalar(kind)))
     settle_kind(p, v, kind)
-    let wrong = v.kind == Kind.Text or not range and v.kind == Kind.Real
-    if wrong {
+    if v.kind == Kind.Text or not range and v.kind == Kind.Real {
         fail(
             t.span,
             cat(
@@ -373,23 +401,30 @@ fn bound(p: &mut Parser, mode: Tok, terms: usize, first: Ty) usize {
             "write a number: `2 PRECEDING`",
         )
     }
-    let w = tok(p)
-    if eat(p, "PRECEDING") {
-        emit(p, " PRECEDING")
-        return OFFSET_PRECEDING
+}
+
+/// A RANGE offset measures from the window's one ORDER BY value, a number.
+fn check_range_ordering(p: &Parser, t: Tok, ordering: Ordering) {
+    if ordering.terms != 1 {
+        fail(
+            t.span,
+            text.fmt(
+                "a RANGE offset measures from the window's one ORDER BY value, and it orders by {} terms",
+                ordering.terms,
+            ),
+            "order the window by one value, or count rows with `ROWS`",
+        )
     }
-    if eat(p, "FOLLOWING") {
-        emit(p, " FOLLOWING")
-        return OFFSET_FOLLOWING
+    if ordering.first.kind == Kind.Text {
+        fail(
+            t.span,
+            text.concat(
+                "a RANGE offset measures numbers, and the window orders by ",
+                type_text(p, ordering.first),
+            ),
+            "count rows with `ROWS`",
+        )
     }
-    fail(
-        w.span,
-        text.concat(
-            "expected PRECEDING or FOLLOWING after the frame's offset, found ",
-            describe_tok(w),
-        ),
-        "write `2 PRECEDING` or `2 FOLLOWING`",
-    )
 }
 
 /// This SELECT defines a window named `t`.
@@ -438,6 +473,43 @@ pub fn find_window_clause(p: &Parser, from: usize) ?usize {
         }
         i += 1
     }
+}
+
+/// A SELECT's WINDOW clause, read ahead of its select list (which names its windows): where it starts, its
+/// rendering, and where it ends.
+pub const WindowClause = struct { at: ?usize, sql: []u8, end: usize }
+
+/// Reads the WINDOW clause of the SELECT whose FROM ends at `rest`, when it has one, into `p.wins`; `p.pos`
+/// and `p.sql` are as they were.
+pub fn read_window_clause(p: &mut Parser, rest: usize) WindowClause {
+    let at = find_window_clause(p, rest)
+    let start = at ?? return WindowClause { at: None, sql: "", end: rest }
+    let saved_pos = p.pos
+    let saved_sql = p.sql
+    p.sql = ""
+    p.pos = start
+    window_clause(p)
+    let clause = WindowClause { at: at, sql: p.sql, end: p.pos }
+    p.sql = saved_sql
+    p.pos = saved_pos
+    clause
+}
+
+/// After HAVING: the WINDOW clause read ahead goes here, and nothing else may stand before it.
+pub fn place_window_clause(p: &mut Parser, clause: WindowClause) {
+    let at = clause.at ?? return
+    if p.pos != at {
+        fail(
+            tok(p).span,
+            text.concat(
+                "expected WINDOW, ORDER BY or the end of the SELECT, found ",
+                describe_tok(tok(p)),
+            ),
+            "the clauses go SELECT .. FROM .. WHERE .. GROUP BY .. HAVING .. WINDOW .. ORDER BY .. LIMIT ..",
+        )
+    }
+    p.pos = clause.end
+    emit(p, clause.sql)
 }
 
 /// `WINDOW name AS (..), ..`, at WINDOW: the SELECT's named windows (`p.wins`).

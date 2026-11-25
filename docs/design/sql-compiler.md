@@ -52,6 +52,36 @@ tokens (std.db.orm.core)  ->  parse (AST, dialect grammar hooks)  ->  resolve (s
   (the port's regression check: tests/run/orm_*.charmi and std/db/orm.charmi's tests, plus a golden of rendered
   SQL for the corpus).
 
+## Module map
+
+Small modules, one job each: no file near the 1,500-line ratchet (aim under 600), no function over about 60
+lines (a large `match` dispatches to one handler per kind), shared logic extracted once (a clause helper such as
+`where_clause` is used by SELECT, UPDATE and DELETE alike).  Reviewers flag violations; every unit's brief
+carries the rule.
+
+```
+std/db/sql.charmi                the public face: Dialect, func(), Kind, the statement entry point
+std/db/sql/lex.charmi            Charmi tokens -> SQL tokens (today's std/db/orm/core.charmi token half)
+std/db/sql/ast.charmi            Node, NodeKind, the arena (alloc, child lists, spans)
+std/db/sql/parse.charmi          statement dispatch; the shared expect/eat/error helpers
+std/db/sql/parse/expr.charmi     operators by precedence (from the dialect's table), primaries, CASE, CAST
+std/db/sql/parse/select.charmi   core, compound, ORDER BY, LIMIT, VALUES
+std/db/sql/parse/from.charmi     FROM items, joins (USING, NATURAL, RIGHT/FULL), table functions
+std/db/sql/parse/with.charmi     WITH, CTE columns, MATERIALIZED
+std/db/sql/parse/window.charmi   OVER, window definitions, frames, WINDOW
+std/db/sql/parse/dml.charmi      INSERT, UPDATE, DELETE, upsert, RETURNING
+std/db/sql/resolve.charmi        scopes, names, did-you-mean
+std/db/sql/type.charmi           the typing walk; type/expr.charmi, type/call.charmi, type/select.charmi by area
+std/db/sql/render.charmi         canonical SQL through the dialect's quoting and placeholders
+std/db/sql/dialect.charmi        the Dialect interface, with_functions / with_features / named
+std/db/sql/sqlite.charmi         the SQLite dialect value; sqlite/functions.charmi (tables by family: core,
+                                 date, math, json, aggregate, window), sqlite/grammar.charmi (generated)
+std/db/orm/*                     the schema, the macros, binders and row decoders: callers of std.db.sql
+```
+
+Unit 0 follows the rule inside today's checker (std/db/orm/parse/window.charmi; `call` split into argument,
+arity, aggregate and window helpers; `core_select`'s WHERE shares write.charmi's `where_clause`).
+
 ## The grammar source: SQLite's own
 
 The SQLite dialect is driven by SQLite's official grammar and keyword list, vendored at the same version as the

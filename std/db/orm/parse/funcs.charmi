@@ -195,7 +195,11 @@ pub fn find_fn(name: Tok) Fn {
 
 pub const MAX_ARGS: usize = 64
 
-/// `name(args)` [FILTER (WHERE cond)]: checks the arguments against the function's pattern; the result's type.
+/// A call's arguments as read: each one's type and where it starts.
+pub const Args = struct { tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize }
+
+/// `name(args) [FILTER (WHERE cond)] [OVER ..]`: checks the arguments against the function's pattern; the
+/// result's type.
 pub fn call(p: &mut Parser) Ty {
     let name = tok(p)
     let g = find_fn(name)
@@ -203,80 +207,14 @@ pub fn call(p: &mut Parser) Ty {
     emit(p, text.concat(name.up, "("))
     let distinct = eat(p, "DISTINCT")
     if distinct { emit(p, "DISTINCT ") }
-    var tys: [MAX_ARGS]Ty = [UNTYPED] ** MAX_ARGS
-    var ats: [MAX_ARGS]Span = [name.span] ** MAX_ARGS
-    var n: usize = 0
-    if is_punct(tok(p), "*") {
-        if not is_word(name, "COUNT") {
-            fail(
-                tok(p).span,
-                cat("`*` is an argument of count only, not of ", name.text, ""),
-                "name a column",
-            )
-        }
-        p.pos += 1
-        emit(p, "*")
-        n = 1
-    } else if tok(p).k != Tk.Close {
-        let outer = p.expect
-        loop {
-            if n >= MAX_ARGS { fail(tok(p).span, "too many arguments", "") }
-            ats[n] = tok(p).span
-            tys[n] = expect_expr(p, arg_expect(p, g, n, outer))
-            n += 1
-            if not is_punct(tok(p), ",") { break }
-            p.pos += 1
-            emit(p, ", ")
-        }
-    }
-    let ordered = at_word(p, "ORDER")
-    if ordered {
-        // `group_concat(x, ", " ORDER BY y)` (SQLite 3.44): the order an aggregate reads its rows in.
-        if not g.agg {
-            fail(
-                tok(p).span,
-                cat(
-                    "`ORDER BY` inside a call orders an aggregate's rows, and `",
-                    name.text,
-                    "` is not an aggregate",
-                ),
-                "move the ORDER BY to the end of the SELECT",
-            )
-        }
-        p.pos += 1
-        expect_word(p, "BY")
-        emit(p, " ORDER BY ")
-        let _ = order_terms(p)
-    }
+    let args = call_args(p, g, name)
+    if at_word(p, "ORDER") { call_order_by(p, g, name) }
     expect_close(p)
     emit(p, ")")
-    if n < g.min or n > g.max {
-        let want = if g.min == g.max {
-            text.fmt("{}", g.min)
-        } else if g.max == MANY {
-            text.fmt("at least {}", g.min)
-        } else {
-            text.fmt("{} to {}", (g.min, g.max))
-        }
-        fail(
-            name.span,
-            cat("`", name.text, cat("` takes ", want, text.fmt(" arguments, not {}", n))),
-            "check the call's arguments",
-        )
-    }
-    for i in 0..n { check_arg(p, g, i, tys[i], ats[i], name) }
-    if g.rule == Rule.Coalesce and n > 1 {
-        for i in 0..n - 1 {
-            if tys[i].param is Some(k) { p.params[k].coalesced = true }
-        }
-    }
-    if g.rule == Rule.Coalesce and n > 0 {
-        // The last argument is the fallback: it may be NULL only where the result may.
-        if tys[n - 1].param is Some(k) {
-            p.params[k].ty.nullable = match p.expect { Some(e) => e.nullable, None => false }
-        }
-    }
-    let aggregate = g.agg or g.rule == Rule.MinMax and n == 1
+    check_arity(g, name, args.n)
+    for i in 0..args.n { check_arg(p, g, i, args.tys[i], args.ats[i], name) }
+    if g.rule == Rule.Coalesce { type_coalesce_params(p, args) }
+    let aggregate = g.agg or g.rule == Rule.MinMax and args.n == 1
     let windowed = over_follows(p)
     if windowed {
         check_window_call(p, g, name, aggregate, distinct)
@@ -290,31 +228,119 @@ pub fn call(p: &mut Parser) Ty {
     var filtered = false
     var group_rows = false
     if aggregate {
-        if not windowed {
-            if p.no_aggregates.len > 0 {
-                fail(
-                    name.span,
-                    text.concat("an aggregate cannot be used in ", p.no_aggregates),
-                    "filter groups after GROUP BY with `HAVING`",
-                )
-            }
-            p.aggregates = true
-            if g.rule == Rule.MinMax { p.min_max = true }
-            // A group has at least one row (unless FILTER removes them): an aggregate of NOT NULL values is a value.
-            group_rows = p.grouped and not at_word(p, "FILTER")
-        }
+        if not windowed { group_rows = note_aggregate(p, g, name) }
         filtered = filter_clause(p)
     }
-    let ty = result_of(p, g, tys, ats, n, group_rows)
+    let ty = result_of(p, g, args.tys, args.ats, args.n, group_rows)
     if not windowed { return ty }
     let w = over_clause(p)
     // A frame or FILTER that can leave no row makes sum, avg, min, max, first_value, .. NULL; a frame that holds
     // the current row reads one row at least, so an aggregate over it is NULL only when its values are.
     let none_read = w.may_be_empty or filtered
     if aggregate and not none_read {
-        return Ty { kind: ty.kind, nullable: any_nullable(tys, n), column: ty.column, param: None }
+        return Ty {
+            kind: ty.kind,
+            nullable: any_nullable(args.tys, args.n),
+            column: ty.column,
+            param: None
+        }
     }
     nullable_of(ty, none_read and g.nulls != Nulls.Never)
+}
+
+/// The arguments of a call to `g`, after its `(` (and DISTINCT): `*` (count only) or values, each typed by
+/// what it goes into.
+fn call_args(p: &mut Parser, g: Fn, name: Tok) Args {
+    var args = Args { tys: [UNTYPED] ** MAX_ARGS, ats: [name.span] ** MAX_ARGS, n: 0 }
+    if is_punct(tok(p), "*") {
+        if not is_word(name, "COUNT") {
+            fail(
+                tok(p).span,
+                cat("`*` is an argument of count only, not of ", name.text, ""),
+                "name a column",
+            )
+        }
+        p.pos += 1
+        emit(p, "*")
+        args.n = 1
+        return args
+    }
+    if tok(p).k == Tk.Close { return args }
+    let outer = p.expect
+    loop {
+        if args.n >= MAX_ARGS { fail(tok(p).span, "too many arguments", "") }
+        args.ats[args.n] = tok(p).span
+        args.tys[args.n] = expect_expr(p, arg_expect(p, g, args.n, outer))
+        args.n += 1
+        if not is_punct(tok(p), ",") { break }
+        p.pos += 1
+        emit(p, ", ")
+    }
+    args
+}
+
+/// `group_concat(x, ", " ORDER BY y)` (SQLite 3.44): the order an aggregate reads its rows in, at ORDER.
+fn call_order_by(p: &mut Parser, g: Fn, name: Tok) {
+    if not g.agg {
+        fail(
+            tok(p).span,
+            cat(
+                "`ORDER BY` inside a call orders an aggregate's rows, and `",
+                name.text,
+                "` is not an aggregate",
+            ),
+            "move the ORDER BY to the end of the SELECT",
+        )
+    }
+    p.pos += 1
+    expect_word(p, "BY")
+    emit(p, " ORDER BY ")
+    let _ = order_terms(p)
+}
+
+/// `g` takes `n` arguments.
+fn check_arity(g: Fn, name: Tok, n: usize) {
+    if n >= g.min and n <= g.max { return }
+    let want = if g.min == g.max {
+        text.fmt("{}", g.min)
+    } else if g.max == MANY {
+        text.fmt("at least {}", g.min)
+    } else {
+        text.fmt("{} to {}", (g.min, g.max))
+    }
+    fail(
+        name.span,
+        cat("`", name.text, cat("` takes ", want, text.fmt(" arguments, not {}", n))),
+        "check the call's arguments",
+    )
+}
+
+/// coalesce's parameters: those before the last may be NULL (that is the point), the last only where the
+/// result may be.
+fn type_coalesce_params(p: &mut Parser, args: Args) {
+    if args.n == 0 { return }
+    for i in 0..args.n - 1 {
+        if args.tys[i].param is Some(k) { p.params[k].coalesced = true }
+    }
+    if args.tys[args.n - 1].param is Some(k) {
+        p.params[k].ty.nullable = match p.expect { Some(e) => e.nullable, None => false }
+    }
+}
+
+/// An aggregate (not over a window) in this SELECT, where one may be: whether it reads a GROUP BY group's
+/// rows, which are never none.
+fn note_aggregate(p: &mut Parser, g: Fn, name: Tok) bool {
+    if p.no_aggregates.len > 0 {
+        fail(
+            name.span,
+            text.concat("an aggregate cannot be used in ", p.no_aggregates),
+            "filter groups after GROUP BY with `HAVING`",
+        )
+    }
+    p.aggregates = true
+    if g.rule == Rule.MinMax { p.min_max = true }
+    // A group has at least one row (unless FILTER removes them): an aggregate of NOT NULL values is a value.
+    p.grouped and not at_word(p, "FILTER")
 }
 
 /// A call followed by `OVER`: an aggregate or a window function, in a place that may have one.
@@ -510,19 +536,7 @@ pub fn result_of(
             column: tys[0].column,
             param: None
         },
-        .Lag => {
-            if n < 3 {
-                return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
-            }
-            // The default fills the rows past the partition's edge: NULL only when it or the value may be.
-            let t = unify_or(p, Some(tys[0]), tys[2], ats[2], false)
-            Ty {
-                kind: t.kind,
-                nullable: t.nullable or tys[2].kind == Kind.Null,
-                column: t.column,
-                param: None
-            }
-        },
+        .Lag => lag_type(p, tys, ats, n),
         .Sum => Ty {
             kind: if tys[0].kind == Kind.Real { Kind.Real } else { Kind.Int },
             nullable: nullable,
@@ -542,25 +556,36 @@ pub fn result_of(
         },
         .Unify => unify_args(p, tys, ats, 0, n, false),
         .Iif => unify_args(p, tys, ats, 1, n, false),
-        .Coalesce => {
-            let t = unify_args(p, tys, ats, 0, n, true)
-            // Every argument but the last may be NULL: that is the point.
-            for i in 0..n - 1 {
-                if tys[i].param is Some(k) { p.params[k].ty.nullable = true }
-            }
-            Ty {
-                kind: t.kind,
-                nullable: tys[n - 1].nullable and t.nullable,
-                column: t.column,
-                param: None
-            }
-        },
+        .Coalesce => coalesce_type(p, tys, ats, n),
         .NullIf => {
             settle(p, tys[1], tys[0])
             settle(p, tys[0], tys[1])
             Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
         },
     }
+}
+
+/// `lag(x [, offset [, default]])`, `lead(..)`: `x`'s type; NULL past the partition's edge, where the default
+/// (when there is one) fills in.
+fn lag_type(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
+    if n < 3 { return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None } }
+    let t = unify_or(p, Some(tys[0]), tys[2], ats[2], false)
+    Ty {
+        kind: t.kind,
+        nullable: t.nullable or tys[2].kind == Kind.Null,
+        column: t.column,
+        param: None
+    }
+}
+
+/// `coalesce(a, .., z)`: the arguments' one type, NULL only when the last may be.
+fn coalesce_type(p: &mut Parser, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
+    let t = unify_args(p, tys, ats, 0, n, true)
+    // Every argument but the last may be NULL: that is the point.
+    for i in 0..n - 1 {
+        if tys[i].param is Some(k) { p.params[k].ty.nullable = true }
+    }
+    Ty { kind: t.kind, nullable: tys[n - 1].nullable and t.nullable, column: t.column, param: None }
 }
 
 pub fn unify_args(
