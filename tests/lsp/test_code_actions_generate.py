@@ -106,7 +106,7 @@ import std.collections.List
 import std.mem
 
 fn count(a: mem.Allocator) usize {
-    var m = Map(u32, u32).init(a)
+    var m = Deque(u32).init(a)
     let n = m.len()
     m.deinit()
     n + nowhere
@@ -229,14 +229,14 @@ class GenerateTest(unittest.TestCase):
         text = IMPORTS
         uri = uri_for("code_actions_generate_import.charmi")
         self.c.open(uri, text)
-        pos = offset_to_pos(text, text.index("Map(") + 1)
+        pos = offset_to_pos(text, text.index("Deque(") + 1)
         acts = self.c.request("textDocument/codeAction", {
             "textDocument": {"uri": uri}, "range": {"start": pos, "end": pos}, "context": {"diagnostics": []}})
-        self.assertEqual([a["title"] for a in acts], ["Import `std.collections.Map`"])
+        self.assertEqual([a["title"] for a in acts], ["Import `std.collections.Deque`"])
         self.assertTrue(acts[0].get("isPreferred"))
         after = apply_edits(text, acts[0]["edit"]["changes"][uri])
         self.assertTrue(after.startswith(
-            "import std.collections.List\nimport std.collections.Map\nimport std.mem\n"), after)
+            "import std.collections.Deque\nimport std.collections.List\nimport std.mem\n"), after)
         diags = self.c.open(uri_for("code_actions_generate_import_after.charmi"), after)
         self.assertEqual([d.get("code") for d in diags if d.get("severity") == 1], ["N0001"])  # `nowhere` stays
         # A name no loaded module exports: nothing to import.
@@ -269,7 +269,7 @@ class GenerateTest(unittest.TestCase):
             r = subprocess.run([compiler.charmc_binary(), "fix", "--dry-run", path], capture_output=True, text=True,
                                timeout=300)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("+import std.collections.Map\n", r.stdout)
+            self.assertIn("+import std.collections.Deque\n", r.stdout)
             self.assertIn("would apply 1 fix to", r.stderr)
 
     def test_charmc_fix_leaves_placeholders_to_the_user(self):
