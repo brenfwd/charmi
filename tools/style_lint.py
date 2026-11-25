@@ -55,6 +55,10 @@ RULES = {r.name: r for r in (
     Rule("a4-add-operand", False, "", ""),
     Rule("a4-add-str", False, "", ""),
     Rule("a6-copy", False, "", ""),
+    # Built-in rules (charmc/src/fmt/builtin.charmi) that measure a function: a baseline row holds the measured
+    # value too, and a function that grows past it is a new finding (MEASURED).
+    Rule("too-long-fn", True, "", ""),
+    Rule("cognitive-complexity", True, "", ""),
     # Rules checked here.
     Rule("c1-new-prefix", True, "a constructor variant is `init_<what>`, never `new_*` (style C1, C2)",
          "rename it `init_<what>` (`new_like` is `init_like`)"),
@@ -85,6 +89,10 @@ RULES = {r.name: r for r in (
          "extract the shared part, or make one call the other"),
 )}
 
+MEASURED = ("too-long-fn", "cognitive-complexity")  # their finding says "this function is N ..."
+BUILTIN_MEASURES = "builtin:" + ",".join(MEASURED)
+NO_MEASURES = "this compiler has no too-long-fn / cognitive-complexity (build one with `./x dev`)"
+MEASURE = re.compile(r"is (\d+)")
 FN = re.compile(r"^(?P<indent> *)(?:(?P<pub>pub )|pub\(package\) )?(?:(?:mut|unsafe|extern|inline|comptime) )*fn (?P<name>[A-Za-z_]\w*)")
 # The bare `struct {` (`@send(..) linear struct {`, `enum {`) ending a generic type's body, needless-return's form
 GENERIC_BODY = re.compile(r"^ *(?:@\w+\([^)]*\) )*(?:linear |extern |packed )*(?:struct|enum|union)\b")
@@ -143,6 +151,7 @@ class Finding(NamedTuple):
     item: str
     message: str = ""
     fix: str = ""
+    value: int = 0  # what a MEASURED rule measured
 
 
 # -- reading the formatted source ----------------------------------------------------------------------------
@@ -536,14 +545,16 @@ def plugin_findings(root: str, files: list[str], cc: str) -> tuple[list[Finding]
     keys = {p: file_key(root, p, salt) for p in files}
     todo = [p for p in files if keys[p] not in cache]
     fresh: dict[str, list[Finding]] = {p: [] for p in todo}
+    note_key = f"note:{salt}"  # the compiler's NO_MEASURES answer, kept with its findings
+    note = cache.get(note_key, [[""]])[0][0]
     if todo:
-        got, why = run_plugin(root, todo, cc)
+        got, note = run_plugin(root, todo, cc)
         if got is None:
-            return None, why
+            return None, note
         for f in got:
             fresh.setdefault(f.path, []).append(f)
     out: list[Finding] = []
-    kept: dict[str, list[list]] = {}
+    kept: dict[str, list[list]] = {note_key: [[note]]}
     for p in files:
         rows = [list(f) for f in fresh[p]] if p in fresh else cache[keys[p]]
         kept[keys[p]] = rows
@@ -553,13 +564,18 @@ def plugin_findings(root: str, files: list[str], cc: str) -> tuple[list[Finding]
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(kept, fh)
     os.replace(tmp, cache_path)  # a parallel run reads the old cache or the new one, never half of one
-    return out, ""
+    return out, note
 
 
-def run_plugin(root: str, files: list[str], cc: str) -> tuple[list[Finding] | None, str]:
+def run_plugin(root: str, files: list[str], cc: str, measures: bool = True) -> tuple[list[Finding] | None, str]:
+    """The plugin's findings.  A compiler older than the MEASURED rules answers without them and NO_MEASURES (the
+    built-in rules come first: a later `--rule builtin:..` would turn the plugin's rules off)."""
     env = {**os.environ, "CHARMI_STDLIB": os.path.join(root, "std")}  # older charmc builds the plugin with it
-    r = subprocess.run([cc, "fmt", "--rule", PLUGIN, "--check", *files], cwd=root, capture_output=True, text=True,
-                       env=env)
+    rules = ["--rule", BUILTIN_MEASURES, "--rule", PLUGIN] if measures else ["--rule", PLUGIN]
+    r = subprocess.run([cc, "fmt", *rules, "--check", *files], cwd=root, capture_output=True, text=True, env=env)
+    if measures and r.returncode == 2 and "is no built-in rule or group" in r.stderr:
+        got, why = run_plugin(root, files, cc, False)
+        return got, NO_MEASURES if got is not None else why
     if r.returncode not in (0, 1):
         first = next((line for line in r.stderr.splitlines() if line.strip()), f"exit {r.returncode}")
         return None, first
@@ -586,7 +602,8 @@ def run_plugin(root: str, files: list[str], cc: str) -> tuple[list[Finding] | No
         if not name:
             return None, f"a finding not on a function's `fn` line: {line}"
         item = f"{owner}.{name}" if owner else name
-        out.append(Finding(m.group("rule"), path, n, item, m.group("msg"), fix))
+        measured = MEASURE.search(m.group("msg")) if m.group("rule") in MEASURED else None
+        out.append(Finding(m.group("rule"), path, n, item, m.group("msg"), fix, int(measured.group(1)) if measured else 0))
     return out, ""
 
 
@@ -627,6 +644,7 @@ class Row(NamedTuple):
     rule: str
     path: str
     item: str
+    value: int = 0  # a MEASURED rule's measure when the row was written: the function may not grow past it
 
 
 def read_tsv(root: str, rel: str) -> list[list[str]]:
@@ -645,7 +663,9 @@ def allowed(f: Finding, allow: list[list[str]]) -> bool:
 BASELINE_HEADER = """\
 # The style-lint offenders of the day the lint was added (tools/style_lint.py): TEMPORARY.  A row only goes: the
 # lane that fixes an item deletes its row (`./x style-lint --update`); a new offender is never added.  When the
-# last row goes, delete this file: every rule is then a plain lint.  Columns: rule, file, item.
+# last row goes, delete this file: every rule is then a plain lint.  Columns: rule, file, item, and for too-long-fn
+# and cognitive-complexity the measure: a function may not grow past it, and a function that shrank lowers its row
+# (`./x style-lint --update`).
 """
 
 
@@ -658,7 +678,7 @@ def write_baseline(root: str, rows: list[Row]) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(BASELINE_HEADER)
         for r in sorted(rows):
-            fh.write(f"{r.rule}\t{r.path}\t{r.item}\n")
+            fh.write(f"{r.rule}\t{r.path}\t{r.item}" + (f"\t{r.value}" if r.rule in MEASURED else "") + "\n")
 
 
 def find_compiler(root: str) -> str:
@@ -677,7 +697,7 @@ def collect(root: str, cc: str | None) -> tuple[list[Finding], set[str], str]:
         plugin, why = plugin_findings(root, files, cc)
         if plugin is not None:
             found += plugin
-            ran |= {r.name for r in RULES.values() if not r.message}
+            ran |= {r.name for r in RULES.values() if not r.message and not (why == NO_MEASURES and r.name in MEASURED)}
     allow = read_tsv(root, ALLOW)
     return [f for f in found if in_scope(f) and not allowed(f, allow)], ran, why
 
@@ -686,27 +706,34 @@ def compare(found: list[Finding], baseline: list[Row], ran: set[str]) -> tuple[l
     """The findings the baseline does not hold, and the baseline rows (of rules that ran) nothing matches.  A row
     is matched by rule, file and item; then a finding left over takes a row left over of the same rule and item in
     another file (a function that moved keeps its row)."""
-    left = collections.Counter(r for r in baseline if r.rule in ran)
+    left = collections.Counter(Row(r.rule, r.path, r.item) for r in baseline if r.rule in ran)
+    measure = {Row(r.rule, r.path, r.item): r.value for r in baseline}
     unmatched = []
+    new = []
+    lowered = []
     for f in sorted(found, key=lambda f: (f.path, f.line, f.rule)):
         row = Row(f.rule, f.path, f.item)
         if left[row] > 0:
             left[row] -= 1
+            if f.rule in MEASURED and f.value > measure[row]:
+                new.append(f)  # grown past its row
+            elif f.rule in MEASURED and f.value < measure[row]:
+                lowered.append(Row(f.rule, f.path, f.item, f.value))
         else:
             unmatched.append(f)
-    new = []
     for f in unmatched:
         moved = next((r for r in left if left[r] > 0 and (r.rule, r.item) == (f.rule, f.item)), None)
-        if moved is None:
+        if moved is None or (f.rule in MEASURED and f.value > measure[moved]):
             new.append(f)
         else:
             left[moved] -= 1
     stale = []
     for r in baseline:
-        if left[r] > 0:
-            left[r] -= 1
+        row = Row(r.rule, r.path, r.item)
+        if left[row] > 0:
+            left[row] -= 1
             stale.append(r)
-    return new, stale
+    return new, stale, lowered
 
 
 def describe(f: Finding) -> str:
@@ -745,6 +772,8 @@ REPORT_ONLY = {  # rule -> why it has no automatic fix (its `fix:` line says wha
     "n1-throwaway-name": "a name for what the binding holds is a judgement",
     "n2-magic-index": "the slot's name is a judgement",
     "h1-copy-paste": "extracting the shared part is a refactor, not a rewrite",
+    "too-long-fn": "where to split a function is a design choice",
+    "cognitive-complexity": "where to split a function is a design choice",
 }
 
 
@@ -804,41 +833,47 @@ def run(root: str = ROOT, update: bool = False, init: bool = False, quiet: bool 
     if cc is None:
         cc = find_compiler(root)
     found, ran, why = collect(root, cc)
-    if len(ran) < len(RULES):
+    unran = set(RULES) - ran - (set(MEASURED) if why == NO_MEASURES else set())
+    if unran:
         if cc:  # a compiler is there, so a plugin that cannot run is a broken setup, not a reason to pass
             print(f"style-lint: FAIL: the fmt plugin rules ({PLUGIN}) could not run: {why}", file=sys.stderr)
             return 1
         print(f"style-lint: SKIP the fmt plugin rules ({PLUGIN}): {why}", file=sys.stderr)
-    baseline = [Row(*r[:3]) for r in read_tsv(root, BASELINE) if len(r) >= 3]
+    baseline = [Row(*r[:3], int(r[3]) if len(r) > 3 and r[3].isdigit() else 0) for r in read_tsv(root, BASELINE)
+                if len(r) >= 3]
     if fix is not None:  # every finding of the rules matching `fix` (baselined ones too: fixing them is the point)
         sys.stdout.write(fix_script(root, [f for f in found if re.search(fix, f.rule)]))
         return 0
     if init:  # the one-time seeding of the baseline (and a reviewed re-seed): every finding becomes a row
-        write_baseline(root, [Row(f.rule, f.path, f.item) for f in found])
+        write_baseline(root, [Row(f.rule, f.path, f.item, f.value) for f in found])
         print(f"style-lint: baseline written ({len(found)} rows)")
         return 0
-    new, stale = compare(found, baseline, ran)
-    if update and stale:
+    new, stale, lowered = compare(found, baseline, ran)
+    if update and (stale or lowered):
         gone = collections.Counter(stale)
+        lower = {Row(r.rule, r.path, r.item): r for r in lowered}
         keep = []
         for r in baseline:
             if gone[r] > 0:
                 gone[r] -= 1
             else:
-                keep.append(r)
+                keep.append(lower.get(Row(r.rule, r.path, r.item), r))
         write_baseline(root, keep)
-        print(f"style-lint: {len(stale)} fixed row(s) deleted from {BASELINE}"
+        print(f"style-lint: {len(stale)} fixed row(s) deleted from {BASELINE}, {len(lowered)} lowered"
               + ("" if keep else f"; it was the last, so {BASELINE} is deleted"))
-        stale = []
+        stale, lowered = [], []
     for f in new:
         print(describe(f), file=sys.stderr)
     for r in stale:
         print(f"style-lint: {BASELINE}: `{r.rule}\t{r.path}\t{r.item}` no longer offends: delete the row "
               f"(`./x style-lint --update`)", file=sys.stderr)
+    for r in lowered:
+        print(f"style-lint: {BASELINE}: `{r.rule}\t{r.path}\t{r.item}` shrank to {r.value}: lower the row "
+              f"(`./x style-lint --update`)", file=sys.stderr)
     if new:
         print(f"style-lint: FAIL: {len(new)} new finding(s); fix each as its line says (a permanent, reviewed "
               f"exception goes in {ALLOW} with its reason; the baseline never grows)", file=sys.stderr)
-    if new or stale:
+    if new or stale or lowered:
         return 1
     if not quiet:
         print(f"style-lint: ok ({len(ran)} rules, {len(found)} offender(s) baselined)")

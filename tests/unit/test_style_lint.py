@@ -118,16 +118,26 @@ class BaselineTests(unittest.TestCase):
 
     def test_a_new_finding_fails_and_a_baselined_one_passes(self) -> None:
         found = [self.F("c1-new", "std/a.charmi", 3, "A.new"), self.F("c1-new", "std/a.charmi", 9, "B.new")]
-        new, stale = sl.compare(found, [sl.Row("c1-new", "std/a.charmi", "A.new")], {"c1-new"})
+        new, stale, _ = sl.compare(found, [sl.Row("c1-new", "std/a.charmi", "A.new")], {"c1-new"})
         self.assertEqual(([f.item for f in new], stale), (["B.new"], []))
 
     def test_a_fixed_row_is_stale_and_a_moved_item_keeps_its_row(self) -> None:
         rows = [sl.Row("c1-new", "std/a.charmi", "A.new"), sl.Row("c1-new", "std/a.charmi", "Gone.new")]
-        new, stale = sl.compare([self.F("c1-new", "std/b.charmi", 1, "A.new")], rows, {"c1-new"})
+        new, stale, _ = sl.compare([self.F("c1-new", "std/b.charmi", 1, "A.new")], rows, {"c1-new"})
         self.assertEqual((new, stale), ([], [rows[1]]))
 
+    def test_a_measured_row_allows_shrinking_only_to_a_lower_row(self) -> None:
+        row = sl.Row("too-long-fn", "std/a.charmi", "f", 70)
+        same = sl.Finding("too-long-fn", "std/a.charmi", 1, "f", "", "", 70)
+        grown = same._replace(value=71)
+        shrunk = same._replace(value=65)
+        ran = {"too-long-fn"}
+        self.assertEqual(sl.compare([same], [row], ran), ([], [], []))
+        self.assertEqual([f.value for f in sl.compare([grown], [row], ran)[0]], [71])
+        self.assertEqual(sl.compare([shrunk], [row], ran), ([], [], [sl.Row("too-long-fn", "std/a.charmi", "f", 65)]))
+
     def test_rows_of_rules_that_did_not_run_are_kept(self) -> None:
-        new, stale = sl.compare([], [sl.Row("c1-new", "std/a.charmi", "A.new")], set())
+        new, stale, _ = sl.compare([], [sl.Row("c1-new", "std/a.charmi", "A.new")], set())
         self.assertEqual((new, stale), ([], []))
 
     def test_an_allowed_finding_is_not_reported(self) -> None:
@@ -264,7 +274,19 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.findings(good), [])
 
     def test_every_plugin_rule_has_a_case(self) -> None:
-        self.assertEqual({r.name for r in sl.RULES.values() if not r.message}, set(PLUGIN_CASES))
+        self.assertEqual({r.name for r in sl.RULES.values() if not r.message} - set(sl.MEASURED), set(PLUGIN_CASES))
+
+    def test_a_size_finding_carries_its_measure(self) -> None:
+        src = "fn long() void {\n" + "    g()\n" * 70 + "}\n"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.charmi")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            got, why = sl.run_plugin(ROOT, [path], self.cc)
+        self.assertIsNotNone(got, why)
+        if why == sl.NO_MEASURES:
+            self.skipTest(why)
+        self.assertEqual([(f.rule, f.item, f.value) for f in got], [("too-long-fn", "long", 72)])
 
     def test_a_private_function_is_not_public_api(self) -> None:
         self.assertEqual(self.findings("fn new() P { P {} }\n"), [])
