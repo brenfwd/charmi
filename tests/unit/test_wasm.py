@@ -698,6 +698,12 @@ class SeedTests(unittest.TestCase):
             if archive.returncode != 0:
                 self.skipTest(f"no git history with the seed's commit {commit}")
             subprocess.run(["tar", "-x", "-C", tmp], input=archive.stdout, check=True, timeout=scaled(120))
+            # A wasm charmc cannot run fmt plugins (and the plugin lives outside charmc/): drop the line.
+            toml = os.path.join(tmp, "charmc", "charmi.toml")
+            with open(toml, encoding="utf-8") as f:
+                text = f.read()
+            with open(toml, "w", encoding="utf-8") as f:
+                f.write(re.sub(r"(?m)^plugins = .*\n", "", text))
             args = ["check", os.path.join(tmp, "charmc", "src", "main.charmi"), "--stdlib", os.path.join(tmp, "std"),
                     "--target", host_triple() or "x86_64-unknown-linux-llvm"]
             p = run_seed(seed, args, os.path.join(tmp, "charmc"), [tmp], 900)
