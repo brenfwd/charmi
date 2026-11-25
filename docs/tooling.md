@@ -380,16 +380,32 @@ plugin rule with a built-in rule's name takes its place.
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
 | `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
+| `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted (`[fmt.limits] fn-lines`) | - |
+| `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
 | `missing-docs` | pedantic | a `pub` function or constant without `///` | - |
-| `long-function` | pedantic | a function body over 100 lines | - |
 | `throwaway-name` | pedantic | `s3`, `h8_20`: a letter or two and a number (not `x1`, `y2`) | - |
 | `allocator-first` | pedantic | an `Allocator` parameter after others (`self` aside) | - |
 | `heap-page` | restriction | `heap.page()` outside `main` and tests | - |
 | `todo-owner` | restriction | `TODO` / `FIXME` in a comment without `(owner)` | - |
 | `process-in-library` | restriction | `import std.process` / `std.net` in a module without `main` | - |
 | `undocumented-unsafe-deref` | restriction | a safe `pub fn` dereferencing in `unsafe { }` without a `// SAFETY:` comment (on the line above or inside; spec 7.1) | a `// SAFETY: TODO(owner): ..` line to fill in |
+
+`too-long-fn` and `cognitive-complexity` measure a function: the finding sits on its name and says the measure and
+the limit ("this function is 87 lines long (the limit is 60)").  They have no fix, since a split is a design
+choice.  The limits are per package:
+
+```toml
+[fmt.limits]
+fn-lines = 80
+cognitive-complexity = 30
+```
+
+A genuine exception (a generated table, a dispatch `match`) takes `// fmt-allow: too-long-fn REASON` above the
+function; without the reason the comment silences nothing.  In std and charmc/src the rules are a ratchet
+(`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, and CI
+fails on a new offender or one that grew; a function that shrank must lower its row with `./x style-lint --update`.
 
 A rule matches only the shapes its fix keeps the meaning of: `compound-assign` and `self-assign` only places
 without calls (`x`, `a.b`, `a[i]`); `manual-range-loop` only a loop whose bound cannot change inside (a literal,
