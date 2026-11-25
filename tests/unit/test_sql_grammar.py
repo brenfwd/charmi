@@ -44,8 +44,7 @@ class SqlGrammarTest(unittest.TestCase):
         self.assertIn('rule("cmd", "with DELETE FROM xfullname indexed_opt where_opt_ret", "")', text)
 
     def test_every_function_reaches_the_language_server(self) -> None:
-        with open(sql_grammar.FUNCTIONS, encoding="utf-8") as f:
-            rows = sql_grammar.lsp_functions(f.read())
+        rows = sql_grammar.lsp_functions(sql_grammar.read_functions())
         names = [n for n, _ in rows]
         self.assertEqual(len(names), len(set(names)), "a function is listed twice")
         for name in ("sqrt", "jsonb_set", "string_agg", "row_number", "unixepoch", "iif"):

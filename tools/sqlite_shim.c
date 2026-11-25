@@ -28,13 +28,17 @@ static int charmi_utimes(const char *path, const struct timeval times[2]) {
  * acosh, asinh, atanh) call.  The textbook identities, through log1p where a
  * plain log would lose precision near 0. */
 #include <math.h>
+#define CHARMI_LN2 0.69314718055994530942
+#define CHARMI_HUGE 1e8 /* above it x*x may overflow, and ln(2x) is exact to a double */
 static double charmi_asinh(double x) {
   double a = fabs(x);
+  if (a > CHARMI_HUGE) return copysign(log(a) + CHARMI_LN2, x);
   return copysign(log1p(a + a * a / (1.0 + sqrt(1.0 + a * a))), x);
 }
 static double charmi_acosh(double x) {
-  if (x > 1e8) return log(x) + 0.69314718055994530942; /* x*x would overflow: ln(2x) */
-  return log(x + sqrt(x * x - 1.0)); /* NaN below 1: SQLite returns NULL */
+  if (x > CHARMI_HUGE) return log(x) + CHARMI_LN2;
+  double t = x - 1.0; /* NaN below 1: SQLite returns NULL */
+  return log1p(t + sqrt(2.0 * t + t * t));
 }
 static double charmi_atanh(double x) { return 0.5 * log1p(2.0 * x / (1.0 - x)); }
 #define asinh charmi_asinh

@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import deps  # noqa: E402
 
 OUT = os.path.join(ROOT, "std/db/sql/sqlite/grammar.charmi")
-FUNCTIONS = os.path.join(ROOT, "std/db/sql/sqlite/functions.charmi")
+FUNCTIONS = [os.path.join(ROOT, "std/db/sql/sqlite", f) for f in
+             ("functions.charmi", "functions/math.charmi", "functions/json.charmi")]
 LSP = os.path.join(ROOT, "charmc/src/lsp/features_sql.charmi")
 LSP_LIST = "pub const SQL_FUNCTIONS: [_]([]u8, []u8) = ["
 DEP = "sqlite-grammar"
@@ -58,25 +59,24 @@ def preprocess(lines: list[str], defines: dict[str, str], marker: str) -> list[s
     """`lines` with the conditional directives (`marker` is "%" for Lemon, "#" for C) and the lines they turn
     off blanked; line numbers are kept."""
     c_style = marker == "#"
-    stack: list[tuple[bool, bool]] = []  # (this branch on, the enclosing branch on)
+    stack: list[bool] = []  # each open conditional: whether its current branch is on
     out = []
     for line in lines:
         s = line.strip()
-        word = re.match(re.escape(marker) + r"\s*(ifdef|ifndef|if|else|endif)\b(.*)", s) if s.startswith(marker) else None
-        on = all(b for b, _ in stack)
+        word = re.match(re.escape(marker) + r"\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", s) if s.startswith(marker) else None
         if word is None:
-            out.append(line if on else "")
+            out.append(line if all(stack) else "")
             continue
         kind, rest = word.group(1), word.group(2).strip()
         rest = re.sub(r"/\*.*?\*/|//.*", "", rest).strip()
+        if kind == "elif":
+            raise ValueError(f"{marker}elif is not supported: {line!r}")
         if kind in ("ifdef", "ifndef"):
-            name = rest.split()[0]
-            stack.append((macro_true(name, defines) == (kind == "ifdef"), on))
+            stack.append(macro_true(rest.split()[0], defines) == (kind == "ifdef"))
         elif kind == "if":
-            stack.append((eval_condition(rest, defines, c_style), on))
+            stack.append(eval_condition(rest, defines, c_style))
         elif kind == "else":
-            cond, outer = stack.pop()
-            stack.append((not cond, outer))
+            stack.append(not stack.pop())
         else:
             stack.pop()
         out.append("")
@@ -363,7 +363,7 @@ def generate(cache: str = "") -> str:
 
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 # A row of the table: a helper called with the function's name (a string) first; rows may span lines.
-ROW = re.compile(r'\b(scalar|aggregate|window|math1|rounding|json_pair)\(\s*"')
+ROW = re.compile(r'\b(scalar|aggregate|window|math1|rounding|json_pair)(?P<paren>\()\s*"')
 # The prefix each row helper of functions.charmi puts before its doc (json_pair: one row per form).
 DOC_PREFIX = {"scalar": "", "aggregate": "aggregate: ", "window": "window: ", "math1": "", "rounding": ""}
 JSON_FORMS = (("json", "TEXT (JSON)"), ("jsonb", "BLOB (JSONB)"))
@@ -388,14 +388,14 @@ def lsp_functions(src: str) -> list[tuple[str, str]]:
     string is the name (json_pair: the suffix of `json` and `jsonb`) and whose last string is the doc."""
     out = []
     for m in ROW.finditer(src):
-        strings = STRING.findall(call_args(src, m.end() - len(m.group(0)) + len(m.group(1))))
+        strings = STRING.findall(call_args(src, m.start("paren")))
         name, doc = strings[0], strings[-1]
         if m.group(1) == "json_pair":
             out += [(base + name, what + doc) for base, what in JSON_FORMS]
         else:
             out.append((name, DOC_PREFIX[m.group(1)] + doc))
     if not out:
-        raise ValueError("no function rows found in " + FUNCTIONS)
+        raise ValueError("no function rows found in std/db/sql/sqlite/functions*")
     return out
 
 
@@ -407,10 +407,18 @@ def with_lsp_functions(lsp: str, rows: list[tuple[str, str]]) -> str:
     return head + LSP_LIST + "\n" + body + "]\n" + tail
 
 
+def read_functions() -> str:
+    """The function table's modules, one after the other."""
+    texts = []
+    for path in FUNCTIONS:
+        with open(path, encoding="utf-8") as f:
+            texts.append(f.read())
+    return "\n".join(texts)
+
+
 def outputs() -> dict[str, str]:
     """Each generated file and its text."""
-    with open(FUNCTIONS, encoding="utf-8") as f:
-        rows = lsp_functions(f.read())
+    rows = lsp_functions(read_functions())
     with open(LSP, encoding="utf-8") as f:
         lsp = with_lsp_functions(f.read(), rows)
     return {OUT: generate(), LSP: lsp}
