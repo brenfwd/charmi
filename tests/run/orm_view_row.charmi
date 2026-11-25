@@ -1,0 +1,143 @@
+// std.db.orm: `orm.view(Row, { SELECT .. })` declares a view once, as the API's own row type (fridgie's
+// wire.Product), with `SELECT p.*`; `UPDATE .. FROM` and `WITH .. UPDATE`; `0`/`1` and TRUE/FALSE where a
+// `bool` is read; a `$param` in a select list typed by its Charmi value.
+// expect-output:
+// product 1 Milk user lines 2 in_fridge 1 named true
+// raw: openfoodfacts, 0 lines
+// view sql: DROP VIEW IF EXISTS "product_view"; CREATE VIEW "product_view" AS SELECT "p"."id", "p"."name", "p"."source", "p"."lines", COALESCE(JSON_ARRAY_LENGTH("p"."lines"), 0) AS "nlines", COALESCE("p"."lines", '[]') AS "lines_json", (SELECT COUNT(*) FROM "items" AS "i" WHERE "i"."product_id" = "p"."id") AS "in_fridge", "p"."name" IS NOT NULL AS "named" FROM "products" AS "p";
+// settings: enabled false, days 2, devices 3, who ada, ratio 0.5
+// settings again: enabled true
+// due: ada
+// bumped: ada
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.io
+import std.str.String
+
+const Product = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    @orm.default("'user'") pub source: []u8,
+    pub lines: ?[]u8,
+}
+
+const Item = struct {
+    @orm.primary_key pub id: i64,
+    pub product_id: ?i64,
+}
+
+const Forecast = struct {
+    @orm.primary_key pub login: []u8,
+    @orm.default("1") pub enabled: bool,
+    @orm.default("2") pub days: i64,
+    @orm.default("0") pub utc_offset: i64,
+    pub last_sent_on: ?[]u8,
+}
+
+// ---- the API's types (fridgie's src/wire.charmi) ----
+
+const Source = enum { user, openfoodfacts }
+
+const Line = struct { pub name: String, pub price: ?f64 }
+
+/// What the API sends for a product: the view's rows, read as they are declared here.
+const WireProduct = struct {
+    pub id: i32,
+    pub name: String,
+    pub source: Source,
+    pub lines: ?String,
+    pub nlines: i32,
+    pub lines_json: List(Line),
+    pub in_fridge: i32,
+    pub named: bool,
+}
+
+/// The view, declared once: `p.*` gives the table's columns, the rest are computed.
+const ProductView = orm.view(WireProduct, {
+    SELECT p.*,
+           coalesce(json_array_length(p.lines), 0) AS nlines,
+           coalesce(p.lines, "[]") AS lines_json,
+           (SELECT count(*) FROM items i WHERE i.product_id = p.id) AS in_fridge,
+           p.name IS NOT NULL AS named
+    FROM products p
+})
+
+const Schema = struct {
+    pub products: Product,
+    pub items: Item,
+    pub forecasts: Forecast,
+    pub product_view: ProductView,
+}
+
+const Db = orm.Database(Schema, sqlite.Driver)
+
+const Settings = struct { pub enabled: bool, pub days: i32, pub devices: i64, pub who: String, pub ratio: ?f64 }
+
+const Due = struct { pub login: String }
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let out = &mut env.stdout()
+    var db = Db.open(env.allocator(), ":memory:")?
+    defer db.close()
+    db.create_tables()?
+    let lines: []u8 = "[{\"name\":\"milk\",\"price\":1.5},{\"name\":\"bag\",\"price\":null}]"
+    let _ = db.exec { INSERT INTO products (name, lines) VALUES ("Milk", $lines), ("Tea", NULL) }?
+    let _ = db.exec { UPDATE products SET source = "openfoodfacts" WHERE name = "Tea" }?
+    let _ = db.exec { INSERT INTO items (product_id) VALUES (1) }?
+
+    defer let rows = db.query_as(WireProduct, { SELECT * FROM product_view WHERE id = 1 })?
+    for r in rows.as_slice() {
+        out.println(
+            "product {} {} {} lines {} in_fridge {} named {}",
+            r.id,
+            &r.name,
+            if r.source == Source.user { "user" } else { "openfoodfacts" },
+            r.lines_json.len(),
+            r.in_fridge,
+            r.named,
+        )?
+    }
+    // A plain query reads the view's columns as the row type declares them: `source` is a `Source`.
+    defer let raw = db.query { SELECT source, nlines FROM product_view WHERE name = "Tea" }?
+    for r in raw.as_slice() {
+        out.println("raw: {}, {} lines", if r.source == Source.user { "user" } else { "openfoodfacts" }, r.nlines)?
+    }
+    out.println("view sql: {}", comptime orm.view_sql(Db.SCHEMA, 3))?
+
+    // `0` where a bool is read; `$devices`, `$who` and `$ratio` in the select list, typed by their values.
+    let who: []u8 = "ada"
+    let devices: i64 = 3
+    let ratio: ?f64 = Some(0.5)
+    defer let s = db.first_as(Settings, {
+        SELECT coalesce((SELECT enabled FROM forecasts WHERE login = $who), 0) AS enabled,
+               coalesce((SELECT days FROM forecasts WHERE login = $who), 2) AS days,
+               $devices AS devices, $who AS who, $ratio AS ratio
+    })?
+    if s.get() is Some(v) {
+        out.println("settings: enabled {}, days {}, devices {}, who {}, ratio {}", v.enabled, v.days, v.devices, &v.who, v.ratio ?? 0.0)?
+    }
+    let _ = db.exec { INSERT INTO forecasts (login, last_sent_on) VALUES ($who, "2000-01-01") }?
+    defer let again = db.first_as(Settings, {
+        SELECT coalesce(enabled, FALSE) AS enabled, days, 1 AS devices, login AS who, NULL AS ratio
+        FROM forecasts WHERE login = $who
+    })?
+    if again.get() is Some(v) { out.println("settings again: enabled {}", v.enabled)? }
+
+    // `UPDATE .. FROM`: the local time is worked out once per row, in the FROM, not at every use.
+    defer let due = db.query_as(Due, {
+        UPDATE forecasts SET last_sent_on = l.today
+        FROM (SELECT login, date(datetime("now", printf("%+d minutes", utc_offset))) AS today FROM forecasts) AS l
+        WHERE forecasts.login = l.login AND enabled AND (last_sent_on IS NULL OR last_sent_on < l.today)
+        RETURNING login
+    })?
+    for d in due.as_slice() { out.println("due: {}", &d.login)? }
+    // `WITH .. UPDATE`.
+    defer let bumped = db.query_as(Due, {
+        WITH extra AS (SELECT 1 AS n)
+        UPDATE forecasts SET days = days + coalesce((SELECT n FROM extra), 0) WHERE login = $who RETURNING login
+    })?
+    for d in bumped.as_slice() { out.println("bumped: {}", &d.login)? }
+    Ok()
+}
