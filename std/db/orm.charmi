@@ -37,7 +37,11 @@ import std.db.orm.core
 import std.db.orm.core.Kind
 import std.db.orm.core.Schema
 import std.db.orm.core.Ty
+import std.db.orm.list.ListElem
+import std.db.orm.list.bind_list
+import std.db.orm.list.list_arg
 import std.db.orm.parse
+import std.json
 import std.mem
 import std.mem.Allocator
 import std.meta
@@ -538,7 +542,7 @@ pub fn Bound(comptime T: type) type {
 /// The value a text (`blob` false) or blob parameter binds, from the type `T` the caller wrote: `[]u8`,
 /// `String` or `List(u8)` (its bytes), a reference to one, or `?` of one.  Any other type is passed as it is.
 pub fn Arg(comptime T: type, comptime blob: bool) type {
-    comptime if T == []u8 or T == String or T == List(u8) {
+    comptime if T == []u8 or T == String or T == List(u8) or is_byte_array(T) {
         if blob { Blob } else { []u8 }
     } else if T.kind_of == .Ref {
         Arg(T.child, blob)
@@ -549,10 +553,16 @@ pub fn Arg(comptime T: type, comptime blob: bool) type {
     }
 }
 
+/// `[N]u8`: what `let s = "text"` makes, bound like a `[]u8`.
+fn is_byte_array(comptime T: type) bool {
+    comptime if T.kind_of == .Array { return T.child == u8 }
+    false
+}
+
 /// `v` as `Arg(T, blob)`: a `String`'s or a `List(u8)`'s bytes, so `$name` binds a `String` directly.
 pub fn bytes_arg(comptime T: type, comptime blob: bool, v: &T) Arg(T, blob) {
-    comptime if T == []u8 or T == String or T == List(u8) {
-        let bytes = comptime if T == []u8 {
+    comptime if T == []u8 or T == String or T == List(u8) or is_byte_array(T) {
+        let bytes = comptime if T == []u8 or is_byte_array(T) {
             v[0..v.len]
         } else if T == String {
             v.as_bytes()
@@ -579,8 +589,11 @@ pub fn bytes_arg(comptime T: type, comptime blob: bool, v: &T) Arg(T, blob) {
     }
 }
 
-/// Reads column `col` (from 0) of the current row as a `T`: an `Owned` column type.  NULL into a non-`?`
-/// type, an integer that does not fit, or text that is not UTF-8 is `Mismatch`.
+/// Reads column `col` (from 0) of the current row as a `T`: an `Owned` column type, an enum (text naming a
+/// variant without a payload), or any other type `std.json` decodes (a struct, `List(E)`, `Map(String, V)`, a
+/// tuple), from JSON text: what `json_object(..)`, `json_group_array(..)` or a JSON column hold.  NULL into a
+/// non-`?` type, an integer that does not fit, text that is not UTF-8, JSON that is not a `T` and text that
+/// names no variant are `Mismatch`.
 pub fn read(
     comptime St: sdb.Rows,
     comptime T: type,
@@ -608,9 +621,52 @@ pub fn read(
             Ok(st.column_int(col) != 0)
         } else if T == f64 {
             Ok(st.column_real(col))
-        } else {
+        } else if T.kind_of == .Int {
             Ok(T.try_from(st.column_int(col)) ?? return Err(DbError.Mismatch))
+        } else if is_name_enum(T) {
+            let name = st.column_text(col)?
+            comptime for v in T.variants {
+                if name == v.name { return Ok(@field(T, v.name)) }
+            }
+            Err(DbError.Mismatch)
+        } else {
+            read_json(T, alloc, st.column_text(col)?)
         }
+    }
+}
+
+/// `text` (a column's JSON) decoded as a `T`.
+fn read_json(comptime T: type, alloc: Allocator, text: []u8) DbError!T {
+    let doc = match json.parse(alloc, text) {
+        Ok(d) => d,
+        Err(.OutOfMemory) => return Err(DbError.OutOfMemory),
+        Err(_) => return Err(DbError.Mismatch),
+    }
+    let r = json.decode(T, alloc, doc.root())
+    doc.deinit()
+    match r {
+        Ok(v) => Ok(v),
+        Err(.OutOfMemory) => Err(DbError.OutOfMemory),
+        Err(_) => Err(DbError.Mismatch),
+    }
+}
+
+/// An enum whose variants carry nothing: a text column holds one by name (`status: Status` from `'active'`).
+fn is_name_enum(comptime T: type) bool {
+    comptime if T.kind_of == .Enum and not is_option(T) {
+        comptime for v in T.variants {
+            comptime if v.has_payload { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// A field a TEXT column fills by decoding it: an enum by name, or JSON (a struct, a list, a map, a tuple).
+fn from_text(comptime B: type) bool {
+    comptime {
+        if B == String or B == List(u8) { return false }
+        B.kind_of == .Struct or B.kind_of == .Enum or B.kind_of == .Tuple
     }
 }
 
@@ -628,7 +684,7 @@ fn needs_release(comptime R: type) bool {
     } else {
         comptime {
             var owns = false
-            for f in R.fields { if is_owned(f.ty) { owns = true } }
+            for f in R.fields { if is_owned(f.ty) or f.ty.linear { owns = true } }
             owns
         }
     }
@@ -670,6 +726,12 @@ pub fn RowList(comptime R: type) type {
         pub fn get(self: &Self, i: usize) ?&R { self.rows.get(i) }
 
         /// Releases every row's text and blobs, then the list.
+        /// The rows as a JSON array (std.json's reflection): `res.json(orm.Rows(Item), &rows)`.
+        pub fn to_json(self: &Self, w: &mut json.Writer) json.WriteError!void {
+            let rows = self.rows.as_slice()
+            json.encode([]R, &rows, w)
+        }
+
         pub fn deinit(self: Self) void {
             let Self { rows } = self
             let empty = for row in rows.drain() { meta.release_fields_of(R, row) }
@@ -733,7 +795,7 @@ pub fn expect_field(
             if f.name == name {
                 let B = Base(F)
                 let fits = if kind == "Text" {
-                    B == String
+                    B == String or from_text(B)
                 } else if kind == "Blob" {
                     B == List(u8)
                 } else if kind == "Int" {
@@ -958,12 +1020,22 @@ pub fn statement_code(
     var params = quote {}
     var binds = quote {}
     var args = quote {}
+    // A list parameter's element type, named before the query struct (it reads the caller's argument).
+    var elems = quote {}
     for i in 0..p.nparams {
         let prm = p.params[i]
         let arg = meta.ident(text.fmt("p{}", i + 1))
         let ty = param_type(&p.schema, db, prm)
         let n = meta.lit(i32.try_from(prm.slot + 1) ?? 0)
         let code = prm.code
+        if prm.list {
+            let E = meta.gensym("Elem")
+            elems = elems.concat(quote { const $E = ListElem($ty, @type_of($code)) })
+            params = params.concat(quote { $arg: []$E, })
+            binds = binds.concat(quote { bind_list($St, $E, c.alloc, &mut st, $n, $arg)?  })
+            args = args.concat(quote { list_arg(@type_of($code), &$code), })
+            continue
+        }
         if prm.patch {
             params = params.concat(quote { $arg: ?$ty, })
             binds = binds.concat(quote { bind_patch($St, $ty, &mut st, $n, $arg)?  })
@@ -1019,6 +1091,7 @@ pub fn statement_code(
             const $Db = $db_type
             const $Row = comptime { $row_struct }
             $checks
+            $elems
             const $Query = comptime {
                 struct {
                     pub fn run(c: &mut $ConnTy, $params) $result {
@@ -1318,6 +1391,27 @@ test "a partial update is one statement: CASE WHEN given THEN value ELSE the col
     testing.expect_eq(
         []u8,
         "UPDATE \"users\" SET \"nickname\" = CASE WHEN ?1 THEN ?2 ELSE \"users\".\"nickname\" END WHERE \"users\".\"id\" = ?3",
+        sql,
+    )?
+}
+
+test "an aggregate's arguments may end in ORDER BY (SQLite 3.44)" {
+    let sql = sql_text(
+        TestSchema,
+        { SELECT group_concat(name, ", " ORDER BY age DESC, name) AS names FROM users },
+    )
+    testing.expect_eq(
+        []u8,
+        "SELECT GROUP_CONCAT(\"users\".\"name\", ', ' ORDER BY \"users\".\"age\" DESC, \"users\".\"name\") AS \"names\" FROM \"users\"",
+        sql,
+    )?
+}
+
+test "`IN $list` is one placeholder that json_each reads" {
+    let sql = sql_text(TestSchema, { SELECT name FROM users WHERE id NOT IN $ids AND age > $min })
+    testing.expect_eq(
+        []u8,
+        "SELECT \"users\".\"name\" FROM \"users\" WHERE \"users\".\"id\" NOT IN (SELECT value FROM json_each(?1)) AND \"users\".\"age\" > ?2",
         sql,
     )?
 }
