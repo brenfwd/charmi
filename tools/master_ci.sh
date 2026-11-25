@@ -142,13 +142,19 @@ queue_waiting() {
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
 }
-# take_slots MODE: both gate slots, yielding as above.
+# take_slots MODE: both gate slots.  A full run (MODE run) is the safety net for fast-path landings, so it must not
+# starve (2026-11-25: 4 h waiting, no verdict for 8+ masters).  It touches "$O/waiting" while it waits, and gate.sh
+# starts no gate while that is fresh (tools/coord/gate.sh): the gates under way finish, the next one holds off, and
+# the run takes the slots.  It ignores queue_waiting and gate.sh processes still waiting for their own lock
+# (blocking): only the locks held count.  A bisect step keeps yielding to both.
 take_slots() {
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
     while :; do
-        if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
+        [ "$1" = run ] && touch "$O/waiting"
+        if { [ "$1" = run ] || { [ -z "$(blocking "$1")" ] && ! queue_waiting; }; } && flock -n 9; then
             if flock -n 6; then
-                # a lane that started waiting just now goes first
+                if [ "$1" = run ]; then rm -f "$O/waiting"; return 0; fi
+                # a bisect: a lane that started waiting just now goes first
                 [ -z "$(blocking "$1")" ] && return 0
                 flock -u 6
             fi
@@ -169,7 +175,7 @@ yield_between_steps() {
     fi
 }
 
-trap 'rm -f "$O/running"' EXIT
+trap 'rm -f "$O/running" "$O/waiting"' EXIT
 t_wait=$(date +%s)
 take_slots run
 rm -f "$O/wanted"
@@ -377,6 +383,9 @@ fi
 } > "$O/$sha.out"
 echo "$line" > "$O/latest"
 echo "$line"
+# a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
+release_slots
+newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec "$0"
 # keep the newest 40 runs' files
 ls -1t "$O"/*.out 2>/dev/null | tail -n +41 | while read -r f; do rm -f "${f%.out}".*; done
 ls -1t "$IR"/*.json 2>/dev/null | tail -n +41 | xargs -r rm -f
