@@ -45,7 +45,9 @@ import std.mem.Allocator
 import std.meta
 import std.meta.text
 import std.net
+import std.os
 import std.os.signal.Signal
+import std.str.fmt
 import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Consumer
@@ -121,12 +123,17 @@ pub const Request = struct {
     params: Params,
     alloc: Allocator,
     stop: Consumer(u8),
+    peer_addr: ?net.SocketAddr,
 
     /// The method (`"GET"`).
     pub fn method(self: &Self) []u8 { self.head.method }
 
     /// The value of the first header field called `name` (any case).
     pub fn header(self: &Self, name: []u8) ?[]u8 { self.head.header(name) }
+
+    /// The address of the connection's other end (None if the socket could not say).  Behind a proxy on the same
+    /// machine (`tailscale serve`, Caddy) it is the proxy's, a loopback address; see `http.tailscale_login`.
+    pub fn peer(self: &Self) ?net.SocketAddr { self.peer_addr }
 
     /// The path segment the route's `{name}` (or `{*name}`) matched.
     pub fn param(self: &Self, name: []u8) ?[]u8 { self.params.get(name) }
@@ -928,7 +935,7 @@ fn dispatch(
 ) void {
     let host = req.head.header("host")
     if not options.host_allowed(opts, host) {
-        guard.refused_host(host ?? "")
+        guard.refused_host(host ?? "", opts.host_lists_full)
         res.reset(421)
         return
     }
@@ -1138,6 +1145,38 @@ pub const Server = linear struct {
 /// (`Cancelled`, a 503 before the response started).
 pub const Stop = Cancel
 
+/// The task `http.every(period, tick)` makes: `tick(state)` every `period` until the server stops.
+pub fn Every(comptime F: type, comptime period: Duration, comptime tick: F) type {
+    comptime check_tick(F)
+    const StateRef = F.params.fields[0].ty
+    return struct {
+        pub fn run(state: StateRef, stop: Stop) void {
+            while stop.sleep(period) {
+                if tick(state) is Err(e) { report_tick_error(&e) }
+            }
+        }
+    }
+}
+
+// `tick` is `fn(state: &S) E!void`.
+fn check_tick(comptime F: type) void {
+    comptime if F.kind_of != .Fn or F.params.fields.len != 1 {
+        @compile_error(
+            "std.http.every: the tick takes the wrong parameters.  help: `fn tick(state: &S) !void`, with the server's state `S`",
+        )
+    }
+}
+
+// An `every` tick's error, on fd 2 (as `Guard.refused_host` prints): the ticks go on.
+fn report_tick_error(comptime E: type, e: &E) void {
+    if fmt("std.http: a periodic task (`http.every`) failed: {:?}\n", e).to_string(
+        heap.page(),
+    ) is Ok(line) {
+        let _ = os.write_fd(2, line.as_bytes())
+        line.deinit()
+    }
+}
+
 /// The task of a server without one (`NoTask(S).run`).
 pub fn NoTask(comptime S: type) type {
     return struct {
@@ -1189,6 +1228,7 @@ fn serve_conn(
 ) void {
     defer var conn = c
     conn.set_timeout(Some(opts.read_timeout))
+    let peer = conn.peer_addr().ok()
     defer var buf = List(u8).init(alloc)
     defer var decoded = List(u8).init(alloc)
     // A head may announce the largest body of any route; `read_request` holds each to its own route's limit.
@@ -1211,6 +1251,7 @@ fn serve_conn(
             R,
             routes,
             &mut conn,
+            peer,
             &buf,
             &decoded,
             head_len,
@@ -1234,6 +1275,7 @@ fn exchange(
     comptime R: type,
     comptime routes: R,
     conn: &mut Conn,
+    peer: ?net.SocketAddr,
     buf: &List(u8),
     decoded: &List(u8),
     head_len: usize,
@@ -1271,7 +1313,8 @@ fn exchange(
         body: body,
         params: Params.none(),
         alloc: alloc,
-        stop: *stop
+        stop: *stop,
+        peer_addr: peer
     }
     var res = Response {
         conn: conn,

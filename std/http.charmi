@@ -39,10 +39,12 @@ import std.env.Env
 import std.fiber
 import std.fiber.Inbox
 import std.fiber.Scheduler
+import std.net
 import std.net.policy
 import std.os.signal
 import std.os.signal.Signal
 import std.testing
+import std.time.Duration
 
 pub const Request = server.Request
 pub const Response = server.Response
@@ -55,6 +57,40 @@ pub const Options = server.Options
 pub const BUSY_RETRY_MS: u32 = server.BUSY_RETRY_MS
 /// The task of a server without one: `http.NoTask(App).run`.
 pub fn NoTask(comptime S: type) type { server.NoTask(S) }
+
+/// A server task that calls `tick(state)` every `period` until the server stops (SIGINT, SIGTERM): the last
+/// argument of `serve_with_task` / `serve_with_options`.  A tick's `Err` is printed to stderr and the next tick
+/// still comes; a tick running when the server stops finishes first, then the server returns.
+///
+///     fn tick(app: &App) !void { .. }                 // send what is due
+///     http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), tick))?
+pub fn every(comptime F: type, comptime period: Duration, comptime tick: F) fn(
+    F.params.fields[0].ty,
+    Stop,
+) void {
+    server.Every(F, period, tick).run
+}
+
+/// The Tailscale login (`ada@example.com`) of the person a request came from, when `tailscale serve` proxied it:
+/// its `Tailscale-User-Login` header, trusted only when the connection comes from this machine (a loopback peer,
+/// where `tailscale serve` connects from).  Otherwise None, and also for an empty header.
+///
+/// The threat model: `tailscale serve` sets the header from the tailnet's identity (and drops one the client
+/// sent), so a request it forwards names its sender truthfully.  Any other client can send the header too: a
+/// request straight to the server's port over the network gets None, whatever it claims.  Trusting loopback means
+/// trusting every process on this machine (another local proxy, a local user's curl) as much as `tailscale
+/// serve`; listen on 127.0.0.1 so the only way in from the network is through it.
+pub fn tailscale_login(req: &Request) ?[]u8 {
+    let peer = req.peer() ?? return None
+    login_from(&peer, req.header("tailscale-user-login"))
+}
+
+// `tailscale_login`'s rule: the header, if any and not empty, from a loopback peer only.
+fn login_from(peer: &net.SocketAddr, header: ?[]u8) ?[]u8 {
+    if not peer.is_loopback() { return None }
+    let login = header ?? return None
+    if login.len == 0 { None } else { Some(login) }
+}
 pub const HttpError = server.HttpError
 pub const Limits = parse.Limits
 pub const Fetch = client.Fetch
@@ -202,4 +238,16 @@ test "a handler's inferred error set keeps the HttpError statuses; other errors 
     testing.expect(status.status_of(@type_of(t), &t) == 500)?
     let h = HttpError.TooManyRequests
     testing.expect(status.status_of(HttpError, &h) == 429)?
+}
+
+test "tailscale_login trusts the header only from a loopback peer" {
+    let local = net.SocketAddr.parse("127.0.0.1:50123") ?? return Err(testing.fail("no address"))
+    let local6 = net.SocketAddr.parse("[::1]:50123") ?? return Err(testing.fail("no address"))
+    let remote = net.SocketAddr.parse("100.101.102.103:50123")
+        ?? return Err(testing.fail("no address"))
+    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local6, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, None, login_from(&remote, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, None, login_from(&local, None))?
+    testing.expect_eq(?[]u8, None, login_from(&local, Some("")))?
 }
