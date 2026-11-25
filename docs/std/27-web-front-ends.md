@@ -52,12 +52,28 @@ Every answer carries `X-Content-Type-Options: nosniff`.
 opts)` changes the index page, the API prefix, the assets directory or the injection (`web.SpaOptions.default()`
 and the fields to change).
 
+**With your own service worker** (vite-plugin-pwa, workbox), put the tag in your source `index.html`: a precaching
+worker serves the raw file, never the injected one.  A page that already has `src="/_web/client.js"` (a query is
+fine) is served as is, and the client ignores a second load (`window.charmi` exists).  Workbox config:
+
+```js
+VitePWA({
+  workbox: {
+    navigateFallbackDenylist: [/^\/_web\//],   // client.js and the reload stream are the server's, not the app shell
+    importScripts: ["/_web/push-sw.js"],       // push, if the app uses charmi.push
+  },
+})
+```
+
 ### Reloading on a new build
 
 `web.build_id(DIST)` is 16 hex digits hashed over every file's path and sha256: it changes with any byte of the
 front end.  The client snippet remembers the first id it sees and reloads the page when a reconnect brings another
 one, so a deploy (or `charmc run` after an edit) reloads every open tab.  Set `charmi.beforeReload = () => ..` in the
-page to keep a draft or a scroll position.
+page to keep a draft or a scroll position.  Under a controlling service worker a plain reload would load the old
+precached app, so the client first asks the registration to `update()`, then reloads on `controllerchange` (the new
+worker must `skipWaiting` and claim its clients: `web.pwa`'s does, workbox needs `skipWaiting: true, clientsClaim:
+true`), or after four seconds anyway; it reloads at most once.
 
 ### A live channel: `web.Live(T)`
 

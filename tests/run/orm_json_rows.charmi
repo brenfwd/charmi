@@ -1,0 +1,148 @@
+// std.db.orm and std.json together, as an HTTP API uses them: a JSON merge patch (`??T`: absent, null, value)
+// decoded and applied by one UPDATE; rows whose fields are an enum, a nested struct and a list, decoded from
+// the text and JSON columns of a query (`query_as(Wire, ..)`) and encoded back as a JSON array; `IN $ids` with
+// a `List`, a slice and an array; and strict decoding.
+// expect-output:
+// patched: 1
+// [{"id":1,"name":"Milk","brand":null,"status":"active","stock":{"left":0.5,"unit":"l"},"tags":["cold","dairy"]}]
+// [{"id":2,"name":"Eggs","brand":"Hens","status":"consumed","stock":{"left":12.0,"unit":"item"},"tags":[]}]
+// in list: Milk Eggs
+// in slice: 2
+// in array: 0
+// not in: Bread
+// in names: 2
+// strict: UnknownField, MissingField, ok
+
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.io
+import std.json
+import std.mem.Allocator
+import std.str.String
+
+const Item = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub brand: ?[]u8,
+    pub status: []u8,
+    pub quantity: f64,
+    pub unit: []u8,
+    pub tags: ?[]u8,
+}
+
+const Db = orm.Database(struct { pub items: Item }, sqlite.Driver)
+
+// What the API sends and receives (the wire types).
+const Status = enum { active, consumed, discarded }
+
+const Stock = struct { pub left: f64, pub unit: String }
+
+const Wire = struct {
+    pub id: i32,
+    pub name: String,
+    pub brand: ?String,
+    pub status: Status,
+    pub stock: Stock,
+    pub tags: List(String),
+}
+
+/// A PATCH body: a missing key keeps the column, `null` clears a nullable one.
+const ItemPatch = struct {
+    pub name: ?String,
+    pub brand: ??String,
+    pub quantity: ?f64,
+}
+
+fn print_rows(out: &mut io.Stdout, alloc: Allocator, rows: &orm.Rows(Wire)) !void {
+    defer let text = json.to_bytes(orm.Rows(Wire), alloc, rows)?
+    out.println("{}", text.as_slice())?
+    Ok()
+}
+
+fn strict_error(alloc: Allocator, src: []u8) []u8 {
+    match json.decode_text_strict(Stock, alloc, src) {
+        Ok(s) => {
+            s.deinit()
+            "ok"
+        },
+        Err(.UnknownField(_)) => "UnknownField",
+        Err(.MissingField(_)) => "MissingField",
+        Err(_) => "other",
+    }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let alloc = env.allocator()
+    var out = env.stdout()
+    var db = Db.open(alloc, ":memory:")?
+    defer db.close()
+    db.create_tables()?
+    let milk_tags = "[\"cold\",\"dairy\"]"
+    let _ = db.exec {
+        INSERT INTO items (name, brand, status, quantity, unit, tags) VALUES
+            ("Milk", "Acme", "active", 1.0, "l", $milk_tags),
+            ("Eggs", "Hens", "consumed", 12.0, "item", NULL),
+            ("Bread", NULL, "active", 1.0, "loaf", "[]")
+    }?
+
+    // A: the body sets the quantity, clears the brand and leaves the name.
+    defer let p = json.decode_text(ItemPatch, alloc, "{\"brand\":null,\"quantity\":0.5}")?
+    let id: i64 = 1
+    let n = db.exec {
+        UPDATE items SET name = $p.name ?? name, brand = $p.brand ?? brand, quantity = $p.quantity ?? quantity
+        WHERE id = $id
+    }?
+    out.println("patched: {}", n)?
+
+    // B: the row type is the wire type.
+    defer let rows = db.query_as(Wire, {
+        SELECT id, name, brand, status, json_object("left", quantity, "unit", unit) AS stock,
+               coalesce(tags, "[]") AS tags
+        FROM items WHERE id = 1
+    })?
+    print_rows(&mut out, alloc, &rows)?
+    let one = db.first_as(Wire, {
+        SELECT id, name, brand, status, json_object("left", quantity, "unit", unit) AS stock,
+               coalesce(tags, "[]") AS tags
+        FROM items WHERE id = 2
+    })?
+    if one is Some(w) {
+        defer w.deinit()
+        defer let text = json.to_bytes(Wire, alloc, &w)?
+        out.println("[{}]", text.as_slice())?
+    }
+
+    // D: a list parameter.
+    var ids = List(i64).init(alloc)
+    defer ids.deinit()
+    ids.push(1)?
+    ids.push(2)?
+    defer let named = db.query { SELECT name FROM items WHERE id IN $ids ORDER BY id }?
+    out.print("in list:")?
+    for r in named.as_slice() { out.print(" {}", &r.name)? }
+    out.println("")?
+    let some: []i64 = ids.as_slice()
+    if db.first { SELECT count(*) AS n FROM items WHERE id IN $some }? is Some(r) { out.println("in slice: {}", r.n)? }
+    let none: [0]i32 = []
+    if db.first { SELECT count(*) AS n FROM items WHERE id IN $none }? is Some(r) { out.println("in array: {}", r.n)? }
+    defer let rest = db.query { SELECT name FROM items WHERE id NOT IN $ids }?
+    out.print("not in:")?
+    for r in rest.as_slice() { out.print(" {}", &r.name)? }
+    out.println("")?
+    var names = List(String).init(alloc)
+    defer names.deinit()
+    names.push(String.from(alloc, "Milk")?)?
+    names.push(String.from(alloc, "Bread")?)?
+    if db.first { SELECT count(*) AS n FROM items WHERE name IN $names }? is Some(r) { out.println("in names: {}", r.n)? }
+
+    // G: strict decoding.
+    out.println(
+        "strict: {}, {}, {}",
+        strict_error(alloc, "{\"left\":1,\"unit\":\"l\",\"extra\":0}"),
+        strict_error(alloc, "{\"left\":1}"),
+        strict_error(alloc, "{\"left\":1,\"unit\":\"l\"}"),
+    )?
+    Ok()
+}

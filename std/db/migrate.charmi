@@ -27,6 +27,7 @@ import std.db.orm
 import std.db.sqlite
 import std.io
 import std.io.IoError
+import std.mem
 import std.mem.Allocator
 import std.meta.annotation
 import std.meta.text
@@ -202,7 +203,7 @@ pub const Plan = struct {
     pub fn check_upgrades_with(self: &Self, alloc: Allocator, check: &Upgrades) MigrateError!void {
         defer var fresh = sqlite.Conn.open(alloc, ":memory:")?
         if check.fresh.len > 0 { fresh.exec(check.fresh)? } else { let _ = self.run(&mut fresh)? }
-        defer var want = text_of(&mut fresh, SCHEMA_SQL, &[])?
+        defer var want = schema_text(&mut fresh)?
         var from: i64 = 0
         while from < self.version() {
             var conn = sqlite.Conn.open(alloc, ":memory:")?
@@ -215,8 +216,8 @@ pub const Plan = struct {
     }
 }
 
-/// The schema as sorted lines: each table's columns (in any order: `ADD COLUMN` appends), foreign keys and
-/// indexes, and the text of each view and trigger.  CHECK constraints are not compared, nor `NOT NULL` on an
+/// The schema as lines (`schema_text` adds the CHECKs and defaults): each table's columns (in any order:
+/// `ADD COLUMN` appends), foreign keys and indexes, and the text of each view and trigger.  Not `NOT NULL` on an
 /// `INTEGER PRIMARY KEY` (the rowid, never NULL: hand-written DDL leaves it out, std.db.orm once wrote it).
 const SCHEMA_SQL =
     \\WITH t AS (SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'),
@@ -224,7 +225,7 @@ const SCHEMA_SQL =
     \\  SELECT 'column ' || t.name || '.' || c.name || ' ' || c.type || ' notnull='
     \\         || (c."notnull" AND NOT (c.pk = 1 AND upper(c.type) = 'INTEGER'
     \\             AND (SELECT count(*) FROM pragma_table_info(t.name) k WHERE k.pk > 0) = 1))
-    \\         || ' default=' || coalesce(c.dflt_value, 'NULL') || ' pk=' || c.pk AS line
+    \\         || ' pk=' || c.pk AS line
     \\  FROM t, pragma_table_info(t.name) c
     \\  UNION ALL
     \\  SELECT 'foreign key ' || t.name || '.' || f."from" || ' -> ' || f."table" || ' (' || coalesce(f."to", '')
@@ -254,7 +255,7 @@ fn upgrade_from(
     text.deinit()
     built?
     let first = plan.run(conn)?
-    defer var got = text_of(conn, SCHEMA_SQL, &[])?
+    defer var got = schema_text(conn)?
     differ(from, got.as_bytes(), want)?
     if first.to != plan.version() { return Err(drift(from, "stopped at another version", "")) }
     for q in check.invariants {
@@ -297,19 +298,54 @@ fn build_old(
 }
 
 /// Checks that `got` has the schema of `want`, as `check_upgrades` compares them (columns in any order, foreign
-/// keys, indexes, views and triggers; not CHECK constraints): `MigrateError.Drift` with `got`'s version and the first
+/// keys, indexes, views, triggers, CHECK constraints and defaults, compared without whitespace, case or
+/// redundant outer parentheses): `MigrateError.Drift` with `got`'s version and the first
 /// difference.  For a test that a database made some other way (a copy of production) matches a fresh one.
 pub fn compare_schemas(got: &mut sqlite.Conn, want: &mut sqlite.Conn) MigrateError!void {
-    defer var a = text_of(got, SCHEMA_SQL, &[])?
-    defer var b = text_of(want, SCHEMA_SQL, &[])?
+    defer var a = schema_text(got)?
+    defer var b = schema_text(want)?
     differ(got.scalar(i64, "PRAGMA user_version", &[])?, a.as_bytes(), b.as_bytes())
 }
 
-/// `MigrateError.Drift` at `from` for the first line one schema text has and the other does not.
+/// `MigrateError.Drift` at `from` for the first line one schema text has and the other does not.  A CHECK or
+/// default that changed is one difference with both texts: "check t: <database's> != <fresh>".
 fn differ(from: i64, got: []u8, want: []u8) MigrateError!void {
-    if first_missing(got, want) is Some(line) { return Err(drift(from, "missing ", line)) }
+    if first_missing(got, want) is Some(line) {
+        if first_missing(want, got) is Some(other) {
+            if constraint_key(line) is Some(key) {
+                if constraint_key(other) is Some(k2) {
+                    if k2 == key {
+                        return Err(drift_changed(from, other, line.slice(key.len, line.len) ?? ""))
+                    }
+                }
+            }
+        }
+        return Err(drift(from, "missing ", line))
+    }
     if first_missing(want, got) is Some(line) { return Err(drift(from, "extra ", line)) }
     Ok()
+}
+
+/// `MigrateError.Drift`: the `got` line `old` (key and text) changed to the `want` text `new_text`.
+fn drift_changed(from: i64, old: []u8, new_text: []u8) MigrateError {
+    var d = Detail.init("changed ")
+    for part in [old, " != ", new_text] {
+        for b in part {
+            if d.len >= DETAIL_MAX { break }
+            d.text[d.len] = b
+            d.len += 1
+        }
+    }
+    MigrateError.Drift(Drift { from: from, detail: d })
+}
+
+/// The `check T: ` or `default T.c: ` start of a constraint line (up to and including the colon and space).
+fn constraint_key(line: []u8) ?[]u8 {
+    if not (mem.starts_with(line, "check ") or mem.starts_with(line, "default ")) { return None }
+    for (i, b) in line.enumerate() {
+        if b == b':' { return line.slice(0, i +% 2) }
+    }
+    None
 }
 
 /// The first line of `want` that `got` does not have.
@@ -566,6 +602,155 @@ fn put(s: &mut String, @noescape b: []u8) db.Error!void {
 fn put_byte(s: &mut String, b: u8) db.Error!void {
     let one: [_]u8 = [b]
     put(s, &one)
+}
+
+/// The lines of `SCHEMA_SQL`, then `check T: <expr>` for each CHECK of each table and `default T.c: <expr>` for
+/// each column default, the expressions normalised by `put_normal`.
+fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
+    errdefer var out = text_of(conn, SCHEMA_SQL, &[])?
+    var tables = conn.statement(TABLES_SQL)?
+    defer tables.reset()
+    while tables.step()? {
+        let name = tables.column_text(0)?
+        let sql = tables.column_text(1)?
+        var at: usize = 0
+        while next_check(sql, &mut at) is Some(expr) {
+            put_line_start(&mut out, "check ", name, "")?
+            put_normal(&mut out, expr)?
+        }
+    }
+    var defaults = conn.statement(DEFAULTS_SQL)?
+    defer defaults.reset()
+    while defaults.step()? {
+        put_line_start(&mut out, "default ", defaults.column_text(0)?, defaults.column_text(1)?)?
+        put_normal(&mut out, defaults.column_text(2)?)?
+    }
+    Ok(out)
+}
+
+const TABLES_SQL =
+    \\SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+
+const DEFAULTS_SQL =
+    \\SELECT t.name, c.name, c.dflt_value
+    \\FROM sqlite_master t, pragma_table_info(t.name) c
+    \\WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%' AND c.dflt_value IS NOT NULL
+
+/// A new line `<kind><table>[.<column>]: `.
+fn put_line_start(out: &mut String, kind: []u8, table: []u8, column: []u8) db.Error!void {
+    put_byte(out, b'\n')?
+    put(out, kind)?
+    put(out, table)?
+    if column.len > 0 {
+        put_byte(out, b'.')?
+        put(out, column)?
+    }
+    put(out, ": ")
+}
+
+fn is_word_byte(b: u8) bool {
+    (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+fn is_space_byte(b: u8) bool { b == b' ' or b == b'\n' or b == b'\t' or b == b'\r' }
+
+fn is_quote_byte(b: u8) bool { b == b'\'' or b == b'"' or b == b'`' }
+
+/// The expression of the next `CHECK (...)` of `sql` at or after `at` (moved past it), outside quotes.
+fn next_check(sql: []u8, at: &mut usize) ?[]u8 {
+    var in_quote: u8 = 0
+    var i = *at
+    while i < sql.len {
+        let b = byte_at(sql, i)
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if is_quote_byte(b) {
+            in_quote = b
+        } else if (b == b'c' or b == b'C') and is_keyword_at(sql, i, "check") {
+            var open = i +% 5
+            while is_space_byte(byte_at(sql, open)) { open +%= 1 }
+            if byte_at(sql, open) == b'(' {
+                let end = matching_paren(sql, open)
+                *at = end +% 1
+                return sql.slice(open +% 1, end)
+            }
+        }
+        i +%= 1
+    }
+    *at = sql.len
+    None
+}
+
+/// Whether `word` (lower case) is at `sql[i..]` in any case, as a whole word.
+fn is_keyword_at(sql: []u8, i: usize, word: []u8) bool {
+    if i > 0 and is_word_byte(byte_at(sql, i -% 1)) { return false }
+    for (k, w) in word.enumerate() {
+        if lower(byte_at(sql, i +% k)) != w { return false }
+    }
+    not is_word_byte(byte_at(sql, i +% word.len))
+}
+
+/// `sql[i]`, or 0 past the end.
+fn byte_at(sql: []u8, i: usize) u8 { if sql.get(i) is Some(b) { *b } else { 0 } }
+
+fn lower(b: u8) u8 { if b >= b'A' and b <= b'Z' { b +% 32 } else { b } }
+
+/// The index of the `)` closing the `(` at `open` (the end of `sql` when unclosed), skipping quoted text.
+fn matching_paren(sql: []u8, open: usize) usize {
+    var depth: usize = 0
+    var in_quote: u8 = 0
+    var i = open
+    while i < sql.len {
+        let b = byte_at(sql, i)
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if is_quote_byte(b) {
+            in_quote = b
+        } else if b == b'(' {
+            depth +%= 1
+        } else if b == b')' {
+            depth -%= 1
+            if depth == 0 { return i }
+        }
+        i +%= 1
+    }
+    sql.len
+}
+
+fn trim_space(s: []u8) []u8 {
+    var from: usize = 0
+    var to = s.len
+    while from < to and is_space_byte(byte_at(s, from)) { from +%= 1 }
+    while to > from and is_space_byte(byte_at(s, to -% 1)) { to -%= 1 }
+    s.slice(from, to) ?? s
+}
+
+/// Appends `expr` with whitespace runs squeezed (dropped beside punctuation), keywords in lower case and
+/// redundant outer parentheses removed; quoted text is kept as written.
+fn put_normal(out: &mut String, expr: []u8) db.Error!void {
+    var e = trim_space(expr)
+    while e.len >= 2 and e[0] == b'(' and matching_paren(e, 0) == e.len - 1 {
+        e = trim_space(e.slice(1, e.len - 1) ?? e)
+    }
+    var in_quote: u8 = 0
+    var pending = false
+    var last: u8 = 0
+    for b in e {
+        if in_quote != 0 {
+            put_byte(out, b)?
+            if b == in_quote { in_quote = 0 }
+            last = b
+        } else if is_space_byte(b) {
+            pending = true
+        } else {
+            if pending and is_word_byte(last) and is_word_byte(b) { put_byte(out, b' ')? }
+            pending = false
+            if is_quote_byte(b) { in_quote = b }
+            put_byte(out, if in_quote == 0 { lower(b) } else { b })?
+            last = b
+        }
+    }
+    Ok()
 }
 
 /// The text of the first column of the first row of `sql` (bound to `params`) as an owned `String`; NULL

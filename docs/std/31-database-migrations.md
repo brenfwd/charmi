@@ -148,7 +148,8 @@ PRAGMA user_version = 3;
 
 `check_upgrades` is the test every program with a plan should have.  For each old version `v` it builds a database
 with steps 1 to `v` (and the `seeds` of those versions), migrates it, and checks that it has the schema a fresh
-database has (columns in any order, as `ADD COLUMN` appends them; foreign keys; indexes; views; triggers), that
+database has (columns in any order, as `ADD COLUMN` appends them; foreign keys; indexes; views; triggers; `CHECK`
+constraints and column defaults, compared without whitespace, keyword case or redundant outer parentheses), that
 each invariant query is true (from every version, the empty one too), that `PRAGMA integrity_check` passes, and that a second `run` changes nothing:
 
 ```charmi

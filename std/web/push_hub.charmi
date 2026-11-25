@@ -1,0 +1,1096 @@
+// std.web.push_hub: Web Push as one type (`web.Push(A)`).  It keeps the VAPID key and the subscriptions in the
+// app's SQLite database, serves the routes the page subscribes through, and sends a notification to every device of
+// an audience (`A`: the app's "who": a login, a user id, a struct), pruning the ones a push service says are gone.
+//
+//     const App = struct { pub push: web.Push([]u8), .. }
+//
+//     fn login(req: &http.Request) ?[]u8 {                    // who is asking; None: 401
+//         let who = req.header("tailscale-user-login") ?? return None
+//         if who.len == 0 { None } else { Some(who) }
+//     }
+//
+//     const ROUTES = (
+//         web.Push([]u8).routes("/api/push", login),          // GET key, POST and DELETE subscribe
+//         web.spa(DIST),
+//     )
+//
+//     var app = App { push: web.Push([]u8).open(&env, "app.db", "mailto:ops@example.com", web.PushOptions {})? }
+//     let sent = app.push.notify(who, web.Notification { title: Some("Ready"), url: Some("/orders/7") })?
+//
+// The tables are `_web_push_keys` and `_web_push_subscriptions`; an app with a std.db.migrate plan appends
+// `web.PUSH_STEPS` to it, one with none opens with `PushOptions { create_tables: true }`.  The hub has a connection
+// of its own to the database file (WAL, a busy timeout, foreign keys) and writes in short transactions: one for a
+// subscribe, one per notify (the prunes and `last_ok_at` together).  `PushTestService` (std.web.push_service) is a
+// push service on loopback for tests.
+
+import std.cli
+import std.collections.List
+import std.crypto.error.CryptoError
+import std.crypto.tls.ClientConfig
+import std.crypto.x509.Roots
+import std.db
+import std.db.migrate
+import std.db.sqlite
+import std.env.Env
+import std.fiber
+import std.fiber.JoinHandle
+import std.http
+import std.io
+import std.io.IoError
+import std.json
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.meta
+import std.meta.text
+import std.str.Str
+import std.str.String
+import std.str.fmt
+import std.sync.Mutex
+import std.time.Duration
+import std.web.push
+import std.web.push_reason
+
+/// The hub's tables, version 1: the VAPID key, and one row per device (the endpoint is unique: a browser that
+/// subscribes again, or under another login, moves its row).  `audience` has no declared type: an integer
+/// audience is stored as an INTEGER, a text one as TEXT, any other as its JSON text.
+pub const PUSH_SCHEMA_1: []u8 =
+    "CREATE TABLE _web_push_keys (name TEXT PRIMARY KEY NOT NULL, private_key TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));\nCREATE TABLE _web_push_subscriptions (id INTEGER PRIMARY KEY, audience NOT NULL, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), last_ok_at TEXT);\nCREATE INDEX _web_push_subscriptions_audience ON _web_push_subscriptions (audience);\n"
+
+/// The std.db.migrate steps that make the hub's tables, to append to an app's plan:
+/// `steps: &[Step.sql("tables", ..), web.PUSH_STEPS[0]]`.  A later version of the hub adds steps here (never
+/// edits one); the app appends each new one, in order.
+pub const PUSH_STEPS: []migrate.Step = &[migrate.Step.sql("web_push_1", PUSH_SCHEMA_1)]
+
+// The tables as `create_tables` makes them (the same DDL, made idempotent).
+const CREATE_IF_MISSING: []u8 =
+    "CREATE TABLE IF NOT EXISTS _web_push_keys (name TEXT PRIMARY KEY NOT NULL, private_key TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));\nCREATE TABLE IF NOT EXISTS _web_push_subscriptions (id INTEGER PRIMARY KEY, audience NOT NULL, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), last_ok_at TEXT);\nCREATE INDEX IF NOT EXISTS _web_push_subscriptions_audience ON _web_push_subscriptions (audience);\n"
+
+const CONNECTION_SETUP: []u8 = "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"
+const BUSY_TIMEOUT_MS: i32 = 5000
+const KEY_NAME: []u8 = "vapid"
+// `open(env, db_path, subject, options)`.
+const OPEN_ARGS: usize = 4
+const ENV_ARG: usize = 0
+const PATH_ARG: usize = 1
+const SUBJECT_ARG: usize = 2
+const OPTIONS_ARG: usize = 3
+/// The largest subscribe body (`PushSubscription.toJSON()` is about 250 bytes; an endpoint is under 1 KiB).
+pub const SUBSCRIBE_BODY_LIMIT: usize = 4096
+/// The largest unsubscribe or status body (`{"endpoint": ".."}`).
+pub const ENDPOINT_BODY_LIMIT: usize = 2048
+
+/// How a hub sends; `PushOptions {}` is the common case.
+pub const PushOptions = struct {
+    /// Each message's `TTL`, `Urgency`, `Topic`, the timeout of one send, and where push services may be.
+    pub send: push.Options = push.Options { timeout: Duration.from_secs(15) },
+    /// How many devices are sent to at once (each on a fiber of its own).
+    pub concurrency: usize = 8,
+    /// The VAPID private key (base64url scalar or PEM) from the program's settings instead of the database.
+    pub vapid_key: ?cli.Secret = None,
+    /// Make the tables when they are missing: for an app without a std.db.migrate plan (else append
+    /// `web.PUSH_STEPS` to the plan).
+    pub create_tables: bool = false,
+    /// PEM roots to trust for push services instead of the system's (`PushTestService.options()` sets its own).
+    pub roots_pem: ?[]u8 = None,
+}
+
+/// Why the hub could not do what was asked (one device failing is counted in `Sent`, not an error).
+pub const HubError = enum {
+    @from Push(push.PushError),
+    @from Db(db.Error),
+    @from(AllocError, json.WriteError) OutOfMemory,
+    /// `PushOptions.roots_pem` is not a PEM of certificates.
+    @from TlsRoots(CryptoError),
+    /// `subscribe_json`'s text is not a `PushSubscription.toJSON()`.
+    InvalidSubscription,
+    /// The tables are missing: append `web.PUSH_STEPS` to the app's std.db.migrate plan (and run it before
+    /// `open`), or open with `PushOptions { create_tables: true }`.
+    TablesMissing,
+    /// No HTTP client for the push services (the system's TLS roots could not be read).
+    NoClient,
+}
+
+/// The most kinds of failure (status and reason) a `Sent` lists; the rest are only in `failed`.
+pub const MAX_FAILURE_KINDS: usize = 4
+
+/// What a notification did.  Dropping one is a compile error (T0908): `failed` says some devices were not reached.
+/// `{}` says why: `0 of 1 delivered; 1 failed: 403 BadJwtToken (the VAPID token was refused: ..)`.
+pub const Sent = struct {
+    /// Devices whose push service took the message.
+    pub delivered: usize,
+    /// Devices that are gone (404, 410, an endpoint or keys no push can use) and were deleted.
+    pub pruned: usize,
+    /// Devices not reached this time (a timeout, a refused VAPID token, 413, 429, 5xx); they are kept.
+    pub failed: usize,
+    // The failures by kind: the first `kinds` of the array.
+    reasons: [MAX_FAILURE_KINDS]push_reason.Failure,
+    kinds: usize,
+
+    /// Why a `Sent` must be used (T0908's help).
+    pub const MUST_USE: []u8 =
+        "`failed` counts devices that did not get the notification (a push service down, a refused key): log it (`{}` of a `Sent` says why), or `_ = ` on purpose"
+
+    /// A `Sent` that reached nobody and failed nobody.
+    pub fn none() Sent {
+        let blank = push_reason.Failure {
+            status: 0,
+            reason: push_reason.FailureReason.Rejected,
+            count: 0
+        }
+        Sent { delivered: 0, pruned: 0, failed: 0, reasons: [blank] ** MAX_FAILURE_KINDS, kinds: 0 }
+    }
+
+    /// The failures grouped by status and reason (at most `MAX_FAILURE_KINDS` kinds; no endpoints in them).
+    pub fn failures(self: &Self) []push_reason.Failure {
+        self.reasons.slice(0, self.kinds) ?? &[]
+    }
+
+    // Counts one device that failed with `status` (0: no answer) and `reason`.
+    fn count_failure(self: &mut Self, status: u16, reason: push_reason.FailureReason) void {
+        self.failed +%= 1
+        for i in 0..MAX_FAILURE_KINDS {
+            if i >= self.kinds { break }
+            if self.reasons[i].status == status and self.reasons[i].reason == reason {
+                self.reasons[i].count +%= 1
+                return
+            }
+        }
+        if self.kinds < MAX_FAILURE_KINDS {
+            self.reasons[self.kinds] = push_reason.Failure {
+                status: status,
+                reason: reason,
+                count: 1
+            }
+            self.kinds +%= 1
+        }
+    }
+
+    /// `2 of 3 delivered`, then `; 1 gone` and `; 1 failed: 403 BadJwtToken (..)` when there are any.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print("{} of {} delivered", self.delivered, self.delivered +% self.pruned +% self.failed)?
+        if self.pruned > 0 { w.print("; {} gone (deleted)", self.pruned)? }
+        if self.failed > 0 {
+            w.print("; {} failed", self.failed)?
+            var sep = ": "
+            for f in self.failures() {
+                w.print("{}{}", sep, f)?
+                sep = ", "
+            }
+        }
+        Ok()
+    }
+}
+
+// One device to send to.
+const Device = struct {
+    id: i64,
+    endpoint: String,
+    keys: push.SubscriptionKeys,
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Device { id: _, endpoint, keys } = self
+        endpoint.deinit()
+        keys.deinit()
+    }
+}
+
+// What became of one send.
+const Verdict = enum { Delivered, Gone, Failed }
+
+// A device's id and what became of the send to it; for a failure the answer's status (0: none) and reason.
+const Result = struct {
+    id: i64,
+    verdict: Verdict,
+    status: u16,
+    reason: push_reason.FailureReason,
+}
+
+fn result_of(id: i64, r: push.PushError!push.Answer) Result {
+    let (verdict, status, reason) = match r {
+        Ok(a) => match a.outcome {
+            .Delivered(_) => (Verdict.Delivered, 0u16, a.reason),
+            .Gone(_) => (Verdict.Gone, 0u16, a.reason),
+            .Rejected(code) => (Verdict.Failed, code, a.reason),
+        },
+        // An endpoint or keys no push can ever use: as gone as a 410.
+        Err(push.PushError.InvalidEndpoint) => (
+            Verdict.Gone,
+            0u16,
+            push_reason.FailureReason.Rejected,
+        ),
+        Err(push.PushError.InvalidSubscriptionKey) => (
+            Verdict.Gone,
+            0u16,
+            push_reason.FailureReason.Rejected,
+        ),
+        Err(_) => (Verdict.Failed, 0u16, push_reason.FailureReason.Unreachable),
+    }
+    Result { id: id, verdict: verdict, status: status, reason: reason }
+}
+
+/// The body of `DELETE {prefix}/subscribe` and `POST {prefix}/status`.
+pub const Unsubscribe = struct {
+    pub endpoint: String,
+
+    pub const DISPOSABLE: bool = true
+    /// Every field is public, so std.json may build it (std types are opaque to it otherwise).
+    pub const JSON_FIELDS_PUBLIC: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Unsubscribe { endpoint } = self
+        endpoint.deinit()
+    }
+}
+
+/// The answer of `POST {prefix}/status`.
+pub const StatusReply = struct {
+    /// Whether the endpoint asked about is a device of the caller's audience.
+    pub subscribed: bool,
+}
+
+/// The answer of `GET {prefix}/key`.
+pub const KeyReply = struct {
+    /// The VAPID public key, base64url: the page's `applicationServerKey`.
+    pub key: []u8,
+}
+
+/// Web Push for an app whose devices belong to an audience `A` (a login `[]u8`, a user id `i64`, a struct).
+pub fn Push(comptime A: type) type {
+    return linear struct {
+        hub: Hub,
+
+        const Self = @This()
+
+        /// The hub on the SQLite database at `db_path` (the app's own file; `":memory:"` in a test), sending as
+        /// `subject` (a `mailto:` or `https:` contact for the push services).  The VAPID key is the one stored
+        /// there, made and stored on the first open, unless `options.vapid_key` gives it.
+        ///
+        /// A literal `subject` Apple's push service would refuse (`mailto:me@localhost`: it needs a domain with a dot,
+        /// not localhost or .local) is a compile error; a run-time one is `PushError.InvalidSubject`.
+        pub fn open(comptime args: ..Ast(.Expr)) Tokens {
+            if args.len == OPEN_ARGS { check_subject_literal(args[SUBJECT_ARG]) }
+            let env = args[ENV_ARG]
+            let db_path = args[PATH_ARG]
+            let subject = args[SUBJECT_ARG]
+            let options = args[OPTIONS_ARG]
+            quote { Self.open_with(($env), ($db_path), ($subject), ($options)) }
+        }
+
+        /// `open` as a plain function (no compile-time check of a literal subject).
+        pub fn open_with(
+            env: &Env,
+            db_path: []u8,
+            subject: []u8,
+            options: PushOptions,
+        ) HubError!Self {
+            Ok(Self { hub: Hub.open(env, db_path, subject, options)? })
+        }
+
+        /// The VAPID public key, base64url (the page's `applicationServerKey`; `GET {prefix}/key` answers it).
+        pub fn public_key(self: &Self, alloc: Allocator) AllocError!String {
+            self.hub.public_key(alloc)
+        }
+
+        /// Keeps `sub` as a device of `audience`: a known endpoint is updated and moves to `audience`.
+        /// `InvalidEndpoint` / `InvalidSubscriptionKey` when no push could ever reach it.
+        pub fn subscribe(self: &Self, audience: &A, sub: &push.Subscription) HubError!void {
+            defer let key = key_of(A, audience, self.hub.env.allocator())?
+            self.hub.subscribe(&key, sub)
+        }
+
+        /// `subscribe` for the JSON text a page posts (`PushSubscription.toJSON()`), checked by the hub's own policy:
+        /// `PushOptions.send.allow` (a test's `PushTestService.options()` allows its loopback devices, which
+        /// `push.Subscription.from_json` never does): `hub.subscribe_json(&who, dev.subscription.as_bytes())?`.
+        pub fn subscribe_json(self: &Self, audience: &A, text: []u8) HubError!void {
+            defer let sub = decode_subscription(self.hub.env.allocator(), text)?
+            self.subscribe(audience, &sub)
+        }
+
+        /// Forgets the device at `endpoint` if it belongs to `audience`; whether there was one.
+        pub fn unsubscribe(self: &Self, audience: &A, endpoint: []u8) HubError!bool {
+            defer let key = key_of(A, audience, self.hub.env.allocator())?
+            self.hub.unsubscribe(&key, endpoint)
+        }
+
+        /// Whether the device at `endpoint` belongs to `audience`.
+        pub fn is_subscribed(self: &Self, audience: &A, endpoint: []u8) HubError!bool {
+            defer let key = key_of(A, audience, self.hub.env.allocator())?
+            self.hub.is_subscribed(&key, endpoint)
+        }
+
+        /// How many devices `audience` has.
+        pub fn devices(self: &Self, audience: &A) HubError!usize {
+            defer let key = key_of(A, audience, self.hub.env.allocator())?
+            self.hub.devices(&key)
+        }
+
+        /// Sends `note` to every device of `audience`: `hub.notify(login, web.Notification { title: Some("Hi") })`.
+        /// A literal `url` of another origin, or literal texts too long for one push, are compile errors.
+        pub fn notify(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+            comptime if args.len != 2 {
+                @compile_error_at(
+                    @caller_span(),
+                    "`hub.notify(audience, note)` takes the audience and the notification",
+                )
+            }
+            check_note_literal(args[1])
+            let audience = args[0]
+            let note = args[1]
+            quote { ($self).notify_to(&($audience), &($note)) }
+        }
+
+        /// Sends `note` to every device: `hub.notify_all(web.Notification { title: Some("Maintenance at 9") })`.
+        pub fn notify_all(comptime self: Ast(.Expr), comptime args: ..Ast(.Expr)) Tokens {
+            comptime if args.len != 1 {
+                @compile_error_at(@caller_span(), "`hub.notify_all(note)` takes the notification")
+            }
+            check_note_literal(args[0])
+            let note = args[0]
+            quote { ($self).notify_everyone(&($note)) }
+        }
+
+        /// `notify` as a plain method (no compile-time check of a literal note).
+        pub fn notify_to(self: &Self, audience: &A, note: &push.Notification) HubError!Sent {
+            defer let key = key_of(A, audience, self.hub.env.allocator())?
+            self.hub.send_note(Some(&key), note)
+        }
+
+        /// `notify_all` as a plain method.
+        pub fn notify_everyone(self: &Self, note: &push.Notification) HubError!Sent {
+            self.hub.send_note(None, note)
+        }
+
+        /// The routes the page subscribes through (the contract std.web's push client uses):
+        ///
+        /// * `GET {prefix}/key`: `{"key": "<VAPID public key, base64url>"}`;
+        /// * `POST {prefix}/subscribe`, body `PushSubscription.toJSON()`: 204, the device kept for the
+        ///   audience (moved to it when another one had it);
+        /// * `DELETE {prefix}/subscribe`, body `{"endpoint": ".."}`: 204, the device forgotten;
+        /// * `POST {prefix}/status`, body `{"endpoint": ".."}`: `{"subscribed": true}` when that device is the
+        ///   caller's (the page's `state()` asks it about the browser's own subscription).
+        ///
+        /// `audience_of(req)` (or `audience_of(app, req)`, with the server's state first, to share the app's own
+        /// request checks: an allowed `Host`, a session) names who is asking; None is 401.  The routes that change
+        /// or ask about a subscription answer 403 to a cross-site request (`Sec-Fetch-Site: cross-site` or
+        /// `same-site`, or an `Origin` that is not the request's `Host`).  The hub is the field of type
+        /// `web.Push(A)` of the server's state.  Put the result in the route tuple as it is:
+        /// `(web.Push(A).routes("/api/push", who), ..)`.
+        pub fn routes(comptime F: type, comptime prefix: []u8, comptime audience_of: F) (
+            http.server.Route(Handler(Self, A, F, audience_of, Verb.Key)),
+            http.server.Route(Handler(Self, A, F, audience_of, Verb.Subscribe)),
+            http.server.Route(Handler(Self, A, F, audience_of, Verb.Unsubscribe)),
+            http.server.Route(Handler(Self, A, F, audience_of, Verb.Status)),
+        ) {
+            comptime check_audience_of(A, F)
+            const R = Routing(Self, A, F, audience_of)
+            const SUBSCRIBE = text.concat(prefix, "/subscribe")
+            (
+                R.route(Verb.Key, "GET", text.concat(prefix, "/key"), None),
+                R.route(Verb.Subscribe, "POST", SUBSCRIBE, Some(SUBSCRIBE_BODY_LIMIT)),
+                R.route(Verb.Unsubscribe, "DELETE", SUBSCRIBE, Some(ENDPOINT_BODY_LIMIT)),
+                R.route(
+                    Verb.Status,
+                    "POST",
+                    text.concat(prefix, "/status"),
+                    Some(ENDPOINT_BODY_LIMIT),
+                ),
+            )
+        }
+
+        pub fn deinit(self: Self) void {
+            let Self { hub } = self
+            hub.deinit()
+        }
+    }
+}
+
+// An audience as the database keeps it: an integer, or text (a JSON text for a struct).
+const Key = struct {
+    int: ?i64,
+    text: List(u8),
+
+    pub const DISPOSABLE: bool = true
+
+    pub fn deinit(self: Self) void {
+        let Key { int: _, text } = self
+        text.deinit()
+    }
+
+    // Binds the key to parameter `i`.
+    fn bind(self: &Self, st: &mut sqlite.Stmt, i: i32) db.Error!void {
+        match self.int {
+            Some(n) => st.bind_int(i, n),
+            None => st.bind_text(i, self.text.as_slice()),
+        }
+    }
+}
+
+// The key of the audience `a`: an integer as an INTEGER (past i64: its decimal text), text as TEXT, anything else
+// as its JSON text.
+fn key_of(comptime A: type, a: &A, alloc: Allocator) HubError!Key {
+    errdefer var text = List(u8).init(alloc)
+    comptime if A.kind_of == .Int {
+        if i64.try_from(*a) is Some(n) { return Ok(Key { int: Some(n), text: text }) }
+        defer let t = fmt("{}", *a).to_string(alloc)?
+        text.extend_from_slice(t.as_bytes())?
+    } else if A == []u8 {
+        text.extend_from_slice(*a)?
+    } else if A == String or A == Str {
+        text.extend_from_slice(a.as_bytes())?
+    } else {
+        text.deinit()
+        return Ok(Key { int: None, text: json.to_bytes(A, alloc, a)? })
+    }
+    Ok(Key { int: None, text: text })
+}
+
+// The hub itself, for an audience already a `Key`.
+const Hub = linear struct {
+    env: &Env,
+    conn: Mutex(sqlite.Conn),
+    sender: push.Sender,
+    options: PushOptions,
+
+    fn open(env: &Env, db_path: []u8, subject: []u8, options: PushOptions) HubError!Hub {
+        let alloc = env.allocator()
+        errdefer var conn = sqlite.Conn.open(alloc, db_path)?
+        conn.set_busy_timeout(BUSY_TIMEOUT_MS)?
+        conn.exec(CONNECTION_SETUP)?
+        if options.create_tables { conn.exec(CREATE_IF_MISSING)? }
+        let tables = conn.scalar(
+            i64,
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('_web_push_keys', '_web_push_subscriptions')",
+            &[],
+        )?
+        if tables != 2 { return Err(HubError.TablesMissing) }
+        push.check_subject(subject)?
+        let keys = match options.vapid_key {
+            Some(secret) => key_of_text(secret.expose())?,
+            None => stored_key(env, &mut conn)?,
+        }
+        let client = match client_of(env, options.roots_pem) {
+            Ok(c) => c,
+            Err(e) => {
+                keys.deinit()
+                return Err(e)
+            },
+        }
+        Ok(Hub {
+            env: env,
+            conn: Mutex(sqlite.Conn).init(conn),
+            sender: push.Sender.init_client(env, keys, subject, client),
+            options: options
+        })
+    }
+
+    fn public_key(self: &Self, alloc: Allocator) AllocError!String {
+        self.sender.keys().public_key(alloc)
+    }
+
+    fn subscribe(self: &Self, key: &Key, sub: &push.Subscription) HubError!void {
+        push.check_endpoint(
+            self.env.allocator(),
+            sub.endpoint.as_bytes(),
+            &self.options.send.allow,
+        )?
+        sub.keys.check()?
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        var st = g
+            .get_mut()
+            .statement(
+                "INSERT INTO _web_push_subscriptions (audience, endpoint, p256dh, auth) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (endpoint) DO UPDATE SET audience = excluded.audience, p256dh = excluded.p256dh, auth = excluded.auth",
+            )?
+        defer st.reset()
+        key.bind(&mut st, 1)?
+        st.bind_text(2, sub.endpoint.as_bytes())?
+        st.bind_text(3, sub.keys.p256dh.as_bytes())?
+        st.bind_text(4, sub.keys.auth.as_bytes())?
+        while st.step()? {}
+        Ok()
+    }
+
+    fn unsubscribe(self: &Self, key: &Key, endpoint: []u8) HubError!bool {
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        let conn = g.get_mut()
+        var st = conn.statement(
+            "DELETE FROM _web_push_subscriptions WHERE endpoint = ?1 AND audience = ?2",
+        )?
+        defer st.reset()
+        st.bind_text(1, endpoint)?
+        key.bind(&mut st, 2)?
+        while st.step()? {}
+        Ok(conn.changes() > 0)
+    }
+
+    fn is_subscribed(self: &Self, key: &Key, endpoint: []u8) HubError!bool {
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        var st = g
+            .get_mut()
+            .statement(
+                "SELECT 1 FROM _web_push_subscriptions WHERE endpoint = ?1 AND audience = ?2",
+            )?
+        defer st.reset()
+        st.bind_text(1, endpoint)?
+        key.bind(&mut st, 2)?
+        Ok(st.step()?)
+    }
+
+    fn devices(self: &Self, key: &Key) HubError!usize {
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        var st = g
+            .get_mut()
+            .statement("SELECT count(*) FROM _web_push_subscriptions WHERE audience = ?1")?
+        defer st.reset()
+        key.bind(&mut st, 1)?
+        if not st.step()? { return Ok(0) }
+        Ok(usize.try_from(st.column_int(0)) ?? 0)
+    }
+
+    // Sends `note` to the devices of `key` (None: every device), then records what became of each.
+    fn send_note(self: &Self, key: ?&Key, note: &push.Notification) HubError!Sent {
+        let alloc = self.env.allocator()
+        defer let payload = note.to_json(alloc)?
+        if payload.len() > push.MAX_PAYLOAD {
+            return Err(HubError.Push(push.PushError.PayloadTooLarge))
+        }
+        defer let devices = self.load(key)?
+        defer var results = List(Result).init(alloc)
+        self.send_all(devices.as_slice(), payload.as_slice(), &mut results)?
+        var sent = Sent.none()
+        for r in results.iter() {
+            match r.verdict {
+                .Delivered => { sent.delivered +%= 1 },
+                .Gone => { sent.pruned +%= 1 },
+                .Failed => { sent.count_failure(r.status, r.reason) },
+            }
+        }
+        self.record(results.as_slice())?
+        Ok(sent)
+    }
+
+    // The devices of `key` (None: every device).
+    fn load(self: &Self, key: ?&Key) HubError!List(Device) {
+        let alloc = self.env.allocator()
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        let conn = g.get_mut()
+        var st = match key {
+            Some(k) => {
+                var s = conn.statement(
+                    "SELECT id, endpoint, p256dh, auth FROM _web_push_subscriptions WHERE audience = ?1 ORDER BY id",
+                )?
+                if k.bind(&mut s, 1) is Err(e) {
+                    s.reset()
+                    return Err(HubError.Db(e))
+                }
+                s
+            },
+            None => conn.statement(
+                "SELECT id, endpoint, p256dh, auth FROM _web_push_subscriptions ORDER BY id",
+            )?,
+        }
+        defer st.reset()
+        errdefer var out = List(Device).init(alloc)
+        while st.step()? {
+            let id = st.column_int(0)
+            let endpoint_text = Str.from_ascii(st.column_text(1)?) ?? continue
+            let point = st.column_text(2)?
+            let secret = st.column_text(3)?
+            // A row whose keys no push can use is skipped (subscribe refuses such keys).
+            let keys = push.SubscriptionKeys.init(alloc, point, secret).ok() ?? continue
+            let endpoint = match String.from(alloc, endpoint_text) {
+                Ok(s) => s,
+                Err(e) => {
+                    keys.deinit()
+                    return Err(HubError.OutOfMemory)
+                },
+            }
+            if out.try_push(Device { id: id, endpoint: endpoint, keys: keys }) is Err((e, lost)) {
+                lost.deinit()
+                return Err(HubError.OutOfMemory)
+            }
+        }
+        Ok(out)
+    }
+
+    // Sends `payload` to each device, `options.concurrency` at a time, each on a fiber of its own (inline when no
+    // fiber can be had: off the fibers, or out of memory).
+    fn send_all(
+        self: &Self,
+        devices: []Device,
+        payload: []u8,
+        results: &mut List(Result),
+    ) AllocError!void {
+        let sender = &self.sender
+        let opts = self.options.send
+        let wave = if self.options.concurrency == 0 { 1 } else { self.options.concurrency }
+        var start: usize = 0
+        while start < devices.len {
+            let end = if devices.len - start > wave { start + wave } else { devices.len }
+            var running = List(JoinHandle(Result)).init(self.env.allocator())
+            var lost = false
+            for dev in devices.slice(start, end) ?? &[] {
+                let one = fn |sender, dev, payload, opts| () Result {
+                    result_of(
+                        dev.id,
+                        sender.send_to_answer(dev.endpoint.as_bytes(), &dev.keys, payload, opts),
+                    )
+                }
+                let done = match fiber.spawn(http.server.CONN_STACK, one) {
+                    Ok(h) => match running.try_push(h) {
+                        Ok(_) => None,
+                        Err((_, h)) => Some(h.join()),
+                    },
+                    Err((_, f)) => Some(f()),
+                }
+                if done is Some(r) {
+                    if results.push(r).is_err() { lost = true }
+                }
+            }
+            let rest = for h in running.drain() {
+                if results.push(h.join()).is_err() { lost = true }
+            }
+            rest.free_empty()
+            if lost { return Err(AllocError.OutOfMemory) }
+            start = end
+        }
+        Ok()
+    }
+
+    // Deletes the gone devices and stamps the reached ones, in one transaction.
+    fn record(self: &Self, results: []Result) HubError!void {
+        defer var sql = List(u8).init(self.env.allocator())
+        sql.extend_from_slice("BEGIN;")?
+        put_ids(
+            &mut sql,
+            "DELETE FROM _web_push_subscriptions WHERE id IN (",
+            results,
+            Verdict.Gone,
+        )?
+        put_ids(
+            &mut sql,
+            "UPDATE _web_push_subscriptions SET last_ok_at = datetime('now') WHERE id IN (",
+            results,
+            Verdict.Delivered,
+        )?
+        sql.extend_from_slice("COMMIT;")?
+        if sql.len() == "BEGIN;COMMIT;".len { return Ok() }
+        defer var g = fiber.lock(sqlite.Conn, &self.conn)
+        let conn = g.get_mut()
+        if conn.exec(sql.as_slice()) is Err(e) {
+            _ = conn.exec("ROLLBACK;")
+            return Err(HubError.Db(e))
+        }
+        Ok()
+    }
+
+    fn deinit(self: Self) void {
+        let Hub { env: _, conn, sender, options: _ } = self
+        sender.deinit()
+        conn.into_inner().close()
+    }
+}
+
+// Routes of the hub `Self` (audiences `A`, audience function `audience_of`): `route(verb, method, pattern, limit)`.
+fn Routing(comptime Self: type, comptime A: type, comptime F: type, comptime audience_of: F) type {
+    struct {
+        pub fn route(
+            comptime verb: Verb,
+            comptime method: []u8,
+            comptime pattern: []u8,
+            limit: ?usize,
+        ) http.server.Route(Handler(Self, A, F, audience_of, verb)) {
+            route_of(Handler(Self, A, F, audience_of, verb), method, pattern, limit)
+        }
+    }
+}
+
+// Which of the four routes a handler serves.
+const Verb = enum { Key, Subscribe, Unsubscribe, Status }
+
+fn route_of(
+    comptime H: type,
+    comptime method: []u8,
+    comptime pattern: []u8,
+    limit: ?usize,
+) http.server.Route(H) {
+    let r = http.server.route(H, method, pattern, H {})
+    match limit {
+        Some(n) => r.max_body(n),
+        None => r,
+    }
+}
+
+// The handler of one hub route, generic in the server's state `S` (std.http.server's `serve`): it finds the
+// `Hub` field of `S`, asks `audience_of` who is asking, and answers.
+fn Handler(
+    comptime Hub: type,
+    comptime A: type,
+    comptime F: type,
+    comptime audience_of: F,
+    comptime verb: Verb,
+) type {
+    return struct {
+        pub fn serve(
+            comptime S: type,
+            state: &S,
+            req: &http.Request,
+            res: &mut http.Response,
+        ) http.HttpError!void {
+            const field = hub_field(S, Hub)
+            let hub: &Hub = &@field(*state, field)
+            // A subscription change or question is never legitimately cross-site (CSRF): refused before anything.
+            comptime if verb != Verb.Key {
+                if not same_origin(req) { return Err(http.HttpError.Forbidden) }
+            }
+            let asked = comptime if F.params.fields.len == 1 {
+                audience_of(req)
+            } else {
+                audience_of(state, req)
+            }
+            let who = asked ?? return Err(http.HttpError.Unauthorized)
+            comptime if verb == Verb.Key {
+                let key = hub.public_key(req.allocator()).map_err(internal)?
+                res.json(KeyReply, &KeyReply { key: key.as_bytes() })
+                key.deinit()
+            } else if verb == Verb.Subscribe {
+                defer let sub = req.json(push.Subscription)?
+                hub.subscribe(&who, &sub).map_err(refused)?
+                _ = res.status(204)
+            } else if verb == Verb.Unsubscribe {
+                defer let body = req.json(Unsubscribe)?
+                _ = hub.unsubscribe(&who, body.endpoint.as_bytes()).map_err(refused)?
+                _ = res.status(204)
+            } else {
+                defer let body = req.json(Unsubscribe)?
+                let on = hub.is_subscribed(&who, body.endpoint.as_bytes()).map_err(refused)?
+                res.json(StatusReply, &StatusReply { subscribed: on })
+            }
+            Ok()
+        }
+    }
+}
+
+fn internal(_: AllocError) http.HttpError { http.HttpError.Internal }
+
+// A subscription no push can reach is the page's fault (400); anything else is the server's.
+fn refused(e: HubError) http.HttpError {
+    match e {
+        HubError.Push(push.PushError.InvalidEndpoint) => http.HttpError.BadRequest,
+        HubError.Push(push.PushError.InvalidSubscriptionKey) => http.HttpError.BadRequest,
+        _ => http.HttpError.Internal,
+    }
+}
+
+// The name of the field of type `Hub` in the server state `S`; a compile error without exactly one.
+fn hub_field(comptime S: type, comptime Hub: type) []u8 {
+    const name = find_field(S, Hub)
+    comptime if name.len == 0 {
+        comptime @compile_error_at(
+            @caller_span(),
+            text.concat(
+                text.concat("std.web: the server state `", text.name(S)),
+                "` has no field of the push hub's type, which its push routes use",
+            ),
+            text.concat(
+                text.concat("add `pub push: ", text.name(Hub)),
+                "` to it, made by `.open(..)`",
+            ),
+        )
+    }
+    name
+}
+
+fn find_field(comptime S: type, comptime T: type) []u8 {
+    comptime if S.kind_of != .Struct { return "" }
+    comptime for f in S.fields { if f.ty == T { return f.name } }
+    ""
+}
+
+fn check_audience_of(comptime A: type, comptime F: type) void {
+    const fits = takes_request(A, F)
+    comptime if not fits {
+        comptime @compile_error_at(
+            @caller_span(),
+            "std.web: `routes(prefix, audience_of)` takes who is asking from the request",
+            text.concat(
+                text.concat("`fn audience_of(req: &http.Request) ?", text.name(A)),
+                "`, or with the server's state first: `fn audience_of(app: &App, req: &http.Request) ?..` (None answers 401)",
+            ),
+        )
+    }
+}
+
+// Is `F` a `fn(&http.Request) ?A` or a `fn(&S, &http.Request) ?A`?  (`S` is checked where the routes are served.)
+fn takes_request(comptime A: type, comptime F: type) bool {
+    comptime if F.kind_of != .Fn { return false }
+    const n = F.params.fields.len
+    comptime if n != 1 and n != 2 { return false }
+    comptime if n == 2 and F.params.fields[0].ty.kind_of != .Ref { return false }
+    comptime { F.params.fields[n - 1].ty == &http.Request and F.result == ?A }
+}
+
+// Whether a request comes from a page of the app's own origin: `Sec-Fetch-Site` (every current browser sends it)
+// says `same-origin` or `none` (typed, a bookmark); without it, an `Origin` (when sent) names the request's `Host`.
+// A client that is not a browser sends neither and passes.
+fn same_origin(req: &http.Request) bool {
+    if req.header("sec-fetch-site") is Some(site) { return site == "same-origin" or site == "none" }
+    let origin = req.header("origin") ?? return true
+    let host = req.header("host") ?? return false
+    let rest = if mem.starts_with(u8, origin, "https://") {
+        origin.slice(8, origin.len) ?? ""
+    } else if mem.starts_with(u8, origin, "http://") {
+        origin.slice(7, origin.len) ?? ""
+    } else {
+        return false
+    }
+    http.parse.eq_ignore_case(rest, host)
+}
+
+// Appends `head` then the ids of the results with `verdict`, then `);`; nothing when there are none.
+fn put_ids(sql: &mut List(u8), head: []u8, results: []Result, verdict: Verdict) AllocError!void {
+    var first = true
+    for r in results {
+        if r.verdict != verdict { continue }
+        sql.extend_from_slice(if first { head } else { "," })?
+        first = false
+        defer let n = fmt("{}", r.id).to_string(sql.alloc)?
+        sql.extend_from_slice(n.as_bytes())?
+    }
+    if not first { sql.extend_from_slice(");")? }
+    Ok()
+}
+
+// The VAPID key in `text`: a PEM, or the base64url scalar.
+fn key_of_text(t: []u8) push.PushError!push.VapidKeys {
+    if mem.starts_with(u8, t, "-----BEGIN") {
+        push.VapidKeys.from_pem(t)
+    } else {
+        push.VapidKeys.from_private_key(t)
+    }
+}
+
+// The stored key, or a new one, stored (another process opening at the same time may win: its key is used).
+fn stored_key(env: &Env, conn: &mut sqlite.Conn) HubError!push.VapidKeys {
+    if read_key(conn)? is Some(k) { return Ok(k) }
+    let made = push.VapidKeys.generate(env.random())?
+    let text = made.private_key(env.allocator())
+    made.deinit()
+    defer let secret = text?
+    _ = conn.run("INSERT OR IGNORE INTO _web_push_keys (name, private_key) VALUES (?, ?)", &[
+        db.Value.Text(KEY_NAME),
+        db.Value.Text(secret.expose()),
+    ])?
+    match read_key(conn)? {
+        Some(k) => Ok(k),
+        None => Err(HubError.TablesMissing),
+    }
+}
+
+fn read_key(conn: &mut sqlite.Conn) HubError!?push.VapidKeys {
+    var st = conn.statement("SELECT private_key FROM _web_push_keys WHERE name = ?1")?
+    defer st.reset()
+    st.bind_text(1, KEY_NAME)?
+    if not st.step()? { return Ok(None) }
+    Ok(Some(key_of_text(st.column_text(0)?)?))
+}
+
+fn client_of(env: &Env, roots_pem: ?[]u8) HubError!http.Client {
+    let pem = roots_pem ?? return http.Client.init(env).map_err(no_client)
+    let roots = Roots.from_pem(pem)?
+    Ok(http.Client.init_tls(env, ClientConfig.builder(env.allocator()).roots(roots).build()?))
+}
+
+fn no_client(_: http.FetchError) HubError { HubError.NoClient }
+
+// ---- compile-time checks of a literal notification ------------------------------------------------------------
+
+// A `web.Notification { .. }` literal written in the call: its literal `url` must be a path of the app's origin,
+// and its literal texts must fit one push.  A note in a variable is checked when it is sent.
+fn check_note_literal(comptime note: Ast(.Expr)) void {
+    var literal_bytes: usize = 0
+    for t in note.to_tokens() {
+        match t {
+            .Group(g) => { literal_bytes += check_fields(g.tokens) },
+            .Token(_) => {},
+        }
+    }
+    // `{` `}` and each field's `"name":` and quotes are at least this much more.
+    if literal_bytes > push.MAX_PAYLOAD {
+        @compile_error_at(
+            note.span,
+            "this notification's texts are longer than one push can carry (3,993 bytes of JSON)",
+            "shorten the body; a long text belongs on the page the notification opens (`url`)",
+        )
+    }
+}
+
+// The subscription in `text` (`PushSubscription.toJSON()`), not checked against any endpoint policy.
+fn decode_subscription(alloc: Allocator, text: []u8) HubError!push.Subscription {
+    match json.decode_text(push.Subscription, alloc, text) {
+        Ok(sub) => Ok(sub),
+        Err(_) => Err(HubError.InvalidSubscription),
+    }
+}
+
+// A string literal `subject` in the call must be one push services accept (`push.subject_problem`).
+fn check_subject_literal(comptime subject: Ast(.Expr)) void {
+    for t in subject.to_tokens() {
+        match t {
+            .Token(lit) => {
+                if lit.kind == .Str {
+                    let value = lit.text.slice(1, lit.text.len -% 1) ?? ""
+                    if push_reason.subject_problem(value) is Some(why) {
+                        @compile_error_at(
+                            lit.span,
+                            "this VAPID subject would be refused by push services",
+                            why,
+                        )
+                    }
+                }
+            },
+            .Group(_) => {},
+        }
+    }
+}
+
+// The fields of a struct literal's braces: checks a literal `url`; the bytes of the literal texts.
+fn check_fields(comptime fields: Tokens) usize {
+    var bytes: usize = 0
+    var name: []u8 = ""
+    var after_colon = false
+    for t in fields {
+        match t {
+            .Token(tok) => {
+                if tok.kind == .Ident and not after_colon { name = tok.text }
+                if tok.text == ":" { after_colon = true }
+                if tok.text == "," { after_colon = false }
+            },
+            .Group(g) => {
+                if after_colon {
+                    for inner in g.tokens {
+                        if inner is .Token(lit) and lit.kind == .Str {
+                            let value = lit.text.slice(1, lit.text.len -% 1) ?? ""
+                            bytes += value.len + name.len + 6
+                            if name == "url" and not push.is_own_path(value) {
+                                @compile_error_at(
+                                    lit.span,
+                                    "a notification's `url` is a path of the app's own origin",
+                                    "write a path such as \"/inbox?id=7\": a notification must not open a page it does not seem to come from",
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    bytes
+}
+
+// ---- tests ------------------------------------------------------------------------------------------------------
+
+import std.testing
+
+const TEST_SUBJECT: []u8 = "mailto:ops@example.com"
+
+fn test_subscription(alloc: Allocator, endpoint_id: u32) !push.Subscription {
+    defer let text = fmt(
+        "{{\"endpoint\":\"https://fcm.googleapis.com/fcm/send/{}\",\"keys\":{{\"p256dh\":\"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4\",\"auth\":\"BTBZMqHH6r4Tts7J_aSIgg\"}}}}",
+        endpoint_id,
+    ).to_string(alloc)?
+    push.Subscription.from_json(alloc, text.as_bytes())
+}
+
+test "without its tables the hub refuses to open, unless asked to make them" (env: Env) {
+    defer env.finish()
+    match Push([]u8).open(&env, ":memory:", TEST_SUBJECT, PushOptions {}) {
+        Ok(hub) => {
+            hub.deinit()
+            return Err(testing.fail("opened without tables"))
+        },
+        Err(e) => testing.expect(e is .TablesMissing)?,
+    }
+    let hub = Push([]u8).open(&env, ":memory:", TEST_SUBJECT, PushOptions { create_tables: true })?
+    hub.deinit()
+}
+
+test "web.PUSH_STEPS make the same tables as create_tables" (alloc: Allocator) {
+    defer var planned = sqlite.Conn.open(alloc, ":memory:")?
+    defer var made = sqlite.Conn.open(alloc, ":memory:")?
+    let plan = migrate.Plan { steps: PUSH_STEPS, objects: "" }
+    _ = plan.run(&mut planned)?
+    made.exec(CREATE_IF_MISSING)?
+    migrate.compare_schemas(&mut planned, &mut made)?
+}
+
+test "an audience of any type: devices move to the audience that subscribes them last" (env: Env) {
+    defer env.finish()
+    let alloc = env.allocator()
+    const Team = struct { pub org: u32, pub name: []u8 }
+    defer let by_id = Push(i64).open(&env, ":memory:", TEST_SUBJECT, PushOptions {
+        create_tables: true
+    })?
+    let by_team = Push(Team).open(&env, ":memory:", TEST_SUBJECT, PushOptions {
+        create_tables: true
+    })?
+    defer by_team.deinit()
+    defer let one = test_subscription(alloc, 1)?
+    defer let two = test_subscription(alloc, 2)?
+    by_id.subscribe(&7, &one)?
+    by_id.subscribe(&7, &two)?
+    testing.expect_eq(usize, 2, by_id.devices(&7)?)?
+    by_id.subscribe(&8, &two)?
+    testing.expect_eq(usize, 1, by_id.devices(&7)?)?
+    testing.expect_eq(usize, 1, by_id.devices(&8)?)?
+    testing.expect(not by_id.unsubscribe(&7, two.endpoint.as_bytes())?)?  // not 7's device
+    testing.expect(by_id.unsubscribe(&8, two.endpoint.as_bytes())?)?
+    let red = Team { org: 1, name: "red" }
+    by_team.subscribe(&red, &one)?
+    testing.expect_eq(usize, 1, by_team.devices(&red)?)?
+    testing.expect_eq(usize, 0, by_team.devices(&Team { org: 2, name: "red" })?)?
+    defer let key = by_id.public_key(alloc)?
+    testing.expect_eq(usize, 87, key.as_bytes().len)?
+}
+
+test "a VAPID key from the settings (`PushOptions.vapid_key`) reads as PEM or as the base64url scalar" (
+    alloc: Allocator,
+) {
+    let pem =
+        "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQUJDREVGR0hJSktM\nTU5PUFFSU1RVVldYWVpbXF1eX2ChRANCAAQmHvvTVQzwaO8BPtc2a6MvXW/lV7Sy\nq86K3ljLoWilXheIoLKaVqar7ECEwMlr09y8prUH812+qemFcIR52L3J\n-----END PRIVATE KEY-----\n"
+    let public =
+        "BCYe-9NVDPBo7wE-1zZroy9db-VXtLKrzoreWMuhaKVeF4igsppWpqvsQITAyWvT3LymtQfzXb6p6YVwhHnYvck"
+    for text in [pem, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A"] {
+        defer let keys = key_of_text(text)?
+        defer let key = keys.public_key(alloc)?
+        testing.expect_eq([]u8, public, key.as_bytes())?
+    }
+}
+
+const RouteState = struct { pub push: Push([]u8) }
+
+fn request_only(req: &http.Request) ?[]u8 { req.header("x-login") }
+
+fn with_state(state: &RouteState, req: &http.Request) ?[]u8 { req.header("x-login") }
+
+test "the routes compile in a const route tuple with either form of audience_of" {
+    const ONLY_REQUEST = (Push([]u8).routes("/api/push", request_only),)
+    const STATE_FIRST = (Push([]u8).routes("/api/push", with_state),)
+    let _ = ONLY_REQUEST
+    let _ = STATE_FIRST
+}
+
+test "a hub error composes with std.http's in one inferred error set" (env: Env) {
+    defer env.finish()
+    testing.expect(composed(&env).is_ok())?
+}
+
+fn composed(env: &Env) !void {
+    let client = http.Client.init(env)?
+    client.deinit()
+    let hub = Push([]u8).open(env, ":memory:", TEST_SUBJECT, PushOptions { create_tables: true })?
+    hub.deinit()
+    Ok()
+}

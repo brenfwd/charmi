@@ -91,7 +91,10 @@ LEFT JOIN, an aggregate, a scalar subquery.
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
 writes NULL; `coalesce($quantity, 1)` takes a `?f64`.  A text parameter takes a `[]u8`, a `String` or a
 reference to one (`?` of one where NULL fits), so a JSON-decoded body binds as it is: `$body.name` with
-`name: String`.  A blob parameter takes a `[]u8` or a `List(u8)`:
+`name: String`.  `IN $ids` binds a list: a slice, array or `List` of the left side's type (`String`s for a text
+column), as one JSON array that `json_each` reads, so the statement is prepared once whatever the length
+(`WHERE id IN $ids` renders `"id" IN (SELECT value FROM json_each(?1))`; an empty list matches nothing).  A blob
+parameter takes a `[]u8` or a `List(u8)`:
 
 ```charmi
 let set = db.exec { UPDATE receipts SET image = $bytes, image_type = $kind WHERE id = $id }?
@@ -137,10 +140,30 @@ const ProductRow = struct { pub id: i64, pub name: String, pub upc: ?String }
 defer let rows = db.query_as(ProductRow, { SELECT id, name, upc FROM products ORDER BY id })?
 ```
 
+A text column also fills a field that is an enum (by variant name: `'active'` is `Status.active`) or anything
+`std.json` decodes (a struct, `List(T)`, `Map(String, V)`, a tuple), from the JSON the column holds: what
+`json_object(..)`, `json_group_array(..)` or a JSON column give.  So the API's wire type can be the row type,
+nested parts and all, and `Rows(Row)` encodes as a JSON array:
+
+```charmi
+const Stock = struct { pub left: f64, pub unit: String }
+const Item = struct { pub id: i32, pub name: String, pub status: Status, pub stock: Stock, pub tags: List(String) }
+
+defer let rows = db.query_as(Item, {
+    SELECT id, name, status, json_object("left", quantity, "unit", unit) AS stock, coalesce(tags, "[]") AS tags
+    FROM items WHERE status = "active"
+})?
+res.json(orm.Rows(Item), &rows)   // [{"id":1,"name":"Milk","status":"active","stock":{..},"tags":[..]}, ..]
+```
+
+Text that is not a variant's name or JSON that is not the field's type is `DbError.Mismatch` for that row.
+
 ## Partial updates: `$patch.field ?? column`
 
 A PATCH body sets the fields it names and keeps the others.  Write the body as a struct of `?` fields, one `?`
 more than the column: `None` keeps the column, `Some(x)` sets it, and for a nullable column `Some(None)` sets NULL.
+`std.json` decodes a JSON merge patch into exactly that (a `??T` field: absent is `None`, `null` is
+`Some(None)`), so `let patch = req.json(ItemPatch)?` and the one UPDATE below are the whole handler.
 
 ```charmi
 const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }
