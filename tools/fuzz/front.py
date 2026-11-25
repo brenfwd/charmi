@@ -39,9 +39,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 
 CORPUS_DIRS = ("tests/run", "docs/by-example", "examples")
-# Per-child limits.  The timeout stops a hang; the address-space cap is wide because charmc reserves a large
+# Per-child limits.  The timeout only stops a hang: a slow answer under machine load (gates run at load 40-100) is
+# not a finding, so it is far above any loaded run.  The address-space cap is wide because charmc reserves a large
 # stack for its pipeline thread up front -- the memory slice (`./x run --`) is what bounds resident memory.
-CHILD_TIMEOUT = 30.0
+CHILD_TIMEOUT = 600.0
 CHILD_MEMORY = 64 << 30
 # The exit status `charmc check` gives after an internal error (diagnostics.exit_status).
 EXIT_INTERNAL = 2
@@ -359,26 +360,27 @@ class Lsp:
     """One long-lived `charmc lsp --stdio`; each input is opened as a new document, its diagnostics awaited and its
     document symbols requested.  A dead or silent server is a finding, and a fresh server takes its place."""
 
-    TIMEOUT = 30.0
+    TIMEOUT = 600.0  # hang-only, like CHILD_TIMEOUT
 
-    def __init__(self, binary: str):
+    def __init__(self, binary: str, timeout: float | None = None):
         self.binary = binary
+        self.TIMEOUT = timeout if timeout is not None else self.TIMEOUT
         self.client = None
         self.n = 0
 
     def _start(self):
         from tests.lsp.lsp_client import LspClient
         self.client = LspClient(argv=[self.binary, "lsp", "--stdio"])
-        self.client.initialize()
+        self.client.initialize(timeout=self.TIMEOUT)
 
     def probe(self, text: str) -> tuple[str, str] | None:
         from tests.lsp.lsp_client import ResponseError, uri_for
-        if self.client is None:
-            self._start()
         self.n += 1
         uri = uri_for(f"fuzz{self.n}.charmi")
-        c = self.client
         try:
+            if self.client is None:
+                self._start()
+            c = self.client
             c.notify("textDocument/didOpen", {"textDocument": {
                 "uri": uri, "languageId": "charmi", "version": 1, "text": text}})
             c.diagnostics_for(uri, 1, timeout=self.TIMEOUT)
@@ -390,7 +392,8 @@ class Lsp:
         except TimeoutError:
             res = ("timeout", "no answer")
         except (EOFError, BrokenPipeError, OSError):
-            res = (f"exit {c.proc.poll()}", "")
+            res = (f"exit {self.client.proc.poll()}", "")
+        c = self.client
         with c.lock:
             tail = [ln for ln in c.stderr_lines[-40:] if ln.strip()]
         line = next((ln for ln in tail if re.search(r"(?i)panic|I0001|internal|unreachable|assert", ln)),

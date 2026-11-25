@@ -133,7 +133,7 @@ and described to a client.  Each result column must be a field of `Row`, of a ty
 text, `List(u8)` for a blob, `?` where the column may be NULL), and each field must be a column; a mismatch is an
 error at the field.  The struct needs no `deinit`: `query_as` returns `orm.Rows(Row)`, whose `deinit` releases
 each row's `String`s and blobs (a `List(Row)` when `Row` has a `deinit` of its own).  `first_as` returns
-`orm.First(Row)`, released the same way: `get()` borrows the row (None when there was none), `take()` keeps it
+`orm.First(Row)`, which is `orm.OneRow(Row)` for a row that owns text or blobs, released the same way: `get()` borrows the row (None when there was none), `take()` keeps it
 past the scope (its owner then releases it); a `Row` of plain values (no `String`, no blob) is plain `?Row`.
 
 ```charmi
@@ -143,6 +143,10 @@ defer let rows = db.query_as(ProductRow, { SELECT id, name, upc FROM products OR
 defer let row = db.first_as(ProductRow, { SELECT id, name, upc FROM products WHERE id = $id })?
 let product = row.get() ?? return Err(ApiError.NotFound)       // `&ProductRow`
 ```
+
+An enum without payloads is a parameter too, mirroring the read: `$source` binds the variant name as text, a
+`?Source` binds NULL for None, and a `??Source` patch field works (`source = $body.source ?? source`).  An enum
+with payloads is an error at the parameter, with help.
 
 A text column also fills a field that is an enum (by variant name: `'active'` is `Status.active`) or anything
 `std.json` decodes (a struct, `List(T)`, `Map(String, V)`, a tuple), from the JSON the column holds: what
