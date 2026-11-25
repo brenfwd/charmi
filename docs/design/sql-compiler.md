@@ -52,6 +52,22 @@ tokens (std.db.orm.core)  ->  parse (AST, dialect grammar hooks)  ->  resolve (s
   (the port's regression check: tests/run/orm_*.charmi and std/db/orm.charmi's tests, plus a golden of rendered
   SQL for the corpus).
 
+## The grammar source: SQLite's own
+
+The SQLite dialect is driven by SQLite's official grammar and keyword list, vendored at the same version as the
+library (third_party/deps.toml `sqlite-grammar`, public domain like the amalgamation): `src/parse.y` (the Lemon
+grammar) and `tool/mkkeywordhash.c` (the keyword table).  A generator, `tools/sql_grammar.py`, reads them and
+writes `std/db/sql/sqlite/grammar.charmi` (the keyword table with each keyword's fallback-to-identifier rule, the
+productions as data for the parser's conformance check, operator precedences from parse.y's `%left` / `%right`),
+**checked in** (std must compile with no tool run; the seed builds it), and CI checks it is current
+(`tests/unit/test_sql_grammar.py`, as tests/unit/test_orm_sql_lists.py does for the editor's lists).  The parser
+itself stays hand-written (Lemon's LALR tables would be slow to drive in the comptime interpreter, and a
+hand-written recursive descent gives better errors at the token), and the conformance check proves it accepts
+exactly parse.y's productions: every production has a corpus statement, and every corpus statement SQLite
+accepts parses.  Bumping SQLite: bump the pin, regenerate, read the diff of grammar.charmi, add what changed.
+This is the pattern of the dialect interface: each dialect names its grammar source (PostgreSQL's `gram.y` and
+`kwlist.h` next), and its keyword and precedence tables are generated from it.
+
 ## Dialects: an open interface
 
 A dialect is a comptime value implementing `std.db.sql.Dialect`, chosen by the driver: `sqlite.Driver` declares
@@ -92,9 +108,14 @@ pub const LIBSQL = sql.sqlite.DIALECT
     .with_functions(&[sql.func("vector_distance_cos", 2, 2, "BB", sql.Rule.Fixed, Kind.Real, sql.Nulls.Args)])
     .with_features(.{ alter_column: true })
 
-pub const Driver = struct { pub const DIALECT = LIBSQL, .. }   // or: orm.Database(S, sqlite.Driver.with(app_sql))
+pub const Driver = sqlite.Driver.with_dialect(LIBSQL)   // one spelling: a driver carries its dialect
 ```
 
+  `sql.func` is spelt positionally above for brevity; unit 7 gives it named fields or a builder
+  (`sql.function("slugify").arg(.Text).returns(.Text).null_if_any_arg()`).  A derived dialect inherits every
+  table, switch and hook of its base; `with_*` replaces or adds entries by name.  A dialect error names the
+  dialect and version the driver chose ("RIGHT JOIN needs SQLite >= 3.39, and this driver's dialect is SQLite
+  3.38"; "`->>` is not in MySQL 5.7").
   PostGIS, DuckDB, an SQLite loadable extension: the same.  std ships SQLite as the reference implementation;
   PostgreSQL and MySQL are the next ones (each with its corpus).
 
@@ -174,7 +195,8 @@ sum(qty) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND CURRENT ROW)
                                                         ^^^^^^^ this frame ends before it starts
 SELECT customer, max(qty) FROM orders
        ^^^^^^^^ `customer` is neither grouped nor aggregated
-       = help: to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1` ..
+       = help: to read the row that holds the min or max, order by it and take one: `ORDER BY x DESC LIMIT 1`,
+               or compare with a subquery: `WHERE x = (SELECT max(x) FROM ..)`; else `GROUP BY customer`
 ```
 
 Generated: the row decoder, the binder and the parameter types come from the statement (unchanged); a dialect
@@ -193,7 +215,7 @@ becomes generated from the dialect).
 |---|---|---|
 | 0 | Window functions in the current checker; this design and its decision | landed (lane orm-sql-windows): tests/run/orm_sql_windows.charmi equals sqlite3 |
 | 1 | The AST and the complete SQLite parser (`std.db.sql.parse`, through the `Dialect` interface's grammar switches), run first on every statement: syntax errors from it, at the token; the extension policy applied (`(VALUES ..) AS v(k, ..)` refused with the WITH form as help); a statement that parses but uses a construct the checker lacks takes the degraded path (rendered from tokens, result columns `Any`, tables still checked) instead of failing | sqllogictest select1-5 + fridgie parse; nothing that passes today changes |
-| 2 | `std.db.sql`: the `Dialect` interface, `sql.sqlite` with SQLite's complete function table (core, date, math, JSON, aggregate, window: signatures and nullability) and keyword list; the checker reads its tables from it; math functions (`SQLITE_ENABLE_MATH_FUNCTIONS` in third_party/deps.toml) | every SQLite function is accepted; LSP list generated from it |
+| 2 | The grammar source: `sqlite-grammar` in deps.toml (parse.y, mkkeywordhash.c), `tools/sql_grammar.py` generating std/db/sql/sqlite/grammar.charmi (checked in, CI checks it is current), the parser's keyword and precedence tables read from it; the production conformance check.  `std.db.sql`: the `Dialect` interface, `sql.sqlite` with SQLite's complete function table (core, date, math, JSON, aggregate, window: signatures and nullability) and keyword list; the checker reads its tables from it; math functions (`SQLITE_ENABLE_MATH_FUNCTIONS` in third_party/deps.toml) | every SQLite function is accepted; LSP list generated from it |
 | 3 | Resolve + type on the AST for SELECT (the current select/expr/names/types phases ported), render from the AST; byte-identical SQL for today's tests; degraded `Any` for nodes without rules | all tests/run/orm_* pass through the new path |
 | 4 | INSERT / UPDATE / DELETE / upsert / RETURNING / patch parameters ported; the old single-pass checker deleted | old parser gone |
 | 5 | Grammar breadth on the AST: JOIN USING / NATURAL, RIGHT/FULL (version-gated), row values, `VALUES` in FROM, `SET (a, b) = ..`, MATERIALIZED, bitwise and JSON operators, typed | fridgie batch 4 compiles |
