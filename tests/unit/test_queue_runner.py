@@ -763,6 +763,14 @@ class TrainTest(QueueRepo, unittest.TestCase):
 class AddTestsCheckTest(unittest.TestCase):
     """`./x queue add --tests` takes test targets and `-k NAME`, not a command line."""
 
+    def test_corpus_shorthand_names_and_modules_are_not_missing_files(self):
+        present = {"tests/run/web_live_follow.charmi", "tests/reject/x.charmi", "tests/run/y.charmi"}
+        exists = present.__contains__
+        tests = "run/web_live_follow reject/x std.http tests.unit.test_x -k run/nope -k a/b tests/run/y.charmi"
+        self.assertEqual(qr.missing_test_files(tests, exists), [])
+        self.assertEqual(qr.missing_test_files("run/gone tests/run/gone.charmi reject/x", exists),
+                         ["run/gone", "tests/run/gone.charmi"])
+
     def test_a_command_line_is_refused_naming_its_words(self):
         self.assertEqual(qr.bad_test_words("uv run python -m unittest tests.unit.test_cache_entry"),
                          ["uv", "run", "python", "-m", "unittest"])
