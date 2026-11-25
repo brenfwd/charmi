@@ -414,6 +414,11 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
         self.assertRegex(self.events(), r" EVICTED b full gate VERIFY full=1 bootstrap=0 \| FAIL: test_x ")
         self.assertRegex(self.events(), r" NEEDS-AUTHOR b EVICTED full gate ")
+        # the bisect is announced, and each probe named, so that its gates do not look like restarts of the batch
+        self.assertRegex(self.events(), r" BISECT full gate red at [0-9a-f]{7,} \(VERIFY full=1 bootstrap=0 \| FAIL: test_x\)"
+                                        r": probing 3 lane\(s\)")
+        self.assertIn(" PROBE full gate on master + nothing\n", self.events())
+        self.assertIn(" PROBE full gate on master + a b\n", self.events())
         # the rest re-run only the red stage (and regen, which commits the merged tree's generated files)
         after = self.steps.calls[self.steps.calls.index("gate") + 1:]
         self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "gate")][-2:], ["regen", "gate"])

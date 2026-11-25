@@ -94,6 +94,29 @@ class DocsOnlyTests(unittest.TestCase):
                 self.assertNotIn("^docs/", f.read(), name)
 
 
+class NoChangeGateTests(unittest.TestCase):
+    """A gate of a HEAD with no change from origin/<trunk> (the eviction bisect's probe of the trunk alone) answers
+    at once: it does not wait for the gate lock or master-ci, which held one such probe for 96 min (2026-11-25)."""
+
+    def test_no_change_does_not_wait_for_the_gate_lock(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        origin = os.path.join(tmp.name, "origin.git")
+        git(tmp.name, "init", "-q", "--bare", "-b", "master", origin)
+        repo = init_repo(os.path.join(tmp.name, "repo"))
+        commit_file(repo, "charmc/src/a.charmi", "fn a() {}\n")
+        git(repo, "remote", "add", "origin", origin)
+        git(repo, "push", "-q", "origin", "master")
+        home = os.path.join(tmp.name, "home")
+        waiting = os.path.join(home, ".cache", "charmi-tmp", "master-ci", "waiting")
+        os.makedirs(os.path.dirname(waiting))
+        open(waiting, "w").close()  # master-ci waits for the slots: every gate with work to do holds off
+        env = {"HOME": home, "LANE": "nochange", "CHARMI_SOURCE_ROOT": tmp.name}
+        out = sh(f"sh {os.path.join(COORD, 'gate.sh')} full", env=env, cwd=repo)  # its timeout stops a hung gate
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("VERIFY docs=0 bootstrap=0", out.stdout)
+
+
 class PerfRetryTests(unittest.TestCase):
     def test_failed_perf_retry_fails_the_gate(self) -> None:
         with open(os.path.join(COORD, "gate.sh"), encoding="utf-8") as f:

@@ -26,7 +26,7 @@ batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pu
            ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next batch
 
 A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
-needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (prefixes:
+needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (`BISECT`, one `PROBE` per prefix:
 master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red:
 `EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
 (regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
@@ -1129,6 +1129,7 @@ UNPINNABLE_STAGES = ("push", "fetch", "moved", "conflict")
 
 def probe_red(worktree: str, steps, lanes: list[Entry], stage: str) -> tuple[bool, str]:
     """Is `stage` (or one before it) red on origin/<trunk> plus `lanes` merged, with nothing published?"""
+    log(f"PROBE {stage} on {TRUNK} + {' '.join(e.lane for e in lanes) or 'nothing'}")
     git(worktree, "reset", "-q", "--hard", ORIGIN_TRUNK)
     merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in lanes])
     with steps.probe_logs():
@@ -1205,12 +1206,16 @@ def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
     return True
 
 
-def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
+def evict_culprit(worktree: str, steps, train: list[Entry], stage: str, out: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
     if stage in UNPINNABLE_STAGES:
         return False
     steps.keep_red_logs(short(worktree))
+    # Each probe runs the stages up to the red one (a full gate each for a red gate): say so, or the batch looks
+    # stuck, its gate restarting for no reason, for hours (2026-11-25).
+    log(f"BISECT {stage} red at {short(worktree)} ({failure_lines(out)}): probing {len(train)} lane(s), "
+        f"each probe up to the {stage} (./x why {QUEUE_LANE})")
     old_integ = rev(worktree, f"origin/{INTEG}")
     found = find_culprit(worktree, steps, train, stage)
     if found is None:
@@ -1261,7 +1266,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
             continue
         if stage == "conflict":
             log(out)
-        elif EVICT and evict_culprit(worktree, steps, train, stage):
+        elif EVICT and evict_culprit(worktree, steps, train, stage, out):
             if not train:
                 return
             resume_at = stage
