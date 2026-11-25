@@ -15,38 +15,20 @@
 // A handle is a pointer to an `Image` in C memory (there are no module-level
 // variables, so the handle carries all the state).
 
-// Small libc calls, hinted at a guessed 16 KiB each: an unhinted extern counts 64 KiB, more
-// than the C entries in scmjit.charmi may use.
+import dl.mem.*
+import std.target
+
 extern "c" {
     @stack_hint(16384)
-    fn malloc(n: usize) ?*mut u8
-    @stack_hint(16384)
-    fn mmap(addr: ?*mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) ?*mut u8
-    @stack_hint(16384)
-    fn munmap(addr: *mut u8, len: usize) i32
-    @stack_hint(16384)
-    fn mprotect(addr: *mut u8, len: usize, prot: i32) i32
-    @stack_hint(16384)
-    fn open(path: *u8, flags: i32, ...) i32
-    @stack_hint(16384)
-    fn close(fd: i32) i32
-    @stack_hint(16384)
-    fn lseek(fd: i32, off: i64, whence: i32) i64
-    @stack_hint(16384)
     fn getauxval(kind: u64) u64
-    @stack_hint(16384)
-    fn memcpy(dst: *mut u8, src: *u8, n: usize) *mut u8
-    @stack_hint(16384)
-    fn strcmp(a: *u8, b: *u8) i32
 }
 
-const PROT_READ: i32 = 1
-const PROT_WRITE: i32 = 2
-const PROT_EXEC: i32 = 4
-const MAP_PRIVATE: i32 = 2
-const MAP_ANONYMOUS: i32 = 0x20
 const AT_PHDR: u64 = 3
-const PAGE: u64 = 4096
+
+/// Where the kernel put the program headers (Linux only).
+fn phdr_address() u64 {
+    comptime if target.is_macos() { return 0 } else { return unsafe { getauxval(AT_PHDR) } }
+}
 
 const PT_LOAD: u32 = 1
 const PT_DYNAMIC: u32 = 2
@@ -69,50 +51,6 @@ const DT_INIT_ARRAYSZ: u64 = 27
 const EM_X86_64: u16 = 62
 const EM_AARCH64: u16 = 183
 
-/// A loaded image; `bias` is added to every link-time address.
-pub const Image = @repr(c) struct {
-    bias: u64,
-    symtab: u64,
-    nsyms: u64,
-    strtab: u64,
-    /// The image undefined symbols bind against (0: none).
-    parent: u64,
-}
-
-// Reads of loader memory: the addresses come from the ELF structures this
-// module maps and checks; they are trusted (a hostile file is out of scope).
-fn r16(a: u64) u16 { unsafe { *@bit_cast(*u16, a) } }
-fn r32(a: u64) u32 { unsafe { *@bit_cast(*u32, a) } }
-fn r64(a: u64) u64 { unsafe { *@bit_cast(*u64, a) } }
-fn w64(a: u64, v: u64) void { unsafe { *@bit_cast(*mut u64, a) = v } }
-fn addr(p: *mut u8) u64 { unsafe { @bit_cast(u64, p) } }
-fn page_down(x: u64) u64 { x & (0 -% PAGE) }
-fn page_up(x: u64) u64 { page_down(x +% PAGE -% 1) }
-
-/// The whole file at `path`, mapped read-only, as (address, length).
-fn map_file(path: *u8) ?(u64, u64) {
-    let fd = unsafe { open(path, 0) }
-    if fd < 0 { return None }
-    let size = unsafe { lseek(fd, 0, 2) }
-    if size <= 0 {
-        let _ = unsafe { close(fd) }
-        return None
-    }
-    let m = unsafe { mmap(None, size as usize, PROT_READ, MAP_PRIVATE, fd, 0) }
-    let _ = unsafe { close(fd) }
-    let p = m ?? return None
-    if addr(p) == 0xffffffffffffffff { return None }
-    Some((addr(p), size as u64))
-}
-
-fn new_image(img: Image) ?*mut u8 {
-    let p = unsafe { malloc(Image.size) } ?? return None
-    unsafe { *@bit_cast(*mut Image, p) = img }
-    Some(p)
-}
-
-fn image(h: *mut u8) Image { unsafe { *@bit_cast(*Image, h) } }
-
 /// The running executable, through its own .symtab (a static executable
 /// has no useful .dynsym).
 pub fn open_self() ?*mut u8 {
@@ -129,7 +67,7 @@ pub fn open_self() ?*mut u8 {
         if r32(ph) == PT_PHDR { link_phdr = r64(ph +% 16) }
         i +%= 1
     }
-    let bias = unsafe { getauxval(AT_PHDR) } -% link_phdr
+    let bias = phdr_address() -% link_phdr
     var j: u64 = 0
     while j < shnum {
         let sh = f +% shoff +% j *% 64
@@ -156,7 +94,7 @@ pub fn sym(h: *mut u8, name: *u8) ?*mut u8 {
         let s = img.symtab +% i *% SYM_SIZE
         if r16(s +% 6) != SHN_UNDEF and r64(s +% 8) != 0 {
             let n = img.strtab +% (r32(s) as u64)
-            if unsafe { strcmp(@bit_cast(*u8, n), name) } == 0 {
+            if same_name(n, name) {
                 return unsafe { Some(@bit_cast(*mut u8, img.bias +% r64(s +% 8))) }
             }
         }
@@ -237,8 +175,8 @@ pub fn open_path(path: *u8) ?*mut u8 {
     if hi <= lo { return None }
     lo = page_down(lo)
     let span = page_up(hi) -% lo
-    let m = unsafe { mmap(None, span as usize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) } ?? return None
-    let bias = addr(m) -% lo
+    let m = map_rw(span) ?? return None
+    let bias = m -% lo
     var dynamic: u64 = 0
     i = 0
     while i < phnum {
@@ -248,7 +186,7 @@ pub fn open_path(path: *u8) ?*mut u8 {
             let off = r64(ph +% 8)
             let filesz = r64(ph +% 32)
             if off +% filesz > flen { return None }
-            unsafe { let _ = memcpy(@bit_cast(*mut u8, bias +% r64(ph +% 16)), @bit_cast(*u8, f +% off), filesz as usize) }
+            copy(bias +% r64(ph +% 16), f +% off, filesz)
         } else if t == PT_DYNAMIC {
             dynamic = bias +% r64(ph +% 16)
         }
@@ -291,18 +229,11 @@ pub fn open_path(path: *u8) ?*mut u8 {
         if r32(ph) == PT_LOAD {
             let start = page_down(bias +% r64(ph +% 16))
             let end = page_up(bias +% r64(ph +% 16) +% r64(ph +% 40))
-            let _ = unsafe { mprotect(@bit_cast(*mut u8, start), (end -% start) as usize, prot_of(r32(ph +% 4))) }
+            protect(start, end -% start, prot_of(r32(ph +% 4)))
         }
         i +%= 1
     }
-    let _ = unsafe { munmap(@bit_cast(*mut u8, f), flen as usize) }
-    var k: u64 = 0
-    while k < initsz {
-        let fp = r64(init +% k)
-        if fp != 0 and fp != 0xffffffffffffffff {
-            unsafe { (@bit_cast(extern "c" fn() void, fp))() }
-        }
-        k +%= 8
-    }
+    unmap(f, flen)
+    run_initializers(init, initsz / 8)
     new_image(img)
 }
