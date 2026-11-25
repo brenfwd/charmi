@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""The landing queue: `./x queue add | edit | run | list | rm | stats | restart | status` (hybrid model, 2026-11-25).
+"""The landing queue: `./x queue add | edit | run | list | rm | stats | promote | restart | status` (hybrid model,
+2026-11-25).
 
-`add` classifies the lane (tools/coord/lane_class.py): `gated` when `git diff origin/<trunk>...TIP` touches charmc/,
-bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports, else `fast`.  It test-merges
+`add` classifies the lane from its diff (tools/coord/lane_class.py): `fast` when `git diff origin/<trunk>...TIP`
+touches nothing of charmc/, bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports;
+`optimistic` when what it touches there is in lane_class's optimistic table (diagnostics, lsp, fmt, tools, cli,
+tests; small sema changes) and the category is not demoted; else `gated`.  It test-merges
 the tip onto origin/<trunk> and next to each queued lane and WARNS with the clashing files (log `CLASH`); it never
 refuses.  `add` never waits for a smoke (the batch's preflight, spot checks and gate are the check);
 `--smoke` opts in to `./ci.sh --smoke --affected` first (gated lanes only).  `--priority` puts the lane first on its path, alone.
@@ -12,6 +15,9 @@ origin/<trunk> in the worktree charmi-queue-fast, fmt and regen drift is folded 
 lane's --tests run, and the merge (`--no-ff`, one first-parent commit per lane) is pushed to the trunk under a short
 lock (push.lock).  master-ci is started at once.  A master-ci RED whose bisect names a fast lane's merge is reverted
 on the trunk: `REVERTED <lane> ...`, the lane to needs-author.  Its next landing reapplies the reverted work.
+An optimistic lane takes the same path after fast lanes, with one more check before the push: `./ci.sh --quick
+--affected` (no bootstrap, no -O2 build or variant matrix).  More than 2 reverts in a category's last 10 optimistic
+landings demote it (`DEMOTED <category>`, queue_stats): its lanes are gated until `./x queue promote CATEGORY`.
 
 Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes that clash with one already in the
 batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
@@ -69,7 +75,7 @@ import merge_drivers
 import merge_queue
 import seed_step
 import session_trailer
-from lane_class import FAST, GATED
+from lane_class import GATED, LANDS_ALONE
 
 IDLE_SECONDS = 1800
 MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
@@ -185,7 +191,7 @@ class Entry:
         self.cached_tests: str = data.get("tests", "")
         self.quiet: bool = bool(data.get("quiet", False))  # `add --quiet`: rides alone
         self.evicted_at: str = data.get("evicted_at", "")  # the lane tip a red train evicted it at ("" if never)
-        self.lane_path: str = data.get("path", "")  # FAST or GATED; "" for an entry of before the hybrid model
+        self.lane_path: str = data.get("path", "")  # FAST, OPTIMISTIC or GATED; "" for an entry of before the hybrid model
         self.priority: bool = bool(data.get("priority", False))  # `add --priority`: first on its path, alone
         self.held_at: str = data.get("held_at", "")  # needs-author: the lane tip it is held at
         self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
@@ -273,13 +279,18 @@ def push_lock():
     return file_lock(PUSH_LOCK)
 
 
-def classify_entry(worktree: str, lane: str, tip: str) -> str:
-    """The lane's path (FAST or GATED); GATED, logged, when the classification fails."""
+def classified(worktree: str, lane: str, tip: str) -> tuple[str, list[str]]:
+    """lane_class.classify of the lane: (FAST, OPTIMISTIC or GATED, why); GATED, logged, when it fails."""
     try:
-        return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())[0]
+        return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
         log(f"NOTE {lane}: classification failed, gated: {err!r}")
-        return GATED
+        return GATED, [f"(classification failed: {err!r})"]
+
+
+def classify_entry(worktree: str, lane: str, tip: str) -> str:
+    """The lane's path (FAST, OPTIMISTIC or GATED)."""
+    return classified(worktree, lane, tip)[0]
 
 
 # Words of a command line, not test targets: `--tests "uv run python -m unittest tests.unit.x"` became
@@ -504,6 +515,19 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return queue_stats.report(os.path.join(queue_dir(), "log"), days=args.days)
 
 
+def cmd_promote(args: argparse.Namespace) -> int:
+    """Undo a DEMOTED line: the category's lanes are optimistic again, with a fresh revert window."""
+    categories = [c for c, _ in lane_class.OPTIMISTIC_PATHS] + [lane_class.SMALL]
+    if args.category not in categories:
+        print(f"queue: no optimistic category {args.category!r}; one of {' '.join(categories)}", file=sys.stderr)
+        return 2
+    if args.category not in lane_class.demoted_categories(queue_dir()):
+        print(f"queue: {args.category} is not demoted")
+        return 0
+    log(f"PROMOTED {args.category} (by hand)")
+    return 0
+
+
 def runner_alive() -> bool:
     """Whether a runner holds the lock."""
     os.makedirs(queue_dir(), exist_ok=True)
@@ -691,6 +715,16 @@ class Steps:
         ok = all(passed for passed, _ in results)
         self.write_stage_log("spot checks", ok, out)  # every run's output, once
         return ok, out
+
+    def quick(self) -> tuple[bool, str]:
+        """An optimistic lane's last check: ci.sh's quick tier on the stages its change affects (`--affected`
+        against origin/<trunk>), in its own memory-capped scope; no bootstrap, no -O2 build, no variant matrix.
+        master-ci runs the rest once it has landed."""
+        tmp = os.path.expanduser("~/.cache/charmi-tmp/ci")  # on disk, as gate.sh's: /tmp is a quota'd tmpfs
+        os.makedirs(tmp, exist_ok=True)
+        return self.sh("quick tier", os.path.join(self.worktree, "x"), "run", "--", "./ci.sh", "--quick", "--affected",
+                       "--no-preflight", env={"CHARMI_CI_JOBS": os.environ.get("CHARMI_CI_JOBS", "8"), "TMPDIR": tmp},
+                       timeout=3600)
 
     def gate(self) -> tuple[bool, str]:
         """The full gate, the same one a lane's `./x gate full` runs."""
@@ -1254,10 +1288,10 @@ def after_landing(main: str) -> None:
 
 
 def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
-    """The next gated batch from the pending lanes (oldest first; fast lanes are the fast path's): a priority lane
+    """The next gated batch from the pending lanes (oldest first; fast and optimistic lanes are the fast path's): a priority lane
     alone, else a quiet lane alone when it is the oldest, else the oldest MAX_BATCH lanes that are not quiet,
     skipping each lane for which `clash(lane, chosen)` is true of a lane already chosen (it waits for the next)."""
-    gated = [e for e in waiting if e.lane_path != FAST]
+    gated = [e for e in waiting if e.lane_path not in LANDS_ALONE]
     first = next((e for e in gated if e.priority), gated[0] if gated else None)
     if first is None or first.priority or first.quiet:
         return [first] if first else []
@@ -1397,7 +1431,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats")
+SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
 
 
 def main(argv: list[str]) -> int:
@@ -1416,7 +1450,7 @@ def main(argv: list[str]) -> int:
                    help=f"a gated lane rides alone in its own batch; otherwise a batch takes the {MAX_BATCH} oldest "
                         "pending gated lanes that do not clash and the rest wait for the next one")
     a.add_argument("--priority", action="store_true",
-                   help="first on its path (fast or gated), alone: replaces landing by hand")
+                   help="first on its path (fast, optimistic or gated), alone: replaces landing by hand")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
@@ -1435,6 +1469,9 @@ def main(argv: list[str]) -> int:
     st = sub.add_parser("stats", help="queue-to-land per path, trunk red hours, reverts and evictions per day")
     st.add_argument("--days", type=int, default=14, help="the last DAYS UTC days (default 14)")
     st.set_defaults(run=cmd_stats)
+    pr = sub.add_parser("promote", help="make a DEMOTED optimistic category optimistic again (a fresh revert window)")
+    pr.add_argument("category")
+    pr.set_defaults(run=cmd_promote)
     rm = sub.add_parser("rm", help="take a pending lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
