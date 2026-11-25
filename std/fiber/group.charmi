@@ -1,0 +1,90 @@
+// std.fiber.group: `fiber.scope` and its `Group` (structured concurrency for fibers; decision structured-concurrency).
+
+import std.collections.List
+import std.fiber
+import std.fiber.JoinHandle
+import std.mem.Allocator
+import std.sync
+import std.sync.cancel.Cancel
+
+/// The stack of a `Group`'s fibers (`Group.spawn`): 256 KiB, mapped as it is used.
+pub const GROUP_STACK: usize = 256 * 1024
+
+/// The fibers of one `fiber.scope` call (`g` in `fiber.scope(alloc, fn |&x| (g) { g.spawn(fn |&x| () { .. }) })`),
+/// on the running fiber's scheduler.  A fiber may borrow from outside the scope; what it borrows stays borrowed
+/// until the scope ends, which waits for every fiber.  Finished fibers are joined as new ones start, so a scope that
+/// runs for long (an accept loop) holds only the live ones.  A fiber that cannot start (no memory, or no scheduler:
+/// the scope runs off the fibers) runs at once on the caller instead, so `spawn` cannot fail.  Linear and reached
+/// only through `&Group`: it cannot leave the scope.
+pub const Group = linear struct {
+    // The handles, in the `scope` call's frame.
+    running: *mut List(JoinHandle(void)),
+    signal: Cancel,
+
+    const Self = @This()
+
+    /// Starts a fiber running `f` on a `GROUP_STACK` stack (here and now if none can start).
+    @thread_spawn(fiber, F, f)
+    pub fn spawn(self: &Self, comptime F: type, f: F) void { self.spawn_sized(F, GROUP_STACK, f) }
+
+    /// As `spawn`, on a stack of `stack_size` bytes.
+    @thread_spawn(fiber, stack_size, f)
+    pub fn spawn_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
+        // SAFETY: `running` is the `scope` call's list, which outlives every `&Group`; a `Group` is not `Send`,
+        // so only fibers of the scope's thread push, and they do not interleave here (no park).
+        let running = unsafe { &mut *self.running }
+        join_finished(running)
+        match fiber.spawn(F, stack_size, f) {
+            Ok(h) => {
+                if running.try_push(h) is Err((_, h)) { h.join() }
+            },
+            Err((_, f)) => f(),
+        }
+    }
+
+    /// The scope's cancellation signal, for its fibers to watch: `stop.is_cancelled()`, `stop.sleep(d)`, or
+    /// `stop.select_arm()` beside a socket.
+    pub fn cancel_signal(self: &Self) Cancel { self.signal }
+
+    /// Asks the scope's fibers to stop (`cancel_signal().cancel()`); the scope still waits for them.
+    pub fn cancel(self: &Self) void { self.signal.cancel() }
+
+    /// Whether the scope was cancelled.
+    pub fn is_cancelled(self: &Self) bool { self.signal.is_cancelled() }
+}
+
+// Joins the fibers of `running` that have finished (at once: they do not park).
+fn join_finished(running: &mut List(JoinHandle(void))) void {
+    var i: usize = 0
+    while i < running.len() {
+        let done = match running.get(i) {
+            Some(h) => h.is_finished(),
+            None => false,
+        }
+        if not done {
+            i +%= 1
+        } else if running.swap_remove(i) is Some(h) {
+            h.join()
+        }
+    }
+}
+
+/// Runs `body` with a fresh `Group`, then waits for every fiber it started: no fiber outlives the call (Kotlin's
+/// `coroutineScope`, Trio's nursery).  On a fiber the wait parks it; off the fibers the fibers ran inline.  The
+/// result is `body`'s.
+///
+///     fiber.scope(alloc, fn |&listener| (g) {
+///         for conn in listener.incoming() { g.spawn(fn |conn| () { serve(conn) }) }
+///     })
+pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
+    var running = List(JoinHandle(void)).init(alloc)
+    let stop = sync.Channel(u8).unbounded(alloc)
+    let g = Group { running: &mut running as *mut List(JoinHandle(void)), signal: Cancel.of(&stop) }
+    var run = body
+    let r = run(&g)
+    let Group { running: _, signal: _ } = g
+    let rest = for h in running.drain() { h.join() }
+    rest.free_empty()
+    stop.deinit()
+    r
+}
