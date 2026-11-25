@@ -78,6 +78,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 41. [Compression](41-compression.md)
 42. [Vectors and SIMD](42-simd.md)
 43. [Event loop](43-event-loop.md)
+61. [Following a source with a live channel](61-live-follow.md) (`web.Live(T).follow`, `http.tasks`)
 
 ## Protocols
 

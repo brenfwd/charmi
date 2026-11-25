@@ -1,7 +1,9 @@
-// std.http.task: the server tasks std.http makes (`http.every`): functions that run beside the connections on a
-// fiber of their own and end when the server stops (`Stop`).
+// std.http.task: the server tasks std.http makes (`http.every`, `http.tasks`): functions that run beside the
+// connections on a fiber of their own and end when the server stops (`Stop`).
 
+import std.fiber
 import std.heap
+import std.http.server.CONN_STACK
 import std.http.server.Stop
 import std.os
 import std.str.fmt
@@ -14,7 +16,7 @@ pub fn Every(comptime F: type, comptime period: Duration, comptime tick: F) type
     return struct {
         pub fn run(state: StateRef, stop: Stop) void {
             while stop.sleep(period) {
-                if tick(state) is Err(e) { report_tick_error(&e) }
+                if tick(state) is Err(e) { report_error("a periodic task (`http.every`)", &e) }
             }
         }
     }
@@ -29,12 +31,52 @@ fn check_tick(comptime F: type) void {
     }
 }
 
-// An `every` tick's error, on fd 2 (as the Host guard's hint is printed): the ticks go on.
-fn report_tick_error(comptime E: type, e: &E) void {
-    if fmt("std.http: a periodic task (`http.every`) failed: {:?}\n", e).to_string(
-        heap.page(),
-    ) is Ok(line) {
+/// A server task's error, on fd 2 (as the Host guard's hint is printed): `what` names the task, which goes on.
+pub fn report_error(comptime E: type, what: []u8, e: &E) void {
+    if fmt("std.http: {} failed: {:?}\n", what, e).to_string(heap.page()) is Ok(line) {
         let _ = os.write_fd(2, line.as_bytes())
         line.deinit()
+    }
+}
+
+/// The state a tuple of tasks (`http.tasks`) takes: its first task's first parameter, `&S`.
+pub fn TasksState(comptime Ts: type) type {
+    comptime if Ts.kind_of != .Tuple or Ts.fields.len == 0 {
+        @compile_error(
+            "std.http.tasks: takes a tuple of server tasks.  help: `http.tasks((http.every(period, tick), other))`",
+        )
+    }
+    Ts.fields[0].ty.params.fields[0].ty
+}
+
+/// Runs the tasks of `ts` from the `i`th on: each but the last on a fiber of its own, the last here; returns when
+/// every one has returned (they all see the same `stop`).
+pub fn run_from(
+    comptime Ts: type,
+    ts: &Ts,
+    comptime i: usize,
+    comptime S: type,
+    state: S,
+    stop: Stop,
+) void {
+    const name = Ts.fields[i].name
+    comptime if i + 1 == Ts.fields.len {
+        var last = @field(*ts, name)
+        last(state, stop)
+    } else {
+        let t = @field(*ts, name)
+        let spawned = fiber.spawn(CONN_STACK, fn |t, state, stop| () {
+            var g = t
+            g(state, stop)
+        })
+        run_from(Ts, ts, i + 1, S, state, stop)
+        match spawned {
+            Ok(h) => h.join(),
+            Err((_, f)) => {
+                // no fiber to spare: it runs now, after the others, and sees the stop at once
+                var g = f
+                g()
+            },
+        }
     }
 }

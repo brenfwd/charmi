@@ -272,7 +272,7 @@ Apple's push service answers 403 BadJwtToken otherwise; `push.check_subject` is 
 **In the browser.**  An app with a bundler imports an ES module that std.web writes, as it writes `web.typescript`
 (`web.write_types(&env, "web/src/lib/api.ts", API_TS)?` writes the types and the client, `charmi.ts`, beside them;
 `web.write_client(&env, path)?` writes only the client; keep it current with `testing.expect(web.CLIENT_TS ==
-@embed_file("../web/src/lib/charmi.ts"))?`): `import { push, type PushState } from "./lib/charmi"`.  A web.spa app gets
+@embed_file("../web/src/lib/charmi.ts"))?`): `import { live, push, type PushState } from "./lib/charmi"` (`live(url, onMessage, onResync)` is `charmi.live` as a module function, for a `web.Live` stream).  A web.spa app gets
 the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `web.Push(A).routes(prefix, ..)`
 mounts (default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`, `POST /status`); every call takes an
 optional `prefix`.
