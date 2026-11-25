@@ -194,6 +194,8 @@ cd "$W" || exit 1
 # OOM-killed charmc at 12 jobs (2026-11-15) and again at 8 (b2228a79b, 2026-11-16: a false RED in corpus and lsp).
 export CHARMI_CI_JOBS=${CHARMI_CI_JOBS:-6}
 export CHARMI_TIMEOUT_SCALE=${CHARMI_TIMEOUT_SCALE:-3}
+# The SQL conformance corpus (tests/unit/test_sql_conformance_corpus.py) runs here always, in gates only when std/db changes.
+export CHARMI_SQL_CONFORMANCE=1
 # ci.sh's work files go to disk, not the /tmp tmpfs (per-user quota; EDQUOT on 080eb0a0b): as in gate.sh.
 export TMPDIR=${CHARMI_CI_TMPDIR:-$HOME/.cache/charmi-tmp/ci}
 mkdir -p "$TMPDIR"
