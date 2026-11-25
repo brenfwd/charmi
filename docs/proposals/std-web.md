@@ -1,7 +1,7 @@
 # std.web: a web front end from one static binary
 
 Status: SPA serving, reload, the live channel, TypeScript types and the PWA files are implemented in lane std-web-1;
-Web Push (`std.web.push`) in lane std-web-4.  User guide: docs/std/27-web-front-ends.md.
+Web Push (`std.web.push`) in lane std-web-4.  User guide: pkg/web/docs/front-ends.md.
 
 The bar is MAGICAL (charmi-language-feature): a Charmi program that has a browser front end ships it inside its own
 static binary, and the right thing (cache headers, SPA fallback, reload on deploy, live updates, one source of truth
