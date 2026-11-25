@@ -901,6 +901,16 @@ class EvictionLogsTest(unittest.TestCase):
         self.assertEqual(qr.failure_lines(out), "charmc  FAIL | VERIFY full=1 bootstrap=0 1200 s")
         self.assertEqual(qr.failure_lines("warning: x\nlast line\nwarning: y\n"), "last line")
 
+    def test_failure_lines_lead_with_the_first_failing_test_and_name_a_kill(self):
+        noise = "".join(f"FAIL     t{i}\n" for i in range(8))
+        out = ("    FAIL: test_x (m.C.test_x)\n    Traceback (most recent call last):\n    AssertionError: -9 != 0 : \n"
+               + noise + "GATE FAILED quick tier\n")
+        got = qr.failure_lines(out)
+        self.assertTrue(got.startswith("killed (memory), retry | FAIL: test_x (m.C.test_x) | AssertionError: -9 != 0"), got)
+        self.assertTrue(got.endswith("GATE FAILED quick tier"), got)
+        plain = qr.failure_lines("ERROR: test_y (m.C.test_y)\nValueError: boom\n")
+        self.assertIn("ERROR: test_y (m.C.test_y)", plain)
+
 
 class EditAndServiceTest(unittest.TestCase):
     """`./x queue edit` is seen by an Entry already loaded; the unit file is generated, never started here."""

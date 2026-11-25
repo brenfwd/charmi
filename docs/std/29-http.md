@@ -65,6 +65,17 @@ fn send_due(app: &App) !void { .. }                 // once a minute: whatever i
 http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), send_due))?
 ```
 
+Several tasks are one with `http.tasks((..))`: each runs on a fiber of its own, all see the same stop, and the
+server waits for every one.  A `web.Live` channel that follows the database is such a task
+([Web front ends](../../pkg/web/docs/front-ends.md)):
+
+```charmi
+http.serve_with_task(&env, addr, &app, ROUTES, http.tasks((
+    http.every(Duration.from_secs(60), send_due),
+    app.live.follow(&app.commits, board),
+)))?
+```
+
 A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
 with `IoError.BrokenPipe` once the server stops, even in a loop that never looks at `req.stop()`.
 
@@ -118,14 +129,14 @@ opts.max_streams = 16000
 
 ### Who is asking: Tailscale
 
-Behind `tailscale serve`, `http.tailscale_login(req)` is the tailnet login of the person a request came from: the
+Behind `tailscale serve`, `web.tailscale_login(req)` (the package `web`, `charmi add web`) is the tailnet login of the person a request came from: the
 `Tailscale-User-Login` header `tailscale serve` sets, trusted only when the connection comes from a loopback
 address (where `tailscale serve` connects from), so a client that reaches the port over the network and sends the
 header itself gets None.  Trusting loopback trusts every process on the machine as much as `tailscale serve`:
 listen on 127.0.0.1, so the only way in from the network is through it.  `req.peer()` is the connection's address.
 
 ```charmi
-fn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // None: 401 in web.Push(A).routes
+fn who(req: &http.Request) ?[]u8 { web.tailscale_login(req) }   // None: 401 in web.Push(A).routes
 ```
 
 ### Host names and cross-origin writes

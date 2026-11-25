@@ -57,6 +57,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 27. [Threads, Atomic and Mutex](27-threads.md)
 28. [Fibers](28-fibers.md)
 54. [Select](54-select.md) (`select`, `closed()` arms, send arms that hand back, `after` / `at`)
+61. [Fallible scopes](61-fallible-scopes.md) (`thread.try_scope`, `fiber.try_scope`: the first error cancels the rest)
 
 ## The outside world
 
@@ -78,6 +79,7 @@ To run one yourself, from this directory: `charmi run 01-hello-world.charmi`. To
 41. [Compression](41-compression.md)
 42. [Vectors and SIMD](42-simd.md)
 43. [Event loop](43-event-loop.md)
+61. [Following a source with a live channel](61-live-follow.md) (`web.Live(T).follow`, `http.tasks`)
 
 ## Protocols
 

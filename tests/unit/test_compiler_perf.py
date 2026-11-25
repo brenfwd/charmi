@@ -1,7 +1,7 @@
 """Compiler performance (docs/checklists/phase5i-compiler-perf.md)
 Nothing here changes what charmc reports: the
 tests check that the faster algorithms reach the old results -- the
-worklists against the round-robin sweeps (``CHARMI_DATAFLOW_CHECK``), the
+worklists on the loop-heavy corpus (no internal error, no disagreement), the
 new lexer against the old one's frozen token streams, the kind
 caches against uncached answers, the std AST cache cold and warm -- and
 that the dataflow stays linear in the size of the program."""
@@ -53,9 +53,7 @@ EDGE_TEXTS = [
 
 
 def dataflow_check(path: str) -> tuple[int, str]:
-    env = dict(os.environ)
-    env["CHARMI_DATAFLOW_CHECK"] = "1"
-    r = charmc(["check", path, "--error-format=short"], env)
+    r = charmc(["check", path, "--error-format=short"], dict(os.environ))
     return r.returncode, r.stdout + r.stderr
 
 

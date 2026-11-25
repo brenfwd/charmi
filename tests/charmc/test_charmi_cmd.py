@@ -305,7 +305,7 @@ class StatusAndJsonTests(CharmiTest):
         v = json.loads(r.stdout)
         self.assertEqual((v["type"], v["edition"]), ("version", "2026"))
         self.assertRegex(v["compiler"], r"^[0-9a-f]{12}$")
-        r = self.charmi("check", "--json", "--dump-hir", cwd=pkg)
+        r = self.charmi("debug", "hir", "--json", cwd=pkg)
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--json` cannot be combined with a dump", r.stderr)
 
