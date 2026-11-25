@@ -1,3 +1,4 @@
+import build.buildcache
 import build.deps.dep_graph.Request
 import build.deps.dep_graph.Resolver
 import build.deps.dep_graph.chain_of_req
@@ -57,6 +58,7 @@ import build.project.search
 import build.project.search.PackageInfo
 import build.project.search.PackageKind
 import build.project.search.SearchPath
+import build.project.sections
 import build.workspace
 import diagnostics
 import diagnostics.Abort
@@ -121,10 +123,14 @@ pub fn load_package(
     var hash = diagnostics.EMPTY
     var checkout = diagnostics.EMPTY
     var subdir = diagnostics.EMPTY
+    var toolchain = diagnostics.EMPTY
+    var shown_root = diagnostics.EMPTY
     if patched_dir(env, ds, sp, r, req, &mut pkg_dir)? is Some(found) {
         if not found { return Ok(None) }
     } else if spec.toolchain {
         if not toolchain_dir(env, ds, sp, r, req, &mut pkg_dir)? { return Ok(None) }
+        toolchain = locked_toolchain(env, ds, sp, r, &spec)?
+        shown_root = shown_root_of(ds, spec.name, "toolchain")?
     } else if spec.path.is_some() {
         if not path_dir(ds, sp, r, req, &mut pkg_dir)? {
             return Ok(None)
@@ -164,6 +170,15 @@ pub fn load_package(
         commit = got.commit
         hash = got.hash
         checkout = real_text(ds, &pkg_dir)?
+        // `subdir = "pkg/z"`: the package is that directory of the repository.
+        if spec.subdir is Some(sd) {
+            pkg_dir.push(b'/')?
+            put(&mut pkg_dir, ds.get_text(sd))?
+            subdir = sd
+        }
+        defer var label = List(u8).init(ds.alloc())
+        git_label(ds, &spec, commit, &mut label)?
+        shown_root = shown_root_of(ds, spec.name, &label)?
     }
     defer var mpath = List(u8).init(ds.alloc())
     join(&mut mpath, &pkg_dir, project.MANIFEST_NAME)?
@@ -204,7 +219,77 @@ pub fn load_package(
     }
     let pd = ds.text(&pkg_dir)?
     pkg_dir.deinit()
-    make_package(env, ds, sp, r, req, mi, pd, url, commit, hash, checkout, subdir)
+    let made = make_package(env, ds, sp, r, req, mi, pd, url, commit, hash, checkout, subdir)?
+    if made is Some(i) and sp.pkg_mut(i) is Some(p) {
+        p.toolchain = toolchain
+        p.shown_root = shown_root
+    }
+    Ok(made)
+}
+
+/// `web@toolchain`: what diagnostics name a fetched package's directory by (`PackageInfo.shown_root`).
+fn shown_root_of(ds: &mut Diagnostics, name: Text, label: []u8) Abort!Text {
+    let m = ds.mark()
+    ds.push_text(name)?
+    ds.push("@")?
+    ds.push(label)?
+    Ok(ds.since(m))
+}
+
+/// A git dependency's label in diagnostics: its tag (`v1.2.0`), else the first 12 digits of its commit.
+fn git_label(ds: &Diagnostics, spec: &DepSpec, commit: Text, out: &mut List(u8)) Abort!void {
+    let (kind, value) = project.dep_ref(*spec)
+    if kind is project.RefKind.Tag { return put(out, ds.get_text(value)) }
+    let c = ds.get_text(commit)
+    put(out, c.slice(0, if c.len < 12 { c.len } else { 12 }) ?? c)
+}
+
+/// The toolchain `charmi.lock` records for the `"toolchain"` dependency `spec`: the running toolchain's
+/// (`buildcache.compiler_id`, 12 digits) when the lock has none or `charmi update` names the package, else the
+/// recorded one.  Information only: a build on another toolchain notes "web: toolchain moved A -> B", never fails.
+fn locked_toolchain(
+    env: &Env,
+    ds: &mut Diagnostics,
+    sp: &SearchPath,
+    r: &mut Resolver,
+    spec: &DepSpec,
+) Abort!Text {
+    defer var id = List(u8).init(ds.alloc())
+    if not buildcache.compiler_id(env, &mut id) { return Ok(diagnostics.EMPTY) }
+    id.truncate(TOOLCHAIN_ID_LEN)
+    let now = ds.text(&id)?
+    let _ = get_lock(env, ds, sp, r)?
+    let old = match lock_get(ds, &r.lock, ds.get_text(spec.name)) {
+        Some(e) => e.toolchain,
+        None => diagnostics.EMPTY,
+    }
+    if old.len == 0 or ds.text_eq(old, now) or (r.fetch and named_for_update(ds, r, spec.name)) {
+        return Ok(now)
+    }
+    let m = ds.mark()
+    ds.push_text(spec.name)?
+    ds.push(": toolchain moved ")?
+    ds.push_text(old)?
+    ds.push(" -> ")?
+    ds.push_text(now)?
+    ds.push(" (`charmi update ")?
+    ds.push_text(spec.name)?
+    ds.push("` records it in `charmi.lock`)")?
+    let t = ds.since(m)
+    ds.note(t, None, None)?
+    Ok(old)
+}
+
+/// The digits of `buildcache.compiler_id` that `charmi.lock` records for a `"toolchain"` dependency.
+const TOOLCHAIN_ID_LEN: usize = 12
+
+/// `charmi update` (all), or `charmi update NAME` naming `name`.
+fn named_for_update(ds: &Diagnostics, r: &Resolver, name: Text) bool {
+    if r.update_all { return true }
+    for n in r.update_names.as_slice() {
+        if ds.text_eq(n, name) { return true }
+    }
+    false
 }
 
 pub fn make_package(
@@ -293,7 +378,10 @@ pub fn make_package(
         return Ok(None)
     }
     let real = real_of(ds, pkg_dir)?
-    let source = if url.len != 0 {
+    // A `"toolchain"` dependency's source is the toolchain, not where this machine keeps it: the lock is committed.
+    let source = if req.spec.toolchain {
+        ds.text(sections.TOOLCHAIN_SOURCE)?
+    } else if url.len != 0 {
         let m = ds.mark()
         ds.push("git+")?
         push_url(ds, url)?
@@ -543,7 +631,7 @@ pub fn lock_matches(ds: &mut Diagnostics, entry: &LockedPackage, spec: &DepSpec)
         same and
             kind_name(kind) == kind_name(ekind) and
             ds.text_eq(value, evalue) and
-            entry.subdir.len == 0,
+            ds.text_eq(entry.subdir, spec.subdir ?? diagnostics.EMPTY),
     )
 }
 
@@ -856,13 +944,7 @@ pub fn git_fetch(
         Some(e) => lock_matches(ds, &e, spec)?,
         None => false,
     }
-    if keep and not is_rev(kind) {
-        var named = false
-        for n in r.update_names.as_slice() {
-            if ds.text_eq(n, spec.name) { named = true }
-        }
-        if r.update_all or named { keep = false }
-    }
+    if keep and not is_rev(kind) and named_for_update(ds, r, spec.name) { keep = false }
     let e = entry ?? locked_package(diagnostics.EMPTY)
     // Byte copies of the pool texts (the pool grows while we work).
     defer var url = List(u8).init(ds.alloc())
