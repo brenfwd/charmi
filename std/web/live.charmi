@@ -7,6 +7,12 @@
 //     ...
 //     app.live.publish(&board)?            // from any handler, task or fiber
 //
+// or, when the state lives in something that changes (a database), let the channel follow it: a server task that
+// publishes `board(app)` at start and after each change (a burst of changes gives one publish of the newest
+// state), until the server stops:
+//
+//     http.serve_with_task(&env, addr, &app, ROUTES, app.live.follow(&app.commits, board))?
+//
 // and in the page, `charmi.live("/api/events", (board) => render(board))` (std.web's client snippet).
 //
 // Each message is encoded once (std.json's reflection) and kept, already framed as an SSE event with its id, in a
@@ -32,6 +38,7 @@ import std.embed
 import std.fiber
 import std.http
 import std.http.parse
+import std.http.task
 import std.io
 import std.json
 import std.json.write.ListWriter
@@ -41,6 +48,9 @@ import std.mem.Allocator
 import std.os
 import std.sync.Channel
 import std.sync.Mutex
+import std.sync.Notify
+import std.sync.Shared
+import std.sync.watch.Watcher
 import std.testing
 import std.time.Duration
 import std.web.site
@@ -387,6 +397,75 @@ pub fn Live(comptime T: type) type {
             self.hub.stream(req, res)
         }
 
+        /// A server task (the last argument of `http.serve_with_task`, or one of `http.tasks((..))`) that keeps
+        /// this channel following `source`: it publishes `f(state)` at once, then after each change of `source`
+        /// until the server stops.  Changes made while `f` runs or the message goes out coalesce: a burst of
+        /// commits gives one publish, of the newest state.  `source` is a `sync.Notify` (`conn.commits()`, a
+        /// `Shared(Notify)`) or a `sync.Watch`; `f` is `fn(state: &S) E!T`, and its `Err` is printed to stderr
+        /// and the channel goes on following (a busy database's next commit retries).
+        ///
+        ///     fn board(app: &App) !Board { .. }
+        ///     http.serve_with_task(&env, addr, &app, ROUTES, app.live.follow(&app.commits, board))?
+        pub fn follow(self: &Self, comptime W: type, source: &W, comptime F: type, f: F) impl fn(
+            F.params.fields[0].ty,
+            http.Stop,
+        ) void {
+            comptime check_follow(T, F)
+            fn |self, source, f| (state, stop) { self.follow_source(W, source, F, f, state, stop) }
+        }
+
+        // `follow`'s task: subscribes to `source`, then follows it.  The subscription comes before the first `f`, so
+        // a change in between still wakes it.
+        fn follow_source(
+            self: &Self,
+            comptime W: type,
+            source: &W,
+            comptime F: type,
+            f: F,
+            state: F.params.fields[0].ty,
+            stop: http.Stop,
+        ) void {
+            comptime if not is_state_fn(F) {
+                // `check_follow` reported it; nothing more to say about the calls below
+            } else if W == Shared(Notify) {
+                self.follow_changes(u64, &mut source.get().subscribe(), F, f, state, stop)
+            } else if W == Notify {
+                self.follow_changes(u64, &mut source.subscribe(), F, f, state, stop)
+            } else {
+                self.follow_changes(
+                    @type_of(source.get()),
+                    &mut source.subscribe(),
+                    F,
+                    f,
+                    state,
+                    stop,
+                )
+            }
+        }
+
+        // `follow`'s loop on one subscription.
+        fn follow_changes(
+            self: &Self,
+            comptime V: type,
+            sub: &mut Watcher(V),
+            comptime F: type,
+            f: F,
+            state: F.params.fields[0].ty,
+            stop: http.Stop,
+        ) void {
+            loop {
+                match f(state) {
+                    Ok(v) => match self.publish(&v) {
+                        Ok(_) => {},
+                        Err(PublishError.Closed) => return,
+                        Err(e) => task.report_error("a live channel's publish (`Live.follow`)", &e),
+                    },
+                    Err(e) => task.report_error("a live channel's state (`Live.follow`)", &e),
+                }
+                if stop.wait_change(sub).is_err() { return }  // the server stops, or the source was sealed
+            }
+        }
+
         /// The number of open streams.
         pub fn clients(self: &Self) usize { self.hub.clients() }
 
@@ -398,6 +477,17 @@ pub fn Live(comptime T: type) type {
             let Self { hub } = self
             hub.deinit()
         }
+    }
+}
+
+// `Live(T).follow`'s `f` is `fn(state: &S) E!T`.
+fn is_state_fn(comptime F: type) bool { F.kind_of == .Fn and F.params.fields.len == 1 }
+
+fn check_follow(comptime T: type, comptime F: type) void {
+    comptime if not is_state_fn(F) {
+        @compile_error(
+            "std.web: `Live.follow` takes the state's function `fn(state: &S) !T`, with the server's state `S` and the channel's message `T`",
+        )
     }
 }
 

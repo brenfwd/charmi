@@ -65,6 +65,17 @@ fn send_due(app: &App) !void { .. }                 // once a minute: whatever i
 http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), send_due))?
 ```
 
+Several tasks are one with `http.tasks((..))`: each runs on a fiber of its own, all see the same stop, and the
+server waits for every one.  A `web.Live` channel that follows the database is such a task
+([Web front ends](27-web-front-ends.md)):
+
+```charmi
+http.serve_with_task(&env, addr, &app, ROUTES, http.tasks((
+    http.every(Duration.from_secs(60), send_due),
+    app.live.follow(&app.commits, board),
+)))?
+```
+
 A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
 with `IoError.BrokenPipe` once the server stops, even in a loop that never looks at `req.stop()`.
 
