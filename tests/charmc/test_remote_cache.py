@@ -35,6 +35,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
+from tests import compiler as _compiler  # noqa: E402
 from tests.charmc.test_buildcache import EXPECTED, charmc, make_package  # noqa: E402
 
 TIMEOUT = 300.0
@@ -234,6 +235,8 @@ class RemoteCase(unittest.TestCase):
         self.xb = os.path.join(self.tmp, "xdg-b")
         os.mkdir(self.xa)
         os.mkdir(self.xb)
+        for xdg in (self.xa, self.xb):
+            _compiler.share_c_facts(xdg)
 
     def run_on(self, pkg: str, xdg: str, extra: dict[str, str] | None = None,
                args: list[str] | None = None) -> subprocess.CompletedProcess:
