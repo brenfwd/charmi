@@ -7,7 +7,6 @@ Autocompleted, Lean output) plus compile speed.
 
 ## Bugs to fix now
 
-- **charmc segfaults emitting partitions** (M, Opus; backend): a 230-line std.web program (an early tests/run/web_site.charmi) crashes `charmc build` in LLVM's lazy bitcode reader (`BitcodeReader::parseFunctionBody` under `LLVMRunFunctionPassManager` in `backend.llvm` `emit_partitions`); `check` is clean.  Corrupt bitcode for one function or a module shared or freed across partitions.  Repro: `tests/backlog/llvm_partition_bitcode_crash/` (lane std-web-1).
 - **A lone `closed()` arm for a cancel signal** (S-M, Opus; std-serve-live, ergonomics): `select { .., c.closed()
   => break }` on a `sync.Cancel` (a channel that is only sealed) is T0807 (`sema/select.charmi` `missing_closed`),
   so it needs a dead `let _ = c.recv() => {}` arm beside it.  Allow a `closed()` arm alone (lower it as a receive
@@ -77,7 +76,7 @@ Generated boilerplate / Inescapable safety
 Composable / Autocompleted (std API)
 26. **std.pipe** (M, Sonnet): `Reject.Invalid(209)` has no expected value; compression per-frame allocation (`Zlib` decoder per frame, level fixed at 1 until `Zlib.at`); linear layers in `Switch`; Translate / Tap do not descend into dispatch payloads; a user layer's `LEVEL` in hover; user framers / `Lines` / `Delimited` / MQTT header option; masking as a frame layer (trigger: a second masked protocol); `send(writer)` keeping an offset, `feed` copies from a read buffer (spare-capacity `fill`); a failing-socket regression test for the advanced cipher (needs the fiber scheduler).
 27. **std.wire / json** (S, Sonnet): std.json / std.cli variant renames through `v.annotation(..)`; `etag_matches` takes one tag, not `If-None-Match` lists or `*`; a `[` in a glob is C0201.
-28. **Flat helpers**: std `Str.lit(` 20 / `dyn io.Writer(` 8 and examples' 52 `dyn io.Writer(` sites (phase B, needs a seed on phase A's commit), the Minecraft server's 4 `Str.lit(` and `.bytes()`, then remove `Str.bytes()` with an N0004 help naming `as_bytes()`; `[_]T` phase B for charmc's hand-counted tables (`codes.charmi` ERROR_CODES, `lexer.PUNCTS`, ...), `x = x +% y` to `x +%= y`, `const_i64` to `i64`; the 79 `List(u8).init(out.alloc)` sites to `new_like()` (cosmetic).
+28. **Flat helpers**: std `Str.lit(` 20 / `dyn io.Writer(` 8 and examples' 52 `dyn io.Writer(` sites (phase B, needs a seed on phase A's commit), the Minecraft server's 4 `Str.lit(` and `.bytes()`, then remove `Str.bytes()` with an N0004 help naming `as_bytes()`; `[_]T` phase B for charmc's hand-counted tables (`codes.charmi` ERROR_CODES, `lexer.PUNCTS`, ...), `x = x +% y` to `x +%= y`, `const_i64` to `i64`; the 79 `List(u8).init(out.alloc)` sites to `init_like()` (cosmetic).
 29. **charmc codebase migration** (L, Sonnet, lane-by-file): `List`-backed id tables (`1,255` `NONE`, `894` `.get(as usize)`, `376` `u32.try_from(len)`) to `Arena(T, Id)` + `?Id`; `214` `internal`, `105` `oom(`, `132` `.Variant => "Variant"` arms (~255 irregular name arms; `sema/macro_body.charmi` `delim_text` needs `import std.meta as ..`); `examples/minecraft` 15 manual `unlock`s to `with_lock`; arena accessors returning `?&Node` and the 77 `?? return Err(Abort.Internal)` sites; split sema's `Checker` / `BodyChecker` (8zb 4a); ~1,900 index loops and 2,400 `say` builders (8zb 9); 645 `TEMP(` markers name unfinished work (the spec 11 "Post-bootstrap cleanup" item stays unticked).  Struct keys need `pub` fields and no padding (`T.private_fields` landed, needs a seed).
 
 Lean output
@@ -92,6 +91,7 @@ Platform and tooling
 36. **Remote build cache / workspaces** (L, Opus): prefetch of a `--variants` build's `obj` entries (codegen split from emission across variants) and other members' `build` keys; one compile of a shared path dependency across members (per-module cache entries, 12b); `build --variants` stays `obj`-only until measured.
 37. **`getaddrinfo` on LLVM-libc** (M, Opus): no DNS over TCP after TC, no EDNS0, no RFC 6724 ordering, ignores `AI_ADDRCONFIG` (repro: a name with more than 16 addresses); upstream third_party/patches/llvm-libc (each needs `libc/test/src/` tests; 0008 correctly rounded `sinh` / `cosh` / `tanh`); drop each patch once a pinned release has it.
 38. **Charmc gaps**: audit items in docs/checklists/phase8zc-m4-triage.md (`@unittest.expectedFailure` markers, grep `charmc gap`); comptime `read` deep copies (8zb item 7 audit).
+39. **Packages UX leftovers** (S, Sonnet; packages U1b ergonomics review, 2026-11-25): a `charmi add` usage error prints the whole usage text after its one-line reason (print the reason and `see charmi help add`; shared `usage` of every `pkgcmd`); `charmi add file://$PWD/../repo` keeps `..` in the URL (canonicalize `file:` paths); `charmi update` prints "Unchanged N packages" and then fetch's "locked N packages" line; K0101 covers a module/dependency name clash, a `[patch]` without charmi.toml and a toolchain without the package (a code of its own for the clash, with `charmi explain`).  A moved-module hint for `import std.web` is the lane packages-fix's (`charmi fix` std.web -> web, U3).
 
 
 ## Future work (not scheduled)
@@ -115,6 +115,11 @@ Platform and tooling
 - **`for x in seq` over a type with `iter()`.**  `rpc.Seq(T)` / `wire.Seq` need `.iter()`; `for` accepts arrays,
   slices, `List` and iterators only (T0001).
 
+## Ergonomics review of magic-concurrency (2026-11-24)
+
+- **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
+  body-wide C0005 check is kept, for the reason in decision structured-concurrency.)
+
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
 - **Slices have no `first()` / `last()`.**  A reviewer passing `&xs` to a `[]T` parameter reached for `w.first()`
@@ -136,6 +141,19 @@ Platform and tooling
 
 ## std.db.orm after std-orm-1 (2026-11-24; decision std-orm, docs/ergonomics-orm.md)
 
+- **`query_as(Row) { .. }`** (S, Sonnet; macros): a method macro cannot take a plain argument and a trailing brace
+  (fixed `Ast` parameters take only braces, a variadic tail refuses the trailing brace, M0006), so the spelling is
+  `query_as(Row, { .. })`.
+- **Compile cost of the statement macros** (M, Opus): std-orm-3 sized the tokens and schema columns to the
+  statement (15 s CPU, 1.2 GB for orm_fridgie); the rest of the parser state is small fixed arrays, because a
+  `std.meta.list.List` or `[]mut` field makes every value read out of the parser borrow all of it (B0002 on
+  `let t = tok(p); p.pos += 1`).  Either borrow summaries that see a comptime-only struct's list as owned storage,
+  or an interpreter that writes arrays in place, would finish the job.  Also seen: parser tokens kept in a
+  `List(Tok)` local (then `as_slice`) gave later macro expansions an earlier statement's tokens (wrong errors,
+  "Db.first .. reported by Db.exec"); a raw `@comptime_alloc` block does not.  No small repro yet.
+- **Struct spread for views** (M, design): a view over `i.*` repeats the table's columns in its struct.  Embedding
+  the table's struct (`pub item: Item`) needs the row decoder to build a nested struct value from reflection (no
+  struct spread, no generic struct literal); the macro sees the row type only as tokens.
 - **Text parameters take the caller's type** (M, Opus): `$name` binds `[]u8`, so a `String` (or a JSON-decoded
   patch body's `?String` / `??String`) needs `$(s.as_bytes())`.  Needs the generated `run` to take the argument's
   type (a macro gap: a type spliced into generated code, or `@type_of` of the caller's expression).

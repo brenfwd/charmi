@@ -1,4 +1,4 @@
-// std.db.orm.core: the data the compile-time SQL translator works on (std.db.orm, docs/std/27-typed-sql.md):
+// std.db.orm.core: the data the compile-time SQL translator works on (std.db.orm, docs/std/30-typed-sql.md):
 // the schema as the translator sees it, the query's tokens, value types, and the parser's state.
 //
 // Everything here runs at compile time.  The parser's state is one `Parser` value that the translator's
@@ -14,7 +14,8 @@ import std.meta.text
 
 /// The SQL type of a value.  `Any` is a value whose type SQL decides at run time (`json_extract`, a
 /// `json_each` value): it compares with everything and must be `CAST` to be read.  `Null` is the literal.
-pub const Kind = enum { Int, Real, Text, Bool, Null, Any }
+/// `Blob` is bytes (a `List(u8)` column).
+pub const Kind = enum { Int, Real, Text, Bool, Null, Any, Blob }
 
 /// One column of a table or view.  `table` and `field` index the Charmi types
 /// (`S.fields[table].ty.fields[field]`), so generated code can name the column's own type.
@@ -40,14 +41,11 @@ pub const Table = struct {
     pub query: Tokens,
 }
 
-pub const MAX_TABLES: usize = 32
-pub const MAX_COLUMNS: usize = 256
-
+/// The tables and views of a schema, in order, and their columns: table `t`'s are
+/// `columns[tables[t].first ..][.. tables[t].count]`.
 pub const Schema = struct {
-    pub tables: [MAX_TABLES]Table,
-    pub ntables: usize,
-    pub columns: [MAX_COLUMNS]Column,
-    pub ncolumns: usize,
+    pub tables: []Table,
+    pub columns: []Column,
 }
 
 // ---------------------------------------------------------------------------
@@ -124,21 +122,26 @@ pub const Out = struct {
 
 /// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
 /// A patch parameter (`$p.x ?? col`) is a `?T`: placeholder `slot` binds whether it is given, `slot + 1`
-/// its value.
+/// its value.  A list parameter (`IN $ids`) is a slice, `List` or array of `T`, bound as one JSON array that
+/// `json_each` reads.
 pub const Param = struct {
     pub code: Tokens,
     pub ty: Ty,
     pub span: Span,
     pub slot: usize,
     pub patch: bool,
+    pub list: bool,
+    /// An argument of `coalesce(..)` before the last: a value that is never NULL makes the rest dead.
+    pub coalesced: bool,
 }
 
 /// What a statement is: what the generated code does with it.
 pub const Verb = enum { Select, Insert, Update, Delete }
 
-pub const MAX_TOKENS: usize = 1024
 pub const MAX_RELS: usize = 96
-pub const MAX_RCOLS: usize = 384
+/// Columns of the statement's own relations (CTEs, subqueries, table functions); a schema table's are read
+/// from the schema (`col_at`).
+pub const MAX_RCOLS: usize = 192
 pub const MAX_SCOPE: usize = 32
 pub const MAX_OUTS: usize = 128
 pub const MAX_PARAMS: usize = 48
@@ -147,7 +150,8 @@ pub const MAX_REFS: usize = 64
 /// The translator's state.
 pub const Parser = struct {
     pub schema: Schema,
-    pub toks: [MAX_TOKENS]Tok,
+    /// The statement's tokens, `End` last (at `n`): as many as the statement has.
+    pub toks: []Tok,
     pub n: usize,
     pub pos: usize,
     /// The SQL rendered so far, in canonical form: quoted names, `?N` placeholders.
@@ -316,6 +320,7 @@ pub fn kind_name(comptime k: Kind) []u8 {
         .Bool => "a boolean",
         .Null => "NULL",
         .Any => "a value of any type",
+        .Blob => "a blob",
     }
 }
 
@@ -331,10 +336,23 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
         // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
         let blank = quote { _ }.get(0) ?? fail(q.span(), "an empty query", "")
         let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: blank }
+        let n = count_tokens(q)
+        let cells = @comptime_alloc(Tok, n + 1)
+        let _ = write_tokens(cells, 0, q, blank)
+        // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
+        unsafe {
+            *cells.add(n) = Tok {
+                k: Tk.End,
+                text: "",
+                up: "",
+                span: (*cells.add(n - 1)).span,
+                tree: blank
+            }
+        }
         var p = Parser {
             schema: schema,
-            toks: [none] ** MAX_TOKENS,
-            n: 0,
+            toks: unsafe { @comptime_slice(cells, n + 1) },  // SAFETY: cells 0 ..= n are written
+            n: n,
             pos: 0,
             sql: "",
             rels: [Rel { name: "", first: 0, count: 0, table: None, pending: false }] ** MAX_RELS,
@@ -356,7 +374,15 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
             outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None }] ** MAX_OUTS,
             nouts: 0,
             params: [
-                Param { code: quote {}, ty: UNTYPED, span: q.span(), slot: 0, patch: false }
+                Param {
+                    code: quote {},
+                    ty: UNTYPED,
+                    span: q.span(),
+                    slot: 0,
+                    patch: false,
+                    list: false,
+                    coalesced: false,
+                }
             ] **
                 MAX_PARAMS,
             nparams: 0,
@@ -385,34 +411,34 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
             nexpect: 0,
             expect_level: 0,
         }
-        push_tokens(&mut p, q, blank)
-        p.toks[p.n] = Tok { k: Tk.End, text: "", up: "", span: p.toks[p.n - 1].span, tree: blank }
         p.start = p.toks[0]
-        for t in 0..schema.ntables {
-            let tb = schema.tables[t]
+        for (t, tb) in schema.tables.enumerate() {
             let r = add_rel(&mut p, tb.name, Some(t))
-            for c in tb.first..tb.first + tb.count {
-                let col = schema.columns[c]
-                let ty = Ty { kind: col.kind, nullable: col.nullable, column: Some(c), param: None }
-                add_col(&mut p, r, col.name, ty, q.span())
-            }
+            p.rels[r].first = tb.first
+            p.rels[r].count = tb.count
         }
+        // Relation `t` is table `t`, whose columns are the schema's own: column `c` is `columns[c]`.
+        p.ncols = schema.columns.len
         p
     }
 }
 
-fn push_tokens(p: &mut Parser, q: Tokens, blank: TokenTree) {
+/// The number of tokens `write_tokens` makes of `q`: a group is its tokens and two more.
+fn count_tokens(q: Tokens) usize {
+    var n: usize = 0
     for t in q {
-        if p.n + 2 >= MAX_TOKENS {
-            fail(
-                q.span(),
-                text.fmt("the statement is too long (at most {} tokens)", MAX_TOKENS),
-                "split it in two",
-            )
-        }
+        n += match t { .Token(_) => 1, .Group(g) => count_tokens(g.tokens) + 2 }
+    }
+    n
+}
+
+/// Writes the tokens of `q` from cell `k` of `cells` (`count_tokens(q)` of them); the next free cell.
+fn write_tokens(cells: *mut Tok, first: usize, q: Tokens, blank: TokenTree) usize {
+    var k = first
+    for t in q {
         match t {
             .Token(tok) => {
-                let k = match tok.kind {
+                let kind = match tok.kind {
                     .Ident | .Keyword => Tk.Word,
                     .Int => Tk.Int,
                     .Float => Tk.Real,
@@ -424,32 +450,48 @@ fn push_tokens(p: &mut Parser, q: Tokens, blank: TokenTree) {
                     ),
                     _ => Tk.Punct,
                 }
-                let up = if k == Tk.Word { upper(tok.text) } else { tok.text }
-                p.toks[p.n] = Tok { k: k, text: tok.text, up: up, span: tok.span, tree: t }
-                p.n += 1
+                let up = if kind == Tk.Word { upper(tok.text) } else { tok.text }
+                // SAFETY: `k` < `count_tokens` of the whole query, the cells `parser` allocated.
+                unsafe {
+                    *cells.add(k) = Tok { k: kind, text: tok.text, up: up, span: tok.span, tree: t }
+                }
+                k += 1
             },
             .Group(g) => {
                 if not (g.delim is .Paren) {
                     fail(g.span, "SQL groups use parentheses", "write `( .. )`")
                 }
                 // `$( expr )` hands the group on; any other group's tokens are read one by one.
-                let after_dollar = p.n > 0 and
-                    p.toks[p.n - 1].k == Tk.Punct and
-                    mem.eql(p.toks[p.n - 1].text, "$")
-                p.toks[p.n] = Tok {
+                // SAFETY: cell `k - 1` is written (this function writes cells in order).
+                let last = if k > 0 {
+                    unsafe { *cells.add(k - 1) }
+                } else {
+                    Tok { k: Tk.End, text: "", up: "", span: g.span, tree: blank }
+                }
+                let after_dollar = last.k == Tk.Punct and mem.eql(last.text, "$")
+                let open = Tok {
                     k: Tk.Open,
                     text: "(",
                     up: "(",
                     span: g.span,
                     tree: if after_dollar { t } else { blank }
                 }
-                p.n += 1
-                push_tokens(p, g.tokens, blank)
-                p.toks[p.n] = Tok { k: Tk.Close, text: ")", up: ")", span: g.span, tree: blank }
-                p.n += 1
+                unsafe { *cells.add(k) = open }  // SAFETY: as above
+                k = write_tokens(cells, k + 1, g.tokens, blank)
+                unsafe {
+                    *cells.add(k) = Tok {
+                        k: Tk.Close,
+                        text: ")",
+                        up: ")",
+                        span: g.span,
+                        tree: blank
+                    }
+                }  // SAFETY: as above
+                k += 1
             },
         }
     }
+    k
 }
 
 /// A new relation named `name`; its columns are added with `add_col`.
@@ -463,12 +505,24 @@ pub fn add_rel(p: &mut Parser, name: []u8, table: ?usize) usize {
 }
 
 pub fn add_col(p: &mut Parser, r: usize, name: []u8, ty: Ty, at: Span) {
-    if p.ncols >= MAX_RCOLS {
+    if p.ncols - p.schema.columns.len >= MAX_RCOLS {
         fail(at, "too many columns in the relations of one statement", "split it in two")
     }
-    p.cols[p.ncols] = RCol { name: name, ty: ty }
+    p.cols[p.ncols - p.schema.columns.len] = RCol { name: name, ty: ty }
     p.ncols += 1
     p.rels[r].count += 1
+}
+
+/// Column `i` of the statement's relations: a schema column, or one of the statement's own (`add_col`).
+pub fn col_at(p: &Parser, i: usize) RCol {
+    if i < p.schema.columns.len {
+        let col = p.schema.columns[i]
+        return RCol {
+            name: col.name,
+            ty: Ty { kind: col.kind, nullable: col.nullable, column: Some(i), param: None }
+        }
+    }
+    p.cols[i - p.schema.columns.len]
 }
 
 pub fn tok(p: &Parser) Tok { p.toks[p.pos] }

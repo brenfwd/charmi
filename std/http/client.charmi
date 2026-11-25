@@ -14,11 +14,12 @@
 // `Fetch.pin` trusts one self-signed device by its certificate's SHA-256.  The request goes out with `Host`,
 // `Content-Length` and `Connection: close` (no pooling); the response is read whole, under `Fetch.body_limit`.
 //
-// A URL someone else supplied is fetched under a policy (server-side request forgery, DNS rebinding): the host is
-// resolved once, every address checked against `Fetch.allow`, and the connection made to a checked address; each
-// redirect (`Fetch.redirects`) is checked the same way.
+// Defaults are safe: a fetch reaches public addresses only (`Fetch.allow`), reads at most 16 MiB (`body_limit`) and
+// takes at most 60 s (`deadline`).  The host is resolved once, every address checked against `Fetch.allow`, and the
+// connection made to a checked address (server-side request forgery, DNS rebinding); each redirect
+// (`Fetch.redirects`) is checked the same way.  A local or LAN service is named:
 //
-//     http.fetch(&env, user_url, http.Fetch { allow: Policy.public_only(), redirects: 5 })?
+//     http.fetch(&env, "http://localhost:8080/x", http.Fetch { allow: Policy.loopback_only() })?
 //
 // Schemes: `http`, `https`, and IPP's `ipp` / `ipps` (HTTP on port 631, RFC 8010 / 7472).
 
@@ -49,6 +50,7 @@ import std.net.SocketAddr
 import std.net.policy.Policy
 import std.testing
 import std.time.Duration
+import std.time.Instant
 import std.url
 
 /// What `fetch` sends.
@@ -61,11 +63,17 @@ pub const Fetch = struct {
     pub body: []u8 = "",
     /// The longest wait for the connection, or for each of the server's bytes.
     pub timeout: Duration = Duration.from_secs(30),
-    /// The response's limits: its status line and fields as a request's, its body `body_limit`.
+    /// The longest the whole fetch may take, redirects included: 60 s by default (`None`: no limit but `timeout`
+    /// on each wait, which a server sending a byte just inside it each time defeats).  DNS resolution is not
+    /// covered.
+    pub deadline: ?Duration = Some(Duration.from_secs(60)),
+    /// The response's limits: its status line and fields as a request's, its body `body_limit` (16 MiB by
+    /// default); a larger body is `FetchError.TooLarge`: raise it with `.body_limit` for a big download.
     pub body_limit: usize = 16777216,
-    /// The addresses the request may reach, checked on the resolved addresses of every hop: anywhere by default;
-    /// `Policy.public_only()` for a URL a user supplied, `Policy.lan_only().ports(&[631])` for a LAN printer.
-    pub allow: Policy = Policy.any(),
+    /// The addresses the request may reach, checked on the resolved addresses of every hop: public addresses by
+    /// default.  A loopback or LAN target is `FetchError.Blocked`: name it, `Policy.loopback_only()` for a local
+    /// service, `Policy.lan_only().ports(&[631])` for a LAN printer, `Policy.any()` for no check.
+    pub allow: Policy = Policy.public_only(),
     /// How many redirects (301, 302, 303, 307, 308) to follow; 0 returns the redirect itself, and one more than
     /// this many is `FetchError.TooManyRedirects`.
     pub redirects: u8 = 0,
@@ -79,7 +87,8 @@ pub const FetchError = enum {
     /// Not an `http`, `https`, `ipp` or `ipps` URL with a host and no user info, a header with a CR, LF or a bad
     /// name, or a `pin` on a URL without TLS.
     InvalidRequest,
-    /// Every address the host resolved to is outside `Fetch.allow` (this is the first one).
+    /// Every address the host resolved to is outside `Fetch.allow` (this is the first one); the default allows
+    /// public addresses only: set `allow: Policy.lan_only()`, `Policy.loopback_only()` or `Policy.any()`.
     Blocked(SocketAddr),
     /// More redirects than `Fetch.redirects`.
     TooManyRedirects,
@@ -93,7 +102,8 @@ pub const FetchError = enum {
     Crypto(CryptoError),
     /// The server's response broke HTTP/1.1, or it closed before the response was whole.
     InvalidResponse,
-    /// The response was over `Fetch.body_limit` or its head over the limits.
+    /// The response was over `Fetch.body_limit` (16 MiB by default: set `body_limit` to take more) or its head
+    /// over the limits.
     TooLarge,
 }
 
@@ -184,11 +194,15 @@ fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!Cl
     if not valid_request(&req) { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
     var at = url.Url.parse(alloc, text).map_err(invalid_url)?
+    let until = match req.deadline {
+        Some(d) => env.clock().now().checked_add(d),
+        None => None,
+    }
     var hop = req
     var hops: u8 = 0
     var credentials = true
     loop {
-        let r = fetch_one(env, tls, &at, &hop, credentials)
+        let r = fetch_one(env, tls, &at, &hop, credentials, until)
         let next = match &r {
             Ok(res) => if req.redirects > 0 { redirect_target(res, &at, alloc) } else { None },
             Err(_) => None,
@@ -222,20 +236,23 @@ fn fetch_on(env: &Env, tls: &ClientConfig, text: []u8, req: Fetch) FetchError!Cl
     }
 }
 
-// One request to `at`, under `req.allow` and `req.pin`; without the credential headers unless `credentials`.
+// One request to `at`, under `req.allow` and `req.pin`, given up at `until`; without the credential headers unless
+// `credentials`.
 fn fetch_one(
     env: &Env,
     tls: &ClientConfig,
     at: &url.Url,
     req: &Fetch,
     credentials: bool,
+    until: ?Instant,
 ) FetchError!ClientResponse {
     var u = target_of(at) ?? return Err(FetchError.InvalidRequest)
     u.credentials = credentials
     if req.pin.is_some() and not u.tls { return Err(FetchError.InvalidRequest) }
     let alloc = env.allocator()
-    var conn = connect(env, &u, req)?
+    var conn = connect(env, &u, req, until)?
     conn.set_timeout(Some(req.timeout))
+    conn.set_deadline(env.clock(), until)
     if not u.tls { return exchange(Conn, conn, &u, req, alloc) }
     let Some(pinned) = req.pin else { return handshake(tls, conn, &u, req, alloc) }
     let built = ClientConfig.builder(alloc).min_version(Version.Tls12).trust_pinned(pinned).build()
@@ -346,7 +363,7 @@ fn valid_request(req: &Fetch) bool {
 // The first address of `u.host` that `req.allow` allows and that takes a connection.  The host is resolved once
 // and the connection made to the address that was checked: a name that resolves differently the next time (DNS
 // rebinding) cannot slip past the policy.
-fn connect(env: &Env, u: &Url, req: &Fetch) FetchError!Conn {
+fn connect(env: &Env, u: &Url, req: &Fetch, until: ?Instant) FetchError!Conn {
     let addrs = match net.resolve(env.net(), env.allocator(), u.host, u.port) {
         Ok(a) => a,
         Err(_) => return Err(FetchError.Resolve),
@@ -361,7 +378,15 @@ fn connect(env: &Env, u: &Url, req: &Fetch) FetchError!Conn {
             continue
         }
         tried = true
-        match fiber.connect_timeout(env.net(), a, req.timeout) {
+        let wait = match until {
+            Some(i) => {
+                let left = i.since(env.clock().now()) ?? Duration.ZERO
+                if left.is_zero() { return Err(FetchError.Io(IoError.WouldBlock)) }
+                if left.as_nanos() < req.timeout.as_nanos() { left } else { req.timeout }
+            },
+            None => req.timeout,
+        }
+        match fiber.connect_timeout(env.net(), a, wait) {
             Ok(c) => return Ok(c),
             Err(e) => { last = e },
         }
@@ -579,28 +604,39 @@ fn fetchable(alloc: Allocator, text: []u8) bool {
 }
 
 test "target_of: schemes, default ports, IPv6, targets; anything else is None" (alloc: Allocator) {
-    let parsed = url.Url.parse(alloc, "HTTPS://Example.com/a/b?c=d#frag")?
-    defer parsed.deinit()
+    defer let parsed = url.Url.parse(alloc, "HTTPS://Example.com/a/b?c=d#frag")?
     let u = target_of(&parsed) ?? return Err(testing.fail("https"))
     testing.expect(u.tls and u.host == "example.com" and u.port == 443 and u.target == "/a/b?c=d")?
-    let lan = url.Url.parse(alloc, "http://127.0.0.1:8080")?
-    defer lan.deinit()
+    defer let lan = url.Url.parse(alloc, "http://127.0.0.1:8080")?
     let p = target_of(&lan) ?? return Err(testing.fail("port"))
     testing.expect(
         not p.tls and p.port == 8080 and p.authority == "127.0.0.1:8080" and p.target == "/",
     )?
-    let v6 = url.Url.parse(alloc, "http://[::1]:81/x")?
-    defer v6.deinit()
+    defer let v6 = url.Url.parse(alloc, "http://[::1]:81/x")?
     let six = target_of(&v6) ?? return Err(testing.fail("ipv6"))
     testing.expect(six.host == "::1" and six.port == 81 and six.authority == "[::1]:81")?
-    let printer = url.Url.parse(alloc, "ipps://printer.local/ipp/print")?
-    defer printer.deinit()
+    defer let printer = url.Url.parse(alloc, "ipps://printer.local/ipp/print")?
     let ipps = target_of(&printer) ?? return Err(testing.fail("ipps"))
     testing.expect(ipps.tls and ipps.port == 631 and ipps.target == "/ipp/print")?
     testing.expect(not fetchable(alloc, "ftp://x/"))?
     testing.expect(not fetchable(alloc, "http://user@x/"))?
     testing.expect(not fetchable(alloc, "mailto:a@b.c"))?
     testing.expect(not fetchable(alloc, "http://x:99999/"))?
+}
+
+fn allowed(req: &Fetch, text: []u8) bool {
+    match SocketAddr.parse(text) {
+        Some(a) => req.allow.allows(&a),
+        None => false,
+    }
+}
+
+test "a default Fetch is safe: public addresses, 16 MiB, 60 s" {
+    let req = Fetch {}
+    testing.expect(req.body_limit == 16777216)?
+    testing.expect((req.deadline ?? Duration.ZERO).as_secs() == 60)?
+    testing.expect(not allowed(&req, "127.0.0.1:80") and not allowed(&req, "192.168.1.2:80"))?
+    testing.expect(not allowed(&req, "169.254.169.254:80") and allowed(&req, "8.8.8.8:443"))?
 }
 
 test "a redirect turns a POST into a GET only where browsers do" {

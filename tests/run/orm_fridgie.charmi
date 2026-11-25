@@ -6,6 +6,7 @@
 // added: 3 ids
 // active: Milk (1.0 left, use by -), Eggs (12.0 left, use by -), Eggs (12.0 left, use by -)
 // by serial: Milk
+// by id: 1
 // by ids: Milk, Eggs
 // patched: 1, brand Acme, notes -
 // opened: 1, use by 2026-11-27
@@ -15,23 +16,30 @@
 // finished list: Eggs discarded
 // restored: 1
 // deleted: 1
+// finish deleted: 0
 // products: Eggs (bought 2), Milk (bought 1)
 // by code: Milk
 // product patched: 1
+// product 1: Milk, deleted 1
 // lookup stored: 1, again: 0
 // shopping: 2 rows, first Bread
 // shopping patched: 1, done
 // cleared: 1
+// shopping deleted: 1
 // events: 9
 // item events: 3
 // settings: {"label":"small"}
 // settings merged: {"label":"small","soon":3}
 // receipt: 1, items 0
+// receipt by id: Corner shop, 0 items
+// image set: 1, 6 bytes, image/png
 // report: {"since":
 // restock rows: 1
-// view json: {"id":3,"name":"Bread
+// view json: {"id":1,"name":"Bread
+// needs column: false, revision > 0: true, me: {"login":"ada@example.com","name":"Ada"}
 // transaction: 2 rows returned, rolled back: 0 left
 
+import std.collections.List
 import std.db.orm
 import std.db.sqlite
 import std.io
@@ -120,6 +128,8 @@ const Receipt = struct {
     @orm.default("'manual'") pub source: []u8,
     pub actor: ?[]u8,
     @orm.default("datetime('now')") pub created_at: []u8,
+    pub image: ?List(u8),
+    pub image_type: ?[]u8,
 }
 
 const Setting = struct {
@@ -128,7 +138,8 @@ const Setting = struct {
 }
 
 /// An item as the client sees it: the expiry that applies and how much is left.  Its fields are `String`s,
-/// so it is also the row type the API reads (`query_as(ItemView)`) and encodes as JSON.
+/// so it is also the row type the API reads (`query_as(ItemView)`) and encodes as JSON; the ORM releases
+/// them (no `deinit` here).
 const ItemView = struct {
     pub id: i64,
     pub serial: String,
@@ -159,9 +170,6 @@ const ItemView = struct {
     pub use_by: ?String,
     pub fraction_left: f64,
 
-    pub const DISPOSABLE = true
-    pub fn deinit(self: Self) void { meta.release_fields_of(Self, self) }
-
     pub const VIEW: Tokens = quote {
         SELECT i.*,
                CASE
@@ -183,9 +191,6 @@ const ShoppingJson = struct {
     pub done: bool,
     pub created_at: String,
     pub j: String,
-
-    pub const DISPOSABLE = true
-    pub fn deinit(self: Self) void { meta.release_fields_of(Self, self) }
 
     pub const VIEW: Tokens = quote {
         SELECT s.id, s.done, s.created_at,
@@ -294,21 +299,21 @@ fn items(db: &mut Db, out: &mut io.Stdout) !void {
     }
     out.println("")?
 
-    // fridgie ITEM_BY_SERIAL: `upper(trim(?1))`.
+    // fridgie ITEM_BY_SERIAL: `upper(trim(?1))`, bound from a `String` as it is.
     let first = db.first { SELECT serial FROM items WHERE id = 1 }? ?? return Err(error.NoItem)
     defer first.deinit()
-    let serial = first.serial.as_bytes()
-    let found = db.first_as(
+    defer let found = db.first_as(
         ItemView,
-        { SELECT * FROM item_view WHERE serial = upper(trim($serial)) },
+        { SELECT * FROM item_view WHERE serial = upper(trim($(first.serial))) },
     )?
-    match found {
-        Some(it) => {
-            defer it.deinit()
-            out.println("by serial: {}", &it.name)?
-        },
+    match found.get() {
+        Some(it) => out.println("by serial: {}", &it.name)?,
         None => out.println("by serial: none")?,
     }
+    // fridgie ITEM_BY_ID.
+    let one: i64 = 1
+    defer let by_id = db.query_as(ItemView, { SELECT * FROM item_view WHERE id = $one })?
+    out.println("by id: {}", by_id.len())?
 
     // fridgie ITEMS_BY_IDS: a JSON array of ids through json_each.
     let ids: []u8 = "[1, 2]"
@@ -408,6 +413,12 @@ fn change_items(db: &mut Db, out: &mut io.Stdout) !void {
     out.println("restored: {}", restored)?
     let third: i64 = 3
     out.println("deleted: {}", db.exec { DELETE FROM items WHERE id = $third }?)?
+    // fridgie FINISH_ITEM (on an item no longer active: nothing changes).
+    let finished_again = db.exec {
+        UPDATE items SET status = "consumed", finished_at = datetime("now"), waste_fraction = 0, actor = $actor
+        WHERE id = $third AND status = "active"
+    }?
+    out.println("finish deleted: {}", finished_again)?
     Ok()
 }
 
@@ -446,6 +457,17 @@ fn products(db: &mut Db, out: &mut io.Stdout) !void {
         UPDATE products SET category = $category ?? category, shelf_days = $shelf ?? shelf_days WHERE id = $id
     }?
     out.println("product patched: {}", patched)?
+    // fridgie PRODUCT_BY_ID and DELETE_PRODUCT.
+    let by_id = db.first { SELECT name FROM products WHERE id = $id }?
+        ?? return Err(error.NoProduct)
+    defer by_id.deinit()
+    let two: i64 = 2
+    out.println(
+        "product {}: {}, deleted {}",
+        id,
+        &by_id.name,
+        db.exec { DELETE FROM products WHERE id = $two }?,
+    )?
     // fridgie STORE_LOOKUP: INSERT .. SELECT from a subquery, CASE over instr, ON CONFLICT DO NOTHING.
     let upc: []u8 = "4006381333931"
     let name: ?[]u8 = Some(" Stabilo ")
@@ -487,8 +509,9 @@ fn lookup(
 }
 
 fn shopping(db: &mut Db, out: &mut io.Stdout) !void {
-    // fridgie INSERT_SHOPPING .. RETURNING id.
-    let name: []u8 = " Bread "
+    // fridgie INSERT_SHOPPING .. RETURNING id; the name is a `String`, as a JSON body decodes it.
+    let name = String.from(db.connection().alloc, " Bread ")?
+    defer name.deinit()
     let qty: ?[]u8 = Some("")
     let note: ?[]u8 = None
     let product: ?i64 = None
@@ -518,8 +541,13 @@ fn shopping(db: &mut Db, out: &mut io.Stdout) !void {
     let state = db.first { SELECT done FROM shopping WHERE id = $(row.id) }?
         ?? return Err(error.NotInserted)
     out.println("shopping patched: {}, {}", patched, if state.done { "done" } else { "open" })?
-    // fridgie CLEAR_SHOPPING_DONE.
+    // fridgie SHOPPING_BY_ID, CLEAR_SHOPPING_DONE and DELETE_SHOPPING.
+    let by_id = db.first { SELECT j FROM shopping_json WHERE id = $(row.id) }?
+        ?? return Err(error.NotInserted)
+    defer by_id.deinit()
     out.println("cleared: {}", db.exec { DELETE FROM shopping WHERE done = 1 }?)?
+    let jam: i64 = 2
+    out.println("shopping deleted: {}", db.exec { DELETE FROM shopping WHERE id = $jam }?)?
     Ok()
 }
 
@@ -593,6 +621,25 @@ fn receipts(db: &mut Db, out: &mut io.Stdout) !void {
     }?
     let items = match list.as_slice().get(0) { Some(row) => row.items, None => -1 }
     out.println("receipt: {}, items {}", r.id, items)?
+    // fridgie RECEIPT_BY_ID and RECEIPT_ITEMS.
+    let mine = db.first { SELECT store, total FROM receipts WHERE id = $(r.id) }?
+        ?? return Err(error.NoReceipt)
+    defer mine.deinit()
+    defer let bought = db.query_as(
+        ItemView,
+        { SELECT * FROM item_view WHERE receipt_id = $(r.id) ORDER BY id },
+    )?
+    out.println("receipt by id: {}, {} items", text_of(&mine.store), bought.len())?
+    // fridgie SET_RECEIPT_IMAGE and RECEIPT_IMAGE: a BLOB column (`?List(u8)`), bound from bytes.
+    let photo: []u8 = "PNG\x00\x01\x02"
+    let kind: ?[]u8 = Some("image/png")
+    let set = db.exec { UPDATE receipts SET image = $photo, image_type = $kind WHERE id = $(r.id) }?
+    let image = db.first {
+        SELECT image, image_type FROM receipts WHERE id = $(r.id) AND image IS NOT NULL
+    }? ?? return Err(error.NoReceipt)
+    defer image.deinit()
+    let size = match &image.image { Some(b) => b.len(), None => 0 }
+    out.println("image set: {}, {} bytes, {}", set, size, text_of(&image.image_type))?
     // fridgie PATCH_RECEIPT (part) and DELETE_RECEIPT.
     let currency: ??[]u8 = Some(None)
     let _ = db.exec { UPDATE receipts SET currency = $currency ?? currency WHERE id = $(r.id) }?
@@ -694,6 +741,32 @@ fn reports(db: &mut Db, out: &mut io.Stdout) !void {
     Ok()
 }
 
+fn system(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie NEEDS_RECEIPT_COLUMN: sqlite_master and pragma_table_info, read like tables.
+    let needs = db.first {
+        SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = "table" AND name = "items")
+           AND NOT EXISTS (SELECT 1 FROM pragma_table_info("items") WHERE name = "receipt_id") AS missing
+    }? ?? return Err(error.NoReport)
+    // ADD_RECEIPT_COLUMN would run as a raw step: db.exec_sql("ALTER TABLE items ADD COLUMN ..").
+    // fridgie REVISION: total_changes() and pragma_data_version.
+    let rev = db.first { SELECT total_changes() + (SELECT data_version FROM pragma_data_version) AS revision }?
+        ?? return Err(error.NoReport)
+    // fridgie ME: the login headers as JSON.
+    let login: []u8 = "ada@example.com"
+    let who = String.from(db.connection().alloc, "Ada")?
+    defer who.deinit()
+    let me = db.first { SELECT json_object("login", CAST($login AS TEXT), "name", CAST($who AS TEXT)) AS me }?
+        ?? return Err(error.NoReport)
+    defer me.deinit()
+    out.println(
+        "needs column: {}, revision > 0: {}, me: {}",
+        needs.missing,
+        (rev.revision ?? 0) > 0,
+        &me.me,
+    )?
+    Ok()
+}
+
 fn transaction(db: &mut Db, out: &mut io.Stdout) !void {
     // RETURNING inside a transaction; the errdefer rolls it back on any early exit.
     var tx = db.transaction()?
@@ -745,6 +818,7 @@ pub fn main(env: Env) !void {
     settings(&mut db, &mut out)?
     receipts(&mut db, &mut out)?
     reports(&mut db, &mut out)?
+    system(&mut db, &mut out)?
     transaction(&mut db, &mut out)?
     Ok()
 }

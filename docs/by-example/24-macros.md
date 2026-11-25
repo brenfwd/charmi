@@ -124,7 +124,8 @@ twice: 23
   function) or a type.
 - A `{..}` argument is passed as code, unevaluated. `count_words() { .. }` passes a trailing block; a method macro
   takes it without `()`: `acc.add_words { .. }` (a `{` on the same line after `x.m`; in an `if` / `while` head it
-  is still the block).
+  is the block unless the condition goes on after its `}`: `if db.exec { DELETE .. }? == 0 {`).  The receiver may
+  be any expression, its type inferred: `g.get_mut().first_as(Row, { .. })`.
 - A function with a parameter of a comptime-only type (`t: TokenTree`, `at: Span`, `p: &mut Parser` holding
   `Tokens`) runs only at compile time, so a translator is ordinary code: helpers and methods that take state by
   `&mut` and `return` early. A `return` in a `comptime` block returns from the function.

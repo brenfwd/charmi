@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from tests import compiler
-from tests.procs import performance
+from tests.procs import instructions_of, performance
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -47,18 +47,13 @@ MODES = {
 }
 
 
-# The best of RUNS CPU times per mode: one run slowed by a loaded host (cache contention under the gate) does not
-# decide the comparison.
-RUNS = 7
-
-
 class MapKeyPerf(unittest.TestCase):
 
     @performance
     def test_tuple_key_is_not_slower_than_packed_key(self) -> None:
         tmp = tempfile.mkdtemp(prefix="charmi-mapkey-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        times = {}
+        times: dict[str, int] = {}  # user-mode instructions per mode
         for mode, (key, make) in MODES.items():
             src = os.path.join(tmp, mode + ".charmi")
             text = PROGRAM.replace("KEY", key)
@@ -69,16 +64,9 @@ class MapKeyPerf(unittest.TestCase):
             r = subprocess.run([*compiler.command(), "build", src, "-O2", "-o", exe], cwd=ROOT,
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stderr)
-            best = None
-            for _ in range(RUNS):
-                before = os.times()
-                r = subprocess.run([exe], capture_output=True, text=True, timeout=120)
-                after = os.times()
-                self.assertEqual(r.returncode, 0, r.stderr)
-                t = (after.children_user - before.children_user) + (after.children_system - before.children_system)
-                best = t if best is None else min(best, t)
-            times[mode] = best
-        self.assertLessEqual(times["tuple"], times["packed"] * 1.1 + 0.05, times)
+            r, times[mode] = instructions_of([exe], capture_output=True, text=True, timeout=1200)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLessEqual(times["tuple"], times["packed"] * 1.1, times)
 
 
 if __name__ == "__main__":

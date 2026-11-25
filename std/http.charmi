@@ -26,22 +26,26 @@
 //
 // The client: `http.fetch(&env, "https://host/path", http.Fetch { method: "POST", headers: ..., body: ... })`
 // over TCP or TLS (system roots), parking on a fiber or blocking off one.  A URL someone else supplied goes under
-// a policy, checked on the resolved addresses of every hop: `http.Fetch { allow: http.Policy.public_only() }`;
+// a policy, checked on the resolved addresses of every hop: `http.Fetch { allow: http.Policy.public_only() }` (the default; a loopback or LAN target needs `allow: http.Policy.loopback_only()` and so on);
 // a self-signed device is trusted by its certificate's SHA-256: `http.Fetch { pin: Some(http.Pin.cert_sha256(...)?) }`.
 
 pub import std.http.client
 pub import std.http.parse
 pub import std.http.server
+pub import std.http.status
+pub import std.http.task
 
 import std.crypto.tls.pin as tls_pin
 import std.env.Env
 import std.fiber
 import std.fiber.Inbox
 import std.fiber.Scheduler
+import std.net
 import std.net.policy
 import std.os.signal
 import std.os.signal.Signal
 import std.testing
+import std.time.Duration
 
 pub const Request = server.Request
 pub const Response = server.Response
@@ -50,8 +54,35 @@ pub const Stop = server.Stop
 pub const StreamError = server.StreamError
 pub const Server = server.Server
 pub const Options = server.Options
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait, in ms.
+pub const BUSY_RETRY_MS: u32 = server.BUSY_RETRY_MS
 /// The task of a server without one: `http.NoTask(App).run`.
 pub fn NoTask(comptime S: type) type { server.NoTask(S) }
+
+/// A server task that calls `tick(state)` every `period` until the server stops (SIGINT, SIGTERM): the last
+/// argument of `serve_with_task` / `serve_with_options`.  A tick's `Err` is printed to stderr and the next tick
+/// still comes; a tick running when the server stops finishes first, then the server returns.
+///
+///     fn tick(app: &App) !void { .. }                 // send what is due
+///     http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), tick))?
+pub fn every(comptime F: type, comptime period: Duration, comptime tick: F) fn(
+    F.params.fields[0].ty,
+    Stop,
+) void {
+    task.Every(F, period, tick).run
+}
+
+/// Several server tasks as one, the last argument of `serve_with_task` / `serve_with_options`: each runs on a
+/// fiber of its own beside the server, and the server waits for every one when it stops.
+///
+///     http.serve_with_task(&env, addr, &app, ROUTES, http.tasks((
+///         http.every(Duration.from_secs(60), tick),
+///         app.live.follow(&app.commits, board),     // std.web: publish on every database commit
+///     )))?
+pub fn tasks(comptime Ts: type, ts: Ts) impl fn(task.TasksState(Ts), Stop) void {
+    fn |ts| (state, stop) { task.run_from(Ts, &ts, 0, task.TasksState(Ts), state, stop) }
+}
+
 pub const HttpError = server.HttpError
 pub const Limits = parse.Limits
 pub const Fetch = client.Fetch
@@ -192,11 +223,11 @@ test "the stateless serve example in the module doc compiles" {
 
 test "a handler's inferred error set keeps the HttpError statuses; other errors are 500" {
     let Err(e) = not_found() else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(e), &e) == 404)?
+    testing.expect(status.status_of(@type_of(e), &e) == 404)?
     let Err(u) = unauthorized_or_custom(false) else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(u), &u) == 401)?
+    testing.expect(status.status_of(@type_of(u), &u) == 401)?
     let Err(t) = unauthorized_or_custom(true) else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(t), &t) == 500)?
+    testing.expect(status.status_of(@type_of(t), &t) == 500)?
     let h = HttpError.TooManyRequests
-    testing.expect(server.status_of(HttpError, &h) == 429)?
+    testing.expect(status.status_of(HttpError, &h) == 429)?
 }

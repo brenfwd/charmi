@@ -1,26 +1,18 @@
 # 27. Threads, Atomic and Mutex
 
-`std.thread` runs code in parallel. A `thread.Scope` lets threads borrow from the current stack frame, and all
-of them are joined before it closes. `std.sync` has `Atomic`, `Mutex`, `RwLock` and `Channel`.
+`std.thread` runs code in parallel. `thread.scope` runs a body whose threads may borrow from the current stack
+frame; every one of them is joined before the call returns. `std.sync` has `Atomic`, `Mutex`, `RwLock` and `Channel`.
 
 ```charmi
-import std.collections.List
 import std.io
 import std.sync.Atomic
 import std.sync.Mutex
 import std.thread
 
-const STACK: usize = 64 * 1024
-
 fn sum(xs: []u32) u64 {
     var s: u64 = 0
     for x in xs { s +%= x as u64 }
     s
-}
-
-fn join_all(hs: List(thread.ScopedHandle(void))) void {
-    let rest = for h in hs.drain() { h.join() }  // each handle is linear: join every one
-    rest.free_empty()
 }
 
 pub fn main(env: Env) !void {
@@ -31,21 +23,15 @@ pub fn main(env: Env) !void {
 
     let total = Atomic(u64).init(0)
     let log = Mutex(u32).init(0)  // how many threads finished
-    var scope = thread.Scope.init(env.allocator())  // scoped threads may borrow from this stack frame
-    var hs = List(thread.ScopedHandle(void)).init(env.allocator())
-    for q in 0usize..4 {
-        let part = data.slice(q * 25, q * 25 + 25) ?? break
-        let job = fn |part, &total, &log| () {  // the result is the body's: `void`
-            _ = total.fetch_add(sum(part), .Relaxed)
-            log.with(fn (n) { *n +%= 1 })  // runs under the lock
+    thread.scope(env.allocator(), fn |&data, &total, &log| (g) {  // its threads may borrow from this frame
+        for q in 0usize..4 {
+            let part = data.slice(q * 25, q * 25 + 25) ?? break
+            g.spawn(fn |part, &total, &log| () {  // the thread's result is the body's: `void`
+                _ = total.fetch_add(sum(part), .Relaxed)
+                log.with(fn (n) { *n +%= 1 })  // runs under the lock
+            })
         }
-        match scope.spawn(STACK, job) {
-            Ok(h) => { _ = hs.try_push(h).or_else_back(fn (h) { h.join() }) },  // no room: join now
-            Err((_, f)) => f(),  // could not start a thread: run the job here
-        }
-    }
-    join_all(hs)
-    scope.close()
+    })  // every thread is joined here
     out.println("{} threads summed 1..100: {}", log.into_inner(), total.into_inner())?
     Ok()
 }
@@ -56,12 +42,16 @@ $ charmi run 27-threads.charmi
 4 threads summed 1..100: 5050
 ```
 
-- `scope.spawn(stack_size, closure)` returns a linear handle: `join` it. When a thread cannot start, the
-  closure comes back in the error, and you can run it yourself.
-- A `List` of linear handles is emptied with `for h in hs.drain() { .. }`, which returns the empty list's storage;
-  `free_empty()` frees it. `try_push` hands the value back when it cannot allocate, and `or_else_back` handles it.
-- `.Relaxed` is the memory ordering of the atomic add. `STACK` is each thread's stack size; the compiler checks the
-  closure fits.
+- `g.spawn(closure)` starts a thread of the scope; it cannot fail: a thread that cannot start runs here and now.
+  What a thread borrows stays borrowed until the scope ends, so the body cannot change `data` meanwhile (B0002),
+  and a thread cannot borrow a local of the body, which is gone before the scope waits (B0101).
+- `g.cancel()` asks the scope's threads to stop: each watches `let stop = g.cancel_signal()` with
+  `stop.is_cancelled()`, `stop.wait()`, `while stop.sleep(d) { .. }`, or a `stop.closed() => break` arm in a
+  `select` beside the work's channel. `fiber.scope` is the same for fibers.
+- `thread.Scope` is the lower level: `scope.spawn(stack_size, closure)` returns a linear handle you `join`, and a
+  closure that cannot start comes back in the error.
+- `.Relaxed` is the memory ordering of the atomic add. A scope's threads get `thread.GROUP_STACK` (1 MiB);
+  `g.spawn_sized(stack_size, closure)` picks another, and the compiler checks the closure fits.
 - `m.with(fn (x) { .. })` runs a closure while holding the lock. `m.lock()` gives a guard you `unlock()`.
 - Data crossing threads must be `Send`/`Sync`; the compiler checks the captures.
 - `thread.spawn(alloc, stack_size, closure)` starts a thread that cannot borrow; it returns its result

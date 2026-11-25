@@ -33,6 +33,18 @@ def cpu_time() -> float:
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+STD_DIR = os.path.join(ROOT, "std") + os.sep
+
+
+def without_std(text):
+    """A depfile's text (str or bytes) without the lines of the standard library's modules: every program loads
+    std.meta (derived `deinit`s) and its imports, listed by absolute path before the package's own files."""
+    if isinstance(text, bytes):
+        prefix = b" " + os.fsencode(STD_DIR)
+        return b"".join(line for line in text.splitlines(keepends=True) if not line.startswith(prefix))
+    return "".join(line for line in text.splitlines(keepends=True) if not line.startswith(" " + STD_DIR))
+
+
 def cli_env() -> dict:
     env = dict(os.environ)
     old = env.get("PYTHONPATH", "")
@@ -113,7 +125,7 @@ class FileSystemTests(EmbedCase):
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(self.path("deps.d")) as f:
-            self.assertEqual(f.read(), "src/main.charmi: \\\n charmi.toml \\\n src/a/m.charmi \\\n src/b/x.txt \\\n"
+            self.assertEqual(without_std(f.read()), "src/main.charmi: \\\n charmi.toml \\\n src/a/m.charmi \\\n src/b/x.txt \\\n"
                                        " src/main.charmi\n")
         proc = subprocess.run([*compiler.command(), "check", "--error-format=short", "src/missing.charmi"],
                               cwd=self.dir, env=cli_env(), capture_output=True, text=True, timeout=300)
@@ -183,7 +195,7 @@ class DepfileTests(EmbedCase):
         proc = self.run_cli(["check", "--emit-deps=app.d", "src/main.charmi"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(self.path("app.d")) as f:
-            text = f.read()
+            text = without_std(f.read())
         self.assertTrue(text.startswith("src/main.charmi: \\\n charmi.toml \\\n data/table.txt \\\n"), text)
         self.assertEqual(text.count("charmi.toml"), 1)
 
@@ -230,7 +242,7 @@ class DepfileTests(EmbedCase):
                               capture_output=True, timeout=300)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(self.path("deps/m.d"), "rb") as f:
-            self.assertEqual(f.read(), b"bad\xffdir/m.charmi: \\\n bad\xffdir/abc.txt \\\n bad\xffdir/m.charmi\n")
+            self.assertEqual(without_std(f.read()), b"bad\xffdir/m.charmi: \\\n bad\xffdir/abc.txt \\\n bad\xffdir/m.charmi\n")
         self.assertEqual(os.listdir(self.path("deps")), ["m.d"])
 
     def test_tab_colon_and_newline_paths(self):
@@ -246,7 +258,7 @@ class DepfileTests(EmbedCase):
         proc = self.run_cli(["check", "--emit-deps=m.d", "main.charmi"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with open(self.path("m.d")) as f:
-            self.assertEqual(f.read(), "main.charmi: \\\n a\\:b.txt \\\n main.charmi \\\n tab\\\tx.txt\n")
+            self.assertEqual(without_std(f.read()), "main.charmi: \\\n a\\:b.txt \\\n main.charmi \\\n tab\\\tx.txt\n")
         self.write("new\nline.txt", "3")
         self.write("nl.charmi", """\
             const C = @embed_file("new\\nline.txt")

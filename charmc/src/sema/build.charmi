@@ -31,6 +31,7 @@ import sema.hir
 import sema.hir.ExprId
 import sema.hir.HExprKind
 import sema.matching
+import sema.operand_release
 import sema.reflect
 import sema.state
 import sema.state.Checker
@@ -151,9 +152,6 @@ pub fn check_build(ck: &mut Checker, bc: &mut BodyChecker, e: ids.NodeId) Abort!
     if rows.len() != n as usize { return Err(Abort.Internal) }
     defer var values = List(ExprId).init(ck.alloc)
     defer var seen = List(ct_for.IterKey).init(ck.alloc)
-    // Fields built so far are released when a later one fails.
-    let release = releases_fields(ck, p, n)?
-    defer var stmts = List(StmtId).init(ck.alloc)
     let saved_scope = bc.scopes.current
     var ok = true
     for i in 0..n {
@@ -166,16 +164,22 @@ pub fn check_build(ck: &mut Checker, bc: &mut BodyChecker, e: ids.NodeId) Abort!
         ct_for_support.define_ct_const(ck, &mut bc.scopes, pr.name, pr.hygiene, cv)?
         let r = field_value(ck, bc, cl, p, i, fty)
         bc.scopes.current = saved_scope
-        var h = r?
-        if release {
-            h = bind_field(ck, bc, h, fty, i + 1 < n, c.span, &mut stmts)?
-        }
+        let h = r?
         if ck.ds.error_count() != errors_before { ok = false }
         let note = field_note(ck, p, i)?
         ct_for.note_errors_since(&mut ck.ds, first, &mut seen, note)?
         values.push(h)?
     }
     if not ok { return expr.err_expr(&mut ck.hir, c.span) }
+    // Fields built so far are released when a later one leaves early.
+    defer var hoisted = List(StmtId).init(ck.alloc)
+    operand_release.release_in_order(
+        ck,
+        bc,
+        &mut values,
+        operand_release.Owner.Fields(p),
+        &mut hoisted,
+    )?
     let run = ck.hir.expr_run(&values)?
     let lit = if is_tuple {
         ck.hir.add_expr(p, c.span, HExprKind.TupleLit(hir.HTupleLit { elems: run }))?
@@ -186,8 +190,7 @@ pub fn check_build(ck: &mut Checker, bc: &mut BodyChecker, e: ids.NodeId) Abort!
             union_member: -1
         }))?
     }
-    if not release { return Ok(lit) }
-    mk_block(&mut ck.hir, p, c.span, &stmts, lit)
+    operand_release.in_block(ck, p, c.span, &hoisted, lit)
 }
 
 /// The number of fields of the struct or elements of the tuple `p`.
@@ -208,60 +211,16 @@ fn member_ty(ts: &Types, p: TypeId, i: u32) TypeId {
 
 /// The name a built field's value is bound to for its release; a user
 /// cannot write it.
-const BUILT_FIELD_HIDDEN: []u8 = "built field"
 
 /// `build` binds each field's value in order and releases the linear ones
 /// built so far when a later field fails (`?` or `return` in its body)
 /// when some field of `P` is linear and every linear field has a
 /// `deinit` method.  A linear field without one keeps the struct literal
 /// written by hand (L0001 when a later field can fail).
-fn releases_fields(ck: &mut Checker, p: TypeId, n: u32) Abort!bool {
-    var any = false
-    var i: u32 = 0
-    while i < n {
-        let fty = member_ty(&ck.ts, p, i)
-        i +%= 1
-        if not is_linear(&mut ck.ts, fty)? { continue }
-        if control_support.assoc_fn(ck, fty, "deinit").is_none() { return Ok(false) }
-        any = true
-    }
-    Ok(any)
-}
 
 /// `let $field = h`, followed by `errdefer $field.deinit()` for a linear
 /// field that a later field could fail after (`later`); the value is the
 /// local.
-fn bind_field(
-    ck: &mut Checker,
-    bc: &mut BodyChecker,
-    h: ExprId,
-    fty: TypeId,
-    later: bool,
-    sp: Span,
-    stmts: &mut List(StmtId),
-) Abort!ExprId {
-    let l = expr.new_local(ck, bc, txt(ck, "$built_field")?, fty, false, sp)?
-    let pat = mk_pat_bind(ck, sp, fty, l)?
-    stmts.push(mk_let(ck, sp, pat, h)?)?
-    if later and is_linear(&mut ck.ts, fty)? {
-        let saved = bc.scopes.current
-        control_support.push_scope(ck, bc)?
-        control_support.define_hidden_as(ck, bc, BUILT_FIELD_HIDDEN, l)?
-        let call = control_support.mk_ast_hidden_call(
-            &mut ck.ast,
-            BUILT_FIELD_HIDDEN,
-            "deinit",
-            sp,
-        )?
-        let r = rc.check_expr(ck, bc, call.i, Some(types.VOID))
-        bc.scopes.current = saved
-        let called = r?
-        if not core.is_err(rc.hty(ck, called)) {
-            stmts.push(hstmts.mk_errdefer(ck, sp, called, sp, false)?)?
-        }
-    }
-    mk_local_ref(ck, fty, sp, l)
-}
 
 /// `fn (f) { .. }` with one parameter written at `e`, or None.
 fn closure_of(ck: &Checker, e: ast.NodeId) ?ast.Closure {

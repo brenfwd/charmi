@@ -1,5 +1,5 @@
-// sema.closures: closure literals, captures and calls (bootstrap sema.py ~615-735, ~15086-15335),
-// plus `check_block` and
+// sema.closures: closure literals, captures and calls (bootstrap sema.py ~615-735, ~15086-15335)
+// , plus `check_block` and
 // `check_pattern` (the rows in port_map).  The closure struct is named
 // `{closure@FILE:LINE:COL}` (it appears in messages and LLVM names);
 // captures keep their written order; the receiver mode is `self` if linear,
@@ -34,12 +34,12 @@ import sema.closures_diag.expected_signature
 import sema.closures_diag.failed_closure
 import sema.closures_diag.list_span
 import sema.closures_diag.report_param_not_inferred
+import sema.closures_result.closure_result
 import sema.closures_result.closure_symbol
 import sema.closures_result.inferred_body
 import sema.closures_result.note_closure_result
 import sema.closures_result.result_value
 import sema.closures_result.settle_final_result
-import sema.closures_sets.inferred_set_ok_node
 import sema.closures_sets.result_arg
 import sema.closures_support.CAP_VAR
 import sema.closures_support.Capture
@@ -98,6 +98,7 @@ import sema.macros
 import sema.matching
 import sema.methods
 import sema.methods_recv.adjust_receiver
+import sema.operand_release
 import sema.pat_support
 import sema.pattern
 import sema.state
@@ -135,7 +136,6 @@ import sema.types_kind.is_linear
 import sema.types_names.put_bound
 import sema.types_preds.is_error_set
 import sema.types_preds.is_result
-import sema.types_variants.make_result
 import sema.types_variants.retarget_result_ok
 import sema.untaken
 import sema.untaken_comptime
@@ -283,7 +283,12 @@ pub fn call_closure(
         }
         let none: [_]ExprId = []
         check_args_call(ck, bc, e, &ps, &[], &mut args)?
-        let c = mk_call_fn(&mut ck.hir, ret, esp, hfn, &args)?
+        // the closure's expression is evaluated before the block, so the arguments alone are released
+        let c = operand_release.release_call(
+            ck,
+            bc,
+            mk_call_fn(&mut ck.hir, ret, esp, hfn, &args)?,
+        )?
         ps.deinit()
         args.deinit()
         if coerce_support.is_empty_struct_lit(&mut ck.hir, cur) {
@@ -658,7 +663,7 @@ pub fn check_block(
         if block_stmt(ck, bc, s, &mut stmts)? { div = true }
         if bc.v.fn_body == Some(blk) and certain_return(ck, &stmts) {
             bc.v.ct_stopped = true  // the rest of the function body is never evaluated
-            untaken.checker_resolve_rest(ck, bc, ast.NodeId { i: blk }, i + 1)?  // but its names are resolved
+            untaken.checker_resolve_rest(ck, bc, ast.NodeId { i: blk }, i + 1)?  // but its names are still resolved
         }
     }
     // A macro call as the tail: its code is block contents spliced here,
@@ -862,45 +867,11 @@ fn finish_closure(
     let tname = take(ck)?
     let bound = bc.closure.bound
     bc.closure.bound = None  // not the bound of a closure in this one's body
-    // `fn(..) _`: the result is left to the body, set by its first `return` or its tail (`fix_result`)
-    // No expected `fn` type (`comptime F: type, f: F`, `let f = fn () { .. }`): a left-out result is the body's too
-    // (decision ergo-infer), `void` when the body ends without a value
-    let unbound_result = want.is_none() and cl.ret.is_none()
-    let infer_ret = match want {
-        Some(f) => state.is_result_hole(ck, f.ret),
-        None => unbound_result,
-    }
-    var ret = match want {
-        Some(f) => f.ret,  // a left-out result is the expected one
-        None => if unbound_result { state.result_hole(ck)? } else { types.VOID },
-    }
-    if infer_ret and cl.ret.is_some() { ret = types.VOID }  // the written one, below
-    var own_set: ?TypeId = None  // the set a `!T` result infers, or an unbound result whose body uses `?`
-    let try_infer = infer_ret and
-        cl.ret.is_none() and
-        not not_inferred and
-        closure_try.body_has_try(ck, cl.body.i)?
-    if try_infer {
-        let (own_result, err_set) = infer_try_result(ck, tname, esp)?
-        own_set = Some(err_set)
-        ret = own_result
-    }
-    if cl.ret is Some(rn) {
-        let (written, set) = written_result(ck, bc, rn, tname)?
-        ret = written
-        own_set = set
-    }
-    if not_inferred { ret = sema.core.ERR }
-    // A written result other than the expected one is reported at the closure's use (the bound or `fn` type it does not
-    // match): the body is not also checked against it.
-    var body_ret = ret
-    if cl.ret.is_some() and
-        own_set.is_none() and
-        want is Some(f) and
-        f.ret != ret and
-        not infer_ret {
-        body_ret = sema.core.ERR
-    }
+    let res = closure_result(ck, bc, cl, want, not_inferred, tname, esp)?
+    let ret = res.ret
+    let own_set = res.own_set
+    let infer_ret = res.infer_ret
+    let try_infer = res.try_infer
     // The struct of the captures.
     let st = capture_struct(ck, tname, tys, cap_keys, fspans)?
     if not sema.layout_checks.check_type_size(ck, st, Some(esp))? {
@@ -924,21 +895,7 @@ fn finish_closure(
     let prun = ck.hir.typed_run(hir.LocalId, &params)?
     let nparams = u32.try_from(params.len()) ?? 0
     params.deinit()
-    var cf = hir.new_function(tname, symbol, prun, ret, esp)
-    cf.closure_of = Some(st)
-    cf.locals = prun
-    // A closure made by the generic pre-check (not by a real instance it
-    // made) is never compiled.
-    cf.precheck = ck.v.prechecking > 0
-    if enclosing is Some(f) {
-        // Its errors the CIR checkers find get the enclosing instance's
-        // notes.
-        cf.instance_notes = f.instance_notes
-        cf.user_site = f.user_site
-        cf.foreign_target = f.foreign_target
-    }
-    if bc.v.unsafe_depth > 0 { cf.unsafe_context = true }  // its calls are written in `unsafe` code
-    let cfn = ck.hir.add_fn(cf)?
+    let cfn = add_call_fn(ck, bc, tname, symbol, enclosing, prun, ret, esp, st)?
     ck.ts.set_closure_call(st, cfn as u32, has_error)?
     ck.syms.structs.push(st)?
     ck.scopes.closure_fns.push(cfn)?
@@ -959,7 +916,7 @@ fn finish_closure(
         bc,
         &mut cb,
         cl,
-        body_ret,
+        res.body_ret,
         esp,
         st,
         kind,
@@ -996,13 +953,42 @@ fn finish_closure(
         exp_fn,
         bound,
         infer_ret,
-        unbound_result,
+        res.unbound_result,
         try_infer,
         first_diag,
         failed_span,
     )?
-    settle_final_result(ck, st, cfn, unbound_result, infer_ret)?
+    settle_final_result(ck, st, cfn, res.unbound_result, infer_ret)?
     mk_struct_lit(ck, st, esp, values)
+}
+
+/// Adds the call function `symbol` of closure struct `st`, made in the body `bc` checks inside `enclosing`.
+fn add_call_fn(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    tname: Text,
+    symbol: Text,
+    enclosing: ?hir.HFunction,
+    prun: hir.IdRun,
+    ret: TypeId,
+    esp: Span,
+    st: TypeId,
+) Abort!hir.FnId {
+    var cf = hir.new_function(tname, symbol, prun, ret, esp)
+    cf.closure_of = Some(st)
+    cf.locals = prun
+    // A closure made by the generic pre-check (not by a real instance it
+    // made) is never compiled.
+    cf.precheck = ck.v.prechecking > 0
+    if enclosing is Some(f) {
+        // Its errors the CIR checkers find get the enclosing instance's
+        // notes.
+        cf.instance_notes = f.instance_notes
+        cf.user_site = f.user_site
+        cf.foreign_target = f.foreign_target
+    }
+    if bc.v.unsafe_depth > 0 { cf.unsafe_context = true }  // its calls are written in `unsafe` code
+    ck.hir.add_fn(cf)
 }
 
 /// Checks a closure's parameters into `ptypes`/`pnodes`; true when one's type could not be inferred (T0003).
@@ -1104,44 +1090,6 @@ fn closure_params(
     pnames.deinit()
     pn_all.deinit()
     Ok(not_inferred)
-}
-
-/// The result type `?!` inference gives a closure, with its error set.
-fn infer_try_result(ck: &mut Checker, tname: Text, esp: Span) Abort!(TypeId, TypeId) {
-    let hole = state.result_hole(ck)?
-    let err_set = error_sets.new_closure_set(ck, tname, esp)?
-    let own_result = make_result(&mut ck.ts, hole, err_set)?
-    ck.syms.enums.push(own_result)?
-    Ok((own_result, err_set))
-}
-
-/// A closure's written result and the error set it infers (`!T` with the set left out), if any.
-fn written_result(ck: &mut Checker, bc: &mut BodyChecker, rn: ast.NodeId, tname: Text) Abort!(
-    TypeId,
-    ?TypeId,
-) {
-    var own_set: ?TypeId = None
-    var ret = types.VOID
-    let rsp = sema.expr.node_span(ck, rn)
-    match inferred_set_ok_node(&mut ck.ast, rn) {
-        Some(okn) => {
-            let ok0 = fnbody.eval_type(ck, bc, okn)?
-            let ok = sema.expr.runtime_type(ck, &bc.ct, ok0, rsp, "a closure's result", true)?
-            if error_sets.inferred_ok_type(&mut ck.ds, ok, rsp)? {
-                let err_set = error_sets.new_closure_set(ck, tname, rsp)?
-                own_set = Some(err_set)
-                ret = sema.layout_checks.result_of(ck, ok, err_set)?
-            } else {
-                ret = sema.core.ERR
-            }
-        },
-        None => {
-            let r0 = fnbody.eval_type(ck, bc, rn)?
-            ret = sema.expr.runtime_type(ck, &bc.ct, r0, rsp, "a closure's result", true)?
-        },
-    }
-    let _ = sema.layout_checks.check_type_size(ck, ret, Some(rsp))?
-    Ok((ret, own_set))
 }
 
 /// The struct of a closure's captures, one field per capture.

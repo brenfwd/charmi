@@ -1,0 +1,123 @@
+// The server's limits: `Options.head_timeout` (a client that never finishes its request head, slowloris, gets 408
+// and is closed, however fast its bytes come; one that finishes in time is served) and `Options.max_streams` (an
+// SSE stream past it gets 200 with `retry:` and no event, so a browser's EventSource reconnects later).
+import std.collections.List
+import std.fiber
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.time.Duration
+
+const STACK: usize = 262144
+
+const Nothing = struct {}
+
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("hi\n")
+    Ok()
+}
+
+// A stream that lasts until the server stops.
+fn events(req: &http.Request, res: &mut http.Response) !void {
+    var sse = res.sse()?
+    sse.comment("open")?
+    var stop = req.stop()
+    stop.wait()
+    Ok()
+}
+
+const ROUTES = (http.get("/", hello), http.get("/events", events))
+
+const SSE_HEAD: []u8 =
+    "GET /events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+
+// Sends `head` and reads the start of the answer: whether it is `want`.
+fn answer_starts(env: &Env, addr: SocketAddr, head: []u8, want: []u8) !bool {
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(head)?
+    var buf: [64]u8 = [0u8] ** 64
+    let n = conn.read(&mut buf).ok() ?? 0
+    let all: []u8 = &buf
+    Ok(mem.starts_with(u8, all.slice(0, n) ?? "", want))
+}
+
+fn steps(env: &Env, addr: SocketAddr, w: Stdout) !void {
+    let cut = answer_starts(env, addr, "GET / HTTP/1.1\r\nHost: localhost\r\n", "HTTP/1.1 408")?
+    w.print("an unfinished head gets 408: {}\n", cut)?
+    let whole = answer_starts(
+        env,
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "HTTP/1.1 200",
+    )?
+    w.print("a whole head is served: {}\n", whole)?
+    // the one stream allowed, held open
+    var first = fiber.connect(env.net(), addr)?
+    defer first.close()
+    first.write_all(SSE_HEAD)?
+    var buf: [256]u8 = [0u8] ** 256
+    let _ = first.read(&mut buf)?
+    let second = answer_ends(env, addr, SSE_HEAD, "\r\n\r\nretry: 5000\n\n")?
+    w.print("a stream past max_streams is told to retry: {}\n", second)?
+    Ok()
+}
+
+// Sends `head` and reads the whole answer (the server closes): whether it ends with `want`.
+fn answer_ends(env: &Env, addr: SocketAddr, head: []u8, want: []u8) !bool {
+    var conn = fiber.connect(env.net(), addr)?
+    defer conn.close()
+    conn.write_all(head)?
+    defer var got = List(u8).init(env.allocator())
+    var buf: [512]u8 = [0u8] ** 512
+    loop {
+        let n = conn.read(&mut buf).ok() ?? break
+        if n == 0 { break }
+        let all: []u8 = &buf
+        got.extend_from_slice(all.slice(0, n) ?? "")?
+    }
+    Ok(mem.ends_with(u8, got.as_slice(), want))
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var opts = http.Options.default()
+    opts.head_timeout = Duration.from_millis(200)
+    opts.max_streams = 1
+    var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    var state = Nothing {}
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx| () {
+        srv.run(&state, ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        if steps(env, addr, w).is_err() { _ = w.print("steps failed\n") }
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// an unfinished head gets 408: true
+// a whole head is served: true
+// a stream past max_streams is told to retry: true
