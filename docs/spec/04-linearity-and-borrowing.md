@@ -139,6 +139,15 @@ fn configure(fs: &Fs, a: Allocator) !Config {
 
 Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
 
+A struct, tuple or array literal (and `build`, D-2775) releases the linear operands it has already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
+
+```
+fn export(d: &Db, a: Allocator) !Export {
+    Ok(Export { items: d.query_as(Item, a, ITEMS)?, products: d.query_as(Product, a, PRODUCTS)? })
+    // the second `?` releases `items`
+}
+```
+
 ### 4.7 Linearity and errors
 
 A function that returns early with an error while holding linear values must consume them first, return them inside the error type, or release them with a `defer` (or an `errdefer`, 4.6). The `?` operator is checked like a `return`. Idiom:

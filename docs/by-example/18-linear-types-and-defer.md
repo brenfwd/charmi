@@ -83,6 +83,9 @@ second call failed: true
   and does nothing for `None`.  So `errdefer key.deinit()` (or `defer key.deinit()`, `defer let key = load()`)
   needs no helper function, and is disarmed where `key` was unwrapped (`if key is Some(k) { k.keep() }`) or
   handed on.  `errdefer if key is Some(k) { k.deinit() }` is an error whose fix is that one call.
+- A literal built from fallible calls needs no `defer` per field: in `Ok(Pair { a: open(1)?, b: open(2)? })`, a
+  failing `open(2)?` releases `a` (its `deinit`) before returning.  Tuples `(open(1)?, open(2)?)` and arrays work the
+  same way.  A field whose type has no release method is an error at that field.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L0003`): release the

@@ -1,0 +1,267 @@
+// sema.operand_release: a struct, tuple or array literal releases the linear operands it has already evaluated when
+// a later operand leaves early (`?`, `return`, `break`, `continue`), as an implicit `defer` per operand would
+// (decisions operand-release).
+//
+// `P { a: f()?, b: g()? }` is checked as
+//
+//     {
+//         let $a = f()?
+//         defer $a.deinit()
+//         P { a: $a, b: g()? }
+//     }
+//
+// The `defer` is the every-exit kind (`defer <call>`), whose copies the linearity checker disarms where the value
+// has been moved: on the path that builds the literal it never runs, on an early exit it releases the value, in
+// reverse order.  The release is the method L0001's help names (`checkers.linearity.paths.release_method`): the
+// `@release` method, else `deinit` (written or derived), else a `fn name(self: Self) void` method.  A linear operand
+// whose type has none is an error at that operand, with help.
+
+import checkers.linearity.paths.release_method
+import diagnostics.Abort
+import diagnostics.Label
+import diagnostics.Span
+import diagnostics.Text
+import sema.body.BodyChecker
+import sema.coerce as rc
+import sema.control_support
+import sema.core
+import sema.expr
+import sema.hir
+import sema.hir.ExprId
+import sema.hir.HExprKind
+import sema.hir_walk
+import sema.state.Checker
+import sema.state_report.error_full
+import sema.state_say.say
+import sema.state_say.say_ts_text
+import sema.state_say.say_ty
+import sema.state_say.say_u64
+import sema.state_say.take
+import sema.state_say.txt
+import sema.stmts as hstmts
+import sema.stmts.HStmtId as StmtId
+import sema.types
+import sema.types.SelfRelease
+import sema.types.Types
+import sema.types_kind.is_linear
+import sema.variants_util.mk_block
+import sema.variants_util.mk_let
+import sema.variants_util.mk_local_ref
+import sema.variants_util.mk_pat_bind
+import std.collections.List
+import support.ids.TypeId
+
+/// What the operands are, for the diagnostic: the fields of a struct (operand `i` is field `fields[i]`), the
+/// elements of a tuple or array, or the fields of a type `build` makes.
+pub const Owner = enum { Fields(TypeId), Elements }
+
+/// The name a hoisted operand is bound to; a user cannot write it.
+const HIDDEN: []u8 = "released operand"
+
+/// The local's name in dumps and diagnostics.
+const LOCAL_NAME: []u8 = "$operand"
+
+/// The first exit in `e` that leaves `e` itself: a `return` (a `?` is one), or a `break` / `continue` whose loop
+/// is not inside `e`.  None: `e` always completes.
+pub fn leaving_exit(h: &hir.Hir, e: ExprId) Abort!?Span {
+    defer var work = List(ExprId).init(h.alloc)
+    defer var inside = List(ExprId).init(h.alloc)
+    defer var jumps = List((ExprId, Span)).init(h.alloc)
+    work.push(e)?
+    while work.pop() is Some(id) {
+        inside.push(id)?
+        let x = h.expr(id)?
+        match &x.kind {
+            HExprKind.Return(_) => return Ok(Some(x.span)),
+            HExprKind.Break(b) => jumps.push((b.target, x.span))?,
+            HExprKind.Continue(c) => jumps.push((c.target, x.span))?,
+            _ => {},
+        }
+        hir_walk.expr_children(h, id, &mut work)?
+    }
+    for (target, sp) in jumps.as_slice() {
+        if not contains(inside.as_slice(), target) { return Ok(Some(sp)) }
+    }
+    Ok(None)
+}
+
+fn contains(xs: []ExprId, x: ExprId) bool {
+    for y in xs {
+        if y == x { return true }
+    }
+    false
+}
+
+/// The index of the last operand of `ops` (in evaluation order) that can leave early, and where; None: none can.
+pub fn last_leaving(h: &hir.Hir, ops: []ExprId) Abort!?(usize, Span) {
+    var i = ops.len
+    while i > 0 {
+        i -= 1
+        if leaving_exit(h, ops[i])? is Some(sp) { return Ok(Some((i, sp))) }
+    }
+    Ok(None)
+}
+
+/// The method a hoisted operand of type `t` is released with: a release returning `void` (a `defer` cannot drop
+/// a value or an `E!T`).  None: the type has none.
+fn void_release(ts: &Types, t: TypeId) ?Text {
+    let name = release_method(ts, t) ?? return None
+    let assoc = match ts.struct_of(t) {
+        Some(s) => s.assoc.as_slice(),
+        None => (ts.enum_of(t) ?? return None).assoc.as_slice(),
+    }
+    for a in assoc {
+        if ts.text(a.name) != ts.text(name) { continue }
+        return match a.release {
+            SelfRelease.ReturnsVoid | SelfRelease.Marked => Some(name),
+            // `deinit` of a disposable type: release_method names it whatever its entry says
+            _ => if ts.text(name) == "deinit" { Some(name) } else { None },
+        }
+    }
+    None
+}
+
+/// Whether `ops` (in evaluation order) need the rewrite: a linear operand is followed by one that can leave early.
+/// Reports an error at each such operand whose type has no release method; `Err`-free `false` then means "build
+/// the expression as written" (the error stops lowering).
+pub fn needs_release(ck: &mut Checker, ops: []ExprId, owner: Owner, fields: []u32) Abort!bool {
+    let (last, exit) = last_leaving(&ck.hir, ops)? ?? return Ok(false)
+    var any = false
+    var ok = true
+    for i in 0..last {
+        let x = *ck.hir.expr(*(ops.get(i) ?? break))?
+        if core.is_err(x.ty) or not is_linear(&mut ck.ts, x.ty)? { continue }
+        any = true
+        if void_release(&ck.ts, x.ty).is_none() {
+            report_no_release(ck, x.span, x.ty, owner, field_at(fields, i), exit)?
+            ok = false
+        }
+    }
+    Ok(any and ok)
+}
+
+fn field_at(fields: []u32, i: usize) u32 {
+    *(fields.get(i) ?? &i.truncate(u32))
+}
+
+/// Binds operand `h` to a local named `name` (`let $operand = h` when None), followed, when `release`, by an every-exit
+/// `defer $operand.<release>()`; the value is the local.
+pub fn hoist(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    h: ExprId,
+    name: ?Text,
+    release: bool,
+    stmts: &mut List(StmtId),
+) Abort!ExprId {
+    let x = *ck.hir.expr(h)?
+    let (ty, sp) = (x.ty, x.span)
+    let local_name = name ?? txt(ck, LOCAL_NAME)?
+    let l = expr.new_local(ck, bc, local_name, ty, false, sp)?
+    let pat = mk_pat_bind(ck, sp, ty, l)?
+    stmts.push(mk_let(ck, sp, pat, h)?)?
+    if release and is_linear(&mut ck.ts, ty)? {
+        let method = void_release(&ck.ts, ty) ?? return Err(Abort.Internal)
+        let saved = bc.scopes.current
+        control_support.push_scope(ck, bc)?
+        control_support.define_hidden_as(ck, bc, HIDDEN, l)?
+        let call = control_support.mk_ast_hidden_call(&mut ck.ast, HIDDEN, ck.ts.text(method), sp)?
+        let r = rc.check_expr(ck, bc, call.i, Some(types.VOID))
+        bc.scopes.current = saved
+        let called = r?
+        if not core.is_err(rc.hty(ck, called)) {
+            stmts.push(hstmts.mk_errdefer(ck, sp, called, sp, true)?)?
+        }
+    }
+    mk_local_ref(ck, ty, sp, l)
+}
+
+/// Rewrites `ops` (in evaluation order) for a tuple or array literal or `build`'s fields (`owner`): every operand up
+/// to the last one that can leave early is hoisted, the linear ones before it with their release.  The leaving one
+/// is hoisted too, so that the literal's own operands no longer leave (lowering would otherwise move the earlier
+/// ones into temporaries of its own, out of the `defer`'s reach).  Empty `stmts`: nothing to do (or an error was
+/// reported).
+pub fn release_in_order(
+    ck: &mut Checker,
+    bc: &mut BodyChecker,
+    ops: &mut List(ExprId),
+    owner: Owner,
+    stmts: &mut List(StmtId),
+) Abort!void {
+    if not needs_release(ck, ops.as_slice(), owner, &[])? { return Ok() }
+    let (last, _) = last_leaving(&ck.hir, ops.as_slice())? ?? return Ok()
+    for i in 0..last +% 1 {
+        let h = *(ops.get(i) ?? break)
+        let held = hoist(ck, bc, h, None, i < last, stmts)?
+        if ops.get_mut(i) is Some(slot) { *slot = held }
+    }
+    Ok()
+}
+
+/// `lit` after the hoisting statements `stmts` as one block (`lit` itself when there are none).
+pub fn in_block(
+    ck: &mut Checker,
+    t: TypeId,
+    sp: Span,
+    stmts: &List(StmtId),
+    lit: ExprId,
+) Abort!ExprId {
+    if stmts.len() == 0 { return Ok(lit) }
+    mk_block(&mut ck.hir, t, sp, stmts.as_slice(), lit)
+}
+
+/// L0001 at a linear operand whose type has no release method, built before a later operand that can leave
+/// early (`exit`).
+fn report_no_release(
+    ck: &mut Checker,
+    sp: Span,
+    ty: TypeId,
+    owner: Owner,
+    i: u32,
+    exit: Span,
+) Abort!void {
+    say(ck, "linear ")?
+    say_operand(ck, owner, i)?
+    say(ck, " of type `")?
+    say_ty(ck, ty)?
+    say(ck, "` leaks if a later one leaves early: `")?
+    say_ty(ck, ty)?
+    say(ck, "` has no release method")?
+    let msg = take(ck)?
+    let label = txt(ck, "built here, with nothing to release it on an early exit")?
+    say(
+        ck,
+        match owner {
+            Owner.Fields(_) => "a later field can leave here",
+            Owner.Elements => "a later element can leave here",
+        },
+    )?
+    let later = Label { span: exit, message: take(ck)? }
+    say(ck, "give `")?
+    say_ty(ck, ty)?
+    say(
+        ck,
+        "` a `deinit(self: Self) void` method (or mark its release method `@release`), or bind this value with `let` and release it with `errdefer` before the literal",
+    )?
+    let help = take(ck)?
+    error_full(ck, "L0001", msg, Some(sp), label, &[later], &expr.NO_NOTES, Some(help))
+}
+
+fn say_operand(ck: &mut Checker, owner: Owner, i: u32) Abort!void {
+    match owner {
+        Owner.Fields(st) => {
+            say(ck, "field `")?
+            if ck.ts.struct_of(st) is Some(s) and s.fields.get(i as usize) is Some(f) {
+                let name = f.name
+                say_ts_text(ck, name)?
+            } else {
+                say_u64(ck, i as u64)?
+            }
+            say(ck, "`")
+        },
+        Owner.Elements => {
+            say(ck, "element ")?
+            say_u64(ck, i as u64)
+        },
+    }
+}
