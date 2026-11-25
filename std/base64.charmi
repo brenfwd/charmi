@@ -1,4 +1,5 @@
-// std.base64: RFC 4648 base64, standard (`+/`) and URL-safe (`-_`) alphabets, always padded with `=`.
+// std.base64: RFC 4648 base64, standard (`+/`) and URL-safe (`-_`) alphabets, padded with `=`; `.UrlNoPad` is
+// the URL-safe alphabet without padding (JOSE / JWT, Web Push keys: RFC 7515 section 2).
 //
 //     import std.base64
 //
@@ -7,8 +8,10 @@
 //     var raw = List(u8).init(alloc)
 //     base64.decode(text.as_slice(), &mut raw)?           // "hello"
 //     base64.encode(data, &mut text, .Url)?               // `-` and `_` for `+` and `/`
+//     base64.encode("hello", &mut text, .UrlNoPad)?      // "aGVsbG8": no `=`
 //
-// Decoding is strict (canonical): the length is a multiple of 4, `=` only at the end (one or two), and the
+// Decoding is strict (canonical): the length is a multiple of 4, `=` only at the end (one or two) (`.UrlNoPad`: no `=`
+// at all, and a length that is not 1 more than a multiple of 4), and the
 // unused low bits of the last symbol are zero, so one byte string has exactly one text (what a signature or a
 // handshake key check wants).  Both functions append to `out`; on a bad text `out` is left as it was (decode reserves its
 // whole output first, so no push after that can fail).
@@ -24,6 +27,8 @@ pub const Alphabet = enum {
     Standard,
     /// `A-Z a-z 0-9 - _` (RFC 4648 section 5): safe in a URL or a file name.
     Url,
+    /// The `Url` symbols without `=` padding (RFC 4648 section 3.2; JWT and Web Push use it).
+    UrlNoPad,
 }
 
 /// Why a text does not decode.
@@ -48,8 +53,11 @@ fn symbols(a: Alphabet) []u8 {
     match a {
         Alphabet.Standard => STANDARD,
         Alphabet.Url => URL,
+        Alphabet.UrlNoPad => URL,
     }
 }
+
+fn pads(a: Alphabet) bool { not (a is .UrlNoPad) }
 
 fn symbol(table: []u8, v: u32) u8 { *(table.get((v & 63) as usize) ?? return PAD) }
 
@@ -61,7 +69,7 @@ fn value(table: []u8, c: u8) u32 {
     NONE
 }
 
-/// The length of the text of `n` bytes.
+/// The length of the padded text of `n` bytes (an upper bound for `.UrlNoPad`).
 pub fn encoded_len(n: usize) usize { ((n +% 2) / 3) *% 4 }
 
 /// The base64 text of `data` in `alphabet` (default: standard), appended to `out`.
@@ -78,8 +86,12 @@ pub fn encode(data: []u8, out: &mut List(u8), alphabet: Alphabet = .Standard) me
             (if b2 is Some(y) { *y as u32 } else { 0 })
         out.push(symbol(table, v >> 18))?
         out.push(symbol(table, v >> 12))?
-        out.push(if b1 is Some(_) { symbol(table, v >> 6) } else { PAD })?
-        out.push(if b2 is Some(_) { symbol(table, v) } else { PAD })?
+        if b1 is Some(_) {
+            out.push(symbol(table, v >> 6))?
+        } else if pads(alphabet) {
+            out.push(PAD)?
+        }
+        if b2 is Some(_) { out.push(symbol(table, v))? } else if pads(alphabet) { out.push(PAD)? }
         i +%= 3
     }
     Ok()
@@ -87,20 +99,25 @@ pub fn encode(data: []u8, out: &mut List(u8), alphabet: Alphabet = .Standard) me
 
 /// The bytes of `text` in `alphabet` (default: standard), appended to `out` (strict: see the module comment).
 pub fn decode(text: []u8, out: &mut List(u8), alphabet: Alphabet = .Standard) Base64Error!void {
-    if text.len % 4 != 0 { return Err(Base64Error.BadLength) }
+    let padded = pads(alphabet)
+    if text.len % 4 != 0 and (padded or text.len % 4 == 1) { return Err(Base64Error.BadLength) }
+    // An unpadded text decodes as if its last group were padded to 4 symbols.
+    let total = (text.len +% 3) / 4 *% 4
     let table = symbols(alphabet)
     let start = out.len()
-    out.reserve(text.len / 4 *% 3)?
+    out.reserve(total / 4 *% 3)?
     var i: usize = 0
-    while i < text.len {
+    while i < total {
         var v: u32 = 0
         var pads: usize = 0
         for j in 0usize..4 {
             let at = i +% j
-            let c = *(text.get(at) ?? return Err(Base64Error.BadLength))
+            let c = if text.get(at) is Some(b) { *b } else { PAD }
             if c == PAD {
                 // Padding ends the text: the last group's third or fourth symbol, nothing after.
-                if i +% 4 != text.len or j < 2 { return fail(out, start, Base64Error.BadPadding) }
+                if (not padded and at < text.len) or i +% 4 != total or j < 2 {
+                    return fail(out, start, Base64Error.BadPadding)
+                }
                 pads +%= 1
                 v = v << 6
             } else {
@@ -161,6 +178,21 @@ test "the URL alphabet uses - and _ and round-trips every byte" {
     decode(&enc, &mut dec, .Url)?
     testing.expect_eq([]u8, &raw, &dec)?
     testing.expect(decode(&enc, &mut dec) is Err(Base64Error.InvalidSymbol(0)))?
+}
+
+test "UrlNoPad drops the padding and refuses it" {
+    defer var enc = List(u8).init(heap_alloc())
+    encode("fo", &mut enc, .UrlNoPad)?
+    encode(x"fbff", &mut enc, .UrlNoPad)?
+    encode("foobar", &mut enc, .UrlNoPad)?
+    testing.expect_eq([]u8, "Zm8-_8Zm9vYmFy", &enc)?
+    defer var dec = List(u8).init(heap_alloc())
+    for text in ["", "Zg", "Zm8", "Zm9v", "-_8"] { decode(text, &mut dec, .UrlNoPad)? }
+    testing.expect_eq([]u8, x"66666f666f6ffbff", &dec)?
+    testing.expect(decode("Zm8=", &mut dec, .UrlNoPad) is Err(Base64Error.BadPadding))?
+    testing.expect(decode("Zm9vY", &mut dec, .UrlNoPad) is Err(Base64Error.BadLength))?
+    testing.expect(decode("Zh", &mut dec, .UrlNoPad) is Err(Base64Error.NonCanonical))?
+    testing.expect(decode("Zm+v", &mut dec, .UrlNoPad) is Err(Base64Error.InvalidSymbol(2)))?
 }
 
 test "a bad text is refused and leaves the output as it was" {

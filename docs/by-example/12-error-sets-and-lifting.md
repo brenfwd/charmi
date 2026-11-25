@@ -95,6 +95,10 @@ http: not a number
   every variant.
 - A `!T` set that gets both `ProtoError` (with `@from Wire(WireError)`) and `WireError` takes `WireError` through
   `Wire`: `match e { .Wire(w) => .., .Truncated => .. }`, no clash between two `Truncated`s (decisions D-3312).
+- Two enums' variants with one name stay apart in a `!T` set: `Utf8Error.TooLarge(usize)` (from `path.join`) and
+  `FetchError.TooLarge` (from `http.Client.init`) are two members.  Match them by enum, `Err(FetchError.TooLarge)`,
+  or by `.TooLarge` / `.TooLarge(n)` while the name and shape fit one member; an ambiguous `.Name` is `T0902`,
+  whose help lists the qualified patterns (decision errset-keyed-members).
 - A closure's `!T` set takes the errors of its body, so `match e` on a set that took `io.IoError` must list all of
   its variants. Name the ones you handle and end with `_ =>` for everything else: `Err(.Closed) => retry(),
   Err(_) => give_up()`.

@@ -221,29 +221,92 @@ pub fn char_text(v: u32, out: &mut List(u8)) AllocError!void {
     Ok()
 }
 
-/// Types `==` / `!=` accept: integers, floats, bool, raw pointers, enums
-/// without payloads, `?T`, slices and arrays of comparable elements, std's
-/// `Str`, and tuples of those.
+/// Types `==` / `!=` accept: integers, floats, bool, raw pointers, `?T`,
+/// slices and arrays of comparable elements, std's `Str`, and tuples,
+/// structs and enums whose every part is comparable (a derived `==`, see
+/// `eq_shape`), seen from module `viewer`.
+pub fn eq_comparable(ts: &Types, t: TypeId, viewer: ?ids.ModId) Abort!bool {
+    var walk = EqWalk { open: [types.VOID] ** EQ_WALK_DEPTH, n: 0, viewer: viewer }
+    eq_comparable_in(ts, t, &mut walk)
+}
+
+/// How deep a derived `==` may nest structs and enums; deeper, or a type
+/// that contains itself (through a slice), has no derived `==`.
+pub const EQ_WALK_DEPTH: usize = 32
+
+/// The structs and enums a derived-`==` walk is inside (its cycle guard).
+pub const EqWalk = struct {
+    pub mut open: [EQ_WALK_DEPTH]TypeId,
+    pub mut n: usize,
+    /// The module the `==` is in: it sees its own private fields.
+    pub viewer: ?ids.ModId,
+}
+
+/// Whether a struct or enum gets a derived `==`, before its parts are looked
+/// at (decisions D-1670, magic-structural-eq).
+pub const EqShape = enum {
+    /// Field by field (a struct), or tag then payload (an enum).
+    Derived,
+    /// std's `Str`: by its bytes.
+    TextView,
+    /// It declares `eql`: its author decides what equal means, so `==` stays explicit.
+    OwnEql,
+    /// Field `k` is private to another module: a derived `==` would read what its module hides.
+    Private(u32),
+    /// Linear, a closure, a union, `Result` or an inferred error set.
+    Opaque,
+}
+
+/// The `EqShape` of struct or enum `t` seen from module `viewer` (`Opaque` for any other type).
+/// A `pub(package)` field counts as visible.
+pub fn eq_shape(ts: &Types, t: TypeId, viewer: ?ids.ModId) EqShape {
+    if is_text_view(ts, t) { return .TextView }
+    if ts.struct_of(t) is Some(st) {
+        if st.declared_linear or st.closure.is_some() or st.is_union { return .Opaque }
+        if declares_eql(ts, st.assoc.as_slice()) { return .OwnEql }
+        let own = st.module.is_some() and st.module == viewer
+        var k: u32 = 0
+        for f in st.fields.as_slice() {
+            if not (f.is_pub or f.pub_package or own) { return .Private(k) }
+            k +%= 1
+        }
+        return .Derived
+    }
+    let e = ts.enum_of(t) ?? return .Opaque
+    if e.declared_linear or e.builtin is types.Builtin.Result or ts.error_set_of(t).is_some() {
+        return .Opaque
+    }
+    if declares_eql(ts, e.assoc.as_slice()) { return .OwnEql }
+    EqShape.Derived
+}
+
+fn declares_eql(ts: &Types, assoc: []types.Assoc) bool {
+    for a in assoc {
+        if ts.text(a.name) == "eql" { return true }
+    }
+    false
+}
+
 @recursive(max_depth = 4096)
-pub fn eq_comparable(ts: &Types, t: TypeId) Abort!bool {
+fn eq_comparable_in(ts: &Types, t: TypeId, walk: &mut EqWalk) Abort!bool {
     if t == types.COMPTIME_INT { return Ok(true) }  // `?comptime_int` compares like `?i64`
     match k(ts, t) {
         Some(Ty.Int(_)) => Ok(not ts.is_secret(t)),  // `ct.eq`, not `==` (decision tls-ct-check)
         Some(Ty.Float(_)) => Ok(true),
         Some(Ty.Bool) => Ok(true),
         Some(Ty.RawPtr(_)) => Ok(true),
-        Some(Ty.Enum(_)) => enum_comparable(ts, t),
-        Some(Ty.Slice(sl)) => eq_comparable(ts, sl.to),
-        Some(Ty.Array(ar)) => eq_comparable(ts, ar.elem),
+        Some(Ty.Enum(_)) => nominal_comparable(ts, t, walk),
+        Some(Ty.Slice(sl)) => eq_comparable_in(ts, sl.to, walk),
+        Some(Ty.Array(ar)) => eq_comparable_in(ts, ar.elem, walk),
         Some(Ty.Ref(r)) => match k(ts, r.to) {
-            Some(Ty.Array(ar)) => eq_comparable(ts, ar.elem),
+            Some(Ty.Array(ar)) => eq_comparable_in(ts, ar.elem, walk),
             _ => Ok(false),
         },
-        Some(Ty.Struct(_)) => Ok(is_text_view(ts, t)),  // std's `Str`
+        Some(Ty.Struct(_)) => nominal_comparable(ts, t, walk),
         Some(Ty.Tuple(e)) => {
             var i: u32 = 0
             while i < e.len {
-                if not eq_comparable(ts, ts.elem(e, i))? { return Ok(false) }
+                if not eq_comparable_in(ts, ts.elem(e, i), walk)? { return Ok(false) }
                 i +%= 1
             }
             Ok(true)
@@ -252,23 +315,40 @@ pub fn eq_comparable(ts: &Types, t: TypeId) Abort!bool {
     }
 }
 
-/// An enum `==` accepts: `?T` with a comparable `T`, or a free
-/// enum none of whose variants has a payload (not an inferred error set,
-/// whose variants can still grow).
+/// A struct or enum: `Str`, or a derived `==` (`eq_shape`) whose fields or
+/// payloads are all comparable (`?T`: its `T`).
 @recursive(max_depth = 4096)
-fn enum_comparable(ts: &Types, t: TypeId) Abort!bool {
-    if ts.error_set_of(t).is_some() { return Ok(false) }
-    if is_option(ts, t) {
-        return match ts.enum_payload(t, types.SOME_VARIANT) {
-            Some(pt) => eq_comparable(ts, pt),
-            None => Ok(false),
-        }
+fn nominal_comparable(ts: &Types, t: TypeId, walk: &mut EqWalk) Abort!bool {
+    match eq_shape(ts, t, walk.viewer) {
+        .TextView => return Ok(true),
+        .Derived => {},
+        _ => return Ok(false),
     }
-    let e = ts.enum_of(t) ?? return Ok(false)
-    if e.declared_linear or e.builtin is types.Builtin.Result { return Ok(false) }
-    let n = variant_count(ts, t)
-    for i in 0..n {
-        if ts.enum_payload(t, i).is_some() { return Ok(false) }
+    let n = walk.n
+    for i in 0..EQ_WALK_DEPTH {
+        if i < n and walk.open[i] == t { return Ok(false) }  // it contains itself: no finite derived `==`
+    }
+    if n >= EQ_WALK_DEPTH { return Ok(false) }
+    walk.open[n] = t
+    walk.n = n + 1
+    let ok = parts_comparable(ts, t, walk)
+    walk.n -%= 1
+    ok
+}
+
+/// Every field of struct `t`, or every payload of enum `t`, is comparable.
+@recursive(max_depth = 4096)
+fn parts_comparable(ts: &Types, t: TypeId, walk: &mut EqWalk) Abort!bool {
+    if ts.struct_of(t).is_some() {
+        for i in 0..ts.field_count(t) {
+            if not eq_comparable_in(ts, ts.field_ty(t, i), walk)? { return Ok(false) }
+        }
+        return Ok(true)
+    }
+    for i in 0..variant_count(ts, t) {
+        if ts.enum_payload(t, i) is Some(pt) and not eq_comparable_in(ts, pt, walk)? {
+            return Ok(false)
+        }
     }
     Ok(true)
 }

@@ -1,0 +1,594 @@
+// std.url: URLs of any scheme (`http`, `ipps`, `ws`, `mailto`, `file`, ...), parsed and serialized as the WHATWG URL
+// Standard does (what browsers, curl and Rust's `url` crate agree on), resolved against a base, and built from parts.
+//
+//     let u = Url.parse(alloc, "ipps://printer.local:631/ipp/print?x=1")?
+//     defer u.deinit()
+//     u.scheme()                  // "ipps"
+//     u.host_str()                // "printer.local"
+//     u.port_or_known_default()   // Some(631)
+//     u.path()                    // "/ipp/print"
+//     let next = u.join(alloc, "../jobs?id=7")?    // ipps://printer.local:631/jobs?id=7
+//
+//     let built = Url.build(alloc, "https").host("example.com").segment("a b").query_pair("q", "x&y").finish()?
+//     // https://example.com/a%20b?q=x%26y
+//
+// A host is a `Host`: a domain (lower-cased), an IPv4 address (in every form the standard accepts, so
+// `http://0x7f.1/` and `http://2130706433/` are both `127.0.0.1`, as a browser connects to them), an IPv6 literal,
+// or, for a scheme the standard does not know (`ipp`, `sc`; not `http`, `https`, `ws`, `wss`, `ftp`, `file`), an
+// opaque host kept as written, case included (but an IPv6 literal, which is always parsed).  Check the `Host` (std.net's `is_loopback`, ...) rather than the
+// text: the text of one address has many spellings.
+//
+// Not supported: internationalized domain names (IDNA/UTS 46): a domain with a non-ASCII byte, even percent-encoded,
+// is `UrlError.NonAsciiDomain` (write the `xn--` form, which is kept as written).  Everything else of the standard's
+// parser is: tabs and newlines dropped, `\` as `/` in special URLs, userinfo, ports (a scheme's default dropped),
+// percent-encoding sets, dot segments (`%2e` too), opaque paths, `file` URLs with drive letters.  It is checked
+// against the web-platform-tests' urltestdata.json (tests/run/url_wpt.charmi).
+
+import std.collections.List
+import std.heap
+import std.mem
+import std.mem.AllocError
+import std.mem.Allocator
+import std.net.Ipv4Addr
+import std.net.Ipv6Addr
+import std.testing
+import std.url.host
+import std.url.host.HostKind
+import std.url.parser
+import std.url.parser.Parts
+
+pub const UrlError = host.UrlError
+pub const EncodeSet = host.EncodeSet
+
+/// Appends `bytes` to `out`, each byte of `set` (and every control and non-ASCII byte) as `%XX`.
+pub fn percent_encode(out: &mut List(u8), bytes: []u8, set: EncodeSet) AllocError!void {
+    host.percent_encode(out, bytes, set)
+}
+
+/// Appends `text` with each `%XX` decoded; a `%` without two hex digits after it is kept as it is.
+pub fn percent_decode(out: &mut List(u8), text: []u8) AllocError!void {
+    host.percent_decode(out, text)
+}
+
+/// A URL's host.  The slices borrow the URL.
+pub const Host = enum {
+    /// A domain, lower-cased, percent-decoded (`printer.local`).
+    Domain([]u8),
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    /// The host of a non-special scheme, percent-encoded as written (`sc://Some%20Host/`).
+    Opaque([]u8),
+}
+
+/// A parsed URL: its serialization and where each component lies in it.
+pub const Url = linear struct {
+    parts: Parts,
+    href: List(u8),
+    // `host[:port]` in `href` (empty when there is no host).
+    host_start: usize,
+    host_end: usize,
+    // The path and query (the request target) in `href`.
+    path_start: usize,
+    target_end: usize,
+
+    /// Parses an absolute URL (`https://example.com/a`, `mailto:x@example.com`, `ipp://printer.local/ipp`).
+    pub fn parse(alloc: Allocator, text: []u8) UrlError!Url {
+        from_parts(parser.parse(alloc, text, None)?)
+    }
+
+    /// Resolves `reference` against this URL as a browser resolves a link on its page: `../b`, `/c`, `?q`, `#f`,
+    /// `//other.host/x`, or an absolute URL.
+    pub fn join(self: &Self, alloc: Allocator, reference: []u8) UrlError!Url {
+        from_parts(parser.parse(alloc, reference, Some(&self.parts))?)
+    }
+
+    /// A builder for a URL of `scheme` from unencoded parts: `Url.build(alloc, "ipp").host("printer.local")...`.
+    pub fn build(alloc: Allocator, scheme: []u8) Builder { Builder.new(alloc, scheme) }
+
+    /// The whole URL (`href`).
+    pub fn as_str(self: &Self) []u8 { self.href.as_slice() }
+
+    /// The scheme, lower-case, without the `:` (`https`).
+    pub fn scheme(self: &Self) []u8 { self.parts.scheme.as_slice() }
+
+    /// Whether the scheme is one of the standard's special ones: `http`, `https`, `ws`, `wss`, `ftp`, `file`.
+    pub fn is_special(self: &Self) bool { self.parts.special() }
+
+    /// The user name, percent-encoded (empty for none).
+    pub fn username(self: &Self) []u8 { self.parts.username.as_slice() }
+
+    /// The password, percent-encoded (empty for none).
+    pub fn password(self: &Self) []u8 { self.parts.password.as_slice() }
+
+    /// Whether the URL carries a user name or a password.
+    pub fn has_credentials(self: &Self) bool {
+        self.parts.username.len() > 0 or self.parts.password.len() > 0
+    }
+
+    /// The host; None when there is none (`mailto:x`) or it is empty (`file:///x`).
+    pub fn host(self: &Self) ?Host {
+        let text = self.parts.host.as_slice()
+        match self.parts.host_kind {
+            HostKind.None => None,
+            HostKind.Empty => None,
+            HostKind.Domain => Some(Host.Domain(text)),
+            HostKind.Ipv4 => Some(Host.Ipv4(host.ipv4_of(text) ?? return None)),
+            HostKind.Ipv6 => Some(Host.Ipv6(host.ipv6_of(text) ?? return None)),
+            HostKind.Opaque => Some(Host.Opaque(text)),
+        }
+    }
+
+    /// The host as serialized (`example.com`, `127.0.0.1`, `[::1]`); empty when there is none.
+    pub fn host_str(self: &Self) []u8 { self.parts.host.as_slice() }
+
+    /// `host[:port]` as serialized, without userinfo (the port only when written and not the default): what an
+    /// HTTP `Host` field carries.
+    pub fn authority(self: &Self) []u8 {
+        self.href.as_slice().slice(self.host_start, self.host_end) ?? ""
+    }
+
+    /// The port written in the URL; None when there is none or it is the scheme's default (`http://x:80/`).
+    pub fn port(self: &Self) ?u16 { self.parts.port }
+
+    /// The port, else the scheme's well-known one: `http`/`ws` 80, `https`/`wss` 443, `ftp` 21, `ipp`/`ipps`
+    /// 631; None for a scheme without one.
+    pub fn port_or_known_default(self: &Self) ?u16 {
+        if self.parts.port is Some(p) { return Some(p) }
+        if parser.default_port(self.scheme()) is Some(p) { return Some(p) }
+        if self.scheme() == "ipp" or self.scheme() == "ipps" { return Some(631) }
+        None
+    }
+
+    /// The path, percent-encoded (`/a/b`; `/` for an HTTP URL without one; the whole of an opaque path).
+    pub fn path(self: &Self) []u8 { self.parts.path.as_slice() }
+
+    /// Whether the path is opaque (`mailto:x`, `data:,x`): it has no segments and cannot be joined against.
+    pub fn has_opaque_path(self: &Self) bool { self.parts.opaque }
+
+    /// The query without its `?`, percent-encoded; None when there is no `?`.
+    pub fn query(self: &Self) ?[]u8 {
+        if self.parts.has_query { Some(self.parts.query.as_slice()) } else { None }
+    }
+
+    /// The fragment without its `#`, percent-encoded; None when there is no `#`.
+    pub fn fragment(self: &Self) ?[]u8 {
+        if self.parts.has_fragment { Some(self.parts.fragment.as_slice()) } else { None }
+    }
+
+    /// The path and the query (`/a/b?c=d`): an HTTP request line's target.
+    pub fn request_target(self: &Self) []u8 {
+        self.href.as_slice().slice(self.path_start, self.target_end) ?? ""
+    }
+
+    pub fn deinit(self: Self) void {
+        let Url { parts, href, host_start: _, host_end: _, path_start: _, target_end: _ } = self
+        parts.deinit()
+        href.deinit()
+    }
+}
+
+// The URL of `parts` (consumed), serialized as the standard's URL serializer does.
+fn from_parts(parts: Parts) UrlError!Url {
+    var url = Url {
+        href: List(u8).init(parts.scheme.alloc),
+        parts: parts,
+        host_start: 0,
+        host_end: 0,
+        path_start: 0,
+        target_end: 0,
+    }
+    if serialize(&mut url) is Err(e) {
+        url.deinit()
+        return Err(UrlError.OutOfMemory)
+    }
+    Ok(url)
+}
+
+fn serialize(url: &mut Url) AllocError!void {
+    let p = &url.parts
+    let out = &mut url.href
+    out.extend_from_slice(p.scheme.as_slice())?
+    out.push(b':')?
+    if p.host_kind != HostKind.None {
+        out.extend_from_slice("//")?
+        if p.username.len() > 0 or p.password.len() > 0 {
+            out.extend_from_slice(p.username.as_slice())?
+            if p.password.len() > 0 {
+                out.push(b':')?
+                out.extend_from_slice(p.password.as_slice())?
+            }
+            out.push(b'@')?
+        }
+        url.host_start = out.len()
+        out.extend_from_slice(p.host.as_slice())?
+        if p.port is Some(n) {
+            out.push(b':')?
+            push_port(out, n)?
+        }
+        url.host_end = out.len()
+    } else if not p.opaque and p.segments() > 1 and p.path.as_slice().slice(0, 2) == Some("//") {
+        // `web+demo:/.//not-a-host/`: without the `/.`, the path would read as an authority.
+        out.extend_from_slice("/.")?
+    }
+    url.path_start = out.len()
+    out.extend_from_slice(p.path.as_slice())?
+    if p.has_query {
+        out.push(b'?')?
+        out.extend_from_slice(p.query.as_slice())?
+    }
+    url.target_end = out.len()
+    if p.has_fragment {
+        out.push(b'#')?
+        out.extend_from_slice(p.fragment.as_slice())?
+    }
+    Ok()
+}
+
+fn push_port(out: &mut List(u8), n: u16) AllocError!void {
+    var digits: [5]u8 = [0u8] ** 5
+    var count: usize = 0
+    var rest = n
+    loop {
+        if count < 5 { digits[count] = b'0' +% (rest % 10).truncate(u8) }
+        count +%= 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -%= 1
+        out.push(*(digits.get(count) ?? continue))?
+    }
+    Ok()
+}
+
+// ---- building ------------------------------------------------------------------------------------------------
+
+/// Builds a URL from unencoded parts (`Url.build`); `finish` percent-encodes them, parses the result and fails as
+/// `Url.parse` would (a bad host, ...).  Every method consumes the builder and returns it.
+pub const Builder = linear struct {
+    alloc: Allocator,
+    scheme: List(u8),
+    userinfo: List(u8),
+    host: List(u8),
+    port: ?u16,
+    path: List(u8),
+    query: List(u8),
+    has_query: bool,
+    fragment: List(u8),
+    has_fragment: bool,
+    failed: ?AllocError,
+
+    fn new(alloc: Allocator, scheme: []u8) Builder {
+        var b = Builder {
+            alloc: alloc,
+            scheme: List(u8).init(alloc),
+            userinfo: List(u8).init(alloc),
+            host: List(u8).init(alloc),
+            port: None,
+            path: List(u8).init(alloc),
+            query: List(u8).init(alloc),
+            has_query: false,
+            fragment: List(u8).init(alloc),
+            has_fragment: false,
+            failed: None,
+        }
+        b.note(b.scheme.extend_from_slice(scheme))
+        b
+    }
+
+    fn note(self: &mut Self, r: AllocError!void) void {
+        if r is Err(e) { self.failed = Some(e) }
+    }
+
+    /// The user name and password (empty for none).
+    pub fn credentials(self: Self, user: []u8, password: []u8) Builder {
+        var b = self
+        b.userinfo.clear()
+        b.note(host.percent_encode(&mut b.userinfo, user, EncodeSet.Component))
+        if password.len > 0 {
+            b.note(b.userinfo.push(b':'))
+            b.note(host.percent_encode(&mut b.userinfo, password, EncodeSet.Component))
+        }
+        b
+    }
+
+    /// The host: a domain, an IPv4 address, or an IPv6 address (with or without `[]`).
+    pub fn host(self: Self, name: []u8) Builder {
+        var b = self
+        b.host.clear()
+        let bare_ipv6 = mem.index_of(name, b':').is_some() and name.slice(0, 1) != Some("[")
+        if bare_ipv6 { b.note(b.host.push(b'[')) }
+        b.note(b.host.extend_from_slice(name))
+        if bare_ipv6 { b.note(b.host.push(b']')) }
+        b
+    }
+
+    /// The port.
+    pub fn port(self: Self, n: u16) Builder {
+        var b = self
+        b.port = Some(n)
+        b
+    }
+
+    /// Appends `p` to the path as it is, `/` separating segments; `%`, `?`, `#` and the like are encoded.
+    pub fn path(self: Self, p: []u8) Builder {
+        var b = self
+        for c in p {
+            let plain = c == b'/' or
+                not (host.must_encode(EncodeSet.Path, c) or c == b'%' or c == b'\\')
+            b.note(if plain { b.path.push(c) } else { host.push_escaped(&mut b.path, c) })
+        }
+        b
+    }
+
+    /// Appends one segment, `/` and every other reserved byte in it encoded (`a/b` is `a%2Fb`); a segment `.` or
+    /// `..` still means the current or parent directory.
+    pub fn segment(self: Self, s: []u8) Builder {
+        var b = self
+        b.note(b.path.push(b'/'))
+        b.note(host.percent_encode(&mut b.path, s, EncodeSet.Component))
+        b
+    }
+
+    /// Appends `name=value` to the query, form-encoded (`&` between pairs, a space as `+`).
+    pub fn query_pair(self: Self, name: []u8, value: []u8) Builder {
+        var b = self
+        if b.has_query { b.note(b.query.push(b'&')) }
+        b.has_query = true
+        b.note(push_form(&mut b.query, name))
+        b.note(b.query.push(b'='))
+        b.note(push_form(&mut b.query, value))
+        b
+    }
+
+    /// The fragment (after `#`).
+    pub fn fragment(self: Self, f: []u8) Builder {
+        var b = self
+        b.fragment.clear()
+        b.has_fragment = true
+        b.note(host.percent_encode(&mut b.fragment, f, EncodeSet.Component))
+        b
+    }
+
+    /// The URL, or why it is not one.
+    pub fn finish(self: Self) UrlError!Url {
+        defer var text = List(u8).init(self.alloc)
+        let r = self.write(&mut text)
+        let alloc = self.alloc
+        self.deinit()
+        r?
+        Url.parse(alloc, text.as_slice())
+    }
+
+    fn write(self: &Self, out: &mut List(u8)) UrlError!void {
+        if self.failed is Some(e) { return Err(UrlError.OutOfMemory) }
+        out.extend_from_slice(self.scheme.as_slice())?
+        out.push(b':')?
+        let authority = self.host.len() > 0 or self.userinfo.len() > 0 or self.port.is_some()
+        if authority {
+            out.extend_from_slice("//")?
+            if self.userinfo.len() > 0 {
+                out.extend_from_slice(self.userinfo.as_slice())?
+                out.push(b'@')?
+            }
+            out.extend_from_slice(self.host.as_slice())?
+            if self.port is Some(n) {
+                out.push(b':')?
+                push_port(out, n)?
+            }
+            if self.path.len() > 0 and self.path.as_slice().slice(0, 1) != Some("/") {
+                out.push(b'/')?
+            }
+        }
+        out.extend_from_slice(self.path.as_slice())?
+        if self.has_query {
+            out.push(b'?')?
+            out.extend_from_slice(self.query.as_slice())?
+        }
+        if self.has_fragment {
+            out.push(b'#')?
+            out.extend_from_slice(self.fragment.as_slice())?
+        }
+        Ok()
+    }
+
+    pub fn deinit(self: Self) void {
+        let Builder {
+            alloc: _,
+            scheme,
+            userinfo,
+            host,
+            port: _,
+            path,
+            query,
+            has_query: _,
+            fragment,
+            has_fragment: _,
+            failed: _,
+        } = self
+        scheme.deinit()
+        userinfo.deinit()
+        host.deinit()
+        path.deinit()
+        query.deinit()
+        fragment.deinit()
+    }
+}
+
+// `text` form-encoded (application/x-www-form-urlencoded): a space as `+`.
+fn push_form(out: &mut List(u8), text: []u8) AllocError!void {
+    for c in text {
+        if c == b' ' {
+            out.push(b'+')?
+        } else if host.must_encode(EncodeSet.Form, c) {
+            host.push_escaped(out, c)?
+        } else {
+            out.push(c)?
+        }
+    }
+    Ok()
+}
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+fn alloc_for_tests() Allocator { heap.page() }
+
+// Why `text` does not parse (None when it does).
+fn parse_error(text: []u8) ?UrlError {
+    match Url.parse(alloc_for_tests(), text) {
+        Ok(u) => {
+            u.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+// Why `b` does not finish (None when it does).
+fn build_error(b: Builder) ?UrlError {
+    match b.finish() {
+        Ok(u) => {
+            u.deinit()
+            None
+        },
+        Err(e) => Some(e),
+    }
+}
+
+fn is_domain(h: ?Host, name: []u8) bool {
+    if h is Some(Host.Domain(d)) { return d == name }
+    false
+}
+
+fn is_opaque(h: ?Host, name: []u8) bool {
+    if h is Some(Host.Opaque(d)) { return d == name }
+    false
+}
+
+fn is_loopback_v4(h: ?Host) bool {
+    if h is Some(Host.Ipv4(ip)) { return ip.is_loopback() }
+    false
+}
+
+fn is_mapped_v6(h: ?Host) bool {
+    if h is Some(Host.Ipv6(ip)) { return ip.to_ipv4_mapped().is_some() }
+    false
+}
+
+test "an ipps URL: its opaque host, port, path and query; an https host is a lower-cased domain" {
+    defer let u = Url.parse(alloc_for_tests(), "IPPS://printer.local:631/ipp/print?x=1#top")?
+    testing.expect_eq([]u8, "ipps://printer.local:631/ipp/print?x=1#top", u.as_str())?
+    testing.expect(
+        u.scheme() == "ipps" and u.host_str() == "printer.local" and u.port() == Some(631),
+    )?
+    testing.expect(is_opaque(u.host(), "printer.local"))?
+    defer let web = Url.parse(alloc_for_tests(), "HTTPS://Printer.Local/")?
+    testing.expect(is_domain(web.host(), "printer.local"))?
+    testing.expect(
+        u.path() == "/ipp/print" and u.query() == Some("x=1") and u.fragment() == Some("top"),
+    )?
+    testing.expect(u.request_target() == "/ipp/print?x=1" and u.authority() == "printer.local:631")?
+}
+
+test "the default port is dropped; port_or_known_default knows the schemes" {
+    defer let u = Url.parse(alloc_for_tests(), "https://example.com:443")?
+    testing.expect_eq([]u8, "https://example.com/", u.as_str())?
+    testing.expect(u.port() == None and u.port_or_known_default() == Some(443))?
+    testing.expect(
+        u.request_target() == "/" and u.authority() == "example.com" and not u.has_credentials(),
+    )?
+    defer let ipp = Url.parse(alloc_for_tests(), "ipp://printer.local/ipp/print")?
+    testing.expect(ipp.port() == None and ipp.port_or_known_default() == Some(631))?
+    defer let mail = Url.parse(alloc_for_tests(), "mailto:someone@example.com")?
+    testing.expect(
+        mail.has_opaque_path() and mail.host() is None and mail.port_or_known_default() == None,
+    )?
+}
+
+test "every IPv4 spelling is the same address, so a host check sees 127.0.0.1" {
+    for text in [
+        "http://0x7f.1/",
+        "http://2130706433/",
+        "http://0177.0.0.1/",
+        "http://127.1/",
+        "http://127.0.0.1./",
+    ] {
+        defer let u = Url.parse(alloc_for_tests(), text)?
+        testing.expect_eq([]u8, "http://127.0.0.1/", u.as_str())?
+        testing.expect(is_loopback_v4(u.host()))?
+    }
+    testing.expect(parse_error("http://1.2.3.256/") is Some(UrlError.InvalidIpv4))?
+    testing.expect(parse_error("http://08/") is Some(UrlError.InvalidIpv4))?
+}
+
+test "IPv6 literals are compressed; userinfo is split and kept" {
+    defer let u = Url.parse(alloc_for_tests(), "http://user:p%40ss@[0:0::FFFF:7f00:1]:8080/")?
+    testing.expect_eq([]u8, "http://user:p%40ss@[::ffff:7f00:1]:8080/", u.as_str())?
+    testing.expect(u.username() == "user" and u.password() == "p%40ss" and u.port() == Some(8080))?
+    testing.expect(is_mapped_v6(u.host()))?
+    testing.expect(parse_error("http://[::1%25eth0]/") is Some(UrlError.InvalidIpv6))?
+}
+
+test "join resolves references as a browser does" {
+    defer let base = Url.parse(alloc_for_tests(), "http://a/b/c/d;p?q")?
+    let cases: [_]([]u8, []u8) = [
+        ("g", "http://a/b/c/g"),
+        ("./g/", "http://a/b/c/g/"),
+        ("../../g", "http://a/g"),
+        ("../../../../g", "http://a/g"),
+        ("/./g", "http://a/g"),
+        ("//g", "http://g/"),
+        ("?y", "http://a/b/c/d;p?y"),
+        ("#s", "http://a/b/c/d;p?q#s"),
+        ("", "http://a/b/c/d;p?q"),
+        ("g/%2e%2E/h", "http://a/b/c/h"),
+        ("\\\\other\\x", "http://other/x"),
+        ("ipp://printer/x", "ipp://printer/x"),
+    ]
+    for c in cases {
+        let (reference, want) = c
+        defer let u = base.join(alloc_for_tests(), reference)?
+        testing.expect_eq([]u8, want, u.as_str())?
+    }
+    testing.expect(parse_error("/relative") is Some(UrlError.RelativeWithoutBase))?
+}
+
+test "bad hosts and ports are refused" {
+    testing.expect(parse_error("http://") is Some(UrlError.MissingHost))?
+    testing.expect(parse_error("http://user@/") is Some(UrlError.MissingHost))?
+    testing.expect(parse_error("http://ex ample.com/") is Some(UrlError.InvalidHost))?
+    testing.expect(parse_error("http://x:65536/") is Some(UrlError.InvalidPort))?
+    testing.expect(parse_error("http://x:8o/") is Some(UrlError.InvalidPort))?
+    testing.expect(parse_error("http://%C3%A9.example/") is Some(UrlError.NonAsciiDomain))?
+}
+
+test "a built URL encodes its parts and parses back" {
+    let u = Url
+        .build(alloc_for_tests(), "ipp")
+        .host("printer.local")
+        .port(8631)
+        .path("/ipp/print")
+        .segment("queue 1/a")
+        .query_pair("user", "a b&c")
+        .finish()?
+    defer u.deinit()
+    testing.expect_eq(
+        []u8,
+        "ipp://printer.local:8631/ipp/print/queue%201%2Fa?user=a+b%26c",
+        u.as_str(),
+    )?
+    defer let v6 = Url.build(alloc_for_tests(), "http").host("::1").path("x?y").finish()?
+    testing.expect_eq([]u8, "http://[::1]/x%3Fy", v6.as_str())?
+    testing.expect(
+        build_error(Url.build(alloc_for_tests(), "http").host("a b")) is Some(UrlError.InvalidHost),
+    )?
+}
+
+test "percent_encode and percent_decode" {
+    defer var out = List(u8).init(alloc_for_tests())
+    percent_encode(&mut out, "a b/c%", EncodeSet.Component)?
+    testing.expect_eq([]u8, "a%20b%2Fc%25", out.as_slice())?
+    defer var back = List(u8).init(alloc_for_tests())
+    percent_decode(&mut back, "a%20b%2Fc%25%zz%4")?
+    testing.expect_eq([]u8, "a b/c%%zz%4", back.as_slice())?
+}

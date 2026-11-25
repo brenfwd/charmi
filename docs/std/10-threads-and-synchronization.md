@@ -26,6 +26,9 @@
   `ScopedHandle(R)` keeps those borrows alive until `join`.  Join every
   handle, then `s.close()`.
 * `thread.available_parallelism()` and `thread.yield_now()`.
+* `Mutex(T)` and `RwLock(T)` are disposable when `T` is (`DISPOSABLE = true`) or has a `deinit(self: Self) void`
+  and no `DISPOSABLE`: `deinit` releases the value, so a struct holding one gets the derived `deinit` (spec 4.9).
+  An explicit `DISPOSABLE = false` in `T` still refuses; take the value with `into_inner()`.
 
 `Send` and `Sync` are not written on a type: the compiler computes them
 from its fields (raw pointers and `dyn` views are neither, a linear type is
@@ -107,11 +110,44 @@ must stay on one thread is marked `@not_send`.  std types document theirs:
   }
   msg.deinit()
   ```
+* `Watch(T)`: the latest value of a copyable `T` that any number of fibers
+  and threads wait on for a change (Go's `sync.Cond` with the value, Tokio's
+  `watch`).  `Watch(T).init(x)`; `w.set(x)`, `w.update(f)` (in place, under
+  its lock), `w.touch()` (a change with no new value) wake every waiter;
+  `w.get()`, `w.version()`, `w.seal()` (the end, as a channel's).  A waiter is a copyable view,
+  `var sub = w.subscribe()`: `sub.recv()` waits for a change made since it
+  last looked and gives the newest value, so changes made while it was busy
+  wake it once (it never queues); `try_recv`, `recv_timeout`, `recv_until`,
+  `sub.get()` (a look that does not count as seen), `sub.has_changed()`,
+  `for v in &mut sub` until `seal`.  A view is a `select` arm:
+  `let v = sub.recv() => ..`, `sub.closed() => ..`.  `Notify` is the same
+  with no value: `n.notify()` wakes every `n.subscribe()` view (a database
+  commit: `sqlite.Conn.commits()`).
+
+  ```charmi
+  var count = Watch(u64).init(0)
+  defer count.deinit()
+  var sub = count.subscribe()
+  count.set(1)                       // any fiber or thread
+  count.update(fn (n: &mut u64) { *n +%= 1 })
+  let now = sub.recv()?              // 2: both changes, one wake-up
+  ```
+
+  A server's SSE stream waits on one with `sse.wait(&mut sub)`, which also
+  ends at once on shutdown ([HTTP](29-http.md)).
+* `Cancel`: a free, copyable "stop now" signal for any number of fibers and
+  threads, a view of a `Channel(u8)` that is only sealed: `Cancel.of(&ch)`,
+  `c.cancel()`, `c.is_cancelled()`, `c.wait()`, `while c.sleep(d) { .. }`
+  (false at once on cancel), `c.closed() => ..` as a `select` arm (T0807
+  wants its receive arm beside it: `let _ = c.recv() => {}`, never chosen), and
+  `c.wait_change(&mut sub)` (a watch's next value, or `WaitError.Cancelled`).
+  std.http's shutdown signal (`req.stop()`, `http.Stop`) is one.
 
 The locks sleep through std.sys's `futex_wait` / `futex_wake`: on Linux a
 parking lot of POSIX mutexes and condition variables (no raw system call), on macOS its address waits;
 the process allocator behind `env.allocator()` is thread-safe (the
 platform's `malloc`, or under `--leak-check` a Gpa with one heap and lock
 per thread, up to 16), so every thread may allocate from it.  See examples/37_threads.charmi and
-examples/38_sync_channel.charmi.
+examples/38_sync_channel.charmi; `Watch` with many waiters and in a `select`:
+tests/run/sync_watch.charmi.
 

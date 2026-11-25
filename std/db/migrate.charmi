@@ -1,0 +1,1100 @@
+// std.db.migrate: versioned schema migrations for SQLite (decision std-db-migrate).  A `Plan` is the
+// ordered list of steps that build the database, plus the views and triggers it owns; `run` brings any
+// database up to date in one transaction, and refuses one that is newer than the program.
+//
+//     const SCHEMA = migrate.Plan {
+//         steps: &[
+//             Step.sql("tables", @embed_file("tables.sql")),
+//             Step.create_table("receipts", Receipt),                       // derived from the struct
+//             Step.add_column("items", "receipt_id INTEGER REFERENCES receipts (id) ON DELETE SET NULL"),
+//             Step.add_index("items", "receipt_id"),
+//             Step.rebuild("shopping", @embed_file("shopping_v5.sql")),     // what ALTER TABLE cannot do
+//         ],
+//         objects: @embed_file("views_and_triggers.sql"),
+//     }
+//
+//     let done = SCHEMA.run(&mut conn)?           // `{}` prints "migrated from version 2 to 5 (3 steps)"
+//     let plan = SCHEMA.preview(&mut conn)?       // the SQL `run` would execute, nothing written: `--print`
+//
+// Step `i` (from 1) takes the database to version `i`, kept in `PRAGMA user_version`: append steps, never
+// edit or reorder one that has shipped.  The views and triggers in `objects` are dropped before the steps and
+// re-created after them, so a step may change any table they read.  `check_upgrades` (in the program's tests)
+// builds the database at every old version, migrates it, and compares it with a fresh one.
+
+import std.collections.List
+import std.db
+import std.db.orm
+import std.db.sqlite
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.meta.annotation
+import std.meta.text
+import std.str
+import std.str.Format
+import std.str.String
+import std.str.fmt
+
+// ---------------------------------------------------------------------------
+// Steps
+
+/// A column added to a table: `def` is its SQL definition, the name first (`"receipt_id INTEGER"`); `index`,
+/// when not empty, is SQL run after it (the `CREATE INDEX` of an `@orm.index` field).
+pub const AddColumn = struct { pub table: []u8, pub def: []u8, pub index: []u8 = "" }
+
+/// An index on one or more columns of a table (`columns`: `"name"`, `"a, b"`, `"name COLLATE NOCASE"`).
+pub const AddIndex = struct { pub table: []u8, pub columns: []u8, pub unique: bool }
+
+/// A table rebuilt from a new definition: `create` is its `CREATE TABLE`; `copy`, when given, is the
+/// `SELECT` (reading the old rows from `<table>_old`) whose rows fill it, else the columns both have are copied.
+pub const Rebuild = struct { pub table: []u8, pub create: []u8, pub copy: ?[]u8 }
+
+/// What a step does.
+pub const Action = enum {
+    /// SQL statements run as they are (`name` says what they do).
+    Sql([]u8),
+    AddColumn(AddColumn),
+    AddIndex(AddIndex),
+    Rebuild(Rebuild),
+}
+
+/// One step of a plan: what it does, and a name for `preview` and errors.
+pub const Step = struct {
+    pub name: []u8,
+    pub action: Action,
+
+    /// Hand-written SQL, any number of statements: `Step.sql("seed units", "INSERT INTO units ...")`.
+    pub fn sql(name: []u8, statements: []u8) Step {
+        Step { name: name, action: Action.Sql(statements) }
+    }
+
+    /// `ALTER TABLE table ADD COLUMN def`, skipped when the table already has the column (so a database
+    /// made before migrations, that has it, is adopted as it is).
+    pub fn add_column(table: []u8, def: []u8) Step {
+        Step { name: "add column", action: Action.AddColumn(AddColumn { table: table, def: def }) }
+    }
+
+    /// `CREATE INDEX IF NOT EXISTS "table_columns" ON table (columns)`.
+    pub fn add_index(table: []u8, columns: []u8) Step {
+        Step {
+            name: "add index",
+            action: Action.AddIndex(AddIndex { table: table, columns: columns, unique: false }),
+        }
+    }
+
+    /// `add_index` for a `UNIQUE` index.
+    pub fn add_unique_index(table: []u8, columns: []u8) Step {
+        Step {
+            name: "add unique index",
+            action: Action.AddIndex(AddIndex { table: table, columns: columns, unique: true }),
+        }
+    }
+
+    /// Rebuilds `table` from `create` (its new `CREATE TABLE`), for what `ALTER TABLE` cannot do: change a
+    /// type, a constraint, a default, a key, drop or reorder columns.  The rows are copied by column name; the
+    /// table's indexes and triggers, and every view, are re-created; foreign keys into and out of it are kept.
+    pub fn rebuild(table: []u8, create: []u8) Step {
+        Step {
+            name: "rebuild",
+            action: Action.Rebuild(Rebuild { table: table, create: create, copy: None }),
+        }
+    }
+
+    /// `rebuild`, filling the new table with the rows of `copy`: a `SELECT` that reads `<table>_old`
+    /// (`"SELECT id, name, round(price * 100) FROM items_old"`), in the new table's column order.
+    pub fn rebuild_with(table: []u8, create: []u8, copy: []u8) Step {
+        Step {
+            name: "rebuild",
+            action: Action.Rebuild(Rebuild { table: table, create: create, copy: Some(copy) }),
+        }
+    }
+
+    /// `CREATE TABLE IF NOT EXISTS name (..)` with a column per `pub` field of the struct `T`, and its indexes,
+    /// exactly as std.db.orm declares a table: integers and `bool` are `INTEGER`, `f64` `REAL`, text `TEXT`,
+    /// each `NOT NULL` unless it is `?T`, with the field's `@orm.primary_key`, `@orm.unique`, `@orm.index`,
+    /// `@orm.default`, `@orm.check` and `@orm.references`.
+    pub fn create_table(comptime name: []u8, comptime T: type) Step {
+        Step { name: "create table", action: Action.Sql(comptime table_sql(name, T)) }
+    }
+
+    /// `add_column` of the field `field` of the struct `T`, as `create_table` declares it (with its
+    /// `@orm.index`).  A field that is not `?T` needs an `@orm.default`; a key or `@orm.unique` field is a
+    /// change `ALTER TABLE` cannot make (`rebuild` the table).
+    pub fn add_field(comptime table: []u8, comptime T: type, comptime field: []u8) Step {
+        Step {
+            name: "add column",
+            action: Action.AddColumn(comptime field_column(table, T, field)),
+        }
+    }
+}
+
+/// Rows put in an old database at a version, before `check_upgrades` migrates it (they must suit that
+/// version's tables).
+pub const Seed = struct { pub version: i64, pub sql: []u8 }
+
+/// What `check_upgrades_with` checks besides the schema.
+pub const Upgrades = struct {
+    /// The script a fresh database is made with (the program's `schema.sql`); empty: the plan run on an
+    /// empty database.
+    pub fresh: []u8,
+    /// The rows each old database is given.
+    pub seeds: []Seed,
+    /// Queries that must each return a true (non-zero) integer after every upgrade:
+    /// `"SELECT count(*) = 2 FROM items"`, `"SELECT receipt_id IS NULL FROM items WHERE id = 1"`.
+    pub invariants: [][]u8,
+}
+
+/// A database's schema: the steps that build it, in order (step `i` makes version `i`), and the views and
+/// triggers it owns, as one script of `CREATE VIEW` / `CREATE TRIGGER` statements.
+pub const Plan = struct {
+    pub steps: []Step,
+    /// The views and triggers: every view and trigger in the database is dropped before the steps run and
+    /// these re-created after (a step need not care what reads its tables).  Empty: none.
+    pub objects: []u8,
+    /// The program's mark on its database files (`PRAGMA application_id`; 0: none), checked and set inside
+    /// `run`'s transaction: a database with another id is refused (`MigrateError.Foreign`), a new one, or one
+    /// this plan migrated before it had the id, is marked, and so is nothing on a failed run.  An unmarked
+    /// database with tables at version 0 is another program's, and refused.
+    pub application_id: i32 = 0,
+
+    const Self = @This()
+
+    /// The version a database is at once every step has run.
+    pub fn version(self: &Self) i64 { i64.try_from(self.steps.len) ?? i64.MAX }
+
+    /// Brings the database up to `version()`: the steps it has not had, then the views and triggers, in
+    /// one transaction with foreign keys checked at the end.  Up to date with the same views and triggers,
+    /// it writes nothing.  `MigrateError.TooNew` for a database newer than the plan.
+    pub fn run(self: &Self, conn: &mut sqlite.Conn) MigrateError!Report {
+        var log = Log { text: String.init(conn.alloc), on: false }
+        let r = apply(self, conn, &mut log, true)
+        let Log { text, on: _ } = log
+        text.deinit()
+        r
+    }
+
+    /// The SQL `run` would execute on this database, one statement per line (nothing is written: it runs
+    /// and rolls back, so it also checks that the plan applies).  For a `--print` flag; `deinit` it.
+    pub fn preview(self: &Self, conn: &mut sqlite.Conn) MigrateError!String {
+        var log = Log { text: String.init(conn.alloc), on: true }
+        let r = apply(self, conn, &mut log, false)
+        let up_to_date = match r { Ok(done) => not done.changed(), Err(_) => false }
+        if up_to_date { let _ = log.put("-- up to date\n") }
+        let Log { text, on: _ } = log
+        match r {
+            Ok(_) => Ok(text),
+            Err(e) => {
+                text.deinit()
+                Err(e)
+            },
+        }
+    }
+
+    /// For a program's tests: builds the database at every old version (0 to `version() - 1`, in memory),
+    /// migrates it, and checks that it has the schema of a fresh one, that a second `run` changes nothing,
+    /// and that SQLite's integrity check passes.  `MigrateError.Drift` names the version and the first difference.
+    pub fn check_upgrades(self: &Self, alloc: Allocator) MigrateError!void {
+        self.check_upgrades_with(alloc, &Upgrades { fresh: "", seeds: &[], invariants: &[] })
+    }
+
+    /// `check_upgrades` against `check.fresh`, with `check.seeds` in each old database and
+    /// `check.invariants` true after each upgrade.
+    pub fn check_upgrades_with(self: &Self, alloc: Allocator, check: &Upgrades) MigrateError!void {
+        defer var fresh = sqlite.Conn.open(alloc, ":memory:")?
+        if check.fresh.len > 0 { fresh.exec(check.fresh)? } else { let _ = self.run(&mut fresh)? }
+        defer var want = schema_text(&mut fresh)?
+        var from: i64 = 0
+        while from < self.version() {
+            var conn = sqlite.Conn.open(alloc, ":memory:")?
+            let r = upgrade_from(self, &mut conn, check, from, want.as_bytes())
+            conn.close()
+            r?
+            from += 1
+        }
+        Ok()
+    }
+}
+
+/// The schema as lines (`schema_text` adds the CHECKs and defaults): each table's columns (in any order:
+/// `ADD COLUMN` appends), foreign keys and indexes, and the text of each view and trigger.  Not `NOT NULL` on an
+/// `INTEGER PRIMARY KEY` (the rowid, never NULL: hand-written DDL leaves it out, std.db.orm once wrote it).
+const SCHEMA_SQL =
+    \\WITH t AS (SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'),
+    \\lines AS (
+    \\  SELECT 'column ' || t.name || '.' || c.name || ' ' || c.type || ' notnull='
+    \\         || (c."notnull" AND NOT (c.pk = 1 AND upper(c.type) = 'INTEGER'
+    \\             AND (SELECT count(*) FROM pragma_table_info(t.name) k WHERE k.pk > 0) = 1))
+    \\         || ' pk=' || c.pk AS line
+    \\  FROM t, pragma_table_info(t.name) c
+    \\  UNION ALL
+    \\  SELECT 'foreign key ' || t.name || '.' || f."from" || ' -> ' || f."table" || ' (' || coalesce(f."to", '')
+    \\         || ') on update ' || f.on_update || ' on delete ' || f.on_delete
+    \\  FROM t, pragma_foreign_key_list(t.name) f
+    \\  UNION ALL
+    \\  SELECT 'index ' || t.name || ' ' || i.name || ' unique=' || i."unique" || ' partial=' || i.partial || ' ('
+    \\         || (SELECT group_concat(coalesce(x.name, '<expr>') || ' ' || x.coll || ' desc=' || x."desc", ', '
+    \\             ORDER BY x.seqno) FROM pragma_index_xinfo(i.name) x WHERE x.key) || ')'
+    \\  FROM t, pragma_index_list(t.name) i
+    \\  UNION ALL
+    \\  SELECT type || ' ' || name || ': ' || sql FROM sqlite_master WHERE type IN ('view', 'trigger')
+    \\)
+    \\SELECT group_concat(line, char(10) ORDER BY line) FROM lines
+
+/// One `check_upgrades` round: the database at `from` with its seeds, migrated, compared with `want`.
+fn upgrade_from(
+    plan: &Plan,
+    conn: &mut sqlite.Conn,
+    check: &Upgrades,
+    from: i64,
+    want: []u8,
+) MigrateError!void {
+    var quiet = Log { text: String.init(conn.alloc), on: false }
+    let built = build_old(plan, conn, &mut quiet, check, from)
+    let Log { text, on: _ } = quiet
+    text.deinit()
+    built?
+    let first = plan.run(conn)?
+    defer var got = schema_text(conn)?
+    differ(from, got.as_bytes(), want)?
+    if first.to != plan.version() { return Err(drift(from, "stopped at another version", "")) }
+    for q in check.invariants {
+        if conn.scalar(i64, q, &[])? == 0 { return Err(drift(from, "invariant false: ", q)) }
+    }
+    defer var integrity = text_of(conn, "PRAGMA integrity_check", &[])?
+    if integrity.as_bytes() != "ok" {
+        return Err(drift(from, "integrity check: ", integrity.as_bytes()))
+    }
+    if plan.run(conn)?.changed() {
+        return Err(drift(from, "a second run changed the database", ""))
+    }
+    Ok()
+}
+
+/// Steps 1..`from` (each followed by its seeds), and `user_version = from`, outside any transaction.
+fn build_old(
+    plan: &Plan,
+    conn: &mut sqlite.Conn,
+    log: &mut Log,
+    check: &Upgrades,
+    from: i64,
+) MigrateError!void {
+    for (i, step) in plan.steps.enumerate() {
+        let version = i64.try_from(i +% 1) ?? i64.MAX
+        if version > from { break }
+        if run_step(conn, log, &step) is Err(e) {
+            return Err(MigrateError.Step(StepFailed {
+                version: version,
+                name: Detail.init(step.name),
+                error: e
+            }))
+        }
+        for seed in check.seeds {
+            if seed.version == version { conn.exec(seed.sql)? }
+        }
+    }
+    pragma_set(conn, log, "user_version", from)?
+    Ok()
+}
+
+/// Checks that `got` has the schema of `want`, as `check_upgrades` compares them (columns in any order, foreign
+/// keys, indexes, views, triggers, CHECK constraints and defaults, compared without whitespace, case or
+/// redundant outer parentheses): `MigrateError.Drift` with `got`'s version and the first
+/// difference.  For a test that a database made some other way (a copy of production) matches a fresh one.
+pub fn compare_schemas(got: &mut sqlite.Conn, want: &mut sqlite.Conn) MigrateError!void {
+    defer var a = schema_text(got)?
+    defer var b = schema_text(want)?
+    differ(got.scalar(i64, "PRAGMA user_version", &[])?, a.as_bytes(), b.as_bytes())
+}
+
+/// `MigrateError.Drift` at `from` for the first line one schema text has and the other does not.  A CHECK or
+/// default that changed is one difference with both texts: "check t: <database's> != <fresh>".
+fn differ(from: i64, got: []u8, want: []u8) MigrateError!void {
+    if first_missing(got, want) is Some(line) {
+        if first_missing(want, got) is Some(other) {
+            if constraint_key(line) is Some(key) {
+                if constraint_key(other) is Some(k2) {
+                    if k2 == key {
+                        return Err(drift_changed(from, other, line.slice(key.len, line.len) ?? ""))
+                    }
+                }
+            }
+        }
+        return Err(drift(from, "missing ", line))
+    }
+    if first_missing(want, got) is Some(line) { return Err(drift(from, "extra ", line)) }
+    Ok()
+}
+
+/// `MigrateError.Drift`: the `got` line `old` (key and text) changed to the `want` text `new_text`.
+fn drift_changed(from: i64, old: []u8, new_text: []u8) MigrateError {
+    var d = Detail.init("changed ")
+    for part in [old, " != ", new_text] {
+        for b in part {
+            if d.len >= DETAIL_MAX { break }
+            d.text[d.len] = b
+            d.len += 1
+        }
+    }
+    MigrateError.Drift(Drift { from: from, detail: d })
+}
+
+/// The `check T: ` or `default T.c: ` start of a constraint line (up to and including the colon and space).
+fn constraint_key(line: []u8) ?[]u8 {
+    if not (mem.starts_with(line, "check ") or mem.starts_with(line, "default ")) { return None }
+    for (i, b) in line.enumerate() {
+        if b == b':' { return line.slice(0, i +% 2) }
+    }
+    None
+}
+
+/// The first line of `want` that `got` does not have.
+fn first_missing(got: []u8, want: []u8) ?[]u8 {
+    for line in str.lines(want) {
+        var found = false
+        for other in str.lines(got) {
+            if other == line {
+                found = true
+                break
+            }
+        }
+        if not found { return Some(line) }
+    }
+    None
+}
+
+/// `MigrateError.Drift` at `from`: `what` and `line`.
+fn drift(from: i64, what: []u8, line: []u8) MigrateError {
+    var d = Detail.init(what)
+    for b in line {
+        if d.len >= DETAIL_MAX { break }
+        d.text[d.len] = b
+        d.len += 1
+    }
+    MigrateError.Drift(Drift { from: from, detail: d })
+}
+
+/// What `run` did.
+pub const Report = @satisfies(Format) struct {
+    /// The version before and after.
+    pub from: i64,
+    pub to: i64,
+    /// Whether the views and triggers changed (an edit to `objects` with no new step).
+    pub objects_changed: bool,
+    /// Whether the database was given the plan's `application_id`.
+    pub marked: bool = false,
+
+    const Self = @This()
+
+    /// True when something was written.
+    pub fn changed(self: &Self) bool { self.from != self.to or self.objects_changed or self.marked }
+
+    /// `Format`: "up to date at version 3", "migrated from version 1 to 3 (2 steps)".
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        if self.from == self.to {
+            if self.objects_changed {
+                w.print("views and triggers updated at version {}", self.to)
+            } else if self.marked {
+                w.print("marked as this program's at version {}", self.to)
+            } else {
+                w.print("up to date at version {}", self.to)
+            }
+        } else {
+            let n = self.to -% self.from
+            w.print(
+                "migrated from version {} to {} ({} step{})",
+                self.from,
+                self.to,
+                n,
+                if n == 1 { "" } else { "s" },
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// The longest name or detail an error keeps inline (longer ones are cut).
+pub const DETAIL_MAX: usize = 200
+
+/// A short text kept inline in an error, so the error is plain data.
+pub const Detail = @satisfies(Format) struct {
+    len: usize,
+    text: [DETAIL_MAX]u8,
+
+    /// `msg`, cut to `DETAIL_MAX` bytes.
+    pub fn init(@noescape msg: []u8) Detail {
+        var d = Detail { len: 0, text: [0u8] ** DETAIL_MAX }
+        for i in 0..msg.len {
+            if i >= DETAIL_MAX { break }
+            d.text[i] = msg[i]
+            d.len = i + 1
+        }
+        d
+    }
+
+    /// The text (borrowed from the error).
+    pub fn as_bytes(self: &Self) []u8 { self.text.slice(0, self.len) ?? "" }
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void { w.write_all(self.as_bytes()) }
+}
+
+// Each payload has its own `{}` sentence, so an error set inferred from `MigrateError` and other enums (whose
+// variants are flattened into it) prints as `MigrateError` does.
+
+/// A database newer than the program: the version it is at, and the newest the program knows.
+pub const Versions = @satisfies(Format) struct {
+    pub database: i64,
+    pub program: i64,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "the database is at schema version {}, newer than this program's {}: run a newer build, or restore a backup",
+            self.database,
+            self.program,
+        )
+    }
+}
+
+/// A step that failed: its version and name, and the database's error.
+pub const StepFailed = @satisfies(Format) struct {
+    pub version: i64,
+    pub name: Detail,
+    pub error: db.Error,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print("migration step {} ({}) failed: {}", self.version, &self.name, &self.error)
+    }
+}
+
+/// A foreign key left pointing at no row, in the table named.
+pub const BrokenKey = @satisfies(Format) struct {
+    pub table: Detail,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "migration left a foreign key in table `{}` pointing at no row: nothing was changed",
+            &self.table,
+        )
+    }
+}
+
+/// An old database that does not migrate to what a fresh one is: the version it started at, and the first
+/// line of the schema (or the invariant) that differs.
+pub const Drift = @satisfies(Format) struct {
+    pub from: i64,
+    pub detail: Detail,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        w.print(
+            "an upgrade from version {} differs from a fresh database: {}",
+            self.from,
+            &self.detail,
+        )
+    }
+}
+
+/// A database that is not this program's (`Plan.application_id`): the id it carries (0: none, but it has
+/// tables and no version), and the plan's.
+pub const AppIds = @satisfies(Format) struct {
+    pub database: i64,
+    pub program: i64,
+
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        if self.database == 0 {
+            w.print(
+                "the database has tables but no application id or schema version: it is not this program's (application id {}); nothing was changed",
+                self.program,
+            )
+        } else {
+            w.print(
+                "the database belongs to another program (application id {}, this program's is {}); nothing was changed",
+                self.database,
+                self.program,
+            )
+        }
+    }
+}
+
+/// Why a migration failed.  `{}` prints a sentence for the operator.
+pub const MigrateError = @satisfies(Format) enum {
+    /// The database is at a version newer than the program's plan: an older binary on a newer database.
+    TooNew(Versions),
+    /// A step failed; nothing was written.
+    Step(StepFailed),
+    /// After the steps a foreign key points nowhere (in the named table); nothing was written.
+    ForeignKey(BrokenKey),
+    /// `run` was called inside a transaction: migrations run in their own, so call it outside one.
+    InTransaction,
+    /// `check_upgrades`: an old database migrated differs from a fresh one.
+    Drift(Drift),
+    /// The database carries another program's `application_id`, or tables without one; nothing was written.
+    Foreign(AppIds),
+    /// Any other database failure.
+    @from(db.Error) Db(db.Error),
+
+    /// `Format`: what went wrong and what to do.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        match self {
+            MigrateError.TooNew(v) => v.format(w),
+            MigrateError.Step(s) => s.format(w),
+            MigrateError.ForeignKey(k) => k.format(w),
+            MigrateError.InTransaction => w.print(
+                "`run` was called inside a transaction: migrations run in their own, so call it outside one.",
+            ),
+            MigrateError.Drift(d) => d.format(w),
+            MigrateError.Foreign(a) => a.format(w),
+            MigrateError.Db(e) => e.format(w),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running a plan
+
+/// The SQL run, kept when `on` (for `preview`).
+const Log = struct {
+    text: String,
+    on: bool,
+
+    const Self = @This()
+
+    fn put(self: &mut Self, @noescape b: []u8) db.Error!void {
+        if self.text.push_bytes(b) is Err(_) { return Err(db.Error.OutOfMemory) }
+        Ok()
+    }
+}
+
+/// Runs `sql` on the connection, logging it first.
+fn exec(conn: &mut sqlite.Conn, log: &mut Log, @noescape sql: []u8) db.Error!void {
+    if log.on {
+        log.put(sql)?
+        let ended = match sql.get(sql.len -% 1) { Some(b) => *b == b';', None => false }
+        log.put(if ended { "\n" } else { ";\n" })?
+    }
+    conn.exec(sql)
+}
+
+/// `-- step 3: add column` before a step's SQL in a preview.
+fn log_step(log: &mut Log, version: i64, step: &Step) db.Error!void {
+    defer var line = String.init(log.text.alloc)
+    if fmt("-- step {}: {}\n", version, step.name).append_to(&mut line) is Err(_) {
+        return Err(db.Error.OutOfMemory)
+    }
+    log.put(line.as_bytes())
+}
+
+/// Appends `name` quoted as an SQL identifier (`"a""b"`).
+fn put_ident(s: &mut String, @noescape name: []u8) db.Error!void {
+    put(s, "\"")?
+    for b in name {
+        if b == b'"' { put(s, "\"\"")? } else { put_byte(s, b)? }
+    }
+    put(s, "\"")
+}
+
+fn put(s: &mut String, @noescape b: []u8) db.Error!void {
+    if s.push_bytes(b) is Err(_) { return Err(db.Error.OutOfMemory) }
+    Ok()
+}
+
+fn put_byte(s: &mut String, b: u8) db.Error!void {
+    let one: [_]u8 = [b]
+    put(s, &one)
+}
+
+/// The lines of `SCHEMA_SQL`, then `check T: <expr>` for each CHECK of each table and `default T.c: <expr>` for
+/// each column default, the expressions normalised by `put_normal`.
+fn schema_text(conn: &mut sqlite.Conn) db.Error!String {
+    errdefer var out = text_of(conn, SCHEMA_SQL, &[])?
+    var tables = conn.statement(TABLES_SQL)?
+    defer tables.reset()
+    while tables.step()? {
+        let name = tables.column_text(0)?
+        let sql = tables.column_text(1)?
+        var at: usize = 0
+        while next_check(sql, &mut at) is Some(expr) {
+            put_line_start(&mut out, "check ", name, "")?
+            put_normal(&mut out, expr)?
+        }
+    }
+    var defaults = conn.statement(DEFAULTS_SQL)?
+    defer defaults.reset()
+    while defaults.step()? {
+        put_line_start(&mut out, "default ", defaults.column_text(0)?, defaults.column_text(1)?)?
+        put_normal(&mut out, defaults.column_text(2)?)?
+    }
+    Ok(out)
+}
+
+const TABLES_SQL =
+    \\SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+
+const DEFAULTS_SQL =
+    \\SELECT t.name, c.name, c.dflt_value
+    \\FROM sqlite_master t, pragma_table_info(t.name) c
+    \\WHERE t.type = 'table' AND t.name NOT LIKE 'sqlite_%' AND c.dflt_value IS NOT NULL
+
+/// A new line `<kind><table>[.<column>]: `.
+fn put_line_start(out: &mut String, kind: []u8, table: []u8, column: []u8) db.Error!void {
+    put_byte(out, b'\n')?
+    put(out, kind)?
+    put(out, table)?
+    if column.len > 0 {
+        put_byte(out, b'.')?
+        put(out, column)?
+    }
+    put(out, ": ")
+}
+
+fn is_word_byte(b: u8) bool {
+    (b >= b'a' and b <= b'z') or (b >= b'A' and b <= b'Z') or (b >= b'0' and b <= b'9') or b == b'_'
+}
+
+fn is_space_byte(b: u8) bool { b == b' ' or b == b'\n' or b == b'\t' or b == b'\r' }
+
+fn is_quote_byte(b: u8) bool { b == b'\'' or b == b'"' or b == b'`' }
+
+/// The expression of the next `CHECK (...)` of `sql` at or after `at` (moved past it), outside quotes.
+fn next_check(sql: []u8, at: &mut usize) ?[]u8 {
+    var in_quote: u8 = 0
+    var i = *at
+    while i < sql.len {
+        let b = byte_at(sql, i)
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if is_quote_byte(b) {
+            in_quote = b
+        } else if (b == b'c' or b == b'C') and is_keyword_at(sql, i, "check") {
+            var open = i +% 5
+            while is_space_byte(byte_at(sql, open)) { open +%= 1 }
+            if byte_at(sql, open) == b'(' {
+                let end = matching_paren(sql, open)
+                *at = end +% 1
+                return sql.slice(open +% 1, end)
+            }
+        }
+        i +%= 1
+    }
+    *at = sql.len
+    None
+}
+
+/// Whether `word` (lower case) is at `sql[i..]` in any case, as a whole word.
+fn is_keyword_at(sql: []u8, i: usize, word: []u8) bool {
+    if i > 0 and is_word_byte(byte_at(sql, i -% 1)) { return false }
+    for (k, w) in word.enumerate() {
+        if lower(byte_at(sql, i +% k)) != w { return false }
+    }
+    not is_word_byte(byte_at(sql, i +% word.len))
+}
+
+/// `sql[i]`, or 0 past the end.
+fn byte_at(sql: []u8, i: usize) u8 { if sql.get(i) is Some(b) { *b } else { 0 } }
+
+fn lower(b: u8) u8 { if b >= b'A' and b <= b'Z' { b +% 32 } else { b } }
+
+/// The index of the `)` closing the `(` at `open` (the end of `sql` when unclosed), skipping quoted text.
+fn matching_paren(sql: []u8, open: usize) usize {
+    var depth: usize = 0
+    var in_quote: u8 = 0
+    var i = open
+    while i < sql.len {
+        let b = byte_at(sql, i)
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if is_quote_byte(b) {
+            in_quote = b
+        } else if b == b'(' {
+            depth +%= 1
+        } else if b == b')' {
+            depth -%= 1
+            if depth == 0 { return i }
+        }
+        i +%= 1
+    }
+    sql.len
+}
+
+fn trim_space(s: []u8) []u8 {
+    var from: usize = 0
+    var to = s.len
+    while from < to and is_space_byte(byte_at(s, from)) { from +%= 1 }
+    while to > from and is_space_byte(byte_at(s, to -% 1)) { to -%= 1 }
+    s.slice(from, to) ?? s
+}
+
+/// Appends `expr` with whitespace runs squeezed (dropped beside punctuation), keywords in lower case and
+/// redundant outer parentheses removed; quoted text is kept as written.
+fn put_normal(out: &mut String, expr: []u8) db.Error!void {
+    var e = trim_space(expr)
+    while e.len >= 2 and e[0] == b'(' and matching_paren(e, 0) == e.len - 1 {
+        e = trim_space(e.slice(1, e.len - 1) ?? e)
+    }
+    var in_quote: u8 = 0
+    var pending = false
+    var last: u8 = 0
+    for b in e {
+        if in_quote != 0 {
+            put_byte(out, b)?
+            if b == in_quote { in_quote = 0 }
+            last = b
+        } else if is_space_byte(b) {
+            pending = true
+        } else {
+            if pending and is_word_byte(last) and is_word_byte(b) { put_byte(out, b' ')? }
+            pending = false
+            if is_quote_byte(b) { in_quote = b }
+            put_byte(out, if in_quote == 0 { lower(b) } else { b })?
+            last = b
+        }
+    }
+    Ok()
+}
+
+/// The text of the first column of the first row of `sql` (bound to `params`) as an owned `String`; NULL
+/// or no row is empty.
+fn text_of(
+    conn: &mut sqlite.Conn,
+    @noescape sql: []u8,
+    @noescape params: []db.Value,
+) db.Error!String {
+    errdefer var out = String.init(conn.alloc)
+    var st = conn.statement(sql)?
+    defer st.reset()
+    var i: i32 = 1
+    for p in params {
+        db.bind_value(sqlite.Stmt, &mut st, i, p)?
+        i +%= 1
+    }
+    if st.step()? and not st.is_null(0) {
+        put(&mut out, st.column_text(0)?)?
+    }
+    Ok(out)
+}
+
+/// Every view and trigger, as one text (to see whether re-creating them changed anything).
+const OBJECTS_SQL =
+    \\SELECT group_concat(type || ' ' || name || ' ' || coalesce(sql, ''), char(10) ORDER BY type, name)
+    \\FROM sqlite_master WHERE type IN ('view', 'trigger')
+
+/// A script dropping every view and trigger.
+const DROP_OBJECTS_SQL =
+    \\SELECT group_concat('DROP ' || upper(type) || ' IF EXISTS "' || replace(name, '"', '""') || '";', char(10))
+    \\FROM sqlite_master WHERE type IN ('view', 'trigger')
+
+fn apply(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, commit: bool) MigrateError!Report {
+    if not conn.autocommit() { return Err(MigrateError.InTransaction) }
+    let target = plan.version()
+    // Foreign keys cannot be switched inside a transaction, and must be off while a table is rebuilt (or
+    // dropping it would delete or refuse the rows that point at it).  They are checked before the commit.
+    let fk_on = conn.scalar(i64, "PRAGMA foreign_keys", &[])? != 0
+    if fk_on { conn.exec("PRAGMA foreign_keys = OFF")? }
+    let r = apply_in_tx(plan, conn, log, commit, target)
+    if fk_on {
+        let restored = conn.exec("PRAGMA foreign_keys = ON")
+        if r is Ok(_) { restored? }
+    }
+    r
+}
+
+fn apply_in_tx(
+    plan: &Plan,
+    conn: &mut sqlite.Conn,
+    log: &mut Log,
+    commit: bool,
+    target: i64,
+) MigrateError!Report {
+    // IMMEDIATE: take the write lock now, so two processes starting at once migrate one after the other
+    // (the second then finds the database up to date).
+    conn.exec("BEGIN IMMEDIATE")?
+    match steps_in_tx(plan, conn, log, target) {
+        Ok(report) => {
+            if commit and report.changed() {
+                if conn.exec("COMMIT") is Err(e) {
+                    let _ = conn.exec("ROLLBACK")
+                    return Err(MigrateError.Db(e))
+                }
+            } else {
+                conn.exec("ROLLBACK")?
+            }
+            Ok(report)
+        },
+        Err(e) => {
+            let _ = conn.exec("ROLLBACK")
+            Err(e)
+        },
+    }
+}
+
+fn steps_in_tx(
+    plan: &Plan,
+    conn: &mut sqlite.Conn,
+    log: &mut Log,
+    target: i64,
+) MigrateError!Report {
+    let from = conn.scalar(i64, "PRAGMA user_version", &[])?
+    if from > target {
+        return Err(MigrateError.TooNew(Versions { database: from, program: target }))
+    }
+    let marked = mark(plan, conn, log, from)?
+    defer var before = text_of(conn, OBJECTS_SQL, &[])?
+    defer var drops = text_of(conn, DROP_OBJECTS_SQL, &[])?
+    if drops.as_bytes().len > 0 { exec(conn, log, drops.as_bytes())? }
+    for (i, step) in plan.steps.enumerate() {
+        let version = i64.try_from(i +% 1) ?? i64.MAX
+        if version <= from { continue }
+        if log.on { log_step(log, version, &step)? }
+        if run_step(conn, log, &step) is Err(e) {
+            return Err(MigrateError.Step(StepFailed {
+                version: version,
+                name: Detail.init(step.name),
+                error: e
+            }))
+        }
+    }
+    if plan.objects.len > 0 { exec(conn, log, plan.objects)? }
+    defer var after = text_of(conn, OBJECTS_SQL, &[])?
+    let objects_changed = before.as_bytes() != after.as_bytes()
+    if from != target { pragma_set(conn, log, "user_version", target)? }
+    defer var broken = text_of(conn, "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1", &[])?
+    if broken.as_bytes().len > 0 {
+        return Err(MigrateError.ForeignKey(BrokenKey { table: Detail.init(broken.as_bytes()) }))
+    }
+    Ok(Report { from: from, to: target, objects_changed: objects_changed, marked: marked })
+}
+
+/// Checks the database's `application_id` against the plan's and sets it on a database that has none (in the
+/// migration's transaction): whether it set it.
+fn mark(plan: &Plan, conn: &mut sqlite.Conn, log: &mut Log, from: i64) MigrateError!bool {
+    if plan.application_id == 0 { return Ok(false) }
+    let program = plan.application_id as i64
+    let database = conn.scalar(i64, "PRAGMA application_id", &[])?
+    if database == program { return Ok(false) }
+    let foreign = database != 0 or
+        (from == 0 and conn.scalar(i64, "SELECT count(*) FROM sqlite_master", &[])? > 0)
+    if foreign { return Err(MigrateError.Foreign(AppIds { database: database, program: program })) }
+    pragma_set(conn, log, "application_id", program)?
+    Ok(true)
+}
+
+/// `PRAGMA name = value`, logged.
+fn pragma_set(conn: &mut sqlite.Conn, log: &mut Log, name: []u8, value: i64) db.Error!void {
+    defer var set = String.init(conn.alloc)
+    if fmt("PRAGMA {} = {}", name, value).append_to(&mut set) is Err(_) {
+        return Err(db.Error.OutOfMemory)
+    }
+    exec(conn, log, set.as_bytes())
+}
+
+fn run_step(conn: &mut sqlite.Conn, log: &mut Log, step: &Step) db.Error!void {
+    match step.action {
+        Action.Sql(sql) => exec(conn, log, sql),
+        Action.AddColumn(a) => add_column(conn, log, a),
+        Action.AddIndex(a) => add_index(conn, log, a),
+        Action.Rebuild(r) => rebuild(conn, log, r),
+    }
+}
+
+/// The column name a definition starts with (`receipt_id` of `receipt_id INTEGER`, unquoted).
+fn column_name(def: []u8) []u8 {
+    var start: usize = 0
+    while start < def.len and def[start] == b' ' { start += 1 }
+    if start < def.len and (def[start] == b'"' or def[start] == b'`' or def[start] == b'[') {
+        let close = if def[start] == b'[' { b']' } else { def[start] }
+        var end = start + 1
+        while end < def.len and def[end] != close { end += 1 }
+        return def.slice(start + 1, end) ?? ""
+    }
+    var end = start
+    while end < def.len and def[end] != b' ' and def[end] != b'\t' and def[end] != b'\n' {
+        end += 1
+    }
+    def.slice(start, end) ?? ""
+}
+
+fn add_column(conn: &mut sqlite.Conn, log: &mut Log, a: AddColumn) db.Error!void {
+    let has = conn.scalar(
+        i64,
+        "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
+        &[db.Value.Text(a.table), db.Value.Text(column_name(a.def))],
+    )?
+    if has > 0 {
+        if log.on { log.put("-- (the column is there already)\n")? }
+    } else {
+        defer var sql = String.init(conn.alloc)
+        put(&mut sql, "ALTER TABLE ")?
+        put_ident(&mut sql, a.table)?
+        put(&mut sql, " ADD COLUMN ")?
+        put(&mut sql, a.def)?
+        exec(conn, log, sql.as_bytes())?
+    }
+    if a.index.len > 0 { exec(conn, log, a.index)? }
+    Ok()
+}
+
+fn add_index(conn: &mut sqlite.Conn, log: &mut Log, a: AddIndex) db.Error!void {
+    defer var sql = String.init(conn.alloc)
+    put(
+        &mut sql,
+        if a.unique { "CREATE UNIQUE INDEX IF NOT EXISTS " } else { "CREATE INDEX IF NOT EXISTS " },
+    )?
+    // The name: the table and the columns' identifier characters, `items_receipt_id`.
+    defer var name = String.init(conn.alloc)
+    put(&mut name, a.table)?
+    var gap = true
+    for b in a.columns {
+        let ident = (b >= b'a' and b <= b'z') or
+            (b >= b'A' and b <= b'Z') or
+            (b >= b'0' and b <= b'9') or
+            b == b'_'
+        if ident {
+            if gap { put(&mut name, "_")? }
+            put_byte(&mut name, b)?
+        }
+        gap = not ident
+    }
+    put_ident(&mut sql, name.as_bytes())?
+    put(&mut sql, " ON ")?
+    put_ident(&mut sql, a.table)?
+    put(&mut sql, " (")?
+    put(&mut sql, a.columns)?
+    put(&mut sql, ")")?
+    exec(conn, log, sql.as_bytes())
+}
+
+/// The table's indexes and triggers and every view, as a script that re-creates them (an index `IF NOT
+/// EXISTS`: the new `CREATE TABLE` may come with its indexes, `orm.table_ddl`).
+const SAVED_SQL =
+    \\SELECT group_concat(CASE WHEN type <> 'index' THEN sql
+    \\    WHEN sql LIKE 'CREATE UNIQUE INDEX %' THEN 'CREATE UNIQUE INDEX IF NOT EXISTS ' || substr(sql, 21)
+    \\    ELSE 'CREATE INDEX IF NOT EXISTS ' || substr(sql, 14) END,
+    \\  ';' || char(10) ORDER BY type = 'view', rowid) || ';' FROM sqlite_master
+    \\WHERE sql IS NOT NULL AND ((tbl_name = ?1 AND type IN ('index', 'trigger')) OR type = 'view')
+
+/// A script dropping what `SAVED_SQL` saves.
+const DROP_SAVED_SQL =
+    \\SELECT group_concat('DROP ' || upper(type) || ' IF EXISTS "' || replace(name, '"', '""') || '";', char(10))
+    \\FROM sqlite_master
+    \\WHERE sql IS NOT NULL AND ((tbl_name = ?1 AND type IN ('index', 'trigger')) OR type = 'view')
+
+/// The columns the old and the new table both have, quoted, in the new table's order.
+const COMMON_COLUMNS_SQL =
+    \\SELECT group_concat('"' || replace(n.name, '"', '""') || '"', ', ' ORDER BY n.cid)
+    \\FROM pragma_table_info(?1) n JOIN pragma_table_info(?2) o ON o.name = n.name
+
+/// SQLite's twelve-step table change (sqlite.org/lang_altertable.html#otheralter), with foreign keys already
+/// off: save and drop the table's indexes and triggers and every view, rename the table to `<table>_old`
+/// (legacy rename: other tables' foreign keys keep naming `table`), create the new one, copy the rows, drop the
+/// old, re-create what was saved.  The caller checks foreign keys before committing.
+fn rebuild(conn: &mut sqlite.Conn, log: &mut Log, r: Rebuild) db.Error!void {
+    let table = db.Value.Text(r.table)
+    defer var saved = text_of(conn, SAVED_SQL, &[table])?
+    defer var drops = text_of(conn, DROP_SAVED_SQL, &[table])?
+    if drops.as_bytes().len > 0 { exec(conn, log, drops.as_bytes())? }
+
+    defer var old = String.init(conn.alloc)
+    put(&mut old, r.table)?
+    put(&mut old, "_old")?
+    defer var sql = String.init(conn.alloc)
+    put(&mut sql, "ALTER TABLE ")?
+    put_ident(&mut sql, r.table)?
+    put(&mut sql, " RENAME TO ")?
+    put_ident(&mut sql, old.as_bytes())?
+    exec(conn, log, "PRAGMA legacy_alter_table = ON")?
+    let renamed = exec(conn, log, sql.as_bytes())
+    exec(conn, log, "PRAGMA legacy_alter_table = OFF")?
+    renamed?
+    exec(conn, log, r.create)?
+
+    sql.clear()
+    put(&mut sql, "INSERT INTO ")?
+    put_ident(&mut sql, r.table)?
+    match r.copy {
+        Some(select) => {
+            put(&mut sql, " ")?
+            put(&mut sql, select)?
+        },
+        None => {
+            defer var cols = text_of(conn, COMMON_COLUMNS_SQL, &[
+                table,
+                db.Value.Text(old.as_bytes()),
+            ])?
+            put(&mut sql, " (")?
+            put(&mut sql, cols.as_bytes())?
+            put(&mut sql, ") SELECT ")?
+            put(&mut sql, cols.as_bytes())?
+            put(&mut sql, " FROM ")?
+            put_ident(&mut sql, old.as_bytes())?
+        },
+    }
+    exec(conn, log, sql.as_bytes())?
+
+    sql.clear()
+    put(&mut sql, "DROP TABLE ")?
+    put_ident(&mut sql, old.as_bytes())?
+    exec(conn, log, sql.as_bytes())?
+    if saved.as_bytes().len > 1 { exec(conn, log, saved.as_bytes())? }
+    Ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tables from structs: std.db.orm's DDL, so a struct makes the same table in both
+
+fn table_sql(comptime name: []u8, comptime T: type) []u8 {
+    comptime {
+        if T.kind_of != .Struct {
+            @compile_error_at(
+                @caller_span(),
+                "`create_table` takes a struct: its `pub` fields are the columns",
+            )
+        }
+        if T.private_fields > 0 {
+            @compile_error_at(
+                T,
+                "a table's columns are `pub` fields: make them `pub`, or leave them out",
+            )
+        }
+        orm.struct_table_sql(name, T)
+    }
+}
+
+fn is_option(comptime T: type) bool { T.kind_of == .Enum and T.name.len > 0 and T.name[0] == b'?' }
+
+/// `add_field`'s column: refused at the field when `ALTER TABLE ADD COLUMN` cannot add it.
+fn field_column(comptime table: []u8, comptime T: type, comptime field: []u8) AddColumn {
+    comptime {
+        for f in T.fields {
+            if f.name == field {
+                // `f.name`, not `field`: a call naming a field `T` lacks must reach the error below, not instantiate these.
+                let keyed = annotation.of_field(T, f.name, orm.primary_key).is_some() or
+                    annotation.of_field(T, f.name, orm.unique).is_some()
+                if keyed {
+                    @compile_error_at(
+                        f,
+                        "`ALTER TABLE ADD COLUMN` cannot add a PRIMARY KEY or UNIQUE column",
+                        "rebuild the table instead: `Step.rebuild(table, orm.table_ddl(Schema, table))`",
+                    )
+                }
+                if not is_option(f.ty) and annotation.of_field(T, f.name, orm.default).is_none() {
+                    @compile_error_at(
+                        f,
+                        "a column added to a table that has rows needs a value for them: it is not `?T` and has no `@orm.default`",
+                        "make the field `?T`, or give it `@orm.default(\"..\")`",
+                    )
+                }
+                let (def, index) = orm.struct_column_sql(table, T, f.name)
+                return AddColumn { table: table, def: def, index: index }
+            }
+        }
+        @compile_error_at(
+            @caller_span(),
+            text.concat(
+                text.concat(text.concat("`", text.name(T)), "` has no field `"),
+                text.concat(field, "`"),
+            ),
+            "name one of its `pub` fields",
+        )
+    }
+}
