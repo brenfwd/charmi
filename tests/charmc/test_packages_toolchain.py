@@ -113,6 +113,12 @@ class ToolchainPackageTests(ToolchainCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "hello from web 7")
 
+    def test_charmi_add_web_says_what_toolchain_means(self) -> None:
+        r = self.charmi("add", "web", cwd=self.app(""))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Adding web (toolchain) to [dependencies]", r.stderr)
+        self.assertRegex(r.stderr, r"web: the package shipped with your toolchain \(charmc [0-9a-f]{12}\); use it with `import web`")
+
     def test_importing_a_first_party_package_that_is_not_a_dependency(self) -> None:
         app = self.app("")
         r = self.charmi("check", cwd=app)
@@ -229,6 +235,35 @@ class FixTests(ToolchainCase):
         self.assertNotIn("moved to web", again.stdout)
         self.assertEqual(self.read(os.path.join(app, "src", "main.charmi")), main)
         self.assertEqual(self.read(os.path.join(app, "charmi.toml")).count("web ="), 1)
+
+
+MOVED_HELP = "(package `web`; run `charmi add web` / `charmi fix`)"
+
+
+class MovedNameDiagnosticTests(ToolchainCase):
+    """A removed std.web path or moved name says where it went (temporary, lsp.fix_web_moves)."""
+
+    def check(self, main: str) -> str:
+        r = self.charmi("check", cwd=self.app('web = "toolchain"\n', main=main))
+        self.assertNotEqual(r.returncode, 0)
+        return r.stderr
+
+    def test_a_moved_name_through_its_module(self) -> None:
+        err = self.check("import std.http\n\nfn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }\n"
+                         "pub fn main() i32 { let _ = who\n0 }\n")
+        self.assertIn("moved to `web.tailscale_login` " + MOVED_HELP, err)
+
+    def test_a_moved_name_imported_by_item(self) -> None:
+        err = self.check("import std.http.tailscale_login\n\npub fn main() i32 { 0 }\n")
+        self.assertIn("moved to `web.tailscale_login` " + MOVED_HELP, err)
+
+    def test_a_moved_std_web_module(self) -> None:
+        err = self.check("import std.web.live\n\npub fn main() i32 { 0 }\n")
+        self.assertIn("moved to `web.live` " + MOVED_HELP, err)
+
+    def test_a_module_that_stayed_gets_no_move_help(self) -> None:
+        err = self.check("import std.web.nothing\n\npub fn main() i32 { 0 }\n")
+        self.assertNotIn("moved to", err)
 
 
 if __name__ == "__main__":
