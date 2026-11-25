@@ -71,4 +71,4 @@ error[K0205]: `../etc/passwd` is not an artifact path: it has a `.` or `..` name
   Two different files at one path, or a path that is also a directory of another artifact (`doc/a` and `doc/a/b`),
   are `K0205` too, with a label at the first `emit`. The same bytes twice are one artifact.
 
-Previous: [Deterministic simulation](59-deterministic-simulation.md) | [Index](README.md)
+Previous: [Deterministic simulation](59-deterministic-simulation.md) | [Index](README.md) | Next: [Fallible scopes](61-fallible-scopes.md)

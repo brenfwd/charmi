@@ -24,7 +24,22 @@ from tests import gitrepo  # noqa: E402
 TIMEOUT = 300.0
 
 WEB_MANIFEST = '[package]\nname = "web"\nversion = "0.1.0"\n'
-WEB_SRC = 'pub fn hello() []u8 { "hello from web" }\n'
+WEB_SRC = (
+    'import std.env.Env\n'
+    'import std.http\n'
+    'pub fn hello() []u8 { "hello from web" }\n'
+    'pub fn tailscale_login(req: &http.Request) ?[]u8 { req.header("tailscale-user-login") }\n'
+    'pub fn Live(comptime T: type) type {\n'
+    '    struct {\n'
+    '        pub value: T,\n'
+    '        const Self = @This()\n'
+    '        pub fn init(env: &Env, value: T) Self {\n'
+    '            let _ = env\n'
+    '            Self { value: value }\n'
+    '        }\n'
+    '    }\n'
+    '}\n'
+)
 
 MAIN_IMPORTING_WEB = """import std.env.Env
 import std.io
@@ -102,6 +117,12 @@ class ToolchainPackageTests(ToolchainCase):
         run = self.charmi("run", cwd=app)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "hello from web 7")
+
+    def test_charmi_add_web_says_what_toolchain_means(self) -> None:
+        r = self.charmi("add", "web", cwd=self.app(""))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Adding web (toolchain) to [dependencies]", r.stderr)
+        self.assertRegex(r.stderr, r"web: the package shipped with your toolchain \(charmc [0-9a-f]{12}\); use it with `import web`")
 
     def test_importing_a_first_party_package_that_is_not_a_dependency(self) -> None:
         app = self.app("")
@@ -204,6 +225,23 @@ class PatchTests(ToolchainCase):
         self.assertIn("is not a local directory", r.stderr)
 
 
+MAIN_BEFORE_THE_MOVE = """import std.env.Env
+import std.http
+import std.io
+import std.web
+
+fn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }
+
+pub fn main(env: Env) void {
+    defer env.finish()
+    var out = env.stdout()
+    let _ = who
+    let live = web.Live(u32).init(env.allocator(), 7)
+    let _ = io.println(&mut out, "{} {}", web.hello(), live.value)
+}
+"""
+
+
 WEB_WITH_TYPES = """pub fn hello() []u8 { "hello from web" }
 
 pub fn Live(comptime T: type) type {
@@ -213,6 +251,59 @@ pub fn Live(comptime T: type) type {
     }
 }
 """
+
+
+class FixTests(ToolchainCase):
+    """`charmi fix` moves code from std.web to the package `web` (temporary, lsp.fix_web_move)."""
+
+    def test_fix_rewrites_imports_adds_the_dependency_and_is_idempotent(self) -> None:
+        app = self.app("", main=MAIN_BEFORE_THE_MOVE)
+        r = self.charmi("fix", "--allow-dirty", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        main = self.read(os.path.join(app, "src", "main.charmi"))
+        self.assertIn("\nimport web\n", main)
+        self.assertNotIn("std.web", main)
+        self.assertIn("web.tailscale_login(req)", main)
+        self.assertIn("web.Live(u32).init(&env, 7)", main)
+        self.assertIn('web = "toolchain"', self.read(os.path.join(app, "charmi.toml")))
+        self.assertIn("http.tailscale_login -> web.tailscale_login", r.stdout)
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), "hello from web 7")
+        again = self.charmi("fix", "--allow-dirty", cwd=app)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertNotIn("moved to web", again.stdout)
+        self.assertEqual(self.read(os.path.join(app, "src", "main.charmi")), main)
+        self.assertEqual(self.read(os.path.join(app, "charmi.toml")).count("web ="), 1)
+
+
+MOVED_HELP = "(package `web`; run `charmi add web` / `charmi fix`)"
+
+
+class MovedNameDiagnosticTests(ToolchainCase):
+    """A removed std.web path or moved name says where it went (temporary, lsp.fix_web_moves)."""
+
+    def check(self, main: str) -> str:
+        r = self.charmi("check", cwd=self.app('web = "toolchain"\n', main=main))
+        self.assertNotEqual(r.returncode, 0)
+        return r.stderr
+
+    def test_a_moved_name_through_its_module(self) -> None:
+        err = self.check("import std.http\n\nfn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }\n"
+                         "pub fn main() i32 { let _ = who\n0 }\n")
+        self.assertIn("moved to `web.tailscale_login` " + MOVED_HELP, err)
+
+    def test_a_moved_name_imported_by_item(self) -> None:
+        err = self.check("import std.http.tailscale_login\n\npub fn main() i32 { 0 }\n")
+        self.assertIn("moved to `web.tailscale_login` " + MOVED_HELP, err)
+
+    def test_a_moved_std_web_module(self) -> None:
+        err = self.check("import std.web.live\n\npub fn main() i32 { 0 }\n")
+        self.assertIn("moved to `web.live` " + MOVED_HELP, err)
+
+    def test_a_module_that_stayed_gets_no_move_help(self) -> None:
+        err = self.check("import std.web.nothing\n\npub fn main() i32 { 0 }\n")
+        self.assertNotIn("moved to", err)
 
 
 class LockAndDisplayTests(ToolchainCase):
@@ -252,7 +343,7 @@ class LockAndDisplayTests(ToolchainCase):
         app = self.app('web = "toolchain"\n')
         r = self.charmi("check", cwd=app)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--> web@toolchain/src/web.charmi:2:", r.stderr)
+        self.assertIn(f"--> web@toolchain/src/web.charmi:{WEB_SRC.count(chr(10)) + 1}:", r.stderr)
         self.assertNotIn(os.path.join(self.toolchain, "pkg", "web", "src"), r.stderr)
 
     def test_a_package_type_is_named_as_users_import_it(self) -> None:

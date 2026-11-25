@@ -123,6 +123,10 @@ Platform and tooling
   later `return Err(e)` lines also report T0001.  Low; suppressing needs a "lifts refused" mark on the enum
   (`nominal.lift_source`).
 - **No unused warning for a never-used `else |e|` name.**  Low; unused-binding warnings are a separate lint family.
+## Ergonomics review of magic-concurrency (2026-11-24)
+
+- **Closures without `()`.**  `fn |caps| { .. }` (backlog #15).  (`try_scope` landed in lane magic-try-scope; the
+  body-wide C0005 check is kept, for the reason in decision structured-concurrency.)
 
 ## Ergonomics review of m-coerce-slice (2026-11-22)
 
