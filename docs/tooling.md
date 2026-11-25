@@ -380,7 +380,7 @@ plugin rule with a built-in rule's name takes its place.
 | `manual-unwrap-or` | complexity | `match x { Some(v) => v, None => d }`, `if x is Some(v) { v } else { d }` | `x ?? d` |
 | `single-arm-match` | complexity | `match x { Some(v) => body, None => {} }` (`_`, `Err(_)` too) | `if x is Some(v) { body }` |
 | `manual-try` | complexity | `match e { Ok(v) => v, Err(err) => return Err(F(err)) }` | `e.map_err(F)?` (`e?`) |
-| `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted (`[fmt.limits] fn-lines`) | - |
+| `too-long-fn` | complexity | a function body over 60 lines, blank and comment-only lines not counted, a dispatch `match` (6+ arms, each simple) counted as 3 (`[fmt.limits] fn-lines`) | - |
 | `cognitive-complexity` | complexity | a function scoring over 25: +1 per `if`, `else`, loop, `match` and `and`/`or` run, +1 more per level of nesting (`[fmt.limits] cognitive-complexity`) | - |
 | `manual-range-loop` | complexity | `var i = 0` + `while i < n { ..; i += 1 }`, `i` unused after | `for i in 0..n { .. }` |
 | `if-not-else` | pedantic | `if not c { a } else { b }`, `if x != y` with an `else` | the branches swapped |
@@ -402,7 +402,10 @@ fn-lines = 80
 cognitive-complexity = 30
 ```
 
-A genuine exception (a generated table, a dispatch `match`) takes `// fmt-allow: too-long-fn REASON` above the
+A dispatch `match` is exempt by itself: for `too-long-fn`, a `match` of at least 6 arms that are all simple (no
+`if`, loop, closure or nested `match`, and one expression or at most 3 statements) counts 3 lines, however long;
+one heavy arm makes it count in full.  `cognitive-complexity` scores any `match` +1 in all, as Sonar scores a
+`switch`; branching inside an arm counts with its nesting.  A genuine exception (a generated table) takes `// fmt-allow: too-long-fn REASON` above the
 function; without the reason the comment silences nothing.  In std and charmc/src the rules are a ratchet
 (`./x style-lint`, tools/style-lint-baseline.tsv): each existing offender has a row with its measure, and CI
 fails on a new offender or one that grew; a function that shrank must lower its row with `./x style-lint --update`.
