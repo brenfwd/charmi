@@ -302,12 +302,14 @@ def bad_test_words(tests: str) -> list[str]:
 
 
 def missing_test_files(tests: str, exists) -> list[str]:
-    """The file targets (words with a `/`) of a --tests value for which `exists(path)` is false."""
+    """The file targets (words with a `/`) of a --tests value that name no file.  A corpus shorthand (`run/x`,
+    `reject/x`) names `tests/run/x.charmi`, as `./x test` resolves it (`corpus_filter`); `-k` values are no files."""
     words, missing = iter(tests.split()), []
     for word in words:
         if word == "-k":
             next(words, None)
-        elif "/" in word and not exists(word):
+        elif "/" in word and not any(exists(path) for path in (word, f"{word}.charmi", f"tests/{word}",
+                                                                 f"tests/{word}.charmi")):
             missing.append(word)
     return missing
 
