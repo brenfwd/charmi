@@ -2,15 +2,27 @@
 
 A `web.Live(T)` channel streams JSON messages to every open browser (Server-Sent Events).  When the state lives in
 something that changes (a database, a `Watch`), `live.follow(&source, f)` publishes `f(state)` at start and after
-each change, as a server task, until the server stops.
+each change, as a server task, until the server stops.  `web` is a first-party package that ships with the
+toolchain: `charmi add web` writes its line in `charmi.toml`.
 
+`charmi.toml`
+```toml
+[package]
+name = "live_follow_page"
+version = "0.1.0"
+
+[dependencies]
+web = "toolchain"
+```
+
+`src/main.charmi`
 ```charmi
 import std.fiber.Scheduler
 import std.sync.Atomic
 import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Watch
-import std.web
+import web
 
 const Count = struct { pub n: u64 }
 
@@ -35,7 +47,7 @@ fn current(app: &App) !Count {
 
 pub fn main(env: Env) !void {
     defer env.finish()
-    let live = web.Live(Count).init_with(env.allocator(), None, web.LiveOptions.default())?
+    let live = web.Live(Count).init_with(&env, None, web.LiveOptions.default())?
     defer var app = App {
         count: Watch(u64).init(0),
         live: live,
@@ -66,7 +78,7 @@ pub fn main(env: Env) !void {
 ```
 
 ```console
-$ charmi run 61-live-follow.charmi
+$ charmi run
 2 publishes, the last of 100
 ```
 
@@ -76,4 +88,4 @@ $ charmi run 61-live-follow.charmi
   comes last.
 - An `Err` from `f` is printed to stderr and the channel goes on following.
 - `http.tasks((http.every(period, tick), app.live.follow(&app.commits, board)))` runs it beside other tasks.
-- [Web front ends](../std/27-web-front-ends.md) has the whole channel; [54](54-select.md) the waiting underneath.
+- [Web front ends](../../pkg/web/docs/front-ends.md) has the whole channel; [54](54-select.md) the waiting underneath.
