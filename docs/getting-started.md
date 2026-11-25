@@ -149,6 +149,7 @@ Run these inside the package (any directory below its `charmi.toml`).
 | `charmi fmt` | Formats the package. There is one style and no options. `--check` only reports. |
 | `charmi doc` | Writes HTML docs for the package and std into `target/doc/` (`--open` opens them). |
 | `charmi watch [CMD]` | Runs `check` (or CMD: `test`, `run`, `build`, ...) again on every save. |
+| `charmi lldb target/dev/hello` | Debugs it with Charmi's printers loaded (`charmi gdb` too; [Debugging](debugging.md)). |
 | `charmi clean` | Removes `target/`. |
 | `charmi help CMD` | Shows one command's options. |
 
@@ -405,6 +406,7 @@ test "rust mapping demo" (alloc: Allocator) {
 - [Charmi by Example](by-example/README.md): one short, runnable program per feature, from values to
   networking, and on to time, hashing, crypto, compression, SIMD, line and datagram framing, protocol upgrades,
   `@audited`, property tests, build options, workspaces, embedded files and WebAssembly.
+- [docs/debugging.md](debugging.md): lldb and gdb on a Charmi program: printers, what to type.
 - [docs/idioms.md](idioms.md): "Effective Charmi", rules for idiomatic code, each with a before and after.
 - [docs/spec/index.md](spec/index.md): the language specification, the source of truth.
 - [docs/std/index.md](std/index.md): the standard library, module by module.
