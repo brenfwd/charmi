@@ -24,7 +24,9 @@
 # yields to the train like any run (take_slots), and while it waits newer gated masters are still recorded.
 # `--record-only`: only the by-gate record of the newest master, then exit (tests; a quick verdict by hand).
 #
-# Run by the user timer charmi-master-ci.timer (every 10 minutes; the service runs the installed copy
+# Started by the queue runner at once after each push it makes to the trunk (a fast lane, a batch, a revert:
+# `systemctl --user start --no-block charmi-master-ci.service`), and by the user timer charmi-master-ci.timer
+# (every 10 minutes) for anything else; the service runs the installed copy
 # ~/.local/bin/charmi-master-ci, so a checkout never rewrites the running script):
 #
 #     install -m 755 tools/master_ci.sh ~/.local/bin/charmi-master-ci
@@ -134,7 +136,8 @@ MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     [ -e "$O/wanted" ] && return 1
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-    [ -n "$(ls "$q/pending" "$q/train" 2>/dev/null | grep -v -e '^$' -e ':$')" ] || return 1
+    # a fast lane (`"path": "fast"`) takes no gate slot: its checks are preflight and its tests (fast_lane.py)
+    [ -n "$(grep -L '"path": "fast"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]

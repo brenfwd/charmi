@@ -65,6 +65,14 @@ class QueueWaitingTest(unittest.TestCase):
             f.write("{}")
         self.assertTrue(self.waiting())  # a red train waiting for its fixer runs no gate.sh, but holds the slots
 
+    def test_a_fast_lane_does_not_hold_the_run(self):
+        with open(os.path.join(self.queue, "pending", "0001-fast.json"), "w", encoding="utf-8") as f:
+            f.write('{\n "lane": "fast",\n "path": "fast"\n}')  # json.dump(indent=1), as queue_runner writes it
+        self.verdict(600)
+        self.assertFalse(self.waiting())  # its checks take no gate slot; master-ci is its gate
+        self.add_lane()
+        self.assertTrue(self.waiting())
+
     def test_an_old_verdict_ends_the_yield(self):
         self.add_lane()
         self.verdict(7 * 3600)
