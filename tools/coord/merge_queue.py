@@ -217,7 +217,7 @@ def isolate_culprit(root: str, base_ref: str, lanes: list[str], gate_cmd: str = 
     return lanes[lo - 1]
 
 
-QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats")
+QUEUE_COMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats", "promote")
 
 
 def main(argv: list[str]) -> int:
