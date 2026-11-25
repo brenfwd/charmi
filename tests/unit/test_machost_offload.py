@@ -3,6 +3,7 @@ remotely, and the fallback to a local run."""
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import unittest
@@ -172,6 +173,64 @@ class OffloadTests(unittest.TestCase):
     def test_a_test_failure_is_the_result(self):
         lines = ["offload: started", "FAIL: test_x (tests.unit.test_y.T.test_x)", "offload: exit 1"]
         self.assertEqual(self.remote_lines(lines), (True, 1))
+
+
+class TryStdinTests(unittest.TestCase):
+    def staged(self, command: list[str], source: str) -> tuple[list[str], str]:
+        """stage_try_stdin over a fake stdin: (the command, what the staged file holds)."""
+        with mock.patch.object(remote.sys, "stdin", io.StringIO(source)):
+            out, path = remote.stage_try_stdin(command)
+        self.assertIsNotNone(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return out, f.read()
+        finally:
+            os.unlink(path)
+
+    def test_stdin_becomes_a_file_in_the_lane_dir(self):
+        for command, mode in ((["try", "test"], ["test"]), (["try"], []), (["try", "check", "-"], ["check"])):
+            out, body = self.staged(command, "test \"a\" { }\n")
+            self.assertEqual(out[:1 + len(mode)], ["try", *mode])
+            self.assertRegex(out[-1], r"^try-stdin-\d+\.charmi$")
+            self.assertEqual(body, "test \"a\" { }\n")
+
+    def test_flags_and_files_are_kept(self):
+        out, _ = self.staged(["try", "run", "-t", "5"], "x")
+        self.assertEqual(out[:2], ["try", "run"])
+        self.assertEqual(out[3:], ["-t", "5"])
+        self.assertEqual(remote.stage_try_stdin(["try", "test", "a.charmi"]), (["try", "test", "a.charmi"], None))
+        self.assertEqual(remote.stage_try_stdin(["q", "test", "m"]), (["q", "test", "m"], None))
+
+    def test_the_program_reaches_the_ssh_run(self):
+        # fake ssh: the remote command line names the staged file, which exists (synced) until main returns
+        seen = []
+
+        def fake_offload(command, timeout_s, health):
+            seen.append((command, os.path.exists(os.path.join(ROOT, command[-1]))))
+            return 0
+
+        with mock.patch.object(remote.sys, "stdin", io.StringIO("src")), mock.patch.object(remote, "offload", fake_offload), \
+                mock.patch.object(remote, "read_health", return_value=HEALTHY):
+            self.assertEqual(remote.main("remote", ["try", "test"]), 0)
+        self.assertEqual(seen[0][0][:2], ["try", "test"])
+        self.assertTrue(seen[0][1])
+        self.assertFalse(os.path.exists(os.path.join(ROOT, seen[0][0][-1])))
+
+
+class TryNoTestsTests(unittest.TestCase):
+    def run_try(self, mode: str, code: int, text: str) -> int:
+        from xcli import run
+        args = mock.Mock(file="p.charmi", mode=mode, t=5, flags=[])
+        done = mock.Mock(returncode=code, stdout=text, stderr="")
+        with mock.patch.object(run.subprocess, "run", return_value=done), \
+                mock.patch.object(run, "pick_compiler", return_value=("/c/charmc", False)), \
+                mock.patch.object(run.os, "makedirs"), mock.patch("builtins.print"):
+            return run.cmd_try(args)
+
+    def test_no_tests_is_an_error_for_try_test(self):
+        self.assertEqual(self.run_try("test", 0, "no tests found\n"), 1)
+        self.assertEqual(self.run_try("test", 0, "1 passed\n"), 0)
+        self.assertEqual(self.run_try("check", 0, "no tests found\n"), 0)
 
 
 class DefaultOffloadTests(unittest.TestCase):
