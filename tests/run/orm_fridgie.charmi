@@ -1,0 +1,824 @@
+// std.db.orm on a real application's SQL: the schema and statements of fridgie (a fridge inventory app,
+// src/schema.sql and src/sql.charmi), ported from SQL strings with `?N` and `json_extract(?2, '$.x')` to
+// checked statements with typed parameters and rows.  Every statement below is parsed and type-checked when
+// this file compiles, and run here against an in-memory SQLite database.
+// expect-output:
+// added: 3 ids
+// active: Milk (1.0 left, use by -), Eggs (12.0 left, use by -), Eggs (12.0 left, use by -)
+// by serial: Milk
+// by id: 1
+// by ids: Milk, Eggs
+// patched: 1, brand Acme, notes -
+// opened: 1, use by 2026-11-27
+// used: 1, left 0.5
+// finished: 0
+// discarded: 1
+// finished list: Eggs discarded
+// restored: 1
+// deleted: 1
+// finish deleted: 0
+// products: Eggs (bought 2), Milk (bought 1)
+// by code: Milk
+// product patched: 1
+// product 1: Milk, deleted 1
+// lookup stored: 1, again: 0
+// shopping: 2 rows, first Bread
+// shopping patched: 1, done
+// cleared: 1
+// shopping deleted: 1
+// events: 9
+// item events: 3
+// settings: {"label":"small"}
+// settings merged: {"label":"small","soon":3}
+// receipt: 1, items 0
+// receipt by id: Corner shop, 0 items
+// image set: 1, 6 bytes, image/png
+// report: {"since":
+// restock rows: 1
+// view json: {"id":1,"name":"Bread
+// needs column: false, revision > 0: true, me: {"login":"ada@example.com","name":"Ada"}
+// transaction: 2 rows returned, rolled back: 0 left
+
+import std.collections.List
+import std.db.orm
+import std.db.sqlite
+import std.io
+import std.meta
+import std.str.String
+
+// ---- the schema (fridgie src/schema.sql) ----------------------------------------------------------------------
+
+const Product = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub upc: ?[]u8,
+    @orm.check("length(trim(name)) > 0") pub name: []u8,
+    pub brand: ?[]u8,
+    pub category: ?[]u8,
+    pub location: ?[]u8,
+    @orm.default("'item'") pub unit: []u8,
+    @orm.default("1") @orm.check("quantity > 0") pub quantity: f64,
+    pub shelf_days: ?i64,
+    pub open_days: ?i64,
+    pub price: ?f64,
+    pub image_url: ?[]u8,
+    @orm.default("'user'") pub source: []u8,
+    @orm.default("0") pub times_bought: i64,
+    pub last_bought: ?[]u8,
+    @orm.default("datetime('now')") pub created_at: []u8,
+}
+
+const Item = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique @orm.default("upper(hex(randomblob(3)))") pub serial: []u8,
+    @orm.references(table = "products", on_delete = "SET NULL") pub product_id: ?i64,
+    pub upc: ?[]u8,
+    @orm.check("length(trim(name)) > 0") pub name: []u8,
+    pub brand: ?[]u8,
+    pub category: ?[]u8,
+    @orm.default("'Fridge'") pub location: []u8,
+    @orm.default("1") pub quantity: f64,
+    @orm.default("1") pub initial_qty: f64,
+    @orm.default("'item'") pub unit: []u8,
+    pub purchased_on: ?[]u8,
+    pub opened_on: ?[]u8,
+    pub expires_on: ?[]u8,
+    pub open_days: ?i64,
+    pub price: ?f64,
+    pub image_url: ?[]u8,
+    pub notes: ?[]u8,
+    @orm.index @orm.default("'active'") pub status: []u8,
+    @orm.index pub finished_at: ?[]u8,
+    pub waste_fraction: ?f64,
+    pub discard_reason: ?[]u8,
+    pub actor: ?[]u8,
+    pub receipt_id: ?i64,
+    @orm.default("datetime('now')") pub created_at: []u8,
+    @orm.default("datetime('now')") pub updated_at: []u8,
+}
+
+const Event = struct {
+    @orm.primary_key pub id: i64,
+    @orm.references(table = "items", on_delete = "CASCADE") pub item_id: ?i64,
+    pub kind: []u8,
+    pub amount: ?f64,
+    pub detail: ?[]u8,
+    pub actor: ?[]u8,
+    @orm.index @orm.default("datetime('now')") pub at: []u8,
+}
+
+const Shopping = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    @orm.references(table = "products", on_delete = "SET NULL") pub product_id: ?i64,
+    pub quantity: ?[]u8,
+    pub note: ?[]u8,
+    @orm.default("0") pub done: bool,
+    @orm.default("datetime('now')") pub created_at: []u8,
+    pub done_at: ?[]u8,
+}
+
+const Receipt = struct {
+    @orm.primary_key pub id: i64,
+    pub store: ?[]u8,
+    pub purchased_on: ?[]u8,
+    pub total: ?f64,
+    pub currency: ?[]u8,
+    pub ocr_text: ?[]u8,
+    @orm.check("lines IS NULL OR json_valid(lines)") pub lines: ?[]u8,
+    @orm.default("'manual'") pub source: []u8,
+    pub actor: ?[]u8,
+    @orm.default("datetime('now')") pub created_at: []u8,
+    pub image: ?List(u8),
+    pub image_type: ?[]u8,
+}
+
+const Setting = struct {
+    @orm.primary_key pub key: []u8,
+    @orm.check("json_valid(value)") pub value: []u8,
+}
+
+/// An item as the client sees it: the expiry that applies and how much is left.  Its fields are `String`s,
+/// so it is also the row type the API reads (`query_as(ItemView)`) and encodes as JSON; the ORM releases
+/// them (no `deinit` here).
+const ItemView = struct {
+    pub id: i64,
+    pub serial: String,
+    pub product_id: ?i64,
+    pub upc: ?String,
+    pub name: String,
+    pub brand: ?String,
+    pub category: ?String,
+    pub location: String,
+    pub quantity: f64,
+    pub initial_qty: f64,
+    pub unit: String,
+    pub purchased_on: ?String,
+    pub opened_on: ?String,
+    pub expires_on: ?String,
+    pub open_days: ?i64,
+    pub price: ?f64,
+    pub image_url: ?String,
+    pub notes: ?String,
+    pub status: String,
+    pub finished_at: ?String,
+    pub waste_fraction: ?f64,
+    pub discard_reason: ?String,
+    pub actor: ?String,
+    pub receipt_id: ?i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub use_by: ?String,
+    pub fraction_left: f64,
+
+    pub const VIEW: Tokens = quote {
+        SELECT i.*,
+               CASE
+                   WHEN i.opened_on IS NOT NULL AND i.open_days IS NOT NULL THEN
+                       CASE
+                           WHEN i.expires_on IS NULL THEN date(i.opened_on, "+" || i.open_days || " days")
+                           ELSE min(i.expires_on, date(i.opened_on, "+" || i.open_days || " days"))
+                       END
+                   ELSE i.expires_on
+               END AS use_by,
+               round(i.quantity / i.initial_qty, 4) AS fraction_left
+        FROM items i
+    }
+}
+
+/// The shopping list's JSON, as fridgie's view builds it.
+const ShoppingJson = struct {
+    pub id: i64,
+    pub done: bool,
+    pub created_at: String,
+    pub j: String,
+
+    pub const VIEW: Tokens = quote {
+        SELECT s.id, s.done, s.created_at,
+               json_object("id", s.id, "name", s.name, "product_id", s.product_id, "quantity", s.quantity,
+                           "note", s.note, "done", json(CASE s.done WHEN 1 THEN "true" ELSE "false" END),
+                           "created_at", s.created_at, "done_at", s.done_at,
+                           "image_url", (SELECT p.image_url FROM products p WHERE p.id = s.product_id),
+                           "category", (SELECT p.category FROM products p WHERE p.id = s.product_id)) AS j
+        FROM shopping s
+    }
+}
+
+const Db = orm.Database(
+    struct {
+        pub products: Product,
+        pub receipts: Receipt,
+        pub items: Item,
+        pub events: Event,
+        pub shopping: Shopping,
+        pub settings: Setting,
+        pub item_view: ItemView,
+        pub shopping_json: ShoppingJson,
+    },
+    sqlite.Driver,
+)
+
+// ---- request bodies -------------------------------------------------------------------------------------------
+
+/// POST /items: the fields of a new item; `copies` of it, each with its own label.
+const NewItem = struct {
+    pub copies: i64,
+    pub product_id: ?i64,
+    pub upc: ?[]u8,
+    pub name: []u8,
+    pub brand: ?[]u8,
+    pub category: ?[]u8,
+    pub location: ?[]u8,
+    pub quantity: ?f64,
+    pub unit: ?[]u8,
+    pub purchased_on: ?[]u8,
+    pub expires_on: ?[]u8,
+    pub open_days: ?i64,
+    pub price: ?f64,
+    pub notes: ?[]u8,
+}
+
+/// PATCH /items/:id: a field left out (None) is kept; `Some(None)` sets a nullable one to NULL.
+const ItemPatch = struct {
+    pub name: ?[]u8,
+    pub brand: ??[]u8,
+    pub location: ?[]u8,
+    pub quantity: ?f64,
+    pub expires_on: ??[]u8,
+    pub notes: ??[]u8,
+}
+
+fn text_of(s: &?String) []u8 {
+    match s {
+        Some(t) => t.as_bytes(),
+        None => "-",
+    }
+}
+
+fn add_items(db: &mut Db, body: &NewItem, actor: ?[]u8) orm.DbError!usize {
+    // fridgie INSERT_ITEMS: a recursive CTE makes `copies` rows of one INSERT .. SELECT .. RETURNING.
+    let ids = db.query {
+        WITH RECURSIVE n(i) AS (
+            SELECT 1
+            UNION ALL
+            SELECT i + 1 FROM n WHERE i < min(max($body.copies, 1), 50)
+        )
+        INSERT INTO items (product_id, upc, name, brand, category, location, quantity, initial_qty, unit,
+                           purchased_on, expires_on, open_days, price, notes, actor)
+        SELECT $body.product_id,
+               nullif(trim($body.upc), ""),
+               trim($body.name),
+               nullif(trim($body.brand), ""),
+               nullif(trim($body.category), ""),
+               coalesce(nullif(trim($body.location), ""), "Fridge"),
+               coalesce($body.quantity, 1),
+               coalesce($body.quantity, 1),
+               coalesce(nullif(trim($body.unit), ""), "item"),
+               $body.purchased_on,
+               $body.expires_on,
+               $body.open_days,
+               $body.price,
+               nullif(trim($body.notes), ""),
+               $actor
+        FROM n
+        RETURNING id
+    }?
+    defer ids.deinit()
+    Ok(ids.len())
+}
+
+fn items(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie ITEMS_ACTIVE: the view's own struct is the row type.
+    defer let active = db.query_as(
+        ItemView,
+        { SELECT * FROM item_view WHERE status = "active" ORDER BY id },
+    )?
+    out.print("active: ")?
+    for (k, it) in active.as_slice().enumerate() {
+        if k > 0 { out.print(", ")? }
+        out.print("{} ({} left, use by {})", &it.name, it.quantity, text_of(&it.use_by))?
+    }
+    out.println("")?
+
+    // fridgie ITEM_BY_SERIAL: `upper(trim(?1))`, bound from a `String` as it is.
+    let first = db.first { SELECT serial FROM items WHERE id = 1 }? ?? return Err(error.NoItem)
+    defer first.deinit()
+    defer let found = db.first_as(
+        ItemView,
+        { SELECT * FROM item_view WHERE serial = upper(trim($(first.serial))) },
+    )?
+    match found.get() {
+        Some(it) => out.println("by serial: {}", &it.name)?,
+        None => out.println("by serial: none")?,
+    }
+    // fridgie ITEM_BY_ID.
+    let one: i64 = 1
+    defer let by_id = db.query_as(ItemView, { SELECT * FROM item_view WHERE id = $one })?
+    out.println("by id: {}", by_id.len())?
+
+    // fridgie ITEMS_BY_IDS: a JSON array of ids through json_each.
+    let ids: []u8 = "[1, 2]"
+    defer let picked = db.query { SELECT name FROM item_view WHERE id IN (SELECT value FROM json_each($ids)) ORDER BY id }?
+    out.print("by ids: ")?
+    for (k, r) in picked.as_slice().enumerate() {
+        if k > 0 { out.print(", ")? }
+        out.print("{}", &r.name)?
+    }
+    out.println("")?
+    Ok()
+}
+
+fn change_items(db: &mut Db, out: &mut io.Stdout) !void {
+    let id: i64 = 1
+    let actor: ?[]u8 = Some("ada@example.com")
+    // fridgie PATCH_ITEM: fourteen `CASE WHEN json_type(?2, '$.x') IS NULL THEN x ELSE json_extract(..) END`.
+    let patch = ItemPatch {
+        name: None,
+        brand: Some(Some("Acme")),
+        location: None,
+        quantity: None,
+        expires_on: None,
+        notes: Some(None)
+    }
+    let patched = db.exec {
+        UPDATE items SET
+            name       = $patch.name ?? name,
+            brand      = $patch.brand ?? brand,
+            location   = $patch.location ?? location,
+            quantity   = $patch.quantity ?? quantity,
+            expires_on = $patch.expires_on ?? expires_on,
+            notes      = $patch.notes ?? notes,
+            actor      = $actor
+        WHERE id = $id
+    }?
+    let now = db.first { SELECT brand, notes FROM items WHERE id = $id }?
+        ?? return Err(error.NoItem)
+    defer now.deinit()
+    out.println(
+        "patched: {}, brand {}, notes {}",
+        patched,
+        text_of(&now.brand),
+        text_of(&now.notes),
+    )?
+
+    // fridgie OPEN_ITEM, then the view's use_by: opened_on + open_days.
+    let today: ?[]u8 = Some("2026-11-24")
+    let opened = db.exec {
+        UPDATE items SET opened_on = coalesce($today, date("now")), open_days = 3, actor = $actor
+        WHERE id = $id AND status = "active" AND opened_on IS NULL
+    }?
+    let use_by = db.first { SELECT use_by FROM item_view WHERE id = $id }?
+        ?? return Err(error.NoItem)
+    defer use_by.deinit()
+    out.println("opened: {}, use by {}", opened, text_of(&use_by.use_by))?
+
+    // fridgie USE_ITEM and FINISH_IF_EMPTY.
+    let amount: ?f64 = Some(0.5)
+    let left: ?f64 = None
+    let used = db.exec {
+        UPDATE items SET
+            quantity  = max(0, coalesce($left, quantity - coalesce($amount, 1))),
+            opened_on = coalesce(opened_on, $today),
+            actor     = $actor
+        WHERE id = $id AND status = "active"
+    }?
+    let q = db.first { SELECT quantity FROM items WHERE id = $id }? ?? return Err(error.NoItem)
+    out.println("used: {}, left {}", used, q.quantity)?
+    let finished = db.exec {
+        UPDATE items SET status = "consumed", finished_at = datetime("now"), waste_fraction = 0, actor = $actor
+        WHERE id = $id AND status = "active" AND quantity <= 0
+    }?
+    out.println("finished: {}", finished)?
+
+    // fridgie DISCARD_ITEM, the finished list, RESTORE_ITEM, DELETE_ITEM.
+    let egg: i64 = 2
+    let waste: ?f64 = Some(0.25)
+    let reason: ?[]u8 = Some(" cracked ")
+    let discarded = db.exec {
+        UPDATE items SET status = "discarded", finished_at = datetime("now"),
+            waste_fraction = $waste,
+            discard_reason = nullif(trim($reason), ""),
+            actor = $actor
+        WHERE id = $egg AND status = "active"
+    }?
+    out.println("discarded: {}", discarded)?
+    defer let done = db.query {
+        SELECT name, status FROM item_view WHERE status <> "active" ORDER BY finished_at DESC, id DESC LIMIT 300
+    }?
+    for r in done.as_slice() { out.println("finished list: {} {}", &r.name, &r.status)? }
+    let restored = db.exec {
+        UPDATE items SET status = "active", finished_at = NULL, waste_fraction = NULL, discard_reason = NULL,
+            quantity = CASE WHEN quantity <= 0 THEN initial_qty ELSE quantity END, actor = $actor
+        WHERE id = $egg AND status <> "active"
+    }?
+    out.println("restored: {}", restored)?
+    let third: i64 = 3
+    out.println("deleted: {}", db.exec { DELETE FROM items WHERE id = $third }?)?
+    // fridgie FINISH_ITEM (on an item no longer active: nothing changes).
+    let finished_again = db.exec {
+        UPDATE items SET status = "consumed", finished_at = datetime("now"), waste_fraction = 0, actor = $actor
+        WHERE id = $third AND status = "active"
+    }?
+    out.println("finish deleted: {}", finished_again)?
+    Ok()
+}
+
+fn products(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie learns products in a trigger (raw SQL, below); here the two products are inserted directly.
+    let milk: ?[]u8 = Some("012345678905")
+    let _ = db.exec { INSERT INTO products (upc, name, times_bought) VALUES ($milk, "Milk", 1) }?
+    let _ = db.exec { INSERT INTO products (name, times_bought, source) VALUES ("Eggs", 2, "user") }?
+    // fridgie PRODUCTS: ORDER BY a COLLATE NOCASE.
+    defer let all = db.query { SELECT name, times_bought FROM products ORDER BY times_bought DESC, name COLLATE NOCASE }?
+    out.print("products: ")?
+    for (k, r) in all.as_slice().enumerate() {
+        if k > 0 { out.print(", ")? }
+        out.print("{} (bought {})", &r.name, r.times_bought)?
+    }
+    out.println("")?
+    // fridgie PRODUCT_BY_CODE: UPC-A or EAN-13, either way round.
+    let code: []u8 = "12345678905"
+    let hit = db.first {
+        SELECT name FROM products
+        WHERE upc IN ($code, "0" || $code, CASE WHEN substr($code, 1, 1) = "0" THEN substr($code, 2) END)
+        ORDER BY times_bought DESC LIMIT 1
+    }?
+    match hit {
+        Some(r) => {
+            defer r.deinit()
+            out.println("by code: {}", &r.name)?
+        },
+        None => out.println("by code: none")?,
+    }
+    // fridgie PATCH_PRODUCT (part).
+    let id: i64 = 1
+    let category: ??[]u8 = Some(Some("Dairy"))
+    let shelf: ??i64 = None
+    let patched = db.exec {
+        UPDATE products SET category = $category ?? category, shelf_days = $shelf ?? shelf_days WHERE id = $id
+    }?
+    out.println("product patched: {}", patched)?
+    // fridgie PRODUCT_BY_ID and DELETE_PRODUCT.
+    let by_id = db.first { SELECT name FROM products WHERE id = $id }?
+        ?? return Err(error.NoProduct)
+    defer by_id.deinit()
+    let two: i64 = 2
+    out.println(
+        "product {}: {}, deleted {}",
+        id,
+        &by_id.name,
+        db.exec { DELETE FROM products WHERE id = $two }?,
+    )?
+    // fridgie STORE_LOOKUP: INSERT .. SELECT from a subquery, CASE over instr, ON CONFLICT DO NOTHING.
+    let upc: []u8 = "4006381333931"
+    let name: ?[]u8 = Some(" Stabilo ")
+    let brands: ?[]u8 = Some("Stabilo,Schwan")
+    let tags: ?[]u8 = Some("[\"en:snacks\"]")
+    let img: ?[]u8 = None
+    let stored = lookup(db, upc, name, brands, tags, img)?
+    let again = lookup(db, upc, name, brands, tags, img)?
+    out.println("lookup stored: {}, again: {}", stored, again)?
+    Ok()
+}
+
+fn lookup(
+    db: &mut Db,
+    upc: []u8,
+    name: ?[]u8,
+    brands: ?[]u8,
+    tags: ?[]u8,
+    img: ?[]u8,
+) orm.DbError!u64 {
+    db.exec {
+        INSERT INTO products (upc, name, brand, category, image_url, source)
+        SELECT $upc, coalesce(name, ""),
+               nullif(trim(CASE instr(b, ",") WHEN 0 THEN b ELSE substr(b, 1, instr(b, ",") - 1) END), ""),
+               CASE
+                   WHEN instr(c, "en:eggs") THEN "Eggs"
+                   WHEN instr(c, "en:cheeses") OR instr(c, "en:dairies") OR instr(c, "en:milks") THEN "Dairy"
+                   WHEN instr(c, "en:desserts") OR instr(c, "en:snacks") THEN "Snacks"
+                   ELSE "Other"
+               END,
+               img, "openfoodfacts"
+        FROM (SELECT nullif(trim(coalesce($name, "")), "") AS name,
+                     coalesce($brands, "") AS b,
+                     coalesce($tags, "[]") AS c,
+                     $img AS img)
+        WHERE name IS NOT NULL
+        ON CONFLICT (upc) DO NOTHING
+    }
+}
+
+fn shopping(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie INSERT_SHOPPING .. RETURNING id; the name is a `String`, as a JSON body decodes it.
+    let name = String.from(db.connection().alloc, " Bread ")?
+    defer name.deinit()
+    let qty: ?[]u8 = Some("")
+    let note: ?[]u8 = None
+    let product: ?i64 = None
+    let row = db.first {
+        INSERT INTO shopping (name, product_id, quantity, note)
+        VALUES (trim($name), $product, nullif(trim($qty), ""), nullif(trim($note), ""))
+        RETURNING id
+    }? ?? return Err(error.NotInserted)
+    let _ = db.exec { INSERT INTO shopping (name) VALUES ("Jam") }?
+    // fridgie SHOPPING: the view's JSON beside the columns handlers sort on.
+    defer let list = db.query { SELECT id, j FROM shopping_json ORDER BY done, created_at DESC, id ASC }?
+    out.println(
+        "shopping: {} rows, first {}",
+        list.len(),
+        if list.len() > 0 { "Bread" } else { "-" },
+    )?
+    // fridgie PATCH_SHOPPING: `done` also sets or clears done_at.
+    let done: ?bool = Some(true)
+    let patched = db.exec {
+        UPDATE shopping SET
+            done    = $done ?? done,
+            done_at = CASE WHEN $(done.is_none()) THEN done_at
+                           WHEN $(done ?? false) THEN coalesce(done_at, datetime("now"))
+                           ELSE NULL END
+        WHERE id = $(row.id)
+    }?
+    let state = db.first { SELECT done FROM shopping WHERE id = $(row.id) }?
+        ?? return Err(error.NotInserted)
+    out.println("shopping patched: {}, {}", patched, if state.done { "done" } else { "open" })?
+    // fridgie SHOPPING_BY_ID, CLEAR_SHOPPING_DONE and DELETE_SHOPPING.
+    let by_id = db.first { SELECT j FROM shopping_json WHERE id = $(row.id) }?
+        ?? return Err(error.NotInserted)
+    defer by_id.deinit()
+    out.println("cleared: {}", db.exec { DELETE FROM shopping WHERE done = 1 }?)?
+    let jam: i64 = 2
+    out.println("shopping deleted: {}", db.exec { DELETE FROM shopping WHERE id = $jam }?)?
+    Ok()
+}
+
+fn activity(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie's triggers write events; here two statements stand in for them.
+    let _ = db.exec {
+        INSERT INTO events (item_id, kind, amount)
+        SELECT id, "added", quantity FROM items
+    }?
+    let _ = db.exec { INSERT INTO events (item_id, kind, detail) VALUES (1, "opened", "2026-11-24") }?
+    let _ = db.exec { INSERT INTO events (item_id, kind, amount) VALUES (1, "used", 0.5), (2, "discarded", 0.25), (2, "restored", NULL), (1, "edited", NULL), (NULL, "note", NULL), (1, "note", NULL) }?
+    // fridgie EVENTS: a LEFT JOIN, json_object over both sides.
+    defer let feed = db.query {
+        SELECT json_object("id", e.id, "kind", e.kind, "amount", e.amount, "detail", e.detail, "actor", e.actor,
+                           "at", e.at, "item_id", e.item_id, "name", i.name, "unit", i.unit, "serial", i.serial,
+                           "category", i.category, "image_url", i.image_url) AS j
+        FROM events e LEFT JOIN items i ON i.id = e.item_id
+        ORDER BY e.id DESC LIMIT 150
+    }?
+    out.println("events: {}", feed.len())?
+    let id: i64 = 2
+    defer let mine = db.query {
+        SELECT json_object("id", e.id, "kind", e.kind, "amount", e.amount, "detail", e.detail, "actor", e.actor,
+                           "at", e.at, "item_id", e.item_id) AS j
+        FROM events e WHERE e.item_id = $id
+        ORDER BY e.id DESC
+    }?
+    out.println("item events: {}", mine.len())?
+    Ok()
+}
+
+fn settings(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie PUT_SETTINGS: an upsert that merges with `excluded`, RETURNING the result.
+    let prefs: []u8 = "{\"label\": \"small\"}"
+    let put = db.first {
+        INSERT INTO settings (key, value) VALUES ("prefs", json($prefs))
+        ON CONFLICT (key) DO UPDATE SET value = json_patch(value, excluded.value)
+        RETURNING value
+    }? ?? return Err(error.NoSettings)
+    defer put.deinit()
+    // fridgie SETTINGS: a scalar subquery with a fallback.
+    let got = db.first { SELECT coalesce((SELECT value FROM settings WHERE key = "prefs"), "{}") AS value }?
+        ?? return Err(error.NoSettings)
+    defer got.deinit()
+    out.println("settings: {}", &got.value)?
+    let more: []u8 = "{\"soon\": 3}"
+    let merged = db.first {
+        INSERT INTO settings (key, value) VALUES ("prefs", json($more))
+        ON CONFLICT (key) DO UPDATE SET value = json_patch(value, excluded.value)
+        RETURNING value
+    }? ?? return Err(error.NoSettings)
+    defer merged.deinit()
+    out.println("settings merged: {}", &merged.value)?
+    Ok()
+}
+
+fn receipts(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie INSERT_RECEIPT and RECEIPTS (receipt_json's columns, read as a row).
+    let store: ?[]u8 = Some("Corner shop")
+    let total: ?f64 = Some(12.5)
+    let lines: ?[]u8 = None
+    let actor: ?[]u8 = None
+    let r = db.first {
+        INSERT INTO receipts (store, purchased_on, total, currency, ocr_text, lines, source, actor)
+        VALUES (nullif(trim($store), ""), "2026-11-20", $total, "USD", NULL, json(coalesce($lines, "[]")), "manual", $actor)
+        RETURNING id
+    }? ?? return Err(error.NoReceipt)
+    defer let list = db.query {
+        SELECT r.id, r.store, (SELECT count(*) FROM items i WHERE i.receipt_id = r.id) AS items
+        FROM receipts r ORDER BY coalesce(r.purchased_on, r.created_at) DESC, r.id DESC LIMIT 200
+    }?
+    let items = match list.as_slice().get(0) { Some(row) => row.items, None => -1 }
+    out.println("receipt: {}, items {}", r.id, items)?
+    // fridgie RECEIPT_BY_ID and RECEIPT_ITEMS.
+    let mine = db.first { SELECT store, total FROM receipts WHERE id = $(r.id) }?
+        ?? return Err(error.NoReceipt)
+    defer mine.deinit()
+    defer let bought = db.query_as(
+        ItemView,
+        { SELECT * FROM item_view WHERE receipt_id = $(r.id) ORDER BY id },
+    )?
+    out.println("receipt by id: {}, {} items", text_of(&mine.store), bought.len())?
+    // fridgie SET_RECEIPT_IMAGE and RECEIPT_IMAGE: a BLOB column (`?List(u8)`), bound from bytes.
+    let photo: []u8 = "PNG\x00\x01\x02"
+    let kind: ?[]u8 = Some("image/png")
+    let set = db.exec { UPDATE receipts SET image = $photo, image_type = $kind WHERE id = $(r.id) }?
+    let image = db.first {
+        SELECT image, image_type FROM receipts WHERE id = $(r.id) AND image IS NOT NULL
+    }? ?? return Err(error.NoReceipt)
+    defer image.deinit()
+    let size = match &image.image { Some(b) => b.len(), None => 0 }
+    out.println("image set: {}, {} bytes, {}", set, size, text_of(&image.image_type))?
+    // fridgie PATCH_RECEIPT (part) and DELETE_RECEIPT.
+    let currency: ??[]u8 = Some(None)
+    let _ = db.exec { UPDATE receipts SET currency = $currency ?? currency WHERE id = $(r.id) }?
+    let _ = db.exec { DELETE FROM receipts WHERE id = $(r.id) }?
+    Ok()
+}
+
+fn reports(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie REPORT: CTEs, FILTER, scalar subqueries, json_group_array over grouped subqueries.
+    let months: i64 = 3
+    let report = db.first {
+        WITH p AS (
+            SELECT date("now", "start of month", printf("-%d months", max($months, 1) - 1)) AS since
+        ),
+        f AS (
+            SELECT i.*, substr(i.finished_at, 1, 7) AS month,
+                   CASE WHEN i.status = "discarded"
+                        THEN coalesce(i.waste_fraction, i.quantity / i.initial_qty) ELSE 0 END AS wf
+            FROM items i WHERE i.status <> "active" AND i.finished_at >= (SELECT since FROM p)
+        ),
+        a AS (SELECT * FROM items WHERE created_at >= (SELECT since FROM p))
+        SELECT json_object(
+            "since", (SELECT since FROM p),
+            "totals", json((SELECT json_object(
+                "added", (SELECT count(*) FROM a),
+                "spent", (SELECT round(coalesce(sum(price), 0), 2) FROM a),
+                "finished", count(*),
+                "consumed", count(*) FILTER (WHERE status = "consumed"),
+                "discarded", count(*) FILTER (WHERE status = "discarded"),
+                "wasted_value", round(coalesce(sum(coalesce(price, 0) * wf), 0), 2),
+                "waste_rate", round(coalesce(avg(wf), 0), 4)) FROM f)),
+            "months", json((SELECT json_group_array(json_object(
+                "month", month, "consumed", c, "discarded", d, "wasted_value", wv, "waste_rate", wr))
+                FROM (SELECT month, count(*) FILTER (WHERE status = "consumed") AS c,
+                             count(*) FILTER (WHERE status = "discarded") AS d,
+                             round(sum(coalesce(price, 0) * wf), 2) AS wv, round(avg(wf), 4) AS wr
+                      FROM f GROUP BY month ORDER BY month))),
+            "categories", json((SELECT json_group_array(json_object(
+                "category", cat, "finished", n, "discarded", d, "wasted_value", wv, "waste_rate", wr))
+                FROM (SELECT coalesce(category, "Other") AS cat, count(*) AS n,
+                             count(*) FILTER (WHERE status = "discarded") AS d,
+                             round(sum(coalesce(price, 0) * wf), 2) AS wv, round(avg(wf), 4) AS wr
+                      FROM f GROUP BY cat ORDER BY wr DESC, n DESC))),
+            "reasons", json((SELECT json_group_array(json_object("reason", r, "count", n))
+                FROM (SELECT coalesce(discard_reason, "unspecified") AS r, count(*) AS n
+                      FROM f WHERE status = "discarded" GROUP BY r ORDER BY n DESC))),
+            "top_wasted", json((SELECT json_group_array(json_object(
+                "name", name, "product_id", product_id, "finished", n, "discarded", d,
+                "waste_rate", wr, "wasted_value", wv, "image_url", img))
+                FROM (SELECT coalesce(pr.name, f.name) AS name, f.product_id, count(*) AS n,
+                             count(*) FILTER (WHERE f.status = "discarded") AS d,
+                             round(avg(f.wf), 4) AS wr, round(sum(coalesce(f.price, 0) * f.wf), 2) AS wv,
+                             max(f.image_url) AS img
+                      FROM f LEFT JOIN products pr ON pr.id = f.product_id
+                      GROUP BY coalesce(f.product_id, f.name)
+                      HAVING d > 0
+                      ORDER BY wv DESC, d DESC, wr DESC LIMIT 10)))
+        ) AS report
+    }? ?? return Err(error.NoReport)
+    defer report.deinit()
+    let head = report.report.as_bytes()
+    out.println("report: {}", head.slice(0, 9) ?? head)?
+
+    // fridgie RESTOCK (its `s` CTE): correlated scalar subqueries, EXISTS, julianday arithmetic.
+    defer let restock = db.query {
+        WITH s AS (
+            SELECT pr.id, pr.name, pr.image_url, pr.category, pr.times_bought, pr.price,
+                   (SELECT max(i.finished_at) FROM items i WHERE i.product_id = pr.id AND i.status <> "active") AS lf,
+                   (SELECT i.status FROM items i WHERE i.product_id = pr.id AND i.status <> "active"
+                    ORDER BY i.finished_at DESC LIMIT 1) AS ls,
+                   (SELECT count(*) FROM items i WHERE i.product_id = pr.id AND i.status <> "active") AS nf,
+                   (SELECT round(avg(CASE WHEN i.status = "discarded"
+                                          THEN coalesce(i.waste_fraction, i.quantity / i.initial_qty) ELSE 0 END), 4)
+                    FROM items i WHERE i.product_id = pr.id AND i.status <> "active") AS wr,
+                   (SELECT CASE WHEN count(DISTINCT d) > 1
+                                THEN round((julianday(max(d)) - julianday(min(d))) / (count(DISTINCT d) - 1), 1) END
+                    FROM (SELECT coalesce(i.purchased_on, date(i.created_at)) AS d
+                          FROM items i WHERE i.product_id = pr.id)) AS every_days,
+                   EXISTS (SELECT 1 FROM items i WHERE i.product_id = pr.id AND i.status = "active") AS stocked,
+                   EXISTS (SELECT 1 FROM shopping sh WHERE sh.done = 0
+                           AND (sh.product_id = pr.id OR sh.name = pr.name COLLATE NOCASE)) AS listed
+            FROM products pr WHERE pr.times_bought > 0
+        )
+        SELECT id, name, every_days FROM s WHERE NOT stocked AND NOT listed AND nf = 0 ORDER BY times_bought DESC LIMIT 1
+    }?
+    out.println("restock rows: {}", restock.len())?
+
+    // fridgie EXPORT (part): json_group_array over a view's JSON.
+    let export = db.first {
+        SELECT json_object("shopping", json((SELECT json_group_array(json(j)) FROM shopping_json))) AS j
+    }? ?? return Err(error.NoReport)
+    defer export.deinit()
+    let _ = db.exec { INSERT INTO shopping (name) VALUES ("Bread") }?
+    let one = db.first { SELECT j FROM shopping_json ORDER BY id DESC LIMIT 1 }?
+        ?? return Err(error.NoReport)
+    defer one.deinit()
+    let j = one.j.as_bytes()
+    out.println("view json: {}", j.slice(0, 21) ?? j)?
+    Ok()
+}
+
+fn system(db: &mut Db, out: &mut io.Stdout) !void {
+    // fridgie NEEDS_RECEIPT_COLUMN: sqlite_master and pragma_table_info, read like tables.
+    let needs = db.first {
+        SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = "table" AND name = "items")
+           AND NOT EXISTS (SELECT 1 FROM pragma_table_info("items") WHERE name = "receipt_id") AS missing
+    }? ?? return Err(error.NoReport)
+    // ADD_RECEIPT_COLUMN would run as a raw step: db.exec_sql("ALTER TABLE items ADD COLUMN ..").
+    // fridgie REVISION: total_changes() and pragma_data_version.
+    let rev = db.first { SELECT total_changes() + (SELECT data_version FROM pragma_data_version) AS revision }?
+        ?? return Err(error.NoReport)
+    // fridgie ME: the login headers as JSON.
+    let login: []u8 = "ada@example.com"
+    let who = String.from(db.connection().alloc, "Ada")?
+    defer who.deinit()
+    let me = db.first { SELECT json_object("login", CAST($login AS TEXT), "name", CAST($who AS TEXT)) AS me }?
+        ?? return Err(error.NoReport)
+    defer me.deinit()
+    out.println(
+        "needs column: {}, revision > 0: {}, me: {}",
+        needs.missing,
+        (rev.revision ?? 0) > 0,
+        &me.me,
+    )?
+    Ok()
+}
+
+fn transaction(db: &mut Db, out: &mut io.Stdout) !void {
+    // RETURNING inside a transaction; the errdefer rolls it back on any early exit.
+    var tx = db.transaction()?
+    errdefer tx.rollback()
+    defer let made = tx.query { INSERT INTO shopping (name) VALUES ("Tea"), ("Coffee") RETURNING id, name }?
+    tx.rollback()
+    let left = db.first { SELECT count(*) AS n FROM shopping WHERE name IN ("Tea", "Coffee") }?
+        ?? return Err(error.NoReport)
+    out.println("transaction: {} rows returned, rolled back: {} left", made.len(), left.n)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    var db = Db.open(env.allocator(), ":memory:")?
+    defer db.close()
+    db.exec_sql("PRAGMA foreign_keys = ON")?
+    db.create_tables()?
+    let actor: ?[]u8 = None
+    var milk = NewItem {
+        copies: 1,
+        product_id: None,
+        upc: Some(" 012345678905 "),
+        name: " Milk ",
+        brand: Some(""),
+        category: None,
+        location: None,
+        quantity: None,
+        unit: Some("l"),
+        purchased_on: Some("2026-11-20"),
+        expires_on: None,
+        open_days: None,
+        price: Some(1.5),
+        notes: None,
+    }
+    var added = add_items(&mut db, &milk, actor)?
+    milk.name = "Eggs"
+    milk.upc = None
+    milk.copies = 2
+    milk.quantity = Some(12.0)
+    added +%= add_items(&mut db, &milk, actor)?
+    out.println("added: {} ids", added)?
+    items(&mut db, &mut out)?
+    change_items(&mut db, &mut out)?
+    products(&mut db, &mut out)?
+    shopping(&mut db, &mut out)?
+    activity(&mut db, &mut out)?
+    settings(&mut db, &mut out)?
+    receipts(&mut db, &mut out)?
+    reports(&mut db, &mut out)?
+    system(&mut db, &mut out)?
+    transaction(&mut db, &mut out)?
+    Ok()
+}

@@ -425,8 +425,17 @@ def run_test_groups(plans: list[tuple[str, list[str]]], targets: dict[str, list[
     return max((code for _, code in results), default=0)
 
 
+def offload_test(argv: list[str], groups: dict[str, list[str]]) -> int | None:
+    """The exit code of `./x test ARGV` run on machost (tools/xcli/remote.py), None to run it here."""
+    from xcli import remote
+
+    return remote.maybe_offload(argv, groups)
+
+
 def cmd_test(argv: list[str]) -> int:
     os.chdir(ROOT)
+    raw_argv = argv
+    argv = [a for a in argv if a not in ("--local", "--remote")]
     os.environ.setdefault("CHARMI_TIMEOUT_SCALE", GATE_TIMEOUT_SCALE)  # the gate's timeout margins (tools/coord/gate.sh)
     if not argv:
         return exec_or_report([os.path.join(ROOT, "ci.sh"), "--quick"])
@@ -444,6 +453,9 @@ def cmd_test(argv: list[str]) -> int:
         for _, (line, _command) in plans:
             print(line)
         return 0
+    offloaded = offload_test(raw_argv, groups)
+    if offloaded is not None:
+        return offloaded
     ensure_test_charmc()  # sets CHARMC, which the commands above read at run time
     commands = [(kind, [os.environ["CHARMC"], *command[1:]] if kind in (KIND_CHARMC, KIND_STD) else command)
                 for kind, (_line, command) in plans]

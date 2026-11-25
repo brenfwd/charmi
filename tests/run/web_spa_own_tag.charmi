@@ -1,0 +1,92 @@
+import std.fiber.Inbox
+import std.fiber.Scheduler
+// web.spa injects the client tag only when the page lacks it: a page that carries its own (a precaching service
+// worker serves the raw file) must end up with the tag exactly once.
+import std.http
+import std.io
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.StrBuf
+import std.web
+
+const STACK: usize = 262144
+
+const WITH = @embed_dir("web_spa_own_tag_data/with")
+const WITHOUT = @embed_dir("web_spa_own_tag_data/without")
+
+const Nothing = struct {}
+
+const ROUTES_WITH = (web.spa(WITH),)
+const ROUTES_WITHOUT = (web.spa(WITHOUT),)
+
+fn count(text: []u8, needle: []u8) usize {
+    var n: usize = 0
+    var rest = text
+    loop {
+        let Some(i) = mem.index_of_slice(u8, rest, needle) else { return n }
+        n = n +% 1
+        rest = rest.slice(i +% needle.len, rest.len) ?? ""
+    }
+}
+
+// `GET / -> status, number of client tags`
+fn get(env: &Env, addr: SocketAddr, label: []u8, w: Stdout) void {
+    var u = StrBuf(128).init()
+    _ = io.print(&mut u, "http://{}/", addr)
+    match http.fetch(env, u.as_str().as_bytes(), http.Fetch {
+        allow: http.Policy.loopback_only()
+    }) {
+        Ok(r) => {
+            _ = w.print(
+                "{} -> {} client tags {}\n",
+                label,
+                r.status,
+                count(r.text(), "/_web/client.js"),
+            )
+            r.deinit()
+        },
+        Err(_) => { _ = w.print("{} failed\n", label) },
+    }
+}
+
+fn run(env: &Env, w: Stdout, label: []u8, own_tag: bool) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    var state = Nothing {}
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx, own_tag| () {
+        if own_tag {
+            srv.run(&state, ROUTES_WITH, &mut rx)
+        } else {
+            srv.run(&state, ROUTES_WITHOUT, &mut rx)
+        }
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |env, addr, w, stop, label| () {
+        get(env, addr, label, w)
+        _ = stop.try_send(Signal.Terminate)
+    })
+    steps.join()
+    server.join()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let a = run(&env, out, "own tag", true)
+    let b = run(&env, out, "no tag", false)
+    env.finish()
+    if a.is_err() { a } else { b }
+}
+
+// expect-output:
+// own tag -> 200 client tags 1
+// no tag -> 200 client tags 1

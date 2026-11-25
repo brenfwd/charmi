@@ -1,0 +1,238 @@
+"""The fast path of the landing queue (tools/coord/queue_runner.py): lanes that cannot change what charmc compiles.
+
+One lane at a time, priority lanes first, then the oldest, in the runner's worktree charmi-queue-fast:
+
+    merge onto origin/<trunk> (--no-ff)  ->  fmt and regen drift folded into the merge  ->  ./x preflight
+    ->  the lane's --tests (and the corpus tests its std changes reach)  ->  push to the trunk (push.lock)
+    ->  LANDED <lane> at <sha> (fast, N s); master-ci started at once
+
+A conflict or a red check holds the lane in needs-author (NEEDS-AUTHOR <lane> CONFLICT|FAST-RED ...).  If the trunk
+moved while the checks ran, the lane is merged again onto the new trunk and only preflight runs again before the
+push: master-ci, started on every push, is the net for what that misses.
+
+master-ci's verdicts (`latest`, tools/master_ci.sh) are read on every pass and logged as `TRUNK GREEN|RED <sha>`.
+A RED whose bisect names a fast lane's merge commit is reverted on the trunk (`git revert -m 1`): `REVERTED <lane>
+...`, the lane to needs-author with the revert recorded.  Its next landing reverts that revert on the lane's side of
+its merge, so the lane's earlier work comes back with the fix (a plain merge would leave it reverted: its commits are
+already in the trunk's history).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import time
+
+import queue_runner as qr
+from lane_class import FAST
+
+FAST_LANE = "queue-fast"  # the worktree charmi-queue-fast and the log directory ~/.cache/charmi-tmp/queue-fast
+PUSH_ATTEMPTS = 3  # merges onto a trunk that moved under the checks before the lane waits for the next pass
+SEEN_VERDICT = "master-ci.seen"  # under the queue directory: the last master-ci verdict line acted on
+
+
+def git(worktree: str, *argv: str):
+    return qr.git(worktree, *argv)
+
+
+def is_ancestor(worktree: str, commit: str, of: str) -> bool:
+    return git(worktree, "merge-base", "--is-ancestor", commit, of).returncode == 0
+
+
+def run_pass(worktree: str, steps, main: str) -> int:
+    """One pass: master-ci's newest verdict, the held lanes whose branch moved, then every pending fast lane.
+    The number of lanes landed."""
+    if not qr.fetch_or_log(worktree):
+        return 0
+    check_master_ci(worktree, steps)
+    qr.release_moved(worktree)
+    lanes = [e for e in qr.pending() if e.lane_path == FAST and not qr.held(worktree, e)]
+    lanes.sort(key=lambda e: not e.priority)  # stable: priority lanes first, each group oldest first
+    landed = 0
+    for entry in lanes:
+        qr.fetch_or_log(worktree)
+        landed += land(worktree, steps, entry, main)
+    return landed
+
+
+def loop(worktree: str, steps, main: str, pause) -> None:
+    """The runner's fast-path thread: a pass, then `pause` (woken by a new pending entry), for ever."""
+    while True:
+        try:
+            run_pass(worktree, steps, main)
+        except Exception as err:  # the thread must outlive one bad pass; the next pass tries again
+            qr.log(f"NOTE fast-lane pass failed: {err!r}")
+        pause(60.0)
+
+
+def land(worktree: str, steps, entry, main: str) -> bool:
+    """Take one fast lane to the trunk; True when it landed."""
+    started = time.time()
+    tip = qr.rev(worktree, entry.ref)
+    if not tip:
+        qr.log(f"NOTE {entry.lane}: origin/{entry.lane} not found; it stays pending")
+        return False
+    if is_ancestor(worktree, tip, qr.ORIGIN_TRUNK):
+        entry.move("landed", commit="already on master")
+        qr.log(f"LANDED {entry.lane} (already on master)")
+        return False
+    lane_path = qr.classify_entry(worktree, entry.lane, tip)
+    if lane_path != FAST:  # the branch moved on since `add` and now touches what charmc compiles
+        qr.update_entry(entry.path, path=lane_path)
+        qr.log(f"RECLASSIFIED {entry.lane} {lane_path} (tip {tip[:8]})")
+        return False
+    for attempt in range(PUSH_ATTEMPTS):
+        held = prepare(worktree, steps, entry, tip) or check(steps, worktree, entry, full=attempt == 0)
+        if held:
+            qr.hold_for_author(entry, *held, worktree)
+            return False
+        with qr.push_lock():
+            pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+        if pushed.returncode == 0:
+            break
+        qr.fetch_or_log(worktree)
+        if is_ancestor(worktree, qr.ORIGIN_TRUNK, "HEAD"):  # not a move: auth, a hook, a protection rule
+            qr.log(f"RED fast push of {entry.lane} refused: {qr.last_lines(pushed.stderr, 2)}; it stays pending")
+            return False
+        qr.log(f"NOTE {entry.lane}: {qr.ORIGIN_TRUNK} moved during its checks; merged again")
+    else:
+        qr.log(f"NOTE {entry.lane}: {qr.ORIGIN_TRUNK} moved {PUSH_ATTEMPTS} times; it waits for the next pass")
+        return False
+    merge = qr.rev(worktree, "HEAD")
+    entry.move("landed", commit=qr.short(worktree), merge=merge, path=FAST)
+    qr.log(f"LANDED {entry.lane} at {merge[:9]} (fast, {int(time.time() - started)} s)")
+    steps.kick_master_ci()
+    qr.after_landing(main)
+    return True
+
+
+def prepare(worktree: str, steps, entry, tip: str) -> tuple[str, str] | None:
+    """HEAD := the lane merged onto origin/<trunk> (--no-ff), its fmt and regen drift folded into the merge commit;
+    (kind, details) of a hold when that fails."""
+    git(worktree, "reset", "-q", "--hard")
+    git(worktree, "clean", "-q", "-fd")
+    side = tip
+    if needs_reapply(worktree, entry, tip):
+        side = reapplied(worktree, entry, tip)
+        if not side:
+            return "CONFLICT", f"reapplying its reverted work (git revert {entry.revert[:9]}) on {qr.ORIGIN_TRUNK}"
+    _, _, skipped = qr.merge_queue.merge_lanes(worktree, qr.ORIGIN_TRUNK, [side])
+    if skipped:
+        return "CONFLICT", f"with {qr.ORIGIN_TRUNK}: {', '.join(skipped[0][1])[:300]}"
+    merge = qr.rev(worktree, "HEAD")
+    changed = git(worktree, "diff", "--name-only", qr.ORIGIN_TRUNK, "HEAD").stdout.split()
+    ok, out = steps.fix_drift(changed)
+    if not ok:
+        return "FAST-RED", f"fmt/regen: {qr.failure_lines(out)}"
+    if qr.rev(worktree, "HEAD") != merge:
+        git(worktree, "reset", "-q", "--soft", merge)
+    git(worktree, "commit", "-q", "--amend", "-m", f"Merge origin/{entry.lane} (fast lane)")
+    return None
+
+
+def check(steps, worktree: str, entry, full: bool) -> tuple[str, str] | None:
+    """preflight, and (`full`) the lane's tests; (kind, details) of a hold when one is red."""
+    ok, out = steps.preflight()
+    if ok and full:
+        ok, out = steps.spot(qr.spot_tests(worktree, [entry]))
+        stage = "spot checks"
+    else:
+        stage = "preflight"
+    return None if ok else ("FAST-RED", f"{stage}: {qr.failure_lines(out)}")
+
+
+def needs_reapply(worktree: str, entry, tip: str) -> bool:
+    """Whether the lane's last fast landing was reverted on the trunk and nothing has reverted that revert yet."""
+    if not entry.revert or not is_ancestor(worktree, entry.revert, qr.ORIGIN_TRUNK):
+        return False
+    marker = f"This reverts commit {entry.revert}"
+    return not any(git(worktree, "log", "--format=%H", "--fixed-strings", f"--grep={marker}", f"{entry.revert}..{ref}").stdout.strip()
+                   for ref in (tip, qr.ORIGIN_TRUNK))
+
+
+def reapplied(worktree: str, entry, tip: str) -> str:
+    """The lane's side with its reverted work back: the tip, the trunk merged in, the revert reverted; "" on a
+    conflict."""
+    git(worktree, "checkout", "-q", "--detach", tip)
+    if git(worktree, "merge", "-q", "--no-edit", qr.ORIGIN_TRUNK).returncode != 0:
+        git(worktree, "merge", "--abort")
+        return ""
+    if git(worktree, "revert", "--no-edit", entry.revert).returncode != 0:
+        git(worktree, "revert", "--abort")
+        return ""
+    return qr.rev(worktree, "HEAD")
+
+
+def check_master_ci(worktree: str, steps) -> None:
+    """Log master-ci's newest verdict once (`TRUNK GREEN|RED <sha> ...`); a RED that names a fast lane's merge as
+    its culprit reverts that merge."""
+    try:
+        with open(os.path.join(steps.master_ci_dir, "latest"), encoding="utf-8") as f:
+            line = f.read().strip()
+    except OSError:
+        return
+    seen = os.path.join(qr.queue_dir(), SEEN_VERDICT)
+    with contextlib.suppress(OSError), open(seen, encoding="utf-8") as f:
+        if f.read().strip() == line:
+            return
+    words = line.split()
+    if len(words) >= 2 and act_on_verdict(worktree, steps, words):
+        with open(seen, "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+
+def act_on_verdict(worktree: str, steps, words: list[str]) -> bool:
+    """Log one verdict (`<sha> GREEN|RED <stages> [culprit <sha>]`) and revert a fast culprit; False when the
+    revert could not be pushed (the next pass tries again)."""
+    sha, verdict = words[0], words[1]
+    if verdict != "RED":
+        qr.log(f"TRUNK GREEN {sha[:9]}")
+        return True
+    culprit = words[words.index("culprit") + 1] if "culprit" in words[:-1] else ""
+    stages = " ".join(words[2:words.index("culprit")] if culprit else words[2:])
+    qr.log(f"TRUNK RED {sha[:9]} {stages}" + (f" culprit {culprit[:9]}" if culprit else ""))
+    return not culprit or revert_culprit(worktree, steps, culprit, f"master-ci RED {stages} at {sha[:9]}")
+
+
+def landed_by_merge(worktree: str, merge: str):
+    """The landed fast lane whose merge commit is `merge` (a full or abbreviated sha), else None."""
+    full = qr.rev(worktree, merge)
+    for entry in qr.entries("landed"):
+        with contextlib.suppress(OSError, ValueError), open(entry.path, encoding="utf-8") as f:
+            if full and json.load(f).get("merge") == full:
+                return entry
+    return None
+
+
+def revert_culprit(worktree: str, steps, culprit: str, why: str) -> bool:
+    """Revert the fast lane whose merge master-ci named, on the trunk; the lane to needs-author.  A culprit that is
+    not a fast lane's (a batch, a direct push) is the trunk's to fix: logged, nothing reverted.  False only when
+    the revert could not be pushed."""
+    entry = landed_by_merge(worktree, culprit)
+    if entry is None:
+        qr.log(f"NOTE master-ci culprit {culprit[:9]} is not a fast lane's merge: a fixer fixes {qr.ORIGIN_TRUNK}")
+        return True
+    if not is_ancestor(worktree, culprit, qr.ORIGIN_TRUNK):
+        return True
+    for _ in range(PUSH_ATTEMPTS):
+        git(worktree, "reset", "-q", "--hard", qr.ORIGIN_TRUNK)
+        if git(worktree, "revert", "-m", "1", "--no-edit", culprit).returncode != 0:
+            git(worktree, "revert", "--abort")
+            qr.log(f"NOTE {entry.lane}'s merge {culprit[:9]} does not revert cleanly: a fixer fixes {qr.ORIGIN_TRUNK}")
+            return True
+        git(worktree, "commit", "-q", "--amend", "-m",
+            f"Revert fast lane {entry.lane}: {why}\n\nThis reverts commit {qr.rev(worktree, culprit)}.")
+        with qr.push_lock():
+            pushed = git(worktree, "push", "-q", "origin", f"HEAD:{qr.TRUNK}")
+        if pushed.returncode == 0:
+            break
+        qr.fetch_or_log(worktree)
+    else:
+        qr.log(f"NOTE the revert of {entry.lane} was not pushed ({qr.ORIGIN_TRUNK} kept moving); the next pass retries")
+        return False
+    revert = qr.rev(worktree, "HEAD")
+    qr.log(f"REVERTED {entry.lane} {culprit[:9]} {why} (revert {revert[:9]})")
+    qr.hold_for_author(entry, "REVERTED", f"{why} (revert {revert[:9]})", worktree, revert=revert)
+    steps.kick_master_ci()
+    return True

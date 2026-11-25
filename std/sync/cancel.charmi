@@ -1,37 +1,102 @@
-// std.sync.cancel: the cancellation signal of a `thread.scope` / `fiber.scope` (`g.cancel_signal()`).
-// Interim home (lane magic-concurrency): lane std-serve-live defines the same type as `std.sync.Cancel`
-// (with `http.Stop` its alias); once both have landed, std.thread and std.fiber import that one and this module
-// goes.
+// std.sync.cancel: `Cancel`, a broadcast "stop now" for any number of fibers and threads: a free, copyable view of a
+// `Channel(u8)` that is never sent on, only sealed.  Sealing wakes every waiter at once (the channel's own
+// machinery), so a waiting fiber, a sleeping loop and a `select` all end together.  std.http's shutdown signal
+// (`http.Stop`, `req.stop()`) is one.
 
 import std.sync.Channel
 import std.sync.Consumer
 import std.sync.RecvError
 import std.sync.SelectArm
+import std.sync.watch.Watcher
 import std.time.Duration
-/// A cancellation signal any number of threads and fibers watch (`thread.scope`, `fiber.scope` hand one out as
-/// `g.cancel_signal()`): free and copyable.  `cancel()` is sticky and wakes every waiter; `is_cancelled()` polls,
-/// `wait()` and `sleep(d)` wait, and `select_arm()` is a `select` arm that fires on cancellation.  A view of a
-/// sealed `Channel(u8)` that is never sent on (as `http.Stop`).
+
+/// Why `Cancel.wait_change` gave up.
+pub const WaitError = enum {
+    /// Cancelled (std.http: the server is shutting down).
+    Cancelled,
+    /// The watched value was sealed (`Watch.seal`): nothing more will change.
+    Closed,
+}
+
+/// A cancellation signal: free and copyable, any number of holders on any thread.  The channel it views is its
+/// source: `var ch = Channel(u8).unbounded(alloc)`, `let c = Cancel.of(&ch)`, then `c.cancel()` (or `ch.seal()`)
+/// from anywhere wakes every `wait`, `sleep` and `select` on it:
+///
+///     while c.sleep(Duration.from_secs(5)) { refresh() }      // ends at once on cancel
+///     select {
+///         let v = jobs.recv() => run(v),
+///         jobs.closed() => break,
+///         let _ = c.recv() => {},                               // never: a cancel is not sent on
+///         c.closed() => break,                                  // the cancel
+///     }
 pub const Cancel = struct {
-    c: Consumer(u8),
+    pub(package) c: Consumer(u8),
 
-    const Self = @This()
-
-    /// The signal of `ch`, a channel nothing sends on: sealing it cancels.
+    /// The signal of `ch` (never sent on: only sealed).
     pub fn of(ch: &Channel(u8)) Cancel { Cancel { c: ch.consumer() } }
 
-    /// Cancels: every waiter wakes, and `is_cancelled()` is true from now on.
+    /// Cancels: every holder sees it at once.
     pub fn cancel(self: &Self) void { self.c.ch.seal() }
 
-    /// Whether `cancel()` was called.
+    /// Whether it was cancelled.
     pub fn is_cancelled(self: &Self) bool { self.c.try_recv() is Err(RecvError.Closed) }
 
-    /// Waits until cancelled.
+    /// Waits until it is cancelled.
     pub fn wait(self: &Self) void { let _ = self.c.recv() }
 
-    /// Waits `d`; false at once when cancelled (not after `d`): `while cancel.sleep(d) { .. }`.
+    /// Waits `d`; false (at once, not after `d`) once cancelled: `while c.sleep(d) { .. }`.
     pub fn sleep(self: &Self, d: Duration) bool { self.c.recv_timeout(d) is Err(RecvError.Timeout) }
 
-    /// A `select` arm that fires on cancellation (it receives `Closed`).
+    /// A `select`'s arm on the signal (the compiler writes the call): `c.closed() => ..` fires on cancel.
     pub fn select_arm(self: &mut Self) SelectArm(u8) { self.c.select_arm() }
+
+    /// Waits for the next change of `sub` (a `Watcher` of a `Watch` or a `Notify`) and returns its newest value;
+    /// `Cancelled` at once on cancel, `Closed` once the watch is sealed.
+    pub fn wait_change(self: &Self, comptime T: type, sub: &mut Watcher(T)) WaitError!T {
+        match self.change_within(T, sub, None)? {
+            Some(v) => Ok(v),
+            None => Err(WaitError.Cancelled),  // no timer: not reached
+        }
+    }
+
+    /// As `wait_change`, giving up after `d` with None.
+    pub fn wait_change_timeout(
+        self: &Self,
+        comptime T: type,
+        sub: &mut Watcher(T),
+        d: Duration,
+    ) WaitError!?T {
+        self.change_within(T, sub, Some(d))
+    }
+
+    // A change of `sub`, the cancel, or None once `limit` passes.  The cancel arm is tried first.
+    fn change_within(
+        self: &Self,
+        comptime T: type,
+        sub: &mut Watcher(T),
+        limit: ?Duration,
+    ) WaitError!?T {
+        var c = self.c
+        var cancel_arm = c.select_arm()
+        var change_arm = sub.select_arm()
+        var sel = cancel_arm.select(2, true)
+        change_arm.mix_into(&mut sel)
+        if limit is Some(d) { sel.timer_after(d) }
+        loop {
+            let turn = sel.turn()
+            if turn == 0 {
+                if cancel_arm.recv(&mut sel) is Err(RecvError.Closed) {
+                    return Err(WaitError.Cancelled)
+                }
+            } else if turn == 1 {
+                match change_arm.recv(&mut sel) {
+                    Ok(v) => return Ok(Some(v)),
+                    Err(RecvError.Closed) => return Err(WaitError.Closed),
+                    Err(_) => {},
+                }
+            } else if sel.timed_out() {
+                return Ok(None)
+            }
+        }
+    }
 }

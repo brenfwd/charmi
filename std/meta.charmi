@@ -189,8 +189,13 @@ pub fn release_fields(comptime args: ..Ast(.Expr)) Tokens {
 const OPTION_NAME_PREFIX: u8 = b'?'
 const SOME_VARIANT: usize = 0
 
+// `text.name(T)`, not `T.name`: a type's own `name` member (a method) would shadow the reflected one.
 fn is_option_type(comptime T: type) bool {
-    T.kind_of == .Enum and T.name.len > 0 and T.name[0] == OPTION_NAME_PREFIX
+    comptime if T.kind_of == .Enum {
+        let n = text.name(T)
+        return n.len > 0 and n[0] == OPTION_NAME_PREFIX
+    }
+    false
 }
 
 // Releases the elements of a linear array last to first, the order `release_fields_of` uses for fields (and
@@ -205,7 +210,9 @@ fn release_array(comptime T: type, val: T) void {
     unsafe { mem.leak(T, val) }
 }
 
-fn release_value(comptime T: type, val: T) void {
+/// Releases `val`: nothing for a free type, the payload of `Some` for `?T`, every element (last to first) for
+/// `[N]T`, else its `deinit()` or `close()`.  A derived `deinit` calls it once per linear field.
+pub fn release_value(comptime T: type, val: T) void {
     comptime if not T.linear {
         return
     } else if is_option_type(T) {
@@ -214,9 +221,9 @@ fn release_value(comptime T: type, val: T) void {
         }
     } else if T.kind_of == .Array {
         release_array(T, val)
-    } else if T.has("deinit") {
+    } else if T.satisfies(mem.Deinit) {
         val.deinit()
-    } else if T.has("close") {
+    } else if mem.has_close(T) {
         val.close()
     } else {
         @compile_error("std.meta.release_fields: field type has no deinit() or close() method")
@@ -233,6 +240,15 @@ fn read_and_release_field(comptime F: type, r: &F) void {
 pub fn release_fields_of(comptime T: type, val: T) void {
     comptime if T.kind_of != .Struct {
         @compile_error("std.meta.release_fields(self) requires a struct value")
+    }
+    // From std, `T.fields` lists only `pub` fields: a private linear field would be leaked silently.
+    comptime if T.private_fields > 0 {
+        @compile_error(
+            text.fmt(
+                "std.meta.release_fields: `{}` has {} private field(s) std.meta cannot see, which would leak (help: delete the hand-written `deinit` and let the compiler derive one, which releases every field; or destructure, `let {} {{ a, b }} = self`, and release each field)",
+                (T, T.private_fields, text.name(T)),
+            ),
+        )
     }
     comptime for (idx, _) in T.fields.enumerate() {
         comptime if T.fields[T.fields.len -% 1 -% idx].ty.linear {
@@ -392,6 +408,26 @@ test "release_fields releases in reverse declaration order" {
     testing.expect_eq(3, order.buf[1])?
     testing.expect_eq(2, order.buf[2])?
     testing.expect_eq(1, order.buf[3])?
+}
+
+// A set-like type: its own `has` method must not hide the reflected `T.has` from `release_value`.
+const RfSet = linear struct {
+    id: u32,
+    log: *mut RfLog,
+    pub fn has(self: &Self, x: u32) bool { self.id == x }
+    pub fn deinit(self: Self) void {
+        let RfSet { id, log } = self
+        // SAFETY: log points to the test's live stack-allocated RfLog for the duration of the test.
+        unsafe { (*log).push(id) }
+    }
+}
+
+test "release_value calls deinit on a type with a `has` method" {
+    var order = RfLog { buf: [0u32, 0, 0, 0], len: 0 }
+    let lp = &mut order as *mut RfLog
+    release_value(RfSet, RfSet { id: 5, log: lp })
+    testing.expect_eq(1, order.len)?
+    testing.expect_eq(5, order.buf[0])?
 }
 
 const RfThree = linear struct {

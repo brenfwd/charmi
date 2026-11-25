@@ -1,0 +1,101 @@
+import std.fiber.Inbox
+import std.fiber.Scheduler
+// Red team (std.web, 2026-11-24), expected to fail (tests/known_failures.txt): `web.spa` answers on loopback.
+//
+// * No response carries `X-Content-Type-Options: nosniff` (files, the 404 text, the index): a browser may sniff a
+//   file served as `application/octet-stream` or `text/plain` into HTML or script.
+// * `//api/hello` (a doubled slash from a client joining a base URL and a path) misses the API route and the
+//   `api/` guard, so an API client gets `200 text/html` (the index) instead of 404; so does any `/.well-known/..`
+//   path (an ACME challenge, `apple-app-site-association`), which must never be the SPA's page.
+// * A site that drops `web.pwa` for `web.spa` answers `/sw.js` with 404, which never uninstalls the service worker
+//   browsers already run: they keep serving the old build's precached files (cache-first) forever.  `web.spa`
+//   must answer `/sw.js` (when the tree has none) with a worker that unregisters itself and clears its caches.
+import std.http
+import std.io
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.StrBuf
+import std.web
+
+const STACK: usize = 262144
+
+const SITE = @embed_dir("web_site_data")
+
+fn hello(req: &http.Request, res: &mut http.Response) !void {
+    res.text("api\n")
+    Ok()
+}
+
+const Nothing = struct {}
+
+const ROUTES = (http.get("/api/hello", hello), web.spa(SITE))
+
+// `GET path -> status content-type nosniff`
+fn get(env: &Env, addr: SocketAddr, path: []u8, w: Stdout) void {
+    var u = StrBuf(128).init()
+    _ = io.print(&mut u, "http://{}{}", addr, path)
+    match http.fetch(env, u.as_str().as_bytes(), http.Fetch {
+        allow: http.Policy.loopback_only()
+    }) {
+        Ok(r) => {
+            _ = w.print(
+                "GET {} -> {} {} nosniff {}\n",
+                path,
+                r.status,
+                r.header("content-type") ?? "-",
+                r.header("x-content-type-options") == Some("nosniff"),
+            )
+            if path == "/sw.js" {
+                let unregisters = mem.index_of_slice(u8, r.text(), "unregister()").is_some()
+                _ = w.print("sw.js unregisters {}\n", unregisters)
+            }
+            r.deinit()
+        },
+        Err(_) => { _ = w.print("GET {} failed\n", path) },
+    }
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    var state = Nothing {}
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx| () {
+        srv.run(&state, ROUTES, &mut rx)
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        get(env, addr, "/style.css", w)
+        get(env, addr, "/missing.png", w)
+        get(env, addr, "//api/hello", w)
+        get(env, addr, "/.well-known/acme-challenge/tok", w)
+        get(env, addr, "/sw.js", w)
+        _ = stop.try_send(Signal.Terminate)
+    })
+    steps.join()
+    server.join()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// GET /style.css -> 200 text/css; charset=utf-8 nosniff true
+// GET /missing.png -> 404 text/plain; charset=utf-8 nosniff true
+// GET //api/hello -> 404 text/plain; charset=utf-8 nosniff true
+// GET /.well-known/acme-challenge/tok -> 404 text/plain; charset=utf-8 nosniff true
+// GET /sw.js -> 200 text/javascript; charset=utf-8 nosniff true
+// sw.js unregisters true

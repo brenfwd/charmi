@@ -34,13 +34,17 @@ fi
 mkdir -p "$W/build/dev"
 # charmc is fully static: tools/llvm_static_build.py's LLVM over LLVM-libc.
 link=$(cd "$W" && python3 -I tools/llvm_config.py --link static) || exit 2
-cp -f "$prev" "$W/build/dev/charmc.prev"
+# Private names per run: two `./x dev` in one worktree used to share charmc.prev, and the second run's copy
+# rewrote the binary the first was executing (Linux no longer refuses writes to a running executable with
+# ETXTBSY), so the first died with SIGSEGV.  build/dev/charmc is replaced only by rename, never written in place.
+run=$(mktemp -d "$W/build/dev/run.XXXXXX") || exit 2
+trap 'rm -rf "$run"' EXIT
+cp -f "$prev" "$run/charmc.prev"
 
 charmi_scope
 
 # shellcheck disable=SC2086
-(cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$W/build/dev/charmc.prev" build src/main.charmi -O0 \
-    --stdlib "$W/std" -o "$W/build/dev/charmc.new" $link) || { echo "devbuild: FAILED" >&2; exit 1; }
-rm -f "$W/build/dev/charmc.prev"
-mv -f "$W/build/dev/charmc.new" "$W/build/dev/charmc"
+(cd "$W/charmc" && "$S/charmc-slot" $SCOPE timeout 1800 "$run/charmc.prev" build src/main.charmi -O0 \
+    --stdlib "$W/std" -o "$run/charmc.new" $link) || { echo "devbuild: FAILED" >&2; exit 1; }
+mv -f "$run/charmc.new" "$W/build/dev/charmc"
 echo "devbuild: $W/build/dev/charmc (export CHARMC=$W/build/dev/charmc)"

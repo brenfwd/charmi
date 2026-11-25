@@ -72,6 +72,7 @@ class DeterminismTests(unittest.TestCase):
 # imports std.str) on the reference machine at idle (measured 2026-10-31:
 # 1.55-1.8 s); the bound below scales with a host's own measurement.
 BASE_SECONDS = 1.8
+CPU_TICK = 0.01  # os.times() resolution; a cached or instant check reads 0
 
 
 class BoundTests(unittest.TestCase):
@@ -109,7 +110,7 @@ class BoundTests(unittest.TestCase):
         # both see the same load; the pair with the best ratio counts.
         best = None
         for _ in range(3):
-            base = once(paths[0])
+            base = max(once(paths[0]), CPU_TICK)  # os.times() ticks at 10 ms: a cached check reads 0
             took = once(paths[1]) - base
             if best is None or took / base < best[0] / best[1]:
                 best = (took, base)
