@@ -77,6 +77,41 @@ pub const Ipv4Addr = @satisfies(Format) struct {
         self.octets[0] == 0 and self.octets[1] == 0 and self.octets[2] == 0 and self.octets[3] == 0
     }
 
+    /// True for the private ranges of RFC 1918: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`.
+    pub fn is_private(self: &Self) bool {
+        in_v4(self, [10, 0, 0, 0], 8) or
+            in_v4(self, [172, 16, 0, 0], 12) or
+            in_v4(self, [192, 168, 0, 0], 16)
+    }
+
+    /// True for the carrier-grade NAT range `100.64.0.0/10` (RFC 6598): neither private nor global.
+    pub fn is_shared(self: &Self) bool { in_v4(self, [100, 64, 0, 0], 10) }
+
+    /// True for `169.254.0.0/16` (RFC 3927), which holds the cloud metadata address `169.254.169.254`.
+    pub fn is_link_local(self: &Self) bool { in_v4(self, [169, 254, 0, 0], 16) }
+
+    /// True for `224.0.0.0/4`.
+    pub fn is_multicast(self: &Self) bool { in_v4(self, [224, 0, 0, 0], 4) }
+
+    /// True for a unicast address the public internet routes: none of the IANA special-purpose ranges
+    /// (`0/8`, private, shared, loopback, link-local, `192.0.0/24`, the documentation and benchmarking
+    /// ranges, `240/4` and broadcast) and not multicast.
+    pub fn is_global(self: &Self) bool {
+        let special: [_]([4]u8, u32) = [
+            ([0, 0, 0, 0], 8),
+            ([192, 0, 0, 0], 24),
+            ([192, 0, 2, 0], 24),
+            ([198, 18, 0, 0], 15),
+            ([198, 51, 100, 0], 24),
+            ([203, 0, 113, 0], 24),
+            ([224, 0, 0, 0], 3),  // multicast, reserved and broadcast
+        ]
+        for (prefix, bits) in special {
+            if in_v4(self, prefix, bits) { return false }
+        }
+        not (self.is_private() or self.is_shared() or self.is_loopback() or self.is_link_local())
+    }
+
     pub fn eq(self: &Self, other: &Ipv4Addr) bool { &self.octets == &other.octets }
 
     /// `Format`: dotted decimal.
@@ -130,20 +165,57 @@ pub const Ipv6Addr = @satisfies(Format) struct {
         Some(a)
     }
 
-    /// True for `::1`.
+    // The classifications below look through an address that carries an IPv4 one (IPv4-mapped
+    // `::ffff:a.b.c.d`, NAT64 `64:ff9b::a.b.c.d`): a connection to it reaches the IPv4 address, so
+    // `::ffff:127.0.0.1` is loopback and `::ffff:10.0.0.1` private.
+
+    /// True for `::1`, or an address carrying an IPv4 loopback one.
     pub fn is_loopback(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_loopback() }
         for i in 0usize..15 {
             if self.octets[i] != 0 { return false }
         }
         self.octets[15] == 1
     }
 
-    /// True for `::`.
+    /// True for `::`, or `::ffff:0.0.0.0`.
     pub fn is_unspecified(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_unspecified() }
         for b in &self.octets {
             if b != 0 { return false }
         }
         true
+    }
+
+    /// True for the unique local range `fc00::/7` (RFC 4193), or an address carrying an RFC 1918 one.
+    pub fn is_private(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_private() }
+        in_v6(self, 0xfc00, 7)
+    }
+
+    /// True for `fe80::/10`, or an address carrying an IPv4 link-local one.
+    pub fn is_link_local(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_link_local() }
+        in_v6(self, 0xfe80, 10)
+    }
+
+    /// True for `ff00::/8`, or an address carrying an IPv4 multicast one.
+    pub fn is_multicast(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_multicast() }
+        self.octets[0] == 0xff
+    }
+
+    /// True for a unicast address the public internet routes: in `2000::/3` and not in
+    /// `2001::/23` (IETF protocols) or `2001:db8::/32` (documentation); a 6to4 address
+    /// (`2002::/16`) or one carrying an IPv4 address is global when that IPv4 address is.
+    pub fn is_global(self: &Self) bool {
+        if embedded_v4(self) is Some(v4) { return v4.is_global() }
+        if in_v6(self, 0x2002, 16) {
+            return v4_at(&self.octets, SIX_TO_FOUR_V4_AT).is_global()
+        }
+        let ietf = self.group(0) == 0x2001 and self.group(1) < 0x0200  // 2001::/23
+        let documentation = self.group(0) == 0x2001 and self.group(1) == 0x0db8  // 2001:db8::/32
+        in_v6(self, 0x2000, 3) and not ietf and not documentation
     }
 
     /// The IPv4 address of an IPv4-mapped address (`::ffff:a.b.c.d`).
@@ -312,6 +384,53 @@ fn is_mapped(o: &[16]u8) bool {
         if o[i] != 0 { return false }
     }
     o[10] == 255 and o[11] == 255
+}
+
+// The first twelve bytes of a NAT64 address: the well-known prefix `64:ff9b::/96` (RFC 6052).
+const NAT64_PREFIX: [12]u8 = [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+// Where the IPv4 address sits in an IPv4-mapped or NAT64 address (its last four bytes).
+const EMBEDDED_V4_AT: usize = 12
+// Where the IPv4 address sits in a 6to4 address (`2002:a.b.c.d::/48`).
+const SIX_TO_FOUR_V4_AT: usize = 2
+
+fn is_nat64(o: &[16]u8) bool {
+    for (i, b) in NAT64_PREFIX.enumerate() {
+        if o[i] != b { return false }
+    }
+    true
+}
+
+// The four bytes of `o` from `start`, as an IPv4 address.
+fn v4_at(o: &[16]u8, start: usize) Ipv4Addr {
+    var b: [4]u8 = [0u8] ** 4
+    for i in 0usize..4 {
+        b[i] = *(o.get(start +% i) ?? return Ipv4Addr.from_octets(b))
+    }
+    Ipv4Addr.from_octets(b)
+}
+
+// The IPv4 address a connection to `a` reaches: its last four bytes when IPv4-mapped or NAT64.
+fn embedded_v4(a: &Ipv6Addr) ?Ipv4Addr {
+    if not is_mapped(&a.octets) and not is_nat64(&a.octets) { return None }
+    Some(v4_at(&a.octets, EMBEDDED_V4_AT))
+}
+
+// The mask of the first `bits` bits of a `T` of `width` bits (all of them when `bits` is the width or more).
+fn prefix_mask(comptime T: type, width: u32, bits: u32) T {
+    if bits >= width { return ~(0 as T) }
+    math.checked_shl(T, ~(0 as T), width - bits) ?? 0
+}
+
+// True when the first `bits` bits of `a` are those of `prefix`.
+fn in_v4(a: &Ipv4Addr, prefix: [4]u8, bits: u32) bool {
+    let mask = prefix_mask(u32, 32, bits)
+    (math.from_be_bytes(u32, a.octets) & mask) == (math.from_be_bytes(u32, prefix) & mask)
+}
+
+// True when the first `bits` (at most 16) bits of `a` are those of the 16-bit group `prefix`.
+fn in_v6(a: &Ipv6Addr, prefix: u16, bits: u32) bool {
+    let mask = prefix_mask(u16, 16, bits)
+    (a.group(0) & mask) == (prefix & mask)
 }
 
 // The text parser shared by the three `parse`s: a position in `s`.
@@ -769,7 +888,7 @@ fn sock_name(fd: i32, peer: bool) IoError!SocketAddr {
 
 /// `e` naming `addr` (`IoError.at`): `connect 127.0.0.1:9: connection refused (ECONNREFUSED)`.
 fn addr_err(e: IoError, op: Op, addr: &SocketAddr) IoError {
-    var text = StrBuf(64).new()
+    var text = StrBuf(64).init()
     let _ = text.print("{}", addr)  // an address always fits; a cut one still names it
     e.at(op, text.as_str().as_bytes())
 }
@@ -1567,7 +1686,7 @@ test "IPv4 parsing is strict" {
 }
 
 test "IPv6 parsing and RFC 5952 output" {
-    var sb = StrBuf(64).new()
+    var sb = StrBuf(64).init()
     let cases: [_][2][]u8 = [
         ["::1", "::1"],
         ["::", "::"],
@@ -1596,8 +1715,119 @@ test "IPv6 parsing and RFC 5952 output" {
     }
 }
 
+// One address's classification: loopback, private, link-local, multicast, unspecified, global.
+const Classes = struct {
+    loopback: bool,
+    private: bool,
+    link_local: bool,
+    multicast: bool,
+    unspecified: bool,
+    global: bool,
+}
+
+// The classification of `a`, an `Ipv4Addr` or an `Ipv6Addr`.
+fn classes(comptime A: type, a: &A) Classes {
+    Classes {
+        loopback: a.is_loopback(),
+        private: a.is_private(),
+        link_local: a.is_link_local(),
+        multicast: a.is_multicast(),
+        unspecified: a.is_unspecified(),
+        global: a.is_global(),
+    }
+}
+
+// The single class `name` names ("" for none).
+fn only(name: []u8) Classes {
+    Classes {
+        loopback: name == "loopback",
+        private: name == "private",
+        link_local: name == "link_local",
+        multicast: name == "multicast",
+        unspecified: name == "unspecified",
+        global: name == "global",
+    }
+}
+
+fn same_classes(a: &Classes, b: &Classes) bool {
+    a.loopback == b.loopback and
+        a.private == b.private and
+        a.link_local == b.link_local and
+        a.multicast == b.multicast and
+        a.unspecified == b.unspecified and
+        a.global == b.global
+}
+
+test "IPv4 classification at the edges of each range" {
+    let cases: [_]([]u8, []u8) = [
+        ("127.0.0.1", "loopback"),
+        ("127.255.255.255", "loopback"),
+        ("10.0.0.0", "private"),
+        ("10.255.255.255", "private"),
+        ("172.16.0.1", "private"),
+        ("172.31.255.255", "private"),
+        ("172.32.0.0", "global"),
+        ("172.15.255.255", "global"),
+        ("192.168.1.20", "private"),
+        ("100.64.0.0", ""),  // CGNAT: shared, neither private nor global
+        ("100.127.255.255", ""),
+        ("100.63.255.255", "global"),
+        ("100.128.0.0", "global"),
+        ("169.254.169.254", "link_local"),  // cloud metadata
+        ("169.254.0.1", "link_local"),
+        ("224.0.0.1", "multicast"),
+        ("239.255.255.255", "multicast"),
+        ("0.0.0.0", "unspecified"),
+        ("0.1.2.3", ""),
+        ("192.0.2.1", ""),
+        ("198.18.0.1", ""),
+        ("240.0.0.1", ""),
+        ("255.255.255.255", ""),
+        ("8.8.8.8", "global"),
+        ("1.1.1.1", "global"),
+    ]
+    for (text, class) in cases {
+        let a = Ipv4Addr.parse(text) ?? return Err(testing.fail(text))
+        if not same_classes(&classes(Ipv4Addr, &a), &only(class)) { return Err(testing.fail(text)) }
+    }
+    testing.expect(
+        Ipv4Addr.new(100, 64, 0, 1).is_shared() and not Ipv4Addr.new(100, 128, 0, 1).is_shared(),
+    )?
+}
+
+test "IPv6 classification, looking through IPv4-mapped and NAT64 addresses" {
+    let cases: [_]([]u8, []u8) = [
+        ("::1", "loopback"),
+        ("::", "unspecified"),
+        ("fc00::1", "private"),
+        ("fdff:ffff::1", "private"),
+        ("fe00::1", ""),
+        ("fe80::1", "link_local"),
+        ("febf::1", "link_local"),
+        ("fec0::1", ""),
+        ("ff02::1", "multicast"),
+        ("2606:4700::1111", "global"),
+        ("2001:db8::1", ""),
+        ("2001:0:1::1", ""),
+        ("2002:0808:0808::1", "global"),  // 6to4 of 8.8.8.8
+        ("2002:0a00:0001::1", ""),  // 6to4 of 10.0.0.1
+        ("::ffff:127.0.0.1", "loopback"),
+        ("::ffff:10.1.2.3", "private"),
+        ("::ffff:169.254.169.254", "link_local"),
+        ("::ffff:8.8.8.8", "global"),
+        ("::ffff:0.0.0.0", "unspecified"),
+        ("64:ff9b::7f00:1", "loopback"),
+        ("64:ff9b::808:808", "global"),
+        ("::2", ""),
+    ]
+    for (text, class) in cases {
+        let a = Ipv6Addr.parse(text) ?? return Err(testing.fail(text))
+        if not same_classes(&classes(Ipv6Addr, &a), &only(class)) { return Err(testing.fail(text)) }
+    }
+}
+
 test "socket addresses" {
-    var sb = StrBuf(64).new()
+    var sb = StrBuf(64).init()
     let a = SocketAddr.parse("127.0.0.1:8080") ?? return Err(testing.fail("v4"))
     testing.expect(a.port() == 8080 and a.is_ipv4() and a.is_loopback())?
     testing.expect(text_of(SocketAddr, &a, &mut sb) == "127.0.0.1:8080")?
@@ -1745,7 +1975,7 @@ test "long and odd inputs do not parse" {
 test "loopback Unix stream" {
     let n = netcap.make_net()
     errdefer netcap.retire_net(n)
-    var pb = StrBuf(80).new()
+    var pb = StrBuf(80).init()
     let _ = pb.print("charmi-net-unix-test-{}.sock", process.id())
     let sock = pb.as_str().as_bytes()
     errdefer var l = UnixListener.bind(&n, sock)?

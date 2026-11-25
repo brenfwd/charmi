@@ -24,7 +24,14 @@ COORD = os.path.join(ROOT, "tools", "coord")
 sys.path.insert(0, COORD)
 spec = importlib.util.spec_from_file_location("queue_runner", os.path.join(COORD, "queue_runner.py"))
 qr = importlib.util.module_from_spec(spec)
+sys.modules["queue_runner"] = qr  # fast_lane imports it by name: the same module, so the tests' patches reach it
 spec.loader.exec_module(qr)
+import fast_lane  # noqa: E402
+import lane_class  # noqa: E402
+import queue_stats  # noqa: E402
+
+REAL_CLASSIFY = lane_class.classify  # QueueRepo replaces it for the batch tests
+REAL_CLASHES_WITH = qr.clashes_with
 
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -47,12 +54,15 @@ class FakeSteps:
     """Preflight is red while a file `lint-bad` is in the tree, the spot checks while `spot-bad` is, the gate while
     `gate-bad` is; regen rewrites the goldens and commits them.  `fixes` are what the fixers do, one per wait."""
 
-    def __init__(self, worktree):
+    def __init__(self, worktree, master_ci_dir=""):
         self.worktree = worktree
         self.calls = []
         self.fixes = []
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
+        self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
+        self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
+        self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
     def has(self, name):
         return os.path.exists(os.path.join(self.worktree, name))
@@ -79,8 +89,14 @@ class FakeSteps:
         self.spot_tests = tests
         return not self.has("spot-bad"), "FAIL: test_spot"
 
+    def quick(self):
+        self.calls.append("quick")
+        return not self.has("quick-bad"), "FAIL: corpus quick"
+
     def gate(self):
         self.calls.append("gate")
+        if self.on_gate:
+            self.on_gate()
         together = self.has("pair-a") and self.has("pair-b")  # red only when both lanes are in
         return not (self.has("gate-bad") or together), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
 
@@ -105,11 +121,20 @@ class FakeSteps:
     def publish(self):
         self.calls.append("publish")
 
+    def kick_master_ci(self):
+        self.kicks += 1
+
+    def fix_drift(self, paths):
+        self.calls.append("fix_drift")
+        return self.regen()
+
     def candidate_seed(self):
         self.calls.append("candidate_seed")
 
 
-class TrainTest(unittest.TestCase):
+class QueueRepo:
+    """A bare origin, a clone with master, the queue directory and the runner's worktrees in a temporary directory."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -139,13 +164,27 @@ class TrainTest(unittest.TestCase):
         drivers.start()
         self.addCleanup(drivers.stop)
         self.worktree = qr.ensure_worktree(self.main)
-        self.steps = FakeSteps(self.worktree)
+        self.master_ci = os.path.join(self.top, "master-ci")
+        os.makedirs(self.master_ci)
+        self.steps = FakeSteps(self.worktree, self.master_ci)
+        self.fast_steps = FakeSteps(qr.ensure_worktree(self.main, fast_lane.FAST_LANE), self.master_ci)
         self.set_evict(False)  # the fixer path; the eviction tests turn it on
+        # Every lane of these tests would be fast (none touches charmc): the batch tests take them all as gated,
+        # the fast-path tests (FastPathTest) classify them for real.
+        self.patch(qr.lane_class, "classify", lambda *args: (lane_class.GATED, ["(test)"]))
+
+    def patch(self, target, name, value):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def set_evict(self, on):
-        patch = mock.patch.object(qr, "EVICT", on)
-        patch.start()
-        self.addCleanup(patch.stop)
+        """The hybrid model's batch (on): a red lane is evicted and a conflicting one set aside, both to
+        needs-author; off: the integration train of before it, where both wait for a fixer."""
+        self.patch(qr, "EVICT", on)
+        self.patch(qr, "CONFLICTS_TO_AUTHOR", on)
+        # the old train took every lane, clashing or not
+        self.patch(qr, "clashes_with", REAL_CLASHES_WITH if on else lambda worktree: lambda lane, other: False)
 
     def commit(self, branch, name, text, branch_from="master"):
         if branch_from:
@@ -159,16 +198,16 @@ class TrainTest(unittest.TestCase):
             git(self.main, "push", "-q", "-f", "origin", branch)
             git(self.main, "checkout", "-q", "master")
 
-    def add(self, lane, tests=""):
+    def add(self, lane, tests="", *flags):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = qr.main(["add", lane, "--no-start", "--no-smoke", *(["--tests", tests] if tests else [])])
+            code = qr.main(["add", lane, "--no-start", "--no-smoke", *flags, *(["--tests", tests] if tests else [])])
         return code, out.getvalue()
 
     def run_queue(self, once=False):
         args = type("Args", (), {"once": once, "idle": 0, "forever": False})()
         with contextlib.redirect_stdout(io.StringIO()):
-            return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None)
+            return qr.cmd_run(args, steps=self.steps, wait=lambda seconds: None, fast_steps=self.fast_steps)
 
     def fixer(self, *removed, merge=None, touch=None):
         """A fixer: on a branch from origin/integ, merges `merge` (keeping its side), removes files or adds the file
@@ -207,6 +246,8 @@ class TrainTest(unittest.TestCase):
         with open(os.path.join(qr.queue_dir(), "log"), encoding="utf-8") as f:
             return f.read()
 
+
+class TrainTest(QueueRepo, unittest.TestCase):
     def test_a_lanes_tests_edited_mid_train_are_the_ones_the_next_spot_checks_run(self):
         self.commit("a", "spot-bad", "x")
         self.add("a", "tests.unit.test_a")
@@ -271,7 +312,7 @@ class TrainTest(unittest.TestCase):
             self.assertIn("subcommand", out)
 
 
-    def test_every_pending_lane_is_merged_naively_and_lands_after_the_four_stages(self):
+    def test_a_batch_of_pending_lanes_is_merged_naively_and_lands_after_the_four_stages(self):
         for lane in "abcde":
             self.commit(lane, f"{lane}.txt", lane)
         self.add("a", "tests.unit.test_a")
@@ -285,13 +326,15 @@ class TrainTest(unittest.TestCase):
         # b's `-k x` to a's test_a too).
         self.assertEqual(self.steps.spot_tests, [["tests.unit.test_a"], ["tests.unit.test_b", "-k", "x"],
                                                  ["tests.unit.test_a", "-k", "x"]])
-        self.assertTrue(all(f"{lane}.txt" in self.master_files() for lane in "abcde"))
-        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "5")
+        self.assertTrue(all(f"{lane}.txt" in self.master_files() for lane in "abcd"))
+        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "4")
         self.assertEqual(git(self.main, "rev-parse", "origin/master"), git(self.main, "rev-parse", "origin/integ"))
-        self.assertEqual((self.lanes("landed"), self.lanes("pending"), self.lanes("train")), (list("abcde"), [], []))
-        for line in (" TRAIN 5 lane(s): a b c d e\n", " PASS preflight at ", " PASS full gate at "):
+        # at most MAX_BATCH (4) lanes: e waits for the next batch
+        self.assertEqual((self.lanes("landed"), self.lanes("pending"), self.lanes("train")), (list("abcd"), ["e"], []))
+        for line in (" TRAIN 4 lane(s): a b c d\n", " PASS preflight at ", " PASS full gate at "):
             self.assertIn(line, self.events())
-        self.assertRegex(self.events(), r" LANDED a b c d e at [0-9a-f]{7,}")
+        self.assertRegex(self.events(), r" LANDED a b c d at [0-9a-f]{7,}")
+        self.assertEqual(self.steps.kicks, 1)  # master-ci starts at once on the new trunk
 
     def test_a_conflict_only_in_generated_files_takes_a_side_and_is_regenerated(self):
         self.commit("a", GOLDENS, "a's goldens\n")
@@ -371,8 +414,17 @@ class TrainTest(unittest.TestCase):
             self.commit(lane, name, "x")
             self.add(lane)
         self.run_queue(once=True)
-        self.assertEqual((self.lanes("landed"), self.lanes("pending"), self.lanes("train")), (["a", "c"], ["b"], []))
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
         self.assertRegex(self.events(), r" EVICTED b full gate VERIFY full=1 bootstrap=0 \| FAIL: test_x ")
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR b EVICTED full gate ")
+        # the bisect is announced, and each probe named, so that its gates do not look like restarts of the batch
+        self.assertRegex(self.events(), r" BISECT full gate red at [0-9a-f]{7,} \(VERIFY full=1 bootstrap=0 \| FAIL: test_x\)"
+                                        r": probing 3 lane\(s\)")
+        self.assertIn(" PROBE full gate on master + nothing\n", self.events())
+        self.assertIn(" PROBE full gate on master + a b\n", self.events())
+        # the rest re-run only the red stage (and regen, which commits the merged tree's generated files)
+        after = self.steps.calls[self.steps.calls.index("gate") + 1:]
+        self.assertEqual([c for c in after if c in ("preflight", "regen", "spot", "gate")][-2:], ["regen", "gate"])
         self.assertNotIn("wait", self.steps.calls)
         self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
 
@@ -383,7 +435,7 @@ class TrainTest(unittest.TestCase):
             self.add(lane)
         self.run_queue(once=True)
         self.assertRegex(self.events(), r" EVICTED b full gate \(red only together with a\) ")
-        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["a", "m"], ["b"]))
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "m"], ["b"]))
         self.assertEqual(self.steps.kept, [self.steps.kept[0]])  # the red stage's logs were kept once, before probing
         self.assertGreater(self.steps.probe_count, 0)
 
@@ -393,8 +445,8 @@ class TrainTest(unittest.TestCase):
             self.commit(lane, name, "x")
             self.add(lane)
         self.run_queue(once=True)
-        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["b"], ["a", "c"]))
-        self.assertEqual(self.events().count(" EVICTED "), 2)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["b"], ["a", "c"]))
+        self.assertEqual(self.events().count("Z EVICTED "), 2)
 
     def test_an_evicted_lane_is_held_until_its_branch_moves_then_lands(self):
         self.set_evict(True)
@@ -403,7 +455,7 @@ class TrainTest(unittest.TestCase):
         self.add("a")
         self.add("b")
         self.run_queue(once=True)
-        self.assertEqual(self.lanes("pending"), ["a"])
+        self.assertEqual(self.lanes("needs-author"), ["a"])
         self.steps.calls.clear()
         self.run_queue(once=True)  # a's branch has not moved: no train
         self.assertEqual(self.steps.calls, [])
@@ -414,13 +466,54 @@ class TrainTest(unittest.TestCase):
         git(self.main, "checkout", "-q", "master")
         self.run_queue(once=True)
         self.assertEqual(self.lanes("landed"), ["a", "b"])
+        self.assertIn(" RETRY a ", self.events())
+
+    def test_a_manual_eviction_abandons_the_gate_and_merges_the_rest_again(self):
+        self.set_evict(True)
+        for lane, name in (("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        calls = []
+
+        def evict_b_in_the_gate():
+            calls.append(1)
+            if len(calls) == 1:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(qr.main(["evict", "b", "--reason", "slow"]), 0)
+                raise qr.EvictionRequested()
+
+        self.steps.on_gate = evict_b_in_the_gate
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
+        self.assertIn(" EVICTED b (manual: slow)\n", self.events())
+        self.assertEqual(len(calls), 2)  # the gate ran again on the remaining lanes
+        self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
+        self.assertEqual(os.listdir(qr.evict_dir()), [])
+
+    def test_evict_takes_a_pending_lane_to_needs_author_and_rm_removes_it(self):
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qr.main(["evict", "a", "--reason", "wrong"]), 0)
+            self.assertEqual((self.lanes("pending"), self.lanes("needs-author")), ([], ["a"]))
+            self.assertEqual(qr.main(["evict", "nope"]), 1)
+            self.assertEqual(qr.main(["rm", "a"]), 0)
+        self.assertEqual((self.lanes("needs-author"), self.lanes("removed")), ([], ["a"]))
+
+    def test_a_running_stage_is_killed_by_its_process_group_when_an_eviction_is_requested(self):
+        steps = qr.Steps(self.worktree)
+        self.patch(qr, "EVICT_POLL_SECONDS", 0.05)
+        with open(os.path.join(qr.evict_dir(), "x"), "w", encoding="utf-8") as f:
+            f.write("r\n")
+        with self.assertRaises(qr.EvictionRequested):
+            steps.sh("probe", "sh", "-c", "sleep 600 & wait", write_log=False)
 
     def test_a_single_red_lane_is_evicted_and_nothing_lands(self):
         self.set_evict(True)
         self.commit("a", "lint-bad", "x")
         self.add("a")
         self.run_queue(once=True)
-        self.assertEqual((self.lanes("pending"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
+        self.assertEqual((self.lanes("needs-author"), self.lanes("landed"), self.lanes("train")), (["a"], [], []))
         self.assertNotIn("lint-bad", self.master_files())
 
     def test_a_red_that_is_not_one_lanes_goes_to_the_fixer(self):
@@ -585,6 +678,40 @@ class TrainTest(unittest.TestCase):
         self.assertEqual(qr.matched_tests(self.worktree, E()), ["real", "tests.unit.test_a"])
         self.assertIn(" NOTE a: --tests target(s) matching no test, not run: -k typo, std.none", self.events())
 
+    def test_add_refuses_a_test_file_missing_on_the_tip_and_the_train_drops_one_the_merge_removed(self):
+        self.commit("a", "tests/real.charmi", "test")
+        code, out = self.add("a", "tests/real.charmi tests/gone.charmi")
+        self.assertEqual(code, 2)
+        self.assertIn("do not exist on a", out)
+        self.assertIn("tests/gone.charmi", out)
+        self.assertEqual(self.add("a", "-k gone/x tests/real.charmi")[0], 0)
+
+        class E:
+            lane, tests = "a", "std.x tests/real.charmi tests/gone.charmi"
+        os.makedirs(os.path.join(self.worktree, "tests"), exist_ok=True)
+        with open(os.path.join(self.worktree, "tests", "real.charmi"), "w", encoding="utf-8"):
+            pass
+        with mock.patch.object(qr.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="")):
+            self.assertEqual(qr.matched_tests(self.worktree, E()), ["std.x", "tests/real.charmi"])
+        self.assertIn(" WARN a: --tests file(s) not in the merged tree, not run: tests/gone.charmi", self.events())
+
+    def test_evicting_a_lane_keeps_the_fixers_merges_of_the_other_lanes(self):
+        self.set_evict(True)
+        self.patch(qr, "CONFLICTS_TO_AUTHOR", False)  # the conflict waits for a fixer
+        self.patch(qr, "clashes_with", lambda worktree: lambda lane, other: False)
+        self.commit("a", "base.txt", "a's version\n")
+        self.commit("b", "base.txt", "b's version\n")  # conflicts with a: the fixer resolves it
+        self.commit("c", "spot-bad", "x")  # the culprit
+        for lane in "abc":
+            self.add(lane)
+        self.steps.fixes = [self.fixer(merge="b")]
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author")), (["a", "b"], ["c"]))
+        self.assertIn(" KEPT the fixer's resolution of b ", self.events())
+        self.assertNotIn(" CONFLICT b: not merged", self.events().split("EVICTED")[1])
+        self.assertEqual(self.master_text("base.txt"), "b's version")
+        self.assertNotIn("spot-bad", self.master_files())
+
     def entry_data(self, lane):
         (name,) = [n for n in os.listdir(qr.state("pending")) if n.endswith(f"-{lane}.json")]
         with open(os.path.join(qr.state("pending"), name), encoding="utf-8") as f:
@@ -625,17 +752,23 @@ class TrainTest(unittest.TestCase):
         self.assertEqual((code, self.entry_data("b")["clashes"]), (0, {}))
         self.assertNotIn("WARNING", out)
 
-    def run_add_smoke(self, exit_code, flags=()):
-        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code."""
+    def run_add_smoke(self, exit_code, flags=(), machost=False):
+        """`add --smoke` in a checkout of lane a, ci.sh replaced by a stand-in that exits with exit_code; machost
+        usable or not (never probed), its `./x remote` run answering remote_code."""
         real_run = subprocess.run
+        self.remote_cmd = None
 
         def run(cmd, *rest, **kw):
+            if cmd[0].endswith("/x") and cmd[1:2] == ["remote"]:
+                self.remote_cmd = cmd
+                return mock.Mock(returncode=self.remote_code)
             if cmd[0] == "./x":
                 self.smoke_cmd = cmd
                 return mock.Mock(returncode=exit_code)
             return real_run(cmd, *rest, **kw)
         out = io.StringIO()
-        with mock.patch.object(qr.subprocess, "run", run), contextlib.chdir(self.main), \
+        with mock.patch.object(qr.subprocess, "run", run), mock.patch.object(qr, "machost_usable", lambda: machost), \
+                contextlib.chdir(self.main), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             return qr.main(["add", "a", "--no-start", *flags, "--tests", "std.x"])
 
@@ -643,30 +776,52 @@ class TrainTest(unittest.TestCase):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         self.addCleanup(git, self.main, "checkout", "-q", "master")
-        self.assertEqual(self.run_add_smoke(1), 1)
+        self.assertEqual(self.run_add_smoke(1, ["--smoke"]), 1)
         self.assertEqual(self.lanes("pending"), [])
-        self.assertEqual(self.run_add_smoke(0), 0)
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"]), 0)
         self.assertEqual(self.lanes("pending"), ["a"])
         self.assertIn("GATE_TESTS=std.x", self.smoke_cmd)
         self.assertTrue(self.entry_data("a")["smoke"])
 
-    def test_no_smoke_skips_it_and_the_default_runs_it(self):
+    remote_code = 0
+
+    def test_smoke_runs_the_lane_tests_on_machost_when_usable(self):
+        self.commit("a", "a.txt", "a\n")
+        git(self.main, "checkout", "-q", "a")
+        self.addCleanup(git, self.main, "checkout", "-q", "master")
+        self.remote_code = 1
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 1)  # red there: not queued, ci.sh not run
+        self.assertEqual(self.remote_cmd[1:], ["remote", "q", "test", "std.x"])
+        self.remote_code = 0
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"], machost=True), 0)
+        self.assertIn("GATE_TESTS=", self.smoke_cmd)  # the local smoke no longer runs them
+        self.assertNotIn("GATE_TESTS=std.x", self.smoke_cmd)
+
+    def test_smoke_is_opt_in(self):
         self.commit("a", "a.txt", "a\n")
         git(self.main, "checkout", "-q", "a")
         self.addCleanup(git, self.main, "checkout", "-q", "master")
         self.smoke_cmd = None
-        self.assertEqual(self.run_add_smoke(1, ["--no-smoke"]), 0)  # a red smoke would have refused it
+        self.assertEqual(self.run_add_smoke(1), 0)  # a red smoke would have refused it
         self.assertIsNone(self.smoke_cmd)
         self.assertFalse(self.entry_data("a")["smoke"])
 
     def test_smoke_of_another_checkout_is_refused(self):
         self.commit("a", "a.txt", "a\n")  # this checkout's HEAD is master, not origin/a
-        self.assertEqual(self.run_add_smoke(0), 1)
+        self.assertEqual(self.run_add_smoke(0, ["--smoke"]), 1)
         self.assertEqual(self.lanes("pending"), [])
 
 
 class AddTestsCheckTest(unittest.TestCase):
     """`./x queue add --tests` takes test targets and `-k NAME`, not a command line."""
+
+    def test_corpus_shorthand_names_and_modules_are_not_missing_files(self):
+        present = {"tests/run/web_live_follow.charmi", "tests/reject/x.charmi", "tests/run/y.charmi"}
+        exists = present.__contains__
+        tests = "run/web_live_follow reject/x std.http tests.unit.test_x -k run/nope -k a/b tests/run/y.charmi"
+        self.assertEqual(qr.missing_test_files(tests, exists), [])
+        self.assertEqual(qr.missing_test_files("run/gone tests/run/gone.charmi reject/x", exists),
+                         ["run/gone", "tests/run/gone.charmi"])
 
     def test_a_command_line_is_refused_naming_its_words(self):
         self.assertEqual(qr.bad_test_words("uv run python -m unittest tests.unit.test_cache_entry"),
@@ -1028,6 +1183,7 @@ class RobustnessTest(unittest.TestCase):
             sys.path.remove(os.path.join(ROOT, "tools"))
         self.assertTrue(callable(build.unmatched_targets))
 
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs /proc (is_process_of is true without it)")
     def test_a_publish_pid_of_another_process_is_not_a_running_publish(self):
         self.assertFalse(qr.is_publish_process(os.getpid()))
         child = subprocess.Popen(["sh", "-c", "echo up; sleep 30; :", "publish_o2.sh"], stdout=subprocess.PIPE)
@@ -1045,6 +1201,15 @@ class RobustnessTest(unittest.TestCase):
         finally:
             sys.path.remove(os.path.join(ROOT, "tests"))
         self.assertNotIn("--no-fork", rt.build_arg_parser().format_help())
+
+
+class SmokeRoutingTests(unittest.TestCase):
+    def test_lane_tests_go_to_machost_when_usable(self) -> None:
+        self.assertEqual(qr.smoke_plan("std.json tests.unit.test_x", True), (True, ""))
+
+    def test_everything_local_when_machost_is_down_or_no_tests(self) -> None:
+        self.assertEqual(qr.smoke_plan("std.json", False), (False, "std.json"))
+        self.assertEqual(qr.smoke_plan("  ", True), (False, "  "))
 
 
 if __name__ == "__main__":
@@ -1164,32 +1329,54 @@ class QueueDirGuardTest(unittest.TestCase):
             self.assertEqual(qr.queue_dir(), "/some/temp")
 
 
-class PickTrainTest(unittest.TestCase):
-    """A train: the 8 oldest lanes; a quiet lane rides alone and never joins others."""
+class PickBatchTest(unittest.TestCase):
+    """A gated batch: the 4 oldest gated lanes that do not clash with one already chosen; a priority lane, or a quiet
+    oldest one, rides alone; fast lanes are never in a batch."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     @staticmethod
     def lanes(*names):
-        return [types.SimpleNamespace(lane=n.rstrip("!"), quiet=n.endswith("!")) for n in names]
+        """`q!` quiet, `p^` priority, `f~` fast, `o*` optimistic."""
+        paths = {"~": lane_class.FAST, "*": lane_class.OPTIMISTIC}
+        return [types.SimpleNamespace(lane=n.rstrip("!^~*"), quiet=n.endswith("!"), priority=n.endswith("^"),
+                                      lane_path=paths.get(n[-1], lane_class.GATED)) for n in names]
 
-    def picked(self, *names):
-        return [e.lane for e in qr.pick_train(self.lanes(*names))]
+    def picked(self, *names, clashing=()):
+        pairs = {frozenset(pair) for pair in clashing}
+        return [e.lane for e in qr.pick_batch(self.lanes(*names), lambda a, b: frozenset((a.lane, b.lane)) in pairs)]
 
-    def test_at_most_eight_oldest_lanes(self):
-        names = [f"l{i}" for i in range(11)]
-        self.assertEqual(self.picked(*names), names[:qr.MAX_TRAIN])
-        self.assertEqual(qr.MAX_TRAIN, 8)
+    def test_at_most_four_oldest_gated_lanes(self):
+        names = [f"l{i}" for i in range(7)]
+        self.assertEqual(self.picked(*names), names[:qr.MAX_BATCH])
+        self.assertEqual(qr.MAX_BATCH, 4)
+        self.assertEqual(self.picked("f~", "a", "g~", "b"), ["a", "b"])
+        self.assertEqual(self.picked("o*", "a"), ["a"])  # an optimistic lane lands alone too
+
+    def test_a_lane_that_clashes_with_a_chosen_one_waits_for_the_next_batch(self):
+        self.assertEqual(self.picked("a", "b", "c", "d", "e", clashing=[("a", "c")]), ["a", "b", "d", "e"])
+        self.assertEqual(self.picked("a", "b", "c", clashing=[("b", "c"), ("a", "b")]), ["a", "c"])
 
     def test_a_quiet_lane_rides_alone(self):
         self.assertEqual(self.picked("q!", "a", "b"), ["q"])
-        self.assertEqual(self.picked("a", "q!", "b"), ["a", "b"])  # the quiet one gets its own, next train
+        self.assertEqual(self.picked("a", "q!", "b"), ["a", "b"])  # the quiet one gets its own, next batch
         self.assertEqual(self.picked("q!"), ["q"])
         self.assertEqual(self.picked(), [])
 
-    def test_add_quiet_is_recorded(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CHARMI_QUEUE_DIR": tmp}):
-            path = os.path.join(qr.state("pending"), "1-q.json")
-            qr.write_entry(path, {"lane": "q", "quiet": True})
-            self.assertTrue(qr.Entry(path).quiet)
+    def test_a_priority_lane_goes_first_alone(self):
+        self.assertEqual(self.picked("a", "b", "p^", "c"), ["p"])
+        self.assertEqual(self.picked("q!", "p^"), ["p"])
+
+    def test_add_quiet_and_priority_are_recorded(self):
+        path = os.path.join(qr.state("pending"), "1-q.json")
+        qr.write_entry(path, {"lane": "q", "quiet": True, "priority": True, "path": "fast"})
+        entry = qr.Entry(path)
+        self.assertEqual((entry.quiet, entry.priority, entry.lane_path), (True, True, "fast"))
 
 
 class WaitForWorkTest(unittest.TestCase):
@@ -1206,3 +1393,370 @@ class WaitForWorkTest(unittest.TestCase):
                     qr.wait_for_work(0.0)
                 after = len(os.listdir("/proc/self/fd"))
         self.assertEqual(after, before)
+
+
+class ClassifyTest(QueueRepo, unittest.TestCase):
+    """lane_class: gated when the lane touches charmc/, bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or
+    a std module charmc imports (through other std modules too), computed from charmc's imports and cached."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("master", "charmc/src/main.charmi", "import std.a\n", branch_from=None)
+        self.commit("master", "std/a.charmi", "import std.b.inner\n", branch_from=None)
+        self.commit("master", "std/b/inner.charmi", "// imported through std.a\n", branch_from=None)
+        self.commit("master", "std/web.charmi", "// charmc never imports it\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.cache = os.path.join(self.top, "cache")
+
+    def classified(self, path):
+        self.commit("lane", path, "changed\n")
+        git(self.main, "fetch", "-q", "origin")
+        return REAL_CLASSIFY(self.main, "origin/master", "origin/lane", self.cache)
+
+    def test_charmc_and_its_build_are_gated(self):
+        for path in ("charmc/src/x.charmi", "bootstrap/wasm.c", "ci.sh", "tests/charmc/golden.py",
+                     "third_party/deps.toml"):
+            self.assertEqual(self.classified(path), (lane_class.GATED, [path]), path)
+
+    def test_the_std_modules_charmc_imports_are_gated_and_the_others_fast(self):
+        self.assertEqual(self.classified("std/b/inner.charmi")[0], lane_class.GATED)
+        self.assertEqual(self.classified("std/b/data.txt")[0], lane_class.GATED)  # beside a module of charmc's
+        self.assertEqual(self.classified("std/web.charmi"), (lane_class.FAST, []))
+        self.assertEqual(self.classified("docs/x.md"), (lane_class.FAST, []))
+        self.assertEqual(self.classified("tools/coord/queue_runner.py"), (lane_class.FAST, []))
+
+    def test_the_std_set_is_cached_by_the_trees_of_charmc_and_std(self):
+        self.classified("docs/x.md")
+        with mock.patch.object(lane_class, "charmc_std_modules", side_effect=AssertionError("not cached")):
+            self.classified("docs/y.md")
+        with open(os.path.join(self.cache, lane_class.CACHE_FILE), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["modules"], ["std/a.charmi", "std/b/inner.charmi"])
+        self.commit("master", "charmc/src/main.charmi", "import std.a\nimport std.web\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.assertEqual(self.classified("std/web.charmi")[0], lane_class.GATED)  # a new key: computed again
+
+    def test_charmc_changes_in_the_optimistic_table_are_optimistic(self):
+        self.assertEqual(self.classified("charmc/src/lsp/server.charmi"), (lane_class.OPTIMISTIC, ["lsp"]))
+        self.assertEqual(self.classified("charmc/src/sema/closures_diag.charmi"),
+                         (lane_class.OPTIMISTIC, ["diagnostics"]))
+        self.assertEqual(self.classified("charmc/src/backend/codegen.charmi")[0], lane_class.GATED)
+
+    def test_a_demoted_category_is_gated(self):
+        os.makedirs(self.cache)
+        with open(os.path.join(self.cache, lane_class.QUEUE_LOG), "w", encoding="utf-8") as f:
+            f.write("2026-11-25T10:00:00Z DEMOTED lsp (2 of its last 10 optimistic landings reverted)\n")
+        self.assertEqual(self.classified("charmc/src/lsp/server.charmi"),
+                         (lane_class.GATED, ["(category lsp demoted: ./x queue stats)"]))
+        self.assertEqual(self.classified("docs/x.md")[0], lane_class.FAST)  # a demotion gates its category alone
+
+    def test_add_records_the_class_and_list_shows_it(self):
+        self.patch(qr.lane_class, "classify", REAL_CLASSIFY)
+        self.commit("f", "docs/x.md", "x\n")
+        self.commit("g", "charmc/src/y.charmi", "y\n")
+        self.add("f")
+        self.add("g", "", "--priority")
+        self.assertRegex(self.events(), r" ADDED f tip=\w+ path=fast\n")
+        self.assertRegex(self.events(), r" ADDED g tip=\w+ path=gated priority\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            qr.main(["list"])
+        self.assertIn("pending 2: f(fast) g(gated,priority)", out.getvalue())
+
+
+class OptimisticTableTest(unittest.TestCase):
+    """lane_class's optimistic table: which charmc paths land without the full gate, and the small-change limit."""
+
+    def test_the_categories_of_the_table(self):
+        for path, category in (("charmc/src/diagnostics/render.charmi", "diagnostics"),
+                               ("charmc/src/explain.charmi", "diagnostics"),
+                               ("charmc/src/codes.charmi", "diagnostics"),
+                               ("charmc/src/sema/methods_report.charmi", "diagnostics"),
+                               ("charmc/src/sema/coerce_help.charmi", "diagnostics"),
+                               ("charmc/src/lsp/features_hover.charmi", "lsp"),
+                               ("charmc/src/fmt/printer.charmi", "fmt"),
+                               ("charmc/src/tools/fix/typed.charmi", "tools"),
+                               ("charmc/src/cli/flags.charmi", "cli"),
+                               ("charmc/src/usage.charmi", "cli"),
+                               ("charmc/tests/goldens/a.txt", "tests"),
+                               ("tests/charmc/test_fmt_charmc.py", "tests"),
+                               ("charmc/src/sema/stmts.charmi", lane_class.SMALL),
+                               ("charmc/src/checkers/ranges.charmi", lane_class.SMALL)):
+            self.assertEqual(lane_class.optimistic_category(path), category, path)
+
+    def test_the_core_is_never_optimistic(self):
+        for path in ("charmc/src/backend/codegen.charmi", "charmc/src/middle/lower.charmi",
+                     "charmc/src/build/driver.charmi", "charmc/src/main.charmi", "charmc/src/frontend/parser.charmi",
+                     "charmc/src/sema/types.charmi", "charmc/src/sema/coerce.charmi", "charmc/src/sema/ct/eval.charmi",
+                     "charmc/src/sema/generics.charmi", "charmc/src/sema/hir.charmi", "charmc/src/sema/state.charmi",
+                     "charmc/src/checkers/borrow.charmi", "charmc/src/support/hash.charmi", "charmc/charmi.toml",
+                     "tests/charmc/wasm_build.py", "tests/charmc/golden.py", "bootstrap/wasm.c", "ci.sh",
+                     "third_party/deps.toml"):
+            self.assertEqual(lane_class.optimistic_category(path), "", path)
+            self.assertEqual(lane_class.decide([path], {path: 1}, set())[0], lane_class.GATED, path)
+
+    def test_a_small_change_is_optimistic_and_a_larger_one_gated(self):
+        files = [f"charmc/src/sema/s{i}.charmi" for i in range(lane_class.SMALL_FILES + 1)]
+        self.assertEqual(lane_class.decide(files[:1], {files[0]: lane_class.SMALL_LINES}, set()),
+                         (lane_class.OPTIMISTIC, [lane_class.SMALL]))
+        self.assertEqual(lane_class.decide(files[:1], {files[0]: lane_class.SMALL_LINES + 1}, set())[0], lane_class.GATED)
+        self.assertEqual(lane_class.decide(files, {f: 1 for f in files}, set())[0], lane_class.GATED)
+        lsp = "charmc/src/lsp/server.charmi"  # a large change in a table category does not count towards the limit
+        self.assertEqual(lane_class.decide([lsp, files[0]], {lsp: 900, files[0]: 5}, set()),
+                         (lane_class.OPTIMISTIC, ["lsp", lane_class.SMALL]))
+
+    def test_one_core_path_gates_the_lane(self):
+        paths = ["charmc/src/lsp/server.charmi", "charmc/src/backend/codegen.charmi"]
+        self.assertEqual(lane_class.decide(paths, {}, set()), (lane_class.GATED, paths[1:]))
+        self.assertEqual(lane_class.decide([], {}, {"lsp"}), (lane_class.FAST, []))
+
+
+class FastPathTest(QueueRepo, unittest.TestCase):
+    """A fast lane lands on its own: merged onto master (--no-ff), drift folded in, preflight and its tests, pushed;
+    master-ci is started; a master-ci RED that names its merge reverts it and holds the lane for its author."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(qr.lane_class, "classify", REAL_CLASSIFY)
+
+    def verdict(self, line):
+        with open(os.path.join(self.master_ci, "latest"), "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+
+    def first_parent_subjects(self):
+        git(self.main, "fetch", "-q", "origin")
+        return git(self.main, "log", "--first-parent", "--format=%s", "origin/master").splitlines()
+
+    def test_a_fast_lane_lands_alone_with_its_drift_and_starts_master_ci(self):
+        self.commit("f", "docs.txt", "docs\n")  # FakeSteps.regen rewrites GOLDENS: drift the path commits
+        self.add("f", "tests.unit.test_f")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["f"])
+        self.assertRegex(self.events(), r" LANDED f at [0-9a-f]{9} \(fast, \d+ s\)")
+        self.assertEqual(self.fast_steps.calls, ["fix_drift", "regen", "preflight", "spot"])
+        self.assertEqual(self.fast_steps.spot_tests, [["tests.unit.test_f"]])
+        self.assertEqual(self.steps.calls, [])  # no batch, no gate
+        self.assertEqual(self.fast_steps.kicks, 1)
+        self.assertEqual(self.first_parent_subjects()[0], "Merge origin/f (fast lane)")  # one commit, drift in it
+        self.assertEqual(self.master_text(GOLDENS), "regenerated")
+        self.assertEqual(git(self.main, "rev-list", "--count", "--merges", "origin/master"), "1")
+
+    def test_a_master_ci_red_naming_the_merge_reverts_it_and_the_fixed_lane_lands_again(self):
+        self.commit("f", "docs.txt", "docs\n")
+        self.add("f")
+        self.run_queue(once=True)
+        merge = git(self.main, "rev-parse", "origin/master")
+        self.verdict(f"{merge} GREEN")
+        self.run_queue(once=True)
+        self.assertIn(f" TRUNK GREEN {merge[:9]}\n", self.events())
+        self.verdict(f"{merge} RED corpus culprit {merge}")
+        self.run_queue(once=True)
+        self.assertRegex(self.events(), rf" REVERTED f {merge[:9]} master-ci RED corpus at {merge[:9]} \(revert \w+\)")
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR f REVERTED master-ci RED corpus ")
+        self.assertEqual(self.lanes("needs-author"), ["f"])
+        self.assertNotIn("docs.txt", self.master_files())
+        self.assertTrue(self.first_parent_subjects()[0].startswith("Revert fast lane f: master-ci RED corpus"))
+        self.run_queue(once=True)  # the same verdict again: acted on once
+        self.assertEqual(self.events().count(" REVERTED f "), 1)
+        self.assertEqual(self.lanes("needs-author"), ["f"])  # held: its branch has not moved
+        self.commit("f", "fix.txt", "fix\n", branch_from="origin/f")
+        self.run_queue(once=True)
+        self.assertIn(" RETRY f ", self.events())
+        self.assertTrue({"docs.txt", "fix.txt"} <= set(self.master_files()))  # the reverted work is back
+        self.assertEqual(self.fast_steps.kicks, 3)  # each landing and the revert
+
+    def test_an_optimistic_lane_lands_alone_after_the_quick_tier(self):
+        self.commit("o", "charmc/src/lsp/server.charmi", "x\n")
+        self.add("o", "tests.unit.test_o")
+        self.assertRegex(self.events(), r" ADDED o tip=\w+ path=optimistic ")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["o"])
+        self.assertRegex(self.events(), r" LANDED o at [0-9a-f]{9} \(optimistic, \d+ s\) categories=lsp\n")
+        self.assertEqual(self.fast_steps.calls, ["fix_drift", "regen", "preflight", "spot", "quick"])
+        self.assertEqual(self.steps.calls, [])  # no batch, no full gate
+        self.assertEqual(self.first_parent_subjects()[0], "Merge origin/o (optimistic lane)")
+
+    def test_a_red_quick_tier_holds_the_optimistic_lane(self):
+        self.commit("o", "charmc/src/lsp/server.charmi", "x\n")
+        self.commit("o", "quick-bad", "x", branch_from="origin/o")
+        self.add("o")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("needs-author"), ["o"])
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR o FAST-RED quick tier: FAIL: corpus quick")
+
+    def test_reverts_demote_the_category_and_its_next_lane_is_gated(self):
+        reverted = []
+        for lane in ("o1", "o2"):
+            self.commit(lane, f"charmc/src/lsp/{lane}.charmi", "x\n")
+            self.add(lane)
+            self.run_queue(once=True)
+            merge = git(self.main, "rev-parse", "origin/master")
+            self.verdict(f"{merge} RED corpus culprit {merge}")
+            self.run_queue(once=True)
+            reverted.append(lane)
+            self.assertEqual(self.lanes("needs-author"), reverted)
+        self.assertEqual(self.events().count(" DEMOTED "), 1)
+        self.assertRegex(self.events(), r" DEMOTED lsp \(2 of its last 10 optimistic landings reverted\)")
+        self.assertTrue(self.first_parent_subjects()[0].startswith("Revert optimistic lane o2: "))
+        self.commit("o3", "charmc/src/lsp/o3.charmi", "x\n")
+        self.add("o3")
+        self.assertRegex(self.events(), r" ADDED o3 tip=\w+ path=gated")
+        self.assertEqual(qr.main(["promote", "lsp"]), 0)
+        self.assertIn(" PROMOTED lsp (by hand)\n", self.events())
+        self.assertEqual(qr.classify_entry(self.main, "o3", git(self.main, "rev-parse", "origin/o3")), lane_class.OPTIMISTIC)
+
+    def test_a_culprit_that_is_not_a_fast_lane_is_left_to_a_fixer(self):
+        self.verdict(f"{git(self.main, 'rev-parse', 'master')} RED corpus culprit {git(self.main, 'rev-parse', 'master')}")
+        self.run_queue(once=True)
+        self.assertIn("is not a fast lane's merge: a fixer fixes origin/master", self.events())
+        self.assertNotIn(" REVERTED ", self.events())
+
+    def test_a_red_check_or_a_conflict_holds_the_lane_for_its_author(self):
+        self.commit("r", "lint-bad", "x")
+        self.commit("c", "base.txt", "c's version\n")
+        self.commit("master", "base.txt", "master moved\n", branch_from=None)
+        git(self.main, "push", "-q", "origin", "master")
+        self.add("r")
+        self.add("c")
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("needs-author"), ["c", "r"])
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR r FAST-RED preflight: lint: duplicate code X0201 ")
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR c CONFLICT with origin/master: base.txt ")
+        self.assertNotIn("lint-bad", self.master_files())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            qr.main(["list"])
+        self.assertIn("needs-author: r FAST-RED", out.getvalue())
+
+    def test_a_priority_lane_lands_first_and_a_lane_that_became_gated_is_reclassified(self):
+        self.commit("a", "a.txt", "a\n")
+        self.commit("p", "p.txt", "p\n")
+        self.commit("g", "g.txt", "g\n")
+        self.add("a")
+        self.add("p", "", "--priority")
+        self.add("g")
+        self.commit("g", "charmc/src/g.charmi", "g\n", branch_from="origin/g")  # pushed after its add
+        self.patch(qr, "next_train", lambda worktree, steps: [])  # the batch path is not under test here
+        self.run_queue(once=True)
+        landed = [line.split()[2] for line in self.events().splitlines() if " LANDED " in line]
+        self.assertEqual(landed, ["p", "a"])
+        self.assertIn(" RECLASSIFIED g gated ", self.events())
+        self.assertEqual(qr.pending()[0].lane_path, qr.GATED)
+
+
+class GatedBatchTest(QueueRepo, unittest.TestCase):
+    """The gated path with the hybrid model's rules: clashing lanes wait for the next batch, a lane that conflicts
+    with master goes to needs-author, a priority lane rides first and alone."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_evict(True)
+
+    def test_a_clash_waits_for_the_next_batch_and_a_conflict_with_master_goes_to_its_author(self):
+        self.commit("a", "shared.txt", "a\n")
+        self.commit("b", "shared.txt", "b\n")
+        self.commit("c", "c.txt", "c\n")
+        for lane in "abc":
+            self.add(lane)
+        self.run_queue(once=True)
+        self.assertIn(" CLASH-DEFERRED b (conflicts with a of this batch", self.events())
+        self.assertIn(" TRAIN 2 lane(s): a c\n", self.events())
+        self.assertEqual((self.lanes("landed"), self.lanes("pending")), (["a", "c"], ["b"]))
+        self.run_queue(once=True)  # b now conflicts with master itself
+        self.assertRegex(self.events(), r" NEEDS-AUTHOR b CONFLICT with origin/master: shared.txt ")
+        self.assertEqual(self.lanes("needs-author"), ["b"])
+        self.assertNotIn("wait", self.steps.calls)  # no fixer in the normal path
+
+    def test_a_priority_lane_rides_first_and_alone(self):
+        for lane in "abp":
+            self.commit(lane, f"{lane}.txt", lane)
+        self.add("a")
+        self.add("b")
+        self.add("p", "", "--priority")
+        self.run_queue(once=True)
+        self.assertIn(" TRAIN 1 lane(s): p\n", self.events())
+        self.assertEqual(self.lanes("landed"), ["p"])
+
+    def test_the_runner_takes_over_the_state_of_before_the_hybrid_model(self):
+        for lane in "abc":
+            self.commit(lane, f"{lane}.txt", lane)
+        qr.write_entry(os.path.join(qr.state("train"), "1-a.json"), {"lane": "a", "tests": ""})
+        qr.write_entry(os.path.join(qr.state("pending"), "2-b.json"), {"lane": "b", "tests": ""})
+        tip = git(self.main, "rev-parse", "origin/c")
+        qr.write_entry(os.path.join(qr.state("pending"), "3-c.json"), {"lane": "c", "tests": "", "evicted_at": tip})
+        git(self.main, "push", "-q", "origin", "origin/b:refs/heads/integ")  # the old train's integ
+        qr.migrate(self.worktree)
+        self.assertIn(" REBATCHED a ", self.events())
+        self.assertEqual((self.lanes("pending"), self.lanes("train"), self.lanes("needs-author")), (["a", "b"], [], ["c"]))
+        self.assertTrue(all(e.lane_path == qr.GATED for e in qr.pending()))
+        self.run_queue(once=True)
+        self.assertEqual(self.lanes("landed"), ["a", "b"])
+
+
+class StatsTest(unittest.TestCase):
+    """./x queue stats: queue-to-land per path, trunk red hours split per UTC day, reverts and evictions."""
+
+    LOG = """2026-11-25T10:00:00Z ADDED f tip=1 path=fast
+2026-11-25T10:00:00Z ADDED g tip=2 path=gated TESTS="x"
+2026-11-25T10:00:00Z ADDED old tip=3
+2026-11-25T10:00:00Z ADDED o tip=4 path=optimistic
+2026-11-25T10:30:00Z LANDED f at abc (fast, 1800 s)
+2026-11-25T11:00:00Z LANDED o at bcd (optimistic, 600 s) categories=lsp
+2026-11-25T12:00:00Z LANDED g old at def (900 s)
+2026-11-25T23:00:00Z TRUNK RED abc corpus culprit abc
+2026-11-25T23:10:00Z REVERTED f abc master-ci RED corpus at abc (revert 9)
+2026-11-25T23:10:00Z NEEDS-AUTHOR f REVERTED master-ci RED corpus
+2026-11-26T01:00:00Z TRUNK GREEN 9
+2026-11-26T02:00:00Z EVICTED g full gate FAIL
+2026-11-26T02:00:00Z NEEDS-AUTHOR g EVICTED full gate
+2026-11-26T03:00:00Z NEEDS-AUTHOR h CONFLICT with origin/master: x
+2026-11-26T04:00:00Z LANDED x (already on master)
+"""
+
+    def test_the_numbers_of_a_log(self):
+        numbers = queue_stats.collect(self.LOG.splitlines())
+        self.assertEqual(numbers["latency"], {"fast": [0.5], "optimistic": [1.0], "gated": [2.0, 2.0]})
+        self.assertEqual({day: round(h, 2) for day, h in numbers["red"].items()}, {"2026-11-25": 1.0, "2026-11-26": 1.0})
+        self.assertEqual(dict(numbers["reverts"]), {"2026-11-25": 1})
+        self.assertEqual(dict(numbers["evictions"]), {"2026-11-26": 2})
+
+    def test_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "log")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.LOG)
+            out = io.StringIO()
+            self.assertEqual(queue_stats.report(path, out=out), 0)
+        self.assertIn("fast       queue-to-land: 1 lanes, median 0.50 h, p90 0.50 h, 1 reverted (100%)", out.getvalue())
+        self.assertIn("optimistic queue-to-land: 1 lanes, median 1.00 h, p90 1.00 h, 0 reverted (0%)", out.getvalue())
+        self.assertIn("optimistic lsp: 1 landed, 0 reverted (0%); last 1: 0 reverted", out.getvalue())
+        self.assertIn("optimistic demoted: none", out.getvalue())
+        self.assertIn("2026-11-25     1    1     2    1.0        1          0", out.getvalue())
+
+    def optimistic_log(self, outcomes, category="lsp"):
+        """A log of optimistic landings of `category`, each reverted where `outcomes` says True."""
+        lines = []
+        for i, reverted in enumerate(outcomes):
+            lines.append(f"2026-11-25T10:00:{i:02}Z LANDED l{i} at s{i} (optimistic, 60 s) categories={category},tests")
+            if reverted:
+                lines.append(f"2026-11-25T10:00:{i:02}Z REVERTED l{i} s{i} master-ci RED corpus at s{i} (revert r{i})")
+        return lines
+
+    def test_two_reverts_in_the_last_ten_landings_demote_the_category(self):
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True])), [])  # 1 of 10: within the limit
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True, False, True])), [("lsp", 2), ("tests", 2)])
+        # the first revert has left the window of the last 10
+        self.assertEqual(queue_stats.to_demote(self.optimistic_log([True] + [False] * 9 + [True])), [])
+        lines = self.optimistic_log([True, True]) + ["2026-11-25T11:00:00Z DEMOTED lsp (2 of ...)"]
+        self.assertEqual(queue_stats.demoted(lines), {"lsp"})
+        self.assertEqual(queue_stats.to_demote(lines), [("tests", 2)])  # lsp is demoted already
+        lines += ["2026-11-25T12:00:00Z PROMOTED lsp (by hand)"]
+        self.assertEqual(queue_stats.demoted(lines), set())
+        self.assertEqual(queue_stats.to_demote(lines), [("tests", 2)])  # a fresh window for lsp
+
+    def test_a_revert_counts_against_the_last_landing_only(self):
+        lines = self.optimistic_log([False]) + [
+            "2026-11-25T11:00:00Z LANDED l0 at x (fast, 5 s)",
+            "2026-11-25T11:05:00Z REVERTED l0 x master-ci RED corpus at x (revert y)"]
+        history, _ = queue_stats.optimistic_history(lines)
+        self.assertEqual(history["lsp"], [["l0", False]])  # the revert was of its fast landing
+        self.assertEqual(queue_stats.collect(lines)["reverts_by_path"], {"fast": 1})

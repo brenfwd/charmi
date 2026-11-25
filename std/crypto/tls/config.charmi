@@ -22,6 +22,7 @@ import std.crypto.tls.error.FileCause
 import std.crypto.tls.error.FileFailure
 import std.crypto.tls.error.PemFile
 import std.crypto.tls.error.TlsError
+import std.crypto.tls.pin.Pin
 import std.crypto.tls.session.Session
 import std.crypto.tls.stream.Stream
 import std.crypto.tls.types
@@ -200,6 +201,7 @@ pub const ClientConfig = @send(true) @sync(true) linear struct {
             max: Version.Tls13,
             verify: true,
             verifier: None,
+            pin: None,
             cache: 0,
             failed: None,
         }
@@ -249,6 +251,7 @@ pub const ClientBuilder = linear struct {
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    pin: ?Pin,
     cache: usize,
     failed: ?CryptoError,
 
@@ -309,6 +312,16 @@ pub const ClientBuilder = linear struct {
         b
     }
 
+    /// Trust exactly the server whose leaf certificate (or public key) has this SHA-256, and no other: for a
+    /// device with a self-signed certificate (a printer's `ipps://`).  The pin replaces the roots and the host
+    /// name check; the handshake still proves the server holds the pinned certificate's key.  A server with
+    /// another certificate fails with `TlsError.PinMismatch`.
+    pub fn trust_pinned(self: Self, pinned: Pin) ClientBuilder {
+        var b = self
+        b.pin = Some(pinned)
+        b
+    }
+
     /// The doorway to turning verification off.  The name is the warning.
     pub fn insecure(self: Self) Insecure { Insecure { builder: self } }
 
@@ -323,10 +336,25 @@ pub const ClientBuilder = linear struct {
             max,
             verify,
             verifier,
+            pin,
             cache,
             failed,
         } = self
-        build_client(alloc, roots, identity, alpn, min, max, verify, verifier, cache, failed)
+        // A pin is checked after the handshake (`Session.finish_handshake`) in place of the chain.
+        let chain_verify = verify and pin.is_none()
+        build_client(
+            alloc,
+            roots,
+            identity,
+            alpn,
+            min,
+            max,
+            chain_verify,
+            verifier,
+            pin,
+            cache,
+            failed,
+        )
     }
 }
 
@@ -354,6 +382,7 @@ fn build_client(
     max: Version,
     verify: bool,
     verifier: ?PeerVerifier,
+    pin: ?Pin,
     cache: usize,
     failed: ?CryptoError,
 ) CryptoError!ClientConfig {
@@ -362,7 +391,7 @@ fn build_client(
     if identity is Some(x) { x.deinit() }
     alpn.deinit()
     match ctx {
-        Ok(p) => client_with_state(p, alloc, verifier, cache),
+        Ok(p) => client_with_state(p, alloc, verifier, pin, cache),
         Err(e) => Err(e),
     }
 }
@@ -393,6 +422,7 @@ fn client_with_state(
     ctx: *mut c.SSL_CTX,
     alloc: Allocator,
     verifier: ?PeerVerifier,
+    pin: ?Pin,
     cache: usize,
 ) CryptoError!ClientConfig {
     let shared = match Shared.create(
@@ -400,6 +430,7 @@ fn client_with_state(
         List(u8).init(alloc),
         List(SniEntry).init(alloc),
         verifier,
+        pin,
         SessionCache.new(alloc, cache),
     ) {
         Ok(s) => s,
@@ -779,7 +810,14 @@ fn server_with_state(
 ) CryptoError!ServerConfig {
     let wants_alpn = alpn.len() > 0
     let wants_names = names.len() > 0
-    let shared = match Shared.create(alloc, alpn, names, verifier, SessionCache.new(alloc, 0)) {
+    let shared = match Shared.create(
+        alloc,
+        alpn,
+        names,
+        verifier,
+        None,
+        SessionCache.new(alloc, 0),
+    ) {
         Ok(s) => s,
         Err(e) => {
             free_ctx(ctx)

@@ -48,6 +48,7 @@ import lsp.server.Server
 import sema.types
 import sema.types_preds.is_option
 import sema.types_preds.is_result
+import sema.types_variants.variant_payload
 import std.collections.List
 import std.env.Env
 import std.mem
@@ -103,7 +104,7 @@ pub fn completion_item_x(
     add(out, ",\"kind\":")?
     jsonrpc.put_u64(out, kind)?
     add(out, ",\"sortText\":")?
-    errdefer var st = out.new_like()
+    errdefer var st = out.init_like()
     add(&mut st, sort)?
     add(&mut st, ix.name(d))?
     jsonrpc.put_str(out, st.as_slice())?
@@ -112,7 +113,7 @@ pub fn completion_item_x(
         if is_linear_def(an, ix, d, 0)? { add(&mut st, "linear ")? }
         add(&mut st, index.kind_name(x.kind))?
     } else if index.is_fn_kind(x.kind) {
-        defer var sig = out.new_like()
+        defer var sig = out.init_like()
         fn_signature(an, ix, d, &mut sig)?
         let s = sig.as_slice()
         add(&mut st, match mem.index_of(s, 40) { Some(i) => s.slice(i, s.len) ?? s, None => s })?
@@ -124,7 +125,7 @@ pub fn completion_item_x(
             have = value_type_text(an, ix, d, &mut st)?
         }
         if not have {
-            defer var code = out.new_like()
+            defer var code = out.init_like()
             def_code(an, ix, d, &mut code)?
             squash(code.as_slice(), 60, &mut st)?
         }
@@ -151,7 +152,7 @@ pub fn member_items(
     defer var ms = List(u32).init(out.alloc)
     index_declare.members_of(ix, t, &mut ms)?
     var first = true
-    defer var hidden = out.new_like()
+    defer var hidden = out.init_like()
     add(&mut hidden, "\n")?
     for m in ms.as_slice() {
         if index_resolve.is_family_hidden(ix.name(m)) { continue }
@@ -193,6 +194,39 @@ pub fn member_items(
     if not on_type { first = family_items(an, ix, t, first, out)? }
     // After the associated items, the reflection members they do not hide (spec 3.2).
     if on_type { reflect_items(hidden.as_slice(), 0, first, out)? }
+    Ok()
+}
+
+/// The members sema derived for struct `ht` (spec 4.9: `deinit`) that type def `t`'s source does not declare.
+pub fn derived_items(
+    ix: &Index,
+    t: u32,
+    ts: &types.Types,
+    ht: TypeId,
+    first: bool,
+    out: &mut List(u8),
+) Abort!void {
+    let si = ts.struct_of(ht) ?? return Ok()
+    defer var ms = List(u32).init(out.alloc)
+    index_declare.members_of(ix, t, &mut ms)?
+    for a in si.assoc.as_slice() {
+        let nm = ts.text(a.name)
+        if nm != "deinit" { continue }
+        var written = false
+        for m in ms.as_slice() {
+            if ix.name(m) == nm { written = true }
+        }
+        if written { continue }
+        put_doc_item(
+            nm,
+            2,
+            "fn deinit(self: Self) void",
+            "Releases every linear field in reverse declaration order (derived, spec 4.9).",
+            "1",
+            first,
+            out,
+        )?
+    }
     Ok()
 }
 
@@ -290,13 +324,14 @@ pub fn sym_state(an: &Analysis, ix: &Index, sid: SymId) Abort!(u8, u32) {
 
 /// (state, def) of def `d`: a type, or a value's type.
 /// The built-in methods of def `d`'s value when sema typed it `?T` or `E!T`
-/// (D-095, D-1771); false (nothing written) otherwise.
+/// false (nothing written) otherwise.
 pub fn variant_value_items(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)) Abort!bool {
     let hty = match ix.def(d) { Some(x) => x.hir_ty, None => None }
     let p = &an.res.sema ?? return Ok(false)
     let ht = hty ?? return Ok(false)
     if is_option(&p.ts, ht) {
         method_items(&VARIANT_METHODS, "option", true, out)?
+        forwarded_release_items(&p.ts, ht, out)?
         return Ok(true)
     }
     if is_result(&p.ts, ht) {
@@ -306,12 +341,36 @@ pub fn variant_value_items(an: &Analysis, ix: &Index, d: u32, out: &mut List(u8)
     Ok(false)
 }
 
+/// The release methods `?T` forwards from a linear struct `T` (decisions D-option-release): `opt.deinit()`.
+/// A struct linear only through its fields is not offered (the index has no linearity walk).
+fn forwarded_release_items(ts: &types.Types, opt: TypeId, out: &mut List(u8)) Abort!void {
+    let payload = variant_payload(ts, opt, types.SOME_VARIANT) ?? return Ok()
+    let st = ts.struct_of(payload) ?? return Ok()
+    if not st.declared_linear { return Ok() }
+    for a in st.assoc.as_slice() {
+        let releases = a.release is types.SelfRelease.ReturnsVoid or
+            a.release is types.SelfRelease.Marked
+        if not releases { continue }
+        let name = ts.text(a.name)
+        put_doc_item(
+            name,
+            2,
+            name,
+            "releases the value when it is `Some`; nothing for `None`",
+            "1",
+            false,
+            out,
+        )?
+    }
+    Ok()
+}
+
 pub fn def_state(an: &Analysis, ix: &Index, d0: u32) Abort!(u8, u32) {
     let d = follow(ix, d0)
     let x = *(ix.def(d) ?? return Ok((R_NONE, NONE)))
     if index.is_type_kind(x.kind) { return Ok((R_TYPE, d)) }
     if index.is_fn_kind(x.kind) { return Ok((R_NONE, NONE)) }
-    // `W.` for `comptime W: Writer`: its interface's members (phase 4g).
+    // `W.` for `comptime W: Writer`: its interface's members.
     if x.constraint != NONE { return Ok((R_TYPE, x.constraint)) }
     let t = index_resolve.value_type_def(ix, an, d, 0)?
     if t == NONE { return Ok((R_NONE, NONE)) }
@@ -442,7 +501,7 @@ pub fn dot_items(
     calls.deinit()
     segs.deinit()
     if st == R_NONE and n == 1 and d != NONE {
-        // `x.`: an integer or float value's methods (phase 5g).
+        // `x.`: an integer or float value's methods.
         let hty = match ix.def(d) { Some(x) => x.hir_ty, None => None }
         if &an.res.sema is Some(p) and hty is Some(ht) {
             match p.ts.kind(ht) {
@@ -455,7 +514,7 @@ pub fn dot_items(
         }
     }
     if st == R_NONE and n == 1 and d == NONE and is_primitive(rname) {
-        // `u8.`: a primitive type's reflection members (phase 4c; `MAX`, `INF`: 5a, 5g).
+        // `u8.`: a primitive type's reflection members (`MAX`, `INF`: 5a, 5g).
         var which: u8 = 0
         for nm in &INT_NAMES { if nm == rname { which = 1 } }
         if rname == "f32" or rname == "f64" { which = 2 }
@@ -500,7 +559,7 @@ pub fn dot_items(
             member_items(an, ix, cur, true, out)?
         }
     } else if st == R_VALUE {
-        // Through a view or a `linear dyn` (D-201, D-238): what it can use.
+        // Through a view or a `linear dyn`: what it can use.
         var mode: u8 = 0
         let is_iface = match ix.def(cur) { Some(x) => x.kind == index.K_INTERFACE, None => false }
         let hty = match ix.def(last) { Some(x) => x.hir_ty, None => None }
@@ -514,14 +573,18 @@ pub fn dot_items(
         if mode != 0 {
             view_items(an, ix, cur, mode, out)?
         } else {
+            let before = out.len()
             member_items(an, ix, cur, false, out)?
+            if &an.res.sema is Some(p) and hty is Some(ht) {
+                derived_items(ix, cur, &p.ts, ht, out.len() == before, out)?
+            }
         }
     }
     Ok()
 }
 
 /// `xs.` on a value of a type that another module's type constructor made (`List(u32)`, whose `struct` the
-/// index has no def for): the public fields and methods sema knows (`len`, `push`, ..; D-1828).
+/// index has no def for): the public fields and methods sema knows (`len`, `push`, ..).
 pub fn instance_member_items(
     an: &Analysis,
     ts: &types.Types,
@@ -545,7 +608,7 @@ pub fn instance_member_items(
     if index_resolve.family_struct(an, ts, t) is Some(service) {
         let sv = ts.struct_of(service) ?? return Ok()
         for f in sv.fields.as_slice() {
-            defer var sig = out.new_like()
+            defer var sig = out.init_like()
             family_signature(an, ts, &f, &mut sig)?
             put_doc_item(ts.text(f.name), 2, sig.as_slice(), family_doc(ts, &f), "1", first, out)?
             first = false
@@ -620,7 +683,7 @@ pub fn family_hover(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut Li
     let sv = p.ts.struct_of(service) ?? return Ok(None)
     for f in sv.fields.as_slice() {
         if p.ts.text(f.name) != name { continue }
-        defer var sig = md.new_like()
+        defer var sig = md.init_like()
         family_signature(an, &p.ts, &f, &mut sig)?
         hover_markdown(sig.as_slice(), "", Some(family_doc(&p.ts, &f)), md)?
         return Ok(Some((ws, we)))
@@ -629,7 +692,7 @@ pub fn family_hover(an: &Analysis, ix: &Index, text: []u8, off: u32, md: &mut Li
 }
 
 /// `text[s..e]` is `x.len` without parentheses on a struct `x` (a `List`, a `Str`): sema made it the call
-/// `x.len()` (D-1828).
+/// `x.len()`.
 pub fn is_len_call(an: &Analysis, ix: &Index, text: []u8, s: u32, e: u32) bool {
     if e < s +% 5 or (text.slice((e -% 4) as usize, e as usize) ?? "") != ".len" { return false }
     let p = &an.res.sema ?? return false
@@ -781,7 +844,7 @@ pub fn module_items(
 ) Abort!void {
     defer var syms = List(SymId).init(out.alloc)
     res.scope.order_of(m, &mut syms)?
-    defer var doc = out.new_like()
+    defer var doc = out.init_like()
     var first = true
     for sid in syms.as_slice() {
         let s = *(res.scope.sym(sid) ?? continue)
@@ -846,7 +909,7 @@ pub fn module_items(
         jsonrpc.put_str(out, detail)?
         if kind != 9 and res.ast.get(s.decl) is Some(nd) {
             doc.clear()
-            // The declaration's doc (`///` or `@doc`, D-2610); the source
+            // The declaration's doc (`///` or `@doc`); the source
             // text above it for a node without one.
             let has = match ast.decl_doc(&nd.kind) {
                 Some(t) => {
@@ -883,7 +946,7 @@ pub fn unparen_id(res: &driver.Result, n: ?ast.ExprId) ?ast.NodeId {
 }
 
 /// An import line up to the cursor: (the dotted path typed so far, before
-/// its last segment), or None (charmi0's IMPORT_LINE_RE).
+/// its last segment), or None (the bootstrap's IMPORT_LINE_RE).
 pub fn import_prefix(line: []u8) ?[]u8 {
     var i: usize = 0
     while i < line.len and (byte(line, i) == b' ' or byte(line, i) == 9) { i += 1 }
@@ -939,7 +1002,7 @@ pub fn put_module_item(
     jsonrpc.put_u64(out, kind)?
     add(out, ",\"detail\":")?
     jsonrpc.put_str(out, detail)?
-    errdefer var st = out.new_like()
+    errdefer var st = out.init_like()
     add(&mut st, sort)?
     add(&mut st, label)?
     add(out, ",\"sortText\":")?
@@ -957,7 +1020,7 @@ pub fn import_completion(
     off: u32,
     out: &mut List(u8),
 ) Abort!bool {
-    defer var prefix_buf = out.new_like()
+    defer var prefix_buf = out.init_like()
     match srv.docs.get(i) {
         Some(d) => {
             let text = d.text.as_slice()
@@ -998,7 +1061,7 @@ pub fn import_items(
     }
     // The segments typed so far.
     errdefer var segs = List(Text).init(out.alloc)
-    errdefer var joined = out.new_like()
+    errdefer var joined = out.init_like()
     var a: usize = 0
     var k: usize = 0
     while k <= prefix.len {
@@ -1027,10 +1090,10 @@ pub fn import_items(
         for e in es.as_slice() { dirs.push(e.path)? }
     }
     var first = true
-    errdefer var seen = out.new_like()
+    errdefer var seen = out.init_like()
     errdefer var names = List(Text).init(out.alloc)
-    errdefer var full = out.new_like()
-    errdefer var detail = out.new_like()
+    errdefer var full = out.init_like()
+    errdefer var detail = out.init_like()
     for dt in dirs.as_slice() {
         names.clear()
         full.clear()
@@ -1079,7 +1142,7 @@ pub fn import_items(
         }
     }
     if segs.len() == 0 {
-        // A dependency's name (phase 7a).
+        // A dependency's name.
         for e in vw.as_slice() {
             let pre = ds.get_text(e.prefix)
             var q: usize = 0
@@ -1131,7 +1194,7 @@ pub fn import_items(
         search.module_files(env, ds, sp, segs.as_slice(), Some(&vw), &mut es)?
         if es.len() > 0 {
             let e0 = *es.get(0)?
-            defer var canonical = out.new_like()
+            defer var canonical = out.init_like()
             if sp.roots.get(e0.root as usize) is Some(rt0) and rt0.prefix.len != 0 {
                 add(&mut canonical, ds.get_text(rt0.prefix))?
                 var si = e0.rest
@@ -1151,7 +1214,7 @@ pub fn import_items(
             }
             if target.is_none() {
                 // A module no import loaded: read, parse and define its names here
-                // (the items offered are the visible ones, D-104, D-109).
+                // (the items offered are the visible ones).
                 if res.load_unloaded(env, ds, e0.root, e0.path, segs.as_slice())? is Some(lm) {
                     target = Some(lm)
                 }
