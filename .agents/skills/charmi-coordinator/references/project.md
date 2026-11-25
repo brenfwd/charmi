@@ -41,7 +41,7 @@ The user-facing CLI is `charmi` (build, check, test, run, fuzz, vendor, tree, ta
   aarch64/qemu + macOS IR, static, examples, minecraft, lsp, vscode, `--cache-twice`) · serial `performance` stage
   (CPU-time budgets) · `--bootstrap`.
 - Gates: `./x gate [smoke|full]` (`tools/coord/gate.sh`); `./x land [auto|smoke|full]` (`tools/coord/gatepush.sh`);
-  `./x queue add|edit|list|run|rm|restart|status` (the integration train, `tools/coord/queue_runner.py`). master-ci (`charmi-master-ci.timer`) runs the full tier on
+  `./x queue add|edit|list|stats|run|rm|restart|status` (the hybrid landing queue, `tools/coord/queue_runner.py`). master-ci (`charmi-master-ci.timer`) runs the full tier on
   every new trunk, bisects a red one to `master-ci/culprit`, and moves the `green` tag on a green one.
 - Remote: `machost` (M4 Mac) can take stages via `--remote=` (check `machost-health`).
 
