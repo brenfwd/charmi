@@ -343,7 +343,7 @@ class LockAndDisplayTests(ToolchainCase):
         app = self.app('web = "toolchain"\n')
         r = self.charmi("check", cwd=app)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--> web@toolchain/src/web.charmi:2:", r.stderr)
+        self.assertIn(f"--> web@toolchain/src/web.charmi:{WEB_SRC.count(chr(10)) + 1}:", r.stderr)
         self.assertNotIn(os.path.join(self.toolchain, "pkg", "web", "src"), r.stderr)
 
     def test_a_package_type_is_named_as_users_import_it(self) -> None:
