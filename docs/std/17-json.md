@@ -36,6 +36,22 @@ doc.deinit()                                                       // after the 
   path) and `json.decode(T, alloc, v)` (a macro: unknown keys ignored, missing / duplicate / out-of-range / wrong
   kind are `DecodeError` values, a failure half way frees what was built; linear component types must be disposable).
   Types of unbounded depth are modelled with `Document` itself.
+* **Merge patches.**  A `??T` field is a field of a JSON merge patch (RFC 7396), whose three states decoding keeps
+  apart: the key absent is `None`, `null` is `Some(None)`, a value is `Some(Some(v))` (a `?T` field reads both
+  absent and `null` as `None`).  Encoding leaves a `None` `??T` field out.  `std.db.orm` binds such a field
+  straight into `SET col = $patch.col ?? col` (docs/std/30-typed-sql.md), so a PATCH handler is two lines:
+
+  ```
+  const ItemPatch = struct { pub name: ?String, pub brand: ??String, pub quantity: ?f64 }
+
+  let p = req.json(ItemPatch)?   // {"brand": null} clears the brand and keeps the rest
+  let _ = d.exec { UPDATE items SET name = $p.name ?? name, brand = $p.brand ?? brand, quantity = $p.quantity ?? quantity WHERE id = $id }?
+  ```
+* **Strict decoding.**  `json.decode_strict(T, alloc, v)`, `json.decode_text_strict(T, alloc, text)` and
+  std.http's `req.json_strict(T)` refuse a key the type has no field for (`DecodeError.UnknownField`, at the key's
+  value) and need every `?T` field's key (`null` is its `None`; a `??T` patch field may still be absent): for API
+  contract tests (the JSON a view builds decodes strictly into its wire type) and for endpoints that reject what
+  they do not understand.
 * **Renaming and skipping fields**.  The annotation `json.field` (`name: ?[]u8`, `skip: bool`) on a struct
   field: `@json.field(name = "enforcesSecureChat") pub enforces_secure_chat: bool` writes and reads the key
   `enforcesSecureChat` (the field's own name is then an unknown key); `@json.field(skip = true)` leaves the field out

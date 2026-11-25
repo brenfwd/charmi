@@ -22,6 +22,12 @@ pub const Server = struct {
     }
 }
 
+// A PATCH body (a JSON merge patch): a `??T` field tells a missing key (`None`) from `null` (`Some(None)`).
+pub const ServerPatch = struct {
+    pub port: ??u16,
+    @json.field("maxPlayers") pub max_players: ?u32,
+}
+
 // Writing has `WriteError.NestingTooDeep` and parsing has `ParseError.TooDeep`, different errors
 // with different payloads: name them in an enum and let `?` lift each one.
 const AppError = enum {
@@ -76,6 +82,18 @@ fn run(env: &Env) AppError!void {
         },
         Err(e) => out.println("decode failed: {:?}", e)?,
     }
+
+    // A patch that clears the port and leaves the player limit.
+    match json.decode_text(ServerPatch, alloc, "{\"port\":null}") {
+        Ok(p) => out.println("patch: port {:?}, max_players {:?}", p.port, p.max_players)?,
+        Err(_) => out.println("not a patch")?,
+    }
+
+    // Strict decoding refuses a key the type has no field for.
+    match json.decode_text_strict(ServerPatch, alloc, "{\"port\":1,\"maxPlayers\":2,\"motd\":\"hi\"}") {
+        Ok(_) => out.println("strict: accepted")?,
+        Err(e) => out.println("strict: {:?}", e)?,
+    }
     Ok()
 }
 ```
@@ -85,6 +103,8 @@ $ charmi run 32-json.charmi
 {"name":"lobby","port":25565,"maxPlayers":20}
 port: 25565
 decoded: lobby 25565 20 None
+patch: port Some(None), max_players None
+strict: error.UnknownField(std.json.NodeId { .. })
 ```
 
 - `main` calls `run(&env)` and then finishes `env` itself, so `run` can use an explicit error enum.
@@ -94,5 +114,9 @@ decoded: lobby 25565 20 None
 - `doc.root().get("port")` returns `?JsonRef`; `as_u64`, `as_str`, `at(i)`, `items()` and `entries()` read it.
   A `JsonRef` borrows the document.
 - Every failure is a value with the byte offset; parsing is strict RFC 8259.
+- A `??T` field keeps a merge patch's three states apart: key absent `None`, `null` `Some(None)`, a value
+  `Some(Some(v))`; `std.db.orm` binds it into `SET col = $p.col ?? col`.
+- `json.decode_strict` / `decode_text_strict` (and std.http's `req.json_strict`) refuse unknown keys and need every
+  `?T` key: for API contract tests.
 
 Previous: [Command-line arguments](31-command-line.md) | [Index](README.md) | Next: [Binary protocols](33-binary-protocols.md)
