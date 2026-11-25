@@ -76,7 +76,7 @@ int main(void) {
 """
 
 
-def charmi0(args: list[str], cwd: str) -> subprocess.CompletedProcess:
+def charmc(args: list[str], cwd: str) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT
     return subprocess.run(compiler.command() + args, cwd=cwd, stdout=subprocess.PIPE,
@@ -105,7 +105,7 @@ class EmitObjTests(unittest.TestCase):
     def test_c_links_a_charmi_library(self):
         self.write("lib.charmi", LIB)
         self.write("main.c", C_MAIN)
-        r = charmi0(["build", "lib.charmi", "--emit-obj", "lib.o", "-O2"], self.tmp)
+        r = charmc(["build", "lib.charmi", "--emit-obj", "lib.o", "-O2"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "lib.o")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "lib")))  # no executable
@@ -121,7 +121,7 @@ class EmitObjTests(unittest.TestCase):
 
     def test_object_with_main_has_the_startup(self):
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
-        r = charmi0(["build", "prog.charmi", "--emit-obj", "prog.o"], self.tmp)
+        r = charmc(["build", "prog.charmi", "--emit-obj", "prog.o"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         nm = subprocess.run(["nm", "prog.o"], cwd=self.tmp, stdout=subprocess.PIPE, text=True, timeout=60)
         self.assertIn(" T " + C_SYM + "main", nm.stdout)
@@ -133,14 +133,14 @@ class EmitObjTests(unittest.TestCase):
 
     def test_emit_obj_needs_a_path(self):
         self.write("prog.charmi", "pub fn main() void {}\n")
-        r = charmi0(["build", "prog.charmi", "--emit-obj="], self.tmp)
+        r = charmc(["build", "prog.charmi", "--emit-obj="], self.tmp)
         self.assertEqual(r.returncode, 2)
         self.assertIn("--emit-obj", r.stderr)
 
     def test_emit_obj_with_bare_emit_llvm_writes_the_ll(self):
         # `--emit-obj o.o --emit-llvm` writes FILE.ll too.
         self.write("prog.charmi", "pub fn main() i32 { 3 }\n")
-        r = charmi0(["build", "prog.charmi", "--emit-obj", "o.o", "--emit-llvm"], self.tmp)
+        r = charmc(["build", "prog.charmi", "--emit-obj", "o.o", "--emit-llvm"], self.tmp)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "o.o")))
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "prog.ll")))
@@ -148,13 +148,13 @@ class EmitObjTests(unittest.TestCase):
     def test_emit_obj_needs_a_single_file(self):
         self.write("a.charmi", "pub fn main() void {}\n")
         self.write("b.charmi", "pub fn main() void {}\n")
-        r = charmi0(["build", "a.charmi", "b.charmi", "--emit-obj", "y.o"], self.tmp)
+        r = charmc(["build", "a.charmi", "b.charmi", "--emit-obj", "y.o"], self.tmp)
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--emit-obj` needs a single FILE", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "y.o")))
 
     def test_help_lists_the_ffi_options(self):
-        r = charmi0(["help", "build"], self.tmp)
+        r = charmc(["help", "build"], self.tmp)
         self.assertIn("--link-arg FLAG", r.stdout + r.stderr)
         self.assertIn("--emit-obj PATH", r.stdout + r.stderr)
 
@@ -162,7 +162,7 @@ class EmitObjTests(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "src"))
         self.write("charmi.toml", '[package]\nname = "p"\n\n[build]\nlink_args = [""]\n')
         self.write(os.path.join("src", "main.charmi"), "pub fn main() void {}\n")
-        r = charmi0(["check"], self.tmp)
+        r = charmc(["check"], self.tmp)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("holds an empty argument", r.stderr)
         self.assertNotIn("not a list of strings", r.stderr)
@@ -315,7 +315,7 @@ class ScaleTests(unittest.TestCase):
                     f.write(wide_program(n, 10))
                 best = float("inf")
                 for _ in range(2):
-                    r, cpu = cpu_of(lambda: charmi0(["check", path], tmp))
+                    r, cpu = cpu_of(lambda: charmc(["check", path], tmp))
                     best = min(best, cpu)
                     self.assertEqual(r.returncode, 0, r.stderr)
                 times[n] = best

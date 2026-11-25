@@ -1,4 +1,4 @@
-"""Workspaces of many packages (phase 12m unit 2) from the outside: `-j`, `--keep-going` and the
+"""Workspaces of many packages from the outside: `-j`, `--keep-going` and the
 work a command does (manifests read), counted and never timed.
 
     uv run python -m unittest tests.charmc.test_scale   (CHARMC=path overrides the binary)
@@ -205,7 +205,7 @@ def trace_opens(cmd: list[str], cwd: str, env: dict[str, str]) -> list[str] | No
 
 
 class ManifestReadTests(ScaleTest):
-    """The work a command does is counted: manifests opened, not time (D-2182)."""
+    """The work a command does is counted: manifests opened, not time."""
 
     def opened_manifests(self, *args: str) -> list[str]:
         from tests import compiler

@@ -90,25 +90,28 @@ def main_checkout() -> str:
     return os.path.dirname(common) if common.endswith("/.git") else os.path.dirname(os.path.dirname(COORD_DIR))
 
 
-def set_driver(kind: str, name: str, driver: str) -> bool:
-    """Set `merge.KIND.*` in the clone's config unless it is already so; whether it changed."""
-    have = subprocess.run(["git", "config", "--get", f"merge.{kind}.driver"], cwd=COORD_DIR, capture_output=True,
+def set_driver(repo: str, kind: str, name: str, driver: str) -> bool:
+    """Set `merge.KIND.*` in REPO's config unless it is already so; whether it changed."""
+    have = subprocess.run(["git", "config", "--get", f"merge.{kind}.driver"], cwd=repo, capture_output=True,
                           text=True, check=False).stdout.strip()
     if have == driver:
         return False
-    subprocess.run(["git", "config", f"merge.{kind}.name", name], cwd=COORD_DIR, check=True)
-    subprocess.run(["git", "config", f"merge.{kind}.driver", driver], cwd=COORD_DIR, check=True)
+    subprocess.run(["git", "config", f"merge.{kind}.name", name], cwd=repo, check=True)
+    subprocess.run(["git", "config", f"merge.{kind}.driver", driver], cwd=repo, check=True)
     return True
 
 
 def install(root: str | None = None) -> bool:
-    """Register the drivers in the clone's config (shared by its worktrees); True when anything changed."""
-    script = os.path.join(root or main_checkout(), "tools", "coord", "merge_drivers.py")
+    """Register the drivers in the config of ROOT's clone (default: this checkout's, shared by its worktrees);
+    True when anything changed.  Only ROOT's config is written: a test's temporary clone never touches the real one."""
+    repo = root or main_checkout()
+    script = os.path.join(repo, "tools", "coord", "merge_drivers.py")
     if not os.path.isfile(script):
         script = os.path.abspath(__file__)
-    changed = [set_driver(kind, what, f"python3 -I {script} {kind} %O %A %B") for kind, (_path, what) in FILES.items()]
+    changed = [set_driver(repo, kind, what, f"python3 -I {script} {kind} %O %A %B")
+               for kind, (_path, what) in FILES.items()]
     checklist = os.path.join(os.path.dirname(script), "checklist_merge.py")
-    changed.append(set_driver(checklist_merge.DRIVER, "checklist edits merged line by line",
+    changed.append(set_driver(repo, checklist_merge.DRIVER, "checklist edits merged line by line",
                               f"python3 -I {checklist} %O %A %B"))
     return any(changed)
 

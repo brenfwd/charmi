@@ -1,5 +1,5 @@
 """Static executables: the LLVM-libc directory, the link command and the
-undefined-symbol check (decisions D-447 to; spec 8.3, 8.4).
+undefined-symbol check (spec 8.3, 8.4).
 
 ``--static`` links the program with LLVM-libc built in full-build mode, the
 only static libc charmc supports (no musl, never static glibc).  A libc

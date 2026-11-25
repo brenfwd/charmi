@@ -351,7 +351,7 @@ ERRNO_MAIN = """pub fn main(env: Env) !void {
 
 
 class LinkPolicyTests(CSourcesTest):
-    """A dependency's ``[build] link_args`` (T19, D-3001) and F0103's help (T34, D-3005)."""
+    """A dependency's ``[build] link_args`` (T19) and F0103's help (T34)."""
 
     def dependency(self, link_args: str) -> str:
         self.write("app/charmi.toml", '[package]\nname = "app"\n\n[dependencies]\nlib = { path = "../dep" }\n')

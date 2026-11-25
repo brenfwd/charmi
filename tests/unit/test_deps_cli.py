@@ -1,5 +1,5 @@
 """Path-dependency errors (K0101) through the compiler's command line: `check` in the package, the
-diagnostics parsed from `--error-format=short`.  (The tests of charmi0's Python graph API are gone with it; the
+diagnostics parsed from `--error-format=short`.  (The tests of the Python graph API are gone with it; the
 manifest-content errors are tests/reject/k0001_*.)"""
 
 from __future__ import annotations

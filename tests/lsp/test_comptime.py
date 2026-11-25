@@ -241,7 +241,7 @@ pub fn main() i32 {
 
 
 class UntakenComptimeTest(unittest.TestCase):
-    """Phase 4i (decisions D-208): an untaken branch inside an unrolled
+    """An untaken branch inside an unrolled
     `comptime for` resolves with the iteration's loop names bound, and a
     `pub` generic's untaken `else` is resolved by its instances and its
     pre-check -- each unknown name published once, like `charmc check`, and
@@ -297,7 +297,7 @@ pub fn main() i32 {{
 
 
 class CheckedElsewhereTest(unittest.TestCase):
-    """Phase 4i review (decisions D-208): a branch one instance takes and
+    """Review: a branch one instance takes and
     another does not is checked code, so hover shows the names in it
     without the untaken note, whichever instance comes first (the language
     server links one instance's body), and references and rename edit

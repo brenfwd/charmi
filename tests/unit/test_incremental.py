@@ -1,4 +1,4 @@
-"""Unit tests for: the build cache (charmi0/buildcache.py, inputs.py;
+"""Unit tests for: the build cache (the Python buildcache and inputs modules;
 ; spec 8.7).
 
 The property tested everywhere: the cache never changes what a compile does.
@@ -7,7 +7,7 @@ cache is compared with the same compile under ``CHARMI_NO_CACHE=1``: exit
 status, standard error, standard output, the ``--emit-llvm`` file and the
 output of the executable.  The hit counters (``CHARMI_PHASE_TIMES``,
 phases.py) prove that something was reused.  Every compile is a process of its
-own (``python -m charmi0``) with a private ``XDG_CACHE_HOME``.
+own (``charmc``) with a private ``XDG_CACHE_HOME``.
 """
 
 from __future__ import annotations
@@ -705,7 +705,7 @@ class InteractionTests(unittest.TestCase):
             f.write("\n// edited\n")
         d, _ = lab.same(self, ["--stdlib", lab.path("std")])
         self.assertEqual(hits(d), (0, 1))
-        self.assertEqual(hits(d), (0, 1))  # (charmi0 also counted `ast` misses: one, the edited file; 12b)
+        self.assertEqual(hits(d), (0, 1))  # (the Python compiler also counted `ast` misses: one, the edited file; 12b)
 
     def test_variants_cold_then_warm(self) -> None:
         lab = Lab(self)
@@ -868,7 +868,7 @@ class StoreTests(unittest.TestCase):
                     out.append(os.path.join(dirpath, n))
         return sorted(out)
 
-    @unittest.expectedFailure  # charmi0's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
+    @unittest.expectedFailure  # the Python compiler's pickle entries and its `ast` namespace; charmc's damaged entries: tests/charmc/test_buildcache.py CorruptEntryTests
     def test_corrupt_truncated_and_other_format_entries_are_misses(self) -> None:
         lab = Lab(self)
         want = lab.build()
@@ -1066,6 +1066,15 @@ class CheckCacheBuildTests(unittest.TestCase):
     def checked(self, r: Run) -> tuple[int, int]:
         return r.count("check_hits"), r.count("check_misses")
 
+    def always_checked(self) -> int:
+        """The `check` misses of an unchanged empty program's second compile: the functions of the std modules
+        every program loads (std.meta, for derived `deinit`s, and its imports) whose ranges check read a callee's
+        writes (`ranges_fn.finish_one`: never stored, since the key does not hold the callee's body)."""
+        lab = Lab(self, {"lone.charmi": "pub fn main() void {}\n"})
+        args = ["check", lab.path("lone.charmi")]
+        lab.charmi(args, cwd=lab.root, env=self.ONLY)
+        return lab.charmi(args, cwd=lab.root, env=self.ONLY).count("check_misses")
+
     def test_leaf_body_edit_reuses_every_other_function(self) -> None:
         lab = Lab(self)
         lab.build()
@@ -1074,7 +1083,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         h, m = self.checked(warm)
         # `twice` (the two cached checkers: borrow_fn is not cached); its caller `main` keeps its key (a
         # callee's body is not part of it), and so do the others.
-        self.assertEqual(m, 2)
+        self.assertEqual(m, 2 + self.always_checked())
         self.assertGreaterEqual(h, 3)
         self.assertEqual(warm.program, "0\n63 7 104 11 42\n")
 
@@ -1088,7 +1097,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         lab.build(env=self.ONLY)
         lab.write({"pkg/src/util.charmi": orig})
         warm, _ = lab.same(self, env=self.ONLY)
-        self.assertEqual(self.checked(warm)[1], 0)
+        self.assertEqual(self.checked(warm)[1], self.always_checked())
         self.assertGreater(self.checked(warm)[0], 0)
         self.assertEqual(warm.program, "0\n" + EXPECT)
 
@@ -1101,8 +1110,9 @@ class CheckCacheBuildTests(unittest.TestCase):
         first = lab.charmi(["check", src], cwd=ROOT, env=env)
         second = lab.charmi(["check", src], cwd=ROOT, env=env)
         self.assertEqual(first.rc, 0)
-        self.assertEqual(second.count("check_misses"), 0)
-        self.assertEqual(second.count("check_hits"), first.count("check_misses"))
+        always = self.always_checked()
+        self.assertEqual(second.count("check_misses"), always)
+        self.assertEqual(second.count("check_hits"), first.count("check_misses") - always)
 
     def test_a_type_made_linear_in_another_module_misses_its_users(self) -> None:
         files = dict(FILES)
@@ -1120,7 +1130,7 @@ class CheckCacheBuildTests(unittest.TestCase):
         self.assertIn("L0001", warm.err)
         self.assertIn("user.charmi", warm.err)
 
-    @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (D-2010 "Part C2", docs/backlog.md)
+    @unittest.expectedFailure  # 12b C2 stores only checks that reported nothing (docs/backlog.md)
     def test_reports_with_notes_are_replayed(self) -> None:
         # Instance notes, pre-check L0006, `comptime for` iterations: the second compile
         # runs the front end again (no `build`) and replays every checker's reports.
@@ -1300,7 +1310,7 @@ class SpeedTests(unittest.TestCase):
         self.assertLess(min(leaf), 0.75 * min(cold), (leaf, cold))
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only (D-2880)")
+@unittest.skipUnless(sys.platform.startswith("linux"), "codegen shards are for the Linux host only")
 class ShardTests(unittest.TestCase):
     """`-O0` code generation in shards, one `obj` entry per module;
     ``CHARMI_CODEGEN_SHARDS=1`` shards this small package too."""

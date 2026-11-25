@@ -2,7 +2,7 @@
 
 A protobuf runtime and comptime `.proto` schema macro, `protobuf.proto.schema`, written in Charmi; the `.proto` file
 (embedded with `@embed_file`) is the single source of truth that generates both the Charmi types (`linear struct`
-messages, open `enum`s, oneofs, nested declarations) and their wire codecs at compile time (`D-2470`).
+messages, open `enum`s, oneofs, nested declarations) and their wire codecs at compile time.
 
 ```
 examples/protobuf/
@@ -78,7 +78,7 @@ Run the demo with `cd examples/protobuf/demo && charmc run`; its expected output
 
 Each message is a `linear struct` with `pub` fields (readable everywhere) and: `init(alloc)`, `deinit()`, a setter
 per field (`set_x`, `clear_x`, `x_mut()` for lists and maps; fields of a linear struct are read-only outside its
-module, D-086), `decode(wire.Input)`, `decode_from(r, key)`, `encode()`, `write(w)`, `merge_from(other)` (protobuf's
+module), `decode(wire.Input)`, `decode_from(r, key)`, `encode()`, `write(w)`, `merge_from(other)` (protobuf's
 MergeFrom) and `field_name(n)`.  `unknown: List(u8)` keeps the fields the schema does not declare, written back by
 `encode`.
 

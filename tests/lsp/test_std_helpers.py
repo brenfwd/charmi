@@ -1,4 +1,4 @@
-"""The language server and phase 11r's option / result conversions: after `o.` on a `?T` value completion
+"""The language server and option / result conversions: after `o.` on a `?T` value completion
 lists `ok_or`, `ok_or_else` and `consume` (not `ok`), after `r.` on an `E!T` value `ok`, `err`, `map_err` and the
 hand-back helpers; a `let` bound to `o.ok_or(..)` completes too; hover on `ok_or` / `or_dispose` shows its
 signature."""

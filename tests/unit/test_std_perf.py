@@ -50,10 +50,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from tests.procs import performance  # noqa: E402
+from tests.procs import instructions_of, performance  # noqa: E402
 
 # MB/s floors (expected speed is several times higher).
 FLOORS = {"crc32": 150, "sip24": 300, "fx": 500}
+
+# Measured 3.71e9 (the old budget was 1 s of CPU) plus 10%.
+ISQRT_INSTRUCTIONS = 4_100_000_000
 
 THROUGHPUT = """
 import std.hash
@@ -174,14 +177,11 @@ class Throughput(Tmp):
 
     def test_isqrt_ten_million(self) -> None:
         exe = self.build(ISQRT)
-        best = float("inf")
-        for _ in range(3):
-            p = subprocess.run([exe], capture_output=True, text=True, timeout=300)
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            best = min(best, int(p.stdout.split()[1]) / 1_000_000)
-            if best < 1.0:
-                break
-        self.assertLess(best, 1.0)
+        p, instrs = instructions_of([exe], capture_output=True, text=True, timeout=1800)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        print("isqrt: %d instructions (%.2f s CPU in the program)" % (instrs, int(p.stdout.split()[1]) / 1_000_000),
+              file=sys.stderr)
+        self.assertLess(instrs, ISQRT_INSTRUCTIONS)
 
 
 class CompileSide(Tmp):
@@ -342,9 +342,9 @@ pub fn main() i32 {
 @performance
 class Crypto(Tmp):
     def test_cfb8_throughput(self) -> None:
-        """Phase 6f (D-371): AES-128-CFB8 at -O2 runs at 50 MB/s or more (one AES
+        """AES-128-CFB8 at -O2 runs at 50 MB/s or more (one AES
         block per byte; about 81 MB/s through OpenSSL on the development host,
-        2026-11-02; native on AES-NI / ARMv8 AES since D-3044)."""
+        2026-11-02; native on AES-NI / ARMv8 AES)."""
         exe = self.build(CFB8)
         best = float("inf")
         for _ in range(3):

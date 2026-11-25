@@ -1,0 +1,103 @@
+// An app's own std.db.orm database beside web.Push, as fridgie's Fridge Forecast uses them: items seeded in the
+// orm database, `compose` writes a notification from a query, two devices of web.PushTestService subscribe through
+// the hub, `notify` reaches both (the phone's push service decrypts the body), a device whose push service answers
+// 410 is pruned.  One function propagates both the orm's `std.db.Error` and the hub's `HubError` (`@from
+// Db(db.Error)`): this was I0001 in lowering (the inferred set had two `@from`s with an `Interrupted`).
+// expect-output:
+// seeded: 3
+// devices: 2
+// sent: 2 delivered, 0 pruned, 0 failed
+// phone got: {"title":"Fridge Forecast","body":"2 items to use soon: Milk, Spinach","tag":"forecast"}
+// after gone: 1 delivered, 1 pruned, 0 failed
+// devices: 1
+import std.db.orm
+import std.db.sqlite
+import std.io
+import std.io.Stdout
+import std.json
+import std.str.Str
+import std.str.StrBuf
+import std.web
+import std.web.push.Subscription
+
+const Item = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub days_left: i64,
+}
+
+const Schema = struct { pub items: Item }
+
+const Db = orm.Database(Schema, sqlite.Driver)
+
+fn seed(db: &mut Db) orm.DbError!usize {
+    let _ = db.exec { INSERT INTO items (name, days_left) VALUES ("Milk", 1) }?
+    let _ = db.exec { INSERT INTO items (name, days_left) VALUES ("Spinach", 2) }?
+    let _ = db.exec { INSERT INTO items (name, days_left) VALUES ("Rice", 300) }?
+    defer let all = db.query { SELECT id FROM items }?
+    Ok(all.len())
+}
+
+// The forecast: the items to use within three days, into `body`.
+fn compose(db: &mut Db, body: &mut StrBuf(256)) orm.DbError!web.Notification {
+    defer let soon = db.query { SELECT name FROM items WHERE days_left <= 3 ORDER BY days_left }?
+    _ = io.print(body, "{} items to use soon: ", soon.len())
+    for (k, r) in soon.as_slice().enumerate() {
+        if k > 0 { _ = io.print(body, ", ") }
+        _ = io.print(body, "{}", &r.name)
+    }
+    Ok(web.Notification {
+        title: Some("Fridge Forecast"),
+        body: Some(body.as_str().as_bytes()),
+        tag: Some("forecast")
+    })
+}
+
+fn line(w: Stdout, label: []u8, s: &web.Sent) void {
+    _ = w.print("{}: {} delivered, {} pruned, {} failed\n", label, s.delivered, s.pruned, s.failed)
+}
+
+fn forecast(env: &Env, svc: &web.PushTestService, w: Stdout) !void {
+    var db = Db.open(env.allocator(), ":memory:")?
+    defer db.close()
+    db.create_tables()?
+    w.print("seeded: {}\n", seed(&mut db)?)?
+    let push = web.Push([]u8).open(env, ":memory:", "mailto:ops@example.com", svc.options(true))?
+    defer push.deinit()
+
+    let phone = svc.device()?
+    defer phone.deinit()
+    let tablet = svc.device()?
+    defer tablet.deinit()
+    for dev in [&phone, &tablet] {
+        // (`Subscription.from_json` refuses the loopback endpoints of the test service; the hub checks them against
+        // its own policy, which allows loopback.)
+        let sub = json.decode_text(Subscription, env.allocator(), dev.subscription.as_bytes())?
+        defer sub.deinit()
+        push.subscribe(&"ada", &sub)?
+    }
+    w.print("devices: {}\n", push.devices(&"ada")?)?
+
+    var body = StrBuf(256).init()
+    let sent = push.notify("ada", compose(&mut db, &mut body)?)?
+    line(w, "sent", &sent)
+    if svc.last(env.allocator(), &phone)? is Some(got) {
+        _ = w.print("phone got: {}\n", Str.from_ascii(got.as_slice()) ?? "?")
+        got.deinit()
+    }
+    svc.answer_gone(&tablet)
+    body = StrBuf(256).init()
+    let again = push.notify("ada", compose(&mut db, &mut body)?)?
+    line(w, "after gone", &again)
+    w.print("devices: {}\n", push.devices(&"ada")?)?
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let w = env.stdout()
+    let r = web.PushTestService.run(&env, fn |&env, w| (svc: &web.PushTestService) !void {
+        forecast(&env, svc, w)
+    })?
+    r
+}

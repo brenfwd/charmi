@@ -2,7 +2,7 @@
 Gpa as the correctness allocator behind `--leak-check` (docs/checklists/phase7h-platform-malloc.md)
 .
 
-* MallocFactTests: charmi0/cheaders.py's "malloc" fact (`free_sized` when
+* MallocFactTests: the Python cheaders module's "malloc" fact (`free_sized` when
   <stdlib.h> declares it, `_Alignof(max_align_t)`) from probe text, and the
   host's.
 * ProcessAllocatorTests: tests/c_malloc/heap_stress.charmi (8 threads churning
@@ -23,7 +23,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import can_run_aarch64, charmi0
+from tests.unit.test_cross import can_run_aarch64, charmc
 from tests.unit.test_static import CI_MODE, QUICK, real_libc, run_with_timeout
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -53,7 +53,7 @@ class ProcessAllocatorTests(unittest.TestCase):
 
     def build(self, src: str, flags: list[str]) -> str:
         exe = os.path.join(self.tmp.name, "x" + str(len(os.listdir(self.tmp.name))))
-        r = charmi0(["build", src, "-o", exe] + flags)
+        r = charmc(["build", src, "-o", exe] + flags)
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -108,7 +108,7 @@ class StaticTests(unittest.TestCase):
             for flags in ([], ["--c-malloc=charmi", "--leak-check=all"]):
                 with self.subTest(arch=arch, flags=flags):
                     exe = os.path.join(self.tmp.name, arch + str(len(flags)))
-                    r = charmi0(["build", STRESS, "--target", arch + "-unknown-linux-llvm", "-o", exe] + flags,
+                    r = charmc(["build", STRESS, "--target", arch + "-unknown-linux-llvm", "-o", exe] + flags,
                                 env_extra=env)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     argv = [exe] if arch == "x86_64" else [shutil.which("qemu-aarch64") or "qemu-aarch64", exe]

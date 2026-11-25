@@ -1,4 +1,4 @@
-// C side of ffi_fn_ptr.charmi (phase 6a, D-333): a C function that calls
+// C side of ffi_fn_ptr.charmi: a C function that calls
 // back, one that takes a nullable callback, one returning a C function.
 #include <stddef.h>
 #include <stdint.h>

@@ -1,0 +1,101 @@
+import std.collections.List
+// Red team (std.http / std.web, 2026-11-24), expected to fail (tests/known_failures.txt): the server has no limit
+// on open connections and no deadline for a whole request head.  Every accepted socket gets a fiber (512 KiB stack)
+// and a slot in the server's list, so:
+//
+// * a client that opens thousands of sockets and sends one header byte every 29 s (under `read_timeout`, 30 s)
+//   holds them all for good (slowloris): file descriptors run out and `accept` fails for everyone;
+// * `/_web/reload` (every `web.spa` site) streams to any number of clients, with no `max_clients` as `web.Live`
+//   has, so idle EventSources alone exhaust the server;
+// * each connection may hold a body up to the route's limit in memory while it trickles in.
+//
+// `Options` needs a connection limit (past it: 503 and close, or stop accepting) and a deadline for the head.
+// This repro asks for `Options.max_connections`: it does not compile today.
+import std.fiber
+import std.fiber.Conn
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.io
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.web
+
+const STACK: usize = 262144
+
+const SITE = @embed_dir("web_site_data")
+
+const Nothing = struct {}
+
+const ROUTES = (web.spa(SITE),)
+
+const LIMIT: usize = 4
+
+// Opens LIMIT reload streams, then one more request: it must be refused.
+fn flood(env: &Env, addr: SocketAddr, w: Stdout) !void {
+    var held = List(Conn).init(env.allocator())
+    for _ in 0..LIMIT {
+        if fiber.connect(env.net(), addr) is Ok(c) {
+            var c = c
+            _ = c.write_all("GET /_web/reload HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            if held.try_push(c) is Err((_, back)) { back.close() }
+        }
+    }
+    let refused = match fiber.connect(env.net(), addr) {
+        Ok(extra) => {
+            var extra = extra
+            _ = extra.write_all(
+                "GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            var buf: [64]u8 = [0u8] ** 64
+            let n = extra.read(&mut buf).ok() ?? 0
+            let all: []u8 = &buf
+            let got = mem.starts_with(u8, all.slice(0, n) ?? "", "HTTP/1.1 503")
+            extra.close()
+            got
+        },
+        Err(_) => false,
+    }
+    let rest = for c in held.drain() { c.close() }
+    rest.free_empty()
+    w.print("connection {} refused {}\n", LIMIT + 1, refused)?
+    Ok()
+}
+
+fn run(env: &Env, w: Stdout) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var opts = http.Options.default()
+    opts.max_connections = LIMIT
+    var srv = http.Server.bind(env, "127.0.0.1:0", opts)?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    var state = Nothing {}
+    let server = sched.spawn_or_defer(STACK, fn |&mut srv, &state, &mut rx| () {
+        srv.run(&state, ROUTES, &mut rx)
+    })
+    let steps = sched.spawn_or_defer(STACK, fn |env, addr, w, stop| () {
+        if flood(env, addr, w).is_err() { _ = w.print("flood failed\n") }
+        _ = stop.try_send(Signal.Terminate)
+    })
+    steps.join()
+    server.join()
+    Ok()
+}
+
+pub fn main(env: Env) !void {
+    var out = env.stdout()
+    let r = run(&env, out)
+    env.finish()
+    r
+}
+
+// expect-output:
+// connection 5 refused true

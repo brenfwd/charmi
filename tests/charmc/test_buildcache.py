@@ -308,7 +308,7 @@ def setUpModule() -> None:
     def no_cache(why: str) -> None:
         if required:
             raise RuntimeError(f"CHARMI_BUILDCACHE_REQUIRED=1, but {why}")
-        raise unittest.SkipTest(f"{why} (a charmc without spec 8.7's build cache, D-625)")
+        raise unittest.SkipTest(f"{why} (a charmc without spec 8.7's build cache)")
 
     tmp = tempfile.mkdtemp(prefix="charmc-buildcache-probe-")
     try:
@@ -450,9 +450,9 @@ pub fn main() i32 {
 
 
 class EmbedDirTests(CacheCase):
-    """`@embed_dir` reads a tree through sema's C calls (D-1905): every
+    """`@embed_dir` reads a tree through sema's C calls: every
     listing, kind probe, realpath and read is in the input log, so a changed
-    tree is a miss (D-2000)."""
+    tree is a miss."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -932,16 +932,33 @@ class PhaseTimesTests(CacheCase):
         self.assertEqual(len(lines), 1, lines)
         return json.loads(lines[0])
 
+    def loaded_sources(self, args: list[str]) -> list[str]:
+        """The `.charmi` files `charmc check ARGS` loads, from its depfile: the program's own and the std modules
+        every program loads (std.meta, for derived `deinit`s, and its imports)."""
+        deps = os.path.join(self.tmp, "loaded.d")
+        r = self.run_charmc(["check", *args, "--no-cache", f"--emit-deps={deps}"])
+        self.assertEqual(r.status, 0, r.show())
+        with open(deps, encoding="utf-8") as f:
+            words = f.read().replace("\\\n", " ").split()
+        return sorted({w for w in words[1:] if w.endswith(".charmi")})
+
     def test_a_lone_file_parses_once(self) -> None:
-        write(os.path.join(self.tmp, "lone.charmi"), "pub fn main() void {}\n")
-        rec = self.times(["check", os.path.join(self.tmp, "lone.charmi"), "--no-cache"])
-        self.assertEqual(rec["counters"].get("parsed_files"), 1, rec)
+        lone = os.path.join(self.tmp, "lone.charmi")
+        write(lone, "pub fn main() void {}\n")
+        loaded = self.loaded_sources([lone])
+        self.assertIn(lone, loaded)
+        rec = self.times(["check", lone, "--no-cache"])
+        # every loaded file once: the lone file and the implicit std modules
+        self.assertEqual(rec["counters"].get("parsed_files"), len(loaded), (rec, loaded))
         self.assertGreater(rec["stages"]["stage_parse"], 0.0, rec)
 
     def test_imported_modules_count_as_parse_not_resolve(self) -> None:
+        loaded = self.loaded_sources(["src/main.charmi"])
         cold = self.times(["check", "src/main.charmi"])
-        # main, util (src/) and helper (extra/); the package imports no std module
-        self.assertEqual(cold["counters"].get("parsed_files"), 3, cold)
+        # main, util (src/) and helper (extra/), each once, besides the implicit std modules
+        own = [f for f in loaded if not os.path.isabs(f) or f.startswith(self.pkg)]
+        self.assertEqual(len(own), 3, loaded)
+        self.assertEqual(cold["counters"].get("parsed_files"), len(loaded), (cold, loaded))
         self.assertEqual(cold["counters"].get("build_misses"), 1, cold)
         stages = cold["stages"]
         self.assertGreater(stages["stage_parse"], 0.0, cold)

@@ -1,6 +1,6 @@
 """Unit tests for: packages with path and git dependencies,
 ``charmi.lock`` and the package cache (spec 7.3, 7.6;;
-charmi0/deps.py).
+the Python deps module).
 
 Manifest, lock and resolution errors (K0001, K0101, K0201) are unit tests like
 tests/unit/test_packages.py's, not corpus cases.  Git is exercised offline:
@@ -226,7 +226,7 @@ class CommandTests(GitCase):
         self.assertIn("charmi.toml", text)
         self.assertIn("g.charmi", text)
 
-    def test_charmi0_test_runs_the_roots_tests_only(self):
+    def test_charmc_test_runs_the_roots_tests_only(self):
         repo = self.make_repo(files={"src/g.charmi": 'pub fn triple(x: i32) i32 { x *% 3 }\n'
                                      'test "dep test" { if triple(1) != 3 { @fail("no") } }\n'})
         self.app_with(repo)

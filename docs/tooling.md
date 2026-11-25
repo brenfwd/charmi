@@ -367,6 +367,7 @@ plugin rule with a built-in rule's name takes its place.
 | Rule | Group | Finds | Fix |
 |---|---|---|---|
 | `self-assign` | correctness | `x = x` | removes it |
+| `option-release` | correctness | `errdefer if x is Some(v) { v.deinit() }` (also `defer`; rejected, T0806) | `errdefer x.deinit()` (D-option-release) |
 | `compound-assign` | style | `x = x + y` (also `-`, `*`, `&`, `\|`, `^`, `+%`, `-%`, `*%`) | `x += y` |
 | `bool-compare` | style | `c == true`, `c != false`, `c == false` | `c`, `not c` |
 | `needless-return` | style | `return v` (or a bare `return`) ending a function | `v` |
@@ -435,8 +436,8 @@ charmi move --keep-forwarders std.fs.walk std/fs/walk.charmi   # an API-preservi
   texts as overlays (fx-typed's check, `fix.typed.errors_of`), all at once; one with more errors than before
   refuses the rename and names the first new error, exit 1, nothing written.  A declaration move is verified the
   same way; a module move is checked after writing and undone.  `--no-verify` skips this, `--dry-run` prints the diff (after the check).
-- **Members of a constructed type** are found by the constructor's name (`std.collections.List.new_like`,
-  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.new_like()`, `mem.Box(T).new`).
+- **Members of a constructed type** are found by the constructor's name (`std.collections.List.init_like`,
+  `mem.Box.try_new`) and linked through every instance (`List(u8).init(..)`, `xs.init_like()`, `mem.Box(T).new`).
   A variant written `.Name` or through an inferred error set (`Fs.read_file.Error.Short`, the source type's
   variant) is linked too; a type's `Self` and a file naming it only through its module (`sdb.Error`, beside its
   own `DbError`) do not refuse the rename.
@@ -521,3 +522,53 @@ kebab-case name.  The three-digit codes of releases before the w23 renumbering s
 naming the new code; that table is `charmc/src/legacy_codes.charmi` and goes after one release.
 `tools/codemods/renumber_codes.py` applies `tools/codes/mapping.tsv` to the tree; `--check` (run by
 `tests/unit/test_renumber_codes.py`) refuses an old-style code anywhere new.
+
+## Offloading tests to machost
+
+`./x test` and `./x q test` use machost (M4 Pro, macOS arm64) as extra CPU on their own (`remote.maybe_offload`):
+
+- Std, unittest and corpus targets are offloaded when a probe (`ssh`, 2 s connect timeout, cached 60 s in
+  `~/.cache/charmi-tmp/machost-probe.json`) shows machost reachable, battery at least 20%, load per core at most 0.8, and
+  load per core not more than 0.5 above devhost's.  Otherwise the run is local with at most one dim line; a connection that
+  drops mid-run reruns locally with one line.  Logs and `./x q --last` are local; the exit code is the remote one.
+- `--local` or `CHARMI_OFFLOAD=0` force local; `--remote` forces machost (exit 2 when unreachable); `CHARMI_OFFLOAD_HOST`
+  names another host.  Always local: no targets (quick tier), charmc in-file tests, targets naming libc, libcxx, lsp,
+  vscode, queue, train, gate, preflight, seed or systemd (`LOCAL_ONLY_MARKERS`), and everything under `ci.sh` (it sets
+  `CHARMI_OFFLOAD=0`: the gate and the train stay on devhost).
+
+The explicit form, with the same fallback and no load check:
+
+```
+./x remote [-t SECONDS] q test std.json tests.unit.test_x -k name
+```
+
+- Opt-in, per call.  Only `q test`, `test` and `try` run there; the gate, `queue`, `land` and every other command are
+  refused (exit 2): the train's gate stays authoritative on devhost.
+- `tools/xcli/remote.py` reads `~/.local/bin/machost-health`.  Unreachable, battery under 20%, an rsync failure or a
+  host refusal (under 10 GB free) makes it run the same command locally, saying why on stderr.
+- rsync (`.gitignore` honoured; no `.git`, `build`, `.venv`, `scratch`) goes to `~/charmi-ci/offload/<lane>` on
+  machost, `<lane>` the worktree directory without `charmi-`.  `tools/machost_offload_host.sh` runs `./x ...` there
+  with the toolchain of `tools/ci_remote_host.sh` (`~/.config/charmi/ci-remote.env`); a new lane directory starts from
+  an APFS clone of `~/charmi-ci/wt/build` (the macOS CI worktree: the lane macos-catchup's checkout and toolchain).
+- Disk: the offload directories are capped at 20 GB in total; before each run the least recently used lane directory
+  is deleted (never the current one, never anything outside `~/charmi-ci/offload/`).
+- Evidence: output ends `offload: exit N [machost darwin-arm64]`.  A pass there counts as macOS evidence; Linux-only
+  tests skip themselves on darwin and prove nothing about Linux.  Needs `make vendored` done once on machost (the
+  shared `~/.cache/charmc`); with it missing the run fails fast with that message.
+- No `.git` there: a test that needs git history fails remotely; run it locally.
+
+## Machine-wide job budget (load governor)
+
+Every worktree's parallel test/compile jobs share one budget, so devhost's load stays near its core count however many
+lanes run `./x test`, `run_tests.py` or `./ci.sh` at once.
+
+- `tests/slots.py`: `flock` slots in `~/.cache/charmi-tmp/slots` (next to `charmc-slot`'s).  A job (`tests/jobserver.py`
+  `acquire`/`token`, a test shard) holds one; `CHARMC_JOB_SLOTS=N` sets the total (default nproc, `0` = off).  Waiters queue
+  FIFO per class, so nobody starves; a killed job frees its slot.  A shard holds one slot for its children
+  (`CHARMC_JOB_SLOTS=0`).
+- The train's gate (`CHARMC_JOB_SLOTS=N,gate`, set by `tools/coord/gate.sh`) owns the first half of the
+  slots while it runs; lanes use them when no gate does.
+- `CHARMI_CI_JOBS` is honored everywhere a `-j` or shard count is picked (`ci.sh`, `run_tests.py`, shards);
+  `-j` and `CHARMI_TEST_JOBS` still win.
+- `./x queue add`'s smoke runs the lane's `--tests` through `./x remote q test` (machost, local fallback) when machost
+  is usable, then `./ci.sh --smoke --affected` locally (fmt, goldens, Linux-only stages) with no `GATE_TESTS`.

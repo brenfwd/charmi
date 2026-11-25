@@ -8,7 +8,7 @@ PATH, else the bootstrap's own interpreter (bootstrap/wasm.c, built once with
 ``cc``): the corpus then exercises the trust root of the wasm bootstrap too.
 
 * TripleTests: the spellings of the target, `target_supported`, the LLVM triple.
-* LayoutTests: charmc's data-layout table (targets.data_layout, D-1946) is
+* LayoutTests: charmc's data-layout table (targets.data_layout) is
   LLVM's, for every supported triple (needs a clang of LLVM 22 or later).
 * FactsTests: std/sys/wasi.charmi's constants and charmc's fixed WASI C facts
   are the SDK's headers' values.
@@ -154,7 +154,7 @@ class TripleTests(unittest.TestCase):
                 self.assertIn("did you mean `--target wasm32-wasi`? (WASI preview 1)", out)
 
 
-# targets.data_layout (charmc/src/build/targets.charmi), the table D-1946 keeps.
+# targets.data_layout (charmc/src/build/targets.charmi), the table it keeps.
 LAYOUTS = {
     "x86_64-unknown-linux-gnu": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
     "aarch64-unknown-linux-gnu":
@@ -502,7 +502,7 @@ CORPUS_SKIP_RE = re.compile(r"\bF0204\b")
 
 
 class InterpTests(unittest.TestCase):
-    """bootstrap/wasm.c, the trust root of the wasm bootstrap (D-1948)."""
+    """bootstrap/wasm.c, the trust root of the wasm bootstrap."""
 
     def test_builds_warning_free(self):
         cc = os.environ.get("CC", "cc")
@@ -589,7 +589,7 @@ _facts: list[str] = []
 
 
 def c_facts() -> str:
-    """The host's `$CHARMI_C_FACTS` (D-1949), measured with `$CC` as bootstrap/wasm_bootstrap.sh does."""
+    """The host's `$CHARMI_C_FACTS`, measured with `$CC` as bootstrap/wasm_bootstrap.sh does."""
     if _facts:
         return _facts[0]
     cc = os.environ.get("CC", "cc")
@@ -619,7 +619,7 @@ def c_facts() -> str:
 
 
 class SeedTests(unittest.TestCase):
-    """The wasm seed (D-1949): its manifest, and that it compiles like HEAD's charmc."""
+    """The wasm seed: its manifest, and that it compiles like HEAD's charmc."""
 
     def test_head_entry_point_checks_for_wasm(self):
         # What tools/wasm_seed.py builds, check-only: charmc's wasm entry point and every module it imports must be
@@ -736,7 +736,7 @@ class SeedTests(unittest.TestCase):
 
 # The stack charmc's wasm entry point may need (P0202's static bound): the seed is linked with
 # tools/wasm_seed.py's larger `--main-stack`, so a regrowth fails here first and the seed keeps its margin.  The
-# bound was 584 MiB on 8e1586f2, 389 MiB after D-3230 (the sema/comptime recursion: about 50 `@recursive` functions
+# bound was 584 MiB on 8e1586f2, 389 MiB after the recursion fix (the sema/comptime recursion: about 50 `@recursive` functions
 # in one component, each counted at its own max_depth) and 298 MiB after
 # It regrew to 318 MiB on ee6c2003 (comptime-meta-4's
 # `comptime match` path put a 4 KiB piece, `check_match` -> `untaken.check_comptime_match` -> `no_type_arm` ->
@@ -752,7 +752,7 @@ STACK_BUDGET = "310M"
 
 
 class SeedStackTests(unittest.TestCase):
-    """charmc's wasm entry point fits STACK_BUDGET (D-3230)."""
+    """charmc's wasm entry point fits STACK_BUDGET."""
 
     @unittest.skipIf(os.environ.get("CHARMI_CROSS", "") == "skip", "CHARMI_CROSS=skip: the `cross` stage runs it")
     def test_wasm_entry_stack_fits_the_budget(self):

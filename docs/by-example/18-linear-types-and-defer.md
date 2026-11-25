@@ -79,6 +79,10 @@ second call failed: true
   type whose release is named otherwise marks it, `@release pub fn close(self: Self) void { .. }`. Every rule above
   holds: it is skipped where `buf` was handed on or released by hand. `errdefer let x = e` releases only at error
   exits.
+- An optional linear value, `key: ?Key`, has `Key`'s release methods: `key.deinit()` releases it when it is `Some`
+  and does nothing for `None`.  So `errdefer key.deinit()` (or `defer key.deinit()`, `defer let key = load()`)
+  needs no helper function, and is disarmed where `key` was unwrapped (`if key is Some(k) { k.keep() }`) or
+  handed on.  `errdefer if key is Some(k) { k.deinit() }` is an error whose fix is that one call.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L0003`): release the
@@ -93,6 +97,11 @@ second call failed: true
   (rolling back a partial write), and for a release that can fail (`File.close`): a `defer` must not drop an `E!T`
   (`L0206`), so close by hand with `f.close()?` on the success path and `errdefer f.close()` covers the `?`s.
 - `defer { .. }` with a block may mention only plain (non-linear) values, for logging and the like.
+- A struct that only owns other releasable values needs no destructor: with no `deinit` of its own and every
+  linear field's type having `deinit(self: Self) void`, it gets `deinit` (and `DISPOSABLE = true`) derived, which
+  releases the fields in reverse declaration order: `const Message = struct { sender: String, text: String }`, then
+  `defer m.deinit()`.  It stays linear (forgetting `m` is still `L0001`); only the body is written for you.  A
+  field whose release can fail (a `File`) means writing `deinit` by hand, and `@linear(manual)` opts out (spec 4.9).
 - Collections, `String`, `File`, sockets and `Env` itself are linear. Plain values (numbers, slices, references)
   are free and need nothing.
 

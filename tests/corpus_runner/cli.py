@@ -99,7 +99,7 @@ def main(argv: list[str]) -> int:
                 opts.cache_twice_debug = c.name
                 break
     # CHARMI_TEST_JOBS: the default when -j is not given (a gate running beside another one lowers it, D-1478)
-    jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or 0) or os.cpu_count() or 1)
+    jobs = args.jobs if args.jobs > 0 else (int(os.environ.get("CHARMI_TEST_JOBS") or os.environ.get("CHARMI_CI_JOBS") or 0) or os.cpu_count() or 1)
     server_tmp = None
     try:
         return run_main(args, opts, cases, jobs)
@@ -127,10 +127,10 @@ def run_main(args: argparse.Namespace, opts: Options, cases: list[TestCase], job
             futures = [pool.submit(timed_case, c, opts) for c in cases]
             for fut in futures:
                 r, more = fut.result()
-                r = apply_known(r, opts.known)
+                r = apply_known(r, opts.known, opts.lint_only)
                 results.append(r)
                 if more is not None:
-                    also.append(apply_known(more, opts.known))
+                    also.append(apply_known(more, opts.known, opts.lint_only))
                 print_result(r, opts.verbose)
     also_ok = True
     if len(opts.also_variants) > 0:

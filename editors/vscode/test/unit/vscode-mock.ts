@@ -380,7 +380,7 @@ export interface MockState {
   /** the language status item (createLanguageStatusItem) and the information messages shown */
   status?: { text: string; detail: string; severity: number };
   infos?: string[];
-  /** text sent to terminals created with `window.createTerminal` (phase 5a's test lenses) */
+  /** text sent to terminals created with `window.createTerminal` (test lenses) */
   terminalText?: string[];
   /** number of terminals created */
   terminals?: number;

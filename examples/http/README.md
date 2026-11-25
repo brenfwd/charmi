@@ -1,7 +1,7 @@
 # HTTP/1.1 server with a bounded parser
 
 A minimal HTTP/1.1 server: request line, headers, `Content-Length` and chunked bodies, keep-alive and pipelining.
-Phase 11z, item 2.  The parser is the point: it reads untrusted text under hard limits and never allocates past them.
+The parser is the point: it reads untrusted text under hard limits and never allocates past them.
 
 ```
 cd examples/http && charmc run          # a loopback session: pipelined requests, a chunked body, two rejected requests
