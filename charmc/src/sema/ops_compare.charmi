@@ -1,5 +1,6 @@
 import diagnostics.Abort
 import diagnostics.Span
+import diagnostics.Text
 import frontend.ast
 import frontend.ast.Ast
 import frontend.ast.Kind
@@ -45,6 +46,7 @@ import sema.state
 // ops_compare: part of the former ops split (see docs/checklists/w23-r-split-2.md).
 import sema.state.Checker
 import sema.state_say.say
+import sema.state_say.say_ts_text
 import sema.state_say.say_ty_plain
 import sema.state_say.say_variant_name
 import sema.state_say.take
@@ -444,8 +446,8 @@ pub fn compare_op(
         match ck.ts.kind(ty) {
             Ty.Bool => { ok = true },
             Ty.RawPtr(_) => { ok = true },
-            Ty.Tuple(_) | Ty.Enum(_) | Ty.Slice(_) | Ty.Array(_) | Ty.Ref(_) => {
-                if eq_comparable(&mut ck.ts, ty)? { ok = true }
+            Ty.Tuple(_) | Ty.Enum(_) | Ty.Struct(_) | Ty.Slice(_) | Ty.Array(_) | Ty.Ref(_) => {
+                if eq_comparable(&mut ck.ts, ty, Some(ck.v.scope))? { ok = true }
             },
             _ => {},
         }
@@ -463,17 +465,18 @@ pub fn compare_op(
                     "views have no `==`: they erase the type behind them; compare the values through a method of the interface (decisions D-200)"
             },
             Ty.Struct(_) => {
+                if eqop {
+                    no_derived_eq(ck, op, ty, op_span)?
+                    return expr.err_expr(&mut ck.hir, sp)
+                }
                 say(ck, "`")?
                 op_say(ck, op)?
                 say(ck, "` does not compare structs: `")?
                 say_ty_plain(ck, ty)?
                 say(ck, "` is a struct")?
                 first_msg = false
-                help = if eqop {
-                    "compare the fields, or give the struct a `fn eql(self: &Self, o: &Self) bool` and call it (decisions D-1670)"
-                } else {
+                help =
                     "compare a field, or give the struct a `fn less(self: &Self, o: &Self) bool` (`collections.Ordered`) and call it: `a.less(&b)` (decisions D-1670, D-2747)"
-                }
                 label = "a struct"
             },
             Ty.Enum(_) => {
@@ -490,46 +493,8 @@ pub fn compare_op(
                     help =
                         "an inferred error set can still grow; use `match`, or name the error type as an `enum` (decisions D-1670)"
                 } else {
-                    var pk: u32 = 0
-                    let nv = variant_count(&ck.ts, ty)
-                    while pk < nv and variant_payload(&ck.ts, ty, pk).is_none() {
-                        pk +%= 1
-                    }
-                    if pk < nv {
-                        let pt = variant_payload(&ck.ts, ty, pk) ?? ty
-                        say(ck, "`")?
-                        op_say(ck, op)?
-                        say(ck, "` compares enums without payloads; `")?
-                        say_ty_plain(ck, ty)?
-                        say(ck, "` has payloads")?
-                        first_msg = false
-                        let m = take(ck)?
-                        say(ck, "`")?
-                        say_ty_plain(ck, ty)?
-                        say(ck, ".")?
-                        say_variant_name(ck, ty, pk)?
-                        say(ck, "` carries a `")?
-                        say_ty_plain(ck, pt)?
-                        say(ck, "`")?
-                        let lb = take(ck)?
-                        say(ck, "test the variant with `e is .")?
-                        say_variant_name(ck, ty, pk)?
-                        say(ck, "(_)`, or compare the payloads in a `match` (decisions D-1670)")?
-                        let hp = take(ck)?
-                        expr.error(
-                            ck,
-                            "T0006",
-                            m,
-                            Some(op_span),
-                            lb,
-                            &expr.NO_LABELS,
-                            &expr.NO_NOTES,
-                            Some(hp),
-                        )?
-                        return expr.err_expr(&mut ck.hir, sp)
-                    }
-                    help =
-                        "this enum has a variant of a type that cannot be compared (decisions D-1670)"
+                    no_derived_eq(ck, op, ty, op_span)?
+                    return expr.err_expr(&mut ck.hir, sp)
                 }
             },
             Ty.Slice(_) | Ty.Array(_) => {
@@ -577,6 +542,185 @@ pub fn compare_op(
         return mk_bool(&mut ck.hir, sp, if matches_eq(op) { x == y } else { x != y })
     }
     mk_binary(ck, types.BOOL, sp, name, l, r, op_span)
+}
+
+/// T0006 for `==` / `!=` on a struct or enum with no derived `==` (decisions D-1670, magic-structural-eq):
+/// at the operator, it names the part that stops it and says the fix.
+fn no_derived_eq(ck: &mut Checker, op: Op, ty: TypeId, op_span: Span) Abort!void {
+    match core.eq_shape(&ck.ts, ty, Some(ck.v.scope)) {
+        .OwnEql => {
+            say_on(ck, op, ty, "` does not call `eql`: `")?
+            say_ty_plain(ck, ty)?
+            say(ck, "` declares its own")?
+            let m = take(ck)?
+            say(ck, "`")?
+            say_ty_plain(ck, ty)?
+            say(ck, "` declares `eql`")?
+            let lb = take(ck)?
+            say(
+                ck,
+                "call it, `a.eql(&b)`: a type with its own `eql` decides what equal means, so `==` stays explicit",
+            )?
+            return eq_error(ck, m, lb, op_span)
+        },
+        .Private(k) => {
+            say_on(ck, op, ty, "` compares every field, and `")?
+            say_field_name(ck, ty, k)?
+            say(ck, "` is private")?
+            let m = take(ck)?
+            say(ck, "a field `==` cannot see")?
+            let lb = take(ck)?
+            say(ck, "make `")?
+            say_field_name(ck, ty, k)?
+            say(ck, "` `pub`, or ")?
+            say_eql_fix(ck, ty)?
+            return eq_error(ck, m, lb, op_span)
+        },
+        .Derived => {
+            if ck.ts.struct_of(ty).is_some() {
+                for k in 0..ck.ts.field_count(ty) {
+                    let ft = ck.ts.field_ty(ty, k)
+                    if eq_comparable(&mut ck.ts, ft, Some(ck.v.scope))? { continue }
+                    say_on(ck, op, ty, "` compares field by field, and field `")?
+                    say_field_name(ck, ty, k)?
+                    say(ck, ": ")?
+                    say_ty_plain(ck, ft)?
+                    say(ck, "` has no `==`")?
+                    let m = take(ck)?
+                    return part_error(ck, m, ty, ft, Some(k), op_span)
+                }
+            } else {
+                for v in 0..variant_count(&ck.ts, ty) {
+                    let pt = variant_payload(&ck.ts, ty, v) ?? continue
+                    if eq_comparable(&mut ck.ts, pt, Some(ck.v.scope))? { continue }
+                    say_on(ck, op, ty, "` compares the payloads, and `")?
+                    say_ty_plain(ck, ty)?
+                    say(ck, ".")?
+                    say_variant_name(ck, ty, v)?
+                    say(ck, "` carries a `")?
+                    say_ty_plain(ck, pt)?
+                    say(ck, "`, which has no `==`")?
+                    let m = take(ck)?
+                    return part_error(ck, m, ty, pt, None, op_span)
+                }
+            }
+            say_on(ck, op, ty, "` has no derived form: `")?
+            say_ty_plain(ck, ty)?
+            say(ck, "` contains itself")?
+            let m = take(ck)?
+            say(ck, "a recursive type")?
+            let lb = take(ck)?
+            say_eql_fix(ck, ty)?
+            eq_error(ck, m, lb, op_span)
+        },
+        _ => {
+            say_on(ck, op, ty, "` cannot be applied to `")?
+            say_ty_plain(ck, ty)?
+            say(ck, "`")?
+            let m = take(ck)?
+            say(ck, "a linear type, a closure or a union has no derived `==`")?
+            let lb = take(ck)?
+            say_eql_fix(ck, ty)?
+            eq_error(ck, m, lb, op_span)
+        },
+    }
+}
+
+/// Says "`==` on `T`" and then `rest`.
+fn say_on(ck: &mut Checker, op: Op, ty: TypeId, rest: []u8) Abort!void {
+    say(ck, "`")?
+    op_say(ck, op)?
+    say(ck, "` on `")?
+    say_ty_plain(ck, ty)?
+    say(ck, rest)
+}
+
+/// Says the name of field `k` of struct `ty`.
+fn say_field_name(ck: &mut Checker, ty: TypeId, k: u32) Abort!void {
+    let st = ck.ts.struct_of(ty) ?? return Ok()
+    let name = match st.fields.get(k as usize) {
+        Some(f) => f.name,
+        None => return Ok(),
+    }
+    say_ts_text(ck, name)
+}
+
+/// The usual fix: write `eql` for `ty` and call it.
+fn say_eql_fix(ck: &mut Checker, ty: TypeId) Abort!void {
+    say(ck, "give `")?
+    say_ty_plain(ck, ty)?
+    say(ck, "` a `fn eql(self: &Self, other: &Self) bool` and call `a.eql(&b)`")
+}
+
+/// T0006 for part `pt` of `ty` (field `field`, or a payload) that has no `==`; the help says why when `pt` is a
+/// struct or enum.
+fn part_error(
+    ck: &mut Checker,
+    m: Text,
+    ty: TypeId,
+    pt: TypeId,
+    field: ?u32,
+    op_span: Span,
+) Abort!void {
+    say(ck, "`")?
+    say_ty_plain(ck, pt)?
+    say(ck, "` is not comparable")?
+    let lb = take(ck)?
+    if innermost(&ck.ts, pt) == ty {
+        say(ck, "`")?
+        say_ty_plain(ck, ty)?
+        say(ck, "` contains itself, so it has no derived `==`: ")?
+        say_eql_fix(ck, ty)?
+        return eq_error(ck, m, lb, op_span)
+    }
+    match core.eq_shape(&ck.ts, pt, Some(ck.v.scope)) {
+        .OwnEql => {
+            say(ck, "`")?
+            say_ty_plain(ck, pt)?
+            say(ck, "` declares `eql`, which `==` never calls: ")?
+            if field is Some(k) {
+                say(ck, "compare that field with `a.")?
+                say_field_name(ck, ty, k)?
+                say(ck, ".eql(&b.")?
+                say_field_name(ck, ty, k)?
+                say(ck, ")` and the others with `==`, or ")?
+            }
+        },
+        .Private(k) => {
+            say(ck, "`")?
+            say_ty_plain(ck, pt)?
+            say(ck, "` has a private field, `")?
+            say_field_name(ck, pt, k)?
+            say(ck, "`: ")?
+        },
+        _ => {},
+    }
+    say_eql_fix(ck, ty)?
+    eq_error(ck, m, lb, op_span)
+}
+
+/// The element type under the slices, arrays, references and options of `t` (`[]?&T` gives `T`).
+fn innermost(ts: &types.Types, t: TypeId) TypeId {
+    var cur = t
+    for _ in 0..core.EQ_WALK_DEPTH {
+        cur = match ts.kind(cur) {
+            Ty.Slice(s) => s.to,
+            Ty.Array(a) => a.elem,
+            Ty.Ref(r) => r.to,
+            _ => if is_option(ts, cur) {
+                variant_payload(ts, cur, types.SOME_VARIANT) ?? cur
+            } else {
+                return cur
+            },
+        }
+    }
+    cur
+}
+
+fn eq_error(ck: &mut Checker, m: Text, lb: Text, op_span: Span) Abort!void {
+    say(ck, " (decisions D-1670, magic-structural-eq)")?
+    let hp = take(ck)?
+    expr.error(ck, "T0006", m, Some(op_span), lb, &expr.NO_LABELS, &expr.NO_NOTES, Some(hp))
 }
 
 pub fn matches_eq(op: Op) bool {
