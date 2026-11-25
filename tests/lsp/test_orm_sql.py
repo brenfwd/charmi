@@ -54,9 +54,9 @@ fn add(db: &mut Db, body: NewProduct) !void {
 const ProductPatch = struct { pub name: ?String, pub upc: ??String }
 
 fn bulk(db: &mut Db, ids: []i64, patch: ProductPatch) !void {
+    defer patch.deinit()
     defer let names = db.query { SELECT name FROM products WHERE id IN $ids }?
     let n = db.exec { UPDATE products SET name = $patch.name ?? name, upc = $patch.upc ?? upc WHERE id = 1 }?
-    patch.deinit()
     _ = (names.len(), n)
     Ok()
 }
