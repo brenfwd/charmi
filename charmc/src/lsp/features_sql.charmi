@@ -1,0 +1,1077 @@
+// lsp.features_sql: completion and hover inside the SQL of std.db.orm's statement macros
+// (docs/std/30-typed-sql.md "Editor support"): `db.query { .. }`, `db.first_as(Row, { .. })`, `Db.sql { .. }`
+// a view's `orm.view(Row, { .. })` and a view's `pub const VIEW: Tokens = quote { .. }`.
+//
+// The macros check their SQL at compile time against the schema struct `S` of `orm.Database(S, D)`, which the
+// database type exposes as `pub const Tables = S`.  The server reads that constant's value (as it reads a method
+// family's struct, `index_resolve.family_struct`): its `pub` fields are the tables and views, and their structs'
+// `pub` fields the columns.  The SQL itself is raw tokens no stage keeps a tree of, so the clause around the
+// cursor and the tables a statement names are read from the text here.
+
+import diagnostics.Abort
+import diagnostics.NONE
+import frontend.resolve
+import lsp.analysis.Analysis
+import lsp.documents.LineIndex
+import lsp.features.add
+import lsp.features.byte
+import lsp.features.u32_of
+import lsp.features_decl_text.write_type
+import lsp.features_hover.hover_markdown
+import lsp.features_hover.put_hover
+import lsp.index
+import lsp.index.Index
+import lsp.index_walk
+import lsp.jsonrpc
+import sema.state_values.CtVal
+import sema.types
+import std.collections.List
+import std.mem
+import support.ids
+import support.ids.TypeId
+
+/// The macros whose one argument is the statement: `db.query { .. }`.
+const BODY_MACROS: [_][]u8 = ["query", "first", "exec", "sql"]
+/// The macros that take a row type first: `db.query_as(Row, { .. })`.
+const ROW_MACROS: [_][]u8 = ["query_as", "first_as"]
+
+/// The words after which a table name is written.
+const TABLE_WORDS: [_][]u8 = ["FROM", "JOIN", "INTO", "UPDATE"]
+
+/// Words that end a FROM item, so they are not read as its alias.
+const NOT_ALIAS: [_][]u8 = [
+    "WHERE",
+    "ON",
+    "USING",
+    "JOIN",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "OUTER",
+    "CROSS",
+    "FULL",
+    "NATURAL",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "SET",
+    "VALUES",
+    "RETURNING",
+    "DEFAULT",
+    "SELECT",
+    "WINDOW",
+    "ON",
+    "DO",
+    "AS",
+]
+
+/// The SQL keywords the translator reads (std.db.orm.parse), offered in upper case.
+pub const SQL_KEYWORDS: [_][]u8 = [
+    "SELECT",
+    "DISTINCT",
+    "FROM",
+    "WHERE",
+    "AND",
+    "OR",
+    "NOT",
+    "IN",
+    "IS",
+    "NULL",
+    "LIKE",
+    "GLOB",
+    "BETWEEN",
+    "EXISTS",
+    "CASE",
+    "WHEN",
+    "THEN",
+    "ELSE",
+    "END",
+    "CAST",
+    "AS",
+    "COLLATE",
+    "NOCASE",
+    "JOIN",
+    "LEFT",
+    "INNER",
+    "CROSS",
+    "ON",
+    "USING",
+    "GROUP",
+    "BY",
+    "HAVING",
+    "ORDER",
+    "ASC",
+    "DESC",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "ALL",
+    "INTERSECT",
+    "EXCEPT",
+    "WITH",
+    "RECURSIVE",
+    "INSERT",
+    "INTO",
+    "VALUES",
+    "DEFAULT",
+    "UPDATE",
+    "SET",
+    "DELETE",
+    "RETURNING",
+    "CONFLICT",
+    "DO",
+    "NOTHING",
+    "REPLACE",
+    "IGNORE",
+    "FILTER",
+    "TRUE",
+    "FALSE",
+]
+
+/// The functions std.db.orm accepts (std/db/orm/parse/funcs.charmi `FUNCS`; tests/unit/test_lsp_sql_functions.py
+/// keeps the two lists equal): (name, what it gives).
+pub const SQL_FUNCTIONS: [_]([]u8, []u8) = [
+    ("count", "aggregate: INTEGER"),
+    ("sum", "aggregate: INTEGER or REAL, NULL over no rows"),
+    ("total", "aggregate: REAL"),
+    ("avg", "aggregate: REAL, NULL over no rows"),
+    ("min", "smallest argument (aggregate with one)"),
+    ("max", "largest argument (aggregate with one)"),
+    ("group_concat", "aggregate: TEXT"),
+    ("json_group_array", "aggregate: TEXT (JSON)"),
+    ("json_group_object", "aggregate: TEXT (JSON)"),
+    ("coalesce", "the first argument that is not NULL"),
+    ("ifnull", "the first argument that is not NULL"),
+    ("nullif", "NULL when the arguments are equal"),
+    ("iif", "iif(condition, then, else)"),
+    ("abs", "the absolute value"),
+    ("round", "REAL: round(x [, digits])"),
+    ("random", "INTEGER"),
+    ("length", "INTEGER"),
+    ("lower", "TEXT"),
+    ("upper", "TEXT"),
+    ("trim", "TEXT"),
+    ("ltrim", "TEXT"),
+    ("rtrim", "TEXT"),
+    ("substr", "TEXT: substr(text, start [, length])"),
+    ("substring", "TEXT: substring(text, start [, length])"),
+    ("instr", "INTEGER: instr(text, part)"),
+    ("replace", "TEXT: replace(text, old, new)"),
+    ("printf", "TEXT: printf(format, ..)"),
+    ("format", "TEXT: format(format, ..)"),
+    ("hex", "TEXT"),
+    ("quote", "TEXT"),
+    ("typeof", "TEXT"),
+    ("unicode", "INTEGER"),
+    ("char", "TEXT"),
+    ("randomblob", "BLOB"),
+    ("zeroblob", "BLOB"),
+    ("changes", "INTEGER: rows the last statement changed"),
+    ("total_changes", "INTEGER"),
+    ("last_insert_rowid", "INTEGER"),
+    ("date", "TEXT"),
+    ("time", "TEXT"),
+    ("datetime", "TEXT"),
+    ("julianday", "REAL"),
+    ("unixepoch", "INTEGER"),
+    ("strftime", "TEXT: strftime(format, time, ..)"),
+    ("json", "TEXT (JSON)"),
+    ("json_extract", "json_extract(json, path, ..): any kind, may be NULL"),
+    ("json_type", "TEXT, may be NULL"),
+    ("json_valid", "bool"),
+    ("json_object", "TEXT (JSON)"),
+    ("json_array", "TEXT (JSON)"),
+    ("json_array_length", "INTEGER, may be NULL"),
+    ("json_patch", "TEXT (JSON)"),
+    ("json_set", "TEXT (JSON)"),
+    ("json_insert", "TEXT (JSON)"),
+    ("json_replace", "TEXT (JSON)"),
+    ("json_remove", "TEXT (JSON)"),
+    ("json_quote", "TEXT (JSON)"),
+    ("sqlite_version", "TEXT"),
+]
+
+// LSP CompletionItemKind values.
+const CK_FUNCTION: u64 = 3
+const CK_FIELD: u64 = 5
+const CK_VARIABLE: u64 = 6
+const CK_CLASS: u64 = 7
+const CK_KEYWORD: u64 = 14
+
+/// A statement macro's SQL around a cursor: the body between `open` (its `{`) and `close` (its `}`, or the end of
+/// the text), and the schema struct the database reads.  `row` is an `orm.view(Row, { .. })`'s `Row`, whose fields
+/// the SELECT's columns are (completed after `AS`).
+pub const SqlSite = struct {
+    pub open: u32,
+    pub close: u32,
+    pub schema: TypeId,
+    pub row: ?TypeId,
+}
+
+/// A table the statement names: the name or alias it is written as, and the table's index in the schema.
+const InScope = struct {
+    name: []u8,
+    table: u32,
+}
+
+fn is_space(c: u8) bool { c == b' ' or c == 9 or c == 10 or c == 13 }
+
+fn fold(c: u8) u8 { if c >= b'a' and c <= b'z' { c - 32 } else { c } }
+
+/// Whether `a` and `b` are the same word in any case (SQL keywords and function names).
+fn word_is(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if fold(byte(a, i)) != fold(byte(b, i)) { return false } }
+    true
+}
+
+fn word_in(w: []u8, kws: [][]u8) bool {
+    for k in kws { if word_is(w, k) { return true } }
+    false
+}
+
+fn skip_space_back(text: []u8, at: usize) usize {
+    var j = at
+    while j > 0 and is_space(byte(text, j - 1)) { j -= 1 }
+    j
+}
+
+/// The identifier ending at `e` (its start; `e` when there is none).
+fn ident_back(text: []u8, e: usize) usize {
+    var s = e
+    while s > 0 and index_walk.is_ident(byte(text, s - 1)) { s -= 1 }
+    s
+}
+
+/// The `{` of the innermost brace group around `off`, if any (strings are not told apart: SQL text in a macro
+/// is written in double quotes and rarely holds a brace).
+fn open_brace(text: []u8, off: usize) ?usize {
+    var depth: u32 = 0
+    var i = off
+    while i > 0 {
+        i -= 1
+        let c = byte(text, i)
+        if c == b'}' {
+            depth +%= 1
+        } else if c == b'{' {
+            if depth == 0 { return Some(i) }
+            depth -= 1
+        }
+    }
+    None
+}
+
+/// The `}` that closes the group opened at `open`, else the end of the text (a statement being typed).
+fn close_brace(text: []u8, open: usize) usize {
+    var depth: u32 = 0
+    for i in open +% 1..text.len {
+        let c = byte(text, i)
+        if c == b'{' {
+            depth +%= 1
+        } else if c == b'}' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+    }
+    text.len
+}
+
+/// For a group opened at `open` as the second argument of `name(Row, {`: the end of `name`.
+fn row_form_call(text: []u8, open: usize) ?usize {
+    var j = skip_space_back(text, open)
+    if j == 0 or byte(text, j - 1) != b',' { return None }
+    // Back over the row type to the `(`.
+    j = skip_space_back(text, j - 1)
+    while j > 0 and (index_walk.is_ident(byte(text, j - 1)) or byte(text, j - 1) == b'.') {
+        j -= 1
+    }
+    j = skip_space_back(text, j)
+    if j == 0 or byte(text, j - 1) != b'(' { return None }
+    Some(skip_space_back(text, j - 1))
+}
+
+/// The receiver `db` of `db.<macro> {` / `db.<macro>(Row, {`, as (start, end), for the group opened at `open`.
+fn macro_receiver(text: []u8, open: usize) ?(usize, usize) {
+    let row_end = row_form_call(text, open)
+    let row_form = row_end.is_some()
+    let j = row_end ?? skip_space_back(text, open)
+    let ws = ident_back(text, j)
+    if ws == j or ws == 0 or byte(text, ws - 1) != b'.' { return None }
+    let w = text.slice(ws, j) ?? ""
+    let known = if row_form { word_in(w, &ROW_MACROS) } else { word_in(w, &BODY_MACROS) }
+    if not known or not is_lower_word(w) { return None }
+    // The receiver: `db`, `self.db`, `Db`.
+    let re = ws - 1
+    var rs = re
+    while rs > 0 and (index_walk.is_ident(byte(text, rs - 1)) or byte(text, rs - 1) == b'.') {
+        rs -= 1
+    }
+    if rs == re { return None }
+    Some((rs, re))
+}
+
+/// The name of the constant `const Name = orm.view(Row, {` defines, when the group opened at `open` is a view's.
+fn view_macro_const(text: []u8, open: usize) ?[]u8 {
+    let e = row_form_call(text, open) ?? return None
+    let ws = ident_back(text, e)
+    if (text.slice(ws, e) ?? "") != "view" { return None }
+    // Back over `orm.` to the `=` and the constant's name.
+    var j = ws
+    while j > 0 and (index_walk.is_ident(byte(text, j - 1)) or byte(text, j - 1) == b'.') { j -= 1 }
+    j = skip_space_back(text, j)
+    if j == 0 or byte(text, j - 1) != b'=' { return None }
+    let ne = skip_space_back(text, j - 1)
+    let ns = ident_back(text, ne)
+    if ns == ne { return None }
+    text.slice(ns, ne)
+}
+
+fn is_lower_word(w: []u8) bool {
+    for c in w { if c >= b'A' and c <= b'Z' { return false } }
+    true
+}
+
+/// Whether the group opened at `open` is a view's `pub const VIEW: Tokens = quote {`.
+fn is_view_quote(text: []u8, open: usize) bool {
+    let j = skip_space_back(text, open)
+    let ws = ident_back(text, j)
+    if (text.slice(ws, j) ?? "") != "quote" { return false }
+    let line_start = line_start_of(text, ws)
+    index_in(text.slice(line_start, ws) ?? "", "VIEW")
+}
+
+fn line_start_of(text: []u8, at: usize) usize {
+    var s = at
+    while s > 0 and byte(text, s - 1) != 10 { s -= 1 }
+    s
+}
+
+fn index_in(hay: []u8, key: []u8) bool {
+    if key.len > hay.len { return false }
+    for i in 0..hay.len - key.len +% 1 {
+        if (hay.slice(i, i +% key.len) ?? "") == key { return true }
+    }
+    false
+}
+
+/// `t` without references (`&mut Db` is `Db`).
+fn deref(ts: &types.Types, t: TypeId) TypeId {
+    var cur = t
+    for _ in 0..8 {
+        let types.Ty.Ref(p) = ts.kind(cur) else { return cur }
+        cur = p.to
+    }
+    cur
+}
+
+/// The constant `name` of struct type `t` when sema evaluated it to a type.
+fn assoc_type(an: &Analysis, ts: &types.Types, t: TypeId, name: []u8) ?TypeId {
+    let p = &an.res.sema ?? return None
+    let si = ts.struct_of(t) ?? return None
+    for a in si.assoc.as_slice() {
+        if ts.text(a.name) != name { continue }
+        let s = an.res.scope.sym(a.sym) ?? return None
+        let resolve.SymKind.Const(c) = s.kind else { return None }
+        if c.value == NONE { return None }
+        let cv = *(p.consts.get(c.value as usize) ?? return None)
+        if cv.value is CtVal.Type(st) and ts.struct_of(st).is_some() { return Some(st) }
+        return None
+    }
+    None
+}
+
+/// The schema struct of database type `t` (`orm.Database(S, D)`'s `Tables`).
+fn schema_of(an: &Analysis, ts: &types.Types, t: TypeId) ?TypeId {
+    assoc_type(an, ts, deref(ts, t), "Tables")
+}
+
+/// The type of the receiver text `[rs, re)`: an expression sema typed, a local, or a type constant (`Db.sql`).
+fn receiver_type(
+    an: &Analysis,
+    ix: &Index,
+    text: []u8,
+    rs: usize,
+    re: usize,
+    off: u32,
+) Abort!?TypeId {
+    if index.type_at(ix, u32_of(re -% 1)) is Some((_, e, ty, _)) and (e as usize) == re {
+        return Ok(Some(ty))
+    }
+    let w = text.slice(rs, re) ?? ""
+    defer var locals = List(u32).init(ix.pool.alloc)
+    index.visible_locals(ix, off, &mut locals)?
+    for l in locals.as_slice() {
+        if ix.name(l) == w { return Ok((ix.def(l) ?? return Ok(None)).hir_ty) }
+    }
+    Ok(const_type(an, ix, w))
+}
+
+/// The type the module's constant `w` is (`const Db = orm.Database(..)`), when sema evaluated it to one.
+fn const_type(an: &Analysis, ix: &Index, w: []u8) ?TypeId {
+    let m = ix.module ?? return None
+    let sid = index.scope_lookup(an, m, w) ?? return None
+    let p = &an.res.sema ?? return None
+    let s = an.res.scope.sym(sid) ?? return None
+    let resolve.SymKind.Const(c) = s.kind else { return None }
+    if c.value == NONE { return None }
+    let cv = *(p.consts.get(c.value as usize) ?? return None)
+    if cv.value is CtVal.Type(t) { Some(t) } else { None }
+}
+
+/// The struct whose fields are schema entry `t`'s columns: an `orm.view(Row, { .. })`'s `Row`, else `t`.
+fn row_of(an: &Analysis, ts: &types.Types, t: TypeId) TypeId { assoc_type(an, ts, t, "ROW") ?? t }
+
+/// A view's schema: the first database type's whose schema has the view `view` (when known) as a field, else the
+/// first database type's (a program has one, nearly always).
+fn any_schema(an: &Analysis, ts: &types.Types, view: ?TypeId) ?TypeId {
+    var first: ?TypeId = None
+    for i in 0..ts.count() {
+        let t = TypeId.try_from(i) ?? continue
+        let si = ts.struct_of(t) ?? continue
+        for a in si.assoc.as_slice() {
+            if ts.text(a.name) != "Tables" { continue }
+            let s = assoc_type(an, ts, t, "Tables") ?? continue
+            if first.is_none() { first = Some(s) }
+            if view is Some(v) {
+                for f in tables(ts, s) { if f.ty == v { return Some(s) } }
+            } else {
+                return Some(s)
+            }
+        }
+    }
+    first
+}
+
+/// The statement macro body around `off`, if the cursor is in one whose database type is known.
+pub fn sql_site(an: &Analysis, text: []u8, off: u32) Abort!?SqlSite {
+    let p = &an.res.sema ?? return Ok(None)
+    let ts = &p.ts
+    let at = if (off as usize) > text.len { text.len } else { off as usize }
+    let open = open_brace(text, at) ?? return Ok(None)
+    var schema: ?TypeId = None
+    var row: ?TypeId = None
+    if view_macro_const(text, open) is Some(name) {
+        // `const ProductView = orm.view(wire.Product, {`: the view's type, its `Row`, and the schema that has it.
+        let view = const_type(an, &an.ix, name)
+        if view is Some(v) { row = assoc_type(an, ts, v, "ROW") }
+        schema = any_schema(an, ts, view)
+    } else if macro_receiver(text, open) is Some((rs, re)) {
+        if receiver_type(an, &an.ix, text, rs, re, off)? is Some(t) {
+            schema = schema_of(an, ts, t)
+        }
+    } else if is_view_quote(text, open) {
+        schema = any_schema(an, ts, None)
+    }
+    let sc = schema ?? return Ok(None)
+    Ok(Some(SqlSite {
+        open: u32_of(open),
+        close: u32_of(close_brace(text, open)),
+        schema: sc,
+        row: row
+    }))
+}
+
+/// The next SQL token of `text[i..end]` after spaces: (start, end); start == end at the end.
+fn next_token(text: []u8, start: usize, end: usize) (usize, usize) {
+    var i = start
+    while i < end and is_space(byte(text, i)) { i += 1 }
+    if i >= end { return (end, end) }
+    let c = byte(text, i)
+    if c == b'"' {
+        var j = i + 1
+        while j < end and byte(text, j) != b'"' { j += 1 }
+        return (i, if j < end { j + 1 } else { end })
+    }
+    if index_walk.is_ident(c) or c == b'$' {
+        var j = i + 1
+        while j < end and index_walk.is_ident(byte(text, j)) { j += 1 }
+        return (i, j)
+    }
+    (i, i + 1)
+}
+
+/// The tables `[from, to)` names (after FROM, JOIN, INTO, UPDATE; a FROM list's items), with their aliases.
+fn tables_in(
+    ts: &types.Types,
+    schema: TypeId,
+    text: []u8,
+    from: usize,
+    to: usize,
+    out: &mut List(InScope),
+) Abort!void {
+    var i = from
+    // 1: a table name may come next; 2: an alias may come next (after the table at `last`).
+    var state: u8 = 0
+    var in_from = false
+    var last: u32 = 0
+    loop {
+        let (s, e) = next_token(text, i, to)
+        if s >= e { break }
+        i = e
+        let w = text.slice(s, e) ?? ""
+        if state == 2 {
+            state = 0
+            if word_is(w, "AS") {
+                state = 2
+                continue
+            }
+            if index_walk.is_ident_start(byte(text, s)) and
+                not word_in(w, &NOT_ALIAS) and
+                not word_in(w, &SQL_KEYWORDS) {
+                out.push(InScope { name: w, table: last })?
+                continue
+            }
+        }
+        if w == "," and in_from {
+            state = 1
+            continue
+        }
+        if w == "(" or w == ")" { in_from = false }
+        if word_in(w, &TABLE_WORDS) {
+            state = 1
+            in_from = word_is(w, "FROM") or word_is(w, "JOIN")
+            continue
+        }
+        if state == 1 {
+            state = 0
+            if table_index(ts, schema, w) is Some(t) {
+                out.push(InScope { name: w, table: t })?
+                last = t
+                state = 2
+            }
+            continue
+        }
+        if not in_from or word_in(w, &NOT_ALIAS) { in_from = false }
+    }
+    Ok()
+}
+
+fn tables(ts: &types.Types, schema: TypeId) []types.StructField {
+    match ts.struct_of(schema) { Some(si) => si.fields.as_slice(), None => &[] }
+}
+
+fn table_index(ts: &types.Types, schema: TypeId, w: []u8) ?u32 {
+    for (i, f) in tables(ts, schema).enumerate() {
+        if f.is_pub and ts.text(f.name) == w { return u32.try_from(i) }
+    }
+    None
+}
+
+fn table_type(ts: &types.Types, schema: TypeId, t: u32) ?TypeId {
+    let f = tables(ts, schema).get(t as usize) ?? return None
+    Some(f.ty)
+}
+
+/// The SQL type a Charmi column or parameter type (its text) stores as: INTEGER, REAL, TEXT, BLOB; "" when it
+/// binds as none.
+pub fn sql_affinity(ty: []u8) []u8 {
+    var t = ty
+    if mem.starts_with(t, "?") { t = t.slice(1, t.len) ?? "" }
+    if mem.starts_with(t, "&mut ") {
+        t = t.slice(5, t.len) ?? ""
+    } else if mem.starts_with(t, "&") {
+        t = t.slice(1, t.len) ?? ""
+    }
+    if mem.starts_with(t, "?") { t = t.slice(1, t.len) ?? "" }
+    if t == "bool" { return "INTEGER (0 or 1)" }
+    if t == "f64" or t == "f32" { return "REAL" }
+    if t == "[]u8" or t == "String" or mem.ends_with(t, ".String") { return "TEXT" }
+    if t == "List(u8)" or mem.ends_with(t, ".List(u8)") { return "BLOB" }
+    if t.len >= 2 and (t[0] == b'i' or t[0] == b'u') {
+        var all_digits = true
+        for c in t.slice(1, t.len) ?? "" { if c < b'0' or c > b'9' { all_digits = false } }
+        if all_digits or t == "isize" or t == "usize" { return "INTEGER" }
+    }
+    ""
+}
+
+fn write_ty(an: &Analysis, t: TypeId, out: &mut List(u8)) Abort!void {
+    if not write_type(an, Some(t), out)? { add(out, "?")? }
+    Ok()
+}
+
+fn put_item(
+    label: []u8,
+    kind: u64,
+    detail: []u8,
+    doc: []u8,
+    sort: []u8,
+    first: bool,
+    out: &mut List(u8),
+) Abort!void {
+    if not first { add(out, ",")? }
+    add(out, "{\"label\":")?
+    jsonrpc.put_str(out, label)?
+    add(out, ",\"kind\":")?
+    jsonrpc.put_u64(out, kind)?
+    add(out, ",\"detail\":")?
+    jsonrpc.put_str(out, detail)?
+    if doc.len > 0 {
+        add(out, ",\"documentation\":{\"kind\":\"markdown\",\"value\":")?
+        jsonrpc.put_str(out, doc)?
+        add(out, "}")?
+    }
+    defer var st = out.init_like()
+    add(&mut st, sort)?
+    add(&mut st, label)?
+    add(out, ",\"sortText\":")?
+    jsonrpc.put_str(out, st.as_slice())?
+    add(out, "}")
+}
+
+/// `?[]u8, TEXT NULL` into `out`: a column's Charmi type and (`sql_column_type`) its SQL type.
+fn column_detail(an: &Analysis, f: &types.StructField, out: &mut List(u8)) Abort!void {
+    write_ty(an, f.ty, out)?
+    add(out, ", ")?
+    sql_column_type(an, f, out)
+}
+
+/// `TEXT NULL`: the SQL type of a column and whether it may be NULL.
+fn sql_column_type(an: &Analysis, f: &types.StructField, out: &mut List(u8)) Abort!void {
+    defer var ty = out.init_like()
+    write_ty(an, f.ty, &mut ty)?
+    let aff = sql_affinity(ty.as_slice())
+    if aff.len > 0 { add(out, aff)? }
+    add(out, if mem.starts_with(ty.as_slice(), "?") { " NULL" } else { " NOT NULL" })
+}
+
+/// The declaration line of column `col` of the row struct `row` when this document declares it (its
+/// `@orm.primary_key`, `@orm.unique`, `@orm.default(..)`, `@orm.references(..)` show the constraints).
+fn column_decl_line(an: &Analysis, text: []u8, row: TypeId, col: []u8) []u8 {
+    let p = &an.res.sema ?? return ""
+    let row_name = p.ts.nominal_name(row)
+    let ix = &an.ix
+    for d in ix.defs.as_slice() {
+        if d.kind != index.K_FIELD or d.file != ix.file or ix.pool.get(d.name) != col { continue }
+        if ix.name(d.parent) != short_name(row_name) { continue }
+        let s = line_start_of(text, d.name_start as usize)
+        var e = d.name_start as usize
+        while e < text.len and byte(text, e) != 10 { e += 1 }
+        return trim(text.slice(s, e) ?? "")
+    }
+    ""
+}
+
+fn short_name(n: []u8) []u8 {
+    var i = n.len
+    while i > 0 and n[i - 1] != b'.' { i -= 1 }
+    n.slice(i, n.len) ?? n
+}
+
+fn trim(s: []u8) []u8 {
+    var a: usize = 0
+    var b = s.len
+    while a < b and is_space(s[a]) { a += 1 }
+    while b > a and (is_space(s[b - 1]) or s[b - 1] == b',') { b -= 1 }
+    s.slice(a, b) ?? s
+}
+
+/// The columns of table `t` as completion items (`table` names it in the detail).
+fn column_items(
+    an: &Analysis,
+    text: []u8,
+    schema: TypeId,
+    t: u32,
+    sort: []u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    let p = &an.res.sema ?? return Ok(first0)
+    let ts = &p.ts
+    let tf = tables(ts, schema).get(t as usize) ?? return Ok(first0)
+    let row = row_of(an, ts, tf.ty)
+    let si = ts.struct_of(row) ?? return Ok(first0)
+    var first = first0
+    for f in si.fields.as_slice() {
+        if not f.is_pub { continue }
+        defer var detail = out.init_like()
+        add(&mut detail, ts.text(tf.name))?
+        add(&mut detail, ".")?
+        add(&mut detail, ts.text(f.name))?
+        add(&mut detail, ": ")?
+        column_detail(an, &f, &mut detail)?
+        defer var doc = out.init_like()
+        column_doc(an, text, row, &f, &mut doc)?
+        put_item(ts.text(f.name), CK_FIELD, detail.as_slice(), doc.as_slice(), sort, first, out)?
+        first = false
+    }
+    Ok(first)
+}
+
+/// A column's declaration line and `///` doc, as markdown.
+fn column_doc(
+    an: &Analysis,
+    text: []u8,
+    row: TypeId,
+    f: &types.StructField,
+    out: &mut List(u8),
+) Abort!void {
+    let p = &an.res.sema ?? return Ok()
+    let line = column_decl_line(an, text, row, p.ts.text(f.name))
+    if line.len > 0 {
+        add(out, "```charmi\n")?
+        add(out, line)?
+        add(out, "\n```")?
+    }
+    if f.doc is Some(d) {
+        if out.len() > 0 { add(out, "\n\n")? }
+        add(out, p.ts.text(d))?
+    }
+    Ok()
+}
+
+/// The fields of a view's `Row` as completion items: the names its SELECT's columns take (`.. AS in_fridge`).
+fn alias_items(
+    an: &Analysis,
+    text: []u8,
+    row: TypeId,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    let p = &an.res.sema ?? return Ok(first0)
+    let ts = &p.ts
+    let si = ts.struct_of(row) ?? return Ok(first0)
+    var first = first0
+    for f in si.fields.as_slice() {
+        if not f.is_pub { continue }
+        defer var detail = out.init_like()
+        add(&mut detail, "view column: ")?
+        column_detail(an, &f, &mut detail)?
+        defer var doc = out.init_like()
+        column_doc(an, text, row, &f, &mut doc)?
+        put_item(ts.text(f.name), CK_FIELD, detail.as_slice(), doc.as_slice(), "0", first, out)?
+        first = false
+    }
+    Ok(first)
+}
+fn table_items(
+    an: &Analysis,
+    schema: TypeId,
+    sort: []u8,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    let p = &an.res.sema ?? return Ok(first0)
+    let ts = &p.ts
+    var first = first0
+    for f in tables(ts, schema) {
+        if not f.is_pub { continue }
+        defer var detail = out.init_like()
+        add(&mut detail, if has_view(ts, f.ty) { "view: " } else { "table: " })?
+        write_ty(an, f.ty, &mut detail)?
+        put_item(ts.text(f.name), CK_CLASS, detail.as_slice(), "", sort, first, out)?
+        first = false
+    }
+    Ok(first)
+}
+
+fn has_view(ts: &types.Types, t: TypeId) bool {
+    let si = ts.struct_of(t) ?? return false
+    for a in si.assoc.as_slice() { if ts.text(a.name) == "VIEW" { return true } }
+    false
+}
+
+/// The locals at `off` a `$name` can bind: a column type or `?` of one, or a struct (`$body.name`).
+fn param_items(an: &Analysis, off: u32, first0: bool, out: &mut List(u8)) Abort!bool {
+    let ix = &an.ix
+    let p = &an.res.sema ?? return Ok(first0)
+    var first = first0
+    defer var locals = List(u32).init(out.alloc)
+    index.visible_locals(ix, off, &mut locals)?
+    for l in locals.as_slice() {
+        let d = *(ix.def(l) ?? continue)
+        let t = d.hir_ty ?? continue
+        if d.lin { continue }
+        defer var ty = out.init_like()
+        write_ty(an, t, &mut ty)?
+        let aff = sql_affinity(ty.as_slice())
+        // A struct binds through its fields (`$body.name`); a linear one (the database, a transaction) does not.
+        let is_struct = match p.ts.struct_of(deref(&p.ts, t)) {
+            Some(si) => not si.declared_linear,
+            None => false,
+        }
+        if aff.len == 0 and not is_struct { continue }
+        defer var detail = out.init_like()
+        add(&mut detail, "$")?
+        add(&mut detail, ix.name(l))?
+        add(&mut detail, ": ")?
+        add(&mut detail, ty.as_slice())?
+        if aff.len > 0 {
+            add(&mut detail, " (binds as ")?
+            add(&mut detail, aff)?
+            add(&mut detail, ")")?
+        }
+        put_item(
+            ix.name(l),
+            CK_VARIABLE,
+            detail.as_slice(),
+            "",
+            if aff.len > 0 { "0" } else { "1" },
+            first,
+            out,
+        )?
+        first = false
+    }
+    Ok(first)
+}
+
+fn function_items(first0: bool, out: &mut List(u8)) Abort!bool {
+    var first = first0
+    for (name, what) in &SQL_FUNCTIONS {
+        put_item(name, CK_FUNCTION, what, "", "3", first, out)?
+        first = false
+    }
+    Ok(first)
+}
+
+fn keyword_items(first0: bool, out: &mut List(u8)) Abort!bool {
+    var first = first0
+    for kw in &SQL_KEYWORDS {
+        put_item(kw, CK_KEYWORD, "SQL", "", "4", first, out)?
+        first = false
+    }
+    Ok(first)
+}
+
+/// The last word before `j` in the body (after spaces), upper-cased compare by the caller; "" at the body's start.
+fn word_before(text: []u8, open: usize, j: usize) []u8 {
+    let e = skip_space_back(text, j)
+    if e <= open +% 1 { return "" }
+    let s = ident_back(text, e)
+    if s == e { return text.slice(e - 1, e) ?? "" }
+    text.slice(s, e) ?? ""
+}
+
+/// The table `w` (a name or alias) stands for in the statement.
+fn resolve_qualifier(scope: []InScope, ts: &types.Types, schema: TypeId, w: []u8) ?u32 {
+    for x in scope { if x.name == w { return Some(x.table) } }
+    table_index(ts, schema, w)
+}
+
+/// Completion inside a statement macro's SQL; false (nothing written) elsewhere.
+pub fn sql_completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) Abort!bool {
+    let site = sql_site(an, text, off)? ?? return Ok(false)
+    let p = &an.res.sema ?? return Ok(false)
+    let ts = &p.ts
+    let open = site.open as usize
+    let at = if (off as usize) > text.len { text.len } else { off as usize }
+    let j = ident_back(text, at)
+    if j > open + 1 and byte(text, j - 1) == b'.' {
+        // `$row.`: a Charmi value's fields, which the general completion gives.
+        let qs = ident_back(text, j - 1)
+        if qs > 0 and byte(text, qs - 1) == b'$' { return Ok(false) }
+    }
+    defer var scope = List(InScope).init(out.alloc)
+    tables_in(ts, site.schema, text, open + 1, site.close as usize, &mut scope)?
+    add(out, "{\"isIncomplete\":false,\"items\":[")?
+    var first = true
+    if j > open + 1 and byte(text, j - 1) == b'$' {
+        first = param_items(an, off, first, out)?
+    } else if j > open + 1 and byte(text, j - 1) == b'.' {
+        // `t.`: the columns of the table `t` names; `excluded.` those of the INSERT's table.
+        let qe = j - 1
+        let qs = ident_back(text, qe)
+        let q = text.slice(qs, qe) ?? ""
+        var t = resolve_qualifier(scope.as_slice(), ts, site.schema, q)
+        if t.is_none() and word_is(q, "EXCLUDED") {
+            for x in scope.as_slice() { t = Some(x.table) }
+        }
+        if t is Some(ti) { first = column_items(an, text, site.schema, ti, "0", first, out)? }
+    } else if word_in(word_before(text, open, j), &TABLE_WORDS) {
+        first = table_items(an, site.schema, "0", first, out)?
+    } else if site.row is Some(row) and word_is(word_before(text, open, j), "AS") {
+        // `.. AS |` in `orm.view(Row, { .. })`: the row's fields, the names the view's columns take.
+        first = alias_items(an, text, row, first, out)?
+    } else {
+        if scope.len() == 0 {
+            for i in 0..u32_of(tables(ts, site.schema).len) {
+                first = column_items(an, text, site.schema, i, "1", first, out)?
+            }
+        } else {
+            defer var seen = List(u32).init(out.alloc)
+            for x in scope.as_slice() {
+                if has_u32(seen.as_slice(), x.table) { continue }
+                seen.push(x.table)?
+                first = column_items(an, text, site.schema, x.table, "0", first, out)?
+            }
+        }
+        first = table_items(an, site.schema, "2", first, out)?
+        first = function_items(first, out)?
+        first = keyword_items(first, out)?
+    }
+    add(out, "]}")?
+    Ok(true)
+}
+
+fn has_u32(xs: []u32, v: u32) bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+/// Hover inside a statement macro's SQL: a column's type and declaration, a table's columns, a `$param`'s Charmi
+/// type and SQL type, a function.  False (nothing written) for anything else, which the general hover answers.
+pub fn sql_hover(
+    an: &Analysis,
+    li: &LineIndex,
+    text: []u8,
+    off: u32,
+    out: &mut List(u8),
+) Abort!bool {
+    let site = sql_site(an, text, off)? ?? return Ok(false)
+    let p = &an.res.sema ?? return Ok(false)
+    let ts = &p.ts
+    let open = site.open as usize
+    let at = if (off as usize) > text.len { text.len } else { off as usize }
+    var s = ident_back(text, at)
+    var e = at
+    while e < text.len and index_walk.is_ident(byte(text, e)) { e += 1 }
+    if s >= e or s <= open { return Ok(false) }
+    let w = text.slice(s, e) ?? ""
+    defer var md = out.init_like()
+    if byte(text, s - 1) == b'$' {
+        if not param_hover(an, w, off, &mut md)? { return Ok(false) }
+        s -= 1
+    } else {
+        defer var scope = List(InScope).init(out.alloc)
+        tables_in(ts, site.schema, text, open + 1, site.close as usize, &mut scope)?
+        var found = false
+        if byte(text, s - 1) == b'.' {
+            let qs = ident_back(text, s - 1)
+            if qs > 0 and byte(text, qs - 1) == b'$' { return Ok(false) }
+            let q = text.slice(qs, s - 1) ?? ""
+            var t = resolve_qualifier(scope.as_slice(), ts, site.schema, q)
+            if t.is_none() and word_is(q, "EXCLUDED") {
+                for x in scope.as_slice() { t = Some(x.table) }
+            }
+            if t is Some(ti) { found = column_hover(an, text, site.schema, ti, w, &mut md)? }
+        } else if resolve_qualifier(scope.as_slice(), ts, site.schema, w) is Some(ti) {
+            found = table_hover(an, site.schema, ti, &mut md)?
+        } else {
+            for x in scope.as_slice() {
+                if column_hover(an, text, site.schema, x.table, w, &mut md)? {
+                    found = true
+                    break
+                }
+            }
+            if not found and next_is_paren(text, e) {
+                for (name, what) in &SQL_FUNCTIONS {
+                    if word_is(w, name) {
+                        add(&mut md, "```sql\n")?
+                        add(&mut md, name)?
+                        add(&mut md, "(..)\n```\n\n")?
+                        add(&mut md, what)?
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if not found { return Ok(false) }
+    }
+    put_hover(md.as_slice(), li, text, u32_of(s), u32_of(e), out)?
+    Ok(true)
+}
+
+fn next_is_paren(text: []u8, e: usize) bool {
+    var i = e
+    while i < text.len and is_space(byte(text, i)) { i += 1 }
+    i < text.len and byte(text, i) == b'('
+}
+
+fn param_hover(an: &Analysis, w: []u8, off: u32, md: &mut List(u8)) Abort!bool {
+    let ix = &an.ix
+    defer var locals = List(u32).init(md.alloc)
+    index.visible_locals(ix, off, &mut locals)?
+    for l in locals.as_slice() {
+        if ix.name(l) != w { continue }
+        let d = *(ix.def(l) ?? continue)
+        let t = d.hir_ty ?? return Ok(false)
+        defer var code = md.init_like()
+        add(&mut code, w)?
+        add(&mut code, ": ")?
+        write_ty(an, t, &mut code)?
+        let aff = sql_affinity((code.as_slice().slice(w.len + 2, code.len()) ?? ""))
+        defer var note = md.init_like()
+        add(&mut note, "SQL parameter")?
+        if aff.len > 0 {
+            add(&mut note, ": binds as ")?
+            add(&mut note, aff)?
+            if mem.starts_with(code.as_slice().slice(w.len + 2, code.len()) ?? "", "?") {
+                add(&mut note, ", `None` as NULL")?
+            }
+        } else {
+            add(&mut note, ": a struct; bind one of its fields, `$")?
+            add(&mut note, w)?
+            add(&mut note, ".field`")?
+        }
+        hover_markdown(code.as_slice(), note.as_slice(), None, md)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+fn column_hover(
+    an: &Analysis,
+    text: []u8,
+    schema: TypeId,
+    t: u32,
+    col: []u8,
+    md: &mut List(u8),
+) Abort!bool {
+    let p = &an.res.sema ?? return Ok(false)
+    let ts = &p.ts
+    let tf = tables(ts, schema).get(t as usize) ?? return Ok(false)
+    let row = row_of(an, ts, tf.ty)
+    let si = ts.struct_of(row) ?? return Ok(false)
+    for f in si.fields.as_slice() {
+        if not f.is_pub or ts.text(f.name) != col { continue }
+        defer var code = md.init_like()
+        add(&mut code, ts.text(tf.name))?
+        add(&mut code, ".")?
+        add(&mut code, col)?
+        add(&mut code, ": ")?
+        write_ty(an, f.ty, &mut code)?
+        defer var note = md.init_like()
+        add(&mut note, "column: ")?
+        sql_column_type(an, &f, &mut note)?
+        let line = column_decl_line(an, text, row, col)
+        if line.len > 0 {
+            add(&mut note, "\n\n```charmi\n")?
+            add(&mut note, line)?
+            add(&mut note, "\n```")?
+        }
+        let doc = if f.doc is Some(d) { Some(ts.text(d)) } else { None }
+        hover_markdown(code.as_slice(), note.as_slice(), doc, md)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+fn table_hover(an: &Analysis, schema: TypeId, t: u32, md: &mut List(u8)) Abort!bool {
+    let p = &an.res.sema ?? return Ok(false)
+    let ts = &p.ts
+    let tf = tables(ts, schema).get(t as usize) ?? return Ok(false)
+    let si = ts.struct_of(row_of(an, ts, tf.ty)) ?? return Ok(false)
+    defer var code = md.init_like()
+    add(&mut code, if has_view(ts, tf.ty) { "view " } else { "table " })?
+    add(&mut code, ts.text(tf.name))?
+    add(&mut code, ": ")?
+    write_ty(an, tf.ty, &mut code)?
+    add(&mut code, " {\n")?
+    for f in si.fields.as_slice() {
+        if not f.is_pub { continue }
+        add(&mut code, "    ")?
+        add(&mut code, ts.text(f.name))?
+        add(&mut code, ": ")?
+        write_ty(an, f.ty, &mut code)?
+        add(&mut code, ",\n")?
+    }
+    add(&mut code, "}")?
+    hover_markdown(code.as_slice(), "", None, md)?
+    Ok(true)
+}

@@ -35,10 +35,17 @@ import std.collections.base.AllocError
 import std.db as sdb
 import std.db.orm.args
 import std.db.orm.args.param_check
+import std.db.orm.args.value_out
+import std.db.orm.args.value_param_type
+import std.db.orm.args.value_type_consts
 import std.db.orm.core
 import std.db.orm.core.Kind
 import std.db.orm.core.Schema
 import std.db.orm.core.Ty
+import std.db.orm.fields.FieldOf
+import std.db.orm.fields.expect_field
+import std.db.orm.fields.expect_only
+import std.db.orm.fields.value_kind
 import std.db.orm.list.ListElem
 import std.db.orm.list.bind_list
 import std.db.orm.list.list_arg
@@ -139,6 +146,56 @@ fn view_query(comptime T: type) ?Tokens {
     comptime if has_decl(T, "VIEW") { Some(T.VIEW) } else { None }
 }
 
+/// The struct whose fields are the columns of schema entry `T`: an `orm.view(Row, { .. })`'s `Row`, else `T`.
+pub fn RowOf(comptime T: type) type {
+    comptime if has_decl(T, "ROW") { T.ROW } else { T }
+}
+
+/// The column kind of a view row's field: a table column's, or text for a field the reader decodes from text
+/// (an enum by its variant's name; a struct, `List(T)`, map or tuple from JSON).
+fn view_kind_of(comptime T: type) ?Kind {
+    comptime if from_text(Base(T)) { kind_of(T) ?? Some(Kind.Text) } else { kind_of(T) }
+}
+
+/// `orm.view(Row, { SELECT .. })`: a view whose rows are `Row`, usually the API's own type (`wire.Product`), so
+/// the columns are declared once.  The SELECT is checked against `Row` as `query_as` reads it: an integer field
+/// of any width (each value range-checked), an enum from its variant's name, a struct or `List(T)` from JSON
+/// text.  The result is a type, a field of the schema struct like a table: `pub product_view: ProductView`.
+///     pub const ProductView = orm.view(wire.Product, { SELECT p.*, 1 AS in_fridge FROM products p })
+pub fn view(comptime args: ..Tokens) Tokens {
+    let (row, q) = row_and_statement(args, "orm.view(Row, { SELECT .. })")
+    for t in q {
+        match t {
+            .Token(tok) => if tok.text == "$" {
+                core.fail(
+                    tok.span,
+                    "a view has no parameters",
+                    "write the value itself, or filter the view in the query that reads it",
+                )
+            },
+            .Group(_) => {},
+        }
+    }
+    quote { View($row, quote { $q }) }
+}
+
+/// The schema entry `orm.view(Row, { .. })` makes: a view with `Row`'s fields as its columns and `q` as its SELECT.
+pub fn View(comptime Row: type, comptime q: Tokens) type {
+    comptime if Row.kind_of != .Struct {
+        @compile_error_at(
+            @caller_span(),
+            text.concat(text.concat("a view's rows are a struct, not `", text.name(Row)), "`"),
+            "write `orm.view(Row, { SELECT .. })` with the struct the view's rows are read as",
+        )
+    }
+    struct {
+        /// The struct whose fields are the view's columns.
+        pub const ROW: type = Row
+        /// The view's SELECT.
+        pub const VIEW: Tokens = q
+    }
+}
+
 /// The schema `S` (a struct of tables and views) as the translator sees it, read once per `S`.
 pub fn describe(comptime S: type) Schema { Described(S).SCHEMA }
 
@@ -160,9 +217,10 @@ fn read_schema(comptime S: type) Schema {
         var columns = list.List(core.Column).init()
         for (t, tf) in S.fields.enumerate() {
             if tf.ty.kind_of != .Struct { @compile_error_at(tf, "a table is a struct of columns") }
-            if tf.ty.private_fields > 0 {
+            let Row = RowOf(tf.ty)
+            if Row.private_fields > 0 {
                 @compile_error_at(
-                    tf.ty,
+                    Row,
                     "a table's columns must be `pub` fields, so the database can read and write them",
                 )
             }
@@ -170,25 +228,35 @@ fn read_schema(comptime S: type) Schema {
             tables.push(core.Table {
                 name: tf.name,
                 first: columns.len(),
-                count: tf.ty.fields.len,
+                count: Row.fields.len,
                 view: view.is_some(),
                 query: view ?? quote {},
             })
-            describe_columns(&mut columns, tf.ty, t)
+            describe_columns(&mut columns, Row, t, view.is_some())
         }
         Schema { tables: tables.as_slice(), columns: columns.as_slice() }
     }
 }
 
-fn describe_columns(columns: &mut list.List(core.Column), comptime T: type, comptime t: usize) {
+fn describe_columns(
+    columns: &mut list.List(core.Column),
+    comptime T: type,
+    comptime t: usize,
+    comptime view: bool,
+) {
     comptime {
         var primary: ?[]u8 = None
         for (c, f) in T.fields.enumerate() {
-            let kind = kind_of(f.ty)
+            let found = if view { view_kind_of(f.ty) } else { kind_of(f.ty) }
+            let kind = found
                 ?? @compile_error_at(
                     f,
                     text.concat(
-                        "a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `",
+                        if view {
+                            "a view's field is an integer, `bool`, `f64`, `String`, `List(u8)`, an enum, a struct or a `List` (JSON), or `?` of one, not `"
+                        } else {
+                            "a column is an integer, `bool`, `f64`, `[]u8`, `String` or `List(u8)` (a blob), or `?` of one, not `"
+                        },
                         text.concat(text.name(f.ty), "`"),
                     ),
                 )
@@ -221,9 +289,9 @@ fn describe_columns(columns: &mut list.List(core.Column), comptime T: type, comp
     }
 }
 
-/// The Charmi type of a column: `S.fields[t].ty.fields[c].ty`.
+/// The Charmi type of a column: `S.fields[t].ty.fields[c].ty` (of a view's `Row`).
 pub fn Field(comptime S: type, comptime t: usize, comptime c: usize) type {
-    S.fields[t].ty.fields[c].ty
+    RowOf(S.fields[t].ty).fields[c].ty
 }
 
 /// The type a query returns for a column: text is an owned `String`.
@@ -387,7 +455,7 @@ pub fn table_ddl(comptime S: type, comptime name: []u8) []u8 {
 pub fn struct_table_sql(comptime name: []u8, comptime T: type) []u8 {
     comptime {
         var columns = list.List(core.Column).init()
-        describe_columns(&mut columns, T, 0)
+        describe_columns(&mut columns, T, 0, false)
         row_table_sql(name, T, columns.as_slice())
     }
 }
@@ -400,7 +468,7 @@ pub fn struct_column_sql(comptime table: []u8, comptime T: type, comptime field:
 ) {
     comptime {
         var columns = list.List(core.Column).init()
-        describe_columns(&mut columns, T, 0)
+        describe_columns(&mut columns, T, 0, false)
         var found: ?([]u8, []u8) = None
         for col in columns.as_slice() {
             if col.name == field { found = Some((column_sql(T, col), index_sql(table, T, field))) }
@@ -691,7 +759,7 @@ fn is_name_enum(comptime T: type) bool {
 }
 
 /// A field a TEXT column fills by decoding it: an enum by name, or JSON (a struct, a list, a map, a tuple).
-fn from_text(comptime B: type) bool {
+pub(package) fn from_text(comptime B: type) bool {
     comptime {
         if B == String or B == List(u8) { return false }
         B.kind_of == .Struct or B.kind_of == .Enum or B.kind_of == .Tuple
@@ -763,122 +831,6 @@ pub fn insert_row(
 // ---------------------------------------------------------------------------
 // A named row type: `db.query_as(Item) { .. }`
 
-/// The type of field `name` of the row struct `R`.
-pub fn FieldOf(comptime R: type, comptime name: []u8) type {
-    comptime {
-        for f in R.fields { if f.name == name { return f.ty } }
-        @compile_error_at(
-            R,
-            core.cat(
-                "`",
-                text.name(R),
-                core.cat("` has no field `", name, "`, which the query returns"),
-            ),
-            core.cat("add `pub ", name, ": T` to it, or leave the column out of the query"),
-        )
-    }
-}
-
-/// The row struct `R` can hold the query's column `name` (of `kind`, NULL when `nullable`).
-pub fn expect_field(
-    comptime R: type,
-    comptime name: []u8,
-    comptime kind: []u8,
-    comptime nullable: bool,
-) void {
-    comptime {
-        let F = FieldOf(R, name)
-        for f in R.fields {
-            if f.name == name {
-                let B = Base(F)
-                let fits = if kind == "Text" {
-                    B == String or from_text(B)
-                } else if kind == "Blob" {
-                    B == List(u8)
-                } else if kind == "Int" {
-                    B.kind_of == .Int
-                } else if kind == "Real" {
-                    B == f64
-                } else if kind == "Bool" {
-                    B == bool or B.kind_of == .Int
-                } else {
-                    true
-                }
-                if not fits {
-                    let want = if kind == "Text" {
-                        "String"
-                    } else if kind == "Blob" {
-                        "List(u8)"
-                    } else if kind == "Real" {
-                        "f64"
-                    } else if kind == "Bool" {
-                        "bool"
-                    } else {
-                        "an integer type"
-                    }
-                    @compile_error_at(
-                        f,
-                        core.cat(
-                            core.cat("`", text.name(R), core.cat(".", name, "` is `")),
-                            text.name(F),
-                            core.cat("`, and the query's `", name, "` needs a field of type "),
-                        ),
-                        core.cat(
-                            "make it `",
-                            want,
-                            if nullable { "` (or `?` of it)" } else { "`" },
-                        ),
-                    )
-                }
-                if nullable and not is_option(F) {
-                    @compile_error_at(
-                        f,
-                        core.cat(
-                            "the query's `",
-                            name,
-                            core.cat(
-                                "` may be NULL, and `",
-                                text.name(R),
-                                core.cat(".", name, "` is not optional"),
-                            ),
-                        ),
-                        core.cat("make it `?", text.name(F), "`"),
-                    )
-                }
-            }
-        }
-    }
-}
-
-/// `name` is one of `names` (each between spaces).
-fn listed(comptime names: []u8, comptime name: []u8) bool {
-    comptime {
-        let w = core.cat(" ", name, " ")
-        if w.len > names.len { return false }
-        for i in 0..names.len - w.len + 1 { if names[i..i + w.len] == w { return true } }
-        false
-    }
-}
-
-/// Every field of `R` is one of the query's columns (`names`: each name between spaces).
-pub fn expect_only(comptime R: type, comptime names: []u8) void {
-    comptime {
-        for f in R.fields {
-            if not listed(names, f.name) {
-                @compile_error_at(
-                    f,
-                    core.cat(
-                        "`",
-                        text.name(R),
-                        core.cat(".", f.name, "` is not a column of the query"),
-                    ),
-                    "select it (`.. AS name` renames a column), or remove the field",
-                )
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The statement macros' code
 
@@ -930,6 +882,7 @@ fn param_type(s: &Schema, db: Tokens, p: core.Param) Tokens {
             .Blob => quote { Blob },
             .Bool => quote { bool },
             .Real => quote { f64 },
+            .Any => value_param_type(p),
             _ => quote { i64 },
         },
     }
@@ -961,6 +914,9 @@ fn row_code(p: &core.Parser, db: Tokens, row: Tokens, St: Tokens) (Tokens, Token
         let lit_name = meta.lit(o.name)
         let ty = if named {
             quote { FieldOf($row, $lit_name) }
+        } else if value_out(p, o) is Some(prm) {
+            let bound = value_param_type(prm)
+            quote { Owned($bound) }
         } else {
             out_type(&p.schema, db, o.ty, o)
         }
@@ -972,7 +928,9 @@ fn row_code(p: &core.Parser, db: Tokens, row: Tokens, St: Tokens) (Tokens, Token
             errdefer dispose_value($ty, $value)
         })
         inits = inits.concat(quote { $name: $value, })
-        if o.ty.kind == Kind.Text or o.ty.kind == Kind.Blob { owns_text = true }
+        if o.ty.kind == Kind.Text or o.ty.kind == Kind.Blob or value_out(p, o).is_some() {
+            owns_text = true
+        }
     }
     if named { return (quote { $row }, reads, inits) }
     let made = if owns_text {
@@ -1009,6 +967,7 @@ pub fn statement_code(
     let ConnTy = db.concat(quote { .Driver.Conn })
     let Row = meta.gensym("Row")
     let Query = meta.gensym("Query")
+    let values = value_type_consts(&p)
     let (row_struct, reads, inits) = row_code(&p, db, row, St)
     let checks = if row.len() > 0 { named_checks(&p, row) } else { quote {} }
     var params = quote {}
@@ -1041,7 +1000,13 @@ pub fn statement_code(
         // A text or blob parameter takes a `String`, a `List(u8)` or a reference too: `bytes_arg` reads its bytes.
         let bytes = prm.ty.kind == Kind.Text or prm.ty.kind == Kind.Blob
         let blob = meta.lit(prm.ty.kind == Kind.Blob)
-        passed = if bytes {
+        passed = if prm.ty.kind == Kind.Any {
+            // Text by its bytes (`bytes_arg`), any other value as it is.
+            let V = value_param_type(prm)
+            passed.concat(quote {
+                comptime if $V == @type_of($code) { $code } else { bytes_arg(@type_of($code), false, &$code) },
+            })
+        } else if bytes {
             passed.concat(quote { bytes_arg(@type_of($code), $blob, &$code), })
         } else {
             passed.concat(quote { $code, })
@@ -1089,6 +1054,7 @@ pub fn statement_code(
     quote {
         {
             const $Db = $db_type
+            $values
             const $Row = comptime { $row_struct }
             $checks
             $elems
@@ -1116,24 +1082,34 @@ fn named_checks(p: &core.Parser, row: Tokens) Tokens {
     for i in 0..p.result_count {
         let o = p.outs[p.result_first + i]
         let lit_name = meta.lit(o.name)
-        let kind = meta.lit(kind_text(o.ty.kind))
+        // A literal 0 or 1 fills a `bool` field as well as an integer one.
+        let kind = meta.lit(if o.bit { "Bit" } else { kind_text(o.ty.kind) })
         let nullable = meta.lit(o.ty.nullable)
-        checks = checks.concat(
-            quote { comptime { expect_field($row, $lit_name, $kind, $nullable) } },
-        )
+        checks = if value_out(p, o) is Some(prm) {
+            let T = value_param_type(prm)
+            checks.concat(
+                quote { comptime { expect_field($row, $lit_name, value_kind($T), is_option($T)) } },
+            )
+        } else {
+            checks.concat(quote { comptime { expect_field($row, $lit_name, $kind, $nullable) } })
+        }
         names = core.cat(names, o.name, " ")
     }
     let all = meta.lit(names)
     checks.concat(quote { comptime { expect_only($row, $all) } })
 }
 
-/// The arguments of `query_as(Row, { .. })`: the row type's code and the statement's tokens.
-fn row_and_statement(args: []Tokens) (Tokens, Tokens) {
+/// How `query_as` and `first_as` are written, for their errors.
+const ROW_FORM: []u8 = "db.query_as(Row, { SELECT .. })"
+
+/// The arguments of `query_as(Row, { .. })` (or `orm.view(Row, { .. })`: `form` is how the call is written):
+/// the row type's code and the statement's tokens.
+fn row_and_statement(args: []Tokens, form: []u8) (Tokens, Tokens) {
     if args.len != 2 {
         core.fail(
             @caller_span(),
-            "`query_as` and `first_as` take the row type and the statement",
-            "write `db.query_as(Row, { SELECT .. })`",
+            "this takes the row type and the statement",
+            core.cat("write `", form, "`"),
         )
     }
     var q = quote {}
@@ -1143,7 +1119,7 @@ fn row_and_statement(args: []Tokens) (Tokens, Tokens) {
             .Token(tok) => core.fail(
                 tok.span,
                 "the statement is written in braces",
-                "write `db.query_as(Row, { SELECT .. })`",
+                core.cat("write `", form, "`"),
             ),
         }
     }
@@ -1185,6 +1161,9 @@ pub fn Database(comptime S: type, comptime D: type) type {
         conn: D.Conn,
 
         pub const Driver = D
+        /// The schema struct (`struct { pub users: User, .. }`): the language server reads its tables and
+        /// columns from it to complete and explain the SQL of the statement macros.
+        pub const Tables = S
         pub const SCHEMA: Schema = describe(S)
         /// The schema's DDL (tables, indexes, views), NUL-terminated: what `create_tables` runs.
         pub const CREATE: []u8 = create_sql(S)
@@ -1215,7 +1194,7 @@ pub fn Database(comptime S: type, comptime D: type) type {
         /// `db.query { SELECT .. }`: every row, as a `List` of a struct with one field per result column.
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
@@ -1226,14 +1205,21 @@ pub fn Database(comptime S: type, comptime D: type) type {
 
         /// `db.query_as(Row, { SELECT .. })`: every row as the caller's struct `Row` (a field per column).
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
-            let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.Rows, a.0)
+            let a = row_and_statement(args, ROW_FORM)
+            statement_code(
+                Self.Tables,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.Rows,
+                a.0,
+            )
         }
 
         /// `db.first { .. }`: the first row, or None.
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
@@ -1244,9 +1230,9 @@ pub fn Database(comptime S: type, comptime D: type) type {
 
         /// `db.first_as(Row, { .. })`: the first row as the caller's struct, or None.
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
-            let a = row_and_statement(args)
+            let a = row_and_statement(args, ROW_FORM)
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 a.1,
@@ -1258,7 +1244,7 @@ pub fn Database(comptime S: type, comptime D: type) type {
         /// `db.exec { UPDATE .. }`: runs an INSERT, UPDATE or DELETE; the number of rows it changed.
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
@@ -1268,7 +1254,7 @@ pub fn Database(comptime S: type, comptime D: type) type {
         }
 
         /// `Db.sql { .. }`: the SQL a statement macro would prepare.
-        pub fn sql(comptime q: Tokens) Tokens { sql_text(S, q) }
+        pub fn sql(comptime q: Tokens) Tokens { sql_text(Self.Tables, q) }
 
         /// Starts a transaction: a linear handle that must be committed or rolled back; the database is
         /// borrowed until then.
@@ -1290,6 +1276,8 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         tx: D.Tx,
 
         pub const Driver = D
+        /// The schema struct, as `Database(S, D).Tables` (the language server's SQL completion reads it).
+        pub const Tables = S
 
         pub fn connection(self: &mut Self) &mut D.Conn { &mut *self.conn }
 
@@ -1299,7 +1287,7 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
 
         pub fn query(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
@@ -1309,13 +1297,20 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         }
 
         pub fn query_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
-            let a = row_and_statement(args)
-            statement_code(S, quote { Self }, quote { ($self).connection() }, a.1, Mode.Rows, a.0)
+            let a = row_and_statement(args, ROW_FORM)
+            statement_code(
+                Self.Tables,
+                quote { Self },
+                quote { ($self).connection() },
+                a.1,
+                Mode.Rows,
+                a.0,
+            )
         }
 
         pub fn first(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
@@ -1325,9 +1320,9 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
         }
 
         pub fn first_as(comptime self: Ast(.Expr), comptime args: ..Tokens) Tokens {
-            let a = row_and_statement(args)
+            let a = row_and_statement(args, ROW_FORM)
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 a.1,
@@ -1338,7 +1333,7 @@ pub fn Transaction(comptime S: type, comptime D: type) type {
 
         pub fn exec(comptime self: Ast(.Expr), comptime q: Tokens) Tokens {
             statement_code(
-                S,
+                Self.Tables,
                 quote { Self },
                 quote { ($self).connection() },
                 q,
