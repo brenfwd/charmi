@@ -337,6 +337,31 @@ class LockAndDisplayTests(ToolchainCase):
         self.assertEqual(self.lock_toolchain(app), now)
         self.assertNotIn("toolchain moved", self.charmi("check", cwd=app).stderr)
 
+    def test_an_old_path_lock_entry_and_a_stale_id_are_noted_and_a_current_lock_is_quiet(self) -> None:
+        app = self.app('web = "toolchain"\n')
+        self.assertEqual(self.charmi("fetch", cwd=app).returncode, 0)
+        lock = os.path.join(app, "charmi.lock")
+        current = self.read(lock)
+        now = self.lock_toolchain(app)
+        quiet = self.charmi("check", cwd=app)
+        self.assertNotIn("toolchain", quiet.stderr)
+        # A lock from before toolchain dependencies.
+        old = current.replace('source = "toolchain"', 'source = "path+../../source/charmi/pkg/web"')
+        old = "\n".join(l for l in old.splitlines() if not l.startswith("toolchain = ")) + "\n"
+        self.write(lock, old)
+        r = self.charmi("check", cwd=app)
+        self.assertIn(f"web now follows the toolchain (charmc {now})", r.stderr)
+        self.assertIn("`charmi update web` records it", r.stderr)
+        self.assertEqual(self.read(lock), old)
+        # `charmi update web` upgrades it, and says so without a version or minimum note.
+        up = self.charmi("update", "web", cwd=app)
+        self.assertEqual(up.returncode, 0, up.stderr)
+        self.assertIn(f"web follows your toolchain (charmc {now}); recorded in charmi.lock", up.stderr)
+        self.assertNotIn("minimum", up.stderr)
+        self.assertNotIn("Updating web", up.stderr)
+        self.assertEqual(self.read(lock), current)
+        self.assertNotIn("toolchain", self.charmi("check", cwd=app).stderr)
+
     def test_diagnostics_name_a_package_file_by_the_package(self) -> None:
         self.write(os.path.join(self.toolchain, "pkg", "web", "src", "web.charmi"),
                    WEB_SRC + 'pub fn broken() u32 { "no" }\n')
