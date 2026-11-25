@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .sqltext import pieces, strip_comments
 
-CHARMI_TYPE = {"int": "i64", "integer": "i64", "bigint": "i64", "text": "[]u8", "varchar": "[]u8", "char": "[]u8",
+SQL_TO_CHARMI = {"int": "i64", "integer": "i64", "bigint": "i64", "text": "[]u8", "varchar": "[]u8", "char": "[]u8",
                "clob": "[]u8", "real": "f64", "float": "f64", "double": "f64", "numeric": "f64"}
 TABLE_CONSTRAINT = ("primary", "unique", "foreign", "check", "constraint")
 
@@ -67,7 +67,7 @@ def parse_column(definition: str) -> Column | None:
     words = definition.split()
     if not words or words[0].lower() in TABLE_CONSTRAINT:
         return None
-    ctype = CHARMI_TYPE.get(re.sub(r"\(.*", "", words[1]).lower(), "[]u8") if len(words) > 1 else "[]u8"
+    ctype = SQL_TO_CHARMI.get(re.sub(r"\(.*", "", words[1]).lower(), "[]u8") if len(words) > 1 else "[]u8"
     low = definition.lower()
     col = Column(words[0].strip('"`'), ctype)
     col.primary_key = "primary key" in low
