@@ -135,8 +135,14 @@ integer `$param` binds as its own width: compared, it takes any integer type (an
 view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
 column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
-Not covered yet: JOIN USING / NATURAL, row values, `->` / `->>`, the math
-and bitwise operators, `AS MATERIALIZED` (the full SQL compiler's units, docs/design/sql-compiler.md); triggers and
+Every statement is first read by `std.db.sql`'s parser, which knows SQLite's whole grammar: a syntax error is
+reported at its token (a misspelt keyword read as an alias, `SELECT a FORM t`, is named as such), and a construct
+newer than the dialect's SQLite says which version brought it.  A statement that parses but uses a construct the
+checker does not type yet (JOIN USING / NATURAL, a parenthesized join, row values, `->` / `->>`, the bitwise
+operators, REGEXP / MATCH, `SET (a, b) = ..`, an alias on the written table, `INDEXED BY`, `LIMIT n, m`,
+`PRAGMA name`) still compiles: its tables are checked, its SQL is its own text (parameters numbered), and its result
+columns are checked at run time, so read it with `query_as(Row, ..)` (the full SQL compiler's units,
+docs/design/sql-compiler.md, type these).  OFFSET needs a LIMIT, as in SQLite: `LIMIT -1 OFFSET n`.  Triggers and
 `ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
 `name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
 

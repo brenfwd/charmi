@@ -1,0 +1,428 @@
+// std.db.sql.parse.expr: expressions, by SQLite's precedence (parse.y's %left / %right lines), lowest first:
+//
+//     OR;  AND;  NOT;  = == != <> IS IN LIKE GLOB REGEXP MATCH BETWEEN ISNULL NOTNULL NOT NULL;  < <= > >=;
+//     & | << >>;  + -;  * / %;  || -> ->>;  COLLATE;  unary - + ~
+//
+// One function per level; `equality` dispatches its postfix forms to one helper each.  The primaries are
+// parse/primary's.
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.at_name
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expect_open
+import std.db.sql.parse.fail
+import std.db.sql.parse.is_name
+import std.db.sql.parse.leaf
+import std.db.sql.parse.name
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.open_at
+import std.db.sql.parse.primary.parameter
+import std.db.sql.parse.primary.primary
+import std.db.sql.parse.select.select_stmt
+import std.db.sql.parse.tok
+import std.db.sql.parse.tok_at
+import std.mem
+import std.meta.text
+import std.testing
+
+/// An expression.
+pub fn expr(p: &mut Parser) usize {
+    var l = and_expr(p)
+    while at(p, "OR") {
+        p.pos += 1
+        l = binary(p, Op.Or, l, and_expr(p))
+    }
+    l
+}
+
+/// A comma-separated list of expressions; its first node.
+pub fn expr_list(p: &mut Parser) usize {
+    var chain = ast.Chain.init()
+    loop {
+        chain.push(&mut p.ast, expr(p))
+        if not eat_punct(p, ",") { break }
+    }
+    chain.head
+}
+
+fn and_expr(p: &mut Parser) usize {
+    var l = not_expr(p)
+    while at(p, "AND") {
+        p.pos += 1
+        l = binary(p, Op.And, l, not_expr(p))
+    }
+    l
+}
+
+fn not_expr(p: &mut Parser) usize {
+    if not at(p, "NOT") { return equality(p) }
+    let n = open(p, NodeKind.Unary)
+    p.pos += 1
+    p.ast.set_op(n, Op.Not)
+    p.ast.set_kid(n, ast.KID, not_expr(p))
+    close(p, n)
+}
+
+/// `left op right` as a `Binary` node spanning both.
+pub fn binary(p: &mut Parser, op: Op, left: usize, right: usize) usize {
+    let n = open_at(p, NodeKind.Binary, left)
+    p.ast.set_op(n, op)
+    p.ast.set_kid(n, ast.KID, left)
+    p.ast.set_kid(n, ast.VALUE, right)
+    close(p, n)
+}
+
+/// The equality level: comparisons and the postfix tests, left to right.
+fn equality(p: &mut Parser) usize {
+    var l = relational(p)
+    loop {
+        let next = equality_step(p, l)
+        if next == NONE { return l }
+        l = next
+    }
+}
+
+/// One operator of the equality level applied to `l`, or NONE when none is next.
+fn equality_step(p: &mut Parser, l: usize) usize {
+    let op = equality_op(p)
+    if op != Op.None { return binary(p, op, l, relational(p)) }
+    if at(p, "IS") { return is_test(p, l) }
+    let null_test = if at(p, "ISNULL") {
+        Op.IsNull
+    } else if at(p, "NOTNULL") {
+        Op.NotNull
+    } else {
+        Op.None
+    }
+    if null_test != Op.None {
+        p.pos += 1
+        return postfix(p, l, null_test)
+    }
+    let negated = at(p, "NOT")
+    let w = if negated { 1usize } else { 0usize }
+    if negated and is_word(tok_at(p, 1), "NULL") {
+        p.pos += 2
+        return postfix(p, l, Op.NotNull)
+    }
+    let like = like_op(tok_at(p, w))
+    let is_in = is_word(tok_at(p, w), "IN")
+    if not (like != Op.None or is_in or is_word(tok_at(p, w), "BETWEEN")) { return NONE }
+    p.pos += w + 1
+    let n = if like != Op.None {
+        like_test(p, l, like)
+    } else if is_in {
+        in_test(p, l)
+    } else {
+        between(p, l)
+    }
+    if negated { p.ast.set_flag(n, ast.NOT) }
+    n
+}
+
+/// `=`, `==`, `!=` or `<>` (Charmi's lexer reads `<>` as `<` then `>`), moving past it; else Op.None.
+fn equality_op(p: &mut Parser) Op {
+    let t = tok(p)
+    if is_punct(t, "=") or is_punct(t, "==") {
+        p.pos += 1
+        return Op.Eq
+    }
+    if is_punct(t, "!=") {
+        p.pos += 1
+        return Op.Ne
+    }
+    if mem.eql(split(p), "<>") {
+        p.pos += 2
+        return Op.Ne
+    }
+    Op.None
+}
+
+/// The split operator at the current token (`lex.split_op`), or "".
+fn split(p: &Parser) []u8 { lex.split_op(p.toks, p.pos) }
+
+fn like_op(t: lex.Tok) Op {
+    if is_word(t, "LIKE") { return Op.Like }
+    if is_word(t, "GLOB") { return Op.Glob }
+    if is_word(t, "REGEXP") { return Op.Regexp }
+    if is_word(t, "MATCH") { return Op.Match }
+    Op.None
+}
+
+fn postfix(p: &mut Parser, l: usize, op: Op) usize {
+    let n = open_at(p, NodeKind.Unary, l)
+    p.ast.set_op(n, op)
+    p.ast.set_kid(n, ast.KID, l)
+    close(p, n)
+}
+
+/// `IS [NOT] [DISTINCT FROM] right`, at IS.
+fn is_test(p: &mut Parser, l: usize) usize {
+    p.pos += 1
+    let negated = eat(p, "NOT")
+    var op = if negated { Op.IsNot } else { Op.Is }
+    if at(p, "DISTINCT") {
+        need(p, Feature.IsDistinct)
+        p.pos += 1
+        expect(p, "FROM", "write `IS DISTINCT FROM value`")
+        op = if negated { Op.IsNotDistinct } else { Op.IsDistinct }
+    }
+    binary(p, op, l, relational(p))
+}
+
+/// `LIKE pattern [ESCAPE c]` (and GLOB, REGEXP, MATCH), past the operator.
+fn like_test(p: &mut Parser, l: usize, op: Op) usize {
+    let n = binary(p, op, l, relational(p))
+    if eat(p, "ESCAPE") {
+        p.ast.set_kid(n, ast.ESCAPE, bitwise(p))
+        let _ = close(p, n)
+    }
+    n
+}
+
+/// `BETWEEN low AND high`, past BETWEEN.
+fn between(p: &mut Parser, l: usize) usize {
+    let n = open_at(p, NodeKind.Between, l)
+    p.ast.set_kid(n, ast.KID, l)
+    p.ast.set_kid(n, ast.LOW, relational(p))
+    expect(p, "AND", "write `x BETWEEN low AND high`")
+    p.ast.set_kid(n, ast.HIGH, relational(p))
+    close(p, n)
+}
+
+/// `IN (values)`, `IN (SELECT ..)`, `IN table`, `IN table_function(..)` or `IN $list`, past IN.
+fn in_test(p: &mut Parser, l: usize) usize {
+    let n = open_at(p, NodeKind.In, l)
+    p.ast.set_kid(n, ast.KID, l)
+    let t = tok(p)
+    let rhs = if is_punct(t, "$") {
+        parameter(p)
+    } else if t.k == Tk.Open and starts_select(tok_at(p, 1)) {
+        p.pos += 1
+        let s = select_stmt(p)
+        expect_close(p)
+        s
+    } else if t.k == Tk.Open {
+        in_values(p)
+    } else if at_name(p) {
+        in_table(p)
+    } else {
+        fail(
+            p,
+            text.concat("expected the values IN tests, found ", describe_tok(t)),
+            "write `IN (1, 2)`, `IN (SELECT ..)` or `IN $list`",
+        )
+    }
+    p.ast.set_kid(n, ast.VALUE, rhs)
+    close(p, n)
+}
+
+/// `( e, .. )` after IN (possibly empty): a `Row`.
+fn in_values(p: &mut Parser) usize {
+    let row = open(p, NodeKind.Row)
+    p.pos += 1
+    if tok(p).k != Tk.Close { p.ast.set_kid(row, ast.KID, expr_list(p)) }
+    expect_close(p)
+    close(p, row)
+}
+
+/// `IN [schema.]table` or `IN [schema.]function(args)`.
+fn in_table(p: &mut Parser) usize {
+    let n = open(p, NodeKind.TableRef)
+    var nm = name(p, "a table")
+    if eat_punct(p, ".") {
+        p.ast.set_kid(n, ast.SCHEMA, nm)
+        nm = name(p, "a table")
+    }
+    p.ast.set_kid(n, ast.KID, nm)
+    if tok(p).k == Tk.Open {
+        p.ast.set_kind(n, NodeKind.TableFn)
+        p.pos += 1
+        if tok(p).k != Tk.Close { p.ast.set_kid(n, ast.ARGS, expr_list(p)) }
+        expect_close(p)
+    }
+    close(p, n)
+}
+
+/// A `(` here starts a subquery.
+pub fn starts_select(t: lex.Tok) bool {
+    is_word(t, "SELECT") or is_word(t, "WITH") or is_word(t, "VALUES")
+}
+
+fn relational(p: &mut Parser) usize {
+    var l = bitwise(p)
+    loop {
+        let t = tok(p)
+        let op = if is_punct(t, "<=") {
+            Op.Le
+        } else if is_punct(t, ">=") {
+            Op.Ge
+        } else if is_punct(t, "<") and not mem.eql(split(p), "<>") {
+            Op.Lt
+        } else if is_punct(t, ">") {
+            Op.Gt
+        } else {
+            Op.None
+        }
+        if op == Op.None { return l }
+        p.pos += 1
+        l = binary(p, op, l, bitwise(p))
+    }
+}
+
+fn bitwise(p: &mut Parser) usize {
+    var l = additive(p)
+    loop {
+        let t = tok(p)
+        let op = if is_punct(t, "&") {
+            Op.BitAnd
+        } else if is_punct(t, "|") and concat_len(p) == 0 {
+            Op.BitOr
+        } else if is_punct(t, "<<") {
+            Op.Shl
+        } else if is_punct(t, ">>") {
+            Op.Shr
+        } else {
+            Op.None
+        }
+        if op == Op.None { return l }
+        p.pos += 1
+        l = binary(p, op, l, additive(p))
+    }
+}
+
+fn additive(p: &mut Parser) usize {
+    var l = multiplicative(p)
+    loop {
+        let t = tok(p)
+        let op = if is_punct(t, "+") { Op.Add } else if is_punct(t, "-") { Op.Sub } else { Op.None }
+        if op == Op.None { return l }
+        p.pos += 1
+        l = binary(p, op, l, multiplicative(p))
+    }
+}
+
+fn multiplicative(p: &mut Parser) usize {
+    var l = concat(p)
+    loop {
+        let t = tok(p)
+        let op = if is_punct(t, "*") {
+            Op.Mul
+        } else if is_punct(t, "/") {
+            Op.Div
+        } else if is_punct(t, "%") {
+            Op.Mod
+        } else {
+            Op.None
+        }
+        if op == Op.None { return l }
+        p.pos += 1
+        l = binary(p, op, l, concat(p))
+    }
+}
+
+/// `||` (one token, or two adjacent `|`): its length in tokens, or 0.
+fn concat_len(p: &Parser) usize {
+    if is_punct(tok(p), "||") { return 1 }
+    if mem.eql(split(p), "||") { return 2 }
+    0
+}
+
+/// `->` or `->>` (a `->` then an adjacent `>`): the operator and its length in tokens, or Op.None.
+fn arrow(p: &Parser) (Op, usize) {
+    if not is_punct(tok(p), "->") { return (Op.None, 0) }
+    if mem.eql(split(p), "->>") { return (Op.Arrow2, 2) }
+    (Op.Arrow, 1)
+}
+
+/// `||`, `->`, `->>`.
+fn concat(p: &mut Parser) usize {
+    var l = collate(p)
+    loop {
+        let bars = concat_len(p)
+        let (op, len) = if bars > 0 { (Op.Concat, bars) } else { arrow(p) }
+        if op == Op.None { return l }
+        if op != Op.Concat { need(p, Feature.JsonArrows) }
+        p.pos += len
+        l = binary(p, op, l, collate(p))
+    }
+}
+
+fn collate(p: &mut Parser) usize {
+    var l = unary(p)
+    while at(p, "COLLATE") {
+        p.pos += 1
+        let n = open_at(p, NodeKind.Collate, l)
+        p.ast.set_kid(n, ast.KID, l)
+        p.ast.set_kid(n, ast.VALUE, name(p, "a collation (NOCASE, BINARY, RTRIM)"))
+        l = close(p, n)
+    }
+    l
+}
+
+fn unary(p: &mut Parser) usize {
+    let t = tok(p)
+    let op = if is_punct(t, "-") {
+        Op.Neg
+    } else if is_punct(t, "+") {
+        Op.Pos
+    } else if is_punct(t, "~") {
+        Op.BitNot
+    } else {
+        Op.None
+    }
+    if op == Op.None and at(p, "NOT") { return not_expr(p) }  // `a = NOT b`: NOT starts an operand too
+    if op == Op.None { return primary(p) }
+    let n = open(p, NodeKind.Unary)
+    p.pos += 1
+    p.ast.set_op(n, op)
+    p.ast.set_kid(n, ast.KID, unary(p))
+    close(p, n)
+}
+
+test "operators bind by SQLite's precedence" {
+    let d = comptime {
+        sql.dump_sqlite(quote { SELECT a OR b AND NOT c = 1 + 2 * 3 || d COLLATE NOCASE })
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core (ResultCol (Binary Or (Column (Name a)) (Binary And (Column (Name b)) (Unary Not (Binary Eq (Column (Name c)) (Binary Add (Number 1) (Binary Mul (Number 2) (Binary Concat (Number 3) (Collate (Column (Name d)) (Name NOCASE))))))))))))",
+        d,
+    )?
+    let e = comptime {
+        sql.dump_sqlite(
+            quote { SELECT x BETWEEN 1 AND 2 AND y NOT IN (1, 2) AND z IS NOT DISTINCT FROM w AND v NOT NULL },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core (ResultCol (Binary And (Binary And (Binary And (Between (Column (Name x)) (Number 1) (Number 2)) (In #4 (Column (Name y)) (Row [(Number 1) (Number 2)]))) (Binary IsNotDistinct (Column (Name z)) (Column (Name w)))) (Unary NotNull (Column (Name v)))))))",
+        e,
+    )?
+    let f = comptime {
+        sql.dump_sqlite(
+            quote { SELECT a & b << 2 < c, j ->> "$.k", ~m, n <> o, p NOT LIKE "x%" ESCAPE "\\" },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Select _ (Core [(ResultCol (Binary Lt (Binary Shl (Binary BitAnd (Column (Name a)) (Column (Name b))) (Number 2)) (Column (Name c)))) (ResultCol (Binary Arrow2 (Column (Name j)) (String \"$.k\"))) (ResultCol (Unary BitNot (Column (Name m)))) (ResultCol (Binary Ne (Column (Name n)) (Column (Name o)))) (ResultCol (Binary Like #4 (Column (Name p)) (String \"x%\") (String \"\\\\\")))]))",
+        f,
+    )?
+}

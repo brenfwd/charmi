@@ -1,0 +1,293 @@
+// std.db.sql.parse.dml: INSERT, UPDATE, DELETE, upsert and RETURNING (a phase of std.db.sql.parse).
+//
+//     insert := (INSERT [OR conflict] | REPLACE) INTO target [(col, ..)] (select | DEFAULT VALUES)
+//               [upsert ..] [RETURNING col, ..]
+//     upsert := ON CONFLICT [(term, ..) [WHERE e]] DO (NOTHING | UPDATE SET assign, .. [WHERE e])
+//     update := UPDATE [OR conflict] target [INDEXED BY i | NOT INDEXED] SET assign, .. [FROM from] [WHERE e]
+//               [RETURNING col, ..]
+//     delete := DELETE FROM target [INDEXED BY i | NOT INDEXED] [WHERE e] [RETURNING col, ..]
+//     target := [schema.]table [AS alias]
+//     assign := col = e | (col, ..) = e
+//
+// The statement's WITH, if any, is read before the verb and handed in.
+
+import std.db.sql
+import std.db.sql.ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.dialect.Feature
+import std.db.sql.lex.Tk
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.parse.Parser
+import std.db.sql.parse.at
+import std.db.sql.parse.close
+import std.db.sql.parse.eat
+import std.db.sql.parse.eat_punct
+import std.db.sql.parse.expect
+import std.db.sql.parse.expect_close
+import std.db.sql.parse.expr.expr
+import std.db.sql.parse.fail
+import std.db.sql.parse.from.from_clause
+import std.db.sql.parse.from.indexed
+import std.db.sql.parse.from.qualified_name
+import std.db.sql.parse.leaf
+import std.db.sql.parse.name
+import std.db.sql.parse.name_list
+import std.db.sql.parse.need
+import std.db.sql.parse.open
+import std.db.sql.parse.primary.param_end
+import std.db.sql.parse.primary.patch
+import std.db.sql.parse.select.order_terms
+import std.db.sql.parse.select.result_columns
+import std.db.sql.parse.select.select_stmt
+import std.db.sql.parse.tok
+import std.meta.text
+import std.testing
+
+/// A DML statement node of `kind` holding `with`, starting at the WITH if there is one.
+fn dml_node(p: &mut Parser, kind: NodeKind, with: usize) usize {
+    let n = if with != NONE { p.ast.add(kind, p.ast.at(with).tok) } else { open(p, kind) }
+    p.ast.set_kid(n, ast.DML_WITH, with)
+    n
+}
+
+/// INSERT or REPLACE, at the verb.
+pub fn insert_stmt(p: &mut Parser, with: usize) usize {
+    let n = dml_node(p, NodeKind.Insert, with)
+    if eat(p, "REPLACE") {
+        p.ast.set_flag(n, ast.REPLACE_VERB)
+    } else {
+        p.pos += 1
+        or_conflict(p, n)
+    }
+    expect(p, "INTO", "write `INSERT INTO table ..`")
+    p.ast.set_kid(n, ast.DML_TABLE, target(p))
+    if tok(p).k == Tk.Open {
+        p.pos += 1
+        p.ast.set_kid(n, ast.INS_COLS, name_list(p, "a column of the table"))
+    }
+    if at(p, "DEFAULT") {
+        let d = leaf(p, NodeKind.DefaultValues)
+        expect(p, "VALUES", "write `DEFAULT VALUES`")
+        p.ast.set_kid(n, ast.INS_SOURCE, close(p, d))
+    } else {
+        let source = insert_source(p)
+        p.ast.set_kid(n, ast.INS_SOURCE, source)
+        if at(p, "ON") { p.ast.set_kid(n, ast.INS_UPSERT, upserts(p, source)) }
+    }
+    returning(p, n)
+    close(p, n)
+}
+
+/// The rows an INSERT writes: VALUES or a SELECT.
+fn insert_source(p: &mut Parser) usize {
+    let t = tok(p)
+    if not (at(p, "VALUES") or at(p, "SELECT") or at(p, "WITH")) {
+        fail(
+            p,
+            text.concat("expected VALUES, SELECT or DEFAULT VALUES, found ", describe_tok(t)),
+            "write `VALUES ($a, $b)` or `SELECT ..`",
+        )
+    }
+    select_stmt(p)
+}
+
+/// `OR ROLLBACK | ABORT | REPLACE | FAIL | IGNORE` after INSERT or UPDATE, into node `n`'s `op`.
+fn or_conflict(p: &mut Parser, n: usize) {
+    if not eat(p, "OR") { return }
+    let op = if eat(p, "ROLLBACK") {
+        Op.Rollback
+    } else if eat(p, "ABORT") {
+        Op.Abort
+    } else if eat(p, "REPLACE") {
+        Op.Replace
+    } else if eat(p, "FAIL") {
+        Op.Fail
+    } else if eat(p, "IGNORE") {
+        Op.Ignore
+    } else {
+        fail(
+            p,
+            text.concat(
+                "expected REPLACE, IGNORE, ABORT, FAIL or ROLLBACK after OR, found ",
+                describe_tok(tok(p)),
+            ),
+            "write `INSERT OR IGNORE INTO ..`",
+        )
+    }
+    p.ast.set_op(n, op)
+}
+
+/// The table an INSERT, UPDATE or DELETE writes: `[schema.]table [AS alias]` (the alias needs AS).
+fn target(p: &mut Parser) usize {
+    let n = open(p, NodeKind.TableRef)
+    qualified_name(p, n, "a table")
+    if eat(p, "AS") { p.ast.set_kid(n, ast.ALIAS, name(p, "a name after `AS`")) }
+    close(p, n)
+}
+
+/// `ON CONFLICT ..` clauses after an INSERT's rows; all but the last name their conflict target.
+fn upserts(p: &mut Parser, source: usize) usize {
+    need(p, Feature.Upsert)
+    upsert_after_select(p, source)
+    var chain = ast.Chain.init()
+    while at(p, "ON") {
+        if chain.head != NONE {
+            if p.ast.kid(chain.tail, ast.UPS_TARGET) == NONE {
+                fail(
+                    p,
+                    "only the last ON CONFLICT clause may leave out its target",
+                    "name the columns of the earlier clause: `ON CONFLICT (col) DO ..`",
+                )
+            }
+            need(p, Feature.UpsertClauses)
+        }
+        chain.push(&mut p.ast, upsert(p))
+    }
+    chain.head
+}
+
+/// SQLite reads `INSERT .. SELECT .. FROM t ON CONFLICT` as a join's ON: such a SELECT needs a WHERE first.
+fn upsert_after_select(p: &Parser, source: usize) {
+    let s = p.ast.at(source)
+    if s.kids[ast.SEL_ORDER] != NONE or s.kids[ast.SEL_LIMIT] != NONE { return }
+    let items = p.ast.items(s.kids[ast.SEL_BODY])
+    let last = p.ast.at(items[items.len - 1])
+    if last.kind != NodeKind.Core or last.kids[ast.CORE_FROM] == NONE { return }
+    for slot in [ast.CORE_WHERE, ast.CORE_GROUP, ast.CORE_HAVING, ast.CORE_WINDOW] {
+        if last.kids[slot] != NONE { return }
+    }
+    fail(
+        p,
+        "SQLite reads this ON as the join condition of the SELECT's last table",
+        "end the SELECT with a WHERE before the upsert: `.. FROM t WHERE true ON CONFLICT ..`",
+    )
+}
+
+/// `ON CONFLICT [(term, ..) [WHERE e]] DO NOTHING | DO UPDATE SET .. [WHERE e]`, at ON.
+fn upsert(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Upsert)
+    p.pos += 1
+    expect(p, "CONFLICT", "write `ON CONFLICT (column) DO ..`")
+    if tok(p).k == Tk.Open {
+        p.pos += 1
+        p.ast.set_kid(n, ast.UPS_TARGET, order_terms(p))
+        expect_close(p)
+        if eat(p, "WHERE") { p.ast.set_kid(n, ast.UPS_TARGET_WHERE, expr(p)) }
+    }
+    expect(p, "DO", "write `DO NOTHING` or `DO UPDATE SET ..`")
+    if eat(p, "NOTHING") {
+        p.ast.set_flag(n, ast.DO_NOTHING)
+        return close(p, n)
+    }
+    expect(p, "UPDATE", "write `DO NOTHING` or `DO UPDATE SET ..`")
+    p.ast.set_kid(n, ast.UPS_SET, set_list(p))
+    if eat(p, "WHERE") { p.ast.set_kid(n, ast.UPS_WHERE, expr(p)) }
+    close(p, n)
+}
+
+/// `SET assign, ..`, at SET: the first `Assign`.
+fn set_list(p: &mut Parser) usize {
+    expect(p, "SET", "write `SET column = value`")
+    var chain = ast.Chain.init()
+    loop {
+        chain.push(&mut p.ast, assignment(p))
+        if not eat_punct(p, ",") { break }
+    }
+    chain.head
+}
+
+/// `col = e` or `(col, ..) = e`.
+fn assignment(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Assign)
+    if tok(p).k == Tk.Open {
+        p.pos += 1
+        p.ast.set_flag(n, ast.MULTI)
+        p.ast.set_kid(n, ast.KID, name_list(p, "a column of the table"))
+    } else {
+        p.ast.set_kid(n, ast.KID, name(p, "a column of the table"))
+    }
+    if not eat_punct(p, "=") {
+        fail(
+            p,
+            text.concat("expected `=` after the column, found ", describe_tok(tok(p))),
+            "write `SET col = value`",
+        )
+    }
+    p.ast.set_kid(n, ast.VALUE, set_value(p))
+    close(p, n)
+}
+
+/// A SET's value: an expression, or `$p ?? e`.
+fn set_value(p: &mut Parser) usize {
+    let patched = is_punct(tok(p), "$") and is_punct(p.toks[param_end(p)], "??")
+    if patched { patch(p) } else { expr(p) }
+}
+
+/// UPDATE, at the verb.
+pub fn update_stmt(p: &mut Parser, with: usize) usize {
+    let n = dml_node(p, NodeKind.Update, with)
+    p.pos += 1
+    or_conflict(p, n)
+    let t = target(p)
+    indexed(p, t)
+    p.ast.set_kid(n, ast.DML_TABLE, close(p, t))
+    p.ast.set_kid(n, ast.UPD_SET, set_list(p))
+    if at(p, "FROM") {
+        need(p, Feature.UpdateFrom)
+        p.pos += 1
+        p.ast.set_kid(n, ast.UPD_FROM, from_clause(p))
+    }
+    if eat(p, "WHERE") { p.ast.set_kid(n, ast.DML_WHERE, expr(p)) }
+    returning(p, n)
+    close(p, n)
+}
+
+/// DELETE, at the verb.
+pub fn delete_stmt(p: &mut Parser, with: usize) usize {
+    let n = dml_node(p, NodeKind.Delete, with)
+    p.pos += 1
+    expect(p, "FROM", "write `DELETE FROM table ..`")
+    let t = target(p)
+    indexed(p, t)
+    p.ast.set_kid(n, ast.DML_TABLE, close(p, t))
+    if eat(p, "WHERE") { p.ast.set_kid(n, ast.DML_WHERE, expr(p)) }
+    returning(p, n)
+    close(p, n)
+}
+
+/// `RETURNING col, ..` into node `n`, when it is next.
+fn returning(p: &mut Parser, n: usize) {
+    if not at(p, "RETURNING") { return }
+    need(p, Feature.Returning)
+    p.pos += 1
+    p.ast.set_kid(n, ast.DML_RETURNING, result_columns(p, false))
+    if is_punct(tok(p), ".") {
+        fail(p, "RETURNING takes no `table.*`", "write `RETURNING *`, or name the columns")
+    }
+}
+
+test "writes: insert with upsert, update with a row assignment" {
+    let i = comptime {
+        sql.dump_sqlite(
+            quote { INSERT OR IGNORE INTO t (a, b) VALUES (7, 1) ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE b < 9 RETURNING id },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Insert Ignore _ (TableRef (Name t)) [(Name a) (Name b)] (Select _ (Values (Row [(Number 7) (Number 1)]))) (Upsert (Term (Column (Name a))) _ (Assign (Name b) (Column (Name b) (Name excluded))) (Binary Lt (Column (Name b)) (Number 9))) (ResultCol (Column (Name id))))",
+        i,
+    )?
+    let u = comptime {
+        sql.dump_sqlite(
+            quote { WITH c AS (SELECT 1 AS v) UPDATE t AS x SET (a, b) = (SELECT v, v FROM c), n = n + 1 FROM c WHERE x.id = 1 },
+        )
+    }
+    testing.expect_eq(
+        []u8,
+        "(Update (With (Cte (Name c) _ (Select _ (Core (ResultCol (Number 1) _ (Name v)))))) (TableRef (Name t) _ (Name x)) [(Assign #16384 [(Name a) (Name b)] (Subquery (Select _ (Core [(ResultCol (Column (Name v))) (ResultCol (Column (Name v)))] (TableRef (Name c)))))) (Assign (Name n) (Binary Add (Column (Name n)) (Number 1)))] (TableRef (Name c)) (Binary Eq (Column (Name id) (Name x)) (Number 1)))",
+        u,
+    )?
+}

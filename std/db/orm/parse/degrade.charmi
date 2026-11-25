@@ -1,0 +1,471 @@
+// std.db.orm.parse.degrade: the degraded path for a statement that parses but uses a construct the checker
+// does not type yet (docs/design/sql-compiler.md "The rule", 2: typing degrades, never refuses what it does
+// not know).
+//
+// std.db.sql's parser has read the whole statement; `lacking` finds a node the single-pass checker has no
+// rule for (`USING`, `NATURAL`, a row value, `->>`, a bitwise operator, ..).  Such a statement is not
+// refused: its SQL is rendered from its tokens (parameters numbered as everywhere), its tables are still
+// checked against the schema, and its result columns are of the type checked at run time (`Kind.Any`), which
+// `query_as` decodes into the row's field types.  Unit 3 types these nodes on the tree and retires this path.
+
+import std.db.orm
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Param
+import std.db.orm.core.Parser
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.Verb
+import std.db.orm.core.cat
+import std.db.orm.core.emit
+import std.db.orm.core.fail
+import std.db.orm.parse.expr.sql_text
+import std.db.orm.parse.write.schema_table
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.lex.same_name
+import std.meta.text
+import std.testing
+
+// ---------------------------------------------------------------------------
+// What the checker lacks
+
+/// The first node of `t` the checker has no rule for, or None when it reads the whole statement.
+pub fn lacking(t: Ast) ?usize {
+    for n in 1..t.nodes.len { if lacks(t, n) { return Some(n) } }
+    None
+}
+
+fn lacks(t: Ast, n: usize) bool {
+    let node = t.at(n)
+    match node.kind {
+        .Binary => lacks_operator(node.op),
+        .Unary => node.op == Op.BitNot or node.op == Op.IsNull or node.op == Op.NotNull,
+        .RowValue | .JoinGroup | .Pragma => true,
+        .In => t.kind(node.kids[ast.VALUE]) == NodeKind.TableRef or
+            t.kind(node.kids[ast.VALUE]) == NodeKind.TableFn,
+        .TableRef | .TableFn => lacks_from_item(t, n),
+        .SubqueryFrom => lacks_join(node),
+        .Column => node.kids[ast.COL_SCHEMA] != NONE,
+        .Select => t.has(n, ast.LIMIT_COMMA),
+        .Assign => t.has(n, ast.MULTI),
+        .Cast => lacks_cast_type(t, node.kids[ast.VALUE]),
+        .Insert => lacks_target(t, n) or lacks_upsert(t, node.kids[ast.INS_UPSERT]),
+        .Update | .Delete => lacks_target(t, n),
+        _ => false,
+    }
+}
+
+/// The type names the checker CASTs to (a type with a size, or another name, is SQLite's to read).
+const CAST_TYPES = ["INTEGER", "INT", "BIGINT", "REAL", "FLOAT", "DOUBLE", "NUMERIC", "TEXT"]
+
+fn lacks_cast_type(t: Ast, ty: usize) bool {
+    let node = t.at(ty)
+    if node.end != node.tok + 1 { return true }
+    for name in CAST_TYPES { if is_word(t.toks[node.tok], name) { return false } }
+    true
+}
+
+/// The bitwise, JSON and REGEXP / MATCH operators.
+fn lacks_operator(op: Op) bool {
+    match op {
+        .BitAnd | .BitOr | .Shl | .Shr | .Arrow | .Arrow2 | .Regexp | .Match => true,
+        _ => false,
+    }
+}
+
+/// A FROM item with a schema, INDEXED BY / NOT INDEXED, or a join the checker does not read.
+fn lacks_from_item(t: Ast, n: usize) bool {
+    let node = t.at(n)
+    let indexed = node.kind == NodeKind.TableRef and
+        (node.kids[ast.INDEXED] != NONE or t.has(n, ast.NOT_INDEXED))
+    node.kids[ast.SCHEMA] != NONE or indexed or lacks_join(node)
+}
+
+/// NATURAL, USING, a JOIN without ON, or ON after a comma or CROSS JOIN.
+fn lacks_join(node: ast.Node) bool {
+    if node.op == Op.None { return false }
+    if node.flags & ast.NATURAL != 0 or node.kids[ast.FROM_USING] != NONE { return true }
+    let on = node.kids[ast.FROM_ON] != NONE
+    if node.op == Op.Comma or node.op == Op.Cross { on } else { not on }
+}
+
+/// An INSERT, UPDATE or DELETE target with a schema or an alias.
+fn lacks_target(t: Ast, n: usize) bool {
+    let target = t.at(t.kid(n, ast.DML_TABLE))
+    target.kids[ast.SCHEMA] != NONE or target.kids[ast.ALIAS] != NONE
+}
+
+/// Several ON CONFLICT clauses, a target's WHERE, or a target that is not plain columns.
+fn lacks_upsert(t: Ast, head: usize) bool {
+    if head == NONE { return false }
+    let u = t.at(head)
+    if u.next != NONE or u.kids[ast.UPS_TARGET_WHERE] != NONE { return true }
+    for term in t.items(u.kids[ast.UPS_TARGET]) {
+        let col = t.kid(term, ast.KID)
+        if t.at(term).flags != 0 or
+            t.kind(col) != NodeKind.Column or
+            t.kid(col, ast.TABLE) != NONE {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The degraded statement
+
+/// Statement `t` into `p` as the checker would leave it: verb, rendered SQL, parameters, result columns.
+/// `at` is the node the checker lacks, named in errors this path cannot avoid.
+pub fn statement(p: &mut Parser, t: Ast, at: usize) {
+    p.verb = verb_of(t)
+    refuse_typed_forms(p, t, at)
+    check_tables(p, t)
+    render(p, t, at)
+    p.result_first = p.nouts
+    result_columns(p, t, at)
+    p.result_count = p.nouts - p.result_first
+}
+
+/// What the statement does; `PRAGMA name = value` changes the database as an UPDATE does.
+fn verb_of(t: Ast) Verb {
+    match t.kind(t.root) {
+        .Insert => Verb.Insert,
+        .Update => Verb.Update,
+        .Delete => Verb.Delete,
+        .Pragma => if t.at(t.root).op == Op.Eq { Verb.Update } else { Verb.Select },
+        _ => Verb.Select,
+    }
+}
+
+/// The Charmi forms whose binding needs the checker's types: `$p ?? e` (the column's type) and `IN $list` (the
+/// element type).  In a degraded statement they are errors naming the construct that degraded it.
+fn refuse_typed_forms(p: &Parser, t: Ast, at: usize) {
+    for n in 1..t.nodes.len {
+        let list = t.kind(n) == NodeKind.In and t.kind(t.kid(n, ast.VALUE)) == NodeKind.Param
+        if t.kind(n) != NodeKind.Patch and not list { continue }
+        let what = if list {
+            "a list parameter (`IN $list`)"
+        } else {
+            "a partial update (`$p ?? e`)"
+        }
+        fail(
+            t.first(n).span,
+            text.concat(
+                what,
+                cat(
+                    " needs a statement the checker types, and this one uses `",
+                    lacked(t, at),
+                    "`",
+                ),
+            ),
+            "write that part another way, or move it to a statement of its own",
+        )
+    }
+}
+
+/// The most tokens of a construct a message quotes.
+const LACKED_TOKENS: usize = 6
+
+/// The construct the checker lacks, for messages: its source, shortened.
+fn lacked(t: Ast, at: usize) []u8 {
+    let node = t.at(at)
+    let end = if node.end - node.tok > LACKED_TOKENS { node.tok + LACKED_TOKENS } else { node.end }
+    var out: []u8 = ""
+    for i in node.tok..end {
+        out = text.concat(out, text.concat(if i == node.tok { "" } else { " " }, t.toks[i].text))
+    }
+    if end < node.end { out = text.concat(out, " ..") }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+
+/// SQLite's own tables, which a FROM may read.
+const SYSTEM_TABLES = ["SQLITE_MASTER", "SQLITE_SCHEMA", "SQLITE_TEMP_MASTER", "SQLITE_TEMP_SCHEMA"]
+
+/// Every table a FROM, an IN or a write names is a CTE of the statement, SQLite's own, or one of the schema;
+/// a write's target is a table, not a view.
+fn check_tables(p: &Parser, t: Ast) {
+    for n in 1..t.nodes.len {
+        if t.kind(n) != NodeKind.TableRef or t.kid(n, ast.SCHEMA) != NONE { continue }
+        let name = t.first(t.kid(n, ast.KID))
+        if is_cte(t, name) or is_system(name) { continue }
+        let i = schema_table(p, name)
+        if p.schema.tables[i].view and is_target(t, n) {
+            fail(
+                name.span,
+                cat("`", name.text, "` is a view: its rows cannot be written"),
+                "write to the tables it reads",
+            )
+        }
+    }
+}
+
+fn is_cte(t: Ast, name: Tok) bool {
+    for n in 1..t.nodes.len {
+        if t.kind(n) == NodeKind.Cte and
+            same_name(t.first(t.kid(n, ast.CTE_NAME)).text, name.text) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_system(name: Tok) bool {
+    for s in SYSTEM_TABLES { if is_word(name, s) { return true } }
+    false
+}
+
+fn is_target(t: Ast, n: usize) bool {
+    let k = t.kind(t.root)
+    (k == NodeKind.Insert or k == NodeKind.Update or k == NodeKind.Delete) and
+        t.kid(t.root, ast.DML_TABLE) == n
+}
+
+// ---------------------------------------------------------------------------
+// Rendering from tokens
+
+/// The statement's SQL from its tokens: Charmi strings become SQL text, numbers lose their suffixes, `$`
+/// parameters become numbered placeholders, and Charmi's split operators (`<` `>`, `|` `|`, `->` `>`) join.
+fn render(p: &mut Parser, t: Ast, at: usize) {
+    p.pos = 0
+    while p.pos < p.n {
+        let i = p.pos
+        let piece = render_token(p, t, at)
+        if i > 0 and spaced(p.toks[i - 1], p.toks[i]) { emit(p, " ") }
+        emit(p, piece)
+    }
+}
+
+/// The SQL of the token at `p.pos` (with the tokens it joins), moving past them.
+fn render_token(p: &mut Parser, t: Ast, at: usize) []u8 {
+    let tk = p.toks[p.pos]
+    if tk.k == Tk.Str { return sql_text(p) }
+    if is_punct(tk, "$") { return parameter(p) }
+    let split = lex.split_op(p.toks, p.pos)
+    if split.len > 0 {
+        p.pos += 2
+        return split
+    }
+    p.pos += 1
+    if tk.k == Tk.Int or tk.k == Tk.Real { return core.number_sql(tk) }
+    if tk.k == Tk.Word and quoted_name(t, p.pos - 1) { return core.quoted(tk.text) }
+    tk.text
+}
+
+/// Token `i` names a column, table, alias or CTE (so it is quoted, as the checker quotes names: a column
+/// may be called `index`); a function's, collation's or pragma's name stays bare.
+fn quoted_name(t: Ast, i: usize) bool {
+    var named = false
+    for n in 1..t.nodes.len {
+        let node = t.at(n)
+        if node.kind == NodeKind.Name and node.tok == i { named = true }
+        let bare_kid = node.kind == NodeKind.Call or
+            node.kind == NodeKind.TableFn or
+            node.kind == NodeKind.Pragma
+        let bare_value = node.kind == NodeKind.Collate or node.kind == NodeKind.Pragma
+        if bare_kid and t.at(node.kids[ast.KID]).tok == i { return false }
+        if bare_value and t.at(node.kids[ast.VALUE]).tok == i { return false }
+    }
+    named
+}
+
+/// A space goes between `a` and the next token `b`: not inside parentheses' edges, before a comma or around a dot.
+fn spaced(a: Tok, b: Tok) bool {
+    not (a.k == Tk.Open or
+        b.k == Tk.Close or
+        is_punct(b, ",") or
+        is_punct(a, ".") or
+        is_punct(b, "."))
+}
+
+/// `$name`, `$a.b` or `$( expr )` at `p.pos`: a parameter of no SQL type (its Charmi value's), `?N`.
+fn parameter(p: &mut Parser) []u8 {
+    let dollar = p.pos
+    let code_at = p.toks[dollar + 1]
+    var code = quote {}
+    var name: []u8 = ""
+    p.pos += 1
+    if code_at.k == Tk.Open {
+        code = match code_at.tree { .Group(g) => g.tokens, .Token(_) => code }
+        p.pos = lex.group_end(p.toks, p.pos)
+    } else {
+        // `name`, then `.field` pairs.
+        var parts: usize = 1
+        while is_punct(p.toks[p.pos + parts], ".") and p.toks[p.pos + parts + 1].k == Tk.Word {
+            parts += 2
+        }
+        for _ in 0..parts {
+            code.push(p.toks[p.pos].tree)
+            name = text.concat(name, p.toks[p.pos].text)
+            p.pos += 1
+        }
+    }
+    add_param(p, code, name, code_at.span)
+}
+
+/// Records a parameter bound as its Charmi value is; its placeholder.
+fn add_param(p: &mut Parser, code: Tokens, name: []u8, at: Span) []u8 {
+    if p.nparams >= core.MAX_PARAMS {
+        fail(
+            at,
+            text.fmt("too many parameters (at most {})", core.MAX_PARAMS),
+            "bind a struct and read its fields in Charmi",
+        )
+    }
+    p.params[p.nparams] = Param {
+        code: code,
+        ty: UNTYPED,
+        span: at,
+        slot: p.nslots,
+        patch: false,
+        list: false,
+        coalesced: false,
+        stored: None,
+        name: name,
+        null_tested: false,
+    }
+    p.nparams += 1
+    p.nslots += 1
+    text.fmt("?{}", p.nslots)
+}
+
+// ---------------------------------------------------------------------------
+// Result columns
+
+/// The statement's result columns, named as the checker names them, of the type checked at run time.
+fn result_columns(p: &mut Parser, t: Ast, at: usize) {
+    let root = t.at(t.root)
+    if root.kind == NodeKind.Pragma { return pragma_columns(p, t) }
+    if root.kind != NodeKind.Select {
+        for col in t.items(root.kids[ast.DML_RETURNING]) { result_column(p, t, col, NONE, at) }
+        return
+    }
+    let first = t.at(root.kids[ast.SEL_BODY])
+    if first.kind == NodeKind.Values {
+        let row = t.kid(first.kids[ast.KID], ast.KID)
+        for (i, v) in t.items(row).enumerate() {
+            add_out(p, text.fmt("column{}", i + 1), t.first(v).span)
+        }
+        return
+    }
+    for col in t.items(first.kids[ast.CORE_COLS]) {
+        result_column(p, t, col, first.kids[ast.CORE_FROM], at)
+    }
+}
+
+/// `PRAGMA name` returns one column, `name`; `PRAGMA name = v` sets it and returns none.  `PRAGMA name(arg)`
+/// returns columns only its table function names.
+fn pragma_columns(p: &mut Parser, t: Ast) {
+    let node = t.at(t.root)
+    let name = t.first(node.kids[ast.KID])
+    if node.kids[ast.VALUE] == NONE { return add_out(p, lex.lower(name.text), name.span) }
+    if node.op == Op.Eq { return }
+    fail(
+        name.span,
+        cat("the columns of `PRAGMA ", name.text, "(..)` are not known here"),
+        cat("read it as a table: `SELECT .. FROM pragma_", lex.lower(name.text), "(..)`"),
+    )
+}
+
+fn add_out(p: &mut Parser, name: []u8, at: Span) {
+    if p.nouts >= core.MAX_OUTS { fail(at, "too many result columns", "") }
+    let any = Ty { kind: Kind.Any, nullable: false, column: None, param: None }
+    p.outs[p.nouts] = core.Out { name: name, ty: any, span: at, bare: None, bit: false }
+    p.nouts += 1
+}
+
+/// One select-list or RETURNING item: `e AS name`, a column (its name), `*` or `t.*` over `from`'s tables.
+fn result_column(p: &mut Parser, t: Ast, col: usize, from: usize, at: usize) {
+    let span = t.first(col).span
+    if t.kind(col) == NodeKind.Star { return star(p, t, col, from, at) }
+    let alias = t.kid(col, ast.ALIAS)
+    let value = t.kid(col, ast.KID)
+    let name = if alias != NONE {
+        t.first(alias).text
+    } else if t.kind(value) == NodeKind.Column {
+        t.first(t.kid(value, ast.KID)).text
+    } else {
+        fail(span, "this result column has no name", "name it: `.. AS name`")
+    }
+    add_out(p, name, span)
+}
+
+/// `*` or `t.*`: the columns of the schema tables of `from` (the target's, in a RETURNING), each column a
+/// USING or NATURAL join merges once.
+fn star(p: &mut Parser, t: Ast, col: usize, from: usize, at: usize) {
+    let span = t.first(col).span
+    let only = t.kid(col, ast.KID)
+    let items = if from == NONE { t.items(t.kid(t.root, ast.DML_TABLE)) } else { t.items(from) }
+    let first = p.nouts
+    for item in items {
+        if only != NONE and not names_item(t, item, t.first(only).text) { continue }
+        if t.kind(item) != NodeKind.TableRef or is_cte(t, t.first(t.kid(item, ast.KID))) {
+            fail(
+                span,
+                cat(
+                    "`*` here reads a subquery, CTE or function, and this statement uses `",
+                    lacked(t, at),
+                    "`, which the checker does not type yet",
+                ),
+                "name the columns: `SELECT a, b ..`",
+            )
+        }
+        let tb = p.schema.tables[schema_table(p, t.first(t.kid(item, ast.KID)))]
+        for c in tb.first..tb.first + tb.count {
+            let name = p.schema.columns[c].name
+            if not merged(p, t, item, first, name) { add_out(p, name, span) }
+        }
+    }
+}
+
+/// FROM item `item` is called `name` (its alias, else its table).
+fn names_item(t: Ast, item: usize, name: []u8) bool {
+    let alias = t.kid(item, ast.ALIAS)
+    let own = if alias != NONE { alias } else { t.kid(item, ast.KID) }
+    same_name(t.first(own).text, name)
+}
+
+/// Column `name` of `item` is one an earlier item of `*` gave (from `outs[first ..]`), merged by the item's
+/// NATURAL or USING join.
+fn merged(p: &Parser, t: Ast, item: usize, first: usize, name: []u8) bool {
+    var seen = false
+    for o in first..p.nouts { if same_name(p.outs[o].name, name) { seen = true } }
+    if not seen { return false }
+    if t.has(item, ast.NATURAL) { return true }
+    for u in t.items(t.kid(item, ast.FROM_USING)) {
+        if same_name(t.first(u).text, name) { return true }
+    }
+    false
+}
+
+const TestUser = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub age: i64,
+    pub nickname: ?[]u8,
+}
+const TestTag = struct { @orm.primary_key pub id: i64, pub name: []u8 }
+const TestSchema = struct { pub users: TestUser, pub tags: TestTag }
+
+test "a statement the checker does not type yet renders from its tokens" {
+    let sql = orm.sql_text(
+        TestSchema,
+        { SELECT name FROM users NATURAL JOIN tags WHERE age & $mask <> 0 AND nickname || "x" <> "y" },
+    )
+    testing.expect_eq(
+        []u8,
+        "SELECT \"name\" FROM \"users\" NATURAL JOIN \"tags\" WHERE \"age\" & ?1 <> 0 AND \"nickname\" || 'x' <> 'y'",
+        sql,
+    )?
+}

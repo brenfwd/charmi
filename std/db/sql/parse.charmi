@@ -1,0 +1,303 @@
+// std.db.sql.parse: the SQL parser's state, statement dispatch and the helpers every grammar module shares
+// (docs/design/sql-compiler.md "The rule": every valid statement parses).
+//
+// The parser is hand-written recursive descent over a dialect's complete grammar (SQLite's: parse.y), one
+// module per area: parse/expr, parse/select, parse/from, parse/with, parse/window, parse/dml.  It builds the
+// statement's tree (std.db.sql.ast) and checks nothing but syntax and the dialect's gates; names and types are
+// later passes'.  A syntax error stops compilation at its token, with the fix as help.
+//
+//     statement := [WITH ..] (select | insert | update | delete)
+//
+// Charmi's statement macros add their surface, which is not SQL grammar: `"text"` for 'text', `$name` /
+// `$a.b` / `$( expr )` parameters (and `$p ?? e` in a SET), `IN $list`; the rendered SQL is the engine's.
+
+import std.db.sql.ast
+import std.db.sql.ast.Ast
+import std.db.sql.ast.NONE
+import std.db.sql.ast.NodeKind
+import std.db.sql.ast.Op
+import std.db.sql.ast.Tree
+import std.db.sql.dialect
+import std.db.sql.dialect.Dialect
+import std.db.sql.dialect.Feature
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
+import std.db.sql.parse.dml.delete_stmt
+import std.db.sql.parse.dml.insert_stmt
+import std.db.sql.parse.dml.update_stmt
+import std.db.sql.parse.from.qualified_name
+import std.db.sql.parse.select.select_with
+import std.db.sql.parse.with.with_clause
+import std.meta.text
+
+pub const Parser = struct {
+    /// The statement's tokens (`ast.toks`), `End` last.
+    pub toks: []Tok,
+    pub ast: Tree,
+    pub pos: usize,
+    pub dialect: Dialect,
+}
+
+/// The tree of the statement `toks` (from `lex.tokens`) in dialect `d`; a syntax error is a compile error at
+/// its token.
+pub fn statement(d: Dialect, toks: []Tok) Ast {
+    comptime {
+        var p = Parser { toks: toks, ast: Tree.init(toks), pos: 0, dialect: d }
+        p.ast.start()
+        let root = statement_body(&mut p)
+        if tok(&p).k != Tk.End {
+            unexpected(&p, "at the end of the statement", "remove it, or start a new statement")
+        }
+        ast.finish(p.ast, root)
+    }
+}
+
+/// The statements a statement macro holds.
+const VERBS = ["SELECT", "VALUES", "INSERT", "REPLACE", "UPDATE", "DELETE", "WITH", "PRAGMA"]
+
+fn statement_body(p: &mut Parser) usize {
+    let with = if at(p, "WITH") { with_clause(p) } else { NONE }
+    let t = tok(p)
+    if is_word(t, "SELECT") or is_word(t, "VALUES") { return select_with(p, with) }
+    if is_word(t, "INSERT") or is_word(t, "REPLACE") { return insert_stmt(p, with) }
+    if is_word(t, "UPDATE") { return update_stmt(p, with) }
+    if is_word(t, "DELETE") { return delete_stmt(p, with) }
+    if is_word(t, "PRAGMA") and with == NONE { return pragma_stmt(p) }
+    let help = if t.k == Tk.Word {
+        lex.did_you_mean(t.text, &VERBS)
+    } else {
+        "start the statement with its verb"
+    }
+    fail(
+        p,
+        text.concat(
+            "expected SELECT, VALUES, INSERT, UPDATE, DELETE or PRAGMA, found ",
+            describe_tok(t),
+        ),
+        help,
+    )
+}
+
+/// `PRAGMA [schema.]name [= value | (value)]`, at PRAGMA; the value is a name, a string or a signed number.
+fn pragma_stmt(p: &mut Parser) usize {
+    let n = open(p, NodeKind.Pragma)
+    p.pos += 1
+    qualified_name(p, n, "a pragma")
+    if eat_punct(p, "=") {
+        p.ast.set_op(n, Op.Eq)
+        p.ast.set_kid(n, ast.VALUE, pragma_value(p))
+    } else if tok(p).k == Tk.Open {
+        p.pos += 1
+        p.ast.set_kid(n, ast.VALUE, pragma_value(p))
+        expect_close(p)
+    }
+    close(p, n)
+}
+
+fn pragma_value(p: &mut Parser) usize {
+    let t = tok(p)
+    let signed = is_punct(t, "-") or is_punct(t, "+")
+    let v = tok_at(p, if signed { 1 } else { 0 })
+    let ok = v.k == Tk.Int or v.k == Tk.Real or not signed and (v.k == Tk.Str or v.k == Tk.Word)
+    if not ok {
+        fail(
+            p,
+            text.concat("expected a pragma's value, found ", describe_tok(t)),
+            "write a name, a string or a number",
+        )
+    }
+    let n = open(p, NodeKind.Name)
+    p.pos += if signed { 2 } else { 1 }
+    close(p, n)
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+
+pub fn tok(p: &Parser) Tok { p.toks[p.pos] }
+
+pub fn tok_at(p: &Parser, ahead: usize) Tok {
+    let i = p.pos + ahead
+    if i < p.toks.len { p.toks[i] } else { p.toks[p.toks.len - 1] }
+}
+
+/// The current token is the keyword `w`.
+pub fn at(p: &Parser, w: []u8) bool { is_word(tok(p), w) }
+
+/// Moves past the keyword `w` when it is next.
+pub fn eat(p: &mut Parser, w: []u8) bool {
+    if not at(p, w) { return false }
+    p.pos += 1
+    true
+}
+
+/// Moves past the punctuation `s` when it is next.
+pub fn eat_punct(p: &mut Parser, s: []u8) bool {
+    if not is_punct(tok(p), s) { return false }
+    p.pos += 1
+    true
+}
+
+/// Moves past the keyword `w`; anything else is an error, with `help`.
+pub fn expect(p: &mut Parser, w: []u8, help: []u8) {
+    if eat(p, w) { return }
+    let t = tok(p)
+    let typo = t.k == Tk.Word and lex.distance(t.up, w) <= 2 and t.up.len > 1
+    let fix = if typo { text.concat("did you mean `", text.concat(w, "`?")) } else { help }
+    fail(
+        p,
+        text.concat("expected `", text.concat(w, text.concat("`, found ", describe_tok(t)))),
+        fix,
+    )
+}
+
+/// Moves past a `(`, which `what` needs.
+pub fn expect_open(p: &mut Parser, what: []u8) {
+    if tok(p).k == Tk.Open {
+        p.pos += 1
+        return
+    }
+    fail(p, text.concat("expected `(`, found ", describe_tok(tok(p))), text.concat("write ", what))
+}
+
+/// Moves past a `)`; anything else is an error (the parentheses always pair: Charmi's lexer groups them).
+pub fn expect_close(p: &mut Parser) {
+    if tok(p).k == Tk.Close {
+        p.pos += 1
+        return
+    }
+    unexpected(p, "before the `)`", "remove it, or add the `,` or operator it lacks")
+}
+
+/// A name (an identifier that is not one of the dialect's reserved words) is next.
+pub fn at_name(p: &Parser) bool { is_name(p, tok(p)) }
+
+pub fn is_name(p: &Parser, t: Tok) bool {
+    t.k == Tk.Word and not dialect.is_reserved(p.dialect, t.up)
+}
+
+/// A `Name` node for the identifier at the current token; anything else is an error naming `what`.
+pub fn name(p: &mut Parser, what: []u8) usize {
+    let t = tok(p)
+    if not is_name(p, t) {
+        let why = if t.k == Tk.Word { " (a keyword)" } else { "" }
+        fail(
+            p,
+            text.concat(
+                "expected ",
+                text.concat(what, text.concat(", found ", text.concat(describe_tok(t), why))),
+            ),
+            text.concat("write ", what),
+        )
+    }
+    leaf(p, NodeKind.Name)
+}
+
+/// A node of `kind` for the current token alone, moving past it.
+pub fn leaf(p: &mut Parser, kind: NodeKind) usize {
+    let n = p.ast.add(kind, p.pos)
+    p.pos += 1
+    close(p, n)
+}
+
+/// A comma-separated list of `Name`s inside `( .. )`, the `(` already read; the list's first node.
+pub fn name_list(p: &mut Parser, what: []u8) usize {
+    var chain = ast.Chain.init()
+    loop {
+        chain.push(&mut p.ast, name(p, what))
+        if not eat_punct(p, ",") { break }
+    }
+    expect_close(p)
+    chain.head
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+/// A new node of `kind` starting at the current token.
+pub fn open(p: &mut Parser, kind: NodeKind) usize { p.ast.add(kind, p.pos) }
+
+/// A new node of `kind` starting where node `from` starts.
+pub fn open_at(p: &mut Parser, kind: NodeKind, from: usize) usize {
+    p.ast.add(kind, p.ast.at(from).tok)
+}
+
+/// Node `n` ends here; `n`.
+pub fn close(p: &mut Parser, n: usize) usize {
+    p.ast.close(n, p.pos)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+
+/// Reports `msg` at the current token, with `help` as the fix; compilation stops.
+pub fn fail(p: &Parser, msg: []u8, help: []u8) never { fail_at(tok(p), msg, help) }
+
+pub fn fail_at(t: Tok, msg: []u8, help: []u8) never { @compile_error_at(t.span, msg, help) }
+
+/// The current token does not belong `where`: "unexpected `x` at the end of the statement".  When the word
+/// before it is a misspelt keyword read as an alias (`SELECT a FORM t`), the error is at that word instead.
+pub fn unexpected(p: &Parser, where_: []u8, help: []u8) never {
+    if p.pos > 0 {
+        let prev = p.toks[p.pos - 1]
+        if misspelt_clause(prev) is Some(kw) {
+            fail_at(
+                prev,
+                text.concat("`", text.concat(prev.text, "` reads as an alias here")),
+                text.concat("did you mean `", text.concat(kw, "`?")),
+            )
+        }
+    }
+    let t = tok(p)
+    fail_at(
+        t,
+        text.concat("unexpected ", text.concat(describe_tok(t), text.concat(" ", where_))),
+        help,
+    )
+}
+
+/// The keywords that start a clause, for a misspelling read as an alias.
+const CLAUSES = [
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "JOIN",
+    "UNION",
+    "WINDOW",
+    "RETURNING",
+    "SET",
+    "VALUES",
+    "SELECT",
+    "USING",
+    "EXCEPT",
+    "INTERSECT",
+]
+
+fn misspelt_clause(t: Tok) ?[]u8 {
+    if t.k != Tk.Word or t.up.len < 3 { return None }
+    for kw in CLAUSES {
+        let d = lex.distance(t.up, kw)
+        if d == 1 or d == 2 and t.up.len == kw.len and t.up.len >= 4 { return Some(kw) }
+    }
+    None
+}
+
+/// The dialect has `f`; else an error at the current token, naming the version that brought it.
+pub fn need(p: &Parser, f: Feature) {
+    if not dialect.has(p.dialect, f) {
+        fail(
+            p,
+            dialect.missing(p.dialect, f),
+            "write the statement without it, or use a dialect that has it",
+        )
+    }
+}

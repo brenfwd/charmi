@@ -1,0 +1,142 @@
+// std.db.orm's degraded path (docs/design/sql-compiler.md, unit 1): a statement that parses but uses a construct
+// the checker does not type yet (USING, NATURAL, a row value, `->>`, bitwise operators, `SET (a, b) = ..`, a
+// target's alias) is not refused: it is rendered from its tokens, its tables are checked, and its result
+// columns are decoded into the row's field types at run time.  The expected rows are Python sqlite3's run of
+// the same SQL.
+// expect-output:
+// using [{"name":"Milk","cname":"Dairy"},{"name":"Cheddar","cname":"Hard cheese"},{"name":"Brie","cname":"Cheese"}]
+// row value [{"name":"Milk"},{"name":"Yogurt"}]
+// arrow [{"name":"Milk","first_tag":"fresh"},{"name":"Cheddar","first_tag":"aged"},{"name":"Apples","first_tag":null}]
+// bitwise [{"id":1,"odd":1,"x4":4},{"id":2,"odd":0,"x4":8},{"id":3,"odd":1,"x4":12}]
+// mask [{"id":2},{"id":4}]
+// natural [{"id":1,"name":"Food","parent_id":null,"n":1}]
+// set row: 1 changed, price 2.5, discontinued x
+// delete with alias: 1 changed
+import std.db.orm
+import std.db.sqlite
+import std.env.Env
+import std.json
+import std.str.String
+
+pub const Category = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    @orm.references(table = "categories") pub parent_id: ?i64,
+}
+pub const Product = struct {
+    @orm.primary_key pub id: i64,
+    @orm.unique pub name: []u8,
+    @orm.references(table = "categories") pub category_id: i64,
+    pub price: f64,
+    @orm.default("'[]'") pub tags: []u8,
+    pub discontinued: ?[]u8,
+}
+pub const Order = struct {
+    @orm.primary_key pub id: i64,
+    @orm.references(table = "products") pub product_id: i64,
+    pub qty: i64,
+    pub day: []u8,
+    pub customer: []u8,
+}
+/// A table that shares `id` and `name` with categories, for NATURAL JOIN.
+pub const Label = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+    pub n: i64,
+}
+pub const Schema = struct {
+    pub categories: Category,
+    pub products: Product,
+    pub orders: Order,
+    pub labels: Label,
+}
+pub const Db = orm.Database(Schema, sqlite.Driver)
+pub const SEED =
+    \\INSERT INTO categories VALUES (1,'Food',NULL),(2,'Dairy',1),(3,'Cheese',2),(4,'Hard cheese',3),(5,'Drinks',NULL),(6,'Juice',5),(7,'Produce',1);
+    \\INSERT INTO products VALUES
+    \\ (1,'Milk',2,1.5,'["fresh","cold"]',NULL),(2,'Cheddar',4,6.25,'["aged","cold"]',NULL),(3,'Brie',3,7.0,'["soft"]',NULL),
+    \\ (4,'Orange juice',6,3.0,'["cold","breakfast"]',NULL),(5,'Apples',7,2.2,'[]',NULL),(6,'Gouda',4,5.5,'["aged"]','2026-01-01'),
+    \\ (7,'Water',5,0.9,'[]',NULL),(8,'Yogurt',2,1.1,'["cold"]',NULL);
+    \\INSERT INTO orders (product_id, qty, day, customer) VALUES
+    \\ (1,2,'2026-11-01','ada'),(1,1,'2026-11-02','bob'),(2,1,'2026-11-02','ada'),(7,12,'2026-11-08','dee');
+    \\INSERT INTO labels VALUES (1,'Food',1),(2,'Milk',2);
+
+fn show(comptime R: type, env: &Env, name: []u8, rows: &orm.Rows(R)) !void {
+    defer let text = json.to_bytes(orm.Rows(R), env.allocator(), rows)?
+    env.println("{} {}", name, text.as_slice())
+    Ok()
+}
+
+const Using = struct { pub name: String, pub cname: String }
+const Name = struct { pub name: String }
+const Arrow = struct { pub name: String, pub first_tag: ?String }
+const Bits = struct { pub id: i64, pub odd: i64, pub x4: i64 }
+const Id = struct { pub id: i64 }
+const Natural = struct { pub id: i64, pub name: String, pub parent_id: ?i64, pub n: i64 }
+const Price = struct { pub price: f64, pub discontinued: ?String }
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var d = Db.open(env.allocator(), ":memory:")?
+    defer d.close()
+    d.create_tables()?
+    d.exec_sql(SEED)?
+    {
+        defer let rows = d.query_as(Using, {
+            WITH c(category_id, cname) AS (SELECT id, name FROM categories)
+            SELECT name, cname FROM products JOIN c USING (category_id) ORDER BY products.id LIMIT 3
+        })?
+        show(Using, &env, "using", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Name, {
+            SELECT name FROM products WHERE (category_id, price) < (3, 0) ORDER BY id
+        })?
+        show(Name, &env, "row value", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Arrow, {
+            SELECT name, tags ->> "$[0]" AS first_tag FROM products WHERE id IN (1, 2, 5) ORDER BY id
+        })?
+        show(Arrow, &env, "arrow", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Bits, {
+            SELECT id, id & 1 AS odd, id << 2 AS x4 FROM products WHERE id <= 3 ORDER BY id
+        })?
+        show(Bits, &env, "bitwise", &rows)?
+    }
+    {
+        let mask: i64 = 1
+        defer let rows = d.query_as(
+            Id,
+            { SELECT id FROM products WHERE id & $mask = 0 ORDER BY id LIMIT 2 },
+        )?
+        show(Id, &env, "mask", &rows)?
+    }
+    {
+        defer let rows = d.query_as(Natural, { SELECT * FROM categories NATURAL JOIN labels })?
+        show(Natural, &env, "natural", &rows)?
+    }
+    let id: i64 = 1
+    let changed = d.exec { UPDATE products SET (price, discontinued) = (2.5, "x") WHERE id = $id }?
+    defer let p = d.first_as(Price, { SELECT price, discontinued FROM products WHERE id = $id })?
+    if p.get() is Some(row) {
+        match &row.discontinued {
+            Some(s) => env.println(
+                "set row: {} changed, price {}, discontinued {}",
+                changed,
+                row.price,
+                s,
+            ),
+            None => env.println(
+                "set row: {} changed, price {}, not discontinued",
+                changed,
+                row.price,
+            ),
+        }
+    }
+    let deleted = d.exec { DELETE FROM orders AS o WHERE o.qty > 10 }?
+    env.println("delete with alias: {} changed", deleted)
+    Ok()
+}
