@@ -34,7 +34,7 @@ KNOWN_FAILURES = os.path.join(TESTS_DIR, "known_failures.txt")
 
 # Error codes reported only after code generation (`charmc check` stops
 # before it): a reject test expecting one is built instead (D-131).
-BACKEND_CODES = ("P0202",)
+BACKEND_CODES = ("P0202", "F0201")
 
 
 
