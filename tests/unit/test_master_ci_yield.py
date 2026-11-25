@@ -70,6 +70,9 @@ class QueueWaitingTest(unittest.TestCase):
             f.write('{\n "lane": "fast",\n "path": "fast"\n}')  # json.dump(indent=1), as queue_runner writes it
         self.verdict(600)
         self.assertFalse(self.waiting())  # its checks take no gate slot; master-ci is its gate
+        with open(os.path.join(self.queue, "pending", "0002-optimistic.json"), "w", encoding="utf-8") as f:
+            f.write('{\n "lane": "o",\n "path": "optimistic"\n}')
+        self.assertFalse(self.waiting())  # nor does an optimistic one: its quick tier runs in its own scope
         self.add_lane()
         self.assertTrue(self.waiting())
 
@@ -174,6 +177,35 @@ class NoStarveTest(unittest.TestCase):
         with open(os.path.join(ROOT, "tools", "coord", "gate.sh"), encoding="utf-8") as f:
             text = f.read()
         self.assertRegex(text, r'master-ci/waiting"\n\s+if \[ -e "\$w" \] && \[ -n "\$\(find "\$w" -mmin')
+
+
+class SlotScopeTest(unittest.TestCase):
+    """A full run holds the gate slots only around the heavy stages: checkout, HEAD build, vendored libraries and
+    preflight run unslotted (2026-11-25: a run held both slots 100+ minutes, 50 of them in preflight)."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            self.main = f.read().split("trap 'rm -f", 1)[1]  # the main flow, after the function definitions
+
+    def at(self, needle):
+        self.assertIn(needle, self.main)
+        return self.main.index(needle)
+
+    def test_the_slots_are_taken_after_the_build_and_before_the_heavy_stages(self):
+        slots = self.at("take_slots run")
+        self.assertLess(self.at('if ! checkout "$sha"'), slots)
+        self.assertLess(self.at("tools/vendored.py"), slots)
+        self.assertLess(slots, self.at("./ci.sh --no-preflight --bootstrap"))
+        self.assertLess(slots, self.at('./ci.sh --no-preflight > "$O/$sha.main.log"'))
+
+    def test_no_slot_is_held_while_deciding_to_skip_a_sha(self):
+        self.assertLess(self.at("skip_run"), self.at("take_slots run"))
+        self.assertNotIn("release_slots; exit", self.main[:self.at("take_slots run")])
+
+    def test_the_unslotted_build_is_niced(self):
+        self.assertRegex(self.main.split("take_slots run")[0] + self.main, r"nice -n 10 \$SCOPE timeout 7200 uv run")
+        with open(os.path.join(ROOT, "tools", "master_ci.sh"), encoding="utf-8") as f:
+            self.assertIn('nice -n 10 "$HOME/.local/bin/charmc-slot"', f.read())
 
 
 if __name__ == "__main__":

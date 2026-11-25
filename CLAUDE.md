@@ -91,7 +91,9 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
 - **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  A lane that touches
   nothing charmc compiles (charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml, charmc's std modules) is `fast`: it
   is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
-  trunk.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
+  trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small
+  sema change; the table is in `tools/coord/lane_class.py`, decided from the diff) is `optimistic`: the same, plus
+  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
   lane in `needs-author` (`./x queue list`, `./x why queue`): fix, rebase, push, and it is retried.  Never amend or
   edit a branch that is in the queue; a follow-up is a new `./x queue add`.
 - **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.

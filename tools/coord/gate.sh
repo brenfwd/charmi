@@ -41,7 +41,9 @@ cd "$W" || exit 2
 git fetch -q origin 2>/dev/null || echo "gate.sh: warning: git fetch origin failed; $ORIGIN_TRUNK may be stale" >&2
 docs_only=0
 mb=$(git merge-base HEAD $ORIGIN_TRUNK 2>/dev/null || true)  # no merge base: not docs-only, the gate runs
-if [ -n "$mb" ] && [ -n "$(git diff --name-only "$mb" HEAD)" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
+# No change at all is docs-only too: nothing to gate, so no wait for the gate lock.  The queue's eviction bisect
+# probes origin/<trunk> alone through this gate; that probe waited 96 min on the lock to print "no CI" (2026-11-25).
+if [ -n "$mb" ] && [ -z "$(ci_paths "$mb" HEAD)" ]; then
     docs_only=1
 fi
 
