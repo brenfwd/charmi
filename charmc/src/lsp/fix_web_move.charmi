@@ -1,0 +1,171 @@
+// lsp.fix_web_move: `charmi fix`'s rewrite for std.web's move to the first-party package `web` (D-XXXX packages).
+// Temporary migration tooling: delete this module (and its call in lsp.fixcmd) once fridgie and agentio have moved.
+//
+// Line by line: `import std.web` -> `import web`, `import std.web.<moved module>` -> `import web.<module>`,
+// `http.tailscale_login(` -> `web.tailscale_login(` (adding `import web`); then `web = "toolchain"` in the
+// package's `[dependencies]`.  A second run finds nothing to do.
+
+import build.manifest_edit
+import build.manifest_edit.Edit
+import build.project.root_search
+import diagnostics.Abort
+import diagnostics.Diagnostics
+import fmt.cli
+import std.collections.List
+import std.env.Env
+import std.mem
+import tools.pkgcmd_add.has_line
+
+/// The std.web modules that are now the package's.
+const MOVED: [_][]u8 = ["live", "client", "site", "pwa", "push_hub", "push_service"]
+
+/// What moved where, printed once when anything was rewritten.
+const SUMMARY: []u8 =
+    \\std.web's app layer is the package `web` (charmi.toml: web = "toolchain"):
+    \\  std.web -> web;  std.web.{live,site,client,pwa,push_hub,push_service} -> web.*
+    \\  http.tailscale_login -> web.tailscale_login
+    \\  http.every, http.tasks, std.web.push, std.web.push_reason, std.web.ts -> stay in std
+    \\  web.Live(T).init(alloc, ..) -> web.Live(T).init(&env, ..)   (change it by hand)
+    \\
+
+/// Rewrites the files of `files` (written only when `writes`) and adds the dependency; the number of files that
+/// changed or would change.
+pub fn run(
+    env: &Env,
+    ds: &mut Diagnostics,
+    files: &cli.Files,
+    writes: bool,
+    stdout: &mut List(u8),
+) Abort!usize {
+    let alloc = ds.alloc()
+    var changed: usize = 0
+    var k: usize = 0
+    while k < files.count() {
+        let path = files.path(k)
+        k +%= 1
+        defer var text = List(u8).init(alloc)
+        if cli.read_file(env, path, &mut text)? != 0 { continue }
+        defer var out = List(u8).init(alloc)
+        if not rewrite(text.as_slice(), &mut out)? { continue }
+        changed +%= 1
+        put(stdout, if writes { "moved to web: " } else { "would move to web: " })?
+        put(stdout, path)?
+        put(stdout, "\n")?
+        if writes { let _ = env.fs().write_file(path, out.as_slice()) }
+    }
+    if changed == 0 { return Ok(0) }
+    if writes { add_dependency(env, ds, stdout)? }
+    put(stdout, SUMMARY)?
+    Ok(changed)
+}
+
+/// `text` with the rewrites into `out`; whether anything changed.
+pub fn rewrite(text: []u8, out: &mut List(u8)) Abort!bool {
+    var changed = false
+    var needs_import = false
+    var has_import = false
+    var last_import_end: usize = 0
+    var at: usize = 0
+    while at < text.len {
+        let end = match mem.index_of(u8, text.slice(at, text.len) ?? "", b'\n') {
+            Some(i) => at +% i +% 1,
+            None => text.len,
+        }
+        let line = text.slice(at, end) ?? ""
+        at = end
+        let start = out.len()
+        if mem.starts_with(u8, line, "import std.web") and import_line(line, out)? {
+            changed = true
+        } else if mem.index_of_slice(u8, line, "http.tailscale_login(").is_some() {
+            replace_all(line, "http.tailscale_login(", "web.tailscale_login(", out)?
+            changed = true
+            needs_import = true
+        } else {
+            put(out, line)?
+        }
+        let written = out.as_slice().slice(start, out.len()) ?? ""
+        if mem.starts_with(u8, written, "import ") {
+            last_import_end = out.len()
+            if is_web_import(written) { has_import = true }
+        }
+    }
+    if needs_import and not has_import {
+        defer var tail = out.init_like()
+        put(&mut tail, out.as_slice().slice(last_import_end, out.len()) ?? "")?
+        out.truncate(last_import_end)
+        put(out, "import web\n")?
+        put(out, tail.as_slice())?
+    }
+    Ok(changed)
+}
+
+// `import std.web[.M][ as X]` rewritten into `out` when it names the facade or a moved module; false (nothing
+// written) for a module that stays in std (push, push_reason, ts).
+fn import_line(line: []u8, out: &mut List(u8)) Abort!bool {
+    let rest = line.slice(14, line.len) ?? ""
+    if mem.starts_with(u8, rest, ".") {
+        var n: usize = 1
+        while n < rest.len and is_name_byte(rest[n]) { n +%= 1 }
+        let module = rest.slice(1, n) ?? ""
+        var moved = false
+        for m in &MOVED {
+            if m == module { moved = true }
+        }
+        if not moved { return Ok(false) }
+    } else if rest.len > 0 and is_name_byte(rest[0]) {
+        return Ok(false)  // `import std.webfoo`
+    }
+    put(out, "import web")?
+    put(out, rest)?
+    Ok(true)
+}
+
+fn is_web_import(line: []u8) bool {
+    let rest = line.slice(10, line.len) ?? ""
+    mem.starts_with(u8, line, "import web") and (rest.len == 0 or not is_name_byte(rest[0]))
+}
+
+fn is_name_byte(c: u8) bool {
+    (c >= b'a' and c <= b'z') or (c >= b'A' and c <= b'Z') or (c >= b'0' and c <= b'9') or c == b'_'
+}
+
+fn replace_all(line: []u8, old: []u8, new: []u8, out: &mut List(u8)) Abort!void {
+    var at: usize = 0
+    while mem.index_of_slice(u8, line.slice(at, line.len) ?? "", old) is Some(i) {
+        put(out, line.slice(at, at +% i) ?? "")?
+        put(out, new)?
+        at = at +% i +% old.len
+    }
+    put(out, line.slice(at, line.len) ?? "")
+}
+
+// `web = "toolchain"` in the `[dependencies]` of the package around the working directory, unless it has `web`.
+fn add_dependency(env: &Env, ds: &mut Diagnostics, stdout: &mut List(u8)) Abort!void {
+    let found = root_search.find_manifest(env, ds, ".")? ?? return Ok()
+    defer var path = List(u8).init(ds.alloc())
+    put(&mut path, ds.get_text(found))?
+    defer var text = List(u8).init(ds.alloc())
+    if cli.read_file(env, path.as_slice(), &mut text)? != 0 { return Ok() }
+    defer var names = List(u8).init(ds.alloc())
+    manifest_edit.names(text.as_slice(), "dependencies", &mut names)?
+    if has_line(names.as_slice(), "web") { return Ok() }
+    defer var edited = List(u8).init(ds.alloc())
+    match manifest_edit.upsert(
+        text.as_slice(),
+        "dependencies",
+        "web",
+        "\"toolchain\"",
+        &mut edited,
+    )? {
+        Edit.Done => {},
+        _ => return Ok(),
+    }
+    if env.fs().write_file(path.as_slice(), edited.as_slice()).is_ok() {
+        put(stdout, "added web = \"toolchain\" to ")?
+        put(stdout, path.as_slice())?
+        put(stdout, "\n")?
+    }
+    Ok()
+}
+
+fn put(out: &mut List(u8), s: []u8) Abort!void { Ok(out.extend_from_slice(s)?) }

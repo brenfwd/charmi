@@ -22,7 +22,11 @@ from tests import compiler as _compiler  # noqa: E402
 TIMEOUT = 300.0
 
 WEB_MANIFEST = '[package]\nname = "web"\nversion = "0.1.0"\n'
-WEB_SRC = 'pub fn hello() []u8 { "hello from web" }\n'
+WEB_SRC = (
+    'import std.http\n'
+    'pub fn hello() []u8 { "hello from web" }\n'
+    'pub fn tailscale_login(req: &http.Request) ?[]u8 { req.header("tailscale-user-login") }\n'
+)
 
 MAIN_IMPORTING_WEB = """import std.env.Env
 import std.io
@@ -173,6 +177,45 @@ class PatchTests(ToolchainCase):
         r = self.charmi("check", cwd=app)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("is not a local directory", r.stderr)
+
+
+MAIN_BEFORE_THE_MOVE = """import std.env.Env
+import std.http
+import std.io
+import std.web
+
+fn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }
+
+pub fn main(env: Env) void {
+    defer env.finish()
+    var out = env.stdout()
+    let _ = who
+    let _ = io.println(&mut out, "{}", web.hello())
+}
+"""
+
+
+class FixTests(ToolchainCase):
+    """`charmi fix` moves code from std.web to the package `web` (temporary, lsp.fix_web_move)."""
+
+    def test_fix_rewrites_imports_adds_the_dependency_and_is_idempotent(self) -> None:
+        app = self.app("", main=MAIN_BEFORE_THE_MOVE)
+        r = self.charmi("fix", "--allow-dirty", cwd=app)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        main = self.read(os.path.join(app, "src", "main.charmi"))
+        self.assertIn("\nimport web\n", main)
+        self.assertNotIn("std.web", main)
+        self.assertIn("web.tailscale_login(req)", main)
+        self.assertIn('web = "toolchain"', self.read(os.path.join(app, "charmi.toml")))
+        self.assertIn("http.tailscale_login -> web.tailscale_login", r.stdout)
+        run = self.charmi("run", cwd=app)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.strip(), "hello from web")
+        again = self.charmi("fix", "--allow-dirty", cwd=app)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertNotIn("moved to web", again.stdout)
+        self.assertEqual(self.read(os.path.join(app, "src", "main.charmi")), main)
+        self.assertEqual(self.read(os.path.join(app, "charmi.toml")).count("web ="), 1)
 
 
 if __name__ == "__main__":
