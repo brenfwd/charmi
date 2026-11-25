@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -313,6 +314,31 @@ class CompilerPickTests(unittest.TestCase):
                 for k, v in saved.items():
                     if v is not None:
                         os.environ[k] = v
+
+
+class MatchingCompilerTests(unittest.TestCase):
+    """The measured rules are never skipped for want of a compiler that has them: one is built."""
+
+    def test_a_compiler_without_the_measured_rules_is_replaced(self) -> None:
+        with mock.patch.object(sl, "build_dev", return_value="/new/charmc") as build, \
+                mock.patch.object(sl, "rules_changed", return_value=False):
+            self.assertEqual(sl.matching_compiler("r", "/old", True, sl.NO_MEASURES), "/new/charmc")
+        build.assert_called_once_with("r")
+
+    def test_another_trees_compiler_is_replaced_only_when_the_lane_changes_the_rules(self) -> None:
+        with mock.patch.object(sl, "build_dev", return_value="/new/charmc") as build:
+            with mock.patch.object(sl, "rules_changed", return_value=False):
+                self.assertEqual(sl.matching_compiler("r", "/old", False, ""), "/old")
+            build.assert_not_called()
+            with mock.patch.object(sl, "rules_changed", return_value=True):
+                self.assertEqual(sl.matching_compiler("r", "/old", False, ""), "/new/charmc")
+            self.assertEqual(sl.matching_compiler("r", "/exact", True, ""), "/exact")
+
+    def test_a_failed_build_fails_the_run_loudly(self) -> None:
+        with mock.patch.object(sl, "find_compiler", return_value=("/old", False)), \
+                mock.patch.object(sl, "collect", return_value=([], set(), sl.NO_MEASURES)), \
+                mock.patch.object(sl, "build_dev", return_value=""):
+            self.assertEqual(sl.run(ROOT, quiet=True), 1)
 
 
 if __name__ == "__main__":
