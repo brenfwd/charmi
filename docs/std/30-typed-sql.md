@@ -85,7 +85,8 @@ let gone = db.exec { DELETE FROM products WHERE id = $(id.id) }?
 
 Text comes back as `String` (the row owns it; `defer let rows = ..` releases them).  A column's own Charmi type
 is kept: a `u32` column reads as `u32`.  A value that may be NULL is `?T`: a nullable column, the right side of a
-LEFT JOIN, an aggregate, a scalar subquery.
+LEFT JOIN (the left side of a RIGHT JOIN, both of a FULL JOIN), an aggregate outside a GROUP BY (inside one, an
+aggregate of values that are not NULL is not NULL), a scalar subquery.
 
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
@@ -114,7 +115,8 @@ the schema's columns are read in place, so checking fridgie's 45 statements take
 (it was 43 s and 2.3 GB).
 
 The SQL covered: `WITH [RECURSIVE]`, compound selects (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), joins, subqueries
-in FROM, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
+in FROM, `(VALUES (1, "a"), (2, "b")) AS v(k, label)` as a table, `RIGHT` and `FULL [OUTER] JOIN`, `GROUP BY 1`,
+`IS [NOT] DISTINCT FROM`, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
 `count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
 `ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
@@ -122,7 +124,8 @@ WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET an
 row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
 functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
 datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
-quotes, `"Fridge"` (the macro renders `'Fridge'`).  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
+quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
+(Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
 also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
 one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`) binds as its Charmi value is: an
 integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.  An

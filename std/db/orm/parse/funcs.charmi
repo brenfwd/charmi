@@ -36,11 +36,11 @@ import std.meta.text
 /// How a function's result is typed.
 pub const Rule = enum { Fixed, First, Unify, Coalesce, NullIf, Sum, MinMax, Iif, Count }
 
-/// When a function's result is NULL: when an argument is, always, or never.
-pub const Nulls = enum { Args, Always, Never }
+/// When a function's result is NULL: when an argument is, when the first is, always, or never.
+pub const Nulls = enum { Args, First, Always, Never }
 
 /// A function the translator knows.  `args` is a pattern, one letter per argument, the last repeated:
-/// `T` text, `I` integer, `R` number, `B` condition, `A` anything.
+/// `T` text, `I` integer, `R` number, `N` text or number (a date's time value), `B` condition, `A` anything.
 pub const Fn = struct {
     name: []u8,
     min: usize,
@@ -107,8 +107,8 @@ pub const FUNCS = [
     func("SUBSTRING", 2, 3, "TI", Rule.Fixed, Kind.Text, Nulls.Args, false),
     func("INSTR", 2, 2, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
     func("REPLACE", 3, 3, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
-    func("PRINTF", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
-    func("FORMAT", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("PRINTF", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.First, false),
+    func("FORMAT", 1, MANY, "TA", Rule.Fixed, Kind.Text, Nulls.First, false),
     func("HEX", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
     func("QUOTE", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
     func("TYPEOF", 1, 1, "A", Rule.Fixed, Kind.Text, Nulls.Never, false),
@@ -121,12 +121,12 @@ pub const FUNCS = [
     func("TOTAL_CHANGES", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
     func("LAST_INSERT_ROWID", 0, 0, "A", Rule.Fixed, Kind.Int, Nulls.Never, false),
     // Dates: text in, text (or a number) out; NULL when an argument is
-    func("DATE", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
-    func("TIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
-    func("DATETIME", 0, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
-    func("JULIANDAY", 0, MANY, "T", Rule.Fixed, Kind.Real, Nulls.Args, false),
-    func("UNIXEPOCH", 0, MANY, "T", Rule.Fixed, Kind.Int, Nulls.Args, false),
-    func("STRFTIME", 1, MANY, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("DATE", 0, MANY, "NT", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("TIME", 0, MANY, "NT", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("DATETIME", 0, MANY, "NT", Rule.Fixed, Kind.Text, Nulls.Args, false),
+    func("JULIANDAY", 0, MANY, "NT", Rule.Fixed, Kind.Real, Nulls.Args, false),
+    func("UNIXEPOCH", 0, MANY, "NT", Rule.Fixed, Kind.Int, Nulls.Args, false),
+    func("STRFTIME", 1, MANY, "TNT", Rule.Fixed, Kind.Text, Nulls.Args, false),
     // JSON
     func("JSON", 1, 1, "T", Rule.Fixed, Kind.Text, Nulls.Args, false),
     func("JSON_EXTRACT", 2, MANY, "T", Rule.Fixed, Kind.Any, Nulls.Always, false),
@@ -242,6 +242,7 @@ pub fn call(p: &mut Parser) Ty {
         }
     }
     let aggregate = g.agg or g.rule == Rule.MinMax and n == 1
+    var group_rows = false
     if aggregate {
         if p.no_aggregates.len > 0 {
             fail(
@@ -251,6 +252,8 @@ pub fn call(p: &mut Parser) Ty {
             )
         }
         p.aggregates = true
+        // A group has at least one row (unless FILTER removes them): an aggregate of NOT NULL values is a value.
+        group_rows = p.grouped and not at_word(p, "FILTER")
         filter_clause(p)
     }
     if at_word(p, "OVER") {
@@ -260,7 +263,7 @@ pub fn call(p: &mut Parser) Ty {
             "compute the running value in Charmi over the rows, or use a correlated subquery",
         )
     }
-    result_of(p, g, tys, ats, n)
+    result_of(p, g, tys, ats, n, group_rows)
 }
 
 /// The type argument `i` of `g` goes into: the call's own expectation where the argument becomes the result
@@ -286,7 +289,7 @@ pub fn arg_expect(p: &Parser, g: Fn, i: usize, outer: ?Ty) ?Ty {
         .Iif => if i == 0 { None } else { outer },
         _ => {
             let c = g.args[min_len(i, g.args.len - 1)]
-            let k = if c == b'T' {
+            let k = if c == b'T' or c == b'N' {
                 Kind.Text
             } else if c == b'I' {
                 Kind.Int
@@ -308,7 +311,7 @@ pub fn arg_expect(p: &Parser, g: Fn, i: usize, outer: ?Ty) ?Ty {
 
 pub fn check_arg(p: &mut Parser, g: Fn, i: usize, ty: Ty, at: Span, name: Tok) {
     let c = g.args[min_len(i, g.args.len - 1)]
-    let k = if c == b'T' {
+    let k = if c == b'T' or c == b'N' {
         Kind.Text
     } else if c == b'I' {
         Kind.Int
@@ -321,6 +324,8 @@ pub fn check_arg(p: &mut Parser, g: Fn, i: usize, ty: Ty, at: Span, name: Tok) {
     }
     if k == Kind.Any { return }
     if k == Kind.Bool { return boolish(p, ty, at) }
+    // A date function's time value is text, or a Julian day or Unix time.
+    if c == b'N' and (ty.kind == Kind.Int or ty.kind == Kind.Real) { return }
     settle_kind(p, ty, k)
     let numeric = ty.kind == Kind.Int or ty.kind == Kind.Real or ty.kind == Kind.Bool
     let wrong = if k == Kind.Text { numeric } else { ty.kind == Kind.Text }
@@ -387,21 +392,39 @@ pub fn any_nullable(tys: [MAX_ARGS]Ty, n: usize) bool {
     false
 }
 
-pub fn result_of(p: &mut Parser, g: Fn, tys: [MAX_ARGS]Ty, ats: [MAX_ARGS]Span, n: usize) Ty {
-    let nullable = match g.nulls { .Args => any_nullable(tys, n), .Always => true, .Never => false }
+/// `group_rows`: an aggregate over the rows of a GROUP BY group, which are never none.
+pub fn result_of(
+    p: &mut Parser,
+    g: Fn,
+    tys: [MAX_ARGS]Ty,
+    ats: [MAX_ARGS]Span,
+    n: usize,
+    group_rows: bool,
+) Ty {
+    let nullable = match g.nulls {
+        .Args => any_nullable(tys, n),
+        .First => tys[0].nullable,
+        .Always => not group_rows or any_nullable(tys, n),
+        .Never => false,
+    }
     match g.rule {
         .Fixed => Ty { kind: g.kind, nullable: nullable, column: None, param: None },
         .Count => scalar(Kind.Int),
         .First => Ty { kind: tys[0].kind, nullable: nullable, column: tys[0].column, param: None },
         .Sum => Ty {
             kind: if tys[0].kind == Kind.Real { Kind.Real } else { Kind.Int },
-            nullable: true,
+            nullable: nullable,
             column: None,
             param: None
         },
         .MinMax => {
             if n == 1 {
-                return Ty { kind: tys[0].kind, nullable: true, column: tys[0].column, param: None }
+                return Ty {
+                    kind: tys[0].kind,
+                    nullable: not group_rows or tys[0].nullable,
+                    column: tys[0].column,
+                    param: None
+                }
             }
             unify_args(p, tys, ats, 0, n, false)
         },
