@@ -337,6 +337,17 @@ class HitTests(CacheCase):
         self.assertTrue(entries(self.xdg, ("obj",)), "no obj entry after a build")
         self.assertEqual(self.run_prog(), EXPECTED)
 
+    def test_outputs_in_missing_directories(self) -> None:
+        # Every output's parent directories are created: on a miss and on a hit.
+        o = lambda name: os.path.join(self.out, "new", "deep", name)  # noqa: E731
+        args = ["build", "src/main.charmi", "-o", o("prog"), "--emit-llvm=" + o("prog.ll"),
+                "--emit-obj", o("prog.o")]
+        outs = (o("prog"), o("prog.ll"), o("prog.o"))
+        r = self.check_hit_twice(args, outs)
+        self.assertEqual(r.status, 0, r.show())
+        for p in outs:
+            self.assertTrue(os.path.isfile(p), p)
+
     def test_package_build_hit(self) -> None:
         # No FILE: the package around the working directory.
         prog = os.path.join(self.out, "prog")
