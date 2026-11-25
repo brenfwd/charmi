@@ -183,12 +183,13 @@ parameters, `==`) are the statement macro's surface, not grammar extensions; the
   <sort> <label>`, rows).  Seeds: fridgie's sqltorture (q01-q18, w1-w4, s1-s7, p1-p4, the batch-4 probes) and the
   sqllogictest `select1`-`select5` and `evidence/` files that use SQLite only (public domain, like SQLite).  A
   case that needs no schema of its own uses the corpus's shared schema.
-- **Runner:** `tests/unit/test_sql_conformance.py` generates one Charmi program per file (each query a
+- **Runner:** `tools/sql_conformance.py` (tests: `tests/unit/test_sql_conformance*.py`) generates one Charmi program per file (each query a
   `db.query_as` with a row type derived from the expected column kinds), builds it once, and compares its rows
   with Python's sqlite3 running the same text.  A statement the checker refuses that SQLite accepts is a failure,
   listed by grammar node.
-- **Coverage table (planned):** the conformance runner will list each grammar node with *parsed*, *typed* (precise
-  or degraded) and the corpus files that cover it; the runner regenerates it.
+- **Coverage table:** docs/std/30-typed-sql.md "Conformance" lists each grammar construct with its cases and their
+  statuses (pass, rejected, unsupported, fail); `tools/sql_conformance.py docs` regenerates it from
+  `tests/sql/expected.tsv`.  Per-node *parsed* / *typed* columns follow when the new parser lands.
 
 ## Magic
 
