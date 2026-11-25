@@ -118,6 +118,8 @@ pub const Out = struct {
     pub ty: Ty,
     pub span: Span,
     pub bare: ?usize,
+    /// The item is the literal `0` or `1`: it fills a `bool` field as well as an integer one.
+    pub bit: bool,
 }
 
 /// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
@@ -133,6 +135,12 @@ pub const Param = struct {
     pub list: bool,
     /// An argument of `coalesce(..)` before the last: a value that is never NULL makes the rest dead.
     pub coalesced: bool,
+    /// The column the parameter is written to as it is (`SET c = $x`, `VALUES ($x)`): an integer one must fit it.
+    pub stored: ?usize,
+    /// The source text of a `$name` or `$a.b` (else ""): the same text is the same value.
+    pub name: []u8,
+    /// Tested with `IS [NOT] NULL`: it, and every other `$` of the same name, accepts a `?T`.
+    pub null_tested: bool,
 }
 
 /// What a statement is: what the generated code does with it.
@@ -171,6 +179,8 @@ pub const Parser = struct {
     pub level: usize,
     /// The SELECT being read has an aggregate.
     pub aggregates: bool,
+    /// The SELECT being read has a GROUP BY.
+    pub grouped: bool,
     /// The clause being read when aggregates are refused in it (`WHERE`, `ON`, `GROUP BY`), else "".
     pub no_aggregates: []u8,
     /// Result names usable as values here (HAVING, ORDER BY): `outs[alias_first .. alias_first + alias_count]`.
@@ -371,7 +381,8 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
             ] **
                 MAX_SCOPE,
             nscope: 0,
-            outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None }] ** MAX_OUTS,
+            outs: [Out { name: "", ty: UNTYPED, span: q.span(), bare: None, bit: false }] **
+                MAX_OUTS,
             nouts: 0,
             params: [
                 Param {
@@ -382,6 +393,9 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
                     patch: false,
                     list: false,
                     coalesced: false,
+                    stored: None,
+                    name: "",
+                    null_tested: false,
                 }
             ] **
                 MAX_PARAMS,
@@ -389,6 +403,7 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
             nslots: 0,
             level: 0,
             aggregates: false,
+            grouped: false,
             no_aggregates: "",
             alias_first: 0,
             alias_count: 0,
@@ -412,6 +427,7 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
             expect_level: 0,
         }
         p.start = p.toks[0]
+        reject_line_comments(&p)
         for (t, tb) in schema.tables.enumerate() {
             let r = add_rel(&mut p, tb.name, Some(t))
             p.rels[r].first = tb.first
@@ -570,6 +586,28 @@ pub fn expect_close(p: &mut Parser) {
     p.pos += 1
 }
 
+/// `b` follows `a` with nothing between: the same line, at the column `a` ends.
+pub fn adjacent(a: Tok, b: Tok) bool {
+    a.span.line == b.span.line and b.span.col as usize == a.span.col as usize + a.text.len
+}
+
+/// SQL's `-- comment` is not supported: Charmi's lexer already reads `//` comments, so one spelling is enough, and
+/// `a--b` would otherwise silently drop the rest of the line in SQL but mean `a - -b` here.
+pub fn reject_line_comments(p: &Parser) {
+    for i in 0..p.n {
+        let a = p.toks[i]
+        let double = is_punct(a, "--") or
+            is_punct(a, "-") and is_punct(p.toks[i + 1], "-") and adjacent(a, p.toks[i + 1])
+        if double {
+            fail(
+                a.span,
+                "SQL `--` comments are not supported",
+                "write the comment with `//`, or put a space between the minus signs: `a - -b`",
+            )
+        }
+    }
+}
+
 pub fn emit(p: &mut Parser, s: []u8) { p.sql = text.concat(p.sql, s) }
 
 /// Words that end an expression, a list or a FROM item at their level.
@@ -584,6 +622,8 @@ const CLAUSE_WORDS = [
     "JOIN",
     "INNER",
     "LEFT",
+    "RIGHT",
+    "FULL",
     "CROSS",
     "ON",
     "UNION",

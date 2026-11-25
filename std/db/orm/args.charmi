@@ -1,7 +1,9 @@
-// std.db.orm.args: the error for a text or blob parameter of a type it cannot take (std.db.orm's `bytes_arg`).
+// std.db.orm.args: the error for a text or blob parameter of a type it cannot take (std.db.orm's `bytes_arg`), and
+// the parameters bound by their Charmi value's type (`SELECT $n AS days`).
 
 import std.db.orm
 import std.db.orm.core
+import std.db.orm.core.Kind
 import std.meta
 import std.meta.text
 
@@ -111,5 +113,132 @@ pub fn param_check(
 ) {
     comptime {
         if coalesced { coalesce_check(at, T) } else { patch_check(at, T, nullable, column) }
+    }
+}
+
+/// The type a parameter nothing in the statement types binds (`SELECT $n AS days`): the constant
+/// `value_type_consts` names for it, its Charmi value's own type (a text one's bytes, `Arg`).
+pub fn value_param_type(p: core.Param) Tokens {
+    let name = meta.ident(text.fmt("OrmValueOfParam{}", p.slot + 1))
+    quote { $name }
+}
+
+/// `const OrmValueOfParamN = Arg(@type_of(code), false)` for each parameter bound by its value (an untyped or an
+/// integer one), so the row
+/// struct, the binder and the checks name its type (`@type_of` reads the caller's local where it is written).
+pub fn value_type_consts(p: &core.Parser) Tokens {
+    var consts = quote {}
+    for i in 0..p.nparams {
+        let prm = p.params[i]
+        if not (prm.ty.kind == Kind.Any or is_int_param(prm)) or prm.list { continue }
+        let name = value_param_type(prm)
+        let code = prm.code
+        consts = consts.concat(quote { const $name = Arg(@type_of($code), false) })
+    }
+    consts
+}
+
+/// The parameter result column `o` is exactly, when nothing in the statement typed it: its value gives the type.
+pub fn value_out(p: &core.Parser, o: core.Out) ?core.Param {
+    if o.ty.kind != Kind.Any { return None }
+    let i = o.ty.param ?? return None
+    if p.params[i].ty.kind == Kind.Any { Some(p.params[i]) } else { None }
+}
+
+/// An integer parameter (not a patch value or a list) binds as its Charmi value's own integer type: SQLite compares
+/// integers by value, so `WHERE id = $item` takes an `i32` or an `i64` whatever the column's width (decision
+/// orm-int-params).  One written to a column as it is must fit it (`int_param_check`).
+pub fn is_int_param(prm: core.Param) bool {
+    prm.ty.kind == Kind.Int and not prm.list and not prm.patch
+}
+
+/// The argument code of a parameter bound by its value: text by its bytes (`bytes_arg`), a reference's value, any
+/// other value as it is.  The code is spliced into std.db.orm's statement macros: its names resolve there.
+pub fn value_arg_code(prm: core.Param) Tokens {
+    let V = value_param_type(prm)
+    let code = prm.code
+    if is_int_param(prm) {
+        return quote { comptime if $V == @type_of($code) { $code } else { *$code }, }
+    }
+    quote { comptime if $V == @type_of($code) { $code } else { bytes_arg(@type_of($code), false, &$code) }, }
+}
+
+/// The compile-time check of integer parameter `prm` (`is_int_param`): `db` names the database type, whose
+/// `Param(t, c)` is a stored column's type.
+pub fn int_check_code(s: &core.Schema, prm: core.Param, db: Tokens) Tokens {
+    let V = value_param_type(prm)
+    let code = prm.code
+    let nullable = meta.lit(prm.ty.nullable)
+    match prm.stored {
+        Some(c) => {
+            let col = s.columns[c]
+            let t = meta.lit(col.table)
+            let f = meta.lit(col.field)
+            let name = meta.lit(core.cat(s.tables[col.table].name, ".", col.name))
+            let Col = db.concat(quote { .Param($t, $f) })
+            quote { comptime { int_param_check({ $code }, $V, $Col, true, $nullable, $name) } }
+        },
+        None => quote { comptime { int_param_check({ $code }, $V, i64, false, $nullable, "") } },
+    }
+}
+
+/// `$x` (`at`, of type `V`) where an integer goes: an integer of any width, `?` of one only where NULL is a value
+/// it may take; written to column `column` of type `Col` (`stored`), one whose every value `Col` holds.
+pub fn int_param_check(
+    comptime at: Tokens,
+    comptime V: type,
+    comptime Col: type,
+    comptime stored: bool,
+    comptime nullable: bool,
+    comptime column: []u8,
+) {
+    comptime {
+        let B = orm.Base(V)
+        if orm.is_option(V) and not nullable {
+            @compile_error_at(
+                at.span(),
+                core.cat("this `", text.name(V), "` may be None, and NULL cannot go here"),
+                if stored {
+                    core.cat("`", column, "` is NOT NULL: unwrap it first, or make the field `?T`")
+                } else {
+                    "unwrap it first (`$(x ?? 0)`), or compare with `IS` to match NULL"
+                },
+            )
+        }
+        if B.kind_of != .Int {
+            @compile_error_at(
+                at.span(),
+                core.cat("this `", text.name(V), "` is not an integer, and an integer goes here"),
+                "bind an integer (any width): `$id`, `$(n as i64)`",
+            )
+        }
+        if not stored { return }
+        let C = orm.Base(Col)
+        if not holds_every(C, B) {
+            @compile_error_at(
+                at.span(),
+                core.cat(
+                    core.cat("this `", text.name(B), "` goes into `"),
+                    column,
+                    core.cat("`, an `", text.name(C), "`: storing it could lose its value"),
+                ),
+                core.cat(
+                    "convert it where it fits: `$(",
+                    text.name(C),
+                    ".try_from(x)?)`, or widen the column",
+                ),
+            )
+        }
+    }
+}
+
+/// Integer type `C` holds every value of integer type `B`.
+fn holds_every(comptime C: type, comptime B: type) bool {
+    comptime if B.signed == C.signed {
+        C.BITS >= B.BITS
+    } else if C.signed {
+        C.BITS > B.BITS
+    } else {
+        false
     }
 }
