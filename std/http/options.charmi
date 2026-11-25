@@ -19,6 +19,9 @@ import std.sync.Atomic
 import std.testing
 import std.time.Duration
 
+/// How many `Options.host` / `Options.hosts` calls add names (each adds one list, kept without allocating).
+pub const MAX_HOST_LISTS: usize = 8
+
 /// How a server treats its clients.
 pub const Options = struct {
     /// Request size limits (`Limits.standard()`: 8 KiB request line, 64 fields, 16 KiB of fields, 1 MiB body).
@@ -39,10 +42,14 @@ pub const Options = struct {
     /// `EventSource` reconnects later; it gives up for good on a 503), any other stream 503 with `Retry-After`.
     /// Keep it under `max_connections`, so that ordinary requests still get in while the streams are full.
     pub max_streams: usize,
-    /// The host names the server answers to besides IP literals, `localhost` and `*.localhost`: exact names
-    /// (`fridge.example`) and `*.suffix` patterns (`*.ts.net`: any name under it, not `ts.net` itself).  Set it
-    /// with `hosts(..)`.
-    pub allowed_hosts: [][]u8,
+    /// The lists of host names the server answers to besides IP literals, `localhost` and `*.localhost`: exact
+    /// names (`fridge.example`) and `*.suffix` patterns (`*.ts.net`: any name under it, not `ts.net` itself).  Add
+    /// to them with `host(..)` and `hosts(..)`; the first `host_list_count` are used.
+    pub host_lists: [MAX_HOST_LISTS][][]u8,
+    /// How many of `host_lists` are filled.
+    pub host_list_count: usize,
+    /// Whether a `host` or `hosts` call came after `MAX_HOST_LISTS` (its names were not added).
+    pub host_lists_full: bool,
     /// Whether the Host header is checked at all (`any_host()` turns it off).
     pub check_host: bool,
     /// Whether cross-origin writes are refused for every route (`cross_origin()` turns it off; a route of its own:
@@ -59,20 +66,37 @@ pub const Options = struct {
             head_timeout: Duration.from_secs(20),
             max_connections: 512,
             max_streams: 256,
-            allowed_hosts: &[],
+            host_lists: [&[]] ** MAX_HOST_LISTS,
+            host_list_count: 0,
+            host_lists_full: false,
             check_host: true,
             check_origin: true
         }
     }
 
-    /// These options answering to `names` too, besides IP literals and localhost: exact names and `*.suffix`
-    /// patterns, ASCII case ignored, any port: `http.Options.default().hosts(&["fridge.example", "*.ts.net"])`.
+    /// These options answering to `names` too, besides IP literals, localhost and the names added before: exact
+    /// names and `*.suffix` patterns, ASCII case ignored, any port.  Each call adds to the list, so a fixed name and
+    /// a setting combine with no list of your own: `http.Options.default().host("*.ts.net").hosts(settings.hosts)`.
     /// Behind a reverse proxy, these are the public names: the proxy passes the browser's Host on (Caddy does;
-    /// nginx needs `proxy_set_header Host $host`).  `X-Forwarded-Host` is never read.
+    /// nginx needs `proxy_set_header Host $host`).  `X-Forwarded-Host` is never read.  Up to `MAX_HOST_LISTS`
+    /// calls of `host` and `hosts` add names; later ones add none (those names get 421, and the refusal says why).
     pub fn hosts(self: Self, names: [][]u8) Options {
         var o = self
-        o.allowed_hosts = names
+        let k = o.host_list_count
+        if k < MAX_HOST_LISTS {
+            o.host_lists[k] = names
+            o.host_list_count = k + 1
+        } else {
+            o.host_lists_full = true
+        }
         o
+    }
+
+    /// These options answering to `name` too (an exact name or a `*.suffix` pattern), besides the names added
+    /// before: `http.Options.default().host("*.ts.net").host("fridge.example")`.
+    pub fn host(self: Self, comptime name: []u8) Options {
+        const ONE: [][]u8 = &[name]
+        self.hosts(ONE)
     }
 
     /// These options answering to any Host: for a server that is reached only through a proxy that checks it, or
@@ -136,8 +160,10 @@ pub(package) fn host_allowed(opts: &Options, host: ?[]u8) bool {
     if is_ip_literal(name) or host_matches("localhost", name) or host_matches("*.localhost", name) {
         return true
     }
-    for pattern in opts.allowed_hosts {
-        if host_matches(pattern, name) { return true }
+    for names in opts.host_lists.slice(0, opts.host_list_count) ?? &[] {
+        for pattern in names {
+            if host_matches(pattern, name) { return true }
+        }
     }
     false
 }
@@ -167,7 +193,7 @@ pub(package) const Guard = struct {
     pub fn init() Guard { Guard { warned: Atomic(bool).init(false) } }
 
     /// Prints, the first time only, why a Host was refused and how to allow it.
-    pub fn refused_host(self: &Self, host: []u8) void {
+    pub fn refused_host(self: &Self, host: []u8, lists_full: bool) void {
         if self.warned.swap(true, .AcqRel) { return }
         let name = host_name(host)
         let parts = [
@@ -178,6 +204,12 @@ pub(package) const Guard = struct {
             "\"])`\n",
         ]
         for part in parts { let _ = os.write_fd(2, part) }
+        if lists_full {
+            let _ = os.write_fd(
+                2,
+                "std.http: more than 8 `Options.host`/`hosts` calls: the later ones added no names; pass one list to `hosts(..)`\n",
+            )
+        }
     }
 
     pub fn deinit(self: Self) void {
@@ -213,6 +245,24 @@ test "Host: IP literals and localhost pass by default; another name only when li
     let anything = Options.default().any_host()
     testing.expect(host_allowed(&anything, Some("evil.example")))?
     testing.expect(host_allowed(&Options.default(), None))?
+}
+
+test "Host: host and hosts add to the names, so a fixed name and a setting combine" {
+    let setting: [2][]u8 = ["fridge.example", "pantry.example"]
+    let opts = Options.default().host("*.ts.net").hosts(&setting).host("cellar.example")
+    testing.expect(host_allowed(&opts, Some("box.tail1234.ts.net")))?
+    testing.expect(host_allowed(&opts, Some("fridge.example")))?
+    testing.expect(host_allowed(&opts, Some("pantry.example:8080")))?
+    testing.expect(host_allowed(&opts, Some("cellar.example")))?
+    testing.expect(not host_allowed(&opts, Some("evil.example")))?
+    testing.expect(not opts.host_lists_full)?
+    // past MAX_HOST_LISTS a call adds nothing (fail closed) and is remembered for the refusal's hint
+    var many = Options.default()
+    for _ in 0..MAX_HOST_LISTS { many = many.host("a.example") }
+    let full = many.host("late.example")
+    testing.expect(host_allowed(&full, Some("a.example")))?
+    testing.expect(not host_allowed(&full, Some("late.example")))?
+    testing.expect(full.host_lists_full)?
 }
 
 /// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait: the

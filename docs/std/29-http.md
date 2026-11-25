@@ -55,6 +55,16 @@ that is not a stream (a long poll) has the same signal as `req.stop()`, a `sync.
 `req.stop().wait_change(&mut sub)?` (`Cancelled` before the response started is 503), or the arms
 `let _ = stop.recv() => {}, stop.closed() => ..` in a `select` of its own.  A background task (`serve_with_task`) gets it as its `stop` parameter.
 
+A periodic job is `http.every(period, tick)` as that task: `tick(&state)` runs every `period` until the server
+stops, an `Err` from it is printed to stderr (the next tick still comes), and the server waits for a running tick
+before it returns.
+
+```charmi
+fn send_due(app: &App) !void { .. }                 // once a minute: whatever is due
+
+http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), send_due))?
+```
+
 A stream written with `res.stream(..)` and `res.write(..)` (NDJSON, a log tail) ends the same way: `write` fails
 with `IoError.BrokenPipe` once the server stops, even in a loop that never looks at `req.stop()`.
 
@@ -106,6 +116,18 @@ opts.max_connections = 20000            // with `ulimit -n 65536`
 opts.max_streams = 16000
 ```
 
+### Who is asking: Tailscale
+
+Behind `tailscale serve`, `http.tailscale_login(req)` is the tailnet login of the person a request came from: the
+`Tailscale-User-Login` header `tailscale serve` sets, trusted only when the connection comes from a loopback
+address (where `tailscale serve` connects from), so a client that reaches the port over the network and sends the
+header itself gets None.  Trusting loopback trusts every process on the machine as much as `tailscale serve`:
+listen on 127.0.0.1, so the only way in from the network is through it.  `req.peer()` is the connection's address.
+
+```charmi
+fn who(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // None: 401 in web.Push(A).routes
+```
+
 ### Host names and cross-origin writes
 
 Every server checks two things before any handler runs, so that no handler can forget them:
@@ -121,7 +143,7 @@ Every server checks two things before any handler runs, so that no handler can f
   a CLI) and passes, as in Go's `http.CrossOriginProtection`.
 
 ```charmi
-let opts = http.Options.default().hosts(&["fridge.example", "*.ts.net"])
+let opts = http.Options.default().host("*.ts.net").hosts(settings.hosts)   // each call adds names
 http.serve_with_options(&env, "0.0.0.0:8737", opts, &app, ROUTES, http.NoTask(App).run)?
 
 const ROUTES = (

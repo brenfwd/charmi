@@ -4,10 +4,7 @@
 //
 //     const App = struct { pub push: web.Push([]u8), .. }
 //
-//     fn login(req: &http.Request) ?[]u8 {                    // who is asking; None: 401
-//         let who = req.header("tailscale-user-login") ?? return None
-//         if who.len == 0 { None } else { Some(who) }
-//     }
+//     fn login(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // who is asking; None: 401
 //
 //     const ROUTES = (
 //         web.Push([]u8).routes("/api/push", login),          // GET key, POST and DELETE subscribe
@@ -18,7 +15,7 @@
 //     let sent = app.push.notify(who, web.Notification { title: Some("Ready"), url: Some("/orders/7") })?
 //
 // The tables are `_web_push_keys` and `_web_push_subscriptions`; an app with a std.db.migrate plan appends
-// `web.PUSH_STEPS` to it, one with none opens with `PushOptions { create_tables: true }`.  The hub has a connection
+// `web.PUSH_STEP` to it, one with none opens with `PushOptions { create_tables: true }`.  The hub has a connection
 // of its own to the database file (WAL, a busy timeout, foreign keys) and writes in short transactions: one for a
 // subscribe, one per notify (the prunes and `last_ok_at` together).  `PushTestService` (std.web.push_service) is a
 // push service on loopback for tests.
@@ -57,10 +54,28 @@ import std.web.push_reason
 pub const PUSH_SCHEMA_1: []u8 =
     "CREATE TABLE _web_push_keys (name TEXT PRIMARY KEY NOT NULL, private_key TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));\nCREATE TABLE _web_push_subscriptions (id INTEGER PRIMARY KEY, audience NOT NULL, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')), last_ok_at TEXT);\nCREATE INDEX _web_push_subscriptions_audience ON _web_push_subscriptions (audience);\n"
 
-/// The std.db.migrate steps that make the hub's tables, to append to an app's plan:
-/// `steps: &[Step.sql("tables", ..), web.PUSH_STEPS[0]]`.  A later version of the hub adds steps here (never
-/// edits one); the app appends each new one, in order.
-pub const PUSH_STEPS: []migrate.Step = &[migrate.Step.sql("web_push_1", PUSH_SCHEMA_1)]
+/// The hub's tables as the current std declares them: the declared side of an app's schema-drift test, beside the
+/// app's own tables (`declared.exec(web.PUSH_SCHEMA)?`).  Never pin a version (`PUSH_SCHEMA_1`).
+pub const PUSH_SCHEMA: []u8 = PUSH_SCHEMA_1
+
+/// The one std.db.migrate step that makes the hub's tables, wherever it sits in an app's plan:
+/// `steps: &[Step.sql("tables", ..), web.PUSH_STEP]`.  It always makes the current `PUSH_SCHEMA`, and a later
+/// std that changes the hub's tables upgrades a database made by an earlier one itself, when the hub opens: the
+/// app's plan never gets another step for the hub, so the app's own step numbers never move.  (A migrate plan
+/// numbers its steps, `PRAGMA user_version`, so the hub's later changes cannot be appended steps.)
+pub const PUSH_STEP: migrate.Step = migrate.Step.sql("web_push_1", PUSH_SCHEMA)
+
+/// `&[PUSH_STEP]`: the form before `PUSH_STEP`; new plans list `web.PUSH_STEP`.
+pub const PUSH_STEPS: []migrate.Step = &[PUSH_STEP]
+
+// Brings tables an earlier std's `PUSH_STEP` made (each `PUSH_SCHEMA_n` before the current one) to `PUSH_SCHEMA`,
+// on every `open`: so it must change nothing on tables that are already current.  Version 1 is current, so there
+// is nothing to do yet; a version 2 adds its change here, guarded by a look at the tables (a column that is not
+// there yet), never by a version number the app's plan would have to carry.
+fn upgrade_tables(conn: &mut sqlite.Conn) HubError!void {
+    let _ = conn
+    Ok()
+}
 
 // The tables as `create_tables` makes them (the same DDL, made idempotent).
 const CREATE_IF_MISSING: []u8 =
@@ -89,7 +104,7 @@ pub const PushOptions = struct {
     /// The VAPID private key (base64url scalar or PEM) from the program's settings instead of the database.
     pub vapid_key: ?cli.Secret = None,
     /// Make the tables when they are missing: for an app without a std.db.migrate plan (else append
-    /// `web.PUSH_STEPS` to the plan).
+    /// `web.PUSH_STEP` to the plan).
     pub create_tables: bool = false,
     /// PEM roots to trust for push services instead of the system's (`PushTestService.options()` sets its own).
     pub roots_pem: ?[]u8 = None,
@@ -104,7 +119,7 @@ pub const HubError = enum {
     @from TlsRoots(CryptoError),
     /// `subscribe_json`'s text is not a `PushSubscription.toJSON()`.
     InvalidSubscription,
-    /// The tables are missing: append `web.PUSH_STEPS` to the app's std.db.migrate plan (and run it before
+    /// The tables are missing: add `web.PUSH_STEP` to the app's std.db.migrate plan (and run it before
     /// `open`), or open with `PushOptions { create_tables: true }`.
     TablesMissing,
     /// No HTTP client for the push services (the system's TLS roots could not be read).
@@ -466,6 +481,7 @@ const Hub = linear struct {
             &[],
         )?
         if tables != 2 { return Err(HubError.TablesMissing) }
+        upgrade_tables(&mut conn)?
         push.check_subject(subject)?
         let keys = match options.vapid_key {
             Some(secret) => key_of_text(secret.expose())?,
@@ -1017,13 +1033,32 @@ test "without its tables the hub refuses to open, unless asked to make them" (en
     hub.deinit()
 }
 
-test "web.PUSH_STEPS make the same tables as create_tables" (alloc: Allocator) {
+test "web.PUSH_STEP makes PUSH_SCHEMA, the same tables as create_tables, anywhere in an app's plan" (
+    alloc: Allocator,
+) {
     defer var planned = sqlite.Conn.open(alloc, ":memory:")?
     defer var made = sqlite.Conn.open(alloc, ":memory:")?
-    let plan = migrate.Plan { steps: PUSH_STEPS, objects: "" }
-    _ = plan.run(&mut planned)?
+    defer var declared = sqlite.Conn.open(alloc, ":memory:")?
+    const APP_PLAN = migrate.Plan {
+        steps: &[
+            migrate.Step.sql(
+                "notes",
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);"
+            ),
+            PUSH_STEP
+        ],
+        objects: "",
+    }
+    let report = APP_PLAN.run(&mut planned)?
+    testing.expect(report.to == APP_PLAN.version())?
+    APP_PLAN.check_upgrades(alloc)?
+    made.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")?
     made.exec(CREATE_IF_MISSING)?
     migrate.compare_schemas(&mut planned, &mut made)?
+    declared.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);")?
+    declared.exec(PUSH_SCHEMA)?
+    migrate.compare_schemas(&mut planned, &mut declared)?
+    testing.expect(PUSH_STEPS.len == 1)?
 }
 
 test "an audience of any type: devices move to the audience that subscribes them last" (env: Env) {

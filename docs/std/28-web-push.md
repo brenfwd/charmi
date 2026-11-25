@@ -22,10 +22,7 @@ const App = struct {
 }
 
 // `audience_of`: who is asking, from the request alone (the page's `enable()` sends nothing else); None is 401.
-fn login(req: &http.Request) ?[]u8 {
-    let who = req.header("tailscale-user-login") ?? return None
-    if who.len == 0 { None } else { Some(who) }
-}
+fn login(req: &http.Request) ?[]u8 { http.tailscale_login(req) }   // `tailscale serve`'s header, from loopback only
 
 fn hello(req: &http.Request, res: &mut http.Response) !void {
     res.text("hello")
@@ -52,8 +49,8 @@ pub fn main(env: Env) !void {
 }
 ```
 
-`app.db` here has no std.db.migrate plan, so the hub makes its tables (`create_tables`; with a plan, append
-`web.PUSH_STEPS` instead: "Tables and migrations" below).
+`app.db` here has no std.db.migrate plan, so the hub makes its tables (`create_tables`; with a plan, list
+`web.PUSH_STEP` in it instead: "Tables and migrations" below).
 
 **The routes** are the contract std.web's push client (`charmi.push.enable()`) uses:
 
@@ -113,16 +110,26 @@ message's `ttl_secs`, `urgency` and `topic`.
 
 **Tables and migrations.**  The hub's tables are `_web_push_keys` and `_web_push_subscriptions(id, audience,
 endpoint UNIQUE, p256dh, auth, created_at, last_ok_at)`, in the app's database file, so the app can join on them.
-An app with a std.db.migrate plan owns its schema: append the hub's steps, and run the plan before `open`:
+An app with a std.db.migrate plan owns its schema: list the hub's one step, and run the plan before `open`:
 
 ```
 const SCHEMA = migrate.Plan {
-    steps: &[Step.sql("tables", @embed_file("tables.sql")), web.PUSH_STEPS[0]],
+    steps: &[Step.sql("tables", @embed_file("tables.sql")), web.PUSH_STEP],
     ..
+}
+
+test "the steps make the declared schema" {           // the drift test's declared side
+    ..
+    declared.exec(TABLES)?
+    declared.exec(web.PUSH_SCHEMA)?                   // the hub's tables, as this std declares them
+    migrate.compare_schemas(&mut migrated, &mut declared)?
 }
 ```
 
-A later hub version adds a step to `web.PUSH_STEPS` (never edits one); append it too.  `open` never creates tables
+`web.PUSH_STEP` always makes the current `web.PUSH_SCHEMA`; a later std that changes the hub's tables upgrades a
+database made by an earlier one itself when the hub opens, so the plan never gets another step for the hub and the
+app's own step numbers never move (a plan numbers its steps in `PRAGMA user_version`; tests compare with
+`SCHEMA.version()`, not a number).  `open` never creates tables
 under a plan: without them it is `PushError.TablesMissing`.  An app with no plan opens with
 `web.PushOptions { create_tables: true }`.  The hub has its own connection to the file (WAL, a busy timeout,
 foreign keys) and writes briefly: one statement per subscribe, one transaction per notify.
@@ -263,7 +270,8 @@ Apple's push service answers 403 BadJwtToken otherwise; `push.check_subject` is 
 `Crypto(..)`, `Rng(..)`, `OutOfMemory`.  A push service's answer is never an error: it is the `Outcome` (`Sender.send_answer` adds the `FailureReason`).
 
 **In the browser.**  An app with a bundler imports an ES module that std.web writes, as it writes `web.typescript`
-(`web.write_client(&env, "web/src/lib/charmi.ts")?`; keep it current with `testing.expect(web.CLIENT_TS ==
+(`web.write_types(&env, "web/src/lib/api.ts", API_TS)?` writes the types and the client, `charmi.ts`, beside them;
+`web.write_client(&env, path)?` writes only the client; keep it current with `testing.expect(web.CLIENT_TS ==
 @embed_file("../web/src/lib/charmi.ts"))?`): `import { push, type PushState } from "./lib/charmi"`.  A web.spa app gets
 the same code as `window.charmi.push` from `/_web/client.js`, declared by `web.typescript(..)`.  The routes are the ones `web.Push(A).routes(prefix, ..)`
 mounts (default `/api/push`: `GET /key`, `POST` and `DELETE /subscribe`, `POST /status`); every call takes an
