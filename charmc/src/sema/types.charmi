@@ -521,6 +521,9 @@ pub const EnumVariant = struct {
     pub discr: i128,
     /// The `///` doc text written before the variant (`v.doc`).
     pub doc: ?Text,
+    /// For a member of an inferred error set: the enum it came from (None for `error.Name`); a set keys its
+    /// members by (origin, name) (decision errset-keyed-members).  None in a declared enum.
+    pub origin: ?TypeId,
 }
 
 /// One `@from` source of an enum: a `src` error lifts into
@@ -2563,9 +2566,7 @@ pub const Types = linear struct {
     /// Where variant `name` with `payload` of an error set goes in `dst` (by name by `@from`):
     /// the one rule sema's fit check, the lowering of `ErrWiden` and the comptime interpreter share.
     pub fn widen_target(self: &Self, dst: TypeId, name: []u8, payload: ?TypeId) WidenTarget {
-        if self.variant_index(dst, name) is Some(j) and self.enum_payload(dst, j) == payload {
-            return WidenTarget.ByName(j)
-        }
+        if self.variant_index_with(dst, name, payload) is Some(j) { return WidenTarget.ByName(j) }
         let fit = self.set_lift(dst, name, payload)
         if fit.count == 1 {
             WidenTarget.Lifted(fit)
@@ -2579,19 +2580,81 @@ pub const Types = linear struct {
     /// `widen_target` for variant `name` of the enum or set `src` itself: when two `@from` sources of `dst` have the
     /// variant, the lift of `src` decides (a `std.db.Error` widens through `Db(db.Error)`, not through another
     /// source's `@from` that also has an `Interrupted`).
+    /// Into an inferred error set, variant `k` of `src` goes to the member with its origin and name only, never to
+    /// another enum's variant that merely shares the name and payload (decision errset-keyed-members).
     pub fn widen_target_from(
         self: &Self,
         dst: TypeId,
         src: TypeId,
+        k: u32,
         name: []u8,
         payload: ?TypeId,
     ) WidenTarget {
-        let t = self.widen_target(dst, name, payload)
-        if not (t is WidenTarget.Ambiguous) { return t }
-        let Some(l) = self.lift_of(dst, Some(src)) else { return t }
-        if l.via.is_some() { return t }  // a nested lift widens no set
-        let k = self.variant_index(src, name) ?? return t
+        if self.error_set_of(dst).is_some() {
+            if self.member_index(dst, self.member_origin(src, k), name) is Some(j) {
+                return WidenTarget.ByName(j)
+            }
+            let fit = self.set_lift(dst, name, payload)
+            if fit.count == 1 { return WidenTarget.Lifted(fit) }
+            if fit.count == 0 { return WidenTarget.Missing }
+        } else {
+            let t = self.widen_target(dst, name, payload)
+            if t is WidenTarget.ByName(_) { return t }
+            if self.error_set_of(src).is_some() { return self.origin_lift(dst, src, k, name) }
+            if not (t is WidenTarget.Ambiguous) { return t }
+        }
+        let Some(l) = self.lift_of(dst, Some(src)) else { return WidenTarget.Ambiguous }
+        if l.via.is_some() { return WidenTarget.Ambiguous }  // a nested lift widens no set
         WidenTarget.Lifted(SetLift { lift: Some(l), src_variant: k, count: 1 })
+    }
+
+    /// The enum variant `k` of `t` came from: its `origin` in an inferred error set, else `t` itself.
+    pub fn member_origin(self: &Self, t: TypeId, k: u32) ?TypeId {
+        if self.error_set_of(t).is_none() { return Some(t) }
+        let e = self.enum_of(t) ?? return None
+        let v = e.variants.get(k as usize) ?? return None
+        v.origin
+    }
+
+    /// Member `k` (`name`) of the inferred set `src` into the enum `dst` that lacks it by name: through `dst`'s
+    /// one-step `@from` of the enum the member came from, never another source's variant of that name.
+    fn origin_lift(self: &Self, dst: TypeId, src: TypeId, k: u32, name: []u8) WidenTarget {
+        let Some(o) = self.member_origin(src, k) else { return WidenTarget.Missing }
+        let Some(l) = self.lift_of(dst, Some(o)) else { return WidenTarget.Missing }
+        if l.via.is_some() { return WidenTarget.Missing }  // a nested lift widens no set
+        let Some(j) = self.variant_index(o, name) else { return WidenTarget.Missing }
+        WidenTarget.Lifted(SetLift { lift: Some(l), src_variant: j, count: 1 })
+    }
+
+    /// The member of the inferred error set `set` that is variant `name` of `origin`.
+    pub fn member_index(self: &Self, set: TypeId, origin: ?TypeId, name: []u8) ?u32 {
+        let e = self.enum_of(set) ?? return None
+        var i: u32 = 0
+        for v in e.variants.as_slice() {
+            if self.text(v.name) == name and self.same_error(v.origin, origin, name) {
+                return Some(i)
+            }
+            i +%= 1
+        }
+        None
+    }
+
+    /// Variant `name` of `a` and of `b` are one error: the same enum, or one of them declares the other's
+    /// `name` as its own with `@from(..) name` (IoError's `@from(AllocError) OutOfMemory`).  Two enums that
+    /// merely share a variant name and payload are different errors (decision errset-keyed-members).
+    pub fn same_error(self: &Self, a: ?TypeId, b: ?TypeId, name: []u8) bool {
+        if a == b { return true }
+        let (Some(x), Some(y)) = (a, b) else { return false }
+        self.lifts_as(x, y, name) or self.lifts_as(y, x, name)
+    }
+
+    /// `owner`'s variant `name` is a one-step `@from(src)` whose source `src` has a variant `name` too.
+    fn lifts_as(self: &Self, owner: TypeId, src: TypeId, name: []u8) bool {
+        let l = self.lift_of(owner, Some(src)) ?? return false
+        if l.via.is_some() { return false }
+        let e = self.enum_of(owner) ?? return false
+        let v = e.variants.get(l.variant as usize) ?? return false
+        self.text(v.name) == name and self.variant_index(src, name).is_some()
     }
 
     pub fn set_lift(self: &Self, dst: TypeId, name: []u8, payload: ?TypeId) SetLift {
@@ -2628,7 +2691,14 @@ pub const Types = linear struct {
         let n = self.name(name)?
         let e = self.enum_mut(t)?
         let ix = e.variants.len() as i128
-        e.variants.push(EnumVariant { name: n, payload: payload, span: span, discr: ix, doc: None })
+        e.variants.push(EnumVariant {
+            name: n,
+            payload: payload,
+            span: span,
+            discr: ix,
+            doc: None,
+            origin: None
+        })
     }
 
     /// Sets the doc text of the last variant added to enum `t`.
@@ -2750,6 +2820,18 @@ pub const Types = linear struct {
     }
 
     /// The index of the variant `name` of enum `t`.
+    /// The variant of `t` named `name` with `payload`: an inferred error set may have two members with one name
+    /// and different payloads (`Utf8Error.TooLarge(usize)` and `FetchError.TooLarge`; decision errset-by-payload).
+    pub fn variant_index_with(self: &Self, t: TypeId, name: []u8, payload: ?TypeId) ?u32 {
+        let e = self.enum_of(t) ?? return None
+        var i: u32 = 0
+        for v in e.variants.as_slice() {
+            if self.text(v.name) == name and self.enum_payload(t, i) == payload { return Some(i) }
+            i +%= 1
+        }
+        None
+    }
+
     pub fn variant_index(self: &Self, t: TypeId, name: []u8) ?u32 {
         let e = self.enum_of(t) ?? return None
         var i: u32 = 0
