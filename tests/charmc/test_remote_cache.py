@@ -717,7 +717,9 @@ class Settings(RemoteCase):
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stderr.decode())
         for name, data in got.items():
             ns, key = name.split("/")
-            if ns != "check":
+            # The manifest holds the remote's path, which under a TMPDIR below $HOME pins the build entry to
+            # this checkout's anchors: B misses it and stores its own.  Objects carry no paths.
+            if ns == "obj":
                 self.assertEqual(local_entry(self.xb, ns, key), data, name)
         self.assertEqual(remote_entries(self.remote), got)
 
@@ -910,7 +912,7 @@ class HttpRemote(RemoteCase):
         # later batch.
         real = shutil.which("clang") or shutil.which("cc") or "cc"
         port = self.server.httpd.server_address[1]
-        wrapper = os.path.join(self.tmp, "linkcc.py")
+        wrapper = os.path.join(self.tmp, "clang-linkcc.py")  # static links need a clang-named driver
         with open(wrapper, "w", encoding="utf-8") as f:
             f.write(
                 f"#!{sys.executable}\n"
@@ -921,7 +923,7 @@ class HttpRemote(RemoteCase):
             )
         os.chmod(wrapper, 0o755)
         self.server.httpd.overlap_link = True
-        self.write_remote({"CC": wrapper})
+        self.write_remote({"CC": wrapper, "CHARMI_LINKER": "cc"})  # the default link is in process: no $CC
         self.assertTrue(self.server.httpd.released, self.server.httpd.events)
         self.assertTrue(all(self.server.httpd.released), self.server.httpd.released)
         ev = self.server.httpd.events

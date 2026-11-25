@@ -136,19 +136,25 @@ MASTER_CI_MAX_YIELD=${MASTER_CI_MAX_YIELD:-21600}
 queue_waiting() {
     [ -e "$O/wanted" ] && return 1
     q=${CHARMI_QUEUE_DIR:-$HOME/.local/share/charmi-coord/queue}
-    # a fast lane (`"path": "fast"`) takes no gate slot: its checks are preflight and its tests (fast_lane.py)
-    [ -n "$(grep -L '"path": "fast"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
+    # a fast or optimistic lane (`"path": "fast"|"optimistic"`) takes no gate slot: master-ci is its gate (fast_lane.py)
+    [ -n "$(grep -L -e '"path": "fast"' -e '"path": "optimistic"' "$q"/pending/*.json "$q"/train/*.json 2>/dev/null)" ] || return 1
     [ -f "$O/latest" ] || return 0
     age=$(( $(date +%s) - $(stat -c %Y "$O/latest" 2>/dev/null || stat -f %m "$O/latest" 2>/dev/null || echo 0) ))  # GNU, then BSD stat
     [ "$age" -lt "$MASTER_CI_MAX_YIELD" ]
 }
-# take_slots MODE: both gate slots, yielding as above.
+# take_slots MODE: both gate slots.  A full run (MODE run) is the safety net for fast-path landings, so it must not
+# starve (2026-11-25: 4 h waiting, no verdict for 8+ masters).  It touches "$O/waiting" while it waits, and gate.sh
+# starts no gate while that is fresh (tools/coord/gate.sh): the gates under way finish, the next one holds off, and
+# the run takes the slots.  It ignores queue_waiting and gate.sh processes still waiting for their own lock
+# (blocking): only the locks held count.  A bisect step keeps yielding to both.
 take_slots() {
     exec 9>"$T/gate.lock" 6>"$T/gate-smoke.lock"
     while :; do
-        if [ -z "$(blocking "$1")" ] && ! queue_waiting && flock -n 9; then
+        [ "$1" = run ] && touch "$O/waiting"
+        if { [ "$1" = run ] || { [ -z "$(blocking "$1")" ] && ! queue_waiting; }; } && flock -n 9; then
             if flock -n 6; then
-                # a lane that started waiting just now goes first
+                if [ "$1" = run ]; then rm -f "$O/waiting"; return 0; fi
+                # a bisect: a lane that started waiting just now goes first
                 [ -z "$(blocking "$1")" ] && return 0
                 flock -u 6
             fi
@@ -169,16 +175,15 @@ yield_between_steps() {
     fi
 }
 
-trap 'rm -f "$O/running"' EXIT
-t_wait=$(date +%s)
-take_slots run
-rm -f "$O/wanted"
-# Pushes that landed while this run waited coalesce into it.
+trap 'rm -f "$O/running" "$O/waiting"' EXIT
+# The slots are taken only around the heavy stages (2026-11-25: one run held both for 100+ minutes while the gated
+# queue waited, 50 of them in preflight): the checkout, the HEAD build and the vendored libraries run first,
+# unslotted and niced, and cost the lanes only their CPU share.
 sha=$(newest) || { echo "master-ci: git fetch failed"; exit 1; }
 record_if_gated "$sha"
-skip_run "$sha" && { release_slots; exit 0; }
+skip_run "$sha" && exit 0
 echo "$sha $(date -u +%FT%TZ)" > "$O/running"
-echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
+echo "master-ci: $sha"
 
 if [ ! -d "$W/.git" ] && [ ! -f "$W/.git" ]; then
     git -C "$R" worktree add -q --detach "$W" "$sha" || exit 1
@@ -202,7 +207,7 @@ checkout() {
     git reset -q --hard "$1" && git clean -q -fd || return 1
     uv sync -q > /dev/null 2>&1 || return 1
     # shellcheck disable=SC2086
-    "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
+    nice -n 10 "$HOME/.local/bin/charmc-slot" $SCOPE timeout 3600 uv run python tests/charmc/wasm_build.py > "$O/$1.build.log" 2>&1
 }
 
 # interp_audit SHA: once a UTC day, stage 0 through the C wasm interpreter (above).
@@ -250,13 +255,19 @@ else
     # The vendored libraries first (ci.sh does it too; here once, before its two concurrent runs).
     # shellcheck disable=SC2086
     for vt in host wasm32-wasi; do
-        $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
+        nice -n 10 $SCOPE timeout 7200 uv run --group libcbuild python tools/vendored.py --targets "$vt" >> "$O/$sha.vendored.log" 2>&1 || true
     done
+    # The heavy stages: both slots, from here to release_slots.  The tree passed preflight at its gate or fast-lane
+    # landing, so ci.sh skips it (--no-preflight; it took 3086 s under load on c36d12068 and finds nothing on master).
+    t_wait=$(date +%s)
+    take_slots run
+    rm -f "$O/wanted"
+    echo "master-ci: $sha (slots after $(( $(date +%s) - t_wait )) s)"
     # shellcheck disable=SC2086
-    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --bootstrap > "$O/$sha.bs.log" 2>&1 &
+    CHARMI_TEST_JOBS=4 $SCOPE timeout 7200 ./ci.sh --no-preflight --bootstrap > "$O/$sha.bs.log" 2>&1 &
     bpid=$!
     # shellcheck disable=SC2086
-    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh > "$O/$sha.main.log" 2>&1
+    CHARMI_IRHASH_PUBLISH=$IR/$sha.json $SCOPE timeout 7200 ./ci.sh --no-preflight > "$O/$sha.main.log" 2>&1
     a=$?
     wait $bpid
     b=$?
@@ -377,6 +388,9 @@ fi
 } > "$O/$sha.out"
 echo "$line" > "$O/latest"
 echo "$line"
+# a master that landed during this run (the push's `systemctl start` was a no-op while it ran) gets its run now
+release_slots
+newest_now=$(newest) && [ "$newest_now" != "$sha" ] && exec "$0"
 # keep the newest 40 runs' files
 ls -1t "$O"/*.out 2>/dev/null | tail -n +41 | while read -r f; do rm -f "${f%.out}".*; done
 ls -1t "$IR"/*.json 2>/dev/null | tail -n +41 | xargs -r rm -f
