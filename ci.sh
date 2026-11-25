@@ -763,14 +763,14 @@ else
             [ "$(python3 -I tools/affected.py --cache-mode --base "$affected_base" 2>/dev/null)" = "smoke" ]; then
         cache_flag=--cache-smoke
     fi
-    # --cache-rotate (master-ci's default; CHARMI_CACHE_FULL=1 overrides): one case in CACHE_ROTATION, picked by
+    # --cache-rotate (master-ci's default; CHARMI_CACHE_FULL=1 overrides): one case in 4, picked by
     # the HEAD tree hash, plus the cases the HEAD commit (its first parent's diff) touched; the rest rotate in
     # on later commits.  Costs a quarter of the full run, which dominated master-ci's wall time.
     cache_args=$sample_args
     if [ "$cache_flag" = --cache-twice ] && [ -n "$cache_rotate" ] && [ "${CHARMI_CACHE_FULL:-}" != "1" ]; then
-        cache_args="$cache_args --sample-seed=$(git rev-parse 'HEAD^{tree}') --cache-sample-every=${CHARMI_CACHE_ROTATION:-4}"
+        cache_args="$cache_args --sample-seed=$(git rev-parse 'HEAD^{tree}') --cache-sample-every=4"
         cache_args="$cache_args --touched-since=$(git rev-parse -q --verify 'HEAD^1' || echo HEAD)"
-        echo "ci.sh: cache-twice ROTATES (1 case in ${CHARMI_CACHE_ROTATION:-4} plus the HEAD commit's cases; CHARMI_CACHE_FULL=1 runs all)"
+        echo "ci.sh: cache-twice ROTATES (1 case in 4 plus the HEAD commit's cases; CHARMI_CACHE_FULL=1 runs all)"
     elif [ "$cache_flag" = --cache-smoke ] && [ -n "$affected_base" ]; then
         cache_args="$cache_args --touched-since=$affected_base"
     fi
