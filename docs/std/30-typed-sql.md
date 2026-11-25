@@ -226,6 +226,27 @@ defer let made = tx.query { INSERT INTO shopping (name) VALUES ("Tea"), ("Coffee
 tx.commit()?
 ```
 
+## Editor support
+
+The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
+so inside `db.query { .. }`, `db.query_as(Row, { .. })`, `first`, `first_as`, `exec`, `Db.sql { .. }`, a
+transaction's statements and a view's `VIEW: Tokens = quote { .. }`:
+
+| Where the cursor is | Completion offers |
+|---|---|
+| after `FROM`, `JOIN`, `INTO`, `UPDATE` | the tables and views (`detail`: `table: Product`) |
+| after `p.` (a table or its alias), `excluded.` | that table's columns: `products.upc: ?[]u8, TEXT NULL`, with the field's declaration (`@orm.unique pub upc: ?[]u8`) and `///` doc |
+| after `$` | the locals that bind: a column type or `?` of one (`$min: i64 (binds as INTEGER)`), then the structs whose fields do (`$body.name`); `$body.` completes the struct's fields as Charmi does |
+| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, the functions the translator accepts, the keywords |
+
+Hover shows a column's Charmi type, SQL type and nullability, declaration and doc; a table's columns; a `$x`'s
+Charmi type and the SQL type it binds as; a function's result.  The translator's errors are diagnostics at the SQL
+token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code the SQL is highlighted as SQL
+(keywords, functions, strings, numbers) and `$x` / `$(expr)` as parameters (`syntaxes/charmi-orm-sql.tmLanguage.json`,
+an injection into Charmi).  The cursor's statement is found from the text (a brace group after `.query` and the
+others): a statement whose database type the server cannot tell (a receiver it did not type) gets the ordinary
+completion, and a view's quote uses the program's first database type.
+
 ## Compared
 
 Rust's sqlx `query_as!` checks SQL against a live database at build time and returns an anonymous record; Diesel
