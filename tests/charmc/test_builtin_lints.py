@@ -70,7 +70,7 @@ class FixtureTests(Tmp):
         names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
         have = {rule_of(p) for p in glob.glob(os.path.join(FIXTURES, "*.charmi"))}
         self.assertEqual(sorted(set(names) - have), [])
-        self.assertEqual(len(names), 23)
+        self.assertEqual(len(names), 24)
 
     def test_fixtures(self) -> None:
         for fixture in sorted(glob.glob(os.path.join(FIXTURES, "*.charmi"))):
@@ -119,7 +119,7 @@ class SettingsTests(Tmp):
         self.assertEqual(finding_rules(r.stderr), ["compound-assign", "needless-return"])
         self.assertIn("src/main.charmi:3:5: warning[compound-assign]: `x = x OP y` is `x OP= y`\n"
                       "  help: write the compound assignment (`x += y`, `x +%= y`, ..)\n"
-                      "  fix: b +%= 1 (`charmc fmt --fix` applies it)\n", r.stderr)
+                      "  fix: b +%= 1 (`charmi fmt --fix` applies it)\n", r.stderr)
         self.write("lone/a.charmi", self.SRC)
         self.assertEqual(finding_rules(run(["--check", "a.charmi"], os.path.join(self.dir, "lone")).stderr), [])
 
@@ -192,7 +192,7 @@ class SettingsTests(Tmp):
         p = subprocess.run([charmc(), "check", "src/main.charmi"], cwd=pkg, capture_output=True, text=True,
                            timeout=300)
         self.assertIn("warning[X0102]: `x = x OP y` is `x OP= y`\n --> src/main.charmi:3:5\n", p.stderr)
-        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmc fmt --fix` or the "
+        self.assertIn("= note: built-in rule `compound-assign` (style), fixed by `charmi fmt --fix` or the "
                       "editor's quick fix; `// fmt-allow: compound-assign` silences it here", p.stderr)
 
 

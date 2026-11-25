@@ -1,0 +1,151 @@
+// web's example: a click counter as an installable single-page app with a live channel, served from one
+// static binary (pkg/web/docs/front-ends.md).
+//
+//     charmc run                          serve http://127.0.0.1:8080 until Ctrl-C
+//     charmc run -- --emit-ts web/src/api.ts
+//                                         regenerate the front end's types (a test checks the file is current)
+//     charmc run -- --check               serve on a free port, ask a few pages, print what came back, stop
+import std.fiber.Inbox
+import std.fiber.Scheduler
+import std.http
+import std.io
+import std.io.Stdout
+import std.mem
+import std.net.SocketAddr
+import std.os.signal.Signal
+import std.str.StrBuf
+import std.sync.Atomic
+import std.testing
+import web
+
+/// The front end's build output, compiled into the binary.
+const DIST = @embed_dir("../web/dist")
+
+const APP = web.Manifest
+    .named("web_spa")
+    .colors("#2b6cb0", "#ffffff")
+    .icon(web.Icon.svg("icon.svg"))
+
+/// What the page shows; shared with the front end as web/src/api.ts.
+const Counter = struct {
+    pub count: u32,
+    pub label: []u8,
+}
+
+/// The front end's types.
+const API_TS: []u8 = web.typescript(&[Counter])
+
+const App = struct {
+    live: web.Live(Counter),
+    clicks: Atomic(u64),
+
+    fn counter(self: &Self) Counter {
+        Counter { count: self.clicks.load(.Acquire).truncate(u32), label: "clicks" }
+    }
+
+    fn deinit(self: Self) void {
+        let App { live, clicks } = self
+        live.deinit()
+        clicks.deinit()
+    }
+}
+
+fn count(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    res.json(Counter, &app.counter())
+    Ok()
+}
+
+fn click(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    _ = app.clicks.fetch_add(1, .AcqRel)
+    _ = app.live.publish(&app.counter())?
+    res.status(204)
+    Ok()
+}
+
+fn events(app: &App, req: &http.Request, res: &mut http.Response) !void {
+    app.live.stream(req, res)
+}
+
+const ROUTES = (
+    http.get("/api/count", count),
+    http.post("/api/click", click),
+    http.get("/api/events", events),
+    web.pwa(DIST, APP),
+)
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var app = App {
+        live: web.Live(Counter).init(&env, DIST)?,
+        clicks: Atomic(u64).init(0)
+    }
+    defer app.deinit()
+    let args = env.args()
+    let out = env.stdout()
+    match args.get(1) ?? "" {
+        "--emit-ts" => {
+            let path = args.get(2) ?? "web/src/api.ts"
+            let wrote = web.write_typescript(&env, path, API_TS)?
+            out.print("{} {}\n", if wrote { "wrote" } else { "unchanged:" }, path)?
+        },
+        "--check" => check(&env, &app, out)?,
+        _ => {
+            out.print("web_spa: serving http://127.0.0.1:8080\n")?
+            http.serve_with(&env, "127.0.0.1:8080", &app, ROUTES)?
+        },
+    }
+    Ok()
+}
+
+// The self-test: the server on a free port and a client fiber beside it, then a stop.
+fn check(env: &Env, app: &App, w: Stdout) !void {
+    var stops = Inbox(Signal).init(env.allocator(), 1)?
+    defer stops.deinit()
+    let (stop, rx) = stops.split()
+    var rx = rx
+    defer rx.close()
+    var srv = http.Server.bind(env, "127.0.0.1:0", http.Options.default())?
+    defer srv.deinit()
+    let addr = srv.local_addr()?
+    w.print("web_spa: serving on {}\n", addr)?
+    let sched = Scheduler.init(env.allocator(), env.clock())?
+    defer sched.close()
+    let server = sched.spawn_or_defer(262144, fn |&mut srv, app, &mut rx| () {
+        srv.run(app, ROUTES, &mut rx)
+    })
+    let client = sched.spawn_or_defer(262144, fn |env, addr, w, stop| () {
+        ask(env, addr, "GET", "/", w)
+        ask(env, addr, "GET", "/board/7", w)
+        ask(env, addr, "POST", "/api/click", w)
+        ask(env, addr, "GET", "/api/count", w)
+        ask(env, addr, "GET", "/manifest.webmanifest", w)
+        ask(env, addr, "GET", "/api/nope", w)
+        _ = stop.try_send(Signal.Terminate)
+    })
+    client.join()
+    server.join()
+    w.print("web_spa: check ok\n")?
+    Ok()
+}
+
+// `METHOD path -> status content-type`, and the body when it is JSON.
+fn ask(env: &Env, addr: SocketAddr, method: []u8, path: []u8, w: Stdout) void {
+    var u = StrBuf(128).init()
+    _ = io.print(&mut u, "http://{}{}", addr, path)
+    let Ok(r) = http.fetch(env, u.as_str().as_bytes(), http.Fetch {
+        method: method,
+        allow: http.Policy.loopback_only()
+    }) else {
+        _ = w.print("{} {} failed\n", method, path)
+        return
+    }
+    let kind = r.header("content-type") ?? "-"
+    _ = w.print("{} {} -> {} {}", method, path, r.status, kind)
+    if mem.starts_with(u8, kind, "application/json") { _ = w.print(" {}", r.text()) }
+    _ = w.print("\n")
+    r.deinit()
+}
+
+test "web/src/api.ts is the TypeScript of the shared types (charmc run -- --emit-ts web/src/api.ts)" {
+    testing.expect(API_TS == @embed_file("../web/src/api.ts"))?
+}

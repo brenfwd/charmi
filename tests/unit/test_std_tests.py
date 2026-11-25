@@ -35,9 +35,9 @@ class StdTestPolicyTests(unittest.TestCase):
             if rel in ("awslc.charmi", "awslc/ssl.charmi", "blake2_raw.charmi"):
                 self.assertEqual(count, 0, rel)
                 continue
-            # std.sqlite3 (generated bindings) and std.db.sqlite link libsqlite3.a, which `charmc test std` never
-            # builds: their tests are the package tests/sqlite (tests/unit/test_sqlite.py).
-            if rel in ("sqlite3.charmi", os.path.join("db", "sqlite.charmi")):
+            # std.sqlite3 (generated bindings), std.db.sqlite and std.db.migrate link libsqlite3.a, which `charmc test
+            # std` never builds: their tests are the package tests/sqlite (tests/unit/test_sqlite.py).
+            if rel in ("sqlite3.charmi", os.path.join("db", "sqlite.charmi"), os.path.join("db", "migrate.charmi")):
                 self.assertEqual(count, 0, rel)
                 continue
             # std.heap.cexport only exports std.heap.cmalloc's functions under the

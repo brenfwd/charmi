@@ -25,9 +25,15 @@
 // limit from the stack's lowest address) that calls the
 // packet's `run` through a function pointer.
 
+import std.collections.List
 import std.heap
 import std.mem
 import std.mem.Allocator
+import std.sync.Cancel
+import std.sync.Channel
+import std.sync.Mutex
+import std.sync.fallible
+import std.sync.fallible.FirstError
 import std.sys
 import std.testing
 
@@ -419,25 +425,7 @@ pub const Scope = linear struct {
     )!ScopedHandle(F.result) {
         // As in `thread.spawn`.
         comptime if not F.send { @compile_error("Scope.spawn needs a Send closure") }
-        let Ok(p0) = self.alloc.alloc_one(Packet(F)) else {
-            return Err((SpawnError.OutOfMemory, f))
-        }
-        // SAFETY: `p0` is a fresh block of the scope's allocator.
-        let addr = unsafe { fill_packet(F, p0, self.alloc, f) }
-        // SAFETY: as in `thread.spawn`.
-        match unsafe { start_packet(F, addr, stack_size) } {
-            // SAFETY: as in `thread.spawn`.
-            Ok(tid) => unsafe {
-                let p = packet_at(F, addr)
-                Ok(ScopedHandle(F.result) {
-                    tid: tid,
-                    start: &mut (*p).start as *mut Start,
-                    result: @bit_cast(usize, &mut (*p).result as *mut F.result)
-                })
-            },
-            // SAFETY: the thread did not start.
-            Err(rc) => Err((SpawnError.Os(rc), unsafe { reclaim(F, addr) })),
-        }
+        start_scoped(F, self.alloc, stack_size, f)
     }
 
     /// As `spawn`, but a spawn that fails keeps `f` to run at `join()` on
@@ -490,6 +478,217 @@ pub fn ScopedHandle(comptime R: type) type {
                 r
             }
         }
+    }
+}
+
+// Starts a scoped thread running `f` on a packet of `alloc` (`Scope.spawn`, `Group.spawn_sized`).
+@thread_spawn(scoped, stack_size, f)
+fn start_scoped(comptime F: type, alloc: Allocator, comptime stack_size: usize, f: F) (
+    SpawnError,
+    F,
+)!ScopedHandle(F.result) {
+    let Ok(p0) = alloc.alloc_one(Packet(F)) else { return Err((SpawnError.OutOfMemory, f)) }
+    // SAFETY: `p0` is a fresh block of `alloc`.
+    let addr = unsafe { fill_packet(F, p0, alloc, f) }
+    // SAFETY: as in `thread.spawn`.
+    match unsafe { start_packet(F, addr, stack_size) } {
+        // SAFETY: as in `thread.spawn`.
+        Ok(tid) => unsafe {
+            let p = packet_at(F, addr)
+            Ok(ScopedHandle(F.result) {
+                tid: tid,
+                start: &mut (*p).start as *mut Start,
+                result: @bit_cast(usize, &mut (*p).result as *mut F.result)
+            })
+        },
+        // SAFETY: the thread did not start.
+        Err(rc) => Err((SpawnError.Os(rc), unsafe { reclaim(F, addr) })),
+    }
+}
+
+// -- thread groups ------------------------------------------------------------------
+
+/// The stack of a `Group`'s threads (`Group.spawn`): 1 MiB, mapped as it is used.
+pub const GROUP_STACK: usize = 1024 * 1024
+
+/// The threads of one `thread.scope` call (`g` in `thread.scope(alloc, fn |&x| (g) { g.spawn(fn |&x| () { .. }) })`).
+/// Each thread may borrow from outside the scope, as a `Scope`'s may (`&x` needs `x` `Sync`, `&mut x` needs it
+/// `Send`); what it borrows stays borrowed until the scope ends, which waits for every thread.  A thread that cannot
+/// start (no memory, no OS thread) runs at once on the spawning thread instead, so `spawn` cannot fail.  `Sync`: the
+/// scope's threads may start more threads in it (`fn |g| () { g.spawn(..) }`).  Linear and reached only through
+/// `&Group`: it cannot leave the scope.
+pub const Group = @sync(true) linear struct {
+    alloc: *Allocator,
+    // The `scope` call's handles, under its `lock`, and its cancellation channel.  Raw pointers, not references:
+    // a reference field would make the borrow checker ignore the `@sync` (each lives as long as the scope).
+    running: *mut List(ScopedHandle(void)),
+    lock: *Mutex(u8),
+    stop: *Channel(u8),
+
+    const Self = @This()
+
+    /// Starts a thread running `f` on a `GROUP_STACK` stack (on this thread if none can start).
+    @thread_spawn(scoped, F, f)
+    pub fn spawn(self: &Self, comptime F: type, f: F) void { self.spawn_sized(F, GROUP_STACK, f) }
+
+    /// As `spawn`, on a stack of `stack_size` bytes.
+    @thread_spawn(scoped, stack_size, f)
+    pub fn spawn_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
+        comptime if not F.send { @compile_error("Group.spawn needs a Send closure") }
+        // SAFETY: the `scope` call's allocator outlives every `&Group`.
+        let alloc = unsafe { *self.alloc }
+        match start_scoped(F, alloc, stack_size, f) {
+            Ok(h) => {
+                // SAFETY: `running` and `lock` are the `scope` call's, which outlive every `&Group`; `lock` is held.
+                let full = unsafe {
+                    let guard = (*self.lock).lock()
+                    let r = (*self.running).try_push(h)
+                    guard.unlock()
+                    r
+                }
+                if full is Err((_, h)) { h.join() }
+            },
+            Err((_, f)) => {
+                var call = f  // a closure with `var` captures is called through a `var`
+                call()
+            },
+        }
+    }
+
+    /// The scope's cancellation signal, for its threads to watch: `let stop = g.cancel_signal()`, then
+    /// `while not stop.is_cancelled() { .. }` in a thread.
+    pub fn cancel_signal(self: &Self) Cancel {
+        // SAFETY: the `scope` call's channel outlives every `&Group`.
+        unsafe { Cancel.of(&*self.stop) }
+    }
+
+    /// Asks the scope's threads to stop (`cancel_signal().cancel()`); the scope still waits for them.
+    pub fn cancel(self: &Self) void { self.cancel_signal().cancel() }
+
+    /// Whether the scope was cancelled.
+    pub fn is_cancelled(self: &Self) bool { self.cancel_signal().is_cancelled() }
+
+    // The next thread to join, if any is left.
+    fn take_one(self: &Self) ?ScopedHandle(void) {
+        // SAFETY: as in `spawn_sized`.
+        unsafe {
+            let guard = (*self.lock).lock()
+            let h = (*self.running).pop()
+            guard.unlock()
+            h
+        }
+    }
+}
+
+/// Runs `body` with a fresh `Group`, then waits for every thread it started: no thread outlives the call (Rust's
+/// `thread::scope`, Swift's `TaskGroup`).  The result is `body`'s.
+///
+///     thread.scope(alloc, fn |&data, &total| (g) {
+///         for part in data.chunks(25) { g.spawn(fn |part, &total| () { total.fetch_add(sum(part), .Relaxed) }) }
+///     })
+pub fn scope(alloc: Allocator, comptime B: fn(&Group) _, body: B) B.result {
+    var running = List(ScopedHandle(void)).init(alloc)
+    let lock = Mutex(u8).init(0)
+    let stop = Channel(u8).unbounded(alloc)
+    let g = Group {
+        alloc: &alloc as *Allocator,
+        running: &mut running as *mut List(ScopedHandle(void)),
+        lock: &lock as *Mutex(u8),
+        stop: &stop as *Channel(u8)
+    }
+    var run = body
+    let r = run(&g)
+    // A thread may start another until it is joined: take them one at a time.
+    while g.take_one() is Some(h) { h.join() }
+    let Group { alloc: _, running: _, lock: _, stop: _ } = g
+    let rest = for h in running.drain() { h.join() }  // none left
+    rest.free_empty()
+    lock.deinit()
+    stop.deinit()
+    r
+}
+
+/// The threads of one `thread.try_scope(E, ..)` call: a `Group` whose threads return `E!T`.  The first `Err` cancels
+/// the scope (as `cancel()`) and is the scope's result; the other threads still run to their end (they watch
+/// `g.cancel_signal()` to stop early).  As `Group`: `Sync`, linear, reached only through `&TryGroup(E)`.
+pub fn TryGroup(comptime E: type) type {
+    @sync(true) linear struct {
+        // The `try_scope` call's group, in its frame (a raw pointer, as `Group`'s fields), and its error slot.
+        group: *Group,
+        first: FirstError(E),
+
+        const Self = @This()
+
+        /// Starts a thread running `f`, which returns `E!T` (`fn |u| () { fetch(u)? }`), on a `GROUP_STACK` stack
+        /// (on this thread if none can start).
+        @thread_spawn(scoped, F, f)
+        pub fn spawn(self: &Self, comptime F: type, f: F) void {
+            self.spawn_sized(F, GROUP_STACK, f)
+        }
+
+        /// As `spawn`, on a stack of `stack_size` bytes.
+        @thread_spawn(scoped, stack_size, f)
+        pub fn spawn_sized(self: &Self, comptime F: type, comptime stack_size: usize, f: F) void {
+            comptime if not fallible.is_task_result(F.result) {
+                @compile_error(
+                    "TryGroup.spawn: a try_scope thread returns `E!T` or `void`; its value would be dropped (store it through a capture)",
+                )
+            }
+            let first = self.first
+            let task = fn |var f, first| () { first.check(F.result, f()) }
+            // SAFETY: the `try_scope` call's group outlives every `&TryGroup`.
+            unsafe { (*self.group).spawn_sized(@type_of(task), stack_size, task) }
+        }
+
+        /// The scope's cancellation signal: cancelled by `cancel()` and by the first error.
+        pub fn cancel_signal(self: &Self) Cancel { self.first.signal() }
+
+        /// Asks the scope's threads to stop; the scope still waits for them.
+        pub fn cancel(self: &Self) void { self.first.signal().cancel() }
+
+        /// Whether the scope was cancelled (by `cancel()` or by an error).
+        pub fn is_cancelled(self: &Self) bool { self.first.signal().is_cancelled() }
+
+        // Ends the view at the end of `try_scope`'s body.
+        fn end(self: Self) void {
+            let Self { group: _, first: _ } = self
+        }
+    }
+}
+
+/// `scope` for threads that can fail: each returns `E!T`, and the first `Err` cancels the scope (Go's errgroup,
+/// Swift's `withThrowingTaskGroup`).  The result is that first error, once every thread has ended; else the body's
+/// result as an `E!T` (a body that returns an `E!T` or uses `?` gives its own).  `E` is free: later errors are
+/// dropped.
+///
+///     let sizes = Atomic(u64).init(0)
+///     thread.try_scope(FetchError, alloc, fn |&urls, &sizes| (g) {
+///         for u in urls { g.spawn(fn |u, &sizes| () { _ = sizes.fetch_add(fetch(u)?.len, .Relaxed) }) }
+///     })?
+pub fn try_scope(
+    comptime E: type,
+    alloc: Allocator,
+    comptime B: fn(&TryGroup(E)) _,
+    body: B,
+) E!fallible.Success(B.result) {
+    comptime if E.linear {
+        @compile_error("thread.try_scope: the error type must be free (later errors are dropped)")
+    }
+    var slot = Mutex(?E).init(None)
+    var run = body
+    let r = scope(alloc, fn |&slot, &mut run| (g) {
+        // Through a raw pointer, so the view borrows neither `g` nor its signal (each lives as long as the scope).
+        let group = g as *Group
+        // SAFETY: `group` is `g`, alive for the whole body.
+        let signal = unsafe { (*group).cancel_signal() }
+        let tg = TryGroup(E) { group: group, first: FirstError(E).of(&slot, signal) }
+        let r = run(&tg)
+        tg.end()
+        r
+    })
+    match slot.into_inner() {
+        Some(e) => Err(e),
+        None => fallible.lift(E, B.result, r),
     }
 }
 

@@ -21,6 +21,12 @@ import std.fiber.JoinHandle
 import std.fiber.Listener
 import std.fs.path.extension
 import std.heap
+import std.http.options
+import std.http.options.BUSY_RESPONSE
+import std.http.options.BUSY_RETRY_AFTER
+import std.http.options.BUSY_SSE_BODY
+import std.http.options.Guard
+import std.http.options.StreamSlots
 import std.http.parse
 import std.http.parse.BodyKind
 import std.http.parse.ChunkScan
@@ -28,6 +34,8 @@ import std.http.parse.Chunked
 import std.http.parse.Head
 import std.http.parse.Limits
 import std.http.parse.Parsed
+import std.http.path_check
+import std.http.status
 import std.io
 import std.io.IoError
 import std.json
@@ -38,37 +46,25 @@ import std.meta
 import std.meta.text
 import std.net
 import std.os.signal.Signal
+import std.sync.Cancel
 import std.sync.Channel
 import std.sync.Consumer
 import std.sync.RecvError
+import std.sync.WaitError
+import std.sync.watch.Watcher
 import std.testing
 import std.time.Duration
+import std.time.Instant
 
-/// The stack of each connection's fiber: the handler runs on it.
-pub const CONN_STACK: usize = 262144
+/// The stack of each connection's fiber (and a background task's): the handler runs on it.  512 KiB: a handler
+/// that sends a Web Push (std.web.push: ECDH, a TLS handshake) needs about 252 KiB; an untouched page costs nothing.
+pub const CONN_STACK: usize = 524288
 
-// Bytes asked of the socket per read.
-const READ_CHUNK: usize = 4096
+/// How a server treats its clients (std.http.options).
+pub const Options = options.Options
 
-/// How a server treats its clients.
-pub const Options = struct {
-    /// Request size limits (`Limits.standard()`: 8 KiB request line, 64 fields, 16 KiB of fields, 1 MiB body).
-    pub limits: Limits,
-    /// The longest wait for the next bytes of a request, or for the socket to take a response's: a client slower
-    /// than this between two bytes is cut off.
-    pub read_timeout: Duration,
-    /// The longest a kept-alive connection waits for its next request.
-    pub idle_timeout: Duration,
-
-    /// 30 s between bytes, 60 s idle, the standard limits.
-    pub fn default() Options {
-        Options {
-            limits: Limits.standard(),
-            read_timeout: Duration.from_secs(30),
-            idle_timeout: Duration.from_secs(60)
-        }
-    }
-}
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait, in ms.
+pub const BUSY_RETRY_MS: u32 = options.BUSY_RETRY_MS
 
 // ---- errors and statuses -------------------------------------------------------------------------------------
 
@@ -84,96 +80,22 @@ pub const HttpError = enum {
     MethodNotAllowed,
     Conflict,
     PayloadTooLarge,
+    UnsupportedMediaType,
     UnprocessableContent,
     TooManyRequests,
     Internal,
     Unavailable,
 
     /// The response status.
-    pub fn http_status(self: &Self) u16 { status_named(meta.tag_name(HttpError, self)) ?? 500 }
+    pub fn http_status(self: &Self) u16 { status.named(meta.tag_name(HttpError, self)) ?? 500 }
 }
 
-// The status of each `HttpError` variant, by name (an inferred error set is matched by variant name).
-const STATUS_OF_ERROR = [
-    ("BadRequest", 400u16),
-    ("Unauthorized", 401u16),
-    ("Forbidden", 403u16),
-    ("NotFound", 404u16),
-    ("MethodNotAllowed", 405u16),
-    ("Conflict", 409u16),
-    ("PayloadTooLarge", 413u16),
-    ("UnprocessableContent", 422u16),
-    ("TooManyRequests", 429u16),
-    ("Internal", 500u16),
-    ("Unavailable", 503u16),
-]
+/// The reason phrase of a status code (`"Not Found"`), `""` for one it does not know (std.http.status).
+pub fn reason(code: u16) []u8 { status.reason(code) }
 
-fn status_named(name: []u8) ?u16 {
-    for (n, code) in STATUS_OF_ERROR {
-        if n == name { return Some(code) }
-    }
-    None
-}
-
-pub fn reason(code: u16) []u8 {
-    match code {
-        100 => "Continue",
-        101 => "Switching Protocols",
-        200 => "OK",
-        201 => "Created",
-        202 => "Accepted",
-        204 => "No Content",
-        206 => "Partial Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        303 => "See Other",
-        304 => "Not Modified",
-        307 => "Temporary Redirect",
-        308 => "Permanent Redirect",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        410 => "Gone",
-        411 => "Length Required",
-        417 => "Expectation Failed",
-        413 => "Content Too Large",
-        414 => "URI Too Long",
-        415 => "Unsupported Media Type",
-        422 => "Unprocessable Content",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        501 => "Not Implemented",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        505 => "HTTP Version Not Supported",
-        _ => "",
-    }
-}
-
-fn has_decl(comptime T: type, comptime name: []u8) bool {
-    comptime for d in T.decls {
-        comptime if d.name == name { return true }
-    }
-    false
-}
-
-/// The status for a handler's error: its `http_status()` when its type has one; for an enum (an inferred error
-/// set), the status of the `HttpError` variant of the same name; else 500.
-pub fn status_of(comptime E: type, e: &E) u16 {
-    comptime if (E.kind_of == .Enum or E.kind_of == .Struct) and has_decl(E, "http_status") {
-        e.http_status()
-    } else if E.kind_of == .Enum and E.variants.len > 0 {
-        status_named(meta.tag_name(E, e)) ?? 500
-    } else {
-        500
-    }
-}
+/// The status for a handler's error (std.http.status): its `http_status()` when its type has one; for an enum (an
+/// inferred error set), the status of the `HttpError` variant of the same name; else 500.
+pub fn status_of(comptime E: type, e: &E) u16 { status.status_of(E, e) }
 
 // ---- requests ------------------------------------------------------------------------------------------------
 
@@ -196,9 +118,10 @@ pub const Request = struct {
     pub query_text: []u8,
     /// The whole body (a chunked one decoded).
     pub body: []u8,
-    params: [8]Param,
-    nparams: usize,
+    params: Params,
     alloc: Allocator,
+    stop: Consumer(u8),
+    peer_addr: ?net.SocketAddr,
 
     /// The method (`"GET"`).
     pub fn method(self: &Self) []u8 { self.head.method }
@@ -206,14 +129,12 @@ pub const Request = struct {
     /// The value of the first header field called `name` (any case).
     pub fn header(self: &Self, name: []u8) ?[]u8 { self.head.header(name) }
 
+    /// The address of the connection's other end (None if the socket could not say).  Behind a proxy on the same
+    /// machine (`tailscale serve`, Caddy) it is the proxy's, a loopback address; see `web.tailscale_login`.
+    pub fn peer(self: &Self) ?net.SocketAddr { self.peer_addr }
+
     /// The path segment the route's `{name}` (or `{*name}`) matched.
-    pub fn param(self: &Self, name: []u8) ?[]u8 {
-        for k in 0..self.nparams {
-            let p = self.params.get(k) ?? return None
-            if p.name == name { return Some(p.value) }
-        }
-        None
-    }
+    pub fn param(self: &Self, name: []u8) ?[]u8 { self.params.get(name) }
 
     /// The raw value of the first `name=value` pair of the query (`""` for a bare `name`), not percent-decoded.
     pub fn query(self: &Self, name: []u8) ?[]u8 {
@@ -250,8 +171,45 @@ pub const Request = struct {
         }
     }
 
+    /// `json`, strictly (`json.decode_strict`): a key `T` has no field for, or a missing `?T` key, is
+    /// `BadRequest` too.  A `??T` field (a merge patch's) may still be left out.
+    pub fn json_strict(self: &Self, comptime T: type) HttpError!T {
+        match json.decode_text_strict(T, self.alloc, self.body) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(HttpError.BadRequest),
+        }
+    }
+
     /// The allocator the server runs on (for what a handler builds).
     pub fn allocator(self: &Self) Allocator { self.alloc }
+
+    /// The server's shutdown, for a handler that waits (a long poll, a stream): `stop.wait_change(&mut sub)` ends
+    /// with `Cancelled` at once on SIGINT or SIGTERM, and `stop.closed()` is a `select` arm (with `let _ = stop.recv()`).  An SSE stream has it
+    /// built in (`Sse.wait`, and every `send` fails with `Stopping`).
+    pub fn stop(self: &Self) Stop { Cancel { c: self.stop } }
+}
+
+// The path parameters a route matched.
+const Params = struct {
+    list: [8]Param,
+    len: usize,
+
+    fn none() Params { Params { list: [Param { name: "", value: "" }] ** 8, len: 0 } }
+
+    fn push(self: &mut Self, name: []u8, value: []u8) bool {
+        if self.len >= MAX_PARAMS { return false }
+        self.list[self.len] = Param { name: name, value: value }
+        self.len +%= 1
+        true
+    }
+
+    fn get(self: &Self, name: []u8) ?[]u8 {
+        for k in 0..self.len {
+            let p = self.list.get(k) ?? return None
+            if p.name == name { return Some(p.value) }
+        }
+        None
+    }
 }
 
 // ---- responses -----------------------------------------------------------------------------------------------
@@ -272,6 +230,11 @@ pub const Response = struct {
     head_only: bool,
     broken: bool,
     typed: bool,
+    // The server's shutdown (`write` fails, `Sse` with `Stopping`, once it is sealed).
+    stop: Consumer(u8),
+    // The server's open streams (`Options.max_streams`); `streaming` holds one of them.
+    streams: &StreamSlots,
+    streaming: bool,
 
     /// Sets the status (200 unless set).
     pub fn status(self: &mut Self, code: u16) &mut Self {
@@ -324,19 +287,29 @@ pub const Response = struct {
         let etag: []u8 = &tag
         _ = self.header("ETag", etag)
         if req.header("if-none-match") is Some(want) and etag_listed(&e, want) {
-            _ = self.status(304)
-            self.body.clear()
-            return
+            return self.not_modified()
         }
         self.bytes(content_type_of(e.path), e.bytes)
     }
 
+    /// 304 Not Modified, with no body: the client's cached copy (its `If-None-Match` named this ETag) is current.
+    pub fn not_modified(self: &mut Self) void {
+        _ = self.status(304)
+        self.body.clear()
+    }
+
     /// Starts a chunked body of this `Content-Type` now (the head is sent): then `write` sends each piece as it
-    /// comes.  The server ends the body when the handler returns.
+    /// comes.  The server ends the body when the handler returns.  Past `Options.max_streams` the request is
+    /// turned away instead (see there) and this fails with `IoError.Os(EBUSY)`: return.
     pub fn stream(self: &mut Self, content_type: []u8) IoError!void {
         if self.phase != Phase.Pending { return Err(IoError.Os(EINVAL)) }
         if not self.typed { _ = self.header("Content-Type", content_type) }
         if self.broken { return Err(IoError.Os(EINVAL)) }
+        if not self.streams.take() {
+            self.turn_away(content_type == "text/event-stream")?
+            return Err(IoError.Os(EBUSY))
+        }
+        self.streaming = true
         self.phase = Phase.Streaming
         self.body.clear()
         let head = render_head(
@@ -351,9 +324,11 @@ pub const Response = struct {
         r
     }
 
-    /// Sends `data` as one chunk of a body `stream` started.
+    /// Sends `data` as one chunk of a body `stream` started.  Fails with `IoError.BrokenPipe` once the server is
+    /// stopping, so a stream that never looks at `req.stop()` still ends (and the shutdown does not wait on it).
     pub fn write(self: &mut Self, data: []u8) IoError!usize {
         if self.phase != Phase.Streaming { return Err(IoError.Os(EINVAL)) }
+        if stopped(&self.stop) { return Err(IoError.BrokenPipe) }
         if data.len == 0 or self.head_only { return Ok(data.len) }
         self.body.clear()
         if parse.push_hex(&mut self.body, data.len).is_err() { return Err(IoError.Os(ENOMEM)) }
@@ -376,7 +351,24 @@ pub const Response = struct {
         Ok(Sse { res: self })
     }
 
+    // The server's shutdown, as a `Stop`.
+    fn stop_signal(self: &Self) Stop { Cancel { c: self.stop } }
+
     // -- the server's side --
+
+    // Answers a stream past `Options.max_streams` at once and ends the response: an SSE stream gets 200 with
+    // `retry:` and no event (an `EventSource` gives up for good on any other status), anything else 503.
+    fn turn_away(self: &mut Self, sse: bool) IoError!void {
+        self.keep_alive = false
+        if sse {
+            self.body.clear()
+            if self.body.extend_from_slice(BUSY_SSE_BODY).is_err() { self.broken = true }
+        } else {
+            self.reset(503)
+            _ = self.header("Retry-After", BUSY_RETRY_AFTER)
+        }
+        self.finish()
+    }
 
     fn push_field(self: &mut Self, name: []u8, value: []u8) void {
         if self.fields.extend_from_slice(name).is_err() or
@@ -389,6 +381,10 @@ pub const Response = struct {
 
     // Answers a handler's error: its status and reason as text, unless the body was already under way.
     fn fail(self: &mut Self, code: u16) void {
+        if self.phase == Phase.Streaming and stopped(&self.stop) {
+            self.keep_alive = false  // a stream ended by the shutdown (`StreamError.Stopping`) ends cleanly
+            return
+        }
         if self.phase != Phase.Pending {
             self.keep_alive = false
             self.phase = Phase.Ended  // a chunked body never ended: the client sees a truncated message
@@ -423,7 +419,7 @@ pub const Response = struct {
                     self.keep_alive = false
                     self.phase = Phase.Ended
                     return self.conn.write_all(
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
                     )
                 }
                 self.phase = Phase.Ended
@@ -460,51 +456,152 @@ pub const Response = struct {
             head_only,
             broken,
             typed,
+            stop,
+            streams,
+            streaming,
         } = self
+        if streaming { streams.give_back() }
         fields.deinit()
         body.deinit()
     }
 }
 
 /// A Server-Sent Events stream (`res.sse()?`).  Each `send` is one event, on the wire at once.
+///
+/// A stream lives until its handler returns.  On shutdown (SIGINT, SIGTERM) every `send` and `wait` fails at once
+/// with `StreamError.Stopping`, so `?` ends the handler and the server never waits on an open stream:
+///
+///     fn live(app: &App, req: &http.Request, res: &mut http.Response) !void {
+///         var sse = res.sse()?
+///         var sub = app.count.subscribe()            // a `sync.Watch(u64)` in the server's state
+///         var n = sub.get()
+///         loop {
+///             sse.send_json("count", u64, &n)?
+///             n = sse.wait(&mut sub)?                 // the next change, or `Stopping`
+///         }
+///     }
 pub const Sse = struct {
     res: &mut Response,
 
     /// One event: `event: <name>` (none for an empty name) and `data` as `data:` lines (split at each LF).
-    /// A name with a CR or LF is `Err(Os(EINVAL))` and sends nothing.
-    pub fn send(self: &mut Self, event: []u8, data: []u8) IoError!void {
-        if mem.index_of(event, b'\n').is_some() or mem.index_of(event, b'\r').is_some() {
-            return Err(IoError.Os(EINVAL))
+    /// A name with a CR or LF is `Io(Os(EINVAL))` and sends nothing.
+    pub fn send(self: &mut Self, event: []u8, data: []u8) StreamError!void {
+        self.send_with_id("", event, data)
+    }
+
+    /// As `send`, with `id: <id>` first (none for an empty id): the browser's `EventSource` sends the last id it
+    /// saw as `Last-Event-ID` when it reconnects.  An id or a name with a CR or LF (or an id with a NUL) is
+    /// `Io(Os(EINVAL))` and sends nothing.
+    pub fn send_with_id(self: &mut Self, id: []u8, event: []u8, data: []u8) StreamError!void {
+        if has_line_break(event) or has_line_break(id) or mem.index_of(id, 0).is_some() {
+            return Err(StreamError.Io(IoError.Os(EINVAL)))
         }
         defer var ev = List(u8).init(self.res.alloc)
-        if format_event(&mut ev, event, data).is_err() { return Err(IoError.Os(ENOMEM)) }
-        _ = self.res.write(ev.as_slice())?
-        Ok()
+        if format_event(&mut ev, id, event, data).is_err() {
+            return Err(StreamError.Io(IoError.Os(ENOMEM)))
+        }
+        self.put(ev.as_slice())
+    }
+
+    /// Tells the client how long to wait before it reconnects after the stream ends (`retry: <ms>`).
+    pub fn retry(self: &mut Self, millis: u32) StreamError!void {
+        defer var ev = List(u8).init(self.res.alloc)
+        if ev.extend_from_slice("retry: ").is_err() or
+            parse.push_decimal(&mut ev, millis as usize).is_err() or
+            ev.extend_from_slice("\n\n").is_err() {
+            return Err(StreamError.Io(IoError.Os(ENOMEM)))
+        }
+        self.put(ev.as_slice())
     }
 
     /// One event whose data is `*v` as JSON.
-    pub fn send_json(self: &mut Self, event: []u8, comptime T: type, v: &T) IoError!void {
+    pub fn send_json(self: &mut Self, event: []u8, comptime T: type, v: &T) StreamError!void {
         defer var lw = ListWriter.init(self.res.alloc)
         var w = json.Writer.init(dyn io.Writer(&mut lw), json.Pretty.compact())
-        if json.encode(T, v, &mut w).is_err() { return Err(IoError.Os(EINVAL)) }
+        if json.encode(T, v, &mut w).is_err() { return Err(StreamError.Io(IoError.Os(EINVAL))) }
         self.send(event, lw.bytes())
     }
 
     /// A comment line (`: text`), which clients ignore: a keep-alive through proxies that close idle streams.
-    pub fn comment(self: &mut Self, text: []u8) IoError!void {
+    pub fn comment(self: &mut Self, text: []u8) StreamError!void {
         defer var ev = List(u8).init(self.res.alloc)
         if ev.extend_from_slice(": ").is_err() or
             ev.extend_from_slice(text).is_err() or
             ev.extend_from_slice("\n\n").is_err() {
-            return Err(IoError.Os(ENOMEM))
+            return Err(StreamError.Io(IoError.Os(ENOMEM)))
         }
-        _ = self.res.write(ev.as_slice())?
-        Ok()
+        self.put(ev.as_slice())
+    }
+
+    /// Waits for the next change of `sub` (a `sync.Watcher`: a `Watch`'s or a `Notify`'s) and returns its newest
+    /// value; `Stopping` at once when the server shuts down, `Closed` once the watch is closed.
+    pub fn wait(self: &mut Self, comptime T: type, sub: &mut Watcher(T)) StreamError!T {
+        match self.res.stop_signal().wait_change(sub) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(stream_error(e)),
+        }
+    }
+
+    /// As `wait`, giving up after `d` with None: the moment for a keep-alive `comment`.
+    pub fn wait_timeout(
+        self: &mut Self,
+        comptime T: type,
+        sub: &mut Watcher(T),
+        d: Duration,
+    ) StreamError!?T {
+        match self.res.stop_signal().wait_change_timeout(sub, d) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(stream_error(e)),
+        }
+    }
+
+    /// Whether the server is shutting down.
+    pub fn stopping(self: &Self) bool { stopped(&self.res.stop) }
+
+    fn put(self: &mut Self, bytes: []u8) StreamError!void {
+        if stopped(&self.res.stop) { return Err(StreamError.Stopping) }
+        match self.res.write(bytes) {
+            Ok(_) => Ok(),
+            Err(e) => Err(StreamError.Io(e)),
+        }
     }
 }
 
-// `event: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
-fn format_event(out: &mut List(u8), event: []u8, data: []u8) mem.AllocError!void {
+// A cancelled or ended wait (`sync.Cancel.wait_change`) as a stream's error.
+fn stream_error(e: WaitError) StreamError {
+    match e {
+        WaitError.Cancelled => StreamError.Stopping,
+        WaitError.Closed => StreamError.Closed,
+    }
+}
+
+/// Why a stream, or a wait for a change, ended early (`Sse`).
+pub const StreamError = enum {
+    /// The server is shutting down (SIGINT, SIGTERM, `Server.run`'s stop): return, and the connection closes.
+    Stopping,
+    /// The watched value was closed (`sync.Watch.seal`): nothing more will change.
+    Closed,
+    /// Writing to the client failed (it went away, or an event could not be built).
+    Io(IoError),
+
+    /// 503 for `Stopping` (a handler that had not started its response), 500 otherwise.
+    pub fn http_status(self: &Self) u16 {
+        match *self {
+            StreamError.Stopping => 503,
+            _ => 500,
+        }
+    }
+}
+
+fn has_line_break(s: []u8) bool { line_break(s).is_some() }
+
+// `id: id\nevent: name\ndata: line\n...\n\n` (a CR in the data is a line end too, as an SSE parser reads it).
+fn format_event(out: &mut List(u8), id: []u8, event: []u8, data: []u8) mem.AllocError!void {
+    if id.len > 0 {
+        out.extend_from_slice("id: ")?
+        out.extend_from_slice(id)?
+        out.push(b'\n')?
+    }
     if event.len > 0 {
         out.extend_from_slice("event: ")?
         out.extend_from_slice(event)?
@@ -534,6 +631,9 @@ fn line_break(s: []u8) ?usize {
 }
 
 const EINVAL: i32 = 22
+
+// Device or resource busy (the same on Linux and macOS): a stream past `Options.max_streams`.
+const EBUSY: i32 = 16
 const ENOMEM: i32 = 12
 
 fn valid_field(name: []u8, value: []u8) bool { parse.valid_field(name, value) }
@@ -560,6 +660,19 @@ fn render_head(
     Ok(out)
 }
 
+// Whether the rendered `Name: value\r\n` lines `fields` carry a field called `name` (lower case).
+fn has_field(fields: []u8, name: []u8) bool {
+    var rest = fields
+    loop {
+        if rest.len == 0 { return false }
+        let eol = mem.index_of_slice(u8, rest, "\r\n") ?? rest.len
+        let line = rest.slice(0, eol) ?? ""
+        let colon = mem.index_of(line, b':') ?? line.len
+        if parse.eq_ignore_case(line.slice(0, colon) ?? "", name) { return true }
+        rest = rest.slice(eol +% 2, rest.len) ?? ""
+    }
+}
+
 fn render_into(
     out: &mut List(u8),
     code: u16,
@@ -573,6 +686,10 @@ fn render_into(
     out.extend_from_slice(reason(code))?
     out.extend_from_slice("\r\n")?
     out.extend_from_slice(fields)?
+    // Every answer forbids type sniffing, unless the handler set the field itself.
+    if not has_field(fields, "x-content-type-options") {
+        out.extend_from_slice("X-Content-Type-Options: nosniff\r\n")?
+    }
     let no_body = code < 200 or code == 204 or code == 304
     if not no_body {
         match length {
@@ -632,83 +749,63 @@ pub fn Route(comptime H: type) type {
         pub method: []u8,
         pub pattern: []u8,
         pub handler: H,
+        /// The most body bytes this route takes; None: the server's limit (`Options.limits.body`).
+        pub body_limit: ?usize,
+        /// Whether a write from another site's page is refused (403) on this route: true unless `cross_origin()`.
+        pub checks_origin: bool,
+
+        const Self = @This()
+
+        /// This route takes bodies up to `n` bytes instead of the server's limit (1 MiB unless its `Options` say
+        /// otherwise); a bigger one is 413 before it is read: `http.post("/upload", upload).max_body(16 * mem.MiB)`.
+        /// `max_body(0)`: the route takes no body at all.
+        pub fn max_body(self: Self, n: usize) Self {
+            Self {
+                method: self.method,
+                pattern: self.pattern,
+                handler: self.handler,
+                body_limit: Some(n),
+                checks_origin: self.checks_origin
+            }
+        }
+
+        /// This route takes writes from other sites' pages too: a webhook, a public API with its own
+        /// authentication.  `http.post("/hooks/github", github_hook).cross_origin()`.  Every other route refuses a
+        /// POST, PUT, PATCH or DELETE that a browser says another site sent (`Options.check_origin`).
+        pub fn cross_origin(self: Self) Self {
+            Self {
+                method: self.method,
+                pattern: self.pattern,
+                handler: self.handler,
+                body_limit: self.body_limit,
+                checks_origin: false
+            }
+        }
     }
 }
 
-/// A route for `method` (checked at compile time: the pattern's shape and the handler's parameters).
+/// A route for `method` (checked at compile time: the pattern's shape and the handler's parameters).  The handler
+/// is a function, or a value of a struct type whose `serve(comptime S: type, state: &S, req, res)` is generic in the
+/// server's state: a library route that finds its part of any app's state (`web.Push(A).routes`).
 pub fn route(
     comptime H: type,
     comptime method: []u8,
     comptime pattern: []u8,
     comptime handler: H,
 ) Route(H) {
-    comptime check_pattern(pattern)
+    comptime path_check.check(pattern, MAX_PARAMS)
     comptime check_handler(H, pattern)
-    Route(H) { method: method, pattern: pattern, handler: handler }
-}
-
-// What is wrong with a route pattern.
-const PatternProblem = enum { Fine, NoSlash, Unclosed, NotSegment, RestNotLast, TooMany }
-
-fn pattern_problem(pattern: []u8) PatternProblem {
-    if *(pattern.get(0) ?? return PatternProblem.NoSlash) != b'/' { return PatternProblem.NoSlash }
-    var params: usize = 0
-    var k: usize = 0
-    while k < pattern.len {
-        if *(pattern.get(k) ?? break) == b'{' {
-            let rest = pattern.slice(k, pattern.len) ?? ""
-            let close = mem.index_of(rest, b'}') ?? return PatternProblem.Unclosed
-            let after = k +% close +% 1
-            let before_ok = k > 0 and *(pattern.get(k -% 1) ?? &0) == b'/'
-            let after_ok = after == pattern.len or *(pattern.get(after) ?? &0) == b'/'
-            if not before_ok or not after_ok or close < 2 { return PatternProblem.NotSegment }
-            if *(pattern.get(k +% 1) ?? &0) == b'*' and after != pattern.len {
-                return PatternProblem.RestNotLast
-            }
-            params +%= 1
-            k = after
-        } else {
-            k +%= 1
-        }
-    }
-    if params > MAX_PARAMS { PatternProblem.TooMany } else { PatternProblem.Fine }
-}
-
-fn check_pattern(comptime pattern: []u8) void {
-    const why = pattern_problem(pattern)
-    comptime if why == PatternProblem.NoSlash {
-        @compile_error(
-            text.fmt(
-                "std.http: the route `{}` does not start with `/`.  help: write \"/{}\"",
-                (pattern, pattern),
-            ),
-        )
-    }
-    comptime if why == PatternProblem.Unclosed {
-        @compile_error(text.fmt("std.http: `{{` without `}}` in the route `{}`", (pattern,)))
-    }
-    comptime if why == PatternProblem.NotSegment {
-        @compile_error(
-            text.fmt(
-                "std.http: a `{{name}}` is a whole path segment in `{}`.  help: `/a/{{name}}/b`",
-                (pattern,),
-            ),
-        )
-    }
-    comptime if why == PatternProblem.RestNotLast {
-        @compile_error(
-            text.fmt(
-                "std.http: `{{*name}}` (the rest of the path) must end the route `{}`",
-                (pattern,),
-            ),
-        )
-    }
-    comptime if why == PatternProblem.TooMany {
-        @compile_error(text.fmt("std.http: more than 8 `{{name}}` segments in `{}`", (pattern,)))
+    Route(H) {
+        method: method,
+        pattern: pattern,
+        handler: handler,
+        body_limit: None,
+        checks_origin: true
     }
 }
 
 fn check_handler(comptime H: type, comptime pattern: []u8) void {
+    comptime if H.kind_of == .Struct { return }
     const n = H.params.fields.len
     comptime if n != 2 and n != 3 {
         @compile_error(
@@ -721,8 +818,8 @@ fn check_handler(comptime H: type, comptime pattern: []u8) void {
 }
 
 // Does `path` match `pattern`?  Fills `req`'s parameters on a match.
-fn match_path(pattern: []u8, path: []u8, req: &mut Request) bool {
-    req.nparams = 0
+fn match_path(pattern: []u8, path: []u8, params: &mut Params) bool {
+    params.len = 0
     var p = pattern
     var s = path
     loop {
@@ -735,13 +832,13 @@ fn match_path(pattern: []u8, path: []u8, req: &mut Request) bool {
         let pend = mem.index_of(p, b'/') ?? p.len
         let seg = p.slice(0, pend) ?? ""
         if seg.len >= 3 and *(seg.get(0) ?? &0) == b'{' and *(seg.get(1) ?? &0) == b'*' {
-            if not push_param(req, seg.slice(2, seg.len -% 1) ?? "", s) { return false }
+            if not params.push(seg.slice(2, seg.len -% 1) ?? "", s) { return false }
             return true
         }
         let send = mem.index_of(s, b'/') ?? s.len
         let got = s.slice(0, send) ?? ""
         if seg.len >= 2 and *(seg.get(0) ?? &0) == b'{' {
-            if got.len == 0 or not push_param(req, seg.slice(1, seg.len -% 1) ?? "", got) {
+            if got.len == 0 or not params.push(seg.slice(1, seg.len -% 1) ?? "", got) {
                 return false
             }
         } else if seg != got {
@@ -752,19 +849,62 @@ fn match_path(pattern: []u8, path: []u8, req: &mut Request) bool {
     }
 }
 
-fn push_param(req: &mut Request, name: []u8, value: []u8) bool {
-    if req.nparams >= MAX_PARAMS { return false }
-    req.params[req.nparams] = Param { name: name, value: value }
-    req.nparams +%= 1
-    true
-}
-
 fn method_matches(route_method: []u8, method: []u8) bool {
     route_method == "*" or route_method == method or (route_method == "GET" and method == "HEAD")
 }
 
 /// The handler's own state when there is none (`http.serve`).
 pub const NoState = struct {}
+
+// A route tuple may hold another route tuple (`web.Push(Login).routes(..)` is four routes): every walk over the
+// routes below goes into a nested tuple where it stands, so the order is the one written.
+fn is_routes(comptime T: type) bool { T.kind_of == .Tuple }
+
+// The largest body the server or any route takes: what a request head may announce.
+fn widest_body(comptime R: type, comptime routes: R, server_limit: usize) usize {
+    var most = server_limit
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        comptime if is_routes(@type_of(r)) {
+            most = widest_body(@type_of(r), r, most)
+        } else {
+            if r.body_limit is Some(n) and n > most { most = n }
+        }
+    }
+    most
+}
+
+// The body limit of the route a request goes to (the first that matches, as `dispatch` picks), else the server's.
+fn body_limit_of(comptime R: type, comptime routes: R, head: &Head, server_limit: usize) usize {
+    let target = head.target
+    let path = target.slice(0, mem.index_of(target, b'?') ?? target.len) ?? ""
+    var scratch = Params.none()
+    matched_limit(R, routes, head.method, path, &mut scratch, server_limit) ?? server_limit
+}
+
+// `body_limit_of` for the routes of `R`: Some(limit) of the first route that takes the request.
+fn matched_limit(
+    comptime R: type,
+    comptime routes: R,
+    method: []u8,
+    path: []u8,
+    scratch: &mut Params,
+    server_limit: usize,
+) ?usize {
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        comptime if is_routes(@type_of(r)) {
+            if matched_limit(@type_of(r), r, method, path, scratch, server_limit) is Some(n) {
+                return Some(n)
+            }
+        } else {
+            if match_path(r.pattern, path, scratch) and method_matches(r.method, method) {
+                return Some(r.body_limit ?? server_limit)
+            }
+        }
+    }
+    None
+}
 
 /// The one `NoState` value (a fieldless struct is built only by its own module).
 pub fn no_state() NoState {
@@ -779,12 +919,17 @@ fn run_handler(
     req: &Request,
     res: &mut Response,
 ) void {
-    const n = H.params.fields.len
-    let r = comptime if n == 2 { h(req, res) } else { h(state, req, res) }
-    if r is Err(e) { res.fail(status_of(&e)) }
+    comptime if H.kind_of == .Struct {
+        if H.serve(S, state, req, res) is Err(e) { res.fail(status_of(&e)) }
+    } else {
+        const n = H.params.fields.len
+        let r = comptime if n == 2 { h(req, res) } else { h(state, req, res) }
+        if r is Err(e) { res.fail(status_of(&e)) }
+    }
 }
 
-// Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.
+// Runs the first route that matches; 405 (with `Allow`) when only the method is wrong, else 404.  The request
+// guard first (std.http.options): 421 for a Host the server does not answer to, 403 for a cross-origin write.
 fn dispatch(
     comptime S: type,
     state: &S,
@@ -792,33 +937,99 @@ fn dispatch(
     comptime routes: R,
     req: &mut Request,
     res: &mut Response,
+    opts: &Options,
+    guard: &Guard,
 ) void {
-    var path_hit = false
+    let host = req.head.header("host")
+    if not options.host_allowed(opts, host) {
+        guard.refused_host(host ?? "", opts.host_lists_full)
+        res.reset(421)
+        return
+    }
+    if takes(R, routes, Some(req.head.method), req.path) {
+        _ = run_first(S, state, R, routes, req, res, opts)
+    } else if takes(R, routes, None, req.path) {
+        defer var allow = List(u8).init(res.alloc)
+        allowed_methods(R, routes, req, &mut allow)
+        res.reset(405)
+        _ = res.header("Allow", allow.as_slice())
+    } else {
+        res.reset(404)
+    }
+}
+
+// Whether a route of `R` takes a request for `method` (None: any method) and `path`.
+fn takes(comptime R: type, comptime routes: R, method: ?[]u8, path: []u8) bool {
+    var scratch = Params.none()
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if match_path(r.pattern, req.path, req) {
-            path_hit = true
-            if method_matches(r.method, req.head.method) {
+        comptime if is_routes(@type_of(r)) {
+            if takes(@type_of(r), r, method, path) { return true }
+        } else {
+            let method_ok = match method {
+                Some(m) => method_matches(r.method, m),
+                None => true,
+            }
+            if method_ok and match_path(r.pattern, path, &mut scratch) { return true }
+        }
+    }
+    false
+}
+
+// Runs the first route of `R` that matches the path and the method; whether one ran.
+fn run_first(
+    comptime S: type,
+    state: &S,
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    res: &mut Response,
+    opts: &Options,
+) bool {
+    comptime for f in R.fields {
+        const r = @field(routes, f.name)
+        comptime if is_routes(@type_of(r)) {
+            // Into the nested tuple only when a route of it takes the request, and no further: the call lends
+            // `req` and `res`, which a state holding references would keep borrowed for the next iteration.
+            if takes(@type_of(r), r, Some(req.head.method), req.path) {
+                return run_first(S, state, @type_of(r), r, req, res, opts)
+            }
+        } else {
+            if match_path(r.pattern, req.path, &mut req.params) and
+                method_matches(r.method, req.head.method) {
+                if r.checks_origin and
+                    opts.check_origin and
+                    options.is_cross_origin_write(&req.head) {
+                    res.reset(403)
+                    return true
+                }
                 run_handler(S, state, @type_of(r.handler), r.handler, req, res)
-                return
+                return true
             }
         }
     }
-    if not path_hit {
-        res.reset(404)
-        return
-    }
-    defer var allow = List(u8).init(res.alloc)
+    false
+}
+
+// The `Allow` list: the methods of the routes of `R` whose pattern matches the path.
+fn allowed_methods(
+    comptime R: type,
+    comptime routes: R,
+    req: &mut Request,
+    allow: &mut List(u8),
+) void {
     comptime for f in R.fields {
         const r = @field(routes, f.name)
-        if match_path(r.pattern, req.path, req) {
-            if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
-            _ = allow.extend_from_slice(r.method)
-            if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+        comptime if is_routes(@type_of(r)) {
+            allowed_methods(@type_of(r), r, req, allow)
+        } else {
+            if match_path(r.pattern, req.path, &mut req.params) {
+                if allow.len() > 0 { _ = allow.extend_from_slice(", ") }
+                _ = allow.extend_from_slice(r.method)
+                if r.method == "GET" { _ = allow.extend_from_slice(", HEAD") }
+            }
         }
     }
-    res.reset(405)
-    _ = res.header("Allow", allow.as_slice())
 }
 
 // ---- connections ---------------------------------------------------------------------------------------------
@@ -868,11 +1079,13 @@ pub const Server = linear struct {
         let stop = stop_all.consumer()
         let background = fiber.spawn(CONN_STACK, fn |task, state, stop| () {
             var t = task
-            t(state, Stop { c: stop })
+            t(state, Cancel { c: stop })
         })
         var conns = List(JoinHandle(void)).init(self.alloc)
         let opts = self.options
         let alloc = self.alloc
+        let streams = StreamSlots.init(opts.max_streams)
+        let guard = Guard.init()
         loop {
             match fiber.select(Listener, &self.listener, Signal, stops) {
                 Ok(.Readable) => {
@@ -881,8 +1094,23 @@ pub const Server = linear struct {
                         Err(_) => continue,
                     }
                     reap(&mut conns)
-                    let serve = fn |state, accepted, stop, &opts, alloc| () {
-                        serve_conn(S, state, R, routes, accepted, &stop, &opts, alloc)
+                    if conns.len() >= opts.max_connections {
+                        turn_away(accepted)
+                        continue
+                    }
+                    let serve = fn |state, accepted, stop, &opts, &streams, &guard, alloc| () {
+                        serve_conn(
+                            S,
+                            state,
+                            R,
+                            routes,
+                            accepted,
+                            &stop,
+                            &opts,
+                            &streams,
+                            &guard,
+                            alloc,
+                        )
                     }
                     // (bound first: matching on the call directly trips the generic linear pre-check; lane charmc-comptime-fn-diags)
                     let spawned = fiber.spawn(CONN_STACK, serve)
@@ -908,6 +1136,8 @@ pub const Server = linear struct {
         let rest = for h in conns.drain() { h.join() }
         rest.free_empty()
         stop_all.deinit()
+        streams.deinit()
+        guard.deinit()
     }
 
     pub fn deinit(self: Self) void {
@@ -916,21 +1146,11 @@ pub const Server = linear struct {
     }
 }
 
-/// What a background task (`Server.run_with_task`, `http.serve_with_task`) sees of the server's shutdown.
-pub const Stop = struct {
-    c: Consumer(u8),
-
-    /// Waits `d`; false (at once, not after `d`) when the server is stopping: `while stop.sleep(d) { .. }`.
-    pub fn sleep(self: &Self, d: Duration) bool {
-        self.c.recv_timeout(d) is Err(RecvError.TimedOut)
-    }
-
-    /// Whether the server is stopping.
-    pub fn stopping(self: &Self) bool { stopped(&self.c) }
-
-    /// Waits until the server stops.
-    pub fn wait(self: &Self) void { let _ = self.c.recv() }
-}
+/// The server's shutdown, as a background task (`Server.run_with_task`, `http.serve_with_task`) or a handler
+/// (`req.stop()`) sees it: a `sync.Cancel`, cancelled when the server stops.  `stop.sleep(d)`, `stop.wait()`,
+/// `stop.is_cancelled()`, `stop.closed()` as a `select` arm (beside `let _ = stop.recv()`), and a long poll's `req.stop().wait_change(&mut sub)?`
+/// (`Cancelled`, a 503 before the response started).
+pub const Stop = Cancel
 
 /// The task of a server without one (`NoTask(S).run`).
 pub fn NoTask(comptime S: type) type {
@@ -977,15 +1197,21 @@ fn serve_conn(
     c: Conn,
     stop: &Consumer(u8),
     opts: &Options,
+    streams: &StreamSlots,
+    guard: &Guard,
     alloc: Allocator,
 ) void {
     defer var conn = c
     conn.set_timeout(Some(opts.read_timeout))
+    let peer = conn.peer_addr().ok()
     defer var buf = List(u8).init(alloc)
     defer var decoded = List(u8).init(alloc)
+    // A head may announce the largest body of any route; `read_request` holds each to its own route's limit.
+    var wide = opts.limits
+    wide.body = widest_body(R, routes, opts.limits.body)
     loop {
         if buf.len() == 0 and not wait_request(&mut conn, stop, opts) { return }
-        let got = read_request(&mut conn, &mut buf, &mut decoded, &opts.limits)
+        let got = read_request(R, routes, &mut conn, &mut buf, &mut decoded, &wide, opts)
         let (head_len, used) = match got {
             Got.Request(h, u) => (h, u),
             Got.Reject(code) => {
@@ -1000,12 +1226,16 @@ fn serve_conn(
             R,
             routes,
             &mut conn,
+            peer,
             &buf,
             &decoded,
             head_len,
             used,
             stop,
-            &opts.limits,
+            &wide,
+            opts,
+            streams,
+            guard,
             alloc,
         )
         if not keep { return }
@@ -1020,12 +1250,16 @@ fn exchange(
     comptime R: type,
     comptime routes: R,
     conn: &mut Conn,
+    peer: ?net.SocketAddr,
     buf: &List(u8),
     decoded: &List(u8),
     head_len: usize,
     used: usize,
     stop: &Consumer(u8),
     lim: &Limits,
+    opts: &Options,
+    streams: &StreamSlots,
+    guard: &Guard,
     alloc: Allocator,
 ) bool {
     let bytes = buf.as_slice()
@@ -1052,9 +1286,10 @@ fn exchange(
         path: path,
         query_text: query_text,
         body: body,
-        params: [Param { name: "", value: "" }] ** 8,
-        nparams: 0,
-        alloc: alloc
+        params: Params.none(),
+        alloc: alloc,
+        stop: *stop,
+        peer_addr: peer
     }
     var res = Response {
         conn: conn,
@@ -1066,9 +1301,12 @@ fn exchange(
         keep_alive: keep_alive,
         head_only: head_only,
         broken: false,
-        typed: false
+        typed: false,
+        stop: *stop,
+        streams: streams,
+        streaming: false
     }
-    dispatch(S, state, R, routes, &mut req, &mut res)
+    dispatch(S, state, R, routes, &mut req, &mut res, opts, guard)
     let sent = res.finish().is_ok()
     let keep = sent and res.keep_alive and used > 0
     res.deinit()
@@ -1084,20 +1322,31 @@ fn wait_request(conn: &mut Conn, stop: &Consumer(u8), opts: &Options) bool {
     }
 }
 
-// Reads one whole request into `buf` (which may already hold the start of it, pipelined).
-fn read_request(conn: &mut Conn, buf: &mut List(u8), decoded: &mut List(u8), lim: &Limits) Got {
+// Reads one whole request into `buf` (which may already hold the start of it, pipelined), the head within
+// `opts.head_timeout`.  `lim.body` is the widest body of any route; the request's own route allows `body_limit_of`
+// (`opts.limits.body` when the route sets none).
+fn read_request(
+    comptime R: type,
+    comptime routes: R,
+    conn: &mut Conn,
+    buf: &mut List(u8),
+    decoded: &mut List(u8),
+    lim: &Limits,
+    opts: &Options,
+) Got {
     // the head
+    let head_start = fiber.now()
     var fresh = true  // `buf` changed since the last parse: parse at once (pipelined bytes may hold a whole head)
     // The longest head under the limits: past it with no end in sight the parse is forced, and rejects.
     let head_max = lim.request_line +% lim.header_bytes +% 4
-    let (head_len, kind, expect) = loop {
+    let (head_len, kind, expect, body_max) = loop {
         if fresh {
             match parse.parse_head(buf.as_slice(), lim) {
                 Parsed.Done(h) => {
                     let Some(expect) = expectation(&h) else {
                         return Got.Reject(STATUS_EXPECTATION_FAILED)
                     }
-                    break (h.len, h.body, expect)
+                    break (h.len, h.body, expect, body_limit_of(R, routes, &h, opts.limits.body))
                 },
                 Parsed.Reject(code) => return Got.Reject(code),
                 Parsed.Incomplete => {
@@ -1105,15 +1354,23 @@ fn read_request(conn: &mut Conn, buf: &mut List(u8), decoded: &mut List(u8), lim
                 },
             }
         }
+        let Some(left) = head_time_left(head_start, opts) else {
+            return Got.Reject(STATUS_REQUEST_TIMEOUT)
+        }
+        // the head's deadline comes before the next byte's: a read that ends without bytes is a 408
+        let by_deadline = left.lt(&opts.read_timeout)
+        conn.set_timeout(Some(if by_deadline { left } else { opts.read_timeout }))
         match read_more(conn, buf) {
             // a read with no line end cannot finish a head: parse again only once one comes, or past the limit
             Some(new_bytes) => { fresh = new_bytes or buf.len() > head_max },
-            None => return Got.Gone,
+            None => return if by_deadline { Got.Reject(STATUS_REQUEST_TIMEOUT) } else { Got.Gone },
         }
     }
+    conn.set_timeout(Some(opts.read_timeout))
     // the body
     match kind {
         BodyKind.Length(n) => {
+            if n > body_max { return Got.Reject(parse.STATUS_BODY_TOO_LARGE) }
             let want = head_len +% n
             if buf.len() < want and expect and not send_continue(conn) { return Got.Gone }
             while buf.len() < want {
@@ -1123,10 +1380,12 @@ fn read_request(conn: &mut Conn, buf: &mut List(u8), decoded: &mut List(u8), lim
         },
         BodyKind.Chunked => {
             if expect and not send_continue(conn) { return Got.Gone }
+            var route_lim = *lim
+            route_lim.body = body_max
             var scan = ChunkScan.init()
             loop {
                 let body = buf.as_slice().slice(head_len, buf.len()) ?? ""
-                match scan.scan(body, lim) {
+                match scan.scan(body, &route_lim) {
                     Chunked.Done(m) => {
                         decoded.clear()
                         var sink = parse.Collect { out: decoded, ok: true }
@@ -1154,6 +1413,31 @@ fn expectation(h: &Head) ?bool {
 
 const STATUS_EXPECTATION_FAILED: u16 = 417
 
+const STATUS_REQUEST_TIMEOUT: u16 = 408
+
+// What is left of `opts.head_timeout` for a head begun at `start`; None once it is spent.  Off a scheduler (no
+// clock) the head has no deadline.
+fn head_time_left(start: ?Instant, opts: &Options) ?Duration {
+    let (Some(t0), Some(now)) = (start, fiber.now()) else { return Some(opts.head_timeout) }
+    let left = opts.head_timeout.checked_sub(now.saturating_since(t0)) ?? return None
+    if left.is_zero() { None } else { Some(left) }
+}
+
+// Answers a connection past `Options.max_connections` and closes it.  What the client already sent is read first
+// (without waiting), so the close does not reset the connection before the client reads the 503.
+fn turn_away(c: Conn) void {
+    var conn = c
+    conn.set_timeout(Some(Duration.ZERO))
+    var drain: [4096]u8 = [0u8] ** 4096
+    let _ = conn.read(&mut drain)
+    conn.set_timeout(Some(TURN_AWAY_WRITE_TIMEOUT))
+    let _ = conn.write_all(BUSY_RESPONSE)
+    conn.close()
+}
+
+// The longest a turned-away connection may take to accept its 503: the accept loop waits on it.
+const TURN_AWAY_WRITE_TIMEOUT: Duration = Duration.from_millis(100)
+
 fn send_continue(conn: &mut Conn) bool { conn.write_all("HTTP/1.1 100 Continue\r\n\r\n").is_ok() }
 
 // Reads what the socket has into `buf`: Some(whether a line feed came), None at the end of the stream, an error, a
@@ -1171,7 +1455,7 @@ fn read_more(conn: &mut Conn, buf: &mut List(u8)) ?bool {
 // Answers a rejected request and gives up on the connection.
 fn reject(conn: &mut Conn, code: u16) IoError!void {
     conn.print(
-        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         code,
         reason(code),
     )
@@ -1179,11 +1463,14 @@ fn reject(conn: &mut Conn, code: u16) IoError!void {
 
 fn sse_lines_test(gpa: &heap.Gpa) !void {
     defer var out = List(u8).init(gpa.allocator())
-    format_event(&mut out, "tick", "a\nb")?
+    format_event(&mut out, "", "tick", "a\nb")?
     testing.expect(out.as_slice() == "event: tick\ndata: a\ndata: b\n\n")?
     out.clear()
-    format_event(&mut out, "", "")?
+    format_event(&mut out, "", "", "")?
     testing.expect(out.as_slice() == "data: \n\n")?
+    out.clear()
+    format_event(&mut out, "7", "", "x")?
+    testing.expect(out.as_slice() == "id: 7\ndata: x\n\n")?
     Ok()
 }
 
@@ -1198,11 +1485,10 @@ test "SSE events: a data line per line, a named event, a blank line after" {
     }
 }
 
-test "route patterns: what a pattern may be" {
-    testing.expect(pattern_problem("/todos/{id}") == PatternProblem.Fine)?
-    testing.expect(pattern_problem("/files/{*rest}") == PatternProblem.Fine)?
-    testing.expect(pattern_problem("todos") == PatternProblem.NoSlash)?
-    testing.expect(pattern_problem("/todos/{id") == PatternProblem.Unclosed)?
-    testing.expect(pattern_problem("/a{id}") == PatternProblem.NotSegment)?
-    testing.expect(pattern_problem("/{*rest}/x") == PatternProblem.RestNotLast)?
+test "each HttpError has its status" {
+    testing.expect(HttpError.UnsupportedMediaType.http_status() == 415)?
+    testing.expect(
+        HttpError.PayloadTooLarge.http_status() == 413 and
+            HttpError.Unavailable.http_status() == 503,
+    )?
 }

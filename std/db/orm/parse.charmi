@@ -1,0 +1,259 @@
+// std.db.orm.parse: the compile-time SQL front end of std.db.orm's statement macros (docs/std/30-typed-sql.md).
+//
+// It reads the tokens of `db.query { .. }`, checks every name, type and clause against the schema, works out
+// the type of every result column and `$parameter`, and renders the statement once, with quoted names and
+// numbered placeholders.  Nothing here runs in the program: the macro splices the rendered SQL in as a string
+// constant beside a typed binder and row decoder (std/db/orm.charmi), so no SQL is built or parsed at run time
+// and no value can be spliced into the text.
+//
+// The grammar is SQLite's, as much of it as an application needs:
+//
+//     statement := [WITH [RECURSIVE] cte, ..] (select | insert | update | delete)
+//     select    := core ((UNION [ALL] | INTERSECT | EXCEPT) core)* [ORDER BY ..] [LIMIT e [OFFSET e]]
+//     core      := SELECT [DISTINCT] items [FROM from] [WHERE e] [GROUP BY e, ..] [HAVING e]
+//     from      := item (, item | [LEFT|INNER|CROSS] JOIN item [ON e])*
+//     item      := table [[AS] a] | ( select ) [[AS] a] | json_each(e) [[AS] a]
+//     insert    := INSERT [OR ..] INTO t [(cols)] (VALUES (..), .. | select | DEFAULT VALUES)
+//                  [ON CONFLICT [(cols)] DO (NOTHING | UPDATE SET c = e, .. [WHERE e])] [RETURNING items]
+//     update    := UPDATE [OR ..] t SET c = e, .. [WHERE e] [RETURNING items]
+//     delete    := DELETE FROM t [WHERE e] [RETURNING items]
+//
+// Expressions: literals, `$name` / `$a.b` / `$( expr )` parameters, columns, the operators, CASE, CAST,
+// EXISTS, IN (list or subquery), BETWEEN, LIKE, IS [NOT], COLLATE, scalar subqueries, and the functions of
+// `FUNCS` (aggregates with DISTINCT and FILTER (WHERE ..)).  In a SET, `$p ?? e` is the partial update:
+// `$p` is a `?T`, None keeps `e`.
+
+import std.db.orm.core
+import std.db.orm.core.Entry
+import std.db.orm.core.Kind
+import std.db.orm.core.Out
+import std.db.orm.core.Param
+import std.db.orm.core.Parser
+import std.db.orm.core.Schema
+import std.db.orm.core.Tk
+import std.db.orm.core.Tok
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.Verb
+import std.db.orm.core.add_col
+import std.db.orm.core.add_rel
+import std.db.orm.core.at_word
+import std.db.orm.core.cat
+import std.db.orm.core.describe_tok
+import std.db.orm.core.did_you_mean
+import std.db.orm.core.eat
+import std.db.orm.core.emit
+import std.db.orm.core.expect_close
+import std.db.orm.core.expect_word
+import std.db.orm.core.fail
+import std.db.orm.core.is_clause
+import std.db.orm.core.is_punct
+import std.db.orm.core.is_word
+import std.db.orm.core.kind_name
+import std.db.orm.core.nullable_of
+import std.db.orm.core.number_sql
+import std.db.orm.core.quoted
+import std.db.orm.core.same_name
+import std.db.orm.core.scalar
+import std.db.orm.core.sql_string
+import std.db.orm.core.tok
+import std.db.orm.core.tok_at
+import std.db.orm.parse.select.select_stmt
+import std.db.orm.parse.select.with_clause
+import std.db.orm.parse.types.compatible
+import std.db.orm.parse.write.delete_stmt
+import std.db.orm.parse.write.insert_stmt
+import std.db.orm.parse.write.update_stmt
+import std.mem
+import std.meta.text
+import std.testing
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+/// The statement `q`, read and checked against `schema`: the rendered SQL is `p.sql`, the result columns
+/// `p.outs[p.result_first ..][.. p.result_count]`, the parameters `p.params[.. p.nparams]`.
+pub fn statement(schema: Schema, q: Tokens) Parser {
+    {
+        var p = core.parser(schema, q)
+        read_statement(&mut p)
+        let end = tok(&p)
+        if end.k != Tk.End {
+            fail(
+                end.span,
+                cat("unexpected ", describe_tok(end), " at the end of the statement"),
+                "remove it, or start a new statement",
+            )
+        }
+        check_params(&p)
+        check_result_names(&p)
+        p
+    }
+}
+
+/// The SELECT of view `t` of `schema`, checked against the view's struct: its rendered SQL.
+pub fn view_sql(schema: Schema, t: usize) []u8 {
+    {
+        let tb = schema.tables[t]
+        var p = core.parser(schema, tb.query)
+        let r = select_stmt(&mut p)
+        let end = tok(&p)
+        if end.k != Tk.End {
+            fail(end.span, cat("unexpected ", describe_tok(end), " at the end of the view"), "")
+        }
+        if p.nparams > 0 {
+            fail(
+                p.params[0].span,
+                "a view has no parameters",
+                "write the value itself, or filter the view in the query that reads it",
+            )
+        }
+        check_view(&p, t, r.0, r.1)
+        p.sql
+    }
+}
+
+fn read_statement(p: &mut Parser) {
+    if at_word(p, "WITH") { with_clause(p) }
+    let t = tok(p)
+    if is_word(t, "SELECT") {
+        let r = select_stmt(p)
+        p.result_first = r.0
+        p.result_count = r.1
+    } else if is_word(t, "INSERT") or is_word(t, "REPLACE") {
+        insert_stmt(p)
+    } else if is_word(t, "UPDATE") {
+        update_stmt(p)
+    } else if is_word(t, "DELETE") {
+        delete_stmt(p)
+    } else {
+        fail(
+            t.span,
+            text.concat("expected SELECT, INSERT, UPDATE or DELETE, found ", describe_tok(t)),
+            "start the statement with its verb",
+        )
+    }
+}
+
+/// Every parameter has a type, from its context.
+fn check_params(p: &Parser) {
+    for i in 0..p.nparams {
+        if p.params[i].ty.kind == Kind.Any {
+            fail(
+                p.params[i].span,
+                "the type of this parameter is not known",
+                "compare it with a column (`col = $x`), or give it one: `CAST($x AS INTEGER)`",
+            )
+        }
+    }
+}
+
+/// The result columns are the row's fields: each needs a name, and one name is one field.
+fn check_result_names(p: &Parser) {
+    for i in p.result_first..p.result_first + p.result_count {
+        let o = p.outs[i]
+        if o.name.len == 0 {
+            fail(o.span, "this result column has no name", "name it: `.. AS name`")
+        }
+        for j in p.result_first..i {
+            if same_name(p.outs[j].name, o.name) {
+                fail(
+                    o.span,
+                    cat("two result columns are named `", o.name, "`"),
+                    "rename one with `AS other_name`",
+                )
+            }
+        }
+    }
+}
+
+/// A view's SELECT gives each field of the view's struct, with a type the field can hold.
+fn check_view(p: &Parser, t: usize, first: usize, count: usize) {
+    let tb = p.schema.tables[t]
+    var names: [128][]u8 = [""] ** 128
+    for c in tb.first..tb.first + tb.count { names[c - tb.first] = p.schema.columns[c].name }
+    for i in first..first + count {
+        let o = p.outs[i]
+        var found: ?usize = None
+        for c in tb.first..tb.first + tb.count {
+            if same_name(p.schema.columns[c].name, o.name) { found = Some(c) }
+        }
+        let c = found
+            ?? fail(
+                o.span,
+                cat("the view `", tb.name, cat("` has no field `", o.name, "` for this column")),
+                text.concat(
+                    "add the field to the view's struct, or rename the column with `AS`; ",
+                    did_you_mean(o.name, names[0..tb.count]),
+                ),
+            )
+        let col = p.schema.columns[c]
+        if not compatible(col.kind, o.ty.kind) {
+            fail(
+                o.span,
+                cat(
+                    "`",
+                    o.name,
+                    cat(
+                        "` is ",
+                        kind_name(o.ty.kind),
+                        cat(", and the view's field is ", kind_name(col.kind), ""),
+                    ),
+                ),
+                "change the field's type, or CAST the column",
+            )
+        }
+        if o.ty.nullable and not col.nullable {
+            fail(
+                o.span,
+                cat("`", o.name, "` may be NULL, and the view's field is not optional"),
+                "make the field `?T`",
+            )
+        }
+    }
+    for c in tb.first..tb.first + tb.count {
+        var given = false
+        for i in first..first + count {
+            if same_name(p.outs[i].name, p.schema.columns[c].name) { given = true }
+        }
+        if not given {
+            fail(
+                p.start.span,
+                cat(
+                    "the view's field `",
+                    p.schema.columns[c].name,
+                    "` is not a column of its SELECT",
+                ),
+                "add it to the select list, or remove the field",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+
+// ---------------------------------------------------------------------------
+// Types
+
+// ---------------------------------------------------------------------------
+// Expressions, by precedence: OR, AND, NOT, comparisons, + -, * / %, ||, unary, primary
+
+// ---------------------------------------------------------------------------
+// Functions
+
+// ---------------------------------------------------------------------------
+// SELECT
+
+// ---------------------------------------------------------------------------
+// FROM
+
+// ---------------------------------------------------------------------------
+// INSERT, UPDATE, DELETE
+
+test "numbers compare with numbers and text only with text" {
+    testing.expect(compatible(Kind.Int, Kind.Real))?
+    testing.expect(compatible(Kind.Bool, Kind.Int))?
+    testing.expect(compatible(Kind.Text, Kind.Null))?
+    testing.expect(compatible(Kind.Text, Kind.Int) == false)?
+}

@@ -1,7 +1,7 @@
 # Working in this repository
 
 Charmi is a self-hosting language: the compiler `charmc` (charmc/src) is written in Charmi; `docs/spec/` is the
-source of truth.  Many agents work in parallel, each in its own worktree, and land through one integration train.
+source of truth.  Many agents work in parallel, each in its own worktree, and land through one queue.
 
 Procedures are skills, `.agents/skills/charmi-*/SKILL.md` (`.claude/skills` links there): `nav`, `inner-loop`,
 `land`, `gate-triage`, `language-feature`, `seed`, `delegate`, `coordinator`.  Load the one that fits before you
@@ -88,10 +88,14 @@ An agent's cost is turns x context size: every turn re-reads the whole conversat
   blocked on someone else, not after every small step.
 - **Before the gate, only the cheap checks**: `./x preflight`, `./x regen` if VS Code snapshots or decisions changed, `./x test <your
   tests>`.  Not `./ci.sh --quick` (the gate runs it), not an `-O2` HEAD build.
-- **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`: the next train merges
-  every queued lane into `origin/integ`, runs preflight, regen, the lanes' tests and the full gate, and lands it on
-  master.  Nothing is bounced: a red stage or a conflict is fixed on `origin/integ` by a fixer agent (`./x queue
-  list`, `./x why queue`).  Never amend or edit a branch that is in the queue; a follow-up is a new `./x queue add`.
+- **Done means queued.**  Push the branch and `./x queue add <branch> --tests "<your tests>"`.  A lane that touches
+  nothing charmc compiles (charmc/, bootstrap/, ci.sh, tests/charmc/, deps.toml, charmc's std modules) is `fast`: it
+  is merged onto the trunk, runs preflight and its tests, and lands alone; master-ci reverts it if it breaks the
+  trunk.  One whose charmc change is confined to diagnostics, lsp, fmt, tools, CLI or tests code (or is a small
+  sema change; the table is in `tools/coord/lane_class.py`, decided from the diff) is `optimistic`: the same, plus
+  `./ci.sh --quick --affected`.  Others are `gated`: batches of up to 4 run the full gate.  A conflict, a red check or a revert puts the
+  lane in `needs-author` (`./x queue list`, `./x why queue`): fix, rebase, push, and it is retried.  Never amend or
+  edit a branch that is in the queue; a follow-up is a new `./x queue add`.
 - **Kill only processes you started.**  Never `pkill -f`; never a gate you do not own.
 - **Always push** after a commit (`git push -u origin <branch>`; retry with backoff).
 - **Bugs are fixed immediately**, in your lane, with a regression test, wherever they are (charmc, std, tools, the

@@ -1,0 +1,649 @@
+// std.db.orm.parse.expr: expressions: operators, CASE, CAST, subqueries, parameters (a phase of std.db.orm.parse).
+//
+// The phases import each other (SQL expressions, SELECT and writes nest); names resolve lazily.
+
+import std.db.orm.core
+import std.db.orm.core.Kind
+import std.db.orm.core.Param
+import std.db.orm.core.Parser
+import std.db.orm.core.Tk
+import std.db.orm.core.Tok
+import std.db.orm.core.Ty
+import std.db.orm.core.UNTYPED
+import std.db.orm.core.at_word
+import std.db.orm.core.cat
+import std.db.orm.core.describe_tok
+import std.db.orm.core.eat
+import std.db.orm.core.emit
+import std.db.orm.core.expect_close
+import std.db.orm.core.expect_word
+import std.db.orm.core.fail
+import std.db.orm.core.is_clause
+import std.db.orm.core.is_punct
+import std.db.orm.core.is_word
+import std.db.orm.core.nullable_of
+import std.db.orm.core.number_sql
+import std.db.orm.core.scalar
+import std.db.orm.core.sql_string
+import std.db.orm.core.tok
+import std.db.orm.core.tok_at
+import std.db.orm.parse.funcs.call
+import std.db.orm.parse.names.column_ref
+import std.db.orm.parse.select.nested_select
+import std.db.orm.parse.types.bool_of
+import std.db.orm.parse.types.boolish
+import std.db.orm.parse.types.compare
+import std.db.orm.parse.types.compared_with
+import std.db.orm.parse.types.expect_expr
+import std.db.orm.parse.types.need_operand
+import std.db.orm.parse.types.settle
+import std.db.orm.parse.types.settle_kind
+import std.db.orm.parse.types.type_text
+import std.db.orm.parse.types.unify
+import std.mem
+import std.meta.text
+
+pub fn expr(p: &mut Parser) Ty {
+    var l = and_expr(p)
+    while at_word(p, "OR") {
+        let op = tok(p)
+        boolish(p, l, op.span)
+        p.pos += 1
+        emit(p, " OR ")
+        need_operand(p, op)
+        let r_at = tok(p).span
+        let r = and_expr(p)
+        boolish(p, r, r_at)
+        l = bool_of(l, r)
+    }
+    l
+}
+
+pub fn and_expr(p: &mut Parser) Ty {
+    var l = not_expr(p)
+    while at_word(p, "AND") {
+        let op = tok(p)
+        boolish(p, l, op.span)
+        p.pos += 1
+        emit(p, " AND ")
+        need_operand(p, op)
+        let r_at = tok(p).span
+        let r = not_expr(p)
+        boolish(p, r, r_at)
+        l = bool_of(l, r)
+    }
+    l
+}
+
+pub fn not_expr(p: &mut Parser) Ty {
+    if at_word(p, "NOT") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, "NOT ")
+        need_operand(p, op)
+        let at = tok(p).span
+        let t = not_expr(p)
+        boolish(p, t, at)
+        return Ty { kind: Kind.Bool, nullable: t.nullable, column: None, param: None }
+    }
+    cmp_expr(p)
+}
+
+pub fn is_comparison(t: Tok) bool {
+    t.k == Tk.Punct and
+        (mem.eql(t.text, "=") or
+            mem.eql(t.text, "==") or
+            mem.eql(t.text, "!=") or
+            mem.eql(t.text, "<") or
+            mem.eql(t.text, "<=") or
+            mem.eql(t.text, ">") or
+            mem.eql(t.text, ">="))
+}
+
+pub fn cmp_expr(p: &mut Parser) Ty {
+    var l = add_expr(p)
+    loop {
+        let t = tok(p)
+        if is_comparison(t) {
+            p.pos += 1
+            var op = t.text
+            if mem.eql(t.text, "==") { op = "=" }
+            if mem.eql(t.text, "<") and is_punct(tok(p), ">") {
+                p.pos += 1
+                op = "<>"
+            }
+            emit(p, cat(" ", op, " "))
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, compared_with(l))
+            compare(p, l, r, t, at)
+            l = bool_of(l, r)
+        } else if is_word(t, "IS") {
+            p.pos += 1
+            emit(p, " IS ")
+            if eat(p, "NOT") { emit(p, "NOT ") }
+            if eat(p, "DISTINCT") {
+                expect_word(p, "FROM")
+                emit(p, "DISTINCT FROM ")
+            }
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, compared_with(l))
+            compare(p, l, r, t, at)
+            l = scalar(Kind.Bool)
+        } else if is_word(t, "NOT") and
+            (is_word(tok_at(p, 1), "LIKE") or
+                is_word(tok_at(p, 1), "GLOB") or
+                is_word(tok_at(p, 1), "IN") or
+                is_word(tok_at(p, 1), "BETWEEN")) {
+            p.pos += 1
+            emit(p, " NOT")
+        } else if is_word(t, "LIKE") or is_word(t, "GLOB") {
+            p.pos += 1
+            emit(p, cat(" ", t.up, " "))
+            need_operand(p, t)
+            let at = tok(p).span
+            let r = expect_operand(p, Some(scalar(Kind.Text)))
+            compare(p, l, r, t, at)
+            if eat(p, "ESCAPE") {
+                emit(p, " ESCAPE ")
+                let e = add_expr(p)
+                settle_kind(p, e, Kind.Text)
+            }
+            l = bool_of(l, r)
+        } else if is_word(t, "IN") {
+            in_list(p, l)
+            l = Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+        } else if is_word(t, "BETWEEN") {
+            p.pos += 1
+            emit(p, " BETWEEN ")
+            let lo_at = tok(p).span
+            let lo = expect_operand(p, compared_with(l))
+            compare(p, l, lo, t, lo_at)
+            expect_word(p, "AND")
+            emit(p, " AND ")
+            let hi_at = tok(p).span
+            let hi = expect_operand(p, compared_with(l))
+            compare(p, l, hi, t, hi_at)
+            l = Ty { kind: Kind.Bool, nullable: l.nullable, column: None, param: None }
+        } else {
+            break
+        }
+    }
+    l
+}
+
+/// `IN (a, b, ..)`, `IN (SELECT ..)` or `IN $list`: each value must compare with the left side.
+pub fn in_list(p: &mut Parser, left: Ty) {
+    let in_tok = tok(p)
+    p.pos += 1
+    let open = tok(p)
+    if is_punct(open, "$") {
+        list_parameter(p, left, in_tok)
+        return
+    }
+    if open.k != Tk.Open {
+        fail(
+            open.span,
+            text.concat("expected `(` after IN, found ", describe_tok(open)),
+            "write `IN (a, b)`, `IN (SELECT ..)` or `IN $list` (a slice or `List` of values)",
+        )
+    }
+    p.pos += 1
+    emit(p, " IN (")
+    if at_word(p, "SELECT") or at_word(p, "WITH") {
+        let r = nested_select(p)
+        if r.1 != 1 {
+            fail(
+                open.span,
+                "a subquery after IN returns one column",
+                "select the one column to compare with",
+            )
+        }
+        compare(p, left, p.outs[r.0].ty, in_tok, p.outs[r.0].span)
+        p.nouts = r.0
+        expect_close(p)
+        emit(p, ")")
+        return
+    }
+    loop {
+        let at = tok(p).span
+        let v = expect_expr(p, compared_with(left))
+        compare(p, left, v, in_tok, at)
+        let n = tok(p)
+        p.pos += 1
+        if is_punct(n, ",") {
+            emit(p, ", ")
+        } else if n.k == Tk.Close {
+            emit(p, ")")
+            break
+        } else {
+            fail(
+                n.span,
+                text.concat("expected `,` or `)` in the IN list, found ", describe_tok(n)),
+                "separate the values with `,`",
+            )
+        }
+    }
+}
+
+/// `IN $ids`: a slice, array or `List` of values of the left side's type, bound as one JSON array and read
+/// back by `json_each`, so the statement stays one prepared statement whatever the length.
+fn list_parameter(p: &mut Parser, left: Ty, in_tok: Tok) {
+    let at = tok(p).span
+    emit(p, " IN (SELECT value FROM json_each(")
+    let saved = p.expect
+    p.expect = compared_with(left)
+    let v = parameter(p, false)
+    p.expect = saved
+    compare(p, left, v, in_tok, at)
+    let i = v.param ?? 0
+    p.params[i].list = true
+    p.params[i].ty.nullable = false
+    emit(p, "))")
+}
+
+/// The right side of a comparison: an `add_expr` whose parameters take the type `e`.
+pub fn expect_operand(p: &mut Parser, e: ?Ty) Ty {
+    let saved = p.expect
+    p.expect = e
+    let ty = add_expr(p)
+    p.expect = saved
+    ty
+}
+
+pub fn add_expr(p: &mut Parser) Ty {
+    var l = mul_expr(p)
+    while is_punct(tok(p), "+") or is_punct(tok(p), "-") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, cat(" ", op.text, " "))
+        need_operand(p, op)
+        let saved = p.expect
+        if compared_with(l) is Some(e) {
+            p.expect = Some(Ty {
+                kind: e.kind,
+                nullable: expected_nullable(p),
+                column: e.column,
+                param: None
+            })
+        }
+        let r = mul_expr(p)
+        p.expect = saved
+        l = arith(p, l, r, op)
+    }
+    l
+}
+
+pub fn mul_expr(p: &mut Parser) Ty {
+    var l = concat_expr(p)
+    while is_punct(tok(p), "*") or is_punct(tok(p), "/") or is_punct(tok(p), "%") {
+        let op = tok(p)
+        p.pos += 1
+        emit(p, cat(" ", op.text, " "))
+        need_operand(p, op)
+        let saved = p.expect
+        if compared_with(l) is Some(e) {
+            p.expect = Some(Ty {
+                kind: e.kind,
+                nullable: expected_nullable(p),
+                column: e.column,
+                param: None
+            })
+        }
+        let r = concat_expr(p)
+        p.expect = saved
+        l = arith(p, l, r, op)
+    }
+    l
+}
+
+/// The value being read may be NULL where it goes.
+pub fn expected_nullable(p: &Parser) bool {
+    match p.expect { Some(e) => e.nullable, None => false }
+}
+
+/// `||` (Charmi's lexer may read it as two `|`); its length in tokens, or 0.
+pub fn concat_op(p: &Parser) usize {
+    if is_punct(tok(p), "||") { return 1 }
+    if is_punct(tok(p), "|") and is_punct(tok_at(p, 1), "|") { return 2 }
+    0
+}
+
+pub fn concat_expr(p: &mut Parser) Ty {
+    var l = unary(p)
+    while concat_op(p) > 0 {
+        let op = tok(p)
+        p.pos += concat_op(p)
+        emit(p, " || ")
+        need_operand(p, op)
+        let saved = p.expect
+        p.expect = Some(Ty {
+            kind: Kind.Text,
+            nullable: expected_nullable(p),
+            column: None,
+            param: None
+        })
+        let r = unary(p)
+        p.expect = saved
+        settle_kind(p, l, Kind.Text)
+        settle_kind(p, r, Kind.Text)
+        l = Ty { kind: Kind.Text, nullable: l.nullable or r.nullable, column: None, param: None }
+    }
+    l
+}
+
+/// `l op r` for `+ - * / %`: numbers; a parameter takes the other side's type.
+pub fn arith(p: &mut Parser, l: Ty, r: Ty, op: Tok) Ty {
+    settle(p, l, r)
+    settle(p, r, l)
+    if l.kind == Kind.Text or r.kind == Kind.Text {
+        fail(
+            op.span,
+            text.concat(
+                "arithmetic needs numbers, and one side is ",
+                type_text(p, if l.kind == Kind.Text { l } else { r }),
+            ),
+            "join text with `||`",
+        )
+    }
+    let kind = if l.kind == Kind.Real or r.kind == Kind.Real {
+        Kind.Real
+    } else if l.kind == Kind.Any and l.param.is_none() or r.kind == Kind.Any and r.param.is_none() {
+        Kind.Any
+    } else {
+        Kind.Int
+    }
+    Ty { kind: kind, nullable: l.nullable or r.nullable, column: None, param: None }
+}
+
+pub fn unary(p: &mut Parser) Ty {
+    let t = tok(p)
+    if is_punct(t, "-") or is_punct(t, "+") {
+        p.pos += 1
+        emit(p, t.text)
+        let v = unary(p)
+        settle_kind(p, v, Kind.Int)
+        if v.kind == Kind.Text {
+            fail(t.span, "a sign needs a number, and this is text", "remove the sign")
+        }
+        return Ty { kind: v.kind, nullable: v.nullable, column: None, param: None }
+    }
+    let v = primary(p)
+    while at_word(p, "COLLATE") {
+        p.pos += 1
+        let c = tok(p)
+        if not (is_word(c, "NOCASE") or is_word(c, "BINARY") or is_word(c, "RTRIM")) {
+            fail(
+                c.span,
+                text.concat("unknown collation ", describe_tok(c)),
+                "SQLite has NOCASE, BINARY and RTRIM",
+            )
+        }
+        p.pos += 1
+        emit(p, text.concat(" COLLATE ", c.up))
+    }
+    v
+}
+
+pub fn primary(p: &mut Parser) Ty {
+    let t = tok(p)
+    if t.k == Tk.Open {
+        let next = tok_at(p, 1)
+        if is_word(next, "SELECT") or is_word(next, "WITH") { return scalar_subquery(p) }
+        p.pos += 1
+        emit(p, "(")
+        let v = expr(p)
+        expect_close(p)
+        emit(p, ")")
+        return v
+    }
+    if is_punct(t, "$") { return parameter(p, false) }
+    if is_punct(t, "?") {
+        fail(
+            t.span,
+            "a parameter is `$name` here",
+            "write `$name` (a Charmi variable) or `$(expression)`: the macro numbers the placeholders",
+        )
+    }
+    if t.k == Tk.Int or t.k == Tk.Real {
+        emit(p, number_sql(t))
+        p.pos += 1
+        return scalar(if t.k == Tk.Int { Kind.Int } else { Kind.Real })
+    }
+    if t.k == Tk.Str {
+        emit(p, sql_string(t))
+        p.pos += 1
+        return scalar(Kind.Text)
+    }
+    if t.k != Tk.Word {
+        fail(
+            t.span,
+            text.concat("expected a value, found ", describe_tok(t)),
+            "write a column, a literal or a `$parameter`",
+        )
+    }
+    if is_word(t, "NULL") {
+        emit(p, "NULL")
+        p.pos += 1
+        return Ty { kind: Kind.Null, nullable: true, column: None, param: None }
+    }
+    if is_word(t, "TRUE") or is_word(t, "FALSE") {
+        emit(p, t.up)
+        p.pos += 1
+        return scalar(Kind.Bool)
+    }
+    if is_word(t, "CURRENT_TIMESTAMP") or is_word(t, "CURRENT_DATE") or is_word(t, "CURRENT_TIME") {
+        emit(p, t.up)
+        p.pos += 1
+        return scalar(Kind.Text)
+    }
+    if is_word(t, "IS") or
+        is_word(t, "LIKE") or
+        is_word(t, "IN") or
+        is_word(t, "BETWEEN") or
+        is_comparison(t) {
+        fail(
+            t.span,
+            cat("`", t.text, "` needs a value on its left"),
+            "write the value it tests first: `x IS NULL`, `x = 1`",
+        )
+    }
+    if is_word(t, "CASE") { return case_expr(p) }
+    if is_word(t, "CAST") { return cast_expr(p) }
+    if is_word(t, "EXISTS") {
+        p.pos += 1
+        let open = tok(p)
+        if open.k != Tk.Open {
+            fail(open.span, "EXISTS takes a subquery", "write `EXISTS (SELECT ..)`")
+        }
+        p.pos += 1
+        emit(p, "EXISTS (")
+        let r = nested_select(p)
+        p.nouts = r.0
+        expect_close(p)
+        emit(p, ")")
+        return scalar(Kind.Bool)
+    }
+    if tok_at(p, 1).k == Tk.Open { return call(p) }
+    if is_clause(t) {
+        fail(
+            t.span,
+            text.concat("expected a value, found ", describe_tok(t)),
+            "write a column, a literal or a `$parameter`",
+        )
+    }
+    column_ref(p)
+}
+
+/// `(SELECT ..)` as a value: one column; NULL when it finds no row (unless it is an aggregate, which
+/// always returns one).
+pub fn scalar_subquery(p: &mut Parser) Ty {
+    let open = tok(p)
+    p.pos += 1
+    emit(p, "(")
+    let r = nested_select(p)
+    expect_close(p)
+    emit(p, ")")
+    if r.1 != 1 {
+        fail(
+            open.span,
+            "a subquery used as a value returns one column",
+            "select the one column you need",
+        )
+    }
+    let ty = p.outs[r.0].ty
+    p.nouts = r.0
+    Ty { kind: ty.kind, nullable: ty.nullable or not p.one_row, column: ty.column, param: None }
+}
+
+/// `CASE [x] WHEN a THEN r .. [ELSE e] END`.
+pub fn case_expr(p: &mut Parser) Ty {
+    let case_tok = tok(p)
+    p.pos += 1
+    emit(p, "CASE")
+    let outer = p.expect
+    var base: ?Ty = None
+    if not at_word(p, "WHEN") {
+        emit(p, " ")
+        base = Some(expect_expr(p, None))
+    }
+    var result: ?Ty = None
+    var whens: usize = 0
+    while at_word(p, "WHEN") {
+        let w_tok = tok(p)
+        p.pos += 1
+        emit(p, " WHEN ")
+        let at = tok(p).span
+        let w = expect_expr(p, match base { Some(b) => compared_with(b), None => None })
+        match base {
+            Some(b) => compare(p, b, w, w_tok, at),
+            None => boolish(p, w, at),
+        }
+        expect_word(p, "THEN")
+        emit(p, " THEN ")
+        let r_at = tok(p).span
+        result = Some(unify(p, result, expect_expr(p, outer), r_at))
+        whens += 1
+    }
+    if whens == 0 {
+        fail(
+            case_tok.span,
+            "a CASE needs a `WHEN .. THEN ..`",
+            "write `CASE WHEN cond THEN value ELSE other END`",
+        )
+    }
+    var no_else = true
+    if eat(p, "ELSE") {
+        emit(p, " ELSE ")
+        let e_at = tok(p).span
+        result = Some(unify(p, result, expect_expr(p, outer), e_at))
+        no_else = false
+    }
+    expect_word(p, "END")
+    emit(p, " END")
+    nullable_of(result ?? UNTYPED, no_else)
+}
+
+/// `CAST(x AS type)`.
+pub fn cast_expr(p: &mut Parser) Ty {
+    p.pos += 1
+    let open = tok(p)
+    if open.k != Tk.Open {
+        fail(open.span, "CAST takes `(value AS type)`", "write `CAST(x AS INTEGER)`")
+    }
+    p.pos += 1
+    emit(p, "CAST(")
+    let v = expect_expr(p, None)
+    expect_word(p, "AS")
+    let t = tok(p)
+    let kind = if is_word(t, "INTEGER") or is_word(t, "INT") or is_word(t, "BIGINT") {
+        Kind.Int
+    } else if is_word(t, "REAL") or
+        is_word(t, "FLOAT") or
+        is_word(t, "DOUBLE") or
+        is_word(t, "NUMERIC") {
+        Kind.Real
+    } else if is_word(t, "TEXT") {
+        Kind.Text
+    } else {
+        fail(
+            t.span,
+            text.concat("cannot CAST to ", describe_tok(t)),
+            "CAST to INTEGER, REAL or TEXT",
+        )
+    }
+    p.pos += 1
+    emit(p, cat(" AS ", t.up, ""))
+    expect_close(p)
+    emit(p, ")")
+    settle_kind(p, v, kind)
+    Ty { kind: kind, nullable: v.nullable, column: None, param: None }
+}
+
+/// Where the parameter at `p.pos` (`$name`, `$a.b`, `$( .. )`) ends.
+pub fn parameter_end(p: &Parser) usize {
+    let t = p.toks[p.pos + 1]
+    if t.k == Tk.Open {
+        var i = p.pos + 2
+        var depth: usize = 1
+        while depth > 0 {
+            if p.toks[i].k == Tk.Open { depth += 1 }
+            if p.toks[i].k == Tk.Close { depth -= 1 }
+            i += 1
+        }
+        return i
+    }
+    var i = p.pos + 2
+    while is_punct(p.toks[i], ".") and p.toks[i + 1].k == Tk.Word { i += 2 }
+    i
+}
+
+/// `$name`, `$a.b` or `$( expr )`: a placeholder bound to the caller's value.  A patch parameter takes two
+/// placeholders (given, value); the caller renders them.
+pub fn parameter(p: &mut Parser, patch: bool) Ty {
+    let dollar = tok(p)
+    let t = tok_at(p, 1)
+    if t.k != Tk.Word and t.k != Tk.Open {
+        fail(
+            dollar.span,
+            "a parameter is `$name` or `$(expression)`",
+            "bind a Charmi value: `$min_age`, `$user.id`, `$(n as i64)`",
+        )
+    }
+    let end = parameter_end(p)
+    var code = quote {}
+    if t.k == Tk.Open {
+        code = match t.tree { .Group(g) => g.tokens, .Token(_) => code }
+    } else {
+        for i in p.pos + 1..end { code.push(p.toks[i].tree) }
+    }
+    p.pos = end
+    if p.nparams >= core.MAX_PARAMS {
+        fail(
+            dollar.span,
+            text.fmt("too many parameters (at most {})", core.MAX_PARAMS),
+            "bind a struct and read its fields in Charmi",
+        )
+    }
+    let i = p.nparams
+    var ty = UNTYPED
+    if p.expect is Some(e) {
+        if e.kind != Kind.Any and e.kind != Kind.Null {
+            ty = Ty { kind: e.kind, nullable: e.nullable, column: e.column, param: None }
+        }
+    }
+    p.params[i] = Param {
+        code: code,
+        ty: ty,
+        span: t.span,
+        slot: p.nslots,
+        patch: patch,
+        list: false,
+        coalesced: false,
+    }
+    p.nparams += 1
+    p.nslots += if patch { 2 } else { 1 }
+    if not patch { emit(p, text.fmt("?{}", p.params[i].slot + 1)) }
+    Ty { kind: Kind.Any, nullable: false, column: None, param: Some(i) }
+}

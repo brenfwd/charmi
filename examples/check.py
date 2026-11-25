@@ -19,13 +19,13 @@ Usage (from the repo root):  uv run python examples/check.py
   examples/packages/*, and `charmc test` must pass in `runtime` and
   `demo` (PROTOBUF_TESTED); tests/unit/test_protobuf_example.py checks the
   comptime macro schema compilation and interop with Google's protobuf.
-* examples/orm (its README.md) is two packages: `demo` is checked like
-  examples/packages/*; SQLite is the package's vendored amalgamation,
-  compiled by `[build] c_sources` and linked statically (no libsqlite3);
-  tests/unit/test_orm_example.py checks the query macro's compile errors.
+* examples/orm (its README.md): `demo` is checked like examples/packages/*;
+  it uses std.db.orm over std.db.sqlite (SQLite linked statically, no
+  libsqlite3); tests/unit/test_orm_example.py checks the statement macros'
+  compile errors.
 * NETWORK_DEMOS (examples/dns, ...: std.wire / std.pipe protocol servers) are packages like those of
   examples/packages/*, and `charmc test` must pass in each.
-* APPLICATIONS (examples/minecraft and its bots, spec 11) are
+* APPLICATIONS (examples/minecraft and its bots, spec 11; examples/web_spa) are
   packages too large for every variant: each is built at -O0 only (no
   cross builds), run from its directory with its arguments (`--port 0`;
   `--bots 0`) and stdin /dev/null (so it stops at once), must exit 0 with
@@ -437,6 +437,8 @@ APPLICATIONS = [
     # the bots: no bot, so no server is needed
     ("minecraft/bot", ["--bots", "0"], "bots: 0 ran",
      "bots: 0 ran, 0 failed; moves 0, chats sent 0 seen 0, blocks placed 0 broken 0, keep-alives 0"),
+    # web (pkg/web/docs/front-ends.md): serves on a free port, asks itself a few pages, stops
+    ("web_spa", ["--check"], "web_spa: serving on 127.0.0.1:", "web_spa: check ok"),
 ]
 
 

@@ -587,7 +587,7 @@ pub fn main() i32 {
     let v = Str.lit(" a\\u{4e16} b ").trim()
     n = n +% v.char_count() +% v.utf16_len() +% (utf8.validate("ok").is_ok()) as usize
     for c in v.chars() { n = n +% (c as usize) % 3 }
-    var sb = StrBuf(32).new()
+    var sb = StrBuf(32).init()
     let _ = fmt("{}|{:^6}", n, "x").write_to(dyn io.Writer(&mut sb))
     n = n +% sb.as_str().len()
     // A FixedBuffer (no OS call, whose `extern` stack would be the default

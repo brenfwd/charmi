@@ -205,8 +205,9 @@ class MixedTargetsTests(unittest.TestCase):
                           "charmc": ["charmc/src/x.charmi"], "corpus": ["-k", "alias_before_struct"]})
 
     def test_k_goes_to_unittest_with_modules_and_to_the_corpus_without(self):
-        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "foo", NO_CORPUS]),
-                         {"unittest": ["tests.unit.test_a", "-k", "foo", "-k", NO_CORPUS]})
+        # `foo` would match `web_redteam_http_footguns`: the unittest-side pattern must match no corpus name
+        self.assertEqual(build.split_test_targets(["tests.unit.test_a", "-k", "unit_only_xyzzy", NO_CORPUS]),
+                         {"unittest": ["tests.unit.test_a", "-k", "unit_only_xyzzy", "-k", NO_CORPUS]})
         self.assertEqual(build.split_test_targets(["std.str", "-k", "foo"]), {"std": ["std.str"], "corpus": ["-k", "foo"]})
 
     def test_a_corpus_filter_does_not_narrow_a_named_module(self):

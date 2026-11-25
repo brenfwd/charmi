@@ -1,0 +1,89 @@
+// fiber.try_scope (spec 7.4) on a seeded scheduler with a manual clock: no wall time, the same order every run.  A
+// fiber fails at 10 ms; the error cancels the scope, which wakes a sibling sleeping on the cancel signal at once (not
+// after its 1 s), and is the scope's result once every fiber has ended.  Then a scope off the fibers, whose fibers
+// run inline: the first error is kept, the later one dropped.
+// expect-output:
+// failed: Timeout at 10 ms; the sleeper stopped at 10 ms, the quick one finished
+// off the fibers: FetchError.NotFound
+import std.fiber
+import std.fiber.Scheduler
+import std.heap
+import std.io
+import std.sync.Atomic
+import std.time
+import std.time.Duration
+
+const STACK: usize = 512 * 1024
+
+const FetchError = enum { NotFound, Timeout }
+
+fn ms(n: u64) Duration { Duration.from_millis(n) }
+
+fn fetch(u: u32) FetchError!u32 {
+    if u == 13 { return Err(FetchError.NotFound) }
+    if u == 99 { return Err(FetchError.Timeout) }
+    Ok(u)
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    var out = env.stdout()
+    let clock = time.manual_clock()
+    defer time.retire_manual_clock(clock)
+    let failed_at = Atomic(u64).init(0)
+    let slept = Atomic(u64).init(0)
+    let quick = Atomic(u32).init(0)
+    let timed_out = Atomic(u32).init(0)
+    match Scheduler.init_seeded(heap.page(), &clock, 7) {
+        Ok(s) => {
+            let t = s.spawn_or_defer(STACK, fn |&clock, &failed_at, &slept, &quick, &timed_out| () {
+                let start = clock.now()
+                let r = fiber.try_scope(FetchError, heap.page(), fn |
+                    &clock,
+                    &slept,
+                    &quick,
+                    start,
+                | (g) {
+                    let stop = g.cancel_signal()
+                    g.spawn(fn |stop, &clock, &slept, start| () {
+                        _ = stop.sleep(ms(1000))
+                        slept.store(
+                            (clock.now().since(start) ?? Duration.ZERO).as_millis(),
+                            .Relaxed,
+                        )
+                    })
+                    g.spawn(fn |&quick| () { _ = quick.fetch_add(fetch(1)?, .Relaxed) })
+                    g.spawn(fn () {
+                        fiber.sleep(ms(10))
+                        _ = fetch(99)?
+                    })
+                })
+                failed_at.store((clock.now().since(start) ?? Duration.ZERO).as_millis(), .Relaxed)
+                if r is Err(FetchError.Timeout) { timed_out.store(1, .Relaxed) }
+            })
+            t.join()
+            s.close()
+        },
+        Err(_) => {},
+    }
+    let inline = fiber.try_scope(FetchError, heap.page(), fn (g) {
+        g.spawn(fn () { _ = fetch(13)? })
+        g.spawn(fn () { _ = fetch(99)? })
+    })
+    let (at, stopped, done, timeout) = (
+        failed_at.into_inner(),
+        slept.into_inner(),
+        quick.into_inner(),
+        timed_out.into_inner(),
+    )
+    if timeout == 1 {
+        out.println(
+            "failed: Timeout at {} ms; the sleeper stopped at {} ms, the quick one {}",
+            at,
+            stopped,
+            if done == 1 { "finished" } else { "did not run" },
+        )?
+    }
+    if inline is Err(e) { out.println("off the fibers: {:?}", e)? }
+    Ok()
+}
