@@ -4,7 +4,8 @@ plugins alike.
 A rule declares `examples: &[(before, after)]` (whole programs; `std.syntax.Rule.examples`, `builtin.Spec.examples`);
 `charmc fmt --examples` lists them.  `check_example` runs one and reports each broken promise:
 
-* `before` and `after` type-check (`charmc check`);
+* `before` and `after` type-check (`charmc check`), except that a rule which exists to fix a compile error
+  (`REJECTED_BEFORE`) has a `before` that fails with that error;
 * one rewrite of `before` is `after`;
 * a second rewrite changes nothing (idempotence);
 * every comment of `before` is still there (charmc refuses a rewrite that would drop one: that refusal counts too).
@@ -71,14 +72,31 @@ def rewrite(rule_args: list[str], text: str, cwd: str) -> str:
     return rewrite_with_notes(rule_args, text, cwd)[0]
 
 
-def check_example(rule_args: list[str], before: str, after: str, cwd: str | None = None) -> list[str]:
-    """The promises of one example that do not hold (empty: all hold)."""
+# The built-in rules that rewrite code the compiler rejects, and the error their `before` must fail with.
+REJECTED_BEFORE = {
+    "option-release": "error[T0806]",  # `errdefer if x is Some(v) { v.deinit() }` (D-option-release)
+}
+
+
+def check_example(
+    rule_args: list[str],
+    before: str,
+    after: str,
+    cwd: str | None = None,
+    rejected_with: str | None = None,
+) -> list[str]:
+    """The promises of one example that do not hold (empty: all hold).  `rejected_with`: the error `before` must fail
+    with (a rule that fixes that error), instead of type-checking."""
     with tempfile.TemporaryDirectory(prefix="fix-example-") as tmp:
         cwd = cwd or tmp
         problems = []
-        for what, text in (("before", before), ("after", after)):
-            if err := type_check(f"{what}.charmi", text, cwd):
-                problems.append(f"`{what}` does not type-check:\n{err}")
+        err = type_check("before.charmi", before, cwd)
+        if rejected_with is None and err:
+            problems.append(f"`before` does not type-check:\n{err}")
+        elif rejected_with is not None and rejected_with not in err:
+            problems.append(f"`before` is not rejected with {rejected_with}:\n{err or '(it type-checks)'}")
+        if err := type_check("after.charmi", after, cwd):
+            problems.append(f"`after` does not type-check:\n{err}")
         once, notes = rewrite_with_notes(rule_args, before, cwd)
         if once != after:
             problems.append(f"rewrite is not `after`:\n--- got\n{once}--- want\n{after}")
@@ -92,9 +110,9 @@ def check_example(rule_args: list[str], before: str, after: str, cwd: str | None
         return problems
 
 
-def expect_rewrite(test, rule_args: list[str], before: str, after: str) -> None:
+def expect_rewrite(test, rule_args: list[str], before: str, after: str, rejected_with: str | None = None) -> None:
     """Fails `test` with every broken promise of the one example."""
-    problems = check_example(rule_args, before, after)
+    problems = check_example(rule_args, before, after, rejected_with=rejected_with)
     test.assertEqual(problems, [], "\n".join(problems))
 
 
