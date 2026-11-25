@@ -1,6 +1,6 @@
 // lsp.features_sql: completion and hover inside the SQL of std.db.orm's statement macros
 // (docs/std/30-typed-sql.md "Editor support"): `db.query { .. }`, `db.first_as(Row, { .. })`, `Db.sql { .. }`
-// and a view's `pub const VIEW: Tokens = quote { .. }`.
+// a view's `orm.view(Row, { .. })` and a view's `pub const VIEW: Tokens = quote { .. }`.
 //
 // The macros check their SQL at compile time against the schema struct `S` of `orm.Database(S, D)`, which the
 // database type exposes as `pub const Tables = S`.  The server reads that constant's value (as it reads a method
@@ -204,11 +204,13 @@ const CK_CLASS: u64 = 7
 const CK_KEYWORD: u64 = 14
 
 /// A statement macro's SQL around a cursor: the body between `open` (its `{`) and `close` (its `}`, or the end of
-/// the text), and the schema struct the database reads.
+/// the text), and the schema struct the database reads.  `row` is an `orm.view(Row, { .. })`'s `Row`, whose fields
+/// the SELECT's columns are (completed after `AS`).
 pub const SqlSite = struct {
     pub open: u32,
     pub close: u32,
     pub schema: TypeId,
+    pub row: ?TypeId,
 }
 
 /// A table the statement names: the name or alias it is written as, and the table's index in the schema.
@@ -279,21 +281,25 @@ fn close_brace(text: []u8, open: usize) usize {
     text.len
 }
 
+/// For a group opened at `open` as the second argument of `name(Row, {`: the end of `name`.
+fn row_form_call(text: []u8, open: usize) ?usize {
+    var j = skip_space_back(text, open)
+    if j == 0 or byte(text, j - 1) != b',' { return None }
+    // Back over the row type to the `(`.
+    j = skip_space_back(text, j - 1)
+    while j > 0 and (index_walk.is_ident(byte(text, j - 1)) or byte(text, j - 1) == b'.') {
+        j -= 1
+    }
+    j = skip_space_back(text, j)
+    if j == 0 or byte(text, j - 1) != b'(' { return None }
+    Some(skip_space_back(text, j - 1))
+}
+
 /// The receiver `db` of `db.<macro> {` / `db.<macro>(Row, {`, as (start, end), for the group opened at `open`.
 fn macro_receiver(text: []u8, open: usize) ?(usize, usize) {
-    var j = skip_space_back(text, open)
-    var row_form = false
-    if j > 0 and byte(text, j - 1) == b',' {
-        // `query_as(Row, {`: back over the row type to the `(`.
-        j = skip_space_back(text, j - 1)
-        while j > 0 and (index_walk.is_ident(byte(text, j - 1)) or byte(text, j - 1) == b'.') {
-            j -= 1
-        }
-        j = skip_space_back(text, j)
-        if j == 0 or byte(text, j - 1) != b'(' { return None }
-        j = skip_space_back(text, j - 1)
-        row_form = true
-    }
+    let row_end = row_form_call(text, open)
+    let row_form = row_end.is_some()
+    let j = row_end ?? skip_space_back(text, open)
     let ws = ident_back(text, j)
     if ws == j or ws == 0 or byte(text, ws - 1) != b'.' { return None }
     let w = text.slice(ws, j) ?? ""
@@ -307,6 +313,22 @@ fn macro_receiver(text: []u8, open: usize) ?(usize, usize) {
     }
     if rs == re { return None }
     Some((rs, re))
+}
+
+/// The name of the constant `const Name = orm.view(Row, {` defines, when the group opened at `open` is a view's.
+fn view_macro_const(text: []u8, open: usize) ?[]u8 {
+    let e = row_form_call(text, open) ?? return None
+    let ws = ident_back(text, e)
+    if (text.slice(ws, e) ?? "") != "view" { return None }
+    // Back over `orm.` to the `=` and the constant's name.
+    var j = ws
+    while j > 0 and (index_walk.is_ident(byte(text, j - 1)) or byte(text, j - 1) == b'.') { j -= 1 }
+    j = skip_space_back(text, j)
+    if j == 0 or byte(text, j - 1) != b'=' { return None }
+    let ne = skip_space_back(text, j - 1)
+    let ns = ident_back(text, ne)
+    if ns == ne { return None }
+    text.slice(ns, ne)
 }
 
 fn is_lower_word(w: []u8) bool {
@@ -386,32 +408,43 @@ fn receiver_type(
     for l in locals.as_slice() {
         if ix.name(l) == w { return Ok((ix.def(l) ?? return Ok(None)).hir_ty) }
     }
-    let m = ix.module ?? return Ok(None)
-    let sid = index.scope_lookup(an, m, w) ?? return Ok(None)
-    let p = &an.res.sema ?? return Ok(None)
-    let s = an.res.scope.sym(sid) ?? return Ok(None)
-    let resolve.SymKind.Const(c) = s.kind else { return Ok(None) }
-    if c.value == NONE { return Ok(None) }
-    let cv = *(p.consts.get(c.value as usize) ?? return Ok(None))
-    if cv.value is CtVal.Type(t) { return Ok(Some(t)) }
-    Ok(None)
+    Ok(const_type(an, ix, w))
 }
 
-/// A view's schema: the first database type of the program whose schema has a table of the view's struct.  The
-/// view's struct is not known from the text, so the first database type is taken (a program has one, nearly
-/// always).
-fn any_schema(an: &Analysis, ts: &types.Types) ?TypeId {
+/// The type the module's constant `w` is (`const Db = orm.Database(..)`), when sema evaluated it to one.
+fn const_type(an: &Analysis, ix: &Index, w: []u8) ?TypeId {
+    let m = ix.module ?? return None
+    let sid = index.scope_lookup(an, m, w) ?? return None
+    let p = &an.res.sema ?? return None
+    let s = an.res.scope.sym(sid) ?? return None
+    let resolve.SymKind.Const(c) = s.kind else { return None }
+    if c.value == NONE { return None }
+    let cv = *(p.consts.get(c.value as usize) ?? return None)
+    if cv.value is CtVal.Type(t) { Some(t) } else { None }
+}
+
+/// The struct whose fields are schema entry `t`'s columns: an `orm.view(Row, { .. })`'s `Row`, else `t`.
+fn row_of(an: &Analysis, ts: &types.Types, t: TypeId) TypeId { assoc_type(an, ts, t, "ROW") ?? t }
+
+/// A view's schema: the first database type's whose schema has the view `view` (when known) as a field, else the
+/// first database type's (a program has one, nearly always).
+fn any_schema(an: &Analysis, ts: &types.Types, view: ?TypeId) ?TypeId {
+    var first: ?TypeId = None
     for i in 0..ts.count() {
         let t = TypeId.try_from(i) ?? continue
-        if ts.struct_of(t) is Some(si) {
-            for a in si.assoc.as_slice() {
-                if ts.text(a.name) == "Tables" {
-                    if assoc_type(an, ts, t, "Tables") is Some(s) { return Some(s) }
-                }
+        let si = ts.struct_of(t) ?? continue
+        for a in si.assoc.as_slice() {
+            if ts.text(a.name) != "Tables" { continue }
+            let s = assoc_type(an, ts, t, "Tables") ?? continue
+            if first.is_none() { first = Some(s) }
+            if view is Some(v) {
+                for f in tables(ts, s) { if f.ty == v { return Some(s) } }
+            } else {
+                return Some(s)
             }
         }
     }
-    None
+    first
 }
 
 /// The statement macro body around `off`, if the cursor is in one whose database type is known.
@@ -421,15 +454,26 @@ pub fn sql_site(an: &Analysis, text: []u8, off: u32) Abort!?SqlSite {
     let at = if (off as usize) > text.len { text.len } else { off as usize }
     let open = open_brace(text, at) ?? return Ok(None)
     var schema: ?TypeId = None
-    if macro_receiver(text, open) is Some((rs, re)) {
+    var row: ?TypeId = None
+    if view_macro_const(text, open) is Some(name) {
+        // `const ProductView = orm.view(wire.Product, {`: the view's type, its `Row`, and the schema that has it.
+        let view = const_type(an, &an.ix, name)
+        if view is Some(v) { row = assoc_type(an, ts, v, "ROW") }
+        schema = any_schema(an, ts, view)
+    } else if macro_receiver(text, open) is Some((rs, re)) {
         if receiver_type(an, &an.ix, text, rs, re, off)? is Some(t) {
             schema = schema_of(an, ts, t)
         }
     } else if is_view_quote(text, open) {
-        schema = any_schema(an, ts)
+        schema = any_schema(an, ts, None)
     }
     let sc = schema ?? return Ok(None)
-    Ok(Some(SqlSite { open: u32_of(open), close: u32_of(close_brace(text, open)), schema: sc }))
+    Ok(Some(SqlSite {
+        open: u32_of(open),
+        close: u32_of(close_brace(text, open)),
+        schema: sc,
+        row: row
+    }))
 }
 
 /// The next SQL token of `text[i..end]` after spaces: (start, end); start == end at the end.
@@ -640,7 +684,7 @@ fn column_items(
     let p = &an.res.sema ?? return Ok(first0)
     let ts = &p.ts
     let tf = tables(ts, schema).get(t as usize) ?? return Ok(first0)
-    let row = tf.ty
+    let row = row_of(an, ts, tf.ty)
     let si = ts.struct_of(row) ?? return Ok(first0)
     var first = first0
     for f in si.fields.as_slice() {
@@ -681,6 +725,30 @@ fn column_doc(
     Ok()
 }
 
+/// The fields of a view's `Row` as completion items: the names its SELECT's columns take (`.. AS in_fridge`).
+fn alias_items(
+    an: &Analysis,
+    text: []u8,
+    row: TypeId,
+    first0: bool,
+    out: &mut List(u8),
+) Abort!bool {
+    let p = &an.res.sema ?? return Ok(first0)
+    let ts = &p.ts
+    let si = ts.struct_of(row) ?? return Ok(first0)
+    var first = first0
+    for f in si.fields.as_slice() {
+        if not f.is_pub { continue }
+        defer var detail = out.init_like()
+        add(&mut detail, "view column: ")?
+        column_detail(an, &f, &mut detail)?
+        defer var doc = out.init_like()
+        column_doc(an, text, row, &f, &mut doc)?
+        put_item(ts.text(f.name), CK_FIELD, detail.as_slice(), doc.as_slice(), "0", first, out)?
+        first = false
+    }
+    Ok(first)
+}
 fn table_items(
     an: &Analysis,
     schema: TypeId,
@@ -816,6 +884,9 @@ pub fn sql_completion(an: &Analysis, text: []u8, off: u32, out: &mut List(u8)) A
         if t is Some(ti) { first = column_items(an, text, site.schema, ti, "0", first, out)? }
     } else if word_in(word_before(text, open, j), &TABLE_WORDS) {
         first = table_items(an, site.schema, "0", first, out)?
+    } else if site.row is Some(row) and word_is(word_before(text, open, j), "AS") {
+        // `.. AS |` in `orm.view(Row, { .. })`: the row's fields, the names the view's columns take.
+        first = alias_items(an, text, row, first, out)?
     } else {
         if scope.len() == 0 {
             for i in 0..u32_of(tables(ts, site.schema).len) {
@@ -955,7 +1026,8 @@ fn column_hover(
     let p = &an.res.sema ?? return Ok(false)
     let ts = &p.ts
     let tf = tables(ts, schema).get(t as usize) ?? return Ok(false)
-    let si = ts.struct_of(tf.ty) ?? return Ok(false)
+    let row = row_of(an, ts, tf.ty)
+    let si = ts.struct_of(row) ?? return Ok(false)
     for f in si.fields.as_slice() {
         if not f.is_pub or ts.text(f.name) != col { continue }
         defer var code = md.init_like()
@@ -967,7 +1039,7 @@ fn column_hover(
         defer var note = md.init_like()
         add(&mut note, "column: ")?
         sql_column_type(an, &f, &mut note)?
-        let line = column_decl_line(an, text, tf.ty, col)
+        let line = column_decl_line(an, text, row, col)
         if line.len > 0 {
             add(&mut note, "\n\n```charmi\n")?
             add(&mut note, line)?
@@ -984,7 +1056,7 @@ fn table_hover(an: &Analysis, schema: TypeId, t: u32, md: &mut List(u8)) Abort!b
     let p = &an.res.sema ?? return Ok(false)
     let ts = &p.ts
     let tf = tables(ts, schema).get(t as usize) ?? return Ok(false)
-    let si = ts.struct_of(tf.ty) ?? return Ok(false)
+    let si = ts.struct_of(row_of(an, ts, tf.ty)) ?? return Ok(false)
     defer var code = md.init_like()
     add(&mut code, if has_view(ts, tf.ty) { "view " } else { "table " })?
     add(&mut code, ts.text(tf.name))?

@@ -117,11 +117,15 @@ The SQL covered: `WITH [RECURSIVE]`, compound selects (`UNION [ALL]`, `INTERSECT
 in FROM, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
 `count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
-`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. WHERE`;
-`DELETE`; `RETURNING`.  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
+`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
+WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
+row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
 functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
 datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
-quotes, `"Fridge"` (the macro renders `'Fridge'`).
+quotes, `"Fridge"` (the macro renders `'Fridge'`).  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
+also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
+one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`) binds as its Charmi value is: an
+integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.
 
 Not covered: window functions (`.. OVER (PARTITION BY ..)` is an error at `OVER`: compute the running value in
 Charmi over the rows, or use a correlated subquery), and triggers and `ALTER TABLE`, which are raw steps.
@@ -193,26 +197,32 @@ a `?T`.
 
 ## Views
 
-A view is a struct with a `VIEW` constant: its SELECT, checked like any query.  Its fields are its columns: each
-must be a result of the SELECT, with a type that holds it.  A view is read-only (an INSERT, UPDATE or DELETE on it
-is an error), and `create_tables` makes it again from its SELECT.  A view over `t.*` lists the table's columns
-again in its struct (a struct cannot embed another's fields yet).  With `String` fields, the view's struct is also
-the row type of `query_as`.
+`orm.view(Row, { SELECT .. })` is a view whose rows are `Row`, usually the type the API sends, so its columns are
+declared once.  The SELECT is checked against `Row` as `query_as` reads it: each field must be a result column
+(`p.*` gives a table's), with a value that fills it: an integer field of any width (each value range-checked when
+read: `i32` ids), `f64`, `bool`, `String`, `List(u8)`, an enum from text naming a variant, a struct, `List(T)`,
+map or tuple from JSON text, `?` of one where the column may be NULL.  The view is a field of the schema struct,
+like a table; it is read-only (an INSERT, UPDATE or DELETE on it is an error), and `create_tables`,
+`orm.views_sql` and a migration plan's objects make it again from its SELECT.
 
 ```charmi
-const ItemView = struct {
-    pub id: i64,
-    pub name: String,
-    pub use_by: ?String,
+pub const ProductView = orm.view(wire.Product, {
+    SELECT p.*, (SELECT count(*) FROM items i WHERE i.product_id = p.id AND i.status = "active") AS in_fridge
+    FROM products p
+})
 
-    pub const VIEW: Tokens = quote {
-        SELECT i.id, i.name,
-               CASE WHEN i.opened_on IS NOT NULL THEN date(i.opened_on, "+" || i.open_days || " days")
-                    ELSE i.expires_on END AS use_by
-        FROM items i
-    }
-}
+pub const Schema = struct { pub products: Product, pub items: Item, pub product_view: ProductView }
+
+defer let rows = db.query_as(wire.Product, { SELECT * FROM product_view ORDER BY name })?
+let first = db.first { SELECT source FROM product_view WHERE id = $id }?   // `source`: a wire.ProductSource
 ```
+
+A field the SELECT does not give, a column no field takes, a type that does not fit (`status: Status` from an
+integer) and a column that may be NULL for a field that is not `?` are errors at the SQL token.  A view has no
+`$parameters`: filter it in the query that reads it.
+
+`orm.view` makes a struct with the row type as `ROW` and the SELECT as `VIEW`; a struct of its own with a `VIEW`
+constant (`pub const VIEW: Tokens = quote { SELECT .. }`) is a view whose fields are its columns.
 
 ## Transactions
 
@@ -230,12 +240,13 @@ tx.commit()?
 
 The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
 so inside `db.query { .. }`, `db.query_as(Row, { .. })`, `first`, `first_as`, `exec`, `Db.sql { .. }`, a
-transaction's statements and a view's `VIEW: Tokens = quote { .. }`:
+transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = quote { .. }`:
 
 | Where the cursor is | Completion offers |
 |---|---|
 | after `FROM`, `JOIN`, `INTO`, `UPDATE` | the tables and views (`detail`: `table: Product`) |
 | after `p.` (a table or its alias), `excluded.` | that table's columns: `products.upc: ?[]u8, TEXT NULL`, with the field's declaration (`@orm.unique pub upc: ?[]u8`) and `///` doc |
+| after `AS` in `orm.view(Row, { .. })` | `Row`'s fields: the names the view's columns take, with their types and docs |
 | after `$` | the locals that bind: a column type or `?` of one (`$min: i64 (binds as INTEGER)`), then the structs whose fields do (`$body.name`); `$body.` completes the struct's fields as Charmi does |
 | anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, the functions the translator accepts, the keywords |
 
@@ -245,7 +256,8 @@ token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In V
 (keywords, functions, strings, numbers) and `$x` / `$(expr)` as parameters (`syntaxes/charmi-orm-sql.tmLanguage.json`,
 an injection into Charmi).  The cursor's statement is found from the text (a brace group after `.query` and the
 others): a statement whose database type the server cannot tell (a receiver it did not type) gets the ordinary
-completion, and a view's quote uses the program's first database type.
+completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has `V` (a view's quote, the
+program's first); a view's columns are its `Row`'s fields.
 
 ## Compared
 

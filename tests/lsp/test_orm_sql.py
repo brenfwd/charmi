@@ -68,6 +68,42 @@ fn find(db: &mut Db) !void {
 }
 """
 
+VIEWS = """\
+import std.db.orm
+import std.db.sqlite
+import std.str.String
+
+const Product = struct {
+    @orm.primary_key pub id: i64,
+    pub name: []u8,
+}
+
+const Item = struct {
+    @orm.primary_key pub id: i64,
+    pub product_id: ?i64,
+}
+
+/// What the API sends for a product.
+const WireProduct = struct {
+    pub id: i32,
+    pub name: String,
+    /// How many of it are in the fridge.
+    pub in_fridge: i32,
+}
+
+const ProductView = orm.view(WireProduct, {
+    SELECT p.id, p.name, (SELECT count(*) FROM items i WHERE i.product_id = p.id) AS in_fridge FROM products p
+})
+
+const Db = orm.Database(struct { pub products: Product, pub items: Item, pub product_view: ProductView }, sqlite.Driver)
+
+fn list(db: &mut Db) !void {
+    defer let rows = db.query_as(WireProduct, { SELECT * FROM product_view WHERE in_fridge > 0 })?
+    _ = rows.len()
+    Ok()
+}
+"""
+
 
 def labels(items: list) -> list[str]:
     return [i["label"] for i in items]
@@ -83,11 +119,13 @@ class OrmSqlTest(unittest.TestCase):
         cls.c = Shared.start()
         cls.doc = Doc(cls.c, "orm_sql.charmi", PROGRAM)
         cls.bad = Doc(cls.c, "orm_sql_bad.charmi", BAD)
+        cls.views = Doc(cls.c, "orm_sql_views.charmi", VIEWS)
 
     @classmethod
     def tearDownClass(cls):
         cls.doc.close()
         cls.bad.close()
+        cls.views.close()
 
     def complete(self, needle: str, delta: int = 0) -> list:
         return self.doc.completion(self.doc.at(needle, delta=delta))
@@ -164,6 +202,28 @@ class OrmSqlTest(unittest.TestCase):
         self.assertIn("nmae", d["message"])
         start, end = self.bad.span(d["range"])
         self.assertEqual(BAD[start:end], "nmae")
+
+    def test_view_body_is_sql(self):
+        v = self.views
+        self.assertEqual(v.codes(), [])
+        # `orm.view(Row, { .. })`: tables after FROM, a table's columns after `p.`.
+        got = labels(v.completion(v.at("FROM products p", delta=5)))
+        self.assertEqual(got, ["products", "items", "product_view"])
+        self.assertEqual(labels(v.completion(v.at("p.name", delta=2))), ["id", "name"])
+        # After `AS`: the row type's fields, the names the view's columns take.
+        items = v.completion(v.at("AS in_fridge", delta=3))
+        self.assertEqual(labels(items), ["id", "name", "in_fridge"])
+        self.assertIn("i32", items[2]["detail"])
+        self.assertIn("How many of it are in the fridge.", items[2]["documentation"]["value"])
+
+    def test_view_columns_are_its_row_types(self):
+        v = self.views
+        h = hover_text(v.hover(v.at("product_view WHERE")))
+        self.assertIn("view product_view", h)
+        self.assertIn("in_fridge: i32", h)
+        h = hover_text(v.hover(v.at("in_fridge > 0")))
+        self.assertIn("product_view.in_fridge: i32", h)
+        self.assertIn("How many of it are in the fridge.", h)
 
 
 if __name__ == "__main__":

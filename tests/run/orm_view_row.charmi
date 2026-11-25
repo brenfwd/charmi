@@ -32,6 +32,7 @@ const Forecast = struct {
     @orm.default("1") pub enabled: bool,
     @orm.default("2") pub days: i64,
     @orm.default("0") pub utc_offset: i64,
+    @orm.default("'08:00'") pub at_time: []u8,
     pub last_sent_on: ?[]u8,
 }
 
@@ -72,7 +73,13 @@ const Schema = struct {
 
 const Db = orm.Database(Schema, sqlite.Driver)
 
-const Settings = struct { pub enabled: bool, pub days: i32, pub devices: i64, pub who: String, pub ratio: ?f64 }
+const Settings = struct {
+    pub enabled: bool,
+    pub days: i32,
+    pub devices: i64,
+    pub who: String,
+    pub ratio: ?f64,
+}
 
 const Due = struct { pub login: String }
 
@@ -102,7 +109,11 @@ pub fn main(env: Env) !void {
     // A plain query reads the view's columns as the row type declares them: `source` is a `Source`.
     defer let raw = db.query { SELECT source, nlines FROM product_view WHERE name = "Tea" }?
     for r in raw.as_slice() {
-        out.println("raw: {}, {} lines", if r.source == Source.user { "user" } else { "openfoodfacts" }, r.nlines)?
+        out.println(
+            "raw: {}, {} lines",
+            if r.source == Source.user { "user" } else { "openfoodfacts" },
+            r.nlines,
+        )?
     }
     out.println("view sql: {}", comptime orm.view_sql(Db.SCHEMA, 3))?
 
@@ -116,7 +127,14 @@ pub fn main(env: Env) !void {
                $devices AS devices, $who AS who, $ratio AS ratio
     })?
     if s.get() is Some(v) {
-        out.println("settings: enabled {}, days {}, devices {}, who {}, ratio {}", v.enabled, v.days, v.devices, &v.who, v.ratio ?? 0.0)?
+        out.println(
+            "settings: enabled {}, days {}, devices {}, who {}, ratio {}",
+            v.enabled,
+            v.days,
+            v.devices,
+            &v.who,
+            v.ratio ?? 0.0,
+        )?
     }
     let _ = db.exec { INSERT INTO forecasts (login, last_sent_on) VALUES ($who, "2000-01-01") }?
     defer let again = db.first_as(Settings, {
@@ -125,11 +143,19 @@ pub fn main(env: Env) !void {
     })?
     if again.get() is Some(v) { out.println("settings again: enabled {}", v.enabled)? }
 
-    // `UPDATE .. FROM`: the local time is worked out once per row, in the FROM, not at every use.
+    // `UPDATE .. FROM` (fridgie's due_now): the local time and the slot's date are worked out once per row, in the
+    // FROM, not at each of their seven uses.
+    // A day: the latest slot is always within it, so the row is due whatever the time of day.
+    let late: i64 = 1440
     defer let due = db.query_as(Due, {
-        UPDATE forecasts SET last_sent_on = l.today
-        FROM (SELECT login, date(datetime("now", printf("%+d minutes", utc_offset))) AS today FROM forecasts) AS l
-        WHERE forecasts.login = l.login AND enabled AND (last_sent_on IS NULL OR last_sent_on < l.today)
+        UPDATE forecasts SET last_sent_on = l.slot
+        FROM (SELECT login, now_local,
+                     date(now_local, CASE WHEN time(now_local) >= at_time || ":00" THEN "+0 days" ELSE "-1 days" END) AS slot,
+                     at_time AS slot_time
+              FROM (SELECT login, at_time, datetime("now", printf("%+d minutes", utc_offset)) AS now_local FROM forecasts)) AS l
+        WHERE forecasts.login = l.login AND enabled
+          AND CAST((julianday(l.now_local) - julianday(l.slot || " " || l.slot_time)) * 1440 AS INTEGER) <= $late
+          AND (last_sent_on IS NULL OR last_sent_on < l.slot)
         RETURNING login
     })?
     for d in due.as_slice() { out.println("due: {}", &d.login)? }
