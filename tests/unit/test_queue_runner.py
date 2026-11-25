@@ -60,6 +60,7 @@ class FakeSteps:
         self.fixes = []
         self.kept, self.probe_count = [], 0
         self.spot_tests = None
+        self.on_gate = None  # called inside the gate (a test's `./x queue evict` while it runs)
         self.kicks = 0  # master-ci starts asked for (one per push to the trunk)
         self.master_ci_dir = master_ci_dir  # master-ci's verdicts (`latest`); none there unless a test writes one
 
@@ -94,6 +95,8 @@ class FakeSteps:
 
     def gate(self):
         self.calls.append("gate")
+        if self.on_gate:
+            self.on_gate()
         together = self.has("pair-a") and self.has("pair-b")  # red only when both lanes are in
         return not (self.has("gate-bad") or together), "VERIFY full=1 bootstrap=0\nFAIL: test_x"
 
@@ -464,6 +467,46 @@ class TrainTest(QueueRepo, unittest.TestCase):
         self.run_queue(once=True)
         self.assertEqual(self.lanes("landed"), ["a", "b"])
         self.assertIn(" RETRY a ", self.events())
+
+    def test_a_manual_eviction_abandons_the_gate_and_merges_the_rest_again(self):
+        self.set_evict(True)
+        for lane, name in (("a", "a.txt"), ("b", "b.txt"), ("c", "c.txt")):
+            self.commit(lane, name, "x")
+            self.add(lane)
+        calls = []
+
+        def evict_b_in_the_gate():
+            calls.append(1)
+            if len(calls) == 1:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(qr.main(["evict", "b", "--reason", "slow"]), 0)
+                raise qr.EvictionRequested()
+
+        self.steps.on_gate = evict_b_in_the_gate
+        self.run_queue(once=True)
+        self.assertEqual((self.lanes("landed"), self.lanes("needs-author"), self.lanes("train")), (["a", "c"], ["b"], []))
+        self.assertIn(" EVICTED b (manual: slow)\n", self.events())
+        self.assertEqual(len(calls), 2)  # the gate ran again on the remaining lanes
+        self.assertEqual(sorted(self.master_files()), ["a.txt", "base.txt", "c.txt", GOLDENS])
+        self.assertEqual(os.listdir(qr.evict_dir()), [])
+
+    def test_evict_takes_a_pending_lane_to_needs_author_and_rm_removes_it(self):
+        self.commit("a", "a.txt", "x")
+        self.add("a")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(qr.main(["evict", "a", "--reason", "wrong"]), 0)
+            self.assertEqual((self.lanes("pending"), self.lanes("needs-author")), ([], ["a"]))
+            self.assertEqual(qr.main(["evict", "nope"]), 1)
+            self.assertEqual(qr.main(["rm", "a"]), 0)
+        self.assertEqual((self.lanes("needs-author"), self.lanes("removed")), ([], ["a"]))
+
+    def test_a_running_stage_is_killed_by_its_process_group_when_an_eviction_is_requested(self):
+        steps = qr.Steps(self.worktree)
+        self.patch(qr, "EVICT_POLL_SECONDS", 0.05)
+        with open(os.path.join(qr.evict_dir(), "x"), "w", encoding="utf-8") as f:
+            f.write("r\n")
+        with self.assertRaises(qr.EvictionRequested):
+            steps.sh("probe", "sh", "-c", "sleep 600 & wait", write_log=False)
 
     def test_a_single_red_lane_is_evicted_and_nothing_lands(self):
         self.set_evict(True)

@@ -247,6 +247,65 @@ def needing_author() -> list[Entry]:
     return entries(NEEDS_AUTHOR)
 
 
+class EvictionRequested(Exception):
+    """`./x queue evict` asked for a lane of the running train: the stage in flight was killed."""
+
+
+def evict_dir() -> str:
+    return state("evict")
+
+
+def evict_requests() -> dict[str, str]:
+    """The manual eviction requests (`./x queue evict`): lane (`/` as `%`) -> reason."""
+    found = {}
+    for name in sorted(n for n in os.listdir(evict_dir()) if not n.startswith(".")):
+        with contextlib.suppress(OSError), open(os.path.join(evict_dir(), name), encoding="utf-8") as f:
+            found[name] = f.read().strip()
+    return found
+
+
+def cmd_evict(args: argparse.Namespace) -> int:
+    """A coordinator takes a lane out of the batch in flight: the runner abandons the stage it runs and merges the
+    rest again (EVICTED <lane> (manual: ...)); a pending lane goes to needs-author at once."""
+    lane = args.lane.removeprefix("origin/")
+    reason = args.reason or "no reason given"
+    if any(e.lane == lane for e in in_train()):
+        name = lane.replace("/", "%")
+        tmp = os.path.join(evict_dir(), f".{name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(reason + "\n")
+        os.replace(tmp, os.path.join(evict_dir(), name))
+        print(f"queue: eviction of {lane} requested; the runner abandons its stage and merges the rest again")
+        return 0
+    for e in pending():
+        if e.lane == lane:
+            log(f"EVICTED {lane} (manual: {reason})")
+            hold_for_author(e, "EVICTED", f"(manual: {reason})")
+            return 0
+    print(f"queue: {lane} is not in the train or pending", file=sys.stderr)
+    return 1
+
+
+def apply_evictions(worktree: str, train: list[Entry]) -> bool:
+    """Carry out the requested evictions of lanes in `train` (a request for another lane is dropped); True when a
+    lane left, the rest merged onto a fresh origin/<trunk> again."""
+    old_integ = rev(worktree, f"origin/{INTEG}")
+    evicted = False
+    for name, reason in evict_requests().items():
+        os.remove(os.path.join(evict_dir(), name))
+        entry = next((e for e in train if e.lane == name.replace("%", "/")), None)
+        if entry is None:
+            log(f"NOTE eviction of {name} dropped: not in the train")
+            continue
+        log(f"EVICTED {entry.lane} (manual: {reason})")
+        hold_for_author(entry, "EVICTED", f"(manual: {reason})", worktree)
+        train.remove(entry)
+        evicted = True
+    if evicted and train:
+        merge_train(worktree, train, keep_fixes_of=old_integ)
+    return evicted
+
+
 def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", **extra) -> None:
     """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
     `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
@@ -474,7 +533,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 def cmd_rm(args: argparse.Namespace) -> int:
     lane = args.lane.removeprefix("origin/")
-    for e in pending():
+    for e in pending() + needing_author():
         if e.lane == lane:
             e.move("removed", reason="removed by hand")
             log(f"REMOVED {e.lane}")
@@ -615,6 +674,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+EVICT_POLL_SECONDS = 3.0  # how often a running stage looks for a manual eviction request
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """Kill a stage's process group (it started its own session) and reap it."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.communicate()
+
+
 class Steps:
     """The train's stages and its wait for a fixer.  The real ones run the repository's tools in the runner's
     worktree, each stage's output in log_dir (`./x why queue`); tests replace them."""
@@ -632,14 +701,24 @@ class Steps:
            write_log: bool = True) -> tuple[bool, str]:
         """Run one stage; its output goes to log_dir/train-STAGE.out (unless the caller writes it), with a
         `GATE FAILED` line when it is red."""
-        try:
-            # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
-            # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
-            done = subprocess.run(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, timeout=timeout, env={**os.environ, **(env or {})}, check=False)
-            ok, out = done.returncode == 0, done.stdout
-        except subprocess.TimeoutExpired:
-            ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+        # stderr into stdout, in order: appended after it, git's warnings ended the output and became the
+        # evidence of an EVICTED line instead of the verdict (r-codes, 2026-11-23).
+        proc = subprocess.Popen(list(argv), cwd=self.worktree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, env={**os.environ, **(env or {})}, start_new_session=True)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                out, _ = proc.communicate(timeout=EVICT_POLL_SECONDS)
+                ok = proc.returncode == 0
+                break
+            except subprocess.TimeoutExpired:
+                if evict_requests():  # only this stage's own process group dies
+                    kill_group(proc)
+                    raise EvictionRequested() from None
+                if time.monotonic() >= deadline:
+                    kill_group(proc)
+                    ok, out = False, f"{' '.join(argv[:3])}: no result in {timeout} s"
+                    break
         if write_log:
             self.write_stage_log(stage, ok, out)
         return ok, out
@@ -1248,25 +1327,36 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     started = time.time()
     resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     while True:
+        if apply_evictions(worktree, train):  # a manual `./x queue evict`: the rest on a fresh origin/<trunk>
+            if not train:
+                return
+            resume_at = ""
+            continue
         missing = unmerged(worktree, train)
         if missing:
             log(f"CONFLICT {' '.join(missing)}: not merged into origin/{INTEG} (a fixer merges "
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
             await_fix(worktree, steps)
             continue
-        stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
-        resume_at = ""
-        if not stage:
-            stage, out = land(worktree, steps, train)
+        try:
+            stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
+            resume_at = ""
             if not stage:
-                break
+                stage, out = land(worktree, steps, train)
+                if not stage:
+                    break
+            evicted = stage not in ("moved", "conflict") and EVICT and evict_culprit(worktree, steps, train, stage, out)
+        except EvictionRequested:  # the stage (or a bisect probe) was killed: the loop's top evicts, merges, restarts
+            log("ABANDONED the stage in flight: a lane is evicted by hand")
+            resume_at = ""
+            continue
         if stage == "moved":
             git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
             log(f"PUSHED origin/{INTEG} -> {short(worktree)}: the train starts again from preflight")
             continue
         if stage == "conflict":
             log(out)
-        elif EVICT and evict_culprit(worktree, steps, train, stage, out):
+        elif evicted:
             if not train:
                 return
             resume_at = stage
@@ -1274,6 +1364,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
                 f"a fixer pushes the fix to origin/{INTEG}")
+        if evict_requests():  # do not wait for a fixer: the loop's top evicts first
+            continue
         await_fix(worktree, steps)
     head = short(worktree)
     for e in train:
@@ -1477,7 +1569,12 @@ def main(argv: list[str]) -> int:
     pr = sub.add_parser("promote", help="make a DEMOTED optimistic category optimistic again (a fresh revert window)")
     pr.add_argument("category")
     pr.set_defaults(run=cmd_promote)
-    rm = sub.add_parser("rm", help="take a pending lane out of the queue")
+    ev = sub.add_parser("evict", help="take a lane out of the running batch (needs-author); the runner abandons "
+                                      "its stage and merges the rest again")
+    ev.add_argument("lane")
+    ev.add_argument("--reason", default="")
+    ev.set_defaults(run=cmd_evict)
+    rm = sub.add_parser("rm", help="take a pending or needs-author lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
     args = ap.parse_args(argv)
