@@ -597,7 +597,7 @@ class Steps:
         self.worktree = worktree
         self.probes = 0
         self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
-        self.master_ci_dir = os.environ.get("CHARMI_MASTER_CI_DIR") or os.path.expanduser(MASTER_CI_DIR)
+        self.master_ci_dir = os.path.expanduser(MASTER_CI_DIR)
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
         os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
         os.environ.setdefault("CHARMI_IO_WEIGHT", GATE_IO_WEIGHT)
