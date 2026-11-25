@@ -13,14 +13,13 @@ words=()
 while IFS= read -r w; do [ -n "$w" ] && words+=("$w"); done < <(cd "$root" && uv run -q python tools/llvm_config.py --link static | tr ' ' '\n')
 cd "$here"
 if [ "$(uname)" = Darwin ]; then
-    # libSystem's dlopen/dlsym work in place: LLJIT finds scm_* in the executable's export trie.
+    # scmjit.charmi's dl* (`replace_libc`) serve the executable's own calls (LLVM's); libSystem keeps its own.
     extra=(--link-arg=-Wl,-exported_symbol,_scm_display)
     clang -dynamiclib -undefined dynamic_lookup -Wl,-fixup_chains -O2 -o libscm.so libscm.c
     run=()
 else
-    # LLVM-libc's static dlopen is a stub: LLVM's dl* calls go to scmjit.charmi's __wrap_* (dl.charmi).
-    extra=(--link-arg=--wrap=dlopen --link-arg=--wrap=dlsym --link-arg=--wrap=dlerror --link-arg=--wrap=dlclose
-           --link-arg=--export-dynamic-symbol=scm_*)
+    # LLVM-libc's static dlopen is a stub: scmjit.charmi defines dl* itself (`replace_libc`, dl.charmi).
+    extra=(--link-arg=--export-dynamic-symbol=scm_*)
     clang -shared -fPIC -nostdlib -O2 -o libscm.so libscm.c
     run=("$root/x" run --)
 fi
