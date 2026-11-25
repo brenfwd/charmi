@@ -2,6 +2,7 @@
 
 import std.db.orm
 import std.db.orm.core
+import std.meta
 import std.meta.text
 
 /// The error for a `T` a text or blob parameter cannot take, at the statement.
@@ -26,5 +27,89 @@ pub fn bytes_arg_error(comptime T: type, comptime blob: bool) orm.Arg(T, blob) {
                 core.cat(text.name(T), "`", ""),
             ),
         )
+    }
+}
+
+/// How many `?` wrap `T` (through references): `[]u8` 0, `?[]u8` 1, `??[]u8` 2.
+fn option_depth(comptime T: type) usize {
+    comptime if T.kind_of == .Ref {
+        option_depth(T.child)
+    } else if orm.is_option(T) {
+        1 +% option_depth(T.variants[0].payload)
+    } else {
+        0
+    }
+}
+
+/// The check of a patch value `$p ?? col` (`at`: the `$p` tokens): `T` is `$p`'s type and must have one `?` more
+/// than the column's (`nullable`).  With fewer, `?? col` never applies (and None writes NULL).
+fn patch_check(
+    comptime at: Tokens,
+    comptime T: type,
+    comptime nullable: bool,
+    comptime column: []u8,
+) {
+    comptime {
+        let depth = option_depth(T)
+        let own: usize = if nullable { 1 } else { 0 }
+        if depth > own { return }
+        let want = text.concat(if own == 1 and depth == 0 { "??" } else { "?" }, text.name(T))
+        let never = if nullable and depth == 1 {
+            "`): `?? col` never applies, and None writes NULL"
+        } else {
+            "`): `?? col` never applies"
+        }
+        @compile_error_at(
+            at.span(),
+            core.cat(
+                "the patch value for `",
+                column,
+                core.cat("` has the column's own type (`", text.name(T), never),
+            ),
+            core.cat("to keep the column when the value is absent, make it `", want, "`"),
+        )
+    }
+}
+
+/// The check of a `coalesce($x, ..)` argument: a `$x` that is never NULL makes the fallbacks dead.
+fn coalesce_check(comptime at: Tokens, comptime T: type) {
+    comptime {
+        if option_depth(T) > 0 { return }
+        @compile_error_at(
+            at.span(),
+            core.cat(
+                "`coalesce` argument of type `",
+                text.name(T),
+                "` is never NULL, so the fallback never applies",
+            ),
+            core.cat("make the argument a `?", text.name(T), "`, or drop the `coalesce`"),
+        )
+    }
+}
+
+/// The statement's compile-time check of parameter `prm` (patch value, or non-last `coalesce` argument), reported
+/// at the parameter's tokens.  `check` names `param_check` where the statement is (the macro's own scope).
+pub fn param_check_code(s: &core.Schema, prm: core.Param, check: Tokens) Tokens {
+    let code = prm.code
+    if prm.coalesced {
+        return quote { comptime { $check({ $code }, @type_of($code), true, false, "") } }
+    }
+    if not prm.patch { return quote {} }
+    let col = s.columns[prm.ty.column ?? 0]
+    let nullable = meta.lit(col.nullable)
+    let name = meta.lit(col.name)
+    quote { comptime { $check({ $code }, @type_of($code), false, $nullable, $name) } }
+}
+
+/// `coalesce_check` for a coalesce argument, else `patch_check`.
+pub fn param_check(
+    comptime at: Tokens,
+    comptime T: type,
+    comptime coalesced: bool,
+    comptime nullable: bool,
+    comptime column: []u8,
+) {
+    comptime {
+        if coalesced { coalesce_check(at, T) } else { patch_check(at, T, nullable, column) }
     }
 }
