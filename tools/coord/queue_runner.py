@@ -918,12 +918,30 @@ FAILURE_LINE = re.compile(r"^(VERIFY |GATE |FAIL|ERROR|.*\b(FAIL|FAILED|Error|er
 GIT_WARNING = re.compile(r"^(warning|hint): ")
 
 
+UNITTEST_FAIL = re.compile(r"^(FAIL|ERROR): \S+")  # unittest's `FAIL: test_x (module.Class.test_x)`
+UNITTEST_ASSERT = re.compile(r"^\w*(Error|Exception)\b")  # the traceback's last line: `AssertionError: -9 != 0`
+KILLED = re.compile(r"\b(Killed|SIGKILL)\b|exit(?:ed)?(?: status| code)? (?:137|-9)\b|: -9 != 0\b")
+
+
+def first_unittest_failure(lines: list[str]) -> list[str]:
+    """The first failing test's name line and its assertion line (the next traceback end after it); [] if none."""
+    stripped = [line.strip() for line in lines]
+    for i, line in enumerate(stripped):
+        if UNITTEST_FAIL.match(line):
+            return [line, *[x for x in stripped[i + 1:] if UNITTEST_ASSERT.match(x)][:1]]
+    return []
+
+
 def failure_lines(text: str, n: int = 6) -> str:
-    """The evidence of a RED or EVICTED line: the output's failure lines (the last n), else its last lines; never
-    git's warnings (`warning: exhaustive rename detection was skipped`), which say nothing about the failure."""
+    """The evidence of a RED, EVICTED or FAST-RED line: the first failing test (name and assertion), then the
+    output's failure lines (the last n), else its last lines; never git's warnings (`warning: exhaustive rename
+    detection was skipped`), which say nothing about the failure.  A SIGKILLed child says so (memory: retry)."""
     lines = [line for line in text.strip().splitlines() if not GIT_WARNING.match(line.strip())]
     failing = [line for line in lines if FAILURE_LINE.match(line.strip())]
-    return last_lines("\n".join(failing or lines), n)
+    tail = (failing or lines)[-n:]
+    head = [line for line in first_unittest_failure(lines) if line not in [t.strip() for t in tail]]
+    note = ["killed (memory), retry"] if KILLED.search(text) else []
+    return last_lines("\n".join([*note, *head, *tail]), n + len(head) + len(note))
 
 
 def short(worktree: str) -> str:
