@@ -111,6 +111,12 @@ class ToolchainPackageTests(ToolchainCase):
         self.assertIn("run `charmi add web`", r.stderr)
         self.assertIn("main.charmi:3", r.stderr)
 
+    def test_a_typo_of_a_first_party_name(self) -> None:
+        app = self.app("")
+        r = self.charmi("add", "wbe", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("did you mean `web`? It comes with the toolchain: `charmi add web`", r.stderr)
+
     def test_toolchain_names_only_first_party_packages(self) -> None:
         app = self.app('util = "toolchain"\n', main="pub fn main() i32 { 0 }\n")
         r = self.charmi("check", cwd=app)
@@ -156,6 +162,24 @@ class PatchTests(ToolchainCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "hello from web 7")
         self.assertNotIn("web: using", run.stderr)
+
+    def test_charmi_dev_checks_its_arguments_at_once(self) -> None:
+        self.checkout()
+        app = self.app('web = "toolchain"\n')
+        r = self.charmi("dev", "zzz", "../checkout/web", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`zzz` is not a dependency of this package", r.stderr)
+        r = self.charmi("dev", "web", "../nowhere", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`../nowhere` is not a package: it has no charmi.toml", r.stderr)
+        self.write(os.path.join(self.tmp, "other", "charmi.toml"), '[package]\nname = "other"\n')
+        r = self.charmi("dev", "web", "../other", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`../other` holds the package `other`, not `web`", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(app, "charmi.local.toml")))
+        off = self.charmi("dev", "web", "--off", cwd=app)
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("web: no [patch] in charmi.local.toml, so nothing to turn off", off.stderr)
 
     def test_a_committed_patch_in_charmi_toml(self) -> None:
         self.checkout()
@@ -206,6 +230,8 @@ class LockAndDisplayTests(ToolchainCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         now = self.lock_toolchain(app)
         self.assertRegex(now, r"^[0-9a-f]{12}$")
+        # The lock is committed: no path of this machine in it.
+        self.assertIn('source = "toolchain"', self.read(os.path.join(app, "charmi.lock")))
         lock = os.path.join(app, "charmi.lock")
         self.write(lock, self.read(lock).replace(now, "0123456789ab"))
         # Another toolchain builds (a note, never a failure) and `fetch` keeps the recorded one.
@@ -289,6 +315,15 @@ class SubdirTests(ToolchainCase):
         run = self.charmi("run", cwd=app)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.strip(), "hello from z")
+
+    def test_charmi_add_a_subdir_without_a_package(self) -> None:
+        repo = self.monorepo()
+        app = self.app("", main=MAIN_IMPORTING_Z)
+        r = self.charmi("add", repo.url, "--subdir", "pkg/nope", "--tag", "v1.0.0", cwd=app)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("`pkg/nope` of", r.stderr)
+        self.assertIn("has no charmi.toml with a `[package] name`", r.stderr)
+        self.assertNotIn("nope", self.read(os.path.join(app, "charmi.toml")))
 
     def test_a_git_package_file_is_named_by_its_tag(self) -> None:
         repo = self.monorepo(Z_SRC + 'pub fn broken() u32 { "no" }\n')
