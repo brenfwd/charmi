@@ -185,6 +185,10 @@ let changed = db.exec {
 }?
 ```
 
+A patch value with the column's own type is a compile error (`lines = $text ?? lines` with `text: ?[]u8` on a nullable
+column would write NULL for None and never keep `lines`): write `??[]u8`.  Likewise `coalesce($x, col)` needs `$x` to be
+a `?T`.
+
 `$p ?? e` renders `CASE WHEN ?1 THEN ?2 ELSE e END`: one statement for every combination of fields.
 
 ## Views
