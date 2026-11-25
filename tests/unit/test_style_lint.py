@@ -137,6 +137,27 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual([f.value for f in sl.compare([grown], [row], ran)[0]], [71])
         self.assertEqual(sl.compare([shrunk], [row], ran), ([], [], [sl.Row("too-long-fn", "std/a.charmi", "f", 65)]))
 
+    def test_a_fixed_functions_row_is_not_taken_by_a_same_named_new_offender(self) -> None:
+        row = sl.Row("too-long-fn", "std/a.charmi", "call", 100)
+        other = sl.Finding("too-long-fn", "std/b.charmi", 1, "call", "", "", 61)
+        ran = {"too-long-fn"}
+        new, stale, _ = sl.compare([other], [row], ran, defined=lambda r: r.path == "std/a.charmi")
+        self.assertEqual(([f.path for f in new], stale), (["std/b.charmi"], [row]))
+        new, stale, _ = sl.compare([other], [row], ran)  # a moved function keeps its row
+        self.assertEqual((new, stale), ([], []))
+
+    def test_update_drops_a_row_that_no_longer_offends(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "std"))
+            os.makedirs(os.path.join(d, "tools"))
+            with open(os.path.join(d, "std", "a.charmi"), "w", encoding="utf-8") as f:
+                f.write("pub fn call() void {}\n")
+            with open(os.path.join(d, "tools", "style-lint-baseline.tsv"), "w", encoding="utf-8") as f:
+                f.write("too-long-fn\tstd/a.charmi\tcall\t100\n")
+            with mock.patch.object(sl, "collect", return_value=([], {"too-long-fn"}, "")):
+                self.assertEqual(sl.run(d, update=True, quiet=True, cc=""), 0)
+            self.assertFalse(os.path.exists(os.path.join(d, "tools", "style-lint-baseline.tsv")))
+
     def test_rows_of_rules_that_did_not_run_are_kept(self) -> None:
         new, stale, _ = sl.compare([], [sl.Row("c1-new", "std/a.charmi", "A.new")], set())
         self.assertEqual((new, stale), ([], []))
