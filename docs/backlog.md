@@ -83,7 +83,7 @@ Lean output
 30. **Gpa 64-byte header per block** (M, Opus): a 16-byte block takes a 128-byte stride; a slab with one live block is never returned.
 31. **RELR (`-z pack-relative-relocs`)** (S, Sonnet): a static-PIE linking libcrypto carries ~23,300 `RELATIVE` relocs (~560 KB of 6.5 MB); the entry already applies RELR; check the in-process lld takes the flag.
 32. **RELRO before init-array** (S, Opus): `mprotect` in the self-relocation entry as machine code; nothing registers init-array callbacks today.
-33. **Idle fiber wakeups** (M, Opus): a fiber cannot wait on a socket and an `Inbox` at once, so each connection fiber wakes every 50 ms (an idle 50-player server: 1,000 wakeups/s); needs multi-source wait.
+33. **Idle fiber wakeups** (M, Opus): a fiber cannot wait on a socket and a `Channel` at once, so each connection fiber wakes every 50 ms (an idle 50-player server: 1,000 wakeups/s); needs multi-source wait.
 
 Platform and tooling
 34. **macOS, unverified without a Mac** (S, Sonnet, needs `ssh machost`): rerun tools/target_smoke.sh and record the results (case-exact lookup, libclang.dylib vs bindings 18.1.1, SDK zlib.h, 29_env_io cross probe); find how a macOS header reached the `aarch64-linux-gnu.2.35` spawn probe (rerun with `CHARMI_NO_CACHE=1`, print `cheaders.preprocessor_commands`); `charmc bindgen /usr/include/X.h` mapping to the SDK; a `// run-hosts:` filter in tests/unit/test_cross.py in place of CROSS_SKIP; AArch64 static-PIE ASLR on a real kernel (`tests/run/static_pie_aslr.charmi addr` twice); `charmi watch` on macOS: `proc_listchildpids` in `sys.child_pids` (a cancelled `run`'s program keeps running) and native FSEvents / kqueue notifications (measure first).

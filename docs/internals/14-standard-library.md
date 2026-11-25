@@ -316,7 +316,7 @@ examples and std's tests for whoever has one.
   its type (`opaque_fits`; outside memory: `opaque_fits_ext`, by the
   parameter's pointee types).  A std struct declaring `INTERIOR_MUT`
   (`types.StructType.interior`: `sync.Channel`, `sync.Mutex`,
-  `sync.RwLock`, `fiber.Inbox`) is writable behind a `&`
+  `sync.RwLock`, `sync.Channel`) is writable behind a `&`
   (`writable_pointees`, `interior_mut`), and a shared loan of one is a
   store target when the argument reaches it, or memory inside it
   (`reaches_inside`: a guard's value), that way; such a target receives
@@ -328,9 +328,9 @@ examples and std's tests for whoever has one.
   `Poller` (timeout 0 with fibers queued, else until the earliest timer,
   else none), re-queue each fiber whose I/O token arrived (the token is the
   fiber record's address, registered only while it waits) and, on the
-  waker's token 0, every fiber parked on an `Inbox`, then the expired
+  waker's token 0, every fiber parked on a `Channel`, then the expired
   timers of the indexed heap (deadline, spawn order).  Parks
-  (`yield_now`, `sleep`, an I/O wait, `join`, `Inbox.recv`) record the
+  (`yield_now`, `sleep`, an I/O wait, `join`, `Channel.recv`) record the
   wait and switch to `main`; the run-queue ring and the timer heap have a
   slot per live fiber, reserved at spawn (`reserve`).  An off-fiber `join`
   drives until its packet's header says done; `close` drives until no

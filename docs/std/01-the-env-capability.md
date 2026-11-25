@@ -17,7 +17,7 @@ accessors all take `&Self`, so their results live side by side:
 | `env.clock()` | `&time.Clock`: `now()`, `wall()`, `sleep(d)`, `sleep_until(t)` |
 | `env.random()` | `&crypto.Random`: `fill(buf)`, `next_u64()`, `below(n)`, `siphash_key()` (the kernel's getrandom) |
 | `env.spawner()` | `&process.Spawner`: `spawn(alloc, &cmd)`, `status(alloc, &cmd)`, `output(alloc, &cmd)` |
-| `env.signals()` | `&signal.Signals`: `signal.listen(env.signals(), &inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Inbox` messages (std.os.signal) |
+| `env.signals()` | `&signal.Signals`: `signal.listen(env.signals(), &inbox, &[Signal.Interrupt, ...])`, SIGINT / SIGTERM / SIGHUP as `Channel` messages (std.os.signal) |
 | `env.args()` / `env.vars()` | `process.Args` / `process.Vars`, views of argv / the start-up environment |
 | `env.allocator()` | the process allocator, a `mem.Allocator`: the platform's `malloc`, or std's correctness allocator (the process `Gpa`) under `--leak-check` |
 | `env.alloc_stats()` | its statistics (`live_allocations` is 0 once everything is released; `bad_frees` only under `--leak-check`) |
