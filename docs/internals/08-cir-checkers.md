@@ -432,10 +432,7 @@ reached them yet, else in the next.  So the queue makes exactly the visits
 of the old round-robin sweep that can change a state, in the sweep's order:
 the states, and the join errors linearity reports while iterating (L0002 /
 L0102, `always=True`), are the sweep's by construction.  The guard is
-`MAX_ROUNDS * blocks` visits.  `CHARMI_DATAFLOW_CHECK=1` also runs the old
-sweeps (`_FnChecker.sweep` on a checker with scratch diagnostics,
-`borrow.may_hold_sweep` / `liveness_sweep`, `ranges.liveness_sweep`) and
-raises if any result differs (moved-at spans included).  The reporting
+`MAX_ROUNDS * blocks` visits.  The reporting
 passes of linearity and borrow are unchanged (one transfer per block in
 RPO); ranges.py's own priority worklist (`WIDEN_DELAY`, narrowing) is
 untouched (its check pass is folded into it, below).  Visits per
