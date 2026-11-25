@@ -198,7 +198,6 @@ class CacheCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.xdg = os.path.join(self.tmp, "xdg")
         os.mkdir(self.xdg)
-        _compiler.share_c_facts(self.xdg)
         self.out = os.path.join(self.tmp, "out")
         os.mkdir(self.out)
         self.pkg = make_package(self.tmp)
