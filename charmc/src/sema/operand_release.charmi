@@ -1,6 +1,6 @@
-// sema.operand_release: a struct, tuple or array literal releases the linear operands it has already evaluated when
-// a later operand leaves early (`?`, `return`, `break`, `continue`), as an implicit `defer` per operand would
-// (decisions operand-release).
+// sema.operand_release: a struct, tuple or array literal, and a call's arguments, release the linear operands already
+// evaluated when a later operand leaves early (`?`, `return`, `break`, `continue`), as an implicit `defer` per
+// operand would (decisions operand-release).
 //
 // `P { a: f()?, b: g()? }` is checked as
 //
@@ -42,6 +42,7 @@ import sema.stmts as hstmts
 import sema.stmts.HStmtId as StmtId
 import sema.types
 import sema.types.SelfRelease
+import sema.types.Ty
 import sema.types.Types
 import sema.types_kind.is_linear
 import sema.variants_util.mk_block
@@ -52,8 +53,9 @@ import std.collections.List
 import support.ids.TypeId
 
 /// What the operands are, for the diagnostic: the fields of a struct (operand `i` is field `fields[i]`), the
-/// elements of a tuple or array, or the fields of a type `build` makes.
-pub const Owner = enum { Fields(TypeId), Elements }
+/// elements of a tuple or array, the fields of a type `build` makes, or a call's arguments (its receiver, callee or
+/// view first).
+pub const Owner = enum { Fields(TypeId), Elements, Args }
 
 /// The name a hoisted operand is bound to; a user cannot write it.
 const HIDDEN: []u8 = "released operand"
@@ -192,10 +194,71 @@ pub fn release_in_order(
     let (last, _) = last_leaving(&ck.hir, ops.as_slice())? ?? return Ok()
     for i in 0..last +% 1 {
         let h = *(ops.get(i) ?? break)
+        if is_reference_local(ck, h)? { continue }
         let held = hoist(ck, bc, h, None, i < last, stmts)?
         if ops.get_mut(i) is Some(slot) { *slot = held }
     }
     Ok()
+}
+
+/// Whether `h` names a local holding a reference (`&T`, `&mut T`, a `dyn` view): evaluating it later reads the same
+/// reference, and leaving it in place keeps it a reborrow (hoisting would move a `&mut` out of its local).
+fn is_reference_local(ck: &mut Checker, h: ExprId) Abort!bool {
+    let x = *ck.hir.expr(h)?
+    if not (x.kind is HExprKind.LocalRef(_)) { return Ok(false) }
+    if is_linear(&mut ck.ts, x.ty)? { return Ok(false) }
+    Ok(
+        match ck.ts.kind(x.ty) {
+            Ty.Ref(_) | Ty.Dyn(_) => true,
+            _ => false,
+        },
+    )
+}
+
+/// A call `call` (a direct, method, indirect, view or builtin call) whose arguments are rewritten as a literal's
+/// operands: in `f(a()?, b()?)` the value of `a()` is released when `b()?` leaves.  The callee of an indirect call
+/// and the view of a view call are evaluated first, so they are its first operands.  `call` itself when nothing
+/// needs releasing.
+pub fn release_call(ck: &mut Checker, bc: &mut BodyChecker, call: ExprId) Abort!ExprId {
+    let x = *ck.hir.expr(call)?
+    let (first, args): (?ExprId, hir.ExprRun) = match x.kind {
+        HExprKind.Call(c) => (None, c.args),
+        HExprKind.CallIndirect(c) => (Some(c.callee), c.args),
+        HExprKind.CallView(c) => (Some(c.view), c.args),
+        HExprKind.IntrinsicCall(c) => (None, c.args),
+        _ => return Ok(call),
+    }
+    defer var ops = List(ExprId).init(ck.alloc)
+    if first is Some(f) { ops.push(f)? }
+    ops.extend_from_slice(ck.hir.exprs_of(args))?
+    if ops.len() < 2 { return Ok(call) }
+    defer var stmts = List(StmtId).init(ck.alloc)
+    release_in_order(ck, bc, &mut ops, Owner.Args, &mut stmts)?
+    if stmts.len() == 0 { return Ok(call) }
+    let skip: usize = if first.is_some() { 1 } else { 0 }
+    let run = ck.hir.expr_run(ops.as_slice().slice(skip, ops.len()) ?? return Err(Abort.Internal))?
+    let head = *(ops.get(0) ?? return Err(Abort.Internal))
+    let kind = match x.kind {
+        HExprKind.Call(c) => HExprKind.Call(hir.HCall { func: c.func, args: run }),
+        HExprKind.CallIndirect(_) => HExprKind.CallIndirect(hir.HCallIndirect {
+            callee: head,
+            args: run
+        }),
+        HExprKind.CallView(c) => {
+            var v = c
+            v.view = head
+            v.args = run
+            HExprKind.CallView(v)
+        },
+        HExprKind.IntrinsicCall(c) => {
+            var v = c
+            v.args = run
+            HExprKind.IntrinsicCall(v)
+        },
+        _ => return Err(Abort.Internal),
+    }
+    (ck.hir.expr_mut(call) ?? return Err(Abort.Internal)).kind = kind
+    in_block(ck, x.ty, x.span, &stmts, call)
 }
 
 /// `lit` after the hoisting statements `stmts` as one block (`lit` itself when there are none).
@@ -234,6 +297,7 @@ fn report_no_release(
         match owner {
             Owner.Fields(_) => "a later field can leave here",
             Owner.Elements => "a later element can leave here",
+            Owner.Args => "a later argument can leave here",
         },
     )?
     let later = Label { span: exit, message: take(ck)? }
@@ -241,7 +305,14 @@ fn report_no_release(
     say_ty(ck, ty)?
     say(
         ck,
-        "` a `deinit(self: Self) void` method (or mark its release method `@release`), or bind this value with `let` and release it with `errdefer` before the literal",
+        "` a `deinit(self: Self) void` method (or mark its release method `@release`), or bind this value with `let` and release it with `errdefer` before the ",
+    )?
+    say(
+        ck,
+        match owner {
+            Owner.Args => "call",
+            _ => "literal",
+        },
     )?
     let help = take(ck)?
     error_full(ck, "L0001", msg, Some(sp), label, &[later], &expr.NO_NOTES, Some(help))
@@ -263,5 +334,6 @@ fn say_operand(ck: &mut Checker, owner: Owner, i: u32) Abort!void {
             say(ck, "element ")?
             say_u64(ck, i as u64)
         },
+        Owner.Args => say(ck, "argument"),
     }
 }

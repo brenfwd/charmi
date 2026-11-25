@@ -139,7 +139,7 @@ fn configure(fs: &Fs, a: Allocator) !Config {
 
 Defers (both forms) and errdefers run together, innermost scope first and in reverse order of declaration.
 
-A struct, tuple or array literal (and the fields of `std.meta.build`) releases the linear operands it has already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
+A struct, tuple or array literal (and the fields of `std.meta.build`), and a call's arguments, release the linear operands already evaluated when a later operand leaves early: a `?` that propagates, a `return`, or a `break` / `continue` out of the literal. They are released in reverse order with their type's release method (the `@release` method, else `deinit`, written or derived, else a `fn name(self: Self) void` method), exactly as if each were bound with `let` and followed by `defer x.m()`; the path that builds the literal releases nothing. A linear operand whose type has no such method is `L0001` at that operand, labelling the later exit (decisions operand-release):
 
 ```
 fn export(d: &Db, a: Allocator) !Export {
@@ -147,6 +147,8 @@ fn export(d: &Db, a: Allocator) !Export {
     // the second `?` releases `items`
 }
 ```
+
+A call's arguments are operands in the same sense, in evaluation order: a method call's receiver first, then its arguments; an indirect, closure or `dyn` view call's callee or view first. In `send(open(1)?, open(2)?)` a failing `open(2)?` releases the first connection; with no release method the error reads "linear argument of type `T` leaks if a later one leaves early".
 
 ### 4.7 Linearity and errors
 

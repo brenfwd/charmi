@@ -85,7 +85,8 @@ second call failed: true
   handed on.  `errdefer if key is Some(k) { k.deinit() }` is an error whose fix is that one call.
 - A literal built from fallible calls needs no `defer` per field: in `Ok(Pair { a: open(1)?, b: open(2)? })`, a
   failing `open(2)?` releases `a` (its `deinit`) before returning.  Tuples `(open(1)?, open(2)?)` and arrays work the
-  same way.  A field whose type has no release method is an error at that field.
+  same way, and so do call arguments: in `send(open(1)?, open(2)?)` or `conn.pair(open(1)?, open(2)?)` a failing
+  `open(2)?` releases the first connection.  A field or argument whose type has no release method is an error there.
 - In a loop body, the `defer` runs at the end of each iteration and also at `continue`, `break`, `return` and each
   `?` inside the body: `for p in paths { let f = File.open(fs, p)?  defer f.close()  if skip(p) { continue } .. }`.
 - Assigning a new value to a `var` that a `defer` names, while the old one is live, is an error (`L0003`): release the
