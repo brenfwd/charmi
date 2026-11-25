@@ -82,6 +82,7 @@ def function_source(name):
         return re.search(rf"^{name}\(\) \{{.*?^\}}", f.read(), re.M | re.S).group(0)
 
 
+@unittest.skipUnless(os.path.isdir("/proc/self"), "master-ci reads /proc (Linux host only)")
 class BisectYieldTest(unittest.TestCase):
     """A full gate.sh waiting in the queue worktree (`sh <worktree>/tools/coord/gate.sh full`, as queue_runner starts
     it) is seen by blocking(), and a bisect step boundary then releases the slots and takes them again."""
