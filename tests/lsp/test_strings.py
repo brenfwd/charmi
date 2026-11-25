@@ -1,4 +1,4 @@
-"""The language server and phase 11w's strings and printing, end to end over JSON-RPC:
+"""The language server and strings and printing, end to end over JSON-RPC:
 a program using the literal-to-`Str` coercion, `==` on strings, `String` patterns, `.len` and `io.println` reports
 no error; hover on a literal coerced to `Str` shows `Str`; hover on `xs.len` shows `usize` and the method it calls;
 hover on `io.println` shows the macro's doc; completion after a `Str`, a `String` and a `List` offers the naming

@@ -1,4 +1,4 @@
-"""`charmi test --list` and `--fail-fast` (phase 12i unit 1), from the outside.
+"""`charmi test --list` and `--fail-fast`, from the outside.
 
     uv run python -m unittest tests.charmc.test_test_flags   (CHARMC=path overrides the binary)
 """

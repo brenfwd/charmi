@@ -1,4 +1,4 @@
-"""The front-end fuzzer (tools/fuzz/front.py, docs/tooling.md): a seeded smoke campaign of 100 mutated inputs
+"""The front-end fuzzer (tools/fuzz/front.py, docs/tooling.md): a seeded smoke campaign of 30 (quick tier) or 100 mutated inputs
 must pass every oracle (no crash, no internal error, no hang of `charmc check`, `fmt` idempotent and
 diagnostics-preserving, the language server alive), and the fuzzer's own parts are deterministic.
 
@@ -19,9 +19,8 @@ from tests import compiler  # noqa: E402
 from tools.fuzz import front  # noqa: E402
 
 SEED = 20261116
-COUNT = 100
-
-
+# The quick tier (CHARMI_QUICK=1, the smoke) runs a shorter campaign; the full tier runs 100 inputs.
+COUNT = 30 if os.environ.get("CHARMI_QUICK", "") == "1" else 100
 
 class ChildLimitTests(unittest.TestCase):
     def test_a_child_starts_under_the_limits(self):
@@ -58,6 +57,25 @@ class GeneratorTests(unittest.TestCase):
         a = front.Finding("check", "internal", "error[I0001]: bad span 12..40 for `foo` in /tmp/a/b.charmi")
         b = front.Finding("check", "internal", "error[I0001]: bad span 3..9 for `bar` in /x/y.charmi")
         self.assertEqual(a.signature, b.signature)
+
+
+class HangTests(unittest.TestCase):
+    def test_a_server_that_never_answers_is_reported_as_a_hang(self):
+        # A fake `charmc lsp --stdio` that reads stdin and never replies: only the hang timeout ends the wait.
+        fake = tempfile.mkdtemp(prefix="fuzz-front-fake-")
+        try:
+            path = os.path.join(fake, "charmc")
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\ncat >/dev/null\n")
+            os.chmod(path, 0o755)
+            err = front.Lsp(path, timeout=1.0).probe("fn main() {}\n")
+            self.assertEqual(err[0], "timeout", err)
+        finally:
+            shutil.rmtree(fake, ignore_errors=True)
+
+    def test_a_child_that_hangs_is_a_timeout_crash(self):
+        r = front.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=1.0)
+        self.assertEqual(front.crash_kind(r), "timeout")
 
 
 class SmokeCampaignTests(unittest.TestCase):

@@ -26,7 +26,7 @@ import sys
 ARCHES: tuple[str, ...] = ("x86_64", "aarch64", "wasm32")
 OSES: tuple[str, ...] = ("linux", "macos", "windows", "wasi")
 
-# The `TargetArch` / `TargetOs` variants, in order (spec 3.6; Phase 6h's
+# The `TargetArch` / `TargetOs` variants, in order (spec 3.6;
 # `@target_arch()` / `@target_os()` return the same values).
 ARCH_VARIANTS: tuple[str, ...] = ("X86_64", "Aarch64", "Wasm32")
 OS_VARIANTS: tuple[str, ...] = ("Linux", "Macos", "Windows", "Wasi")
@@ -210,13 +210,13 @@ def os_of_triple(triple: str) -> str:
 
 def target_supported(triple: str) -> bool:
     """True when ``triple`` is one of the supported (arch, OS) pairs, which
-    std's OS layer (std.sys) supports (replaces D-222's Linux-only
+    std's OS layer (std.sys) supports (replaces Linux-only
     rule)."""
     t = parse_triple(triple)
     if t.env != "" and t.env != "gnu" and not (t.env == STATIC_ENV and t.os == "linux"):
         return False
     if t.os == "wasi" and t.env != "":
-        return False  # `-musl`, `-android`, ...: no (static builds use `--static`, D-447)
+        return False  # `-musl`, `-android`, ...: no (static builds use `--static`)
     for a, o in SUPPORTED:
         if t.arch == a and t.os == o:
             return True
@@ -257,7 +257,7 @@ def llvm_triple(triple: str) -> str:
         a = "arm64" if t.arch == "aarch64" else t.arch
         return a + "-apple-macosx" + MACOS_MIN + ".0"
     if t.os == "wasi" and t.arch == "wasm32":
-        return "wasm32-unknown-wasip1"  # D-1940
+        return "wasm32-unknown-wasip1"
     return triple
 
 
@@ -412,7 +412,7 @@ def resolve_target(triple: str | None, cpu: str | None, feature_text: str | None
             else:
                 if name in ABI_BASELINE[arch]:
                     raise TargetError(f"the target feature `{name}` cannot be removed: the {arch} calling "
-                                      "convention passes floats and vectors in its registers (decisions D-329)")
+                                      "convention passes floats and vectors in its registers")
                 for f in implied_by(arch, name):
                     features.discard(f)
                 llvm_extra.append("-" + name)

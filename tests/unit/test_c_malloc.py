@@ -33,7 +33,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.unit.test_cross import can_run_aarch64, charmi0
+from tests.unit.test_cross import can_run_aarch64, charmc
 from tests.unit.test_static import (CI_MODE, HELLO, QUICK, expected_output, llvm_libc_build, make_fake_cc,
                                     make_fake_libc, real_libc, run_with_timeout, write)
 
@@ -41,7 +41,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 CM = os.path.join(REPO, "tests", "c_malloc")
 slow = unittest.skipIf(QUICK, "quick tier: the full ./ci.sh runs these")
 # a `--static` build for the host: static executables are Linux-only
-linux_host = unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only (D-447)")
+linux_host = unittest.skipUnless(sys.platform.startswith("linux"), "static executables are Linux-only")
 
 USES_STD = "import std.heap\npub fn main() void { let _ = heap.page() }\n"
 
@@ -104,21 +104,21 @@ class InterfaceTests(unittest.TestCase):
         if os.path.exists(o):
             os.unlink(o)
         args = ["build"] + ([src or self.src] if cwd is None else []) + ["--emit-obj", o] + extra
-        return o, charmi0(args, cwd=cwd)
+        return o, charmc(args, cwd=cwd)
 
 
     def test_bad_values(self):
-        r = charmi0(["build", self.src, "--static", "--c-malloc=jemalloc"])
+        r = charmc(["build", self.src, "--static", "--c-malloc=jemalloc"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("expected `scudo` or `charmi`", r.stderr)
-        r = charmi0(["build", self.src, "--leak-check=some"])
+        r = charmc(["build", self.src, "--leak-check=some"])
         self.assertEqual(r.returncode, 2)
         self.assertIn("`--leak-check=all`", r.stderr)
         pkg = os.path.join(self.d, "pkg2")
         write(os.path.join(pkg, "src", "main.charmi"), USES_STD)
         write(os.path.join(pkg, "charmi.toml"), '[package]\nname = "p"\nversion = "0.1.0"\n\n[build]\nc-malloc = "glibc"\n'
               'leak_check = "some"\n')
-        r = charmi0(["check"], cwd=pkg)
+        r = charmc(["check"], cwd=pkg)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("error[K0001]: `build.c-malloc`", r.stderr)
         self.assertIn('write `c-malloc = "scudo"` or `c-malloc = "charmi"`', r.stderr)
@@ -157,8 +157,11 @@ pub fn main() void { let _ = unsafe { malloc(8) } }
         _, r = self.obj(["--static", "--c-malloc=charmi"], src)
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
+        # std.heap.gpa declares `malloc` too, and every program loads it (std.meta, for derived `deinit`s,
+        # imports it): the conflict is reported without `--c-malloc=charmi` as well.
         _, r = self.obj(["--static"], src)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("error[F0105]: conflicting declarations of extern fn `malloc`", r.stderr)
 
     @linux_host
     def test_an_own_export_of_malloc_is_still_n0002(self):
@@ -192,7 +195,7 @@ class LinkTests(unittest.TestCase):
         return libc
 
     def link(self, libc: str, extra: list[str]):
-        r = charmi0(["build", self.src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "out")] + extra,
+        r = charmc(["build", self.src, "--static", "--llvm-libc", libc, "-o", os.path.join(self.d, "out")] + extra,
                     env_extra={"CC": self.cc, "FAKE_CC_LOG": self.log, "CHARMI_LINKER": "cc"})
         cmd: list[str] = []
         if os.path.exists(self.log):
@@ -261,9 +264,9 @@ class RealCMallocTests(unittest.TestCase):
         args = ["build", "--target", arch + "-unknown-linux-llvm", "--c-malloc=" + mode, "-o", exe] + (extra or [])
         path = os.path.join(REPO, prog)
         if os.path.isdir(path):
-            r = charmi0(args, env_extra=env, cwd=path)
+            r = charmc(args, env_extra=env, cwd=path)
         else:
-            r = charmi0([args[0], path] + args[1:], env_extra=env)
+            r = charmc([args[0], path] + args[1:], env_extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return exe
 
@@ -373,7 +376,7 @@ fork: child malloc=1
         a = os.path.join(self.d, "a")
         b = os.path.join(self.d, "b")
         for exe, extra in ((a, []), (b, ["--c-malloc=scudo"])):
-            r = charmi0(["build", HELLO, "--static", "-o", exe] + extra)
+            r = charmc(["build", HELLO, "--static", "-o", exe] + extra)
             self.assertEqual(r.returncode, 0, r.stderr)
         with open(a, "rb") as f, open(b, "rb") as g:
             self.assertEqual(f.read(), g.read())
@@ -386,12 +389,12 @@ fork: child malloc=1
         subprocess.run(["clang", "-fPIE", "-ffreestanding", "-c", c, "-o", o], check=True, capture_output=True,
                        timeout=120)
         src = write(os.path.join(self.d, "p.charmi"), "pub fn main() void {}\n")
-        r = charmi0(["build", src, "--static", "--c-malloc=charmi", "--link-arg", o, "-o", os.path.join(self.d, "p")])
+        r = charmc(["build", src, "--static", "--c-malloc=charmi", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 1)
         self.assertIn("error[F0201]: linking failed", r.stderr)
         self.assertIn("`--c-malloc=charmi` already defines the malloc family (`malloc`); drop the C definition or "
                       "use `--c-malloc=scudo`", r.stderr)
-        r = charmi0(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])
+        r = charmc(["build", src, "--static", "--link-arg", o, "-o", os.path.join(self.d, "p")])
         self.assertEqual(r.returncode, 0, r.stderr)  # Scudo's are weak: the C one wins
 
 

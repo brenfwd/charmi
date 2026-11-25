@@ -1,6 +1,6 @@
 """``charmc bindgen``: tests/unit/test_bindgen.py's
-cases run against charmc alone, with no charmi0 in the loop, so they survive
-charmi0's removal.
+cases run against charmc alone, with no Python compiler in the loop, so they survive
+the Python compiler's removal.
 
 * ``GoldenTests``: every tests/bindgen/NAME.h binds to exactly
   NAME.x86_64.charmi / NAME.aarch64.charmi, and each golden passes
@@ -37,7 +37,7 @@ CHARMC_GOLDENS = os.path.join(HERE, "goldens", "bindgen")
 TARGETS = (("x86_64", "x86_64-linux"), ("aarch64", "aarch64-linux"))
 SKIP = os.environ.get("CHARMI_SKIP_BINDGEN", "") == "1"
 UPDATE = os.environ.get("CHARMI_UPDATE_GOLDENS", "") == "1"
-TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # a hang guard, scaled (D-1478)
+TIMEOUT = 300 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1"))  # a hang guard, scaled
 
 # from: tests/unit/test_bindgen.py COMMITTED
 COMMITTED = (
@@ -372,9 +372,9 @@ class RobustnessTests(Tmp):
         self.assertNotIn(self.tmp, text)
 
     def test_long_lines_take_the_formatters_layout(self):
-        """Constructs wider than 100 columns break as charmi0 fmt
+        """Constructs wider than 100 columns break as charmc fmt
         broke them (tests/charmc/goldens/bindgen/wide.h, golden made by
-        charmi0 bindgen)."""
+        charmc bindgen)."""
         h = os.path.join(CHARMC_GOLDENS, "wide.h")
         text, err = gen(h, ["--target", "x86_64-linux"])
         self.assertIsNotNone(text, err)

@@ -1,4 +1,4 @@
-"""The language server and phase 5d's `for` protocols:
+"""The language server and `for` protocols:
 hover on the loop variable of an `"iter"` / `"drain"` `for` shows the
 element type `next()` yields, definition on it goes to its binding, and a
 mistyped `next` is the T0001 `charmc check` reports."""

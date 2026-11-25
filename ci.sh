@@ -121,6 +121,7 @@ cd "$(dirname "$0")" || exit 2
 ORIGIN_TRUNK=origin/$(cat tools/TRUNK)  # the trunk (tools/TRUNK)
 PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
 export PATH
+export CHARMI_OFFLOAD=0  # the gate runs its tests here (tools/xcli/remote.py maybe_offload)
 
 # The tier options (--quick, --charmc-only, --charmc-full, --bootstrap,
 # --affected [BASE], --no-preflight, --cache-smoke) are taken from any

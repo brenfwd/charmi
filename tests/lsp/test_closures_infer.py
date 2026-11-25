@@ -1,4 +1,4 @@
-"""The language server and phase 11x's inference: hover on a closure parameter written
+"""The language server and inference: hover on a closure parameter written
 without a type shows the type the expected `fn` type gives it; signature help at a call that leaves out a comptime
 type argument (`mem.swap(&mut a, &mut b)`) highlights the parameter the argument fills, not `comptime T: type`; the
 same for a closure bound `comptime F: fn(u32) bool`, whose closure's parameters hover with the bound's types;

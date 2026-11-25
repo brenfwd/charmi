@@ -1,4 +1,4 @@
-/* A C library for tests/c_malloc/leak.charmi (phase 7g, decisions D-512):
+/* A C library for tests/c_malloc/leak.charmi:
    it allocates through the C names, which `--c-malloc=charmi` serves. */
 typedef unsigned long size_t;
 void *malloc(size_t n);

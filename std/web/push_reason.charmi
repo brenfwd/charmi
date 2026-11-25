@@ -1,0 +1,168 @@
+// std.web.push_reason: why a push did not arrive, and what a VAPID subject must look like.
+//
+// Apple's push service answers `403 {"reason":"BadJwtToken"}` for a subject without a real domain
+// (`mailto:me@localhost`), and a send then only counts a failure: `subject_problem` finds that before the first
+// send, and `FailureReason` / `Failure` say what a push service answered, in `web.Sent`.
+
+import std.http.parse
+import std.io
+import std.io.IoError
+import std.mem
+import std.testing
+
+/// What a push service said about a message it did not take.  `{}` prints the doc.
+pub const FailureReason = enum {
+    /// the push service was not reached (a timeout, a TLS or DNS failure)
+    Unreachable,
+    /// BadJwtToken (the VAPID token was refused: often a subject without a real domain, `mailto:me@example.com`)
+    BadJwtToken,
+    /// ExpiredJwt (the VAPID token expired: is the clock right?)
+    ExpiredJwt,
+    /// Unauthorized (the VAPID key is not the one the subscription was made for)
+    Unauthorized,
+    /// Forbidden (the push service refuses this sender)
+    Forbidden,
+    /// PayloadTooLarge (the message is longer than the push service takes)
+    PayloadTooLarge,
+    /// TooManyRequests (slow down)
+    TooManyRequests,
+    /// ServerError (the push service is failing; try again later)
+    ServerError,
+    /// Rejected (no reason given)
+    Rejected,
+}
+
+/// How many devices failed the same way: the status (0: no answer) and the reason.
+pub const Failure = struct {
+    pub status: u16,
+    pub reason: FailureReason,
+    pub count: usize,
+
+    /// `403 BadJwtToken (the VAPID token ..) x2`.
+    pub fn format(self: &Self, w: dyn io.Writer) IoError!void {
+        if self.status != 0 { w.print("{} ", self.status)? }
+        w.print("{}", self.reason)?
+        if self.count > 1 { w.print(" x{}", self.count)? }
+        Ok()
+    }
+}
+
+/// The reason for a push service's answer `status` with body `body` (JSON, or empty): Apple's `{"reason": ".."}`,
+/// FCM's `{"error": {"status": ".."}}`, else the HTTP status's class.
+pub fn reason_of(status: u16, body: []u8) FailureReason {
+    let named = json_text(body, "\"reason\"") ?? json_text(body, "\"status\"") ?? ""
+    if named == "BadJwtToken" or named == "InvalidProviderToken" {
+        return FailureReason.BadJwtToken
+    }
+    if named == "ExpiredJwt" or named == "ExpiredProviderToken" { return FailureReason.ExpiredJwt }
+    if named == "UNAUTHENTICATED" or named == "Unauthorized" { return FailureReason.Unauthorized }
+    if named == "PERMISSION_DENIED" or named == "Forbidden" { return FailureReason.Forbidden }
+    if named == "PayloadTooLarge" { return FailureReason.PayloadTooLarge }
+    if named == "TooManyRequests" or named == "RESOURCE_EXHAUSTED" {
+        return FailureReason.TooManyRequests
+    }
+    if status == 401 { return FailureReason.Unauthorized }
+    if status == 403 { return FailureReason.Forbidden }
+    if status == 413 { return FailureReason.PayloadTooLarge }
+    if status == 429 { return FailureReason.TooManyRequests }
+    if status >= 500 { return FailureReason.ServerError }
+    FailureReason.Rejected
+}
+
+// The string after `"key":` in `body` (the first one: the answers are small and flat enough), or None.
+fn json_text(body: []u8, key: []u8) ?[]u8 {
+    let at = mem.index_of_slice(body, key) ?? return None
+    var i = at +% key.len
+    while i < body.len and (body[i] == b' ' or body[i] == b':') { i += 1 }
+    if i >= body.len or body[i] != b'"' { return None }
+    i += 1
+    let rest = body.slice(i, body.len) ?? return None
+    let end = mem.index_of(rest, b'"') ?? return None
+    rest.slice(0, end)
+}
+
+const MAILTO: []u8 = "mailto:"
+const HTTPS: []u8 = "https://"
+
+/// Why `subject` would be refused, or None when push services take it: `mailto:` and an address, or `https://`
+/// and a host, either with a domain that has a dot and is not `localhost` or `.local` (Apple's push service
+/// answers 403 BadJwtToken for those).
+pub fn subject_problem(subject: []u8) ?[]u8 {
+    if mem.starts_with(u8, subject, MAILTO) {
+        let address = subject.slice(MAILTO.len, subject.len) ?? ""
+        let at = mem.index_of(address, b'@')
+            ?? return Some("a `mailto:` subject needs an address (`mailto:push@example.com`)")
+        let domain = address.slice(at + 1, address.len) ?? ""
+        if at == 0 { return Some("the address of a `mailto:` subject has no name before the `@`") }
+        if not real_domain(domain) { return Some(NOT_REAL) }
+        return None
+    }
+    if mem.starts_with(u8, subject, HTTPS) {
+        let rest = subject.slice(HTTPS.len, subject.len) ?? ""
+        var end: usize = 0
+        while end < rest.len and rest[end] != b'/' and rest[end] != b':' and rest[end] != b'?' {
+            end += 1
+        }
+        if not real_domain(rest.slice(0, end) ?? "") { return Some(NOT_REAL) }
+        return None
+    }
+    Some("a subject is `mailto:push@example.com` or `https://example.com`")
+}
+
+const NOT_REAL: []u8 =
+    "the subject's domain must be a real one (with a dot, not localhost or .local): Apple's push service answers 403 BadJwtToken otherwise"
+
+// A domain with a dot that is not localhost, `*.local` or `*.localhost`.
+fn real_domain(domain: []u8) bool {
+    if domain.len < 3 or mem.index_of(domain, b'.') is None { return false }
+    if mem.starts_with(u8, domain, ".") or mem.ends_with(u8, domain, ".") { return false }
+    for c in domain {
+        if c <= b' ' or c == b'@' or c == b'<' or c == b'>' { return false }
+    }
+    not (ends_with_ci(domain, ".local") or ends_with_ci(domain, ".localhost"))
+}
+
+fn ends_with_ci(text: []u8, suffix: []u8) bool {
+    if text.len < suffix.len { return false }
+    parse.eq_ignore_case(text.slice(text.len - suffix.len, text.len) ?? "", suffix)
+}
+
+test "a subject is a mailto or https contact on a real domain" {
+    for ok in [
+        "mailto:push@example.com",
+        "mailto:a@b.co",
+        "https://example.com",
+        "https://push.example.com:8443/contact",
+    ] {
+        testing.expect(subject_problem(ok) is None)?
+    }
+    for bad in [
+        "mailto:fridgie@localhost",
+        "mailto:me@box.local",
+        "mailto:me@x.LOCALHOST",
+        "mailto:nobody",
+        "mailto:@example.com",
+        "mailto:me@example",
+        "https://localhost",
+        "https://localhost:8080/x",
+        "https://example",
+        "http://example.com",
+        "example.com",
+        "",
+    ] {
+        testing.expect(subject_problem(bad) is Some(_))?
+    }
+}
+
+test "a reason is read from Apple's and FCM's JSON, else from the status" {
+    testing.expect(reason_of(403, "{\"reason\":\"BadJwtToken\"}") == FailureReason.BadJwtToken)?
+    testing.expect(reason_of(403, "{\"reason\": \"ExpiredJwt\"}") == FailureReason.ExpiredJwt)?
+    testing.expect(
+        reason_of(403, "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\"}}") ==
+            FailureReason.Forbidden,
+    )?
+    testing.expect(reason_of(401, "") == FailureReason.Unauthorized)?
+    testing.expect(reason_of(429, "not json") == FailureReason.TooManyRequests)?
+    testing.expect(reason_of(503, "") == FailureReason.ServerError)?
+    testing.expect(reason_of(400, "{\"reason\":\"Odd\"}") == FailureReason.Rejected)?
+}

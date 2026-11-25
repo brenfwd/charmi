@@ -25,34 +25,85 @@
 // requests finish; `Server` is the same machinery on a scheduler and stop inbox of your own.
 //
 // The client: `http.fetch(&env, "https://host/path", http.Fetch { method: "POST", headers: ..., body: ... })`
-// over TCP or TLS (system roots), parking on a fiber or blocking off one.
+// over TCP or TLS (system roots), parking on a fiber or blocking off one.  A URL someone else supplied goes under
+// a policy, checked on the resolved addresses of every hop: `http.Fetch { allow: http.Policy.public_only() }` (the default; a loopback or LAN target needs `allow: http.Policy.loopback_only()` and so on);
+// a self-signed device is trusted by its certificate's SHA-256: `http.Fetch { pin: Some(http.Pin.cert_sha256(...)?) }`.
 
 pub import std.http.client
 pub import std.http.parse
 pub import std.http.server
+pub import std.http.status
+pub import std.http.task
 
+import std.crypto.tls.pin as tls_pin
 import std.env.Env
 import std.fiber
 import std.fiber.Inbox
 import std.fiber.Scheduler
+import std.net
+import std.net.policy
 import std.os.signal
 import std.os.signal.Signal
 import std.testing
+import std.time.Duration
 
 pub const Request = server.Request
 pub const Response = server.Response
 pub const Sse = server.Sse
 pub const Stop = server.Stop
+pub const StreamError = server.StreamError
 pub const Server = server.Server
 pub const Options = server.Options
+/// How long a client turned away (`Options.max_connections`, `Options.max_streams`) is asked to wait, in ms.
+pub const BUSY_RETRY_MS: u32 = server.BUSY_RETRY_MS
+/// The task of a server without one: `http.NoTask(App).run`.
+pub fn NoTask(comptime S: type) type { server.NoTask(S) }
+
+/// A server task that calls `tick(state)` every `period` until the server stops (SIGINT, SIGTERM): the last
+/// argument of `serve_with_task` / `serve_with_options`.  A tick's `Err` is printed to stderr and the next tick
+/// still comes; a tick running when the server stops finishes first, then the server returns.
+///
+///     fn tick(app: &App) !void { .. }                 // send what is due
+///     http.serve_with_task(&env, addr, &app, ROUTES, http.every(Duration.from_secs(60), tick))?
+pub fn every(comptime F: type, comptime period: Duration, comptime tick: F) fn(
+    F.params.fields[0].ty,
+    Stop,
+) void {
+    task.Every(F, period, tick).run
+}
+
+/// The Tailscale login (`ada@example.com`) of the person a request came from, when `tailscale serve` proxied it:
+/// its `Tailscale-User-Login` header, trusted only when the connection comes from this machine (a loopback peer,
+/// where `tailscale serve` connects from).  Otherwise None, and also for an empty header.
+///
+/// The threat model: `tailscale serve` sets the header from the tailnet's identity (and drops one the client
+/// sent), so a request it forwards names its sender truthfully.  Any other client can send the header too: a
+/// request straight to the server's port over the network gets None, whatever it claims.  Trusting loopback means
+/// trusting every process on this machine (another local proxy, a local user's curl) as much as `tailscale
+/// serve`; listen on 127.0.0.1 so the only way in from the network is through it.
+pub fn tailscale_login(req: &Request) ?[]u8 {
+    let peer = req.peer() ?? return None
+    login_from(&peer, req.header("tailscale-user-login"))
+}
+
+// `tailscale_login`'s rule: the header, if any and not empty, from a loopback peer only.
+fn login_from(peer: &net.SocketAddr, header: ?[]u8) ?[]u8 {
+    if not peer.is_loopback() { return None }
+    let login = header ?? return None
+    if login.len == 0 { None } else { Some(login) }
+}
 pub const HttpError = server.HttpError
 pub const Limits = parse.Limits
 pub const Fetch = client.Fetch
 pub const Client = client.Client
 pub const ClientResponse = client.ClientResponse
 pub const FetchError = client.FetchError
+/// Which addresses a fetch may reach (`std.net.policy`).
+pub const Policy = policy.Policy
+/// A pinned certificate or key (`std.crypto.tls.pin`).
+pub const Pin = tls_pin.Pin
 
-/// One request to `url` (`http://` or `https://`), the whole response read (`std.http.client`).
+/// One request to `url` (`http`, `https`, `ipp`, `ipps`), the whole response read (`std.http.client`).
 pub fn fetch(env: &Env, url: []u8, req: Fetch) FetchError!ClientResponse {
     client.fetch(env, url, req)
 }
@@ -89,7 +140,7 @@ pub fn any(comptime H: type, comptime pattern: []u8, comptime handler: H) server
 
 /// Serves `routes` on `addr` until SIGINT or SIGTERM (handlers take no state).
 pub fn serve(comptime R: type, env: &Env, addr: []u8, comptime routes: R) !void {
-    let none = server.NoState {}
+    let none = server.no_state()
     serve_with(env, addr, &none, routes)
 }
 
@@ -118,11 +169,31 @@ pub fn serve_with_task(
     comptime routes: R,
     task: F,
 ) !void {
+    serve_with_options(env, addr, Options.default(), state, routes, task)
+}
+
+/// As `serve_with_task`, with the server's `Options`: its limits and timeouts.  A bigger body for one route is
+/// `http.post(..).max_body(n)`; this is for the whole server:
+///
+///     var opts = http.Options.default()
+///     opts.limits.body = 8 * mem.MiB
+///     http.serve_with_options(&env, addr, opts, &app, routes, http.NoTask(App).run)?
+pub fn serve_with_options(
+    comptime S: type,
+    comptime R: type,
+    comptime F: type,
+    env: &Env,
+    addr: []u8,
+    options: Options,
+    state: &S,
+    comptime routes: R,
+    task: F,
+) !void {
     comptime assert_free(F)  // a task is a plain function or a closure over borrows: an early `?` drops it
     defer var signals = Inbox(Signal).init(env.allocator(), signal.DEFAULT_CAP)?
     let listening = signal.listen(env.signals(), &signals, &[.Interrupt, .Terminate])?
     defer listening.stop()
-    defer var srv = Server.bind(env, addr, Options.default())?
+    defer var srv = Server.bind(env, addr, options)?
     let (_, rx) = signals.split()  // the signal listener sends; this end only receives
     defer var stops = rx
     defer let sched = Scheduler.init(env.allocator(), env.clock())?
@@ -143,13 +214,41 @@ fn unauthorized_or_custom(custom: bool) !void {
 
 const TeapotError = enum { Teapot }
 
+fn doc_hello(req: &Request, res: &mut Response) !void {
+    res.text("hello\n")
+    Ok()
+}
+
+// The usage from the doc comment at the top of this file; compiled, not run (it would serve forever).
+fn doc_example(env: Env) !void {
+    defer env.finish()
+    serve(&env, "127.0.0.1:8080", (get("/", doc_hello),))
+}
+
+test "the stateless serve example in the module doc compiles" {
+    let example = doc_example
+    testing.expect(true)?
+}
+
 test "a handler's inferred error set keeps the HttpError statuses; other errors are 500" {
     let Err(e) = not_found() else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(e), &e) == 404)?
+    testing.expect(status.status_of(@type_of(e), &e) == 404)?
     let Err(u) = unauthorized_or_custom(false) else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(u), &u) == 401)?
+    testing.expect(status.status_of(@type_of(u), &u) == 401)?
     let Err(t) = unauthorized_or_custom(true) else { return Err(testing.fail("no error")) }
-    testing.expect(server.status_of(@type_of(t), &t) == 500)?
+    testing.expect(status.status_of(@type_of(t), &t) == 500)?
     let h = HttpError.TooManyRequests
-    testing.expect(server.status_of(HttpError, &h) == 429)?
+    testing.expect(status.status_of(HttpError, &h) == 429)?
+}
+
+test "tailscale_login trusts the header only from a loopback peer" {
+    let local = net.SocketAddr.parse("127.0.0.1:50123") ?? return Err(testing.fail("no address"))
+    let local6 = net.SocketAddr.parse("[::1]:50123") ?? return Err(testing.fail("no address"))
+    let remote = net.SocketAddr.parse("100.101.102.103:50123")
+        ?? return Err(testing.fail("no address"))
+    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, Some("ada@example.com"), login_from(&local6, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, None, login_from(&remote, Some("ada@example.com")))?
+    testing.expect_eq(?[]u8, None, login_from(&local, None))?
+    testing.expect_eq(?[]u8, None, login_from(&local, Some("")))?
 }

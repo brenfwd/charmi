@@ -29,7 +29,7 @@ import toolchain_index  # noqa: E402
 from tests import compiler  # noqa: E402
 from xcli import scope as xcli_scope  # noqa: E402
 
-TIMEOUT = int(3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
+TIMEOUT = int(3600 * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled
 # How many HEAD builds the host keeps (each about 130 MB); the newest used ones stay.
 KEEP = 16
 

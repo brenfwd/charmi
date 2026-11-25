@@ -1,11 +1,11 @@
-// lower: typed HIR -> CIR (spec 8.1 step 5; phase 8m, a port of
-// charmi0/lower.py).  API: `lower_program(h, hp, ts, c, ds) -> Program`.
+// lower: typed HIR -> CIR (spec 8.1 step 5;, a port of
+// the bootstrap's lower.py).  API: `lower_program(h, hp, ts, c, ds) -> Program`.
 //
 // The protocol (lower.py's module docstring, lines 1-85, and cir.py's) is
 // not repeated here.  Lowering runs only after sema reported no errors; HIR
-// it cannot handle is charmi0's `LowerError`, here `Abort.Internal` (I0001).
+// it cannot handle is the bootstrap's `LowerError`, here `Abort.Internal` (I0001).
 //
-// charmi0's `ProgramContext` is `Ctx` (its dicts keyed by HIR objects are
+// the bootstrap's `ProgramContext` is `Ctx` (its dicts keyed by HIR objects are
 // lists indexed by HIR ids); `FunctionLowerer` is `Fl`, a state struct the
 // lowering functions take as `fl: &mut Fl`.  HIR texts live in the
 // compile's pool (`Diagnostics.pool`); CIR texts are copied into `Cir.text`.
@@ -53,6 +53,7 @@ import middle.lower.deep_eq.lower_return
 import middle.lower.deep_eq.lower_short_circuit
 import middle.lower.deep_eq.lower_while
 import middle.lower.deep_eq.tuple_compare
+import middle.lower.error_sets.name_bad_widen
 import middle.lower.error_sets.widen_all
 import middle.lower.error_sets.widen_body
 import middle.lower.loops.lower_for
@@ -94,14 +95,14 @@ import std.testing
 import support.ids
 import support.ids.TypeId
 
-// lower: typed HIR -> CIR (spec 8.1 step 5; phase 8m, a port of
-// charmi0/lower.py).  API: `lower_program(h, hp, ts, c, ds) -> Program`.
+// lower: typed HIR -> CIR (spec 8.1 step 5;, a port of
+// the bootstrap's lower.py).  API: `lower_program(h, hp, ts, c, ds) -> Program`.
 //
 // The protocol (lower.py's module docstring, lines 1-85, and cir.py's) is
 // not repeated here.  Lowering runs only after sema reported no errors; HIR
-// it cannot handle is charmi0's `LowerError`, here `Abort.Internal` (I0001).
+// it cannot handle is the bootstrap's `LowerError`, here `Abort.Internal` (I0001).
 //
-// charmi0's `ProgramContext` is `Ctx` (its dicts keyed by HIR objects are
+// the bootstrap's `ProgramContext` is `Ctx` (its dicts keyed by HIR objects are
 // lists indexed by HIR ids); `FunctionLowerer` is `Fl`, a state struct the
 // lowering functions take as `fl: &mut Fl`.  HIR texts live in the
 // compile's pool (`Diagnostics.pool`); CIR texts are copied into `Cir.text`.
@@ -130,7 +131,7 @@ fn copy_texts(c: &mut Cir, h: &Hir, hp: &Pool, r: hir.TextRun) Abort!Range {
 
 /// Maps HIR functions / externs / tables to the CIR objects calls refer
 /// to (`None`: not made yet).  `check_only`: lowering for the checkers only
-/// (`lower_for_checks`, D-144).
+/// (`lower_for_checks`).
 pub const Ctx = linear struct {
     pub mut functions: List(?cir.FnId),
     pub mut externs: List(?cir.ExternId),
@@ -147,6 +148,9 @@ pub const Ctx = linear struct {
     /// The text (diagnostics pool) of each source file, by file id: what
     /// `span_text` quotes in a P0001 / P0002 message.
     pub mut file_texts: List(Text),
+    /// The `HErrWiden` whose lowering failed because `widen_all` made no `match` for it (its error set does not
+    /// widen into the target): named in the I0001 instead of a bare `Abort.Internal`.
+    pub mut bad_widen: ?hir.ExprId,
 
     /// A context with no entries.
     pub fn empty(alloc: mem.Allocator) Ctx {
@@ -161,6 +165,7 @@ pub const Ctx = linear struct {
             referents: List((cir.FnId, u32, Place)).init(alloc),
             widened: Map(hir.ExprId, ?hir.ExprId).init(alloc),
             file_texts: List(Text).init(alloc),
+            bad_widen: None,
         }
     }
 
@@ -176,6 +181,7 @@ pub const Ctx = linear struct {
             referents: List((cir.FnId, u32, Place)).init(h.alloc),
             widened: Map(hir.ExprId, ?hir.ExprId).init(h.alloc),
             file_texts: List(Text).init(h.alloc),
+            bad_widen: None,
         }
         errdefer c.deinit()
         fill_none(cir.FnId, &mut c.functions, h.fns.len())?
@@ -196,6 +202,7 @@ pub const Ctx = linear struct {
             referents,
             widened,
             file_texts,
+            bad_widen: _,
         } = self
         file_texts.deinit()
         referents.deinit()
@@ -246,7 +253,7 @@ pub fn ctx_vtable(
         None => return Err(LOWER_ERROR),
     }
     let t = *h.vtable(ht)?
-    // charmi0 registers the table before filling it; the embeds were made
+    // the bootstrap registers the table before filling it; the embeds were made
     // first, so no recursion reaches it half-filled.
     errdefer var methods = List(cir.FnId).init(h.alloc)
     for hf in h.typed_ids(hir.FnId, t.methods) {
@@ -409,9 +416,13 @@ pub fn lower_program(
         // A body with a sema error (FF3: the others are lowered for the range checks).
         if ctx.errors_reported and h.func(hf)?.body_errors { continue }
         let f = need_fn(&ctx, hf)?
-        lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, false)?
+        working_on(ds, h, hf)?
+        let lowered = lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, false)
+        if lowered.is_err() { name_bad_widen(ctx.bad_widen, h, ts, ds)? }
+        lowered?
         functions.push(f)?
     }
+    done_working(ds)
     fix_referents(&ctx, ts, c, ds)?
     check_link_names(c, &functions, ds)?
     defer var pub_const_fns = List(cir.FnId).init(hm.alloc)
@@ -432,7 +443,7 @@ pub fn lower_program(
     for p in h.typed_ids(hir.FnId, prog.prechecks) { pre_ids.push(p)? }
     defer var prechecks = List(cir.FnId).init(hm.alloc)
     for hf in pre_ids.as_slice() {
-        // A pre-check function (D-148): lowered for the linearity and
+        // A pre-check function: lowered for the linearity and
         // borrow checkers only, like comptime code.
         let pf = lower_for_checks(hm, ts, c, ds, hf, false)?
         let pp = *hm.func(hf)?
@@ -460,7 +471,7 @@ pub fn lower_program(
 }
 
 /// Lower one body of comptime code (or a pre-check function) for the
-/// linearity and borrow checkers only (D-144): callees outside are stubs.
+/// linearity and borrow checkers only: callees outside are stubs.
 pub fn lower_for_checks(
     hm: &mut Hir,
     ts: &mut Types,
@@ -484,13 +495,34 @@ pub fn lower_for_checks(
     }
     let slot = ctx.functions.get_mut(hf as usize)?
     *slot = Some(f)
-    lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, frozen_result)?
+    working_on(ds, h, hf)?
+    let lowered = lower_function(&mut ctx, h, &ds.pool, ts, c, hf, f, frozen_result)
+    if lowered.is_err() { name_bad_widen(ctx.bad_widen, h, ts, ds)? }
+    lowered?
+    done_working(ds)
     fix_referents(&ctx, ts, c, ds)?
     Ok(f)
 }
 
+/// Names `hf` (its instance text, or its name) as what lowering is working on, for an I0001 from `Abort.Internal`.
+fn working_on(ds: &mut Diagnostics, h: &Hir, hf: hir.FnId) Abort!void {
+    let fd = h.func(hf)?
+    let m = ds.mark()
+    ds.push("`")?
+    ds.push_text(if fd.instance_text.len != 0 { fd.instance_text } else { fd.name })?
+    ds.push("`")?
+    ds.working_on = ds.since(m)
+    ds.working_span = Some(fd.span)
+    Ok()
+}
+
+fn done_working(ds: &mut Diagnostics) void {
+    ds.working_on = diagnostics.EMPTY
+    ds.working_span = None
+}
+
 /// Sets the `referent` of the hidden loop references `name_referent`
-/// recorded (D-080), with linearity's `place_name`.
+/// recorded, with linearity's `place_name`.
 fn fix_referents(ctx: &Ctx, ts: &mut Types, c: &mut Cir, ds: &mut Diagnostics) Abort!void {
     for r in ctx.referents.as_slice() {
         let (fid, l, p) = r
@@ -503,9 +535,9 @@ fn fix_referents(ctx: &Ctx, ts: &mut Types, c: &mut Cir, ds: &mut Diagnostics) A
     Ok()
 }
 
-/// Every function has its own link name (D-147); a collision is I0001,
+/// Every function has its own link name; a collision is I0001,
 /// reported against the first earlier function with that name.  Indexed by
-/// an FNV-1a hash of the name (D-1871): `first[h]` is the newest function
+/// an FNV-1a hash of the name: `first[h]` is the newest function
 /// whose name has hash `h` and no earlier twin, `prev[i]` the one before it.
 pub fn check_link_names(c: &Cir, functions: []cir.FnId, ds: &mut Diagnostics) Abort!void {
     defer var first = Map(u64, u32).init(ds.alloc())
@@ -623,7 +655,7 @@ pub fn new_function(h: &Hir, hp: &Pool, ts: &Types, c: &mut Cir, hf: hir.FnId) A
     c.declare(f)
 }
 
-/// Lowers the body of `hf` into the declared function `f` (charmi0's
+/// Lowers the body of `hf` into the declared function `f` (the bootstrap's
 /// `FunctionLowerer(ctx, hf, b).lower()`), passing the `Ctx` through.
 fn lower_function(
     ctx: &mut Ctx,
@@ -639,7 +671,9 @@ fn lower_function(
     let mine = mem.replace(ctx, Ctx.empty(h.alloc))
     errdefer var fl = Fl.init(h.alloc, mine, hf, f, x.ret)?
     fl.frozen_result = frozen
-    lower(&mut fl, h, hp, ts, c)?
+    let lowered = lower(&mut fl, h, hp, ts, c)
+    if lowered.is_err() { ctx.bad_widen = fl.ctx.bad_widen }
+    lowered?
     let back = fl.finish(c)?
     let old = mem.replace(ctx, back)
     old.deinit()
@@ -729,7 +763,7 @@ pub const Pending = linear struct {
     }
 }
 
-/// charmi0's `FunctionLowerer`: `scopes` is flat (`ScopeEntry.scope` the
+/// the bootstrap's `FunctionLowerer`: `scopes` is flat (`ScopeEntry.scope` the
 /// level; `scope_count` the open levels).  It owns the program's `Ctx`
 /// while it lowers one function (`finish` gives it back).
 pub const Fl = linear struct {
@@ -896,7 +930,7 @@ pub const Fl = linear struct {
 
 pub fn emit(fl: &mut Fl, inst: cir.Inst) Abort!void { fl.b.emit(inst) }
 
-/// Inside a copy of an `errdefer` call (D-290): the local the earlier
+/// Inside a copy of an `errdefer` call: the local the earlier
 /// copies made at this point, reused; NONE: make a new one.
 pub fn pooled_local(fl: &mut Fl, c: &Cir, ty: TypeId, kind: cir.LocalKind, name: ?Text) u32 {
     if fl.local_pool == NONE or not fl.pool_reuse { return NONE }
@@ -1056,7 +1090,7 @@ pub fn operand_to_temp_local(
 }
 
 /// `&p` / `&mut p` into a temporary of type `ty` (None: `&T` of the place's
-/// type); a view's reborrow keeps the view type (D-202).
+/// type); a view's reborrow keeps the view type.
 pub fn ref_into_temp(
     fl: &mut Fl,
     c: &Cir,
@@ -1208,7 +1242,7 @@ pub fn lower(fl: &mut Fl, h: &Hir, hp: &Pool, ts: &mut Types, c: &mut Cir) Abort
     Ok()
 }
 
-/// `@recursive(max_depth = N)` (D-129): `EnterRecursion`, and a return of
+/// `@recursive(max_depth = N)`: `EnterRecursion`, and a return of
 /// `Err(error.StackExhausted)` when it fails.
 /// The span of block `b`'s tail expression, if it has one.
 fn tail_span(h: &Hir, b: hir.ExprId) Abort!?diagnostics.Span {
@@ -1278,7 +1312,8 @@ pub fn lower_recursion_prologue(
 /// The index of variant `name` of the (resolved) error set `ty`.
 pub fn set_variant(fl: &Fl, ts: &Types, ty: TypeId, name: []u8) Abort!u32 {
     if ts.enum_of(ty).is_none() { return Err(LOWER_ERROR) }
-    match ts.variant_index(ty, name) {
+    // `error.Name` and `StackExhausted` are payload-free names of the set itself (decision errset-keyed-members)
+    match ts.member_index(ty, None, name) ?? ts.variant_index(ty, name) {
         Some(k) => Ok(k),
         None => if fl.ctx.check_only { Ok(0) } else { Err(LOWER_ERROR) },
     }
@@ -1342,7 +1377,7 @@ pub fn slice_base_tys(
 }
 
 /// The slice `e` as the base of an element access: a `[]mut T` place is
-/// reborrowed (phase 5b); any other slice is its operand.
+/// reborrowed; any other slice is its operand.
 pub fn slice_operand(
     fl: &mut Fl,
     h: &Hir,

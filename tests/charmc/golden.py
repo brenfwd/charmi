@@ -1,4 +1,4 @@
-"""charmc's readable dump goldens (M4, D-1475/D-1476,; cut to a curated set in w23): the token, AST,
+"""charmc's readable dump goldens (cut to a curated set): the token, AST,
 module-graph and lowered-CIR dumps (for a rejected program, its diagnostics) of about 40 chosen corpus cases, as plain
 text under tests/charmc/goldens/dumps/MODE/CASE.txt.  A change in what charmc emits for them shows as a readable diff
 in review.  The lane that changes the output runs `--update` and commits the diff; the train does not regenerate them.

@@ -510,7 +510,7 @@ FAKE_COMPILER = '''\
 import os
 import sys
 
-# Fake charmi0 for harness tests.
+# Fake charmc for harness tests.
 #   build FILE -o OUT: OUT prints the `// fake-stdout: TEXT` lines of FILE and
 #                      exits with the `// fake-exit: N` value.
 #   check FILE ...:    prints every `// fake-diag: LINE CODE` of FILE in the
@@ -568,7 +568,7 @@ def build_one(flags, out):
 
 
 if cmd == "build" and "--variants" in sys.argv:
-    # `build FILE --variants "A;B" -o DIR` (charmi0's --variants): DIR/K/a,
+    # `build FILE --variants "A;B" -o DIR` (charmc's --variants): DIR/K/a,
     # DIR/K.stdout, DIR/K.stderr, DIR/K.status.
     sets = sys.argv[sys.argv.index("--variants") + 1].split(";")
     out_dir = sys.argv[sys.argv.index("-o") + 1]
@@ -609,7 +609,7 @@ class FakeCompilerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
-        fake = os.path.join(self.dir, "fake_charmi0.py")
+        fake = os.path.join(self.dir, "fake_charmc.py")
         write(fake, FAKE_COMPILER)
         self.opts = rt.Options()
         self.opts.compiler = [sys.executable, fake]
@@ -743,7 +743,7 @@ class FakeCompilerTests(unittest.TestCase):
         self.assertIn("unexpected: N0101 at line 2\n", r.detail + "\n")
 
     def test_warnings_are_compared(self):
-        # expect-warning (D-106): reject and run tests compare the set of
+        # expect-warning: reject and run tests compare the set of
         # warnings, with markers like errors; warnings never fail a run test.
         ok = self.multi_case("reject", "warn", {
             "main.charmi": "// expect-error: L0001 at line 5\n// expect-warning: N0205 at line 6\n"
@@ -885,7 +885,7 @@ class ExpectCompilerTests(unittest.TestCase):
         self.assertIsNone(rt.parse_expectations("// expect-exit: 0\n").compiler)
 
     def test_bad_value_and_duplicate(self):
-        exp = rt.parse_expectations("// expect-compiler: charmi0\n// expect-exit: 0\n")
+        exp = rt.parse_expectations("// expect-compiler: gcc\n// expect-exit: 0\n")
         self.assertTrue(any("the only value is `charmc`" in p for p in exp.problems), exp.problems)
         exp = rt.parse_expectations("// expect-compiler: charmc\n// expect-compiler: charmc\n")
         self.assertTrue(any("duplicate `// expect-compiler:`" in p for p in exp.problems), exp.problems)
@@ -925,7 +925,7 @@ class CorpusLintTests(unittest.TestCase):
                 self.assertIsNotNone(spec.exp.output, c.name + ": run tests need expect-output")
             if c.multi:
                 multi += 1
-        self.assertGreater(multi, 0, "the corpus has package tests (decisions D-088, D-108)")
+        self.assertGreater(multi, 0, "the corpus has package tests")
 
     def test_no_fixed_tmp_paths(self):
         """Corpus and std tests run concurrently (bootstrap and full tier; the `-O0` and `-O2` std variants): a

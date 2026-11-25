@@ -1,38 +1,45 @@
 #!/usr/bin/env python3
-"""The integration train: `./x queue add | edit | run | list | rm | restart | status` (the user's process, 2026-11-15).
+"""The landing queue: `./x queue add | edit | run | list | rm | stats | restart | status` (hybrid model, 2026-11-25).
 
-A lane that is done is added with `./x queue add LANE --tests "..."`.  The runner takes EVERY pending lane at once
-and merges them naively onto origin/<trunk> (`--no-ff`, one merge commit per lane, so master-ci's bisect can name a
-lane) as branch `integ`, pushed to origin/integ; then, on origin/integ, stopping at the first red stage:
+`add` classifies the lane (tools/coord/lane_class.py): `gated` when `git diff origin/<trunk>...TIP` touches charmc/,
+bootstrap/, ci.sh, tests/charmc/, third_party/deps.toml or a std module charmc imports, else `fast`.  It test-merges
+the tip onto origin/<trunk> and next to each queued lane and WARNS with the clashing files (log `CLASH`); it never
+refuses.  A gated lane also runs `./ci.sh --smoke --affected` first (`--no-smoke` skips it); a fast lane does not:
+its path runs the same checks.  `--priority` puts the lane first on its path, alone.
 
-`add` first test-merges the tip (`git merge-tree`, no worktree) onto origin/<trunk> and next to each pending and
-running lane, and WARNS with the clashing files and lanes (log `CLASH`, entry `clashes`); it never refuses.
-`add` runs `./ci.sh --smoke --affected` (GATE_TESTS = --tests) in the lane worktree first (3 to 8 min: run the
-`add` in the background); the lane is queued (ADDED) only when it passes.  `--no-smoke` skips it (docs-only lanes).
+Fast path (tools/coord/fast_lane.py, a thread of the runner, never behind a batch): the lane is merged onto
+origin/<trunk> in the worktree charmi-queue-fast, fmt and regen drift is folded into the merge, `./x preflight` and the
+lane's --tests run, and the merge (`--no-ff`, one first-parent commit per lane) is pushed to the trunk under a short
+lock (push.lock).  master-ci is started at once.  A master-ci RED whose bisect names a fast lane's merge is reverted
+on the trunk: `REVERTED <lane> ...`, the lane to needs-author.  Its next landing reapplies the reverted work.
+
+Gated path: batches of at most MAX_BATCH lanes, oldest first, skipping lanes that clash with one already in the
+batch (they wait for the next), merged naively (`--no-ff`) as branch `integ`, pushed to origin/integ, then:
 
     merge  ->  ./x preflight  ->  regen (committed, pushed)  ->  spot checks (./x test, the lanes' --tests)
-           ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next train
+           ->  full gate (gate.sh full)  ->  push to master (fast-forward)  ->  LANDED, next batch
 
-A train takes at most MAX_TRAIN (8) lanes, oldest first; the rest wait for the next train.  A lane added with
-`--quiet` rides alone (a train of one), and is never part of a train of others.
+A conflict outside the generated files (VS Code snapshots, which take a side and are regenerated) sends the lane to
+needs-author when it conflicts with origin/<trunk>, else back to pending.  A red stage bisects the batch (prefixes:
+master plus the first k lanes, stages up to the red one, nothing published) and evicts the lane that turns it red:
+`EVICTED <lane> <stage> <evidence>`, the lane to needs-author, the rest merged again and re-run from the red stage
+(regen always runs again).  A red it cannot pin on a lane (the trunk itself red, a flake, a push or fetch stage)
+waits, with no deadline, for a fixer's push to origin/integ; the batch then starts again from preflight.  With
+EVICT off every red and conflict waits for a fixer.  If master moved during the batch, origin/<trunk> is merged into
+integ and only the spot checks run again before the push.
 
-A merge conflict only in generated files (VS Code snapshots)
-takes either side, and the regen stage regenerates them; any other conflict merges nothing of that lane, logs
-`CONFLICT <lane> <files>` and waits for a fixer to push the resolved merge to origin/integ.  A red stage logs
-`RED <stage> ... (./x why queue)`, but first the runner bisects: it probes prefixes of the train (master plus the
-first k lanes, stages up to the red one, nothing published) and evicts the lane that makes the shortest red prefix red:
-`EVICTED <lane> <stage> <evidence>`, the lane back in pending/ (held until its branch moves), the rest merged again and
-landed.  A red it cannot pin on a lane (master itself red, a flake, a push or fetch stage) waits, with no deadline,
-for a new commit on origin/integ; the train then starts again from preflight.  The runner cannot spawn agents: the coordinator spawns one fixer per RED or CONFLICT (not for an EVICTED)
-(charmi-coordinator).  Lanes added meanwhile wait for the next train.  If master moved during the train, origin/<trunk>
-is merged into integ and only the spot checks run again before the push.
+needs-author: the lane is held (needs-author/) until its branch moves, then it is pending again (`RETRY`).  Every
+hold logs `NEEDS-AUTHOR <lane> <CONFLICT|EVICTED|REVERTED|FAST-RED> <details>`, for the coordinator to relay.
 
-State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, landed/, removed/ hold
-one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|CONFLICT' --since <last event's timestamp>` wakes on the
-next one), `lock` makes the runner single.  The runner works in its own worktree ($CHARMI_SOURCE_ROOT/charmi-queue),
-and its stage logs are in ~/.cache/charmi-tmp/queue (`./x why queue`), an evicted lane's in its evicted/LANE (named by the EVICTED line).  `add` installs and starts the user service
-charmi-queue.service (Restart=on-failure, no idle exit; `./x queue restart | status`); `edit LANE --tests` changes a
-queued lane's tests, re-read at each use.  A bare `run` exits after IDLE_SECONDS without work.  Standard library only.
+State is in $CHARMI_QUEUE_DIR (default ~/.local/share/charmi-coord/queue): pending/, train/, needs-author/, landed/,
+removed/ hold one JSON file per entry, `log` one line per event (`./x wait .../log -k 'LANDED|RED|NEEDS-AUTHOR'
+--since <last event's timestamp>` wakes on the next one; `./x queue stats` summarises it), `lock` makes the runner
+single.  The runner works in its own worktrees ($CHARMI_SOURCE_ROOT/charmi-queue, charmi-queue-fast); stage logs are
+in ~/.cache/charmi-tmp/queue and queue-fast (`./x why queue`), an evicted lane's in evicted/LANE.  `add` installs and
+starts the user service charmi-queue.service (Restart=on-failure, no idle exit; `./x queue restart | status`);
+`edit LANE --tests` changes a queued lane's tests, re-read at each use.  A bare `run` exits after IDLE_SECONDS
+without work.  At start the runner classifies pending entries that have no class and re-batches a train left by a
+runner of before the hybrid model.  Standard library only.
 """
 
 from __future__ import annotations
@@ -44,10 +51,12 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 COORD_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,13 +64,17 @@ ROOT = os.path.dirname(os.path.dirname(COORD_DIR))
 sys.path.insert(0, COORD_DIR)
 sys.path.insert(0, os.path.dirname(COORD_DIR))  # tools/, for `import trunk`
 from trunk import ORIGIN_TRUNK, TRUNK  # noqa: E402
+import lane_class
 import merge_drivers
 import merge_queue
 import seed_step
 import session_trailer
+from lane_class import FAST, GATED
 
 IDLE_SECONDS = 1800
-MAX_TRAIN = 8  # lanes in one train; the oldest first, the rest wait for the next train
+MAX_BATCH = 4  # lanes in one gated batch; the oldest first, the rest wait for the next batch
+NEEDS_AUTHOR = "needs-author"  # state directory: lanes held until their branch moves
+PUSH_LOCK = "push.lock"  # under the queue directory: held for each push to the trunk (fast lanes, batch landings)
 FETCH_DELAYS = (2, 10, 30)  # seconds slept before each retry of a failed git fetch/push (network, remote hiccups)
 QUEUE_LANE = "queue"  # the runner's worktree (charmi-queue) and gate log directory (./x why queue)
 INTEG = "integ"  # the train's branch on origin
@@ -79,6 +92,8 @@ GREEN_VERDICT = re.compile(r"^VERIFY [a-z-]+=0 bootstrap=0", re.MULTILINE)
 
 # A red train bisects its lanes and evicts the culprit; False: every red waits for a fixer.
 EVICT = True
+# A lane that does not merge leaves the batch (set_aside_conflict); False: the batch waits for a fixer's merge.
+CONFLICTS_TO_AUTHOR = True
 
 
 LIVE_QUEUE_DIR = "~/.local/share/charmi-coord/queue"
@@ -145,22 +160,18 @@ def write_entry(path: str, data: dict) -> None:
     os.replace(path + ".tmp", path)
 
 
-@contextlib.contextmanager
 def entry_lock():
     """Serialises the read-modify-write of entry files (add, edit, move) between the CLI and the runner."""
-    os.makedirs(queue_dir(), exist_ok=True)
-    with open(os.path.join(queue_dir(), "entries.lock"), "a+", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+    return file_lock("entries.lock")
 
 
-def update_entry(path: str, **changes) -> None:
+def update_entry(entry_file: str, **changes) -> None:
     """Merge `changes` into the entry file under the lock; FileNotFoundError when it has moved or gone."""
     with entry_lock():
-        with open(path, encoding="utf-8") as f:
+        with open(entry_file, encoding="utf-8") as f:
             data = json.load(f)
         data.update(changes)
-        write_entry(path, data)
+        write_entry(entry_file, data)
 
 
 class Entry:
@@ -174,6 +185,10 @@ class Entry:
         self.cached_tests: str = data.get("tests", "")
         self.quiet: bool = bool(data.get("quiet", False))  # `add --quiet`: rides alone
         self.evicted_at: str = data.get("evicted_at", "")  # the lane tip a red train evicted it at ("" if never)
+        self.lane_path: str = data.get("path", "")  # FAST or GATED; "" for an entry of before the hybrid model
+        self.priority: bool = bool(data.get("priority", False))  # `add --priority`: first on its path, alone
+        self.held_at: str = data.get("held_at", "")  # needs-author: the lane tip it is held at
+        self.revert: str = data.get("revert", "")  # the trunk commit that reverted the lane's last fast landing
         self.ref = f"origin/{self.lane}"
 
     @property
@@ -222,6 +237,51 @@ def in_train() -> list[Entry]:
     return entries("train")
 
 
+def needing_author() -> list[Entry]:
+    return entries(NEEDS_AUTHOR)
+
+
+def hold_for_author(entry: Entry, kind: str, details: str, worktree: str = "", **extra) -> None:
+    """Move the lane to needs-author, held at its branch's tip until that moves, and log it in the stable form
+    `NEEDS-AUTHOR <lane> <kind> <details>` that the coordinator relays to the lane's agent."""
+    tip = rev(worktree or ROOT, entry.ref)
+    entry.move(NEEDS_AUTHOR, reason=kind, held_at=tip, **extra)
+    log(f"NEEDS-AUTHOR {entry.lane} {kind} {details} (held at {tip[:9]}: fix, rebase on {ORIGIN_TRUNK} and push; "
+        "the lane is pending again once its branch moves)")
+
+
+def release_moved(worktree: str) -> None:
+    """Lanes in needs-author whose branch moved since they were held go back to pending (`RETRY`), classified again."""
+    for e in needing_author():
+        tip = rev(worktree, e.ref)
+        if tip and tip != e.held_at:
+            e.move("pending", path=classify_entry(worktree, e.lane, tip))
+            log(f"RETRY {e.lane} tip={tip[:8]} (origin/{e.lane} moved)")
+
+
+@contextlib.contextmanager
+def file_lock(name: str):
+    """An exclusive flock on a file of the queue directory (one per open: threads exclude each other too)."""
+    os.makedirs(queue_dir(), exist_ok=True)
+    with open(os.path.join(queue_dir(), name), "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def push_lock():
+    """The short lock around a push to the trunk: a fast lane's and a batch's never race."""
+    return file_lock(PUSH_LOCK)
+
+
+def classify_entry(worktree: str, lane: str, tip: str) -> str:
+    """The lane's path (FAST or GATED); GATED, logged, when the classification fails."""
+    try:
+        return lane_class.classify(worktree, ORIGIN_TRUNK, tip, queue_dir())[0]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as err:
+        log(f"NOTE {lane}: classification failed, gated: {err!r}")
+        return GATED
+
+
 # Words of a command line, not test targets: `--tests "uv run python -m unittest tests.unit.x"` became
 # `./x test ... run -m ...`, a usage error that turned a train red (4d9e1d700, 2026-11-16).
 COMMAND_WORDS = {"uv", "run", "python", "python3", "-m", "unittest", "./x", "x", "test", "q", "charmc"}
@@ -239,6 +299,17 @@ def bad_test_words(tests: str) -> list[str]:
         elif word.startswith("-") or word in COMMAND_WORDS:
             bad.append(word)
     return bad
+
+
+def missing_test_files(tests: str, exists) -> list[str]:
+    """The file targets (words with a `/`) of a --tests value for which `exists(path)` is false."""
+    words, missing = iter(tests.split()), []
+    for word in words:
+        if word == "-k":
+            next(words, None)
+        elif "/" in word and not exists(word):
+            missing.append(word)
+    return missing
 
 
 def report_clashes(lane: str, tip: str) -> dict[str, list[str]]:
@@ -261,6 +332,26 @@ def report_clashes(lane: str, tip: str) -> dict[str, list[str]]:
     return clashes
 
 
+def smoke_plan(tests: str, machost_usable: bool) -> tuple[bool, str]:
+    """(run the lane's tests on machost first, GATE_TESTS for the local ./ci.sh --smoke): the offload takes only
+    test commands, so the lane's own tests go there when machost is usable and the rest of the smoke (fmt, goldens,
+    the Linux-only stages) stays local, inside the machine-wide job slots (tests/slots.py)."""
+    if machost_usable and tests.strip():
+        return True, ""
+    return False, tests
+
+
+def machost_usable() -> bool:
+    from xcli import remote
+    return remote.decide(remote.read_health())[0]
+
+
+def run_remote_tests(tests: str, out) -> bool:
+    """`./x remote q test TESTS` (a local fallback inside it is fine); False when the tests fail."""
+    cmd = [os.path.join(ROOT, "x"), "remote", "q", "test", *shlex.split(tests)]
+    return subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=False).returncode == 0
+
+
 def run_smoke(lane: str, tip: str, tests: str) -> bool:
     """`./ci.sh --smoke --affected` in this worktree, on the lane's own time (3 to 8 min: start it in the
     background), in the memory-capped slice with GATE_TESTS set to the lane's tests.  Red: the lane is not queued."""
@@ -269,10 +360,16 @@ def run_smoke(lane: str, tip: str, tests: str) -> bool:
               "out the lane first", file=sys.stderr)
         return False
     log_path = os.path.join(queue_dir(), f"smoke-{lane.replace('/', '_')}.log")
-    cmd = ["./x", "run", "--", "env", f"GATE_TESTS={tests}", "./ci.sh", "--smoke", "--affected"]
-    print(f"queue: smoke for {lane} (log {log_path})", flush=True)
+    remote_tests, local_tests = smoke_plan(tests, machost_usable())
+    cmd = ["./x", "run", "--", "env", f"GATE_TESTS={local_tests}", "./ci.sh", "--smoke", "--affected"]
+    print(f"queue: smoke for {lane} (log {log_path}){', lane tests on machost' if remote_tests else ''}", flush=True)
     os.makedirs(queue_dir(), exist_ok=True)
     with open(log_path, "w", encoding="utf-8") as out:
+        if remote_tests and not run_remote_tests(tests, out):
+            log(f"SMOKE {lane} tip={tip[:8]} remote tests red")
+            print(f"queue: lane tests RED on machost, {lane} not queued.  Last lines:\n"
+                  f"{last_lines(open(log_path, encoding='utf-8').read())}", file=sys.stderr)
+            return False
         code = subprocess.run(cmd, stdout=out, stderr=subprocess.STDOUT, check=False).returncode
     log(f"SMOKE {lane} tip={tip[:8]} exit={code}")
     if code:
@@ -305,22 +402,36 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 0
     if any(e.lane == lane for e in in_train()):
         print(f"queue: {lane} is in the running train (its tip when the train started); this tip goes in the next one")
+    gone = missing_test_files(args.tests or "", lambda path: git(top, "cat-file", "-e", f"{tip}:{path}").returncode == 0)
+    if gone:
+        print(f"queue: --tests names files that do not exist on {lane} ({tip[:8]}): {' '.join(gone)}", file=sys.stderr)
+        return 2
     trailers = session_trailer.offending_commits(top, ORIGIN_TRUNK, tip)
     if trailers:
         print(f"queue: {lane}: {session_trailer.refusal(trailers)}", file=sys.stderr)
         return 2
     clashes = report_clashes(lane, tip)
-    if args.smoke and not run_smoke(lane, tip, args.tests):
+    lane_path = classify_entry(top, lane, tip)
+    # A fast lane's path runs preflight and its tests on the merged tree: a smoke here would only repeat them.
+    smoke = args.smoke and lane_path == GATED
+    if smoke and not run_smoke(lane, tip, args.tests):
         return 1
     name = f"{int(time.time() * 1000):015d}-{lane.replace('/', '_')}.json"
     with entry_lock():  # the duplicate check and the write are one step: two `add`s of a lane make one entry
         if any(e.lane == lane for e in pending()):
             print(f"queue: {lane} is already pending; the next train takes its tip")
             return 0
+        held = [e for e in needing_author() if e.lane == lane]
         write_entry(os.path.join(state("pending"), name),
                     {"lane": lane, "tests": args.tests, "added": now(), "tip_when_added": tip,
-                     "clashes": clashes, "smoke": bool(args.smoke), "quiet": bool(args.quiet)})
-    log(f"ADDED {lane} tip={tip[:8]}" + (f' TESTS="{args.tests}"' if args.tests else ""))
+                     "clashes": clashes, "smoke": bool(smoke), "quiet": bool(args.quiet), "path": lane_path,
+                     "priority": bool(args.priority), "revert": held[0].revert if held else ""})
+        for e in held:  # the author's new add supersedes the hold; a reverted lane keeps its revert to reapply
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(e.path)
+    log(f"ADDED {lane} tip={tip[:8]} path={lane_path}" + (" priority" if args.priority else "")
+        + (f' TESTS="{args.tests}"' if args.tests else ""))
+    print(f"queue: {lane} queued on the {lane_path} path")
     if not args.no_start:
         ensure_service()
     return 0
@@ -364,16 +475,31 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    train, waiting = in_train(), pending()
+    train, waiting, held = in_train(), pending(), needing_author()
     print(f"runner: {'running' if runner_alive() else 'not running (./x queue add or restart starts the service)'}; "
-          f"train {len(train)}: {' '.join(e.lane for e in train) or '-'}; "
-          f"pending {len(waiting)}: {' '.join(e.lane for e in waiting) or '-'}")
+          f"batch {len(train)}: {' '.join(e.lane for e in train) or '-'}; "
+          f"pending {len(waiting)}: {' '.join(listed(e) for e in waiting) or '-'}")
+    for e in held:
+        with contextlib.suppress(OSError, ValueError):
+            with open(e.path, encoding="utf-8") as f:
+                reason = json.load(f).get("reason", "")
+            print(f"needs-author: {e.lane} {reason} (held at {e.held_at[:9]}; pending again once origin/{e.lane} moves)")
     path = os.path.join(queue_dir(), "log")
     if os.path.isfile(path):
         with open(path, encoding="utf-8") as f:
             for line in f.read().splitlines()[-args.n:]:
                 print(f"  {line[:220]}")
     return 0
+
+
+def listed(entry: Entry) -> str:
+    """A pending lane as `./x queue list` shows it: `lane(fast)`, `lane(gated,priority)`, `lane(?)` unclassified."""
+    return f"{entry.lane}({entry.lane_path or '?'}{',priority' if entry.priority else ''})"
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    import queue_stats
+    return queue_stats.report(os.path.join(queue_dir(), "log"), days=args.days)
 
 
 def runner_alive() -> bool:
@@ -389,6 +515,8 @@ def runner_alive() -> bool:
 
 
 SERVICE = "charmi-queue.service"
+MASTER_CI_SERVICE = "charmi-master-ci.service"
+MASTER_CI_DIR = "~/.cache/charmi-tmp/master-ci"  # master-ci's verdicts: `latest`, `culprit` (tools/master_ci.sh)
 
 
 def unit_text(main: str) -> str:
@@ -465,10 +593,11 @@ class Steps:
     """The train's stages and its wait for a fixer.  The real ones run the repository's tools in the runner's
     worktree, each stage's output in log_dir (`./x why queue`); tests replace them."""
 
-    def __init__(self, worktree: str):
+    def __init__(self, worktree: str, logs: str = QUEUE_LANE):
         self.worktree = worktree
         self.probes = 0
-        self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{QUEUE_LANE}")
+        self.log_dir = os.path.expanduser(f"~/.cache/charmi-tmp/{logs}")
+        self.master_ci_dir = os.path.expanduser(MASTER_CI_DIR)
         # Every lane waits on this one gate: its scopes get ten times a lane build's share of the CPUs (lib.sh).
         os.environ.setdefault("CHARMI_CPU_WEIGHT", GATE_CPU_WEIGHT)
         os.environ.setdefault("CHARMI_IO_WEIGHT", GATE_IO_WEIGHT)
@@ -591,6 +720,24 @@ class Steps:
         self.background("candidate", "tools", "coord/seed_step.py", [sys.executable, "-I"], "train-seed.out",
                         args=candidate_seed_args(rev(self.worktree, "HEAD")))
 
+    def fix_drift(self, paths: list[str]) -> tuple[bool, str]:
+        """A fast lane's fmt and regen drift, committed (preflight would fail on it, and nothing in it is the
+        author's to decide): `./x fmt` of the lane's changed Charmi files, then regen."""
+        charmi = [p for p in paths if p.endswith(".charmi") and os.path.isfile(os.path.join(self.worktree, p))]
+        if charmi:
+            ok, out = self.sh("fmt", os.path.join(self.worktree, "x"), "fmt", *charmi, timeout=900)
+            if not ok:
+                return ok, out
+            if git(self.worktree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+                git(self.worktree, "commit", "-q", "-am", "queue: fmt drift")
+        return self.regen()
+
+    def kick_master_ci(self) -> None:
+        """Start master-ci now on the new trunk (its timer only catches what this misses); never waits."""
+        done = systemctl("start", "--no-block", MASTER_CI_SERVICE)
+        if done.returncode != 0:
+            log(f"NOTE could not start {MASTER_CI_SERVICE}: {last_lines(done.stderr, 2)}")
+
     def background(self, name: str, source_dir: str, script: str, interpreter: list[str], out_name: str,
                    args: list[str] = ()) -> None:
         """Runs `script` of a copy of the worktree's `source_dir` (the next train resets the worktree under it, and sh
@@ -634,14 +781,14 @@ def is_process_of(pid: int, script: str) -> bool:
         return True
 
 
-def ensure_worktree(main: str) -> str:
-    """The runner's own worktree (charmi-queue); the train is pushed from it as origin/integ."""
+def ensure_worktree(main: str, name: str = QUEUE_LANE) -> str:
+    """A worktree of the runner's (charmi-queue: the batches, pushed as origin/integ; charmi-queue-fast)."""
     merge_drivers.install(main)
     source_root = os.environ.get("CHARMI_SOURCE_ROOT") or os.path.dirname(main)
-    path = os.path.join(source_root, f"charmi-{QUEUE_LANE}")
+    path = os.path.join(source_root, f"charmi-{name}")
     if not os.path.isdir(path):
         git(main, "worktree", "prune")
-        made = git(main, "worktree", "add", "-f", "-B", QUEUE_LANE, path, ORIGIN_TRUNK)
+        made = git(main, "worktree", "add", "-f", "-B", name, path, ORIGIN_TRUNK)
         if made.returncode != 0:
             raise RuntimeError(f"cannot create {path}: {made.stderr.strip()}")
     return path
@@ -680,6 +827,10 @@ def matched_tests(worktree: str, entry: Entry) -> list[str]:
     """The lane's --tests words without the targets that match no test in the merged tree (`./x test` fails on
     those, and a typo in one lane must not turn the whole train red); each dropped target is logged."""
     words = entry.tests.split()
+    gone = missing_test_files(entry.tests, lambda path: os.path.exists(os.path.join(worktree, path)))
+    if gone:  # a file the merge removed or renamed: K0301 "cannot read input file" evicted its lane (2026-11-25)
+        log(f"WARN {entry.lane}: --tests file(s) not in the merged tree, not run: {', '.join(gone)}")
+        words = [w for w in words if w not in gone]
     if not words:
         return []
     done = subprocess.run([sys.executable, "-I", "-c", UNMATCHED_PROBE, *words], cwd=worktree, capture_output=True,
@@ -772,10 +923,20 @@ def pin_candidate_seed(worktree: str) -> None:
         log(f"PINNED candidate seed {key}")
 
 
-def merge_train(worktree: str, train: list[Entry]) -> list[str]:
+def merge_train(worktree: str, train: list[Entry], keep_fixes_of: str = "") -> list[str]:
     """Reset to origin/<trunk>, merge every lane of the train and publish the result as origin/integ; the lanes
-    that conflict outside the generated files, logged as CONFLICT."""
+    that conflict outside the generated files, logged as CONFLICT.  `keep_fixes_of` (the integ of before an
+    eviction): a lane that conflicts again gets the resolution a fixer pushed there (2026-11-25: a rebuild lost two)."""
     _, _, skipped = merge_queue.merge_lanes(worktree, ORIGIN_TRUNK, [e.ref for e in train])
+    if keep_fixes_of:
+        for ref, why in list(skipped):
+            if replay_fixer_merge(worktree, ref, keep_fixes_of):
+                skipped.remove((ref, why))
+                log(f"KEPT the fixer's resolution of {ref.removeprefix('origin/')} across the eviction")
+    if CONFLICTS_TO_AUTHOR:
+        for ref, why in skipped:
+            set_aside_conflict(worktree, train, ref, why)
+        skipped = []
     pin_candidate_seed(worktree)
     # The runner owns integ; a new train starts it again from master.  A push that keeps failing stops the runner
     # (systemd restarts it and the train resumes) instead of gating a tree that origin/integ does not have.
@@ -787,6 +948,19 @@ def merge_train(worktree: str, train: list[Entry]) -> list[str]:
         log(f"CONFLICT {lane} {', '.join(why)[:300]} (a fixer merges origin/{lane} into origin/{INTEG} and pushes)")
     log(f"MERGED origin/{INTEG} at {short(worktree)}")
     return [ref for ref, _ in skipped]
+
+
+def set_aside_conflict(worktree: str, train: list[Entry], ref: str, why: list[str]) -> None:
+    """A lane of the batch that did not merge leaves it: to needs-author when it conflicts with the trunk itself
+    (its author resolves that), else back to pending for the next batch (it clashed with a lane of this one)."""
+    entry = next(e for e in train if e.ref == ref)
+    train.remove(entry)
+    files = ", ".join(why)[:300]
+    if merge_queue.conflicting_files(worktree, ORIGIN_TRUNK, ref):
+        hold_for_author(entry, "CONFLICT", f"with {ORIGIN_TRUNK}: {files}", worktree)
+    else:
+        entry.move("pending")
+        log(f"DEFERRED {entry.lane}: conflicts with a lane of this batch ({files}); it goes in the next one")
 
 
 def start_train(worktree: str, train: list[Entry], steps) -> None:
@@ -841,13 +1015,20 @@ def record_gated(worktree: str, gate_output: str) -> None:
             os.remove(old)
 
 
-def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True) -> tuple[str, str]:
+def run_stages(worktree: str, steps, train: list[Entry], upto: str = "", publish: bool = True,
+               resume_at: str = "") -> tuple[str, str]:
     """preflight, regen, spot checks, full gate on HEAD (= origin/integ); ("", "") when all are green, else the
     first red stage and its output.  The spot checks read the lanes' --tests now (`./x queue edit` mid-train counts).
-    A probe of the eviction bisect stops after stage `upto` and publishes nothing."""
+    A probe of the eviction bisect stops after stage `upto` and publishes nothing.  `resume_at` (after an
+    eviction): the stages before it passed with the evicted lane in and are skipped, but regen, which commits the
+    generated files of the merged tree, always runs."""
     stages = (("preflight", steps.preflight), ("regen", steps.regen), ("spot checks", lambda: steps.spot(spot_tests(worktree, train))),
               ("full gate", steps.gate))
-    for name, run in stages:
+    names = [name for name, _ in stages]
+    first = names.index(resume_at) if resume_at in names else 0
+    for index, (name, run) in enumerate(stages):
+        if index < first and name != "regen":
+            continue
         ok, out = run()
         if not ok:
             return name, out
@@ -875,8 +1056,10 @@ def land(worktree: str, steps, train: list[Entry]) -> tuple[str, str]:
             return "fetch", "git fetch origin failed: cannot tell whether master or integ moved"
         if rev(worktree, f"origin/{INTEG}") != rev(worktree, "HEAD"):
             return "moved", f"origin/{INTEG} moved during the train"
-        pushed = git(worktree, "push", "-q", "origin", f"HEAD:{TRUNK}")
+        with push_lock():
+            pushed = git(worktree, "push", "-q", "origin", f"HEAD:{TRUNK}")
         if pushed.returncode == 0:
+            steps.kick_master_ci()
             return "", ""
         if not fetch_or_log(worktree):
             return "fetch", "git fetch origin failed after the push to master was refused"
@@ -960,12 +1143,39 @@ def find_culprit(worktree: str, steps, train: list[Entry], stage: str) -> tuple[
     return culprit, partner, evidence
 
 
+def lane_merge(worktree: str, integ: str, lane_tip: str) -> str | None:
+    """The commit on `integ`'s first-parent line that merged exactly `lane_tip` (the runner's or a fixer's)."""
+    merges = git(worktree, "rev-list", "--first-parent", "--merges", f"{ORIGIN_TRUNK}..{integ}").stdout.split()
+    return next((m for m in merges if rev(worktree, f"{m}^2") == lane_tip), None)
+
+
+def replay_fixer_merge(worktree: str, ref: str, old_integ: str) -> bool:
+    """Merge `ref` again, taking the files that conflict from the merge of it on `old_integ` (a fixer's resolution).
+    A revert of that merge would be simpler but poisons master: the lane's own later fix would no longer merge."""
+    merge = lane_merge(worktree, old_integ, rev(worktree, ref))
+    if not merge:
+        return False
+    git(worktree, "merge", "--no-ff", "--no-commit", ref)  # conflicts expected: the files are taken below
+    conflicted = git(worktree, "diff", "--name-only", "--diff-filter=U").stdout.split()
+    for path in conflicted:
+        in_old = git(worktree, "cat-file", "-e", f"{merge}:{path}").returncode == 0
+        done = git(worktree, "checkout", merge, "--", path) if in_old else git(worktree, "rm", "-q", "-f", "--", path)
+        if done.returncode != 0:
+            git(worktree, "merge", "--abort")
+            return False
+    if git(worktree, "commit", "--no-edit", "-q", "-m", f"Merge {ref} (resolution kept)").returncode != 0:
+        git(worktree, "merge", "--abort")
+        return False
+    return True
+
+
 def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
     """A red train: bisect its lanes, move the culprit back to pending (held until its branch moves) and merge the
     rest again; False when the failure cannot be pinned on a lane (the fixer path)."""
     if stage in UNPINNABLE_STAGES:
         return False
     steps.keep_red_logs(short(worktree))
+    old_integ = rev(worktree, f"origin/{INTEG}")
     found = find_culprit(worktree, steps, train, stage)
     if found is None:
         git(worktree, "reset", "-q", "--hard", f"origin/{INTEG}")
@@ -973,11 +1183,10 @@ def evict_culprit(worktree: str, steps, train: list[Entry], stage: str) -> bool:
     culprit, partner, evidence = found
     pair = f"(red only together with {partner.lane}) " if partner else ""
     logs = steps.archive_eviction(culprit.lane)
-    log(f"EVICTED {culprit.lane} {stage} {pair}{failure_lines(evidence)} (logs: ./x why {logs}; back to pending, held "
-        f"until origin/{culprit.lane} moves; its author or a fixer fixes it)")
-    culprit.move("pending", evicted_at=rev(worktree, culprit.ref), evicted_stage=stage)
+    log(f"EVICTED {culprit.lane} {stage} {pair}{failure_lines(evidence)} (logs: ./x why {logs})")
+    hold_for_author(culprit, "EVICTED", f"{stage} {pair}(logs: ./x why {logs})", worktree, evicted_stage=stage)
     train.remove(culprit)
-    merge_train(worktree, train)
+    merge_train(worktree, train, keep_fixes_of=old_integ)
     return True
 
 
@@ -996,6 +1205,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
     """Take the train on origin/integ through its stages, waiting for a fixer after each red one, until it lands.
     Every pass first checks that integ holds every lane of the train: no stage runs, and nothing lands, without one."""
     started = time.time()
+    resume_at = ""  # after an eviction: the red stage, which the rest re-run (run_stages)
     while True:
         missing = unmerged(worktree, train)
         if missing:
@@ -1003,7 +1213,8 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
                 f"{' '.join('origin/' + lane for lane in missing)} into origin/{INTEG} and pushes)")
             await_fix(worktree, steps)
             continue
-        stage, out = run_stages(worktree, steps, train)
+        stage, out = run_stages(worktree, steps, train, resume_at=resume_at)
+        resume_at = ""
         if not stage:
             stage, out = land(worktree, steps, train)
             if not stage:
@@ -1017,6 +1228,7 @@ def run_train(worktree: str, train: list[Entry], steps) -> None:
         elif EVICT and evict_culprit(worktree, steps, train, stage):
             if not train:
                 return
+            resume_at = stage
             continue
         else:
             log(f"RED {stage} at {short(worktree)} (./x why {QUEUE_LANE}): {failure_lines(out)}; "
@@ -1039,17 +1251,39 @@ def after_landing(main: str) -> None:
         git(main, "merge", "-q", "--ff-only", ORIGIN_TRUNK)
 
 
-def pick_train(waiting: list[Entry]) -> list[Entry]:
-    """The lanes of the next train from the pending ones (oldest first): a quiet lane alone when it is the oldest,
-    else the oldest MAX_TRAIN lanes that are not quiet."""
-    if waiting and waiting[0].quiet:
-        return waiting[:1]
-    return [e for e in waiting if not e.quiet][:MAX_TRAIN]
+def pick_batch(waiting: list[Entry], clash) -> list[Entry]:
+    """The next gated batch from the pending lanes (oldest first; fast lanes are the fast path's): a priority lane
+    alone, else a quiet lane alone when it is the oldest, else the oldest MAX_BATCH lanes that are not quiet,
+    skipping each lane for which `clash(lane, chosen)` is true of a lane already chosen (it waits for the next)."""
+    gated = [e for e in waiting if e.lane_path != FAST]
+    first = next((e for e in gated if e.priority), gated[0] if gated else None)
+    if first is None or first.priority or first.quiet:
+        return [first] if first else []
+    batch: list[Entry] = []
+    for e in gated:
+        if e.quiet or len(batch) == MAX_BATCH:
+            continue
+        partner = next((b for b in batch if clash(e, b)), None)
+        if partner:
+            log(f"CLASH-DEFERRED {e.lane} (conflicts with {partner.lane} of this batch; it goes in the next one)")
+        else:
+            batch.append(e)
+    return batch
+
+
+def clashes_with(worktree: str):
+    """`clash(lane, other)`: whether the two lanes' tips conflict outside the generated files (git merge-tree)."""
+    def clash(lane: Entry, other: Entry) -> bool:
+        try:
+            return bool(merge_queue.probe_conflicts(worktree, lane.ref, ORIGIN_TRUNK, {other.lane: other.ref}).get(other.lane))
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return clash
 
 
 def next_train(worktree: str, steps) -> list[Entry]:
-    """The train to run: the one a stopped runner left (resumed on origin/integ), else every pending lane that is
-    not on master yet, merged into a new one."""
+    """The batch to run: the one a stopped runner left (resumed on origin/integ), else a new one of the pending
+    gated lanes that are not on master yet (pick_batch).  It can come back empty when every lane conflicted."""
     train = in_train()
     integ = rev(worktree, f"origin/{INTEG}")
     if train and integ and git(worktree, "merge-base", "--is-ancestor", integ, ORIGIN_TRUNK).returncode != 0:
@@ -1059,18 +1293,39 @@ def next_train(worktree: str, steps) -> list[Entry]:
             if f.read().strip() == integ:
                 await_fix(worktree, steps)
         return train
-    train += pick_train([e for e in pending() if not held(worktree, e)])
-    for e in list(train):
+    waiting = []
+    for e in pending():
         if git(worktree, "merge-base", "--is-ancestor", e.ref, ORIGIN_TRUNK).returncode == 0:
-            train.remove(e)  # landed some other way since it was queued
-            e.move("landed", commit="already on master")
+            e.move("landed", commit="already on master")  # landed some other way since it was queued
             log(f"LANDED {e.lane} (already on master)")
+        elif not held(worktree, e):
+            waiting.append(e)
+    train += pick_batch(waiting, clashes_with(worktree))
     if train:
         start_train(worktree, train, steps)
     return train
 
 
-def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None) -> int:
+def migrate(worktree: str) -> None:
+    """Queue state of before the hybrid model: pending entries get their class, a train's lanes go back to pending
+    to be batched again (REBATCHED), and a lane an eviction held in pending moves to needs-author."""
+    old_train = [e for e in in_train() if not e.lane_path]
+    for e in old_train:
+        e.move("pending")
+    if old_train:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(waiting_path())
+        log(f"REBATCHED {' '.join(e.lane for e in old_train)} (a train of before the hybrid model)")
+    for e in pending():
+        if not e.lane_path:
+            with contextlib.suppress(FileNotFoundError):
+                update_entry(e.path, path=classify_entry(worktree, e.lane, rev(worktree, e.ref)))
+        if held(worktree, e):
+            e.move(NEEDS_AUTHOR, reason="EVICTED", held_at=e.evicted_at)
+            log(f"NEEDS-AUTHOR {e.lane} EVICTED (held at {e.evicted_at[:9]} by the train of before the hybrid model)")
+
+
+def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None, fast_steps=None) -> int:
     os.makedirs(queue_dir(), exist_ok=True)
     with open(os.path.join(queue_dir(), "lock"), "a+", encoding="utf-8") as lock:
         try:
@@ -1078,26 +1333,38 @@ def cmd_run(args: argparse.Namespace, steps: Steps | None = None, wait=None) -> 
         except OSError:
             print("queue: a runner is already running")
             return 0
-        return run_trains(args, steps, wait)
+        return run_trains(args, steps, wait, fast_steps)
 
 
-def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
-    """The runner's loop (the caller holds the lock): one train after the other until idle."""
+def run_trains(args: argparse.Namespace, steps: Steps | None, wait, fast_steps=None) -> int:
+    """The runner's loop (the caller holds the lock): one gated batch after the other until idle.  The fast path
+    runs beside it: a thread under --forever (a batch never holds a fast lane up), else a pass before each batch."""
+    import fast_lane
     # Gates inherit ignored signals: under `nohup` SIGHUP stayed ignored and std.os.signal's tests (which keep an
     # ignored signal ignored, as specified) failed in every gate (2026-11-15).
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, signal.SIG_DFL)
     main = main_checkout()
     worktree = ensure_worktree(main)
+    fast_worktree = ensure_worktree(main, fast_lane.FAST_LANE)
     steps = steps or Steps(worktree)
+    fast_steps = fast_steps or Steps(fast_worktree, fast_lane.FAST_LANE)
+    pause = wait or wait_for_work
     log(f"RUNNER started pid={os.getpid()} worktree={worktree}")
+    if fetch_or_log(worktree):
+        migrate(worktree)
+    if args.forever:
+        threading.Thread(target=fast_lane.loop, args=(fast_worktree, fast_steps, main, pause), daemon=True,
+                         name="fast-lanes").start()
     idle_since = time.time()
     while True:
         if not fetch_or_log(worktree):  # no train from a stale origin/<trunk>
             if args.once:
                 break
-            (wait or wait_for_work)(60.0)
+            pause(60.0)
             continue
+        if not args.forever and fast_lane.run_pass(fast_worktree, fast_steps, main):
+            idle_since = time.time()
         train = next_train(worktree, steps)
         if train:
             run_train(worktree, train, steps)
@@ -1110,7 +1377,7 @@ def run_trains(args: argparse.Namespace, steps: Steps | None, wait) -> int:
             continue
         if args.once or (not args.forever and time.time() - idle_since >= args.idle):
             break
-        (wait or wait_for_work)(min(60.0, args.idle) if args.idle else 60.0)
+        pause(min(60.0, args.idle) if args.idle else 60.0)
     log("RUNNER idle, exiting")
     return 0
 
@@ -1128,7 +1395,7 @@ def wait_for_work(seconds: float) -> None:
         time.sleep(min(seconds, 5.0))
 
 
-SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status")
+SUBCOMMANDS = ("add", "run", "list", "rm", "edit", "restart", "status", "stats")
 
 
 def main(argv: list[str]) -> int:
@@ -1143,8 +1410,10 @@ def main(argv: list[str]) -> int:
                    help="skip the affected smoke (./ci.sh --smoke --affected, 3 to 8 min: run `add` in the "
                         "background; red: not queued), which `add` runs by default; a no-op for docs-only lanes")
     a.add_argument("--quiet", action="store_true",
-                   help=f"the lane rides alone in its own train; otherwise a train takes the {MAX_TRAIN} oldest "
-                        "pending lanes and the rest wait for the next one")
+                   help=f"a gated lane rides alone in its own batch; otherwise a batch takes the {MAX_BATCH} oldest "
+                        "pending gated lanes that do not clash and the rest wait for the next one")
+    a.add_argument("--priority", action="store_true",
+                   help="first on its path (fast or gated), alone: replaces landing by hand")
     a.set_defaults(run=cmd_add)
     r = sub.add_parser("run", help="run trains of all pending lanes (the service runs this with --forever)")
     r.add_argument("--once", action="store_true", help="one train, then exit")
@@ -1160,6 +1429,9 @@ def main(argv: list[str]) -> int:
     ls = sub.add_parser("list", help="the runner's state, the train, the pending lanes and the last events")
     ls.add_argument("-n", type=int, default=12)
     ls.set_defaults(run=cmd_list)
+    st = sub.add_parser("stats", help="queue-to-land per path, trunk red hours, reverts and evictions per day")
+    st.add_argument("--days", type=int, default=14, help="the last DAYS UTC days (default 14)")
+    st.set_defaults(run=cmd_stats)
     rm = sub.add_parser("rm", help="take a pending lane out of the queue")
     rm.add_argument("lane")
     rm.set_defaults(run=cmd_rm)
@@ -1168,4 +1440,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("queue_runner", sys.modules["__main__"])  # fast_lane imports this module, not a copy
     sys.exit(main(sys.argv[1:]))

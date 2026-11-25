@@ -1,4 +1,4 @@
-"""Build-time generators, ``[[build.generate]]`` (phase 12h unit 2): a Charmi function of
+"""Build-time generators, ``[[build.generate]]``: a Charmi function of
 the package, run in the compiler's comptime sandbox, whose outputs become a module of the package.  The
 tests count work, never time: a generator that ran is ``gen_runs`` and one served from the build cache
 ``gen_hits`` in the ``CHARMI_PHASE_TIMES`` line of the command.  Errors are checked with their exact text.

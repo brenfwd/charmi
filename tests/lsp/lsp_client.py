@@ -185,7 +185,8 @@ class LspClient:
 
     # -- LSP helpers --------------------------------------------------------------
 
-    def initialize(self, options: dict | None = None, capabilities: dict | None = None) -> dict:
+    def initialize(self, options: dict | None = None, capabilities: dict | None = None,
+                   timeout: float = DEFAULT_TIMEOUT) -> dict:
         caps = capabilities if capabilities is not None else {
             "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True}},
             "general": {"positionEncodings": ["utf-16"]},
@@ -196,7 +197,7 @@ class LspClient:
             "capabilities": caps,
             "initializationOptions": options if options is not None else {"diagnosticsDelayMs": 0},
             "clientInfo": {"name": "charmi-lsp-tests"},
-        })
+        }, timeout)
         self.notify("initialized", {})
         return result
 
@@ -290,7 +291,7 @@ def pos_to_offset(text: str, pos: dict) -> int:
 
 class Doc:
     """An open document of a server, queried at character offsets (the
-    protocol-level replacement of the tests that called charmi0.lsp's
+    protocol-level replacement of the tests that called the Python server's
     features directly)."""
 
     def __init__(self, client: LspClient, name: str, text: str, uri: str | None = None):

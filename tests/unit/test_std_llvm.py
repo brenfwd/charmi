@@ -15,7 +15,7 @@ pinned LLVM 22.1 that tools/llvm_config.py finds):
   std/llvm.charmi has bindgen's signature.
 
 (The llvmlite parity, qemu, LeakSanitizer and fallback-21 tests of 8a compared
-the self-hosted back end's LLVM with charmi0's; they went with charmi0,,
+the self-hosted back end's LLVM with the Python compiler's; they went with it,
 and the tests/llvm package's own `test` blocks, run by tools/ci_llvm.sh, cover
 the wrappers.)
 """
@@ -47,7 +47,7 @@ def llvm_config(args: list[str], env_extra: dict[str, str] | None = None) -> sub
                           capture_output=True, text=True, timeout=120, env=env)
 
 
-def charmi0(args: list[str], cwd: str | None = None, timeout: int = 900,
+def charmc(args: list[str], cwd: str | None = None, timeout: int = 900,
             unset: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in unset}
     old = env.get("PYTHONPATH", "")
@@ -170,7 +170,7 @@ class StaticTests(unittest.TestCase):
             with open(src, "w", encoding="utf-8") as fh:
                 fh.write("import std.heap\nimport std.llvm.ir\npub fn main() void {\n"
                          "    match ir.Context.init(heap.page()) { Ok(c) => { c.deinit() }, Err(_) => {} }\n}\n")
-            p = charmi0(["build", src, "-o", os.path.join(d, "p")])
+            p = charmc(["build", src, "-o", os.path.join(d, "p")])
             self.assertEqual(p.returncode, 1, p.stderr)
             # One error naming the missing link input, with no caret into std/llvm (was one per function,
             # each under the extern's `@stack_hint`).
@@ -221,12 +221,12 @@ class RegenTests(unittest.TestCase):
             with open(f, encoding="utf-8") as fh:
                 ours.update(extern_signatures(extern_blocks(fh.read())))
         ours.pop("strlen", None)  # std.sys's, the same signature
-        ours.pop("realloc", None)  # C's, for the diagnostic sink (D-480)
+        ours.pop("realloc", None)  # C's, for the diagnostic sink
         ours.pop("free", None)
         self.assertGreaterEqual(len(ours), 25)
         inc = llvm_config(["--include"])
         self.assertEqual(inc.returncode, 0, inc.stderr)
-        p = charmi0(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
+        p = charmc(["bindgen", os.path.join("std", "llvm", "llvm_c.h"), "--clang-arg", "-I" + inc.stdout.strip(),
                      "--target", "x86_64-unknown-linux-gnu", "--allow", "|".join(sorted(ours))])
         self.assertEqual(p.returncode, 0, p.stderr)
         theirs = extern_signatures(extern_blocks(p.stdout))

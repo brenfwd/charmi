@@ -1,4 +1,4 @@
-// C side of ffi_cfn_values.charmi (phase 6a review, D-339): C function
+// C side of ffi_cfn_values.charmi: C function
 // pointers passed through `...`, handed out as `void *` (as `dlsym` does),
 // and a callback that allocates through std, called on a thread C creates.
 #include <pthread.h>
@@ -7,7 +7,7 @@
 #include <stdio.h>
 
 // `fflush(stdout)`, not `fflush(NULL)`: LLVM-libc's `fflush(NULL)` crashes
-// (a static build, measured 2026-11-03, D-455).
+// (a static build, measured 2026-11-03).
 int32_t c_flush_stdout(void) { return fflush(stdout); }
 
 typedef int32_t (*op_t)(int32_t);

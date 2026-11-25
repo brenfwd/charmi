@@ -1,10 +1,10 @@
-"""``charmc fmt`` against plain goldens (the tooling port of charmi0/fmt)
-No charmi0 is run:
+"""``charmc fmt`` against plain goldens (the tooling port of the Python formatter)
+No Python compiler is run:
 
 * tests/fmt/<name>.in formats to <name>.charmi (a fixed point);
 * tests/charmc/goldens/fmt/cases.jsonl: every input test_fmt.py,
   test_fmt_relocate.py, test_fmt_roundtrip.py and test_fmt_fuzz.py gave
-  charmi0's ``format_source`` (recorded once), with its status and output;
+  the Python formatter's ``format_source`` (recorded once), with its status and output;
 * test_fmt_cli.py's command-line cases, run against the binary;
 * the performance budget of test_fmt_perf.py (charmc/src and std/).
 
@@ -48,7 +48,7 @@ def run(args: list[str], cwd: str, stdin: str | bytes | None = None, env_extra: 
         env.update(env_extra)
     data = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
     p = subprocess.run([charmc(), "fmt"] + args, cwd=cwd, input=data, capture_output=True, env=env,
-                       timeout=timeout * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled (D-1478)
+                       timeout=timeout * max(1.0, float(os.environ.get("CHARMI_TIMEOUT_SCALE", "1") or "1")))  # scaled
     return subprocess.CompletedProcess(p.args, p.returncode, p.stdout.decode("utf-8", "replace"),
                                        p.stderr.decode("utf-8", "replace"))
 

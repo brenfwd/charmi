@@ -13,6 +13,7 @@ import sema.hir.HExprKind
 import sema.hir.Hir
 import sema.types
 import sema.types.Types
+import sema.types_names.write_type
 import sema.types_preds.is_result
 import sema.types_variants.variant_count
 import std.collections.List
@@ -20,7 +21,7 @@ import std.collections.Map
 import support.ids.TypeId
 
 // ---------------------------------------------------------------------------
-// Inferred error sets (D-124)
+// Inferred error sets
 
 fn new_hlocal(h: &mut Hir, name: Text, ty: TypeId, span: Span) Abort!hir.LocalId {
     h.add_local(hir.HLocal {
@@ -48,26 +49,28 @@ pub fn arm(h: &mut Hir, pat: hir.PatId, body: hir.ExprId, span: Span) Abort!u32 
     h.add_arm(hir.HMatchArm { pats: r, body: body, span: span })
 }
 
-/// Variant `name` of an error set, its payload `pr` (of type `payload`), as a value of `dst`: `dst`'s variant of that
-/// name, else through the one `@from` of `dst` whose source has it, `dst.V(Src.name(pr))` (D-1832 point 7).  None: not
-/// representable.
+/// Variant `name` of the error set `src`, its payload `pr` (of type `payload`), as a value of `dst`: `dst`'s variant
+/// of that name, else through the one `@from` of `dst` whose source has it (that of `src` when two have it),
+/// `dst.V(Src.name(pr))` (an error-set widening).  None: not representable.
 fn widened_variant(
     h: &mut Hir,
     ts: &Types,
     span: Span,
+    src: TypeId,
     dst: TypeId,
+    k: u32,
     name: []u8,
     payload: ?TypeId,
     pr: ?hir.ExprId,
     check_only: bool,
 ) Abort!?hir.ExprId {
-    match ts.widen_target(dst, name, payload) {
+    match ts.widen_target_from(dst, src, k, name, payload) {
         types.WidenTarget.ByName(j) => Ok(Some(make_enum(h, span, dst, j, pr)?)),
         types.WidenTarget.Lifted(fit) => {
             let l = fit.lift ?? return Err(LOWER_ERROR)
             let src = l.src ?? return Err(LOWER_ERROR)
             let lifted = make_enum(h, span, src, fit.src_variant, pr)?
-            // a payload-free `@from(Q) V` drops the value (D-1650: only a free `Q`)
+            // a payload-free `@from(Q) V` drops the value (only a free `Q`)
             let outer = if ts.enum_payload(dst, l.variant).is_some() { Some(lifted) } else { None }
             Ok(Some(make_enum(h, span, dst, l.variant, outer)?))
         },
@@ -79,7 +82,7 @@ fn make_enum(h: &mut Hir, span: Span, ty: TypeId, k: u32, payload: ?hir.ExprId) 
     h.add_expr(ty, span, HExprKind.MakeEnum(hir.HMakeEnum { variant: k as i64, payload: payload }))
 }
 
-/// `HErrWiden` `e` as the `match` it means, made in `h` (charmi0 builds it
+/// `HErrWiden` `e` as the `match` it means, made in `h` (the bootstrap builds it
 /// when it lowers `e`; charmc builds every one before lowering, since
 /// lowering reads the HIR only).  NONE: not representable (I0001 when
 /// lowered).
@@ -148,7 +151,18 @@ pub fn widen_match(
                     (pat, Some(pr))
                 },
             }
-            let body = widened_variant(h, ts, span, dst, ts.text(vname), payload, pr, check_only)?
+            let body = widened_variant(
+                h,
+                ts,
+                span,
+                src,
+                dst,
+                k,
+                ts.text(vname),
+                payload,
+                pr,
+                check_only,
+            )?
                 ?? {
                     return Ok(None)
                 }
@@ -217,6 +231,54 @@ pub fn widen_body(
         let _ = out.insert(i, m)?
         // The widens inside the built match (a `Result`'s error).
         found.extend_from_slice(h.widens.as_slice().slice(made, h.widens.len()) ?? &[])?
+    }
+    Ok()
+}
+
+/// After a failed lowering of a function with an unrepresentable error-set widening (`Ctx.bad_widen`): names the
+/// widening, its two types and its span as what lowering was working on.
+pub fn name_bad_widen(bad: ?hir.ExprId, h: &Hir, ts: &Types, ds: &mut Diagnostics) Abort!void {
+    let w = bad ?? return Ok()
+    let x = *h.expr(w)?
+    let HExprKind.ErrWiden(inner) = x.kind else { return Ok() }
+    let src = h.expr(inner.expr)?.ty
+    defer var buf = List(u8).init(h.alloc)
+    buf.extend_from_slice(ds.pool.get(ds.working_on))?
+    buf.extend_from_slice(": the error `")?
+    write_type(ts, src, &mut buf)?
+    buf.extend_from_slice("` does not widen into `")?
+    write_type(ts, x.ty, &mut buf)?
+    buf.extend_from_slice("`")?
+    unwidened_variants(ts, src, x.ty, &mut buf)?
+    ds.working_on = ds.text(&buf)?
+    ds.working_span = Some(x.span)
+    Ok()
+}
+
+/// Appends to `out` each variant of the error `src` that has no place in `dst` (`Types.widen_target_from`): missing, or
+/// lifted by two `@from`s.  An error union's error part when both are results.
+fn unwidened_variants(ts: &Types, src: TypeId, dst: TypeId, out: &mut List(u8)) Abort!void {
+    var from = src
+    var into = dst
+    if is_result(ts, src) and is_result(ts, dst) {
+        let (Some(a), Some(b)) = (ts.enum_of(src), ts.enum_of(dst)) else { return Ok() }
+        from = ts.elem(a.args, 1)
+        into = ts.elem(b.args, 1)
+    }
+    let en = ts.enum_of(from) ?? return Ok()
+    var k: u32 = 0
+    for v in en.variants.as_slice() {
+        let ix = k
+        k +%= 1
+        let why: []u8 = match ts.widen_target_from(into, from, ix, ts.text(v.name), v.payload) {
+            types.WidenTarget.Missing => "missing",
+            types.WidenTarget.Ambiguous => "lifted by two `@from`s",
+            _ => continue,
+        }
+        out.extend_from_slice("; `")?
+        out.extend_from_slice(ts.text(v.name))?
+        out.extend_from_slice("` ")?
+        out.extend_from_slice(why)?
     }
     Ok()
 }

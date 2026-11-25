@@ -111,7 +111,7 @@ describe("resolveCommand", () => {
     expect(resolveCommand("./x/uv", { PATH: bin }, "/h", "linux")).toBe("./x/uv");
     expect(resolveCommand("no-such-tool-xyz", { PATH: bin }, "/h", "linux")).toBe("no-such-tool-xyz");
   });
-  test("charmc is also looked up in ~/.local/bin, then in the checkout's builds (D-1458)", () => {
+  test("charmc is also looked up in ~/.local/bin, then in the checkout's builds", () => {
     const home = mkdirp("home");
     const co = fakeCheckout("repo-builds");
     expect(resolveCommand("charmc", { PATH: "" }, home, "linux", co)).toBe("charmc");
@@ -269,7 +269,7 @@ describe("resolveServer", () => {
   });
 });
 
-describe("buildTestCommand (phase 5a, decisions D-218)", () => {
+describe("buildTestCommand", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
   test("the default runs charmc test on the file", () => {
@@ -304,7 +304,7 @@ describe("buildTestCommand (phase 5a, decisions D-218)", () => {
   });
 });
 
-describe("buildAuditCommand (phase 7b, decisions D-437)", () => {
+describe("buildAuditCommand", () => {
   const ctx = { workspaceFolder: "/repo", env: { HOME: "/home/u" }, home: "/home/u" };
 
   test("the default runs charmc audit on the file", () => {

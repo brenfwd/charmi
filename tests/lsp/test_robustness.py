@@ -129,7 +129,7 @@ class FramingResyncTest(ServerCase):
 
 
 class FramingUnitTest(ServerCase):
-    """The reader's recovery (was a unit test of charmi0's MessageReader):
+    """The reader's recovery (was a unit test of the Python MessageReader):
     bad blocks are consumed with their body and the next frame is read."""
 
     def req(self, i: int) -> bytes:
@@ -420,7 +420,7 @@ class DeepNestingTest(unittest.TestCase):
             self.assertLess(len(diags[0]["message"]), 10000)
             c.sync()
             logs = [n["params"]["message"] for n in c.notifications if n.get("method") == "window/logMessage"]
-            # (charmi0 logged its Python `RecursionError`; charmc's stack
+            # (the Python server logged its Python `RecursionError`; charmc's stack
             # exhaustion has no exception name, only the bounds below.)
             self.assertLess(max(len(m) for m in logs), 20000)
             self.assertLess(sum(len(line) for line in c.stderr_lines), 50000)
@@ -549,7 +549,7 @@ class RenameSafetyTest(unittest.TestCase):
 
 
 class ComptimeLoopTest(ServerCase):
-    """Phase 4a (decisions D-141): an endless comptime loop in a document is
+    """An endless comptime loop in a document is
     a C0002 at its keyword after the eval quota, not a hung server."""
 
     def test_infinite_comptime_loop_publishes_c0002_and_the_server_answers(self):
@@ -590,7 +590,7 @@ class EmbedRobustnessTest(ServerCase):
         if hasattr(os, "mkfifo"):
             os.mkfifo(os.path.join(self.tmp, "pipe"))
             lines.append('const A = @embed_file("pipe")')
-            expected.append(("C0201", "not a regular file"))  # charmc's wording (D-1471)
+            expected.append(("C0201", "not a regular file"))  # charmc's wording
         os.makedirs(os.path.join(self.tmp, "dir"))
         lines.append('const B = @embed_file("dir")')
         expected.append(("C0201", "directory"))
@@ -627,7 +627,7 @@ class EmbedCacheTest(unittest.TestCase):
     a large embedded file again; a change on disk does."""
 
     def test_large_file_is_read_once_while_typing(self):
-        # (How often the file is read, charmi0's `FileCache.reads`, has no
+        # (How often the file is read, the Python `FileCache.reads`, has no
         # protocol equivalent; what is observable: typing re-analyzes with
         # the cached contents, and a change on disk is read again.)
         tmp = os.path.realpath(tempfile.mkdtemp(prefix="charmi-lsp-embed-cache-"))

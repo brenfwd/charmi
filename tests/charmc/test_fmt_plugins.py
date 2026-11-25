@@ -753,7 +753,7 @@ class SemaTests(Tmp):
 
 
 class EditorParityTests(Tmp):
-    """The language server shows what `charmc fmt --check` prints (D-3350 unit 3; tests/lsp/test_fmt_plugins.py)."""
+    """The language server shows what `charmc fmt --check` prints (tests/lsp/test_fmt_plugins.py)."""
 
     package = ManifestTests.package
 

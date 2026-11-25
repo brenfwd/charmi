@@ -126,7 +126,7 @@ describe("bundled client with a fake server", () => {
     expect(state.output.some((l) => l.includes("starting: ") && l.includes("fake-server.ts"))).toBe(true);
   });
 
-  test("formatting is advertised and forwarded to the server (phase 5.2)", async () => {
+  test("formatting is advertised and forwarded to the server", async () => {
     expect(methods()).toContain("client-formatting yes");
     await waitFor("format provider", () => (state.formatProviders ?? []).length > 0);
     const provider = state.formatProviders![state.formatProviders!.length - 1];
@@ -142,7 +142,7 @@ describe("bundled client with a fake server", () => {
     expect((state.rangeFormatProviders ?? []).length).toBeGreaterThan(0);
   });
 
-  test("the test lenses' commands run `charmc test` in one terminal (phase 5a)", async () => {
+  test("the test lenses' commands run `charmc test` in one terminal", async () => {
     await waitFor("codeLens provider", () => (state.codeLensProviders ?? []).length > 0);
     const lensProvider = state.codeLensProviders![state.codeLensProviders!.length - 1];
     const lenses = await lensProvider.provideCodeLenses(fakeDocument(docPath, "test \"a\" {}\n"), new CancellationTokenSource().token);
@@ -237,7 +237,7 @@ describe("bundled client with a fake server", () => {
     }
   });
 
-  test("default settings, no native charmi, a bundled server: it runs and the status says so (D-2110)", async () => {
+  test("default settings, no native charmi, a bundled server: it runs and the status says so", async () => {
     // A stand-in bundle: the "host" is the fake server (run by bun, as VS Code's Node would run the real host).
     fs.mkdirSync(path.join(extDir, "dist", "server", "std"), { recursive: true });
     fs.writeFileSync(path.join(extDir, "dist", "server", "charmc.wasm"), "\0asm");

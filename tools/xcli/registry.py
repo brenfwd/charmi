@@ -40,6 +40,9 @@ COMMANDS = (
     Command("test", "test [targets...]", "Run any mix of std modules, charmc/*.charmi files, unittest modules, -k/corpus names (one summary), or quick tier", INNER,
             "build",
             needs_slice=True),
+    Command("remote", "remote [-t SECS] q test <targets...>",
+            "Opt-in: run a test command on machost (macOS arm64) from an rsynced copy; falls back to local when it is\n"
+            "unreachable or under 20% battery; only q test|test|try (never the gate)", INNER, "remote"),
     Command("preflight", "preflight [args...]", "10s fail-fast check: scratch/*, lint, fmt --check, and $STAGE1 check", INNER,
             "coord",
             needs_slice=True),
@@ -65,9 +68,9 @@ COMMANDS = (
     Command("gate", "gate [smoke|full|co]", "Run pre-merge gate (two 8G scopes: affected CI + bootstrap)", COORD, "coord"),
     Command("land", "land [auto|smoke|full]", f"Gate and push to {ORIGIN_TRUNK} with optimistic rebase retry", COORD,
             "coord"),
-    Command("queue", "queue add LANE [--tests T] | list | run | rm | edit LANE --tests T | restart | status",
-            "The integration train: a done lane is added; the next train merges every pending lane into\n"
-            "origin/integ, gates it and lands it (a red train waits for a fixer's push to origin/integ)", COORD, "coord"),
+    Command("queue", "queue add LANE [--tests T] [--priority] | list | stats | run | rm | edit LANE --tests T | restart | status",
+            "The landing queue: a done lane is added; a fast one (nothing charmc compiles) lands alone after preflight\n"
+            "and its tests, a gated one in a batch of up to 4 after the full gate; a red or conflict -> needs-author", COORD, "coord"),
     Command("clean-wave", "clean-wave [lanes...]", "Archive STATE.md and prune merged remote branches & worktrees", COORD,
             "coord"),
     Command("worktrees", "worktrees [--prune [--dry-run] [--unmerged-pushed] [--keep PATH...]]",

@@ -1,4 +1,4 @@
-"""The generated `deinit` of phase 11aa unit 2, end to end over JSON-RPC:
+"""The generated `deinit`, end to end over JSON-RPC:
 the generator recurses into the linear types of the document that have no release
 method (one action, one edit per type), releases an array element by element, drains a
 `List` of non-disposable values with `drain_each(T.release).free_empty()`, and writes an
@@ -312,9 +312,9 @@ class ReviewFindingsTest(unittest.TestCase):
             "import std.collections.List\n"
             "import std.meta\n\n"
             "const Pair = linear struct {\n"
-            "    first: List(u8),\n"
-            "    second: List(u8),\n"
-            "    tag: u32,\n"
+            "    pub first: List(u8),\n"
+            "    pub second: List(u8),\n"
+            "    pub tag: u32,\n"
             "}\n\n"
             "pub fn main() void {}\n"
         )
