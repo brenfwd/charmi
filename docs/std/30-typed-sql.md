@@ -123,9 +123,10 @@ more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
 `ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
 WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
-row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
-functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
-datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
+row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: every function of SQLite as std.db.sqlite builds it (the core, date and time, math, JSON, aggregate and
+window functions of sqlite.org's lists), each with its argument kinds, result type and nullability, from the
+dialect's table (`std.db.sql.sqlite.functions`; a math function with a domain, `sqrt`, `ln`, `pow`, is nullable;
+`floor`, `ceil`, `trunc` keep an integer an integer; `iif(c, v)` without an else is nullable).  SQL text is written in double
 quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
 (Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
 also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
