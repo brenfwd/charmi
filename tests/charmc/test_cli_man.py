@@ -106,7 +106,7 @@ class CliManPackageTest(unittest.TestCase):
 
     def make_pkg(self, name: str, main_src: str, extra_toml: str = "") -> str:
         root = os.path.join(self.tmp, name)
-        toml = f'[package]\nname = "{name}"\nversion = "1.2.0"\n' + extra_toml
+        toml = f'[package]\nname = "{name}"\nversion = "1.2.0"\nlicense = "MIT"\n' + extra_toml
         write_file(os.path.join(root, "charmi.toml"), toml)
         write_file(os.path.join(root, "LICENSE"), "MIT\n")
         write_file(os.path.join(root, "src", "main.charmi"), main_src)
@@ -163,10 +163,24 @@ class CliManPackageTest(unittest.TestCase):
             self.assertIn("./usr/share/man/man1/greet.1.gz", deb_names)
             self.assertNotIn("./usr/share/man/man1/greet.1", deb_names)
             self.assertIn("./usr/share/bash-completion/completions/greet", deb_names)
-            self.assertIn("./usr/share/zsh/site-functions/_greet", deb_names)
+            self.assertIn("./usr/share/zsh/vendor-completions/_greet", deb_names)
+            self.assertNotIn("./usr/share/zsh/site-functions/_greet", deb_names)
             self.assertIn("./usr/share/fish/vendor_completions.d/greet.fish", deb_names)
             man_gz = t.extractfile("./usr/share/man/man1/greet.1.gz").read()
             self.assertEqual(gzip.decompress(man_gz).decode(), man_bytes)
+
+    @unittest.skipUnless(shutil.which("dpkg-deb"), "dpkg-deb is not installed")
+    def test_cli_program_deb_has_man_and_completions(self) -> None:
+        root = self.make_pkg("greet", GREET_MAIN, '[package.dist]\nformats = ["deb"]\n')
+        r = self.run_charmi(root, "package", "--target", "x86_64-linux")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        deb = os.path.join(root, "target/package/greet_1.2.0_amd64.deb")
+        listing = subprocess.run(["dpkg-deb", "--contents", deb], capture_output=True, text=True, timeout=TIMEOUT)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        for want in ("usr/share/man/man1/greet.1.gz", "usr/share/bash-completion/completions/greet",
+                     "usr/share/zsh/vendor-completions/_greet", "usr/share/fish/vendor_completions.d/greet.fish",
+                     "usr/share/doc/greet/copyright"):
+            self.assertIn("./" + want, listing.stdout)
 
     def test_charmi_man_command(self) -> None:
         root = self.make_pkg("greet", GREET_MAIN)

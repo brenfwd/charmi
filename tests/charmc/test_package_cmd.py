@@ -39,7 +39,7 @@ TIMEOUT = 300.0
 EPOCH = "1700000000"
 TARGET = "x86_64-linux"
 TOP = f"greet-1.2.0-{TARGET}"
-MANIFEST = '[package]\nname = "greet"\nversion = "1.2.0"\n'
+MANIFEST = '[package]\nname = "greet"\nversion = "1.2.0"\nlicense = "MIT"\n'
 
 
 def slurp(path: str, mode: str = "r"):
@@ -289,6 +289,34 @@ class DebTest(PackageCase):
         self.assertEqual(self.package(a, umask=0o022).returncode, 0)
         self.assertEqual(self.package(b, umask=0o077).returncode, 0)
         self.assertEqual(slurp(self.deb(a), "rb"), slurp(self.deb(b), "rb"))
+
+    def test_copyright(self) -> None:
+        manifest = DEB_MANIFEST.replace('authors = ["Ada <ada@example.com>"]', 'authors = ["Ada <ada@example.com>", "Bo"]')
+        root = self.project("copyright", manifest)
+        with open(os.path.join(root, "LICENSE"), "w") as f:
+            f.write("MIT License\n\nPermission is granted.\n")
+        self.assertEqual(self.package(root).returncode, 0)
+        with tar_of(ar_members(slurp(self.deb(root), "rb"))[2][1]) as t:
+            text = t.extractfile("./usr/share/doc/greet/copyright").read().decode()
+        self.assertEqual(text, (
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n"
+            "Upstream-Name: greet\nSource: https://example.com/greet\n\n"
+            "Files: *\nCopyright: 2023 Ada <ada@example.com>\n 2023 Bo\n"
+            "License: MIT\n MIT License\n .\n Permission is granted.\n"))
+
+    def test_deb_needs_license(self) -> None:
+        bare = DEB_MANIFEST.replace('license = "MIT"\n', "")
+        root = self.project("nolic", bare)
+        r = self.package(root)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("a .deb needs `[package] license`", r.stderr)
+        self.assertIn('license = "LicenseRef-Proprietary"', r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(root, "target/package")))
+        ref = self.project("noref", DEB_MANIFEST.replace('"MIT"', '"LicenseRef-Proprietary"'))
+        os.remove(os.path.join(ref, "LICENSE"))
+        r = self.package(ref)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("names no license text\n  = help: add a LICENSE file at the package root", r.stderr)
 
     def test_format_flag_and_defaults_note(self) -> None:
         root = self.project("flag")

@@ -17,6 +17,7 @@ import std.env.Env
 import std.fs
 import std.mem
 import std.process.Command
+import std.str
 import std.target
 import std.testing
 import tools.debpkg
@@ -77,6 +78,7 @@ const ARTIFACTS_DIR: []u8 = "target/release/artifacts"
 /// `build --emit-artifacts` keeps its bookkeeping file in the artifacts directory; it is not shipped.
 const ARTIFACTS_MANIFEST: []u8 = ".manifest"
 const LICENSE_PREFIXES: [_][]u8 = ["LICENSE", "COPYING", "NOTICE"]
+const DOC_PREFIX: []u8 = "share/doc/"
 const HOOK_PATH: [_][]u8 = ["package", "dist", "hooks"]
 const COMPLETIONS_PATH: [_][]u8 = ["package", "dist", "completions"]
 const STRIP_PATH: [_][]u8 = ["package", "dist", "strip"]
@@ -852,6 +854,36 @@ fn deb_control(env: &Env, run: &Run, name: &mut List(u8), version: &mut List(u8)
     )
 }
 
+fn control_of(run: &Run, name: []u8, version: []u8, arch: []u8) debpkg.Control {
+    let meta = run.meta
+    debpkg.Control {
+        name: name,
+        version: version,
+        arch: arch,
+        maintainer: meta.maintainer.as_slice(),
+        description: meta.description.as_slice(),
+        homepage: meta.homepage.as_slice(),
+        recommends: meta.recommends.as_slice(),
+        suggests: meta.suggests.as_slice(),
+        license: str.trim(meta.license.as_slice()),
+        authors: meta.authors.as_slice(),
+    }
+}
+
+/// The text of the package's root license file as staged (`share/doc/NAME/LICENSE*`, `COPYING*`), "" if none.
+fn license_text_of(run: &Run, st: &packager.Staging) []u8 {
+    for it in st.items.iter() {
+        let path = st.path_of(it)
+        let rest = path.slice(DOC_PREFIX.len, path.len) ?? continue
+        if not mem.starts_with(path, DOC_PREFIX) { continue }
+        let file = rest.slice(run.dist_name.len +% 1, rest.len) ?? continue
+        if mem.starts_with(rest, run.dist_name) and is_license_name(file) and not it.is_symlink {
+            return st.data_of(it)
+        }
+    }
+    ""
+}
+
 /// `NAME_VERSION_ARCH.deb` for a Linux target; a note and nothing for another.
 fn write_deb(
     env: &Env,
@@ -893,18 +925,17 @@ fn write_deb(
             ),
         )
     }
-    let control = debpkg.Control {
-        name: name.as_slice(),
-        version: version.as_slice(),
-        arch: arch,
-        maintainer: run.meta.maintainer.as_slice(),
-        description: run.meta.description.as_slice(),
-        homepage: run.meta.homepage.as_slice(),
-        recommends: run.meta.recommends.as_slice(),
-        suggests: run.meta.suggests.as_slice(),
-    }
+    let control = control_of(run, name.as_slice(), version.as_slice(), arch)
+    defer var copyright = List(u8).init(alloc)
+    debpkg.copyright_text(
+        &control,
+        license_text_of(run, st),
+        debpkg.year_of(run.epoch),
+        "",
+        &mut copyright,
+    )?
     defer var deb = List(u8).init(alloc)
-    if not debpkg.write_deb(alloc, &control, st, run.epoch, &mut deb)? {
+    if not debpkg.write_deb(alloc, &control, st, run.epoch, copyright.as_slice(), &mut deb)? {
         return fail(
             env,
             "a path is too long for a tar header, or a member too large for ar, in the .deb of ",
@@ -1128,6 +1159,44 @@ fn finish_outputs(env: &Env, run: &Run, opts: &Options, archives: []u8) Abort!u8
     )
 }
 
+/// A .deb needs `[package] license` (its `copyright` file) and, for a `LicenseRef-` id, a license file to name.
+/// Exit status: 0 fine, 1 refused.
+fn check_deb_license(env: &Env, meta: &packagemeta.Meta) Abort!u8 {
+    let license = str.trim(meta.license.as_slice())
+    if license.len == 0 {
+        return Ok(
+            pkgcmd.refuse(
+                env,
+                "a .deb needs `[package] license`",
+                "add an SPDX expression: `license = \"MIT\"`, `license = \"Apache-2.0 OR MIT\"`; for closed source `license = \"LicenseRef-Proprietary\"` with the terms in a LICENSE file",
+            ),
+        )
+    }
+    if not mem.starts_with(license, "LicenseRef-") { return Ok(0) }
+    defer var root = List(u8).init(env.allocator())
+    defer var names = List([]u8).init(env.allocator())
+    if inputs.names_now(env, ".", &mut root) { packagemeta.split_nul(root.as_slice(), &mut names)? }
+    for n in names.iter() {
+        if is_license_name(*n) and not inputs.isdir_now(env, *n) { return Ok(0) }
+    }
+    defer var msg = List(u8).init(env.allocator())
+    join(&mut msg, "`license = \"", license, "\"` names no license text")?
+    Ok(pkgcmd.refuse(env, msg.as_slice(), "add a LICENSE file at the package root"))
+}
+
+// When a .deb is asked for: refuses a missing license, notes the defaults.  Exit status: 0 fine, 1 refused.
+fn check_deb(
+    env: &Env,
+    meta: &packagemeta.Meta,
+    formats: packagemeta.Formats,
+    targets: [][]u8,
+) Abort!u8 {
+    if not formats.deb { return Ok(0) }
+    let bad = check_deb_license(env, meta)?
+    if bad == 0 { note_deb_defaults(env, meta, targets) }
+    Ok(bad)
+}
+
 // Refuses a name, dist name or version that is not a plain identifier.  Exit status: 0 fine, 1 refused.
 fn check_meta(env: &Env, meta: &packagemeta.Meta) Abort!u8 {
     if not packagemeta.is_valid_package_name(meta.name.as_slice()) {
@@ -1189,7 +1258,8 @@ pub fn main(env: &Env, argv: [][]u8) Abort!u8 {
     resolve_targets(manifest.as_slice(), opts.all_targets, &mut listed, &mut wanted)?
     let targets_bad = check_targets(env, &opts, wanted.as_slice())?
     if targets_bad != 0 { return Ok(targets_bad) }
-    if formats.deb { note_deb_defaults(env, &meta, wanted.as_slice()) }
+    let deb_bad = check_deb(env, &meta, formats, wanted.as_slice())?
+    if deb_bad != 0 { return Ok(deb_bad) }
     defer var service = sdunit.Service.init(alloc)
     if not load_service(env, manifest.as_slice(), &mut service)? { return Ok(1) }
     let run = Run {

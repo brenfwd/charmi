@@ -13,6 +13,7 @@ import std.ascii
 import std.collections.List
 import std.compress.gzip
 import std.mem
+import std.str
 import std.str.fmt_u64
 import std.testing
 import tools.packager
@@ -73,6 +74,8 @@ const PRERM: []u8 =
     \\fi
     \\
 const UNITS_KEY: [_][]u8 = ["UNITS"]
+const ZSH_SITE: []u8 = "share/zsh/site-functions/"
+const ZSH_VENDOR: []u8 = "share/zsh/vendor-completions/"
 
 /// The fields of the control file, from `charmi.toml`'s `[package]` and `[package.dist.deb]`.  A field that
 /// was not given is "".  `recommends` and `suggests` are Debian's comma-separated lists: optional companions (a
@@ -86,6 +89,9 @@ pub const Control = struct {
     pub homepage: []u8,
     pub recommends: []u8,
     pub suggests: []u8,
+    /// `[package] license` (an SPDX expression) and `authors`, NUL-separated: the `copyright` file's.
+    pub license: []u8,
+    pub authors: []u8,
 }
 
 /// Debian's architecture name of a target (short `x86_64-linux` or a triple); None: not a Linux target.
@@ -139,6 +145,11 @@ pub fn file_name(c: &Control, out: &mut List(u8)) Abort!void {
 /// Where a sysroot path installs, without the leading `/`: `etc/` stays, the `USR_DIRS` go below `usr/`.
 fn installed_path(path: []u8, out: &mut List(u8)) Abort!void {
     if not mem.starts_with(path, CONF_DIR) { out.extend_from_slice(USR)? }
+    // zsh reads `site-functions` only below /usr/local; Debian's packages use `vendor-completions`
+    if mem.starts_with(path, ZSH_SITE) {
+        out.extend_from_slice(ZSH_VENDOR)?
+        return Ok(out.extend_from_slice(path.slice(ZSH_SITE.len, path.len) ?? "")?)
+    }
     Ok(out.extend_from_slice(path)?)
 }
 
@@ -259,6 +270,98 @@ pub fn invalid_unit(files: &packager.Staging) ?[]u8 {
 
 // The control archive's files: `control`, `conffiles` for `etc/`, and for systemd units the scripts that
 // start, restart and stop them.
+/// Debian ships the text of these licenses in /usr/share/common-licenses/NAME; "" for any other id.
+fn common_license(id: []u8) []u8 {
+    if mem.eql(id, "Apache-2.0") { return "Apache-2.0" }
+    if mem.starts_with(id, "GPL-2.0") { return "GPL-2" }
+    if mem.starts_with(id, "GPL-3.0") { return "GPL-3" }
+    ""
+}
+
+/// The UTC calendar year of Unix time `epoch` (civil-from-days, proleptic Gregorian).
+pub fn year_of(epoch: u64) u64 {
+    let z = epoch / 86400 +% 719468
+    let era = z / 146097
+    let doe = z -% era *% 146097
+    let yoe = (doe -% doe / 1460 +% doe / 36524 -% doe / 146096) / 365
+    let doy = doe -% (365 *% yoe +% yoe / 4 -% yoe / 100)
+    let month_from_march = (5 *% doy +% 2) / 153
+    let year = yoe +% era *% 400
+    if month_from_march >= 10 { year +% 1 } else { year }
+}
+
+/// A multi-line DEP-5 value: a continuation line starts with a space, a blank one is ` .`.
+fn put_continuation(out: &mut List(u8), text: []u8) Abort!void {
+    var rest = str.trim_end(text)
+    while true {
+        let at = mem.index_of(u8, rest, b'\n')
+        let line = str.trim_end(rest.slice(0, at ?? rest.len) ?? "")
+        out.extend_from_slice(if line.len == 0 { " ." } else { " " })?
+        for b in line {
+            if b != 0 { out.push(b)? }
+        }
+        out.push(b'\n')?
+        if at is Some(i) { rest = rest.slice(i +% 1, rest.len) ?? "" } else { break }
+    }
+    Ok()
+}
+
+/// `usr/share/doc/NAME/copyright`, in Debian's machine-readable form (DEP-5).  `license_text`: the package's
+/// LICENSE file, else "" (a well-known id then needs no body); `year`: the UTC year of the archive epoch;
+/// `extra_stanzas`: complete stanzas appended as they are (the third-party licenses).
+pub fn copyright_text(
+    c: &Control,
+    license_text: []u8,
+    year: u64,
+    extra_stanzas: []u8,
+    out: &mut List(u8),
+) Abort!void {
+    defer var yr = List(u8).init(out.alloc)
+    put_decimal(&mut yr, year)?
+    out.extend_from_slice(
+        "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\n",
+    )?
+    put_field(out, "Upstream-Name", c.name)?
+    put_field(out, "Source", c.homepage)?
+    out.extend_from_slice("\nFiles: *\nCopyright:")?
+    var rest = c.authors
+    var first = true
+    while rest.len > 0 {
+        let at = mem.index_of(u8, rest, 0) ?? rest.len
+        let author = rest.slice(0, at) ?? ""
+        rest = rest.slice(at +% 1, rest.len) ?? ""
+        if author.len == 0 { continue }
+        out.extend_from_slice(if first { " " } else { "\n " })?
+        out.extend_from_slice(yr.as_slice())?
+        out.push(b' ')?
+        out.extend_from_slice(author)?
+        first = false
+    }
+    if first {  // no authors: the package itself
+        out.push(b' ')?
+        out.extend_from_slice(yr.as_slice())?
+        out.push(b' ')?
+        out.extend_from_slice(c.name)?
+    }
+    out.extend_from_slice("\nLicense: ")?
+    out.extend_from_slice(c.license)?
+    out.push(b'\n')?
+    if license_text.len > 0 {
+        put_continuation(out, license_text)?
+    } else if common_license(c.license).len > 0 {
+        out.extend_from_slice(
+            " On Debian systems, the full text is in /usr/share/common-licenses/",
+        )?
+        out.extend_from_slice(common_license(c.license))?
+        out.push(b'\n')?
+    }
+    if extra_stanzas.len > 0 {
+        out.push(b'\n')?
+        out.extend_from_slice(extra_stanzas)?
+    }
+    Ok()
+}
+
 fn stage_control(c: &Control, files: &packager.Staging, control: &mut packager.Staging) Abort!void {
     let alloc = control.names.alloc
     var bytes: u64 = 0
@@ -375,6 +478,7 @@ pub fn write_deb(
     c: &Control,
     files: &packager.Staging,
     mtime: u64,
+    copyright: []u8,
     out: &mut List(u8),
 ) Abort!bool {
     if invalid_unit(files).is_some() { return Ok(false) }
@@ -394,6 +498,11 @@ pub fn write_deb(
             return Ok(false)
         }
     }
+    defer var doc = List(u8).init(alloc)
+    doc.extend_from_slice("usr/share/doc/")?
+    doc.extend_from_slice(c.name)?
+    doc.extend_from_slice("/copyright")?
+    if not data.put_mode(doc.as_slice(), copyright, packager.MODE_PLAIN)? { return Ok(false) }
     defer var control = packager.Staging.init(alloc)
     stage_control(c, files, &mut control)?
     defer var control_tgz = List(u8).init(alloc)
@@ -418,6 +527,8 @@ fn sample() Control {
         homepage: "",
         recommends: "cups",
         suggests: "",
+        license: "MIT",
+        authors: "Ada <ada@example.com>\0Bo",
     }
 }
 
@@ -494,8 +605,8 @@ test "the same files make the same .deb; paths install below /usr and /etc" (all
     defer var a = List(u8).init(alloc)
     defer var b = List(u8).init(alloc)
     testing.expect(
-        write_deb(alloc, &sample(), &files, 9, &mut a)? and
-            write_deb(alloc, &sample(), &files, 9, &mut b)?,
+        write_deb(alloc, &sample(), &files, 9, "", &mut a)? and
+            write_deb(alloc, &sample(), &files, 9, "", &mut b)?,
     )?
     testing.expect(mem.eql(a.as_slice(), b.as_slice()) and mem.starts_with(a.as_slice(), AR_MAGIC))?
     defer var conf = List(u8).init(alloc)
@@ -561,7 +672,7 @@ test "symlinks install under usr/ in the deb without inflating Installed-Size" (
     let ctl = control.items.get(0) ?? return Err(testing.fail("missing control"))
     testing.expect(mem.index_of_slice(u8, control.data_of(ctl), "Installed-Size: 1\n").is_some())?
     defer var deb = List(u8).init(alloc)
-    testing.expect(write_deb(alloc, &sample(), &files, 7, &mut deb)?)?
+    testing.expect(write_deb(alloc, &sample(), &files, 7, "", &mut deb)?)?
     testing.expect(mem.starts_with(deb.as_slice(), AR_MAGIC))?
 }
 
@@ -603,7 +714,7 @@ test "unit names are validated, drop-ins and templates skipped, and scripts shel
     testing.expect(bad.put("lib/systemd/system/evil;id.service", "[Unit]\n", false)?)?
     testing.expect(invalid_unit(&bad).is_some())?
     defer var deb = List(u8).init(alloc)
-    testing.expect(not write_deb(alloc, &sample(), &bad, 7, &mut deb)?)?
+    testing.expect(not write_deb(alloc, &sample(), &bad, 7, "", &mut deb)?)?
 }
 
 test "ar_member rejects overflowing fields and put_field strips CR and NUL" (alloc: mem.Allocator) {
@@ -615,4 +726,51 @@ test "ar_member rejects overflowing fields and put_field strips CR and NUL" (all
     defer var fld = List(u8).init(alloc)
     put_field(&mut fld, "Description", "a\r\nb\x00c")?
     testing.expect_eq([]u8, "Description: a  bc\n", fld.as_slice())?
+}
+
+test "copyright: authors, a license body with blank lines, a pointer for Apache-2.0, year from the epoch" (
+    alloc: mem.Allocator,
+) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    copyright_text(&sample(), "Line one\n\nLine two\n", 2026, "", &mut out)?
+    testing.expect(
+        mem.starts_with(
+            out.as_slice(),
+            "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: greet\n",
+        ),
+    )?
+    testing.expect(
+        mem
+            .index_of_slice(
+                u8,
+                out.as_slice(),
+                "\nCopyright: 2026 Ada <ada@example.com>\n 2026 Bo\n",
+            )
+            .is_some(),
+    )?
+    testing.expect(mem.ends_with(out.as_slice(), "License: MIT\n Line one\n .\n Line two\n"))?
+    var c = sample()
+    c.license = "Apache-2.0"
+    c.authors = ""
+    var apache = List(u8).init(alloc)
+    defer apache.deinit()
+    copyright_text(&c, "", 2027, "\nLicense: X\n", &mut apache)?
+    testing.expect(mem.index_of_slice(u8, apache.as_slice(), "Copyright: 2027 greet\n").is_some())?
+    testing.expect(
+        mem
+            .index_of_slice(u8, apache.as_slice(), " /usr/share/common-licenses/Apache-2.0\n")
+            .is_some(),
+    )?
+    testing.expect(mem.ends_with(apache.as_slice(), "\n\nLicense: X\n"))?
+    testing.expect_eq(1970 as u64, year_of(0))?
+    testing.expect_eq(2026 as u64, year_of(1767225600))?  // 2026-01-01
+    testing.expect_eq(2025 as u64, year_of(1767225599))?
+}
+
+test "zsh completions install in vendor-completions" (alloc: mem.Allocator) {
+    var out = List(u8).init(alloc)
+    defer out.deinit()
+    installed_path("share/zsh/site-functions/_greet", &mut out)?
+    testing.expect_eq([]u8, "usr/share/zsh/vendor-completions/_greet", out.as_slice())?
 }
