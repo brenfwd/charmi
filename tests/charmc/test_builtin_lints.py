@@ -33,6 +33,7 @@ OPT_IN = {
     "missing-docs": "pedantic",
     "throwaway-name": "pedantic",
     "allocator-first": "pedantic",
+    "manual-let-else": "pedantic",
     "heap-page": "restriction",
     "todo-owner": "restriction",
     "process-in-library": "restriction",
