@@ -31,9 +31,16 @@ import std.db.sql.signature.window_only
 import std.db.sql.typing.at
 import std.db.sql.typing.expr
 import std.db.sql.typing.first
+import std.db.sql.typing.tok_before
 import std.db.sql.typing.select
 import std.db.sql.typing.why_null
 import std.db.sql.typing.window
+
+// Where a call's keywords are, by its nodes: `count ( *`, `FILTER ( WHERE cond`, `OVER w`, `OVER ( def`.
+const STAR_AFTER_NAME: usize = 2
+const FILTER_BEFORE_COND: usize = 3
+const OVER_BEFORE_NAME: usize = 1
+const OVER_BEFORE_DEF: usize = 2
 
 /// `name(args) [FILTER (WHERE cond)] [OVER ..]` (node `n`): the arguments checked against the function's
 /// signature; the result's type.
@@ -66,11 +73,7 @@ pub fn call(p: &mut Parser, t: Ast, n: usize) Ty {
     if aggregate and over == NONE { group_rows = note_aggregate(p, g, name, filter == NONE) }
     if filter != NONE {
         if not aggregate and over == NONE {
-            fail(
-                t.toks[t.at(filter).tok - 3].span,
-                cat("FILTER picks the rows an aggregate reads, and `", name.text, "` is not an aggregate"),
-                "remove the FILTER, or test the condition in the call's arguments",
-            )
+            not_aggregate_filter(t, filter, name, "remove the FILTER, or test the condition in the call's arguments")
         }
         filter_clause(p, t, filter)
     }
@@ -125,7 +128,7 @@ fn call_args(p: &mut Parser, t: Ast, n: usize, g: FnSig, name: Tok) Args {
     var args = Args { tys: [UNTYPED] ** MAX_ARGS, ats: [name.span] ** MAX_ARGS, n: 0 }
     if t.has(n, ast.STAR) {
         if g.rule != Rule.Count {
-            let star = t.toks[t.at(t.kid(n, ast.KID)).tok + 2]
+            let star = t.toks[t.at(t.kid(n, ast.KID)).tok + STAR_AFTER_NAME]
             fail(star.span, cat("`*` is an argument of count only, not of ", name.text, ""), "name a column")
         }
         emit(p, "*")
@@ -153,7 +156,10 @@ fn call_order_by(p: &mut Parser, t: Ast, order: usize, g: FnSig, name: Tok) {
         )
     }
     emit(p, " ORDER BY ")
+    let saved = p.expect
+    p.expect = None
     let _ = select.order_terms(p, t, order)
+    p.expect = saved
 }
 
 /// An aggregate (not over a window) in this SELECT, where one may be: whether it reads a GROUP BY group's
@@ -175,8 +181,7 @@ fn note_aggregate(p: &mut Parser, g: FnSig, name: Tok, unfiltered: bool) bool {
 fn check_window_call(p: &Parser, t: Ast, n: usize, g: FnSig, aggregate: bool) {
     let name = first(t, t.kid(n, ast.KID))
     let over = t.kid(n, ast.CALL_OVER)
-    // OVER's token: just before the window's name or its `(`.
-    let over_at = t.toks[t.at(over).tok - (if t.kind(over) == ast.NodeKind.Name { 1 } else { 2 })].span
+    let over_at = tok_before(t, over, if t.kind(over) == ast.NodeKind.Name { OVER_BEFORE_NAME } else { OVER_BEFORE_DEF }).span
     if not (aggregate or window_only(g)) {
         let what = if g.rule == Rule.MinMax {
             cat("`", name.text, "` of two or more values is not an aggregate")
@@ -187,11 +192,7 @@ fn check_window_call(p: &Parser, t: Ast, n: usize, g: FnSig, aggregate: bool) {
     }
     let filter = t.kid(n, ast.CALL_FILTER)
     if window_only(g) and filter != NONE {
-        fail(
-            t.toks[t.at(filter).tok - 3].span,
-            cat("FILTER picks the rows an aggregate reads, and `", name.text, "` is not an aggregate"),
-            "remove the FILTER, or leave the rows out with WHERE",
-        )
+        not_aggregate_filter(t, filter, name, "remove the FILTER, or leave the rows out with WHERE")
     }
     if t.has(n, ast.DISTINCT) {
         fail(
@@ -201,6 +202,15 @@ fn check_window_call(p: &Parser, t: Ast, n: usize, g: FnSig, aggregate: bool) {
         )
     }
     window_allowed_here(p, name)
+}
+
+/// FILTER on a call to `name` that is not an aggregate: an error at FILTER, with `help`.
+fn not_aggregate_filter(t: Ast, filter: usize, name: Tok, help: []u8) never {
+    fail(
+        tok_before(t, filter, FILTER_BEFORE_COND).span,
+        cat("FILTER picks the rows an aggregate reads, and `", name.text, "` is not an aggregate"),
+        help,
+    )
 }
 
 /// `FILTER (WHERE cond)` after an aggregate.

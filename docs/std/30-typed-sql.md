@@ -88,6 +88,11 @@ is kept: a `u32` column reads as `u32`.  A value that may be NULL is `?T`: a nul
 LEFT JOIN (the left side of a RIGHT JOIN, both of a FULL JOIN), an aggregate outside a GROUP BY (inside one, an
 aggregate of values that are not NULL is not NULL), a scalar subquery.
 
+A result column is named by its alias, its column (`name`), or its call (`count` for `count(*)`, `max_age` for
+`max(age)`).  A name an earlier column has takes its table's: `SELECT x.a, y.a` of a self-join gives `a` and `y_a`,
+`count(a.id), count(b.id)` gives `count_id` and `count_b_id`; any other unnamed column needs `AS name`.  An alias
+may be a string, as in SQLite: `AS "total"`.
+
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
 writes NULL; `coalesce($quantity, 1)` takes a `?f64`.  A text parameter takes a `[]u8`, a `String` or a
