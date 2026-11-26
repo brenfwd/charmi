@@ -6,7 +6,15 @@
 // functions run while the program compiles.  An error is `fail(span, message, help)` at the SQL token that is
 // wrong, in the caller's file.
 
+import std.db.sql.dialect
+import std.db.sql.lex
+import std.db.sql.lex.Tk
+import std.db.sql.lex.Tok
+import std.db.sql.lex.describe_tok
+import std.db.sql.lex.is_punct
+import std.db.sql.lex.is_word
 import std.db.sql.signature
+import std.db.sql.sqlite
 import std.mem
 import std.meta.text
 
@@ -49,19 +57,6 @@ pub const Schema = struct {
 
 // ---------------------------------------------------------------------------
 // Tokens and value types
-
-/// A token of the query, flattened: a `( .. )` group becomes `Open`, its tokens, `Close`.
-pub const Tk = enum { Word, Int, Real, Str, Punct, Open, Close, End }
-
-pub const Tok = struct {
-    pub k: Tk,
-    pub text: []u8,
-    /// `text` in upper case, for keywords (SQL keywords ignore case).
-    pub up: []u8,
-    pub span: Span,
-    /// The token as the caller wrote it, so a `$name` parameter can hand its code on.
-    pub tree: TokenTree,
-}
 
 /// The type of a value.  `column` is the schema column it is exactly (so its Charmi type is the column's
 /// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type.
@@ -119,6 +114,8 @@ pub const Out = struct {
     pub bare: ?usize,
     /// The item is the literal `0` or `1`: it fills a `bool` field as well as an integer one.
     pub bit: bool,
+    /// Why the column may be NULL, for the error when the row's field is not optional ("" when not known).
+    pub why: []u8,
 }
 
 /// A `$name`, `$a.b` or `$( expr )`: `code` is the caller's expression, bound to placeholder `slot`.
@@ -213,12 +210,19 @@ pub const Parser = struct {
     pub tracking: bool,
     pub refs: [MAX_REFS]usize,
     pub nrefs: usize,
+    /// The column keys (std.db.orm.parse.names `column_key`) a USING or NATURAL join merged into an earlier
+    /// item's column of the same name: an unqualified name and `*` do not see them.
+    pub hidden: [MAX_REFS]usize,
+    pub nhidden: usize,
     /// The result names a GROUP BY named (`GROUP BY cat`, an alias): indexes into `outs`.
     pub grouped_outs: [MAX_REFS]usize,
     pub ngrouped_outs: usize,
     /// A CTE being defined, and the level of its body: its columns come from the body's first SELECT.
     pub defining: ?usize,
     pub defining_level: usize,
+    /// Why the select item being read may be NULL: the first reason a rule of the walk met (std.db.sql.typing
+    /// `why_null`), "" when none.
+    pub why: []u8,
     /// The last SELECT read returns at most one row (an aggregate without GROUP BY).
     pub one_row: bool,
     pub verb: Verb,
@@ -249,98 +253,7 @@ pub fn cat(comptime a: []u8, comptime b: []u8, comptime c: []u8) []u8 {
 }
 
 /// `"name"`: an identifier quoted for SQL (double quotes).
-pub fn quoted(comptime name: []u8) []u8 { cat("\"", name, "\"") }
-
-fn ascii_char(comptime c: u8) []u8 {
-    comptime {
-        let table =
-            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-        if c < 32 or c > 126 { "?" } else { table[(c - 32) as usize..(c - 31) as usize] }
-    }
-}
-
-fn upper_byte(b: u8) u8 { if b >= b'a' and b <= b'z' { b - 32 } else { b } }
-
-fn lower_byte(b: u8) u8 { if b >= b'A' and b <= b'Z' { b + 32 } else { b } }
-
-pub fn upper(comptime s: []u8) []u8 {
-    comptime {
-        var out: []u8 = ""
-        for b in s { out = text.concat(out, ascii_char(upper_byte(b))) }
-        out
-    }
-}
-
-pub fn lower(comptime s: []u8) []u8 {
-    comptime {
-        var out: []u8 = ""
-        for b in s { out = text.concat(out, ascii_char(lower_byte(b))) }
-        out
-    }
-}
-
-/// SQL names ignore case: `Users.Name` is `users.name`.
-pub fn same_name(comptime a: []u8, comptime b: []u8) bool {
-    comptime {
-        var same = a.len == b.len
-        var i: usize = 0
-        while same and i < a.len {
-            same = upper_byte(a[i]) == upper_byte(b[i])
-            i += 1
-        }
-        same
-    }
-}
-
-/// The edit distance of `a` and `b` (for did-you-mean), capped at 3.
-fn distance(comptime a: []u8, comptime b: []u8) usize {
-    comptime {
-        if a.len > 24 or b.len > 24 { return 3 }
-        var prev: [25]usize = [0usize] ** 25
-        var cur: [25]usize = [0usize] ** 25
-        for j in 0..b.len + 1 { prev[j] = j }
-        for i in 1..a.len + 1 {
-            cur[0] = i
-            for j in 1..b.len + 1 {
-                let same = upper_byte(a[i - 1]) == upper_byte(b[j - 1])
-                let sub = prev[j - 1] + (if same { 0usize } else { 1usize })
-                let del = prev[j] + 1
-                let ins = cur[j - 1] + 1
-                cur[j] = if sub <= del and sub <= ins {
-                    sub
-                } else if del <= ins {
-                    del
-                } else {
-                    ins
-                }
-            }
-            prev = cur
-        }
-        if prev[b.len] > 3 { 3 } else { prev[b.len] }
-    }
-}
-
-/// The help for an unknown name: `did you mean `x`?` for the closest of `names`, else the names.
-pub fn did_you_mean(comptime wrong: []u8, comptime names: [][]u8) []u8 {
-    comptime {
-        var best: []u8 = ""
-        var best_d: usize = 3
-        for n in names {
-            let d = distance(wrong, n)
-            if d < best_d {
-                best = n
-                best_d = d
-            }
-        }
-        if best.len > 0 { return cat("did you mean `", best, "`?") }
-        if names.len == 0 { return "nothing of that kind is in scope here" }
-        var all: []u8 = "the names here are "
-        for (i, n) in names.enumerate() {
-            if i < 12 { all = cat(all, if i == 0 { "`" } else { ", `" }, text.concat(n, "`")) }
-        }
-        all
-    }
-}
+pub fn quoted(comptime name: []u8) []u8 { dialect.quote_ident(sqlite.DIALECT, name) }
 
 pub fn kind_name(comptime k: Kind) []u8 {
     match k {
@@ -366,7 +279,7 @@ fn empty_entry() Entry {
 }
 
 fn empty_out(span: Span) Out {
-    Out { name: "", ty: UNTYPED, span: span, bare: None, bit: false }
+    Out { name: "", ty: UNTYPED, span: span, bare: None, bit: false, why: "" }
 }
 
 fn empty_param(span: Span) Param {
@@ -395,27 +308,8 @@ fn empty_win(span: Span) Win {
     }
 }
 
-/// The tokens of `q` as comptime cells, with `End` (spanning the last token) after them; a parameter's
-/// tokens keep their `tree`, every other token holds `blank`.
-fn token_cells(q: Tokens, blank: TokenTree) []Tok {
-    let n = count_tokens(q)
-    let cells = @comptime_alloc(Tok, n + 1)
-    let _ = write_tokens(cells, 0, q, blank)
-    // SAFETY: `write_tokens` wrote cells 0 .. n, this cell n.
-    unsafe {
-        *cells.add(n) = Tok {
-            k: Tk.End,
-            text: "",
-            up: "",
-            span: (*cells.add(n - 1)).span,
-            tree: blank
-        }
-    }
-    unsafe { @comptime_slice(cells, n + 1) }  // SAFETY: cells 0 ..= n are written
-}
-
-/// A parser at the start of `toks`, with nothing read or declared yet (`none`: its `start` before the first token).
-fn fresh_parser(schema: Schema, toks: []Tok, span: Span, none: Tok) Parser {
+/// A parser at the start of `toks`, with nothing read or declared yet (`start`: its first token).
+fn fresh_parser(schema: Schema, toks: []Tok, span: Span, start: Tok) Parser {
     Parser {
         schema: schema,
         toks: toks,
@@ -449,15 +343,18 @@ fn fresh_parser(schema: Schema, toks: []Tok, span: Span, none: Tok) Parser {
         tracking: false,
         refs: [0usize] ** MAX_REFS,
         nrefs: 0,
+        hidden: [0usize] ** MAX_REFS,
+        nhidden: 0,
         grouped_outs: [0usize] ** MAX_REFS,
         ngrouped_outs: 0,
         defining: None,
         defining_level: 0,
+        why: "",
         one_row: false,
         verb: Verb.Select,
         result_first: 0,
         result_count: 0,
-        start: none,
+        start: start,
         expect: None,
         expect_cols: [0usize] ** 128,
         nexpect: 0,
@@ -469,14 +366,8 @@ fn fresh_parser(schema: Schema, toks: []Tok, span: Span, none: Tok) Parser {
 /// schema's tables and views as its first relations (relation `t` is table `t`).
 pub fn parser(schema: Schema, q: Tokens) Parser {
     {
-        let _ = q.get(0)
-            ?? fail(q.span(), "an empty query", "write the statement: `SELECT .. FROM ..`")
-        // Only a parameter's tokens are kept (`tree`); every other token holds this small one.
-        let blank = quote { _ }.get(0) ?? fail(q.span(), "an empty query", "")
-        let none = Tok { k: Tk.End, text: "", up: "", span: q.span(), tree: blank }
-        var p = fresh_parser(schema, token_cells(q, blank), q.span(), none)
-        p.start = p.toks[0]
-        reject_line_comments(&p)
+        let toks = lex.tokens(q)
+        var p = fresh_parser(schema, toks, q.span(), toks[0])
         for (t, tb) in schema.tables.enumerate() {
             let r = add_rel(&mut p, tb.name, Some(t))
             p.rels[r].first = tb.first
@@ -486,77 +377,6 @@ pub fn parser(schema: Schema, q: Tokens) Parser {
         p.ncols = schema.columns.len
         p
     }
-}
-
-/// The number of tokens `write_tokens` makes of `q`: a group is its tokens and two more.
-fn count_tokens(q: Tokens) usize {
-    var n: usize = 0
-    for t in q {
-        n += match t { .Token(_) => 1, .Group(g) => count_tokens(g.tokens) + 2 }
-    }
-    n
-}
-
-/// Writes the tokens of `q` from cell `k` of `cells` (`count_tokens(q)` of them); the next free cell.
-fn write_tokens(cells: *mut Tok, first: usize, q: Tokens, blank: TokenTree) usize {
-    var k = first
-    for t in q {
-        match t {
-            .Token(tok) => {
-                let kind = match tok.kind {
-                    .Ident | .Keyword => Tk.Word,
-                    .Int => Tk.Int,
-                    .Float => Tk.Real,
-                    .Str => Tk.Str,
-                    .Char => fail(
-                        tok.span,
-                        "SQL text is written in double quotes here",
-                        "write `\"text\"` (a Charmi string); it becomes SQL's 'text'",
-                    ),
-                    _ => Tk.Punct,
-                }
-                let up = if kind == Tk.Word { upper(tok.text) } else { tok.text }
-                // SAFETY: `k` < `count_tokens` of the whole query, the cells `parser` allocated.
-                unsafe {
-                    *cells.add(k) = Tok { k: kind, text: tok.text, up: up, span: tok.span, tree: t }
-                }
-                k += 1
-            },
-            .Group(g) => {
-                if not (g.delim is .Paren) {
-                    fail(g.span, "SQL groups use parentheses", "write `( .. )`")
-                }
-                // `$( expr )` hands the group on; any other group's tokens are read one by one.
-                // SAFETY: cell `k - 1` is written (this function writes cells in order).
-                let last = if k > 0 {
-                    unsafe { *cells.add(k - 1) }
-                } else {
-                    Tok { k: Tk.End, text: "", up: "", span: g.span, tree: blank }
-                }
-                let after_dollar = last.k == Tk.Punct and mem.eql(last.text, "$")
-                let open = Tok {
-                    k: Tk.Open,
-                    text: "(",
-                    up: "(",
-                    span: g.span,
-                    tree: if after_dollar { t } else { blank }
-                }
-                unsafe { *cells.add(k) = open }  // SAFETY: as above
-                k = write_tokens(cells, k + 1, g.tokens, blank)
-                unsafe {
-                    *cells.add(k) = Tok {
-                        k: Tk.Close,
-                        text: ")",
-                        up: ")",
-                        span: g.span,
-                        tree: blank
-                    }
-                }  // SAFETY: as above
-                k += 1
-            },
-        }
-    }
-    k
 }
 
 /// A new relation named `name`; its columns are added with `add_col`.
@@ -590,13 +410,15 @@ pub fn col_at(p: &Parser, i: usize) RCol {
     p.cols[i - p.schema.columns.len]
 }
 
+/// Column key `key` was merged away by a USING or NATURAL join.
+pub fn is_hidden(p: &Parser, key: usize) bool {
+    for i in 0..p.nhidden { if p.hidden[i] == key { return true } }
+    false
+}
+
 pub fn tok(p: &Parser) Tok { p.toks[p.pos] }
 
 pub fn tok_at(p: &Parser, ahead: usize) Tok { p.toks[p.pos + ahead] }
-
-pub fn is_word(t: Tok, w: []u8) bool { t.k == Tk.Word and mem.eql(t.up, w) }
-
-pub fn is_punct(t: Tok, s: []u8) bool { t.k == Tk.Punct and mem.eql(t.text, s) }
 
 /// The current token is the keyword `w`.
 pub fn at_word(p: &Parser, w: []u8) bool { is_word(p.toks[p.pos], w) }
@@ -608,10 +430,6 @@ pub fn eat(p: &mut Parser, w: []u8) bool {
         return true
     }
     false
-}
-
-pub fn describe_tok(t: Tok) []u8 {
-    if t.k == Tk.End { "the end of the statement" } else { cat("`", t.text, "`") }
 }
 
 pub fn expect_word(p: &mut Parser, w: []u8) {
@@ -633,28 +451,6 @@ pub fn expect_close(p: &mut Parser) {
         fail(t.span, text.concat("expected `)`, found ", describe_tok(t)), "close the `(`")
     }
     p.pos += 1
-}
-
-/// `b` follows `a` with nothing between: the same line, at the column `a` ends.
-pub fn adjacent(a: Tok, b: Tok) bool {
-    a.span.line == b.span.line and b.span.col as usize == a.span.col as usize + a.text.len
-}
-
-/// SQL's `-- comment` is not supported: Charmi's lexer already reads `//` comments, so one spelling is enough, and
-/// `a--b` would otherwise silently drop the rest of the line in SQL but mean `a - -b` here.
-pub fn reject_line_comments(p: &Parser) {
-    for i in 0..p.n {
-        let a = p.toks[i]
-        let double = is_punct(a, "--") or
-            is_punct(a, "-") and is_punct(p.toks[i + 1], "-") and adjacent(a, p.toks[i + 1])
-        if double {
-            fail(
-                a.span,
-                "SQL `--` comments are not supported",
-                "write the comment with `//`, or put a space between the minus signs: `a - -b`",
-            )
-        }
-    }
 }
 
 pub fn emit(p: &mut Parser, s: []u8) { p.sql = text.concat(p.sql, s) }
@@ -719,7 +515,7 @@ pub fn number_sql(t: Tok) []u8 {
     var out: []u8 = ""
     for b in s {
         if not hex and (b == b'i' or b == b'u' or b == b'f') { break }
-        if b != b'_' { out = text.concat(out, ascii_char(b)) }
+        if b != b'_' { out = text.concat(out, lex.ascii_char(b)) }
     }
     out
 }
