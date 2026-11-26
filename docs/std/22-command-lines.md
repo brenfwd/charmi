@@ -227,12 +227,15 @@ pub fn main(env: Env) !void {
   finds its file without knowing its install prefix: one build serves `/usr`, `/usr/local` and an archive unpacked
   into `/opt`.  None is fine; a file named by `--config` or `$NAME_CONFIG` that cannot be read is an error.
 * **Per field**: `no_file` (a flag and variable, never a key: `--check`), `no_flag` (the file and the environment
-  only: a long policy), `no_env` (no variable), `secret`.
+  only: a long policy), `no_env` (no variable), `secret`, `non_empty` (rejects `""` with "must not be empty").
+  Write boolean modifiers bare before keyword arguments (`@cli.arg("..", non_empty, default = "x")`) or named
+  (`@cli.arg("..", default = "x", non_empty = true)`) in any order.
 * **Secrets.**  `@cli.arg(secret)`, or a field whose type is itself secret (`cli.Secret`, a `distinct(.secret)`
   integer: any type with `NO_FORMAT`), is read from the file and the environment only: as a flag it is an error (`ps` would show it).
   `--print-config` and errors show `[REDACTED]`, and the error at a secret's line leaves the line out.  `cli.Secret`
-  holds the text: `s.expose()` gives it, `s.len()` its length; `crypto.SecretBytes.copy_of(alloc, s.expose())` keeps
-  a copy that is wiped on release.  A secret with a variable is read from a **systemd credential** first
+  holds the text: `s.to_secret_bytes(alloc)` (or `cli.Secret.into_bytes(alloc, opts.key)` for `?cli.Secret`) copies it
+  directly into a `SecretBytes` wiped on release without calling `expose()`; `s.expose()` borrows the bytes directly
+  and `s.len()` gives the length.  A secret with a variable is read from a **systemd credential** first
   (flag > credential > variable > file > default): `$CREDENTIALS_DIRECTORY/NAME`, NAME the variable in lower case
   (`env = "GEMINI_API_KEY"` is `gemini_api_key`), else `APP.NAME` with the variable's `PREFIX_` left out
   (`FRIDGIE_TOKEN` is `fridgie.token`; `ImportCredential=fridgie.*` keeps the prefix).  One trailing newline is not

@@ -12,11 +12,12 @@
 //     let built = Url.build(alloc, "https").host("example.com").segment("a b").query_pair("q", "x&y").finish()?
 //     // https://example.com/a%20b?q=x%26y
 //
-// A host is a `Host`: a domain (lower-cased), an IPv4 address (in every form the standard accepts, so
-// `http://0x7f.1/` and `http://2130706433/` are both `127.0.0.1`, as a browser connects to them), an IPv6 literal,
-// or, for a scheme the standard does not know (`ipp`, `sc`; not `http`, `https`, `ws`, `wss`, `ftp`, `file`), an
-// opaque host kept as written, case included (but an IPv6 literal, which is always parsed).  Check the `Host` (std.net's `is_loopback`, ...) rather than the
-// text: the text of one address has many spellings.
+// A host is a `Host`: a domain (lower-cased for special schemes; ASCII domain hosts are also parsed as `Domain`
+// for non-special schemes such as `ipp://`), an IPv4 address (in every form the standard accepts for special
+// schemes, so `http://0x7f.1/` and `http://2130706433/` are both `127.0.0.1`, as a browser connects to them, and
+// dotted-quad for non-special schemes), an IPv6 literal, or, for a non-special scheme host that is not an IP
+// address or ASCII domain, an opaque host kept as written.  Check the `Host` (std.net's `is_loopback`, ...) rather
+// than the text: the text of one address has many spellings.
 //
 // Not supported: internationalized domain names (IDNA/UTS 46): a domain with a non-ASCII byte, even percent-encoded,
 // is `UrlError.NonAsciiDomain` (write the `xn--` form, which is kept as written).  Everything else of the standard's
@@ -52,12 +53,50 @@ pub fn percent_decode(out: &mut List(u8), text: []u8) AllocError!void {
 
 /// A URL's host.  The slices borrow the URL.
 pub const Host = enum {
-    /// A domain, lower-cased, percent-decoded (`printer.local`).
+    /// A domain (lower-cased for special schemes; kept as written for non-special schemes like `ipp://`).
     Domain([]u8),
     Ipv4(Ipv4Addr),
     Ipv6(Ipv6Addr),
-    /// The host of a non-special scheme, percent-encoded as written (`sc://Some%20Host/`).
+    /// A non-special scheme's host that is neither an IP literal nor a plain ASCII domain (`sc://Some%20Host/`).
     Opaque([]u8),
+
+    /// True for loopback addresses (`127.0.0.0/8`, `::1`, IPv4-mapped loopback) and the reserved
+    /// localhost names (`localhost`, `*.localhost`, case-insensitive, RFC 6761).
+    pub fn is_loopback(self: &Self) bool {
+        match *self {
+            Host.Ipv4(ip) => ip.is_loopback(),
+            Host.Ipv6(ip) => ip.is_loopback(),
+            Host.Domain(d) => is_localhost_name(d),
+            Host.Opaque(d) => is_localhost_name(d),
+        }
+    }
+}
+
+fn eq_ascii_ignore_case(a: []u8, b: []u8) bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ca = *(a.get(i) ?? return false)
+        let cb = *(b.get(i) ?? return false)
+        let la = if ca >= b'A' and ca <= b'Z' { ca +% 32 } else { ca }
+        let lb = if cb >= b'A' and cb <= b'Z' { cb +% 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn is_localhost_name(name: []u8) bool {
+    let trimmed = if name.len > 1 and *(name.get(name.len -% 1) ?? return false) == b'.' {
+        name.slice(0, name.len -% 1) ?? name
+    } else {
+        name
+    }
+    if eq_ascii_ignore_case(trimmed, "localhost") { return true }
+    const SUFFIX: []u8 = ".localhost"
+    if trimmed.len > SUFFIX.len {
+        let tail = trimmed.slice(trimmed.len -% SUFFIX.len, trimmed.len) ?? ""
+        return eq_ascii_ignore_case(tail, SUFFIX)
+    }
+    false
 }
 
 /// A parsed URL: its serialization and where each component lies in it.
@@ -115,6 +154,14 @@ pub const Url = linear struct {
             HostKind.Ipv4 => Some(Host.Ipv4(host.ipv4_of(text) ?? return None)),
             HostKind.Ipv6 => Some(Host.Ipv6(host.ipv6_of(text) ?? return None)),
             HostKind.Opaque => Some(Host.Opaque(text)),
+        }
+    }
+
+    /// Whether the URL's host is a loopback address (`127/8`, `::1`) or `localhost` / `*.localhost`.
+    pub fn is_loopback(self: &Self) bool {
+        match self.host() {
+            Some(h) => h.is_loopback(),
+            None => false,
         }
     }
 
@@ -475,13 +522,23 @@ fn is_mapped_v6(h: ?Host) bool {
     false
 }
 
-test "an ipps URL: its opaque host, port, path and query; an https host is a lower-cased domain" {
+test "an ipps URL: its host, port, path and query; an https host is a lower-cased domain" {
     defer let u = Url.parse(alloc_for_tests(), "IPPS://printer.local:631/ipp/print?x=1#top")?
     testing.expect_eq([]u8, "ipps://printer.local:631/ipp/print?x=1#top", u.as_str())?
     testing.expect(
         u.scheme() == "ipps" and u.host_str() == "printer.local" and u.port() == Some(631),
     )?
-    testing.expect(is_opaque(u.host(), "printer.local"))?
+    testing.expect(is_domain(u.host(), "printer.local"))?
+    defer let ipp_ip = Url.parse(alloc_for_tests(), "ipp://127.0.0.1:631/ipp/print")?
+    testing.expect(is_loopback_v4(ipp_ip.host()) and ipp_ip.is_loopback())?
+    defer let ipp_local = Url.parse(alloc_for_tests(), "ipp://localhost:631/ipp/print")?
+    testing.expect(is_domain(ipp_local.host(), "localhost") and ipp_local.is_loopback())?
+    defer let sub_local = Url.parse(alloc_for_tests(), "http://app.LOCALHOST./x")?
+    testing.expect(sub_local.is_loopback())?
+    defer let not_local = Url.parse(alloc_for_tests(), "http://localhost.evil.example/")?
+    testing.expect(not not_local.is_loopback())?
+    defer let opaque_u = Url.parse(alloc_for_tests(), "sc://a%20b/x")?
+    testing.expect(is_opaque(opaque_u.host(), "a%20b"))?
     defer let web = Url.parse(alloc_for_tests(), "HTTPS://Printer.Local/")?
     testing.expect(is_domain(web.host(), "printer.local"))?
     testing.expect(
