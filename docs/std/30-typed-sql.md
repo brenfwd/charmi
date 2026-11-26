@@ -390,7 +390,7 @@ db.connection().create_function("slugify", 1, slugify)?
 
 ## Editor support
 
-The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
+The language server reads the schema (`Tables`) and the live SQL dialect (`DIALECT`) that the macros check against,
 so inside `db.query { .. }`, `db.query_as(Row, { .. })`, `first`, `first_as`, `exec`, `Db.sql { .. }`, a
 transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = quote { .. }`:
 
@@ -400,16 +400,20 @@ transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = q
 | after `p.` (a table or its alias), `excluded.` | that table's columns: `products.upc: ?[]u8, TEXT NULL`, with the field's declaration (`@orm.unique pub upc: ?[]u8`) and `///` doc |
 | after `AS` in `orm.view(Row, { .. })` | `Row`'s fields: the names the view's columns take, with their types and docs |
 | after `$` | the locals that bind: a column type or `?` of one (`$min: i64 (binds as INTEGER)`), then the structs whose fields do (`$body.name`); `$body.` completes the struct's fields as Charmi does |
-| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, the functions the translator accepts, the keywords |
+| after `OVER ` | the statement's named windows (`WINDOW w AS (..)`), then `OVER (..)` snippets |
+| inside `OVER (..)` or `WINDOW w AS (..)` | window clauses (`PARTITION BY`, `ORDER BY`, `ROWS`, `RANGE`, `GROUPS`, `UNBOUNDED`, `PRECEDING`, `FOLLOWING`, `EXCLUDE`), named windows, in-scope columns, and dialect functions |
+| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, every function and operator of the database's `DIALECT` (including custom `with_functions` and version-filtered by `at_version`), `OVER (..)` snippets, and the dialect's keywords |
 
 Hover shows a column's Charmi type, SQL type and nullability, declaration and doc; a table's columns; a `$x`'s
-Charmi type and the SQL type it binds as; a function's result.  The translator's errors are diagnostics at the SQL
-token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code the SQL is highlighted as SQL
-(keywords, functions, strings, numbers) and `$x` / `$(expr)` as parameters (`syntaxes/charmi-orm-sql.tmLanguage.json`,
-an injection into Charmi).  The cursor's statement is found from the text (a brace group after `.query` and the
-others): a statement whose database type the server cannot tell (a receiver it did not type) gets the ordinary
-completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has `V` (a view's quote, the
-program's first); a view's columns are its `Row`'s fields.
+Charmi type and the SQL type it binds as; a named window's `WINDOW w AS (..)` definition; a function's signature,
+family, dialect, nullability rule and doc; an operator's signature and nullability rule (both symbolic operators like
+`->>` / `||` and keyword operators like `IS DISTINCT FROM` / `BETWEEN`); and SQL keywords.  The translator's errors
+are diagnostics at the SQL token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code
+the SQL is highlighted as SQL (keywords, functions, operators, strings, numbers) and `$x` / `$(expr)` as parameters
+(`syntaxes/charmi-orm-sql.tmLanguage.json`, an injection into Charmi).  The cursor's statement is found from the text
+(a brace group after `.query` and the others): a statement whose database type the server cannot tell (a receiver it
+did not type) gets the ordinary completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has
+`V` (a view's quote, the program's first); a view's columns are its `Row`'s fields.
 
 ## Conformance
 
