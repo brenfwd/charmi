@@ -268,12 +268,13 @@ Text that is not a variant's name or JSON that is not the field's type is `DbErr
 ## Partial updates: `$patch.field ?? column`
 
 A PATCH body sets the fields it names and keeps the others.  Write the body as a struct of `?` fields, one `?`
-more than the column: `None` keeps the column, `Some(x)` sets it, and for a nullable column `Some(None)` sets NULL.
+more than the column, or, on a nullable column, the same `?` count: `None` keeps the column and `Some(x)`
+sets it.  Only `??T` can also clear: `Some(None)` sets NULL.
 `std.json` decodes a JSON merge patch into exactly that (a `??T` field: absent is `None`, `null` is
 `Some(None)`), so `let patch = req.json(ItemPatch)?` and the one UPDATE below are the whole handler.
 
 ```charmi
-const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }
+const ItemPatch = struct { pub name: ?[]u8, pub brand: ??[]u8, pub quantity: ?f64 }  // `quantity` is nullable: None keeps, Some(x) sets
 
 let changed = db.exec {
     UPDATE items SET
@@ -284,8 +285,8 @@ let changed = db.exec {
 }?
 ```
 
-A patch value with the column's own type is a compile error (`lines = $text ?? lines` with `text: ?[]u8` on a nullable
-column would write NULL for None and never keep `lines`): write `??[]u8`.  Likewise `coalesce($x, col)` needs `$x` to be
+A patch value with the column's own type is a compile error (it never keeps the column): write `?[]u8` to keep or set,
+`??[]u8` to also clear.  Likewise `coalesce($x, col)` needs `$x` to be
 a `?T`.
 
 `$p ?? e` renders `CASE WHEN ?1 THEN ?2 ELSE e END`: one statement for every combination of fields.
