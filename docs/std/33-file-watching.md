@@ -45,6 +45,7 @@ When watching a file, `Watcher` automatically watches its parent directory under
 
 - **`fs.follow(alloc, path, stop, quiet, on_change)`** / **`fs.follow_recursive(...)`**: opens a watcher, coalesces bursts within `quiet`, calls `on_change(ev)` on each change, and closes cleanly when `stop` is cancelled.
 - **`fs.watch_into_notify(alloc, path, &notify, stop, quiet)`** / **`w.pump_notify(&notify, stop, quiet)`**: bridges any watcher into a `std.sync.Notify`, so any number of fibers or HTTP SSE streams can subscribe with `notify.subscribe()` and wait via `stop.wait_change(&mut sub)`.
+- **Live `@cli.app` config reload (`std.cli.watch`)**: for reloading a service's TOML config without writing a watch loop by hand, use `cli.watch(Config, &env, alloc)` / `cli.watch_validated(...)` and `app.cfg.follow(App, &env)` (see [Command lines](22-command-lines.md#live-configuration-reload-clilivet-and-cliwatch)).
 
 ## Portability
 

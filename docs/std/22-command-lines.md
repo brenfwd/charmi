@@ -274,7 +274,55 @@ program ships; Swift's ArgumentParser has no file or variables at all.  Here the
 generated at compile time, with one precedence and errors at the token.
 
 `cli.write_man` of an `@cli.app` struct has ENVIRONMENT (each variable, a secret's two credential names beside it)
-and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).
+and FILES (the config search order, `$CREDENTIALS_DIRECTORY/`).  `Parsed(T).config_path()` returns the resolved
+config file path (`?[]u8`) — or the default candidate path when no file existed at startup, so a watcher can pick up a
+file created later.
+
+### Live configuration reload: `cli.Live(T)` and `cli.watch`
+
+For long-running services, replace `cli.parse` with `cli.watch` (or `cli.watch_validated`) to get a fiber-safe,
+thread-safe `cli.Live(T)` handle backed by `std.fs` file watching:
+
+```charmi
+@cli.app("My service")
+const Config = struct {
+    @cli.arg("Port", default = "8080") pub port: u16,
+    @cli.arg("Allowed emails") pub allow_emails: [][]u8,
+}
+
+const App = struct {
+    pub cfg: cli.Live(Config),
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let app = App { cfg: cli.watch(Config, &env, env.allocator()) }
+    defer app.cfg.deinit()
+
+    let addr = {
+        let g = app.cfg.read()
+        defer g.deinit()
+        g.get().port
+    }
+    http.serve_with_task(&env, addr, &app, ROUTES, app.cfg.follow(App, &env))?
+}
+```
+
+* **Zero-copy reads**: `cfg.read()` returns a linear `cli.Guard(T)` (`defer g.deinit(); g.get()`) backed by an atomic
+  refcounted snapshot arena (`sync.Shared(Parsed(T))`).  Readers never copy `T`, never allocate, and never block a
+  reload; old snapshot arenas are freed automatically once every active `Guard(T)` drops.
+* **Full precedence preserved**: every reload re-runs the full `@cli.app` merge (`flag > credential > env > TOML >
+  default`) and optional `validate: fn(&T) ?[]u8`.  CLI flags remain pinned across file edits.
+* **Safe on bad edits**: malformed TOML (syntax errors with `file:line:col`), unknown keys, bad field types, unreadable
+  files, or a `validate` failure are logged to stderr and **keep the last known-good snapshot active**.
+* **Atomic saves & late creation**: built on `std.fs`'s parent-directory watcher, so `vim`/`sed -i` temp+`rename()`
+  saves and config files created *after* startup are picked up automatically.
+* **Notifications & server tasks**: `cfg.changes()` returns `&sync.Notify` (bumped on every valid reload).  Run the
+  watcher directly with `cfg.run(&env, stop)` (or `cfg.run_debounced(&env, stop, quiet)`), or plug it into
+  `http.tasks((http.every(..), app.cfg.follow(App, &env)))` (or `cli.follow(App, &app.cfg, &env)`).  Call
+  `cfg.reload(&env)` to trigger a one-shot reload manually (e.g. on `SIGHUP`).
+* **Tests**: `cli.try_watch(T, env.fs(), alloc, argv, config_path)` and `cli.try_watch_validated(...)` return
+  `cli.WatchError!cli.Live(T)` without exiting the process.
 
 ### Running as a service: `std.service` and `[package.service]`
 

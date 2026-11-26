@@ -1,0 +1,549 @@
+// expect-output:
+// startup_reject=ok
+// atomic_reload_and_pin=ok
+// malformed_recover=ok
+// absent_then_created=ok
+// follow_cancel=ok
+// parsed_config_path=ok
+// all=ok
+
+import std.cli
+import std.cli.Kind
+import std.cli.WatchError
+import std.fiber
+import std.fs
+import std.fs.path as fs_path
+import std.heap
+import std.http
+import std.io
+import std.mem.Allocator
+import std.process
+import std.str.String
+import std.sync
+import std.sync.Cancel
+import std.sync.Channel
+import std.time.Duration
+
+@cli.app("Live config test server.")
+const Config = struct {
+    @cli.arg("Port to listen on", default = "8080") pub port: u16,
+    @cli.arg("Allowed email addresses") pub allow_emails: [][]u8,
+    @cli.arg("Max requests", default = "100") pub max_req: u32,
+}
+
+fn validate_config(cfg: &Config) ?[]u8 {
+    if cfg.max_req == 0 {
+        return Some("max_req must be > 0")
+    }
+    None
+}
+
+fn fail(msg: []u8) never {
+    let _ = msg
+    process.exit(1)
+}
+
+fn fail_e(env: &Env, msg: []u8) never {
+    let _ = io.println(&mut env.stderr(), "FAIL: {}", msg)
+    process.exit(1)
+}
+
+fn make_tmp_root(fs_cap: &fs.Fs, alloc: Allocator) !String {
+    errdefer var root = String.init(alloc)
+    let pid = process.id()
+    io.print(&mut root, "cli_watch_test_{}", pid)?
+    let _ = fs_cap.create_dir_all(root.as_bytes())
+    Ok(root)
+}
+
+fn path_in(alloc: Allocator, dir: []u8, name: []u8) !String {
+    fs_path.join(alloc, dir, name)
+}
+
+// 1. Initial parse + malformed TOML + validation failures are rejected cleanly.
+fn test_startup_reject(fs_cap: &fs.Fs, alloc: Allocator, root: []u8) !void {
+    errdefer var bad_toml = path_in(alloc, root, "bad_toml.toml")?
+    errdefer var bad_type = path_in(alloc, root, "bad_type.toml")?
+    errdefer var bad_val = path_in(alloc, root, "bad_val.toml")?
+
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    // Malformed TOML
+    fs_cap.write_file(bad_toml.as_bytes(), "allow_emails = [\"a@b.com\"\n")?
+    match cli.try_watch(Config, fs_cap, alloc, argv, bad_toml.as_bytes()) {
+        Err(WatchError.MalformedToml(line, _)) => {
+            if line != 1 { fail("expected line 1 for malformed toml") }
+        },
+        Ok(live) => {
+            live.deinit()
+            fail("malformed toml should have failed")
+        },
+        Err(_) => fail("expected MalformedToml"),
+    }
+
+    // Bad field type
+    fs_cap.write_file(bad_type.as_bytes(), "port = \"not-a-port\"\n")?
+    match cli.try_watch(Config, fs_cap, alloc, argv, bad_type.as_bytes()) {
+        Err(WatchError.Parse(Kind.BadValue)) => {},
+        Ok(live) => {
+            live.deinit()
+            fail("bad field type should have failed")
+        },
+        Err(_) => fail("expected Parse(BadValue)"),
+    }
+
+    // Validation callback rejection
+    fs_cap.write_file(bad_val.as_bytes(), "port = 9000\nmax_req = 0\n")?
+    match cli.try_watch_validated(
+        Config,
+        fs_cap,
+        alloc,
+        argv,
+        bad_val.as_bytes(),
+        validate_config,
+    ) {
+        Err(WatchError.Validation) => {},
+        Ok(live) => {
+            live.deinit()
+            fail("validation failure should have been rejected")
+        },
+        Err(_) => fail("expected Validation error"),
+    }
+
+    let _ = fs_cap.remove_file(bad_toml.as_bytes())
+    let _ = fs_cap.remove_file(bad_type.as_bytes())
+    let _ = fs_cap.remove_file(bad_val.as_bytes())
+    bad_toml.deinit()
+    bad_type.deinit()
+    bad_val.deinit()
+    Ok()
+}
+
+// 2. Atomic temp-write + rename() updates allow_emails live, wakes cfg.changes(),
+//    keeps CLI flag override (--port 9090) pinned (flag > file), and keeps an old
+//    Guard(T) valid until dropped.
+fn test_atomic_reload_and_pin(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "app.toml")?
+    defer cfg_path.deinit()
+    var tmp_path = path_in(alloc, root, "app.toml.tmp")?
+    defer tmp_path.deinit()
+
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 7000\nallow_emails = [\"alice@example.com\"]\n")?
+
+    let words: [3][]u8 = ["app", "--port", "9090"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    let live = match cli.try_watch_validated(
+        Config,
+        fs_cap,
+        alloc,
+        argv,
+        cfg_path.as_bytes(),
+        validate_config,
+    ) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "initial try_watch_validated failed"),
+    }
+    defer live.deinit()
+
+    // Hold an old Guard(T) across the reload to verify refcounted arena safety.
+    let old_guard = live.read()
+    defer old_guard.deinit()
+    if old_guard.get().port != 9090 { fail_e(env, "CLI flag --port should override file") }
+    let old_emails = old_guard.get().allow_emails
+    if old_emails.len != 1 or old_emails[0] != "alice@example.com" {
+        fail_e(env, "initial allow_emails mismatch")
+    }
+
+    var sub = live.changes().subscribe()
+    let stop_ch = Channel(u8).unbounded(alloc)
+    defer stop_ch.deinit()
+    let stop = Cancel.of(&stop_ch)
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let live_ref = &live
+    let cfg_bytes = cfg_path.as_bytes()
+    let tmp_bytes = tmp_path.as_bytes()
+
+    // Fiber 1 runs first up to its first park inside `next_debounced` (inotify armed).
+    let h1 = match sched.spawn(65536, fn |live_ref, env, stop| () {
+        let _ = live_ref.run_debounced(env, stop, Duration.from_millis(5))
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn watcher fiber failed"),
+    }
+
+    // Fiber 2 performs atomic temp-write + rename() and synchronizes on cfg.changes().
+    let h2 = match sched.spawn(65536, fn |
+        fs_cap,
+        tmp_bytes,
+        cfg_bytes,
+        live_ref,
+        env,
+        stop,
+        sub,
+    | () {
+        var sub_mut = sub
+        if fs_cap.write_file(
+            tmp_bytes,
+            "port = 6000\nallow_emails = [\"alice@example.com\", \"bob@example.com\"]\n",
+        ) is Err(_) {
+            stop.cancel()
+            fail_e(env, "write tmp failed")
+        }
+        if fs_cap.rename(tmp_bytes, cfg_bytes) is Err(_) {
+            stop.cancel()
+            fail_e(env, "rename failed")
+        }
+        let gen = match sub_mut.recv() {
+            Ok(g) => g,
+            Err(_) => {
+                stop.cancel()
+                fail_e(env, "changes() sealed unexpectedly")
+            },
+        }
+        if gen == 0 {
+            stop.cancel()
+            fail_e(env, "expected generation > 0")
+        }
+        let new_guard = live_ref.read()
+        defer new_guard.deinit()
+        let new_emails = new_guard.get().allow_emails
+        if new_guard.get().port != 9090 {
+            stop.cancel()
+            fail_e(env, "CLI flag --port must stay pinned after reload")
+        }
+        if new_emails.len != 2 or new_emails[1] != "bob@example.com" {
+            stop.cancel()
+            fail_e(env, "reloaded allow_emails mismatch")
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn driver fiber failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+
+    // Old guard must still observe the original snapshot safely after reload.
+    let old_emails2 = old_guard.get().allow_emails
+    if old_emails2.len != 1 or old_emails2[0] != "alice@example.com" {
+        fail_e(env, "old guard mutated across reload")
+    }
+
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
+// 3. Malformed TOML save and validation failure keep last known-good snapshot active,
+//    then a subsequent valid save recovers cleanly.
+fn test_malformed_recover(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "recover.toml")?
+    defer cfg_path.deinit()
+    var tmp_path = path_in(alloc, root, "recover.toml.tmp")?
+    defer tmp_path.deinit()
+
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8081\nmax_req = 10\n")?
+
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    let live = match cli.try_watch_validated(
+        Config,
+        fs_cap,
+        alloc,
+        argv,
+        cfg_path.as_bytes(),
+        validate_config,
+    ) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "recover test init failed"),
+    }
+    defer live.deinit()
+
+    // Direct malformed TOML reload must return false and preserve previous snapshot.
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8081\nnot valid toml line\n")?
+    if live.reload(env) { fail_e(env, "malformed toml reload must fail") }
+    {
+        let g = live.read()
+        defer g.deinit()
+        if g.get().port != 8081 or g.get().max_req != 10 {
+            fail_e(env, "previous snapshot lost after malformed toml")
+        }
+    }
+
+    // Validation failure reload must also return false and preserve previous snapshot.
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8082\nmax_req = 0\n")?
+    if live.reload(env) { fail_e(env, "invalid config reload must fail") }
+    {
+        let g = live.read()
+        defer g.deinit()
+        if g.get().port != 8081 or g.get().max_req != 10 {
+            fail_e(env, "previous snapshot lost after validation error")
+        }
+    }
+
+    // Now watch live and save a valid config: must recover and wake changes().
+    let sub = live.changes().subscribe()
+    let stop_ch = Channel(u8).unbounded(alloc)
+    defer stop_ch.deinit()
+    let stop = Cancel.of(&stop_ch)
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let live_ref = &live
+    let cfg_bytes = cfg_path.as_bytes()
+    let tmp_bytes = tmp_path.as_bytes()
+
+    let h1 = match sched.spawn(65536, fn |live_ref, env, stop| () {
+        let _ = live_ref.run_debounced(env, stop, Duration.from_millis(5))
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn recover watcher failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |
+        fs_cap,
+        tmp_bytes,
+        cfg_bytes,
+        live_ref,
+        env,
+        stop,
+        sub,
+    | () {
+        var sub_mut = sub
+        if fs_cap.write_file(tmp_bytes, "port = 8083\nmax_req = 42\n") is Err(_) {
+            stop.cancel()
+            fail_e(env, "write recover tmp failed")
+        }
+        if fs_cap.rename(tmp_bytes, cfg_bytes) is Err(_) {
+            stop.cancel()
+            fail_e(env, "rename recover failed")
+        }
+        if sub_mut.recv() is Err(_) {
+            stop.cancel()
+            fail_e(env, "recover changes() sealed")
+        }
+        {
+            let g = live_ref.read()
+            defer g.deinit()
+            if g.get().port != 8083 or g.get().max_req != 42 {
+                stop.cancel()
+                fail_e(env, "recovered snapshot mismatch")
+            }
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn recover driver failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
+// 4. Config file absent at startup -> created later -> picked up live.
+fn test_absent_then_created(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "later.toml")?
+    defer cfg_path.deinit()
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    let live = match cli.try_watch(Config, fs_cap, alloc, argv, cfg_path.as_bytes()) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "absent config init failed"),
+    }
+    defer live.deinit()
+
+    {
+        let g = live.read()
+        defer g.deinit()
+        if g.get().port != 8080 or g.get().allow_emails.len != 0 {
+            fail_e(env, "absent config defaults mismatch")
+        }
+    }
+
+    let sub = live.changes().subscribe()
+    let stop_ch = Channel(u8).unbounded(alloc)
+    defer stop_ch.deinit()
+    let stop = Cancel.of(&stop_ch)
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let live_ref = &live
+    let cfg_bytes = cfg_path.as_bytes()
+
+    let h1 = match sched.spawn(65536, fn |live_ref, env, stop| () {
+        let _ = live_ref.run_debounced(env, stop, Duration.from_millis(5))
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn absent watcher failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |fs_cap, cfg_bytes, live_ref, env, stop, sub| () {
+        var sub_mut = sub
+        if fs_cap.write_file(
+            cfg_bytes,
+            "port = 7777\nallow_emails = [\"late@example.com\"]\n",
+        ) is Err(_) {
+            stop.cancel()
+            fail_e(env, "create late config failed")
+        }
+        if sub_mut.recv() is Err(_) {
+            stop.cancel()
+            fail_e(env, "absent-then-created changes() sealed")
+        }
+        {
+            let g = live_ref.read()
+            defer g.deinit()
+            let emails = g.get().allow_emails
+            if g.get().port != 7777 or emails.len != 1 or emails[0] != "late@example.com" {
+                stop.cancel()
+                fail_e(env, "created config not picked up")
+            }
+        }
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn absent driver failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
+// 5. Clean cancellation via http.Stop + http.tasks / cli.follow / Live.follow.
+const DummyApp = linear struct {
+    pub cfg: cli.Live(Config),
+
+    pub fn deinit(self: Self) void {
+        let DummyApp { cfg } = self
+        cfg.deinit()
+    }
+}
+
+fn test_follow_cancel(env: &Env, alloc: Allocator, root: []u8) !void {
+    let fs_cap = env.fs()
+    var cfg_path = path_in(alloc, root, "follow.toml")?
+    defer cfg_path.deinit()
+    fs_cap.write_file(cfg_path.as_bytes(), "port = 8085\n")?
+
+    let words: [1][]u8 = ["app"]
+    let env_vars: [0][]u8 = []
+    let argv = cli.Argv { words: &words, env: &env_vars }
+
+    let live = match cli.try_watch(Config, fs_cap, alloc, argv, cfg_path.as_bytes()) {
+        Ok(l) => l,
+        Err(_) => fail_e(env, "follow init failed"),
+    }
+    let app = DummyApp { cfg: live }
+    defer app.deinit()
+
+    let stop_ch = Channel(u8).unbounded(alloc)
+    defer stop_ch.deinit()
+    let stop: http.Stop = Cancel.of(&stop_ch)
+
+    var sched = fiber.Scheduler.init(alloc, env.clock())?
+    let task = http.tasks((app.cfg.follow(DummyApp, env), cli.follow(DummyApp, &app.cfg, env)))
+    let app_ref = &app
+
+    let h1 = match sched.spawn(65536, fn |task, app_ref, stop| () {
+        var t = task
+        t(app_ref, stop)
+    }) {
+        Ok(h) => h,
+        Err(_) => fail_e(env, "spawn follow task failed"),
+    }
+
+    let h2 = match sched.spawn(65536, fn |stop| () {
+        stop.cancel()
+    }) {
+        Ok(h) => h,
+        Err(_) => {
+            h1.join()
+            sched.close()
+            fail_e(env, "spawn cancel fiber failed")
+        },
+    }
+
+    sched.run()
+    h1.join()
+    h2.join()
+    sched.close()
+
+    let _ = fs_cap.remove_file(cfg_path.as_bytes())
+    Ok()
+}
+
+// 6. Parsed(T).config_path() exposes resolved/candidate path for `@cli.app`.
+fn test_parsed_config_path(env: &Env) void {
+    let parsed = cli.parse(Config, env)
+    defer parsed.deinit()
+    let Some(p) = parsed.config_path() else { fail("expected candidate config_path for @cli.app") }
+    if p.len == 0 { fail("expected non-empty config_path") }
+}
+
+pub fn main(env: Env) !void {
+    defer env.finish()
+    let alloc = env.allocator()
+    let fs_cap = env.fs()
+
+    errdefer var root = make_tmp_root(fs_cap, alloc)?
+
+    test_startup_reject(fs_cap, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "startup_reject=ok")
+
+    test_atomic_reload_and_pin(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "atomic_reload_and_pin=ok")
+
+    test_malformed_recover(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "malformed_recover=ok")
+
+    test_absent_then_created(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "absent_then_created=ok")
+
+    test_follow_cancel(&env, alloc, root.as_bytes())?
+    let _ = io.println(&mut env.stdout(), "follow_cancel=ok")
+
+    test_parsed_config_path(&env)
+    let _ = io.println(&mut env.stdout(), "parsed_config_path=ok")
+
+    let _ = fs_cap.remove_dir(root.as_bytes())
+    root.deinit()
+
+    let _ = io.println(&mut env.stdout(), "all=ok")
+    Ok()
+}

@@ -1,0 +1,680 @@
+// std.cli.watch: live-reloading `@cli.app` configuration (`cli.Live(T)`,
+// `cli.Guard(T)`, `cli.watch`, `cli.watch_validated`, `cli.follow`).
+//
+// Built on `std.fs` file watching (parent-directory atomic-rename safe, works
+// even when the config file does not exist at startup and is created later)
+// and refcounted snapshot arenas (`sync.Shared(Parsed(T))`) so readers borrow
+// `&T` with zero copying and zero allocation per request.
+
+import std.cli.Argv
+import std.cli.ConfigArgv
+import std.cli.Error
+import std.cli.Held
+import std.cli.Kind
+import std.cli.OsArgv
+import std.cli.Parsed
+import std.cli.app as settings
+import std.cli.arena_alloc
+import std.cli.close
+import std.cli.configured
+import std.cli.die
+import std.cli.emit_cli_artifacts
+import std.cli.help_of
+import std.cli.hold
+import std.cli.keep
+import std.cli.open
+import std.cli.parse.write_config_of
+import std.cli.read_config
+import std.cli.run
+import std.collections.List
+import std.env.Env
+import std.fs
+import std.heap.Arena
+import std.io
+import std.io.IoError
+import std.mem
+import std.mem.Allocator
+import std.process
+import std.str.fmt
+import std.sync
+import std.sync.Cancel
+import std.time.Duration
+import std.toml
+
+/// Default quiet window to coalesce editor save bursts (truncate+write or
+/// atomic temp+rename) into a single reload.
+pub const DEFAULT_DEBOUNCE: Duration = Duration.from_millis(25)
+
+/// Failure returned by `try_watch` and `try_watch_validated`.
+pub const WatchError = enum {
+    /// A CLI or config-file parse error.
+    Parse(Kind),
+    /// Malformed TOML syntax at 1-based `(line, column)`.
+    MalformedToml(usize, usize),
+    /// The `validate` callback rejected the config.
+    Validation,
+    /// Reading the config file failed.
+    ReadFailed,
+    /// Out of memory allocating the snapshot or watcher state.
+    OutOfMemory,
+}
+
+// Refcounted immutable snapshot arena (non-generic so `Guard(T)` and `Live(T)`
+// hold no external borrows even when `T` contains `[]u8` / `[][]u8` fields).
+const SnapshotCell = struct {
+    handles: sync.Atomic(usize),
+    value: *mut u8,
+    arena: *mut Arena,
+    backing: Allocator,
+    cfg_path_ptr: *u8,
+    cfg_path_len: usize,
+}
+
+fn alloc_snapshot(
+    comptime T: type,
+    alloc: Allocator,
+    parsed: Parsed(T),
+) mem.AllocError!*mut SnapshotCell {
+    let p = match alloc.create(SnapshotCell) {
+        Ok(p) => p,
+        Err(e) => {
+            parsed.deinit()
+            return Err(e)
+        },
+    }
+    let (value, arena, backing, cfg_path_ptr, cfg_path_len) = parsed.into_raw()
+    // SAFETY: `p` is a fresh allocation for one `SnapshotCell`.
+    unsafe {
+        p.write(SnapshotCell {
+            handles: sync.Atomic(usize).init(1),
+            value: value,
+            arena: arena,
+            backing: backing,
+            cfg_path_ptr: cfg_path_ptr,
+            cfg_path_len: cfg_path_len,
+        })
+    }
+    Ok(p)
+}
+
+fn retain_snapshot(cell: *mut SnapshotCell) void {
+    // SAFETY: caller holds a live reference, so `handles >= 1` and `cell` is valid.
+    let _ = unsafe { (&(*cell).handles).fetch_add(1, .Relaxed) }
+}
+
+fn release_snapshot(cell: *mut SnapshotCell, alloc: Allocator) void {
+    // SAFETY: `cell` is valid while our handle is live; AcqRel pairs with the
+    // last drop so all reader accesses happen-before freeing the arena.
+    let prev = unsafe { (&(*cell).handles).fetch_sub(1, .AcqRel) }
+    if prev != 1 { return }
+    sync.fence(.Acquire)
+    // SAFETY: last handle dropped; `arena` and `cell` are exclusively owned here.
+    let (arena, backing) = unsafe { ((*cell).arena, (*cell).backing) }
+    close(arena, backing)
+    unsafe { alloc.destroy(SnapshotCell, cell) }
+}
+
+/// A reader's borrowed handle to an immutable configuration snapshot.
+/// Zero copying and zero allocation per read; the underlying snapshot arena is
+/// freed only after every `Guard(T)` and `Live(T)` referencing it drops.
+pub fn Guard(comptime T: type) type {
+    @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
+        cell_addr: usize,
+        alloc: Allocator,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+        pub const DISPOSABLE: bool = true
+
+        /// Borrows the snapshot's configuration struct.
+        pub fn get(self: &Self) &T {
+            // SAFETY: `cell.value` points to a `T` inside `cell.arena`, which
+            // stays alive until `deinit`; the borrow is tied to `self`.
+            unsafe {
+                let cell = @bit_cast(*mut SnapshotCell, self.cell_addr)
+                &*@bit_cast(*T, (*cell).value)
+            }
+        }
+
+        /// The resolved config file path for this snapshot, if any.
+        pub fn config_path(self: &Self) ?[]u8 {
+            // SAFETY: `cell` is alive until `deinit`, and `cfg_path_ptr..len`
+            // lives in `cell.arena` or static storage.
+            let (ptr, len) = unsafe {
+                let cell = @bit_cast(*mut SnapshotCell, self.cell_addr)
+                ((*cell).cfg_path_ptr, (*cell).cfg_path_len)
+            }
+            if len == 0 {
+                None
+            } else {
+                // SAFETY: `ptr..len` is valid for the lifetime of `self`.
+                Some(unsafe { mem.from_raw_parts(u8, ptr, len) })
+            }
+        }
+
+        /// Releases this reader's reference to the snapshot.
+        pub fn deinit(self: Self) void {
+            let Self { cell_addr, alloc } = self
+            // SAFETY: `cell_addr` was created by `alloc_snapshot` and retained for `self`.
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, cell_addr) }, alloc)
+        }
+    }
+}
+
+/// Thread-safe and fiber-safe live-reloading `@cli.app` configuration.
+///
+/// Readers call `cfg.read()` to borrow `&T` via `Guard(T)` with zero copying
+/// or allocation.  A background task (`cfg.run(&env, stop)` or
+/// `cfg.follow(App, &env)` inside `http.tasks`) watches the config file and
+/// atomically swaps in a new snapshot on every valid edit, bumping
+/// `cfg.changes()`.  Malformed TOML, bad field types, unknown keys, or a
+/// failing `validate` callback are logged to stderr and leave the previous
+/// valid snapshot active.
+pub fn Live(comptime T: type) type {
+    @send(T.send and T.sync) @sync(T.send and T.sync) linear struct {
+        current: sync.RwLock(usize),
+        notify: sync.Notify,
+        alloc: Allocator,
+        watch_path: List(u8),
+        validate: ?fn(&T) ?[]u8,
+        override_argv: ?Argv,
+
+        const Self = @This()
+        const OWNS_POINTEE: bool = true
+        pub const DISPOSABLE: bool = true
+
+        /// Borrows the current valid snapshot without copying or allocating.
+        /// Release the returned `Guard(T)` with `defer g.deinit()`.
+        pub fn read(self: &Self) Guard(T) {
+            comptime assert_free(T)
+            let r = self.current.read()
+            let addr = *r.get()
+            // SAFETY: `addr` is a live `SnapshotCell` protected by the read lock until retained.
+            retain_snapshot(unsafe { @bit_cast(*mut SnapshotCell, addr) })
+            r.unlock()
+            Guard(T) { cell_addr: addr, alloc: self.alloc }
+        }
+
+        /// Broadcast notification bumped on every valid config reload.
+        pub fn changes(self: &Self) &sync.Notify { &self.notify }
+
+        /// The config file path being watched, if any.
+        pub fn config_path(self: &Self) ?[]u8 {
+            if self.watch_path.len == 0 { None } else { Some(self.watch_path.as_slice()) }
+        }
+
+        /// Re-reads and validates the config file once.  Returns `true` if a
+        /// new valid snapshot was installed and `changes()` notified; returns
+        /// `false` if an error was logged to stderr and the previous snapshot
+        /// was kept active.
+        pub fn reload(self: &Self, env: &Env) bool {
+            comptime assert_free(T)
+            let path = self.config_path() ?? return false
+            var err_stream = env.stderr()
+            let w = dyn io.Writer(&mut err_stream)
+            let parsed = match self.override_argv {
+                Some(argv) => reload_custom(T, &argv, path, env.fs(), self.alloc, self.validate, w),
+                None => reload_os(T, env, path, self.alloc, self.validate, w),
+            }
+                ?? return false
+            let next_cell = match alloc_snapshot(T, self.alloc, parsed) {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = w.print("error: out of memory installing reloaded config\n")
+                    return false
+                },
+            }
+            // SAFETY: `next_cell` is a valid heap pointer stored as an opaque address in `RwLock`.
+            let next_addr = unsafe { @bit_cast(usize, next_cell) }
+            var guard = self.current.write()
+            let old_addr = mem.replace(usize, guard.get_mut(), next_addr)
+            guard.unlock()
+            // SAFETY: `old_addr` was the previous `SnapshotCell` owned by `self.current`.
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, old_addr) }, self.alloc)
+            self.notify.notify()
+            true
+        }
+
+        /// Watches the config file until `stop` is cancelled, reloading on
+        /// every coalesced change (`DEFAULT_DEBOUNCE`).
+        pub fn run(self: &Self, env: &Env, stop: Cancel) !void {
+            self.run_debounced(env, stop, DEFAULT_DEBOUNCE)
+        }
+
+        /// Like `run`, with an explicit debounce quiet window.
+        pub fn run_debounced(self: &Self, env: &Env, stop: Cancel, quiet: Duration) !void {
+            let path = match self.config_path() {
+                Some(p) => p,
+                None => {
+                    stop.wait()
+                    return Ok()
+                },
+            }
+            var w = env.fs().watch(self.alloc, path)?
+            defer w.close()
+            loop {
+                let Some(_) = w.next_debounced(stop, quiet)? else { return Ok() }
+                let _ = self.reload(env)
+            }
+        }
+
+        /// Returns a server task (`impl fn(&S, Cancel) void`) for
+        /// `http.tasks((..))` or `http.serve_with_task`.
+        pub fn follow(self: &Self, comptime S: type, env: &Env) impl fn(&S, Cancel) void {
+            fn |self, env| (_state: &S, stop: Cancel) {
+                if self.run(env, stop) is Err(e) {
+                    var err = env.stderr()
+                    let _ = fmt("std.cli: live config watch failed: {:?}\n", e).write_to(&mut err)
+                }
+            }
+        }
+
+        /// Seals `changes()` and releases the current snapshot and path buffer.
+        pub fn deinit(self: Self) void {
+            let Self { current, notify, alloc, watch_path, validate: _, override_argv: _ } = self
+            notify.seal()
+            notify.deinit()
+            var wp = watch_path
+            wp.deinit()
+            let addr = current.into_inner()
+            // SAFETY: `addr` was the active `SnapshotCell` owned by `self.current`.
+            release_snapshot(unsafe { @bit_cast(*mut SnapshotCell, addr) }, alloc)
+        }
+    }
+}
+
+/// Parses `T` from the process's command line, systemd credentials,
+/// environment and config file (like `cli.parse`), and returns a `Live(T)`
+/// ready for live reloading.
+pub fn watch(comptime T: type, env: &Env, alloc: Allocator) Live(T) {
+    watch_inner(T, env, alloc, None)
+}
+
+/// Like `watch`, running `validate(&cfg)` on startup and on every live reload.
+/// If `validate` returns `Some(message)` at startup, prints the diagnostic to
+/// stderr and exits with status 78 (`EX_CONFIG`).
+pub fn watch_validated(comptime T: type, env: &Env, alloc: Allocator, validate: fn(&T) ?[]u8) Live(
+    T,
+) {
+    watch_inner(T, env, alloc, Some(validate))
+}
+
+/// Fallible live-config constructor for custom `argv` and explicit
+/// `config_path` (which may not exist yet at startup).
+pub fn try_watch(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+) WatchError!Live(T) {
+    try_watch_inner(T, fs_cap, alloc, argv, config_path, None)
+}
+
+/// Fallible live-config constructor with a `validate` callback.
+pub fn try_watch_validated(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+    validate: fn(&T) ?[]u8,
+) WatchError!Live(T) {
+    try_watch_inner(T, fs_cap, alloc, argv, config_path, Some(validate))
+}
+
+/// Convenience wrapper for `http.tasks((..., cli.follow(App, &app.cfg, &env)))`.
+pub fn follow(comptime S: type, comptime L: type, live: &L, env: &Env) impl fn(&S, Cancel) void {
+    live.follow(S, env)
+}
+
+// -- startup helpers ----------------------------------------------------------------------
+
+fn watch_inner(comptime T: type, env: &Env, alloc: Allocator, validate: ?fn(&T) ?[]u8) Live(T) {
+    comptime { emit_cli_artifacts(T) }
+    let arena = match open(alloc) {
+        Ok(a) => a,
+        Err(_) => die(env),
+    }
+    let found = comptime if configured(T) {
+        read_config(T, env, arena_alloc(arena))
+    } else {
+        settings.Found { path: "", text: "" }
+    }
+    if found.text.len > 0 {
+        if toml.check(found.text) is Some(se) {
+            var err = env.stderr()
+            let _ = settings.write_toml_error(&se, found.path, dyn io.Writer(&mut err))
+            close(arena, alloc)
+            process.exit(settings.CONFIG_EXIT)
+        }
+    }
+    comptime if settings.is_app(T) { settings.check_sources(T, env, &found) }
+    let inner = OsArgv {
+        args: env.args(),
+        vars: env.vars(),
+        config: found.text,
+        config_path: found.path,
+        credentials: settings.read_credentials(T, env, arena_alloc(arena)),
+    }
+    let src = match hold(OsArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => die(env),
+    }
+    let parsed = match run(T, Held(OsArgv), src) {
+        Ok(v) => match keep(T, arena, alloc, v, found.path) {
+            Ok(p) => p,
+            Err(_) => die(env),
+        },
+        Err(e) => handle_startup_error(T, env, &found, src, &e),
+    }
+    let bad_initial = if validate is Some(check_fn) {
+        if check_fn(parsed.get()) is Some(msg) {
+            var err = env.stderr()
+            let w = dyn io.Writer(&mut err)
+            let _ = write_validation_error(msg, parsed.config_path(), w)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if bad_initial {
+        parsed.deinit()
+        process.exit(settings.CONFIG_EXIT)
+    }
+    match build_live(T, parsed, alloc, validate, None) {
+        Ok(live) => live,
+        Err(_) => die(env),
+    }
+}
+
+fn handle_startup_error(
+    comptime T: type,
+    env: &Env,
+    found: &settings.Found,
+    src: &Held(OsArgv),
+    e: &Error,
+) never {
+    if e.kind == Kind.Help {
+        var out = env.stdout()
+        let _ = help_of(T, Held(OsArgv), src, 1, "", true, &mut out)
+        process.exit(0)
+    }
+    if e.kind == Kind.PrintConfig {
+        var out = env.stdout()
+        let _ = write_config_of(T, Held(OsArgv), src, &mut out)
+        process.exit(0)
+    }
+    var err = env.stderr()
+    let w = dyn io.Writer(&mut err)
+    comptime if settings.is_app(T) {
+        if settings.write_error(e, found, env, w) is Ok(true) {
+            process.exit(settings.CONFIG_EXIT)
+        }
+    } else {
+        let _ = e.write_to(w)
+    }
+    let _ = help_of(T, Held(OsArgv), src, 1, "", false, w)
+    let _ = w.print("For more information, try `--help`.\n")
+    process.exit(2)
+}
+
+fn try_watch_inner(
+    comptime T: type,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    argv: Argv,
+    config_path: []u8,
+    validate: ?fn(&T) ?[]u8,
+) WatchError!Live(T) {
+    let arena = match open(alloc) {
+        Ok(a) => a,
+        Err(_) => return Err(WatchError.OutOfMemory),
+    }
+    let text = if config_path.len > 0 and fs_cap.exists(config_path) {
+        match fs_cap.read_file(arena_alloc(arena), config_path) {
+            Ok(list) => settings.kept(list),
+            Err(_) => {
+                close(arena, alloc)
+                return Err(WatchError.ReadFailed)
+            },
+        }
+    } else {
+        ""
+    }
+    if text.len > 0 {
+        if toml.check(text) is Some(se) {
+            let (line, col) = (se.line, se.column)
+            close(arena, alloc)
+            return Err(WatchError.MalformedToml(line, col))
+        }
+    }
+    let inner = ConfigArgv { words: argv.words, env: argv.env, config: text }
+    let src = match hold(ConfigArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => {
+            close(arena, alloc)
+            return Err(WatchError.OutOfMemory)
+        },
+    }
+    let parsed = match run(T, Held(ConfigArgv), src) {
+        Ok(v) => match keep(T, arena, alloc, v, config_path) {
+            Ok(p) => p,
+            Err(_) => return Err(WatchError.OutOfMemory),
+        },
+        Err(e) => {
+            let k = e.kind
+            close(arena, alloc)
+            return Err(WatchError.Parse(k))
+        },
+    }
+    let bad_val = if validate is Some(check_fn) {
+        check_fn(parsed.get()).is_some()
+    } else {
+        false
+    }
+    if bad_val {
+        parsed.deinit()
+        return Err(WatchError.Validation)
+    }
+    build_live(T, parsed, alloc, validate, Some(argv))
+}
+
+fn build_live(
+    comptime T: type,
+    parsed: Parsed(T),
+    alloc: Allocator,
+    validate: ?fn(&T) ?[]u8,
+    override_argv: ?Argv,
+) WatchError!Live(T) {
+    let cell = match alloc_snapshot(T, alloc, parsed) {
+        Ok(c) => c,
+        Err(_) => return Err(WatchError.OutOfMemory),
+    }
+    var path_buf = List(u8).init(alloc)
+    // SAFETY: `cell` is newly allocated and exclusively owned here.
+    let (ptr, len) = unsafe { ((*cell).cfg_path_ptr, (*cell).cfg_path_len) }
+    if len > 0 {
+        // SAFETY: `ptr..len` lives in `cell.arena` or static storage.
+        let p = unsafe { mem.from_raw_parts(u8, ptr, len) }
+        if path_buf.extend_from_slice(p) is Err(_) {
+            path_buf.deinit()
+            release_snapshot(cell, alloc)
+            return Err(WatchError.OutOfMemory)
+        }
+    }
+    // SAFETY: `cell` is a valid heap pointer stored as an opaque address in `RwLock`.
+    let addr = unsafe { @bit_cast(usize, cell) }
+    Ok(Live(T) {
+        current: sync.RwLock(usize).init(addr),
+        notify: sync.Notify.init(),
+        alloc: alloc,
+        watch_path: path_buf,
+        validate: validate,
+        override_argv: override_argv,
+    })
+}
+
+// -- reload helpers -----------------------------------------------------------------------
+
+fn reload_os(
+    comptime T: type,
+    env: &Env,
+    path: []u8,
+    alloc: Allocator,
+    validate: ?fn(&T) ?[]u8,
+    w: dyn io.Writer,
+) ?Parsed(T) {
+    let arena = match open(alloc) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = w.print("error: out of memory reloading config\n")
+            return None
+        },
+    }
+    let text = match env.fs().read_file(arena_alloc(arena), path) {
+        Ok(list) => settings.kept(list),
+        Err(_) => {
+            let _ = w.print("error: cannot read the config file `{}`\n", path)
+            close(arena, alloc)
+            return None
+        },
+    }
+    let found = settings.Found { path: path, text: text }
+    if not validate_toml_and_keys(T, &found, w) {
+        close(arena, alloc)
+        return None
+    }
+    let inner = OsArgv {
+        args: env.args(),
+        vars: env.vars(),
+        config: found.text,
+        config_path: found.path,
+        credentials: settings.read_credentials(T, env, arena_alloc(arena)),
+    }
+    let src = match hold(OsArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => {
+            close(arena, alloc)
+            return None
+        },
+    }
+    let parsed = match run(T, Held(OsArgv), src) {
+        Ok(v) => match keep(T, arena, alloc, v, found.path) {
+            Ok(p) => p,
+            Err(_) => return None,
+        },
+        Err(e) => {
+            comptime if settings.is_app(T) {
+                let _ = settings.write_error(&e, &found, env, w)
+            } else {
+                let _ = e.write_to(w)
+            }
+            close(arena, alloc)
+            return None
+        },
+    }
+    check_user_validate(T, parsed, Some(path), validate, w)
+}
+
+fn reload_custom(
+    comptime T: type,
+    argv: &Argv,
+    path: []u8,
+    fs_cap: &fs.Fs,
+    alloc: Allocator,
+    validate: ?fn(&T) ?[]u8,
+    w: dyn io.Writer,
+) ?Parsed(T) {
+    let arena = match open(alloc) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = w.print("error: out of memory reloading config\n")
+            return None
+        },
+    }
+    let text = match fs_cap.read_file(arena_alloc(arena), path) {
+        Ok(list) => settings.kept(list),
+        Err(_) => {
+            let _ = w.print("error: cannot read the config file `{}`\n", path)
+            close(arena, alloc)
+            return None
+        },
+    }
+    let found = settings.Found { path: path, text: text }
+    if not validate_toml_and_keys(T, &found, w) {
+        close(arena, alloc)
+        return None
+    }
+    let inner = ConfigArgv { words: argv.words, env: argv.env, config: found.text }
+    let src = match hold(ConfigArgv, arena, inner) {
+        Ok(s) => s,
+        Err(_) => {
+            close(arena, alloc)
+            return None
+        },
+    }
+    let parsed = match run(T, Held(ConfigArgv), src) {
+        Ok(v) => match keep(T, arena, alloc, v, found.path) {
+            Ok(p) => p,
+            Err(_) => return None,
+        },
+        Err(e) => {
+            comptime if settings.is_app(T) {
+                let _ = settings.write_error_no_env(&e, &found, w)
+            } else {
+                let _ = e.write_to(w)
+            }
+            close(arena, alloc)
+            return None
+        },
+    }
+    check_user_validate(T, parsed, Some(path), validate, w)
+}
+
+fn validate_toml_and_keys(comptime T: type, found: &settings.Found, w: dyn io.Writer) bool {
+    if found.text.len > 0 {
+        if toml.check(found.text) is Some(se) {
+            let _ = settings.write_toml_error(&se, found.path, w)
+            return false
+        }
+    }
+    comptime if settings.is_app(T) {
+        if not settings.check_keys_to(T, found, w) { return false }
+    }
+    true
+}
+
+fn check_user_validate(
+    comptime T: type,
+    parsed: Parsed(T),
+    path: ?[]u8,
+    validate: ?fn(&T) ?[]u8,
+    w: dyn io.Writer,
+) ?Parsed(T) {
+    let bad = if validate is Some(check_fn) {
+        if check_fn(parsed.get()) is Some(msg) {
+            let _ = write_validation_error(msg, path, w)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if bad {
+        parsed.deinit()
+        return None
+    }
+    Some(parsed)
+}
+
+fn write_validation_error(msg: []u8, path: ?[]u8, w: dyn io.Writer) IoError!void {
+    w.print("error: invalid config: {}\n", msg)?
+    if path is Some(p) {
+        if p.len > 0 { w.print(" --> {}\n", p)? }
+    }
+    Ok()
+}
