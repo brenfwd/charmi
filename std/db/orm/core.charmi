@@ -59,21 +59,50 @@ pub const Schema = struct {
 // Tokens and value types
 
 /// The type of a value.  `column` is the schema column it is exactly (so its Charmi type is the column's
-/// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type.
+/// own: a `u32` stays a `u32`); `param` the parameter it is, until its context gives it a type; `shape` the
+/// compile-time JSON shape when produced by `json_object(..)` or `json_group_array(..)`.
 pub const Ty = struct {
     pub kind: Kind,
     pub nullable: bool,
     pub column: ?usize,
     pub param: ?usize,
+    pub shape: ?usize,
 }
 
-pub const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None }
+pub const UNTYPED = Ty { kind: Kind.Any, nullable: false, column: None, param: None, shape: None }
 
-pub fn scalar(k: Kind) Ty { Ty { kind: k, nullable: false, column: None, param: None } }
+pub fn scalar(k: Kind) Ty {
+    Ty { kind: k, nullable: false, column: None, param: None, shape: None }
+}
 
 /// `t`, nullable also when `n` is.
 pub fn nullable_of(t: Ty, n: bool) Ty {
-    Ty { kind: t.kind, nullable: t.nullable or n, column: t.column, param: t.param }
+    Ty { kind: t.kind, nullable: t.nullable or n, column: t.column, param: t.param, shape: t.shape }
+}
+
+/// `t` with JSON shape `sh`.
+pub fn with_shape(t: Ty, sh: ?usize) Ty {
+    Ty { kind: t.kind, nullable: t.nullable, column: t.column, param: t.param, shape: sh }
+}
+
+/// The shape of a JSON value built by `json_object(..)` or `json_group_array(..)`.
+pub const JsonKind = enum { Object, Array }
+
+pub const JsonField = struct {
+    pub name: []u8,
+    pub kind: Kind,
+    pub nullable: bool,
+    pub bit: bool,
+    pub span: Span,
+    pub shape: ?usize,
+}
+
+pub const JsonShape = struct {
+    pub kind: JsonKind,
+    /// Object: `shape_fields[first .. first + count]`. Array: `shape_fields[first]` is the element.
+    pub first: usize,
+    pub count: usize,
+    pub span: Span,
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +192,13 @@ pub const MAX_OUTS: usize = 128
 pub const MAX_PARAMS: usize = 48
 pub const MAX_REFS: usize = 64
 pub const MAX_WINS: usize = 16
+pub const MAX_SHAPES: usize = 32
+pub const MAX_SHAPE_FIELDS: usize = 128
+
+/// A column merged by USING or NATURAL under RIGHT/FULL JOIN: unqualified reads evaluate `COALESCE(left, right)`.
+pub const Merged = struct { pub key: usize, pub level: usize, pub ty: Ty }
+
+fn empty_merged() Merged { Merged { key: 0, level: 0, ty: UNTYPED } }
 
 /// The translator's state.
 pub const Parser = struct {
@@ -214,6 +250,9 @@ pub const Parser = struct {
     /// item's column of the same name: an unqualified name and `*` do not see them.
     pub hidden: [MAX_REFS]usize,
     pub nhidden: usize,
+    /// Merged USING/NATURAL columns whose unqualified type is `COALESCE(left, right)` (under RIGHT/FULL JOIN).
+    pub merged: [MAX_REFS]Merged,
+    pub nmerged: usize,
     /// The result names a GROUP BY named (`GROUP BY cat`, an alias): indexes into `outs`.
     pub grouped_outs: [MAX_REFS]usize,
     pub ngrouped_outs: usize,
@@ -238,6 +277,11 @@ pub const Parser = struct {
     pub expect_cols: [128]usize,
     pub nexpect: usize,
     pub expect_level: usize,
+    /// Compile-time JSON shapes of `json_object(..)` and `json_group_array(..)` calls.
+    pub shapes: [MAX_SHAPES]JsonShape,
+    pub nshapes: usize,
+    pub shape_fields: [MAX_SHAPE_FIELDS]JsonField,
+    pub nshape_fields: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +352,31 @@ fn empty_win(span: Span) Win {
     }
 }
 
+fn empty_json_field(span: Span) JsonField {
+    JsonField { name: "", kind: Kind.Any, nullable: false, bit: false, span: span, shape: None }
+}
+
+fn empty_json_shape(span: Span) JsonShape {
+    JsonShape { kind: JsonKind.Object, first: 0, count: 0, span: span }
+}
+
+/// Records a `JsonField` on `p`; returns false when the table is full (falls back to opaque TEXT).
+pub fn push_json_field(p: &mut Parser, f: JsonField) bool {
+    if p.nshape_fields >= MAX_SHAPE_FIELDS { return false }
+    p.shape_fields[p.nshape_fields] = f
+    p.nshape_fields += 1
+    true
+}
+
+/// Records a `JsonShape` on `p` and returns its index (or None when full).
+pub fn push_json_shape(p: &mut Parser, s: JsonShape) ?usize {
+    if p.nshapes >= MAX_SHAPES { return None }
+    let id = p.nshapes
+    p.shapes[id] = s
+    p.nshapes += 1
+    Some(id)
+}
+
 /// A parser at the start of `toks`, with nothing read or declared yet (`start`: its first token).
 fn fresh_parser(schema: Schema, toks: []Tok, span: Span, start: Tok) Parser {
     Parser {
@@ -345,6 +414,8 @@ fn fresh_parser(schema: Schema, toks: []Tok, span: Span, start: Tok) Parser {
         nrefs: 0,
         hidden: [0usize] ** MAX_REFS,
         nhidden: 0,
+        merged: [empty_merged()] ** MAX_REFS,
+        nmerged: 0,
         grouped_outs: [0usize] ** MAX_REFS,
         ngrouped_outs: 0,
         defining: None,
@@ -359,6 +430,10 @@ fn fresh_parser(schema: Schema, toks: []Tok, span: Span, start: Tok) Parser {
         expect_cols: [0usize] ** 128,
         nexpect: 0,
         expect_level: 0,
+        shapes: [empty_json_shape(span)] ** MAX_SHAPES,
+        nshapes: 0,
+        shape_fields: [empty_json_field(span)] ** MAX_SHAPE_FIELDS,
+        nshape_fields: 0,
     }
 }
 
@@ -404,7 +479,13 @@ pub fn col_at(p: &Parser, i: usize) RCol {
         let col = p.schema.columns[i]
         return RCol {
             name: col.name,
-            ty: Ty { kind: col.kind, nullable: col.nullable, column: Some(i), param: None }
+            ty: Ty {
+                kind: col.kind,
+                nullable: col.nullable,
+                column: Some(i),
+                param: None,
+                shape: None
+            }
         }
     }
     p.cols[i - p.schema.columns.len]
@@ -414,6 +495,11 @@ pub fn col_at(p: &Parser, i: usize) RCol {
 pub fn is_hidden(p: &Parser, key: usize) bool {
     for i in 0..p.nhidden { if p.hidden[i] == key { return true } }
     false
+}
+
+pub fn find_merged(p: &Parser, key: usize) ?usize {
+    for i in 0..p.nmerged { if p.merged[i].key == key { return Some(i) } }
+    None
 }
 
 pub fn tok(p: &Parser) Tok { p.toks[p.pos] }
