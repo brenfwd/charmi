@@ -86,6 +86,8 @@ pub const SCHEMA = migrate.Plan {
   directory under systemd, the unpacked directory of a tarball, the working directory of a dev run.
 - Nothing is written, and no directory made, when no step applies: up to date, only `objects` changed, a new
   database, an in-memory one, `preview`.
+- An empty database (version 0 and no tables, even with `application_id` set) is not backed up either: there is
+  nothing to lose.  A version-0 database that has tables is.
 - `keep_backups` (default 5, at least 1) is how many stay: the oldest of that database's backups are deleted.
 - A failed backup stops `run` before anything is changed: `MigrateError.Backup` prints the directory and the
   reason, and says how to go on.
