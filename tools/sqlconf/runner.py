@@ -9,7 +9,7 @@ from . import build, gen, oracle
 from .cases import Case, parse_test
 from .compare import rows_match
 from .schema import Table, parse_create_table
-from .sqltext import add_aliases
+from .sqltext import add_aliases, result_names
 from .status import FAIL, PASS, REJECTED, UNSUPPORTED, Result
 
 MAX_ROUNDS = 6
@@ -43,6 +43,8 @@ def start(text: str, name: str) -> FileRun:
     cases = prepare(parse_test(text, name))
     run = FileRun(cases, oracle.run_file(cases), [], {}, {})
     for case in cases:
+        answer = run.answers[case.id]
+        answer.columns = result_names(case.sql, answer.columns)
         table = parse_create_table(case.sql) if case.is_create_table else None
         if table:
             run.tables.append(table)
