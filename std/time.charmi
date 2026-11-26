@@ -6,10 +6,12 @@
 // with a valid clock id and an in-range `timespec`, `clock_gettime` and
 // `clock_nanosleep` fail only with EINTR, which is retried.
 
+import std.heap
 import std.io
 import std.math
 import std.mem.Allocator
 import std.str.fmt
+import std.sync
 import std.sys
 import std.testing
 
@@ -476,27 +478,120 @@ fn nanos_of(ns: i64) Nanos {
     0
 }
 
+// A manual clock's reading, on the process heap so that scopes may share it: `refs` counts the `Clock` and
+// every `ClockRef`; the last release frees it.  Held as an address (`NO_CELL`: a real clock), so that a
+// `Clock` stays free of raw pointers for the borrow checker; the counts make the address safe to read.
+const ManualCell = struct {
+    refs: usize,
+    ns: u64,
+}
+
+const NO_CELL: usize = 0
+
+// SAFETY: `addr` is a live cell's address (its holder owns a reference).
+unsafe fn cell_at(addr: usize) *mut ManualCell { @bit_cast(*mut ManualCell, addr) }
+
+// The manual clock's reading (`Acquire`: `cell_advance_to` stores with `Release`).
+fn cell_ns(addr: usize) u64 {
+    // SAFETY: a holder's cell is live and `ns` is reached only atomically.
+    unsafe { sys.atomic_load(u64, &mut (*cell_at(addr)).ns as *mut u64, 1) }
+}
+
+fn cell_advance_to(addr: usize, t: Instant) void {
+    if t.ns > cell_ns(addr) {
+        // SAFETY: as in `cell_ns`.
+        unsafe { sys.atomic_store(u64, &mut (*cell_at(addr)).ns as *mut u64, t.ns, 2) }
+    }
+}
+
+fn cell_advance(addr: usize, d: Duration) void {
+    let now = Instant { ns: cell_ns(addr) }
+    match now.checked_add(d) {
+        Some(at) => cell_advance_to(addr, at),
+        None => cell_advance_to(addr, Instant { ns: 18446744073709551615 }),
+    }
+}
+
+fn new_cell() usize {
+    match heap.process().create(ManualCell) {
+        Ok(p) => {
+            // SAFETY: `p` is a fresh `ManualCell` block.
+            unsafe { p.write(ManualCell { refs: 1, ns: 0 }) }
+            // SAFETY: only the address is kept; the refcount owns the block.
+            unsafe { @bit_cast(usize, p) }
+        },
+        // OOM on a block of two words: unrecoverable.
+        Err(_) => sys.exit_now(1),
+    }
+}
+
+fn retain_cell(addr: usize) void {
+    // SAFETY: the cell is live; `refs` is its atomic refcount.
+    unsafe {
+        sync.refcount_guard(
+            sys.atomic_add(usize, &mut (*cell_at(addr)).refs as *mut usize, 1, sys.RELAXED),
+        )
+    }
+}
+
+fn release_cell(addr: usize) void {
+    // SAFETY: the caller owns one reference; Release publishes its accesses, and the Acquire fence on the
+    // last one orders every thread's before the free.
+    unsafe {
+        let cell = cell_at(addr)
+        let prev = sys.atomic_add(usize, &mut (*cell).refs as *mut usize, 0 -% 1, sys.RELEASE)
+        if prev != 1 { return }
+        sys.atomic_fence(sys.ACQUIRE)
+        heap.process().destroy(ManualCell, cell)
+    }
+}
+
+// Sleeps `d` on the clock with this cell: a manual one advances by it instead of waiting.
+fn sleep_on(cell: usize, d: Duration) void {
+    if cell != NO_CELL { return cell_advance(cell, d) }
+    real_sleep(d)
+}
+
+// Sleeps `d` on a real clock (at once for zero; a duration beyond `time_t` saturates; resumes with the remaining
+// time after a signal).
+fn real_sleep(d: Duration) void {
+    if d.is_zero() { return }
+    var req: [_]i64 = [i64.try_from(d.secs) ?? i64.MAX, d.nanos as i64]
+    var rem: [_]i64 = [0, 0]
+    loop {
+        // SAFETY: `req` and `rem` are `struct timespec`s; `req` is in
+        // range (nanoseconds below 10^9, seconds non-negative).
+        let r = unsafe {
+            sys.sleep_rel(
+                @bit_cast(*i64, &req as *[2]i64),
+                @bit_cast(*mut i64, &mut rem as *mut [2]i64),
+            )
+        }
+        if r != sys.EINTR { return }
+        req = rem
+    }
+}
+
 /// The clock capability (spec 7.3): lent by `env.clock()`.
 // `Sync`: every method takes `&Self` and only reads the
 // OS clocks, so a scoped thread may borrow it -- a fiber scheduler made in
 // another thread reads its timers through such a `&Clock`.
 pub const Clock = @sync(true) pub(package) destructure linear struct {
-    // A manual clock reads `ns` (monotonic, and wall time since the epoch), which only `advance`, `sleep` and
-    // the fiber scheduler's idle jump move; the real one ignores both fields.
-    manual: bool,
-    ns: u64,
+    // A manual clock reads its heap cell (monotonic, and wall time since the epoch), which only `advance`,
+    // `sleep` and the fiber scheduler's idle jump move; the real one has none.
+    cell: usize,
 
     /// Now, on the monotonic clock.
     pub fn now(self: &Self) Instant {
-        if self.manual { return Instant { ns: self.virtual_ns() } }
+        if self.cell != NO_CELL { return Instant { ns: cell_ns(self.cell) } }
         monotonic_now()
     }
 
     /// Now, on the wall clock.  A manual clock's wall time is the Unix epoch
     /// plus what `advance` has moved it, so a test can stamp records at a known time.
     pub fn wall(self: &Self) SystemTime {
-        if self.manual {
-            let ns = self.virtual_ns()
+        if self.cell != NO_CELL {
+            let ns = cell_ns(self.cell)
             return SystemTime {
                 secs: i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX,
                 nanos: (ns % NANOS_PER_SEC).truncate(u32),
@@ -506,72 +601,90 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
         SystemTime { secs: s, nanos: nanos_of(n) }
     }
 
-    // The manual clock's reading (`Acquire`: `advance_to` stores with `Release`).
-    fn virtual_ns(self: &Self) u64 {
-        // SAFETY: `ns` is this clock's own `u64`, which every thread reaches
-        // only through atomic operations once the clock is shared.
-        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.ns as *u64), 1) }
-    }
-
     /// Moves a manual clock forward by `d` (a real clock is not moved).
     pub fn advance(self: &Self, d: Duration) void {
-        let now = Instant { ns: self.virtual_ns() }
-        match now.checked_add(d) {
-            Some(at) => self.advance_to(at),
-            None => self.advance_to(Instant { ns: 18446744073709551615 }),
-        }
+        if self.cell != NO_CELL { cell_advance(self.cell, d) }
     }
 
     /// Moves a manual clock to `t` if that is later than now (never back).
     pub fn advance_to(self: &Self, t: Instant) void {
-        if not self.manual { return }
-        if t.ns > self.virtual_ns() {
-            // SAFETY: as in `virtual_ns`.
-            unsafe { sys.atomic_store(u64, @bit_cast(*mut u64, &self.ns as *u64), t.ns, 2) }
-        }
+        if self.cell != NO_CELL { cell_advance_to(self.cell, t) }
     }
 
     /// True for a clock made by `manual_clock`.
-    pub fn is_manual(self: &Self) bool { self.manual }
+    pub fn is_manual(self: &Self) bool { self.cell != NO_CELL }
 
     /// Sleeps for `d` (at once for zero; a duration beyond `time_t`
     /// saturates; resumes with the remaining time after a signal).
-    pub fn sleep(self: &Self, d: Duration) void {
-        if d.is_zero() { return }
-        if self.manual { return self.advance(d) }
-        var req: [_]i64 = [i64.try_from(d.secs) ?? i64.MAX, d.nanos as i64]
-        var rem: [_]i64 = [0, 0]
-        loop {
-            // SAFETY: `req` and `rem` are `struct timespec`s; `req` is in
-            // range (nanoseconds below 10^9, seconds non-negative).
-            let r = unsafe {
-                sys.sleep_rel(
-                    @bit_cast(*i64, &req as *[2]i64),
-                    @bit_cast(*mut i64, &mut rem as *mut [2]i64),
-                )
-            }
-            if r != sys.EINTR { return }
-            req = rem
-        }
-    }
+    pub fn sleep(self: &Self, d: Duration) void { sleep_on(self.cell, d) }
 
     /// Sleeps until the monotonic clock reaches `t` (at once if it has;
     /// a signal does not end it early: Linux sleeps to the absolute
     /// deadline, macOS recomputes what is left after each wake-up).
     pub fn sleep_until(self: &Self, t: Instant) void {
-        if self.manual { return self.advance_to(t) }
+        if self.cell != NO_CELL { return cell_advance_to(self.cell, t) }
         let su = t.ns / NANOS_PER_SEC
         let nu = t.ns % NANOS_PER_SEC
         sys.sleep_until(i64.try_from(su) ?? i64.MAX, i64.try_from(nu) ?? 0)
     }
+
+    /// An owned handle on this clock's reading that outlives the borrow (a scope keeps one).
+    pub(package) fn share(self: &Self) ClockRef {
+        if self.cell != NO_CELL { retain_cell(self.cell) }
+        ClockRef { cell: self.cell }
+    }
+}
+
+/// A counted handle on a `Clock`'s reading, for what must outlive the `&Clock` it was made from: a manual
+/// clock's reading lives until the clock and every handle are gone, so `advance` stays visible to the handle.
+/// `deinit` it once.
+pub(package) const ClockRef = @sync(true) @send(true) struct {
+    cell: usize,
+
+    /// A second handle.
+    pub fn retain(self: &Self) ClockRef {
+        if self.cell != NO_CELL { retain_cell(self.cell) }
+        ClockRef { cell: self.cell }
+    }
+
+    /// Ends this handle.
+    pub fn deinit(self: Self) void {
+        if self.cell != NO_CELL { release_cell(self.cell) }
+    }
+
+    /// Now, as `Clock.now`.
+    pub fn now(self: &Self) Instant {
+        if self.cell != NO_CELL { return Instant { ns: cell_ns(self.cell) } }
+        monotonic_now()
+    }
+
+    /// Sleeps for `d`: a manual clock advances by it instead of waiting.
+    pub fn sleep(self: &Self, d: Duration) void {
+        sleep_on(self.cell, d)
+    }
+}
+
+/// A handle on `clock`'s reading, if there is a clock.
+pub(package) fn share_clock(clock: ?&Clock) ?ClockRef {
+    match clock {
+        Some(c) => Some(c.share()),
+        None => None,
+    }
+}
+
+/// Ends `clock`'s handle, if any.
+pub(package) fn release_clock(clock: ?ClockRef) void {
+    if clock is Some(c) { c.deinit() }
 }
 
 /// The one clock token (std.env's `from_os` makes it).
-pub(package) fn make_clock() Clock { Clock { manual: false, ns: 0 } }
+pub(package) fn make_clock() Clock { Clock { cell: NO_CELL } }
 
-/// Consumes the clock token (`env.finish()`).
+/// Consumes the clock token (`env.finish()`), or a manual clock (`retire_manual_clock`): frees a manual
+/// clock's reading unless a `ClockRef` still holds it.
 pub(package) fn retire_clock(c: Clock) void {
-    let Clock { manual: _, ns: _ } = c
+    let Clock { cell: cell } = c
+    if cell != NO_CELL { release_cell(cell) }
 }
 
 /// A clock a test drives: `now` stays where it is until `advance`,
@@ -580,7 +693,7 @@ pub(package) fn retire_clock(c: Clock) void {
 /// timer's deadline) moves it, so a timer's order and expiry do not depend
 /// on how fast the machine runs.  `fiber.Scheduler.init` takes it as it
 /// takes `env.clock()`.
-pub fn manual_clock() Clock { Clock { manual: true, ns: 0 } }
+pub fn manual_clock() Clock { Clock { cell: new_cell() } }
 
 /// Consumes a clock made by `manual_clock`.
 pub fn retire_manual_clock(c: Clock) void { retire_clock(c) }
