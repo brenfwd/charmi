@@ -33,14 +33,16 @@ fn ergonomic(alloc: Allocator) !void {
     var conn = open(alloc)?
     defer conn.close()
     conn.exec("CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)")?
-    let n = conn.run(
-        "INSERT INTO u (name, age) VALUES (?, ?)",
-        &[db.Value.Text("Ada"), db.Value.Int(36)],
-    )?
+    let n = conn.run("INSERT INTO u (name, age) VALUES (?, ?)", &[
+        db.Value.Text("Ada"),
+        db.Value.Int(36),
+    ])?
     testing.expect(n == 1)?
     conn.run("INSERT INTO u (name, age) VALUES (?, ?)", &[db.Value.Text("Bob"), db.Value.Null])?
     testing.expect(conn.scalar(i64, "SELECT COUNT(*) FROM u", &[])? == 2)?
-    testing.expect(conn.scalar(u8, "SELECT age FROM u WHERE name = ?", &[db.Value.Text("Ada")])? == 36)?
+    testing.expect(
+        conn.scalar(u8, "SELECT age FROM u WHERE name = ?", &[db.Value.Text("Ada")])? == 36,
+    )?
     // wrong parameter count, a second statement, an oversize or empty name: Invalid, not Mismatch
     match conn.run("INSERT INTO u (name) VALUES (?)", &[]) {
         Err(db.Error.Invalid) => {},
@@ -312,4 +314,316 @@ test "db.Error formats with the driver's message" {
         },
         Ok(_) => testing.expect(false)?,
     }
+}
+
+fn nested_same_sql(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+    conn.exec("INSERT INTO t (id) VALUES (1), (2), (3)")?
+    // Nested iteration of the exact same parameterized SQL must not rewind the outer cursor
+    // or clobber its bindings.
+    let q = "SELECT id FROM t WHERE id >= ? ORDER BY id"
+    var outer = conn.statement(q)?
+    defer outer.reset()
+    outer.bind_int(1, 1)?
+    var outer_count: i64 = 0
+    var inner_sum: i64 = 0
+    for try row in outer.rows() {
+        let id = row.column_int(0)
+        outer_count +%= 1
+        testing.expect(id == outer_count)?
+        var inner = conn.statement(q)?
+        defer inner.reset()
+        inner.bind_int(1, id)?
+        for try sub in inner.rows() {
+            inner_sum +%= sub.column_int(0)
+        }
+    }
+    testing.expect(outer_count == 3)?
+    // (1+2+3) + (2+3) + (3) = 14
+    testing.expect(inner_sum == 14)?
+    // Only two cached statements were needed (outer + one reused inner).
+    testing.expect(conn.prepared() == 2)?
+    Ok()
+}
+
+test "nested same-SQL statement does not rewind outer cursor" {
+    nested_same_sql(heap.page())?
+}
+
+fn expect_invalid_stmt(st: &mut sqlite.Stmt) !void {
+    match st.step() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("stale Stmt.step must return Invalid")),
+    }
+    match st.bind_int(1, 1) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("stale Stmt.bind_int must return Invalid")),
+    }
+    match st.column_text(0) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("stale Stmt.column_text must return Invalid")),
+    }
+    match st.get(i64, 0) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("stale Stmt.get must return Invalid")),
+    }
+    match st.column_value(0) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("stale Stmt.column_value must return Invalid")),
+    }
+    testing.expect(st.column_int(0) == 0)?
+    testing.expect(st.is_null(0))?
+    st.reset()
+    Ok()
+}
+
+fn stmt_safety_and_lru(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+    conn.exec("INSERT INTO t (id) VALUES (10), (20), (30)")?
+
+    // 1. Busy statement is never evicted even when > CACHE_MAX distinct statements are prepared.
+    var live = conn.statement("SELECT id FROM t ORDER BY id")?
+    defer live.reset()
+    var sum: i64 = 0
+    var flooded = false
+    for try row in live.rows() {
+        sum +%= row.column_int(0)
+        if not flooded {
+            flooded = true
+            var i: usize = 0
+            while i < sqlite.CACHE_MAX + 10 {
+                var sql = fmt("SELECT {}", i).to_string(alloc)?
+                let r = conn.statement(sql.as_bytes())
+                sql.deinit()
+                let _ = r?
+                i += 1
+            }
+        }
+    }
+    testing.expect(sum == 60)?
+
+    // 2. Stale Stmt after clear_cache() fails with Invalid instead of UAF.
+    var after_clear = conn.statement("SELECT 1")?
+    conn.clear_cache()
+    expect_invalid_stmt(&mut after_clear)?
+
+    // 3. Stale Stmt copy after Prepared.close() fails with Invalid instead of UAF.
+    var prep = conn.prepare("SELECT 42")?
+    var prep_copy = *prep.stmt()
+    prep.close()
+    expect_invalid_stmt(&mut prep_copy)?
+
+    // 4. Stale Stmt after Conn.close() fails with Invalid instead of UAF.
+    var tmp = open(alloc)?
+    let tmp_res = tmp.statement("SELECT 1")
+    tmp.close()
+    var after_close = tmp_res?
+    expect_invalid_stmt(&mut after_close)?
+
+    // 5. LRU eviction keeps a recently-used idle statement and invalidates the oldest idle one.
+    conn.clear_cache()
+    var hot = conn.statement("SELECT 100000")?
+    var cold = conn.statement("SELECT 100001")?
+    var i: usize = 0
+    while i < sqlite.CACHE_MAX - 2 {
+        var sql = fmt("SELECT {}", 200000 + i).to_string(alloc)?
+        let r = conn.statement(sql.as_bytes())
+        sql.deinit()
+        let _ = r?
+        i += 1
+    }
+    // Touch `hot` so `cold` becomes the least recently used entry.
+    let _ = conn.statement("SELECT 100000")?
+    // One more distinct SQL evicts `cold`, leaving `hot` live.
+    let _ = conn.statement("SELECT 300000")?
+    expect_invalid_stmt(&mut cold)?
+    testing.expect(hot.step()?)?
+    testing.expect(hot.column_int(0) == 100000)?
+    hot.reset()
+    Ok()
+}
+
+test "statement handles are generation-checked and LRU never evicts busy cursors" {
+    stmt_safety_and_lru(heap.page())?
+}
+
+test "sqlite send/sync bounds and NO_MUTEX rejection" {
+    comptime if not sqlite.Conn.send { @compile_error("sqlite.Conn must be Send") }
+    comptime if sqlite.Conn.sync { @compile_error("sqlite.Conn must not be Sync") }
+    comptime if sqlite.Stmt.send or sqlite.Stmt.sync {
+        @compile_error("sqlite.Stmt must be neither Send nor Sync")
+    }
+    comptime if sqlite.RowIter.send or sqlite.RowIter.sync {
+        @compile_error("sqlite.RowIter must be neither Send nor Sync")
+    }
+    comptime if sqlite.Prepared.send or sqlite.Prepared.sync {
+        @compile_error("sqlite.Prepared must be neither Send nor Sync")
+    }
+    comptime if sqlite.Tx.send or sqlite.Tx.sync {
+        @compile_error("sqlite.Tx must be neither Send nor Sync")
+    }
+    comptime if sqlite.Savepoint.send or sqlite.Savepoint.sync {
+        @compile_error("sqlite.Savepoint must be neither Send nor Sync")
+    }
+    comptime if sqlite.Blob.send or sqlite.Blob.sync {
+        @compile_error("sqlite.Blob must be neither Send nor Sync")
+    }
+    // Raw SQLITE_OPEN_NOMUTEX (32768) is refused by the safe API.
+    match sqlite.Conn.open_with(heap.page(), ":memory:", sqlite.OpenFlags.DEFAULT | 32768) {
+        Err(db.Error.Invalid) => {},
+        Ok(c) => {
+            c.close()
+            return Err(testing.fail("NO_MUTEX must be rejected"))
+        },
+        Err(_) => return Err(testing.fail("NO_MUTEX must return Invalid")),
+    }
+    // Conn is Send, so Mutex(Conn) works cleanly.
+    var m = sync.Mutex(sqlite.Conn).init(open(heap.page())?)
+    let c = m.into_inner()
+    c.close()
+}
+
+fn bound_unstepped_no_alias(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    let q = "SELECT ?"
+    var a = conn.statement(q)?
+    a.bind_int(1, 10)?
+    // `a` is bound but not yet stepped: a second `statement(q)` must not alias or wipe `a`.
+    var b = conn.statement(q)?
+    b.bind_int(1, 20)?
+    testing.expect(conn.prepared() == 2)?
+    testing.expect(a.step()?)?
+    testing.expect(a.column_int(0) == 10)?
+    testing.expect(not a.step()?)?
+    testing.expect(b.step()?)?
+    testing.expect(b.column_int(0) == 20)?
+    testing.expect(not b.step()?)?
+    // After reaching DONE both are idle and reused without growing the cache.
+    var c = conn.statement(q)?
+    c.bind_int(1, 30)?
+    testing.expect(c.step()?)?
+    testing.expect(c.column_int(0) == 30)?
+    c.reset()
+    testing.expect(conn.prepared() == 2)?
+    Ok()
+}
+
+test "bound-but-unstepped cached statement is not aliased" {
+    bound_unstepped_no_alias(heap.page())?
+}
+
+fn handles_after_conn_close(alloc: Allocator) !void {
+    // 1. Prepared outliving Conn.close() fails with Invalid and closes cleanly.
+    var c1 = open(alloc)?
+    let p_res = c1.prepare("SELECT 1")
+    c1.close()
+    var p = p_res?
+    match p.step() {
+        Err(db.Error.Invalid) => {},
+        _ => {
+            p.close()
+            return Err(testing.fail("Prepared.step after Conn.close must return Invalid"))
+        },
+    }
+    p.close()
+
+    // 2. Tx outliving Conn.close(): commit returns Invalid, rollback is a safe no-op.
+    var c2 = open(alloc)?
+    let tx_res = c2.begin()
+    c2.close()
+    let tx = tx_res?
+    match tx.commit() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Tx.commit after Conn.close must return Invalid")),
+    }
+
+    var c3 = open(alloc)?
+    let tx2_res = c3.begin()
+    c3.close()
+    let tx2 = tx2_res?
+    tx2.rollback()
+
+    // 3. Savepoint outliving Conn.close() returns Invalid.
+    var c4 = open(alloc)?
+    errdefer c4.close()
+    var tx3 = c4.begin()?
+    let sp_res = tx3.savepoint("s1")
+    tx3.rollback()
+    c4.close()
+    let sp = sp_res?
+    match sp.release() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Savepoint.release after Conn.close must return Invalid")),
+    }
+    match sp.rollback_to() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Savepoint.rollback_to after Conn.close must return Invalid")),
+    }
+
+    // 4. Blob outliving Conn.close(): len is 0, read/write/close return Invalid.
+    var c5 = open(alloc)?
+    errdefer c5.close()
+    c5.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, b BLOB)")?
+    c5.exec("INSERT INTO t (b) VALUES (zeroblob(4))")?
+    let blob_res = c5.open_blob("t", "b", 1, true)
+    c5.close()
+    var blob = blob_res?
+    errdefer blob.close()
+    testing.expect(blob.len() == 0)?
+    var buf: [4]u8 = [0u8] ** 4
+    match blob.read_at(0, &mut buf) {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.read_at after Conn.close must return Invalid")),
+    }
+    match blob.write_at(0, "abcd") {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.write_at after Conn.close must return Invalid")),
+    }
+    match blob.close() {
+        Err(db.Error.Invalid) => {},
+        _ => return Err(testing.fail("Blob.close after Conn.close must return Invalid")),
+    }
+    Ok()
+}
+
+test "Prepared, Tx, Savepoint, and Blob after Conn.close return Invalid" {
+    handles_after_conn_close(heap.page())?
+}
+
+fn column_value_all_types(alloc: Allocator) !void {
+    var conn = open(alloc)?
+    defer conn.close()
+    var st = conn.statement("SELECT 7, 1.5, 'hi', X'AABB', NULL")?
+    defer st.reset()
+    testing.expect(st.step()?)?
+    match st.column_value(0)? {
+        db.Value.Int(v) => testing.expect(v == 7)?,
+        _ => return Err(testing.fail("expected Int")),
+    }
+    match st.column_value(1)? {
+        db.Value.Real(v) => testing.expect(v == 1.5)?,
+        _ => return Err(testing.fail("expected Real")),
+    }
+    match st.column_value(2)? {
+        db.Value.Text(v) => testing.expect(v == "hi")?,
+        _ => return Err(testing.fail("expected Text")),
+    }
+    match st.column_value(3)? {
+        db.Value.Blob(v) => testing.expect(v.len == 2 and v[0] == 0xAA and v[1] == 0xBB)?,
+        _ => return Err(testing.fail("expected Blob")),
+    }
+    match st.column_value(4)? {
+        db.Value.Null => {},
+        _ => return Err(testing.fail("expected Null")),
+    }
+    Ok()
+}
+
+test "column_value handles all SQLite storage classes" {
+    column_value_all_types(heap.page())?
 }
