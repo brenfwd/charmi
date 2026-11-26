@@ -20,6 +20,8 @@
 
 import std.collections.List
 import std.db
+import std.db.sql.dialect as sql_dialect
+import std.db.sql.sqlite as sql_sqlite
 import std.db.sqlite.handles
 import std.db.sqlite.handles.Handle
 import std.db.sqlite.handles.KIND_BLOB
@@ -49,12 +51,30 @@ pub const dialect = db.Dialect {
 }
 
 /// The SQLite driver, as `std.db` code takes it (`fn f(comptime D: type, ..)` calling `db.check_driver(D)`; the ORM:
-/// `sql.Database(Schema, sqlite.Driver)`).
+/// `orm.Database(Schema, sqlite.Driver)`).  Use `Driver.with_dialect(d)` to check statements against a derived
+/// dialect (a libSQL variant, an older SQLite version, or application-defined functions).
 pub const Driver = struct {
     pub const Conn = Conn
     pub const Stmt = Stmt
     pub const Tx = Tx
     pub const dialect = dialect
+    /// The SQL dialect `std.db.orm` checks and renders statements against.
+    pub const DIALECT: sql_dialect.Dialect = sql_sqlite.DIALECT
+
+    /// A driver using SQLite's connection/statement types, checked against dialect `d`.
+    pub fn with_dialect(comptime d: sql_dialect.Dialect) type {
+        struct {
+            pub const Conn = Conn
+            pub const Stmt = Stmt
+            pub const Tx = Tx
+            pub const dialect = dialect
+            pub const DIALECT: sql_dialect.Dialect = d
+
+            pub fn with_dialect(comptime next: sql_dialect.Dialect) type {
+                Driver.with_dialect(next)
+            }
+        }
+    }
 }
 
 /// The flags of `Conn.open_with` (`sqlite3_open_v2`); combine with `|`.
@@ -118,6 +138,129 @@ extern "c" fn wake_on_commit(arg: ?*mut u8) i32 {
     0
 }
 
+/// The arguments passed to an application-defined SQL scalar function (`Conn.create_function`).
+pub const FnArgs = struct {
+    vals: []?*mut c.sqlite3_value,
+
+    pub fn len(self: &Self) usize { self.vals.len }
+
+    pub fn is_empty(self: &Self) bool { self.len() == 0 }
+
+    fn val_at(self: &Self, i: usize) ?*mut c.sqlite3_value {
+        if i >= self.vals.len { return None }
+        self.vals[i]
+    }
+
+    pub fn is_null(self: &Self, i: usize) bool {
+        let Some(v) = self.val_at(i) else { return true }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_type(v) == TYPE_NULL }
+    }
+
+    pub fn int(self: &Self, i: usize) i64 {
+        let Some(v) = self.val_at(i) else { return 0 }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_int64(v) }
+    }
+
+    pub fn real(self: &Self, i: usize) f64 {
+        let Some(v) = self.val_at(i) else { return 0.0 }
+        // SAFETY: `v` is a live `sqlite3_value` for the duration of the callback.
+        unsafe { sqlite3_value_double(v) }
+    }
+
+    pub fn text(self: &Self, i: usize) []u8 {
+        let Some(v) = self.val_at(i) else { return "" }
+        // SAFETY: `v` is a live `sqlite3_value`; SQLite owns the UTF-8 buffer for the callback.
+        unsafe {
+            let Some(p) = sqlite3_value_text(v) else { return "" }
+            let n = sqlite3_value_bytes(v)
+            mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0)
+        }
+    }
+
+    pub fn blob(self: &Self, i: usize) []u8 {
+        let Some(v) = self.val_at(i) else { return "" }
+        // SAFETY: `v` is a live `sqlite3_value`; SQLite owns the blob buffer for the callback.
+        unsafe {
+            let Some(p) = sqlite3_value_blob(v) else { return "" }
+            let n = sqlite3_value_bytes(v)
+            mem.from_raw_parts(u8, p, usize.try_from(n) ?? 0)
+        }
+    }
+}
+
+/// The return slot of an application-defined SQL scalar function (`Conn.create_function`).
+pub const FnResult = struct {
+    ctx: *mut c.sqlite3_context,
+
+    pub fn int(self: &mut Self, v: i64) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_int64(self.ctx, v) }
+    }
+
+    pub fn real(self: &mut Self, v: f64) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_double(self.ctx, v) }
+    }
+
+    pub fn text(self: &mut Self, @noescape v: []u8) void {
+        let n = i32.try_from(v.len) ?? {
+            // SAFETY: `self.ctx` is live for the duration of the callback.
+            unsafe { sqlite3_result_error_toobig(self.ctx) }
+            return
+        }
+        // SAFETY: `transient()` copies `v` before returning.
+        unsafe { sqlite3_result_text(self.ctx, @bit_cast(*i8, v.ptr), n, transient()) }
+    }
+
+    pub fn blob(self: &mut Self, @noescape v: []u8) void {
+        let n = i32.try_from(v.len) ?? {
+            // SAFETY: `self.ctx` is live for the duration of the callback.
+            unsafe { sqlite3_result_error_toobig(self.ctx) }
+            return
+        }
+        // SAFETY: `transient()` copies `v` before returning.
+        unsafe { sqlite3_result_blob(self.ctx, v.ptr, n, transient()) }
+    }
+
+    pub fn set_null(self: &mut Self) void {
+        // SAFETY: `self.ctx` is live for the duration of the callback.
+        unsafe { sqlite3_result_null(self.ctx) }
+    }
+
+    pub fn fail(self: &mut Self, @noescape msg: []u8) void {
+        let n = i32.try_from(msg.len) ?? 0
+        // SAFETY: SQLite copies `msg` of length `n`.
+        unsafe { sqlite3_result_error(self.ctx, @bit_cast(*i8, msg.ptr), n) }
+    }
+}
+
+/// A scalar SQL function callback registered with `Conn.create_function`.
+pub const ScalarFn = fn(&FnArgs, &mut FnResult) void
+
+extern "c" fn invoke_scalar_fn(
+    ctx: ?*mut c.sqlite3_context,
+    argc: i32,
+    argv: ?*mut ?*mut c.sqlite3_value,
+) void {
+    let Some(cctx) = ctx else { return }
+    // SAFETY: `sqlite3_user_data` holds the `Shared(ScalarFn)` pointer kept alive by `Conn.funcs`
+    // until `Conn.close` closes the SQLite handle.
+    unsafe {
+        let Some(raw) = sqlite3_user_data(cctx) else { return }
+        let func = *@bit_cast(*ScalarFn, raw)
+        let n = usize.try_from(argc) ?? 0
+        let vals = match argv {
+            Some(p) => mem.from_raw_parts(?*mut c.sqlite3_value, p as *?*mut c.sqlite3_value, n),
+            None => &[],
+        }
+        let args = FnArgs { vals: vals }
+        var res = FnResult { ctx: cctx }
+        func(&args, &mut res)
+    }
+}
+
 fn dbp(h: usize) *mut c.sqlite3 {
     // SAFETY: every `usize` handle was made from a live `sqlite3` pointer by `addr_db`.
     unsafe { @bit_cast(*mut c.sqlite3, h) }
@@ -157,6 +300,45 @@ extern "c" {
         n: i32,
         dtor: Destructor,
     ) i32
+    // Leaf SQLite callback accessors/setters called inside `extern "c" fn invoke_scalar_fn`.
+    @stack_hint(4096)
+    fn sqlite3_user_data(ctx: *mut c.sqlite3_context) ?*mut u8
+    @stack_hint(4096)
+    fn sqlite3_value_type(val: *mut c.sqlite3_value) i32
+    @stack_hint(4096)
+    fn sqlite3_value_int64(val: *mut c.sqlite3_value) i64
+    @stack_hint(4096)
+    fn sqlite3_value_double(val: *mut c.sqlite3_value) f64
+    @stack_hint(4096)
+    fn sqlite3_value_text(val: *mut c.sqlite3_value) ?*u8
+    @stack_hint(4096)
+    fn sqlite3_value_blob(val: *mut c.sqlite3_value) ?*u8
+    @stack_hint(4096)
+    fn sqlite3_value_bytes(val: *mut c.sqlite3_value) i32
+    @stack_hint(4096)
+    fn sqlite3_result_int64(ctx: *mut c.sqlite3_context, v: i64) void
+    @stack_hint(4096)
+    fn sqlite3_result_double(ctx: *mut c.sqlite3_context, v: f64) void
+    @stack_hint(4096)
+    fn sqlite3_result_null(ctx: *mut c.sqlite3_context) void
+    @stack_hint(4096)
+    fn sqlite3_result_error_toobig(ctx: *mut c.sqlite3_context) void
+    @stack_hint(4096)
+    fn sqlite3_result_text(
+        ctx: *mut c.sqlite3_context,
+        @noescape text: *i8,
+        n: i32,
+        dtor: Destructor,
+    ) void
+    @stack_hint(4096)
+    fn sqlite3_result_blob(
+        ctx: *mut c.sqlite3_context,
+        @noescape data: *u8,
+        n: i32,
+        dtor: Destructor,
+    ) void
+    @stack_hint(4096)
+    fn sqlite3_result_error(ctx: *mut c.sqlite3_context, @noescape msg: *i8, n: i32) void
     // SQLite reads or writes `n` bytes during the call and never retains the buffer pointer.
     fn sqlite3_blob_read(blob: *mut c.sqlite3_blob, @noescape dst: *mut u8, n: i32, offset: i32) i32
     fn sqlite3_blob_write(blob: *mut c.sqlite3_blob, @noescape src: *u8, n: i32, offset: i32) i32
@@ -638,6 +820,8 @@ pub const Conn = @satisfies(db.Conn) @send(true) @sync(false) linear struct {
     h: usize,
     conn: Handle,
     cache: List(Cached),
+    // Application-defined scalar functions registered with `create_function`.
+    funcs: List(Shared(ScalarFn)),
     // The `Notify` its commit hook wakes (`commits()`).
     commits: ?Shared(Notify),
     /// The allocator rows' strings and statement keys are made on.
@@ -689,20 +873,29 @@ pub const Conn = @satisfies(db.Conn) @send(true) @sync(false) linear struct {
                 return Err(e)
             },
         }
-        Ok(Conn { h: h, conn: conn, cache: List(Cached).init(alloc), commits: None, alloc: alloc })
+        Ok(Conn {
+            h: h,
+            conn: conn,
+            cache: List(Cached).init(alloc),
+            funcs: List(Shared(ScalarFn)).init(alloc),
+            commits: None,
+            alloc: alloc,
+        })
     }
 
     /// Finalizes all cached and prepared statements, closes any open blobs, invalidates transactions and
     /// savepoints, and closes the connection.
     @release
     pub fn close(self: Self) void {
-        let Self { h, conn, cache, commits, alloc: _ } = self
+        let Self { h, conn, cache, funcs, commits, alloc: _ } = self
         let empty = for e in cache.drain() { drop_cached(e) }
         empty.free_empty()
         conn_close_all(conn)
         // SAFETY: `h` is open, and every child handle has been finalized/closed with `active == 0`.
         let _ = unsafe { c.sqlite3_close_v2(dbp(h)) }
-        // the hook went with the connection: its `Notify` may go now
+        // the hooks and functions went with the connection: their allocations may go now
+        let empty_fns = for f in funcs.drain() { f.deinit() }
+        empty_fns.free_empty()
         if commits is Some(n) { n.deinit() }
     }
 
@@ -982,6 +1175,45 @@ pub const Conn = @satisfies(db.Conn) @send(true) @sync(false) linear struct {
                 Some(p) => bytes_of(p),
                 None => "",
             }
+        }
+    }
+
+    /// Registers an application-defined scalar SQL function `name` taking `nargs` arguments (`-1` for
+    /// variadic) on this connection.  Pair with `dialect.with_functions(&[sql.function(name)..])` and
+    /// `sqlite.Driver.with_dialect(..)` so `std.db.orm` type-checks calls to `name` at compile time.
+    pub fn create_function(
+        self: &mut Self,
+        @noescape name: []u8,
+        nargs: i32,
+        func: ScalarFn,
+    ) Error!void {
+        defer var z = nul_terminated(self.alloc, name)?
+        let slot = match Shared(ScalarFn).new(self.alloc, func) {
+            Ok(s) => s,
+            Err(_) => return Err(Error.OutOfMemory),
+        }
+        // SAFETY: `z` is NUL-terminated for the call; `slot` is kept alive in `self.funcs` until
+        // `Conn.close` closes the SQLite handle.
+        let rc = unsafe {
+            let at = @bit_cast(*mut u8, slot.get() as *ScalarFn)
+            c.sqlite3_create_function(
+                dbp(self.h),
+                cp(z.as_bytes().ptr),
+                nargs,
+                c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC,
+                at,
+                Some(invoke_scalar_fn),
+                None,
+                None,
+            )
+        }
+        if rc != OK {
+            slot.deinit()
+            return Err(error_of(self.h, rc))
+        }
+        match self.funcs.push(slot) {
+            Ok(_) => Ok({}),
+            Err(_) => Err(Error.OutOfMemory),
         }
     }
 

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from .cases import Case
 from .oracle import Answer
-from .schema import Table, schema_source
+from .schema import Table, View, schema_source
 from .sqltext import charmi_literal, to_charmi_tokens
 
 HEADER = """import std.db.orm
@@ -55,9 +55,10 @@ def case_function(n: int, case: Case, answer: Answer, mode: str) -> str:
     return sig + f"    d.exec {{\n{sql}\n    }}?\n    Ok()\n}}\n"
 
 
-def generate(cases: list[Case], answers: dict[str, Answer], tables: list[Table], modes: dict[str, str]) -> Program:
+def generate(cases: list[Case], answers: dict[str, Answer], tables: list[Table], modes: dict[str, str],
+             views: list[View] = ()) -> Program:
     """`modes[id]` is TYPED (default), FALLBACK (run through `exec_sql`) or SKIPPED (left out)."""
-    parts = [HEADER, schema_source(tables)]
+    parts = [HEADER, schema_source(tables, views)]
     starts: dict[str, int] = {}
     ends: dict[str, int] = {}
     calls = []

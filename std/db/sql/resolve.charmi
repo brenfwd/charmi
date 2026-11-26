@@ -5,15 +5,18 @@
 
 import std.db.orm.core
 import std.db.orm.core.Kind
+import std.db.orm.core.Merged
 import std.db.orm.core.Parser
 import std.db.orm.core.Ty
 import std.db.orm.core.UNTYPED
 import std.db.orm.core.add_col
+import std.db.orm.core.add_out_col
 import std.db.orm.core.add_rel
 import std.db.orm.core.cat
 import std.db.orm.core.col_at
 import std.db.orm.core.emit
 import std.db.orm.core.fail
+import std.db.orm.core.nullable_of
 import std.db.orm.core.quoted
 import std.db.orm.core.scalar
 import std.db.sql.ast
@@ -39,11 +42,14 @@ import std.db.sql.scope.unknown_column
 import std.db.sql.scope.unqualified_entry
 import std.db.sql.scope.use_alias
 import std.db.sql.scope.use_col
+import std.db.sql.scope.use_unqualified_col
 import std.db.sql.typing.at
 import std.db.sql.typing.expr
 import std.db.sql.typing.first
 import std.db.sql.typing.name_of
+import std.db.sql.typing.rules.same_column
 import std.db.sql.typing.rules.settle_kind
+import std.db.sql.typing.rules.unify_or
 import std.db.sql.typing.select
 import std.db.sql.typing.why_null
 import std.meta.text
@@ -75,7 +81,7 @@ pub fn column_ref(p: &mut Parser, t: Ast, n: usize) Ty {
         if find_alias(p, col.text) is Some(o) { return use_alias(p, o) }
     }
     if unqualified_entry(p, col) is Some(e) {
-        return column_type(p, e, entry_col(p, e, col.text) ?? 0)
+        return unqualified_column_type(p, e, entry_col(p, e, col.text) ?? 0)
     }
     if find_alias(p, col.text) is Some(o) { return use_alias(p, o) }
     unknown_column(p, col)
@@ -84,15 +90,29 @@ pub fn column_ref(p: &mut Parser, t: Ast, n: usize) Ty {
 /// Column `i` read through entry `e`, rendered: its type, and why it may be NULL.
 pub fn column_type(p: &mut Parser, e: usize, i: usize) Ty {
     let ty = use_col(p, e, i)
-    if not ty.nullable { return ty }
+    explain_column_null(p, e, i, ty, false)
+    ty
+}
+
+/// Unqualified column `i` read through entry `e` (a USING/NATURAL column under RIGHT/FULL emits its
+/// unqualified name and has its COALESCE type).
+pub fn unqualified_column_type(p: &mut Parser, e: usize, i: usize) Ty {
+    let merged = core.find_merged(p, column_key(e, i)).is_some()
+    let ty = use_unqualified_col(p, e, i)
+    explain_column_null(p, e, i, ty, merged)
+    ty
+}
+
+fn explain_column_null(p: &mut Parser, e: usize, i: usize, ty: Ty, merged: bool) {
+    if not ty.nullable { return }
     let en = p.scope[e]
     let name = col_at(p, i).name
-    let whose = if en.alias.len > 0 {
+    let whose = if not merged and en.alias.len > 0 {
         cat("`", en.alias, cat(".", name, "`"))
     } else {
         cat("`", name, "`")
     }
-    if en.nullable and not col_at(p, i).ty.nullable {
+    if not merged and en.nullable and not col_at(p, i).ty.nullable {
         why_null(
             p,
             cat(
@@ -104,7 +124,6 @@ pub fn column_type(p: &mut Parser, e: usize, i: usize) Ty {
     } else {
         why_null(p, cat(whose, " may be NULL", ""))
     }
-    ty
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +202,10 @@ fn joined_item(p: &mut Parser, t: Ast, item: usize, outer: bool) {
         emit(p, text.concat(if t.has(item, ast.NATURAL) { " NATURAL" } else { "" }, join_sql(op)))
     }
     // RIGHT and FULL keep unmatched rows of the tables so far; LEFT and FULL, of the new one.
+    var pre_scope_null: [core.MAX_SCOPE]bool = [false] ** core.MAX_SCOPE
+    for e in 0..p.nscope { pre_scope_null[e] = p.scope[e].nullable }
+    var pre_merged_null: [core.MAX_REFS]bool = [false] ** core.MAX_REFS
+    for m in 0..p.nmerged { pre_merged_null[m] = p.merged[m].ty.nullable }
     if op == Op.Right or op == Op.Full { mark_scope_nullable(p) }
     let mark = p.nscope
     from_item(p, t, item, outer or op == Op.Left or op == Op.Full)
@@ -195,8 +218,10 @@ fn joined_item(p: &mut Parser, t: Ast, item: usize, outer: bool) {
         p.no_aggregates = saved
     }
     let using = node.kids[ast.FROM_USING]
-    if using != NONE { using_clause(p, t, using, mark) }
-    if t.has(item, ast.NATURAL) { natural_merge(p, mark) }
+    if using != NONE { using_clause(p, t, using, mark, op, outer, pre_scope_null, pre_merged_null) }
+    if t.has(item, ast.NATURAL) {
+        natural_merge(p, mark, op, outer, pre_scope_null, pre_merged_null, at(t, item))
+    }
 }
 
 /// The words of a join before its item: ` JOIN`, ` LEFT JOIN`, ..
@@ -213,6 +238,7 @@ fn join_sql(op: Op) []u8 {
 /// The tables of this query's FROM before a RIGHT or FULL join may now have no row.
 fn mark_scope_nullable(p: &mut Parser) {
     for e in 0..p.nscope { if p.scope[e].level == p.level { p.scope[e].nullable = true } }
+    for m in 0..p.nmerged { if p.merged[m].level == p.level { p.merged[m].ty.nullable = true } }
 }
 
 fn from_item(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
@@ -270,7 +296,7 @@ fn subquery_item(p: &mut Parser, t: Ast, item: usize, nullable: bool) {
     let r = select.nested(p, t, t.kid(item, ast.KID))
     emit(p, ")")
     let rel = add_rel(p, "", None)
-    for i in r.0..r.0 + r.1 { add_col(p, rel, p.outs[i].name, p.outs[i].ty, p.outs[i].span) }
+    for i in r.0..r.0 + r.1 { add_out_col(p, rel, p.outs[i].name, p.outs[i]) }
     p.nouts = r.0
     let alias = item_alias(p, t, item, "")
     push_entry(p, rel, alias, nullable, false, at(t, item))
@@ -357,29 +383,38 @@ fn system_rel(p: &mut Parser, t: Ast, item: usize, sys: System, nullable: bool) 
 // USING and NATURAL
 
 /// ` USING (a, ..)`: each column on both sides; the joined item's copy is merged into the earlier one.
-fn using_clause(p: &mut Parser, t: Ast, head: usize, mark: usize) {
+fn using_clause(
+    p: &mut Parser,
+    t: Ast,
+    head: usize,
+    mark: usize,
+    op: Op,
+    outer: bool,
+    pre_scope_null: [core.MAX_SCOPE]bool,
+    pre_merged_null: [core.MAX_REFS]bool,
+) {
     emit(p, " USING (")
     for (i, c) in t.items(head).enumerate() {
         if i > 0 { emit(p, ", ") }
         let name = first(t, c)
         emit(p, quoted(name.text))
         let right = joined_column(p, mark, name)
-        if earlier_column(p, mark, name.text).is_none() {
+        let left = earlier_column(p, mark, name.text) ?? {
             fail(
                 name.span,
                 cat("`", name.text, "` is not a column of the tables before the join"),
                 "USING names a column both sides have; join ON a condition instead",
             )
         }
-        hide(p, right)
+        merge_column(p, left, right, op, outer, pre_scope_null, pre_merged_null, name.span)
     }
     emit(p, ")")
 }
 
-/// The column `name` of the item joined at entries `mark ..`: its column key.
-fn joined_column(p: &Parser, mark: usize, name: Tok) usize {
+/// The column `name` of the item joined at entries `mark ..`: its `(entry, col_index)`.
+fn joined_column(p: &Parser, mark: usize, name: Tok) (usize, usize) {
     for e in mark..p.nscope {
-        if entry_col(p, e, name.text) is Some(i) { return column_key(e, i) }
+        if entry_col(p, e, name.text) is Some(i) { return (e, i) }
     }
     let r = p.scope[mark].rel
     let names = rel_names(p, r)
@@ -390,25 +425,88 @@ fn joined_column(p: &Parser, mark: usize, name: Tok) usize {
     )
 }
 
-/// An entry of this SELECT before `mark` with a column `name` it shows.
-fn earlier_column(p: &Parser, mark: usize, name: []u8) ?usize {
+/// An entry and column index of this SELECT before `mark` with a visible column `name`.
+fn earlier_column(p: &Parser, mark: usize, name: []u8) ?(usize, usize) {
     for e in 0..mark {
         if p.scope[e].level != p.level { continue }
         if entry_col(p, e, name) is Some(i) {
-            if not core.is_hidden(p, column_key(e, i)) { return Some(e) }
+            if not core.is_hidden(p, column_key(e, i)) { return Some((e, i)) }
         }
     }
     None
 }
 
 /// NATURAL: every column of the joined item (entries `mark ..`) that an earlier item has is merged into it.
-fn natural_merge(p: &mut Parser, mark: usize) {
+fn natural_merge(
+    p: &mut Parser,
+    mark: usize,
+    op: Op,
+    outer: bool,
+    pre_scope_null: [core.MAX_SCOPE]bool,
+    pre_merged_null: [core.MAX_REFS]bool,
+    span: Span,
+) {
     for e in mark..p.nscope {
         let r = p.rels[p.scope[e].rel]
         for i in r.first..r.first + r.count {
-            if earlier_column(p, mark, col_at(p, i).name).is_some() { hide(p, column_key(e, i)) }
+            if earlier_column(p, mark, col_at(p, i).name) is Some(left) {
+                merge_column(p, left, (e, i), op, outer, pre_scope_null, pre_merged_null, span)
+            }
         }
     }
+}
+
+/// Merge `right` `(entry, col)` into `left` `(entry, col)`: hide `right`, and under RIGHT/FULL (or when
+/// `left` is already merged) record `COALESCE(left, right)`'s type and nullability.
+fn merge_column(
+    p: &mut Parser,
+    left: (usize, usize),
+    right: (usize, usize),
+    op: Op,
+    outer: bool,
+    pre_scope_null: [core.MAX_SCOPE]bool,
+    pre_merged_null: [core.MAX_REFS]bool,
+    span: Span,
+) {
+    hide(p, column_key(right.0, right.1))
+    let lkey = column_key(left.0, left.1)
+    let existing = core.find_merged(p, lkey)
+    if op != Op.Right and op != Op.Full and existing.is_none() { return }
+    let lty = match existing {
+        Some(m) => Ty {
+            kind: p.merged[m].ty.kind,
+            nullable: pre_merged_null[m],
+            column: p.merged[m].ty.column,
+            param: None,
+            shape: None,
+        },
+        None => nullable_of(col_at(p, left.1).ty, pre_scope_null[left.0]),
+    }
+    let rcol = col_at(p, right.1).ty
+    let rty = nullable_of(rcol, outer)
+    let kind = unify_or(p, Some(lty), rty, span, true).kind
+    let nullable = if op == Op.Right {
+        outer or rcol.nullable
+    } else if op == Op.Full {
+        outer or lty.nullable or rcol.nullable
+    } else {
+        lty.nullable
+    }
+    let col = if same_column(lty.column, rcol.column) { lty.column } else { None }
+    let ty = Ty { kind: kind, nullable: nullable, column: col, param: None, shape: None }
+    set_merged(p, lkey, ty)
+}
+
+fn set_merged(p: &mut Parser, key: usize, ty: Ty) {
+    if core.find_merged(p, key) is Some(m) {
+        p.merged[m].ty = ty
+        return
+    }
+    if p.nmerged >= core.MAX_REFS {
+        fail(p.start.span, "too many columns merged by USING or NATURAL", "")
+    }
+    p.merged[p.nmerged] = Merged { key: key, level: p.level, ty: ty }
+    p.nmerged += 1
 }
 
 fn hide(p: &mut Parser, key: usize) {
@@ -422,10 +520,16 @@ fn hide(p: &mut Parser, key: usize) {
 // ---------------------------------------------------------------------------
 // IN table
 
-/// `IN table` or `IN function(..)` (node `n`), rendered.
-pub fn in_table(p: &mut Parser, t: Ast, n: usize) {
+/// `IN [schema.]table` or `IN function(..)` (node `n`), rendered; returns the relation index for a table/view/CTE.
+pub fn in_table(p: &mut Parser, t: Ast, n: usize) ?usize {
     let name = first(t, t.kid(n, ast.KID))
-    if t.kind(n) == NodeKind.TableFn { return text_args(p, t, n, lex.lower(name.up)) }
+    if t.kind(n) == NodeKind.TableFn {
+        text_args(p, t, n, lex.lower(name.up))
+        return None
+    }
+    let schema = t.kid(n, ast.SCHEMA)
+    if schema != NONE { emit(p, text.concat(quoted(first(t, schema).text), ".")) }
     let rel = find_rel(p, name)
     emit(p, quoted(p.rels[rel].name))
+    Some(rel)
 }
