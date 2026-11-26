@@ -33,7 +33,6 @@ from trunk import ORIGIN_TRUNK  # noqa: E402
 from xcli.common import stale_source  # noqa: E402
 
 FMT_TREES = ("std", "examples", "tests/run", "tests/reject", "tests/test", "tests/fmt", "charmc", "docs/by-example")
-SYNTAX_SENSITIVE_PREFIXES = ("charmc/src/frontend/lexer", "charmc/src/frontend/parser", "charmc/src/frontend/ast", "charmc/src/fmt")
 
 
 def _git(*args: str, root: str = ROOT) -> subprocess.CompletedProcess[str]:
@@ -103,6 +102,20 @@ def find_cached_compiler(root: str = ROOT) -> tuple[str, bool]:
         if cached:
             return cached, False
     return "", False
+
+
+def fmt_compiler(root: str) -> tuple[str, bool]:
+    """`(charmc, current)` for the fmt check: a compiler proven to be this tree's, else this tree's dev build.
+
+    A cached compiler of another tree may predate syntax the tree uses (`let x = r else |e|`) and reject correct
+    files, so it is never used: `./x dev` builds one (incremental) and the lane's fmt is judged by it.  "" when
+    that build fails too."""
+    cc, current = find_cached_compiler(root)
+    if cc and current:
+        return cc, True
+    import style_lint  # noqa: E402  (style_lint imports this module)
+    print("preflight: no compiler proven to be this tree's; building one (./x dev)", file=sys.stderr)
+    return style_lint.build_dev(root), True
 
 
 def find_stage1_compiler(root: str = ROOT) -> str:
@@ -223,7 +236,7 @@ def run_preflight(
         return 1
 
     changed = changed_files(base, root)
-    cc, cc_is_current = find_cached_compiler(root)
+    cc = ""
 
     # 1c. `var x = ..; defer x.deinit()` pairs the defer_let codemod would convert (a gate unit test fails on them).
     unconverted = unconverted_defer_let(changed, root, fix=fix)
@@ -236,17 +249,13 @@ def run_preflight(
     skipped: list[str] = []
 
     # 2. Fast formatting check using cached compiler (~6s across repo).
+    if not skip_fmt:
+        cc, _ = fmt_compiler(root)
     if not skip_fmt and not cc:
-        skipped.append("fmt (no cached compiler: build one with ./x dev)")
+        skipped.append("fmt (no compiler of this tree and `./x dev` failed)")
     if not skip_fmt and cc:
-        syntax_changed = any(p.startswith(SYNTAX_SENSITIVE_PREFIXES) for p in changed)
-        # If the parser, lexer or formatter changed and no compiler of this tree is built, an older formatter's
-        # verdict means nothing: say so instead of passing (the gate builds this tree and would bounce the lane).
         existing_trees = [t for t in FMT_TREES if os.path.exists(os.path.join(root, t))]
-        if syntax_changed and not cc_is_current:
-            skipped.append("fmt (the parser or formatter changed and no compiler of this tree is built: "
-                           "`./x dev`, then `./x fmt` and `./x preflight`)")
-        elif existing_trees:
+        if existing_trees:
             r = subprocess.run([cc, "fmt", "--check", *existing_trees], cwd=root, capture_output=True, text=True)
             sys.stdout.write(r.stdout)
             sys.stderr.write(without_skipped_lines(r.stderr))
