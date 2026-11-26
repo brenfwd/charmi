@@ -34,10 +34,14 @@ pub const TimeZone = tz.TimeZone
 pub const ZonedDateTime = tz.ZonedDateTime
 /// Active UTC offset, DST flag, and short abbreviation at an instant.
 pub const ZoneOffset = tz.ZoneOffset
+/// A timezone-naive proleptic Gregorian civil date (`YYYY-MM-DD`).
+pub const Date = tz.Date
 /// A timezone-naive civil date and wall-clock time.
 pub const DateTime = tz.DateTime
 /// A timezone-naive civil wall-clock time of day (`HH:MM[:SS]`).
 pub const TimeOfDay = tz.TimeOfDay
+/// `HH:MM` formatter adapter for `TimeOfDay`.
+pub const TimeHm = tz.TimeHm
 /// Day of the week (Monday through Sunday).
 pub const Weekday = tz.Weekday
 /// Full resolution result (`Unique`, `Fold`, `Gap`) for a local civil `DateTime`.
@@ -52,7 +56,7 @@ pub const TzError = tz.TzError
 const NANOS_PER_SEC: u64 = 1000000000
 
 // The nanoseconds of a duration text (`1h30m`); None when it is not one.
-pub(package) fn parse_nanos(t: []u8) ?u128 { core.parse_nanos(t) }
+pub(package) fn parse_nanos(@noescape t: []u8) ?u128 { core.parse_nanos(t) }
 
 /// A reading of the monotonic clock (CLOCK_MONOTONIC), in nanoseconds.
 pub const Instant = struct {
@@ -101,10 +105,13 @@ fn nanos_of(ns: i64) Nanos {
 // OS clocks, so a scoped thread may borrow it -- a fiber scheduler made in
 // another thread reads its timers through such a `&Clock`.
 pub const Clock = @sync(true) pub(package) destructure linear struct {
-    // A manual clock reads `ns` (monotonic, and wall time since the epoch), which only `advance`, `sleep` and
-    // the fiber scheduler's idle jump move; the real one ignores both fields.
+    // A manual clock reads `ns` (monotonic) and adds `wall_base_{secs,nanos}` for wall time.
+    // Only `advance`, `advance_to`, `sleep`, `set_wall`, and the fiber scheduler's idle jump move
+    // a manual clock; a real clock ignores all four fields.
     manual: bool,
     ns: u64,
+    wall_base_secs: i64,
+    wall_base_nanos: u64,
 
     /// Now, on the monotonic clock.
     pub fn now(self: &Self) Instant {
@@ -112,14 +119,21 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
         monotonic_now()
     }
 
-    /// Now, on the wall clock.  A manual clock's wall time is the Unix epoch
-    /// plus what `advance` has moved it, so a test can stamp records at a known time.
+    /// Now, on the wall clock.  A manual clock's wall time starts at the Unix epoch
+    /// (or at the `SystemTime` given to `manual_clock_at` / `set_wall`) and moves forward
+    /// with `advance` and `sleep`, so tests can stamp records at known times.
     pub fn wall(self: &Self) SystemTime {
         if self.manual {
             let ns = self.virtual_ns()
+            let base_secs = self.virtual_wall_base_secs()
+            let base_nanos = self.virtual_wall_base_nanos() % NANOS_PER_SEC
+            let ns_secs = i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX
+            let ns_rem = ns % NANOS_PER_SEC
+            let sum_nanos = base_nanos +% ns_rem
+            let carry: i64 = if sum_nanos >= NANOS_PER_SEC { 1 } else { 0 }
             return SystemTime {
-                secs: i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX,
-                nanos: (ns % NANOS_PER_SEC).truncate(u32),
+                secs: base_secs +% ns_secs +% carry,
+                nanos: (sum_nanos % NANOS_PER_SEC).truncate(u32),
             }
         }
         let (s, n) = sys.clock_now(sys.CLOCK_REALTIME)
@@ -139,6 +153,46 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
         // SAFETY: `ns` is this clock's own `u64`, which every thread reaches
         // only through atomic operations once the clock is shared.
         unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.ns as *u64), 1) }
+    }
+
+    fn virtual_wall_base_secs(self: &Self) i64 {
+        // SAFETY: as in `virtual_ns`.
+        unsafe {
+            @bit_cast(
+                i64,
+                sys.atomic_load(u64, @bit_cast(*mut u64, &self.wall_base_secs as *i64), 1),
+            )
+        }
+    }
+
+    fn virtual_wall_base_nanos(self: &Self) u64 {
+        // SAFETY: as in `virtual_ns`.
+        unsafe { sys.atomic_load(u64, @bit_cast(*mut u64, &self.wall_base_nanos as *u64), 1) }
+    }
+
+    /// Sets a manual clock's wall time to `wall` without disturbing its monotonic `now()`
+    /// (a real clock is unaffected).  Subsequent `advance` calls move wall time forward from `wall`.
+    pub fn set_wall(self: &Self, wall: SystemTime) void {
+        if not self.manual { return }
+        let ns = self.virtual_ns()
+        let ns_secs = i64.try_from(ns / NANOS_PER_SEC) ?? i64.MAX
+        let ns_rem = ns % NANOS_PER_SEC
+        let wall_nanos = wall.nanos as u64
+        let (base_secs, base_nanos) = if wall_nanos >= ns_rem {
+            (wall.secs -% ns_secs, wall_nanos -% ns_rem)
+        } else {
+            (wall.secs -% ns_secs -% 1, wall_nanos +% NANOS_PER_SEC -% ns_rem)
+        }
+        // SAFETY: as in `virtual_ns`.
+        unsafe {
+            sys.atomic_store(
+                u64,
+                @bit_cast(*mut u64, &self.wall_base_secs as *i64),
+                @bit_cast(u64, base_secs),
+                2,
+            )
+            sys.atomic_store(u64, @bit_cast(*mut u64, &self.wall_base_nanos as *u64), base_nanos, 2)
+        }
     }
 
     /// Moves a manual clock forward by `d` (a real clock is not moved).
@@ -195,11 +249,13 @@ pub const Clock = @sync(true) pub(package) destructure linear struct {
 }
 
 /// The one clock token (std.env's `from_os` makes it).
-pub(package) fn make_clock() Clock { Clock { manual: false, ns: 0 } }
+pub(package) fn make_clock() Clock {
+    Clock { manual: false, ns: 0, wall_base_secs: 0, wall_base_nanos: 0 }
+}
 
 /// Consumes the clock token (`env.finish()`).
 pub(package) fn retire_clock(c: Clock) void {
-    let Clock { manual: _, ns: _ } = c
+    let Clock { manual: _, ns: _, wall_base_secs: _, wall_base_nanos: _ } = c
 }
 
 /// A clock a test drives: `now` stays where it is until `advance`,
@@ -208,7 +264,24 @@ pub(package) fn retire_clock(c: Clock) void {
 /// timer's deadline) moves it, so a timer's order and expiry do not depend
 /// on how fast the machine runs.  `fiber.Scheduler.init` takes it as it
 /// takes `env.clock()`.
-pub fn manual_clock() Clock { Clock { manual: true, ns: 0 } }
+pub fn manual_clock() Clock {
+    Clock { manual: true, ns: 0, wall_base_secs: 0, wall_base_nanos: 0 }
+}
+
+/// A manual clock whose wall time starts at `wall` (monotonic `now()` still starts at 0
+/// and moves together with wall time on `advance` / `sleep`).
+///
+///     let t = time.SystemTime.parse_rfc3339("2026-06-15T07:10:00Z") ?? time.UNIX_EPOCH
+///     let clock = time.manual_clock_at(t)
+///     defer time.retire_manual_clock(clock)
+pub fn manual_clock_at(wall: SystemTime) Clock {
+    Clock {
+        manual: true,
+        ns: 0,
+        wall_base_secs: wall.secs,
+        wall_base_nanos: wall.nanos as u64,
+    }
+}
 
 /// Consumes a clock made by `manual_clock`.
 pub fn retire_manual_clock(c: Clock) void { retire_clock(c) }
@@ -498,6 +571,31 @@ test "a manual clock's wall time starts at the epoch and moves with advance" {
     c.advance(Duration.from_millis(1800000000500))
     testing.expect_eq(i64, 1800000000, c.wall().unix_secs())?
     testing.expect_eq(u32, 500000000, c.wall().subsec_nanos())?
+}
+
+test "manual_clock_at and set_wall support arbitrary wall times and nanosecond carries" {
+    let pre_epoch = SystemTime.from_parts(0 - 10, 700_000_000) ?? UNIX_EPOCH
+    let c = manual_clock_at(pre_epoch)
+    defer retire_manual_clock(c)
+    testing.expect_eq(i64, 0 - 10, c.wall().unix_secs())?
+    testing.expect_eq(u32, 700_000_000, c.wall().subsec_nanos())?
+
+    // Advance across a second boundary (700ms + 500ms = 1s200ms).
+    c.advance(Duration.from_millis(500))
+    testing.expect_eq(i64, 0 - 9, c.wall().unix_secs())?
+    testing.expect_eq(u32, 200_000_000, c.wall().subsec_nanos())?
+
+    // set_wall with subsec borrow (100ms < 500ms elapsed nanos) and monotonic stability.
+    let t_mono = c.now()
+    let target = SystemTime.from_parts(1_700_000_000, 100_000_000) ?? UNIX_EPOCH
+    c.set_wall(target)
+    testing.expect(c.now().saturating_since(t_mono).is_zero())?
+    testing.expect_eq(i64, 1_700_000_000, c.wall().unix_secs())?
+    testing.expect_eq(u32, 100_000_000, c.wall().subsec_nanos())?
+
+    c.advance(Duration.from_millis(950))
+    testing.expect_eq(i64, 1_700_000_001, c.wall().unix_secs())?
+    testing.expect_eq(u32, 50_000_000, c.wall().subsec_nanos())?
 }
 
 test "a manual clock moves only when told" {
