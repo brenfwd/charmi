@@ -6,70 +6,29 @@
 // constant beside a typed binder and row decoder (std/db/orm.charmi), so no SQL is built or parsed at run time
 // and no value can be spliced into the text.
 //
-// The grammar is SQLite's, as much of it as an application needs:
-//
-//     statement := [WITH [RECURSIVE] cte, ..] (select | insert | update | delete)
-//     select    := core ((UNION [ALL] | INTERSECT | EXCEPT) core)* [ORDER BY ..] [LIMIT e [OFFSET e]]
-//     core      := SELECT [DISTINCT] items [FROM from] [WHERE e] [GROUP BY e, ..] [HAVING e]
-//     from      := item (, item | [LEFT|INNER|CROSS] JOIN item [ON e])*
-//     item      := table [[AS] a] | ( select ) [[AS] a] | json_each(e) [[AS] a]
-//     insert    := INSERT [OR ..] INTO t [(cols)] (VALUES (..), .. | select | DEFAULT VALUES)
-//                  [ON CONFLICT [(cols)] DO (NOTHING | UPDATE SET c = e, .. [WHERE e])] [RETURNING items]
-//     update    := UPDATE [OR ..] t SET c = e, .. [WHERE e] [RETURNING items]
-//     delete    := DELETE FROM t [WHERE e] [RETURNING items]
-//
-// Expressions: literals, `$name` / `$a.b` / `$( expr )` parameters, columns, the operators, CASE, CAST,
-// EXISTS, IN (list or subquery), BETWEEN, LIKE, IS [NOT], COLLATE, scalar subqueries, and the functions of
-// `FUNCS` (aggregates with DISTINCT and FILTER (WHERE ..)).  In a SET, `$p ?? e` is the partial update:
-// `$p` is a `?T`, None keeps `e`.
+// The statement is SQLite's whole grammar (std.db.sql.parse reads it into a tree, every syntax error at its
+// token); std.db.sql.typing resolves, types and renders the tree (docs/design/sql-compiler.md).  This module is
+// the macros' side: the checks on the whole statement (each result column named once, every parameter typed)
+// and on a view's SELECT against the view's struct.
 
 import std.db.orm.core
 import std.db.orm.core.Entry
 import std.db.orm.core.Kind
 import std.db.orm.core.Out
-import std.db.orm.core.Param
 import std.db.orm.core.Parser
 import std.db.orm.core.Schema
-import std.db.orm.core.Ty
-import std.db.orm.core.UNTYPED
-import std.db.orm.core.Verb
-import std.db.orm.core.add_col
-import std.db.orm.core.add_rel
-import std.db.orm.core.at_word
 import std.db.orm.core.cat
-import std.db.orm.core.eat
-import std.db.orm.core.emit
-import std.db.orm.core.expect_close
-import std.db.orm.core.expect_word
 import std.db.orm.core.fail
-import std.db.orm.core.is_clause
 import std.db.orm.core.kind_name
-import std.db.orm.core.nullable_of
-import std.db.orm.core.number_sql
 import std.db.orm.core.quoted
-import std.db.orm.core.scalar
-import std.db.orm.core.sql_string
-import std.db.orm.core.tok
-import std.db.orm.core.tok_at
 import std.db.orm.fields.reason
-import std.db.orm.parse.degrade
-import std.db.orm.parse.select.select_stmt
-import std.db.orm.parse.select.with_clause
-import std.db.orm.parse.types.compatible
-import std.db.orm.parse.write.delete_stmt
-import std.db.orm.parse.write.insert_stmt
-import std.db.orm.parse.write.update_stmt
 import std.db.sql.ast.NodeKind
-import std.db.sql.lex.Tk
-import std.db.sql.lex.Tok
-import std.db.sql.lex.describe_tok
 import std.db.sql.lex.did_you_mean
-import std.db.sql.lex.is_punct
-import std.db.sql.lex.is_word
 import std.db.sql.lex.same_name
 import std.db.sql.parse as sql_parse
 import std.db.sql.sqlite
 import std.db.sql.typing
+import std.db.sql.typing.rules.compatible
 import std.mem
 import std.meta.text
 import std.testing
@@ -84,21 +43,7 @@ pub fn statement(schema: Schema, q: Tokens) Parser {
         var p = core.parser(schema, q)
         // The grammar first: a syntax error is the parser's, at its token, for every statement.
         let tree = sql_parse.statement(sqlite.DIALECT, p.toks)
-        if tree.kind(tree.root) == NodeKind.Select {
-            typing.select_statement(&mut p, tree)
-        } else if degrade.lacking(tree) is Some(n) {
-            degrade.statement(&mut p, tree, n)
-        } else {
-            read_statement(&mut p)
-            let end = tok(&p)
-            if end.k != Tk.End {
-                fail(
-                    end.span,
-                    cat("unexpected ", describe_tok(end), " at the end of the statement"),
-                    "remove it, or start a new statement",
-                )
-            }
-        }
+        typing.statement(&mut p, tree)
         share_null_tests(&mut p)
         check_params(&p)
         check_result_names(&p)
@@ -126,28 +71,6 @@ pub fn view_sql(schema: Schema, t: usize) []u8 {
         }
         check_view(&p, t, r.0, r.1)
         p.sql
-    }
-}
-
-fn read_statement(p: &mut Parser) {
-    if at_word(p, "WITH") { with_clause(p) }
-    let t = tok(p)
-    if is_word(t, "SELECT") {
-        let r = select_stmt(p)
-        p.result_first = r.0
-        p.result_count = r.1
-    } else if is_word(t, "INSERT") or is_word(t, "REPLACE") {
-        insert_stmt(p)
-    } else if is_word(t, "UPDATE") {
-        update_stmt(p)
-    } else if is_word(t, "DELETE") {
-        delete_stmt(p)
-    } else {
-        fail(
-            t.span,
-            text.concat("expected SELECT, INSERT, UPDATE or DELETE, found ", describe_tok(t)),
-            "start the statement with its verb",
-        )
     }
 }
 
@@ -278,27 +201,6 @@ fn view_field(p: &Parser, tb: core.Table, o: core.Out) usize {
         ),
     )
 }
-
-// ---------------------------------------------------------------------------
-// Names
-
-// ---------------------------------------------------------------------------
-// Types
-
-// ---------------------------------------------------------------------------
-// Expressions, by precedence: OR, AND, NOT, comparisons, + -, * / %, ||, unary, primary
-
-// ---------------------------------------------------------------------------
-// Functions
-
-// ---------------------------------------------------------------------------
-// SELECT
-
-// ---------------------------------------------------------------------------
-// FROM
-
-// ---------------------------------------------------------------------------
-// INSERT, UPDATE, DELETE
 
 test "numbers compare with numbers and text only with text" {
     testing.expect(compatible(Kind.Int, Kind.Real))?
