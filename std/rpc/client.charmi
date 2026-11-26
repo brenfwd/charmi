@@ -176,6 +176,16 @@ fn scope_failure(comptime CE: type, e: ScopeError) CE {
     }
 }
 
+/// What the client observer needs about one call, gathered once in `run_call`.
+const CallNote = struct {
+    id: u64,
+    method: []u8,
+    peer: []u8,
+    trace: TraceContext,
+    clk: ?time.ClockRef,
+    started: ?time.Instant,
+}
+
 const SendError = enum {
     @from Transport(Error),
     Scope(ScopeError),
@@ -303,11 +313,19 @@ pub fn Client(comptime Svc: type) type {
             let id = self.next_id
             self.next_id +%= 1
             let peer_label = self.peer_label
+            let note = CallNote {
+                id: id,
+                method: name,
+                peer: peer_label,
+                trace: trace,
+                clk: clk,
+                started: started,
+            }
             let deadline_ns = match call_deadline(&self.defaults, active_scope) {
                 Ok(d) => d,
                 Err(e) => {
                     let st = fault_call_status(fault_of(e))
-                    self.notify_client(id, name, peer_label, trace, 0, 0, st, clk, started)
+                    Self.notify_client(&mut self.observer, &note, 0, 0, st)
                     return Err(scope_failure(CE, e))
                 },
             }
@@ -325,35 +343,27 @@ pub fn Client(comptime Svc: type) type {
                 Ok(n) => n,
                 Err(SendError.Scope(e)) => {
                     let st = fault_call_status(fault_of(e))
-                    self.notify_client_end(id, name, peer_label, trace, 0, 0, st, clk, started)
+                    Self.notify_client_end(&mut self.observer, &note, 0, 0, st)
                     return Err(scope_failure(CE, e))
                 },
                 // The server refused this client's certificate: its alert arrives with the first reply.
                 Err(SendError.Transport(Error.Unauthenticated)) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
+                    Self.notify_client_end(
+                        &mut self.observer,
+                        &note,
                         0,
                         0,
                         CallStatus.Unauthenticated,
-                        clk,
-                        started,
                     )
                     return Err(CE.Unauthenticated)
                 },
                 Err(SendError.Transport(e)) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
+                    Self.notify_client_end(
+                        &mut self.observer,
+                        &note,
                         0,
                         0,
                         CallStatus.TransportError,
-                        clk,
-                        started,
                     )
                     return Err(CE.Transport(e))
                 },
@@ -362,94 +372,60 @@ pub fn Client(comptime Svc: type) type {
             let reply = match decode_reply(self.reply.as_slice(), id) {
                 Ok(r) => r,
                 Err(e) => {
-                    self.notify_client_end(
-                        id,
-                        name,
-                        peer_label,
-                        trace,
+                    Self.notify_client_end(
+                        &mut self.observer,
+                        &note,
                         req_len,
                         resp_len,
                         CallStatus.Malformed,
-                        clk,
-                        started,
                     )
                     return Err(CE.Transport(e))
                 },
             }
             let cst = call_status_of(reply.status, reply.body)
-            self.notify_client_end(
-                id,
-                name,
-                peer_label,
-                trace,
-                req_len,
-                resp_len,
-                cst,
-                clk,
-                started,
-            )
+            Self.notify_client_end(&mut self.observer, &note, req_len, resp_len, cst)
             read_outcome(B, name, &reply)
         }
 
         pub(package) fn notify_client(
-            self: &Self,
-            id: u64,
-            mname: []u8,
-            peer_label: []u8,
-            trace: TraceContext,
+            observer: &mut ?ObserverSink,
+            note: &CallNote,
             req_len: usize,
             resp_len: usize,
             status: CallStatus,
-            clk: ?time.ClockRef,
-            started: ?time.Instant,
         ) void {
-            if self.observer is Some(obs) {
+            if observer is Some(obs) {
                 let st = CallStart {
                     side: Side.Client,
-                    id: id,
-                    method: mname,
-                    peer: peer_label,
-                    trace: trace,
+                    id: note.id,
+                    method: note.method,
+                    peer: note.peer,
+                    trace: note.trace,
                     request_bytes: req_len,
                 }
                 obs.on_start(&st)
-                self.notify_client_end(
-                    id,
-                    mname,
-                    peer_label,
-                    trace,
-                    req_len,
-                    resp_len,
-                    status,
-                    clk,
-                    started,
-                )
             }
+            Self.notify_client_end(observer, note, req_len, resp_len, status)
         }
 
         pub(package) fn notify_client_end(
-            self: &Self,
-            id: u64,
-            mname: []u8,
-            peer_label: []u8,
-            trace: TraceContext,
+            observer: &mut ?ObserverSink,
+            note: &CallNote,
             req_len: usize,
             resp_len: usize,
             status: CallStatus,
-            clk: ?time.ClockRef,
-            started: ?time.Instant,
         ) void {
-            if self.observer is Some(obs) {
-                let dur = match (clk, started) {
+            if observer is Some(obs) {
+                let dur = match (note.clk, note.started) {
                     (Some(c), Some(s)) => c.now().saturating_since(s),
                     _ => time.Duration.ZERO,
                 }
                 let ev = CallEnd {
                     side: Side.Client,
-                    id: id,
-                    method: mname,
-                    peer: peer_label,
-                    trace: trace,
+                    id: note.id,
+                    method: note.method,
+                    peer: note.peer,
+                    trace: note.trace,
                     status: status,
                     request_bytes: req_len,
                     response_bytes: resp_len,
@@ -486,7 +462,7 @@ pub fn Client(comptime Svc: type) type {
                 &mut frame,
             )?
             let req_len = frame.len()
-            if self.observer is Some(obs) {
+            if &mut self.observer is Some(obs) {
                 let st = CallStart {
                     side: Side.Client,
                     id: id,
