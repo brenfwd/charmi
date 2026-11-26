@@ -40,7 +40,8 @@ class ProtocolTest(unittest.TestCase):
         for key in ("hoverProvider", "definitionProvider", "referencesProvider",
                     "documentSymbolProvider", "documentHighlightProvider"):
             self.assertTrue(caps[key], key)
-        self.assertEqual(caps["completionProvider"]["triggerCharacters"], ["."])
+        # `$`: the parameters of a std.db.orm statement (lsp.features_sql), the splices of a quote.
+        self.assertEqual(caps["completionProvider"]["triggerCharacters"], [".", "$"])
         self.assertTrue(caps["renameProvider"]["prepareProvider"])
         legend = caps["semanticTokensProvider"]["legend"]
         self.assertIn("struct", legend["tokenTypes"])

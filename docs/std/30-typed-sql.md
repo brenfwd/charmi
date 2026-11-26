@@ -85,7 +85,8 @@ let gone = db.exec { DELETE FROM products WHERE id = $(id.id) }?
 
 Text comes back as `String` (the row owns it; `defer let rows = ..` releases them).  A column's own Charmi type
 is kept: a `u32` column reads as `u32`.  A value that may be NULL is `?T`: a nullable column, the right side of a
-LEFT JOIN, an aggregate, a scalar subquery.
+LEFT JOIN (the left side of a RIGHT JOIN, both of a FULL JOIN), an aggregate outside a GROUP BY (inside one, an
+aggregate of values that are not NULL is not NULL), a scalar subquery.
 
 **Parameters** are `$name`, `$a.b.c` or `$(expression)`.  A parameter takes the type of where its value goes:
 `age > $min` binds the type of `age`; `SET notes = $notes` binds `?[]u8` when `notes` is nullable, so `None`
@@ -114,17 +115,87 @@ the schema's columns are read in place, so checking fridgie's 45 statements take
 (it was 43 s and 2.3 GB).
 
 The SQL covered: `WITH [RECURSIVE]`, compound selects (`UNION [ALL]`, `INTERSECT`, `EXCEPT`), joins, subqueries
-in FROM, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
+in FROM, `(VALUES (1, "a"), (2, "b")) AS v` as a table (columns `column1 ..`; name them with a CTE,
+`WITH v(k, label) AS (VALUES ..)`: SQLite has no `AS v(k, label)`, and std.db.orm accepts SQLite's grammar and no
+more, so its SQL always pastes into sqlite3), `RIGHT` and `FULL [OUTER] JOIN`, `GROUP BY 1`,
+`IS [NOT] DISTINCT FROM`, scalar subqueries, `EXISTS`, `IN (SELECT ..)`, CASE, CAST, COLLATE, `count(*) FILTER (WHERE ..)`,
 `count(DISTINCT ..)`, an aggregate's own `ORDER BY` (`group_concat(name, ", " ORDER BY name)`, SQLite 3.44),
 `json_each(..)` as a table; `INSERT .. VALUES | SELECT | DEFAULT VALUES`, `INSERT OR ..`,
-`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. WHERE`;
-`DELETE`; `RETURNING`.  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
+`ON CONFLICT (..) DO NOTHING | DO UPDATE SET .. [WHERE ..]` with `excluded.col`; `UPDATE .. SET .. [FROM ..]
+WHERE` (SQLite 3.33: the FROM's tables and subqueries are in scope in the SET and WHERE, so a value worked out per
+row is written once); `WITH .. UPDATE | INSERT | DELETE`; `DELETE`; `RETURNING` (of the written table's row).  Functions: the aggregates, coalesce / ifnull / nullif / iif, scalar min / max, the text
 functions (trim, lower, upper, substr, instr, replace, printf, length, hex, ..), the date functions (date, time,
 datetime, julianday, strftime, unixepoch), the JSON functions, round and abs.  SQL text is written in double
-quotes, `"Fridge"` (the macro renders `'Fridge'`).
+quotes, `"Fridge"` (the macro renders `'Fridge'`).  A `""` inside the text is an escaped quote (`"say ""hi"""` is `say "hi"`).  SQL's `-- comment` is not supported (it is an error at the `--`): comments in a statement are Charmi's `//`.  A date function takes a number
+(Julian day, Unix time) as its time value as well as text.  A parameter tested with `IS NULL` (`($cat IS NULL OR category_id = $cat)`) binds a `?T`, in every place the same `$cat` is written.  `TRUE` and `FALSE` are truth values; a literal `0` or `1`
+also fills a `bool` field, and a truth value meeting a number (`coalesce(done, 0)`, a CASE with a `1` branch) stays
+one.  A `$param` nothing in the statement types (`SELECT $devices AS devices`) binds as its Charmi value is: an
+integer, `f64`, `bool`, text (`[]u8`, `String`, an enum's name) or `?` of one, and the column has that type.  An
+integer `$param` binds as its own width: compared, it takes any integer type (an `i32` id meets an `i64` key and a
+view's `i32` column alike); written to a column, any type the column holds every value of (`i32` into an `i64`
+column), and a narrowing store is an error at the parameter (`$(i32.try_from(x)?)`).
 
-Not covered: window functions (`.. OVER (PARTITION BY ..)` is an error at `OVER`: compute the running value in
-Charmi over the rows, or use a correlated subquery), and triggers and `ALTER TABLE`, which are raw steps.
+Not covered yet: JOIN USING / NATURAL, row values, `->` / `->>`, the math
+and bitwise operators, `AS MATERIALIZED` (the full SQL compiler's units, docs/design/sql-compiler.md); triggers and
+`ALTER TABLE` are raw steps.  SQL text takes the Charmi escapes `\\ \" \' \n \t \r` as their characters:
+`name LIKE "%\\_%" ESCAPE "\\"` is SQL's `ESCAPE '\'`.
+
+### Window functions
+
+A window function reads the rows of its window: `f(..) OVER (PARTITION BY .. ORDER BY .. frame)`, or `OVER w`
+with `WINDOW w AS (..)` after HAVING.  Every aggregate takes a window too (`sum(qty) OVER (ORDER BY day)` is a
+running total), with its FILTER before the OVER; a window over a GROUP BY's aggregates ranks the groups.
+
+```charmi
+// A running total: the frame holds the current row, so it is NULL only where `qty` may be.
+const Running = struct { pub id: i64, pub total: i64, pub prev: ?i64, pub prev_or_0: i64 }
+defer let rows = db.query_as(Running, {
+    SELECT id, sum(qty) OVER (ORDER BY id) AS total,
+           lag(qty) OVER (ORDER BY id) AS prev,            // NULL on the first row
+           lag(qty, 1, 0) OVER (ORDER BY id) AS prev_or_0  // the default fills it
+    FROM orders
+})?
+
+const Ranked = struct { pub customer: String, pub units: ?i64, pub place: i64, pub prev: ?i64 }
+defer let rows = db.query_as(Ranked, {
+    SELECT customer, sum(qty) AS units,
+           rank() OVER (ORDER BY sum(qty) DESC) AS place,
+           lag(sum(qty)) OVER (ORDER BY sum(qty) DESC) AS prev
+    FROM orders GROUP BY customer ORDER BY place
+})?
+```
+
+| Function | Type |
+|---|---|
+| `row_number()`, `rank()`, `dense_rank()`, `ntile(n)` | integer, never NULL |
+| `percent_rank()`, `cume_dist()` | real in 0..1, never NULL |
+| `lag(x [, offset [, default]])`, `lead(..)` | `x`'s type; NULL past the partition's edge, unless the default is not NULL |
+| `first_value(x)`, `last_value(x)` | `x`'s type; NULL when `x` may be or the frame may be empty |
+| `nth_value(x, n)` | `x`'s type, may be NULL |
+| an aggregate `OVER (..)` | its type; NULL only when its values may be, or the frame may be empty, or it has a FILTER |
+
+A default that may be NULL (`lag(qty, 1, note)` with a nullable `note`) makes the result nullable, and so does a
+frame that can be empty: `sum(qty) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)` is a `?i64`.
+
+Frames: `ROWS | RANGE | GROUPS` with one bound (`ROWS 2 PRECEDING`) or `BETWEEN a AND b` (`UNBOUNDED PRECEDING`,
+`n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`), then `EXCLUDE NO OTHERS | CURRENT ROW | GROUP |
+TIES`.  A window may build on a named one: `OVER (w ROWS 1 PRECEDING)`.  Errors at the token: a window function
+without OVER, OVER on a scalar function, a window function in WHERE / ON / GROUP BY / HAVING (compute it in a
+CTE, then filter that), `no window `v` in this SELECT` with did-you-mean, a frame that ends before it starts,
+GROUPS without ORDER BY, a RANGE offset over more than one ORDER BY term or over text, DISTINCT in a window
+aggregate.  Two of them:
+
+```
+SELECT row_number() AS n FROM orders
+error: `row_number` is a window function: it needs `OVER (..)`
+  help: write `row_number(..) OVER (PARTITION BY .. ORDER BY ..)`
+SELECT lag(qty) OVER v AS prev FROM orders WINDOW w AS (ORDER BY day)
+error: no window `v` in this SELECT
+  help: did you mean `w`?
+```
+
+A plain column beside a lone `max(x)` is refused (SQLite would take the row holding the max; decision
+orm-sql-compiler): write `ORDER BY x DESC LIMIT 1`, or `WHERE x = (SELECT max(x) FROM ..)`.
 
 ## Row types you name
 
@@ -193,26 +264,32 @@ a `?T`.
 
 ## Views
 
-A view is a struct with a `VIEW` constant: its SELECT, checked like any query.  Its fields are its columns: each
-must be a result of the SELECT, with a type that holds it.  A view is read-only (an INSERT, UPDATE or DELETE on it
-is an error), and `create_tables` makes it again from its SELECT.  A view over `t.*` lists the table's columns
-again in its struct (a struct cannot embed another's fields yet).  With `String` fields, the view's struct is also
-the row type of `query_as`.
+`orm.view(Row, { SELECT .. })` is a view whose rows are `Row`, usually the type the API sends, so its columns are
+declared once.  The SELECT is checked against `Row` as `query_as` reads it: each field must be a result column
+(`p.*` gives a table's), with a value that fills it: an integer field of any width (each value range-checked when
+read: `i32` ids), `f64`, `bool`, `String`, `List(u8)`, an enum from text naming a variant, a struct, `List(T)`,
+map or tuple from JSON text, `?` of one where the column may be NULL.  The view is a field of the schema struct,
+like a table; it is read-only (an INSERT, UPDATE or DELETE on it is an error), and `create_tables`,
+`orm.views_sql` and a migration plan's objects make it again from its SELECT.
 
 ```charmi
-const ItemView = struct {
-    pub id: i64,
-    pub name: String,
-    pub use_by: ?String,
+pub const ProductView = orm.view(wire.Product, {
+    SELECT p.*, (SELECT count(*) FROM items i WHERE i.product_id = p.id AND i.status = "active") AS in_fridge
+    FROM products p
+})
 
-    pub const VIEW: Tokens = quote {
-        SELECT i.id, i.name,
-               CASE WHEN i.opened_on IS NOT NULL THEN date(i.opened_on, "+" || i.open_days || " days")
-                    ELSE i.expires_on END AS use_by
-        FROM items i
-    }
-}
+pub const Schema = struct { pub products: Product, pub items: Item, pub product_view: ProductView }
+
+defer let rows = db.query_as(wire.Product, { SELECT * FROM product_view ORDER BY name })?
+let first = db.first { SELECT source FROM product_view WHERE id = $id }?   // `source`: a wire.ProductSource
 ```
+
+A field the SELECT does not give, a column no field takes, a type that does not fit (`status: Status` from an
+integer) and a column that may be NULL for a field that is not `?` are errors at the SQL token.  A view has no
+`$parameters`: filter it in the query that reads it.
+
+`orm.view` makes a struct with the row type as `ROW` and the SELECT as `VIEW`; a struct of its own with a `VIEW`
+constant (`pub const VIEW: Tokens = quote { SELECT .. }`) is a view whose fields are its columns.
 
 ## Transactions
 
@@ -225,6 +302,70 @@ errdefer tx.rollback()
 defer let made = tx.query { INSERT INTO shopping (name) VALUES ("Tea"), ("Coffee") RETURNING id }?
 tx.commit()?
 ```
+
+## Editor support
+
+The language server reads the schema the macros check against (the database type's `Tables`, the schema struct),
+so inside `db.query { .. }`, `db.query_as(Row, { .. })`, `first`, `first_as`, `exec`, `Db.sql { .. }`, a
+transaction's statements, `orm.view(Row, { .. })` and a view's `VIEW: Tokens = quote { .. }`:
+
+| Where the cursor is | Completion offers |
+|---|---|
+| after `FROM`, `JOIN`, `INTO`, `UPDATE` | the tables and views (`detail`: `table: Product`) |
+| after `p.` (a table or its alias), `excluded.` | that table's columns: `products.upc: ?[]u8, TEXT NULL`, with the field's declaration (`@orm.unique pub upc: ?[]u8`) and `///` doc |
+| after `AS` in `orm.view(Row, { .. })` | `Row`'s fields: the names the view's columns take, with their types and docs |
+| after `$` | the locals that bind: a column type or `?` of one (`$min: i64 (binds as INTEGER)`), then the structs whose fields do (`$body.name`); `$body.` completes the struct's fields as Charmi does |
+| anywhere else | the columns of the tables the statement names (all tables before it names one), the tables, the functions the translator accepts, the keywords |
+
+Hover shows a column's Charmi type, SQL type and nullability, declaration and doc; a table's columns; a `$x`'s
+Charmi type and the SQL type it binds as; a function's result.  The translator's errors are diagnostics at the SQL
+token (`SELECT nmae ..` underlines `nmae`, with the did-you-mean as help).  In VS Code the SQL is highlighted as SQL
+(keywords, functions, strings, numbers) and `$x` / `$(expr)` as parameters (`syntaxes/charmi-orm-sql.tmLanguage.json`,
+an injection into Charmi).  The cursor's statement is found from the text (a brace group after `.query` and the
+others): a statement whose database type the server cannot tell (a receiver it did not type) gets the ordinary
+completion.  `const V = orm.view(Row, { .. })` uses the database type whose schema has `V` (a view's quote, the
+program's first); a view's columns are its `Row`'s fields.
+
+## Conformance
+
+The SQL compiler is proven against SQLite itself.  `tests/sql/sqlite/*.test` is a corpus in sqllogictest's record
+format (`statement ok|error`, `query <types> <sort>`): fridgie's sqltorture queries, and select1/select2/evidence
+style cases.  `tools/sql_conformance.py` turns each file into one Charmi program (every query a `db.query_as`),
+builds it, and compares the rows with Python's sqlite3 running the same text.  Each case is **pass**, **rejected**
+(SQLite refuses the text and so does the checker), **unsupported** (SQLite accepts it, the checker does not yet),
+or **fail** (a wrong answer).  `tests/sql/expected.tsv` holds each case's status: CI fails on a regression, a
+better result is recorded with `uv run python tools/sql_conformance.py run --update`.  The table below is
+generated by `uv run python tools/sql_conformance.py docs`.
+
+<!-- sql-conformance:begin -->
+| Construct | Cases | Pass | Rejected as invalid | Not yet supported | Fail |
+|---|---:|---:|---:|---:|---:|
+| SELECT list and expressions | 108 | 87 | 12 | 8 | 1 |
+| WHERE | 71 | 62 | 5 | 4 | 0 |
+| DISTINCT | 9 | 8 | 1 | 0 | 0 |
+| Aggregate functions | 27 | 25 | 1 | 1 | 0 |
+| GROUP BY / HAVING | 10 | 9 | 0 | 0 | 1 |
+| ORDER BY / LIMIT / OFFSET | 82 | 72 | 4 | 6 | 0 |
+| Inner / cross JOIN | 20 | 16 | 2 | 2 | 0 |
+| LEFT / RIGHT / FULL JOIN | 6 | 6 | 0 | 0 | 0 |
+| USING / NATURAL | 2 | 0 | 0 | 2 | 0 |
+| Compound (UNION, INTERSECT, EXCEPT) | 10 | 9 | 0 | 1 | 0 |
+| WITH / recursive CTE | 7 | 5 | 0 | 2 | 0 |
+| Subquery (scalar, IN, EXISTS) | 27 | 23 | 0 | 4 | 0 |
+| CASE | 6 | 5 | 1 | 0 | 0 |
+| CAST | 2 | 2 | 0 | 0 | 0 |
+| LIKE / GLOB / BETWEEN / IN | 18 | 16 | 2 | 0 | 0 |
+| IS [NOT] NULL / IS DISTINCT FROM | 9 | 7 | 2 | 0 | 0 |
+| Window functions (OVER) | 2 | 2 | 0 | 0 | 0 |
+| FILTER clause | 2 | 2 | 0 | 0 | 0 |
+| VALUES | 87 | 86 | 1 | 0 | 0 |
+| INSERT / UPSERT / RETURNING | 92 | 92 | 0 | 0 | 0 |
+| UPDATE / DELETE | 8 | 8 | 0 | 0 | 0 |
+| JSON functions and operators | 2 | 2 | 0 | 0 | 0 |
+| Scalar functions | 13 | 12 | 1 | 0 | 0 |
+| String literals and `||` | 57 | 50 | 4 | 3 | 0 |
+| DDL (CREATE / DROP) | 18 | 0 | 0 | 18 | 0 |
+<!-- sql-conformance:end -->
 
 ## Compared
 
